@@ -1,0 +1,288 @@
+(ns arbace.mlir.synth.mviews
+  "The synthetic corpus's memref-views family (doc/mlir/SYNTH.md): memref's views computed on a strided model (a base buffer's
+  elements, an offset, sizes and strides): subview's offsets, sizes and steps in 2-D and 3-D, rank-reducing and nested, its copy
+  into a contiguous buffer; reinterpret_cast's offsets, sizes and strides relative to the underlying memory (overlapping and zero
+  strides, from a view with an offset, dynamic); collapse_shape and expand_shape of contiguous and strided memrefs; memref.transpose
+  by every permutation of a 3-D memref and its copy. Each view printed by the runner's printMemrefI32 (RunnerUtils.h's layout,
+  arbace.mlir.synth.memref/memref-lines). Every expectation from MemRefOps.td at llvmorg-23.1.5, never a run."
+  (:require [arbace.mlir.synth.num :as n]
+            [arbace.mlir.synth.prog :as p]
+            [arbace.mlir.synth.memref :as mem]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def mo "MemRefOps.td at llvmorg-23.1.5")
+
+(defn- prog [name title rules body]
+  {:path (str "memref-views/" name ".mlir")
+   :text (p/program {:family "memref-views" :title title :rules (concat rules mem/mr-rules) :body body
+                     :decls ["func.func private @printMemrefI32(memref<*xi32>) attributes {llvm.emit_c_interface}"]
+                     :run :memref})})
+
+(defn- csv [xs] (str/join ", " xs))
+(defn- val-at "The base buffers' element at linear position k: 7k - 50." [k] (- (* 7 (long k)) 50))
+
+(defn- row-major [sizes] (vec (reverse (reductions * 1 (reverse (rest sizes))))))
+
+(defn- mtype
+  "memref<SIZESxi32, strided<[STRIDES], offset: OFFSET>> (the offset left out when 0), or the identity layout when IDENTITY?."
+  [sizes strides offset & [identity?]]
+  (str "memref<" (apply str (for [s sizes] (str s "x"))) "i32"
+       (if identity? ""
+           (str ", strided<[" (csv strides) "]" (if (zero? (long offset)) "" (str ", offset: " offset)) ">"))
+       ">"))
+
+(defn- checks [ls] (for [l ls] {:check l}))
+
+(defn- print-view
+  "Lines that print the view %V of type TY under LABEL by printMemrefI32 (cast to unranked), its CHECK lines from the strided
+  model: element at linear position k of the base (ELEM k)."
+  [v ty label offset sizes strides & [elem]]
+  (concat [(str "%" v "_u = memref.cast %" v " : " ty " to memref<*xi32>")]
+          (p/print-line label)
+          [(str "call @printMemrefI32(%" v "_u) : (memref<*xi32>) -> ()")]
+          (checks (mem/memref-lines false (fn [k] (str ((or elem val-at) k))) offset sizes strides))))
+
+(defn- fill-loops
+  "Lines that store 7k - 50 at every element of %NAME (identity layout, SIZES) by nested scf.for loops, k its row-major position."
+  [nm sizes]
+  (let [r (count sizes) st (row-major sizes)
+        ty (mtype sizes nil 0 true)
+        ivs (for [d (range r)] (str "%" nm "_i" d))]
+    (concat
+     (for [[d s] (map-indexed vector sizes)] (str "%" nm "_n" d " = arith.constant " s " : index"))
+     (for [[d s] (map-indexed vector st)] (str "%" nm "_s" d " = arith.constant " s " : index"))
+     [(str "%" nm "_seven = arith.constant 7 : i32") (str "%" nm "_fifty = arith.constant 50 : i32")]
+     (for [d (range r)] (str (apply str (repeat d "  ")) "scf.for " (nth ivs d) " = %c0 to %" nm "_n" d " step %c1 {"))
+     (let [sp (apply str (repeat r "  "))]
+       (concat
+        (for [d (range r)] (str sp "%" nm "_p" d " = arith.muli " (nth ivs d) ", %" nm "_s" d " : index"))
+        [(str sp "%" nm "_k0 = arith.addi %" nm "_p0, %c0 : index")]
+        (for [d (range 1 r)] (str sp "%" nm "_k" d " = arith.addi %" nm "_k" (dec d) ", %" nm "_p" d " : index"))
+        [(str sp "%" nm "_ki = arith.index_cast %" nm "_k" (dec r) " : index to i32")
+         (str sp "%" nm "_m = arith.muli %" nm "_ki, %" nm "_seven : i32")
+         (str sp "%" nm "_v = arith.subi %" nm "_m, %" nm "_fifty : i32")
+         (str sp "memref.store %" nm "_v, %" nm "[" (csv ivs) "] : " ty)]))
+     (for [d (reverse (range r))] (str (apply str (repeat d "  ")) "}")))))
+
+(def index-consts ["%c0 = arith.constant 0 : index" "%c1 = arith.constant 1 : index"])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; subview
+
+(defn- subview-of
+  "subview of the view (offset OFF, strides ST) at OFFSETS with SIZES and STEPS, keeping the dimensions KEEP (rank-reducing: the
+  others of size 1 dropped): [offset sizes strides]."
+  [off st offsets sizes steps keep]
+  [(+ (long off) (reduce + (map * offsets st)))
+   (vec (for [d keep] (sizes d)))
+   (vec (for [d keep] (* (long (st d)) (long (steps d)))))])
+
+(defn- subview-cases-2d []
+  ;; [offsets sizes steps keep]
+  [[[0 0] [4 6] [1 1] [0 1]] [[1 2] [2 3] [1 1] [0 1]] [[0 0] [2 3] [2 2] [0 1]] [[1 1] [2 2] [2 3] [0 1]]
+   [[3 5] [1 1] [1 1] [0 1]] [[0 5] [4 1] [1 1] [0 1]] [[2 0] [1 6] [1 1] [0 1]] [[0 0] [3 3] [1 2] [0 1]]
+   [[0 1] [2 3] [3 2] [0 1]] [[2 0] [1 6] [1 1] [1]] [[0 3] [4 1] [1 1] [0]] [[1 1] [1 3] [1 2] [1]] [[3 4] [1 1] [1 1] []]
+   [[0 2] [2 1] [3 1] [0]] [[1 0] [3 6] [1 1] [0 1]] [[0 4] [4 2] [1 1] [0 1]]])
+
+(defn- subview-2d-program []
+  (let [base-sizes [4 6] base-st (row-major base-sizes) bty (mtype base-sizes nil 0 true)
+        cases (subview-cases-2d)]
+    (prog "subview-2d" "memref.subview of a 4x6 memref: offsets, sizes and steps, rank-reducing to 1-D and 0-d, nested, copied"
+          [(str mo ":2194-2408 (subview): the view's offset the source's plus the sum of offsets[k] * stride[k], its strides the source's times the steps, its sizes the given ones; a rank-reducing subview drops dimensions of size 1")
+           (str mo ":2046 (store), 501 (cast: to unranked); CopyOp: the source's elements in index order into the target")]
+          (concat
+           index-consts
+           [(str "%m = memref.alloc() : " bty)]
+           (fill-loops "m" base-sizes)
+           (print-view "m" bty "base 4x6:" 0 base-sizes base-st)
+           (apply concat
+                  (for [[k [offs sizes steps keep]] (map-indexed vector cases)
+                        :let [[o sz st] (subview-of 0 base-st offs sizes steps keep)
+                              ty (mtype sz st o)]]
+                    (concat [(str "%s" k " = memref.subview %m[" (csv offs) "] [" (csv sizes) "] [" (csv steps) "] : " bty " to " ty)]
+                            (print-view (str "s" k) ty (str "subview at " (csv offs) " sizes " (csv sizes) " steps " (csv steps) " keep " (csv keep) ":")
+                                        o sz st))))
+           ;; nested subviews
+           (let [[o1 sz1 st1] (subview-of 0 base-st [1 1] [3 4] [1 1] [0 1]) t1 (mtype sz1 st1 o1)
+                 [o2 sz2 st2] (subview-of o1 st1 [1 2] [2 2] [1 1] [0 1]) t2 (mtype sz2 st2 o2)
+                 [o3 sz3 st3] (subview-of o1 st1 [0 0] [2 2] [2 3] [0 1]) t3 (mtype sz3 st3 o3)
+                 [o4 sz4 st4] (subview-of 0 base-st [0 0] [2 3] [2 2] [0 1]) t4 (mtype sz4 st4 o4)
+                 [o5 sz5 st5] (subview-of o4 st4 [1 1] [1 2] [1 1] [0 1]) t5 (mtype sz5 st5 o5)
+                 [o6 sz6 st6] (subview-of o4 st4 [0 1] [2 1] [1 1] [0]) t6 (mtype sz6 st6 o6)]
+             (concat
+              [(str "%n1 = memref.subview %m[1, 1] [3, 4] [1, 1] : " bty " to " t1)
+               (str "%n2 = memref.subview %n1[1, 2] [2, 2] [1, 1] : " t1 " to " t2)]
+              (print-view "n2" t2 "nested at 1, 1 then 1, 2:" o2 sz2 st2)
+              [(str "%n3 = memref.subview %n1[0, 0] [2, 2] [2, 3] : " t1 " to " t3)]
+              (print-view "n3" t3 "nested at 1, 1 then steps 2, 3:" o3 sz3 st3)
+              [(str "%n4 = memref.subview %m[0, 0] [2, 3] [2, 2] : " bty " to " t4)
+               (str "%n5 = memref.subview %n4[1, 1] [1, 2] [1, 1] : " t4 " to " t5)]
+              (print-view "n5" t5 "nested steps 2, 2 then at 1, 1:" o5 sz5 st5)
+              [(str "%n6 = memref.subview %n4[0, 1] [2, 1] [1, 1] : " t4 " to " t6)]
+              (print-view "n6" t6 "nested steps 2, 2 then column 1 reduced:" o6 sz6 st6)
+              ;; a strided view copied into a contiguous buffer
+              (let [ct (mtype sz3 nil 0 true)
+                    elems (vec (for [i (range (sz3 0)) j (range (sz3 1))] (val-at (+ o3 (* i (st3 0)) (* j (st3 1))))))]
+                (concat [(str "%cp = memref.alloc() : " ct)
+                         (str "memref.copy %n3, %cp : " t3 " to " ct)]
+                        (print-view "cp" ct "copy of the nested view:" 0 sz3 (row-major sz3) (fn [k] (elems k)))
+                        [(str "memref.dealloc %cp : " ct)]))))
+           [(str "memref.dealloc %m : " bty)]))))
+
+(defn- subview-cases-3d []
+  [[[0 0 0] [2 3 4] [1 1 1] [0 1 2]] [[1 1 1] [1 2 3] [1 1 1] [0 1 2]] [[0 0 0] [2 2 2] [1 2 3] [0 1 2]]
+   [[0 1 0] [2 1 4] [1 1 1] [0 2]] [[1 0 2] [1 3 1] [1 1 1] [1]] [[0 2 1] [2 1 2] [1 1 2] [0 2]]
+   [[1 0 0] [1 3 4] [1 1 1] [1 2]] [[0 0 3] [2 3 1] [1 1 1] [0 1]] [[1 2 3] [1 1 1] [1 1 1] []]
+   [[0 0 1] [1 2 2] [1 2 2] [0 1 2]]])
+
+(defn- subview-3d-program []
+  (let [base-sizes [2 3 4] base-st (row-major base-sizes) bty (mtype base-sizes nil 0 true)]
+    (prog "subview-3d" "memref.subview of a 2x3x4 memref: offsets, sizes and steps, rank-reducing to 2-D, 1-D and 0-d"
+          [(str mo ":2194-2408 (subview): the view's offset the source's plus the sum of offsets[k] * stride[k], its strides the source's times the steps, its sizes the given ones; a rank-reducing subview drops dimensions of size 1")]
+          (concat
+           index-consts
+           [(str "%t = memref.alloc() : " bty)]
+           (fill-loops "t" base-sizes)
+           (print-view "t" bty "base 2x3x4:" 0 base-sizes base-st)
+           (apply concat
+                  (for [[k [offs sizes steps keep]] (map-indexed vector (subview-cases-3d))
+                        :let [[o sz st] (subview-of 0 base-st offs sizes steps keep)
+                              ty (mtype sz st o)]]
+                    (concat [(str "%s" k " = memref.subview %t[" (csv offs) "] [" (csv sizes) "] [" (csv steps) "] : " bty " to " ty)]
+                            (print-view (str "s" k) ty (str "subview at " (csv offs) " sizes " (csv sizes) " steps " (csv steps) " keep " (csv keep) ":")
+                                        o sz st))))
+           [(str "memref.dealloc %t : " bty)]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reinterpret_cast
+
+(def reinterpret-cases
+  ;; [offset sizes strides]: every element in the 24 of the buffer
+  [[1 [2 3] [6 2]] [3 [4] [5]] [0 [3 4] [1 3]] [2 [2 2 2] [12 4 1]] [0 [3 3] [1 1]] [4 [3 4] [0 1]] [0 [24] [1]]
+   [23 [] []] [5 [1 1 1] [1 1 1]] [6 [2 2 2 2] [8 4 2 1]] [20 [2 2] [-1 1]] [0 [4 6] [6 1]]])
+
+(defn- in-bounds? [[o sizes strides]]
+  (let [lin (for [idx (reduce (fn [acc d] (for [x acc i (range d)] (conj x i))) [[]] sizes)] (+ o (reduce + (map * idx strides))))]
+    (every? #(<= 0 % 23) lin)))
+
+(defn- reinterpret-program []
+  (let [bty (mtype [24] nil 0 true)
+        cases (filter in-bounds? (remove (fn [[_ _ st]] (some neg? st)) reinterpret-cases))]
+    (prog "reinterpret_cast" "memref.reinterpret_cast of a 24-element buffer: offsets, sizes and strides (overlapping, zero, column-major), from a view with an offset, dynamic"
+          [(str mo ":1495-1700 (reinterpret_cast): the offset and strides relative to the underlying memory (the source's own offset not added); every element within the buffer")]
+          (concat
+           index-consts
+           [(str "%b = memref.alloc() : " bty)]
+           (fill-loops "b" [24])
+           (apply concat
+                  (for [[k [o sizes strides]] (map-indexed vector cases)
+                        :let [ty (mtype sizes strides o)]]
+                    (concat [(str "%r" k " = memref.reinterpret_cast %b to offset: [" o "], sizes: [" (csv sizes) "], strides: [" (csv strides) "] : " bty " to " ty)]
+                            (print-view (str "r" k) ty (str "reinterpret_cast offset " o " sizes " (csv sizes) " strides " (csv strides) ":") o sizes strides))))
+           ;; from a view with an offset: the new offset from the base, not from the view's
+           (let [t2 (mtype [4 6] [6 1] 0) tv (mtype [2 2] [6 1] 7) tr (mtype [2 2] [3 1] 2)]
+             (concat [(str "%g = memref.reinterpret_cast %b to offset: [0], sizes: [4, 6], strides: [6, 1] : " bty " to " t2)
+                      (str "%gv = memref.subview %g[1, 1] [2, 2] [1, 1] : " t2 " to " tv)]
+                     (print-view "gv" tv "the view at 1, 1:" 7 [2 2] [6 1])
+                     [(str "%gr = memref.reinterpret_cast %gv to offset: [2], sizes: [2, 2], strides: [3, 1] : " tv " to " tr)]
+                     (print-view "gr" tr "reinterpret_cast of the view, offset 2 from the base:" 2 [2 2] [3 1])))
+           ;; dynamic offset, size and stride
+           ["%do = arith.constant 3 : index" "%dn = arith.constant 5 : index" "%ds = arith.constant 4 : index"
+            (str "%dy = memref.reinterpret_cast %b to offset: [%do], sizes: [%dn], strides: [%ds] : " bty
+                 " to memref<?xi32, strided<[?], offset: ?>>")]
+           (concat ["%dy_u = memref.cast %dy : memref<?xi32, strided<[?], offset: ?>> to memref<*xi32>"]
+                   (p/print-line "reinterpret_cast dynamic offset 3 size 5 stride 4:")
+                   ["call @printMemrefI32(%dy_u) : (memref<*xi32>) -> ()"]
+                   (checks (mem/memref-lines false (fn [k] (str (val-at k))) 3 [5] [4])))
+           [(str "memref.dealloc %b : " bty)]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; collapse_shape and expand_shape
+
+(defn- reassoc [groups] (str "[" (csv (for [g groups] (str "[" (csv g) "]"))) "]"))
+
+(defn- collapse-expand-program []
+  (let [ts [2 3 4] tty (mtype ts nil 0 true)
+        id (fn [sizes] (mtype sizes nil 0 true))
+        collapses [[[[0 1] [2]] [6 4]] [[[0] [1 2]] [2 12]] [[[0 1 2]] [24]]]
+        expands [[[24] [[0 1 2]] [4 3 2]] [[24] [[0 1 2 3]] [2 2 3 2]] [[24] [[0 1 2]] [1 24 1]] [[6 4] [[0 1] [2 3]] [3 2 2 2]]
+                 [[2 12] [[0] [1 2]] [2 4 3]] [[6 4] [[0 1] [2]] [2 3 4]]]
+        cname (fn [sizes] (str "c" (str/join "x" sizes)))]
+    (prog "collapse-expand" "memref.collapse_shape and expand_shape of a contiguous 2x3x4 memref, of strided views, and to rank 0"
+          [(str mo ":1816-1940 (expand_shape): each source dimension split into the group's contiguous dimensions, the strides those of the row-major split times the source's; "
+                mo ":1941-2045 (collapse_shape): each group of contiguous dimensions joined, its stride the innermost's; the elements' positions in the buffer unchanged")
+           (str "a rank-0 source expanded: every size and stride 1 (ExpandStridedMetadata.cpp:521-525, the pass -test-lower-to-llvm runs before "
+                "the memref lowering, TestLowerToLLVM.cpp:68-69; composed by the canonicalizer with the collapse of a 1x1 memref, "
+                "ReshapeOpsUtils.h:366-420, each stride 1 times a product of unit sizes: 1 too)")]
+          (concat
+           index-consts
+           [(str "%t = memref.alloc() : " tty)]
+           (fill-loops "t" ts)
+           (apply concat
+                  (for [[groups rs] collapses]
+                    (concat [(str "%" (cname rs) " = memref.collapse_shape %t " (reassoc groups) " : " tty " into " (id rs))]
+                            (print-view (cname rs) (id rs) (str "collapse " (reassoc groups) " to " (str/join "x" rs) ":") 0 rs (row-major rs)))))
+           (apply concat
+                  (for [[k [src groups rs]] (map-indexed vector expands)]
+                    (concat [(str "%e" k " = memref.expand_shape %" (cname src) " " (reassoc groups) " output_shape [" (csv rs) "] : "
+                                  (id src) " into " (id rs))]
+                            (print-view (str "e" k) (id rs) (str "expand " (str/join "x" src) " " (reassoc groups) " to " (str/join "x" rs) ":")
+                                        0 rs (row-major rs)))))
+           ;; a strided view expanded: rows 1..4 of 6x4, every other column
+           (let [tv (mtype [4 2] [4 2] 4) te (mtype [2 2 2] [8 4 2] 4)]
+             (concat [(str "%v = memref.subview %c6x4[1, 0] [4, 2] [1, 2] : " (id [6 4]) " to " tv)
+                      (str "%ve = memref.expand_shape %v [[0, 1], [2]] output_shape [2, 2, 2] : " tv " into " te)]
+                     (print-view "ve" te "expand of a strided view:" 4 [2 2 2] [8 4 2])))
+           ;; a view whose rows are whole collapsed
+           (let [tv (mtype [3 4] [4 1] 8) tc (mtype [12] [1] 8)]
+             (concat [(str "%w = memref.subview %c6x4[2, 0] [3, 4] [1, 1] : " (id [6 4]) " to " tv)
+                      (str "%wc = memref.collapse_shape %w [[0, 1]] : " tv " into " tc)]
+                     (print-view "wc" tc "collapse of whole rows of a view:" 8 [12] [1])))
+           ;; to rank 0 and back
+           ["%u = memref.alloc() : memref<1x1xi32>" "%uv = arith.constant 42 : i32"
+            "memref.store %uv, %u[%c0, %c0] : memref<1x1xi32>"
+            "%u0 = memref.collapse_shape %u [] : memref<1x1xi32> into memref<i32>"]
+           (print-view "u0" "memref<i32>" "collapse 1x1 to rank 0:" 0 [] [] (fn [_] 42))
+           ["%u3 = memref.expand_shape %u0 [] output_shape [1, 1, 1] : memref<i32> into memref<1x1x1xi32>"]
+           (print-view "u3" "memref<1x1x1xi32>" "expand rank 0 to 1x1x1:" 0 [1 1 1] [1 1 1] (fn [_] 42))
+           [(str "memref.dealloc %t : " tty) "memref.dealloc %u : memref<1x1xi32>"]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; transpose
+
+(defn- perms [xs]
+  (if (empty? xs) [[]] (for [x xs p (perms (vec (remove #{x} xs)))] (vec (cons x p)))))
+
+(defn- transpose-program []
+  (let [ts [2 3 4] st (row-major ts) tty (mtype ts nil 0 true)
+        dims (fn [r] (csv (for [d (range r)] (str "d" d))))]
+    (prog "transpose" "memref.transpose of a 2x3x4 memref by every permutation, of a 2-D view, and their copies"
+          [(str mo ":2409-2444 (transpose): metadata only, the result's sizes and strides the source's permuted by the map (result dimension r the source's map(r))")]
+          (concat
+           index-consts
+           [(str "%t = memref.alloc() : " tty)]
+           (fill-loops "t" ts)
+           (apply concat
+                  (for [[k perm] (map-indexed vector (perms [0 1 2]))
+                        :let [rs (mapv ts perm) rst (mapv st perm) ty (mtype rs rst 0)]]
+                    (concat [(str "%p" k " = memref.transpose %t (" (dims 3) ") -> (" (csv (map #(str "d" %) perm)) ") : " tty " to " ty)]
+                            (print-view (str "p" k) ty (str "transpose by " (str/join "," perm) ":") 0 rs rst))))
+           ;; a transposed view copied into a contiguous buffer
+           (let [perm [2 0 1] rs (mapv ts perm) rst (mapv st perm) ty (mtype rs rst 0) ct (mtype rs nil 0 true)
+                 elems (vec (for [i (range (rs 0)) j (range (rs 1)) l (range (rs 2))] (val-at (+ (* i (rst 0)) (* j (rst 1)) (* l (rst 2))))))]
+             (concat [(str "%q = memref.transpose %t (" (dims 3) ") -> (d2, d0, d1) : " tty " to " ty)
+                      (str "%qc = memref.alloc() : " ct)
+                      (str "memref.copy %q, %qc : " ty " to " ct)]
+                     (print-view "qc" ct "copy of the transpose by 2,0,1:" 0 rs (row-major rs) (fn [k] (elems k)))
+                     [(str "memref.dealloc %qc : " ct)]))
+           ;; a 2-D strided view transposed
+           (let [tv (mtype [2 3] [12 1] 5) tt (mtype [3 2] [1 12] 5)]
+             (concat [(str "%v = memref.subview %t[0, 1, 1] [2, 1, 3] [1, 1, 1] : " tty " to " tv)
+                      (str "%vt = memref.transpose %v (d0, d1) -> (d1, d0) : " tv " to " tt)]
+                     (print-view "vt" tt "transpose of a strided view:" 5 [3 2] [1 12])))
+           [(str "memref.dealloc %t : " tty)]))))
+
+(defn programs []
+  [(subview-2d-program) (subview-3d-program) (reinterpret-program) (collapse-expand-program) (transpose-program)])

@@ -1,0 +1,891 @@
+# ML9: the llvm dialect translated to LLVM IR (as built, first and second parts; Q3: the other dialects)
+
+Queue 633, tracks Q and Q2 (MLIR burst 2), 2026-12-08, branch `mlir2-Q-translate`. Plan: doc/mlir/MLIR-SURVEY.md §9, §14 ML9,
+MLS12 (a). This note covers what is built, Q4's OpenMP translation (O2-O4) included, and ends with the plan for the OpenMP
+translation that Q4 followed (the survey of Q2, kept as written). The survey is the plan and is not edited here.
+
+## What it is
+
+`mlir-translate -mlir-to-llvmir` for the llvm dialect. Every port is from llvm-project at llvmorg-23.1.5, the pin
+(`.tmp/mlir/src/llvm-project-23.1.5.src/`). The translation works in three steps:
+
+1. A section's forms, as arbace.repr.mlir reads them, become an LLVM module as data (`arbace.mlir.llvm`, `arbace.mlir.llvm.ir`).
+2. The module becomes repr/llvm's forms plus a `:full` layer whose gaps are AsmWriter's (`arbace.mlir.llvm.writer`).
+3. repr/llvm's `print-full` prints the text.
+
+repr/llvm (`arbace.repr.llvm`, another crop's code) is used and not changed. Nothing of it needed a change.
+
+| Namespace | File | What it ports |
+|---|---|---|
+| `arbace.mlir.llvm` | `arbace/mlir/llvm.ae` | See "arbace.mlir.llvm" below. |
+| `arbace.mlir.llvm.ir` | `arbace/mlir/llvm/ir.ae` | The types and constants. See "arbace.mlir.llvm.ir" below. |
+| `arbace.mlir.llvm.writer` | `arbace/mlir/llvm/writer.ae` | `llvm/lib/IR/AsmWriter.cpp`. See "arbace.mlir.llvm.writer" below. |
+| `arbace.mlir.llvm.tool` | `arbace/mlir/llvm/tool.ae` | The mlir-translate driver of `arbace.mlir.lit`'s tool table. See "arbace.mlir.llvm.tool" below. |
+| `arbace.mlir.llvm.debug` | `arbace/mlir/llvm/debug.ae` | `DebugTranslation.cpp` (Q2). See "Debug info" below. |
+| `arbace.mlir.llvm.intrinsics` | `arbace/mlir/llvm/intrinsics.ae` | The intrinsics' names and attributes (Q2). See "Intrinsics" below. |
+| `arbace.mlir.llvm.intrinsics-td` | `arbace/mlir/llvm/intrinsics_td.ae` | The generator of `mlir/llvm-intrinsics.edn` (Q2). See "Intrinsics" below. |
+| `arbace.mlir.llvm.{vcix,nvvm,gpu,omp,ptr}` | `arbace/mlir/llvm/{vcix,nvvm,gpu,omp,ptr}.ae` | The other dialects' translations (Q3). See "Q3: the other dialects" below. |
+
+### arbace.mlir.llvm
+
+From `mlir/lib/Target/LLVMIR/ModuleTranslation.cpp`:
+- `translateModuleToLLVMIR`, `prepareLLVMModule` (the module's dialect attributes, `llvm.ident`, `llvm.commandline`,
+  `llvm.dependent-libraries`);
+- the globals, aliases, ifuncs and comdats (`convertComdats`);
+- `global_ctors` and `global_dtors` (`appendToGlobalArray`, from `llvm/lib/Transforms/Utils/ModuleUtils.cpp`);
+- the function signatures with their attributes: passthrough, the int kinds, allocsize, vscale_range, memory effects,
+  `denormal_fpenv` (`DenormalFPEnv::print`), frame pointer, target cpu and features, uwtable, the kernel attributes'
+  metadata, `function_entry_count`, CodeView;
+- the bodies: blocks in dominance order and the phi nodes connected after;
+- `getLLVMConstant`, with dense and complex constants and the float types through `arbace.repr.mlir.apfloat`;
+- the module flags, `llvm.linker_options` and `named_metadata`;
+- the access groups, alias scopes (`getOrCreateAliasScope`), TBAA (`createTBAAMetadata`) and dereferenceable metadata;
+- `convertUnresolvedBlockAddress`.
+
+From `mlir/lib/Target/LLVMIR/LoopAnnotationTranslation.cpp`: the loop annotations, without their locations.
+
+From `mlir/lib/Target/LLVMIR/TypeToLLVM.cpp`: the types.
+
+From `mlir/lib/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.cpp` and the builders in
+`mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td`, the llvm dialect's operations:
+- arithmetic, casts and compares with their flags;
+- load and store with their attachments;
+- getelementptr;
+- call and invoke with argument and result attributes;
+- branches, switch and indirectbr;
+- atomicrmw, cmpxchg and fence with sync scopes;
+- `inline_asm`;
+- `blockaddress` and `blocktag`;
+- `llvm.mmra`;
+- branch weights.
+
+### arbace.mlir.llvm.ir
+
+- Types and the default DataLayout's sizes and alignments, from `llvm/lib/IR/DataLayout.cpp`.
+- Constants uniqued as in `llvm/lib/IR/Constants.cpp`.
+- Types and the module's DataLayout (Q2: the pointers' index widths, the non-integral address spaces, the program address space).
+- IRBuilder<TargetFolder>'s folds, from `llvm/include/llvm/Analysis/TargetFolder.h` and `llvm/lib/IR/ConstantFold.cpp`:
+  - the binary operators, casts, compares and select of simple constants;
+  - insertvalue and extractvalue;
+  - freeze is never folded;
+  - Q2: GEPs of constants and the binary operators of constant expressions. See "Folding" below.
+- The attribute order: `llvm/lib/IR/Attributes.cpp`'s `AttributeImpl::cmp`.
+- Constant spelling: `AsmWriter.cpp`'s `writeConstantInternal`.
+
+### arbace.mlir.llvm.writer
+
+From `llvm/lib/IR/AsmWriter.cpp`:
+- SlotTracker: the local slots, numbered before the print so that a blockaddress can name a block of another function, then
+  attribute groups (globals' then functions') and metadata slots.
+- AssemblyWriter's layout:
+  - comdats as the global objects' SetVector, the functions' first;
+  - `; preds =` at column 50;
+  - `; Function Attrs:`;
+  - named metadata, the module flags at their creation point.
+
+### arbace.mlir.llvm.tool
+
+`MlirTranslateMain.cpp`'s driver as a tool of `arbace.mlir.lit`'s table. It covers `-split-input-file` as
+`splitAndProcessBuffer` does (`mlir/lib/Support/ToolUtilities.cpp`) and a chunk's error on stderr with status 1.
+
+## The verb and the record
+
+- `bin/repr-mlir translate FILE [--split-input-file]`: the LLVM IR on stdout. A construct the port does not take yet is refused,
+  with status 3.
+- `bin/repr-mlir translate check [--record] [--only F,...] [--no-files] [--no-controls] [--outputs DIR] [--part K/N --save OUT]
+  [--judge OUT...]`: the check, `test/mlir/translate_check.ae`. Make target: `make mlir-translate-check` (with `RECORD=1`).
+- `bin/repr-mlir translate intrinsics [--record]` (Q2): `mlir/llvm-intrinsics.edn` made again from the pin and compared, with
+  its control. Make target: `make mlir-translate-intrinsics` (with `RECORD=1`).
+
+The check's level is the files of `test/Target/LLVMIR` whose RUN lines pipe `mlir-translate -mlir-to-llvmir %s` (with or without
+`-split-input-file`) into FileCheck: 285 files. Two verdicts go to `test/mlir/translate-results.edn`:
+- each section's: its output judged by `arbace.filecheck` against the section's own CHECK lines;
+- each file's: lit's run (`arbace.mlir.lit`, with `arbace.mlir.llvm.tool` as mlir-translate).
+
+Every non-pass is in a class of `test/mlir/divergences-translate.edn` (goi's format).
+
+### DECISION 633-Q1: refuse, never print a partial module
+
+When a construct is not ported, the translation refuses with no verdict. Each refusal is classed by what blocks it:
+
+| Class | Kind | Rows now |
+|---|---|---|
+| `:reader` | deferred | 0 |
+| `:other-dialects` | deferred | 690 |
+| `:llvm-constructs` | deferred | 0 |
+| `:cross-section-checks` | design | 5 |
+| `:no-check-lines` | na | 5 |
+
+Q2 removed the classes `:data-layout`, `:debug-info`, `:folding` and `:intrinsics`: what they held is ported, and no row is left
+in them. `:llvm-constructs` stays, with no row, for what the port still refuses in the llvm dialect (an intrinsic op with a
+builder of its own not ported, a target intrinsic outside the table, the folding of vectors and floats, functions in a program
+address space other than 0, and the like): a new section that meets one is classed, not lost.
+
+The alternative was to print what is translated and let FileCheck fail. That would mix "wrong" with "not done" and hide real
+failures.
+
+### DECISION 633-Q2: sections by their own CHECK lines, files by lit
+
+A section's verdict is judged against its own lines. The file's verdict is lit's. openmp-llvm.mlir#81-84 split one test's
+CHECK lines across five chunks, with `// -----` inside comments, so their section verdicts are the `:design` class
+`:cross-section-checks`. attribute-tbaa.mlir#1 joins it in Q2: its CHECK-DAG names `[[I64T]]`, which only section 0's lines
+define; the file passes under lit.
+
+The check reads FileCheck's `{LITERAL}` modifier (`CHECK{LITERAL}:`) as a directive (Q2: llvmir-le-specific.mlir).
+
+### The negative controls
+
+The controls are data, in `test/mlir/controls-translate.edn`. Q2 had twenty, all holding. Q3 adds fifteen (see "Q3's controls"), so there are now 35, and all hold.
+
+Ten positive controls must pass: nsw_nuw#0, comdat#0, llvmir#1, ifunc#0, loop-metadata#0, and since Q2 llvmir-debug#0,
+arm-neon#0, alias#2, llvmir#41, llvmir-le-specific#0.
+
+Ten negative controls must fail:
+
+| Control | Kind | What it does |
+|---|---|---|
+| `:wrong-instruction` | broken rule | `arbace.mlir.llvm/*broken*` `:instruction-mapping`: add↔sub, and→or |
+| `:wrong-linkage` | broken rule | `:linkage`: internal↔private, external→weak |
+| `:wrong-debug-line` (Q2) | broken rule | `:debug-line`: every DILocation a line further (llvmir-debug#0) |
+| `:wrong-intrinsic-name` (Q2) | broken rule | `:intrinsic-overload`: the overload types joined by `_`, not `.` (arm-neon#0) |
+| `:wrong-folding` (Q2) | broken rule | `:folding`: add, sub and xor of a constant expression with their operands swapped (alias#2) |
+| `:no-distinct-successors` (Q2) | broken rule | `:distinct-successors`: ensureDistinctSuccessors not run (llvmir#41) |
+| foreign checks | a section's output against another's CHECK lines | llvmir#1 against #2 |
+| foreign checks | same | ifunc#0 against alias#0 |
+| foreign checks | same | loop-metadata#0 against #1 |
+| foreign checks (Q2) | same | llvmir-debug#0 against #1 |
+
+The rules live in `arbace.mlir.llvm/*broken*`; the translation binds `arbace.mlir.llvm.ir/*broken*` to it, so that the debug,
+intrinsics and folding namespaces see them. A broken rule must make the subject fail, not refuse: the first intrinsic rule
+(the last overload type dropped) made two overloads one name and the port refused, so the rule became the `_` join.
+
+The data layout has no control here: `data-layout.mlir` runs with `-verify-diagnostics`, outside the check's level, and every
+other section with a `dlti.dl_spec` is blocked by omp. Its proof is by hand (see "Measured").
+
+## Q2: as built
+
+### Debug info
+
+`arbace.mlir.llvm.debug` ports `mlir/lib/Target/LLVMIR/DebugTranslation.cpp`:
+- each DI attribute's node, the recursive types' placeholders, the distinct nodes by their `DistinctAttr`;
+- `translateLoc` of every location kind, with `FusedLoc::get` (`mlir/lib/IR/Location.cpp`) and `DILocation::getMergedLocation`
+  (`llvm/lib/IR/DebugInfoMetadata.cpp`; scopes in different files are refused);
+- `translateExpression`, with `DIExpressionLegalization.cpp`'s MergeFragments applied as each expression is translated;
+- the functions' subprograms, every instruction's and phi's `!dbg`, the globals' DIGlobalVariableExpressions with the compile
+  units' globals and the subprograms' static locals;
+- `llvm.intr.dbg.value`, `dbg.declare` and `dbg.label` as `#dbg` records; the loop annotations' start and end locations.
+
+The writer prints DI nodes with AsmWriter's `writeDI*` (the fields of each kind, in their order, with their defaults) and
+numbers them in SlotTracker's operand order. A uniqued node is data and equal when its fields are; a distinct node lives in a
+registry and is referenced by id, so fields set after its creation (a compile unit's globals, a subprogram's retained nodes)
+reach every use.
+
+### Intrinsics
+
+The choice (the coordinator offered two): a table of the translation's own, `mlir/llvm-intrinsics.edn`, read from the .td files
+by `arbace.mlir.llvm.intrinsics-td` with `arbace.asm.tablegen`'s evaluator, the way `mlir/bytecode-llvm.edn` is made. Not
+`mlir/ods.edn`. The reasons:
+- the LLVM side (Intrinsics.td's names, properties and parameter attributes, which `Intrinsic::getAttributes` turns into the
+  declaration's attributes) is not ODS. It needed a table either way.
+- the MLIR side (each `LLVM_IntrOpBase` op's enum, overloaded results and operands, immargs, and whether its `llvmBuilder` is the
+  base one) comes from the same records, read in the same 25 s pass.
+- `arbace/mlir/ods.ae` and `mlir/ods.edn` stay untouched, so P2's and D4's changes there do not meet this one.
+
+The table has 735 ops (665 with the base builder, 70 with a builder of their own) and the intrinsics they name, plus every
+target-independent one. `bin/repr-mlir translate intrinsics` makes it again from the pin and compares it byte for byte, with a
+negative control: a copy with one intrinsic's memory effects changed must differ. `--record` writes it. `REPR_MLIR_LLVM_INCLUDE`
+names another `llvm/include`. `test/mlir/corpora.edn`'s `:extract` gains `llvm/include/llvm/IR/Intrinsics*.td` and the two
+CodeGen .td files they include.
+
+`arbace.mlir.llvm.intrinsics` ports, over the table:
+- `getMangledTypeStr` and `getIntrinsicNameImpl` (the overloaded names);
+- `Intrinsic::getAttributes` (IntrinsicEmitter's emitted code: the default properties, nounwind unless Throws, the memory
+  effects, the argument attributes);
+- `getOrInsertDeclaration`: declarations appended at the module's end, a function of an intrinsic's name given the
+  intrinsic's attributes under its own, as `Function`'s constructor does;
+- `Intrinsic::printImmArg` (IntrinsicEmitter's `EmitPrettyPrintArguments`, from the table's `:pretty`, each intrinsic's
+  `ArgInfo`): AsmWriter prints a comment before a constant argument of such a call, `/* (none) */ i32 0` for
+  `llvm.is.fpclass`'s mask (`printFPClassMask`). Only `is.fpclass` has one among the table's intrinsics; another printer is
+  refused. The writer puts the comment into the call's text as an item override.
+
+`arbace.mlir.llvm` ports `createIntrinsicCall` (the base builder, with immargs, access groups, alias analysis, argument and
+result attributes, fast-math flags and operand bundles), `llvm.call_intrinsic`, and by hand the builders of their own that the
+level meets: `noalias.scope.decl`, `masked.load`, `masked.gather`, `masked.store`, `masked.scatter`, the matrix intrinsics
+(`MatrixBuilder.h`), and the constrained FP intrinsics (`CreateConstrainedFPCall`: the rounding and exception MDStrings and
+`strictfp`). Any other builder of its own is refused. An intrinsic call's metadata operands are numbered before its attachments,
+as `processInstructionMetadata` does. Operand bundles are ported on calls and invokes.
+
+### Folding
+
+IRBuilder<TargetFolder>, as LLVM folds:
+- `FoldGEP`: a constant base with constant indices goes through `ConstantExpr::getGetElementPtr`'s `ConstantFoldGetElementPtr`
+  (poison and undef bases; all indices null gives the base), then `ConstantFoldConstant`'s `SymbolicallyEvaluateGEP`:
+  - the indices cast to the index type (`CastGEPIndices`);
+  - a GEP of a GEP merged;
+  - a null or integer base becomes an `inttoptr` (not for a non-integral address space);
+  - otherwise one `getelementptr i8` of the offset, inbounds inferred from a global variable's size
+    (`getPointerDereferenceableBytes`) and nuw from nusw over a non-negative offset.
+- The binary operators: `ConstantFoldBinaryInstruction`'s identities, poison, absorbers and commuting. add, sub and xor
+  (`isDesirableBinOp`) of a constant expression become a constant expression; `ConstantFoldBinaryOpOperands` drops its flags, and
+  `SymbolicallyEvaluateBinop` folds the difference of two offsets from one global. The other operators keep the instruction.
+- Refused: vector GEPs, `and` with a constant expression (its known bits), a GEP index cast that is not a ConstantInt.
+
+The oracle is by hand: `test/mlir/translate-fold.mlir` (15 GEPs, 6 operators) and `test/mlir/translate-fold.ll`, the same
+function in LLVM IR. `opt -passes=instsimplify` folds the .ll as the TargetFolder does, and its 21 store and instruction lines equal
+the translation's.
+
+### The llvm constructs
+
+- Operand bundles on `llvm.call`, `llvm.invoke` and the intrinsic calls.
+- `dense_resource` constants (`convertDenseResourceElementsAttr`): the section's builtin blob after its 4-byte alignment, as
+  ConstantDataArray or ConstantDataVector, then `buildSequentialConstant`.
+- Sparse constants, the `ElementsAttr` fallback: each element is its value or the zero.
+- The byte type (`!llvm.byte<N>` as `bN`).
+- `ensureDistinctSuccessors` (`LegalizeForExport.cpp`): a block with arguments named twice by one terminator gets a new block
+  for each later use. Two such blocks in one terminator are refused, because their order is a SmallDenseMap's.
+- A call's `addrspace(N)` (`maybePrintCallAddrSpace`), and `nofpclass` printed by its names (`FPClassTest`'s print).
+- `TypeToLLVM.cpp`'s `translate(PtrLikeTypeInterface)`: `!ptr.ptr` whose memory space is an `LLVMAddrSpaceAttrInterface`,
+  `#llvm.address_space<N>` or `#nvvm.memory_space<...>` (its enum's value, NVVMOps.td), is `ptr addrspace(N)`. ptr.mlir
+  then refuses at its first ptr op, `:other-dialects`, not with the type's error.
+
+### The data layout
+
+`translateDataLayout` (ModuleTranslation.cpp) of the module's `dlti.dl_spec`, when `llvm.data_layout` is absent:
+- the string keys in order: endianness, mangling, `P`, `G`, `A`, `S` (0 skipped), `F`, `n`;
+- the type entries in order, through MLIR's DataLayout queries:
+  - an integer's ABI and preferred alignment from `findEntryForIntegerType`'s entry (its first and last values);
+  - a float's from its own entry;
+  - a pointer's size, ABI, preferred and index from `getPointerDataLayoutEntry` (the index is the size when absent);
+- the index type skipped.
+
+The errors are MLIR's: a non-signless integer, a type outside the list, an unknown key. The module's data layout is now bound
+while the module is converted, not only while it is written, so that the folds see it.
+
+A program address space other than 0 is refused: `Function::Create` would put every function there. That refusal comes after
+the dialect attributes, so openmp-target-default-as.mlir refuses on omp first.
+
+## Measured (2026-12-08, mlir2-Q-translate with mlir2-1208 927aa2bf5 merged)
+
+**Sections: 707.**
+
+| Result | Count |
+|---|---|
+| pass | 247 |
+| fail | 5 (openmp-llvm#81-84 and attribute-tbaa#1, `:cross-section-checks`) |
+| unchecked | 5 |
+| refused | 450, all by other dialects (by the first refusal: omp 346, nvvm 68, vcix 17, gpu 10, acc 4, a module flag of another dialect 3, ptr 1, rocdl 1); none by the reader |
+
+Every section that no other dialect blocks now translates: 257 of them. 247 pass, and the other 10 are the judge's classes
+(`:cross-section-checks`, `:no-check-lines`).
+
+**Files: 285.** 45 pass, 240 refused.
+
+**Rows changed by Q2: 141** (from the record at mlir2-1208 6d621e8ff, before the merge of 927aa2bf5):
+
+| Change | Sections | Files |
+|---|---|---|
+| refused → pass | 61 | 13 |
+| refused → refused, the data layout's 66 rows now blocked by omp alone | 33 | 33 |
+| refused → fail (attribute-tbaa#1, `:cross-section-checks`) | 1 | 0 |
+
+The passes by feature, sections and files together: debug info 27, intrinsics 36 (with mmra.mlir's rocdl intrinsic), folding 6,
+dense_resource 2, operand bundles 1, the byte type 1, ensureDistinctSuccessors 1. The rows blocked only by the data layout: 0.
+
+**Rows changed by the merge of mlir2-1208 927aa2bf5** (its reader reads `llvm.intr.coro.suspend`, `gpu.launch_func` and
+`ptr.ptr_add`), 10 against Q2's record:
+- llvmir-intrinsics.mlir#0 and its file: refused (the reader) → pass;
+- gpu.mlir#0, #4-#7 and its file: the reader's refusal → `the top-level operation gpu.binary`, `:other-dialects`;
+- ptr.mlir#0 and its file: the reader's refusal → `the operation ptr.ptr_add`, `:other-dialects`. At the merge's own record it
+  was an error of the ptr type (`:error`, `:fail`), which `translate(PtrLikeTypeInterface)` removes.
+
+**Time and memory.** `--record` with files and controls: 26.3 s wall (20.2 s inside the check), peak RSS 1.57 GB
+(1,568,232 KB), under GOMEMLIMIT=2500MiB on stage 0. `bin/repr-mlir translate intrinsics`: 21 s, peak 1.32 GB.
+
+**The oracle, by hand.** Host LLVM 23.1.7, /usr/lib/llvm23/bin. The pinned sources win.
+- `llvm-as` accepted all 257 outputs of the record run, and `llvm-dis` printed all 257 back byte for byte (the ModuleID apart).
+  llvmir-intrinsics.mlir's output is what found `printImmArg`'s comment, which FileCheck's lines do not check.
+- Intrinsic declarations: in the 32 outputs that declare intrinsics, the 473 declarations equal those `llvm-as` makes itself
+  when they are removed (LLParser declares a called intrinsic with `Intrinsic::getAttributes`).
+- `printImmArg`: a hand file of four `is.fpclass` calls (masks 3, 519, 1023, 144, one through `llvm.call`) printed back by
+  `llvm-dis` byte for byte.
+- Folding: `test/mlir/translate-fold.{mlir,ll}` against `opt -passes=instsimplify`, 21 of 21 lines.
+- Data layout: data-layout.mlir's sections 0 and 1 pass the host FileCheck, and its three errors are the ones it expects. The
+  35 data layout strings that test/Target/LLVMIR's `dlti.dl_spec`s translate to are accepted by `llvm-as` and printed back
+  unchanged.
+
+## Q3: the other dialects (as built, 2026-12-08)
+
+Track Q3 (queue 633, burst 2), on `mlir2-Q-translate` after mlir2-1208 94eed29a9. It covers the other dialects'
+`LLVMTranslationDialectInterface`s, smallest first by the sections each unblocks, then OpenMP's O1. DECISION 633-Q1 holds
+throughout: a construct not ported is refused and classed, never printed partially.
+
+**The dispatch.** `arbace.mlir.llvm`'s `dialect-namespaces` maps a dialect to its namespace: nvvm, vcix, gpu, omp and ptr.
+`amending-dialects` lists the dialects whose interface has an `amendOperation`: llvm, nvvm, rocdl, omp, xevm and ptr. A
+namespace defines whichever of these hooks its interface has:
+- `convert-op!` (convertOperation);
+- `amend-module!` (amendOperation on the module, in the order of the attribute dictionary);
+- `amend-function`, which returns the changes to the function's record: `:fn-attrs`, `:cconv`, `:visibility` and `:erase`;
+- `amend-global!`;
+- `amend-op!`;
+- `param-attr` (convertParameterAttr).
+
+An amending dialect with no namespace is refused, as are its attributes. `top-level-dialects` (gpu) lists the dialects whose
+ops may sit in the module body. They are converted in the module's order after the metadata, as `convertOperation(*module)`'s
+walk does.
+
+**Builders for dialects** (in `arbace.mlir.llvm`):
+- `get-or-insert-function!`, `call-function!`, `add-global!`, and `add-function!` (with a named entry block);
+- `append-to-global-array!` (`appendToGlobalArray`);
+- `add-module-flag!` (`Module::addModuleFlag`);
+- `call-intrinsic!` (`createIntrinsicCall` by enum; a non-overloaded intrinsic declared by its own type, `intr/fixed-type`);
+- `cast!`, `binop!`, `extract-value!`, `insert-value!` and `zext-or-trunc!`, IRBuilder<TargetFolder>'s.
+
+`arbace.mlir.llvm.ir` gains `anonymous-struct!` (an unnamed identified struct, `%0`, numbered before the named ones), and the
+folder gains ptrtoint and ptrtoaddr of an inttoptr of an integer (`ConstantFoldCastOperand`, `isEliminableCastPair`'s case
+11). The writer prints a named block (an entry block called `entry`) by its name and leaves it out of the slots.
+
+| Namespace | File | What it ports |
+|---|---|---|
+| `arbace.mlir.llvm.vcix` | `arbace/mlir/llvm/vcix.ae` | `VCIXToLLVMIRTranslation.cpp` and `VCIXOps.td`'s llvmBuilders (`getXlenType`, `createVL`, the `riscv_sf_vc_*` intrinsics) |
+| `arbace.mlir.llvm.nvvm` | `arbace/mlir/llvm/nvvm.ae` | `NVVMToLLVMIRTranslation.cpp`, `NVVMOps.td`'s llvmBuilders, `NVVMDialect.cpp`'s `getIntrinsicIDAndArgs` tables, `NVVMIntrinsicUtils.cpp`'s ImmArgPrinters |
+| `arbace.mlir.llvm.gpu` | `arbace/mlir/llvm/gpu.ae` | `GPUToLLVMIRTranslation.cpp` and `SelectObjectAttr.cpp` |
+| `arbace.mlir.llvm.omp` | `arbace/mlir/llvm/omp.ae` | `OpenMPToLLVMIRTranslation.cpp`'s `amendOperation`, `convertFlagsAttr`, `convertDeclareTargetAttr` on functions; `OMPIRBuilder::createGlobalFlag` |
+| `arbace.mlir.llvm.ptr` | `arbace/mlir/llvm/ptr.ae` | `PtrToLLVMIRTranslation.cpp` |
+
+### The dialects
+
+- **NVVM** (69 sections). The interface's `amendOperation`:
+  - the kernel attributes become function attributes, and `nvvm.kernel` becomes the `ptx_kernel` convention;
+  - `nvvm.managed` adds `nvvm.annotations`;
+  - `convertParameterAttr` takes `nvvm.grid_constant`;
+  - a global's dialect attributes now pass through their dialect's `amendOperation` (before Q3 they were ignored).
+
+  The llvmBuilders of every op the corpus meets: the TMA family, mbarrier, barriers, fences, clusterlaunchcontrol, bulk copies,
+  the special registers with their ranges, the narrow float conversions (`convert.*` and `convert.f32x4.to.f{8,6,4}x4`), tcgen05
+  (alloc, commit, cp, ld, st, ld.red, shift, mma and its `.sp`, `.block_scale`, `.ws` variants), and mma.sync with its
+  `.sp`/`.block_scale` variants. The last four are MMA_SP_SYNC_INTR's first supported combination, MMA_BLOCK_SCALE_INTR,
+  MMA_SP_BLOCK_SCALE_INTR and MMA_SIGNATURE, ported with `inferOperandMMAType`. `mlir/llvm-intrinsics.edn` now holds every
+  `nvvm_*` and `riscv_sf_vc_*` intrinsic (`builder-enum-prefixes`), and `bin/repr-mlir translate intrinsics` still makes it
+  again equal. Every section of `test/Target/LLVMIR/nvvm/` passes, and so does external-func-dialect-attr#0 (`nvvm.minctasm`).
+- **VCIX** (17). `vcix.v.iv` and `vcix.v.sv`, with the xlen of the opcode's width.
+- **GPU** (9: gpu.mlir's sections). These are the target-independent parts:
+  - `gpu.module` is ignored.
+  - `gpu.binary`, through `#gpu.select_object`, picks an object by index or by target (the last equal one).
+    `embedBinaryImpl`'s `_binary` and `_module` globals are created, with the load and unload functions in `.text.startup`,
+    registered as constructor and destructor at priority 123. The offload, assembly (`mgpuModuleLoadJIT` with its `O` level),
+    bin and fatbin formats are handled.
+  - `gpu.launch_func` makes the kernel's argument struct and array and the `mgpu*` calls: cooperative, cluster or plain;
+    synchronised and destroyed unless async.
+
+  A target comparison that cannot be decided, an `A` alloca address space, and any other gpu op are refused.
+- **ROCDL's module flags** (3: rocdl-module-flags). `ModuleFlagAttrInterface`'s `#rocdl.buffer_oob_mode_flag` and
+  `tbuffer_oob_mode_flag` become `llvm.mlir.module_flag`s. `IntrinsicIntegerAttrInterface`'s `#rocdl.buffer_oob_mode` gives
+  their i32. rocdl.mlir (one section, 402 ops, `rocdl.kernel` and many builders of their own) stays refused.
+- **OpenMP, O1** (13). `amendOperation`:
+  - `omp.is_target_device`, `omp.is_gpu`, `omp.requires` and `omp.target_triples` set the configuration (the module's
+    `:omp`);
+  - `omp.flags` adds the `openmp-device` module flag (Max, on the device) and, on a GPU without `no_gpu_lib`, the five
+    `__omp_rtl_*` globals (weak_odr hidden constant i32, created before the module's globals as
+    `convertOperation(*module)` runs first);
+  - `omp.version` adds the `openmp` module flag;
+  - `omp.declare_target` on a function: on the device a `host` function is erased after its conversion (refused when another
+    op uses it), and a definition of external linkage and default visibility is made hidden.
+
+  Refused, all as dialect attributes and so classed `:other-dialects`: every omp op (O2-O6), `omp.declare_target` on a global
+  (its offload entries are O5's), and `omp.host_ir_filepath` (it reads a file's offload metadata). These pass:
+  openmp-llvm.mlir #93-#104 and omptarget-declare-target-func-visibility.mlir. #109 (only `omp.requires`) translates and has
+  no CHECK line.
+
+  The plan's other O1 items (the mutable IR, value names, `mlir/omp-runtime.edn` from OMPKinds.def, the simple runtime calls)
+  unblock no section by themselves. Every section with barrier, flush, taskwait or taskyield also has a parallel region, a
+  loop or a target, so they belong to O2 with `createParallel`.
+- **Ptr** (1: ptr.mlir). `ptr.constant` (null, or an address cast by inttoptr), `ptr_add` (GEP i8 with its no-wrap flag),
+  `ptr_diff` (ptrtoaddr, sub with nuw/nsw, the signed integer cast), load and store (atomic orderings, syncscope, volatile,
+  nontemporal, invariant, invariant_group), `type_offset` (the folded GEP of null), gather, masked_load, masked_store and
+  scatter. A negative address, and an address wider than the pointer, are refused: the attribute's APInt width is not in the
+  form.
+
+Not unblocked: **ACC** (4 sections of openacc-llvm.mlir) needs OpenMPIRBuilder's `getOrCreateIdent`,
+`getOrCreateRuntimeFunctionPtr`, `createMapperAllocas` and `emitMapperCall`, which is O2-O5's ground. rocdl.mlir is described
+above. No section of the level is blocked by ArmNeon, ArmSVE, ArmSME, AMX, X86 or XeVM. arm-neon, arm-sve, arm-sme and xevm pass,
+because their ops' builders are the base one from Q2's table. amx.mlir and x86.mlir are outside the level, because their RUN
+lines run mlir-opt's conversions first.
+
+### Q3's controls
+
+Fifteen, five dialects with three each. All hold, 35 of 35 with Q2's twenty:
+
+| Dialect | Positive | Broken rule | Foreign CHECK lines |
+|---|---|---|---|
+| VCIX | vcix-rv32#0 | `:vcix`: vcix.v.sv's scalar float and integer intrinsics exchanged | vcix-rv32#0 against #1 |
+| NVVM | nvvm/tcgen05-alloc#0 | `:nvvm`: the tcgen05 ops' CTA groups exchanged | tcgen05-alloc#0 against tcgen05-commit#0 |
+| GPU | gpu#0 | `:gpu`: a synchronous launch's stream destroyed before it is synchronized | gpu#0 against gpu#8 |
+| OpenMP | openmp-llvm#99 | `:omp`: the teams' and threads' oversubscription globals exchanged | openmp-llvm#99 against #93 |
+| Ptr | ptr#0 | `:ptr`: ptr_diff's operands exchanged | ptr#0 against openmp-llvm#99 |
+
+### Measured (2026-12-08T15:20Z, mlir2-Q-translate 58424a805)
+
+**The curve, sections passing out of 707:**
+
+| Step | Passing | Gain |
+|---|---|---|
+| Q2 | 247 | |
+| NVVM | 316 | +69 |
+| VCIX | 333 | +17 |
+| GPU | 342 | +9 |
+| ROCDL's flags | 345 | +3 |
+| OpenMP O1 | 358 | +13 |
+| Ptr | 359 | +1 |
+
+No pass was lost.
+
+**Sections: 707.**
+
+| Result | Count |
+|---|---|
+| pass | 359 |
+| fail | 5 (`:cross-section-checks`, as at Q2) |
+| unchecked | 6 (`:no-check-lines`; openmp-llvm#109 new) |
+| refused | 337: omp 331, acc 4, rocdl 1, functions in the program address space 4 (openmp-target-default-as#0, now past `omp.is_gpu`, `:llvm-constructs`) 1 |
+
+**Files: 285.** 119 pass, 166 refused: omp 162, acc 1, rocdl 1, the program address space 1, and nvvm/barrier.mlir's
+mlir-opt RUN line (`:other-tools`) 1.
+
+Unclassed: 0. `--record` wrote `test/mlir/translate-results.edn`. The check with `--outputs` took 48.7 s wall, peak RSS 1.83 GB
+(1,825,536 KB), under the guard's GOMEMLIMIT. `translate intrinsics` makes the table again equal in 48.5 s, and its control
+differs.
+
+**The oracle, by hand.** The host's `llvm-as` (23.1.7) accepts all 370 outputs of the run (pass, fail and unchecked).
+
+**The other levels.** check, eval and roundtrip load none of the files Q3 changed. Only `bin/lib/repr-mlir/translate.bash` and
+`test/mlir/translate_check.ae` require `arbace.mlir.llvm*`, and only translate reads `mlir/llvm-intrinsics.edn`. So those levels
+are unchanged by construction.
+
+## Q4: OpenMP (as built, 2026-12-08)
+
+Queue 633, track Q4, branch `mlir2-Q-translate` (worktree `.tmp/worktrees/m2-q`). It ports O2, O3 and most of O4 from the plan
+below, together with the parts of O3b (collapse, the static chunked schedule) the sections asked for. Everything is ported at
+the pin: `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp`, `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp`,
+the parts of `llvm/lib/Transforms/Utils/CodeExtractor.cpp` that the outlining calls, and the parts of `BasicBlockUtils` and
+`IR/BasicBlock.cpp` the builder uses. O5 (target offloading) and O6 (the loop transformations) are not started.
+
+### The files
+
+| File | Lines | What |
+|---|---|---|
+| `arbace/mlir/llvm/omp_kinds.ae` | 259 | `arbace.mlir.llvm.omp-kinds`: a reader of `OMPKinds.def`'s macros and `Attributes.td`'s attribute names; makes and checks the table |
+| `mlir/omp-runtime.edn` | 233 | the table: 9 struct types, 192 runtime functions with their types and attribute sets, the ident flags, the cancel kinds and the proc_bind kinds |
+| `arbace/mlir/llvm/cfg.ae` | 345 | the mutable IR (below) |
+| `arbace/mlir/llvm/ompb.ae` | 2,609 | OpenMPIRBuilder: `arbace.mlir.llvm.ompb` |
+| `arbace/mlir/llvm/omp.ae` | 1,732 | the omp dialect's interface: O1's `amendOperation`, and `convertOperation` for the constructs |
+
+`bin/repr-mlir translate omp-runtime [--record]` makes the table from the pinned `OMPKinds.def` and `Attributes.td`, the same
+way `translate intrinsics` makes `mlir/llvm-intrinsics.edn`. Without `--record` it checks the committed table against the
+table made again, and it checks that a control (the table with one value changed) differs. The pin's LLVM headers are under
+`llvm/include`. When the shared tree lacks them, `REPR_MLIR_LLVM_INCLUDE` names them. `ompb`'s `getOrCreateRuntimeFunction`
+declares from the table. It adds `addAttributes`, with TargetLibraryInfo's integer extensions by triple.
+
+**The mutable IR (`arbace.mlir.llvm.cfg`).** It works on the module's data, as LLVM's API does:
+- Each block keeps its instructions in an ArrayList and a use list of its predecessors, newest first, as LLVM keeps it.
+- The builder's insertion point is `[block before-id]`. `resolve-ip` makes a saved point follow its instruction into the block
+  that holds it now, as an `InsertPoint` does.
+- It provides splitBasicBlock (`split-block!`, `split-bb!`), splice, moveBefore, eraseFromParent,
+  User::replaceUsesOfWith (`replace-uses-in!`), replaceSuccessorsPhiUsesWith and MergeBlockIntoPredecessor.
+- A replaced use is the record's `:repl`, which the writer applies.
+- Locals are named by ValueSymbolTable's uniquing, so `omp_loop.header`, `omp_loop.header2` and so on come out as LLVM writes
+  them.
+
+**OpenMPIRBuilder (`ompb`), by part:**
+- runtime functions; source location strings and `%struct.ident_t` idents, as private unnamed globals numbered in LLVM's order;
+  thread ids; barrier, flush, taskwait and taskyield;
+- the finalization stack and `finalize()`;
+- outlining, which is CodeExtractor's extractCodeRegion as finalize() calls it: inputs in LLVM's order, aggregate arguments,
+  one exit or none, allocas hoisted. Regions that CodeExtractor would reject are refused, each by name;
+- `createParallel` with hostParallelCallback, which emits `__kmpc_fork_call` (with an if clause, `__kmpc_fork_call_if`),
+  `__kmpc_push_num_threads`, `__kmpc_push_proc_bind`, and `.omp_par` functions;
+- canonical loops: CanonicalLoopInfo, createLoopSkeleton, createCanonicalLoop and calculateCanonicalLoopTripCount;
+- collapseLoops: redirectTo, redirectAllPredecessorsTo, and removeUnusedBlocksFromParent's DeleteDeadBlocks;
+- worksharing loops: applyWorkshareLoop with the static, static chunked (the omp_dispatch loop) and dynamic schedules, and
+  ordered loops;
+- createDistribute; reductions (createReductions on the host, the reduction function, the critical lock);
+- inlined regions: master, masked, critical, single with copyprivate, ordered, scope;
+- atomics: read, write, update, capture and compare, with AtomicInfo's libcalls for structs;
+- tasks: createTask, createTaskgroup and the dependences. IRBuilder's CreateMalloc and CreateFree hold the context struct of a
+  task's or taskloop's private values (MLIR's TaskContextStructManager, `omp.task.context_ptr`);
+- createTeams, applySimd's access groups and loop metadata, and the task reductions' helpers;
+- createTaskloop, with its duplication function and the bounds' fake values.
+
+**The translation (`omp.ae`).** It is OpenMPToLLVMIRTranslation's `convertOperation` for these ops: omp.parallel, wsloop,
+loop_nest, sections, single, master, masked, critical, ordered, ordered.region, scope, atomic.read, write, update, capture
+and compare, task, taskgroup, taskwait, taskyield, barrier, flush, teams, distribute, simd, taskloop.context and
+taskloop.wrapper. These come with the clauses' helpers:
+- private variables: PrivateVarsInfo, allocate, initialize, copy the firstprivate ones with their barrier, clean up;
+- reductions: by value and by reference, the declare_reduction regions inlined, task reductions with
+  `__kmpc_taskred_modifier_init` and `__kmpc_taskred_init`;
+- the linear clause, through LinearClauseProcessor;
+- regions: inlineConvertOmpRegions, and the scope of an isolated region's values.
+
+### The curve
+
+The omp files are the 163 files in which a section uses omp; they have 356 sections. Each step's run was compared with the one
+before, and no section that passed was lost.
+
+| Commit | Step | omp sections passing |
+|---|---|---|
+| d1f88f702 | Q3's end (O1) | 12 |
+| c04690fb2 | O2: the builder's base, createParallel and outlining | 16 |
+| b6ed5ce68 | O2: the private clause | 23 |
+| b5e35d42d | O3: wsloop and loop_nest, static and dynamic schedules | 53 |
+| f1b7837a6 | O3: the reductions of parallel and wsloop | 69 |
+| 35df42663 | O4: the inlined constructs (master, masked, critical, single, sections, scope) | 90 |
+| 6650ecb16 | O4: ordered, the atomics on scalars | 104 |
+| fdab88b56 | O4: the atomics complete (structs by libcalls, compare) | 115 |
+| 272e0e3bf | O4: tasks, taskgroup, dependences | 134 |
+| 3b11ab0b6 | O4: teams | 145 |
+| 8e9e03c35 | O4: distribute | 151 |
+| 4aef36586 | O4: simd | 160 |
+| d1ebe085f | O4: the linear clause | 170 |
+| 75dbd5fef | O4: task reductions | 182 |
+| 2fd559271 | O4: taskloop | 203 |
+| aa22f3e55 | O3b: collapse | 209 |
+| aa22f3e55 | O3b: the static chunked schedule | 215 |
+
+The whole check, 707 sections:
+
+| Commit | Sections passing | Files passing |
+|---|---|---|
+| d1f88f702 (Q3) | 359 | 119 |
+| c04690fb2 | 363 | 120 |
+| 6650ecb16 + mlir2-1208 | 451 | (not run) |
+| 1669d406c | 462 | (not run) |
+| 75dbd5fef (recorded at 74cc03676) | 530 | 160 |
+| 2fd559271 | 551 | 176 |
+| aa22f3e55 (mlir2-1208 408e09002 merged) | 563 | 178 |
+
+### The controls
+
+Every step has three controls. The positive control passes. The broken-rule control fails under `:omp`. Its subject's CHECK
+lines name the very thing that step's break point changes, so the control fails through its own break point, whatever the
+others change. The foreign-CHECK control judges the subject against another section's CHECK lines, and fails.
+
+There are 42 new controls, 14 steps of three; all 77 controls of the check hold.
+
+| Step | Positive (subject) | `:omp`'s break point | Foreign CHECK lines |
+|---|---|---|---|
+| O2 | openmp-llvm#0 | every barrier made a cancellation barrier | #1 |
+| O3 | openmp-llvm#12 | a dynamic schedule without its nonmonotonic modifier | #13 |
+| reductions | openmp-reduction-init-arg#0 | `__kmpc_reduce` and `_nowait` exchanged | openmp-reduction-array-sections#0 |
+| inlined | openmp-llvm#42 | critical's lock named without `_user_` | #2 |
+| atomics | openmp-llvm#63 | atomicrmw add and sub exchanged | #64 |
+| tasks | openmp-llvm#79 | a tied task's flag 0 | #108 |
+| teams | openmp-teams#2 | `__kmpc_fork_teams`' argument count off by one | #0 |
+| distribute | openmp-llvm#110 | a distribute's static loop unordered | #111 |
+| simd | openmp-llvm#23 | vectorize.enable before the parallel accesses | #24 |
+| linear | openmp-llvm#24 | the linear update's operands exchanged | #4 |
+| task reductions | openmp-taskgroup-task-reduction#0 | the taskred entry's flags 1 | openmp-reduction-task-modifier#1 |
+| taskloop | openmp-taskloop#0 | `__kmpc_taskloop`'s nogroup 0 | openmp-taskloop-grainsize#0 |
+| collapse | openmp-llvm#43 | the collapsed trip count's product without nuw | #44 |
+| static chunked | openmp-dist_schedule#0 | a distribute's chunked schedule initialized twice (CHECK-NOT) | openmp-llvm#9 |
+
+### Measured (2026-12-08T18:12Z, mlir2-Q-translate aa22f3e55, with mlir2-1208 408e09002 merged)
+
+**Sections: 707.**
+
+| Result | Count |
+|---|---|
+| pass | 563 |
+| fail | 6, all `:cross-section-checks`: attribute-tbaa#1 as before, openmp-llvm#81-#85 |
+| unchecked | 6, all `:no-check-lines` |
+| refused | 132: omp 126, acc 4, rocdl 1, the program address space 1 |
+
+openmp-llvm#81-#84 were fails before Q4. #85 now translates, and its CHECK lines use `DEP_ARR_ADDR4` from an earlier
+section.
+
+**Files: 285.** 178 pass, 107 refused.
+
+**The proofs.**
+- Unclassed: 0. `--record` exited 0, wrote `test/mlir/translate-results.edn`, and all 77 controls hold.
+- A plain run with `--outputs` took 51.6 s wall under the guard's GOMEMLIMIT. The host's `llvm-as` (23.1.7) accepts all 575 of
+  its outputs (pass, fail and unchecked). Every step's omp-files run was also checked by llvm-as, and every output was clean.
+- `translate omp-runtime` makes the table again, equal, in 102 ms, and its control differs.
+- `translate intrinsics` makes the table again, equal, in 26.3 s, and its control differs.
+- The host's FileCheck (23.1.7) was run by hand on each of the 215 omp sections that pass in the last omp-files run (aa22f3e55),
+  against the pinned test file's section. It passes all 215.
+
+**What omp still refuses (126 sections).** By the refusal's message:
+- **O5, target offloading: 96.**
+  - omp.target on the host: 38.
+  - Constructs on the target device: 35. That is omp.target 29, wsloop 2, and parallel, teams, alloc_shared_mem and
+    groupprivate 1 each. Their builders' device paths (`applyWorkshareLoopTarget`, targetParallelCallback, the device's
+    runtime) are not ported.
+  - target_data: 12.
+  - The declare_target globals' offload entries: 7.
+  - target_enter_data: 2.
+  - target_update: 1.
+  - A SPIR-V module's runtime calls: 1.
+- **O6: 10.** omp.canonical_loop and the loop transformations. `omp.loop_nest`'s tile sizes are refused too.
+- **allocate_dir: 6.**
+- **Cancellation: 6.** omp.cancel 3, cancellation_point 2, a cancellable wsloop 1.
+- **O4b's rest: 6.**
+  - A simd loop's if clause (createIfVersion): 2.
+  - A simd loop's aligned variables: 1.
+  - Task affinity: 1.
+  - A taskloop's collapse: 1.
+  - A teams reduction that a distribute may capture: 1.
+- **Others: 2.** omp.threadprivate (createCachedThreadPrivate) 1, and omp.groupprivate on the host 1.
+- acc is not ported (4 sections: acc.create, getdeviceptr, update_device, copyin). Its translation runs on OpenMPIRBuilder's
+  target data mapping (createTargetData, the offload arrays and the mapper calls). That is O5's ground, not O2-O4's.
+
+## Q5: OpenMP's target offloading, and acc (as built, 2026-12-09)
+
+Queue 633, track Q5, branch `mlir2-Q-translate` (worktree `.tmp/worktrees/m2-q`). It ports O5 from the plan below: the target
+data mapping, target regions on the host, the declare_target globals, the user-defined mappers, and the kernel on the target
+device. It also ports OpenACC's four sections, which run on the same data mapping. Everything is ported at the pin:
+- `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp`: convertOmpTargetData, convertOmpTarget,
+  convertDeclareTargetAttr, the map helpers (collectMapDataFromMapOperands, genMapInfos), createDeviceArgumentAccessor,
+  initTargetDefaultAttrs and initTargetRuntimeAttrs, getOrCreateUserDefinedMapperFunc;
+- `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp`: createTargetData, emitOffloadingArrays, createTarget, emitTargetCall,
+  emitKernelLaunch, emitTargetTask, createOutlinedFunction, createTargetInit and createTargetDeinit,
+  registerTargetGlobalVariable, createOffloadEntriesAndInfoMetadata, emitUserDefinedMapper;
+- `mlir/lib/Target/LLVMIR/Dialect/OpenACC/OpenACCToLLVMIRTranslation.cpp`: acc.data, enter_data, exit_data and update.
+
+### The files
+
+| File | Lines (Q4's end) | What changed |
+|---|---|---|
+| `arbace/mlir/llvm/ompb.ae` | 3,767 (2,609) | the target data mapping, createTarget on the host and on the device, the offload entries, the mappers |
+| `arbace/mlir/llvm/omp.ae` | 2,657 (1,732) | omp.target, target_data, enter, exit, update, declare_target and declare_mapper |
+| `arbace/mlir/llvm/acc.ae` | 226 (new) | `arbace.mlir.llvm.acc`: the OpenACC dialect's interface |
+| `arbace/mlir/llvm/debug.ae` | 653 (626) | the kernel's `dyn_ptr` variable |
+| `arbace/mlir/llvm/omp_kinds.ae`, `mlir/omp-runtime.edn` | 261, 233 | AllocKindAttr written as `Attribute::getAsString` writes it, `allockind("alloc,uninitialized")`; the table made again |
+
+### The curve
+
+The omp files, 356 sections, before and after each step. No step lost a section that passed before.
+
+| Commit | Step | omp sections passing |
+|---|---|---|
+| aa22f3e55 | Q4's end | 215 |
+| 1917e860f | the target data mapping on the host: target_data, enter, exit, update | 228 |
+| 71da795c3, 6419a39c3 | acc (openacc-llvm #0-#3); target regions on the host (the outlined function, the kernel launch, the fallback, the if clause, the offload entries, `.requires`) | 251 |
+| b6b82b0a9 | a target region's private clause, host_eval, has_device_addr | 260 |
+| e7ced9a66 | emitTargetTask: nowait and depend | 264 |
+| f74e0d012 | target regions in functions with debug info | 267 |
+| 9613141f7 | omp.declare_target on the host's globals | 269 |
+| 49725fe44 | user-defined mappers (`.omp_mapper.NAME`) | 271 |
+| c67c66001 | the kernel on the target device | 278 |
+
+The whole check: 563 of 707 sections and 178 of 285 files at aa22f3e55. Now it is 626 sections and 226 files, at 911bde93a
+(c67c66001 with mlir2-1208 040da55e8 merged), recorded at 2657292df.
+
+### The device side
+
+`omp.target` on a target device (`omp.is_target_device`) builds the kernel as the pin does:
+- **The outlined function.** A non-pointer input becomes i64. `KERNEL_exec_mode` (weak protected i8) goes in
+  `llvm.compiler.used`. `createTargetInit` comes at the entry, then the splits to `user_code.entry`, `outlined.body` and
+  `target.exit`. `createTargetDeinit` comes before the return. The constant-count allocas are raised into the entry block at
+  finalize (raiseUserConstantDataAllocasToEntryBlock).
+- **createTargetInit.**
+  - The kernel and dynamic environments are `KERNEL_kernel_environment` and `KERNEL_dynamic_environment`, weak_odr protected.
+    The configuration holds the generic state machine, the mode and the thread and team bounds.
+  - The bounds' attributes: `omp_target_thread_limit`, `amdgpu-flat-work-group-size` or `nvvm.maxntid`, `omp_target_num_teams`
+    and the maximum number of workgroups or cluster rank. The grid's default workgroup size is AMDGPU's 256 or NVPTX's 128.
+  - `exec_user_code`'s branch to `user_code.entry` or `worker.exit`.
+- **The kernel itself.**
+  - Linkage weak_odr, visibility protected.
+  - Calling convention `amdgpu_kernel` or `ptx_kernel`.
+  - On a GPU (`omp.is_gpu`), the entry's attributes `kernel`, `uniform-work-group-size` (amdgcn) and `mustprogress`. A device
+    that is not a GPU writes `.offloading.entry` as the host does. `.requires` is the host's alone.
+- **createDeviceArgumentAccessor.** Each input is found by its map:
+  - by reference, an alloca in the alloca address space, cast to the program's, stored, then loaded at the preferred alignment
+    with `!align` for a pointer;
+  - by copy, the stored copy;
+  - the shared-memory path, `__kmpc_alloc_shared` and `__kmpc_free_shared`, when a generic kernel's use of the block argument
+    needs it (allocaUsesRequireSharedMem).
+- **initTargetDefaultAttrs on the device.** The teams' and parallel's clauses are read in the region. The kernel type sets the
+  exec flags: bare 0, generic 1, spmd 2, spmd_no_loop 6.
+- **FixupDebugInfoForOutlinedFunction.** On the device it adds the artificial `dyn_ptr` parameter variable, declared in the
+  entry block.
+
+**The address spaces.** A new OpenMP global takes the data layout's globals address space when it names none, as
+`new GlobalVariable(M, ...)` does (Globals.cpp:595-597). AMDGPU's `G1` puts it in addrspace(1). getOrCreateIdent casts the
+string's pointer inside the ident's initializer, and casts the ident to IdentPtr. The environments are cast likewise. emitUsed
+casts its values to `ptr`. All of these are `ptr addrspacecast (ptr addrspace(1) @N to ptr)` in the output, as the pin writes
+them.
+
+Every operation in a kernel other than the target region's own is refused on the device by name: omp.parallel, teams, wsloop,
+simd, groupprivate, alloc_shared_mem. So are a declare_target global on the device (handleDeclareTargetMapVar) and a target
+region's depend clause there.
+
+**The GPU reductions** are classed `:gpu-reductions` (`:deferred`, 10 sections by id). On a GPU, `createReductions` hands every
+reduction to `createReductionsGPU` (OMPIRBuilder.cpp:4968). That and its helpers are OMPIRBuilder.cpp:3173-4960, about 1,800
+lines of C++ from shuffleAndStore to createReductionsGPU. The sections are allocatable_gpu_reduction, allocatable_gpu_reduction_teams,
+omptarget-device-shared-memory, omptarget-multi-block-reduction, omptarget-multi-reduction,
+omptarget-teams-distribute-reduction-array-descriptor #0 and #1, omptarget-teams-distribute-reduction, omptarget-teams-reduction
+and openmp-target-private-shared-mem. Each kernel holds a reduction under `omp.is_gpu`. Five refuse at the reduction; the other
+five refuse earlier, at the device's parallel or teams, or at the private variable's address space.
+
+### The controls
+
+Each step has the three controls Q4's have. There are 27 new ones, 9 steps of three; all 104 controls of the check hold.
+
+| Step | Positive (subject) | `:omp`'s break point | Foreign CHECK lines |
+|---|---|---|---|
+| target data | omptarget-llvm#0 | the mappers array's element by i32 indices | #1 |
+| acc | openacc-llvm#0 | acc's mapper call on device 0 | #1 |
+| target on the host | omptarget-region-llvm#0 | the kernel launch's branch arms exchanged | omptarget-if#0 |
+| host_eval | openmp-target-launch-host#0 | the teams' host-evaluated thread_limit dropped | openmp-teams-clauses-trunc-ext#0 |
+| target task | omptarget-depend-host-only#0 | the undeferred target task completed before its proxy's call | omptarget-nowait-host-only#0 |
+| debug info | omptarget-debug-var-2#0 | the outlined function's variables numbered from 0 | omptarget-debug2#0 |
+| declare_target | omptarget-declare-target-llvm-host#0 | a link variable's reference pointer registered as To | omptarget-declare-target-to-host#0 |
+| mappers | omptarget-llvm#9 | the mapper's alloc and to map types swapped | omptarget-mapper-combined-entry#0 |
+| device | omptarget-region-device-llvm#0 | `__kmpc_target_init`'s branch arms swapped | omptarget-byref-bycopy-generation-device#0 |
+
+### Measured (2026-12-09T07:43Z, mlir2-Q-translate 2657292df: 911bde93a's run)
+
+**Sections: 707.**
+
+| Result | Count |
+|---|---|
+| pass | 626 |
+| fail | 6, all `:cross-section-checks` as before |
+| unchecked | 7, all `:no-check-lines`: omptarget-debug-record-pos#0 is new (its RUN line has no FileCheck) |
+| refused | 68: omp 67, rocdl 1 |
+
+**Files: 285.** 226 pass, 59 refused.
+
+**The proofs.**
+- Unclassed: 0. The whole run, saved, took 57.6 s under the guard. `--record --judge` recorded it, ran the controls on the
+  tree, exited 0, and all 104 controls hold.
+- Against aa22f3e55's record: 63 sections went from refused to pass and 1 from refused to unchecked; 48 files went from
+  refused to pass. None is worse.
+- The host's `llvm-as` (23.1.7) accepts all 639 outputs.
+- The host's FileCheck (23.1.7) was run by hand on every one of the 626 passing sections, against the pinned file's section,
+  and passes all 626. llvmir-debug's sections 1-21 were run with the file's prefixes, `CHECK,RECORDS`, with unused prefixes
+  allowed.
+- Each step's omp-files run was compared with the step before (no loss), checked by llvm-as, and FileChecked by hand.
+- `translate omp-runtime` makes the table again, equal, and its control differs.
+
+**What omp still refuses (67 sections).** Of the 100 sections Q4 counted for O5 and acc, 63 pass now, 1 is unchecked, and
+36 are refused:
+- **O5's device side: 33.**
+  - Operations inside a kernel: omp.teams 8, parallel 7, wsloop 2, groupprivate 2, simd 1, alloc_shared_mem 1.
+  - A teams reduction on a GPU: 5 (with the five above, the 10 of `:gpu-reductions`).
+  - omp.declare_target's globals on the device: 5.
+  - A private variable's addrspacecast: 1.
+  - A SPIR-V module's runtime calls: 1.
+- **Outlining a region of a function with debug info: 3.** These are fixupDebugInfoPostExtraction, CodeExtractor's part:
+  omptarget-debug-147063, omptarget-debug-nowait and omptarget-parallel-llvm-debug. Each is a parallel region inside a host
+  target region in a function with debug info.
+- **The rest, as Q4 left them: 31.**
+  - O6, omp.canonical_loop: 10.
+  - allocate_dir: 6.
+  - Cancellation: 6.
+  - O4b's rest: 5.
+  - The teams reduction a distribute may capture: 1.
+  - omp.threadprivate: 1.
+  - omp.groupprivate on the host: 1.
+  - The program address space 4 (openmp-target-default-as): 1.
+
+## Limits known
+
+- Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. A custom kind
+  registered at first use in LLVM sorts after them here, in the table's place. No test met a difference.
+- No verifier runs on the produced module. MLIR's own verifier errors come from `arbace.mlir.verify` (track M), not here.
+- The data layout's effects reach sizes, alignments, index widths and the folds. A program address space other than 0 is
+  refused. The alloca and global address spaces (`A`, `G`) only matter to the OpenMP translation. Q4 refuses an OpenMP value
+  that would need an addrspacecast, except task_reduction's and in_reduction's originals, which it casts as MLIR does. Q5
+  casts as the pin does: the kernel's arguments (alloca to program address space), the idents, the source location strings,
+  the kernel environments and `llvm.compiler.used`'s values (globals to the default target address space). It still refuses
+  a private variable's cast on the device.
+
+## What is left (where the next part starts)
+
+1. The other dialects' `LLVMTranslationDialectInterface`s. Q3 ported NVVM, VCIX, GPU (target-independent), ROCDL's module flags,
+   Ptr and OpenMP's O1. Q4 ported OpenMP's O2-O4 and O3b's collapse and static chunked schedule. Q5 ported O5's host side,
+   the kernel on the device and acc. Still left:
+   - O5's device side inside a kernel (33 sections): the device's parallel (targetParallelCallback, `__kmpc_parallel_60`),
+     teams, wsloop (applyWorkshareLoopTarget), simd, groupprivate and alloc_shared_mem, declare_target globals on the device;
+     then the GPU reductions (`:gpu-reductions`, 10, OMPIRBuilder.cpp:3173-4960);
+   - fixupDebugInfoPostExtraction (3);
+   - O6 (canonical_loop and the loop transformations, 10);
+   - allocate_dir (6), cancellation (6), O4b's rest (6), threadprivate and groupprivate (2). See "Q5: OpenMP's target
+     offloading, and acc", "What omp still refuses".
+   - rocdl.mlir's builders (1).
+2. What `:llvm-constructs` would hold: the intrinsic ops with a builder of their own beyond the ported ones, the folding of
+   vectors and floats, functions in a non-zero program address space.
+3. The import direction (`--import-llvm`) is track R's.
+
+## The OpenMP translation: a plan (survey only, Q2 item 5)
+
+**What it blocks.** A section is blocked by omp alone when its ops and dialect attributes, besides llvm's and builtin's, are only
+omp's. fir's and adapt's module attributes are ignored, because no translation interface reads them. Counted over the
+record's refused sections, by walking their forms:
+- **346 sections** and **164 files** are blocked by omp alone. For 4 of those files, their other non-passing sections are the
+  judge's classes.
+- 104 sections are blocked by other dialects (nvvm, vcix, gpu, acc, ptr, rocdl); none by the reader (the census again at
+  the merge of mlir2-1208 927aa2bf5: the same 346 and 164).
+
+The 346, by family:
+
+| Family | Sections |
+|---|---|
+| target offloading and device code | 104 |
+| loops (wsloop, loop_nest, simd, distribute, the loop transformations) | 94 |
+| other host constructs (parallel, sections, single, critical, ...) | 59 |
+| tasks and taskloop | 56 |
+| atomics | 24 |
+| module attributes only | 9 |
+
+The 57 omp ops these sections use, with the number of sections using each: terminator 243, yield 188, loop_nest 129,
+parallel 82, map.info 79, wsloop 79, target 76, private 67, declare_reduction 54, teams 34, task 27, simd 26, distribute 24,
+taskloop.context 24, taskloop.wrapper 24, atomic.update 15, taskgroup 14, map.bounds 13, atomic.read 12, target_data 12, sections 11, canonical_loop 10,
+new_cli 10, and 34 more under 10.
+
+**What is to port.** All at the pin:
+
+| Source | Lines |
+|---|---|
+| `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` | 9,775 |
+| `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` | 12,943 |
+| `OMPIRBuilder.h` | 4,577 |
+| `OMPKinds.def` (370 runtime entries: types, functions, attributes) | 1,435 |
+| `llvm/lib/Transforms/Utils/CodeExtractor.cpp` | 2,167 |
+
+Beyond those come parts of `BasicBlockUtils`, `Cloning`, `UnrollLoop` and `LoopPeel`, and the analyses they ask for:
+DominatorTree, LoopInfo, ScalarEvolution, CodeMetrics.
+
+**What the port needs that the llvm dialect's did not.**
+1. **A mutable IR.** OpenMPIRBuilder builds with insertion points. It splits blocks, moves instructions and blocks, replaces
+   uses, and in `finalize()` outlines regions into new functions with CodeExtractor (inputs, outputs, aggregate arguments). The
+   translation's module-as-data needs LLVM's API: blocks with parents, `splitBasicBlock`, `moveBefore`,
+   `replaceAllUsesWith`, use lists and predecessors. Then OMPIRBuilder can be ported function for function.
+2. **Names.** OpenMPIRBuilder names its values and blocks (`omp.par.entry`, `omp_loop.header`, `.omp_par`, ...), and the CHECK
+   lines read them. The writer needs LLVM's ValueSymbolTable uniquing (`name1`, `name2`, ...) beside today's numbered slots.
+3. **The runtime's table.** `__kmpc_*` and `__tgt_*` declarations with their types and attributes, generated from
+   `OMPKinds.def` by a reader of its macros, the way `mlir/llvm-intrinsics.edn` is made: `mlir/omp-runtime.edn`, with a
+   `--record` verb and a control. The oracle: host clang 23 `-fopenmp` declares the same runtime functions through
+   OpenMPIRBuilder's `getOrCreateRuntimeFunction`.
+4. **The configuration.** `amendOperation` for `omp.flags`, `omp.is_target_device`, `omp.is_gpu`, `omp.requires`,
+   `omp.version`, `omp.target_triples` and `omp.declare_target`: OpenMPIRBuilderConfig, the module flags, the `__omp_rtl_*`
+   globals, and the ident strings and `%struct.ident_t` globals of every runtime call.
+
+**Stages.** Each stage is a track of this burst's size, judged by the same check and record, with its controls and the host
+`llvm-as`/`llvm-dis`:
+- **O1. The base.** The mutable IR, names, the runtime table, the configuration, and the simple runtime calls (barrier, flush,
+  taskwait, taskyield). Rows: the 9 attribute-only sections, a handful more.
+- **O2. Parallel.** CodeExtractor and `finalize()`, then `createParallel` with privatization (`omp.private`) and reductions
+  (`createReductions`). It is the first big unlock (parallel is in 82 sections).
+- **O3. Loops and the host constructs.** `createCanonicalLoop`, `applyWorkshareLoop` (static, dynamic and ordered schedules),
+  simd (its loop metadata), distribute, sections, single, critical, masked, master, ordered, scope, cancel. Rows: about 150.
+- **O4. Atomics and tasks.** `createAtomicRead`, `Write`, `Update`, `Capture` and `Compare` (atomicrmw, or a cmpxchg loop), then
+  `createTask` and taskloop with depend clauses and affinity. Rows: about 80.
+- **O5. Target offloading.** The host's offload arrays, kernel arguments, offload entries and `omp_offload.info`; the device's
+  kernels (`__kmpc_target_init` and `deinit`, the kernel environment, the AMDGPU and NVPTX conventions), GPU reductions, and
+  `target_data`, `enter`, `exit` and `update`. Rows: about 104.
+- **O6. The loop transformations.** tile, fuse and unroll, through ScalarEvolution and UnrollLoop. Rows: about 7.
+
+**Risks.**
+- CodeExtractor's argument order and the outlined functions' names must match LLVM's exactly.
+- The target stages need the AMDGPU and NVPTX data layouts and conventions, which today pass only as strings.
+- The omp tests run with `-verify-diagnostics` (`openmp-llvm-invalid.mlir`) are outside this level.

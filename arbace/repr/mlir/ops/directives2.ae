@@ -1,0 +1,120 @@
+(ns arbace.repr.mlir.ops.directives2
+  "Custom directives of other dialects that ML7's print check reads (queue 633 track E2b; doc/mlir/ASMPRINTER.md): hand ports
+  at llvmorg-23.1.5 of mlir/lib/Dialect/IRDL/IR/IRDL.cpp's parseSingleBlockRegion and printSingleBlockRegion,
+  parseNamedValueList, parseNamedValueListWithVariadicity (parseNamedValueListImpl, parseValueWithVariadicity) and their
+  printers, parseAttributesOp and printAttributesOp,
+  mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp's parseSymbolVisibility and printSymbolVisibility, and (queue 633, P2)
+  mlir/lib/Dialect/GPU/IR/GPUDialect.cpp's parseAllReduceOperation and printAllReduceOperation, registered with
+  register-directive! for the format engine (arbace.repr.mlir.format). Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as at]
+            [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+(defn- parse-single-block-region
+  ;; IRDL.cpp: parseSingleBlockRegion: an optional region; an empty one gets a single empty block
+  [p & _]
+  (let [r (asm/parse-optional-region p [])]
+    [(if (and r (seq (rest r))) r (list 'region (list 'block nil [])))]))
+
+(defn- print-single-block-region
+  ;; IRDL.cpp: printSingleBlockRegion: the region unless its first block is empty
+  [q _op r]
+  (when (seq (drop 3 (second r)))
+    (asm/print-region q r)))
+
+(defn- variadicity [v] (list 'dialect-attr "irdl" "variadicity" {:value v}))
+
+(defn- parse-named-value-list-impl
+  ;; IRDL.cpp: parseNamedValueListImpl: `(` (bare-id `:` (single|optional|variadic)? ssa-value),* `)`
+  "[operands names variadicities] (variadicities nil without `with-variadicity`)."
+  [p with-variadicity]
+  (let [items (asm/parse-comma-separated-list
+               p :paren
+               (fn []
+                 (let [nm (asm/parse-keyword p)]
+                   (asm/parse-colon p)
+                   (let [v (when with-variadicity
+                             (variadicity (or (asm/parse-optional-keyword p ["single" "optional" "variadic"]) "single")))]
+                     [(asm/parse-operand p) nm v]))))]
+    [(mapv first items) (mapv second items)
+     (when with-variadicity (list 'dialect-attr "irdl" "variadicity_array" {:value (mapv #(nth % 2) items)}))]))
+
+(defn- print-named-value-list-impl
+  ;; IRDL.cpp: printNamedValueListImpl
+  [q operands names variadicities]
+  (let [vs (when variadicities (:value (nth variadicities 3)))]
+    (asm/print-string q "(")
+    (doseq [[i o] (map-indexed vector operands)]
+      (when (pos? i) (asm/print-string q ", "))
+      (let [nm (nth names i)]
+        (asm/print-string q (str (if (and (seq? nm) (= 'str (first nm))) (second nm) nm) ": ")))
+      (when vs
+        (let [v (:value (nth (nth vs i) 3))]
+          (when (not= "single" v) (asm/print-string q (str v " ")))))
+      (asm/print-operand q o))
+    (asm/print-string q ")")))
+
+(defn- parse-attributes-op
+  ;; IRDL.cpp: parseAttributesOp: `{` (attribute `=` ssa-value),* `}` or nothing
+  [p & _]
+  (if (asm/parse-optional-lbrace p)
+    (let [items (asm/parse-comma-separated-list p :none (fn [] (let [a (asm/parse-attribute p)] (asm/parse-equal p) [(asm/parse-operand p) a])))]
+      (asm/parse-rbrace p)
+      [(mapv first items) (mapv second items)])
+    [[] []]))
+
+(defn- print-attributes-op
+  ;; IRDL.cpp: printAttributesOp
+  [q _op operands names]
+  (when (seq names)
+    (asm/print-string q "{")
+    (doseq [[i nm] (map-indexed vector names)]
+      (when (pos? i) (asm/print-string q ", "))
+      (asm/print-attribute q nm)
+      (asm/print-string q " = ")
+      (asm/print-operand q (nth operands i)))
+    (asm/print-string q "}")))
+
+(defn- parse-symbol-visibility
+  ;; MLProgramOps.cpp: parseSymbolVisibility
+  [p & _]
+  (let [v (asm/parse-optional-keyword p ["public" "private" "nested"])]
+    (when-not v (c/emit-error! p (c/current-location p) "expected 'public', 'private', or 'nested'"))
+    [v]))
+
+(defn- print-symbol-visibility
+  ;; MLProgramOps.cpp: printSymbolVisibility
+  [q _op v]
+  (asm/print-string q (cond (nil? v) "public" (string? v) v (and (seq? v) (= 'str (first v))) (second v) :else (str v))))
+
+;; queue 633, P2: gpu.all_reduce's and gpu.subgroup_reduce's custom<AllReduceOperation>($op)
+
+(defn- parse-all-reduce-operation
+  ;; GPUDialect.cpp:615: parseAllReduceOperation: an optional keyword, gpu::symbolizeAllReduceOperation's case (the enum
+  ;; GPU_AllReduceOperation of mlir/ods.edn), else "invalid op kind" at the location after it; no keyword, no attribute
+  [p & _]
+  (if-let [kw (asm/parse-optional-keyword p)]
+    (if (some #(= kw (:string %)) (at/enum-cases (at/enum-by-def "GPU_AllReduceOperation")))
+      [(asm/parse-attribute-text p (str "#gpu<all_reduce_op " kw ">"))]
+      (c/emit-error! p (c/current-location p) "invalid op kind"))
+    [nil]))
+
+(defn- print-all-reduce-operation
+  ;; GPUDialect.cpp:628: printAllReduceOperation: the attribute's own print (its "$value" format: the case's string)
+  [q _op attr]
+  (when (some? attr)
+    (asm/print-string q (or (when-let [f (asm/attr-class-printer "mlir::gpu::AllReduceOperationAttr")] (f attr))
+                            (asm/attr-without-type-str attr)))))
+
+(asm/register-directive! "gpu.AllReduceOperation" {:parse parse-all-reduce-operation :print print-all-reduce-operation})
+(asm/register-directive! "irdl.SingleBlockRegion" {:parse parse-single-block-region :print print-single-block-region})
+(asm/register-directive! "irdl.NamedValueList"
+                         {:parse (fn [p & _] (subvec (parse-named-value-list-impl p false) 0 2))
+                          :print (fn [q _op operands names] (print-named-value-list-impl q operands names nil))})
+(asm/register-directive! "irdl.NamedValueListWithVariadicity"
+                         {:parse (fn [p & _] (parse-named-value-list-impl p true))
+                          :print (fn [q _op operands names vs] (print-named-value-list-impl q operands names vs))})
+(asm/register-directive! "irdl.AttributesOp" {:parse parse-attributes-op :print print-attributes-op})
+(asm/register-directive! "ml_program.SymbolVisibility" {:parse parse-symbol-visibility :print print-symbol-visibility})

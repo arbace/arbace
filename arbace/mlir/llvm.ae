@@ -1,0 +1,2515 @@
+(ns arbace.mlir.llvm
+  "The llvm dialect's forms translated to LLVM IR (queue 633, track Q; MLIR survey §9, ML9; doc/mlir/TRANSLATE.md): ports at
+  llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/ModuleTranslation.cpp (translateModuleToLLVMIR: prepareLLVMModule, the globals,
+  aliases, ifuncs, comdats, the function signatures and bodies, the blocks in dominance order and their phi nodes, getLLVMConstant,
+  the module's flags and named metadata), TypeToLLVM.cpp, Dialect/LLVMIR/LLVMToLLVMIRTranslation.cpp (the ops whose llvmBuilder
+  is C++ there and in LLVMOps.td's builders), and the IRBuilder<TargetFolder>'s folding of constant operands. The result is a
+  module as data (arbace.mlir.llvm.ir's values), which arbace.mlir.llvm.writer prints as AsmWriter does, through repr/llvm's
+  forms (arbace.repr.llvm, used, not changed).
+
+  `translate-section` takes a section's forms (arbace.repr.mlir's) and gives the text `mlir-translate -mlir-to-llvmir` prints,
+  or throws: {:mlir/translate MSG} for MLIR's own error, {:mlir/translate-refused WHAT} for what the port does not take yet."
+  (:require [arbace.mlir.llvm.debug :as dbg]
+            [arbace.mlir.llvm.intrinsics :as intr]
+            [arbace.mlir.llvm.ir :as ir :refer [fail refuse]]
+            [arbace.mlir.llvm.writer :as w]
+            [arbace.repr.mlir.apfloat :as apf]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The section's aliases and op forms
+
+(def ^:dynamic *aliases* "{:attr {name A} :type {name T}}" {:attr {} :type {}})
+
+(def ^:dynamic *resources*
+  "The section's builtin dialect resources (its file metadata's dialect_resources: builtin): {name \"0x...\"}."
+  {})
+
+(def ^:dynamic *broken*
+  "The negative controls' broken rules (test/mlir/controls-translate.edn): :instruction-mapping (llvm.add made a sub, llvm.sub an
+  add, llvm.and an or), :linkage (internal made private, private internal, external weak), :debug-line (every DILocation a line
+  further), :intrinsic-overload (an intrinsic's overload types joined to its name by _, not .), :folding (add, sub and xor of a constant
+  expression with their operands swapped), :distinct-successors (ensureDistinctSuccessors not run), :vcix (vcix.v.sv's scalar
+  intrinsics exchanged, arbace.mlir.llvm.vcix), :nvvm (the tcgen05 ops' CTA groups exchanged, arbace.mlir.llvm.nvvm), :gpu (a synchronous launch's stream destroyed before
+  it is synchronized, arbace.mlir.llvm.gpu), :omp (the __omp_rtl_* globals of the teams' and the threads' oversubscription exchanged,
+  arbace.mlir.llvm.omp), :ptr (ptr.ptr_diff's operands exchanged, arbace.mlir.llvm.ptr)."
+  #{})
+
+(defn resolve-alias
+  [x]
+  (if (seq? x)
+    (case (first x)
+      type-alias (if-let [t (get-in *aliases* [:type (second x)])] (resolve-alias t) (fail (str "undefined type alias " (second x))))
+      attr-alias (if-let [a (get-in *aliases* [:attr (second x)])] (resolve-alias a) (fail (str "undefined attribute alias " (second x))))
+      x)
+    x))
+
+(defn- deep-resolve
+  "Every alias use inside x replaced by its definition."
+  [x]
+  (let [x (resolve-alias x)]
+    (cond
+      (seq? x) (apply list (map deep-resolve x))
+      (vector? x) (mapv deep-resolve x)
+      (map? x) (into {} (map (fn [[k v]] [k (deep-resolve v)]) x))
+      :else x)))
+
+(defn op-name ^String [f] (let [n (nth f 2)] (if (symbol? n) (name n) (str n))))
+(defn op-results [f] (nth f 1))
+(defn op-operands [f] (nth f 3))
+(defn- op-opts [f] (apply hash-map (drop 4 f)))
+(defn op-succ [f] (:succ (op-opts f)))
+(defn op-regions [f] (:regions (op-opts f)))
+(defn op-attrs
+  "The op's inherent and discardable attributes, aliases resolved (properties first, as MLIR's getAttr looks them up)."
+  [f]
+  (let [o (op-opts f)
+        a (resolve-alias (:attrs o)) p (resolve-alias (:props o))]
+    (merge (when (map? a) a) (when (map? p) p))))
+(defn op-type [f] (resolve-alias (:type (op-opts f))))
+(defn op-result-types [f] (let [t (op-type f)] (if (and (seq? t) (= 'fn (first t))) (nth t 2) [])))
+(defn op-operand-types [f] (let [t (op-type f)] (if (and (seq? t) (= 'fn (first t))) (second t) [])))
+
+(defn attr [f k] (get (op-attrs f) k))
+
+(defn int-value
+  "An integer attribute's value: (int N T), (int \"0x..\" T), a number, true/false."
+  [a]
+  (let [a (resolve-alias a)]
+    (cond
+      (integer? a) a
+      (true? a) 1
+      (false? a) 0
+      (and (seq? a) (= 'int (first a))) (let [v (second a)]
+                                          (if (string? v)
+                                            (let [neg (str/starts-with? v "-") s (if neg (subs v 1) v)]
+                                              (cond-> (biginteger (java.math.BigInteger. ^String (subs s 2) 16)) neg (.negate)))
+                                            v))
+      :else (fail (str "expected an integer attribute: " (pr-str a))))))
+
+(defn unit? [a] (= a 'unit))
+(defn flag? [f k] (let [v (attr f k)] (and (some? v) (not= v false))))
+
+(defn dense-i32 [a] (let [a (resolve-alias a)] (if (and (seq? a) (= 'array (first a))) (vec (nth a 2)) [])))
+
+(defn enum-str
+  "A dialect enum attribute's case name: (dialect-attr \"llvm\" \"linkage\" {:linkage \"internal\"}) is \"internal\"."
+  [a]
+  (let [a (resolve-alias a)]
+    (cond
+      (and (seq? a) (= 'dialect-attr (first a))) (first (vals (nth a 3)))
+      (string? a) a
+      :else nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Types (TypeToLLVM.cpp)
+
+(declare ltype)
+
+(def ^:private named-structs "The section's identified structs, in their order of translation." nil)
+
+(defn- struct-type [m]
+  (let [body (mapv ltype (:body m))]
+    (if (contains? m :name)
+      (let [nm (symbol (str "%" (:name m)))]
+        (when (:anon (get @ir/*named-types* nm)) (refuse (str "an identified struct named " (:name m) " beside an unnamed one of that number")))
+        (when-not (contains? @ir/*named-types* nm)
+          (swap! ir/*named-types* #(-> % (assoc nm (if (:opaque m) {:opaque true} {:body body :packed (boolean (:packed m))}))
+                                        (update :order (fnil conj []) nm))))
+        (when (and (contains? m :body) (:opaque (get @ir/*named-types* nm)))
+          (swap! ir/*named-types* assoc nm {:body body :packed (boolean (:packed m))}))
+        nm)
+      (apply list (if (:packed m) 'packed 'struct) body))))
+
+(defn ltype
+  "TypeToLLVMIRTranslator::translateType of a type's form."
+  [t]
+  (let [t (resolve-alias t)]
+    (cond
+      (symbol? t)
+      (case t
+        f16 'half bf16 'bfloat f32 'float f64 'double f80 'x86_fp80 f128 'fp128 token 'token
+        (if (re-matches #"i[0-9]+" (name t)) t (fail (str "cannot be converted to LLVM IR: " t))))
+      (seq? t)
+      (case (first t)
+        vector (let [[_ dims et] t d (first dims)]
+                 (when (not= 1 (count dims)) (fail "multi-dimensional vector in LLVM IR"))
+                 (if (vector? d) (list 'vscale (first d) (ltype et)) (list 'vector d (ltype et))))
+        dialect-type
+        (if (= "llvm" (second t))
+          (let [m (nth t 3)]
+            (case (nth t 2)
+              "void" 'void
+              "ptr" (let [as (long (int-value (or (:addressSpace m) 0)))] (if (zero? as) 'ptr (list 'ptr as)))
+              "array" (list 'array (long (int-value (:numElements m))) (ltype (:elementType m)))
+              "struct" (struct-type m)
+              "func" (list 'fn (ltype (:returnType m)) (cond-> (mapv ltype (:params m)) (:varArg m) (conj '&)))
+              "label" 'label
+              "metadata" 'metadata
+              "token" 'token
+              "x86_amx" 'x86_amx
+              "byte" (symbol (str "b" (int-value (:bitWidth m))))
+              "ppc_fp128" 'ppc_fp128
+              "target" (apply list 'target (:extTypeName m) (concat (map ltype (:typeParams m)) (:intParams m)))
+              (refuse (str "the LLVM type " (nth t 2)))))
+          ;; translate(PtrLikeTypeInterface): ptr.ptr whose memory space is an LLVMAddrSpaceAttrInterface, its getAddressSpace:
+          ;; llvm.address_space's value, NVVMMemorySpaceAttr's enum value (NVVMOps.td's NVVMMemorySpace, NVVMDialect.cpp)
+          (let [ms (when (= ["ptr" "ptr"] [(second t) (nth t 2)]) (:memorySpace (nth t 3)))
+                as (when (seq? ms)
+                     (condp = (vec (take 3 ms))
+                       ['dialect-attr "llvm" "address_space"] (long (int-value (or (:addressSpace (nth ms 3)) 0)))
+                       ['dialect-attr "nvvm" "memory_space"] ({"generic" 0 "global" 1 "shared" 3 "constant" 4 "local" 5 "tensor" 6
+                                                                "shared_cluster" 7} (:value (nth ms 3)))
+                       nil))]
+            (cond (nil? as) (fail (str "cannot be converted to LLVM IR: " (pr-str t)))
+                  (zero? (long as)) 'ptr
+                  :else (list 'ptr as))))
+        (fail (str "cannot be converted to LLVM IR: " (pr-str t))))
+      :else (fail (str "cannot be converted to LLVM IR: " (pr-str t))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The module being built
+
+(def ^:dynamic *m*
+  "The module: an atom {:globals [G] :aliases [A] :ifuncs [I] :functions [F] :by-name {name V} :comdats [C] :named-md [[name [N]]]
+  :datalayout S :triple S :asm [S] :md-flags [...]}."
+  nil)
+
+(defn- gv-ptr [as] (if (zero? (long as)) 'ptr (list 'ptr as)))
+
+(defn lookup-global
+  "A global value (function, variable, alias, ifunc) by name, as a constant pointer."
+  [nm]
+  (get-in @*m* [:by-name nm]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Constants (getLLVMConstant)
+
+(defn- float-bits
+  "A FloatAttr's APFloat bits in its own semantics (MLIR type `mt`): (float \"1.5\" T) read as the parser reads it (the spelling
+  as a double, then converted: arbace.repr.mlir.apfloat/parse-literal), (int \"0x..\" T) the hexadecimal bits."
+  [a mt]
+  (let [v (second a)
+        s (or (apf/semantics (str mt)) (refuse (str "a float literal of type " mt)))]
+    (cond
+      (and (= 'int (first a)) (string? v)) (biginteger (java.math.BigInteger. ^String (subs v 2) 16))
+      (= 'float (first a)) (apf/parse-literal s v)
+      :else (fail (str "expected a float attribute: " (pr-str a))))))
+
+(defn- attr-type
+  "An attribute form's type, nil when it has none written."
+  [a]
+  (when (and (seq? a) (#{'int 'float 'dense 'str} (first a))) (nth a 2 nil)))
+
+(defn- dense-elements
+  "A dense attribute's literal as a flat vector (a splat one element), with its shape [dims] and element type."
+  [a]
+  (let [[_ lit t] a
+        t (resolve-alias t)
+        [dims et] (case (first t) (vector tensor) [(vec (map #(if (vector? %) (first %) %) (second t))) (nth t 2)] (fail "dense type"))
+        flat-v (fn flat-v [x] (if (vector? x) (mapcat flat-v x) [x]))
+        flat (cond (nil? lit) [] (vector? lit) (vec (flat-v lit)) :else [lit])]
+    [flat dims et]))
+
+(declare constant-of)
+
+(defn- elem-constant
+  "One element of a dense literal as an LLVM constant of type lt (the MLIR element type et)."
+  [x lt et]
+  (cond
+    (ir/int-width lt) (let [n (cond (true? x) 1 (false? x) 0 (integer? x) x
+                                    (and (seq? x) (= 'int (first x))) (int-value x)
+                                    :else (fail (str "element " (pr-str x))))
+                            w (long (ir/int-width lt))]
+                        (ir/c-int lt (if (or (= 'i1 et) (and (symbol? et) (str/starts-with? (name et) "ui")))
+                                       (ir/unsigned-of n w) n)))
+    (ir/fp-type? lt) (ir/c-fp lt (cond
+                                   (and (seq? x) (= 'float (first x))) (float-bits x et)
+                                   (and (seq? x) (= 'int (first x))) (float-bits x et)
+                                   (integer? x) (float-bits (list 'float (str x) et) et)
+                                   (string? x) (float-bits (list 'float x et) et)
+                                   :else (fail (str "float element " (pr-str x)))))
+    (and (ir/struct-type? lt) (seq? x) (= 'cplx (first x)))
+    (let [[es] (ir/struct-body lt)
+          cet (if (and (seq? et) (= 'complex (first et))) (second et) et)]
+      (when-not (= 2 (count es)) (fail "a complex element for a struct of other than two members"))
+      (ir/c-struct lt [(elem-constant (nth x 1) (first es) cet) (elem-constant (nth x 2) (second es) cet)]))
+    :else (refuse (str "a dense element of type " lt))))
+
+(defn- seq-elem-type [lt] (if (or (ir/vec-type? lt) (ir/array-type? lt)) (ir/elem-type lt) nil))
+
+(defn- data-array
+  "ConstantDataArray::get / getFP of simple elements (all zero: zeroinitializer)."
+  [lt elts]
+  (ir/c-array lt elts))
+
+(defn- shaped
+  "A flat list of element constants shaped into nested LLVM arrays or vectors of type lt."
+  [lt elts]
+  (let [et (ir/elem-type lt) n (ir/elem-count lt)]
+    (if (or (ir/array-type? et) (ir/vec-type? et))
+      (let [per (quot (count elts) n)]
+        (if (ir/vec-type? lt)
+          (ir/c-vector lt (map #(shaped et %) (partition per elts)))
+          (ir/c-array lt (map #(shaped et (vec %)) (partition per elts)))))
+      (if (ir/vec-type? lt) (ir/c-vector lt elts) (data-array lt elts)))))
+
+(defn- innermost [lt] (if (or (ir/array-type? lt) (ir/vec-type? lt)) (innermost (ir/elem-type lt)) lt))
+
+(defn- total-count ^long [lt] (if (or (ir/array-type? lt) (ir/vec-type? lt)) (* (ir/elem-count lt) (total-count (ir/elem-type lt))) 1))
+
+(defn- agg-elem-type [t i] (if (ir/struct-type? t) (nth (first (ir/struct-body t)) i) (ir/elem-type t)))
+(defn- agg-count ^long [t] (if (ir/struct-type? t) (count (first (ir/struct-body t))) (long (ir/elem-count t))))
+
+(defn- aggregate-element
+  "Constant::getAggregateElement: the element i of a constant aggregate (an aggregate's own, a zero's zero, an undef's undef,
+  a poison's poison), nil for another constant (an expression, a global)."
+  [c i]
+  (let [t (:t c) i (long i)]
+    (when (and (or (ir/struct-type? t) (ir/array-type? t) (ir/vec-type? t)) (< -1 i (agg-count t)))
+      (case (:k c)
+        (:array :struct :vector) (nth (:elts c) i nil)
+        :zero (ir/zero-of (agg-elem-type t i))
+        :undef (ir/c-undef (agg-elem-type t i))
+        :poison (ir/c-poison (agg-elem-type t i))
+        nil))))
+
+(defn- fold-extractvalue
+  "ConstantFoldExtractValueInstruction (ConstantFold.cpp): nil when it does not fold."
+  [c idxs]
+  (if (empty? idxs) c (when-let [e (aggregate-element c (first idxs))] (recur e (rest idxs)))))
+
+(defn- fold-insertvalue
+  "ConstantFoldInsertValueInstruction: the aggregate with the element at idxs replaced, ConstantStruct::get or ConstantArray::get
+  normalizing it (all zero, all undef, all poison); nil when an element is not a constant aggregate's."
+  [agg v idxs]
+  (if (empty? idxs)
+    v
+    (let [t (:t agg)
+          es (mapv #(aggregate-element agg %) (range (agg-count t)))]
+      (when (every? some? es)
+        (let [i (long (first idxs))
+              inner (fold-insertvalue (nth es i) v (rest idxs))]
+          (when-not inner (refuse "folding insertvalue into a constant that is not an aggregate"))
+          (let [es (assoc es i inner)]
+            (if (ir/struct-type? t) (ir/c-struct t es) (ir/c-array t es))))))))
+
+(defn constant-of
+  "getLLVMConstant(llvmType, attr)."
+  [lt a]
+  (let [a (resolve-alias a)]
+    (cond
+      (or (nil? a) (= a '(dialect-attr "llvm" "undef" {}))) (ir/c-undef lt)
+      (= a '(dialect-attr "llvm" "zero" {})) (ir/zero-of lt)
+      (ir/struct-type? lt)
+      (do (when-not (vector? a) (fail "expected an array attribute for a struct constant"))
+          (let [[elems] (ir/struct-body lt)]
+            (when (not= (count elems) (count a)) (fail "struct constant arity"))
+            (ir/c-struct lt (map constant-of elems a))))
+      (or (integer? a) (true? a) (false? a) (and (seq? a) (= 'int (first a)) (not (ir/fp-type? lt))
+                                                 (not (and (attr-type a) (#{'f16 'bf16 'f32 'f64 'f80 'f128} (attr-type a))))))
+      (do (when-not (ir/int-width lt) (refuse (str "an integer attribute for type " (pr-str lt))))
+          (let [n (int-value a) at (attr-type a)
+                w (long (ir/int-width lt))]
+            (ir/c-int lt (if (or (true? a) (false? a) (= at 'i1) (and (symbol? at) (str/starts-with? (name at) "ui")))
+                           (ir/unsigned-of n (if (= at 'i1) 1 (if at (Long/parseLong (subs (name at) 2)) w)))
+                           n))))
+      (and (seq? a) (#{'float 'int} (first a)))
+      (let [at (or (attr-type a) 'f64)
+            width (apf/width at)]
+        (cond
+          ;; the 8-bit (and smaller) floats, and bfloat on targets without it, as integers of the float's width
+          (= (ir/int-width lt) width) (ir/c-int lt (float-bits a at))
+          (ir/fp-type? lt) (do (when (not= (ltype at) lt) (fail "FloatAttr does not match expected type of the constant"))
+                               (ir/c-fp lt (float-bits a at)))
+          :else (fail "FloatAttr does not match expected type of the constant")))
+      (and (seq? a) (= 'sym (first a)))
+      (or (lookup-global (second a)) (fail (str "unknown symbol reference '" (second a) "' in constant")))
+      (and (seq? a) (= 'dense (first a)))
+      (let [[flat dims et] (dense-elements a)
+            splat? (= 1 (count flat))]
+        (cond
+          ;; no element: buildSequentialConstant's empty ConstantArrays, all zero
+          (empty? flat) (ir/c-zero lt)
+          splat?
+          (let [e (ir/elem-type lt)
+                child (if (or (ir/array-type? e) (ir/vec-type? e)) (constant-of e a) (elem-constant (first flat) e et))]
+            (if (ir/vec-type? lt)
+              (ir/c-splat lt child)
+              (if (and (ir/null-value? child) (not (ir/fp-or-fp-vec? e)))
+                (ir/c-zero lt)
+                (data-array lt (repeat (ir/elem-count lt) child)))))
+          :else
+          (let [inner (innermost lt)]
+            (when (not= (count flat) (total-count lt)) (fail "dense attribute's element count does not match the type"))
+            (shaped lt (mapv #(elem-constant % inner et) flat)))))
+      ;; the ElementsAttr fallback of a SparseElementsAttr: each element its value (getFlattenedSparseIndices, the first
+      ;; listed index's) or the element type's zero, built by buildSequentialConstant
+      (and (seq? a) (= 'sparse (first a)))
+      (let [[_ idx vals t] a
+            [flat-i _ _] (dense-elements (list 'dense idx t))
+            [flat-v dims et] (dense-elements (list 'dense vals t))
+            rank (count dims)
+            n (reduce * 1 dims)
+            flat-index (fn [is] (reduce (fn [acc [i d]] (+ (* acc (long d)) (long i))) 0 (map vector is dims)))
+            indices (if (and (seq flat-i) (apply = flat-i))
+                      [(flat-index (repeat rank (first flat-i)))]
+                      (mapv flat-index (partition rank flat-i)))
+            pos (reduce (fn [m [k i]] (if (contains? m i) m (assoc m i k))) {} (map-indexed vector indices))
+            inner (innermost lt)
+            zero (cond (ir/int-width inner) 0 (ir/fp-type? inner) 0 :else (refuse (str "a sparse constant of " (pr-str inner))))]
+        (when (not= n (total-count lt)) (fail "sparse attribute's element count does not match the type"))
+        (shaped lt (mapv (fn [i] (elem-constant (if-let [k (pos i)] (nth flat-v (if (= 1 (count flat-v)) 0 k)) zero) inner et))
+                         (range n))))
+      ;; convertDenseResourceElementsAttr: the builtin blob's data (after its 4-byte alignment) as ConstantDataArray or
+      ;; ConstantDataVector of the innermost dimension, then buildSequentialConstant over the outer shape
+      (and (seq? a) (= 'dense-resource (first a)))
+      (let [[_ nm t] a
+            t (resolve-alias t)
+            inner (innermost lt)
+            _ (when-not (or (#{8 16 32 64} (ir/int-width inner)) ('#{half bfloat float double} inner))
+                (fail "no known conversion for innermost element type"))
+            blob (or (get *resources* nm) (fail "resource does not exist"))
+            ^String hex (subs blob 2)
+            bytes (vec (for [i (range 8 (count hex) 2)] (Integer/parseInt (subs hex i (+ i 2)) 16)))
+            [kind dims et] [(first t) (vec (second t)) (nth t 2)]
+            _ (when (and (seq? et) (= 'vector (first et))) (refuse "dense_resource of a tensor of vectors"))
+            n (reduce * 1 dims)
+            ebytes (quot (count bytes) (max 1 n))
+            bits (or (ir/int-width inner) (ir/size-in-bits inner))]
+        (when (not= (* 8 ebytes) bits) (fail "raw data size does not match element type size"))
+        (let [elems (vec (for [k (range n)]
+                           (let [v (reduce (fn [acc j] (.or (.shiftLeft ^java.math.BigInteger acc 8) (biginteger (nth bytes (+ (* k ebytes) j)))))
+                                           java.math.BigInteger/ZERO (range (dec ebytes) -1 -1))]
+                             (if (ir/int-width inner) (ir/c-int inner v) (ir/c-fp inner v)))))
+              inner-n (peek dims)
+              leaf (fn [es] (if (= kind 'vector) (ir/c-vector (list 'vector inner-n inner) es) (ir/c-array (list 'array inner-n inner) es)))
+              leaves (mapv leaf (partition inner-n elems))
+              build (fn build [cs shape t]
+                      (if (empty? shape)
+                        [(first cs) (rest cs)]
+                        (let [e (ir/elem-type t)
+                              [nested rest-cs] (reduce (fn [[acc cs] _] (let [[c cs] (build cs (rest shape) e)] [(conj acc c) cs]))
+                                                       [[] cs] (range (first shape)))]
+                          [(if (and (= 1 (count shape)) (ir/vec-type? t)) (ir/c-vector t nested) (ir/c-array (list 'array (first shape) e) nested))
+                           rest-cs])))]
+          (first (build leaves (pop dims) lt))))
+      (string? a)
+      (if (and (ir/array-type? lt) (= 'i8 (ir/elem-type lt)))
+        (ir/c-array lt (map #(ir/c-int 'i8 (int %)) a))
+        (fail "string attribute for a non-i8-array"))
+      (vector? a)
+      (if (ir/array-type? lt)
+        (ir/c-array lt (map #(constant-of (ir/elem-type lt) %) a))
+        (refuse (str "an array attribute for type " (pr-str lt))))
+      :else (refuse (str "the constant attribute " (pr-str a))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Linkage, visibility, calling conventions
+
+(def linkages
+  {"external" :external "available_externally" :available_externally "linkonce" :linkonce "linkonce_odr" :linkonce_odr
+   "weak" :weak "weak_odr" :weak_odr "appending" :appending "internal" :internal "private" :private
+   "extern_weak" :extern_weak "common" :common})
+
+(defn- linkage-of [f]
+  (let [l (or (linkages (or (enum-str (attr f :linkage)) "external")) (fail "linkage"))]
+    (if (*broken* :linkage) ({:internal :private :private :internal :external :weak} l l) l)))
+
+(def ^:private visibilities {0 nil 1 :hidden 2 :protected})
+(def ^:private unnamed-addrs {0 nil 1 :local_unnamed_addr 2 :unnamed_addr})
+
+(defn- visibility-of [f] (visibilities (long (int-value (or (attr f :visibility_) 0)))))
+(defn- unnamed-addr-of [f] (unnamed-addrs (long (int-value (or (attr f :unnamed_addr) 0)))))
+
+(def ^:private cconv-text
+  {"ccc" nil "fastcc" "fastcc" "coldcc" "coldcc" "cc_10" "ghccc" "cc_11" "cc 11" "anyregcc" "anyregcc"
+   "preserve_mostcc" "preserve_mostcc" "preserve_allcc" "preserve_allcc" "swiftcc" "swiftcc" "cxx_fast_tlscc" "cxx_fast_tlscc"
+   "tailcc" "tailcc" "swifttailcc" "swifttailcc" "x86_stdcallcc" "x86_stdcallcc" "x86_fastcallcc" "x86_fastcallcc"
+   "arm_apcscc" "arm_apcscc" "arm_aapcscc" "arm_aapcscc" "arm_aapcs_vfpcc" "arm_aapcs_vfpcc" "msp430_intrcc" "msp430_intrcc"
+   "x86_thiscallcc" "x86_thiscallcc" "ptx_kernelcc" "ptx_kernel" "ptx_devicecc" "ptx_device" "spir_funccc" "spir_func"
+   "spir_kernelcc" "spir_kernel" "intel_ocl_bicc" "intel_ocl_bicc" "x86_64_sysvcc" "x86_64_sysvcc" "win64cc" "win64cc"
+   "x86_vectorcallcc" "x86_vectorcallcc" "x86_intrcc" "x86_intrcc" "avr_intrcc" "avr_intrcc" "avr_signalcc" "avr_signalcc"
+   "x86_regcallcc" "x86_regcallcc" "amdgpu_vscc" "amdgpu_vs" "amdgpu_gscc" "amdgpu_gs" "amdgpu_pscc" "amdgpu_ps"
+   "amdgpu_cscc" "amdgpu_cs" "amdgpu_kernelcc" "amdgpu_kernel" "amdgpu_hscc" "amdgpu_hs" "amdgpu_lscc" "amdgpu_ls"
+   "amdgpu_escc" "amdgpu_es" "aarch64_vectorcallcc" "aarch64_vector_pcs" "aarch64_sve_vectorcallcc" "aarch64_sve_vector_pcs"
+   "amdgpu_gfxcc" "amdgpu_gfx" "m68k_intrcc" "m68k_intrcc"})
+
+(defn- cconv-of
+  "The calling convention's text in IR (AsmWriter's PrintCallingConv), nil for C."
+  [a]
+  (let [s (or (enum-str a) "ccc")]
+    (if (contains? cconv-text s) (cconv-text s) (refuse (str "the calling convention " s)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Attributes (convertParameterAttrs, convertFunctionAttributes, the passthrough)
+
+(def ^:private param-attr-names
+  {"llvm.align" "align" "llvm.allocalign" "allocalign" "llvm.allocptr" "allocptr" "llvm.byval" "byval" "llvm.byref" "byref"
+   "llvm.noundef" "noundef" "llvm.dereferenceable" "dereferenceable" "llvm.dereferenceable_or_null" "dereferenceable_or_null"
+   "llvm.elementtype" "elementtype" "llvm.inalloca" "inalloca" "llvm.inreg" "inreg" "llvm.nest" "nest" "llvm.noalias" "noalias"
+   "llvm.nocapture" "captures" "llvm.nofree" "nofree" "llvm.nonnull" "nonnull" "llvm.preallocated" "preallocated"
+   "llvm.range" "range" "llvm.readonly" "readonly" "llvm.readnone" "readnone" "llvm.returned" "returned" "llvm.signext" "signext"
+   "llvm.alignstack" "alignstack" "llvm.sret" "sret" "llvm.writable" "writable" "llvm.writeonly" "writeonly"
+   "llvm.dead_on_unwind" "dead_on_unwind" "llvm.dead_on_return" "dead_on_return" "llvm.nofpclass" "nofpclass" "llvm.zeroext" "zeroext"})
+
+(def ^:private type-attrs #{"byval" "byref" "elementtype" "inalloca" "preallocated" "sret"})
+
+(def ^:private fp-class-names
+  "FloatingPointMode.cpp's NoFPClassName, in its order."
+  [[0x3ff "all"] [0x3 "nan"] [0x1 "snan"] [0x2 "qnan"] [0x204 "inf"] [0x4 "ninf"] [0x200 "pinf"] [0x60 "zero"] [0x20 "nzero"]
+   [0x40 "pzero"] [0x90 "sub"] [0x10 "nsub"] [0x80 "psub"] [0x108 "norm"] [0x8 "nnorm"] [0x100 "pnorm"]])
+
+(defn- fp-class-text
+  "operator<<(raw_ostream, FPClassTest) inside its parentheses: each name whose bits remain, the bits then cleared."
+  [^long mask]
+  (if (zero? mask)
+    "none"
+    (loop [ns fp-class-names m mask out []]
+      (if-let [[b nm] (first ns)]
+        (let [b (long b)] (if (= b (bit-and m b)) (recur (rest ns) (bit-and m (bit-not b)) (conj out nm)) (recur (rest ns) m out)))
+        (str/join " " out)))))
+
+(def ^:private nvvm-imm-printers
+  "llvm/lib/IR/NVVMIntrinsicUtils.cpp's ImmArgPrinters: each one's texts by the immediate's zero-extended value, and whether
+  another value is llvm_unreachable (true) or prints nothing (false)."
+  {"printTcgen05MMAKind" [["f16" "tf32" "f8f6f4" "i8"] true]
+   "printTcgen05CollectorUsageOp" [["discard" "lastuse" "fill" "use"] true]
+   "printTensormapElemType" [["u8" "u16" "u32" "s32" "u64" "s64" "f16" "f32" "f32.ftz" "f64" "bf16" "tf32" "tf32.ftz" "b4x16"
+                              "b4x16_p64" "b6x16_p32"] false]
+   "printTensormapInterleaveLayout" [["No interleave" "16B interleave" "32B interleave"] false]
+   "printTensormapSwizzleMode" [["No swizzling" "32B swizzling" "64B swizzling" "128B swizzling" "96B swizzling"] false]
+   "printTensormapSwizzleAtomicity" [["16B" "32B" "32B + 8B flip" "64B"] false]})
+
+(defn- nvvm-imm-text
+  "An NVVM ImmArgPrinter's text of the constant `a` (a ConstantInt; printTensormapFillMode: zero, else OOB-NaN)."
+  [fnm a]
+  (if-not (and (= :int (:k a)) (ir/int-width (:t a)))
+    (refuse (str fnm " of " (pr-str a)))
+    (let [v (ir/unsigned-of (:n a) (ir/int-width (:t a)))]
+      (if (= fnm "printTensormapFillMode")
+        (if (zero? v) "Zero fill" "OOB-NaN fill")
+        (let [[texts strict] (nvvm-imm-printers fnm)]
+          (cond (< v (count texts)) (nth texts (long v))
+                strict (refuse (str fnm " of the value " v " (llvm_unreachable)"))
+                :else ""))))))
+
+(defn- arg-comments
+  "AsmWriter's comments of a call's constant arguments when it calls an intrinsic whose ArgInfo pretty-prints them
+  (Intrinsic::hasPrettyPrintedArgs): {:callee NAME :at {argument \"comment\"}} for the writer, nil when none. Each is
+  Intrinsic::printImmArg's text (IntrinsicEmitter's EmitPrettyPrintArguments): the ArgName and `=`, then the printer's;
+  printFPClassMask (llvm/lib/IR/Intrinsics.cpp) prints the FPClassTest (FloatingPointMode.cpp's operator<<)."
+  [callee args]
+  (when-let [nm (when (= :global (:k callee)) (:name callee))]
+    (when (str/starts-with? nm "llvm.")
+      (when-let [pretty (:pretty (second (intr/lookup nm)))]
+        (let [at (into (sorted-map)
+                       (for [[i an fnm] pretty
+                             :let [a (nth args i nil)]
+                             :when (and a (not (#{:local :md :asm} (:k a))))
+                             :let [txt (str (when (seq an) (str an "="))
+                                            (case fnm
+                                              "" ""
+                                              "printFPClassMask" (if (and (= :int (:k a)) (ir/int-width (:t a)))
+                                                                  (str "(" (fp-class-text (long (ir/unsigned-of (:n a) (ir/int-width (:t a))))) ")")
+                                                                  (refuse (str "printFPClassMask of " (pr-str a))))
+                                              (if (or (nvvm-imm-printers fnm) (= fnm "printTensormapFillMode"))
+                                                (nvvm-imm-text fnm a)
+                                                (refuse (str "the intrinsic argument printer " fnm)))))]
+                             :when (seq txt)]
+                         [i txt]))]
+          (when (seq at) {:callee nm :at at}))))))
+
+(defn range-attr
+  "A constant_range attribute as a range attribute value (:range \"iN L, U\")."
+  [v]
+  (let [m (nth (resolve-alias v) 3) bw (long (int-value (or (:width m) (:bitWidth m))))]
+    (list :range (str "i" bw " " (ir/wrap-signed (int-value (:lower m)) bw) ", " (ir/wrap-signed (int-value (:upper m)) bw)))))
+
+(defn- param-attr
+  "One MLIR parameter attribute (key, value) as an attribute value: :kw, (:kw v), [\"k\" \"v\"]."
+  [k v]
+  (let [k (if (keyword? k) (subs (str k) 1) k)]
+    (if-let [nm (param-attr-names k)]
+      (let [v (resolve-alias v)]
+        (cond
+          (= nm "captures") (when (unit? v) '(:captures "none"))
+          (type-attrs nm) (list (keyword nm) (list 'type (ltype v)))
+          (unit? v) (keyword nm)
+          (and (= nm "nofpclass") (or (integer? v) (and (seq? v) (= 'int (first v))))) (list :nofpclass (fp-class-text (long (int-value v))))
+          (and (seq? v) (= 'int (first v))) (list (keyword nm) (int-value v))
+          (integer? v) (list (keyword nm) v)
+          (and (seq? v) (= 'dialect-attr (first v)) (= "constant_range" (nth v 2)))
+          (let [m (nth v 3) bw (long (int-value (or (:width m) (:bitWidth m))))]
+            (list (keyword nm) (str "i" bw " " (ir/wrap-signed (int-value (:lower m)) bw) ", " (ir/wrap-signed (int-value (:upper m)) bw))))
+          :else (refuse (str "the parameter attribute " k " = " (pr-str v)))))
+      (if (str/starts-with? k "llvm.")
+        (refuse (str "the parameter attribute " k))
+        nil))))
+
+(defn param-attrs
+  "A parameter's attribute dictionary as attributes (unsorted)."
+  [d]
+  (let [d (resolve-alias d)]
+    (vec (keep (fn [[k v]] (param-attr k v)) (sort-by #(str (key %)) d)))))
+
+(def ^:private fn-unit-attrs
+  [[:no_inline :noinline] [:always_inline :alwaysinline] [:inline_hint :inlinehint] [:optimize_none :optnone]
+   [:returns_twice :returns_twice] [:cold :cold] [:hot :hot] [:noduplicate :noduplicate] [:convergent :convergent]
+   [:no_unwind :nounwind] [:will_return :willreturn] [:noreturn :noreturn] [:optsize :optsize] [:minsize :minsize]
+   [:save_reg_params ["save-reg-params"]] [:no_caller_saved_registers ["no_caller_saved_registers"]] [:nocallback :nocallback]])
+
+(def ^:private known-enum-attrs (set ir/attr-kinds))
+
+(defn- as-integer
+  "StringRef::getAsInteger(Radix 0, int64_t): the radix sensed (0x, 0b, 0o, a leading 0: octal), a leading -; nil on an error."
+  [^String v]
+  (let [neg? (.startsWith v "-")
+        t (if neg? (subs v 1) v)
+        [radix digits] (cond (re-matches #"(?i)0x.+" t) [16 (subs t 2)]
+                             (re-matches #"(?i)0b.+" t) [2 (subs t 2)]
+                             (re-matches #"0o.+" t) [8 (subs t 2)]
+                             (re-matches #"0[0-9].*" t) [8 (subs t 1)]
+                             :else [10 t])]
+    (when (and (seq digits) (every? #(<= 0 (Character/digit (char %) (int radix))) digits))
+      (let [n (BigInteger. ^String digits (int radix)) n (if neg? (.negate n) n)]
+        (when (<= (.bitLength n) 63) (.longValue n))))))
+
+(def ^:private int-attr-kinds
+  #{"align" "allockind" "allocsize" "dereferenceable" "dereferenceable_or_null" "memory" "nofpclass" "captures" "dead_on_return"
+    "alignstack" "uwtable" "vscale_range" "denormal_fpenv"})
+
+(declare memory-effects)
+
+(defn- int-attr
+  "Attribute::get(Ctx, Kind, Val) of an int kind, as an attribute value."
+  [k ^long n]
+  (case k
+    "alignstack" (list :alignstack n)
+    "align" (list :align n)
+    "dereferenceable" (list :dereferenceable (str n))
+    "dereferenceable_or_null" (list :dereferenceable_or_null (str n))
+    "allocsize" (let [e (unsigned-bit-shift-right n 32) m (bit-and n 0xFFFFFFFF)]
+                  (list :allocsize (if (= m 0xFFFFFFFF) (str e) (str e "," m))))
+    "vscale_range" (let [lo (unsigned-bit-shift-right n 32) hi (bit-and n 0xFFFFFFFF)] (list :vscale_range (str lo "," hi)))
+    "uwtable" (case n 2 :uwtable 1 '(:uwtable "sync") (refuse "uwtable(none)"))
+    ;; MemoryEffects::createFromIntValue (ModRef.h): two bits a location, IRMemLocation's order
+    "memory" (let [mr #(nth ["none" "read" "write" "readwrite"] (bit-and (unsigned-bit-shift-right n (* 2 (long %))) 3))]
+               (list :memory (memory-effects (list 'dialect-attr "llvm" "memory_effects"
+                                                   {:argMem (mr 0) :inaccessibleMem (mr 1) :errnoMem (mr 2) :other (mr 3)
+                                                    :targetMem0 (mr 4) :targetMem1 (mr 5)}))))
+    (refuse (str "the passthrough attribute " k " with a value"))))
+
+(defn- passthrough-attr
+  "convertMLIRAttributeToLLVM of the passthrough's one entry: a string (a kind, or a string attribute), or [key value] (an int
+  kind's value parsed, else a string attribute)."
+  [e]
+  (let [e (resolve-alias e)]
+    (cond
+      (string? e) (cond (int-attr-kinds e) (fail (str "LLVM attribute '" e "' expects a value"))
+                        (known-enum-attrs e) (keyword e)
+                        :else [e])
+      (vector? e) (let [[k v] e]
+                    (when-not (and (= 2 (count e)) (string? k) (string? v)) (fail "expected arrays within 'passthrough' to contain two strings"))
+                    (cond
+                      (not (known-enum-attrs k)) [k v]
+                      (int-attr-kinds k) (if-let [n (as-integer v)] (int-attr k n) [k v])
+                      (= "" v) (keyword k)
+                      :else (fail (str "LLVM attribute '" k "' does not expect a value, found '" v "'"))))
+      :else (fail "expected 'passthrough' to contain string or array attributes"))))
+
+(defn- memory-effects
+  "#llvm.memory_effects<other = .., argMem = .., ...> as memory(...)'s text (Attribute::getAsString of a MemoryEffects: the
+  other locations' kind first when it is not none or every location has it, then each location that differs from it, in
+  IRMemLocation's order, the target memories as one target_mem when they agree)."
+  [a]
+  (let [m (nth (resolve-alias a) 3)
+        mr (fn [k] (let [v (get m k)] (cond (string? v) v (nil? v) nil :else (or (enum-str v) (nth ["none" "read" "write" "readwrite"] (long (int-value v)))))))
+        other (or (mr :other) "none")
+        locs [["argmem" (or (mr :argMem) "none") false] ["inaccessiblemem" (or (mr :inaccessibleMem) "none") false]
+              ["errnomem" (or (mr :errnoMem) other) false]
+              ["target_mem0" (or (mr :targetMem0) other) true] ["target_mem1" (or (mr :targetMem1) other) true]]
+        all-same? (every? #(= other (second %)) locs)
+        target-same? (= (second (nth locs 3)) (second (nth locs 4)))
+        sb (StringBuilder.)]
+    (loop [ls locs first? (if (or (not= other "none") all-same?) (do (.append sb other) false) true) target-done? false]
+      (if-let [[l v target?] (first ls)]
+        (if (= v other)
+          (recur (rest ls) first? target-done?)
+          (do (when (and (not first?) (not target-done?)) (.append sb ", "))
+              (if (and target? target-same?)
+                (do (when-not target-done? (.append sb (str "target_mem: " v)))
+                    (recur (rest ls) false true))
+                (do (.append sb (str l ": " v))
+                    (recur (rest ls) false target-done?)))))
+        (str sb)))))
+
+(defn- allocsize-attr
+  "convertAllocsizeAttr: array<i32: E> or array<i32: E, N> as allocsize(E) or allocsize(E,N)."
+  [a]
+  (let [vs (dense-i32 a)]
+    (when (seq vs) (list :allocsize (str/join "," (map #(Integer/toUnsignedString (int %)) (take 2 vs)))))))
+
+(defn- string-fn-attrs
+  "The function attributes llvm.func and llvm.call share (convertFunctionAttributes' and the call's): unit attributes as
+  enum or string attributes, modular-format, zero-call-used-regs, the no-builtins, default_func_attrs, allocsize."
+  [as units]
+  (let [out (transient [])]
+    (doseq [[k v] units] (when (some? (get as k)) (conj! out v)))
+    (when-let [s (get as :modular_format)] (conj! out ["modular-format" s]))
+    (when-let [z (get as :zero_call_used_regs)] (conj! out ["zero-call-used-regs" z]))
+    (when-let [t (get as :trap_func_name)] (conj! out ["trap-func-name" t]))
+    (when-let [nb (resolve-alias (get as :nobuiltins))]
+      (when (empty? nb) (conj! out ["no-builtins"]))
+      (doseq [s nb :when (string? s)] (conj! out [(str "no-builtin-" s)])))
+    (when-let [d (get as :default_func_attrs)]
+      (doseq [[k v] (resolve-alias d)]
+        (cond (unit? v) (conj! out [(name k)])
+              (string? v) (conj! out [(name k) v]))))
+    (when-let [a (allocsize-attr (get as :allocsize))] (conj! out a))
+    (when-let [m (get as :memory_effects)] (conj! out (list :memory (memory-effects m))))
+    (persistent! out)))
+
+(defn- denormal-fpenv-str
+  "convertDenormalFPEnvAttribute, then DenormalFPEnv::print(OS, OmitIfSame = true) (llvm/lib/Support/FloatingPointMode.cpp,
+  llvm/include/llvm/ADT/FloatingPointMode.h's DenormalMode::print with its non-legacy names): the text inside denormal_fpenv(...)."
+  [a]
+  (let [m (nth (resolve-alias a) 3)
+        k #(enum-str (get m %))
+        dflt [(k :default_output_mode) (k :default_input_mode)]
+        f32 [(k :float_output_mode) (k :float_input_mode)]
+        mode (fn [[o i]] (if (= o i) o (str o "|" i)))]
+    (if (= f32 dflt)
+      (mode dflt)
+      (str (when (not= dflt ["ieee" "ieee"]) (str (mode dflt) ", ")) "float: " (mode f32)))))
+
+(defn- fn-attributes
+  "A function's attributes: convertFunctionAttributes and the passthrough (every function), then convertOneFunction's (a
+  definition's alone: the arm states, target-cpu ... instrument-function-exit), as attribute values."
+  [f defined?]
+  (let [as (op-attrs f)
+        out (transient (string-fn-attrs (dissoc as :trap_func_name) fn-unit-attrs))]
+    (when-let [t (get as :target_features)] (conj! out ["target-features" (let [m (nth (resolve-alias t) 3)] (str/join "," (:features m)))]))
+    (when-let [fp (get as :frame_pointer)] (conj! out ["frame-pointer" (enum-str fp)]))
+    (when-let [u (get as :uwtable_kind)] (let [k (enum-str u)] (case k "none" nil "sync" (conj! out '(:uwtable "sync")) "async" (conj! out :uwtable))))
+    (when-let [v (get as :denormal_fpenv)] (conj! out (list :denormal_fpenv (denormal-fpenv-str v))))
+    (when-let [v (get as :instrument)] (refuse "instrument"))
+    (when-let [p (get as :passthrough)] (doseq [e (resolve-alias p)] (conj! out (passthrough-attr e))))
+    (when defined?
+      (cond (some? (get as :arm_streaming)) (conj! out ["aarch64_pstate_sm_enabled"])
+            (some? (get as :arm_locally_streaming)) (conj! out ["aarch64_pstate_sm_body"])
+            (some? (get as :arm_streaming_compatible)) (conj! out ["aarch64_pstate_sm_compatible"]))
+      (cond (some? (get as :arm_new_za)) (conj! out ["aarch64_new_za"])
+            (some? (get as :arm_in_za)) (conj! out ["aarch64_in_za"])
+            (some? (get as :arm_out_za)) (conj! out ["aarch64_out_za"])
+            (some? (get as :arm_inout_za)) (conj! out ["aarch64_inout_za"])
+            (some? (get as :arm_preserves_za)) (conj! out ["aarch64_preserves_za"]))
+      (when-let [c (get as :target_cpu)] (conj! out ["target-cpu" c]))
+      (when-let [c (get as :tune_cpu)] (conj! out ["tune-cpu" c]))
+      (when-let [c (get as :reciprocal_estimates)] (conj! out ["reciprocal-estimates" c]))
+      (when-let [c (get as :prefer_vector_width)] (conj! out ["prefer-vector-width" c]))
+      (when (some? (get as :use_sample_profile)) (conj! out ["use-sample-profile"]))
+      (when-let [v (resolve-alias (get as :vscale_range))]
+        (let [m (nth v 3)] (conj! out (list :vscale_range (str (int-value (:minRange m)) "," (int-value (:maxRange m)))))))
+      (when (contains? as :no_signed_zeros_fp_math)
+        (conj! out ["no-signed-zeros-fp-math" (if (#{true 1 'true} (get as :no_signed_zeros_fp_math)) "true" "false")]))
+      (when-let [c (get as :fp_contract)] (conj! out ["fp-contract" c]))
+      (when-let [c (get as :instrument_function_entry)] (conj! out ["instrument-function-entry" c]))
+      (when-let [c (get as :instrument_function_exit)] (conj! out ["instrument-function-exit" c])))
+    (persistent! out)))
+
+(declare md-tuple md-string md-const)
+
+(defn- function-md
+  "The function's own metadata attachments: function_entry_count's !prof (MDBuilder::createFunctionEntryCount)."
+  [f]
+  (let [as (op-attrs f)]
+    (vec (keep identity
+               [;; convertFunctionKernelAttributes
+                (when-let [h (resolve-alias (get as :vec_type_hint))]
+                  (let [m (nth h 3) t (resolve-alias (:hint m)) t (if (and (seq? t) (= 'type (first t))) (second t) t)]
+                    ["!vec_type_hint" (md-tuple [(md-const (ir/c-undef (ltype t))) (md-const (ir/c-int 'i32 (if (true? (:is_signed m)) 1 0)))])]))
+                (when-let [a (get as :work_group_size_hint)]
+                  ["!work_group_size_hint" (md-tuple (map #(md-const (ir/c-int 'i32 %)) (dense-i32 a)))])
+                (when-let [a (get as :reqd_work_group_size)]
+                  ["!reqd_work_group_size" (md-tuple (map #(md-const (ir/c-int 'i32 %)) (dense-i32 a)))])
+                (when-let [a (get as :intel_reqd_sub_group_size)]
+                  ["!intel_reqd_sub_group_size" (md-tuple [(md-const (ir/c-int 'i32 (int-value a)))])])
+                (when-let [e (resolve-alias (get as :function_entry_count))]
+                  (let [m (nth e 3)
+                        synthetic? (= "synthetic" (enum-str (:count_type m)))
+                        imports (let [i (:imports m)] (cond (nil? i) [] (sequential? i) i :else [i]))
+                        guids (sort (distinct (map #(ir/unsigned-of (int-value %) 64) imports)))
+                        i64 #(md-const (ir/c-int 'i64 %))]
+                    ["!prof" (md-tuple (concat [(md-string (if synthetic? "synthetic_function_entry_count" "function_entry_count"))
+                                                (i64 (int-value (:entry_count m)))]
+                                               (map i64 guids)))]))]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Functions: the IRBuilder
+
+(def ^:dynamic *fn* "The function being converted: an atom of its record." nil)
+(def ^:dynamic *vals* "The SSA values' mapping: a java.util.HashMap of symbol -> value." nil)
+(def ^:dynamic *blocks* "The MLIR block name -> LLVM block." nil)
+(def ^:dynamic *insert* "The block the builder inserts into (an LLVM block)." nil)
+(def ^:dynamic *insert-before*
+  "The instruction (its :id) of *insert* the builder inserts before (IRBuilder::SetInsertPoint(Instruction*)), nil for the block's
+  end: the OpenMP translation's insertion points (arbace.mlir.llvm.cfg)."
+  nil)
+(def ^:dynamic *fmf* "The builder's fast-math flags (FastMathFlagGuard): a vector of keywords." [])
+(def ^:dynamic *global-init* "True in a global's or alias's initializer region: no instruction may be made." false)
+(def ^:dynamic *cur-loc* "The builder's current debug location (SetCurrentDebugLocation): a DILocation node or nil." nil)
+(def ^:dynamic *chunk-lines*
+  "The section's line starts (a long array): an op's implicit location is the line and column of its name in the section's text."
+  nil)
+
+(defn new-block [] {:k :local :t 'label :id (Object.) :insts (java.util.ArrayList.) :preds (java.util.ArrayList.)})
+
+(defn value-of
+  "lookupValue: the LLVM value of an MLIR SSA use."
+  [s]
+  (or (.get ^java.util.HashMap *vals* s) (fail (str "use of an unmapped value " s))))
+
+(defn map-value! [s v] (.put ^java.util.HashMap *vals* s v))
+
+(defn set-name!
+  "Value::setName in the function `fnrec` (an atom): the value's (its :id's) name in the function's symbol table, made unique as
+  ValueSymbolTable::makeUniqueName makes a local's (the base and the table's LastUnique counter, incremented, without a dot);
+  an empty name removes it. The name taken."
+  [fnrec id ^String base]
+  (when-not (:vnames @fnrec)
+    (swap! fnrec assoc :vnames (java.util.IdentityHashMap.) :vst (java.util.HashMap.) :last-unique (long-array 1)))
+  (let [{:keys [^java.util.IdentityHashMap vnames ^java.util.HashMap vst ^longs last-unique]} @fnrec]
+    (when-let [old (.get vnames id)] (.remove vst old) (.remove vnames id))
+    (when-not (= "" base)
+      (let [nm (if-not (.containsKey vst base)
+                 base
+                 (loop [] (let [n (aset last-unique 0 (inc (aget last-unique 0))) c (str base n)]
+                            (if (.containsKey vst c) (recur) c))))]
+        (.put vst nm id)
+        (.put vnames id nm)
+        nm))))
+
+(defn value-name "A local value's name in the function `fnrec` (an atom), nil when unnamed." [fnrec id]
+  (when-let [^java.util.IdentityHashMap vn (:vnames @fnrec)] (.get vn id)))
+
+(defn emit!
+  "Insert an instruction at the builder's point: {:t T :void? b ...} with :form (fn [w] FORM); its value. An instruction with a
+  :name (the OpenMP translation's) is named in *fn* (set-name!), the name kept in the function's table, not the record."
+  [inst]
+  (when *global-init* (fail "unemittable constant value"))
+  (let [id (Object.)
+        nm (:name inst)
+        ;; IRBuilder::Insert's AddMetadataToInst: the current debug location
+        inst (cond-> (dissoc (assoc inst :id id) :name) *cur-loc* (update :md (fnil conj []) ["!dbg" *cur-loc*]))
+        ^java.util.ArrayList insts (:insts *insert*)]
+    (if-let [b *insert-before*]
+      (let [i (loop [i 0] (cond (= i (.size insts)) (fail "an insertion point before an instruction not in the block")
+                                (identical? b (:id (.get insts i))) i
+                                :else (recur (inc i))))]
+        (.add insts (int i) inst))
+      (.add insts inst))
+    (when (and nm (not= "" nm)) (set-name! *fn* id nm))
+    {:k :local :t (:t inst) :id id :inst inst}))
+
+(defn- emit-record!
+  "DIBuilder's insertDbgValueIntrinsic, insertDeclare and insertLabel at the builder's end: a debug record, which the next
+  instruction inserted takes (it is printed before it); `:md-slots` the nodes SlotTracker numbers for it, in order."
+  [rec]
+  (when *global-init* (fail "unemittable constant value"))
+  (.add ^java.util.ArrayList (:insts *insert*) (assoc rec :record true :void? true :id (Object.))))
+
+(declare tv)
+
+(defn dbg-variable-record
+  "A DbgVariableRecord of kind `k` (dbg_value, dbg_declare) of location value `v`, variable `var`, expression `ex` and location
+  `dl`, its fields kept as :dbg (the OpenMP builder's FixupDebugInfoForOutlinedFunction rewrites them)."
+  [k v var ex dl]
+  {:md-slots [var dl] :dbg {:k k :v v :var var :ex ex :dl dl}
+   :form (fn [w] (list k (tv w v) ((:mdop w) var) ((:mdop w) ex) ((:mdop w) dl)))})
+
+(defn- implicit-loc
+  "The location the parser gives a form without `loc(...)`: its line and column in the section (FileLineColLoc)."
+  [x]
+  (if-let [at (:mlir/at (meta x))]
+    (let [^longs ls *chunk-lines*
+          i (if ls (let [r (java.util.Arrays/binarySearch ls (long at))] (if (neg? r) (- (- r) 2) r)) 0)]
+      (list 'file-loc "" (inc i) (inc (- (long at) (if ls (aget ls i) 0)))))
+    'unknown-loc))
+
+(defn op-loc "An op's location, normalized (arbace.mlir.llvm.debug/norm-loc)." [f]
+  (if-let [l (:loc (op-opts f))] (dbg/norm-loc (deep-resolve l)) (implicit-loc f)))
+
+(defn arg-loc "A block argument's location ([name type loc?])." [a]
+  (if-let [l (nth a 2 nil)] (dbg/norm-loc (deep-resolve l)) (implicit-loc (first a))))
+
+(defn- add-pred!
+  "A terminator's successor use of block b (LLVM's use list: the newest first)."
+  [b] (.add ^java.util.ArrayList (:preds b) 0 *insert*))
+
+(defn- block-of [nm] (or (get *blocks* nm) (fail (str "reference to an undefined block " nm))))
+
+(defn tv "A typed operand [T form] for the writer." [w v] [(:t v) ((:v w) v)])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Metadata values (uniqued: Clojure data; distinct: with an :id)
+
+(defn md-tuple [ops] {:md :tuple :ops (vec ops)})
+(defn md-string [s] {:md :string :s s})
+(defn md-const [c] {:md :value :v c})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Loop annotations and access groups (LoopAnnotationTranslation.cpp)
+
+(defn md-distinct
+  "MDNode::getDistinct: a node of its own, never uniqued (its :id); `self?` puts a reference to itself first."
+  [ops self?]
+  (let [id (Object.)]
+    {:md :tuple :distinct true :id id :ops (vec (if self? (cons {:md :ref :id id} ops) ops))}))
+
+(defn- access-group-md
+  "getAccessGroup: one distinct empty node per access group attribute."
+  [a]
+  (let [k (deep-resolve a)]
+    (or (get-in @*m* [:access-groups k])
+        (let [n (md-distinct [] false)] (swap! *m* assoc-in [:access-groups k] n) n))))
+
+(declare loop-annotation-md)
+
+(defn- loop-options
+  "convertLoopOptions of each sub-attribute: [[kind params] ...] as the nodes convert() adds, in its order."
+  [m]
+  (let [out (java.util.ArrayList.)
+        sub (fn [k] (when-let [a (resolve-alias (get m k))] (nth a 3)))
+        bool (fn [o k] (let [v (get o k)] (cond (true? v) true (false? v) false :else nil)))
+        unit-node (fn [nm] (.add out (md-tuple [(md-string nm)])))
+        unit-if (fn [nm v] (when (true? v) (unit-node nm)))
+        i32-node (fn [nm v] (.add out (md-tuple [(md-string nm) (md-const (ir/c-int 'i32 v))])))
+        bool-node (fn [nm v neg?] (when (some? v) (.add out (md-tuple [(md-string nm) (md-const (ir/c-int 'i1 (if (not= neg? v) 1 0)))]))))
+        int-node (fn [nm o k] (when-let [v (get o k)] (i32-node nm (int-value v))))
+        followup (fn [nm o k] (when-let [a (get o k)] (.add out (md-tuple [(md-string nm) (loop-annotation-md a)]))))]
+    ;; convertLocation: a fused location whose metadata is a local scope, translated in that scope
+    (doseq [k [:startLoc :endLoc] :let [l (get m k)] :when (some? l)]
+      (let [l (dbg/norm-loc (deep-resolve l))
+            md (when (and (seq? l) (= 'fused-loc (first l))) (nth l 2 nil))]
+        (when (dbg/local-scope-kinds (when (seq? md) (nth md 2)))
+          (when-let [scope (dbg/translate md)]
+            (.add out (dbg/translate-loc l scope))))))
+    (unit-if "llvm.loop.disable_nonforced" (bool m :disableNonforced))
+    (unit-if "llvm.loop.mustprogress" (bool m :mustProgress))
+    (when-some [v (bool m :isVectorized)] (i32-node "llvm.loop.isvectorized" (if v 1 0)))
+    (when-let [o (sub :vectorize)]
+      (bool-node "llvm.loop.vectorize.enable" (bool o :disable) true)
+      (bool-node "llvm.loop.vectorize.predicate.enable" (bool o :predicateEnable) false)
+      (bool-node "llvm.loop.vectorize.scalable.enable" (bool o :scalableEnable) false)
+      (int-node "llvm.loop.vectorize.width" o :width)
+      (followup "llvm.loop.vectorize.followup_vectorized" o :followupVectorized)
+      (followup "llvm.loop.vectorize.followup_epilogue" o :followupEpilogue)
+      (followup "llvm.loop.vectorize.followup_all" o :followupAll))
+    (when-let [o (sub :interleave)] (int-node "llvm.loop.interleave.count" o :count))
+    (when-let [o (sub :unroll)]
+      (when-some [d (bool o :disable)] (unit-node (if d "llvm.loop.unroll.disable" "llvm.loop.unroll.enable")))
+      (int-node "llvm.loop.unroll.count" o :count)
+      (bool-node "llvm.loop.unroll.runtime.disable" (bool o :runtimeDisable) false)
+      (unit-if "llvm.loop.unroll.full" (bool o :full))
+      (followup "llvm.loop.unroll.followup_unrolled" o :followupUnrolled)
+      (followup "llvm.loop.unroll.followup_remainder" o :followupRemainder)
+      (followup "llvm.loop.unroll.followup_all" o :followupAll))
+    (when-let [o (sub :unrollAndJam)]
+      (when-some [d (bool o :disable)] (unit-node (if d "llvm.loop.unroll_and_jam.disable" "llvm.loop.unroll_and_jam.enable")))
+      (int-node "llvm.loop.unroll_and_jam.count" o :count)
+      (followup "llvm.loop.unroll_and_jam.followup_outer" o :followupOuter)
+      (followup "llvm.loop.unroll_and_jam.followup_inner" o :followupInner)
+      (followup "llvm.loop.unroll_and_jam.followup_remainder_outer" o :followupRemainderOuter)
+      (followup "llvm.loop.unroll_and_jam.followup_remainder_inner" o :followupRemainderInner)
+      (followup "llvm.loop.unroll_and_jam.followup_all" o :followupAll))
+    (when-let [o (sub :licm)]
+      (unit-if "llvm.licm.disable" (bool o :disable))
+      (unit-if "llvm.loop.licm_versioning.disable" (bool o :versioningDisable)))
+    (when-let [o (sub :distribute)]
+      (bool-node "llvm.loop.distribute.enable" (bool o :disable) true)
+      (followup "llvm.loop.distribute.followup_coincident" o :followupCoincident)
+      (followup "llvm.loop.distribute.followup_sequential" o :followupSequential)
+      (followup "llvm.loop.distribute.followup_fallback" o :followupFallback)
+      (followup "llvm.loop.distribute.followup_all" o :followupAll))
+    (when-let [o (sub :pipeline)]
+      (bool-node "llvm.loop.pipeline.disable" (bool o :disable) false)
+      (int-node "llvm.loop.pipeline.initiationinterval" o :initiationinterval))
+    (when-let [o (sub :peeled)] (int-node "llvm.loop.peeled.count" o :count))
+    (when-let [o (sub :unswitch)] (unit-if "llvm.loop.unswitch.partial.disable" (bool o :partialDisable)))
+    (let [pa (resolve-alias (get m :parallelAccesses))
+          pa (cond (nil? pa) [] (vector? pa) pa :else [pa])]
+      (when (seq pa)
+        (.add out (md-tuple (into [(md-string "llvm.loop.parallel_accesses")] (map access-group-md pa))))))
+    (vec out)))
+
+(defn loop-annotation-md
+  "translateLoopAnnotation: the distinct, self-referencing loop node of a #llvm.loop_annotation, one per attribute."
+  [a]
+  (let [k (deep-resolve a)]
+    (or (get-in @*m* [:loop-mds k])
+        (let [n (md-distinct (loop-options (nth (resolve-alias a) 3)) true)]
+          (swap! *m* assoc-in [:loop-mds k] n)
+          n))))
+
+(defn- access-groups-md
+  "getAccessGroups: the op's access groups, one node for one group, a tuple of them for more; nil for none."
+  [f]
+  (let [gs (resolve-alias (attr f :access_groups))]
+    (when (seq gs)
+      (if (= 1 (count gs)) (access-group-md (first gs)) (md-tuple (mapv access-group-md gs))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Operations
+
+(declare convert-op! branch-weights)
+
+(defn operand-values [f] (mapv value-of (op-operands f)))
+
+(defn result-type [f] (ltype (first (op-result-types f))))
+
+(defn set-result! [f v]
+  (when-let [r (first (op-results f))] (map-value! r v))
+  v)
+
+(defn- fmf-of
+  "FastmathFlags as AsmWriter writes them: fast, else nnan ninf nsz arcp contract afn reassoc."
+  [f]
+  (let [a (resolve-alias (attr f :fastmathFlags))
+        vs (if (and (seq? a) (= 'dialect-attr (first a))) (let [v (:value (nth a 3))] (if (string? v) (str/split v #",\s*") v)) [])
+        s (set (mapcat #(if (= % "fast") ["nnan" "ninf" "nsz" "arcp" "contract" "afn" "reassoc"] [%]) vs))]
+    (cond
+      (= 7 (count (filter s ["nnan" "ninf" "nsz" "arcp" "contract" "afn" "reassoc"]))) [:fast]
+      :else (vec (for [k ["nnan" "ninf" "nsz" "arcp" "contract" "afn" "reassoc"] :when (s k)] (keyword k))))))
+
+(defn- fp-math-type?
+  "FPMathOperator's types for a call, a phi or a select: a float, a vector of floats, arrays of them, a struct of one float type."
+  [t]
+  (cond
+    (ir/array-type? t) (fp-math-type? (ir/elem-type t))
+    (ir/struct-type? t) (let [[es] (ir/struct-body t)] (and (seq es) (apply = es) (ir/fp-or-fp-vec? (first es))))
+    :else (ir/fp-or-fp-vec? t)))
+
+(defn- overflow-of
+  "IntegerOverflowFlags: [nuw? nsw?] from the property (an integer bit set, nsw 1, nuw 2, or #llvm.overflow<...>)."
+  [f]
+  (let [a (resolve-alias (attr f :overflowFlags))]
+    (cond
+      (nil? a) [false false]
+      (and (seq? a) (= 'dialect-attr (first a))) (let [v (:value (nth a 3)) vs (set (if (string? v) (str/split v #",\s*") v))]
+                                                    [(contains? vs "nuw") (contains? vs "nsw")])
+      :else (let [n (long (int-value a))] [(pos? (bit-and n 2)) (pos? (bit-and n 1))]))))
+
+(defn binop!
+  "IRBuilder's CreateBinOp with TargetFolder: two constants fold (ir/fold-binop), else (or when the fold gives nil) the
+  instruction."
+  [op t a b flags]
+  (or (when (and (ir/constant? a) (ir/constant? b)) (ir/fold-binop op a b flags))
+      (emit! {:t t :form (fn [w] (list* op (concat flags [t ((:v w) a) ((:v w) b)])))})))
+
+(def ^:private int-binops
+  {"llvm.add" 'add "llvm.sub" 'sub "llvm.mul" 'mul "llvm.udiv" 'udiv "llvm.sdiv" 'sdiv "llvm.urem" 'urem "llvm.srem" 'srem
+   "llvm.and" 'and "llvm.or" 'or "llvm.xor" 'xor "llvm.shl" 'shl "llvm.lshr" 'lshr "llvm.ashr" 'ashr})
+
+(def ^:private fp-binops {"llvm.fadd" 'fadd "llvm.fsub" 'fsub "llvm.fmul" 'fmul "llvm.fdiv" 'fdiv "llvm.frem" 'frem})
+
+(def ^:private casts
+  {"llvm.bitcast" 'bitcast "llvm.addrspacecast" 'addrspacecast "llvm.inttoptr" 'inttoptr "llvm.ptrtoint" 'ptrtoint
+   "llvm.ptrtoaddr" 'ptrtoaddr "llvm.sext" 'sext "llvm.zext" 'zext "llvm.trunc" 'trunc "llvm.sitofp" 'sitofp "llvm.uitofp" 'uitofp
+   "llvm.fptosi" 'fptosi "llvm.fptoui" 'fptoui "llvm.fpext" 'fpext "llvm.fptrunc" 'fptrunc})
+
+(def icmp-preds ["eq" "ne" "slt" "sle" "sgt" "sge" "ult" "ule" "ugt" "uge"])
+(def fcmp-preds ["false" "oeq" "ogt" "oge" "olt" "ole" "one" "ord" "ueq" "ugt" "uge" "ult" "ule" "une" "uno" "true"])
+
+(def ^:private orderings {0 nil 1 :unordered 2 :monotonic 4 :acquire 5 :release 6 :acq_rel 7 :seq_cst})
+
+(defn- md-kind-attachments
+  "An instruction's metadata attachments from the op: nontemporal, invariant.load, invariant.group (kind, node)."
+  [f]
+  (cond-> []
+    (flag? f :nontemporal) (conj ["!nontemporal" (md-tuple [(md-const (ir/c-int 'i32 1))])])
+    (flag? f :invariant) (conj ["!invariant.load" (md-tuple [])])
+    (flag? f :invariantGroup) (conj ["!invariant.group" (md-tuple [])])))
+
+(defn- cached-md!
+  "The node of attribute a in cache k of the module (one node per attribute, as ModuleTranslation's mappings keep them)."
+  [k a make]
+  (let [kk (deep-resolve a)]
+    (or (get-in @*m* [k kk])
+        (let [n (make)] (swap! *m* assoc-in [k kk] n) n))))
+
+(defn- tbaa-md
+  "createTBAAMetadata's node of a TBAA attribute: a root (its id's string, or an anonymous root referencing itself, which LLVM
+  makes distinct), a type descriptor (its id, each member's type and i64 offset), a tag (base type, access type, i64 offset,
+  i64 1 when constant)."
+  [a]
+  (let [a (resolve-alias a)
+        m (nth a 3)
+        i64 #(md-const (ir/c-int 'i64 (int-value %)))]
+    (cached-md! :tbaa a
+      (fn []
+        (case (nth a 2)
+          "tbaa_root" (if-let [id (:id m)] (md-tuple [(md-string id)]) (md-distinct [] true))
+          "tbaa_type_desc" (md-tuple (cons (md-string (:id m))
+                                           (mapcat (fn [mem] (let [mm (nth (resolve-alias mem) 3)] [(tbaa-md (:typeDesc mm)) (i64 (:offset mm))]))
+                                                   (resolve-alias (:members m)))))
+          "tbaa_tag" (md-tuple (concat [(tbaa-md (:base_type m)) (tbaa-md (:access_type m)) (i64 (:offset m))]
+                                       (when (true? (:constant m)) [(i64 1)])))
+          (fail (str "a TBAA attribute " (nth a 2))))))))
+
+(defn- alias-scope-md
+  "getOrCreateAliasScope: the scope's node [id, domain, description?] and its domain's [id, description?], an id that is a
+  string written as its MDString, a distinct id as the node itself (LLVM makes the self-referencing node distinct)."
+  [a]
+  (let [a (resolve-alias a)
+        node (fn [m extra] (let [id (resolve-alias (:id m)) desc (:description m)
+                                 rest-ops (concat extra (when desc [(md-string desc)]))]
+                             (if (string? id) (md-tuple (cons (md-string id) rest-ops)) (md-distinct rest-ops true))))]
+    (cached-md! :alias-scopes a
+      (fn []
+        (let [m (nth a 3)
+              d (resolve-alias (:domain m))
+              dn (cached-md! :alias-domains d (fn [] (node (nth d 3) [])))]
+          (node m [dn]))))))
+
+(defn- aa-attachments
+  "setAccessGroupsMetadata, setAliasScopeMetadata, setTBAAMetadata and setDereferenceableMetadata: the op's attachments."
+  [f]
+  (let [scopes (fn [k] (let [v (resolve-alias (attr f k))] (when (seq v) (md-tuple (map alias-scope-md v)))))
+        tags (resolve-alias (attr f :tbaa))
+        deref (some-> (attr f :dereferenceable) resolve-alias (nth 3))]
+    (vec (keep identity
+               [(when-let [g (access-groups-md f)] ["!llvm.access.group" g])
+                (when-let [n (scopes :alias_scopes)] ["!alias.scope" n])
+                (when-let [n (scopes :noalias_scopes)] ["!noalias" n])
+                ;; more than one tag: a warning, no attachment
+                (when (= 1 (count tags)) ["!tbaa" (tbaa-md (first tags))])
+                (when deref [(if (true? (:mayBeNull deref)) "!dereferenceable_or_null" "!dereferenceable")
+                             (md-tuple [(md-const (ir/c-int 'i64 (int-value (:bytes deref))))])])]))))
+
+(defn- sync-scope
+  "getLLVMSyncScope: the op's syncscope name, nil for the system scope (LLVMContext's \"\", SyncScope::System, printed without one)."
+  [f]
+  (let [ss (attr f :syncscope)] (when-not (or (nil? ss) (= "" ss)) ss)))
+
+(defn- mem-opts
+  "A load's or store's trailing options: :atomic, :syncscope, :align, :volatile, :md."
+  [f t]
+  (let [ord (orderings (long (int-value (or (attr f :ordering) 0))))
+        al (when-let [a (attr f :alignment)] (let [n (long (int-value a))] (when (pos? n) n)))]
+    {:volatile (flag? f :volatile_) :atomic ord :syncscope (sync-scope f) :align (or al (ir/abi-align t))
+     :md (into (md-kind-attachments f) (aa-attachments f))}))
+
+(defn- opts-list [o keys] (mapcat (fn [k] (let [v (get o k)] (when (and (some? v) (not= v false) (not= v [])) [k v]))) keys))
+
+(defn- call-arg-attrs
+  "The call's arg_attrs and res_attrs: per argument attribute vectors and the return's."
+  [f n]
+  (let [aa (resolve-alias (attr f :arg_attrs)) ra (resolve-alias (attr f :res_attrs))]
+    [(vec (for [i (range n)] (if (and aa (< i (count aa))) (ir/attr-sort (param-attrs (nth aa i))) [])))
+     (if (seq ra) (ir/attr-sort (param-attrs (first ra))) [])]))
+
+(def ^:private call-unit-attrs
+  [[:convergent :convergent] [:no_unwind :nounwind] [:will_return :willreturn] [:noreturn :noreturn] [:optsize :optsize]
+   [:minsize :minsize] [:save_reg_params ["save-reg-params"]] [:builtin :builtin] [:nobuiltin :nobuiltin] [:returns_twice :returns_twice]
+   [:cold :cold] [:hot :hot] [:noduplicate :noduplicate] [:no_inline :noinline] [:always_inline :alwaysinline]
+   [:inline_hint :inlinehint] [:no_caller_saved_registers ["no_caller_saved_registers"]] [:nocallback :nocallback]])
+
+(defn- call-fn-attrs
+  "The call-site function attributes of llvm.call (LLVMToLLVMIRTranslation's CallOp case) and llvm.invoke (its unit attributes)."
+  [f]
+  (string-fn-attrs (op-attrs f) call-unit-attrs))
+
+(def ^:private tail-kinds {"none" nil "tail" :tail "musttail" :musttail "notail" :notail})
+
+(defn- callee-of
+  "The callee: (sym \"f\") looked up, or the first operand (an indirect call)."
+  [f]
+  (if-let [c (attr f :callee)]
+    [(or (lookup-global (second (resolve-alias c))) (fail (str "unknown callee " (pr-str c)))) false]
+    [nil true]))
+
+(defn- call-form
+  [w head ret fty callee args arg-attrs ret-attrs fn-attrs extra]
+  (let [[_ _ ps] fty
+        var? (= '& (peek ps))
+        fixed (if var? (pop ps) ps)
+        ;; the call's type is written whole when the callee is variadic (AsmWriter: a vararg function type)
+        t (if var? fty ret)]
+    (apply list head t ((:v w) callee)
+           (vec (map-indexed (fn [i a] (into [(:t a)] (conj (mapv #(w/attr-form % false) (nth arg-attrs i []))
+                                                             (if (= :md (:k a)) ((:mdop w) (:node a)) ((:v w) a)))))
+                             args))
+           (concat (when (seq ret-attrs) [:ret-attrs (mapv #(w/attr-form % false) ret-attrs)])
+                   ;; maybePrintCallAddrSpace: the callee's address space when it is not 0 (the program address space)
+                   (let [as (long (if (ir/ptr-type? (:t callee)) (ir/ptr-as (:t callee)) 0))
+                         pas (long (:program-as ir/*dl* 0))]
+                     (when (or (not= 0 as) (not= 0 pas)) [:addrspace as]))
+                   (when (seq fn-attrs) [:attrs [((:group w) fn-attrs)]])
+                   extra))))
+
+(declare op-bundles bundles-opt)
+
+(defn- convert-call!
+  [f]
+  (let [[callee indirect?] (callee-of f)
+        opds (operand-values f)
+        callee (if indirect? (first opds) callee)
+        [opds bundles] (op-bundles f opds)
+        args (if indirect? (vec (rest opds)) opds)
+        rts (op-result-types f)
+        ret (if (seq rts) (ltype (first rts)) 'void)
+        vt (attr f :var_callee_type)
+        fty (if vt (ltype vt) (list 'fn ret (mapv :t args)))
+        cc (cconv-of (attr f :CConv))
+        tail (tail-kinds (or (enum-str (attr f :TailCallKind)) "none"))
+        fmf (if (fp-math-type? ret) (fmf-of f) [])
+        [arg-attrs ret-attrs] (call-arg-attrs f (count args))
+        fn-attrs (ir/attr-sort (call-fn-attrs f))]
+    (let [v (emit! {:t ret :void? (= ret 'void) :call true :fn-attrs fn-attrs :md (into (vec (keep identity [(branch-weights f)])) (aa-attachments f))
+                    :arg-comments (when-not indirect? (arg-comments callee args))
+                    :form (fn [w] (call-form w 'call ret fty callee args arg-attrs ret-attrs fn-attrs
+                                             (concat (when tail [:tail tail]) (when (seq fmf) [:fmf fmf]) (when cc [:cconv cc])
+                                                     (bundles-opt w bundles))))})]
+      (set-result! f v))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Intrinsics (ModuleTranslation.cpp's createIntrinsicCall, the llvmBuilders of LLVM_IntrOpBase's ops, Intrinsics.cpp's
+;; getOrInsertDeclaration; the table mlir/llvm-intrinsics.edn, arbace.mlir.llvm.intrinsics)
+
+(defn- merge-attrs
+  "AttrBuilder::merge: the attributes `added` over `base`, a kind in both taking added's value."
+  [base added]
+  (let [ks (set (map ir/attr-key added))]
+    (vec (concat (remove #(ks (ir/attr-key %)) base) added))))
+
+(defn- intrinsic-attrs
+  "Intrinsic::getAttributes of the intrinsic entry `e` for the function type: {:fn :ret :params}, each sorted."
+  [e ret params]
+  (let [a (intr/attributes e ret params #(int-attr "memory" %))]
+    {:fn (ir/attr-sort (:fn a)) :ret (ir/attr-sort (:ret a)) :params (mapv ir/attr-sort (:params a))}))
+
+(defn- intrinsic-declaration!
+  "Intrinsic::getOrInsertDeclaration of [name entry] named `fname` (the overload types' getName) for the function type: the
+  module's function of that name, else a declaration made with getAttributes' attributes and appended to the functions; its
+  pointer."
+  [[nm e] fname ret params]
+  (let [fty (list 'fn ret (vec params))
+        var? (= '& (peek (vec params)))
+        params (if var? (pop (vec params)) (vec params))]
+    (when-not (intr/signature-valid? nm fty)
+      (refuse (str "the intrinsic " fname " called as " (pr-str fty) " (not its signature)")))
+    (if-let [fr (first (filter #(= fname (:name @%)) (:functions @*m*)))]
+      (do (when-not (and (= ret (:ret @fr)) (= params (:params @fr)) (= var? (boolean (:varargs @fr))))
+            (refuse (str "the intrinsic " fname " declared with another type (renamed .invalid)")))
+          (lookup-global fname))
+      (let [as (intrinsic-attrs e ret params)
+            rec {:kind :function :name fname :ret ret :params params :varargs var? :linkage :external
+                 :fn-attrs (:fn as) :param-attrs (:params as) :ret-attrs (:ret as)
+                 :args (vec (for [t params] {:k :local :t t :id (Object.)}))}
+            v (ir/c-global 'ptr fname)]
+        (swap! *m* (fn [m] (-> m (update :functions conj (atom rec)) (assoc-in [:by-name fname] v))))
+        v))))
+
+(defn- op-bundles
+  "createIntrinsicCall's and convertOperandBundles' bundles: with op_bundle_sizes and op_bundle_tags both set, the last operands
+  (as many as the sizes sum to) as [tag values] each; [the other operands, the bundles]."
+  [f opds]
+  (let [sizes (dense-i32 (attr f :op_bundle_sizes))
+        tags (resolve-alias (attr f :op_bundle_tags))]
+    (if (and (some? (attr f :op_bundle_sizes)) (some? tags) (seq sizes))
+      (let [n (reduce + sizes)
+            k (- (count opds) n)
+            bopds (subvec opds k)]
+        [(subvec opds 0 k)
+         (loop [ss sizes ts (seq tags) at 0 out []]
+           (if (seq ss)
+             (let [sz (long (first ss))]
+               (recur (rest ss) (rest ts) (+ at sz) (conj out [(resolve-alias (first ts)) (subvec bopds at (+ at sz))])))
+             out))])
+      [opds []])))
+
+(defn- bundles-opt [w bundles]
+  (when (seq bundles) [:bundles (mapv (fn [[tag vs]] (into [tag] (map #(tv w %) vs))) bundles)]))
+
+(defn- immarg-constant
+  "createIntrinsicCall's immarg: getLLVMConstant of the attribute (an IntegerAttr or FloatAttr) in its own type."
+  [a]
+  (let [a (resolve-alias a)
+        at (cond (boolean? a) 'i1
+                 (integer? a) 'i64
+                 (and (seq? a) (= 'int (first a))) (or (attr-type a) 'i64)
+                 (and (seq? a) (= 'float (first a))) (or (attr-type a) 'f64)
+                 :else (refuse (str "an immarg attribute " (pr-str a))))]
+    (constant-of (ltype at) a)))
+
+(defn intrinsic-call!
+  "builder.CreateCall of the intrinsic `[name entry]`: the declaration for the overload types, the call (the builder's fast-math
+  flags when it is an FPMathOperator), its value. Options: :arg-attrs :ret-attrs :fn-attrs (the call's) :bundles :md, :fname
+  (the declaration's name when the caller has it)."
+  [ie tys ret args & {:keys [arg-attrs ret-attrs bundles md fname fn-attrs]}]
+  (let [nfixed (:vararg (second ie))
+        ;; Intrinsic::getType: a variadic intrinsic's fixed parameters, then `...`
+        params (if nfixed (conj (vec (take nfixed (map :t args))) '&) (mapv :t args))
+        callee (intrinsic-declaration! ie (or fname (if (seq tys) (intr/intrinsic-name (first ie) tys) (first ie))) ret params)
+        fty (list 'fn ret params)
+        fmf (if (fp-math-type? ret) *fmf* [])]
+    (emit! {:t ret :void? (= ret 'void) :call true :fn-attrs (vec fn-attrs) :md (vec md)
+            :md-operands (vec (keep #(when (= :md (:k %)) (:node %)) args))
+            :arg-comments (arg-comments callee args)
+            :form (fn [w] (call-form w 'call ret fty callee args (or arg-attrs []) (or ret-attrs []) (vec fn-attrs)
+                                     (concat (when (seq fmf) [:fmf fmf]) (bundles-opt w bundles))))})))
+
+(defn get-or-insert-function!
+  "Module::getOrInsertFunction(fname, ret(params)): the module's function of that name (whatever its type: the call states its
+  own), else an external declaration of the type, without attributes, appended to the functions; its pointer. A global variable
+  of that name is refused (LLVM would return it as the callee)."
+  [fname ret params]
+  (cond
+    (some #(= fname (:name @%)) (:functions @*m*)) (lookup-global fname)
+    (lookup-global fname) (refuse (str "getOrInsertFunction of " fname ", a global variable's name"))
+    :else (let [rec {:kind :function :name fname :ret ret :params (vec params) :varargs false :linkage :external
+                     :fn-attrs [] :param-attrs [] :ret-attrs []
+                     :args (vec (for [t params] {:k :local :t t :id (Object.)}))}
+                v (ir/c-global 'ptr fname)]
+            (swap! *m* (fn [m] (-> m (update :functions conj (atom rec)) (assoc-in [:by-name fname] v))))
+            v)))
+
+(defn call-function!
+  "IRBuilder::CreateCall(getOrInsertFunction(fname, ret(params)), args): the call, its value."
+  [fname ret params args]
+  (let [callee (get-or-insert-function! fname ret params)
+        fty (list 'fn ret (vec params))]
+    (emit! {:t ret :void? (= ret 'void) :call true :fn-attrs [] :md []
+            :form (fn [w] (call-form w 'call ret fty callee args [] [] [] nil))})))
+
+(defn call-value!
+  "IRBuilder::CreateCall(fty, callee, args, name): the call of `callee` (a value) of the function type `fty` ((fn RET [PARAMS])),
+  `opts` the record's other fields (:name, :fn-attrs, :arg-attrs [[attr ...] ...], :ret-attrs, :cconv); its value."
+  [callee fty args opts]
+  (let [[_ ret] fty
+        {:keys [fn-attrs arg-attrs ret-attrs cconv]} opts]
+    (emit! (merge {:t ret :void? (= ret 'void) :call true :fn-attrs (vec fn-attrs) :md []
+                   :form (fn [w] (call-form w 'call ret fty callee args (or arg-attrs []) (or ret-attrs []) (or fn-attrs [])
+                                            (when cconv [:cconv cconv])))}
+                  (select-keys opts [:name :md :void?])))))
+
+(defn add-global!
+  "new GlobalVariable(M, ...) of the record `g` ({:name :t :linkage :constant :init ...}): appended to the globals, its pointer.
+  A name the module has is refused (LLVM would rename the new global)."
+  [g]
+  (when (lookup-global (:name g)) (refuse (str "a new global named " (:name g) ", a name the module has (LLVM renames it)")))
+  (let [v (ir/c-global 'ptr (:name g))]
+    (swap! *m* (fn [m] (-> m (update :globals conj (merge {:kind :global :as 0} g)) (assoc-in [:by-name (:name g)] v))))
+    v))
+
+(defn add-function!
+  "Function::Create(void(), linkage, name, M) with an entry block named `entry` (BasicBlock::Create(ctx, \"entry\", F)): the
+  record appended to the functions (`opts` its other fields, e.g. :section), [its pointer, the entry block]. A name the module
+  has is refused (LLVM would rename it)."
+  [fname linkage opts]
+  (when (lookup-global fname) (refuse (str "a new function named " fname ", a name the module has (LLVM renames it)")))
+  (let [blk (assoc (new-block) :name "entry")
+        rec (merge {:kind :function :name fname :ret 'void :params [] :varargs false :linkage linkage
+                    :fn-attrs [] :param-attrs [] :ret-attrs [] :args [] :blocks [blk]}
+                   opts)
+        v (ir/c-global 'ptr fname)]
+    (swap! *m* (fn [m] (-> m (update :functions conj (atom rec)) (assoc-in [:by-name fname] v))))
+    [v blk]))
+
+(defn append-to-global-array!
+  "ModuleUtils.cpp's appendToGlobalArray (appendToGlobalCtors and appendToGlobalDtors): the array `gname`'s entries with
+  {i32 priority, ptr fn, ptr null} appended, the old global erased and a new appending one added at the end."
+  [gname fv priority]
+  (let [old (first (filter #(= gname (:name %)) (:globals @*m*)))
+        et (if old (ir/elem-type (:t old)) '(struct i32 ptr ptr))
+        init (:init old)
+        cur (cond (nil? old) []
+                  (= :array (:k init)) (:elts init)
+                  (and (= :zero (:k init)) (zero? (long (ir/elem-count (:t old))))) []
+                  :else (refuse (str "appending to " gname " of the initializer " (pr-str init))))
+        entries (conj (vec cur) (ir/c-struct et [(ir/c-int 'i32 priority) fv (ir/zero-of 'ptr)]))
+        at (list 'array (count entries) et)]
+    (swap! *m* update :globals (fn [gs] (conj (vec (remove #(= gname (:name %)) gs))
+                                              {:kind :global :name gname :t at :as 0 :linkage :appending :constant false
+                                               :init (ir/c-array at entries)})))
+    (swap! *m* update :by-name assoc gname (ir/c-global 'ptr gname))))
+
+(def ^:private dialect-namespaces
+  "The dialects whose LLVMTranslationDialectInterface's convertOperation is ported, each in a namespace of its own whose
+  `convert-op!` converts one op of the dialect (or refuses it). Their ops' base builders (LLVM_IntrOpBase's, in
+  mlir/llvm-intrinsics.edn) are converted here first."
+  {"nvvm" 'arbace.mlir.llvm.nvvm "vcix" 'arbace.mlir.llvm.vcix "gpu" 'arbace.mlir.llvm.gpu "omp" 'arbace.mlir.llvm.omp "ptr" 'arbace.mlir.llvm.ptr
+   "acc" 'arbace.mlir.llvm.acc})
+
+(def ^:private top-level-dialects
+  "The ported dialects whose ops translateModuleToLLVMIR's loop over the module's other operations converts (convertOperation
+  at the module's level): gpu.binary, gpu.module; omp's declarations (omp.private, omp.declare_reduction, ...: nothing)."
+  #{"gpu" "omp"})
+
+(defn- dialect-fn
+  "The function `fname` of the dialect `d`'s namespace."
+  [d fname]
+  (requiring-resolve (symbol (name (dialect-namespaces d)) fname)))
+
+(defn cast!
+  "IRBuilder<TargetFolder>'s CreateCast: a constant folded (ConstantFoldCastOperand), else the instruction."
+  [op a rt]
+  (cond (= (:t a) rt) a
+        (ir/constant? a) (ir/fold-cast op a rt)
+        :else (emit! {:t rt :form (fn [w] (list op (:t a) ((:v w) a) rt))})))
+
+(defn extract-value!
+  "IRBuilder<TargetFolder>'s CreateExtractValue: a constant aggregate folded, else the instruction; `rt` the element's type."
+  [a pos rt]
+  (or (when (ir/constant? a) (fold-extractvalue a pos))
+      (emit! {:t rt :form (fn [w] (apply list 'extractvalue (tv w a) pos))})))
+
+(defn insert-value!
+  "IRBuilder<TargetFolder>'s CreateInsertValue."
+  [a v pos]
+  (or (when (and (ir/constant? a) (ir/constant? v)) (fold-insertvalue a v pos))
+      (emit! {:t (:t a) :form (fn [w] (apply list 'insertvalue (tv w a) (tv w v) pos))})))
+
+(defn zext-or-trunc!
+  "IRBuilder's CreateZExtOrTrunc."
+  [a rt]
+  (let [w0 (long (ir/int-width (ir/scalar-type (:t a)))) w1 (long (ir/int-width (ir/scalar-type rt)))]
+    (cond (= w0 w1) a (< w0 w1) (cast! 'zext a rt) :else (cast! 'trunc a rt))))
+
+(defn call-intrinsic!
+  "ModuleTranslation's createIntrinsicCall(builder, id, retTy, args) (IRBuilder's CreateIntrinsicWithoutFolding): the
+  intrinsic of the enum `enum` declared for the call's type (an overloaded one's overload types matched from it, as
+  getOverloadedDeclaration's name gives them), the call; a non-overloaded intrinsic's return type is its own
+  (Intrinsic::getType), `ret` given or nil. Options as intrinsic-call!'s."
+  [enum ret args & opts]
+  (let [[nm e :as ie] (intr/intrinsic enum)
+        ;; a non-overloaded intrinsic's declaration is its own type whatever the return type given (CreateIntrinsic's
+        ;; signature match only asserts)
+        ret (if (:overloaded e) (or ret (fail (str "the overloaded intrinsic " nm " needs its return type"))) (second (intr/fixed-type nm)))
+        fty (list 'fn ret (mapv :t args))
+        fname (if (:overloaded e)
+                (or (intr/overload-name nm fty) (refuse (str "the intrinsic " nm " called as " (pr-str fty) " (not its signature)")))
+                nm)]
+    (apply intrinsic-call! ie [] ret args :fname fname opts)))
+
+(defn convert-intrinsic-op!
+  "The base llvmBuilder of LLVM_IntrOpBase (LLVMOpBase.td): createIntrinsicCall (the operand bundles, the immargs from their
+  attributes, the overloaded results' and operands' types), then setAccessGroupsMetadata, setAliasScopeMetadata and
+  setTBAAMetadata, convertArgAndResultAttrs without the immargs, and the result. `more-ret` adds return attributes (a
+  builder's own code after the base one's, as setRangeRetAttrCode's range)."
+  ([f e] (convert-intrinsic-op! f e []))
+  ([f e more-ret]
+  (let [[opds bundles] (op-bundles f (operand-values f))
+        ipos (:immarg-positions e)
+        imm (zipmap ipos (map #(immarg-constant (let [a (attr f (keyword %))] (if (some? a) a (fail (str "missing the immarg attribute " %))))) (:immarg-names e)))
+        args (loop [i 0 os (seq opds) out []]
+               (cond (contains? imm i) (recur (inc i) os (conj out (imm i)))
+                     os (recur (inc i) (next os) (conj out (first os)))
+                     :else out))
+        nres (long (:results e))
+        ret (if (zero? nres) 'void (result-type f))
+        tys (vec (concat (for [i (:overloaded-results e)]
+                           (if (> nres 1) (nth (first (ir/struct-body ret)) i) ret))
+                         (for [i (:overloaded-operands e)] (:t (nth args i)))))
+        [arg-attrs ret-attrs] (if (:arg-res-attrs e)
+                                (let [aa (resolve-alias (attr f :arg_attrs)) ra (resolve-alias (attr f :res_attrs))
+                                      non-imm (vec (remove (set ipos) (range (count args))))
+                                      by-arg (into {} (map-indexed (fn [j i] [i (when (and aa (< j (count aa))) (ir/attr-sort (param-attrs (nth aa j))))]) non-imm))]
+                                  [(vec (for [i (range (count args))] (or (by-arg i) [])))
+                                   (if (seq ra) (ir/attr-sort (param-attrs (first ra))) [])])
+                                [[] []])
+        ret-attrs (if (seq more-ret) (ir/attr-sort (into (vec ret-attrs) more-ret)) ret-attrs)
+        v (intrinsic-call! (intr/intrinsic (:enum e)) tys ret args :arg-attrs arg-attrs :ret-attrs ret-attrs :bundles bundles
+                           :md (when (or (:access-groups e) (:alias-analysis e)) (aa-attachments f)))]
+    (when (pos? nres) (set-result! f v)))))
+
+(defn- convert-call-intrinsic!
+  "convertCallLLVMIntrinsicOp (LLVMToLLVMIRTranslation.cpp): the intrinsic lookupIntrinsicID finds for the name, its declaration
+  (an overloaded one's name from the call's type, getOverloadedDeclaration), the call with the op's fast-math flags, its operand
+  bundles and its argument and result attributes. A call type that is not the intrinsic's is refused (MLIR's errors name the
+  declared type, which the table does not hold)."
+  [f]
+  (let [iname (resolve-alias (attr f :intrin))
+        [args bundles] (op-bundles f (operand-values f))
+        ie (or (intr/lookup iname) (fail (str "could not find LLVM intrinsic: \"" iname "\"")))
+        rts (op-result-types f)
+        ret (if (seq rts) (ltype (first rts)) 'void)
+        fty (list 'fn ret (mapv :t args))
+        fname (if (:overloaded (second ie))
+                (or (intr/overload-name (first ie) fty) (refuse (str "the intrinsic " iname " called as " (pr-str fty) " (not its signature)")))
+                (first ie))
+        [arg-attrs ret-attrs] (call-arg-attrs f (count args))
+        v (intrinsic-call! ie [] ret args :fname fname :arg-attrs arg-attrs :ret-attrs ret-attrs :bundles bundles)]
+    (when (seq rts) (set-result! f v))))
+
+(defn- convert-custom-intrinsic!
+  "The llvmBuilders of their own of LLVM_IntrOpBase's ops (LLVMIntrinsicOps.td), ported one by one."
+  [f e]
+  (let [nm (op-name f)]
+    (case nm
+      ;; getOrCreateAliasScopes({scope}), then IRBuilder's CreateNoAliasScopeDeclaration
+      "llvm.intr.experimental.noalias.scope.decl"
+      (intrinsic-call! (intr/intrinsic (:enum e)) [] 'void [{:k :md :t 'metadata :node (md-tuple [(alias-scope-md (attr f :scope))])}])
+      ;; IRBuilder's CreateMaskedLoad, CreateMaskedStore, CreateMaskedGather, CreateMaskedScatter (CreateMaskedIntrinsic:
+      ;; the data's and pointers' types overloaded, the alignment a parameter attribute), with setNonTemporalMetadataCode
+      ("llvm.intr.masked.load" "llvm.intr.masked.gather")
+      (let [[p mask pt] (operand-values f) rt (result-type f)
+            al (long (int-value (attr f :alignment)))
+            v (intrinsic-call! (intr/intrinsic (:enum e)) [rt (:t p)] rt [p mask (or pt (ir/c-poison rt))]
+                               :arg-attrs [[(list :align al)]] :md (when (= nm "llvm.intr.masked.load") (md-kind-attachments f)))]
+        (set-result! f v))
+      ("llvm.intr.masked.store" "llvm.intr.masked.scatter")
+      (let [[v p mask] (operand-values f) al (long (int-value (attr f :alignment)))]
+        (intrinsic-call! (intr/intrinsic (:enum e)) [(:t v) (:t p)] 'void [v p mask]
+                         :arg-attrs [[] [(list :align al)]] :md (when (= nm "llvm.intr.masked.store") (md-kind-attachments f))))
+      ;; MatrixBuilder (llvm/include/llvm/IR/MatrixBuilder.h): CreateColumnMajorLoad and Store (the element type's ABI alignment
+      ;; a parameter attribute), CreateMatrixTranspose, CreateMatrixMultiply
+      "llvm.intr.matrix.column.major.load"
+      (let [[p stride] (operand-values f) rt (result-type f)
+            u32 #(ir/c-int 'i32 (int-value (attr f %)))]
+        (set-result! f (intrinsic-call! (intr/intrinsic (:enum e)) [rt (:t stride)] rt
+                                        [p stride (ir/c-int 'i1 (if (zero? (long (int-value (or (attr f :isVolatile) 0)))) 0 1)) (u32 :rows) (u32 :columns)]
+                                        :arg-attrs [[(list :align (ir/abi-align (ir/elem-type rt)))]])))
+      "llvm.intr.matrix.column.major.store"
+      (let [[m p stride] (operand-values f)
+            u32 #(ir/c-int 'i32 (int-value (attr f %)))]
+        (intrinsic-call! (intr/intrinsic (:enum e)) [(:t m) (:t stride)] 'void
+                         [m p stride (ir/c-int 'i1 (if (zero? (long (int-value (or (attr f :isVolatile) 0)))) 0 1)) (u32 :rows) (u32 :columns)]
+                         :arg-attrs [[] [(list :align (ir/abi-align (ir/elem-type (:t m))))]]))
+      "llvm.intr.matrix.transpose"
+      (let [[m] (operand-values f) rows (int-value (attr f :rows)) cols (int-value (attr f :columns))
+            rt (list 'vector (* (long rows) (long cols)) (ir/elem-type (:t m)))]
+        (set-result! f (intrinsic-call! (intr/intrinsic (:enum e)) [rt] rt [m (ir/c-int 'i32 rows) (ir/c-int 'i32 cols)])))
+      "llvm.intr.matrix.multiply"
+      (let [[a b] (operand-values f) lr (int-value (attr f :lhs_rows)) lc (int-value (attr f :lhs_columns)) rc (int-value (attr f :rhs_columns))
+            rt (list 'vector (* (long lr) (long rc)) (ir/elem-type (:t a)))]
+        (set-result! f (intrinsic-call! (intr/intrinsic (:enum e)) [rt (:t a) (:t b)] rt
+                                        [a b (ir/c-int 'i32 lr) (ir/c-int 'i32 lc) (ir/c-int 'i32 rc)])))
+      (if (str/starts-with? nm "llvm.intr.experimental.constrained.")
+        ;; LLVM_ConstrainedIntr's builder: the declaration for the overloaded result and operands, then IRBuilder's
+        ;; CreateConstrainedFPCall: the rounding mode's metadata string when the intrinsic takes one (the op's roundingmode,
+        ;; translateRoundingMode), the exception behavior's, and the call's strictfp (setConstrainedFPCallAttr)
+        (let [opds (operand-values f) rt (result-type f)
+              tys (vec (concat (when (seq (:overloaded-results e)) [rt]) (map #(:t (nth opds %)) (:overloaded-operands e))))
+              mds (fn [s] {:k :md :t 'metadata :node (md-string s)})
+              enum-int (fn [a names] (let [a (resolve-alias a)] (if-let [s (enum-str a)] s (get names (long (int-value a))))))
+              rm (when-let [a (attr f :roundingmode)]
+                   (let [k (enum-int a {0 "towardzero" 1 "tonearest" 2 "upward" 3 "downward" 4 "tonearestaway" 7 "dynamic"})]
+                     (or ({"towardzero" "round.towardzero" "tonearest" "round.tonearest" "upward" "round.upward" "downward" "round.downward"
+                           "tonearestaway" "round.tonearestaway" "dynamic" "round.dynamic"} k)
+                         (fail (str "invalid rounding mode " k)))))
+              eb (let [k (enum-int (attr f :fpExceptionBehavior) {0 "ignore" 1 "maytrap" 2 "strict"})] (str "fpexcept." k))]
+          (set-result! f (intrinsic-call! (intr/intrinsic (:enum e)) tys rt (vec (concat opds (when rm [(mds rm)]) [(mds eb)]))
+                                          :fn-attrs [:strictfp])))
+        (refuse (str "the operation " nm " (its llvmBuilder of its own)"))))))
+
+(defn- succ-operands
+  "A terminator's successor operands by its segment sizes: a vector, one list per successor."
+  [f]
+  (let [nm (op-name f) opds (op-operands f) seg (dense-i32 (attr f :operandSegmentSizes))]
+    (case nm
+      "llvm.br" [opds]
+      "llvm.cond_br" (let [[c t e] seg] [(subvec opds c (+ c t)) (subvec opds (+ c t) (+ c t e))])
+      "llvm.switch" (let [[_ d] seg cases (dense-i32 (attr f :case_operand_segments))
+                          rest-ops (subvec opds (+ 1 d))]
+                      (into [(subvec opds 1 (+ 1 d))]
+                            (loop [cs cases off 0 out []]
+                              (if-let [c (first cs)] (recur (rest cs) (+ off (long c)) (conj out (subvec rest-ops off (+ off (long c))))) out))))
+      "llvm.invoke" (let [[a b c] seg] [(subvec opds a (+ a b)) (subvec opds (+ a b) (+ a b c))])
+      "llvm.indirectbr" (let [segs (dense-i32 (attr f :indbr_operand_segments)) rest-ops (subvec opds 1)]
+                          (loop [cs segs off 0 out []]
+                            (if-let [c (first cs)] (recur (rest cs) (+ off (long c)) (conj out (subvec rest-ops off (+ off (long c))))) out)))
+      (fail (str "successor operands of " nm)))))
+
+(defn- branch-weights
+  "setBranchWeightsMetadata: the op's branch_weights as a !prof attachment (MDBuilder::createBranchWeights), or nil."
+  [f]
+  (let [ws (dense-i32 (attr f :branch_weights))]
+    (when (seq ws)
+      ["!prof" (md-tuple (into [(md-string "branch_weights")] (map #(md-const (ir/c-int 'i32 (long %))) ws)))])))
+
+(defn- record-branch!
+  "branchMapping: the terminator's LLVM instruction (its block and id), for the phis."
+  [f v]
+  (.put ^java.util.IdentityHashMap (:branches @*fn*) f [*insert* (:id v)]))
+
+(defn- branch-block
+  "connectPHINodes' terminator->getParent(): the block holding the branch now (an OpenMP construct may have split its block
+  since)."
+  [fnrec [b id]]
+  (let [has? (fn [blk] (some #(identical? id (:id %)) (:insts blk)))]
+    (if (has? b) b (or (some #(when (has? %) %) (:blocks @fnrec)) b))))
+
+(defn- switch-cases [f]
+  (let [cv (resolve-alias (attr f :case_values))]
+    (if (nil? cv) []
+        (let [[flat] (dense-elements cv)] (mapv #(if (seq? %) (int-value %) %) flat)))))
+
+(defn- loop-attachment
+  "setLoopMetadata: the branch's !llvm.loop, or none."
+  [f]
+  (if-let [a (attr f :loop_annotation)] [["!llvm.loop" (loop-annotation-md a)]] []))
+
+(defn- convert-terminator! [f]
+  (let [nm (op-name f)
+        v (case nm
+      "llvm.return" (let [[v] (operand-values f)]
+                      (emit! {:t 'void :void? true :form (fn [w] (if v (list 'ret (:t v) ((:v w) v)) '(ret void)))}))
+      "llvm.unreachable" (emit! {:t 'void :void? true :form (fn [_] '(unreachable))})
+      "llvm.br" (let [b (block-of (first (op-succ f)))]
+                  (add-pred! b)
+                  (emit! {:t 'void :void? true :md (loop-attachment f) :form (fn [w] (list 'br ((:v w) b)))}))
+      "llvm.cond_br" (let [c (value-of (first (op-operands f)))
+                           [t e] (map block-of (op-succ f))]
+                       (add-pred! t) (add-pred! e)
+                       (emit! {:t 'void :void? true :md (into (vec (keep identity [(branch-weights f)])) (loop-attachment f))
+                               :form (fn [w] (list 'br 'i1 ((:v w) c) ((:v w) t) ((:v w) e)))}))
+      "llvm.switch" (let [x (value-of (first (op-operands f)))
+                          [d & cs] (map block-of (op-succ f))
+                          vals (switch-cases f)]
+                      (add-pred! d)
+                      (doseq [b cs] (add-pred! b))
+                      (emit! {:t 'void :void? true :md (vec (keep identity [(branch-weights f)]))
+                              :form (fn [w] (list 'switch (:t x) ((:v w) x) ((:v w) d)
+                                                  (mapv (fn [v b] [(:t x) ((:v w) (ir/c-int (:t x) v)) ((:v w) b)]) vals cs)))}))
+      "llvm.resume" (let [[v] (operand-values f)]
+                      (emit! {:t 'void :void? true :form (fn [w] (list 'resume (:t v) ((:v w) v)))}))
+      "llvm.indirectbr" (let [[a] (operand-values f) bs (map block-of (op-succ f))]
+                          (doseq [b bs] (add-pred! b))
+                          (emit! {:t 'void :void? true :form (fn [w] (list 'indirectbr (:t a) ((:v w) a) (mapv (:v w) bs)))}))
+      "llvm.invoke" (let [[callee indirect?] (callee-of f)
+                          seg (dense-i32 (attr f :operandSegmentSizes))
+                          opds (operand-values f)
+                          call-ops (subvec opds 0 (first seg))
+                          callee (if indirect? (first call-ops) callee)
+                          args (if indirect? (vec (rest call-ops)) call-ops)
+                          [_ bundles] (op-bundles f opds)
+                          rts (op-result-types f)
+                          ret (if (seq rts) (ltype (first rts)) 'void)
+                          vt (attr f :var_callee_type)
+                          fty (if vt (ltype vt) (list 'fn ret (mapv :t args)))
+                          cc (cconv-of (attr f :CConv))
+                          [n u] (map block-of (op-succ f))
+                          [arg-attrs ret-attrs] (call-arg-attrs f (count args))
+                          fn-attrs (ir/attr-sort (call-fn-attrs f))]
+                      (add-pred! n) (add-pred! u)
+                      (let [v (emit! {:t ret :void? (= ret 'void) :call true :fn-attrs fn-attrs :md (vec (keep identity [(branch-weights f)]))
+                                      :form (fn [w] (call-form w 'invoke ret fty callee args arg-attrs ret-attrs fn-attrs
+                                                               (concat (when cc [:cconv cc]) (bundles-opt w bundles)
+                                                                       [:to ((:v w) n) :unwind ((:v w) u)])))})]
+                        (set-result! f v)))
+      (refuse (str "the terminator " nm)))]
+    (record-branch! f v)))
+
+(def ^:private terminators #{"llvm.return" "llvm.unreachable" "llvm.br" "llvm.cond_br" "llvm.switch" "llvm.resume" "llvm.indirectbr" "llvm.invoke"})
+
+(defn- gv-constant [nm] (or (lookup-global nm) (fail (str "must reference a global defined by 'llvm.mlir.global', 'llvm.mlir.alias' or 'llvm.func' or 'llvm.mlir.ifunc': " nm))))
+
+(defn- convert-dbg-op!
+  "LLVMIntrinsicOps.td's llvmBuilders of llvm.intr.dbg.value, dbg.declare and dbg.label: nothing without a current debug
+  location; else a debug record in the scope getLocalScopeFromLoc gives (the op's fused local scope, else the function's
+  subprogram), at the op's location translated in it."
+  [f]
+  (when *cur-loc*
+    (let [nm (op-name f)
+          l (op-loc f)
+          scope (or (when-let [md (dbg/find-fused-with l dbg/local-scope-kinds)] (dbg/translate md)) (:sp @*fn*))
+          dl (or (dbg/translate-loc l scope) (refuse "a debug record without a location"))
+          mdop (fn [w x] ((:mdop w) x))]
+      (if (= nm "llvm.intr.dbg.label")
+        (let [label (dbg/translate (deep-resolve (attr f :label)))]
+          (emit-record! {:md-slots [label dl] :form (fn [w] (list 'dbg_label (mdop w label) (mdop w dl)))}))
+        (let [[v] (operand-values f)
+              var (dbg/translate (deep-resolve (attr f :varInfo)))
+              ex (dbg/translate-expression (deep-resolve (attr f :locationExpr)))
+              k (if (= nm "llvm.intr.dbg.value") 'dbg_value 'dbg_declare)]
+          (emit-record! (dbg-variable-record k v var ex dl)))))))
+
+(defn- convert-op-impl!
+  "convertOperationImpl's op conversion (LLVMToLLVMIRTranslation's convertOperationImpl and LLVMConversions.inc)."
+  [f]
+  (let [nm (op-name f)]
+    (binding [*fmf* (fmf-of f)]
+      (cond
+        (terminators nm) (convert-terminator! f)
+        (= nm "llvm.mlir.constant") (set-result! f (constant-of (result-type f) (attr f :value)))
+        (= nm "llvm.mlir.undef") (set-result! f (ir/c-undef (result-type f)))
+        (= nm "llvm.mlir.poison") (set-result! f (ir/c-poison (result-type f)))
+        (= nm "llvm.mlir.zero") (set-result! f (ir/zero-of (result-type f)))
+        (= nm "llvm.mlir.none") (set-result! f {:k :none :t 'token})
+        (= nm "llvm.mlir.addressof") (set-result! f (gv-constant (second (resolve-alias (attr f :global_name)))))
+        (= nm "llvm.dso_local_equivalent") (let [g (gv-constant (second (resolve-alias (attr f :function_name))))]
+                                             (set-result! f {:k :dso-equiv :t 'ptr :name (:name g)}))
+        (int-binops nm) (let [[a b] (operand-values f)
+                              op (int-binops nm)
+                              op (if (*broken* :instruction-mapping) ('{add sub sub add and or} op op) op)
+                              [nuw nsw] (overflow-of f)
+                              flags (cond
+                                      (#{'add 'sub 'mul 'shl} op) (vec (concat (when nuw [:nuw]) (when nsw [:nsw])))
+                                      (#{'udiv 'sdiv 'lshr 'ashr} op) (if (flag? f :isExact) [:exact] [])
+                                      (= op 'or) (if (flag? f :isDisjoint) [:disjoint] [])
+                                      :else [])]
+                          (set-result! f (binop! op (:t a) a b flags)))
+        (fp-binops nm) (let [[a b] (operand-values f) op (fp-binops nm) fmf *fmf*]
+                         (set-result! f (if (and (ir/constant? a) (ir/constant? b))
+                                          (refuse (str "folding " op))
+                                          (emit! {:t (:t a) :form (fn [w] (list* op (concat fmf [(:t a) ((:v w) a) ((:v w) b)])))}))))
+        (= nm "llvm.fneg") (let [[a] (operand-values f) fmf *fmf*]
+                             (set-result! f (if (ir/constant? a) (refuse "folding fneg")
+                                                (emit! {:t (:t a) :form (fn [w] (list* 'fneg (concat fmf [(:t a) ((:v w) a)])))}))))
+        (= nm "llvm.icmp") (let [[a b] (operand-values f)
+                                 p (icmp-preds (long (int-value (attr f :predicate))))
+                                 rt (result-type f)]
+                             (set-result! f (if (and (ir/constant? a) (ir/constant? b))
+                                              (ir/fold-icmp p a b)
+                                              (emit! {:t rt :form (fn [w] (list 'icmp (keyword p) (:t a) ((:v w) a) ((:v w) b)))}))))
+        (= nm "llvm.fcmp") (let [[a b] (operand-values f)
+                                 p (fcmp-preds (long (int-value (attr f :predicate))))
+                                 rt (result-type f) fmf *fmf*]
+                             (set-result! f (if (and (ir/constant? a) (ir/constant? b))
+                                              (refuse "folding fcmp")
+                                              (emit! {:t rt :form (fn [w] (apply list 'fcmp (concat fmf [(keyword p) (:t a) ((:v w) a) ((:v w) b)])))}))))
+        (casts nm) (let [[a] (operand-values f) op (casts nm) rt (result-type f)
+                         [nuw nsw] (overflow-of f)
+                         flags (cond
+                                 (#{'zext 'uitofp} op) (if (flag? f :nonNeg) [:nneg] [])
+                                 (= op 'trunc) (vec (concat (when nuw [:nuw]) (when nsw [:nsw])))
+                                 (#{'fpext 'fptrunc} op) *fmf*
+                                 :else [])]
+                     (set-result! f (if (ir/constant? a)
+                                      (ir/fold-cast op a rt)
+                                      (emit! {:t rt :md (if (= op 'inttoptr) (filterv #(.startsWith ^String (first %) "!deref") (aa-attachments f)) [])
+                                              :form (fn [w] (list* op (concat flags [(:t a) ((:v w) a) rt])))}))))
+        (= nm "llvm.alloca") (let [[n] (operand-values f)
+                                   et (ltype (attr f :elem_type))
+                                   rt (result-type f)
+                                   as (ir/ptr-as rt)
+                                   al (when-let [a (attr f :alignment)] (let [x (long (int-value a))] (when (pos? x) x)))
+                                   align (or al (ir/pref-align et))
+                                   show-count (or (not (ir/constant? n)) (not= :int (:k n)) (not= 1 (long (:n n))) (not= 'i32 (:t n)))]
+                               (set-result! f (emit! {:t rt :form (fn [w] (apply list 'alloca (concat (when (flag? f :inalloca) [:inalloca]) [et]
+                                                                                                     (when show-count [:count (tv w n)])
+                                                                                                     [:align align]
+                                                                                                     (when (pos? (long as)) [:addrspace as]))))})))
+        (= nm "llvm.load") (let [[p] (operand-values f) rt (result-type f) o (mem-opts f rt)]
+                             (set-result! f (emit! {:t rt :md (:md o)
+                                                    :form (fn [w] (apply list 'load rt (tv w p) (opts-list o [:atomic :volatile :syncscope :align])))})))
+        (= nm "llvm.store") (let [[v p] (operand-values f) o (mem-opts f (:t v))]
+                              (emit! {:t 'void :void? true :md (:md o)
+                                      :form (fn [w] (apply list 'store (tv w v) (tv w p) (opts-list o [:atomic :volatile :syncscope :align])))}))
+        (= nm "llvm.call") (convert-call! f)
+        ;; TargetFolder::FoldSelect: three constants folded by ConstantFoldSelectInstruction (its scalar cases)
+        (= nm "llvm.select") (let [[c a b] (operand-values f) fmf (if (fp-math-type? (:t a)) *fmf* [])
+                                   folded (when (and (ir/constant? c) (ir/constant? a) (ir/constant? b))
+                                            (cond (= :int (:k c)) (if (zero? (.signum (biginteger (:n c)))) b a)
+                                                  (#{:zero :null} (:k c)) b
+                                                  (= :poison (:k c)) (ir/c-poison (:t a))
+                                                  (= :undef (:k c)) (if (#{:undef :poison} (:k a)) a b)
+                                                  (= a b) a
+                                                  (= :poison (:k a)) b
+                                                  (= :poison (:k b)) a))]
+                               (set-result! f (or folded
+                                                  (emit! {:t (:t a) :form (fn [w] (apply list 'select (concat fmf [(tv w c) (tv w a) (tv w b)])))}))))
+        ;; IRBuilder::CreateFreeze folds nothing
+        (= nm "llvm.freeze") (let [[a] (operand-values f)]
+                               (set-result! f (emit! {:t (:t a) :form (fn [w] (list 'freeze (:t a) ((:v w) a)))})))
+        (= nm "llvm.extractvalue") (let [[a] (operand-values f) pos (dense-i32 (attr f :position)) rt (result-type f)]
+                                     (set-result! f (or (when (ir/constant? a) (fold-extractvalue a pos))
+                                                        (emit! {:t rt :form (fn [w] (apply list 'extractvalue (tv w a) pos))}))))
+        (= nm "llvm.insertvalue") (let [[a v] (operand-values f) pos (dense-i32 (attr f :position))]
+                                    (set-result! f (or (when (and (ir/constant? a) (ir/constant? v)) (fold-insertvalue a v pos))
+                                                       (emit! {:t (:t a) :form (fn [w] (apply list 'insertvalue (tv w a) (tv w v) pos))}))))
+        (= nm "llvm.extractelement") (let [[a i] (operand-values f) rt (result-type f)]
+                                       (set-result! f (if (and (ir/constant? a) (ir/constant? i)) (refuse "folding extractelement")
+                                                          (emit! {:t rt :form (fn [w] (list 'extractelement (tv w a) (tv w i)))}))))
+        (= nm "llvm.insertelement") (let [[a v i] (operand-values f)]
+                                      (set-result! f (if (every? ir/constant? [a v i]) (refuse "folding insertelement")
+                                                         (emit! {:t (:t a) :form (fn [w] (list 'insertelement (tv w a) (tv w v) (tv w i)))}))))
+        (= nm "llvm.shufflevector") (let [[a b] (operand-values f) mask (dense-i32 (attr f :mask)) rt (result-type f)
+                                          mt (list (if (= 'vscale (first rt)) 'vscale 'vector) (count mask) 'i32)]
+                                      (set-result! f (if (and (ir/constant? a) (ir/constant? b)) (refuse "folding shufflevector")
+                                                         (emit! {:t rt :form (fn [w] (list 'shufflevector (tv w a) (tv w b)
+                                                                                           [mt ((:v w) (if (every? #(= -1 %) mask) (ir/c-poison mt)
+                                                                                                           (ir/c-vector mt (map #(if (= -1 %) (ir/c-poison 'i32) (ir/c-int 'i32 %)) mask))))]))}))))
+        (= nm "llvm.getelementptr")
+        (let [[base & dyn] (operand-values f)
+              raw (dense-i32 (attr f :rawConstantIndices))
+              ;; GEPIndicesAdaptor: kDynamicIndex (INT32_MIN) takes the next dynamic index, else an i32 constant
+              idxs (loop [rs raw ds dyn out []]
+                     (if-let [r (first rs)]
+                       (if (= (long r) Integer/MIN_VALUE)
+                         (recur (rest rs) (rest ds) (conj out (first ds)))
+                         (recur (rest rs) ds (conj out (ir/c-int 'i32 r))))
+                       out))
+              et (ltype (attr f :elem_type))
+              nw (long (int-value (or (attr f :noWrapFlags) 0)))
+              flags (vec (concat (cond (pos? (bit-and nw 1)) [:inbounds] (pos? (bit-and nw 2)) [:nusw]) (when (pos? (bit-and nw 4)) [:nuw])))
+              rt (result-type f)]
+          ;; TargetFolder::FoldGEP: a constant base with constant indices folds (ir/fold-gep), but a scalable element type's
+          (set-result! f (or (when (and (ir/constant? base) (every? ir/constant? idxs) (not (ir/scalable? et)))
+                               (ir/fold-gep et base idxs flags rt))
+                             (emit! {:t rt :form (fn [w] (apply list 'getelementptr (concat flags [et (tv w base)] (map #(tv w %) idxs))))}))))
+        (= nm "llvm.va_arg") (let [[a] (operand-values f) rt (result-type f)]
+                               (set-result! f (emit! {:t rt :form (fn [w] (list 'va_arg (tv w a) rt))})))
+        ;; convertOperationImpl's InlineAsmOp: InlineAsm::get of (result, operands) and a call of it, its tail call kind, the
+        ;; operands' elementtype attributes at index i + 1 when the op has a result (the return's index when it has none)
+        (= nm "llvm.inline_asm")
+        (let [args (operand-values f)
+              rts (op-result-types f)
+              ret (if (seq rts) (ltype (first rts)) 'void)
+              intel? (when-let [d (attr f :asm_dialect)] (= 1 (long (int-value d))))
+              asm {:k :asm :t 'ptr :asm (attr f :asm_string) :constraints (attr f :constraints)
+                   :flags (vec (concat (when (flag? f :has_side_effects) ['sideeffect]) (when (flag? f :is_align_stack) ['alignstack])
+                                       (when intel? ['inteldialect])))}
+              tk (or (enum-str (attr f :tail_call_kind)) "none")
+              shift (if (seq rts) 1 0)
+              idx-attrs (into {} (keep-indexed (fn [i d] (let [d (resolve-alias d)]
+                                                         (when (and (map? d) (seq d))
+                                                           [(+ i shift) [(list :elementtype (list 'type (ltype (:elementtype d))))]])))
+                                               (or (resolve-alias (attr f :operand_attrs)) [])))
+              arg-attrs (vec (for [i (range (count args))] (get idx-attrs (inc i) [])))
+              ret-attrs (get idx-attrs 0 [])
+              fty (list 'func ret (mapv :t args))]
+          (set-result! f (emit! {:t ret :void? (= ret 'void) :call true
+                                 :form (fn [w] (call-form w 'call ret fty asm args arg-attrs ret-attrs [] (when (not= tk "none") [:tail (keyword tk)])))})))
+        (= nm "llvm.atomicrmw")
+        (let [[p v] (operand-values f)
+              b (attr f :bin_op)
+              op (if (string? (enum-str b)) (enum-str b)
+                     (nth ["xchg" "add" "sub" "and" "nand" "or" "xor" "max" "min" "umax" "umin" "fadd" "fsub" "fmax" "fmin"
+                           "uinc_wrap" "udec_wrap" "usub_cond" "usub_sat" "fmaximum" "fminimum" "fmaximumnum" "fminimumnum"]
+                          (long (int-value b))))
+              op (case op "_and" "and" "_or" "or" "_xor" "xor" op)
+              ord (orderings (long (int-value (attr f :ordering))))
+              ;; IRBuilder::CreateAtomicRMW without an alignment: the value's store size
+              al (or (when-let [a (attr f :alignment)] (int-value a)) (ir/store-size (:t v)))
+              ss (sync-scope f)
+              md (aa-attachments f)]
+          (set-result! f (emit! {:t (:t v) :md md
+                                 :form (fn [w] (apply list 'atomicrmw (symbol op) (tv w p) (tv w v) ord
+                                                      (concat (when (flag? f :volatile_) [:volatile true]) (when ss [:syncscope ss]) [:align al])))})))
+        (= nm "llvm.cmpxchg")
+        (let [[p c nv] (operand-values f)
+              so (orderings (long (int-value (attr f :success_ordering))))
+              fo (orderings (long (int-value (attr f :failure_ordering))))
+              al (or (when-let [a (attr f :alignment)] (int-value a)) (ir/store-size (:t nv)))
+              ss (sync-scope f)
+              md (aa-attachments f)]
+          (set-result! f (emit! {:t (list 'struct (:t nv) 'i1) :md md
+                                 :form (fn [w] (apply list 'cmpxchg (tv w p) (tv w c) (tv w nv) so fo
+                                                      (concat (when (flag? f :weak) [:weak true]) (when (flag? f :volatile_) [:volatile true])
+                                                              (when ss [:syncscope ss]) [:align al])))})))
+        ;; BlockAddress::get(fn, the block the tag names), resolved when the module is printed (convertUnresolvedBlockAddress)
+        (= nm "llvm.blockaddress")
+        (let [m (nth (resolve-alias (attr f :block_addr)) 3)
+              fname (second (resolve-alias (:function m)))
+              tag (long (int-value (:id (nth (resolve-alias (:tag m)) 3))))]
+          (set-result! f {:k :blockaddress :t (result-type f) :fn fname :tag tag}))
+        (= nm "llvm.blocktag")
+        (let [tag (long (int-value (:id (nth (resolve-alias (attr f :tag)) 3))))]
+          (swap! *m* assoc-in [:block-tags [(:name @*fn*) tag]] (:id *insert*)))
+        (= nm "llvm.fence") (let [ord (orderings (long (int-value (attr f :ordering)))) ss (sync-scope f)]
+                              (emit! {:t 'void :void? true :form (fn [_] (apply list 'fence ord (when ss [:syncscope ss])))}))
+        (= nm "llvm.landingpad") (let [rt (result-type f) cls (operand-values f)]
+                                   (set-result! f (emit! {:t rt :form (fn [w] (apply list 'landingpad rt
+                                                                                    (concat (when (flag? f :cleanup) [:cleanup])
+                                                                                            (map (fn [c] (list (if (ir/array-type? (:t c)) 'filter 'catch) (:t c) ((:v w) c))) cls))))})))
+        (#{"llvm.intr.dbg.value" "llvm.intr.dbg.declare" "llvm.intr.dbg.label"} nm) (convert-dbg-op! f)
+        (= nm "llvm.call_intrinsic") (convert-call-intrinsic! f)
+        :else (if-let [e (intr/op-entry nm)]
+                (cond (= :base (:builder e)) (convert-intrinsic-op! f e)
+                      ;; a ported dialect's intrinsic op with a builder of its own: the dialect's namespace
+                      (dialect-namespaces (first (str/split nm #"\." 2)))
+                      ((requiring-resolve (symbol (name (dialect-namespaces (first (str/split nm #"\." 2)))) "convert-op!")) f)
+                      :else (convert-custom-intrinsic! f e))
+                (if-let [ns (dialect-namespaces (first (str/split nm #"\." 2)))]
+                  ((requiring-resolve (symbol (name ns) "convert-op!")) f)
+                  (refuse (str "the operation " nm))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Dialect attributes (convertDialectAttributes: each dialect's amendOperation)
+
+(def ^:private amending-dialects
+  "The dialects whose LLVMTranslationDialectInterface has an amendOperation (mlir/lib/Target/LLVMIR/Dialect/*)."
+  #{"llvm" "nvvm" "rocdl" "omp" "xevm" "ptr"})
+
+(defn dialect-attrs
+  "Operation::getDialectAttrs: the discardable attributes whose name has a dialect prefix, in the dictionary's order."
+  [f]
+  (let [a (resolve-alias (:attrs (op-opts f)))]
+    (when (map? a) (sort-by (comp name key) (filter (fn [[k _]] (.contains (name k) ".")) a)))))
+
+(defn- mmra-md
+  "MMRAMetadata::getMD of llvm.mmra's tags: nil for none, a tag's tuple for one, a tuple of them for more."
+  [v]
+  (let [v (resolve-alias v)
+        tag (fn [t] (let [t (resolve-alias t)]
+                      (when-not (and (seq? t) (= 'dialect-attr (first t)) (= "mmra_tag" (nth t 2)))
+                        (fail "MMRA annotations array contains value that isn't an MMRA tag"))
+                      (let [m (nth t 3)] (md-tuple [(md-string (:prefix m)) (md-string (:suffix m))]))))
+        tags (cond (vector? v) (mapv tag v)
+                   (seq? v) [(tag v)]
+                   :else (fail "llvm.mmra is something other than an MMRA tag or an array of them"))]
+    (case (count tags) 0 nil 1 (first tags) (md-tuple tags))))
+
+(defn amend-operation!
+  "convertDialectAttributes: the op's dialect attributes on the instructions its conversion inserted (indices [from, to) of
+  the insertion block); the llvm dialect's llvm.mmra, another amending dialect's refused, the rest ignored."
+  [f ^java.util.ArrayList insts from]
+  (doseq [[k v] (dialect-attrs f)]
+    (let [nm (name k) d (subs nm 0 (.indexOf nm "."))]
+      (cond
+        (= nm "llvm.mmra") (when-let [node (mmra-md v)]
+                             (doseq [i (range from (if insts (.size insts) from))]
+                               (let [inst (.get insts (int i))]
+                                 (when-not (:record inst)
+                                   (.set insts (int i) (update inst :md (fnil conj []) ["!mmra" node]))))))
+        (= d "llvm") nil
+        ;; a ported dialect's amendOperation (its namespace's amend-op!)
+        (and (amending-dialects d) (dialect-namespaces d)) ((dialect-fn d "amend-op!") f nm v)
+        (amending-dialects d) (refuse (str "the dialect attribute " nm))
+        :else nil))))
+
+(defn- dialect-param-attrs
+  "convertParameterAttrs' dialect attributes of a function's parameter: a ported dialect's convertParameterAttr (its
+  namespace's param-attr, nil for none); the other dialects' none (the interface's default)."
+  [d]
+  (let [d (resolve-alias d)]
+    (vec (keep (fn [[k v]]
+                 (let [nm (if (keyword? k) (subs (str k) 1) (str k)) i (.indexOf nm ".")]
+                   (when (pos? i)
+                     (let [dn (subs nm 0 i)]
+                       (when (and (not= dn "llvm") (dialect-namespaces dn))
+                         ((dialect-fn dn "param-attr") nm v))))))
+               (sort-by #(str (key %)) d)))))
+
+(defn- function-amendments
+  "convertDialectAttributes(function): each dialect attribute of the function through its dialect's amendOperation, as the
+  changes to the function's record ({:fn-attrs [...] :cconv TEXT}, the later over the earlier): a ported dialect's
+  amend-function, another amending dialect's refused, llvm's and the rest's none."
+  [f]
+  (reduce (fn [acc [k v]]
+            (let [nm (name k) d (subs nm 0 (.indexOf nm "."))]
+              (cond
+                (= d "llvm") acc
+                (and (amending-dialects d) (dialect-namespaces d))
+                (let [r ((dialect-fn d "amend-function") nm v f)]
+                  (cond-> acc
+                    (:fn-attrs r) (update :fn-attrs merge-attrs (:fn-attrs r))
+                    (contains? r :cconv) (assoc :cconv (:cconv r))
+                    (contains? r :visibility) (assoc :visibility (:visibility r))
+                    (:erase r) (assoc :erase true)))
+                (amending-dialects d) (refuse (str "the dialect attribute " nm))
+                :else acc)))
+          {:fn-attrs []} (dialect-attrs f)))
+
+(defn- global-amendments!
+  "convertGlobalsAndAliases' last step: each global's dialect attributes through their dialects' amendOperation (a ported
+  dialect's amend-global!, another amending dialect's refused)."
+  [body]
+  (doseq [o body :when (= "llvm.mlir.global" (op-name o))
+          [k v] (dialect-attrs o)
+          :let [nm (name k) d (subs nm 0 (.indexOf nm "."))]]
+    (cond
+      (= d "llvm") nil
+      (and (amending-dialects d) (dialect-namespaces d)) ((dialect-fn d "amend-global!") (attr o :sym_name) nm v)
+      (amending-dialects d) (refuse (str "the dialect attribute " nm))
+      :else nil)))
+
+(defn convert-op!
+  "ModuleTranslation::convertOperationImpl of one op inside a function or an initializer: the op, then its dialect attributes."
+  [f]
+  (let [^java.util.ArrayList insts (:insts *insert*)
+        from (if insts (.size insts) 0)]
+    (convert-op-impl! f)
+    (amend-operation! f insts from)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Regions: blocks in dominance order, phis (ModuleTranslation.cpp's getBlocksSortedByDominance, connectPHINodes)
+
+(defn- block-name [b] (nth b 1))
+(defn- block-args [b] (nth b 2))
+(defn- block-ops [b] (drop 3 b))
+(defn- terminator [b] (last (block-ops b)))
+
+(defn blocks-by-dominance
+  "getBlocksSortedByDominance: from each block in region order not yet taken, its reverse post-order over the successors."
+  [blocks]
+  (let [by-name (into {} (map (fn [b] [(block-name b) b]) blocks))
+        succs (fn [b] (let [t (terminator b)] (if t (or (op-succ t) []) [])))
+        out (java.util.LinkedHashSet.)]
+    (doseq [b blocks]
+      (when-not (.contains out (block-name b))
+        (let [seen (java.util.HashSet.)
+              post (java.util.ArrayList.)]
+          (letfn [(dfs [n] (.add seen n)
+                    (doseq [s (succs (by-name n))] (when-not (.contains seen s) (dfs s)))
+                    (.add post n))]
+            (dfs (block-name b)))
+          (doseq [n (reverse (vec post))] (.add out n)))))
+    (mapv by-name out)))
+
+(defn- predecessors
+  "Block::getPredecessors: the uses of the block as successor operands, the newest first (textual order reversed)."
+  [blocks nm]
+  (let [uses (for [b blocks :let [t (terminator b)] :when t, s (or (op-succ t) []) :when (= s nm)] [b t])]
+    (reverse uses)))
+
+(defn- phi-source
+  "getPHISourceValue: the operand the terminator passes to block `nm`'s argument `i`."
+  [t nm i]
+  (let [succ (op-succ t) groups (succ-operands t)
+        k (first (keep-indexed (fn [j s] (when (= s nm) j)) succ))]
+    (nth (nth groups k) i)))
+
+(defn- with-succ
+  "The op form with its successors replaced."
+  [t succ]
+  (apply list (concat (take 4 t) (mapcat (fn [[k v]] [k (if (= k :succ) succ v)]) (partition 2 (drop 4 t))))))
+
+(defn- ensure-distinct-successors
+  "LLVM::ensureDistinctSuccessors (Dialect/LLVMIR/Transforms/LegalizeForExport.cpp): a terminator that names a block with
+  arguments more than once branches, at each use after the first, to a new block at the region's end that takes the same
+  arguments and branches to the block with them (llvm.br at the terminator's location); a block without arguments may repeat.
+  The new blocks of a terminator with two or more such repeated blocks are made in a SmallDenseMap's order (by the blocks'
+  addresses): refused."
+  [blocks]
+  (let [by-name (into {} (map (fn [b] [(block-name b) b]) blocks))
+        extra (java.util.ArrayList.)
+        blocks* (mapv (fn [b]
+                        (let [t (terminator b) s (when t (op-succ t))
+                              rep (when s (keys (filter #(> (long (val %)) 1) (frequencies (filter #(seq (block-args (by-name %))) s)))))]
+                          (cond
+                            (empty? rep) b
+                            (next rep) (refuse "repeated successors of two blocks with arguments (ensureDistinctSuccessors' order)")
+                            :else
+                            (let [target (first rep)
+                                  targs (block-args (by-name target))
+                                  loc (:loc (op-opts t))
+                                  s* (reduce (fn [s* p]
+                                               (let [k (.size extra)
+                                                     nm (symbol (str "__distinct" k))
+                                                     args (vec (map-indexed (fn [i a] [(symbol (str "%__distinct" k "_" i)) (second a)]) targs))]
+                                                 (.add extra (list 'block nm args
+                                                                   (apply list 'op [] 'llvm.br (mapv first args) :succ [target]
+                                                                          :type (list 'fn (mapv second args) [])
+                                                                          (when loc [:loc loc]))))
+                                                 (assoc s* p nm)))
+                                             (vec s) (rest (keep-indexed #(when (= %2 target) %1) s)))]
+                              (apply list (concat (butlast b) [(with-succ t s*)]))))))
+                      blocks)]
+    (into blocks* extra)))
+
+(defn region-blocks
+  "A region's blocks as the translation sees them: ensureDistinctSuccessors' blocks added (legalizeForLLVMExport)."
+  [region]
+  (if (*broken* :distinct-successors) (vec (rest region)) (ensure-distinct-successors (vec (rest region)))))
+
+(defn mlir-block-name "An MLIR block's name." [b] (block-name b))
+(defn mlir-block-args "An MLIR block's arguments ([name type loc?] ...)." [b] (block-args b))
+(defn mlir-block-ops "An MLIR block's operations." [b] (block-ops b))
+
+(declare convert-blocks!)
+
+(defn convert-function-body!
+  "convertOneFunction's body: the blocks created in region order, converted in dominance order, the phis connected."
+  [fnrec region]
+  (let [blocks (region-blocks region)
+        llbs (mapv (fn [_] (new-block)) blocks)
+        bmap (zipmap (map block-name blocks) llbs)]
+    (swap! fnrec assoc :blocks llbs :branches (java.util.IdentityHashMap.))
+    (binding [*fn* fnrec]
+      ;; the entry block's arguments are the function's
+      (doseq [[[a] v] (map vector (block-args (first blocks)) (:args @fnrec))] (map-value! a v))
+      (convert-blocks! blocks bmap nil))))
+
+(defn convert-blocks!
+  "ModuleTranslation::convertBlock of a region's blocks in dominance order (the entry block's arguments not converted: its owner
+  maps them), then connectPHINodes: `blocks` the region's MLIR blocks (region-blocks), `bmap` their LLVM blocks by name;
+  `on-block`, when given, called with each MLIR block after its operations, at the builder's point (convertOmpOpRegions' branch
+  of an omp.terminator or omp.yield)."
+  [blocks bmap on-block]
+  (let [fnrec *fn*]
+    (binding [*blocks* bmap]
+      (let [phis (java.util.HashMap.)]
+        (doseq [b (blocks-by-dominance blocks)]
+          (binding [*insert* (bmap (block-name b)) *insert-before* nil]
+            (when-not (= b (first blocks))
+              (.put phis (block-name b)
+                    (vec (for [[a t :as a+] (block-args b)]
+                           (let [incoming (java.util.ArrayList.)
+                                 lt (ltype t)
+                                 v (binding [*cur-loc* (dbg/translate-loc (arg-loc a+) (:sp @fnrec))]
+                                     (emit! {:t lt :phi incoming
+                                             :form (fn [w] (apply list 'phi lt (map (fn [[x blk]] [((:v w) x) ((:v w) blk)]) incoming)))}))]
+                             (map-value! a v)
+                             incoming)))))
+            (doseq [o (block-ops b)]
+              (binding [*cur-loc* (dbg/translate-loc (op-loc o) (:sp @fnrec))] (convert-op! o)))
+            (when on-block (on-block b))))
+        ;; connectPHINodes
+        (doseq [b (rest blocks)]
+          (doseq [[i incoming] (map-indexed vector (.get phis (block-name b)))]
+            (doseq [[_ t] (predecessors blocks (block-name b))]
+              (.add ^java.util.ArrayList incoming
+                    [(value-of (phi-source t (block-name b) i))
+                     (branch-block fnrec (.get ^java.util.IdentityHashMap (:branches @fnrec) t))]))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The module (translateModuleToLLVMIR)
+
+(defn- module-ops [forms] (filter #(and (seq? %) (= 'op (first %))) forms))
+
+(defn- initializer-value
+  "A global's or alias's initializer region converted (constants only): the value its llvm.return returns."
+  [region]
+  (let [[blk] (rest region)]
+    (binding [*vals* (java.util.HashMap.) *global-init* true *insert* (new-block)]
+      (doseq [o (block-ops blk)]
+        (if (= "llvm.return" (op-name o))
+          nil
+          (convert-op! o)))
+      (value-of (first (op-operands (terminator blk)))))))
+
+(defn- convert-global-var [f]
+  (let [nm (attr f :sym_name)
+        gt (ltype (attr f :global_type))
+        v (attr f :value)
+        region (first (op-regions f))
+        has-init (and region (> (count region) 1))
+        linkage (linkage-of f)
+        str-init (when (string? v) (ir/c-array (list 'array (count v) 'i8) (map #(ir/c-int 'i8 (int %)) v)))
+        gt (if str-init (:t str-init) gt)
+        as (long (int-value (or (attr f :addr_space) 0)))]
+    {:kind :global :name nm :t gt :as as :linkage linkage :constant (flag? f :constant)
+     :thread-local (flag? f :thread_local_) :externally-initialized (flag? f :externally_initialized)
+     :unnamed-addr (unnamed-addr-of f) :visibility (visibility-of f) :dso-local (flag? f :dso_local)
+     :section (attr f :section) :align (when-let [a (attr f :alignment)] (int-value a))
+     :comdat (when-let [c (attr f :comdat)] (last (resolve-alias c)))
+     ;; the target-specific attributes (convertMLIRAttributesToLLVM, as the passthrough's entries)
+     :attrs (when-let [ts (resolve-alias (attr f :target_specific_attrs))] (ir/attr-sort (map passthrough-attr ts)))
+     :value v :str-init str-init :region (when has-init region) :op f}))
+
+(defn- drop-init? [linkage init] (or (and (= linkage :external) (nil? init)) (= linkage :extern_weak)))
+
+(defn- msvc-triple?
+  "Triple::isKnownWindowsMSVCEnvironment of the triple's text: the OS component windows (or win32), the environment msvc."
+  [t]
+  (let [cs (when (string? t) (str/split t #"-"))]
+    (boolean (and (>= (count cs) 4) (re-find #"^(windows|win32)" (nth cs 2)) (.startsWith ^String (nth cs 3) "msvc")))))
+
+(defn- named-md-touch!
+  "Module::getOrInsertNamedMetadata: the named node, created last when new."
+  [nm]
+  (when-not (some #(= nm (first %)) (:named-md @*m*))
+    (swap! *m* update :named-md conj [nm []])))
+
+(defn add-module-flag!
+  "Module::addModuleFlag(behavior, key, uint32_t): an i32 value; the named node llvm.module.flags made when new."
+  [beh k v]
+  (named-md-touch! "llvm.module.flags")
+  (swap! *m* update :flags conj [beh k (md-const (ir/c-int 'i32 v))]))
+
+(defn named-md-add!
+  "NamedMDNode::addOperand."
+  [nm node]
+  (named-md-touch! nm)
+  (swap! *m* update :named-md (fn [v] (mapv (fn [[n ns]] (if (= n nm) [n (conj ns node)] [n ns])) v))))
+
+(defn- lookup-function-global
+  "ModuleTranslation::lookupFunction's function, as a constant pointer (nil for none)."
+  [nm]
+  (when (some #(= nm (:name @%)) (:functions @*m*)) (lookup-global nm)))
+
+(defn- metadata-attr
+  "convertMetadataAttr (LLVMToLLVMIRTranslation.cpp): md_string, md_const (an integer), md_func, md_node; nil otherwise."
+  [a]
+  (let [a (resolve-alias a)]
+    (when (and (seq? a) (= 'dialect-attr (first a)) (= "llvm" (second a)))
+      (let [m (nth a 3)]
+        (case (nth a 2)
+          "md_string" (md-string (:value m))
+          "md_const" (let [v (resolve-alias (:value m))]
+                       (when (and (seq? v) (= 'int (first v)))
+                         (let [t (nth v 2)]
+                           (when (and (symbol? t) (re-matches #"[isu]i?[0-9]+" (name t)))
+                             (let [w (Long/parseLong (re-find #"[0-9]+" (name t)))]
+                               (md-const (ir/c-int (symbol (str "i" w)) (int-value v))))))))
+          "md_func" (when-let [g (lookup-function-global (second (resolve-alias (:name m))))] (md-const g))
+          "md_node" (md-tuple (map metadata-attr (resolve-alias (:operands m))))
+          nil)))))
+
+(def ^:private intrinsic-integer-attrs
+  "The attributes with LLVM_IntrinsicIntegerAttrInterface (ROCDLAttrs.td's ROCDL_IntrinsicIntegerEnumAttr): [dialect name] -> their
+  enum's cases' values (ROCDLEnums.td)."
+  {["rocdl" "buffer_oob_mode"] {"any" 0 "relaxed" 1 "strict" 2}})
+
+(def ^:private module-flag-attrs
+  "The dialect attributes with LLVM_ModuleFlagAttrInterface besides llvm.mlir.module_flag: [dialect name] -> [behavior key the
+  value's attribute] (ROCDLDialect.cpp's getModuleFlagBehavior, getModuleFlagKey and getModuleFlagValue)."
+  {["rocdl" "buffer_oob_mode_flag"] [7 "amdgpu.buffer.oob.mode" "buffer_oob_mode"]
+   ["rocdl" "tbuffer_oob_mode_flag"] [7 "amdgpu.tbuffer.oob.mode" "buffer_oob_mode"]})
+
+(defn- module-flag-value
+  "convertModuleFlagsOp's value: a string, an integer, CG Profile's entries, an array of strings, a profile summary."
+  [k v]
+  (let [v (resolve-alias v)
+        i64 #(md-const (ir/c-int 'i64 (int-value %)))]
+    (cond
+      (string? v) (md-string v)
+      (and (seq? v) (= 'int (first v))) (md-const (ir/c-int 'i32 (int-value v)))
+      (integer? v) (md-const (ir/c-int 'i32 v))
+      (and (vector? v) (= k "CG Profile"))
+      (md-distinct (for [e v :let [m (nth (resolve-alias e) 3)
+                                    fm (fn [s] (when s (when-let [g (lookup-function-global (second (resolve-alias s)))] (md-const g))))]]
+                     (md-tuple [(fm (:from m)) (fm (:to m)) (i64 (:count m))]))
+                   false)
+      (and (vector? v) (seq v) (every? string? (map resolve-alias v))) (md-tuple (map #(md-string (resolve-alias %)) v))
+      (and (seq? v) (= 'dialect-attr (first v)) (= "profile_summary" (nth v 2)))
+      (let [m (nth v 3)
+            pair (fn [s x] (md-tuple [(md-string s) (i64 x)]))]
+        (md-tuple (concat [(md-tuple [(md-string "ProfileFormat") (md-string (enum-str (:format m)))])
+                           (pair "TotalCount" (:total_count m)) (pair "MaxCount" (:max_count m))
+                           (pair "MaxInternalCount" (:max_internal_count m)) (pair "MaxFunctionCount" (:max_function_count m))
+                           (pair "NumCounts" (:num_counts m)) (pair "NumFunctions" (:num_functions m))]
+                          (when (some? (:is_partial_profile m)) [(pair "IsPartialProfile" (:is_partial_profile m))])
+                          (when-let [r (:partial_profile_ratio m)]
+                            [(md-tuple [(md-string "PartialProfileRatio") (md-const (ir/c-fp 'double (float-bits (resolve-alias r) 'f64)))])])
+                          [(md-tuple [(md-string "DetailedSummary")
+                                      (md-tuple (for [d (resolve-alias (:detailed_summary m)) :let [dm (nth (resolve-alias d) 3)]]
+                                                  (md-tuple [(i64 (:cut_off dm)) (i64 (:min_count dm)) (i64 (:num_counts dm))])))])])))
+      ;; IntrinsicIntegerAttrInterface's getIntegerAttr (its default: the enum's value at its storage's width), as an i32
+      (and (seq? v) (= 'dialect-attr (first v)) (intrinsic-integer-attrs [(second v) (nth v 2)]))
+      (let [cases (intrinsic-integer-attrs [(second v) (nth v 2)])
+            n (cases (enum-str (:value (nth v 3))))]
+        (if (some? n) (md-const (ir/c-int 'i32 n)) (fail (str "#" (second v) "." (nth v 2) "'s value " (pr-str (nth v 3))))))
+      (and (seq? v) (= 'dialect-attr (first v)))
+      (refuse (str "a module flag's value of another dialect (IntrinsicIntegerAttrInterface): #" (second v) "." (nth v 2)))
+      :else (refuse "a module flag's value"))))
+
+(def ^:private dl-string-keys
+  "translateDataLayout's string keys with an address space or alignment: the spec's letter (the default 0 skipped)."
+  {"dlti.program_memory_space" "P" "dlti.global_memory_space" "G" "dlti.alloca_memory_space" "A" "dlti.stack_alignment" "S"})
+
+(defn- dl-int-entries
+  "The spec's integer type entries (DataLayout's entries of IntegerType's TypeID): [[width value] ...] in order."
+  [entries]
+  (for [e entries :let [k (:key e)] :when (and (symbol? k) (re-matches #"[su]?i[0-9]+" (name k)))]
+    [(Long/parseLong (subs (name k) (inc (.indexOf (name k) "i")))) (:value e)]))
+
+(defn- dl-values
+  "A data layout entry's dense integer values."
+  [v]
+  (let [v (resolve-alias v)]
+    (if (and (seq? v) (= 'dense (first v)))
+      (let [[_ lit t] v n (long (first (second (resolve-alias t))))]
+        (if (vector? lit) (mapv long lit) (vec (repeat n (long lit)))))
+      (refuse (str "a data layout entry's value " (pr-str v))))))
+
+(defn translate-data-layout
+  "translateDataLayout (ModuleTranslation.cpp) of a dlti.dl_spec: its string keys in order (dlti.endianness e or E,
+  dlti.mangling_mode m:, P, G, A, S and F skipped at 0, dlti.legal_int_widths n), then its type entries in order through MLIR's
+  DataLayout queries (DataLayoutInterfaces.cpp: an integer's ABI and preferred alignment from findEntryForIntegerType's entry,
+  its first and last values; a float's from its own; LLVMTypes.cpp's getPointerDataLayoutEntry: size, ABI, preferred, index
+  (the size when absent)), the index type's skipped; the string without its first `-`."
+  [spec]
+  (let [entries (mapv #(nth (resolve-alias %) 3) (:entries (nth (resolve-alias spec) 3)))
+        out (StringBuilder.)
+        zext (fn [v] (let [v (resolve-alias v)] (long (ir/unsigned-of (int-value v) (if (and (seq? v) (= 'int (first v)) (symbol? (nth v 2 nil))
+                                                                                            (re-matches #"[su]?i[0-9]+" (name (nth v 2))))
+                                                                                     (Long/parseLong (subs (name (nth v 2)) (inc (.indexOf (name (nth v 2)) "i"))))
+                                                                                     64)))))
+        ints (dl-int-entries entries)
+        int-entry (fn [w] (let [sorted (reduce (fn [m [ew v]] (if (contains? m ew) m (assoc m ew v))) (sorted-map) ints)]
+                            (or (second (first (subseq sorted >= w))) (val (last sorted)))))]
+    (doseq [e entries :let [k (resolve-alias (:key e)) v (resolve-alias (:value e))] :when (string? k)]
+      (cond
+        (= k "dlti.endianness") (.append out (str "-" (if (= v "little") "e" "E")))
+        (= k "dlti.mangling_mode") (.append out (str "-m:" v))
+        (dl-string-keys k) (let [n (zext v)] (when-not (zero? n) (.append out (str "-" (dl-string-keys k) n))))
+        (= k "dlti.function_pointer_alignment")
+        (let [m (nth v 3) a (long (int-value (:alignment m)))]
+          (when-not (zero? a) (.append out (str "-F" (if (true? (resolve-alias (:function_dependent m))) "n" "i") a))))
+        (= k "dlti.legal_int_widths") (.append out (str "-n" (str/join ":" (nth v 2))))
+        :else (fail (str "unsupported data layout key \"" k "\""))))
+    (doseq [e entries :let [k (resolve-alias (:key e))] :when (not (string? k)) :when (not= k 'index)]
+      (.append out "-")
+      (cond
+        (and (symbol? k) (re-matches #"[su]i[0-9]+" (name k))) (fail (str "unsupported data layout for non-signless integer '" k "'"))
+        (and (symbol? k) (re-matches #"i[0-9]+" (name k)))
+        (let [w (Long/parseLong (subs (name k) 1)) vs (dl-values (int-entry w))
+              abi (* 8 (quot (long (first vs)) 8)) pref (* 8 (quot (long (peek vs)) 8))]
+          (.append out (str "i" w ":" abi (when (not= abi pref) (str ":" pref)))))
+        ('#{f16 f32 f64 f80 f128} k)
+        (let [vs (dl-values (:value e))
+              abi (* 8 (quot (long (first vs)) 8)) pref (* 8 (quot (long (peek vs)) 8))]
+          (.append out (str "f" ('{f16 16 f32 32 f64 64 f80 80 f128 128} k) ":" abi (when (not= abi pref) (str ":" pref)))))
+        (and (seq? k) (= 'dialect-type (first k)) (= "ptr" (nth k 2)))
+        (let [as (long (int-value (or (:addressSpace (nth k 3)) 0)))
+              vs (dl-values (:value e))]
+          (when (< (count vs) 3) (refuse "a pointer's data layout entry of fewer than three values"))
+          (.append out (str "p" as ":" (nth vs 0) ":" (* 8 (quot (long (nth vs 1)) 8)) ":" (* 8 (quot (long (nth vs 2)) 8)) ":"
+                            (nth vs 3 (nth vs 0)))))
+        (and (symbol? k) (re-matches #"bf16|tf32|f8.*|f4.*|f6.*" (name k))) (fail (str "unsupported type in data layout: '" k "'"))
+        :else (refuse (str "the data layout entry of the type " (pr-str k)))))
+    (let [s (str out)] (if (str/starts-with? s "-") (subs s 1) s))))
+
+(defn- module-datalayout
+  "prepareLLVMModule's data layout: llvm.data_layout's string, else the module's dlti.dl_spec translated, else none."
+  [mattrs]
+  (or (get mattrs :llvm.data_layout)
+      (when-let [spec (get mattrs :dlti.dl_spec)] (let [s (translate-data-layout spec)] (when-not (= "" s) s)))))
+
+(defn- prepare-module!
+  "prepareLLVMModule: the data layout, the target triple, the module asm (from the module op's attributes)."
+  [mattrs]
+  (when-let [dl (module-datalayout mattrs)] (swap! *m* assoc :datalayout dl))
+  (when-let [t (get mattrs :llvm.target_triple)] (swap! *m* assoc :triple t))
+  (when-let [a (get mattrs :llvm.module_asm)] (swap! *m* assoc :asm (vec a)))
+  ;; convertOperation(*module): the module's dialect attributes through their dialects' amendOperation (llvm's ignores them)
+  (swap! *m* assoc :module-attrs mattrs)
+  (doseq [k (sort-by name (filter #(and (keyword? %) (.contains (name %) ".")) (keys mattrs)))
+          :let [d (subs (name k) 0 (.indexOf (name k) "."))]]
+    (when (and (amending-dialects d) (not= d "llvm"))
+      ;; a ported dialect's amendOperation of the module (its namespace's amend-module!)
+      (if-let [am (when (dialect-namespaces d) (dialect-fn d "amend-module!"))]
+        (am (name k) (get mattrs k) mattrs)
+        (refuse (str "the dialect attribute " (name k))))))
+  ;; Function::Create puts every function in the data layout's program address space
+  (when-not (zero? (long (:program-as ir/*dl*))) (refuse (str "functions in the program address space " (:program-as ir/*dl*))))
+  nil)
+
+(defn- module-named-md!
+  "createIdentMetadata, createCommandlineMetadata, createDependentLibrariesMetadata (after the globals: llvm.dbg.cu comes first)."
+  [mattrs]
+  (doseq [[k nm] [[:llvm.ident "llvm.ident"] [:llvm.commandline "llvm.commandline"]]]
+    (when-let [v (get mattrs k)]
+      (when (string? v) (named-md-add! nm (md-tuple [(md-string v)])))))
+  (when-let [v (get mattrs :llvm.dependent_libraries)]
+    (named-md-touch! "llvm.dependent-libraries")
+    (doseq [l (resolve-alias v)] (named-md-add! "llvm.dependent-libraries" (md-tuple [(md-string l)])))))
+
+(defn- function-record [f]
+  (let [nm (attr f :sym_name)
+        [ret params var?] (let [ft (resolve-alias (attr f :function_type)) m (nth ft 3)] [(ltype (:returnType m)) (mapv ltype (:params m)) (boolean (:varArg m))])
+        aa (resolve-alias (attr f :arg_attrs))
+        ra (resolve-alias (attr f :res_attrs))
+        am (function-amendments f)]
+    ;; Function's constructor: a function named as an intrinsic, of its signature, starts with Intrinsic::getAttributes'
+    ;; attributes, which convertFunctionSignatures' then add to
+    (let [ia (when-let [ie (intr/lookup nm)]
+               (when (intr/signature-valid? (first ie) (list 'fn ret (if var? (conj params '&) params)))
+                 (intrinsic-attrs (second ie) ret params)))]
+      {:kind :function :name nm :ret ret :params params :varargs var?
+       :linkage (linkage-of f) :cconv (if (contains? am :cconv) (:cconv am) (cconv-of (attr f :CConv)))
+       :visibility (if (contains? am :visibility) (:visibility am) (visibility-of f))
+       ;; an amendOperation's eraseFromParent (omp.declare_target's host function on the device), after its body's conversion
+       :erase (boolean (:erase am))
+       :unnamed-addr (unnamed-addr-of f) :dso-local (flag? f :dso_local)
+       :fn-attrs (ir/attr-sort (merge-attrs (merge-attrs (:fn ia) (fn-attributes f (let [r (first (op-regions f))] (and r (> (count r) 1)))))
+                                            (:fn-attrs am)))
+       :md (function-md f)
+       :param-attrs (vec (for [i (range (count params))]
+                           (ir/attr-sort (merge-attrs (nth (:params ia) i [])
+                                                      (when (and aa (< i (count aa))) (concat (param-attrs (nth aa i)) (dialect-param-attrs (nth aa i))))))))
+       :ret-attrs (ir/attr-sort (merge-attrs (:ret ia) (when (seq ra) (param-attrs (first ra)))))
+       :section (attr f :section) :gc (attr f :garbageCollector)
+       :align (when-let [a (attr f :alignment)] (int-value a))
+       :comdat (when-let [c (attr f :comdat)] (last (resolve-alias c)))
+       :personality-sym (when-let [p (attr f :personality)] (second (resolve-alias p)))
+       :args (vec (for [t params] {:k :local :t t :id (Object.)}))
+       :op f})))
+
+(defn- debug-enabled?
+  "DebugTranslation's debugEmissionIsEnabled: some op of the module (the module itself among them) has a known location; an op
+  without `loc(...)` has its position's, and the module the parser makes around the section's ops has the file's."
+  [ops wrapped?]
+  (or (not wrapped?)
+      (letfn [(known? [o] (or (not= 'unknown-loc (op-loc o))
+                              (some (fn [r] (some (fn [b] (some known? (block-ops b))) (rest r))) (op-regions o))))]
+        (boolean (some known? ops)))))
+
+(defn translate-module
+  "translateModuleToLLVMIR of a section's top-level forms: the module as data."
+  [forms]
+  (let [aliases {:attr (into {} (for [x forms :when (and (seq? x) (= 'attr-alias-def (first x)))] [(second x) (nth x 2)]))
+                 :type (into {} (for [x forms :when (and (seq? x) (= 'type-alias-def (first x)))] [(second x) (nth x 2)]))}]
+    (binding [*aliases* aliases]
+      (let [ops (module-ops forms)
+            ;; a builtin.module wrapping the section (one module per chunk)
+            [body mattrs] (if (and (= 1 (count ops)) (= "builtin.module" (op-name (first ops))))
+                            (let [m (first ops) r (first (op-regions m))]
+                              [(if (> (count r) 1) (block-ops (second r)) []) (op-attrs m)])
+                            (do (when (some #(= "builtin.module" (op-name %)) ops) (refuse "nested modules"))
+                                [ops {}]))]
+        (binding [*m* (atom {:globals [] :aliases [] :ifuncs [] :functions [] :by-name {} :comdats [] :named-md [] :flags [] :ops body})
+                  ir/*dl* (if-let [d (module-datalayout mattrs)] (ir/parse-datalayout d) ir/*dl*)
+                  ir/*named-types* (atom {})
+                  dbg/*dt* (dbg/new-state (debug-enabled? ops (= 1 (count ops))))
+                  dbg/*on-cu* (fn [cu] (named-md-add! "llvm.dbg.cu" cu))]
+          (prepare-module! mattrs)
+          ;; comdats
+          (doseq [o body :when (= "llvm.comdat" (op-name o))]
+            (let [r (first (op-regions o))]
+              (doseq [s (when (> (count r) 1) (block-ops (second r)))]
+                (swap! *m* update :comdats conj
+                       [(attr s :sym_name) (let [c (attr s :comdat)]
+                                             (or (enum-str c) (nth ["any" "exactmatch" "largest" "nodeduplicate" "samesize"] (long (int-value c)))))]))))
+          ;; convertFunctionSignatures comes after the globals in translateModuleToLLVMIR, but the globals' initializers are
+          ;; converted after it; the order of creation here is the module's lists'
+          (let [globals (vec (for [o body :when (= "llvm.mlir.global" (op-name o))] (convert-global-var o)))
+                aliases* (vec (for [o body :when (= "llvm.mlir.alias" (op-name o))]
+                                {:kind :alias :name (attr o :sym_name) :t (ltype (attr o :alias_type))
+                                 :as (long (int-value (or (attr o :addr_space) 0))) :linkage (linkage-of o)
+                                 :thread-local (flag? o :thread_local_) :unnamed-addr (unnamed-addr-of o)
+                                 :visibility (visibility-of o) :dso-local (flag? o :dso_local) :region (first (op-regions o))}))
+                ifuncs (vec (for [o body :when (= "llvm.mlir.ifunc" (op-name o))]
+                              {:kind :ifunc :name (attr o :sym_name) :t (ltype (attr o :i_func_type))
+                               :as (long (int-value (or (attr o :address_space) 0))) :linkage (linkage-of o)
+                               :resolver (second (resolve-alias (attr o :resolver))) :resolver-t (ltype (attr o :resolver_type))
+                               :unnamed-addr (unnamed-addr-of o) :visibility (visibility-of o) :dso-local (flag? o :dso_local)}))
+                fns (vec (for [o body :when (= "llvm.func" (op-name o))] (atom (function-record o))))]
+            (doseq [o body]
+              (let [n (op-name o)]
+                (when-not (or (#{"llvm.mlir.global" "llvm.mlir.alias" "llvm.mlir.ifunc" "llvm.func" "llvm.comdat" "llvm.module_flags" "llvm.linker_options" "llvm.named_metadata"
+                                     "llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n)
+                              (top-level-dialects (first (str/split n #"\." 2))))
+                  (refuse (str "the top-level operation " n)))))
+            ;; convertFunctionSignatures' DebugTranslation::translate(func): the subprogram of the function's location
+            (when (:enabled @dbg/*dt*)
+              (doseq [fr fns]
+                (when-let [sp-attr (dbg/find-fused-with (op-loc (:op @fr)) #{"di_subprogram"})]
+                  (let [sp (dbg/translate sp-attr)]
+                    (swap! fr assoc :sp sp :md (conj (vec (:md @fr)) ["!dbg" sp]))))))
+            ;; convertGlobalsAndAliases' debug info: each dbg_exprs entry a !dbg attachment, then the compile units' globals and
+            ;; the subprograms' static locals
+            (let [gves (java.util.ArrayList.)
+                  globals (vec (for [g globals]
+                                 (if-let [es (seq (resolve-alias (attr (:op g) :dbg_exprs)))]
+                                   (let [xs (mapv #(dbg/global-expression (deep-resolve %)) es)]
+                                     (.addAll gves xs)
+                                     (assoc g :md (mapv (fn [x] ["!dbg" x]) xs)))
+                                   g)))]
+              (dbg/finish-globals! (vec gves))
+              ;; the globals amendOperation of the module created (createGlobalFlag's) come first
+              (swap! *m* update :globals #(vec (concat % globals))))
+            (swap! *m* assoc :aliases aliases* :ifuncs ifuncs :functions fns
+                   ;; a variable's constant keeps its value type and extern_weak linkage for getPointerDereferenceableBytes
+                   :by-name (merge (:by-name @*m*)
+                                   (into {} (for [g globals] [(:name g) (assoc (ir/c-global (gv-ptr (:as g)) (:name g))
+                                                                               :var {:vt (:t g) :extern-weak (= :extern_weak (:linkage g))})]))
+                                   (into {} (for [a aliases*] [(:name a) (ir/c-global (gv-ptr (:as a)) (:name a))]))
+                                   (into {} (for [i ifuncs] [(:name i) (ir/c-global (gv-ptr (:as i)) (:name i))]))
+                                   (into {} (for [f fns] [(:name @f) (ir/c-global 'ptr (:name @f))]))))
+            ;; createIdentMetadata, createCommandlineMetadata, createDependentLibrariesMetadata
+            (module-named-md! mattrs)
+            ;; the globals' initializers
+            (swap! *m* assoc :globals
+                   (vec (for [g (:globals @*m*)]
+                          (let [init (cond
+                                       (contains? g :init) (:init g)
+                                       (:str-init g) (:str-init g)
+                                       (:region g) (initializer-value (:region g))
+                                       (some? (:value g)) (constant-of (:t g) (:value g))
+                                       :else nil)
+                                init (cond
+                                       (drop-init? (:linkage g) init) nil
+                                       (nil? init) (ir/c-undef (:t g))
+                                       :else init)]
+                            (assoc g :init init)))))
+            (swap! *m* assoc :aliases (vec (for [a aliases*] (assoc a :aliasee (initializer-value (:region a))))))
+            ;; llvm.mlir.global_ctors and global_dtors: appendToGlobalCtors/Dtors (ModuleUtils.cpp's appendToGlobalArray), each
+            ;; entry erasing the array's global and appending a new one with the entry added; an empty list a zero array
+            (doseq [o body :let [n (op-name o)] :when (#{"llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n)]
+              (let [ctor? (= n "llvm.mlir.global_ctors")
+                    gname (if ctor? "llvm.global_ctors" "llvm.global_dtors")
+                    syms (resolve-alias (attr o (if ctor? :ctors :dtors)))
+                    prios (resolve-alias (attr o :priorities))
+                    et '(struct i32 ptr ptr)
+                    entries (vec (for [[sym prio] (map vector syms prios)]
+                                   (let [fname (second (resolve-alias sym))
+                                         fv (or (lookup-function-global fname) (fail (str "unknown function " fname)))]
+                                     (ir/c-struct et [(ir/c-int 'i32 (int-value prio)) fv (ir/zero-of 'ptr)]))))
+                    at (list 'array (count entries) et)
+                    g {:kind :global :name gname :t at :as 0 :linkage :appending :constant false
+                       :init (if (empty? entries) (ir/c-zero at) (ir/c-array at entries))}]
+                (swap! *m* update :globals (fn [gs] (conj (vec (remove #(= gname (:name %)) gs)) g)))
+                (swap! *m* update :by-name assoc gname (ir/c-global 'ptr gname))))
+            (global-amendments! body)
+            ;; the other top-level operations, in order: the module flags, the linker options, the named metadata
+            (doseq [o body]
+              (case (op-name o)
+                "llvm.module_flags"
+                (do (named-md-touch! "llvm.module.flags")
+                    (doseq [fl (resolve-alias (attr o :flags))]
+                      (let [fl (resolve-alias fl)
+                            ;; another dialect's ModuleFlagAttrInterface: its behavior, key and value as an llvm.mlir.module_flag's
+                            fl (if-let [[beh k vn] (and (seq? fl) (= 'dialect-attr (first fl)) (module-flag-attrs [(second fl) (nth fl 2)]))]
+                                 (list 'dialect-attr "llvm" "mlir.module_flag"
+                                       {:behavior (nth ["" "error" "warning" "require" "override" "append" "append_unique" "max" "min"] beh)
+                                        :key k :value (list 'dialect-attr (second fl) vn {:value (:value (nth fl 3))})})
+                                 fl)
+                            _ (when-not (and (seq? fl) (= 'dialect-attr (first fl)) (= "llvm" (second fl)) (= "mlir.module_flag" (nth fl 2)))
+                                (refuse (str "a module flag of another dialect (ModuleFlagAttrInterface): "
+                                             (if (and (seq? fl) (= 'dialect-attr (first fl))) (str "#" (second fl) "." (nth fl 2)) (pr-str fl)))))
+                            m (nth fl 3)
+                            beh ({"error" 1 "warning" 2 "require" 3 "override" 4 "append" 5 "append_unique" 6 "max" 7 "min" 8} (enum-str (:behavior m)))]
+                        (swap! *m* update :flags conj [beh (:key m) (module-flag-value (:key m) (:value m))]))))
+                "llvm.linker_options"
+                (named-md-add! "llvm.linker.options" (md-tuple (map #(md-string (resolve-alias %)) (resolve-alias (attr o :options)))))
+                "llvm.named_metadata"
+                (let [nm (attr o :metadata_name)]
+                  (named-md-touch! nm)
+                  (doseq [n (resolve-alias (attr o :nodes))]
+                    (let [md (metadata-attr n)]
+                      (when (and md (= :tuple (:md md))) (named-md-add! nm md)))))
+                ;; a ported dialect's top-level op (gpu.binary, gpu.module), by its own builder (no insertion point, no location)
+                (let [d (first (str/split (op-name o) #"\." 2))]
+                  (when (top-level-dialects d)
+                    (binding [*insert* nil *cur-loc* nil]
+                      ((dialect-fn d "convert-op!") o))))))
+            ;; the functions' bodies
+            (doseq [fr fns]
+              (when-let [p (:personality-sym @fr)]
+                (swap! fr assoc :personality (or (lookup-global p) (fail (str "unknown personality " p)))))
+              (let [region (first (op-regions (:op @fr)))]
+                (when (and region (> (count region) 1))
+                  (binding [*vals* (java.util.HashMap.)]
+                    (convert-function-body! fr region)))))
+            ;; the functions an amendOperation erased
+            (when-let [gone (seq (filter #(:erase @%) fns))]
+              (let [names (set (map #(:name @%) gone))]
+                (swap! *m* (fn [m] (-> m (update :functions #(vec (remove (fn [fr] (:erase @fr)) %)))
+                                       (update :by-name #(apply dissoc % names)))))))
+            ;; addModuleFlagsIfNotPresent
+            (named-md-touch! "llvm.module.flags")
+            (when-not (some #(= "Debug Info Version" (second %)) (:flags @*m*))
+              (swap! *m* update :flags conj [2 "Debug Info Version" (md-const (ir/c-int 'i32 3))]))
+            (when (and (msvc-triple? (:triple @*m*)) (not (some #(= "CodeView" (second %)) (:flags @*m*))))
+              (swap! *m* update :flags conj [2 "CodeView" (md-const (ir/c-int 'i32 1))]))
+            ;; the OpenMP IR builder's finalize (the outlining), after the bodies and the debug info's flags
+            (doseq [fin (:finalizers @*m*)] (fin))
+            (assoc @*m* :named-types @ir/*named-types* :di @dbg/*dt*)))))))
+
+(defn- line-starts
+  "The offsets where the text's lines start."
+  ^longs [^String text]
+  (long-array (cons 0 (keep-indexed (fn [i c] (when (= c \newline) (inc i))) text))))
+
+(defn translate-section
+  "A section's forms to the text mlir-translate -mlir-to-llvmir prints; `text` the section's text (the ops' implicit locations)."
+  ^String [forms & [text]]
+  (binding [ir/*named-types* (atom {})
+            ir/*broken* *broken*
+            *chunk-lines* (when text (line-starts text))
+            *resources* (into {} (for [f forms :when (and (seq? f) (= 'file-metadata (first f)))
+                                       [k v] (second f) :when (= :dialect_resources k)
+                                       [d rs] v :when (= :builtin d)
+                                       [nm blob] rs]
+                                   [nm blob]))]
+    (let [m (translate-module forms)]
+      (binding [ir/*named-types* (atom (:named-types m))]
+        (w/module-text m)))))

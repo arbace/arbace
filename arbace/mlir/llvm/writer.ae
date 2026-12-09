@@ -1,0 +1,441 @@
+(ns arbace.mlir.llvm.writer
+  "A translated module (arbace.mlir.llvm's data) printed as llvm::Module::print prints it (queue 633, track Q;
+  doc/mlir/TRANSLATE.md): ports at llvmorg-23.1.5 of llvm/lib/IR/AsmWriter.cpp's SlotTracker (the local slots of
+  processFunction, the attribute groups of processModule and processFunction, the metadata slots of CreateMetadataSlot) and of
+  AssemblyWriter's layout (printModule, printFunction, printBasicBlock with its `; preds =` comment at column 50, the
+  `; Function Attrs:` comment). The text is repr/llvm's: the module becomes repr/llvm forms (doc/llvm/SPEC.md) and a :full layer
+  whose gaps are AsmWriter's (the comments, blank lines and indentation), printed by arbace.repr.llvm.full/print-full."
+  (:require [arbace.mlir.llvm.debug :as dbg]
+            [arbace.mlir.llvm.ir :as ir]
+            [arbace.repr.llvm.full :as full]
+            [arbace.repr.llvm.print :as pr]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn esc
+  "printEscapedString: \\\\ for a backslash, the printable bytes but \", the rest \\XX."
+  ^String [^String s]
+  (let [b (StringBuilder.)]
+    (doseq [c s]
+      (let [i (int c)]
+        (cond
+          (= c \\) (.append b "\\\\")
+          (or (< i 0x20) (> i 0x7e) (= c \")) (.append b (format "\\%02X" (bit-and i 0xff)))
+          :else (.append b c))))
+    (str b)))
+
+(defn type-text ^String [t] (pr/type-str t))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Attributes as repr/llvm's attribute forms
+
+(defn attr-form
+  "An attribute value (arbace.mlir.llvm's) as repr/llvm's form, in an attribute group (`group?`) or inline."
+  [a group?]
+  (cond
+    (keyword? a) a
+    (vector? a) (if (or (= 1 (count a)) (= "" (second a))) [(first a)] a)
+    :else (let [[k v] a nm (name k)]
+            (cond
+              (= nm "align") (if group? (list :align= v) (list :align v))
+              (= nm "alignstack") (if group? (list :alignstack= v) (list :alignstack (str v)))
+              (and (seq? v) (= 'type (first v))) (list k (second v))
+              :else (list k (str v))))))
+
+(defn attr-comment-text
+  "Attribute::getAsString(false) for the `; Function Attrs:` comment."
+  ^String [a]
+  (pr/attr-str (attr-form a false)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Metadata
+
+(def ^:dynamic *di* "The debug info translation's state (arbace.mlir.llvm.debug: the distinct DI nodes)." nil)
+
+(defn- md-node?
+  "An MDNode: a tuple, a DI node, a distinct DI node's reference (a DIExpression is printed inline and has no slot)."
+  [x] (and (map? x) (#{:tuple :di :dref} (:md x))))
+
+(defn- md-key [n] (dbg/canon *di* n))
+
+(defn- md-node-operands [n]
+  (case (:md n)
+    :tuple (:ops n)
+    :di (dbg/operands n)
+    :dref (dbg/operands (dbg/node *di* n))))
+
+(def ^:dynamic *md-ids* "A distinct node's :id -> its slot (for the self references {:md :ref :id ID})." nil)
+
+(defn- create-md-slot!
+  "SlotTracker::CreateMetadataSlot: the node, then its node operands, depth first."
+  [^java.util.LinkedHashMap slots n]
+  (when (md-node? n)
+    (let [n (md-key n)]
+      (when-not (.containsKey slots n)
+        (.put slots n (.size slots))
+        (when-let [id (:id n)] (.put ^java.util.HashMap *md-ids* id (.get slots n)))
+        (doseq [o (md-node-operands n)] (create-md-slot! slots o))))))
+
+(defn- md-ref [^java.util.LinkedHashMap slots n]
+  (let [i (.get slots (md-key n))]
+    (when (nil? i) (throw (ex-info "a metadata node without a slot" {:n n})))
+    (symbol (str "!" i))))
+
+(defn- md-operand-form
+  [slots vf o]
+  (cond
+    (nil? o) 'null
+    (md-node? o) (md-ref slots o)
+    (= :ref (:md o)) (symbol (str "!" (.get ^java.util.HashMap *md-ids* (:id o))))
+    (= :string (:md o)) (list '! (:s o))
+    (= :value (:md o)) [(:t (:v o)) (vf (:v o))]
+    (= :expr (:md o)) (dbg/expr-form o)
+    :else (throw (ex-info "metadata operand" {:o o}))))
+
+(defn- md-node-form
+  "A numbered node's form: a tuple's !{...}, a DI node's !DIKind(...)."
+  [slots vf n]
+  (let [opf #(md-operand-form slots vf %)]
+    (case (:md n)
+      :tuple (list '! (mapv opf (:ops n)))
+      :di (dbg/di-form n opf)
+      :dref (dbg/di-form (dbg/node *di* n) opf))))
+
+(defn- md-distinct? [n] (case (:md n) :tuple (boolean (:distinct n)) :di false :dref true))
+
+(def ^:private md-kind-order
+  "LLVMContext's fixed metadata kinds in their IDs' order (llvm/include/llvm/IR/FixedMetadataKinds.def at llvmorg-23.1.5)."
+  ["!dbg" "!tbaa" "!prof" "!fpmath" "!range" "!tbaa.struct" "!invariant.load" "!alias.scope" "!noalias" "!nontemporal"
+   "!llvm.mem.parallel_loop_access" "!nonnull" "!dereferenceable" "!dereferenceable_or_null" "!make.implicit"
+   "!unpredictable" "!invariant.group" "!align" "!llvm.loop" "!type" "!section_prefix" "!absolute_symbol" "!associated"
+   "!callees" "!irr_loop" "!llvm.access.group" "!callback" "!llvm.preserve.access.index" "!vcall_visibility" "!noundef"
+   "!annotation" "!nosanitize" "!func_sanitize" "!exclude" "!memprof" "!callsite" "!kcfi_type" "!pcsections"
+   "!DIAssignID" "!coro.outside.frame" "!mmra" "!noalias.addrspace" "!callee_type" "!nofree" "!captures" "!alloc_token"
+   "!implicit.ref" "!nofpclass" "!call_target" "!inline_history" "!elf_section_properties" "!guid" "!mem.cache_hint"
+   "!block.uniformity.profile" "!callgraph"])
+
+(def ^:private md-kind-rank (into {} (map-indexed (fn [i k] [k i]) md-kind-order)))
+
+(defn- sorted-attachments [mds] (sort-by #(md-kind-rank (first %) 1000) mds))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The text stream: items and the gaps between them
+
+(defn- stream [] {:forms (java.util.ArrayList.) :gaps (java.util.ArrayList.) :pending (StringBuilder.) :cur (java.util.ArrayList.)})
+
+(defn- text! [s ^String t] (.append ^StringBuilder (:pending s) t))
+
+(defn- item!
+  "The next item of the current form: its gap is the pending text; `override` an exact text for the item."
+  ([s] (item! s nil))
+  ([s override]
+   (let [^StringBuilder p (:pending s)
+         g (str p)]
+     (.setLength p 0)
+     (.add ^java.util.ArrayList (:cur s) (if override [g override] g)))))
+
+(defn- with-arg-comments
+  "The call's text `t` with AsmWriter's comments of its arguments (`/* TEXT */ ` before the argument, printInstruction's
+  PrintArgComment): `c` {:callee NAME :at {argument TEXT}}. The arguments are found after `@NAME(` at the list's depth 0."
+  ^String [^String t c]
+  (let [open (str "@" (:callee c) "(")
+        i0 (.indexOf t open)
+        _ (when (neg? i0) (throw (ex-info (str "the writer: no call of " (:callee c) " in " t) {})))
+        start (+ i0 (count open))
+        n (count t)
+        ;; the argument starts: after `(`, then after each `, ` at depth 0
+        starts (loop [i start depth 0 out [start]]
+                 (if (>= i n)
+                   out
+                   (let [ch (.charAt t (int i))]
+                     (cond
+                       (= ch \") (let [e (.indexOf t "\"" (int (inc i)))]
+                                   (when (neg? e) (throw (ex-info (str "the writer: an open string in " t) {})))
+                                   (recur (inc e) depth out))
+                       (#{\( \[ \{ \<} ch) (recur (inc i) (inc depth) out)
+                       (and (#{\) \] \} \>} ch) (zero? depth)) out
+                       (#{\) \] \} \>} ch) (recur (inc i) (dec depth) out)
+                       (and (= ch \,) (zero? depth)) (recur (+ i 2) depth (conj out (+ i 2)))
+                       :else (recur (inc i) depth out)))))
+        sb (StringBuilder. t)]
+    (doseq [[k txt] (rseq (into (sorted-map) (:at c)))]
+      (when (>= (long k) (count starts)) (throw (ex-info (str "the writer: no argument " k " in " t) {})))
+      (.insert sb (int (nth starts k)) (str "/* " txt " */ ")))
+    (str sb)))
+
+(defn- form!
+  "A top-level form whose items are added by `f` (called with the stream)."
+  [s form f]
+  (.clear ^java.util.ArrayList (:cur s))
+  (f s)
+  (.add ^java.util.ArrayList (:forms s) form)
+  (.add ^java.util.ArrayList (:gaps s) (vec (:cur s))))
+
+(defn- simple-form!
+  "A one-item top-level form followed by `after`."
+  ([s form after] (simple-form! s form after nil))
+  ([s form after override]
+   (form! s form (fn [s] (item! s override)))
+   (text! s after)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Values
+
+(defn local-name
+  "A local value's name in its function: the function's names table (:vnames, an IdentityHashMap of :id to name: the values the
+  OpenMP translation names, arbace.mlir.llvm's set-name!), else a block's own :name; nil for an unnamed value."
+  [f x]
+  (or (when-let [^java.util.IdentityHashMap vn (:vnames f)] (.get vn (:id x))) (when (= 'label (:t x)) (:name x))))
+
+(defn- value-form
+  "A value's form: a constant's, %name for a named local, or %N for a numbered local."
+  ([slots v] (value-form slots nil v))
+  ([^java.util.IdentityHashMap slots f v]
+   (if (= :local (:k v))
+     (if-let [nm (and f (local-name f v))]
+       (list '% nm)
+       (let [n (.get slots (:id v))]
+         (when (nil? n) (throw (ex-info "an unnumbered local" {:v (dissoc v :inst)})))
+         (symbol (str "%" n))))
+     (ir/const-form v))))
+
+(defn repl-key
+  "A value's key in the replacements: its :id, a global's [:global name], another constant's [:const c] (constants have no :id)."
+  [v]
+  (or (:id v) (if (= :global (:k v)) [:global (:name v)] [:const v])))
+
+(defn replaced
+  "An operand as an instruction's replacements (:repl, {key value}, `repl-key`: its uses set to other values, Use::set) leave
+  it."
+  [repl v]
+  (if (and repl (map? v)) (loop [v v n 0] (if-let [r (get repl (repl-key v))] (if (< n 64) (recur r (inc n)) v) v)) v))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The module
+
+(defn- dso-local-printed?
+  "dso_local is printed when set and not implied (a local linkage, a non-default visibility)."
+  [g] (and (:dso-local g) (not (#{:internal :private} (:linkage g))) (nil? (:visibility g))))
+
+(defn- global-form [g vf group-of mdref]
+  (let [linkage (:linkage g)
+        init (:init g)]
+    (apply list 'llvm/global (ir/global-name-form (:name g)) (:t g)
+           (concat (when init [(vf init)])
+                   (cond
+                     (and (nil? init) (= :external linkage)) [:linkage :external]
+                     (= :external linkage) nil
+                     :else [:linkage linkage])
+                   (when (dso-local-printed? g) [:preemption :dso_local])
+                   (when (:visibility g) [:visibility (:visibility g)])
+                   (when (:thread-local g) [:thread-local true])
+                   (when (:unnamed-addr g) [:unnamed-addr (:unnamed-addr g)])
+                   (when (pos? (long (:as g))) [:addrspace (:as g)])
+                   (when (:externally-initialized g) [:externally-initialized true])
+                   (when (:constant g) [:constant true])
+                   (when (:section g) [:section (:section g)])
+                   (when (:comdat g) [:comdat (if (= (:comdat g) (:name g)) true (:comdat g))])
+                   (when (:align g) [:align (:align g)])
+                   (when (seq (:md g)) [:md (vec (mapcat (fn [[k node]] [(symbol k) (mdref node)]) (sorted-attachments (:md g))))])
+                   (when (seq (:attrs g)) [:attrs [(group-of (:attrs g))]])))))
+
+(defn- param-list [f numbered? ^java.util.IdentityHashMap slots]
+  (vec (concat (map-indexed (fn [i t]
+                              (let [as (map #(attr-form % false) (nth (:param-attrs f) i []))
+                                    a (nth (:args f) i)]
+                                (into (into [t] as) (when numbered? [(if-let [nm (local-name f a)] (list '% nm) (symbol (str "%" (.get slots (:id a)))))]))))
+                            (:params f))
+               (when (:varargs f) ['&]))))
+
+(defn- fn-head-opts [f group-of vf]
+  (concat (when-not (= :external (:linkage f)) [:linkage (:linkage f)])
+          (when (dso-local-printed? f) [:preemption :dso_local])
+          (when (:visibility f) [:visibility (:visibility f)])
+          (when (:cconv f) [:cconv (:cconv f)])
+          (when (seq (:ret-attrs f)) [:ret-attrs (mapv #(attr-form % false) (:ret-attrs f))])
+          (when (:unnamed-addr f) [:unnamed-addr (:unnamed-addr f)])
+          (when (seq (:fn-attrs f)) [:attrs [(group-of (:fn-attrs f))]])
+          (when (:section f) [:section (:section f)])
+          (when (:comdat f) [:comdat (if (= (:comdat f) (:name f)) true (:comdat f))])
+          (when (:align f) [:align (:align f)])
+          (when (:gc f) [:gc (:gc f)])
+          (when (:personality f) [:personality [(:t (:personality f)) (vf (:personality f))]])))
+
+(defn- pad-to-50 ^String [^String line-so-far] (apply str (repeat (max 1 (- 50 (count line-so-far))) " ")))
+
+(defn module-text
+  "The module's text, as llvm::Module::print writes it."
+  ^String [m]
+  (binding [ir/*dl* (if-let [d (:datalayout m)] (ir/parse-datalayout d) ir/*dl*)
+            *md-ids* (java.util.HashMap.)
+            *di* (:di m)
+            ir/*block-labels* (java.util.HashMap.)]
+    (let [s (stream)
+          groups (java.util.LinkedHashMap.)
+          group-of (fn [as] (or (.get groups as) (let [n (.size groups)] (.put groups as n) n)))
+          mdslots (java.util.LinkedHashMap.)
+          fns (mapv deref (:functions m))
+          gslots (java.util.IdentityHashMap.)
+          gvf (fn [v] (value-form gslots v))
+          flags (mapv (fn [[beh k v]] (array-map :md :tuple :ops [(array-map :md :value :v (ir/c-int 'i32 beh)) (array-map :md :string :s k) v])) (:flags m))
+          named (mapv (fn [[nm nodes]] [nm (if (= nm "llvm.module.flags") flags nodes)])
+                      (or (seq (:named-md m)) (when (seq flags) [["llvm.module.flags" nil]])))
+          ;; each function's local slots (SlotTracker::processFunction: the arguments, then each block and its non-void
+          ;; instructions), numbered before the print: a blockaddress names a block of any function by its slot
+          fn-slots (into {} (for [f fns]
+                              (let [slots (java.util.IdentityHashMap.) n (atom 0)]
+                                ;; a named value has no slot (add-function!'s entry, the values the OpenMP translation names)
+                                (doseq [a (:args f)] (when-not (local-name f a) (.put slots (:id a) (dec (swap! n inc)))))
+                                (doseq [b (:blocks f)]
+                                  (when-not (local-name f b) (.put slots (:id b) (dec (swap! n inc))))
+                                  (doseq [i (:insts b)] (when-not (or (:void? i) (local-name f i)) (.put slots (:id i) (dec (swap! n inc))))))
+                                [(:name f) slots])))]
+      (doseq [[[fname tag] bid] (:block-tags m)]
+        (.put ^java.util.HashMap ir/*block-labels* [fname tag] (symbol (str "%" (.get ^java.util.IdentityHashMap (get fn-slots fname) bid)))))
+      ;; processModule: the global variables' attachments, the named metadata's nodes, the functions' attribute sets
+      (doseq [g (:globals m), [_ node] (sorted-attachments (:md g))] (create-md-slot! mdslots node))
+      (doseq [[_ nodes] named n nodes] (create-md-slot! mdslots n))
+      (doseq [g (:globals m)] (when (seq (:attrs g)) (group-of (:attrs g))))
+      (doseq [f fns] (when (seq (:fn-attrs f)) (group-of (:fn-attrs f))))
+      (text! s "; ModuleID = 'LLVMDialectModule'\n")
+      (simple-form! s (list 'llvm/source-filename "LLVMDialectModule") "\n")
+      (when-let [d (:datalayout m)] (simple-form! s (list 'llvm/datalayout d) "\n"))
+      (when-let [t (:triple m)] (simple-form! s (list 'llvm/triple t) "\n"))
+      (when (seq (:asm m))
+        (text! s "\n")
+        (simple-form! s (list 'llvm/module-asm (str/join "\n" (:asm m))) "\n"
+                      (str "module asm\n" (str/join "\n" (map #(str "    \"" (esc %) "\"") (:asm m))))))
+      (when (seq (:order (:named-types m)))
+        (text! s "\n")
+        ;; printTypeIdentities: the numbered (unnamed identified) types, then the named ones
+        (doseq [nm (sort-by #(if (:anon (get (:named-types m) %)) 0 1) (:order (:named-types m))) :let [d (get (:named-types m) nm)]]
+          (simple-form! s (list 'llvm/type nm (if (:opaque d) 'opaque (apply list (if (:packed d) 'packed 'struct) (:body d)))) "\n")))
+      ;; AssemblyWriter's Comdats: a SetVector of the comdats the global objects use (the functions, then the global
+      ;; variables), in their first use's order; a comdat no global object uses is not printed
+      (let [kinds (into {} (:comdats m))
+            order (vec (distinct (filter kinds (concat (keep :comdat fns) (keep :comdat (:globals m))))))]
+        (when (seq order)
+          (text! s "\n")
+          (doseq [[i nm] (map-indexed vector order)]
+            (simple-form! s (list 'llvm/comdat nm (keyword (kinds nm))) (if (= i (dec (count order))) "\n" "\n\n")))))
+      (when (seq (:globals m))
+        (text! s "\n")
+        (doseq [g (:globals m)] (simple-form! s (global-form g gvf group-of #(md-ref mdslots %)) "\n")))
+      (when (seq (:aliases m))
+        (text! s "\n")
+        (doseq [a (:aliases m)]
+          (let [ae (:aliasee a)]
+            (simple-form! s (apply list 'llvm/alias (ir/global-name-form (:name a)) (:t a)
+                                   (if (= :expr (:k ae)) (gvf ae) [(:t ae) (gvf ae)])
+                                   (concat (when-not (= :external (:linkage a)) [:linkage (:linkage a)])
+                                           (when (dso-local-printed? a) [:preemption :dso_local])
+                                           (when (:visibility a) [:visibility (:visibility a)])
+                                           (when (:thread-local a) [:thread-local true])
+                                           (when (:unnamed-addr a) [:unnamed-addr (:unnamed-addr a)])))
+                          "\n"))))
+      (when (seq (:ifuncs m))
+        (text! s "\n")
+        (doseq [i (:ifuncs m)]
+          (simple-form! s (apply list 'llvm/ifunc (ir/global-name-form (:name i)) (:t i)
+                                 ['ptr (ir/global-name-form (:resolver i))]
+                                 (concat (when-not (= :external (:linkage i)) [:linkage (:linkage i)])
+                                         (when (dso-local-printed? i) [:preemption :dso_local])
+                                         (when (:visibility i) [:visibility (:visibility i)])))
+                        "\n")))
+      ;; the functions
+      (doseq [f fns]
+        (let [^java.util.IdentityHashMap slots (get fn-slots (:name f))
+              vf (fn [v] (value-form slots f v))
+              blocks (:blocks f)
+              define? (seq blocks)]
+          ;; processFunction: the slots (numbered beforehand), the calls' attribute sets
+          (doseq [b blocks, i (:insts b)]
+            (when (and (:call i) (seq (:fn-attrs i))) (group-of (:fn-attrs i))))
+          (doseq [[_ node] (sorted-attachments (:md f))] (create-md-slot! mdslots node))
+          ;; processFunctionMetadata: each instruction's debug records (the variable or label, the location), then its attachments
+          (doseq [b blocks, i (:insts b)]
+            (if (:record i)
+              (doseq [node (:md-slots i)] (create-md-slot! mdslots node))
+              ;; processInstructionMetadata: an intrinsic call's metadata operands, then the attachments
+              (do (doseq [node (:md-operands i)] (when (md-node? node) (create-md-slot! mdslots node)))
+                  (doseq [[_ node] (sorted-attachments (:md i))] (create-md-slot! mdslots node)))))
+          (text! s "\n")
+          (let [cmt (remove vector? (:fn-attrs f))]
+            (when (seq cmt) (text! s (str "; Function Attrs: " (str/join " " (map attr-comment-text cmt)) "\n"))))
+          (let [w {:v vf :group group-of :md (fn [node] (md-ref mdslots node)) :mdop (fn [o] (md-operand-form mdslots vf o))}
+                head (fn-head-opts f group-of vf)
+                params (param-list f define? slots)
+                body (when define?
+                       (vec (for [[bi b] (map-indexed vector blocks)]
+                              (apply list 'block (cond (local-name f b) (list '% (local-name f b))
+                                                       (pos? bi) (symbol (str "%" (.get slots (:id b)))))
+                                     (for [i (:insts b)]
+                                       (let [w (if-let [r (:repl i)] (assoc w :v (fn [v] (vf (replaced r v)))) w)
+                                             core ((:form i) w)
+                                             core (if (and (seq (:md i)) (not (:record i)))
+                                                    (concat core [:md (vec (mapcat (fn [[k node]] [(symbol k) (md-ref mdslots node)]) (sorted-attachments (:md i))))])
+                                                    core)
+                                             core (apply list core)]
+                                         (cond (:void? i) core
+                                               (local-name f i) (list '= (list '% (local-name f i)) core)
+                                               :else (list '= (symbol (str "%" (.get slots (:id i)))) core))))))))
+                form (apply list (if define? 'llvm/define 'llvm/declare) (ir/global-name-form (:name f)) (:ret f) params
+                            (concat head
+                                    (when (seq (:md f)) [:md (vec (mapcat (fn [[k node]] [(symbol k) (md-ref mdslots node)]) (sorted-attachments (:md f))))])
+                                    (when define? [:body body])))]
+            (form! s form
+                   (fn [s]
+                     (item! s)
+                     (if-not define?
+                       nil
+                       (do
+                         (doseq [[bi b] (map-indexed vector blocks)]
+                           (cond
+                             ;; printBasicBlock: a named entry block's label, without the predecessors' comment
+                             (and (zero? bi) (local-name f b)) (do (text! s "\n") (item! s) (text! s "\n"))
+                             (zero? bi) (text! s "\n")
+                             :else
+                             (let [label (str (or (local-name f b) (.get slots (:id b))) ":")
+                                   preds (:preds b)]
+                               (text! s "\n")
+                               (item! s)
+                               (text! s (str (pad-to-50 label) ";"
+                                             (if (empty? preds) " No predecessors!"
+                                                 (str " preds = " (str/join ", " (map #(str "%" (or (local-name f %) (.get slots (:id %)))) preds))))
+                                             "\n"))))
+                           (doseq [i (:insts b)]
+                             ;; printDbgRecordLine's deeper indentation
+                             (text! s (if (:record i) "    " "  "))
+                             (item! s (when-let [c (:arg-comments i)] (fn [t] (with-arg-comments t c))))
+                             (text! s "\n")))
+                         (item! s)))))
+            (text! s (if define? "\n" "\n")))))
+      ;; the attribute groups
+      (when (pos? (.size groups))
+        (text! s "\n")
+        (doseq [[as n] groups]
+          (simple-form! s (list 'llvm/attributes n (mapv #(attr-form % true) as)) "\n")))
+      ;; the named metadata, the metadata nodes
+      (when (seq named)
+        (text! s "\n")
+        (doseq [[nm nodes] named]
+          (simple-form! s (list 'llvm/named-meta (symbol (str "!" nm)) (mapv #(md-ref mdslots %) nodes)) "\n")))
+      (when (pos? (.size mdslots))
+        (text! s "\n")
+        (doseq [[node n] mdslots]
+          (simple-form! s (apply list 'llvm/meta (symbol (str "!" n)) (md-node-form mdslots gvf node)
+                                 (when (md-distinct? node) [:distinct true]))
+                        "\n")))
+      (let [forms (vec (:forms s))
+            layer {:items (vec (map (fn [form gaps]
+                                      (let [items (pr/form-items form)]
+                                        (when (not= (count items) (count gaps))
+                                          (throw (ex-info "the writer's items" {:form form :items (count items) :gaps (count gaps)})))
+                                        (mapv (fn [[_ t] g] (if (vector? g)
+                                                                (let [o (second g)] [(first g) (if (fn? o) (o t) o) (.hashCode ^String t)])
+                                                                g))
+                                              items gaps)))
+                                    forms (:gaps s)))
+                   :end (str (:pending s))}]
+        (full/print-full forms layer)))))

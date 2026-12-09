@@ -1,0 +1,1065 @@
+(ns arbace.repr.mlir.ops.verify-aac
+  "affine's, arith's and complex's verifiers (doc/mlir/OPS-E1.md, E1e, queue 633): hand ports at llvmorg-23.1.5 of
+  mlir/lib/Dialect/Affine/IR/AffineOps.cpp (the ops' verify() and AffineForOp::verifyRegions, with isValidDim,
+  isValidSymbol, isTopLevelValue, getAffineScope, isDimOpValidSymbol, isMemRefSizeValidSymbol,
+  verifyDimAndSymbolIdentifiers, verifyMemoryOpIndexing, verifyVectorMemoryOp, verifyAffineMinMaxOp,
+  isResultTypeMatchAtomicRMWKind), of mlir/lib/Dialect/Arith/IR/ArithOps.cpp (ConstantOp, SelectOp, the casts'
+  areCastCompatible with checkWidthChangeCast, checkIntFloatCast, areIndexCastCompatible, areValidCastInputsAndOutputs,
+  getUnderlyingType, and verifyExtOp, verifyTruncateOp, ConvertFOp::verify), of mlir/lib/Dialect/Complex/IR/ComplexOps.cpp
+  (ConstantOp, BitcastOp), and of the trait and interface verifiers the pinned tests expect of these ops:
+  CastOpInterface's impl::verifyCastInterfaceOp (mlir/lib/Interfaces/CastInterfaces.cpp), and of mlir/lib/IR/Operation.cpp
+  verifySameOperandsAndResultShape, verifySameOperandsAndResultType, verifySameTypeOperands, verifyElementwise and
+  verifyNoRegionArguments, with mlir/lib/Interfaces/SideEffectInterfaces.cpp's isPure, isSpeculatable and
+  isMemoryEffectFree (asked by isValidSymbol) read from the ops' ODS traits.
+
+  What the C++ asks of the IR around an op (the affine scope, a value's defining op, its parent region, a block argument's
+  owner) is asked of the section's forms (verify-util); an answer the forms cannot give (an op of no ODS record in a
+  registered dialect, a custom getSpeculatability or getEffects, a view's or subview's dynamic sizes) is unknown, and a check
+  whose answer is unknown passes: the dimension and symbol checks are three-valued (true, false, nil). The trait and
+  interface checks and an op's verify() run after ODS's own invariants (OpInvariants: the operand and result type
+  constraints and the predicate traits), which are not ported here: where those constraints can be evaluated for the op
+  (ods-invariants) and fail, the op's port stays silent, MLIR's ODS error coming first. Loading it registers them."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu])
+  (:import [java.util HashMap IdentityHashMap]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; three-valued logic: true, false, nil (unknown)
+
+(defmacro ^:private t-or
+  "true when one is true, false when all are false, else nil (left to right, stopping at the first true)."
+  [& xs]
+  (if (empty? xs)
+    false
+    `(let [x# ~(first xs)]
+       (if (true? x#) true (let [y# (t-or ~@(rest xs))] (cond (true? y#) true (and (false? x#) (false? y#)) false :else nil))))))
+
+(defmacro ^:private t-and
+  "false when one is false, true when all are true, else nil (left to right, stopping at the first false)."
+  [& xs]
+  (if (empty? xs)
+    true
+    `(let [x# ~(first xs)]
+       (if (false? x#) false (let [y# (t-and ~@(rest xs))] (cond (false? y#) false (and (true? x#) (true? y#)) true :else nil))))))
+
+(defn- t-every [f coll]
+  (loop [xs (seq coll) unknown false]
+    (if xs
+      (let [r (f (first xs))] (if (false? r) false (recur (next xs) (or unknown (not (true? r))))))
+      (if unknown nil true))))
+
+(defn- t-not [x] (cond (true? x) false (false? x) true :else nil))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; types
+
+(def ^:private float-names
+  #{"bf16" "f16" "tf32" "f32" "f64" "f80" "f128" "f8E5M2" "f8E4M3" "f8E4M3FN" "f8E5M2FNUZ" "f8E4M3FNUZ" "f8E4M3B11FNUZ"
+    "f8E3M4" "f4E2M1FN" "f6E2M3FN" "f6E3M2FN" "f8E8M0FNU"})
+
+(defn- float-type? "isa<FloatType>." [t] (and (symbol? t) (contains? float-names (name t))))
+(defn- integer-type? "isa<IntegerType> (signless, signed or unsigned)." [t] (some? (c/int-type-width t)))
+(defn- signless-int? "Type::isSignlessInteger." [t] (and (symbol? t) (boolean (re-matches #"i[0-9]+" (name t)))))
+(defn- signed-int? "IntegerType::isSigned." [t] (and (symbol? t) (boolean (re-matches #"si[0-9]+" (name t)))))
+(defn- unsigned-int? "IntegerType::isUnsigned." [t] (and (symbol? t) (boolean (re-matches #"ui[0-9]+" (name t)))))
+(defn- nz-signless-int? "AnyNonZeroBitwidthSignlessInteger." [t] (and (signless-int? t) (pos? (long (c/int-type-width t)))))
+(defn- complex-type? [t] (= 'complex (c/type-head t)))
+(defn- int-or-float? "Type::isIntOrFloat." [t] (or (integer-type? t) (float-type? t)))
+
+(defn- ranked? [t] (and (c/shaped-type? t) (vector? (second t))))
+(defn- shape-of "The shape of a shaped type, nil when unranked or not shaped." [t] (when (c/shaped-type? t) (c/shape t)))
+(defn- scalable-vector? "isa<ScalableVectorType>: a vector with a scalable dimension." [t]
+  (and (c/vector-type? t) (vector? (second t)) (boolean (some vector? (second t)))))
+(defn- elt-or-self "getElementTypeOrSelf." [t] (if (c/shaped-type? t) (c/element-type t) t))
+(defn- tensor-encoding "RankedTensorType::getEncoding (nil when none)." [t] (when (and (c/tensor-type? t) (vector? (second t))) (nth t 3 nil)))
+(defn- type-kind "The type's TypeID as far as Elementwise compares them." [t]
+  (cond (c/vector-type? t) :vector (c/tensor-type? t) (if (vector? (second t)) :ranked-tensor :unranked-tensor)
+        (c/memref-type? t) (if (vector? (second t)) :memref :unranked-memref) :else t))
+
+(defn- like?
+  "TypeOrValueSemanticsContainer<T>: a T, or a vector or tensor of T."
+  [pred t]
+  (boolean (or (pred t) (and (or (c/vector-type? t) (c/tensor-type? t)) (pred (c/element-type t))))))
+
+(defn- memref-of? [pred t] (boolean (and (c/memref-type? t) (pred (c/element-type t)))))
+
+(defn- compatible-dims? "verifyCompatibleDims: the static ones equal." [ds]
+  (let [s (remove vu/dynamic? ds)] (or (empty? s) (apply = s))))
+
+(defn- compatible-shape2?
+  ;; mlir/lib/IR/TypeUtilities.cpp: verifyCompatibleShape(Type, Type)
+  [a b]
+  (let [sa (c/shaped-type? a) sb (c/shaped-type? b)]
+    (cond (not sa) (not sb)
+          (not sb) false
+          :else (let [x (c/shape a) y (c/shape b)]
+                  (boolean (or (nil? x) (nil? y)
+                               (and (= (count x) (count y))
+                                    (every? true? (map (fn [p q] (or (vu/dynamic? p) (vu/dynamic? q) (= p q))) x y)))))))))
+
+(defn- compatible-shapes?
+  ;; mlir/lib/IR/TypeUtilities.cpp: verifyCompatibleShapes(TypeRange)
+  [types]
+  (let [sh (map c/shaped-type? types)]
+    (cond (not-any? identity sh) true
+          (not-every? identity sh) false
+          (let [sc (map scalable-vector? types)] (and (some identity sc) (some not sc))) false
+          :else (let [shapes (keep c/shape types)]
+                  (cond (empty? shapes) true
+                        (not (apply = (map count shapes))) false
+                        :else (every? (fn [i] (compatible-dims? (map #(nth % i) shapes))) (range (count (first shapes)))))))))
+
+(defn- attr-type
+  "TypedAttr::getType of an attribute form, nil when it has none (or is not known as typed); a StringAttr's is NoneType."
+  [a]
+  (cond (true? a) 'i1 (false? a) 'i1 (string? a) 'none
+        (seq? a) (case (first a)
+                   int (nth a 2 'i64)
+                   float (nth a 2 'f64)
+                   (dense sparse dense-resource dense_resource) (last a)
+                   str (nth a 2 nil)
+                   nil)
+        :else nil))
+
+(defn- elements-attr? "isa<ElementsAttr> (nil when the form is not known)." [a]
+  (cond (or (string? a) (boolean? a) (number? a) (vector? a) (map? a) (symbol? a)) false
+        (seq? a) (case (first a)
+                   (dense sparse dense-resource dense_resource) true
+                   (int float str unit array affine-map affine-set sym type) false
+                   nil)
+        :else nil))
+
+(defn- element-value "A dense literal's element as a number (nil when not read here)." [x]
+  (cond (number? x) x (true? x) 1 (false? x) 0
+        (and (seq? x) (= 'int (first x))) (c/int-value x)
+        (and (seq? x) (= 'float (first x)) (string? (second x)))
+        (try (Double/parseDouble ^String (second x)) (catch Exception _ nil))
+        :else nil))
+
+(defn- splat-elements?
+  "isa<SplatElementsAttr>: a dense splat, or a dense literal of equal elements (the storage's key); nil when its elements are
+  not read here."
+  [a]
+  (when (and (seq? a) (= 'dense (first a)))
+    (let [lit (second a)]
+      (if-not (vector? lit)
+        true
+        (let [xs (map element-value (remove vector? (tree-seq vector? seq lit)))]
+          (cond (some nil? xs) nil (empty? xs) true :else (apply == xs)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the section's IR: an op's parent region, a block argument's owner (asm/*verify-forms*, through verify-util)
+
+(def ^:private ^ThreadLocal index-cache (ThreadLocal.))
+
+(defn- build-index [forms]
+  (let [op-region (IdentityHashMap.) args (HashMap.)]
+    ((fn walk [ops]
+       (doseq [op ops]
+         (doseq [[ri r] (map-indexed vector (asm/op-regions op))]
+           (doseq [[bi blk] (map-indexed vector (rest r))]
+             (doseq [[ai v a] (map vector (range) (vu/block-args blk) (nth blk 2))]
+               (when v (.put args (first v) {:owner op :ri ri :bi bi :ai ai :type (second a)})))
+             (doseq [o (drop 3 blk)] (.put op-region o [op ri])))
+           (walk (for [blk (rest r) o (drop 3 blk)] o)))))
+     (filter vu/op-form? forms))
+    {:op-region op-region :args args}))
+
+(defn- index []
+  (when-let [forms asm/*verify-forms*]
+    (when (vu/known?)
+      (let [^objects e (.get index-cache)]
+        (if (and e (identical? forms (aget e 0)))
+          (aget e 1)
+          (let [ix (build-index forms)] (.set index-cache (object-array [forms ix])) ix))))))
+
+(def ^:private top-region "The implicit (or written) top-level builtin.module's body." [:top 0])
+
+(defn- op-parent-region "Operation::getParentRegion as [op region-index] ([:top 0] at the top)." [o]
+  ;; keyed by the section's forms, answered with what a port on an alias-resolved copy sees (vu/form-of, vu/copy-of)
+  (when-let [ix (index)]
+    (if-let [[p ri] (.get ^IdentityHashMap (:op-region ix) (vu/form-of o))] [(vu/copy-of p) ri] top-region)))
+
+(defn- arg-info [v]
+  (when-let [ix (index)] (when v (some-> (.get ^HashMap (:args ix) (first v)) (update :owner vu/copy-of)))))
+
+(defn- same-region? [a b] (and a b (identical? (first a) (first b)) (= (second a) (second b))))
+
+(defn- region-parent-region "Region::getParentRegion (nil above the top)." [r]
+  (when-not (= :top (first r)) (op-parent-region (first r))))
+
+(defn- value-parent-region "Value::getParentRegion." [v]
+  (if-let [d (vu/defining-op v)] (op-parent-region d) (when-let [i (arg-info v)] [(:owner i) (:ri i)])))
+
+(defn- alias-type? "A type written through a `!name` alias (the forms do not see through it)." [t]
+  (and (seq? t) (= 'type-alias (first t))))
+
+(def ^:private ods-dialects (delay (set (keep :dialect (vals (:op-index (asm/ods)))))))
+
+(defn- trait?
+  "Operation::hasTrait (or an interface): true, false, or nil for an op of a registered dialect without an ODS record. The
+  top-level module is AffineScope and IsolatedFromAbove; an unregistered op has no trait."
+  [o ^String t]
+  (if (= :top o)
+    (contains? #{"::mlir::OpTrait::AffineScope" "::mlir::OpTrait::IsIsolatedFromAbove"} t)
+    (let [nm (asm/op-name o)]
+      (cond (asm/op-def nm) (asm/op-has-trait? nm t)
+            (.get ^java.util.Map asm/op-registry nm) nil
+            :else (let [i (.indexOf nm ".")]
+                    (if (and (pos? i) (contains? @ods-dialects (subs nm 0 i))) nil false))))))
+
+(def ^:private affine-scope-trait "::mlir::OpTrait::AffineScope")
+(def ^:private isolated-trait "::mlir::OpTrait::IsIsolatedFromAbove")
+
+(defn- operand-pairs "The op's operands as [value type] (value nil when unresolved)." [o]
+  (let [vs (vec (or (vu/operand-values o) [])) ts (vec (asm/op-operand-types o))]
+    (mapv (fn [i] [(nth vs i nil) (nth ts i nil)]) (range (count (asm/op-operands o))))))
+
+(defn- nested-ops [o] (for [r (asm/op-regions o) blk (rest r) x (drop 3 blk)] x))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; mlir/lib/Interfaces/SideEffectInterfaces.cpp: isPure, isSpeculatable, isMemoryEffectFree (from the ODS traits)
+
+(defn- ods-trait [o ^String nm] (first (filter #(= nm (:name %)) (:traits (asm/op-def (asm/op-name o))))))
+
+(defn- speculatable?
+  ;; mlir/lib/Interfaces/SideEffectInterfaces.cpp: isSpeculatable
+  [o d]
+  (cond (> (long d) 16) nil
+        (nil? (asm/op-def (asm/op-name o))) (if (nil? (trait? o "::mlir::ConditionallySpeculatable::Trait")) nil false)
+        (not (trait? o "::mlir::ConditionallySpeculatable::Trait")) false
+        (trait? o "::mlir::OpTrait::AlwaysSpeculatableImplTrait") true
+        (trait? o "::mlir::OpTrait::RecursivelySpeculatableImplTrait") (t-every #(speculatable? % (inc (long d))) (nested-ops o))
+        :else nil))
+
+(defn- memory-effect-free?
+  ;; mlir/lib/Interfaces/SideEffectInterfaces.cpp: isMemoryEffectFree
+  [o d]
+  (let [def (asm/op-def (asm/op-name o))]
+    (cond (> (long d) 16) nil
+          (nil? def) (if (nil? (trait? o "::mlir::MemoryEffectOpInterface::Trait")) nil false)
+          (some :decorators (concat (:operands def) (:results def))) false
+          :else
+          (let [iface (ods-trait o "::mlir::MemoryEffectOpInterface::Trait")
+                rec (trait? o "::mlir::OpTrait::HasRecursiveMemoryEffects")
+                nested #(t-every (fn [x] (memory-effect-free? x (inc (long d)))) (nested-ops o))]
+            (if iface
+              (let [^String dn (:def iface)
+                    none (cond (contains? #{"NoMemoryEffect" "MemoryEffects<[]>"} dn) true
+                               (.startsWith dn "MemoryEffects<[Mem") false
+                               :else nil)]
+                (cond (false? none) false
+                      (not rec) none
+                      :else (t-and none (nested))))
+              (if rec (nested) false))))))
+
+(defn- pure? "isPure: isSpeculatable && isMemoryEffectFree." [o]
+  (t-and (speculatable? o 0) (memory-effect-free? o 0)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: the dimension and symbol rules
+
+(defn- top-level-value?
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: isTopLevelValue
+  [v]
+  (if-let [d (vu/defining-op v)]
+    (when-let [[p] (op-parent-region d)] (trait? p affine-scope-trait))
+    (when-let [i (arg-info v)] (trait? (:owner i) affine-scope-trait))))
+
+(defn- affine-scope
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: getAffineScope (nil when an ancestor's AffineScope is unknown)
+  [op]
+  (loop [cur op n 0]
+    (when-let [[p :as r] (op-parent-region cur)]
+      (let [s (trait? p affine-scope-trait)]
+        (cond (true? s) r
+              (or (nil? s) (= :top p) (> n 256)) nil
+              :else (recur p (inc n)))))))
+
+(defn- top-level-or-above?
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: isTopLevelValueOrAbove
+  [v region]
+  (let [pr (value-parent-region v)]
+    (when pr
+      (loop [r region unsure false n 0]
+        (cond (nil? r) false
+              (> n 256) nil
+              (same-region? pr r) (if unsure nil true)
+              :else (let [iso (trait? (first r) isolated-trait)]
+                      (if (true? iso)
+                        false
+                        (recur (region-parent-region r) (or unsure (nil? iso)) (inc n)))))))))
+
+(defn- induction-var?
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: isAffineInductionVar (getForInductionVarOwner,
+  ;; getAffineParallelInductionVarOwner)
+  [v]
+  (when-let [i (arg-info v)]
+    (case (asm/op-name (:owner i))
+      "affine.for" (and (zero? (long (:ri i))) (zero? (long (:bi i))) (zero? (long (:ai i))))
+      "affine.parallel" (and (zero? (long (:ri i))) (zero? (long (:bi i))))
+      false)))
+
+(defn- constant-int
+  "getConstantIntValue of a value: its integer, :none when it has none (not a constant), nil when unknown."
+  [v]
+  (if-let [d (vu/defining-op v)]
+    (if (= "arith.constant" (asm/op-name d))
+      (or (c/int-value (c/get-attr d "value")) :none)
+      (let [cl (trait? d "::mlir::OpTrait::ConstantLike")] (if (false? cl) :none nil)))
+    (if v :none nil)))
+
+(declare valid-symbol)
+
+(defn- memref-size-valid-symbol?
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: isMemRefSizeValidSymbol (memref.alloc; view and subview not ported)
+  [o i region d]
+  (if (not= "memref.alloc" (asm/op-name o))
+    nil
+    (let [t (first (asm/op-result-types o)) s (shape-of t)]
+      (cond (nil? s) nil
+            (>= (long i) (count s)) false
+            (not (vu/dynamic? (nth s i))) true
+            :else (let [pos (count (filter vu/dynamic? (take i s)))
+                        sizes (get (vu/operand-groups o) "dynamicSizes")
+                        [_ ty v] (nth sizes pos nil)]
+                    (if v (valid-symbol v ty region (inc (long d))) nil))))))
+
+(defn- dim-op-valid-symbol?
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: isDimOpValidSymbol (memref.dim and tensor.dim: source, index)
+  [dim-op region d]
+  (if-not (contains? #{"memref.dim" "tensor.dim"} (asm/op-name dim-op))
+    nil
+    (let [[[sv _] [iv _]] (operand-pairs dim-op)]
+      (if (nil? sv)
+        nil
+        (t-or (top-level-value? sv)
+              (if-not (vu/defining-op sv)
+                false
+                (let [k (constant-int iv)]
+                  (cond (nil? k) nil
+                        (= :none k) false
+                        :else
+                        (loop [o (vu/defining-op sv) n 0]
+                          (cond (nil? o) false
+                                (> n 64) nil
+                                (= "memref.cast" (asm/op-name o))
+                                (let [[[src st]] (operand-pairs o)]
+                                  (cond (and (c/memref-type? st) (not (vector? (second st)))) false
+                                        (nil? src) nil
+                                        :else (recur (vu/defining-op src) (inc n))))
+                                (= "memref.alloc" (asm/op-name o)) (memref-size-valid-symbol? o k region d)
+                                (contains? #{"memref.view" "memref.subview"} (asm/op-name o)) nil
+                                :else false))))))))))
+
+(defn- valid-symbol
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: isValidSymbol(Value, Region *)
+  [v t region d]
+  (cond (> (long d) 32) nil
+        (nil? v) nil
+        (or (nil? t) (alias-type? t)) nil
+        (not= 'index t) false
+        :else
+        (let [def (vu/defining-op v)]
+          (t-or (if region (top-level-or-above? v region) false)
+                (if-not def
+                  false
+                  (t-or (trait? def "::mlir::OpTrait::ConstantLike")
+                        (t-and (pure? def)
+                               (t-every (fn [[w u]] (valid-symbol w u region (inc (long d)))) (operand-pairs def)))
+                        (t-and (trait? def "::mlir::ShapedDimOpInterface::Trait") (dim-op-valid-symbol? def region d))))))))
+
+(defn- valid-dim
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: isValidDim(Value, Region *)
+  [v t region d]
+  (cond (> (long d) 32) nil
+        (nil? v) nil
+        (or (nil? t) (alias-type? t)) nil
+        (not= 'index t) false
+        :else
+        (let [def (vu/defining-op v)]
+          (t-or (valid-symbol v t region d)
+                (if-not def
+                  (induction-var? v)
+                  (case (asm/op-name def)
+                    ("affine.apply" "affine.delinearize_index" "affine.linearize_index")
+                    (t-every (fn [[w u]] (valid-dim w u region (inc (long d)))) (operand-pairs def))
+                    (t-and (trait? def "::mlir::ShapedDimOpInterface::Trait")
+                           (let [[[sv _]] (operand-pairs def)] (if sv (top-level-value? sv) nil)))))))))
+
+(defn- valid-affine-index-operand?
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: isValidAffineIndexOperand
+  [v t region]
+  (t-or (valid-dim v t region 0) (valid-symbol v t region 0)))
+
+(defn- verify-dim-and-symbol-identifiers
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: verifyDimAndSymbolIdentifiers (an unknown answer ends the check: passes)
+  [op pairs num-dims]
+  (when (vu/known?)
+    (when-let [region (affine-scope op)]
+      (loop [i 0 ps (seq pairs)]
+        (when ps
+          (let [[v t] (first ps)
+                dim? (< i (long num-dims))
+                ok (if dim? (valid-dim v t region 0) (valid-symbol v t region 0))]
+            (cond (true? ok) (recur (inc i) (next ps))
+                  (false? ok) (c/op-error op (if dim? "operand cannot be used as a dimension id" "operand cannot be used as a symbol"))
+                  :else nil)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the affine ops
+
+(defn- map-inputs ^long [m] (+ (c/map-num-dims m) (c/map-num-symbols m)))
+(defn- map-results-count ^long [m] (count (c/map-results m)))
+
+(defn- verify-apply
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineApplyOp::verify
+  [op]
+  (let [m (c/get-attr op "map") pairs (operand-pairs op)]
+    (when (c/affine-map? m)
+      (cond (not= (count pairs) (map-inputs m))
+            (c/op-error op "operand count and affine map dimension and symbol count must match")
+            (not= 1 (map-results-count m))
+            (c/op-error op "mapping must produce one value")
+            (vu/known?)
+            (when-let [region (affine-scope op)]
+              (loop [ps (seq (drop (c/map-num-dims m) pairs))]
+                (when ps
+                  (let [[v t] (first ps) dim (valid-dim v t region 0) sym (valid-symbol v t region 0)]
+                    (cond (and (true? dim) (false? sym)) "dimensional operand cannot be used as a symbol"
+                          (or (false? dim) (true? sym)) (recur (next ps))
+                          :else nil)))))))))
+
+(defn- verify-min-max
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: verifyAffineMinMaxOp (AffineMinOp::verify, AffineMaxOp::verify)
+  [op]
+  (let [m (c/get-attr op "map")]
+    (when (c/affine-map? m)
+      (cond (not= (count (asm/op-operands op)) (map-inputs m))
+            (c/op-error op "operand count and affine map dimension and symbol count must match")
+            (zero? (map-results-count m))
+            (c/op-error op "affine map expect at least one result")))))
+
+(defn- verify-memory-op-indexing
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: verifyMemoryOpIndexing
+  [op m map-pairs memref-type num-index-operands]
+  (when (and (c/affine-map? m) (ranked? memref-type))
+    (cond (not= (map-results-count m) (c/rank memref-type))
+          (c/op-error op "affine map num results must equal memref rank")
+          (not= (map-inputs m) (long num-index-operands))
+          (c/op-error op "expects as many subscripts as affine map inputs")
+          (some (fn [[_ t]] (and t (not= 'index t))) map-pairs)
+          (c/op-error op "index to load must have 'index' type")
+          :else (verify-dim-and-symbol-identifiers op map-pairs (c/map-num-dims m)))))
+
+(defn- verify-load
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineLoadOp::verify
+  [op]
+  (let [pairs (operand-pairs op) mt (second (first pairs))]
+    (when (c/memref-type? mt)
+      (if (not= (first (asm/op-result-types op)) (c/element-type mt))
+        (c/op-error op "result type must match element type of memref")
+        (verify-memory-op-indexing op (c/get-attr op "map") (rest pairs) mt (dec (count pairs)))))))
+
+(defn- verify-store
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineStoreOp::verify
+  [op]
+  (let [pairs (operand-pairs op) vt (second (first pairs)) mt (second (second pairs))]
+    (when (c/memref-type? mt)
+      (if (not= vt (c/element-type mt))
+        (c/op-error op "value to store must have the same type as memref element type")
+        (verify-memory-op-indexing op (c/get-attr op "map") (drop 2 pairs) mt (- (count pairs) 2))))))
+
+(defn- verify-vector-memory-op
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: verifyVectorMemoryOp
+  [op memref-type vector-type]
+  (when (and (c/vector-type? vector-type) (not= (c/element-type memref-type) (c/element-type vector-type)))
+    (c/op-error op "requires memref and vector types of the same elemental type")))
+
+(defn- verify-vector-load
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineVectorLoadOp::verify
+  [op]
+  (let [pairs (operand-pairs op) mt (second (first pairs))]
+    (when (c/memref-type? mt)
+      (or (verify-memory-op-indexing op (c/get-attr op "map") (rest pairs) mt (dec (count pairs)))
+          (verify-vector-memory-op op mt (first (asm/op-result-types op)))))))
+
+(defn- verify-vector-store
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineVectorStoreOp::verify
+  [op]
+  (let [pairs (operand-pairs op) vt (second (first pairs)) mt (second (second pairs))]
+    (when (c/memref-type? mt)
+      (or (verify-memory-op-indexing op (c/get-attr op "map") (drop 2 pairs) mt (- (count pairs) 2))
+          (verify-vector-memory-op op mt vt)))))
+
+(defn- check-indices
+  "The index loop of AffineDmaStartOp::verify and AffineDmaWaitOp::verify: each index of `pairs` of index type and a
+  valid dimension or symbol identifier."
+  [op pairs region type-msg valid-msg]
+  (loop [ps (seq pairs)]
+    (when ps
+      (let [[v t] (first ps)]
+        (cond (and t (not= 'index t)) (c/op-error op type-msg)
+              (nil? region) (recur (next ps))
+              :else (let [ok (valid-affine-index-operand? v t region)]
+                      (cond (true? ok) (recur (next ps))
+                            (false? ok) (c/op-error op valid-msg)
+                            :else nil)))))))
+
+(defn- verify-dma-start
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineDmaStartOp::verify
+  [op]
+  (let [pairs (vec (operand-pairs op))
+        sm (c/get-attr op "src_map") dm (c/get-attr op "dst_map") tm (c/get-attr op "tag_map")
+        n (count pairs)]
+    (when (and (c/affine-map? sm) (c/affine-map? dm) (c/affine-map? tm))
+      (let [src 0 dst (+ 1 (map-inputs sm)) tag (+ dst 1 (map-inputs dm))
+            ty (fn [i] (second (nth pairs i nil)))
+            region (when (vu/known?) (affine-scope op))
+            idx (fn [i m] (subvec pairs (min n (inc i)) (min n (+ i 1 (map-inputs m)))))]
+        (cond (not (c/memref-type? (ty src))) (c/op-error op "expected DMA source to be of memref type")
+              (not (c/memref-type? (ty dst))) (c/op-error op "expected DMA destination to be of memref type")
+              (not (c/memref-type? (ty tag))) (c/op-error op "expected DMA tag to be of memref type")
+              (let [all (+ (map-inputs sm) (map-inputs dm) (map-inputs tm))]
+                (and (not= n (+ all 3 1)) (not= n (+ all 3 1 2))))
+              (c/op-error op "incorrect number of operands")
+              :else
+              (or (check-indices op (idx src sm) region "src index to dma_start must have 'index' type"
+                                 "src index must be a valid dimension or symbol identifier")
+                  (check-indices op (idx dst dm) region "dst index to dma_start must have 'index' type"
+                                 "dst index must be a valid dimension or symbol identifier")
+                  (check-indices op (idx tag tm) region "tag index to dma_start must have 'index' type"
+                                 "tag index must be a valid dimension or symbol identifier")))))))
+
+(defn- verify-dma-wait
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineDmaWaitOp::verify
+  [op]
+  (let [pairs (vec (operand-pairs op)) tm (c/get-attr op "tag_map") n (count pairs)]
+    (when (and (pos? n) (c/affine-map? tm))
+      (if-not (c/memref-type? (second (first pairs)))
+        (c/op-error op "expected DMA tag to be of memref type")
+        (check-indices op (subvec pairs 1 (min n (+ 1 (map-inputs tm)))) (when (vu/known?) (affine-scope op))
+                       "index to dma_wait must have 'index' type" "index must be a valid dimension or symbol identifier")))))
+
+(defn- verify-prefetch
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffinePrefetchOp::verify
+  [op]
+  (let [pairs (operand-pairs op) m (c/get-attr op "map") mt (second (first pairs))]
+    (cond (and (c/affine-map? m) (ranked? mt) (not= (map-results-count m) (c/rank mt)))
+          (c/op-error op "affine.prefetch affine map num results must equal memref rank")
+          (and (c/affine-map? m) (not= (inc (map-inputs m)) (count pairs)))
+          (c/op-error op "too few operands")
+          (and (nil? m) (not= 1 (count pairs)))
+          (c/op-error op "too few operands")
+          (vu/known?)
+          (when-let [region (affine-scope op)]
+            (loop [ps (seq (rest pairs))]
+              (when ps
+                (let [[v t] (first ps) ok (valid-affine-index-operand? v t region)]
+                  (cond (true? ok) (recur (next ps))
+                        (false? ok) (c/op-error op "index must be a valid dimension or symbol identifier")
+                        :else nil))))))))
+
+(defn- verify-no-region-arguments
+  ;; mlir/lib/IR/Operation.cpp: OpTrait::impl::verifyNoRegionArguments
+  [op]
+  (let [rs (vec (asm/op-regions op))]
+    (some (fn [[i r]]
+            (when (and (not (c/region-empty? r)) (seq (c/entry-block-args r)))
+              (if (> (count rs) 1)
+                (c/op-error op (str "region #" i " should have no arguments"))
+                (c/op-error op "region should have no arguments"))))
+          (map-indexed vector rs))))
+
+(defn- verify-if
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineIfOp::verify (after the structural NoRegionArguments)
+  [op]
+  (or (verify-no-region-arguments op)
+      (let [s (c/get-attr op "condition")]
+        (if-not (and (seq? s) (= 'affine-set (first s)))
+          (c/op-error op "requires an integer set attribute named 'condition'")
+          (let [pairs (operand-pairs op)]
+            (if (not= (count pairs) (+ (long (nth s 1)) (long (nth s 2))))
+              (c/op-error op "operand count and condition integer set dimension and symbol count must match")
+              (verify-dim-and-symbol-identifiers op pairs (nth s 1))))))))
+
+(defn- segment-sizes [op] (mapv long (or (c/array-values (c/get-attr op "operandSegmentSizes")) [])))
+
+(defn- verify-for-regions
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineForOp::verifyRegions
+  [op]
+  (let [step (c/int-value (c/get-attr op "step"))
+        lb (c/get-attr op "lowerBoundMap") ub (c/get-attr op "upperBoundMap")
+        body (second (first (asm/op-regions op)))
+        args (when body (nth body 2))
+        [nlb nub nin] (segment-sizes op)
+        pairs (operand-pairs op)]
+    (cond (and (number? step) (<= (long step) 0))
+          (c/op-error op (str "expected step to be a positive integer, got " step))
+          (and body (or (empty? args) (not= 'index (second (first args)))))
+          (c/op-error op "expected body to have a single index argument for the induction variable")
+          (not (and (c/affine-map? lb) (c/affine-map? ub) nlb nub)) nil
+          :else
+          (or (when (pos? (map-inputs lb)) (verify-dim-and-symbol-identifiers op (take nlb pairs) (c/map-num-dims lb)))
+              (when (pos? (map-inputs ub)) (verify-dim-and-symbol-identifiers op (take nub (drop nlb pairs)) (c/map-num-dims ub)))
+              (when (< (map-results-count lb) 1) (c/op-error op "expected lower bound map to have at least one result"))
+              (when (< (map-results-count ub) 1) (c/op-error op "expected upper bound map to have at least one result"))
+              (let [nres (count (asm/op-result-types op))]
+                (cond (zero? nres) nil
+                      (and nin (not= (long nin) nres))
+                      (c/op-error op "mismatch between the number of loop-carried values and results")
+                      (and body (not= (dec (count args)) nres))
+                      (c/op-error op "mismatch between the number of basic block args and results")))))))
+
+(defn- dense-count "The number of elements of a `(dense LIT (tensor [n ...] T))` form's type." [a]
+  (let [t (last a) s (shape-of t)] (when (and s (not-any? vu/dynamic? s)) (reduce * 1 s))))
+
+(defn- result-type-match-atomic-rmw-kind?
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: isResultTypeMatchAtomicRMWKind
+  [t k]
+  (case (long k)
+    (0 4 5 8 9 12) (float-type? t)
+    (1 2 13 14 15) (integer-type? t)
+    3 true
+    (6 10) (signed-int? t)
+    (7 11) (unsigned-int? t)
+    nil))
+
+(defn- verify-parallel
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineParallelOp::verify
+  [op]
+  (let [steps (c/get-attr op "steps") lg (c/get-attr op "lowerBoundsGroups") ug (c/get-attr op "upperBoundsGroups")
+        lm (c/get-attr op "lowerBoundsMap") um (c/get-attr op "upperBoundsMap") reds (c/get-attr op "reductions")
+        body (second (first (asm/op-regions op)))
+        nl (when (and (seq? lg) (= 'dense (first lg))) (dense-count lg))
+        nu (when (and (seq? ug) (= 'dense (first ug))) (dense-count ug))]
+    (when (and (vector? steps) body nl nu (c/affine-map? lm) (c/affine-map? um) (vector? reds))
+      (let [nd (count steps) nargs (count (nth body 2))]
+        (if (or (not= nl nd) (not= nu nd) (not= nargs nd))
+          (c/op-error op (str "the number of region arguments (" nargs ") and the number of map groups for lower (" nl
+                              ") and upper bound (" nu "), and the number of steps (" nd ") must all match"))
+          (let [lvs (c/dense-elements-values lg nl) uvs (c/dense-elements-values ug nu)
+                rts (vec (asm/op-result-types op)) pairs (operand-pairs op) nlb (map-inputs lm)]
+            (when (and (every? number? lvs) (every? number? uvs))
+              (or (if (some #(zero? (long %)) lvs)
+                    (c/op-error op "expected lower bound map to have at least one result")
+                    (when (not= (reduce + 0 lvs) (map-results-count lm))
+                      (c/op-error op (str "expected lower bounds map to have " (reduce + 0 lvs) " results"))))
+                  (if (some #(zero? (long %)) uvs)
+                    (c/op-error op "expected upper bound map to have at least one result")
+                    (when (not= (reduce + 0 uvs) (map-results-count um))
+                      (c/op-error op (str "expected upper bounds map to have " (reduce + 0 uvs) " results"))))
+                  (when (not= (count reds) (count rts))
+                    (c/op-error op "a reduction must be specified for each output"))
+                  (some (fn [[i a]]
+                          (let [k (c/int-value a)]
+                            (if (or (not (number? k)) (< (long k) 0) (> (long k) 15))
+                              (c/op-error op "invalid reduction attribute")
+                              (when (false? (result-type-match-atomic-rmw-kind? (nth rts i) k))
+                                (c/op-error op "result type cannot match reduction attribute")))))
+                        (map-indexed vector reds))
+                  (verify-dim-and-symbol-identifiers op (take nlb pairs) (c/map-num-dims lm))
+                  (verify-dim-and-symbol-identifiers op (drop nlb pairs) (c/map-num-dims um))))))))))
+
+(defn- verify-yield
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineYieldOp::verify
+  [op]
+  (when-let [p (when-let [p (vu/parent-op op)] (when-not (c/written-through-alias? p) p))]
+    (let [rts (vec (asm/op-result-types p)) ots (vec (asm/op-operand-types op))]
+      (cond (not (contains? #{"affine.parallel" "affine.if" "affine.for"} (asm/op-name p)))
+            (c/op-error op "only terminates affine.if/for/parallel regions")
+            (not= (count rts) (count ots))
+            (c/op-error op "parent of yield must have same number of results as the yield operands")
+            (some false? (map = rts ots))
+            (c/op-error op "types mismatch between yield op and its parent")))))
+
+(defn- static-basis [op]
+  (mapv #(if (= '? %) Long/MIN_VALUE (long %)) (or (c/array-values (c/get-attr op "static_basis")) [])))
+
+(defn- verify-delinearize
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineDelinearizeIndexOp::verify
+  [op]
+  (let [b (static-basis op) nres (count (asm/op-result-types op)) dyn (dec (count (asm/op-operands op)))]
+    (cond (and (not= nres (count b)) (not= nres (inc (count b))))
+          (c/op-error op "should return an index for each basis element and up to one extra index")
+          (not= (count (filter #(= Long/MIN_VALUE %) b)) dyn)
+          (c/op-error op (str "mismatch between dynamic and static basis (kDynamic marker but no corresponding dynamic basis "
+                              "entry) -- this can only happen due to an incorrect fold/rewrite"))
+          (not-every? #(or (pos? (long %)) (= Long/MIN_VALUE %)) b)
+          (c/op-error op "no basis element may be statically non-positive"))))
+
+(defn- verify-linearize
+  ;; mlir/lib/Dialect/Affine/IR/AffineOps.cpp: AffineLinearizeIndexOp::verify
+  [op]
+  (let [b (static-basis op) g (vu/operand-groups op)
+        ni (count (get g "multi_index")) nd (count (get g "dynamic_basis"))]
+    (cond (and (not= ni (count b)) (not= ni (inc (count b))))
+          (c/op-error op "should be passed a basis element for each index except possibly the first")
+          (not= (count (filter #(= Long/MIN_VALUE %) b)) nd)
+          (c/op-error op (str "mismatch between dynamic and static basis (kDynamic marker but no corresponding dynamic basis "
+                              "entry) -- this can only happen due to an incorrect fold/rewrite")))))
+
+(def ^:private aff "mlir/lib/Dialect/Affine/IR/AffineOps.cpp: ")
+
+(vu/port! "affine.apply" {:verify verify-apply :cpp [(str aff "AffineApplyOp::verify")] :by "E1e"})
+(vu/port! "affine.min" {:verify verify-min-max :cpp [(str aff "AffineMinOp::verify")] :by "E1e"})
+(vu/port! "affine.max" {:verify verify-min-max :cpp [(str aff "AffineMaxOp::verify")] :by "E1e"})
+(vu/port! "affine.load" {:verify verify-load :cpp [(str aff "AffineLoadOp::verify")] :by "E1e"})
+(vu/port! "affine.store" {:verify verify-store :cpp [(str aff "AffineStoreOp::verify")] :by "E1e"})
+(vu/port! "affine.vector_load" {:verify verify-vector-load :cpp [(str aff "AffineVectorLoadOp::verify")] :by "E1e"})
+(vu/port! "affine.vector_store" {:verify verify-vector-store :cpp [(str aff "AffineVectorStoreOp::verify")] :by "E1e"})
+(vu/port! "affine.dma_start" {:verify verify-dma-start :cpp [(str aff "AffineDmaStartOp::verify")] :by "E1e"})
+(vu/port! "affine.dma_wait" {:verify verify-dma-wait :cpp [(str aff "AffineDmaWaitOp::verify")] :by "E1e"})
+(vu/port! "affine.prefetch" {:verify verify-prefetch :cpp [(str aff "AffinePrefetchOp::verify")] :by "E1e"})
+(vu/port! "affine.if" {:verify verify-if
+                       :cpp ["mlir/lib/IR/Operation.cpp: OpTrait::impl::verifyNoRegionArguments" (str aff "AffineIfOp::verify")]
+                       :by "E1e"})
+(vu/port! "affine.for" {:verify-regions verify-for-regions :cpp [(str aff "AffineForOp::verifyRegions")] :by "E1e"})
+(vu/port! "affine.parallel" {:verify verify-parallel :cpp [(str aff "AffineParallelOp::verify")] :by "E1e"})
+(vu/port! "affine.yield" {:verify verify-yield :cpp [(str aff "AffineYieldOp::verify")] :by "E1e"})
+(vu/port! "affine.delinearize_index" {:verify verify-delinearize :cpp [(str aff "AffineDelinearizeIndexOp::verify")] :by "E1e"})
+(vu/port! "affine.linearize_index" {:verify verify-linearize :cpp [(str aff "AffineLinearizeIndexOp::verify")] :by "E1e"})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; ODS's invariants of an op, as far as they can be evaluated here (the type constraints and predicate traits of the arith
+;; ops): true when they hold, false when one fails (then MLIR's ODS error comes first, and the ports below stay silent),
+;; nil when one cannot be evaluated. The messages are not given here: track K's and track M's.
+
+(defn- type-constraint
+  "An ODS type constraint by its def name, true/false of the type, nil when not known here."
+  [^String cstr t]
+  (case cstr
+    "AnyType" true
+    "Index" (= 'index t)
+    "I1" (= 'i1 t)
+    "FloatLike" (like? float-type? t)
+    "BoolLike" (like? #(= 'i1 %) t)
+    "SignlessFixedWidthIntegerLike" (like? nz-signless-int? t)
+    "Arith_SignlessIntegerOrIndexLike" (like? #(or (nz-signless-int? %) (= 'index %)) t)
+    "IndexCastTypeConstraint" (or (like? #(or (nz-signless-int? %) (= 'index %)) t)
+                                  (memref-of? #(or (nz-signless-int? %) (= 'index %)) t))
+    "BitcastTypeConstraint" (or (like? nz-signless-int? t) (like? float-type? t)
+                                (memref-of? #(or (nz-signless-int? %) (float-type? %)) t))
+    nil))
+
+(defn- named-types
+  "The op's ODS operands, results and attributes by name: {name type} (an attribute's TypedAttr type)."
+  [op def]
+  (merge (zipmap (keep :name (:operands def)) (asm/op-operand-types op))
+         (zipmap (keep :name (:results def)) (asm/op-result-types op))
+         (into {} (keep (fn [{:keys [name]}] (when-let [t (attr-type (c/get-attr op name))] [name t])) (:attributes def)))))
+
+(defn- i1-same-shape
+  ;; mlir/lib/Dialect/Arith/IR/ArithOps.cpp: getI1SameShape (ShapedType::cloneWith keeps a tensor's encoding)
+  [t]
+  (if (c/shaped-type? t) (apply list (first t) (second t) 'i1 (drop 3 t)) 'i1))
+
+(defn- tensor-shape-or-empty [t] (if (c/tensor-type? t) (c/shape t) []))
+
+(defn- pred-trait
+  "An ODS predicate trait of the op (by its def), true/false, nil when not known here."
+  [^String d types]
+  (let [names (mapv second (re-seq #"\"([A-Za-z_0-9]+)\"" d))
+        ty (fn [n] (get types n ::none))]
+    (cond (= "SameInputOutputTensorDims" d)
+          (let [a (ty "in") b (ty "out")]
+            (when (not-any? #{::none} [a b])
+              (let [x (tensor-shape-or-empty a) y (tensor-shape-or-empty b)] (when (and x y) (= x y)))))
+          (.startsWith d "AllTypesMatch<")
+          (let [ts (map ty names)] (when (not-any? #{::none} ts) (apply = ts)))
+          (.startsWith d "BooleanConditionOrMatchingShape<")
+          (let [[a b] (map ty names)]
+            (when (not-any? #{::none} [a b])
+              (or (= 'i1 a)
+                  (and (c/shaped-type? a) (c/shaped-type? b)
+                       (let [x (c/shape a) y (c/shape b)] (when (and x y) (= x y)))))))
+          (and (.startsWith d "TypesMatchWith<") (.contains d "getI1SameShape"))
+          (let [[from to] names a (ty from) b (ty to)]
+            (when (not-any? #{::none} [a b]) (= b (i1-same-shape a))))
+          :else nil)))
+
+(defn- ods-invariants
+  "OpInvariants' type constraints and predicate traits of the op: true, false or nil."
+  [op]
+  (let [def (asm/op-def (asm/op-name op))
+        decl-ops (:operands def) decl-res (:results def)
+        ots (vec (asm/op-operand-types op)) rts (vec (asm/op-result-types op))]
+    (if (or (nil? def) (some :kind (concat decl-ops decl-res))
+            (not= (count decl-ops) (count ots)) (not= (count decl-res) (count rts)))
+      nil
+      (let [types (named-types op def)]
+        (t-and (t-every (fn [[d t]] (type-constraint (:constraint d) t)) (map vector decl-ops ots))
+               (t-every (fn [[d t]] (type-constraint (:constraint d) t)) (map vector decl-res rts))
+               (t-every (fn [tr] (pred-trait (:def tr) types)) (filter #(= :pred (:kind %)) (:traits def))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the traits' verifiers (mlir/lib/IR/Operation.cpp) and CastOpInterface's (mlir/lib/Interfaces/CastInterfaces.cpp)
+
+(defn- verify-same-operands-and-result-shape
+  ;; mlir/lib/IR/Operation.cpp: OpTrait::impl::verifySameOperandsAndResultShape
+  [op]
+  (let [ts (concat (asm/op-operand-types op) (asm/op-result-types op))]
+    (when (and (seq (asm/op-operand-types op)) (seq (asm/op-result-types op)) (not (compatible-shapes? ts)))
+      (c/op-error op "requires the same shape for all operands and results"))))
+
+(defn- verify-same-operands-and-result-type
+  ;; mlir/lib/IR/Operation.cpp: OpTrait::impl::verifySameOperandsAndResultType
+  [op]
+  (let [rts (asm/op-result-types op) ots (asm/op-operand-types op)]
+    (when (and (seq rts) (seq ots))
+      (let [t (first rts) el (elt-or-self t) enc (tensor-encoding t)
+            check (fn [u] (cond (or (not= (elt-or-self u) el) (not (compatible-shape2? u t)))
+                                (c/op-error op "requires the same type for all operands and results")
+                                (and enc (not= enc (tensor-encoding u)))
+                                (c/op-error op "requires the same encoding for all operands and results")))]
+        (or (some check (rest rts)) (some check ots))))))
+
+(defn- verify-same-type-operands
+  ;; mlir/lib/IR/Operation.cpp: OpTrait::impl::verifySameTypeOperands
+  [op]
+  (let [ots (asm/op-operand-types op)]
+    (when (and (> (count ots) 1) (some #(not= (first ots) %) (rest ots)))
+      (c/op-error op "requires all operands to have the same type"))))
+
+(defn- verify-elementwise
+  ;; mlir/lib/IR/Operation.cpp: OpTrait::impl::verifyElementwise
+  [op]
+  (let [mappable? #(or (c/vector-type? %) (c/tensor-type? %))
+        rm (filter mappable? (asm/op-result-types op)) om (filter mappable? (asm/op-operand-types op))]
+    (cond (and (empty? rm) (empty? om)) nil
+          (empty? om) (c/op-error op "if a result is non-scalar, then at least one operand must be non-scalar")
+          (empty? rm) (c/op-error op "if an operand is non-scalar, then there must be at least one non-scalar result")
+          (not= (count rm) (count (asm/op-result-types op)))
+          (c/op-error op "if an operand is non-scalar, then all results must be non-scalar")
+          :else (let [ts (concat om rm)]
+                  (when (or (not (apply = (map type-kind ts))) (not (compatible-shapes? ts)))
+                    (c/op-error op "all non-scalar operands/results must have the same shape and base type"))))))
+
+;; mlir/lib/Dialect/Arith/IR/ArithOps.cpp: the casts' areCastCompatible
+
+(defn- valid-cast-inputs-and-outputs?
+  ;; mlir/lib/Dialect/Arith/IR/ArithOps.cpp: areValidCastInputsAndOutputs (with hasSameEncoding)
+  [ins outs]
+  (and (= 1 (count ins)) (= 1 (count outs))
+       (let [a (first ins) b (first outs)]
+         (and (or (not (and (c/ranked-tensor-type? a) (c/ranked-tensor-type? b))) (= (tensor-encoding a) (tensor-encoding b)))
+              (compatible-shape2? a b)))))
+
+(defn- underlying-type
+  ;; mlir/lib/Dialect/Arith/IR/ArithOps.cpp: getUnderlyingType (getTypeIfLike, getTypeIfLikeOrMemRef)
+  [t memref? elt?]
+  (when-not (and (c/shaped-type? t) (not (or (c/vector-type? t) (c/tensor-type? t) (and memref? (c/memref-type? t)))))
+    (let [u (elt-or-self t)] (when (elt? u) u))))
+
+(defn- width ^long [t] (long (or (c/int-or-float-bit-width t) 64)))
+
+(defn- width-change-cast?
+  ;; mlir/lib/Dialect/Arith/IR/ArithOps.cpp: checkWidthChangeCast
+  [cmp elt? ins outs]
+  (and (valid-cast-inputs-and-outputs? ins outs)
+       (let [s (underlying-type (first ins) false elt?) d (underlying-type (first outs) false elt?)]
+         (boolean (and s d (cmp (width d) (width s)))))))
+
+(defn- int-float-cast?
+  ;; mlir/lib/Dialect/Arith/IR/ArithOps.cpp: checkIntFloatCast
+  [from? to? ins outs]
+  (and (valid-cast-inputs-and-outputs? ins outs)
+       (boolean (and (underlying-type (first ins) false from?) (underlying-type (last outs) false to?)))))
+
+(defn- cast-compatible?
+  "The op's areCastCompatible(inputs, outputs)."
+  [nm ins outs]
+  (case nm
+    ("arith.extui" "arith.extsi") (width-change-cast? > integer-type? ins outs)
+    "arith.trunci" (width-change-cast? < integer-type? ins outs)
+    "arith.extf" (width-change-cast? > float-type? ins outs)
+    "arith.truncf" (width-change-cast? < float-type? ins outs)
+    "arith.scaling_extf" (width-change-cast? > float-type? (take 1 ins) outs)
+    "arith.scaling_truncf" (width-change-cast? < float-type? (take 1 ins) outs)
+    "arith.convertf" (and (valid-cast-inputs-and-outputs? ins outs)
+                          (let [s (underlying-type (first ins) false float-type?) d (underlying-type (first outs) false float-type?)]
+                            (boolean (and s d (not= s d) (= (width s) (width d))))))
+    ("arith.uitofp" "arith.sitofp") (int-float-cast? integer-type? float-type? ins outs)
+    ("arith.fptoui" "arith.fptosi") (int-float-cast? float-type? integer-type? ins outs)
+    ("arith.index_cast" "arith.index_castui")
+    (and (valid-cast-inputs-and-outputs? ins outs)
+         (let [ok? #(or (integer-type? %) (= 'index %))
+               s (underlying-type (first ins) true ok?) d (underlying-type (first outs) true ok?)]
+           (boolean (and s d (or (and (= 'index s) (signless-int? d)) (and (signless-int? s) (= 'index d)))))))
+    "arith.bitcast" (and (valid-cast-inputs-and-outputs? ins outs)
+                         (let [ok? #(or (integer-type? %) (float-type? %))
+                               s (underlying-type (first ins) true ok?) d (underlying-type (first outs) true ok?)]
+                           (boolean (and s d (= (width s) (width d))))))
+    ;; mlir/lib/Dialect/Index/IR/IndexOps.cpp: CastSOp::areCastCompatible, CastUOp::areCastCompatible (E1f)
+    ("index.casts" "index.castu") (not= (= 'index (first ins)) (= 'index (first outs)))
+    nil))
+
+(defn- types-text "A TypeRange streamed into a Diagnostic: each type quoted, joined by `, `." [ts]
+  (apply str (interpose ", " (map vu/quoted ts))))
+
+(defn- verify-cast-interface
+  ;; mlir/lib/Interfaces/CastInterfaces.cpp: impl::verifyCastInterfaceOp
+  [op]
+  (let [rts (vec (asm/op-result-types op)) ots (vec (asm/op-operand-types op))]
+    (if (empty? rts)
+      (c/op-error op "expected at least one result for cast operation")
+      (when (false? (cast-compatible? (asm/op-name op) ots rts))
+        (c/op-error op (str "operand type" (cond (empty? ots) "s []" (= 1 (count ots)) (str " " (vu/quoted (first ots)))
+                                                 :else (str "s " (types-text ots)))
+                            " and result type" (if (= 1 (count rts)) " " "s ") (types-text rts) " are cast incompatible"))))))
+
+(def ^:private trait-verifiers
+  {"::mlir::OpTrait::SameOperandsAndResultShape" verify-same-operands-and-result-shape
+   "::mlir::OpTrait::SameOperandsAndResultType" verify-same-operands-and-result-type
+   "::mlir::OpTrait::SameTypeOperands" verify-same-type-operands
+   "::mlir::OpTrait::Elementwise" verify-elementwise
+   "::mlir::CastOpInterface::Trait" verify-cast-interface})
+
+(defn- verify-traits
+  "The op's native and interface traits' verifiers in its ODS order (OpEmitter::genTraits: after OpInvariants), those
+  ported here."
+  [op]
+  (some (fn [tr] (when-let [f (and (not (:structural tr)) (not= :pred (:kind tr)) (trait-verifiers (:name tr)))] (f op)))
+        (:traits (asm/op-def (asm/op-name op)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the arith ops' verify()
+
+(defn- verify-ext
+  ;; mlir/lib/Dialect/Arith/IR/ArithOps.cpp: verifyExtOp
+  [op elt?]
+  (let [s (elt-or-self (first (asm/op-operand-types op))) d (elt-or-self (first (asm/op-result-types op)))]
+    (when (and (elt? s) (elt? d) (>= (width s) (width d)))
+      (str "result type " (vu/quoted d) " must be wider than operand type " (vu/quoted s)))))
+
+(defn- verify-truncate
+  ;; mlir/lib/Dialect/Arith/IR/ArithOps.cpp: verifyTruncateOp
+  [op elt?]
+  (let [s (elt-or-self (first (asm/op-operand-types op))) d (elt-or-self (first (asm/op-result-types op)))]
+    (when (and (elt? s) (elt? d) (<= (width s) (width d)))
+      (str "result type " (vu/quoted d) " must be shorter than operand type " (vu/quoted s)))))
+
+(defn- verify-convertf
+  ;; mlir/lib/Dialect/Arith/IR/ArithOps.cpp: ConvertFOp::verify
+  [op]
+  (let [s (elt-or-self (first (asm/op-operand-types op))) d (elt-or-self (first (asm/op-result-types op)))]
+    (when (and (float-type? s) (float-type? d))
+      (cond (= s d) (str "result element type " (vu/quoted d) " must be different from operand element type " (vu/quoted s))
+            (not= (width s) (width d))
+            (str "result element type " (vu/quoted d) " must have the same bitwidth as operand element type " (vu/quoted s))))))
+
+(defn- verify-arith-constant
+  ;; mlir/lib/Dialect/Arith/IR/ArithOps.cpp: arith::ConstantOp::verify
+  [op]
+  (let [t (first (asm/op-result-types op)) v (c/get-attr op "value") el (elt-or-self t)]
+    (cond (and (integer-type? el) (not (signless-int? el)))
+          (c/op-error op "integer return type must be signless")
+          (let [e (elements-attr? v)]
+            (and (not (or (and (seq? v) (contains? #{'int 'float} (first v))) (boolean? v)))
+                 (false? e)))
+          (c/op-error op "value must be an integer, float, or elements attribute")
+          (and (scalable-vector? t) (= 'dense (c/type-head v)) (false? (splat-elements? v)))
+          (c/op-error op "initializing scalable vectors with elements attribute is not supported unless it's a vector splat")
+          (and (scalable-vector? t) (seq? v) (contains? #{'sparse 'dense-resource 'dense_resource} (first v)))
+          (c/op-error op "initializing scalable vectors with elements attribute is not supported unless it's a vector splat"))))
+
+(defn- verify-select
+  ;; mlir/lib/Dialect/Arith/IR/ArithOps.cpp: SelectOp::verify
+  [op]
+  (let [ct (first (asm/op-operand-types op)) rt (first (asm/op-result-types op))]
+    (when (and ct rt (not= 'i1 ct))
+      (if-not (or (c/tensor-type? rt) (c/vector-type? rt))
+        (c/op-error op (str "expected condition to be a signless i1, but got " (vu/quoted ct)))
+        (let [sc (i1-same-shape rt)]
+          (when (not= ct sc)
+            (c/op-error op (str "expected condition type to have the same shape as the result type, expected " (vu/quoted sc)
+                                ", but got " (vu/quoted ct)))))))))
+
+(def ^:private arith-verify
+  {"arith.constant" verify-arith-constant
+   "arith.select" verify-select
+   "arith.extui" #(verify-ext % integer-type?)
+   "arith.extsi" #(verify-ext % integer-type?)
+   "arith.extf" #(verify-ext % float-type?)
+   "arith.scaling_extf" #(verify-ext % float-type?)
+   "arith.trunci" #(verify-truncate % integer-type?)
+   "arith.truncf" #(verify-truncate % float-type?)
+   "arith.scaling_truncf" #(verify-truncate % float-type?)
+   "arith.convertf" verify-convertf})
+
+(defn- verify-arith-op
+  "An arith op's verification after OpInvariants: its traits' verifiers in order, then verify(); silent when ODS's
+  invariants fail."
+  [op]
+  (when-not (false? (ods-invariants op))
+    (or (verify-traits op)
+        (when-let [f (arith-verify (asm/op-name op))] (f op)))))
+
+(def ^:private ari "mlir/lib/Dialect/Arith/IR/ArithOps.cpp: ")
+
+(def ^:private arith-cpp
+  {"arith.constant" "ConstantOp::verify" "arith.select" "SelectOp::verify"
+   "arith.extui" "ExtUIOp::verify, verifyExtOp" "arith.extsi" "ExtSIOp::verify, verifyExtOp"
+   "arith.extf" "ExtFOp::verify, verifyExtOp" "arith.scaling_extf" "ScalingExtFOp::verify, verifyExtOp"
+   "arith.trunci" "TruncIOp::verify, verifyTruncateOp" "arith.truncf" "TruncFOp::verify, verifyTruncateOp"
+   "arith.scaling_truncf" "ScalingTruncFOp::verify, verifyTruncateOp" "arith.convertf" "ConvertFOp::verify"})
+
+(def ^:private trait-cpp
+  {"::mlir::OpTrait::SameOperandsAndResultShape" "mlir/lib/IR/Operation.cpp: OpTrait::impl::verifySameOperandsAndResultShape"
+   "::mlir::OpTrait::SameOperandsAndResultType" "mlir/lib/IR/Operation.cpp: OpTrait::impl::verifySameOperandsAndResultType"
+   "::mlir::OpTrait::SameTypeOperands" "mlir/lib/IR/Operation.cpp: OpTrait::impl::verifySameTypeOperands"
+   "::mlir::OpTrait::Elementwise" "mlir/lib/IR/Operation.cpp: OpTrait::impl::verifyElementwise"
+   "::mlir::CastOpInterface::Trait" "mlir/lib/Interfaces/CastInterfaces.cpp: impl::verifyCastInterfaceOp"})
+
+(doseq [[nm def] (sort-by key (:op-index (asm/ods)))
+        :when (= "arith" (:dialect def))
+        :let [ts (keep #(trait-cpp (:name %)) (:traits def)) v (arith-cpp nm)]
+        :when (or v (seq ts))]
+  (vu/port! nm {:verify verify-arith-op :cpp (vec (concat ts (when v [(str ari v)]))) :by "E1e"}))
+
+;; index.casts and index.castu: no verify(), their CastOpInterface's verifier over their areCastCompatible (E1f)
+(doseq [[nm cls] [["index.casts" "CastSOp"] ["index.castu" "CastUOp"]]]
+  (vu/port! nm {:verify (fn [op] (when-not (false? (ods-invariants op)) (verify-traits op)))
+                :cpp [(trait-cpp "::mlir::CastOpInterface::Trait")
+                      (str "mlir/lib/Dialect/Index/IR/IndexOps.cpp: " cls "::areCastCompatible")]
+                :by "E1f"}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the complex ops
+
+(defn- verify-complex-constant
+  ;; mlir/lib/Dialect/Complex/IR/ComplexOps.cpp: ConstantOp::verify
+  [op]
+  (let [a (c/get-attr op "value") t (first (asm/op-result-types op))]
+    (when (and (vector? a) (complex-type? t))
+      (if (not= 2 (count a))
+        (c/op-error op "requires 'value' to be a complex constant, represented as array of two values")
+        (let [num? #(or (boolean? %) (and (seq? %) (contains? #{'int 'float} (first %))))
+              el (second t)]
+          (if-not (and (num? (first a)) (num? (second a)))
+            (c/op-error op "requires attribute's elements to be float or integer attributes")
+            (let [re (attr-type (first a)) im (attr-type (second a))]
+              (when (or (not= el re) (not= el im))
+                (c/op-error op (str "requires attribute's element types (" (vu/quoted re) ", " (vu/quoted im)
+                                    ") to match the element type of the op's return type (" (vu/quoted el) ")"))))))))))
+
+(defn- verify-complex-bitcast
+  ;; mlir/lib/Dialect/Complex/IR/ComplexOps.cpp: BitcastOp::verify
+  [op]
+  (let [ot (first (asm/op-operand-types op)) rt (first (asm/op-result-types op))]
+    (when (and ot rt (not= ot rt))
+      (cond (not (or (int-or-float? ot) (complex-type? ot))) (c/op-error op "operand must be int/float/complex")
+            (not (or (int-or-float? rt) (complex-type? rt))) (c/op-error op "result must be int/float/complex")
+            (= (complex-type? ot) (complex-type? rt)) (c/op-error op "requires that either input or output has a complex type")
+            :else (let [[ct st] (if (complex-type? rt) [rt ot] [ot rt])
+                        el (second ct)]
+                    (when (and (int-or-float? el) (not= (* 2 (width el)) (width st)))
+                      (c/op-error op "casting bitwidths do not match")))))))
+
+(vu/port! "complex.constant" {:verify verify-complex-constant
+                              :cpp ["mlir/lib/Dialect/Complex/IR/ComplexOps.cpp: ConstantOp::verify"] :by "E1e"})
+(vu/port! "complex.bitcast" {:verify verify-complex-bitcast
+                             :cpp ["mlir/lib/Dialect/Complex/IR/ComplexOps.cpp: BitcastOp::verify"] :by "E1e"})

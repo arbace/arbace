@@ -1,0 +1,688 @@
+(ns arbace.repr.mlir.builtin
+  "repr/mlir's builtin types, attributes and locations, and the dialect symbols kept opaque (doc/mlir/SPEC.md §4; ML3):
+  ports of mlir/lib/AsmParser/TypeParser.cpp, AttributeParser.cpp, LocationParser.cpp and DialectSymbolParser.cpp at
+  llvmorg-23.1.5, the grammar as the parser takes it (its token tests, its order, its messages). The read is syntactic:
+  what MLIR checks once it builds the IR (an element type valid for a container, a dense element that fits its type, a dense
+  literal's shape against its type, a memref layout's kind) is the verifier's, a later level (a scalar integer attribute's
+  range is the parser's, parseDecOrHexAttr's, and checked here); the forms keep what the text
+  says. A dialect attribute or type (`#d.x<...>`, `!d<...>`) is kept as MLIR's OpaqueAttr and OpaqueType hold an
+  unregistered dialect's: its dialect and its data, the balanced body's text."
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.affine :as affine]
+            [arbace.repr.mlir.builtin-checked :as ck]
+            [arbace.repr.mlir.print :as p]))
+
+(set! *warn-on-reflection* true)
+
+(declare parse-attr parse-type parse-non-fn-type parse-location parse-optional-attr)
+
+(defonce ^{:doc "ML4's dialect parsers (arbace.repr.mlir.asm sets it when it loads): (f st what dialect data-start type) with the
+  lexer reset to the symbol's data, as parseExtendedAttr/parseExtendedType call Dialect::parseAttribute/parseType; returns
+  the value's form, or nil when no parser is registered for the dialect (the opaque form stays)."}
+  dialect-hook (atom nil))
+
+(defonce ^{:doc "Whether mlir-opt registers the dialect `d` (arbace.repr.mlir.asm sets it when it loads): (f d) -> boolean;
+  nil: every dialect counts as registered."}
+  registered-dialect-hook (atom nil))
+
+(def ^:dynamic *allow-unregistered-dialect*
+  "MLIRContext::allowsUnregisteredDialects (mlir-opt's -allow-unregistered-dialect): when false, a dialect symbol of a
+  dialect mlir-opt does not register fails OpaqueAttr::verify / OpaqueType::verify as the reader builds it. True by
+  default (the reader keeps such symbols opaque); a caller that knows the run's options binds it."
+  true)
+
+(defn- check-opaque!
+  "OpaqueAttr::verify (BuiltinAttributes.cpp:432) and OpaqueType::verify (BuiltinTypes.cpp:314) through getChecked, at
+  `loc`: an unregistered dialect's symbol when the context does not allow them."
+  [st what ^String dialect ^String data t ^long loc]
+  (when-not *allow-unregistered-dialect*
+    (when-let [h @registered-dialect-hook]
+      (when-not (h dialect)
+        (l/fail! st (if (= what :attr)
+                      (str "#\"" dialect "\"<\"" data "\"> : '" (if t (p/type-str t) "none") "'"
+                           " attribute created with unregistered dialect. If this is intended, please call"
+                           " allowUnregisteredDialects() on the MLIRContext, or use -allow-unregistered-dialect with the MLIR opt tool used")
+                      (str "`!\"" dialect "\"<\"" data "\">` type created with unregistered dialect. If this is intended, please"
+                           " call allowUnregisteredDialects() on the MLIRContext, or use -allow-unregistered-dialect with the"
+                           " MLIR opt tool used"))
+                 loc)))))
+
+(def scalar-types
+  "The builtin types a keyword spells, the integer types aside."
+  #{"bf16" "f16" "tf32" "f32" "f64" "f80" "f128" "f8E5M2" "f8E4M3" "f8E4M3FN" "f8E5M2FNUZ" "f8E4M3FNUZ" "f8E4M3B11FNUZ"
+    "f8E3M4" "f4E2M1FN" "f6E2M3FN" "f6E3M2FN" "f8E8M0FNU" "index" "none" "token"})
+
+(def ^:private type-start-kws (into #{"memref" "tensor" "complex" "tuple" "vector"} scalar-types))
+
+(defn type-start?
+  "Parser::parseOptionalType's test: the current token starts a type."
+  [st]
+  (case (l/kind st)
+    (:lparen :inttype :bang) true
+    :kw (contains? type-start-kws (l/spelling st))
+    false))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; dialect symbols (DialectSymbolParser.cpp)
+
+(defn parse-extended
+  "parseExtendedSymbol: an alias's use `(attr-alias \"a\")` / `(type-alias \"t\")`, or a dialect symbol as its dialect and
+  data, `(opaque-attr \"d\" \"data\" TYPE?)` / `(opaque-type \"d\" \"data\")`. `what` is :attr or :type; `type` the
+  attribute's type when the caller gives one (Parser::parseExtendedAttr(Type)). A dialect with a registered parser
+  (`dialect-hook`, ML4) parses its data itself, the lexer reset to it as MLIR resets it."
+  ([st what] (parse-extended st what nil))
+  ([st what type]
+  (let [s (l/text st)
+        start (l/tstart st) end (l/tend st)
+        ident (subs s (inc start) end)
+        dot (.indexOf ident ".")
+        dialect (if (neg? dot) ident (subs ident 0 dot))
+        _ (l/consume! st)
+        trailing (and (l/is? st :less) (= (l/tstart st) end))
+        pretty (>= dot 0)]
+    (if (and (not trailing) (not pretty))
+      (let [^java.util.HashSet as (if (= what :attr) (l/attr-aliases st) (l/type-aliases st))]
+        (when-not (.contains as ident) (l/wrong-token! st (str "undefined symbol alias id '" ident "'")))
+        (list (if (= what :attr) 'attr-alias 'type-alias) ident))
+      (let [body-end (when trailing
+                       (let [b (l/dialect-body-end s end)]
+                         (if (vector? b) (l/fail! st (b 2)) b)))
+            data (cond (not pretty) (subs s (inc end) (dec (long body-end)))
+                       trailing (subs s (+ start 2 dot) (long body-end))
+                       :else (subs ident (inc dot)))]
+        (when body-end (l/reset-at! st body-end))
+        (let [data-start (long (cond (not pretty) (inc end) :else (+ start 2 dot)))
+              hook @dialect-hook
+              t (when (= what :attr) (if (l/consume-if! st :colon) (parse-type st) type))
+              custom (when hook
+                       (let [cur (l/tstart st) pe (l/prev-end st)
+                             ;; resetToken(curLexerPos) after the dialect's parse, failed or not (DialectSymbolParser.cpp:279)
+                             v (try (l/reset-at! st data-start)
+                                    ;; the dialect's parser has its own CustomDialectAsmParser: no op's prefix
+                                    (binding [l/*op-asm-parser* nil] (hook st what dialect data-start t))
+                                    (catch arbace.lang.ExceptionInfo e (l/reset-at! st cur) (l/set-prev-end! st pe) (throw e)))]
+                         (l/reset-at! st cur) (l/set-prev-end! st pe)
+                         v))]
+          (when-not custom
+            ;; parseExtendedSymbol's loc: the symbol data's start in the pretty form, else the `#`/`!` token's
+            (check-opaque! st what dialect data t (if pretty data-start start)))
+          (cond custom custom
+                (= what :attr) (if t (list 'opaque-attr dialect data t) (list 'opaque-attr dialect data))
+                :else (list 'opaque-type dialect data))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; types (TypeParser.cpp)
+
+(defn- parse-type-list-no-parens [st] (l/comma-list st nil nil "" #(parse-type st)))
+
+(defn parse-type-list-parens [st]
+  (l/expect! st :lparen "expected '('")
+  (if (l/consume-if! st :rparen)
+    []
+    (let [ts (parse-type-list-no-parens st)] (l/expect! st :rparen "expected ')'") ts)))
+
+(defn- parse-function-type [st]
+  (let [ins (parse-type-list-parens st)]
+    (l/expect! st :arrow "expected '->' in function type")
+    (list 'fn ins (if (l/is? st :lparen) (parse-type-list-parens st) [(parse-non-fn-type st)]))))
+
+(defn- x-in-dims! [st]
+  (if (and (l/is? st :bare) (= \x (.charAt (l/text st) (int (l/tstart st)))))
+    (if (= 1 (- (l/tend st) (l/tstart st))) (l/consume! st) (l/reset-at! st (inc (l/tstart st))))
+    (l/wrong-token! st "expected 'x' in dimension list")))
+
+(defn- int-in-dims! [st]
+  (let [sp (l/spelling st)]
+    (if (and (> (.length sp) 1) (= \x (.charAt sp 1)))
+      (do (l/reset-at! st (inc (l/tstart st))) 0)
+      (let [v (l/parse-uint sp)]
+        (when (or (nil? v) (> (.bitLength ^java.math.BigInteger v) 63)) (l/fail! st "invalid dimension"))
+        (l/consume! st)
+        (.longValue ^java.math.BigInteger v)))))
+
+(defn- ranked-dims-trailing-x [st]
+  (loop [out []]
+    (if (or (l/is? st :int) (l/is? st :question))
+      (let [d (if (l/consume-if! st :question) '? (int-in-dims! st))]
+        (x-in-dims! st)
+        (recur (conj out d)))
+      out)))
+
+(defn- parse-memref-or-tensor [st head]
+  (let [loc (l/tstart st)
+        _ (l/consume! st)
+        _ (l/expect! st :less (str "expected '<' in " head " type"))
+        dims (if (l/consume-if! st :star) (do (x-in-dims! st) '*) (ranked-dims-trailing-x st))
+        elt-pos (l/tstart st)
+        elt (parse-type st)]
+    (if (= head "memref")
+      (let [_ (ck/check-memref-element! st elt-pos elt)
+            seen (java.util.ArrayList.)
+            attrs (if (l/consume-if! st :greater)
+                    []
+                    (do (l/expect! st :comma "expected ',' or '>' in memref type")
+                        (l/comma-list-until st :greater #(let [a (parse-attr st)] (ck/memref-list-element! st (= '* dims) seen a) a) false)))]
+        (ck/check-memref! st loc dims attrs)
+        (apply list 'memref dims elt attrs))
+      (let [enc (when (l/consume-if! st :comma) (parse-optional-attr st))]
+        (l/expect! st :greater "expected '>' in tensor type")
+        (ck/check-tensor-element! st elt-pos elt)
+        (if enc (list 'tensor dims elt enc) (list 'tensor dims elt))))))
+
+(defn- parse-vector-type [st]
+  (let [loc (l/tstart st)
+        _ (l/consume! st)
+        _ (l/expect! st :less "expected '<' in vector type")
+        dims (loop [out []]
+               (if (or (l/is? st :int) (l/is? st :lsquare))
+                 (let [sc (l/consume-if! st :lsquare)
+                       v (int-in-dims! st)]
+                   (when sc (when-not (l/consume-if! st :rsquare) (l/wrong-token! st "missing ']' closing scalable dimension")))
+                   (x-in-dims! st)
+                   (recur (conj out (if sc [v] v))))
+                 out))
+        elt (parse-type st)]
+    (l/expect! st :greater "expected '>' in vector type")
+    (ck/check-vector! st loc dims elt)
+    (list 'vector dims elt)))
+
+(def ^:const max-int-width 16777215)
+
+(defn parse-non-fn-type
+  "Parser::parseNonFunctionType."
+  [st]
+  (case (l/kind st)
+    :kw (let [w (l/spelling st)]
+          (case w
+            ("memref" "tensor") (parse-memref-or-tensor st w)
+            "vector" (parse-vector-type st)
+            "complex" (do (l/consume! st)
+                          (l/expect! st :less "expected '<' in complex type")
+                          (let [pos (l/tstart st) t (parse-type st)]
+                            (l/expect! st :greater "expected '>' in complex type")
+                            (ck/check-complex-element! st pos t)
+                            (list 'complex t)))
+            "tuple" (do (l/consume! st)
+                        (l/expect! st :less "expected '<' in tuple type")
+                        (if (l/consume-if! st :greater)
+                          (list 'tuple)
+                          (let [ts (parse-type-list-no-parens st)]
+                            (l/expect! st :greater "expected '>' in tuple type")
+                            (apply list 'tuple ts))))
+            (if (contains? scalar-types w)
+              (do (l/consume! st) (symbol w))
+              (l/wrong-token! st "expected non-function type"))))
+    :inttype (let [sp (l/spelling st)
+                   pre (if (= \i (.charAt sp 0)) "i" (subs sp 0 2))
+                   w (l/parse-uint (subs sp (.length pre)))]
+               (when (or (nil? w) (>= (.bitLength ^java.math.BigInteger w) 32)) (l/fail! st "invalid integer width"))
+               (when (> (.longValue ^java.math.BigInteger w) max-int-width)
+                 (l/fail! st (str "integer bitwidth is limited to " max-int-width " bits")))
+               (l/consume! st)
+               (symbol (str pre w)))
+    :bang (parse-extended st :type)
+    (l/wrong-token! st "expected non-function type")))
+
+(defn parse-type
+  "Parser::parseType."
+  [st]
+  (if (l/is? st :lparen) (parse-function-type st) (parse-non-fn-type st)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; attributes (AttributeParser.cpp)
+
+(defn key-form
+  "A dictionary key or resource key: a keyword when the name prints bare, else the string."
+  [^String k]
+  (if (and (l/bare-identifier? k) (not (.endsWith k "."))) (keyword k) k))
+
+(defn parse-attr-dict
+  "Parser::parseAttributeDict: the dictionary as a map, keys by `key-form`, a key without a value `unit`."
+  [st]
+  (let [seen (java.util.HashSet.)
+        kvs (l/comma-list st :lbrace :rbrace " in attribute dictionary"
+                          (fn []
+                            (let [nm (case (l/kind st)
+                                       :string (l/string-value (l/text st) (l/tstart st) (l/tend st))
+                                       (:bare :inttype :kw) (l/spelling st)
+                                       (l/wrong-token! st "expected attribute name"))]
+                              (when (= "" nm) (l/fail! st "expected valid attribute name"))
+                              (when-not (.add seen nm) (l/fail! st (str "duplicate key '" nm "' in dictionary attribute")))
+                              (l/consume! st)
+                              [(key-form nm) (if (l/consume-if! st :equal) (parse-attr st) 'unit)])))]
+    (into {} kvs)))
+
+(defn- int-value
+  "An integer token's spelling (with its sign) as the forms hold it: a number when decimal, the spelling when hexadecimal."
+  [^String sp neg]
+  (if (and (> (.length sp) 1) (= \x (.charAt sp 1)))
+    (str (when neg "-") sp)
+    (let [v (java.math.BigInteger. sp) v (if neg (.negate v) v)]
+      (if (< (.bitLength v) 64) (.longValue v) (bigint v)))))
+
+(defn- typed [head v st type]
+  (cond type (list head v type)
+        (l/consume-if! st :colon) (list head v (parse-type st))
+        :else (list head v)))
+
+(def float-types
+  "The builtin float types (FloatType)."
+  #{'bf16 'f16 'tf32 'f32 'f64 'f80 'f128 'f8E5M2 'f8E4M3 'f8E4M3FN 'f8E5M2FNUZ 'f8E4M3FNUZ 'f8E4M3B11FNUZ 'f8E3M4 'f4E2M1FN
+    'f6E2M3FN 'f6E3M2FN 'f8E8M0FNU})
+
+(defn- int-type
+  "An integer type's width and signedness (IndexType's internal storage width, 64, for `index`); nil for another type (an
+  alias, a dialect type: not checked here)."
+  [t]
+  (when (symbol? t)
+    (let [n (name t)]
+      (if (= n "index")
+        [64 :index]
+        (when-let [[_ pre w] (re-matches #"(i|si|ui)([0-9]+)" n)]
+          [(Long/parseLong w) (case pre "i" :signless "si" :signed "ui" :unsigned)])))))
+
+(defn- check-int-range!
+  ";; AttributeParser.cpp: Parser::parseDecOrHexAttr's checks after the type (llvmorg-23.1.5, lines 421-442) and
+  buildAttributeAPInt (361-404): a negative literal of an unsigned type is refused; the magnitude must fit the width; a
+  negative value's negation must have the sign bit set (so `-0` is out of range, as there); a positive signed or index
+  value must not."
+  [st v neg t pos]
+  (when-let [[w kind] (int-type t)]
+    (let [w (long w)
+          m (if (string? v)
+              (let [^String s v s (if (.startsWith s "-") (subs s 1) s)] (java.math.BigInteger. (subs s 2) 16))
+              (.abs (biginteger v)))
+          out #(l/fail! st "integer constant out of range for attribute" pos)]
+      (when (and neg (= kind :unsigned))
+        (l/fail! st "negative integer literal not valid for unsigned integer type" pos))
+      (when (> (.bitLength m) w) (out))
+      (cond (zero? w) (when neg (out))
+            neg (when (or (zero? (.signum m)) (pos? (.compareTo m (.shiftLeft java.math.BigInteger/ONE (int (dec w)))))) (out))
+            (#{:signed :index} kind) (when (>= (.bitLength m) w) (out))))))
+
+(defn- int-attr
+  "Parser::parseDecOrHexAttr after the integer token (at `pos`, negative when `neg`): the type given, else after `:`, else
+  i64; a float type refuses a decimal literal (parseFloatFromIntegerLiteral), an integer type one out of its range."
+  [st v type pos neg]
+  (let [r (typed 'int v st type)
+        t (nth r 2 nil)]
+    (when (and (contains? float-types t) (not (string? v)))
+      (l/fail! st "unexpected decimal integer literal for a floating point value" pos
+               [[pos "add a trailing dot to make the literal a float"]]))
+    (ck/check-int-literal-type! st pos neg (let [^String s (str v)] (if (.startsWith s "-") (subs s 1) s)) t)
+    (check-int-range! st v neg (or t 'i64) pos)
+    r))
+
+(defn- element
+  "TensorLiteralParser::parseElement: a number (decimal), `(int \"0x..\")`, `(float \"1.5\")`, a boolean, a string,
+  `(cplx A B)`."
+  [st]
+  (case (l/kind st)
+    :kw (cond (l/kw? st "true") (do (l/consume! st) true)
+              (l/kw? st "false") (do (l/consume! st) false)
+              :else (l/fail! st "expected element literal of primitive type"))
+    :int (let [v (int-value (l/spelling st) false)] (l/consume! st) (if (string? v) (list 'int v) v))
+    :float (let [v (l/spelling st)] (l/consume! st) (list 'float v))
+    :minus (do (l/consume! st)
+               (case (l/kind st)
+                 :int (let [v (int-value (l/spelling st) true)] (l/consume! st) (if (string? v) (list 'int v) v))
+                 :float (let [v (str "-" (l/spelling st))] (l/consume! st) (list 'float v))
+                 (l/fail! st "expected integer or floating point literal")))
+    :string (let [v (l/string-value (l/text st) (l/tstart st) (l/tend st))] (l/consume! st) v)
+    :lparen (do (l/consume! st)
+                (let [a (element st)]
+                  (l/expect! st :comma "expected ',' between complex elements")
+                  (let [b (element st)]
+                    (l/expect! st :rparen "expected ')' after complex elements")
+                    (list 'cplx a b))))
+    (l/fail! st "expected element literal of primitive type")))
+
+(defn- tensor-list [st]
+  (let [first-dims (volatile! ::ck/none)]
+    (l/comma-list st :lsquare :rsquare ""
+                  #(let [x (if (l/is? st :lsquare) (tensor-list st) (element st))]
+                     (ck/check-list-dims! st first-dims (ck/literal-shape x))
+                     x))))
+
+(defn- tensor-literal
+  "TensorLiteralParser::parse: a string (with `allow-hex`: the hex blob or a string splat), a nested vector, an element."
+  [st allow-hex]
+  (cond (and allow-hex (l/is? st :string)) (element st)
+        (l/is? st :lsquare) (tensor-list st)
+        :else (element st)))
+
+(defn- elements-type
+  "Parser::parseElementsLiteralType: the given type, else `: TYPE`."
+  [st type]
+  (if type type (do (l/expect! st :colon "expected ':'") (parse-type st))))
+
+(defn- shape-of [t]
+  (when (and (seq? t) (#{'tensor 'vector 'memref} (first t)) (vector? (second t)))
+    (mapv #(if (vector? %) (first %) %) (second t))))
+
+(defn- resolve-type-alias [st t]
+  (if (and (seq? t) (= 'type-alias (first t))) (or (.get (l/type-alias-values st) (second t)) t) t))
+
+(defn- resolve-attr-alias [st a]
+  (if (and (seq? a) (= 'attr-alias (first a))) (or (.get (l/attr-alias-values st) (second a)) a) a))
+
+(defn- dense-element-ok?
+  "DenseElementTypeInterface::convertFromAttribute's test for a builtin element type `et` (BuiltinTypes.cpp:142, :166,
+  BuiltinTypeInterfaces.cpp:42, :81): an integer or index type takes an IntegerAttr of that type, a float type a FloatAttr of
+  it, a complex type a two-element array of its element's; true, false, or nil (a dialect element type: not checked)."
+  [st et a]
+  (let [a (resolve-attr-alias st a)
+        et (resolve-type-alias st et)
+        attr-type (fn [h] (cond (and (seq? a) (= h (first a))) (nth a 2 (if (= h 'int) 'i64 'f64))
+                                (and (= h 'int) (boolean? a)) 'i1
+                                :else ::none))]
+    (cond
+      (or (int-type et) (= 'index et))
+      (and (not (contains? float-types (attr-type 'int))) (= et (attr-type 'int)))
+      (contains? float-types et)
+      (or (= et (attr-type 'float)) (and (= et (attr-type 'int)) (seq? a) (string? (second a))))
+      (and (seq? et) (= 'complex (first et)))
+      (when (vector? a)
+        (and (= 2 (count a)) (let [x (dense-element-ok? st (second et) (a 0)) y (dense-element-ok? st (second et) (a 1))]
+                               (if (or (nil? x) (nil? y)) nil (and x y)))))
+      :else nil)))
+
+(defn- literal-shape
+  "TensorLiteralParser::getShape: the nesting of a literal's lists, [] for a splat."
+  [x]
+  (if (vector? x) (into [(count x)] (if (seq x) (literal-shape (first x)) [])) []))
+
+(defn- check-sparse!
+  "getChecked<SparseElementsAttr>'s SparseElementsAttr::verify (BuiltinAttributes.cpp:1594) at the `sparse` keyword, for a
+  static builtin shaped type and integer indices (else not checked): the values 1-d, the shapes of the indices and values
+  literals against the type's (AttributeParser.cpp:1215-1233 makes them), each index within the shape."
+  [st ^long loc ind vals t]
+  (let [shape (when (and (seq? t) (contains? '#{tensor vector} (first t)) (vector? (second t)) (not-any? #(= '? %) (second t)))
+                (shape-of t))
+        flat (fn flat [x] (if (vector? x) (mapcat flat x) [x]))
+        idx (flat ind)]
+    (when (and shape (every? #(instance? Long %) idx))
+      (let [rank (count shape)
+            ishape (let [s (literal-shape ind)] (if (empty? s) [1 rank] s))
+            vshape (let [s (literal-shape vals)] (if (empty? s) [(first ishape)] s))
+            dims (fn [s] (apply str (interpose ", " s)))
+            shape-error #(l/fail! st (str "expected shape ([" (dims shape) "]); inferred shape of indices literal (["
+                                          (dims ishape) "]); inferred shape of values literal ([" (dims vshape) "])") loc)]
+        (when-not (= 1 (count vshape)) (l/fail! st "expected 1-d tensor for sparse element values" loc))
+        (cond (= 2 (count ishape)) (when-not (= (ishape 1) rank) (shape-error))
+              (or (not= 1 (count ishape)) (not= 1 rank)) (shape-error))
+        (when-not (= (first ishape) (first vshape)) (shape-error))
+        (let [valid? (fn [index] (and (= rank (count index))
+                                      (every? (fn [[i d]] (and (<= 0 (long i)) (< (long i) (long d)))) (map vector index shape))))
+              bad! (fn [n index] (l/fail! st (str "sparse index #" n " is not contained within the value shape, with index=["
+                                                  (apply str (interpose ", " (map #(Long/toUnsignedString (long %)) index)))
+                                                  "], and type='" (p/type-str t) "'")
+                                          loc))]
+          (if (empty? (literal-shape ind))
+            (let [index (vec (repeat rank (first idx)))] (when-not (valid? index) (bad! 0 index)))
+            (doseq [i (range (first ishape))
+                    :let [index (vec (take rank (drop (* i rank) idx)))]]
+              (when-not (valid? index) (bad! i index)))))))))
+
+(defn- parse-dense [st type]
+  (let [loc (l/tstart st)] ; the `dense` keyword: parseElementsLiteralType's and getAttr's place (E1f; body not re-indented)
+  (l/consume! st)
+  (l/expect! st :less "expected '<' after 'dense'")
+  (if (and (not (l/is? st :lparen)) (type-start? st))
+    ;; parseDenseElementsAttrTyped: dense<TYPE : ELEMENTS>, the elements attributes nested by the type's shape
+    (let [tpos (l/tstart st)
+          t (parse-type st)
+          rt (resolve-type-alias st t)
+          builtin-shaped (and (seq? rt) (contains? '#{tensor vector memref} (first rt)))
+          _ (when (and (not builtin-shaped) (or (symbol? rt) (and (seq? rt) (contains? '#{fn complex tuple} (first rt)))))
+              ;; a builtin type that is no ShapedType (AttributeParser.cpp:980)
+              (l/fail! st "expected a shaped type for dense elements" tpos))
+          _ (when (and builtin-shaped (or (not (vector? (second rt))) (some #(= '? %) (second rt))))
+              (l/fail! st "dense elements type must have static shape" tpos))
+          shape (or (shape-of rt) (l/fail! st "repr/mlir: a type-first dense literal's type is not a builtin shaped type (its shape is unknown)" tpos))
+          et (nth rt 2 nil)
+          element (fn []
+                    (let [a (parse-attr st)]
+                      ;; AttributeParser.cpp:1010: Parser::emitError at the token after the element
+                      (when (false? (dense-element-ok? st et a)) (l/fail! st "incompatible attribute for element type"))
+                      a))]
+      (l/expect! st :colon "expected ':' after type in dense attribute")
+      (let [elems (letfn [(by [dims]
+                            (if (empty? dims)
+                              (element)
+                              (let [xs (l/comma-list st :lsquare :rsquare "" #(by (rest dims)))]
+                                (when-not (= (count xs) (first dims))
+                                  (l/fail! st (str "expected " (first dims) " elements in dimension, got " (count xs))))
+                                xs)))]
+                    (if-not (l/is? st :lsquare)
+                      (element)
+                      (if (empty? shape) (l/fail! st "expected single element for scalar type, got list") (by shape))))]
+        (l/expect! st :greater "expected '>' to close dense attribute")
+        (list 'dense-typed t elems)))
+    (let [from (l/tstart st)
+          lit (when-not (l/consume-if! st :greater)
+                (let [x (tensor-literal st true)] (l/expect! st :greater "expected '>'") x))
+          to (l/prev-end st)
+          t (elements-type st type)]
+      (ck/check-literal! st loc (long from) (long to) lit (ck/elements-literal-type! st loc t))
+      (list 'dense lit t)))))
+
+(defn- resource-key
+  "Parser::parseOptionalKeywordOrString for a resource handle."
+  [st]
+  (case (l/kind st)
+    (:bare :kw :inttype) (let [k (l/spelling st)] (l/consume! st) k)
+    :string (let [k (l/string-value (l/text st) (l/tstart st) (l/tend st))] (l/consume! st) k)
+    (l/fail! st "expected identifier key for 'resource' entry")))
+
+(defn- parse-strided [st]
+  (l/consume! st)
+  (l/expect! st :less "expected '<' after 'strided'")
+  (l/expect! st :lsquare "expected '['")
+  (let [one (fn []
+              (if (l/consume-if! st :question)
+                '?
+                (let [pos (l/tstart st) neg (l/consume-if! st :minus)]
+                  (if (l/is? st :int)
+                    (let [v (l/parse-uint (l/spelling st))]
+                      (when (or (nil? v) (> (.bitLength ^java.math.BigInteger v) 63)) (l/fail! st "expected a 64-bit signed integer or '?'" pos))
+                      (l/consume! st)
+                      (let [x (.longValue ^java.math.BigInteger v)] (if neg (- x) x)))
+                    (l/fail! st "expected a 64-bit signed integer or '?'" pos)))))
+        strides (if (l/is? st :rsquare) [] (loop [out [(one)]] (if (l/consume-if! st :comma) (recur (conj out (one))) out)))]
+    (l/expect! st :rsquare "expected ']'")
+    (if (l/consume-if! st :greater)
+      (list 'strided strides)
+      (do (l/expect! st :comma "expected ','")
+          (l/expect-kw! st "offset" "expected 'offset' after comma")
+          (l/expect! st :colon "expected ':' after 'offset'")
+          (let [o (one)] (l/expect! st :greater "expected '>'") (list 'strided strides o))))))
+
+(defn- parse-symbol-ref [st]
+  (let [s (l/text st)
+        first-name (l/symbol-ref s (l/tstart st) (l/tend st))]
+    (l/consume! st)
+    (loop [names [first-name]]
+      (if (l/is? st :colon)
+        (let [cur (l/tstart st) saved (l/prev-end st)]
+          (l/consume! st)
+          (if-not (l/consume-if! st :colon)
+            (do (when-not (or (l/is? st :eof) (l/is? st :error)) (l/reset-at! st cur) (l/set-prev-end! st saved))
+                (apply list 'sym names))
+            (do (when-not (l/is? st :at) (l/fail! st "expected nested symbol reference identifier"))
+                (let [nm (l/symbol-ref s (l/tstart st) (l/tend st))] (l/consume! st) (recur (conj names nm))))))
+        (apply list 'sym names)))))
+
+(defn- dense-array-element [st]
+  (let [neg (l/consume-if! st :minus)]
+    (case (l/kind st)
+      :kw (cond (and (not neg) (l/kw? st "true")) (do (l/consume! st) true)
+                (and (not neg) (l/kw? st "false")) (do (l/consume! st) false)
+                :else (l/fail! st "expected integer literal"))
+      :int (let [v (int-value (l/spelling st) neg)] (l/consume! st) (if (string? v) (list 'int v) v))
+      :float (let [v (str (when neg "-") (l/spelling st))] (l/consume! st) (list 'float v))
+      (l/fail! st "expected integer literal"))))
+
+(defn parse-attr
+  "Parser::parseAttribute, with no type given (the generic syntax never gives one) or the attribute's `type` (a custom
+  form's typed attribute: no trailing `: TYPE` is read for an integer, a float, a string, an elements literal or a
+  dialect attribute, and the value takes the type)."
+  ([st] (parse-attr st nil))
+  ([st type]
+  (case (l/kind st)
+    :kw (let [w (l/spelling st)]
+          (case w
+            ("affine_map" "affine_set")
+            (let [m? (= w "affine_map")]
+              (l/consume! st)
+              (l/expect! st :less (if m? "expected '<' in affine map" "expected '<' in integer set"))
+              (let [pos (l/tstart st) x (affine/parse-map-or-set st)]
+                (when (and m? (= 'affine-set (first x))) (l/fail! st "expected AffineMap, but got IntegerSet" pos))
+                (when (and (not m?) (= 'affine-map (first x))) (l/fail! st "expected IntegerSet, but got AffineMap" pos))
+                (l/expect! st :greater (if m? "expected '>' in affine map" "expected '>' in integer set"))
+                x))
+            "false" (do (l/consume! st) false)
+            "true" (do (l/consume! st) true)
+            "dense" (parse-dense st type)
+            "dense_resource" (let [loc (l/tstart st)]
+                               (l/consume! st)
+                               (l/expect! st :less "expected '<' after 'dense_resource'")
+                               (let [k (resource-key st)]
+                                 (l/expect! st :greater "expected '>'")
+                                 (let [tpos (if type loc (l/tstart st)) t (elements-type st type)]
+                                   (ck/check-dense-resource-type! st tpos t)
+                                   (list 'dense-resource k t))))
+            "array" (do (l/consume! st)
+                        (l/expect! st :less "expected '<' after 'array'")
+                        (let [tpos (l/tstart st)
+                              t (parse-type st)
+                              ct (ck/check-dense-array-type! st tpos t)]
+                          (if (l/consume-if! st :greater)
+                            (list 'array t [])
+                            (do (l/expect! st :colon "expected ':' after dense array type")
+                                (let [xs (l/comma-list st nil nil "" #(do (ck/dense-array-element! st ct) (dense-array-element st)))]
+                                  (l/expect! st :greater "expected '>' to close an array attribute")
+                                  (list 'array t xs))))))
+            "loc" (do (l/consume! st)
+                      (l/expect! st :lparen "expected '(' in inline location")
+                      (let [x (parse-location st)] (l/expect! st :rparen "expected ')' in inline location") (list 'loc x)))
+            "sparse" (let [loc (l/tstart st)]
+                       (l/consume! st)
+                       (l/expect! st :less "Expected '<' after 'sparse'")
+                       (if (l/consume-if! st :greater)
+                         (let [t (elements-type st type)] (ck/elements-literal-type! st loc t) (list 'sparse nil nil t))
+                         (let [ifrom (l/tstart st)
+                               ind (tensor-literal st false)
+                               ito (l/prev-end st)
+                               _ (l/expect! st :comma "expected ','")
+                               vfrom (l/tstart st)
+                               vals (tensor-literal st true)
+                               vto (l/prev-end st)]
+                           (l/expect! st :greater "expected '>'")
+                           (let [t (elements-type st type)]
+                             (when-let [rt (ck/elements-literal-type! st loc t)]
+                               (ck/check-sparse-literals! st ifrom ito ind vfrom vto vals rt))
+                             (check-sparse! st loc ind vals (resolve-type-alias st t))
+                             (list 'sparse ind vals t)))))
+            "strided" (parse-strided st)
+            "distinct" (let [dloc (l/tstart st)]
+                         (l/consume! st)
+                           (l/expect! st :lsquare "expected '[' after 'distinct'")
+                           (when-not (l/is? st :int) (l/wrong-token! st "expected distinct ID"))
+                           (let [v (l/parse-uint (l/spelling st))]
+                             (when (or (nil? v) (> (.bitLength ^java.math.BigInteger v) 64)) (l/fail! st "expected an unsigned 64-bit integer"))
+                             (l/consume! st)
+                             (l/expect! st :rsquare "expected ']' to close distinct ID")
+                             (l/expect! st :less "expected '<' after distinct ID")
+                             (let [n (if (< (.bitLength ^java.math.BigInteger v) 64) (.longValue ^java.math.BigInteger v) (bigint v))]
+                               (if (l/consume-if! st :greater)
+                                 (do (ck/check-distinct! st dloc n nil) (list 'distinct n))
+                                 (let [a (parse-attr st)]
+                                   (l/expect! st :greater "expected '>' to close distinct attribute")
+                                   (ck/check-distinct! st dloc n a)
+                                   (list 'distinct n a))))))
+            "unit" (do (l/consume! st) 'unit)
+            (if (type-start? st) (parse-type st) (l/wrong-token! st "expected attribute value"))))
+    :lsquare (do (l/consume! st) (l/comma-list-until st :rsquare #(parse-attr st) true))
+    :lbrace (parse-attr-dict st)
+    :hash (parse-extended st :attr type)
+    :float (let [v (l/spelling st)] (l/consume! st) (ck/check-float-attr! st (typed 'float v st type)))
+    :int (let [v (int-value (l/spelling st) false) pos (l/tstart st)] (l/consume! st) (int-attr st v type pos false))
+    :minus (do (l/consume! st)
+               (case (l/kind st)
+                 :int (let [v (int-value (l/spelling st) true) pos (l/tstart st)] (l/consume! st) (int-attr st v type pos true))
+                 :float (let [v (str "-" (l/spelling st))] (l/consume! st) (ck/check-float-attr! st (typed 'float v st type)))
+                 (l/wrong-token! st "expected constant integer or floating point value")))
+    :string (let [v (l/string-value (l/text st) (l/tstart st) (l/tend st))]
+              (l/consume! st)
+              ;; StringAttr::get(val, type): with NoneType the attribute StringAttr::get(ctx, val) makes, the plain string
+              (let [t (cond type type (l/consume-if! st :colon) (parse-type st))]
+                (if (and t (not= t 'none)) (list 'str v t) v)))
+    :at (parse-symbol-ref st)
+    (if (type-start? st) (parse-type st) (l/wrong-token! st "expected attribute value")))))
+
+(defn parse-optional-attr
+  "Parser::parseOptionalAttribute: an attribute, a type, or nil when neither starts here."
+  ([st] (parse-optional-attr st nil))
+  ([st type]
+  (case (l/kind st)
+    (:at :float :int :hash :lbrace :lsquare :minus :string) (parse-attr st type)
+    :kw (if (contains? #{"affine_map" "affine_set" "dense" "dense_resource" "false" "loc" "sparse" "true" "unit"} (l/spelling st))
+          (parse-attr st type)
+          (when (type-start? st) (parse-type st)))
+    (when (type-start? st) (parse-type st)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; locations (LocationParser.cpp)
+
+(defn- uint32 [st msg]
+  (when-not (l/is? st :int) (l/wrong-token! st msg))
+  (let [v (l/parse-uint (l/spelling st))]
+    (when (or (nil? v) (>= (.bitLength ^java.math.BigInteger v) 33)) (l/wrong-token! st msg))
+    (l/consume! st)
+    (.longValue ^java.math.BigInteger v)))
+
+(defn- parse-name-or-file [st]
+  (let [s (l/string-value (l/text st) (l/tstart st) (l/tend st))]
+    (l/consume! st)
+    (cond
+      (l/consume-if! st :colon)
+      (let [line (uint32 st "expected integer line number in FileLineColRange")]
+        (if-not (l/consume-if! st :colon)
+          (list 'file-loc s line)
+          (let [col (uint32 st "expected integer column number in FileLineColRange")]
+            (if-not (l/kw? st "to")
+              (list 'file-loc s line col)
+              (do (l/consume! st)
+                  (let [eline (when (l/is? st :int) (uint32 st "expected integer line number in FileLineColRange"))]
+                    (when-not (l/consume-if! st :colon) (l/wrong-token! st "expected either integer or `:` post `to` in FileLineColRange"))
+                    (list 'file-loc s line col eline (uint32 st "expected integer column number in FileLineColRange"))))))))
+      (l/consume-if! st :lparen)
+      (let [c (parse-location st)]
+        (l/expect! st :rparen "expected ')' after child location of NameLoc")
+        (list 'name-loc s c))
+      :else (list 'name-loc s))))
+
+(defn parse-location
+  "Parser::parseLocationInstance."
+  [st]
+  (case (l/kind st)
+    :hash (parse-extended st :attr)
+    :string (parse-name-or-file st)
+    :bare (case (l/spelling st)
+            "callsite" (do (l/consume! st)
+                           (l/expect! st :lparen "expected '(' in callsite location")
+                           (let [a (parse-location st)]
+                             (when-not (l/bare? st "at") (l/wrong-token! st "expected 'at' in callsite location"))
+                             (l/consume! st)
+                             (let [b (parse-location st)]
+                               (l/expect! st :rparen "expected ')' in callsite location")
+                               (list 'callsite-loc a b))))
+            "fused" (do (l/consume! st)
+                        (let [meta (when (l/consume-if! st :less)
+                                     (let [m (parse-attr st)] (l/expect! st :greater "expected '>' after fused location metadata") m))
+                              locs (l/comma-list st :lsquare :rsquare " in fused location" #(parse-location st))]
+                          (if meta (list 'fused-loc locs meta) (list 'fused-loc locs))))
+            "unknown" (do (l/consume! st) 'unknown-loc)
+            (l/wrong-token! st "expected location instance"))
+    (l/wrong-token! st "expected location instance")))

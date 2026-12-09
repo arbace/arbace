@@ -1,0 +1,323 @@
+(ns arbace.mlir.synth.memref
+  "The synthetic corpus's memref and scf family (doc/mlir/SYNTH.md): scf.for with iter_args, scf.while, scf.if with yields,
+  memref.alloc, alloca, load, store, subview, copy, cast, and the runner's printMemref* ranked and unranked, their layout a port of
+  RunnerUtils.h's printMemRef and MemRefDataPrinter at llvmorg-23.1.5 (the base address matched by {{.*}})."
+  (:require [arbace.mlir.synth.num :as n]
+            [arbace.mlir.synth.prog :as p]
+            [arbace.mlir.synth.arith :as a]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- prog [name title rules body & [decls]]
+  {:path (str "memref-scf/" name ".mlir")
+   :text (p/program {:family "memref-scf" :title title :rules rules :body body :decls decls :run :memref})})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; printMemref's text
+
+(defn- spaces [k] (apply str (repeat k " ")))
+
+(defn- mr-data
+  "MemRefDataPrinter<T>::print (RunnerUtils.h:173-193) with printFirst (156-171) and printLast (195-203)."
+  [elem rank dim offset sizes strides]
+  (if (zero? dim)
+    (elem offset)
+    (let [s0 (long (first sizes)) st (long (first strides)) rs (rest sizes) rt (rest strides)
+          sub (fn [off] (mr-data elem rank (dec dim) off rs rt))
+          first-part (str "[" (sub offset))]
+      (if (<= s0 1)
+        (str first-part "]")
+        (str first-part ", " (if (> dim 1) "\n" "")
+             (apply str (for [i (range 1 (dec s0))]
+                          (str (spaces (- rank dim -1)) (sub (+ offset (* i st))) ", " (if (> dim 1) "\n" ""))))
+             (spaces (- rank dim -1)) (sub (+ offset (* (dec s0) st))) "]")))))
+
+(defn memref-lines
+  "The CHECK lines of printMemref's output (RunnerUtils.h:44-63 printMemRefMetaData, 218-240 printMemRef) for a memref of
+  rank (count sizes) whose element at linear offset k prints as (elem k); ranked? the \"Memref \" prefix, else \"Unranked Memref \"."
+  [ranked? elem offset sizes strides]
+  (let [rank (count sizes)
+        meta (str (if ranked? "Memref " "Unranked Memref ") "base@ = {{.*}} rank = " rank " offset = " offset
+                  " sizes = [" (str/join ", " sizes) "] strides = [" (str/join ", " strides) "] data =")
+        data (str (if (zero? rank) "[" "") (mr-data elem rank rank offset sizes strides) (if (zero? rank) "]" ""))]
+    (vec (cons meta (str/split-lines data)))))
+
+(defn- check-lines [ls] (for [l ls] {:check l}))
+
+(defn- row-major-strides [sizes] (vec (reverse (reductions * 1 (reverse (rest sizes))))))
+
+(def mr-rules
+  ["RunnerUtils.h:44-63 (printMemRefMetaData), 143-203 (MemRefDataPrinter), 218-240 (printMemRef): `Unranked Memref ` or `Memref `, the metadata, ` data = `, then the elements: `[` before a dimension, `, ` between, a newline after a row's `, ` when the dimension is above 1, rank - dim + 1 spaces before each but the first, `]` after; a float as std::ostream writes it (%g, precision 6)"
+   "RunnerUtils.cpp:88-220: printMemrefI32, printMemrefI64, printMemrefF32, printMemrefF64, printMemrefInd (unranked), printMemref0dF32 ... printMemref4dF32, printMemref1dI32, printMemref1dI64, printMemref1dF64, printMemref1dInd (ranked)"])
+
+(def decls-print
+  ["func.func private @printMemrefI32(memref<*xi32>) attributes {llvm.emit_c_interface}"
+   "func.func private @printMemrefI64(memref<*xi64>) attributes {llvm.emit_c_interface}"
+   "func.func private @printMemrefF32(memref<*xf32>) attributes {llvm.emit_c_interface}"
+   "func.func private @printMemrefF64(memref<*xf64>) attributes {llvm.emit_c_interface}"
+   "func.func private @printMemrefInd(memref<*xindex>) attributes {llvm.emit_c_interface}"
+   "func.func private @printMemref0dF32(memref<f32>) attributes {llvm.emit_c_interface}"
+   "func.func private @printMemref1dF32(memref<?xf32>) attributes {llvm.emit_c_interface}"
+   "func.func private @printMemref2dF32(memref<?x?xf32>) attributes {llvm.emit_c_interface}"
+   "func.func private @printMemref3dF32(memref<?x?x?xf32>) attributes {llvm.emit_c_interface}"
+   "func.func private @printMemref1dI64(memref<?xi64>) attributes {llvm.emit_c_interface}"])
+
+(defn- fill-lines
+  "Lines that store into %NAME (a memref of type TY, row-major SIZES) the literal (lit k) at each linear index k, by constants."
+  [nm ty sizes lit elt]
+  (let [idxs (reduce (fn [acc d] (for [x acc i (range d)] (conj x i))) [[]] sizes)]
+    (apply concat
+           (for [[k ix] (map-indexed vector idxs)]
+             [(str "%" nm "v" k " = arith.constant " (lit k) " : " elt)
+              (str "memref.store %" nm "v" k ", %" nm "[" (str/join ", " (map #(str "%i" %) ix)) "] : " ty)]))))
+
+(def index-consts (for [i (range 8)] (str "%i" i " = arith.constant " i " : index")))
+
+(defn- memref-program []
+  (let [fv (fn [k] (n/round :f32 (n/fin (- (/ k 2) 1))))
+        ftext (fn [k] (n/float-print (fv k)))
+        sizes [2 3] st (row-major-strides sizes)
+        s3 [2 2 3] st3 (row-major-strides s3)
+        iv (fn [k] (- (* k 7) 20))]
+    (prog "memref" "memref.alloc, alloca, store, load, cast, subview, copy and printMemref, ranked and unranked, ranks 0 to 3"
+          (concat ["MemRefOps.td at llvmorg-23.1.5: alloc, alloca, store, load (the element at the indices), cast (ranked to unranked, static to dynamic), subview (offsets, sizes, strides into the source's layout: offset = sum offsets[k] * stride[k], strides[k] = source stride[k] * step[k]), copy (the source's elements into the target's)"]
+                  mr-rules)
+          (concat
+           index-consts
+           ;; a 2x3 f32 memref, unranked and ranked
+           ["%m = memref.alloc() : memref<2x3xf32>"]
+           (fill-lines "m" "memref<2x3xf32>" sizes #(n/float-lit :f32 (fv %)) "f32")
+           ["%u = memref.cast %m : memref<2x3xf32> to memref<*xf32>"]
+           (p/print-line "unranked 2x3 f32:")
+           ["call @printMemrefF32(%u) : (memref<*xf32>) -> ()"]
+           (check-lines (memref-lines false ftext 0 sizes st))
+           ["%d = memref.cast %m : memref<2x3xf32> to memref<?x?xf32>"]
+           (p/print-line "ranked 2x3 f32:")
+           ["call @printMemref2dF32(%d) : (memref<?x?xf32>) -> ()"]
+           (check-lines (memref-lines true ftext 0 sizes st))
+           ;; load back
+           ["%l = memref.load %m[%i1, %i2] : memref<2x3xf32>"]
+           (p/label-print "load 1,2: " "%l" "f32" (ftext 5))
+           ;; subview [0..2) x [1..3)
+           ["%sv = memref.subview %m[0, 1] [2, 2] [1, 1] : memref<2x3xf32> to memref<2x2xf32, strided<[3, 1], offset: 1>>"
+            "%su = memref.cast %sv : memref<2x2xf32, strided<[3, 1], offset: 1>> to memref<*xf32>"]
+           (p/print-line "subview 2x2 at 0,1:")
+           ["call @printMemrefF32(%su) : (memref<*xf32>) -> ()"]
+           (check-lines (memref-lines false ftext 1 [2 2] [3 1]))
+           ;; a strided subview: column 0 and 2 of each row
+           ["%sw = memref.subview %m[0, 0] [2, 2] [1, 2] : memref<2x3xf32> to memref<2x2xf32, strided<[3, 2]>>"
+            "%swu = memref.cast %sw : memref<2x2xf32, strided<[3, 2]>> to memref<*xf32>"]
+           (p/print-line "subview step 2:")
+           ["call @printMemrefF32(%swu) : (memref<*xf32>) -> ()"]
+           (check-lines (memref-lines false ftext 0 [2 2] [3 2]))
+           ;; a rank-reducing subview: row 1
+           ["%row = memref.subview %m[1, 0] [1, 3] [1, 1] : memref<2x3xf32> to memref<3xf32, strided<[1], offset: 3>>"
+            "%rowu = memref.cast %row : memref<3xf32, strided<[1], offset: 3>> to memref<*xf32>"]
+           (p/print-line "subview row 1:")
+           ["call @printMemrefF32(%rowu) : (memref<*xf32>) -> ()"]
+           (check-lines (memref-lines false ftext 3 [3] [1]))
+           ;; copy the subview into a fresh 2x2 and print it ranked
+           ["%cp = memref.alloc() : memref<2x2xf32>"
+            "memref.copy %sv, %cp : memref<2x2xf32, strided<[3, 1], offset: 1>> to memref<2x2xf32>"
+            "%cpd = memref.cast %cp : memref<2x2xf32> to memref<?x?xf32>"]
+           (p/print-line "copy of the subview:")
+           ["call @printMemref2dF32(%cpd) : (memref<?x?xf32>) -> ()"]
+           (check-lines (memref-lines true (fn [k] (ftext ([1 2 4 5] k))) 0 [2 2] [2 1]))
+           ;; a 2x2x3 i32 memref
+           ["%t = memref.alloc() : memref<2x2x3xi32>"]
+           (fill-lines "t" "memref<2x2x3xi32>" s3 #(str (iv %)) "i32")
+           ["%tu = memref.cast %t : memref<2x2x3xi32> to memref<*xi32>"]
+           (p/print-line "unranked 2x2x3 i32:")
+           ["call @printMemrefI32(%tu) : (memref<*xi32>) -> ()"]
+           (check-lines (memref-lines false #(str (iv %)) 0 s3 st3))
+           ;; rank 0, alloca
+           ["%z = memref.alloca() : memref<f32>"
+            (str "%zv = arith.constant " (n/float-lit :f32 (n/fin -3/4)) " : f32")
+            "memref.store %zv, %z[] : memref<f32>"]
+           (p/print-line "ranked 0-d f32:")
+           ["call @printMemref0dF32(%z) : (memref<f32>) -> ()"]
+           (check-lines (memref-lines true (fn [_] "-0.75") 0 [] []))
+           ;; 1-D i64 and index, a 1x1x1 f32
+           ["%q = memref.alloc() : memref<4xi64>"]
+           (fill-lines "q" "memref<4xi64>" [4] #(str ([9223372036854775807 -9223372036854775808 0 -1] %)) "i64")
+           ["%qd = memref.cast %q : memref<4xi64> to memref<?xi64>"]
+           (p/print-line "ranked 1-D i64:")
+           ["call @printMemref1dI64(%qd) : (memref<?xi64>) -> ()"]
+           (check-lines (memref-lines true #(str ([9223372036854775807 -9223372036854775808 0 -1] %)) 0 [4] [1]))
+           ["%x = memref.alloc() : memref<3xindex>"]
+           (fill-lines "x" "memref<3xindex>" [3] #(str ([0 5 -1] %)) "index")
+           ["%xu = memref.cast %x : memref<3xindex> to memref<*xindex>"]
+           (p/print-line "unranked index:")
+           ["call @printMemrefInd(%xu) : (memref<*xindex>) -> ()"]
+           (check-lines (memref-lines false #(str ([0 5 18446744073709551615] %)) 0 [3] [1]))
+           ["%o = memref.alloc() : memref<1x1x1xf32>"
+            "%ov = arith.constant 1.0e+10 : f32"
+            "memref.store %ov, %o[%i0, %i0, %i0] : memref<1x1x1xf32>"
+            "%od = memref.cast %o : memref<1x1x1xf32> to memref<?x?x?xf32>"]
+           (p/print-line "ranked 1x1x1 f32:")
+           ["call @printMemref3dF32(%od) : (memref<?x?x?xf32>) -> ()"]
+           (check-lines (memref-lines true (fn [_] "1e+10") 0 [1 1 1] [1 1 1]))
+           ["%f = memref.alloc() : memref<3x2xf64>"]
+           (fill-lines "f" "memref<3x2xf64>" [3 2] #(n/float-lit :f64 (n/fin (/ (- % 3) 8))) "f64")
+           ["%fu = memref.cast %f : memref<3x2xf64> to memref<*xf64>"]
+           (p/print-line "unranked 3x2 f64:")
+           ["call @printMemrefF64(%fu) : (memref<*xf64>) -> ()"]
+           (check-lines (memref-lines false #(n/float-print (n/fin (/ (- % 3) 8))) 0 [3 2] [2 1]))
+           ["memref.dealloc %m : memref<2x3xf32>" "memref.dealloc %cp : memref<2x2xf32>" "memref.dealloc %t : memref<2x2x3xi32>"
+            "memref.dealloc %q : memref<4xi64>" "memref.dealloc %x : memref<3xindex>" "memref.dealloc %o : memref<1x1x1xf32>"
+            "memref.dealloc %f : memref<3x2xf64>"])
+          decls-print)))
+
+(defn- collatz [x] (loop [x x k 0] (if (= x 1) k (recur (if (even? x) (quot x 2) (inc (* 3 x))) (inc k)))))
+(defn- gcd [a b] (if (zero? b) a (recur b (mod a b))))
+
+(defn- scf-program []
+  (let [fib (fn [k] (first (nth (iterate (fn [[a b]] [b (n/s 32 (+ a b))]) [0 1]) k)))
+        fact (fn [k] (n/s 64 (reduce *' 1 (range 1 (inc k)))))]
+    (prog "scf" "scf.for with iter_args, scf.while, scf.if with yields, nested loops writing a memref"
+          ["SCFOps.td at llvmorg-23.1.5: for (the induction variable from the lower bound by the step while below the upper bound, signed; iter_args carried, the results the last yielded or the inits when no iteration runs), while (the before region's condition and forwarded values; the results the forwarded values when the condition is false), if (the yielded values of the branch taken)"
+           a/print-rule-int a/print-rule-float]
+          (concat
+           ["%c0 = arith.constant 0 : index" "%c1 = arith.constant 1 : index" "%c2 = arith.constant 2 : index"
+            "%c4 = arith.constant 4 : index" "%c5 = arith.constant 5 : index" "%c10 = arith.constant 10 : index"
+            "%c17 = arith.constant 17 : index"
+            "%z32 = arith.constant 0 : i32" "%o32 = arith.constant 1 : i32" "%o64 = arith.constant 1 : i64"
+            "%zf = arith.constant 0.0 : f32"]
+           ;; the iterations printed: 2, 6, 10, 14
+           ["scf.for %i = %c2 to %c17 step %c4 {" "  vector.print %i : index" "}"]
+           (for [i [2 6 10 14]] {:check (str i)})
+           ;; sum of 0..9 as i32
+           ["%sum = scf.for %i = %c0 to %c10 step %c1 iter_args(%acc = %z32) -> (i32) {"
+            "  %ii = arith.index_cast %i : index to i32"
+            "  %n = arith.addi %acc, %ii : i32"
+            "  scf.yield %n : i32"
+            "}"]
+           (p/label-print "sum 0..9: " "%sum" "i32" "45")
+           ;; no iteration: the init
+           ["%none = scf.for %i = %c5 to %c2 step %c1 iter_args(%acc = %o32) -> (i32) {"
+            "  %n = arith.addi %acc, %acc : i32"
+            "  scf.yield %n : i32"
+            "}"]
+           (p/label-print "no iteration: " "%none" "i32" "1")
+           ;; fib with two iter_args, 47 steps (i32 wraps)
+           ["%c47 = arith.constant 47 : index"
+            "%fa, %fb = scf.for %i = %c0 to %c47 step %c1 iter_args(%a = %z32, %b = %o32) -> (i32, i32) {"
+            "  %s = arith.addi %a, %b : i32"
+            "  scf.yield %b, %s : i32, i32"
+            "}"]
+           (p/label-print "fib 47: " "%fa" "i32" (str (fib 47)))
+           (p/label-print "fib 48: " "%fb" "i32" (str (fib 48)))
+           ;; factorial 25 as i64 (wraps)
+           ["%c26 = arith.constant 26 : index"
+            "%fact = scf.for %i = %c1 to %c26 step %c1 iter_args(%acc = %o64) -> (i64) {"
+            "  %ii = arith.index_cast %i : index to i64"
+            "  %n = arith.muli %acc, %ii : i64"
+            "  scf.yield %n : i64"
+            "}"]
+           (p/label-print "25! mod 2^64: " "%fact" "i64" (str (fact 25)))
+           ;; f32 sum of halves (exact)
+           ["%half = arith.constant 0.5 : f32"
+            "%fs = scf.for %i = %c0 to %c17 step %c1 iter_args(%acc = %zf) -> (f32) {"
+            "  %n = arith.addf %acc, %half : f32"
+            "  scf.yield %n : f32"
+            "}"]
+           (p/label-print "17 halves: " "%fs" "f32" "8.5")
+           ;; while: collatz steps of 27
+           ["%x27 = arith.constant 27 : i64" "%z64 = arith.constant 0 : i64" "%two64 = arith.constant 2 : i64" "%three64 = arith.constant 3 : i64"
+            "%cx, %ck = scf.while (%x = %x27, %k = %z64) : (i64, i64) -> (i64, i64) {"
+            "  %more = arith.cmpi ne, %x, %o64 : i64"
+            "  scf.condition(%more) %x, %k : i64, i64"
+            "} do {"
+            "^bb0(%x: i64, %k: i64):"
+            "  %r = arith.remui %x, %two64 : i64"
+            "  %even = arith.cmpi eq, %r, %z64 : i64"
+            "  %nx = scf.if %even -> (i64) {"
+            "    %h = arith.divui %x, %two64 : i64"
+            "    scf.yield %h : i64"
+            "  } else {"
+            "    %t = arith.muli %x, %three64 : i64"
+            "    %t1 = arith.addi %t, %o64 : i64"
+            "    scf.yield %t1 : i64"
+            "  }"
+            "  %nk = arith.addi %k, %o64 : i64"
+            "  scf.yield %nx, %nk : i64, i64"
+            "}"]
+           (p/label-print "collatz 27 steps: " "%ck" "i64" (str (collatz 27)))
+           ;; while: gcd, and a while that never runs its body
+           ["%g1 = arith.constant 1071 : i32" "%g2 = arith.constant 462 : i32"
+            "%ga, %gb = scf.while (%a = %g1, %b = %g2) : (i32, i32) -> (i32, i32) {"
+            "  %nz = arith.cmpi ne, %b, %z32 : i32"
+            "  scf.condition(%nz) %a, %b : i32, i32"
+            "} do {"
+            "^bb0(%a: i32, %b: i32):"
+            "  %r = arith.remsi %a, %b : i32"
+            "  scf.yield %b, %r : i32, i32"
+            "}"]
+           (p/label-print "gcd 1071 462: " "%ga" "i32" (str (gcd 1071 462)))
+           ["%w = scf.while (%a = %o32) : (i32) -> i32 {"
+            "  %f = arith.cmpi slt, %a, %z32 : i32"
+            "  scf.condition(%f) %a : i32"
+            "} do {"
+            "^bb0(%a: i32):"
+            "  scf.yield %a : i32"
+            "}"]
+           (p/label-print "while never: " "%w" "i32" "1")
+           ;; if with two yields, nested if
+           ["%m7 = arith.constant -7 : i32" "%p3 = arith.constant 3 : i32"]
+           (apply concat
+                  (for [[k v] [[0 -7] [1 3] [2 0]]]
+                    (concat
+                     [(str "%v" k " = arith.constant " v " : i32")
+                      (str "%neg" k " = arith.cmpi slt, %v" k ", %z32 : i32")
+                      (str "%abs" k ", %sg" k " = scf.if %neg" k " -> (i32, i32) {")
+                      (str "  %n = arith.subi %z32, %v" k " : i32")
+                      "  %mo = arith.constant -1 : i32"
+                      "  scf.yield %n, %mo : i32, i32"
+                      "} else {"
+                      (str "  %iz = arith.cmpi eq, %v" k ", %z32 : i32")
+                      "  %s = scf.if %iz -> (i32) {"
+                      "    scf.yield %z32 : i32"
+                      "  } else {"
+                      "    scf.yield %o32 : i32"
+                      "  }"
+                      (str "  scf.yield %v" k ", %s : i32, i32")
+                      "}"]
+                     (p/label-print (str "abs " v ": ") (str "%abs" k) "i32" (str (Math/abs (long v))))
+                     (p/label-print (str "sign " v ": ") (str "%sg" k) "i32" (str (Long/signum (long v)))))))
+           ;; if without results: prints only on its branch
+           ["%t1 = arith.cmpi sgt, %p3, %z32 : i32"
+            "scf.if %t1 {" "  vector.print str \"taken\\n\"" "}"
+            "%t2 = arith.cmpi sgt, %m7, %z32 : i32"
+            "scf.if %t2 {" "  vector.print str \"not taken\\n\"" "}"]
+           [{:check "taken"}]
+           ;; nested loops writing a 3x4 table into a memref, its sums by row
+           ["%c3 = arith.constant 3 : index"
+            "%tab = memref.alloc() : memref<3x4xi32>"
+            "scf.for %i = %c0 to %c3 step %c1 {"
+            "  scf.for %j = %c0 to %c4 step %c1 {"
+            "    %ii = arith.index_cast %i : index to i32"
+            "    %jj = arith.index_cast %j : index to i32"
+            "    %t10 = arith.constant 10 : i32"
+            "    %p = arith.muli %ii, %t10 : i32"
+            "    %q = arith.subi %p, %jj : i32"
+            "    memref.store %q, %tab[%i, %j] : memref<3x4xi32>"
+            "  }"
+            "}"
+            "%tu = memref.cast %tab : memref<3x4xi32> to memref<*xi32>"]
+           (p/print-line "table:")
+           ["call @printMemrefI32(%tu) : (memref<*xi32>) -> ()"]
+           (check-lines (memref-lines false (fn [k] (str (- (* 10 (quot k 4)) (mod k 4)))) 0 [3 4] [4 1]))
+           ["scf.for %i = %c0 to %c3 step %c1 {"
+            "  %rs = scf.for %j = %c0 to %c4 step %c1 iter_args(%acc = %z32) -> (i32) {"
+            "    %e = memref.load %tab[%i, %j] : memref<3x4xi32>"
+            "    %n = arith.addi %acc, %e : i32"
+            "    scf.yield %n : i32"
+            "  }"
+            "  vector.print %rs : i32"
+            "}"]
+           (for [i (range 3)] {:check (str (reduce + (for [j (range 4)] (- (* 10 i) j))))})
+           ["memref.dealloc %tab : memref<3x4xi32>"])
+          ["func.func private @printMemrefI32(memref<*xi32>) attributes {llvm.emit_c_interface}"])))
+
+(defn programs [] [(memref-program) (scf-program)])

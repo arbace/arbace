@@ -1,0 +1,1563 @@
+(ns arbace.mlir.verify
+  "MLIR's structural verification over the forms (doc/mlir/VERIFY.md; doc/mlir/MLIR-SURVEY.md §6.3, ML6), at llvmorg-23.1.5:
+
+  - the parser's name resolution (mlir/lib/AsmParser/Parser.cpp's OperationParser): the SSA name scopes (pushSSANameScope,
+    popSSANameScope, the isolated scopes), resolveSSAUse and addDefinition with their errors (`use of value '%x' expects
+    different type than prior uses`, `redefinition of SSA value`, `definition of SSA value '%x#0' has type`, `reference to
+    invalid result number`, `region entry argument '%x' is already in use`), the blocks' forward references (`reference to
+    an undefined block`), parseGenericOperation's `operation being parsed with an unregistered dialect` and `successors in
+    non-terminator`, then finalize's `use of undeclared SSA value name` (sorted) and its deferred location aliases; the
+    parse's first error ends it, as Parser::emitError's failure does;
+  - the verifier (mlir/lib/IR/Verifier.cpp's OperationVerifier) on the parse's temporary builtin.module: its walk
+    (verifyOnEntrance and verifyOnExit of ops and blocks, the IsolatedFromAbove ops verified at their parent's exit, each of
+    them), the terminator and successor rules, graph regions, entry block predecessors, the token values, the unregistered
+    ops' rules, and the dominance pass (verifyDominanceOfContainedRegions, diagnoseInvalidOperandDominance) over
+    mlir/lib/IR/Dominance.cpp's properlyDominatesImpl with a dominator tree of each multi-block region;
+  - a registered op's invariants in OpDefinitionsGen's genTraits order: the size traits (OpTrait::impl::verifyZeroOperands
+    and the rest, mlir/lib/IR/Operation.cpp), the structural traits (SingleBlock, HasParent, ParentOneOf, HasAncestor,
+    NoRegionArguments, AttrSizedOperandSegments, AttrSizedResultSegments; mlir/include/mlir/IR/OpDefinition.h), OpInvariants
+    (`op-invariants-hook`: track K's arbace.mlir.verify-ods/verify-op, the generated verifyInvariantsImpl; its refusals kept,
+    a diagnostic after one marked :after-refusal; without it the required attributes alone), the other traits that verify (IsTerminator,
+    the Same* type traits, ResultsAreFloatLike, the Symbol interface's verify, mlir/include/mlir/IR/SymbolInterfaces.td and
+    detail::verifySymbol), then the op's verify(): builtin.module's (mlir/lib/IR/BuiltinDialect.cpp) and the ports' (a
+    registration's :verify, arbace.repr.mlir.asm/register-op!); at exit the region traits SingleBlockImplicitTerminator,
+    IsIsolatedFromAbove and SymbolTable (detail::verifySymbolTable, mlir/lib/IR/SymbolTable.cpp);
+  - --no-implicit-module's container (mlir/include/mlir/Parser/Parser.h, constructContainerOpForParserIfNecessary);
+  - the parse-time ODS checks of each op as it is made, in parse order (track K's: setPropertiesFromAttr, verifyInherentAttrs,
+    a declarative format's type resolution), the first failure ending the parse.
+
+  Each diagnostic is MLIR's message at MLIR's location: an op's the line and column of its name (getEncodedSourceLocation at
+  the name token) or its trailing `loc(...)`; an op a custom parser built (implicit) its parent's; a block argument its name's.
+  The reader puts the positions on the forms as metadata {:mlir/at OFFSET} (an offset in the section's text)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.print :as pr]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.mlir.corpus.split :as split]
+            [arbace.mlir.verify-ods :as vo])
+  (:import [java.util ArrayList HashMap HashSet IdentityHashMap LinkedHashMap List]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the context: positions, aliases, diagnostics
+
+(defn- at-of [x] (when-let [m (meta x)] (:mlir/at m)))
+
+(defn- file-lc
+  "The file's [line col] (1-based) of the section offset `p`."
+  [c ^long p]
+  (let [^longs nls (:nls c) fp (+ (long (:start c)) p)
+        ln (split/line-at nls fp)
+        ls (if (= ln 1) 0 (inc (aget nls (- ln 2))))]
+    [ln (inc (- fp ls))]))
+
+(defn- pos-loc
+  "The location of the section offset `p`: {:file :line :col}, {:unknown true} without a position."
+  [c p]
+  (if (and p (:nls c))
+    (let [[ln col] (file-lc c p)] {:file (:name c) :line ln :col col})
+    {:unknown true}))
+
+(defn- resolve-alias [c x]
+  (loop [x x n 0]
+    (if (and (seq? x) (< n 64))
+      (case (first x)
+        type-alias (if-let [v (get (:type-aliases c) (second x))] (recur v (inc n)) x)
+        attr-alias (if-let [v (get (:attr-aliases c) (second x))] (recur v (inc n)) x)
+        x)
+      x)))
+
+(defn- unique-form
+  "The spellings MLIR's uniquing makes one object: a StridedLayoutAttr's offset 0 written or not (AttributeParser.cpp,
+  parseStridedLayoutAttr: absent is 0); a memref's memory space 0 dropped (BuiltinTypes.cpp:634, skipDefaultMemorySpace),
+  an integer memory space's type i64 written or not (an untyped integer attribute is i64), its identity affine map layout
+  dropped (BuiltinTypes.cpp:656, MemRefType::get: no layout is the identity map)."
+  [x]
+  (cond
+    (and (= 'strided (first x)) (= 3 (count x)) (= 0 (nth x 2))) (with-meta (list 'strided (second x)) (meta x))
+    (and (= 'memref (first x)) (> (count x) 3))
+    (let [[_ dims elt & more] x
+          rank (if (vector? dims) (count dims) -1)
+          identity? (fn [a] (and (seq? a) (= 'affine-map (first a)) (= rank (second a)) (= 0 (nth a 2 nil))
+                                 (= (nth a 3 nil) (mapv #(symbol (str "d" %)) (range rank)))))
+          int0? (fn [a] (and (seq? a) (= 'int (first a)) (= 0 (second a))))
+          more (keep (fn [a] (cond (identity? a) nil
+                                   (int0? a) nil
+                                   (and (seq? a) (= 'int (first a)) (= 2 (count a))) (list 'int (second a) 'i64)
+                                   :else a))
+                     more)]
+      (with-meta (apply list 'memref dims elt more) (meta x)))
+    :else x))
+
+(defn canon
+  "A type or attribute with every alias replaced by its value, throughout, and the spellings MLIR uniques to one object made
+  one (unique-form): two spellings of a type through aliases or defaults are the same object."
+  [c x]
+  (let [x (resolve-alias c x)]
+    (cond (seq? x) (unique-form (with-meta (apply list (map #(canon c %) x)) (meta x)))
+          (vector? x) (mapv #(canon c %) x)
+          (map? x) (into {} (map (fn [[k v]] [k (canon c v)])) x)
+          :else x)))
+
+(defn- loc-value
+  "A location form (aliases followed) as a diagnostic's location: {:file :line :col} for its first FileLineColLoc
+  (Location::findInstanceOf, a pre-order walk), else {:text \"loc(...)\"} (the `LOC: MSG` prefix of an unknown place)."
+  [c lf]
+  (let [lf (canon c lf)
+        find (fn find [x]
+               (when (seq? x)
+                 (case (first x)
+                   file-loc (let [[_ f ln col] x] {:file f :line (long (or ln 0)) :col (long (or col 0))})
+                   name-loc (find (nth x 2 nil))
+                   callsite-loc (or (find (nth x 1 nil)) (find (nth x 2 nil)))
+                   fused-loc (some find (second x))
+                   loc (find (second x))
+                   nil)))]
+    (or (find lf)
+        {:text (str "loc(" (try (pr/loc-str lf) (catch Exception _ (pr-str lf))) ")")})))
+
+(defn- diag
+  "A diagnostic at `loc` in arbace.mlir.diag's shape {:severity :line :col :message} (:file for another file, :loc-text for a
+  location without a file position)."
+  [c severity loc msg]
+  (cond (:line loc) (cond-> {:severity severity :line (:line loc) :col (:col loc) :message msg}
+                      (not= (:file loc) (:name c)) (assoc :file (:file loc)))
+        (:text loc) {:severity severity :line nil :loc-text (:text loc) :message msg}
+        :else {:severity severity :line nil :message msg}))
+
+(defn- emit!
+  "Records an error at `loc` and its notes [[loc msg] ...] (a note's nil loc: the error's), in order; false."
+  [c loc msg & notes]
+  (let [^ArrayList out (:diags c)
+        mark (fn [d] (if (some-> ^ArrayList (:refusals c) .isEmpty not) (assoc d :after-refusal true) d))]
+    (.add out (mark (diag c :error loc msg)))
+    (doseq [[nl nm] notes] (.add out (mark (diag c :note (or nl loc) nm))))
+    false))
+
+(defn- fatal! [] (throw (ex-info "mlir parse error" {::fatal true})))
+
+(defn- perror! [c loc msg & notes] (apply emit! c loc msg notes) (fatal!))
+
+(defn- type-str ^String [t] (try (pr/type-str t) (catch Exception _ (pr-str t))))
+(defn- attr-str ^String [a] (try (pr/attr-str a) (catch Exception _ (pr-str a))))
+(defn- type-arg
+  "A Type streamed into a diagnostic: DiagnosticArgument's print quotes it (Diagnostics.cpp, DiagnosticArgument::print)."
+  ^String [t] (str "'" (type-str t) "'"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the ODS table: registration and traits
+
+(def unknown-op-dialects
+  "The dialects whose constructor calls allowUnknownOperations() at the pin: LLVMDialect.cpp, NVVMDialect.cpp,
+  ROCDLDialect.cpp, Shape.cpp, SPIRVDialect.cpp and test/lib/Dialect/Test/TestDialect.cpp."
+  #{"llvm" "nvvm" "rocdl" "shape" "spirv" "test"})
+
+(defn- dialect-of ^String [^String n] (let [i (.indexOf n ".")] (if (neg? i) n (subs n 0 i))))
+
+(defn- referenced-dialect
+  "An op name's dialect as OperationName::getDialect has it, StringAttr::getReferencedDialect (StringAttrStorage::initialize,
+  MLIRContext.cpp:1170-1175): the part before the first `.` when both parts are non-empty, else nil (`\"index\"()` has no
+  dialect; parseGenericOperation's own check splits it as dialect-of does)."
+  [^String n]
+  (let [i (.indexOf n ".")] (when (and (pos? i) (< (inc i) (.length n))) (subs n 0 i))))
+
+(defn registered-dialect?
+  "A dialect mlir-opt registers (MLIRContext::getOrLoadDialect succeeds): the ODS table's dialects."
+  [^String d] (contains? (:dialect-index (asm/ods)) d))
+
+(def ^:private dynamic-ops
+  "The test dialect's ops defined at run time (test/lib/Dialect/Test/TestDialect.cpp:239-303, DynamicOpDefinition::get):
+  registered, with no ODS record; their traits (DynamicOpTraits) and their verifyFn (their regionVerifyFn all succeed)."
+  {"test.dynamic_generic" {:traits []}
+   "test.dynamic_terminator" {:traits [{:kind :native :name "::mlir::OpTrait::IsTerminator"}]}
+   "test.dynamic_noterminator" {:traits [{:kind :native :name "::mlir::OpTrait::NoTerminator"}]}
+   "test.dynamic_one_operand_two_results" {:traits [] :verify :one-operand-two-results}
+   "test.dynamic_custom_parser_printer" {:traits [] :verify :no-operands-no-results}})
+
+(defn registered-op? [^String n] (or (some? (asm/op-def n)) (contains? dynamic-ops n)))
+
+(def ^:private T "::mlir::OpTrait::")
+
+(defn- static-token?
+  "A declared operand or result whose constraint's C++ type is ::mlir::TokenType (Variadic, Optional and VariadicOfVariadic
+  keep their type's cppType, CommonTypeConstraints.td:126-147)."
+  [v]
+  (let [inner (loop [^String c (str (:constraint v))]
+                (if-let [[_ x] (re-matches #"(?:VariadicOfVariadic|Variadic|Optional)<(.*)>" c)]
+                  (recur (.replaceAll ^String x ",\\s*\"[^\"]*\"\\s*$" ""))
+                  c))]
+    (= "::mlir::TokenType" (:cpp-type (asm/constraint inner)))))
+
+(def ^:private derived-traits
+  "The traits OpDefinitionsGen adds to an op's class beyond its record's (OpDefinitionsGen.cpp:4167-4178): TokenConsumerTrait
+  when an operand is statically a token, TokenProducerTrait when a result is (`test.token.produce`'s `Token` result)."
+  (memoize
+   (fn [^String n]
+     (when-let [d (asm/op-def n)]
+       (cond-> []
+         (some static-token? (:operands d)) (conj {:name (str T "TokenConsumerTrait")})
+         (some static-token? (:results d)) (conj {:name (str T "TokenProducerTrait")}))))))
+
+(defn- trait-list [^String n]
+  (concat (or (:traits (asm/op-def n)) (:traits (dynamic-ops n))) (derived-traits n)))
+
+(defn has-trait?
+  "Operation::hasTrait for the trait whose C++ name starts with `prefix`; false for an unregistered op."
+  [^String n ^String prefix]
+  (boolean (some #(.startsWith (str (:name %)) prefix) (trait-list n))))
+
+(def ^:private cpp-index
+  (delay (into {} (map (fn [o] [(str (:cpp-namespace o) "::" (:cpp-class o)) (:name o)])) (:ops (asm/ods)))))
+
+(defn- cpp-class->op
+  "The op name of the C++ class `cls` as a trait of an op in namespace `ns` writes it (C++'s lookup: `ns::cls`, then each
+  enclosing namespace's), else `cls`."
+  ^String [^String ns ^String cls]
+  (or (if (.startsWith cls "::")
+        (get @cpp-index cls)
+        (let [parts (vec (remove empty? (.split (or ns "") "::")))]
+          (some (fn [k] (get @cpp-index (str "::" (apply str (interpose "::" (concat (take k parts) [cls]))))))
+                (range (count parts) -1 -1))))
+      cls))
+
+(defn- template-args
+  "The names inside a trait's template brackets: `HasParent<A, B>::Impl` -> [\"A\" \"B\"]."
+  [^String s]
+  (let [i (.indexOf s "<") j (.lastIndexOf s ">")]
+    (when (and (pos? i) (> j i))
+      (mapv #(.trim ^String %) (.split (subs s (inc i) j) ",")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the IR: ops, blocks, regions and values by index
+
+(defn- add! ^long [^ArrayList xs x] (.add xs x) (dec (.size xs)))
+(defn- getx [^ArrayList xs ^long i] (.get xs (int i)))
+(defn- updx! [^ArrayList xs ^long i f & args] (.set xs (int i) (apply f (.get xs (int i)) args)))
+
+(defn- new-ir [] {:ops (ArrayList.) :blocks (ArrayList.) :regions (ArrayList.) :vals (ArrayList.) :replaced (HashMap.)})
+
+(defn- real-val
+  "A value once its forward reference's placeholder was replaced by the definition (replaceAllUsesWith)."
+  ^long [ir ^long v]
+  (let [^HashMap r (:replaced ir)]
+    (loop [v v] (if-let [w (.get r v)] (recur (long w)) v))))
+
+(defn- op [ir ^long o] (getx (:ops ir) o))
+(defn- blk [ir ^long b] (getx (:blocks ir) b))
+(defn- reg [ir ^long r] (getx (:regions ir) r))
+(defn- vinfo [ir ^long v] (getx (:vals ir) (real-val ir v)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; types
+
+(defn- fn-parts [c t] (let [t (canon c t)] (if (and (seq? t) (= 'fn (first t))) [(vec (second t)) (vec (nth t 2))] [[] []])))
+
+(def ^:private shaped-dialect-types
+  "The dialect types whose definition lists ShapedTypeInterface at the pin, [dialect mnemonic]: their shape and element type
+  are their parameters `shape` and `elementType`, their hasRank true (EmitCTypes.td:39, XeGPUTypes.td:54 and :187, X86.td:701,
+  test/lib's TestTypeDefs.td:453 and :474)."
+  #{["emitc" "array"] ["xegpu" "tensor_desc"] ["xegpu" "mem_desc"] ["x86" "amx.tile"] ["test" "test_tensor"] ["test" "test_memref"]})
+
+(defn- builtin-shaped? [t] (and (seq? t) (contains? '#{vector tensor memref} (first t))))
+(defn- dialect-shaped?
+  "A dialect type of ShapedTypeInterface the reader parsed: (dialect-type D M {:shape [...] :elementType T ...})."
+  [t]
+  (and (seq? t) (= 'dialect-type (first t)) (contains? shaped-dialect-types [(nth t 1 nil) (nth t 2 nil)])
+       (let [p (nth t 3 nil)] (and (map? p) (contains? p :shape) (contains? p :elementType)))))
+(defn- opaque-shaped?
+  "A dialect type of ShapedTypeInterface the reader keeps as text: its shape is not known."
+  [t]
+  (and (seq? t) (contains? '#{opaque-type dialect-type} (first t)) (not (dialect-shaped? t))
+       (let [d (nth t 1 nil) m (nth t 2 nil)]
+         (and (string? m) (contains? shaped-dialect-types [d (let [i (.indexOf ^String m "<")] (if (neg? i) m (subs m 0 i)))])))))
+;; mlir::ShapedType (dyn_cast<ShapedType>): the builtin vector, tensor and memref types and the dialect types above
+(defn- shaped? [t] (or (builtin-shaped? t) (dialect-shaped? t)))
+(defn- element-type-or-self [t] (cond (builtin-shaped? t) (nth t 2) (dialect-shaped? t) (:elementType (nth t 3)) :else t))
+(defn- ranked? [t] (or (and (builtin-shaped? t) (vector? (second t))) (dialect-shaped? t)))
+(defn- shape [t] (if (dialect-shaped? t) (vec (:shape (nth t 3))) (mapv #(if (vector? %) (first %) %) (second t))))
+(defn- scalable-vector? [t] (and (seq? t) (= 'vector (first t)) (boolean (some vector? (second t)))))
+(defn- tensor-encoding [t] (when (and (ranked? t) (= 'tensor (first t))) (nth t 3 nil)))
+
+(defn- compatible-shape?
+  "mlir::verifyCompatibleShape(type1, type2) (mlir/lib/IR/TypeUtilities.cpp)."
+  [a b]
+  (let [sa (shaped? a) sb (shaped? b)]
+    (cond (and (not sa) (not sb)) true
+          (not (and sa sb)) false
+          (or (not (ranked? a)) (not (ranked? b))) true
+          :else (let [x (shape a) y (shape b)]
+                  (and (= (count x) (count y)) (every? true? (map (fn [p q] (or (= '? p) (= '? q) (= p q))) x y)))))))
+
+(defn- compatible-shapes?
+  "mlir::verifyCompatibleShapes(TypeRange)."
+  [ts]
+  (let [ts (vec ts)]
+    (cond (not-any? shaped? ts) true
+          (not (every? shaped? ts)) false
+          (and (some scalable-vector? ts) (some (complement scalable-vector?) ts)) false
+          :else (let [rk (filter ranked? ts)]
+                  (or (empty? rk)
+                      (and (apply = (map #(count (shape %)) rk))
+                           (every? (fn [i] (let [ds (remove #(= '? %) (map #(nth (shape %) i) rk))] (or (empty? ds) (apply = ds))))
+                                   (range (count (shape (first rk)))))))))))
+
+(defn- tensor-or-vector-element [t]
+  (if (and (seq? t) (contains? '#{vector tensor} (first t))) (nth t 2) t))
+
+(def ^:private float-types
+  '#{bf16 f16 tf32 f32 f64 f80 f128 f8E5M2 f8E4M3 f8E4M3FN f8E5M2FNUZ f8E4M3FNUZ f8E4M3B11FNUZ f8E3M4 f8E8M0FNU f6E2M3FN
+     f6E3M2FN f4E2M1FN})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the parser's name resolution (Parser.cpp's OperationParser), on the forms in their order
+
+(defn- ssa-parts
+  "`%x#2` -> [\"%x\" 2]; `%x` -> [\"%x\" 0]."
+  [s]
+  (let [n (name s) i (.indexOf n "#")]
+    (if (neg? i) [n 0] [(subs n 0 i) (Long/parseLong (subs n (inc i)))])))
+
+(defn- result-groups
+  "A result list's [name count at]: `%x:3` three results under `%x`."
+  [results]
+  (map (fn [r] (let [n (name r) i (.indexOf n ":")]
+                 (if (neg? i) [n 1 (at-of r)] [(subs n 0 i) (Long/parseLong (subs n (inc i))) (at-of r)])))
+       results))
+
+(defn- scope-push!
+  "pushSSANameScope: a block scope, and a definitions scope (in a new isolated scope when `isolated`)."
+  [st isolated]
+  (let [^ArrayList iso (:iso st)]
+    (.add ^ArrayList (:block-scopes st) (HashMap.))
+    (.add ^ArrayList (:block-fwd st) (LinkedHashMap.))
+    (when isolated (.add iso {:values (HashMap.) :defs (ArrayList.)}))
+    (.add ^ArrayList (:defs (.get iso (dec (.size iso)))) (HashSet.))))
+
+(defn- scope-pop!
+  "popSSANameScope: the scope's blocks referenced and never defined are errors (by place); its definitions dropped."
+  [c st]
+  (let [^ArrayList iso (:iso st) ^ArrayList fwds (:block-fwd st)
+        ^LinkedHashMap f (.remove fwds (int (dec (.size fwds))))]
+    (when-not (.isEmpty f)
+      (doseq [p (sort (map #(or % -1) (vals f)))]
+        (emit! c (pos-loc c (when-not (neg? (long p)) p)) "reference to an undefined block"))
+      (fatal!))
+    (let [s (.get iso (dec (.size iso))) ^ArrayList defs (:defs s)]
+      (if (= 1 (.size defs))
+        (.remove iso (int (dec (.size iso))))
+        (let [^HashSet d (.remove defs (int (dec (.size defs)))) ^HashMap vs (:values s)]
+          (doseq [n d] (.remove vs n)))))
+    (let [^ArrayList bs (:block-scopes st)] (.remove bs (int (dec (.size bs)))))))
+
+(defn- entries ^ArrayList [st ^String n]
+  (let [^ArrayList iso (:iso st) ^HashMap vs (:values (.get iso (dec (.size iso))))]
+    (or (.get vs n) (let [e (ArrayList.)] (.put vs n e) e))))
+
+(defn- entry [^ArrayList e ^long k] (when (< k (.size e)) (.get e (int k))))
+(defn- ensure-size! [^ArrayList e ^long n] (while (< (.size e) n) (.add e nil)))
+(defn- placeholder? [ir v] (boolean (:placeholder (getx (:vals ir) v))))
+
+(defn- resolve-use!
+  "OperationParser::resolveSSAUse of the use `u` (a symbol with its position) with the type `t`: its value, a forward
+  reference's placeholder when not defined yet."
+  [c st ir u t]
+  (let [[n k] (ssa-parts u)
+        p (at-of u)
+        e (entries st n)]
+    (if-let [{:keys [v at]} (entry e k)]
+      (let [vt (:type (getx (:vals ir) v))]
+        (if (or (nil? t) (nil? vt) (= vt t))
+          v
+          (perror! c (pos-loc c p) (str "use of value '" n "' expects different type than prior uses: " (type-arg t) " vs " (type-arg vt))
+                   [(pos-loc c at) "prior use here"])))
+      (do (ensure-size! e (inc k))
+          (when-let [e0 (entry e 0)]
+            (when-not (placeholder? ir (:v e0))
+              (perror! c (pos-loc c p) "reference to invalid result number")))
+          (let [v (add! (:vals ir) {:placeholder true :type t :at p})]
+            (.set e (int k) {:v v :at p})
+            (.put ^LinkedHashMap (:fwd-vals st) v (or p -1))
+            v)))))
+
+(defn- add-definition!
+  "OperationParser::addDefinition of the value `v` as `n`#`k`, written at `p`."
+  [c st ir ^String n ^long k p v]
+  (let [e (entries st n)]
+    (ensure-size! e (inc k))
+    (when-let [{ev :v eat :at} (entry e k)]
+      (cond
+        (not (placeholder? ir ev))
+        (perror! c (pos-loc c p) (str "redefinition of SSA value '" n "'") [(pos-loc c eat) "previously defined here"])
+        (and (some? (:type (getx (:vals ir) ev))) (not= (:type (getx (:vals ir) ev)) (:type (getx (:vals ir) v))))
+        (perror! c (pos-loc c p) (str "definition of SSA value '" n "#" k "' has type " (type-arg (:type (getx (:vals ir) v))))
+                 [(pos-loc c eat) (str "previously used here with type " (type-arg (:type (getx (:vals ir) ev))))])
+        :else
+        (do (.put ^HashMap (:replaced ir) ev v)
+            (.remove ^LinkedHashMap (:fwd-vals st) ev))))
+    (.set e (int k) {:v v :at p})
+    (let [^ArrayList iso (:iso st) ^ArrayList defs (:defs (.get iso (dec (.size iso))))]
+      (.add ^HashSet (.get defs (dec (.size defs))) n))))
+
+(defn- block-scope ^HashMap [st] (let [^ArrayList b (:block-scopes st)] (.get b (dec (.size b)))))
+(defn- block-fwd ^LinkedHashMap [st] (let [^ArrayList b (:block-fwd st)] (.get b (dec (.size b)))))
+(defn- block-key [n] (if (symbol? n) (name n) (str n)))
+
+(defn- block-named!
+  "OperationParser::getBlockNamed: a successor's block, a forward reference (at `p`) until defined."
+  [st ir n p]
+  (let [k (block-key n) ^HashMap bs (block-scope st)]
+    (or (.get bs k)
+        (let [b (add! (:blocks ir) {:name n :args [] :ops []})]
+          (.put bs k b)
+          (.put (block-fwd st) b p)
+          b))))
+
+(defn- define-block!
+  "parseBlock's definition of a labeled block: its forward reference's block, else a new one."
+  [st ir n]
+  (let [k (block-key n) ^HashMap bs (block-scope st)]
+    (if-let [b (.get bs k)]
+      (do (.remove (block-fwd st) b) b)
+      (let [b (add! (:blocks ir) {:name n :args [] :ops []})] (.put bs k b) b))))
+
+(defn- token-after
+  "The start of the token after the one at the section offset `p`."
+  [c p]
+  (when-let [^String s (:text c)]
+    (let [[_ _ e] (l/next-token s p)] (second (l/next-token s e)))))
+
+(defn- successor-positions
+  "The places of a generic op's successors `^bb` after its name at `p` and its operand list."
+  [c p]
+  (when-let [^String s (:text c)]
+    (loop [[k b e] (l/next-token s (nth (l/next-token s p) 2)) depth 0 seen-list false out []]
+      (cond (= k :eof) out
+            (and seen-list (= k :rsquare)) out
+            (= k :lparen) (recur (l/next-token s e) (inc depth) seen-list out)
+            (= k :rparen) (if (= 1 depth)
+                            (let [[k2 b2 e2 :as t2] (l/next-token s e)]
+                              (if (= k2 :lsquare) (recur (l/next-token s e2) 0 true out) out))
+                            (recur (l/next-token s e) (dec depth) seen-list out))
+            (and seen-list (= k :caret)) (recur (l/next-token s e) depth seen-list (conj out b))
+            :else (recur (l/next-token s e) depth seen-list out)))))
+
+(defn- loc-alias-pos
+  "The place of `#name` in the first `loc(#name` after `p` (a deferred location alias), else `p`."
+  [c p ^String n]
+  (or (when-let [^String s (:text c)]
+        (let [m (re-matcher (re-pattern (str "loc\\(\\s*(#" (java.util.regex.Pattern/quote n) ")(?![\\w$.-])")) s)]
+          (when (.find m (int (or p 0))) (.start m 1))))
+      p))
+
+(defn- block-ref-pos
+  "The place of the first `^name` after `p` (a custom op's successor: its parser keeps no position)."
+  [c p n]
+  (when-let [^String s (:text c)]
+    (when p
+      (let [m (re-matcher (re-pattern (str "\\^" (java.util.regex.Pattern/quote (block-key n)) "(?![\\w$.-])")) s)]
+        (when (.find m (int p)) (.start m))))))
+
+(declare build-op! dense-i32-array)
+
+(defn- refused!
+  "A refusal of track K's ODS half recorded (never a pass: the diagnostics after it are marked :after-refusal)."
+  [c r stage]
+  (.add ^ArrayList (:refusals c) (assoc (select-keys r [:refused :why :op]) :stage stage)))
+
+(defn- dict-keys-at
+  "The top-level names of the attribute dictionary written at offset `at` of `s` (after blanks and an `attributes` keyword:
+  attr-dict-with-keyword), as a set; nil when no `{` is there."
+  [^String s at]
+  (when (and s (number? at) (< (long at) (.length s)))
+    (let [n (.length s)
+          blank (fn [^long i] (loop [i i] (if (and (< i n) (Character/isWhitespace (.charAt s (int i)))) (recur (inc i)) i)))
+          i0 (long (blank (long at)))
+          i0 (long (if (.startsWith s "attributes" (int i0)) (blank (+ i0 10)) i0))]
+      (when (and (< i0 n) (= \{ (.charAt s (int i0))))
+        (loop [i (inc i0) depth 1 key? true ks #{}]
+          (if (or (>= i n) (zero? depth))
+            ks
+            (let [ch (.charAt s (int i))
+                  nx (when (< (inc i) n) (.charAt s (int (inc i))))]
+              (cond
+                (= ch \")
+                (let [j (long (loop [j (inc i)]
+                                (cond (>= j n) j
+                                      (= \\ (.charAt s (int j))) (recur (+ j 2))
+                                      (= \" (.charAt s (int j))) (inc j)
+                                      :else (recur (inc j)))))]
+                  (recur j depth false (if (and key? (= depth 1)) (conj ks (subs s (int (inc i)) (int (max (inc i) (dec j))))) ks)))
+                (and key? (= depth 1) (or (Character/isLetter ch) (= ch \_)))
+                (let [j (long (loop [j i]
+                                (if (and (< j n) (let [c (.charAt s (int j))] (or (Character/isLetterOrDigit c) (= c \_) (= c \$) (= c \.))))
+                                  (recur (inc j)) j)))]
+                  (recur j depth false (conj ks (subs s (int i) (int j)))))
+                (and (= ch \-) (= nx \>)) (recur (+ i 2) depth key? ks)
+                (and (= ch \>) (= nx \=)) (recur (+ i 2) depth key? ks)
+                (#{\{ \[ \( \<} ch) (recur (inc i) (inc depth) false ks)
+                (#{\} \] \) \>} ch) (recur (inc i) (dec depth) false ks)
+                (and (= ch \,) (= depth 1)) (recur (inc i) depth true ks)
+                :else (recur (inc i) depth key? ks)))))))))
+
+(defn inherent-attrs-place
+  "Where MLIR reports a parse-time verifyInherentAttrs failure `r` (track K's verify-inherent-attrs) of the op `form` read from
+  `text`: {:at AT}, or nil when MLIR's parse makes no such check on that attribute. A generic op's at its name (Parser.cpp:1592's
+  srcLocation, K's :at); a custom parser's at the dictionary it reads (OpFormatGen.cpp:1631's `loc`, LinalgOps.cpp:274's
+  attrsLoc: the reader's :mlir/attr-dict, 633-K9) when the failing attribute is written in that dictionary: the parse checks
+  `result.attributes` as it stands there, so an attribute a hand-written parser reads after it (parseDstStyleOp's
+  `dimensions`, `permutation`, LinalgOps.cpp:1490-1513) is the op verifier's, at the op, once the parse is done (DECISION
+  633-M12). A message that names no attribute keeps the dictionary's place."
+  [^String text form r]
+  (if-let [ad (:mlir/attr-dict (meta form))]
+    (let [nm (second (re-find #"attribute '([^']+)' failed to satisfy constraint" (str (:message r))))]
+      (when (or (nil? nm) (contains? (dict-keys-at text ad) nm))
+        {:at ad}))
+    {:at (:at r)}))
+
+(defn- parse-time-ods!
+  "The parse-time ODS checks of an op once its parser made it (track K's arbace.mlir.verify-ods), in MLIR's order:
+  verifyInherentAttrs on the dictionary the parse checks (verify-inherent-attrs: a custom parser's as it reads its
+  attr-dict, Parser.cpp:1592's for a generic op), a declarative format's type resolution (verify-format-types, the
+  generated parser's end), setPropertiesFromAttr on a `<{...}>` once the op is made (verify-properties-conversion,
+  Parser.cpp:1604 and parseCustomOperation's); the first failure ends
+  the parse at the op's name, verifyInherentAttrs' where inherent-attrs-place puts it (the dictionary a custom parser read,
+  when the attribute is written there; a generic op's name); a refusal recorded and passed. `fs` the checks to run (all
+  three by default; a declarative format's first two run before its operands resolve: format-pre-checks)."
+  ([c form] (parse-time-ods! c form [vo/verify-inherent-attrs vo/verify-format-types vo/verify-properties-conversion]))
+  ([c form fs]
+  (let [al (force (:ods-aliases c))]
+    (doseq [f fs]
+      (let [r (f form al)]
+        (cond (nil? r) nil
+              (:refused r) (refused! c r :parse)
+              :else (when-let [{:keys [at]} (if (identical? f vo/verify-inherent-attrs)
+                                              (inherent-attrs-place (:text c) form r)
+                                              {:at (:at r)})]
+                      (perror! c (pos-loc c at) (:message r)))))))))
+
+(defn- declarative-format?
+  "An op read by its declarative format (a custom form of an op with an assemblyFormat, no hand-written parser): its
+  generated parser checks the attr-dict's inherent attributes as it reads it and the types it resolves through a
+  transformer (genParserTypeResolution) before it resolves its operands, at its end (OpFormatGen.cpp:1416-1431, :1700)."
+  [nm form-kind]
+  (and (= :custom form-kind)
+       (let [d (asm/op-def nm)]
+         (and (:assembly-format d) (not (some #{:has-custom-assembly-format} (:flags d)))))))
+
+(def ^:private late-resolving-parsers
+  "The hand-written parsers (`hasCustomAssemblyFormat`) that resolve operands after their `parseRegion`, at llvmorg-23.1.5:
+  NAME -> (fn [C PROPS N] the count of the first operands resolved before the regions). The others resolve theirs first
+  (AffineForOp::parse, scf.if, scf.while, scf.forall, gpu.launch, linalg's parseCommonStructuredOpParts, ...); a generated
+  parser (OpFormatGen.cpp:1416-1431, genParserTypeResolution after every element) and parseGenericOperation resolve them last."
+  {"scf.for" (fn [_ _ _] 0)              ; SCF.cpp:583-598: \"This should be done after parsing the region\"
+   "omp.loop_nest" (fn [_ _ _] 0)        ; OpenMPDialect.cpp:3817-3823
+   "vector.mask" (fn [_ _ _] 0)          ; VectorOps.cpp:7845-7874
+   "test.region_if" (fn [_ _ _] 0)       ; TestOpDefs.cpp:754-759
+   "acc.compute_region" (fn [_ _ _] 0)   ; OpenACCCG.cpp:758-786
+   ;; SCF.cpp:2879-2925: the bounds and steps before parseRegion, the init values after
+   "scf.parallel" (fn [c props n] (if-let [[l u st] (when (map? props) (dense-i32-array c (:operandSegmentSizes props)))]
+                                     (+ (long l) (long u) (long st))
+                                     n))})
+
+(defn- early-operands
+  "How many of an op's operands its parser resolves before its regions (OperationParser's order: a forward reference meets a
+  region's definitions only when resolved first; `region entry argument ... is already in use` only then)."
+  ^long [c ^String nm generic? props ^long n]
+  (cond generic? 0
+        (late-resolving-parsers nm) ((late-resolving-parsers nm) c props n)
+        (some #{:has-custom-assembly-format} (:flags (asm/op-def nm))) n
+        :else 0))
+
+(def ^:private name-shadowing-parsers
+  "The custom parsers that parse a region with enableNameShadowing, at llvmorg-23.1.5 (parseRegionBody's
+  pushSSANameScope(isIsolatedNameScope), Parser.cpp:2310-2314: the region's names in an isolated scope, so an entry argument
+  may take an outer value's name): NAME -> the regions' indices. The only one in mlir/lib and test/lib is
+  test.isolated_region's (TestOpDefs.cpp:131). (A registration's :shadow-region-args, E2b's, is the printer's
+  SSANameState::shadowRegionArgs, which emitc.expression calls too though its parser does not shadow: not this.)"
+  {"test.isolated_region" #{0}})
+
+(defn- build-region!
+  "OperationParser::parseRegion: the region's blocks in a new name scope (none for `{}`; an isolated one when the op's parser
+  enables name shadowing); the entry block's named arguments (a custom op's) defined first, with `region entry argument ...
+  is already in use`."
+  [c st ir ^long oid region isolated-names?]
+  (let [rid (add! (:regions ir) {:op oid :blocks []})
+        blks (rest region)]
+    (when (seq blks)
+      (scope-push! st (boolean isolated-names?))
+      (doseq [[j [_ bn args & ops]] (map-indexed vector blks)]
+        (let [b (if (nil? bn) (add! (:blocks ir) {:name nil :args [] :ops []}) (define-block! st ir bn))
+              named-entry (and (zero? j) (nil? bn))
+              avs (mapv (fn [[i [a t lc]]]
+                          (let [[an ak] (ssa-parts a)
+                                p (at-of a)
+                                v (add! (:vals ir) {:arg true :block b :idx i :type (canon c t) :at p :loc-form lc})]
+                            (when named-entry
+                              (when-let [{eat :at} (entry (entries st an) ak)]
+                                (perror! c (pos-loc c p) (str "region entry argument '" an "' is already in use")
+                                         [(pos-loc c eat) "previously referenced here"])))
+                            (add-definition! c st ir an ak p v)
+                            v))
+                        (map-indexed vector args))]
+          (updx! (:blocks ir) b assoc :region rid :index j :args avs)
+          (updx! (:regions ir) rid update :blocks conj b)
+          (doseq [o ops] (build-op! c st ir o b))))
+      (scope-pop! c st))
+    rid))
+
+(defn- build-op!
+  "OperationParser::parseOperation's resolution of one op form, into the block `bid`."
+  [c st ir form ^long bid]
+  (let [nm (asm/op-name form)
+        m (meta form)
+        p (:mlir/at m)
+        form-kind (:mlir/form m)
+        generic? (and (some? p) (nil? form-kind))
+        registered (registered-op? nm)
+        opts (apply hash-map (drop 4 form))
+        oid (add! (:ops ir) {:name nm :form form :at p :implicit (= :implicit form-kind) :block bid :loc-form (:loc opts)
+                             :regions [] :succ [] :operands [] :results [] :attrs {}})]
+    (updx! (:blocks ir) bid update :ops conj oid)
+    ;; parseGenericOperation: the dialect loaded, or unregistered dialects allowed; the error at the token after the name
+    (when (and generic? (not registered) (not (registered-dialect? (dialect-of nm))) (not (:allow-unregistered c)))
+      (perror! c (pos-loc c (token-after c p))
+               "operation being parsed with an unregistered dialect. If this is intended, please use -allow-unregistered-dialect with the MLIR tool used"))
+    (let [sp (when (and generic? (seq (:succ opts))) (successor-positions c p))]
+      ;; parseGenericOperationAfterOpName: successors only where the op might be a terminator, the error at the `[`
+      (when (and generic? (seq (:succ opts)) registered (not (has-trait? nm (str T "IsTerminator"))))
+        (perror! c (pos-loc c (when (seq sp) (when-let [^String s (:text c)] (let [q (long (first sp))] (.lastIndexOf s "[" (int q))))))
+                 "successors in non-terminator"))
+      ;; the operands' resolution in the parser's order (early-operands): those resolved before the regions, the regions,
+      ;; the rest; a region entry argument meets the forward reference of its own name only when resolved first
+      (let [succ (vec (map-indexed (fn [i n] (block-named! st ir n (or (nth sp i nil) (block-ref-pos c p n) p))) (:succ opts)))
+            [ins outs] (fn-parts c (:type opts))
+            us (vec (asm/op-operands form))
+            ts (vec (take (count us) (concat ins (repeat nil))))
+            k (min (count us) (early-operands c nm generic? (:props opts) (count us)))
+            resolve (fn [a b] (mapv (fn [u t] (resolve-use! c st ir u t)) (subvec us a b) (subvec ts a b)))
+            early (resolve 0 k)
+            shadow (when (= :custom form-kind) (name-shadowing-parsers nm))
+            rids (vec (map-indexed (fn [i r] (build-region! c st ir oid r (and shadow (shadow i)))) (:regions opts)))
+            ;; a declarative format's attr-dict and type resolution checks come before its operands resolve (queue 633 M3:
+            ;; Dialect/Vector/invalid.mlir#234, vector.from_elements' `'dest' must be fixed-length vector ...` before
+            ;; `use of value '%b' expects different type than prior uses`)
+            fmt? (and (:ods c) (declarative-format? nm form-kind))
+            _ (when fmt? (parse-time-ods! c form [vo/verify-inherent-attrs vo/verify-format-types]))
+            operands (into early (resolve k (count us)))
+            rvals (vec (for [[i t] (map-indexed vector outs)] (add! (:vals ir) {:result true :op oid :idx i :type t})))
+            props (:props opts)]
+        (updx! (:ops ir) oid assoc :succ succ :regions rids :operands operands :results rvals :props props
+               :attrs (merge (when (map? props) props) (:attrs opts)))
+        ;; the op made: the parse-time ODS checks (track K's), before its results are defined
+        (when (and (:ods c) (not= :implicit form-kind))
+          (if fmt? (parse-time-ods! c form [vo/verify-properties-conversion]) (parse-time-ods! c form)))
+        ;; parseOperation: the results' definitions, at their names
+        (loop [[[n k rp] & more] (result-groups (asm/op-results form)) i 0]
+          (when n
+            (dotimes [j k] (when (< (+ i j) (count rvals)) (add-definition! c st ir n j rp (nth rvals (+ i j)))))
+            (recur more (+ i (long k)))))
+        oid))))
+
+(defn- resolve-deferred-locs!
+  "OperationParser::finalize's deferred location aliases (`loc(#a)` before `#a` is defined), the ops in post-order with
+  their regions' arguments: `operation location alias was never defined`, `expected location, but found '...'`."
+  [c ir]
+  (let [check (fn [lf p]
+                (when (and (seq? lf) (= 'attr-alias (first lf)))
+                  (let [n (second lf) v (get (:attr-aliases c) n)]
+                    (cond (nil? v)
+                          (perror! c (pos-loc c (loc-alias-pos c p n)) "operation location alias was never defined")
+                          (not (and (seq? (resolve-alias c v))
+                                    (contains? '#{file-loc name-loc callsite-loc fused-loc loc} (first (resolve-alias c v)))))
+                          (when-not (= 'unknown-loc (resolve-alias c v))
+                            (perror! c (pos-loc c (loc-alias-pos c p n)) (str "expected location, but found '" (attr-str v) "'")))))))
+        walk (fn walk [o]
+               (let [x (op ir o)]
+                 (doseq [r (:regions x) b (:blocks (reg ir r)) o2 (:ops (blk ir b))] (walk o2))
+                 (when-not (:tmp x) (check (:loc-form x) (:at x)))
+                 (doseq [r (:regions x) b (:blocks (reg ir r)) a (:args (blk ir b))]
+                   (let [y (getx (:vals ir) a)] (check (:loc-form y) (:at y))))))]
+    (walk 0)))
+
+(defn build
+  "The section's forms resolved into the IR under a temporary builtin.module (TopLevelOperationParser::parse): op 0, its
+  region 0 and block 0; then finalize's undeclared uses and deferred locations. A parse error is recorded and throws
+  {::fatal true}."
+  [c forms]
+  (let [ir (new-ir)
+        st {:iso (ArrayList.) :block-scopes (ArrayList.) :block-fwd (ArrayList.) :fwd-vals (LinkedHashMap.)}
+        top (add! (:ops ir) {:name "builtin.module" :tmp true :loc {:file (:name c) :line 0 :col 0} :block nil
+                             :regions [0] :succ [] :operands [] :results [] :attrs {}})
+        r (add! (:regions ir) {:op top :blocks [0]})
+        b (add! (:blocks ir) {:name nil :args [] :ops [] :region r :index 0})]
+    (scope-push! st true)
+    (doseq [f forms] (when (and (seq? f) (= 'op (first f))) (build-op! c st ir f b)))
+    (let [^LinkedHashMap fv (:fwd-vals st)]
+      (when-not (.isEmpty fv)
+        (doseq [p (sort (vals fv))] (emit! c (pos-loc c (when-not (neg? (long p)) p)) "use of undeclared SSA value name"))
+        (fatal!)))
+    (resolve-deferred-locs! c ir)
+    (scope-pop! c st)
+    ir))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the IR's queries
+
+(defn- parent-op "The op whose region holds `o`'s block; nil for the top." [ir ^long o]
+  (when-let [b (:block (op ir o))] (:op (reg ir (:region (blk ir b))))))
+
+(defn- op-index ^long [ir ^long o] (.indexOf ^List (:ops (blk ir (:block (op ir o)))) o))
+
+(defn- op-loc
+  "Operation::getLoc: the trailing loc(...), else the name's place, else (an op a parser built) its parent's."
+  [c ir ^long o]
+  (let [x (op ir o)]
+    (cond (:loc x) (:loc x)
+          (:loc-form x) (loc-value c (:loc-form x))
+          (:at x) (pos-loc c (:at x))
+          :else (if-let [pp (parent-op ir o)] (op-loc c ir pp) {:unknown true}))))
+
+(defn- arg-loc [c ir ^long v]
+  (let [x (vinfo ir v)]
+    (cond (:loc-form x) (loc-value c (:loc-form x))
+          (:at x) (pos-loc c (:at x))
+          :else (op-loc c ir (:op (reg ir (:region (blk ir (:block x)))))))))
+
+(defn- op-name* ^String [ir o] (:name (op ir o)))
+(defn- op-error! [V o msg & notes]
+  (apply emit! (:c V) (op-loc (:c V) (:ir V) o) (str "'" (op-name* (:ir V) o) "' op " msg) notes))
+(defn- emit-error! [V o msg & notes] (apply emit! (:c V) (op-loc (:c V) (:ir V) o) msg notes))
+
+(defn- operand-types [ir o] (mapv #(:type (vinfo ir %)) (:operands (op ir o))))
+(defn- result-types [ir o] (mapv #(:type (vinfo ir %)) (:results (op ir o))))
+(defn- region-blocks [ir r] (:blocks (reg ir r)))
+(defn- block-ops [ir b] (:ops (blk ir b)))
+(defn- op-key-name ^String [ir o] (let [x (op ir o)] (if (:tmp x) "builtin.module" (:name x))))
+(defn- registered? [ir o] (registered-op? (op-key-name ir o)))
+(defn- trait? [ir o prefix] (has-trait? (op-key-name ir o) prefix))
+(defn- might-trait? [ir o prefix] (if (registered? ir o) (trait? ir o prefix) true))
+(defn- isolated-op? [ir o] (and (seq (:regions (op ir o))) (trait? ir o (str T "IsIsolatedFromAbove"))))
+(defn- attr-of [ir o ^String n] (get (:attrs (op ir o)) (b/key-form n)))
+(defn- attr-name ^String [k] (if (keyword? k) (name k) (str k)))
+
+(defn- region-kind
+  "RegionKindInterface::getRegionKind: graph for HasOnlyGraphRegion and the test dialect's overrides (TestOpDefs.cpp:154,
+  :162), SSACFG otherwise (and without the interface)."
+  [ir o]
+  (let [n (op-key-name ir o)]
+    (cond (not (has-trait? n "::mlir::RegionKindInterface")) :ssacfg
+          (has-trait? n (str T "HasOnlyGraphRegion")) :graph
+          (contains? #{"test.graph_region" "test.isolated_graph_region"} n) :graph
+          :else :ssacfg)))
+
+(defn- ssa-dominance?
+  "DominanceInfoBase::getDominanceInfo's bit for the block's region: multi-block regions true; a single block's false under
+  an unregistered op or a RegionKindInterface graph region."
+  [ir b]
+  (let [r (:region (blk ir b)) o (:op (reg ir r))]
+    (cond (not= 1 (count (region-blocks ir r))) true
+          (not (registered? ir o)) false
+          (has-trait? (op-key-name ir o) "::mlir::RegionKindInterface") (= :ssacfg (region-kind ir o))
+          :else true)))
+
+(defn- successors-of
+  "Block::getSuccessors (SuccessorRange): the last op's successors; none in a single-block region."
+  [ir b]
+  (let [os (block-ops ir b)]
+    (if (or (empty? os) (= 1 (count (region-blocks ir (:region (blk ir b)))))) [] (:succ (op ir (peek os))))))
+
+(defn- region-ancestor?
+  "Region::isAncestor: `a` is `r` or holds it."
+  [ir a r]
+  (loop [r r]
+    (cond (nil? r) false
+          (= a r) true
+          :else (let [o (:op (reg ir r)) pb (:block (op ir o))] (recur (when pb (:region (blk ir pb))))))))
+
+(defn- value-region [ir v]
+  (let [x (vinfo ir v)]
+    (if (:arg x) (:region (blk ir (:block x))) (let [o (:op x)] (when-let [pb (:block (op ir o))] (:region (blk ir pb)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; dominance (mlir/lib/IR/Dominance.cpp)
+
+(defn- dom-info
+  "A region's blocks reachable from its entry and their immediate dominators (Cooper, Harvey and Kennedy's iterative
+  algorithm on a reverse post-order: the same tree as LLVM's Semi-NCA)."
+  [ir r]
+  (let [bs (region-blocks ir r) entry (first bs)
+        order (ArrayList.) seen (HashSet.)]
+    (letfn [(dfs [b] (when (.add seen b) (doseq [s (successors-of ir b)] (dfs s)) (.add order b)))]
+      (dfs entry))
+    (let [rpo (vec (reverse order))
+          idx (into {} (map-indexed (fn [i b] [b i]) rpo))
+          preds (reduce (fn [m b] (reduce (fn [m s] (update m s (fnil conj []) b)) m (successors-of ir b))) {} rpo)
+          idom (HashMap.)]
+      (.put idom entry entry)
+      (loop []
+        (let [changed (volatile! false)]
+          (doseq [b (rest rpo)]
+            (let [ps (filter #(.containsKey idom %) (get preds b))
+                  nd (reduce (fn [a q]
+                               (loop [x a y q]
+                                 (cond (= x y) x
+                                       (> (long (idx x)) (long (idx y))) (recur (.get idom x) y)
+                                       :else (recur x (.get idom y)))))
+                             (first ps) (rest ps))]
+              (when (and (some? nd) (not= nd (.get idom b))) (.put idom b nd) (vreset! changed true))))
+          (when @changed (recur))))
+      {:reachable seen :idom idom})))
+
+(defn- dom-of [V r] (let [^HashMap m (:dom V)] (or (.get m r) (let [d (dom-info (:ir V) r)] (.put m r d) d))))
+
+(defn- reachable-from-entry? [V b]
+  (let [ir (:ir V) r (:region (blk ir b))]
+    (or (= b (first (region-blocks ir r))) (contains? (:reachable (dom-of V r)) b))))
+
+(defn- tree-properly-dominates?
+  "DominatorTreeBase::properlyDominates: an unreachable block is dominated by anything and dominates nothing."
+  [V r a b]
+  (let [{:keys [reachable ^HashMap idom]} (dom-of V r)]
+    (cond (= a b) false
+          (not (contains? reachable b)) true
+          (not (contains? reachable a)) false
+          :else (loop [x b] (let [d (.get idom x)] (cond (= d a) true (= d x) false :else (recur d)))))))
+
+(defn- ancestor-in-region
+  "findAncestorIteratorInRegion: [block index] of the place (b, i) or of its ancestor op in the region `r`, or nil."
+  [ir r b i]
+  (loop [b b i i]
+    (if (= r (:region (blk ir b)))
+      [b i]
+      (let [o (:op (reg ir (:region (blk ir b)))) pb (:block (op ir o))]
+        (when pb (recur pb (op-index ir o)))))))
+
+(defn- before-in-block? [ir b a c]
+  (let [n (count (block-ops ir b))] (cond (= a c) false (= a n) false (= c n) true :else (< (long a) (long c)))))
+
+(defn- properly-dominates-impl?
+  "DominanceInfoBase::properlyDominatesImpl on places (block, index; the block's op count is end())."
+  [V ab ai bb bi enclosing-ok]
+  (let [ir (:ir V)]
+    (if (and (= ab bb) (= ai bi))
+      (not (ssa-dominance? ir ab))
+      (let [ar (:region (blk ir ab))
+            moved (not= ar (:region (blk ir bb)))
+            [bb bi] (if moved (or (ancestor-in-region ir ar bb bi) [nil nil]) [bb bi])]
+        (cond (nil? bb) false
+              (and moved (= ab bb) (= ai bi) enclosing-ok) true
+              (= ab bb) (if (not (ssa-dominance? ir ab)) true (before-in-block? ir ab ai bi))
+              :else (tree-properly-dominates? V ar ab bb))))))
+
+(defn- value-properly-dominates?
+  "DominanceInfo::properlyDominates(Value, Operation*): a block argument by `dominates` of its block, a result by its op
+  (not enclosing)."
+  [V v o]
+  (let [ir (:ir V) x (vinfo ir v) ub (:block (op ir o)) ui (op-index ir o)]
+    (if (:arg x)
+      (let [ob (:block x)] (or (= ob ub) (properly-dominates-impl? V ob 0 ub 0 true)))
+      (let [d (:op x) db (:block (op ir d))]
+        (properly-dominates-impl? V db (op-index ir d) ub ui false)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the generic print of an op in a diagnostic (Diagnostic::appendOp: local scope, generic form)
+
+(defn- local-names
+  "SSANameState's numbering from the op `top` (the nearest IsolatedFromAbove ancestor): its results, then each region with
+  the counters its parent region left: entry block arguments %argN, other blocks' arguments and op results %N (one id an op).
+  The ops' asm name hooks are not modelled."
+  [ir top]
+  (let [names (HashMap.) nv (long-array 1) na (long-array 1)
+        number-op (fn [o] (let [rs (:results (op ir o))]
+                            (when (seq rs)
+                              (let [n (aget nv 0)]
+                                (doseq [[i v] (map-indexed vector rs)]
+                                  (.put names v (str "%" n (when (> (count rs) 1) (str "#" i)))))
+                                (.put names [:group o] (str "%" n (when (> (count rs) 1) (str ":" (count rs)))))
+                                (aset nv 0 (inc n))))))
+        stack (ArrayList.)]
+    (number-op top)
+    (doseq [r (:regions (op ir top))] (.add stack [r (aget nv 0) (aget na 0)]))
+    (while (not (.isEmpty stack))
+      (let [[r v a] (.remove stack (int (dec (.size stack))))]
+        (aset nv 0 (long v)) (aset na 0 (long a))
+        (doseq [[j bb] (map-indexed vector (region-blocks ir r))]
+          (doseq [arg (:args (blk ir bb))]
+            (if (zero? (long j))
+              (do (.put names arg (str "%arg" (aget na 0))) (aset na 0 (inc (aget na 0))))
+              (do (.put names arg (str "%" (aget nv 0))) (aset nv 0 (inc (aget nv 0))))))
+          (doseq [o (block-ops ir bb)] (number-op o)))
+        (let [v2 (aget nv 0) a2 (aget na 0)]
+          (doseq [bb (region-blocks ir r) o (block-ops ir bb) r2 (:regions (op ir o))] (.add stack [r2 v2 a2])))))
+    names))
+
+(defn- print-op-generic
+  "The op `o` printed generic with the local names (no location)."
+  ^String [ir o]
+  (let [top (loop [x o] (if (or (isolated-op? ir x) (nil? (parent-op ir x))) x (recur (parent-op ir x))))
+        ^HashMap names (local-names ir top)
+        vname (fn [v] (symbol (or (.get names (real-val ir v)) "<<UNKNOWN SSA VALUE>>")))
+        rebuild (fn rebuild [o]
+                  (let [x (op ir o) form (:form x)
+                        opts (dissoc (apply hash-map (drop 4 form)) :loc)
+                        g (.get names [:group o])
+                        regions (vec (for [r (:regions x)]
+                                       (apply list 'region
+                                              (for [bb (region-blocks ir r)]
+                                                (let [bx (blk ir bb)]
+                                                  (apply list 'block (:name bx)
+                                                         (mapv (fn [a] [(vname a) (:type (vinfo ir a))]) (:args bx))
+                                                         (map rebuild (:ops bx))))))))
+                        opts (if (seq regions) (assoc opts :regions regions) opts)
+                        order [:succ :props :regions :attrs :type]]
+                    (apply list (concat ['op (if g [(symbol g)] []) (nth form 2) (mapv vname (:operands x))]
+                                        (mapcat (fn [k] (when (contains? opts k) [k (get opts k)])) order)))))
+        items (pr/op-items (rebuild o) 0)]
+    (apply str (interpose "\n" (map (fn [[d t]] (str (apply str (repeat (* 2 (long d)) \space)) t)) items)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the traits' verifiers
+
+(def op-invariants-hook
+  "OpTrait::OpInvariants, the op's generated verifyInvariantsImpl: (f form aliases) -> nil (passes), a message or a
+  diagnostic {:message `'name' op ...`} (emitted at the op's location), or a refusal {:refused CLASS :why TEXT} (recorded;
+  the required attributes then checked by this namespace alone). By default track K's arbace.mlir.verify-ods/verify-op
+  (the properties', attributes', operands', results', PredOpTraits', regions' and successors' constraints over
+  mlir/ods.edn and mlir/preds.edn, doc/mlir/VERIFY-ODS.md); nil: the required attributes alone. A context opened with
+  {:ods false} does not call it."
+  (atom vo/verify-op))
+
+(defn- size-error
+  "The size traits of OpDefinitionsGen's addSizeCountTrait, their messages (mlir/lib/IR/Operation.cpp)."
+  ^String [^String kind entries ^long n]
+  (let [total (count entries)
+        variadic (count (filter #(contains? #{:variadic :optional :variadic-of-variadic} (:kind %)) entries))
+        fixed (- total variadic)]
+    (if (pos? variadic)
+      (when (< n fixed)
+        (case kind
+          "Operand" (str "expected " fixed " or more operands, but found " n)
+          "Region" (str "expected " fixed " or more regions")
+          "Result" (str "expected " fixed " or more results")
+          "Successor" (str "requires at least " fixed " successors but found " n)))
+      (when (not= n total)
+        (case [kind (min total 2)]
+          ["Operand" 0] "requires zero operands"
+          ["Operand" 1] "requires a single operand"
+          ["Operand" 2] (str "expected " total " operands, but found " n)
+          ["Region" 0] "requires zero regions"
+          ["Region" 1] "requires one region"
+          ["Region" 2] (str "expected " total " regions")
+          ["Result" 0] "requires zero results"
+          ["Result" 1] "requires one result"
+          ["Result" 2] (str "expected " total " results")
+          ["Successor" 0] (str "requires 0 successors but found " n)
+          ["Successor" 1] (str "requires 1 successor but found " n)
+          ["Successor" 2] (str "requires " total " successors but found " n))))))
+
+(defn- dense-i32-array [c a]
+  (let [a (canon c a)]
+    (when (and (seq? a) (= 'array (first a)) (= 'i32 (second a)) (vector? (nth a 2 nil)))
+      (mapv (fn [x] (if (number? x) (long x) 0)) (nth a 2)))))
+
+(defn- verify-size-attr
+  "verifyValueSizeAttr (Operation.cpp:1268). On an ODS op the attribute is a property, std::array<int32_t, N> for its N ODS
+  groups: the generated setInherentAttr (OpDefinitionsGen.cpp:1683) keeps a dense i32 array of N elements and drops any other
+  value, so getAttrOfType reads N zeros then, never a missing attribute."
+  [V o ^String attr ^String group ^long n]
+  (let [x (dense-i32-array (:c V) (attr-of (:ir V) o attr))
+        def (asm/op-def (op-key-name (:ir V) o))
+        k (count ((if (= group "operand") :operands :results) def))
+        sizes (cond (nil? def) x
+                    (and x (= k (count x))) x
+                    :else (vec (repeat k 0)))]
+    (cond (nil? sizes) (op-error! V o (str "requires dense i32 array attribute '" attr "'"))
+          (some neg? sizes) (op-error! V o (str "'" attr "' attribute cannot have negative elements"))
+          (not= n (reduce + 0 sizes))
+          (op-error! V o (str group " count (" n ") does not match with the total size (" (reduce + 0 sizes) ") specified in attribute '" attr "'"))
+          :else true)))
+
+(defn- parent-names [ir o trait]
+  (let [ns (:cpp-namespace (asm/op-def (op-key-name ir o)))]
+    (mapv #(cpp-class->op ns %) (template-args (:name trait)))))
+
+(defn- names-list ^String [ns] (apply str (interpose ", " ns)))
+
+(defn- verify-native-trait
+  "One trait's verifyTrait: true when it holds (or has none ported)."
+  [V o trait]
+  (let [ir (:ir V) c (:c V) x (op ir o) tn (str (:name trait))
+        has (fn [^String s] (.startsWith tn (str T s)))]
+    (cond
+      (has "SingleBlockImplicitTerminator") true
+      ;; a shaped type whose shape the forms do not give: the trait not judged, a refusal (never a pass, 633-M8)
+      (and (some has ["SameOperandsShape" "SameOperandsAndResultShape" "SameOperandsElementType"
+                      "SameOperandsAndResultElementType" "SameOperandsAndResultType" "SameOperandsAndResultRank"])
+           (some opaque-shaped? (concat (operand-types ir o) (result-types ir o))))
+      (do (refused! c {:refused :opaque-type :op (op-key-name ir o)
+                       :why (str (subs tn (count T)) ": a ShapedTypeInterface type the reader keeps opaque")}
+                    :verify)
+          true)
+      (has "SingleBlock")
+      (loop [[[i r] & more] (map-indexed vector (:regions x))]
+        (if (nil? r) true
+            (let [bs (region-blocks ir r)]
+              (cond (empty? bs) (recur more)
+                    (not= 1 (count bs)) (op-error! V o (str "expects region #" i " to have 0 or 1 blocks"))
+                    (and (not (trait? ir o (str T "NoTerminator"))) (empty? (block-ops ir (first bs))))
+                    (op-error! V o "expects a non-empty block")
+                    :else (recur more)))))
+      (has "HasParent")
+      (let [ps (parent-names ir o trait) pp (parent-op ir o)]
+        (if (and pp (contains? (set ps) (op-key-name ir pp)))
+          true
+          (op-error! V o (str "expects parent op " (if (not= 1 (count ps)) "to be one of '" "'") (names-list ps) "'"))))
+      (has "HasAncestor")
+      (let [ps (set (parent-names ir o trait))]
+        (if (loop [pp (parent-op ir o)] (cond (nil? pp) false (contains? ps (op-key-name ir pp)) true :else (recur (parent-op ir pp))))
+          true
+          (op-error! V o (str "expects ancestor op " (if (not= 1 (count ps)) "to be one of '" "'") (names-list (parent-names ir o trait)) "'"))))
+      (has "NoRegionArguments")
+      (let [rs (:regions x)]
+        (or (every? (fn [r] (let [bs (region-blocks ir r)] (or (empty? bs) (empty? (:args (blk ir (first bs))))))) rs)
+            (let [i (first (keep-indexed (fn [i r] (let [bs (region-blocks ir r)] (when (and (seq bs) (seq (:args (blk ir (first bs))))) i))) rs))]
+              (op-error! V o (if (> (count rs) 1) (str "region #" i " should have no arguments") "region should have no arguments")))))
+      (has "AttrSizedOperandSegments") (verify-size-attr V o "operandSegmentSizes" "operand" (count (:operands x)))
+      (has "AttrSizedResultSegments") (verify-size-attr V o "resultSegmentSizes" "result" (count (:results x)))
+      (has "IsTerminator")
+      (let [bb (:block x)]
+        (if (and bb (= o (peek (block-ops ir bb)))) true (op-error! V o "must be the last operation in the parent block")))
+      (has "SameTypeOperands")
+      (let [ts (operand-types ir o)]
+        (if (or (< (count ts) 2) (every? #(= (first ts) %) (rest ts))) true
+            (op-error! V o "requires all operands to have the same type")))
+      (has "SameOperandsShape")
+      (let [ts (operand-types ir o)]
+        (cond (empty? ts) (op-error! V o (str "expected 1 or more operands, but found 0"))
+              (compatible-shapes? ts) true
+              :else (op-error! V o "requires the same shape for all operands")))
+      (has "SameOperandsAndResultShape")
+      (let [ts (operand-types ir o) rs (result-types ir o)]
+        (cond (empty? ts) (op-error! V o "expected 1 or more operands, but found 0")
+              (empty? rs) (op-error! V o "expected 1 or more results")
+              (compatible-shapes? (concat ts rs)) true
+              :else (op-error! V o "requires the same shape for all operands and results")))
+      (has "SameOperandsElementType")
+      (let [ts (operand-types ir o)]
+        (cond (empty? ts) (op-error! V o "expected 1 or more operands, but found 0")
+              (every? #(= (element-type-or-self (first ts)) (element-type-or-self %)) (rest ts)) true
+              :else (op-error! V o "requires the same element type for all operands")))
+      (has "SameOperandsAndResultElementType")
+      (let [ts (operand-types ir o) rs (result-types ir o)]
+        (cond (empty? ts) (op-error! V o "expected 1 or more operands, but found 0")
+              (empty? rs) (op-error! V o "expected 1 or more results")
+              (every? #(= (element-type-or-self (first rs)) (element-type-or-self %)) (concat (rest rs) ts)) true
+              :else (op-error! V o "requires the same element type for all operands and results")))
+      (has "SameOperandsAndResultType")
+      (let [ts (operand-types ir o) rs (result-types ir o)]
+        (cond (empty? ts) (op-error! V o "expected 1 or more operands, but found 0")
+              (empty? rs) (op-error! V o "expected 1 or more results")
+              :else
+              (let [t0 (first rs) e0 (element-type-or-self t0) enc (tensor-encoding t0)
+                    bad (some (fn [t] (cond (or (not= e0 (element-type-or-self t)) (not (compatible-shape? t t0)))
+                                            "requires the same type for all operands and results"
+                                            (and enc (not= enc (tensor-encoding t)))
+                                            "requires the same encoding for all operands and results"))
+                              (concat (rest rs) ts))]
+                (if bad (op-error! V o bad) true))))
+      (has "SameOperandsAndResultRank")
+      (let [ts (operand-types ir o) rs (result-types ir o)
+            rto (filter ranked? ts) rtr (filter ranked? rs)]
+        (cond (empty? ts) (op-error! V o "expected 1 or more operands, but found 0")
+              (and (empty? rto) (empty? rtr)) true
+              :else (let [rk (count (shape (first (concat rto rtr))))]
+                      (cond (some #(not= rk (count (shape %))) rto) (op-error! V o "operands don't have matching ranks")
+                            (some #(not= rk (count (shape %))) rtr) (op-error! V o "result type has different rank than operands")
+                            :else true))))
+      (has "Elementwise")
+      ;; OpTrait::impl::verifyElementwise (Operation.cpp:1316-1353): the mappable types VectorType and TensorType
+      (let [mappable? (fn [t] (and (seq? t) (contains? '#{vector tensor} (first t))))
+            rs (result-types ir o) ts (operand-types ir o)
+            rm (filter mappable? rs) om (filter mappable? ts)
+            type-id (fn [t] (cond (= 'vector (first t)) :vector (ranked? t) :ranked-tensor :else :unranked-tensor))]
+        (cond (and (empty? rm) (empty? om)) true
+              (empty? om) (op-error! V o "if a result is non-scalar, then at least one operand must be non-scalar")
+              (empty? rm) (op-error! V o "if an operand is non-scalar, then there must be at least one non-scalar result")
+              (not= (count rm) (count rs)) (op-error! V o "if an operand is non-scalar, then all results must be non-scalar")
+              (and (apply = (map type-id (concat om rm))) (compatible-shapes? (concat om rm))) true
+              :else (op-error! V o "all non-scalar operands/results must have the same shape and base type")))
+      (has "ResultsAreFloatLike")
+      (if (every? #(contains? float-types (tensor-or-vector-element %)) (result-types ir o)) true
+          (op-error! V o "requires a floating point type"))
+      :else true)))
+
+(def ^:private declaration-ops
+  "The ops whose SymbolOpInterface::isDeclaration is not the interface's default (false) at the pin: :external, isExternal (the
+  body region has no block: FuncOps.td:357, AsyncOps.td:192, MLProgramOps.td:90 and :440, ShapeOps.td:1085), :always
+  (WasmSSAOps.td:263, :356, :555, :595)."
+  {"func.func" :external "async.func" :external "ml_program.func" :external "ml_program.subgraph" :external
+   "shape.func" :external "wasmssa.import_func" :always "wasmssa.import_global" :always "wasmssa.import_mem" :always
+   "wasmssa.import_table" :always})
+
+(defn- function-like-declaration?
+  "SymbolOpInterface::isDeclaration: the ops of declaration-ops, else false."
+  [ir o]
+  (case (declaration-ops (op-key-name ir o))
+    :always true
+    :external (let [rs (:regions (op ir o))] (or (empty? rs) (empty? (region-blocks ir (first rs)))))
+    false))
+
+(defn- verify-symbol
+  "The Symbol interface's verify (SymbolInterfaces.td:164) with detail::verifySymbol. An optional symbol (isOptionalSymbol
+  true: builtin.module, BuiltinOps.td:74; pdl.pattern, PDLOps.td:439; spirv.module, SPIRVStructureOps.td:644) without a name
+  passes."
+  [V o]
+  (let [ir (:ir V) c (:c V) x (op ir o)
+        optional (contains? #{"builtin.module" "pdl.pattern" "spirv.module"} (op-key-name ir o))
+        nm (attr-of ir o "sym_name")
+        vis (canon c (attr-of ir o "sym_visibility"))
+        str-val (fn [a] (cond (string? a) a (and (seq? a) (= 'str (first a))) (second a)))]
+    (cond (and optional (nil? nm)) true
+          (nil? (str-val (canon c nm))) (op-error! V o "requires string attribute 'sym_name'")
+          (and (some? vis) (nil? (str-val vis)))
+          (op-error! V o (str "requires visibility attribute 'sym_visibility' to be a string attribute, but got " (attr-str vis)))
+          (and (some? vis) (not (contains? #{"public" "private" "nested"} (str-val vis))))
+          (op-error! V o (str "visibility expected to be one of [\"public\", \"private\", \"nested\"], but got " (attr-str vis)))
+          (and (function-like-declaration? ir o) (or (nil? vis) (= "public" (str-val vis))))
+          (op-error! V o "symbol declaration cannot have public visibility")
+          (seq (:results x)) (op-error! V o "symbols must not have results")
+          (let [pp (parent-op ir o)]
+            (and pp (not (trait? ir pp (str T "SymbolTable"))) (registered? ir pp)))
+          (op-error! V o "symbol's parent must have the SymbolTable trait")
+          :else true)))
+
+(defn- verify-module
+  "ModuleOp::verify (mlir/lib/IR/BuiltinDialect.cpp): attribute names dialect-prefixed but sym_name and sym_visibility."
+  [V o]
+  (let [bad (first (filter (fn [^String k] (and (neg? (.indexOf k ".")) (not (contains? #{"sym_name" "sym_visibility"} k))))
+                           (sort (map attr-name (keys (:attrs (op (:ir V) o)))))))]
+    (if bad (op-error! V o (str "can only contain attributes with dialect-prefixed names, found: '" bad "'")) true)))
+
+(defn- required-attrs [V o def]
+  (let [ir (:ir V)
+        missing (first (for [a (sort-by :name (:attributes def))
+                             :when (and (not= :optional (:kind a)) (not= :derived (:kind a))
+                                        (nil? (:default-value (asm/constraint (:constraint a))))
+                                        (nil? (attr-of ir o (:name a))))]
+                         (:name a)))]
+    (if missing (op-error! V o (str "requires attribute '" missing "'")) true)))
+
+(defn- op-invariants!
+  "OpInvariants at its place in genTraits' order: op-invariants-hook (track K's verifyInvariantsImpl), a refusal recorded and
+  the required attributes checked alone; without the hook (or {:ods false}) the required attributes alone."
+  [V o def x]
+  (let [c (:c V) f (and def (:ods c) (not (:tmp x)) @op-invariants-hook)]
+    (if-not f
+      (required-attrs V o def)
+      (let [r (try (f (:form x) (force (:ods-aliases c)))
+                   (catch Exception e (.add ^ArrayList (:port-errors V) [(op-name* (:ir V) o) (str "verify-ods: " (.getMessage e))]) nil))]
+        (cond (nil? r) true
+              (string? r) (emit! c (op-loc c (:ir V) o) r)
+              (:refused r) (do (refused! c r :verify) (required-attrs V o def))
+              ;; a helper's own errors through the op first (verify-ods's :before, queue 633 M3)
+              :else (do (doseq [m (:before r)] (emit! c (op-loc c (:ir V) o) m))
+                        (emit! c (op-loc c (:ir V) o) (:message r))))))))
+
+(defn- asm-var
+  "A var of arbace.repr.mlir.asm by name, or nil when asm has none (E1f's hooks, merged in either order)."
+  [sym]
+  (ns-resolve (the-ns 'arbace.repr.mlir.asm) sym))
+
+;; E1f's port results as maps (the board, 2026-12-08T14:56:09Z and 15:12:15Z; queue 633 M3 agreed): run-port takes them, so
+;; asm's switch is on wherever this namespace is loaded
+(when-let [v (asm-var 'port-results-at)] (reset! @v true))
+
+(defn- form-op
+  "The op of the IR whose form is `form` (identical?), else nil."
+  [ir form]
+  (first (filter #(identical? form (:form (op ir %))) (range (count (:ops ir))))))
+
+(defn- run-port
+  "A port's verify (f form) -> nil, a message (an error at the op), or E1f's map {:message MSG :at FORM :notes [[FORM-or-nil
+  MSG] ...] :more [MSG ...]} (the board, 2026-12-08T15:12:15Z): the error at the op whose form is :at (identical?; absent or
+  not an op of the IR: the op itself, e.g. FuncOp::verifyRegions' returnOp->emitOpError), its notes at their ops' places (nil:
+  the error's), then :more's errors at the op. A port's exception counts as no message (counted)."
+  [V o f]
+  (let [ir (:ir V) c (:c V)
+        r (try (f (:form (op ir o)))
+               (catch Exception e (.add ^ArrayList (:port-errors V) [(op-name* ir o) (.getMessage e)]) nil))
+        loc-of (fn [form dflt] (if-let [o2 (when form (form-op ir form))] (op-loc c ir o2) dflt))]
+    (cond (nil? r) true
+          (map? r) (do (apply emit! c (loc-of (:at r) (op-loc c ir o)) (:message r)
+                              (for [[nf nm] (:notes r)] [(loc-of nf nil) nm]))
+                       (doseq [m (:more r)] (emit! c (op-loc c ir o) m))
+                       false)
+          :else (emit! c (op-loc c ir o) r))))
+
+(defn- verify-dynamic
+  "A dynamic op's verifyFn (TestDialect.cpp:266-300)."
+  [V o kind]
+  (let [x (op (:ir V) o) no (count (:operands x)) nr (count (:results x))]
+    (case kind
+      :one-operand-two-results (cond (not= 1 no) (op-error! V o (str "expected 1 operand, but had " no))
+                                     (not= 2 nr) (op-error! V o (str "expected 2 results, but had " nr))
+                                     :else true)
+      :no-operands-no-results (if (and (zero? no) (zero? nr)) true
+                                  (emit-error! V o "operation should have no operands and no results"))
+      true)))
+
+(defn- verify-invariants!
+  "RegisteredOperationName::verifyInvariants in genTraits' order."
+  [V o]
+  (let [ir (:ir V) n (op-key-name ir o) def (asm/op-def n) x (op ir o) ts (trait-list n)]
+    (and (if-let [m (and def
+                        (or (size-error "Region" (:regions def) (count (:regions x)))
+                            (size-error "Result" (:results def) (count (:results x)))
+                            (size-error "Successor" (:successors def) (count (:succ x)))
+                            (size-error "Operand" (:operands def) (count (:operands x)))))]
+           (op-error! V o m) true)
+         (every? #(verify-native-trait V o %) (filter :structural ts))
+         (op-invariants! V o def x)
+         (every? (fn [t] (cond (:structural t) true
+                               (= :native (:kind t)) (verify-native-trait V o t)
+                               (= "::mlir::SymbolOpInterface::Trait" (:name t)) (verify-symbol V o)
+                               :else true))
+                 ts)
+         (cond (= "builtin.module" n) (verify-module V o)
+               (:tmp x) true
+               (dynamic-ops n) (verify-dynamic V o (:verify (dynamic-ops n)))
+               :else (if-let [f (:verify (.get ^java.util.Map asm/op-registry n))] (run-port V o f) true)))))
+
+(defn- verify-implicit-terminator [V o trait]
+  (let [ir (:ir V)
+        want (cpp-class->op (:cpp-namespace (asm/op-def (op-key-name ir o))) (first (template-args (:name trait))))]
+    (loop [[r & more] (:regions (op ir o))]
+      (if (nil? r) true
+          (let [bs (region-blocks ir r)]
+            (if (or (empty? bs) (= want (op-name* ir (peek (block-ops ir (first bs))))) (empty? (block-ops ir (first bs))))
+              (recur more)
+              (op-error! V o (str "expects regions to end with '" want "', found '" (op-name* ir (peek (block-ops ir (first bs)))) "'")
+                         [nil (str "in custom textual format, the absence of terminator implies '" want "'")])))))))
+
+(defn- verify-isolated [V o]
+  (let [ir (:ir V) c (:c V)]
+    (loop [[r & more] (:regions (op ir o))]
+      (if (nil? r) true
+          (let [bad (loop [pending [r]]
+                      (when-let [pr (peek pending)]
+                        (let [pending (pop pending)
+                              res (reduce (fn [acc o2]
+                                            (if (:bad acc) acc
+                                                (if-let [u (some (fn [v] (when-not (region-ancestor? ir r (value-region ir v)) o2)) (:operands (op ir o2)))]
+                                                  {:bad u}
+                                                  (update acc :pending into (when (and (seq (:regions (op ir o2))) (not (isolated-op? ir o2)))
+                                                                              (:regions (op ir o2)))))))
+                                          {:pending pending}
+                                          (for [bb (region-blocks ir pr) o2 (block-ops ir bb)] o2))]
+                          (if (:bad res) (:bad res) (recur (:pending res))))))]
+            (if bad
+              (op-error! V bad "using value defined outside the region" [(op-loc c ir o) "required by region isolation constraints"])
+              (recur more)))))))
+
+(defn- verify-symbol-users!
+  "detail::verifySymbolTable's last part (SymbolTable.cpp:507-524): walkSymbolTable over the table's region (SymbolTable.cpp:80-100:
+  a worklist of regions, the last pushed taken first, each region's ops in order, a nested symbol table's regions not entered),
+  each op's registered :verify-symbol-uses (SymbolUserOpInterface::verifySymbolUses; E1e's ports), then SymbolUserAttrInterface's
+  verifySymbolUses on its discardable attributes (SymbolTable.cpp:513-518: E1f's asm/attr-symbol-uses, when asm has it), the
+  first failure ending the walk."
+  [V o]
+  (let [ir (:ir V)
+        attr-uses (some-> (asm-var 'attr-symbol-uses) deref)]
+    (loop [wl (vec (:regions (op ir o)))]
+      (if (empty? wl)
+        true
+        (let [r (peek wl)
+              [ok wl] (reduce (fn [[_ wl] o2]
+                                (let [x (op ir o2)
+                                      f (when-not (:tmp x) (:verify-symbol-uses (.get ^java.util.Map asm/op-registry (:name x))))]
+                                  (if (or (and f (not (run-port V o2 f)))
+                                          (and attr-uses (not (:tmp x)) (not (run-port V o2 attr-uses))))
+                                    (reduced [false wl])
+                                    [true (if (trait? ir o2 (str T "SymbolTable")) wl (into wl (:regions x)))])))
+                              [true (pop wl)]
+                              (for [bb (region-blocks ir r) o2 (block-ops ir bb)] o2))]
+          (if ok (recur wl) false))))))
+
+(defn- verify-symbol-table [V o]
+  (let [ir (:ir V) c (:c V) rs (:regions (op ir o))]
+    (cond (not= 1 (count rs)) (op-error! V o "Operations with a 'SymbolTable' must have exactly one region")
+          (not= 1 (count (region-blocks ir (first rs)))) (op-error! V o "Operations with a 'SymbolTable' must have exactly one block")
+          :else
+          (and (let [seen (HashMap.)]
+                 (loop [[o2 & more] (for [bb (region-blocks ir (first rs)) o2 (block-ops ir bb)] o2)]
+                   (if (nil? o2) true
+                       (let [nm (canon c (attr-of ir o2 "sym_name"))
+                             s (cond (string? nm) nm (and (seq? nm) (= 'str (first nm))) (second nm))]
+                         (cond (nil? s) (recur more)
+                               (.containsKey seen s)
+                               (emit-error! V o2 (str "redefinition of symbol named '" s "'") [(.get seen s) "see existing symbol definition here"])
+                               :else (do (.put seen s (op-loc c ir o2)) (recur more)))))))
+               (verify-symbol-users! V o)))))
+
+(defn- verify-region-invariants!
+  "RegisteredOperationName::verifyRegionInvariants: the region traits in the op's trait order (verifyRegionTraits), then the
+  op's verifyRegions() (hasRegionVerifier: a port's registered :verify-regions, E1e's; Verifier.cpp's verifyOnExit, after the
+  nested ops)."
+  [V o]
+  (and (every? (fn [t]
+                 (let [tn (str (:name t))]
+                   (cond (.startsWith tn (str T "SingleBlockImplicitTerminator")) (verify-implicit-terminator V o t)
+                         (= tn (str T "IsIsolatedFromAbove")) (verify-isolated V o)
+                         (= tn (str T "SymbolTable")) (verify-symbol-table V o)
+                         :else true)))
+               (:traits (asm/op-def (op-key-name (:ir V) o))))
+       (let [x (op (:ir V) o)]
+         (if-let [g (when-not (:tmp x) (:verify-regions (.get ^java.util.Map asm/op-registry (:name x))))]
+           (run-port V o g)
+           true))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the walk (Verifier.cpp's OperationVerifier)
+
+(defn- token? [t] (= 'token t))
+
+(defn- may-be-valid-without-terminator? [ir b]
+  (let [r (:region (blk ir b))]
+    (and (= 1 (count (region-blocks ir r)))
+         (let [o (:op (reg ir r))] (might-trait? ir o (str T "NoTerminator"))))))
+
+(defn- verify-token-values! [V o]
+  (let [ir (:ir V) c (:c V) ^HashMap uses (:uses V)
+        check (fn [v on-producer-error]
+                (or (not (token? (:type (vinfo ir v))))
+                    (if-not (might-trait? ir o (str T "TokenProducerTrait"))
+                      (on-producer-error)
+                      (every? (fn [[u i]] (or (might-trait? ir u (str T "TokenConsumerTrait"))
+                                              (op-error! V u (str "consumes token operand #" i " but does not have the TokenConsumerTrait"))))
+                              (reverse (.get uses (real-val ir v)))))))]
+    (and (every? (fn [[i v]] (check v #(op-error! V o (str "produces token result #" i " but does not have the TokenProducerTrait"))))
+                 (map-indexed vector (:results (op ir o))))
+         (every? (fn [r] (let [bs (region-blocks ir r)]
+                           (or (empty? bs)
+                               (every? (fn [[i a]] (check a #(emit! c (arg-loc c ir a) (str "token entry block argument #" i " requires the parent operation to have the TokenProducerTrait"))))
+                                       (map-indexed vector (:args (blk ir (first bs))))))))
+                 (:regions (op ir o))))))
+
+(defn- on-entrance-op! [V o]
+  (let [ir (:ir V) x (op ir o)]
+    (and (if (registered? ir o) (verify-invariants! V o) true)
+         (verify-token-values! V o)
+         (every? (fn [r]
+                   (let [bs (region-blocks ir r)]
+                     (cond (and (registered? ir o) (= :graph (region-kind ir o)) (> (count bs) 1))
+                           (op-error! V o (str "expects graph region #" (.indexOf ^List (:regions x) r) " to have 0 or 1 blocks"))
+                           (empty? bs) true
+                           (some (fn [bb] (some #(contains? (set (:succ (op ir %))) (first bs)) (block-ops ir bb))) bs)
+                           (emit-error! V o "entry block of region may not have predecessors")
+                           :else true)))
+                 (:regions x)))))
+
+(defn- on-entrance-block! [V b]
+  (let [ir (:ir V) c (:c V) x (blk ir b)]
+    (and (every? (fn [[i a]] (or (not (token? (:type (vinfo ir a)))) (zero? (long (:index x)))
+                                 (emit! c (arg-loc c ir a) (str "token block argument #" i " is only allowed in a region entry block"))))
+                 (map-indexed vector (:args x)))
+         (if (empty? (:ops x))
+           (or (may-be-valid-without-terminator? ir b)
+               (emit! c (op-loc c ir (:op (reg ir (:region x)))) "empty block: expect at least a terminator"))
+           (every? (fn [o] (or (empty? (:succ (op ir o))) (= o (peek (:ops x)))
+                               (emit-error! V o "operation with block successors must terminate its parent block")))
+                   (:ops x))))))
+
+(defn- on-exit-block! [V b]
+  (let [ir (:ir V) x (blk ir b) last-op (peek (:ops x))]
+    (cond (some #(not= (:region x) (:region (blk ir %))) (successors-of ir b))
+          (op-error! V last-op "branching to block of a different region")
+          (may-be-valid-without-terminator? ir b) true
+          (not (might-trait? ir last-op (str T "IsTerminator")))
+          (let [s (print-op-generic ir last-op)]
+            (emit-error! V last-op (str "block with no terminator, has " (when (>= (.indexOf s "\n") 0) "\n") s)))
+          :else true)))
+
+(declare verify-op-and-dominance!)
+
+(defn- on-exit-op! [V o]
+  (let [ir (:ir V) x (op ir o)
+        isolated (for [r (:regions x) bb (region-blocks ir r) o2 (block-ops ir bb) :when (isolated-op? ir o2)] o2)
+        ok (reduce (fn [ok o2] (and (verify-op-and-dominance! V o2) ok)) true (doall isolated))]
+    (and ok
+         (let [d (referenced-dialect (str (:name x)))]
+           (cond (registered? ir o) (verify-region-invariants! V o)
+                 (or (nil? d) (not (registered-dialect? d)))
+                 (if (:allow-unregistered (:c V)) true
+                     (op-error! V o "created with unregistered dialect. If this is intended, please call allowUnregisteredDialects() on the MLIRContext, or use -allow-unregistered-dialect with the MLIR opt tool used"))
+                 (not (contains? unknown-op-dialects d))
+                 (emit-error! V o (str "unregistered operation '" (:name x) "' found in dialect ('" d "') that does not allow unknown operations"))
+                 :else true)))))
+
+(defn- verify-operation! [V o]
+  (let [ir (:ir V) work (ArrayList.)]
+    (.add work [:op o false])
+    (loop []
+      (if (.isEmpty work)
+        true
+        (let [i (dec (.size work)) [kind item exit] (.get work (int i))]
+          (if exit
+            (when (if (= kind :op) (on-exit-op! V item) (on-exit-block! V item))
+              (.remove work (int i))
+              (recur))
+            (do (.set work (int i) [kind item true])
+                (when (if (= kind :op) (on-entrance-op! V item) (on-entrance-block! V item))
+                  (if (= kind :block)
+                    (doseq [o2 (reverse (block-ops ir item))]
+                      (when (or (empty? (:regions (op ir o2))) (not (isolated-op? ir o2))) (.add work [:op o2 false])))
+                    (doseq [r (reverse (:regions (op ir item))) bb (reverse (region-blocks ir r))] (.add work [:block bb false])))
+                  (recur)))))))))
+
+(defn- dominance-note [V o v]
+  (let [ir (:ir V) c (:c V) x (vinfo ir v)
+        b1 (:block (op ir o)) r1 (:region (blk ir b1))]
+    (if (:result x)
+      (let [d (:op x) b2 (:block (op ir d)) r2 (:region (blk ir b2))]
+        [(op-loc c ir d)
+         (str "operand defined here"
+              (cond (= b1 b2) " (op in the same block)"
+                    (= r1 r2) " (op in the same region)"
+                    (and (not= r1 r2) (region-ancestor? ir r2 r1)) " (op in a parent region)"
+                    (and (not= r1 r2) (region-ancestor? ir r1 r2)) " (op in a child region)"
+                    :else " (op is neither in a parent nor in a child region)"))])
+      (let [b2 (:block x) r2 (:region (blk ir b2))]
+        [(op-loc c ir (:op (reg ir r2)))
+         (str "operand defined as a block argument (block #" (:index (blk ir b2))
+              (cond (= r1 r2) " in the same region)"
+                    (region-ancestor? ir r2 r1) " in a parent region)"
+                    (region-ancestor? ir r1 r2) " in a child region)"
+                    :else " neither in a parent nor in a child region)"))]))))
+
+(defn- verify-dominance! [V top]
+  (let [ir (:ir V) stack (ArrayList.)]
+    (.add stack top)
+    (loop []
+      (if (.isEmpty stack)
+        true
+        (let [o (.remove stack (int (dec (.size stack))))
+              bad (some (fn [[bb o2]]
+                          (or (when (reachable-from-entry? V bb)
+                                (some (fn [[i v]] (when-not (value-properly-dominates? V v o2) [o2 i v]))
+                                      (map-indexed vector (:operands (op ir o2)))))
+                              (do (when (and (seq (:regions (op ir o2))) (not (isolated-op? ir o2))) (.add stack o2)) nil)))
+                        (for [r (:regions (op ir o)) bb (region-blocks ir r) o2 (block-ops ir bb)] [bb o2]))]
+          (if bad
+            (let [[o2 i v] bad] (emit-error! V o2 (str "operand #" i " does not dominate this use") (dominance-note V o2 v)))
+            (recur)))))))
+
+(defn- verify-op-and-dominance! [V o]
+  (and (verify-operation! V o)
+       (or (empty? (:regions (op (:ir V) o))) (verify-dominance! V o))))
+
+(defn- use-lists [ir]
+  (let [uses (HashMap.)]
+    (doseq [o (range (.size ^ArrayList (:ops ir))) [i v] (map-indexed vector (:operands (op ir o)))]
+      (let [rv (real-val ir v)] (.put uses rv (conj (or (.get uses rv) []) [o i]))))
+    uses))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the entry points
+
+(defn context
+  "A verification's context: `name` the file's path as mlir-opt names it, `file-text` the whole file, [start, ...) the
+  section's offsets in it, `section-text` its text (the forms' :mlir/at are offsets in it), `forms` the reader's forms (for
+  the aliases), `opts` {:allow-unregistered :no-implicit-module :ods} (:ods false: without track K's ODS half, the parse-time
+  checks and op-invariants-hook, the required attributes alone)."
+  [name file-text start section-text forms opts]
+  (let [defs (filter #(and (seq? %) (contains? '#{attr-alias-def type-alias-def} (first %))) forms)]
+    (merge {:name name :nls (when file-text (split/newline-offsets file-text)) :start (long (or start 0)) :text section-text
+            :diags (ArrayList.) :refusals (ArrayList.) :ods true
+            :ods-aliases (delay (try (vo/section-aliases forms) (catch Exception _ nil)))
+            :attr-aliases (into {} (for [[k n v] defs :when (= k 'attr-alias-def)] [n v]))
+            :type-aliases (into {} (for [[k n v] defs :when (= k 'type-alias-def)] [n v]))}
+           opts)))
+
+(declare verify-forms*)
+
+(defn verify-forms
+  "The parse's resolution and verification of a section's forms, as mlir-opt runs them (parseSourceFile's finalize, then
+  -verify-each's verification of the parse, parseSourceFile's container): the diagnostics in order, [] when it verifies.
+  Returns {:diags [...] :stage :resolve|:verify|:container|nil :port-errors [[op msg] ...] :refusals [{:refused :why :op
+  :stage} ...]}, a diagnostic emitted after a refusal of the ODS half marked :after-refusal."
+  [c forms]
+  ;; vo/*prop-dict-written?*: K's default, the reader's :mlir/prop-dict (D3, 633-K9)
+  (verify-forms* c forms))
+
+(defn- verify-forms*
+  [c forms]
+  (let [V {:c c :dom (HashMap.) :port-errors (ArrayList.)}
+        stage (volatile! nil)]
+    ;; the ports' checks that ask of the IR around their op (the parent, a defining op, a symbol, the section's aliases) read
+    ;; the section's forms (asm/*verify-forms*, E1e's verify-util; skipped without them)
+    (binding [asm/*verify-forms* forms]
+    (try
+      (let [ir (build c forms)
+            V (assoc V :ir ir :uses (use-lists ir))]
+        (when-not (verify-op-and-dominance! V 0) (vreset! stage :verify))
+        (when (and (nil? @stage) (:no-implicit-module c))
+          (let [n (count (block-ops ir 0))]
+            (when (not= 1 n)
+              (emit! c (if (pos? (long (:start c))) (pos-loc c 0) {:file (:name c) :line 0 :col 0})
+                     (str "source must contain a single top-level operation, found: " n))
+              (vreset! stage :container)))))
+      (catch arbace.lang.ExceptionInfo e
+        (if (::fatal (ex-data e)) (vreset! stage :resolve) (throw e)))))
+    {:diags (vec (:diags c)) :stage @stage :port-errors (vec (:port-errors V)) :refusals (vec (:refusals c))}))
+
+(def structural-messages
+  "The diagnostics this namespace gives, as patterns over an expected-* text (a test writes a part of the message): Parser.cpp's
+  SSA and block scopes, Verifier.cpp's, Dominance's users', the structural and the ported native traits' (OpDefinition.h,
+  Operation.cpp), SymbolTable.cpp's and SymbolInterfaces.td's, ModuleOp::verify's. An expected diagnostic one of them finds is
+  a structural one (bin/repr-mlir diag check counts the sections whose expected diagnostics all are)."
+  [#"block with no terminator" #"empty block: expect at least a terminator" #"must terminate its parent block"
+   #"branching to block of a different region" #"entry block of region may not have predecessors"
+   #"graph region #\d+ to have 0 or 1 blocks" #"created with unregistered dialect" #"unregistered operation '.*' found in dialect"
+   #"does not dominate this use" #"operand defined (here|as a block argument)" #"using value defined outside the region"
+   #"required by region isolation constraints" #"redefinition of symbol named" #"see existing symbol definition here"
+   #"Operations with a 'SymbolTable' must have exactly one" #"requires string attribute 'sym_name'"
+   #"visibility attribute 'sym_visibility'" #"visibility expected to be one of" #"symbol declaration cannot have public visibility"
+   #"symbols must not have results" #"symbol's parent must have the SymbolTable trait"
+   #"requires (zero|one|a single|at least \d+) (operand|result|region|successor)s?\b" #"requires \d+ successors? but found"
+   #"expected \d+ (or more )?(operands|results|regions)" #"expects parent op (to be one of )?'" #"expects ancestor op"
+   #"if (a result|an operand) is non-scalar, then" #"all non-scalar operands/results must have the same shape and base type"
+   #"expects regions to end with" #"in custom textual format, the absence of terminator implies"
+   #"must be the last operation in the parent block" #"expects region #\d+ to have 0 or 1 blocks" #"expects a non-empty block"
+   #"region #\d+ should have no arguments" #"count \(\d+\) does not match with the total size" #"attribute cannot have negative elements"
+   #"requires all operands to have the same type" #"requires the same (shape|element type|type|encoding) for all operands"
+   #"operands don't have matching ranks" #"result type has different rank than operands" #"requires a floating point type"
+   #"(consumes token operand|produces token result) #" #"can only contain attributes with dialect-prefixed names"
+   #"requires attribute '" #"use of undeclared SSA value name" #"reference to an undefined block" #"redefinition of SSA value"
+   #"previously defined here" #"expects different type than prior uses" #"prior use here" #"definition of SSA value '.*' has type"
+   #"previously used here with type" #"reference to invalid result number" #"region entry argument '.*' is already in use"
+   #"previously referenced here" #"successors in non-terminator" #"operation being parsed with an unregistered dialect"
+   #"source must contain a single top-level operation" #"operation location alias was never defined" #"expected location, but found"])
+
+(defn structural-message?
+  "Whether an expected diagnostic's text is one of structural-messages'."
+  [^String text]
+  (boolean (some #(re-find % text) structural-messages)))
+
+(defn verify-section
+  "verify-forms on a section read from its text alone (no file): the diagnostics' lines are the section's."
+  ([section-text forms] (verify-section section-text forms {}))
+  ([^String section-text forms opts]
+   (verify-forms (context "section" section-text 0 section-text forms opts) forms)))
+
+(defn first-failure
+  "The first error's message of a section's forms (no positions needed), or nil: asm/verify-hook's shape."
+  [forms]
+  (let [{:keys [diags]} (verify-forms (context "section" nil 0 nil forms {:allow-unregistered true}) forms)]
+    (:message (first (filter #(= :error (:severity %)) diags)))))
+
+(defn install-verify-hook!
+  "Makes the canonical print (arbace.repr.mlir.asm/canonical-text) print a section generic when it does not verify, as
+  AsmPrinter's verifyOpAndAdjustFlags does."
+  []
+  (reset! asm/verify-hook first-failure))

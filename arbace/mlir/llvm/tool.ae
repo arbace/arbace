@@ -1,0 +1,84 @@
+(ns arbace.mlir.llvm.tool
+  "mlir-translate -mlir-to-llvmir as a tool of arbace.mlir.lit's table (queue 633, track Q; doc/mlir/TRANSLATE.md; doc/mlir/LIT.md,
+  \"The tool contract\"): mlir/lib/Tools/mlir-translate/MlirTranslateMain.cpp's driver at llvmorg-23.1.5 for the one translation
+  ported, the input split at `// -----` with -split-input-file (mlir/lib/Support/ToolUtilities.cpp's splitAndProcessBuffer: each
+  chunk read, made a module and translated, the chunks' outputs joined by the output marker, \"\" and a newline), a chunk's
+  error on stderr and the status 1, the other chunks still printed. An option it does not map refuses (no verdict); a chunk the
+  port refuses (an op, an attribute, a form of the reader not taken yet) refuses the run."
+  (:require [arbace.mlir.llvm :as ml]
+            [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.generic :as g]
+            [arbace.repr.mlir.dialects]
+            [arbace.string :as str])
+  (:import (java.nio.charset StandardCharsets)))
+
+(set! *warn-on-reflection* true)
+
+(defn- latin1 ^String [^bytes b] (String. b StandardCharsets/ISO_8859_1))
+(defn- ->latin1 ^bytes [^String s] (.getBytes s StandardCharsets/ISO_8859_1))
+
+(defn parse-args
+  "mlir-translate's command line as the Target/LLVMIR RUN lines write it: {:split MARKER-or-nil :input :output} or {:refused OPT}."
+  [args]
+  (loop [as (seq args) o {:translation nil :split nil :input nil :output nil}]
+    (if-not as
+      (if (= (:translation o) :mlir-to-llvmir) (update o :input #(or % "-")) {:refused "a translation other than -mlir-to-llvmir"})
+      (let [^String a (first as)]
+        (cond
+          (#{"-mlir-to-llvmir" "--mlir-to-llvmir"} a) (recur (next as) (assoc o :translation :mlir-to-llvmir))
+          (#{"-split-input-file" "--split-input-file"} a) (recur (next as) (assoc o :split "// -----"))
+          (re-matches #"--?split-input-file=.*" a) (let [v (subs a (inc (.indexOf a "=")))]
+                                                     (recur (next as) (assoc o :split (if (and (.startsWith v "\"") (.endsWith v "\"")) (subs v 1 (dec (count v))) v))))
+          (= a "-o") (recur (nnext as) (assoc o :output (second as)))
+          (and (.startsWith a "-") (not= a "-")) {:refused a}
+          :else (recur (next as) (assoc o :input a)))))))
+
+(defn translate-chunk
+  "One chunk's text translated: {:out TEXT} or {:error {:line :col :msg}} (MLIR's diagnostic) or {:refused WHAT}."
+  [^String text]
+  (let [parsed (try {:forms (first (g/parse-section text))}
+                    (catch arbace.lang.ExceptionInfo e
+                      (let [d (ex-data e)]
+                        (cond
+                          (:mlir/custom d) {:refused (str "the reader: " (ex-message e))}
+                          (:mlir/error d) {:error (merge {:line 1 :col 1 :msg (ex-message e)} (select-keys (:mlir/error d) [:line :col :msg]))}
+                          :else {:refused (str "the reader: " (ex-message e))}))))]
+    (if-let [forms (:forms parsed)]
+      (try {:out (ml/translate-section forms text)}
+           (catch arbace.lang.ExceptionInfo e
+             (let [d (ex-data e)]
+               (cond
+                 (:mlir/translate-refused d) {:refused (:mlir/translate-refused d)}
+                 (:mlir/translate d) {:error {:line 1 :col 1 :msg (:mlir/translate d)}}
+                 :else {:refused (str "an exception: " (ex-message e))}))))
+      parsed)))
+
+(defn mlir-translate
+  "The tool: (f ctx args) -> {:exit :stdout :stderr}, ARGS with the name first."
+  [ctx args]
+  (let [{:keys [split input output refused]} (parse-args (rest args))
+        refuse (requiring-resolve 'arbace.mlir.lit.shell/refuse)
+        abs (requiring-resolve 'arbace.mlir.lit.shell/abs-path)
+        read-file (requiring-resolve 'arbace.mlir.lit.shell/read-file)
+        write-file (requiring-resolve 'arbace.mlir.lit.shell/write-file!)]
+    (when refused (refuse (str "mlir-translate's option " refused)))
+    (let [^bytes in (if (= input "-") (or (:stdin ctx) (byte-array 0)) (read-file (abs (:cwd ctx) input)))
+          text (latin1 in)
+          nm (if (= input "-") "<stdin>" input)
+          parts (if split (mapv (fn [[s e]] [s (subs text s e)]) (:sections (m/split text split))) [[0 text]])
+          out (StringBuilder.) err (StringBuilder.)
+          failed (atom false)]
+      (doseq [[i [start part]] (map-indexed vector parts)]
+        (when (pos? i) (.append out "\n"))
+        (let [r (translate-chunk part)]
+          (cond
+            (:refused r) (refuse (str "mlir-translate: " (:refused r)))
+            (:error r) (let [e (:error r) line0 (count (filter #(= \newline %) (subs text 0 start)))]
+                         (reset! failed true)
+                         (.append err (str nm ":" (+ line0 (long (or (:line e) 1))) ":" (or (:col e) 1) ": error: " (:msg e) "\n")))
+            :else (.append out ^String (:out r)))))
+      (let [o (->latin1 (.toString out))]
+        (if (and output (not= output "-"))
+          (do (write-file (abs (:cwd ctx) output) o false)
+              {:exit (if @failed 1 0) :stdout (byte-array 0) :stderr (->latin1 (.toString err))})
+          {:exit (if @failed 1 0) :stdout o :stderr (->latin1 (.toString err))})))))

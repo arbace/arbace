@@ -1,0 +1,246 @@
+(ns arbace.mlir.yaml
+  "The YAML subset of mlir-linalg-ods-yaml-gen's input (LinalgNamedStructuredOps.yaml, made by the Python OpDSL), read as
+  llvm/lib/Support/YAMLParser.cpp at the pin llvmorg-23.1.5 reads it (doc/mlir/LINALG-YAML.md): a stream of documents, each
+  `---` with an optional tag, of block mappings (plain keys), block sequences (indented or, as a mapping's value, at the key's
+  column), tags before a nested collection (`!LinalgOpConfig`, kept as `:tag`, which YAMLTraits' mappings ignore), plain
+  scalars over several lines (folded as ScalarNode::getPlainValue folds them: a line break between two lines a space, each
+  empty line a newline), single-quoted scalars on one line (`''` a quote), literal block scalars `|`, `|-`, `|+` (the scanner's
+  scanBlockScalar: the indentation of the first non-empty line, chomping), the empty flow collections `[]` and `{}`, comments
+  (`#` at a line's start or after a blank), empty values (YAMLTraits' EmptyHNode). Anything else is refused with its line and
+  what it is, never guessed: tabs, carriage returns, directives, `...`, anchors and aliases, complex keys, double-quoted and
+  folded scalars, non-empty flow collections, compact mappings in sequence entries, tagged scalars, block scalars' indentation
+  indicators.
+
+  Nodes: {:k :map :entries [[key key-line key-col node] ...]}, {:k :seq :items [node ...]}, {:k :scalar :v STRING :raw TEXT},
+  {:k :null}, each with :line and :col (1-based) and :tag when tagged. Errors throw ex-info with {:yaml/error true :line :col
+  :msg}.")
+
+(set! *warn-on-reflection* true)
+
+(defn- fail [line col msg]
+  (throw (ex-info (str "YAML:" line ":" col ": " msg) {:yaml/error true :line line :col col :msg msg})))
+
+(defn- refuse [line col what]
+  (fail line col (str "outside the subset of LinalgNamedStructuredOps.yaml (arbace.mlir.yaml): " what)))
+
+(defn- lead ^long [^String s]
+  (let [n (.length s)] (loop [i 0] (if (and (< i n) (= \space (.charAt s i))) (recur (inc i)) i))))
+
+(defn- blank-line? [^String s] (= (lead s) (.length s)))
+(defn- comment-line? [^String s] (let [i (lead s)] (and (< i (.length s)) (= \# (.charAt s i)))))
+(defn- doc-start? [^String s] (or (= s "---") (.startsWith s "--- ")))
+(defn- seq-entry? [^String t] (or (= t "-") (.startsWith t "- ")))
+
+(defn- strip-comment
+  "The text before a comment (` #`, or `#` at the start), right-trimmed of blanks."
+  ^String [^String t]
+  (let [t (if (.startsWith t "#") "" (let [i (.indexOf t " #")] (if (neg? i) t (subs t 0 i))))]
+    (loop [e (.length t)] (if (and (pos? e) (= \space (.charAt t (dec e)))) (recur (dec e)) (subs t 0 e)))))
+
+(defn- fold-plain
+  "ScalarNode::getPlainValue's folding of a plain scalar's lines (each already trimmed): a break between two non-empty lines
+  a space, n empty lines between them n newlines."
+  ^String [lines]
+  (let [sb (StringBuilder. ^String (first lines))]
+    (loop [ls (rest lines) empties 0]
+      (if-let [l (first ls)]
+        (if (= "" l)
+          (recur (rest ls) (inc empties))
+          (do (if (zero? empties) (.append sb " ") (dotimes [_ empties] (.append sb "\n")))
+              (.append sb ^String l) (recur (rest ls) 0)))
+        (str sb)))))
+
+(defn- key-split
+  "A block mapping line's key and the rest after `: ` (or nil when the line is no `key:` line)."
+  [^String t]
+  (let [n (.length t)]
+    (loop [i 0]
+      (when (< i n)
+        (let [c (.charAt t i)]
+          (cond (and (= c \:) (or (= (inc i) n) (= \space (.charAt t (inc i)))))
+                [(subs t 0 i) (.trim (subs t (inc i)))]
+                (= c \#) (when (and (pos? i) (not= \space (.charAt t (dec i)))) (recur (inc i)))
+                :else (recur (inc i))))))))
+
+(defn- plain-key? [^String k]
+  (and (pos? (.length k)) (re-matches #"[A-Za-z0-9_][A-Za-z0-9_.\-]*" k)))
+
+(defn read-stream
+  "The documents of TEXT, in order: each its root node, nil for an empty document (YAMLTraits' Input skips them)."
+  [^String text]
+  (let [ls (vec (.split text "\n" -1))
+        n (count ls)
+        pos (volatile! 0)
+        line (fn ^String [i] (nth ls i))
+        sig (fn [] (loop [i @pos] (when (< i n) (let [s (line i)] (if (or (blank-line? s) (comment-line? s)) (recur (inc i)) i)))))]
+    (doseq [i (range n)]
+      (let [^String s (line i)]
+        (when-not (neg? (.indexOf s "\t")) (refuse (inc i) (inc (.indexOf s "\t")) "a tab"))
+        (when-not (neg? (.indexOf s "\r")) (refuse (inc i) (inc (.indexOf s "\r")) "a carriage return"))))
+    (letfn [(block-scalar [^String header c ln col]
+              ;; header: the text after `|`; c: the enclosing collection's indent (BlockExitIndent); ln: the header's line
+              (let [h (strip-comment header)
+                    chomp (cond (= h "") \space (= h "-") \- (= h "+") \+
+                                :else (refuse (inc ln) col (str "the block scalar header |" h)))
+                    exit c
+                    body0 (inc ln)]
+                ;; findBlockScalarIndent
+                (let [[bi breaks j done]
+                      (loop [j body0 breaks 0 max-all 0]
+                        (if (>= j n)
+                          [0 breaks j true]
+                          (let [^String s (line j) l (lead s)]
+                            (if (< l (.length s))
+                              (cond (<= l exit) [0 breaks j true]
+                                    (> max-all l) (fail (inc j) 1 "Leading all-spaces line must be smaller than the block indent")
+                                    :else [l breaks j false])
+                              (let [last? (= j (dec n))
+                                    max-all (if (and (not last?) (> l max-all)) l max-all)]
+                                (if last? [0 breaks j true] (recur (inc j) (inc breaks) max-all)))))))
+                      sb (StringBuilder.)]
+                  (loop [j j breaks breaks done done at-end (and done (>= j (dec n)) (>= j n))]
+                    (if done
+                      (let [at-end (or at-end (>= j n))
+                            breaks (if (and at-end (zero? breaks)) 1 breaks)
+                            v (str sb)
+                            k (case chomp \- 0 \+ breaks (if (= "" v) 0 1))]
+                        (dotimes [_ k] (.append sb "\n"))
+                        (vreset! pos (min j n))
+                        {:k :scalar :style :literal :v (str sb) :line (inc ln) :col col})
+                      (let [s (line j)
+                            l (min (lead s) bi)
+                            rest-s (subs s l)
+                            last? (= j (dec n))]
+                        (cond
+                          (= "" rest-s) (if last? (recur (inc j) breaks true true) (recur (inc j) (inc breaks) false false))
+                          (<= l exit) (recur j breaks true false)
+                          (< l bi) (if (.startsWith rest-s "#")
+                                     (recur j breaks true false)
+                                     (fail (inc j) (inc l) "A text line is less indented than the block scalar"))
+                          :else (do (dotimes [_ breaks] (.append sb "\n"))
+                                    (.append sb rest-s)
+                                    (if last? (recur (inc j) 0 true true) (recur (inc j) 1 false false))))))))))
+            (plain [^String first-text c ln col ctx]
+              (let [t (strip-comment first-text)]
+                (when (or (key-split t) (.endsWith t ":"))
+                  (refuse (inc ln) col (if (= ctx :seq-entry) "a compact mapping in a sequence entry" "a mapping value on its key's line")))
+                (vreset! pos (inc ln))
+                (if (not= t (.trim first-text))
+                  {:k :scalar :v t :raw t :line (inc ln) :col col}
+                  ;; continuation lines: more indented than the collection, not comments (blank lines kept if one follows)
+                  (loop [j (inc ln) acc [t] pending []]
+                    (let [^String s (when (< j n) (line j))]
+                      (cond
+                        (nil? s) (do (vreset! pos j) {:k :scalar :v (fold-plain acc) :raw (fold-plain acc) :line (inc ln) :col col})
+                        (blank-line? s) (recur (inc j) acc (conj pending ""))
+                        (and (> (lead s) c) (not (comment-line? s)) (not (doc-start? s)))
+                        (let [u (.trim s) v (strip-comment u)]
+                          (when (or (key-split v) (.endsWith v ":"))
+                            (refuse (inc j) (inc (lead s)) "a `key:` inside a plain scalar's continuation"))
+                          (if (not= u v)
+                            (do (vreset! pos (inc j)) (let [f (fold-plain (conj (into acc pending) v))] {:k :scalar :v f :raw f :line (inc ln) :col col}))
+                            (recur (inc j) (conj (into acc pending) v) [])))
+                        :else (do (vreset! pos (- j (count pending)))
+                                  (let [f (fold-plain acc)] {:k :scalar :v f :raw f :line (inc ln) :col col}))))))))
+            (single-quoted [^String t c ln col]
+              (let [m (.length t)
+                    [v e] (loop [i 1 sb (StringBuilder.)]
+                            (cond (>= i m) (refuse (inc ln) col "a single-quoted scalar over several lines")
+                                  (= \' (.charAt t i)) (if (and (< (inc i) m) (= \' (.charAt t (inc i))))
+                                                         (recur (+ i 2) (.append sb \'))
+                                                         [(str sb) (inc i)])
+                                  :else (recur (inc i) (.append sb (.charAt t i)))))
+                    after (subs t e)]
+                (when-not (or (= "" after) (= "" (strip-comment (str " " after))))
+                  (refuse (inc ln) (+ col e) "text after a quoted scalar"))
+                (vreset! pos (inc ln))
+                {:k :scalar :style :single :v v :raw (subs t 0 e) :line (inc ln) :col col}))
+            (nested [c ctx tag ln col]
+              (let [i (sig)
+                    s (when i (line i))]
+                (cond
+                  (and s (not (doc-start? s)) (> (lead s) c))
+                  (let [t (subs s (lead s))]
+                    (cond (seq-entry? t) (assoc (block-seq (lead s)) :tag tag)
+                          (key-split t) (assoc (block-map (lead s)) :tag tag)
+                          :else (refuse (inc i) (inc (lead s)) "a scalar on the line after its key or dash")))
+                  (and s (= ctx :map-value) (= (lead s) c) (seq-entry? (subs s c)))
+                  (assoc (block-seq c) :tag tag)
+                  tag (refuse (inc ln) col "a tag on an empty node")
+                  :else {:k :null :line (inc ln) :col col})))
+            (value [^String rest-text c ctx ln col]
+              ;; rest-text: what follows `key:` or `-` on line ln, trimmed; col its 1-based column
+              (vreset! pos (inc ln))
+              (let [t rest-text]
+                (cond
+                  (= "" (strip-comment t)) (nested c ctx nil ln col)
+                  (.startsWith t "!")
+                  (let [sp (.indexOf t " ")
+                        tag (if (neg? sp) t (subs t 0 sp))
+                        after (if (neg? sp) "" (.trim (subs t sp)))]
+                    (when-not (re-matches #"![A-Za-z0-9_]+" tag) (refuse (inc ln) col (str "the tag " tag)))
+                    (if (= "" (strip-comment after)) (nested c ctx tag ln col) (refuse (inc ln) col "a tagged scalar")))
+                  (.startsWith t "|") (block-scalar (subs t 1) c ln col)
+                  (.startsWith t ">") (refuse (inc ln) col "a folded block scalar")
+                  (.startsWith t "'") (single-quoted t c ln col)
+                  (.startsWith t "\"") (refuse (inc ln) col "a double-quoted scalar")
+                  (.startsWith t "[") (if (= "[]" (strip-comment t)) {:k :seq :items [] :line (inc ln) :col col}
+                                          (refuse (inc ln) col "a non-empty flow sequence"))
+                  (.startsWith t "{") (if (= "{}" (strip-comment t)) {:k :map :entries [] :line (inc ln) :col col}
+                                          (refuse (inc ln) col "a non-empty flow mapping"))
+                  (some #(.startsWith t ^String %) ["&" "*" "?" "%" "@" "`" "," "]" "}"])
+                  (refuse (inc ln) col (str "a node starting with " (subs t 0 1) " (anchor, alias, complex key or reserved)"))
+                  (seq-entry? t) (refuse (inc ln) col (if (= ctx :seq-entry) "a compact nested sequence" "a sequence on its key's line"))
+                  :else (plain t c ln col ctx))))
+            (block-map [c]
+              (loop [entries [] seen #{}]
+                (let [i (sig) ^String s (when i (line i))]
+                  (if (or (nil? s) (doc-start? s) (< (lead s) c))
+                    {:k :map :entries entries :line (when-let [[_ l] (first entries)] l) :col (inc c)}
+                    (let [l (lead s) t (subs s l)]
+                      (when (> l c) (fail (inc i) (inc l) "unexpected indentation in a block mapping"))
+                      (when (seq-entry? t) (fail (inc i) (inc l) "a sequence entry where a mapping key was expected"))
+                      (when (.startsWith t "...") (refuse (inc i) 1 "a document end marker"))
+                      (let [[k r] (or (key-split t) (refuse (inc i) (inc l) "a line that is no `key:` in a block mapping"))]
+                        (when-not (plain-key? k) (refuse (inc i) (inc l) (str "the key " (pr-str k))))
+                        (when (seen k) (fail (inc i) (inc l) (str "duplicated mapping key '" k "'")))
+                        (let [after-colon (subs t (inc (.length ^String k)))
+                              vcol (+ l (.length ^String k) 2 (lead after-colon))
+                              node (value r c :map-value i (max vcol (inc l)))]
+                          (recur (conj entries [k (inc i) (inc l) node]) (conj seen k)))))))))
+            (block-seq [c]
+              (loop [items [] first-line nil]
+                (let [i (sig) ^String s (when i (line i))]
+                  (if (or (nil? s) (doc-start? s) (not= (lead s) c) (not (seq-entry? (subs s c))))
+                    (do (when (and s (not (doc-start? s)) (> (lead s) c))
+                          (fail (inc i) (inc (lead s)) "unexpected indentation in a block sequence"))
+                        {:k :seq :items items :line first-line :col (inc c)})
+                    (let [t (subs s c) r (.trim (subs t 1))]
+                      (recur (conj items (value r c :seq-entry i (+ c 3))) (or first-line (inc i))))))))
+            (document [tag ln]
+              (let [i (sig) ^String s (when i (line i))]
+                (cond
+                  (or (nil? s) (doc-start? s)) (if tag (refuse (inc ln) 1 "a tagged empty document") nil)
+                  :else
+                  (let [l (lead s) t (subs s l)
+                        node (cond (seq-entry? t) (block-seq l)
+                                   (key-split t) (block-map l)
+                                   :else (refuse (inc i) (inc l) "a scalar document"))
+                        j (sig)]
+                    (when (and j (not (doc-start? (line j))))
+                      (fail (inc j) (inc (lead (line j))) "unexpected content after a document's root node"))
+                    (assoc node :tag tag)))))]
+      (loop [docs [] first? true]
+        (let [i (sig) ^String s (when i (line i))]
+          (cond
+            (nil? s) docs
+            (.startsWith s "%") (refuse (inc i) 1 "a directive")
+            (.startsWith s "...") (refuse (inc i) 1 "a document end marker")
+            (doc-start? s)
+            (let [r (strip-comment (.trim (subs s 3)))]
+              (vreset! pos (inc i))
+              (cond (= "" r) (recur (conj docs (document nil i)) false)
+                    (re-matches #"![A-Za-z0-9_]+" r) (recur (conj docs (document r i)) false)
+                    :else (refuse (inc i) 5 "content on the `---` line")))
+            first? (recur (conj docs (document nil i)) false)
+            :else (fail (inc i) 1 "unexpected content between documents")))))))

@@ -1,0 +1,1302 @@
+(ns arbace.repr.mlir.ops.verify-tm
+  "Hand ports of the tensor and memref dialects' C++ verifiers (queue 633, track E1e, group tm; doc/mlir/OPS-E1.md), at
+  llvmorg-23.1.5: mlir/lib/Dialect/Tensor/IR/TensorOps.cpp's and mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp's verify() and
+  verifyRegions(), with the helpers they call (mlir/lib/Dialect/Utils/ReshapeOpsUtils.cpp's reshape-like verification,
+  mlir/lib/Dialect/Utils/VerificationUtils.cpp, mlir/lib/IR/BuiltinTypes.cpp's isRankReducedType and the memref types'
+  strides and offset) and the interface verifiers their ops carry whose messages the pinned tests expect
+  (mlir/lib/Interfaces/ViewLikeInterface.cpp's OffsetSizeAndStrideOpInterface, mlir/lib/Interfaces/CastInterfaces.cpp's
+  CastOpInterface, mlir/lib/Dialect/MemRef/IR/MemoryAccessOpInterfaces.cpp's IndexedAccessOpInterface, memref.get_global's
+  SymbolUserOpInterface). A check this port cannot answer from the forms (a layout it cannot reduce to strides, an
+  affine expression to simplify) is skipped, never guessed. Loading it registers the ports (verify-util/port!)."
+  (:require [arbace.repr.mlir.affine :as af]
+            [arbace.repr.mlir.affine-simplify :as as]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; shapes, static lists and operands
+
+(def ^:private KD "ShapedType::kDynamic (INT64_MIN), as the static lists hold it." c/k-dynamic)
+
+(defn- dyn? [x] (or (= '? x) (= KD x)))
+(defn- n-of "A dimension, stride or offset as a long, `?` as kDynamic." [x] (if (= '? x) KD (long x)))
+(defn- dim-form "A dimension as the type forms write it (`?` dynamic)." [d] (if (dyn? d) '? d))
+(defn- dims "ShapedType::getShape as longs (kDynamic for `?`), nil when unranked." [t] (when-let [s (c/shape t)] (mapv n-of s)))
+(defn- static-vals "A DenseI64ArrayAttr's values (the static offsets, sizes, ...)." [op ^String nm]
+  (mapv n-of (c/array-values (c/get-attr op nm))))
+(defn- group [op ^String nm] (get (vu/operand-groups op) nm))
+(defn- group-type "The type of the ODS operand `nm` (its first value)." [op ^String nm] (second (first (group op nm))))
+(defn- result-type [op] (first (asm/op-result-types op)))
+(declare canonical-type)
+(defn- quoted "A Type streamed into a diagnostic: quoted, as MLIR prints it." [t] (vu/quoted (canonical-type t)))
+
+(defn- reassociation
+  "getReassociationIndices: the IndexListArrayAttr `reassociation` as [[i ...] ...], nil when it is not one."
+  [op]
+  (let [a (c/get-attr op "reassociation")]
+    (when (and (vector? a) (every? vector? a))
+      (let [r (mapv (fn [g] (mapv c/int-value g)) a)]
+        (when (every? #(every? integer? %) r) r)))))
+
+;; SaturatedInteger (mlir/include/mlir/Dialect/Utils/StaticValueUtils.h) over longs, kDynamic the saturated value
+(defn- sat* [a b]
+  (cond (and (not= KD b) (zero? (long b))) 0
+        (and (not= KD a) (zero? (long a))) 0
+        (or (= KD a) (= KD b)) KD
+        :else (* (long a) (long b))))
+(defn- sat+ [a b] (if (or (= KD a) (= KD b)) KD (+ (long a) (long b))))
+(defn- desaturate "SaturatedInteger::desaturate: the joined size, :fail on two different static ones." [a b]
+  (cond (and (= KD a) (not= KD b)) b
+        (and (not= KD a) (not= KD b) (not= a b)) :fail
+        :else a))
+
+;; mlir/lib/Dialect/Utils/VerificationUtils.cpp: mlir::verifyDynamicDimensionCount
+(defn- verify-dynamic-dimension-count [op t ^long n]
+  (when-let [s (dims t)]
+    (let [e (count (filter dyn? s))]
+      (when (not= e n)
+        (c/op-error op (str "incorrect number of dynamic sizes, has " n ", expected " e))))))
+
+;; mlir/lib/Dialect/Utils/VerificationUtils.cpp: mlir::verifyElementTypesMatch
+(defn- verify-element-types-match [op a b ^String an ^String bn]
+  (let [ea (c/element-type a) eb (c/element-type b)]
+    (when (not= ea eb)
+      (c/op-error op (str an " element type (" (quoted ea) ") does not match " bn " element type (" (quoted eb) ")")))))
+
+(defn- float-type? "isa<FloatType>." [t] (and (symbol? t) (some? (c/int-or-float-bit-width t)) (nil? (c/int-type-width t))))
+(defn- integer-type? "isa<IntegerType>." [t] (some? (c/int-type-width t)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; memref types: layout, memory space, strides and offset (mlir/lib/IR/BuiltinTypes.cpp, BuiltinAttributeInterfaces.cpp,
+;; BuiltinAttributes.cpp)
+
+(defn- layout-form? [x] (and (seq? x) (contains? #{'strided 'affine-map} (first x))))
+
+(defn- memref-layout "MemRefType::getLayout as written: a strided or affine-map form, nil for the default (identity)." [t]
+  (when (c/ranked-memref-type? t) (let [x (nth t 3 nil)] (when (layout-form? x) x))))
+
+(defn- memref-space "BaseMemRefType::getMemorySpace as written, nil when none." [t]
+  (cond (c/ranked-memref-type? t) (let [x3 (nth t 3 nil) x4 (nth t 4 nil)] (cond x4 x4 (and x3 (not (layout-form? x3))) x3))
+        (c/memref-type? t) (nth t 3 nil)))
+
+(defn- norm-space
+  "The memory space as MemRefType::get keeps it: an integer 0 dropped (skipDefaultMemorySpace), an i64 integer by value."
+  [s]
+  (if (and (seq? s) (= 'int (first s)))
+    (let [v (c/int-value s)]
+      (cond (and (number? v) (zero? (long v))) nil
+            (or (= 2 (count s)) (= 'i64 (nth s 2))) v
+            :else s))
+    s))
+
+(defn- same-space? [a b] (= (norm-space (memref-space a)) (norm-space (memref-space b))))
+
+(defn- identity-map? "AffineMap::isIdentity." [m]
+  (and (c/affine-map? m) (= (c/map-num-dims m) (count (c/map-results m)))
+       (every? true? (map-indexed (fn [i e] (= (c/dim-position e) i)) (c/map-results m)))))
+
+(defn- strided-parts [l] [(mapv n-of (second l)) (if (> (count l) 2) (n-of (nth l 2)) 0)])
+
+(defn- strided-form "StridedLayoutAttr::get(offset, strides) as the forms write it (the offset omitted when 0, as printed)." [strides offset]
+  (if (= 0 offset)
+    (list 'strided (mapv dim-form strides))
+    (list 'strided (mapv dim-form strides) (dim-form offset))))
+
+(defn- norm-layout
+  "The layout as MemRefType::get keeps it, for type equality: the identity affine map of the type's rank is the default
+  layout (nil); a strided layout with its offset."
+  [l ^long rank]
+  (cond (nil? l) nil
+        (and (c/affine-map? l) (identity-map? l) (zero? (c/map-num-symbols l)) (= rank (c/map-num-dims l))) nil
+        (= 'strided (first l)) (let [[s o] (strided-parts l)] (list 'strided s o))
+        :else l))
+
+(defn- type=
+  "Type equality: the forms equal, a memref's default layout and memory space as MLIR uniques them."
+  [a b]
+  (if (and (c/memref-type? a) (c/memref-type? b))
+    (and (= (c/ranked-memref-type? a) (c/ranked-memref-type? b))
+         (= (c/shape a) (c/shape b)) (= (c/element-type a) (c/element-type b)) (same-space? a b)
+         (= (norm-layout (memref-layout a) (c/rank a)) (norm-layout (memref-layout b) (c/rank b))))
+    (= a b)))
+
+(defn- memref-form "MemRefType::get(shape, elementType, layout, memorySpace) as a form." [shape elt layout space]
+  (let [space (when (norm-space space) space)]
+    (apply list 'memref (mapv dim-form shape) elt (concat (when layout [layout]) (when space [space])))))
+
+(defn- canonical-type
+  "A type as MLIR uniques and prints it: a memref's identity affine map, strided offset 0 and memory space 0 dropped (the
+  forms keep them as written)."
+  [t]
+  (cond (c/ranked-memref-type? t)
+        (let [l (norm-layout (memref-layout t) (c/rank t))]
+          (memref-form (dims t) (c/element-type t)
+                       (if (and (seq? l) (= 'strided (first l))) (strided-form (second l) (nth l 2)) l)
+                       (memref-space t)))
+        (c/memref-type? t)
+        (let [s (memref-space t)] (if (norm-space s) t (list 'memref '* (c/element-type t))))
+        :else t))
+
+(defn- layout-identity?
+  "MemRefLayoutAttrInterface::isIdentity (getAffineMap().isIdentity()): the default layout, an identity affine map, a
+  strided layout whose map is (d0) -> (d0)."
+  [t]
+  (let [l (memref-layout t)]
+    (cond (nil? l) true
+          (c/affine-map? l) (identity-map? l)
+          :else (let [[s o] (strided-parts l)] (and (= s [1]) (= 0 o))))))
+
+(defn- layout-num-symbols "getLayout().getAffineMap().getNumSymbols()." [t]
+  (let [l (memref-layout t)]
+    (cond (nil? l) 0
+          (c/affine-map? l) (c/map-num-symbols l)
+          :else (let [[s o] (strided-parts l)] (count (filter dyn? (cons o s)))))))
+
+(defn- canonical-strides
+  ;; mlir/lib/IR/BuiltinTypes.cpp: makeCanonicalStridedLayoutExpr's strides (a dynamic or zero size poisons the outer ones)
+  [shape]
+  (loop [i (dec (count shape)) running 1 poison false acc ()]
+    (if (neg? i)
+      (vec acc)
+      (let [size (long (nth shape i)) stride (if poison KD running)]
+        (if (pos? size)
+          (recur (dec i) (* running size) poison (conj acc stride))
+          (recur (dec i) running true (conj acc stride)))))))
+
+;; affine expressions as polynomials {[var ...] coefficient} (a linear form over dims, the coefficients over symbols)
+(defn- poly+ [p q] (into {} (remove (fn [[_ v]] (zero? (long v)))) (merge-with + p q)))
+(defn- poly* [p q]
+  (reduce poly+ {} (for [[m1 a] p [m2 b] q] {(vec (sort-by str (concat m1 m2))) (* (long a) (long b))})))
+(defn- poly-of
+  "An affine expression's polynomial, nil when it holds a floordiv, ceildiv or mod (simplifyAffineExpr not ported)."
+  [e]
+  (cond (integer? e) (if (zero? (long e)) {} {[] (long e)})
+        (symbol? e) {[e] 1}
+        (seq? e) (let [[o a b] e
+                       pa (poly-of a) pb (when (= 3 (count e)) (poly-of b))]
+                   (when (and pa (or pb (= 2 (count e))))
+                     (case o
+                       + (poly+ pa pb)
+                       - (if (= 2 (count e)) (poly* {[] -1} pa) (poly+ pa (poly* {[] -1} pb)))
+                       * (poly* pa pb)
+                       nil)))
+        :else nil))
+
+(defn- dim-var? [v] (= \d (.charAt ^String (name v) 0)))
+
+(defn- affine-strides-and-offset
+  ;; mlir/lib/IR/BuiltinAttributeInterfaces.cpp: getStridesAndOffset(AffineMap, ...), detail::getAffineMapStridesAndOffset
+  "[strides offset], :fail when the map is not strided, nil when this port cannot tell (a floordiv, ceildiv or mod, which
+  simplifyAffineExpr may or may not remove)."
+  [m shape]
+  (let [rs (c/map-results m)]
+    (cond (identity-map? m) [(if (empty? shape) [] (canonical-strides shape)) 0]
+          (not= 1 (count rs)) :fail
+          :else
+          (when-let [p (poly-of (first rs))]
+            (when (every? (fn [[mono _]] (<= (count (filter dim-var? mono)) 1)) p)
+              (let [coef (fn [sel]
+                           (let [q (into {} (keep (fn [[mono v]] (when-let [r (sel mono)] [r v]))) p)]
+                             (cond (empty? q) 0
+                                   (and (= 1 (count q)) (contains? q [])) (get q [])
+                                   :else KD)))]
+                [(mapv (fn [i] (let [d (c/dim i)]
+                                 (coef (fn [mono] (when (= [d] (filterv dim-var? mono)) (vec (remove #{d} mono)))))))
+                       (range (count shape)))
+                 (coef (fn [mono] (when (not-any? dim-var? mono) mono)))]))))))
+
+(defn- strides-and-offset
+  ;; mlir/lib/IR/BuiltinTypes.cpp: MemRefType::getStridesAndOffset (the layout's, StridedLayoutAttr::getStridesAndOffset)
+  "[strides offset] (kDynamic for `?`), :fail when not strided, nil when this port cannot tell."
+  [t]
+  (when (c/ranked-memref-type? t)
+    (let [l (memref-layout t) shape (dims t)]
+      (cond (nil? l) [(if (empty? shape) [] (canonical-strides shape)) 0]
+            (= 'strided (first l)) (strided-parts l)
+            :else (affine-strides-and-offset l shape)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; slices (mlir/lib/IR/BuiltinTypes.cpp, mlir/lib/Interfaces/ViewLikeInterface.cpp)
+
+;; mlir/lib/IR/BuiltinTypes.cpp: mlir::computeRankReductionMask (matchDynamic = false)
+(defn- rank-reduction-mask [os rs]
+  (loop [oi 0 ri 0 unused #{}]
+    (if (< oi (count os))
+      (let [o (nth os oi)]
+        (if (and (< ri (count rs)) (= o (nth rs ri)))
+          (recur (inc oi) (inc ri) unused)
+          (when (= 1 o) (recur (inc oi) ri (conj unused oi)))))
+      (when (= ri (count rs)) unused))))
+
+;; mlir/lib/IR/BuiltinTypes.cpp: mlir::isRankReducedType
+(defn- rank-reduced-type [orig cand]
+  (if (type= orig cand)
+    :success
+    (let [os (dims orig) cs (dims cand)]
+      (cond (> (count cs) (count os)) :rank-too-large
+            (nil? (rank-reduction-mask os cs)) :size-mismatch
+            (not= (c/element-type orig) (c/element-type cand)) :elem-type-mismatch
+            :else :success))))
+
+;; mlir/lib/Interfaces/ViewLikeInterface.cpp: mlir::verifyInBoundsSlice (generateErrorMessage = true), its message
+(defn- verify-in-bounds-slice [shape offsets sizes strides]
+  (some (fn [i]
+          (let [s (nth shape i) o (nth offsets i KD) z (nth sizes i KD) st (nth strides i KD)]
+            (cond (dyn? s) nil
+                  (dyn? o) nil
+                  (>= o s) (str "offset " i " is out-of-bounds: " o " >= " s)
+                  (or (dyn? z) (dyn? st)) nil
+                  :else (let [last-pos (+ o (* (dec z) st))]
+                          (when (>= last-pos s)
+                            (str "slice along dimension " i " runs out-of-bounds: " last-pos " >= " s))))))
+        (range (count shape))))
+
+;; mlir/lib/Interfaces/ViewLikeInterface.cpp: mlir::verifyListOfOperandsOrIntegers
+(defn- verify-list-of-operands-or-integers [^String nm ^long n static-vals ^long nvalues]
+  (let [e (count (filter #(= KD %) static-vals))]
+    (cond (not= (count static-vals) n) (str "expected " n " " nm " values, got " (count static-vals))
+          (not= nvalues e) (str "expected " e " dynamic " nm " values"))))
+
+;; mlir/lib/Interfaces/ViewLikeInterface.cpp: mlir::detail::verifyOffsetSizeAndStrideOp (OffsetSizeAndStrideOpInterface's
+;; verify; max-ranks the op's getArrayAttrMaxRanks)
+(defn- verify-offset-size-and-stride [op max-ranks]
+  (let [so (static-vals op "static_offsets") ss (static-vals op "static_sizes") st (static-vals op "static_strides")
+        no (count (group op "offsets")) ns (count (group op "sizes")) nst (count (group op "strides"))
+        ndyn (fn [xs] (count (filter #(= KD %) xs)))
+        [r0 r1 r2] max-ranks]
+    (cond
+      (not= ns (ndyn ss))
+      (str "expected the number of 'sizes' to match the number of dynamic entries in 'static_sizes' (" ns " vs " (ndyn ss) ")")
+      (not= nst (ndyn st))
+      (str "expected the number of 'strides' to match the number of dynamic entries in 'static_strides' (" nst " vs " (ndyn st) ")")
+      (not= no (ndyn so))
+      (str "expected the number of 'offsets' to match the number of dynamic entries in 'static_offsets' (" no " vs " (ndyn so) ")")
+      (and (not (and (= 1 (count so)) (= 1 r0))) (not= (count so) (count ss)))
+      (str "expected mixed offsets rank to match mixed sizes rank (" (count so) " vs " (count ss)
+           ") so the rank of the result type is well-formed.")
+      (not= (count ss) (count st))
+      (str "expected mixed sizes rank to match mixed strides rank (" (count ss) " vs " (count st)
+           ") so the rank of the result type is well-formed.")
+      :else
+      (or (verify-list-of-operands-or-integers "offset" r0 so no)
+          (verify-list-of-operands-or-integers "size" r1 ss ns)
+          (verify-list-of-operands-or-integers "stride" r2 st nst)
+          (some #(when (and (neg? (long %)) (not= KD %)) (str "expected offsets to be non-negative, but got " %)) so)
+          (some #(when (and (neg? (long %)) (not= KD %)) (str "expected sizes to be non-negative, but got " %)) ss)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reshapes (mlir/include/mlir/Dialect/Utils/ReshapeOpsUtils.h, mlir/lib/Dialect/Utils/ReshapeOpsUtils.cpp)
+
+;; mlir/lib/Dialect/Utils/ReshapeOpsUtils.cpp: mlir::isReassociationValid over getSymbolLessAffineMaps' maps (each of
+;; maxDim + 1 dims, no symbols): the invalid index, nil when valid
+(defn- reassociation-invalid-index [reassoc ^long nd]
+  (when (seq reassoc)
+    (loop [i 0 nxt 0]
+      (if (< i (count reassoc))
+        (let [g (nth reassoc i)]
+          (if (= g (vec (range nxt (+ nxt (count g)))))
+            (recur (inc i) (+ nxt (count g)))
+            i))
+        (when (not= nxt nd) (dec (count reassoc)))))))
+
+;; mlir/lib/Dialect/Utils/ReshapeOpsUtils.cpp: mlir::reshapeLikeShapesAreCompatible
+(defn- reshape-like-shapes-compatible [op cs es reassoc]
+  (loop [i 0 start 0]
+    (when (< i (count reassoc))
+      (let [g (nth reassoc i)
+            band (subvec es (min start (count es)) (min (+ start (count g)) (count es)))
+            found-dyn (some dyn? band)
+            lin (reduce * 1 (remove dyn? band))
+            err (if found-dyn
+                  (when-not (dyn? (nth cs i))
+                    (c/op-error op (str "expected dimension " i " of collapsed type to be dynamic since one or more of the "
+                                        "corresponding dimensions in the expanded type is dynamic")))
+                  (when (not= (nth cs i) lin)
+                    (c/op-error op (str "expected dimension " i " of collapsed type to be static value of " lin))))]
+        (or err (recur (inc i) (+ start (count g))))))))
+
+;; mlir/include/mlir/Dialect/Utils/ReshapeOpsUtils.h: verifyReshapeLikeTypes
+(defn- verify-reshape-like-types [op et ct reassoc]
+  (let [er (c/rank et) cr (c/rank ct) n (count reassoc)
+        nd (inc (long (reduce max 0 (apply concat reassoc))))]
+    (cond
+      (< er cr) (c/op-error op (str "expected the expanded type, " (quoted et) " to have a higher (or same) rank than the "
+                                    "collapsed type, " (quoted ct) "."))
+      (not= cr n) (c/op-error op (str "expected collapsed rank (" cr ") to equal the number of reassociation maps (" n ")."))
+      (and (pos? n) (not= nd er))
+      (c/op-error op (str "expected reassociation map #0 to have size equal to the expanded rank (" er "), but it is  " nd "."))
+      :else
+      (if-let [bad (reassociation-invalid-index reassoc nd)]
+        (c/op-error op (str "expected reassociation map #" bad " to be valid and contiguous."))
+        (reshape-like-shapes-compatible op (dims ct) (dims et) reassoc)))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: CollapseShapeOp::inferCollapsedType
+(defn- infer-collapsed-type [t reassoc]
+  (let [shape (dims t)
+        new-shape (loop [gs reassoc cur 0 acc []]
+                    (if-let [g (first gs)]
+                      (let [band (subvec shape (min cur (count shape)) (min (+ cur (count g)) (count shape)))]
+                        (recur (rest gs) (+ cur (count g)) (conj acc (if (some dyn? band) KD (reduce * 1 band)))))
+                      acc))]
+    (list 'tensor (mapv dim-form new-shape) (c/element-type t))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: verifyTensorReshapeOp
+(defn- verify-tensor-reshape [op et ct]
+  (let [reassoc (reassociation op)]
+    ;; an empty group: getSymbolLessAffineMaps asserts (expand_shape), not judged here
+    (when (and reassoc (every? seq reassoc) (every? #(not (neg? (long %))) (apply concat reassoc))
+               (c/ranked-tensor-type? et) (c/ranked-tensor-type? ct))
+      (or (verify-reshape-like-types op et ct reassoc)
+          (when (and (vu/static-shape? et) (vu/static-shape? ct))
+            (let [en (reduce * 1 (dims et)) cn (reduce * 1 (dims ct))]
+              (when (not= en cn) (c/op-error op (str "number of elements must be preserved: " en " != " cn)))))
+          (let [exp (infer-collapsed-type et reassoc)]
+            ;; isSameTypeWithoutEncoding
+            (when-not (and (= (c/shape exp) (c/shape ct)) (= (c/element-type exp) (c/element-type ct)))
+              (c/op-error op (str "expected collapsed type to be " (quoted exp) ", but got " (quoted ct)))))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: verifyCollapsedShape
+(defn- verify-collapsed-shape [op cs es reassoc allow-multiple-dynamic]
+  (if (not= (count cs) (count reassoc))
+    (c/op-error op (str "invalid number of reassociation groups: found " (count reassoc) ", expected " (count cs)))
+    (let [r (loop [ci 0 nxt 0]
+              (if (< ci (count reassoc))
+                (let [g (nth reassoc ci)
+                      r (loop [es* g nxt nxt found false]
+                          (if-let [ed (first es*)]
+                            (cond (not= ed nxt) [:err (c/op-error op "reassociation indices must be contiguous")]
+                                  (>= ed (count es)) [:err (c/op-error op (str "reassociation index " ed " is out of bounds"))]
+                                  (dyn? (nth es ed))
+                                  (if (and found (not allow-multiple-dynamic))
+                                    [:err (c/op-error op "at most one dimension in a reassociation group may be dynamic")]
+                                    (recur (rest es*) (inc nxt) true))
+                                  :else (recur (rest es*) (inc nxt) found))
+                            [:ok nxt found]))]
+                  (if (= :err (first r))
+                    r
+                    (let [[_ nxt found] r cd (nth cs ci)]
+                      (cond (not= (boolean (dyn? cd)) (boolean found))
+                            [:err (c/op-error op (str "collapsed dim (" ci ") must be dynamic if and only if reassociation group is dynamic"))]
+                            (and (not found) (not= cd (reduce * 1 (map #(nth es %) g))))
+                            [:err (c/op-error op (str "collapsed dim size (" cd ") must equal reassociation group size ("
+                                                      (reduce * 1 (map #(nth es %) g)) ")"))]
+                            :else (recur (inc ci) (long nxt))))))
+                [:ok nxt]))]
+      (if (= :err (first r))
+        (second r)
+        (let [nxt (second r)]
+          (cond (empty? cs)
+                (when (some #(not= 1 %) es)
+                  (c/op-error op "rank 0 memrefs can only be extended/collapsed with/from ones"))
+                (not= nxt (count es))
+                (c/op-error op (str "expanded rank (" (count es) ") inconsistent with number of reassociation indices (" nxt ")"))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; tensor
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: ConcatOp::verify
+(defn- verify-concat [op]
+  (let [ins (mapv second (group op "inputs")) rt (result-type op)]
+    (cond
+      (< (count ins) 1) (c/op-error op "requires at least one input")
+      (not (and (every? c/ranked-tensor-type? ins) (c/ranked-tensor-type? rt))) nil
+      :else
+      (let [rr (c/rank rt) rel (c/element-type rt) dim (c/int-value (c/get-attr op "dim"))]
+        (cond
+          (some #(not= rr (c/rank %)) ins) (c/op-error op "rank of concatenated inputs must match result rank")
+          (some #(not= rel (c/element-type %)) ins) (c/op-error op "inputs and result element type must match")
+          (not (integer? dim)) nil
+          (>= (long dim) rr) (c/op-error op "concatenation dim must be less than the tensor rank")
+          (neg? (long dim)) nil
+          :else
+          (let [r (loop [i 0 sizes []]
+                    (if (< i rr)
+                      (if (= i dim)
+                        (recur (inc i) (conj sizes 0))
+                        (let [s (reduce (fn [s t] (let [x (desaturate s (nth (dims t) i))] (if (= :fail x) (reduced :fail) x))) KD ins)]
+                          (if (= :fail s)
+                            (c/op-error op (str "static concatenation size mismatch along non-concatenated dimension " i))
+                            (recur (inc i) (conj sizes s)))))
+                      sizes))]
+            (if (string? r)
+              r
+              (let [sizes (assoc r dim (reduce sat+ 0 (map #(nth (dims %) dim) ins)))
+                    inferred (list 'tensor (mapv dim-form sizes) (c/element-type (first ins)))]
+                (some (fn [[a b]]
+                        (when (and (not (dyn? a)) (not (dyn? b)) (not= a b))
+                          (c/op-error op (str "result type " (quoted rt) "does not match inferred shape " (quoted inferred)
+                                              " static sizes"))))
+                      (map vector sizes (dims rt)))))))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: EmptyOp::verify
+(defn- verify-empty [op]
+  (let [rt (result-type op)]
+    (when (c/ranked-tensor-type? rt) (verify-dynamic-dimension-count op rt (count (group op "dynamicSizes"))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: SplatOp::verify
+(defn- verify-splat [op]
+  (let [rt (result-type op)]
+    (when (c/ranked-tensor-type? rt) (verify-dynamic-dimension-count op rt (count (group op "dynamicSizes"))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: ExtractOp::verify
+(defn- verify-extract [op]
+  (let [t (group-type op "tensor")]
+    (when (and (c/ranked-tensor-type? t) (not= (c/rank t) (count (group op "indices"))))
+      (c/op-error op "incorrect number of indices for extract_element"))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: InsertOp::verify
+(defn- verify-insert [op]
+  (let [t (group-type op "dest")]
+    (when (and (c/ranked-tensor-type? t) (not= (c/rank t) (count (group op "indices"))))
+      (c/op-error op "incorrect number of indices"))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: verifyGatherOrScatterDims
+(defn- verify-gather-or-scatter-dims [op ds indices ^long rank ^String gs ^String sd]
+  (let [n (count ds)]
+    (cond
+      (empty? ds) (c/op-error op (str gs "_dims must be non-empty"))
+      (> n rank) (c/op-error op (str gs "_dims overflow " sd " rank"))
+      (or (empty? indices) (not= (last indices) n))
+      (c/op-error op (str gs "_dims length must match the size of last dimension of indices"))
+      :else
+      (or (some (fn [v] (cond (neg? (long v)) (c/op-error op (str gs "_dims value must be non-negative"))
+                              (>= (long v) rank) (c/op-error op (str gs "_dims value must be smaller than " sd " rank"))))
+                ds)
+          (some (fn [i] (when (>= (long (nth ds (dec i))) (long (nth ds i)))
+                          (c/op-error op (str gs "_dims values must be strictly increasing"))))
+                (range 1 n))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: GatherOp::inferResultType (RankedTensorType::Builder keeps the encoding)
+(defn- gather-infer [src idx gdims reduced?]
+  (let [g (set gdims)
+        shape (vec (concat (butlast (dims idx))
+                           (mapcat (fn [i] (if (g i) (if reduced? [] [1]) [(nth (dims src) i)])) (range (c/rank src)))))]
+    (apply list 'tensor (mapv dim-form shape) (c/element-type src) (drop 3 src))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: GatherOp::verify
+(defn- verify-gather [op]
+  (let [src (group-type op "source") idx (group-type op "indices") rt (result-type op) gd (static-vals op "gather_dims")]
+    (when (every? c/ranked-tensor-type? [src idx rt])
+      (or (verify-gather-or-scatter-dims op gd (dims idx) (c/rank src) "gather" "source")
+          (let [e (gather-infer src idx gd false) er (gather-infer src idx gd true)]
+            (when (and (not= rt e) (not= rt er))
+              (c/op-error op (str "result type mismatch: expected " (quoted e) " or its rank-reduced variant " (quoted er)
+                                  " (got: " (quoted rt) ")"))))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: ScatterOp::verify
+(defn- verify-scatter [op]
+  (let [src (group-type op "source") dst (group-type op "dest") idx (group-type op "indices")
+        sd (static-vals op "scatter_dims")]
+    (when (every? c/ranked-tensor-type? [src dst idx])
+      (or (verify-gather-or-scatter-dims op sd (dims idx) (c/rank dst) "scatter" "dest")
+          (when-not (c/has-attr? op "unique") (c/op-error op "requires 'unique' attribute to be set"))
+          (let [e (gather-infer dst idx sd false) er (gather-infer dst idx sd true)]
+            (when (and (not= src e) (not= src er))
+              (c/op-error op (str "source type mismatch: expected " (quoted e) " or its rank-reduced variant " (quoted er)
+                                  " (got: " (quoted src) ")"))))))))
+
+(defn- terminator-yield-type
+  "The type yielded by the terminator of the region's first block (cast<YieldOp>(...getTerminator())), nil when that is no
+  `tensor.yield` with a value (the YieldOp's own checks)."
+  [r]
+  (when-let [blk (second r)]
+    (let [term (last (drop 3 blk))]
+      (when (and term (= "tensor.yield" (asm/op-name term))) (first (asm/op-operand-types term))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: GenerateOp::verify
+(defn- verify-generate [op]
+  (let [rt (result-type op)]
+    (when (c/ranked-tensor-type? rt) (verify-dynamic-dimension-count op rt (count (asm/op-operands op))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: GenerateOp::verifyRegions
+(defn- verify-generate-regions [op]
+  (let [rt (result-type op) r (first (asm/op-regions op))]
+    (when (and (c/ranked-tensor-type? rt) r (not (c/region-empty? r)))
+      (let [args (c/entry-block-args r)]
+        (cond (not-every? #(= 'index (second %)) args) "all body arguments must be index"
+              (not= (count args) (c/rank rt)) "must have one body argument per input dimension"
+              :else (let [yt (terminator-yield-type r)]
+                      (when (and yt (not= yt (c/element-type rt)))
+                        (c/op-error op "body must be terminated with a `yield` operation of the tensor element type"))))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: ReshapeOp::verify
+(defn- verify-tensor-reshape-op [op]
+  (let [st (group-type op "source") rt (result-type op) sh (group-type op "shape")]
+    (when (and (c/tensor-type? st) (c/tensor-type? rt))
+      (if (not= (c/element-type st) (c/element-type rt))
+        (c/op-error op "element types of source and destination tensor types should be the same")
+        (when (and (c/ranked-tensor-type? sh) (seq (dims sh)) (c/ranked-tensor-type? rt))
+          (let [ss (first (dims sh))]
+            (cond (and (c/ranked-tensor-type? st) (vu/static-shape? rt) (vu/static-shape? st)
+                       (not= (reduce * 1 (dims st)) (reduce * 1 (dims rt))))
+                  (c/op-error op "source and destination tensor should have the same number of elements")
+                  (dyn? ss) (c/op-error op (str "cannot use shape operand with dynamic length to reshape to statically-ranked "
+                                                "tensor type"))
+                  (not= ss (c/rank rt)) (c/op-error op "length of shape operand differs from the result's tensor rank"))))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: ExpandShapeOp::verify
+(defn- verify-tensor-expand-shape [op]
+  (let [src (group-type op "src") rt (result-type op) sos (static-vals op "static_output_shape")
+        nos (count (group op "output_shape"))]
+    (when (and (c/ranked-tensor-type? src) (c/ranked-tensor-type? rt))
+      (let [nkd (count (filter #(= KD %) sos))]
+        (cond
+          (not= (count sos) (c/rank rt))
+          (c/op-error op (str "expected number of static shape dims to be equal to the output rank (" (c/rank rt) ") but found "
+                              (count sos) " inputs instead"))
+          (not= nos nkd)
+          (c/op-error op (str "mismatch in dynamic dims in output_shape and static_output_shape: static_output_shape has " nkd
+                              " dynamic dims while output_shape has " nos " values"))
+          :else
+          (or (verify-dynamic-dimension-count op rt nos)
+              (some (fn [[pos s]] (when (and (not (dyn? s)) (not= s (nth sos pos)))
+                                    (c/op-error op (str "invalid output shape provided at pos " pos))))
+                    (map-indexed vector (dims rt)))
+              (verify-tensor-reshape op rt src)))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: CollapseShapeOp::verify
+(defn- verify-tensor-collapse-shape [op]
+  (let [reassoc (reassociation op)]
+    (if (some empty? reassoc)
+      (c/op-error op "reassociation indices must not be empty")
+      (verify-tensor-reshape op (group-type op "src") (result-type op)))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: produceSliceErrorMsg (emitError: the message alone)
+(defn- slice-error-msg [result expected]
+  (case result
+    :success nil
+    :rank-too-large "expected rank to be smaller or equal to the other rank. "
+    :size-mismatch (str "expected type to be " (quoted expected) " or a rank-reduced version. (size mismatch) ")
+    :elem-type-mismatch (str "expected element type to be " (quoted (c/element-type expected)))))
+
+(defn- tensor-like "RankedTensorType::get(sizes, t's element type, t's encoding) (ExtractSliceOp::inferResultType)." [t sizes]
+  (apply list 'tensor (mapv dim-form sizes) (c/element-type t) (drop 3 t)))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: ExtractSliceOp::verify, after the OffsetSizeAndStrideOpInterface's
+(defn- verify-extract-slice [op]
+  (let [src (group-type op "source") rt (result-type op)]
+    (when (and (c/ranked-tensor-type? src) (c/ranked-tensor-type? rt))
+      (let [r (c/rank src)]
+        (or (verify-offset-size-and-stride op [r r r])
+            (let [so (static-vals op "static_offsets") ss (static-vals op "static_sizes") st (static-vals op "static_strides")
+                  expected (tensor-like src ss)]
+              (or (slice-error-msg (rank-reduced-type expected rt) expected)
+                  (verify-in-bounds-slice (dims src) so ss st))))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: InsertSliceOp::verify (verifyInsertSliceOp), after the interface's
+(defn- verify-insert-slice [op]
+  (let [src (group-type op "source") dst (group-type op "dest") rt (result-type op)]
+    (when (every? c/ranked-tensor-type? [src dst rt])
+      (let [r (c/rank rt)]
+        (or (verify-offset-size-and-stride op [r r r])
+            (let [so (static-vals op "static_offsets") ss (static-vals op "static_sizes") st (static-vals op "static_strides")
+                  expected (tensor-like rt ss)]
+              (or (slice-error-msg (rank-reduced-type expected src) expected)
+                  (verify-in-bounds-slice (dims dst) so ss st))))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: ParallelInsertSliceOp::verify, after the interface's
+(defn- verify-parallel-insert-slice [op]
+  (let [src (group-type op "source") dst (group-type op "dest")]
+    (when (every? c/ranked-tensor-type? [src dst])
+      (let [r (c/rank dst)]
+        (or (verify-offset-size-and-stride op [r r r])
+            ;; isa<InParallelOpInterface>(getParentOp()): scf.forall.in_parallel is the core's one implementation; the
+            ;; message's printed parent op (`<< *getParentOp()`) is left out
+            (when (vu/known?)
+              (let [p (vu/parent-op op)]
+                (when-not (and p (asm/op-has-trait? (asm/op-name p) "::mlir::InParallelOpInterface::Trait"))
+                  (str "expected InParallelOpInterface parent, got:"))))
+            (let [so (static-vals op "static_offsets") ss (static-vals op "static_sizes") st (static-vals op "static_strides")
+                  expected (tensor-like dst ss)]
+              (or (slice-error-msg (rank-reduced-type expected src) expected)
+                  (verify-in-bounds-slice (dims dst) so ss st))))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: PadOp::inferResultType
+(defn- pad-infer [src lo hi]
+  (let [rank (c/rank src) sd (dims src)]
+    (when (and (= rank (count lo)) (= rank (count hi)))
+      (list 'tensor (mapv (fn [i] (let [s (nth sd i) l (nth lo i) h (nth hi i)]
+                                    (if (or (dyn? s) (= KD l) (= KD h)) '? (+ s l h))))
+                          (range rank))
+            (c/element-type src)))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: PadOp::verify (emitError: the message alone)
+(defn- verify-pad [op]
+  (let [src (group-type op "source") rt (result-type op)]
+    (when (and (c/ranked-tensor-type? src) (c/ranked-tensor-type? rt))
+      (let [exp (pad-infer src (static-vals op "static_low") (static-vals op "static_high"))
+            mismatch (fn [] (str "specified type " (quoted rt) " does not match the inferred type " (quoted exp)))]
+        (cond (nil? exp) (str "failed to infer expectedType from sourceType " (quoted src) ", specified resultType is " (quoted rt))
+              (not= (c/rank rt) (c/rank exp)) (mismatch)
+              :else (some (fn [i] (let [a (nth (dims rt) i) b (nth (dims exp) i)]
+                                    (when-not (or (= a b) (dyn? b)) (mismatch))))
+                          (range (c/rank src))))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: PadOp::verifyRegions
+(defn- verify-pad-regions [op]
+  (let [rt (result-type op) r (first (asm/op-regions op))]
+    (when (and (c/ranked-tensor-type? rt) r (not (c/region-empty? r)))
+      (let [rank (c/rank rt) args (c/entry-block-args r)]
+        (if (not= (count args) rank)
+          (str "expected the block to have " rank " arguments")
+          (or (some (fn [[i a]] (when (not= 'index (second a))
+                                  (c/op-error op (str "expected block argument " (inc i) " to be an index"))))
+                    (map-indexed vector args))
+              (let [yt (terminator-yield-type r)]
+                (when (and yt (not= yt (c/element-type rt)))
+                  (c/op-error op "expected yield type to match shape element type")))))))))
+
+;; mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: CastOp::areCastCompatible, under mlir/lib/Interfaces/CastInterfaces.cpp's
+;; impl::verifyCastInterfaceOp (CastOpInterface's verify)
+(defn- tensor-cast-compatible? [a b]
+  (and (c/tensor-type? a) (c/tensor-type? b) (= (c/element-type a) (c/element-type b)) (vu/verify-compatible-shape? a b)))
+
+;; mlir/lib/Interfaces/CastInterfaces.cpp: impl::verifyCastInterfaceOp
+(defn- verify-cast-interface [op compatible?]
+  (let [rts (vec (asm/op-result-types op)) ots (vec (asm/op-operand-types op))]
+    (cond (empty? rts) (c/op-error op "expected at least one result for cast operation")
+          (not (and (= 1 (count ots)) (= 1 (count rts)) (compatible? (first ots) (first rts))))
+          (c/op-error op (str "operand type"
+                              (cond (empty? ots) "s []"
+                                    (= 1 (count ots)) (str " " (quoted (first ots)))
+                                    :else (str "s " (apply str (interpose ", " (map quoted ots)))))
+                              " and result type" (if (= 1 (count rts)) " " "s ")
+                              (apply str (interpose ", " (map quoted rts))) " are cast incompatible")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; memref
+
+(defn- automatic-allocation-scope-ancestor
+  "Operation::getParentWithTrait<AutomaticAllocationScope>: true when an ancestor has the trait, false when none has
+  (the section's implicit module has not), nil when an ancestor is a registered op this table does not describe."
+  [op]
+  (loop [as (vu/ancestors-of op)]
+    (if-let [a (first as)]
+      (let [^String nm (asm/op-name a)]
+        (cond (asm/op-has-trait? nm "::mlir::OpTrait::AutomaticAllocationScope") true
+              (and (nil? (asm/op-def nm)) (pos? (.indexOf nm "."))) nil
+              :else (recur (rest as))))
+      false)))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: verifyAllocLikeOp
+(defn- verify-alloc-like [op]
+  (let [mt (result-type op)]
+    (cond (and (c/memref-type? mt) (not (c/ranked-memref-type? mt))) (c/op-error op "result must be a memref")
+          (not (c/ranked-memref-type? mt)) nil
+          :else
+          (or (verify-dynamic-dimension-count op mt (count (group op "dynamicSizes")))
+              (let [ns (if (layout-identity? mt) 0 (layout-num-symbols mt)) n (count (group op "symbolOperands"))]
+                (when (not= n ns)
+                  (c/op-error op (str "symbol operand count does not equal memref symbol count: expected " ns ", got " n))))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: AllocaOp::verify
+(defn- verify-alloca [op]
+  (or (when (and (vu/known?) (false? (automatic-allocation-scope-ancestor op)))
+        (c/op-error op "requires an ancestor op with AutomaticAllocationScope trait"))
+      (verify-alloc-like op)))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: ReallocOp::verify (emitError: the message alone)
+(defn- verify-realloc [op]
+  (let [st (group-type op "source") rt (result-type op)]
+    (when (and (c/ranked-memref-type? st) (c/ranked-memref-type? rt))
+      (let [ndyn (count (filter dyn? (dims rt))) nsize (count (group op "dynamicResultSize"))]
+        (cond (not (layout-identity? st)) (str "unsupported layout for source memref type " (quoted st))
+              (not (layout-identity? rt)) (str "unsupported layout for result memref type " (quoted rt))
+              (not (same-space? st rt)) (str "different memory spaces specified for source memref type " (quoted st)
+                                             " and result memref type " (quoted rt))
+              :else (or (verify-element-types-match op st rt "source" "result")
+                        (when (and (pos? ndyn) (zero? nsize)) (str "missing dimension operand for result type " (quoted rt)))
+                        (when (and (zero? ndyn) (pos? nsize)) (str "unnecessary dimension operand for result type " (quoted rt)))))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: AssumeAlignmentOp::verify (llvm::isPowerOf2_32)
+(defn- verify-assume-alignment [op]
+  (let [v (c/int-value (c/get-attr op "alignment"))]
+    (when (integer? v)
+      (let [u (bit-and (long v) 0xFFFFFFFF)]
+        (when-not (and (pos? u) (zero? (bit-and u (dec u))))
+          (c/op-error op "alignment must be power of 2"))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: DistinctObjectsOp::verify
+(defn- verify-distinct-objects [op]
+  (let [ots (vec (asm/op-operand-types op)) rts (vec (asm/op-result-types op))]
+    (cond (not (and (= (count ots) (count rts)) (every? true? (map type= ots rts))))
+          (c/op-error op "operand types and result types must match")
+          (empty? ots) (c/op-error op "expected at least one operand"))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: DmaWaitOp::verify
+(defn- verify-dma-wait [op]
+  (let [t (group-type op "tagMemRef") n (count (group op "tagIndices"))]
+    (when (and (c/ranked-memref-type? t) (not= n (c/rank t)))
+      (c/op-error op (str "expected tagIndices to have the same number of elements as the tagMemRef rank, expected "
+                          (c/rank t) ", but got " n)))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemoryAccessOpInterfaces.cpp: detail::verifyIndexedAccessOpInterface (memref.load, store,
+;; prefetch, atomic_rmw, generic_atomic_rmw: getAccessedMemref the `memref` operand, getIndices `indices`)
+(defn- verify-indexed-access [op]
+  (let [mt (group-type op "memref") n (count (group op "indices"))]
+    (when (and (c/ranked-memref-type? mt) (not= (c/rank mt) n))
+      (c/op-error op (str "invalid number of indices for accessed memref, expected " (c/rank mt) " but got " n)))))
+
+(defn- memory-effect-free?
+  "mlir::isMemoryEffectFree from the ODS traits: true (NoMemoryEffect, Pure, MemoryEffects<[]>; RecursiveMemoryEffects
+  with every nested op free), false (declared effects, or no MemoryEffectOpInterface), nil when the op's effects are
+  computed in C++ or the op is not in the table."
+  [o]
+  (let [d (asm/op-def (asm/op-name o)) defs (set (map :def (:traits d)))]
+    (cond (nil? d) nil
+          (or (defs "NoMemoryEffect") (defs "MemoryEffects<[]>")) true
+          (some #(.contains ^String % "MemoryEffectsOpInterface") defs) nil
+          (defs "RecursiveMemoryEffects")
+          (let [rs (map memory-effect-free? (for [r (asm/op-regions o) blk (rest r) x (drop 3 blk)] x))]
+            (cond (some false? rs) false (some nil? rs) nil :else true))
+          :else false)))
+
+(defn- post-order-ops [o]
+  (concat (mapcat post-order-ops (for [r (asm/op-regions o) blk (rest r) x (drop 3 blk)] x)) [o]))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: GenericAtomicRMWOp::verify, after the IndexedAccessOpInterface's
+(defn- verify-generic-atomic-rmw [op]
+  (or (verify-indexed-access op)
+      (let [r (first (asm/op-regions op))]
+        (when (and r (not (c/region-empty? r)))
+          (let [args (c/entry-block-args r)]
+            (cond (not= 1 (count args)) (c/op-error op "expected single number of entry block arguments")
+                  (not= (result-type op) (second (first args))) (c/op-error op "expected block argument of the same type result type")
+                  ;; body.walk: the first op (post-order) that is not memory-effect free, the error at it (nestedOp->emitError:
+                  ;; the result map's :at, E1f); an op this port cannot judge is passed over
+                  :else
+                  (when-let [bad (first (filter #(false? (memory-effect-free? %)) (for [blk (rest r) x (drop 3 blk) y (post-order-ops x)] y)))]
+                    {:at bad :message "body of 'memref.generic_atomic_rmw' should contain only operations with no side effects"})))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: AtomicYieldOp::verify
+(defn- verify-atomic-yield [op]
+  (when (vu/known?)
+    (let [p (vu/parent-op op) yt (first (asm/op-operand-types op))]
+      (when (and p (= "memref.generic_atomic_rmw" (asm/op-name p)) yt)
+        (let [pt (first (asm/op-result-types p))]
+          (when (and pt (not= pt yt))
+            (c/op-error op (str "types mismatch between yield op: " (quoted yt) " and its parent: " (quoted pt)))))))))
+
+(defn- elements-attr-type
+  "The type of an ElementsAttr form (a dense literal's), nil when the attribute is not one this port reads."
+  [a]
+  (when (and (seq? a) (contains? #{'dense 'dense-resource 'sparse} (first a)))
+    (let [t (last a)] (when (c/shaped-type? t) t))))
+
+(defn- non-elements-attr?
+  "An attribute that is certainly neither a UnitAttr nor an ElementsAttr (an integer, float, string, array, dictionary,
+  symbol reference, type)."
+  [a]
+  (or (string? a) (vector? a) (map? a) (boolean? a)
+      (and (seq? a) (contains? #{'int 'float 'sym 'array 'affine-map} (first a)))))
+
+;; mlir/lib/IR/SymbolTable.cpp: detail::verifySymbol (SymbolOpInterface's verify, before GlobalOp::verify): the visibility
+;; attribute ('sym_name' a string is ODS's)
+(defn- verify-symbol-visibility [op]
+  (when (c/has-attr? op "sym_visibility")
+    (let [vis (c/get-attr op "sym_visibility")]
+      (cond (not (string? vis))
+            (c/op-error op (str "requires visibility attribute 'sym_visibility' to be a string attribute, but got "
+                                (c/attribute-text vis)))
+            (not (contains? #{"public" "private" "nested"} vis))
+            (c/op-error op (str "visibility expected to be one of [\"public\", \"private\", \"nested\"], but got "
+                                (c/attribute-text vis)))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: GlobalOp::verify
+(defn- verify-global [op]
+  (let [t (c/get-attr op "type")]
+    (when (seq? t)
+      (if-not (and (c/ranked-memref-type? t) (vu/static-shape? t))
+        (when (c/shaped-type? t) (c/op-error op (str "type should be static shaped memref, but got " (quoted t))))
+        (when (c/has-attr? op "initial_value")
+          (let [iv (c/get-attr op "initial_value")]
+            (cond (non-elements-attr? iv)
+                  (c/op-error op (str "initial value should be a unit or elements attribute, but got " (c/attribute-text iv)))
+                  :else
+                  (when-let [et (elements-attr-type iv)]
+                    (cond (not= (c/element-type et) (c/element-type t))
+                          (c/op-error op (str "initial value element expected to be of type " (quoted (c/element-type t))
+                                              ", but was of type " (quoted (c/element-type et))))
+                          (and (c/shape et) (not= (dims et) (dims t)))
+                          (c/op-error op (str "initial value shape expected to be " (apply str (interpose ", " (dims t)))
+                                              " but was " (apply str (interpose ", " (dims et))))))))))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: GetGlobalOp::verifySymbolUses (SymbolUserOpInterface; :verify-symbol-uses, run
+;; after the section's ops as SymbolTable's verifyRegionTrait does)
+(defn- verify-get-global [op]
+  (when (vu/known?)
+    (let [s (c/get-attr op "name") rt (result-type op)]
+      (when (and (seq? s) (= 'sym (first s)) (= 2 (count s)))
+        (let [g (vu/lookup-symbol op s) gt (when g (c/get-attr g "type"))]
+          (cond (not (and g (= "memref.global" (asm/op-name g))))
+                (c/op-error op (str "'" (second s) "' does not reference a valid global memref"))
+                (and gt rt (not (type= gt rt)))
+                (c/op-error op (str "result type " (quoted rt) " does not match type " (quoted gt) " of the global memref @"
+                                    (second s)))))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: PrefetchOp::verify, after the IndexedAccessOpInterface's
+(defn- verify-prefetch [op]
+  (or (verify-indexed-access op)
+      (let [mt (group-type op "memref")]
+        (when (and (c/ranked-memref-type? mt) (not= (count (asm/op-operands op)) (inc (c/rank mt))))
+          (c/op-error op "too few indices")))))
+
+;; mlir/lib/IR/TypeUtilities.cpp: mlir::verifyCompatibleShapes (TypeRange)
+(defn- compatible-shapes? [ts]
+  (or (not-every? c/shaped-type? ts)
+      (let [shapes (keep dims ts)]
+        (or (empty? shapes)
+            (and (apply = (map count shapes))
+                 (every? (fn [i] (let [st (remove dyn? (map #(nth % i) shapes))] (or (empty? st) (apply = st))))
+                         (range (count (first shapes)))))))))
+
+;; mlir/lib/IR/Operation.cpp: OpTrait::impl::verifySameOperandsElementType, verifySameOperandsShape (memref.copy's traits,
+;; in its trait list's order; the operand count is ODS's)
+(defn- verify-same-operands [op]
+  (let [ts (vec (asm/op-operand-types op))]
+    (when (seq ts)
+      (cond (not (apply = (map vu/element-type-or-self ts)))
+            (c/op-error op "requires the same element type for all operands")
+            (not (compatible-shapes? ts))
+            (c/op-error op "requires the same shape for all operands")))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: ReinterpretCastOp::verify (emitError: the message alone), after the
+;; OffsetSizeAndStrideOpInterface's (getArrayAttrMaxRanks {1, rank, rank})
+(defn- verify-reinterpret-cast [op]
+  (let [st (group-type op "source") rt (result-type op)
+        txt (fn [x] (if (dyn? x) "dynamic" (str x)))]
+    (when (and (c/memref-type? st) (c/ranked-memref-type? rt))
+      (let [r (c/rank rt)]
+        (or (verify-offset-size-and-stride op [1 r r])
+            (cond
+              (not (same-space? st rt))
+              (str "different memory spaces specified for source type " (quoted st) " and result memref type " (quoted rt))
+              :else
+              (or (verify-element-types-match op st rt "source" "result")
+                  (some (fn [[idx rs es]] (when (and (not (dyn? rs)) (not= rs es))
+                                            (str "expected result type with size = " (txt es) " instead of " rs " in dim = " idx)))
+                        (map vector (range) (dims rt) (static-vals op "static_sizes")))
+                  (let [so (strides-and-offset rt)]
+                    (cond (nil? so) nil
+                          (= :fail so) (str "expected result type to have strided layout but found " (quoted rt))
+                          :else
+                          (let [[rstrides roff] so eo (first (static-vals op "static_offsets"))]
+                            (or (when (and eo (not (dyn? roff)) (not= roff eo))
+                                  (str "expected result type with offset = " (txt eo) " instead of " roff))
+                                (some (fn [[idx rs es]] (when (and (not (dyn? rs)) (not= rs es))
+                                                          (str "expected result type with stride = " (txt es) " instead of " rs
+                                                               " in dim = " idx)))
+                                      (map vector (range) rstrides (static-vals op "static_strides"))))))))))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: ExpandShapeOp::computeExpandedType (computeExpandedLayoutMap): the type,
+;; :fail when the source is not strided, nil when this port cannot tell
+(defn- expanded-type [src result-shape reassoc]
+  (if (layout-identity? src)
+    (memref-form result-shape (c/element-type src) nil (memref-space src))
+    (let [so (strides-and-offset src)]
+      (cond (nil? so) nil
+            (= :fail so) :fail
+            :else
+            (let [[ss off] so n (count result-shape)
+                  [rev _] (reduce (fn [[acc si] [g s]]
+                                    (loop [k 0 cur s acc acc si si]
+                                      (if (< k (count g))
+                                        (recur (inc k) (sat* cur (nth result-shape si KD)) (conj acc cur) (dec si))
+                                        [acc si])))
+                                  [[] (dec n)] (reverse (map vector reassoc ss)))
+                  strides (vec (take n (concat (reverse rev) (repeat 1))))]
+              (memref-form result-shape (c/element-type src) (strided-form strides off) (memref-space src)))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: ExpandShapeOp::verify
+(defn- verify-memref-expand-shape [op]
+  (let [src (group-type op "src") rt (result-type op) reassoc (reassociation op)
+        sos (static-vals op "static_output_shape") nos (count (group op "output_shape"))]
+    (when (and (c/ranked-memref-type? src) (c/ranked-memref-type? rt) reassoc)
+      (let [r0 (c/rank src) r1 (c/rank rt)]
+        (if (> r0 r1)
+          (c/op-error op (str "has source rank " r0 " and result rank " r1 ". This is not an expansion (" r0 " > " r1 ")."))
+          (or (verify-collapsed-shape op (dims src) (dims rt) reassoc true)
+              (let [e (expanded-type src (dims rt) reassoc)]
+                (cond (= :fail e) (c/op-error op "invalid source layout map")
+                      (and e (not (type= e rt))) (c/op-error op (str "expected expanded type to be " (quoted e) " but found " (quoted rt)))))
+              (let [nkd (count (filter #(= KD %) sos))]
+                (cond
+                  (not= (count sos) r1)
+                  (c/op-error op (str "expected number of static shape bounds to be equal to the output rank (" r1 ") but found "
+                                      (count sos) " inputs instead"))
+                  (not= nos nkd)
+                  (c/op-error op (str "mismatch in dynamic dims in output_shape and static_output_shape: static_output_shape has "
+                                      nkd " dynamic dims while output_shape has " nos " values"))
+                  :else
+                  (or (verify-dynamic-dimension-count op rt nos)
+                      (some (fn [[pos s]] (when (and (not (dyn? s)) (not= s (nth sos pos)))
+                                            (c/op-error op (str "invalid output shape provided at pos " pos))))
+                            (map-indexed vector (dims rt))))))))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: computeCollapsedLayoutMap (strict = false): the strided layout, :fail, nil
+;; when this port cannot tell
+(defn- collapsed-layout [src reassoc]
+  (let [so (strides-and-offset src) shape (dims src)]
+    (cond (nil? so) nil
+          (= :fail so) :fail
+          :else
+          (let [[ss off] so
+                rstrides (mapv (fn [g]
+                                 (let [ref (loop [ref g] (if (and (= 1 (nth shape (peek ref))) (> (count ref) 1)) (recur (pop ref)) ref))]
+                                   (if (or (not (dyn? (nth shape (peek ref)))) (= 1 (count ref))) (nth ss (peek ref)) KD)))
+                               reassoc)
+                ok (every? true?
+                           (for [[gi g] (map-indexed vector reassoc)]
+                             (loop [idxs (reverse (rest g)) stride (nth rstrides gi)]
+                               (if-let [idx (first idxs)]
+                                 (let [stride (sat* stride (nth shape idx))]
+                                   (if (= 1 (nth shape (dec idx)))
+                                     (recur (rest idxs) stride)
+                                     (let [s (nth ss (dec idx))]
+                                       (if (and (not= KD stride) (not= KD s) (not= stride s))
+                                         false
+                                         (recur (rest idxs) stride)))))
+                                 true))))]
+            (if ok (strided-form rstrides off) :fail)))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: CollapseShapeOp::verify
+(defn- verify-memref-collapse-shape [op]
+  (let [src (group-type op "src") rt (result-type op) reassoc (reassociation op)]
+    (when (and (c/ranked-memref-type? src) (c/ranked-memref-type? rt) reassoc)
+      (let [r0 (c/rank src) r1 (c/rank rt)]
+        (if (< r0 r1)
+          (c/op-error op (str "has source rank " r0 " and result rank " r1 ". This is not a collapse (" r0 " < " r1 ")."))
+          (or (verify-collapsed-shape op (dims rt) (dims src) reassoc true)
+              (if (layout-identity? src)
+                (let [e (memref-form (dims rt) (c/element-type src) nil (memref-space src))]
+                  (when-not (type= e rt) (c/op-error op (str "expected collapsed type to be " (quoted e) " but found " (quoted rt)))))
+                (when (every? seq reassoc)
+                  (let [l (collapsed-layout src reassoc)]
+                    (cond (nil? l) nil
+                          (= :fail l) (c/op-error op "invalid source layout map or collapsing non-contiguous dims")
+                          :else (let [e (memref-form (dims rt) (c/element-type src) l (memref-space src))]
+                                  (when-not (type= e rt)
+                                    (c/op-error op (str "expected collapsed type to be " (quoted e) " but found " (quoted rt)))))))))))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: ReshapeOp::verify
+(defn- verify-memref-reshape [op]
+  (let [st (group-type op "source") rt (result-type op) sh (group-type op "shape")]
+    (when (and (c/memref-type? st) (c/memref-type? rt))
+      (cond (not= (c/element-type st) (c/element-type rt))
+            (c/op-error op "element types of source and destination memref types should be the same")
+            (and (c/ranked-memref-type? st) (not (layout-identity? st)))
+            (c/op-error op "source memref type should have identity affine map")
+            (not (and (c/ranked-memref-type? sh) (seq (dims sh)))) nil
+            (c/ranked-memref-type? rt)
+            (let [ss (first (dims sh))]
+              (cond (not (layout-identity? rt)) (c/op-error op "result memref type should have identity affine map")
+                    (dyn? ss) (c/op-error op "cannot use shape operand with dynamic length to reshape to statically-ranked memref type")
+                    (not= ss (c/rank rt)) (c/op-error op "length of shape operand differs from the result's memref rank")))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: SubViewOp::inferResultType (static offsets, sizes, strides)
+(defn- subview-infer [base so ss st [bstrides boff]]
+  (let [off (reduce (fn [acc [o s]] (sat+ acc (sat* o s))) boff (map vector so bstrides))
+        strides (mapv sat* bstrides st)]
+    (memref-form ss (c/element-type base) (strided-form strides off) (memref-space base))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: computeMemRefRankReductionMaskByStrides
+(defn- mask-by-strides [orank rrank os cs unused]
+  (let [cand (frequencies cs)]
+    (loop [d 0 cur (frequencies os) unused unused]
+      (if (< d orank)
+        (if-not (unused d)
+          (recur (inc d) cur unused)
+          (let [s (nth os d) a (get cur s 0) b (get cand s 0)]
+            (cond (> a b) (recur (inc d) (update cur s dec) unused)
+                  (= a b) (recur (inc d) cur (disj unused d))
+                  :else :fail)))
+        (if (= (+ (count unused) rrank) orank) unused :fail)))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: computeMemRefRankReductionMaskByPosition (`sizes` folded: a size whose value
+;; is an arith.constant's counts as that constant, getConstantIntValue)
+(defn- mask-by-position [orank rt sizes]
+  (if (<= (- orank (c/rank rt)) 0)
+    #{}
+    (loop [rs (dims rt) start 0 used #{}]
+      (if-let [r (first rs)]
+        (if-let [j (first (filter #(= (nth sizes %) r) (range start orank)))]
+          (recur (rest rs) (inc (long j)) (conj used j))
+          :fail)
+        (set (remove used (range orank)))))))
+
+(defn- constant-index-value "getConstantIntValue of an operand's value: an arith.constant's integer, nil otherwise." [v]
+  (let [d (vu/defining-op v)]
+    (when (and d (= "arith.constant" (asm/op-name d)))
+      (let [x (c/int-value (c/get-attr d "value"))] (when (integer? x) (long x))))))
+
+(defn- mixed-sizes-folded "getMixedSizes with each dynamic size folded to its constant when it has one (else kDynamic)." [op ss]
+  (let [vals (vu/var-values op "sizes")]
+    (first (reduce (fn [[acc k] s]
+                     (if (= KD s)
+                       [(conj acc (or (constant-index-value (nth vals k nil)) KD)) (inc k)]
+                       [(conj acc s) k]))
+                   [[] 0] ss))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: computeMemRefRankReductionMask: the dropped dims, :fail, nil when unknown
+(defn- memref-rank-reduction-mask [op ot rt ss]
+  (let [orank (c/rank ot) rrank (c/rank rt)]
+    (if (= orank rrank)
+      #{}
+      (let [unused (set (keep-indexed (fn [i s] (when (= 1 s) i)) ss))]
+        (if (= (+ (count unused) rrank) orank)
+          unused
+          (let [s1 (strides-and-offset ot) s2 (strides-and-offset rt)]
+            (cond (or (nil? s1) (nil? s2)) nil
+                  (or (= :fail s1) (= :fail s2)) :fail
+                  :else
+                  (let [os (first s1) cs (first s2)
+                        nontrivial (fn [xs] (and (> (count xs) 1) (some #(not= KD %) (butlast xs))))
+                        by-strides (when (or (nontrivial os) (nontrivial cs)) (mask-by-strides orank rrank os cs unused))]
+                    (if (and by-strides (not= :fail by-strides))
+                      by-strides
+                      (mask-by-position orank rt (mixed-sizes-folded op ss)))))))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: produceSubViewErrorMsg (emitError: the message alone)
+(defn- subview-error-msg [result op expected]
+  (let [rt (result-type op)]
+    (case result
+      :success nil
+      :rank-too-large (str "expected result rank to be smaller or equal to the source rank, but got " (quoted rt))
+      :size-mismatch (str "expected result type to be " (quoted expected) " or a rank-reduced version. (mismatch of result sizes), but got " (quoted rt))
+      :elem-type-mismatch (str "expected result element type to be " (quoted (c/element-type expected)) ", but got " (quoted rt))
+      :mem-space-mismatch (str "expected result and source memory spaces to match, but got " (quoted rt))
+      :layout-mismatch (str "expected result type to be " (quoted expected) " or a rank-reduced version. (mismatch of result layout), but got " (quoted rt)))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: SubViewOp::verify, after the OffsetSizeAndStrideOpInterface's
+(defn- verify-subview [op]
+  (let [base (group-type op "source") rt (result-type op)]
+    (when (and (c/ranked-memref-type? base) (c/ranked-memref-type? rt))
+      (let [r (c/rank base)]
+        (or (verify-offset-size-and-stride op [r r r])
+            (let [so (static-vals op "static_offsets") ss (static-vals op "static_sizes") st (static-vals op "static_strides")
+                  bso (strides-and-offset base)]
+              (cond
+                (not (same-space? base rt))
+                (str "different memory spaces specified for base memref type " (quoted base) " and subview memref type " (quoted rt))
+                (= :fail bso) (str "base type " (quoted base) " is not strided")
+                (nil? bso) nil
+                :else
+                (let [expected (subview-infer base so ss st bso)]
+                  (or (subview-error-msg (rank-reduced-type expected rt) op expected)
+                      (when-not (same-space? expected rt) (subview-error-msg :mem-space-mismatch op expected))
+                      ;; haveCompatibleOffsets
+                      (let [e-so (strides-and-offset expected) r-so (strides-and-offset rt)]
+                        (cond (or (nil? e-so) (nil? r-so)) :unknown
+                              (or (= :fail e-so) (= :fail r-so) (not= (second e-so) (second r-so)))
+                              (subview-error-msg :layout-mismatch op expected)
+                              :else
+                              (let [unused (memref-rank-reduction-mask op expected rt ss)]
+                                (cond (nil? unused) :unknown
+                                      (= :fail unused) (subview-error-msg :layout-mismatch op expected)
+                                      ;; haveCompatibleStrides
+                                      (not= (vec (keep-indexed (fn [i s] (when-not (unused i) s)) (first e-so))) (vec (first r-so)))
+                                      (subview-error-msg :layout-mismatch op expected)
+                                      :else (verify-in-bounds-slice (dims base) so ss st))))))))))))))
+
+(defn- unknown->nil [x] (when-not (= :unknown x) x))
+
+(defn- permutation-map? "AffineMap::isPermutation." [m]
+  (and (c/affine-map? m) (zero? (c/map-num-symbols m)) (= (c/map-num-dims m) (count (c/map-results m)))
+       (let [ps (map c/dim-position (c/map-results m))] (and (every? some? ps) (apply distinct? ps)))))
+
+;; A memref's layout as MLIR stores it (queue 633 E1g, for transpose): [:strided strides offset] (a StridedLayoutAttr,
+;; kDynamic for `?`) or [:map MAP] (an AffineMapAttr, MLIR's map: affine-simplify's build-map; no layout written is
+;; MemRefType::get's identity map of the rank)
+
+(defn- identity-of-rank [^long n] (list 'affine-map n 0 (mapv as/dim-expr (range n))))
+
+(defn- stored-layout [t]
+  (let [l (memref-layout t)]
+    (cond (nil? l) [:map (identity-of-rank (c/rank t))]
+          (= 'strided (first l)) (let [[s o] (strided-parts l)] [:strided s o])
+          :else [:map (as/build-map l)])))
+
+;; mlir/lib/IR/BuiltinAttributes.cpp: makeStridedLinearLayoutMap (StridedLayoutAttr::getAffineMap): the offset (a constant,
+;; or symbol 0 when dynamic) plus each dimension times its stride (a constant, or the next symbol when dynamic), through
+;; AffineExpr's operators
+(defn- strided-linear-map [strides ^long offset]
+  (let [[e ns] (if (= KD offset) [(as/sym-expr 0) 1] [offset 0])
+        [e ns] (reduce (fn [[e ns] [i s]]
+                         (let [[m ns] (if (= KD s) [(as/sym-expr ns) (inc (long ns))] [s ns])]
+                           [(as/add e (as/mul (as/dim-expr i) m)) ns]))
+                       [e ns] (map-indexed vector strides))]
+    (list 'affine-map (count strides) ns [e])))
+
+(defn- layout-map "MemRefLayoutAttrInterface::getAffineMap." [[k a b]] (if (= :map k) a (strided-linear-map a b)))
+
+;; mlir/lib/IR/BuiltinTypes.cpp: MemRefType::canonicalizeStridedLayout, of a shape and a stored layout
+(defn- canonicalize-strided-layout [shape lay]
+  (let [[_ nd ns xs :as m] (layout-map lay)
+        nd (long nd) ns (long ns)
+        default [:map (identity-of-rank (count shape))]]
+    (cond (as/identity-map? m) lay
+          (not= 1 (count xs)) lay
+          (and (zero? nd) (zero? ns)) (if (and (number? (first xs)) (zero? (long (first xs)))) default lay)
+          (empty? shape) lay
+          :else (let [e (as/simplify-affine-expr (first xs) nd ns)]
+                  (if (= e (as/canonical-strided-layout-expr shape))
+                    default
+                    [:map (list 'affine-map nd ns [e])])))))
+
+(defn- stored-strides-and-offset
+  "MemRefType::getStridesAndOffset of a stored layout: [strides offset] as longs (kDynamic), nil when not strided."
+  [shape [k a b]]
+  (if (= :strided k) [a b] (as/int-strides-and-offset a shape)))
+
+(defn- stored-type-text
+  "A memref of a stored layout as AsmPrinter prints it: an identity AffineMapAttr elided, the map's expressions as MLIR built
+  them (affine-simplify's print), the memory space as MemRefType::get keeps it."
+  [shape elt [k a b :as lay] space]
+  (let [l (case k :map (when-not (as/identity-map? a) a) :strided (strided-form a b))]
+    (binding [af/*built-print* (fn [e _] (as/print-expr e))]
+      (c/type-text (memref-form shape elt l space)))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: TransposeOp::verify; inferTransposeResultType (the input's strides and offset
+;; permuted by applyPermutationMap, a StridedLayoutAttr) and the result type, each through canonicalizeStridedLayout,
+;; compared as MLIR uniques types (shape, element type, the stored layout, the memory space); the result type printed as
+;; written, the canonical one as computed (queue 633 E1g). Skipped when the input's layout is not strided (the C++
+;; asserts) or this port cannot tell.
+(defn- verify-transpose [op]
+  (let [p (c/get-attr op "permutation") in (group-type op "in") rt (result-type op)]
+    (when (c/affine-map? p)
+      (cond (not (if (empty? (c/map-results p)) (and (zero? (c/map-num-dims p)) (zero? (c/map-num-symbols p))) (permutation-map? p)))
+            (c/op-error op "expected a permutation map")
+            (and (c/ranked-memref-type? in) (not= (c/map-num-dims p) (c/rank in)))
+            (c/op-error op "expected a permutation map of same rank as the input")
+            (and (c/ranked-memref-type? in) (c/ranked-memref-type? rt))
+            (let [shape (dims in) lin (stored-layout in)]
+              (when-let [[strides offset] (stored-strides-and-offset shape lin)]
+                (let [perm (fn [xs] (mapv #(nth xs (c/dim-position %)) (c/map-results p)))
+                      ishape (perm shape)
+                      canon (canonicalize-strided-layout ishape [:strided (perm strides) offset])
+                      rshape (dims rt) rlay (stored-layout rt)]
+                  (when-not (and (= rshape ishape) (= (c/element-type rt) (c/element-type in)) (same-space? rt in)
+                                 (= (canonicalize-strided-layout rshape rlay) canon))
+                    (c/op-error op (str "result type '" (stored-type-text rshape (c/element-type rt) rlay (memref-space rt))
+                                        "' is not equivalent to the canonical transposed input type '"
+                                        (stored-type-text ishape (c/element-type in) canon (memref-space in)) "'"))))))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: ViewOp::verify (emitError: the message alone)
+(defn- verify-view [op]
+  (let [bt (group-type op "source") vt (result-type op)]
+    (when (and (c/ranked-memref-type? bt) (c/ranked-memref-type? vt))
+      (cond (not (layout-identity? bt)) (str "unsupported map for base memref type " (quoted bt))
+            (not (layout-identity? vt)) (str "unsupported map for result memref type " (quoted vt))
+            (not (same-space? bt vt)) (str "different memory spaces specified for base memref type " (quoted bt)
+                                           " and view memref type " (quoted vt))
+            :else (verify-dynamic-dimension-count op vt (count (group op "sizes")))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: AtomicRMWOp::verify, after the IndexedAccessOpInterface's
+(defn- verify-atomic-rmw [op]
+  (or (verify-indexed-access op)
+      (let [k (c/int-value (c/get-attr op "kind"))
+            kind (some #(when (= k (:value %)) (:string %)) (:cases (c/ods-enum "AtomicRMWKindAttr")))
+            vt (group-type op "value")]
+        (when kind
+          (cond (and (#{"addf" "maximumf" "minimumf" "mulf"} kind) (not (float-type? vt)))
+                (c/op-error op (str "with kind '" kind "' expects a floating-point type"))
+                (and (#{"addi" "maxs" "maxu" "mins" "minu" "muli" "ori" "xori" "andi"} kind) (not (integer-type? vt)))
+                (c/op-error op (str "with kind '" kind "' expects an integer type")))))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: CastOp::areCastCompatible, under impl::verifyCastInterfaceOp
+(defn- memref-cast-compatible?
+  "true, false, or :unknown when the answer hangs on a layout this port cannot reduce to strides."
+  [a b]
+  (cond
+    (type= a b) true
+    (and (c/ranked-memref-type? a) (c/ranked-memref-type? b))
+    (if-not (= (c/element-type a) (c/element-type b))
+      false
+      (let [layouts (if (= (norm-layout (memref-layout a) (c/rank a)) (norm-layout (memref-layout b) (c/rank b)))
+                      true
+                      (let [sa (strides-and-offset a) sb (strides-and-offset b)
+                            ok (fn [x y] (or (dyn? x) (dyn? y) (= x y)))]
+                        (cond (or (= :fail sa) (= :fail sb)) false
+                              (or (nil? sa) (nil? sb)) :unknown
+                              (not= (count (first sa)) (count (first sb))) false
+                              (not (ok (second sa) (second sb))) false
+                              :else (every? (fn [i] (or (= 1 (nth (dims a) i)) (= 1 (nth (dims b) i))
+                                                        (ok (nth (first sa) i) (nth (first sb) i))))
+                                            (range (count (first sa)))))))]
+        (cond (false? layouts) false
+              (not (same-space? a b)) false
+              (not= (c/rank a) (c/rank b)) false
+              (not (every? (fn [[x y]] (or (dyn? x) (dyn? y) (= x y))) (map vector (dims a) (dims b)))) false
+              :else layouts)))
+    :else
+    (and (c/memref-type? a) (c/memref-type? b)
+         (not (and (not (c/ranked-memref-type? a)) (not (c/ranked-memref-type? b))))
+         (= (c/element-type a) (c/element-type b))
+         (same-space? a b))))
+
+;; mlir/lib/Interfaces/CastInterfaces.cpp: impl::verifyCastInterfaceOp with MemRefOps.cpp's CastOp::areCastCompatible
+(defn- verify-memref-cast [op]
+  (let [ts (concat (asm/op-operand-types op) (asm/op-result-types op))]
+    ;; a cast between layouts this port cannot reduce to strides is not judged
+    (when-not (= :unknown (memref-cast-compatible? (first ts) (second ts)))
+      (verify-cast-interface op (fn [a b] (true? (memref-cast-compatible? a b)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; registration
+
+(def ^:private tensor-cpp "mlir/lib/Dialect/Tensor/IR/TensorOps.cpp: ")
+(def ^:private memref-cpp "mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: ")
+(def ^:private reshape-cpp "mlir/include/mlir/Dialect/Utils/ReshapeOpsUtils.h: verifyReshapeLikeTypes")
+(def ^:private view-like-cpp "mlir/lib/Interfaces/ViewLikeInterface.cpp: detail::verifyOffsetSizeAndStrideOp")
+(def ^:private indexed-cpp "mlir/lib/Dialect/MemRef/IR/MemoryAccessOpInterfaces.cpp: detail::verifyIndexedAccessOpInterface")
+(def ^:private trait-cpp "mlir/lib/IR/Operation.cpp: OpTrait::impl::verifySameOperandsElementType, verifySameOperandsShape")
+(def ^:private cast-cpp "mlir/lib/Interfaces/CastInterfaces.cpp: impl::verifyCastInterfaceOp")
+
+(defn- port [nm f cpp] (vu/port! nm {:verify f :cpp cpp :by "E1e"}))
+
+(port "tensor.concat" verify-concat [(str tensor-cpp "ConcatOp::verify")])
+(port "tensor.empty" verify-empty [(str tensor-cpp "EmptyOp::verify")])
+(port "tensor.splat" verify-splat [(str tensor-cpp "SplatOp::verify")])
+(port "tensor.extract" verify-extract [(str tensor-cpp "ExtractOp::verify")])
+(port "tensor.insert" verify-insert [(str tensor-cpp "InsertOp::verify")])
+(port "tensor.gather" verify-gather [(str tensor-cpp "GatherOp::verify")])
+(port "tensor.scatter" verify-scatter [(str tensor-cpp "ScatterOp::verify")])
+(vu/port! "tensor.generate" {:verify verify-generate :verify-regions verify-generate-regions :by "E1e"
+                             :cpp [(str tensor-cpp "GenerateOp::verify") (str tensor-cpp "GenerateOp::verifyRegions")]})
+(port "tensor.reshape" verify-tensor-reshape-op [(str tensor-cpp "ReshapeOp::verify")])
+(port "tensor.expand_shape" verify-tensor-expand-shape [(str tensor-cpp "ExpandShapeOp::verify") reshape-cpp])
+(port "tensor.collapse_shape" verify-tensor-collapse-shape [(str tensor-cpp "CollapseShapeOp::verify") reshape-cpp])
+(port "tensor.extract_slice" verify-extract-slice [view-like-cpp (str tensor-cpp "ExtractSliceOp::verify")])
+(port "tensor.insert_slice" verify-insert-slice [view-like-cpp (str tensor-cpp "InsertSliceOp::verify")])
+(port "tensor.parallel_insert_slice" verify-parallel-insert-slice [view-like-cpp (str tensor-cpp "ParallelInsertSliceOp::verify")])
+(vu/port! "tensor.pad" {:verify verify-pad :verify-regions verify-pad-regions :by "E1e"
+                        :cpp [(str tensor-cpp "PadOp::verify") (str tensor-cpp "PadOp::verifyRegions")]})
+(port "tensor.cast" (fn [op] (verify-cast-interface op tensor-cast-compatible?)) [cast-cpp (str tensor-cpp "CastOp::areCastCompatible")])
+
+(port "memref.alloc" verify-alloc-like [(str memref-cpp "AllocOp::verify")])
+(port "memref.alloca" verify-alloca [(str memref-cpp "AllocaOp::verify")])
+(port "memref.realloc" verify-realloc [(str memref-cpp "ReallocOp::verify")])
+(port "memref.assume_alignment" verify-assume-alignment [(str memref-cpp "AssumeAlignmentOp::verify")])
+(port "memref.distinct_objects" verify-distinct-objects [(str memref-cpp "DistinctObjectsOp::verify")])
+(port "memref.dma_wait" verify-dma-wait [(str memref-cpp "DmaWaitOp::verify")])
+(port "memref.load" verify-indexed-access [indexed-cpp])
+(port "memref.store" verify-indexed-access [indexed-cpp])
+(port "memref.prefetch" verify-prefetch [indexed-cpp (str memref-cpp "PrefetchOp::verify")])
+(port "memref.atomic_rmw" verify-atomic-rmw [indexed-cpp (str memref-cpp "AtomicRMWOp::verify")])
+(port "memref.generic_atomic_rmw" verify-generic-atomic-rmw [indexed-cpp (str memref-cpp "GenericAtomicRMWOp::verify")])
+(port "memref.atomic_yield" verify-atomic-yield [(str memref-cpp "AtomicYieldOp::verify")])
+(port "memref.global" (fn [op] (or (verify-symbol-visibility op) (verify-global op)))
+      ["mlir/lib/IR/SymbolTable.cpp: detail::verifySymbol" (str memref-cpp "GlobalOp::verify")])
+(port "memref.copy" verify-same-operands [trait-cpp])
+(vu/port! "memref.get_global" {:verify-symbol-uses verify-get-global :cpp [(str memref-cpp "GetGlobalOp::verifySymbolUses")] :by "E1e"})
+(port "memref.reinterpret_cast" (comp unknown->nil verify-reinterpret-cast) [view-like-cpp (str memref-cpp "ReinterpretCastOp::verify")])
+(port "memref.expand_shape" verify-memref-expand-shape [(str memref-cpp "ExpandShapeOp::verify")])
+(port "memref.collapse_shape" verify-memref-collapse-shape [(str memref-cpp "CollapseShapeOp::verify")])
+(port "memref.reshape" verify-memref-reshape [(str memref-cpp "ReshapeOp::verify")])
+(port "memref.subview" (comp unknown->nil verify-subview) [view-like-cpp (str memref-cpp "SubViewOp::verify")])
+(port "memref.transpose" verify-transpose [(str memref-cpp "TransposeOp::verify")])
+(port "memref.view" verify-view [(str memref-cpp "ViewOp::verify")])
+(port "memref.cast" verify-memref-cast [cast-cpp (str memref-cpp "CastOp::areCastCompatible")])

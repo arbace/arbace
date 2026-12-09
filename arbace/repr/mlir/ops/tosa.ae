@@ -1,0 +1,288 @@
+(ns arbace.repr.mlir.ops.tosa
+  "TOSA's C++ custom syntax the parse-and-print files use (ML7's print cell, queue 633 track P; doc/mlir/OPS-P.md): hand ports
+  at llvmorg-23.1.5 of mlir/lib/Dialect/Tosa/IR/TosaOps.cpp's IfOp::parse and print (printInitializationList) and
+  parseVariableOpTypeOrInitialValue and printVariableOpTypeOrInitialValue (getShapeAndElementType), over the custom-syntax API
+  of arbace.repr.mlir.asm (doc/mlir/ASM-API.md), and parseAttrEntryWithEnumHandling, parseWithEnumHandling, printNamedAttr,
+  printWithNanPropagationHandling and printWithEnumHandling, WhileOp::parse and print (RescaleOp, ApplyScaleOp, ResizeOp, ArgMaxOp, MaxPool2dOp,
+  MaxPool2dAdaptiveOp, ClampOp, MaximumOp, MinimumOp, ReduceMaxOp, ReduceMinOp and the block-scaled ops' parse and print).
+  Loading it registers them. Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; tosa.cond_if
+
+(defn- print-initialization-list
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: printInitializationList
+  [q block-args initializers ^String prefix]
+  (when (seq initializers)
+    (a/print-string q (str prefix "("))
+    (doseq [[i [arg init]] (map-indexed vector (map vector block-args initializers))]
+      (when (pos? i) (a/print-string q ", "))
+      (a/print-operand q arg)
+      (a/print-string q " = ")
+      (a/print-operand q init))
+    (a/print-string q ")")))
+
+(defn- parse-if
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: IfOp::parse ("parse and print of IfOp refer to the implementation of SCF
+  ;; dialect"); the assignment list's left-hand sides are read and dropped (the regions are parsed with no arguments: the
+  ;; text's ^bb0 names them)
+  [p state]
+  (let [cond (a/parse-operand p)
+        ;; Parse the optional block arguments
+        assignments (a/parse-optional-assignment-list p)
+        operands (mapv second assignments)]
+    ;; Parse a colon.
+    (when-not (a/parse-optional-colon p)
+      (c/emit-error! p (a/get-current-location p) "expected type for condition operand"))
+    ;; Parse the type of the condition operand
+    (let [cond-type (a/parse-type p)]
+      ;; Resolve operand with provided type
+      (a/resolve-operand p cond cond-type state))
+    ;; Parse optional block arg types
+    (if (some? assignments)
+      (let [loc (a/get-current-location p)
+            function-type (a/parse-type p)]
+        (when-not (c/fn-type? function-type)
+          (c/emit-error! p loc "expected list of types for block arguments followed by arrow type and list of return types"))
+        (a/add-types! state (c/fn-results function-type))
+        (when (not= (count (c/fn-inputs function-type)) (count operands))
+          (c/emit-error! p (a/get-current-location p)
+                         (str "expected as many input types as operands (expected " (count operands) " got "
+                              (count (c/fn-inputs function-type)) ")")))
+        ;; Resolve input operands.
+        (a/resolve-operands p operands (vec (c/fn-inputs function-type)) (a/get-current-location p) state))
+      ;; Parse optional results type list.
+      (a/add-types! state (a/parse-optional-arrow-type-list p)))
+    ;; Parse the 'then' region.
+    (a/add-region! state (a/parse-region p []))
+    ;; If we find an 'else' keyword then parse the 'else' region.
+    (a/add-region! state (if (a/parse-optional-keyword p "else") (a/parse-region p []) c/empty-region))
+    ;; Parse the optional attribute list.
+    (a/add-attributes! state (a/parse-optional-attr-dict p))))
+
+(defn- print-if
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: IfOp::print
+  [q op]
+  (let [[cond & inputs] (a/op-operands op)
+        [cond-type & input-types] (a/op-operand-types op)
+        [then-graph else-graph] (a/op-regions op)]
+    (a/print-string q " ")
+    (a/print-operand q cond)
+    (print-initialization-list q (mapv first (c/entry-block-args then-graph)) inputs " ")
+    (a/print-string q " : ")
+    (a/print-type q cond-type)
+    (when (seq inputs)
+      (a/print-string q " (")
+      (a/print-string q (apply str (interpose ", " (map a/type-text input-types))))
+      (a/print-string q ")"))
+    ;; printArrowTypeList's ` -> ` (asm's print-arrow-type-list writes the leading space since D3)
+    (a/print-arrow-type-list q (a/op-result-types op))
+    (a/print-string q " ")
+    (a/print-region q then-graph)
+    ;; Print the 'else' regions if it exists and has a block.
+    (when-not (c/region-empty? else-graph)
+      (a/print-string q " else ")
+      (a/print-region q else-graph))
+    (a/print-optional-attr-dict q (a/op-attrs op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; tosa.while_loop
+
+(defn- parse-while
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: WhileOp::parse
+  [p state]
+  (let [assignments (a/parse-optional-assignment-list p)
+        region-args (mapv first assignments)
+        operands (mapv second assignments)
+        type-loc (a/get-current-location p)
+        _ (a/parse-colon p)
+        function-type (a/parse-type p)]
+    (when-not (c/fn-type? function-type) (c/emit-error! p type-loc "invalid kind of type specified"))
+    (a/add-types! state (c/fn-results function-type))
+    (when (not= (count (c/fn-inputs function-type)) (count operands))
+      (c/emit-error! p type-loc (str "expected as many input types as operands (expected " (count operands) " got "
+                                     (count (c/fn-inputs function-type)) ")")))
+    ;; Resolve input operands.
+    (a/resolve-operands p operands (vec (c/fn-inputs function-type)) (a/get-current-location p) state)
+    ;; Propagate the types into the region arguments.
+    (a/add-region! state (a/parse-region p (mapv (fn [arg t] (assoc arg :type t)) region-args (c/fn-inputs function-type))))
+    (a/parse-keyword p "do")
+    (a/add-region! state (a/parse-region p []))
+    (b/add-attrs! state (a/parse-optional-attr-dict-with-keyword p))))
+
+(defn- print-while
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: WhileOp::print
+  [q op]
+  (let [[cond-graph body-graph] (a/op-regions op)
+        inputs (a/op-operands op)]
+    (print-initialization-list q (mapv first (c/entry-block-args cond-graph)) inputs " ")
+    (a/print-string q " : ")
+    (a/print-functional-type q (a/op-operand-types op) (a/op-result-types op))
+    (a/print-string q " ")
+    (a/print-region q cond-graph false)
+    (a/print-string q " do ")
+    (a/print-region q body-graph)
+    (a/print-optional-attr-dict-with-keyword q (a/op-attrs op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<VariableOpTypeOrInitialValue>($var_shape, $type, $initial_value) (tosa.variable)
+
+(defn- index-tensor-attr
+  "Builder::getIndexTensorAttr(values): `dense<...> : tensor<Nxindex>` as the reader holds it (a splat when all are equal,
+  `dense<>` when there are none)."
+  [xs]
+  (let [t (list 'tensor [(count xs)] 'index)]
+    (if (empty? xs) (list 'dense nil t) (c/dense-int-elements t (mapv long xs)))))
+
+(defn- shape-and-element-type
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: getShapeAndElementType (convertFromMlirShape: a dynamic dimension -1)
+  [p t]
+  (cond
+    (not (c/shaped-type? t)) (c/emit-error! p (a/get-current-location p) "expected shaped type")
+    (nil? (c/shape t)) (c/emit-error! p (a/get-current-location p) "expected ranked type")
+    :else [(index-tensor-attr (mapv #(if (= '? %) -1 %) (c/shape t))) (c/element-type t)]))
+
+(defn- parse-variable-op-type-or-initial-value
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: parseVariableOpTypeOrInitialValue
+  [p & _]
+  (if (a/parse-optional-equal p)
+    (let [initial-value (a/parse-attribute p)
+          t (try (b/typed-attr-type initial-value) (catch Exception _ nil))]
+      (when-not t (c/emit-error! p (a/get-current-location p) "expected Typed attr"))
+      (let [[var-shape elt] (shape-and-element-type p t)] [var-shape elt initial-value]))
+    (do (when-not (a/parse-optional-colon p) (c/emit-error! p (a/get-current-location p) "expected type after colon"))
+        (let [[var-shape elt] (shape-and-element-type p (a/parse-type p))] [var-shape elt nil]))))
+
+(defn- print-variable-op-type-or-initial-value
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: printVariableOpTypeOrInitialValue (convertToMlirShape: -1 a dynamic dimension)
+  [q _op var-shape elt initial-value]
+  (let [typed (and (some? initial-value) (try (b/typed-attr-type initial-value) (catch Exception _ nil)))]
+    (when-not typed
+      (let [dims (mapv #(if (= -1 (long %)) '? %) (c/dense-elements-values var-shape (first (second (last var-shape)))))]
+        (a/print-string q ": ")
+        (a/print-type q (list 'tensor (mapv (fn [d] (if (number? d) (long d) d)) dims) elt))))
+    (when (some? initial-value)
+      (when-not typed (a/print-string q " "))
+      (a/print-string q "= ")
+      (a/print-attribute q initial-value))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the ops with enum handling (`{name = BARE_CASE}`)
+
+;; mlir/include/mlir/Dialect/Tosa/IR/TosaOpBase.td:490-518: the enums' cases, their attributes' mnemonics, the bare
+;; keyword's attribute name and parseAttrEntryWithEnumHandling's error word
+(def ^:private enums
+  {:rounding-mode {:mnemonic "rounding_mode" :name "rounding_mode" :what "rounding_mode"
+                   :cases ["SINGLE_ROUND" "INEXACT_ROUND" "DOUBLE_ROUND"]}
+   :resize-mode {:mnemonic "resize_mode" :name "mode" :what "resize mode" :cases ["NEAREST_NEIGHBOR" "BILINEAR"]}
+   :nan-mode {:mnemonic "nan_mode" :name "nan_mode" :what "nan_mode" :cases ["PROPAGATE" "IGNORE"]}
+   :block-size {:mnemonic "block_size" :name "block_size" :what "block_size" :cases ["BLOCK_SIZE_1" "BLOCK_SIZE_32"]}})
+
+(defn- parse-attr-entry-with-enum-handling
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: parseAttrEntryWithEnumHandling<EnumType> (an entry that is not `keyword =`
+  ;; fails with no message in C++; here parseKeyword's `expected valid keyword` and `expected '='`)
+  [p enum]
+  (let [{:keys [mnemonic what cases] enum-name :name} (enums enum)
+        nm (a/parse-keyword p)]
+    (a/parse-equal p)
+    ;; special handling: the attribute of this enum's name accepts a *bare* enum keyword.
+    (if-let [kw (when (= enum-name nm) (a/parse-optional-keyword p))]
+      (do (when-not (some #(= kw %) cases)
+            (c/emit-error! p (a/get-current-location p) (str "invalid " what " value: " kw)))
+          [nm (a/parse-attribute-text p (str "#tosa." mnemonic "<" kw ">"))])
+      ;; Default path: parse any normal attribute literal, including fully qualified enum keyword
+      [nm (a/parse-attribute p)])))
+
+(defn- parse-with-enum-handling
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: parseWithEnumHandling<EnumType>
+  [p state enum]
+  ;; parse operands
+  (let [operands (a/parse-comma-separated-list p :none #(a/parse-operand p))
+        ;; Parse { attr-dict } with special handling for enum bare token
+        attrs (if (and (a/parse-optional-lbrace p) (not (a/parse-optional-rbrace p)))
+                (let [xs (loop [xs [(parse-attr-entry-with-enum-handling p enum)]]
+                           (if (a/parse-optional-comma p) (recur (conj xs (parse-attr-entry-with-enum-handling p enum))) xs))]
+                  (a/parse-rbrace p)
+                  xs)
+                [])
+        _ (a/parse-colon p)
+        loc (a/get-current-location p)
+        fn-ty (a/parse-type p)]
+    (when-not (c/fn-type? fn-ty) (c/emit-error! p loc "invalid kind of type specified"))
+    ;; Resolve operands and types
+    (a/resolve-operands p operands (vec (c/fn-inputs fn-ty)) (a/get-current-location p) state)
+    (a/add-types! state (c/fn-results fn-ty))
+    ;; nan_mode's default (DefaultValuedAttr<..., PROPAGATE>) is Operation::create's populateDefaultAttrs, asm's state->op since
+    ;; mlir/ods.edn holds TOSA's anonymous enums (D4, 633-D7): DECISION 633-P5's stand-in removed (P2)
+    (b/add-attrs! state attrs)))
+
+(defn- enum-value "The case of a TOSA enum attribute (RoundingModeAttr, ResizeModeAttr, NanPropagationModeAttr,
+  BlockSizeAttr), nil for another attribute." [x]
+  (some #(b/enum-case x "tosa" (:mnemonic %)) (vals enums)))
+
+(defn- print-named-attr
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: printNamedAttr
+  [q [nm v]]
+  (a/print-string q (str (c/attr-name nm) " = "))
+  (if-let [cs (enum-value v)] (a/print-string q cs) (a/print-attribute q v)))
+
+(defn- print-attrs-and-type [q op attrs]
+  (when (seq attrs)
+    (a/print-string q " {")
+    (doseq [[i na] (map-indexed vector attrs)]
+      (when (pos? i) (a/print-string q ", "))
+      (print-named-attr q na))
+    (a/print-string q "}"))
+  (a/print-string q " : ")
+  (a/print-functional-type q op))
+
+(defn- print-with-nan-propagation-handling
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: printWithNanPropagationHandling (the first NanPropagationModeAttr of the
+  ;; default value, PROPAGATE, elided)
+  [q op]
+  (a/print-string q " ")
+  (a/print-operands q (a/op-operands op))
+  (let [attrs (vec (a/op-attrs op))
+        i (first (keep-indexed (fn [i [_ v]] (when (b/enum-case v "tosa" "nan_mode") i)) attrs))
+        attrs (if (and i (= "PROPAGATE" (b/enum-case (second (nth attrs i)) "tosa" "nan_mode")))
+                (into (subvec attrs 0 i) (subvec attrs (inc i)))
+                attrs)]
+    (print-attrs-and-type q op attrs)))
+
+(defn- print-with-enum-handling
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: printWithEnumHandling
+  [q op]
+  (a/print-string q " ")
+  (a/print-operands q (a/op-operands op))
+  (print-attrs-and-type q op (a/op-attrs op)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: RescaleOp ... Conv2DBlockScaledOp::parse and print
+(doseq [[nm enum printer] [["tosa.rescale" :rounding-mode print-with-enum-handling]
+                           ["tosa.apply_scale" :rounding-mode print-with-enum-handling]
+                           ["tosa.resize" :resize-mode print-with-enum-handling]
+                           ["tosa.argmax" :nan-mode print-with-nan-propagation-handling]
+                           ["tosa.max_pool2d" :nan-mode print-with-nan-propagation-handling]
+                           ["tosa.max_pool2d_adaptive" :nan-mode print-with-nan-propagation-handling]
+                           ["tosa.clamp" :nan-mode print-with-nan-propagation-handling]
+                           ["tosa.maximum" :nan-mode print-with-nan-propagation-handling]
+                           ["tosa.minimum" :nan-mode print-with-nan-propagation-handling]
+                           ["tosa.reduce_max" :nan-mode print-with-nan-propagation-handling]
+                           ["tosa.reduce_min" :nan-mode print-with-nan-propagation-handling]
+                           ["tosa.matmul_t_block_scaled" :block-size print-with-enum-handling]
+                           ["tosa.cast_from_block_scaled" :block-size print-with-enum-handling]
+                           ["tosa.cast_to_block_scaled" :block-size print-with-enum-handling]
+                           ["tosa.conv2d_block_scaled" :block-size print-with-enum-handling]]]
+  (a/register-op! nm {:parse (fn [p state] (parse-with-enum-handling p state enum)) :print printer}))
+
+(a/register-op! "tosa.cond_if" {:parse parse-if :print print-if})
+(a/register-op! "tosa.while_loop" {:parse parse-while :print print-while})
+(a/register-directive! "tosa.VariableOpTypeOrInitialValue"
+                       {:parse parse-variable-op-type-or-initial-value :print print-variable-op-type-or-initial-value})

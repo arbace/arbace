@@ -1,0 +1,261 @@
+(ns mlir.verify-unit
+  "bin/repr-mlir diag test's cases of arbace.mlir.verify (doc/mlir/VERIFY.md): small sections read by repr/mlir and verified,
+  their diagnostics [severity line col message] against MLIR's (the messages of Parser.cpp, Verifier.cpp, Dominance.cpp's
+  users, Operation.cpp's traits and SymbolTable.cpp at llvmorg-23.1.5, at MLIR's places); a valid section verifies with none.
+  The negative controls (each must fail): a case judged against another case's diagnostics."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.generic :as g]
+            [arbace.mlir.verify :as v]))
+
+(def U {:allow-unregistered true})
+
+(defn- as-custom
+  "The forms with the op `nm` as a custom parser reads it (its form :custom, its regions' entry blocks unnamed with named
+  arguments): for a custom op whose port the reader lacks (test.isolated_region's C++ parser)."
+  [nm forms]
+  (let [fix (fn fix [x]
+              (cond (and (seq? x) (= 'op (first x)) (= nm (str (nth x 2))))
+                    (let [[hd & kvs] (split-at 4 x)
+                          kv (apply hash-map (first kvs))
+                          rs (mapv (fn [r] (apply list 'region (map-indexed (fn [i [_ bn args & ops]] (apply list 'block (when (pos? i) bn) args (map fix ops))) (rest r))))
+                                   (:regions kv))]
+                      (with-meta (apply list (concat hd (mapcat identity (assoc kv :regions rs)))) (assoc (meta x) :mlir/form :custom)))
+                    (seq? x) (with-meta (apply list (map fix x)) (meta x))
+                    (vector? x) (with-meta (mapv fix x) (meta x))
+                    :else x))]
+    (mapv fix forms)))
+
+(def cases
+  [{:name "valid-func" :text "func.func @f(%a: i32) -> i32 {\n  %0 = arith.addi %a, %a : i32\n  return %0 : i32\n}\n" :want []}
+   {:name "valid-cfg" :opts U
+    :text "func.func @f(%c: i1) {\n  cf.cond_br %c, ^bb1, ^bb2\n^bb1:\n  %0 = \"test.d\"() : () -> i32\n  cf.br ^bb3(%0 : i32)\n^bb2:\n  %1 = \"test.d\"() : () -> i32\n  cf.br ^bb3(%1 : i32)\n^bb3(%2: i32):\n  \"test.u\"(%2) : (i32) -> ()\n  return\n}\n"
+    :want []}
+   {:name "valid-graph-forward" :opts U
+    :text "\"test.u\"(%0) : (i32) -> ()\n%0 = \"test.d\"() : () -> i32\n" :want []}
+   {:name "no-terminator"
+    :text "func.func @f() {\n  %x = arith.constant 0 : i32\n  %y = arith.constant 1 : i32\n}\n"
+    :want [[:error 3 8 "block with no terminator, has %1 = \"arith.constant\"() <{value = 1 : i32}> : () -> i32"]]}
+   {:name "unregistered-dialect"
+    :text "func.func @f(%a: i32) {\n  \"foo.bar\"(%a) : (i32) -> ()\n  return\n}\n"
+    :want [[:error 2 12 "operation being parsed with an unregistered dialect. If this is intended, please use -allow-unregistered-dialect with the MLIR tool used"]]}
+   {:name "unknown-op-in-dialect"
+    :text "func.func @f() {\n  %0 = \"arith.foo\"() : () -> i32\n  return\n}\n"
+    :want [[:error 2 8 "unregistered operation 'arith.foo' found in dialect ('arith') that does not allow unknown operations"]]}
+   {:name "use-before-def" :opts U
+    :text "func.func @f() {\n  \"test.use\"(%b) : (i32) -> ()\n  %b = \"test.def\"() : () -> i32\n  return\n}\n"
+    :want [[:error 2 3 "operand #0 does not dominate this use"] [:note 3 8 "operand defined here (op in the same block)"]]}
+   {:name "use-across-blocks" :opts U
+    :text "func.func @f(%c: i1) {\n  cf.cond_br %c, ^bb1, ^bb2\n^bb1:\n  %0 = arith.constant 0 : i32\n  cf.br ^bb3\n^bb2:\n  cf.br ^bb3\n^bb3:\n  \"test.u\"(%0) : (i32) -> ()\n  return\n}\n"
+    :want [[:error 9 3 "operand #0 does not dominate this use"] [:note 4 8 "operand defined here (op in the same region)"]]}
+   {:name "redefinition-of-symbol"
+    :text "func.func @f() {\n  return\n}\nfunc.func @f() {\n  return\n}\n"
+    :want [[:error 4 1 "redefinition of symbol named 'f'"] [:note 1 1 "see existing symbol definition here"]]}
+   {:name "expects-parent"
+    :text "\"scf.yield\"() : () -> ()\n"
+    :want [[:error 1 1 "'scf.yield' op expects parent op to be one of 'scf.execute_region, scf.for, scf.if, scf.index_switch, scf.while'"]]}
+   {:name "type-mismatch" :opts U
+    :text "func.func @f(%a: i32, %b: i64) {\n  \"test.x\"(%a) : (i64) -> ()\n  return\n}\n"
+    :want [[:error 2 12 "use of value '%a' expects different type than prior uses: 'i64' vs 'i32'"] [:note 1 14 "prior use here"]]}
+   {:name "isolated" :opts U
+    :text "%0 = \"test.def\"() : () -> i32\nfunc.func @f() {\n  \"test.use\"(%0) : (i32) -> ()\n  return\n}\n"
+    :want [[:error 3 3 "'test.use' op using value defined outside the region"] [:note 2 1 "required by region isolation constraints"]]}
+   {:name "undefined-block"
+    :text "func.func @f() {\n  cf.br ^bb2\n^bb1:\n  return\n}\n"
+    :want [[:error 2 9 "reference to an undefined block"]]}
+   {:name "undeclared" :opts U
+    :text "func.func @f() {\n  \"test.r\"() ({\n    %0 = \"test.d\"() : () -> i32\n    \"test.t\"() : () -> ()\n  }) : () -> ()\n  \"test.u\"(%0) : (i32) -> ()\n  return\n}\n"
+    :want [[:error 6 12 "use of undeclared SSA value name"]]}
+   {:name "redefinition-of-value" :opts U
+    :text "%0 = \"test.d\"() : () -> i32\n%0 = \"test.d\"() : () -> i32\n"
+    :want [[:error 2 1 "redefinition of SSA value '%0'"] [:note 1 1 "previously defined here"]]}
+   {:name "successors-in-non-terminator"
+    :text "func.func @f() {\n  \"arith.constant\"() [^bb1] {value = 0 : i32} : () -> i32\n^bb1:\n  return\n}\n"
+    ;; the reader's since D3 (parseGenericOperation's, at the `[`); the verifier's own check stays for forms made elsewhere
+    :want [[:exception "2:22: successors in non-terminator"]]}
+   {:name "terminator-not-last"
+    :text "func.func @f() {\n  return\n  return\n}\n"
+    :want [[:error 2 3 "'func.return' op must be the last operation in the parent block"]]}
+   {:name "operand-count"
+    :text "func.func @f(%a: i32) {\n  %0 = \"arith.addi\"(%a) : (i32) -> i32\n  return\n}\n"
+    :want [[:error 2 8 "'arith.addi' op expected 2 operands, but found 1"]]}
+   {:name "empty-block" :opts U
+    :text "\"test.r\"() ({\n^bb0:\n}) : () -> ()\n"
+    :want []}
+   {:name "entry-block-predecessor" :opts U
+    :text "func.func @f() {\n^bb0:\n  cf.br ^bb0\n}\n"
+    :want [[:error 1 1 "entry block of region may not have predecessors"]]}
+   {:name "unregistered-terminator" :opts U
+    :text "func.func @f() {\n  cf.br ^bb1\n^bb1:\n  \"foo.op\"() : () -> ()\n}\n"
+    :want []}
+   {:name "no-implicit-module" :opts {:no-implicit-module true}
+    :text "func.func private @a()\nfunc.func private @b()\n"
+    :want [[:error 0 0 "source must contain a single top-level operation, found: 2"]]}
+   {:name "loc-alias-never-defined"
+    :text "func.func @f() {\n  return loc(#nope)\n}\n"
+    :want [[:error 2 14 "operation location alias was never defined"]]}
+   {:name "loc-alias-not-a-location"
+    :text "func.func @f() {\n  return loc(#non_loc)\n}\n#non_loc = true\n"
+    :want [[:error 2 14 "expected location, but found 'true'"]]}
+   {:name "dynamic-op"
+    :text "func.func @f(%a: f32) {\n  \"test.dynamic_one_operand_two_results\"(%a) : (f32) -> ()\n  return\n}\n"
+    :want [[:error 2 3 "'test.dynamic_one_operand_two_results' op expected 2 results, but had 0"]]}
+   {:name "dynamic-empty-block"
+    :text "func.func @f() {\n  \"test.dynamic_generic\"() ({\n  ^bb1:\n  }) : () -> ()\n  return\n}\n"
+    :want [[:error 2 3 "empty block: expect at least a terminator"]]}
+   {:name "optional-symbol"
+    :text "module {\n}\n\"test.symbol\"() : () -> ()\n"
+    :want [[:error 3 1 "'test.symbol' op requires attribute 'sym_name'"]]}
+   {:name "public-declaration"
+    :text "func.func @f()\nllvm.func @g()\n"
+    :want [[:error 1 1 "'func.func' op symbol declaration cannot have public visibility"]]}
+   {:name "segment-sizes-property" :opts U
+    :text "func.func @f(%a: i32) {\n  \"test.attr_sized_operands\"(%a, %a, %a, %a) {operandSegmentSizes = 10} : (i32, i32, i32, i32) -> ()\n  return\n}\n"
+    :want [[:error 2 3 "'test.attr_sized_operands' op operand count (4) does not match with the total size (0) specified in attribute 'operandSegmentSizes'"]]}
+   {:name "uniqued-types" :opts U
+    :text "func.func @f(%a: memref<4xf32, strided<[1], offset: 0>>, %b: memref<4xf32, 0>, %c: memref<4xf32, affine_map<(d0) -> (d0)>>) {\n  \"test.u\"(%a, %b, %c) : (memref<4xf32, strided<[1]>>, memref<4xf32>, memref<4xf32>) -> ()\n  return\n}\n"
+    :want []}
+   {:name "region-entry-in-use"
+    :text "#map0 = affine_map<(d0) -> (d0 floordiv 4)>\nfunc.func @f() {\n  affine.for %i0 = #map0(%i0) to 10 {\n  }\n  return\n}\n"
+    :want [[:error 3 14 "region entry argument '%i0' is already in use"] [:note 3 26 "previously referenced here"]]}
+   {:name "late-resolving-parser" :opts U
+    :text "func.func @f(%a: index) {\n  scf.for %x = %a to %a step %a iter_args(%var = %foo) -> tensor<?xf32> {\n    %foo = \"test.inner\"() : () -> (tensor<?xf32>)\n    scf.yield %foo : tensor<?xf32>\n  }\n  return\n}\n"
+    :want [[:error 2 50 "use of undeclared SSA value name"]]}
+   {:name "ods-operand"
+    :text "func.func @f(%a: f64) {\n  %0 = arith.addi %a, %a : f64\n  return\n}\n"
+    :want [[:error 2 8 "'arith.addi' op operand #0 must be signless-non-zero-bitwidth-integer-like, but got 'f64'"]]}
+   {:name "ods-off" :opts {:ods false}
+    :text "func.func @f(%a: f64) {\n  %0 = arith.addi %a, %a : f64\n  return\n}\n"
+    :want []}
+   {:name "ods-inherent-attrs"
+    :text "func.func @f(%a: i32) {\n  %0 = \"arith.cmpi\"(%a, %a) {predicate = \"x\"} : (i32, i32) -> i1\n  return\n}\n"
+    :want [[:error 2 8 "'arith.cmpi' op attribute 'predicate' failed to satisfy constraint: allowed 64-bit signless integer cases: 0, 1, 2, 3, 4, 5, 6, 7, 8, 9"]]}
+   {:name "ods-properties-conversion"
+    :text "func.func @f(%a: i32) {\n  %0 = \"arith.cmpi\"(%a, %a) <{predicate = \"x\"}> : (i32, i32) -> i1\n  return\n}\n"
+    :want [[:error 2 8 "invalid properties {predicate = \"x\"} for op arith.cmpi: Invalid attribute `predicate` in property conversion: \"x\""]]}
+   {:name "ods-after-refusal"
+    ;; an op of a dialect outside the predicate table (arm_neon; rocdl's until queue 633's M3, which gives its op MLIR's
+    ;; error now: Dialect/LLVMIR/rocdl-cache-policy-invalid.mlir#0)
+    :text "func.func @f(%v : vector<8xi8>, %a : f64) {\n  %0 = arm_neon.intr.smull %v, %v : vector<8xi8> to vector<8xi16>\n  %1 = arith.addi %a, %a : f64\n  return\n}\n"
+    :want [[:error 3 8 "'arith.addi' op operand #0 must be signless-non-zero-bitwidth-integer-like, but got 'f64'" :after-refusal]]
+    :want-refusals [:out-of-tier]}
+   {:name "name-shadowing" :opts U :prep (partial as-custom "test.isolated_region")
+    :text "func.func @f() {\n  %0 = \"test.d\"() : () -> index\n  \"test.isolated_region\"(%0) ({\n  ^bb0(%0: index):\n    \"foo.c\"(%0) : (index) -> ()\n  }) : (index) -> ()\n  return\n}\n"
+    :want []}
+   {:name "elementwise"
+    :text "func.func @f(%a: tensor<10xf32>, %b: vector<10xf32>) {\n  %0, %1 = \"test.elementwise_mappable\"(%a) : (tensor<10xf32>) -> (f32, tensor<10xf32>)\n  %2 = \"test.elementwise_mappable\"(%a, %b) : (tensor<10xf32>, vector<10xf32>) -> tensor<10xf32>\n  return\n}\n"
+    :want [[:error 2 12 "'test.elementwise_mappable' op if an operand is non-scalar, then all results must be non-scalar"]]}
+   {:name "elementwise-base-type"
+    :text "func.func @f(%a: tensor<10xf32>, %b: vector<10xf32>) {\n  %2 = \"test.elementwise_mappable\"(%a, %b) : (tensor<10xf32>, vector<10xf32>) -> tensor<10xf32>\n  return\n}\n"
+    :want [[:error 2 8 "'test.elementwise_mappable' op all non-scalar operands/results must have the same shape and base type"]]}
+   {:name "shaped-dialect-type"
+    :text "func.func @f(%t: tensor<42xf32>) {\n  %b = bufferization.to_buffer %t : tensor<42xf32> to !test.test_memref<[42], f32>\n  return\n}\n"
+    :want []}
+   {:name "shaped-dialect-type-mismatch"
+    :text "func.func @f(%t: tensor<42xf32>) {\n  %b = bufferization.to_buffer %t : tensor<42xf32> to !test.test_memref<[41], f32>\n  return\n}\n"
+    :want [[:error 2 8 "'bufferization.to_buffer' op requires the same shape for all operands and results" :after-refusal]]
+    :want-refusals [:eval]}
+   {:name "shaped-opaque-type"
+    :text "func.func @f(%a: !emitc.array<4xf32>, %b: !emitc.array<3xf32>) {\n  \"test.same_operand_shape\"(%a, %b) : (!emitc.array<4xf32>, !emitc.array<3xf32>) -> ()\n  return\n}\n"
+    :want [] :want-refusals [:eval :opaque-type]}
+   {:name "ods-inherent-attrs-at-dict"
+    :text "func.func @f(%b: memref<16xf32>, %i: vector<16xi32>, %m: vector<16xi1>, %p: vector<16xf32>, %c0: index) {\n  %0 = vector.gather %b[%c0][%i], %m, %p\n    { alignment = 0 } : memref<16xf32>, vector<16xi32>, vector<16xi1>, vector<16xf32> into vector<16xf32>\n  return\n}\n"
+    :want [[:error 3 5 "'vector.gather' op attribute 'alignment' failed to satisfy constraint: 64-bit signless integer attribute whose value is positive and whose value is a power of two > 0"]]}
+   ;; parseDstStyleOp reads `dimensions` after the dictionary its parse verifies: the op verifier's, at the op (633-M12)
+   {:name "ods-inherent-attrs-after-dict"
+    :text (str "func.func @f(%input: tensor<16x32x64xf32>, %init: tensor<16xf32>) -> tensor<16xf32> {\n"
+               "  %reduce = linalg.reduce\n"
+               "      ins(%input:tensor<16x32x64xf32>)\n"
+               "      outs(%init:tensor<16xf32>)\n"
+               "      dimensions = [1, 1]\n"
+               "      (%in: f32, %out: f32) {\n"
+               "        %0 = arith.addf %in, %out: f32\n"
+               "        linalg.yield %0: f32\n"
+               "      }\n"
+               "  func.return %reduce : tensor<16xf32>\n"
+               "}\n")
+    :want [[:error 2 13 "'linalg.reduce' op attribute 'dimensions' failed to satisfy constraint: i64 dense array attribute should be in increasing order"]]}
+   ;; the token traits ODS derives from a statically token operand or result (OpDefinitionsGen.cpp:4167-4178; IR/token-type.mlir)
+   {:name "token-derived-traits"
+    :text "func.func @f() {\n  %t = test.token.produce\n  test.token.consume %t\n  return\n}\n"
+    :want []}
+   {:name "token-consumer-without-trait"
+    :text "func.func @f() {\n  %t = test.token.produce\n  test.token.consume_without_trait %t : token\n  return\n}\n"
+    :want [[:error 3 3 "'test.token.consume_without_trait' op consumes token operand #0 but does not have the TokenConsumerTrait"]]}
+   ;; E1e's ports through the verifier: a symbol use verified at its symbol table's exit (SymbolTable.cpp:507-524)
+   {:name "port-symbol-uses"
+    :text "func.func @f() {\n  func.call @missing() : () -> ()\n  return\n}\n"
+    :want [[:error 2 3 "'func.call' op 'missing' does not reference a valid function"]]}
+   {:name "port-symbol-uses-valid"
+    :text "func.func @g() {\n  return\n}\nfunc.func @f() {\n  func.call @g() : () -> ()\n  return\n}\n"
+    :want []}
+   ;; the structural check first: the redefinition before the walk over the symbol users
+   {:name "port-symbol-uses-after-redefinition"
+    :text "func.func @f() {\n  func.call @missing() : () -> ()\n  return\n}\nfunc.func @f() {\n  return\n}\n"
+    :want [[:error 5 1 "redefinition of symbol named 'f'"] [:note 1 1 "see existing symbol definition here"]]}
+   {:name "dotless-op-name"
+    :text "func.func @f() {\n  \"index\"() {bar = dense<1> : tensor<index>} : () -> ()\n  return\n}\n"
+    :opts {:allow-unregistered true}
+    :want []}
+   {:name "dotless-op-name-unregistered"
+    :text "func.func @f() {\n  \"index\"() : () -> ()\n  return\n}\n"
+    :want [[:error 2 3 "'index' op created with unregistered dialect. If this is intended, please call allowUnregisteredDialects() on the MLIRContext, or use -allow-unregistered-dialect with the MLIR opt tool used"]]}
+   ;; queue 633, M3: a predicate helper's own errors before its trait's (typesMatchAfterBufferization, BufferizationDialect.cpp:50)
+   {:name "ods-helper-errors"
+    :text "func.func @f(%t: tensor<1x2x3x4xf32>) {\n  %b = bufferization.to_buffer %t : tensor<1x2x3x4xf32> to memref<1x2x3xf32>\n  return\n}\n"
+    :want [[:error 2 8 "shapes do not match"]
+           [:error 2 8 "'bufferization.to_buffer' op failed to verify that specified tensor and buffer types match"]]}
+   ;; M3: a property's interface value by its type (OptionalProp's array of one, ODSSupport.cpp's sign extension)
+   {:name "ods-property-optional"
+    :text "test.op_with_property_predicates <{scalar = 1 : i64, optional = [-1 : i64], defaulted = 3 : i64, more_constrained = 4 : i64, array = [], non_empty_unconstrained = [5 : i64], non_empty_constrained = [6 : i64], non_empty_optional = [[7 : i64]], unconstrained = 8 : i64}>\n"
+    :want [[:error 1 1 "'test.op_with_property_predicates' op property 'optional' failed to satisfy constraint: optional non-negative int64_t"]]}
+   ;; M3: EnumPropWithAttrForm's attribute form (EnumAttr.td:631-644): `#test<enum second>`'s case, no refusal
+   ;; (IR/enum-attr-roundtrip.mlir's op)
+   {:name "ods-property-enum-attr-form"
+    :text "\"test.op_with_enum_prop_attr_form_always\"() <{value = #test<enum second>}> : () -> ()\n"
+    :want [] :want-refusals []}
+   ;; M3: a declarative format's type resolution check before its operands resolve (genParserTypeResolution, then
+   ;; resolveOperands: Dialect/Vector/invalid.mlir#234), not the use's type mismatch
+   {:name "format-types-before-operands"
+    :text "func.func @f(%a: f32, %b: i32) {\n  vector.from_elements %a, %b : vector<[2]xf32>\n  return\n}\n"
+    :want [[:error 2 3 "'dest' must be fixed-length vector of any non-token type values, but got 'vector<[2]xf32>'"]]}
+   {:name "trailing-loc"
+    :text "func.func @f() {\n  %x = arith.constant 0 : i32 loc(\"t.mlir\":9:4)\n}\n"
+    :want [[:error 9 4 "block with no terminator, has %0 = \"arith.constant\"() <{value = 0 : i32}> : () -> i32"]]}])
+
+(defn- run-case
+  "A case's diagnostics [severity line col message] (:after-refusal appended when marked), and its refusals' classes when
+  the case names them (:want-refusals)."
+  [{:keys [text opts want-refusals prep]}]
+  (let [[forms] (g/parse-section text)
+        forms (if prep (prep forms) forms)
+        r (v/verify-forms (v/context "t.mlir" text 0 text forms (or opts {})) forms)
+        ds (mapv (fn [d] (cond-> [(:severity d) (:line d) (:col d) (:message d)] (:after-refusal d) (conj :after-refusal))) (:diags r))]
+    (if want-refusals [ds (mapv :refused (:refusals r))] ds)))
+
+(defn results []
+  (concat
+   (for [c cases]
+     (let [got (try (run-case c) (catch Throwable e [[:exception (.getMessage e)]]))
+           want (if (:want-refusals c) [(:want c) (:want-refusals c)] (:want c))]
+       [(str "verify " (:name c)) (if (= got want) [] [(str "got  " (pr-str got)) (str "want " (pr-str want))])]))
+   ;; the negative controls: the use-before-def case's diagnostics are not the isolated case's; the name-shadowing case
+   ;; without the parsers' table gives the entry argument's error
+   ;; M3, E1f's port result as a map (the board, 2026-12-08T15:12:15Z): the error at the op whose form is :at, its note at
+   ;; the error's place, :more's error at the op; a port registered for the case alone
+   [["verify port-result-map"
+     (let [reg ^java.util.Map asm/op-registry n "scf.execute_region" old (.get reg n)
+           port (fn [form]
+                  (let [r (first (:regions (apply hash-map (drop 4 form))))
+                        y (last (drop 3 (second r)))]
+                    {:message "probe at the yield" :at y :notes [[nil "probe's note"]] :more ["probe after"]}))
+           got (try (.put reg n (assoc (or old {}) :verify port))
+                    (run-case {:text "func.func @f() {\n  scf.execute_region {\n    scf.yield\n  }\n  return\n}\n"})
+                    (finally (if old (.put reg n old) (.remove reg n))))
+           want [[:error 3 5 "probe at the yield"] [:note 3 5 "probe's note"] [:error 2 3 "probe after"]]]
+       (if (= got want) [] [(str "got  " (pr-str got)) (str "want " (pr-str want))]))]
+    ["verify control-swap" (if (= (run-case (nth cases 6)) (:want (nth cases 11))) ["passed"] [])]
+    ["verify control-shadow"
+     (let [c (first (filter #(= "name-shadowing" (:name %)) cases))
+           got (with-redefs [arbace.mlir.verify/name-shadowing-parsers {}] (run-case c))]
+       (if (= got [[:error 4 8 "region entry argument '%0' is already in use"] [:note 2 3 "previously referenced here"]]) [] ["passed: " (pr-str got)]))]]))

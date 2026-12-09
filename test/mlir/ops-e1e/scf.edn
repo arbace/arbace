@@ -1,0 +1,2112 @@
+;; E1e (queue 633, ML6): the scf group's verifier cases (scf, cf, func, builtin, bufferization), each a whole section of the
+;; pinned llvm-project 23.1.5 tests (file and section named in the label's comment), and their negative controls; run by
+;; bin/repr-mlir verifier-cases (bin/repr-mlir ops-test). Derivation, to redo by hand from the pin: FILE#N is mlir/test/FILE's
+;; section N counted from 0, the text between two lines that start with `// -----` (those lines dropped, the first section from
+;; the file's start, the last to its end), verbatim with its newlines. An error case's message is the whole diagnostic the
+;; pinned C++ emits at the section's first `expected-error` (emitOpError's `'OP' op ` prefix and the values filled in), which
+;; contains that line's `{{...}}` text (equal to it in 25 of the 78); a valid case (nil) is a section with no `expected-error`
+;; (the dialects' ops.mlir, canonicalize.mlir, IR/core-ops.mlir, duplicate-function-elimination.mlir). The controls are chosen
+;; by hand: :verify a valid or error case judged against another case's message, :mute-verify an error case with its op's
+;; verifier muted.
+{:cases
+ [
+  ;; Dialect/SCF/invalid.mlir#65
+  ["scf for body args" "
+// Regression test for https://github.com/llvm/llvm-project/issues/159737
+// A scf.for whose body block has no arguments used to crash in
+// getRegionIterArgs() via verifyLoopLikeOpInterface instead of producing a
+// proper diagnostic.
+func.func @for_missing_induction_var(%arg0: index, %arg1: index) {
+  %c1 = arith.constant 1 : index
+  // expected-error@+1 {{expected body to have at least 1 argument(s) for the induction variable, but got 0}}
+  \"scf.for\"(%arg0, %arg1, %c1) ({
+    \"scf.yield\"() : () -> ()
+  }) : (index, index, index) -> ()
+  return
+}
+" :section "expected body to have at least 1 argument(s) for the induction variable, but got 0"]
+  ;; Dialect/SCF/invalid.mlir#8
+  ["scf for results" "
+func.func @not_enough_loop_results(%arg0: index, %init: f32) {
+  // expected-error @below{{mismatch in number of loop-carried values and defined values}}
+  \"scf.for\"(%arg0, %arg0, %arg0, %init) (
+    {
+    ^bb0(%i0 : index, %iter: f32):
+      scf.yield %iter : f32
+    }
+  ) : (index, index, index, f32) -> ()
+  return
+}
+
+" :section "'scf.for' op mismatch in number of loop-carried values and defined values"]
+  ;; Dialect/SCF/invalid.mlir#6
+  ["scf for iv type" "
+func.func @loop_for_single_index_argument(%arg0: index) {
+  // expected-error@+1 {{expected induction variable to be same type as bounds}}
+  \"scf.for\"(%arg0, %arg0, %arg0) (
+    {
+    ^bb0(%i0 : i32):
+      scf.yield
+    }
+  ) : (index, index, index) -> ()
+  return
+}
+
+" :section "'scf.for' op expected induction variable to be same type as bounds and step"]
+  ;; Dialect/SCF/invalid.mlir#7
+  ["scf for iv invalid" "
+func.func @loop_for_invalid_ind_type(%arg0: index) {
+  // expected-error@+1 {{0-th induction variable has invalid type: 'f32'}}
+  \"scf.for\"(%arg0, %arg0, %arg0) (
+    {
+    ^bb0(%i0 : f32):
+      scf.yield
+    }
+  ) : (index, index, index) -> ()
+  return
+}
+
+" :section "'scf.for' op 0-th induction variable has invalid type: 'f32'"]
+  ;; Dialect/SCF/invalid.mlir#10
+  ["scf for inits iter_args" "
+func.func @too_many_iter_args(%arg0: index, %init: f32) {
+  // expected-error @below{{different number of inits and region iter_args: 1 != 2}}
+  %x = \"scf.for\"(%arg0, %arg0, %arg0, %init) (
+    {
+    ^bb0(%i0 : index, %iter: f32, %iter2: f32):
+      scf.yield %iter, %iter : f32, f32
+    }
+  ) : (index, index, index, f32) -> (f32)
+  return
+}
+
+" :section "'scf.for' op different number of inits and region iter_args: 1 != 2"]
+  ;; Dialect/SCF/invalid.mlir#11
+  ["scf for iter_args yielded" "
+func.func @too_few_yielded_values(%arg0: index, %init: f32) {
+  // expected-error @below{{different number of region iter_args and yielded values: 2 != 1}}
+  %x, %x2 = \"scf.for\"(%arg0, %arg0, %arg0, %init, %init) (
+    {
+    ^bb0(%i0 : index, %iter: f32, %iter2: f32):
+      scf.yield %iter : f32
+    }
+  ) : (index, index, index, f32, f32) -> (f32, f32)
+  return
+}
+
+" :section "'scf.for' op different number of region iter_args and yielded values: 2 != 1"]
+  ;; Dialect/SCF/invalid.mlir#9
+  ["scf for edge parent" "
+func.func @scf_for_incorrect_result_type(%arg0: index, %init: f32) {
+  // expected-error @below{{along control flow edge from parent to Operation scf.for: successor operand type #0 'f32' should match successor input type #0 'f64'}}
+  // expected-note @below{{region branch point}}
+  \"scf.for\"(%arg0, %arg0, %arg0, %init) (
+    {
+    ^bb0(%i0 : index, %iter: f32):
+      scf.yield %iter : f32
+    }
+  ) : (index, index, index, f32) -> (f64)
+  return
+}
+
+" :section "'scf.for' op along control flow edge from parent to Operation scf.for: successor operand type #0 'f32' should match successor input type #0 'f64'"]
+  ;; Dialect/SCF/invalid.mlir#39
+  ["scf for edge yield" "
+func.func @std_for_operands_mismatch_4(%arg0 : index, %arg1 : index, %arg2 : index) {
+  %s0 = arith.constant 0.0 : f32
+  %t0 = arith.constant 1.0 : f32
+  // expected-error @below {{along control flow edge from Operation scf.yield to Region #0: successor operand type #1 'i32' should match successor input type #1 'f32'}}
+  %result1:2 = scf.for %i0 = %arg0 to %arg1 step %arg2
+                    iter_args(%si = %s0, %ti = %t0) -> (f32, f32) {
+    %sn = arith.addf %si, %si : f32
+    %ic = arith.constant 1 : i32
+    // expected-note @below {{region branch point}}
+    scf.yield %sn, %ic : f32, i32
+  }
+  return
+}
+
+" :section "'scf.for' op along control flow edge from Operation scf.yield to Region #0: successor operand type #1 'i32' should match successor input type #1 'f32'"]
+  ;; Dialect/SCF/invalid.mlir#4
+  ["scf for one region" "
+func.func @loop_for_one_region(%arg0: index) {
+  // expected-error@+1 {{requires one region}}
+  \"scf.for\"(%arg0, %arg0, %arg0) (
+    {scf.yield},
+    {scf.yield}
+  ) : (index, index, index) -> ()
+  return
+}
+
+" :section "'scf.for' op requires one region"]
+  ;; Dialect/SCF/invalid.mlir#5
+  ["scf for single block" "
+func.func @loop_for_single_block(%arg0: index) {
+  // expected-error@+1 {{expects region #0 to have 0 or 1 blocks}}
+  \"scf.for\"(%arg0, %arg0, %arg0) (
+    {
+    ^bb1:
+      scf.yield
+    ^bb2:
+      scf.yield
+    }
+  ) : (index, index, index) -> ()
+  return
+}
+
+" :section "'scf.for' op expects region #0 to have 0 or 1 blocks"]
+  ;; Dialect/SCF/invalid.mlir#35
+  ["scf if else" "
+func.func @std_if_missing_else(%arg0: i1, %arg1: f32)
+{
+  // expected-error@+1 {{must have an else block if defining values}}
+  %x = scf.if %arg0 -> (f32) {
+    %0 = arith.addf %arg1, %arg1 : f32
+    scf.yield %0 : f32
+  }
+  return
+}
+
+" :section "'scf.if' op must have an else block if defining values"]
+  ;; Dialect/SCF/invalid.mlir#15
+  ["scf if region args" "
+func.func @loop_if_illegal_block_argument(%arg0: i1) {
+  // expected-error@+1 {{region #0 should have no arguments}}
+  \"scf.if\"(%arg0) ({
+    ^bb0(%0 : index):
+      scf.yield
+  }, {}): (i1) -> ()
+  return
+}
+
+" :section "'scf.if' op region #0 should have no arguments"]
+  ;; Dialect/SCF/invalid.mlir#14
+  ["scf if single block" "
+func.func @loop_if_not_one_block_per_region(%arg0: i1) {
+  // expected-error@+1 {{expects region #0 to have 0 or 1 blocks}}
+  \"scf.if\"(%arg0) ({
+    ^bb0:
+      scf.yield
+    ^bb1:
+      scf.yield
+  }, {}): (i1) -> ()
+  return
+}
+
+" :section "'scf.if' op expects region #0 to have 0 or 1 blocks"]
+  ;; Dialect/SCF/invalid.mlir#34
+  ["scf if edge" "
+func.func @std_if_incorrect_yield(%arg0: i1, %arg1: f32)
+{
+  // expected-error@+1 {{along control flow edge from Operation scf.yield to Operation scf.if: region branch point has 1 operands, but region successor needs 2 inputs}}
+  %x, %y = scf.if %arg0 -> (f32, f32) {
+    %0 = arith.addf %arg1, %arg1 : f32
+    // expected-note@+1 {{region branch point}}
+    scf.yield %0 : f32
+  } else {
+    %0 = arith.subf %arg1, %arg1 : f32
+    scf.yield %0, %0 : f32, f32
+  }
+  return
+}
+
+" :section "'scf.if' op along control flow edge from Operation scf.yield to Operation scf.if: region branch point has 1 operands, but region successor needs 2 inputs"]
+  ;; Dialect/SCF/invalid.mlir#17
+  ["scf parallel iv type" "
+func.func @parallel_body_arguments_wrong_type(
+    %arg0: index, %arg1: index, %arg2: index) {
+  // expected-error@+1 {{'scf.parallel' op expects arguments for the induction variable to be of index type}}
+  \"scf.parallel\"(%arg0, %arg1, %arg2) ({
+    ^bb0(%i0: f32):
+      scf.yield
+  }) {operandSegmentSizes = array<i32: 1, 1, 1, 0>}: (index, index, index) -> ()
+  return
+}
+
+" :section "'scf.parallel' op expects arguments for the induction variable to be of index type"]
+  ;; Dialect/SCF/invalid.mlir#18
+  ["scf parallel iv count" "
+func.func @parallel_body_wrong_number_of_arguments(
+    %arg0: index, %arg1: index, %arg2: index) {
+  // expected-error@+1 {{'scf.parallel' op expects the same number of induction variables: 2 as bound and step values: 1}}
+  \"scf.parallel\"(%arg0, %arg1, %arg2) ({
+    ^bb0(%i0: index, %i1: index):
+      scf.yield
+  }) {operandSegmentSizes = array<i32: 1, 1, 1, 0>}: (index, index, index) -> ()
+  return
+}
+
+" :section "'scf.parallel' op expects the same number of induction variables: 2 as bound and step values: 1"]
+  ;; Dialect/SCF/invalid.mlir#19
+  ["scf parallel no tuple" "
+func.func @parallel_no_tuple_elements() {
+  // expected-error@+1 {{'scf.parallel' op needs at least one tuple element for lowerBound, upperBound and step}}
+  scf.parallel () = () to () step () {
+  }
+  return
+}
+
+" :section "'scf.parallel' op needs at least one tuple element for lowerBound, upperBound and step"]
+  ;; Dialect/SCF/invalid.mlir#20
+  ["scf parallel step" "
+func.func @parallel_step_not_positive(
+    %arg0: index, %arg1: index, %arg2: index, %arg3: index) {
+  // expected-error@+3 {{constant step operand must be positive}}
+  %c0 = arith.constant 1 : index
+  %c1 = arith.constant 0 : index
+  scf.parallel (%i0, %i1) = (%arg0, %arg1) to (%arg2, %arg3) step (%c0, %c1) {
+  }
+  return
+}
+
+" :section "'scf.parallel' op constant step operand must be positive"]
+  ;; Dialect/SCF/invalid.mlir#21
+  ["scf parallel results reductions" "
+func.func @parallel_fewer_results_than_reduces(
+    %arg0 : index, %arg1: index, %arg2: index) {
+  // expected-error@+1 {{expects number of results: 0 to be the same as number of reductions: 1}}
+  scf.parallel (%i0) = (%arg0) to (%arg1) step (%arg2) {
+    %c0 = arith.constant 1.0 : f32
+    scf.reduce(%c0 : f32) {
+      ^bb0(%lhs: f32, %rhs: f32):
+        scf.reduce.return %lhs : f32
+    }
+  }
+  return
+}
+
+" :section "'scf.parallel' op expects number of results: 0 to be the same as number of reductions: 1"]
+  ;; Dialect/SCF/invalid.mlir#22
+  ["scf parallel results reductions 2" "
+func.func @parallel_more_results_than_reduces(
+    %arg0 : index, %arg1 : index, %arg2 : index) {
+  // expected-error@+2 {{expects number of results: 1 to be the same as number of reductions: 0}}
+  %zero = arith.constant 1.0 : f32
+  %res = scf.parallel (%i0) = (%arg0) to (%arg1) step (%arg2) init (%zero) -> f32 {
+  }
+
+  return
+}
+
+" :section "'scf.parallel' op expects number of results: 1 to be the same as number of reductions: 0"]
+  ;; Dialect/SCF/invalid.mlir#24
+  ["scf parallel reduce type" "
+func.func @parallel_different_types_of_results_and_reduces(
+    %arg0 : index, %arg1: index, %arg2: index) {
+  %zero = arith.constant 0.0 : f32
+  %res = scf.parallel (%i0) = (%arg0) to (%arg1)
+                                       step (%arg2) init (%zero) -> f32 {
+    // expected-error@+1 {{expects type of 0-th reduction operand: 'index' to be the same as the 0-th result type: 'f32'}}
+    scf.reduce(%arg0 : index) {
+      ^bb0(%lhs: index, %rhs: index):
+        scf.reduce.return %lhs : index
+    }
+  }
+  return
+}
+
+" :section "'scf.reduce' op expects type of 0-th reduction operand: 'index' to be the same as the 0-th result type: 'f32'"]
+  ;; Dialect/SCF/invalid.mlir#40
+  ["scf parallel terminator" "
+func.func @parallel_invalid_yield(
+    %arg0: index, %arg1: index, %arg2: index) {
+  // expected-error@below {{expects body to terminate with 'scf.reduce'}}
+  scf.parallel (%i0) = (%arg0) to (%arg1) step (%arg2) {
+    %c0 = arith.constant 1.0 : f32
+    // expected-note@below {{terminator here}}
+    scf.yield %c0 : f32
+  }
+  return
+}
+
+" :section "'scf.parallel' op expects body to terminate with 'scf.reduce'"]
+  ;; Dialect/SCF/invalid.mlir#63
+  ["scf parallel terminator generic" "
+func.func @parallel_missing_terminator(%0 : index) {
+  // expected-error @below {{expects body to terminate with 'scf.reduce'}}
+  \"scf.parallel\"(%0, %0, %0) ({
+  ^bb0(%arg1: index):
+    // expected-note @below {{terminator here}}
+    %2 = \"arith.constant\"() {value = 1.000000e+00 : f32} : () -> f32
+  }) {operandSegmentSizes = array<i32: 1, 1, 1, 0>} : (index, index, index) -> ()
+  return
+}
+
+" :section "'scf.parallel' op expects body to terminate with 'scf.reduce'"]
+  ;; Dialect/SCF/invalid.mlir#25
+  ["scf reduce regions" "
+// The scf.parallel operation requires the number of operands in the terminator
+// (scf.reduce) to match the number of initial values provided to the loop.
+func.func @invalid_reduce_too_few_regions() {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  scf.parallel (%arg1) = (%c0) to (%c1) step (%c1) {
+    // expected-error @+1 {{expects number of reduction regions: 0 to be the same as number of reduction operands: 1}}
+    scf.reduce(%c1 : index)
+  }
+  return
+}
+
+" :section "'scf.reduce' op expects number of reduction regions: 0 to be the same as number of reduction operands: 1"]
+  ;; Dialect/SCF/invalid.mlir#26
+  ["scf reduce regions 2" "
+// The scf.parallel operation requires the number of operands in the terminator
+// (scf.reduce) to match the number of initial values provided to the loop.
+func.func @invalid_reduce_too_many_regions() {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %0 = scf.parallel (%i0) = (%c0) to (%c1) step (%c1) init (%c0) -> (index) {
+    // expected-error @+1 {{expects number of reduction regions: 1 to be the same as number of reduction operands: 0}}
+    scf.reduce {
+      ^bb0(%lhs : index, %rhs : index):
+        scf.reduce.return %lhs : index
+    }
+  }
+  return
+}
+
+" :section "'scf.reduce' op expects number of reduction regions: 1 to be the same as number of reduction operands: 0"]
+  ;; Dialect/SCF/invalid.mlir#27
+  ["scf reduce parent" "
+func.func @top_level_reduce(%arg0 : f32) {
+  // expected-error@+1 {{expects parent op 'scf.parallel'}}
+  scf.reduce(%arg0 : f32) {
+    ^bb0(%lhs : f32, %rhs : f32):
+      scf.reduce.return %lhs : f32
+  }
+  return
+}
+
+" :section "'scf.reduce' op expects parent op 'scf.parallel'"]
+  ;; Dialect/SCF/invalid.mlir#29
+  ["scf reduce args" "
+func.func @reduce_too_many_args(%arg0 : index, %arg1 : f32) {
+  %zero = arith.constant 0.0 : f32
+  %res = scf.parallel (%i0) = (%arg0) to (%arg0)
+                                       step (%arg0) init (%zero) -> f32 {
+    // expected-error@+1 {{expected two block arguments with type 'f32' in the 0-th reduction region}}
+    scf.reduce(%arg1 : f32) {
+      ^bb0(%lhs : f32, %rhs : f32, %other : f32):
+        scf.reduce.return %lhs : f32
+    }
+  }
+  return
+}
+
+" :section "'scf.reduce' op expected two block arguments with type 'f32' in the 0-th reduction region"]
+  ;; Dialect/SCF/invalid.mlir#30
+  ["scf reduce args types" "
+func.func @reduce_wrong_args(%arg0 : index, %arg1 : f32) {
+  %zero = arith.constant 0.0 : f32
+  %res = scf.parallel (%i0) = (%arg0) to (%arg0)
+                                       step (%arg0) init (%zero) -> f32 {
+    // expected-error@+1 {{expected two block arguments with type 'f32' in the 0-th reduction region}}
+    scf.reduce(%arg1 : f32) {
+      ^bb0(%lhs : f32, %rhs : i32):
+        scf.reduce.return %lhs : f32
+    }
+  }
+  return
+}
+
+
+" :section "'scf.reduce' op expected two block arguments with type 'f32' in the 0-th reduction region"]
+  ;; Dialect/SCF/invalid.mlir#31
+  ["scf reduce terminator" "
+func.func @reduce_wrong_terminator(%arg0 : index, %arg1 : f32) {
+  %zero = arith.constant 0.0 : f32
+  %res = scf.parallel (%i0) = (%arg0) to (%arg0)
+                                       step (%arg0) init (%zero) -> f32 {
+    // expected-error@+1 {{reduction bodies must be terminated with an 'scf.reduce.return' op}}
+    scf.reduce(%arg1 : f32) {
+      ^bb0(%lhs : f32, %rhs : f32):
+        \"test.finish\" () : () -> ()
+    }
+  }
+  return
+}
+
+" :section "'scf.reduce' op reduction bodies must be terminated with an 'scf.reduce.return' op"]
+  ;; Dialect/SCF/invalid.mlir#32
+  ["scf reduce.return type" "
+func.func @reduceReturn_wrong_type(%arg0 : index, %arg1: f32) {
+  %zero = arith.constant 0.0 : f32
+  %res = scf.parallel (%i0) = (%arg0) to (%arg0)
+                                       step (%arg0) init (%zero) -> f32 {
+    scf.reduce(%arg1 : f32) {
+      ^bb0(%lhs : f32, %rhs : f32):
+        %c0 = arith.constant 1 : index
+        // expected-error@+1 {{must have type 'f32' (the type of the reduction inputs)}}
+        scf.reduce.return %c0 : index
+    }
+  }
+  return
+}
+
+" :section "'scf.reduce.return' op must have type 'f32' (the type of the reduction inputs)"]
+  ;; Dialect/SCF/invalid.mlir#33
+  ["scf reduce.return parent" "
+func.func @reduceReturn_not_inside_reduce(%arg0 : f32) {
+  \"foo.region\"() ({
+    // expected-error@+1 {{expects parent op 'scf.reduce'}}
+    scf.reduce.return %arg0 : f32
+  }): () -> ()
+  return
+}
+
+" :section "'scf.reduce.return' op expects parent op 'scf.reduce'"]
+  ;; Dialect/SCF/invalid.mlir#41
+  ["scf yield parent" "
+func.func @yield_invalid_parent_op() {
+  \"my.op\"() ({
+   // expected-error@+1 {{'scf.yield' op expects parent op to be one of 'scf.execute_region, scf.for, scf.if, scf.index_switch, scf.while'}}
+   scf.yield
+  }) : () -> ()
+  return
+}
+
+" :section "'scf.yield' op expects parent op to be one of 'scf.execute_region, scf.for, scf.if, scf.index_switch, scf.while'"]
+  ;; Dialect/SCF/invalid.mlir#43
+  ["scf while before terminator" "
+func.func @while_bad_terminator() {
+  // expected-error@+1 {{expects the 'before' region to terminate with 'scf.condition'}}
+  scf.while : () -> () {
+    // expected-note@+1 {{terminator here}}
+    \"some.other_terminator\"() : () -> ()
+  } do {
+    scf.yield
+  }
+}
+
+" :section "'scf.while' op expects the 'before' region to terminate with 'scf.condition'"]
+  ;; Dialect/SCF/invalid.mlir#45
+  ["scf while empty block" "
+func.func @while_empty_block() {
+  // expected-error @below {{expects a non-empty block}}
+  scf.while : () -> () {
+  ^bb0:
+  } do {
+  ^bb0:
+  }
+}
+
+" :section "'scf.while' op expects a non-empty block"]
+  ;; Dialect/SCF/invalid.mlir#46
+  ["scf while before terminator 2" "
+func.func @while_invalid_terminator() {
+  // expected-error @below {{expects the 'before' region to terminate with 'scf.condition'}}
+  scf.while : () -> () {
+  ^bb0:
+    // expected-note @below{{terminator here}}
+    \"test.foo\"() : () -> ()
+  } do {
+  ^bb0:
+    \"test.bar\"() : () -> ()
+  }
+}
+
+" :section "'scf.while' op expects the 'before' region to terminate with 'scf.condition'"]
+  ;; Dialect/SCF/invalid.mlir#47
+  ["scf while edge after count" "
+func.func @while_cross_region_type_mismatch() {
+  %true = arith.constant true
+  // expected-error@+1 {{along control flow edge from Operation scf.condition to Region #1: region branch point has 0 operands, but region successor needs 1 inputs}}
+  scf.while : () -> () {
+    // expected-note@+1 {{region branch point}}
+    scf.condition(%true)
+  } do {
+  ^bb0(%arg0: i32):
+    scf.yield
+  }
+}
+
+" :section "'scf.while' op along control flow edge from Operation scf.condition to Region #1: region branch point has 0 operands, but region successor needs 1 inputs"]
+  ;; Dialect/SCF/invalid.mlir#48
+  ["scf while edge after type" "
+func.func @while_cross_region_type_mismatch() {
+  %true = arith.constant true
+  // expected-error@+1 {{along control flow edge from Operation scf.condition to Region #1: successor operand type #0 'i1' should match successor input type #0 'i32'}}
+  %0 = scf.while : () -> (i1) {
+    // expected-note@+1 {{region branch point}}
+    scf.condition(%true) %true : i1
+  } do {
+  ^bb0(%arg0: i32):
+    scf.yield
+  }
+}
+
+" :section "'scf.while' op along control flow edge from Operation scf.condition to Region #1: successor operand type #0 'i1' should match successor input type #0 'i32'"]
+  ;; Dialect/SCF/invalid.mlir#49
+  ["scf while edge parent" "
+func.func @while_result_type_mismatch() {
+  %true = arith.constant true
+  // expected-error@+1 {{along control flow edge from Operation scf.condition to Operation scf.while: region branch point has 1 operands, but region successor needs 0 inputs}}
+  scf.while : () -> () {
+    // expected-note@+1 {{region branch point}}
+    scf.condition(%true) %true : i1
+  } do {
+  ^bb0(%arg0: i1):
+    scf.yield
+  }
+}
+
+" :section "'scf.while' op along control flow edge from Operation scf.condition to Operation scf.while: region branch point has 1 operands, but region successor needs 0 inputs"]
+  ;; Dialect/SCF/invalid.mlir#50
+  ["scf while after terminator" "
+func.func @while_bad_terminator() {
+  %true = arith.constant true
+  // expected-error@+1 {{expects the 'after' region to terminate with 'scf.yield'}}
+  scf.while : () -> () {
+    scf.condition(%true)
+  } do {
+    // expected-note@+1 {{terminator here}}
+    \"some.other_terminator\"() : () -> ()
+  }
+}
+
+" :section "'scf.while' op expects the 'after' region to terminate with 'scf.yield'"]
+  ;; Dialect/SCF/invalid.mlir#51
+  ["scf execute_region args" "
+func.func @execute_region() {
+  // expected-error @+1 {{region cannot have any arguments}}
+  \"scf.execute_region\"() ({
+  ^bb0(%i : i32):
+    scf.yield
+  }) : () -> ()
+  return
+}
+
+" :section "'scf.execute_region' op region cannot have any arguments"]
+  ;; Dialect/SCF/invalid.mlir#53
+  ["scf forall in_parallel dest" "
+func.func @invalid_insert_dest(%in: tensor<100xf32>, %out: tensor<100xf32>) {
+  %c1 = arith.constant 1 : index
+  %num_threads = arith.constant 100 : index
+
+  %result = scf.forall (%thread_idx) in (%num_threads) shared_outs(%o = %out) -> (tensor<100xf32>) {
+      %1 = tensor.extract_slice %in[%thread_idx][1][1] : tensor<100xf32> to tensor<1xf32>
+      scf.forall.in_parallel {
+        // expected-error @+1 {{may only insert into an output block argument}}
+        tensor.parallel_insert_slice %1 into %out[%thread_idx][1][1] :
+          tensor<1xf32> into tensor<100xf32>
+      }
+  }
+  return
+}
+
+" :section "'tensor.parallel_insert_slice' op may only insert into an output block argument"]
+  ;; Dialect/SCF/invalid.mlir#54
+  ["scf forall in_parallel ops" "
+func.func @wrong_terminator_op(%in: tensor<100xf32>, %out: tensor<100xf32>) {
+  %c1 = arith.constant 1 : index
+  %num_threads = arith.constant 100 : index
+
+  %result = scf.forall (%thread_idx) in (%num_threads) shared_outs(%o = %out) -> (tensor<100xf32>) {
+      %1 = tensor.extract_slice %in[%thread_idx][1][1] : tensor<100xf32> to tensor<1xf32>
+      // expected-error @+1 {{expected only ParallelCombiningOpInterface ops}}
+      scf.forall.in_parallel {
+        tensor.parallel_insert_slice %1 into %o[%thread_idx][1][1] :
+          tensor<1xf32> into tensor<100xf32>
+        %0 = arith.constant 1: index
+      }
+  }
+  return
+}
+
+" :section "'scf.forall.in_parallel' op expected only ParallelCombiningOpInterface ops"]
+  ;; Dialect/SCF/invalid.mlir#55
+  ["scf forall mapping" "
+func.func @mismatched_mapping(%x: memref<2 x 32 x f32>, %y: memref<2 x 32 x f32>, %t: memref<32 x f32>, %alpha : f32, %stream : !gpu.async.token) -> memref<2 x 32 x f32> {
+  %one = arith.constant 1 : index
+  %c65535 = arith.constant 65535 : index
+  // expected-error @below {{'scf.forall' op mapping attribute size must match op rank}}
+  scf.forall (%i, %j) in (%c65535, %c65535) {
+      %4 = memref.load %x[%i, %j] : memref<2 x 32 x f32>
+      %5 = memref.load %y[%i, %j] : memref<2 x 32 x f32>
+      %6 = math.fma %alpha, %4, %5 : f32
+      memref.store %6, %y[%i, %j] : memref<2 x 32 x f32>
+  }  { mapping = [#gpu.block<x>, #gpu.block<y>, #gpu.block<z>] }
+  return %y : memref<2 x 32 x f32>
+}
+
+" :section "'scf.forall' op mapping attribute size must match op rank"]
+  ;; Dialect/SCF/invalid.mlir#56
+  ["scf forall terminator" "
+func.func @forall_wrong_terminator_op() -> () {
+  %c100 = arith.constant 100 : index
+  // expected-error @+2 {{'scf.forall' op expects regions to end with 'scf.forall.in_parallel', found 'llvm.return'}}
+  // expected-note @below {{in custom textual format, the absence of terminator implies 'scf.forall.in_parallel'}}
+  scf.forall (%arg0) in (%c100) {
+    llvm.return
+  }
+  return
+}
+
+" :section "'scf.forall' op expects regions to end with 'scf.forall.in_parallel', found 'llvm.return'"]
+  ;; Dialect/SCF/invalid.mlir#57
+  ["scf forall masking" "
+func.func @at_most_one_masking_attribute(%in: tensor<100xf32>, %out: tensor<100xf32>) {
+  %c1 = arith.constant 1 : index
+  %num_threads = arith.constant 100 : index
+
+  // expected-error @below {{\"mapping\" supports at most one device masking attribute}}
+  %result = scf.forall (%thread_idx) in (%num_threads) shared_outs(%o = %out) -> (tensor<100xf32>) {
+      %1 = tensor.extract_slice %in[%thread_idx][1][1] : tensor<100xf32> to tensor<1xf32>
+      scf.forall.in_parallel {
+        tensor.parallel_insert_slice %1 into %o[%thread_idx][1][1] :
+          tensor<1xf32> into tensor<100xf32>
+      }
+  }  { mapping = [#gpu.thread<x>, #gpu.mask<0x1>, #gpu.mask<0x2>] }
+
+  return
+}
+
+" :section "'scf.forall' op \"mapping\" supports at most one device masking attribute"]
+  ;; Dialect/SCF/invalid.mlir#58
+  ["scf index_switch case count" "
+func.func @switch_wrong_case_count(%arg0: index) {
+  // expected-error @below {{'scf.index_switch' op has 0 case regions but 1 case values}}
+  \"scf.index_switch\"(%arg0) ({
+    scf.yield
+  }) {cases = array<i64: 1>} : (index) -> ()
+  return
+}
+
+" :section "'scf.index_switch' op has 0 case regions but 1 case values"]
+  ;; Dialect/SCF/invalid.mlir#59
+  ["scf index_switch duplicate" "
+func.func @switch_duplicate_case(%arg0: index) {
+  // expected-error @below {{'scf.index_switch' op has duplicate case value: 0}}
+  scf.index_switch %arg0
+  case 0 {
+    scf.yield
+  }
+  case 0 {
+    scf.yield
+  }
+  default {
+    scf.yield
+  }
+  return
+}
+
+" :section "'scf.index_switch' op has duplicate case value: 0"]
+  ;; Dialect/SCF/invalid.mlir#60
+  ["scf index_switch values" "
+func.func @switch_wrong_types(%arg0: index) {
+  // expected-error @below {{'scf.index_switch' op expected each region to return 0 values, but default region returns 1}}
+  scf.index_switch %arg0
+  default {
+    // expected-note @below {{see yield operation here}}
+    scf.yield %arg0 : index
+  }
+  return
+}
+
+" :section "'scf.index_switch' op expected each region to return 0 values, but default region returns 1"]
+  ;; Dialect/SCF/invalid.mlir#61
+  ["scf index_switch types" "
+func.func @switch_wrong_types(%arg0: index, %arg1: i32) {
+  // expected-error @below {{'scf.index_switch' op expected result #0 of each region to be 'index'}}
+  scf.index_switch %arg0 -> index
+  case 0 {
+    // expected-note @below {{case region #0 returns 'i32' here}}
+    scf.yield %arg1 : i32
+  }
+  default {
+    scf.yield %arg0 : index
+  }
+  return
+}
+
+" :section "'scf.index_switch' op expected result #0 of each region to be 'index'"]
+  ;; Dialect/SCF/invalid.mlir#62
+  ["scf index_switch terminator" "
+func.func @switch_missing_terminator(%arg0: index, %arg1: i32) {
+  // expected-error @below {{'scf.index_switch' op expected region to end with scf.yield, but got func.return}}
+  \"scf.index_switch\"(%arg0) ({
+    \"scf.yield\"() : () -> ()
+  }, {
+    return
+  }) {cases = array<i64: 1>} : (index) -> ()
+}
+
+" :section "'scf.index_switch' op expected region to end with scf.yield, but got func.return"]
+  ;; Dialect/SCF/ops.mlir#0
+  ["scf valid ops" "// RUN: mlir-opt %s | FileCheck %s
+// Verify the printed output can be parsed.
+// RUN: mlir-opt %s | mlir-opt | FileCheck %s
+// Verify the generic form can be parsed.
+// RUN: mlir-opt -mlir-print-op-generic %s | mlir-opt | FileCheck %s
+
+func.func @std_for(%arg0 : index, %arg1 : index, %arg2 : index) {
+  scf.for %i0 = %arg0 to %arg1 step %arg2 {
+    scf.for %i1 = %arg0 to %arg1 step %arg2 {
+      %min_cmp = arith.cmpi slt, %i0, %i1 : index
+      %min = arith.select %min_cmp, %i0, %i1 : index
+      %max_cmp = arith.cmpi sge, %i0, %i1 : index
+      %max = arith.select %max_cmp, %i0, %i1 : index
+      scf.for %i2 = %min to %max step %i1 {
+      }
+    }
+  }
+  return
+}
+// CHECK-LABEL: func @std_for(
+//  CHECK-NEXT:   scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
+//  CHECK-NEXT:     scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
+//  CHECK-NEXT:       %{{.*}} = arith.cmpi slt, %{{.*}}, %{{.*}} : index
+//  CHECK-NEXT:       %{{.*}} = arith.select %{{.*}}, %{{.*}}, %{{.*}} : index
+//  CHECK-NEXT:       %{{.*}} = arith.cmpi sge, %{{.*}}, %{{.*}} : index
+//  CHECK-NEXT:       %{{.*}} = arith.select %{{.*}}, %{{.*}}, %{{.*}} : index
+//  CHECK-NEXT:       scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
+
+func.func @std_for_i32(%arg0 : i32, %arg1 : i32, %arg2 : i32) {
+  scf.for %i0 = %arg0 to %arg1 step %arg2 : i32 {
+    scf.for unsigned %i1 = %arg0 to %arg1 step %arg2 : i32 {
+    }
+  }
+  return
+}
+// CHECK-LABEL: func @std_for_i32(
+//  CHECK-NEXT:   scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} : i32 {
+//  CHECK-NEXT:     scf.for unsigned %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} : i32 {
+
+func.func @scf_for_i64_iter(%arg1: i64, %arg2: i64) {
+  %c1_i64 = arith.constant 1 : i64
+  %c0_i64 = arith.constant 0 : i64
+  %0 = scf.for %arg3 = %arg1 to %arg2 step %c1_i64 iter_args(%arg4 = %c0_i64) -> (i64) : i64 {
+    %1 = arith.addi %arg4, %arg3 : i64
+    scf.yield %1 : i64
+  }
+  return
+}
+// CHECK-LABEL: scf_for_i64_iter
+// CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} iter_args(%{{.*}} = %{{.*}} -> (i64) : i64 {
+
+func.func @std_if(%arg0: i1, %arg1: f32) {
+  scf.if %arg0 {
+    %0 = arith.addf %arg1, %arg1 : f32
+  }
+  return
+}
+// CHECK-LABEL: func @std_if(
+//  CHECK-NEXT:   scf.if %{{.*}} {
+//  CHECK-NEXT:     %{{.*}} = arith.addf %{{.*}}, %{{.*}} : f32
+
+func.func @std_if_else(%arg0: i1, %arg1: f32) {
+  scf.if %arg0 {
+    %0 = arith.addf %arg1, %arg1 : f32
+  } else {
+    %1 = arith.addf %arg1, %arg1 : f32
+  }
+  return
+}
+// CHECK-LABEL: func @std_if_else(
+//  CHECK-NEXT:   scf.if %{{.*}} {
+//  CHECK-NEXT:     %{{.*}} = arith.addf %{{.*}}, %{{.*}} : f32
+//  CHECK-NEXT:   } else {
+//  CHECK-NEXT:     %{{.*}} = arith.addf %{{.*}}, %{{.*}} : f32
+
+func.func @std_parallel_loop(%arg0 : index, %arg1 : index, %arg2 : index,
+                        %arg3 : index, %arg4 : index) {
+  %step = arith.constant 1 : index
+  scf.parallel (%i0, %i1) = (%arg0, %arg1) to (%arg2, %arg3)
+                                          step (%arg4, %step) {
+    %min_cmp = arith.cmpi slt, %i0, %i1 : index
+    %min = arith.select %min_cmp, %i0, %i1 : index
+    %max_cmp = arith.cmpi sge, %i0, %i1 : index
+    %max = arith.select %max_cmp, %i0, %i1 : index
+    %zero = arith.constant 0.0 : f32
+    %int_zero = arith.constant 0 : i32
+    %red:2 = scf.parallel (%i2) = (%min) to (%max) step (%i1)
+                                      init (%zero, %int_zero) -> (f32, i32) {
+      %one = arith.constant 1.0 : f32
+      %int_one = arith.constant 1 : i32
+      scf.reduce(%one, %int_one : f32, i32)  {
+        ^bb0(%lhs : f32, %rhs: f32):
+          %res = arith.addf %lhs, %rhs : f32
+          scf.reduce.return %res : f32
+      }, {
+        ^bb0(%lhs : i32, %rhs: i32):
+          %res = arith.muli %lhs, %rhs : i32
+          scf.reduce.return %res : i32
+      }
+    }
+    scf.reduce
+  }
+  return
+}
+// CHECK-LABEL: func @std_parallel_loop(
+//  CHECK-SAME: %[[ARG0:[A-Za-z0-9]+]]:
+//  CHECK-SAME: %[[ARG1:[A-Za-z0-9]+]]:
+//  CHECK-SAME: %[[ARG2:[A-Za-z0-9]+]]:
+//  CHECK-SAME: %[[ARG3:[A-Za-z0-9]+]]:
+//  CHECK-SAME: %[[ARG4:[A-Za-z0-9]+]]:
+//       CHECK:   %[[STEP:.*]] = arith.constant 1 : index
+//  CHECK-NEXT:   scf.parallel (%[[I0:.*]], %[[I1:.*]]) = (%[[ARG0]], %[[ARG1]]) to
+//       CHECK:   (%[[ARG2]], %[[ARG3]]) step (%[[ARG4]], %[[STEP]]) {
+//  CHECK-NEXT:     %[[MIN_CMP:.*]] = arith.cmpi slt, %[[I0]], %[[I1]] : index
+//  CHECK-NEXT:     %[[MIN:.*]] = arith.select %[[MIN_CMP]], %[[I0]], %[[I1]] : index
+//  CHECK-NEXT:     %[[MAX_CMP:.*]] = arith.cmpi sge, %[[I0]], %[[I1]] : index
+//  CHECK-NEXT:     %[[MAX:.*]] = arith.select %[[MAX_CMP]], %[[I0]], %[[I1]] : index
+//  CHECK-NEXT:     %[[ZERO:.*]] = arith.constant 0.000000e+00 : f32
+//  CHECK-NEXT:     %[[INT_ZERO:.*]] = arith.constant 0 : i32
+//  CHECK-NEXT:     scf.parallel (%{{.*}}) = (%[[MIN]]) to (%[[MAX]])
+//  CHECK-SAME:          step (%[[I1]])
+//  CHECK-SAME:          init (%[[ZERO]], %[[INT_ZERO]]) -> (f32, i32) {
+//  CHECK-NEXT:       %[[ONE:.*]] = arith.constant 1.000000e+00 : f32
+//  CHECK-NEXT:       %[[INT_ONE:.*]] = arith.constant 1 : i32
+//  CHECK-NEXT:       scf.reduce(%[[ONE]], %[[INT_ONE]] : f32, i32) {
+//  CHECK-NEXT:       ^bb0(%[[LHS:.*]]: f32, %[[RHS:.*]]: f32):
+//  CHECK-NEXT:         %[[RES:.*]] = arith.addf %[[LHS]], %[[RHS]] : f32
+//  CHECK-NEXT:         scf.reduce.return %[[RES]] : f32
+//  CHECK-NEXT:       }, {
+//  CHECK-NEXT:       ^bb0(%[[LHS:.*]]: i32, %[[RHS:.*]]: i32):
+//  CHECK-NEXT:         %[[RES:.*]] = arith.muli %[[LHS]], %[[RHS]] : i32
+//  CHECK-NEXT:         scf.reduce.return %[[RES]] : i32
+//  CHECK-NEXT:       }
+//  CHECK-NEXT:     }
+//  CHECK-NEXT:     scf.reduce
+
+func.func @parallel_explicit_yield(
+    %arg0: index, %arg1: index, %arg2: index) {
+  scf.parallel (%i0) = (%arg0) to (%arg1) step (%arg2) {
+    scf.reduce
+  }
+  return
+}
+
+// CHECK-LABEL: func @parallel_explicit_yield(
+//  CHECK-SAME: %[[ARG0:[A-Za-z0-9]+]]:
+//  CHECK-SAME: %[[ARG1:[A-Za-z0-9]+]]:
+//  CHECK-SAME: %[[ARG2:[A-Za-z0-9]+]]:
+//  CHECK-NEXT: scf.parallel (%{{.*}}) = (%[[ARG0]]) to (%[[ARG1]]) step (%[[ARG2]])
+//  CHECK-NEXT: scf.reduce
+//  CHECK-NEXT: }
+//  CHECK-NEXT: return
+//  CHECK-NEXT: }
+
+func.func @std_if_yield(%arg0: i1, %arg1: f32)
+{
+  %x, %y = scf.if %arg0 -> (f32, f32) {
+    %0 = arith.addf %arg1, %arg1 : f32
+    %1 = arith.subf %arg1, %arg1 : f32
+    scf.yield %0, %1 : f32, f32
+  } else {
+    %0 = arith.subf %arg1, %arg1 : f32
+    %1 = arith.addf %arg1, %arg1 : f32
+    scf.yield %0, %1 : f32, f32
+  }
+  return
+}
+// CHECK-LABEL: func @std_if_yield(
+//  CHECK-SAME: %[[ARG0:[A-Za-z0-9]+]]:
+//  CHECK-SAME: %[[ARG1:[A-Za-z0-9]+]]:
+//  CHECK-NEXT: %{{.*}}:2 = scf.if %[[ARG0]] -> (f32, f32) {
+//  CHECK-NEXT: %[[T1:.*]] = arith.addf %[[ARG1]], %[[ARG1]]
+//  CHECK-NEXT: %[[T2:.*]] = arith.subf %[[ARG1]], %[[ARG1]]
+//  CHECK-NEXT: scf.yield %[[T1]], %[[T2]] : f32, f32
+//  CHECK-NEXT: } else {
+//  CHECK-NEXT: %[[T3:.*]] = arith.subf %[[ARG1]], %[[ARG1]]
+//  CHECK-NEXT: %[[T4:.*]] = arith.addf %[[ARG1]], %[[ARG1]]
+//  CHECK-NEXT: scf.yield %[[T3]], %[[T4]] : f32, f32
+//  CHECK-NEXT: }
+
+func.func @std_for_yield(%arg0 : index, %arg1 : index, %arg2 : index) {
+  %s0 = arith.constant 0.0 : f32
+  %result = scf.for %i0 = %arg0 to %arg1 step %arg2 iter_args(%si = %s0) -> (f32) {
+    %sn = arith.addf %si, %si : f32
+    scf.yield %sn : f32
+  }
+  return
+}
+// CHECK-LABEL: func @std_for_yield(
+// CHECK-SAME: %[[ARG0:[A-Za-z0-9]+]]:
+// CHECK-SAME: %[[ARG1:[A-Za-z0-9]+]]:
+// CHECK-SAME: %[[ARG2:[A-Za-z0-9]+]]:
+// CHECK-NEXT: %[[INIT:.*]] = arith.constant
+// CHECK-NEXT: %{{.*}} = scf.for %{{.*}} = %[[ARG0]] to %[[ARG1]] step %[[ARG2]]
+// CHECK-SAME: iter_args(%[[ITER:.*]] = %[[INIT]]) -> (f32) {
+// CHECK-NEXT: %[[NEXT:.*]] = arith.addf %[[ITER]], %[[ITER]] : f32
+// CHECK-NEXT: scf.yield %[[NEXT]] : f32
+// CHECK-NEXT: }
+
+
+func.func @std_for_yield_multi(%arg0 : index, %arg1 : index, %arg2 : index) {
+  %s0 = arith.constant 0.0 : f32
+  %t0 = arith.constant 1 : i32
+  %u0 = arith.constant 1.0 : f32
+  %result1:3 = scf.for %i0 = %arg0 to %arg1 step %arg2 iter_args(%si = %s0, %ti = %t0, %ui = %u0) -> (f32, i32, f32) {
+    %sn = arith.addf %si, %si : f32
+    %tn = arith.addi %ti, %ti : i32
+    %un = arith.subf %ui, %ui : f32
+    scf.yield %sn, %tn, %un : f32, i32, f32
+  }
+  return
+}
+// CHECK-LABEL: func @std_for_yield_multi(
+// CHECK-SAME: %[[ARG0:[A-Za-z0-9]+]]:
+// CHECK-SAME: %[[ARG1:[A-Za-z0-9]+]]:
+// CHECK-SAME: %[[ARG2:[A-Za-z0-9]+]]:
+// CHECK-NEXT: %[[INIT1:.*]] = arith.constant
+// CHECK-NEXT: %[[INIT2:.*]] = arith.constant
+// CHECK-NEXT: %[[INIT3:.*]] = arith.constant
+// CHECK-NEXT: %{{.*}}:3 = scf.for %{{.*}} = %[[ARG0]] to %[[ARG1]] step %[[ARG2]]
+// CHECK-SAME: iter_args(%[[ITER1:.*]] = %[[INIT1]], %[[ITER2:.*]] = %[[INIT2]], %[[ITER3:.*]] = %[[INIT3]]) -> (f32, i32, f32) {
+// CHECK-NEXT: %[[NEXT1:.*]] = arith.addf %[[ITER1]], %[[ITER1]] : f32
+// CHECK-NEXT: %[[NEXT2:.*]] = arith.addi %[[ITER2]], %[[ITER2]] : i32
+// CHECK-NEXT: %[[NEXT3:.*]] = arith.subf %[[ITER3]], %[[ITER3]] : f32
+// CHECK-NEXT: scf.yield %[[NEXT1]], %[[NEXT2]], %[[NEXT3]] : f32, i32, f32
+
+
+func.func @conditional_reduce(%buffer: memref<1024xf32>, %lb: index, %ub: index, %step: index) -> (f32) {
+  %sum_0 = arith.constant 0.0 : f32
+  %c0 = arith.constant 0.0 : f32
+  %sum = scf.for %iv = %lb to %ub step %step iter_args(%sum_iter = %sum_0) -> (f32) {
+	  %t = memref.load %buffer[%iv] : memref<1024xf32>
+	  %cond = arith.cmpf ugt, %t, %c0 : f32
+	  %sum_next = scf.if %cond -> (f32) {
+	    %new_sum = arith.addf %sum_iter, %t : f32
+      scf.yield %new_sum : f32
+	  } else {
+  		scf.yield %sum_iter : f32
+	  }
+    scf.yield %sum_next : f32
+  }
+  return %sum : f32
+}
+// CHECK-LABEL: func @conditional_reduce(
+//  CHECK-SAME: %[[ARG0:[A-Za-z0-9]+]]
+//  CHECK-SAME: %[[ARG1:[A-Za-z0-9]+]]
+//  CHECK-SAME: %[[ARG2:[A-Za-z0-9]+]]
+//  CHECK-SAME: %[[ARG3:[A-Za-z0-9]+]]
+//  CHECK-NEXT: %[[INIT:.*]] = arith.constant
+//  CHECK-NEXT: %[[ZERO:.*]] = arith.constant
+//  CHECK-NEXT: %[[RESULT:.*]] = scf.for %[[IV:.*]] = %[[ARG1]] to %[[ARG2]] step %[[ARG3]]
+//  CHECK-SAME: iter_args(%[[ITER:.*]] = %[[INIT]]) -> (f32) {
+//  CHECK-NEXT: %[[T:.*]] = memref.load %[[ARG0]][%[[IV]]]
+//  CHECK-NEXT: %[[COND:.*]] = arith.cmpf ugt, %[[T]], %[[ZERO]]
+//  CHECK-NEXT: %[[IFRES:.*]] = scf.if %[[COND]] -> (f32) {
+//  CHECK-NEXT: %[[THENRES:.*]] = arith.addf %[[ITER]], %[[T]]
+//  CHECK-NEXT: scf.yield %[[THENRES]] : f32
+//  CHECK-NEXT: } else {
+//  CHECK-NEXT: scf.yield %[[ITER]] : f32
+//  CHECK-NEXT: }
+//  CHECK-NEXT: scf.yield %[[IFRES]] : f32
+//  CHECK-NEXT: }
+//  CHECK-NEXT: return %[[RESULT]]
+
+// CHECK-LABEL: @while
+func.func @while() {
+  %0 = \"test.get_some_value\"() : () -> i32
+  %1 = \"test.get_some_value\"() : () -> f32
+
+  // CHECK: = scf.while (%{{.*}} = %{{.*}}, %{{.*}} = %{{.*}}) : (i32, f32) -> (i64, f64) {
+  %2:2 = scf.while (%arg0 = %0, %arg1 = %1) : (i32, f32) -> (i64, f64) {
+    %3:2 = \"test.some_operation\"(%arg0, %arg1) : (i32, f32) -> (i64, f64)
+    %4 = \"test.some_condition\"(%arg0, %arg1) : (i32, f32) -> i1
+    // CHECK: scf.condition(%{{.*}}) %{{.*}}, %{{.*}} : i64, f64
+    scf.condition(%4) %3#0, %3#1 : i64, f64
+  // CHECK: } do {
+  } do {
+  // CHECK: ^{{.*}}(%{{.*}}: i64, %{{.*}}: f64):
+  ^bb0(%arg2: i64, %arg3: f64):
+    %5:2 = \"test.some_operation\"(%arg2, %arg3): (i64, f64) -> (i32, f32)
+    // CHECK: scf.yield %{{.*}}, %{{.*}} : i32, f32
+    scf.yield %5#0, %5#1 : i32, f32
+  // CHECK: attributes {foo = \"bar\"}
+  } attributes {foo=\"bar\"}
+  return
+}
+
+// CHECK-LABEL: @infinite_while
+func.func @infinite_while() {
+  %true = arith.constant true
+
+  // CHECK: scf.while  : () -> () {
+  scf.while : () -> () {
+    // CHECK: scf.condition(%{{.*}})
+    scf.condition(%true)
+  // CHECK: } do {
+  } do {
+    // CHECK: scf.yield
+    scf.yield
+  }
+  return
+}
+
+// CHECK-LABEL: func @execute_region
+func.func @execute_region() -> i64 {
+  // CHECK:      scf.execute_region -> i64 {
+  // CHECK-NEXT:   arith.constant
+  // CHECK-NEXT:   scf.yield
+  // CHECK-NEXT: }
+  %res = scf.execute_region -> i64 {
+    %c1 = arith.constant 1 : i64
+    scf.yield %c1 : i64
+  }
+
+  // CHECK:      scf.execute_region -> (i64, i64) {
+  %res2:2 = scf.execute_region -> (i64, i64) {
+    %c1 = arith.constant 1 : i64
+    scf.yield %c1, %c1 : i64, i64
+  }
+
+  // CHECK:       scf.execute_region {
+  // CHECK-NEXT:    cf.br ^bb1
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    scf.yield
+  // CHECK-NEXT:  }
+  \"scf.execute_region\"() ({
+  ^bb0:
+    cf.br ^bb1
+  ^bb1:
+    scf.yield
+  }) : () -> ()
+  return %res : i64
+}
+
+// CHECK-LABEL: func.func @normalized_forall
+func.func @normalized_forall(%in: tensor<100xf32>, %out: tensor<100xf32>) {
+  %c1 = arith.constant 1 : index
+  %num_threads = arith.constant 100 : index
+
+  //      CHECK:    scf.forall
+  // CHECK-NEXT:  tensor.extract_slice
+  // CHECK-NEXT:  scf.forall.in_parallel
+  // CHECK-NEXT:  tensor.parallel_insert_slice
+  // CHECK-NEXT:  }
+  // CHECK-NEXT:  }
+  // CHECK-NEXT:  return
+  %result = scf.forall (%thread_idx) in (%num_threads) shared_outs(%o = %out) -> tensor<100xf32> {
+      %1 = tensor.extract_slice %in[%thread_idx][1][1] : tensor<100xf32> to tensor<1xf32>
+      scf.forall.in_parallel {
+        tensor.parallel_insert_slice %1 into %o[%thread_idx][1][1] :
+          tensor<1xf32> into tensor<100xf32>
+      }
+  }
+  return
+}
+
+// CHECK-LABEL: func.func @explicit_loop_bounds_forall
+func.func @explicit_loop_bounds_forall(%in: tensor<100xf32>,
+    %out: tensor<100xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %num_threads = arith.constant 100 : index
+
+  //      CHECK:    scf.forall
+  // CHECK-NEXT:  tensor.extract_slice
+  // CHECK-NEXT:  scf.forall.in_parallel
+  // CHECK-NEXT:  tensor.parallel_insert_slice
+  // CHECK-NEXT:  }
+  // CHECK-NEXT:  }
+  // CHECK-NEXT:  return
+  %result = scf.forall (%thread_idx) =  (%c0) to (%num_threads) step (%c1) shared_outs(%o = %out) -> tensor<100xf32> {
+      %1 = tensor.extract_slice %in[%thread_idx][1][1] : tensor<100xf32> to tensor<1xf32>
+      scf.forall.in_parallel {
+        tensor.parallel_insert_slice %1 into %o[%thread_idx][1][1] :
+          tensor<1xf32> into tensor<100xf32>
+      }
+  }
+  return
+}
+
+// CHECK-LABEL: func.func @normalized_forall_elide_terminator
+func.func @normalized_forall_elide_terminator() -> () {
+  %num_threads = arith.constant 100 : index
+
+  //      CHECK:    scf.forall
+  // CHECK-NEXT:  } {mapping = [#gpu.thread<x>]}
+  // CHECK-NEXT:  return
+  scf.forall (%thread_idx) in (%num_threads) {
+    scf.forall.in_parallel {
+    }
+  } {mapping = [#gpu.thread<x>]}
+  return
+
+}
+
+// CHECK-LABEL: func.func @explicit_loop_bounds_forall_elide_terminator
+func.func @explicit_loop_bounds_forall_elide_terminator() -> () {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %num_threads = arith.constant 100 : index
+
+  //      CHECK:    scf.forall
+  // CHECK-NEXT:  } {mapping = [#gpu.thread<x>]}
+  // CHECK-NEXT:  return
+  scf.forall (%thread_idx) = (%c0) to (%num_threads) step (%c1) {
+    scf.forall.in_parallel {
+    }
+  } {mapping = [#gpu.thread<x>]}
+  return
+}
+
+// CHECK-LABEL: @switch
+func.func @switch(%arg0: index) -> i32 {
+  // CHECK: %{{.*}} = scf.index_switch %arg0 -> i32
+  %0 = scf.index_switch %arg0 -> i32
+  // CHECK-NEXT: case 2 {
+  case 2 {
+    // CHECK-NEXT: arith.constant
+    %c10_i32 = arith.constant 10 : i32
+    // CHECK-NEXT: scf.yield %{{.*}} : i32
+    scf.yield %c10_i32 : i32
+    // CHECK-NEXT: }
+  }
+  // CHECK-NEXT: case 5 {
+  case 5 {
+    %c20_i32 = arith.constant 20 : i32
+    scf.yield %c20_i32 : i32
+  }
+  // CHECK: default {
+  default {
+    %c30_i32 = arith.constant 30 : i32
+    scf.yield %c30_i32 : i32
+  }
+
+  // CHECK: scf.index_switch %arg0
+  scf.index_switch %arg0
+  // CHECK-NEXT: default {
+  default {
+    scf.yield
+  }
+
+  return %0 : i32
+}
+" :section nil]
+  ;; Dialect/SCF/canonicalize.mlir#0
+  ["scf valid canonicalize 0" "// RUN: mlir-opt %s -pass-pipeline='builtin.module(func.func(canonicalize{test-convergence}))' -split-input-file | FileCheck %s
+
+func.func @single_iteration_some(%A: memref<?x?x?xi32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c3 = arith.constant 3 : index
+  %c6 = arith.constant 6 : index
+  %c7 = arith.constant 7 : index
+  %c10 = arith.constant 10 : index
+  scf.parallel (%i0, %i1, %i2) = (%c0, %c3, %c7) to (%c1, %c6, %c10) step (%c1, %c2, %c3) {
+    %c42 = arith.constant 42 : i32
+    memref.store %c42, %A[%i0, %i1, %i2] : memref<?x?x?xi32>
+    scf.reduce
+  }
+  return
+}
+
+// CHECK-LABEL:   func @single_iteration_some(
+// CHECK-SAME:                        [[ARG0:%.*]]: memref<?x?x?xi32>) {
+// CHECK-DAG:           [[C42:%.*]] = arith.constant 42 : i32
+// CHECK-DAG:           [[C7:%.*]] = arith.constant 7 : index
+// CHECK-DAG:           [[C6:%.*]] = arith.constant 6 : index
+// CHECK-DAG:           [[C3:%.*]] = arith.constant 3 : index
+// CHECK-DAG:           [[C2:%.*]] = arith.constant 2 : index
+// CHECK-DAG:           [[C0:%.*]] = arith.constant 0 : index
+// CHECK:           scf.parallel ([[V0:%.*]]) = ([[C3]]) to ([[C6]]) step ([[C2]]) {
+// CHECK:             memref.store [[C42]], [[ARG0]]{{\\[}}[[C0]], [[V0]], [[C7]]] : memref<?x?x?xi32>
+// CHECK:             scf.reduce
+// CHECK:           }
+// CHECK:           return
+
+" :section nil]
+  ;; Dialect/SCF/canonicalize.mlir#5
+  ["scf valid canonicalize 5" "
+func.func private @side_effect()
+func.func @nested_unused(%cond1: i1, %cond2: i1) -> (index) {
+  %0, %1 = scf.if %cond1 -> (index, index) {
+    %2, %3 = scf.if %cond2 -> (index, index) {
+      func.call @side_effect() : () -> ()
+      %c0 = \"test.value0\"() : () -> (index)
+      %c1 = \"test.value1\"() : () -> (index)
+      scf.yield %c0, %c1 : index, index
+    } else {
+      %c2 = \"test.value2\"() : () -> (index)
+      %c3 = \"test.value3\"() : () -> (index)
+      scf.yield %c2, %c3 : index, index
+    }
+    scf.yield %2, %3 : index, index
+  } else {
+    %c0 = \"test.value0_2\"() : () -> (index)
+    %c1 = \"test.value1_2\"() : () -> (index)
+    scf.yield %c0, %c1 : index, index
+  }
+  return %1 : index
+}
+
+// CHECK-LABEL:   func @nested_unused
+// CHECK:           [[V0:%.*]] = scf.if {{.*}} -> (index) {
+// CHECK:             [[V1:%.*]] = scf.if {{.*}} -> (index) {
+// CHECK:               call @side_effect() : () -> ()
+// CHECK:               [[C1:%.*]] = \"test.value1\"
+// CHECK:               scf.yield [[C1]] : index
+// CHECK:             } else {
+// CHECK:               [[C3:%.*]] = \"test.value3\"
+// CHECK:               scf.yield [[C3]] : index
+// CHECK:             }
+// CHECK:             scf.yield [[V1]] : index
+// CHECK:           } else {
+// CHECK:             [[C1_2:%.*]] = \"test.value1_2\"
+// CHECK:             scf.yield [[C1_2]] : index
+// CHECK:           }
+// CHECK:           return [[V0]] : index
+
+" :section nil]
+  ;; IR/invalid.mlir#21
+  ["cf br operands" "
+func.func @br_mismatch() {
+^bb0:
+  %0:2 = \"foo\"() : () -> (i1, i17)
+  // expected-error @+1 {{branch has 2 operands for successor #0, but target block has 1}}
+  cf.br ^bb1(%0#1, %0#0 : i17, i1)
+
+^bb1(%x: i17):
+  return
+}
+
+" :section "branch has 2 operands for successor #0, but target block has 1"]
+  ;; IR/invalid.mlir#22
+  ["cf br types" "
+func.func @succ_arg_type_mismatch() {
+^bb0:
+  %0 = \"getBool\"() : () -> i1
+  // expected-error @+1 {{type mismatch for bb argument #0 of successor #0}}
+  cf.br ^bb1(%0 : i1)
+
+^bb1(%x: i32):
+  return
+}
+
+
+" :section "type mismatch for bb argument #0 of successor #0"]
+  ;; Dialect/ControlFlow/invalid.mlir#4
+  ["cf cond_br weights" "
+// CHECK-LABEL: func @wrong_weights_number
+func.func @wrong_weights_number(%cond: i1) {
+  // expected-error@+1 {{expects number of branch weights to match number of successors: 1 vs 2}}
+  cf.cond_br %cond weights([100]), ^bb1, ^bb2
+  ^bb1:
+    return
+  ^bb2:
+    return
+}
+
+" :section "expects number of branch weights to match number of successors: 1 vs 2"]
+  ;; Dialect/ControlFlow/invalid.mlir#5
+  ["cf cond_br zero weights" "
+// CHECK-LABEL: func @zero_weights
+func.func @wrong_total_weight(%cond: i1) {
+  // expected-error@+1 {{branch weights cannot all be zero}}
+  cf.cond_br %cond weights([0, 0]), ^bb1, ^bb2
+  ^bb1:
+    return
+  ^bb2:
+    return
+}
+" :section "branch weights cannot all be zero"]
+  ;; Dialect/ControlFlow/ops.mlir#0
+  ["cf valid ops" "// RUN: mlir-opt %s | mlir-opt | FileCheck %s
+// RUN: mlir-opt %s --mlir-print-op-generic | mlir-opt | FileCheck %s
+
+// CHECK-LABEL: @assert
+func.func @assert(%arg : i1) {
+  cf.assert %arg, \"Some message in case this assertion fails.\"
+  return
+}
+
+// CHECK-LABEL: func @switch(
+func.func @switch(%flag : i32, %caseOperand : i32) {
+  cf.switch %flag : i32, [
+    default: ^bb1(%caseOperand : i32),
+    42: ^bb2(%caseOperand : i32),
+    43: ^bb3(%caseOperand : i32)
+  ]
+
+  ^bb1(%bb1arg : i32):
+    return
+  ^bb2(%bb2arg : i32):
+    return
+  ^bb3(%bb3arg : i32):
+    return
+}
+
+// CHECK-LABEL: func @switch_i64(
+func.func @switch_i64(%flag : i64, %caseOperand : i32) {
+  cf.switch %flag : i64, [
+    default: ^bb1(%caseOperand : i32),
+    42: ^bb2(%caseOperand : i32),
+    43: ^bb3(%caseOperand : i32)
+  ]
+
+  ^bb1(%bb1arg : i32):
+    return
+  ^bb2(%bb2arg : i32):
+    return
+  ^bb3(%bb3arg : i32):
+    return
+}
+
+// CHECK-LABEL: func @switch_result_number
+func.func @switch_result_number(%arg0: i32) {
+  %0:2 = \"test.op_with_two_results\"() : () -> (i32, i32)
+  cf.switch %arg0 : i32, [
+    default: ^bb2,
+    0: ^bb1(%0#0 : i32)
+  ]
+  ^bb1(%1: i32):
+    return
+  ^bb2:
+    return
+}
+
+// CHECK-LABEL: func @cond_weights
+func.func @cond_weights(%cond: i1) {
+// CHECK: cf.cond_br %{{.*}} weights([60, 40]), ^{{.*}}, ^{{.*}}
+  cf.cond_br %cond weights([60, 40]), ^bb1, ^bb2
+  ^bb1:
+    return
+  ^bb2:
+    return
+}
+" :section nil]
+  ;; IR/core-ops.mlir#0
+  ["cf valid core-ops" "// RUN: mlir-opt -allow-unregistered-dialect %s | FileCheck %s
+// Verify the printed output can be parsed.
+// RUN: mlir-opt -allow-unregistered-dialect %s | mlir-opt -allow-unregistered-dialect | FileCheck %s
+// Verify the generic form can be parsed.
+// RUN: mlir-opt -allow-unregistered-dialect -mlir-print-op-generic %s | mlir-opt -allow-unregistered-dialect | FileCheck %s
+
+// CHECK: #map = affine_map<(d0) -> (d0 + 1)>
+
+// CHECK: #map1 = affine_map<()[s0] -> (s0 + 1)>
+
+// CHECK-LABEL: func @func_with_ops
+// CHECK-SAME: %[[ARG:.*]]: f32
+func.func @func_with_ops(f32) {
+^bb0(%a : f32):
+  // CHECK: %[[T:.*]] = \"getTensor\"() : () -> tensor<4x4x?xf32>
+  %t = \"getTensor\"() : () -> tensor<4x4x?xf32>
+
+  // CHECK: %[[C2:.*]] = arith.constant 2 : index
+  // CHECK-NEXT: %{{.*}} = tensor.dim %[[T]], %[[C2]] : tensor<4x4x?xf32>
+  %c2 = arith.constant 2 : index
+  %t2 = \"tensor.dim\"(%t, %c2) : (tensor<4x4x?xf32>, index) -> index
+
+  // CHECK: %{{.*}} = arith.addf %[[ARG]], %[[ARG]] : f32
+  %x = \"arith.addf\"(%a, %a) : (f32,f32) -> (f32)
+
+  // CHECK: return
+  return
+}
+
+// CHECK-LABEL: func @standard_instrs(%arg0: tensor<4x4x?xf32>, %arg1: f32, %arg2: i32, %arg3: index, %arg4: i64, %arg5: f16) {
+func.func @standard_instrs(tensor<4x4x?xf32>, f32, i32, index, i64, f16) {
+^bb42(%t: tensor<4x4x?xf32>, %f: f32, %i: i32, %idx : index, %j: i64, %half: f16):
+  // CHECK: %[[C2:.*]] = arith.constant 2 : index
+  // CHECK: %[[A2:.*]] = tensor.dim %arg0, %[[C2]] : tensor<4x4x?xf32>
+  %c2 = arith.constant 2 : index
+  %a2 = tensor.dim %t, %c2 : tensor<4x4x?xf32>
+
+  // CHECK: %f = constant @func_with_ops : (f32) -> ()
+  %10 = constant @func_with_ops : (f32) -> ()
+
+  // CHECK: %f_0 = constant @affine_apply : () -> ()
+  %11 = constant @affine_apply : () -> ()
+
+  // CHECK: %[[I2:.*]] = arith.addi
+  %i2 = arith.addi %i, %i: i32
+  // CHECK: %[[I3:.*]] = arith.addi
+  %i3 = arith.addi %i2, %i : i32
+  // CHECK: %[[I4:.*]] = arith.addi
+  %i4 = arith.addi %i2, %i3 : i32
+  // CHECK: %[[F3:.*]] = arith.addf
+  %f3 = arith.addf %f, %f : f32
+  // CHECK: %[[F4:.*]] = arith.addf
+  %f4 = arith.addf %f, %f3 : f32
+
+  %true = arith.constant true
+  %tci32 = arith.constant dense<0> : tensor<42xi32>
+  %vci32 = arith.constant dense<0> : vector<42xi32>
+  %tci1 = arith.constant dense<1> : tensor<42xi1>
+  %vci1 = arith.constant dense<1> : vector<42xi1>
+
+  // CHECK: %{{.*}} = arith.select %{{.*}}, %arg3, %arg3 : index
+  %21 = arith.select %true, %idx, %idx : index
+
+  // CHECK: %{{.*}} = arith.select %{{.*}}, %{{.*}}, %{{.*}} : tensor<42xi1>, tensor<42xi32>
+  %22 = arith.select %tci1, %tci32, %tci32 : tensor<42 x i1>, tensor<42 x i32>
+
+  // CHECK: %{{.*}} = arith.select %{{.*}}, %{{.*}}, %{{.*}} : vector<42xi1>, vector<42xi32>
+  %23 = arith.select %vci1, %vci32, %vci32 : vector<42 x i1>, vector<42 x i32>
+
+  // CHECK: %{{.*}} = arith.select %{{.*}}, %arg3, %arg3 : index
+  %24 = \"arith.select\"(%true, %idx, %idx) : (i1, index, index) -> index
+
+  // CHECK: %{{.*}} = arith.select %{{.*}}, %{{.*}}, %{{.*}} : tensor<42xi32>
+  %25 = arith.select %true, %tci32, %tci32 : tensor<42 x i32>
+
+  %64 = arith.constant dense<0.> : vector<4 x f32>
+  %tcf32 = arith.constant dense<0.> : tensor<42 x f32>
+  %vcf32 = arith.constant dense<0.> : vector<4 x f32>
+
+  // CHECK: %{{.*}} = arith.cmpf ogt, %{{.*}}, %{{.*}} : f32
+  %65 = arith.cmpf ogt, %f3, %f4 : f32
+
+  // Predicate 0 means ordered equality comparison.
+  // CHECK: %{{.*}} = arith.cmpf oeq, %{{.*}}, %{{.*}} : f32
+  %66 = \"arith.cmpf\"(%f3, %f4) {predicate = 1} : (f32, f32) -> i1
+
+  // CHECK: %{{.*}} = arith.cmpf olt, %{{.*}}, %{{.*}}: vector<4xf32>
+  %67 = arith.cmpf olt, %vcf32, %vcf32 : vector<4 x f32>
+
+  // CHECK: %{{.*}} = arith.cmpf oeq, %{{.*}}, %{{.*}}: vector<4xf32>
+  %68 = \"arith.cmpf\"(%vcf32, %vcf32) {predicate = 1} : (vector<4 x f32>, vector<4 x f32>) -> vector<4 x i1>
+
+  // CHECK: %{{.*}} = arith.cmpf oeq, %{{.*}}, %{{.*}}: tensor<42xf32>
+  %69 = arith.cmpf oeq, %tcf32, %tcf32 : tensor<42 x f32>
+
+  // CHECK: %{{.*}} = arith.cmpf oeq, %{{.*}}, %{{.*}}: vector<4xf32>
+  %70 = arith.cmpf oeq, %vcf32, %vcf32 : vector<4 x f32>
+
+  // CHECK: arith.constant true
+  %74 = arith.constant true
+
+  // CHECK: arith.constant false
+  %75 = arith.constant false
+
+  // CHECK: %{{.*}} = math.absf %arg1 : f32
+  %100 = \"math.absf\"(%f) : (f32) -> f32
+
+  // CHECK: %{{.*}} = math.absf %arg1 : f32
+  %101 = math.absf %f : f32
+
+  // CHECK: %{{.*}} = math.absf %{{.*}}: vector<4xf32>
+  %102 = math.absf %vcf32 : vector<4xf32>
+
+  // CHECK: %{{.*}} = math.absf %arg0 : tensor<4x4x?xf32>
+  %103 = math.absf %t : tensor<4x4x?xf32>
+
+  // CHECK: %{{.*}} = math.ceil %arg1 : f32
+  %104 = \"math.ceil\"(%f) : (f32) -> f32
+
+  // CHECK: %{{.*}} = math.ceil %arg1 : f32
+  %105 = math.ceil %f : f32
+
+  // CHECK: %{{.*}} = math.ceil %{{.*}}: vector<4xf32>
+  %106 = math.ceil %vcf32 : vector<4xf32>
+
+  // CHECK: %{{.*}} = math.ceil %arg0 : tensor<4x4x?xf32>
+  %107 = math.ceil %t : tensor<4x4x?xf32>
+
+  // CHECK: %{{.*}} = math.copysign %arg1, %arg1 : f32
+  %116 = \"math.copysign\"(%f, %f) : (f32, f32) -> f32
+
+  // CHECK: %{{.*}} = math.copysign %arg1, %arg1 : f32
+  %117 = math.copysign %f, %f : f32
+
+  // CHECK: %{{.*}} = math.copysign %{{.*}}, %{{.*}}: vector<4xf32>
+  %118 = math.copysign %vcf32, %vcf32 : vector<4xf32>
+
+  // CHECK: %{{.*}} = math.copysign %arg0, %arg0 : tensor<4x4x?xf32>
+  %119 = math.copysign %t, %t : tensor<4x4x?xf32>
+
+  // CHECK: %{{.*}} = math.rsqrt %arg1 : f32
+  %145 = math.rsqrt %f : f32
+
+  // CHECK: math.floor %arg1 : f32
+  %163 = \"math.floor\"(%f) : (f32) -> f32
+
+  // CHECK: %{{.*}} = math.floor %arg1 : f32
+  %164 = math.floor %f : f32
+
+  // CHECK: %{{.*}} = math.floor %{{.*}}: vector<4xf32>
+  %165 = math.floor %vcf32 : vector<4xf32>
+
+  // CHECK: %{{.*}} = math.floor %arg0 : tensor<4x4x?xf32>
+  %166 = math.floor %t : tensor<4x4x?xf32>
+
+  return
+}
+
+// CHECK-LABEL: func @affine_apply() {
+func.func @affine_apply() {
+  %i = \"arith.constant\"() {value = 0: index} : () -> index
+  %j = \"arith.constant\"() {value = 1: index} : () -> index
+
+  // CHECK: affine.apply #map(%c0)
+  %a = \"affine.apply\" (%i) { map = affine_map<(d0) -> (d0 + 1)> } :
+    (index) -> (index)
+
+  // CHECK: affine.apply #map1()[%c0]
+  %b = affine.apply affine_map<()[x] -> (x+1)>()[%i]
+
+  return
+}
+
+// CHECK-LABEL: func @return_op(%arg0: i32) -> i32 {
+func.func @return_op(%a : i32) -> i32 {
+  // CHECK: return %arg0 : i32
+  \"func.return\" (%a) : (i32)->()
+}
+
+// CHECK-LABEL: func @calls(%arg0: i32) {
+func.func @calls(%arg0: i32) {
+  // CHECK: %0 = call @return_op(%arg0) : (i32) -> i32
+  %x = call @return_op(%arg0) : (i32) -> i32
+  // CHECK: %1 = call @return_op(%0) : (i32) -> i32
+  %y = call @return_op(%x) : (i32) -> i32
+  // CHECK: %2 = call @return_op(%0) : (i32) -> i32
+  %z = \"func.call\"(%x) {callee = @return_op} : (i32) -> i32
+
+  // CHECK: %f = constant @affine_apply : () -> ()
+  %f = constant @affine_apply : () -> ()
+
+  // CHECK: call_indirect %f() : () -> ()
+  call_indirect %f() : () -> ()
+
+  // CHECK: %f_0 = constant @return_op : (i32) -> i32
+  %f_0 = constant @return_op : (i32) -> i32
+
+  // CHECK: %3 = call_indirect %f_0(%arg0) : (i32) -> i32
+  %2 = call_indirect %f_0(%arg0) : (i32) -> i32
+
+  // CHECK: %4 = call_indirect %f_0(%arg0) : (i32) -> i32
+  %3 = \"func.call_indirect\"(%f_0, %arg0) : ((i32) -> i32, i32) -> i32
+
+  return
+}
+
+// CHECK-LABEL: func @test_dimop
+// CHECK-SAME: %[[ARG:.*]]: tensor<4x4x?xf32>
+func.func @test_dimop(%arg0: tensor<4x4x?xf32>) {
+  // CHECK: %[[C2:.*]] = arith.constant 2 : index
+  // CHECK: %{{.*}} = tensor.dim %[[ARG]], %[[C2]] : tensor<4x4x?xf32>
+  %c2 = arith.constant 2 : index
+  %0 = tensor.dim %arg0, %c2 : tensor<4x4x?xf32>
+  // use dim as an index to ensure type correctness
+  %1 = affine.apply affine_map<(d0) -> (d0)>(%0)
+  return
+}
+" :section nil]
+  ;; Dialect/Func/invalid.mlir#2
+  ["func return count" "
+func.func @resulterror() -> i32 {
+^bb42:
+  return    // expected-error {{'func.return' op has 0 operands, but enclosing function (@resulterror) returns 1}}
+}
+
+" :section "'func.return' op has 0 operands, but enclosing function (@resulterror) returns 1"]
+  ;; Dialect/Func/invalid.mlir#3
+  ["func return type" "
+func.func @return_type_mismatch() -> i32 {
+  %0 = \"foo\"() : ()->f32
+  return %0 : f32  // expected-error {{type of return operand 0 ('f32') doesn't match function result type ('i32') in function @return_type_mismatch}}
+}
+
+" :section "type of return operand 0 ('f32') doesn't match function result type ('i32') in function @return_type_mismatch"]
+  ;; Dialect/Func/invalid.mlir#4
+  ["func return parent" "
+func.func @return_inside_loop() {
+  affine.for %i = 1 to 100 {
+    // expected-error@+1 {{'func.return' op expects parent op 'func.func'}}
+    func.return
+  }
+  return
+}
+
+" :section "'func.return' op expects parent op 'func.func'"]
+  ;; Dialect/Func/invalid.mlir#1
+  ["func call result type" "
+func.func private @return_i32_f32() -> (i32, f32)
+
+func.func @call() {
+  // expected-error @+3 {{op result type mismatch at index 0}}
+  // expected-note @+2 {{op result types: 'f32', 'i32'}}
+  // expected-note @+1 {{function result types: 'i32', 'f32'}}
+  %0:2 = call @return_i32_f32() : () -> (f32, i32)
+  return
+}
+
+" :section "'func.call' op result type mismatch at index 0"]
+  ;; IR/invalid-ops.mlir#5
+  ["func call operands" "
+func.func @calls(%arg0: i32) {
+  %x = call @calls() : () -> i32  // expected-error {{incorrect number of operands for callee}}
+  return
+}
+
+" :section "'func.call' op incorrect number of operands for callee"]
+  ;; Dialect/Func/invalid.mlir#6
+  ["func constant type" "
+func.func @foo() {
+^bb0:
+  %x = constant @foo : (i32) -> ()  // expected-error {{reference to function with mismatched type}}
+  return
+}
+
+" :section "'func.constant' op reference to function with mismatched type"]
+  ;; Dialect/Func/invalid.mlir#7
+  ["func constant undefined" "
+func.func @undefined_function() {
+^bb0:
+  %x = constant @qux : (i32) -> ()  // expected-error {{reference to undefined function 'qux'}}
+  return
+}
+
+" :section "'func.constant' op reference to undefined function 'qux'"]
+  ;; Dialect/Func/invalid.mlir#25
+  ["func return test terminator type" "
+// test.loop_block_term implements RegionBranchTerminatorOpInterface.
+// getMutableSuccessorOperands(parent) returns only the exit operand (f32).
+// The function returns i32, so the type check must fail.
+func.func @region_branch_term_type_mismatch(%arg: i32) -> i32 {
+  %0 = \"test.constant\"() { value = 5.3 : f32 } : () -> f32
+  // expected-error @+1 {{type of return operand 0 ('f32') doesn't match function result type ('i32') in function @region_branch_term_type_mismatch}}
+  test.loop_block_term iter %arg exit %0
+}
+
+" :section "type of return operand 0 ('f32') doesn't match function result type ('i32') in function @region_branch_term_type_mismatch"]
+  ;; Dialect/Func/invalid.mlir#26
+  ["func return test terminator count" "
+// test.loop_block_term has one exit operand (f32) but the function returns
+// nothing. getMutableSuccessorOperands(parent) returns 1 operand while the
+// function has 0 results, so the count check must fail.
+func.func @region_branch_term_count_mismatch(%arg: i32) {
+  %0 = \"test.constant\"() { value = 5.3 : f32 } : () -> f32
+  // expected-error @+1 {{'test.loop_block_term' op has 1 operands, but enclosing function (@region_branch_term_count_mismatch) returns 0}}
+  test.loop_block_term iter %arg exit %0
+}
+
+" :section "'test.loop_block_term' op has 1 operands, but enclosing function (@region_branch_term_count_mismatch) returns 0"]
+  ;; Dialect/Bufferization/invalid.mlir#3
+  ["func bufferization access" "
+// expected-error @+1{{invalid value for 'bufferization.access'}}
+func.func private @invalid_buffer_access_type(tensor<*xf32> {bufferization.access = \"foo\"})
+
+" :section "invalid value for 'bufferization.access'"]
+  ;; Dialect/Bufferization/invalid.mlir#4
+  ["func bufferization writable" "
+// expected-error @+1{{'bufferization.writable' is invalid on external functions}}
+func.func private @invalid_writable_attribute(tensor<*xf32> {bufferization.writable = false})
+
+" :section "'bufferization.writable' is invalid on external functions"]
+  ;; Dialect/Func/duplicate-function-elimination.mlir#0
+  ["func valid dfe 0" "// RUN: mlir-opt %s --split-input-file --duplicate-function-elimination | \\
+// RUN: FileCheck %s --check-prefixes=CHECK,CHECK-2,CHECK-3
+
+func.func @identity(%arg0: tensor<f32>) -> tensor<f32> {
+  return %arg0 : tensor<f32>
+}
+
+func.func @also_identity(%arg0: tensor<f32>) -> tensor<f32> {
+  return %arg0 : tensor<f32>
+}
+
+func.func @yet_another_identity(%arg0: tensor<f32>) -> tensor<f32> {
+  return %arg0 : tensor<f32>
+}
+
+func.func @user(%arg0: tensor<f32>) -> tensor<f32> {
+  %0 = call @identity(%arg0) : (tensor<f32>) -> tensor<f32>
+  %1 = call @also_identity(%0) : (tensor<f32>) -> tensor<f32>
+  %2 = call @yet_another_identity(%1) : (tensor<f32>) -> tensor<f32>
+  return %2 : tensor<f32>
+}
+
+// CHECK:     @identity
+// CHECK-NOT: @also_identity
+// CHECK-NOT: @yet_another_identity
+// CHECK:     @user
+// CHECK-3:     call @identity
+
+" :section nil]
+  ;; Dialect/Func/duplicate-function-elimination.mlir#1
+  ["func valid dfe 1" "
+func.func @add_lr(%arg0: f32, %arg1: f32) -> f32 {
+  %0 = arith.addf %arg0, %arg1 : f32
+  return %0 : f32
+}
+
+func.func @also_add_lr(%arg0: f32, %arg1: f32) -> f32 {
+  %0 = arith.addf %arg0, %arg1 : f32
+  return %0 : f32
+}
+
+func.func @add_rl(%arg0: f32, %arg1: f32) -> f32 {
+  %0 = arith.addf %arg1, %arg0 : f32
+  return %0 : f32
+}
+
+func.func @also_add_rl(%arg0: f32, %arg1: f32) -> f32 {
+  %0 = arith.addf %arg1, %arg0 : f32
+  return %0 : f32
+}
+
+func.func @user(%arg0: f32, %arg1: f32) -> f32 {
+  %0 = call @add_lr(%arg0, %arg1) : (f32, f32) -> f32
+  %1 = call @also_add_lr(%arg0, %arg1) : (f32, f32) -> f32
+  %2 = call @add_rl(%0, %1) : (f32, f32) -> f32
+  %3 = call @also_add_rl(%arg0, %2) : (f32, f32) -> f32
+ return %3 : f32
+}
+
+// CHECK:     @add_lr
+// CHECK-NOT: @also_add_lr
+// CHECK-NOT:     @add_rl
+// CHECK-NOT: @also_add_rl
+// CHECK:     @user
+// CHECK-4:     call @add_lr
+
+" :section nil]
+  ;; Dialect/Builtin/invalid.mlir#0
+  ["builtin cast results" "// RUN: mlir-opt %s -split-input-file -verify-diagnostics
+
+//===----------------------------------------------------------------------===//
+// UnrealizedConversionCastOp
+//===----------------------------------------------------------------------===//
+
+// expected-error@+1 {{expected at least one result for cast operation}}
+\"builtin.unrealized_conversion_cast\"() : () -> ()
+
+" :section "'builtin.unrealized_conversion_cast' op expected at least one result for cast operation"]
+  ;; Dialect/Builtin/ops.mlir#0
+  ["builtin valid ops" "// RUN: mlir-opt %s -allow-unregistered-dialect | mlir-opt -allow-unregistered-dialect
+
+//===----------------------------------------------------------------------===//
+// UnrealizedConversionCastOp
+//===----------------------------------------------------------------------===//
+
+%operand = \"foo.op\"() : () -> !foo.type
+%tuple_operand = \"foo.op\"() : () -> !foo.tuple_type<!foo.type, !foo.type>
+
+// An unrealized 0-1 conversion.
+%result = unrealized_conversion_cast to !bar.tuple_type<>
+
+// An unrealized 1-1 conversion.
+%result1 = unrealized_conversion_cast %operand : !foo.type to !bar.lowered_type
+
+// An unrealized 1-N conversion.
+%results2:2 = unrealized_conversion_cast %tuple_operand : !foo.tuple_type<!foo.type, !foo.type> to !foo.type, !foo.type
+
+// An unrealized N-1 conversion.
+%result3 = unrealized_conversion_cast %operand, %operand : !foo.type, !foo.type to !bar.tuple_type<!foo.type, !foo.type>
+
+//===----------------------------------------------------------------------===//
+// VectorType
+//===----------------------------------------------------------------------===//
+
+// A basic 1D scalable vector
+%scalable_vector_1d = \"foo.op\"() : () -> vector<[4]xi32>
+
+// A 2D scalable vector
+%scalable_vector_2d = \"foo.op\"() : () -> vector<[2]x[2]xf64>
+
+// A 2D scalable vector with fixed-length dimensions
+%scalable_vector_2d_mixed = \"foo.op\"() : () -> vector<2x[4]xbf16>
+
+// A multi-dimensional vector with mixed scalable and fixed-length dimensions
+%scalable_vector_multi_mixed = \"foo.op\"() : () -> vector<2x2x[4]x[4]xi8>
+" :section nil]
+  ;; Dialect/Builtin/canonicalize.mlir#0
+  ["builtin valid canonicalize" "// RUN: mlir-opt %s -canonicalize=\"test-convergence\" | FileCheck %s
+
+//===----------------------------------------------------------------------===//
+// UnrealizedConversionCastOp
+//===----------------------------------------------------------------------===//
+
+// Test folding conversion casts feeding into other casts.
+// CHECK-LABEL: func @multiple_conversion_casts
+// CHECK-SAME: %[[ARG0:.*]]: i32, %[[ARG1:.*]]:
+func.func @multiple_conversion_casts(%arg0: i32, %arg1: i32) -> (i32, i32) {
+  // CHECK-NOT: unrealized_conversion_cast
+  // CHECK: return %[[ARG0]], %[[ARG1]]
+  %inputs:2 = builtin.unrealized_conversion_cast %arg0, %arg1 : i32, i32 to i64, i64
+  %outputs:2 = builtin.unrealized_conversion_cast %inputs#0, %inputs#1 : i64, i64 to i32, i32
+  return %outputs#0, %outputs#1 : i32, i32
+}
+
+// CHECK-LABEL: func @multiple_conversion_casts
+func.func @multiple_conversion_casts_failure(%arg0: i32, %arg1: i32, %arg2: i64) -> (i32, i32) {
+  // CHECK: unrealized_conversion_cast
+  // CHECK: unrealized_conversion_cast
+  %inputs:2 = builtin.unrealized_conversion_cast %arg0, %arg1 : i32, i32 to i64, i64
+  %outputs:2 = builtin.unrealized_conversion_cast %arg2, %inputs#1 : i64, i64 to i32, i32
+  return %outputs#0, %outputs#1 : i32, i32
+}
+" :section nil]
+  ;; Dialect/Bufferization/invalid.mlir#0
+  ["bufferization alloc_tensor dims" "// RUN: mlir-opt %s -split-input-file -verify-diagnostics
+
+func.func @alloc_tensor_missing_dims(%arg0: index)
+{
+  // expected-error @+1 {{incorrect number of dynamic sizes, has 1, expected 2}}
+  %0 = bufferization.alloc_tensor(%arg0) : tensor<4x?x?x5xf32>
+  return
+}
+
+" :section "'bufferization.alloc_tensor' op incorrect number of dynamic sizes, has 1, expected 2"]
+  ;; Dialect/Bufferization/invalid.mlir#2
+  ["bufferization alloc_tensor copy" "
+func.func @alloc_tensor_copy_and_dims(%t: tensor<?xf32>, %sz: index) {
+  // expected-error @+1{{dynamic sizes not needed when copying a tensor}}
+  %0 = bufferization.alloc_tensor(%sz) copy(%t) : tensor<?xf32>
+  return
+}
+
+" :section "dynamic sizes not needed when copying a tensor"]
+  ;; Dialect/Bufferization/invalid.mlir#6
+  ["bufferization materialize shapes" "
+func.func @invalid_materialize_in_destination(%arg0: tensor<4xf32>, %arg1: tensor<5xf32>) {
+  // expected-error @below{{source/destination shapes are incompatible}}
+  bufferization.materialize_in_destination %arg0 in %arg1 : (tensor<4xf32>, tensor<5xf32>) -> tensor<5xf32>
+}
+
+" :section "'bufferization.materialize_in_destination' op source/destination shapes are incompatible"]
+  ;; Dialect/Bufferization/invalid.mlir#7
+  ["bufferization materialize ranks" "
+func.func @invalid_materialize_in_destination(%arg0: tensor<5x5xf32>, %arg1: tensor<5xf32>) {
+  // expected-error @below{{'bufferization.materialize_in_destination' op source rank (2) does not match destination rank (1)}}
+  bufferization.materialize_in_destination %arg0 in %arg1 : (tensor<5x5xf32>, tensor<5xf32>) -> tensor<5xf32>
+}
+
+" :section "'bufferization.materialize_in_destination' op source rank (2) does not match destination rank (1)"]
+  ;; Dialect/Bufferization/invalid.mlir#8
+  ["bufferization materialize dest" "
+func.func @invalid_materialize_in_destination_dest_type(%arg0: tensor<5xf32>, %arg1: vector<5xf32>) {
+  // expected-error @below{{'dest' must be a tensor or a memref}}
+  bufferization.materialize_in_destination %arg0 in %arg1 : (tensor<5xf32>, vector<5xf32>) -> ()
+}
+
+" :section "'bufferization.materialize_in_destination' op 'dest' must be a tensor or a memref"]
+  ;; Dialect/Bufferization/invalid.mlir#9
+  ["bufferization materialize memref" "
+func.func @invalid_materialize_in_destination_result(%arg0: tensor<?xf32>, %arg1: memref<?xf32>) {
+  // expected-error @below{{memref 'dest' implies zero results}}
+  bufferization.materialize_in_destination %arg0 in restrict %arg1 : (tensor<?xf32>, memref<?xf32>) -> (tensor<?xf32>)
+}
+
+" :section "'bufferization.materialize_in_destination' op memref 'dest' implies zero results"]
+  ;; Dialect/Bufferization/invalid.mlir#10
+  ["bufferization materialize tensor" "
+func.func @invalid_materialize_in_destination_result_missing(%arg0: tensor<?xf32>, %arg1: tensor<?xf32>) {
+  // expected-error @below{{tensor 'dest' implies exactly one tensor result}}
+  bufferization.materialize_in_destination %arg0 in %arg1 : (tensor<?xf32>, tensor<?xf32>) -> ()
+}
+
+" :section "'bufferization.materialize_in_destination' op tensor 'dest' implies exactly one tensor result"]
+  ;; Dialect/Bufferization/invalid.mlir#11
+  ["bufferization materialize restrict" "
+func.func @invalid_materialize_in_destination_restrict(%arg0: tensor<?xf32>, %arg1: tensor<?xf32>) {
+  // expected-error @below{{'restrict' is valid only for memref destinations}}
+  bufferization.materialize_in_destination %arg0 in restrict %arg1 : (tensor<?xf32>, tensor<?xf32>) -> (tensor<?xf32>)
+}
+
+" :section "'bufferization.materialize_in_destination' op 'restrict' is valid only for memref destinations"]
+  ;; Dialect/Bufferization/invalid.mlir#12
+  ["bufferization materialize writable" "
+func.func @invalid_materialize_in_destination_restrict(%arg0: tensor<?xf32>, %arg1: tensor<?xf32>) {
+  // expected-error @below{{'writable' must be specified if and only if the destination is of memref type}}
+  bufferization.materialize_in_destination %arg0 in writable %arg1 : (tensor<?xf32>, tensor<?xf32>) -> (tensor<?xf32>)
+}
+
+" :section "'bufferization.materialize_in_destination' op 'writable' must be specified if and only if the destination is of memref type"]
+  ;; Dialect/Bufferization/invalid.mlir#13
+  ["bufferization materialize result" "
+func.func @invalid_materialize_in_destination_result_shape(%arg0: tensor<?xf32>, %arg1: tensor<?xf32>) {
+  // expected-error @below{{result and 'dest' types must match}}
+  bufferization.materialize_in_destination %arg0 in %arg1 : (tensor<?xf32>, tensor<?xf32>) -> (tensor<6xf32>)
+}
+
+" :section "'bufferization.materialize_in_destination' op result and 'dest' types must match"]
+  ;; Dialect/Bufferization/invalid.mlir#14
+  ["bufferization dealloc conditions" "
+func.func @invalid_dealloc_memref_condition_mismatch(%arg0: memref<2xf32>, %arg1: memref<4xi32>, %arg2: i1) {
+  // expected-error @below{{must have the same number of conditions as memrefs to deallocate}}
+  bufferization.dealloc (%arg0, %arg1 : memref<2xf32>, memref<4xi32>) if (%arg2)
+  return
+}
+
+" :section "'bufferization.dealloc' op must have the same number of conditions as memrefs to deallocate"]
+  ;; Dialect/Bufferization/invalid.mlir#16
+  ["bufferization dealloc results" "
+func.func @invalid_dealloc_wrong_number_of_results(%arg0: memref<2xf32>, %arg1: memref<4xi32>, %arg2: i1) -> i1 {
+  // expected-error @below{{must have the same number of updated conditions (results) as retained operands}}
+  %0:3 = \"bufferization.dealloc\"(%arg0, %arg1, %arg2, %arg2, %arg1) <{operandSegmentSizes = array<i32: 2, 2, 1>}> : (memref<2xf32>, memref<4xi32>, i1, i1, memref<4xi32>) -> (i1, i1, i1)
+  return %0#0 : i1
+}
+
+" :section "'bufferization.dealloc' op must have the same number of updated conditions (results) as retained operands"]
+  ;; Dialect/Bufferization/ops.mlir#0
+  ["bufferization valid ops" "// RUN: mlir-opt %s | mlir-opt | FileCheck %s
+// RUN: mlir-opt %s --mlir-print-op-generic | mlir-opt | FileCheck %s
+
+#CSR = #sparse_tensor.encoding<{
+  map = (d0, d1) -> (d0 : dense, d1 : compressed)
+}>
+
+// CHECK-LABEL: func @test_clone
+func.func @test_clone(%buf : memref<*xf32>) -> memref<*xf32> {
+  %clone = bufferization.clone %buf : memref<*xf32> to memref<*xf32>
+  return %clone : memref<*xf32>
+}
+
+// CHECK-LABEL: test_to_buffer
+func.func @test_to_buffer(%arg0: tensor<?xi64>, %arg1: tensor<*xi64>)
+    -> (memref<?xi64, affine_map<(d0) -> (d0 + 7)>>, memref<*xi64, 1>) {
+  %0 = bufferization.to_buffer %arg0
+    : tensor<?xi64> to memref<?xi64, affine_map<(d0) -> (d0 + 7)>>
+  %1 = bufferization.to_buffer %arg1
+    : tensor<*xi64> to memref<*xi64, 1>
+  return %0, %1 : memref<?xi64, affine_map<(d0) -> (d0 + 7)>>, memref<*xi64, 1>
+}
+
+// CHECK-LABEL: func @test_to_tensor
+func.func @test_to_tensor(%buf : memref<2xf32>) -> tensor<2xf32> {
+  %tensor = bufferization.to_tensor %buf restrict writable : memref<2xf32> to tensor<2xf32>
+  return %tensor : tensor<2xf32>
+}
+
+// CHECK-LABEL: func @test_alloc_tensor_op
+func.func @test_alloc_tensor_op(%t: tensor<?x5xf32>, %sz: index)
+  -> tensor<?x5xf32>
+{
+  // CHECK: bufferization.alloc_tensor(%{{.*}}) : tensor<?x5xf32>
+  %0 = bufferization.alloc_tensor(%sz) : tensor<?x5xf32>
+  // CHECK: bufferization.alloc_tensor() copy(%{{.*}}) : tensor<?x5xf32>
+  %1 = bufferization.alloc_tensor() copy(%t) : tensor<?x5xf32>
+  // CHECK: bufferization.alloc_tensor() : tensor<5x6xf32>
+  %2 = bufferization.alloc_tensor() : tensor<5x6xf32>
+  // CHECK: bufferization.alloc_tensor(%{{.*}}, %{{.*}}) : tensor<?x?xf32>
+  %3 = bufferization.alloc_tensor(%sz, %sz) : tensor<?x?xf32>
+  // CHECK: bufferization.alloc_tensor() copy(%{{.*}}) {escape = true} : tensor<?x5xf32>
+  %4 = bufferization.alloc_tensor() copy(%t) {escape = true} : tensor<?x5xf32>
+  // CHECK: bufferization.alloc_tensor() copy(%{{.*}}) {escape = false} : tensor<?x5xf32>
+  %5 = bufferization.alloc_tensor() copy(%t) {escape = false} : tensor<?x5xf32>
+  %c100 = arith.constant 100 : index
+  // CHECK: bufferization.alloc_tensor() size_hint=
+  %6 = bufferization.alloc_tensor() size_hint=%c100 : tensor<100x100xf64, #CSR>
+  // CHECK: bufferization.alloc_tensor(%{{.+}}) {memory_space = \"foo\"} : tensor<?xf32>
+  %7 = bufferization.alloc_tensor(%sz) {memory_space = \"foo\"} : tensor<?xf32>
+  return %1 : tensor<?x5xf32>
+}
+
+// CHECK-LABEL: func @test_dealloc_tensor_op
+func.func @test_dealloc_tensor_op(%arg0: tensor<4xi32>) {
+  // CHECK: bufferization.dealloc_tensor {{.*}} : tensor<4xi32>
+  bufferization.dealloc_tensor %arg0 : tensor<4xi32>
+  return
+}
+
+// CHECK-LABEL: func @test_materialize_in_destination_op
+func.func @test_materialize_in_destination_op(
+    %arg0: tensor<?xf32>, %arg1: tensor<?xf32>, %arg2: memref<?xf32, 3>,
+    %arg4: tensor<5xf32>) -> tensor<?xf32> {
+  // CHECK: bufferization.materialize_in_destination {{.*}} : (tensor<?xf32>, tensor<?xf32>) -> tensor<?xf32>
+  %1 = bufferization.materialize_in_destination %arg0 in %arg1 : (tensor<?xf32>, tensor<?xf32>) -> tensor<?xf32>
+  // CHECK: bufferization.materialize_in_destination {{.*}} : (tensor<?xf32>, memref<?xf32, 3>) -> ()
+  bufferization.materialize_in_destination %arg0 in restrict writable %arg2 : (tensor<?xf32>, memref<?xf32, 3>) -> ()
+  // CHECK: bufferization.materialize_in_destination {{.*}} : (tensor<?xf32>, tensor<5xf32>) -> tensor<5xf32>
+  %2 = bufferization.materialize_in_destination %arg0 in %arg4 : (tensor<?xf32>, tensor<5xf32>) -> tensor<5xf32>
+  return %1 : tensor<?xf32>
+}
+
+// CHECK-LABEL: func @test_dealloc_op
+func.func @test_dealloc_op(%arg0: memref<2xf32>, %arg1: memref<4xi32>,
+                           %arg2: i1, %arg3: i1, %arg4: memref<?xf32>,
+                           %arg5: memref<*xf64>) -> (i1, i1) {
+  // CHECK: bufferization.dealloc (%arg0, %arg1 : memref<2xf32>, memref<4xi32>) if (%arg2, %arg3) retain (%arg4, %arg5 : memref<?xf32>, memref<*xf64>)
+  %0:2 = bufferization.dealloc (%arg0, %arg1 : memref<2xf32>, memref<4xi32>) if (%arg2, %arg3) retain (%arg4, %arg5 : memref<?xf32>, memref<*xf64>)
+  // CHECK: bufferization.dealloc (%arg0 : memref<2xf32>) if (%arg2)
+  bufferization.dealloc (%arg0 : memref<2xf32>) if (%arg2)
+  // CHECK: bufferization.dealloc
+  bufferization.dealloc
+  return %0#0, %0#1 : i1, i1
+}
+
+// CHECK: func.func @test_builtin_custom_builtin_type_conversion
+// CHECK-SAME: (%[[t:.*]]: tensor<42xf32>) -> tensor<42xf32>
+func.func @test_builtin_custom_builtin_type_conversion(%t: tensor<42xf32>)
+    -> tensor<42xf32> {
+  // CHECK: %[[buffer:.*]] = bufferization.to_buffer %[[t]]
+  // CHECK-SAME: to !test.test_memref<[42], f32>
+  %buffer = bufferization.to_buffer %t
+    : tensor<42xf32> to !test.test_memref<[42], f32>
+
+  // CHECK: %[[tensor:.*]] = bufferization.to_tensor %[[buffer]]
+  // CHECK-SAME: to tensor<42xf32>
+  %tensor = bufferization.to_tensor %buffer
+    : !test.test_memref<[42], f32> to tensor<42xf32>
+
+  // CHECK: return %[[tensor]]
+  return %tensor : tensor<42xf32>
+}
+
+// CHECK: func.func @test_custom_builtin_custom_type_conversion
+// CHECK-SAME: (%[[t:.*]]: !test.test_tensor<[42], f32>)
+// CHECK-SAME: -> !test.test_tensor<[42], f32>
+func.func @test_custom_builtin_custom_type_conversion(%t: !test.test_tensor<[42], f32>)
+    -> !test.test_tensor<[42], f32> {
+  // CHECK: %[[buffer:.*]] = bufferization.to_buffer %[[t]]
+  // CHECK-SAME: to memref<42xf32>
+  %buffer = bufferization.to_buffer %t
+    : !test.test_tensor<[42], f32> to memref<42xf32>
+
+  // CHECK: %[[tensor:.*]] = bufferization.to_tensor %[[buffer]]
+  // CHECK-SAME: to !test.test_tensor<[42], f32>
+  %tensor = bufferization.to_tensor %buffer
+    : memref<42xf32> to !test.test_tensor<[42], f32>
+
+  // CHECK: return %[[tensor]]
+  return %tensor : !test.test_tensor<[42], f32>
+}
+" :section nil]
+  ;; Dialect/Bufferization/canonicalize.mlir#0
+  ["bufferization valid canonicalize 0" "// RUN: mlir-opt %s \\
+// RUN:   -canonicalize=\"test-convergence\" \\
+// RUN:   --split-input-file -allow-unregistered-dialect | \\
+// RUN: FileCheck %s
+
+// Basic folding of to_tensor(to_buffer(t)) -> t
+// CHECK-LABEL: func @tensor_load_of_buffer_cast(
+func.func @tensor_load_of_buffer_cast(%arg0: tensor<?xf32>) -> tensor<?xf32> {
+  %0 = bufferization.to_buffer %arg0 : tensor<?xf32> to memref<?xf32>
+  %1 = bufferization.to_tensor %0 : memref<?xf32> to tensor<?xf32>
+  return %1 : tensor<?xf32>
+}
+// CHECK-SAME:   %[[TENSOR:.*]]: tensor<?xf32>) -> tensor<?xf32> {
+// CHECK: return %[[TENSOR]]
+
+" :section nil]
+ ]
+ :controls
+ [
+  {:id "scf-verify" :mode :verify :subject "scf valid ops" :reference "scf for results"}
+  {:id "scf-verify-cross" :mode :verify :subject "scf while edge after type" :reference "scf while edge parent"}
+  {:id "scf-mute-for" :mode :mute-verify :subject "scf for results" :op "scf.for"}
+  {:id "scf-mute-for-regions" :mode :mute-verify :subject "scf for iv type" :op "scf.for"}
+  {:id "scf-mute-while" :mode :mute-verify :subject "scf while edge after count" :op "scf.while"}
+  {:id "scf-mute-parallel" :mode :mute-verify :subject "scf parallel step" :op "scf.parallel"}
+  {:id "scf-mute-reduce" :mode :mute-verify :subject "scf reduce args" :op "scf.reduce"}
+  {:id "scf-mute-reduce-return" :mode :mute-verify :subject "scf reduce.return type" :op "scf.reduce.return"}
+  {:id "scf-mute-if" :mode :mute-verify :subject "scf if else" :op "scf.if"}
+  {:id "scf-mute-index-switch" :mode :mute-verify :subject "scf index_switch duplicate" :op "scf.index_switch"}
+  {:id "scf-mute-forall" :mode :mute-verify :subject "scf forall mapping" :op "scf.forall"}
+  {:id "scf-mute-in-parallel" :mode :mute-verify :subject "scf forall in_parallel ops" :op "scf.forall.in_parallel"}
+  {:id "scf-mute-execute-region" :mode :mute-verify :subject "scf execute_region args" :op "scf.execute_region"}
+  {:id "scf-mute-yield" :mode :mute-verify :subject "scf yield parent" :op "scf.yield"}
+  {:id "cf-verify" :mode :verify :subject "cf valid ops" :reference "cf br operands"}
+  {:id "cf-mute-br" :mode :mute-verify :subject "cf br types" :op "cf.br"}
+  {:id "cf-mute-cond-br" :mode :mute-verify :subject "cf cond_br weights" :op "cf.cond_br"}
+  {:id "func-verify" :mode :verify :subject "func valid dfe 0" :reference "func return count"}
+  {:id "func-mute-func" :mode :mute-verify :subject "func return type" :op "func.func"}
+  {:id "func-mute-return" :mode :mute-verify :subject "func return parent" :op "func.return"}
+  {:id "func-mute-call" :mode :mute-verify :subject "func call result type" :op "func.call"}
+  {:id "func-mute-constant" :mode :mute-verify :subject "func constant undefined" :op "func.constant"}
+  {:id "builtin-verify" :mode :verify :subject "builtin valid ops" :reference "builtin cast results"}
+  {:id "builtin-mute-cast" :mode :mute-verify :subject "builtin cast results" :op "builtin.unrealized_conversion_cast"}
+  {:id "bufferization-verify" :mode :verify :subject "bufferization valid ops" :reference "bufferization dealloc conditions"}
+  {:id "bufferization-mute-alloc" :mode :mute-verify :subject "bufferization alloc_tensor dims" :op "bufferization.alloc_tensor"}
+  {:id "bufferization-mute-materialize" :mode :mute-verify :subject "bufferization materialize ranks" :op "bufferization.materialize_in_destination"}
+  {:id "bufferization-mute-dealloc" :mode :mute-verify :subject "bufferization dealloc results" :op "bufferization.dealloc"}
+ ]}

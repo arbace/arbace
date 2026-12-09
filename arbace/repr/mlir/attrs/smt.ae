@@ -1,0 +1,68 @@
+(ns arbace.repr.mlir.attrs.smt
+  "The smt dialect's C++ attribute syntax (doc/mlir/ATTRS.md; queue 633, track P2), a port at llvmorg-23.1.5 of
+  mlir/lib/Dialect/SMT/IR/SMTAttributes.cpp's BitVectorAttr::parse/print (:104-146): `#smt.bv<INTEGER> : !smt.bv<W>`, the
+  integer by Parser::parseOptionalInteger(APInt&) (mlir/lib/AsmParser/Parser.cpp:324: StringRef::getAsInteger's width, a
+  zero bit added on top of a value read negative, then the sign), made W bits wide as the parse makes it (sext when wider,
+  trunc when narrower after the range check: getActiveBits, or getSignificantBits for a negative value), the type required
+  (`quantified(<attr>)`); the print `<` APInt's signed decimal `>` (raw_ostream's operator<<(APInt)), the type after it as
+  AsmPrinter prints a TypedAttr's. The form `(dialect-attr \"smt\" \"bv\" {:value N} (dialect-type \"smt\" \"bv\" {:width W}))`,
+  N the APInt's signed value (BitVectorAttr::getType is the BitVectorType of its width, the type read)."
+  (:require [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.lex :as l]))
+
+(set! *warn-on-reflection* true)
+
+(defn- bv-width
+  "A `!smt.bv<W>` form's W, nil for any other type."
+  [t]
+  (when (and (seq? t) (= 'dialect-type (first t)) (= "smt" (second t)) (= "bv" (nth t 2)))
+    (:width (nth t 3))))
+
+(defn- apint-width
+  "The bit width Parser::parseOptionalInteger(APInt&) gives a literal: StringRef::getAsInteger's (all zeros: 64; else
+  Log2Radix bits a digit after the leading zeros: 4 for decimal and hex), one more when the value read has its top bit set;
+  `true`/`false` 1."
+  ^long [^String spelling]
+  (let [hex (and (> (count spelling) 1) (= \x (.charAt spelling 1)))
+        digits (.replaceFirst (if hex (subs spelling 2) spelling) "^0+" "")]
+    (if (empty? digits)
+      64
+      (let [w (* 4 (count digits))
+            v (java.math.BigInteger. digits (int (if hex 16 10)))]
+        (if (.testBit v (int (dec w))) (inc w) w)))))
+
+(defn- signed-of
+  "The value of the low `w` bits of `v` read as signed (APInt::print with isSigned)."
+  [^java.math.BigInteger v ^long w]
+  (let [m (.shiftLeft java.math.BigInteger/ONE (int w))
+        u (.mod v m)
+        s (if (.testBit u (int (dec w))) (.subtract u m) u)]
+    (if (< (.bitLength s) 64) (.longValue s) (bigint s))))
+
+(a/register-def!
+ "smt" :attr "bv"
+ {:parse (fn [p type]
+           (let [loc (a/cur p)]
+             (a/parse-punct p :less)
+             (let [neg (l/consume-if! p :minus)
+                   [v bw] (cond
+                            (and (not neg) (l/kw? p "true")) (do (l/consume! p) [java.math.BigInteger/ONE 1])
+                            (and (not neg) (l/kw? p "false")) (do (l/consume! p) [java.math.BigInteger/ZERO 1])
+                            (l/is? p :int)
+                            (let [s (l/spelling p) v (l/parse-uint s)]
+                              (l/consume! p)
+                              [(if neg (.negate ^java.math.BigInteger v) v) (apint-width s)])
+                            :else (a/emit-error! p "expected integer value" (a/cur p)))]
+               (a/parse-punct p :greater)
+               (let [w (bv-width type)]
+                 ;; Requires the use of `quantified(<attr>)` in operation assembly formats.
+                 (when-not w (a/emit-error! p "explicit bit-vector type required" loc))
+                 (let [w (long w)
+                       ^java.math.BigInteger v v
+                       ;; a 1-bit true is all ones once sign-extended (APInt's sext of 1)
+                       v (if (and (= 1 (long bw)) (= java.math.BigInteger/ONE v) (> w 1)) (.negate v) v)
+                       needed (if (neg? (.signum v)) (inc (.bitLength v)) (.bitLength v))]
+                   (when (and (< w (long bw)) (< w needed))
+                     (a/emit-error! p (str "integer value out of range for given bit-vector type '" (a/type-text type) "'") loc))
+                   (list 'dialect-attr "smt" "bv" {:value (signed-of v w)} type))))))
+  :print (fn [form] (str "<" (:value (nth form 3)) ">"))})

@@ -1,0 +1,1945 @@
+;; E1e (queue 633, ML6): the llvm group's verifier cases for arbace/repr/mlir/ops/verify_llvm.ae, each a whole section of the
+;; pinned llvm-project 23.1.5 tests (file and section in the comment above it; the message the section's first
+;; expected-error), three written here (adapted from the pinned section the comment names: no pinned test expects their
+;; messages), the valid ones from global.mlir, func.mlir, comdat.mlir, mem2reg.mlir and canonicalize.mlir, and their
+;; negative controls; run by bin/repr-mlir verifier-cases (bin/repr-mlir ops-test). Derivation, to redo by hand from the pin:
+;; FILE#N is mlir/test/FILE's section N counted from 0, the text between two lines that start with `// -----` (those lines
+;; dropped, the first section from the file's start, the last to its end), verbatim with its newlines; an error case's message
+;; is the `{{...}}` text of the section's first `expected-error` line, verbatim; a valid case (nil) is a section with no
+;; `expected-error`; a case written here is the text under its comment, its message its own `expected-error`'s. The controls
+;; are chosen by hand.
+{:cases
+ [
+  ;; Dialect/LLVMIR/invalid.mlir#164
+  ["llvm alloca target ext" "
+func.func @invalid_target_ext_alloca() {
+  %0 = llvm.mlir.constant(1 : i64) : i64
+  // expected-error@+1 {{this target extension type cannot be used in alloca}}
+  %1 = llvm.alloca %0 x !llvm.target<\"no_alloca\"> : (i64) -> !llvm.ptr
+}
+
+"
+   :section "this target extension type cannot be used in alloca"]
+  ;; Dialect/LLVMIR/invalid.mlir#97
+  ["llvm atomicrmw float" "
+func.func @atomicrmw_expected_float(%i32_ptr : !llvm.ptr, %i32 : i32) {
+  // expected-error@+1 {{expected LLVM IR floating point type}}
+  %0 = llvm.atomicrmw fadd %i32_ptr, %i32 unordered : !llvm.ptr, i32
+  llvm.return
+}
+
+"
+   :section "expected LLVM IR floating point type"]
+  ;; Dialect/LLVMIR/invalid.mlir#100
+  ["llvm atomicrmw xchg" "
+func.func @atomicrmw_unexpected_xchg_type(%i1_ptr : !llvm.ptr, %i1 : i1) {
+  // expected-error@+1 {{unexpected LLVM IR type for 'xchg' bin_op}}
+  %0 = llvm.atomicrmw xchg %i1_ptr, %i1 unordered : !llvm.ptr, i1
+  llvm.return
+}
+
+"
+   :section "unexpected LLVM IR type for 'xchg' bin_op"]
+  ;; Dialect/LLVMIR/invalid.mlir#101
+  ["llvm atomicrmw int" "
+func.func @atomicrmw_expected_int(%f32_ptr : !llvm.ptr, %f32 : f32) {
+  // expected-error@+1 {{expected LLVM IR integer type}}
+  %0 = llvm.atomicrmw max %f32_ptr, %f32 unordered : !llvm.ptr, f32
+  llvm.return
+}
+
+"
+   :section "expected LLVM IR integer type"]
+  ;; Dialect/LLVMIR/invalid.mlir#158
+  ["llvm bitcast ptr" "
+func.func @invalid_bitcast_ptr_to_i64(%arg : !llvm.ptr) {
+  // expected-error@+1 {{can only cast pointers from and to pointers}}
+  %1 = llvm.bitcast %arg : !llvm.ptr to i64
+}
+
+"
+   :section "can only cast pointers from and to pointers"]
+  ;; Dialect/LLVMIR/invalid.mlir#162
+  ["llvm bitcast addr space" "
+func.func @invalid_bitcast_addr_cast(%arg : !llvm.ptr<1>) {
+  // expected-error@+1 {{cannot cast pointers of different address spaces, use 'llvm.addrspacecast' instead}}
+  %0 = llvm.bitcast %arg : !llvm.ptr<1> to !llvm.ptr
+}
+
+"
+   :section "cannot cast pointers of different address spaces, use 'llvm.addrspacecast' instead"]
+  ;; Dialect/LLVMIR/invalid.mlir#212
+  ["llvm blockaddress tag" "
+llvm.func @t1() -> !llvm.ptr {
+  // expected-error@+1 {{expects an existing block label target in the referenced function}}
+  %0 = llvm.blockaddress <function = @t1, tag = <id = 1>> : !llvm.ptr
+  llvm.br ^bb1
+^bb1:
+  llvm.return %0 : !llvm.ptr
+}
+
+"
+   :section "expects an existing block label target in the referenced function"]
+  ;; Dialect/LLVMIR/invalid.mlir#199
+  ["llvm call bundles" "
+llvm.func @foo()
+llvm.func @wrong_number_of_bundle_tags() {
+  %0 = llvm.mlir.constant(0 : i32) : i32
+  %1 = llvm.mlir.constant(1 : i32) : i32
+  // expected-error@+1 {{expected 2 operand bundle tags, but actually got 1}}
+  \"llvm.call\"(%0, %1) <{ op_bundle_tags = [\"tag\"] }> {
+    callee = @foo,
+    operandSegmentSizes = array<i32: 0, 2>,
+    op_bundle_sizes = array<i32: 1, 1>
+  } : (i32, i32) -> ()
+  llvm.return
+}
+
+"
+   :section "expected 2 operand bundle tags, but actually got 1"]
+  ;; Dialect/LLVMIR/invalid.mlir#31
+  ["llvm call no callee" "
+func.func @invalid_call() {
+  // expected-error@+1 {{'llvm.call' op must have either a `callee` attribute or at least an operand}}
+  \"llvm.call\"() {op_bundle_sizes = array<i32>} : () -> ()
+  llvm.return
+}
+
+"
+   :section "'llvm.call' op must have either a `callee` attribute or at least an operand"]
+  ;; Dialect/LLVMIR/invalid.mlir#34
+  ["llvm call indirect" "
+func.func @call_non_pointer_type(%callee : !llvm.func<i8 (i8)>, %arg : i8) {
+  // expected-error@+1 {{indirect call expects a pointer as callee: '!llvm.func<i8 (i8)>'}}
+  llvm.call %callee(%arg) : !llvm.func<i8 (i8)>, (i8) -> (i8)
+  llvm.return
+}
+
+"
+   :section "indirect call expects a pointer as callee: '!llvm.func<i8 (i8)>'"]
+  ;; Dialect/LLVMIR/invalid.mlir#37
+  ["llvm call missing symbol" "
+func.func @call_unknown_symbol() {
+  // expected-error@+1 {{'llvm.call' op 'missing_callee' does not reference a symbol in the current scope}}
+  llvm.call @missing_callee() : () -> ()
+  llvm.return
+}
+
+"
+   :section "'llvm.call' op 'missing_callee' does not reference a symbol in the current scope"]
+  ;; Dialect/LLVMIR/invalid.mlir#38
+  ["llvm call not a function" "
+func.func private @standard_func_callee()
+
+func.func @call_non_llvm() {
+  // expected-error@+1 {{'llvm.call' op 'standard_func_callee' does not reference a valid LLVM function}}
+  llvm.call @standard_func_callee() : () -> ()
+  llvm.return
+}
+
+"
+   :section "'llvm.call' op 'standard_func_callee' does not reference a valid LLVM function"]
+  ;; Dialect/LLVMIR/invalid.mlir#41
+  ["llvm call operand type" "
+llvm.func @callee_func(i8) -> ()
+
+func.func @callee_arg_mismatch(%arg0 : i32) {
+  // expected-error@+1 {{'llvm.call' op operand type mismatch for operand 0: 'i32' != 'i8'}}
+  llvm.call @callee_func(%arg0) : (i32) -> ()
+  llvm.return
+}
+
+"
+   :section "'llvm.call' op operand type mismatch for operand 0: 'i32' != 'i8'"]
+  ;; Dialect/LLVMIR/invalid.mlir#42
+  ["llvm call result type" "
+llvm.func @callee_func() -> (i8)
+
+func.func @callee_return_mismatch() {
+  // expected-error@+1 {{'llvm.call' op result type mismatch: 'i32' != 'i8'}}
+  %res = llvm.call @callee_func() : () -> (i32)
+  llvm.return
+}
+
+"
+   :section "'llvm.call' op result type mismatch: 'i32' != 'i8'"]
+  ;; Dialect/LLVMIR/invalid.mlir#138
+  ["llvm call void result" "
+llvm.func @caller() {
+  // expected-error @below {{calling function with void result must not produce values}}
+  %0 = llvm.call @callee() : () -> i32
+  llvm.return
+}
+
+llvm.func @callee() -> ()
+
+"
+   :section "calling function with void result must not produce values"]
+  ;; Dialect/LLVMIR/invalid.mlir#178
+  ["llvm call var_callee_type variadic" "
+llvm.func @non_variadic(%arg: i32)
+
+llvm.func @invalid_var_callee_type(%arg: i32)  {
+  // expected-error@below {{expected var_callee_type to be a variadic function type}}
+  llvm.call @non_variadic(%arg) vararg(!llvm.func<void (i32)>) : (i32) -> ()
+  llvm.return
+}
+
+"
+   :section "expected var_callee_type to be a variadic function type"]
+  ;; Dialect/LLVMIR/invalid.mlir#181
+  ["llvm call var_callee_type param" "
+llvm.func @variadic(%arg: i32, ...)
+
+llvm.func @invalid_var_callee_type_parameter_type_mismatch(%arg: i32)  {
+  // expected-error@below {{var_callee_type parameter type mismatch: 'i64' != 'i32'}}
+  llvm.call @variadic(%arg) vararg(!llvm.func<void (i64, ...)>) : (i32) -> ()
+  llvm.return
+}
+
+"
+   :section "var_callee_type parameter type mismatch: 'i64' != 'i32'"]
+  ;; Dialect/LLVMIR/invalid.mlir#192
+  ["llvm call missing var_callee_type" "
+llvm.func @variadic(...)
+
+llvm.func @invalid_variadic_call(%arg: i32)  {
+  // expected-error@+1 {{missing var_callee_type attribute for vararg call}}
+  \"llvm.call\"(%arg) <{callee = @variadic}> {operandSegmentSizes = array<i32: 1, 0>, op_bundle_sizes = array<i32>} : (i32) -> ()
+  llvm.return
+}
+
+"
+   :section "missing var_callee_type attribute for vararg call"]
+  ;; Dialect/LLVMIR/invalid.mlir#185
+  ["llvm invoke var_callee_type" "
+llvm.func @non_variadic(%arg: i32)
+
+llvm.func @invalid_var_callee_type(%arg: i32)  {
+  // expected-error@below {{expected var_callee_type to be a variadic function type}}
+  llvm.invoke @non_variadic(%arg) to ^bb2 unwind ^bb1 vararg(!llvm.func<void (i32)>) : (i32) -> ()
+^bb1:
+  llvm.return
+^bb2:
+  llvm.return
+}
+
+"
+   :section "expected var_callee_type to be a variadic function type"]
+  ;; Dialect/LLVMIR/invalid.mlir#104
+  ["llvm cmpxchg type" "
+func.func @cmpxchg_unexpected_type(%i1_ptr : !llvm.ptr, %i1 : i1) {
+  // expected-error@+1 {{unexpected LLVM IR type}}
+  %0 = llvm.cmpxchg %i1_ptr, %i1, %i1 monotonic monotonic : !llvm.ptr, i1
+  llvm.return
+}
+
+"
+   :section "unexpected LLVM IR type"]
+  ;; Dialect/LLVMIR/invalid.mlir#105
+  ["llvm cmpxchg ordering" "
+func.func @cmpxchg_at_least_monotonic_success(%i32_ptr : !llvm.ptr, %i32 : i32) {
+  // expected-error@+1 {{ordering must be at least 'monotonic'}}
+  %0 = llvm.cmpxchg %i32_ptr, %i32, %i32 unordered monotonic : !llvm.ptr, i32
+  llvm.return
+}
+
+"
+   :section "ordering must be at least 'monotonic'"]
+  ;; Dialect/LLVMIR/invalid.mlir#107
+  ["llvm cmpxchg failure ordering" "
+func.func @cmpxchg_failure_release(%i32_ptr : !llvm.ptr, %i32 : i32) {
+  // expected-error@+1 {{failure ordering cannot be 'release' or 'acq_rel'}}
+  %0 = llvm.cmpxchg %i32_ptr, %i32, %i32 acq_rel release : !llvm.ptr, i32
+  llvm.return
+}
+
+"
+   :section "failure ordering cannot be 'release' or 'acq_rel'"]
+  ;; Dialect/LLVMIR/invalid.mlir#169
+  ["llvm comdat region" "
+llvm.comdat @__llvm_comdat {
+  // expected-error@below {{only comdat selector symbols can appear in a comdat region}}
+  llvm.return
+}
+
+"
+   :section "only comdat selector symbols can appear in a comdat region"]
+  ;; Dialect/LLVMIR/invalid.mlir#170
+  ["llvm comdat symbol" "
+llvm.mlir.global @not_comdat(0 : i32) : i32
+// expected-error@below {{expected comdat symbol}}
+llvm.mlir.global @invalid_global_comdat(0 : i32) comdat(@not_comdat) : i32
+
+"
+   :section "expected comdat symbol"]
+  ;; Dialect/LLVMIR/invalid.mlir#75
+  ["llvm extractvalue type" "
+func.func @extractvalue_invalid_type(%a : !llvm.array<4 x vector<8xf32>>) -> !llvm.array<4 x vector<8xf32>> {
+  // expected-error@+1 {{'llvm.extractvalue' op Type mismatch: extracting from '!llvm.array<4 x vector<8xf32>>' should produce 'vector<8xf32>' but this op returns '!llvm.array<4 x vector<8xf32>>'}}
+  %b = \"llvm.extractvalue\"(%a) {position = array<i64: 1>}
+            : (!llvm.array<4 x vector<8xf32>>) -> !llvm.array<4 x vector<8xf32>>
+  return %b : !llvm.array<4 x vector<8xf32>>
+}
+
+"
+   :section "'llvm.extractvalue' op Type mismatch: extracting from '!llvm.array<4 x vector<8xf32>>' should produce 'vector<8xf32>' but this op returns '!llvm.array<4 x vector<8xf32>>'"]
+  ;; Dialect/LLVMIR/invalid.mlir#74
+  ["llvm insertvalue type" "
+func.func @insertvalue_invalid_type(%a : !llvm.array<1 x i32>) -> !llvm.array<1 x i32> {
+  // expected-error@+1 {{'llvm.insertvalue' op Type mismatch: cannot insert '!llvm.array<1 x i32>' into '!llvm.array<1 x i32>'}}
+  %b = \"llvm.insertvalue\"(%a, %a) {position = array<i64: 0>} : (!llvm.array<1 x i32>, !llvm.array<1 x i32>) -> !llvm.array<1 x i32>
+  return %b : !llvm.array<1 x i32>
+}
+
+"
+   :section "'llvm.insertvalue' op Type mismatch: cannot insert '!llvm.array<1 x i32>' into '!llvm.array<1 x i32>'"]
+  ;; Dialect/LLVMIR/invalid.mlir#115
+  ["llvm fence ordering" "
+func.func @invalid_ordering_in_fence() {
+  // expected-error @+1 {{can be given only acquire, release, acq_rel, and seq_cst orderings}}
+  llvm.fence syncscope(\"agent\") monotonic
+}
+
+"
+   :section "can be given only acquire, release, acq_rel, and seq_cst orderings"]
+  ;; Dialect/LLVMIR/func.mlir#11
+  ["llvm func external linkage" "
+module {
+  // expected-error@+1 {{external functions must have 'external' or 'extern_weak' linkage}}
+  llvm.func internal @internal_external_func()
+}
+
+"
+   :section "external functions must have 'external' or 'extern_weak' linkage"]
+  ;; Dialect/LLVMIR/func.mlir#12
+  ["llvm func common linkage" "
+module {
+  // expected-error@+1 {{functions cannot have 'common' linkage}}
+  llvm.func common @common_linkage_func()
+}
+
+"
+   :section "functions cannot have 'common' linkage"]
+  ;; Dialect/LLVMIR/invalid.mlir#195
+  ["llvm func inline attrs" "
+// expected-error @below {{no_inline and always_inline attributes are incompatible}}
+llvm.func @alwaysinline_noinline() attributes { always_inline, no_inline } {
+  llvm.return
+}
+
+"
+   :section "no_inline and always_inline attributes are incompatible"]
+  ;; Dialect/LLVMIR/invalid.mlir#196
+  ["llvm func optimize_none" "
+// expected-error @below {{'llvm.func' op with optimize_none must also be no_inline}}
+llvm.func @optnone_requires_noinline() attributes { optimize_none } {
+  llvm.return
+}
+
+"
+   :section "'llvm.func' op with optimize_none must also be no_inline"]
+  ;; Dialect/LLVMIR/invalid.mlir#112
+  ["llvm func resume type" "
+llvm.func @foo(i32) -> i32
+llvm.func @__gxx_personality_v0(...) -> i32
+
+// expected-error@below {{'llvm.resume' should have a consistent input type inside a function}}
+llvm.func @caller(%arg0: i32) -> i32 attributes { personality = @__gxx_personality_v0 } {
+  %0 = llvm.invoke @foo(%arg0) to ^bb1 unwind ^bb2 : (i32) -> i32
+^bb1:
+  %1 = llvm.invoke @foo(%0) to ^bb3 unwind ^bb4 : (i32) -> i32
+^bb2:
+  %2 = llvm.landingpad cleanup : !llvm.struct<(ptr, i32)>
+  llvm.resume %0 : i32
+^bb3:
+  llvm.return %1 : i32
+^bb4:
+  %3 = llvm.landingpad cleanup : !llvm.struct<(ptr, i32)>
+  llvm.resume %3 : !llvm.struct<(ptr, i32)>
+}
+
+"
+   :section "'llvm.resume' should have a consistent input type inside a function"]
+  ;; Dialect/LLVMIR/invalid.mlir#113
+  ["llvm func landingpad type" "
+llvm.func @foo(i32) -> i32
+llvm.func @__gxx_personality_v0(...) -> i32
+
+// expected-error@below {{'llvm.landingpad' should have a consistent result type inside a function}}
+llvm.func @caller(%arg0: i32) -> i32 attributes { personality = @__gxx_personality_v0 } {
+  %0 = llvm.invoke @foo(%arg0) to ^bb1 unwind ^bb2 : (i32) -> i32
+^bb1:
+  %1 = llvm.invoke @foo(%0) to ^bb3 unwind ^bb4 : (i32) -> i32
+^bb2:
+  %2 = llvm.landingpad cleanup : !llvm.struct<(ptr, i32)>
+  llvm.resume %2 : !llvm.struct<(ptr, i32)>
+^bb3:
+  llvm.return %1 : i32
+^bb4:
+  %3 = llvm.landingpad cleanup : i32
+  llvm.resume %3 : i32
+}
+
+"
+   :section "'llvm.landingpad' should have a consistent result type inside a function"]
+  ;; Dialect/LLVMIR/invalid.mlir#211
+  ["llvm func block tags" "
+llvm.func @t0() -> !llvm.ptr {
+  %0 = llvm.blockaddress <function = @t0, tag = <id = 1>> : !llvm.ptr
+  llvm.blocktag <id = 1>
+  llvm.br ^bb1
+^bb1:
+  // expected-error@+1 {{duplicate block tag '1' in the same function}}
+  llvm.blocktag <id = 1>
+  llvm.return %0 : !llvm.ptr
+}
+
+"
+   :section "duplicate block tag '1' in the same function"]
+  ;; Dialect/LLVMIR/parameter-attrs-invalid.mlir#0
+  ["llvm func arg attr type" "// RUN: mlir-opt %s -split-input-file -verify-diagnostics
+
+// Argument attributes
+
+// expected-error@below {{\"llvm.noalias\" attribute attached to non-pointer LLVM type}}
+llvm.func @invalid_noalias_arg_type(%0 : i32 {llvm.noalias})
+
+"
+   :section "\"llvm.noalias\" attribute attached to non-pointer LLVM type"]
+  ;; Dialect/LLVMIR/parameter-attrs-invalid.mlir#29
+  ["llvm func arg attr kind" "
+// expected-error@below {{\"llvm.preallocated\" should be a type attribute}}
+llvm.func @invalid_preallocated_attr_type(%0 : !llvm.ptr {llvm.preallocated})
+
+"
+   :section "\"llvm.preallocated\" should be a type attribute"]
+  ;; Dialect/LLVMIR/parameter-attrs-invalid.mlir#44
+  ["llvm func result attr" "
+// expected-error @below{{\"llvm.allocalign\" is not a valid result attribute}}
+llvm.func @allocalign_ret() -> (f32 {llvm.allocalign})
+
+"
+   :section "\"llvm.allocalign\" is not a valid result attribute"]
+  ;; Dialect/LLVMIR/nvvm.mlir#5
+  ["llvm func nvvm grid_constant" "
+// expected-error @below {{'\"nvvm.grid_constant\"' attribute requires the argument to also have attribute 'llvm.byval'}}
+llvm.func @kernel_func(%arg0: !llvm.ptr {nvvm.grid_constant}) attributes {nvvm.kernel} {
+  llvm.return
+}
+
+"
+   :section "'\"nvvm.grid_constant\"' attribute requires the argument to also have attribute 'llvm.byval'"]
+  ;; Target/LLVMIR/nvvmir-invalid.mlir#0
+  ["llvm func nvvm minctasm" "// RUN: mlir-translate -verify-diagnostics -split-input-file -mlir-to-llvmir %s
+
+// expected-error @below {{'\"nvvm.minctasm\"' attribute must be integer constant}}
+llvm.func @kernel_func() attributes {nvvm.kernel, nvvm.minctasm = \"foo\"} {
+  llvm.return
+}
+
+"
+   :section "'\"nvvm.minctasm\"' attribute must be integer constant"]
+  ;; Target/LLVMIR/nvvmir-invalid.mlir#2
+  ["llvm func nvvm reqntid" "
+// expected-error @below {{'\"nvvm.reqntid\"' attribute must be integer array with maximum 3 index}}
+llvm.func @kernel_func() attributes {nvvm.kernel, nvvm.reqntid = array<i32: 3, 4, 5, 6>} {
+  llvm.return
+}
+
+"
+   :section "'\"nvvm.reqntid\"' attribute must be integer array with maximum 3 index"]
+  ;; Target/LLVMIR/nvvmir-invalid.mlir#4
+  ["llvm func nvvm blocksareclusters" "
+// expected-error @below {{'\"nvvm.blocksareclusters\"' attribute must be used along with 'nvvm.reqntid' and 'nvvm.cluster_dim'}}
+llvm.func @kernel_func() attributes {nvvm.kernel, nvvm.blocksareclusters,
+                                     nvvm.cluster_dim = array<i32: 3, 5, 7>} {
+  llvm.return
+}
+
+"
+   :section "'\"nvvm.blocksareclusters\"' attribute must be used along with 'nvvm.reqntid' and 'nvvm.cluster_dim'"]
+  ;; Dialect/LLVMIR/invalid.mlir#17
+  ["llvm gep dynamic indices" "
+func.func @gep_too_few_dynamic(%base : !llvm.ptr) {
+  // expected-error@+1 {{expected as many dynamic indices as specified in 'rawConstantIndices'}}
+  %1 = \"llvm.getelementptr\"(%base) {elem_type = f32, rawConstantIndices = array<i32: -2147483648>} : (!llvm.ptr) -> !llvm.ptr
+}
+
+"
+   :section "expected as many dynamic indices as specified in 'rawConstantIndices'"]
+  ;; Dialect/LLVMIR/invalid.mlir#144
+  ["llvm gep struct index constant" "
+func.func @gep_struct_variable(%arg0: !llvm.ptr, %arg1: i32, %arg2: i32) {
+  // expected-error @below {{op expected index 1 indexing a struct to be constant}}
+  llvm.getelementptr %arg0[%arg1, %arg1] : (!llvm.ptr, i32, i32) -> !llvm.ptr, !llvm.struct<(i32)>
+  return
+}
+
+"
+   :section "op expected index 1 indexing a struct to be constant"]
+  ;; Dialect/LLVMIR/invalid.mlir#145
+  ["llvm gep struct bounds" "
+func.func @gep_out_of_bounds(%ptr: !llvm.ptr, %idx: i64) {
+  // expected-error @below {{index 2 indexing a struct is out of bounds}}
+  llvm.getelementptr %ptr[%idx, 1, 3] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.struct<(i32, struct<(i32, f32)>)>
+  return
+}
+
+"
+   :section "index 2 indexing a struct is out of bounds"]
+  ;; Dialect/LLVMIR/invalid.mlir#194
+  ["llvm gep not indexable" "
+llvm.func @foo(%arg: !llvm.ptr) {
+  // expected-error@+1 {{type '!llvm.ptr' cannot be indexed (index #1)}}
+  %0 = llvm.getelementptr %arg[0, 4] : (!llvm.ptr) -> !llvm.ptr, !llvm.ptr
+  llvm.return
+}
+
+"
+   :section "type '!llvm.ptr' cannot be indexed (index #1)"]
+  ;; Dialect/LLVMIR/invalid.mlir#213
+  ["llvm gep inbounds_flag" "
+llvm.func @gep_inbounds_flag_usage(%ptr: !llvm.ptr, %idx: i64) {
+  // expected-error@+1 {{'inbounds_flag' cannot be used directly}}
+  llvm.getelementptr inbounds_flag %ptr[%idx, 0, %idx] : (!llvm.ptr, i64, i64) -> !llvm.ptr, !llvm.struct<(array<10 x f32>)>
+  llvm.return
+}
+
+"
+   :section "'inbounds_flag' cannot be used directly"]
+  ;; Dialect/LLVMIR/invalid.mlir#219
+  ["llvm inline_asm musttail" "
+llvm.func @inlineAsmMustTail(%arg0: i32, %arg1 : !llvm.ptr) {
+  // expected-error@+1 {{op tail call kind 'musttail' is not supported}}
+  %8 = llvm.inline_asm tail_call_kind = <musttail> \"foo\", \"=r,=r,r\" %arg0 : (i32) -> !llvm.struct<(i8, i8)>
+  llvm.return
+}
+
+"
+   :section "op tail call kind 'musttail' is not supported"]
+  ;; Target/LLVMIR/llvmir-invalid.mlir#30
+  ["llvm masked gather" "
+llvm.func @masked_gather_intr_wrong_type_scalable(%ptrs : vector<7x!llvm.ptr>, %mask : vector<[7]xi1>) -> vector<[7]xf32> {
+  // expected-error @below{{expected operand #1 type to be 'vector<[7]x!llvm.ptr>'}}
+  %0 = llvm.intr.masked.gather %ptrs, %mask { alignment = 1: i32} : (vector<7x!llvm.ptr>, vector<[7]xi1>) -> vector<[7]xf32>
+  llvm.return %0 : vector<[7]xf32>
+}
+
+"
+   :section "expected operand #1 type to be 'vector<[7]x!llvm.ptr>'"]
+  ;; Target/LLVMIR/llvmir-invalid.mlir#32
+  ["llvm masked scatter" "
+llvm.func @masked_scatter_intr_wrong_type_scalable(%vec : vector<[7]xf32>, %ptrs : vector<7x!llvm.ptr>, %mask : vector<[7]xi1>) {
+  // expected-error @below{{expected operand #2 type to be 'vector<[7]x!llvm.ptr>'}}
+  llvm.intr.masked.scatter %vec, %ptrs, %mask { alignment = 1: i32} : vector<[7]xf32>, vector<[7]xi1> into vector<7x!llvm.ptr>
+  llvm.return
+}
+
+"
+   :section "expected operand #2 type to be 'vector<[7]x!llvm.ptr>'"]
+  ;; Dialect/LLVMIR/invalid.mlir#236
+  ["llvm sincos" "
+llvm.func @invalid_sincos_nonhomogeneous_return_type(%f: f32) -> () {
+  // expected-error@+1 {{op expected result type to be an homogeneous struct with two elements matching the operand type}}
+  llvm.intr.sincos(%f) : (f32) -> !llvm.struct<(f32, f64)>
+}
+
+"
+   :section "op expected result type to be an homogeneous struct with two elements matching the operand type"]
+  ;; Dialect/LLVMIR/invalid.mlir#109
+  ["llvm landingpad clause" "
+llvm.func @foo(i32) -> i32
+llvm.func @__gxx_personality_v0(...) -> i32
+
+llvm.func @bad_landingpad(%arg0: !llvm.ptr) -> i32 attributes { personality = @__gxx_personality_v0} {
+  %0 = llvm.mlir.constant(3 : i32) : i32
+  %1 = llvm.mlir.constant(2 : i32) : i32
+  %2 = llvm.invoke @foo(%1) to ^bb1 unwind ^bb2 : (i32) -> i32
+^bb1:  // pred: ^bb0
+  llvm.return %1 : i32
+^bb2:  // pred: ^bb0
+  // expected-error@+1 {{clause #0 is not a known constant - null, addressof, bitcast}}
+  %3 = llvm.landingpad cleanup (catch %1 : i32) (catch %arg0 : !llvm.ptr) : !llvm.struct<(ptr, i32)>
+  llvm.return %0 : i32
+}
+
+"
+   :section "clause #0 is not a known constant - null, addressof, bitcast"]
+  ;; Dialect/LLVMIR/invalid.mlir#110
+  ["llvm landingpad bitcast clause" "
+llvm.func @foo(i32) -> i32
+llvm.func @__gxx_personality_v0(...) -> i32
+
+llvm.func @caller(%arg0: i32) -> i32 attributes { personality = @__gxx_personality_v0} {
+  %0 = llvm.mlir.constant(1 : i32) : i32
+  %1 = llvm.alloca %0 x !llvm.ptr : (i32) -> !llvm.ptr
+  // expected-note@+1 {{global addresses expected as operand to bitcast used in clauses for landingpad}}
+  %2 = llvm.bitcast %1 : !llvm.ptr to !llvm.ptr
+  %3 = llvm.invoke @foo(%0) to ^bb1 unwind ^bb2 : (i32) -> i32
+^bb1: // pred: ^bb0
+  llvm.return %0 : i32
+^bb2: // pred: ^bb0
+  // expected-error@+1 {{constant clauses expected}}
+  %5 = llvm.landingpad (catch %2 : !llvm.ptr) : !llvm.struct<(ptr, i32)>
+  llvm.return %0 : i32
+}
+
+"
+   :section "constant clauses expected"]
+  ;; Dialect/LLVMIR/invalid.mlir#111
+  ["llvm landingpad empty" "
+llvm.func @foo(i32) -> i32
+llvm.func @__gxx_personality_v0(...) -> i32
+
+llvm.func @caller(%arg0: i32) -> i32 attributes { personality = @__gxx_personality_v0} {
+  %0 = llvm.mlir.constant(1 : i32) : i32
+  %1 = llvm.invoke @foo(%0) to ^bb1 unwind ^bb2 : (i32) -> i32
+^bb1: // pred: ^bb0
+  llvm.return %0 : i32
+^bb2: // pred: ^bb0
+  // expected-error@+1 {{landingpad instruction expects at least one clause or cleanup attribute}}
+  %2 = llvm.landingpad : !llvm.struct<(ptr, i32)>
+  llvm.return %0 : i32
+}
+
+"
+   :section "landingpad instruction expects at least one clause or cleanup attribute"]
+  ;; Dialect/LLVMIR/invalid.mlir#114
+  ["llvm landingpad personality" "
+llvm.func @foo(i32) -> i32
+
+llvm.func @caller(%arg0: i32) -> i32 {
+  %0 = llvm.mlir.constant(1 : i32) : i32
+  %1 = llvm.invoke @foo(%0) to ^bb1 unwind ^bb2 : (i32) -> i32
+^bb1: // pred: ^bb0
+  llvm.return %0 : i32
+^bb2: // pred: ^bb0
+  // expected-error@+1 {{llvm.landingpad needs to be in a function with a personality}}
+  %2 = llvm.landingpad cleanup : !llvm.struct<(ptr, i32)>
+  llvm.resume %2 : !llvm.struct<(ptr, i32)>
+}
+
+"
+   :section "llvm.landingpad needs to be in a function with a personality"]
+  ;; Target/LLVMIR/llvmir-invalid.mlir#38
+  ["llvm linker_options module" "
+llvm.func @foo() {
+  // expected-error @below{{must appear at the module level}}
+  llvm.linker_options [\"test\"]
+}
+
+"
+   :section "must appear at the module level"]
+  ;; Dialect/LLVMIR/invalid.mlir#19
+  ["llvm load syncscope" "
+func.func @load_syncscope(%ptr : !llvm.ptr) {
+  // expected-error@below {{expected syncscope to be null for non-atomic access}}
+  %1 = \"llvm.load\"(%ptr) {syncscope = \"singlethread\"} : (!llvm.ptr) -> (f32)
+}
+
+"
+   :section "expected syncscope to be null for non-atomic access"]
+  ;; Dialect/LLVMIR/invalid.mlir#20
+  ["llvm load ordering" "
+func.func @load_unsupported_ordering(%ptr : !llvm.ptr) {
+  // expected-error@below {{unsupported ordering 'release'}}
+  %1 = llvm.load %ptr atomic release {alignment = 4 : i64} : !llvm.ptr -> f32
+}
+
+"
+   :section "unsupported ordering 'release'"]
+  ;; Dialect/LLVMIR/invalid.mlir#23
+  ["llvm load type" "
+func.func @load_unsupported_type(%ptr : !llvm.ptr) {
+  // expected-error@below {{unsupported type 'i33' for atomic access}}
+  %1 = llvm.load %ptr atomic monotonic {alignment = 16 : i64} : !llvm.ptr -> i33
+}
+
+"
+   :section "unsupported type 'i33' for atomic access"]
+  ;; Dialect/LLVMIR/invalid.mlir#24
+  ["llvm load alignment" "
+func.func @load_unaligned_atomic(%ptr : !llvm.ptr) {
+  // expected-error@below {{expected alignment for atomic access}}
+  %1 = llvm.load %ptr atomic monotonic : !llvm.ptr -> f32
+}
+
+"
+   :section "expected alignment for atomic access"]
+  ;; Dialect/LLVMIR/dereferenceable-invalid.mlir#0
+  ["llvm load dereferenceable" "// RUN: mlir-opt --allow-unregistered-dialect -split-input-file -verify-diagnostics %s
+
+llvm.func @deref(%arg0: !llvm.ptr) {
+    // expected-error @below {{op expected op to return a single LLVM pointer type}}
+    %0 = llvm.load %arg0 dereferenceable<bytes = 8> {alignment = 8 : i64} : !llvm.ptr -> i64
+    llvm.return
+}
+"
+   :section "op expected op to return a single LLVM pointer type"]
+  ;; Dialect/LLVMIR/invalid.mlir#26
+  ["llvm store ordering" "
+func.func @store_unsupported_ordering(%val : f32, %ptr : !llvm.ptr) {
+  // expected-error@below {{unsupported ordering 'acquire'}}
+  llvm.store %val, %ptr atomic acquire {alignment = 4 : i64} : f32, !llvm.ptr
+}
+
+"
+   :section "unsupported ordering 'acquire'"]
+  ;; Dialect/LLVMIR/invalid.mlir#29
+  ["llvm store type" "
+func.func @store_unsupported_type(%val : i48, %ptr : !llvm.ptr) {
+  // expected-error@below {{unsupported type 'i48' for atomic access}}
+  llvm.store %val, %ptr atomic monotonic {alignment = 16 : i64} : i48, !llvm.ptr
+}
+
+"
+   :section "unsupported type 'i48' for atomic access"]
+  ;; Dialect/LLVMIR/invalid.mlir#200
+  ["llvm alias type" "
+llvm.mlir.global external @x(42 : i32) : i32
+
+// expected-error@+1 {{expects type to be a valid element type for an LLVM global alias}}
+llvm.mlir.alias external @y : !llvm.label {
+  %0 = llvm.mlir.addressof @x : !llvm.ptr
+  llvm.return %0 : !llvm.ptr
+}
+
+"
+   :section "expects type to be a valid element type for an LLVM global alias"]
+  ;; Dialect/LLVMIR/invalid.mlir#201
+  ["llvm alias linkage" "
+llvm.mlir.global external @x(42 : i32) : i32
+
+// expected-error@+1 {{linkage not supported in aliases, available options}}
+llvm.mlir.alias appending @y2 : i32 {
+  %0 = llvm.mlir.addressof @x : !llvm.ptr
+  llvm.return %0 : !llvm.ptr
+}
+
+"
+   :section "linkage not supported in aliases, available options"]
+  ;; Dialect/LLVMIR/invalid.mlir#202
+  ["llvm alias return" "
+// expected-error@+1 {{initializer region must always return a pointer}}
+llvm.mlir.alias external @y3 : i32 {
+  %c = llvm.mlir.constant(42 : i64) : i64
+  llvm.return %c : i64
+}
+
+"
+   :section "initializer region must always return a pointer"]
+  ;; Dialect/LLVMIR/invalid.mlir#203
+  ["llvm alias side effects" "
+llvm.mlir.global external @x(42 : i32) : i32
+
+llvm.mlir.alias external @y4 : i32 {
+  %0 = llvm.mlir.addressof @x : !llvm.ptr
+  // expected-error@+1 {{ops with side effects are not allowed in alias initializers}}
+  %2 = llvm.load %0 : !llvm.ptr -> i32
+  llvm.return %0 : !llvm.ptr
+}
+
+"
+   :section "ops with side effects are not allowed in alias initializers"]
+  ;; Dialect/LLVMIR/invalid.mlir#204
+  ["llvm alias addressof space" "
+llvm.mlir.global external @x(42 : i32) : i32
+
+llvm.mlir.alias external @y5 : i32 {
+  // expected-error@+1 {{pointer address space must match address space}}
+  %0 = llvm.mlir.addressof @x : !llvm.ptr<4>
+  llvm.return %0 : !llvm.ptr<4>
+}
+
+"
+   :section "pointer address space must match address space"]
+  ;; Dialect/LLVMIR/invalid.mlir#47
+  ["llvm constant kind" "
+func.func @constant_wrong_type() {
+  // expected-error@+1 {{only supports integer, float, string or elements attributes}}
+  llvm.mlir.constant(@constant_wrong_type) : !llvm.ptr
+}
+
+"
+   :section "only supports integer, float, string or elements attributes"]
+  ;; Dialect/LLVMIR/invalid.mlir#48
+  ["llvm constant string" "
+func.func @constant_wrong_type_string() {
+  // expected-error@below {{expected array type of 3 i8 elements for the string constant}}
+  llvm.mlir.constant(\"foo\") : !llvm.ptr
+}
+
+"
+   :section "expected array type of 3 i8 elements for the string constant"]
+  ;; Dialect/LLVMIR/invalid.mlir#50
+  ["llvm constant struct" "
+llvm.func @array_attribute_two_different_types() -> !llvm.struct<(f64, f64)> {
+  // expected-error @+1 {{struct element at index 1 is of wrong type}}
+  %0 = llvm.mlir.constant([1.0 : f64, 1.0 : f32]) : !llvm.struct<(f64, f64)>
+  llvm.return %0 : !llvm.struct<(f64, f64)>
+}
+
+"
+   :section "struct element at index 1 is of wrong type"]
+  ;; Dialect/LLVMIR/invalid.mlir#55
+  ["llvm constant elements" "
+llvm.func @const_wrong_number_of_elements() -> vector<5xf64> {
+  // expected-error @+1{{type and attribute have a different number of elements: 5 vs. 2}}
+  %0 = llvm.mlir.constant(dense<[1.0, 1.0]> : tensor<2xf64>) : vector<5xf64>
+  llvm.return %0 : vector<5xf64>
+}
+
+"
+   :section "type and attribute have a different number of elements: 5 vs. 2"]
+  ;; Dialect/LLVMIR/invalid.mlir#56
+  ["llvm constant scalable" "
+llvm.func @scalable_vec_requires_splat() -> vector<[4]xf64> {
+  // expected-error @+1{{scalable vector type requires a splat attribute}}
+  %0 = llvm.mlir.constant(dense<[1.0, 1.0, 2.0, 2.0]> : tensor<4xf64>) : vector<[4]xf64>
+  llvm.return %0 : vector<[4]xf64>
+}
+
+
+"
+   :section "scalable vector type requires a splat attribute"]
+  ;; Dialect/LLVMIR/invalid.mlir#59
+  ["llvm constant float semantics" "
+llvm.func @float_attr_and_type_required_same() -> f16 {
+  // expected-error @below{{attribute and type have different float semantics}}
+  %cst = llvm.mlir.constant(1.0 : bf16) : f16
+  llvm.return %cst : f16
+}
+
+"
+   :section "attribute and type have different float semantics"]
+  ;; Dialect/LLVMIR/invalid.mlir#61
+  ["llvm constant float width" "
+llvm.func @incompatible_integer_type_for_float_attr() -> i32 {
+  // expected-error @below{{expected integer type of width 16}}
+  %cst = llvm.mlir.constant(1.0 : f16) : i32
+  llvm.return %cst : i32
+}
+
+"
+   :section "expected integer type of width 16"]
+  ;; Dialect/LLVMIR/invalid.mlir#168
+  ["llvm constant target" "
+func.func @invalid_target_ext_constant() {
+  // expected-error@+1 {{does not support target extension type.}}
+  %0 = llvm.mlir.constant(0 : index) : !llvm.target<\"spirv.Event\">
+  llvm.return
+}
+
+"
+   :section "does not support target extension type."]
+  ;; Dialect/LLVMIR/invalid.mlir#215
+  ["llvm constant nested array" "
+llvm.mlir.global @bad_struct_array_init_nesting() : !llvm.array<1x!llvm.array<1x!llvm.array<1x!llvm.struct<(i32)>>>> {
+  // expected-error@below {{'llvm.mlir.constant' op nested attribute for sub-array in dimension 1 at index 0 must be a zero, or undef, or array attribute}}
+  %0 = llvm.mlir.constant([[1 : i32]]) : !llvm.array<1x!llvm.array<1x!llvm.array<1x!llvm.struct<(i32)>>>>
+  llvm.return %0 : !llvm.array<1x!llvm.array<1x!llvm.array<1x!llvm.struct<(i32)>>>>
+}
+
+"
+   :section "'llvm.mlir.constant' op nested attribute for sub-array in dimension 1 at index 0 must be a zero, or undef, or array attribute"]
+  ;; Dialect/LLVMIR/invalid.mlir#218
+  ["llvm constant pointer array" "
+llvm.mlir.global internal constant @bad_ptr_array_attr_leaf() : !llvm.array<2 x ptr> {
+  // expected-error@below {{pointer array element at index 0 must be a flat symbol reference, zero, undef, or poison}}
+  %0 = llvm.mlir.constant([1 : i32, @s0]) : !llvm.array<2 x ptr>
+  llvm.return %0 : !llvm.array<2 x ptr>
+}
+
+llvm.mlir.global private constant @s0(\"a\\00\") {addr_space = 0 : i32} : !llvm.array<2 x i8>
+
+"
+   :section "pointer array element at index 0 must be a flat symbol reference, zero, undef, or poison"]
+  ;; Dialect/LLVMIR/global.mlir#3
+  ["llvm global type" "
+// expected-error @+1 {{expects type to be a valid element type for an LLVM global}}
+llvm.mlir.global internal constant @constant(37.0) : !llvm.label
+
+"
+   :section "expects type to be a valid element type for an LLVM global"]
+  ;; Dialect/LLVMIR/global.mlir#6
+  ["llvm global symbol parent" "
+func.func @foo() {
+  // expected-error @+1 {{op symbol's parent must have the SymbolTable trait}}
+  llvm.mlir.global internal @bar(42) : i32
+
+  return
+}
+
+"
+   :section "op symbol's parent must have the SymbolTable trait"]
+  ;; Dialect/LLVMIR/global.mlir#7
+  ["llvm global string" "
+// expected-error @+1 {{requires an i8 array type of the length equal to that of the string}}
+llvm.mlir.global internal constant @string(\"foobar\") : !llvm.array<42 x i8>
+
+"
+   :section "requires an i8 array type of the length equal to that of the string"]
+  ;; Dialect/LLVMIR/global.mlir#14
+  ["llvm global initializer type" "
+// expected-error @+1 {{'llvm.mlir.global' op initializer region type 'i64' does not match global type 'i32'}}
+llvm.mlir.global internal @g() : i32 {
+  %c = llvm.mlir.constant(42 : i64) : i64
+  llvm.return %c : i64
+}
+
+"
+   :section "'llvm.mlir.global' op initializer region type 'i64' does not match global type 'i32'"]
+  ;; Dialect/LLVMIR/global.mlir#15
+  ["llvm global value and region" "
+// expected-error @+1 {{'llvm.mlir.global' op cannot have both initializer value and region}}
+llvm.mlir.global internal @g(43 : i64) : i64 {
+  %c = llvm.mlir.constant(42 : i64) : i64
+  llvm.return %c : i64
+}
+
+"
+   :section "'llvm.mlir.global' op cannot have both initializer value and region"]
+  ;; Dialect/LLVMIR/global.mlir#22
+  ["llvm global target ext" "
+// expected-error @+1 {{global with target extension type can only be initialized with zero-initializer}}
+llvm.mlir.global @target_fail(0 : i64) : !llvm.target<\"spirv.Image\", i32, 0>
+
+"
+   :section "global with target extension type can only be initialized with zero-initializer"]
+  ;; Dialect/LLVMIR/invalid.mlir#120
+  ["llvm global common" "
+// expected-error@below {{expected zero value for 'common' linkage}}
+llvm.mlir.global common @non_zero_global_common_linkage(42 : i32) : i32
+
+"
+   :section "expected zero value for 'common' linkage"]
+  ;; Dialect/LLVMIR/invalid.mlir#147
+  ["llvm global side effects" "
+llvm.mlir.global internal @side_effecting_global() : !llvm.struct<(i8)> {
+  %0 = llvm.mlir.constant(1 : i64) : i64
+  // expected-error@below {{ops with side effects not allowed in global initializers}}
+  %1 = llvm.alloca %0 x !llvm.struct<(i8)> : (i64) -> !llvm.ptr
+  %2 = llvm.load %1 : !llvm.ptr -> !llvm.struct<(i8)>
+  llvm.return %2 : !llvm.struct<(i8)>
+}
+
+"
+   :section "ops with side effects not allowed in global initializers"]
+  ;; Target/LLVMIR/llvmir-invalid.mlir#39
+  ["llvm global module level" "
+llvm.func @foo() {
+  // expected-error @below{{must appear at the module level}}
+  llvm.module_flags [#llvm.mlir.module_flag<error, \"wchar_size\", 4>]
+}
+
+"
+   :section "must appear at the module level"]
+  ;; Dialect/LLVMIR/global.mlir#12
+  ["llvm addressof symbol" "
+func.func @foo() {
+  // expected-error @+1 {{must reference a global defined by 'llvm.mlir.global'}}
+  llvm.mlir.addressof @foo : !llvm.ptr
+  llvm.return
+}
+
+"
+   :section "must reference a global defined by 'llvm.mlir.global'"]
+  ;; Dialect/LLVMIR/global.mlir#16
+  ["llvm addressof space" "
+llvm.mlir.global internal @g(32 : i64) {addr_space = 3: i32} : i64
+func.func @mismatch_addr_space_implicit_global() {
+  // expected-error @+1 {{pointer address space must match address space of the referenced global}}
+  llvm.mlir.addressof @g : !llvm.ptr
+  llvm.return
+}
+
+"
+   :section "pointer address space must match address space of the referenced global"]
+  ;; Dialect/LLVMIR/invalid.mlir#1
+  ["llvm global_ctors counts" "
+llvm.func @ctor() {
+  llvm.return
+}
+
+// expected-error@+1{{ctors, priorities, and data must have the same number of elements}}
+llvm.mlir.global_ctors ctors = [@ctor], priorities = [], data = [#llvm.zero]
+
+"
+   :section "ctors, priorities, and data must have the same number of elements"]
+  ;; Dialect/LLVMIR/invalid.mlir#2
+  ["llvm global_dtors counts" "
+llvm.func @dtor() {
+  llvm.return
+}
+
+// expected-error@+1{{dtors, priorities, and data must have the same number of elements}}
+llvm.mlir.global_dtors dtors = [@dtor], priorities = [0 : i32, 32767 : i32], data = [#llvm.zero]
+
+"
+   :section "dtors, priorities, and data must have the same number of elements"]
+  ;; Dialect/LLVMIR/invalid.mlir#3
+  ["llvm global_ctors symbol" "
+// expected-error@+1{{'ctor' does not reference a valid LLVM function}}
+llvm.mlir.global_ctors ctors = [@ctor], priorities = [0 : i32], data = [#llvm.zero]
+
+"
+   :section "'ctor' does not reference a valid LLVM function"]
+  ;; Dialect/LLVMIR/invalid.mlir#4
+  ["llvm global_dtors definition" "
+llvm.func @dtor()
+
+// expected-error@+1{{'dtor' does not have a definition}}
+llvm.mlir.global_dtors dtors = [@dtor], priorities = [0 : i32], data = [#llvm.zero]
+
+"
+   :section "'dtor' does not have a definition"]
+  ;; Dialect/LLVMIR/invalid.mlir#5
+  ["llvm global_ctors data" "
+llvm.func @dtor() {
+  llvm.return
+}
+
+// expected-error@+1{{data element must be symbol or #llvm.zero}}
+llvm.mlir.global_dtors dtors = [@dtor], priorities = [0 : i32], data = [0 : i32]
+
+////////////////////////////////////////////////////////////////////////////////
+
+// Check that parser errors are properly produced and do not crash the compiler.
+
+"
+   :section "data element must be symbol or #llvm.zero"]
+  ;; Dialect/LLVMIR/invalid.mlir#232
+  ["llvm ifunc definition" "
+llvm.func external @resolve_foo() -> !llvm.ptr attributes {dso_local}
+// expected-error@+1 {{'llvm.mlir.ifunc' op resolver must be a definition}}
+llvm.mlir.ifunc external @foo : !llvm.func<void (ptr, i32)>, !llvm.ptr @resolve_foo {dso_local}
+
+"
+   :section "'llvm.mlir.ifunc' op resolver must be a definition"]
+  ;; Dialect/LLVMIR/invalid.mlir#233
+  ["llvm ifunc resolver" "
+llvm.mlir.global external @resolve_foo() : !llvm.ptr
+// expected-error@+1 {{'llvm.mlir.ifunc' op must have a function resolver}}
+llvm.mlir.ifunc external @foo : !llvm.func<void (ptr, i32)>, !llvm.ptr @resolve_foo {dso_local}
+
+"
+   :section "'llvm.mlir.ifunc' op must have a function resolver"]
+  ;; Dialect/LLVMIR/invalid.mlir#234
+  ["llvm ifunc linkage" "
+llvm.func external @resolve_foo() -> !llvm.ptr
+// expected-error@+1 {{'llvm.mlir.ifunc' op 'common' linkage not supported in ifuncs}}
+llvm.mlir.ifunc common @foo : !llvm.func<void (ptr, i32)>, !llvm.ptr @resolve_foo {dso_local}
+
+"
+   :section "'llvm.mlir.ifunc' op 'common' linkage not supported in ifuncs"]
+  ;; Dialect/LLVMIR/invalid.mlir#167
+  ["llvm zero target ext" "
+func.func @invalid_target_ext_constant_unsupported() {
+  // expected-error@+1 {{target extension type does not support zero-initializer}}
+  %0 = llvm.mlir.zero : !llvm.target<\"invalid_constant\">
+  llvm.return
+}
+
+"
+   :section "target extension type does not support zero-initializer"]
+  ;; Dialect/LLVMIR/invalid.mlir#205
+  ["llvm module_flags value" "
+module {
+  llvm.func @foo()
+
+  // expected-error@below {{only integer, integer-like dialect attributes, string, and string-array values are currently supported for unknown key '\"yolo\"'}}
+  llvm.module_flags [#llvm.mlir.module_flag<error, \"yolo\", @foo>]
+}
+
+"
+   :section "only integer, integer-like dialect attributes, string, and string-array values are currently supported for unknown key '\"yolo\"'"]
+  ;; Dialect/LLVMIR/invalid.mlir#206
+  ["llvm module_flags unique" "
+module {
+  // expected-error@below {{expected module flag key 'amdgpu.buffer.oob.mode' to be unique for non-require flags}}
+  llvm.module_flags [#rocdl.buffer_oob_mode_flag<any>,
+                     #llvm.mlir.module_flag<max, \"amdgpu.buffer.oob.mode\",
+                                            #rocdl.buffer_oob_mode<strict>>]
+}
+
+"
+   :section "expected module flag key 'amdgpu.buffer.oob.mode' to be unique for non-require flags"]
+  ;; Dialect/LLVMIR/invalid.mlir#207
+  ["llvm module_flags cg profile" "
+module {
+  // expected-error@below {{'CG Profile' key expects an array of '#llvm.cgprofile_entry'}}
+  llvm.module_flags [#llvm.mlir.module_flag<append, \"CG Profile\", [
+    \"yo\"
+  ]>]
+}
+
+"
+   :section "'CG Profile' key expects an array of '#llvm.cgprofile_entry'"]
+  ;; Target/LLVMIR/llvmir-invalid.mlir#40
+  ["llvm module_flags kind" "
+module attributes {} {
+  // expected-error @below{{expected a module flag attribute}}
+  llvm.module_flags [4 : i32]
+}
+
+"
+   :section "expected a module flag attribute"]
+  ;; Dialect/LLVMIR/invalid.mlir#240
+  ["llvm ptrtoaddr default" "
+llvm.func @too_narrow_ptr_to_addr(%arg0 : !llvm.ptr) -> () {
+  // expected-error@+1 {{'llvm.ptrtoaddr' op bit-width of integer result type 'i32' must match the pointer bitwidth (64) specified in the datalayout}}
+  %0 = llvm.ptrtoaddr %arg0 : !llvm.ptr to i32
+}
+
+"
+   :section "'llvm.ptrtoaddr' op bit-width of integer result type 'i32' must match the pointer bitwidth (64) specified in the datalayout"]
+  ;; Dialect/LLVMIR/invalid.mlir#241
+  ["llvm ptrtoaddr dl_spec" "
+module attributes { dlti.dl_spec = #dlti.dl_spec<
+  #dlti.dl_entry<!llvm.ptr, dense<[32, 32, 64]> : vector<3xi64>>
+>} {
+  llvm.func @too_narrow_ptr_to_addr(%arg0 : !llvm.ptr) -> () {
+    // expected-error@+1 {{'llvm.ptrtoaddr' op bit-width of integer result type 'i64' must match the pointer bitwidth (32) specified in the datalayout}}
+    %0 = llvm.ptrtoaddr %arg0 : !llvm.ptr to i64
+  }
+}
+
+"
+   :section "'llvm.ptrtoaddr' op bit-width of integer result type 'i64' must match the pointer bitwidth (32) specified in the datalayout"]
+  ;; Dialect/LLVMIR/invalid.mlir#44
+  ["llvm return no operands" "
+llvm.func @void_func_result(%arg0: i32) {
+  // expected-error@below {{expected no operands}}
+  // expected-note@above {{when returning from function}}
+  llvm.return %arg0: i32
+}
+
+"
+   :section "expected no operands"]
+  ;; Dialect/LLVMIR/invalid.mlir#45
+  ["llvm return one operand" "
+llvm.func @non_void_func_no_result() -> i32 {
+  // expected-error@below {{expected 1 operand}}
+  // expected-note@above {{when returning from function}}
+  llvm.return
+}
+
+"
+   :section "expected 1 operand"]
+  ;; Dialect/LLVMIR/invalid.mlir#46
+  ["llvm return mismatch" "
+llvm.func @func_result_mismatch(%arg0: f32) -> i32 {
+  // expected-error@below {{mismatching result types}}
+  // expected-note@above {{when returning from function}}
+  llvm.return %arg0 : f32
+}
+
+"
+   :section "mismatching result types"]
+  ;; Dialect/LLVMIR/invalid.mlir#172
+  ["llvm sext width" "
+func.func @invalid_zext_target_size_equal(%arg: i32)  {
+  // expected-error@+1 {{integer width of the output type is smaller or equal to the integer width of the input type}}
+  %0 = llvm.zext %arg : i32 to i32
+}
+
+"
+   :section "integer width of the output type is smaller or equal to the integer width of the input type"]
+  ;; Dialect/LLVMIR/invalid.mlir#175
+  ["llvm zext shape" "
+func.func @invalid_zext_target_shape(%arg: vector<1xi32>)  {
+  // expected-error@+1 {{input and output vectors are of incompatible shape}}
+  %0 = llvm.zext %arg : vector<1xi32> to vector<2xi64>
+}
+
+"
+   :section "input and output vectors are of incompatible shape"]
+  ;; Dialect/LLVMIR/invalid.mlir#176
+  ["llvm zext int to vector" "
+func.func @invalid_zext_target_type(%arg: i32)  {
+  // expected-error@+1 {{input type is an integer but output type is a vector}}
+  %0 = llvm.zext %arg : i32 to vector<1xi64>
+}
+
+"
+   :section "input type is an integer but output type is a vector"]
+  ;; Dialect/LLVMIR/invalid.mlir#146
+  ["llvm shufflevector scalable" "
+func.func @non_splat_shuffle_on_scalable_vector(%arg0: vector<[4]xf32>) {
+  // expected-error@below {{expected a splat operation for scalable vectors}}
+  %0 = llvm.shufflevector %arg0, %arg0 [0, 0, 0, 1] : vector<[4]xf32>
+  return
+}
+
+"
+   :section "expected a splat operation for scalable vectors"]
+  ;; Dialect/LLVMIR/invalid.mlir#118
+  ["llvm switch weights" "
+func.func @switch_wrong_number_of_weights(%arg0 : i32) {
+  // expected-error@+1 {{expects number of branch weights to match number of successors: 3 vs 2}}
+  llvm.switch %arg0 : i32, ^bb1 [
+    42: ^bb2(%arg0, %arg0 : i32, i32)
+  ] {branch_weights = array<i32: 13, 17, 19>}
+
+^bb1: // pred: ^bb0
+  llvm.return
+
+^bb2(%1: i32, %2: i32): // pred: ^bb0
+  llvm.return
+}
+
+"
+   :section "expects number of branch weights to match number of successors: 3 vs 2"]
+  ;; Dialect/LLVMIR/invalid.mlir#119
+  ["llvm switch case type" "
+func.func @switch_case_type_mismatch(%arg0 : i64) {
+  // expected-error@below {{expects case value type to match condition value type}}
+  \"llvm.switch\"(%arg0)[^bb1, ^bb2] <{case_operand_segments = array<i32: 0>, case_values = dense<42> : vector<1xi32>, operandSegmentSizes = array<i32: 1, 0, 0>}> : (i64) -> ()
+^bb1: // pred: ^bb0
+  llvm.return
+^bb2: // pred: ^bb0
+  llvm.return
+}
+
+"
+   :section "expects case value type to match condition value type"]
+  ;; Target/LLVMIR/llvmir-invalid.mlir#48
+  ["llvm cond_br weights" "
+llvm.func @invoke_branch_weights_callee()
+llvm.func @__gxx_personality_v0(...) -> i32
+
+llvm.func @invoke_branch_weights() -> i32 attributes {personality = @__gxx_personality_v0} {
+  %0 = llvm.mlir.constant(1 : i32) : i32
+  // expected-error @below{{expects number of branch weights to match number of successors: 1 vs 2}}
+  llvm.invoke @invoke_branch_weights_callee() to ^bb2 unwind ^bb1 {branch_weights = array<i32 : 42>} : () -> ()
+^bb1:  // pred: ^bb0
+  %1 = llvm.landingpad cleanup : !llvm.struct<(ptr, i32)>
+  llvm.br ^bb2
+^bb2:  // 2 preds: ^bb0, ^bb1
+  llvm.return %0 : i32
+}
+"
+   :section "expects number of branch weights to match number of successors: 1 vs 2"]
+  ;; Target/LLVMIR/llvmir-invalid.mlir#45
+  ["llvm dso_local_equivalent alias" "
+llvm.mlir.global external @zed(42 : i32) : i32
+
+llvm.mlir.alias external @foo : i32 {
+  %0 = llvm.mlir.addressof @zed : !llvm.ptr
+  llvm.return %0 : !llvm.ptr
+}
+
+llvm.func @call_alias_func() {
+  // expected-error @below{{'llvm.dso_local_equivalent' op must reference an alias to a function}}
+  %0 = llvm.dso_local_equivalent @foo : !llvm.ptr
+  llvm.call %0() : !llvm.ptr, () -> (i32)
+  llvm.return
+}
+
+"
+   :section "'llvm.dso_local_equivalent' op must reference an alias to a function"]
+  ;; Target/LLVMIR/llvmir-invalid.mlir#47
+  ["llvm dso_local_equivalent extern_weak" "
+llvm.mlir.global external constant @const() {addr_space = 0 : i32, dso_local} : i32 {
+  %0 = llvm.mlir.addressof @const : !llvm.ptr
+  %1 = llvm.ptrtoint %0 : !llvm.ptr to i64
+  // expected-error @below{{'llvm.dso_local_equivalent' op target function with 'extern_weak' linkage not allowed}}
+  %2 = llvm.dso_local_equivalent @extern_func : !llvm.ptr
+  %3 = llvm.ptrtoint %2 : !llvm.ptr to i64
+  %4 = llvm.sub %3, %1 : i64
+  %5 = llvm.trunc %4 : i64 to i32
+  llvm.return %5 : i32
+}
+
+llvm.func extern_weak @extern_func()
+
+"
+   :section "'llvm.dso_local_equivalent' op target function with 'extern_weak' linkage not allowed"]
+  ;; written here: Dialect/LLVMIR/invalid.mlir#198 (@wrong_number_of_bundle_types_intrin), the intrinsic renamed
+  ["llvm call_intrinsic name" "
+llvm.func @intrin_name(%arg0: i32) -> i32 {
+  // expected-error@+1 {{intrinsic name must start with 'llvm.'}}
+  %1 = llvm.call_intrinsic \"riscv.sha256sig0\"(%arg0) : (i32) -> (i32)
+  llvm.return %1 : i32
+}
+"
+   :section "intrinsic name must start with 'llvm.'"]
+  ;; written here: Dialect/LLVMIR/roundtrip.mlir's @test_assume_intr_with_opbundles, generic, a tag too many
+  ["llvm assume bundle tags" "
+llvm.func @assume_bundle_tags(%arg0 : !llvm.ptr) {
+  %0 = llvm.mlir.constant(1 : i1) : i1
+  %1 = llvm.mlir.constant(2 : i32) : i32
+  // expected-error@+1 {{expected 1 operand bundle tags, but actually got 2}}
+  \"llvm.intr.assume\"(%0, %1) <{op_bundle_sizes = array<i32: 1>, op_bundle_tags = [\"tag1\", \"tag2\"]}> : (i1, i32) -> ()
+  llvm.return
+}
+"
+   :section "expected 1 operand bundle tags, but actually got 2"]
+  ;; written here: Dialect/LLVMIR/invalid.mlir#112, the unwind block's landingpad after another op
+  ["llvm invoke unwind landingpad" "
+llvm.func @foo(i32) -> i32
+llvm.func @__gxx_personality_v0(...) -> i32
+
+llvm.func @caller(%arg0: i32) -> i32 attributes { personality = @__gxx_personality_v0} {
+  %0 = llvm.mlir.constant(1 : i32) : i32
+  // expected-error@+1 {{first operation in unwind destination should be a llvm.landingpad operation}}
+  %1 = llvm.invoke @foo(%0) to ^bb1 unwind ^bb2 : (i32) -> i32
+^bb1: // pred: ^bb0
+  llvm.return %0 : i32
+^bb2: // pred: ^bb0
+  %3 = llvm.mlir.constant(2 : i32) : i32
+  %2 = llvm.landingpad cleanup : !llvm.struct<(ptr, i32)>
+  llvm.return %0 : i32
+}
+"
+   :section "first operation in unwind destination should be a llvm.landingpad operation"]
+  ;; Dialect/LLVMIR/global.mlir#18
+  ["llvm valid global ctors" "
+llvm.func @ctor() {
+  llvm.return
+}
+
+// CHECK: llvm.mlir.global_ctors ctors = [@ctor], priorities = [0 : i32], data = [#llvm.zero]
+llvm.mlir.global_ctors ctors = [@ctor], priorities = [0 : i32], data = [#llvm.zero]
+
+"
+   :section nil]
+  ;; Dialect/LLVMIR/global.mlir#21
+  ["llvm valid target ext globals" "
+// CHECK: llvm.mlir.global external @target_ext() {addr_space = 0 : i32} : !llvm.target<\"spirv.Image\", i32, 0>
+llvm.mlir.global @target_ext() : !llvm.target<\"spirv.Image\", i32, 0>
+
+// CHECK:       llvm.mlir.global external @target_ext_init() {addr_space = 0 : i32} : !llvm.target<\"spirv.Image\", i32, 0>
+// CHECK-NEXT:    %0 = llvm.mlir.zero : !llvm.target<\"spirv.Image\", i32, 0>
+// CHECK-NEXT:    llvm.return %0 : !llvm.target<\"spirv.Image\", i32, 0>
+// CHECK-NEXT:  }
+llvm.mlir.global @target_ext_init() : !llvm.target<\"spirv.Image\", i32, 0> {
+  %0 = llvm.mlir.zero : !llvm.target<\"spirv.Image\", i32, 0>
+  llvm.return %0 : !llvm.target<\"spirv.Image\", i32, 0>
+}
+
+"
+   :section nil]
+  ;; Dialect/LLVMIR/comdat.mlir#0
+  ["llvm valid comdat" "// RUN: mlir-opt -split-input-file -verify-diagnostics %s | FileCheck %s
+
+// CHECK: llvm.comdat @__llvm_comdat
+llvm.comdat @__llvm_comdat {
+  // CHECK: llvm.comdat_selector @any_comdat any
+  llvm.comdat_selector @any_comdat any
+  // CHECK: llvm.comdat_selector @exactmatch_comdat exactmatch
+  llvm.comdat_selector @exactmatch_comdat exactmatch
+  // CHECK: llvm.comdat_selector @largest_comdat largest
+  llvm.comdat_selector @largest_comdat largest
+  // CHECK: llvm.comdat_selector @nodeduplicate_comdat nodeduplicate
+  llvm.comdat_selector @nodeduplicate_comdat nodeduplicate
+  // CHECK: llvm.comdat_selector @samesize_comdat samesize
+  llvm.comdat_selector @samesize_comdat samesize
+}
+"
+   :section nil]
+  ;; Dialect/LLVMIR/mem2reg.mlir#12
+  ["llvm valid invoke landingpad" "
+// CHECK: llvm.func @landing_pad
+// CHECK-NOT: = llvm.alloca
+llvm.func @landing_pad() -> i32 attributes {personality = @__gxx_personality_v0} {
+  // CHECK-NOT: = llvm.alloca
+  // CHECK: %[[UNDEF:.*]] = llvm.mlir.undef : i32
+  // CHECK-NOT: = llvm.alloca
+  %0 = llvm.mlir.constant(1 : i32) : i32
+  %1 = llvm.alloca %0 x i32 {alignment = 4 : i64} : (i32) -> !llvm.ptr
+  // CHECK: %[[V2:.*]] = llvm.invoke
+  %2 = llvm.invoke @landing_padf() to ^bb1 unwind ^bb3 : () -> i32
+// CHECK: ^{{.*}}:
+^bb1:// pred: ^bb0
+  llvm.store %2, %1 {alignment = 4 : i64} : i32, !llvm.ptr
+  // CHECK: llvm.br ^[[BB2:.*]](%[[V2]] : i32)
+  llvm.br ^bb2
+// CHECK: ^[[BB2]]([[V3:.*]]: i32):
+^bb2:// 2 preds: ^bb1, ^bb3
+  %3 = llvm.load %1 {alignment = 4 : i64} : !llvm.ptr -> i32
+  // CHECK: llvm.return [[V3]] : i32
+  llvm.return %3 : i32
+// CHECK: ^{{.*}}:
+^bb3:// pred: ^bb0
+  %4 = llvm.landingpad cleanup : !llvm.struct<(ptr, i32)>
+  // CHECK: llvm.br ^[[BB2:.*]](%[[UNDEF]] : i32)
+  llvm.br ^bb2
+}
+llvm.func @landing_padf() -> i32
+llvm.func @__gxx_personality_v0(...) -> i32
+
+"
+   :section nil]
+  ;; Dialect/LLVMIR/canonicalize.mlir#13
+  ["llvm valid sparse constant" "
+// CHECK-LABEL: fold_extract_sparse
+llvm.func @fold_extract_sparse() -> f32 {
+  // CHECK-NOT: extractvalue
+  // CHECK-DAG: %[[C0:.*]] = llvm.mlir.constant(0.000000e+00 : f32)
+  // CHECK-DAG: %[[C42:.*]] = llvm.mlir.constant(4.200000e+01 : f32)
+  %0 = llvm.mlir.constant(sparse<[0], [4.2e+01]> : tensor<4xf32>) : !llvm.array<4 x f32>
+  %1 = llvm.extractvalue %0[0] : !llvm.array<4 x f32>
+  %2 = llvm.extractvalue %0[1] : !llvm.array<4 x f32>
+  // CHECK: llvm.fadd %[[C42]], %[[C0]]
+  %3 = llvm.fadd %1, %2 : f32
+  llvm.return %3 : f32
+}
+
+"
+   :section nil]
+  ;; Dialect/LLVMIR/func.mlir#0
+  ["llvm valid func" "// RUN: mlir-opt -split-input-file -verify-diagnostics %s | mlir-opt | FileCheck %s
+// RUN: mlir-opt -split-input-file -verify-diagnostics -mlir-print-op-generic %s | FileCheck %s --check-prefix=GENERIC
+// RUN: mlir-opt -split-input-file -verify-diagnostics -mlir-print-debuginfo %s | mlir-opt -split-input-file -mlir-print-debuginfo | FileCheck %s --check-prefix=LOCINFO
+// RUN: mlir-translate -mlir-to-llvmir -split-input-file -verify-diagnostics %s | FileCheck %s --check-prefix=CHECK-LLVM
+
+module {
+  // GENERIC: \"llvm.func\"
+  // GENERIC-SAME: function_type = !llvm.func<void ()>
+  // GENERIC-SAME: sym_name = \"foo\"
+  // GENERIC: () -> ()
+  // CHECK: llvm.func @foo()
+  \"llvm.func\" () ({
+  }) {sym_name = \"foo\", function_type = !llvm.func<void ()>} : () -> ()
+
+  // GENERIC: \"llvm.func\"
+  // GENERIC-SAME: function_type = !llvm.func<i64 (i64, i64)>
+  // GENERIC-SAME: sym_name = \"bar\"
+  // GENERIC: () -> ()
+  // CHECK: llvm.func @bar(i64, i64) -> i64
+  \"llvm.func\"() ({
+  }) {sym_name = \"bar\", function_type = !llvm.func<i64 (i64, i64)>} : () -> ()
+
+  // GENERIC: \"llvm.func\"
+  // GENERIC-SAME: function_type = !llvm.func<i64 (i64)>
+  // GENERIC-SAME: sym_name = \"baz\"
+  // CHECK: llvm.func @baz(%{{.*}}: i64) -> i64
+  \"llvm.func\"() <{sym_name = \"baz\", function_type = !llvm.func<i64 (i64)>}> ({
+  // GENERIC: ^bb0
+  ^bb0(%arg0: i64):
+    // GENERIC: llvm.return
+    llvm.return %arg0 : i64
+
+  // GENERIC: () -> ()
+  }) : () -> ()
+
+  // CHECK: llvm.func @qux(!llvm.ptr {llvm.noalias}, i64)
+  // CHECK: attributes {xxx = {yyy = 42 : i64}}
+  \"llvm.func\"() ({
+  }) {sym_name = \"qux\", function_type = !llvm.func<void (ptr, i64)>,
+      arg_attrs = [{llvm.noalias}, {}], xxx = {yyy = 42}} : () -> ()
+
+  // CHECK: llvm.func @roundtrip1()
+  llvm.func @roundtrip1()
+
+  // CHECK: llvm.func @roundtrip2(i64, f32) -> f64
+  llvm.func @roundtrip2(i64, f32) -> f64
+
+  // CHECK: llvm.func @roundtrip3(i32, i1)
+  llvm.func @roundtrip3(%a: i32, %b: i1)
+
+  // CHECK: llvm.func @roundtrip4(%{{.*}}: i32, %{{.*}}: i1) {
+  llvm.func @roundtrip4(%a: i32, %b: i1) {
+    llvm.return
+  }
+
+  // CHECK: llvm.func @roundtrip5()
+  // CHECK: attributes {baz = 42 : i64, foo = \"bar\"}
+  llvm.func @roundtrip5() attributes {foo = \"bar\", baz = 42}
+
+  // CHECK: llvm.func @roundtrip6()
+  // CHECK: attributes {baz = 42 : i64, foo = \"bar\"}
+  llvm.func @roundtrip6() attributes {foo = \"bar\", baz = 42} {
+    llvm.return
+  }
+
+  // CHECK: llvm.func @roundtrip7() {
+  llvm.func @roundtrip7() attributes {} {
+    llvm.return
+  }
+
+  // CHECK: llvm.func @roundtrip8() -> i32
+  llvm.func @roundtrip8() -> i32 attributes {}
+
+  // CHECK: llvm.func @roundtrip9(!llvm.ptr {llvm.noalias})
+  llvm.func @roundtrip9(!llvm.ptr {llvm.noalias})
+
+  // CHECK: llvm.func @roundtrip10(!llvm.ptr {llvm.noalias})
+  llvm.func @roundtrip10(%arg0: !llvm.ptr {llvm.noalias})
+
+  // CHECK: llvm.func @roundtrip11(%{{.*}}: !llvm.ptr {llvm.noalias}) {
+  llvm.func @roundtrip11(%arg0: !llvm.ptr {llvm.noalias}) {
+    llvm.return
+  }
+
+  // CHECK: llvm.func @roundtrip12(%{{.*}}: !llvm.ptr {llvm.noalias})
+  // CHECK: attributes {foo = 42 : i32}
+  llvm.func @roundtrip12(%arg0: !llvm.ptr {llvm.noalias})
+  attributes {foo = 42 : i32} {
+    llvm.return
+  }
+
+  // CHECK: llvm.func @byvalattr(%{{.*}}: !llvm.ptr {llvm.byval = i32})
+  llvm.func @byvalattr(%arg0: !llvm.ptr {llvm.byval = i32}) {
+    llvm.return
+  }
+
+  // CHECK: llvm.func @sretattr(%{{.*}}: !llvm.ptr {llvm.sret = i32})
+  // LOCINFO: llvm.func @sretattr(%{{.*}}: !llvm.ptr {llvm.sret = i32} loc(\"some_source_loc\"))
+  llvm.func @sretattr(%arg0: !llvm.ptr {llvm.sret = i32} loc(\"some_source_loc\")) {
+    llvm.return
+  }
+
+  // CHECK: llvm.func @nestattr(%{{.*}}: !llvm.ptr {llvm.nest})
+  llvm.func @nestattr(%arg0: !llvm.ptr {llvm.nest}) {
+    llvm.return
+  }
+
+  // CHECK: llvm.func @llvm_noalias_decl(!llvm.ptr {llvm.noalias})
+  llvm.func @llvm_noalias_decl(!llvm.ptr {llvm.noalias})
+  // CHECK: llvm.func @byrefattr_decl(!llvm.ptr {llvm.byref = i32})
+  llvm.func @byrefattr_decl(!llvm.ptr {llvm.byref = i32})
+  // CHECK: llvm.func @byvalattr_decl(!llvm.ptr {llvm.byval = i32})
+  llvm.func @byvalattr_decl(!llvm.ptr {llvm.byval = i32})
+  // CHECK: llvm.func @sretattr_decl(!llvm.ptr {llvm.sret = i32})
+  llvm.func @sretattr_decl(!llvm.ptr {llvm.sret = i32})
+  // CHECK: llvm.func @nestattr_decl(!llvm.ptr {llvm.nest})
+  llvm.func @nestattr_decl(!llvm.ptr {llvm.nest})
+  // CHECK: llvm.func @noundefattr_decl(i32 {llvm.noundef})
+  llvm.func @noundefattr_decl(i32 {llvm.noundef})
+  // CHECK: llvm.func @llvm_align_decl(!llvm.ptr {llvm.align = 4 : i64})
+  llvm.func @llvm_align_decl(!llvm.ptr {llvm.align = 4})
+  // CHECK: llvm.func @inallocaattr_decl(!llvm.ptr {llvm.inalloca = i32})
+  llvm.func @inallocaattr_decl(!llvm.ptr {llvm.inalloca = i32})
+
+
+  // CHECK: llvm.func @variadic(...)
+  llvm.func @variadic(...)
+
+  // CHECK: llvm.func @variadic_args(i32, i32, ...)
+  llvm.func @variadic_args(i32, i32, ...)
+
+  //
+  // Check that functions can have linkage attributes.
+  //
+
+  // CHECK: llvm.func internal
+  llvm.func internal @internal_func() {
+    llvm.return
+  }
+
+  // CHECK: llvm.func weak
+  llvm.func weak @weak_linkage() {
+    llvm.return
+  }
+
+  // CHECK-LLVM: define ptx_kernel void @calling_conv
+  llvm.func ptx_kernelcc @calling_conv() {
+    llvm.return
+  }
+
+  // Omit the `external` linkage, which is the default, in the custom format.
+  // Check that it is present in the generic format using its numeric value.
+  //
+  // CHECK: llvm.func @external_func
+  // GENERIC: linkage = #llvm.linkage<external>
+  llvm.func external @external_func()
+
+  // CHECK-LABEL: llvm.func @arg_struct_attr(
+  // CHECK-SAME: %{{.*}}: !llvm.struct<(i32)> {llvm.struct_attrs = [{llvm.noalias}]}) {
+  llvm.func @arg_struct_attr(
+      %arg0 : !llvm.struct<(i32)> {llvm.struct_attrs = [{llvm.noalias}]}) {
+    llvm.return
+  }
+
+   // CHECK-LABEL: llvm.func @res_struct_attr(%{{.*}}: !llvm.struct<(i32)>)
+   // CHECK-SAME:-> (!llvm.struct<(i32)> {llvm.struct_attrs = [{llvm.noalias}]}) {
+  llvm.func @res_struct_attr(%arg0 : !llvm.struct<(i32)>)
+      -> (!llvm.struct<(i32)> {llvm.struct_attrs = [{llvm.noalias}]}) {
+    llvm.return %arg0 : !llvm.struct<(i32)>
+  }
+
+  // CHECK: llvm.func @cconv1
+  llvm.func ccc @cconv1() {
+    llvm.return
+  }
+
+  // CHECK: llvm.func weak @cconv2
+  llvm.func weak ccc @cconv2() {
+    llvm.return
+  }
+
+  // CHECK: llvm.func weak fastcc @cconv3
+  llvm.func weak fastcc @cconv3() {
+    llvm.return
+  }
+
+  // CHECK: llvm.func cc_10 @cconv4
+  llvm.func cc_10 @cconv4() {
+    llvm.return
+  }
+
+  // CHECK: llvm.func @test_ccs
+  llvm.func @test_ccs() {
+    // CHECK-NEXT: %[[PTR:.*]] = llvm.mlir.addressof @cconv4 : !llvm.ptr
+    %ptr = llvm.mlir.addressof @cconv4 : !llvm.ptr
+    // CHECK-NEXT: llvm.call        @cconv1() : () -> ()
+    // CHECK-NEXT: llvm.call        @cconv2() : () -> ()
+    // CHECK-NEXT: llvm.call fastcc @cconv3() : () -> ()
+    // CHECK-NEXT: llvm.call cc_10  %[[PTR]]() : !llvm.ptr, () -> ()
+    llvm.call        @cconv1() : () -> ()
+    llvm.call ccc    @cconv2() : () -> ()
+    llvm.call fastcc @cconv3() : () -> ()
+    llvm.call cc_10  %ptr() : !llvm.ptr, () -> ()
+    llvm.return
+  }
+
+  // CHECK-LABEL: llvm.func @variadic_def
+  llvm.func @variadic_def(...) {
+    llvm.return
+  }
+
+  // CHECK-LABEL: llvm.func @memory_attr
+  // CHECK-SAME: attributes {memory = #llvm.memory_effects<other = none, argMem = read, inaccessibleMem = readwrite, errnoMem = none, targetMem0 = none, targetMem1 = none>} {
+  llvm.func @memory_attr() attributes {memory = #llvm.memory_effects<other = none, argMem = read, inaccessibleMem = readwrite, errnoMem = none, targetMem0 = none, targetMem1 = none>} {
+    llvm.return
+  }
+
+  // CHECK-LABEL: llvm.func hidden @hidden
+  llvm.func hidden @hidden() {
+    llvm.return
+  }
+
+  // CHECK-LABEL: llvm.func protected @protected
+  llvm.func protected @protected() {
+    llvm.return
+  }
+
+  // CHECK-LABEL: local_unnamed_addr @local_unnamed_addr_func
+  llvm.func local_unnamed_addr @local_unnamed_addr_func() {
+    llvm.return
+  }
+
+  // CHECK-LABEL: @align_func
+  // CHECK-SAME: attributes {alignment = 2 : i64}
+  llvm.func @align_func() attributes {alignment = 2 : i64} {
+    llvm.return
+  }
+
+  // CHECK: llvm.comdat @__llvm_comdat
+  llvm.comdat @__llvm_comdat {
+    // CHECK: llvm.comdat_selector @any any
+    llvm.comdat_selector @any any
+  }
+  // CHECK: @any() comdat(@__llvm_comdat::@any) attributes
+  llvm.func @any() comdat(@__llvm_comdat::@any) attributes { dso_local } {
+    llvm.return
+  }
+
+  llvm.func @vscale_roundtrip() vscale_range(1, 2) {
+    // CHECK: @vscale_roundtrip
+    // CHECK-SAME: vscale_range(1, 2)
+    llvm.return
+  }
+
+  // CHECK-LABEL: @frame_pointer_roundtrip()
+  // CHECK-SAME: attributes {frame_pointer = #llvm.framePointerKind<\"non-leaf\">}
+  llvm.func @frame_pointer_roundtrip() attributes {frame_pointer = #llvm.framePointerKind<\"non-leaf\">} {
+    llvm.return
+  }
+
+  llvm.func @no_infs_fp_math_roundtrip() attributes {no_infs_fp_math = true} {
+    // CHECK: @no_infs_fp_math_roundtrip
+    // CHECK-SAME: attributes {no_infs_fp_math = true}
+    llvm.return
+  }
+
+  llvm.func @no_nans_fp_math_roundtrip() attributes {no_nans_fp_math = true} {
+    // CHECK: @no_nans_fp_math_roundtrip
+    // CHECK-SAME: attributes {no_nans_fp_math = true}
+    llvm.return
+  }
+
+  llvm.func @no_signed_zeros_fp_math_roundtrip() attributes {no_signed_zeros_fp_math = true} {
+    // CHECK: @no_signed_zeros_fp_math_roundtrip
+    // CHECK-SAME: attributes {no_signed_zeros_fp_math = true}
+    llvm.return
+  }
+
+  llvm.func @convergent_function() attributes {convergent} {
+    // CHECK: @convergent_function
+    // CHECK-SAME: attributes {convergent}
+    llvm.return
+  }
+
+  llvm.func @denormal_fp_math_roundtrip() attributes {denormal_fp_math = \"preserve-sign\"} {
+    // CHECK: @denormal_fp_math_roundtrip
+    // CHECK-SAME: attributes {denormal_fp_math = \"preserve-sign\"}
+    llvm.return
+  }
+
+  llvm.func @denormal_fp_math_f32_roundtrip() attributes {denormal_fp_math_f32 = \"preserve-sign\"} {
+    // CHECK: @denormal_fp_math_f32_roundtrip
+    // CHECK-SAME: attributes {denormal_fp_math_f32 = \"preserve-sign\"}
+    llvm.return
+  }
+
+  llvm.func @fp_contract_roundtrip() attributes {fp_contract = \"fast\"} {
+    // CHECK: @fp_contract_roundtrip
+    // CHECK-SAME: attributes {fp_contract = \"fast\"}
+    llvm.return
+  }
+
+  llvm.func @instrument_function_entry_function() attributes {instrument_function_entry = \"__cyg_profile_func_enter\"} {
+    // CHECK: @instrument_function_entry_function
+    // CHECK-SAME: attributes {instrument_function_entry = \"__cyg_profile_func_enter\"}
+    llvm.return
+  }
+
+  llvm.func @instrument_function_exit_function() attributes {instrument_function_exit = \"__cyg_profile_func_exit\"} {
+    // CHECK: @instrument_function_exit_function
+    // CHECK-SAME: attributes {instrument_function_exit = \"__cyg_profile_func_exit\"}
+    llvm.return
+  }
+
+  llvm.func @nounwind_function() attributes {no_unwind} {
+    // CHECK: @nounwind_function
+    // CHECK-SAME: attributes {no_unwind}
+    llvm.return
+  }
+
+  llvm.func @willreturn_function() attributes {will_return} {
+    // CHECK: @willreturn_function
+    // CHECK-SAME: attributes {will_return}
+    llvm.return
+  }
+
+  llvm.func @noreturn_function() attributes {noreturn} {
+    // CHECK: @noreturn_function
+    // CHECK-SAME: attributes {noreturn}
+    llvm.return
+  }
+
+  llvm.func @returnstwice_function() attributes {returnstwice} {
+    // CHECK: @returnstwice_function
+    // CHECK-SAME: attributes {returnstwice}
+    llvm.return
+  }
+
+  llvm.func @hot_function() attributes {hot} {
+    // CHECK: @hot_function
+    // CHECK-SAME: attributes {hot}
+    llvm.return
+  }
+
+  llvm.func @cold_function() attributes {cold} {
+    // CHECK: @cold_function
+    // CHECK-SAME: attributes {cold}
+    llvm.return
+  }
+
+  llvm.func @noduplicate_function() attributes {noduplicate} {
+    // CHECK: @noduplicate_function
+    // CHECK-SAME: attributes {noduplicate}
+    llvm.return
+  }
+
+  llvm.func @no_caller_saved_registers_function() attributes {no_caller_saved_registers} {
+    // CHECK: @no_caller_saved_registers_function
+    // CHECK-SAME: attributes {no_caller_saved_registers}
+    llvm.return
+  }
+
+  llvm.func @nocallback_function() attributes {nocallback} {
+    // CHECK: @nocallback_function
+    // CHECK-SAME: attributes {nocallback}
+    llvm.return
+  }
+
+  llvm.func @modular_format_function(%arg: i32) attributes {modular_format = \"ident,1,1,foo,bar\"} {
+    // CHECK: @modular_format_function
+    // CHECK-SAME: attributes {modular_format = \"ident,1,1,foo,bar\"}
+    llvm.return
+  }
+
+  llvm.func @no_builtins_all() attributes { nobuiltins = [] } {
+    // CHECK: @no_builtins_all
+    // CHECK-SAME: attributes {nobuiltins = []}
+    llvm.return
+  }
+
+  llvm.func @no_builtins_2() attributes { nobuiltins = [\"foo\", \"bar\"] } {
+    // CHECK: @no_builtins_2
+    // CHECK-SAME: attributes {nobuiltins = [\"foo\", \"bar\"]}
+    llvm.return
+  }
+
+  llvm.func @alloc_size_one(%arg: i32, %arg2: i32, %arg3: i32, %args4: i32) attributes { allocsize = array<i32: 3>} {
+    // CHECK: @alloc_size_one
+    // CHECK-SAME: attributes {allocsize = array<i32: 3>}
+    llvm.return
+  }
+
+  llvm.func @alloc_size_two(%arg: i32, %arg2: i32, %arg3: i32, %args4: i32) attributes { allocsize = array<i32:3, 1> } {
+    // CHECK: @alloc_size_two
+    // CHECK-SAME: attributes {allocsize = array<i32: 3, 1>}
+    llvm.return
+  }
+
+  llvm.func @minsize_optsize() attributes { minsize, optsize } {
+    // CHECK: @minsize_optsize
+    // CHECK-SAME: attributes {minsize, optsize}
+    llvm.return
+  }
+
+  llvm.func @save_reg_params() attributes { save_reg_params } {
+    // CHECK: @save_reg_params
+    // CHECK-SAME: attributes {save_reg_params}
+    llvm.return
+  }
+
+  llvm.func @zero_call_used_regs() attributes { zero_call_used_regs=\"used-gpr-arg\"} {
+    // CHECK: @zero_call_used_regs
+    // CHECK-SAME: attributes {zero_call_used_regs = \"used-gpr-arg\"}
+    llvm.return
+  }
+
+  llvm.func @default_func_attrs() attributes {default_func_attrs={key=\"value\",justKey}} {
+    // CHECK: @default_func_attrs    
+    // CHECK-SAME: attributes {default_func_attrs = {justKey, key = \"value\"}}
+    llvm.return
+  }
+
+}
+
+"
+   :section nil]
+  ;; Dialect/LLVMIR/global.mlir#0
+  ["llvm valid global" "// RUN: mlir-opt -split-input-file -verify-diagnostics %s | FileCheck %s
+
+// CHECK: llvm.mlir.global external @default_external
+llvm.mlir.global @default_external() : i64
+
+// CHECK: llvm.mlir.global external constant @default_external_constant
+llvm.mlir.global constant @default_external_constant(42) : i64
+
+// CHECK: llvm.mlir.global internal @global(42 : i64) {addr_space = 0 : i32} : i64
+llvm.mlir.global internal @global(42 : i64) : i64
+
+// CHECK: llvm.mlir.global private @aligned_global(42 : i64) {addr_space = 0 : i32, aligned = 64 : i64} : i64
+llvm.mlir.global private @aligned_global(42 : i64) {aligned = 64} : i64
+
+// CHECK: llvm.mlir.global private constant @aligned_global_const(42 : i64) {addr_space = 0 : i32, aligned = 32 : i64} : i64
+llvm.mlir.global private constant @aligned_global_const(42 : i64) {aligned = 32} : i64
+
+// CHECK: llvm.mlir.global internal constant @constant(3.700000e+01 : f64) {addr_space = 0 : i32} : f32
+llvm.mlir.global internal constant @constant(37.0) : f32
+
+// CHECK: llvm.mlir.global internal constant @\".string\"(\"foobar\")
+llvm.mlir.global internal constant @\".string\"(\"foobar\") : !llvm.array<6 x i8>
+
+// CHECK: llvm.mlir.global internal @string_notype(\"1234567\")
+llvm.mlir.global internal @string_notype(\"1234567\")
+
+// CHECK: llvm.mlir.global internal @global_undef()
+llvm.mlir.global internal @global_undef() : i64
+
+// CHECK: llvm.mlir.global internal @global_mega_initializer() {addr_space = 0 : i32} : i64 {
+// CHECK-NEXT:  %[[c:[0-9]+]] = llvm.mlir.constant(42 : i64) : i64
+// CHECK-NEXT:  llvm.return %[[c]] : i64
+// CHECK-NEXT: }
+llvm.mlir.global internal @global_mega_initializer() : i64 {
+  %c = llvm.mlir.constant(42 : i64) : i64
+  llvm.return %c : i64
+}
+
+// Check different linkage types.
+// CHECK: llvm.mlir.global private
+llvm.mlir.global private @private() : i64
+// CHECK: llvm.mlir.global internal
+llvm.mlir.global internal @internal() : i64
+// CHECK: llvm.mlir.global available_externally
+llvm.mlir.global available_externally @available_externally() : i64
+// CHECK: llvm.mlir.global linkonce
+llvm.mlir.global linkonce @linkonce() : i64
+// CHECK: llvm.mlir.global weak
+llvm.mlir.global weak @weak() : i64
+// CHECK: llvm.mlir.global common
+llvm.mlir.global common @common() : i64
+// CHECK: llvm.mlir.global appending
+llvm.mlir.global appending @appending() : !llvm.array<2 x i64>
+// CHECK: llvm.mlir.global extern_weak
+llvm.mlir.global extern_weak @extern_weak() : i64
+// CHECK: llvm.mlir.global linkonce_odr
+llvm.mlir.global linkonce_odr @linkonce_odr() : i64
+// CHECK: llvm.mlir.global weak_odr
+llvm.mlir.global weak_odr @weak_odr() : i64
+// CHECK: llvm.mlir.global external @has_thr_local(42 : i64) {addr_space = 0 : i32, thr_local} : i64
+llvm.mlir.global external @has_thr_local(42 : i64) {thr_local} : i64
+// CHECK: llvm.mlir.global external @has_dso_local(42 : i64) {addr_space = 0 : i32, dso_local} : i64
+llvm.mlir.global external @has_dso_local(42 : i64) {dso_local} : i64
+// CHECK: llvm.mlir.global external @has_addr_space(32 : i64) {addr_space = 3 : i32} : i64
+llvm.mlir.global external @has_addr_space(32 : i64) {addr_space = 3: i32} : i64
+
+// CHECK: llvm.comdat @__llvm_comdat
+llvm.comdat @__llvm_comdat {
+  // CHECK: llvm.comdat_selector @any any
+  llvm.comdat_selector @any any
+}
+// CHECK: llvm.mlir.global external @any() comdat(@__llvm_comdat::@any) {addr_space = 1 : i32} : i64
+llvm.mlir.global @any() comdat(@__llvm_comdat::@any) {addr_space = 1 : i32} : i64
+
+// CHECK-LABEL: references
+func.func @references() {
+  // CHECK: llvm.mlir.addressof @\".string\" : !llvm.ptr
+  %0 = llvm.mlir.addressof @\".string\" : !llvm.ptr
+
+  // CHECK: llvm.mlir.addressof @global : !llvm.ptr
+  %1 = llvm.mlir.addressof @global : !llvm.ptr
+
+  // CHECK: llvm.mlir.addressof @has_addr_space : !llvm.ptr<3>
+  %2 = llvm.mlir.addressof @has_addr_space : !llvm.ptr<3>
+
+  llvm.return
+}
+
+// CHECK: llvm.mlir.global private local_unnamed_addr constant @local(42 : i64) {addr_space = 0 : i32} : i64
+llvm.mlir.global private local_unnamed_addr constant @local(42 : i64) : i64
+
+// CHECK: llvm.mlir.global private unnamed_addr constant @foo(42 : i64) {addr_space = 0 : i32} : i64
+llvm.mlir.global private unnamed_addr constant @foo(42 : i64) : i64
+
+// CHECK: llvm.mlir.global internal constant @sectionvar(\"teststring\") {addr_space = 0 : i32, section = \".mysection\"}
+llvm.mlir.global internal constant @sectionvar(\"teststring\")  {section = \".mysection\"}: !llvm.array<10 x i8>
+
+// CHECK: llvm.mlir.global internal thread_local constant @thread_local(42 : i32)
+llvm.mlir.global internal thread_local constant @thread_local(42 : i32) : i32
+
+// Visibility types.
+// CHECK: llvm.mlir.global internal hidden constant @hidden(42 : i32)
+llvm.mlir.global internal hidden constant @hidden(42 : i32) : i32
+
+// CHECK: llvm.mlir.global internal protected unnamed_addr @protected(42 : i32)
+llvm.mlir.global internal protected unnamed_addr @protected(42 : i32) : i32
+
+"
+   :section nil]
+ ]
+ :controls
+ [
+  {:id "llvm-verify-valid-global" :mode :verify :subject "llvm valid global" :reference "llvm global string"}
+  {:id "llvm-verify-valid-func" :mode :verify :subject "llvm valid func" :reference "llvm func external linkage"}
+  {:id "llvm-verify-valid-invoke" :mode :verify :subject "llvm valid invoke landingpad" :reference "llvm landingpad personality"}
+  {:id "llvm-verify-cross-load-store" :mode :verify :subject "llvm store type" :reference "llvm load syncscope"}
+  {:id "llvm-mute-constant" :mode :mute-verify :subject "llvm constant struct" :op "llvm.mlir.constant"}
+  {:id "llvm-mute-call" :mode :mute-verify :subject "llvm call operand type" :op "llvm.call"}
+  {:id "llvm-mute-func" :mode :mute-verify :subject "llvm func arg attr type" :op "llvm.func"}
+  {:id "llvm-mute-load" :mode :mute-verify :subject "llvm load ordering" :op "llvm.load"}
+  {:id "llvm-mute-global" :mode :mute-verify :subject "llvm global initializer type" :op "llvm.mlir.global"}
+  {:id "llvm-mute-gep" :mode :mute-verify :subject "llvm gep struct bounds" :op "llvm.getelementptr"}
+  {:id "llvm-mute-func-nvvm" :mode :mute-verify :subject "llvm func nvvm reqntid" :op "llvm.func"}
+  {:id "llvm-mute-invoke" :mode :mute-verify :subject "llvm invoke unwind landingpad" :op "llvm.invoke"}
+  {:id "llvm-mute-module-flags" :mode :mute-verify :subject "llvm module_flags unique" :op "llvm.module_flags"}
+ ]}

@@ -1,0 +1,84 @@
+#!/bin/bash
+# repr/mlir, MLIR's bridge (doc/mlir/SPEC.md; doc/mlir/MLIR-SURVEY.md, ML1-ML11): MLIR's text (generic and custom) and later its
+# bytecode as MLIR forms and back, the ODS table and the corpus, arbace.repr.mlir and arbace.mlir.* on the tools' host (evaluated from
+# the checkout: the crop's namespaces, bin/lib/version.bash's arbace_crop_paths). No MLIR tool runs (there is none on the hosts): every
+# judge is the input's own; llvm-tblgen and FileCheck are oracles by hand only (MLS18 (b)).
+#
+# The sources: the pinned llvm-project-23.1.5.src.tar.xz (test/cpp/corpora.edn's :llvmorg-23.1.5, named again by test/mlir/corpora.edn),
+# the parts the crop reads extracted under $REPR_MLIR_SRC (default MAIN/.tmp/mlir/src) as llvm-project-23.1.5.src/{mlir,llvm/...}.
+#
+# Each verb's work is in bin/lib/repr-mlir/VERB.bash (one file a verb family, so that the tracks of queue 631 edit apart):
+#   bin/repr-mlir corpus ...                    ML1: the corpus, its sections and their kinds (bin/lib/repr-mlir/corpus.bash)
+#   bin/repr-mlir read|print|roundtrip|check ... ML3: the reader and printer (bin/lib/repr-mlir/read.bash)
+#   bin/repr-mlir ods gen|check|oracle ...      ML2: the ODS table mlir/ods.edn (bin/lib/repr-mlir/ods.bash)
+#   bin/repr-mlir asm-test                      ML4: the custom syntax API's unit cases and controls (bin/lib/repr-mlir/asm.bash)
+#   bin/repr-mlir attrs [--record] [--only LIST]  ML4: the dialect attributes and types read, printed, read again (bin/lib/repr-mlir/attrs.bash)
+#   bin/repr-mlir oracle pack|ingest|judge|selftest ...  the by-hand oracle, Homebrew mlir-opt on the Mac (bin/lib/repr-mlir/oracle.bash; doc/mlir/ORACLE.md)
+#   bin/repr-mlir preds gen|check|cases|test    MLS7: the predicate table mlir/preds.edn (bin/lib/repr-mlir/preds.bash)
+#   bin/repr-mlir format-test                   ML4: the declarative op format engine's unit cases and controls (bin/lib/repr-mlir/format.bash)
+#   bin/repr-mlir ops-test                      ML4: track E1's ported ops' unit cases and controls (bin/lib/repr-mlir/ops.bash)
+#   bin/repr-mlir linalg-named gen|check|gen-maps|check-maps  ML4, ML6: Linalg's named ops' tables mlir/linalg-named-ops.edn, linalg-named-maps.edn (bin/lib/repr-mlir/linalg-named.bash)
+#   bin/repr-mlir ops-test-e2                   ML4: track E2's ported ops' unit cases and controls (bin/lib/repr-mlir/ops-e2.bash)
+#   bin/repr-mlir ops-test-p                    ML7: track P's ported ops' unit cases and controls (bin/lib/repr-mlir/ops-p.bash)
+#   bin/repr-mlir affine check [--record]       AffineExpr's simplification judged (bin/lib/repr-mlir/affine.bash; doc/mlir/AFFINE.md)
+#   bin/repr-mlir print-check [--record] [--only IDS]  ML7: the canonical printer judged by the parse-and-print files' CHECK lines (bin/lib/repr-mlir/print-check.bash; doc/mlir/ASMPRINTER.md)
+#   bin/repr-mlir verify-ods check [--record]   ML6: ODS's verifier checks judged by the tier's directives (bin/lib/repr-mlir/verify-ods.bash; doc/mlir/VERIFY-ODS.md)
+#   bin/repr-mlir bytecode read|write|roundtrip|check|td ...  ML7: MLIR's bytecode read and written (bin/lib/repr-mlir/bytecode.bash; doc/mlir/BYTECODE.md)
+#   bin/repr-mlir eval [--record] [--only LIST] ML8: mliri, the Integration tests run at their own level (bin/lib/repr-mlir/eval.bash; doc/mlir/MLIRI.md)
+#   bin/repr-mlir synth gen [--check]|eval [--record]  ML8: the synthetic corpus, its CHECK lines from the ops' definitions, run by mliri (bin/lib/repr-mlir/synth.bash; doc/mlir/SYNTH.md)
+#   bin/repr-mlir aot [--record] [--only LIST|--essential]  ML10: m2g, mliri's AOT level, eval --aot (bin/lib/repr-mlir/aot.bash; doc/mlir/MLIRI.md §9)
+#   bin/repr-mlir translate FILE|check [--record]  ML9: the llvm dialect to LLVM IR, Target/LLVMIR's CHECK lines (bin/lib/repr-mlir/translate.bash; doc/mlir/TRANSLATE.md)
+#   bin/repr-mlir import FILE|check [--record]  ML9: LLVM IR to the llvm dialect, Target/LLVMIR/Import's CHECK lines (bin/lib/repr-mlir/import.bash; doc/mlir/IMPORT.md)
+#   bin/repr-mlir runner FILE|check [--record]  ML9: mlir-runner's programs, the llvm dialect's on llvmi, the others' on mliri (bin/lib/repr-mlir/runner.bash; doc/mlir/RUNNER.md)
+#   bin/repr-mlir reap-rows [--check]          ML11 (write-ahead): the runner's record as bin/reap reads it, test/mlir/runner-reap.edn (bin/lib/repr-mlir/reap-rows.bash; doc/mlir/ROW.md, DECISION 633-D15)
+#   bin/repr-mlir diag test|check ...           ML6: the diagnostic verifier, expected-* judged (bin/lib/repr-mlir/diag.bash; doc/mlir/VERIFY.md)
+#   bin/repr-mlir verifier-census [--record]   ML6: the core's hand verifiers and their ports (bin/lib/repr-mlir/verifiers.bash; doc/mlir/OPS-E1.md, E1e)
+#   bin/repr-mlir verifier-scan [DIALECT...]   ML6: the core tier's sections judged by the ported verifiers (bin/lib/repr-mlir/verifiers.bash)
+#   bin/repr-mlir verifier-cases FILE...       ML6: a group's verifier cases and controls, test/mlir/ops-e1e/GROUP.edn (the same)
+#
+# Memory: each process under GOMEMLIMIT (default 2500MiB: the crop's steps stay under 3 GiB).
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+export GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=${GOMEMLIMIT:-2500MiB}
+main=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)
+case $root in */.tmp/gate-clean/*) main=${root%%/.tmp/gate-clean/*} ;; esac
+src=${REPR_MLIR_SRC:-$main/.tmp/mlir/src}
+llvm_project=$src/llvm-project-23.1.5.src
+mlir_dir=$llvm_project/mlir
+export REPR_MLIR_ODS=${REPR_MLIR_ODS:-$root/mlir/ods.edn}   # the ODS table the custom syntax reads (ML4, arbace.repr.mlir.asm)
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
+
+verb=${1:-}
+[ $# -gt 0 ] && shift
+case $verb in
+  corpus) . "$root/bin/lib/repr-mlir/corpus.bash" "$@" ;;
+  read|print|roundtrip|check) . "$root/bin/lib/repr-mlir/read.bash" "$verb" "$@" ;;
+  ods) . "$root/bin/lib/repr-mlir/ods.bash" "$@" ;;
+  asm-test) . "$root/bin/lib/repr-mlir/asm.bash" "$@" ;;
+  attrs) . "$root/bin/lib/repr-mlir/attrs.bash" "$@" ;;
+  oracle) . "$root/bin/lib/repr-mlir/oracle.bash" "$@" ;;
+  preds) . "$root/bin/lib/repr-mlir/preds.bash" "$@" ;;
+  format-test) . "$root/bin/lib/repr-mlir/format.bash" "$@" ;;
+  ops-test) . "$root/bin/lib/repr-mlir/ops.bash" "$@" ;;
+  linalg-named) . "$root/bin/lib/repr-mlir/linalg-named.bash" "$@" ;;
+  ops-test-e2) . "$root/bin/lib/repr-mlir/ops-e2.bash" "$@" ;;
+  ops-test-p) . "$root/bin/lib/repr-mlir/ops-p.bash" "$@" ;;
+  affine) . "$root/bin/lib/repr-mlir/affine.bash" "$@" ;;
+  print-check) . "$root/bin/lib/repr-mlir/print-check.bash" "$@" ;;
+  verify-ods) . "$root/bin/lib/repr-mlir/verify-ods.bash" "$@" ;;
+  bytecode) . "$root/bin/lib/repr-mlir/bytecode.bash" "$@" ;;
+  eval) . "$root/bin/lib/repr-mlir/eval.bash" "$@" ;;
+  synth) . "$root/bin/lib/repr-mlir/synth.bash" "$@" ;;
+  aot) . "$root/bin/lib/repr-mlir/eval.bash" --aot "$@" ;;
+  translate) . "$root/bin/lib/repr-mlir/translate.bash" "$@" ;;
+  import) . "$root/bin/lib/repr-mlir/import.bash" "$@" ;;
+  runner) . "$root/bin/lib/repr-mlir/runner.bash" "$@" ;;
+  reap-rows) . "$root/bin/lib/repr-mlir/reap-rows.bash" "$@" ;;
+  diag) . "$root/bin/lib/repr-mlir/diag.bash" "$@" ;;
+  verifier-census|verifier-scan|verifier-cases) . "$root/bin/lib/repr-mlir/verifiers.bash" "$verb" "$@" ;;
+  ""|-h|--help|help) usage ;;
+  *) echo "bin/repr-mlir: unknown verb '$verb'" >&2; usage >&2; exit 2 ;;
+esac

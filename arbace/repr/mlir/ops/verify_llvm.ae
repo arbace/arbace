@@ -1,0 +1,1251 @@
+(ns arbace.repr.mlir.ops.verify-llvm
+  "llvm's hand verifiers (doc/mlir/OPS-E1.md, E1e, queue 633): ports of mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp at
+  llvmorg-23.1.5, the ops' verify(), verifyRegions() and verifySymbolUses() (the last in :verify-symbol-uses: MLIR runs them
+  after the ops, from the SymbolTable's verifier), their helpers (verifySymbolAttrUse, verifyStructIndices,
+  verifyAtomicMemOp with isTypeCompatibleWithAtomicOp, verifyCallOpVarCalleeType, verifyOperandBundles, verifyComdat,
+  verifyBlockTags, checkGlobalXtorData, getInsertExtractValueElementType, verifyExtOp, verifyStructArrayConstant), the LLVM
+  dialect's attribute hooks llvm.func's FunctionOpInterface trait calls (LLVMDialect::verifyRegionArgAttribute,
+  verifyRegionResultAttribute, verifyParameterAttribute), LLVMAttrs.cpp's verifyModuleFlagValue, the interfaces the ops
+  carry whose messages the pinned tests expect (WeightedBranchOpInterface's verifyBranchWeights, mlir/lib/Interfaces/
+  ControlFlowInterfaces.cpp; DereferenceableOpInterface, mlir/lib/Dialect/LLVMIR/IR/LLVMInterfaces.cpp), and the data
+  layout's pointer index width (LLVMTypes.cpp's getPointerDataLayoutEntry over the nearest dlti.dl_spec). The LLVM types
+  are track F's forms `(dialect-type \"llvm\" KIND {params})`; two types are equal when their canonical texts are.
+  What the C++ asks of the IR around the op (the parent op, a symbol, a successor block, an operand's defining op) is
+  asked of the section's forms (verify-util); without them those checks are skipped. Loading it registers the ports."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.llvm :as llvm]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private dialect-cpp "mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: ")
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the types (track F's forms; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp)
+
+(defn- kind "The LLVM type's keyword, nil for another type." [t] (llvm/llvm-type-kind t))
+(defn- tparams [t] (let [m (when (and (seq? t) (> (count t) 3)) (nth t 3))] (if (map? m) m {})))
+(defn- ptr? [t] (= "ptr" (kind t)))
+(defn- addr-space "LLVMPointerType::getAddressSpace." ^long [t] (long (or (:addressSpace (tparams t)) 0)))
+(defn- struct-body [t] (vec (or (llvm/llvm-struct-body t) [])))
+(defn- target-name ^String [t] (str (:extTypeName (tparams t))))
+
+(defn- type-text ^String [t] (c/type-text t))
+(defn- same-type? "Type equality: the same canonical text." [a b] (or (= a b) (= (type-text a) (type-text b))))
+(defn- q "A Type streamed into a diagnostic: quoted." ^String [t] (vu/quoted t))
+
+(defn- integer-type? "IntegerType (signless, signed or unsigned)." [t] (and (symbol? t) (some? (re-matches #"[su]?i[0-9]+" (name t)))))
+(defn- signless-int? [t] (and (symbol? t) (some? (re-matches #"i[0-9]+" (name t)))))
+(defn- int-width ^long [t] (long (or (c/int-type-width t) 0)))
+
+(def ^:private builtin-float-names
+  #{"bf16" "f16" "tf32" "f32" "f64" "f80" "f128" "f8E5M2" "f8E4M3" "f8E4M3FN" "f8E5M2FNUZ" "f8E4M3FNUZ" "f8E4M3B11FNUZ"
+    "f8E3M4" "f4E2M1FN" "f6E2M3FN" "f6E3M2FN" "f8E8M0FNU"})
+(defn- float-type? "FloatType: the builtin floats and LLVM's ppc_fp128 (FloatTypeInterface)." [t]
+  (or (and (symbol? t) (contains? builtin-float-names (name t))) (= "ppc_fp128" (llvm/llvm-type-kind t))))
+
+(defn- compatible-float-type?
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatibleFloatingPointType
+  [t]
+  (or (and (symbol? t) (contains? #{"bf16" "f16" "f32" "f64" "f80" "f128"} (name t))) (= "ppc_fp128" (kind t))))
+
+(defn- compatible-type? [t] (llvm/compatible-type? t))
+(defn- compatible-vector-type? [t] (llvm/compatible-vector-type? t))
+(defn- scalable-vector? "LLVM::isScalableVectorType." [t] (and (c/vector-type? t) (boolean (some true? (c/scalable-dims t)))))
+
+(defn- vector-num-elements
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: getVectorNumElements (an ElementCount: the count and whether scalable)
+  [t]
+  [(reduce * 1 (c/shape t)) (scalable-vector? t)])
+
+(defn- extract-vector-element-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: extractVectorElementType
+  [t]
+  (if (c/vector-type? t) (c/element-type t) t))
+
+(defn- compatible-outer-type?
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatibleOuterType
+  [t]
+  (cond
+    (and (symbol? t) (contains? #{"bf16" "f16" "f32" "f64" "f80" "f128" "token"} (name t))) true
+    (signless-int? t) true
+    (c/vector-type? t) (= 1 (c/rank t))
+    (contains? #{"array" "byte" "func" "label" "metadata" "ppc_fp128" "ptr" "struct" "target" "void" "x86_amx"} (kind t)) true
+    :else (let [s (type-text t)]
+            (or (.startsWith s "!ptr.ptr<#llvm.address_space<") (.startsWith s "!ptr.ptr<#nvvm.memory_space<")))))
+
+(defn- target-has-property?
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: LLVMTargetExtType::hasProperty (:zero-init HasZeroInit, :global CanBeGlobal)
+  [t prop]
+  (let [n (target-name t)
+        props (cond-> #{}
+                (.startsWith n "spirv.") (into [:zero-init :global])
+                (= n "amdgcn.named.barrier") (conj :global))]
+    (contains? props prop)))
+
+(defn- target-supports-mem-ops?
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: LLVMTargetExtType::supportsMemOps
+  [t]
+  (let [n (target-name t)] (or (.startsWith n "spirv.") (= n "aarch64.svcount"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; attributes
+
+(defn- string-attr? [a] (or (string? a) (and (seq? a) (= 'str (first a)))))
+(defn- string-value ^String [a] (if (string? a) a (str (second a))))
+(defn- int-attr? "IntegerAttr (BoolAttr included)." [a] (or (boolean? a) (and (seq? a) (= 'int (first a)))))
+(defn- float-attr? [a] (and (seq? a) (= 'float (first a))))
+(defn- elements-attr? "ElementsAttr: dense, dense_resource, sparse." [a]
+  (and (seq? a) (contains? #{'dense 'dense-resource 'sparse} (first a))))
+(defn- array-attr? "ArrayAttr: a vector." [a] (vector? a))
+(defn- flat-sym? [a] (and (seq? a) (= 'sym (first a)) (= 2 (count a))))
+(defn- llvm-attr? [a ^String mnemonic] (and (seq? a) (= 'dialect-attr (first a)) (= "llvm" (second a)) (= mnemonic (nth a 2 nil))))
+(defn- attr-params [a] (let [m (when (and (seq? a) (> (count a) 3)) (nth a 3))] (if (map? m) m {})))
+
+(defn- int-attr-type
+  "The type of an IntegerAttr's form: `(int V T)`, i64 when unwritten, i1 for a BoolAttr."
+  [a]
+  (cond (boolean? a) 'i1 (> (count a) 2) (nth a 2) :else 'i64))
+
+(defn- float-attr-type [a] (if (> (count a) 2) (nth a 2) 'f64))
+
+(defn- enum-int "An I64EnumAttr's value (`(int V T)`), `default` when absent." ^long [a ^long default]
+  (if (nil? a) default (long (or (c/int-value a) default))))
+
+(defn- linkage "The LinkageAttr's keyword (\"external\" when absent)." ^String [op]
+  (or (some-> (c/get-attr op "linkage") llvm/enum-attr-string) "external"))
+
+(defn- region-blocks [r] (rest r))
+(defn- block-ops [blk] (drop 3 blk))
+(defn- region-ops "The ops of a region, all its blocks." [r] (for [blk (region-blocks r) o (block-ops blk)] o))
+
+(defn- walk-ops
+  "Operation::walk's ops nested in `op` (not `op` itself), each before the ops nested in it."
+  [op]
+  (for [r (asm/op-regions op) blk (region-blocks r) o (block-ops blk) x (cons o (walk-ops o))] x))
+
+(defn- external? "FunctionOpInterface::isExternal: the body region has no block." [op]
+  (let [r (first (asm/op-regions op))] (or (nil? r) (c/region-empty? r))))
+
+(defn- func-type-parts "[return params var-arg] of an llvm.func's function_type." [op]
+  (let [t (c/get-attr op "function_type")]
+    (when (= "func" (kind t)) (llvm/llvm-function-type-parts t))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; symbols
+
+(defn- lookup-nested
+  ;; mlir/lib/IR/SymbolTable.cpp: SymbolTable::lookupNearestSymbolFrom with a nested reference: the root in the nearest
+  ;; symbol table, each nested name in the symbol table the previous symbol is
+  [op sym]
+  (when (and (seq? sym) (= 'sym (first sym)))
+    (loop [found (vu/lookup-symbol op (list 'sym (second sym))) names (drop 2 sym)]
+      (cond (nil? found) nil
+            (empty? names) found
+            :else (recur (some #(when (= (first names) (c/get-attr % "sym_name")) %)
+                               (for [r (asm/op-regions found) o (region-ops r)] o))
+                         (rest names))))))
+
+(defn- module-like?
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: satisfiesLLVMModule (the SymbolTable and IsolatedFromAbove traits)
+  [o]
+  (let [n (asm/op-name o)]
+    (and (asm/op-has-trait? n "::mlir::OpTrait::SymbolTable") (asm/op-has-trait? n "::mlir::OpTrait::IsIsolatedFromAbove"))))
+
+(defn- not-at-module-level? "The op's parent is known and is no module (satisfiesLLVMModule)." [op]
+  (let [p (vu/parent-op op)] (and p (not (module-like? p)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the IR around the op: blocks and successors
+
+(defn- containing-region "The region of `op`'s parent that holds `op`." [op]
+  (when-let [p (vu/parent-op op)]
+    (some (fn [r] (when (some #(identical? op %) (region-ops r)) r)) (asm/op-regions p))))
+
+(defn- successor-block "The block `nm` of the region that holds `op` (a successor), nil when unknown." [op nm]
+  (when-let [r (containing-region op)]
+    (some #(when (= (str (second %)) (str nm)) %) (region-blocks r))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; data layout (mlir/lib/Interfaces/DataLayoutInterfaces.cpp, LLVMTypes.cpp's DataLayoutTypeInterface of LLVMPointerType)
+
+(defn- dl-spec-entries "The type entries [[key-type value] ...] of an op's dlti.dl_spec, nil when none." [o]
+  (let [spec (c/get-attr o "dlti.dl_spec")]
+    (when (and (seq? spec) (= 'dialect-attr (first spec)))
+      (for [e (:entries (attr-params spec)) :let [m (attr-params e)] :when (seq? (:key m))] [(:key m) (:value m)]))))
+
+(defn- pointer-index-bitwidth
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: LLVMPointerType::getIndexBitwidth over getPointerDataLayoutEntry
+  ;; (PtrDLEntryPos::Index, else the size): the innermost spec with an entry for the pointer's address space; 64 for
+  ;; address space 0 without one, else address space 0's
+  ^long [op t]
+  (let [as (addr-space t)
+        entry (some (fn [o] (some (fn [[k v]] (when (and (ptr? k) (= as (addr-space k))) v)) (dl-spec-entries o)))
+                    (cons op (vu/ancestors-of op)))
+        vals (when entry (c/dense-elements-values entry))]
+    (cond
+      (seq vals) (long (if (> (count vals) 3) (nth vals 3) (nth vals 0)))
+      (zero? as) 64
+      :else (pointer-index-bitwidth op (list 'dialect-type "llvm" "ptr" {})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.alloca, llvm.mlir.zero
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: AllocaOp::verify
+(defn- verify-alloca [op]
+  (let [t (c/get-attr op "elem_type")]
+    (when (and (= "target" (kind t)) (not (target-supports-mem-ops? t)))
+      (c/op-error op "this target extension type cannot be used in alloca"))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: ZeroOp::verify
+(defn- verify-zero [op]
+  (let [t (first (asm/op-result-types op))]
+    (when (and (= "target" (kind t)) (not (target-has-property? t :zero-init)))
+      (c/op-error op "target extension type does not support zero-initializer"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; branches: llvm.switch, the weights
+
+(defn- verify-branch-weights
+  ;; mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchWeights (verifyWeights, WeightedBranchOpInterface)
+  [op]
+  (let [weights (c/array-values (c/get-attr op "branch_weights")) n (count (asm/op-successors op))]
+    (cond
+      (empty? weights) nil
+      (not= (count weights) n)
+      (str "expects number of branch weights to match number of successors: " (count weights) " vs " n)
+      (every? zero? weights) "branch weights cannot all be zero")))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: SwitchOp::verify
+(defn- verify-switch [op]
+  (let [cv (c/get-attr op "case_values")
+        ndest (dec (count (asm/op-successors op)))
+        nvals (when cv (count (c/dense-elements-values cv (reduce * 1 (or (c/shape (nth cv 2)) [1])))))]
+    (cond
+      (or (and (nil? cv) (pos? ndest)) (and cv (not= nvals ndest)))
+      (c/op-error op "expects number of case values to match number of case destinations")
+      (and cv (not (same-type? (first (asm/op-operand-types op)) (c/element-type (nth cv 2)))))
+      "expects case value type to match condition value type")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.getelementptr
+
+(def ^:private k-dynamic-index -2147483648)
+
+(defn- verify-struct-indices
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: verifyStructIndices (`indices` the GEPIndicesAdaptor: an IntegerAttr as
+  ;; [:const n], a dynamic index as [:value])
+  [op t ^long pos indices]
+  (when (< pos (count indices))
+    (let [k (kind t)]
+      (cond
+        (= "struct" k)
+        (let [[tag n] (nth indices pos) body (struct-body t)]
+          (cond
+            (not= :const tag) (c/op-error op (str "expected index " pos " indexing a struct to be constant"))
+            (or (neg? (long n)) (>= (long n) (count body))) (c/op-error op (str "index " pos " indexing a struct is out of bounds"))
+            :else (recur op (nth body n) (inc pos) indices)))
+        (c/vector-type? t) (recur op (c/element-type t) (inc pos) indices)
+        (= "array" k) (recur op (llvm/llvm-array-element-type t) (inc pos) indices)
+        :else (c/op-error op (str "type " (q t) " cannot be indexed (index #" pos ")"))))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: GEPOp::verify
+(defn- verify-gep [op]
+  (let [raw (vec (or (c/array-values (c/get-attr op "rawConstantIndices")) []))
+        ndyn (count (vu/vars op "dynamicIndices"))
+        flags (c/int-value (c/get-attr op "noWrapFlags"))]
+    (cond
+      (not= (count (filter #(= k-dynamic-index (long %)) raw)) ndyn)
+      (c/op-error op "expected as many dynamic indices as specified in 'rawConstantIndices'")
+      (and flags (= 1 (long flags)))
+      (c/op-error op "'inbounds_flag' cannot be used directly.")
+      :else
+      (verify-struct-indices op (c/get-attr op "elem_type") 1
+                             (mapv (fn [x] (if (= k-dynamic-index (long x)) [:value] [:const (long x)])) raw)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; memory accesses: llvm.load, llvm.store, llvm.atomicrmw, llvm.cmpxchg, llvm.fence
+
+(defn- atomic-compatible-type?
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: isTypeCompatibleWithAtomicOp, with the default data layout's sizes (an
+  ;; integer's or a float's its width, a pointer's 64 or a dl_spec's: always a power of two of at least 8 bits)
+  [t]
+  (cond
+    (ptr? t) true
+    (integer-type? t) (let [w (int-width t)] (and (>= w 8) (zero? (bit-and w (dec w)))))
+    (compatible-float-type? t) (let [w (long (or (c/int-or-float-bit-width t) (when (= "ppc_fp128" (kind t)) 128) 0))]
+                                 (and (>= w 8) (zero? (bit-and w (dec w)))))
+    :else false))
+
+(defn- verify-atomic-mem-op
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: verifyAtomicMemOp
+  [op value-type unsupported]
+  (let [ordering (enum-int (c/get-attr op "ordering") 0)]
+    (if (not= 0 ordering)
+      (cond
+        (not (atomic-compatible-type? value-type)) (c/op-error op (str "unsupported type " (q value-type) " for atomic access"))
+        (contains? unsupported ordering)
+        (c/op-error op (str "unsupported ordering '" (llvm/stringify-enum "AtomicOrdering@LLVMEnums.td:165" ordering) "'"))
+        (nil? (c/get-attr op "alignment")) (c/op-error op "expected alignment for atomic access"))
+      (when (some? (c/get-attr op "syncscope"))
+        (c/op-error op "expected syncscope to be null for non-atomic access")))))
+
+(defn- verify-dereferenceable
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMInterfaces.cpp: detail::verifyDereferenceableOpInterface
+  [op]
+  (when (some? (c/get-attr op "dereferenceable"))
+    (let [rs (asm/op-result-types op)]
+      (when (or (not= 1 (count rs)) (not (ptr? (first rs))))
+        (c/op-error op "expected op to return a single LLVM pointer type")))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: LoadOp::verify (release 5, acq_rel 6)
+(defn- verify-load [op]
+  (or (verify-dereferenceable op)
+      (verify-atomic-mem-op op (first (asm/op-result-types op)) #{5 6})))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: StoreOp::verify (acquire 4, acq_rel 6)
+(defn- verify-store [op]
+  (verify-atomic-mem-op op (first (asm/op-operand-types op)) #{4 6}))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: AtomicRMWOp::verify
+(defn- verify-atomicrmw [op]
+  (let [val-type (second (asm/op-operand-types op))
+        bin-op (llvm/stringify-enum "AtomicBinOp@LLVMEnums.td:136" (enum-int (c/get-attr op "bin_op") 0))
+        ordering (enum-int (c/get-attr op "ordering") 0)]
+    (or
+      (cond
+        (contains? #{"fadd" "fsub" "fmin" "fmax" "fminimum" "fmaximum" "fminimumnum" "fmaximumnum"} bin-op)
+        (if (compatible-vector-type? val-type)
+          (cond (scalable-vector? val-type) (c/op-error op "expected LLVM IR fixed vector type")
+                (not (compatible-float-type? (c/element-type val-type)))
+                (c/op-error op "expected LLVM IR floating point type for vector element"))
+          (when-not (compatible-float-type? val-type) (c/op-error op "expected LLVM IR floating point type")))
+        (= "xchg" bin-op)
+        (when-not (atomic-compatible-type? val-type) (c/op-error op "unexpected LLVM IR type for 'xchg' bin_op"))
+        :else
+        (let [w (if (integer-type? val-type) (int-width val-type) 0)]
+          (when-not (contains? #{8 16 32 64} w) (c/op-error op "expected LLVM IR integer type"))))
+      (when (< ordering 2) (c/op-error op "expected at least 'monotonic' ordering")))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: AtomicCmpXchgOp::verify
+(defn- verify-cmpxchg [op]
+  (let [val-type (nth (asm/op-operand-types op) 2 nil)
+        so (enum-int (c/get-attr op "success_ordering") 0)
+        fo (enum-int (c/get-attr op "failure_ordering") 0)]
+    (cond
+      (not (atomic-compatible-type? val-type)) (c/op-error op "unexpected LLVM IR type")
+      (or (< so 2) (< fo 2)) (c/op-error op "ordering must be at least 'monotonic'")
+      (contains? #{5 6} fo) (c/op-error op "failure ordering cannot be 'release' or 'acq_rel'"))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: FenceOp::verify
+(defn- verify-fence [op]
+  (when (contains? #{0 1 2} (enum-int (c/get-attr op "ordering") 0))
+    (c/op-error op "can be given only acquire, release, acq_rel, and seq_cst orderings")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; calls: llvm.call, llvm.invoke, llvm.call_intrinsic, llvm.intr.assume, llvm.inline_asm
+
+(defn- verify-operand-bundles
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: verifyOperandBundles
+  [op]
+  (let [tags (c/get-attr op "op_bundle_tags")
+        n (count (or (c/array-values (c/get-attr op "op_bundle_sizes")) []))
+        ntags (if (vector? tags) (count tags) 0)]
+    (cond
+      (and (vector? tags) (not-every? string-attr? tags)) "operand bundle tag must be a StringAttr"
+      (not= n ntags) (str "expected " n " operand bundle tags, but actually got " ntags))))
+
+(defn- callee-operands [op] (vu/operand-groups op))
+
+(defn- arg-operand-types
+  "getArgOperands' types: the callee operands, the first (the callee pointer) dropped for an indirect call."
+  [op]
+  (let [ts (mapv second (get (callee-operands op) "callee_operands"))]
+    (if (some? (c/get-attr op "callee")) ts (vec (rest ts)))))
+
+(defn- verify-var-callee-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: verifyCallOpVarCalleeType
+  [op]
+  (let [vt (c/get-attr op "var_callee_type")]
+    (when (= "func" (kind vt))
+      (let [[ret params var-arg] (llvm/llvm-function-type-parts vt)
+            args (arg-operand-types op)
+            results (asm/op-result-types op)]
+        (cond
+          (not var-arg) (c/op-error op "expected var_callee_type to be a variadic function type")
+          (> (count params) (count args)) (c/op-error op (str "expected var_callee_type to have at most " (count args) " parameters"))
+          :else
+          (or (some (fn [[p a]] (when-not (same-type? p a)
+                                  (c/op-error op (str "var_callee_type parameter type mismatch: " (q p) " != " (q a)))))
+                    (map vector params args))
+              (if (empty? results)
+                (when-not (llvm/void-type? ret) (c/op-error op "expected var_callee_type to return void"))
+                (when-not (same-type? (first results) ret)
+                  (c/op-error op (str "var_callee_type return type mismatch: " (q ret) " != " (q (first results))))))))))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: CallOp::verify
+(defn- verify-call [op] (verify-operand-bundles op))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: CallOp::verifySymbolUses. Not ported: verifyCallOpDebugInfo (the
+;; locations' DISubprogram, which the forms do not hold).
+(defn- verify-call-symbol-uses [op]
+  (or
+    (verify-var-callee-type op)
+    (let [callee (c/get-attr op "callee")
+          ops (get (callee-operands op) "callee_operands")
+          indirect (nil? callee)]
+      (if indirect
+        (cond
+          (empty? (asm/op-operands op)) (c/op-error op "must have either a `callee` attribute or at least an operand")
+          (not (ptr? (first (asm/op-operand-types op))))
+          (c/op-error op (str "indirect call expects a pointer as callee: " (q (first (asm/op-operand-types op))))))
+        (when (vu/known?)
+          (let [target (vu/lookup-symbol op callee)
+                nm (second callee)
+                fn-type (cond
+                          (nil? target) [:error (c/op-error op (str "'" nm "' does not reference a symbol in the current scope"))]
+                          (= "llvm.func" (asm/op-name target)) (c/get-attr target "function_type")
+                          (= "llvm.mlir.ifunc" (asm/op-name target)) (c/get-attr target "i_func_type")
+                          ;; an alias: the call's own operands and results (getCalleeFunctionType): nothing to compare
+                          (= "llvm.mlir.alias" (asm/op-name target)) [:alias]
+                          :else [:error (c/op-error op (str "'" nm "' does not reference a valid LLVM function, IFunc, or alias"))])]
+            (cond
+              (and (vector? fn-type) (= :error (first fn-type))) (second fn-type)
+              (and (vector? fn-type) (= :alias (first fn-type))) nil
+              (not= "func" (kind fn-type)) (c/op-error op (str "callee does not have a functional type: " (q fn-type)))
+              :else
+              (let [[ret params var-arg] (llvm/llvm-function-type-parts fn-type)
+                    n (count ops) results (asm/op-result-types op)
+                    void (llvm/void-type? ret)]
+                (cond
+                  (and var-arg (nil? (c/get-attr op "var_callee_type")))
+                  (c/op-error op "missing var_callee_type attribute for vararg call")
+                  (and (not var-arg) (not= (count params) n))
+                  (c/op-error op (str "incorrect number of operands (" n ") for callee (expecting: " (count params) ")"))
+                  (> (count params) n)
+                  (c/op-error op (str "incorrect number of operands (" n ") for varargs callee (expecting at least: " (count params) ")"))
+                  :else
+                  (or (some (fn [[i p o]] (when-not (same-type? o p)
+                                            (c/op-error op (str "operand type mismatch for operand " i ": " (q o) " != " (q p)))))
+                            (map vector (range) params (map second ops)))
+                      (cond
+                        (and (empty? results) (not void)) (c/op-error op "expected function call to produce a value")
+                        (and (seq results) void) (c/op-error op "calling function with void result must not produce values")
+                        (> (count results) 1) (c/op-error op "expected LLVM function call to produce 0 or 1 result")
+                        (and (seq results) (not (same-type? (first results) ret)))
+                        (c/op-error op (str "result type mismatch: " (q (first results)) " != " (q ret))))))))))))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: InvokeOp::verify (WeightedBranchOpInterface's verify first, a trait)
+(defn- verify-invoke [op]
+  (or (verify-branch-weights op)
+      (verify-var-callee-type op)
+      (when (vu/known?)
+        (when-let [unwind (successor-block op (second (asm/op-successors op)))]
+          (let [os (block-ops unwind)]
+            (cond
+              (empty? os) "must have at least one operation in unwind destination"
+              (not= "llvm.landingpad" (asm/op-name (first os)))
+              "first operation in unwind destination should be a llvm.landingpad operation"))))
+      (verify-operand-bundles op)))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: CallIntrinsicOp::verify
+(defn- verify-call-intrinsic [op]
+  (let [intrin (c/get-attr op "intrin")]
+    (or (when-not (and (string-attr? intrin) (.startsWith (string-value intrin) "llvm."))
+          (c/op-error op "intrinsic name must start with 'llvm.'"))
+        (verify-operand-bundles op))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: AssumeOp::verify
+(defn- verify-assume [op] (verify-operand-bundles op))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: InlineAsmOp::verify
+(defn- verify-inline-asm [op]
+  (let [k (c/get-attr op "tail_call_kind")]
+    (when (and k (= "musttail" (llvm/enum-attr-string k)))
+      (c/op-error op "tail call kind 'musttail' is not supported by this operation"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.landingpad
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: LandingpadOp::verify
+(defn- verify-landingpad [op]
+  (or
+    (when-let [f (vu/parent-of-type op "llvm.func")]
+      (when (nil? (c/get-attr f "personality")) "llvm.landingpad needs to be in a function with a personality"))
+    (when (and (nil? (c/get-attr op "cleanup")) (empty? (asm/op-operands op)))
+      "landingpad instruction expects at least one clause or cleanup attribute")
+    (when (vu/known?)
+      (some (fn [[idx t v]]
+              (when-not (= "array" (kind t))
+                (let [d (vu/defining-op v) dn (some-> d asm/op-name)]
+                  (cond
+                    (= "llvm.bitcast" dn)
+                    (let [a (first (vu/operand-values d))]
+                      ;; .attachNote(bcOp.getLoc()) (E1f: the result map's note at the llvm.bitcast)
+                      (when-not (= "llvm.mlir.addressof" (some-> (vu/defining-op a) asm/op-name))
+                        {:message "constant clauses expected"
+                         :notes [[d "global addresses expected as operand to bitcast used in clauses for landingpad"]]}))
+                    (contains? #{"llvm.mlir.zero" "llvm.mlir.addressof"} dn) nil
+                    :else (str "clause #" idx " is not a known constant - null, addressof, bitcast")))))
+            (map vector (range) (asm/op-operand-types op) (vu/operand-values op))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; aggregates: llvm.extractvalue, llvm.insertvalue, llvm.shufflevector
+
+(defn- insert-extract-value-element-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: getInsertExtractValueElementType: [:ok type] or [:error message]
+  [op container position]
+  (if-not (compatible-type? container)
+    [:error (c/op-error op (str "expected LLVM IR Dialect type, got " (q container)))]
+    (loop [t container ps position]
+      (if-let [idx (first ps)]
+        (let [k (kind t) idx (long idx)]
+          (cond
+            (= "array" k) (if (or (neg? idx) (>= idx (long (llvm/llvm-array-num-elements t))))
+                            [:error (c/op-error op (str "position out of bounds: " idx))]
+                            (recur (llvm/llvm-array-element-type t) (rest ps)))
+            (= "struct" k) (let [body (struct-body t)]
+                             (if (or (neg? idx) (>= idx (count body)))
+                               [:error (c/op-error op (str "position out of bounds: " idx))]
+                               (recur (nth body idx) (rest ps))))
+            :else [:error (c/op-error op (str "expected LLVM IR structure/array type, got: " (q t)))]))
+        [:ok t]))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: ExtractValueOp::verify
+(defn- verify-extractvalue [op]
+  (let [container (first (asm/op-operand-types op))
+        [tag t] (insert-extract-value-element-type op container (c/array-values (c/get-attr op "position")))
+        res (first (asm/op-result-types op))]
+    (if (= :error tag)
+      t
+      (when-not (same-type? res t)
+        (c/op-error op (str "Type mismatch: extracting from " (q container) " should produce " (q t) " but this op returns " (q res)))))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: InsertValueOp::verify
+(defn- verify-insertvalue [op]
+  (let [[container value] (asm/op-operand-types op)
+        [tag t] (insert-extract-value-element-type op container (c/array-values (c/get-attr op "position")))]
+    (if (= :error tag)
+      t
+      (when-not (same-type? value t)
+        (c/op-error op (str "Type mismatch: cannot insert " (q value) " into " (q container)))))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: ShuffleVectorOp::verify
+(defn- verify-shufflevector [op]
+  (when (and (scalable-vector? (first (asm/op-operand-types op)))
+             (some #(not= 0 (long %)) (c/array-values (c/get-attr op "mask"))))
+    (c/op-error op "expected a splat operation for scalable vectors")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.return
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: ReturnOp::verify
+(defn- verify-return [op]
+  (when-let [f (vu/parent-of-type op "llvm.func")]
+    (when-let [[ret] (func-type-parts f)]
+      (let [arg (first (asm/op-operand-types op))
+            ;; diag.attachNote(parent->getLoc()) (E1f: the result map's note at the llvm.func)
+            noted (fn [^String m] {:message (c/op-error op m) :notes [[f "when returning from function"]]})]
+        (cond
+          (llvm/void-type? ret) (when (seq (asm/op-operands op)) (noted "expected no operands"))
+          (empty? (asm/op-operands op)) (noted "expected 1 operand")
+          (not (same-type? ret arg)) (noted "mismatching result types"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; casts: llvm.zext, llvm.sext, llvm.bitcast, llvm.ptrtoaddr
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: verifyExtOp (ZExtOp::verify, SExtOp::verify)
+(defn- verify-ext [op]
+  (let [in (first (asm/op-operand-types op)) out (first (asm/op-result-types op))]
+    (if (compatible-vector-type? in)
+      (cond
+        (not (compatible-vector-type? out)) "input type is a vector but output type is an integer"
+        (not= (vector-num-elements in) (vector-num-elements out)) "input and output vectors are of incompatible shape"
+        (and (integer-type? (c/element-type in)) (integer-type? (c/element-type out))
+             (<= (int-width (c/element-type out)) (int-width (c/element-type in))))
+        "integer width of the output type is smaller or equal to the integer width of the input type")
+      (cond
+        (not (integer-type? out)) "input type is an integer but output type is a vector"
+        (and (integer-type? in) (<= (int-width out) (int-width in)))
+        "integer width of the output type is smaller or equal to the integer width of the input type"))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: BitcastOp::verify
+(defn- verify-bitcast [op]
+  (let [in (first (asm/op-operand-types op)) out (first (asm/op-result-types op))
+        src (extract-vector-element-type in) dst (extract-vector-element-type out)]
+    (when-not (or (= "byte" (kind src)) (= "byte" (kind dst)))
+      (cond
+        (not= (ptr? dst) (ptr? src)) (c/op-error op "can only cast pointers from and to pointers")
+        (not (ptr? dst)) nil
+        (and (c/vector-type? out) (not (c/vector-type? in))) (c/op-error op "cannot cast pointer to vector of pointers")
+        (and (not (c/vector-type? out)) (c/vector-type? in)) (c/op-error op "cannot cast vector of pointers to pointer")
+        (not= (addr-space dst) (addr-space src))
+        (c/op-error op "cannot cast pointers of different address spaces, use 'llvm.addrspacecast' instead")))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: PtrToAddrOp::verify (DataLayout::closest's index bitwidth: needs the
+;; section's forms for a dl_spec around the op)
+(defn- verify-ptrtoaddr [op]
+  (when (vu/known?)
+    (let [p (extract-vector-element-type (first (asm/op-operand-types op)))
+          i (extract-vector-element-type (first (asm/op-result-types op)))]
+      (when (and (ptr? p) (integer-type? i))
+        (let [w (pointer-index-bitwidth op p)]
+          (when (not= w (int-width i))
+            (c/op-error op (str "bit-width of integer result type " (q i) " must match the pointer bitwidth (" w
+                                ") specified in the datalayout"))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; intrinsics: llvm.intr.sincos, llvm.intr.masked.gather, llvm.intr.masked.scatter
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: SincosOp::verify
+(defn- verify-sincos [op]
+  (let [in (first (asm/op-operand-types op)) out (first (asm/op-result-types op))
+        body (when (= "struct" (kind out)) (struct-body out))]
+    (when-not (and (= "struct" (kind out)) (= 2 (count body)) (same-type? (first body) in) (same-type? (second body) in))
+      (c/op-error op (str "expected result type to be an homogeneous struct with two elements matching the operand type, but got "
+                          (q out))))))
+
+(defn- expected-ptrs-vector-type
+  ;; LLVM::getVectorType(extractVectorElementType(ptrs), getVectorNumElements(other))
+  [ptrs other]
+  (let [[n scalable] (vector-num-elements other)]
+    (llvm/vector-type (extract-vector-element-type ptrs) n scalable)))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: masked_gather::verify
+(defn- verify-masked-gather [op]
+  (let [ptrs (first (asm/op-operand-types op)) res (first (asm/op-result-types op))]
+    (when (c/vector-type? res)
+      (let [e (expected-ptrs-vector-type ptrs res)]
+        (when-not (same-type? ptrs e) (c/op-error op (str "expected operand #1 type to be " (q e))))))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: masked_scatter::verify
+(defn- verify-masked-scatter [op]
+  (let [[value ptrs] (asm/op-operand-types op)]
+    (when (c/vector-type? value)
+      (let [e (expected-ptrs-vector-type ptrs value)]
+        (when-not (same-type? ptrs e) (c/op-error op (str "expected operand #2 type to be " (q e))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.mlir.constant
+
+(defn- num-elements
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: getNumElements
+  ^long [t]
+  (cond (c/vector-type? t) (* (long (reduce * 1 (c/shape t))) (num-elements (c/element-type t)))
+        (= "array" (kind t)) (* (long (llvm/llvm-array-num-elements t)) (num-elements (llvm/llvm-array-element-type t)))
+        :else 1))
+
+(defn- constant-element-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: getElementType
+  [t]
+  (let [t (loop [t t] (if (= "array" (kind t)) (recur (llvm/llvm-array-element-type t)) t))]
+    (if (or (c/vector-type? t) (c/tensor-type? t)) (c/element-type t) t)))
+
+(defn- has-scalable-vector-type?
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: hasScalableVectorType
+  [t]
+  (cond (c/vector-type? t) (or (scalable-vector? t) (has-scalable-vector-type? (c/element-type t)))
+        (= "array" (kind t)) (has-scalable-vector-type? (llvm/llvm-array-element-type t))
+        :else false))
+
+(defn- float-semantics
+  "A float type's semantics, as an identity: the float type's name (bf16 and f16 differ, each float type has its own)."
+  [t]
+  (if (= "ppc_fp128" (kind t)) "ppc_fp128" (name t)))
+
+(defn- float-semantics-width ^long [sem]
+  (case sem "ppc_fp128" 128 (long (or (c/int-or-float-bit-width (symbol sem)) 0))))
+
+(defn- verify-struct-array-constant
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: verifyStructArrayConstant
+  [op array-type array-attr ^long dim]
+  (let [n (long (llvm/llvm-array-num-elements array-type)) el (llvm/llvm-array-element-type array-type)
+        zero-or-undef? #(or (llvm-attr? % "zero") (llvm-attr? % "undef"))]
+    (cond
+      (not= n (count array-attr))
+      (c/op-error op (str "array attribute size does not match array type size in dimension " dim ": " (count array-attr) " vs. " n))
+      (= "array" (kind el))
+      (some (fn [[idx e]]
+              (cond (zero-or-undef? e) nil
+                    (not (array-attr? e))
+                    (c/op-error op (str "nested attribute for sub-array in dimension " dim " at index " idx
+                                        " must be a zero, or undef, or array attribute"))
+                    :else (verify-struct-array-constant op el e (inc dim))))
+            (map vector (range) array-attr))
+      (ptr? el)
+      (some (fn [[idx e]]
+              (when-not (or (flat-sym? e) (zero-or-undef? e) (llvm-attr? e "poison"))
+                (c/op-error op (str "pointer array element at index " idx " must be a flat symbol reference, zero, undef, or poison"))))
+            (map vector (range) array-attr))
+      (not= "struct" (kind el)) (c/op-error op "for array with an array attribute must have a struct element type")
+      :else
+      (let [ns (count (struct-body el))]
+        (some (fn [[idx e]]
+                (cond (zero-or-undef? e) nil
+                      (not (array-attr? e))
+                      (c/op-error op (str "nested attribute for struct element at index " idx " must be a zero, or undef, or array attribute"))
+                      (not= (count e) ns)
+                      (c/op-error op (str "nested array attribute size for struct element at index " idx " must match struct size: "
+                                          (count e) " vs. " ns))))
+              (map vector (range) array-attr))))))
+
+(defn- elements-attr-type "The type of an ElementsAttr's form (its last part)." [a] (last a))
+
+(defn- splat-elements?
+  "SplatElementsAttr: a dense attribute whose elements are all one value (DenseIntOrFPElementsAttrStorage::getKey and
+  DenseStringElementsAttrStorage::getKey detect a splat from the data: a single value written, or every element equal)."
+  [a]
+  (and (seq? a) (= 'dense (first a))
+       (or (not (vector? (second a)))
+           (let [vs (c/dense-elements-values a)] (and (seq vs) (apply = vs))))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: ConstantOp::verify
+(defn- verify-constant [op]
+  (let [v (c/get-attr op "value") t (first (asm/op-result-types op))
+        verify-float-semantics
+        (fn [sem et]
+          (cond
+            (float-type? et)
+            (when (not= sem (float-semantics et)) (c/op-error op "attribute and type have different float semantics"))
+            (integer-type? et)
+            (let [w (float-semantics-width sem)]
+              (when-not (= w (int-width et)) (c/op-error op (str "expected integer type of width " w))))))]
+    (cond
+      (string-attr? v)
+      (let [n (c/string-byte-length (string-value v))]
+        (when-not (and (= "array" (kind t)) (= n (long (llvm/llvm-array-num-elements t)))
+                       (let [e (llvm/llvm-array-element-type t)] (and (integer-type? e) (= 8 (int-width e)))))
+          (c/op-error op (str "expected array type of " n " i8 elements for the string constant"))))
+      (= "struct" (kind t))
+      (if-not (array-attr? v)
+        (c/op-error op "expected array attribute for struct type")
+        (let [body (struct-body t)]
+          (if (not= (count v) (count body))
+            (c/op-error op (str "expected array attribute of size " (count body)))
+            (some (fn [[i a et]]
+                    (cond
+                      (not (or (signless-int? et) (= 'index et) (float-type? et)))
+                      (c/op-error op "expected struct element types to be floating point type or integer type")
+                      (not (or (float-attr? a) (int-attr? a)))
+                      (c/op-error op "expected element of array attribute to be floating point or integer")
+                      (not (same-type? (if (float-attr? a) (float-attr-type a) (int-attr-type a)) et))
+                      (c/op-error op (str "struct element at index " i " is of wrong type"))))
+                  (map vector (range) v body)))))
+      (= "target" (kind t)) (c/op-error op "does not support target extension type.")
+      (int-attr? v) (when-not (integer-type? t) (c/op-error op "expected integer type"))
+      (float-attr? v) (verify-float-semantics (float-semantics (float-attr-type v)) t)
+      (elements-attr? v)
+      (if (has-scalable-vector-type? t)
+        (when-not (splat-elements? v) (c/op-error op "scalable vector type requires a splat attribute"))
+        (if-not (or (c/vector-type? t) (= "array" (kind t)))
+          (c/op-error op "expected vector or array type")
+          (let [at (elements-attr-type v)
+                an (long (reduce * 1 (or (c/shape at) [1])))
+                tn (num-elements t)]
+            (if (not= tn an)
+              (c/op-error op (str "type and attribute have a different number of elements: " tn " vs. " an))
+              (let [ae (constant-element-type at) re (constant-element-type t)]
+                (cond
+                  (float-type? ae) (verify-float-semantics (float-semantics ae) re)
+                  (and (integer-type? ae) (not (integer-type? re)))
+                  (c/op-error op "expected integer element type for integer elements attribute")))))))
+      (array-attr? v)
+      (if-not (= "array" (kind t))
+        (c/op-error op "expected array or struct type for array attribute")
+        (verify-struct-array-constant op t v 0))
+      :else (c/op-error op "only supports integer, float, string or elements attributes"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; globals: llvm.mlir.global, llvm.mlir.alias, llvm.mlir.ifunc, llvm.mlir.global_ctors, llvm.mlir.global_dtors,
+;; llvm.mlir.addressof, llvm.comdat
+
+(defn- verify-comdat
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: verifyComdat
+  [op]
+  (when-let [a (c/get-attr op "comdat")]
+    (when (vu/known?)
+      (let [s (lookup-nested op a)]
+        (when-not (and s (= "llvm.comdat_selector" (asm/op-name s))) "expected comdat symbol")))))
+
+(defn- zero-attribute?
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: isZeroAttribute
+  [v]
+  (cond
+    (boolean? v) (false? v)
+    (int-attr? v) (let [x (c/int-value v)] (and x (zero? (long x))))
+    (float-attr? v) (let [s (str (second v))] (try (zero? (Double/parseDouble s)) (catch Exception _ false)))
+    (and (seq? v) (= 'dense (first v))) (every? #(and (number? %) (zero? (double %))) (c/dense-elements-values v))
+    (array-attr? v) (every? zero-attribute? v)
+    :else false))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: GlobalOp::verify, the checks verify-global (ops/llvm.ae) does not make:
+;; the type's validity, the module level, the target extension types, common linkage's zero value, the comdat. In the
+;; C++'s order with verify-global's (which runs first): a section that fails both reports verify-global's.
+(defn- verify-global-rest [op]
+  (let [t (c/get-attr op "global_type") v (c/get-attr op "value")]
+    (cond
+      (not (if (compatible-outer-type? t) (not (contains? #{"void" "metadata" "label"} (kind t))) false))
+      (c/op-error op "expects type to be a valid element type for an LLVM global")
+      (= 'token t) (c/op-error op "expects type to be a valid element type for an LLVM global")
+      (not-at-module-level? op) (c/op-error op "must appear at the module level")
+      (and (= "target" (kind t)) (not (target-has-property? t :global)))
+      (c/op-error op "this target extension type cannot be used in a global")
+      (and (= "target" (kind t)) (some? v))
+      (c/op-error op "global with target extension type can only be initialized with zero-initializer")
+      (and (= "common" (linkage op)) (some? v) (not (zero-attribute? v)))
+      (c/op-error op "expected zero value for 'common' linkage")
+      :else (verify-comdat op))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: GlobalOp::verifyRegions
+(defn- has-no-effect?
+  ;; MemoryEffectOpInterface::hasNoEffect of an op that implements the interface, false for one that does not: the
+  ;; NoMemoryEffect trait (Pure's), an empty MemoryEffects<[]>; of the ops with their own getEffects, llvm.inline_asm's
+  ;; (none without has_side_effects), the others' (llvm.load, llvm.store, ...: an access) not empty
+  [o]
+  (let [n (asm/op-name o) defs (map :def (:traits (asm/op-def n)))]
+    (cond (some #(contains? #{"NoMemoryEffect" "Pure" "MemoryEffects<[]>"} %) defs) true
+          (= "llvm.inline_asm" n) (not (c/has-attr? o "has_side_effects"))
+          :else false)))
+
+(defn- verify-global-regions [op]
+  (when-let [blk (second (first (asm/op-regions op)))]
+    (let [os (block-ops blk) ret (last os)]
+      (when (and ret (= "llvm.return" (asm/op-name ret)))
+        (let [rt (first (asm/op-operand-types ret)) t (c/get-attr op "global_type")]
+          (cond
+            (empty? (asm/op-operands ret)) (c/op-error op "initializer region cannot return void")
+            (not (same-type? rt t)) (c/op-error op (str "initializer region type " (q rt) " does not match global type " (q t)))
+            ;; op.emitError() at the op (E1f: the result map's :at)
+            (some #(not (has-no-effect? %)) os)
+            {:at (first (filter #(not (has-no-effect? %)) os)) :message "ops with side effects not allowed in global initializers"}
+            (some? (c/get-attr op "value")) (c/op-error op "cannot have both initializer value and region")))))))
+
+(defn- check-global-xtor-data
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: checkGlobalXtorData
+  [data]
+  (when (and (seq data) (not-every? #(or (flat-sym? %) (llvm-attr? % "zero")) data))
+    "data element must be symbol or #llvm.zero"))
+
+(defn- verify-xtors
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: GlobalCtorsOp::verify, GlobalDtorsOp::verify
+  [^String what op]
+  (let [xs (c/get-attr op (str what "s")) data (c/get-attr op "data") prio (c/get-attr op "priorities")]
+    (or (check-global-xtor-data data)
+        (when-not (= (count xs) (count prio) (count data))
+          (str what "s, priorities, and data must have the same number of elements")))))
+
+(defn- verify-symbol-attr-use
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: verifySymbolAttrUse
+  [op sym]
+  (let [f (vu/lookup-symbol op sym) nm (second sym)]
+    (cond
+      (not (and f (= "llvm.func" (asm/op-name f)))) (c/op-error op (str "'" nm "' does not reference a valid LLVM function"))
+      (external? f) (c/op-error op (str "'" nm "' does not have a definition")))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: GlobalCtorsOp::verifySymbolUses, GlobalDtorsOp::verifySymbolUses
+(defn- verify-xtors-symbol-uses [^String what op]
+  (when (vu/known?)
+    (some #(when (flat-sym? %) (verify-symbol-attr-use op %)) (c/get-attr op (str what "s")))))
+
+(defn- alias-addr-space
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: AliasOp::getAddrSpace (the initializer's returned pointer's)
+  [alias]
+  (let [ret (last (some-> (first (asm/op-regions alias)) second block-ops))
+        t (when ret (first (asm/op-operand-types ret)))]
+    (when (ptr? t) (addr-space t))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: AddressOfOp::verifySymbolUses
+(defn- verify-addressof-symbol-uses [op]
+  (when (vu/known?)
+    (let [s (vu/lookup-symbol op (c/get-attr op "global_name"))
+          n (some-> s asm/op-name)
+          t (first (asm/op-result-types op))]
+      (cond
+        (not (contains? #{"llvm.mlir.global" "llvm.func" "llvm.mlir.alias" "llvm.mlir.ifunc"} n))
+        (c/op-error op "must reference a global defined by 'llvm.mlir.global', 'llvm.mlir.alias' or 'llvm.func' or 'llvm.mlir.ifunc'")
+        (or (and (= "llvm.mlir.global" n) (not= (enum-int (c/get-attr s "addr_space") 0) (addr-space t)))
+            (and (= "llvm.mlir.alias" n) (let [a (alias-addr-space s)] (and a (not= (long a) (addr-space t))))))
+        (c/op-error op "pointer address space must match address space of the referenced global or alias")))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: DSOLocalEquivalentOp::verifySymbolUses
+(defn- verify-dso-local-equivalent-symbol-uses [op]
+  (when (vu/known?)
+    (let [s (vu/lookup-symbol op (c/get-attr op "function_name")) n (some-> s asm/op-name)]
+      (cond
+        (not (contains? #{"llvm.func" "llvm.mlir.alias"} n))
+        (c/op-error op "must reference a global defined by 'llvm.func' or 'llvm.mlir.alias'")
+        (and (= "llvm.mlir.alias" n)
+             (some (fn [o] (when (= "llvm.mlir.addressof" (asm/op-name o))
+                             (= "llvm.mlir.global" (some-> (vu/lookup-symbol op (c/get-attr o "global_name")) asm/op-name))))
+                   (walk-ops s)))
+        (c/op-error op "must reference an alias to a function")
+        (= "extern_weak" (linkage s)) (c/op-error op "target function with 'extern_weak' linkage not allowed")))))
+
+(def ^:private alias-linkages #{"external" "internal" "private" "weak" "weak_odr" "linkonce" "linkonce_odr" "available_externally"})
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: AliasOp::verify
+(defn- verify-alias [op]
+  (let [t (c/get-attr op "alias_type") l (linkage op)]
+    (cond
+      (not (and (compatible-outer-type? t) (not (contains? #{"void" "metadata" "label"} (kind t))) (not= 'token t)))
+      (c/op-error op "expects type to be a valid element type for an LLVM global alias")
+      (not (contains? alias-linkages l))
+      (c/op-error op (str "'" l "' linkage not supported in aliases, available options: private, internal, linkonce, weak, "
+                          "linkonce_odr, weak_odr, external or available_externally")))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: AliasOp::verifyRegions
+(defn- verify-alias-regions [op]
+  (when-let [blk (second (first (asm/op-regions op)))]
+    (let [os (block-ops blk) ret (last os)]
+      (when (and ret (= "llvm.return" (asm/op-name ret)))
+        (cond
+          (or (empty? (asm/op-operands ret)) (not (ptr? (first (asm/op-operand-types ret)))))
+          (c/op-error op "initializer region must always return a pointer")
+          ;; op.emitError() at the op (E1f: the result map's :at)
+          (some #(not (has-no-effect? %)) os)
+          {:at (first (filter #(not (has-no-effect? %)) os)) :message "ops with side effects are not allowed in alias initializers"})))))
+
+(def ^:private ifunc-linkages #{"external" "internal" "private" "weak" "weak_odr" "linkonce" "linkonce_odr"})
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: IFuncOp::verify
+(defn- verify-ifunc [op]
+  (let [l (linkage op)]
+    (when-not (contains? ifunc-linkages l)
+      (c/op-error op (str "'" l "' linkage not supported in ifuncs, available options: private, internal, linkonce, weak, "
+                          "linkonce_odr, weak_odr, or external linkage")))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: IFuncOp::verifySymbolUses
+(defn- verify-ifunc-symbol-uses [op]
+  (when (vu/known?)
+    (loop [s (vu/lookup-symbol op (c/get-attr op "resolver")) guard 0]
+      (let [n (some-> s asm/op-name)]
+        (if (and (= "llvm.mlir.alias" n) (< guard 64))
+          (let [ret (last (some-> (first (asm/op-regions s)) second block-ops))
+                d (when ret (vu/defining-op (first (vu/operand-values ret))))]
+            (when (and d (= "llvm.mlir.addressof" (asm/op-name d)))
+              (recur (vu/lookup-symbol op (c/get-attr d "global_name")) (inc guard))))
+          (let [resolver (when (= "llvm.func" n) s)]
+            (cond
+              (nil? resolver) (c/op-error op "must have a function resolver")
+              (or (external? resolver) (= "available_externally" (linkage resolver)))
+              (c/op-error op "resolver must be a definition")
+              (not (ptr? (first (func-type-parts resolver)))) (c/op-error op "resolver must return a pointer")
+              (let [rt (c/get-attr op "resolver_type")]
+                (or (not (ptr? rt)) (not= (addr-space rt) (enum-int (c/get-attr op "address_space") 0))))
+              (c/op-error op "resolver has incorrect type"))))))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: ComdatOp::verifyRegions
+(defn- verify-comdat-regions [op]
+  ;; op.emitError() at the op (E1f: the result map's :at)
+  (some #(when-not (= "llvm.comdat_selector" (asm/op-name %)) {:at % :message "only comdat selector symbols can appear in a comdat region"})
+        (mapcat region-ops (asm/op-regions op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; module-level ops: llvm.linker_options, llvm.module_flags
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: LinkerOptionsOp::verify
+(defn- verify-linker-options [op]
+  (when (not-at-module-level? op) (c/op-error op "must appear at the module level")))
+
+(def ^:private rocdl-intrinsic-integer-attrs
+  ;; mlir/include/mlir/Dialect/LLVMIR/ROCDLAttrs.td: the ROCDL_IntrinsicIntegerEnumAttr mnemonics
+  ;; (IntrinsicIntegerAttrInterface)
+  #{"buffer_oob_mode" "mfma_perm_b" "mfma_neg_modifier" "matrix_format" "wmma_matrix_scale" "wmma_matrix_scale_format"
+    "wmma_c_modifier" "sched_group_mask" "pre_gfx12_cache_policy" "gfx942_cache_policy" "gfx12_cache_policy"
+    "gfx12_atomic_cache_policy"})
+
+(defn- verify-module-flag-value
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMAttrs.cpp: LLVM::detail::verifyModuleFlagValue
+  [op ^String key value]
+  (cond
+    (= key "CG Profile")
+    (when-not (and (array-attr? value) (every? #(llvm-attr? % "cgprofile_entry") value))
+      (c/op-error op "'CG Profile' key expects an array of '#llvm.cgprofile_entry'"))
+    (= key "ProfileSummary")
+    (when-not (llvm-attr? value "profile_summary")
+      (c/op-error op "'ProfileSummary' key expects a '#llvm.profile_summary' attribute"))
+    (or (int-attr? value) (string-attr? value)
+        (and (seq? value) (= 'dialect-attr (first value)) (= "rocdl" (second value))
+             (contains? rocdl-intrinsic-integer-attrs (nth value 2 nil))))
+    nil
+    (and (array-attr? value) (seq value) (every? string-attr? value)) nil
+    :else
+    (c/op-error op (str "only integer, integer-like dialect attributes, string, and string-array values are currently supported "
+                        "for unknown key '\"" key "\"'"))))
+
+(defn- module-flag-parts
+  "[behavior key value] of a ModuleFlagAttrInterface attribute, nil for another attribute: #llvm.mlir.module_flag and ROCDL's
+  buffer_oob_mode_flag, tbuffer_oob_mode_flag (mlir/lib/Dialect/LLVMIR/IR/ROCDLDialect.cpp: max, their keys)."
+  [a]
+  (cond
+    (llvm-attr? a "mlir.module_flag") (let [m (attr-params a)] [(str (:behavior m)) (string-value (:key m)) (:value m)])
+    (and (seq? a) (= 'dialect-attr (first a)) (= "rocdl" (second a)) (= "buffer_oob_mode_flag" (nth a 2 nil)))
+    ["max" "amdgpu.buffer.oob.mode" (list 'dialect-attr "rocdl" "buffer_oob_mode" (attr-params a))]
+    (and (seq? a) (= 'dialect-attr (first a)) (= "rocdl" (second a)) (= "tbuffer_oob_mode_flag" (nth a 2 nil)))
+    ["max" "amdgpu.tbuffer.oob.mode" (list 'dialect-attr "rocdl" "buffer_oob_mode" (attr-params a))]))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: ModuleFlagsOp::verify
+(defn- verify-module-flags [op]
+  (or
+    (when (not-at-module-level? op) (c/op-error op "must appear at the module level"))
+    (loop [flags (seq (c/get-attr op "flags")) seen #{}]
+      (when-let [f (first flags)]
+        (if-let [[behavior key value] (module-flag-parts f)]
+          (or (verify-module-flag-value op key value)
+              (cond
+                (= "require" behavior) (recur (rest flags) seen)
+                (contains? seen key) (c/op-error op (str "expected module flag key '" key "' to be unique for non-require flags"))
+                :else (recur (rest flags) (conj seen key))))
+          (c/op-error op "expected a module flag attribute"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.blockaddress
+
+(defn- block-tag-id [a] (:id (attr-params a)))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: BlockAddressOp::verify (getBlockTagOp: the function looked up from the
+;; nearest LLVM module, its llvm.blocktag of the tag)
+(defn- verify-blockaddress [op]
+  (when (vu/known?)
+    (let [ba (attr-params (c/get-attr op "block_addr"))
+          f (vu/lookup-symbol op (:function ba))
+          tag (block-tag-id (:tag ba))]
+      (when-not (and f (= "llvm.func" (asm/op-name f))
+                     (some #(and (= "llvm.blocktag" (asm/op-name %)) (= tag (block-tag-id (c/get-attr % "tag")))) (walk-ops f)))
+        (c/op-error op "expects an existing block label target in the referenced function")))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: BlockAddressOp::verifySymbolUses
+(defn- verify-blockaddress-symbol-uses [op]
+  (when (vu/known?)
+    (let [f (vu/lookup-symbol op (:function (attr-params (c/get-attr op "block_addr"))))]
+      (when-not (and f (= "llvm.func" (asm/op-name f)))
+        (c/op-error op "must reference a function defined by 'llvm.func'")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.func: the LLVM dialect's attribute hooks (FunctionOpInterface's trait), LLVMFuncOp::verify, verifyRegions
+
+(def ^:private ptr-unit-attrs #{"llvm.noalias" "llvm.readonly" "llvm.readnone" "llvm.writeonly" "llvm.nest" "llvm.nocapture"
+                                "llvm.nofree" "llvm.nonnull"})
+(def ^:private ptr-type-attrs #{"llvm.sret" "llvm.byval" "llvm.byref" "llvm.elementtype" "llvm.inalloca" "llvm.preallocated"})
+(def ^:private int-unit-attrs #{"llvm.signext" "llvm.zeroext"})
+(def ^:private ptr-int-attrs #{"llvm.align" "llvm.dereferenceable" "llvm.dereferenceable_or_null"})
+(def ^:private any-unit-attrs #{"llvm.noundef" "llvm.inreg" "llvm.returned"})
+
+(defn- type-attr? "TypeAttr: a type's form (a bare symbol other than `unit`, or a type's list)." [a]
+  (or (and (symbol? a) (not= 'unit a))
+      (and (seq? a) (contains? #{'dialect-type 'vector 'tensor 'memref 'fn 'type-alias 'complex 'tuple 'opaque-type} (first a)))))
+
+(defn- verify-parameter-attribute
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: LLVMDialect::verifyParameterAttribute
+  [param-type ^String nm v]
+  (let [verify-value-type (compatible-type? param-type)
+        qn (str "\"" nm "\"")
+        unit (fn [] (when-not (= 'unit v) (str qn " should be a unit attribute")))
+        type-attr (fn [] (when-not (type-attr? v) (str qn " should be a type attribute")))
+        int-attr (fn [] (when-not (int-attr? v) (str qn " should be an integer attribute")))
+        pointer (fn [] (when (and verify-value-type (not (ptr? param-type))) (str qn " attribute attached to non-pointer LLVM type")))
+        integer (fn [] (when (and verify-value-type (not (integer-type? param-type))) (str qn " attribute attached to non-integer LLVM type")))]
+    (cond
+      (contains? ptr-unit-attrs nm) (or (unit) (pointer))
+      (contains? ptr-type-attrs nm) (or (type-attr) (pointer))
+      (contains? int-unit-attrs nm) (or (unit) (integer))
+      (contains? ptr-int-attrs nm) (or (int-attr) (pointer))
+      (= "llvm.alignstack" nm) (int-attr)
+      (contains? any-unit-attrs nm) (unit))))
+
+(def ^:private invalid-result-attrs
+  #{"llvm.allocalign" "llvm.allocptr" "llvm.byval" "llvm.byref" "llvm.inalloca" "llvm.nest" "llvm.nocapture" "llvm.nofree"
+    "llvm.preallocated" "llvm.readnone" "llvm.readonly" "llvm.returned" "llvm.alignstack" "llvm.sret" "llvm.writeonly"})
+
+(defn- verify-region-result-attribute
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: LLVMDialect::verifyRegionResultAttribute
+  [res-type ^String nm v]
+  (cond
+    (llvm/void-type? res-type) "cannot attach result attributes to functions with a void return"
+    (contains? invalid-result-attrs nm) (str "\"" nm "\" is not a valid result attribute")
+    :else (verify-parameter-attribute res-type nm v)))
+
+(defn- verify-nvvm-region-arg-attribute
+  ;; mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp: NVVMDialect::verifyRegionArgAttribute (llvm.func's trait calls it for an
+  ;; argument's `nvvm.` attributes)
+  [op arg-dict ^String nm v]
+  (when (= "nvvm.grid_constant" nm)
+    (cond
+      (not (c/has-attr? op "nvvm.kernel")) "'\"nvvm.grid_constant\"' attribute must be present only on kernel arguments"
+      (not= 'unit v) "'\"nvvm.grid_constant\"' must be a unit attribute"
+      (nil? (c/pairs-get (c/sorted-pairs arg-dict) "llvm.byval"))
+      "'\"nvvm.grid_constant\"' attribute requires the argument to also have attribute 'llvm.byval'")))
+
+(defn- verify-llvm-attr-dicts
+  ;; mlir/include/mlir/Interfaces/FunctionInterfaces.h: function_interface_impl::verifyTrait's calls of the LLVM dialect's
+  ;; verifyRegionArgAttribute and verifyRegionResultAttribute (the `llvm.` attributes of the argument and result
+  ;; dictionaries; the counts and the dictionaries' kinds verify-llvm-func checks first)
+  [op params results]
+  (let [arg-attrs (c/get-attr op "arg_attrs") res-attrs (c/get-attr op "res_attrs")
+        each (fn [all types f nvvm]
+               (when (and (vector? all) (= (count all) (count types)))
+                 (some (fn [[d t]]
+                         (when (map? d)
+                           (some (fn [[nm v]] (cond (.startsWith ^String nm "llvm.") (f t nm v)
+                                                    (and nvvm (.startsWith ^String nm "nvvm.")) (verify-nvvm-region-arg-attribute op d nm v)))
+                                 (c/sorted-pairs d))))
+                       (map vector all types))))]
+    (or (each arg-attrs params verify-parameter-attribute true)
+        (each res-attrs results verify-region-result-attribute false))))
+
+(defn- verify-block-tags
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: verifyBlockTags (the message emitted at the second llvm.blocktag: the result
+  ;; map's :at, E1f)
+  [op]
+  (loop [os (filter #(= "llvm.blocktag" (asm/op-name %)) (walk-ops op)) seen #{}]
+    (when-let [o (first os)]
+      (let [id (block-tag-id (c/get-attr o "tag"))]
+        (if (contains? seen id)
+          {:at o :message (str "duplicate block tag '" id "' in the same function: ")}
+          (recur (rest os) (conj seen id)))))))
+
+(defn- verify-landingpad-types
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: LLVMFuncOp::verify's walk over llvm.landingpad and llvm.resume
+  [op]
+  (loop [os (filter #(contains? #{"llvm.landingpad" "llvm.resume"} (asm/op-name %)) (walk-ops op)) ty nil]
+    (when-let [o (first os)]
+      (let [lp (= "llvm.landingpad" (asm/op-name o))
+            t (if lp (first (asm/op-result-types o)) (first (asm/op-operand-types o)))]
+        (cond
+          (nil? ty) (recur (rest os) t)
+          (not (same-type? ty t))
+          (if lp
+            "'llvm.landingpad' should have a consistent result type inside a function"
+            "'llvm.resume' should have a consistent input type inside a function")
+          :else (recur (rest os) ty))))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: LLVMFuncOp::verify, after the trait's dialect attribute hooks
+(defn- verify-llvm-func [op]
+  (or
+    (when-let [[ret params] (func-type-parts op)]
+      (verify-llvm-attr-dicts op params (if (llvm/void-type? ret) [] [ret])))
+    (let [l (linkage op)]
+      (cond
+        (= "common" l) (c/op-error op "functions cannot have 'common' linkage")
+        :else
+        (or (verify-comdat op)
+            (if (external? op)
+              (when-not (contains? #{"external" "extern_weak"} l)
+                (c/op-error op "external functions must have 'external' or 'extern_weak' linkage"))
+              (cond
+                (and (c/has-attr? op "no_inline") (c/has-attr? op "always_inline"))
+                "no_inline and always_inline attributes are incompatible"
+                (and (c/has-attr? op "optimize_none") (not (c/has-attr? op "no_inline")))
+                (c/op-error op "with optimize_none must also be no_inline")
+                :else (or (verify-landingpad-types op) (verify-block-tags op)))))))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: LLVMFuncOp::verifyRegions
+(defn- verify-llvm-func-regions [op]
+  (when-not (external? op)
+    (when-let [[_ params] (func-type-parts op)]
+      (let [args (c/entry-block-args (first (asm/op-regions op)))]
+        (some (fn [i] (let [t (second (nth args i nil))]
+                        (when (and t (not (compatible-type? t))) (c/op-error op (str "entry block argument #" i " is not of LLVM type")))))
+              (range (count params)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the Symbol interface
+
+(defn- verify-symbol-parent
+  ;; mlir/include/mlir/IR/SymbolInterfaces.td: SymbolOpInterface's verify, its check of the parent (a registered parent
+  ;; op without the SymbolTable trait). Its other checks: the name and visibility attributes' kinds are ODS's; the
+  ;; declaration's public visibility needs the op's isDeclaration, not ported.
+  [op]
+  (let [p (vu/parent-op op)]
+    (when (and p (asm/op-def (asm/op-name p)) (not (asm/op-has-trait? (asm/op-name p) "::mlir::OpTrait::SymbolTable")))
+      (c/op-error op "symbol's parent must have the SymbolTable trait"))))
+
+(defn- symbol-first [f] (fn [op] (or (verify-symbol-parent op) (f op))))
+
+(defn- verify-nvvm-operation-attributes
+  ;; mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp: NVVMDialect::verifyOperationAttribute, for llvm.func's discardable `nvvm.`
+  ;; attributes in name order (IR/Verifier.cpp's verifyOnEntrance calls it for every op's, before its invariants; ported on
+  ;; llvm.func alone, where the pinned tests put them: the check of `nvvm.kernel` on another op is not ported)
+  [op]
+  (let [a (c/op-discardable op)]
+    (some (fn [[^String nm v]]
+            (cond
+              (and (contains? #{"nvvm.maxntid" "nvvm.reqntid" "nvvm.cluster_dim"} nm)
+                   (not (and (seq? v) (= 'array (first v)) (= 'i32 (second v)) (<= 1 (count (nth v 2)) 3))))
+              (str "'\"" nm "\"' attribute must be integer array with maximum 3 index")
+              (and (contains? #{"nvvm.minctasm" "nvvm.maxnreg" "nvvm.cluster_max_blocks"} nm) (not (int-attr? v)))
+              (str "'\"" nm "\"' attribute must be integer constant")
+              (and (= "nvvm.blocksareclusters" nm)
+                   (not (and (c/has-attr? op "nvvm.reqntid") (c/has-attr? op "nvvm.cluster_dim"))))
+              "'\"nvvm.blocksareclusters\"' attribute must be used along with 'nvvm.reqntid' and 'nvvm.cluster_dim'"))
+          (when (map? a) (c/sorted-pairs a)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; registration
+
+(defn- reg [nm f fname & {:keys [regions rname]}]
+  ;; `regions` a verifyRegions (rname ...::verifyRegions) or a verifySymbolUses (rname ...::verifySymbolUses), each in its phase
+  (vu/port! nm (cond-> {:verify f :cpp [(str dialect-cpp fname)] :by "E1e"}
+                 regions (assoc (if (and rname (.endsWith ^String rname "verifySymbolUses")) :verify-symbol-uses :verify-regions)
+                                regions)
+                 rname (update :cpp conj (str dialect-cpp rname)))))
+
+(reg "llvm.alloca" verify-alloca "AllocaOp::verify")
+(reg "llvm.atomicrmw" verify-atomicrmw "AtomicRMWOp::verify")
+(reg "llvm.bitcast" verify-bitcast "BitcastOp::verify")
+(reg "llvm.blockaddress" verify-blockaddress "BlockAddressOp::verify"
+     :regions verify-blockaddress-symbol-uses :rname "BlockAddressOp::verifySymbolUses")
+(reg "llvm.call" verify-call "CallOp::verify" :regions verify-call-symbol-uses :rname "CallOp::verifySymbolUses")
+(reg "llvm.call_intrinsic" verify-call-intrinsic "CallIntrinsicOp::verify")
+(reg "llvm.cmpxchg" verify-cmpxchg "AtomicCmpXchgOp::verify")
+(vu/port! "llvm.comdat" {:verify verify-symbol-parent :verify-regions verify-comdat-regions
+                         :cpp ["mlir/include/mlir/IR/SymbolInterfaces.td: SymbolOpInterface's verify (the parent's trait)"
+                               (str dialect-cpp "ComdatOp::verifyRegions")] :by "E1e"})
+(reg "llvm.extractvalue" verify-extractvalue "ExtractValueOp::verify")
+(reg "llvm.fence" verify-fence "FenceOp::verify")
+(vu/port! "llvm.func"
+          {:verify (fn [op] (or (verify-nvvm-operation-attributes op) ((symbol-first verify-llvm-func) op)))
+           :verify-regions verify-llvm-func-regions
+           :cpp ["mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp: NVVMDialect::verifyOperationAttribute, verifyRegionArgAttribute"
+                 "mlir/include/mlir/IR/SymbolInterfaces.td: SymbolOpInterface's verify (the parent's trait)"
+                 (str dialect-cpp "LLVMDialect::verifyRegionArgAttribute, verifyRegionResultAttribute, verifyParameterAttribute")
+                 (str dialect-cpp "LLVMFuncOp::verify") (str dialect-cpp "LLVMFuncOp::verifyRegions")]
+           :by "E1e"})
+(reg "llvm.getelementptr" verify-gep "GEPOp::verify")
+(reg "llvm.inline_asm" verify-inline-asm "InlineAsmOp::verify")
+(reg "llvm.insertvalue" verify-insertvalue "InsertValueOp::verify")
+(reg "llvm.intr.assume" verify-assume "AssumeOp::verify")
+(reg "llvm.intr.masked.gather" verify-masked-gather "masked_gather::verify")
+(reg "llvm.intr.masked.scatter" verify-masked-scatter "masked_scatter::verify")
+(reg "llvm.intr.sincos" verify-sincos "SincosOp::verify")
+(reg "llvm.invoke" verify-invoke "InvokeOp::verify")
+(reg "llvm.landingpad" verify-landingpad "LandingpadOp::verify")
+(reg "llvm.linker_options" verify-linker-options "LinkerOptionsOp::verify")
+(reg "llvm.load" verify-load "LoadOp::verify")
+(reg "llvm.mlir.alias" (symbol-first verify-alias) "AliasOp::verify" :regions verify-alias-regions :rname "AliasOp::verifyRegions")
+(reg "llvm.mlir.constant" verify-constant "ConstantOp::verify")
+(reg "llvm.mlir.global" (symbol-first verify-global-rest) "GlobalOp::verify (the rest of it)"
+     :regions verify-global-regions :rname "GlobalOp::verifyRegions")
+(reg "llvm.mlir.global_ctors" #(verify-xtors "ctor" %) "GlobalCtorsOp::verify"
+     :regions #(verify-xtors-symbol-uses "ctor" %) :rname "GlobalCtorsOp::verifySymbolUses")
+(reg "llvm.mlir.global_dtors" #(verify-xtors "dtor" %) "GlobalDtorsOp::verify"
+     :regions #(verify-xtors-symbol-uses "dtor" %) :rname "GlobalDtorsOp::verifySymbolUses")
+(reg "llvm.mlir.ifunc" (symbol-first verify-ifunc) "IFuncOp::verify" :regions verify-ifunc-symbol-uses :rname "IFuncOp::verifySymbolUses")
+(reg "llvm.mlir.zero" verify-zero "ZeroOp::verify")
+(reg "llvm.module_flags" verify-module-flags "ModuleFlagsOp::verify")
+(reg "llvm.ptrtoaddr" verify-ptrtoaddr "PtrToAddrOp::verify")
+(reg "llvm.return" verify-return "ReturnOp::verify")
+(reg "llvm.sext" verify-ext "SExtOp::verify (verifyExtOp)")
+(reg "llvm.shufflevector" verify-shufflevector "ShuffleVectorOp::verify")
+(reg "llvm.store" verify-store "StoreOp::verify")
+(vu/port! "llvm.switch" {:verify (fn [op] (or (verify-branch-weights op) (verify-switch op)))
+                         :cpp ["mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchWeights"
+                               (str dialect-cpp "SwitchOp::verify")] :by "E1e"})
+(vu/port! "llvm.cond_br" {:verify verify-branch-weights
+                          :cpp ["mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchWeights"] :by "E1e"})
+(reg "llvm.zext" verify-ext "ZExtOp::verify (verifyExtOp)")
+(vu/port! "llvm.mlir.addressof" {:verify-symbol-uses verify-addressof-symbol-uses
+                                 :cpp [(str dialect-cpp "AddressOfOp::verifySymbolUses")] :by "E1e"})
+(vu/port! "llvm.dso_local_equivalent" {:verify-symbol-uses verify-dso-local-equivalent-symbol-uses
+                                       :cpp [(str dialect-cpp "DSOLocalEquivalentOp::verifySymbolUses")] :by "E1e"})

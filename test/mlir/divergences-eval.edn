@@ -1,0 +1,54 @@
+;; mliri's divergences (bin/repr-mlir eval; doc/mlir/MLIRI.md, "The classes"): the classes every row of test/mlir/eval-results.edn
+;; and test/mlir/eval-beside.edn that does not pass falls into, in goi's format (test/goi/divergences.edn): a row is in the first
+;; class whose :ids holds its ID, one of whose :id-match regexps finds its ID, or one of whose :match regexps finds "RESULT REASON"
+;; (RESULT without its colon). :kind :by-design (the program's own level gives another output than the pipeline's, MLS11 (a)) or
+;; :deferred (a later burst's work, named in :next). Read with the Clojure reader.
+[
+ {:id :unread-custom
+  :title "repr/mlir stops at an operation in a custom form it does not read yet"
+  :kind :deferred
+  :why "mliri runs what repr/mlir reads (MLS11 (a): the module is handed over as its generic print). At the integration head f841552a7 three files stopped the read: tosa.max_pool2d (C++'s parser) and vector.shuffle's result type (inferReturnTypes in C++, 0-d-vectors.mlir and shuffle.mlir); since D2's merge (mlir2-1208 c70058c23) vector.shuffle reads and both files run and pass (N2), one file stops: Tosa/CPU's, at tosa.max_pool2d; no run. Since P's merge (mlir2-1208 d4edd53d5) tosa.max_pool2d reads and Tosa/CPU's run passes (N4). Since N4 three of Vector/CPU/X86's stop at x86.avx512.mask.compress and x86.avx512.vp2intersect, whose formats' type transformer (VectorType::get in C++) the format engine does not run; their runs are lli's on the LLVM IR anyway (:target-intrinsics). Since D4's merge (mlir2-1208 ec0f2933c, the x86 mask type transformer) the three read; no run of theirs is mliri's (lli with avx512bw, avx512vp2intersect), so their :no-runs rows are :target-intrinsics', as X86/dot.mlir's."
+  :next "x86's format transformers"
+  :decided "queue 633, track N"
+  :match [#"^unread custom: "]}
+ {:id :unread-error
+  :title "repr/mlir reports an error on a valid file"
+  :kind :deferred
+  :why "none at the integration head f841552a7 (vector.outerproduct's operand type through a !alias read since E1's fix); kept for the reader's regressions."
+  :decided "queue 633, track N"
+  :match [#"^unread error: "]}
+ {:id :pipeline-representation
+  :title "a CHECK prefix that checks the representation a pass gives the values, not the program's values"
+  :kind :by-design
+  :why "test-wide-int-emulation-constants-i16.mlir's EMULATED lines expect each i16 printed as the emulation's vector<2xi8> (--test-arith-emulate-wide-int=widest-int-supported=8): at the program's own level (MLS11 (a)) an i16 prints as an i16."
+  :decided "queue 633, track N; MLS11 (a)"
+  :ids ["Integration/Dialect/Arith/CPU/test-wide-int-emulation-constants-i16.mlir#4"]}
+ {:id :transform-not-preserving
+  :title "a transform script on the RUN line that changes what the program computes"
+  :kind :by-design
+  :why "test-matmul-masked-vec.mlir's -transform-interpreter vectorizes an 8x4 linalg.matmul with vector_sizes [4, 4, 2] (transform.structured.vectorize, masked): the vectorized program computes the first four rows only and the CHECK lines expect the other four as zeros; at the program's own level (MLS11 (a)) the matmul computes all eight. The other transform scripts of the families (tiling, packing, vectorization with sizes that cover the shapes) keep the results and their tests pass."
+  :decided "queue 633, track N; MLS11 (a)"
+  :ids ["Integration/Dialect/Linalg/CPU/test-matmul-masked-vec.mlir#1"]}
+ {:id :undefined-contents
+  :title "a program that reads a tensor's undefined contents, which the pipeline's bufferization defines"
+  :kind :by-design
+  :why "ArmSVE/1d-depthwise-conv.mlir casts %input_init (a tensor.empty: its contents undefined) into the convolution's input, not %input, the linalg.fill of 5 into it: at the program's own level (MLS11 (a)) the convolution reads undefined contents (mliri's tensor.empty is zeros: every output 0); -one-shot-bufferize=\"bufferize-function-boundaries\" writes the fill in place into tensor.empty's buffer (One-Shot Analysis finds no definition of the empty tensor's value, OneShotAnalysis.cpp's findDefinitions, for the convolution's read to conflict with), so the compiled program reads 5s and the CHECK lines expect 60, 70, ... 110."
+  :decided "queue 633, N3; MLS11 (a)"
+  :ids ["Integration/Dialect/Linalg/CPU/ArmSVE/1d-depthwise-conv.mlir#9"]}
+ {:id :target-intrinsics
+  :title "a program that needs a target's own state or intrinsics: ArmSME's 128-bit tile over bytes at VL >= SVL (since N8; its streaming mode before), X86's AVX-512, AMX and inline assembly"
+  :kind :deferred
+  :why "queue 633, N4 measured the target families at the integration head (doc/mlir/MLIRI.md §5): 26 rows of ArmSME (Vector/CPU/ArmSME, Linalg/CPU/ArmSME: 18 files) need SME's streaming mode, its own vector length (setArmSVLBits, arm_sme.streaming_vl: vscale in a streaming function is SVL / 128, not SVE's VL), its tiles (a vector of two scalable dimensions printed row by row, VectorPrintToArmSMELowering) and vector.mask around vector.outerproduct; 12 rows of X86 (Vector/CPU/X86 and its AMX, LLVMIR/CPU/X86: 12 files) are runs of lli on the LLVM IR (mlir-translate | %lli, no mlir-runner: no run of mliri's) or programs of llvm.inline_asm (x86 assembly). None is a small emulation: SME's needs the streaming state per function (the pipeline's -enable-arm-streaming), X86's an x86 interpreter for AMX's tiles and the assembly."
+  :next "X86's left to a target interpreter. Since N7 (queue 633) the tile print (-test-lower-to-arm-sme, the driver's --arm-sme) and vector.mask are mliri's: outerproduct-f32's and -f64's eight runs and tile-fill's left the class, 17 ArmSME rows in it. Since N8 (queue 633, doc/mlir/MLIRI.md §11) SME's streaming mode and vector length are mliri's (setArmSVLBits, arm_sme.streaming_vl, arm_sme.tile_load; the default SVL 256 bits, 633-N8 (b)): 16 of the 17 left the class; load-store-128-bit-tile.mlir#8 stays (633-N8 (c)): its memref.view reinterprets an i8 buffer as i128 elements (mliri's buffers hold one slot an element, no vector an integer above 64 bits) and its non-streaming caller sizes the tile by SVE's vscale, which needs VL >= SVL (Linux's defaults, 512 and 256 bits; mliri's VL is N3's 128): an emulation of the memory's bytes and VL's default left"
+  :decided "queue 633, N4"
+  :ids ["Integration/Dialect/Vector/CPU/ArmSME/load-store-128-bit-tile.mlir#8"
+        "Integration/Dialect/LLVMIR/CPU/X86/test-inline-asm-vector.mlir#1"
+        "Integration/Dialect/LLVMIR/CPU/X86/test-inline-asm.mlir#1" "Integration/Dialect/Vector/CPU/X86/AMX/mulf-full.mlir"
+        "Integration/Dialect/Vector/CPU/X86/AMX/mulf.mlir" "Integration/Dialect/Vector/CPU/X86/AMX/muli-ext.mlir"
+        "Integration/Dialect/Vector/CPU/X86/AMX/muli-full.mlir" "Integration/Dialect/Vector/CPU/X86/AMX/muli.mlir"
+        "Integration/Dialect/Vector/CPU/X86/AMX/tilezero-block.mlir" "Integration/Dialect/Vector/CPU/X86/AMX/tilezero.mlir"
+        "Integration/Dialect/Vector/CPU/X86/dot.mlir" "Integration/Dialect/Vector/CPU/X86/inline-asm-vector-avx512.mlir"
+        "Integration/Dialect/Vector/CPU/X86/rsqrt.mlir"
+        "Integration/Dialect/Vector/CPU/X86/mask-compress.mlir" "Integration/Dialect/Vector/CPU/X86/sparse-dot-product.mlir"
+        "Integration/Dialect/Vector/CPU/X86/vp2intersect-i32.mlir"]}
+]

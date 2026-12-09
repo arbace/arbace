@@ -1,0 +1,365 @@
+(ns arbace.repr.mlir.generic
+  "repr/mlir's generic syntax (doc/mlir/SPEC.md §5; ML3): a port of mlir/lib/AsmParser/Parser.cpp's OperationParser and
+  TopLevelOperationParser at llvmorg-23.1.5 for operations in the generic form, their regions, blocks, block arguments,
+  successors, properties, attribute dictionaries, function types and trailing locations, and the top level: attribute
+  and type aliases and the file metadata `{-# ... #-}`. An operation in a custom form (its name a bare identifier, the
+  syntax its own) is ML4's: the parse stops there with ex-info {:mlir/custom {:op NAME :line L :col C}}, never guessing it.
+  The read is syntactic, as builtin's: the SSA names' resolution (uses defined, no redefinition, `#N` in range), the
+  blocks' forward references, the dialects' registration and the operations' own verifiers are later levels'.
+  While it parses, every item of mode :full (doc/mlir/SPEC.md §6) has its span recorded in the text's order
+  (lex/push-item!): a top-level alias or metadata, an operation without regions, and an operation with regions as its
+  head (to the first region's `{`), its blocks' labels and nested items, the separators `}, {` and its tail."
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.builtin :as b]))
+
+(set! *warn-on-reflection* true)
+
+(declare parse-operation)
+
+(defonce ^{:doc "ML4's dispatch of an operation in a custom form (arbace.repr.mlir.asm sets it when it loads): (f st results start
+  depth) parses it from its name and returns its form; nil: the custom form throws {:mlir/custom ...}, as ML3 did."}
+  custom-op-hook (atom nil))
+
+(defonce ^{:doc "Operation::create's defaults for an op read in the generic form (queue 633, D2; the format engine sets it when it
+  loads): (f NAME PROPS ATTRS) -> [PROPS' POPULATED], PROPS' the properties with the defaults the text left out (ODS's
+  DefaultValuedAttr, a property's storage's initial value), POPULATED their keys (the op's :mlir/populated metadata); nil
+  hook: the op as written."}
+  populate-hook (atom nil))
+
+(defonce ^{:doc "OperationName::mightHaveTrait<OpTrait::IsTerminator> for the op `name` (arbace.repr.mlir.asm sets it when it
+  loads): (f name) -> false when a registered op is no terminator; nil: any op might be one."}
+  terminator-hook (atom nil))
+
+(def ^:dynamic *allow-unregistered*
+  "MLIRContext::allowsUnregisteredDialects, mlir-opt's -allow-unregistered-dialect: true, the reader's default, reads a
+  generic op of any dialect; false (bound by a caller that knows the tool's flags: the oracle's judges, queue 633 P5)
+  refuses a generic op that is not registered and whose dialect is not (registered-op-hook), as OperationParser::
+  parseGenericOperation does at llvmorg-23.1.5 (AsmParser/Parser.cpp:1541-1553), at the token after the name."
+  true)
+
+(defonce ^{:doc "arbace.repr.mlir.asm's (f name): true when the op is registered or its dialect is (the registry the reader
+  models, asm/*stock*'s); consulted only when *allow-unregistered* is false."}
+  registered-op-hook (atom nil))
+
+(defonce ^{:doc "The checks MLIR's parser makes on an op once it is parsed (the generated parse's verifyInherentAttrs and
+  genParserTypeResolution's type constraints, setPropertiesFromAttribute after Parser.cpp's parseGenericOperation and
+  parseCustomOperation; track K's arbace.mlir.verify-ods ports them): (f st op-form) -> nil, or {:at OFFSET :message MSG}
+  (an error: the read stops there), anything else (a refusal) letting the read go on. nil (the default): none run."}
+  op-parsed-hook (atom nil))
+
+(defn check-parsed!
+  "Runs op-parsed-hook on an op just read: its error is the read's."
+  [st op]
+  (when-let [h @op-parsed-hook]
+    (let [r (h st op)]
+      (when (and (map? r) (string? (:message r)) (number? (:at r)))
+        (l/fail! st (:message r) (long (:at r))))))
+  nil)
+
+(defn name-form
+  "An operation's name in the forms: a symbol when it prints bare and reads back as one, else the string."
+  [^String n]
+  (if (and (l/bare-identifier? n) (not (#{"nil" "true" "false"} n))) (symbol n) n))
+
+(def block-name-form name-form)
+
+(defn ssa-use
+  "Parser::parseSSAUse: `%x` or `%x#N`, a symbol spelled so (`allow-result-number` false: no `#N`)."
+  ([st] (ssa-use st true))
+  ([st allow-result-number]
+  (when-not (l/is? st :percent) (l/wrong-token! st "expected SSA operand"))
+  (let [n (l/spelling st) at {:mlir/at (l/tstart st)}]
+    (l/consume! st)
+    (when (and (not allow-result-number) (l/is? st :hash))
+      (l/fail! st "result number not allowed in argument list"))
+    (if (l/is? st :hash)
+      (let [d (subs (l/spelling st) 1)]
+        (when-not (re-matches #"[0-9]+" d) (l/fail! st "invalid SSA value result number"))
+        (l/consume! st)
+        (with-meta (symbol (str n "#" (Long/parseLong d))) at))
+      (with-meta (symbol n) at)))))
+
+(defn parse-trailing-loc
+  "OperationParser::parseTrailingLocationSpecifier: the location after `loc(`, or nil when no `loc` follows."
+  [st]
+  (when (l/consume-kw-if! st "loc")
+    (l/expect! st :lparen "expected '(' in location")
+    (let [x (if (and (l/is? st :hash) (neg? (.indexOf (l/spelling st) ".")))
+              (let [n (subs (l/spelling st) 1)] (l/consume! st) (list 'attr-alias n))
+              (b/parse-location st))]
+      (l/expect! st :rparen "expected ')' in location")
+      x)))
+
+(defn parse-block-args [st]
+  (l/comma-list st :lparen :rparen ""
+                (fn []
+                  (let [v (ssa-use st)]
+                    (l/expect! st :colon "expected ':' and type for SSA operand")
+                    (let [t (b/parse-type st) lc (parse-trailing-loc st)]
+                      (if lc [v t lc] [v t]))))))
+
+(defn parse-block-body [st depth]
+  (loop [ops []]
+    (if (or (l/is? st :caret) (l/is? st :rbrace))
+      ops
+      (recur (conj ops (parse-operation st depth))))))
+
+(defn parse-labeled-block [st depth ^java.util.HashSet names]
+  (let [start (l/tstart st)]
+    (when-not (l/is? st :caret) (l/wrong-token! st "expected block name"))
+    (let [n (subs (l/spelling st) 1)]
+      (when-not (.add names n) (l/fail! st (str "redefinition of block '^" n "'")))
+      (l/consume! st)
+      (let [args (if (l/is? st :lparen) (parse-block-args st) [])]
+        (l/expect! st :colon "expected ':' after block name")
+        (l/push-item! st start (l/prev-end st))
+        (apply list 'block (block-name-form n) args (parse-block-body st depth))))))
+
+(defn parse-region-body
+  "OperationParser::parseRegion after its `{`: the blocks to the `}` (not consumed). `entry-args` (a custom operation's
+  region, OperationParser::parseRegionBody): the entry block's arguments [[%a T] or [%a T L] ...], named, so the entry
+  block takes no label."
+  ([st depth] (parse-region-body st depth nil))
+  ([st depth entry-args]
+  (if (and (empty? entry-args) (l/is? st :rbrace))
+    (list 'region)
+    (let [names (java.util.HashSet.)
+          first-block (cond
+                        (seq entry-args)
+                        (do (when (l/is? st :caret) (l/fail! st "invalid block name in region with named arguments"))
+                            (apply list 'block nil (vec entry-args) (parse-block-body st depth)))
+                        (l/is? st :caret) (parse-labeled-block st depth names)
+                        :else (apply list 'block nil [] (parse-block-body st depth)))]
+      (loop [blocks [first-block]]
+        (if (l/is? st :rbrace)
+          (apply list 'region blocks)
+          (recur (conj blocks (parse-labeled-block st depth names)))))))))
+
+(defn- generic-operation
+  "OperationParser::parseGenericOperation and parseGenericOperationAfterOpName, from the name (a string token)."
+  [st results ^long start ^long depth]
+  (let [s (l/text st)
+        name-loc (l/tstart st)
+        nm (l/string-value s (l/tstart st) (l/tend st))]
+    (when (= "" nm) (l/fail! st "empty operation name is invalid"))
+    (when (>= (.indexOf nm "\u0000") 0) (l/fail! st "null character not allowed in operation name"))
+    (l/consume! st)
+    (when-not *allow-unregistered*
+      (when-let [h @registered-op-hook]
+        (when-not (h nm)
+          (l/fail! st (str "operation being parsed with an unregistered dialect. If this is intended, please use "
+                           "-allow-unregistered-dialect with the MLIR tool used")))))
+    (l/expect! st :lparen "expected '(' to start operand list")
+    (let [operands (if (l/is? st :percent) (l/comma-list st nil nil "" #(ssa-use st)) [])
+          _ (l/expect! st :rparen "expected ')' to end operand list")
+          succ (when (l/is? st :lsquare)
+                 ;; Parser.cpp:1438: at the `[`, before the op's type is read
+                 (when-let [h @terminator-hook] (when-not (h nm) (l/fail! st "successors in non-terminator")))
+                 (l/consume! st)
+                 (l/comma-list-until st :rsquare
+                                     #(do (when-not (l/is? st :caret) (l/wrong-token! st "expected block name"))
+                                          (let [n (subs (l/spelling st) 1)] (l/consume! st) (block-name-form n)))
+                                     false))
+          prop-at (when (l/is? st :less) (l/tstart st))
+          props (when (l/consume-if! st :less)
+                  (let [p (b/parse-attr st)] (l/expect! st :greater "expected '>' to close properties") p))
+          regions (when (l/consume-if! st :lparen)
+                    (loop [rs [] close -1]
+                      (let [lb (l/tstart st)]
+                        (l/expect! st :lbrace "expected '{' to begin a region")
+                        (if (empty? rs) (l/push-item! st start (l/prev-end st)) (l/push-item! st close (l/prev-end st)))
+                        (let [r (parse-region-body st (inc depth))
+                              c (l/tstart st)]
+                          (l/consume! st)
+                          (if (l/consume-if! st :comma)
+                            (recur (conj rs r) c)
+                            (do (l/expect! st :rparen "expected ')' to end region list")
+                                [(conj rs r) c]))))))
+          attrs (when (l/is? st :lbrace) (b/parse-attr-dict st))
+          _ (l/expect! st :colon "expected ':' followed by operation type")
+          tpos (l/tstart st)
+          t (b/parse-type st)]
+      (when-not (and (seq? t) (#{'fn 'type-alias} (first t))) (l/fail! st "expected function type" tpos))
+      (when (= 'fn (first t))
+        (let [n (count operands) m (count (second t))]
+          (when-not (= n m) (l/fail! st (str "expected " n " operand type" (if (= n 1) "" "s") " but had " m) tpos)))
+        (when (seq results)
+          (let [nres (count (nth t 2))
+                want (reduce + (map (fn [r] (let [x (name r) i (.indexOf x ":")] (if (neg? i) 1 (Long/parseLong (subs x (inc i)))))) results))]
+            (when (zero? nres) (l/fail! st "cannot name an operation with no results" start))
+            (when-not (= nres want) (l/fail! st (str "operation defines " nres " results but was provided " want " to bind") start)))))
+      (let [lc (parse-trailing-loc st)
+            [rs close] regions
+            ;; Operation::create's populateDefaultAttrs and initProperties (queue 633, D2): mode :full keeps the text as
+            ;; written (the item's text in the layer), the metadata names what the read added
+            h @populate-hook
+            [props populated] (if (and h (or (nil? props) (map? props))) (h nm props attrs) [props nil])]
+        (if rs (l/push-item! st close (l/prev-end st)) (l/push-item! st start (l/prev-end st)))
+        (let [op (with-meta
+                   (apply list (cond-> ['op (vec results) (name-form nm) operands]
+                                 succ (conj :succ succ)
+                                 props (conj :props props)
+                                 rs (conj :regions rs)
+                                 (seq attrs) (conj :attrs attrs)
+                                 true (conj :type t)
+                                 lc (conj :loc lc)))
+                   (cond-> {:mlir/at name-loc}
+                     (seq populated) (assoc :mlir/populated populated)
+                     ;; the properties written `<...>` (633-K9: populated ones are not)
+                     prop-at (assoc :mlir/prop-dict prop-at)))]
+          (check-parsed! st op)
+          op)))))
+
+(defn parse-operation
+  "OperationParser::parseOperation: the result list, then a generic operation; a custom one throws {:mlir/custom ...}."
+  [st ^long depth]
+  (let [start (l/tstart st)
+        results (when (l/is? st :percent)
+                  (let [rs (l/comma-list st nil nil ""
+                                         (fn []
+                                           (when-not (l/is? st :percent) (l/wrong-token! st "expected valid ssa identifier"))
+                                           (let [n (l/spelling st) at {:mlir/at (l/tstart st)}]
+                                             (l/consume! st)
+                                             (if (l/consume-if! st :colon)
+                                               (do (when-not (l/is? st :int) (l/wrong-token! st "expected integer number of results"))
+                                                   (let [v (l/parse-uint (l/spelling st))]
+                                                     (when (or (nil? v) (zero? (.signum ^java.math.BigInteger v)) (> (.bitLength ^java.math.BigInteger v) 63))
+                                                       (l/fail! st "expected named operation to have at least 1 result"))
+                                                     (l/consume! st)
+                                                     (with-meta (if (= 1 (.longValue ^java.math.BigInteger v)) (symbol n) (symbol (str n ":" v))) at)))
+                                               (with-meta (symbol n) at)))))]
+                    (l/expect! st :equal "expected '=' after SSA name")
+                    rs))]
+    (case (l/kind st)
+      :string (generic-operation st results start depth)
+      (:bare :kw) (if-let [f @custom-op-hook]
+                    (f st results start depth)
+                    (let [[ln c] (l/line-col (l/text st) (l/tstart st))]
+                      (throw (ex-info (str ln ":" c ": an operation in a custom form: " (l/spelling st))
+                                      {:mlir/custom {:op (l/spelling st) :line ln :col c :at (l/tstart st)}}))))
+      (l/wrong-token! st "expected operation name in quotes"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the top level
+
+(defn- resource-value [st]
+  (let [v (case (l/kind st)
+            :string (l/string-value (l/text st) (l/tstart st) (l/tend st))
+            :kw (cond (l/kw? st "true") true (l/kw? st "false") false :else (list 'token (l/spelling st)))
+            (do (l/check-error! st) (list 'token (l/spelling st))))]
+    (l/consume! st)
+    v))
+
+(defn- keyword-or-string [st msg]
+  (case (l/kind st)
+    (:bare :kw :inttype) (let [k (l/spelling st)] (l/consume! st) k)
+    :string (let [k (l/string-value (l/text st) (l/tstart st) (l/tend st))] (l/consume! st) k)
+    (l/fail! st msg)))
+
+;; queue 633 E1g: the dialect resources' checks of mlir-opt's parse (AsmParser/Parser.cpp:
+;; TopLevelOperationParser::parseDialectResourceFileMetadata, Parser::parseResourceHandle, ParsedResourceEntry::parseAsBlob):
+;; the dialects with an OpAsmDialectInterface are builtin's and test's (their blob managers: declareResource takes any key,
+;; parseResource a blob) and ml_program's (declareResource's default: no key)
+(def ^:dynamic *check-resources* "Whether the read makes these checks (a negative control binds it false)." true)
+(def ^:private resource-dialects #{"builtin" "test" "ml_program"})
+(def ^:private blob-dialects #{"builtin" "test"})
+
+(defn- resource-dialect-check!
+  "parseDialectResourceFileMetadata's body before its entries: the dialect loaded (at its name), with a resource handler (at
+  the current token)."
+  [st ^String n ^long npos]
+  (cond (not (if-let [h @b/registered-dialect-hook] (h n) true)) (l/fail! st (str "dialect '" n "' is unknown") npos)
+        (not (resource-dialects n)) (l/fail! st (str "unexpected 'resource' section for dialect '" n "'"))))
+
+(defn- resource-key-check!
+  "parseResourceHandle's declareResource (at the key): ml_program declares none."
+  [st ^String n ^String key ^long kpos]
+  (when-not (blob-dialects n) (l/fail! st (str "unknown 'resource' key '" key "' for dialect '" n "'") kpos)))
+
+(defn- resource-blob-check!
+  "ParsedResourceEntry::parseAsBlob of the value token (kind and spelling, at vpos): Token::getHexStringValue (a string, its
+  spelling's `0x` and pairs of hex digits), then at least the 4 bytes of the alignment, a power of 2 or 0."
+  [st ^String key kind ^String spelling ^long vpos]
+  (let [bytes (when (= :string kind) (subs spelling 1 (dec (count spelling))))
+        hex (when (and bytes (.startsWith ^String bytes "0x")) (subs bytes 2))]
+    (cond (not (and hex (even? (count hex)) (re-matches #"[0-9a-fA-F]*" hex)))
+          (l/fail! st (str "expected hex string blob for key '" key "'") vpos)
+          (< (count hex) 8)
+          (l/fail! st (str "expected hex string blob for key '" key "' to encode alignment in first 4 bytes") vpos)
+          :else
+          (let [b (fn [i] (Long/parseLong (subs hex (* 2 i) (+ 2 (* 2 i))) 16))
+                align (+ (b 0) (bit-shift-left (b 1) 8) (bit-shift-left (b 2) 16) (bit-shift-left (b 3) 24))]
+            (when (and (pos? align) (not (zero? (bit-and align (dec align)))))
+              (l/fail! st (str "expected hex string blob for key '" key "' to encode alignment in first 4 bytes, but got "
+                               "non-power-of-2 value: " align) vpos))))))
+
+(defn- parse-file-metadata [st]
+  (l/consume! st)
+  (list 'file-metadata
+        (l/comma-list-until
+         st :fme
+         (fn []
+           (let [kpos (l/tstart st)
+                 k (if (l/keyword-like? st) (let [k (l/spelling st)] (l/consume! st) k)
+                       (l/fail! st "expected identifier key in file metadata dictionary"))]
+             (l/expect! st :colon "expected ':'")
+             (when-not (#{"dialect_resources" "external_resources"} k) (l/fail! st (str "unknown key '" k "' in file metadata dictionary") kpos))
+             (l/expect! st :lbrace "expected '{'")
+             [(b/key-form k)
+              (l/comma-list-until
+               st :rbrace
+               (fn []
+                 (let [npos (l/tstart st)
+                       n (if (l/keyword-like? st) (let [n (l/spelling st)] (l/consume! st) n)
+                             (l/fail! st "expected identifier key for 'resource' entry"))
+                       dr? (= k "dialect_resources")]
+                   (l/expect! st :colon "expected ':'")
+                   (l/expect! st :lbrace "expected '{'")
+                   (when (and dr? *check-resources*) (resource-dialect-check! st n npos))
+                   [(b/key-form n)
+                    (l/comma-list-until
+                     st :rbrace
+                     (fn []
+                       (let [kpos (l/tstart st)
+                             key (keyword-or-string st (if dr? "expected identifier key for 'resource' entry"
+                                                           "expected identifier key for 'external_resources' entry"))]
+                         (when (and dr? *check-resources*) (resource-key-check! st n key kpos))
+                         (l/expect! st :colon "expected ':'")
+                         (let [vkind (l/kind st) vspelling (l/spelling st) vpos (l/tstart st)
+                               v (resource-value st)]
+                           (when (and dr? *check-resources*) (resource-blob-check! st key vkind vspelling vpos))
+                           [key v])))
+                     true)]))
+               true)]))
+         true)))
+
+(defn- alias-def [st what]
+  (let [start (l/tstart st)
+        n (subs (l/spelling st) 1)
+        ^java.util.HashSet as (if (= what :attr) (l/attr-aliases st) (l/type-aliases st))]
+    (when (.contains as n) (l/fail! st (str "redefinition of " (if (= what :attr) "attribute" "type") " alias id '" n "'")))
+    (when (>= (.indexOf n ".") 0)
+      (l/fail! st (str (if (= what :attr) "attribute" "type") " names with a '.' are reserved for dialect-defined names")))
+    (l/consume! st)
+    (l/expect! st :equal (str "expected '=' in " (if (= what :attr) "attribute" "type") " alias definition"))
+    (let [v (if (= what :attr) (b/parse-attr st) (b/parse-type st))]
+      (.add as n)
+      (.put (if (= what :attr) (l/attr-alias-values st) (l/type-alias-values st)) n v)
+      (l/push-item! st start (l/prev-end st))
+      (list (if (= what :attr) 'attr-alias-def 'type-alias-def) n v))))
+
+(defn parse-section
+  "TopLevelOperationParser::parse of a text (a section of a split file): its top-level forms, and the items' spans
+  [[start end] ...] in the text's order. Throws ex-info {:mlir/error ...} or {:mlir/custom ...}."
+  [^String s]
+  (let [st (l/state s)]
+    (loop [out []]
+      (case (l/kind st)
+        :eof [out (mapv vec (l/items st))]
+        :error (l/check-error! st)
+        :hash (recur (conj out (alias-def st :attr)))
+        :bang (recur (conj out (alias-def st :type)))
+        :fmb (let [start (l/tstart st) m (parse-file-metadata st)]
+               (l/push-item! st start (l/prev-end st))
+               (recur (conj out m)))
+        (recur (conj out (parse-operation st 0)))))))

@@ -1,0 +1,429 @@
+(ns arbace.repr.mlir.ops.directives
+  "The core dialects' custom directives (`custom<Name>(...)` of their op formats; doc/mlir/OPS-E1.md): hand ports of the C++
+  functions parseName and printName at llvmorg-23.1.5, registered with register-directive! for the format engine
+  (arbace.repr.mlir.format), which calls (f p & args) and (g q op & args), one argument per format parameter. DynamicIndexList
+  (mlir/lib/Interfaces/ViewLikeInterface.cpp), GEPIndices, InsertExtractValueElementType, ShuffleType, LLVMLinkage, OpBundles,
+  llvm.SwitchOpCases and IndirectBrOpSucessors (mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp), cf.SwitchOpCases
+  (mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp) and GlobalMemrefOpTypeAndInitialValue
+  (mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp), and since E1b DimensionList (mlir/lib/IR/AsmPrinter.cpp). scf's SwitchCases is track E2's. The C++-shaped DynamicIndexList ports are
+  public for the C++ parsers that call them (scf.forall's): parse-dynamic-index-list, print-dynamic-index-list."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.llvm :as llvm]))
+
+(set! *warn-on-reflection* true)
+
+(defn- literal?
+  "A format parameter that is a literal (a C++ expression the format passes as is: `\"{}\"`, a Delimiter)."
+  [a]
+  (and (string? a) (or (= "{}" a) (.contains ^String a "Delimiter"))))
+
+(defn- delimiter-of
+  "AsmParser::Delimiter's C++ spelling as the contract's keyword."
+  [^String s]
+  (cond (.endsWith s "::Paren") :paren
+        (.endsWith s "::Square") :square
+        (.endsWith s "::LessGreater") :lt
+        (.endsWith s "::Braces") :brace
+        (.endsWith s "::OptionalParen") :optional-paren
+        (.endsWith s "::OptionalSquare") :optional-square
+        (.endsWith s "::OptionalLessGreater") :optional-lt
+        (.endsWith s "::OptionalBraces") :optional-brace
+        (.endsWith s "::None") :none
+        :else (throw (ex-info (str "repr/mlir: unsupported delimiter " s) {:delimiter s}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; DynamicIndexList
+
+(defn- delimiter-chars
+  ;; mlir/lib/Interfaces/ViewLikeInterface.cpp: getLeftDelimiter, getRightDelimiter
+  [delim]
+  (case delim
+    :paren ["(" ")"]
+    :lt ["<" ">"]
+    :square ["[" "]"]
+    :brace ["{" "}"]
+    (throw (ex-info "unsupported delimiter" {:delimiter delim}))))
+
+(defn print-dynamic-index-list
+  ;; mlir/lib/Interfaces/ViewLikeInterface.cpp: printDynamicIndexList
+  "`values` the dynamic operands, `integers` the static values ((array i64 [...]) or a vector), `scalables` and
+  `value-types` nil or empty when none; `delim` :square by default (the header's default argument)."
+  ([q op values integers] (print-dynamic-index-list q op values integers nil nil :square))
+  ([q _op values integers scalables value-types delim]
+   (let [[left right] (delimiter-chars delim)
+         integers (or (c/array-values integers) (vec integers))
+         scalables (or (c/array-values scalables) (vec scalables))
+         values (vec values)
+         value-types (vec value-types)]
+     (asm/print-string q left)
+     (if (empty? integers)
+       (asm/print-string q right)
+       (let [dynamic-val-idx (volatile! 0)]
+         (dotimes [i (count integers)]
+           (when (pos? i) (asm/print-string q ", "))
+           (let [integer (long (nth integers i))
+                 scalable (and (seq scalables) (nth scalables i))]
+             (when scalable (asm/print-string q "["))
+             (if (= c/k-dynamic integer)
+               (do (asm/print-operand q (nth values @dynamic-val-idx))
+                   (when (seq value-types)
+                     (asm/print-string q " : ")
+                     (asm/print-type q (nth value-types @dynamic-val-idx)))
+                   (vswap! dynamic-val-idx inc))
+               (asm/print-string q (str integer)))
+             (when scalable (asm/print-string q "]"))))
+         (asm/print-string q right))))))
+
+(defn parse-dynamic-index-list
+  ;; mlir/lib/Interfaces/ViewLikeInterface.cpp: parseDynamicIndexList
+  "[operands integers scalables types]: integers (array i64 [...]) with kDynamic for each operand, scalables
+  (array i1 [...]), types the operands' types when `with-types` (valueTypes non-null), else nil."
+  ([p] (parse-dynamic-index-list p false :square))
+  ([p with-types delim]
+   (let [values (java.util.ArrayList.) types (java.util.ArrayList.)
+         integer-vals (java.util.ArrayList.) scalable-vals (java.util.ArrayList.)
+         parse-integer-or-value
+         (fn []
+           (let [operand (asm/parse-optional-operand p)
+                 ;; When encountering `[`, assume that this is a scalable index.
+                 scalable (boolean (asm/parse-optional-lsquare p))]
+             (.add scalable-vals scalable)
+             (if (some? operand)
+               (do (.add values operand)
+                   (.add integer-vals c/k-dynamic)
+                   (when with-types (.add types (asm/parse-colon-type p))))
+               (.add integer-vals (long (asm/parse-integer p))))
+             ;; If this is assumed to be a scalable index, verify that there's a closing `]`.
+             (when (and scalable (not (asm/parse-optional-rsquare p)))
+               (c/silent-failure! p))))]
+     (c/or-chain-error p (c/name-loc p) "expected SSA value or integer"
+                       (asm/parse-comma-separated-list p delim parse-integer-or-value " in dynamic index list"))
+     [(vec values) (c/dense-i64-array integer-vals) (c/dense-bool-array scalable-vals) (when with-types (vec types))])))
+
+(defn- parse-dynamic-index-list-directive
+  "custom<DynamicIndexList>(values, integers [, scalables] [, valueTypes-literal, delimiter-literal]) as the format calls it."
+  [p & args]
+  (let [lits (filter literal? args)
+        delim (if-let [d (first (filter #(and (string? %) (.contains ^String % "Delimiter")) lits))] (delimiter-of d) :square)
+        n-vars (count (remove literal? args))
+        [values integers scalables] (parse-dynamic-index-list p false delim)]
+    (vec (map-indexed (fn [i a]
+                        (if (literal? a) nil
+                            (case (int i) 0 values 1 integers 2 (when (= 3 n-vars) scalables) nil)))
+                      args))))
+
+(defn- print-dynamic-index-list-directive
+  [q op & args]
+  (let [lits (filter literal? args)
+        delim (if-let [d (first (filter #(and (string? %) (.contains ^String % "Delimiter")) lits))] (delimiter-of d) :square)
+        vars (vec (remove literal? args))]
+    (print-dynamic-index-list q op (nth vars 0) (nth vars 1) (get vars 2) nil delim)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<DimensionList>($dims) (E1b: shard.grid, the test dialect)
+
+(defn- parse-dimension-list-directive
+  ;; mlir/lib/IR/AsmPrinter.cpp: parseDimensionList (OpImplementation.h: `custom<DimensionList>(...)` in TableGen)
+  [p & _]
+  ;; Empty list case denoted by "[]".
+  (if (asm/parse-optional-lsquare p)
+    (do (c/or-chain-error p (c/current-location p) "Failed parsing dimension list." (asm/parse-rsquare p))
+        [(c/dense-i64-array [])])
+    ;; Non-empty list case.
+    (let [shape-arr (c/or-chain-error p (c/current-location p) "Failed parsing dimension list."
+                                      (asm/parse-dimension-list p true false))]
+      (when (empty? shape-arr)
+        (c/emit-error! p (c/current-location p)
+                       "Failed parsing dimension list. Did you mean an empty list? It must be denoted by \"[]\"."))
+      [(c/dense-i64-array (map #(if (= '? %) c/k-dynamic %) shape-arr))])))
+
+(defn- print-dimension-list-directive
+  ;; mlir/lib/IR/AsmPrinter.cpp: printDimensionList (the custom printer) over detail::printDimensionList: `?` for kDynamic
+  [q _op dimensions]
+  (let [dims (c/array-values (c/resolve-attr-alias q dimensions))]
+    (asm/print-string q (if (empty? dims)
+                          "[]"
+                          (apply str (interpose "x" (map #(if (= c/k-dynamic (long %)) "?" (str %)) dims)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm's GEP, insertvalue/extractvalue, shufflevector, linkage, operand bundles, switch, indirectbr
+
+(def ^:const k-dynamic-index
+  "LLVM::GEPOp::kDynamicIndex (mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td): INT32_MIN."
+  (long Integer/MIN_VALUE))
+
+(defn- parse-gep-indices
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseGEPIndices
+  "[indices raw-constant-indices]."
+  [p & _]
+  (let [indices (java.util.ArrayList.) constant-indices (java.util.ArrayList.)]
+    (asm/parse-comma-separated-list
+     p :none
+     (fn []
+       (if-let [constant-index (asm/parse-optional-integer p)]
+         (.add constant-indices (long constant-index))
+         (do (.add constant-indices k-dynamic-index)
+             (.add indices (asm/parse-operand p))))))
+    [(vec indices) (c/dense-i32-array constant-indices)]))
+
+(defn- print-gep-indices
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: printGEPIndices (GEPIndicesAdaptor's iteration)
+  [q _op indices raw-constant-indices]
+  (let [indices (vec indices)]
+    (loop [rs (seq (c/array-values raw-constant-indices)) at 0 first? true]
+      (when rs
+        (when-not first? (asm/print-string q ", "))
+        (if (= k-dynamic-index (long (first rs)))
+          (do (asm/print-operand q (nth indices at)) (recur (next rs) (inc at) false))
+          (do (asm/print-string q (str (first rs))) (recur (next rs) at false)))))))
+
+(defn get-insert-extract-value-element-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: getInsertExtractValueElementType (the emitError overload)
+  "The type at `position` in the aggregate `container-type`; `emit-error` (f msg) reports a failure and does not return.
+  The parts of LLVM types are read in `p`'s context when given (its aliases)."
+  ([emit-error container-type position] (get-insert-extract-value-element-type nil emit-error container-type position))
+  ([p emit-error container-type position]
+  (when-not (llvm/compatible-type? p container-type)
+    (emit-error (str "expected LLVM IR Dialect type, got " (c/type-text container-type))))
+  ;; Infer the element type from the structure type: iteratively step inside the type by taking the element type,
+  ;; indexed by the position attribute for structures. Check the position index before accessing, it is supposed to
+  ;; be in bounds.
+  (reduce (fn [llvm-type idx]
+            (let [idx (long idx)]
+              (case (llvm/llvm-type-kind llvm-type)
+                "array" (do (when (or (neg? idx) (>= idx (long (llvm/llvm-array-num-elements p llvm-type))))
+                              (emit-error (str "position out of bounds: " idx)))
+                            (llvm/llvm-array-element-type p llvm-type))
+                "struct" (let [body (vec (llvm/llvm-struct-body p llvm-type))]
+                           (when (or (neg? idx) (>= idx (count body)))
+                             (emit-error (str "position out of bounds: " idx)))
+                           (nth body idx))
+                (emit-error (str "expected LLVM IR structure/array type, got: " (c/type-text llvm-type))))))
+          container-type (or (c/array-values position) []))))
+
+(defn- parse-insert-extract-value-element-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseInsertExtractValueElementType
+  "custom<InsertExtractValueElementType>(type($res or $value), ref(type($container)), ref($position))."
+  [p _value-type container-type position]
+  [(get-insert-extract-value-element-type p (fn [msg] (c/emit-error! p (c/current-location p) msg)) container-type position)
+   container-type position])
+
+(defn- print-insert-extract-value-element-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: printInsertExtractValueElementType: nothing to print for an inferred type
+  [_q _op _value-type _container-type _position])
+
+(defn- parse-shuffle-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseShuffleType
+  "custom<ShuffleType>(ref(type($v1)), type($res), ref($mask))."
+  [p v1-type _res-type mask]
+  (when-not (llvm/compatible-vector-type? v1-type)
+    (c/emit-error! p (c/current-location p) "expected an LLVM compatible vector type"))
+  [v1-type
+   (llvm/vector-type (c/element-type v1-type) (count (c/array-values mask)) (first (c/scalable-dims v1-type)))
+   mask])
+
+(defn- print-shuffle-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: printShuffleType: nothing to do when the result type is inferred
+  [_q _op _v1-type _res-type _mask])
+
+(defn- parse-llvm-linkage
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseLLVMLinkage
+  [p & _]
+  [(llvm/linkage-attr p (llvm/parse-optional-llvm-keyword p "LinkageEnum" 0))])
+
+(defn- print-llvm-linkage
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: printLLVMLinkage
+  [q _op val]
+  (asm/print-string q (llvm/stringify-enum "LinkageEnum" (llvm/enum-value "LinkageEnum" val 0))))
+
+(defn- parse-op-bundles-directive
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseOpBundles (an optional group's anchor: nil when absent)
+  "custom<OpBundles>($op_bundle_operands, type($op_bundle_operands), $op_bundle_tags)."
+  [p & _]
+  (llvm/parse-op-bundles p))
+
+(defn- print-op-bundles-directive
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: printOpBundles
+  [q op operands types tags]
+  (llvm/print-op-bundles q op operands types tags))
+
+(defn- parse-switch-case-operands
+  "`(` operands `:` types `)` after a case's successor, when written: [operands types]."
+  [p]
+  (if (asm/parse-optional-lparen p)
+    (let [operands (asm/parse-operand-list p :none)
+          types (asm/parse-colon-type-list p)]
+      (asm/parse-rparen p)
+      [(vec operands) (vec types)])
+    [[] []]))
+
+(defn- case-values-attr
+  "DenseIntElementsAttr::get(VectorType::get(n, flagType), APInt(bitWidth, value, isSigned=true) ...)."
+  [flag-type values]
+  (let [width (long (c/int-or-float-bit-width flag-type))]
+    (c/dense-int-elements (c/vector-type [(count values)] flag-type) (mapv #(c/sign-extend (long %) width) values))))
+
+(defn- parse-llvm-switch-op-cases
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseSwitchOpCases
+  "custom<SwitchOpCases>(ref(type($value)), $case_values, $caseDestinations, $caseOperands, type($caseOperands))."
+  [p flag-type & _]
+  (asm/parse-lsquare p)
+  (if (asm/parse-optional-rsquare p)
+    [flag-type nil [] [] []]
+    (let [values (java.util.ArrayList.) dests (java.util.ArrayList.)
+          operands (java.util.ArrayList.) types (java.util.ArrayList.)]
+      (asm/parse-comma-separated-list
+       p :none
+       (fn []
+         (.add values (long (asm/parse-integer p)))
+         (asm/parse-colon p)
+         (let [destination (asm/parse-successor p)
+               [os ts] (parse-switch-case-operands p)]
+           (.add dests destination) (.add operands os) (.add types ts))))
+      (let [case-values (case-values-attr flag-type values)]
+        (asm/parse-rsquare p)
+        [flag-type case-values (vec dests) (vec operands) (vec types)]))))
+
+(defn- print-llvm-switch-op-cases
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: printSwitchOpCases
+  [q _op flag-type case-values case-destinations case-operands case-operand-types]
+  (asm/print-string q "[")
+  (asm/print-new-line q)
+  (if (nil? case-values)
+    (asm/print-string q "]")
+    (let [width (long (c/int-or-float-bit-width flag-type))
+          dests (vec case-destinations)
+          values (c/dense-elements-values case-values (count dests))]
+      (dotimes [i (min (count values) (count dests))]
+        (when (pos? i) (asm/print-string q ",") (asm/print-new-line q))
+        (asm/print-string q "  ")
+        ;; raw_ostream << APInt: signed
+        (asm/print-string q (str (c/sign-extend (long (nth values i)) width)))
+        (asm/print-string q ": ")
+        (asm/print-successor-and-use-list q (nth dests i) (nth case-operands i) (nth case-operand-types i)))
+      (asm/print-new-line q)
+      (asm/print-string q "]"))))
+
+(defn- parse-cf-switch-op-cases
+  ;; mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp: parseSwitchOpCases
+  "custom<SwitchOpCases>(ref(type($flag)), $defaultDestination, $defaultOperands, type($defaultOperands), $case_values,
+  $caseDestinations, $caseOperands, type($caseOperands))."
+  [p flag-type & _]
+  (asm/parse-keyword p "default")
+  (asm/parse-colon p)
+  (let [default-destination (asm/parse-successor p)
+        [default-operands default-types] (parse-switch-case-operands p)
+        values (java.util.ArrayList.) dests (java.util.ArrayList.)
+        operands (java.util.ArrayList.) types (java.util.ArrayList.)]
+    (while (asm/parse-optional-comma p)
+      (.add values (long (asm/parse-integer p)))
+      (asm/parse-colon p)
+      (let [destination (asm/parse-successor p)
+            [os ts] (parse-switch-case-operands p)]
+        (.add dests destination) (.add operands os) (.add types ts)))
+    [flag-type default-destination default-operands default-types
+     (when (pos? (.size values)) (case-values-attr flag-type values))
+     (vec dests) (vec operands) (vec types)]))
+
+(defn- print-cf-switch-op-cases
+  ;; mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp: printSwitchOpCases
+  [q _op flag-type default-destination default-operands default-operand-types case-values case-destinations case-operands
+   case-operand-types]
+  (asm/print-string q "  default: ")
+  (asm/print-successor-and-use-list q default-destination default-operands default-operand-types)
+  (when (some? case-values)
+    (let [width (long (c/int-or-float-bit-width flag-type))
+          dests (vec case-destinations)
+          values (c/dense-elements-values case-values (count dests))]
+      (dotimes [i (count values)]
+        (asm/print-string q ",")
+        (asm/print-new-line q)
+        (asm/print-string q "  ")
+        ;; APInt::getLimitedValue: unsigned
+        (asm/print-string q (str (c/zero-extend (long (nth values i)) width)))
+        (asm/print-string q ": ")
+        (asm/print-successor-and-use-list q (nth dests i) (nth case-operands i) (nth case-operand-types i)))
+      ;; the cases' list ends with printNewline (ControlFlowOps.cpp:701 at llvmorg-23.1.5; queue 633, P5)
+      (when-not (contains? asm/*broken* :switch-newline) (asm/print-new-line q)))))
+
+(defn- parse-indirect-br-op-sucessors
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseIndirectBrOpSucessors
+  "custom<IndirectBrOpSucessors>(ref(type($addr)), $successors, $succOperands, type($succOperands))."
+  [p flag-type & _]
+  (let [dests (java.util.ArrayList.) operands (java.util.ArrayList.) types (java.util.ArrayList.)]
+    (asm/parse-comma-separated-list
+     p :square
+     (fn []
+       (let [destination (asm/parse-successor p)
+             [os ts] (parse-switch-case-operands p)]
+         (.add dests destination) (.add operands os) (.add types ts)))
+     "successor blocks")
+    [flag-type (vec dests) (vec operands) (vec types)]))
+
+(defn- print-indirect-br-op-sucessors
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: printIndirectBrOpSucessors
+  [q _op _flag-type succs succ-operands succ-operand-types]
+  (asm/print-string q "[")
+  (dotimes [i (count succs)]
+    (when (pos? i) (asm/print-string q ","))
+    (asm/print-new-line q)
+    (asm/print-successor-and-use-list q (nth succs i) (nth succ-operands i) (nth succ-operand-types i)))
+  (when (seq succ-operands) (asm/print-new-line q))
+  (asm/print-string q "]"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; memref.global
+
+(defn- static-shaped-memref? [t]
+  (and (c/ranked-memref-type? t) (not-any? #{'?} (c/shape t))))
+
+(defn- tensor-type-from-memref-type
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: getTensorTypeFromMemRefType
+  [t]
+  (cond (c/ranked-memref-type? t) (list 'tensor (second t) (c/element-type t))
+        (c/memref-type? t) (list 'tensor '* (c/element-type t))
+        :else 'none))
+
+(defn- parse-global-memref-op-type-and-initial-value
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: parseGlobalMemrefOpTypeAndInitialValue
+  "custom<GlobalMemrefOpTypeAndInitialValue>($type, $initial_value)."
+  [p & _]
+  (let [type (asm/parse-type p)]
+    (when-not (static-shaped-memref? type)
+      (c/emit-error! p (c/name-loc p) (str "type should be static shaped memref, but got " (c/type-text type))))
+    (cond
+      (not (asm/parse-optional-equal p)) [type nil]
+      (asm/parse-optional-keyword p "uninitialized") [type c/unit-attr]
+      :else
+      (let [initial-value (asm/parse-attribute p (tensor-type-from-memref-type type))]
+        (when-not (and (seq? initial-value) (contains? #{'dense 'dense-resource 'sparse} (first initial-value)))
+          (c/emit-error! p (c/name-loc p) "initial value should be a unit or elements attribute"))
+        [type initial-value]))))
+
+(defn- print-global-memref-op-type-and-initial-value
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: printGlobalMemrefOpTypeAndInitialValue
+  [q _op type initial-value]
+  (asm/print-type q type)
+  (when (some? initial-value)
+    (asm/print-string q " = ")
+    (if (= c/unit-attr initial-value)
+      (asm/print-string q "uninitialized")
+      (asm/print-attribute-without-type q initial-value))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registrations (looked up as DIALECT.Name first, then Name: two SwitchOpCases)
+
+(asm/register-directive! "DimensionList" {:parse parse-dimension-list-directive :print print-dimension-list-directive})
+(asm/register-directive! "DynamicIndexList" {:parse parse-dynamic-index-list-directive :print print-dynamic-index-list-directive})
+(asm/register-directive! "GEPIndices" {:parse parse-gep-indices :print print-gep-indices})
+(asm/register-directive! "InsertExtractValueElementType" {:parse parse-insert-extract-value-element-type
+                                                          :print print-insert-extract-value-element-type})
+(asm/register-directive! "ShuffleType" {:parse parse-shuffle-type :print print-shuffle-type})
+(asm/register-directive! "LLVMLinkage" {:parse parse-llvm-linkage :print print-llvm-linkage})
+(asm/register-directive! "OpBundles" {:parse parse-op-bundles-directive :print print-op-bundles-directive})
+(asm/register-directive! "llvm.SwitchOpCases" {:parse parse-llvm-switch-op-cases :print print-llvm-switch-op-cases})
+(asm/register-directive! "cf.SwitchOpCases" {:parse parse-cf-switch-op-cases :print print-cf-switch-op-cases})
+(asm/register-directive! "IndirectBrOpSucessors" {:parse parse-indirect-br-op-sucessors :print print-indirect-br-op-sucessors})
+(asm/register-directive! "GlobalMemrefOpTypeAndInitialValue" {:parse parse-global-memref-op-type-and-initial-value
+                                                              :print print-global-memref-op-type-and-initial-value})

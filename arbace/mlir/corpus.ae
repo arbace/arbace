@@ -1,0 +1,701 @@
+(ns arbace.mlir.corpus
+  "MLIR's corpus (doc/mlir/MLIR-SURVEY.md §10, ML1; doc/mlir/CORPUS.md): the files of the core tier and the other corpora of
+  test/mlir/corpora.edn listed from the pinned tarball's extraction, each file split into its sections as `mlir-opt
+  -split-input-file` does (arbace.mlir.corpus.split), each section classified by the RUN lines that apply to it
+  (arbace.mlir.corpus.runs) and the `expected-*` directives it carries, the result recorded in test/mlir/corpus-tier.tsv,
+  corpus-files.tsv and corpus-counts.edn and judged again by a rerun. `-main` is bin/repr-mlir corpus's Arbace half."
+  (:require [arbace.mlir.corpus.split :as split]
+            [arbace.mlir.corpus.runs :as runs]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; files
+
+(defn read-text
+  "The file at PATH as a string of one char a byte (ISO-8859-1)."
+  ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/ISO_8859_1))
+
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)]
+    (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))
+    nil))
+
+(defn walk
+  "The files under DIR (a java.io.File or path) recursively whose names end with one of SUFFIXES, as paths, sorted bytewise."
+  [dir suffixes]
+  (let [out (java.util.ArrayList.)]
+    (letfn [(go [^java.io.File d]
+              (doseq [^java.io.File f (or (.listFiles d) [])]
+                (cond (.isDirectory f) (go f)
+                      (some #(.endsWith (.getName f) ^String %) suffixes) (.add out (.getPath f)))))]
+      (let [d (java.io.File. (str dir))]
+        (when (.isDirectory d) (go d))))
+    (vec (sort (fn [^String a ^String b] (compare a b)) out))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the names mlir-opt registers: its passes and pass pipelines, and its command-line options that are not passes
+
+(def ^:private td-pass-re (re-pattern "\\b(?:Interface|Op|Operation)?Pass<\\s*\"([^\"]+)\""))
+(def ^:private arg-re (re-pattern "(?s)getArgument\\(\\)[^{;]*\\{\\s*return\\s*\"([^\"]+)\""))
+(def ^:private define-re (re-pattern "#define\\s+PASS_NAME\\s+\"([^\"]+)\""))
+(def ^:private reg-re (re-pattern "(?s)(?:(?:PassRegistration|PassPipelineRegistration)<[^;]*?>\\s*\\w*\\s*[({]|registerPassPipeline\\s*\\()\\s*\"([^\"]+)\""))
+(def ^:private cl-re (re-pattern "(?s)(?:cl::(?:opt|list|alias|opt_storage|bits)<[^;]*?>|PassNameCLParser)\\s*\\w*\\s*[({]\\s*\"([^\"]+)\""))
+
+(defn- scan-file [^String path ^String root passes cl]
+  (let [rel (subs path (inc (.length root)))
+        t (read-text path)]
+    (cond
+      (.endsWith path ".td")
+      (let [m (re-matcher td-pass-re t)] (while (.find m) (swap! passes assoc (.group m 1) rel)))
+      :else
+      (do (doseq [re [arg-re define-re reg-re]]
+            (let [m (re-matcher re t)] (while (.find m) (swap! passes assoc (.group m 1) rel))))
+          (let [m (re-matcher cl-re t)] (while (.find m) (swap! cl assoc (.group m 1) rel)))))))
+
+(defn scan-passes
+  "The names registered as passes (Passes.td's `Pass<\"name\"`, getArgument and PASS_NAME, PassRegistration and
+  PassPipelineRegistration's first argument) and the names of the command-line options declared (cl::opt, cl::list, cl::alias)
+  in the pinned sources: {:passes {name path} :cl-options {name path}}. ROOT is the extraction's mlir directory's parent;
+  SPEC is corpora.edn's :pass-sources."
+  [^String root spec]
+  (let [root (str/replace root (re-pattern "/+$") "")
+        passes (atom (sorted-map)) cl (atom (sorted-map))
+        base (str root "/" (:under spec))]
+    (doseq [d (:td-dirs spec) f (walk (str base "/" d) [".td"])] (scan-file f root passes cl))
+    (doseq [d (:cpp-dirs spec) f (walk (str base "/" d) [".cpp" ".h" ".inc"])] (scan-file f root passes cl))
+    {:passes @passes :cl-options @cl}))
+
+(def non-pass-extra
+  "Options of mlir-opt that are neither a registered pass nor declared by a cl::opt in the pinned mlir/ sources: the ones
+  llvm's own libraries and the command-line parser add to every tool linked with them. Each with where it comes from."
+  {"help" "llvm::cl's -help"
+   "" "a lone `-`: the input is stdin"
+   "p" "the alias of -pass-pipeline: PassPipelineCLParser passPipeline(\"\", \"Compiler passes to run\", \"p\") in lib/Tools/mlir-opt/MlirOptMain.cpp"
+   "help-hidden" "llvm::cl's -help-hidden"
+   "debug-only" "llvm/lib/Support/Debug.cpp's -debug-only, in every tool built with assertions"
+   "enable-loopinterchange" "llvm/lib/Transforms/Scalar/LoopInterchange.cpp's cl::opt, linked into mlir-opt through the LLVM libraries"})
+
+(defn pass-tables
+  "The classifier's name tables from the recorded scan (test/mlir/corpus-passes.edn): {:passes #{...} :options #{...}}."
+  [scan]
+  {:passes (set (keys (:passes scan)))
+   :options (into (set (keys (:cl-options scan))) (keys non-pass-extra))})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a RUN line's kind
+
+(def runner-tools #{"mlir-runner" "mlir-cpu-runner" "lli" "%lli"})
+(def mlir-tools #{"mlir-opt" "mlir-translate" "mlir-runner" "mlir-cpu-runner" "mlir-reduce" "mlir-query" "mlir-pdll" "mlir-tblgen"
+                  "mlir-lsp-server" "mlir-linalg-ods-gen" "mlir-rewrite" "tblgen-to-irdl" "lli" "%lli"})
+(def no-input-options #{"show-dialects" "list-passes" "help"})
+
+(def kind-order
+  "The kinds, the strongest first: the kind of a section is the strongest of its RUN lines' kinds."
+  [:execution :translation :pass-diagnostics :pass :diagnostics :parse-print :other :no-run])
+
+(def kind-rank (zipmap kind-order (range)))
+
+(defn strongest [kinds] (first (sort-by kind-rank kinds)))
+
+(defn- pipeline-passes
+  "The pass names in a -pass-pipeline value: the elements not followed by `(` once the option blocks `{...}` are dropped."
+  [^String v]
+  (let [v (str/replace v (re-pattern "\\{[^}]*\\}") "")]
+    (vec (keep (fn [[_ n]] (when-not (.contains ^String n ".") n))
+               (re-seq (re-pattern "([A-Za-z][A-Za-z0-9_.-]*)\\s*(?=[,)]|$)") v)))))
+
+(defn- classify-option [tables {:keys [name value]}]
+  (cond
+    (contains? #{"pass-pipeline" "p"} name) (if (seq (pipeline-passes (or value ""))) [:pass-pipeline "pass-pipeline"] [:empty-pipeline name])
+    (contains? (:passes tables) name) [:pass name]
+    (contains? (:options tables) name) [:option name]
+    :else [:unknown name]))
+
+(defn stage-info
+  "A stage of a RUN line: its tool, whether `not` precedes it, and for an mlir tool its options told apart: {:tool :not
+  :files [...] :passes [...] :options [...] :unknown [...] :split MARKER-or-nil :verify nil|:all|:only-expected}."
+  [tables {:keys [words]}]
+  (let [{:keys [tool args] :as u} (runs/unwrap words)
+        opts (when (contains? mlir-tools tool) (runs/options args))
+        cls (map #(if (= tool "mlir-opt") (classify-option tables %) [:option (:name %)]) (remove :file opts))
+        by (fn [k] (vec (keep (fn [[c n]] (when (= c k) n)) cls)))
+        sp (first (filter #(= "split-input-file" (:name %)) opts))
+        vd (first (filter #(= "verify-diagnostics" (:name %)) opts))]
+    {:tool tool :not (:not u)
+     :files (vec (keep :file opts))
+     :passes (vec (concat (by :pass) (map (constantly "pass-pipeline") (by :pass-pipeline))))
+     :options (by :option)
+     :unknown (by :unknown)
+     :split (when sp (if (seq (:value sp)) (:value sp) split/default-marker))
+     :verify (when vd (if (= "only-expected" (:value vd)) :only-expected :all))
+     :no-input (boolean (some no-input-options (map :name opts)))}))
+
+(defn run-info
+  "The classification of one RUN line (an item of runs/run-lines) against the name TABLES:
+  {:kind K :tools [...] :passes [...] :unknown [...] :split MARKER-or-nil :verify bool :not bool :filecheck bool}. :split is
+  the marker of a stage that reads the test file (its file arguments include `%s`) with -split-input-file."
+  [tables {:keys [text] :as run}]
+  (let [stages (mapv #(stage-info tables %) (runs/commands text))
+        tools (mapv :tool stages)
+        has (fn [pred] (some pred stages))
+        mlir (filter #(contains? mlir-tools (:tool %)) stages)
+        passes (vec (mapcat :passes mlir))
+        diag? (boolean (or (has #(:verify %)) (has #(and (pos? (or (:not %) 0)) (contains? mlir-tools (:tool %))))))
+        kind (cond
+               (has #(contains? runner-tools (:tool %))) :execution
+               (has #(= "mlir-translate" (:tool %))) :translation
+               (has #(:no-input %)) :other
+               (has #(= "mlir-opt" (:tool %))) (cond (and (seq passes) diag?) :pass-diagnostics
+                                                      (seq passes) :pass
+                                                      diag? :diagnostics
+                                                      :else :parse-print)
+               :else :other)
+        reads-file (filter #(some #{"%s"} (:files %)) mlir)
+        split (some :split reads-file)]
+    {:kind kind :tools (vec (distinct (remove nil? tools))) :passes passes
+     :unknown (vec (mapcat :unknown mlir)) :split split
+     :verify (boolean (has :verify)) :not (boolean (has #(pos? (or (:not %) 0))))
+     :filecheck (boolean (has #(= "FileCheck" (:tool %))))
+     :line (:line run)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the expected-* directives
+
+(def ^:private expected-re
+  ;; lib/IR/Diagnostics.cpp's SourceMgrDiagnosticVerifierHandlerImpl::expected, a POSIX ERE searched in each line
+  ;; (rtrimmed): the directive anywhere in the line, its {{text}} the last on it
+  (re-pattern "(?d)expected-(error|note|remark|warning)(-re)? *(@([+-][0-9]+|above|below|unknown))? *\\{\\{(.*)\\}\\}$"))
+
+(defn- rtrim ^String [^String s]
+  (loop [n (.length s)]
+    (if (and (pos? n) (contains? #{\space \tab \newline \return \formfeed (char 11)} (.charAt s (dec n)))) (recur (dec n)) (subs s 0 n))))
+
+(defn expected-offsets
+  "The offsets in TEXT of the `expected-*` directives, as the verifier finds them (llvm::StringRef::split on '\\n', each line
+  rtrimmed, one directive at most a line, the first match): [offset ...]."
+  [^String text]
+  (if-not (.contains text "expected-")
+    []
+    (loop [pos 0 out (transient [])]
+      (let [nl (.indexOf text "\n" (int pos))
+            end (if (neg? nl) (.length text) nl)
+            line (rtrim (subs text pos end))
+            out (if (.contains line "expected-")
+                  (let [m (re-matcher expected-re line)]
+                    (if (.find m) (conj! out (+ pos (.start m))) out))
+                  out)]
+        (if (neg? nl) (persistent! out) (recur (inc nl) out))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a file: its sections and their kinds
+
+(def ^:private target-re
+  (re-pattern "(?i)-march|-mattr|-mcpu|mlir_arm|arm-emulator|\\b(?:avx\\w*|amx\\w*|sve|sme|neon|x86\\w*)\\b|gpu|cuda|rocm|vulkan|sycl"))
+
+(defn- agree-marker [markers]
+  (first markers))
+
+(defn analyze-file
+  "One file's record: {:path REL :bytes N :marker M-or-nil :split-file bool :has-if bool :runs [run-info...] :requires [...]
+  :unsupported [...] :xfail [...] :sections [{:index :line :start :end :kind :kinds :filecheck :expected} ...] :near-misses N
+  :whole-kind K-or-nil :kind K :expected N :outside N :unknown-options [...]}. TABLES: `pass-tables`.
+
+  A file is split when a RUN line has -split-input-file on a stage that reads %s, with the marker of the first such line; its
+  sections are mlir's (arbace.mlir.corpus.split), each judged by the RUN lines that split (the others judge the file as one
+  buffer: :whole-kind). Otherwise the file is one section, judged by every RUN line. A section's :kind is the strongest of
+  its RUN lines' kinds (:kinds all of them, strongest first), :filecheck whether one of them has a FileCheck stage. The file's
+  :kind is the strongest of its sections' kinds and :whole-kind; a file with no RUN line is :no-run."
+  ([tables rel text] (analyze-file tables rel text nil))
+  ([tables ^String rel ^String text opts]
+  (let [sc (runs/script text)
+        rl (runs/run-lines (:script sc))
+        infos (mapv #(run-info tables %) rl)
+        split-runs (filterv :split infos)
+        whole-runs (filterv #(not (:split %)) infos)
+        marker (when-not (false? (:split opts))
+                 (when-let [m (agree-marker (map :split split-runs))] (or (:marker opts) m)))
+        applying (if marker split-runs infos)
+        kind-of (fn [rs] (if (seq rs) (strongest (map :kind rs)) :no-run))
+        kinds-of (fn [rs] (vec (sort-by kind-rank (distinct (map :kind rs)))))
+        sp (split/split-sections text (or marker ""))
+        exp (expected-offsets text)
+        k (kind-of applying)
+        ks (kinds-of applying)
+        fc (boolean (some :filecheck applying))
+        sections (mapv (fn [{:keys [start end] :as s}]
+                         (assoc s :kind k :kinds ks :filecheck fc
+                                :expected (count (filter #(and (>= % start) (< % end)) exp))))
+                       (:sections sp))
+        whole-kind (when marker (when (seq whole-runs) (kind-of whole-runs)))]
+    {:path rel :bytes (.length text) :marker marker
+     :split-file (boolean (some #(some #{"split-file"} (:tools %)) infos))
+     :has-if (boolean (some :has-if rl))
+     :runs (mapv #(select-keys % [:line :kind :split :passes :tools :verify :not :filecheck]) infos)
+     :requires (:requires sc) :unsupported (:unsupported sc) :xfail (:xfail sc)
+     :sections sections :near-misses (count (:near-misses sp))
+     :whole-kind whole-kind
+     :kind (if (and whole-kind (not= k :no-run)) (strongest [k whole-kind]) (if (= k :no-run) (or whole-kind :no-run) k))
+     :expected (count exp)
+     :outside (- (count exp) (reduce + (map :expected sections)))
+     :unknown-options (vec (distinct (mapcat :unknown infos)))})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the corpora
+
+(defn load-edn [^String path] (read-string (slurp path)))
+
+(defn corpus-def [cfg id] (first (filter #(= id (:id %)) (:corpora cfg))))
+
+(defn corpus-dirs
+  "The directories of corpus C (:dirs names another corpus: its directories)."
+  [cfg c]
+  (let [d (:dirs c)]
+    (if (keyword? d) (corpus-dirs cfg (corpus-def cfg d)) d)))
+
+(defn corpus-paths
+  "The files of corpus C under SRC (the extraction's directory holding :top), as paths relative to the corpus' :under,
+  sorted bytewise: those whose name ends with one of :suffixes in :dirs (or in :under when it has none)."
+  [cfg ^String src c]
+  (let [pin (get-in cfg [:pins :llvmorg-23.1.5])
+        base (str src "/" (:top pin) (:under c))
+        dirs (corpus-dirs cfg c)]
+    (vec (sort (fn [^String a ^String b] (compare a b))
+               (mapcat (fn [d] (map #(subs % (inc (.length base)))
+                                    (walk (if d (str base "/" d) base) (:suffixes c))))
+                       (or (seq dirs) [nil]))))))
+
+(def ^:private excluded-segments #{"ArmSVE" "ArmSME" "ArmNeon" "X86"})
+
+(defn portable-cpu?
+  "The rule :portable-cpu (survey §7.5, \"no target-specific requirement\"): a file of Integration's CPU programs outside the
+  ArmSVE, ArmSME, ArmNeon and X86 directories, whose RUN, DEFINE and REQUIRES text names no target feature (-march, -mattr,
+  -mcpu, mlir_arm_*, avx, amx, sve, sme, neon, x86, gpu runtimes) and which runs a program with mlir-runner (not lli)."
+  [^String rel text rec]
+  (let [segs (set (str/split rel (re-pattern "/")))
+        sc (runs/script text)
+        txt (str/join "\\n" (concat (map :text (:script sc)) (:requires sc)))]
+    (and (not-any? excluded-segments segs)
+         (not (re-find target-re txt))
+         (boolean (some #(or (some #{"mlir-runner"} (:tools %)) (some #{"mlir-cpu-runner"} (:tools %))) (:runs rec))))))
+
+(defn survey-sections
+  "The sections by the survey's rule: a split file's lines that start with the marker, plus one."
+  [^String text marker]
+  (if (or (nil? marker) (= "" marker))
+    1
+    (inc (count (re-seq (re-pattern (str "(?m)^" (java.util.regex.Pattern/quote ^String marker))) text)))))
+
+(defn analyze-corpus
+  "The file records of corpus ID (cfg, src, tables as above); each `analyze-file`'s with :survey-sections; the rule of the
+  corpus applied. CACHE, an atom of a map, keeps the records by path across corpora of one run. OPTS {:marker M} forces the marker of every split file and {:split false} splits none (the negative
+  controls' perturbations)."
+  ([cfg src tables id] (analyze-corpus cfg src tables id nil nil))
+  ([cfg src tables id opts] (analyze-corpus cfg src tables id opts nil))
+  ([cfg ^String src tables id opts cache]
+   (let [c (corpus-def cfg id)
+         pin (get-in cfg [:pins :llvmorg-23.1.5])
+         base (str src "/" (:top pin) (:under c))]
+     (vec
+      (keep
+       (fn [rel]
+         (let [path (str base "/" rel)]
+           (if (.endsWith ^String rel ".mlirbc")
+             {:path rel :bytes (.length (java.io.File. path)) :kind :binary :sections [] :expected 0 :runs [] :binary true}
+             (let [text (read-text path)
+                   rec (or (some-> cache deref (get rel))
+                           (let [r (analyze-file tables rel text opts)
+                                 r (assoc r :survey-sections (survey-sections text (:marker r)))]
+                             (when cache (swap! cache assoc rel r))
+                             r))]
+               (when (or (not= :portable-cpu (:rule c)) (portable-cpu? rel text rec)) rec)))))
+       (corpus-paths cfg src c))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; counts
+
+(defn dir-key
+  "The directory a file is counted under: the corpus' longest :dirs entry holding it, else its first segment (two for
+  Dialect, Conversion, Integration and Target)."
+  [cfg c ^String rel]
+  (let [dirs (corpus-dirs cfg c)
+        hit (first (sort-by (fn [^String d] (- (.length d))) (filter #(.startsWith rel (str % "/")) dirs)))]
+    (or hit
+        (let [segs (str/split rel (re-pattern "/"))]
+          (if (and (> (count segs) 2) (contains? #{"Dialect" "Conversion" "Integration" "Target"} (first segs)))
+            (str (first segs) "/" (second segs))
+            (first segs))))))
+
+(defn- freq [xs] (into (sorted-map) (frequencies xs)))
+
+(defn summarize
+  "The counts of corpus C's file records RECS: {:files :sections :survey-sections :split-files :near-misses :expected
+  :files-with-expected :by-kind {kind sections} :files-by-kind {kind files} :by-dir {dir {kind sections}} :files-by-dir {dir n}
+  :no-run-files :whole-kind-files :unknown-options {name n}}."
+  [cfg c recs]
+  (let [secs (mapcat (fn [r] (map #(assoc % :dir (dir-key cfg c (:path r))) (:sections r))) recs)
+        files (map #(assoc % :dir (dir-key cfg c (:path %))) recs)]
+    {:files (count recs)
+     :sections (reduce + (map #(count (:sections %)) recs))
+     :survey-sections (reduce + (map #(or (:survey-sections %) 0) recs))
+     :split-files (count (filter :marker recs))
+     :near-misses (reduce + (map #(or (:near-misses %) 0) recs))
+     :expected (reduce + (map :expected recs))
+     :files-with-expected (count (filter #(pos? (:expected %)) recs))
+     :by-kind (freq (map :kind secs))
+     :files-by-kind (freq (map :kind recs))
+     :by-dir (into (sorted-map) (map (fn [[d xs]] [d (freq (map :kind xs))]) (group-by :dir secs)))
+     :files-by-dir (freq (map :dir files))
+     :whole-kind-files (count (filter :whole-kind recs))
+     :unknown-options (freq (mapcat :unknown-options recs))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the records: TSV and EDN
+
+(def section-header ["file" "section" "line" "start" "end" "kind" "kinds" "expected" "filecheck" "split" "whole-kind"])
+(def file-header ["file" "corpora" "bytes" "kind" "sections" "expected" "marker" "runs" "flags"])
+
+(defn- kw [k] (if k (name k) "-"))
+
+(defn section-rows
+  "The rows of the sections of RECS: [file section line start end kind kinds expected filecheck split whole-kind], as strings."
+  [recs]
+  (vec (for [r recs, s (:sections r)]
+         [(:path r) (str (:index s)) (str (:line s)) (str (:start s)) (str (:end s)) (kw (:kind s))
+          (str/join "," (map name (:kinds s))) (str (:expected s)) (if (:filecheck s) "y" "n")
+          (if (:marker r) "y" "n") (kw (:whole-kind r))])))
+
+(defn- flags [r]
+  (let [fs (cond-> []
+             (:split-file r) (conj "split-file")
+             (:has-if r) (conj "has-if")
+             (seq (:requires r)) (conj "requires")
+             (seq (:unsupported r)) (conj "unsupported")
+             (seq (:xfail r)) (conj "xfail")
+             (pos? (or (:near-misses r) 0)) (conj (str "near-miss=" (:near-misses r)))
+             (seq (:unknown-options r)) (conj (str "unknown=" (str/join "+" (:unknown-options r)))))]
+    (if (seq fs) (str/join "," fs) "-")))
+
+(defn file-rows
+  "The rows of the files of RECS: [file corpora bytes kind sections expected marker runs flags]; CORPORA maps a path to the
+  corpora (ids) that hold it."
+  [recs corpora]
+  (vec (for [r recs]
+         [(:path r) (str/join "," (map name (get corpora (:path r)))) (str (:bytes r)) (kw (:kind r)) (str (count (:sections r)))
+          (str (:expected r)) (or (:marker r) "-") (str (count (:runs r))) (flags r)])))
+
+(defn rows->tsv ^String [header rows]
+  (let [sb (StringBuilder.)]
+    (.append sb (str/join "\t" header)) (.append sb "\n")
+    (doseq [r rows] (.append sb (str/join "\t" r)) (.append sb "\n"))
+    (str sb)))
+
+(defn parse-tsv
+  "The rows (vectors of strings) of a TSV text, the header line dropped; and the header."
+  [^String text]
+  (let [ls (remove #(= "" %) (str/split text (re-pattern "\n")))]
+    {:header (str/split (first ls) (re-pattern "\t")) :rows (mapv #(str/split % (re-pattern "\t") -1) (rest ls))}))
+
+(defn compare-rows
+  "RECORDED and ACTUAL (vectors of rows) compared row by row, the first column pair [file section] the key: {:equal bool
+  :missing [rows recorded and not made] :extra [rows made and not recorded] :changed [[recorded actual]...]}."
+  [recorded actual]
+  (let [key (fn [r] (vec (take 2 r)))
+        rm (into {} (map (juxt key identity) recorded))
+        am (into {} (map (juxt key identity) actual))
+        missing (vec (remove #(contains? am (key %)) recorded))
+        extra (vec (remove #(contains? rm (key %)) actual))
+        changed (vec (for [[k r] rm :let [a (get am k)] :when (and a (not= a r))] [r a]))]
+    {:equal (and (empty? missing) (empty? extra) (empty? changed)) :missing missing :extra extra :changed changed}))
+
+(defn- pp-edn
+  "X as text, a map's entries a line each down to DEPTH levels, the rest on one line."
+  ^String [x depth ^String ind]
+  (if (and (map? x) (pos? depth) (pos? (count x)))
+    (str "{" (str/join (str "\n" ind " ") (map (fn [[k v]] (str (pr-str k) " " (pp-edn v (dec depth) (str ind " ")))) x)) "}")
+    (pr-str x)))
+
+(defn counts-text [counts] (str (pp-edn counts 3 "") "\n"))
+
+(defn compare-counts
+  "The keys, among the corpora's of RECORDED and ACTUAL counts, whose values differ: [[corpus key] ...]."
+  [recorded actual]
+  (vec (for [id (distinct (concat (keys (:corpora recorded)) (keys (:corpora actual))))
+             k (distinct (concat (keys (get-in recorded [:corpora id])) (keys (get-in actual [:corpora id]))))
+             :when (not= (get-in recorded [:corpora id k]) (get-in actual [:corpora id k]))]
+         [id k])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a run
+
+(def all-ids [:core-tier :core-bytecode :llvmir-import :core-conversion :integration-cpu :mlir-runner :mlir-test-all])
+
+(defn make-env
+  "The run's inputs: ROOT the checkout, SRC the extraction's directory (holding llvm-project-23.1.5.src/); the pass tables from
+  test/mlir/corpus-passes.edn (`passes --record`'s)."
+  [^String root ^String src]
+  (let [cfg (load-edn (str root "/test/mlir/corpora.edn"))
+        pf (str root "/test/mlir/corpus-passes.edn")
+        scan (if (.exists (java.io.File. ^String pf)) (load-edn pf) (throw (ex-info "no test/mlir/corpus-passes.edn: bin/repr-mlir corpus passes --record" {})))]
+    {:root root :src src :cfg cfg :tables (pass-tables scan)}))
+
+(defn run-corpora
+  "The file records of each corpus of IDS: {id [rec ...]}. OPTS as `analyze-file`'s; the records are made once a path."
+  ([env ids] (run-corpora env ids nil))
+  ([{:keys [cfg src tables]} ids opts]
+   (let [cache (atom {})]
+     (into (sorted-map) (map (fn [id] [id (analyze-corpus cfg src tables id opts cache)]) ids)))))
+
+(defn counts-of
+  "The counts record of a run: {:pin SHA-256 :corpora {id summary}}."
+  [{:keys [cfg]} run]
+  {:pin (get-in cfg [:pins :llvmorg-23.1.5 :sha256])
+   :corpora (into (sorted-map) (map (fn [[id recs]] [id (summarize cfg (corpus-def cfg id) recs)]) run))})
+
+(defn corpora-of [run]
+  (reduce (fn [m [id recs]] (reduce (fn [m r] (update m (:path r) (fnil conj []) id)) m recs)) {} run))
+
+(defn files-of [run]
+  (let [seen (java.util.HashSet.)]
+    (vec (sort-by :path (for [[_ recs] run, r recs :when (.add seen (:path r))] r)))))
+
+(def tier-id :core-tier)
+
+(def conversion-id
+  "queue 633, D5: the core conversions' inputs, the read level's corpus `core-conversion` (bin/repr-mlir roundtrip), its sections
+  recorded as the core tier's are, in test/mlir/corpus-conversion.tsv."
+  :core-conversion)
+
+(defn record-paths [^String root]
+  {:tier (str root "/test/mlir/corpus-tier.tsv") :files (str root "/test/mlir/corpus-files.tsv")
+   :conversion (str root "/test/mlir/corpus-conversion.tsv")
+   :counts (str root "/test/mlir/corpus-counts.edn") :passes (str root "/test/mlir/corpus-passes.edn")})
+
+(defn tier-rows [run] (section-rows (get run tier-id)))
+(defn conversion-rows [run] (section-rows (get run conversion-id)))
+(defn all-file-rows [run] (file-rows (files-of run) (corpora-of run)))
+
+(defn judge
+  "A run (all corpora) against the records at ROOT: {:ok bool :tier cmp :conversion cmp :files cmp :counts [diffs]}."
+  [env run]
+  (let [ps (record-paths (:root env))
+        rec-tier (:rows (parse-tsv (slurp (:tier ps))))
+        rec-conv (if (.exists (java.io.File. ^String (:conversion ps))) (:rows (parse-tsv (slurp (:conversion ps)))) [])
+        rec-files (:rows (parse-tsv (slurp (:files ps))))
+        rec-counts (load-edn (:counts ps))
+        t (compare-rows rec-tier (tier-rows run))
+        v (compare-rows rec-conv (conversion-rows run))
+        f (compare-rows rec-files (all-file-rows run))
+        c (compare-counts rec-counts (counts-of env run))]
+    {:ok (and (:equal t) (:equal v) (:equal f) (empty? c)) :tier t :conversion v :files f :counts c}))
+
+(defn record!
+  "Writes the three records from RUN."
+  [env run]
+  (let [ps (record-paths (:root env))]
+    (spit-text (:tier ps) (rows->tsv section-header (tier-rows run)))
+    (spit-text (:conversion ps) (rows->tsv section-header (conversion-rows run)))
+    (spit-text (:files ps) (rows->tsv file-header (all-file-rows run)))
+    (spit-text (:counts ps) (counts-text (counts-of env run)))
+    ps))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the splitter's cases (test/mlir/split-cases.edn)
+
+(defn case-result
+  "The splitter's result for a case (its :marker replaced by MARKER when given): {:sections N :near-miss-lines [...]}."
+  ([env c] (case-result env c nil))
+  ([{:keys [cfg src]} c marker]
+   (let [pin (get-in cfg [:pins :llvmorg-23.1.5])
+         t (read-text (str src "/" (:top pin) "mlir/test/" (:file c)))
+         r (split/split-sections t (or marker (:marker c)))
+         nls (split/newline-offsets t)]
+     {:sections (count (:sections r)) :near-miss-lines (mapv #(split/line-at nls %) (:near-misses r))})))
+
+(defn run-cases
+  "Each case of FILE: {:id :ok :expected :actual}."
+  [env ^String file]
+  (vec (for [c (load-edn file)]
+         (let [exp (select-keys c [:sections :near-miss-lines]) act (case-result env c)]
+           {:id (:id c) :ok (= exp act) :expected exp :actual act}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the RUN-line cases (test/mlir/run-cases.edn): what the lit-based reader (arbace.mlir.corpus.runs) makes of a file's RUN lines
+
+(defn run-case-result
+  "A case's result: [{:stages [[TOOL NOT]...] :kind K :split MARKER-or-nil} ...], a map a RUN line of its :text."
+  [env c]
+  (let [tables (:tables env)
+        sc (runs/script (:text c))]
+    (vec (for [r (runs/run-lines (:script sc))
+               :let [info (run-info tables r)]]
+           {:stages (vec (for [st (runs/commands (:text r))] (let [u (runs/unwrap (:words st))] [(:tool u) (:not u)])))
+            :kind (:kind info) :split (:split info)}))))
+
+(defn run-line-cases
+  "Each case of FILE: {:id :ok :expected :actual}."
+  [env ^String file]
+  (vec (for [c (load-edn file)]
+         (let [act (run-case-result env c)] {:id (:id c) :ok (= (:expect c) act) :expected (:expect c) :actual act}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the negative controls (test/mlir/controls-corpus.edn)
+
+(defn- control-differences
+  "What the control's perturbed run differs in from the records: a vector (empty: the same). Every perturbation is run through the
+  same comparators as the real judging (`compare-rows`, `compare-counts`)."
+  [env run recorded {:keys [perturb]}]
+  (let [ps (record-paths (:root env))
+        rec-tier (:rows recorded)
+        cmp-rows (fn [rows] (let [c (compare-rows rec-tier rows)] (if (:equal c) [] [[:rows (count (:missing c)) (count (:extra c)) (count (:changed c))]])))]
+    (cond
+      (contains? perturb :case)
+      (let [c (first (filter #(= (:case perturb) (:id %)) (load-edn (str (:root env) "/test/mlir/split-cases.edn"))))
+            exp (select-keys c [:sections :near-miss-lines])
+            act (case-result env c (:marker perturb))]
+        (if (= exp act) [] [[:case exp act]]))
+
+      (contains? perturb :run-case)
+      (let [cs (load-edn (str (:root env) "/test/mlir/run-cases.edn"))
+            by (fn [id] (first (filter #(= id (:id %)) cs)))
+            act (run-case-result env (by (:run-case perturb)))
+            exp (:expect (by (:against perturb)))]
+        (if (= exp act) [] [[:run-case exp act]]))
+
+      (contains? perturb :marker)
+      (cmp-rows (tier-rows (run-corpora env [tier-id] {:marker (:marker perturb)})))
+
+      (contains? perturb :split)
+      (cmp-rows (tier-rows (run-corpora env [tier-id] {:split (:split perturb)})))
+
+      (= :no-passes (:tables perturb))
+      (cmp-rows (tier-rows (run-corpora (assoc-in env [:tables :passes] #{}) [tier-id] nil)))
+
+      (= :survey-sections (:counts perturb))
+      (let [c (counts-of env run)
+            c (update-in c [:corpora tier-id] #(assoc % :sections (:survey-sections %)))]
+        (compare-counts (:counts recorded) c))
+
+      (contains? perturb :rows-of)
+      (let [a (:rows-of perturb) b (:against perturb)
+            mine (map #(assoc % 0 b) (filter #(= a (first %)) (tier-rows run)))
+            theirs (filter #(= b (first %)) rec-tier)
+            c (compare-rows theirs (vec mine))]
+        (if (:equal c) [] [[:rows (count (:missing c)) (count (:extra c)) (count (:changed c))]]))
+
+      (empty? perturb) (cmp-rows (tier-rows run))
+
+      :else (throw (ex-info "unknown control" {:perturb perturb})))))
+
+(defn run-controls
+  "Each control of FILE run: {:id :expect :differences [...] :ok bool}; a control that expects :differs is ok when it does, a
+  :same one (the positive check) when it does not."
+  [env run ^String file]
+  (let [ps (record-paths (:root env))
+        recorded {:rows (:rows (parse-tsv (slurp (:tier ps)))) :counts (load-edn (:counts ps))}]
+    (vec (for [ctl (load-edn file)]
+           (let [d (control-differences env run recorded ctl)]
+             {:id (:id ctl) :what (:what ctl) :expect (:expect ctl) :differences d
+              :ok (if (= :differs (:expect ctl)) (boolean (seq d)) (empty? d))})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the pass table's file
+
+(defn passes-text [env scan]
+  (let [pin (get-in (:cfg env) [:pins :llvmorg-23.1.5])]
+    (str (pp-edn {:pin (:sha256 pin)
+                  :scanned (:pass-sources (:cfg env))
+                  :non-pass-extra non-pass-extra
+                  :passes (:passes scan)
+                  :cl-options (:cl-options scan)} 2 "") "\n")))
+
+(defn scan-env [env] (scan-passes (str (:src env) "/" (get-in (:cfg env) [:pins :llvmorg-23.1.5 :top])) (:pass-sources (:cfg env))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the verbs
+
+(defn- print-counts [counts]
+  (doseq [[id s] (:corpora counts)]
+    (println (format "%-16s files %5d  sections %6d (survey's rule %6d)  split files %4d  near misses %3d  expected-* %5d in %4d files"
+                     (name id) (:files s) (:sections s) (:survey-sections s) (:split-files s) (:near-misses s) (:expected s) (:files-with-expected s)))
+    (println "    sections by kind:" (pr-str (:by-kind s)))
+    (println "    files by kind:   " (pr-str (:files-by-kind s)))
+    (when (seq (:unknown-options s)) (println "    unknown options: " (pr-str (:unknown-options s))))))
+
+(defn print-table
+  "The sections of a corpus by directory and kind."
+  [s]
+  (let [kinds kind-order
+        w (apply max 4 (map count (keys (:by-dir s))))]
+    (println (format (str "%-" w "s") "dir") (str/join " " (map #(format "%8s" (name %)) kinds)) (format "%8s" "total") (format "%6s" "files"))
+    (doseq [[d m] (:by-dir s)]
+      (println (format (str "%-" w "s") d) (str/join " " (map #(format "%8d" (get m % 0)) kinds)) (format "%8d" (reduce + (vals m)))
+               (format "%6d" (get (:files-by-dir s) d 0))))
+    (println (format (str "%-" w "s") "all") (str/join " " (map #(format "%8d" (get (:by-kind s) % 0)) kinds)) (format "%8d" (:sections s)) (format "%6d" (:files s)))))
+
+(defn- opt [args name] (second (drop-while #(not= % name) args)))
+(defn- flag? [args name] (boolean (some #{name} args)))
+(defn- positional [args] (vec (remove #(.startsWith ^String % "--") (remove (set (keep #(opt args %) ["--root" "--src" "--controls"])) args))))
+
+(defn- show-diffs [label c]
+  (println label (if (:equal c) "equal" (str "DIFFERS: missing " (count (:missing c)) " extra " (count (:extra c)) " changed " (count (:changed c)))))
+  (doseq [r (take 5 (:missing c))] (println "   missing" (str/join " " r)))
+  (doseq [r (take 5 (:extra c))] (println "   extra  " (str/join " " r)))
+  (doseq [[a b] (take 5 (:changed c))] (println "   recorded" (str/join " " a)) (println "   actual  " (str/join " " b))))
+
+(defn -main [& args]
+  (let [verb (first args) args (rest args)
+        root (opt args "--root") src (opt args "--src")
+        pos (positional args)]
+    (case verb
+      "passes"
+      (let [cfg (load-edn (str root "/test/mlir/corpora.edn"))
+            env {:root root :src src :cfg cfg}
+            scan (scan-env env)
+            text (passes-text env scan)
+            f (:passes (record-paths root))]
+        (if (flag? args "--record")
+          (do (spit-text f text) (println "recorded" f ":" (count (:passes scan)) "passes and pass pipelines," (count (:cl-options scan)) "command-line options"))
+          (let [same (and (.exists (java.io.File. ^String f)) (= text (slurp f)))]
+            (println (if same "the pass table equals its record:" "the pass table DIFFERS from its record:") (count (:passes scan)) "passes," (count (:cl-options scan)) "options")
+            (when-not same (System/exit 1)))))
+
+      "list"
+      (let [env (make-env root src)
+            id (keyword (or (first pos) "core-tier"))
+            run (run-corpora env [id])
+            recs (get run id)]
+        (if (flag? args "--sections")
+          (print (rows->tsv section-header (section-rows recs)))
+          (print (rows->tsv ["file" "kind" "sections" "expected" "runs"]
+                            (map (fn [r] [(:path r) (kw (:kind r)) (str (count (:sections r))) (str (:expected r)) (str (count (:runs r)))]) recs)))))
+
+      "classify"
+      (let [env (make-env root src)
+            ids (if (seq pos) (mapv keyword pos) all-ids)
+            run (run-corpora env ids)
+            counts (counts-of env run)]
+        (print-counts counts)
+        (when (flag? args "--table") (println) (print-table (get-in counts [:corpora (or (first ids) tier-id)])))
+        (if (flag? args "--record")
+          (do (when-not (= ids all-ids) (println "--record writes the records of all corpora: name none") (System/exit 2))
+              (println "recorded" (pr-str (record! env run))))
+          (when (= ids all-ids)
+            (let [j (judge env run)]
+              (show-diffs "corpus-tier.tsv" (:tier j))
+              (show-diffs "corpus-conversion.tsv" (:conversion j))
+              (show-diffs "corpus-files.tsv" (:files j))
+              (println "corpus-counts.edn" (if (empty? (:counts j)) "equal" (str "DIFFERS in " (pr-str (:counts j)))))
+              (let [rc (run-line-cases env (str root "/test/mlir/run-cases.edn"))
+                    sc (run-cases env (str root "/test/mlir/split-cases.edn"))
+                    cs (when-not (flag? args "--no-controls") (run-controls env run (str root "/test/mlir/controls-corpus.edn")))]
+                (doseq [c rc] (println "run-line case" (:id c) (if (:ok c) "ok" (str "FAILED expected " (pr-str (:expected c)) " actual " (pr-str (:actual c))))))
+                (doseq [c sc] (println "split case" (:id c) (if (:ok c) "ok" (str "FAILED expected " (pr-str (:expected c)) " actual " (pr-str (:actual c))))))
+                (doseq [c cs] (println "control" (:id c) (if (:ok c) "ok:" "WRONG:") (if (= :differs (:expect c)) "differs" "same") (pr-str (:differences c))))
+                (when-not (and (:ok j) (every? :ok rc) (every? :ok sc) (every? :ok cs)) (System/exit 1)))))))
+
+      (do (println "arbace.mlir.corpus: passes [--record] | list [CORPUS] [--sections] | classify [--record] [--table] [--no-controls] [CORPUS...] (with --root DIR --src DIR)")
+          (System/exit 2)))))

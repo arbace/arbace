@@ -1,0 +1,259 @@
+(ns arbace.repr.mlir.affine
+  "repr/mlir's affine expressions, maps and integer sets (doc/mlir/SPEC.md §4.6; ML3): a port of
+  mlir/lib/AsmParser/AffineParser.cpp at llvmorg-23.1.5, the inline forms `(d0, d1)[s0] -> (exprs)` and
+  `(d0)[s0] : (constraints)` that `affine_map<...>` and `affine_set<...>` hold. The parse keeps the expression as written
+  (AffineParser builds and simplifies MLIR's AffineExpr; the forms keep the tree, MLIR's simplification is the canonical
+  print's, a later level): a dimension is `dN`, a symbol `sN` by position, whatever name the text gave it; a constant a
+  number; `(+ a b)`, `(- a b)`, `(* a b)`, `(floordiv a b)`, `(ceildiv a b)`, `(mod a b)`, `(neg a)`; a constraint
+  `(>= a b)`, `(<= a b)`, `(== a b)`. The checks AffineParser makes while it builds (a product of two non-symbolic
+  operands, a non-symbolic divisor) are made on the tree. `print-expr` writes an expression back with the parentheses
+  its precedence needs.
+
+  The SSA-id mode (queue 633, track E2, for affine's ops: AffineParser's allowParsingSSAIds with its parseElement callback,
+  Parser::parseAffineMapOfSSAIds and parseAffineExprOfSSAIds, AffineParser.cpp:307-339, :559-588, :743-759): `%x` is a
+  dimension and `symbol(%x)` a symbol, numbered in the order of their first use, the operand parsed by the caller's
+  `element` (CustomOpAsmParser's parseElement, Parser.cpp:1815); `parse-map-of-ssa-ids`, `parse-expr-of-ssa-ids`.
+  `print-expr` with a name function is AsmPrinter's printAffineExpr with OperationPrinter's printValueName callback
+  (AsmPrinter.cpp:3976-4009): a dimension prints as its operand, a symbol as `symbol(operand)`."
+  (:require [arbace.repr.mlir.lex :as l]))
+
+(set! *warn-on-reflection* true)
+
+(defn- identifier? [st] (l/keyword-like? st))
+
+(defn symbolic-or-constant?
+  "AffineExpr::isSymbolicOrConstant of a tree: no dimension in it."
+  [e]
+  (cond (number? e) true
+        (symbol? e) (= \s (.charAt (name e) 0))
+        :else (every? symbolic-or-constant? (rest e))))
+
+(defn- binary-high [st op lhs rhs ^long op-pos]
+  (case op
+    * (when-not (or (symbolic-or-constant? lhs) (symbolic-or-constant? rhs))
+        (l/fail! st "non-affine expression: at least one of the multiply operands has to be either a constant or symbolic" op-pos))
+    floordiv (when-not (symbolic-or-constant? rhs)
+               (l/fail! st "non-affine expression: right operand of floordiv has to be either a constant or symbolic" op-pos))
+    ceildiv (when-not (symbolic-or-constant? rhs)
+              (l/fail! st "non-affine expression: right operand of ceildiv has to be either a constant or symbolic" op-pos))
+    mod (when-not (symbolic-or-constant? rhs)
+          (l/fail! st "non-affine expression: right operand of mod has to be either a constant or symbolic" op-pos)))
+  (list op lhs rhs))
+
+(defn- consume-low! [st]
+  (cond (l/consume-if! st :plus) '+
+        (l/consume-if! st :minus) '-))
+
+(defn- consume-high! [st]
+  (cond (l/consume-if! st :star) '*
+        (l/consume-kw-if! st "floordiv") 'floordiv
+        (l/consume-kw-if! st "ceildiv") 'ceildiv
+        (l/consume-kw-if! st "mod") 'mod))
+
+(declare parse-expr parse-operand)
+
+(defn- parse-bare-id [st ^java.util.HashMap names]
+  (when-not (identifier? st) (l/wrong-token! st "expected bare identifier"))
+  (let [e (.get names (l/spelling st))]
+    (if e (do (l/consume! st) e) (l/wrong-token! st "use of undeclared identifier"))))
+
+(def ^:dynamic *ssa*
+  "The SSA-id mode's state while parse-map-of-ssa-ids or parse-expr-of-ssa-ids runs: {:element f :ndim long-array :nsym
+  long-array}, else nil (allowParsingSSAIds false)."
+  nil)
+
+(defn- parse-ssa-id-expr
+  "AffineParser::parseSSAIdExpr (AffineParser.cpp:308): a known SSA id's expression, else the operand parsed by `element`
+  and a new dimension or symbol for it, keyed by the `%` token's spelling."
+  [st ^java.util.HashMap names symbol?]
+  (let [ssa *ssa*]
+    (when-not ssa (l/wrong-token! st "unexpected ssa identifier"))
+    (when-not (l/is? st :percent) (l/wrong-token! st "expected ssa identifier"))
+    (let [nm (l/spelling st)]
+      (if-let [e (.get names nm)]
+        (do (l/consume! st) e)
+        (do ((:element ssa) symbol?)
+            (let [^longs c (if symbol? (:nsym ssa) (:ndim ssa))
+                  e (symbol (str (if symbol? "s" "d") (aget c 0)))]
+              (aset c 0 (inc (aget c 0)))
+              (.put names nm e)
+              e))))))
+
+(defn- parse-symbol-ssa-id-expr
+  "AffineParser::parseSymbolSSAIdExpr (AffineParser.cpp:331): `symbol(` SSA id `)`."
+  [st names]
+  (l/expect-kw! st "symbol" "expected symbol keyword")
+  (l/expect! st :lparen "expected '(' at start of SSA symbol")
+  (let [e (parse-ssa-id-expr st names true)]
+    (l/expect! st :rparen "expected ')' at end of SSA symbol")
+    e))
+
+(defn- parse-operand [st names lhs]
+  (case (l/kind st)
+    :kw (cond (l/kw? st "symbol") (parse-symbol-ssa-id-expr st names)
+              :else (parse-bare-id st names))
+    :percent (parse-ssa-id-expr st names false)
+    :int (let [v (l/parse-uint (l/spelling st))]
+           (when (or (nil? v) (>= (.bitLength ^java.math.BigInteger v) 64)) (l/fail! st "constant too large for index"))
+           (l/consume! st)
+           (.longValue ^java.math.BigInteger v))
+    :lparen (do (l/consume! st)
+                (when (l/is? st :rparen) (l/fail! st "no expression inside parentheses"))
+                (let [e (parse-expr st names)]
+                  (l/expect! st :rparen "expected ')'")
+                  e))
+    ;; parseNegateExpression: the operand's failure followed by its own error at the token there (AffineParser.cpp:277)
+    :minus (do (l/consume! st)
+               (list (quote neg) (try (parse-operand st names lhs)
+                                      (catch arbace.lang.ExceptionInfo e
+                                        (throw (l/more-errors st e (l/error-pos st) "missing operand of negation"))))))
+    (:plus :star) (l/fail! st (if lhs "missing right operand of binary operator" "missing left operand of binary operator"))
+    (if (identifier? st)
+      (parse-bare-id st names)
+      (l/fail! st (if lhs "missing right operand of binary operator" "expected affine expression")))))
+
+(defn- parse-high [st names llhs llhs-op ^long llhs-pos]
+  (let [lhs (parse-operand st names llhs)
+        op-pos (l/tstart st)]
+    (if-let [op (consume-high! st)]
+      (if llhs
+        (parse-high st names (binary-high st llhs-op llhs lhs llhs-pos) op op-pos)
+        (parse-high st names lhs op op-pos))
+      (if llhs (binary-high st llhs-op llhs lhs llhs-pos) lhs))))
+
+(defn- parse-low [st names llhs llhs-op]
+  (let [lhs (parse-operand st names llhs)]
+    (if-let [op (consume-low! st)]
+      (if llhs
+        (parse-low st names (list llhs-op llhs lhs) op)
+        (parse-low st names lhs op))
+      (let [op-pos (l/tstart st)]
+        (if-let [hop (consume-high! st)]
+          (let [high (parse-high st names lhs hop op-pos)
+                e (if llhs (list llhs-op llhs high) high)]
+            (if-let [nop (consume-low! st)] (parse-low st names e nop) e))
+          (if llhs (list llhs-op llhs lhs) lhs))))))
+
+(defn parse-expr "AffineParser::parseAffineExpr." [st names] (parse-low st names nil nil))
+
+(defn- comma-list
+  "Parser::parseCommaSeparatedList with delimiters `open`/`close` (keywords), the elements by `f`."
+  [st open close open-msg close-msg f]
+  (l/expect! st open open-msg)
+  (if (l/consume-if! st close)
+    []
+    (loop [out [(f)]]
+      (if (l/consume-if! st :comma)
+        (recur (conj out (f)))
+        (do (l/expect! st close close-msg) out)))))
+
+(defn- define-ids [st ^java.util.HashMap names open close what prefix]
+  (let [n (long-array 1)]
+    (comma-list st open close (str "expected '" (l/token-spelling open) "'" what) (str "expected '" (l/token-spelling close) "'" what)
+                (fn []
+                  (when-not (identifier? st) (l/wrong-token! st "expected bare identifier"))
+                  (let [nm (l/spelling st)]
+                    (when (.containsKey names nm) (l/fail! st (str "redefinition of identifier '" nm "'")))
+                    (l/consume! st)
+                    (.put names nm (symbol (str prefix (aget n 0))))
+                    (aset n 0 (inc (aget n 0))))))
+    (aget n 0)))
+
+(defn- parse-constraint [st names]
+  (let [lhs (parse-expr st names)]
+    (cond
+      (and (l/consume-if! st :greater) (l/consume-if! st :equal)) (list '>= lhs (parse-expr st names))
+      (and (l/consume-if! st :less) (l/consume-if! st :equal)) (list '<= lhs (parse-expr st names))
+      (and (l/consume-if! st :equal) (l/consume-if! st :equal)) (list '== lhs (parse-expr st names))
+      :else (l/fail! st "expected '== affine-expr' or '>= affine-expr' at end of affine constraint"))))
+
+(defn- ssa-comma-list
+  "Parser::parseCommaSeparatedList with an AsmParser::Delimiter and the context message `ctx` (Parser.cpp:84)."
+  [st delim ctx f]
+  (let [[open close optional?] (case delim
+                                 :none [nil nil false] :paren [:lparen :rparen false] :optional-paren [:lparen :rparen true]
+                                 :square [:lsquare :rsquare false] :optional-square [:lsquare :rsquare true]
+                                 :lt [:less :greater false] :optional-lt [:less :greater true]
+                                 :brace [:lbrace :rbrace false] :optional-brace [:lbrace :rbrace true])
+        elems (fn [] (loop [out [(f)]] (if (l/consume-if! st :comma) (recur (conj out (f))) out)))]
+    (cond
+      (nil? open) (elems)
+      (and optional? (not (l/is? st open))) []
+      :else (do (l/expect! st open (str "expected '" (l/token-spelling open) "'" ctx))
+                (if (l/consume-if! st close)
+                  []
+                  (let [xs (elems)] (l/expect! st close (str "expected '" (l/token-spelling close) "'" ctx)) xs))))))
+
+(defn parse-map-of-ssa-ids
+  "Parser::parseAffineMapOfSSAIds (AffineParser.cpp:561, :746): a list of affine expressions of SSA ids between the
+  delimiter `delim` (:square by default for OpAsmParser), `element` called with symbol? for each new SSA id (it parses the
+  operand). Returns the map `(affine-map ND NS [exprs])`."
+  [st delim element]
+  (let [names (java.util.HashMap.)
+        ndim (long-array 1) nsym (long-array 1)]
+    (binding [*ssa* {:element element :ndim ndim :nsym nsym}]
+      (let [exprs (ssa-comma-list st delim " in affine map" #(parse-expr st names))]
+        (list 'affine-map (aget ndim 0) (aget nsym 0) exprs)))))
+
+(defn parse-expr-of-ssa-ids
+  "Parser::parseAffineExprOfSSAIds (AffineParser.cpp:585, :756): one affine expression of SSA ids, its dimensions and
+  symbols numbered from 0, `element` as for parse-map-of-ssa-ids."
+  [st element]
+  (let [names (java.util.HashMap.)]
+    (binding [*ssa* {:element element :ndim (long-array 1) :nsym (long-array 1)}]
+      (parse-expr st names))))
+
+(defn parse-map-or-set
+  "AffineParser::parseAffineMapOrIntegerSetInline: `(affine-map ND NS [exprs])` or `(affine-set ND NS [constraints])`."
+  [st]
+  (let [names (java.util.HashMap.)
+        nd (define-ids st names :lparen :rparen " in dimensional identifier list" "d")
+        ns (if (l/is? st :lsquare) (define-ids st names :lsquare :rsquare " in symbol list" "s") 0)]
+    (if (l/consume-if! st :arrow)
+      (list 'affine-map nd ns (comma-list st :lparen :rparen "expected '(' in affine map range" "expected ')' in affine map range"
+                                          #(parse-expr st names)))
+      (do (l/expect! st :colon "expected '->' or ':'")
+          (list 'affine-set nd ns (comma-list st :lparen :rparen "expected '(' in integer set constraint list"
+                                              "expected ')' in integer set constraint list" #(parse-constraint st names)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; print
+
+(defn- prec ^long [e] (if (seq? e) (case (first e) (+ -) 1 (* floordiv ceildiv mod) 2 neg 3) 4))
+
+(declare print-expr*)
+
+(def ^:dynamic *built-print*
+  "ML7's canonical print (arbace.repr.mlir.asmprinter, queue 633 E2b): nil, or (f e vname) printing an expression as MLIR built
+  it (arbace.repr.mlir.affine-simplify's tree) the way AsmPrinter::Impl::printAffineExprInternal does; print-expr defers to it
+  when bound."
+  nil)
+
+(defn print-expr
+  "An expression's text, parenthesised where the grammar's precedence needs it (left associative). With `vname`, a
+  dimension or symbol prints as (vname SYM) (the SSA-id mode's printValueName)."
+  (^String [e] (print-expr e nil))
+  (^String [e vname]
+   (if-let [f *built-print*] (f e vname) (print-expr* e vname))))
+
+(defn- print-expr*
+  ^String [e vname]
+   (cond
+     (number? e) (str e)
+     (symbol? e) (if vname (vname e) (name e))
+     :else
+     (let [op (first e)]
+       (if (= op 'neg)
+         (let [a (second e)] (str "-" (if (< (prec a) 3) (str "(" (print-expr a vname) ")") (print-expr a vname))))
+         (let [[_ a b] e p (prec e)
+               ;; the right operand of a binary operator is an operand (parse-operand) after a low one and a high one's operand
+               sa (if (< (prec a) p) (str "(" (print-expr a vname) ")") (print-expr a vname))
+               sb (if (<= (prec b) p) (str "(" (print-expr b vname) ")") (print-expr b vname))]
+           (str sa " " (name op) " " sb))))))
+
+(defn print-map-or-set ^String [[k nd ns xs]]
+  (str "(" (apply str (interpose ", " (map #(str "d" %) (range nd)))) ")"
+       (when (pos? ns) (str "[" (apply str (interpose ", " (map #(str "s" %) (range ns)))) "]"))
+       (if (= k 'affine-map)
+         (str " -> (" (apply str (interpose ", " (map print-expr xs))) ")")
+         (str " : (" (apply str (interpose ", " (map (fn [[o a b]] (str (print-expr a) " " o " " (print-expr b))) xs))) ")"))))

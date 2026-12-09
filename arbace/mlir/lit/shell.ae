@@ -1,0 +1,621 @@
+(ns arbace.mlir.lit.shell
+  "lit's internal shell, the subset the suites use (doc/mlir/LIT.md; doc/mlir/MLIR-SURVEY.md §6.2, MLS9 (a)): the lexer and parser
+  of llvm/utils/lit/lit/ShUtil.py and ShCommands.py, the pipeline executor of llvm/utils/lit/lit/TestRunner.py's _executeShCmd
+  (`env`, `not` and `!` taken off the front as lit does, the in-process builtins, redirections as ShellEnvironment.py's
+  processRedirects applies them, pipefail), lit's in-process builtins (llvm/utils/lit/lit/InprocBuiltins.py: cd, pushd, popd,
+  export, echo, mkdir, rm, `:`) and ShellEnvironment.py's updateEnv. The programs it runs are not here: a command's tool is looked
+  up by the caller's :resolve (ctx), a function (ctx args) -> {:exit N :stdout bytes :stderr bytes} over bytes, in process
+  (arbace.mlir.lit.tools); a name that table does not map is refused: an ex-info with {:refused NAME}, never run (the test gets
+  no verdict of its own). Everything buffered: a pipeline's stages run in order, each stdin the previous stdout.
+  Sources read at the pin llvmorg-23.1.5 (Apache-2.0 WITH LLVM-exception, LICENSE.md): llvm/utils/lit/lit/{ShUtil,ShCommands,
+  ShellEnvironment,InprocBuiltins,TestRunner}.py."
+  (:require [arbace.string :as str])
+  (:import (java.io File ByteArrayOutputStream)
+           (java.nio.file Files Paths Path StandardCopyOption LinkOption)
+           (java.nio.charset StandardCharsets)))
+
+
+;; ---------------------------------------------------------------------------------------------
+;; bytes
+
+(def ^"[B" empty-bytes (byte-array 0))
+
+(defn utf8 ^"[B" [^String s] (.getBytes s StandardCharsets/UTF_8))
+(defn ->str ^String [^"[B" b] (String. b StandardCharsets/UTF_8))
+
+(defn cat-bytes ^"[B" [& bs]
+  (let [o (ByteArrayOutputStream.)]
+    (doseq [^"[B" b bs :when b] (.write o b 0 (alength b)))
+    (.toByteArray o)))
+
+(defn- parse-error [msg] (throw (ex-info msg {:lit :parse-error})))
+(defn- internal-error [cmd msg] (throw (ex-info msg {:lit :internal-shell-error :command cmd})))
+(defn refuse
+  "An unmapped tool or option: the test gets no verdict of its own."
+  [what] (throw (ex-info (str "refused: " what) {:refused what})))
+
+;; ---------------------------------------------------------------------------------------------
+;; ShLexer (ShUtil.py)
+
+(defn- space? [c] (let [c (char c)] (or (Character/isWhitespace c) (Character/isSpaceChar c))))
+
+(declare lex-one-token)
+
+(defn- lex-arg-quoted
+  "ShLexer.lex_arg_quoted: POS is after the opening DELIM; [text new-pos]."
+  [^String data pos delim]
+  (let [n (count data)]
+    (loop [i pos parts (StringBuilder.)]
+      (if (>= i n)
+        [(str parts) n]                      ; \"missing quote character\": lit warns and returns what it has
+        (let [c (.charAt data i)]
+          (cond
+            (= c delim) [(str parts) (inc i)]
+            ;; LLDB's \"$\": a backslash before $ in a double-quoted string is dropped
+            (and (= c \\) (= delim \") (< (inc i) n) (= (.charAt data (inc i)) \$))
+            (recur (+ i 2) (.append parts \$))
+            (and (= c \\) (= delim \"))
+            (if (>= (inc i) n)
+              [(str parts) n]
+              (let [d (.charAt data (inc i))]
+                (recur (+ i 2) (cond (= d \") (.append parts \")
+                                     (= d \\) (.append parts \\)
+                                     :else (.append (.append parts \\) d)))))
+            :else (recur (inc i) (.append parts c))))))))
+
+(defn- digits? [^String s] (and (pos? (count s)) (every? #(Character/isDigit (char %)) s)))
+
+(defn- lex-arg-slow
+  "ShLexer.lex_arg_slow: C is the first character, already eaten (POS after it). [token new-pos]; a token is a string,
+  {:glob PATTERN}, or a [op NUM] redirection."
+  [^String data pos c]
+  (let [n (count data)
+        [parts pos] (if (or (= c \') (= c \"))
+                      (let [[q p] (lex-arg-quoted data pos c)] [(StringBuilder. ^String q) p])
+                      [(StringBuilder. (str c)) pos])]
+    (loop [pos pos unq? false quo? false]
+      (let [finish (fn [pos]
+                     (when (and quo? unq?) (parse-error "glob characters both inside and outside quotes"))
+                     [(if unq? {:glob (str parts)} (str parts)) pos])]
+        (if (= pos n)
+          (finish pos)
+          (let [c (.charAt data pos)]
+            (cond
+              (or (space? c) (#{\| \& \;} c)) (finish pos)
+              (#{\> \<} c)
+              (let [cand (str parts)]
+                (if-not (digits? cand)
+                  (finish pos)
+                  (let [[tok p] (lex-one-token data (inc pos) c)]
+                    [[(first tok) (Long/parseLong cand)] p])))
+              (or (= c \") (= c \'))
+              (let [[q p] (lex-arg-quoted data (inc pos) c)]
+                (.append parts ^String q)
+                (recur p unq? (or quo? (boolean (re-find #"[*?]" q)))))
+              (= c \\)
+              (if (= (inc pos) n)
+                [(str parts) n]              ; escape at end: lit warns
+                (do (.append parts (.charAt data (inc pos))) (recur (+ pos 2) unq? quo?)))
+              (or (= c \*) (= c \?)) (do (.append parts c) (recur (inc pos) true quo?))
+              :else (do (.append parts c) (recur (inc pos) unq? quo?)))))))))
+
+(defn- lex-arg-fast
+  "ShLexer.lex_arg_fast: the whitespace-free chunk from POS-1 when it holds no special character: [token new-pos], else nil."
+  [^String data pos]
+  (let [start (dec pos) n (count data)
+        end (loop [i start] (if (or (= i n) (space? (.charAt data i))) i (recur (inc i))))
+        chunk (subs data start end)]
+    (when-not (re-find #"[|&<>'\";\\]" chunk)
+      [(if (re-find #"[*?]" chunk) {:glob chunk} chunk) end])))
+
+(defn- lex-one-token
+  "ShLexer.lex_one_token with C the character at POS-1 already eaten: [token new-pos]. An operator that may take a second
+  character reads past the end of the data as lit's maybe_eat does (an IndexError there: a shell parser error)."
+  [^String data pos c]
+  (let [n (count data)
+        peek (fn [] (if (>= pos n) (parse-error "unexpected end of command") (.charAt data pos)))]
+    (case c
+      \; [[";"] pos]
+      \| (if (= (peek) \|) [["||"] (inc pos)] [["|"] pos])
+      \& (let [d (peek)] (cond (= d \&) [["&&"] (inc pos)] (= d \>) [["&>"] (inc pos)] :else [["&"] pos]))
+      \> (let [d (peek)] (cond (= d \&) [[">&"] (inc pos)] (= d \>) [[">>"] (inc pos)] :else [[">"] pos]))
+      \< (let [d (peek)] (cond (= d \&) [["<&"] (inc pos)] (= d \>) [["<<"] (inc pos)] :else [["<"] pos]))
+      (or (lex-arg-fast data pos) (lex-arg-slow data pos c)))))
+
+(defn lex
+  "All of DATA's tokens, a vector."
+  [^String data]
+  (let [n (count data)]
+    (loop [pos 0 out []]
+      (if (= pos n)
+        out
+        (let [c (.charAt data pos)]
+          (if (space? c)
+            (recur (inc pos) out)
+            (let [[tok p] (lex-one-token data (inc pos) c)] (recur p (conj out tok)))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; ShParser (ShUtil.py): Seq {:seq OP :lhs :rhs}, Pipeline {:pipeline [cmd...] :negate :pipe-err}, Command {:args :redirects}
+
+(defn- op? [t] (vector? t))
+(defn- word? [t] (or (string? t) (and (map? t) (contains? t :glob))))
+
+(defn parse
+  "ShParser(data, win32Escapes=False, pipefail).parse(): the command tree; an ex-info {:lit :parse-error} on a syntax error."
+  [^String data pipefail?]
+  (let [toks (lex data)
+        pos (atom 0)
+        look (fn [] (get toks @pos))
+        eat (fn [] (let [t (get toks @pos)] (swap! pos inc) t))
+        parse-command
+        (fn []
+          (let [tok (eat)]
+            (when (or (nil? tok) (= tok "")) (parse-error "empty command!"))
+            (when (op? tok) (parse-error (str "syntax error near unexpected token " (pr-str (first tok)))))
+            (loop [args [tok] redirects []]
+              (let [t (look)]
+                (cond
+                  (nil? t) {:args args :redirects redirects}
+                  (word? t) (recur (conj args (eat)) redirects)
+                  (#{"|" ";" "&" "||" "&&"} (first t)) {:args args :redirects redirects}
+                  :else (let [op (eat) arg (eat)]
+                          (when (or (nil? arg) (= arg "")) (parse-error (str "syntax error near token " (pr-str (first op)))))
+                          (recur args (conj redirects [op arg]))))))))
+        parse-pipeline
+        (fn []
+          (loop [cmds [(parse-command)]]
+            (if (= (look) ["|"])
+              (do (eat) (recur (conj cmds (parse-command))))
+              {:pipeline cmds :negate false :pipe-err pipefail?})))]
+    (loop [lhs (parse-pipeline)]
+      (if (look)
+        (let [op (eat)]
+          (when-not (and (op? op) (= 1 (count op))) (parse-error "unexpected token"))
+          (when-not (look) (parse-error (str "missing argument to operator " (pr-str (first op)))))
+          (recur {:seq (first op) :lhs lhs :rhs (parse-pipeline)}))
+        lhs))))
+
+;; ---------------------------------------------------------------------------------------------
+;; files
+
+(defn abs-path
+  "A path made absolute against CWD (lit.util.abs_path_preserve_drive), normalized the way os.path.join does not: as given."
+  ^String [^String cwd ^String p]
+  (if (.startsWith p "/") p (str cwd (if (.endsWith cwd "/") "" "/") p)))
+
+(defn- normalize
+  "Collapse . and .. as pathlib / os.path.normpath would (the cd builtin keeps what os.path.join gives: not normalized; the
+  mkdir builtin's pathlib does collapse nothing either: only used to compare)."
+  ^String [^String p]
+  (str (.normalize (Paths/get p (make-array String 0)))))
+
+(defn read-file ^"[B" [^String path] (Files/readAllBytes (Paths/get path (make-array String 0))))
+
+(defn write-file! [^String path ^"[B" data append?]
+  (let [f (File. path)]
+    (with-open [o (java.io.FileOutputStream. f (boolean append?))]
+      (.write o data 0 (alength data)))))
+
+(defn- glob->regex ^String [^String g]
+  (let [sb (StringBuilder.) n (count g)]
+    (loop [i 0]
+      (when (< i n)
+        (let [c (.charAt g i)]
+          (cond
+            (= c \*) (do (.append sb "[^/]*") (recur (inc i)))
+            (= c \?) (do (.append sb "[^/]") (recur (inc i)))
+            (and (= c \[) (pos? (.indexOf g "]" (int (inc i)))))
+            (let [j (.indexOf g "]" (int (inc i)))]
+              (.append sb (str "[" (str/replace (subs g (inc i) j) "!" "^") "]"))
+              (recur (inc j)))
+            :else (do (.append sb (java.util.regex.Pattern/quote (str c))) (recur (inc i)))))))
+    (str sb)))
+
+(defn expand-glob
+  "ShellEnvironment.expand_glob: a {:glob PATTERN} against CWD as python's glob does (no match: the pattern itself), sorted; a
+  string: [it]. Only * and ? (and no leading-dot matches), over each path component."
+  [arg ^String cwd]
+  (if-not (map? arg)
+    [arg]
+    (let [pat (:glob arg)
+          abs? (.startsWith ^String pat "/")
+          comps (remove empty? (str/split pat #"/"))
+          start (if abs? "/" cwd)
+          matches
+          (reduce
+           (fn [dirs comp]
+             (if-not (re-find #"[*?\[]" comp)
+               (keep (fn [d] (let [p (str d (if (.endsWith ^String d "/") "" "/") comp)] (when (.exists (File. ^String p)) p))) dirs)
+               (let [re (re-pattern (glob->regex comp))]
+                 (mapcat (fn [d]
+                           (for [^String n (sort (or (.list (File. ^String d)) []))
+                                 :when (and (re-matches re n) (or (.startsWith ^String comp ".") (not (.startsWith n "."))))]
+                             (str d (if (.endsWith ^String d "/") "" "/") n)))
+                         dirs))))
+           [start] comps)
+          matches (if abs? matches (map #(subs ^String % (inc (count cwd))) matches))]
+      (if (empty? matches) [pat] (vec (sort matches))))))
+
+(defn expand-glob-expressions [args cwd]
+  (into [(first args)] (mapcat #(expand-glob % cwd) (rest args))))
+
+;; ---------------------------------------------------------------------------------------------
+;; ShellEnvironment.updateEnv
+
+(defn update-env
+  "ShellEnvironment.updateEnv for `env` and `export`: [ARGS-WITHOUT-ITS-OPTIONS new-env]. -u NAME unsets, -i clears, KEY=VAL sets;
+  the first other word ends the options."
+  [env args]
+  (let [rest-args (vec (rest args))]
+    (loop [i 0 env env unset? false]
+      (if (= i (count rest-args))
+        [[] env]
+        (let [arg (rest-args i)]
+          (cond
+            (= arg "-u") (recur (inc i) env true)
+            (= arg "-i") (recur (inc i) {} unset?)
+            unset? (recur (inc i) (dissoc env arg) false)
+            :else (let [eq (.indexOf ^String arg "=")]
+                    (if (neg? eq)
+                      [(subvec args (inc i)) env]
+                      (recur (inc i) (assoc env (subs arg 0 eq) (subs arg (inc eq))) false)))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; the in-process builtins (InprocBuiltins.py): [exit stderr-string] or an internal shell error
+
+(defn- python-unicode-escape
+  "arg.encode('utf-8').decode('unicode_escape'): the bytes read as Latin-1 characters, backslash escapes interpreted."
+  ^String [^String s]
+  (let [t (String. (.getBytes s StandardCharsets/UTF_8) StandardCharsets/ISO_8859_1)
+        n (count t) sb (StringBuilder.)]
+    (loop [i 0]
+      (when (< i n)
+        (let [c (.charAt t i)]
+          (if (or (not= c \\) (= (inc i) n))
+            (do (.append sb c) (recur (inc i)))
+            (let [d (.charAt t (inc i))]
+              (case d
+                \\ (do (.append sb \\) (recur (+ i 2)))
+                \' (do (.append sb \') (recur (+ i 2)))
+                \" (do (.append sb \") (recur (+ i 2)))
+                \a (do (.append sb (char 7)) (recur (+ i 2)))
+                \b (do (.append sb (char 8)) (recur (+ i 2)))
+                \f (do (.append sb (char 12)) (recur (+ i 2)))
+                \n (do (.append sb \newline) (recur (+ i 2)))
+                \r (do (.append sb \return) (recur (+ i 2)))
+                \t (do (.append sb \tab) (recur (+ i 2)))
+                \v (do (.append sb (char 11)) (recur (+ i 2)))
+                \newline (recur (+ i 2))
+                \x (let [h (when (<= (+ i 4) n) (subs t (+ i 2) (+ i 4)))]
+                     (if (and h (re-matches #"[0-9a-fA-F]{2}" h))
+                       (do (.append sb (char (Integer/parseInt h 16))) (recur (+ i 4)))
+                       (refuse "echo -e: a malformed \\x escape")))
+                (cond
+                  (<= (int \0) (int d) (int \7))
+                  (let [m (re-find #"^[0-7]{1,3}" (subs t (inc i)))]
+                    (.append sb (char (Integer/parseInt m 8))) (recur (+ i 1 (count m))))
+                  (#{\u \U \N} d) (refuse (str "echo -e: the \\" d " escape"))
+                  :else (do (.append sb \\) (.append sb d) (recur (+ i 2))))))))))
+    (str sb)))
+
+(defn- gnu-getopt
+  "getopt.gnu_getopt for single-letter flags in SHORT (a string of letters) and long flags LONGS: [opts non-opts] with opts a
+  vector of option strings, or throws {:unsupported msg}."
+  [args ^String short longs]
+  (loop [as args opts [] rest-args []]
+    (if (empty? as)
+      [opts rest-args]
+      (let [a (first as)]
+        (cond
+          (= a "--") [opts (into rest-args (next as))]
+          (and (.startsWith ^String a "--") (> (count a) 2))
+          (if (some #{(subs a 2)} longs) (recur (next as) (conj opts a) rest-args)
+              (throw (ex-info (str "option " a " not recognized") {:getopt true})))
+          (and (.startsWith ^String a "-") (> (count a) 1))
+          (let [flags (subs a 1)]
+            (doseq [f flags] (when-not (.contains short (str f)) (throw (ex-info (str "option -" f " not recognized") {:getopt true}))))
+            (recur (next as) (into opts (map #(str "-" %) flags)) rest-args))
+          :else (recur (next as) opts (conj rest-args a)))))))
+
+(defn- rm-tree! [^File f]
+  (when (and (.isDirectory f) (not (Files/isSymbolicLink (.toPath f))))
+    (doseq [^File c (.listFiles f)] (rm-tree! c)))
+  (Files/delete (.toPath f)))
+
+;; each builtin: (fn [cmd shenv-atom]) -> {:exit N :stderr "..." :stdout "..."}, where cmd is {:args :redirects}
+(defn- builtin-cd [cmd shenv]
+  (when-not (= 2 (count (:args cmd))) (internal-error cmd "'cd' supports only one argument"))
+  (swap! shenv (fn [e] (assoc e :cwd (abs-path (:cwd e) (second (:args cmd))))))
+  {:exit 0})
+
+(defn- builtin-pushd [cmd shenv]
+  (when-not (= 2 (count (:args cmd))) (internal-error cmd "'pushd' supports only one argument"))
+  (swap! shenv (fn [e] (-> e (update :dir-stack conj (:cwd e)) (assoc :cwd (abs-path (:cwd e) (second (:args cmd)))))))
+  {:exit 0})
+
+(defn- builtin-popd [cmd shenv]
+  (when-not (= 1 (count (:args cmd))) (internal-error cmd "'popd' does not support arguments"))
+  (when (empty? (:dir-stack @shenv)) (internal-error cmd "popd: directory stack empty"))
+  (swap! shenv (fn [e] (assoc e :cwd (peek (:dir-stack e)) :dir-stack (pop (:dir-stack e)))))
+  {:exit 0})
+
+(defn- builtin-export [cmd shenv]
+  (when-not (= 2 (count (:args cmd))) (internal-error cmd "'export' supports only one argument"))
+  (swap! shenv (fn [e] (assoc e :env (second (update-env (:env e) (:args cmd))))))
+  {:exit 0})
+
+(defn- builtin-colon [_cmd _shenv] {:exit 0})
+
+(defn- builtin-mkdir [cmd shenv]
+  (let [cwd (:cwd @shenv)
+        args (rest (expand-glob-expressions (:args cmd) cwd))
+        [opts args] (try (gnu-getopt args "p" [])
+                         (catch arbace.lang.ExceptionInfo e
+                           (if (:getopt (ex-data e)) (internal-error cmd (str "Unsupported: 'mkdir':  " (ex-message e))) (throw e))))
+        parent? (some #{"-p"} opts)]
+    (when (empty? args) (internal-error cmd "Error: 'mkdir' is missing an operand"))
+    (let [errs (StringBuilder.)
+          exit (reduce
+                (fn [exit d]
+                  (let [p (File. ^String (abs-path cwd d))]
+                    (if parent?
+                      (do (.mkdirs p) exit)
+                      (if (or (.isDirectory p) (.mkdir p))
+                        exit
+                        (do (.append errs (str "Error: 'mkdir' command failed, [Errno 2] No such file or directory: '" d "'\n")) 1)))))
+                0 args)]
+      {:exit exit :stderr (str errs)})))
+
+(defn- builtin-rm [cmd shenv]
+  (let [cwd (:cwd @shenv)
+        args (rest (expand-glob-expressions (:args cmd) cwd))
+        [opts args] (try (gnu-getopt args "frR" ["recursive"])
+                         (catch arbace.lang.ExceptionInfo e
+                           (if (:getopt (ex-data e)) (internal-error cmd (str "Unsupported: 'rm':  " (ex-message e))) (throw e))))
+        force? (some #{"-f"} opts)
+        recursive? (some #(#{"-r" "-R" "--recursive"} %) opts)]
+    (when (empty? args) (internal-error cmd "Error: 'rm' is missing an operand"))
+    (let [errs (StringBuilder.)
+          exit (reduce
+                (fn [exit p0]
+                  (let [p (abs-path cwd p0) f (File. ^String p)]
+                    (cond
+                      (and force? (not (.exists f)) (not (Files/isSymbolicLink (.toPath f)))) exit
+                      :else
+                      (try
+                        (cond
+                          (Files/isSymbolicLink (.toPath f)) (do (Files/delete (.toPath f)) exit)
+                          (.isDirectory f)
+                          (let [exit (if recursive? exit (do (.append errs (str "Error: " p " is a directory\n")) 1))]
+                            (rm-tree! f) exit)
+                          :else (do (Files/delete (.toPath f)) exit))
+                        (catch java.io.IOException e
+                          (.append errs (str "Error: 'rm' command failed, " (ex-message e))) 1)))))
+                0 args)]
+      {:exit exit :stderr (str errs)})))
+
+(defn echo-bytes
+  "The text of the `echo` builtin (InprocBuiltins.executeBuiltinEcho): -e and -n (one after the other, not combined), the
+  arguments joined by a space."
+  ^"[B" [args]
+  (let [[flags args] (loop [fl [] as args] (if (and (seq as) (#{"-e" "-n"} (first as))) (recur (conj fl (first as)) (rest as)) [fl as]))
+        interp? (some #{"-e"} flags)
+        newline? (not (some #{"-n"} flags))
+        f (if interp? python-unicode-escape identity)
+        body (str/join " " (map f args))]
+    (utf8 (str body (when newline? "\n")))))
+
+;; ---------------------------------------------------------------------------------------------
+;; redirections (ShellEnvironment.processRedirects): per command {:stdin SPEC :stdout SPEC :stderr SPEC}
+;;   stdin: :pipe (the stage's input) | {:path P}; stdout: :pipe | {:file REF}; stderr: :pipe | :stdout | {:file REF}
+;; a file REF {:path P :append? B} is truncated (mode w) when opened and shared by stdout and stderr when both name it
+
+(defn- open-redirect-file!
+  "Opens (truncates for w) a redirection target: the REF, or throws a python-like error for an unreadable one."
+  [^String filename cwd mode]
+  (let [name (let [g (expand-glob filename cwd)] g)]
+    (when-not (= 1 (count name))
+      (internal-error nil "Unsupported: glob in redirect expanded to multiple files"))
+    (let [path (abs-path cwd (first name))]
+      (case mode
+        "w" (do (write-file! path empty-bytes false) {:path path :append? false})
+        "a" (do (write-file! path empty-bytes true) {:path path :append? true})
+        "r" (do (when-not (let [f (File. ^String path)] (and (.exists f) (not (.isDirectory f))))
+                  (throw (ex-info (str "[Errno 2] No such file or directory: '" path "'") {:lit :exception})))
+                {:path path})))))
+
+(defn process-redirects
+  "A command's {:stdin :stdout :stderr} after its redirections; files opened (and truncated) here, as lit does before the
+  program runs."
+  [cmd cwd]
+  (let [rs (atom [[:std 0] [:std 1] [:std 2]])]
+    (doseq [[op filename] (:redirects cmd)]
+      (cond
+        (= op [">" 2]) (swap! rs assoc 2 [filename "w" nil])
+        (= op [">>" 2]) (swap! rs assoc 2 [filename "a" nil])
+        (and (= op [">&" 2]) (string? filename) (#{"0" "1" "2"} filename)) (swap! rs assoc 2 (@rs (Long/parseLong filename)))
+        (or (= op [">&"]) (= op ["&>"]))
+        (let [shared [filename "w" nil]] (swap! rs assoc 1 shared 2 shared))
+        (= op [">"]) (swap! rs assoc 1 [filename "w" nil])
+        (= op [">>"]) (swap! rs assoc 1 [filename "a" nil])
+        (= op ["<"]) (swap! rs assoc 0 [filename "r" nil])
+        :else (internal-error cmd (str "Unsupported redirect: " (pr-str [op filename])))))
+    ;; the second pass: open in stdin, stdout, stderr order, a file object shared when two entries are the same vector
+    (let [opened (atom {})              ; the entry (by identity of its position pair) -> ref
+          open-entry (fn [e]
+                       (let [k (System/identityHashCode e)]
+                         (or (@opened k)
+                             (let [[fname mode _] e
+                                   r (open-redirect-file! fname cwd mode)]
+                               (swap! opened assoc k r) r))))
+          r @rs
+          fd (fn [i]
+               (let [e (r i)]
+                 (if (= (first e) :std)
+                   (let [n (second e)]
+                     (cond (= n 0) :pipe
+                           (= n 1) (if (= i 0) (internal-error cmd "Unsupported redirect for stdin") (if (= i 1) :pipe :stdout))
+                           (= n 2) (if (not= i 2) (internal-error cmd "Unsupported redirect on stdout") :pipe)))
+                   (let [ref (open-entry e)]
+                     (if (= i 0) ref {:file ref})))))]
+      {:stdin (let [x (fd 0)] (if (map? x) x :pipe))
+       :stdout (fd 1)
+       :stderr (fd 2)})))
+
+;; ---------------------------------------------------------------------------------------------
+;; the executor (TestRunner._executeShCmd)
+
+(defn- expand-late
+  "TestRunner._expandLateSubstitutions: %{readfile:PATH} in a string argument is the file's text."
+  [cmd args cwd]
+  (mapv (fn [a]
+          (if-not (string? a) a
+                  (str/replace a #"%\{readfile:([^}]*)\}"
+                               (fn [[_ p]]
+                                 (let [path (abs-path cwd p)]
+                                   (when-not (.isFile (File. ^String path))
+                                     (internal-error cmd (str "File specified in readfile substitution does not exist: " path)))
+                                   (->str (read-file path)))))))
+        args))
+
+(defn- negate-code [cnt fail-if-crash? res]
+  (cond
+    (odd? cnt) (if fail-if-crash? (if (<= res 0) 1 0) (if (zero? res) 1 0))
+    (> cnt 1) (if (zero? res) 0 1)
+    :else res))
+
+(def ^:private inproc
+  {"cd" builtin-cd "export" builtin-export "mkdir" builtin-mkdir "popd" builtin-popd "pushd" builtin-pushd "rm" builtin-rm
+   ":" builtin-colon})
+
+(defn- record! [ctx cmd exit out err]
+  (swap! (:results ctx) conj {:command (:args cmd) :exit exit :stdout out :stderr err}))
+
+(defn strip-prefix
+  "The `env`, `not` and `!` that _executeShCmd takes off the front of a command's ARGS (CMD for its errors), with ENV the shell's
+  environment: {:args the rest, :not-args the `not` and `!` words taken, :not-count N, :not-crash bool, :env the environment
+  `env` made or nil when none did}; or {:env-only ENV} for an `env` with no command after it. The runner's and the corpus'
+  classifier's (arbace.mlir.corpus.runs) one reading of what a command is."
+  [cmd args env]
+  (loop [args args not-args [] not-count 0 not-crash false env env copied? false]
+    (let [a (first args)]
+      (cond
+        (= a "env")
+        (let [[rest-args env2] (update-env env args)]
+          (if (empty? rest-args)
+            {:env-only env2}
+            (recur rest-args not-args not-count not-crash env2 true)))
+        (= a "not")
+        (let [args (vec (rest args)) [args crash?] (if (= (first args) "--crash") [(vec (rest args)) true] [args false])]
+          (when (empty? args) (internal-error cmd "Error: 'not' requires a subcommand"))
+          (recur args (cond-> (conj not-args "not") crash? (conj "--crash")) (inc not-count) (or not-crash crash?) env copied?))
+        (= a "!")
+        (let [args (vec (rest args))]
+          (when (empty? args) (internal-error cmd "Error: '!' requires a subcommand"))
+          (recur args (conj not-args "!") (inc not-count) not-crash env copied?))
+        :else {:args args :not-args not-args :not-count not-count :not-crash not-crash :env (when copied? env)}))))
+
+(defn- run-pipeline
+  "The exit status of a pipeline, or an ex-info. CTX: {:shenv (atom {:cwd :env :dir-stack}) :results (atom []) :resolve
+  (fn [ctx name]) -> tool fn or nil}."
+  [pl ctx]
+  (let [shenv (:shenv ctx)
+        cmds (:pipeline pl)
+        n (count cmds)]
+    (loop [i 0 stdin-prev empty-bytes procs []]
+      (if (= i n)
+        ;; the exit status over the stages
+        (let [codes (map :code procs)]
+          (if (:pipe-err pl)
+            (reduce (fn [ec res] (if (or (nil? ec) (zero? ec) (not (zero? res))) res ec)) nil codes)
+            (last codes)))
+        (let [j (nth cmds i)
+              cmd-env (atom nil)             ; this command's own environment once an `env` copies it
+              args0 (expand-late j (vec (:args j)) (:cwd @shenv))
+              ;; env, not and ! off the front
+              {:keys [env-only] :as pre} (strip-prefix j args0 (:env @shenv))
+              _ (when env-only
+                  ;; `env` alone: the environment printed, the whole command done
+                  (record! ctx j 0 (str/join "\n" (map (fn [[k v]] (str k "=" v)) (sort-by key env-only))) "")
+                  (throw (ex-info "env-only" {:lit :env-only})))
+              {args :args not-args :not-args not-count :not-count not-crash :not-crash env :env} pre
+              env-copied? (some? env)
+              env (or env (:env @shenv))
+              args (assoc (vec args) 0 (first (expand-glob (first args) (:cwd @shenv))))
+              name (first args)
+              builtin (and (inproc name) (inproc name))
+              echo? (and (#{"echo" "@echo"} name) (= n 1))]
+          (cond
+            (or builtin echo?)
+            (do
+              (when env-copied? (internal-error j (str "Error: 'env' cannot call '" name "'")))
+              (when not-crash (internal-error j (str "Error: 'not --crash' cannot call '" name "'")))
+              (when-not (= n 1) (internal-error j (str "Unsupported: '" name "' cannot be part of a pipeline")))
+              (let [cmd {:args args :redirects (:redirects j)}
+                    res (if echo?
+                          (let [{:keys [stdin stdout stderr]} (process-redirects cmd (:cwd @shenv))]
+                            (when (or (not= stdin :pipe) (not= stderr :pipe))
+                              (internal-error j (str "stdin and stderr redirects not supported for " name)))
+                            (let [bs (echo-bytes (rest args))]
+                              (if (= stdout :pipe)
+                                {:exit 0 :stdout (->str bs)}
+                                (do (write-file! (:path (:file stdout)) bs true) {:exit 0}))))
+                          (builtin cmd shenv))
+                    code (if (odd? not-count) (if (zero? (:exit res)) 1 0) (:exit res))]
+                (record! ctx j code (:stdout res) (or (:stderr res) ""))
+                code))
+            :else
+            (let [;; plain `not` (and only that): kept to invert after; others: counts only
+                  plain-not? (and (not not-crash) (= not-args ["not"]))
+                  fail-if-crash? plain-not?
+                  [args not-count] (if not-crash [(vec (concat not-args args)) 0] [args not-count])
+                  cwd (:cwd @shenv)
+                  {:keys [stdin stdout stderr]} (process-redirects j cwd)
+                  tool ((:resolve ctx) ctx (first args))
+                  _ (when-not tool (refuse (str "the tool " (pr-str (first args)))))
+                  args (expand-glob-expressions args cwd)
+                  in-bytes (cond (map? stdin) (read-file (:path stdin)) :else stdin-prev)
+                  r (tool {:cwd cwd :env env :stdin in-bytes :resolve (:resolve ctx) :suite (:suite ctx) :shenv shenv :results (:results ctx)} args)
+                  out ^"[B" (or (:stdout r) empty-bytes)
+                  err ^"[B" (or (:stderr r) empty-bytes)
+                  code (negate-code not-count fail-if-crash? (:exit r))
+                  ;; where the bytes go
+                  last? (= i (dec n))
+                  stderr-is-stdout? (and (= stderr :stdout) (not= stdout :pipe))
+                  merged? (and (= stderr :stdout) (= stdout :pipe))
+                  ;; both to the same file: stderr first (an unbuffered stream before the buffered one)
+                  same-file? (and (map? stdout) (map? stderr) (= (:file stdout) (:file stderr)))
+                  _ (cond
+                      same-file? (write-file! (:path (:file stdout)) (cat-bytes err out) true)
+                      :else (do
+                              (when (map? stdout) (write-file! (:path (:file stdout)) out true))
+                              (when (map? stderr) (write-file! (:path (:file stderr)) err true))))
+                  next-in (cond merged? (cat-bytes err out)
+                                (= stdout :pipe) out
+                                stderr-is-stdout? err
+                                :else empty-bytes)]
+              (record! ctx {:args args} code (if (= stdout :pipe) (->str out) "") (->str err))
+              (recur (inc i) next-in (conj procs {:code code})))))))))
+
+(defn exec-sh
+  "TestRunner._executeShCmd over a command tree: the exit status. An `env` with no command ends the whole tree with 0 (as lit
+  returns from there)."
+  [cmd ctx]
+  (cond
+    (= (:seq cmd) ";") (do (exec-sh (:lhs cmd) ctx) (exec-sh (:rhs cmd) ctx))
+    (= (:seq cmd) "&") (internal-error cmd "unsupported shell operator: '&'")
+    (= (:seq cmd) "||") (let [res (exec-sh (:lhs cmd) ctx)] (if (not= res 0) (exec-sh (:rhs cmd) ctx) res))
+    (= (:seq cmd) "&&") (let [res (exec-sh (:lhs cmd) ctx)] (if (= res 0) (exec-sh (:rhs cmd) ctx) res))
+    (:seq cmd) (throw (ex-info (str "Unknown shell command: " (:seq cmd)) {:lit :parse-error}))
+    :else (try (run-pipeline cmd ctx)
+               (catch arbace.lang.ExceptionInfo e
+                 (if (= :env-only (:lit (ex-data e))) 0 (throw e))))))
+
+(defn execute
+  "TestRunner.executeShCmd: [exit-status], with InternalShellError as lit does: status 127 and its message among the results."
+  [cmd ctx]
+  (try (exec-sh cmd ctx)
+       (catch arbace.lang.ExceptionInfo e
+         (if (= :internal-shell-error (:lit (ex-data e)))
+           (do (record! ctx (:command (ex-data e)) 127 "" (ex-message e)) 127)
+           (throw e)))))

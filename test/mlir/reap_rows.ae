@@ -1,0 +1,91 @@
+(ns mlir.reap-rows
+  "ML11's adapter for the mlir-runner programs (queue 633, D6, write-ahead; doc/mlir/ROW.md, DECISION 633-D15): bin/reap reads
+  test/mlir/runner-results.edn's runs in a shape its readers already take, the record left as R2 writes it (the main session's
+  condition 1: an adapter on MLIR's side, no new reader, no record field).
+
+  The record's :runs [ID RESULT REASON PATH] become test/mlir/runner-reap.edn's rows [ID :pass \"\"] or [ID CLASS \"RESULT: REASON\"],
+  CLASS the class R2's own judge gives the run (mlir.runner-check's class-of over test/mlir/divergences-runner.edn: :ids, :id-match
+  on ID, :match on \"RESULT REASON\"), :unclassified when none does (bin/reap then fails: no class has that id). bin/reap's
+  :asm-rows :class-of :result reads them (the shape of the x86i and object judges' records: a non-pass's RESULT its class). The
+  record's :files rows summarise its runs (a file's first non-pass): a file with no run in :runs is written as a case FILE, the
+  rest are not cases.
+
+  bin/repr-mlir reap-rows writes the file; --check requires it equal to the regeneration (a --record of the runner or a change
+  to its classes not carried over fails) and runs the controls of test/mlir/controls-reap-rows.edn, each a change --check must
+  catch."
+  (:require [arbace.string :as str])
+  (:import (java.io File)))
+
+(defn- root [] (.getCanonicalPath (File. ^String (or (System/getenv "ARBACE_ROOT") "."))))
+(defn- path ^String [^String p] (str (root) "/" p))
+(defn- read-file [^String p] (read-string (slurp (path p))))
+
+(def ^:private record "test/mlir/runner-results.edn")
+(def ^:private classes-file "test/mlir/divergences-runner.edn")
+(def ^:private out "test/mlir/runner-reap.edn")
+(def ^:private controls-file "test/mlir/controls-reap-rows.edn")
+
+(defn- class-of []
+  ;; R2's judge's rule, taken from its namespace (test/mlir/runner_check.ae) rather than copied
+  (require 'mlir.runner-check)
+  @(resolve 'mlir.runner-check/class-of))
+
+(defn- rows
+  "The rows of RUNS and FILES (the record's) under CLASSES."
+  [cls classes runs files]
+  (let [ran (set (for [[id] runs] (first (str/split (str id) #"#" 2))))
+        cases (concat runs (for [r files :when (not (ran (str (first r))))] r))]
+    (vec (for [[id res reason :as r] cases]
+           (if (= :pass res)
+             [(str id) :pass ""]
+             [(str id) (or (cls classes r) :unclassified) (str (name res) ": " reason)])))))
+
+(defn- text [rs]
+  (str ";; MLIR's mlir-runner runs as bin/reap reads them (queue 633, D6, ML11, write-ahead; doc/mlir/ROW.md, DECISION 633-D15).\n"
+       ";; DERIVED by bin/repr-mlir reap-rows from " record "'s :runs (bin/repr-mlir runner check --record) with the\n"
+       ";; class R2's judge gives each non-pass (" classes-file "); never edited by hand: after the runner's\n"
+       ";; --record or a change to its classes, bin/repr-mlir reap-rows; reap-rows --check (the gate's mliri-check) fails on a\n"
+       ";; difference. Rows [ID :pass \"\"] or [ID CLASS \"RESULT: REASON\"] (bin/reap's :asm-rows :class-of :result). Read with the\n"
+       ";; Clojure reader.\n"
+       "[\n" (apply str (for [r rs] (str (pr-str r) "\n"))) "]\n"))
+
+(defn- regenerate [cls classes rec] (text (rows cls classes (:runs rec) (:files rec))))
+
+(defn- control
+  "A control's verdict: true when --check catches the change it makes."
+  [cls classes rec committed {:keys [id] :as c}]
+  (case id
+    ;; the class of the first classed run left out: its row must come out :unclassified
+    :class-removed (let [r (first (filter #(not= :pass (second %)) (:runs rec)))
+                         k (cls classes r)
+                         rs (rows cls (vec (remove #(= k (:id %)) classes)) (:runs rec) (:files rec))]
+                     (boolean (and k (some #(and (= (str (first r)) (first %)) (= :unclassified (second %))) rs))))
+    ;; the first passing run made :fail: the regeneration must differ from the committed file
+    :record-changed (let [i (first (keep-indexed (fn [i r] (when (= :pass (second r)) i)) (:runs rec)))
+                          rec2 (update rec :runs (fn [rs] (assoc (vec rs) i (assoc (vec (nth rs i)) 1 :fail 2 "control: made :fail"))))]
+                      (not= committed (regenerate cls classes rec2)))
+    (throw (ex-info (str "reap-rows: unknown control " id " in " controls-file) {:control c}))))
+
+(defn -main [& [mode]]
+  (let [cls (class-of)
+        classes (read-file classes-file)
+        rec (read-file record)
+        new (regenerate cls classes rec)
+        f (File. (path out))
+        rs (rows cls classes (:runs rec) (:files rec))
+        n-un (count (filter #(= :unclassified (second %)) rs))
+        summary (str (count rs) " rows, " (count (filter #(= :pass (second %)) rs)) " pass, " n-un " unclassified")
+        ok (case (or mode "write")
+             "write" (do (spit f new) (println (str "reap-rows: wrote " out ": " summary)) (zero? n-un))
+             "--check" (let [committed (when (.exists f) (slurp f))
+                             same (= committed new)
+                             cs (read-file controls-file)
+                             bad (remove #(control cls classes rec committed %) cs)]
+                         (println (str "reap-rows --check: " out (if same " is the regeneration" " DIFFERS from the regeneration (bin/repr-mlir reap-rows)")
+                                       ": " summary))
+                         (println (str "reap-rows --check: controls: " (- (count cs) (count bad)) " of " (count cs) " caught as they must"))
+                         (doseq [c bad] (println (str "   control " (:id c) " NOT caught: " (:what c))))
+                         (and same (empty? bad) (zero? n-un)))
+             (do (println "usage: bin/repr-mlir reap-rows [--check]") false))]
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))

@@ -1,0 +1,341 @@
+(ns mlir.ops-p
+  "bin/repr-mlir ops-test-p: track P's unit cases (queue 633, ML7's print cell; doc/mlir/OPS-P.md): small sections in the C++
+  custom syntax P ports (TestOpsSyntax's and TestDialect's test ops, PDL, PDLInterp, SMT, WasmSSA, TOSA, OpenMP's loop
+  transformations, AMDGPU, MLProgram, SparseTensor, Shape, Async, SPIR-V), each read and judged by the read level's judges
+  (arbace.repr.mlir/check-section: mode :full byte for byte, the .ae, the generic print read again, the canonical print read
+  again), the forms of the generic text mlir-opt -mlir-print-op-generic prints where given; the parsers' own diagnostics against
+  MLIR's messages (the pinned tests' expected-error lines where they come from one); and the negative controls of
+  test/mlir/controls-ops-p.edn, each of which must fail. The texts are the pinned sources' (mlir/test at llvmorg-23.1.5, by
+  file) or P's own."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.dialects]))
+
+(defn- fn-section
+  "The body's lines inside `func.func @f(ARGS) { ... \"func.return\"() : () -> () }`."
+  [args & lines]
+  (str "func.func @f(" args ") {\n" (apply str (map #(str "  " % "\n") lines)) "  \"func.return\"() : () -> ()\n}\n"))
+
+(defn- lines [& ls] (apply str (map #(str % "\n") ls)))
+
+;; the sparse encoding of Dialect/SparseTensor/invalid.mlir:1040 and roundtrip.mlir's iteration tests
+(def ^:private coo
+  "#COO = #sparse_tensor.encoding<{\n  map = (i, j) -> (\n    i : compressed(nonunique),\n    j : singleton(soa)\n  )\n}>\n")
+
+;; [label TEXT expected-generic-text-or-nil]
+(def section-cases
+  [;; TestOpsSyntax.cpp, TestOpDefs.cpp (IR/parser.mlir, IR/pretty_printed_region_op.mlir, IR/wrapping_op.mlir)
+   ["test.isolated_region" (fn-section "%x: index" "test.isolated_region %x {" "  \"foo.consumer\"(%x) : (index) -> ()" "}") nil]
+   ["test.string_attr_pretty_name" (fn-section "" "%a, %b, %c = test.string_attr_pretty_name"
+                                               "%YY = test.string_attr_pretty_name attributes { names = [\"y\"] }") nil]
+   ["test.wrapping_region" (fn-section "%arg0: i32, %arg1: f32"
+                                       "%res:3 = test.wrapping_region wraps \"some.op\"(%arg1, %arg0) { test.attr = \"attr\" } : (f32, i32) -> (i1, i2, i3)")
+    nil]
+   ["test.polyfor" (fn-section "" "test.polyfor %i, %j, %k {" "  \"foo\"() : () -> ()" "}") nil]
+   ["test.parse_integer_literal" (fn-section "" "test.parse_integer_literal : 5") nil]
+   ["test.parse_wrapped_keyword" (fn-section "" "test.parse_wrapped_keyword foo.keyword") nil]
+   ["test.parse_b64" (fn-section "" "test.parse_b64 \"aGVsbG8gd29ybGQ=\"")
+    (lines "\"func.func\"() <{function_type = () -> (), sym_name = \"f\"}> ({"
+           "  \"test.parse_b64\"() <{b64 = \"hello world\"}> : () -> ()"
+           "  \"func.return\"() : () -> ()"
+           "}) : () -> ()")]
+   ["test.pretty_printed_region" (fn-section "%arg0: f32, %arg1: f32"
+                                             "%res = test.pretty_printed_region %arg1, %arg0 start test.special.op end : (f32, f32) -> (f32)")
+    nil]
+   ["test.optional_custom_attr" (fn-section "" "test.optional_custom_attr bar" "test.optional_custom_attr foo false") nil]
+   ;; TestOps.td's TestOpWithVersionedProperties, TestDialect.cpp's customParseProperties/customPrintProperties (P2;
+   ;; Bytecode/versioning/versioned_op_with_native_properties.mlir's CHECK1)
+   ;; TestTransformDialectExtension.cpp's TestTransformOp (P2; Dialect/Transform/test-dialect-injection.mlir), and an op of
+   ;; TestTransformDialectExtension.td's format, which mlir/ods.edn holds since P2
+   ;; (the bare op first: a string after it, the generic func.return's name, would be its message, as in C++)
+   ["transform.test_transform_op" (fn-section "" "transform.test_transform_op" "transform.test_transform_op \"hello\"")
+    (lines "\"func.func\"() <{function_type = () -> (), sym_name = \"f\"}> ({"
+           "  \"transform.test_transform_op\"() : () -> ()"
+           "  \"transform.test_transform_op\"() {message = \"hello\"} : () -> ()"
+           "  \"func.return\"() : () -> ()"
+           "}) : () -> ()")]
+   ["transform.test_produce_param" (fn-section "" "%0 = transform.test_produce_param (42 : i32) : !transform.test_dialect_param") nil]
+   ;; TestOps.td's TestOpWithNiceProperties (P2; IR/properties.mlir), a label printed as a keyword and as a string
+   ["test.with_nice_properties" (fn-section "" "test.with_nice_properties \"foo bar\" is -3" "test.with_nice_properties foo is 2 {test.x}")
+    (lines "\"func.func\"() <{function_type = () -> (), sym_name = \"f\"}> ({"
+           "  \"test.with_nice_properties\"() <{prop = {label = \"foo bar\", value = -3 : i32}}> : () -> ()"
+           "  \"test.with_nice_properties\"() <{prop = {label = \"foo\", value = 2 : i32}}> {test.x} : () -> ()"
+           "  \"func.return\"() : () -> ()"
+           "}) : () -> ()")]
+   ;; GPUDialect.cpp's custom<AllReduceOperation> (P2; Dialect/GPU/ops.mlir), with and without its op
+   ["gpu.all_reduce" (fn-section "" "%one = arith.constant 1.0 : f32" "%sum = gpu.all_reduce add %one {} : (f32) -> (f32)"
+                                 "%sum1 = gpu.all_reduce %one uniform {} : (f32) -> f32")
+    (lines "\"func.func\"() <{function_type = () -> (), sym_name = \"f\"}> ({"
+           "  %one = \"arith.constant\"() <{value = 1.0 : f32}> : () -> f32"
+           "  %sum = \"gpu.all_reduce\"(%one) <{op = #gpu<all_reduce_op add>}> ({"
+           "  }) : (f32) -> f32"
+           "  %sum1 = \"gpu.all_reduce\"(%one) <{uniform}> ({"
+           "  }) : (f32) -> f32"
+           "  \"func.return\"() : () -> ()"
+           "}) : () -> ()")]
+   ["test.with_versioned_properties" (fn-section "" "test.with_versioned_properties 1 | 2 {test.x}")
+    (lines "\"func.func\"() <{function_type = () -> (), sym_name = \"f\"}> ({"
+           "  \"test.with_versioned_properties\"() <{prop = {value1 = 1 : i32, value2 = 2 : i32}}> {test.x} : () -> ()"
+           "  \"func.return\"() : () -> ()"
+           "}) : () -> ()")]
+   ;; PDL.cpp, PDLInterp.cpp (Dialect/PDL/ops.mlir, Dialect/PDLInterp/ops.mlir)
+   ["pdl.operation attributes" (lines "pdl.pattern @p : benefit(1) {"
+                                      "  %a = pdl.attribute"
+                                      "  %op = pdl.operation \"foo.op\" {\"attr\" = %a}"
+                                      "  pdl.rewrite %op with \"rewriter\""
+                                      "}")
+    nil]
+   ;; SMTOps.cpp (Dialect/SMT/integers.mlir, basic.mlir, bitvectors.mlir)
+   ["smt.int.constant" (fn-section "" "%0 = smt.int.constant -42")
+    (lines "\"func.func\"() <{function_type = () -> (), sym_name = \"f\"}> ({"
+           "  %0 = \"smt.int.constant\"() <{value = 214 : ui8}> : () -> !smt.int"
+           "  \"func.return\"() : () -> ()"
+           "}) : () -> ()")]
+   ["smt.int.constant, wide" (fn-section "" "%c = smt.int.constant 123456789012345678901234567890") nil]
+   ["smt.eq, smt.distinct" (fn-section "%a: !smt.bv<32>, %b: !smt.bv<32>" "%0 = smt.eq %a, %b : !smt.bv<32>"
+                                       "%1 = smt.distinct %a, %b, %a : !smt.bv<32>")
+    nil]
+   ["smt.bv.repeat" (fn-section "%x: !smt.bv<4>" "%0 = smt.bv.repeat 3 times %x : !smt.bv<4>") nil]
+   ;; WasmSSAOps.cpp (Dialect/WasmSSA/custom_parser/global.mlir, import.mlir)
+   ["wasmssa.global, import_global" (lines "wasmssa.import_global \"from_js\" from \"env\" as @global_0 mutable : i32"
+                                           "wasmssa.global exported @global_1 i32 mutable : {"
+                                           "  %0 = wasmssa.const 10 : i32"
+                                           "  wasmssa.return %0 : i32"
+                                           "}")
+    nil]
+   ;; TosaOps.cpp (Dialect/Tosa/controlflow.mlir, variables.mlir, ops.mlir)
+   ["tosa.cond_if" (fn-section "%arg0: tensor<f32>, %arg1: tensor<f32>, %arg2: tensor<i1>"
+                               "%0 = tosa.cond_if %arg2 (%arg3 = %arg0, %arg4 = %arg1) : tensor<i1> (tensor<f32>, tensor<f32>) -> tensor<f32> {"
+                               "^bb0(%arg3: tensor<f32>, %arg4: tensor<f32>):"
+                               "  tosa.yield %arg3 : tensor<f32>"
+                               "} else {"
+                               "^bb0(%arg3: tensor<f32>, %arg4: tensor<f32>):"
+                               "  tosa.yield %arg4 : tensor<f32>"
+                               "}")
+    nil]
+   ["tosa.while_loop" (fn-section "%arg0: tensor<i32>"
+                                  "%0 = tosa.while_loop (%arg1 = %arg0) : (tensor<i32>) -> tensor<i32> {"
+                                  "  %1 = \"test.c\"(%arg1) : (tensor<i32>) -> tensor<i1>"
+                                  "  tosa.yield %1 : tensor<i1>"
+                                  "} do {"
+                                  "^bb0(%arg1: tensor<i32>):"
+                                  "  tosa.yield %arg1 : tensor<i32>"
+                                  "}")
+    nil]
+   ;; Dialect/Tosa/ops.mlir: test_argmax, test_clamp (nan_mode's default PROPAGATE filled in, DECISION 633-P5; IGNORE kept)
+   ["tosa.argmax, nan_mode's default" (fn-section "%arg0: tensor<14x19xf32>"
+                                                  "%0 = tosa.argmax %arg0 {axis = 1 : i32} : (tensor<14x19xf32>) -> tensor<14xi32>")
+    (lines "\"func.func\"() <{function_type = (tensor<14x19xf32>) -> (), sym_name = \"f\"}> ({"
+           "^bb0(%arg0: tensor<14x19xf32>):"
+           "  %0 = \"tosa.argmax\"(%arg0) <{axis = 1 : i32, nan_mode = #tosa.nan_mode<PROPAGATE>}> : (tensor<14x19xf32>) -> tensor<14xi32>"
+           "  \"func.return\"() : () -> ()"
+           "}) : () -> ()")]
+   ["tosa.clamp, nan_mode IGNORE" (fn-section "%arg0: tensor<13x21x3xf32>"
+                                              "%0 = tosa.clamp %arg0 {min_val = 0.0 : f32, max_val = 1.0: f32, nan_mode = IGNORE} : (tensor<13x21x3xf32>) -> tensor<13x21x3xf32>")
+    nil]
+   ["tosa.variable" (lines "module {"
+                           "  tosa.variable @stored_var = dense<-1> : tensor<2x4x8xi32>"
+                           "  tosa.variable @var : tensor<2x?xf32>"
+                           "}")
+    nil]
+   ;; OpenMPDialect.cpp (Dialect/OpenMP/cli-tile.mlir, ops.mlir)
+   ["omp.tile clis" (fn-section "%tc: i32" "%canonloop = omp.new_cli" "%grid = omp.new_cli" "%intratile = omp.new_cli"
+                                "omp.canonical_loop(%canonloop) %iv : i32 in range(%tc) {" "  omp.terminator" "}"
+                                "omp.tile (%grid, %intratile) <- (%canonloop) sizes(%tc : i32)")
+    nil]
+   ["omp.declare_simd uniform" (fn-section "%p0: memref<i32>, %p1: memref<i32>"
+                                           "omp.declare_simd uniform(%p0 : memref<i32>, %p1 : memref<i32>)")
+    nil]
+   ;; MLProgramOps.cpp (Dialect/MLProgram/ops.mlir)
+   ["ml_program.global" (lines "module {"
+                               "  ml_program.global private @global_same_type(dense<4> : tensor<4xi32>) : tensor<4xi32>"
+                               "  ml_program.global private mutable @global_mutable_undef : tensor<?xi32>"
+                               "}")
+    nil]
+   ;; SparseTensorDialect.cpp (Dialect/SparseTensor/roundtrip.mlir)
+   ["sparse_tensor.extract_iteration_space" (str coo (fn-section "%sp: tensor<4x8xf32, #COO>"
+                                                                 "%l1 = sparse_tensor.extract_iteration_space %sp lvls = 0 : tensor<4x8xf32, #COO> -> !sparse_tensor.iter_space<#COO, lvls = 0>"))
+    nil]
+   ["sparse_tensor.iterate" (str coo (fn-section "%sp: tensor<4x8xf32, #COO>, %i: index"
+                                                 "%l1 = sparse_tensor.extract_iteration_space %sp lvls = 0 : tensor<4x8xf32, #COO> -> !sparse_tensor.iter_space<#COO, lvls = 0>"
+                                                 "%r = sparse_tensor.iterate %it in %l1 at(%crd) iter_args(%o = %i) : !sparse_tensor.iter_space<#COO, lvls = 0> -> index {"
+                                                 "  %k = \"test.k\"(%o, %crd) : (index, index) -> index"
+                                                 "  sparse_tensor.yield %k : index"
+                                                 "}"))
+    nil]
+   ;; Shape.cpp (Dialect/Shape/ops.mlir)
+   ["shape.const_shape" (fn-section "" "%0 = shape.const_shape [1, 2, 3] : !shape.shape")
+    (lines "\"func.func\"() <{function_type = () -> (), sym_name = \"f\"}> ({"
+           "  %0 = \"shape.const_shape\"() <{shape = dense<[1, 2, 3]> : tensor<3xindex>}> : () -> !shape.shape"
+           "  \"func.return\"() : () -> ()"
+           "}) : () -> ()")]
+   ["shape.reduce" (fn-section "%shape: tensor<?xindex>, %init: index"
+                               "%n = shape.reduce(%shape, %init) : tensor<?xindex> -> index {"
+                               "^bb0(%i: index, %dim: index, %acc: index):"
+                               "  shape.yield %acc : index"
+                               "}")
+    nil]
+   ["shape.assuming" (fn-section "%w: !shape.witness" "%r = shape.assuming %w -> (index) {" "  %c = \"test.c\"() : () -> index"
+                                 "  shape.assuming_yield %c : index" "}")
+    nil]
+   ;; Async.cpp (Dialect/Async/ops.mlir)
+   ["async.execute" (fn-section "%arg0: !async.token, %arg1: !async.value<f32>"
+                                "%token, %results = async.execute [%arg0] (%arg1 as %arg2: !async.value<f32>) -> !async.value<f32> {"
+                                "  async.yield %arg2 : f32" "}"
+                                "%v = async.await %results : !async.value<f32>")
+    nil]
+   ;; SPIRVOps.cpp, ArmGraphOps.cpp, SPIRVTosaOps.cpp (Dialect/SPIRV/IR/asm-op-interface.mlir, tosa-ops.mlir)
+   ["spirv.Constant" (fn-section "" "%0 = spirv.Constant 42 : i32")
+    (lines "\"func.func\"() <{function_type = () -> (), sym_name = \"f\"}> ({"
+           "  %0 = \"spirv.Constant\"() <{value = 42 : i32}> : () -> i32"
+           "  \"func.return\"() : () -> ()"
+           "}) : () -> ()")]
+   ["spirv.Constant, bool, array" (fn-section "" "%0 = spirv.Constant true"
+                                              "%8 = spirv.Constant [dense<3.0> : vector<2xf32>] : !spirv.array<1xvector<2xf32>>")
+    nil]
+   ["spirv.module, GlobalVariable, func, addressof" (lines "spirv.module Logical GLSL450 {"
+                                                          "  spirv.GlobalVariable @global_var : !spirv.ptr<f32, Input>"
+                                                          "  spirv.func @addressof() -> () \"None\" {"
+                                                          "    %0 = spirv.mlir.addressof @global_var : !spirv.ptr<f32, Input>"
+                                                          "    spirv.Return"
+                                                          "  }"
+                                                          "}")
+    nil]
+   ["spirv.ARM.Graph, Tosa.Transpose" (lines "spirv.ARM.Graph @transpose_int(%arg0: !spirv.arm.tensor<14x28x1x61xi16>) -> (!spirv.arm.tensor<1x14x28x61xi16>) {"
+                                            "  %0 = spirv.Tosa.Transpose perms = [2, 0, 1, 3], %arg0 : !spirv.arm.tensor<14x28x1x61xi16> -> !spirv.arm.tensor<1x14x28x61xi16>"
+                                            "  spirv.ARM.GraphOutputs %0 : !spirv.arm.tensor<1x14x28x61xi16>"
+                                            "}")
+    nil]
+   ["spirv.CompositeExtract" (fn-section "%v: vector<4xf32>" "%0 = spirv.CompositeExtract %v[1 : i32] : vector<4xf32>") nil]
+   ;; OpenACC.cpp, OpenACCCG.cpp (Dialect/OpenACC/ops.mlir, ops-cg.mlir)
+   ["acc.parallel num_gangs, num_workers, wait" (fn-section "%n: i64, %w: i64, %wd: i64"
+                                                            "acc.parallel num_gangs({%n: i64, %n: i64}) num_workers(%w: i64 [#acc.device_type<nvidia>]) wait({devnum: %wd : i64, %w : i64}) {"
+                                                            "  acc.yield" "}")
+    nil]
+   ["acc.loop control, gang" (fn-section "%c0: index, %c10: index, %c1: index, %s: i64"
+                                         "acc.parallel {"
+                                         "  acc.loop gang({static=%s: i64, num=%s: i64}) control(%i : index) = (%c0 : index) to (%c10 : index) step (%c1 : index) {"
+                                         "    acc.yield" "  } attributes {independent = [#acc.device_type<none>]}"
+                                         "  acc.yield" "}")
+    nil]
+   ["acc.copyin, copyout" (fn-section "%a: memref<i32>"
+                                      "%c = acc.copyin varPtr(%a : memref<i32>) -> memref<i32> {dataClause = #acc<data_clause acc_copy>}"
+                                      "acc.copyout accPtr(%c : memref<i32>) to varPtr(%a : memref<i32>) {dataClause = #acc<data_clause acc_copy>}")
+    nil]
+   ["acc.compute_region" (fn-section "%a: memref<i32>"
+                                     "acc.compute_region ins(%arg0 = %a) : (memref<i32>) {"
+                                     "  %c1 = arith.constant 1 : i32" "  memref.store %c1, %arg0[] : memref<i32>" "  acc.yield"
+                                     "} {origin = \"acc.serial\"}")
+    nil]
+   ["acc.routine" (lines "module {"
+                         "  func.func @acc_func(%a : i64) -> () {" "    return" "  }"
+                         "  acc.routine @r2 func(@acc_func) bind(\"acc_func_gpu\")"
+                         "  acc.routine @r9 func(@acc_func) bind(\"acc_func_gpu_gang_dim1\") gang(dim: 1 : i64)"
+                         "}")
+    nil]])
+
+;; [label TEXT message]: the pinned tests' expected-error lines (by file and line), or P's own where the C++ message has no test
+(def error-cases
+  [;; TestTransformOp::parse's parseOptionalAttribute(StringAttr) (P2)
+   ["transform.test_transform_op message" (fn-section "" "transform.test_transform_op 42") "invalid kind of attribute specified"]
+   ;; customParseProperties' parseVerticalBar (P2)
+   ["test.with_versioned_properties bar" (fn-section "" "test.with_versioned_properties 1 2") "expected '|'"]
+   ;; TestDialect.cpp:105 (P2): parseKeyword("is"), parseInteger<int>
+   ["test.with_nice_properties is" (fn-section "" "test.with_nice_properties foo are 2") "expected 'is'"]
+   ["test.with_nice_properties int" (fn-section "" "test.with_nice_properties foo is 2147483648") "integer value too large"]
+   ;; GPUDialect.cpp:622 (P2)
+   ["gpu.all_reduce op kind" (fn-section "" "%one = arith.constant 1.0 : f32" "%sum = gpu.all_reduce addx %one {} : (f32) -> (f32)")
+    "invalid op kind"]
+   ;; Dialect/SMT/bitvector-errors.mlir:73
+   ["smt.bv.repeat count" (fn-section "%arg0: !smt.bv<32>" "smt.bv.repeat -2 times %arg0 : !smt.bv<32>") "integer must be positive"]
+   ;; Dialect/SparseTensor/invalid.mlir:1048 (here at the parser: parseLevelRange's own message)
+   ["sparse_tensor lvls" (str coo (fn-section "%sp: tensor<4x8xf32, #COO>"
+                                              "%l1 = sparse_tensor.extract_iteration_space %sp lvls = 2 to 0 : tensor<4x8xf32, #COO> -> !sparse_tensor.iter_space<#COO, lvls = 0 to 2>"))
+    "expect larger level upper bound than lower bound"]
+   ;; Dialect/SPIRV/IR/composite-ops.mlir:199
+   ["spirv.CompositeExtract bounds" (fn-section "%arg0: vector<4xf32>" "%0 = spirv.CompositeExtract %arg0[4 : i32] : vector<4xf32>")
+    "index 4 out of bounds for 'vector<4xf32>'"]
+   ;; Dialect/SPIRV/IR/structure-ops.mlir:586
+   ["spirv.GlobalVariable type" (lines "spirv.module Logical GLSL450 {" "  spirv.GlobalVariable @var0 : f32" "}")
+    "expected spirv.ptr type"]
+   ;; Dialect/SPIRV/IR/structure-ops.mlir:736
+   ["spirv.module addressing model" (lines "spirv.module Physical { }")
+    "'spirv.module' invalid addressing_model attribute specification: Physical"]
+   ;; Dialect/SPIRV/IR/structure-ops.mlir:467
+   ["spirv.func control" (lines "spirv.func @missing_function_control() { spirv.Return }")
+    "expected function_control attribute specified as string"]
+   ;; OpenACC.cpp: parseCombinedConstructsLoop (no test at the pin)
+   ["acc.loop combined" (fn-section "" "acc.loop combined(gang) {" "  acc.yield" "} attributes {independent = [#acc.device_type<none>]}")
+    "expected compute construct name"]
+   ;; Dialect/Tosa/verifier.mlir:853
+   ["tosa.cond_if input types" (fn-section "%arg0: tensor<f32>, %arg1: tensor<f32>, %arg2: tensor<i1>"
+                                           "%0 = tosa.cond_if %arg2 (%arg3 = %arg0, %arg4 = %arg1) : tensor<i1> () -> tensor<f32> {"
+                                           "^bb0(%arg3: tensor<f32>, %arg4: tensor<f32>):"
+                                           "  tosa.yield %arg3 : tensor<f32>"
+                                           "}")
+    "custom op 'tosa.cond_if' expected as many input types as operands (expected 2 got 0)"]
+   ;; TosaOps.cpp: parseAttrEntryWithEnumHandling (no test at the pin)
+   ["tosa.clamp nan_mode" (fn-section "%arg0: tensor<4xf32>"
+                                      "%0 = tosa.clamp %arg0 {min_val = 0.0 : f32, max_val = 1.0 : f32, nan_mode = SOMETIMES} : (tensor<4xf32>) -> tensor<4xf32>")
+    "invalid nan_mode value: SOMETIMES"]])
+
+(defn- case-of [l] (or (first (filter #(= l (first %)) section-cases)) (first (filter #(= l (first %)) error-cases))))
+
+(defn- control-run
+  "A negative control (test/mlir/controls-ops-p.edn), by the cases' labels. Mode :forms: the subject's forms against the
+  reference's; :error: the subject's error against the reference's message; :mute-printer: the subject judged with OP's
+  printer replaced by one that prints nothing after the name; :mute-directive: the same with the custom directive
+  DIRECTIVE's printer; :generic-edit: the subject's custom read against its expected
+  generic text with FROM replaced by TO. Returns :differs or :same."
+  [{:keys [mode subject reference] :as c}]
+  (let [[_ st swant] (case-of subject) [_ rt rmsg] (case-of reference)]
+    (case mode
+      :forms (if (= (:forms (m/read-section st)) (:forms (m/read-section rt))) :same :differs)
+      :error (let [r (m/read-section st)]
+               (if (and (:error r) (.contains ^String (:msg (:error r)) ^String rmsg)) :same :differs))
+      :mute-printer (let [^java.util.Map reg asm/op-registry
+                          nm (:op c)
+                          orig (.get reg nm)]
+                      (when-not (:print orig) (throw (ex-info (str nm " has no printer of P's") {})))
+                      (try
+                        (asm/register-op! nm (assoc orig :print (fn [q op] nil)))
+                        (if (= :pass (first (try (m/check-section st) (catch Exception e [:threw])))) :same :differs)
+                        (finally (.put reg nm orig))))
+      :mute-directive (let [^java.util.Map reg asm/directive-registry
+                            nm (:directive c)
+                            orig (.get reg nm)]
+                        (when-not (:print orig) (throw (ex-info (str nm " is not a registered directive") {})))
+                        (try
+                          (.put reg nm (assoc orig :print (fn [& _] nil)))
+                          (if (= :pass (first (try (m/check-section st) (catch Exception e [:threw])))) :same :differs)
+                          (finally (.put reg nm orig))))
+      :generic-edit (let [edited (.replaceFirst ^String swant ^String (java.util.regex.Pattern/quote (:from c))
+                                                (java.util.regex.Matcher/quoteReplacement (:to c)))
+                          g (m/read-section edited)]
+                      (when (= edited swant) (throw (ex-info (str "the edit " (pr-str (:from c)) " changes nothing") {})))
+                      (if (= (asm/normalize (:forms g)) (asm/normalize (:forms (m/read-section st)))) :same :differs)))))
+
+(defn main
+  "The cases and the controls; exit 1 on a failure."
+  [_mlir-test-dir]
+  (let [fails (atom 0)
+        ok (fn [label good? detail]
+             (if good? (println (str "ok   " label))
+                 (do (swap! fails inc) (println (str "FAIL " label ": " detail)))))]
+    (doseq [[label text want] section-cases]
+      (let [r (m/read-section text)
+            v (try (m/check-section text) (catch Exception e [:threw (.getMessage e)]))]
+        (when want
+          (let [g (m/read-section want)]
+            (ok (str "forms = the generic text's: " label)
+                (and (:forms g) (= (asm/normalize (:forms g)) (asm/normalize (:forms r))))
+                (str "got " (pr-str (or (:forms r) r)) "\n     the generic text's " (pr-str (or (:forms g) g))))))
+        (ok (str "judges: " label) (= :pass (first v)) (pr-str v))))
+    (doseq [[label text msg] error-cases]
+      (let [r (m/read-section text)]
+        (ok (str "error: " label) (and (:error r) (.contains ^String (:msg (:error r)) ^String msg)) (pr-str r))))
+    (doseq [c (binding [*read-eval* false] (read-string (slurp "test/mlir/controls-ops-p.edn")))]
+      (let [v (try (control-run c) (catch Exception e (str "threw: " (.getMessage e))))]
+        (ok (str "control " (:id c) ": must differ") (= :differs v) (pr-str v))))
+    (println (str "ops-test-p: " @fails " failing"))
+    (when (pos? @fails) (System/exit 1))))

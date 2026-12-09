@@ -1,0 +1,195 @@
+(ns mlir.diag-unit
+  "bin/repr-mlir diag test: arbace.mlir.diag's unit cases (doc/mlir/VERIFY.md): the directives' placement (@+N, @-N, @above,
+  @below, a dangling @below, @unknown, an octal offset), the matching rules (the line, the kind, the near miss, a substring, a
+  `-re` regex, every expected one matched by one diagnostic, an already matched one matched again), the messages and their
+  places as SourceMgrDiagnosticVerifierHandler prints them (unexpected, near miss, not produced with its range, the regex
+  errors, a location in another file, an unknown location with and without its text), the level only-expected, a section's
+  judge, and MLIR's own tests of the verifier (IR/diagnostic-handler-verify-regex.mlir, mlir-opt/expected-unknown-loc-
+  unmatched.mlir) with their CHECK lines run by arbace.filecheck over the output, and arbace.mlir.verify's cases
+  (test/mlir/verify_unit.ae). The negative controls (one case's expected diagnostics judged against another's emitted ones)
+  must fail."
+  (:require [arbace.mlir.diag :as d]
+            [arbace.filecheck :as fc]
+            [arbace.repr.mlir :as m]))
+
+(def t1 (str "func.func @f() {\n"
+             "  // expected-error @+1 {{custom op 'foo.bar' is unknown}}\n"
+             "  foo.bar\n"
+             "}\n"))
+
+(def t2 (str "%0 = \"test.a\"() : () -> i32\n"          ; 1
+             "// expected-note @above {{here}}\n"         ; 2: line 1
+             "// expected-warning @below {{w1}}\n"         ; 3: line 5
+             "// expected-remark @below {{r1}}\n"          ; 4: line 5
+             "\"test.b\"(%0) : (i32) -> ()\n"              ; 5
+             "// expected-error @-5 {{minus}}\n"           ; 6: line 1
+             "// expected-error @+010 {{octal}}\n"         ; 7: line 7 + 8 = 15
+             "// expected-error-re {{a {{[0-9]+}} b}}\n"   ; 8: line 8
+             "// expected-error @unknown {{nowhere}}\n"    ; 9: unknown
+             "// expected-error @below {{dangling}}\n"))   ; 10: dangling: line 11 (the lines' count)
+
+(def cases
+  "Each case: :text, :emitted, the verdict :ok, and :output (the exact text) or :has (strings the output holds, in order)."
+  [{:name "match" :text t1
+    :emitted [{:severity :error :line 3 :col 3 :message "custom op 'foo.bar' is unknown (tried 'func.foo.bar' as well)"}]
+    :ok true :output ""}
+   {:name "unexpected-and-not-produced" :text t1
+    :emitted [{:severity :error :line 3 :col 3 :message "expected '('"}]
+    :ok false
+    :output (str "t.mlir:3:3: error: unexpected error: expected '('\n"
+                 "  foo.bar\n"
+                 "  ^\n"
+                 "t.mlir:2:6: error: expected error \"custom op 'foo.bar' is unknown\" was not produced\n"
+                 "  // expected-error @+1 {{custom op 'foo.bar' is unknown}}\n"
+                 "     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n")}
+   {:name "near-miss" :text t1
+    :emitted [{:severity :warning :line 3 :col 3 :message "custom op 'foo.bar' is unknown"}]
+    :ok false
+    :output (str "t.mlir:2:6: error: 'warning' diagnostic emitted when expecting a 'error'\n"
+                 "  // expected-error @+1 {{custom op 'foo.bar' is unknown}}\n"
+                 "     ^\n"
+                 "t.mlir:2:6: error: expected error \"custom op 'foo.bar' is unknown\" was not produced\n"
+                 "  // expected-error @+1 {{custom op 'foo.bar' is unknown}}\n"
+                 "     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n")}
+   {:name "wrong-line" :text t1
+    :emitted [{:severity :error :line 1 :col 1 :message "custom op 'foo.bar' is unknown"}]
+    :ok false
+    :has ["t.mlir:1:1: error: unexpected error: custom op 'foo.bar' is unknown" "was not produced"]}
+   {:name "matched-twice" :text t1
+    :emitted [{:severity :error :line 3 :col 3 :message "custom op 'foo.bar' is unknown"}
+              {:severity :error :line 3 :col 3 :message "custom op 'foo.bar' is unknown"}]
+    :ok true :output ""}
+   {:name "placements" :text t2
+    :emitted [{:severity :note :line 1 :col 6 :message "defined here"}
+              {:severity :warning :line 5 :col 1 :message "w1!"}
+              {:severity :remark :line 5 :col 1 :message "r1"}
+              {:severity :error :line 1 :col 1 :message "minus one"}
+              {:severity :error :line 15 :col 1 :message "octal"}
+              {:severity :error :line 8 :col 1 :message "xx a 42 b"}
+              {:severity :error :line nil :message "nowhere at all"}
+              {:severity :error :line 11 :col 1 :message "dangling"}]
+    :ok true :output ""}
+   {:name "regex-mismatch" :text t2
+    :emitted [{:severity :error :line 8 :col 1 :message "a x b"}]
+    :ok false
+    :has ["t.mlir:8:1: error: unexpected error: a x b"
+          "t.mlir:2:4: error: expected note \"here\" was not produced"
+          "<unknown>:0: error: expected error \"nowhere\" was not produced"]}
+   {:name "regex-errors" :text (str "// expected-error-re {{{{}}\n"
+                                    "// expected-error-re {{ {{(}} }}\n")
+    :emitted []
+    :ok false
+    :output (str "t.mlir:1:4: error: found start of regex with no end '}}'\n"
+                 "// expected-error-re {{{{}}\n"
+                 "   ^~\n"
+                 "t.mlir:2:4: error: invalid regex: parentheses not balanced\n"
+                 "// expected-error-re {{ {{(}} }}\n"
+                 "   ^~~~~~~\n")}
+   {:name "unknown-loc" :text "// expected-warning @unknown {{some warning that is never produced}}\n"
+    :emitted [{:severity :error :line nil :loc-text "loc(\"x\")" :message "boom"}
+              {:severity :error :line nil :message "bare"}]
+    :ok false
+    :output (str "<unknown>:0: error: loc(\"x\"): unexpected error: boom\n"
+                 "<unknown>:0: error: unexpected error: bare\n"
+                 "<unknown>:0: error: expected warning \"some warning that is never produced\" was not produced\n")}
+   {:name "other-file" :text "// nothing\n"
+    :emitted [{:severity :error :file "other.mlir" :line 4 :col 2 :message "elsewhere"}
+              {:severity :error :line 9 :col 1 :message "past the end"}
+              {:severity :error :line 1 :col 0 :message "column zero"}]
+    :ok false
+    :output (str "other.mlir:4:2: error: unexpected error: elsewhere\n"
+                 "t.mlir:9:1: error: unexpected error: past the end\n"
+                 "t.mlir:1:0: error: unexpected error: column zero\n")}
+   {:name "only-expected" :text t1 :level :only-expected
+    :emitted [{:severity :error :line 3 :col 3 :message "custom op 'foo.bar' is unknown"}
+              {:severity :error :line 3 :col 3 :message "something else"}]
+    :ok true :output ""}
+   {:name "only-expected-not-produced" :text t1 :level :only-expected
+    :emitted [{:severity :error :line 3 :col 3 :message "something else"}]
+    :ok false :has ["was not produced"]}])
+
+(defn- run-case [{:keys [text emitted level]}]
+  (d/verify-buffer "t.mlir" text emitted {:level level}))
+
+(defn- check-case [c]
+  (let [r (run-case c)
+        out (:output r)
+        bad (cond-> []
+              (not= (:ok c) (:ok r)) (conj (str "verdict " (:ok r) ", want " (:ok c)))
+              (and (contains? c :output) (not= (:output c) out)) (conj (str "output:\n" out "--- want:\n" (:output c)))
+              (:has c) (into (keep (fn [h] (when-not (.contains ^String out ^String h) (str "output lacks " (pr-str h)))) (:has c))))]
+    [(:name c) bad]))
+
+(def section-text
+  (str "// RUN: mlir-opt %s -split-input-file -verify-diagnostics\n"   ; 1
+       "func.func @a() {\n"                                              ; 2
+       "  // expected-error @+1 {{first}}\n"                             ; 3
+       "  \"x.y\"() : () -> ()\n"                                        ; 4
+       "}\n"                                                             ; 5
+       "\n"                                                              ; 6
+       "// -----\n"                                                      ; 7
+       "\n"                                                              ; 8
+       "// expected-error @below {{second}}\n"                           ; 9
+       "\"x.z\"() : () -> ()\n"))                                        ; 10
+
+(defn- section-checks []
+  (let [{:keys [sections]} (arbace.mlir.corpus.split/split-sections section-text)
+        [s0 s1] sections
+        j (fn [s em] (d/judge-section "s.mlir" section-text (:start s) (:end s) em))
+        e0 [{:severity :error :line 4 :col 3 :message "first!"}]
+        e1 [{:severity :error :line 10 :col 1 :message "the second"}]]
+    [["section-0" (let [r (j s0 e0)] (if (and (:ok r) (= 1 (:expected r))) [] [(pr-str r)]))]
+     ["section-1" (let [r (j s1 e1)] (if (and (:ok r) (= 1 (:expected r))) [] [(pr-str r)]))]
+     ["section-1-empty" (let [r (j s1 [])]
+                          (if (and (not (:ok r)) (.contains ^String (:output r) "s.mlir:9:4: error: expected error \"second\" was not produced"))
+                            [] [(pr-str r)]))]
+     ;; the negative control inside the unit cases: section 0's diagnostics judged as section 1's must fail
+     ["control-swap" (let [r (j s1 e0)] (if (:ok r) ["passed"] []))]
+     ;; a split inside a line (IR/invalid-builtin-attributes.mlir's `"J// -----`): the shared line's directive is the
+     ;; section's it is written in (DECISION 633-M11)
+     ["shared-line"
+      (let [t "// expected-error@+1 {{in string literal}}\n\"J// -----\n\n\"  // expected-error {{expected}}\n"
+            [a b] (:sections (arbace.mlir.corpus.split/split-sections t))
+            ja (fn [em] (d/judge-section "s.mlir" t (:start a) (:end a) em))
+            jb (fn [em] (d/judge-section "s.mlir" t (:start b) (:end b) em))
+            ea [{:severity :error :line 2 :col 1 :message "expected '\"' in string literal"}]
+            eb [{:severity :error :line 4 :col 1 :message "expected '\"' in string literal"}]
+            ra (ja ea) rb (jb eb)]
+        (cond-> []
+          (not (and b (:ok ra) (= 1 (:expected ra)))) (conj (str "first: " (pr-str ra)))
+          (not (and (:ok rb) (= 1 (:expected rb)))) (conj (str "second: " (pr-str rb)))
+          (:ok (jb [])) (conj "control: the second with nothing emitted passes")))]]))
+
+(defn- own-test
+  "One of MLIR's tests of the verifier: the file read, the diagnostics its run emits given by hand (none: the parse of each
+  section before the error is not the point), the output checked by the file's own CHECK lines."
+  [rel emitted]
+  (let [src (or (System/getenv "REPR_MLIR_SRC") (str (System/getProperty "user.dir") "/.tmp/mlir/src"))
+        path (str src "/llvm-project-23.1.5.src/mlir/test/" rel)
+        f (java.io.File. path)]
+    (if-not (.exists f)
+      [rel [(str "missing " path)]]
+      (let [text (m/slurp-latin1 path)
+            r (d/verify-buffer path text emitted)
+            fcr (fc/run [path] {:stdin (:output r)})]
+        [rel (cond-> []
+               (:ok r) (conj "the verifier passed: the test runs under `not`")
+               (not (zero? (long (:exit fcr)))) (conj (str "FileCheck: " (:stderr fcr))))]))))
+
+(defn main []
+  (let [results (concat (map check-case cases)
+                        (section-checks)
+                        [(own-test "IR/diagnostic-handler-verify-regex.mlir"
+                                   ;; the third section: func.return's verifier (ported elsewhere), its diagnostic given here
+                                   [{:severity :error :line 15 :col 3
+                                     :message "'func.return' op has 0 operands, but enclosing function (@foo) returns 1"}])
+                         (own-test "mlir-opt/expected-unknown-loc-unmatched.mlir" [])]
+                        ;; arbace.mlir.verify's cases (test/mlir/verify_unit.ae, loaded beside this file)
+                        (when-let [f (resolve 'mlir.verify-unit/results)] (f)))
+        fails (filter (comp seq second) results)]
+    (doseq [[n bad] results]
+      (if (seq bad)
+        (do (println "FAIL" n) (doseq [b bad] (println "  " b)))
+        (println "ok" n)))
+    (println (str (- (count results) (count fails)) " of " (count results) " pass"))
+    (when (seq fails) (throw (ex-info "diag test failed" {:fails (map first fails)})))))

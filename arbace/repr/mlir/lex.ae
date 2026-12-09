@@ -1,0 +1,433 @@
+(ns arbace.repr.mlir.lex
+  "repr/mlir's lexer and the parser's token state (doc/mlir/SPEC.md §3; ML3): a port of mlir/lib/AsmParser/Lexer.cpp and
+  Token.cpp at llvmorg-23.1.5, the token kinds of TokenKinds.def. The text is a string of Latin-1 characters (a byte a
+  character), as the files are read, so a string literal's `\\XX` escapes give their bytes and the text prints back as it
+  was. `next-token` lexes one token at a position (white space, NUL and `//` comments skipped, as Lexer::lexToken does);
+  the parser's state (`state`) holds the current token and moves with `consume!`, and `reset!` re-lexes from a position
+  (Lexer::resetPointer, which the dimension lists and `@a::@b` need). `tokens` is the lexical level: a text's tokens and
+  the trivia between them, the dialect symbols' bodies taken whole as Parser::parseDialectSymbolBody takes them."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; characters (C's ctype in the \"C\" locale: ASCII only)
+
+(defmacro ^:private alpha? [c] `(let [c# (long ~c)] (or (<= 0x61 c# 0x7a) (<= 0x41 c# 0x5a))))
+(defmacro ^:private digit? [c] `(let [c# (long ~c)] (<= 0x30 c# 0x39)))
+(defn xdigit? [^long c] (or (<= 0x30 c 0x39) (<= 0x61 c 0x66) (<= 0x41 c 0x46)))
+(defn- punct? [^long c] (or (= c 0x24) (= c 0x2e) (= c 0x5f) (= c 0x2d))) ; $ . _ -
+
+(defn code-at ^long [^String s ^long i] (long (int (.charAt s (int i)))))
+
+(defn- ch ^long [^String s ^long i ^long n] (if (< i n) (code-at s i) 0))
+
+(def keywords
+  "TokenKinds.def's keywords."
+  #{"affine_map" "affine_set" "array" "attributes" "bf16" "ceildiv" "complex" "dense" "dense_resource" "distinct" "f16" "f32"
+    "f64" "f80" "f8E5M2" "f8E4M3" "f8E4M3FN" "f8E5M2FNUZ" "f8E4M3FNUZ" "f8E4M3B11FNUZ" "f8E3M4" "f4E2M1FN" "f6E2M3FN"
+    "f6E3M2FN" "f8E8M0FNU" "f128" "false" "floordiv" "for" "func" "index" "loc" "max" "memref" "min" "mod" "none" "offset"
+    "size" "sparse" "step" "strided" "symbol" "tensor" "tf32" "to" "token" "true" "tuple" "type" "unit" "vector"})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lexer: a token is [KIND START END] (END exclusive), an error [:error START END MESSAGE]
+
+(defn- lex-string
+  "Lexer::lexString from `i`, just after the opening quote of a string starting at `start`."
+  [^String s ^long start ^long i ^long n]
+  (loop [j i]
+    (if (>= j n)
+      [:error start j "expected '\"' in string literal"]
+      (let [c (code-at s j)]
+        (cond
+          (= c 0x22) [:string start (inc j)]
+          (or (= c 0x0a) (= c 0x0b) (= c 0x0c)) [:error start j "expected '\"' in string literal"]
+          (= c 0x5c) (let [d (ch s (inc j) n)]
+                       (cond (or (= d 0x22) (= d 0x5c) (= d 0x6e) (= d 0x74)) (recur (+ j 2))
+                             (and (xdigit? d) (xdigit? (ch s (+ j 2) n))) (recur (+ j 3))
+                             :else [:error start j "unknown escape in string literal"]))
+          :else (recur (inc j)))))))
+
+(defn- ident-end ^long [^String s ^long i ^long n]
+  (loop [j i] (let [c (ch s j n)] (if (and (< j n) (or (alpha? c) (digit? c) (= c 0x5f) (= c 0x24) (= c 0x2e))) (recur (inc j)) j))))
+
+(defn- all-digits? [^String s ^long from ^long to]
+  (loop [k from] (if (>= k to) true (if (digit? (code-at s k)) (recur (inc k)) false))))
+
+(defn- lex-bare [^String s ^long start ^long n]
+  (let [e (ident-end s (inc start) n)
+        len (- e start)
+        c0 (.charAt s (int start))]
+    (cond
+      (or (and (> len 1) (= c0 \i) (all-digits? s (inc start) e))
+          (and (> len 2) (= \i (.charAt s (int (inc start)))) (or (= c0 \s) (= c0 \u)) (all-digits? s (+ start 2) e)))
+      [:inttype start e]
+      (contains? keywords (subs s start e)) [:kw start e]
+      :else [:bare start e])))
+
+(defn- lex-number [^String s ^long start ^long n]
+  (let [i (inc start)]
+    (if (and (= \0 (.charAt s (int start))) (= 0x78 (ch s i n)))
+      (if-not (xdigit? (ch s (inc i) n))
+        [:int start i]
+        [:int start (loop [j (+ i 2)] (if (and (< j n) (xdigit? (ch s j n))) (recur (inc j)) j))])
+      (let [j (loop [j i] (if (and (< j n) (digit? (ch s j n))) (recur (inc j)) j))]
+        (if-not (= 0x2e (ch s j n))
+          [:int start j]
+          (let [k (loop [k (inc j)] (if (and (< k n) (digit? (ch s k n))) (recur (inc k)) k))
+                c (ch s k n)]
+            (if (and (or (= c 0x65) (= c 0x45))
+                     (or (digit? (ch s (inc k) n))
+                         (and (or (= 0x2d (ch s (inc k) n)) (= 0x2b (ch s (inc k) n))) (digit? (ch s (+ k 2) n)))))
+              [:float start (loop [m (+ k 2)] (if (and (< m n) (digit? (ch s m n))) (recur (inc m)) m))]
+              [:float start k])))))))
+
+(defn- lex-prefixed [^String s ^long start ^long n]
+  (let [c0 (.charAt s (int start))
+        kind (case c0 \# :hash \% :percent \^ :caret \! :bang)
+        i (inc start)
+        c (ch s i n)]
+    (cond
+      (and (< i n) (digit? c)) [kind start (loop [j i] (if (and (< j n) (digit? (ch s j n))) (recur (inc j)) j))]
+      (and (< i n) (or (alpha? c) (punct? c)))
+      [kind start (loop [j (inc i)] (let [d (ch s j n)] (if (and (< j n) (or (alpha? d) (digit? d) (punct? d))) (recur (inc j)) j)))]
+      :else [:error start i (case c0 \# "invalid attribute name" \% "invalid SSA name" \^ "invalid block name" \! "invalid type identifier")])))
+
+(defn- lex-at [^String s ^long start ^long n]
+  (let [i (inc start) c (ch s i n)]
+    (cond
+      (and (< i n) (= c 0x22)) (let [t (lex-string s start (inc i) n)] (if (= :error (t 0)) t [:at start (t 2)]))
+      (and (< i n) (or (alpha? c) (= c 0x5f))) [:at start (ident-end s (inc i) n)]
+      :else [:error start i "@ identifier expected to start with letter or '_'"])))
+
+(defn skip-comment
+  "Lexer::skipComment from `i` (after the `//`): the index after the line's end."
+  ^long [^String s ^long i ^long n]
+  (loop [j i]
+    (if (>= j n) n
+        (let [c (.charAt s (int j))] (if (or (= c \newline) (= c \return)) (inc j) (recur (inc j)))))))
+
+(defn next-token
+  "Lexer::lexToken at `pos`: the next token after white space and comments."
+  [^String s ^long pos]
+  (let [n (.length s)]
+    (loop [i pos]
+      (if (>= i n)
+        [:eof n n]
+        (let [c (code-at s i)]
+          (case (int c)
+            (0x20 0x09 0x0a 0x0d 0x00) (recur (inc i))
+            0x5f (lex-bare s i n)
+            0x3a [:colon i (inc i)]
+            0x2c [:comma i (inc i)]
+            0x2e (if (and (= 0x2e (ch s (inc i) n)) (= 0x2e (ch s (+ i 2) n))) [:ellipsis i (+ i 3)]
+                     [:error i (inc i) "expected three consecutive dots for an ellipsis"])
+            0x28 [:lparen i (inc i)]
+            0x29 [:rparen i (inc i)]
+            0x7b (if (and (= 0x2d (ch s (inc i) n)) (= 0x23 (ch s (+ i 2) n))) [:fmb i (+ i 3)] [:lbrace i (inc i)])
+            0x7d [:rbrace i (inc i)]
+            0x5b [:lsquare i (inc i)]
+            0x5d [:rsquare i (inc i)]
+            0x3c [:less i (inc i)]
+            0x3e [:greater i (inc i)]
+            0x3d [:equal i (inc i)]
+            0x2b [:plus i (inc i)]
+            0x2a [:star i (inc i)]
+            0x2d (if (= 0x3e (ch s (inc i) n)) [:arrow i (+ i 2)] [:minus i (inc i)])
+            0x3f [:question i (inc i)]
+            0x7c [:bar i (inc i)]
+            0x2f (if (= 0x2f (ch s (inc i) n)) (recur (skip-comment s (+ i 2) n)) [:slash i (inc i)])
+            0x40 (lex-at s i n)
+            0x23 (if (and (= 0x2d (ch s (inc i) n)) (= 0x7d (ch s (+ i 2) n))) [:fme i (+ i 3)] (lex-prefixed s i n))
+            (0x21 0x5e 0x25) (lex-prefixed s i n)
+            0x22 (lex-string s i (inc i) n)
+            (0x30 0x31 0x32 0x33 0x34 0x35 0x36 0x37 0x38 0x39) (lex-number s i n)
+            (if (alpha? c) (lex-bare s i n) [:error i (inc i) "unexpected character"])))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; token values (Token.cpp)
+
+(defn- hexval ^long [^long c] (cond (<= 0x30 c 0x39) (- c 0x30) (<= 0x61 c 0x66) (- c 0x57) :else (- c 0x37)))
+
+(defn unescape
+  "Token::getStringValue of the characters between the quotes, [from, to)."
+  ^String [^String s ^long from ^long to]
+  (let [sb (StringBuilder.)]
+    (loop [i from]
+      (if (>= i to)
+        (.toString sb)
+        (let [c (.charAt s (int i))]
+          (if (not= c \\)
+            (do (.append sb c) (recur (inc i)))
+            (let [d (.charAt s (int (inc i)))]
+              (case d
+                (\" \\) (do (.append sb d) (recur (+ i 2)))
+                \n (do (.append sb \newline) (recur (+ i 2)))
+                \t (do (.append sb \tab) (recur (+ i 2)))
+                (do (.append sb (char (+ (* 16 (hexval (long (int d)))) (hexval (code-at s (+ i 2))))))
+                    (recur (+ i 3)))))))))))
+
+(defn string-value "A string token's value." ^String [^String s ^long start ^long end] (unescape s (inc start) (dec end)))
+
+(defn symbol-ref
+  "Token::getSymbolReference of an `@` token."
+  ^String [^String s ^long start ^long end]
+  (if (= \" (.charAt s (int (inc start)))) (unescape s (+ start 2) (dec end)) (subs s (inc start) end)))
+
+(defn parse-uint
+  "StringRef::getAsInteger(0 or 10) of an integer token's spelling, as Token's getters read it: a BigInteger, nil when it
+  does not parse."
+  [^String sp]
+  (try (if (and (> (.length sp) 1) (= \x (.charAt sp 1)))
+         (java.math.BigInteger. (subs sp 2) 16)
+         (java.math.BigInteger. sp 10))
+       (catch Exception _ nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the parser's state: a mutable array [text kind start end prev-end items aliases line-starts ...]
+
+(defn state
+  "A parser state over the text `s`, at its first token. Beside the token, the custom syntax's context (ML4,
+  arbace.repr.mlir.asm): the default-dialect stack (ParserState::defaultDialectStack, \"builtin\" at the top level), the
+  aliases' values and the stack of the custom operations being parsed."
+  [^String s]
+  (let [a (object-array 16)
+        t (next-token s 0)]
+    (aset a 0 s) (aset a 1 (t 0)) (aset a 2 (t 1)) (aset a 3 (t 2)) (aset a 4 (Long/valueOf 0))
+    (aset a 5 (java.util.ArrayList.))
+    (aset a 6 (java.util.HashSet.)) (aset a 7 (java.util.HashSet.))
+    (aset a 9 (when (= :error (t 0)) (t 3)))
+    (aset a 10 (doto (java.util.ArrayList.) (.add "builtin")))
+    (aset a 11 (java.util.HashMap.)) (aset a 12 (java.util.HashMap.))
+    (aset a 13 (java.util.ArrayList.))
+    a))
+
+(defn text ^String [^objects st] (aget st 0))
+(defn kind [^objects st] (aget st 1))
+(defn tstart ^long [^objects st] (aget st 2))
+(defn tend ^long [^objects st] (aget st 3))
+(defn prev-end "The end of the last consumed token (Parser's getLastToken().getEndLoc())." ^long [^objects st] (aget st 4))
+(defn items ^java.util.ArrayList [^objects st] (aget st 5))
+(defn attr-aliases ^java.util.HashSet [^objects st] (aget st 6))
+(defn type-aliases ^java.util.HashSet [^objects st] (aget st 7))
+(defn spelling ^String [^objects st] (subs (text st) (tstart st) (tend st)))
+(defn default-dialects "The default-dialect stack." ^java.util.ArrayList [^objects st] (aget st 10))
+(defn attr-alias-values ^java.util.HashMap [^objects st] (aget st 11))
+(defn type-alias-values ^java.util.HashMap [^objects st] (aget st 12))
+(defn op-frames "The stack of the custom operations being parsed (arbace.repr.mlir.asm's frames)." ^java.util.ArrayList [^objects st] (aget st 13))
+
+(defn line-col
+  "The 1-based [line column] of offset `pos` in `s`."
+  [^String s ^long pos]
+  (loop [i 0 line 1 col 1]
+    (if (>= i (min pos (.length s))) [line col]
+        (if (= \newline (.charAt s (int i))) (recur (inc i) (inc line) 1) (recur (inc i) line (inc col))))))
+
+(defn- throw-error! [^objects st msg ^long pos notes]
+  (let [[l c] (line-col (text st) pos)]
+    (throw (ex-info (str l ":" c ": " msg) (cond-> {:mlir/error msg :at pos :line l :col c}
+                                             (seq notes) (assoc :mlir/notes (vec notes)))))))
+
+(def ^:dynamic *op-asm-parser*
+  "The `custom op 'NAME' ` prefix while an attribute or a type parses itself through the op's OpAsmParser
+  (parseCustomAttributeWithFallback, parseCustomTypeWithFallback: CustomOpAsmParser::emitError prefixes what the
+  AsmParser's emitError emits, the generated parsers' and parseKeyword's), nil else (a dialect symbol's own
+  CustomDialectAsmParser, the Parser's own errors). Bound by the format engine, read by the def parsers' emitError."
+  nil)
+
+(defn error-pos
+  "Parser::emitError(message)'s place (Parser.cpp:192): the current token's start, one character back at the end of the
+  text."
+  ^long [^objects st]
+  (let [p (tstart st)] (if (and (identical? :eof (kind st)) (pos? p)) (dec p) p)))
+
+(defn fail!
+  "Throws the parser's error, MLIR's message, at `pos`; by default at the current token, one character back at the end of
+  the text (Parser::emitError(message), Parser.cpp:192). When the current token is a lexer error, the lexer's error stands
+  (Lexer::emitError reported it when the token was lexed; Parser::emitError(loc, message) abandons its own, Parser.cpp:240).
+  `notes` [[AT MSG] ...]: the notes attached to the error (Diagnostic::attachNote), in the ex-data as :mlir/notes."
+  ([^objects st msg] (fail! st msg (error-pos st)))
+  ([^objects st msg ^long pos] (fail! st msg pos nil))
+  ([^objects st msg ^long pos notes]
+   (if (identical? :error (kind st))
+     (throw-error! st (aget st 9) (tend st) nil)
+     (throw-error! st msg pos notes))))
+
+(defn more-errors
+  "The ex-info `e` (a reader error) with the error `msg` at `pos` emitted after its own: :mlir/more [[AT MSG] ...] in its
+  ex-data, in the order MLIR emits them (a caller's diagnostic after a callee's failure: AttrOrTypeFormatGen's
+  `failed to parse X parameter ...`); `e` itself when the current token is a lexer error (Parser::emitError abandons the
+  caller's) or `e` is no reader error. Rethrow the result."
+  [^objects st ^Throwable e ^long pos msg]
+  (let [x (ex-data e)]
+    (if (and (:mlir/error x) (not (identical? :error (kind st))))
+      (ex-info (.getMessage e) (update x :mlir/more (fnil conj []) [pos msg]) (.getCause e))
+      e)))
+
+(defn- set-token! [^objects st t]
+  (aset st 1 (t 0)) (aset st 2 (t 1)) (aset st 3 (t 2))
+  (when (= :error (t 0)) (aset st 9 (t 3))))
+
+(defn check-error!
+  "Fails when the current token is a lexer error (the lexer's message at its place)."
+  [^objects st]
+  (when (= :error (kind st)) (fail! st (aget st 9) (tend st))))
+
+(defn consume!
+  "Parser::consumeToken: the current token consumed, the next one lexed."
+  [^objects st]
+  (aset st 4 (Long/valueOf (tend st)))
+  (set-token! st (next-token (text st) (tend st))))
+
+(defn reset-at!
+  "Lexer::resetPointer at `pos` then consumeToken: the token at `pos` becomes the current one, the text before it consumed."
+  [^objects st ^long pos]
+  (aset st 4 (Long/valueOf pos))
+  (set-token! st (next-token (text st) pos)))
+
+(defn is? [^objects st k] (identical? k (kind st)))
+(defn kw? "The current token is the keyword `w`." [^objects st ^String w]
+  (and (identical? :kw (kind st)) (.regionMatches (text st) (int (tstart st)) w 0 (.length w)) (= (.length w) (- (tend st) (tstart st)))))
+(defn bare? "The current token is the bare identifier `w`." [^objects st ^String w]
+  (and (identical? :bare (kind st)) (= w (spelling st))))
+(defn keyword-like? "Parser::isCurrentTokenAKeyword: a bare identifier, a keyword or an integer type." [^objects st]
+  (let [k (kind st)] (or (identical? k :bare) (identical? k :kw) (identical? k :inttype))))
+
+(defn consume-if! [^objects st k] (when (is? st k) (consume! st) true))
+(defn consume-kw-if! [^objects st w] (when (kw? st w) (consume! st) true))
+
+(def ^:private spellings
+  {:arrow "->" :at "@" :colon ":" :comma "," :ellipsis "..." :equal "=" :greater ">" :lbrace "{" :lparen "(" :lsquare "["
+   :less "<" :minus "-" :plus "+" :question "?" :rbrace "}" :rparen ")" :rsquare "]" :slash "/" :star "*" :bar "|"
+   :fmb "{-#" :fme "#-}"})
+(defn token-spelling [k] (spellings k))
+
+(defn- comment-start
+  "findCommentStart (Parser.cpp:204): the offset of the first `//` in s[from, to) outside a string literal (a backslash
+  escapes the next character), or -1."
+  ^long [^String s ^long from ^long to]
+  (loop [i from in-string false]
+    (if (>= i to)
+      -1
+      (let [c (.charAt s (int i))]
+        (cond in-string (cond (= c \\) (recur (+ i 2) true) (= c \") (recur (inc i) false) :else (recur (inc i) true))
+              (= c \") (recur (inc i) true)
+              (and (= c \/) (< (inc i) to) (= \/ (.charAt s (int (inc i))))) i
+              :else (recur (inc i) false))))))
+
+(defn wrong-token!
+  "Parser::emitWrongTokenError (Parser.cpp:254): the error at the current token (one character back at the end of the
+  text), backed up over blank lines and the line comments before it to the end of the text on the last line that has
+  some (the expected token belongs there)."
+  [^objects st msg]
+  (check-error! st)
+  (let [^String s (text st)
+        loc (let [p (tstart st)] (if (and (identical? :eof (kind st)) (pos? p)) (dec p) p))]
+    (loop [end loc]
+      (let [end (long (loop [e end] (if (and (pos? e) (let [c (.charAt s (int (dec e)))] (or (= c \space) (= c \tab)))) (recur (dec e)) e)))]
+        (cond
+          (zero? end) (fail! st msg loc)
+          (let [c (.charAt s (int (dec end)))] (not (or (= c \newline) (= c \return)))) (fail! st msg end)
+          :else (let [end (dec end)
+                      nl (max (.lastIndexOf s "\n" (int (dec end))) (.lastIndexOf s "\r" (int (dec end))))
+                      cs (comment-start s (max 0 nl) end)]
+                  (recur (long (if (neg? cs) end cs)))))))))
+
+(defn expect!
+  "Parser::parseToken: consumes a token of kind `k`, else fails with `msg`."
+  [^objects st k msg]
+  (if (is? st k) (consume! st) (wrong-token! st msg)))
+
+(defn expect-kw! [^objects st w msg]
+  (if (kw? st w) (consume! st) (wrong-token! st msg)))
+
+(defn push-item!
+  "Records an item's span [start end] for mode :full, in the text's order."
+  [^objects st ^long start ^long end]
+  (.add (items st) (long-array [start end])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lexical level: every token and the trivia between them
+
+(defn dialect-body-end
+  "Parser::parseDialectSymbolBody from `i` (a `<`): the index after its balanced end, or [:error POS MESSAGE]."
+  [^String s ^long i]
+  (let [n (.length s) stack (java.util.ArrayDeque.)]
+    (loop [j i]
+      (if (>= j n)
+        [:error j (if (.isEmpty stack) "unexpected nul or EOF in pretty dialect name"
+                      (str "unbalanced '" (.peek stack) "' character in pretty dialect name"))]
+        (let [c (.charAt s (int j))]
+          (case c
+            (\< \[ \( \{) (do (.push stack c) (recur (inc j)))
+            \- (recur (if (= 0x3e (ch s (inc j) n)) (+ j 2) (inc j)))
+            (\> \] \) \}) (let [want (case c \> \< \] \[ \) \( \} \{)]
+                            (if (or (.isEmpty stack) (not= want (.peek stack)))
+                              [:error j (str "unbalanced '" (if (.isEmpty stack) c (.peek stack)) "' character in pretty dialect name")]
+                              (do (.pop stack) (if (.isEmpty stack) (inc j) (recur (inc j))))))
+            \" (let [t (lex-string s j (inc j) n)] (if (= :error (t 0)) [:error j (t 3)] (recur (long (t 2)))))
+            \u0000 [:error j "unexpected nul or EOF in pretty dialect name"]
+            (recur (inc j))))))))
+
+(defn tokens
+  "The lexical level: the text's tokens [KIND START END], in order, a dialect symbol's `<...>` body (a `#` or `!` identifier
+  followed at once by `<`) taken into its token as the parser takes it; throws ex-info {:mlir/error ...} at a lexer error."
+  [^String s]
+  (let [n (.length s) out (java.util.ArrayList.)]
+    (loop [pos 0]
+      (let [t (next-token s pos)]
+        (case (t 0)
+          :eof (vec out)
+          :error (let [[l c] (line-col s (t 2))] (throw (ex-info (str l ":" c ": " (t 3)) {:mlir/error (t 3) :at (t 2)})))
+          (let [e (long (t 2))
+                e (if (and (#{:hash :bang} (t 0)) (< e n) (= \< (.charAt s (int e))))
+                    (let [b (dialect-body-end s e)]
+                      (if (vector? b) (let [[l c] (line-col s (b 1))] (throw (ex-info (str l ":" c ": " (b 2)) {:mlir/error (b 2) :at (b 1)})))
+                          b))
+                    e)]
+            (.add out [(t 0) (t 1) e])
+            (recur (long e))))))))
+
+(defn trivia?
+  "The text [from, to) is white space, NULs and `//` comments only."
+  [^String s ^long from ^long to]
+  (loop [i from]
+    (cond (>= i to) true
+          (#{\space \tab \newline \return \u0000} (.charAt s (int i))) (recur (inc i))
+          (and (= \/ (.charAt s (int i))) (< (inc i) to) (= \/ (.charAt s (int (inc i)))))
+          (let [e (skip-comment s (+ i 2) (.length s))] (if (> e to) (= to (.length s)) (recur e)))
+          :else false)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; lists (Parser.cpp)
+
+(defn set-prev-end! [^objects st ^long p] (aset st 4 (Long/valueOf p)))
+
+(defn comma-list
+  "Parser::parseCommaSeparatedList: with `open` nil Delimiter::None (one element at least), else the elements between `open` and
+  `close` (keywords), `ctx` appended to the delimiters' messages; `f` parses an element."
+  [^objects st open close ctx f]
+  (let [elems (fn [] (loop [out [(f)]] (if (consume-if! st :comma) (recur (conj out (f))) out)))]
+    (if (nil? open)
+      (elems)
+      (do (expect! st open (str "expected '" (token-spelling open) "'" ctx))
+          (if (consume-if! st close)
+            []
+            (let [xs (elems)] (expect! st close (str "expected '" (token-spelling close) "'" ctx)) xs))))))
+
+(defn comma-list-until
+  "Parser::parseCommaSeparatedListUntil: elements up to `right` (consumed)."
+  [^objects st right f allow-empty]
+  (if (is? st right)
+    (if allow-empty (do (consume! st) []) (wrong-token! st "expected list element"))
+    (let [xs (comma-list st nil nil "" f)]
+      (expect! st right (str "expected ',' or '" (token-spelling right) "'"))
+      xs)))
+
+(defn bare-identifier?
+  "AsmPrinter's isBareIdentifier: a name printed without quotes."
+  [^String s]
+  (and (pos? (.length s))
+       (let [c (code-at s 0)] (or (alpha? c) (= c 0x5f)))
+       (loop [i 1] (if (>= i (.length s)) true
+                       (let [c (code-at s i)] (if (or (alpha? c) (digit? c) (= c 0x5f) (= c 0x24) (= c 0x2e)) (recur (inc i)) false))))))

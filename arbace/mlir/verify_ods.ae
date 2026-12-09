@@ -1,0 +1,687 @@
+(ns arbace.mlir.verify-ods
+  "ML6's ODS half (doc/mlir/VERIFY-ODS.md; queue 633, track K2): the verifier mlir-tblgen generates for an op of
+  mlir/ods.edn, at llvmorg-23.1.5, run over MLIR forms with arbace.mlir.preds' table (mlir/preds.edn) for its predicates.
+
+  - `verify-op`: OpTrait::OpInvariants, the op's verifyInvariantsImpl as mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp:3864
+    genVerifier writes it: the properties' constraints (genPropertyVerifier, :1046), the attributes (genAttributeVerifier,
+    :870, with properties: each required one present in their sorted order, then each present one's constraint in
+    declaration order), the operand groups and the result groups (genOperandResultVerifier, :3922: an optional group's
+    size, a VariadicOfVariadic group's segment attribute, each value's type constraint), the PredOpTraits in trait order,
+    the regions (genRegionVerifier, :3996) and the successors (genSuccessorVerifier, :4038). The messages are
+    mlir/lib/TableGen/CodeGenHelpers.cpp's static verifier functions' (:185-262), each constraint's summary as ODS has it,
+    after the op's `'NAME' op ` (Operation::emitOpError).
+  - `verify-trait`: the two structural traits whose groups the checks above use, AttrSizedOperandSegments and
+    AttrSizedResultSegments (mlir/include/mlir/IR/OpDefinition.h; mlir/lib/IR/Operation.cpp:1268 verifyValueSizeAttr).
+  - `verify-format-types`: the parse-time check of a declarative custom op's types resolved through a transformer
+    (OpFormatGen.cpp:1700 genParserTypeResolution: each variable a TypesMatchWith or ShapedTypeMatchesElementCountAndTypes
+    resolution reads from, its types against its constraint, `'VAR' must be S, but got 'T'` at the op's name).
+  - `verify-properties-conversion`: the parse-time conversion of a generic op's `<{...}>` (setPropertiesFromAttr).
+  - `verify-inherent-attrs`: the parse-time check of an op's attribute dictionary (OpDefinitionsGen.cpp:1711's
+    verifyInherentAttrs): a generic op written without `<{...}>` (mlir/lib/AsmParser/Parser.cpp:1592), a declarative
+    custom op's attr-dict (OpFormatGen.cpp:1637), a linalg structured op's (LinalgOps.cpp:323).
+
+  Each returns nil when the check passes, else the first failure as the C++ returns it: {:severity :error :at N :message M}
+  (N the op form's :mlir/at, the offset of its name in its section, where MLIR's op location is), or {:refused CLASS :why
+  TEXT :at N} when a predicate cannot be evaluated: a classed refusal, never a silent pass. The classes: :out-of-tier (an
+  op of a dialect outside the table's tier, arbace.mlir.preds/table-dialects, whose leaf mlir/preds.edn lacks),
+  :not-in-table and the table's own (a leaf mlir/preds.edn does not map), :eval (an expression that throws on the value: a cast of another
+  class, an opaque attribute), :alias (an alias use with no definition given), :property (a property whose interface value
+  the table cannot take), :structural (the groups do not fit the op's ODS: a count or structural trait, the structural
+  verifier's (track M), fails first)."
+  (:require [arbace.string :as str]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.print :as p]
+            [arbace.repr.mlir.affine-simplify :as as]
+            [arbace.repr.mlir.format :as fmt]
+            [arbace.mlir.preds :as pr]))
+
+(set! *warn-on-reflection* true)
+
+(defn- head [x] (when (seq? x) (first x)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The tables: mlir/ods.edn through arbace.repr.mlir.asm, mlir/preds.edn read once
+
+(defn- preds-path ^String []
+  (or (System/getenv "REPR_MLIR_PREDS")
+      (let [f (java.io.File. "mlir/preds.edn")] (when (.exists f) (.getPath f)))
+      (some (fn [^String d] (let [f (java.io.File. d "mlir/preds.edn")] (when (.exists f) (.getPath f))))
+            (.split (or (System/getenv "ARBACE_PATH") "") ":"))
+      "mlir/preds.edn"))
+
+(defonce ^:private preds-index (delay (pr/table-index (binding [*read-eval* false] (read-string (slurp (preds-path)))))))
+(defonce ^:private ods-ctx (delay (pr/ods-context (asm/ods))))
+(defonce ^:private expr-cache (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- constraint [k] (asm/constraint k))
+(def ^:private core-dialect? (set pr/table-dialects))
+
+(defn use-expr
+  "The Arbace predicate of one use of a constraint (`role` :operand, :result, :attribute, :property, :region, :successor or
+  :trait; `c` the constraint, or the trait entry), composed from the table: {:arbace F} or a refusal {:refused :why}."
+  [ods-op role nm c]
+  (let [k [(:name ods-op) role nm (if (= :trait role) (:def c) (:key c))]]
+    (or (.get ^java.util.concurrent.ConcurrentHashMap expr-cache k)
+        (let [u {:role role :owner (:name ods-op) :name nm :dialect (:dialect ods-op) :trait (when (= :trait role) c)}
+              env (pr/use-env (when (not= :trait role) c) u ods-op constraint)
+              tree (:predicate c)
+              r (try (pr/use-expr @ods-ctx @preds-index tree env (:name ods-op))
+                     (catch Exception e {:refused :translate :why (str (.getMessage e))}))]
+          (.put ^java.util.concurrent.ConcurrentHashMap expr-cache k r)
+          r))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The op form
+
+(defn op-name ^String [op] (str (nth op 2)))
+(defn- opts [op] (apply hash-map (drop 4 op)))
+(defn- at [op] (:mlir/at (meta op)))
+(defn- attr-get [m ^String n] (when (map? m) (if (contains? m (keyword n)) (get m (keyword n)) (get m n))))
+(defn- attr-has? [m ^String n] (and (map? m) (or (contains? m (keyword n)) (contains? m n))))
+
+(defn- inherent-get
+  "An inherent attribute's value: the op's properties', else its attribute dictionary's (a generic op's inherent attributes
+  written there, Operation::setAttrs moving them into its properties)."
+  [o ^String n]
+  (if (attr-has? (:props o) n) (attr-get (:props o) n) (attr-get (:attrs o) n)))
+(defn- inherent-has? [o ^String n] (or (attr-has? (:props o) n) (attr-has? (:attrs o) n)))
+
+(defn- error-at [op ^String msg] {:severity :error :at (at op) :message (str "'" (op-name op) "' op " msg)})
+(defn- refusal [op cls why] {:refused cls :why why :at (at op) :op (op-name op)})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Aliases
+
+(defn- resolve-aliases
+  "`x` with each alias use replaced by its definition (definitions may use others), metadata kept; throws ex-info
+  {:verify-ods/alias NAME} on a use with no definition."
+  [x aliases ^long depth]
+  (cond
+    (> depth 64) (throw (ex-info "arbace.mlir.verify-ods: alias definitions nest too deep" {:verify-ods/alias :cycle}))
+    (and (seq? x) (contains? '#{type-alias attr-alias} (first x)))
+    (let [k [(if (= 'type-alias (first x)) :type :attr) (second x)]]
+      (if (contains? aliases k)
+        (resolve-aliases (get aliases k) aliases (inc depth))
+        (throw (ex-info (str "arbace.mlir.verify-ods: no definition of " (pr-str x)) {:verify-ods/alias (second x)}))))
+    (seq? x) (with-meta (apply list (map #(resolve-aliases % aliases depth) x)) (meta x))
+    (vector? x) (with-meta (mapv #(resolve-aliases % aliases depth) x) (meta x))
+    (map? x) (with-meta (into {} (map (fn [[k v]] [k (resolve-aliases v aliases depth)]) x)) (meta x))
+    :else x))
+
+(defn- has-alias? [x]
+  (some #(and (seq? %) (contains? '#{type-alias attr-alias} (first %))) (tree-seq coll? seq x)))
+
+(defn section-aliases
+  "A section's alias definitions {[:attr NAME] VALUE, [:type NAME] VALUE} from its forms."
+  [forms]
+  (into {} (keep (fn [x] (case (head x)
+                           attr-alias-def [[:attr (second x)] (nth x 2)]
+                           type-alias-def [[:type (second x)] (nth x 2)]
+                           nil)))
+        forms))
+
+(defn- with-aliases
+  "The op with the alias uses of its type, properties and attributes resolved: [op nil], or [nil refusal]."
+  [op aliases]
+  (let [o (opts op)]
+    (if-not (some has-alias? [(:type o) (:props o) (:attrs o)])
+      [op nil]
+      (if (nil? aliases)
+        [nil (refusal op :alias "alias uses and no definitions given")]
+        (try
+          (let [o2 (cond-> o
+                     (:type o) (update :type resolve-aliases aliases 0)
+                     (:props o) (update :props resolve-aliases aliases 0)
+                     (:attrs o) (update :attrs resolve-aliases aliases 0))
+                kvs (mapcat (fn [[k _]] [k (get o2 k)]) (partition 2 (drop 4 op)))]
+            [(with-meta (apply list (concat (take 4 op) kvs)) (meta op)) nil])
+          (catch arbace.lang.ExceptionInfo e
+            (if (contains? (ex-data e) :verify-ods/alias)
+              [nil (refusal op :alias (.getMessage e))]
+              (throw e))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Types in messages: Diagnostic's Type argument, `'` TYPE `'` (mlir/lib/IR/Diagnostics.cpp), the type as MLIR prints it:
+;; a memref's identity layout and integer memory space 0 dropped (MemRefType::get, BuiltinTypes.cpp), an affine map
+;; as MLIR builds it (arbace.repr.mlir.affine-simplify)
+
+(defn- canonical-type [t]
+  (cond
+    (and (seq? t) (= 'memref (first t)) (vector? (second t)))
+    (let [[_ dims elt & as] t
+          [lay ms] (if (and (seq as) (contains? '#{affine-map strided attr-alias} (head (first as)))) [(first as) (second as)] [nil (first as)])
+          lay (when lay (if (and (= 'affine-map (head lay)) (as/identity-map? (as/build-map lay))) nil lay))
+          ms (when ms (if (and (= 'int (head ms)) (= "0" (str (second ms)))) nil ms))]
+      (apply list (concat ['memref dims (canonical-type elt)] (keep identity [lay ms]))))
+    (and (seq? t) (contains? '#{vector tensor} (first t))) (apply list (concat [(first t) (second t) (canonical-type (nth t 2))] (drop 3 t)))
+    (and (seq? t) (= 'complex (first t))) (list 'complex (canonical-type (second t)))
+    (and (seq? t) (= 'tuple (first t))) (apply list 'tuple (map canonical-type (rest t)))
+    (and (seq? t) (= 'fn (first t))) (list 'fn (mapv canonical-type (second t)) (mapv canonical-type (nth t 2)))
+    :else t))
+
+(defn type-text
+  "A type as a diagnostic prints it, without its quotes."
+  ^String [t]
+  (let [t (canonical-type t)
+        maps (filter #(contains? '#{affine-map affine-set} (head %)) (tree-seq coll? seq t))]
+    (reduce (fn [^String s m] (str/replace s (p/attr-str m) (as/attr-text m)))
+            (asm/type-text t) (distinct maps))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The groups (getODS{Operand,Result}IndexAndLength, OpDefinitionsGen.cpp's generateValueRangeStartAndEnd)
+
+(defn- variable? [spec] (contains? #{:variadic :optional :variadic-of-variadic} (:kind spec)))
+
+(defn- trait? [ods-op ^String d] (boolean (some #(= d (:def %)) (:traits ods-op))))
+
+(defn- segment-sizes
+  "The segment sizes an AttrSized op holds for `prop` (\"operandSegmentSizes\"): its property's array, the legacy name's in
+  the properties (setPropertiesFromAttr), the attribute dictionary's when of the right size (setInherentAttr), else the
+  property's zero-initialized storage; nil when the array is not a dense i32 array of `k` elements in the properties."
+  [o ^String prop ^String legacy ^long k]
+  (let [arr (fn [a] (when (and (= 'array (head a)) (= 'i32 (second a)))
+                      (try (pr/dense-array-as-array-ref a) (catch Exception _ nil))))
+        pv (or (attr-get (:props o) prop) (attr-get (:props o) legacy))
+        dv (attr-get (:attrs o) prop)]
+    (cond
+      pv (let [v (arr pv)] (when (= k (count v)) (vec v)))
+      (and dv (= k (count (arr dv)))) (vec (arr dv))
+      :else (vec (repeat k 0)))))
+
+(defn groups
+  "Each ODS group's [start size] over `n` values (`specs` the op's :operands or :results), as the generated
+  getODS*IndexAndLength computes them; nil when they do not fit (a count or structural trait fails first)."
+  [specs ^long n segs]
+  (let [k (count specs)
+        nvar (count (filter variable? specs))
+        nfix (- k nvar)]
+    (cond
+      segs (when (and (= k (count segs)) (every? #(>= (long %) 0) segs) (= n (reduce + 0 segs)))
+             (mapv vector (reductions + 0 segs) segs))
+      (zero? nvar) (when (= n k) (mapv (fn [i] [i 1]) (range k)))
+      :else (let [rest-n (- n nfix)]
+              (when (and (>= rest-n 0) (zero? (rem rest-n nvar)))
+                (let [vs (quot rest-n nvar)]
+                  (loop [i 0 prev 0 out []]
+                    (if (= i k) out
+                        (let [v? (variable? (nth specs i))]
+                          (recur (inc i) (if v? (inc prev) prev)
+                                 (conj out [(+ i (* (dec vs) prev)) (if v? vs 1)])))))))))))
+
+(defn- op-groups
+  "[operand-groups result-groups] of the op, or nil."
+  [ods-op o ins outs]
+  (let [os (:operands ods-op) rs (:results ods-op)
+        og (groups os (count ins) (when (trait? ods-op "AttrSizedOperandSegments")
+                                    (segment-sizes o "operandSegmentSizes" "operand_segment_sizes" (count os))))
+        rg (groups rs (count outs) (when (trait? ods-op "AttrSizedResultSegments")
+                                     (segment-sizes o "resultSegmentSizes" "result_segment_sizes" (count rs))))]
+    (when (and og rg) [og rg])))
+
+(defn- slice [xs [s n]] (subvec (vec xs) s (+ (long s) (long n))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Evaluation
+
+(defn- evaluate
+  "The use's predicate on `env`: true, false, or a refusal."
+  [op ods-op role nm c env]
+  (let [e (use-expr ods-op role nm c)]
+    (if (:refused e)
+      ;; mlir/preds.edn maps the core tier's dialects' leaves (arbace.mlir.preds/core-dialects): another dialect's op
+      ;; whose leaf it lacks is out of the table's tier
+      (refusal op (if (and (= :not-in-table (:refused e)) (not (core-dialect? (:dialect ods-op)))) :out-of-tier (:refused e))
+               (str role " " nm " (" (or (:key c) (:def c)) "): " (:why e)))
+      (try
+        (let [r (pr/eval-expr (:arbace e) env)]
+          (if (boolean? r) r (refusal op :eval (str role " " nm ": not a boolean: " (pr-str r)))))
+        (catch Exception ex
+          (refusal op :eval (str role " " nm " (" (or (:key c) (:def c)) "): " (.getMessage ex))))))))
+
+(defn- has-predicate? [c] (some? (:predicate c)))
+(defn- condition-true? [c] (= "true" (some-> (:condition c) str/trim)))
+
+(defn op-view
+  "What a PredOpTrait's `$_op` and `$name`s see (arbace.mlir.preds/op-view's shape, the groups as getODS* splits them)."
+  [ods-op op o ins outs [og rg]]
+  (let [vals (fn [specs gs types]
+               (into {} (map (fn [s g] [(:name s) (let [v (slice types g)]
+                                                    (case (:kind s) nil (first v) :optional (first v) v))])
+                             specs gs)))]
+    {:name (op-name op) :operand-types (vec ins) :result-types (vec outs)
+     :values (merge (vals (:results ods-op) rg outs) (vals (:operands ods-op) og ins))
+     :attrs (merge (when (map? (:attrs o)) (:attrs o)) (when (map? (:props o)) (:props o)))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The properties' storage: an inherent attribute that reaches the op through its attribute dictionary (a custom op's
+;; attr-dict, a generic op's dictionary without `<{...}>`) is stored by the generated setInherentAttr, a
+;; dyn_cast_or_null to the constraint's storage class (OpDefinitionsGen.cpp's genPropertiesSupport, Operation::setAttrs):
+;; a value of another class is dropped, the property null, so verifyInvariantsImpl sees the attribute absent (Parser.cpp's
+;; comment at :1572: "silently dropped")
+
+(defonce ^:private storage-tests (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- storage-test
+  "The Arbace test of `isa<STORAGE>(self)` for a constraint's storage type, or ::any (Attribute, or none given), or
+  ::unknown (a class the table's class-test does not know)."
+  [^String st]
+  (let [st (str/trim (str st))
+        st (if (.startsWith st "::") (subs st 2) st)]
+    (if (or (= "" st) (= "mlir::Attribute" st))
+      ::any
+      (or (.get ^java.util.concurrent.ConcurrentHashMap storage-tests st)
+          (let [r (try (first (pr/class-test @ods-ctx st 'self)) (catch Exception _ ::unknown))]
+            (.put ^java.util.concurrent.ConcurrentHashMap storage-tests st r)
+            r)))))
+
+(defn stored?
+  "Whether the attribute value `v` survives setInherentAttr for the constraint `c`: true, false, or ::unknown."
+  [c v]
+  (let [t (storage-test (:storage-type c))]
+    (cond (= ::any t) true
+          (= ::unknown t) ::unknown
+          :else (try (true? (pr/eval-expr t {'self v})) (catch Exception _ false)))))
+
+(defn- with-storage
+  "The op form with the inherent attributes setInherentAttr drops removed: a custom op's properties (its format's own
+  attributes are of their class by construction, its attr-dict's are dropped when not), a generic op's dictionary when it
+  has no `<{...}>`. A generic op's `<{...}>` goes through setPropertiesFromAttr instead, which fails the parse on such a
+  value (not ported: left as written)."
+  [op ods-op]
+  (let [o (opts op)
+        k (cond (= :custom (:mlir/form (meta op))) :props
+                (and (not (contains? o :props)) (map? (:attrs o))) :attrs
+                :else nil)
+        m (when k (get o k))]
+    (if-not (map? m)
+      op
+      (let [drop (set (for [a (:attributes ods-op)
+                            :let [c (constraint (:constraint a)) v (attr-get m (:name a))]
+                            :when (and (attr-has? m (:name a)) (false? (stored? c v)))]
+                        (:name a)))]
+        (if (empty? drop)
+          op
+          (let [m2 (with-meta (into {} (remove (fn [[x _]] (drop (if (keyword? x) (name x) (str x)))) m)) (meta m))
+                kvs (mapcat (fn [[kk vv]] [kk (if (= kk k) m2 vv)]) (partition 2 (drop 4 op)))]
+            (with-meta (apply list (concat (take 4 op) kvs)) (meta op))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The checks, in verifyInvariantsImpl's order
+
+(defn- check-properties
+  "genPropertyVerifier: each property whose predicate is not `true`, on its interface value."
+  [op ods-op o]
+  (some (fn [pspec]
+          (let [c (constraint (:constraint pspec)) nm (:name pspec)]
+            (when (and (has-predicate? c) (not (condition-true? c)))
+              (let [v (if (inherent-has? o nm) (inherent-get o nm) ::default)
+                    iface (some-> (:interface-type c) str/trim)
+                    ;; absent: the storage's default (an enum's flags 0; OptionalProp's std::nullopt, Properties.td:617; an
+                    ;; integer default value; an enum's case); present: its interface value (queue 633, M3: by the interface
+                    ;; type, an EnumPropWithAttrForm's attribute form by its enum)
+                    x (cond
+                        (= ::default v) (let [d (str/trim (str (:default-value c)))]
+                                          (cond (re-find #"Flags$" (str iface)) 0
+                                                (re-matches #"(::)?std::optional<.*>" (str iface)) nil
+                                                (re-matches #"-?[0-9]+" d) (Long/parseLong d)
+                                                ;; an enum's case (TestEnumPropDefault's test::TestEnum::First; the
+                                                ;; reader gives a defaulted property's value, so only an op built
+                                                ;; without it comes here)
+                                                (pr/enum-case-value (:enums (asm/ods)) d) (pr/enum-case-value (:enums (asm/ods)) d)
+                                                :else ::refuse))
+                        :else (try (pr/prop-interface-value iface v (:enums (asm/ods))) (catch Exception _ ::refuse)))]
+                (if (= ::refuse x)
+                  (refusal op :property (str "property " nm " (" (:key c) "): its interface value " iface))
+                  (let [r (evaluate op ods-op :property nm c {'self x})]
+                    (cond (map? r) r
+                          (false? r) (error-at op (str "property '" nm "' failed to satisfy constraint: " (:summary c)))
+                          :else nil)))))))
+        (:properties ods-op)))
+
+(defn- required? [c] (not (or (seq (:default-value c)) (:optional c))))
+
+(defn- check-required
+  "With properties, genAttributeVerifier's first loop: the attributes in their names' sorted order, each required one
+  present."
+  [op ods-op o]
+  (some (fn [a] (let [c (constraint (:constraint a))]
+                  (when (and (required? c) (not (inherent-has? o (:name a))))
+                    (error-at op (str "requires attribute '" (:name a) "'")))))
+        (sort-by :name (:attributes ods-op))))
+
+(defn- can-emit-attr-verifier? [c for-op?]
+  (let [cond (some-> (:condition c) str/trim)]
+    (and (has-predicate? c) (seq cond) (or for-op? (not (str/includes? cond "$_op"))))))
+
+(defn- attr-failure [op ods-op a c v]
+  (let [r (evaluate op ods-op :attribute (:name a) c {'self v})]
+    (cond (map? r) r
+          (false? r) (error-at op (str "attribute '" (:name a) "' failed to satisfy constraint: " (:summary c)))
+          :else nil)))
+
+(defn- check-attr-constraints
+  "genAttributeVerifier's emitVerifier, in declaration order: a present attribute's constraint."
+  [op ods-op o]
+  (some (fn [a] (let [c (constraint (:constraint a))]
+                  (when (and (can-emit-attr-verifier? c true) (inherent-has? o (:name a)))
+                    (attr-failure op ods-op a c (inherent-get o (:name a))))))
+        (:attributes ods-op)))
+
+(defn- value-size-attr
+  "verifyValueSizeAttr (Operation.cpp:1268) of a VariadicOfVariadic group: its segment attribute present, no negative
+  element, the sizes summing to the group's size."
+  [op o ^String attr ^String group ^long n]
+  (let [v (inherent-get o attr)
+        sizes (when (and (= 'array (head v)) (= 'i32 (second v))) (try (pr/dense-array-as-array-ref v) (catch Exception _ nil)))]
+    (cond
+      (nil? sizes) (error-at op (str "requires dense i32 array attribute '" attr "'"))
+      (some neg? sizes) (error-at op (str "'" attr "' attribute cannot have negative elements"))
+      (not= n (reduce + 0 sizes)) (error-at op (str group " count (" n ") does not match with the total size ("
+                                                    (reduce + 0 sizes) ") specified in attribute '" attr "'"))
+      :else nil)))
+
+(defn- check-values
+  "genOperandResultVerifier for `kind` (\"operand\" or \"result\"): `index` counts the values checked so far."
+  [op ods-op o kind specs gs types]
+  (let [role (if (= "operand" kind) :operand :result)]
+    (loop [i 0 index 0]
+      (if (= i (count specs))
+        nil
+        (let [s (nth specs i) c (constraint (:constraint s))
+              pred? (has-predicate? c) opt? (= :optional (:kind s)) vov? (= :variadic-of-variadic (:kind s))
+              g (slice types (nth gs i))]
+          (if-not (or pred? opt? vov?)
+            (recur (inc i) index)
+            (let [r (cond
+                      (and opt? (> (count g) 1))
+                      (error-at op (str kind " group starting at #" index " requires 0 or 1 element, but found " (count g)))
+                      vov? (let [[_ attr] (re-find #"VariadicOfVariadic<.*,\s*\"([^\"]+)\">" (str (:constraint s)))]
+                             (value-size-attr op o attr (:name s) (count g)))
+                      :else nil)]
+              (or r
+                  (if-not pred?
+                    (recur (inc i) index)
+                    (let [r2 (loop [vs g idx index]
+                               (if (empty? vs)
+                                 [:next idx]
+                                 (let [t (first vs)
+                                       ok (evaluate op ods-op role (:name s) c {'self t})]
+                                   (cond (map? ok) [:stop ok]
+                                         (false? ok) [:stop (error-at op (str kind " #" idx " must be " (:summary c) ", but got '" (type-text t) "'"))]
+                                         :else (recur (rest vs) (inc idx))))))]
+                      (if (= :stop (first r2)) (second r2) (recur (inc i) (long (second r2))))))))))))))
+
+(defn- check-pred-traits
+  "Each PredOpTrait's predicate on the op's view. A helper's own errors through the op (arbace.mlir.preds/*emitted*: e.g.
+  typesMatchAfterBufferization's) come before the trait's, as :before [MSG ...] at the op (queue 633, M3)."
+  [op ods-op view]
+  (some (fn [tr]
+          (when (= :pred (:kind tr))
+            (let [em (atom [])
+                  r (binding [pr/*emitted* em] (evaluate op ods-op :trait (:def tr) tr {'op view}))]
+              (cond (map? r) r
+                    (false? r) (cond-> (error-at op (str "failed to verify that " (:summary tr)))
+                                 (seq @em) (assoc :before @em))
+                    :else nil))))
+        (:traits ods-op)))
+
+(defn- check-regions
+  "genRegionVerifier: each region of a group with a predicate, `index` counting the regions checked."
+  [op ods-op o]
+  (let [regions (vec (:regions o))
+        specs (:regions ods-op)]
+    (loop [i 0 index 0]
+      (if (= i (count specs))
+        nil
+        (let [s (nth specs i) c (constraint (:constraint s))]
+          (if-not (has-predicate? c)
+            (recur (inc i) index)
+            (let [rs (if (= :variadic (:kind s)) (subvec regions (min i (count regions))) (when (< i (count regions)) [(nth regions i)]))
+                  r (loop [xs rs idx index]
+                      (if (empty? xs)
+                        [:next idx]
+                        (let [ok (evaluate op ods-op :region (:name s) c {'self (first xs)})]
+                          (cond (map? ok) [:stop ok]
+                                (false? ok) [:stop (error-at op (str "region #" idx (if (seq (:name s)) (str " ('" (:name s) "') ") " ")
+                                                                     "failed to verify constraint: " (:summary c)))]
+                                :else (recur (rest xs) (inc idx))))))]
+              (if (= :stop (first r)) (second r) (recur (inc i) (long (second r)))))))))))
+
+(defn- check-successors
+  "genSuccessorVerifier: each successor of a group with a predicate."
+  [op ods-op o]
+  (let [succs (vec (:succ o))
+        specs (:successors ods-op)]
+    (loop [i 0 index 0]
+      (if (= i (count specs))
+        nil
+        (let [s (nth specs i) c (constraint (:constraint s))]
+          (if-not (has-predicate? c)
+            (recur (inc i) index)
+            (let [ss (if (= :variadic (:kind s)) (subvec succs (min i (count succs))) (when (< i (count succs)) [(nth succs i)]))
+                  r (loop [xs ss idx index]
+                      (if (empty? xs)
+                        [:next idx]
+                        (let [ok (evaluate op ods-op :successor (:name s) c {'self (first xs)})]
+                          (cond (map? ok) [:stop ok]
+                                (false? ok) [:stop (error-at op (str "successor #" idx " ('" (:name s) ")' failed to verify constraint: " (:summary c)))]
+                                :else (recur (rest xs) (inc idx))))))]
+              (if (= :stop (first r)) (second r) (recur (inc i) (long (second r)))))))))))
+
+(defn- fits?
+  "Whether the op's regions and successors fit its ODS counts (RegionCount and SuccessorCount traits)."
+  [ods-op o]
+  (let [fit (fn [specs n] (let [k (count specs) v (count (filter #(= :variadic (:kind %)) specs))]
+                            (if (zero? v) (= n k) (>= n (- k v)))))]
+    (and (fit (:regions ods-op) (count (:regions o))) (fit (:successors ods-op) (count (:succ o))))))
+
+(defn verify-op
+  "OpTrait::OpInvariants of an op form: its verifyInvariantsImpl. nil when it passes or the op is not in mlir/ods.edn,
+  else the first failure {:severity :error :at N :message M}, or a refusal {:refused CLASS :why TEXT :at N}. `aliases`
+  (section-aliases') resolves the alias uses of its type and attributes."
+  ([op] (verify-op op nil))
+  ([op aliases]
+   (when-let [ods-op (asm/op-def (op-name op))]
+     (let [[op r] (with-aliases op aliases)]
+       (or r
+           (let [op (with-storage op ods-op)
+                 o (opts op)
+                 t (:type o)
+                 [ins outs] (if (= 'fn (head t)) [(vec (second t)) (vec (nth t 2))] [nil nil])
+                 gs (when ins (op-groups ods-op o ins outs))]
+             (cond
+               (nil? ins) (refusal op :structural "an op form without its function type")
+               (or (nil? gs) (not (fits? ods-op o)))
+               (refusal op :structural "the operands, results, regions or successors do not fit the op's ODS groups")
+               :else
+               (or (check-properties op ods-op o)
+                   (check-required op ods-op o)
+                   (check-attr-constraints op ods-op o)
+                   (check-values op ods-op o "operand" (:operands ods-op) (first gs) ins)
+                   (check-values op ods-op o "result" (:results ods-op) (second gs) outs)
+                   (when (some #(= :pred (:kind %)) (:traits ods-op))
+                     (check-pred-traits op ods-op (op-view ods-op op o ins outs gs)))
+                   (check-regions op ods-op o)
+                   (check-successors op ods-op o)))))))))
+
+(defn verify-trait
+  "The structural trait `def` of the op (\"AttrSizedOperandSegments\", \"AttrSizedResultSegments\"): verifyValueSizeAttr
+  over all its operands or results. nil when it passes or the op lacks the trait; same shape as verify-op."
+  [op ^String def]
+  (when-let [ods-op (asm/op-def (op-name op))]
+    (when (trait? ods-op def)
+      (let [o (opts op)
+            t (:type o)
+            [prop legacy kind specs n] (case def
+                                         "AttrSizedOperandSegments" ["operandSegmentSizes" "operand_segment_sizes" "operand" (:operands ods-op) (count (second t))]
+                                         "AttrSizedResultSegments" ["resultSegmentSizes" "result_segment_sizes" "result" (:results ods-op) (count (nth t 2))])
+            sizes (segment-sizes o prop legacy (count specs))]
+        (cond
+          (nil? sizes) (refusal op :structural (str prop " is not a dense i32 array of " (count specs) " elements"))
+          (some neg? sizes) (error-at op (str "'" prop "' attribute cannot have negative elements"))
+          (not= n (reduce + 0 sizes)) (error-at op (str kind " count (" n ") does not match with the total size ("
+                                                        (reduce + 0 sizes) ") specified in attribute '" prop "'"))
+          :else nil)))))
+
+(def ^:dynamic *prop-dict-written?*
+  "Whether a custom op was written with its properties dictionary `<{...}>` (its parser then sets
+  OperationState::propertiesAttr): by default the reader's :mlir/prop-dict metadata, which it does not give yet (asked of
+  track D on the board); a caller with the text binds its own reading of it (test/mlir/verify_ods_check.ae)."
+  (fn [op] (boolean (:mlir/prop-dict (meta op)))))
+
+(defn- key-str [k] (if (keyword? k) (name k) (str k)))
+
+(defn- canonical-floats
+  "A value with its float literals spelled as MLIR's printer spells them (AsmPrinter's printFloatValue: six digits in
+  exponential notation, `2.000000e+00`, when that reads back to the same value; a spelling it would print otherwise, or a
+  hexadecimal one, is kept)."
+  [x]
+  (cond
+    (and (seq? x) (= 'float (first x)) (string? (second x)))
+    (let [sp ^String (second x)
+          d (try (Double/parseDouble sp) (catch Exception _ nil))
+          c (when (and d (not (Double/isNaN d)) (not (Double/isInfinite d)) (not (str/starts-with? sp "0x")))
+              (format "%.6e" d))]
+      (if (and c (= d (Double/parseDouble c))) (apply list 'float c (drop 2 x)) x))
+    (seq? x) (with-meta (apply list (map canonical-floats x)) (meta x))
+    (vector? x) (with-meta (mapv canonical-floats x) (meta x))
+    (map? x) (with-meta (into (empty x) (map (fn [[k v]] [k (canonical-floats v)]) x)) (meta x))
+    :else x))
+
+(defn- sorted-dict
+  "A dictionary as a DictionaryAttr holds it: its names sorted."
+  [m]
+  (into (sorted-map-by (fn [a b] (compare (key-str a) (key-str b)))) m))
+
+(defn- structured-cpp-parse?
+  "A linalg structured op read by its C++ parser, which calls verifyInherentAttrs on its attribute dictionary
+  (mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp:323, parseCommonStructuredOpParts: GenericOp::parse, the named ops'
+  parseNamedStructuredOp, parseDstStyleOp)."
+  [ods-op]
+  (and (= "linalg" (:dialect ods-op)) (not (:assembly-format ods-op))
+       (some #(re-find #"LinalgStructuredInterface" (str (:def %) " " (:name %))) (:traits ods-op))))
+
+(defn- written-dict
+  "The attributes a parse-time verifyInherentAttrs sees, or nil when the op's parse calls none: a generic op's dictionary
+  when it has no `<{...}>` (Parser.cpp:1592); a declarative custom op's attr-dict (OpFormatGen.cpp:1637), its properties
+  less those its format reads (the forms keep both in :props; a format with prop-dict is left out, its properties come
+  from setPropertiesFromAttr); a linalg structured op's (its C++ parser, structured-cpp-parse?), all its properties (the
+  dictionary after `outs(...)`, which it does not check, is among them in the forms)."
+  [op ods-op o]
+  (if (= :custom (:mlir/form (meta op)))
+    (let [m (:props o)]
+      (when (map? m)
+        (cond
+          (:assembly-format ods-op)
+          (let [f (fmt/compile-format ods-op)]
+            (when-not (or (:error f) (:has-prop-dict f))
+              (let [used (into (set (:used-attrs f)) (concat (:used-props f) (:inferred-attrs f)))]
+                (into {} (remove (fn [[k _]] (used (key-str k))) m)))))
+          (structured-cpp-parse? ods-op) (when-not (*prop-dict-written?* op) m)
+          :else nil)))
+    (when (and (not (contains? o :props)) (map? (:attrs o))) (:attrs o))))
+
+(defn verify-inherent-attrs
+  "The parse-time verifyInherentAttrs of an op (OpDefinitionsGen.cpp:1711; written-dict says which parses call it and on
+  what): each inherent attribute of the dictionary, in the names' sorted order, against its constraint when
+  OpDefinitionsGen emits a uniqued function for it that needs no op (canUniqueAttrConstraint, canEmitAttrVerifier). Same
+  shape as verify-op; `aliases` as verify-op's. The message is `'NAME' op ` and the attribute constraint's: for a declarative
+  custom op at its attr-dict (queue 633, D4: the op form's :mlir/attr-dict, OpFormatGen.cpp:1630's `loc`, getCurrentLocation
+  before parseOptionalAttrDict), else at the op (Parser.cpp's srcLocation, the op's name, for a generic op; for a linalg
+  structured op, whose dictionary here also holds what its parser reads after LinalgOps.cpp:327's check, `dimensions`, which
+  the verifier reports at the op)."
+  ([op] (verify-inherent-attrs op nil))
+  ([op aliases]
+   (when-let [ods-op (asm/op-def (op-name op))]
+     (when-let [m0 (written-dict op ods-op (opts op))]
+       (when (seq m0)
+         (let [ad (when (:assembly-format ods-op) (:mlir/attr-dict (meta op)))
+               [op r] (with-aliases op aliases)]
+           (or r
+               (let [m (written-dict op ods-op (opts op))
+                     f (some (fn [a]
+                               (let [c (constraint (:constraint a))
+                                     cnd (str (:condition c))]
+                                 (when (and (attr-has? m (:name a))
+                                            (can-emit-attr-verifier? c false)
+                                            (not (re-find #"\$(?!_self\b|_op\b)[A-Za-z_]" cnd)))
+                                   (attr-failure op ods-op a c (attr-get m (:name a))))))
+                             (sort-by :name (:attributes ods-op)))]
+                 (if (and ad (:severity f)) (assoc f :at ad) f)))))))))
+
+(defn verify-properties-conversion
+  "The parse-time setPropertiesFromAttr of an op written with `<{...}>` (OpDefinitionsGen.cpp's genPropertiesSupport,
+  called by Parser.cpp's parseGenericOperation, and parseCustomOperation's once the op is made: here a linalg structured
+  op's, structured-cpp-parse? and *prop-dict-written?*, the reader's :props its whole dictionary with the
+  operandSegmentSizes its parser appends; a declarative format's prop-dict is not checked): each inherent attribute of the dictionary, the
+  attributes in their names' sorted order, converted by dyn_cast to its storage class; the first that is not fails the
+  parse with `invalid properties DICT for op NAME: Invalid attribute `X` in property conversion: VALUE`. Same shape as
+  verify-op (a class the table does not know: a refusal, :storage)."
+  ([op] (verify-properties-conversion op nil))
+  ([op aliases]
+   (when-let [ods-op (asm/op-def (op-name op))]
+     (let [o0 (opts op)]
+       (when (and (map? (:props o0))
+                  (if (= :custom (:mlir/form (meta op)))
+                    (and (structured-cpp-parse? ods-op) (*prop-dict-written?* op))
+                    true))
+         (let [[op r] (with-aliases op aliases)]
+           (or r
+               (let [m (:props (opts op))]
+                 (some (fn [a]
+                         (when (attr-has? m (:name a))
+                           (let [c (constraint (:constraint a)) v (attr-get m (:name a)) ok (stored? c v)]
+                             (cond (= ::unknown ok) (refusal op :storage (str "attribute " (:name a) ": the storage class "
+                                                                             (str/trim (str (:storage-type c)))))
+                                   (false? ok) {:severity :error :at (at op)
+                                                :message (str "invalid properties " (p/attr-str (canonical-floats (sorted-dict m)))
+                                                              " for op " (op-name op) ": Invalid attribute `" (:name a)
+                                                              "` in property conversion: " (p/attr-str (canonical-floats v)))}
+                                   :else nil))))
+                       (sort-by :name (:attributes ods-op)))))))))))
+
+(defn verify-format-types
+  "genParserTypeResolution's check of a custom op read by its declarative format (OpFormatGen.cpp:1700): the variables
+  whose types resolve another's through a transformer (the format's resolvers, results' then operands', each variable
+  once; none for results the format infers through InferTypeOpInterface), each type against the variable's constraint.
+  nil when it passes, the op is generic or has no format the engine compiles; else as verify-op, the message without the
+  op's name (parser.emitError at the name)."
+  ([op] (verify-format-types op nil))
+  ([op aliases]
+   (when (= :custom (:mlir/form (meta op)))
+     (when-let [ods-op (asm/op-def (op-name op))]
+       (when (:assembly-format ods-op)
+         (let [f (fmt/compile-format ods-op)]
+           (when-not (:error f)
+             (let [vars (distinct (for [r (concat (when-not (:infers f) (:result-res f)) (:operand-res f))
+                                        :when (and (:tf r) (:var r))]
+                                    [(:of r) (:var r)]))]
+               (when (seq vars)
+                 (let [[op r] (with-aliases op aliases)]
+                   (or r
+                       (let [o (opts op)
+                             t (:type o)
+                             [ins outs] (if (= 'fn (head t)) [(vec (second t)) (vec (nth t 2))] [nil nil])
+                             gs (when ins (op-groups ods-op o ins outs))]
+                         (if-not gs
+                           (refusal op :structural "the operands or results do not fit the op's ODS groups")
+                           (some (fn [[of nm]]
+                                   (let [[specs groups types] (if (= :result of)
+                                                                [(:results ods-op) (second gs) outs]
+                                                                [(:operands ods-op) (first gs) ins])
+                                         i (first (keep-indexed (fn [i s] (when (= nm (:name s)) i)) specs))
+                                         c (constraint (:constraint (nth specs i)))]
+                                     (when (has-predicate? c)
+                                       (some (fn [ty]
+                                               (let [ok (evaluate op ods-op of nm c {'self ty})]
+                                                 (cond (map? ok) ok
+                                                       (false? ok) {:severity :error :at (at op)
+                                                                    :message (str "'" nm "' must be " (:summary c) ", but got '" (type-text ty) "'")}
+                                                       :else nil)))
+                                             (slice types (nth groups i))))))
+                                 vars))))))))))))))
+
+(defn isolated?
+  "Whether the op has the IsolatedFromAbove trait (the verifier verifies it apart, at its parent's exit)."
+  [op]
+  (boolean (some-> (asm/op-def (op-name op)) (trait? "IsolatedFromAbove"))))

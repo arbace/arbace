@@ -1,0 +1,1161 @@
+(ns arbace.repr.mlir.ops.verify-linalg
+  "linalg's hand verifiers (doc/mlir/OPS-E1.md, E1e, queue 633): ports of mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp at
+  llvmorg-23.1.5 (the verify() of linalg.batch_matmul, batch_reduce_matmul, broadcast, contract, index, map, matmul, pack,
+  reduce, softmax, transpose, unpack, winograd_filter_transform, winograd_input_transform, winograd_output_transform and
+  yield, with their helpers verifyExtendedMatmulSemantic, verifyExtendedBatchVariantMatmulSemantic, verifyInputMaps,
+  verifyOutputMap, verifyYield, commonVerifierPackAndUnPackOp, PackOp::inferPackedShape and PackOp::requirePaddingValue),
+  of the interfaces every structured op carries: LinalgStructuredInterface's verifyStructuredOpInterface and its fill,
+  contraction and convolution interfaces (mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp), IndexingMapOpInterface::
+  verifyImpl (mlir/lib/Interfaces/IndexingMapOpInterface.cpp), DestinationStyleOpInterface's verify
+  (mlir/lib/Interfaces/DestinationStyleOpInterface.cpp), the YAML ops' verifyIndexingMapRequiredAttributes
+  (mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp), mlir/lib/Dialect/Utils/VerificationUtils.cpp's
+  verifyRanksMatch, and the traits SingleBlock and SingleBlockImplicitTerminator<YieldOp> (mlir/include/mlir/IR/
+  OpDefinition.h). Each structured op registers :verify (what runs before the regions: SingleBlock, the fill or
+  convolution interface, then the op's verify()) and :verify-regions (the region trait and the interfaces with
+  verifyWithRegions in the op's traits' order: SingleBlockImplicitTerminator, DestinationStyleOpInterface,
+  LinalgStructuredInterface, the contraction interface), as IR/Verifier.cpp runs them; so do the test dialect's
+  test.linalg_conv_op and test.linalg_fill_op (Dialect/Linalg/conv-interface-invalid.mlir, fill-interface-invalid.mlir).
+  A structured op's indexing maps and iterator types are its getIndexingMapsArray and getIteratorTypesArray: the
+  attributes of linalg.generic, matmul, batch_matmul, batch_reduce_matmul, contract and elementwise (their default maps
+  when absent), the C++ of map, reduce, transpose and broadcast, and for the 81 ops of LinalgNamedStructuredOps.yaml
+  the generator's getIndexingMaps (the static maps with their index attributes' symbols bound, simplified; the rank
+  polymorphic ops' maps; `linalg.memoized_indexing_maps` first), from mlir/linalg-named-maps.edn (`named-maps` below). Every map is MLIR's
+  (arbace.repr.mlir.affine-simplify's build: the expression its constructors make), and a map in a message is printed
+  as AsmPrinter prints it. An op written through an alias is verified as its copy with the section's aliases applied
+  (verify-util's port!, DECISION 633-E1-19), and so is a yield's or an index's enclosing op. Not ported: the
+  contraction interface's isContractionBody (it asks MemoryEffectOpInterface of the body's ops); ODS's constraints
+  (operand types, attribute kinds), which are track K's and M's. Loading it registers them, and the verifier's side effect
+  on the static YAML ops, their getIndexingMaps' `linalg.memoized_indexing_maps` (asm/register-verify-effect!, queue 633 E1i;
+  arbace.mlir.held-ir applies it for the oracle's judges)."
+  (:require [arbace.repr.mlir.affine-simplify :as as]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.linalg :as lin]
+            [arbace.repr.mlir.ops.verify-util :as vu]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the named ops of LinalgNamedStructuredOps.yaml: for each op its iterator_types, its static_indexing_maps (as the reader
+;; reads them: symbols s0... before the bindings), the interfaces it implements and its index attributes ([name [the
+;; symbols its index_attr_map binds] default_indices]), from mlir/linalg-named-maps.edn beside mlir/linalg-named-ops.edn
+;; (`bin/repr-mlir linalg-named gen-maps|check-maps`, test/mlir/linalg_maps.ae, from the pinned YAML through
+;; arbace.mlir.linalg-yaml's read-configs); a rank polymorphic op (no iterator types) has getIndexingMaps from
+;; rankPolyStructuredOpIndexingMapsFormat.
+
+(def ^:private named-maps
+  (let [f (java.io.File. (.getParentFile (java.io.File. ^String (lin/data-path))) "linalg-named-maps.edn")]
+    (:ops (binding [*read-eval* false] (read-string (slurp f))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; affine expressions and maps (mlir/lib/IR/AffineExpr.cpp, AffineMap.cpp). A map an attribute holds is MLIR's, built by
+;; arbace.repr.mlir.affine-simplify (`build-map`: the reader's tree through AffineExpr's constructors, as the parser makes
+;; it); an expression is then an integer, `dN`, `sN` or (OP a b) with OP + * mod floordiv ceildiv
+
+(defn- sym-position "The position of a symbol expression `sN`, nil for any other." [e]
+  (when (as/sym? e) (as/position e)))
+
+(defn- floor-div ^long [^long a ^long b] (Math/floorDiv a b))
+(defn- ceil-div ^long [^long a ^long b] (- (Math/floorDiv (- a) b)))
+
+(defn- eval-expr
+  "The expression's value with the dimensions bound to `dims` (AffineMap::compose(ArrayRef<int64_t>)): nil when a
+  symbol or an unbound dimension is left or a fold the C++ would not make (a division by zero, a modulo by a non-positive
+  value: the C++ asserts on the non-constant result)."
+  [e dims]
+  (cond
+    (integer? e) (long e)
+    (c/dim-position e) (let [v (nth dims (c/dim-position e) nil)] (when v (long v)))
+    (seq? e) (let [op (name (first e)) vs (map #(eval-expr % dims) (rest e))]
+               (when (every? some? vs)
+                 (let [[a b] vs]
+                   (case op
+                     "+" (+ (long a) (long b)) "*" (* (long a) (long b))
+                     "mod" (when (pos? (long b)) (Math/floorMod (long a) (long b)))
+                     "floordiv" (when (not= 0 b) (floor-div a b))
+                     "ceildiv" (when (not= 0 b) (ceil-div a b))
+                     nil))))
+    :else nil))
+
+(defn- function-of-dim?
+  ;; mlir/lib/IR/AffineExpr.cpp: AffineExpr::isFunctionOfDim.
+  [e ^long pos]
+  (boolean (cond (c/dim-position e) (= pos (long (c/dim-position e)))
+                 (seq? e) (some #(function-of-dim? % pos) (rest e))
+                 :else false)))
+
+(defn- dim-expr? [e] (some? (c/dim-position e)))
+
+(defn- mk-map [^long nd ^long ns results] (list 'affine-map nd ns (vec results)))
+(defn- identity-map "AffineMap::getMultiDimIdentityMap." [^long n] (mk-map n 0 (mapv c/dim (range n))))
+(defn- map-results* [m] (vec (c/map-results m)))
+
+(defn- drop-results "AffineMap::dropResults(positions)." [m positions]
+  (let [ps (set (map long positions))]
+    (mk-map (c/map-num-dims m) (c/map-num-symbols m) (keep-indexed (fn [i e] (when-not (ps (long i)) e)) (c/map-results m)))))
+
+(defn- map= "AffineMap equality (uniqued maps: the counts and the expressions)." [a b]
+  (and (= (c/map-num-dims a) (c/map-num-dims b)) (= (c/map-num-symbols a) (c/map-num-symbols b))
+       (= (map-results* a) (map-results* b))))
+
+(defn- projected-permutation?
+  ;; mlir/lib/IR/AffineMap.cpp: AffineMap::isProjectedPermutation(allowZeroInResults)
+  ([m] (projected-permutation? m false))
+  ([m allow-zero?]
+   (let [rs (map-results* m) n (c/map-num-dims m)]
+     (and (zero? (c/map-num-symbols m))
+          (<= (count rs) n)
+          (loop [rs rs seen #{}]
+            (if-let [e (first rs)]
+              (if-let [d (c/dim-position e)]
+                (if (seen d) false (recur (rest rs) (conj seen d)))
+                (if (and allow-zero? (= 0 e)) (recur (rest rs) seen) false))
+              true))))))
+
+(defn- concat-maps
+  ;; mlir/lib/IR/AffineMap.cpp: concatAffineMaps (the maps have no symbols where it is used)
+  [maps]
+  (mk-map (reduce max 0 (map c/map-num-dims maps)) 0 (mapcat map-results* maps)))
+
+(defn- inverse-permutation
+  ;; mlir/lib/IR/AffineMap.cpp: inversePermutation; nil for the null map
+  [m]
+  (let [rs (map-results* m) n (c/map-num-dims m)]
+    (if (and (zero? n) (zero? (c/map-num-symbols m)) (empty? rs))
+      m
+      (let [firsts (reduce (fn [acc [i e]] (let [d (c/dim-position e)] (if (and d (< (long d) n) (not (contains? acc d))) (assoc acc d i) acc)))
+                           {} (map-indexed vector rs))]
+        (when (= n (count firsts))
+          (mk-map (count rs) 0 (mapv (fn [d] (c/dim (firsts d))) (range n))))))))
+
+(defn- map-text "raw_ostream << AffineMap (AsmPrinter.cpp's printAffineMap): the map printed bare." ^String [m]
+  (as/print-map-or-set m))
+
+(defn- replace-symbols
+  ;; mlir/lib/IR/AffineExpr.cpp: AffineExpr::replaceDimsAndSymbols: each symbol bound replaced, every binary node made
+  ;; again through its constructor (getAffineBinaryOpExpr)
+  [e binds]
+  (cond (sym-position e) (get binds (sym-position e) e)
+        (seq? e) (let [[k a b] e] (as/binary k (replace-symbols a binds) (replace-symbols b binds)))
+        :else e))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; operands, the DPS inits, types
+
+(def ^:private k-dynamic Long/MIN_VALUE)
+(defn- dimv "A dimension as the C++ holds it: `?` is ShapedType::kDynamic." ^long [d] (if (vu/dynamic? d) k-dynamic (long d)))
+(defn- dyn? [^long d] (= d k-dynamic))
+(defn- shape-of "getShape as int64 values (kDynamic for `?`), nil when unranked or not shaped." [t]
+  (when (c/shaped-type? t) (when-let [s (c/shape t)] (mapv dimv s))))
+(defn- arr "ArrayRef<int64_t> streamed into a diagnostic: interleaved with \", \"." ^String [xs] (str/join ", " (map str xs)))
+(defn- dim-text "A dimension in a type's text." [^long d] (if (dyn? d) '? d))
+
+(defn- tensor? "isa<TensorType> (ranked or not)." [t] (c/tensor-type? t))
+(defn- memref? "isa<BaseMemRefType> (ranked or not)." [t] (c/memref-type? t))
+(defn- elt-or-self
+  "The element type of a MemRefType or RankedTensorType, else the type itself (verifyYield, verifyStructuredOpInterface)."
+  [t]
+  (if (or (c/ranked-memref-type? t) (c/ranked-tensor-type? t)) (c/element-type t) t))
+
+(defn- has-trait? [op ^String t] (asm/op-has-trait? (asm/op-name op) t))
+(defn- linalg-op? "dyn_cast<LinalgOp>: the op carries LinalgStructuredInterface." [op]
+  (and op (asm/op-has-trait? (asm/op-name op) "::mlir::linalg::LinalgOp::Trait")))
+
+(defn- segment-ranges
+  "getODSOperandIndexAndLength for each ODS operand group: {name [start end]} (verify-util/operand-groups' rule)."
+  [op]
+  (let [decl (:operands (asm/op-def (asm/op-name op)))
+        n (count (asm/op-operands op))
+        sizes (c/array-values (c/get-attr op "operandSegmentSizes"))
+        var? #(contains? #{:variadic :optional :variadic-of-variadic} (:kind %))
+        nvar (count (filter var? decl))
+        same? (has-trait? op "::mlir::OpTrait::SameVariadicOperandSize")
+        sizes (or (when sizes (map long sizes))
+                  (let [rest-n (- n (- (count decl) nvar))]
+                    (map #(if (var? %) (cond (= 1 nvar) rest-n same? (quot rest-n nvar) :else 0) 1) decl)))]
+    (loop [ds decl ss sizes start 0 out {}]
+      (if-let [d (first ds)]
+        (let [k (long (or (first ss) 0))]
+          (recur (rest ds) (rest ss) (+ start k) (assoc out (:name d) [start (min n (+ start k))])))
+        out))))
+
+(defn- group-indices [op ^String nm] (let [[a b] (get (segment-ranges op) nm)] (if a (vec (range a (max a b))) [])))
+
+(def ^:private dps-init-group
+  "The ODS operand group of an op's getDpsInitsMutable (the structured ops' is `outputs`)."
+  {"linalg.map" "init" "linalg.reduce" "inits" "linalg.transpose" "init" "linalg.broadcast" "init" "linalg.softmax" "output"
+   "linalg.winograd_filter_transform" "output" "linalg.winograd_input_transform" "output"
+   "linalg.winograd_output_transform" "output" "linalg.pack" "dest" "linalg.unpack" "dest"})
+
+(defn- inits "getDpsInits as operand indices." [op] (group-indices op (get dps-init-group (asm/op-name op) "outputs")))
+
+(defn- num-inputs "getNumDpsInputs: the operands less the inits." ^long [op] (- (count (asm/op-operands op)) (count (inits op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a structured op's getIndexingMapsArray and getIteratorTypesArray
+
+(defn- iterator-kind [a]
+  (cond (and (seq? a) (= 'dialect-attr (first a))) (keyword (:value (nth a 3 nil)))
+        (string? a) (keyword a)
+        :else nil))
+
+(defn- maps-attr "An ArrayAttr of affine maps as MLIR holds them (built), nil when the attribute is not one." [a]
+  (when (and (vector? a) (every? c/affine-map? a)) (mapv as/build-map a)))
+
+(def ^:private matmul-default
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: MatmulOp::getDefaultIndexingMaps
+  [(mk-map 3 0 '[d0 d2]) (mk-map 3 0 '[d2 d1]) (mk-map 3 0 '[d0 d1])])
+(def ^:private batch-matmul-default
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: BatchMatmulOp::getDefaultIndexingMaps
+  [(mk-map 4 0 '[d0 d1 d3]) (mk-map 4 0 '[d0 d3 d2]) (mk-map 4 0 '[d0 d1 d2])])
+(def ^:private batch-reduce-matmul-default
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: BatchReduceMatmulOp::getDefaultIndexingMaps
+  [(mk-map 4 0 '[d0 d1 d3]) (mk-map 4 0 '[d0 d3 d2]) (mk-map 4 0 '[d1 d2])])
+
+(defn- operand-rank
+  ;; mlir/include/mlir/Dialect/Linalg/IR/LinalgInterfaces.td: LinalgOp::getRank: a vector or a scalar is rank 0
+  ^long [t]
+  (if (or (c/vector-type? t) (not (c/shaped-type? t))) 0 (c/rank t)))
+
+(defn- bind-symbols
+  ;; mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp: getSymbolBindings and getIndexingMaps'
+  ;; replaceDimsAndSymbols({}, symbolBindings, dims, 0) then simplifyAffineMap: each symbol an index attribute binds
+  ;; replaced by the attribute's value (its default when absent); nil when one is left or an attribute has too few
+  ;; values
+  [op m index-attrs]
+  (let [binds (reduce (fn [acc [nm syms defaults]]
+                        (when acc
+                          (let [a (c/get-attr op nm)
+                                vs (if (nil? a) defaults (c/dense-elements-values a (count syms)))]
+                            (when (and vs (<= (count syms) (count vs)) (every? integer? vs))
+                              (reduce (fn [acc [i s]] (assoc acc (sym-position s) (long (nth vs i)))) acc (map-indexed vector syms))))))
+                      {} index-attrs)
+        nd (c/map-num-dims m)]
+    (when binds
+      ;; parseAttribute builds the map; replaceDimsAndSymbols rebuilds it with the symbols' constants; simplifyAffineMap
+      (let [rs (mapv #(replace-symbols % binds) (c/map-results (as/build-map m)))]
+        (when-not (some (fn [e] (some sym-position (tree-seq seq? rest e))) rs)
+          (as/simplify-affine-map (mk-map nd 0 rs)))))))
+
+(defn- model
+  "The structured op's {:maps [...] :iterators [:parallel|:reduction ...]} as its C++ answers getIndexingMapsArray and
+  getIteratorTypesArray, nil when the forms do not give them (an attribute missing or of another kind: ODS's checks fail
+  such an op first)."
+  [op]
+  (let [nm (asm/op-name op)
+        ts (vec (asm/op-operand-types op))
+        ins (vec (take (num-inputs op) (range))) outs (inits op)
+        rank-of (fn [i] (c/rank (nth ts i)))
+        ranked? (fn [i] (vu/ranked? (nth ts i nil)))
+        attr-maps (fn [default] (let [a (c/get-attr op "indexing_maps")] (if (nil? a) default (maps-attr a))))
+        par (fn [n] (vec (repeat n :parallel)))
+        res (fn [maps iters] (when (and maps iters (every? some? iters)) {:maps (vec maps) :iterators (vec iters)}))]
+    (case nm
+      ("linalg.generic" "test.linalg_conv_op" "test.linalg_fill_op")
+      ;; mlir/test/lib/Dialect/Test/TestOps.td: TestLinalgConvOp's and TestLinalgFillOp's are linalg.generic's: the
+      ;; attributes
+      (res (maps-attr (c/get-attr op "indexing_maps"))
+                            (let [a (c/get-attr op "iterator_types")] (when (vector? a) (mapv iterator-kind a))))
+      "linalg.matmul" (res (attr-maps matmul-default) [:parallel :parallel :reduction])
+      "linalg.batch_matmul" (res (attr-maps batch-matmul-default) [:parallel :parallel :parallel :reduction])
+      "linalg.batch_reduce_matmul" (res (attr-maps batch-reduce-matmul-default) [:reduction :parallel :parallel :reduction])
+      "linalg.contract"
+      ;; LinalgOps.cpp: ContractOp::getIteratorTypesArray: a dimension of the output's map parallel, the others reduction
+      (let [maps (maps-attr (c/get-attr op "indexing_maps"))
+            out (last maps)]
+        (when (and (seq maps) (every? dim-expr? (c/map-results out)))
+          (let [in-out (set (map c/dim-position (c/map-results out)))]
+            (res maps (mapv #(if (in-out %) :parallel :reduction) (range (c/map-num-dims out)))))))
+      "linalg.elementwise"
+      ;; LinalgOps.cpp: ElementwiseOp::getIteratorTypesArray (getResultRank: the first init's rank)
+      (when (and (seq outs) (ranked? (first outs)))
+        (res (attr-maps []) (par (rank-of (first outs)))))
+      "linalg.map"
+      ;; LinalgOps.cpp: MapOp::getIndexingMaps, getIteratorTypesArray
+      (when (and (seq outs) (ranked? (first outs)))
+        (let [r (rank-of (first outs))] (res (repeat (count ts) (identity-map r)) (par r))))
+      "linalg.reduce"
+      ;; LinalgOps.cpp: ReduceOp::getIndexingMaps, getIteratorTypesArray
+      (let [in0 (first (group-indices op "inputs"))
+            dims (c/array-values (c/get-attr op "dimensions"))]
+        (when (and in0 dims (ranked? in0))
+          (let [r (rank-of in0)]
+            (when (every? #(< -1 (long %) r) dims)
+              (res (concat (repeat (num-inputs op) (identity-map r)) (repeat (count outs) (drop-results (identity-map r) dims)))
+                   (reduce (fn [v d] (assoc v d :reduction)) (par r) dims))))))
+      "linalg.transpose"
+      ;; LinalgOps.cpp: TransposeOp::getIndexingMaps: inversePermutation(getPermutationMap(permutation)), the identity
+      (let [perm (c/array-values (c/get-attr op "permutation"))]
+        (when (and (seq perm) (seq outs) (ranked? (first outs)) (every? #(>= (long %) 0) perm))
+          (let [r (rank-of (first outs))
+                pm (mk-map (inc (long (reduce max perm))) 0 (mapv c/dim perm))
+                inv (inverse-permutation pm)]
+            (when inv (res [inv (identity-map r)] (par r))))))
+      "linalg.broadcast"
+      ;; LinalgOps.cpp: BroadcastOp::getIndexingMaps
+      (let [dims (c/array-values (c/get-attr op "dimensions"))]
+        (when (and dims (seq outs) (ranked? (first outs)))
+          (let [r (rank-of (first outs))] (res [(drop-results (identity-map r) dims) (identity-map r)] (par r)))))
+      ;; the YAML ops (mlir-linalg-ods-yaml-gen.cpp): `linalg.memoized_indexing_maps` first
+      ;; (structuredOpIndexingMapsFormat)
+      (when-let [cfg (get named-maps (subs nm (count "linalg.")))]
+        (let [memo (maps-attr (c/get-attr op "linalg.memoized_indexing_maps"))]
+          (if (empty? (:iterators cfg))
+            ;; rankPolyStructuredOpIteratorTypesFormat, rankPolyStructuredOpIndexingMapsFormat: the first init's rank (no
+            ;; memoized maps read)
+            (when (and (seq outs) (every? #(or (not (c/shaped-type? %)) (c/vector-type? %) (c/shape %)) ts))
+              (let [n (operand-rank (nth ts (first outs)))]
+                (res (map (fn [t] (if (zero? (operand-rank t)) (mk-map n 0 []) (identity-map n))) ts) (par n))))
+            (res (or memo (let [ms (mapv #(bind-symbols op % (:index-attrs cfg)) (:maps cfg))] (when (every? some? ms) ms)))
+                 (:iterators cfg))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the traits SingleBlock and SingleBlockImplicitTerminator<YieldOp>
+
+(defn- verify-single-block
+  ;; mlir/include/mlir/IR/OpDefinition.h: SingleBlock<ConcreteType>::verifyTrait (linalg's ops have a terminator)
+  [op]
+  (some (fn [[i r]]
+          (let [blks (rest r)]
+            (cond (empty? blks) nil
+                  (> (count blks) 1) (c/op-error op (str "expects region #" i " to have 0 or 1 blocks"))
+                  (empty? (drop 3 (first blks))) (c/op-error op "expects a non-empty block"))))
+        (map-indexed vector (asm/op-regions op))))
+
+(defn- verify-implicit-terminator
+  ;; mlir/include/mlir/IR/OpDefinition.h: SingleBlockImplicitTerminator<YieldOp>::Impl::verifyRegionTrait (an empty
+  ;; region is fine; the note on the custom format is not the error's text). A last op that cannot be a terminator is
+  ;; skipped: the core verifier's "block with no terminator" (mlir/lib/IR/Verifier.cpp:
+  ;; OperationVerifier::verifyOnEntrance(Block &)) fails the block before the region traits run, and it is not linalg's
+  [op]
+  (some (fn [r] (when-let [t (last (drop 3 (second r)))]
+                  (when-not (or (= "linalg.yield" (asm/op-name t)) (not (asm/might-be-terminator? (asm/op-name t))))
+                    (c/op-error op (str "expects regions to end with 'linalg.yield', found '" (asm/op-name t) "'")))))
+        (asm/op-regions op)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; DestinationStyleOpInterface
+
+(defn- verify-dps
+  ;; mlir/lib/Interfaces/DestinationStyleOpInterface.cpp: detail::verifyDestinationStyleOpInterface
+  [op]
+  (let [ts (vec (asm/op-operand-types op)) rts (vec (asm/op-result-types op)) is (inits op)
+        begin (first is)]
+    (or (some (fn [i] (let [t (nth ts i)]
+                        (when-not (or (tensor? t) (memref? t))
+                          (c/op-error op (str "expected that operand #" i " is a tensor or a memref")))))
+              is)
+        (let [outs (filterv #(tensor? (nth ts %)) is)
+              n (count (filter tensor? rts))]
+          (or (when (not= n (count outs))
+                (c/op-error op (str "expected the number of tensor results (" n ") to be equal to the number of output tensors ("
+                                    (count outs) ")")))
+              (some (fn [i] (let [rt (nth rts (- (long i) (long begin)) nil)]
+                              ;; getTiedOpResult: the result at the init's position among the inits (an index out of range
+                              ;; asserts in the C++: skipped)
+                              (when (and rt (not= rt (nth ts i)))
+                                (c/op-error op (str "expected type of operand #" i " (" (vu/quoted (nth ts i)) ")"
+                                                    " to match type of corresponding result (" (vu/quoted rt) ")")))))
+                    outs))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; IndexingMapOpInterface::verifyImpl and LinalgStructuredInterface's verifyStructuredOpInterface
+
+(defn- verify-indexing-map-operand-type
+  ;; mlir/lib/Interfaces/IndexingMapOpInterface.cpp: verifyIndexingMapOperandType
+  [op t ^long i]
+  (cond (not (c/shaped-type? t)) nil
+        (c/vector-type? t) nil
+        (and (memref? t) (nil? (c/shape t))) (c/op-error op (str "operand #" i " must be a ranked memref, but got " (vu/quoted t)))
+        (memref? t) nil
+        (and (tensor? t) (nil? (c/shape t))) (c/op-error op (str "operand #" i " must be a ranked tensor, but got " (vu/quoted t)))
+        :else nil))
+
+(defn- verify-indexing-maps
+  ;; mlir/lib/Interfaces/IndexingMapOpInterface.cpp: IndexingMapOpInterface::verifyImpl (getStaticOperandShape and
+  ;; getShapesToLoopsMap the interfaces' defaults: getShape, inversePermutation(getLoopsToShapesMap()))
+  [op {:keys [maps]}]
+  (let [ts (vec (asm/op-operand-types op)) n (count ts)]
+    (if (not= (count maps) n)
+      (c/op-error op (str "expected the number of indexing_map (" (count maps) ") to be equal to the number of input/output operands ("
+                          n ")"))
+      (let [shapes (java.util.ArrayList.)]
+        (or (some (fn [i]
+                    (let [t (nth ts i) m (nth maps i)]
+                      (or (verify-indexing-map-operand-type op t i)
+                          (when-not (zero? (c/map-num-symbols m)) (c/op-error op (str "unexpected symbols in indexing_map #" i)))
+                          (let [shape (if (or (not (c/shaped-type? t)) (c/vector-type? t)) [] (shape-of t))
+                                nres (count (c/map-results m))]
+                            (if (not= nres (count shape))
+                              (c/op-error op (str "expected operand #" i " rank (" (count shape) ") to match the result rank of indexing_map ("
+                                                  nres ")"))
+                              (do (when (c/shaped-type? t) (.addAll shapes shape)) nil))))))
+                  (range n))
+            (let [l2s (concat-maps maps) inv (inverse-permutation l2s)]
+              (if-not inv
+                (c/op-error op (str "invalid indexing maps are non-invertible: (" (map-text l2s) ")"))
+                (let [ends (mapv #(eval-expr % (vec shapes)) (c/map-results inv))]
+                  (when (and (every? some? ends) (not-any? dyn? ends))
+                    (let [ends (mapv dec ends) starts (vec (repeat (count ends) 0))]
+                      (some (fn [i]
+                              (let [t (nth ts i) m (nth maps i)
+                                    shape (if (or (not (c/shaped-type? t)) (c/vector-type? t)) [] (shape-of t))
+                                    rs (map-results* m)
+                                    ss (mapv #(eval-expr % starts) rs) es (mapv #(eval-expr % ends) rs)]
+                                (when (and (every? some? ss) (every? some? es))
+                                  (some (fn [d]
+                                          (let [sz (long (nth shape d)) s (long (nth ss d)) e (long (nth es d))
+                                                inferred (inc (max s e))]
+                                            (cond
+                                              (or (dyn? sz) (zero? sz)) nil
+                                              (neg? (min s e))
+                                              (c/op-error op (str "unexpected result less than 0 at expression #" d " in " (map-text m)))
+                                              (c/dim-position (nth rs d))
+                                              (when (not= inferred sz)
+                                                (c/op-error op (str "inferred input/output operand #" i " has shape's dimension #" d
+                                                                    " to be " inferred ", but found " sz)))
+                                              (> inferred sz)
+                                              (c/op-error op (str "inferred input/output operand #" i " has shape's dimension #" d
+                                                                  " to be greater than or equal to " inferred ", but found " sz)))))
+                                        (range (count shape))))))
+                            (range n))))))))))))
+
+(defn- verify-index-attrs
+  ;; mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp: structuredOpVerifyIndexingMapRequiredAttributes
+  ;; (hasDynamicIndexingMaps: the YAML ops with index attributes; a DenseElementsAttr's element type i64 and shape [N])
+  [op]
+  (when-let [cfg (get named-maps (subs (asm/op-name op) (count "linalg.")))]
+    (some (fn [[nm syms]]
+            (let [a (c/get-attr op nm)]
+              (when (and (seq? a) (= 'dense (first a)))
+                (let [t (nth a 2 nil)]
+                  ;; Type::isInteger(64): an integer type of 64 bits, of any signedness
+                  (cond (not (contains? #{'i64 'si64 'ui64} (when (c/shaped-type? t) (c/element-type t))))
+                        (str "incorrect element type for index attribute '" nm "'")
+                        (not= [(count syms)] (c/shape t))
+                        (str "incorrect shape for index attribute '" nm "'"))))))
+          (:index-attrs cfg))))
+
+(defn- verify-structured
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp: detail::verifyStructuredOpInterface (getOpOperandsMatchingBBargs
+  ;; the default, every operand: no linalg op overrides it)
+  [op]
+  (let [ts (vec (asm/op-operand-types op))
+        pure-tensor (and (not-any? memref? ts) (some tensor? ts))
+        pure-buffer (and (not-any? tensor? ts) (some memref? ts))]
+    (or (when (and (not pure-tensor) (not pure-buffer) (seq ts))
+          (c/op-error op "expected to have pure tensor or buffer semantics"))
+        (verify-index-attrs op)
+        (when-let [m (model op)]
+          (let [n-loops (count (:iterators m))]
+            (or (verify-indexing-maps op m)
+                (some (fn [[i mp]] (when (not= n-loops (c/map-num-dims mp))
+                                     (c/op-error op (str "expected indexing_map #" i " to have " n-loops
+                                                         " dim(s) to match the number of loops"))))
+                      (map-indexed vector (:maps m)))
+                ;; getShapesToLoopsMap: verifyImpl's own inverse, null there already
+                (when-not (inverse-permutation (concat-maps (:maps m)))
+                  (c/op-error op "expected the shape-to-loops map to be non-null"))
+                (let [rs (asm/op-regions op)]
+                  (if (or (not= 1 (count rs)) (not= 1 (count (rest (first rs)))))
+                    (c/op-error op "expects to have 1 region with 1 block")
+                    (let [args (c/entry-block-args (first rs))]
+                      (if (not= (count ts) (count args))
+                        (c/op-error op "expected as many non-induction variable region arguments as the number of input/output operands")
+                        (some (fn [i] (let [e (elt-or-self (nth ts i)) a (second (nth args i))]
+                                        (when (not= e a)
+                                          (c/op-error op (str "expected type of bb argument #" i " (" (vu/quoted a) ")"
+                                                              " to match element or self type of the corresponding operand ("
+                                                              (vu/quoted e) ")")))))
+                              (range (count ts)))))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the fill and contraction interfaces (LinalgInterfaces.cpp)
+
+(defn- verify-fill-interface
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp: detail::verifyFillInterface over isFillInterfaceImpl (isScalar:
+  ;; neither a memref nor a tensor)
+  [op]
+  (let [ts (vec (asm/op-operand-types op)) is (inits op) nin (num-inputs op)]
+    (cond (or (not= 1 nin) (not= 1 (count is))) "expected op with 1 input and 1 output"
+          (let [t (nth ts 0)] (or (memref? t) (tensor? t))) "expected op with scalar input"
+          :else (let [st (nth ts 0) ot (vu/element-type-or-self (nth ts (first is)))]
+                  (when (not= st ot)
+                    (c/op-error op (str "expected fill value type (" (vu/quoted st) ") to match output element type ("
+                                        (vu/quoted ot) ")")))))))
+
+(defn- verify-contraction-interface
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp: detail::verifyContractionInterface over
+  ;; isContractionInterfaceImpl: the operands' count, a reduction loop, projected permutations. Not ported: its last
+  ;; check, isContractionBody ("expected add/mul op in the body": the body's mul/add pattern through getSourceSkipUnary,
+  ;; which asks MemoryEffectOpInterface::hasNoEffect of each unary op, an answer the forms do not give)
+  [op]
+  (when-let [m (model op)]
+    (cond (or (not= 2 (num-inputs op)) (not= 1 (count (inits op)))) "expected op with 2 inputs and 1 output"
+          (not-any? #{:reduction} (:iterators m)) "expected at least 1 reduction"
+          (not-every? projected-permutation? (:maps m)) "expected indexing maps to be projected permutations")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the convolution interface (LinalgInterfaces.cpp)
+
+(defn- conv-walk
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp: ConvAccessExprWalker's visit of each of the input map's results
+  ;; (visitDimExpr, visitAffineBinaryOpExpr, getDimExprOrMulExprDimPos with getAffineExprOfType): {:conv #{...} :unconv
+  ;; #{...}}, nil when a result is of no convolution's form
+  [results]
+  (let [taken? (fn [st p] (or (contains? (:conv st) p) (contains? (:unconv st) p)))
+        dim-or-mul (fn [st x]
+                     ;; [state position] or nil
+                     (if-let [p (c/dim-position x)]
+                       (when-not (taken? st p) [(update st :conv conj p) p])
+                       (when (and (seq? x) (= "*" (name (first x))))
+                         (let [[_ l r] x
+                               mul (or (first (filter sym-position [l r])) (first (filter integer? [l r])))
+                               d (first (keep c/dim-position [l r]))]
+                           (when (and (some? mul) d (not (taken? st d))) [(update st :conv conj d) d])))))]
+    (reduce (fn [st e]
+              (let [e e]
+                (if-let [p (c/dim-position e)]
+                  (if (taken? st p) (reduced nil) (update st :unconv conj p))
+                  (if (and (seq? e) (= "+" (name (first e))))
+                    (let [[_ l r] e]
+                      (if-let [[st1] (dim-or-mul st l)]
+                        (if-let [[st2] (dim-or-mul st1 r)] st2 (reduced nil))
+                        (reduced nil)))
+                    (reduced nil)))))
+            {:conv #{} :unconv #{}} results)))
+
+(defn- convolution-match
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp: isConvolutionInterfaceImpl (allowEmptyConvolvedDims false) and
+  ;; getMatchConvolutionMessage: the message, nil on success or when the forms do not give the maps
+  [op]
+  (if-not (linalg-op? op)
+    "expected a LinalgOp"
+    (if (or (< (num-inputs op) 2) (not= 1 (count (inits op))))
+      "expected op with 2 inputs and 1 output"
+      (when-let [m (model op)]
+        (let [maps (:maps m) its (:iterators m)]
+          (when (>= (count maps) 2)
+            (if-let [w (conv-walk (c/map-results (first maps)))]
+              (if-not (and (projected-permutation? (nth maps 1)) (projected-permutation? (last maps)))
+                "expected output/filter indexing maps to be projected permutations"
+                (let [dims-of (fn [mp] (mapv #(c/dim-position %) (map-results* mp)))
+                      out-dims (dims-of (last maps)) filter-dims (dims-of (nth maps 1))
+                      outs (set out-dims) filters (set filter-dims)
+                      conv (:conv w) unconv (:unconv w)
+                      it (fn [d] (nth its d nil))
+                      r (reduce (fn [all d]
+                                  (cond
+                                    (or (and (unconv d) (not (filters d))) (and (conv d) (not (filters d)))
+                                        (and (not (conv d)) (not (unconv d)) (filters d)) (and (unconv d) (filters d)))
+                                    (if (not= :parallel (it d))
+                                      (reduced "expected all iterators used to access outputs to be parallel")
+                                      (conj all d))
+                                    :else (reduced "unexpected loop dimension for convolution op")))
+                                #{} out-dims)
+                      r (if (string? r)
+                          r
+                          (reduce (fn [all d]
+                                    (cond
+                                      (and (outs d) (not (unconv d)) (not (conv d))) all
+                                      (and (conv d) (not (outs d)))
+                                      (cond (not= :reduction (it d)) (reduced "expected all iterators not used to access outputs to be reduction")
+                                            (all d) (reduced "unexpected loop dimension for convolution op")
+                                            :else (conj all d))
+                                      (and (unconv d) (not (outs d)))
+                                      (cond (not= :reduction (it d)) (reduced "expected all iterators not used to access outputs to be reduction")
+                                            (all d) (reduced "unexpected loop dimension for convolution op")
+                                            :else (conj all d))
+                                      (and (unconv d) (outs d)) all
+                                      :else (reduced "unexpected loop dimension for convolution op")))
+                                  r filter-dims))]
+                  (cond (string? r) r
+                        (not= (count r) (count its)) "unexpected loop dimension for convolution op"
+                        (empty? conv) "expected convolved dim to be non-empty")))
+              "unexpected input index map for convolutions")))))))
+
+(defn- verify-convolution-interface
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp: detail::verifyConvolutionInterface (emitError: the message alone)
+  [op]
+  (convolution-match op))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; linalg.yield and linalg.index
+
+(defn- verify-yield*
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: verifyYield
+  [op p]
+  (let [is (inits p) pts (vec (asm/op-operand-types p)) yts (vec (asm/op-operand-types op))]
+    (if (not= (count yts) (count is))
+      (c/op-error op (str "expected number of yield values (" (count yts) ") to match the number of inits / outs operands of the enclosing "
+                          "LinalgOp (" (count is) ")"))
+      (some (fn [k] (let [e (elt-or-self (nth pts (nth is k))) y (nth yts k)]
+                      (when (not= y e)
+                        (c/op-error op (str "type of yield operand " (inc (long k)) " (" (vu/quoted y) ") doesn't match "
+                                            "the element type of the enclosing linalg.generic op (" (vu/quoted e) ")")))))
+            (range (count yts))))))
+
+(defn- verify-yield
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: linalg::YieldOp::verify (the parent at the section's top is the implicit
+  ;; module: one non-empty region; a parent written through an alias asked as its copy with the section's aliases
+  ;; applied, DECISION 633-E1-19)
+  [op]
+  (when (vu/known?)
+    (let [p (vu/parent-op op)]
+      (cond (nil? p) (c/op-error op "expected parent op with LinalgOp interface")
+            (let [rs (asm/op-regions p)] (or (not= 1 (count rs)) (c/region-empty? (first rs))))
+            (c/op-error op "expected single non-empty parent region")
+            (linalg-op? p) (vu/with-aliases-resolved #(verify-yield* op %) p)
+            :else (c/op-error op "expected parent op with LinalgOp interface")))))
+
+(defn- verify-index
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: IndexOp::verify
+  [op]
+  (when (vu/known?)
+    (let [p (vu/parent-op op)]
+      (if-not (linalg-op? p)
+        (c/op-error op "expected parent op with LinalgOp interface")
+        (let [d (c/int-value (c/get-attr op "dim")) m (vu/with-aliases-resolved model p)]
+          (when (and d m (<= (count (:iterators m)) (long d)))
+            (c/op-error op (str "expected dim (" d ") to be lower than the number of loops (" (count (:iterators m))
+                                ") of the enclosing LinalgOp"))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the matmul family (LinalgOps.cpp)
+
+(defn- subset-of?
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: areResultExprsSubsetOf
+  [sub full]
+  (let [f (set (map-results* full))] (every? f (map-results* sub))))
+
+(defn- matmul-maps [op default] (let [a (c/get-attr op "indexing_maps")] (if (nil? a) default (maps-attr a))))
+
+(defn- verify-matmul
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: MatmulOp::verify, verifyExtendedMatmulSemantic,
+  ;; MatmulOp::isValidLhsRhsBroadcastMap
+  [op]
+  (when-let [maps (matmul-maps op matmul-default)]
+    (when (or (not= (count maps) 3) (not (every? true? (map map= maps matmul-default))))
+      (some (fn [i]
+              (let [m (nth maps i nil) dm (nth matmul-default i)]
+                (when m
+                  (cond (not (subset-of? m dm)) (c/op-error op "Unexpected dim expression in map result.")
+                        (< (count (c/map-results m)) (count (c/map-results dm)))
+                        (when-not (and (seq (c/map-results m))
+                                       (function-of-dim? (first (c/map-results m)) (dec (c/map-num-dims m))))
+                          (c/op-error op "Invalid broadcast requested, should be (d2)."))))))
+            [0 1]))))
+
+(defn- valid-batch-bcast?
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: BatchMatmulOp::isValidLhsRhsBroadcastMap (BatchReduceMatmulOp's is the
+  ;; same)
+  [m lhs?]
+  (let [rs (c/map-results m) [batch mpos npos kpos] [0 1 2 3]]
+    (case (count rs)
+      1 (function-of-dim? (first rs) kpos)
+      2 (let [[e0 e1] rs]
+          (if lhs?
+            (and (or (function-of-dim? e0 batch) (function-of-dim? e0 mpos)) (function-of-dim? e1 kpos))
+            (or (and (function-of-dim? e0 batch) (function-of-dim? e1 kpos))
+                (and (function-of-dim? e0 kpos) (function-of-dim? e1 npos)))))
+      false)))
+
+(defn- verify-batch-variant-matmul
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: BatchMatmulOp::verify, BatchReduceMatmulOp::verify,
+  ;; verifyExtendedBatchVariantMatmulSemantic, verifyOutputMap, verifyInputMaps
+  [op default batch?]
+  (when-let [maps (matmul-maps op default)]
+    (when (or (not= (count maps) 3) (not (every? true? (map map= maps default))))
+      (some (fn [i]
+              (if (not= 3 (count maps))
+                (c/op-error op "Indexing_map attribute must have 3 affine maps.")
+                (let [m (nth maps i) dm (nth default i) rs (map-results* m) nres (count rs)]
+                  (if (= i 2)
+                    (cond (and batch? (not= nres 3)) (c/op-error op (str "expects 3 dims, but got (" nres ")."))
+                          (and (not batch?) (not= nres 2)) (c/op-error op (str "expects 2 dims, but got (" nres ")."))
+                          (not (if batch?
+                                 (and (function-of-dim? (nth rs 0) 0) (function-of-dim? (nth rs 1) 1) (function-of-dim? (nth rs 2) 2))
+                                 (and (function-of-dim? (nth rs 0) 1) (function-of-dim? (nth rs 1) 2))))
+                          (c/op-error op "Invalid output map result dimension."))
+                    (cond (not (subset-of? m dm))
+                          (c/op-error op "Unexpected result dim expression (outside the set of default result dims).")
+                          (> nres 3) (c/op-error op "no. of result dim expressions exceeds 3.")
+                          (< nres (count (c/map-results dm)))
+                          (when-not (valid-batch-bcast? m (= i 0)) (c/op-error op "Invalid broadcast requested."))
+                          (not (and (seq rs) (function-of-dim? (first rs) 0)))
+                          (c/op-error op "Invalid batch dimension expression."))))))
+            [0 1 2]))))
+
+(defn- verify-contract
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: ContractOp::verify (emitError: the message alone)
+  [op]
+  (when-let [maps (maps-attr (c/get-attr op "indexing_maps"))]
+    (let [ts (vec (asm/op-operand-types op))
+          r (reduce (fn [acc [m t input?]]
+                      (if (string? acc)
+                        acc
+                        (let [nres (count (c/map-results m))]
+                          (cond
+                            (not (projected-permutation? m)) "provided affine_map is not a projected permutation"
+                            (and (c/shaped-type? t) (not= nres (c/rank t)))
+                            "ranks of shaped operand and results of corresponding affine_map differ"
+                            (and (not (c/shaped-type? t)) (not= 0 nres))
+                            "affine_map specifies shaped access while operand has non-shaped type"
+                            (and (:dims acc) (not= (:dims acc) (c/map-num-dims m))) "iteration spaces of provided affine_maps differ"
+                            :else
+                            (let [nd (or (:dims acc) (c/map-num-dims m))
+                                  acc (if (:dims acc) acc {:dims nd :in (vec (repeat nd 0)) :out (vec (repeat nd 0))})]
+                              (reduce (fn [acc e] (update acc (if input? :in :out) update (c/dim-position e) inc))
+                                      acc (map-results* m)))))))
+                    {:dims nil}
+                    (map vector maps ts [true true false]))]
+      (if (string? r)
+        r
+        (let [{:keys [dims in out]} r]
+          (or (some (fn [d]
+                      (let [i (nth in d) o (nth out d)]
+                        (cond (and (zero? i) (zero? o)) (str "iteration space dim at index " d " not used to access any operand")
+                              (and (= 1 i) (not= 1 o))
+                              (str "iteration space dim at index " d " is neither a contracting dim nor of parallel iteration type"))))
+                    (range (or dims 0)))
+              (when-not (some (fn [d] (and (= 2 (nth in d)) (zero? (nth out d)))) (range (or dims 0)))
+                "'indexing_maps' do not specify a contracting dimension")))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; map, reduce, transpose, broadcast (LinalgOps.cpp)
+
+(defn- verify-map
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: MapOp::verify
+  [op]
+  (let [ts (vec (asm/op-operand-types op)) ins (group-indices op "inputs") init (first (group-indices op "init"))
+        args (c/entry-block-args (first (asm/op-regions op)))]
+    (when (and init (second (first (asm/op-regions op))))
+      (or (when (not= (inc (count ins)) (count args))
+            (c/op-error op (str "expects number of operands to match the arity of mapper, but got: " (inc (count ins)) " and " (count args))))
+          (some (fn [[a i]] (let [e (c/element-type (nth ts i))]
+                              (when (not= (second a) e)
+                                (c/op-error op (str "expected element type of input " (vu/quoted e) " to match bbArg type " (vu/quoted (second a)))))))
+                (map vector args ins))
+          (let [os (shape-of (nth ts init))]
+            (some (fn [i] (let [s (shape-of (nth ts i))]
+                            (when (and s os (not= s os))
+                              (c/op-error op (str "expected shape of input (" (arr s) ") to match shape of output (" (arr os) ")")))))
+                  ins))))))
+
+(defn- verify-reduce
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: ReduceOp::verify
+  [op]
+  (let [ts (vec (asm/op-operand-types op)) ins (group-indices op "inputs") outs (group-indices op "inits")
+        nin (num-inputs op) dims (c/array-values (c/get-attr op "dimensions"))]
+    (cond
+      (not= (count ins) nin)
+      (c/op-error op (str "expected equal number of inputs and outputs (required by SameVariadicOperandSize), got " nin
+                          " input(s) and " (count outs) " output(s)"))
+      (empty? ins) (c/op-error op "expected at least one input")
+      (not (and dims (every? #(shape-of (nth ts %)) (concat ins outs)))) nil
+      :else
+      (or (some (fn [k] (when (not= (shape-of (nth ts (nth ins k))) (shape-of (nth ts (first ins))))
+                          (c/op-error op (str "expects all inputs to have the same shapes. Shape at input-index " k
+                                              " is not equal to the shape at input-index 0."))))
+                (range 1 nin))
+          (some (fn [k] (when (not= (shape-of (nth ts (nth outs k))) (shape-of (nth ts (first outs))))
+                          (c/op-error op (str "expects all outputs to have the same shapes. Shape at output-index " k
+                                              " is not equal to the shape at output-index 0."))))
+                (range 1 (count outs)))
+          (let [it (nth ts (first ins)) ot (nth ts (first outs)) r (c/rank it)]
+            (or (some (fn [d] (when (or (neg? (long d)) (>= (long d) r))
+                                (c/op-error op (str "dimensions for reduction should be in the range [0, " (dec r) "]."))))
+                      dims)
+                (let [ds (set (map long dims))
+                      reduced (vec (keep-indexed (fn [i x] (when-not (ds (long i)) x)) (shape-of it)))
+                      init-dims (shape-of ot)]
+                  (cond
+                    (not= (count reduced) (c/rank ot))
+                    (c/op-error op (str "number of dimensions after reduction " (count reduced) " doesn't match the init rank " (c/rank ot)))
+                    (not= reduced init-dims)
+                    (c/op-error op (str "init dimensions [" (arr init-dims) "] doesn't match input dimensions after reduction ["
+                                        (arr reduced) "]"))
+                    :else
+                    (let [args (c/entry-block-args (first (asm/op-regions op)))]
+                      (if (not= (count args) (count ts))
+                        (c/op-error op "mismatching number of operands and block arguments")
+                        (or (some (fn [[i a]] (let [e (c/element-type (nth ts i))]
+                                                (when (not= e (second a))
+                                                  (c/op-error op (str "input element type " (vu/quoted e)
+                                                                      " does not match corresponding block argument type " (vu/quoted (second a)))))))
+                                  (map vector ins args))
+                            (some (fn [[i a]] (let [e (c/element-type (nth ts i))]
+                                                (when (not= e (second a))
+                                                  (c/op-error op (str "output element type " (vu/quoted e)
+                                                                      " does not match corresponding block argument type " (vu/quoted (second a)))))))
+                                  (map vector outs (take-last (count outs) args))))))))))))))
+
+(defn- permutation-vector?
+  ;; mlir/lib/Dialect/Utils/IndexingUtils.cpp: isPermutationVector
+  [xs]
+  (let [n (count xs)] (and (every? #(< -1 (long %) n) xs) (= n (count (set xs))))))
+
+(defn- verify-ranks-match
+  ;; mlir/lib/Dialect/Utils/VerificationUtils.cpp: verifyRanksMatch
+  [op a b ^String an ^String bn]
+  (when (and (c/shape a) (c/shape b) (not= (c/rank a) (c/rank b)))
+    (c/op-error op (str an " rank (" (c/rank a) ") does not match " bn " rank (" (c/rank b) ")"))))
+
+(defn- verify-transpose
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: TransposeOp::verify
+  [op]
+  (let [perm (c/array-values (c/get-attr op "permutation")) ts (vec (asm/op-operand-types op))
+        in (nth ts (first (group-indices op "input")) nil) init (nth ts (first (group-indices op "init")) nil)]
+    (when (and perm in init)
+      (if-not (permutation-vector? perm)
+        (c/op-error op "permutation is not valid")
+        (when (and (c/shape in) (c/shape init))
+          (let [r (c/rank in)]
+            (or (verify-ranks-match op in init "input" "init")
+                (when (not= r (count perm))
+                  (c/op-error op (str "size of permutation " (count perm) " does not match the argument rank " r)))
+                (let [is (shape-of in) os (shape-of init)]
+                  (some (fn [i] (let [a (nth is (nth perm i)) b (nth os i)]
+                                  (when (not= a b)
+                                    (c/op-error op (str "dim(result, " i ") = " b " doesn't match dim(input, permutation[" i "]) = " a)))))
+                        (range r))))))))))
+
+(defn- verify-broadcast
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: BroadcastOp::verify
+  [op]
+  (let [dims (c/array-values (c/get-attr op "dimensions")) ts (vec (asm/op-operand-types op))
+        in (nth ts (first (group-indices op "input")) nil) init (nth ts (first (group-indices op "init")) nil)]
+    (when (and dims (shape-of in) (shape-of init))
+      (let [ir (c/rank in) r (c/rank init) is (shape-of in) os (shape-of init)]
+        (if (not= (+ ir (count dims)) r)
+          (c/op-error op (str "input rank plus added dimensions does not match init rank. input rank: " ir ", dimensions size: "
+                              (count dims) ", init rank: " r))
+          (or (some (fn [[idx d]] (when (or (neg? (long d)) (>= (long d) r))
+                                    (c/op-error op (str "dimension " idx " is out of range. expected range: [0, " (dec r) "], got: " d))))
+                    (map-indexed vector dims))
+              (let [dm (vec (remove (set (map long dims)) (range r)))]
+                (some (fn [[ii oi]] (let [a (nth is ii nil) b (nth os oi)]
+                                      (when (and a (not= a b))
+                                        (c/op-error op (str "input dim " ii " should match init dim " oi ". input: " a ", init: " b)))))
+                      (map-indexed vector dm)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; softmax and the Winograd transforms (LinalgOps.cpp)
+
+(defn- compatible-shapes?
+  ;; mlir/lib/IR/TypeUtilities.cpp: verifyCompatibleShape(ArrayRef<int64_t>, ArrayRef<int64_t>)
+  [a b]
+  (and (= (count a) (count b)) (every? true? (map (fn [x y] (or (dyn? x) (dyn? y) (= x y))) a b))))
+
+(defn- verify-softmax
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: SoftmaxOp::verify
+  [op]
+  (let [[it ot] (asm/op-operand-types op) is (shape-of it) os (shape-of ot) d (c/int-value (c/get-attr op "dimension"))]
+    (when (and is os)
+      (cond (not (compatible-shapes? is os)) (c/op-error op "incompatible output shape")
+            (and d (or (neg? (long d)) (>= (long d) (count is)))) (c/op-error op "incorrect dimension specified")))))
+
+(defn- fmr
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: getFmrFromWinogradConv2DFmr (WinogradConv2DFmr: F_2_3 0, F_4_3 1, F_2_5
+  ;; 2)
+  [op]
+  (get {0 [2 3] 1 [4 3] 2 [2 5]} (some-> (c/int-value (c/get-attr op "fmr")) long)))
+
+(defn- verify-winograd-filter
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: WinogradFilterTransformOp::verify (filter F, H, W, C at 0..3)
+  [op]
+  (let [[ft ot] (asm/op-operand-types op) fs (shape-of ft) os (shape-of ot) [m r] (fmr op)]
+    (when (and m (= 4 (count fs)) os)
+      (let [m (long m) r (long r) fh (long (nth fs 1)) fw (long (nth fs 2))]
+        (cond (and (not= fh r) (not= fh 1)) (c/op-error op "expect filter height either equals to r or 1")
+              (and (not= fw r) (not= fw 1)) (c/op-error op "expect filter width either equals to r or 1")
+              (and (= fh 1) (= fw 1)) (c/op-error op "expect either filter height or width equals to r")
+              (not (compatible-shapes? [(if (= fh r) (+ m r -1) 1) (if (= fw r) (+ m r -1) 1) (nth fs 3) (nth fs 0)] os))
+              (c/op-error op "the output shape is not expected"))))))
+
+(defn- verify-winograd-input
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: WinogradInputTransformOp::verify (input N, H, W, C at 0..3; output
+  ;; alphaH, alphaW, tileH, tileW, N, C)
+  [op]
+  (let [[it ot] (asm/op-operand-types op) is (shape-of it) os (shape-of ot) [m r] (fmr op)]
+    (when (and m (= 4 (count is)) (= 6 (count os)))
+      (let [m (long m) r (long r) ih (long (nth is 1)) iw (long (nth is 2)) tile (+ m r -1)
+            left (not= (long (nth os 0)) 1) right (not= (long (nth os 1)) 1)
+            [ah th] (if (dyn? ih) [tile k-dynamic] [(if left tile 1) (if left (quot (- ih (dec r)) m) ih)])
+            [aw tw] (if (dyn? iw) [tile k-dynamic] [(if right tile 1) (if right (quot (- iw (dec r)) m) iw)])]
+        (when-not (compatible-shapes? [ah aw th tw (nth is 0) (nth is 3)] os)
+          (c/op-error op "the output shape is not expected"))))))
+
+(defn- verify-winograd-output
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: WinogradOutputTransformOp::verify (value alphaH, alphaW, tileH, tileW, N,
+  ;; F; output N, H, W, F)
+  [op]
+  (let [[vt ot] (asm/op-operand-types op) vs (shape-of vt) os (shape-of ot) [m r] (fmr op)]
+    (when (and m (= 6 (count vs)) (= 4 (count os)))
+      (let [m (long m) r (long r) vh (long (nth vs 0)) vw (long (nth vs 1)) th (long (nth vs 2)) tw (long (nth vs 3))
+            left (not= vh 1) right (not= vw 1)]
+        (or (when (and (not (or (dyn? vh) (dyn? th))) (not= vh (if left (+ m r -1) 1)))
+              (c/op-error op "expect input height equals to input tile size"))
+            (when (and (not (or (dyn? vw) (dyn? tw))) (not= vw (if right (+ m r -1) 1)))
+              (c/op-error op "expect input width equals to input tile size"))
+            (let [h (if (or (dyn? vh) (dyn? th)) k-dynamic (* (if left m 1) th))
+                  w (if (or (dyn? vw) (dyn? tw)) k-dynamic (* (if right m 1) tw))]
+              (when-not (compatible-shapes? [(nth vs 4) h w (nth vs 5)] os)
+                (c/op-error op "the output shape is not expected"))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; pack and unpack (LinalgOps.cpp)
+
+(defn- mixed-tiles
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: getMixedTilesImpl: [:attr N] for a static tile, [:value V] (V the
+  ;; operand's value) for a dynamic one
+  [op]
+  (let [st (c/array-values (c/get-attr op "static_inner_tiles"))
+        dyn-vals (vu/var-values op "inner_tiles")]
+    (when st
+      (loop [st st k 0 out []]
+        (if-let [s (first st)]
+          (if (= k-dynamic (long s))
+            (recur (rest st) (inc k) (conj out [:value (nth dyn-vals k nil)]))
+            (recur (rest st) k (conj out [:attr (long s)])))
+          out)))))
+
+(defn- apply-permutation "applyPermutationToVector: out[i] = v[perm[i]]." [v perm] (mapv #(nth v %) perm))
+(defn- invert-permutation "invertPermutationVector: inv[perm[i]] = i." [perm]
+  (let [a (long-array (count perm))] (doseq [[i p] (map-indexed vector perm)] (aset a (long p) (long i))) (vec a)))
+
+(defn- divide-ceil-signed ^long [^long a ^long b] (let [q (quot a b)] (if (and (not= 0 (rem a b)) (= (pos? a) (pos? b))) (inc q) q)))
+
+(defn- infer-packed-shape
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: PackOp::inferPackedShape
+  [input tiles inner outer]
+  (let [rs (reduce (fn [rs [i pos]]
+                     (let [x (long (nth rs pos)) t (long (nth tiles i))]
+                       (cond (dyn? x) rs (dyn? t) (assoc rs pos k-dynamic) :else (assoc rs pos (divide-ceil-signed x t)))))
+                   (vec input) (map-indexed vector inner))
+        rs (if (seq outer) (apply-permutation rs outer) rs)]
+    (into rs tiles)))
+
+(defn- invalid-packing-pos?
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: isInvalidPackingPosSpecification
+  [pos ^long rank]
+  (or (> (count pos) rank) (not= (count pos) (count (set pos))) (some #(or (neg? (long %)) (>= (long %) rank)) pos)))
+
+(defn- constant-int
+  ;; mlir/lib/Dialect/Utils/StaticValueUtils.cpp: getConstantIntValue of a tile (an attribute, or a value defined by a
+  ;; constant)
+  [[k v]]
+  (if (= :attr k)
+    v
+    (let [d (vu/defining-op v)]
+      ;; matchPattern(v, m_ConstantInt): a ConstantLike op whose value is an integer attribute
+      (when (and d (asm/op-has-trait? (asm/op-name d) "::mlir::OpTrait::ConstantLike"))
+        (c/int-value (c/get-attr d "value"))))))
+
+(defn- verify-pack-unpack-common
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: commonVerifierPackAndUnPackOp (emitError: the message alone)
+  [op pack?]
+  (let [ts (vec (asm/op-operand-types op))
+        st (nth ts (first (group-indices op "source")) nil) dt (nth ts (first (group-indices op "dest")) nil)
+        tiles (mixed-tiles op) inner (c/array-values (c/get-attr op "inner_dims_pos"))
+        outer (or (c/array-values (c/get-attr op "outer_dims_perm")) [])]
+    (when (and st dt tiles inner)
+      (let [pure-tensor (and (not-any? memref? ts) (some tensor? ts))
+            pure-buffer (and (not-any? tensor? ts) (some memref? ts))
+            nres (count (asm/op-result-types op))]
+        (cond
+          (or (nil? (c/shape st)) (nil? (c/shape dt))) "expected both source and destination to have rank"
+          (and (not pure-buffer) (not pure-tensor)) "mixing tensor and buffer semantics is not allowed"
+          (and pure-tensor (not= 1 nres)) (str "expected 1 result, got " nres)
+          (and pure-buffer (not= 0 nres)) (str "expected 0 results, got " nres)
+          (some (fn [[k v]] (and (= :attr k) (zero? (long v)))) tiles) "invalid zero tile factor"
+          :else
+          (let [unpacked (if pack? st dt) packed (if pack? dt st)
+                urank (c/rank unpacked) prank (c/rank packed) n (count tiles)]
+            (cond
+              (invalid-packing-pos? inner urank) "invalid inner_dims_pos vector"
+              (invalid-packing-pos? outer urank) "invalid outer_dims_perm vector"
+              (and (seq outer) (not= (count outer) urank)) "outer_dims_perm must be a permutation or empty"
+              (> n urank) "tiling factors must be less than or equal to the input rank for pack or output rank for unpack"
+              (not= n (count inner)) "tiling factors must equal the number of dimensions to tile"
+              (not= (+ urank n) prank) (str "packed rank != (unpacked rank + num tiling factors), got " prank " != " (+ urank n))
+              :else
+              (let [static (mapv (fn [[k v]] (if (= :attr k) v k-dynamic)) tiles)
+                    expected (infer-packed-shape (shape-of unpacked) static inner outer)
+                    pshape (shape-of packed)]
+                (or (some (fn [[i [d [k v]]]]
+                            (cond (= :attr k)
+                                  (when (not= (long d) (long v))
+                                    (str "mismatch in inner tile sizes specified and shaped of tiled dimension in the packed type at index "
+                                         i ": got " d " != " v))
+                                  (not (dyn? d))
+                                  (str "mismatch in inner tile sizes specified at index " i ": got static shape " d " but dynamic tile size")))
+                          (map-indexed vector (map vector (take-last n pshape) tiles)))
+                    (when-not (compatible-shapes? expected pshape)
+                      (let [et (c/element-type unpacked) kind (if pure-tensor 'tensor 'memref)]
+                        (str "expected " (vu/quoted (list kind (mapv dim-text expected) et)) " for the packed domain value, got "
+                             (vu/quoted (list kind (mapv dim-text pshape) et))))))))))))))
+
+(defn- require-padding-value?
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: PackOp::requirePaddingValue
+  [input inner output outer tiles]
+  (let [ots (vec (take (count input) output))
+        ots (if (seq outer) (apply-permutation ots (invert-permutation outer)) ots)]
+    (boolean
+     (some (fn [[pos tile]]
+             (let [x (long (nth input pos))]
+               (when-not (dyn? x)
+                 (if-let [c (constant-int tile)]
+                   (and (not= 0 (long c)) (not= 0 (rem x (long c))))
+                   (let [o (long (nth ots pos))] (and (not (dyn? o)) (not= 0 o) (not= 0 (rem x o))))))))
+           (map vector inner tiles)))))
+
+(defn- verify-pack
+  ;; mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: PackOp::verify
+  [op]
+  (or (verify-pack-unpack-common op true)
+      (let [ts (vec (asm/op-operand-types op))
+            st (nth ts (first (group-indices op "source")) nil) dt (nth ts (first (group-indices op "dest")) nil)
+            pv (first (group-indices op "padding_value"))]
+        (when (and st dt (c/shape st) (c/shape dt))
+          (or (when (and pv (not= (nth ts pv) (c/element-type st)))
+                (c/op-error op (str "expected padding_value has " (vu/quoted (c/element-type st)) " but got: " (vu/quoted (nth ts pv)))))
+              (when (and (nil? pv)
+                         (require-padding-value? (shape-of st) (c/array-values (c/get-attr op "inner_dims_pos")) (shape-of dt)
+                                                 (or (c/array-values (c/get-attr op "outer_dims_perm")) []) (mixed-tiles op)))
+                (c/op-error op (str "invalid tile factor or output size provided. Only full tiles are supported when padding_value "
+                                    "is not set"))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; registration: each op's :verify (SingleBlock, the interfaces verified before the regions, verify()) and :verify-regions
+;; (SingleBlockImplicitTerminator, DestinationStyleOpInterface, LinalgStructuredInterface, the contraction interface), in
+;; the op's ODS traits' order
+
+(def ^:private own-verify
+  {"linalg.matmul" verify-matmul
+   "linalg.batch_matmul" #(verify-batch-variant-matmul % batch-matmul-default true)
+   "linalg.batch_reduce_matmul" #(verify-batch-variant-matmul % batch-reduce-matmul-default false)
+   "linalg.contract" verify-contract
+   "linalg.map" verify-map
+   "linalg.reduce" verify-reduce
+   "linalg.transpose" verify-transpose
+   "linalg.broadcast" verify-broadcast})
+
+(def ^:private own-cpp
+  {"linalg.matmul" ["MatmulOp::verify" "verifyExtendedMatmulSemantic" "MatmulOp::isValidLhsRhsBroadcastMap"]
+   "linalg.batch_matmul" ["BatchMatmulOp::verify" "verifyExtendedBatchVariantMatmulSemantic" "verifyOutputMap" "verifyInputMaps"
+                          "BatchMatmulOp::isValidLhsRhsBroadcastMap"]
+   "linalg.batch_reduce_matmul" ["BatchReduceMatmulOp::verify" "verifyExtendedBatchVariantMatmulSemantic" "verifyOutputMap"
+                                 "verifyInputMaps" "BatchReduceMatmulOp::isValidLhsRhsBroadcastMap"]
+   "linalg.contract" ["ContractOp::verify"]
+   "linalg.map" ["MapOp::verify"]
+   "linalg.reduce" ["ReduceOp::verify"]
+   "linalg.transpose" ["TransposeOp::verify"]
+   "linalg.broadcast" ["BroadcastOp::verify"]})
+
+(defn- structured-op-names
+  "Every op of mlir/ods.edn's linalg with LinalgStructuredInterface (generic, the named ops, map, reduce, ...)."
+  []
+  (->> (concat ["linalg.generic" "linalg.matmul" "linalg.batch_matmul" "linalg.batch_reduce_matmul" "linalg.contract"
+                "linalg.elementwise" "linalg.map" "linalg.reduce" "linalg.transpose" "linalg.broadcast"]
+               (map #(str "linalg." %) (keys named-maps)))
+       distinct
+       (filter #(asm/op-has-trait? % "::mlir::linalg::LinalgOp::Trait"))))
+
+(defn- register-structured! [^String nm]
+  (let [fill? (asm/op-has-trait? nm "::mlir::linalg::FillOpInterface::Trait")
+        conv? (asm/op-has-trait? nm "::mlir::linalg::ConvolutionOpInterface::Trait")
+        implicit-terminator? (asm/op-has-trait? nm "::mlir::OpTrait::SingleBlockImplicitTerminator<YieldOp>::Impl")
+        contraction? (asm/op-has-trait? nm "::mlir::linalg::ContractionOpInterface::Trait")
+        own (get own-verify nm)
+        f (fn [op] (or (verify-single-block op)
+                       (when fill? (verify-fill-interface op))
+                       (when conv? (verify-convolution-interface op))
+                       (when own (own op))))
+        g (fn [op] (or (when implicit-terminator? (verify-implicit-terminator op))
+                       (verify-dps op)
+                       (verify-structured op)
+                       (when contraction? (verify-contraction-interface op))))]
+    (vu/port! nm {:verify f :verify-regions g :by "E1e"
+                  :cpp (vec (concat (map #(str "mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: " %) (get own-cpp nm))
+                                    ["mlir/include/mlir/IR/OpDefinition.h: SingleBlock::verifyTrait"
+                                     "mlir/include/mlir/IR/OpDefinition.h: SingleBlockImplicitTerminator::Impl::verifyRegionTrait"
+                                     "mlir/lib/Interfaces/DestinationStyleOpInterface.cpp: detail::verifyDestinationStyleOpInterface"
+                                     "mlir/lib/Interfaces/IndexingMapOpInterface.cpp: IndexingMapOpInterface::verifyImpl"
+                                     "mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp: detail::verifyStructuredOpInterface"]
+                                    (when fill? ["mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp: detail::verifyFillInterface"])
+                                    (when conv? ["mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp: detail::verifyConvolutionInterface"])
+                                    (when contraction? ["mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp: detail::verifyContractionInterface"])))})))
+
+(doseq [nm (structured-op-names)] (register-structured! nm))
+
+;; the test dialect's ops that carry linalg's interfaces (mlir/test/lib/Dialect/Test/TestOps.td: TestLinalgConvOp,
+;; TestLinalgFillOp, TestLinalgConvOpNotLinalgOp, TestLinalgFillOpNotLinalgOp;
+;; Dialect/Linalg/conv-interface-invalid.mlir and
+;; fill-interface-invalid.mlir): their interfaces' verifiers are these
+(doseq [nm ["test.linalg_conv_op" "test.linalg_fill_op"]] (register-structured! nm))
+(vu/port! "test.conv_op_not_linalg_op" {:verify convolution-match :by "E1e"
+                                        :cpp ["mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp: detail::verifyConvolutionInterface"]})
+(vu/port! "test.fill_op_not_linalg_op" {:verify (fn [_] "expected a LinalgOp") :by "E1e"
+                                        :cpp ["mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp: detail::verifyFillInterface"]})
+
+(vu/port! "linalg.yield" {:verify verify-yield :by "E1e"
+                          :cpp ["mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: linalg::YieldOp::verify"
+                                "mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: verifyYield"]})
+(vu/port! "linalg.index" {:verify verify-index :by "E1e" :cpp ["mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: IndexOp::verify"]})
+(vu/port! "linalg.softmax" {:verify verify-softmax :verify-regions verify-dps :by "E1e"
+                            :cpp ["mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: SoftmaxOp::verify"
+                                  "mlir/lib/Interfaces/DestinationStyleOpInterface.cpp: detail::verifyDestinationStyleOpInterface"]})
+(doseq [[nm f cls] [["linalg.winograd_filter_transform" verify-winograd-filter "WinogradFilterTransformOp::verify"]
+                    ["linalg.winograd_input_transform" verify-winograd-input "WinogradInputTransformOp::verify"]
+                    ["linalg.winograd_output_transform" verify-winograd-output "WinogradOutputTransformOp::verify"]]]
+  (vu/port! nm {:verify f :verify-regions verify-dps :by "E1e"
+                :cpp [(str "mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: " cls)
+                      "mlir/lib/Interfaces/DestinationStyleOpInterface.cpp: detail::verifyDestinationStyleOpInterface"]}))
+(vu/port! "linalg.pack" {:verify verify-pack :verify-regions verify-dps :by "E1e"
+                         :cpp ["mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: PackOp::verify"
+                               "mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: commonVerifierPackAndUnPackOp"
+                               "mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: PackOp::requirePaddingValue"
+                               "mlir/lib/Interfaces/DestinationStyleOpInterface.cpp: detail::verifyDestinationStyleOpInterface"]})
+(vu/port! "linalg.unpack" {:verify #(verify-pack-unpack-common % false) :verify-regions verify-dps :by "E1e"
+                           :cpp ["mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: UnPackOp::verify"
+                                 "mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: commonVerifierPackAndUnPackOp"
+                                 "mlir/lib/Interfaces/DestinationStyleOpInterface.cpp: detail::verifyDestinationStyleOpInterface"]})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the verifier's side effect on the YAML ops (queue 633, E1i): mlir-linalg-ods-yaml-gen.cpp's structuredOpIndexingMapsFormat
+;; (:623-637 at the pin), a static op's getIndexingMaps: `linalg.memoized_indexing_maps` read first (getAttrOfType<ArrayAttr>:
+;; any array attribute is the answer), else the static maps built, their symbols bound and simplified, set on the op as a
+;; discardable attribute (getOperation()->setAttr) and returned. verifyStructuredOpInterface (LinalgInterfaces.cpp:1323-1343)
+;; asks every structured op's maps (IndexingMapOpInterface::verifyImpl, getMatchingIndexingMap), so every static YAML op of IR
+;; that verifies holds the attribute when mlir-opt prints it: the generic print shows it, the named ops' custom print elides it
+;; (printNamedStructuredOp's elidedAttrs). The rank polymorphic ops (rankPolyStructuredOpIndexingMapsFormat) memoize nothing.
+
+(def ^:private memo-key (b/key-form "linalg.memoized_indexing_maps"))
+
+(defn- set-discardable
+  "Operation::setAttr of a discardable attribute: the op form with `k` -> `v` in its :attrs (added after :succ, :props and
+  :regions when the op has none), its metadata kept."
+  [op k v]
+  (let [kvs (partition 2 (drop 4 op))
+        body (if (some #(= :attrs (first %)) kvs)
+               (mapcat (fn [[kk vv]] [kk (if (= kk :attrs) (assoc vv k v) vv)]) kvs)
+               (let [[before after] (split-with #(contains? #{:succ :props :regions} (first %)) kvs)]
+                 (concat (apply concat before) [:attrs {k v}] (apply concat after))))]
+    (with-meta (apply list (concat (take 4 op) body)) (meta op))))
+
+(defn memoize-indexing-maps
+  "A static YAML named op as its verification leaves it (structuredOpIndexingMapsFormat's getIndexingMaps): with
+  `linalg.memoized_indexing_maps`, unless it holds an array attribute already or its maps cannot be bound (an index attribute
+  missing its values: the op's own verify, verifyIndexingMapRequiredAttributes, rejects it first)."
+  [op]
+  (let [cfg (get named-maps (subs (asm/op-name op) (count "linalg.")))]
+    (if (or (empty? (:iterators cfg)) (vector? (c/get-attr op "linalg.memoized_indexing_maps")))
+      op
+      (let [ms (mapv #(bind-symbols op % (:index-attrs cfg)) (:maps cfg))]
+        (if (every? some? ms) (set-discardable op memo-key ms) op)))))
+
+(doseq [[nm cfg] named-maps :when (seq (:iterators cfg))]
+  (asm/register-verify-effect! (str "linalg." nm) memoize-indexing-maps))

@@ -1,0 +1,69 @@
+(ns arbace.repr.mlir.full
+  "repr/mlir's mode :full (doc/mlir/SPEC.md §6): a section's text kept beside its forms, so that the forms and the layer
+  print back the original byte for byte, as repr/llvm's and repr/wasm's :full do. The layer is kept item by item (the
+  printer's items, arbace.repr.mlir.print; their spans recorded by the reader): for each item what the canonical generic
+  print does not write, its gap before it (white space, comments, blank lines, the RUN and CHECK lines) when it is not
+  the canonical layout's, and its text when its spelling is not the printer's (a custom spacing, a hexadecimal integer,
+  a quoted name, an alias's use where the printer would write..., the attributes in another order, `%r:1`, a comment
+  inside the item), the text with the hash of the item's canonical print: an item whose form changed since (an edited
+  `.ae`) prints canonically, and a section whose item count changed prints canonically whole, its first gap kept.
+  A layer is {:items [E ...] :end S :ops F}: an E an item, nil (canonical), the gap alone (a string) or [GAP TEXT HASH] (GAP nil
+  when canonical); :end the text after the last item when not the canonical newline; :ops (ML4) how each op was written, in
+  pre-order, `c` in its custom form, `i` not at all (an implicit terminator), `g` generic, absent when every op is generic:
+  the items are those of the ops as written (arbace.repr.mlir.asm's section-items)."
+  (:require [arbace.repr.mlir.print :as p]
+            [arbace.repr.mlir.asm :as asm]))
+
+(set! *warn-on-reflection* true)
+
+(defn- h ^long [^String s] (long (.hashCode s)))
+
+(defn layer
+  "The layer of section text `s` read into `forms` with the items' spans `spans`."
+  [^String s forms spans]
+  (let [flags (asm/op-flags forms)
+        items (asm/section-items forms (or flags ""))]
+    (when-not (= (count items) (count spans))
+      (throw (ex-info (str "repr/mlir :full: " (count spans) " spans read, " (count items) " items printed")
+                      {:mlir/internal :item-count})))
+    (let [entries (loop [i 0 prev 0 out []]
+                    (if (= i (count items))
+                      out
+                      (let [[d ct] (items i)
+                            [a e] (spans i)
+                            gap (subs s prev a)
+                            txt (subs s a e)
+                            g (when-not (= gap (p/canonical-gap i d)) gap)]
+                        (recur (inc i) (long e)
+                               (conj out (cond (not= txt ct) [g txt (h ct)]
+                                               g g
+                                               :else nil))))))
+          last-end (if (seq spans) (long (second (peek spans))) 0)
+          end (subs s last-end)]
+      (cond-> {:items (if (every? nil? entries) [] entries)}
+        (not= end (p/canonical-end items)) (assoc :end end)
+        flags (assoc :ops flags)))))
+
+(defn print-full
+  "The text of `forms` with their `layer` (nil: the canonical print)."
+  ^String [forms lay]
+  (let [items (asm/section-items forms (or (:ops lay) ""))
+        es (:items lay)
+        es (cond (empty? es) (vec (repeat (count items) nil))
+                 (= (count es) (count items)) es
+                 ;; the item count changed: canonical whole, the first gap kept
+                 :else (into [(let [e (first es)] (if (vector? e) (first e) e))] (repeat (dec (count items)) nil)))
+        sb (StringBuilder.)]
+    (doseq [[i [d ct]] (map-indexed vector items)]
+      (let [e (es i)
+            gap (cond (string? e) e (vector? e) (or (first e) (p/canonical-gap i d)) :else (p/canonical-gap i d))
+            txt (if (and (vector? e) (= (nth e 2) (h ct))) (second e) ct)]
+        (.append sb ^String gap) (.append sb ^String txt)))
+    (.append sb ^String (if (contains? lay :end) (:end lay) (p/canonical-end items)))
+    (.toString sb)))
+
+(defn stats
+  "[items-with-an-entry gaps texts] of a layer."
+  [lay]
+  (let [es (:items lay)]
+    [(count (remove nil? es)) (count (filter #(or (string? %) (and (vector? %) (first %))) es)) (count (filter vector? es))]))

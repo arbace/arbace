@@ -1,0 +1,206 @@
+(ns arbace.mlir.directive
+  "mlir-tblgen --gen-directive-decl (doc/mlir/ODS.md, ML2 follow-up of queue 631): a port of
+  mlir/tools/mlir-tblgen/DirectiveCommonGen.cpp (emitDecls) at llvm-project 23.1.5, over the records of
+  llvm/include/llvm/Frontend/{OpenMP/OMP.td,OpenACC/ACC.td} that arbace.asm.tablegen's faithful evaluator makes. It makes the
+  text of mlir/Dialect/OpenMP/OmpCommon.td and mlir/Dialect/OpenACC/AccCommon.td (CMake: `mlir_tablegen(OmpCommon.td
+  --gen-directive-decl --directives-dialect=OpenMP)`), which OpenMPEnums.td and OpenACCOps.td include. The wrappers
+  Clause, EnumVal and BaseRecord are llvm/include/llvm/TableGen/DirectiveEmitter.h's."
+  (:require [arbace.asm.tablegen :as tg]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+;; Record::getValueAs*: a value that is not set, or of another kind, is a fatal error
+
+(defn- field [r ^String n]
+  (if-let [e (.get ^java.util.Map (tg/est r :vals) n)]
+    (nth e 2)
+    (throw (ex-info (str "Record `" (tg/ename r) "' does not have a field named `" n "'!") {}))))
+
+(defn- value-as-string ^String [r ^String n]
+  (let [v (field r n)]
+    (if (tg/strinit? v) (tg/sval v)
+        (throw (ex-info (str "Record `" (tg/ename r) "', field `" n "' does not have a string initializer!") {})))))
+
+(defn- value-as-bit [r ^String n]
+  (let [v (field r n)]
+    (cond (boolean? v) v
+          (integer? v) (not (zero? (long v)))
+          :else (throw (ex-info (str "Record `" (tg/ename r) "', field `" n "' does not have a bit initializer!") {})))))
+
+(defn- value-as-int ^long [r ^String n]
+  (let [v (field r n)]
+    (if (integer? v) (long v)
+        (throw (ex-info (str "Record `" (tg/ename r) "', field `" n "' does not have an int initializer!") {})))))
+
+(defn- value-as-list-of-defs [r ^String n]
+  (let [v (field r n)]
+    (if (and (vector? v) (every? tg/erec? v)) v
+        (throw (ex-info (str "Record `" (tg/ename r) "', field `" n "' does not have a list of defs initializer!") {})))))
+
+;; StringRef::compare_numeric (a run of digits on both sides compares by length, then by digits), RecordKeeper's LessRecord
+
+(defn- digit? [c] (and (>= (int c) 48) (<= (int c) 57)))
+
+(defn compare-numeric
+  "StringRef::compare_numeric: -1, 0 or 1."
+  [^String a ^String b]
+  (let [na (.length a) nb (.length b) e (min na nb)]
+    (loop [i 0]
+      (if (= i e)
+        (cond (= na nb) 0 (< na nb) -1 :else 1)
+        (let [ca (.charAt a i) cb (.charAt b i)]
+          (if (and (digit? ca) (digit? cb))
+            (let [j (loop [j (inc i)]
+                      (let [ld (and (< j na) (digit? (.charAt a j)))
+                            rd (and (< j nb) (digit? (.charAt b j)))]
+                        (cond (not= ld rd) [:differ (if rd -1 1)]
+                              (not rd) j
+                              :else (recur (inc j)))))]
+              (if (vector? j)
+                (second j)
+                (let [c (compare (subs a i j) (subs b i j))]
+                  (if (not (zero? c)) (if (neg? c) -1 1) (recur (long j))))))
+            (if (not= ca cb) (if (< (int ca) (int cb)) -1 1) (recur (inc i)))))))))
+
+(defn all-derived-definitions
+  "RecordKeeper::getAllDerivedDefinitions(CLASS): the named and anonymous defs that derive from the class, sorted by
+  LessRecord."
+  [w ^String cls]
+  (when-not (contains? (:classes w) cls)
+    (throw (ex-info (str "The class '" cls "' is not defined\n") {})))
+  (->> (vals (:defs w))
+       (filter (fn [r] (some #(= cls (tg/ename %)) (tg/eget-supers r))))
+       (sort (fn [a b] (compare-numeric (tg/ename a) (tg/ename b))))
+       vec))
+
+;; DirectiveEmitter.h's BaseRecord: the name of a clause value
+
+(defn- spelling-for-identifier
+  "The first of the spellings with the least minVersion (`<` strict: the first of the oldest)."
+  ^String [r]
+  (loop [[s & more] (value-as-list-of-defs r "spellings") best "not found" best-min Integer/MAX_VALUE]
+    (if (nil? s)
+      best
+      (let [mn (value-as-int s "minVersion")]
+        (if (< mn best-min)
+          (recur more (value-as-string s "spelling") mn)
+          (recur more best best-min))))))
+
+(defn- snake-name ^String [^String n] (.replace n \space \_))
+
+(defn- formatted-name
+  "BaseRecord::getFormattedName: the `name` field when it is set to a string, else the identifier spelling; whitespace as `_`."
+  ^String [r]
+  (let [v (field r "name")]
+    (snake-name (if (tg/strinit? v) (tg/sval v) (spelling-for-identifier r)))))
+
+(defn- to-lower ^String [^String s] (let [sb (StringBuilder.)] (dotimes [i (.length s)] (let [c (.charAt s i)] (.append sb (if (<= 65 (int c) 90) (char (+ (int c) 32)) c)))) (str sb)))
+(defn- to-upper-char [c] (if (<= 97 (int c) 122) (char (- (int c) 32)) c))
+
+(defn emit-decls
+  "DirectiveCommonGen.cpp's emitDecls: the text for DIALECT (`OpenMP`, `OpenACC`) from the world W of OMP.td or ACC.td."
+  ^String [w ^String dialect]
+  (when (empty? dialect)
+    (throw (ex-info "a dialect must be selected for the directives via '--directives-dialect'" {})))
+  (let [langs (all-derived-definitions w "DirectiveLanguage")
+        _ (when (empty? langs) (throw (ex-info "DirectiveLanguage missing." {})))
+        ns (value-as-string (first langs) "cppNamespace")
+        os (StringBuilder.)]
+    (doseq [c (all-derived-definitions w "Clause")]
+      (let [vals (value-as-list-of-defs c "allowedClauseValues")]
+        (when (seq vals)
+          (let [enum-name (value-as-string c "enumClauseValue")
+                _ (when (empty? enum-name) (throw (ex-info "enumClauseValue field not set." {})))
+                defs (vec
+                      (keep-indexed
+                       (fn [i v]
+                         (when (value-as-bit v "isUserValue")
+                           (let [name (formatted-name v)
+                                 low (to-lower name)
+                                 val-name (str (to-upper-char (.charAt low 0)) (subs low 1))
+                                 cv-def (str enum-name name)]
+                             (.append os (str "def " cv-def " : I32EnumAttrCase<\"" val-name "\", " i ", \"" name "\">;\n"))
+                             cv-def)))
+                       vals))]
+            (.append os (str "def " enum-name ": I32EnumAttr<\n"))
+            (.append os (str "  \"Clause" enum-name "\",\n"))
+            (.append os (str "  \"" enum-name " Clause\",\n"))
+            (.append os (str "  [" (str/join ", " defs) "]> {\n"))
+            (.append os (str "    let cppNamespace = \"::mlir::" ns "\";\n"))
+            (.append os "    let genSpecializedAttr = 0;\n")
+            (.append os "}\n")
+            (.append os (str "def " enum-name "Attr : EnumAttr<" dialect "_Dialect, " enum-name ", \"" (to-lower enum-name) "\">;\n"))))))
+    (str os)))
+
+(defn generate
+  "The text of DIALECT's common .td: FILE (OMP.td or ACC.td, a path relative to an INCLUDE-DIRS directory) read by the
+  faithful evaluator, emitDecls over its records."
+  ^String [^String file include-dirs ^String dialect]
+  (emit-decls (tg/read-td file include-dirs) dialect))
+
+(def ^:private sources
+  "The two directive languages: [DIALECT TD OUT-FILE], TD relative to llvm/include."
+  [["OpenMP" "llvm/Frontend/OpenMP/OMP.td" "mlir/Dialect/OpenMP/OmpCommon.td"]
+   ["OpenACC" "llvm/Frontend/OpenACC/ACC.td" "mlir/Dialect/OpenACC/AccCommon.td"]])
+
+(defn- sha256 ^String [^String text]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes text java.nio.charset.StandardCharsets/UTF_8))]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d))))
+
+(defn- edit-once ^String [^String text ^String from ^String to what]
+  (let [i (.indexOf text from)]
+    (when (or (neg? i) (not= i (.lastIndexOf text from)))
+      (throw (ex-info (str what ": the control's :from is not in it exactly once: " (pr-str from)) {})))
+    (str (subs text 0 i) to (subs text (+ i (count from))))))
+
+(defn digests
+  "{DIALECT SHA-256} of the text generated for each language from INCLUDE-DIR."
+  [^String include-dir]
+  (into (sorted-map) (for [[d td _] sources] [d (sha256 (generate td [include-dir] d))])))
+
+(defn check
+  "The generated texts' SHA-256 against RECORD (an EDN map DIALECT -> digest), then the negative controls of CONTROLS (EDN
+  vector of {:name :dialect :from :to}): the language's TD copied into WORK/NAME with :from replaced by :to, the text
+  generated from there, its digest must differ from the record's; and each language's text judged against the other's
+  digest must differ too. True when the record holds and every control fails as it must."
+  [^String record ^String controls ^String work ^String include-dir]
+  (let [rec (read-string (slurp-text record))
+        got (digests include-dir)
+        ok (atom true)]
+    (doseq [[d g] got]
+      (if (= g (get rec d))
+        (println (str "repr-mlir ods directive: " d "'s common .td is the record's (" g ")"))
+        (do (reset! ok false) (println (str "repr-mlir ods directive: " d "'s common .td DIFFERS from the record's: " g " against " (get rec d))))))
+    (doseq [{:keys [name dialect from to]} (read-string (slurp-text controls))]
+      (let [td (some (fn [[d t _]] (when (= d dialect) t)) sources)
+            dir (str work "/" name)
+            _ (spit-text (str dir "/" td) (edit-once (slurp-text (str include-dir "/" td)) from to (str "control " name)))
+            g (sha256 (generate td [dir include-dir] dialect))]
+        (if (= g (get rec dialect))
+          (do (reset! ok false) (println (str "repr-mlir ods directive: control " name ": the text made with " td " edited is the record's, NOT a failure")))
+          (println (str "repr-mlir ods directive: control " name ": the text made with " td " edited differs, as it must")))))
+    (let [[[d1 g1] [d2 g2]] (seq got)]
+      (if (or (= g1 (get rec d2)) (= g2 (get rec d1)))
+        (do (reset! ok false) (println "repr-mlir ods directive: control cross: a language's text equals the other's record, NOT a failure"))
+        (println (str "repr-mlir ods directive: control cross: " d1 "'s text against " d2 "'s record differs, as it must"))))
+    @ok))
+
+(defn -main
+  "generate DIALECT FILE OUT INCLUDE-DIR...: the text written to OUT (stdout when OUT is `-`);
+  record RECORD INCLUDE-DIR: the digests written to RECORD; check RECORD CONTROLS WORK INCLUDE-DIR: check."
+  [& args]
+  (case (first args)
+    "record" (let [[_ record dir] args] (spit-text record (str ";; test/mlir/directive-gen.sha256: SHA-256 of OmpCommon.td and AccCommon.td as arbace.mlir.directive makes them (bin/repr-mlir ods directive --record)\n" (pr-str (digests dir)) "\n")) (flush) (System/exit 0))
+    "check" (let [[_ record controls work dir] args] (System/exit (if (check record controls work dir) 0 1)))
+    (let [[dialect file out & dirs] args
+          text (generate file dirs dialect)]
+      (if (= out "-") (print text) (spit-text out text))
+      (flush)
+      (System/exit 0))))

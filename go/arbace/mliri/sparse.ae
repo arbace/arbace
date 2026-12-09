@@ -1,0 +1,812 @@
+(in-ns 'go.arbace.mliri) ^{:go/comments [[9 1 "// Sparse tensors (queue 633, N5; doc/mlir/MLIRI.md §4, \"SparseTensor\"): a tensor whose type carries a"] [10 1 "// #sparse_tensor.encoding holds its storage as SparseTensorStorage.h at llvmorg-23.1.5 lays it out (positions and"] [11 1 "// coordinates per level, the values), built from level-ordered elements by fromCOO, its port; every op reads that storage."] [13 1 "// lvlKind is a level's format (SparseTensorEnums' LevelFormat)."] [30 16 "// structured[N, M]"] [38 1 "// lvlExpr is a level's expression of the dimensions: d, d floordiv K or d mod K."] [41 11 "// 0, 'f' (floordiv), 'm' (mod)"] [45 1 "// spSlice is a dimension's #sparse_tensor<slice(offset, size, stride)> (-1: dynamic, `?`)."] [48 1 "// spEnc is a parsed #sparse_tensor.encoding."] [55 23 "// 0: index"] [62 1 "// the negative controls (Options' SparseDense, SparseDisj)"] [65 1 "// encOf is a tensor type's sparse encoding, or nil."] [83 1 "// encLexer is a tiny tokenizer over the encoding's text (comments dropped)."] [167 1 "// angleText is the text up to the matching '>' (after a '<')."] [205 4 "// a typed literal: VALUE : TYPE"] [237 1 "// parseEncMap reads `[symbols] (d0[: slice], ...) -> (expr : lvltype, ...)`."] [360 1 "// lvlSizes are the level sizes of dimension sizes."] [376 1 "// toLvl maps dimension coordinates to level coordinates."] [390 1 "// toDim maps level coordinates back to dimension coordinates."] [416 1 "// SpTensor is a sparse tensor's value: its storage (SparseTensorStorage's positions, coordinates and values)."] [418 15 "// the tensor type, its encoding E"] [425 14 "// tensor.empty's or bufferization.alloc_tensor's (it \"materializes\" into a kernel: CodegenEnv's isMaterializing)"] [428 24 "// the stored values' indices by linearized level coordinates (lookup)"] [429 2 "// batch levels (the leading ones): each batch's storage of the other levels, every batch of the same lengths (the"] [430 2 "// codegen's assumption, SparseAssembleOpConverter's FIXME): PosB, CrdB and ValB are a batch's lengths"] [452 1 "// spEl is an element at level coordinates."] [465 1 "// spLess orders elements lexicographically by level coordinates."] [475 1 "// newSparse builds a sparse tensor of type t with dimension sizes dims from level elements (SparseTensorCOO's sort, then"] [476 1 "// fromCOO): sorted lexicographically by level coordinates unless a level is unordered (insertion order kept)."] [515 2 "// each batch built alone, then concatenated"] [635 1 "// finish builds the storage of the pending insertions (tensor.insert, a kernel's output) into the stored elements."] [641 2 "// later insertions replace earlier ones at the same coordinates"] [669 1 "// lcKey linearizes level coordinates."] [683 1 "// walk visits the stored values in storage order: the level coordinates (reused: copy to keep) and the value's index."] [743 1 "// elements are the stored values at their level coordinates, in storage order."] [752 1 "// walkRaw is walk without the pending insertions (finish's own use)."] [760 1 "// dimEntries are the stored values at their dimension coordinates, in storage order."] [773 1 "// insert adds a value at dimension coordinates (applied by finish)."] [781 1 "// clone is an independent copy (tensors are values)."] [801 1 "// lookup is the value at dimension coordinates and whether it is stored."]] :go/pos {:name [1 9] :package [1 1]} :go/semis [[75 30] [302 20] [307 20] [314 23] [340 25] [438 12] [438 22] [519 13] [519 21] [528 19] [528 26] [537 13] [537 20] [593 16] [593 23] [609 21] [609 32] [614 21] [614 34] [626 22] [626 33] [656 21] [701 22] [701 30] [706 25] [706 45] [711 27] [711 49] [719 29] [719 83] [730 19] [730 36] [732 13] [732 23] [735 13] [735 20] [809 35]]} (go/file "sparse.go" :imports [
+
+
+    ^{:go/apos {1 [4 2]} :go/pos {:lparen [3 8] :rparen [7 1] :tok-pos [3 1]}} [sort "sort"]
+    ^{:go/apos {1 [5 2]}} [strconv "strconv"]
+    ^{:go/apos {1 [6 2]}} [strings "strings"]])
+
+
+;; Sparse tensors (queue 633, N5; doc/mlir/MLIRI.md §4, "SparseTensor"): a tensor whose type carries a
+;; #sparse_tensor.encoding holds its storage as SparseTensorStorage.h at llvmorg-23.1.5 lays it out (positions and
+;; coordinates per level, the values), built from level-ordered elements by fromCOO, its port; every op reads that storage.
+
+
+^{:go/pos {:doc [13 1] :tok-pos [14 1]}} (go/type ^{:go/pos {:name-pos [14 6]}} lvlKind "lvlKind is a level's format (SparseTensorEnums' LevelFormat).\n" ^{:go/pos {:name-pos [14 14]}} uint8)
+
+^{:go/pos {:lparen [16 7] :rparen [23 1] :tok-pos [16 1]}} (go/const
+  [^{:tag ^{:go/pos {:name-pos [17 10]}} lvlKind :val 0 :go/pos {:name-pos [17 2]}} lkDense ^{:go/pos {:name-pos [17 20]}} iota]
+  [^{:val 1 :go/pos {:name-pos [18 2]}} lkBatch]
+  [^{:val 2 :go/pos {:name-pos [19 2]}} lkCompressed]
+  [^{:val 3 :go/pos {:name-pos [20 2]}} lkLoose]
+  [^{:val 4 :go/pos {:name-pos [21 2]}} lkSingleton]
+  [^{:val 5 :go/pos {:name-pos [22 2]}} lkNofM])
+
+
+^{:go/pos {:tok-pos [25 1]}} (go/type ^{:go/pos {:name-pos [25 6]}} lvlType ^{:go/pos {:lbrace [25 21] :rbrace [31 1] :struct [25 14]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [26 10]}} lvlKind :go/pos {:name-pos [26 2]}} K
+    ^{:tag ^{:go/pos {:name-pos [27 10]}} bool :go/pos {:name-pos [27 2]}} Unique
+    ^{:tag ^{:go/pos {:name-pos [28 10]}} bool :go/pos {:name-pos [28 2]}} Ordered
+    ^{:tag ^{:go/pos {:name-pos [29 10]}} bool :go/pos {:name-pos [29 2]}} SoA
+    ^{:tag ^{:go/pos {:name-pos [30 10]}} int64 :go/pos {:name-pos [30 2]}} N ^{:tag ^{:go/pos {:name-pos [30 10]}} int64 :go/pos {:name-pos [30 5]}} M)) ; structured[N, M]
+
+
+^{:go/pos {:func [33 1] :lbrace [33 33] :rbrace [33 80] :return [33 35]}} (go/method ^{:go/pos {:name-pos [33 18]}} withPos ^{:tag ^{:go/pos {:name-pos [33 28]}} bool :go/pos {:closing [33 26] :opening [33 25] :recv-closing [33 16] :recv-opening [33 6]}} [^{:tag ^{:go/pos {:name-pos [33 9]}} lvlType :go/pos {:name-pos [33 7]}} l] ^{:go/pos {:op-pos [33 62]}} (or ^{:go/pos {:op-pos [33 46]}} (== ^{:go/pos {:dot [33 43] :name-pos [33 44]}} (.-K ^{:go/pos {:name-pos [33 42]}} l) ^{:go/pos {:name-pos [33 49]}} lkCompressed) ^{:go/pos {:op-pos [33 69]}} (== ^{:go/pos {:dot [33 66] :name-pos [33 67]}} (.-K ^{:go/pos {:name-pos [33 65]}} l) ^{:go/pos {:name-pos [33 72]}} lkLoose)))
+^{:go/pos {:func [34 1] :lbrace [34 33] :rbrace [36 1] :return [35 2]}} (go/method ^{:go/pos {:name-pos [34 18]}} withCrd ^{:tag ^{:go/pos {:name-pos [34 28]}} bool :go/pos {:closing [34 26] :opening [34 25] :recv-closing [34 16] :recv-opening [34 6]}} [^{:tag ^{:go/pos {:name-pos [34 9]}} lvlType :go/pos {:name-pos [34 7]}} l]
+  ^{:go/ops [[35 29] [35 47] [35 69]] :go/pos {:op-pos [35 69]}} (or ^{:go/pos {:op-pos [35 13]}} (== ^{:go/pos {:dot [35 10] :name-pos [35 11]}} (.-K ^{:go/pos {:name-pos [35 9]}} l) ^{:go/pos {:name-pos [35 16]}} lkCompressed) ^{:go/pos {:op-pos [35 36]}} (== ^{:go/pos {:dot [35 33] :name-pos [35 34]}} (.-K ^{:go/pos {:name-pos [35 32]}} l) ^{:go/pos {:name-pos [35 39]}} lkLoose) ^{:go/pos {:op-pos [35 54]}} (== ^{:go/pos {:dot [35 51] :name-pos [35 52]}} (.-K ^{:go/pos {:name-pos [35 50]}} l) ^{:go/pos {:name-pos [35 57]}} lkSingleton) ^{:go/pos {:op-pos [35 76]}} (== ^{:go/pos {:dot [35 73] :name-pos [35 74]}} (.-K ^{:go/pos {:name-pos [35 72]}} l) ^{:go/pos {:name-pos [35 79]}} lkNofM)))
+
+
+
+^{:go/pos {:doc [38 1] :tok-pos [39 1]}} (go/type ^{:go/pos {:name-pos [39 6]}} lvlExpr "lvlExpr is a level's expression of the dimensions: d, d floordiv K or d mod K.\n" ^{:go/pos {:lbrace [39 21] :rbrace [43 1] :struct [39 14]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [40 6]}} int :go/pos {:name-pos [40 2]}} Dim
+    ^{:tag ^{:go/pos {:name-pos [41 6]}} byte :go/pos {:name-pos [41 2]}} Op ; 0, 'f' (floordiv), 'm' (mod)
+    ^{:tag ^{:go/pos {:name-pos [42 6]}} int64 :go/pos {:name-pos [42 2]}} K))
+
+
+
+^{:go/pos {:doc [45 1] :tok-pos [46 1]}} (go/type ^{:go/pos {:name-pos [46 6]}} spSlice "spSlice is a dimension's #sparse_tensor<slice(offset, size, stride)> (-1: dynamic, `?`).\n" ^{:go/pos {:lbrace [46 20] :rbrace [46 46] :struct [46 14]}} (struct ^{:tag ^{:go/pos {:name-pos [46 40]}} int64 :go/pos {:name-pos [46 22]}} Off ^{:tag ^{:go/pos {:name-pos [46 40]}} int64 :go/pos {:name-pos [46 27]}} Size ^{:tag ^{:go/pos {:name-pos [46 40]}} int64 :go/pos {:name-pos [46 33]}} Stride))
+
+
+^{:go/pos {:doc [48 1] :tok-pos [49 1]}} (go/type ^{:go/pos {:name-pos [49 6]}} spEnc "spEnc is a parsed #sparse_tensor.encoding.\n" ^{:go/pos {:lbrace [49 19] :rbrace [58 1] :struct [49 12]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [50 19]}} string :go/pos {:name-pos [50 2]}} Text
+    ^{:tag ^{:go/pos {:name-pos [51 19]}} int :go/pos {:name-pos [51 2]}} DimRank ^{:tag ^{:go/pos {:name-pos [51 19]}} int :go/pos {:name-pos [51 11]}} LvlRank
+    ^{:tag ^{:go/pos {:lbrack [52 19]}} (slice ^{:go/pos {:name-pos [52 21]}} lvlType) :go/pos {:name-pos [52 2]}} Lvl
+    ^{:tag ^{:go/pos {:lbrack [53 19]}} (slice ^{:go/pos {:name-pos [53 21]}} lvlExpr) :go/pos {:name-pos [53 2]}} Expr
+    ^{:tag ^{:go/pos {:lbrack [54 19]}} (slice ^{:go/pos {:name-pos [54 21]}} spSlice) :go/pos {:name-pos [54 2]}} Slices
+    ^{:tag ^{:go/pos {:name-pos [55 19]}} int :go/pos {:name-pos [55 2]}} PosW ^{:tag ^{:go/pos {:name-pos [55 19]}} int :go/pos {:name-pos [55 8]}} CrdW ; 0: index
+    ^{:tag ^{:go/pos {:star [56 19]}} (* ^{:go/pos {:name-pos [56 20]}} Attr) :go/pos {:name-pos [56 2]}} Explicit
+    ^{:tag ^{:go/pos {:star [57 19]}} (* ^{:go/pos {:name-pos [57 20]}} Attr) :go/pos {:name-pos [57 2]}} Implicit))
+
+
+^{:go/pos {:tok-pos [60 1]}} (go/var ^{:go/pos {:name-pos [60 5]}} encCache ^{:go/pos {:lbrace [60 33] :rbrace [60 34]}} (lit ^{:go/pos {:map [60 16]}} (map ^{:go/pos {:name-pos [60 20]}} string ^{:go/pos {:star [60 27]}} (* ^{:go/pos {:name-pos [60 28]}} spEnc))))
+
+
+^{:go/pos {:doc [62 1] :tok-pos [63 1]}} (go/var (values ^{:tag ^{:go/pos {:name-pos [63 42]}} bool :doc "the negative controls (Options' SparseDense, SparseDisj)\n" :go/pos {:name-pos [63 5]}} sparseDenseLevels ^{:tag ^{:go/pos {:name-pos [63 42]}} bool :go/pos {:name-pos [63 24]}} sparseDisjunctive))
+
+
+^{:go/pos {:doc [65 1] :func [66 1] :lbrace [66 28] :rbrace [81 1] :return [80 2]}} (go/func ^{:go/pos {:name-pos [66 6]}} encOf "encOf is a tensor type's sparse encoding, or nil.\n" ^{:tag ^{:go/pos {:star [66 21]}} (* ^{:go/pos {:name-pos [66 22]}} spEnc) :go/pos {:closing [66 19] :opening [66 11]}} [^{:tag ^{:go/pos {:star [66 14]}} (* ^{:go/pos {:name-pos [66 15]}} Type) :go/pos {:name-pos [66 12]}} t]
+  ^{:go/pos {:tok-pos [67 4]}} (set! ^{:go/pos {:name-pos [67 2]}} t ^{:go/pos {:dot [67 7] :lparen [67 9] :name-pos [67 8] :rparen [67 10]}} (.R ^{:go/pos {:name-pos [67 6]}} t))
+  ^{:go/pos {:if [68 2] :lbrace [68 41] :rbrace [70 2]}} (when ^{:go/pos {:op-pos [68 20]}} (or ^{:go/pos {:op-pos [68 9]}} (!= ^{:go/pos {:dot [68 6] :name-pos [68 7]}} (.-K ^{:go/pos {:name-pos [68 5]}} t) ^{:go/pos {:name-pos [68 12]}} TTensor) ^{:go/apos {2 [68 39]} :go/pos {:op-pos [68 36]}} (== ^{:go/pos {:lparen [68 26] :rparen [68 34]}} (^{:go/pos {:name-pos [68 23]}} len ^{:go/pos {:dot [68 28] :name-pos [68 29]}} (.-Extra ^{:go/pos {:name-pos [68 27]}} t)) 0))
+    ^{:go/apos {1 [69 10]} :go/pos {:return [69 3]}} (return nil))
+
+  (let [^{:go/pos {:name-pos [71 2] :tok-pos [71 4]}} a ^{:go/pos {:dot [71 17] :lparen [71 19] :name-pos [71 18] :rparen [71 20]}} (.R ^{:go/apos {2 [71 15]} :go/pos {:lbrack [71 14] :rbrack [71 16]}} (aget ^{:go/pos {:dot [71 8] :name-pos [71 9]}} (.-Extra ^{:go/pos {:name-pos [71 7]}} t) 0))]
+    ^{:go/pos {:if [72 2] :lbrace [72 107] :rbrace [74 2]}} (when ^{:go/ops [[72 14] [72 32] [72 64]] :go/pos {:op-pos [72 64]}} (or ^{:go/apos {2 [72 10]} :go/pos {:op-pos [72 7]}} (== ^{:go/pos {:name-pos [72 5]}} a nil) ^{:go/pos {:op-pos [72 21]}} (!= ^{:go/pos {:dot [72 18] :name-pos [72 19]}} (.-K ^{:go/pos {:name-pos [72 17]}} a) ^{:go/pos {:name-pos [72 24]}} AOpaque) ^{:go/apos {2 [72 48]} :go/pos {:op-pos [72 45]}} (!= ^{:go/pos {:dot [72 36] :name-pos [72 37]}} (.-Dialect ^{:go/pos {:name-pos [72 35]}} a) "sparse_tensor") ^{:go/pos {:op-pos [72 67]}} (not ^{:go/apos {2 [72 94]} :go/pos {:lparen [72 85] :rparen [72 105]}} (^{:go/pos {:dot [72 75] :name-pos [72 76] :x-pos [72 68]}} strings/HasPrefix ^{:go/pos {:dot [72 87] :name-pos [72 88]}} (.-Text ^{:go/pos {:name-pos [72 86]}} a) "encoding<")))
+      ^{:go/apos {1 [73 10]} :go/pos {:return [73 3]}} (return nil))
+
+    ^{:go/pos {:if [75 2] :lbrace [75 35] :rbrace [77 2]}} (when [^{:go/pos {:tok-pos [75 11]}} (values ^{:go/pos {:name-pos [75 5]}} e ^{:go/pos {:name-pos [75 8]}} ok) ^{:go/pos {:lbrack [75 22] :rbrack [75 29]}} (aget ^{:go/pos {:name-pos [75 14]}} encCache ^{:go/pos {:dot [75 24] :name-pos [75 25]}} (.-Text ^{:go/pos {:name-pos [75 23]}} a))] ^{:go/pos {:name-pos [75 32]}} ok
+      ^{:go/pos {:return [76 3]}} (return ^{:go/pos {:name-pos [76 10]}} e))
+
+    (let [^{:go/pos {:name-pos [78 2] :tok-pos [78 4]}} e ^{:go/pos {:lparen [78 15] :rparen [78 22]}} (^{:go/pos {:name-pos [78 7]}} parseEnc ^{:go/pos {:dot [78 17] :name-pos [78 18]}} (.-Text ^{:go/pos {:name-pos [78 16]}} a))]
+      ^{:go/pos {:lbrack [79 10] :rbrack [79 17] :tok-pos [79 19]}} (aset ^{:go/pos {:name-pos [79 2]}} encCache ^{:go/pos {:dot [79 12] :name-pos [79 13]}} (.-Text ^{:go/pos {:name-pos [79 11]}} a) ^{:go/pos {:name-pos [79 21]}} e)
+      ^{:go/pos {:name-pos [80 9]}} e)))
+
+
+
+^{:go/pos {:doc [83 1] :tok-pos [84 1]}} (go/type ^{:go/pos {:name-pos [84 6]}} encLexer "encLexer is a tiny tokenizer over the encoding's text (comments dropped).\n" ^{:go/pos {:lbrace [84 22] :rbrace [87 1] :struct [84 15]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [85 4]}} string :go/pos {:name-pos [85 2]}} s
+    ^{:tag ^{:go/pos {:name-pos [86 4]}} int :go/pos {:name-pos [86 2]}} i))
+
+
+^{:go/pos {:func [89 1] :lbrace [89 27] :rbrace [104 1]}} (go/method ^{:go/pos {:name-pos [89 20]}} skip ^{:go/pos {:closing [89 25] :opening [89 24] :recv-closing [89 18] :recv-opening [89 6]}} [^{:tag ^{:go/pos {:star [89 9]}} (* ^{:go/pos {:name-pos [89 10]}} encLexer) :go/pos {:name-pos [89 7]}} l]
+  ^{:go/pos {:for [90 2] :lbrace [90 21] :rbrace [103 2]}} (while ^{:go/pos {:op-pos [90 10]}} (< ^{:go/pos {:dot [90 7] :name-pos [90 8]}} (.-i ^{:go/pos {:name-pos [90 6]}} l) ^{:go/pos {:lparen [90 15] :rparen [90 19]}} (^{:go/pos {:name-pos [90 12]}} len ^{:go/pos {:dot [90 17] :name-pos [90 18]}} (.-s ^{:go/pos {:name-pos [90 16]}} l)))
+    (let [^{:go/pos {:name-pos [91 3] :tok-pos [91 5]}} c ^{:go/pos {:lbrack [91 11] :rbrack [91 15]}} (aget ^{:go/pos {:dot [91 9] :name-pos [91 10]}} (.-s ^{:go/pos {:name-pos [91 8]}} l) ^{:go/pos {:dot [91 13] :name-pos [91 14]}} (.-i ^{:go/pos {:name-pos [91 12]}} l))]
+      ^{:go/pos {:if [92 3] :lbrace [92 54] :rbrace [95 3]}} (when ^{:go/ops [[92 15] [92 28] [92 41]] :go/pos {:op-pos [92 41]}} (or ^{:go/apos {2 [92 11]} :go/pos {:op-pos [92 8]}} (== ^{:go/pos {:name-pos [92 6]}} c \space) ^{:go/apos {2 [92 23]} :go/pos {:op-pos [92 20]}} (== ^{:go/pos {:name-pos [92 18]}} c \newline) ^{:go/apos {2 [92 36]} :go/pos {:op-pos [92 33]}} (== ^{:go/pos {:name-pos [92 31]}} c \tab) ^{:go/apos {2 [92 49]} :go/pos {:op-pos [92 46]}} (== ^{:go/pos {:name-pos [92 44]}} c \return))
+        ^{:go/pos {:tok-pos [93 7]}} (inc! ^{:go/pos {:dot [93 5] :name-pos [93 6]}} (.-i ^{:go/pos {:name-pos [93 4]}} l))
+        ^{:go/pos {:tok-pos [94 4]}} (continue))
+
+      ^{:go/pos {:if [96 3] :lbrace [96 41] :rbrace [101 3]}} (when ^{:go/apos {2 [96 35]} :go/pos {:lparen [96 23] :rparen [96 39]}} (^{:go/pos {:dot [96 13] :name-pos [96 14] :x-pos [96 6]}} strings/HasPrefix ^{:go/pos {:lbrack [96 27] :rbrack [96 32]}} (subslice ^{:go/pos {:dot [96 25] :name-pos [96 26]}} (.-s ^{:go/pos {:name-pos [96 24]}} l) ^{:go/pos {:dot [96 29] :name-pos [96 30]}} (.-i ^{:go/pos {:name-pos [96 28]}} l)) "//")
+        ^{:go/pos {:for [97 4] :lbrace [97 43] :rbrace [99 4]}} (while ^{:go/pos {:op-pos [97 23]}} (and ^{:go/pos {:op-pos [97 12]}} (< ^{:go/pos {:dot [97 9] :name-pos [97 10]}} (.-i ^{:go/pos {:name-pos [97 8]}} l) ^{:go/pos {:lparen [97 17] :rparen [97 21]}} (^{:go/pos {:name-pos [97 14]}} len ^{:go/pos {:dot [97 19] :name-pos [97 20]}} (.-s ^{:go/pos {:name-pos [97 18]}} l))) ^{:go/apos {2 [97 38]} :go/pos {:op-pos [97 35]}} (!= ^{:go/pos {:lbrack [97 29] :rbrack [97 33]}} (aget ^{:go/pos {:dot [97 27] :name-pos [97 28]}} (.-s ^{:go/pos {:name-pos [97 26]}} l) ^{:go/pos {:dot [97 31] :name-pos [97 32]}} (.-i ^{:go/pos {:name-pos [97 30]}} l)) \newline))
+          ^{:go/pos {:tok-pos [98 8]}} (inc! ^{:go/pos {:dot [98 6] :name-pos [98 7]}} (.-i ^{:go/pos {:name-pos [98 5]}} l)))
+
+        ^{:go/pos {:tok-pos [100 4]}} (continue))
+
+      ^{:go/pos {:return [102 3]}} (return))))
+
+
+
+^{:go/pos {:func [106 1] :lbrace [106 32] :rbrace [112 1] :return [111 2]}} (go/method ^{:go/pos {:name-pos [106 20]}} peek ^{:tag ^{:go/pos {:name-pos [106 27]}} byte :go/pos {:closing [106 25] :opening [106 24] :recv-closing [106 18] :recv-opening [106 6]}} [^{:tag ^{:go/pos {:star [106 9]}} (* ^{:go/pos {:name-pos [106 10]}} encLexer) :go/pos {:name-pos [106 7]}} l]
+  ^{:go/pos {:dot [107 3] :lparen [107 8] :name-pos [107 4] :rparen [107 9]}} (.skip ^{:go/pos {:name-pos [107 2]}} l)
+  ^{:go/pos {:if [108 2] :lbrace [108 21] :rbrace [110 2]}} (when ^{:go/pos {:op-pos [108 9]}} (>= ^{:go/pos {:dot [108 6] :name-pos [108 7]}} (.-i ^{:go/pos {:name-pos [108 5]}} l) ^{:go/pos {:lparen [108 15] :rparen [108 19]}} (^{:go/pos {:name-pos [108 12]}} len ^{:go/pos {:dot [108 17] :name-pos [108 18]}} (.-s ^{:go/pos {:name-pos [108 16]}} l)))
+    ^{:go/apos {1 [109 10]} :go/pos {:return [109 3]}} (return 0))
+
+  ^{:go/pos {:lbrack [111 12] :rbrack [111 16]}} (aget ^{:go/pos {:dot [111 10] :name-pos [111 11]}} (.-s ^{:go/pos {:name-pos [111 9]}} l) ^{:go/pos {:dot [111 14] :name-pos [111 15]}} (.-i ^{:go/pos {:name-pos [111 13]}} l)))
+
+
+^{:go/apos {4 [119 9]} :go/pos {:func [114 1] :lbrace [114 37] :rbrace [120 1] :return [119 2]}} (go/method ^{:go/pos {:name-pos [114 20]}} eat ^{:tag ^{:go/pos {:name-pos [114 32]}} bool :go/pos {:closing [114 30] :opening [114 23] :recv-closing [114 18] :recv-opening [114 6]}} [^{:tag ^{:go/pos {:star [114 9]}} (* ^{:go/pos {:name-pos [114 10]}} encLexer) :go/pos {:name-pos [114 7]}} l ^{:tag ^{:go/pos {:name-pos [114 26]}} byte :go/pos {:name-pos [114 24]}} c]
+  ^{:go/pos {:if [115 2] :lbrace [115 19] :rbrace [118 2]}} (when ^{:go/pos {:op-pos [115 14]}} (== ^{:go/pos {:dot [115 6] :lparen [115 11] :name-pos [115 7] :rparen [115 12]}} (.peek ^{:go/pos {:name-pos [115 5]}} l) ^{:go/pos {:name-pos [115 17]}} c)
+    ^{:go/pos {:tok-pos [116 6]}} (inc! ^{:go/pos {:dot [116 4] :name-pos [116 5]}} (.-i ^{:go/pos {:name-pos [116 3]}} l))
+    ^{:go/apos {1 [117 10]} :go/pos {:return [117 3]}} (return true))
+
+  false)
+
+
+^{:go/pos {:func [122 1] :lbrace [122 33] :rbrace [126 1]}} (go/method ^{:go/pos {:name-pos [122 20]}} want ^{:go/pos {:closing [122 31] :opening [122 24] :recv-closing [122 18] :recv-opening [122 6]}} [^{:tag ^{:go/pos {:star [122 9]}} (* ^{:go/pos {:name-pos [122 10]}} encLexer) :go/pos {:name-pos [122 7]}} l ^{:tag ^{:go/pos {:name-pos [122 27]}} byte :go/pos {:name-pos [122 25]}} c]
+  ^{:go/pos {:if [123 2] :lbrace [123 15] :rbrace [125 2]}} (when ^{:go/pos {:op-pos [123 5]}} (not ^{:go/pos {:dot [123 7] :lparen [123 11] :name-pos [123 8] :rparen [123 13]}} (.eat ^{:go/pos {:name-pos [123 6]}} l ^{:go/pos {:name-pos [123 12]}} c))
+    ^{:go/apos {1 [124 8]} :go/pos {:lparen [124 7] :rparen [124 59]}} (^{:go/pos {:name-pos [124 3]}} fail "sparse encoding: '%c' expected at %q" ^{:go/pos {:name-pos [124 48]}} c ^{:go/pos {:dot [124 52] :lparen [124 57] :name-pos [124 53] :rparen [124 58]}} (.rest ^{:go/pos {:name-pos [124 51]}} l))))
+
+
+
+^{:go/pos {:func [128 1] :lbrace [128 34] :rbrace [137 1] :return [136 2]}} (go/method ^{:go/pos {:name-pos [128 20]}} rest ^{:tag ^{:go/pos {:name-pos [128 27]}} string :go/pos {:closing [128 25] :opening [128 24] :recv-closing [128 18] :recv-opening [128 6]}} [^{:tag ^{:go/pos {:star [128 9]}} (* ^{:go/pos {:name-pos [128 10]}} encLexer) :go/pos {:name-pos [128 7]}} l]
+  ^{:go/pos {:if [129 2] :lbrace [129 21] :rbrace [131 2]}} (when ^{:go/pos {:op-pos [129 9]}} (>= ^{:go/pos {:dot [129 6] :name-pos [129 7]}} (.-i ^{:go/pos {:name-pos [129 5]}} l) ^{:go/pos {:lparen [129 15] :rparen [129 19]}} (^{:go/pos {:name-pos [129 12]}} len ^{:go/pos {:dot [129 17] :name-pos [129 18]}} (.-s ^{:go/pos {:name-pos [129 16]}} l)))
+    ^{:go/apos {1 [130 10]} :go/pos {:return [130 3]}} (return ""))
+
+  (let [^{:go/pos {:name-pos [132 2] :tok-pos [132 4]}} r ^{:go/pos {:lbrack [132 10] :rbrack [132 15]}} (subslice ^{:go/pos {:dot [132 8] :name-pos [132 9]}} (.-s ^{:go/pos {:name-pos [132 7]}} l) ^{:go/pos {:dot [132 12] :name-pos [132 13]}} (.-i ^{:go/pos {:name-pos [132 11]}} l))]
+    ^{:go/pos {:if [133 2] :lbrace [133 17] :rbrace [135 2]}} (when ^{:go/apos {2 [133 14]} :go/pos {:op-pos [133 12]}} (> ^{:go/pos {:lparen [133 8] :rparen [133 10]}} (^{:go/pos {:name-pos [133 5]}} len ^{:go/pos {:name-pos [133 9]}} r) 40)
+      ^{:go/pos {:tok-pos [134 5]}} (set! ^{:go/pos {:name-pos [134 3]}} r ^{:go/apos {3 [134 10]} :go/pos {:lbrack [134 8] :rbrack [134 12]}} (subslice ^{:go/pos {:name-pos [134 7]}} r _ 40)))
+
+    ^{:go/pos {:name-pos [136 9]}} r))
+
+
+^{:go/pos {:func [139 1] :lbrace [139 34] :rbrace [153 1] :return [152 2]}} (go/method ^{:go/pos {:name-pos [139 20]}} word ^{:tag ^{:go/pos {:name-pos [139 27]}} string :go/pos {:closing [139 25] :opening [139 24] :recv-closing [139 18] :recv-opening [139 6]}} [^{:tag ^{:go/pos {:star [139 9]}} (* ^{:go/pos {:name-pos [139 10]}} encLexer) :go/pos {:name-pos [139 7]}} l]
+  ^{:go/pos {:dot [140 3] :lparen [140 8] :name-pos [140 4] :rparen [140 9]}} (.skip ^{:go/pos {:name-pos [140 2]}} l)
+  (let [^{:go/pos {:name-pos [141 2] :tok-pos [141 4]}} j ^{:go/pos {:dot [141 8] :name-pos [141 9]}} (.-i ^{:go/pos {:name-pos [141 7]}} l)]
+    ^{:go/pos {:for [142 2] :lbrace [142 19] :rbrace [149 2]}} (while ^{:go/pos {:op-pos [142 8]}} (< ^{:go/pos {:name-pos [142 6]}} j ^{:go/pos {:lparen [142 13] :rparen [142 17]}} (^{:go/pos {:name-pos [142 10]}} len ^{:go/pos {:dot [142 15] :name-pos [142 16]}} (.-s ^{:go/pos {:name-pos [142 14]}} l)))
+      (let [^{:go/pos {:name-pos [143 3] :tok-pos [143 5]}} c ^{:go/pos {:lbrack [143 11] :rbrack [143 13]}} (aget ^{:go/pos {:dot [143 9] :name-pos [143 10]}} (.-s ^{:go/pos {:name-pos [143 8]}} l) ^{:go/pos {:name-pos [143 12]}} j)]
+        ^{:go/pos {:if [144 3] :lbrace [144 129] :rbrace [147 3]}} (when ^{:go/ops [[144 15] [144 27] [144 39] [144 51] [144 77] [144 103]] :go/pos {:op-pos [144 103]}} (or ^{:go/apos {2 [144 11]} :go/pos {:op-pos [144 8]}} (== ^{:go/pos {:name-pos [144 6]}} c \_) ^{:go/apos {2 [144 23]} :go/pos {:op-pos [144 20]}} (== ^{:go/pos {:name-pos [144 18]}} c \#) ^{:go/apos {2 [144 35]} :go/pos {:op-pos [144 32]}} (== ^{:go/pos {:name-pos [144 30]}} c \.) ^{:go/apos {2 [144 47]} :go/pos {:op-pos [144 44]}} (== ^{:go/pos {:name-pos [144 42]}} c \-) ^:go/paren ^{:go/parens [[[144 54] [144 75]]] :go/pos {:op-pos [144 64]}} (and ^{:go/apos {2 [144 60]} :go/pos {:op-pos [144 57]}} (>= ^{:go/pos {:name-pos [144 55]}} c \0) ^{:go/apos {2 [144 72]} :go/pos {:op-pos [144 69]}} (<= ^{:go/pos {:name-pos [144 67]}} c \9)) ^:go/paren ^{:go/parens [[[144 80] [144 101]]] :go/pos {:op-pos [144 90]}} (and ^{:go/apos {2 [144 86]} :go/pos {:op-pos [144 83]}} (>= ^{:go/pos {:name-pos [144 81]}} c \a) ^{:go/apos {2 [144 98]} :go/pos {:op-pos [144 95]}} (<= ^{:go/pos {:name-pos [144 93]}} c \z)) ^:go/paren ^{:go/parens [[[144 106] [144 127]]] :go/pos {:op-pos [144 116]}} (and ^{:go/apos {2 [144 112]} :go/pos {:op-pos [144 109]}} (>= ^{:go/pos {:name-pos [144 107]}} c \A) ^{:go/apos {2 [144 124]} :go/pos {:op-pos [144 121]}} (<= ^{:go/pos {:name-pos [144 119]}} c \Z)))
+          ^{:go/pos {:tok-pos [145 5]}} (inc! ^{:go/pos {:name-pos [145 4]}} j)
+          ^{:go/pos {:tok-pos [146 4]}} (continue))
+
+        ^{:go/pos {:tok-pos [148 3]}} (break)))
+
+    (let [^{:go/pos {:name-pos [150 2] :tok-pos [150 4]}} w ^{:go/pos {:lbrack [150 10] :rbrack [150 16]}} (subslice ^{:go/pos {:dot [150 8] :name-pos [150 9]}} (.-s ^{:go/pos {:name-pos [150 7]}} l) ^{:go/pos {:dot [150 12] :name-pos [150 13]}} (.-i ^{:go/pos {:name-pos [150 11]}} l) ^{:go/pos {:name-pos [150 15]}} j)]
+      ^{:go/pos {:tok-pos [151 6]}} (set! ^{:go/pos {:dot [151 3] :name-pos [151 4]}} (.-i ^{:go/pos {:name-pos [151 2]}} l) ^{:go/pos {:name-pos [151 8]}} j)
+      ^{:go/pos {:name-pos [152 9]}} w)))
+
+
+^{:go/pos {:func [155 1] :lbrace [155 32] :rbrace [165 1] :return [164 2]}} (go/method ^{:go/pos {:name-pos [155 20]}} num ^{:tag ^{:go/pos {:name-pos [155 26]}} int64 :go/pos {:closing [155 24] :opening [155 23] :recv-closing [155 18] :recv-opening [155 6]}} [^{:tag ^{:go/pos {:star [155 9]}} (* ^{:go/pos {:name-pos [155 10]}} encLexer) :go/pos {:name-pos [155 7]}} l]
+  (let [^{:go/pos {:name-pos [156 2] :tok-pos [156 4]}} w ^{:go/pos {:dot [156 8] :lparen [156 13] :name-pos [156 9] :rparen [156 14]}} (.word ^{:go/pos {:name-pos [156 7]}} l)]
+    ^{:go/pos {:if [157 2] :lbrace [157 14] :rbrace [159 2]}} (when ^{:go/apos {2 [157 10]} :go/pos {:op-pos [157 7]}} (== ^{:go/pos {:name-pos [157 5]}} w "?")
+      ^{:go/apos {1 [158 10]} :go/pos {:return [158 3]}} (return -1))
+
+    (let [^{:go/pos {:tok-pos [160 9]}} (values ^{:go/pos {:name-pos [160 2]}} n ^{:go/pos {:name-pos [160 5]}} err) ^{:go/apos {2 [160 32] 3 [160 36]} :go/pos {:lparen [160 28] :rparen [160 38]}} (^{:go/pos {:dot [160 19] :name-pos [160 20] :x-pos [160 12]}} strconv/ParseInt ^{:go/pos {:name-pos [160 29]}} w 10 64)]
+      ^{:go/pos {:if [161 2] :lbrace [161 16] :rbrace [163 2]}} (when ^{:go/apos {2 [161 12]} :go/pos {:op-pos [161 9]}} (!= ^{:go/pos {:name-pos [161 5]}} err nil)
+        ^{:go/apos {1 [162 8]} :go/pos {:lparen [162 7] :rparen [162 51]}} (^{:go/pos {:name-pos [162 3]}} fail "sparse encoding: a number expected, %q" ^{:go/pos {:name-pos [162 50]}} w))
+
+      ^{:go/pos {:name-pos [164 9]}} n)))
+
+
+
+^{:go/pos {:doc [167 1] :func [168 1] :lbrace [168 39] :rbrace [187 1] :return [186 2]}} (go/method ^{:go/pos {:name-pos [168 20]}} angleText "angleText is the text up to the matching '>' (after a '<').\n" ^{:tag ^{:go/pos {:name-pos [168 32]}} string :go/pos {:closing [168 30] :opening [168 29] :recv-closing [168 18] :recv-opening [168 6]}} [^{:tag ^{:go/pos {:star [168 9]}} (* ^{:go/pos {:name-pos [168 10]}} encLexer) :go/pos {:name-pos [168 7]}} l]
+  ^{:go/apos {4 [186 9]}} (let ^{:go/apos {1 [169 11]}} [^{:go/pos {:name-pos [169 2] :tok-pos [169 8]}} depth 1
+      ^{:go/pos {:name-pos [170 2] :tok-pos [170 4]}} j ^{:go/pos {:dot [170 8] :name-pos [170 9]}} (.-i ^{:go/pos {:name-pos [170 7]}} l)]
+    ^{:go/pos {:for [171 2] :lbrace [171 19] :rbrace [184 2]}} (while ^{:go/pos {:op-pos [171 8]}} (< ^{:go/pos {:name-pos [171 6]}} j ^{:go/pos {:lparen [171 13] :rparen [171 17]}} (^{:go/pos {:name-pos [171 10]}} len ^{:go/pos {:dot [171 15] :name-pos [171 16]}} (.-s ^{:go/pos {:name-pos [171 14]}} l)))
+      ^{:go/pos {:lbrace [172 17] :rbrace [182 3] :switch [172 3]}} (switch ^{:go/pos {:lbrack [172 13] :rbrack [172 15]}} (aget ^{:go/pos {:dot [172 11] :name-pos [172 12]}} (.-s ^{:go/pos {:name-pos [172 10]}} l) ^{:go/pos {:name-pos [172 14]}} j)
+        ^{:go/pos {:case [173 3] :colon [173 11]}} (case ^{:go/apos {0 [173 8]}} [\<]
+          ^{:go/pos {:tok-pos [174 9]}} (inc! ^{:go/pos {:name-pos [174 4]}} depth))
+        ^{:go/pos {:case [175 3] :colon [175 11]}} (case ^{:go/apos {0 [175 8]}} [\>]
+          ^{:go/pos {:tok-pos [176 9]}} (dec! ^{:go/pos {:name-pos [176 4]}} depth)
+          ^{:go/pos {:if [177 4] :lbrace [177 18] :rbrace [181 4]}} (when ^{:go/apos {2 [177 16]} :go/pos {:op-pos [177 13]}} (== ^{:go/pos {:name-pos [177 7]}} depth 0)
+            (let [^{:go/pos {:name-pos [178 5] :tok-pos [178 7]}} t ^{:go/pos {:lbrack [178 13] :rbrack [178 19]}} (subslice ^{:go/pos {:dot [178 11] :name-pos [178 12]}} (.-s ^{:go/pos {:name-pos [178 10]}} l) ^{:go/pos {:dot [178 15] :name-pos [178 16]}} (.-i ^{:go/pos {:name-pos [178 14]}} l) ^{:go/pos {:name-pos [178 18]}} j)]
+              ^{:go/pos {:tok-pos [179 9]}} (set! ^{:go/pos {:dot [179 6] :name-pos [179 7]}} (.-i ^{:go/pos {:name-pos [179 5]}} l) ^{:go/apos {2 [179 15]} :go/pos {:op-pos [179 13]}} (+ ^{:go/pos {:name-pos [179 11]}} j 1))
+              ^{:go/pos {:return [180 5]}} (return ^{:go/pos {:name-pos [180 12]}} t)))))
+
+
+      ^{:go/pos {:tok-pos [183 4]}} (inc! ^{:go/pos {:name-pos [183 3]}} j))
+
+    ^{:go/apos {1 [185 7]} :go/pos {:lparen [185 6] :rparen [185 40]}} (^{:go/pos {:name-pos [185 2]}} fail "sparse encoding: unbalanced '<'")
+    ""))
+
+
+^{:go/pos {:func [189 1] :lbrace [189 35] :rbrace [235 1] :return [234 2]}} (go/func ^{:go/pos {:name-pos [189 6]}} parseEnc ^{:tag ^{:go/pos {:star [189 28]}} (* ^{:go/pos {:name-pos [189 29]}} spEnc) :go/pos {:closing [189 26] :opening [189 14]}} [^{:tag ^{:go/pos {:name-pos [189 20]}} string :go/pos {:name-pos [189 15]}} text]
+  (let [^{:go/pos {:name-pos [190 2] :tok-pos [190 7]}} body ^{:go/apos {2 [190 68]} :go/pos {:lparen [190 28] :rparen [190 71]}} (^{:go/pos {:dot [190 17] :name-pos [190 18] :x-pos [190 10]}} strings/TrimSuffix ^{:go/apos {2 [190 54]} :go/pos {:lparen [190 47] :rparen [190 65]}} (^{:go/pos {:dot [190 36] :name-pos [190 37] :x-pos [190 29]}} strings/TrimPrefix ^{:go/pos {:name-pos [190 48]}} text "encoding<") ">")
+      ^{:go/pos {:name-pos [191 2] :tok-pos [191 4]}} e ^{:go/pos {:op-pos [191 7]}} (addr ^{:go/acolon {2 [191 18]} :go/apos {2 [191 14]} :go/pos {:lbrace [191 13] :rbrace [191 24]}} (lit ^{:go/pos {:name-pos [191 8]}} spEnc :Text ^{:go/pos {:name-pos [191 20]}} text))
+      ^{:go/pos {:name-pos [192 2] :tok-pos [192 4]}} l ^{:go/pos {:op-pos [192 7]}} (addr ^{:go/acolon {2 [192 18]} :go/apos {2 [192 17]} :go/pos {:lbrace [192 16] :rbrace [192 24]}} (lit ^{:go/pos {:name-pos [192 8]}} encLexer :s ^{:go/pos {:name-pos [192 20]}} body))]
+    ^{:go/apos {2 [193 9]} :go/pos {:dot [193 3] :lparen [193 8] :name-pos [193 4] :rparen [193 12]}} (.want ^{:go/pos {:name-pos [193 2]}} l \{)
+    ^{:go/pos {:for [194 2] :lbrace [194 18] :rbrace [233 2]}} (while ^{:go/pos {:op-pos [194 6]}} (not ^{:go/apos {2 [194 13]} :go/pos {:dot [194 8] :lparen [194 12] :name-pos [194 9] :rparen [194 16]}} (.eat ^{:go/pos {:name-pos [194 7]}} l \}))
+      (let [^{:go/pos {:name-pos [195 3] :tok-pos [195 7]}} key ^{:go/pos {:dot [195 11] :lparen [195 16] :name-pos [195 12] :rparen [195 17]}} (.word ^{:go/pos {:name-pos [195 10]}} l)]
+        ^{:go/apos {2 [196 10]} :go/pos {:dot [196 4] :lparen [196 9] :name-pos [196 5] :rparen [196 13]}} (.want ^{:go/pos {:name-pos [196 3]}} l \=)
+        ^{:go/pos {:lbrace [197 14] :rbrace [228 3] :switch [197 3]}} (switch ^{:go/pos {:name-pos [197 10]}} key
+          ^{:go/pos {:case [198 3] :colon [198 13]}} (case ^{:go/apos {0 [198 8]}} ["map"]
+            ^{:go/pos {:lparen [199 15] :rparen [199 20]}} (^{:go/pos {:name-pos [199 4]}} parseEncMap ^{:go/pos {:name-pos [199 16]}} l ^{:go/pos {:name-pos [199 19]}} e))
+          ^{:go/pos {:case [200 3] :colon [200 18]}} (case ^{:go/apos {0 [200 8]}} ["posWidth"]
+            ^{:go/pos {:tok-pos [201 11]}} (set! ^{:go/pos {:dot [201 5] :name-pos [201 6]}} (.-PosW ^{:go/pos {:name-pos [201 4]}} e) ^{:go/pos {:lparen [201 16] :rparen [201 24]}} (conv ^{:go/pos {:name-pos [201 13]}} int ^{:go/pos {:dot [201 18] :lparen [201 22] :name-pos [201 19] :rparen [201 23]}} (.num ^{:go/pos {:name-pos [201 17]}} l))))
+          ^{:go/pos {:case [202 3] :colon [202 18]}} (case ^{:go/apos {0 [202 8]}} ["crdWidth"]
+            ^{:go/pos {:tok-pos [203 11]}} (set! ^{:go/pos {:dot [203 5] :name-pos [203 6]}} (.-CrdW ^{:go/pos {:name-pos [203 4]}} e) ^{:go/pos {:lparen [203 16] :rparen [203 24]}} (conv ^{:go/pos {:name-pos [203 13]}} int ^{:go/pos {:dot [203 18] :lparen [203 22] :name-pos [203 19] :rparen [203 23]}} (.num ^{:go/pos {:name-pos [203 17]}} l))))
+          ^{:go/pos {:case [204 3] :colon [204 36]}} (case ^{:go/apos {0 [204 8] 1 [204 23]}} ["explicitVal" "implicitVal"]
+            ;; a typed literal: VALUE : TYPE
+            (let ^{:go/apos {3 [207 13]}} [^{:go/pos {:name-pos [206 4] :tok-pos [206 10]}} start ^{:go/pos {:dot [206 14] :name-pos [206 15]}} (.-i ^{:go/pos {:name-pos [206 13]}} l)
+                ^{:go/pos {:name-pos [207 4] :tok-pos [207 10]}} depth 0]
+              ^{:go/pos {:for [208 4] :lbrace [208 23] :rbrace [218 4]}} (while ^{:go/pos {:op-pos [208 12]}} (< ^{:go/pos {:dot [208 9] :name-pos [208 10]}} (.-i ^{:go/pos {:name-pos [208 8]}} l) ^{:go/pos {:lparen [208 17] :rparen [208 21]}} (^{:go/pos {:name-pos [208 14]}} len ^{:go/pos {:dot [208 19] :name-pos [208 20]}} (.-s ^{:go/pos {:name-pos [208 18]}} l)))
+                (let [^{:go/pos {:name-pos [209 5] :tok-pos [209 7]}} c ^{:go/pos {:lbrack [209 13] :rbrack [209 17]}} (aget ^{:go/pos {:dot [209 11] :name-pos [209 12]}} (.-s ^{:go/pos {:name-pos [209 10]}} l) ^{:go/pos {:dot [209 15] :name-pos [209 16]}} (.-i ^{:go/pos {:name-pos [209 14]}} l))]
+                  ^{:go/cond [[[210 5] [210 29] [212 5]] [[212 12] [212 36] [214 5]] [[214 12] [214 52] [216 5]]] :go/pos {:if [210 5]}} (cond ^{:go/pos {:op-pos [210 17]}} (or ^{:go/apos {2 [210 13]} :go/pos {:op-pos [210 10]}} (== ^{:go/pos {:name-pos [210 8]}} c \() ^{:go/apos {2 [210 25]} :go/pos {:op-pos [210 22]}} (== ^{:go/pos {:name-pos [210 20]}} c \[))
+                    ^{:go/pos {:tok-pos [211 11]}} (inc! ^{:go/pos {:name-pos [211 6]}} depth)
+                    ^{:go/pos {:op-pos [212 24]}} (or ^{:go/apos {2 [212 20]} :go/pos {:op-pos [212 17]}} (== ^{:go/pos {:name-pos [212 15]}} c \)) ^{:go/apos {2 [212 32]} :go/pos {:op-pos [212 29]}} (== ^{:go/pos {:name-pos [212 27]}} c \]))
+                    ^{:go/pos {:tok-pos [213 11]}} (dec! ^{:go/pos {:name-pos [213 6]}} depth)
+                    ^{:go/pos {:op-pos [214 38]}} (and ^:go/paren ^{:go/parens [[[214 15] [214 36]]] :go/pos {:op-pos [214 25]}} (or ^{:go/apos {2 [214 21]} :go/pos {:op-pos [214 18]}} (== ^{:go/pos {:name-pos [214 16]}} c \,) ^{:go/apos {2 [214 33]} :go/pos {:op-pos [214 30]}} (== ^{:go/pos {:name-pos [214 28]}} c \})) ^{:go/apos {2 [214 50]} :go/pos {:op-pos [214 47]}} (== ^{:go/pos {:name-pos [214 41]}} depth 0))
+                    ^{:go/pos {:tok-pos [215 6]}} (break))
+
+                  ^{:go/pos {:tok-pos [217 8]}} (inc! ^{:go/pos {:dot [217 6] :name-pos [217 7]}} (.-i ^{:go/pos {:name-pos [217 5]}} l))))
+
+              (let [^{:go/pos {:name-pos [219 4] :tok-pos [219 6]}} p ^{:go/pos {:op-pos [219 9]}} (addr ^{:go/acolon {2 [219 18]} :go/apos {2 [219 17]} :go/pos {:lbrace [219 16] :rbrace [219 53]}} (lit ^{:go/pos {:name-pos [219 10]}} parser :s ^{:go/pos {:lparen [219 37] :rparen [219 52]}} (^{:go/pos {:dot [219 27] :name-pos [219 28] :x-pos [219 20]}} strings/TrimSpace ^{:go/pos {:lbrack [219 41] :rbrack [219 51]}} (subslice ^{:go/pos {:dot [219 39] :name-pos [219 40]}} (.-s ^{:go/pos {:name-pos [219 38]}} l) ^{:go/pos {:name-pos [219 42]}} start ^{:go/pos {:dot [219 49] :name-pos [219 50]}} (.-i ^{:go/pos {:name-pos [219 48]}} l)))))
+                  ^{:go/pos {:name-pos [220 4] :tok-pos [220 6]}} a ^{:go/pos {:dot [220 10] :lparen [220 15] :name-pos [220 11] :rparen [220 16]}} (.attr ^{:go/pos {:name-pos [220 9]}} p)]
+                ^{:go/pos {:else-lbrace [223 11] :else-rbrace [225 4] :if [221 4] :lbrace [221 28] :rbrace [223 4]}} (if ^{:go/apos {2 [221 14]} :go/pos {:op-pos [221 11]}} (== ^{:go/pos {:name-pos [221 7]}} key "explicitVal")
+                  ^{:go/pos {:tok-pos [222 16]}} (set! ^{:go/pos {:dot [222 6] :name-pos [222 7]}} (.-Explicit ^{:go/pos {:name-pos [222 5]}} e) ^{:go/pos {:name-pos [222 18]}} a)
+
+                  ^{:go/pos {:tok-pos [224 16]}} (set! ^{:go/pos {:dot [224 6] :name-pos [224 7]}} (.-Implicit ^{:go/pos {:name-pos [224 5]}} e) ^{:go/pos {:name-pos [224 18]}} a)))))
+
+          ^{:go/pos {:case [226 3] :colon [226 10]}} (default
+            ^{:go/apos {1 [227 9]} :go/pos {:lparen [227 8] :rparen [227 53]}} (^{:go/pos {:name-pos [227 4]}} fail "sparse encoding: unsupported field %q" ^{:go/pos {:name-pos [227 50]}} key)))
+
+        ^{:go/pos {:if [229 3] :lbrace [229 18] :rbrace [232 3]}} (when ^{:go/pos {:op-pos [229 6]}} (not ^{:go/apos {2 [229 13]} :go/pos {:dot [229 8] :lparen [229 12] :name-pos [229 9] :rparen [229 16]}} (.eat ^{:go/pos {:name-pos [229 7]}} l \,))
+          ^{:go/apos {2 [230 11]} :go/pos {:dot [230 5] :lparen [230 10] :name-pos [230 6] :rparen [230 14]}} (.want ^{:go/pos {:name-pos [230 4]}} l \})
+          ^{:go/pos {:tok-pos [231 4]}} (break))))
+
+
+    ^{:go/pos {:name-pos [234 9]}} e))
+
+
+
+^{:go/pos {:doc [237 1] :func [238 1] :lbrace [238 41] :rbrace [358 1]}} (go/func ^{:go/pos {:name-pos [238 6]}} parseEncMap "parseEncMap reads `[symbols] (d0[: slice], ...) -> (expr : lvltype, ...)`.\n" ^{:go/pos {:closing [238 39] :opening [238 17]}} [^{:tag ^{:go/pos {:star [238 20]}} (* ^{:go/pos {:name-pos [238 21]}} encLexer) :go/pos {:name-pos [238 18]}} l ^{:tag ^{:go/pos {:star [238 33]}} (* ^{:go/pos {:name-pos [238 34]}} spEnc) :go/pos {:name-pos [238 31]}} e]
+  ^{:go/pos {:if [239 2] :lbrace [239 16] :rbrace [244 2]}} (when ^{:go/apos {2 [239 11]} :go/pos {:dot [239 6] :lparen [239 10] :name-pos [239 7] :rparen [239 14]}} (.eat ^{:go/pos {:name-pos [239 5]}} l \[)
+    ^{:go/pos {:for [240 3] :lbrace [240 19] :rbrace [243 3]}} (while ^{:go/pos {:op-pos [240 7]}} (not ^{:go/apos {2 [240 14]} :go/pos {:dot [240 9] :lparen [240 13] :name-pos [240 10] :rparen [240 17]}} (.eat ^{:go/pos {:name-pos [240 8]}} l \]))
+      ^{:go/pos {:dot [241 5] :lparen [241 10] :name-pos [241 6] :rparen [241 11]}} (.word ^{:go/pos {:name-pos [241 4]}} l)
+      ^{:go/apos {2 [242 10]} :go/pos {:dot [242 5] :lparen [242 9] :name-pos [242 6] :rparen [242 13]}} (.eat ^{:go/pos {:name-pos [242 4]}} l \,)))
+
+
+  ^{:go/pos {:if [245 2] :lbrace [245 21] :rbrace [247 2]}} (when ^{:go/apos {2 [245 17]} :go/pos {:op-pos [245 14]}} (== ^{:go/pos {:dot [245 6] :lparen [245 11] :name-pos [245 7] :rparen [245 12]}} (.peek ^{:go/pos {:name-pos [245 5]}} l) \{)
+    ^{:go/apos {1 [246 8]} :go/pos {:lparen [246 7] :rparen [246 60]}} (^{:go/pos {:name-pos [246 3]}} fail "sparse encoding: level variables are not supported"))
+
+  ^{:go/apos {2 [248 9]} :go/pos {:dot [248 3] :lparen [248 8] :name-pos [248 4] :rparen [248 12]}} (.want ^{:go/pos {:name-pos [248 2]}} l \()
+  (let ^{:go/apos {5 [251 14]}} [^{:go/pos {:name-pos [249 2] :tok-pos [249 7]}} dims ^{:go/pos {:lbrace [249 24] :rbrace [249 25]}} (lit ^{:go/pos {:map [249 10]}} (map ^{:go/pos {:name-pos [249 14]}} string ^{:go/pos {:name-pos [249 21]}} int))
+      ^{:tag ^{:go/pos {:lbrack [250 13]}} (slice ^{:go/pos {:name-pos [250 15]}} spSlice) :go/pos {:name-pos [250 6] :tok-pos [250 2]}} slices (zero ^{:go/pos {:lbrack [250 13]}} (slice ^{:go/pos {:name-pos [250 15]}} spSlice))
+      ^{:go/pos {:name-pos [251 2] :tok-pos [251 11]}} hasSlice false]
+    ^{:go/pos {:for [252 2] :lbrace [252 18] :rbrace [285 2]}} (while ^{:go/pos {:op-pos [252 6]}} (not ^{:go/apos {2 [252 13]} :go/pos {:dot [252 8] :lparen [252 12] :name-pos [252 9] :rparen [252 16]}} (.eat ^{:go/pos {:name-pos [252 7]}} l \)))
+      (let [^{:go/pos {:name-pos [253 3] :tok-pos [253 5]}} n ^{:go/pos {:dot [253 9] :lparen [253 14] :name-pos [253 10] :rparen [253 15]}} (.word ^{:go/pos {:name-pos [253 8]}} l)]
+        ^{:go/pos {:lbrack [254 7] :rbrack [254 9] :tok-pos [254 11]}} (aset ^{:go/pos {:name-pos [254 3]}} dims ^{:go/pos {:name-pos [254 8]}} n ^{:go/pos {:lparen [254 16] :rparen [254 21]}} (^{:go/pos {:name-pos [254 13]}} len ^{:go/pos {:name-pos [254 17]}} dims))
+        (let [^{:go/pos {:name-pos [255 3] :tok-pos [255 5]}} s ^{:go/apos {2 [255 16] 3 [255 19] 4 [255 23]} :go/pos {:lbrace [255 15] :rbrace [255 24]}} (lit ^{:go/pos {:name-pos [255 8]}} spSlice 0 -1 1)]
+          ^{:go/pos {:if [256 3] :lbrace [256 17] :rbrace [282 3]}} (when ^{:go/apos {2 [256 12]} :go/pos {:dot [256 7] :lparen [256 11] :name-pos [256 8] :rparen [256 15]}} (.eat ^{:go/pos {:name-pos [256 6]}} l \:)
+            (let [^{:go/pos {:name-pos [257 4] :tok-pos [257 6]}} w ^{:go/pos {:dot [257 10] :lparen [257 15] :name-pos [257 11] :rparen [257 16]}} (.word ^{:go/pos {:name-pos [257 9]}} l)]
+              ^{:go/pos {:if [258 4] :lbrace [258 29] :rbrace [260 4]}} (when ^{:go/apos {2 [258 12]} :go/pos {:op-pos [258 9]}} (!= ^{:go/pos {:name-pos [258 7]}} w "#sparse_tensor")
+                ^{:go/apos {1 [259 10]} :go/pos {:lparen [259 9] :rparen [259 48]}} (^{:go/pos {:name-pos [259 5]}} fail "sparse encoding: a dimension's %q" ^{:go/pos {:name-pos [259 47]}} w))
+
+              ^{:go/apos {2 [261 11]} :go/pos {:dot [261 5] :lparen [261 10] :name-pos [261 6] :rparen [261 14]}} (.want ^{:go/pos {:name-pos [261 4]}} l \<)
+              (let [^{:go/pos {:name-pos [262 4] :tok-pos [262 6]}} t ^{:go/pos {:dot [262 10] :lparen [262 20] :name-pos [262 11] :rparen [262 21]}} (.angleText ^{:go/pos {:name-pos [262 9]}} l)]
+                ^{:go/pos {:tok-pos [263 6]}} (set! ^{:go/pos {:name-pos [263 4]}} t ^{:go/pos {:lparen [263 25] :rparen [263 27]}} (^{:go/pos {:dot [263 15] :name-pos [263 16] :x-pos [263 8]}} strings/TrimSpace ^{:go/pos {:name-pos [263 26]}} t))
+                ^{:go/pos {:if [264 4] :lbrace [264 69] :rbrace [266 4]}} (when ^{:go/pos {:op-pos [264 39]}} (or ^{:go/pos {:op-pos [264 7]}} (not ^{:go/apos {2 [264 29]} :go/pos {:lparen [264 25] :rparen [264 37]}} (^{:go/pos {:dot [264 15] :name-pos [264 16] :x-pos [264 8]}} strings/HasPrefix ^{:go/pos {:name-pos [264 26]}} t "slice(")) ^{:go/pos {:op-pos [264 42]}} (not ^{:go/apos {2 [264 64]} :go/pos {:lparen [264 60] :rparen [264 67]}} (^{:go/pos {:dot [264 50] :name-pos [264 51] :x-pos [264 43]}} strings/HasSuffix ^{:go/pos {:name-pos [264 61]}} t ")")))
+                  ^{:go/apos {1 [265 10]} :go/pos {:lparen [265 9] :rparen [265 48]}} (^{:go/pos {:name-pos [265 5]}} fail "sparse encoding: a dimension's %q" ^{:go/pos {:name-pos [265 47]}} t))
+
+                (let [^{:go/pos {:name-pos [267 4] :tok-pos [267 10]}} parts ^{:go/apos {2 [267 54]} :go/pos {:lparen [267 26] :rparen [267 57]}} (^{:go/pos {:dot [267 20] :name-pos [267 21] :x-pos [267 13]}} strings/Split ^{:go/pos {:lbrack [267 28] :rbrack [267 51]}} (subslice ^{:go/pos {:name-pos [267 27]}} t ^{:go/apos {1 [267 33]} :go/pos {:lparen [267 32] :rparen [267 41]}} (^{:go/pos {:name-pos [267 29]}} len "slice(") ^{:go/apos {2 [267 50]} :go/pos {:op-pos [267 49]}} (- ^{:go/pos {:lparen [267 46] :rparen [267 48]}} (^{:go/pos {:name-pos [267 43]}} len ^{:go/pos {:name-pos [267 47]}} t) 1)) ",")]
+                  ^{:go/pos {:if [268 4] :lbrace [268 23] :rbrace [270 4]}} (when ^{:go/apos {2 [268 21]} :go/pos {:op-pos [268 18]}} (!= ^{:go/pos {:lparen [268 10] :rparen [268 16]}} (^{:go/pos {:name-pos [268 7]}} len ^{:go/pos {:name-pos [268 11]}} parts) 3)
+                    ^{:go/apos {1 [269 10]} :go/pos {:lparen [269 9] :rparen [269 40]}} (^{:go/pos {:name-pos [269 5]}} fail "sparse encoding: slice %q" ^{:go/pos {:name-pos [269 39]}} t))
+
+                  (let [^{:go/pos {:name-pos [271 4] :tok-pos [271 6]}} v ^{:go/apos {2 [271 23]} :go/pos {:lparen [271 13] :rparen [271 24]}} (^{:go/pos {:name-pos [271 9]}} make ^{:go/pos {:lbrack [271 14]}} (slice ^{:go/pos {:name-pos [271 16]}} int64) 3)]
+                    ^{:go/pos {:for [272 4] :lbrace [272 28] :range [272 16] :rbrace [279 4] :tok-pos [272 13]}} (range [^{:go/pos {:name-pos [272 8]}} i ^{:go/pos {:name-pos [272 11]}} p ^{:go/pos {:name-pos [272 22]}} parts]
+                      ^{:go/pos {:tok-pos [273 7]}} (set! ^{:go/pos {:name-pos [273 5]}} p ^{:go/pos {:lparen [273 26] :rparen [273 28]}} (^{:go/pos {:dot [273 16] :name-pos [273 17] :x-pos [273 9]}} strings/TrimSpace ^{:go/pos {:name-pos [273 27]}} p))
+                      ^{:go/pos {:else-lbrace [276 12] :else-rbrace [278 5] :if [274 5] :lbrace [274 17] :rbrace [276 5]}} (if ^{:go/apos {2 [274 13]} :go/pos {:op-pos [274 10]}} (== ^{:go/pos {:name-pos [274 8]}} p "?")
+                        ^{:go/apos {3 [275 13]} :go/pos {:lbrack [275 7] :rbrack [275 9] :tok-pos [275 11]}} (aset ^{:go/pos {:name-pos [275 6]}} v ^{:go/pos {:name-pos [275 8]}} i -1)
+
+                        ^{:go/pos {:tok-pos [277 14]}} (set! (values ^{:go/pos {:lbrack [277 7] :rbrack [277 9]}} (aget ^{:go/pos {:name-pos [277 6]}} v ^{:go/pos {:name-pos [277 8]}} i) ^{:go/pos {:name-pos [277 12]}} _) ^{:go/apos {2 [277 36] 3 [277 40]} :go/pos {:lparen [277 32] :rparen [277 42]}} (^{:go/pos {:dot [277 23] :name-pos [277 24] :x-pos [277 16]}} strconv/ParseInt ^{:go/pos {:name-pos [277 33]}} p 10 64))))
+
+
+                    ^{:go/pos {:tok-pos [280 6]}} (set! ^{:go/pos {:name-pos [280 4]}} s ^{:go/pos {:lbrace [280 15] :rbrace [280 32]}} (lit ^{:go/pos {:name-pos [280 8]}} spSlice ^{:go/apos {2 [280 18]} :go/pos {:lbrack [280 17] :rbrack [280 19]}} (aget ^{:go/pos {:name-pos [280 16]}} v 0) ^{:go/apos {2 [280 24]} :go/pos {:lbrack [280 23] :rbrack [280 25]}} (aget ^{:go/pos {:name-pos [280 22]}} v 1) ^{:go/apos {2 [280 30]} :go/pos {:lbrack [280 29] :rbrack [280 31]}} (aget ^{:go/pos {:name-pos [280 28]}} v 2)))
+                    ^{:go/apos {2 [281 15]} :go/pos {:tok-pos [281 13]}} (set! ^{:go/pos {:name-pos [281 4]}} hasSlice true))))))
+
+          ^{:go/pos {:tok-pos [283 10]}} (set! ^{:go/pos {:name-pos [283 3]}} slices ^{:go/pos {:lparen [283 18] :rparen [283 28]}} (^{:go/pos {:name-pos [283 12]}} append ^{:go/pos {:name-pos [283 19]}} slices ^{:go/pos {:name-pos [283 27]}} s))
+          ^{:go/apos {2 [284 9]} :go/pos {:dot [284 4] :lparen [284 8] :name-pos [284 5] :rparen [284 12]}} (.eat ^{:go/pos {:name-pos [284 3]}} l \,))))
+
+    ^{:go/pos {:tok-pos [286 12]}} (set! ^{:go/pos {:dot [286 3] :name-pos [286 4]}} (.-DimRank ^{:go/pos {:name-pos [286 2]}} e) ^{:go/pos {:lparen [286 17] :rparen [286 22]}} (^{:go/pos {:name-pos [286 14]}} len ^{:go/pos {:name-pos [286 18]}} dims))
+    ^{:go/pos {:if [287 2] :lbrace [287 14] :rbrace [289 2]}} (when ^{:go/pos {:name-pos [287 5]}} hasSlice
+      ^{:go/pos {:tok-pos [288 12]}} (set! ^{:go/pos {:dot [288 4] :name-pos [288 5]}} (.-Slices ^{:go/pos {:name-pos [288 3]}} e) ^{:go/pos {:name-pos [288 14]}} slices))
+
+    ^{:go/apos {2 [290 9]} :go/pos {:dot [290 3] :lparen [290 8] :name-pos [290 4] :rparen [290 12]}} (.want ^{:go/pos {:name-pos [290 2]}} l \-)
+    ^{:go/apos {2 [291 9]} :go/pos {:dot [291 3] :lparen [291 8] :name-pos [291 4] :rparen [291 12]}} (.want ^{:go/pos {:name-pos [291 2]}} l \>)
+    ^{:go/apos {2 [292 9]} :go/pos {:dot [292 3] :lparen [292 8] :name-pos [292 4] :rparen [292 12]}} (.want ^{:go/pos {:name-pos [292 2]}} l \()
+    ^{:go/pos {:for [293 2] :lbrace [293 18] :rbrace [356 2]}} (while ^{:go/pos {:op-pos [293 6]}} (not ^{:go/apos {2 [293 13]} :go/pos {:dot [293 8] :lparen [293 12] :name-pos [293 9] :rparen [293 16]}} (.eat ^{:go/pos {:name-pos [293 7]}} l \)))
+      (let [^{:go/pos {:name-pos [294 3] :tok-pos [294 5]}} d ^{:go/pos {:dot [294 9] :lparen [294 14] :name-pos [294 10] :rparen [294 15]}} (.word ^{:go/pos {:name-pos [294 8]}} l)
+          ^{:go/pos {:tok-pos [295 10]}} (values ^{:go/pos {:name-pos [295 3]}} di ^{:go/pos {:name-pos [295 7]}} ok) ^{:go/pos {:lbrack [295 17] :rbrack [295 19]}} (aget ^{:go/pos {:name-pos [295 13]}} dims ^{:go/pos {:name-pos [295 18]}} d)]
+        ^{:go/pos {:if [296 3] :lbrace [296 10] :rbrace [298 3]}} (when ^{:go/pos {:op-pos [296 6]}} (not ^{:go/pos {:name-pos [296 7]}} ok)
+          ^{:go/apos {1 [297 9]} :go/pos {:lparen [297 8] :rparen [297 51]}} (^{:go/pos {:name-pos [297 4]}} fail "sparse encoding: unknown dimension %q" ^{:go/pos {:name-pos [297 50]}} d))
+
+        (let [^{:go/pos {:name-pos [299 3] :tok-pos [299 5]}} x ^{:go/acolon {2 [299 19]} :go/apos {2 [299 16]} :go/pos {:lbrace [299 15] :rbrace [299 23]}} (lit ^{:go/pos {:name-pos [299 8]}} lvlExpr :Dim ^{:go/pos {:name-pos [299 21]}} di)]
+          ^{:go/pos {:lbrace [300 19] :rbrace [311 3] :switch [300 3]}} (switch ^{:go/pos {:dot [300 11] :lparen [300 16] :name-pos [300 12] :rparen [300 17]}} (.peek ^{:go/pos {:name-pos [300 10]}} l)
+            ^{:go/pos {:case [301 3] :colon [301 11]}} (case ^{:go/apos {0 [301 8]}} [\f]
+              ^{:go/pos {:if [302 4] :lbrace [302 38] :rbrace [304 4]}} (when [^{:go/pos {:name-pos [302 7] :tok-pos [302 9]}} w ^{:go/pos {:dot [302 13] :lparen [302 18] :name-pos [302 14] :rparen [302 19]}} (.word ^{:go/pos {:name-pos [302 12]}} l)] ^{:go/apos {2 [302 27]} :go/pos {:op-pos [302 24]}} (!= ^{:go/pos {:name-pos [302 22]}} w "floordiv")
+                ^{:go/apos {1 [303 10]} :go/pos {:lparen [303 9] :rparen [303 34]}} (^{:go/pos {:name-pos [303 5]}} fail "sparse encoding: %q" ^{:go/pos {:name-pos [303 33]}} w))
+
+              ^{:go/pos {:tok-pos [305 14]}} (set! (values ^{:go/pos {:dot [305 5] :name-pos [305 6]}} (.-Op ^{:go/pos {:name-pos [305 4]}} x) ^{:go/pos {:dot [305 11] :name-pos [305 12]}} (.-K ^{:go/pos {:name-pos [305 10]}} x)) ^{:go/apos {1 [305 16]}} (values \f ^{:go/pos {:dot [305 22] :lparen [305 26] :name-pos [305 23] :rparen [305 27]}} (.num ^{:go/pos {:name-pos [305 21]}} l))))
+            ^{:go/pos {:case [306 3] :colon [306 11]}} (case ^{:go/apos {0 [306 8]}} [\m]
+              ^{:go/pos {:if [307 4] :lbrace [307 33] :rbrace [309 4]}} (when [^{:go/pos {:name-pos [307 7] :tok-pos [307 9]}} w ^{:go/pos {:dot [307 13] :lparen [307 18] :name-pos [307 14] :rparen [307 19]}} (.word ^{:go/pos {:name-pos [307 12]}} l)] ^{:go/apos {2 [307 27]} :go/pos {:op-pos [307 24]}} (!= ^{:go/pos {:name-pos [307 22]}} w "mod")
+                ^{:go/apos {1 [308 10]} :go/pos {:lparen [308 9] :rparen [308 34]}} (^{:go/pos {:name-pos [308 5]}} fail "sparse encoding: %q" ^{:go/pos {:name-pos [308 33]}} w))
+
+              ^{:go/pos {:tok-pos [310 14]}} (set! (values ^{:go/pos {:dot [310 5] :name-pos [310 6]}} (.-Op ^{:go/pos {:name-pos [310 4]}} x) ^{:go/pos {:dot [310 11] :name-pos [310 12]}} (.-K ^{:go/pos {:name-pos [310 10]}} x)) ^{:go/apos {1 [310 16]}} (values \m ^{:go/pos {:dot [310 22] :lparen [310 26] :name-pos [310 23] :rparen [310 27]}} (.num ^{:go/pos {:name-pos [310 21]}} l)))))
+
+          ^{:go/apos {2 [312 10]} :go/pos {:dot [312 4] :lparen [312 9] :name-pos [312 5] :rparen [312 13]}} (.want ^{:go/pos {:name-pos [312 3]}} l \:)
+          (let [^{:go/pos {:name-pos [313 3] :tok-pos [313 6]}} lt ^{:go/acolon {2 [313 23] 4 [313 38]} :go/apos {2 [313 17] 3 [313 25] 4 [313 31] 5 [313 40]} :go/pos {:lbrace [313 16] :rbrace [313 44]}} (lit ^{:go/pos {:name-pos [313 9]}} lvlType :Unique true :Ordered true)]
+            ^{:go/pos {:lbrace [314 27] :rbrace [337 3] :switch [314 3]}} (switch [^{:go/pos {:name-pos [314 10] :tok-pos [314 12]}} f ^{:go/pos {:dot [314 16] :lparen [314 21] :name-pos [314 17] :rparen [314 22]}} (.word ^{:go/pos {:name-pos [314 15]}} l)] ^{:go/pos {:name-pos [314 25]}} f
+              ^{:go/pos {:case [315 3] :colon [315 15]}} (case ^{:go/apos {0 [315 8]}} ["dense"]
+                ^{:go/pos {:tok-pos [316 9]}} (set! ^{:go/pos {:dot [316 6] :name-pos [316 7]}} (.-K ^{:go/pos {:name-pos [316 4]}} lt) ^{:go/pos {:name-pos [316 11]}} lkDense))
+              ^{:go/pos {:case [317 3] :colon [317 15]}} (case ^{:go/apos {0 [317 8]}} ["batch"]
+                ^{:go/pos {:tok-pos [318 9]}} (set! ^{:go/pos {:dot [318 6] :name-pos [318 7]}} (.-K ^{:go/pos {:name-pos [318 4]}} lt) ^{:go/pos {:name-pos [318 11]}} lkBatch))
+              ^{:go/pos {:case [319 3] :colon [319 20]}} (case ^{:go/apos {0 [319 8]}} ["compressed"]
+                ^{:go/pos {:tok-pos [320 9]}} (set! ^{:go/pos {:dot [320 6] :name-pos [320 7]}} (.-K ^{:go/pos {:name-pos [320 4]}} lt) ^{:go/pos {:name-pos [320 11]}} lkCompressed)
+                ^{:go/pos {:if [321 4] :lbrace [321 25] :rbrace [323 4]}} (when ^{:go/pos {:name-pos [321 7]}} sparseDenseLevels
+                  ^{:go/pos {:tok-pos [322 10]}} (set! ^{:go/pos {:dot [322 7] :name-pos [322 8]}} (.-K ^{:go/pos {:name-pos [322 5]}} lt) ^{:go/pos {:name-pos [322 12]}} lkDense)))
+
+              ^{:go/pos {:case [324 3] :colon [324 26]}} (case ^{:go/apos {0 [324 8]}} ["loose_compressed"]
+                ^{:go/pos {:tok-pos [325 9]}} (set! ^{:go/pos {:dot [325 6] :name-pos [325 7]}} (.-K ^{:go/pos {:name-pos [325 4]}} lt) ^{:go/pos {:name-pos [325 11]}} lkLoose))
+              ^{:go/pos {:case [326 3] :colon [326 19]}} (case ^{:go/apos {0 [326 8]}} ["singleton"]
+                ^{:go/pos {:tok-pos [327 9]}} (set! ^{:go/pos {:dot [327 6] :name-pos [327 7]}} (.-K ^{:go/pos {:name-pos [327 4]}} lt) ^{:go/pos {:name-pos [327 11]}} lkSingleton))
+              ^{:go/pos {:case [328 3] :colon [328 20]}} (case ^{:go/apos {0 [328 8]}} ["structured"]
+                ^{:go/pos {:tok-pos [329 9]}} (set! ^{:go/pos {:dot [329 6] :name-pos [329 7]}} (.-K ^{:go/pos {:name-pos [329 4]}} lt) ^{:go/pos {:name-pos [329 11]}} lkNofM)
+                ^{:go/apos {2 [330 11]} :go/pos {:dot [330 5] :lparen [330 10] :name-pos [330 6] :rparen [330 14]}} (.want ^{:go/pos {:name-pos [330 4]}} l \[)
+                ^{:go/pos {:tok-pos [331 9]}} (set! ^{:go/pos {:dot [331 6] :name-pos [331 7]}} (.-N ^{:go/pos {:name-pos [331 4]}} lt) ^{:go/pos {:dot [331 12] :lparen [331 16] :name-pos [331 13] :rparen [331 17]}} (.num ^{:go/pos {:name-pos [331 11]}} l))
+                ^{:go/apos {2 [332 11]} :go/pos {:dot [332 5] :lparen [332 10] :name-pos [332 6] :rparen [332 14]}} (.want ^{:go/pos {:name-pos [332 4]}} l \,)
+                ^{:go/pos {:tok-pos [333 9]}} (set! ^{:go/pos {:dot [333 6] :name-pos [333 7]}} (.-M ^{:go/pos {:name-pos [333 4]}} lt) ^{:go/pos {:dot [333 12] :lparen [333 16] :name-pos [333 13] :rparen [333 17]}} (.num ^{:go/pos {:name-pos [333 11]}} l))
+                ^{:go/apos {2 [334 11]} :go/pos {:dot [334 5] :lparen [334 10] :name-pos [334 6] :rparen [334 14]}} (.want ^{:go/pos {:name-pos [334 4]}} l \]))
+              ^{:go/pos {:case [335 3] :colon [335 10]}} (default
+                ^{:go/apos {1 [336 9]} :go/pos {:lparen [336 8] :rparen [336 46]}} (^{:go/pos {:name-pos [336 4]}} fail "sparse encoding: level format %q" ^{:go/pos {:name-pos [336 45]}} f)))
+
+            ^{:go/pos {:if [338 3] :lbrace [338 17] :rbrace [352 3]}} (when ^{:go/apos {2 [338 12]} :go/pos {:dot [338 7] :lparen [338 11] :name-pos [338 8] :rparen [338 15]}} (.eat ^{:go/pos {:name-pos [338 6]}} l \()
+              ^{:go/pos {:for [339 4] :lbrace [339 20] :rbrace [351 4]}} (while ^{:go/pos {:op-pos [339 8]}} (not ^{:go/apos {2 [339 15]} :go/pos {:dot [339 10] :lparen [339 14] :name-pos [339 11] :rparen [339 18]}} (.eat ^{:go/pos {:name-pos [339 9]}} l \)))
+                ^{:go/pos {:lbrace [340 29] :rbrace [349 5] :switch [340 5]}} (switch [^{:go/pos {:name-pos [340 12] :tok-pos [340 14]}} p ^{:go/pos {:dot [340 18] :lparen [340 23] :name-pos [340 19] :rparen [340 24]}} (.word ^{:go/pos {:name-pos [340 17]}} l)] ^{:go/pos {:name-pos [340 27]}} p
+                  ^{:go/pos {:case [341 5] :colon [341 21]}} (case ^{:go/apos {0 [341 10]}} ["nonunique"]
+                    ^{:go/apos {2 [342 18]} :go/pos {:tok-pos [342 16]}} (set! ^{:go/pos {:dot [342 8] :name-pos [342 9]}} (.-Unique ^{:go/pos {:name-pos [342 6]}} lt) false))
+                  ^{:go/pos {:case [343 5] :colon [343 22]}} (case ^{:go/apos {0 [343 10]}} ["nonordered"]
+                    ^{:go/apos {2 [344 19]} :go/pos {:tok-pos [344 17]}} (set! ^{:go/pos {:dot [344 8] :name-pos [344 9]}} (.-Ordered ^{:go/pos {:name-pos [344 6]}} lt) false))
+                  ^{:go/pos {:case [345 5] :colon [345 15]}} (case ^{:go/apos {0 [345 10]}} ["soa"]
+                    ^{:go/apos {2 [346 15]} :go/pos {:tok-pos [346 13]}} (set! ^{:go/pos {:dot [346 8] :name-pos [346 9]}} (.-SoA ^{:go/pos {:name-pos [346 6]}} lt) true))
+                  ^{:go/pos {:case [347 5] :colon [347 12]}} (default
+                    ^{:go/apos {1 [348 11]} :go/pos {:lparen [348 10] :rparen [348 50]}} (^{:go/pos {:name-pos [348 6]}} fail "sparse encoding: level property %q" ^{:go/pos {:name-pos [348 49]}} p)))
+
+                ^{:go/apos {2 [350 11]} :go/pos {:dot [350 6] :lparen [350 10] :name-pos [350 7] :rparen [350 14]}} (.eat ^{:go/pos {:name-pos [350 5]}} l \,)))
+
+
+            ^{:go/pos {:tok-pos [353 9]}} (set! ^{:go/pos {:dot [353 4] :name-pos [353 5]}} (.-Lvl ^{:go/pos {:name-pos [353 3]}} e) ^{:go/pos {:lparen [353 17] :rparen [353 27]}} (^{:go/pos {:name-pos [353 11]}} append ^{:go/pos {:dot [353 19] :name-pos [353 20]}} (.-Lvl ^{:go/pos {:name-pos [353 18]}} e) ^{:go/pos {:name-pos [353 25]}} lt))
+            ^{:go/pos {:tok-pos [354 10]}} (set! ^{:go/pos {:dot [354 4] :name-pos [354 5]}} (.-Expr ^{:go/pos {:name-pos [354 3]}} e) ^{:go/pos {:lparen [354 18] :rparen [354 28]}} (^{:go/pos {:name-pos [354 12]}} append ^{:go/pos {:dot [354 20] :name-pos [354 21]}} (.-Expr ^{:go/pos {:name-pos [354 19]}} e) ^{:go/pos {:name-pos [354 27]}} x))
+            ^{:go/apos {2 [355 9]} :go/pos {:dot [355 4] :lparen [355 8] :name-pos [355 5] :rparen [355 12]}} (.eat ^{:go/pos {:name-pos [355 3]}} l \,)))))
+
+    ^{:go/pos {:tok-pos [357 12]}} (set! ^{:go/pos {:dot [357 3] :name-pos [357 4]}} (.-LvlRank ^{:go/pos {:name-pos [357 2]}} e) ^{:go/pos {:lparen [357 17] :rparen [357 23]}} (^{:go/pos {:name-pos [357 14]}} len ^{:go/pos {:dot [357 19] :name-pos [357 20]}} (.-Lvl ^{:go/pos {:name-pos [357 18]}} e)))))
+
+
+
+^{:go/pos {:doc [360 1] :func [361 1] :lbrace [361 48] :rbrace [374 1] :return [373 2]}} (go/method ^{:go/pos {:name-pos [361 17]}} lvlSizes "lvlSizes are the level sizes of dimension sizes.\n" ^{:tag ^{:go/pos {:lbrack [361 40]}} (slice ^{:go/pos {:name-pos [361 42]}} int64) :go/pos {:closing [361 38] :opening [361 25] :recv-closing [361 15] :recv-opening [361 6]}} [^{:tag ^{:go/pos {:star [361 9]}} (* ^{:go/pos {:name-pos [361 10]}} spEnc) :go/pos {:name-pos [361 7]}} e ^{:tag ^{:go/pos {:lbrack [361 31]}} (slice ^{:go/pos {:name-pos [361 33]}} int64) :go/pos {:name-pos [361 26]}} dims]
+  (let [^{:go/pos {:name-pos [362 2] :tok-pos [362 6]}} out ^{:go/pos {:lparen [362 13] :rparen [362 32]}} (^{:go/pos {:name-pos [362 9]}} make ^{:go/pos {:lbrack [362 14]}} (slice ^{:go/pos {:name-pos [362 16]}} int64) ^{:go/pos {:dot [362 24] :name-pos [362 25]}} (.-LvlRank ^{:go/pos {:name-pos [362 23]}} e))]
+    ^{:go/pos {:for [363 2] :lbrace [363 27] :range [363 14] :rbrace [372 2] :tok-pos [363 11]}} (range [^{:go/pos {:name-pos [363 6]}} l ^{:go/pos {:name-pos [363 9]}} x ^{:go/pos {:dot [363 21] :name-pos [363 22]}} (.-Expr ^{:go/pos {:name-pos [363 20]}} e)]
+      ^{:go/pos {:lbrace [364 15] :rbrace [371 3] :switch [364 3]}} (switch ^{:go/pos {:dot [364 11] :name-pos [364 12]}} (.-Op ^{:go/pos {:name-pos [364 10]}} x)
+        ^{:go/pos {:case [365 3] :colon [365 9]}} (case ^{:go/apos {0 [365 8]}} [0]
+          ^{:go/pos {:lbrack [366 7] :rbrack [366 9] :tok-pos [366 11]}} (aset ^{:go/pos {:name-pos [366 4]}} out ^{:go/pos {:name-pos [366 8]}} l ^{:go/pos {:lbrack [366 17] :rbrack [366 23]}} (aget ^{:go/pos {:name-pos [366 13]}} dims ^{:go/pos {:dot [366 19] :name-pos [366 20]}} (.-Dim ^{:go/pos {:name-pos [366 18]}} x))))
+        ^{:go/pos {:case [367 3] :colon [367 11]}} (case ^{:go/apos {0 [367 8]}} [\f]
+          ^{:go/pos {:lbrack [368 7] :rbrack [368 9] :tok-pos [368 11]}} (aset ^{:go/pos {:name-pos [368 4]}} out ^{:go/pos {:name-pos [368 8]}} l ^{:go/pos {:op-pos [368 25]}} (/ ^{:go/pos {:lbrack [368 17] :rbrack [368 23]}} (aget ^{:go/pos {:name-pos [368 13]}} dims ^{:go/pos {:dot [368 19] :name-pos [368 20]}} (.-Dim ^{:go/pos {:name-pos [368 18]}} x)) ^{:go/pos {:dot [368 28] :name-pos [368 29]}} (.-K ^{:go/pos {:name-pos [368 27]}} x))))
+        ^{:go/pos {:case [369 3] :colon [369 11]}} (case ^{:go/apos {0 [369 8]}} [\m]
+          ^{:go/pos {:lbrack [370 7] :rbrack [370 9] :tok-pos [370 11]}} (aset ^{:go/pos {:name-pos [370 4]}} out ^{:go/pos {:name-pos [370 8]}} l ^{:go/pos {:dot [370 14] :name-pos [370 15]}} (.-K ^{:go/pos {:name-pos [370 13]}} x)))))
+
+
+    ^{:go/pos {:name-pos [373 9]}} out))
+
+
+
+^{:go/pos {:doc [376 1] :func [377 1] :lbrace [377 48] :rbrace [388 1]}} (go/method ^{:go/pos {:name-pos [377 17]}} toLvl "toLvl maps dimension coordinates to level coordinates.\n" ^{:go/pos {:closing [377 46] :opening [377 22] :recv-closing [377 15] :recv-opening [377 6]}} [^{:tag ^{:go/pos {:star [377 9]}} (* ^{:go/pos {:name-pos [377 10]}} spEnc) :go/pos {:name-pos [377 7]}} e ^{:tag ^{:go/pos {:lbrack [377 26]}} (slice ^{:go/pos {:name-pos [377 28]}} int64) :go/pos {:name-pos [377 23]}} dc ^{:tag ^{:go/pos {:lbrack [377 38]}} (slice ^{:go/pos {:name-pos [377 40]}} uint64) :go/pos {:name-pos [377 35]}} lc]
+  ^{:go/pos {:for [378 2] :lbrace [378 27] :range [378 14] :rbrace [387 2] :tok-pos [378 11]}} (range [^{:go/pos {:name-pos [378 6]}} l ^{:go/pos {:name-pos [378 9]}} x ^{:go/pos {:dot [378 21] :name-pos [378 22]}} (.-Expr ^{:go/pos {:name-pos [378 20]}} e)]
+    (let [^{:go/pos {:name-pos [379 3] :tok-pos [379 5]}} c ^{:go/pos {:lbrack [379 10] :rbrack [379 16]}} (aget ^{:go/pos {:name-pos [379 8]}} dc ^{:go/pos {:dot [379 12] :name-pos [379 13]}} (.-Dim ^{:go/pos {:name-pos [379 11]}} x))]
+      ^{:go/pos {:lbrace [380 15] :rbrace [385 3] :switch [380 3]}} (switch ^{:go/pos {:dot [380 11] :name-pos [380 12]}} (.-Op ^{:go/pos {:name-pos [380 10]}} x)
+        ^{:go/pos {:case [381 3] :colon [381 11]}} (case ^{:go/apos {0 [381 8]}} [\f]
+          ^{:go/pos {:tok-pos [382 6]}} (set! ^{:go/pos {:name-pos [382 4]}} c / ^{:go/pos {:dot [382 10] :name-pos [382 11]}} (.-K ^{:go/pos {:name-pos [382 9]}} x)))
+        ^{:go/pos {:case [383 3] :colon [383 11]}} (case ^{:go/apos {0 [383 8]}} [\m]
+          ^{:go/pos {:tok-pos [384 6]}} (set! ^{:go/pos {:name-pos [384 4]}} c % ^{:go/pos {:dot [384 10] :name-pos [384 11]}} (.-K ^{:go/pos {:name-pos [384 9]}} x))))
+
+      ^{:go/pos {:lbrack [386 5] :rbrack [386 7] :tok-pos [386 9]}} (aset ^{:go/pos {:name-pos [386 3]}} lc ^{:go/pos {:name-pos [386 6]}} l ^{:go/pos {:lparen [386 17] :rparen [386 19]}} (conv ^{:go/pos {:name-pos [386 11]}} uint64 ^{:go/pos {:name-pos [386 18]}} c)))))
+
+
+
+
+^{:go/pos {:doc [390 1] :func [391 1] :lbrace [391 48] :rbrace [405 1]}} (go/method ^{:go/pos {:name-pos [391 17]}} toDim "toDim maps level coordinates back to dimension coordinates.\n" ^{:go/pos {:closing [391 46] :opening [391 22] :recv-closing [391 15] :recv-opening [391 6]}} [^{:tag ^{:go/pos {:star [391 9]}} (* ^{:go/pos {:name-pos [391 10]}} spEnc) :go/pos {:name-pos [391 7]}} e ^{:tag ^{:go/pos {:lbrack [391 26]}} (slice ^{:go/pos {:name-pos [391 28]}} uint64) :go/pos {:name-pos [391 23]}} lc ^{:tag ^{:go/pos {:lbrack [391 39]}} (slice ^{:go/pos {:name-pos [391 41]}} int64) :go/pos {:name-pos [391 36]}} dc]
+  ^{:go/pos {:for [392 2] :lbrace [392 20] :range [392 11] :rbrace [394 2] :tok-pos [392 8]}} (range [^{:go/pos {:name-pos [392 6]}} d ^{:go/pos {:name-pos [392 17]}} dc]
+    ^{:go/apos {3 [393 11]} :go/pos {:lbrack [393 5] :rbrack [393 7] :tok-pos [393 9]}} (aset ^{:go/pos {:name-pos [393 3]}} dc ^{:go/pos {:name-pos [393 6]}} d 0))
+
+  ^{:go/pos {:for [395 2] :lbrace [395 27] :range [395 14] :rbrace [404 2] :tok-pos [395 11]}} (range [^{:go/pos {:name-pos [395 6]}} l ^{:go/pos {:name-pos [395 9]}} x ^{:go/pos {:dot [395 21] :name-pos [395 22]}} (.-Expr ^{:go/pos {:name-pos [395 20]}} e)]
+    ^{:go/pos {:lbrace [396 15] :rbrace [403 3] :switch [396 3]}} (switch ^{:go/pos {:dot [396 11] :name-pos [396 12]}} (.-Op ^{:go/pos {:name-pos [396 10]}} x)
+      ^{:go/pos {:case [397 3] :colon [397 9]}} (case ^{:go/apos {0 [397 8]}} [0]
+        ^{:go/pos {:lbrack [398 6] :rbrack [398 12] :tok-pos [398 14]}} (aset ^{:go/pos {:name-pos [398 4]}} dc ^{:go/pos {:dot [398 8] :name-pos [398 9]}} (.-Dim ^{:go/pos {:name-pos [398 7]}} x) ^{:go/pos {:lparen [398 21] :rparen [398 27]}} (conv ^{:go/pos {:name-pos [398 16]}} int64 ^{:go/pos {:lbrack [398 24] :rbrack [398 26]}} (aget ^{:go/pos {:name-pos [398 22]}} lc ^{:go/pos {:name-pos [398 25]}} l))))
+      ^{:go/pos {:case [399 3] :colon [399 11]}} (case ^{:go/apos {0 [399 8]}} [\f]
+        ^{:go/pos {:tok-pos [400 14]}} (set! ^{:go/pos {:lbrack [400 6] :rbrack [400 12]}} (aget ^{:go/pos {:name-pos [400 4]}} dc ^{:go/pos {:dot [400 8] :name-pos [400 9]}} (.-Dim ^{:go/pos {:name-pos [400 7]}} x)) + ^{:go/pos {:op-pos [400 30]}} (* ^{:go/pos {:lparen [400 22] :rparen [400 28]}} (conv ^{:go/pos {:name-pos [400 17]}} int64 ^{:go/pos {:lbrack [400 25] :rbrack [400 27]}} (aget ^{:go/pos {:name-pos [400 23]}} lc ^{:go/pos {:name-pos [400 26]}} l)) ^{:go/pos {:dot [400 33] :name-pos [400 34]}} (.-K ^{:go/pos {:name-pos [400 32]}} x))))
+      ^{:go/pos {:case [401 3] :colon [401 11]}} (case ^{:go/apos {0 [401 8]}} [\m]
+        ^{:go/pos {:tok-pos [402 14]}} (set! ^{:go/pos {:lbrack [402 6] :rbrack [402 12]}} (aget ^{:go/pos {:name-pos [402 4]}} dc ^{:go/pos {:dot [402 8] :name-pos [402 9]}} (.-Dim ^{:go/pos {:name-pos [402 7]}} x)) + ^{:go/pos {:lparen [402 22] :rparen [402 28]}} (conv ^{:go/pos {:name-pos [402 17]}} int64 ^{:go/pos {:lbrack [402 25] :rbrack [402 27]}} (aget ^{:go/pos {:name-pos [402 23]}} lc ^{:go/pos {:name-pos [402 26]}} l)))))))
+
+
+
+
+^{:go/apos {4 [413 9]} :go/pos {:func [407 1] :lbrace [407 33] :rbrace [414 1] :return [413 2]}} (go/method ^{:go/pos {:name-pos [407 17]}} allDense ^{:tag ^{:go/pos {:name-pos [407 28]}} bool :go/pos {:closing [407 26] :opening [407 25] :recv-closing [407 15] :recv-opening [407 6]}} [^{:tag ^{:go/pos {:star [407 9]}} (* ^{:go/pos {:name-pos [407 10]}} spEnc) :go/pos {:name-pos [407 7]}} e]
+  ^{:go/pos {:for [408 2] :lbrace [408 26] :range [408 14] :rbrace [412 2] :tok-pos [408 11]}} (range [^{:go/pos {:name-pos [408 6]}} _ ^{:go/pos {:name-pos [408 9]}} l ^{:go/pos {:dot [408 21] :name-pos [408 22]}} (.-Lvl ^{:go/pos {:name-pos [408 20]}} e)]
+    ^{:go/pos {:if [409 3] :lbrace [409 39] :rbrace [411 3]}} (when ^{:go/pos {:op-pos [409 21]}} (and ^{:go/pos {:op-pos [409 10]}} (!= ^{:go/pos {:dot [409 7] :name-pos [409 8]}} (.-K ^{:go/pos {:name-pos [409 6]}} l) ^{:go/pos {:name-pos [409 13]}} lkDense) ^{:go/pos {:op-pos [409 28]}} (!= ^{:go/pos {:dot [409 25] :name-pos [409 26]}} (.-K ^{:go/pos {:name-pos [409 24]}} l) ^{:go/pos {:name-pos [409 31]}} lkBatch))
+      ^{:go/apos {1 [410 11]} :go/pos {:return [410 4]}} (return false)))
+
+
+  true)
+
+
+
+^{:go/pos {:doc [416 1] :tok-pos [417 1]}} (go/type ^{:go/pos {:name-pos [417 6]}} SpTensor "SpTensor is a sparse tensor's value: its storage (SparseTensorStorage's positions, coordinates and values).\n" ^{:go/pos {:lbrace [417 22] :rbrace [434 1] :struct [417 15]}} (struct
+    ^{:tag ^{:go/pos {:star [418 9]}} (* ^{:go/pos {:name-pos [418 10]}} Type) :go/pos {:name-pos [418 2]}} T ; the tensor type, its encoding E
+    ^{:tag ^{:go/pos {:star [419 9]}} (* ^{:go/pos {:name-pos [419 10]}} spEnc) :go/pos {:name-pos [419 2]}} E
+    ^{:tag ^{:go/pos {:lbrack [420 9]}} (slice ^{:go/pos {:name-pos [420 11]}} int64) :go/pos {:name-pos [420 2]}} DimSz
+    ^{:tag ^{:go/pos {:lbrack [421 9]}} (slice ^{:go/pos {:name-pos [421 11]}} int64) :go/pos {:name-pos [421 2]}} LvlSz
+    ^{:tag ^{:go/pos {:lbrack [422 9]}} (slice ^{:go/pos {:lbrack [422 11]}} (slice ^{:go/pos {:name-pos [422 13]}} uint64)) :go/pos {:name-pos [422 2]}} Pos
+    ^{:tag ^{:go/pos {:lbrack [423 9]}} (slice ^{:go/pos {:lbrack [423 11]}} (slice ^{:go/pos {:name-pos [423 13]}} uint64)) :go/pos {:name-pos [423 2]}} Crd
+    ^{:tag ^{:go/pos {:lbrack [424 9]}} (slice ^{:go/pos {:name-pos [424 11]}} Val) :go/pos {:name-pos [424 2]}} Vals
+    ^{:tag ^{:go/pos {:name-pos [425 9]}} bool :go/pos {:name-pos [425 2]}} Fresh ; tensor.empty's or bufferization.alloc_tensor's (it "materializes" into a kernel: CodegenEnv's isMaterializing)
+    ^{:tag ^{:go/pos {:lbrack [426 9]}} (slice ^{:go/pos {:name-pos [426 11]}} spEl) :go/pos {:name-pos [426 2]}} pend
+    ^{:tag ^{:go/pos {:name-pos [427 9]}} bool :go/pos {:name-pos [427 2]}} hasPnd
+    ^{:tag ^{:go/pos {:map [428 9]}} (map ^{:go/pos {:name-pos [428 13]}} uint64 ^{:go/pos {:name-pos [428 20]}} int) :go/pos {:name-pos [428 2]}} index ; the stored values' indices by linearized level coordinates (lookup)
+
+
+    ^{:tag ^{:go/pos {:name-pos [431 13]}} int :doc "batch levels (the leading ones): each batch's storage of the other levels, every batch of the same lengths (the\ncodegen's assumption, SparseAssembleOpConverter's FIXME): PosB, CrdB and ValB are a batch's lengths\n" :go/pos {:name-pos [431 2]}} NB
+    ^{:tag ^{:go/pos {:lbrack [432 13]}} (slice ^{:go/pos {:name-pos [432 15]}} int) :go/pos {:name-pos [432 2]}} PosB ^{:tag ^{:go/pos {:lbrack [432 13]}} (slice ^{:go/pos {:name-pos [432 15]}} int) :go/pos {:name-pos [432 8]}} CrdB
+    ^{:tag ^{:go/pos {:name-pos [433 13]}} int :go/pos {:name-pos [433 2]}} ValB))
+
+
+^{:go/pos {:func [436 1] :lbrace [436 36] :rbrace [442 1] :return [441 2]}} (go/method ^{:go/pos {:name-pos [436 20]}} batches ^{:tag ^{:go/pos {:name-pos [436 30]}} int64 :go/pos {:closing [436 28] :opening [436 27] :recv-closing [436 18] :recv-opening [436 6]}} [^{:tag ^{:go/pos {:star [436 9]}} (* ^{:go/pos {:name-pos [436 10]}} SpTensor) :go/pos {:name-pos [436 7]}} s]
+  (let [^{:go/pos {:name-pos [437 2] :tok-pos [437 4]}} b ^{:go/apos {2 [437 13]} :go/pos {:lparen [437 12] :rparen [437 14]}} (conv ^{:go/pos {:name-pos [437 7]}} int64 1)]
+    ^{:go/pos {:for [438 2] :lbrace [438 28] :rbrace [440 2]}} (for ^{:go/apos {1 [438 11]}} [^{:go/pos {:name-pos [438 6] :tok-pos [438 8]}} l 0] ^{:go/pos {:op-pos [438 16]}} (< ^{:go/pos {:name-pos [438 14]}} l ^{:go/pos {:dot [438 19] :name-pos [438 20]}} (.-NB ^{:go/pos {:name-pos [438 18]}} s)) ^{:go/pos {:tok-pos [438 25]}} (inc! ^{:go/pos {:name-pos [438 24]}} l)
+      ^{:go/pos {:tok-pos [439 5]}} (set! ^{:go/pos {:name-pos [439 3]}} b * ^{:go/pos {:lbrack [439 15] :rbrack [439 17]}} (aget ^{:go/pos {:dot [439 9] :name-pos [439 10]}} (.-LvlSz ^{:go/pos {:name-pos [439 8]}} s) ^{:go/pos {:name-pos [439 16]}} l)))
+
+    ^{:go/pos {:name-pos [441 9]}} b))
+
+
+^{:go/pos {:func [444 1] :lbrace [444 29] :rbrace [450 1] :return [449 2]}} (go/func ^{:go/pos {:name-pos [444 6]}} numBatch ^{:tag ^{:go/pos {:name-pos [444 25]}} int :go/pos {:closing [444 23] :opening [444 14]}} [^{:tag ^{:go/pos {:star [444 17]}} (* ^{:go/pos {:name-pos [444 18]}} spEnc) :go/pos {:name-pos [444 15]}} e]
+  (let ^{:go/apos {1 [445 7]}} [^{:go/pos {:name-pos [445 2] :tok-pos [445 4]}} n 0]
+    ^{:go/pos {:for [446 2] :lbrace [446 45] :rbrace [448 2]}} (while ^{:go/pos {:op-pos [446 20]}} (and ^{:go/pos {:op-pos [446 8]}} (< ^{:go/pos {:name-pos [446 6]}} n ^{:go/pos {:dot [446 11] :name-pos [446 12]}} (.-LvlRank ^{:go/pos {:name-pos [446 10]}} e)) ^{:go/pos {:op-pos [446 34]}} (== ^{:go/pos {:dot [446 31] :name-pos [446 32]}} (.-K ^{:go/pos {:lbrack [446 28] :rbrack [446 30]}} (aget ^{:go/pos {:dot [446 24] :name-pos [446 25]}} (.-Lvl ^{:go/pos {:name-pos [446 23]}} e) ^{:go/pos {:name-pos [446 29]}} n)) ^{:go/pos {:name-pos [446 37]}} lkBatch))
+      ^{:go/pos {:tok-pos [447 4]}} (inc! ^{:go/pos {:name-pos [447 3]}} n))
+
+    ^{:go/pos {:name-pos [449 9]}} n))
+
+
+
+^{:go/pos {:doc [452 1] :tok-pos [453 1]}} (go/type ^{:go/pos {:name-pos [453 6]}} spEl "spEl is an element at level coordinates.\n" ^{:go/pos {:lbrace [453 18] :rbrace [456 1] :struct [453 11]}} (struct
+    ^{:tag ^{:go/pos {:lbrack [454 4]}} (slice ^{:go/pos {:name-pos [454 6]}} uint64) :go/pos {:name-pos [454 2]}} L
+    ^{:tag ^{:go/pos {:name-pos [455 4]}} Val :go/pos {:name-pos [455 2]}} V))
+
+
+^{:go/pos {:func [458 1] :lbrace [458 27] :rbrace [463 1] :return [462 2]}} (go/func ^{:go/pos {:name-pos [458 6]}} spZero ^{:tag ^{:go/pos {:name-pos [458 23]}} Val :go/pos {:closing [458 21] :opening [458 12]}} [^{:tag ^{:go/pos {:star [458 16]}} (* ^{:go/pos {:name-pos [458 17]}} Type) :go/pos {:name-pos [458 13]}} et]
+  ^{:go/pos {:if [459 2] :lbrace [459 26] :rbrace [461 2]}} (when ^{:go/pos {:op-pos [459 14]}} (== ^{:go/pos {:dot [459 11] :name-pos [459 12]}} (.-K ^{:go/pos {:dot [459 7] :lparen [459 9] :name-pos [459 8] :rparen [459 10]}} (.R ^{:go/pos {:name-pos [459 5]}} et)) ^{:go/pos {:name-pos [459 17]}} TComplex)
+    ^{:go/pos {:return [460 3]}} (return ^{:go/acolon {2 [460 15]} :go/apos {2 [460 14]} :go/pos {:lbrace [460 13] :rbrace [460 24]}} (lit ^{:go/pos {:name-pos [460 10]}} Val :R ^{:go/pos {:op-pos [460 17]}} (addr ^{:go/pos {:lbrace [460 22] :rbrace [460 23]}} (lit ^{:go/pos {:name-pos [460 18]}} Cplx)))))
+
+  ^{:go/pos {:lbrace [462 12] :rbrace [462 13]}} (lit ^{:go/pos {:name-pos [462 9]}} Val))
+
+
+
+^{:go/apos {5 [472 9]} :go/pos {:doc [465 1] :func [466 1] :lbrace [466 33] :rbrace [473 1] :return [472 2]}} (go/func ^{:go/pos {:name-pos [466 6]}} spLess "spLess orders elements lexicographically by level coordinates.\n" ^{:tag ^{:go/pos {:name-pos [466 28]}} bool :go/pos {:closing [466 26] :opening [466 12]}} [^{:tag ^{:go/pos {:lbrack [466 18]}} (slice ^{:go/pos {:name-pos [466 20]}} uint64) :go/pos {:name-pos [466 13]}} a ^{:tag ^{:go/pos {:lbrack [466 18]}} (slice ^{:go/pos {:name-pos [466 20]}} uint64) :go/pos {:name-pos [466 16]}} b]
+  ^{:go/pos {:for [467 2] :lbrace [467 19] :range [467 11] :rbrace [471 2] :tok-pos [467 8]}} (range [^{:go/pos {:name-pos [467 6]}} i ^{:go/pos {:name-pos [467 17]}} a]
+    ^{:go/pos {:if [468 3] :lbrace [468 19] :rbrace [470 3]}} (when ^{:go/pos {:op-pos [468 11]}} (!= ^{:go/pos {:lbrack [468 7] :rbrack [468 9]}} (aget ^{:go/pos {:name-pos [468 6]}} a ^{:go/pos {:name-pos [468 8]}} i) ^{:go/pos {:lbrack [468 15] :rbrack [468 17]}} (aget ^{:go/pos {:name-pos [468 14]}} b ^{:go/pos {:name-pos [468 16]}} i))
+      ^{:go/pos {:return [469 4]}} (return ^{:go/pos {:op-pos [469 16]}} (< ^{:go/pos {:lbrack [469 12] :rbrack [469 14]}} (aget ^{:go/pos {:name-pos [469 11]}} a ^{:go/pos {:name-pos [469 13]}} i) ^{:go/pos {:lbrack [469 19] :rbrack [469 21]}} (aget ^{:go/pos {:name-pos [469 18]}} b ^{:go/pos {:name-pos [469 20]}} i)))))
+
+
+  false)
+
+
+
+
+^{:go/pos {:doc [475 1] :func [477 1] :lbrace [477 61] :rbrace [489 1] :return [488 2]}} (go/func ^{:go/pos {:name-pos [477 6]}} newSparse "newSparse builds a sparse tensor of type t with dimension sizes dims from level elements (SparseTensorCOO's sort, then\nfromCOO): sorted lexicographically by level coordinates unless a level is unordered (insertion order kept).\n" ^{:tag ^{:go/pos {:star [477 51]}} (* ^{:go/pos {:name-pos [477 52]}} SpTensor) :go/pos {:closing [477 49] :opening [477 15]}} [^{:tag ^{:go/pos {:star [477 18]}} (* ^{:go/pos {:name-pos [477 19]}} Type) :go/pos {:name-pos [477 16]}} t ^{:tag ^{:go/pos {:lbrack [477 30]}} (slice ^{:go/pos {:name-pos [477 32]}} int64) :go/pos {:name-pos [477 25]}} dims ^{:tag ^{:go/pos {:lbrack [477 43]}} (slice ^{:go/pos {:name-pos [477 45]}} spEl) :go/pos {:name-pos [477 39]}} els]
+  (let ^{:go/apos {5 [480 13]}} [^{:go/pos {:name-pos [478 2] :tok-pos [478 4]}} e ^{:go/pos {:lparen [478 12] :rparen [478 14]}} (^{:go/pos {:name-pos [478 7]}} encOf ^{:go/pos {:name-pos [478 13]}} t)
+      ^{:go/pos {:name-pos [479 2] :tok-pos [479 4]}} s ^{:go/pos {:op-pos [479 7]}} (addr ^{:go/acolon {2 [479 18] 4 [479 24] 6 [479 34] 8 [479 72] 10 [479 94]} :go/apos {2 [479 17] 4 [479 23] 6 [479 29] 8 [479 67] 10 [479 92]} :go/pos {:lbrace [479 16] :rbrace [479 107]}} (lit ^{:go/pos {:name-pos [479 8]}} SpTensor :T ^{:go/pos {:name-pos [479 20]}} t :E ^{:go/pos {:name-pos [479 26]}} e :DimSz ^{:go/pos {:ellipsis [479 61] :lparen [479 42] :rparen [479 64]}} (^{:go/pos {:name-pos [479 36]}} append ^{:go/apos {2 [479 51]} :go/pos {:lparen [479 50] :rparen [479 54]}} (conv ^{:go/pos {:lbrack [479 43]}} (slice ^{:go/pos {:name-pos [479 45]}} int64) nil) (spread ^{:go/pos {:name-pos [479 57]}} dims)) :LvlSz ^{:go/pos {:dot [479 75] :lparen [479 84] :name-pos [479 76] :rparen [479 89]}} (.lvlSizes ^{:go/pos {:name-pos [479 74]}} e ^{:go/pos {:name-pos [479 85]}} dims) :NB ^{:go/pos {:lparen [479 104] :rparen [479 106]}} (^{:go/pos {:name-pos [479 96]}} numBatch ^{:go/pos {:name-pos [479 105]}} e)))
+      ^{:go/pos {:name-pos [480 2] :tok-pos [480 10]}} ordered true]
+    ^{:go/pos {:for [481 2] :lbrace [481 26] :range [481 14] :rbrace [483 2] :tok-pos [481 11]}} (range [^{:go/pos {:name-pos [481 6]}} _ ^{:go/pos {:name-pos [481 9]}} l ^{:go/pos {:dot [481 21] :name-pos [481 22]}} (.-Lvl ^{:go/pos {:name-pos [481 20]}} e)]
+      ^{:go/pos {:tok-pos [482 11]}} (set! ^{:go/pos {:name-pos [482 3]}} ordered ^{:go/pos {:op-pos [482 21]}} (and ^{:go/pos {:name-pos [482 13]}} ordered ^{:go/pos {:dot [482 25] :name-pos [482 26]}} (.-Ordered ^{:go/pos {:name-pos [482 24]}} l))))
+
+    ^{:go/pos {:if [484 2] :lbrace [484 13] :rbrace [486 2]}} (when ^{:go/pos {:name-pos [484 5]}} ordered
+      ^{:go/pos {:lparen [485 19] :rparen [485 82]}} (^{:go/pos {:dot [485 7] :name-pos [485 8] :x-pos [485 3]}} sort/SliceStable ^{:go/pos {:name-pos [485 20]}} els ^{:go/pos {:func [485 25] :lbrace [485 45] :rbrace [485 81] :return [485 47]}} (fn ^{:tag ^{:go/pos {:name-pos [485 40]}} bool :go/pos {:closing [485 38] :opening [485 29]}} [^{:tag ^{:go/pos {:name-pos [485 35]}} int :go/pos {:name-pos [485 30]}} i ^{:tag ^{:go/pos {:name-pos [485 35]}} int :go/pos {:name-pos [485 33]}} j] ^{:go/pos {:lparen [485 60] :rparen [485 79]}} (^{:go/pos {:name-pos [485 54]}} spLess ^{:go/pos {:dot [485 67] :name-pos [485 68]}} (.-L ^{:go/pos {:lbrack [485 64] :rbrack [485 66]}} (aget ^{:go/pos {:name-pos [485 61]}} els ^{:go/pos {:name-pos [485 65]}} i)) ^{:go/pos {:dot [485 77] :name-pos [485 78]}} (.-L ^{:go/pos {:lbrack [485 74] :rbrack [485 76]}} (aget ^{:go/pos {:name-pos [485 71]}} els ^{:go/pos {:name-pos [485 75]}} j))))))
+
+    ^{:go/pos {:dot [487 3] :lparen [487 9] :name-pos [487 4] :rparen [487 13]}} (.build ^{:go/pos {:name-pos [487 2]}} s ^{:go/pos {:name-pos [487 10]}} els)
+    ^{:go/pos {:name-pos [488 9]}} s))
+
+
+^{:go/pos {:func [491 1] :lbrace [491 34] :rbrace [491 56] :return [491 36]}} (go/method ^{:go/pos {:name-pos [491 20]}} elemT ^{:tag ^{:go/pos {:star [491 28]}} (* ^{:go/pos {:name-pos [491 29]}} Type) :go/pos {:closing [491 26] :opening [491 25] :recv-closing [491 18] :recv-opening [491 6]}} [^{:tag ^{:go/pos {:star [491 9]}} (* ^{:go/pos {:name-pos [491 10]}} SpTensor) :go/pos {:name-pos [491 7]}} s] ^{:go/pos {:dot [491 50] :name-pos [491 51]}} (.-Elem ^{:go/pos {:dot [491 46] :lparen [491 48] :name-pos [491 47] :rparen [491 49]}} (.R ^{:go/pos {:dot [491 44] :name-pos [491 45]}} (.-T ^{:go/pos {:name-pos [491 43]}} s))))
+
+^{:go/pos {:func [493 1] :lbrace [493 38] :rbrace [554 1]}} (go/method ^{:go/pos {:name-pos [493 20]}} build ^{:go/pos {:closing [493 36] :opening [493 25] :recv-closing [493 18] :recv-opening [493 6]}} [^{:tag ^{:go/pos {:star [493 9]}} (* ^{:go/pos {:name-pos [493 10]}} SpTensor) :go/pos {:name-pos [493 7]}} s ^{:tag ^{:go/pos {:lbrack [493 30]}} (slice ^{:go/pos {:name-pos [493 32]}} spEl) :go/pos {:name-pos [493 26]}} els]
+  (let [^{:go/pos {:name-pos [494 2] :tok-pos [494 4]}} n ^{:go/pos {:dot [494 10] :name-pos [494 11]}} (.-LvlRank ^{:go/pos {:dot [494 8] :name-pos [494 9]}} (.-E ^{:go/pos {:name-pos [494 7]}} s))]
+    ^{:go/apos {2 [495 12]} :go/pos {:tok-pos [495 10]}} (set! ^{:go/pos {:dot [495 3] :name-pos [495 4]}} (.-index ^{:go/pos {:name-pos [495 2]}} s) nil)
+    ^{:go/pos {:tok-pos [496 8]}} (set! ^{:go/pos {:dot [496 3] :name-pos [496 4]}} (.-Pos ^{:go/pos {:name-pos [496 2]}} s) ^{:go/pos {:lparen [496 14] :rparen [496 28]}} (^{:go/pos {:name-pos [496 10]}} make ^{:go/pos {:lbrack [496 15]}} (slice ^{:go/pos {:lbrack [496 17]}} (slice ^{:go/pos {:name-pos [496 19]}} uint64)) ^{:go/pos {:name-pos [496 27]}} n))
+    ^{:go/pos {:tok-pos [497 8]}} (set! ^{:go/pos {:dot [497 3] :name-pos [497 4]}} (.-Crd ^{:go/pos {:name-pos [497 2]}} s) ^{:go/pos {:lparen [497 14] :rparen [497 28]}} (^{:go/pos {:name-pos [497 10]}} make ^{:go/pos {:lbrack [497 15]}} (slice ^{:go/pos {:lbrack [497 17]}} (slice ^{:go/pos {:name-pos [497 19]}} uint64)) ^{:go/pos {:name-pos [497 27]}} n))
+    ^{:go/apos {2 [498 11]} :go/pos {:tok-pos [498 9]}} (set! ^{:go/pos {:dot [498 3] :name-pos [498 4]}} (.-Vals ^{:go/pos {:name-pos [498 2]}} s) nil)
+    (let [^{:go/pos {:name-pos [499 2] :tok-pos [499 8]}} start ^{:go/pos {:func [499 11] :lbrace [499 18] :rbrace [509 2]}} (fn ^{:go/pos {:closing [499 16] :opening [499 15]}} []
+          ^{:go/pos {:for [500 3] :lbrace [500 30] :range [500 16] :rbrace [507 3] :tok-pos [500 13]}} (range [^{:go/pos {:name-pos [500 7]}} l ^{:go/pos {:name-pos [500 10]}} lt ^{:go/pos {:dot [500 25] :name-pos [500 26]}} (.-Lvl ^{:go/pos {:dot [500 23] :name-pos [500 24]}} (.-E ^{:go/pos {:name-pos [500 22]}} s))]
+            ^{:go/pos {:else-lbrace [503 11] :else-rbrace [505 4] :if [501 4] :lbrace [501 20] :rbrace [503 4]}} (if ^{:go/pos {:dot [501 9] :lparen [501 17] :name-pos [501 10] :rparen [501 18]}} (.withPos ^{:go/pos {:name-pos [501 7]}} lt)
+              ^{:go/pos {:lbrack [502 10] :rbrack [502 12] :tok-pos [502 14]}} (aset ^{:go/pos {:dot [502 6] :name-pos [502 7]}} (.-Pos ^{:go/pos {:name-pos [502 5]}} s) ^{:go/pos {:name-pos [502 11]}} l ^{:go/apos {2 [502 25]} :go/pos {:lbrace [502 24] :rbrace [502 26]}} (lit ^{:go/pos {:lbrack [502 16]}} (slice ^{:go/pos {:name-pos [502 18]}} uint64) 0))
+
+              ^{:go/apos {3 [504 16]} :go/pos {:lbrack [504 10] :rbrack [504 12] :tok-pos [504 14]}} (aset ^{:go/pos {:dot [504 6] :name-pos [504 7]}} (.-Pos ^{:go/pos {:name-pos [504 5]}} s) ^{:go/pos {:name-pos [504 11]}} l nil))
+
+            ^{:go/apos {3 [506 15]} :go/pos {:lbrack [506 9] :rbrack [506 11] :tok-pos [506 13]}} (aset ^{:go/pos {:dot [506 5] :name-pos [506 6]}} (.-Crd ^{:go/pos {:name-pos [506 4]}} s) ^{:go/pos {:name-pos [506 10]}} l nil))
+
+          ^{:go/apos {2 [508 12]} :go/pos {:tok-pos [508 10]}} (set! ^{:go/pos {:dot [508 4] :name-pos [508 5]}} (.-Vals ^{:go/pos {:name-pos [508 3]}} s) nil))]
+
+      ^{:go/pos {:lparen [510 7] :rparen [510 8]}} (^{:go/pos {:name-pos [510 2]}} start)
+      ^{:go/pos {:if [511 2] :lbrace [511 15] :rbrace [514 2]}} (when ^{:go/apos {2 [511 13]} :go/pos {:op-pos [511 10]}} (== ^{:go/pos {:dot [511 6] :name-pos [511 7]}} (.-NB ^{:go/pos {:name-pos [511 5]}} s) 0)
+        ^{:go/apos {3 [512 18] 5 [512 31]} :go/pos {:dot [512 4] :lparen [512 12] :name-pos [512 5] :rparen [512 32]}} (.fromCOO ^{:go/pos {:name-pos [512 3]}} s ^{:go/pos {:name-pos [512 13]}} els 0 ^{:go/pos {:lparen [512 24] :rparen [512 28]}} (^{:go/pos {:name-pos [512 21]}} len ^{:go/pos {:name-pos [512 25]}} els) 0)
+        ^{:go/pos {:return [513 3]}} (return))
+
+      ;; each batch built alone, then concatenated
+      (let [^{:go/pos {:name-pos [516 2] :tok-pos [516 5]}} nb ^{:go/pos {:dot [516 9] :name-pos [516 10]}} (.-NB ^{:go/pos {:name-pos [516 8]}} s)
+          ^{:go/pos {:name-pos [517 2] :tok-pos [517 7]}} bkey ^{:go/pos {:func [517 10] :lbrace [517 34] :rbrace [523 2] :return [522 3]}} (fn ^{:tag ^{:go/pos {:name-pos [517 28]}} int64 :go/pos {:closing [517 26] :opening [517 14]}} [^{:tag ^{:go/pos {:lbrack [517 18]}} (slice ^{:go/pos {:name-pos [517 20]}} uint64) :go/pos {:name-pos [517 15]}} lc]
+            (let [^{:go/pos {:name-pos [518 3] :tok-pos [518 5]}} k ^{:go/apos {2 [518 14]} :go/pos {:lparen [518 13] :rparen [518 15]}} (conv ^{:go/pos {:name-pos [518 8]}} int64 0)]
+              ^{:go/pos {:for [519 3] :lbrace [519 27] :rbrace [521 3]}} (for ^{:go/apos {1 [519 12]}} [^{:go/pos {:name-pos [519 7] :tok-pos [519 9]}} l 0] ^{:go/pos {:op-pos [519 17]}} (< ^{:go/pos {:name-pos [519 15]}} l ^{:go/pos {:name-pos [519 19]}} nb) ^{:go/pos {:tok-pos [519 24]}} (inc! ^{:go/pos {:name-pos [519 23]}} l)
+                ^{:go/pos {:tok-pos [520 6]}} (set! ^{:go/pos {:name-pos [520 4]}} k ^{:go/pos {:op-pos [520 21]}} (+ ^{:go/pos {:op-pos [520 9]}} (* ^{:go/pos {:name-pos [520 8]}} k ^{:go/pos {:lbrack [520 17] :rbrack [520 19]}} (aget ^{:go/pos {:dot [520 11] :name-pos [520 12]}} (.-LvlSz ^{:go/pos {:name-pos [520 10]}} s) ^{:go/pos {:name-pos [520 18]}} l)) ^{:go/pos {:lparen [520 28] :rparen [520 34]}} (conv ^{:go/pos {:name-pos [520 23]}} int64 ^{:go/pos {:lbrack [520 31] :rbrack [520 33]}} (aget ^{:go/pos {:name-pos [520 29]}} lc ^{:go/pos {:name-pos [520 32]}} l)))))
+
+              ^{:go/pos {:name-pos [522 10]}} k))
+
+          ^{:go/pos {:name-pos [524 2] :tok-pos [524 4]}} B ^{:go/pos {:dot [524 8] :lparen [524 16] :name-pos [524 9] :rparen [524 17]}} (.batches ^{:go/pos {:name-pos [524 7]}} s)
+          ^{:go/pos {:tok-pos [525 11]}} (values ^{:go/pos {:name-pos [525 2]}} pos ^{:go/pos {:name-pos [525 7]}} crd) (values ^{:go/pos {:lparen [525 18] :rparen [525 32]}} (^{:go/pos {:name-pos [525 14]}} make ^{:go/pos {:lbrack [525 19]}} (slice ^{:go/pos {:lbrack [525 21]}} (slice ^{:go/pos {:name-pos [525 23]}} uint64)) ^{:go/pos {:name-pos [525 31]}} n) ^{:go/pos {:lparen [525 39] :rparen [525 53]}} (^{:go/pos {:name-pos [525 35]}} make ^{:go/pos {:lbrack [525 40]}} (slice ^{:go/pos {:lbrack [525 42]}} (slice ^{:go/pos {:name-pos [525 44]}} uint64)) ^{:go/pos {:name-pos [525 52]}} n))
+          ^{:tag ^{:go/pos {:lbrack [526 11]}} (slice ^{:go/pos {:name-pos [526 13]}} Val) :go/pos {:name-pos [526 6] :tok-pos [526 2]}} vals (zero ^{:go/pos {:lbrack [526 11]}} (slice ^{:go/pos {:name-pos [526 13]}} Val))]
+        ^{:go/pos {:tok-pos [527 17]}} (set! (values ^{:go/pos {:dot [527 3] :name-pos [527 4]}} (.-PosB ^{:go/pos {:name-pos [527 2]}} s) ^{:go/pos {:dot [527 11] :name-pos [527 12]}} (.-CrdB ^{:go/pos {:name-pos [527 10]}} s)) (values ^{:go/pos {:lparen [527 23] :rparen [527 32]}} (^{:go/pos {:name-pos [527 19]}} make ^{:go/pos {:lbrack [527 24]}} (slice ^{:go/pos {:name-pos [527 26]}} int) ^{:go/pos {:name-pos [527 31]}} n) ^{:go/pos {:lparen [527 39] :rparen [527 48]}} (^{:go/pos {:name-pos [527 35]}} make ^{:go/pos {:lbrack [527 40]}} (slice ^{:go/pos {:name-pos [527 42]}} int) ^{:go/pos {:name-pos [527 47]}} n)))
+        ^{:go/pos {:for [528 2] :lbrace [528 32] :rbrace [552 2]}} (for [^{:go/pos {:name-pos [528 6] :tok-pos [528 8]}} b ^{:go/apos {2 [528 17]} :go/pos {:lparen [528 16] :rparen [528 18]}} (conv ^{:go/pos {:name-pos [528 11]}} int64 0)] ^{:go/pos {:op-pos [528 23]}} (< ^{:go/pos {:name-pos [528 21]}} b ^{:go/pos {:name-pos [528 25]}} B) ^{:go/pos {:tok-pos [528 29]}} (inc! ^{:go/pos {:name-pos [528 28]}} b)
+          (let [^{:tag ^{:go/pos {:lbrack [529 11]}} (slice ^{:go/pos {:name-pos [529 13]}} spEl) :go/pos {:name-pos [529 7] :tok-pos [529 3]}} sub (zero ^{:go/pos {:lbrack [529 11]}} (slice ^{:go/pos {:name-pos [529 13]}} spEl))]
+            ^{:go/pos {:for [530 3] :lbrace [530 25] :range [530 15] :rbrace [534 3] :tok-pos [530 12]}} (range [^{:go/pos {:name-pos [530 7]}} _ ^{:go/pos {:name-pos [530 10]}} x ^{:go/pos {:name-pos [530 21]}} els]
+              ^{:go/pos {:if [531 4] :lbrace [531 22] :rbrace [533 4]}} (when ^{:go/pos {:op-pos [531 17]}} (== ^{:go/pos {:lparen [531 11] :rparen [531 15]}} (^{:go/pos {:name-pos [531 7]}} bkey ^{:go/pos {:dot [531 13] :name-pos [531 14]}} (.-L ^{:go/pos {:name-pos [531 12]}} x)) ^{:go/pos {:name-pos [531 20]}} b)
+                ^{:go/pos {:tok-pos [532 9]}} (set! ^{:go/pos {:name-pos [532 5]}} sub ^{:go/pos {:lparen [532 17] :rparen [532 24]}} (^{:go/pos {:name-pos [532 11]}} append ^{:go/pos {:name-pos [532 18]}} sub ^{:go/pos {:name-pos [532 23]}} x))))
+
+
+            ^{:go/pos {:lparen [535 8] :rparen [535 9]}} (^{:go/pos {:name-pos [535 3]}} start)
+            ^{:go/apos {3 [536 18]} :go/pos {:dot [536 4] :lparen [536 12] :name-pos [536 5] :rparen [536 33]}} (.fromCOO ^{:go/pos {:name-pos [536 3]}} s ^{:go/pos {:name-pos [536 13]}} sub 0 ^{:go/pos {:lparen [536 24] :rparen [536 28]}} (^{:go/pos {:name-pos [536 21]}} len ^{:go/pos {:name-pos [536 25]}} sub) ^{:go/pos {:name-pos [536 31]}} nb)
+            ^{:go/pos {:for [537 3] :lbrace [537 26] :rbrace [545 3]}} (for ^{:go/apos {1 [537 12]}} [^{:go/pos {:name-pos [537 7] :tok-pos [537 9]}} l 0] ^{:go/pos {:op-pos [537 17]}} (< ^{:go/pos {:name-pos [537 15]}} l ^{:go/pos {:name-pos [537 19]}} n) ^{:go/pos {:tok-pos [537 23]}} (inc! ^{:go/pos {:name-pos [537 22]}} l)
+              ^{:go/cond [[[538 4] [538 14] [540 4]] [[540 11] [540 71] [542 4]]] :go/pos {:if [538 4]}} (cond ^{:go/apos {2 [538 12]} :go/pos {:op-pos [538 9]}} (== ^{:go/pos {:name-pos [538 7]}} b 0)
+                ^{:go/pos {:tok-pos [539 26]}} (set! (values ^{:go/pos {:lbrack [539 11] :rbrack [539 13]}} (aget ^{:go/pos {:dot [539 6] :name-pos [539 7]}} (.-PosB ^{:go/pos {:name-pos [539 5]}} s) ^{:go/pos {:name-pos [539 12]}} l) ^{:go/pos {:lbrack [539 22] :rbrack [539 24]}} (aget ^{:go/pos {:dot [539 17] :name-pos [539 18]}} (.-CrdB ^{:go/pos {:name-pos [539 16]}} s) ^{:go/pos {:name-pos [539 23]}} l)) (values ^{:go/pos {:lparen [539 31] :rparen [539 40]}} (^{:go/pos {:name-pos [539 28]}} len ^{:go/pos {:lbrack [539 37] :rbrack [539 39]}} (aget ^{:go/pos {:dot [539 33] :name-pos [539 34]}} (.-Pos ^{:go/pos {:name-pos [539 32]}} s) ^{:go/pos {:name-pos [539 38]}} l)) ^{:go/pos {:lparen [539 46] :rparen [539 55]}} (^{:go/pos {:name-pos [539 43]}} len ^{:go/pos {:lbrack [539 52] :rbrack [539 54]}} (aget ^{:go/pos {:dot [539 48] :name-pos [539 49]}} (.-Crd ^{:go/pos {:name-pos [539 47]}} s) ^{:go/pos {:name-pos [539 53]}} l))))
+                ^{:go/pos {:op-pos [540 41]}} (or ^{:go/pos {:op-pos [540 24]}} (!= ^{:go/pos {:lbrack [540 20] :rbrack [540 22]}} (aget ^{:go/pos {:dot [540 15] :name-pos [540 16]}} (.-PosB ^{:go/pos {:name-pos [540 14]}} s) ^{:go/pos {:name-pos [540 21]}} l) ^{:go/pos {:lparen [540 30] :rparen [540 39]}} (^{:go/pos {:name-pos [540 27]}} len ^{:go/pos {:lbrack [540 36] :rbrack [540 38]}} (aget ^{:go/pos {:dot [540 32] :name-pos [540 33]}} (.-Pos ^{:go/pos {:name-pos [540 31]}} s) ^{:go/pos {:name-pos [540 37]}} l))) ^{:go/pos {:op-pos [540 54]}} (!= ^{:go/pos {:lbrack [540 50] :rbrack [540 52]}} (aget ^{:go/pos {:dot [540 45] :name-pos [540 46]}} (.-CrdB ^{:go/pos {:name-pos [540 44]}} s) ^{:go/pos {:name-pos [540 51]}} l) ^{:go/pos {:lparen [540 60] :rparen [540 69]}} (^{:go/pos {:name-pos [540 57]}} len ^{:go/pos {:lbrack [540 66] :rbrack [540 68]}} (aget ^{:go/pos {:dot [540 62] :name-pos [540 63]}} (.-Crd ^{:go/pos {:name-pos [540 61]}} s) ^{:go/pos {:name-pos [540 67]}} l))))
+                ^{:go/apos {1 [541 10]} :go/pos {:lparen [541 9] :rparen [541 100]}} (^{:go/pos {:name-pos [541 5]}} fail "sparse_tensor: batches of different sizes (the codegen's batch levels assume equal ones)"))
+
+              ^{:go/pos {:lbrack [543 7] :rbrack [543 9] :tok-pos [543 11]}} (aset ^{:go/pos {:name-pos [543 4]}} pos ^{:go/pos {:name-pos [543 8]}} l ^{:go/pos {:ellipsis [543 36] :lparen [543 19] :rparen [543 39]}} (^{:go/pos {:name-pos [543 13]}} append ^{:go/pos {:lbrack [543 23] :rbrack [543 25]}} (aget ^{:go/pos {:name-pos [543 20]}} pos ^{:go/pos {:name-pos [543 24]}} l) (spread ^{:go/pos {:lbrack [543 33] :rbrack [543 35]}} (aget ^{:go/pos {:dot [543 29] :name-pos [543 30]}} (.-Pos ^{:go/pos {:name-pos [543 28]}} s) ^{:go/pos {:name-pos [543 34]}} l))))
+              ^{:go/pos {:lbrack [544 7] :rbrack [544 9] :tok-pos [544 11]}} (aset ^{:go/pos {:name-pos [544 4]}} crd ^{:go/pos {:name-pos [544 8]}} l ^{:go/pos {:ellipsis [544 36] :lparen [544 19] :rparen [544 39]}} (^{:go/pos {:name-pos [544 13]}} append ^{:go/pos {:lbrack [544 23] :rbrack [544 25]}} (aget ^{:go/pos {:name-pos [544 20]}} crd ^{:go/pos {:name-pos [544 24]}} l) (spread ^{:go/pos {:lbrack [544 33] :rbrack [544 35]}} (aget ^{:go/pos {:dot [544 29] :name-pos [544 30]}} (.-Crd ^{:go/pos {:name-pos [544 28]}} s) ^{:go/pos {:name-pos [544 34]}} l)))))
+
+            ^{:go/cond [[[546 3] [546 13] [548 3]] [[548 10] [548 35] [550 3]]] :go/pos {:if [546 3]}} (cond ^{:go/apos {2 [546 11]} :go/pos {:op-pos [546 8]}} (== ^{:go/pos {:name-pos [546 6]}} b 0)
+              ^{:go/pos {:tok-pos [547 11]}} (set! ^{:go/pos {:dot [547 5] :name-pos [547 6]}} (.-ValB ^{:go/pos {:name-pos [547 4]}} s) ^{:go/pos {:lparen [547 16] :rparen [547 23]}} (^{:go/pos {:name-pos [547 13]}} len ^{:go/pos {:dot [547 18] :name-pos [547 19]}} (.-Vals ^{:go/pos {:name-pos [547 17]}} s)))
+              ^{:go/pos {:op-pos [548 20]}} (!= ^{:go/pos {:dot [548 14] :name-pos [548 15]}} (.-ValB ^{:go/pos {:name-pos [548 13]}} s) ^{:go/pos {:lparen [548 26] :rparen [548 33]}} (^{:go/pos {:name-pos [548 23]}} len ^{:go/pos {:dot [548 28] :name-pos [548 29]}} (.-Vals ^{:go/pos {:name-pos [548 27]}} s)))
+              ^{:go/apos {1 [549 9]} :go/pos {:lparen [549 8] :rparen [549 99]}} (^{:go/pos {:name-pos [549 4]}} fail "sparse_tensor: batches of different sizes (the codegen's batch levels assume equal ones)"))
+
+            ^{:go/pos {:tok-pos [551 8]}} (set! ^{:go/pos {:name-pos [551 3]}} vals ^{:go/pos {:ellipsis [551 29] :lparen [551 16] :rparen [551 32]}} (^{:go/pos {:name-pos [551 10]}} append ^{:go/pos {:name-pos [551 17]}} vals (spread ^{:go/pos {:dot [551 24] :name-pos [551 25]}} (.-Vals ^{:go/pos {:name-pos [551 23]}} s))))))
+
+        ^{:go/pos {:tok-pos [553 23]}} (set! (values ^{:go/pos {:dot [553 3] :name-pos [553 4]}} (.-Pos ^{:go/pos {:name-pos [553 2]}} s) ^{:go/pos {:dot [553 10] :name-pos [553 11]}} (.-Crd ^{:go/pos {:name-pos [553 9]}} s) ^{:go/pos {:dot [553 17] :name-pos [553 18]}} (.-Vals ^{:go/pos {:name-pos [553 16]}} s)) (values ^{:go/pos {:name-pos [553 25]}} pos ^{:go/pos {:name-pos [553 30]}} crd ^{:go/pos {:name-pos [553 35]}} vals))))))
+
+
+^{:go/pos {:func [556 1] :lbrace [556 55] :rbrace [577 1]}} (go/method ^{:go/pos {:name-pos [556 20]}} fromCOO ^{:go/pos {:closing [556 53] :opening [556 27] :recv-closing [556 18] :recv-opening [556 6]}} [^{:tag ^{:go/pos {:star [556 9]}} (* ^{:go/pos {:name-pos [556 10]}} SpTensor) :go/pos {:name-pos [556 7]}} s ^{:tag ^{:go/pos {:lbrack [556 32]}} (slice ^{:go/pos {:name-pos [556 34]}} spEl) :go/pos {:name-pos [556 28]}} els ^{:tag ^{:go/pos {:name-pos [556 50]}} int :go/pos {:name-pos [556 40]}} lo ^{:tag ^{:go/pos {:name-pos [556 50]}} int :go/pos {:name-pos [556 44]}} hi ^{:tag ^{:go/pos {:name-pos [556 50]}} int :go/pos {:name-pos [556 48]}} l]
+  (let [^{:go/pos {:name-pos [557 2] :tok-pos [557 4]}} n ^{:go/pos {:dot [557 10] :name-pos [557 11]}} (.-LvlRank ^{:go/pos {:dot [557 8] :name-pos [557 9]}} (.-E ^{:go/pos {:name-pos [557 7]}} s))]
+    ^{:go/pos {:if [558 2] :lbrace [558 12] :rbrace [561 2]}} (when ^{:go/pos {:op-pos [558 7]}} (== ^{:go/pos {:name-pos [558 5]}} l ^{:go/pos {:name-pos [558 10]}} n)
+      ^{:go/pos {:tok-pos [559 10]}} (set! ^{:go/pos {:dot [559 4] :name-pos [559 5]}} (.-Vals ^{:go/pos {:name-pos [559 3]}} s) ^{:go/pos {:lparen [559 18] :rparen [559 36]}} (^{:go/pos {:name-pos [559 12]}} append ^{:go/pos {:dot [559 20] :name-pos [559 21]}} (.-Vals ^{:go/pos {:name-pos [559 19]}} s) ^{:go/pos {:dot [559 34] :name-pos [559 35]}} (.-V ^{:go/pos {:lbrack [559 30] :rbrack [559 33]}} (aget ^{:go/pos {:name-pos [559 27]}} els ^{:go/pos {:name-pos [559 31]}} lo))))
+      ^{:go/pos {:return [560 3]}} (return))
+
+    (let [^{:go/pos {:name-pos [562 2] :tok-pos [562 7]}} full ^{:go/apos {2 [562 17]} :go/pos {:lparen [562 16] :rparen [562 18]}} (conv ^{:go/pos {:name-pos [562 10]}} uint64 0)]
+      ^{:go/pos {:for [563 2] :lbrace [563 14] :rbrace [575 2]}} (while ^{:go/pos {:op-pos [563 9]}} (< ^{:go/pos {:name-pos [563 6]}} lo ^{:go/pos {:name-pos [563 11]}} hi)
+        (let [^{:go/pos {:name-pos [564 3] :tok-pos [564 5]}} c ^{:go/pos {:lbrack [564 17] :rbrack [564 19]}} (aget ^{:go/pos {:dot [564 15] :name-pos [564 16]}} (.-L ^{:go/pos {:lbrack [564 11] :rbrack [564 14]}} (aget ^{:go/pos {:name-pos [564 8]}} els ^{:go/pos {:name-pos [564 12]}} lo)) ^{:go/pos {:name-pos [564 18]}} l)
+            ^{:go/pos {:name-pos [565 3] :tok-pos [565 7]}} seg ^{:go/apos {2 [565 15]} :go/pos {:op-pos [565 13]}} (+ ^{:go/pos {:name-pos [565 10]}} lo 1)]
+          ^{:go/pos {:if [566 3] :lbrace [566 24] :rbrace [570 3]}} (when ^{:go/pos {:dot [566 16] :name-pos [566 17]}} (.-Unique ^{:go/pos {:lbrack [566 13] :rbrack [566 15]}} (aget ^{:go/pos {:dot [566 9] :name-pos [566 10]}} (.-Lvl ^{:go/pos {:dot [566 7] :name-pos [566 8]}} (.-E ^{:go/pos {:name-pos [566 6]}} s)) ^{:go/pos {:name-pos [566 14]}} l))
+            ^{:go/pos {:for [567 4] :lbrace [567 39] :rbrace [569 4]}} (while ^{:go/pos {:op-pos [567 17]}} (and ^{:go/pos {:op-pos [567 12]}} (< ^{:go/pos {:name-pos [567 8]}} seg ^{:go/pos {:name-pos [567 14]}} hi) ^{:go/pos {:op-pos [567 34]}} (== ^{:go/pos {:lbrack [567 30] :rbrack [567 32]}} (aget ^{:go/pos {:dot [567 28] :name-pos [567 29]}} (.-L ^{:go/pos {:lbrack [567 23] :rbrack [567 27]}} (aget ^{:go/pos {:name-pos [567 20]}} els ^{:go/pos {:name-pos [567 24]}} seg)) ^{:go/pos {:name-pos [567 31]}} l) ^{:go/pos {:name-pos [567 37]}} c))
+              ^{:go/pos {:tok-pos [568 8]}} (inc! ^{:go/pos {:name-pos [568 5]}} seg)))
+
+
+          ^{:go/pos {:dot [571 4] :lparen [571 14] :name-pos [571 5] :rparen [571 25]}} (.appendCrd ^{:go/pos {:name-pos [571 3]}} s ^{:go/pos {:name-pos [571 15]}} l ^{:go/pos {:name-pos [571 18]}} full ^{:go/pos {:name-pos [571 24]}} c)
+          ^{:go/pos {:tok-pos [572 8]}} (set! ^{:go/pos {:name-pos [572 3]}} full ^{:go/apos {2 [572 14]} :go/pos {:op-pos [572 12]}} (+ ^{:go/pos {:name-pos [572 10]}} c 1))
+          ^{:go/pos {:dot [573 4] :lparen [573 12] :name-pos [573 5] :rparen [573 30]}} (.fromCOO ^{:go/pos {:name-pos [573 3]}} s ^{:go/pos {:name-pos [573 13]}} els ^{:go/pos {:name-pos [573 18]}} lo ^{:go/pos {:name-pos [573 22]}} seg ^{:go/apos {2 [573 29]} :go/pos {:op-pos [573 28]}} (+ ^{:go/pos {:name-pos [573 27]}} l 1))
+          ^{:go/pos {:tok-pos [574 6]}} (set! ^{:go/pos {:name-pos [574 3]}} lo ^{:go/pos {:name-pos [574 8]}} seg)))
+
+      ^{:go/apos {4 [576 29]} :go/pos {:dot [576 3] :lparen [576 19] :name-pos [576 4] :rparen [576 30]}} (.finalizeSegment ^{:go/pos {:name-pos [576 2]}} s ^{:go/pos {:name-pos [576 20]}} l ^{:go/pos {:name-pos [576 23]}} full 1))))
+
+
+^{:go/pos {:func [579 1] :lbrace [579 53] :rbrace [599 1]}} (go/method ^{:go/pos {:name-pos [579 20]}} appendCrd ^{:go/pos {:closing [579 51] :opening [579 29] :recv-closing [579 18] :recv-opening [579 6]}} [^{:tag ^{:go/pos {:star [579 9]}} (* ^{:go/pos {:name-pos [579 10]}} SpTensor) :go/pos {:name-pos [579 7]}} s ^{:tag ^{:go/pos {:name-pos [579 32]}} int :go/pos {:name-pos [579 30]}} l ^{:tag ^{:go/pos {:name-pos [579 45]}} uint64 :go/pos {:name-pos [579 37]}} full ^{:tag ^{:go/pos {:name-pos [579 45]}} uint64 :go/pos {:name-pos [579 43]}} c]
+  (let [^{:go/pos {:name-pos [580 2] :tok-pos [580 5]}} lt ^{:go/pos {:lbrack [580 15] :rbrack [580 17]}} (aget ^{:go/pos {:dot [580 11] :name-pos [580 12]}} (.-Lvl ^{:go/pos {:dot [580 9] :name-pos [580 10]}} (.-E ^{:go/pos {:name-pos [580 8]}} s)) ^{:go/pos {:name-pos [580 16]}} l)]
+    ^{:go/pos {:if [581 2] :lbrace [581 40] :rbrace [584 2]}} (when ^{:go/pos {:op-pos [581 21]}} (and ^{:go/pos {:op-pos [581 10]}} (!= ^{:go/pos {:dot [581 7] :name-pos [581 8]}} (.-K ^{:go/pos {:name-pos [581 5]}} lt) ^{:go/pos {:name-pos [581 13]}} lkDense) ^{:go/pos {:op-pos [581 29]}} (!= ^{:go/pos {:dot [581 26] :name-pos [581 27]}} (.-K ^{:go/pos {:name-pos [581 24]}} lt) ^{:go/pos {:name-pos [581 32]}} lkBatch))
+      ^{:go/pos {:lbrack [582 8] :rbrack [582 10] :tok-pos [582 12]}} (aset ^{:go/pos {:dot [582 4] :name-pos [582 5]}} (.-Crd ^{:go/pos {:name-pos [582 3]}} s) ^{:go/pos {:name-pos [582 9]}} l ^{:go/pos {:lparen [582 20] :rparen [582 32]}} (^{:go/pos {:name-pos [582 14]}} append ^{:go/pos {:lbrack [582 26] :rbrack [582 28]}} (aget ^{:go/pos {:dot [582 22] :name-pos [582 23]}} (.-Crd ^{:go/pos {:name-pos [582 21]}} s) ^{:go/pos {:name-pos [582 27]}} l) ^{:go/pos {:name-pos [582 31]}} c))
+      ^{:go/pos {:return [583 3]}} (return))
+
+    ^{:go/pos {:if [585 2] :lbrace [585 15] :rbrace [587 2]}} (when ^{:go/pos {:op-pos [585 7]}} (== ^{:go/pos {:name-pos [585 5]}} c ^{:go/pos {:name-pos [585 10]}} full)
+      ^{:go/pos {:return [586 3]}} (return))
+
+    ^{:go/pos {:if [588 2] :lbrace [588 14] :rbrace [590 2]}} (when ^{:go/pos {:op-pos [588 7]}} (< ^{:go/pos {:name-pos [588 5]}} c ^{:go/pos {:name-pos [588 9]}} full)
+      ^{:go/apos {1 [589 8]} :go/pos {:lparen [589 7] :rparen [589 73]}} (^{:go/pos {:name-pos [589 3]}} fail "sparse_tensor: coordinate %d at a dense level already filled" ^{:go/pos {:name-pos [589 72]}} c))
+
+    ^{:go/pos {:else-lbrace [596 9] :else-rbrace [598 2] :if [591 2] :lbrace [591 24] :rbrace [596 2]}} (if ^{:go/pos {:op-pos [591 9]}} (== ^{:go/apos {2 [591 7]} :go/pos {:op-pos [591 6]}} (+ ^{:go/pos {:name-pos [591 5]}} l 1) ^{:go/pos {:dot [591 15] :name-pos [591 16]}} (.-LvlRank ^{:go/pos {:dot [591 13] :name-pos [591 14]}} (.-E ^{:go/pos {:name-pos [591 12]}} s)))
+      (let [^{:go/pos {:name-pos [592 3] :tok-pos [592 5]}} z ^{:go/pos {:lparen [592 14] :rparen [592 24]}} (^{:go/pos {:name-pos [592 8]}} spZero ^{:go/pos {:dot [592 16] :lparen [592 22] :name-pos [592 17] :rparen [592 23]}} (.elemT ^{:go/pos {:name-pos [592 15]}} s))]
+        ^{:go/pos {:for [593 3] :lbrace [593 29] :rbrace [595 3]}} (for [^{:go/pos {:name-pos [593 7] :tok-pos [593 9]}} k ^{:go/pos {:name-pos [593 12]}} full] ^{:go/pos {:op-pos [593 20]}} (< ^{:go/pos {:name-pos [593 18]}} k ^{:go/pos {:name-pos [593 22]}} c) ^{:go/pos {:tok-pos [593 26]}} (inc! ^{:go/pos {:name-pos [593 25]}} k)
+          ^{:go/pos {:tok-pos [594 11]}} (set! ^{:go/pos {:dot [594 5] :name-pos [594 6]}} (.-Vals ^{:go/pos {:name-pos [594 4]}} s) ^{:go/pos {:lparen [594 19] :rparen [594 29]}} (^{:go/pos {:name-pos [594 13]}} append ^{:go/pos {:dot [594 21] :name-pos [594 22]}} (.-Vals ^{:go/pos {:name-pos [594 20]}} s) ^{:go/pos {:name-pos [594 28]}} z))))
+
+
+      ^{:go/apos {3 [597 26]} :go/pos {:dot [597 4] :lparen [597 20] :name-pos [597 5] :rparen [597 35]}} (.finalizeSegment ^{:go/pos {:name-pos [597 3]}} s ^{:go/apos {2 [597 23]} :go/pos {:op-pos [597 22]}} (+ ^{:go/pos {:name-pos [597 21]}} l 1) 0 ^{:go/pos {:op-pos [597 30]}} (- ^{:go/pos {:name-pos [597 29]}} c ^{:go/pos {:name-pos [597 31]}} full)))))
+
+
+
+^{:go/pos {:func [601 1] :lbrace [601 63] :rbrace [633 1]}} (go/method ^{:go/pos {:name-pos [601 20]}} finalizeSegment ^{:go/pos {:closing [601 61] :opening [601 35] :recv-closing [601 18] :recv-opening [601 6]}} [^{:tag ^{:go/pos {:star [601 9]}} (* ^{:go/pos {:name-pos [601 10]}} SpTensor) :go/pos {:name-pos [601 7]}} s ^{:tag ^{:go/pos {:name-pos [601 38]}} int :go/pos {:name-pos [601 36]}} l ^{:tag ^{:go/pos {:name-pos [601 55]}} uint64 :go/pos {:name-pos [601 43]}} full ^{:tag ^{:go/pos {:name-pos [601 55]}} uint64 :go/pos {:name-pos [601 49]}} count]
+  ^{:go/pos {:if [602 2] :lbrace [602 16] :rbrace [604 2]}} (when ^{:go/apos {2 [602 14]} :go/pos {:op-pos [602 11]}} (== ^{:go/pos {:name-pos [602 5]}} count 0)
+    ^{:go/pos {:return [603 3]}} (return))
+
+  (let [^{:go/pos {:name-pos [605 2] :tok-pos [605 5]}} lt ^{:go/pos {:lbrack [605 15] :rbrack [605 17]}} (aget ^{:go/pos {:dot [605 11] :name-pos [605 12]}} (.-Lvl ^{:go/pos {:dot [605 9] :name-pos [605 10]}} (.-E ^{:go/pos {:name-pos [605 8]}} s)) ^{:go/pos {:name-pos [605 16]}} l)]
+    ^{:go/pos {:lbrace [606 14] :rbrace [632 2] :switch [606 2]}} (switch ^{:go/pos {:dot [606 11] :name-pos [606 12]}} (.-K ^{:go/pos {:name-pos [606 9]}} lt)
+      ^{:go/pos {:case [607 2] :colon [607 19]}} (case [^{:go/pos {:name-pos [607 7]}} lkCompressed]
+        (let [^{:go/pos {:name-pos [608 3] :tok-pos [608 5]}} p ^{:go/pos {:lparen [608 14] :rparen [608 28]}} (conv ^{:go/pos {:name-pos [608 8]}} uint64 ^{:go/pos {:lparen [608 18] :rparen [608 27]}} (^{:go/pos {:name-pos [608 15]}} len ^{:go/pos {:lbrack [608 24] :rbrack [608 26]}} (aget ^{:go/pos {:dot [608 20] :name-pos [608 21]}} (.-Crd ^{:go/pos {:name-pos [608 19]}} s) ^{:go/pos {:name-pos [608 25]}} l)))]
+          ^{:go/pos {:for [609 3] :lbrace [609 38] :rbrace [611 3]}} (for [^{:go/pos {:name-pos [609 7] :tok-pos [609 9]}} k ^{:go/apos {2 [609 19]} :go/pos {:lparen [609 18] :rparen [609 20]}} (conv ^{:go/pos {:name-pos [609 12]}} uint64 0)] ^{:go/pos {:op-pos [609 25]}} (< ^{:go/pos {:name-pos [609 23]}} k ^{:go/pos {:name-pos [609 27]}} count) ^{:go/pos {:tok-pos [609 35]}} (inc! ^{:go/pos {:name-pos [609 34]}} k)
+            ^{:go/pos {:lbrack [610 9] :rbrack [610 11] :tok-pos [610 13]}} (aset ^{:go/pos {:dot [610 5] :name-pos [610 6]}} (.-Pos ^{:go/pos {:name-pos [610 4]}} s) ^{:go/pos {:name-pos [610 10]}} l ^{:go/pos {:lparen [610 21] :rparen [610 33]}} (^{:go/pos {:name-pos [610 15]}} append ^{:go/pos {:lbrack [610 27] :rbrack [610 29]}} (aget ^{:go/pos {:dot [610 23] :name-pos [610 24]}} (.-Pos ^{:go/pos {:name-pos [610 22]}} s) ^{:go/pos {:name-pos [610 28]}} l) ^{:go/pos {:name-pos [610 32]}} p)))))
+
+      ^{:go/pos {:case [612 2] :colon [612 14]}} (case [^{:go/pos {:name-pos [612 7]}} lkLoose]
+        (let [^{:go/pos {:name-pos [613 3] :tok-pos [613 5]}} p ^{:go/pos {:lparen [613 14] :rparen [613 28]}} (conv ^{:go/pos {:name-pos [613 8]}} uint64 ^{:go/pos {:lparen [613 18] :rparen [613 27]}} (^{:go/pos {:name-pos [613 15]}} len ^{:go/pos {:lbrack [613 24] :rbrack [613 26]}} (aget ^{:go/pos {:dot [613 20] :name-pos [613 21]}} (.-Crd ^{:go/pos {:name-pos [613 19]}} s) ^{:go/pos {:name-pos [613 25]}} l)))]
+          ^{:go/pos {:for [614 3] :lbrace [614 40] :rbrace [616 3]}} (for [^{:go/pos {:name-pos [614 7] :tok-pos [614 9]}} k ^{:go/apos {2 [614 19]} :go/pos {:lparen [614 18] :rparen [614 20]}} (conv ^{:go/pos {:name-pos [614 12]}} uint64 0)] ^{:go/pos {:op-pos [614 25]}} (< ^{:go/pos {:name-pos [614 23]}} k ^{:go/apos {1 [614 27]} :go/pos {:op-pos [614 28]}} (* 2 ^{:go/pos {:name-pos [614 29]}} count)) ^{:go/pos {:tok-pos [614 37]}} (inc! ^{:go/pos {:name-pos [614 36]}} k)
+            ^{:go/pos {:lbrack [615 9] :rbrack [615 11] :tok-pos [615 13]}} (aset ^{:go/pos {:dot [615 5] :name-pos [615 6]}} (.-Pos ^{:go/pos {:name-pos [615 4]}} s) ^{:go/pos {:name-pos [615 10]}} l ^{:go/pos {:lparen [615 21] :rparen [615 33]}} (^{:go/pos {:name-pos [615 15]}} append ^{:go/pos {:lbrack [615 27] :rbrack [615 29]}} (aget ^{:go/pos {:dot [615 23] :name-pos [615 24]}} (.-Pos ^{:go/pos {:name-pos [615 22]}} s) ^{:go/pos {:name-pos [615 28]}} l) ^{:go/pos {:name-pos [615 32]}} p)))))
+
+      ^{:go/pos {:case [617 2] :colon [617 26]}} (case [^{:go/pos {:name-pos [617 7]}} lkSingleton ^{:go/pos {:name-pos [617 20]}} lkNofM])
+      ^{:go/pos {:case [618 2] :colon [618 9]}} (default
+        (let [^{:go/pos {:name-pos [619 3] :tok-pos [619 6]}} sz ^{:go/pos {:lparen [619 15] :rparen [619 26]}} (conv ^{:go/pos {:name-pos [619 9]}} uint64 ^{:go/pos {:lbrack [619 23] :rbrack [619 25]}} (aget ^{:go/pos {:dot [619 17] :name-pos [619 18]}} (.-LvlSz ^{:go/pos {:name-pos [619 16]}} s) ^{:go/pos {:name-pos [619 24]}} l))]
+          ^{:go/pos {:if [620 3] :lbrace [620 16] :rbrace [622 3]}} (when ^{:go/pos {:op-pos [620 9]}} (< ^{:go/pos {:name-pos [620 6]}} sz ^{:go/pos {:name-pos [620 11]}} full)
+            ^{:go/apos {1 [621 9]} :go/pos {:lparen [621 8] :rparen [621 58]}} (^{:go/pos {:name-pos [621 4]}} fail "sparse_tensor: a dense level's segment overfull"))
+
+          ^{:go/pos {:tok-pos [623 9]}} (set! ^{:go/pos {:name-pos [623 3]}} count * ^{:go/pos {:op-pos [623 15]}} (- ^{:go/pos {:name-pos [623 12]}} sz ^{:go/pos {:name-pos [623 17]}} full))
+          ^{:go/pos {:else-lbrace [629 10] :else-rbrace [631 3] :if [624 3] :lbrace [624 25] :rbrace [629 3]}} (if ^{:go/pos {:op-pos [624 10]}} (== ^{:go/apos {2 [624 8]} :go/pos {:op-pos [624 7]}} (+ ^{:go/pos {:name-pos [624 6]}} l 1) ^{:go/pos {:dot [624 16] :name-pos [624 17]}} (.-LvlRank ^{:go/pos {:dot [624 14] :name-pos [624 15]}} (.-E ^{:go/pos {:name-pos [624 13]}} s)))
+            (let [^{:go/pos {:name-pos [625 4] :tok-pos [625 6]}} z ^{:go/pos {:lparen [625 15] :rparen [625 25]}} (^{:go/pos {:name-pos [625 9]}} spZero ^{:go/pos {:dot [625 17] :lparen [625 23] :name-pos [625 18] :rparen [625 24]}} (.elemT ^{:go/pos {:name-pos [625 16]}} s))]
+              ^{:go/pos {:for [626 4] :lbrace [626 39] :rbrace [628 4]}} (for [^{:go/pos {:name-pos [626 8] :tok-pos [626 10]}} k ^{:go/apos {2 [626 20]} :go/pos {:lparen [626 19] :rparen [626 21]}} (conv ^{:go/pos {:name-pos [626 13]}} uint64 0)] ^{:go/pos {:op-pos [626 26]}} (< ^{:go/pos {:name-pos [626 24]}} k ^{:go/pos {:name-pos [626 28]}} count) ^{:go/pos {:tok-pos [626 36]}} (inc! ^{:go/pos {:name-pos [626 35]}} k)
+                ^{:go/pos {:tok-pos [627 12]}} (set! ^{:go/pos {:dot [627 6] :name-pos [627 7]}} (.-Vals ^{:go/pos {:name-pos [627 5]}} s) ^{:go/pos {:lparen [627 20] :rparen [627 30]}} (^{:go/pos {:name-pos [627 14]}} append ^{:go/pos {:dot [627 22] :name-pos [627 23]}} (.-Vals ^{:go/pos {:name-pos [627 21]}} s) ^{:go/pos {:name-pos [627 29]}} z))))
+
+
+            ^{:go/apos {3 [630 27]} :go/pos {:dot [630 5] :lparen [630 21] :name-pos [630 6] :rparen [630 35]}} (.finalizeSegment ^{:go/pos {:name-pos [630 4]}} s ^{:go/apos {2 [630 24]} :go/pos {:op-pos [630 23]}} (+ ^{:go/pos {:name-pos [630 22]}} l 1) 0 ^{:go/pos {:name-pos [630 30]}} count)))))))
+
+
+
+
+
+^{:go/pos {:doc [635 1] :func [636 1] :lbrace [636 29] :rbrace [667 1]}} (go/method ^{:go/pos {:name-pos [636 20]}} finish "finish builds the storage of the pending insertions (tensor.insert, a kernel's output) into the stored elements.\n" ^{:go/pos {:closing [636 27] :opening [636 26] :recv-closing [636 18] :recv-opening [636 6]}} [^{:tag ^{:go/pos {:star [636 9]}} (* ^{:go/pos {:name-pos [636 10]}} SpTensor) :go/pos {:name-pos [636 7]}} s]
+  ^{:go/pos {:if [637 2] :lbrace [637 15] :rbrace [639 2]}} (when ^{:go/pos {:op-pos [637 5]}} (not ^{:go/pos {:dot [637 7] :name-pos [637 8]}} (.-hasPnd ^{:go/pos {:name-pos [637 6]}} s))
+    ^{:go/pos {:return [638 3]}} (return))
+
+  (let [^{:go/pos {:name-pos [640 2] :tok-pos [640 6]}} els ^{:go/pos {:dot [640 10] :lparen [640 19] :name-pos [640 11] :rparen [640 20]}} (.elements ^{:go/pos {:name-pos [640 9]}} s)
+      ;; later insertions replace earlier ones at the same coordinates
+      ^{:go/pos {:name-pos [642 2] :tok-pos [642 6]}} idx ^{:go/pos {:lbrace [642 23] :rbrace [642 24]}} (lit ^{:go/pos {:map [642 9]}} (map ^{:go/pos {:name-pos [642 13]}} string ^{:go/pos {:name-pos [642 20]}} int))
+      ^{:go/pos {:name-pos [643 2] :tok-pos [643 6]}} key ^{:go/pos {:func [643 9] :lbrace [643 33] :rbrace [650 2] :return [649 3]}} (fn ^{:tag ^{:go/pos {:name-pos [643 26]}} string :go/pos {:closing [643 24] :opening [643 13]}} [^{:tag ^{:go/pos {:lbrack [643 16]}} (slice ^{:go/pos {:name-pos [643 18]}} uint64) :go/pos {:name-pos [643 14]}} l]
+        (let [^{:tag ^{:go/pos {:dot [644 16] :name-pos [644 17] :x-pos [644 9]}} strings/Builder :go/pos {:name-pos [644 7] :tok-pos [644 3]}} b (zero ^{:go/pos {:dot [644 16] :name-pos [644 17] :x-pos [644 9]}} strings/Builder)]
+          ^{:go/pos {:for [645 3] :lbrace [645 23] :range [645 15] :rbrace [648 3] :tok-pos [645 12]}} (range [^{:go/pos {:name-pos [645 7]}} _ ^{:go/pos {:name-pos [645 10]}} c ^{:go/pos {:name-pos [645 21]}} l]
+            ^{:go/pos {:dot [646 5] :lparen [646 17] :name-pos [646 6] :rparen [646 43]}} (.WriteString ^{:go/pos {:name-pos [646 4]}} b ^{:go/apos {2 [646 40]} :go/pos {:lparen [646 36] :rparen [646 42]}} (^{:go/pos {:dot [646 25] :name-pos [646 26] :x-pos [646 18]}} strconv/FormatUint ^{:go/pos {:name-pos [646 37]}} c 10))
+            ^{:go/apos {2 [647 16]} :go/pos {:dot [647 5] :lparen [647 15] :name-pos [647 6] :rparen [647 19]}} (.WriteByte ^{:go/pos {:name-pos [647 4]}} b \,))
+
+          ^{:go/pos {:dot [649 11] :lparen [649 18] :name-pos [649 12] :rparen [649 19]}} (.String ^{:go/pos {:name-pos [649 10]}} b)))]
+
+    ^{:go/pos {:for [651 2] :lbrace [651 24] :range [651 14] :rbrace [653 2] :tok-pos [651 11]}} (range [^{:go/pos {:name-pos [651 6]}} i ^{:go/pos {:name-pos [651 9]}} x ^{:go/pos {:name-pos [651 20]}} els]
+      ^{:go/pos {:lbrack [652 6] :rbrack [652 15] :tok-pos [652 17]}} (aset ^{:go/pos {:name-pos [652 3]}} idx ^{:go/pos {:lparen [652 10] :rparen [652 14]}} (^{:go/pos {:name-pos [652 7]}} key ^{:go/pos {:dot [652 12] :name-pos [652 13]}} (.-L ^{:go/pos {:name-pos [652 11]}} x)) ^{:go/pos {:name-pos [652 19]}} i))
+
+    ^{:go/pos {:for [654 2] :lbrace [654 27] :range [654 14] :rbrace [662 2] :tok-pos [654 11]}} (range [^{:go/pos {:name-pos [654 6]}} _ ^{:go/pos {:name-pos [654 9]}} x ^{:go/pos {:dot [654 21] :name-pos [654 22]}} (.-pend ^{:go/pos {:name-pos [654 20]}} s)]
+      (let [^{:go/pos {:name-pos [655 3] :tok-pos [655 5]}} k ^{:go/pos {:lparen [655 11] :rparen [655 15]}} (^{:go/pos {:name-pos [655 8]}} key ^{:go/pos {:dot [655 13] :name-pos [655 14]}} (.-L ^{:go/pos {:name-pos [655 12]}} x))]
+        ^{:go/pos {:if [656 3] :lbrace [656 26] :rbrace [659 3]}} (when [^{:go/pos {:tok-pos [656 12]}} (values ^{:go/pos {:name-pos [656 6]}} i ^{:go/pos {:name-pos [656 9]}} ok) ^{:go/pos {:lbrack [656 18] :rbrack [656 20]}} (aget ^{:go/pos {:name-pos [656 15]}} idx ^{:go/pos {:name-pos [656 19]}} k)] ^{:go/pos {:name-pos [656 23]}} ok
+          ^{:go/pos {:tok-pos [657 13]}} (set! ^{:go/pos {:dot [657 10] :name-pos [657 11]}} (.-V ^{:go/pos {:lbrack [657 7] :rbrack [657 9]}} (aget ^{:go/pos {:name-pos [657 4]}} els ^{:go/pos {:name-pos [657 8]}} i)) ^{:go/pos {:dot [657 16] :name-pos [657 17]}} (.-V ^{:go/pos {:name-pos [657 15]}} x))
+          ^{:go/pos {:tok-pos [658 4]}} (continue))
+
+        ^{:go/pos {:lbrack [660 6] :rbrack [660 8] :tok-pos [660 10]}} (aset ^{:go/pos {:name-pos [660 3]}} idx ^{:go/pos {:name-pos [660 7]}} k ^{:go/pos {:lparen [660 15] :rparen [660 19]}} (^{:go/pos {:name-pos [660 12]}} len ^{:go/pos {:name-pos [660 16]}} els))
+        ^{:go/pos {:tok-pos [661 7]}} (set! ^{:go/pos {:name-pos [661 3]}} els ^{:go/pos {:lparen [661 15] :rparen [661 22]}} (^{:go/pos {:name-pos [661 9]}} append ^{:go/pos {:name-pos [661 16]}} els ^{:go/pos {:name-pos [661 21]}} x))))
+
+    ^{:go/pos {:tok-pos [663 19]}} (set! (values ^{:go/pos {:dot [663 3] :name-pos [663 4]}} (.-pend ^{:go/pos {:name-pos [663 2]}} s) ^{:go/pos {:dot [663 11] :name-pos [663 12]}} (.-hasPnd ^{:go/pos {:name-pos [663 10]}} s)) ^{:go/apos {1 [663 21] 2 [663 26]}} (values nil false))
+    (let [^{:go/pos {:name-pos [664 2] :tok-pos [664 5]}} ns ^{:go/pos {:lparen [664 17] :rparen [664 35]}} (^{:go/pos {:name-pos [664 8]}} newSparse ^{:go/pos {:dot [664 19] :name-pos [664 20]}} (.-T ^{:go/pos {:name-pos [664 18]}} s) ^{:go/pos {:dot [664 24] :name-pos [664 25]}} (.-DimSz ^{:go/pos {:name-pos [664 23]}} s) ^{:go/pos {:name-pos [664 32]}} els)]
+      ^{:go/pos {:tok-pos [665 32]}} (set! (values ^{:go/pos {:dot [665 3] :name-pos [665 4]}} (.-Pos ^{:go/pos {:name-pos [665 2]}} s) ^{:go/pos {:dot [665 10] :name-pos [665 11]}} (.-Crd ^{:go/pos {:name-pos [665 9]}} s) ^{:go/pos {:dot [665 17] :name-pos [665 18]}} (.-Vals ^{:go/pos {:name-pos [665 16]}} s) ^{:go/pos {:dot [665 25] :name-pos [665 26]}} (.-index ^{:go/pos {:name-pos [665 24]}} s)) ^{:go/apos {4 [665 59]}} (values ^{:go/pos {:dot [665 36] :name-pos [665 37]}} (.-Pos ^{:go/pos {:name-pos [665 34]}} ns) ^{:go/pos {:dot [665 44] :name-pos [665 45]}} (.-Crd ^{:go/pos {:name-pos [665 42]}} ns) ^{:go/pos {:dot [665 52] :name-pos [665 53]}} (.-Vals ^{:go/pos {:name-pos [665 50]}} ns) nil))
+      ^{:go/pos {:tok-pos [666 25]}} (set! (values ^{:go/pos {:dot [666 3] :name-pos [666 4]}} (.-PosB ^{:go/pos {:name-pos [666 2]}} s) ^{:go/pos {:dot [666 11] :name-pos [666 12]}} (.-CrdB ^{:go/pos {:name-pos [666 10]}} s) ^{:go/pos {:dot [666 19] :name-pos [666 20]}} (.-ValB ^{:go/pos {:name-pos [666 18]}} s)) (values ^{:go/pos {:dot [666 29] :name-pos [666 30]}} (.-PosB ^{:go/pos {:name-pos [666 27]}} ns) ^{:go/pos {:dot [666 38] :name-pos [666 39]}} (.-CrdB ^{:go/pos {:name-pos [666 36]}} ns) ^{:go/pos {:dot [666 47] :name-pos [666 48]}} (.-ValB ^{:go/pos {:name-pos [666 45]}} ns))))))
+
+
+
+^{:go/pos {:doc [669 1] :func [670 1] :lbrace [670 46] :rbrace [676 1] :return [675 2]}} (go/method ^{:go/pos {:name-pos [670 20]}} lcKey "lcKey linearizes level coordinates.\n" ^{:tag ^{:go/pos {:name-pos [670 39]}} uint64 :go/pos {:closing [670 37] :opening [670 25] :recv-closing [670 18] :recv-opening [670 6]}} [^{:tag ^{:go/pos {:star [670 9]}} (* ^{:go/pos {:name-pos [670 10]}} SpTensor) :go/pos {:name-pos [670 7]}} s ^{:tag ^{:go/pos {:lbrack [670 29]}} (slice ^{:go/pos {:name-pos [670 31]}} uint64) :go/pos {:name-pos [670 26]}} lc]
+  (let [^{:go/pos {:name-pos [671 2] :tok-pos [671 4]}} k ^{:go/apos {2 [671 14]} :go/pos {:lparen [671 13] :rparen [671 15]}} (conv ^{:go/pos {:name-pos [671 7]}} uint64 0)]
+    ^{:go/pos {:for [672 2] :lbrace [672 23] :range [672 14] :rbrace [674 2] :tok-pos [672 11]}} (range [^{:go/pos {:name-pos [672 6]}} l ^{:go/pos {:name-pos [672 9]}} c ^{:go/pos {:name-pos [672 20]}} lc]
+      ^{:go/pos {:tok-pos [673 5]}} (set! ^{:go/pos {:name-pos [673 3]}} k ^{:go/pos {:op-pos [673 28]}} (+ ^{:go/pos {:op-pos [673 8]}} (* ^{:go/pos {:name-pos [673 7]}} k ^{:go/pos {:lparen [673 15] :rparen [673 26]}} (conv ^{:go/pos {:name-pos [673 9]}} uint64 ^{:go/pos {:lbrack [673 23] :rbrack [673 25]}} (aget ^{:go/pos {:dot [673 17] :name-pos [673 18]}} (.-LvlSz ^{:go/pos {:name-pos [673 16]}} s) ^{:go/pos {:name-pos [673 24]}} l))) ^{:go/pos {:name-pos [673 30]}} c)))
+
+    ^{:go/pos {:name-pos [675 9]}} k))
+
+
+^{:go/pos {:func [678 1] :lbrace [678 33] :rbrace [681 1]}} (go/method ^{:go/pos {:name-pos [678 20]}} buildIndex ^{:go/pos {:closing [678 31] :opening [678 30] :recv-closing [678 18] :recv-opening [678 6]}} [^{:tag ^{:go/pos {:star [678 9]}} (* ^{:go/pos {:name-pos [678 10]}} SpTensor) :go/pos {:name-pos [678 7]}} s]
+  ^{:go/pos {:tok-pos [679 10]}} (set! ^{:go/pos {:dot [679 3] :name-pos [679 4]}} (.-index ^{:go/pos {:name-pos [679 2]}} s) ^{:go/pos {:lbrace [679 26] :rbrace [679 27]}} (lit ^{:go/pos {:map [679 12]}} (map ^{:go/pos {:name-pos [679 16]}} uint64 ^{:go/pos {:name-pos [679 23]}} int)))
+  ^{:go/pos {:dot [680 3] :lparen [680 8] :name-pos [680 4] :rparen [680 64]}} (.walk ^{:go/pos {:name-pos [680 2]}} s ^{:go/pos {:func [680 9] :lbrace [680 35] :rbrace [680 63]}} (fn ^{:go/pos {:closing [680 33] :opening [680 13]}} [^{:tag ^{:go/pos {:lbrack [680 17]}} (slice ^{:go/pos {:name-pos [680 19]}} uint64) :go/pos {:name-pos [680 14]}} lc ^{:tag ^{:go/pos {:name-pos [680 30]}} int :go/pos {:name-pos [680 27]}} vi] ^{:go/pos {:lbrack [680 44] :rbrack [680 56] :tok-pos [680 58]}} (aset ^{:go/pos {:dot [680 38] :name-pos [680 39]}} (.-index ^{:go/pos {:name-pos [680 37]}} s) ^{:go/pos {:dot [680 46] :lparen [680 52] :name-pos [680 47] :rparen [680 55]}} (.lcKey ^{:go/pos {:name-pos [680 45]}} s ^{:go/pos {:name-pos [680 53]}} lc) ^{:go/pos {:name-pos [680 60]}} vi))))
+
+
+
+^{:go/pos {:doc [683 1] :func [684 1] :lbrace [684 55] :rbrace [741 1]}} (go/method ^{:go/pos {:name-pos [684 20]}} walk "walk visits the stored values in storage order: the level coordinates (reused: copy to keep) and the value's index.\n" ^{:go/pos {:closing [684 53] :opening [684 24] :recv-closing [684 18] :recv-opening [684 6]}} [^{:tag ^{:go/pos {:star [684 9]}} (* ^{:go/pos {:name-pos [684 10]}} SpTensor) :go/pos {:name-pos [684 7]}} s ^{:tag ^{:go/pos {:func [684 28]}} (func ^{:go/pos {:closing [684 52] :opening [684 32]}} [^{:tag ^{:go/pos {:lbrack [684 36]}} (slice ^{:go/pos {:name-pos [684 38]}} uint64) :go/pos {:name-pos [684 33]}} lc ^{:tag ^{:go/pos {:name-pos [684 49]}} int :go/pos {:name-pos [684 46]}} vi]) :go/pos {:name-pos [684 25]}} fn]
+  ^{:go/pos {:dot [685 3] :lparen [685 10] :name-pos [685 4] :rparen [685 11]}} (.finish ^{:go/pos {:name-pos [685 2]}} s)
+  (let [^{:go/pos {:name-pos [686 2] :tok-pos [686 4]}} n ^{:go/pos {:dot [686 10] :name-pos [686 11]}} (.-LvlRank ^{:go/pos {:dot [686 8] :name-pos [686 9]}} (.-E ^{:go/pos {:name-pos [686 7]}} s))
+      ^{:go/pos {:name-pos [687 2] :tok-pos [687 5]}} lc ^{:go/pos {:lparen [687 12] :rparen [687 24]}} (^{:go/pos {:name-pos [687 8]}} make ^{:go/pos {:lbrack [687 13]}} (slice ^{:go/pos {:name-pos [687 15]}} uint64) ^{:go/pos {:name-pos [687 23]}} n)
+      ^{:go/pos {:tok-pos [688 9]}} (values ^{:go/pos {:name-pos [688 2]}} pb ^{:go/pos {:name-pos [688 6]}} cb) (values ^{:go/pos {:lparen [688 16] :rparen [688 28]}} (^{:go/pos {:name-pos [688 12]}} make ^{:go/pos {:lbrack [688 17]}} (slice ^{:go/pos {:name-pos [688 19]}} uint64) ^{:go/pos {:name-pos [688 27]}} n) ^{:go/pos {:lparen [688 35] :rparen [688 47]}} (^{:go/pos {:name-pos [688 31]}} make ^{:go/pos {:lbrack [688 36]}} (slice ^{:go/pos {:name-pos [688 38]}} uint64) ^{:go/pos {:name-pos [688 46]}} n))
+      ^{:go/pos {:name-pos [689 2] :tok-pos [689 5]}} vb ^{:go/apos {2 [689 15]} :go/pos {:lparen [689 14] :rparen [689 16]}} (conv ^{:go/pos {:name-pos [689 8]}} uint64 0)
+      ^{:tag ^{:go/pos {:func [690 10]}} (func ^{:go/pos {:closing [690 30] :opening [690 14]}} [^{:tag ^{:go/pos {:name-pos [690 17]}} int :go/pos {:name-pos [690 15]}} l ^{:tag ^{:go/pos {:name-pos [690 24]}} uint64 :go/pos {:name-pos [690 22]}} p]) :go/pos {:name-pos [690 6] :tok-pos [690 2]}} rec (zero ^{:go/pos {:func [690 10]}} (func ^{:go/pos {:closing [690 30] :opening [690 14]}} [^{:tag ^{:go/pos {:name-pos [690 17]}} int :go/pos {:name-pos [690 15]}} l ^{:tag ^{:go/pos {:name-pos [690 24]}} uint64 :go/pos {:name-pos [690 22]}} p]))]
+    ^{:go/pos {:tok-pos [691 6]}} (set! ^{:go/pos {:name-pos [691 2]}} rec ^{:go/pos {:func [691 8] :lbrace [691 30] :rbrace [724 2]}} (fn ^{:go/pos {:closing [691 28] :opening [691 12]}} [^{:tag ^{:go/pos {:name-pos [691 15]}} int :go/pos {:name-pos [691 13]}} l ^{:tag ^{:go/pos {:name-pos [691 22]}} uint64 :go/pos {:name-pos [691 20]}} p]
+        ^{:go/pos {:if [692 3] :lbrace [692 13] :rbrace [695 3]}} (when ^{:go/pos {:op-pos [692 8]}} (== ^{:go/pos {:name-pos [692 6]}} l ^{:go/pos {:name-pos [692 11]}} n)
+          ^{:go/pos {:lparen [693 6] :rparen [693 20]}} (go/call ^{:go/pos {:name-pos [693 4]}} fn ^{:go/pos {:name-pos [693 7]}} lc ^{:go/pos {:lparen [693 14] :rparen [693 19]}} (conv ^{:go/pos {:name-pos [693 11]}} int ^{:go/pos {:op-pos [693 17]}} (+ ^{:go/pos {:name-pos [693 15]}} vb ^{:go/pos {:name-pos [693 18]}} p)))
+          ^{:go/pos {:return [694 4]}} (return))
+
+        (let [^{:go/pos {:name-pos [696 3] :tok-pos [696 6]}} lt ^{:go/pos {:lbrack [696 16] :rbrack [696 18]}} (aget ^{:go/pos {:dot [696 12] :name-pos [696 13]}} (.-Lvl ^{:go/pos {:dot [696 10] :name-pos [696 11]}} (.-E ^{:go/pos {:name-pos [696 9]}} s)) ^{:go/pos {:name-pos [696 17]}} l)
+            ^{:go/pos {:tok-pos [697 12]}} (values ^{:go/pos {:name-pos [697 3]}} pos ^{:go/pos {:name-pos [697 8]}} crd) (values ^{:go/pos {:lbrack [697 20] :rbrack [697 22]}} (aget ^{:go/pos {:dot [697 16] :name-pos [697 17]}} (.-Pos ^{:go/pos {:name-pos [697 15]}} s) ^{:go/pos {:name-pos [697 21]}} l) ^{:go/pos {:lbrack [697 30] :rbrack [697 32]}} (aget ^{:go/pos {:dot [697 26] :name-pos [697 27]}} (.-Crd ^{:go/pos {:name-pos [697 25]}} s) ^{:go/pos {:name-pos [697 31]}} l))]
+          ^{:go/pos {:lbrace [698 15] :rbrace [723 3] :switch [698 3]}} (switch ^{:go/pos {:dot [698 12] :name-pos [698 13]}} (.-K ^{:go/pos {:name-pos [698 10]}} lt)
+            ^{:go/pos {:case [699 3] :colon [699 24]}} (case [^{:go/pos {:name-pos [699 8]}} lkDense ^{:go/pos {:name-pos [699 17]}} lkBatch]
+              (let [^{:go/pos {:name-pos [700 4] :tok-pos [700 7]}} sz ^{:go/pos {:lparen [700 16] :rparen [700 27]}} (conv ^{:go/pos {:name-pos [700 10]}} uint64 ^{:go/pos {:lbrack [700 24] :rbrack [700 26]}} (aget ^{:go/pos {:dot [700 18] :name-pos [700 19]}} (.-LvlSz ^{:go/pos {:name-pos [700 17]}} s) ^{:go/pos {:name-pos [700 25]}} l))]
+                ^{:go/pos {:for [701 4] :lbrace [701 36] :rbrace [704 4]}} (for [^{:go/pos {:name-pos [701 8] :tok-pos [701 10]}} c ^{:go/apos {2 [701 20]} :go/pos {:lparen [701 19] :rparen [701 21]}} (conv ^{:go/pos {:name-pos [701 13]}} uint64 0)] ^{:go/pos {:op-pos [701 26]}} (< ^{:go/pos {:name-pos [701 24]}} c ^{:go/pos {:name-pos [701 28]}} sz) ^{:go/pos {:tok-pos [701 33]}} (inc! ^{:go/pos {:name-pos [701 32]}} c)
+                  ^{:go/pos {:lbrack [702 7] :rbrack [702 9] :tok-pos [702 11]}} (aset ^{:go/pos {:name-pos [702 5]}} lc ^{:go/pos {:name-pos [702 8]}} l ^{:go/pos {:name-pos [702 13]}} c)
+                  ^{:go/pos {:lparen [703 8] :rparen [703 20]}} (^{:go/pos {:name-pos [703 5]}} rec ^{:go/apos {2 [703 11]} :go/pos {:op-pos [703 10]}} (+ ^{:go/pos {:name-pos [703 9]}} l 1) ^{:go/pos {:op-pos [703 18]}} (+ ^{:go/pos {:op-pos [703 15]}} (* ^{:go/pos {:name-pos [703 14]}} p ^{:go/pos {:name-pos [703 16]}} sz) ^{:go/pos {:name-pos [703 19]}} c)))))
+
+            ^{:go/pos {:case [705 3] :colon [705 20]}} (case [^{:go/pos {:name-pos [705 8]}} lkCompressed]
+              ^{:go/pos {:for [706 4] :lbrace [706 51] :rbrace [709 4]}} (for [^{:go/pos {:name-pos [706 8] :tok-pos [706 10]}} k ^{:go/pos {:lbrack [706 16] :rbrack [706 24]}} (aget ^{:go/pos {:name-pos [706 13]}} pos ^{:go/pos {:op-pos [706 22]}} (+ ^{:go/pos {:lbrack [706 19] :rbrack [706 21]}} (aget ^{:go/pos {:name-pos [706 17]}} pb ^{:go/pos {:name-pos [706 20]}} l) ^{:go/pos {:name-pos [706 23]}} p))] ^{:go/pos {:op-pos [706 29]}} (< ^{:go/pos {:name-pos [706 27]}} k ^{:go/pos {:lbrack [706 34] :rbrack [706 44]}} (aget ^{:go/pos {:name-pos [706 31]}} pos ^{:go/apos {3 [706 43]} :go/ops [[706 40] [706 42]] :go/pos {:op-pos [706 42]}} (+ ^{:go/pos {:lbrack [706 37] :rbrack [706 39]}} (aget ^{:go/pos {:name-pos [706 35]}} pb ^{:go/pos {:name-pos [706 38]}} l) ^{:go/pos {:name-pos [706 41]}} p 1))) ^{:go/pos {:tok-pos [706 48]}} (inc! ^{:go/pos {:name-pos [706 47]}} k)
+                ^{:go/pos {:lbrack [707 7] :rbrack [707 9] :tok-pos [707 11]}} (aset ^{:go/pos {:name-pos [707 5]}} lc ^{:go/pos {:name-pos [707 8]}} l ^{:go/pos {:lbrack [707 16] :rbrack [707 24]}} (aget ^{:go/pos {:name-pos [707 13]}} crd ^{:go/pos {:op-pos [707 22]}} (+ ^{:go/pos {:lbrack [707 19] :rbrack [707 21]}} (aget ^{:go/pos {:name-pos [707 17]}} cb ^{:go/pos {:name-pos [707 20]}} l) ^{:go/pos {:name-pos [707 23]}} k)))
+                ^{:go/pos {:lparen [708 8] :rparen [708 15]}} (^{:go/pos {:name-pos [708 5]}} rec ^{:go/apos {2 [708 11]} :go/pos {:op-pos [708 10]}} (+ ^{:go/pos {:name-pos [708 9]}} l 1) ^{:go/pos {:name-pos [708 14]}} k)))
+
+            ^{:go/pos {:case [710 3] :colon [710 15]}} (case [^{:go/pos {:name-pos [710 8]}} lkLoose]
+              ^{:go/pos {:for [711 4] :lbrace [711 55] :rbrace [714 4]}} (for [^{:go/pos {:name-pos [711 8] :tok-pos [711 10]}} k ^{:go/pos {:lbrack [711 16] :rbrack [711 26]}} (aget ^{:go/pos {:name-pos [711 13]}} pos ^{:go/pos {:op-pos [711 22]}} (+ ^{:go/pos {:lbrack [711 19] :rbrack [711 21]}} (aget ^{:go/pos {:name-pos [711 17]}} pb ^{:go/pos {:name-pos [711 20]}} l) ^{:go/apos {1 [711 23]} :go/pos {:op-pos [711 24]}} (* 2 ^{:go/pos {:name-pos [711 25]}} p)))] ^{:go/pos {:op-pos [711 31]}} (< ^{:go/pos {:name-pos [711 29]}} k ^{:go/pos {:lbrack [711 36] :rbrack [711 48]}} (aget ^{:go/pos {:name-pos [711 33]}} pos ^{:go/apos {3 [711 47]} :go/ops [[711 42] [711 46]] :go/pos {:op-pos [711 46]}} (+ ^{:go/pos {:lbrack [711 39] :rbrack [711 41]}} (aget ^{:go/pos {:name-pos [711 37]}} pb ^{:go/pos {:name-pos [711 40]}} l) ^{:go/apos {1 [711 43]} :go/pos {:op-pos [711 44]}} (* 2 ^{:go/pos {:name-pos [711 45]}} p) 1))) ^{:go/pos {:tok-pos [711 52]}} (inc! ^{:go/pos {:name-pos [711 51]}} k)
+                ^{:go/pos {:lbrack [712 7] :rbrack [712 9] :tok-pos [712 11]}} (aset ^{:go/pos {:name-pos [712 5]}} lc ^{:go/pos {:name-pos [712 8]}} l ^{:go/pos {:lbrack [712 16] :rbrack [712 24]}} (aget ^{:go/pos {:name-pos [712 13]}} crd ^{:go/pos {:op-pos [712 22]}} (+ ^{:go/pos {:lbrack [712 19] :rbrack [712 21]}} (aget ^{:go/pos {:name-pos [712 17]}} cb ^{:go/pos {:name-pos [712 20]}} l) ^{:go/pos {:name-pos [712 23]}} k)))
+                ^{:go/pos {:lparen [713 8] :rparen [713 15]}} (^{:go/pos {:name-pos [713 5]}} rec ^{:go/apos {2 [713 11]} :go/pos {:op-pos [713 10]}} (+ ^{:go/pos {:name-pos [713 9]}} l 1) ^{:go/pos {:name-pos [713 14]}} k)))
+
+            ^{:go/pos {:case [715 3] :colon [715 19]}} (case [^{:go/pos {:name-pos [715 8]}} lkSingleton]
+              ^{:go/pos {:lbrack [716 6] :rbrack [716 8] :tok-pos [716 10]}} (aset ^{:go/pos {:name-pos [716 4]}} lc ^{:go/pos {:name-pos [716 7]}} l ^{:go/pos {:lbrack [716 15] :rbrack [716 23]}} (aget ^{:go/pos {:name-pos [716 12]}} crd ^{:go/pos {:op-pos [716 21]}} (+ ^{:go/pos {:lbrack [716 18] :rbrack [716 20]}} (aget ^{:go/pos {:name-pos [716 16]}} cb ^{:go/pos {:name-pos [716 19]}} l) ^{:go/pos {:name-pos [716 22]}} p)))
+              ^{:go/pos {:lparen [717 7] :rparen [717 14]}} (^{:go/pos {:name-pos [717 4]}} rec ^{:go/apos {2 [717 10]} :go/pos {:op-pos [717 9]}} (+ ^{:go/pos {:name-pos [717 8]}} l 1) ^{:go/pos {:name-pos [717 13]}} p))
+            ^{:go/pos {:case [718 3] :colon [718 14]}} (case [^{:go/pos {:name-pos [718 8]}} lkNofM]
+              ^{:go/pos {:for [719 4] :lbrace [719 89] :rbrace [722 4]}} (for [^{:go/pos {:name-pos [719 8] :tok-pos [719 10]}} k ^{:go/pos {:op-pos [719 15]}} (* ^{:go/pos {:name-pos [719 13]}} p ^{:go/pos {:lparen [719 23] :rparen [719 28]}} (conv ^{:go/pos {:name-pos [719 17]}} uint64 ^{:go/pos {:dot [719 26] :name-pos [719 27]}} (.-N ^{:go/pos {:name-pos [719 24]}} lt)))] ^{:go/pos {:op-pos [719 54]}} (and ^{:go/pos {:op-pos [719 33]}} (< ^{:go/pos {:name-pos [719 31]}} k ^{:go/pos {:op-pos [719 40]}} (* ^{:go/apos {2 [719 38]} :go/parens [[[719 35] [719 39]]] :go/pos {:op-pos [719 37]}} (+ ^{:go/pos {:name-pos [719 36]}} p 1) ^{:go/pos {:lparen [719 47] :rparen [719 52]}} (conv ^{:go/pos {:name-pos [719 41]}} uint64 ^{:go/pos {:dot [719 50] :name-pos [719 51]}} (.-N ^{:go/pos {:name-pos [719 48]}} lt)))) ^{:go/pos {:op-pos [719 65]}} (< ^{:go/pos {:op-pos [719 62]}} (+ ^{:go/pos {:lbrack [719 59] :rbrack [719 61]}} (aget ^{:go/pos {:name-pos [719 57]}} cb ^{:go/pos {:name-pos [719 60]}} l) ^{:go/pos {:name-pos [719 63]}} k) ^{:go/pos {:lparen [719 73] :rparen [719 82]}} (conv ^{:go/pos {:name-pos [719 67]}} uint64 ^{:go/pos {:lparen [719 77] :rparen [719 81]}} (^{:go/pos {:name-pos [719 74]}} len ^{:go/pos {:name-pos [719 78]}} crd)))) ^{:go/pos {:tok-pos [719 86]}} (inc! ^{:go/pos {:name-pos [719 85]}} k)
+                ^{:go/pos {:lbrack [720 7] :rbrack [720 9] :tok-pos [720 11]}} (aset ^{:go/pos {:name-pos [720 5]}} lc ^{:go/pos {:name-pos [720 8]}} l ^{:go/pos {:lbrack [720 16] :rbrack [720 24]}} (aget ^{:go/pos {:name-pos [720 13]}} crd ^{:go/pos {:op-pos [720 22]}} (+ ^{:go/pos {:lbrack [720 19] :rbrack [720 21]}} (aget ^{:go/pos {:name-pos [720 17]}} cb ^{:go/pos {:name-pos [720 20]}} l) ^{:go/pos {:name-pos [720 23]}} k)))
+                ^{:go/pos {:lparen [721 8] :rparen [721 15]}} (^{:go/pos {:name-pos [721 5]}} rec ^{:go/apos {2 [721 11]} :go/pos {:op-pos [721 10]}} (+ ^{:go/pos {:name-pos [721 9]}} l 1) ^{:go/pos {:name-pos [721 14]}} k)))))))
+
+
+
+    ^{:go/pos {:if [725 2] :lbrace [725 15] :rbrace [728 2]}} (when ^{:go/apos {2 [725 13]} :go/pos {:op-pos [725 10]}} (== ^{:go/pos {:dot [725 6] :name-pos [725 7]}} (.-NB ^{:go/pos {:name-pos [725 5]}} s) 0)
+      ^{:go/apos {1 [726 7] 2 [726 10]} :go/pos {:lparen [726 6] :rparen [726 11]}} (^{:go/pos {:name-pos [726 3]}} rec 0 0)
+      ^{:go/pos {:return [727 3]}} (return))
+
+    (let [^{:go/pos {:name-pos [729 2] :tok-pos [729 5]}} bc ^{:go/pos {:lparen [729 12] :rparen [729 26]}} (^{:go/pos {:name-pos [729 8]}} make ^{:go/pos {:lbrack [729 13]}} (slice ^{:go/pos {:name-pos [729 15]}} int64) ^{:go/pos {:dot [729 23] :name-pos [729 24]}} (.-NB ^{:go/pos {:name-pos [729 22]}} s))]
+      ^{:go/pos {:for [730 2] :lbrace [730 42] :rbrace [740 2]}} (for [^{:go/pos {:name-pos [730 6] :tok-pos [730 8]}} b ^{:go/apos {2 [730 17]} :go/pos {:lparen [730 16] :rparen [730 18]}} (conv ^{:go/pos {:name-pos [730 11]}} int64 0)] ^{:go/pos {:op-pos [730 23]}} (< ^{:go/pos {:name-pos [730 21]}} b ^{:go/pos {:dot [730 26] :lparen [730 34] :name-pos [730 27] :rparen [730 35]}} (.batches ^{:go/pos {:name-pos [730 25]}} s)) ^{:go/pos {:tok-pos [730 39]}} (inc! ^{:go/pos {:name-pos [730 38]}} b)
+        ^{:go/pos {:lparen [731 8] :rparen [731 30]}} (^{:go/pos {:name-pos [731 3]}} unlin ^{:go/pos {:name-pos [731 9]}} b ^{:go/pos {:lbrack [731 19] :rbrack [731 25]}} (subslice ^{:go/pos {:dot [731 13] :name-pos [731 14]}} (.-LvlSz ^{:go/pos {:name-pos [731 12]}} s) _ ^{:go/pos {:dot [731 22] :name-pos [731 23]}} (.-NB ^{:go/pos {:name-pos [731 21]}} s)) ^{:go/pos {:name-pos [731 28]}} bc)
+        ^{:go/pos {:for [732 3] :lbrace [732 29] :rbrace [734 3]}} (for ^{:go/apos {1 [732 12]}} [^{:go/pos {:name-pos [732 7] :tok-pos [732 9]}} l 0] ^{:go/pos {:op-pos [732 17]}} (< ^{:go/pos {:name-pos [732 15]}} l ^{:go/pos {:dot [732 20] :name-pos [732 21]}} (.-NB ^{:go/pos {:name-pos [732 19]}} s)) ^{:go/pos {:tok-pos [732 26]}} (inc! ^{:go/pos {:name-pos [732 25]}} l)
+          ^{:go/pos {:lbrack [733 6] :rbrack [733 8] :tok-pos [733 10]}} (aset ^{:go/pos {:name-pos [733 4]}} lc ^{:go/pos {:name-pos [733 7]}} l ^{:go/pos {:lparen [733 18] :rparen [733 24]}} (conv ^{:go/pos {:name-pos [733 12]}} uint64 ^{:go/pos {:lbrack [733 21] :rbrack [733 23]}} (aget ^{:go/pos {:name-pos [733 19]}} bc ^{:go/pos {:name-pos [733 22]}} l))))
+
+        ^{:go/pos {:for [735 3] :lbrace [735 26] :rbrace [737 3]}} (for ^{:go/apos {1 [735 12]}} [^{:go/pos {:name-pos [735 7] :tok-pos [735 9]}} l 0] ^{:go/pos {:op-pos [735 17]}} (< ^{:go/pos {:name-pos [735 15]}} l ^{:go/pos {:name-pos [735 19]}} n) ^{:go/pos {:tok-pos [735 23]}} (inc! ^{:go/pos {:name-pos [735 22]}} l)
+          ^{:go/pos {:tok-pos [736 17]}} (set! (values ^{:go/pos {:lbrack [736 6] :rbrack [736 8]}} (aget ^{:go/pos {:name-pos [736 4]}} pb ^{:go/pos {:name-pos [736 7]}} l) ^{:go/pos {:lbrack [736 13] :rbrack [736 15]}} (aget ^{:go/pos {:name-pos [736 11]}} cb ^{:go/pos {:name-pos [736 14]}} l)) (values ^{:go/pos {:op-pos [736 28]}} (* ^{:go/pos {:lparen [736 25] :rparen [736 27]}} (conv ^{:go/pos {:name-pos [736 19]}} uint64 ^{:go/pos {:name-pos [736 26]}} b) ^{:go/pos {:lparen [736 35] :rparen [736 45]}} (conv ^{:go/pos {:name-pos [736 29]}} uint64 ^{:go/pos {:lbrack [736 42] :rbrack [736 44]}} (aget ^{:go/pos {:dot [736 37] :name-pos [736 38]}} (.-PosB ^{:go/pos {:name-pos [736 36]}} s) ^{:go/pos {:name-pos [736 43]}} l))) ^{:go/pos {:op-pos [736 57]}} (* ^{:go/pos {:lparen [736 54] :rparen [736 56]}} (conv ^{:go/pos {:name-pos [736 48]}} uint64 ^{:go/pos {:name-pos [736 55]}} b) ^{:go/pos {:lparen [736 64] :rparen [736 74]}} (conv ^{:go/pos {:name-pos [736 58]}} uint64 ^{:go/pos {:lbrack [736 71] :rbrack [736 73]}} (aget ^{:go/pos {:dot [736 66] :name-pos [736 67]}} (.-CrdB ^{:go/pos {:name-pos [736 65]}} s) ^{:go/pos {:name-pos [736 72]}} l))))))
+
+        ^{:go/pos {:tok-pos [738 6]}} (set! ^{:go/pos {:name-pos [738 3]}} vb ^{:go/pos {:op-pos [738 18]}} (* ^{:go/pos {:lparen [738 14] :rparen [738 16]}} (conv ^{:go/pos {:name-pos [738 8]}} uint64 ^{:go/pos {:name-pos [738 15]}} b) ^{:go/pos {:lparen [738 26] :rparen [738 33]}} (conv ^{:go/pos {:name-pos [738 20]}} uint64 ^{:go/pos {:dot [738 28] :name-pos [738 29]}} (.-ValB ^{:go/pos {:name-pos [738 27]}} s))))
+        ^{:go/apos {2 [739 13]} :go/pos {:lparen [739 6] :rparen [739 14]}} (^{:go/pos {:name-pos [739 3]}} rec ^{:go/pos {:dot [739 8] :name-pos [739 9]}} (.-NB ^{:go/pos {:name-pos [739 7]}} s) 0)))))
+
+
+
+
+^{:go/pos {:doc [743 1] :func [744 1] :lbrace [744 38] :rbrace [750 1] :return [749 2]}} (go/method ^{:go/pos {:name-pos [744 20]}} elements "elements are the stored values at their level coordinates, in storage order.\n" ^{:tag ^{:go/pos {:lbrack [744 31]}} (slice ^{:go/pos {:name-pos [744 33]}} spEl) :go/pos {:closing [744 29] :opening [744 28] :recv-closing [744 18] :recv-opening [744 6]}} [^{:tag ^{:go/pos {:star [744 9]}} (* ^{:go/pos {:name-pos [744 10]}} SpTensor) :go/pos {:name-pos [744 7]}} s]
+  (let [^{:tag ^{:go/pos {:lbrack [745 10]}} (slice ^{:go/pos {:name-pos [745 12]}} spEl) :go/pos {:name-pos [745 6] :tok-pos [745 2]}} out (zero ^{:go/pos {:lbrack [745 10]}} (slice ^{:go/pos {:name-pos [745 12]}} spEl))]
+    ^{:go/pos {:dot [746 3] :lparen [746 11] :name-pos [746 4] :rparen [748 3]}} (.walkRaw ^{:go/pos {:name-pos [746 2]}} s ^{:go/pos {:func [746 12] :lbrace [746 38] :rbrace [748 2]}} (fn ^{:go/pos {:closing [746 36] :opening [746 16]}} [^{:tag ^{:go/pos {:lbrack [746 20]}} (slice ^{:go/pos {:name-pos [746 22]}} uint64) :go/pos {:name-pos [746 17]}} lc ^{:tag ^{:go/pos {:name-pos [746 33]}} int :go/pos {:name-pos [746 30]}} vi]
+        ^{:go/pos {:tok-pos [747 7]}} (set! ^{:go/pos {:name-pos [747 3]}} out ^{:go/pos {:lparen [747 15] :rparen [747 73]}} (^{:go/pos {:name-pos [747 9]}} append ^{:go/pos {:name-pos [747 16]}} out ^{:go/acolon {2 [747 27] 4 [747 60]} :go/apos {2 [747 26] 4 [747 59]} :go/pos {:lbrace [747 25] :rbrace [747 72]}} (lit ^{:go/pos {:name-pos [747 21]}} spEl :L ^{:go/pos {:ellipsis [747 53] :lparen [747 35] :rparen [747 56]}} (^{:go/pos {:name-pos [747 29]}} append ^{:go/apos {2 [747 45]} :go/pos {:lparen [747 44] :rparen [747 48]}} (conv ^{:go/pos {:lbrack [747 36]}} (slice ^{:go/pos {:name-pos [747 38]}} uint64) nil) (spread ^{:go/pos {:name-pos [747 51]}} lc)) :V ^{:go/pos {:lbrack [747 68] :rbrack [747 71]}} (aget ^{:go/pos {:dot [747 63] :name-pos [747 64]}} (.-Vals ^{:go/pos {:name-pos [747 62]}} s) ^{:go/pos {:name-pos [747 69]}} vi))))))
+
+    ^{:go/pos {:name-pos [749 9]}} out))
+
+
+
+^{:go/pos {:doc [752 1] :func [753 1] :lbrace [753 58] :rbrace [758 1]}} (go/method ^{:go/pos {:name-pos [753 20]}} walkRaw "walkRaw is walk without the pending insertions (finish's own use).\n" ^{:go/pos {:closing [753 56] :opening [753 27] :recv-closing [753 18] :recv-opening [753 6]}} [^{:tag ^{:go/pos {:star [753 9]}} (* ^{:go/pos {:name-pos [753 10]}} SpTensor) :go/pos {:name-pos [753 7]}} s ^{:tag ^{:go/pos {:func [753 31]}} (func ^{:go/pos {:closing [753 55] :opening [753 35]}} [^{:tag ^{:go/pos {:lbrack [753 39]}} (slice ^{:go/pos {:name-pos [753 41]}} uint64) :go/pos {:name-pos [753 36]}} lc ^{:tag ^{:go/pos {:name-pos [753 52]}} int :go/pos {:name-pos [753 49]}} vi]) :go/pos {:name-pos [753 28]}} fn]
+  (let [^{:go/pos {:name-pos [754 2] :tok-pos [754 8]}} saved ^{:go/pos {:dot [754 12] :name-pos [754 13]}} (.-hasPnd ^{:go/pos {:name-pos [754 11]}} s)]
+    ^{:go/apos {2 [755 13]} :go/pos {:tok-pos [755 11]}} (set! ^{:go/pos {:dot [755 3] :name-pos [755 4]}} (.-hasPnd ^{:go/pos {:name-pos [755 2]}} s) false)
+    ^{:go/pos {:dot [756 3] :lparen [756 8] :name-pos [756 4] :rparen [756 11]}} (.walk ^{:go/pos {:name-pos [756 2]}} s ^{:go/pos {:name-pos [756 9]}} fn)
+    ^{:go/pos {:tok-pos [757 11]}} (set! ^{:go/pos {:dot [757 3] :name-pos [757 4]}} (.-hasPnd ^{:go/pos {:name-pos [757 2]}} s) ^{:go/pos {:name-pos [757 13]}} saved)))
+
+
+
+^{:go/pos {:doc [760 1] :func [761 1] :lbrace [761 52] :rbrace [771 1]}} (go/method ^{:go/pos {:name-pos [761 20]}} dimEntries "dimEntries are the stored values at their dimension coordinates, in storage order.\n" ^{:go/pos {:closing [761 31] :opening [761 30] :recv-closing [761 18] :recv-opening [761 6]}} [^{:tag ^{:go/pos {:star [761 9]}} (* ^{:go/pos {:name-pos [761 10]}} SpTensor) :go/pos {:name-pos [761 7]}} s] :results ^{:go/pos {:closing [761 50] :opening [761 33]}} [^{:go/pos {:lbrack [761 34]}} (slice ^{:go/pos {:lbrack [761 36]}} (slice ^{:go/pos {:name-pos [761 38]}} int64)) ^{:go/pos {:lbrack [761 45]}} (slice ^{:go/pos {:name-pos [761 47]}} Val)]
+  (let [^{:tag ^{:go/pos {:lbrack [762 9]}} (slice ^{:go/pos {:lbrack [762 11]}} (slice ^{:go/pos {:name-pos [762 13]}} int64)) :go/pos {:name-pos [762 6] :tok-pos [762 2]}} cs (zero ^{:go/pos {:lbrack [762 9]}} (slice ^{:go/pos {:lbrack [762 11]}} (slice ^{:go/pos {:name-pos [762 13]}} int64)))
+      ^{:tag ^{:go/pos {:lbrack [763 9]}} (slice ^{:go/pos {:name-pos [763 11]}} Val) :go/pos {:name-pos [763 6] :tok-pos [763 2]}} vs (zero ^{:go/pos {:lbrack [763 9]}} (slice ^{:go/pos {:name-pos [763 11]}} Val))]
+    ^{:go/pos {:dot [764 3] :lparen [764 8] :name-pos [764 4] :rparen [769 3]}} (.walk ^{:go/pos {:name-pos [764 2]}} s ^{:go/pos {:func [764 9] :lbrace [764 35] :rbrace [769 2]}} (fn ^{:go/pos {:closing [764 33] :opening [764 13]}} [^{:tag ^{:go/pos {:lbrack [764 17]}} (slice ^{:go/pos {:name-pos [764 19]}} uint64) :go/pos {:name-pos [764 14]}} lc ^{:tag ^{:go/pos {:name-pos [764 30]}} int :go/pos {:name-pos [764 27]}} vi]
+        (let [^{:go/pos {:name-pos [765 3] :tok-pos [765 6]}} dc ^{:go/pos {:lparen [765 13] :rparen [765 34]}} (^{:go/pos {:name-pos [765 9]}} make ^{:go/pos {:lbrack [765 14]}} (slice ^{:go/pos {:name-pos [765 16]}} int64) ^{:go/pos {:dot [765 26] :name-pos [765 27]}} (.-DimRank ^{:go/pos {:dot [765 24] :name-pos [765 25]}} (.-E ^{:go/pos {:name-pos [765 23]}} s)))]
+          ^{:go/pos {:dot [766 6] :lparen [766 12] :name-pos [766 7] :rparen [766 19]}} (.toDim ^{:go/pos {:dot [766 4] :name-pos [766 5]}} (.-E ^{:go/pos {:name-pos [766 3]}} s) ^{:go/pos {:name-pos [766 13]}} lc ^{:go/pos {:name-pos [766 17]}} dc)
+          ^{:go/pos {:tok-pos [767 6]}} (set! ^{:go/pos {:name-pos [767 3]}} cs ^{:go/pos {:lparen [767 14] :rparen [767 21]}} (^{:go/pos {:name-pos [767 8]}} append ^{:go/pos {:name-pos [767 15]}} cs ^{:go/pos {:name-pos [767 19]}} dc))
+          ^{:go/pos {:tok-pos [768 6]}} (set! ^{:go/pos {:name-pos [768 3]}} vs ^{:go/pos {:lparen [768 14] :rparen [768 29]}} (^{:go/pos {:name-pos [768 8]}} append ^{:go/pos {:name-pos [768 15]}} vs ^{:go/pos {:lbrack [768 25] :rbrack [768 28]}} (aget ^{:go/pos {:dot [768 20] :name-pos [768 21]}} (.-Vals ^{:go/pos {:name-pos [768 19]}} s) ^{:go/pos {:name-pos [768 26]}} vi))))))
+
+    ^{:go/pos {:return [770 2]}} (return ^{:go/pos {:name-pos [770 9]}} cs ^{:go/pos {:name-pos [770 13]}} vs)))
+
+
+
+^{:go/pos {:doc [773 1] :func [774 1] :lbrace [774 46] :rbrace [779 1]}} (go/method ^{:go/pos {:name-pos [774 20]}} insert "insert adds a value at dimension coordinates (applied by finish).\n" ^{:go/pos {:closing [774 44] :opening [774 26] :recv-closing [774 18] :recv-opening [774 6]}} [^{:tag ^{:go/pos {:star [774 9]}} (* ^{:go/pos {:name-pos [774 10]}} SpTensor) :go/pos {:name-pos [774 7]}} s ^{:tag ^{:go/pos {:lbrack [774 30]}} (slice ^{:go/pos {:name-pos [774 32]}} int64) :go/pos {:name-pos [774 27]}} dc ^{:tag ^{:go/pos {:name-pos [774 41]}} Val :go/pos {:name-pos [774 39]}} v]
+  (let [^{:go/pos {:name-pos [775 2] :tok-pos [775 5]}} lc ^{:go/pos {:lparen [775 12] :rparen [775 34]}} (^{:go/pos {:name-pos [775 8]}} make ^{:go/pos {:lbrack [775 13]}} (slice ^{:go/pos {:name-pos [775 15]}} uint64) ^{:go/pos {:dot [775 26] :name-pos [775 27]}} (.-LvlRank ^{:go/pos {:dot [775 24] :name-pos [775 25]}} (.-E ^{:go/pos {:name-pos [775 23]}} s)))]
+    ^{:go/pos {:dot [776 5] :lparen [776 11] :name-pos [776 6] :rparen [776 18]}} (.toLvl ^{:go/pos {:dot [776 3] :name-pos [776 4]}} (.-E ^{:go/pos {:name-pos [776 2]}} s) ^{:go/pos {:name-pos [776 12]}} dc ^{:go/pos {:name-pos [776 16]}} lc)
+    ^{:go/pos {:tok-pos [777 9]}} (set! ^{:go/pos {:dot [777 3] :name-pos [777 4]}} (.-pend ^{:go/pos {:name-pos [777 2]}} s) ^{:go/pos {:lparen [777 17] :rparen [777 43]}} (^{:go/pos {:name-pos [777 11]}} append ^{:go/pos {:dot [777 19] :name-pos [777 20]}} (.-pend ^{:go/pos {:name-pos [777 18]}} s) ^{:go/acolon {2 [777 32] 4 [777 39]} :go/apos {2 [777 31] 4 [777 38]} :go/pos {:lbrace [777 30] :rbrace [777 42]}} (lit ^{:go/pos {:name-pos [777 26]}} spEl :L ^{:go/pos {:name-pos [777 34]}} lc :V ^{:go/pos {:name-pos [777 41]}} v)))
+    ^{:go/apos {2 [778 13]} :go/pos {:tok-pos [778 11]}} (set! ^{:go/pos {:dot [778 3] :name-pos [778 4]}} (.-hasPnd ^{:go/pos {:name-pos [778 2]}} s) true)))
+
+
+
+^{:go/pos {:doc [781 1] :func [782 1] :lbrace [782 38] :rbrace [794 1] :return [793 2]}} (go/method ^{:go/pos {:name-pos [782 20]}} clone "clone is an independent copy (tensors are values).\n" ^{:tag ^{:go/pos {:star [782 28]}} (* ^{:go/pos {:name-pos [782 29]}} SpTensor) :go/pos {:closing [782 26] :opening [782 25] :recv-closing [782 18] :recv-opening [782 6]}} [^{:tag ^{:go/pos {:star [782 9]}} (* ^{:go/pos {:name-pos [782 10]}} SpTensor) :go/pos {:name-pos [782 7]}} s]
+  ^{:go/pos {:dot [783 3] :lparen [783 10] :name-pos [783 4] :rparen [783 11]}} (.finish ^{:go/pos {:name-pos [783 2]}} s)
+  (let [^{:go/pos {:name-pos [784 2] :tok-pos [784 4]}} c ^{:go/pos {:star [784 7]}} @^{:go/pos {:name-pos [784 8]}} s]
+    ^{:go/pos {:tok-pos [785 8]}} (set! ^{:go/pos {:dot [785 3] :name-pos [785 4]}} (.-Pos ^{:go/pos {:name-pos [785 2]}} c) ^{:go/pos {:lparen [785 14] :rparen [785 37]}} (^{:go/pos {:name-pos [785 10]}} make ^{:go/pos {:lbrack [785 15]}} (slice ^{:go/pos {:lbrack [785 17]}} (slice ^{:go/pos {:name-pos [785 19]}} uint64)) ^{:go/pos {:lparen [785 30] :rparen [785 36]}} (^{:go/pos {:name-pos [785 27]}} len ^{:go/pos {:dot [785 32] :name-pos [785 33]}} (.-Pos ^{:go/pos {:name-pos [785 31]}} s))))
+    ^{:go/pos {:tok-pos [786 8]}} (set! ^{:go/pos {:dot [786 3] :name-pos [786 4]}} (.-Crd ^{:go/pos {:name-pos [786 2]}} c) ^{:go/pos {:lparen [786 14] :rparen [786 37]}} (^{:go/pos {:name-pos [786 10]}} make ^{:go/pos {:lbrack [786 15]}} (slice ^{:go/pos {:lbrack [786 17]}} (slice ^{:go/pos {:name-pos [786 19]}} uint64)) ^{:go/pos {:lparen [786 30] :rparen [786 36]}} (^{:go/pos {:name-pos [786 27]}} len ^{:go/pos {:dot [786 32] :name-pos [786 33]}} (.-Crd ^{:go/pos {:name-pos [786 31]}} s))))
+    ^{:go/pos {:for [787 2] :lbrace [787 23] :range [787 11] :rbrace [790 2] :tok-pos [787 8]}} (range [^{:go/pos {:name-pos [787 6]}} i ^{:go/pos {:dot [787 18] :name-pos [787 19]}} (.-Pos ^{:go/pos {:name-pos [787 17]}} s)]
+      ^{:go/pos {:lbrack [788 8] :rbrack [788 10] :tok-pos [788 12]}} (aset ^{:go/pos {:dot [788 4] :name-pos [788 5]}} (.-Pos ^{:go/pos {:name-pos [788 3]}} c) ^{:go/pos {:name-pos [788 9]}} i ^{:go/pos {:ellipsis [788 44] :lparen [788 20] :rparen [788 47]}} (^{:go/pos {:name-pos [788 14]}} append ^{:go/apos {2 [788 30]} :go/pos {:lparen [788 29] :rparen [788 33]}} (conv ^{:go/pos {:lbrack [788 21]}} (slice ^{:go/pos {:name-pos [788 23]}} uint64) nil) (spread ^{:go/pos {:lbrack [788 41] :rbrack [788 43]}} (aget ^{:go/pos {:dot [788 37] :name-pos [788 38]}} (.-Pos ^{:go/pos {:name-pos [788 36]}} s) ^{:go/pos {:name-pos [788 42]}} i))))
+      ^{:go/pos {:lbrack [789 8] :rbrack [789 10] :tok-pos [789 12]}} (aset ^{:go/pos {:dot [789 4] :name-pos [789 5]}} (.-Crd ^{:go/pos {:name-pos [789 3]}} c) ^{:go/pos {:name-pos [789 9]}} i ^{:go/pos {:ellipsis [789 44] :lparen [789 20] :rparen [789 47]}} (^{:go/pos {:name-pos [789 14]}} append ^{:go/apos {2 [789 30]} :go/pos {:lparen [789 29] :rparen [789 33]}} (conv ^{:go/pos {:lbrack [789 21]}} (slice ^{:go/pos {:name-pos [789 23]}} uint64) nil) (spread ^{:go/pos {:lbrack [789 41] :rbrack [789 43]}} (aget ^{:go/pos {:dot [789 37] :name-pos [789 38]}} (.-Crd ^{:go/pos {:name-pos [789 36]}} s) ^{:go/pos {:name-pos [789 42]}} i)))))
+
+    ^{:go/pos {:tok-pos [791 9]}} (set! ^{:go/pos {:dot [791 3] :name-pos [791 4]}} (.-Vals ^{:go/pos {:name-pos [791 2]}} c) ^{:go/pos {:ellipsis [791 36] :lparen [791 17] :rparen [791 39]}} (^{:go/pos {:name-pos [791 11]}} append ^{:go/apos {2 [791 24]} :go/pos {:lparen [791 23] :rparen [791 27]}} (conv ^{:go/pos {:lbrack [791 18]}} (slice ^{:go/pos {:name-pos [791 20]}} Val) nil) (spread ^{:go/pos {:dot [791 31] :name-pos [791 32]}} (.-Vals ^{:go/pos {:name-pos [791 30]}} s))))
+    ^{:go/apos {2 [792 12]} :go/pos {:tok-pos [792 10]}} (set! ^{:go/pos {:dot [792 3] :name-pos [792 4]}} (.-Fresh ^{:go/pos {:name-pos [792 2]}} c) false)
+    ^{:go/pos {:op-pos [793 9]}} (addr ^{:go/pos {:name-pos [793 10]}} c)))
+
+
+^{:go/pos {:func [796 1] :lbrace [796 28] :rbrace [799 1] :return [798 2]}} (go/func ^{:go/pos {:name-pos [796 6]}} spOf ^{:tag ^{:go/pos {:star [796 18]}} (* ^{:go/pos {:name-pos [796 19]}} SpTensor) :go/pos {:closing [796 16] :opening [796 10]}} [^{:tag ^{:go/pos {:name-pos [796 13]}} Val :go/pos {:name-pos [796 11]}} v]
+  (let [^{:go/pos {:tok-pos [797 7]}} (values ^{:go/pos {:name-pos [797 2]}} s ^{:go/pos {:name-pos [797 5]}} _) ^{:go/pos {:dot [797 13] :lparen [797 14] :rparen [797 24]}} (assert ^{:go/pos {:star [797 15]}} (* ^{:go/pos {:name-pos [797 16]}} SpTensor) ^{:go/pos {:dot [797 11] :name-pos [797 12]}} (.-R ^{:go/pos {:name-pos [797 10]}} v))]
+    ^{:go/pos {:name-pos [798 9]}} s))
+
+
+
+^{:go/pos {:doc [801 1] :func [802 1] :lbrace [802 51] :rbrace [813 1]}} (go/method ^{:go/pos {:name-pos [802 20]}} lookup "lookup is the value at dimension coordinates and whether it is stored.\n" ^{:go/pos {:closing [802 37] :opening [802 26] :recv-closing [802 18] :recv-opening [802 6]}} [^{:tag ^{:go/pos {:star [802 9]}} (* ^{:go/pos {:name-pos [802 10]}} SpTensor) :go/pos {:name-pos [802 7]}} s ^{:tag ^{:go/pos {:lbrack [802 30]}} (slice ^{:go/pos {:name-pos [802 32]}} int64) :go/pos {:name-pos [802 27]}} dc] :results ^{:go/pos {:closing [802 49] :opening [802 39]}} [^{:go/pos {:name-pos [802 40]}} Val ^{:go/pos {:name-pos [802 45]}} bool]
+  ^{:go/pos {:dot [803 3] :lparen [803 10] :name-pos [803 4] :rparen [803 11]}} (.finish ^{:go/pos {:name-pos [803 2]}} s)
+  ^{:go/pos {:if [804 2] :lbrace [804 20] :rbrace [806 2]}} (when ^{:go/apos {2 [804 16]} :go/pos {:op-pos [804 13]}} (== ^{:go/pos {:dot [804 6] :name-pos [804 7]}} (.-index ^{:go/pos {:name-pos [804 5]}} s) nil)
+    ^{:go/pos {:dot [805 4] :lparen [805 15] :name-pos [805 5] :rparen [805 16]}} (.buildIndex ^{:go/pos {:name-pos [805 3]}} s))
+
+  (let [^{:go/pos {:name-pos [807 2] :tok-pos [807 5]}} lc ^{:go/pos {:lparen [807 12] :rparen [807 34]}} (^{:go/pos {:name-pos [807 8]}} make ^{:go/pos {:lbrack [807 13]}} (slice ^{:go/pos {:name-pos [807 15]}} uint64) ^{:go/pos {:dot [807 26] :name-pos [807 27]}} (.-LvlRank ^{:go/pos {:dot [807 24] :name-pos [807 25]}} (.-E ^{:go/pos {:name-pos [807 23]}} s)))]
+    ^{:go/pos {:dot [808 5] :lparen [808 11] :name-pos [808 6] :rparen [808 18]}} (.toLvl ^{:go/pos {:dot [808 3] :name-pos [808 4]}} (.-E ^{:go/pos {:name-pos [808 2]}} s) ^{:go/pos {:name-pos [808 12]}} dc ^{:go/pos {:name-pos [808 16]}} lc)
+    ^{:go/pos {:if [809 2] :lbrace [809 40] :rbrace [811 2]}} (when [^{:go/pos {:tok-pos [809 12]}} (values ^{:go/pos {:name-pos [809 5]}} vi ^{:go/pos {:name-pos [809 9]}} ok) ^{:go/pos {:lbrack [809 22] :rbrack [809 34]}} (aget ^{:go/pos {:dot [809 16] :name-pos [809 17]}} (.-index ^{:go/pos {:name-pos [809 15]}} s) ^{:go/pos {:dot [809 24] :lparen [809 30] :name-pos [809 25] :rparen [809 33]}} (.lcKey ^{:go/pos {:name-pos [809 23]}} s ^{:go/pos {:name-pos [809 31]}} lc))] ^{:go/pos {:name-pos [809 37]}} ok
+      ^{:go/apos {2 [810 22]} :go/pos {:return [810 3]}} (return ^{:go/pos {:lbrack [810 16] :rbrack [810 19]}} (aget ^{:go/pos {:dot [810 11] :name-pos [810 12]}} (.-Vals ^{:go/pos {:name-pos [810 10]}} s) ^{:go/pos {:name-pos [810 17]}} vi) true))
+
+    ^{:go/apos {2 [812 28]} :go/pos {:return [812 2]}} (return ^{:go/pos {:lparen [812 15] :rparen [812 25]}} (^{:go/pos {:name-pos [812 9]}} spZero ^{:go/pos {:dot [812 17] :lparen [812 23] :name-pos [812 18] :rparen [812 24]}} (.elemT ^{:go/pos {:name-pos [812 16]}} s)) false)))

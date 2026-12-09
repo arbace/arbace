@@ -1,0 +1,351 @@
+(ns mlir.filecheck-oracle
+  "bin/filecheck oracle (doc/mlir/FILECHECK.md, \"Oracle pairs\"): arbace.filecheck against the host's FileCheck
+  (/usr/lib/llvm23/bin/FileCheck, 23.1.7) on the same (check file, input, options) triples, by hand only, never in a
+  verdict of any check. A pair agrees when the exit status, stdout and stderr are the same bytes.
+
+  The triples: every FileCheck command of llvm/test/FileCheck's RUN lines after lit's substitutions
+  (test/mlir/lit-ref-filecheck.edn; a FileCheck fed by another FileCheck's `2>&1 |` gets that one's output as the host
+  gives it), MLIR's test files run against their own CHECK lines (each prefix set of their RUN lines; the file as its
+  own input, and the file with its directive lines dropped, so that checks fail), and generated ones: regexes in
+  {{...}} and captures (the matches' ranges shown by -v and the input dump), numeric expressions, formats and their
+  errors, and command lines.
+
+  --record writes test/mlir/filecheck-oracle.edn ([id :same|:diff] rows); a plain run compares against it. The negative
+  controls (test/mlir/controls-filecheck-oracle.edn): a pair's port output judged against another pair's host output,
+  and against its own host output with one byte flipped: each must disagree."
+  (:require [arbace.filecheck :as fc]
+            [arbace.string :as str])
+  (:import [java.io File]
+           [java.nio.charset StandardCharsets]
+           [java.nio.file Files]))
+
+(set! *warn-on-reflection* true)
+
+(def host-fc "/usr/lib/llvm23/bin/FileCheck")
+
+(defn- root ^String [] (or (System/getenv "ARBACE_ROOT") (System/getProperty "user.dir")))
+(defn- pin-tree ^String [] (or (System/getenv "LIT_PIN_TREE") (str (root) "/.tmp/mlir/src/llvm-project-23.1.5.src")))
+
+(defn- latin1 ^String [^bytes b] (String. b StandardCharsets/ISO_8859_1))
+(defn- bytes-l1 ^bytes [^String s] (.getBytes s StandardCharsets/ISO_8859_1))
+(defn- slurp-l1 ^String [path] (latin1 (Files/readAllBytes (.toPath (File. (str path))))))
+(defn- spit-l1 [path ^String s] (with-open [o (java.io.FileOutputStream. (str path))] (.write o (bytes-l1 s))))
+
+(defn- run-host
+  "The host's FileCheck as a process: {:exit :stdout :stderr}, byte strings."
+  [args stdin env cwd ^File work]
+  (let [in (File. work "stdin") out (File. work "stdout") err (File. work "stderr")
+        pb (ProcessBuilder. ^java.util.List (into [host-fc] args))]
+    (spit-l1 in (or stdin ""))
+    (.directory pb (File. (str cwd)))
+    (let [e (.environment pb)] (.remove e "FILECHECK_OPTS") (doseq [[k v] env] (.put e k v)))
+    (.redirectInput pb in) (.redirectOutput pb out) (.redirectError pb err)
+    (let [code (.waitFor (.start pb))]
+      {:exit code :stdout (slurp-l1 out) :stderr (slurp-l1 err)})))
+
+(defn- run-port [args stdin env cwd]
+  (fc/run-bytes args {:stdin (bytes-l1 (or stdin "")) :env env :cwd (str cwd) :argv0 host-fc}))
+
+;; ---------------------------------------------------------------------------------------------
+;; Triples from llvm/test/FileCheck's RUN lines
+
+(defn- sh-words
+  "lit's shell words, roughly: quotes, backslashes, and the operators | && ; < > 2>&1 2> as their own words."
+  [^String s]
+  (let [n (.length s) out (java.util.ArrayList.) tok (StringBuilder.)]
+    (loop [i 0 in false]
+      (if (>= i n)
+        (do (when in (.add out (.toString tok))) (vec out))
+        (let [c (.charAt s i)
+              flush (fn [] (when in (.add out (.toString tok)) (.setLength tok 0)))]
+          (cond
+            (Character/isWhitespace c) (do (flush) (recur (inc i) false))
+            (= c \') (let [j (.indexOf s "'" (int (inc i)))
+                           j (if (neg? j) n j)]
+                       (.append tok (subs s (inc i) j)) (recur (inc j) true))
+            (= c \") (let [j (loop [j (inc i)]
+                               (cond (>= j n) j
+                                     (= (.charAt s j) \") j
+                                     (and (= (.charAt s j) \\) (< (inc j) n)) (do (.append tok (.charAt s (inc j))) (recur (+ j 2)))
+                                     :else (do (.append tok (.charAt s j)) (recur (inc j)))))]
+                       (recur (inc (long j)) true))
+            (and (= c \\) (< (inc i) n)) (do (.append tok (.charAt s (inc i))) (recur (+ i 2) true))
+            (.startsWith s "2>&1" (int i)) (do (flush) (.add out "2>&1") (recur (+ i 4) false))
+            (.startsWith s "&&" (int i)) (do (flush) (.add out "&&") (recur (+ i 2) false))
+            (.startsWith s "2>" (int i)) (do (flush) (.add out "2>") (recur (+ i 2) false))
+            (#{\| \; \< \>} c) (do (flush) (.add out (str c)) (recur (inc i) false))
+            :else (do (.append tok c) (recur (inc i) true))))))))
+
+(defn- split-commands
+  "The words split into pipelines of commands: [[cmd cmd ...] ...], each cmd {:words :stdin :merge}."
+  [words]
+  (let [pipelines (reduce (fn [acc w] (if (#{"&&" ";"} w) (conj acc []) (update acc (dec (count acc)) conj w))) [[]] words)]
+    (for [p pipelines]
+      (let [cmds (reduce (fn [acc w] (if (= w "|") (conj acc []) (update acc (dec (count acc)) conj w))) [[]] p)]
+        (vec (for [c cmds]
+               (loop [ws c out [] stdin nil merge false]
+                 (if-let [w (first ws)]
+                   (cond (= w "<") (recur (drop 2 ws) out (second ws) merge)
+                         (#{">" "2>"} w) (recur (drop 2 ws) out stdin merge)
+                         (= w "2>&1") (recur (rest ws) out stdin true)
+                         :else (recur (rest ws) (conj out w) stdin merge))
+                   {:words out :stdin stdin :merge merge}))))))))
+
+(declare strip-wrappers*)
+
+(defn- strip-wrappers
+  "not, env -u X, env X=Y before the program: {:prog :args :env :not}."
+  [words]
+  (loop [ws words env {} nt false]
+    (let [w (first ws)]
+      (cond
+        (= w "not") (recur (rest ws) env (not nt))
+        (= w "env") (loop [ws (rest ws) env env]
+                      (cond (= (first ws) "-u") (recur (drop 2 ws) (dissoc env (second ws)))
+                            (and (first ws) (str/includes? (first ws) "=")) (let [[k v] (str/split (first ws) #"=" 2)] (recur (rest ws) (assoc env k v)))
+                            :else (strip-wrappers* ws env nt)))
+        :else {:prog w :args (vec (rest ws)) :env env :not nt}))))
+
+(defn- strip-wrappers* [ws env nt] (let [r (strip-wrappers ws)] (assoc r :env (merge env (:env r)) :not (not= nt (:not r)))))
+
+(defn- run-line-cases
+  "The FileCheck commands of the RUN lines: {:id :args :stdin-file :env :from} (:from: the FileCheck whose merged output
+  is the input)."
+  []
+  (let [ref (read-string (slurp-l1 (str (root) "/test/mlir/lit-ref-filecheck.edn")))
+        src (str (pin-tree) "/llvm/test")]
+    (vec
+      (for [[test {:keys [runs]}] (sort-by key ref)
+            [line text] runs
+            :let [text (str/replace text "@SRC@" src)]
+            :when (not (str/includes? text "@OUT@"))
+            [pi pipeline] (map-indexed vector (split-commands (sh-words text)))
+            [ci cmd] (map-indexed vector pipeline)
+            :let [{:keys [prog args env]} (strip-wrappers (:words cmd))]
+            :when (= prog host-fc)
+            :let [prev (when (pos? ci) (pipeline (dec ci)))
+                  prev-w (when prev (strip-wrappers (:words prev)))]
+            :when (or (zero? ci) (and (= (:prog prev-w) host-fc) (:merge prev) (nil? (:stdin cmd))))
+            :when (or (nil? (:stdin cmd)) (.isFile (File. ^String (:stdin cmd))))]
+        {:id (str test ":" line ":" pi ":" ci) :args args :env env
+         :stdin-file (:stdin cmd)
+         :from (when (pos? ci) {:args (:args prev-w) :env (:env prev-w) :stdin-file (:stdin prev)})}))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Triples from MLIR's test files
+
+(def ^:private directive-re #"(?m)^.*\b[A-Z][A-Z0-9_-]*(-NEXT|-SAME|-NOT|-DAG|-LABEL|-EMPTY|-COUNT-\d+)?(\{LITERAL\})?:.*\n?")
+
+(defn- prefix-sets [^String text]
+  (let [runs (re-seq #"RUN:.*" text)
+        sets (distinct (for [r runs
+                             :let [ps (concat (map second (re-seq #"-check-prefix(?:es)?[= ]([A-Za-z0-9_,-]+)" r)))]]
+                         (if (empty? ps) nil (vec (distinct (mapcat #(str/split % #",") ps))))))]
+    (take 3 (if (empty? sets) [nil] sets))))
+
+(defn- mlir-cases [every]
+  (let [dir (File. (str (pin-tree) "/mlir/test"))
+        files (->> (file-seq dir) (filter #(.endsWith (.getName ^File %) ".mlir")) (map str) sort vec)
+        picked (take-nth every files)]
+    (vec
+      (for [f picked
+            :let [text (slurp-l1 f)]
+            :when (< (count text) 400000)
+            ps (prefix-sets text)
+            mode [:self :stripped]]
+        {:id (str "mlir:" (subs f (inc (count (str (pin-tree))))) ":" (str/join "," (or ps ["CHECK"])) ":" (name mode))
+         :args (cond-> [] ps (conj (str "--check-prefixes=" (str/join "," ps))) true (conj "--allow-unused-prefixes" f))
+         :stdin (if (= mode :self) text (str/replace text directive-re ""))}))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Generated triples
+
+(defn- pick [^java.util.Random r xs] (nth xs (.nextInt r (count xs))))
+
+(defn- gen-regex [^java.util.Random r depth]
+  (let [atom (fn [] (pick r ["a" "b" "c" "." "[ab]" "[^a]" "[[:alpha:]]" "[[:space:]]" "x" "\\." "[a-c]" "[]a]" "[^]b]"
+                             "[[:digit:]]" "[[.a.]]" "[[=b=]]"]))
+        piece (fn [] (let [a (if (and (pos? depth) (< (.nextInt r 4) 1)) (str "(" (gen-regex r (dec depth)) ")") (atom))
+                           q (pick r ["" "" "" "*" "+" "?" "{2}" "{1,3}" "{0,}" "{,2}"])]
+                       (str a q)))
+        branch (fn [] (apply str (repeatedly (inc (.nextInt r 3)) piece)))
+        b (str/join "|" (repeatedly (if (< (.nextInt r 3) 1) 2 1) branch))]
+    (cond-> b (< (.nextInt r 10) 1) (#(str "^" %)) (< (.nextInt r 10) 1) (str "$"))))
+
+(defn- gen-input [^java.util.Random r n]
+  (apply str (repeatedly n #(pick r ["a" "b" "c" "a" "b" " " "\n" "x" "." "1" "ab" "ba"]))))
+
+(defn- regex-cases [n seed]
+  (let [r (java.util.Random. seed)]
+    (vec
+      (for [i (range n)]
+        (let [re1 (gen-regex r 2) re2 (gen-regex r 1)
+              form (.nextInt r 4)
+              check (case form
+                      0 (str "CHECK: {{" re1 "}}\n")
+                      1 (str "CHECK: [[A:" re1 "]][[B:" re2 "]]\nCHECK: [[A]]\n")
+                      2 (str "CHECK: x{{" re1 "}}\nCHECK-NOT: {{" re2 "}}\nCHECK: {{.}}\n")
+                      3 (str "CHECK-DAG: {{" re1 "}}\nCHECK-DAG: [[C:" re2 "]]\nCHECK-NEXT: [[C]]\n"))
+              flags (pick r [[] ["-v"] ["-vv"] ["--match-full-lines"] ["--ignore-case"] ["-v" "--strict-whitespace"]])]
+          {:id (str "regex:" i) :check check :stdin (gen-input r (+ 5 (.nextInt r 40)))
+           :args (into flags ["--dump-input=always"])})))))
+
+(defn- gen-number [^java.util.Random r]
+  (let [v (pick r [0 1 7 10 15 16 255 4096 65535 -1 -42 1000000 9223372036854775807 18446744073709551615])]
+    v))
+
+(defn- fmt-number [f v]
+  (let [b (biginteger v) neg (neg? (.signum b)) a (.abs b)
+        [kind alt prec] f
+        body (case kind "x" (.toString a 16) "X" (.toUpperCase (.toString a 16)) (.toString a))
+        body (str (apply str (repeat (max 0 (- prec (count body))) "0")) body)]
+    (str (if neg "-" "") (if alt "0x" "") body)))
+
+(defn- numeric-cases [n seed]
+  (let [r (java.util.Random. seed)]
+    (vec
+      (for [i (range n)]
+        (let [kind (pick r ["u" "d" "x" "X"]) alt (and (#{"x" "X"} kind) (.nextBoolean r)) prec (pick r [0 0 0 2 4 8])
+              v (let [v (gen-number r)] (if (and (not= kind "d") (neg? v)) (-' v) v))
+              w (gen-number r)
+              spec (str "%" (if alt "#" "") (if (pos? prec) (str "." prec) "") kind)
+              op (pick r ["+" "-" "add(" "sub(" "mul(" "div(" "max(" "min("])
+              k (pick r [0 1 3 -2 1000])
+              expr (if (str/ends-with? op "(") (str op "N," k ")") (str "N" op k))
+              mut (pick r [nil nil nil "[[#N:" "[[#%z,N:]]" "[[#%.x,N:]]" "[[#N+]]" "[[#N*2]]" "[[#foo(N)]]" "[[#add(N)]]"
+                           "[[#N==]]" "[[#==3]]" "[[#%#u,N:]]" "[[#@LINE+x]]" "[[@LINE+1]]" "[[#$G]]" "[[#N:M]]"])
+              in (str "v " (fmt-number [kind alt prec] v) " w " w "\nnext " (fmt-number [kind alt prec] (+' v 3)) "\n")
+              check (str "CHECK: v [[#" spec ",N:]] w [[#W:]]\n"
+                         "CHECK" (pick r [":" "-NEXT:" "-SAME:"]) " [[#" (pick r ["" spec "%d" "%x"]) (if (.nextBoolean r) "," "") expr "]]\n"
+                         (when mut (str "CHECK: " mut "\n"))
+                         (pick r ["" "CHECK: [[#W+N]]\n" "CHECK: [[#@LINE]]\n" "CHECK-NOT: [[#N]]\n"]))
+              check (str/replace check "[[#," "[[#")]
+          {:id (str "numeric:" i) :check check :stdin in
+           :args (into (pick r [[] ["-v"] ["-D#G=3"] ["-D#%x,G=ff" "-DS=x"] ["-D#G=N+1"] ["-DS"] ["-D#=1"] ["-D=1"]])
+                       ["--dump-input=always"])})))))
+
+(def ^:private hash-names
+  "Numeric variables whose names' lengths take every branch of xxh3_64bits, more than a StringMap's first 16 buckets hold:
+  the order FileCheck lists them in is the StringMap's (DECISION 3)."
+  (concat ["N" "W" "a" "bc" "xyz" "abcd" "abcdefgh" "abcdefghi" "v0123456789abcde" "v0123456789abcdef"]
+          (map #(apply str "L" (repeat % "q")) [20 40 70 100 130 200 250 300])
+          (map #(str "n" %) (range 14))))
+
+(def ^:private hash-check (str "CHECK: " (str/join " " (map #(str "[[#" % ":]]") hash-names)) " zz\n"))
+(def ^:private hash-input (str (str/join " " (range (count hash-names))) "\n"))
+
+(def cl-cases
+  "Command lines: the parser's errors and suggestions, the dump's options; the StringMap's order of numeric variables."
+  (vec (map-indexed
+         (fn [i [args check stdin]] {:id (str "cl:" i) :args args :check (or check "CHECK: a\n") :stdin (or stdin "a\n")})
+         [[["--zz"]] [["--input-fil=x"]] [["-check-prefx=x"]] [["--vvv"]] [["-vv=3"]] [["-v=3"]] [["-dump-input=foo"]]
+          [["-dump-input-context=x"]] [["-dump-input-context=0x10" "-dump-input=always"]] [["-D"]] [["-DX"]] [["-D=1"]]
+          [["--check-prefix"]] [["--check-prefixes=A,,B"]] [["--check-prefixes=1A"]] [["--check-prefixes=A,A"]]
+          [["--comment-prefixes=CHECK"]] [["a" "b"]] [[] ] [["--allow-empty"] nil ""] [[] nil ""]
+          [["--implicit-check-not=b" "-v"] "CHECK: a\n" "a\nb\n"] [["--implicit-check-not="] "CHECK: a\n" "a\nb\n"]
+          [["--dump-input=never"] "CHECK: z\n"] [["--dump-input=help"]] [["--dump-input-filter=annotation" "--dump-input=fail"] "CHECK: a\nCHECK: z\n"]
+          [["--color" "-v" "--dump-input=always"] "CHECK: a\nCHECK-NOT: q\nCHECK: z\n" "a\nb\nc\n"]
+          [["--color=false"] "CHECK: z\n"] [["--input-file" "nonexistent"]] [["-" "--input-file=-"]]
+          [["--strict-whitespace" "--match-full-lines"] "CHECK:  a b \n" " a b \n"] [["-vD=1"]] [["-hz"]]
+          [["--dump-input-label-width=12" "--dump-input=always" "-vv"] "CHECK: a\nCHECK-NEXT: b\n" "a\nb\n"]
+          [["--" "-v"]] [["@nonexistent.rsp"]] [["--enable-var-scope" "-v"] "CHECK: [[X:a]]\nCHECK-LABEL: b\nCHECK: [[X]]\n" "a\nb\na\n"]
+          [[] hash-check hash-input] [["-vv"] hash-check hash-input]])))
+
+;; ---------------------------------------------------------------------------------------------
+;; Running
+
+(defn- check-path [^File work] (str (File. work "check.txt")))
+
+(defn- materialize
+  "A case's [args stdin env] with its check file written into work."
+  [c ^File work]
+  (if (:check c)
+    (do (spit-l1 (check-path work) (:check c))
+        [(conj (vec (:args c)) "check.txt") (:stdin c) (:env c)])
+    [(:args c) (or (:stdin c) (when-let [f (:stdin-file c)] (slurp-l1 f))) (:env c)]))
+
+(defn- run-case [c ^File work]
+  (let [stdin (if-let [fr (:from c)]
+                (let [h (run-host (:args fr) (when-let [f (:stdin-file fr)] (slurp-l1 f)) (:env fr) work work)]
+                  (str (:stdout h) (:stderr h)))
+                nil)
+        [args stdin2 env] (materialize c work)
+        stdin (or stdin stdin2)
+        h (run-host args stdin env work work)
+        t0 (System/nanoTime)
+        p (run-port args stdin env work)
+        ms (/ (- (System/nanoTime) t0) 1e6)]
+    {:host h :port p :ms ms}))
+
+(defn- same? [h p] (and (= (:exit h) (:exit p)) (= (:stdout h) (:stdout p)) (= (:stderr h) (:stderr p))))
+
+(defn- first-diff [^String a ^String b]
+  (let [n (min (count a) (count b)) i (loop [i 0] (if (and (< i n) (= (.charAt a i) (.charAt b i))) (recur (inc i)) i))]
+    (str "at " i ": host " (pr-str (subs a (max 0 (- i 20)) (min (count a) (+ i 60))))
+         " port " (pr-str (subs b (max 0 (- i 20)) (min (count b) (+ i 60)))))))
+
+(defn- all-cases [opts]
+  (vec (concat (run-line-cases) (mlir-cases (:mlir-every opts 10)) (regex-cases (:regex opts 400) 631)
+               (numeric-cases (:numeric opts 300) 5) cl-cases)))
+
+(defn- record-file ^String [] (str (root) "/test/mlir/filecheck-oracle.edn"))
+(defn- controls-file ^String [] (str (root) "/test/mlir/controls-filecheck-oracle.edn"))
+
+(defn -main [& args]
+  (let [args (vec args)
+        record (some #{"--record"} args)
+        only (some (fn [[a b]] (when (= a "--only") b)) (partition 2 1 args))
+        opts {:mlir-every (if (some #{"--mlir-all"} args) 1 10)}
+        work (doto (File. (str (root) "/.tmp/filecheck-oracle/work")) (.mkdirs))
+        cases (cond->> (all-cases opts) only (filter #(str/includes? (:id %) only)))
+        t0 (System/nanoTime)
+        done (volatile! 0)
+        results (vec (for [c cases]
+                       (let [r (try (run-case c work) (catch Throwable e {:error (str e)}))
+                             ok (and (not (:error r)) (same? (:host r) (:port r)))]
+                         (when (zero? (rem (long (vswap! done inc)) 100))
+                           (binding [*out* *err*] (println "..." @done "of" (count cases) (:id c)) (flush)))
+                         (when-not ok
+                           (println "DIFF" (:id c) (if (:error r) (:error r)
+                                                       (str "exit " (:exit (:host r)) "/" (:exit (:port r)) " "
+                                                            (if (= (:stderr (:host r)) (:stderr (:port r)))
+                                                              (first-diff (:stdout (:host r)) (:stdout (:port r)))
+                                                              (first-diff (:stderr (:host r)) (:stderr (:port r)))))))
+                           (flush))
+                         {:id (:id c) :same ok :ms (:ms r) :r r})))
+        secs (/ (- (System/nanoTime) t0) 1e9)
+        kind-of #(re-find #"^[^:/]+" (:id %))
+        by-kind (frequencies (map kind-of results))
+        same-kind (frequencies (map kind-of (filter :same results)))
+        port-ms (reduce + (keep :ms results))]
+    (println (format "oracle pairs: %d, the same %d, differing %d (%.1f s; the port's runs %.1f s)"
+                     (count results) (count (filter :same results)) (count (remove :same results)) secs (/ port-ms 1000.0)))
+    (println " by source:" (into (sorted-map) (for [[k n] by-kind] [k [(get same-kind k 0) n]])))
+    ;; negative controls
+    (let [ctl (read-string (slurp-l1 (controls-file)))
+          idx (into {} (map (juxt :id identity) results))
+          outcome (vec (for [[kind a b] ctl
+                             :let [ra (idx a) rb (idx b)]
+                             :when (and ra (:r ra) (:host (:r ra)) (or (= kind :flip) (and rb (:host (:r rb)))))]
+                         (let [p (:port (:r ra))
+                               h (case kind
+                                   :other (:host (:r rb))
+                                   :flip (let [^String e (:stderr (:host (:r ra)))
+                                               e (if (empty? e) "x" (str (subs e 0 (quot (count e) 2))
+                                                                        (char (bit-xor (int (.charAt e (quot (count e) 2))) 1))
+                                                                        (subs e (inc (quot (count e) 2)))))]
+                                           (assoc (:host (:r ra)) :stderr e)))]
+                           [kind a b (not (same? h p))])))]
+      (println " negative controls:" (count outcome) "judged," (count (filter peek outcome)) "disagreeing as they must")
+      (doseq [o outcome :when (not (peek o))] (println " CONTROL AGREED (must not):" o))
+      (let [rows (vec (for [r results] [(:id r) (if (:same r) :same :diff)]))]
+        (if record
+          (do (spit-l1 (record-file)
+                       (str ";; bin/filecheck oracle --record: arbace.filecheck against the host's FileCheck 23.1.7 (by hand, never a verdict;\n"
+                            ";; doc/mlir/FILECHECK.md, \"Oracle pairs\"): [pair :same|:diff], :same when exit status, stdout and stderr are equal bytes.\n[\n"
+                            (apply str (map #(str (pr-str %) "\n") rows)) "]\n"))
+              (println " recorded" (count rows) "rows in" (record-file)))
+          (let [rec (into {} (read-string (slurp-l1 (record-file))))
+                worse (filter (fn [[id v]] (and (= (rec id) :same) (= v :diff))) rows)]
+            (println " recorded :same now differing:" (count worse) (vec (map first (take 10 worse))))
+            (System/exit (if (and (empty? worse) (every? peek outcome)) 0 1))))))))

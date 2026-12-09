@@ -20,6 +20,7 @@
 # RV4 (2026-12-02): riscv64's decoder, printer and decode check (arbace/asm/riscv64/{decode,print,decode_check}.ae) out of every key.
 # RV6 (2026-12-02): riscv64's linker, its views and lld's tests' runner (arbace/asm/riscv64/{link,linkview,lldcheck}.ae) likewise.
 # RV5 (2026-12-02): riscv64's object assembler and object verdict (arbace/asm/riscv64/{obj,objcheck}.ae) out of every key.
+# MLIR (queue 631, MLS21 (a)): repr/mlir, arbace/mlir, the shared arbace.filecheck, mliri's Go forms, their scripts' libraries, mlir/ and test/mlir/ out of every key.
 # By hand: test/gate/gate-key-crops-test.bash [ARBACE_GO [VERSION_BASH [AUDIT_AE [JAVAC_KEY_BASH]]]]   (older copies to test)
 set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
@@ -53,7 +54,9 @@ asm/riscv64/go/cmd/vendor/golang_org/x/arch/riscv64/riscv64asm.ae
 arbace/asm/riscv64/decode.ae arbace/asm/riscv64/print.ae arbace/asm/riscv64/decode_check.ae
 arbace/asm/riscv64/link.ae arbace/asm/riscv64/linkview.ae arbace/asm/riscv64/lldcheck.ae
 arbace/asm/riscv64/obj.ae arbace/asm/riscv64/objcheck.ae arbace/asm/riscv64/dgen.ae arbace/asm/riscv64/eval.ae
-arbace/repr/jvm.ae arbace/repr/jvm/full.ae arbace/repr/jvm/symbolic.ae arbace/repr/jvm/assemble.ae arbace/repr/jvm/checks.ae arbace/repr/jvm/mutants.ae arbace/jvm/x.ae"
+arbace/repr/jvm.ae arbace/repr/jvm/full.ae arbace/repr/jvm/symbolic.ae arbace/repr/jvm/assemble.ae arbace/repr/jvm/checks.ae arbace/repr/jvm/mutants.ae arbace/jvm/x.ae
+arbace/repr/mlir.ae arbace/repr/mlir/lex.ae arbace/mlir/ods.ae arbace/mlir/lit.ae arbace/filecheck.ae arbace/filecheck/regex.ae go/arbace/mliri.ae go/arbace/mliri/x.ae
+bin/lib/repr-mlir/x bin/lib/mliri/x mlir/ods.edn test/mlir/corpora.edn"
 kept="go/arbace/ci.ae go/arbace/ci/expr.ae go/arbace/cinterp.ae go/arbace/cinterp/natives.ae go/arbace/crt.ae go/arbace/crt/mem.ae
 arbace/c.ae arbace/c/build.ae arbace/c/cinterp.ae arbace/repr/c.ae arbace/repr/c/lex.ae arbace/lang/CInterp.ae
 arbace/repr/cpp.ae arbace/repr/cpp/convert.ae arbace/repr/llvm.ae arbace/repr/llvm/read.ae arbace/cpp/lower.ae arbace/cpp/rt/eh.c.ae

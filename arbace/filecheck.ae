@@ -1,0 +1,422 @@
+(ns arbace.filecheck
+  "FileCheck, LLVM's pattern checker, ported to Arbace (doc/mlir/FILECHECK.md): llvm-project 23.1.5's
+  llvm/utils/FileCheck/FileCheck.cpp (the driver: its options, the input dump with its annotations, filter, context
+  and colours) over arbace.filecheck.core (llvm/lib/FileCheck), arbace.filecheck.regex (llvm/lib/Support's regex),
+  arbace.filecheck.sm (SourceMgr, raw_ostream, WithColor) and arbace.filecheck.cl (CommandLine). Apache-2.0 WITH
+  LLVM-exception.
+
+  (run argv opts): argv without the program's name; opts {:stdin String-or-bytes, :env {\"FILECHECK_OPTS\" ...},
+  :cwd path, :argv0 name}, :argv0 the program name the messages quote (default \"FileCheck\"). Returns {:exit :stdout
+  :stderr}; never exits. Files are bytes: a String :stdin is taken as UTF-8, and :stdout and :stderr are decoded as
+  UTF-8 (run-bytes keeps them as byte strings, one char per byte)."
+  (:require [arbace.filecheck.core :as core]
+            [arbace.filecheck.sm :as sm :refer [w with-color]]
+            [arbace.filecheck.cl :as cl]
+            [arbace.filecheck.help :as help]
+            [arbace.string :as str])
+  (:import [arbace.filecheck.core R]
+           [java.nio.charset StandardCharsets]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private UINT_MAX 4294967295)
+
+;; ---------------------------------------------------------------------------------------------
+;; Markers and labels
+
+(defn- diag-error? [d]
+  (case (:k d)
+    :found (not (#{:success :discarded} (:status d)))
+    :none (not= (:status d) :success)
+    :fuzzy false
+    :note (boolean (:adds-error d))))
+
+(defn- match-range [d]
+  (case (:k d) :found (:range d) :none nil :fuzzy (:range d) :note (:range d)))
+
+(defn- mrd-of [items d] (if (#{:found :none} (:k d)) d (if (:mrd d) (items (:mrd d)) d)))
+
+(defn- get-marker
+  "getMarker(Diag): {:head :mid :tail :color :note :filters-as-error}."
+  [items d]
+  (let [is-error (or (diag-error? d) (diag-error? (mrd-of items d)))
+        m (merge (if (match-range d)
+                   {:head (if is-error \! \^) :mid \~ :tail \~}
+                   {:head \space :mid \space :tail \space})
+                 {:color (if is-error sm/RED sm/GREEN) :filters-as-error is-error :note ""})
+        m (case (:k d)
+            :found (case (:status d)
+                     :success m
+                     :excluded (assoc m :note "no match expected")
+                     :wrong-line (assoc m :note "match on wrong line")
+                     :discarded (assoc m :head \! :color sm/CYAN :note "discard: overlaps earlier match"))
+            :none (case (:status d)
+                    :success m
+                    :invalid-pattern (assoc m :note "match failed for invalid pattern")
+                    :expected (assoc m :note "no match found in search range"))
+            :fuzzy (assoc m :head \? :color sm/MAGENTA :note "possible intended match")
+            :note (assoc m :note (:note d)))]
+    (if (diag-error? d) (assoc m :note (str "error: " (:note m))) m)))
+
+(defn- abbrev [ty]
+  (case (:kind ty)
+    :plain (if (> (long (:count ty)) 1) "count" "check")
+    :next "next" :same "same" :not "not" :dag "dag" :label "label" :empty "empty" :comment "com" :eof "eof"
+    :bad-not "bad-not" :bad-count "bad-count" :misspelled "misspelled"))
+
+(defn- labeler
+  "InputAnnotationLabeler: {:prefix :counter (a long[1] or nil)}."
+  [smgr check-id [imp-first imp-end] ty loc counter]
+  (let [id (sm/find-buffer smgr loc)]
+    {:prefix (str (abbrev ty) ":"
+                  (cond (== id (long check-id)) (first (sm/line-and-column smgr loc id))
+                        (and (<= (long imp-first) id) (< id (long imp-end))) (str "imp" (inc (- id (long imp-first))))
+                        :else "?"))
+     :counter counter}))
+
+(defn- gen-label [lab ^longs width]
+  (let [^longs c (:counter lab)
+        l (if c (let [i (aget c 0)] (aset c 0 (inc i)) (str (:prefix lab) "'" i)) (:prefix lab))]
+    (aset width 0 (max (aget width 0) (count l)))
+    l))
+
+(defn- marker-range
+  "MarkerRange(SM, Range, ShowExclusive): [[first-line first-col] [last-line last-col]]."
+  ([smgr [s e]] (marker-range smgr [s e] false))
+  ([smgr [s e] show-exclusive]
+   (let [s (long s) e (long e)]
+     (if show-exclusive
+       (let [[fl fc] (sm/line-and-column smgr s)]
+         [[fl (dec (long fc))]
+          (if (== s e) (sm/line-and-column smgr e) (let [[ll lc] (sm/line-and-column smgr (dec e))] [ll (inc (long lc))]))])
+       (let [f (sm/line-and-column smgr s)]
+         [f (if (== s e) f (sm/line-and-column smgr (dec e)))])))))
+
+(defn- makes-annotations-for? [items mrd] (or (nil? (match-range mrd)) (diag-error? mrd)))
+
+(defn- build-input-annotations
+  "buildInputAnnotations: [annotations label-width]."
+  [smgr check-id imp items]
+  (let [items (vec items)
+        count-for (fn [mrd] (if-not (makes-annotations-for? items mrd) 0
+                                    (let [[[fl] [ll]] (marker-range smgr (:search mrd) true)] (if (== (long fl) (long ll)) 1 2))))
+        suffices? (fn [mrd] (and (makes-annotations-for? items mrd) (empty? (:note (get-marker items mrd)))))
+        counts (reduce (fn [m d]
+                         (let [loc (:loc (mrd-of items d))]
+                           (update m loc (fnil + 0)
+                                   (if (#{:found :none} (:k d)) (+ (long (count-for d)) (if (suffices? d) 0 1)) 1))))
+                       {} items)
+        per-pattern (java.util.HashMap.)
+        global (long-array 1)
+        width (long-array 1)
+        out (java.util.ArrayList.)
+        sra (volatile! nil)          ; the search range annotator's [mrd labeler]
+        make-sr (fn [start]
+                  (let [[mrd lab] @sra
+                        idx (aget global 0) _ (aset global 0 (inc idx))
+                        label (gen-label lab width)
+                        [[fl fc] [ll lc]] (marker-range smgr (:search mrd) true)
+                        note-d {:k :note :note (if (== (long fl) (long ll)) "search range (exclusive bounds)"
+                                                   (str "search range " (if start "start" "end") " (exclusive)"))}
+                        mk (get-marker [mrd] (assoc note-d :mrd 0))]
+                    (if (== (long fl) (long ll))
+                      (do (.add out {:gi idx :label label :first true :line fl :fc fc :lc lc :found false
+                                     :marker (assoc mk :head \{ :mid \space :tail \})})
+                          (vreset! sra nil))
+                      (let [[l c] (if start [fl fc] [ll lc])]
+                        (.add out {:gi idx :label label :first true :line l :fc c :lc c :found false
+                                   :marker (assoc mk :head (if start \{ \}))})))))]
+    (loop [ds (seq items) cur nil]
+      (when ds
+        (let [d (first ds)
+              mrd? (#{:found :none} (:k d))
+              cur (if mrd?
+                    (let [loc (:loc d)
+                          lab (labeler smgr check-id imp (:ty d) loc
+                                       (when (> (long (get counts loc 0)) 1)
+                                         (or (.get per-pattern loc) (let [a (long-array 1)] (.put per-pattern loc a) a))))]
+                      (when @sra (make-sr false) (vreset! sra nil))
+                      (when (makes-annotations-for? items d) (vreset! sra [d lab]) (make-sr true))
+                      lab)
+                    cur)]
+          (if (and mrd? (suffices? d))
+            (recur (next ds) cur)
+            (let [idx (aget global 0) _ (aset global 0 (inc idx))
+                  label (gen-label cur width)
+                  mk (get-marker items d)
+                  found (and (= (:k d) :found) (= (:status d) :success))
+                  [[fl fc] [ll lc] :as rng]
+                  (if-let [r (match-range d)]
+                    (marker-range smgr r)
+                    (let [m (mrd-of items d)
+                          [f _] (if (match-range m) (marker-range smgr (match-range m)) (marker-range smgr (:search m)))]
+                      [f f]))
+                  a {:gi idx :label label :first true :line fl :fc fc :marker mk :found found}]
+              (if (== (long fl) (long ll))
+                (.add out (assoc a :lc lc))
+                (do (.add out (assoc a :lc UINT_MAX :marker (assoc mk :tail (:mid mk))))
+                    (doseq [l (range (inc (long fl)) (inc (long ll)))]
+                      (.add out {:gi idx :label label :first false :line l :fc 1
+                                 :lc (if (not= l ll) UINT_MAX lc) :found found
+                                 :marker (assoc mk :head (:mid mk) :tail (if (not= l ll) (:mid mk) (:tail mk)) :note "")}))))
+              (recur (next ds) cur))))))
+    (when @sra (make-sr false))
+    [(vec out) (aget width 0)]))
+
+;; ---------------------------------------------------------------------------------------------
+;; The input dump
+
+(defn- find-line-in-filter [filter line anns]
+  (if (== (long filter) 3)
+    line
+    (or (some (fn [a]
+                (case (long filter)
+                  2 (:line a)
+                  1 (when (:first a) (:line a))
+                  0 (when (and (:first a) (:filters-as-error (:marker a))) (:line a))))
+              anns)
+        UINT_MAX)))
+
+(defn- right-justify ^String [s ^long n] (let [s (str s)] (str (apply str (repeat (- n (count s)) \space)) s)))
+(defn- left-justify ^String [s ^long n] (let [s (str s)] (str s (apply str (repeat (- n (count s)) \space)))))
+
+(defn- dump-ellipsis-or-elided [os elided width]
+  (let [^String e (sm/os-str elided)]
+    (when-not (empty? e)
+      (if (< 3 (count (filter #(= % \newline) e)))
+        (dotimes [_ 3] (with-color [os sm/BRIGHT_BLACK true] (w os (right-justify "." width))) (w os \newline))
+        (w os e))
+      (sm/os-clear! elided))))
+
+(defn- dump-annotated-input [os req dfilter context ^String text anns label-width label-width-opt]
+  (w os "Input was:\n<<<<<<\n")
+  (let [anns (vec (sort-by (juxt :line :gi) anns))
+        n (.length text)
+        line-count (+ (count (filter #(= % \newline) text)) (if (and (pos? n) (= (.charAt text (dec n)) \newline)) 0 1))
+        width (max (+ (max (long label-width) (count (str line-count))) 3) (long label-width-opt))
+        mode (let [en (sm/wc-open os sm/SAVEDCOLOR)] (sm/wc-close os en) (if en :enable :disable))
+        elided (sm/ostream (= mode :enable))]
+    (loop [line 1 p 0 ai 0 prev 0 next-in 0]
+      (when (or (< p n) (< ai (count anns)))
+        (let [rest-anns (subvec anns ai)
+              next-in (if (< (long next-in) line) (find-line-in-filter dfilter line rest-anns) next-in)
+              prev (if (== (long next-in) line) line prev)
+              elide (and (or (zero? (long prev)) (< (+ (long prev) (long context)) line))
+                         (or (== (long next-in) UINT_MAX) (< (+ line (long context)) (long next-in))))
+              los (if elide elided (do (dump-ellipsis-or-elided os elided width) os))
+              _ (with-color [los sm/BRIGHT_BLACK true false mode] (w los (right-justify line width)) (w los ": "))
+              matches (when (and (:verbose req) (= mode :enable))
+                        (filter :found (take-while #(== (long (:line %)) line) rest-anns)))
+              p2 (let [en (sm/wc-open los sm/SAVEDCOLOR false false mode)]
+                   (if (:verbose req)
+                     (when (sm/colors-enabled? mode) (sm/change-color! los sm/CYAN true true))
+                     (when (sm/colors-enabled? mode) (sm/reset-color! los)))
+                   (let [p2 (loop [p p col 1 in-match false]
+                              (if (>= p n)
+                                p
+                                (let [im (boolean (some #(and (<= (long (:fc %)) col) (<= col (long (:lc %)))) matches))]
+                                  (cond (and (not in-match) im) (when (sm/colors-enabled? mode) (sm/reset-color! los))
+                                        (and in-match (not im)) (when (sm/colors-enabled? mode) (sm/change-color! los sm/CYAN true true)))
+                                  (let [c (.charAt text p)]
+                                    (if (= c \newline)
+                                      (do (w los \space) (inc p))
+                                      (do (w los c) (recur (inc p) (inc col) im)))))))]
+                     (sm/wc-close los en)
+                     p2))
+              _ (w los \newline)
+              lw (- (long p2) p)
+              ai (loop [ai ai]
+                   (if (and (< ai (count anns)) (== (long (:line (anns ai))) line))
+                     (let [a (anns ai) mk (:marker a) fc (long (:fc a)) lc (long (:lc a))]
+                       (with-color [los (:color mk) true false mode]
+                         (w los (left-justify (:label a) width)) (w los " ")
+                         (dotimes [_ fc] (w los \space))
+                         (w los (:head mk))
+                         (let [col (loop [col (inc fc)] (if (and (< col lc) (<= col lw)) (do (w los (:mid mk)) (recur (inc col))) col))
+                               col (if (and (<= col lc) (not= lc UINT_MAX)) (do (w los (:tail mk)) (inc col)) col)]
+                           (when-not (empty? (:note mk))
+                             (loop [col col] (when (<= col (inc lw)) (w los \space) (recur (inc col))))
+                             (w los " ") (w los (:note mk))))
+                         (w los \newline))
+                       (recur (inc ai)))
+                     ai))]
+          (recur (inc line) (long p2) (long ai) (long prev) (long next-in)))))
+    (dump-ellipsis-or-elided os elided width))
+  (w os ">>>>>>\n"))
+
+(defn- dump-input-annotation-help [os]
+  (let [b (fn [s] (with-color [os sm/SAVEDCOLOR true] (w os s)))]
+    (w os (str "The following description was requested by -dump-input=help to\n"
+               "explain the input dump printed by FileCheck.\n\nRelated command-line options:\n\n"
+               "  - -dump-input=<value> enables or disables the input dump\n"
+               "  - -dump-input-filter=<value> filters the input lines\n"
+               "  - -dump-input-context=<N> adjusts the context of filtered lines\n"
+               "  - -v and -vv add more annotations\n"
+               "  - -color forces colors to be enabled both in the dump and below\n"
+               "  - -help documents the above options in more detail\n\n"
+               "These options can also be set via FILECHECK_OPTS.  For example, for\n"
+               "maximum debugging output on failures:\n\n"
+               "  $ FILECHECK_OPTS='-dump-input-filter=all -vv -color' ninja check\n\n"
+               "Input dump annotation format:\n\n"))
+    (w os "  - ") (b "L:")
+    (w os (str "     labels line number L of the input file\n"
+               "           An extra space is added after each input line to represent the\n"
+               "           newline character\n"))
+    (w os "  - ") (b "T:L")
+    (w os (str "    labels the only match result for either (1) a pattern of type T from\n"
+               "           line L of the check file if L is an integer or (2) the I-th implicit\n"
+               "           pattern if L is \"imp\" followed by an integer I (index origin one)\n"))
+    (w os "  - ") (b "T:L'N")
+    (w os "  labels the Nth match result for such a pattern\n")
+    (w os "  - ") (b "^~~")
+    (w os "    marks good match (reported if -v)\n  - ")
+    (b "!~~")
+    (w os (str "    marks bad match, such as:\n"
+               "           - CHECK-NEXT on same line as previous match (error)\n"
+               "           - CHECK-NOT found (error)\n"
+               "           - CHECK-DAG overlapping match (discarded, reported if -vv)\n  - "))
+    (b "{ }")
+    (w os (str "    encloses search range (exclusive bounds) when no match is found or\n"
+               "           there is an error, such as:\n"
+               "           - the errors mentioned above\n"
+               "           - CHECK-NEXT not found (error)\n"
+               "           - CHECK-NOT not found (success, reported if -vv)\n"
+               "           - CHECK-DAG not found after discarded matches (error)\n  - "))
+    (b "?")
+    (w os "      marks fuzzy match when no match is found\n")
+    (w os "  - ") (b "...")
+    (w os (str "    indicates elided input lines and annotations, as specified by\n"
+               "           -dump-input-filter and -dump-input-context\n"))
+    (w os "  - colors ")
+    (with-color [os sm/GREEN true] (w os "success")) (w os ", ")
+    (with-color [os sm/RED true] (w os "error")) (w os ", ")
+    (with-color [os sm/MAGENTA true] (w os "fuzzy match")) (w os ", ")
+    (with-color [os sm/CYAN true false :auto] (w os "discarded match")) (w os ", ")
+    (with-color [os sm/CYAN true true :auto] (w os "unmatched input"))
+    (w os "\n")))
+
+;; ---------------------------------------------------------------------------------------------
+;; main
+
+(defn- latin1 ^String [^bytes b] (String. b StandardCharsets/ISO_8859_1))
+(defn- utf8 ^String [^String s] (String. (.getBytes s StandardCharsets/ISO_8859_1) StandardCharsets/UTF_8))
+(defn- l1 ^String [^String s] (when s (String. (.getBytes s StandardCharsets/UTF_8) StandardCharsets/ISO_8859_1)))
+(defn- bytes-of ^bytes [x] (if (string? x) (.getBytes ^String x StandardCharsets/UTF_8) (or x (byte-array 0))))
+
+(defn- read-file-or-stdin
+  "MemoryBuffer::getFileOrSTDIN: [name text] or [nil error-message]."
+  [^String name cwd stdin]
+  (if (= name "-")
+    (let [s @stdin] (vreset! stdin "") ["<stdin>" s])
+    (let [f (let [f (java.io.File. (utf8 name))] (if (or (.isAbsolute f) (nil? cwd)) f (java.io.File. (str cwd) (utf8 name))))]
+      (cond
+        (not (.exists f)) [nil "No such file or directory"]
+        (.isDirectory f) [nil "Is a directory"]
+        (not (.canRead f)) [nil "Permission denied"]
+        :else [name (latin1 (java.nio.file.Files/readAllBytes (.toPath f)))]))))
+
+(defn- main*
+  "FileCheck's main: the exit status; errs and outs written."
+  [argv0 args env-opts cwd stdin errs outs]
+  (let [{:keys [opts positional error]} (cl/parse-command-line argv0 args env-opts cwd errs)]
+    (if error
+      1
+      (binding [sm/*use-color* (get opts "color")]
+        (let [dump-input (if-let [d (seq (get opts "dump-input"))] (apply max d) 1)
+              dump-filter (if-let [d (seq (get opts "dump-input-filter"))] (apply max d) (if (== (long dump-input) 2) 3 0))
+              dump-context (if-let [d (seq (get opts "dump-input-context"))] (apply max d) 5)
+              check-filename (or (first positional) "")]
+          (cond
+            (== (long dump-input) 3) (do (dump-input-annotation-help outs) 0)
+            (empty? check-filename) (do (w errs "<check-file> not specified\n") 2)
+            :else
+            (let [gd-err (volatile! false)
+                  defines (vec (for [^String g (get opts "D" [])
+                                     :let [eq (.indexOf g "=")]
+                                     :when (cond (neg? eq) (do (w errs (str "Missing equal sign in command-line definition '-D" g "'\n")) (vreset! gd-err true) false)
+                                                 (zero? eq) (do (w errs (str "Missing variable name in command-line definition '-D" g "'\n")) (vreset! gd-err true) false)
+                                                 :else true)]
+                                 g))]
+              (if @gd-err
+                2
+                (let [req {:check-prefixes (get opts "check-prefixes" []) :comment-prefixes (get opts "comment-prefixes" [])
+                           :implicit-check-not (get opts "implicit-check-not" []) :global-defines defines
+                           :allow-empty (get opts "allow-empty") :allow-unused-prefixes (get opts "allow-unused-prefixes")
+                           :enable-var-scope (get opts "enable-var-scope")
+                           :allow-deprecated-dag-overlap (get opts "allow-deprecated-dag-overlap")
+                           :verbose (or (get opts "v") (get opts "vv")) :vv (get opts "vv")
+                           :no-canon-ws (get opts "strict-whitespace") :match-full-lines (get opts "match-full-lines")
+                           :ignore-case (get opts "ignore-case")}]
+                  (if-not (binding [core/*errs* errs] (core/validate-check-prefixes req))
+                    2
+                    (let [smgr (sm/source-mgr)]
+                      (binding [core/*errs* errs core/*sm* smgr]
+                        (let [[cname ctext] (read-file-or-stdin check-filename cwd stdin)]
+                          (if-not cname
+                            (do (w errs (str "Could not open check file '" check-filename "': " ctext "\n")) 2)
+                            (let [cbuf (sm/add-buffer! smgr cname (core/canonicalize ctext req))
+                                  check-id (sm/find-buffer smgr (.-base ^arbace.filecheck.sm.Buf cbuf))
+                                  ctx (core/context)
+                                  rd (core/read-check-file ctx (core/r-of cbuf) req)]
+                              (if (:failed rd)
+                                2
+                                (let [input-filename (get opts "input-file" "-")
+                                      [iname itext] (read-file-or-stdin input-filename cwd stdin)
+                                      shown (if (= input-filename "-") "<stdin>" input-filename)]
+                                  (cond
+                                    (nil? iname) (do (w errs (str "Could not open input file '" shown "': " itext "\n")) 2)
+                                    (and (empty? itext) (not (:allow-empty req)))
+                                    (do (w errs (str "FileCheck error: '" shown "' is empty.\n"))
+                                        (w errs (str "FileCheck command line: " (apply str (map #(str " " %) (cons argv0 args))) "\n"))
+                                        2)
+                                    :else
+                                    (let [itext (core/canonicalize itext req)
+                                          ibuf (sm/add-buffer! smgr iname itext)
+                                          diags (when-not (zero? (long dump-input)) (core/diag-list))
+                                          ok (core/check-input ctx (:checks rd) (core/r-of ibuf) (:req rd) diags)
+                                          code (if ok 0 1)]
+                                      (when (or (== (long dump-input) 2) (and (== code 1) (== (long dump-input) 1)))
+                                        (w errs (str "\nInput file: " shown "\nCheck file: " check-filename
+                                                     "\n\n-dump-input=help explains the following input dump.\n\n"))
+                                        (let [[anns width] (build-input-annotations smgr check-id (:imp rd) (core/diag-items diags))]
+                                          (dump-annotated-input errs req dump-filter dump-context itext anns width
+                                                                (get opts "dump-input-label-width" 0))))
+                                      code)))))))))))))))))))
+
+(defn run-bytes
+  "run, with :stdout and :stderr as byte strings (one char per byte); argv, :argv0 and FILECHECK_OPTS are encoded as UTF-8
+  into byte strings as the C++ tool sees its arguments, and a file name decoded back when a file is opened."
+  [argv opts]
+  (let [errs (sm/ostream true) outs (sm/ostream true)
+        stdin (volatile! (latin1 (bytes-of (:stdin opts))))
+        code (try
+               (main* (l1 (or (:argv0 opts) "FileCheck")) (mapv l1 argv) (l1 (get (:env opts) "FILECHECK_OPTS")) (:cwd opts) stdin errs outs)
+               (catch arbace.lang.ExceptionInfo e
+                 (let [d (ex-data e)]
+                   (cond
+                     (:arbace.filecheck.cl/help d) (do (w outs (case (:arbace.filecheck.cl/help d)
+                                                                 :help help/help :help-hidden help/help-hidden
+                                                                 :help-list help/help-list :help-list-hidden help/help-list-hidden))
+                                                       0)
+                     (:arbace.filecheck.cl/version d) (do (w outs help/version) 0)
+                     (:arbace.filecheck.core/crash d) (do (w errs (str "FileCheck: crash: " (:arbace.filecheck.core/crash d) "\n"))
+                                                          (:arbace.filecheck.core/exit d))
+                     (:arbace.filecheck.core/exit d) (:arbace.filecheck.core/exit d)
+                     :else (throw e)))))]
+    {:exit code :stdout (sm/os-str outs) :stderr (sm/os-str errs)}))
+
+(defn run
+  "FileCheck on argv (without the program's name) with opts {:stdin :env :cwd :argv0}: {:exit :stdout :stderr}."
+  [argv opts]
+  (let [r (run-bytes argv opts)]
+    (assoc r :stdout (utf8 (:stdout r)) :stderr (utf8 (:stderr r)))))
+
+(defn -main [& args]
+  (let [stdin (.readAllBytes System/in)
+        r (run-bytes (vec args) {:stdin stdin :env {"FILECHECK_OPTS" (System/getenv "FILECHECK_OPTS")}
+                                 :cwd (System/getProperty "user.dir")})]
+    (.write System/out (.getBytes ^String (:stdout r) StandardCharsets/ISO_8859_1))
+    (.flush System/out)
+    (.write System/err (.getBytes ^String (:stderr r) StandardCharsets/ISO_8859_1))
+    (.flush System/err)
+    (System/exit (int (:exit r)))))

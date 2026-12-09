@@ -1,0 +1,221 @@
+(ns mlir.format-unit
+  "bin/repr-mlir format-test: the declarative op format engine's unit cases (ML4; doc/mlir/FORMAT.md), arbace.repr.mlir.format
+  on ops whose formats need no hand port: test/mlir/format-cases.edn's canonical cases (read custom, every judge of the section
+  passing, the canonical print the CHECK line's own text), generic equivalences (the custom and the generic text read to the
+  same forms: the defaults populated, the enums stored as MLIR stores them) and errors (MLIR's message), then
+  test/mlir/controls-format.edn's negative controls (GTS81 (a)): a case judged against another case's reference, or with a
+  piece of the engine's semantics taken away (populateDefaultAttrs, shouldEmitSpaceBefore, a trait the types are resolved by,
+  an enum's stringify, a property's printer), or an error case against another's message or a boundary value the range check must take, must
+  fail; each `_check/` must pass. Any other outcome fails the verb."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs]
+            [arbace.repr.mlir.format]
+            [arbace.repr.mlir.generic]
+            [arbace.mlir.verify-ods :as vo]))
+
+(defn- read-ok [^String text]
+  (let [r (m/read-section text)] (when (:forms r) r)))
+
+(defn- canonical [^String text]
+  (when-let [r (read-ok text)] (asm/canonical-text (:forms r) (or (:ops (:layer r)) ""))))
+
+(defn- forms-of [^String text] (:forms (read-ok text)))
+
+(defn- raw-forms "The forms of the reader alone (no :full layer: a control's forms may not print)." [^String text]
+  (try (first (arbace.repr.mlir.generic/parse-section text)) (catch Exception e (str "threw: " (.getMessage e)))))
+
+(defn- passes? [^String text] (= :pass (first (m/check-section text))))
+
+(defn- clear-op! [^String op]
+  (.remove ^java.util.concurrent.ConcurrentHashMap @#'arbace.repr.mlir.format/compiled op)
+  (.remove ^java.util.concurrent.ConcurrentHashMap @#'arbace.repr.mlir.format/plans op))
+
+(defn- op-of "The op name a case's text holds (its first custom op's name)." ^String [^String text]
+  (let [fs (forms-of text)] (asm/op-name (first (filter #(and (seq? %) (= 'op (first %))) fs)))))
+
+(defn- inherent-at
+  "The offset verify-inherent-attrs reports for the first op of `text` (`strip` its :mlir/attr-dict taken away), or nil."
+  [^String text strip]
+  (let [fs (raw-forms text)
+        op (first (filter #(and (seq? %) (= 'op (first %))) fs))
+        op (if strip (vary-meta op dissoc :mlir/attr-dict) op)]
+    (:at (vo/verify-inherent-attrs op))))
+
+(defn- class-default "format.ae's populator's attribute of a :class-default case." [[_ cb dv]]
+  (@#'arbace.repr.mlir.format/class-default cb dv))
+
+(defn- transformer-of "format.ae's apply-transformer* of a :transformer case, :unknown for its refusal." [[_ tf self]]
+  (let [r (@#'arbace.repr.mlir.format/apply-transformer* tf self)]
+    (if (= r :arbace.repr.mlir.format/unknown) :unknown r)))
+
+(defn- canonical-passes? "A :canonical case's judgment." [[_ t _ want]]
+  (and (= (canonical t) (or want t)) (passes? t)))
+
+(defn- verification "A :verify case's TEXT verified: asm/verify-failure's message, nil when it verifies." [^String text]
+  (if-let [fs (forms-of text)] (asm/verify-failure fs) :unread))
+
+(defn- without-registration
+  "`f` run with the op `op`'s hand port (its asm/register-op! entry) or the directive `directive`'s registration taken away,
+  then put back (queue 633, D5)."
+  [op directive f]
+  (let [^java.util.Map reg (if op asm/op-registry asm/directive-registry) k (or op directive) saved (.get reg k)]
+    (when op (clear-op! op))
+    (try (.remove reg k) (f)
+         (finally (when saved (.put reg k saved)) (when op (clear-op! op))))))
+
+(defn- judge-control
+  "A control's judgment: true when it holds (a `_check/` must hold, a `_control/` must not)."
+  [c cases]
+  (let [canon (into {} (map (fn [[id t]] [id t]) (:canonical cases)))
+        gen (into {} (map (fn [[id cu ge]] [id [cu ge]]) (:generic cases)))
+        text-of (fn [id] (or (canon id) (first (gen id))))
+        case-of (fn [k id] (first (filter #(= id (first %)) (k cases))))]
+    (case (:kind c)
+      ;; queue 633, D5: a custom directive's property parameters, an EnumPropWithAttrForm's attribute form, getNumElements of
+      ;; a scalable vector, D's hand ports taken away
+      :no-prop-params (let [[_ t] (case-of :canonical (:subject c)) op (op-of t)
+                            orig @#'arbace.repr.mlir.format/custom-param-set!]
+                        (clear-op! op)
+                        (try (with-redefs-fn {#'arbace.repr.mlir.format/custom-param-set!
+                                              (fn [env state e v] (when-not (= :prop (:k e)) (orig env state e v)))}
+                               #(canonical-passes? (case-of :canonical (:subject c))))
+                             (finally (clear-op! op))))
+      :no-attr-form (let [[cu ge] (gen (:subject c)) op (op-of ge)
+                          orig arbace.repr.mlir.props/entry-family]
+                      (clear-op! op)
+                      (try (with-redefs-fn {#'arbace.repr.mlir.props/entry-family (fn [e] (dissoc (orig e) :attr-form :store-custom))}
+                             #(let [f (forms-of cu)] (and (some? f) (= f (forms-of ge)))))
+                           (finally (clear-op! op))))
+      :no-scalable-count (let [[_ tf self want] (case-of :transformer (:subject c))
+                               sc @#'arbace.repr.mlir.format/static-count]
+                           (with-redefs-fn {#'arbace.repr.mlir.format/shaped-num-elements (fn [t] (sc (second t)))}
+                             #(= (transformer-of [nil tf self]) want)))
+      :without-port (let [k (or (:cases c) :canonical) cs (case-of k (:subject c))]
+                      (without-registration (:op c) (:directive c)
+                                            #(if (= k :verify) (= (nth cs 2) (verification (nth cs 1))) (canonical-passes? cs))))
+      ;; queue 633, D4: the types without a TypeDef, the transformers, the inherent attributes' place, the anonymous enums
+      :without-handwritten (let [t (canon (:subject c)) op (op-of t)]
+                             (clear-op! op)
+                             (try (with-redefs-fn {#'arbace.repr.mlir.format/handwritten-types {}}
+                                    #(canonical-passes? (case-of :canonical (:subject c))))
+                                  (finally (clear-op! op))))
+      :transformer-wrong (let [[cu ge] (gen (:subject c)) op (op-of cu)
+                               orig @#'arbace.repr.mlir.format/apply-transformer*]
+                           (clear-op! op)
+                           (try (with-redefs-fn {#'arbace.repr.mlir.format/apply-transformer*
+                                                 (fn [tf self] (if (and (string? tf) (.contains ^String tf ^String (:tf c))) self (orig tf self)))}
+                                  #(let [f (forms-of cu)] (and (some? f) (= f (forms-of ge)))))
+                                (finally (clear-op! op))))
+      :inherent-at-op (let [[_ t mark] (case-of :inherent-at (:subject c))]
+                        (= (inherent-at t true) (.indexOf ^String t ^String mark)))
+      :transformer-case (let [[_ tf self want] (case-of :transformer (:subject c))]
+                          (= (transformer-of [nil tf (:self c)]) want))
+      :class-default-named (let [[_ _ _ want :as k] (case-of :class-default (:subject c))
+                                 orig arbace.repr.mlir.attrs/enum-by-name]
+                             (with-redefs-fn {#'arbace.repr.mlir.attrs/enum-by-name
+                                              (fn [cpp ns] (let [e (orig cpp ns)] (when-not (.contains (str (:def e)) "<") e)))}
+                               #(= (class-default k) want)))
+      :canonical-vs (= (canonical (canon (:subject c))) (canon (:reference c)))
+      :forms-vs (let [f (forms-of (first (gen (:subject c))))]
+                  (and (some? f) (= f (forms-of (second (gen (:reference c)))))))
+      ;; the generic read's defaults (queue 633, D2; DECISION 633-D4)
+      :no-generic-defaults (let [saved @arbace.repr.mlir.generic/populate-hook]
+                             (try (reset! arbace.repr.mlir.generic/populate-hook nil)
+                                  (= (raw-forms (first (gen (:subject c)))) (raw-forms (second (gen (:subject c)))))
+                                  (finally (reset! arbace.repr.mlir.generic/populate-hook saved))))
+      :generic-as-written (let [ge (second (gen (:subject c))) r (m/read-section ge)
+                                lay (if (= :empty (:layer c)) {:items []} (:layer r))]
+                            (and (seq (:mlir/populated (meta (first (:forms r)))))
+                                 (passes? ge)
+                                 (= ge (arbace.repr.mlir.full/print-full (:forms r) lay))))
+      :no-defaults (let [saved @asm/default-populator]
+                     (try (reset! asm/default-populator nil)
+                          (= (raw-forms (first (gen (:subject c)))) (raw-forms (second (gen (:subject c)))))
+                          (finally (reset! asm/default-populator saved))))
+      :spacing (let [t (text-of (:subject c)) op (op-of t) ans (:answer c)]
+                 (clear-op! op)
+                 (try (with-redefs-fn {#'arbace.repr.mlir.format/should-emit-space-before (fn [_ _] ans)}
+                        #(= (canonical t) t))
+                      (finally (clear-op! op))))
+      :strip-trait (let [t (text-of (:subject c)) op (op-of t)
+                         orig asm/op-def
+                         d (update (orig op) :traits (fn [ts] (vec (remove #(= (:trait c) (:name %)) ts))))]
+                     (clear-op! op)
+                     (try (with-redefs-fn {#'arbace.repr.mlir.asm/op-def (fn [n] (if (= n op) d (orig n)))}
+                            #(passes? t))
+                          (finally (clear-op! op))))
+      :no-elision (with-redefs-fn {#'arbace.repr.mlir.format/drop-elided-defaults identity} #(passes? (text-of (:subject c))))
+      :error-vs (let [err (fn [id] (first (filter #(= id (first %)) (:errors cases))))
+                      got (:msg (:error (m/read-section (second (err (:subject c))))))]
+                  (boolean (and got (.contains ^String got ^String (nth (err (:reference c)) 2)))))
+      :error-text (let [got (:msg (:error (m/read-section (:text c))))
+                        want (nth (first (filter #(= (:reference c) (first %)) (:errors cases))) 2)]
+                    (boolean (and got (.contains ^String got ^String want))))
+      ;; a property's printer forced wrong (queue 633, D2): the canonical case must no longer pass
+      :prop-printer (let [[_ t _ want] (first (filter #(= (:subject c) (first %)) (:canonical cases)))
+                          want (or want t)
+                          orig @#'arbace.repr.mlir.props/print-text
+                          wrong (case (:wrong c)
+                                  :none orig
+                                  :drop-mnemonic (fn [fam v] (orig (dissoc fam :mnemonic) v))
+                                  :flip-unit (fn [fam v] (orig fam (if (= :unit (:kind fam)) (not v) v)))
+                                  :int-plus-one (fn [fam v] (orig fam (if (= :int (:kind fam)) (inc (long v)) v)))
+                                  :optional-some (fn [fam v] (orig (if (= :optional (:kind fam)) (assoc fam :delegate false) fam) v))
+                                  :array-drop-last (fn [fam v] (orig fam (if (#{:array :int-array} (:kind fam)) (vec (butlast v)) v))))]
+                      (with-redefs-fn {#'arbace.repr.mlir.props/print-text wrong}
+                        #(and (= (canonical t) want) (passes? t))))
+      ;; an inferReturnTypes port replaced by a wrong one (queue 633, D2): the custom text's forms must differ from the generic's
+      :infer-wrong (let [^java.util.Map fns @#'arbace.repr.mlir.format/infer-fns
+                         op (:op c) saved (.get fns op)
+                         [cu ge] (gen (:subject c))]
+                     (try (when (= :first-operand (:wrong c))
+                            (.put fns op (fn [p state] [(first (asm/state-operand-types state))])))
+                          (let [f (forms-of cu)] (and (some? f) (= f (forms-of ge))))
+                          (finally (.put fns op saved))))
+      :enum-swap (let [t (text-of (:subject c))
+                       orig @#'arbace.repr.mlir.format/stringify
+                       sw {(:a c) (:b c) (:b c) (:a c)}]
+                   (with-redefs-fn {#'arbace.repr.mlir.format/stringify (fn [e v] (let [s (orig e v)] (if (= (:enum c) (:class-name e)) (get sw s s) s)))}
+                     #(and (= (canonical t) t) (passes? t)))))))
+
+(defn main []
+  (let [cases (read-string (slurp "test/mlir/format-cases.edn"))
+        controls (read-string (slurp "test/mlir/controls-format.edn"))
+        fails (atom 0)
+        ok (fn [label good? detail]
+             (if good? (println (str "ok   " label))
+                 (do (swap! fails inc) (println (str "FAIL " label ": " detail)))))]
+    (doseq [[id text src want] (:canonical cases)]
+      (let [want (or want text)
+            r (m/read-section text)
+            v (m/check-section text)
+            c (when (:forms r) (asm/canonical-text (:forms r) (or (:ops (:layer r)) "")))]
+        (ok (str "canonical: " id " (" src ")")
+            (and (= :pass (first v)) (= "c" (str (:ops (:layer r)))) (= want c))
+            (str "judge " (pr-str v) ", flags " (pr-str (:ops (:layer r))) ", canonical " (pr-str c)))))
+    (doseq [[id cu ge src] (:generic cases)]
+      (let [a (forms-of cu) b (forms-of ge)]
+        (ok (str "generic: " id " (" src ")") (and (some? a) (= a b)) (str (pr-str a) " against " (pr-str b)))))
+    (doseq [[id text msg src] (:errors cases)]
+      (let [r (m/read-section text) got (:msg (:error r))]
+        (ok (str "error: " id " (" src ")") (and got (.contains ^String got ^String msg)) (pr-str r))))
+    (doseq [[id text mark src] (:inherent-at cases)]
+      (let [at (inherent-at text false)]
+        (ok (str "inherent-at: " id " (" src ")") (= at (.indexOf ^String text ^String mark)) (str "at " (pr-str at)))))
+    (doseq [[id _ _ want src :as k] (:class-default cases)]
+      (let [got (class-default k)]
+        (ok (str "class-default: " id " (" src ")") (= got want) (pr-str got))))
+    (doseq [[id _ _ want src :as k] (:transformer cases)]
+      (let [got (transformer-of k)]
+        (ok (str "transformer: " id " (" src ")") (= got want) (pr-str got))))
+    (doseq [[id text want src] (:verify cases)]
+      (let [got (verification text)]
+        (ok (str "verify: " id " (" src ")") (= got want) (pr-str got))))
+    (doseq [c controls]
+      (let [holds (try (judge-control c cases) (catch Exception e (println (str "     " (:id c) " threw: " (.getMessage e))) false))
+            must (if (.startsWith ^String (:id c) "_check/") true (= :pass (:must c)))]
+        (ok (str (if must "check " "control ") (:id c) (if must ": holds, as it must" ": fails, as it must"))
+            (= holds must) (if must "does not hold" "holds (left)"))))
+    (println (str "format-test: " (if (zero? @fails) "ok" (str @fails " failures"))))
+    (when (pos? @fails) (System/exit 1))))

@@ -1,0 +1,1081 @@
+(ns arbace.repr.mlir.bytecode
+  "repr/mlir's bytecode level (doc/mlir/BYTECODE.md, ML7): `.mlirbc` files as MLIR forms and back, with the checks of
+  bin/repr-mlir bytecode. The reader is arbace.repr.mlir.bytecode-read, the writer arbace.repr.mlir.bytecode-write; this
+  namespace holds the verbs:
+  - read: a bytecode file's forms as `.ae` text (its layer, what the forms do not carry, in the last line);
+  - write: forms (an `.ae` from read, or MLIR text) as bytecode, at a version (0 to 6) and with a producer;
+  - roundtrip: each `.mlirbc` of the corpus read, written back byte for byte, its generic print read again to the same
+    forms and that text written to the same bytes;
+  - check: the RUN lines of test/Bytecode, Dialect/Builtin/Bytecode and the LLVM dialect's --verify-roundtrip tests (L2)
+    run as lit runs them, mlir-opt simulated by the
+    reader and writer and the canonical print, FileCheck by arbace.filecheck (each line's own verdict); and text written
+    to bytecode and read back to equal forms (MLIR's identity: values by their definitions, attributes and types by their
+    entries) over the samples, the bytecode tests' sections and the core tier.
+  Rows are judged against test/mlir/bytecode-results.edn, every non-pass in a class of test/mlir/divergences-bytecode.edn,
+  and the negative controls of test/mlir/controls-bytecode.edn must fail (their checks pass)."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.asmprinter :as ap]
+            [arbace.repr.mlir.print :as p]
+            [arbace.repr.mlir.apfloat :as fp]
+            [arbace.repr.mlir.bytecode-llvm :as bl]
+            [arbace.repr.mlir.bytecode-props :as bp]
+            [arbace.repr.mlir.bytecode-dialects :as bd]
+            [arbace.repr.mlir.bytecode-quant :as bq]
+            [arbace.repr.mlir.bytecode-io :as io]
+            [arbace.repr.mlir.bytecode-builtin :as bb]
+            [arbace.repr.mlir.bytecode-read :as br]
+            [arbace.repr.mlir.bytecode-write :as bw]
+            [arbace.filecheck :as fc]
+            [arbace.mlir.lit.tools :as lt]
+            [arbace.string :as str])
+  (:import [java.util.concurrent Executors Callable Future TimeUnit]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; files
+
+(defn slurp-bytes ^bytes [^String path] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
+
+(defn spit-bytes [^String path ^bytes bs]
+  (let [f (java.io.File. path)]
+    (when-let [d (.getParentFile f)] (.mkdirs d))
+    (java.nio.file.Files/write (.toPath f) bs ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))))
+
+(defn latin1 ^String [^bytes bs] (String. bs java.nio.charset.StandardCharsets/ISO_8859_1))
+(defn latin1-bytes ^bytes [^String s] (.getBytes s java.nio.charset.StandardCharsets/ISO_8859_1))
+
+(defn bytecode?
+  "Whether the bytes start with the bytecode's magic number, \"ML\\xEFR\" (BytecodeReader's isBytecode)."
+  [^bytes bs]
+  (and (>= (alength bs) 4) (= 0x4d (aget bs 0)) (= 0x4c (aget bs 1)) (= -17 (aget bs 2)) (= 0x52 (aget bs 3))))
+
+(defn first-diff
+  "The first offset at which two byte arrays differ, nil when equal."
+  [^bytes a ^bytes b]
+  (let [n (min (alength a) (alength b))]
+    (loop [i 0]
+      (cond (>= i n) (when-not (= (alength a) (alength b)) i)
+            (not= (aget a i) (aget b i)) i
+            :else (recur (inc i))))))
+
+(defn repo-root ^String [] (or (System/getenv "ARBACE_ROOT") "."))
+
+(defn- rel ^String [^String root ^String path]
+  (if (.startsWith path (str root "/")) (subs path (inc (count root))) path))
+
+(defn mlirbc-files
+  "Every `.mlirbc` under DIR (the pin's mlir/test), relative, sorted."
+  [^String dir]
+  (let [out (java.util.ArrayList.)]
+    (letfn [(walk [^java.io.File f]
+              (if (.isDirectory f)
+                (doseq [c (sort-by #(.getName ^java.io.File %) (.listFiles f))] (walk c))
+                (when (.endsWith (.getName f) ".mlirbc") (.add out (rel dir (.getPath f))))))]
+      (walk (java.io.File. dir)))
+    (vec (sort out))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reading and writing, with MLIR's diagnostics
+
+(defn read-bc
+  "The bytecode read: {:forms :layer}, or {:error MSG :note NOTE} (MLIR's error), or {:refuse WHAT :error MSG}."
+  [^bytes bs opts]
+  (try (br/read-bytes bs opts)
+       (catch arbace.lang.ExceptionInfo e
+         (let [d (ex-data e)]
+           (cond (:bc/refuse d) {:refuse (:bc/refuse d) :error (.getMessage e)}
+                 (:bc/error d) {:error (:bc/error d) :note (:bc/note d)}
+                 :else (throw e))))))
+
+(defn write-bc
+  "The forms written: {:bytes B}, or {:error MSG} (the writer's error), or {:refuse WHAT :error MSG}."
+  [forms layer opts]
+  (try {:bytes (bw/write-forms forms layer opts)}
+       (catch arbace.lang.ExceptionInfo e
+         (let [d (ex-data e)]
+           (cond (:bc/refuse d) {:refuse (:bc/refuse d) :error (.getMessage e)}
+                 (:bc/error d) {:error (:bc/error d)}
+                 :else (throw e))))))
+
+(defn diag-text
+  "mlir-opt's diagnostic of a bytecode read's failure (the error at the file's location 0:0, the producer's note)."
+  ^String [^String file r]
+  (str file ":0:0: error: " (:error r) "\n"
+       (when (:note r) (str file ":0:0: note: " (:note r) "\n"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the canonical print as mlir-opt prints it (no -mlir-print-debuginfo: no locations)
+
+(defn- op? [x] (and (seq? x) (= 'op (first x))))
+
+(defn- op-opt-index ^long [op k] (let [v (vec op)] (.indexOf ^java.util.List v k)))
+
+(defn strip-locs
+  "The forms without locations (mlir-opt prints none without -mlir-print-debuginfo): every op's :loc and every block
+  argument's location dropped, the location aliases' definitions too."
+  [forms]
+  (letfn [(op [x]
+            (let [v (vec x)
+                  [h rs nm opnds & kvs] v
+                  kvs (mapcat (fn [[k val]]
+                                (cond (= :loc k) nil
+                                      (= :regions k) [k (mapv region val)]
+                                      :else [k val]))
+                              (partition 2 kvs))]
+              (with-meta (apply list h rs nm opnds kvs) (meta x))))
+          (region [r] (apply list (first r) (map block (rest r))))
+          (block [b] (let [[h n args & ops] b]
+                       (apply list h n (mapv (fn [a] (vec (take 2 a))) args) (map op ops))))]
+    (vec (keep (fn [x] (cond (op? x) (op x)
+                             (and (seq? x) (= 'attr-alias-def (first x)) (seq? (nth x 2)) (= 'loc (first (nth x 2)))) nil
+                             :else x))
+               forms))))
+
+(defn- printer-flags
+  "The ops' flags in pre-order for asm/canonical-text: c where the op has a custom printer (mlir-opt prints every op that
+  has one in its custom form), g else."
+  [forms]
+  (let [sb (StringBuilder.)]
+    (letfn [(walk [x]
+              (.append sb (if (asm/op-printer (str (nth x 2))) \c \g))
+              (let [i (op-opt-index x :regions)]
+                (when-not (neg? i)
+                  (doseq [r (nth (vec x) (inc i)) blk (rest r) o (drop 3 blk)] (walk o)))))]
+      (doseq [x forms :when (op? x)] (walk x)))
+    (.toString sb)))
+
+(def ^:dynamic *ssa-names*
+  "The runs' print names the values and blocks as AsmPrinter's SSANameState does (arbace.repr.mlir.asmprinter/rename: `%0`,
+  `%arg0`, `^bb1`, the ops' getAsmResultNames hooks; DECISION 633-L9). false in the control that prints the names read."
+  true)
+
+(defn- ssa-named
+  "The root operation with its values and blocks named as SSANameState names them (the form itself when it does not rename)."
+  [root generic]
+  (if *ssa-names*
+    (try (first (ap/rename root {:generic? generic})) (catch Throwable _ root))
+    root))
+
+(defn opt-print
+  "mlir-opt's print of a section's forms: the root operation (the implicit module made), its values and blocks named as
+  AsmPrinter's SSANameState names them (L4), its locations dropped, each op with a custom printer in its custom form
+  (asm/canonical-text); generic where the custom print fails, and every op with `generic` (-mlir-print-op-generic, L3).
+  Without `generic` and with *ssa-names*, AsmPrinter's print through arbace.repr.mlir.asmprinter/print-forms (P2: the
+  aliases hoisted, its own SSANameState), the canonical text where it throws; `popts` the asmprinter's print options
+  ({:local-scope? true} for -mlir-print-local-scope)."
+  (^String [forms] (opt-print forms false))
+  (^String [forms generic] (opt-print forms generic {}))
+  (^String [forms generic popts]
+   (let [md (filter #(and (seq? %) (= 'file-metadata (first %))) forms)
+         fs (strip-locs (into [(ssa-named (bw/root-form (bw/resolve-aliases forms)) generic)] md))]
+     (if generic
+       (asm/canonical-text fs "")
+       ;; P2 (queue 633): AsmPrinter's print, as print-check's mlir-opt prints (arbace.repr.mlir.asmprinter): the aliases
+       ;; AliasInitializer hoists, the ops' getAsmResultNames; the canonical text where it throws
+       ;; (*ssa-names* false, L's control: the names as read, so the canonical text alone)
+       (or (when *ssa-names*
+             (try (ap/print-forms (into [(bw/root-form (bw/resolve-aliases forms))] md) popts)
+                  (catch Throwable _ nil)))
+           (try (asm/canonical-text fs (printer-flags fs))
+                (catch Throwable _ (asm/canonical-text fs ""))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; MLIR's identity of the IR: the normal form two sections are compared in
+
+(declare renumber-distincts)
+
+(defn normal-form
+  "The root operation as MLIR holds it: values numbered by their definitions in pre-order, blocks by their place in their
+  region, the properties of a registered op merged with its attributes (Operation::create's split is the writer's), and
+  with `entries?` every attribute, type and location replaced by its entry (bytecode-write's: the attribute's identity,
+  MLIRContext's uniquing, e.g. `1` and `1 : i64` one attribute); a location absent is unknown."
+  [root entries?]
+  (let [ir (bw/build-ir root)
+        ids (java.util.IdentityHashMap.)
+        n (long-array 1)
+        ea (fn [x] (if entries? (bw/attr-e x) x))
+        et (fn [x] (if entries? (bw/type-e x) x))
+        el (fn [x] (if entries? (bw/loc-e x) x))
+        knm (fn [k] (if (keyword? k) (name k) (str k)))]
+    (letfn [(nv! [v] (.put ids v (aget n 0)) (aset n 0 (inc (aget n 0))))
+            (num-op [^java.util.HashMap op]
+              (doseq [v (.get op :results)] (nv! v))
+              (doseq [r (.get op :regions) b (.get ^java.util.HashMap r :blocks)]
+                (doseq [a (:args b)] (nv! a))
+                (doseq [o (:ops b)] (num-op o))))
+            (dict [m] (into (sorted-map) (map (fn [[k v]] [(knm k) (ea v)]) m)))
+            (norm-op [^java.util.HashMap op parent-region]
+              (let [reg (.get op :registered) props (.get op :props) attrs (.get op :attrs)
+                    ;; the storage's values of the properties the forms leave out (L3)
+                    props (if reg (bw/filled-props (.get op :name) props) props)]
+                [(.get op :name)
+                 (count (.get op :results))
+                 (mapv #(.get ids %) (.get op :operands))
+                 (if (seq (.get op :succ-names)) (bw/succ-ids op parent-region) [])
+                 (if (and reg (or (nil? props) (map? props))) (dict (merge props attrs)) (dict attrs))
+                 (when-not (and reg (or (nil? props) (map? props))) (when (some? props) (ea props)))
+                 (et (.get op :type))
+                 (el (.get op :loc))
+                 (mapv (fn [^java.util.HashMap r]
+                         (mapv (fn [b] [(mapv (fn [^objects a] [(et (aget a 0)) (el (or (aget a 3) 'unknown-loc))]) (:args b))
+                                        (mapv #(norm-op % r) (:ops b))])
+                               (.get r :blocks)))
+                       (.get op :regions))]))]
+      (num-op (:root ir))
+      (cond-> (norm-op (:root ir) nil) entries? renumber-distincts))))
+
+(defn renumber-distincts
+  "A normal form with its distinct attributes' ids renumbered by their first occurrence (a distinct attribute's id is the
+  printer's numbering, not its identity: the text's ids are the text's)."
+  [nf]
+  (let [m (java.util.HashMap.)]
+    (letfn [(walk [x]
+              (cond
+                ;; an entry (a hash map; the attributes' sorted maps have string keys, which a keyword does not compare with)
+                (and (map? x) (not (sorted? x)) (contains? x :k))
+                (let [x (if (contains? x :w) (assoc x :w (walk (:w x))) x)]
+                  (if (contains? x :id)
+                    (assoc x :id (or (.get m (:id x)) (let [i (.size m)] (.put m (:id x) i) i)))
+                    x))
+                (map? x) (into (empty x) (map (fn [[k v]] [k (walk v)]) x))
+                (vector? x) (mapv walk x)
+                (seq? x) (apply list (map walk x))
+                :else x))]
+      (walk nf))))
+
+(def ^:private field-names ["name" "results" "operands" "successors" "attributes" "properties" "type" "location" "regions"])
+
+(defn first-difference
+  "Where two normal forms first differ: \"OP's FIELD\" (the op by its name and pre-order place)."
+  [a b]
+  (let [k (long-array 1)]
+    (letfn [(walk [x y]
+              (let [i (aget k 0)]
+                (aset k 0 (inc i))
+                (or (when-not (= (count x) (count y)) (str "op " i " (" (first x) ")'s shape"))
+                    (first (keep (fn [j] (when (and (< j 8) (not= (nth x j) (nth y j)))
+                                           (str "op " i " (" (first x) ")'s " (field-names j))))
+                                 (range 8)))
+                    (when-not (= (count (nth x 8)) (count (nth y 8))) (str "op " i " (" (first x) ")'s region count"))
+                    (first (keep identity
+                                 (for [[rx ry] (map vector (nth x 8) (nth y 8))]
+                                   (or (when-not (= (count rx) (count ry)) (str "op " i " (" (first x) ")'s block count"))
+                                       (first (keep identity
+                                                    (for [[[ax ox] [ay oy]] (map vector rx ry)]
+                                                      (or (when-not (= ax ay) (str "op " i " (" (first x) ")'s block arguments"))
+                                                          (when-not (= (count ox) (count oy)) (str "op " i " (" (first x) ")'s block's op count"))
+                                                          (first (keep identity (map walk ox oy))))))))))))))]
+      (or (walk a b) "the forms"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; use-list orders (DECISION 633-L16, doc/mlir/BYTECODE.md §14)
+
+(defn use-orders
+  "The in-memory use-lists of every value of two uses or more: {[:op OID RESULT]|[:block BID ARGUMENT] [[owner-oid
+  operand] ...]}, each head first. With no layer, as mlir-opt's text parser leaves them (forms read from text:
+  arbace.repr.mlir.bytecode-write/parse-orders); with the layer of a bytecode read, as MLIR's bytecode reader leaves them
+  (file-orders: sortUseListOrder over the file's orders); a value whose order is not a permutation maps to :invalid."
+  [forms layer]
+  (binding [bw/*ranges* (set (:ranges layer))]
+    (let [ir (bw/build-ir (bw/root-form (bw/resolve-aliases forms)))]
+      (bw/orders-by-key ir (if layer (bw/file-orders ir (:uselists layer)) (bw/parse-orders ir))))))
+
+(defn printer-orders
+  "The same use-lists as P3's -mlir-print-value-users prints them (arbace.repr.mlir.asmprinter's use-lists: the parser's rule
+  applied to the forms, names resolved by scope), keyed as use-orders keys them (ops and blocks numbered in pre-order as the
+  writer numbers them): a second derivation of the parse's order, the writer's model checked against it value for value."
+  [forms]
+  (let [root (bw/root-form (bw/resolve-aliases forms))
+        oids (java.util.IdentityHashMap.) bids (java.util.IdentityHashMap.)
+        n (long-array 2)
+        regions (fn [op] (:regions (apply hash-map (drop 4 op))))]
+    ((fn walk [op]
+       (.put oids op (aget n 0)) (aset n 0 (inc (aget n 0)))
+       (doseq [r (regions op) blk (rest r)]
+         (.put bids blk (aget n 1)) (aset n 1 (inc (aget n 1)))
+         (doseq [o (drop 3 blk)] (walk o))))
+     root)
+    (let [[^java.util.IdentityHashMap res ^java.util.IdentityHashMap args] (@#'ap/use-lists root)
+          out (fn [kind ^java.util.IdentityHashMap ids ^java.util.IdentityHashMap m]
+                (for [[obj ^java.util.HashMap h] m [idx l] h :when (> (count l) 1)]
+                  [[kind (.get ids obj) (long idx)] (mapv (fn [[u i]] [(.get oids u) (long i)]) l)]))]
+      (into (sorted-map) (concat (out :op oids res) (out :block bids args))))))
+
+(def ^:private orders-seen
+  "The text check's count of the passing sections whose bytes carry use-list orders, and of the values ordered in them."
+  [(java.util.concurrent.atomic.AtomicLong.) (java.util.concurrent.atomic.AtomicLong.)])
+
+(defn orders-difference
+  "Where two use-orders maps differ: nil, or `N of M values (first KEY: A against B)`."
+  [a b]
+  (let [ks (distinct (concat (keys a) (keys b)))
+        bad (filterv #(not= (get a %) (get b %)) ks)]
+    (when (seq bad)
+      (let [k (first bad)]
+        (str (count bad) " of " (count ks) " values (first " (pr-str k) ": " (pr-str (get a k)) " against " (pr-str (get b k)) ")")))))
+
+(defn- minstd-shuffle
+  "A permutation of (range n) by Fisher-Yates over minstd_rand0 (16807 x mod 2^31-1), state in `st` (a long-array): the
+  simulated -test-verify-uselistorder's own (its verdict does not depend on which permutation; libstdc++'s std::shuffle
+  is not ported)."
+  [^longs st ^long n]
+  (let [a (long-array (range n))]
+    (loop [i (dec n)]
+      (when (pos? i)
+        (aset st 0 (mod (* 16807 (aget st 0)) 2147483647))
+        (let [j (mod (aget st 0) (inc i)) t (aget a i)]
+          (aset a i (aget a (int j))) (aset a (int j) t))
+        (recur (dec i))))
+    (vec a)))
+
+(defn shuffled-orders
+  "The parse's use-lists of every value of two uses or more (use-orders), each shuffled as shuffleUseList does (the use
+  at position i to position p[i]) by minstd-shuffle seeded `seed`, the values in their keys' order."
+  [forms ^long seed]
+  (let [st (long-array [(let [x (mod seed 2147483647)] (if (zero? x) 1 x))])]
+    (into (sorted-map) (for [[k l] (use-orders forms nil)]
+                         (let [p (minstd-shuffle st (count l)) a (object-array (count l))]
+                           (doseq [[i x] (map-indexed vector l)] (aset a (int (nth p i)) x))
+                           [k (vec a)])))))
+
+(defn verify-uselistorder
+  "mlir-opt's -test-verify-uselistorder (test/lib/IR/TestUseListOrders.cpp) on a section's forms: every value of two uses
+  or more has its in-memory use-list (the parse's) shuffled (shuffleUseList: the use at position i to position p[i], p
+  minstd-shuffle's, seeded by rng-seed, default 1), the module written at version 3 and read back (when that round trip
+  fails, the pass fails unless the original's round trip at version 2 fails too: then it does nothing), and each value's
+  use-list read back must be the shuffled one. nil, or the pass's error."
+  [forms ^long seed]
+  (let [shuffled (shuffled-orders forms seed)
+        w (write-bc forms nil {:version 3 :memory-orders shuffled})
+        back (when (:bytes w) (read-bc (:bytes w) {:allow-unregistered true}))
+        ;; doRoundtripToBytecode at version 2 of the original module: written and read back
+        v2-ok? (fn [] (let [w2 (write-bc forms nil {:version 2})]
+                        (boolean (and (:bytes w2) (not (:error (read-bc (:bytes w2) {:allow-unregistered true})))))))]
+    (if (or (nil? back) (:error back))
+      (when (v2-ok?) (str "the round trip at version 3 fails: " (or (:error w) (:error back))))
+      (let [got (use-orders (:forms back) (:layer back))]
+        (when-let [k (first (filter #(not= (get shuffled %) (get got %)) (sort (keys shuffled))))]
+          (str "found use-list order mismatch for value " (pr-str k)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the .ae text of a bytecode file
+
+(defn ae-text
+  "A bytecode file's `.ae` text: arbace.repr.mlir's layout (one section), the header's format :bytecode, the layer in the
+  last line."
+  ^String [forms layer]
+  (let [s (m/ae-text [forms] nil)]
+    (str (str/replace-first s "{:format :text" "{:format :bytecode")
+         "#_" (pr-str (list 'mlir/layer layer)) "\n")))
+
+(defn read-ae
+  "An `.ae` text's forms (its sections' forms joined: bytecode holds one section) and its layer."
+  [^String s]
+  (let [[sections lay] (m/read-ae s)] [(vec (apply concat sections)) lay]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the .mlirbc files' round trip
+
+(defn roundtrip-file
+  "One `.mlirbc` file's round trip: read; written back (bytes); its generic print read again (print: the same forms) and
+  that text written with the layer (text-bytes: the same bytes). Returns [ID RESULT REASON] and the read's facts."
+  [^String root ^String f opts]
+  (let [bs (slurp-bytes (str root "/" f))
+        id (str "mlirbc/" f)
+        r (read-bc bs {:allow-unregistered true})]
+    (if (:error r)
+      {:row [id :fail (str (if (:refuse r) "refused: " "read error: ") (:error r))] :read r}
+      (let [w (write-bc (:forms r) (:layer r) {})
+            bytes-r (cond (:error w) (str "write error: " (:error w))
+                          (first-diff bs (:bytes w)) (str "bytes differ at " (first-diff bs (:bytes w)) " (" (alength bs) " read, "
+                                                         (alength ^bytes (:bytes w)) " written)"))
+            text (p/section-text (:forms r))
+            back (m/read-section text)
+            print-r (cond (:custom back) (str "print: custom " (pr-str (:custom back)))
+                          (:error back) (str "print: read error " (pr-str (:error back)))
+                          ;; the same forms, or the same IR (a dialect symbol the bytecode keeps opaque, read again in the
+                          ;; dialect's own form: one attribute)
+                          (= (asm/normalize (:forms r)) (asm/normalize (:forms back))) nil
+                          :else (let [a (normal-form (first (filter op? (:forms r))) true)
+                                      b (normal-form (first (filter op? (:forms back))) true)]
+                                  (when-not (= a b) (str "print: other forms (" (first-difference a b) ")"))))
+            tw (when-not print-r (write-bc (:forms back) (:layer r) {}))
+            text-r (when tw (cond (:error tw) (str "text-bytes: write error: " (:error tw))
+                                  (first-diff bs (:bytes tw)) (str "text-bytes: differ at " (first-diff bs (:bytes tw)))))
+            ;; 633-L16: the file's use-lists (sortUseListOrder over its orders) are the parse's of its forms (the pin's files
+            ;; were written by mlir-opt straight from a text)
+            v (:version (:layer r))
+            [parse-u file-u] (when (and v (>= (long v) io/k-use-list-ordering))
+                               [(use-orders (:forms r) nil) (use-orders (:forms r) (:layer r))])
+            uses-r (when-let [d (when file-u (orders-difference parse-u file-u))]
+                     (str "use-lists: the parse's differ from the file's: " d))
+            reasons (remove nil? [bytes-r print-r text-r uses-r])]
+        {:row [id (if (empty? reasons) :pass :fail) (str/join "; " reasons)]
+         :read r
+         :uses (when file-u {:values (count (distinct (concat (keys parse-u) (keys file-u))))
+                             :ordered (count (:uselists (:layer r)))})}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; lit's RUN lines, with mlir-opt simulated
+
+(defn run-lines
+  "A test's RUN lines as lit reads them: [{:line L :cmd TEXT}], a line ending in `\\` continued by the next RUN line."
+  [^String text]
+  (let [lines (str/split-lines text)
+        out (java.util.ArrayList.)]
+    (loop [i 0 cur nil start 0]
+      (if (>= i (count lines))
+        (when cur (.add out {:line start :cmd cur}))
+        (let [^String l (nth lines i)
+              k (.indexOf l "RUN:")]
+          (if (neg? k)
+            (recur (inc i) cur start)
+            (let [body (str/trim (subs l (+ k 4)))
+                  cont (.endsWith body "\\")
+                  body (if cont (str/trim (subs body 0 (dec (count body)))) body)
+                  joined (if cur (str cur " " body) body)
+                  st (if cur start (inc i))]
+              (if cont
+                (recur (inc i) joined st)
+                (do (.add out {:line st :cmd joined}) (recur (inc i) nil 0))))))))
+    (vec out)))
+
+(defn- tokenize
+  "A RUN command's words: quotes removed (a quoted part kept whole), `|`, `&&` and `2>&1` words of their own."
+  [^String s]
+  (let [out (java.util.ArrayList.) sb (StringBuilder.) n (count s)
+        flush! (fn [] (when (pos? (.length sb)) (.add out (.toString sb)) (.setLength sb 0)))]
+    (loop [i 0 q nil]
+      (when (< i n)
+        (let [c (.charAt s i)]
+          (cond
+            q (if (= c (char q)) (recur (inc i) nil) (do (.append sb c) (recur (inc i) q)))
+            (or (= c \") (= c \')) (recur (inc i) c)
+            (Character/isWhitespace c) (do (flush!) (recur (inc i) nil))
+            (and (= c \&) (< (inc i) n) (= \& (.charAt s (inc i)))) (do (flush!) (.add out "&&") (recur (+ i 2) nil))
+            (= c \|) (do (flush!) (.add out "|") (recur (inc i) nil))
+            :else (do (.append sb c) (recur (inc i) nil))))))
+    (flush!)
+    (vec out)))
+
+(defn- subst [^String tok ^String test-path]
+  (let [dir (.getParent (java.io.File. test-path))]
+    (-> tok (str/replace "%s" test-path) (str/replace "%S" dir) (str/replace "%p" dir))))
+
+(defn- arg-of
+  "The value of `-name=V`, `--name=V` or `-name V` among args, nil when absent."
+  [args ^String nm]
+  (or (some (fn [^String a] (let [a2 (str/replace-first a #"^--" "-")]
+                              (when (.startsWith ^String a2 (str "-" nm "=")) (subs a2 (+ 2 (count nm))))))
+            args)
+      (second (drop-while (fn [^String a] (not= (str/replace-first a #"^--" "-") (str "-" nm))) args))))
+
+(defn- has-flag? [args ^String nm] (some (fn [^String a] (= (str/replace-first a #"^--" "-") (str "-" nm))) args))
+
+(def ^:private known-opts
+  #{"allow-unregistered-dialect" "emit-bytecode" "emit-bytecode-version" "emit-bytecode-producer" "mlir-print-local-scope"
+    "o" "split-input-file" "elide-resource-data-from-bytecode" "verify-roundtrip" "mlir-print-op-generic"
+    ;; L7 (633-L16): the use-list orders' test pass, and -verify-diagnostics over a text that expects none
+    "test-verify-uselistorder" "verify-diagnostics"})
+
+(defn- read-input
+  "mlir-opt's input: the bytes (a file of the pin, or one the pipeline wrote) or stdin."
+  [path fs stdin]
+  (cond (nil? path) stdin
+        (contains? fs path) (get fs path)
+        :else (slurp-bytes path)))
+
+(defn- text-diag ^String [^String file r ^long base-line]
+  (if (:custom r)
+    (str file ":" (+ base-line (long (:line (:custom r) 0))) ":" (:col (:custom r) 0) ": error: custom: " (pr-str (:custom r)) "\n")
+    (let [{:keys [line col msg]} (:error r)]
+      (str file ":" (+ base-line (long (or line 0))) ":" (or col 0) ": error: " msg "\n"))))
+
+(declare verify-roundtrip unnamed)
+
+(defn mlir-opt
+  "mlir-opt simulated for test/Bytecode's RUN lines: the input (bytecode by its magic, else MLIR text, split with
+  -split-input-file) read, then written as bytecode (-emit-bytecode, -emit-bytecode-version, -emit-bytecode-producer,
+  -elide-resource-data-from-bytecode) or printed (opt-print), to -o's file or stdout. --verify-roundtrip: first each section
+  written to bytecode and read back to its normal form. Returns {:exit :out BYTES :err TEXT :fs FS}, or {:unsupported OPT}."
+  [args fs ^bytes stdin]
+  (let [opts (keep (fn [^String a] (when (.startsWith a "-") (str/replace (first (str/split (str/replace-first a #"^--?" "") #"=")) "_" "-"))) args)
+        bad (first (remove known-opts opts))
+        o-val (arg-of args "o")
+        pos (remove (fn [^String a] (or (.startsWith a "-") (= a o-val))) args)
+        input (first pos)
+        fname (or input "<stdin>")]
+    (if bad
+      {:unsupported (str "-" bad)}
+      (let [bs (read-input input fs stdin)
+            _ (when (and (has-flag? args "verify-diagnostics") (re-find #"expected-(error|warning|note|remark)" (latin1 bs)))
+                (throw (ex-info "unsupported" {::unsupported "-verify-diagnostics (a text with expected diagnostics)"})))
+            uv (when (some #(re-find #"^--?test-verify-uselistorder" %) args)
+                 (Long/parseLong (or (second (re-find #"rng-seed=(\d+)" (or (arg-of args "test-verify-uselistorder") ""))) "1")))
+            unreg (has-flag? args "allow-unregistered-dialect")
+            emit (has-flag? args "emit-bytecode")
+            wopts (cond-> {}
+                    (arg-of args "emit-bytecode-version") (assoc :version (Long/parseLong (arg-of args "emit-bytecode-version")))
+                    (arg-of args "emit-bytecode-producer") (assoc :producer (arg-of args "emit-bytecode-producer"))
+                    (has-flag? args "elide-resource-data-from-bytecode") (assoc :elide-resource-data true))
+            ;; the sections read: [{:forms :layer} or {:diag TEXT}]
+            sections (if (bytecode? bs)
+                       (let [r (read-bc bs {:allow-unregistered unreg})]
+                         [(if (:error r) {:diag (diag-text fname r)} r)])
+                       (let [s (latin1 bs)
+                             marker (when (has-flag? args "split-input-file") m/default-marker)
+                             secs (:sections (m/split s marker))]
+                         (mapv (fn [[a b]]
+                                 (let [r (m/read-section (subs s a b))
+                                       base (count (re-seq #"\n" (subs s 0 a)))]
+                                   (if (:forms r) r {:diag (text-diag fname r base)})))
+                               secs)))
+            results (mapv (fn [sec]
+                            ;; MlirOptMain.cpp's performActions: the round trip verified after the parse, then the output as
+                            ;; without it (L2: it printed nothing before, the RUN lines checked then not reading it)
+                            (let [v (when (and (not (:diag sec)) (has-flag? args "verify-roundtrip")) (verify-roundtrip (:forms sec)))
+                                  ue (when (and uv (not (:diag sec))) (verify-uselistorder (:forms sec) uv))]
+                            (cond
+                              (:diag sec) sec
+                              (and v (not (:ok v))) {:diag (str fname ":0:0: error: " (:why v) "\n")}
+                              ue {:diag (str fname ":0:0: error: " ue "\n")}
+                              ;; what mlir-opt holds in memory of a bytecode input: its use-list orders and its ranges; the
+                              ;; version, the producer and the dialects' versions are the writer's config, not the input's
+                              emit (let [w (write-bc (:forms sec) (when (bytecode? bs) (select-keys (:layer sec) [:uselists :ranges])) wopts)]
+                                     (if (:bytes w) {:bytes (:bytes w)} {:diag (str "<stdin>:0:0: error: " (:error w) "\n")}))
+                              ;; mlir-opt prints the IR it holds, which keeps no value or block name of a text input
+                              ;; (the printer numbers them): a text section's forms printed as read back from their
+                              ;; bytecode, which carries none (L3)
+                              :else {:text (opt-print (if (bytecode? bs) (:forms sec) (unnamed (:forms sec)))
+                                                      (has-flag? args "mlir-print-op-generic")
+                                                      {:local-scope? (has-flag? args "mlir-print-local-scope")})})))
+                          sections)
+            err (apply str (keep :diag results))
+            out (if emit
+                  (let [b (java.io.ByteArrayOutputStream.)] (doseq [r results :when (:bytes r)] (.write b ^bytes (:bytes r) 0 (alength ^bytes (:bytes r)))) (.toByteArray b))
+                  (latin1-bytes (str/join (str m/default-marker "\n") (keep :text results))))]
+        (if (and o-val (empty? err))
+          {:exit 0 :out (byte-array 0) :err "" :fs (assoc fs o-val out)}
+          {:exit (if (seq err) 1 0) :out out :err err :fs fs})))))
+
+(defn- unnamed
+  "A text section's forms without the text's value and block names: written to bytecode and read back, its resources
+  with it (the forms themselves when the writer refuses them)."
+  [forms]
+  (let [w (try (write-bc forms nil {}) (catch Throwable _ nil))
+        back (when (:bytes w) (read-bc (:bytes w) {:allow-unregistered true}))]
+    (if (and back (not (:error back)) (:forms back))
+      (:forms back)
+      forms)))
+
+(defn verify-roundtrip
+  "mlir-opt's --verify-roundtrip for the bytecode half: the section written to bytecode and read back to the same normal
+  form (entries: MLIR's identity of attributes, types and locations)."
+  [forms]
+  (let [root (bw/root-form (bw/resolve-aliases forms))
+        w (write-bc forms nil {})]
+    (if-not (:bytes w)
+      {:ok false :why (str "bytecode roundtrip: " (:error w))}
+      (let [back (read-bc (:bytes w) {:allow-unregistered true})]
+        (if (:error back)
+          {:ok false :why (str "bytecode roundtrip: read back: " (:error back))}
+          (let [a (normal-form root true)
+                b (binding [bw/*ranges* (set (:ranges (:layer back)))] (normal-form (first (filter op? (:forms back))) true))]
+            (if (= a b) {:ok true} {:ok false :why (str "bytecode roundtrip: " (first-difference a b))})))))))
+
+(defn- lit-tool
+  "A stage run by P3's port in arbace.mlir.lit.tools (cmp, llvm-strings; L7): `f` called as lit's shell calls it, a file the
+  pipeline wrote (`fs`, not on disk) given as `-` with its bytes on stdin. {:unsupported WHAT} when two such files, or one
+  and a piped stdin, are named, or the port refuses the form."
+  [f words fs ^bytes stdin test-path]
+  (let [mem (filterv #(contains? fs %) (rest words))
+        piped (pos? (alength stdin))]
+    (if (or (> (count mem) 1) (and (seq mem) piped))
+      {:unsupported (str (first words) " of " (count mem) " files the pipeline wrote" (when piped " and a piped stdin"))}
+      (try
+        (let [r (f {:stdin (if (seq mem) (get fs (first mem)) stdin)
+                    :cwd (.getParent (java.io.File. ^String test-path))}
+                   (mapv #(if (= % (first mem)) "-" %) words))]
+          {:exit (:exit r) :out (:stdout r) :err (latin1 (:stderr r)) :fs fs})
+        (catch arbace.lang.ExceptionInfo e
+          (if-let [w (:refused (ex-data e))] {:unsupported w} (throw e)))))))
+
+(def ^:dynamic *trace* "When true, each stage's words, exit, output and errors are printed (bin/repr-mlir bytecode check runs --trace)." false)
+
+;; the by-hand oracle's input: REPR_MLIR_BC_FC_KEEP=DIR keeps each FileCheck stage's input and words (DIR/NAME.K.in,
+;; NAME.K.args: the words, then this FileCheck's exit), for another FileCheck to judge by hand; never in a verdict
+(def ^:private fc-kept (atom 0))
+(defn- keep-filecheck! [args ^bytes stdin exit test-path]
+  (when-let [d (System/getenv "REPR_MLIR_BC_FC_KEEP")]
+    (let [k (swap! fc-kept inc)
+          base (str d "/" (.getName (java.io.File. (str test-path))) "." k)]
+      (.mkdirs (java.io.File. ^String d))
+      (with-open [o (java.io.FileOutputStream. (str base ".in"))] (.write o ^bytes (or stdin (byte-array 0))))
+      (spit (str base ".args") (str (str/join "\n" args) "\n" "exit " exit "\n")))))
+
+(defn- run-stage
+  "One stage of a pipeline: {:exit :out :err :fs} or {:unsupported WHAT}."
+  [words fs ^bytes stdin test-path]
+  (let [[cmd & args] words]
+    (case cmd
+      "mlir-opt" (try (mlir-opt (vec args) fs stdin)
+                      (catch arbace.lang.ExceptionInfo e
+                        (if-let [u (::unsupported (ex-data e))] {:unsupported u} (throw e))))
+      "FileCheck" (let [r (fc/run (vec args) {:stdin (latin1 stdin)})]
+                    (keep-filecheck! args stdin (:exit r) test-path)
+                    {:exit (:exit r) :out (latin1-bytes (str (:stdout r))) :err (str (:stderr r)) :fs fs})
+      ;; cmp and llvm-strings: P3's ports (L7)
+      "cmp" (lit-tool lt/tool-cmp words fs stdin test-path)
+      "llvm-strings" (lit-tool lt/tool-llvm-strings words fs stdin test-path)
+      "diff" (let [[a b] (remove #(.startsWith ^String % "-") args)
+                   ga (read-input a fs nil) gb (read-input b fs nil)
+                   same (and ga gb (java.util.Arrays/equals ^bytes ga ^bytes gb))]
+               {:exit (if same 0 1) :out (byte-array 0) :err (if same "" (str cmd ": " a " " b " differ\n")) :fs fs})
+      {:unsupported cmd})))
+
+(defn run-command
+  "A RUN command run as lit's shell runs it (pipefail: a pipeline fails when a stage fails; `not` inverts a stage;
+  `2>&1` sends a stage's errors down the pipe): {:exit :reason :fs} or {:unsupported WHAT}. `fs` the files earlier RUN
+  lines of the test wrote (lit's %t is one path for the test's lines)."
+  ([cmd test-path] (run-command cmd test-path {}))
+  ([^String cmd ^String test-path fs0]
+  (let [words (mapv #(subst % test-path) (tokenize cmd))
+        seqs (remove empty? (partition-by #(= "&&" %) words))
+        seqs (remove #(= ["&&"] %) seqs)]
+    (loop [ss seqs fs fs0]
+      (if (empty? ss)
+        {:exit 0 :fs fs}
+        (let [stages (remove #(= ["|"] %) (partition-by #(= "|" %) (first ss)))
+              res (loop [st stages stdin (byte-array 0) fs fs status 0 reason nil]
+                    (if (empty? st)
+                      {:exit status :reason reason :fs fs}
+                      (let [w (vec (first st))
+                            neg (= "not" (first w))
+                            w (if neg (vec (rest w)) w)
+                            merge-err (some #{"2>&1"} w)
+                            w (vec (remove #{"2>&1"} w))
+                            r (run-stage w fs stdin test-path)
+                            _ (when *trace*
+                                (println (str "$ " (str/join " " w) "  => exit " (:exit r) (when (:unsupported r) (str " unsupported " (:unsupported r)))))
+                                (when-let [o ^bytes (:out r)] (when (pos? (alength o)) (println (str "--- stdout\n" (let [t (latin1 o)] (if (bytecode? o) (str "<bytecode " (alength o) " bytes>") t))))))
+                                (when (seq (:err r)) (println (str "--- stderr\n" (:err r)))))]
+                        (if (:unsupported r)
+                          {:unsupported (:unsupported r)}
+                          (let [ok (if neg (not (zero? (long (:exit r)))) (zero? (long (:exit r))))
+                                out (if merge-err
+                                      (let [b (java.io.ByteArrayOutputStream.) e (latin1-bytes (:err r)) o ^bytes (:out r)]
+                                        (.write b e 0 (alength e)) (.write b o 0 (alength o)) (.toByteArray b))
+                                      (:out r))
+                                why (when-not ok
+                                      (str (first w) (if neg " succeeded" " failed")
+                                           (let [e (str/trim (str (:err r)))]
+                                             (when (seq e) (str ": " (first (str/split-lines e)))))))]
+                            (recur (rest st) out (:fs r) (if ok status 1) (or reason why)))))))]
+          (cond (:unsupported res) res
+                (not (zero? (long (:exit res)))) res
+                :else (recur (rest ss) (:fs res)))))))))
+
+(defn run-file-rows
+  "The rows of one test file's RUN lines: [ID RESULT REASON], ID `run/FILE:LINE`, the reason's paths relative to `root`."
+  [^String root ^String f]
+  (let [path (str root "/" f)
+        text (m/slurp-latin1 path)]
+    (loop [ls (run-lines text) fs {} out []]
+      (if (empty? ls)
+        out
+        (let [{:keys [line cmd]} (first ls)
+              id (str "run/" f ":" line)
+              r (try (run-command cmd path fs)
+                     (catch Throwable e {:exit 1 :reason (str "error: " (.getMessage e))}))
+              row (cond (:unsupported r) [id :fail (str "unsupported: " (:unsupported r))]
+                        (zero? (long (:exit r))) [id :pass ""]
+                        ;; the pin's paths relative to its mlir/test (L2: the record the same on every checkout)
+                        :else [id :fail (str/replace (str (:reason r)) (str root "/") "")])]
+          (recur (rest ls) (or (:fs r) fs) (conj out row)))))))
+
+(def llvm-run-files
+  "The LLVM dialect's tests whose RUN lines run the bytecode (`--verify-roundtrip`; L2, LLVMDialectBytecode.td's)."
+  ["Dialect/LLVMIR/alias.mlir" "Dialect/LLVMIR/bytecode.mlir" "Dialect/LLVMIR/debuginfo.mlir" "Dialect/LLVMIR/ifunc.mlir"
+   "Dialect/LLVMIR/indirectbr.mlir" "Dialect/LLVMIR/mmra.mlir" "Dialect/LLVMIR/ptr.mlir" "Dialect/LLVMIR/roundtrip.mlir"])
+
+(def other-run-files
+  "The pin's other tests whose RUN lines run the bytecode (`-emit-bytecode` or `--verify-roundtrip`; L3): the native
+  properties' own (IR/properties-bytecode-roundtrip.mlir, the ptr dialect's ops), quant's encodings, math's and SMT's."
+  ["Dialect/Math/ops.mlir" "Dialect/Ptr/ops.mlir" "Dialect/Quant/Bytecode/types.mlir" "Dialect/SMT/array.mlir"
+   "Dialect/SMT/basic.mlir" "Dialect/SMT/bitvectors.mlir" "Dialect/SMT/integers.mlir" "IR/properties-bytecode-roundtrip.mlir"])
+
+(defn run-test-files
+  "The test files whose RUN lines the check runs: every `.mlir` under test/Bytecode and test/Dialect/Builtin/Bytecode, the
+  LLVM dialect's of `llvm-run-files` and (L3) the others of `other-run-files`."
+  [^String root]
+  (let [out (java.util.ArrayList.)]
+    (doseq [d ["Bytecode" "Dialect/Builtin/Bytecode"]]
+      (letfn [(walk [^java.io.File f]
+                (if (.isDirectory f)
+                  (doseq [c (.listFiles f)] (walk c))
+                  (when (.endsWith (.getName f) ".mlir") (.add out (rel root (.getPath f))))))]
+        (walk (java.io.File. (str root "/" d)))))
+    (-> (vec (sort out)) (into llvm-run-files) (into other-run-files))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; text written to bytecode and read back
+
+(defn- resource-map
+  "The forms' file metadata resources: {[GROUP DIALECT-OR-NAME KEY] VALUE}."
+  [forms]
+  (into {} (for [x forms :when (and (seq? x) (= 'file-metadata (first x)))
+                 [g gs] (second x) [d entries] gs [k v] entries]
+             [[(name g) (name d) (name k)] v])))
+
+(defn- referenced-resources
+  "The dialect resources the forms reference: #{[DIALECT KEY]} (dense_resource's handles, a dialect attribute's,
+  bytecode-dialects/resource-refs)."
+  [forms]
+  (set (for [x (tree-seq coll? seq forms)
+             r (cond (and (seq? x) (= 'dense-resource (first x)) (string? (second x))) [["builtin" (second x)]]
+                     (and (seq? x) (#{'dialect-attr 'opaque-attr} (first x))) (try (bd/resource-refs x) (catch Throwable _ nil))
+                     :else nil)]
+         r)))
+
+(defn resources-difference
+  "What the resources read back lack or change (L4), nil when none: as mlir-opt writes them, each dialect resource read
+  back the text's (the same value: the alignment and the data), each one the IR references and the text gives read back
+  (the unreferenced dropped: IRNumbering numbers the referenced alone), every external resource kept."
+  [forms back-forms]
+  (let [a (resource-map forms) b (resource-map back-forms) refs (referenced-resources back-forms)]
+    (or (first (for [[k v] b :when (not= v (get a k))] (str "the resource " (pr-str k) " read back as " (pr-str v))))
+        (first (for [[[g d r :as k] v] a
+                     :when (and (not (contains? b k))
+                                (or (= "external_resources" g) (and (= "dialect_resources" g) (contains? refs [d r])))
+                                (not (and (string? v) (= "0x" v))))]
+                 (str "the resource " (pr-str k) " is not read back"))))))
+
+(defn text-row
+  "One section's text read, written to bytecode (version `v`), read back: the same normal form (entries) and resources
+  (resources-difference), and written again to the same bytes. nil when the text does not read (the read level's)."
+  [^String id ^String text v]
+  (let [r (m/read-section text)]
+    (when (:forms r)
+      (try
+        (let [root (bw/root-form (bw/resolve-aliases (:forms r)))
+              w (write-bc (:forms r) nil {:version v})]
+          (cond
+            ;; DECISION 633-L17: a use of a value no definition it can see names is IR mlir-opt rejects (its parser's `use of
+            ;; undeclared SSA value name`, AsmParser/Parser.cpp's finalize, or, when a region the use cannot see defines the
+            ;; name, its verifier's `null operand found` or dominance error, IR/Verifier.cpp): no bytecode on either side
+            (= :undefined-value (:what (:refuse w)))
+            [id :rejected (str "mlir-opt rejects the text: " (:name (:refuse w))
+                               (if (:defined-elsewhere (:refuse w))
+                                 " is defined only where its use cannot see it (its verifier: a null operand or a use its definition does not dominate)"
+                                 " is never defined (its parser: use of undeclared SSA value name)")
+                               "; ours refuses too")]
+            (:refuse w) [id :fail (str "refused: " (:error w))]
+            (:error w) [id :fail (str "write error: " (:error w))]
+            :else
+            (let [back (read-bc (:bytes w) {:allow-unregistered true})]
+              (if (:error back)
+                [id :fail (str "read back: " (:error back))]
+                (let [a (normal-form root true)
+                      ;; the read's forms with its layer's ranges (a FileLineColRange that prints as a FileLineColLoc)
+                      b (binding [bw/*ranges* (set (:ranges (:layer back)))] (normal-form (first (filter op? (:forms back))) true))
+                      w2 (write-bc (:forms back) (:layer back) {})]
+                  (cond (not= a b) [id :fail (str "forms differ: " (first-difference a b))]
+                        (resources-difference (:forms r) (:forms back)) [id :fail (str "resources differ: " (resources-difference (:forms r) (:forms back)))]
+                        ;; 633-L16: the use-lists the parse leaves, written and read back as MLIR's reader leaves them
+                        (and (>= (long (or v 6)) io/k-use-list-ordering)
+                             (orders-difference (use-orders (:forms r) nil) (use-orders (:forms back) (:layer back))))
+                        [id :fail (str "use-list orders differ: " (orders-difference (use-orders (:forms r) nil) (use-orders (:forms back) (:layer back))))]
+                        ;; the writer's model against P3's derivation of the same order (-mlir-print-value-users)
+                        (orders-difference (use-orders (:forms r) nil) (printer-orders (:forms r)))
+                        [id :fail (str "use-lists differ from the printer's: " (orders-difference (use-orders (:forms r) nil) (printer-orders (:forms r))))]
+                        (:error w2) [id :fail (str "written again: " (:error w2))]
+                        (first-diff (:bytes w) (:bytes w2)) [id :fail (str "written again: bytes differ at " (first-diff (:bytes w) (:bytes w2)))]
+                        :else (do (when-let [u (seq (:uselists (:layer back)))]
+                                    (.incrementAndGet ^java.util.concurrent.atomic.AtomicLong (first orders-seen))
+                                    (.addAndGet ^java.util.concurrent.atomic.AtomicLong (second orders-seen) (reduce + 0 (map (comp count val) u))))
+                                  [id :pass ""])))))))
+        (catch arbace.lang.ExceptionInfo e
+          (let [d (ex-data e)]
+            (if (:bc/refuse d)
+              [id :fail (str "refused: " (.getMessage e))]
+              [id :fail (str "error: " (.getMessage e))])))
+        (catch Throwable e [id :fail (str "error: " (.getMessage e))])))))
+
+(defn file-sections
+  "A test file's sections as lit's -split-input-file splits it: [[ID TEXT] ...], ID `FILE#N`."
+  [^String root ^String f]
+  (let [s (m/slurp-latin1 (str root "/" f))
+        {:keys [sections]} (m/split s (m/split-marker s))]
+    (vec (map-indexed (fn [i [a b]] [(str f "#" i) (subs s a b)]) sections))))
+
+(defn- pmap-rows
+  "f over xs on `threads` threads, the results in order."
+  [f xs ^long threads]
+  (if (<= threads 1)
+    (mapv f xs)
+    (let [ex (Executors/newFixedThreadPool (int threads))]
+      (try
+        (let [futs (mapv (fn [x] (.submit ex ^Callable (fn [] (f x)))) xs)]
+          (mapv (fn [^Future fu] (.get fu)) futs))
+        (finally (.shutdown ex))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; records, classes and controls
+
+(defn read-edn [^String path]
+  (let [f (java.io.File. path)]
+    (when (.exists f) (binding [*read-eval* false] (read-string (slurp path))))))
+
+(defn classify
+  "A non-pass row's class (goi's format): the first class naming its ID in :ids, else the first whose :match finds
+  \"RESULT REASON\"; nil when none."
+  [classes [id result reason]]
+  (let [s (str (name result) " " reason)]
+    (or (first (filter #(some #{id} (:ids %)) classes))
+        (first (filter (fn [c] (some #(re-find % s) (:match c))) classes)))))
+
+(def results-header
+  (str ";; repr/mlir's bytecode level (bin/repr-mlir bytecode; doc/mlir/BYTECODE.md; ML7): one row a check, [ID RESULT REASON].\n"
+       ";; mlirbc/FILE: the `.mlirbc` read, written back byte for byte, its generic print read again to the same forms and that\n"
+       ";; text written to the same bytes (bin/repr-mlir bytecode roundtrip). run/FILE:LINE: a RUN line of test/Bytecode,\n"
+       ";; test/Dialect/Builtin/Bytecode, the LLVM dialect's --verify-roundtrip tests (arbace.repr.mlir.bytecode/llvm-run-files) or\n"
+       ";; the pin's other bytecode tests (other-run-files)\n"
+       ";; run as lit runs it, mlir-opt simulated by the reader, the writer and the canonical print,\n"
+       ";; FileCheck by arbace.filecheck (the line's own verdict). text/CORPUS/FILE#N (text-vN/... at version N): the section's text\n"
+       ";; written to bytecode and read back to the same normal form, and written again to the same bytes (bin/repr-mlir bytecode\n"
+       ";; check; since L7 also its use-lists, 633-L16; :rejected: a text mlir-opt rejects and our writer refuses alike, 633-L17).\n"
+       ";; Classes in test/mlir/divergences-bytecode.edn. Written by `bin/repr-mlir bytecode roundtrip|check --record`.\n"
+       ";; Read with the Clojure reader.\n"))
+
+(defn write-results
+  "The record with the run's rows in place of its rows of the same kinds (`kinds` ID prefixes; a map {:pre P :re R}: a
+  partial run's, the rows whose ID less P the pattern finds), sorted by ID."
+  [^String path rows kinds]
+  (let [old (or (read-edn path) [])
+        keep-old (if (map? kinds)
+                   (let [^String pre (:pre kinds)]
+                     (remove (fn [[^String id]] (and (.startsWith id pre) (re-find (:re kinds) (subs id (count pre))))) old))
+                   (remove (fn [[id]] (some #(.startsWith ^String id ^String %) kinds)) old))
+        all (sort-by first (concat keep-old rows))]
+    (m/spit-latin1 path (str results-header "[\n" (apply str (map #(str (pr-str %) "\n") all)) "]\n"))))
+
+(defn judge
+  "The run's rows against the record and the classes: {:fails [...] :lines [...]}: a row that passed and fails now, a
+  row whose result differs from the record's, a non-pass row in no class."
+  [rows ^String results-path ^String classes-path]
+  (let [rec (into {} (map (fn [[id r why]] [id [r why]]) (or (read-edn results-path) [])))
+        classes (or (read-edn classes-path) [])
+        fails (java.util.ArrayList.)]
+    (doseq [[id r why :as row] rows]
+      (let [[r0 why0] (get rec id)]
+        (cond
+          (nil? r0) (.add fails (str "new row (not in the record): " (pr-str row)))
+          (not= [r0 why0] [r why]) (.add fails (str "was " (pr-str [r0 why0]) ", now " (pr-str [r why]) ": " id))))
+      (when (and (not (#{:pass :rejected} r)) (nil? (classify classes row)))
+        (.add fails (str "unclassed: " (pr-str row)))))
+    (vec fails)))
+
+(defn summary [rows]
+  (let [by (group-by (fn [[id]] (first (str/split id #"/"))) rows)]
+    (str/join "\n" (for [[k xs] (sort-by key by)]
+                     (let [rej (count (filter #(= :rejected (second %)) xs))]
+                       (str k ": " (count (filter #(= :pass (second %)) xs)) " of " (count xs) " pass"
+                            ;; 633-L17: sections mlir-opt rejects and our writer refuses alike
+                            (when (pos? rej) (str ", " rej " rejected by mlir-opt and by ours"))))))))
+
+;; controls
+
+(defn control-result
+  "A control's or check's outcome: :same or :differs. Kinds: :bytes (the subject `.mlirbc` read and written, against the
+  reference file's bytes), :print (the subject's generic print read back, against the reference's forms), :text (the
+  subject section's text written (at :version, default 6) and read back, against the reference section's normal form and
+  resources), :filecheck (the reference
+  input through `not? mlir-opt FILE 2>&1 | FileCheck CHECK-FILE --check-prefix=P`: :same when it passes), :version (the
+  writer at :version: :same when it writes), :run (the RUN lines of the test :test as the check runs them: :same when
+  every one passes). Any kind with :rounding runs with arbace.repr.mlir.apfloat/*rounding* bound to it."
+  [^String root c]
+  (case (:kind c)
+    :bytes (let [r (read-bc (slurp-bytes (str root "/" (:subject c))) {:allow-unregistered true})
+                 w (write-bc (:forms r) (:layer r) {})]
+             (if (and (:bytes w) (nil? (first-diff (:bytes w) (slurp-bytes (str root "/" (:reference c)))))) :same :differs))
+    :print (let [r (read-bc (slurp-bytes (str root "/" (:subject c))) {:allow-unregistered true})
+                 ref (read-bc (slurp-bytes (str root "/" (:reference c))) {:allow-unregistered true})
+                 back (m/read-section (p/section-text (:forms r)))]
+             (if (and (:forms back) (= (asm/normalize (:forms back)) (asm/normalize (:forms ref)))) :same :differs))
+    :text (let [sec (fn [^String id] (let [[f i] (str/split id #"#")
+                                            [r f] (if (.startsWith ^String f "samples/") [(str (repo-root) "/test/mlir") (subs f 8)] [root f])]
+                                        (second (nth (file-sections r f) (Long/parseLong i)))))
+                rs (m/read-section (sec (:subject c)))
+                rr (m/read-section (sec (:reference c)))
+                w (write-bc (:forms rs) nil {:version (or (:version c) 6)})
+                back (when (:bytes w) (read-bc (:bytes w) {:allow-unregistered true}))]
+            (if (and (:forms back)
+                     (= (binding [bw/*ranges* (set (:ranges (:layer back)))] (normal-form (first (filter op? (:forms back))) true))
+                        (normal-form (bw/root-form (bw/resolve-aliases (:forms rr))) true))
+                     ;; the resources too (L4): the subject's read back against the reference's
+                     (nil? (resources-difference (:forms rr) (:forms back))))
+              :same :differs))
+    :filecheck (let [cmd (str (when (:not c) "not ") "mlir-opt %S/" (.getName (java.io.File. ^String (:input c)))
+                              (when (:args c) (str " " (:args c))) " 2>&1 | FileCheck %s --check-prefix=" (:prefix c))
+                     ;; the input's directory must be the check file's (RUN lines name their input by %S)
+                     r (run-command (str/replace cmd "%S/" (str (.getParent (java.io.File. (str root "/" (:input c)))) "/"))
+                                    (str root "/" (:check-file c)))]
+                 (if (and (not (:unsupported r)) (zero? (long (:exit r)))) :same :differs))
+    ;; 633-L17: the subject section's text-row has the result :result (:same) or another (:differs)
+    :row (let [[f i] (str/split (:subject c) #"#")
+               [r f] (if (.startsWith ^String f "samples/") [(str (repo-root) "/test/mlir") (subs f 8)] [root f])
+               row (text-row (:subject c) (second (nth (file-sections r f) (Long/parseLong i))) 6)]
+           (if (= (:result c) (second row)) :same :differs))
+    ;; 633-L16: the subject section written (its parse's use-lists, or with :change the first value of two uses or more
+    ;; reversed) and read back, its use-lists against the reference section's parse
+    :uselist (let [sec (fn [^String id] (let [[f i] (str/split id #"#")
+                                               [r f] (if (.startsWith ^String f "samples/") [(str (repo-root) "/test/mlir") (subs f 8)] [root f])]
+                                           (second (nth (file-sections r f) (Long/parseLong i)))))
+                   rs (m/read-section (sec (:subject c)))
+                   rr (m/read-section (sec (:reference c)))
+                   ;; written: the parse's, or :seed's shuffle; with :change the first value's reversed
+                   given (let [o (if (:seed c) (shuffled-orders (:forms rs) (:seed c)) (use-orders (:forms rs) nil))]
+                           (if-let [[k l] (when (:change c) (first o))] (assoc o k (vec (reverse l))) o))
+                   want (if (:reference-seed c) (shuffled-orders (:forms rr) (:reference-seed c)) (use-orders (:forms rr) nil))
+                   w (write-bc (:forms rs) nil {:version (or (:version c) 6) :memory-orders given})
+                   back (when (:bytes w) (read-bc (:bytes w) {:allow-unregistered true}))]
+               (if (and (:forms back) (nil? (orders-difference want (use-orders (:forms back) (:layer back)))))
+                 :same :differs))
+    :version (let [r (read-bc (slurp-bytes (str root "/" (:subject c))) {:allow-unregistered true})
+                   w (write-bc (:forms r) (:layer r) {:version (:version c)})]
+               (if (:bytes w) :same :differs))
+    :run (if (every? #(= :pass (second %)) (run-file-rows root (:test c))) :same :differs)))
+
+(defn run-controls
+  "Each control (an ID starting `_control/`) must differ, each check (`_check/`) be the same: the lines and the failures."
+  [^String root controls]
+  (let [fails (java.util.ArrayList.) lines (java.util.ArrayList.)]
+    (doseq [c controls]
+      (let [v (try (binding [fp/*rounding* (or (:rounding c) fp/*rounding*)
+                                     bl/*broken* (if (:broken c) #{(:broken c)} bl/*broken*)
+                                     bp/*broken* (if (:broken c) #{(:broken c)} bp/*broken*)
+                                     bd/*broken* (if (:broken c) #{(:broken c)} bd/*broken*)
+                                     bq/*broken* (if (:broken c) #{(:broken c)} bq/*broken*)
+                                     bw/*broken* (if (:broken c) #{(:broken c)} bw/*broken*)
+                                     ap/*broken* (if (:printer-broken c) #{(:printer-broken c)} ap/*broken*)
+                                     *ssa-names* (if (= :read (:names c)) false *ssa-names*)
+                                     ap/*broken* (if (:printer-broken c) #{(:printer-broken c)} ap/*broken*)]
+                             (control-result root c))
+                   (catch Throwable e (keyword (str "error: " (.getMessage e)))))
+            check (.startsWith ^String (:id c) "_check/")
+            ok (if check (= v :same) (= v :differs))]
+        (.add lines (str (if ok "" "FAIL: ") (if check "check " "control ") (:id c) ": " (name v)
+                         (when ok (if check ", as it must" ", fails as it must"))))
+        (when-not ok (.add fails (:id c)))))
+    {:lines (vec lines) :fails (vec fails)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the verbs
+
+(defn- arg-val [args ^String k] (second (drop-while #(not= k %) args)))
+
+(defn- finish!
+  "Prints the summary, the judgment and the controls; exits 1 on a failure."
+  [rows opts]
+  (let [{:keys [record results classes kinds controls root]} opts]
+    (println (summary rows))
+    (when record (write-results results rows kinds) (println (str "recorded " (count rows) " rows into " results)))
+    (let [fails (if record
+                  (vec (for [row rows :when (and (not (#{:pass :rejected} (second row))) (nil? (classify (or (read-edn classes) []) row)))]
+                         (str "unclassed: " (pr-str row))))
+                  (judge rows results classes))
+          cr (when controls (run-controls root controls))]
+      (doseq [l (:lines cr)] (println l))
+      (doseq [f fails] (println (str "FAIL: " f)))
+      (let [n (+ (count fails) (count (:fails cr)))]
+        (println (if (zero? n) "bytecode: ok" (str "bytecode: " n " failures")))
+        (when-not (zero? n) (System/exit 1))))))
+
+(defn -main [& args]
+  (let [[verb & more] args
+        flags (set (filter #(.startsWith ^String % "--") more))
+        mlir (arg-val more "--mlir")
+        test-root (when mlir (str mlir "/test"))
+        out (arg-val more "-o")
+        threads (Long/parseLong (or (arg-val more "--threads") "4"))
+        results (or (arg-val more "--results") (str (repo-root) "/test/mlir/bytecode-results.edn"))
+        classes (or (arg-val more "--classes") (str (repo-root) "/test/mlir/divergences-bytecode.edn"))
+        controls-path (or (arg-val more "--controls") (str (repo-root) "/test/mlir/controls-bytecode.edn"))
+        valued #{"--mlir" "-o" "--threads" "--results" "--classes" "--controls" "--version" "--producer" "--list" "--only" "--versions"}
+        files (loop [xs more acc []]
+                (cond (empty? xs) acc
+                      (valued (first xs)) (recur (drop 2 xs) acc)
+                      (.startsWith ^String (first xs) "-") (recur (rest xs) acc)
+                      :else (recur (rest xs) (conj acc (first xs)))))]
+    (case verb
+      "read" (let [f (first files)
+                   r (read-bc (slurp-bytes f) {:allow-unregistered true})]
+               (if (:error r)
+                 (do (binding [*out* *err*] (print (diag-text f r)) (flush)) (System/exit 1))
+                 (let [txt (ae-text (:forms r) (:layer r))]
+                   (if out (m/spit-latin1 out txt) (do (print txt) (flush))))))
+      "write" (let [f (first files)
+                    s (m/slurp-latin1 f)
+                    [forms layer] (if (.endsWith ^String f ".ae")
+                                    (read-ae s)
+                                    (let [r (m/read-section s)]
+                                      (if (:forms r) [(:forms r) nil]
+                                          (do (binding [*out* *err*] (print (text-diag f r 0)) (flush)) (System/exit 1)))))
+                    w (write-bc forms layer (cond-> {}
+                                              (arg-val more "--version") (assoc :version (Long/parseLong (arg-val more "--version")))
+                                              (arg-val more "--producer") (assoc :producer (arg-val more "--producer"))
+                                              (flags "--elide-resource-data") (assoc :elide-resource-data true)))]
+                (if (:bytes w)
+                  (if out (spit-bytes out (:bytes w)) (do (.write System/out ^bytes (:bytes w)) (.flush System/out)))
+                  (do (binding [*out* *err*] (println (str "<stdin>:0:0: error: " (:error w)))) (System/exit 1))))
+      "roundtrip" (let [fs (or (seq files) (mlirbc-files test-root))
+                        rs (pmap-rows #(roundtrip-file test-root % {}) fs threads)
+                        rows (mapv :row rs)]
+                    (doseq [{:keys [row read]} rs]
+                      (println (str (first row) "\t" (name (second row)) "\t" (when (:layer read) (str "v" (:version (:layer read)) " " (pr-str (:producer (:layer read)))))
+                                    (when (seq (nth row 2)) (str "\t" (nth row 2))))))
+                    (println (str "versions seen: " (pr-str (frequencies (keep #(get-in % [:read :layer :version]) rs)))))
+                    ;; 633-L16: the files at version 3 or more, their values of two uses or more, the ranges with orders
+                    (let [us (keep :uses rs)]
+                      (println (str "use-lists (version 3 or more): " (count us) " files, " (reduce + 0 (map :values us))
+                                    " values of two uses or more, " (reduce + 0 (map :ordered us)) " ranges with orders in the files")))
+                    (finish! rows {:record (flags "--record") :results results :classes classes :kinds ["mlirbc/"]
+                                   :root test-root
+                                   :controls (filter #(#{:bytes :print :version} (:kind %)) (read-edn controls-path))}))
+      "runs" (let [fs (or (seq files) (run-test-files test-root))
+                   rows (binding [*trace* (boolean (flags "--trace"))] (vec (mapcat #(run-file-rows test-root %) fs)))]
+               (doseq [[id r why] rows] (println (str id "\t" (name r) (when (seq why) (str "\t" why)))))
+               (finish! rows {:record (flags "--record") :results results :classes classes :kinds ["run/"]
+                              :root test-root
+                              :controls (filter #(#{:filecheck :run} (:kind %)) (read-edn controls-path))}))
+      "text" (let [;; the corpora: samples (test/mlir/*-samples.mlir: the read's, the oracle's, the bytecode's own), bytecode-tests (the RUN files' sections), core-tier (a list)
+                   corpus (or (first files) "samples")
+                   v (long (if (arg-val more "--version") (Long/parseLong (arg-val more "--version")) 6))
+                   pre (if (= 6 v) "text/" (str "text-v" v "/"))
+                   secs (case corpus
+                          "samples" (vec (mapcat (fn [f] (map (fn [[id t]] [(str "samples/" id) t])
+                                                              (file-sections (str (repo-root) "/test/mlir") f)))
+                                                 ["read-samples.mlir" "oracle-samples.mlir" "bytecode-samples.mlir"]))
+                          "bytecode-tests" (vec (mapcat (fn [f] (map (fn [[id t]] [(str "bytecode-tests/" id) t]) (file-sections test-root f)))
+                                                        (run-test-files test-root)))
+                          "core-tier" (let [lst (arg-val more "--list")]
+                                        (vec (for [line (str/split-lines (slurp lst)) :when (seq line)
+                                                   :let [[id path a b] (str/split line #"\t")
+                                                         s (m/slurp-latin1 path)]]
+                                               [(str "core-tier/" id) (subs s (Long/parseLong a) (Long/parseLong b))]))))
+                   ;; --only REGEX: the sections whose ID (CORPUS/FILE#N) it finds (a part of a corpus; its rows alone recorded)
+                   secs (if-let [o (arg-val more "--only")] (filterv (fn [[id]] (re-find (re-pattern o) id)) secs) secs)
+                   rows (vec (keep identity (pmap-rows (fn [[id t]] (text-row (str pre id) t v)) secs threads)))]
+               (doseq [[id r why] rows] (println (str id "\t" (name r) (when (seq why) (str "\t" why)))))
+               (println (str "sections " (count secs) ", read and judged " (count rows)))
+               (println (str "use-list orders (633-L16): " (.get ^java.util.concurrent.atomic.AtomicLong (first orders-seen)) " sections passed with orders in their bytes, "
+                             (.get ^java.util.concurrent.atomic.AtomicLong (second orders-seen)) " values ordered"))
+               (finish! rows {:record (flags "--record") :results results :classes classes
+                              :kinds (if-let [o (arg-val more "--only")]
+                                       {:pre pre :re (re-pattern o)}
+                                       [(str pre corpus "/")])
+                              :root test-root
+                              :controls (filter #(#{:text :uselist :row} (:kind %)) (read-edn controls-path))}))
+      (do (binding [*out* *err*] (println (str "repr/mlir bytecode: unknown verb " verb))) (System/exit 2)))))

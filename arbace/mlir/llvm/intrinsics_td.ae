@@ -1,0 +1,241 @@
+(ns arbace.mlir.llvm.intrinsics-td
+  "The intrinsics' table of the translation (doc/mlir/TRANSLATE.md, \"Intrinsics\"; queue 633, track Q2), made from the pin's .td
+  files by arbace.asm.tablegen's evaluator (`read-td`, the records as llvm-tblgen makes them), as mlir/bytecode-llvm.edn is:
+  mlir/llvm-intrinsics.edn.
+
+  - :ops, the MLIR side: every record of LLVM_IntrOpBase (mlir/include/mlir/Dialect/LLVMIR/LLVMOpBase.td) in the .td files of
+    `mlir-files`, by its operation name: the arguments of its createIntrinsicCall as its baseLlvmBuilder names them (the
+    intrinsic's enum, the number of results, the overloaded results and operands, the immarg positions and their attributes'
+    names), and whether its llvmBuilder is the base one (:builder :base, with the access groups, the alias analysis and the
+    argument and result attributes it adds) or a builder of its own (:builder :custom, ported by hand in arbace.mlir.llvm).
+  - :intrinsics, the LLVM side: llvm/include/llvm/IR/Intrinsics.td's records (CodeGenIntrinsic's constructor and setProperty,
+    llvm/utils/TableGen/Basic/CodeGenIntrinsics.cpp) of every target-independent intrinsic, every target intrinsic an op of
+    :ops names and every one of `builder-enum-prefixes`, by name: its enum, whether it is overloaded, its function attributes as IntrinsicEmitter's EmitAttributes makes
+    them (nounwind unless Throws ... nocreateundeforpoison, the memory effects as MemoryEffects' int value when they are not
+    unknown, getEffectiveME's side effects), its argument attributes by attribute index (0 the return, i+1 the parameter i),
+    for a variadic one (its last parameter type llvm_vararg_ty) :vararg, the number of its fixed parameters, and :pretty, its
+    ArgInfo's [argument ArgName ImmArgPrinter] (Intrinsic::printImmArg, AsmWriter's comment of a constant argument).
+
+  `-main`: `table MLIR-INCLUDE LLVM-INCLUDE OUT` writes the table, `check MLIR-INCLUDE LLVM-INCLUDE FILE [CONTROL]` makes it
+  again and compares, a CONTROL copy with one value changed required to differ (bin/repr-mlir translate intrinsics [--record])."
+  (:require [arbace.asm.tablegen :as tg]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- fv [r ^String n] (when-let [e (.get ^java.util.Map (tg/est r :vals) n)] (nth e 2)))
+(defn- has? [r ^String n] (.containsKey ^java.util.Map (tg/est r :vals) n))
+(defn- sv [r ^String n] (when (has? r n) (let [v (fv r n)] (when (tg/strinit? v) (tg/sval v)))))
+(defn- iv ^long [r ^String n] (long (tg/as-int (fv r n))))
+(defn- bit [r ^String n] (let [v (fv r n)] (cond (boolean? v) v (integer? v) (not (zero? (long v))) :else (not (zero? (long (tg/as-int v)))))))
+(defn- sups [r] (set (map tg/ename (tg/eget-supers r))))
+
+(def mlir-files
+  "The .td files under mlir/include whose ops are LLVM_IntrOpBase's."
+  ["mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td" "mlir/Dialect/LLVMIR/NVVMOps.td" "mlir/Dialect/LLVMIR/ROCDLOps.td"
+   "mlir/Dialect/ArmNeon/ArmNeon.td" "mlir/Dialect/ArmSME/IR/ArmSMEIntrinsicOps.td" "mlir/Dialect/ArmSVE/IR/ArmSVE.td"])
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the MLIR side
+
+(defn- int-list [^String s] (if (str/blank? s) [] (mapv #(Long/parseLong (str/trim %)) (str/split s #","))))
+
+(defn- base-call
+  "baseLlvmBuilder's createIntrinsicCall arguments: [enum numResults overloadedResults overloadedOperands immArgPositions
+  immArgAttrNames]."
+  [^String base]
+  (let [m (re-find #"llvm::Intrinsic::(\w+),(\d+),\{([^}]*)\},\{([^}]*)\},\{([^}]*)\},\{([^}]*)\}\);" base)]
+    (when-not m (throw (ex-info (str "not a base builder: " base) {})))
+    (let [[_ e n r o p a] m]
+      [e (Long/parseLong n) (int-list r) (int-list o) (int-list p)
+       (mapv second (re-seq #"StringLiteral\(\"([^\"]*)\"\)" a))])))
+
+(defn- op-entry [r]
+  (let [d (fv r "opDialect")
+        nm (str (sv d "name") "." (sv r "opName"))
+        [e n ores oopds ipos inames] (base-call (sv r "baseLlvmBuilder"))
+        lb (sv r "llvmBuilder")
+        parts [(sv r "baseLlvmBuilder") (sv r "setAccessGroupsMetadataCode") (sv r "setAliasAnalysisMetadataCode")
+               (sv r "baseLlvmBuilderArgAndResultAttrs") (sv r "baseLlvmBuilderCoda")]
+        base (first (for [ag [false true] aa [false true] ar [false true]
+                          :when (= lb (str (nth parts 0) (when ag (nth parts 1)) (when aa (nth parts 2)) (when ar (nth parts 3)) (nth parts 4)))]
+                      {:access-groups ag :alias-analysis aa :arg-res-attrs ar}))
+        args (let [a (fv r "arguments")] (if (tg/dag? a) (set (keep second (tg/dag-args a))) #{}))]
+    [nm (cond-> {:enum e :results n :overloaded-results ores :overloaded-operands oopds :immarg-positions ipos :immarg-names inames
+                 :builder (if base :base :custom)}
+          base (merge base)
+          (contains? args "fastmathFlags") (assoc :fastmath true)
+          (contains? args "op_bundle_sizes") (assoc :op-bundles true))]))
+
+(defn mlir-ops
+  "The ops of LLVM_IntrOpBase in the .td files of mlir-files, read from INCLUDE (the pinned mlir/include): {name entry}."
+  [^String include]
+  (into (sorted-map)
+        (for [f mlir-files
+              ;; mlir_tablegen's include directories: mlir/include and the file's own
+              :let [w (tg/read-td f [include (str include "/" (subs f 0 (.lastIndexOf ^String f "/")))])]
+              r (vals (:defs w))
+              :when (and (contains? (sups r) "LLVM_IntrOpBase") (= :def (tg/est r :kind)))]
+          (op-entry r))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the LLVM side: CodeGenIntrinsic
+
+(def ^:private locs {"ArgMem" 0 "InaccessibleMem" 1 "TargetMem0" 4 "TargetMem1" 5})
+(def ^:private all-modref 0xFFF)
+(defn- me-of [loc mr] (bit-shift-left (long mr) (* 2 (long loc))))
+(defn- me-with [^long me loc ^long mr] (bit-or (bit-and me (bit-not (me-of loc 3))) (me-of loc mr)))
+(defn- me-all [^long mr] (reduce (fn [^long a l] (bit-or a (me-of l mr))) 0 (range 6)))
+
+(defn- set-property
+  "CodeGenIntrinsic::setProperty: the state {:me :can-throw ... :args {argno [attr...]}} with the property P applied."
+  [st p]
+  (let [nm (tg/ename p) s (sups p)
+        arg (fn [st k & vs] (update-in st [:args (iv p "ArgNo")] (fnil conj []) (vec (cons k vs))))]
+    (cond
+      (= nm "IntrNoMem") (assoc st :me 0)
+      (= nm "IntrReadMem") (update st :me #(bit-and (long %) (me-all 1)))
+      (= nm "IntrWriteMem") (update st :me #(bit-and (long %) (me-all 2)))
+      (= nm "IntrArgMemOnly") (update st :me #(bit-and (long %) (me-of 0 3)))
+      (= nm "IntrInaccessibleMemOnly") (update st :me #(bit-and (long %) (me-of 1 3)))
+      (contains? s "IntrRead") (update st :me #(bit-and (long %) (reduce (fn [m l] (me-with m (locs (tg/ename l)) 3)) (me-all 2) (fv p "MemLoc"))))
+      (contains? s "IntrWrite") (update st :me #(bit-and (long %) (reduce (fn [m l] (me-with m (locs (tg/ename l)) 3)) (me-all 1) (fv p "MemLoc"))))
+      (= nm "IntrInaccessibleMemOrArgMemOnly") (update st :me #(bit-and (long %) (bit-or (me-of 0 3) (me-of 1 3))))
+      (= nm "Commutative") st
+      (= nm "Throws") (assoc st :can-throw true)
+      (= nm "IntrNoDuplicate") (assoc st :noduplicate true)
+      (= nm "IntrNoMerge") (assoc st :nomerge true)
+      (= nm "IntrConvergent") (assoc st :convergent true)
+      (= nm "IntrNoReturn") (assoc st :noreturn true)
+      (= nm "IntrNoCallback") (assoc st :nocallback true)
+      (= nm "IntrNoSync") (assoc st :nosync true)
+      (= nm "IntrNoFree") (assoc st :nofree true)
+      (= nm "IntrWillReturn") (assoc st :willreturn (not (:noreturn st)))
+      (= nm "IntrCold") (assoc st :cold true)
+      (= nm "IntrSpeculatable") (assoc st :speculatable true)
+      (= nm "IntrHasSideEffects") (assoc st :side-effects true)
+      (= nm "IntrStrictFP") (assoc st :strictfp true)
+      (= nm "IntrNoCreateUndefOrPoison") (assoc st :nocreateundeforpoison true)
+      (= nm "IntrTriviallyScalarizable") st
+      (contains? s "NoCapture") (arg st :nocapture)
+      (contains? s "NoAlias") (arg st :noalias)
+      (contains? s "NoUndef") (arg st :noundef)
+      (contains? s "NonNull") (arg st :nonnull)
+      (contains? s "Returned") (arg st :returned)
+      (contains? s "ReadOnly") (arg st :readonly)
+      (contains? s "WriteOnly") (arg st :writeonly)
+      (contains? s "ReadNone") (arg st :readnone)
+      (contains? s "ImmArg") (arg st :immarg)
+      (contains? s "Align") (arg st :align (iv p "Align"))
+      (contains? s "Dereferenceable") (arg st :dereferenceable (iv p "Bytes"))
+      (contains? s "Range") (arg st :range (iv p "Lower") (iv p "Upper"))
+      ;; addPrettyPrintFunction(ArgNo - 1, ArgName, FuncName): Intrinsic::printImmArg's comment of a constant argument
+      (contains? s "ArgInfo")
+      (let [props (vec (fv p "Properties"))
+            the (fn [cls fld] (some #(when (contains? (sups %) cls) (sv % fld)) props))]
+        (doseq [q props :when (not (some (sups q) ["ArgName" "ImmArgPrinter"]))]
+          (throw (ex-info (str "unknown ArgProperty " (tg/ename q)) {})))
+        (when (some #(= (dec (iv p "ArgNo")) (first %)) (:pretty st))
+          (throw (ex-info (str "ArgInfo for argument " (dec (iv p "ArgNo")) " is already defined") {})))
+        (update st :pretty (fnil conj []) [(dec (iv p "ArgNo")) (or (the "ArgName" "Name") "") (or (the "ImmArgPrinter" "FuncName") "")]))
+      :else (throw (ex-info (str "unknown intrinsic property " nm) {})))))
+
+(def ^:private fn-attr-order
+  "EmitAttributes' function attributes, in its order."
+  [:noreturn :nocallback :nosync :nofree :willreturn :cold :noduplicate :nomerge :convergent :speculatable :strictfp
+   :nocreateundeforpoison])
+
+(def ^:private arg-kind-order
+  "CodeGenIntrinsic::ArgAttrKind's order (the argument attributes are sorted by it)."
+  [:nocapture :noalias :noundef :nonnull :returned :readonly :writeonly :readnone :immarg :align :dereferenceable :range])
+
+(defn- intrinsic-entry
+  "CodeGenIntrinsic of the record R, its default properties DEFAULTS: [name entry]."
+  [r defaults]
+  (let [dn (tg/ename r)
+        enum (subs dn 4)
+        dflt (str "llvm." (str/replace enum "_" "."))
+        nm (let [n (sv r "LLVMName")] (if (str/blank? n) dflt n))
+        st0 {:me all-modref}
+        st (reduce set-property st0 (fv r "IntrProperties"))
+        st (if (bit r "DisableDefaultAttributes") st (reduce set-property st defaults))
+        ;; getEffectiveME: IntrHasSideEffects makes a readnone intrinsic's effects unknown
+        me (let [m (long (:me st))] (if (and (zero? m) (:side-effects st)) all-modref m))
+        fns (vec (concat (when-not (:can-throw st) [:nounwind]) (filter st fn-attr-order)))
+        rank (into {} (map-indexed (fn [i k] [k i]) arg-kind-order))
+        args (into (sorted-map) (for [[i as] (:args st)] [i (vec (sort-by (fn [a] [(rank (first a)) (vec (rest a))]) #(compare %1 %2) as))]))]
+    [nm (cond-> {:enum enum :overloaded (bit (fv r "TypeInfo") "isOverloaded") :fn fns}
+          ;; a last parameter llvm_vararg_ty: a variadic function type of the other parameters
+          (= "llvm_vararg_ty" (some-> (fv r "ParamTypes") peek tg/ename)) (assoc :vararg (dec (count (fv r "ParamTypes"))))
+          (not= me all-modref) (assoc :memory me)
+          (seq args) (assoc :args args)
+          (seq (:pretty st)) (assoc :pretty (:pretty st)))]))
+
+(def builder-enum-prefixes
+  "The target intrinsics the ported dialects' builders of their own name in C++ (llvm::Intrinsic::ENUM, some by token pasting):
+  every intrinsic whose enum starts with one of these (Q3: NVVMToLLVMIRTranslation.cpp, NVVMDialect.cpp and NVVMOps.td's nvvm_*,
+  VCIXOps.td's riscv_sf_vc_*)."
+  ["nvvm_" "riscv_sf_vc_"])
+
+(defn llvm-intrinsics
+  "The intrinsics of Intrinsics.td (read from INCLUDE, the pinned llvm/include) that are target-independent or whose enum is
+  in ENUMS: {name entry}."
+  [^String include enums]
+  (let [w (tg/read-td "llvm/IR/Intrinsics.td" [include])
+        defs (vals (:defs w))
+        ;; CodeGenIntrinsicContext: the IntrinsicProperty records whose IsDefault is set, in the records' (name) order
+        defaults (vec (filter #(and (contains? (sups %) "IntrinsicProperty") (= :def (tg/est % :kind)) (bit % "IsDefault"))
+                              (sort-by tg/ename defs)))
+        enums (set enums)]
+    (into (sorted-map)
+          (for [r defs
+                :when (and (= :def (tg/est r :kind)) (contains? (sups r) "Intrinsic") (str/starts-with? (tg/ename r) "int_")
+                           (or (str/blank? (sv r "TargetPrefix")) (contains? enums (subs (tg/ename r) 4))
+                               (some #(str/starts-with? (subs (tg/ename r) 4) %) builder-enum-prefixes)))]
+            (intrinsic-entry r defaults)))))
+
+(defn table
+  "The table: {:ops ... :intrinsics ...}."
+  [^String mlir-include ^String llvm-include]
+  (let [ops (mlir-ops mlir-include)
+        ints (llvm-intrinsics llvm-include (map :enum (vals ops)))
+        known (set (map :enum (vals ints)))]
+    (doseq [[nm o] ops :when (not (known (:enum o)))]
+      (throw (ex-info (str nm " names the intrinsic " (:enum o) ", which Intrinsics.td does not define") {})))
+    {:ops ops :intrinsics ints}))
+
+(def ^:private header
+  (str ";; mlir/llvm-intrinsics.edn: the intrinsics of the llvm dialect's translation (doc/mlir/TRANSLATE.md, \"Intrinsics\"), made\n"
+       ";; by bin/repr-mlir translate intrinsics (arbace.mlir.llvm.intrinsics-td) from llvm-project 23.1.5's\n"
+       ";; mlir/include's LLVM_IntrOpBase ops and llvm/include/llvm/IR/Intrinsics*.td; do not edit\n"))
+
+(defn table-text ^String [t]
+  (let [sb (StringBuilder. ^String header)
+        entry (fn [k v] (.append sb (str "  " (pr-str k) " " (pr-str v) "\n")))]
+    (.append sb "{:ops\n {\n")
+    (doseq [[k v] (:ops t)] (entry k (into (sorted-map) v)))
+    (.append sb " }\n :intrinsics\n {\n")
+    (doseq [[k v] (:intrinsics t)] (entry k (into (sorted-map) v)))
+    (.append sb " }}\n")
+    (str sb)))
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn -main [& args]
+  (let [[verb mi li f] args
+        t0 (System/currentTimeMillis)
+        text (table-text (table mi li))]
+    (case verb
+      "table" (do (with-open [o (java.io.FileOutputStream. ^String f)] (.write o (.getBytes text java.nio.charset.StandardCharsets/UTF_8)))
+                  (println (str "intrinsics: " f " written (" (count (str/split-lines text)) " lines, " (- (System/currentTimeMillis) t0) " ms)")))
+      ;; check MI LI FILE [CONTROL]: FILE must be the table, CONTROL (a copy with one value changed) must not
+      "check" (let [control (nth args 4 nil)]
+                (if (= text (slurp-text f))
+                  (println (str "intrinsics: " f " is the table the pin's .td files make (" (- (System/currentTimeMillis) t0) " ms)"))
+                  (do (println (str "FAIL: intrinsics: " f " differs from the table the pin's .td files make"))
+                      (System/exit 1)))
+                (when control
+                  (if (= text (slurp-text control))
+                    (do (println (str "FAIL: control: " control " (one value changed) is taken for the table")) (System/exit 1))
+                    (println (str "control: " control " (one value changed) differs from the table, as it must"))))))))

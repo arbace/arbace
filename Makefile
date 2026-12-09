@@ -193,6 +193,25 @@ gate-costs: ## each step's cost from the store of passes (the last 5: wall, CPU,
 	bin/gate --full --costs
 gate-why: ## why STEP=... runs: its key's inputs, its passes, what changed since the latest (bin/gate --why STEP)
 	bin/gate --why $(STEP)
+.PHONY: filecheck filecheck-oracle filecheck-oracle-record
+filecheck: ## FileCheck's command line on arbace.filecheck, Arbace's port of LLVM's FileCheck (doc/mlir/FILECHECK.md; ARGS=..., INPUT=file; bin/filecheck)
+	bin/filecheck $(ARGS) < $(or $(INPUT),/dev/null)
+filecheck-oracle: ## by hand: arbace.filecheck against the host's FileCheck on the oracle pairs, byte for byte, against test/mlir/filecheck-oracle.edn and the negative controls (bin/filecheck oracle)
+	bin/filecheck oracle
+filecheck-oracle-record: ## the oracle pairs' agreement recorded into test/mlir/filecheck-oracle.edn (bin/filecheck oracle --record)
+	bin/filecheck oracle --record
+.PHONY: filecheck-self-check filecheck-self-check-host filecheck-self-check-record
+filecheck-self-check: ## llvm/test/FileCheck's tests by their lit verdicts through arbace.mlir.lit over arbace.filecheck, against lit's own, the classes and the negative controls (doc/mlir/LIT.md; bin/filecheck self-check)
+	bin/filecheck self-check
+filecheck-self-check-host: ## the same with the host's FileCheck in arbace.filecheck's place, a development mode proving the lit layer alone, never recorded (bin/filecheck self-check --filecheck host)
+	bin/filecheck self-check --filecheck host
+filecheck-self-check-record: ## the self-check's rows recorded into test/mlir/filecheck-results.edn (bin/filecheck self-check --record)
+	bin/filecheck self-check --record
+.PHONY: filecheck-bench filecheck-bench-record
+filecheck-bench: ## arbace.filecheck's speed: workloads made from MLIR's tests timed in one process, their outputs' digests against test/mlir/filecheck-bench.edn with the negative controls of test/mlir/controls-filecheck-bench.edn (doc/mlir/FILECHECK.md, "Speed: as built"; bin/filecheck bench)
+	bin/filecheck bench
+filecheck-bench-record: ## the bench's output digests recorded into test/mlir/filecheck-bench.edn (bin/filecheck bench --record)
+	bin/filecheck bench --record
 gate-audit: ## audit STEP=... (every check without): the files a step reads under strace against its declared inputs in test/gate/steps.edn; an undeclared read fails (bin/gate --audit)
 	bin/gate --audit $(STEP)
 gate-prune: ## the gate's store, executables and every cache of test/gate/caches.edn by its rule (GD4): the last 5 passes and 30 days per step, the newest 3 executables, Go's cache to 8 GiB, ... (bin/gate --prune; DRY=--dry-run, CHEAP=--cheap)
@@ -529,6 +548,107 @@ repr-cpp-pp-record-results: ## the token check's results, test/repr/cpp/pp-check
 	bin/repr-cpp pp-check --corpus cpp-lexical --record-results && bin/repr-cpp pp-check --corpus gxx-dg --sample 10 --record-results && bin/repr-cpp pp-check --corpus libstdcxx-headers --sample 8 --record-results
 repr-llvm-roundtrip: ## repr/llvm's round trip over a list of IR files: forms, .ae text, print, forms again, clang -c's objects equal (bin/repr-llvm roundtrip LIST WORK; LIST=... WORK=...)
 	bin/repr-llvm roundtrip $(LIST) $(WORK)
+
+## MLIR's corpus (ML1, doc/mlir/CORPUS.md, doc/mlir/MLIR-SURVEY.md §10; bin/repr-mlir corpus)
+.PHONY: mlir-corpus-src mlir-corpus-verify-src mlir-corpus-check mlir-corpus-passes mlir-corpus-passes-record mlir-corpus-list mlir-corpus-classify mlir-corpus-record
+mlir-corpus-src: ## the pinned llvm-project tarball's parts MLIR's crop reads extracted into .tmp/mlir/src, unless current (bin/repr-mlir corpus src)
+	bin/repr-mlir corpus src
+mlir-corpus-verify-src: ## the extraction against the tarball's member list, file for file and size for size (bin/repr-mlir corpus src --verify)
+	bin/repr-mlir corpus src --verify
+mlir-corpus-check: ## the tarball's SHA-256 and SHA-512 against test/mlir/corpora.edn's pin and test/cpp/corpora.edn's, nothing extracted (bin/repr-mlir corpus check)
+	bin/repr-mlir corpus check
+mlir-corpus-passes: ## the registered passes and options scanned from the pinned sources against test/mlir/corpus-passes.edn (bin/repr-mlir corpus passes)
+	bin/repr-mlir corpus passes
+mlir-corpus-passes-record: ## the pass table rewritten from the pinned sources (bin/repr-mlir corpus passes --record)
+	bin/repr-mlir corpus passes --record
+mlir-corpus-list: ## the core tier's files and kinds, CORPUS=NAME another corpus (bin/repr-mlir corpus list)
+	bin/repr-mlir corpus list $(CORPUS)
+mlir-corpus-classify: ## every corpus's files split into sections and classified, judged against test/mlir/corpus-{tier.tsv,files.tsv,counts.edn}, the splitter's cases and the negative controls (bin/repr-mlir corpus classify)
+	bin/repr-mlir corpus classify
+mlir-corpus-record: ## the classification recorded into test/mlir/corpus-{tier.tsv,files.tsv,counts.edn} (bin/repr-mlir corpus classify --record)
+	bin/repr-mlir corpus classify --record
+
+## MLIR's reader and printer (ML3, doc/mlir/SPEC.md; bin/repr-mlir read|print|roundtrip|check)
+.PHONY: mlir-read mlir-roundtrip mlir-roundtrip-record mlir-lex mlir-lex-record
+mlir-read: ## one MLIR file read into MLIR forms in mode :full, FILE=PATH OUT=PATH.ae (bin/repr-mlir read --full FILE -o OUT)
+	bin/repr-mlir read --full $(FILE) -o $(OUT)
+mlir-roundtrip: ## the read level: every section of the core tier and the samples read in :full, printed back byte for byte, its generic print read again to the same forms, against test/mlir/read-results.edn, its classes and controls (bin/repr-mlir roundtrip)
+	bin/repr-mlir roundtrip
+mlir-roundtrip-record: ## the read level's rows recorded into test/mlir/read-results.edn (bin/repr-mlir roundtrip --record)
+	bin/repr-mlir roundtrip --record
+mlir-lex: ## the lexical level: every section's tokens and trivia printed back byte for byte, against test/mlir/lex-results.edn, with the census of the custom forms, test/mlir/custom-census.edn (bin/repr-mlir check --census)
+	bin/repr-mlir check --census
+mlir-lex-record: ## the lexical level's rows recorded into test/mlir/lex-results.edn (bin/repr-mlir check --record --census)
+	bin/repr-mlir check --record --census
+
+## MLIR's custom syntax (ML4, doc/mlir/FORMAT.md, doc/mlir/ASM-API.md; bin/repr-mlir asm-test)
+.PHONY: mlir-asm-test
+mlir-asm-test: ## the custom syntax API's unit cases: a toy dialect read, judged and printed, the errors' messages and the negative controls (bin/repr-mlir asm-test)
+	bin/repr-mlir asm-test
+
+## MLIR's dialect attributes and types (ML4, doc/mlir/ATTRS.md; bin/repr-mlir attrs)
+.PHONY: mlir-attrs mlir-attrs-record
+mlir-attrs: ## every dialect attribute and type of the core tier read by the dialects' parsers, printed and read again, against test/mlir/attrs-results.edn, with the controls of test/mlir/controls-attrs.edn (bin/repr-mlir attrs)
+	bin/repr-mlir attrs
+mlir-attrs-record: ## the attribute and type level recorded into test/mlir/attrs-results.edn (bin/repr-mlir attrs --record)
+	bin/repr-mlir attrs --record
+
+.PHONY: mlir-format-test
+mlir-format-test: ## the declarative op format engine's unit cases: canonical prints against the tests' CHECK lines, custom and generic texts to the same forms, MLIR's messages, and the negative controls of test/mlir/controls-format.edn (bin/repr-mlir format-test)
+	bin/repr-mlir format-test
+.PHONY: mlir-ops-test
+mlir-ops-test: ## track E1's ported ops (func, llvm, memref, vector, bufferization, arith.select): sections read and judged, the parsers' messages, the negative controls (bin/repr-mlir ops-test)
+	bin/repr-mlir ops-test
+.PHONY: mlir-verifier-census mlir-verifier-scan mlir-verifier-cases mlir-linalg-maps mlir-linalg-maps-check
+mlir-verifier-census: ## ML6: the core tier's ops with a hand C++ verifier and the ports, against test/mlir/verifier-census.edn (bin/repr-mlir verifier-census)
+	bin/repr-mlir verifier-census
+mlir-verifier-scan: ## ML6: the core tier's sections judged by the ported verifiers against their expected errors, per dialect; a false positive fails (bin/repr-mlir verifier-scan)
+	bin/repr-mlir verifier-scan
+mlir-verifier-cases: ## ML6: the ported verifiers' cases and negative controls, test/mlir/ops-e1e/*.edn (bin/repr-mlir verifier-cases)
+	bin/repr-mlir verifier-cases test/mlir/ops-e1e/*.edn
+mlir-linalg-maps: ## the YAML named ops' indexing maps table mlir/linalg-named-maps.edn for the linalg verifiers (bin/repr-mlir linalg-named gen-maps)
+	bin/repr-mlir linalg-named gen-maps
+mlir-linalg-maps-check: ## the maps table generated again and compared byte for byte, with its negative control (bin/repr-mlir linalg-named check-maps)
+	bin/repr-mlir linalg-named check-maps
+.PHONY: mlir-ops-test-e2 mlir-linalg-named mlir-linalg-named-check
+mlir-ops-test-e2: ## track E2's ported ops (scf, affine, linalg): sections read and judged, the built regions, the parsers' messages, the negative controls (bin/repr-mlir ops-test-e2)
+	bin/repr-mlir ops-test-e2
+mlir-linalg-named: ## Linalg's named ops' table mlir/linalg-named-ops.edn generated from the pinned YAML (bin/repr-mlir linalg-named gen)
+	bin/repr-mlir linalg-named gen
+mlir-linalg-named-check: ## the table generated again and compared byte for byte, with its negative control (bin/repr-mlir linalg-named check)
+	bin/repr-mlir linalg-named check
+.PHONY: mlir-ops-test-p
+mlir-ops-test-p: ## track P's ported ops (the test dialect's, pdl, smt, wasmssa, tosa, omp, amdgpu, ml_program, sparse_tensor, shape, async, spirv C++ syntax): sections read and judged, the parsers' messages, the negative controls (bin/repr-mlir ops-test-p)
+	bin/repr-mlir ops-test-p
+.PHONY: mlir-print-check mlir-print-check-record
+mlir-print-check: ## ML7: the canonical printer as mlir-opt, the parse-and-print files' lit verdicts against test/mlir/print-results.edn, their classes, the negative controls (bin/repr-mlir print-check)
+	bin/repr-mlir print-check
+mlir-print-check-record: ## the parse-and-print files' lit verdicts recorded into test/mlir/print-results.edn (bin/repr-mlir print-check --record)
+	bin/repr-mlir print-check --record
+
+## MLIR's bytecode (ML7, doc/mlir/BYTECODE.md; bin/repr-mlir bytecode)
+.PHONY: mlir-bytecode-roundtrip mlir-bytecode-check mlir-bytecode-core mlir-bytecode-record mlir-bytecode-td
+mlir-bytecode-td: ## mlir/bytecode-builtin.edn, mlir/bytecode-llvm.edn and mlir/bytecode-quant.edn regenerated from the pin's BuiltinDialectBytecode.td, LLVMDialectBytecode.td and QuantDialectBytecode.td, and mlir/bytecode-props.edn (the native properties' bytecode code) from its op records, compared byte for byte, each with its negative control (bin/repr-mlir bytecode td)
+	bin/repr-mlir bytecode td
+mlir-bytecode-roundtrip: ## the 34 .mlirbc of the pin read, written back byte for byte, their generic print read again to the same forms, against test/mlir/bytecode-results.edn, its classes and controls (bin/repr-mlir bytecode roundtrip)
+	bin/repr-mlir bytecode roundtrip
+mlir-bytecode-check: ## the RUN lines of test/Bytecode, Dialect/Builtin/Bytecode, the LLVM dialect's --verify-roundtrip tests and the pin's other bytecode tests simulated with FileCheck's verdicts, and the samples' and those tests' sections written to bytecode and read back (bin/repr-mlir bytecode check)
+	bin/repr-mlir bytecode check
+mlir-bytecode-core: ## the core tier's sections with no expected diagnostic written to bytecode and read back to the same forms, in seven processes (bin/repr-mlir bytecode check core-tier)
+	bin/repr-mlir bytecode check core-tier
+mlir-bytecode-record: ## the bytecode level's rows recorded into test/mlir/bytecode-results.edn: the files, the RUN lines, the text corpora at version 6 and 0-5 (bin/repr-mlir bytecode roundtrip --record, check --record)
+	bin/repr-mlir bytecode roundtrip --record
+	bin/repr-mlir bytecode check --record runs samples bytecode-tests core-tier
+	for v in 0 1 2 3 4 5; do bin/repr-mlir bytecode check --record --version $$v samples bytecode-tests || exit 1; done
+
+## MLIR's verifiers (ML6, doc/mlir/VERIFY.md; bin/repr-mlir diag)
+.PHONY: mlir-diag-test mlir-diag-check mlir-diag-record
+mlir-diag-test: ## the diagnostic verifier's unit cases (expected-* placed, matched and reported as -verify-diagnostics does), MLIR's own tests of it by their CHECK lines, the structural verifier's cases (test/mlir/verify_unit.ae), the negative controls (bin/repr-mlir diag test)
+	bin/repr-mlir diag test
+mlir-diag-check: ## the core tier's sections that expect errors and the valid ones: the reader's error and the structural verifier's diagnostics judged against their expected-* lines (a valid one: none), against test/mlir/diag-results.edn, its classes and controls (bin/repr-mlir diag check --verify expects valid)
+	bin/repr-mlir diag check --verify expects valid
+mlir-diag-record: ## the same, its rows recorded into test/mlir/diag-results.edn (bin/repr-mlir diag check --verify --record expects valid)
+	bin/repr-mlir diag check --verify --record expects valid
 rsi-samples: ## Rust's eval, RE3: rsi's samples (test/rust/eval/) lowered with std's lowered IR and run as the originals (bin/rsi lower-check on bin/rsi list --set samples)
 	bin/rsi list --set samples -o .tmp/rsi/samples.tsv && bin/rsi lower-check .tmp/rsi/samples.tsv .tmp/rsi/samples
 rsi-lower-check: ## Rust's eval, RE3: every 10th UI program built from its lowered IR with the lowered std (gcc -O0) and run as the original, against test/rust/divergences-lower.edn (bin/rsi lower-check)
@@ -634,6 +754,82 @@ cppi-divergences: ## the recorded C++ run check judged against its classes (bin/
 	bin/cppi divergences
 cppi-divergences-aot: ## the recorded C++ AOT check judged against its classes (bin/cppi divergences --aot)
 	bin/cppi divergences --aot
+.PHONY: repr-mlir-linalg-yaml repr-mlir-linalg-yaml-check repr-mlir-linalg-yaml-record repr-mlir-linalg-yaml-lit repr-mlir-linalg-yaml-oracle
+repr-mlir-linalg-yaml: ## Linalg's named ops' ODS text from their YAML, the port of mlir-linalg-ods-yaml-gen (bin/repr-mlir ods linalg-yaml [-o FILE]; OUT=...)
+	bin/repr-mlir ods linalg-yaml $(if $(OUT),-o $(OUT))
+repr-mlir-linalg-yaml-check: ## the generated .td and .cpp.inc against test/mlir/linalg-yamlgen.sha256, the ops, the templates and the negative controls (bin/repr-mlir ods linalg-yaml --check)
+	bin/repr-mlir ods linalg-yaml --check
+repr-mlir-linalg-yaml-record: ## the generated outputs' digests and op names recorded into test/mlir/ (bin/repr-mlir ods linalg-yaml --record)
+	bin/repr-mlir ods linalg-yaml --record
+repr-mlir-linalg-yaml-lit: ## the generator's lit test by its own CHECK lines, with its controls (bin/repr-mlir ods linalg-yaml --lit; LINALG_YAML_FILECHECK=...)
+	bin/repr-mlir ods linalg-yaml --lit
+repr-mlir-linalg-yaml-oracle: ## by hand: llvm-tblgen reads LinalgStructuredOps.td with the generated .td, judged against the OpDSL's definitions (bin/repr-mlir ods linalg-yaml --oracle)
+	bin/repr-mlir ods linalg-yaml --oracle
+.PHONY: mlir-ods-gen mlir-ods-check mlir-ods-oracle mlir-ods-directive
+mlir-ods-gen: ## MLIR's ODS table mlir/ods.edn made afresh from the pinned mlir/include and the test dialect (bin/repr-mlir ods gen)
+	bin/repr-mlir ods gen
+mlir-ods-check: ## mlir/ods.edn regenerated, byte for byte, and its negative controls (bin/repr-mlir ods check)
+	bin/repr-mlir ods check
+mlir-ods-oracle: ## by hand: every .td read alone by llvm-tblgen --dump-json and by Arbace's TableGen, field for field, against test/mlir/ods-oracle-results.edn, with its control (bin/repr-mlir ods oracle [--record]; RECORD=1)
+	bin/repr-mlir ods oracle $(if $(RECORD),--record)
+mlir-ods-directive: ## OpenMP's and OpenACC's common .td (mlir-tblgen --gen-directive-decl, arbace.mlir.directive) against test/mlir/directive-gen.sha256, with its negative controls (bin/repr-mlir ods directive --check [--record])
+	bin/repr-mlir ods directive $(if $(RECORD),--record,--check)
+.PHONY: mlir-preds-gen mlir-preds-check mlir-preds-cases mlir-preds-test
+mlir-preds-gen: ## MLS7's predicate table mlir/preds.edn made afresh from mlir/ods.edn and the hand table mlir/preds-hand.edn (bin/repr-mlir preds gen)
+	bin/repr-mlir preds gen
+mlir-preds-check: ## mlir/preds.edn regenerated, byte for byte, and its table controls (bin/repr-mlir preds check)
+	bin/repr-mlir preds check
+mlir-preds-cases: ## each mapped predicate's positive and negative value found among the reader's forms, against test/mlir/preds-cases.edn (bin/repr-mlir preds cases [--record]; RECORD=1)
+	bin/repr-mlir preds cases $(if $(RECORD),--record)
+mlir-preds-test: ## the cases judged on the table, each swapped as its negative control, and the controls, against test/mlir/preds-results.edn (bin/repr-mlir preds test [--record]; RECORD=1)
+	bin/repr-mlir preds test $(if $(RECORD),--record)
+.PHONY: mlir-affine-check
+mlir-affine-check: ## AffineExpr's simplification (arbace.repr.mlir.affine-simplify) judged by the tests' CHECK lines, AffineExprTest.cpp's assertions and the stride test, with its negative controls, against test/mlir/affine-results.edn (bin/repr-mlir affine check [--record]; RECORD=1)
+	bin/repr-mlir affine check $(if $(RECORD),--record)
+.PHONY: mlir-verify-ods
+mlir-verify-ods: ## ML6's ODS half (arbace.mlir.verify-ods) judged by the core tier's expected-* directives, 0 false positives on the valid sections, with its negative controls, against test/mlir/verify-ods-results.edn (bin/repr-mlir verify-ods check [--record]; RECORD=1)
+	bin/repr-mlir verify-ods check $(if $(RECORD),--record)
+.PHONY: mlir-eval mlir-eval-record mlir-eval-build
+mlir-eval: ## ML8, mliri: MLIR's Integration tests run at their own level by the light driver go/arbace/mliri, judged by their CHECK lines, against test/mlir/eval-results.edn and eval-beside.edn, the classes and the negative controls (doc/mlir/MLIRI.md; bin/repr-mlir eval)
+	bin/repr-mlir eval
+mlir-eval-record: ## mliri's rows recorded into test/mlir/eval-results.edn and test/mlir/eval-beside.edn (bin/repr-mlir eval --record)
+	bin/repr-mlir eval --record
+mlir-eval-build: ## mliri's light driver built by TamaGo's go into .tmp/mliri/mliridriver, unless current (bin/repr-mlir eval build)
+	bin/repr-mlir eval build
+.PHONY: mlir-synth-gen mlir-synth-check mlir-synth-eval mlir-synth-eval-record mlir-synth-aot mlir-synth-aot-record
+mlir-synth-gen: ## ML8, MLIR's synthetic corpus: test/mlir/synth/FAMILY/*.mlir written by its generator, every CHECK line computed from the ops' definitions at llvmorg-23.1.5, not from a run (doc/mlir/SYNTH.md; bin/repr-mlir synth gen)
+	bin/repr-mlir synth gen
+mlir-synth-check: ## the synthetic corpus generated afresh into .tmp/mlir-synth/gen and compared with the committed one byte for byte (bin/repr-mlir synth gen --check)
+	bin/repr-mlir synth gen --check
+mlir-synth-eval: ## the synthetic corpus run by mliri's light driver, judged by its CHECK lines, against test/mlir/synth-results.edn, the classes of test/mlir/divergences-synth.edn and the negative controls of test/mlir/controls-synth.edn (bin/repr-mlir synth eval)
+	bin/repr-mlir synth eval
+mlir-synth-eval-record: ## the synthetic corpus's rows recorded into test/mlir/synth-results.edn (bin/repr-mlir synth eval --record)
+	bin/repr-mlir synth eval --record
+mlir-synth-aot: ## the synthetic corpus at AOT: each program compiled by m2g and built by Go, its run judged by its CHECK lines and equal to mliri's (status, stdout's digest), against test/mlir/synth-aot-results.edn, test/mlir/divergences-synth-aot.edn and test/mlir/controls-synth-aot.edn (bin/repr-mlir synth eval --aot)
+	bin/repr-mlir synth eval --aot
+mlir-synth-aot-record: ## the synthetic corpus's AOT rows recorded into test/mlir/synth-aot-results.edn (bin/repr-mlir synth eval --aot --record)
+	bin/repr-mlir synth eval --aot --record
+.PHONY: mlir-eval-aot mlir-eval-aot-essential mlir-eval-aot-record mlir-m2g-check mlir-m2g-gen
+mlir-eval-aot: ## ML10, m2g: the eval programs compiled to Go (each module's regions written, every other op its case from mliri's generated table) and built by TamaGo's go, each run judged by its CHECK lines and held equal to eval's, against test/mlir/eval-aot-results.edn, the classes and the controls (doc/mlir/MLIRI.md §9; bin/repr-mlir eval --aot)
+	bin/repr-mlir eval --aot
+mlir-eval-aot-essential: ## m2g's essential subset, test/mlir/eval-aot-essential.txt (bin/repr-mlir eval --aot --essential)
+	bin/repr-mlir eval --aot --essential
+mlir-eval-aot-record: ## m2g's rows recorded into test/mlir/eval-aot-results.edn (bin/repr-mlir eval --aot --record)
+	bin/repr-mlir eval --aot --record
+mlir-m2g-check: ## m2g's case table go/arbace/mliri/m2gcases.ae made again from mliri's sources and compared, with its negative controls (bin/repr-mlir eval m2g check)
+	bin/repr-mlir eval m2g check
+mlir-m2g-gen: ## m2g's case table made from mliri's sources and written into go/arbace/mliri/m2gcases.ae (bin/repr-mlir eval m2g gen)
+	bin/repr-mlir eval m2g gen
+
+.PHONY: mlir-print mlir-bytecode-versions mlir-essential mlir-reap-rows
+mlir-print: ## one file of MLIR forms printed back to MLIR, FILE=PATH.ae OUT=PATH (--full: the original byte for byte; bin/repr-mlir print --full FILE -o OUT)
+	bin/repr-mlir print --full $(FILE) -o $(OUT)
+mlir-bytecode-versions: ## the samples' and Bytecode tests' sections written at bytecode versions 0-5 and read back, against test/mlir/bytecode-results.edn (bin/repr-mlir bytecode check --version N samples bytecode-tests)
+	for v in 0 1 2 3 4 5; do bin/repr-mlir bytecode check --version $$v samples bytecode-tests || exit 1; done
+mlir-essential: ## ML11, write-ahead: MLIR's essential chain as the gate runs it (test/gate/crops/mlir.edn's mlir-essential; doc/mlir/ROW.md): the read and diag subsets, FileCheck's self-check, m2g's essential programs, with their controls
+	bin/repr-mlir corpus src && bin/repr-mlir roundtrip --only test/mlir/essential-read.txt --controls test/mlir/essential-read-controls.txt && bin/repr-mlir diag check --verify --only test/mlir/essential-diag.txt expects valid && bin/filecheck self-check && bin/repr-mlir eval --aot --essential
+mlir-reap-rows: ## ML11, write-ahead: test/mlir/runner-results.edn as bin/reap reads it, test/mlir/runner-reap.edn (DECISION 633-D15; CHECK=1: held to its regeneration, its controls; bin/repr-mlir reap-rows [--check])
+	bin/repr-mlir reap-rows $(if $(CHECK),--check)
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)
@@ -1477,3 +1673,35 @@ wai-js-record: ## the js/wasm corpus recorded into test/wasm/js-results.edn and 
 	bin/wai js --record
 wasm-shim-check: ## the shim's gojs imports against Go's, wasm_exec.js's and wai's, its WebGPU operation table against wai's (bin/wasm check)
 	bin/wasm check
+
+## MLIR's by-hand oracle: Homebrew's mlir-opt 23.1.7 on the user's Mac, run as a bundle (queue 633 G; doc/mlir/ORACLE.md; bin/repr-mlir oracle)
+.PHONY: mlir-oracle-pack mlir-oracle-ingest mlir-oracle-judge mlir-oracle-selftest
+mlir-oracle-pack: ## the oracle's bundle .tmp/mlir-oracle/mlir-oracle-bundle.tar.xz (7,507 cases and Arbace's samples, run.sh for macOS), deterministic, its SHA-256 printed (bin/repr-mlir oracle pack)
+	bin/repr-mlir oracle pack
+.PHONY: mlir-oracle-judge-bytecode
+mlir-oracle-judge-bytecode: ## the bundle v2's bytecode runs (pack writes mlir-oracle-bundle-v2.tar.xz beside v1): our writer's bytes against mlir-opt's at the default version, 5 and 0, our reader of mlir-opt's bytes to the text's forms, classes and controls (bin/repr-mlir oracle judge --bytecode [--record]; exit 3 while no record with bytecode runs is ingested; queue 633 L6)
+	bin/repr-mlir oracle judge --bytecode $(if $(RECORD),--record)
+mlir-oracle-ingest: ## the Mac's results FILE=mlir-oracle-results.tar.xz checked against the bundle's manifest, unpacked and pinned in test/mlir/oracle-pin.edn (bin/repr-mlir oracle ingest FILE)
+	bin/repr-mlir oracle ingest $(FILE)
+mlir-oracle-judge: ## the record alone, no mlir-opt: our generic print against mlir-opt's modulo SSA names and the implicit module, classes and controls (bin/repr-mlir oracle judge [--record]; exit 3 while no record is ingested)
+	bin/repr-mlir oracle judge $(if $(RECORD),--record)
+mlir-oracle-selftest: ## the whole oracle chain without a Mac: run.sh under busybox sh with a stub mlir-opt, synthetic results ingested and judged, LABELLED a self-test, with the controls (bin/repr-mlir oracle selftest [--full])
+	bin/repr-mlir oracle selftest $(if $(FULL),--full)
+.PHONY: mlir-translate-check
+mlir-translate-check: ## ML9: the llvm dialect translated to LLVM IR (arbace.mlir.llvm), Target/LLVMIR's sections judged by their own CHECK lines and its files by lit, against test/mlir/translate-results.edn, the classes and the negative controls (bin/repr-mlir translate check [--record]; RECORD=1)
+	bin/repr-mlir translate check $(if $(RECORD),--record)
+.PHONY: mlir-translate-intrinsics
+mlir-translate-intrinsics: ## ML9: mlir/llvm-intrinsics.edn (the intrinsic ops' builders, the intrinsics' attributes) made again from the pin's .td files and compared byte for byte, with its negative control (bin/repr-mlir translate intrinsics [--record]; RECORD=1)
+	bin/repr-mlir translate intrinsics $(if $(RECORD),--record)
+
+.PHONY: mlir-import-check
+mlir-import-check: ## ML9: LLVM IR imported into the llvm dialect (arbace.mlir.llvm-import), Target/LLVMIR/Import's sections judged by their own CHECK lines and its files by lit, against test/mlir/import-results.edn, the classes and the controls (bin/repr-mlir import check [--record]; RECORD=1)
+	bin/repr-mlir import check $(if $(RECORD),--record)
+
+.PHONY: mlir-import-intrinsics
+mlir-import-intrinsics: ## ML9's import: the intrinsic table mlir/llvm-import-intrinsics.edn made afresh from the pinned .td files and compared (bin/repr-mlir import intrinsics check; GEN=1: gen)
+	bin/repr-mlir import intrinsics $(if $(GEN),gen,check)
+
+.PHONY: mlir-runner-check
+mlir-runner-check: ## ML9: test/mlir-runner's programs (but eval's async five), a module in the llvm dialect on Arbace's mlir-runner (Q's translation, llvmi's lowering, ci with the runner utilities), any other on mliri, judged by their own CHECK lines against test/mlir/runner-results.edn, the classes and the controls (bin/repr-mlir runner check [--record]; RECORD=1)
+	bin/repr-mlir runner check $(if $(RECORD),--record)

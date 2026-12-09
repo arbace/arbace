@@ -1,0 +1,585 @@
+(ns arbace.mlir.lit.tools
+  "The programs a lit test's RUN lines run, in process (doc/mlir/LIT.md; doc/mlir/MLIR-SURVEY.md §6.2, MLS9 (a)): a table from a
+  program's name to a function (ctx args) -> {:exit N :stdout bytes :stderr bytes}, ARGS the whole argv with the name first, CTX
+  {:cwd :env :stdin bytes :resolve :suite ...}. Mapped: FileCheck (arbace.filecheck in process through requiring-resolve, or, for
+  development only, the host's FileCheck as a process: the suite's :filecheck :host, never a check's default and never recorded),
+  not and count (llvm/utils/not/not.cpp, llvm/utils/count/count.c ported), split-file (llvm/utils/split-file/split-file.cpp
+  ported), and the utilities of the system the suites call, each as far as the tests use it: printf, sed (s, d and p over basic
+  and extended regular expressions, byte semantics), echo (when a pipeline's stage: the system's, not lit's builtin), cat, true,
+  false. Anything else is refused with its name (arbace.mlir.lit.shell/refuse): the test gets no verdict of its own.
+  Sources read at the pin llvmorg-23.1.5 (Apache-2.0 WITH LLVM-exception, LICENSE.md): llvm/utils/{not/not.cpp,count/count.c,
+  split-file/split-file.cpp}."
+  (:require [arbace.string :as str]
+            [arbace.mlir.lit.shell :as sh :refer [utf8 ->str cat-bytes empty-bytes refuse abs-path]])
+  (:import (java.io File)
+           (java.nio.charset StandardCharsets)
+           (java.util.regex Pattern Matcher)))
+
+(defn- ok [] {:exit 0 :stdout empty-bytes :stderr empty-bytes})
+(defn- res
+  ([exit] {:exit exit :stdout empty-bytes :stderr empty-bytes})
+  ([exit out err] {:exit exit :stdout (if (string? out) (utf8 out) (or out empty-bytes)) :stderr (if (string? err) (utf8 err) (or err empty-bytes))}))
+
+(defn- latin1 ^String [^"[B" b] (String. b StandardCharsets/ISO_8859_1))
+(defn- ->latin1 ^"[B" [^String s] (.getBytes s StandardCharsets/ISO_8859_1))
+
+;; ---------------------------------------------------------------------------------------------
+;; FileCheck
+
+(defn- host-filecheck
+  "The host's FileCheck as a process (development only): argv, env and cwd as given, stdin from a file, stdout and stderr to files."
+  [ctx args]
+  (let [exe (str (or (:tools-dir (:suite ctx)) "/usr/lib/llvm23/bin") "/FileCheck")
+        tmp (File/createTempFile "litfc" "" (File. (or (System/getenv "TMPDIR") ".")))
+        in (File. (str tmp ".in")) out (File. (str tmp ".out")) err (File. (str tmp ".err"))]
+    (try
+      (sh/write-file! (str in) (or (:stdin ctx) empty-bytes) false)
+      (let [pb (ProcessBuilder. ^java.util.List (into [exe] (rest args)))]
+        (.directory pb (File. ^String (:cwd ctx)))
+        (let [e (.environment pb)] (.clear e) (doseq [[k v] (:env ctx)] (.put e k v)))
+        (.redirectInput pb in) (.redirectOutput pb out) (.redirectError pb err)
+        (let [code (.waitFor (.start pb))]
+          {:exit code :stdout (sh/read-file (str out)) :stderr (sh/read-file (str err))}))
+      (finally (.delete tmp) (.delete in) (.delete out) (.delete err)))))
+
+(defn filecheck
+  "FileCheck: arbace.filecheck/run (argv, {:stdin :env :cwd}) -> {:exit :stdout :stderr}, called through requiring-resolve so that
+  lit loads without it; the suite's :filecheck :host the development mode."
+  [ctx args]
+  (if (= :host (:filecheck (:suite ctx)))
+    (host-filecheck ctx args)
+    (let [f (try (requiring-resolve 'arbace.filecheck/run) (catch Throwable _ nil))]
+      (when-not f (refuse "arbace.filecheck/run is not available (the in-process FileCheck)"))
+      (let [r (f (vec (rest args)) {:stdin (or (:stdin ctx) empty-bytes) :env (:env ctx) :cwd (:cwd ctx)})]
+        {:exit (:exit r) :stdout (let [o (:stdout r)] (if (string? o) (utf8 o) (or o empty-bytes)))
+         :stderr (let [o (:stderr r)] (if (string? o) (utf8 o) (or o empty-bytes)))}))))
+
+;; ---------------------------------------------------------------------------------------------
+;; not, count
+
+(defn tool-not
+  "llvm/utils/not/not.cpp: `not CMD` is 0 when CMD fails (a plain exit status, not a crash), 1 when it succeeds; `not --crash CMD`
+  is 0 when CMD crashes, which an in-process program never does: 1."
+  [ctx args]
+  (let [as (rest args)
+        [crash? as] (if (= "--crash" (first as)) [true (rest as)] [false as])]
+    (if (empty? as)
+      (res 1)
+      (let [tool ((:resolve ctx) ctx (first as))]
+        (if-not tool
+          (res 1 "" (str "not: error: unable to find `" (first as) "' in PATH: No such file or directory\n"))
+          (let [r (tool ctx (vec as))]
+            (assoc r :exit (cond crash? 1 (zero? (:exit r)) 1 :else 0))))))))
+
+(defn- strtoul
+  "C's strtoul(s, &end, 10): [value end-index]."
+  [^String s]
+  (let [n (count s) i (loop [i 0] (if (and (< i n) (Character/isWhitespace (.charAt s i))) (recur (inc i)) i))
+        [neg i] (cond (and (< i n) (= (.charAt s i) \-)) [true (inc i)] (and (< i n) (= (.charAt s i) \+)) [false (inc i)] :else [false i])
+        j (loop [j i] (if (and (< j n) (Character/isDigit (.charAt s j))) (recur (inc j)) j))]
+    (if (= j i) [0 0]
+        (let [v (BigInteger. (subs s i j)) v (if neg (.negate v) v)]
+          [(.longValue (.mod v (.shiftLeft BigInteger/ONE 64))) j]))))
+
+(defn tool-count
+  "llvm/utils/count/count.c: `count N` reads stdin and succeeds when it holds N newlines."
+  [ctx args]
+  (if (not= 2 (count args))
+    (res 2 "" (str "usage: " (first args) " <expected line count>\n"))
+    (let [a (second args) [cnt end] (strtoul a)]
+      (if (and (not= end (count a)) (not= end 0))
+        (res 2 "" (str (first args) ": invalid count argument '" a "'\n"))
+        (let [^"[B" in (or (:stdin ctx) empty-bytes)
+              lines (loop [i 0 k 0] (if (= i (alength in)) k (recur (inc i) (if (= (aget in i) 10) (inc k) k))))]
+          (if (= cnt lines) (ok) (res 1 "" (str "Expected " (if (neg? cnt) (+ (bigint cnt) (.shiftLeft BigInteger/ONE 64)) cnt) " lines, got " lines ".\n"))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; split-file
+
+(defn- fs-space? [c] (or (= c \space) (<= 9 (int c) 13)))
+
+(defn- split-lines-with-offsets
+  "line_iterator over the buffer S (Latin-1 text), blanks kept: [[line start-offset end-offset next-start]...], the line without its
+  end of line (\\n or \\r\\n); a buffer ending in a newline has no empty last line."
+  [^String s]
+  (let [n (count s)]
+    (loop [i 0 out []]
+      (if (>= i n)
+        out
+        (let [j (let [k (.indexOf s "\n" (int i))] (if (neg? k) n k))
+              e (if (and (> j i) (< j n) (= (.charAt s (dec j)) \return)) (dec j) j)
+              next-start (if (< j n) (inc j) n)]
+          (recur next-start (conj out [(subs s i e) i e next-start])))))))
+
+(defn tool-split-file
+  "llvm/utils/split-file/split-file.cpp: `split-file [--leading-lines] INPUT OUTPUT-DIR`; the input split at lines `//--- NAME` or
+  `#--- NAME` (any one character then three dashes and a space; `//` then the dashes for the two-character form), part NAME
+  written under OUTPUT-DIR."
+  [ctx args]
+  (let [cwd (:cwd ctx)
+        errs (StringBuilder.)
+        tool-name "split-file"
+        fatal (fn [filename msg]
+                (throw (ex-info "fatal" {:fatal (str tool-name ": error: " (when (seq filename) (str filename ": ")) msg "\n")})))
+        [opts pos] (reduce (fn [[o p] a]
+                             (cond (#{"-leading-lines" "--leading-lines"} a) [(assoc o :leading true) p]
+                                   (#{"-no-leading-lines" "--no-leading-lines"} a) [(assoc o :leading false) p]
+                                   (and (.startsWith ^String a "-") (not= a "-")) (refuse (str "split-file's option " a))
+                                   :else [o (conj p a)]))
+                           [{} []] (rest args))]
+    (try
+      (when (empty? pos) (fatal "" "input filename is not specified"))
+      (when (< (count pos) 2) (fatal "" "output directory is not specified"))
+      (when (> (count pos) 2) (refuse "split-file with more than two positional arguments"))
+      (let [[input output] pos
+            ^"[B" data (if (= input "-") (or (:stdin ctx) empty-bytes)
+                           (let [f (File. ^String (abs-path cwd input))]
+                             (when-not (.isFile f) (fatal input "No such file or directory"))
+                             (sh/read-file (str f))))
+            out-path (abs-path cwd output)
+            out-file (File. ^String out-path)]
+        ;; delete the output when it is a file or an empty directory
+        (when (and (.exists out-file) (not (.isFile out-file)) (not (.isDirectory out-file)))
+          (fatal output "output cannot be a special file"))
+        (when (.exists out-file) (.delete out-file))      ; a non-empty directory stays (directory_not_empty is ignored)
+        (let [s (latin1 data)
+              eol (let [k (.indexOf s "\r")] (if (and (>= k 0) (< (inc k) (count s)) (= (.charAt s (inc k)) \newline)) "\r\n" "\n"))
+              lines (split-lines-with-offsets s)
+              state (atom {:parts {} :last nil :sep nil :errors 0})
+              leading? (:leading opts)]
+          (doseq [[idx [line start e next-start]] (map-indexed vector lines)]
+            (let [line-no (inc idx)
+                  marker-len (if (.startsWith ^String line "//") 6 5)]
+              (when (and (>= (count line) marker-len) (.startsWith ^String (subs line (- marker-len 4)) "--- "))
+                (let [sep (subs line 0 marker-len) part (subs line marker-len)]
+                  (cond
+                    (empty? part) (do (.append errs (str input ":" line-no ": error: empty part name\n")) (swap! state update :errors inc))
+                    (or (fs-space? (.charAt ^String part 0)) (fs-space? (.charAt ^String part (dec (count part)))))
+                    (do (.append errs (str input ":" line-no ": error: part name cannot have leading or trailing space\n")) (swap! state update :errors inc))
+                    (contains? (:parts @state) part)
+                    (do (.append errs (str input ":" line-no ": error: '" sep part "' occurs more than once\n")) (swap! state update :errors inc))
+                    :else
+                    (swap! state
+                           (fn [st]
+                             (let [parts (:parts st)
+                                   parts (if (:last st) (assoc-in parts [(:last st) :end] start) parts)]
+                               (assoc st :sep sep :last part
+                                      :parts (assoc parts part {:begin (when (< next-start (count s)) next-start)
+                                                                :leading (if leading? line-no 0)})))))))))
+            )
+          (when-not (:last @state) (fatal input "no part separator was found"))
+          (if (pos? (:errors @state))
+            (res 1 empty-bytes (str errs))
+            (do
+              (swap! state assoc-in [:parts (:last @state) :end] (count s))
+              (doseq [[name {:keys [begin end leading]}] (:parts @state)]
+                (let [part-path (str out-path "/" name)
+                      ;; sys::fs::create_directories(parent_path(partPath)): every lexical prefix made, `..` and all
+                      parent (subs part-path 0 (max 1 (.lastIndexOf ^String part-path "/")))]
+                  (reduce (fn [acc c] (let [p (str acc "/" c)] (.mkdir (File. ^String p)) p)) ""
+                          (remove empty? (str/split parent #"/")))
+                  (let [pad (apply str (repeat leading eol))
+                        body (if begin (subs s begin (max begin end)) "")]
+                    (when (.isDirectory (File. ^String part-path)) (throw (ex-info "io" {:io-failure true})))
+                    (sh/write-file! part-path (->latin1 (str pad body)) false))))
+              (ok)))))
+      (catch arbace.lang.ExceptionInfo e
+        (cond
+          (:fatal (ex-data e)) (res 1 empty-bytes (str errs (:fatal (ex-data e))))
+          (:io-failure (ex-data e)) (res 1 empty-bytes "LLVM ERROR: IO failure on output stream: Bad file descriptor\n")
+          :else (throw e))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; printf, echo, cat, true, false
+
+(defn- printf-escapes
+  "printf's backslash escapes in a format or %b argument: [text stop?]."
+  [^String s]
+  (let [n (count s) sb (StringBuilder.)]
+    (loop [i 0]
+      (if (>= i n)
+        (str sb)
+        (let [c (.charAt s i)]
+          (if (or (not= c \\) (= (inc i) n))
+            (do (.append sb c) (recur (inc i)))
+            (let [d (.charAt s (inc i))]
+              (case d
+                \\ (do (.append sb \\) (recur (+ i 2)))
+                \" (do (.append sb \") (recur (+ i 2)))
+                \a (do (.append sb (char 7)) (recur (+ i 2)))
+                \b (do (.append sb (char 8)) (recur (+ i 2)))
+                \e (do (.append sb (char 27)) (recur (+ i 2)))
+                \f (do (.append sb (char 12)) (recur (+ i 2)))
+                \n (do (.append sb \newline) (recur (+ i 2)))
+                \r (do (.append sb \return) (recur (+ i 2)))
+                \t (do (.append sb \tab) (recur (+ i 2)))
+                \v (do (.append sb (char 11)) (recur (+ i 2)))
+                \x (let [m (re-find #"^[0-9a-fA-F]{1,2}" (subs s (+ i 2)))]
+                     (if m (do (.append sb (char (Integer/parseInt m 16))) (recur (+ i 2 (count m))))
+                         (do (.append sb "\\x") (recur (+ i 2)))))
+                (if (<= (int \0) (int d) (int \7))
+                  (let [m (re-find #"^[0-7]{1,3}" (subs s (inc i)))]
+                    (.append sb (char (bit-and 255 (Integer/parseInt m 8)))) (recur (+ i 1 (count m))))
+                  (do (.append sb \\) (.append sb d) (recur (+ i 2))))))))))))
+
+(defn tool-printf
+  "printf FORMAT [ARG...]: the system's printf, the conversions %s %d %i %u %x %X %o %c %b %% without flags or widths (any other is
+  refused); FORMAT reused while arguments remain."
+  [_ctx args]
+  (if (< (count args) 2)
+    (res 1 "" "printf: usage: printf format [arguments]\n")
+    (let [fmt (second args) argv (vec (drop 2 args))
+          sb (StringBuilder.)
+          run-once (fn [argi]
+                     ;; one pass over FMT consuming arguments from ARGI: the next index
+                     (let [n (count fmt)]
+                       (loop [i 0 a argi]
+                         (if (>= i n) a
+                             (let [c (.charAt ^String fmt i)]
+                               (cond
+                                 (= c \\) (let [j (loop [j (inc i)] j)
+                                                ;; take the escape's extent with printf-escapes on the remaining text up to its end
+                                                e (let [m (re-find #"^\\(?:x[0-9a-fA-F]{1,2}|[0-7]{1,3}|.)" (subs fmt i))] (count (or m "\\")))]
+                                            (.append sb (printf-escapes (subs fmt i (+ i e))))
+                                            (recur (+ i e) a))
+                                 (= c \%)
+                                 (let [d (when (< (inc i) n) (.charAt ^String fmt (inc i)))]
+                                   (case d
+                                     \% (do (.append sb \%) (recur (+ i 2) a))
+                                     \s (do (.append sb (get argv a "")) (recur (+ i 2) (inc a)))
+                                     \b (do (.append sb (printf-escapes (get argv a ""))) (recur (+ i 2) (inc a)))
+                                     \c (do (.append sb (let [x (get argv a "")] (if (seq x) (subs x 0 1) ""))) (recur (+ i 2) (inc a)))
+                                     (\d \i) (do (.append sb (Long/parseLong (get argv a "0"))) (recur (+ i 2) (inc a)))
+                                     \u (do (.append sb (Long/toUnsignedString (Long/parseLong (get argv a "0")))) (recur (+ i 2) (inc a)))
+                                     \x (do (.append sb (Long/toHexString (Long/parseLong (get argv a "0")))) (recur (+ i 2) (inc a)))
+                                     \X (do (.append sb (.toUpperCase (Long/toHexString (Long/parseLong (get argv a "0"))))) (recur (+ i 2) (inc a)))
+                                     \o (do (.append sb (Long/toOctalString (Long/parseLong (get argv a "0")))) (recur (+ i 2) (inc a)))
+                                     (refuse (str "printf's conversion %" d))))
+                                 :else (do (.append sb c) (recur (inc i) a))))))))]
+      (loop [a (run-once 0)]
+        (when (and (< a (count argv)) (> a 0)) (recur (run-once a))))
+      (res 0 (str sb) ""))))
+
+(defn tool-echo
+  "The system's echo (GNU's: -n, -e, -E, in any combination, as a pipeline's stage; lit's own builtin when alone is shell.ae's)."
+  [_ctx args]
+  (let [[flags as] (loop [fl #{} as (rest args)]
+                     (if (and (seq as) (re-matches #"-[neE]+" (first as)))
+                       (recur (into fl (map str (subs (first as) 1))) (rest as))
+                       [fl as]))
+        body (str/join " " as)
+        body (if (contains? flags "e")
+               (let [i (.indexOf ^String body "\\c")] (printf-escapes (if (neg? i) body (subs body 0 i))))
+               body)]
+    (res 0 (str body (when-not (contains? flags "n") "\n")) "")))
+
+(defn tool-cat
+  "cat (lit's builtin_commands/cat.py: -v / --show-nonprinting): the files, or stdin, concatenated."
+  [ctx args]
+  (let [as (rest args)
+        [opts files] (try (#'sh/gnu-getopt as "v" ["show-nonprinting"]) (catch arbace.lang.ExceptionInfo _ (refuse "cat's option")))]
+    (when (seq opts) (refuse "cat -v"))
+    (if (empty? files)
+      (res 0 (:stdin ctx) "")
+      (loop [fs files out [] err ""]
+        (if (empty? fs)
+          {:exit (if (seq err) 1 0) :stdout (apply cat-bytes out) :stderr (utf8 err)}
+          (let [f (first fs)
+                path (abs-path (:cwd ctx) f)]
+            (cond
+              (= f "-") (recur (rest fs) (conj out (or (:stdin ctx) empty-bytes)) err)
+              (.isFile (File. ^String path)) (recur (rest fs) (conj out (sh/read-file path)) err)
+              :else (recur (rest fs) out (str err "[Errno 2] No such file or directory: '" f "'\n")))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; sed
+
+(defn bre->java
+  "A POSIX basic regular expression (GNU's extensions \\+ \\? \\|) or, with ERE?, an extended one, as a Java regular expression
+  over Latin-1 text."
+  ^String [^String re ere?]
+  (let [n (count re) sb (StringBuilder.)]
+    (loop [i 0 start? true]
+      (if (>= i n)
+        (str sb)
+        (let [c (.charAt re i)]
+          (cond
+            (= c \\)
+            (if (= (inc i) n) (do (.append sb "\\\\") (recur (inc i) false))
+                (let [d (.charAt re (inc i))]
+                  (cond
+                    (and (not ere?) (#{\( \) \{ \} \| \+ \?} d)) (do (.append sb d) (recur (+ i 2) (= d \()))
+                    (and ere? (#{\( \) \{ \} \| \+ \?} d)) (do (.append sb \\) (.append sb d) (recur (+ i 2) false))
+                    (= d \n) (do (.append sb "\\n") (recur (+ i 2) false))
+                    (= d \t) (do (.append sb "\\t") (recur (+ i 2) false))
+                    (and (= d \x) (re-find #"^[0-9a-fA-F]{2}" (subs re (+ i 2))))
+                    (do (.append sb (str "\\x" (subs re (+ i 2) (+ i 4)))) (recur (+ i 4) false))
+                    (Character/isDigit d) (do (.append sb \\) (.append sb d) (recur (+ i 2) false))
+                    (#{\w \W \s \S \b \B} d) (do (.append sb \\) (.append sb d) (recur (+ i 2) false))
+                    :else (do (.append sb (Pattern/quote (str d))) (recur (+ i 2) false)))))
+            (= c \[)
+            ;; a bracket expression: copy to its closing ], POSIX classes kept, a backslash literal
+            (let [j (loop [j (inc i)]
+                      (let [j (if (and (< j n) (= (.charAt re j) \^)) (inc j) j)
+                            j (if (and (< j n) (= (.charAt re j) \])) (inc j) j)]
+                        (loop [k j]
+                          (cond (>= k n) n
+                                (and (= (.charAt re k) \[) (< (inc k) n) (#{\: \. \=} (.charAt re (inc k))))
+                                (let [e (.indexOf re (str (.charAt re (inc k)) "]") (int (+ k 2)))] (if (neg? e) n (recur (+ e 2))))
+                                (= (.charAt re k) \]) k
+                                :else (recur (inc k))))))
+                  body (subs re (inc i) (min j n))
+                  neg? (.startsWith body "^")
+                  body (if neg? (subs body 1) body)
+                  lead-bracket (.startsWith body "]")
+                  body (if lead-bracket (subs body 1) body)
+                  body (-> body
+                           (str/replace "[:alpha:]" "\\p{Alpha}") (str/replace "[:digit:]" "\\p{Digit}") (str/replace "[:alnum:]" "\\p{Alnum}")
+                           (str/replace "[:space:]" "\\s") (str/replace "[:upper:]" "\\p{Upper}") (str/replace "[:lower:]" "\\p{Lower}")
+                           (str/replace "[:punct:]" "\\p{Punct}") (str/replace "[:blank:]" " \\t") (str/replace "[:xdigit:]" "\\p{XDigit}"))
+                  body (str/replace body #"\\(?![pst])" "\\\\\\\\")
+                  body (str/replace body "[" "\\[")
+                  body (str/replace body "&&" "&\\&")]
+              (.append sb (str "[" (when neg? "^") (when lead-bracket "\\]") body "]"))
+              (recur (inc j) false))
+            (= c \*) (do (if start? (.append sb "\\*") (.append sb "*")) (recur (inc i) false))
+            (= c \.) (do (.append sb ".") (recur (inc i) false))
+            (= c \^) (if (or start? ere?) (do (.append sb "^") (recur (inc i) true)) (do (.append sb "\\^") (recur (inc i) false)))
+            (= c \$) (if (or ere? (= (inc i) n) (and (< (+ i 2) (inc n)) (.startsWith re "\\)" (inc i)))) (do (.append sb "$") (recur (inc i) false)) (do (.append sb "\\$") (recur (inc i) false)))
+            (and (not ere?) (#{\( \) \{ \} \| \+ \?} c)) (do (.append sb \\) (.append sb c) (recur (inc i) false))
+            (#{\( \) \{ \} \| \+ \?} c) (do (.append sb c) (recur (inc i) (= c \()))
+            :else (do (.append sb (Pattern/quote (str c))) (recur (inc i) false))))))))
+
+(defn- sed-parse-script
+  "A sed script (commands separated by ; or newlines): [{:addr :neg? :cmd ...}]. Commands s, d, p; addresses N, $ and /re/."
+  [^String script ere?]
+  (let [n (count script)]
+    (loop [i 0 cmds []]
+      (let [i (loop [i i] (if (and (< i n) (let [c (.charAt script i)] (or (fs-space? c) (= c \;)))) (recur (inc i)) i))]
+        (if (>= i n)
+          cmds
+          (let [[addr i] (cond
+                           (= (.charAt script i) \/)
+                           (let [e (loop [k (inc i)] (cond (>= k n) (refuse "sed: an unterminated address") (= (.charAt script k) \\) (recur (+ k 2)) (= (.charAt script k) \/) k :else (recur (inc k))))]
+                             [{:re (Pattern/compile (bre->java (str/replace (subs script (inc i) e) "\\/" "/") ere?))} (inc e)])
+                           (Character/isDigit (.charAt script i))
+                           (let [m (re-find #"^\d+" (subs script i))] [{:line (Long/parseLong m)} (+ i (count m))])
+                           (= (.charAt script i) \$) [{:last true} (inc i)]
+                           :else [nil i])
+                [neg? i] (if (and (< i n) (= (.charAt script i) \!)) [true (inc i)] [false i])
+                i (loop [i i] (if (and (< i n) (fs-space? (.charAt script i))) (recur (inc i)) i))]
+            (when (>= i n) (refuse "sed: a missing command"))
+            (let [c (.charAt script i)]
+              (case c
+                \d (recur (inc i) (conj cmds {:addr addr :neg? neg? :cmd :d}))
+                \p (recur (inc i) (conj cmds {:addr addr :neg? neg? :cmd :p}))
+                \s (let [delim (.charAt script (inc i))
+                         ;; the pattern and replacement up to unescaped delimiters
+                         scan (fn [from] (loop [k from sb (StringBuilder.)]
+                                           (cond (>= k n) (refuse "sed: an unterminated s command")
+                                                 (and (= (.charAt script k) \\) (< (inc k) n))
+                                                 (let [d (.charAt script (inc k))]
+                                                   (if (= d delim) (recur (+ k 2) (.append sb d)) (recur (+ k 2) (.append (.append sb \\) d))))
+                                                 (= (.charAt script k) delim) [(str sb) (inc k)]
+                                                 :else (recur (inc k) (.append sb (.charAt script k))))))
+                         [re k] (scan (+ i 2))
+                         [repl k] (scan k)
+                         flags (re-find #"^[gpI0-9]*" (subs script k))
+                         k (+ k (count flags))]
+                     (when (re-find #"[0-9]" flags) (refuse "sed: an s command's numeric flag"))
+                     (recur k (conj cmds {:addr addr :neg? neg? :cmd :s :re (Pattern/compile (bre->java re ere?) (if (.contains ^String flags "I") Pattern/CASE_INSENSITIVE 0))
+                                          :repl repl :global? (.contains ^String flags "g") :print? (.contains ^String flags "p")})))
+                (refuse (str "sed's command " c))))))))))
+
+(defn- sed-replacement
+  "The text of REPL for match M: & the whole match, \\1..\\9 groups, \\n a newline."
+  [^String repl ^Matcher m]
+  (let [n (count repl) sb (StringBuilder.)]
+    (loop [i 0]
+      (when (< i n)
+        (let [c (.charAt repl i)]
+          (cond
+            (and (= c \\) (< (inc i) n))
+            (let [d (.charAt repl (inc i))]
+              (cond (Character/isDigit d) (do (.append sb (or (.group m (- (int d) 48)) "")) (recur (+ i 2)))
+                    (= d \n) (do (.append sb \newline) (recur (+ i 2)))
+                    (= d \t) (do (.append sb \tab) (recur (+ i 2)))
+                    :else (do (.append sb d) (recur (+ i 2)))))
+            (= c \&) (do (.append sb (.group m)) (recur (inc i)))
+            :else (do (.append sb c) (recur (inc i)))))))
+    (str sb)))
+
+(defn tool-sed
+  "sed [-n] [-E|-r] [-e SCRIPT]... [SCRIPT] [FILE...]: s (flags g, p, I), d and p, addresses N, $, /re/ and !, over bytes."
+  [ctx args]
+  (let [as (vec (rest args))
+        [scripts files quiet? ere?]
+        (loop [i 0 scripts [] files [] quiet? false ere? false]
+          (if (>= i (count as))
+            [scripts files quiet? ere?]
+            (let [a (as i)]
+              (cond
+                (= a "-n") (recur (inc i) scripts files true ere?)
+                (#{"-E" "-r"} a) (recur (inc i) scripts files quiet? true)
+                (= a "-e") (recur (+ i 2) (conj scripts (get as (inc i) "")) files quiet? ere?)
+                (and (.startsWith ^String a "-") (> (count a) 1) (not= a "-")) (refuse (str "sed's option " a))
+                :else (recur (inc i) scripts (conj files a) quiet? ere?)))))
+        [scripts files] (if (empty? scripts) [[(first files)] (vec (rest files))] [scripts files])
+        _ (when (nil? (first scripts)) (refuse "sed with no script"))
+        cmds (sed-parse-script (str/join "\n" scripts) ere?)
+        in (if (empty? files) (:stdin ctx) (apply cat-bytes (map #(sh/read-file (abs-path (:cwd ctx) %)) files)))
+        text (latin1 (or in empty-bytes))
+        ends-nl? (.endsWith text "\n")
+        lines (let [ls (str/split text #"\n" -1)] (if ends-nl? (butlast ls) ls))
+        total (count lines)
+        out (StringBuilder.)]
+    (doseq [[idx line] (map-indexed vector lines)]
+      (let [lineno (inc idx)
+            matches? (fn [addr] (cond (nil? addr) true (:line addr) (= lineno (:line addr)) (:last addr) (= lineno total)
+                                      :else (.find (.matcher ^Pattern (:re addr) ^String line))))]
+        (loop [cs cmds ^String cur line]
+          (if (empty? cs)
+            (when-not quiet? (.append out cur) (.append out \newline))
+            (let [{:keys [addr neg? cmd] :as c} (first cs)
+                  hit (not= (boolean neg?) (boolean (matches? addr)))]
+              (cond
+                (not hit) (recur (rest cs) cur)
+                (= cmd :d) nil
+                (= cmd :p) (do (.append out cur) (.append out \newline) (recur (rest cs) cur))
+                (= cmd :s) (let [m (.matcher ^Pattern (:re c) cur)
+                                 sb (StringBuilder.) changed? (atom false)
+                                 last-end (loop [pos 0]
+                                            (if (and (<= pos (count cur)) (.find m pos))
+                                              (do (.append sb (subs cur pos (.start m))) (.append sb (sed-replacement (:repl c) m)) (reset! changed? true)
+                                                  (let [e (.end m)]
+                                                    (if (:global? c)
+                                                      (if (= e (.start m))
+                                                        (do (when (< e (count cur)) (.append sb (.charAt cur e))) (recur (inc e)))
+                                                        (recur e))
+                                                      e)))
+                                              pos))
+                                 new (if @changed? (str sb (when (<= last-end (count cur)) (subs cur (min last-end (count cur))))) cur)]
+                             (when (and @changed? (:print? c)) (.append out new) (.append out \newline))
+                             (recur (rest cs) new))))))))
+    (let [s (str out)
+          s (if (and (not ends-nl?) (.endsWith s "\n") (pos? (count s))) (subs s 0 (dec (count s))) s)]
+      (res 0 (->latin1 s) empty-bytes))))
+
+;; ---------------------------------------------------------------------------------------------
+;; the table
+
+(def python-programs
+  "The `%python -c PROGRAM` programs the corpora use, each with its Arbace equivalent: PROGRAM text (byte for byte, after substitution
+  and the shell's quoting) -> a function giving the program's stdout as a string. Data: any other program is refused with the tool's name.
+  llvm/test/FileCheck/dump-input/annotations.txt line 87: 100,000 lines `x` (`\"x\\n\" * 10**5`, end=\"\": nothing after them)."
+  {"print(\"x\\n\" * 10**5, end=\"\")" (fn [] (apply str (repeat 100000 "x\n")))})
+
+(defn tool-python
+  "python3 -c PROGRAM for the programs of `python-programs` alone; anything else (another program, a script file, another option) is refused."
+  [_ctx args]
+  (let [as (rest args)]
+    (if-let [f (and (= 2 (count as)) (= "-c" (first as)) (get python-programs (second as)))]
+      (res 0 (sh/utf8 (f)) "")
+      (refuse (str "the tool \"" (first args) "\" with " (if (and (= "-c" (first as)) (second as)) (str "the program " (pr-str (second as))) "these arguments"))))))
+
+(defn tool-cp
+  "cp SRC DST (a regular file, DST a file or a directory); no option is mapped."
+  [ctx args]
+  (let [as (rest args)]
+    (when (some #(.startsWith ^String % "-") as) (refuse (str "cp's option " (first (filter #(.startsWith ^String % "-") as)))))
+    (when-not (= 2 (count as)) (refuse "cp with other than two operands"))
+    (let [src (File. ^String (abs-path (:cwd ctx) (first as))) dst (File. ^String (abs-path (:cwd ctx) (second as)))
+          dst (if (.isDirectory dst) (File. dst (.getName src)) dst)]
+      (if-not (.isFile src)
+        (res 1 "" (str "cp: can't stat '" (first as) "': No such file or directory\n"))
+        (do (sh/write-file! (str dst) (sh/read-file (str src)) false) (ok))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; cmp and llvm-strings (queue 633, P3: print-check's two tool refusals). Not in default-table, so no suite that refused them
+;; before gets a verdict it did not ask for: a suite names them in its :tools (test/mlir/print_check.ae).
+
+(defn tool-cmp
+  "cmp -s FILE1 FILE2 (POSIX cmp's silent mode, the only one the corpora use: Dialect/Builtin/Bytecode/builtin_fixed.mlir's RUN
+  line 3): exit 0 when the files' bytes are the same, 1 when they differ, 2 when one cannot be read (its message on stderr, as
+  GNU's and BusyBox's cmp print it even with -s). `-` is stdin. Any other option or form is refused."
+  [ctx args]
+  (let [as (vec (rest args))]
+    (when-not (and (= 3 (count as)) (= "-s" (first as))) (refuse (str "cmp " (str/join " " as))))
+    (let [rd (fn [f] (if (= f "-")
+                       (or (:stdin ctx) empty-bytes)
+                       (let [p (abs-path (:cwd ctx) f)] (when (.isFile (File. ^String p)) (sh/read-file p)))))
+          a (rd (as 1)) b (rd (as 2))]
+      (cond (nil? a) (res 2 "" (str "cmp: " (as 1) ": No such file or directory\n"))
+            (nil? b) (res 2 "" (str "cmp: " (as 2) ": No such file or directory\n"))
+            (java.util.Arrays/equals ^"[B" a ^"[B" b) (res 0)
+            :else (res 1)))))
+
+(defn tool-llvm-strings
+  "llvm-strings (llvm/tools/llvm-strings/llvm-strings.cpp at llvmorg-23.1.5, `strings` and main): each run of at least
+  --bytes (-n, default 4) characters that are isPrint (0x20 to 0x7e) or a tab, a line each, with --print-file-name (-f) the
+  file's name first (`{standard input}` for stdin) and with --radix (-t) o, d or x its offset (`%7o `, `%7u `, `%7x `); the
+  files given, else stdin; --all (-a) ignored as there; a file that cannot be read is named on stderr and skipped (exit 0).
+  --help and --version are refused."
+  [ctx args]
+  (let [bad (fn [m] {:exit 1 :stdout empty-bytes :stderr (utf8 (str (first args) ": error: " m "\n"))})
+        parse-n (fn [v] (let [n (try (Long/decode ^String v) (catch Exception _ nil))] (if (and n (pos? (long n))) n ::bad)))]
+    (loop [as (seq (rest args)) n 4 f? false radix "" files [] dashdash false]
+      (if-let [^String a (first as)]
+        (cond
+          (or dashdash (not (.startsWith a "-")) (= a "-")) (recur (next as) n f? radix (conj files a) dashdash)
+          (= a "--") (recur (next as) n f? radix files true)
+          (#{"-a" "--all"} a) (recur (next as) n f? radix files dashdash)
+          (#{"-f" "--print-file-name"} a) (recur (next as) n true radix files dashdash)
+          (or (#{"-n" "--bytes" "-t" "--radix"} a) (re-matches #"(--bytes=|--radix=|-n|-t).+" a))
+          (let [[k v more] (cond (#{"-n" "--bytes" "-t" "--radix"} a) [a (second as) (nnext as)]
+                                 (.startsWith a "--") [(subs a 0 (.indexOf a "=")) (subs a (inc (.indexOf a "="))) (next as)]
+                                 :else [(subs a 0 2) (subs a 2) (next as)])]
+            (cond (nil? v) (bad (str "argument to '" k "' is missing"))
+                  (#{"-n" "--bytes"} k) (let [m (parse-n v)]
+                                          (if (= m ::bad) (bad (str "expected a positive integer, but got '" v "'"))
+                                              (recur more m f? radix files dashdash)))
+                  (#{"" "o" "d" "x"} v) (recur more n f? v files dashdash)
+                  :else (bad "--radix value should be one of: '' (no offset), 'o' (octal), 'd' (decimal), 'x' (hexadecimal)")))
+          :else (refuse (str "llvm-strings' option " a)))
+        (let [out (java.io.ByteArrayOutputStream.) err (StringBuilder.)
+              emit (fn [^String nm ^bytes bs ^long off ^long len]
+                     (when (>= len (long n))
+                       (let [pre (str (when f? (str nm ": "))
+                                      (case radix "" "" "o" (format "%7o " off) "d" (format "%7d " off) "x" (format "%7x " off)))
+                             pb (->latin1 pre)]
+                         (.write out pb 0 (alength pb)) (.write out bs (int off) (int len)) (.write out 10))))]
+          (doseq [file (if (empty? files) ["-"] files)]
+            (let [^bytes bs (if (= file "-")
+                              (or (:stdin ctx) empty-bytes)
+                              (let [p (abs-path (:cwd ctx) file)] (when (.isFile (File. ^String p)) (sh/read-file p))))
+                  nm (if (= file "-") "{standard input}" file)]
+              (if (nil? bs)
+                (.append err (str file ": No such file or directory\n"))
+                (let [len (alength bs)]
+                  (loop [i 0 s -1]
+                    (if (< i len)
+                      (let [c (bit-and (long (aget bs i)) 0xff) p? (or (<= 0x20 c 0x7e) (= c 9))]
+                        (cond (and p? (neg? s)) (recur (inc i) i)
+                              p? (recur (inc i) s)
+                              (>= s 0) (do (emit nm bs s (- i s)) (recur (inc i) -1))
+                              :else (recur (inc i) s)))
+                      (when (>= s 0) (emit nm bs s (- len s)))))))))
+          {:exit 0 :stdout (.toByteArray out) :stderr (utf8 (str err))})))))
+
+(def default-table
+  {"FileCheck" filecheck "not" tool-not "count" tool-count "split-file" tool-split-file "printf" tool-printf
+   "echo" tool-echo "@echo" tool-echo "cat" tool-cat "sed" tool-sed "cp" tool-cp "python3" tool-python
+   "true" (fn [_ _] (res 0)) "false" (fn [_ _] (res 1)) ":" (fn [_ _] (res 0))})
+
+(defn resolver
+  "The ctx's :resolve: (fn [ctx name]) -> tool fn or nil. NAME is argv[0]: a bare name or a path whose directory is the suite's
+  tools directory or a system one. The suite's :tools merge over the default table."
+  [suite]
+  (let [table (merge default-table (:tools suite))
+        dirs (into #{"/bin" "/usr/bin" "/usr/local/bin"} (:tool-dirs suite))]
+    (fn [_ctx ^String nm]
+      (let [i (.lastIndexOf nm "/")
+            base (if (neg? i) nm (subs nm (inc i)))
+            dir (if (neg? i) nil (subs nm 0 i))]
+        (when (and (not (.startsWith nm ".")) (or (nil? dir) (dirs dir)))
+          (get table base))))))
