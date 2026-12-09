@@ -47,7 +47,7 @@
 (defn- state [] (:ompb @l/*m*))
 (defn- swap-state! [f & args] (swap! l/*m* (fn [m] (apply update m :ompb f args))))
 
-(declare finalize! create-offload-entries-and-info-metadata! raise-constant-allocas!)
+(declare finalize! create-offload-entries-and-info-metadata! raise-constant-allocas! emit-used!)
 
 (defn ensure!
   "ModuleTranslation::getOpenMPBuilder: the builder made once per module (its configuration: no target device, the default
@@ -944,10 +944,14 @@
                                    (l/emit! {:t 'void :void? true :form (fn [_] '(ret void))})
                                    (orefuse "an OpenMP region without exits in a function returning a value")))
                              1 (cfg/emit-br! (first exits) false))
-                           ;; deallocVars: DeviceSharedMemCodeExtractor's __kmpc_free_shared of the struct at each deallocation
-                           ;; block's first insertion point (the outer ones, else the exit block)
+                           ;; deallocVars: DeviceSharedMemCodeExtractor's __kmpc_free_shared of the struct at its deallocation
+                           ;; block's first insertion point: OuterDeallocBBs when not empty, else the exit block. At the pin
+                           ;; OuterDeallocBBs is always empty: createParallel, createTaskloop, createTask and createDistribute
+                           ;; fill it with copy(OuterDeallocBlocks, OI->OuterDeallocBBs.end()) after a reserve, which
+                           ;; writes past its end and leaves its size 0 (OMPIRBuilder.cpp:1943, 2353, 2706, 11777); so the
+                           ;; exit block, whatever blocks the caller gave (:dealloc-blocks, kept for the record)
                            (when (and sarg (:device-shared-mem oi))
-                             (doseq [db (or (seq (:dealloc-blocks oi)) [(:exit oi)])]
+                             (let [db (:exit oi)]
                                (free-shared-at! [db (cfg/first-non-phi-id db)] sarg stype)))
                            c))))]
           ;; insertReplacerCall: the branches to the header from outside the region go to codeRepl
@@ -997,7 +1001,12 @@
   ;; ConstantAllocaRaiseCandidates: the device's kernels
   (doseq [f (:alloca-raise (state))] (raise-constant-allocas! f))
   (when (or (seq (:offload-entries (state))) (seq (:offload-globals (state))))
-    (create-offload-entries-and-info-metadata!)))
+    (create-offload-entries-and-info-metadata!))
+  ;; Config.EmitLLVMUsedMetaInfo (createReductionsGPU's setEmitLLVMUsed): the transfer medium in a new llvm.compiler.used
+  (when (:emit-llvm-used (state))
+    (let [nm "__openmp_nvptx_data_transfer_temporary_storage"
+          g (or (some #(when (= nm (:name %)) %) (:globals @l/*m*)) (fail "llvm.compiler.used of no transfer medium"))]
+      (emit-used! "llvm.compiler.used" [(ir/c-global (ptr-of (:as g 0)) nm)]))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; createParallel
@@ -2126,7 +2135,7 @@
           (when-not (nth byref i) (store! reduced lp))))
       (cfg/emit-ret-void!))))
 
-(defn create-reductions!
+(defn- create-reductions-host!
   "createReductions on the host, at the builder's point (a location of no debug location: the builder's point only): its block
   split there (reduce.finalize, the branch dropped), the array red.array of the private variables' pointers allocated at the
   alloca block's terminator and filled, __kmpc_reduce{,_nowait} with the ident (ATOMIC_REDUCE when every reduction has an atomic
@@ -2136,8 +2145,6 @@
   unreachable). `infos` [{:et :var :priv :gen :atomic-gen}], the generators (fn [ip lhs rhs] value) and (fn [ip et lhs rhs]).
   The point at the end of reduce.finalize."
   [alloca-ip infos byref nowait?]
-  (when (gpu?) (orefuse "a reduction on a GPU (createReductionsGPU, OMPIRBuilder.cpp:3173-4960)"))
-  (when (:sp @l/*fn*) (orefuse "reductions in a function with debug info (the builder's debug locations in the reduction function)"))
   (let [fnrec l/*fn*
         [ib at] (cfg/ip)
         _ (set! l/*cur-loc* nil)
@@ -2184,6 +2191,19 @@
     (populate-reduction-func! rfn infos byref)
     (cfg/set-ip-end! cont)
     (cfg/ip)))
+
+(declare create-reductions-gpu!)
+
+(defn create-reductions!
+  "createReductions at the builder's point (a location of no debug location), `infos` [{:et :var :priv :gen :atomic-gen :dpp-gen
+  :byref-alloc-type :byref-elem-type}]: on a GPU (Config.isGPU) createReductionsGPU (IsSPMD false: a teams reduction takes the
+  per-thread scratch), else createReductions on the host. Reductions in a function with debug info refused (the builder's debug
+  locations in the reduction functions). The point at the end of reduce.finalize."
+  [alloca-ip infos byref nowait? teams?]
+  (when (:sp @l/*fn*) (orefuse "reductions in a function with debug info (the builder's debug locations in the reduction function)"))
+  (if (gpu?)
+    (create-reductions-gpu! alloca-ip infos byref nowait? teams?)
+    (create-reductions-host! alloca-ip infos byref nowait?)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Inlined regions (EmitOMPInlinedRegion: master, masked, critical, single, ordered, scope)
@@ -4446,3 +4466,582 @@
               (cfg/emit-ret-void!))))))
     (cfg/restore-ip! saved)
     (ir/c-global 'ptr (:name @nf))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Reductions on a GPU (createReductionsGPU and its helpers, OMPIRBuilder.cpp:3102-4891)
+
+(defn ptr-cast!
+  "IRBuilder::CreatePointerBitCastOrAddrSpaceCast(V, T, Name): V when it has the type, a constant folded, else an addrspacecast
+  named `nm` (nil: none)."
+  [v t nm]
+  (named-cast! 'addrspacecast v t nm))
+
+(defn- vname
+  "Value::getName of a local value in the builder's function (its unique name, \"\" when unnamed)."
+  ^String [v]
+  (or (when (= :local (:k v)) (l/value-name l/*fn* (:id v))) ""))
+
+(defn- idx-gep2!
+  "IRBuilder::CreateInBoundsGEP(Ty, Ptr, {IndexTy i0, IndexTy i1}): the index type the default globals address space's."
+  [t p i0 i1]
+  (let [it (ir/index-type (ptr-of (dl-as :globals-as)))]
+    (l/emit! {:t (:t p) :form (fn [w] (list 'getelementptr :inbounds t (l/tv w p) (l/tv w (ir/c-int it i0)) (l/tv w (ir/c-int it i1))))})))
+
+(defn- gep-on!
+  "IRBuilder::CreateGEP or CreateInBoundsGEP(Ty, Ptr, Idx) of a non-constant index or pointer: unnamed, the pointer's type."
+  [inbounds? t p idx]
+  (l/emit! {:t (:t p) :form (fn [w] (apply list 'getelementptr (concat (when inbounds? [:inbounds]) [t (l/tv w p)] (map #(l/tv w %) idx))))}))
+
+(defn- aligned-load! "IRBuilder::CreateAlignedLoad(Ty, Ptr, Align) (`vol?`: CreateLoad's volatile, at the ABI alignment)."
+  [t p al vol?]
+  (l/emit! {:t t :form (fn [w] (apply list 'load t (l/tv w p) (concat (when vol? [:volatile true]) [:align al])))}))
+
+(defn- aligned-store! "IRBuilder::CreateAlignedStore(Val, Ptr, Align) (`vol?`: CreateStore's volatile, at the ABI alignment)."
+  [v p al vol?]
+  (l/emit! {:t 'void :void? true :form (fn [w] (apply list 'store (l/tv w v) (l/tv w p) (concat (when vol? [:volatile true]) [:align al])))}))
+
+(defn- grid-warp-size
+  "getGridValue(T, Kernel)'s GV_Warp_Size: on AMDGPU 64 when the function's target-features hold +wavefrontsize64, else 32;
+  NVPTX's 32 (SPIR-V's refused with its runtime calls)."
+  [fnrec]
+  (cond (t-amdgpu?) (if (some #(and (vector? %) (= "target-features" (first %)) (str/includes? (str (second %)) "+wavefrontsize64"))
+                              (:fn-attrs @fnrec))
+                      64 32)
+        (t-nvptx?) 32
+        :else (orefuse "a GPU reduction on a target with no grid values (getGridValue)")))
+
+(defn- warp-size ^long [] (long (or (:warp-size (state)) (fail "Config.getGridValue before setGridValue"))))
+
+(defn- gpu-thread-id! "getGPUThreadID: __kmpc_get_hardware_thread_id_in_block()." []
+  (runtime-call! "__kmpc_get_hardware_thread_id_in_block" [] nil))
+
+(defn- nvptx-warp-id! "getNVPTXWarpID: the thread id shifted right (ashr) by log2 of the warp size, nvptx_warp_id." []
+  (bin! 'ashr (gpu-thread-id!) (ir/c-int 'i32 (Long/numberOfTrailingZeros (warp-size))) "nvptx_warp_id" []))
+
+(defn- nvptx-lane-id! "getNVPTXLaneID: the thread id and the lane mask (~0u >> (32 - log2 of the warp size)), nvptx_lane_id." []
+  (let [bits (Long/numberOfTrailingZeros (warp-size))]
+    (bin! 'and (gpu-thread-id!) (ir/c-int 'i32 (unsigned-bit-shift-right 0xFFFFFFFF (- 32 bits))) "nvptx_lane_id" [])))
+
+(defn- cast-value-to-type!
+  "castValueToType(AllocaIP, From, ToType): the value of the type, a bitcast of the same store size, a signed integer cast,
+  else through an alloca of the type at the alloca point (stored by its default address space's pointer, loaded back)."
+  [aip v to]
+  (let [from (:t v)]
+    (cond (= from to) v
+          (= (ir/store-size from) (ir/store-size to)) (l/cast! 'bitcast v to)
+          (and (ir/int-width from) (ir/int-width to)) (int-cast! v to true)
+          :else (let [a (cfg/with-guard (cfg/restore-ip! aip) (alloca! to nil))]
+                  (store! v (ptr-cast! a 'ptr nil))
+                  (load! to a nil)))))
+
+(defn- runtime-shuffle!
+  "createRuntimeShuffleFunction(AllocaIP, Element, ElementType, Offset): the element cast to i32 (up to 4 bytes) or i64, the warp
+  size truncated to i16, __kmpc_shuffle_int32 or __kmpc_shuffle_int64 of them and the offset, its result cast back."
+  [aip elem et offset]
+  (let [size (ir/store-size et)
+        _ (when (> size 8) (fail "Unsupported bitwidth in shuffle instruction"))
+        ct (if (<= size 4) 'i32 'i64)
+        ec (cast-value-to-type! aip elem ct)
+        ws (int-cast! (runtime-call! "__kmpc_get_warp_size" [] nil) 'i16 true)
+        fname (if (<= size 4) "__kmpc_shuffle_int32" "__kmpc_shuffle_int64")
+        _ (runtime-function! fname)
+        r (runtime-call! fname [ec offset (int-cast! ws 'i16 true)] nil)]
+    (cast-value-to-type! aip r ct)))
+
+(defn- ptr-diff!
+  "IRBuilder::CreatePtrDiff(i8, LHS, RHS): the two pointers' addresses (ptrtoaddr) subtracted."
+  [a b]
+  (let [at (ir/index-type (:t a))]
+    (bin! 'sub (l/cast! 'ptrtoaddr a at) (l/cast! 'ptrtoaddr b at) nil [])))
+
+(defn- shuffle-and-store!
+  "shuffleAndStore(AllocaIP, SrcAddr, DstAddr, ElemType, Offset): the element's store size shuffled in parts of 8, 4, 2 and 1
+  bytes, each part's pointers cast to the default address space and a (dead) getelementptr of the element past the source; a
+  part repeated by a loop (.shuffle.pre_cond, .shuffle.then, .shuffle.exit, its pointers phis, the loads and stores at the
+  element's preferred alignment) or once (an integer element's result truncated), the pointers stepped past it."
+  [aip src dst et offset]
+  (let [it (ir/index-type (ptr-of (dl-as :globals-as)))
+        one (ir/c-int it 1)]
+    (loop [int-size 8 size (ir/store-size et) ptr src elem-ptr dst]
+      (when (>= int-size 1)
+        (if (< size int-size)
+          (recur (quot int-size 2) size ptr elem-ptr)
+          (let [int-t (symbol (str "i" (* 8 int-size)))
+                ptr (ptr-cast! ptr 'ptr (str (vname ptr) ".ascast"))
+                src-gep (gep-on! false et src [one])
+                elem-ptr (ptr-cast! elem-ptr 'ptr (str (vname elem-ptr) ".ascast"))
+                [ptr elem-ptr]
+                (if (> (quot size int-size) 1)
+                  (let [ptr-end (ptr-cast! src-gep 'ptr nil)
+                        pre (l/new-block) then (l/new-block) exit (l/new-block)
+                        cur l/*insert*
+                        _ (emit-block! pre ".shuffle.pre_cond" false)
+                        [ps ps-in] (phi! (:t ptr) nil)
+                        _ (.add ^java.util.ArrayList ps-in [ptr cur])
+                        [pd pd-in] (phi! (:t elem-ptr) nil)
+                        _ (.add ^java.util.ArrayList pd-in [elem-ptr cur])
+                        diff (ptr-diff! ptr-end (ptr-cast! ps 'ptr nil))
+                        _ (cfg/emit-condbr! (icmp! "sgt" diff (ir/c-int 'i64 (dec int-size)) nil) then exit)
+                        _ (emit-block! then ".shuffle.then" false)
+                        al (ir/pref-align et)
+                        res (runtime-shuffle! aip (aligned-load! int-t ps al false) int-t offset)
+                        _ (aligned-store! res pd al false)
+                        lp (gep-on! false int-t ps [one])
+                        lep (gep-on! false int-t pd [one])]
+                    (.add ^java.util.ArrayList ps-in [lp then])
+                    (.add ^java.util.ArrayList pd-in [lep then])
+                    (emit-branch! pre)
+                    (emit-block! exit ".shuffle.exit" false)
+                    [ps pd])
+                  (let [res (runtime-shuffle! aip (load! int-t ptr nil) int-t offset)
+                        res (if (and (ir/int-width et) (< (long (ir/int-width et)) (long (ir/int-width (:t res)))))
+                              (l/cast! 'trunc res et)
+                              res)]
+                    (store! res elem-ptr)
+                    [(gep-on! false int-t ptr [one]) (gep-on! false int-t elem-ptr [one])]))]
+            (recur (quot int-size 2) (rem size int-size) ptr elem-ptr)))))))
+
+(defn- generate-reduction-descriptor!
+  "generateReductionDescriptor(DescriptorAddr, DataPtr, SrcDescriptorAddr, DescriptorType, DataPtrPtrGen): the source
+  descriptor copied (memcpy of the type's store size, both at its preferred alignment), its data pointer's field (the
+  generator) set to the data pointer cast to the default address space (.ascast)."
+  [daddr data-ptr src-daddr dtype gen]
+  (let [al (ir/pref-align dtype)]
+    (l/call-intrinsic! "memcpy" 'void [daddr src-daddr (ir/c-int 'i64 (ir/store-size dtype)) (ir/c-int 'i1 0)]
+                       :arg-attrs [[(list :align al)] [(list :align al)]])
+    (let [field (gen daddr)]
+      (store! (ptr-cast! data-ptr 'ptr ".ascast") field))))
+
+(defn- create-reduction-descriptor-copy!
+  "createReductionDescriptorCopy(AllocaIP, RI, DataPtr, SrcDescriptorAddr, DescriptorPtrTy): an alloca of the by-ref allocated
+  type at the alloca point (its preferred alignment), cast (.ascast), the descriptor generated into it; the cast."
+  [aip ri data-ptr src-daddr dptr-t]
+  (let [at (or (:byref-alloc-type ri) (orefuse "a by-ref GPU reduction without an alloc region's alloca (ByRefAllocatedType)"))
+        d (cfg/with-guard
+            (cfg/restore-ip! aip)
+            (let [a (alloca! at nil)] (ptr-cast! a dptr-t (str (vname a) ".ascast"))))]
+    (generate-reduction-descriptor! d data-ptr src-daddr at (:dpp-gen ri))
+    d))
+
+(defn- byref-elem-type [ri]
+  (or (:byref-elem-type ri) (orefuse "a by-ref GPU reduction without byref_element_type (ByRefElementType)")))
+
+(defn- emit-reduction-list-copy!
+  "emitReductionListCopy(AllocaIP, Action, ReductionArrayTy, ..., SrcBase, DestBase, IsByRef, RemoteLaneOffset): each
+  element's source address loaded from the source list; RemoteLaneToThread (`remote?`) an .omp.reduction.element (the by-ref
+  allocated type or the element's) at the alloca point, the remote lane's value shuffled into it (a by-ref element's data, through
+  its descriptor's data pointer into a local of its element type, then the descriptor copied with that local as its data), the
+  destination list's slot pointed at it; ThreadCopy the element loaded and stored at the destination list's address."
+  [aip remote? infos rat src-base dest-base byref offset]
+  (doseq [[i ri] (map-indexed vector infos)]
+    (let [byref? (nth byref i)
+          sea (load! 'ptr (idx-gep2! rat src-base 0 i) nil)
+          depa (idx-gep2! rat dest-base 0 i)
+          [dest-alloca dea] (if remote?
+                              (cfg/with-guard
+                                (cfg/restore-ip! aip)
+                                (let [a (alloca! (if byref? (or (:byref-alloc-type ri) (orefuse "a by-ref GPU reduction without an alloc region's alloca (ByRefAllocatedType)")) (:et ri))
+                                                 ".omp.reduction.element")]
+                                  [a (ptr-cast! a 'ptr (str (vname a) ".ascast"))]))
+                              [nil (load! 'ptr depa nil)])]
+      (if remote?
+        (let [gen (when byref? (:dpp-gen ri))
+              [st ssrc sdst local] (cond
+                                     (and byref? gen)
+                                     (let [p (load! 'ptr (gen sea) nil)
+                                           ls (cfg/with-guard (cfg/restore-ip! aip) (alloca! (byref-elem-type ri) nil))]
+                                       [(byref-elem-type ri) p ls ls])
+                                     byref? [(byref-elem-type ri) sea dea nil]
+                                     :else [(:et ri) sea dea nil])]
+          (shuffle-and-store! aip ssrc sdst st offset)
+          (when gen
+            (generate-reduction-descriptor! (ptr-cast! dest-alloca 'ptr ".ascast") local sea (:byref-alloc-type ri) gen))
+          (store! (ptr-cast! dea 'ptr (str (vname dea) ".ascast")) depa))
+        (store! (load! (:et ri) sea nil) dea)))))
+
+(defn- gpu-fn!
+  "Function::Create(void(PARAMS), internal, NAME, M) with the reduction's function attributes, its parameters noundef (and
+  `sext` ones signext), an entry block."
+  [nm params fattrs sext]
+  (let [nf (internal-fn! nm params [] fattrs)]
+    (swap! nf assoc :param-attrs (vec (for [i (range (count params))]
+                                        (cond-> (add-attr [] :noundef) (contains? sext i) (add-attr :signext)))))
+    nf))
+
+(defn- create-reduction-function!
+  "createReductionFunction(ReducerName, ..., FuncAttrs): NAME_omp$reduction$reduction_func(ptr noundef, ptr noundef): its
+  arguments stored in allocas (.addr, cast .ascast) and loaded, each reduction's right then left pointer loaded from the two lists
+  (cast to the private and the original variable's types), loaded when by value, combined by the generator (stored back by
+  value); ret void; the non-entry allocas hoisted to the entry."
+  [reducer infos byref fattrs]
+  (let [nf (gpu-fn! (str reducer (platform-name ["omp" "reduction" "reduction_func"])) '[ptr ptr] fattrs #{})
+        [a0 a1] (:args @nf)
+        rat (list 'array (count infos) 'ptr)]
+    (binding [l/*fn* nf l/*insert* (first (:blocks @nf)) l/*insert-before* nil]
+      (let [la (alloca! 'ptr (str (vname a0) ".addr"))
+            ra (alloca! 'ptr (str (vname a1) ".addr"))
+            lc (ptr-cast! la 'ptr (str (vname la) ".ascast"))
+            rc (ptr-cast! ra 'ptr (str (vname ra) ".ascast"))
+            _ (store! a0 lc)
+            _ (store! a1 rc)
+            lap (load! 'ptr lc nil)
+            rap (load! 'ptr rc nil)]
+        (doseq [[i ri] (map-indexed vector infos)]
+          (let [rp (load! 'ptr (idx-gep2! rat rap 0 i) nil)
+                rptr (ptr-cast! rp (:t (:priv ri)) (str (vname rp) ".ascast"))
+                lp (load! 'ptr (idx-gep2! rat lap 0 i) nil)
+                lptr (ptr-cast! lp (:t (:var ri)) (str (vname lp) ".ascast"))
+                [lhs rhs] (if (nth byref i) [lptr rptr] [(load! (:et ri) lptr nil) (load! (:et ri) rptr nil)])
+                reduced ((:gen ri) (cfg/ip) lhs rhs)]
+            (set! l/*cur-loc* nil)
+            (when-not (nth byref i) (store! reduced lptr))))
+        (cfg/emit-ret-void!)))
+    (hoist-non-entry-allocas! nf)
+    nf))
+
+(defn- call-reduce-fn!
+  "createRuntimeFunctionCall(ReduceFn, {a, b}) with the nounwind function attribute."
+  [rfn a b]
+  (l/call-value! (ir/c-global 'ptr (:name @rfn)) '(fn void [ptr ptr]) [a b] {:fn-attrs [:nounwind]}))
+
+(defn- emit-shuffle-and-reduce-fn!
+  "emitShuffleAndReduceFunction: _omp_reduction_shuffle_and_reduce_func(ptr, i16, i16, i16) (noundef, the i16s signext): its
+  arguments through allocas (.addr, the .omp.reduction.remote_reduce_list beside them, all cast .ascast), the remote lane's list
+  copied (RemoteLaneToThread, the allocas after the remote list's), the reduction function called (nounwind) when the algorithm's
+  condition holds (then, else, ifcont), the remote list copied back to the local one (ThreadCopy) when the algorithm is 1 and the
+  lane at or past the offset."
+  [infos rfn fattrs byref]
+  (let [nf (gpu-fn! "_omp_reduction_shuffle_and_reduce_func" '[ptr i16 i16 i16] fattrs #{1 2 3})
+        entry (first (:blocks @nf))
+        [rl-arg lane-arg off-arg algo-arg] (:args @nf)
+        rat (list 'array (count infos) 'ptr)
+        i16 #(ir/c-int 'i16 %)]
+    (binding [l/*fn* nf l/*insert* entry l/*insert-before* nil]
+      (let [rla (alloca! 'ptr (str (vname rl-arg) ".addr"))
+            lia (alloca! 'i16 (str (vname lane-arg) ".addr"))
+            roa (alloca! 'i16 (str (vname off-arg) ".addr"))
+            ava (alloca! 'i16 (str (vname algo-arg) ".addr"))
+            rrl (alloca! rat ".omp.reduction.remote_reduce_list")
+            rlc (ptr-cast! rla 'ptr (str (vname rla) ".ascast"))
+            lic (ptr-cast! lia 'ptr (str (vname lia) ".ascast"))
+            roc (ptr-cast! roa 'ptr (str (vname roa) ".ascast"))
+            avc (ptr-cast! ava 'ptr (str (vname ava) ".ascast"))
+            rrlc (ptr-cast! rrl 'ptr (str (vname rrl) ".ascast"))
+            _ (store! rl-arg rlc)
+            _ (store! lane-arg lic)
+            _ (store! off-arg roc)
+            _ (store! algo-arg avc)
+            rl (load! 'ptr rlc nil)
+            lane (load! 'i16 lic nil)
+            off (load! 'i16 roc nil)
+            algo (load! 'i16 avc nil)
+            aip [entry (cfg/next-id entry (:id rrl))]
+            _ (emit-reduction-list-copy! aip true infos rat rl rrlc byref off)
+            c-algo0 (icmp! "eq" algo (i16 0) nil)
+            algo1 (icmp! "eq" algo (i16 1) nil)
+            lane-comp (icmp! "ult" lane off nil)
+            c-algo1 (bin! 'and algo1 lane-comp nil [])
+            algo2 (icmp! "eq" algo (i16 2) nil)
+            lane-and1 (bin! 'and lane (i16 1) nil [])
+            lane-id-comp (icmp! "eq" lane-and1 (i16 0) nil)
+            algo2-lane (bin! 'and algo2 lane-id-comp nil [])
+            off-comp (icmp! "sgt" off (i16 0) nil)
+            c-algo2 (bin! 'and algo2-lane off-comp nil [])
+            ca0-ca1 (bin! 'or c-algo0 c-algo1 nil [])
+            c-reduce (bin! 'or ca0-ca1 c-algo2 nil [])
+            then-b (l/new-block) else-b (l/new-block) merge-b (l/new-block)]
+        (cfg/emit-condbr! c-reduce then-b else-b)
+        (emit-block! then-b "then" false)
+        (call-reduce-fn! rfn (ptr-cast! rl 'ptr nil) (ptr-cast! rrlc 'ptr nil))
+        (cfg/emit-br! merge-b true)
+        (emit-block! else-b "else" false)
+        (cfg/emit-br! merge-b true)
+        (emit-block! merge-b "ifcont" false)
+        (let [algo1 (icmp! "eq" algo (i16 1) nil)
+              lane-ge (icmp! "uge" lane off nil)
+              c-copy (bin! 'and algo1 lane-ge nil [])
+              then-b (l/new-block) else-b (l/new-block) merge-b (l/new-block)]
+          (cfg/emit-condbr! c-copy then-b else-b)
+          (emit-block! then-b "then" false)
+          (emit-reduction-list-copy! aip false infos rat rrlc rl byref nil)
+          (cfg/emit-br! merge-b true)
+          (emit-block! else-b "else" false)
+          (cfg/emit-br! merge-b true)
+          (emit-block! merge-b "ifcont" false)
+          (cfg/emit-ret-void!))))
+    nf))
+
+(def ^:private transfer-medium "__openmp_nvptx_data_transfer_temporary_storage")
+
+(defn- transfer-medium!
+  "emitInterWarpCopyFunction's transfer medium: the module's global variable of the name (M.getGlobalVariable), else a new weak
+  one of [WarpSize x i32], undef, in address space 3; its pointer."
+  []
+  (if-let [g (some #(when (= transfer-medium (:name %)) %) (:globals @l/*m*))]
+    (ir/c-global (ptr-of (:as g 0)) transfer-medium)
+    (let [at (list 'array (warp-size) 'i32)]
+      (l/add-global! {:name transfer-medium :t at :as 3 :linkage :weak :constant false :init (ir/c-undef at)})
+      (ir/c-global (ptr-of 3) transfer-medium))))
+
+(defn- emit-inter-warp-copy-fn!
+  "emitInterWarpCopyFunction: _omp_reduction_inter_warp_copy_func(ptr noundef, i32 noundef): the thread id, lane id and warp id
+  (nvptx_lane_id, nvptx_warp_id), the arguments' allocas (.addr, cast .ascast) and stores before them; per reduction, its element
+  (the by-ref element type's) moved in parts of 4, 2 and 1 bytes (a part repeated by a loop over .cnt.addr: precond, body, exit),
+  each part: a barrier (a location of no debug location, the cancellation checked), the warp master's (warp_master) volatile store
+  of its element into the transfer medium's slot of its warp (then, else, ifcont), a barrier, the active threads'
+  (is_active_thread: below the number of warps) volatile load of their slot stored into their element."
+  [infos fattrs byref]
+  (let [nf (gpu-fn! "_omp_reduction_inter_warp_copy_func" '[ptr i32] fattrs #{})
+        entry (first (:blocks @nf))
+        [rl-arg nw-arg] (:args @nf)
+        medium (transfer-medium!)
+        mt (list 'array (warp-size) 'i32)
+        n (count infos)
+        rlat (list 'array n 'ptr)
+        i32 #(ir/c-int 'i32 %)]
+    (binding [l/*fn* nf l/*insert* entry l/*insert-before* nil]
+      (let [tid (gpu-thread-id!)
+            lane (nvptx-lane-id!)
+            wid (nvptx-warp-id!)
+            _ (cfg/restore-ip! [entry (cfg/first-non-phi-id entry)])
+            rla (alloca! 'ptr (str (vname rl-arg) ".addr"))
+            nwa (alloca! 'i32 (str (vname nw-arg) ".addr"))
+            rlc (ptr-cast! rla 'ptr (str (vname rla) ".ascast"))
+            nwc (ptr-cast! nwa 'ptr (str (vname nwa) ".ascast"))
+            _ (store! rl-arg rlc)
+            _ (store! nw-arg nwc)
+            aip [entry (cfg/next-id entry (:id nwa))]
+            _ (cfg/set-ip-end! entry)
+            rl (load! 'ptr rlc nil)]
+        (doseq [[i ri] (map-indexed vector infos)]
+          (let [byref? (nth byref i)
+                gen (when byref? (:dpp-gen ri))
+                elem-ptr! (fn [cnt iters]
+                            (let [p (load! 'ptr (idx-gep2! rlat rl 0 i) nil)
+                                  p (if gen (load! 'ptr (gen p) nil) p)]
+                              (if (> iters 1) (gep-on! false 'i32 p [cnt]) p)))]
+            (loop [ty-size 4 real (ir/alloc-size (if byref? (byref-elem-type ri) (:et ri)))]
+              (when (and (pos? ty-size) (pos? real))
+                (let [ct (symbol (str "i" (* 8 ty-size)))
+                      iters (quot real ty-size)]
+                  (if (zero? iters)
+                    (recur (quot ty-size 2) real)
+                    (let [[cnt cnt-addr pre exit]
+                          (when (> iters 1)
+                            (let [ca (cfg/with-guard
+                                       (cfg/restore-ip! aip)
+                                       (let [a (alloca! 'i32 ".cnt.addr")] (ptr-cast! a 'ptr (str (vname a) ".ascast"))))
+                                  _ (store! (i32 0) ca)
+                                  pre (l/new-block) exit (l/new-block) body (l/new-block)
+                                  _ (emit-block! pre "precond" false)
+                                  cnt (load! 'i32 ca nil)]
+                              (cfg/emit-condbr! (icmp! "ult" cnt (i32 iters) nil) body exit)
+                              (emit-block! body "body" false)
+                              [cnt ca pre exit]))
+                          _ (binding [l/*cur-loc* nil] (create-barrier! :unknown false true))
+                          then-b (l/new-block) else-b (l/new-block) merge-b (l/new-block)
+                          _ (cfg/emit-condbr! (icmp! "eq" lane (i32 0) "warp_master") then-b else-b)
+                          _ (emit-block! then-b "then" false)
+                          ep (elem-ptr! cnt iters)
+                          mp (gep-on! true mt medium [(ir/c-int 'i64 0) wid])
+                          elem (load! ct ep nil)
+                          _ (aligned-store! elem mp (ir/abi-align ct) true)
+                          _ (cfg/emit-br! merge-b true)
+                          _ (emit-block! else-b "else" false)
+                          _ (cfg/emit-br! merge-b true)
+                          _ (emit-block! merge-b "ifcont" false)
+                          _ (binding [l/*cur-loc* nil] (create-barrier! :unknown false true))
+                          w0-then (l/new-block) w0-else (l/new-block) w0-merge (l/new-block)
+                          nwv (load! 'i32 nwc nil)
+                          _ (cfg/emit-condbr! (icmp! "ult" tid nwv "is_active_thread") w0-then w0-else)
+                          _ (emit-block! w0-then "then" false)
+                          smp (gep-on! true mt medium [(ir/c-int 'i64 0) tid])
+                          tep (elem-ptr! cnt iters)
+                          smv (aligned-load! ct smp (ir/abi-align ct) true)
+                          _ (store! smv tep)
+                          _ (cfg/emit-br! w0-merge true)
+                          _ (emit-block! w0-else "else" false)
+                          _ (cfg/emit-br! w0-merge true)
+                          _ (emit-block! w0-merge "ifcont" false)]
+                      (when (> iters 1)
+                        (store! (bin! 'add cnt (i32 1) nil [:nsw]) cnt-addr)
+                        (emit-branch! pre)
+                        (emit-block! exit "exit" false))
+                      (recur (quot ty-size 2) (rem real ty-size)))))))))
+        (cfg/emit-ret-void!)))
+    nf))
+
+(defn- buffer-fn-prologue!
+  "The list-to-global and global-to-list functions' head: (ptr, i32, ptr) noundef, the three arguments stored in allocas (.addr;
+  `red-list` an .omp.reduction.red_list beside them) cast .ascast. [function entry buffer-cast idx-cast list-cast red-list-alloca
+  red-list-cast]."
+  [nm fattrs red-list-t]
+  (let [nf (gpu-fn! nm '[ptr i32 ptr] fattrs #{})
+        entry (first (:blocks @nf))
+        [b-arg i-arg r-arg] (:args @nf)]
+    (binding [l/*fn* nf l/*insert* entry l/*insert-before* nil]
+      (let [ba (alloca! 'ptr (str (vname b-arg) ".addr"))
+            ia (alloca! 'i32 (str (vname i-arg) ".addr"))
+            ra (alloca! 'ptr (str (vname r-arg) ".addr"))
+            lrl (when red-list-t (alloca! red-list-t ".omp.reduction.red_list"))
+            aip [entry (cfg/first-id entry)]
+            bc (ptr-cast! ba 'ptr (str (vname ba) ".ascast"))
+            ic (ptr-cast! ia 'ptr (str (vname ia) ".ascast"))
+            rc (ptr-cast! ra 'ptr (str (vname ra) ".ascast"))
+            lrlc (when lrl (ptr-cast! lrl 'ptr (str (vname lrl) ".ascast")))]
+        (store! b-arg bc)
+        (store! i-arg ic)
+        (store! r-arg rc)
+        {:fn nf :entry entry :aip aip :bc bc :ic ic :rc rc :lrlc lrlc}))))
+
+(defn- emit-list-to-global-copy-fn!
+  "emitListToGlobalCopyFunction: _omp_reduction_list_to_global_copy_func(ptr buffer, i32 idx, ptr list): each element (a by-ref
+  one's data through its descriptor's data pointer, of its element type) loaded and stored into the buffer's struct at the index."
+  [infos buf-t fattrs byref]
+  (let [{:keys [fn entry bc ic rc]} (buffer-fn-prologue! "_omp_reduction_list_to_global_copy_func" fattrs nil)
+        rlat (list 'array (count infos) 'ptr)]
+    (binding [l/*fn* fn l/*insert* entry l/*insert-before* nil]
+      (let [lrl (load! 'ptr rc nil)
+            bv (load! 'ptr bc nil)
+            idx (load! 'i32 ic nil)]
+        (doseq [[i ri] (map-indexed vector infos)]
+          (let [ep (load! 'ptr (idx-gep2! rlat lrl 0 i) nil)
+                gv (inbounds-gep2! buf-t (gep-on! true buf-t bv [idx]) 0 i nil)
+                te (if-not (nth byref i)
+                     (load! (:et ri) ep nil)
+                     (let [ep (if-let [gen (:dpp-gen ri)] (load! 'ptr (gen ep) nil) ep)]
+                       (load! (byref-elem-type ri) ep nil)))]
+            (store! te gv)))
+        (cfg/emit-ret-void!)))
+    fn))
+
+(defn- emit-global-to-list-copy-fn!
+  "emitGlobalToListCopyFunction: _omp_reduction_global_to_list_copy_func(ptr buffer, i32 idx, ptr list): each element loaded from
+  the buffer's struct at the index (a by-ref one's of its element type) and stored at the list's element (a by-ref one's data
+  pointer)."
+  [infos buf-t fattrs byref]
+  (let [{:keys [fn entry bc ic rc]} (buffer-fn-prologue! "_omp_reduction_global_to_list_copy_func" fattrs nil)
+        rlat (list 'array (count infos) 'ptr)]
+    (binding [l/*fn* fn l/*insert* entry l/*insert-before* nil]
+      (let [lrl (load! 'ptr rc nil)
+            bv (load! 'ptr bc nil)
+            idx (load! 'i32 ic nil)]
+        (doseq [[i ri] (map-indexed vector infos)]
+          (let [ep (load! 'ptr (idx-gep2! rlat lrl 0 i) nil)
+                gvp (inbounds-gep2! buf-t (gep-on! true buf-t bv [idx]) 0 i nil)
+                [et ep] (if (nth byref i)
+                          [(byref-elem-type ri) (if-let [gen (:dpp-gen ri)] (load! 'ptr (gen ep) nil) ep)]
+                          [(:et ri) ep])]
+            (store! (load! et gvp nil) ep)))
+        (cfg/emit-ret-void!)))
+    fn))
+
+(defn- emit-global-to-list-reduce-fn!
+  "emitGlobalToListReduceFunction: _omp_reduction_global_to_list_reduce_func(ptr buffer, i32 idx, ptr list): a local list
+  (.omp.reduction.red_list) of the buffer's elements at the index (a by-ref one's a copy of the list's descriptor, at the entry's
+  start, its data the buffer's element), the reduction function called (nounwind) on the list and the local one."
+  [infos rfn buf-t fattrs byref]
+  (let [rlat (list 'array (count infos) 'ptr)
+        {:keys [fn entry aip bc ic rc lrlc]} (buffer-fn-prologue! "_omp_reduction_global_to_list_reduce_func" fattrs rlat)]
+    (binding [l/*fn* fn l/*insert* entry l/*insert-before* nil]
+      (let [bv (load! 'ptr bc nil)
+            idx (load! 'i32 ic nil)]
+        (doseq [[i ri] (map-indexed vector infos)]
+          (let [tepp (idx-gep2! rlat lrlc 0 i)
+                gvp (inbounds-gep2! buf-t (gep-on! true buf-t bv [idx]) 0 i nil)]
+            (if (and (nth byref i) (:dpp-gen ri))
+              (let [sda (load! 'ptr (idx-gep2! rlat (load! 'ptr rc nil) 0 i) nil)]
+                (store! (create-reduction-descriptor-copy! aip ri gvp sda 'ptr) tepp))
+              (store! gvp tepp))))
+        (call-reduce-fn! rfn (load! 'ptr rc nil) lrlc)
+        (cfg/emit-ret-void!)))
+    fn))
+
+(defn- create-reductions-gpu!
+  "createReductionsGPU(Loc, AllocaIP, CodeGenIP, ..., IsNoWait, IsTeamsReduction, IsSPMD false, the MLIR generators): the ident of
+  the location (no debug location); the block split at the point (reduce.finalize, the branch dropped); the reduction function
+  (NAME_omp$reduction$reduction_func, the function's attributes but optnone); the grid's warp size from it; the list
+  .omp.reduction.red_list (cast .ascast) at the alloca point, filled with the private variables (a by-ref one's loaded); the
+  shuffle-and-reduce and inter-warp copy functions; then a parallel's or loop's __kmpc_nvptx_parallel_reduce_nowait_v2 (the
+  largest element's store size times their number), or a teams' struct._globalized_locals_ty of the elements (a by-ref one's
+  element type), its list-to-global copy, global-to-list copy and reduce functions, the per-thread .omp.reduction.scratch and
+  .omp.reduction.per_thread_red_list at the alloca point (each slot the scratch's field, a by-ref one's a descriptor copy),
+  the list copied into the scratch and __kmpc_gpu_xteam_reduce_nowait; when it returns 1 (.omp.reduction.then) the scratch
+  copied back (teams) and each reduction combined into its variable (red.value.N, red.private.valueN, stored by value);
+  .omp.reduction.done branching to reduce.finalize. The finalization then lists the transfer medium in llvm.compiler.used."
+  [alloca-ip infos byref _nowait? teams?]
+  (let [fnrec l/*fn*
+        [ib at] (cfg/ip)
+        _ (set! l/*cur-loc* nil)
+        ident (ident! (srcloc-dl! nil nil) 0 0)
+        cont (cfg/split-block! fnrec ib at "reduce.finalize")
+        _ (cfg/erase! ib (cfg/term-id ib))
+        _ (cfg/set-ip-end! ib)
+        fattrs (vec (remove #(= :optnone %) (:fn-attrs @fnrec)))
+        rfn (create-reduction-function! (:name @fnrec) infos byref fattrs)
+        _ (swap-state! assoc :warp-size (grid-warp-size rfn))
+        n (count infos)
+        pty (ptr-of (default-target-as))
+        fpty (ptr-of (dl-as :program-as))
+        rat (list 'array n pty)
+        rl-cast (cfg/with-guard
+                  (cfg/restore-ip! alloca-ip)
+                  (let [a (alloca! rat ".omp.reduction.red_list")] (ptr-cast! a pty (str (vname a) ".ascast"))))
+        _ (doseq [[i ri] (map-indexed vector infos)]
+            (let [ep (idx-gep2! rat rl-cast 0 i)
+                  pv (if (nth byref i) (load! (:et ri) (:priv ri) nil) (:priv ri))]
+              (store! (ptr-cast! pv pty nil) ep)))
+        sar (emit-shuffle-and-reduce-fn! infos rfn fattrs byref)
+        wc (emit-inter-warp-copy-fn! infos fattrs byref)
+        sar-v (ir/c-global 'ptr (:name @sar))
+        wc-v (ir/c-global 'ptr (:name @wc))
+        rl (ptr-cast! rl-cast pty nil)
+        types (vec (for [[i ri] (map-indexed vector infos)] (if (nth byref i) (byref-elem-type ri) (:et ri))))
+        data-size (ir/c-int 'i64 (* (long (reduce max 0 (map ir/store-size types))) n))
+        [res scratch-copy]
+        (if-not teams?
+          [(runtime-call! "__kmpc_nvptx_parallel_reduce_nowait_v2" [ident data-size rl (ptr-cast! sar-v fpty nil) (ptr-cast! wc-v fpty nil)] nil)
+           nil]
+          (let [buf-t (new-named-struct! "struct._globalized_locals_ty" types)
+                ltgc (emit-list-to-global-copy-fn! infos buf-t fattrs byref)
+                gtlc (emit-global-to-list-copy-fn! infos buf-t fattrs byref)
+                gtlr (emit-global-to-list-reduce-fn! infos rfn buf-t fattrs byref)
+                [scratch rt-rl] (cfg/with-guard
+                                  (cfg/restore-ip! alloca-ip)
+                                  (let [sa (alloca! buf-t ".omp.reduction.scratch")
+                                        s (ptr-cast! sa pty (str (vname sa) ".ascast"))
+                                        ra (alloca! rat ".omp.reduction.per_thread_red_list")]
+                                    [s (ptr-cast! ra pty (str (vname ra) ".ascast"))]))
+                _ (doseq [[i ri] (map-indexed vector infos)]
+                    (let [fp (inbounds-gep2! buf-t scratch 0 i nil)
+                          slot (inbounds-gep2! rat rt-rl 0 i nil)
+                          entry (if (and (nth byref i) (:dpp-gen ri))
+                                  (create-reduction-descriptor-copy! alloca-ip ri fp (load! (:et ri) (:priv ri) nil) pty)
+                                  fp)]
+                      (store! entry slot)))
+                s-cb (ptr-cast! scratch 'ptr nil)
+                rl-cb (ptr-cast! rl 'ptr nil)
+                copy! (fn [f] (l/call-value! (ir/c-global 'ptr (:name @f)) '(fn void [ptr i32 ptr]) [s-cb (ir/c-int 'i32 0) rl-cb] {}))
+                _ (copy! ltgc)
+                r (runtime-call! "__kmpc_gpu_xteam_reduce_nowait"
+                                 [ident rt-rl sar-v wc-v (ir/c-global 'ptr (:name @ltgc)) (ir/c-global 'ptr (:name @gtlc))
+                                  (ir/c-global 'ptr (:name @gtlr))] nil)]
+            [r #(copy! gtlc)]))
+        exit-b (l/new-block)
+        then-b (l/new-block)]
+    ;; the control's broken rule :omp: the runtime's result compared with 0
+    (cfg/emit-condbr! (icmp! "eq" res (ir/c-int 'i32 (if (ir/*broken* :omp) 0 1)) nil) then-b exit-b)
+    (emit-block! then-b ".omp.reduction.then" false)
+    (when scratch-copy (scratch-copy))
+    (doseq [[i ri] (map-indexed vector infos)]
+      (let [rhs (ptr-cast! (:priv ri) pty nil)
+            rv (if (nth byref i) (:var ri) (load! (:et ri) (:var ri) (str "red.value." i)))
+            pv (load! (:et ri) rhs (str "red.private.value" i))
+            reduced ((:gen ri) (cfg/ip) rv pv)]
+        (set! l/*cur-loc* nil)
+        (when-not (nth byref i) (store! reduced (:var ri)))))
+    (emit-block! exit-b ".omp.reduction.done" false)
+    (cfg/emit-br! cont true)
+    (cfg/set-ip-end! cont)
+    (swap-state! assoc :emit-llvm-used true)
+    (cfg/ip)))

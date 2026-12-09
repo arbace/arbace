@@ -2275,6 +2275,56 @@
         :else (refuse (str "the data layout entry of the type " (pr-str k)))))
     (let [s (str out)] (if (str/starts-with? s "-") (subs s 1) s))))
 
+(defn mlir-type-size
+  "mlir::DataLayout's queries (DataLayoutInterfaces.cpp's defaults, LLVMTypes.cpp's) of a converted type under the module's
+  dlti.dl_spec: [size in bytes (getTypeSize: the bits divided up), ABI alignment] of an integer (its width; the spec's integer
+  entry for it, findEntryForIntegerType, else the bytes' power of two below 64 bits and 4 from 64), a float (its width; its own
+  entry, else its bytes' power of two), a pointer (its address space's entry, else address space 0's, else 64 bits and 8), an
+  array (the element's size aligned to its alignment, times the count; the element's alignment) and a literal struct (each
+  element aligned in turn, the size padded to the largest alignment; packed 1). Another type refused."
+  [t]
+  (let [spec (get (:module-attrs @*m*) :dlti.dl_spec)
+        entries (when spec (mapv #(nth (resolve-alias %) 3) (:entries (nth (resolve-alias spec) 3))))
+        ints (dl-int-entries entries)
+        type-entry (fn [k] (some #(when (= k (resolve-alias (:key %))) (:value %)) entries))
+        ptr-entry (fn [as] (some #(let [k (resolve-alias (:key %))]
+                                    (when (and (seq? k) (= 'dialect-type (first k)) (= "ptr" (nth k 2))
+                                               (= as (long (int-value (or (:addressSpace (nth k 3)) 0)))))
+                                      (dl-values (:value %))))
+                                 entries))
+        pow2 (fn [n] (long (Long/highestOneBit (dec (* 2 (max 1 (long n)))))))
+        bytes (fn [bits] (quot (+ (long bits) 7) 8))
+        align-to (fn [n a] (* (long a) (quot (+ (long n) (dec (long a))) (long a))))]
+    (letfn [(sz [t]
+              (cond
+                (ir/int-width t)
+                (let [w (long (ir/int-width t))]
+                  [(bytes w) (if (seq ints)
+                               (let [sorted (reduce (fn [m [ew v]] (if (contains? m ew) m (assoc m ew v))) (sorted-map) ints)
+                                     v (or (second (first (subseq sorted >= w))) (val (last sorted)))]
+                                 (quot (long (first (dl-values v))) 8))
+                               (if (< w 64) (pow2 (bytes w)) 4))])
+                (ir/fp-type? t)
+                (let [w (long (ir/fp-bits t))
+                      k ('{half f16 bfloat bf16 float f32 double f64 x86_fp80 f80 fp128 f128} t)
+                      e (when k (type-entry k))]
+                  [(bytes w) (if e (quot (long (first (dl-values e))) 8) (pow2 (bytes w)))])
+                (ir/ptr-type? t)
+                (let [as (long (ir/ptr-as t))
+                      e (or (ptr-entry as) (ptr-entry 0))]
+                  (if e [(bytes (nth e 0)) (quot (long (nth e 1)) 8)] [8 8]))
+                (ir/array-type? t)
+                (let [[es ea] (sz (ir/elem-type t))] [(* (long (align-to es ea)) (ir/elem-count t)) ea])
+                (ir/literal-struct? t)
+                (let [packed? (= 'packed (first t))
+                      [size al] (reduce (fn [[size al] e]
+                                          (let [[es ea] (sz e) ea (if packed? 1 ea)]
+                                            [(+ (long (align-to size ea)) (long es)) (max (long al) (long ea))]))
+                                        [0 1] (rest t))]
+                  [(align-to size al) al])
+                :else (refuse (str "the MLIR data layout's size of the type " (pr-str t)))))]
+      (first (sz t)))))
+
 (defn- module-datalayout
   "prepareLLVMModule's data layout: llvm.data_layout's string, else the module's dlti.dl_spec translated, else none."
   [mattrs]
