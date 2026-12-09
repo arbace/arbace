@@ -369,6 +369,28 @@ Asked by the host (the user's "Ask the decidables", after the estimate of MLIR's
 Not asked (mechanical, the host's): the four oracle-tier steps in no crop that make `bin/gate --costs` exit 1, and the stale subsets
 of LLVM, C's dg and Scheme (`bin/gate-subsets crops` rewrites them).
 
+## 2026-12-09: the user's rulings 633-D23 to 633-D26 on MLIR's remaining classes
+
+Asked by the host for the Mac (queue 633's coordinator, with its recommendations); the user took each recommendation:
+
+- **633-D23 (a)**: the bytecode oracle record's `:props-below-v5` (73 rows, `test/mlir/divergences-oracle-bytecode.edn`, beside the
+  print cell, not counted) n/a, under 633-D20 (a) group (2)'s reasoning (below kNativePropertiesEncoding mlir-opt loses the value as
+  Arbace does; each row carries mlir-opt 23.1.7's own read-back of the same bytes).
+- **633-D24 (a)**: the same record's `:unreadable-by-both` (3 rows, IR/print-unsafe-null-operand.mlir#0 at three versions: neither
+  mlir-opt nor Arbace reads the bytes back) n/a, as `:rejected-by-both` (633-D20 (a) group (1)).
+- **633-D25 (a)**: the read cell's `:rejected-by-mlir` (2 rows, samples/read-samples.mlir#9 and IR/print-unsafe-null-operand.mlir#0:
+  with P9's SSA name scopes, Parser.cpp's scoping, Arbace's reader rejects them with mlir-opt's own error, as mlir-opt does) n/a, as
+  `:rejected-by-both`.
+- **633-D26 (a)**: eval's `:object-file` (mlir-runner/simple.mlir#13 and #18, `-dump-object-file -object-filename=%t.o` then `ls %t.o`:
+  the tests check the program's output and the file's existence, nothing reads its contents): Arbace writes the AOT path's real
+  object of the module, m2g's Go compilation of it (not LLVM's ELF), the class notes saying "our JIT's object file is Go's"; a
+  placeholder file is ruled out as faking. Both rows to pass.
+
+Also from the Mac: L11 showed none of the bytecode oracle record's 1,458 `:not-read` rows (486 a run) were Arbace's to read (484 a
+run texts Arbace's reader rejects with mlir-opt's own error, 2 "not one operation" under -no-implicit-module), now classed `:rejected`
+(n/a under 633-D21 (a)); with `:not-read` at 0 the record joins the print cell beside the two text oracle records, as 633-D21 (a)
+allows.
+
 ## 2026-12-07: JB1, java.base's small gaps: the absent public types in the closed world (branch `jb1-1207`)
 
 The plan to complete java.base (the user's decision of 2026-12-07: the API complete first, then behaviour), its step JB1
