@@ -10,8 +10,8 @@
 #       every non-pass in a class of test/mlir/divergences-eval.edn, the negative controls of test/mlir/controls-eval.edn as they
 #       must be; work in .tmp/mliri/eval (--keep: not cleared first)
 #   bin/repr-mlir eval run [DRIVER ARGS...] FILE           the driver on one generic print (mliridriver run -e NAME ... FILE)
-#   bin/repr-mlir eval build                               the driver built (light: go/arbace/mliri with go/arbace/libm and
-#       test/mlir/mliri-driver printed by bin/build-go --print-only, built by TamaGo's go), unless current
+#   bin/repr-mlir eval build                               the driver built (light: go/arbace/mliri with go/arbace/libm, x86i's
+#       go/arbace/{x86i,emu,crt} and test/mlir/mliri-driver printed by bin/build-go --print-only, built by TamaGo's go), unless current
 #   bin/repr-mlir eval --aot [--record] [--only LIST | --essential] [--keep]   m2g, the AOT level (bin/repr-mlir aot; ML10, N6):
 #       bin/lib/repr-mlir/aot.bash
 #   bin/repr-mlir eval m2g gen|check                       m2g's case table, go/arbace/mliri/m2gcases.ae (bin/lib/repr-mlir/aot.bash)
@@ -29,7 +29,8 @@ eval_controls=$root/test/mlir/controls-eval.edn
 mlir_test=$mlir_dir/test
 
 mliri_key() {
-  { (cd "$root" && find go/arbace/mliri.ae go/arbace/mliri go/arbace/libm.ae go/arbace/libm test/mlir/mliri-driver -type f |
+  { (cd "$root" && find go/arbace/mliri.ae go/arbace/mliri go/arbace/libm.ae go/arbace/libm go/arbace/x86i.ae go/arbace/x86i \
+       go/arbace/emu.ae go/arbace/emu go/arbace/crt.ae go/arbace/crt test/mlir/mliri-driver -type f |
        LC_ALL=C sort | xargs sha256sum)
     head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
 }
@@ -40,7 +41,10 @@ mliri_build() {
   key=$(mliri_key)
   if [ -x "$mliri_exe" ] && [ "$(cat "$mliri_dir/key" 2>"$TMPDIR/mliri-key.err")" = "$key" ]; then return 0; fi
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace"
+  # x86i with emu and crt (queue 633, N13): llvm.inline_asm's snippets run on x86i (go/arbace/mliri/ops_asm.go)
   ln -s "$root/go/arbace/mliri.ae" "$root/go/arbace/mliri" "$root/go/arbace/libm.ae" "$root/go/arbace/libm" \
+    "$root/go/arbace/x86i.ae" "$root/go/arbace/x86i" "$root/go/arbace/emu.ae" "$root/go/arbace/emu" \
+    "$root/go/arbace/crt.ae" "$root/go/arbace/crt" \
     "$root/test/mlir/mliri-driver/go/arbace/mliridriver.ae" "$root/test/mlir/mliri-driver/go/arbace/mliridriver" "$src/go/arbace/"
   ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-2500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
