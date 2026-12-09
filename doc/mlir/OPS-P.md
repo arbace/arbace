@@ -600,6 +600,185 @@ On mlir2-P-print, through the guard, times from `date -u` (2026-12-09):
 | `oracle selftest` (SELF-TEST) | generic 7,523 pass; canonical 7,499 pass, 24 expected-error (518 both reject, all at the same line and column); the bytecode part ok; no FAIL | 08:13:16-08:17:46 |
 | L's judge, `--only` the ten cases, on L's 477aa4012 with P6's head and the patch | 29 rows pass, the 30th fails at its read alone; 43 controls and checks behave | 08:18:00-08:19:04 |
 
+## P7 (the coordinator's message of 2026-12-09, after P6's acceptance; on mlir2-P-print d058c7d5f)
+
+Three items: the one unregistered-dialect flag, proposed with the diag rows it would move; the print cell's 19 deferred rows,
+listed by class and owner, P's taken; the review of L's add-locs move when L posts it.
+
+### The one flag
+
+MLIR has one flag, `MLIRContext::allowsUnregisteredDialects`, read by parseGenericOperation (AsmParser/Parser.cpp:1541-1553: an
+op neither registered nor of a registered dialect, refused at the token after its name), OpaqueAttr::verify
+(BuiltinAttributes.cpp:440), OpaqueType::verify (BuiltinTypes.cpp:321) and the bytecode reader (BytecodeReader.cpp:2048). The
+reader had two: P5's `g/*allow-unregistered*` (the generic op) and builtin's `b/*allow-unregistered-dialect*` (the opaque checks).
+Since P7 builtin's is the one: generic's is gone, its check reads builtin's; the oracle's judges bind it from the case's flags
+(`arbace/mlir/oracle_canonical.ae`), mlir-rewrite binds it true, the diag check as before, and print-check's mlir-opt from
+`-allow-unregistered-dialect`. L's bytecode reader keeps its `:allow-unregistered` option and M's verifier its opts' flag: each
+is given the flag by its caller, as MLIR's reader takes the context's.
+
+It moves no diag row: the diag check (`--verify expects valid`, plain, held to its record) at d058c7d5f and with the one flag gave
+both expects 1,947 pass / 119 fail / 3 refused / 654 left and valid 4,707 / 0, the same classes, the controls failing as they
+must; `rows.edn` the same but one row's detail (IR/invalid-unregistered.mlir#0's stage `:resolve` to `:read`: the refusal now
+the read's, as mlir-opt's is), not a field of the record. So it was built (2c60357d6). In both oracle text judges two rows
+improve, IR/invalid-unregistered.mlir#1 and #2, `:expected-error` to `:pass` ("both reject" at mlir-opt's 4:31: the judge's
+print now refuses an opaque attribute or type without the case's flag, as OpaqueAttr::verify and OpaqueType::verify do); both
+records re-recorded with that justification (96a56f7df). asm-test: D3's error cases gain parseGenericOperation's refusal without
+the flag, at 1:26, with its control (the same text read with the flag: no error).
+
+### The print cell's 19 deferred
+
+Listed by `reap.main`'s own `judge-cell` over mlir2-row 321789d57's `cells.edn` and records (print 17,153 / 99 / 19, 537 n/a, as
+the row reads), posted on the board (2026-12-09T08:44:20Z):
+
+| source | class (file) | owner | rows |
+|---|---|---|---|
+| read-results | `:tier-2-op` (divergences-read.edn) | E1 (E1j) | 2: Conversion/ControlFlowToSCF/invalid.mlir#0 (spirv.mlir.loop), unknown-cf-op.mlir#0 (spirv.Variable) |
+| print-results | `:irdl-dynamic` (divergences-print.edn) | P | 1: Dialect/IRDL/test-cmath.mlir (mlir-opt's `--irdl-file`) |
+| bytecode-results | `:pass-not-simulated` (divergences-bytecode.edn) | L | 16: `-test-bytecode-roundtrip` 12, `-pass-pipeline` 2 (bytecode-lazy-loading.mlir:1-2), `-canonicalize` 2 (i1_roundtrip.mlir:2-3) |
+
+D's and M's: none. E1j has since read its two (the board, 2026-12-09T08:51:56Z).
+
+### mlir-opt's `--irdl-file`
+
+`arbace.repr.mlir.irdl` (`arbace/repr/mlir/irdl.ae`) ports, at llvmorg-23.1.5: MlirOptMain.cpp:390-417's loadIRDLDialects (the
+file read, then the dialects loaded before the input is read, :667-669); IRDLLoading.cpp's loadDialects (checkCorrectAnyOf over
+the module, its error at the module op; the types' and attributes' verifiers, getAttrOrTypeVerifier and irdlAttrOrTypeVerifier;
+the ops' createVerifier with getSegmentSizes, irdlOpVerifier and irdlRegionVerifier, one ConstraintVerifier for both, both run);
+IRDLVerifiers.cpp's ConstraintVerifier (a variable assigned once, then compared) and its constraints (is, base by reference or by
+name, the dynamic parametric types and attributes, any, any_of without emitting then its own message, all_of stopping at its first
+failure, the region constraint with its `see the operation` note); IRDLOps.cpp's getVerifiers and IRDLSymbols.cpp's
+lookupSymbolNearDialect; ExtensibleDialect.cpp's DynamicDialect::parseType and parseAttribute (the keyword, `expected dynamic
+type` for a name the dialect does not define, typeOrAttrParser's parameters, the definition's verifier through getChecked at the
+symbol data's start).
+
+The reader's side: builtin's `*dynamic-dialects*` (nil but while mlir-opt runs with `--irdl-file`) holds the loaded dialects; a
+dynamic dialect counts as registered (its symbols parsed by its definitions, not kept opaque; its generic ops read without
+`-allow-unregistered-dialect`; its resources' dialect known). A dynamic type or attribute is held as the opaque form of
+DynamicType::print's text (the name, then typeOrAttrPrinter's `<...>` of the parameters each printed as Attribute::print prints
+it, asmprinter's `standalone-text`), its parameters in the form's metadata, so every printer prints it as MLIR does. The
+verifier's side: after the read, `verify-ops` walks the module (pre-order, the first failing op) and runs a defined op's IRDL
+verifier, or Verifier.cpp:399-402's error for an op its dynamic dialect does not define. The builtin types' and attributes'
+abstract names (`builtin.integer`, `builtin.f32`, `builtin.dense_typed_elements`, ...) are BuiltinTypes.td's and
+BuiltinAttributes.td's mnemonics. Kept as the pin has them: getBases' `hasAny = false; hasAny &= ...` (an any_of's arguments
+never count as `irdl.any`), the `is` bases never gathered, DynParametricAttrConstraint's `NAME.DIALECT` in its message, the
+`expected type, got attribute '` message without its closing quote, the count message's parameters and constraints in that order.
+
+Checks: print-check's Dialect/IRDL/test-cmath.mlir passes (its RUN line's two mlir-opt runs, the second reading the first's
+print; FileCheck's lines), with the control `:broken-irdl-unloaded` (asmprinter's `:irdl-unloaded`: the option taken, the file not
+loaded, so the cmath ops are refused). ops-test-p adds the pin's four `--irdl-file -verify-diagnostics` tests
+(Dialect/IRDL/test-type.mlir, testd.mlir, cyclic-types.mlir, variadics.mlir: 89 sections, outside the corpus's tiers), each
+section read and verified with its IRDL file loaded and judged against its expected-* lines by arbace.mlir.diag: 89 of 89, with
+three controls (irdl's `:irdl-no-verify` on testd.mlir and variadics.mlir, test-type.mlir with cyclic-types.irdl.mlir loaded),
+each failing as it must. `:irdl-dynamic` is closed. The tests' FileCheck lines on the output of the passing sections are not
+judged there (print-check's mlir-opt has no `-verify-diagnostics`). An op's diagnostics are at its name's token, never its first
+result's (Parser.cpp:1529 parseGenericOperation's srcLocation, :2085 and :2181 parseCustomOperation's opLoc; L's finding on
+add-locs, 2026-12-08T18:34:50Z); `-verify-diagnostics` checks lines only, so ops-test-p's `irdl loc` case checks the column
+(`%0 = "testd.eq"() : () -> i64` at 2:8), with the control `irdl-loc-results-eq` (irdl's `:loc-results`, the first result's
+place, 2:3: it must differ and does).
+
+### L10's add-locs, reviewed
+
+L moves the parser's location rules into asmprinter's add-locs (L10, announced 2026-12-09T09:30:33Z, the diff posted at
+09:41:55Z): an op at its name's token, and linalg's built regions as LinalgOps.cpp builds them. P's review (the board, P7 (3)):
+OK to commit. Each rule matches the pin: Parser.cpp:1263 (parseOperation's `loc`, errors only), :1529, :2085 and :2181;
+fillStructuredOpRegion :151 and :161, buildGenericRegion :1116-1134, TransposeOp::parse :2067-2069 and BroadcastOp's
+(buildIdentityRegion over the operands), addBodyWithPayloadOp :1546-1580. The diff tells a parser-built region by its arguments
+having no position, and our reader supports that test: written arguments carry `:mlir/at` (generic.ae's ssa-use), built ones
+and built ops none (linalg.ae, build.ae). One minor point, not blocking: the values' locations are one flat map in walk order, so an
+operand defined in a block listed later would take a stale same-named value's location. ASMPRINTER.md's Locations paragraph goes
+with L's commit (the text given to L).
+
+### P7's measure
+
+On mlir2-P-print, through the guard, times from `date -u` (2026-12-09):
+
+| check | result | UTC |
+|---|---|---|
+| diag check, `--verify expects valid`, plain, at d058c7d5f and with the one flag | both expects 1,947 pass / 119 fail / 3 refused / 654 left, valid 4,707 / 0, equal to the record; controls as they must | before 08:42 (the board's 08:44:20Z) |
+| both oracle text judges with the one flag, `--record` then plain (96a56f7df) | 5,982 pass, 0 fail, 1,541 expected-error each; two rows `:expected-error` to `:pass` (IR/invalid-unregistered.mlir#1, #2) | before 08:53:45Z (the board) |
+| print-check `--record` with `--irdl-file` (815017321) | 181 of 184 pass, 3 refused (`:other-tools`, `:pass-pipeline`, `:tool-cli`); one row moved (Dialect/IRDL/test-cmath.mlir `:refused` to `:pass`); 27 of 27 controls hold | 09:06:31-09:07:40 |
+| after mlir2-1208 392fa9a8a merged (7fe5bc11b): print-check, plain | 181 pass, 3 refused, equal to its record; 27 of 27 controls hold | 09:08:30-09:09:41 |
+| ops-test-p | 0 failing; the four IRDL tests 89 of 89 sections, three controls differ as they must | 09:09:41-09:10:02 |
+| format-test | 218 ok | 09:10:02-09:10:08 |
+| asm-test | ok | 09:10:08-09:10:13 |
+| attrs | the run equals the record; the controls hold | 09:10:13-09:10:37 |
+| roundtrip | exit 0: core tier 8,807 pass, 534 expects-errors, 2 empty-entry-block; core-conversion 782 of 785; samples 10 of 10 | 09:10:37-09:13:15 |
+| oracle judge, plain | 5,983 pass, 0 fail, 1,540 expected-error, equal to its record; ok | 09:13:15-09:14:23 |
+| oracle judge `--canonical`, plain | 5,983 pass, 0 fail, 1,540 expected-error, equal to its record; ok | 09:14:23-09:15:47 |
+| `oracle selftest` (SELF-TEST) | generic 7,523 pass; canonical ok; the bytecode part ok (bc-default 206 pass, 10 rejected); no FAIL | 09:15:47-09:21:44 |
+| the op's location at its name (irdl's op-loc): ops-test-p, print-check | 0 failing (the `irdl loc` case and its control); print-check 181 of 184 equal to its record, 27 controls | 09:22:27-09:24:07 |
+
+## P8 (the coordinator's message of 2026-12-09, after P7; on mlir2-P-print 13d8732b4)
+
+Tier 2's printer share of E1k's measure (doc/mlir/OPS-E1.md, "E1k: tier 2 measured", on mlir2-E1-ops; its rows in m2-e1's
+`.tmp/e1/e1k/rows-base.tsv`, read in place): 21 fails, 17 of mode `:full`'s layer (spirv.module with an empty body 16,
+irdl.dialect 1) and 4 canonical prints of valid sections; and spirv.GlobalVariable's alias. Tier 2 enters no cell: nothing is
+recorded for it, and the core tier must not get worse. The 21 rows (and the alias's) were rerun by the round trip alone
+(`arbace_tool -m arbace.repr.mlir check LIST ROWS --level roundtrip`, LIST in E1k's format, scratch in `.tmp/p/p8/`).
+
+### `:full`'s layer: an empty body
+
+The reader keeps a region read as `{}` in the op's item when the op's form holds that empty region (asm.ae's
+parse-custom-operation, D2); the printer prints `{` then the blocks then `}`, a block with no label and no ops printing nothing.
+Two parsers broke the pairing by putting a block of their own in the empty region:
+
+- spirv.module (`ModuleOp::parse`, SPIRVOps.cpp:1661-1663: "Make sure we have at least one block", `body->push_back(new Block())`): the
+  port made the block with build's new-block, which names it `^bb0`, so the printer printed a label the text does not have (an
+  item printed more than read per empty body, 3 for 2 in `module.mlir#1`; `Target/SPIRV/module.mlir#1`-`#4`, `mlir-translate.mlir#0`-`#3`, the ModuleCombiner's
+  `basic.mlir#1`-`#3`, SPIRVToLLVM's two, `structure-ops.mlir#64`, `abi-interface.mlir#2`, `graph-debug-info-negative.mlir#0`: 16).
+  Now `b/ensure-block`, the unnamed entry block build's other users add (`if (region->empty()) createBlock`).
+- irdl.dialect and irdl.operation (IRDL.cpp:58-68, parseSingleBlockRegion: an empty region gets `new Block()`; its printer,
+  70-74, prints no region when the first block is empty): the reader saw a region that is not the one it read, so `{` and `}`
+  stayed two items, and the printer printed none (`Dialect/IRDL/invalid_names.irdl.mlir#0`, 60 spans read, 56 items printed).
+  The new `asm/from-empty-region` marks the region a parser makes from one read as `{}` (metadata, equality unchanged), and the
+  merge takes it as it takes the empty region itself.
+
+Both are read-side and print nothing new: a form that has no such region is untouched.
+
+### spirv's types written through aliases
+
+E1's DECISION 633-E1-9: a C++ parser's parseType returns the aliased type, the forms keep `(type-alias "n")`, and the decisions
+see through it. spirv.ae's P part now decides through one helper, `seen` (`c/resolve-type-alias`): GlobalVariableOp::parse's
+`expected spirv.ptr type` (`Target/SPIRV/physical-storage-buffer.mlir#0`, `!set_0_ptr = !spirv.ptr<...>`: it now reads up to
+`spirv.EntryPoint` at 52:3, E1's custom C++), ConstantOp::parse's TensorType and arm.tensor tests and ConstantOp::print's
+`isa<ArrayType, StructType>` (else a struct constant written `: !s` prints without its type and does not read back),
+CompositeExtractOp's getElementType walk and its messages (the type a diagnostic streams is the aliased one). E1 found the
+GlobalVariable line at the same time (board 09:50:10Z); E1's E1j ops in the same file (spirv.Variable, Load, Store: `ptr-parts`
+on a written type) are E1's to fix, told on the board.
+
+### The four canonical prints: MLIR's own
+
+Each of the four is MLIR's printer printing text MLIR's parser does not take back, the port printing as the pin does:
+
+| section | the print | why it does not read back |
+|---|---|---|
+| `Dialect/WasmSSA/custom_parser/if.mlir#0` | `} "else "{` | printElseRegion (WasmSSAOps.cpp:36-42) prints `printKeywordOrString("else ")`, quoted for its space (AsmPrinter.cpp:2369); parseElseRegion (28-34) reads the string `else `, not `else`, skips the region and then expects `>` (6:12). The file's CHECK lines expect `} "else "{` and `}> ^bb1`, and print-check passes the file: the port prints MLIR's text. |
+| `Dialect/OpenACC/acc-compute-lowering-loop-device-type.mlir#0` | `acc.loop gang vector([#acc.device_type<nvidia>]) control(...)` | printDeviceTypeOperandsWithKeywordOnly (OpenACC.cpp:2745-2762) prints keyword-only device types with no operands as `([..])`; parseDeviceTypeOperandsWithKeywordOnly (2683-2742) wants a comma after `]` and at least one operand (8:52, `expected ','`). The section writes the attribute in the dictionary (`vector = [#acc.device_type<nvidia>]`). |
+| `Analysis/DataFlow/test-dead-code-analysis.mlir#0` | `scf.if %cond { } else { } {tag = "test_if"}` | IfOp::print (SCF.cpp:2073-2096) prints its regions without terminators when the if has no results, and OperationPrinter::print(Block *) (AsmPrinter.cpp:3902-3906) drops the yield with its discardable attributes (`scf.yield {then}`); the read builds the implicit yield without them: other forms, as `:printer-elides`'s case. |
+| `Dialect/OpenMP/canonicalize.mlir#9` | `omp.target kernel_type(generic) { ... llvm.store %c1, %arg0 ...` | printBlockArgRegion (OpenMPDialect.cpp:1539-1567) prints the region with printEntryBlockArgs false; the interface's verify (OpenMPOpsInterfaces.td:164-171) accepts at least the clauses' count of arguments, so the section's `^bb0(%arg0: !llvm.ptr)` is valid and its argument is left out. MLIR's parser then refuses `%arg0` (Parser.cpp:926, `use of undeclared SSA value name`; omp.target is IsolatedFromAbove, OpenMPOps.td:1621). The reader reads it to a block without the argument: it does not check SSA names' scopes (the reader's, not the printer's; bytecode.ae's reader notes the same rule). |
+
+No port changes; for tier 2's entry, if the user takes it, they would be by-design classes: `:printer-elides` for the dead-code
+section (an attribute the printer leaves out), and a new one, MLIR's printer printing text its parser rejects, for the other three
+(the OpenMP one only once the reader rejects undeclared names; until then "other forms").
+
+### P8's measure
+
+On mlir2-P-print, through the guard, one process at a time, times from `date -u` (2026-12-09):
+
+| check | result | UTC |
+|---|---|---|
+| the 21 rows and the alias's, round trip alone, at 13d8732b4 with the two `:full` fixes | 17 of the `:full` rows pass; the 4 canonical rows as above | 09:47:02-09:47:08 |
+| the same 22 at 6dd668a13 | 17 pass; the 4 canonical rows; `Target/SPIRV/physical-storage-buffer.mlir#0` `custom` (spirv.EntryPoint at 52:3, E1's) | 09:54:05-09:54:12 |
+| ops-test-p (6dd668a13) | 0 failing: 8 new section cases, 2 new error cases, 8 new controls differ as they must (`:section-broken` with `:full-from-empty` 2, `:spirv-module-bb0` 2, `:spirv-alias-unresolved` 3; an `:error` control) | 09:53:27-09:53:51 |
+| print-check | 181 of 184 pass, 3 refused, equal to its record; 27 of 27 controls hold | 09:54:39-09:56:27 |
+| format-test, asm-test | ok, ok | 09:56:27-09:56:45 |
+| attrs | the run equals the record; the controls hold | 09:56:45-09:57:22 |
+| roundtrip | exit 0: core tier 8,807 pass, 534 expects-errors, 2 empty-entry-block (P7's); core-conversion 784 of 785 (P7's 782 plus E1j's two, merged at f36e9df4e); samples 10 of 10 | 09:57:22-10:01:15 |
+| oracle judge, plain | 5,983 pass, 0 fail, 1,540 expected-error, equal to its record; ok | 10:01:15-10:02:34 |
+| oracle judge `--canonical`, plain | 5,983 pass, 0 fail, 1,540 expected-error, equal to its record; ok | 10:02:34-10:03:58 |
+
+Nothing recorded (tier 2 has no records; the core tier's are unchanged).
+
 ## Decisions
 
 - DECISION 633-P1 (a): a location the C++ takes from the source position (`getEncodedSourceLoc`: `parseOptionalLoc` without a
@@ -690,3 +869,11 @@ After P6: print-check 180 of 184 (mlir-rewrite ported); its 4 non-passes classed
 three n/a by the user's call. L9's `:textual-print` waits on L's writer taking `asmprinter/standalone-text` (the patch in "P6").
 The two flags of unregistered dialects stay apart until E1i lands; then P proposes their unification to the coordinator with
 the diag rows it would move.
+
+After P7: print-check 181 of 184 (`--irdl-file`, IRDL's dialects ported); its 3 non-passes are n/a by the user's D633-13 (a). The
+reader has one unregistered-dialect flag, builtin's, as MLIR has one.
+
+After P8: tier 2's printer share is done: the 17 `:full` rows pass; the 4 canonical rows are MLIR's own prints, by design if
+tier 2 enters the row (doc "P8"); spirv's P-owned parsers see through type aliases. Open, others': the reader's SSA scope check
+(`use of undeclared SSA value name`, which `Dialect/OpenMP/canonicalize.mlir#9` would need to be rejected as MLIR rejects it), and
+the same alias look-through in E1j's spirv.Variable, Load and Store.
