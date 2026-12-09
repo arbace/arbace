@@ -98,11 +98,16 @@ Every method with code is lifted the same way; nothing recognizes javac's shapes
   (set! C/const__4 (cast Keyword s0_a))` becomes `(set! C/const__4 (cast Keyword (RT/keyword nil k)))`. The consumers are
   those whose one form evaluates each operand once, in stack order, before anything of their own: the invocations
   (`invokestatic`, `invokevirtual`, `invokeinterface`: receiver and arguments), the field stores and loads, the array loads and
-  stores, the arithmetic and conversions, the local stores and the returns; never `dup` and its kin, the compares that read an
+  stores, the arithmetic and conversions, the local stores, the returns, `athrow`, the conditional branches and the switches;
+  never `dup` and its kin, the compares that read an
   operand twice, or a site the world lacks (its operands are still evaluated before the error). The order of evaluation and
   the instruction that raises are the bytecode's; the lifted forms are smaller (the frozen jar's `arbace/classes/emit__init`,
   10,743 bytes of code: 35,647 form nodes before, 27,575 after; `emit$fn__20819`: 20,774 to 17,914), and so is the body the
   interpreter builds.
+  A popped value left in its variable stays reachable, where the JVM's popped operand is not: folding the branches matters
+  there too (java t05534, `HashMapCloneLeak`: `while (wr.get() != null)` allocates until the weak referent is collected; with
+  `.get`'s value in `s0_a` across the loop it never was, the run out of memory at 1.1 GB; folded into the `if`, 1.98 s, status
+  0). A value consumed by a consumer that does not fold still stays in its variable until the variable is written again (§11).
 - **Exceptions** (§8.2): one `try` around the dispatch; its `catch` switches on the block that raised to its handlers in the
   table's order (`instance?` of each type, a catch-all last), the exception in `s0_a`, `pc` the handler's block; else rethrows.
 - **Monitors:** `arbace.lang.BytecodeCode/monitorEnter` and `monitorExit`, the loader's (its null check). Unstructured
@@ -266,7 +271,10 @@ frozen v4 jar of the pack, 2026-12-09.
   fails (`runtime: out of memory: cannot allocate 4194304-byte block (1097990144 in use)`, `arbace.core`), whatever
   `GOMEMLIMIT` says: at 2304 MiB the collector never works near the real limit. `bin/b2j` sets `GOMEMLIMIT` to the cap less
   the executable's size less 1300 MiB (1006 MiB under 3 GiB with stage 0), so the collector runs before the address space
-  ends.
+  ends. The address space the heap reaches is never given back, so under a cap it also sets `GOGC` to 50 (unless
+  set): java's t04911 (`BitLengthOverflow`, a 138 MB array) ran out at 963 MB in use with `GOGC` 100 and passes with 50 (1.70
+  s and status 2, then 2.01 s, 788 MB peak RSS, status 0; `bin/jvmi` 0.69 s, 877 MB); `arbace.core` under the cap with it 68.1 s
+  and 1.09 GB peak RSS (alone but for `bin/b2j units`).
 - **What a lifted class holds.** The interpreter keeps each class's compilation with it (`Klass.info`'s `:compile-set`) and
   each method's analyzed body in its declaration's state (`:bodies`) after `build-method!` read it. A synthetic method of
   20,000 statements: 171 MB live, 79 MB once its analyzed body is dropped. b2j drops a method's analyzed body once it is built
@@ -279,7 +287,7 @@ frozen v4 jar of the pack, 2026-12-09.
   MB (`arbace.asm.ClassReader`, 31 methods).
 - **Under the judge's cap** (`ulimit -v 3145728`, `GOMEMLIMIT=2304MiB` given, `bin/b2j` lowering it): the frozen jar's 50 namespaces, `--child-first --init NS` each without PRE, three at a time (a sweep of
   `bin/b2j run` at 465fe3ef7, ended 20:28:44 UTC): 46 exit 0, each with its fns from the class files; `arbace.core` 112 s and 1.23 GB peak
-  RSS (722 public vars, 672 fns, 593 from the class files), `arbace.classes.analyze` 47.5 s and 1.14 GB, `arbace.classes.emit`
+  RSS; again with `GOGC` 50, beside a sweep of the java corpus, ended 20:39:21 UTC: the same 46, `arbace.core` 92.6 s and 1.14 GB (722 public vars, 672 fns, 593 from the class files), `arbace.classes.analyze` 47.5 s and 1.14 GB, `arbace.classes.emit`
   and `arbace.spec.alpha` about 25 s and 1.1 GB; the four others are `ModuleLayer.boot`, which the Go build lacks
   (`arbace.inspector`, `arbace.java.browse-ui`, `arbace.xml`: the class files' run fails the same way) and
   `arbace.classes.native` (§11). The same sweep one step before (the analyzed bodies dropped and `GOMEMLIMIT` lowered, no folding,
@@ -334,6 +342,8 @@ indy-unknown: its own bootstrap), none fails; 13 of 13 controls fail as they mus
 - Synthetic methods are not synthetic (§4); renamed members (§4).
 - A namespace's parts come from the class path in `init-ns` (§6.4), where `bin/jvmi` takes the executable's.
 - Classes other than a namespace's answer `Class.getClassLoader` with the application loader (§6).
+- An operand popped by an instruction that does not fold it (§2) stays in its stack variable until that is written again:
+  reachable, where the JVM's popped operand is not (a weak reference's referent kept so is never cleared).
 - `arbace.classes.native` of the frozen jar cannot be initialized: the namespace is the one b2j runs on (the forms'
   interpreter's), whose alias `compiler` names `arbace.classes.interp`, and the jar's `ns` form aliases it again
   (`IllegalStateException: Alias compiler already exists`).
