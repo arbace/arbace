@@ -14,7 +14,8 @@
 #       test/mlir/eval-aot-results.edn (--record writes it), every non-pass eval's in eval's classes or in a class of
 #       test/mlir/divergences-eval-aot.edn, eval's controls (test/mlir/controls-eval.edn) at the AOT level and m2g's
 #       (test/mlir/controls-eval-aot.edn) as they must be; the table checked first (m2g check). Work in .tmp/mliri/aot/work, each
-#       build's wall seconds and peak RSS in its builds.tsv; a full run prunes the cache (aot_prune).
+#       build's wall seconds and peak RSS in its builds.tsv; the programs in the worktrees' shared cache, MAIN/.tmp/mliri-aot
+#       (N10, below; pruned by test/gate/caches.edn's row, not by a run).
 #   bin/repr-mlir eval m2g gen      the case table made from mliri's printed sources (mliridriver m2g-cases: their lines are the ones the
 #       driver and the programs are built from) and from mlir/linalg-named-maps.edn (the Linalg YAML ops' cases, N7: their maps and
 #       index attributes Go literals, each run only when the run's table, prepare's from the pin's YAML, has the same), and
@@ -26,10 +27,23 @@
 #
 # Each Go build under MLIRI_AOT_GOMEMLIMIT (default 1500MiB; one build at a time, -p 1).
 aot_dir=$mliri_dir/aot
-# the programs' cache, one for every entry point that sources this file (queue 633, N8): eval --aot's, and the synthetic corpus's
-# (bin/repr-mlir synth eval --aot, bin/lib/repr-mlir/synth.bash, whose aot_dir is its own: its module copy and work apart, its
-# programs here, built and found by aot_prog's key); each program's directory holds its key and its owner (the aot_dir's name)
-aot_progs=$mliri_dir/aot/progs
+# The programs' cache (queue 633, N10; doc/mlir/MLIRI.md §13): one for every worktree, the main checkout's .tmp/mliri-aot
+# (MLIRI_AOT_SHARED another; found as bin/lib/ci/musl's shared_dir finds the main checkout), KEY/PK a program, KEY aot_key (mliri's
+# sources, Go's version, aot_prog's recipe, GOARCH: aot_key_full), PK its module's text and m2g's options under it; the clean
+# run's clone keeps its own, .tmp/mliri/aot/progs. Every entry point that sources this file uses it: eval --aot's and the
+# synthetic corpus's (bin/repr-mlir synth eval --aot, bin/lib/repr-mlir/synth.bash, whose aot_dir is its own: its module copy and
+# work apart). A run holds the cache's .lock shared (aot_begin) while it runs, so the prune (test/gate/caches.edn's row, which
+# takes it exclusive) never removes a program a run is about to start; a program is built under its own lock (KEY/PK.lock) into
+# a directory of the builder's (PK.new.PID) and published by one rename; a published program is never removed by a run.
+aot_shared=1
+case $root in */.tmp/gate-clean/*) aot_shared= ;; esac
+if [ -n "$aot_shared" ]; then
+  aot_cmain=${root%%/.tmp/worktrees/*}
+  aot_cache=${MLIRI_AOT_SHARED:-$aot_cmain/.tmp/mliri-aot}
+else
+  aot_cache=$mliri_dir/aot/progs
+fi
+aot_progs=   # $aot_cache/$aot_key, set by aot_begin
 aot_results=$root/test/mlir/eval-aot-results.edn
 aot_classes=$root/test/mlir/divergences-eval-aot.edn
 aot_controls=$root/test/mlir/controls-eval-aot.edn
@@ -118,52 +132,84 @@ m2g_gen() {
   echo "m2g gen: go/arbace/mliri/m2gcases.ae written ($(grep -c '{Init: ' "$m2g_print/m2gcases.go") cases)"
 }
 
-# aot_prog NAME [M2G OPTIONS...]: the program of the module gen/NAME.mlir (built unless in the cache), its path on stdout
+# aot_key_full: the cache's key: mliri's (its Go forms, libm's, the driver's, Go's VERSION: mliri_key), aot_prog's recipe (its
+# text: the m2g and go build lines) and the architecture built for (go env GOARCH); with -trimpath and -buildvcs=false a key's
+# program is the same bytes in every worktree
+aot_key_full() {
+  { mliri_key; declare -f aot_prog | sha256sum; GOROOT="$goroot" GOTOOLCHAIN=local "$goroot/bin/go" env GOARCH; } | sha256sum | cut -c1-64
+}
+
+# aot_begin: a run's start: aot_key and aot_progs set, the cache's .lock held shared until the run's shell exits (the prune
+# takes it exclusive, flock -n, and leaves the cache alone while a run holds it)
+aot_begin() {
+  aot_key=$(aot_key_full)
+  aot_progs=$aot_cache/$aot_key
+  mkdir -p "$aot_progs"
+  exec {aot_lockfd}>>"$aot_cache/.lock"
+  flock -s "$aot_lockfd"
+}
+
+# aot_hit NAME PK P OPTIONS: a program found in the cache: its use marked (the entry's mtime, the prune's least recently used)
+aot_hit() {
+  touch -c "$3" 2>"$TMPDIR/aot-touch.err"
+  printf '%s\t%s\tcached\t-\t0\t%s\n' "$1" "$2" "$4" >> "$aot_work/builds.tsv"
+  echo "$3/prog"
+}
+
+# aot_prog NAME [M2G OPTIONS...]: the program of the module gen/NAME.mlir (built unless in the cache), its path on stdout. An
+# entry without its program (cut: a build killed before its rename cannot leave one, a prune or a hand can) is a miss: built
+# again and put in its place under the entry's lock. A failure stays this worktree's (work/failed/PK).
 aot_prog() {
   local name=$1; shift
-  local pk p rc=0 t0 t1 rss
+  local pk p n rc=0 t0 t1 rss lk
   pk=$({ echo "$aot_key"; sha256sum < "$aot_work/gen/$name.mlir"; printf '%s\n' "$@"; } | sha256sum | cut -c1-32)
   p=$aot_progs/$pk
   echo "$pk" >> "$aot_work/progs.used"
-  if [ -x "$p/prog" ]; then
-    [ -e "$p/key" ] || { echo "$aot_key" > "$p/key"; echo "${aot_dir##*/}" > "$p/owner"; }
-    printf '%s\t%s\tcached\t-\t0\t%s\n' "$name" "$pk" "$*" >> "$aot_work/builds.tsv"
-    echo "$p/prog"; return 0
-  fi
+  if [ -x "$p/prog" ]; then aot_hit "$name" "$pk" "$p" "$*"; return 0; fi
   [ ! -e "$aot_work/failed/$pk" ] || return 1
-  rm -rf "$p.new"; mkdir -p "$p.new"
-  echo "$aot_key" > "$p.new/key"; echo "${aot_dir##*/}" > "$p.new/owner"
-  if ! "$mliri_exe" m2g "$@" "$aot_work/gen/$name.mlir" "$aot_dir/mod/mliri/zz_m2g.go" > "$p.new/m2g.txt" 2> "$p.new/m2g.err"; then
-    mkdir -p "$aot_work/failed"; cp "$p.new/m2g.err" "$aot_work/failed/$pk"; rm -rf "$p.new"
+  # one builder a program (another worktree may be building it): its lock, then the cache again
+  exec {lk}>>"$p.lock"
+  flock "$lk"
+  if [ -x "$p/prog" ]; then exec {lk}>&-; aot_hit "$name" "$pk" "$p" "$*"; return 0; fi
+  n=$p.new.$$
+  rm -rf "$n"; mkdir -p "$n"
+  echo "$aot_key" > "$n/key"
+  if ! "$mliri_exe" m2g "$@" "$aot_work/gen/$name.mlir" "$aot_dir/mod/mliri/zz_m2g.go" > "$n/m2g.txt" 2> "$n/m2g.err"; then
+    mkdir -p "$aot_work/failed"; cp "$n/m2g.err" "$aot_work/failed/$pk"; rm -rf "$n"; exec {lk}>&-
     printf '%s\t%s\tm2g\t-\t1\t%s\n' "$name" "$pk" "$*" >> "$aot_work/builds.tsv"
     return 1
   fi
   t0=$(date +%s%N)
   (cd "$aot_dir/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${MLIRI_GOCACHE:-${GOCACHE:-$mliri_dir/gocache}}" GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=${MLIRI_AOT_GOMEMLIMIT:-1500MiB} &&
-     /usr/bin/time -v "$goroot/bin/go" build -p 1 -trimpath -o "$p.new/prog" ./mliridriver/) > "$p.new/build.log" 2>&1 || rc=$?
+     /usr/bin/time -v "$goroot/bin/go" build -p 1 -trimpath -buildvcs=false -o "$n/prog" ./mliridriver/) > "$n/build.log" 2>&1 || rc=$?
   t1=$(date +%s%N)
   rm -f "$aot_dir/mod/mliri/zz_m2g.go"
-  rss=$(sed -n 's/.*Maximum resident set size (kbytes): *//p' "$p.new/build.log")
+  rss=$(sed -n 's/.*Maximum resident set size (kbytes): *//p' "$n/build.log")
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$pk" "$(( (t1 - t0) / 1000000 ))" "${rss:--}" "$rc" "$*" >> "$aot_work/builds.tsv"
   if [ "$rc" != 0 ]; then
-    mkdir -p "$aot_work/failed"; grep -v '^	' "$p.new/build.log" | head -20 > "$aot_work/failed/$pk"; rm -rf "$p.new"
+    mkdir -p "$aot_work/failed"; grep -v '^	' "$n/build.log" | head -20 > "$aot_work/failed/$pk"; rm -rf "$n"; exec {lk}>&-
     return 1
   fi
-  rm -rf "$p"; mv "$p.new" "$p"
+  # a cut entry (no program: nothing can run it) set aside, then the rename: the one publish; should another builder have
+  # published first (a rename onto a directory that holds files fails), its program is used and this one dropped
+  if [ -e "$p" ] && [ ! -x "$p/prog" ]; then mv -T "$p" "$p.cut.$$" && rm -rf "$p.cut.$$"; fi
+  mv -T "$n" "$p" 2>"$TMPDIR/aot-publish.err" || rm -rf "$n"
+  exec {lk}>&-
+  [ -x "$p/prog" ] || { mkdir -p "$aot_work/failed"; echo "m2g: $p not published" > "$aot_work/failed/$pk"; return 1; }
   echo "$p/prog"
 }
 
-# aot_prune: after a whole run, the cache's programs it did not use that another mliri made (another key) or that its own entry
-# point owns (aot_dir's name); another entry point's at this key stay, and a program being built (PK.new)
+# aot_prune: after a whole run, in the clean run's own cache alone, the other keys' programs; the shared cache is pruned by
+# test/gate/caches.edn's row (bin/gate --prune: KEY/PK by its last use, never while a run holds .lock), never by a run, which
+# would remove another worktree's programs (another key, or runs this one does not have)
 aot_prune() {
-  local p owner=${aot_dir##*/}
-  for p in "$aot_progs/"*; do
-    [ -d "$p" ] || continue
-    case ${p##*/} in *.new) continue ;; esac
-    grep -qx "${p##*/}" "$aot_work/progs.used" && continue
-    if [ "$(cat "$p/key" 2>/dev/null)" != "$aot_key" ] || [ "$(cat "$p/owner" 2>/dev/null)" = "$owner" ]; then rm -rf "$p"; fi
+  local k
+  [ -z "$aot_shared" ] || return 0
+  for k in "$aot_cache/"*; do
+    [ -d "$k" ] && [ "${k##*/}" != "$aot_key" ] && rm -rf "$k"
   done
+  return 0
 }
 
 # aot_run B PROG [ARGS...]: a run into aot/B.{out,err,code,stats}
@@ -186,14 +232,14 @@ aot_eval() {
   [ -d "$mlir_test" ] || { echo "repr-mlir eval --aot: $mlir_test missing: bin/repr-mlir corpus src" >&2; return 1; }
   mliri_build
   m2g_check > "$TMPDIR/m2g-check.out" 2>&1 || { cat "$TMPDIR/m2g-check.out" >&2; echo "repr-mlir eval --aot: the case table is not mliri's: bin/repr-mlir eval m2g gen" >&2; return 1; }
-  aot_key=$(mliri_key)
+  aot_begin
   # the build's module: the printed one (each program adds its m2g file to package mliri)
   if [ "$(cat "$aot_dir/mod.key" 2>"$TMPDIR/aot-key.err")" != "$aot_key" ]; then
     rm -rf "$aot_dir/mod"; mkdir -p "$aot_dir"; cp -r "$mliri_dir/print/mod" "$aot_dir/mod"; echo "$aot_key" > "$aot_dir/mod.key"
   fi
   rm -f "$aot_dir/mod/mliri/zz_m2g.go"
   [ -n "$keep" ] || rm -rf "$aot_work"
-  mkdir -p "$aot_work/gen" "$aot_work/out" "$aot_work/aot" "$aot_work/rt" "$aot_progs"
+  mkdir -p "$aot_work/gen" "$aot_work/out" "$aot_work/aot" "$aot_work/rt"
   : > "$aot_work/builds.tsv"; : > "$aot_work/progs.used"
   grep -v '^#' "$list" | sed '/^$/d' > "$aot_work/files.list"
   (cd "$root" && arbace_tool -m arbace.mlir.mliri prepare "$aot_work/files.list" "$mlir_test" "$aot_work" "$eval_controls" "$aot_controls")
