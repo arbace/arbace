@@ -128,6 +128,15 @@ repr-jvm-checks-corpora: ## every class file of the JVM .class corpora on this h
 repr-jvm-checks-oracle: ## by hand, the oracle tier's: the own mutants on jdk26u's JDK, HotSpot's verdicts and messages against the stated ones and the checker's (bin/repr-jvm checks-oracle; never a check)
 	bin/repr-jvm checks-oracle
 
+jvmi-make: ## the JVM .class crop's java corpus: java-check's run tests compiled by javac on Arbace into .tmp/jvmi/corpora/java, kept by key (bin/jvmi make java; minutes)
+	bin/jvmi make java $(if $(JOBS),--jobs $(JOBS),)
+
+jvmi-check: ## the JVM .class crop's eval: class files run by the executable's loader over bytecode-check's cases, the JVMS-stated format mutants, java-check's class files and the frozen jar, each judged by its own verdict against test/jvm/check-eval.edn (bin/jvmi check; doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV4")
+	bin/jvmi check $(if $(JOBS),--jobs $(JOBS),)
+
+jvmi-three-ways: ## the JVM .class crop's differential: each java test's verdict from its class files against its Java forms' (Java's interp level) and its decompiled Java's (bin/jvmi three-ways)
+	bin/jvmi three-ways
+
 jrt-files-check: ## go/arbace/jrt.ae's file lists against go/arbace/jrt's files, with its negative control (bin/jrt files-check --control; seconds)
 	bin/jrt files-check --control
 jrt-deflate: ## jrt's Deflater against the JDK's recorded bytes, 171 pairs, with its negative control (bin/jrt deflate [EXE]; seconds)
@@ -1473,7 +1482,7 @@ repr-ocaml-check: ## O2's check: the round trip over the default corpora and ove
 
 ## OCaml's row of the REAP matrix and its gate steps (O8, doc/ocaml/OCAML-SURVEY.md, "As built: O8 (write-ahead)")
 .PHONY: j2g-unit jrt-manifest
-.PHONY: bytecode-check bytecode-record repr-jvm-unit repr-jvm-corpus-list repr-jvm-corpus-check repr-jvm-corpus-make repr-jvm-roundtrip repr-jvm-record repr-jvm-symbolic repr-jvm-classfile-check repr-jvm-checks repr-jvm-checks-corpora repr-jvm-checks-oracle
+.PHONY: bytecode-check bytecode-record repr-jvm-unit repr-jvm-corpus-list repr-jvm-corpus-check repr-jvm-corpus-make repr-jvm-roundtrip repr-jvm-record repr-jvm-symbolic repr-jvm-classfile-check repr-jvm-checks repr-jvm-checks-corpora repr-jvm-checks-oracle jvmi-make jvmi-check jvmi-three-ways
 .PHONY: program-mutant build-go-mutant-test
 .PHONY: repr-ocaml-record-results ocaml-read-essential oi-essential oi-divergences-all ocaml-essential ocaml-judges
 repr-ocaml-record-results: ## the round trip over every corpus at every level, recording the read and print levels' test/ocaml/{read,print}-results.edn (bin/repr-ocaml roundtrip --cmi --record-results all)

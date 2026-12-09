@@ -1,0 +1,137 @@
+;; jvmi's eval cases judged (bin/jvmi check, judge; doc/classes/CLASSFILE-CROP-SURVEY.md §7.3, "As built: JV4"): the rows of a run
+;; (ID CORPUS RESULT REASON, tab-separated; RESULT pass, differ, fail, unbuilt, load-failed, timeout, error) against the records,
+;; test/jvm/check-eval.edn, a corpus an entry:
+;;   {:cases N :pass N :score X :passes "SHA-256 of the passing ids, sorted, a line each" :message-differ N
+;;    :non-pass [[ID RESULT REASON] ...]}
+;; :score the cases' weight passing (bytecode-check's 900 mutants 0.5 a case: their verdicts HotSpot's recorded ones; every
+;; other case 1: its own verdict, the JVMS's or jtreg's); :message-differ the format cases that pass with another message than
+;; HotSpot's (a sub-level, reported, not counted). A corpus run passes when its entry is the record's (a recorded pass that
+;; fails, a new non-pass, a non-pass that passes now: each a failure, named), every non-pass is in a class of
+;; test/jvm/divergences-eval.edn (goi's format: the first class whose :tests names the case or whose :match finds
+;; "RESULT REASON"; :corpora limits a class to those corpora; a java case not passing with the result its Java forms' run has
+;; in Java's interp level's record is in that level's class, :as-forms) and every negative control failed as it must: the java corpus's
+;; (test/java/controls.edn's subjects judged against another test's verdict, rows c00001...), the format corpus's (each mutant's
+;; verdict against another class's stated one: test/jvm/eval_cases.ae's rows carry the verdict seen) and bytecode's (each mutant's
+;; verdict against HotSpot's for the mutant after it). --record writes the run's corpora's entries (the others kept). On the tools'
+;; host:
+;;
+;;   EXE test/jvm/eval.ae [--record] [--corpora C,...] RESULTS...
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.eval
+  (:require [arbace.string :as str]))
+
+(def records-file "test/jvm/check-eval.edn")
+(def classes-file "test/jvm/divergences-eval.edn")
+
+(defn- sha256 ^String [^String s]
+  (let [d (java.security.MessageDigest/getInstance "SHA-256")]
+    (.formatHex (java.util.HexFormat/of) (.digest d (.getBytes s "UTF-8")))))
+
+(defn- tsv-rows [f] (for [l (str/split-lines (slurp f)) :when (seq l)] (vec (str/split l #"\t" -1))))
+
+(defn- control? [^String id] (boolean (re-matches #"c\d{5}" id)))
+
+(defn- weight [^String id] (if (str/starts-with? id "bytecode/mutant/") 0.5 1.0))
+
+(defn- entry [rows]
+  (let [pass (sort (for [[id _ r] rows :when (= r "pass")] id))]
+    {:cases (count rows) :pass (count pass)
+     :score (/ (Math/round (* 1000.0 (/ (reduce + (map #(weight (first %)) (filter #(= "pass" (nth % 2)) rows)))
+                                         (max 1.0 (reduce + (map #(weight (first %)) rows))))))
+               1000.0)
+     :passes (sha256 (apply str (map #(str % "\n") pass)))
+     :message-differ (count (for [[_ _ r why] rows :when (and (= r "pass") (str/includes? (str why) "; message: "))] 1))
+     :non-pass (vec (sort (for [[id _ r why] rows :when (not= r "pass")] [id (keyword r) why])))}))
+
+;; Java's interp level's record (test/java/check-interp.edn): a java case that does not pass from its class files with the result
+;; its Java forms do not pass with is the world's gap both ways share, in the class Java's eval gives it (test/java/divergences.edn)
+(def interp
+  (delay (into {} (for [[id _ r why] (read-string (slurp "test/java/check-interp.edn")) :when (not= r :pass)] [id [r why]]))))
+
+(def as-forms
+  {:id :as-forms :kind :forms
+   :title "not passing from its Java forms either, with the same result: Java's interp level's class (test/java/divergences.edn)"})
+
+(defn- class-of [classes corpus [id r why]]
+  (or (first (filter (fn [{:keys [tests match corpora]}]
+                       (and (or (nil? corpora) (contains? (set corpora) corpus))
+                            (or (contains? (set tests) id)
+                                (some #(re-find % (str (name r) " " why)) match))))
+                     classes))
+      (when (and (= corpus "java") (= r (first (get @interp id)))) as-forms)))
+
+(defn- write-records [f m]
+  (spit f (str ";; jvmi's eval cases (bin/jvmi check --record; doc/classes/CLASSFILE-CROP-SURVEY.md §7.3, \"As built: JV4\"): per corpus,\n"
+               ";; its cases, those passing, the score (bytecode-check's 900 mutants 0.5 a case, the rest 1), the SHA-256 of the passing\n"
+               ";; ids (sorted, a line each), the format cases passing with another message than HotSpot's, and every non-pass with its\n"
+               ";; reason. Written by bin/jvmi check --record; read by test/jvm/eval.ae. Read with the Clojure reader.\n{"
+               (str/join "\n " (for [[k v] (sort-by key m)]
+                                 (str k " {:cases " (:cases v) " :pass " (:pass v) " :score " (:score v) " :passes " (pr-str (:passes v))
+                                      " :message-differ " (:message-differ v)
+                                      " :non-pass [" (str/join "\n   " (map pr-str (:non-pass v))) "]}")))
+               "}\n")))
+
+(let [args *command-line-args*
+      record? (some #{"--record"} args)
+      corpora (some (fn [[a b]] (when (= a "--corpora") (set (str/split b #",")))) (partition 2 1 args))
+      files (remove (set (concat ["--record" "--corpora"] (when corpora [(some (fn [[a b]] (when (= a "--corpora") b)) (partition 2 1 args))])))
+                    args)
+      rows (mapcat tsv-rows files)
+      [ctl rows] ((juxt filter remove) #(control? (first %)) rows)
+      by (group-by second rows)
+      corpora (or corpora (set (keys by)))
+      rec (if (.exists (java.io.File. ^String records-file)) (read-string (slurp records-file)) {})
+      classes (read-string (slurp classes-file))
+      bad (atom 0)
+      fail (fn [& xs] (swap! bad inc) (apply println "FAIL" xs))]
+  (doseq [c (sort corpora)
+          :let [k (keyword c) rs (get by c []) e (entry rs) old (get rec k)]]
+    (println (format "jvmi eval: %-9s %5d cases, %5d pass, score %.3f%s; %d not passing" c (:cases e) (:pass e) (double (:score e))
+                     (if (pos? (:message-differ e)) (str " (" (:message-differ e) " passing with another message than HotSpot's)") "")
+                     (count (:non-pass e))))
+    (let [kinds (frequencies (for [np (:non-pass e) :let [cl (class-of classes c np)]] (if cl [(:kind cl) (:id cl)] [:unclassed nil])))]
+      (doseq [[[kind id] n] (sort-by (comp str key) kinds)]
+        (println (format "  %-10s %-34s %5d" (name kind) (if id (name id) "-") n))))
+    (doseq [np (:non-pass e) :when (nil? (class-of classes c np))]
+      (fail "not in a class of" classes-file ":" (pr-str np)))
+    (when (and (not record?) old)
+      (let [was (into {} (map (fn [[id r why]] [id [r why]]) (:non-pass old)))
+            now (into {} (map (fn [[id r why]] [id [r why]]) (:non-pass e)))]
+        (doseq [[id [r why]] (sort now) :when (not= (get was id) [r why])]
+          (fail c id "now" (name r) why (if-let [[r0] (get was id)] (str "(recorded " (name r0) ")") "(recorded a pass)")))
+        (doseq [[id [r]] (sort was) :when (and (not (contains? now id)) (some #(= id (first %)) rs))]
+          (fail c id "passes now (recorded" (str (name r) "): --record")))
+        (when (not= (:cases old) (:cases e)) (fail c "cases" (:cases e) "recorded" (:cases old)))))
+    (when (and (not record?) (nil? old)) (fail c "no record in" records-file "(bin/jvmi check --record)")))
+  ;; the negative controls
+  (let [java-ctl (for [[id _ r why] ctl] [id r why])
+        fmt (for [[id c r why] rows :when (and (= c "format") (= r "pass"))]
+              [(second (str/split id #"/")) (second (re-find #"^stated (\S+)" (str why)))])
+        mut (for [[id _ _ why] rows :when (str/starts-with? id "bytecode/mutant/")]
+              (rest (re-find #"seen (\S+), HotSpot's (\S+)" (str why))))]
+    (doseq [[id r why] java-ctl :when (= r "pass")]
+      (fail "control passed:" id "(a test's run judged against another test's verdict passes: the judge passes what differs)"))
+    (when (seq java-ctl)
+      (println "jvmi eval: java's negative controls:" (count java-ctl) "," (count (remove #(= "pass" (second %)) java-ctl)) "failing as they must"))
+    ;; format: each passing case's verdict judged against the stated verdict of the next class whose verdict is another
+    (when (seq fmt)
+      (let [vs (vec (distinct (map second fmt)))
+            other (fn [v] (first (remove #{v} (concat (drop (inc (.indexOf ^java.util.List vs v)) vs) vs))))
+            judged (for [[_ v] fmt :let [o (other v)] :when o] (= v o))]
+        (println "jvmi eval: format's negative controls:" (count judged) "(each passing case's verdict against another class's),"
+                 (count (remove true? judged)) "failing as they must")
+        (when (or (empty? judged) (some true? judged)) (fail "format's controls: one passed or none was made"))))
+    ;; bytecode: each mutant's verdict seen judged against HotSpot's verdict of the next mutant
+    (when (seq mut)
+      (let [seen (map first mut) next-w (rest (concat (map second mut) [(second (first mut))]))
+            differ (count (remove true? (map = seen next-w)))]
+        (println "jvmi eval: bytecode's negative control: the" (count mut) "mutants' verdicts against the next mutant's HotSpot verdict,"
+                 differ "failing")
+        (when (zero? differ) (fail "bytecode's control: every verdict equals the next mutant's (the judge cannot tell)")))))
+  (when record?
+    (let [m (merge rec (into {} (for [c corpora :when (contains? by c)] [(keyword c) (entry (by c))])))]
+      (write-records records-file m)
+      (println "jvmi eval: recorded" (str/join ", " (sort (filter #(contains? by %) corpora))) "into" records-file)))
+  (println (if (zero? @bad) "jvmi eval: passed" (str "jvmi eval: " @bad " failing")))
+  (System/exit (if (zero? @bad) 0 1)))
