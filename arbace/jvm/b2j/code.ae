@@ -10,6 +10,7 @@
 ;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
 (ns arbace.jvm.b2j.code
   (:require [arbace.string :as str]
+            [arbace.classes.env :as env]
             [arbace.jvm.b2j.types :as t :refer [refuse]]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -94,10 +95,25 @@
 (defn- push [sim k e] (update sim :stack conj {:k k :e e}))
 
 (defn- push-val
-  "The value of expression e (of kind k) computed now into the stack variable of its depth, and pushed."
+  "The value of expression e (of kind k) computed now into the stack variable of its depth, and pushed (the statement kept with
+  the entry: fold may take it back)."
   [sim k e]
-  (let [v (svar (count (:stack sim)) (t/vkind k))]
-    (-> (protect sim v) (emit (list 'set! v e)) (push k v))))
+  (let [v (svar (count (:stack sim)) (t/vkind k))
+        s (list 'set! v e)]
+    (-> (protect sim v) (emit s) (update :stack conj {:k k :e v :fs s :fv v :fe e}))))
+
+(defn- fold
+  "Operands xs (bottom to top, just popped) whose values the block's last statements computed, in their order, each read by
+  nothing else (no other entry of the stack, no other operand): those statements dropped and the operands their expressions,
+  which the consumer's one form then evaluates where it reads them, in the same order and with nothing between (doc/jvm/B2J.md,
+  \"Folding\"): a lifted method's statements are what its built body holds. [xs' sim']."
+  [sim xs]
+  (loop [i (dec (count xs)) sim sim xs (vec xs)]
+    (let [x (get xs i)]
+      (if (and x (:fs x) (identical? (peek (:code sim)) (:fs x))
+               (= 1 (count (filter #(refs? % (:fv x)) (concat (map :e (:stack sim)) (map :e xs))))))
+        (recur (dec i) (update sim :code pop) (assoc xs i (-> x (assoc :e (:fe x)) (dissoc :fs :fv :fe))))
+        [xs sim]))))
 
 (defn- pop1 [sim]
   (let [s (:stack sim)]
@@ -223,6 +239,7 @@
       (let [k (cond (= vk :a) (if (= k :R) :R k) (= vk :l) :J (= vk :i) :I (= vk :f) :F :else :D)
             v (lvar n (t/vkind k))
             sim (protect sim v)
+            [[x] sim] (fold sim [x])
             sim (if (= (:e x) v) sim (emit sim (list 'set! v (:e x))))]
         (assoc sim :locals (set-local-kind (:locals sim) n k))))))
 
@@ -311,6 +328,29 @@
   (when-not (peer n)
     (try (Class/forName (str/replace n "/" ".")) (catch Throwable _ :none))))
 
+(def ^:private world-has (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- elem-internal
+  "Internal name n's class (an array's element class, nil for a primitive array's)."
+  [^String n]
+  (if (str/starts-with? n "[")
+    (let [e (str/replace n #"^\[+" "")] (when (str/starts-with? e "L") (subs e 1 (dec (count e)))))
+    n))
+
+(defn absent?
+  "Whether class n (internal name; an array's element class) is neither among the classes lifted with this one (*peers*) nor
+  the world's (doc/jvm/B2J.md, \"Classes the world lacks\"); false when that is unknowable (no *peers*: lift-class alone)."
+  [^String n]
+  (let [e (elem-internal n)]
+    (boolean (and e *peers* (not (peer e))
+                  (let [v (.get world-has e)
+                        v (if (some? v) v
+                              (let [x (boolean (try (Class/forName (str/replace e "/" ".") false (ClassLoader/getSystemClassLoader))
+                                                    (catch Throwable _ nil)))]
+                                (.put world-has e x)
+                                x))]
+                    (not v))))))
+
 (defn- sym-items [c head] (some #(when (and (seq? %) (= head (first %))) (rest %)) (drop 2 c)))
 
 (defn- params-of [^java.lang.reflect.Executable m] (mapv class-desc (.getParameterTypes m)))
@@ -323,18 +363,28 @@
             (when x (or (ok (try (.getDeclaredMethods x) (catch Throwable _ nil))) (recur (.getSuperclass x)))))
           (when (.isInterface c) (ok (.getMethods Object)))))))
 
-(defn- above-me?
-  "Whether world class w is above the class being lifted (its nearest world superclass assignable to w): the loader then
-  resolves a method the world's reflection does not list (a protected one) by name at the call (arbace.lang.BytecodeCode's
-  resolveMethod, kind 3), never a NoSuchMethodError."
-  [^Class w]
-  ;; Object's reflection is whole: a method it lacks is none (the loader's super call into Object fails at the call)
-  (loop [n (when-not (identical? w Object) (mget :class)) i 0]
-    (when (and n (< i 64))
-      (if-let [c (peer n)]
-        (recur (:super (second c)) (inc i))
-        (let [x (try (Class/forName (str/replace n "/" ".")) (catch Throwable _ nil))]
-          (boolean (and x (.isAssignableFrom w x))))))))
+(defn- env-has?
+  "Whether world class n (internal name) or a class above it declares member name (params ps) as the forms' analyzer sees
+  the world (arbace.classes.env's class infos: the protected members jrt's reflection leaves out, Observable.setChanged,
+  ByteArrayOutputStream.buf), which the lifted call or access then names."
+  [kind ^String n ^String name ps]
+  (loop [todo [n] seen #{}]
+    (if-let [x (peek todo)]
+      (if (contains? seen x)
+        (recur (pop todo) seen)
+        (let [i (try (env/info! x) (catch Throwable _ nil))
+              hit (case kind
+                    :field (some #(= name (:name %)) (:fields i))
+                    (:method :ctor) (some #(and (= (if (= kind :ctor) "<init>" name) (:name %))
+                                               (= ps (first (t/method-desc (:desc %)))))
+                                          (:methods i)))]
+          (cond
+            hit true
+            (or (nil? i) (= kind :ctor)) (recur (pop todo) (conj seen x))
+            :else (recur (into (pop todo) (remove nil? (concat [(:super i)] (:interfaces i)
+                                                                (when (and (= kind :method) (:interface? i)) ["java/lang/Object"]))))
+                         (conj seen x)))))
+      false)))
 
 (defn- has-member?
   "Whether owner (internal name) or a class above it has method (desc a method descriptor) or field name: true when
@@ -352,13 +402,13 @@
                     (= :none w) true
                     (class? w)
                     (case kind
-                      :method (or (world-method? w name ps) (above-me? w))
-                      :ctor (boolean (some #(= ps (params-of %)) (.getDeclaredConstructors ^Class w)))
+                      :method (or (world-method? w name ps) (env-has? :method n name ps))
+                      :ctor (or (boolean (some #(= ps (params-of %)) (.getDeclaredConstructors ^Class w))) (env-has? :ctor n name ps))
                       :field (boolean (or (try (.getField ^Class w name) (catch Throwable _ nil))
                                           (loop [^Class x w]
                                             (when x (or (try (.getDeclaredField x name) (catch Throwable _ nil))
                                                         (recur (.getSuperclass x)))))
-                                          (above-me? w))))
+                                          (env-has? :field n name nil))))
                     :else
                     (let [c (peer n)
                           {:keys [super interfaces]} (second c)]
@@ -391,7 +441,8 @@
 
 (defn- invoke [sim op [h owner name desc]]
   (let [[params ret] (t/method-desc desc)
-        [args sim] (call-args sim params)
+        [xs sim] (popn sim (count params))
+        args (mapv arg-expr xs params)
         missing (when-not (or (str/starts-with? owner "[") (and (= name "<init>") (= :UT (:k (peek (:stack sim))))))
                   (method-missing op owner name desc))]
     (if missing
@@ -406,10 +457,13 @@
                   sim)]
         (link-error sim "NoSuchMethodError" missing ret))
     (case op
-      invokestatic (push-result sim (list* (with-tags (member-sym owner name) params) args) ret)
+      invokestatic (let [[xs sim] (fold sim xs)] (push-result sim (list* (with-tags (member-sym owner name) params) (mapv arg-expr xs params)) ret))
       (invokevirtual invokeinterface)
-      (let [[r sim] (pop1 sim)]
-        (when (t/uninit? (:k r)) (refuse :uninit "a call on an uninitialized object"))
+      (let [[r sim] (pop1 sim)
+            _ (when (t/uninit? (:k r)) (refuse :uninit "a call on an uninitialized object"))
+            [rxs sim] (fold sim (cons r xs))
+            r (first rxs)
+            args (mapv arg-expr (rest rxs) params)]
         (if (str/starts-with? owner "[")
           (push-result sim (list* (symbol (str "." (t/member-name name))) (arr r owner) args) ret)
           (let [sig-poly (and (= owner "java/lang/invoke/MethodHandle") (#{"invoke" "invokeExact"} name))
@@ -480,11 +534,12 @@
         (link-error sim "NoSuchFieldError" msg (if (#{(quote getstatic) (quote getfield)} op) desc "V")))
     (case op
       getstatic (push-val sim k (result-expr (member-sym owner name) desc))
-      putstatic (let [[x sim] (pop1 sim)] (emit sim (list 'set! (member-sym owner name) (store-expr x desc))))
+      putstatic (let [[x sim] (pop1 sim) [[x] sim] (fold sim [x])] (emit sim (list 'set! (member-sym owner name) (store-expr x desc))))
       getfield (let [[o sim] (pop1 sim)]
                  (when (t/uninit? (:k o)) (refuse :uninit "getfield of an uninitialized object"))
-                 (push-val sim k (result-expr (list (symbol (str ".-" (t/member-name name))) (cast-ref o (t/internal->desc owner))) desc)))
-      putfield (let [[x sim] (pop1 sim) [o sim] (pop1 sim)
+                 (let [[[o] sim] (fold sim [o])]
+                 (push-val sim k (result-expr (list (symbol (str ".-" (t/member-name name))) (cast-ref o (t/internal->desc owner))) desc))))
+      putfield (let [[x sim] (pop1 sim) [o sim] (pop1 sim) [[o x] sim] (fold sim [o x])
                      target (cond (= :UT (:k o)) 'this
                                   (t/uninit? (:k o)) (refuse :uninit "putfield on an object before its constructor")
                                   :else (cast-ref o (t/internal->desc owner)))]
@@ -495,8 +550,55 @@
 
 (defn- binop [sim op]
   (let [[k f] (arith op)
-        [b sim] (pop1 sim) [a sim] (pop1 sim)]
+        [b sim] (pop1 sim) [a sim] (pop1 sim) [[a b] sim] (fold sim [a b])]
     (push-val sim k (list f (:e a) (:e b)))))
+
+;; a class the instruction names that neither the classes lifted with it nor the world has (JVMS 5.4.3.1: resolved when the
+;; instruction first runs): the JVM's NoClassDefFoundError there, as HotSpot names it (the internal name). checkcast and
+;; instanceof of null resolve nothing (HotSpot's interpreter tests null first); a field's or a method's own types are
+;; not resolved by the instruction (their variables typed Object, types/*absent?*)
+
+(def ^:dynamic *missing-name*
+  "nil, or (f internal-name): the class a load of a class the lifted code cannot have names in its NoClassDefFoundError (its
+  supertype the class path and the world lack), or :refused for a class of the class path b2j does not lift (its load then
+  b2j's refusal where the instruction runs); arbace.jvm.b2j's loader binds it."
+  nil)
+
+(defn- ncdfe-name [^String n] (let [e (elem-internal n)] (or (when *missing-name* (*missing-name* e)) e)))
+
+(defn- missing-class [op args]
+  (when *peers*
+    (let [a (first args)
+          ns (case op
+               (new anewarray checkcast instanceof multianewarray) [a]
+               ldc (when (and (vector? a) (= :class (first a))) [(second a)])
+               (getstatic putstatic getfield putfield invokevirtual invokespecial invokestatic invokeinterface)
+               (when (vector? a) [(second a)])
+               nil)]
+      (some #(when (and (string? %) (absent? %)) %) ns))))
+
+(defn- missing-site [sim op args n]
+  (let [msg (ncdfe-name n)
+        a (first args)
+        ;; a class of the class path b2j does not lift (refused): its load where the instruction runs, b2j's refusal then
+        link (if (= msg :refused)
+               (list 'arbace.jvm.b2j.Rt/need (str/replace (elem-internal n) "/" "."))
+               (list 'arbace.jvm.b2j.Rt/link "NoClassDefFoundError" msg))
+        nce (fn [sim ret] (let [sim (emit sim link)] (if (= ret "V") sim (push-val sim (t/desc-kind ret) (t/vzero (t/vkind (t/desc-kind ret)))))))]
+    (case op
+      new (nce sim (t/internal->desc n))
+      anewarray (nce (second (pop1 sim)) (str "[" (t/internal->desc n)))
+      multianewarray (nce (second (popn sim (second args))) a)
+      checkcast (let [[x sim] (pop1 sim)] (-> sim (emit (list 'if (list 'some? (:e x)) link)) (push [:A (t/internal->desc n)] nil)))
+      instanceof (let [[x sim] (pop1 sim)] (-> sim (emit (list 'if (list 'some? (:e x)) link)) (push :I 0)))
+      ldc (nce sim "Ljava/lang/Class;")
+      (getstatic putstatic getfield putfield)
+      (let [desc (nth a 3)
+            sim (case op getstatic sim putstatic (second (pop1 sim)) getfield (second (pop1 sim)) putfield (second (popn sim 2)))]
+        (nce sim (if (#{'getstatic 'getfield} op) desc "V")))
+      (let [[ps ret] (t/method-desc (nth a 3))
+            sim (second (popn sim (+ (count ps) (if (= op 'invokestatic) 0 1))))]
+        (nce sim ret)))))
 
 (defn exec
   "Simulates instruction insn on sim (lab: label to instruction index)."
@@ -505,15 +607,16 @@
   (cond
     (const-ops op) (let [[k v] (const-ops op)] (push sim k v))
     (arith op) (binop sim op)
-    (unary op) (let [[k f] (unary op) [a sim] (pop1 sim)] (push-val sim k (list f (:e a))))
+    (unary op) (let [[k f] (unary op) [a sim] (pop1 sim) [[a] sim] (fold sim [a])] (push-val sim k (list f (:e a))))
     (aload-ops op)
-    (let [[d k] (aload-ops op) [ix sim] (pop1 sim) [a sim] (pop1 sim)
+    (let [[d k] (aload-ops op) [ix sim] (pop1 sim) [a sim] (pop1 sim) [[a ix] sim] (fold sim [a ix])
           k (or k (let [sd (static-desc a)] [:A (when (and sd (str/starts-with? sd "[")) (t/elem-desc sd))]))
           ad (if (= op 'aaload) (or (when-let [sd (static-desc a)] (when (str/starts-with? sd "[L") sd)) d) d)]
       (push-val sim k (list 'aget (arr a ad) (:e ix))))
     (astore-ops op)
-    (let [d (astore-ops op) [x sim] (pop1 sim) [ix sim] (pop1 sim) [a sim] (pop1 sim)]
+    (let [d (astore-ops op) [x sim] (pop1 sim) [ix sim] (pop1 sim) [a sim] (pop1 sim) [[a ix x] sim] (fold sim [a ix x])]
       (emit sim (list 'aset (arr a d) (:e ix) (if (= op 'aastore) (:e x) (store-expr x (subs d 1))))))
+    (missing-class op args) (missing-site sim op args (missing-class op args))
     :else
     (case op
       nop sim
@@ -616,7 +719,7 @@
       lookupswitch (let [[x sim] (pop1 sim) [d pairs] args]
                      (assoc sim :term {:kind :switch :key (:e x) :default (lab d)
                                        :cases (mapv (fn [[m l]] [(long m) (lab l)]) pairs)}))
-      (ireturn lreturn freturn dreturn areturn) (let [[x sim] (pop1 sim)] (assoc sim :term {:kind :return :x x}))
+      (ireturn lreturn freturn dreturn areturn) (let [[x sim] (pop1 sim) [[x] sim] (fold sim [x])] (assoc sim :term {:kind :return :x x}))
       return (assoc sim :term {:kind :return})
       athrow (let [[x sim] (pop1 sim)]
                (when (t/uninit? (:k x)) (refuse :uninit "athrow of an uninitialized object"))
@@ -1081,7 +1184,10 @@
             catch-arm (fn [hl] (reduce (fn [else h]
                                          (let [go (list 'do (list 'set! (svar 0 :a) 'b2j$ex)
                                                         (list 'set! 'pc (long (block-of (:handler h)))))]
-                                           (if (:type h) (list 'if (list 'instance? (t/class-sym (:type h)) 'b2j$ex) go else) go)))
+                                           (cond (nil? (:type h)) go
+                                                 ;; a catch type the world lacks: resolved when the table is searched (NoClassDefFoundError)
+                                                 (absent? (:type h)) (list 'do (let [m (ncdfe-name (:type h))] (if (= m :refused) (list 'arbace.jvm.b2j.Rt/need (str/replace (:type h) "/" ".")) (list 'arbace.jvm.b2j.Rt/link "NoClassDefFoundError" m))) go)
+                                                 :else (list 'if (list 'instance? (t/class-sym (:type h)) 'b2j$ex) go else))))
                                        '(throw b2j$ex) (reverse hl)))
             loop-form (fn [bis]
                         (let [sw (apply list (dispatch bis))]
