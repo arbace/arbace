@@ -1,0 +1,494 @@
+(in-ns 'go.arbace.x86i) (go/file "evex.go" :imports [
+
+    ;; EVEX's decoding (queue 633, N13): arbace.asm.amd64.decode's EVEX parts, LLVM's X86 disassembler's, rebuilt in Go for
+    ;; 64-bit mode's maps 1-3 (0F, 0F38, 0F3A) over dgen's EVEX tables (decEvexCtx, decEvexIndex): the prefix's four bytes,
+    ;; the context by L'L, W, pp, aaa, z, b and U, the registers' fifth bit (R', X for a register r/m, V'), the writemask, the
+    ;; rounding control and the compressed displacement (disp8*N, CD8's scale by the instruction's operand). APX's extended
+    ;; general registers (R4, X4, B4 naming one of R16-R31), EVEX's maps 4-7 and a register index beyond the 32 vector
+    ;; registers are refused (DecUnsupported: SIGILL, :unimplemented), never decoded as something else.
+
+
+    ^{:line 11} [strconv "strconv"]
+    ^{:line 12} [strings "strings"]])
+
+
+
+(go/const ^{:val 4 :doc "vexEVEX is the decoder's vex for an EVEX prefix (2 and 3: VEX's two- and three-byte forms).\n"} vexEVEX 4)
+
+
+(go/const "Operand kinds beyond decode.go's: a vector register of any width (Size 16, 32 or 64; Reg 0-31) and a mask register.\n"
+  ^{:line 20} [^{:val 10} OVec (+ ODI 1 iota)]
+  ^{:line 21} [^{:val 11} OKReg])
+
+
+
+(go/const "EVEX's attribute mask's bits (dgen's evex-mask-bits packing)\n"
+  ^{:line 26} [^{:val 1} eXS 1]
+  ^{:line 27} [^{:val 2} eXD 2]
+  ^{:line 28} [^{:val 4} eREXW 4]
+  ^{:line 29} [^{:val 8} eOPSIZE 8]
+  ^{:line 30} [^{:val 16} eL 16]
+  ^{:line 31} [^{:val 32} eL2 32]
+  ^{:line 32} [^{:val 64} eK 64]
+  ^{:line 33} [^{:val 128} eKZ 128]
+  ^{:line 34} [^{:val 256} eB 256]
+  ^{:line 35} [^{:val 512} eU 512])
+
+
+(go/var
+  ^{:line 39} [^{:tag (array 1024 int)} evexCtxOfMask]
+  ^{:line 40} [^int nEvexCtx]
+  ^{:line 41} [^{:tag (slice uint16)} evexDecIdx]
+  ^{:line 42} [^{:tag (slice (slice uint16))} evexDecisions]
+
+  ^{:line 44} [^{:tag (slice (slice uint8)) :doc "insnCD is each instruction's compressed displacements by operand (CD8's scale, log2; nil: none), by ID.\n"} insnCD])
+
+
+^{:go/end 83} (go/func init []
+  (set! nEvexCtx (len (strings/Fields decEvexCtxNames)))
+  (for [i 0] (< i 1024) (inc! i)
+    (aset evexCtxOfMask i (conv int (hexv (subslice decEvexCtx (* 2 i) (+ (* 2 i) 2))))))
+
+  (for [i 0] (<= (+ i 8) (len decEvexIndex)) (set! i + 8)
+    (let [(values v n) (values (conv uint16 (hexv (subslice decEvexIndex i (+ i 4)))) (conv int (hexv (subslice decEvexIndex (+ i 4) (+ i 8)))))]
+      (for [k 0] (< k n) (inc! k)
+        (set! evexDecIdx (append evexDecIdx v)))))
+
+
+  (range [_ l (strings/Split decEvexDecisions "\n")]
+    (when (== (len l) 4)
+      (set! evexDecisions (append evexDecisions (lit (slice uint16) (conv uint16 (hexv l)))))
+      (continue))
+
+    (let [d (make (slice uint16) 0 256)]
+      (for [i 0] (<= (+ i 6) (len l)) (set! i + 6)
+        (let [(values v n) (values (conv uint16 (hexv (subslice l i (+ i 4)))) (+ (conv int (hexv (subslice l (+ i 4) (+ i 6)))) 1))]
+          (for [k 0] (< k n) (inc! k)
+            (set! d (append d v)))))
+
+
+      (set! evexDecisions (append evexDecisions d))))
+
+  (set! insnCD (lit (slice (slice uint8)) nil))
+  (range [_ l (strings/Split decInsns "\n")]
+    (let [f (strings/Split l " ")
+        ^{:line 75 :tag (slice uint8)} cd (zero (slice uint8))]
+      (when (> (len f) 3)
+        (for [k 0] (< k (len (aget f 3))) (inc! k)
+          (set! cd (append cd (conv uint8 (hexv (subslice (aget f 3) k (+ k 1))))))))
+
+
+      (set! insnCD (append insnCD cd)))))
+
+
+
+
+
+^{:go/end 108} (go/method readEVEX "readEVEX reads the EVEX prefix's three bytes after 62 (readPrefixes' case): the REX bits it carries; APX's R4, X4 and B4\nkept in the bytes (evexR4, evexX4, evexB4).\n" ^int [^{:tag (* decoder)} d]
+  (let [(values b1 ok) (.consume d 1)]
+    (when (not ok)
+      (return DecInvalid))
+
+    (when [(values _ ok) (.peek d)] (not ok)
+      (return DecInvalid))
+
+    (let [(values b2 ^:assign ok) (.consume d 1)]
+      (when (not ok)
+        (return DecInvalid))
+
+      (let [(values b3 ^:assign ok) (.consume d 1)]
+        (when (not ok)
+          (return DecInvalid))
+
+        (set! (.-vex d) vexEVEX)
+        (set! (values (aget (.-vx d) 0) (aget (.-vx d) 1) (aget (.-vx d) 2) (aget (.-vx d) 3)) (values 98 (conv byte b1) (conv byte b2) (conv byte b3)))
+        (let [(values p0 p1) (values (conv byte b1) (conv byte b2))]
+          (set! (.-rex d) (bit-or 64 (<< (bit-and (>> p1 7) 1) 3) (<< (bit-and (>> (bit-not p0) 7) 1) 2) (<< (bit-and (>> (bit-not p0) 6) 1) 1) (bit-and (>> (bit-not p0) 5) 1)))
+          ^{:line 107} DecOK)))))
+
+
+
+
+^{:go/end 112} (go/method evexRp "the EVEX prefix's fields: R' (P0 bit 4 inverted), X (P0 bit 6 inverted, a register r/m's fifth bit), APX's B4 (P0 bit 3)\nand X4 (P1 bit 2 inverted), V' (P2 bit 3 inverted), aaa, z, b, L'L.\n" ^int [^{:tag (* decoder)} d] (bit-and (conv int (>> (bit-not (aget (.-vx d) 1)) 4)) 1))
+^{:go/end 113} (go/method evexX ^int [^{:tag (* decoder)} d] (bit-and (conv int (>> (bit-not (aget (.-vx d) 1)) 6)) 1))
+^{:go/end 114} (go/method evexB4 ^int [^{:tag (* decoder)} d] (bit-and (conv int (>> (aget (.-vx d) 1) 3)) 1))
+^{:go/end 115} (go/method evexX4 ^int [^{:tag (* decoder)} d] (bit-and (conv int (>> (bit-not (aget (.-vx d) 2)) 2)) 1))
+^{:go/end 116} (go/method evexVp ^int [^{:tag (* decoder)} d] (bit-and (conv int (>> (bit-not (aget (.-vx d) 3)) 3)) 1))
+^{:go/end 117} (go/method evexAAA ^int [^{:tag (* decoder)} d] (conv int (bit-and (aget (.-vx d) 3) 7)))
+
+
+^{:go/end 139} (go/method evexOpcode "evexOpcode is readOpcode for EVEX: the map from P0's low three bits.\n" ^int [^{:tag (* decoder)} d]
+  (switch (bit-and (aget (.-vx d) 1) 7)
+    (case [1]
+      (set! (.-otype d) otTwo))
+    (case [2]
+      (set! (.-otype d) ot38))
+    (case [3]
+      (set! (.-otype d) ot3A))
+    (case [4 5 6 7]
+      (return DecUnsupported))
+    (default
+      (return DecInvalid)))
+
+  (let [(values o ok) (.consume d 1)]
+    (when (not ok)
+      (return DecInvalid))
+
+    (set! (.-opcode d) (conv byte o))
+    ^{:line 138} DecOK))
+
+
+^{:go/end 151} (go/method evexIDWithMask [^{:tag (* decoder)} d ^int mask] :results [uint16 bool]
+  (let [ctx (aget evexCtxOfMask mask)
+      ^{:line 143} dec (aget evexDecisions (aget evexDecIdx (+ (* (+ (* (- (.-otype d) otTwo) nEvexCtx) ctx) 256) (conv int (.-opcode d)))))]
+    (when (== (len dec) 1)
+      (return (aget dec 0) true))
+
+    (when (.readModRM d)
+      (return 0 false))
+
+    (return (aget dec (.-modrm d)) true)))
+
+
+
+^{:go/end 214} (go/method evexGetID "evexGetID is getInstructionID for EVEX (decode's get-id): true on failure.\n" ^bool [^{:tag (* decoder)} d]
+  (let [m 0]
+    (switch (bit-and (aget (.-vx d) 2) 3)
+      (case [1]
+        (set! m bit-or eOPSIZE))
+      (case [2]
+        (set! m bit-or eXS))
+      (case [3]
+        (set! m bit-or eXD)))
+
+    (let [p2 (aget (.-vx d) 3)]
+      (when (!= (bit-and p2 128) 0)
+        (set! m bit-or eKZ))
+
+      ;; APX's NF (EVEX.NF on map 2's promoted BMI instructions, decode's nf?): unsupported
+      (when (and (!= (bit-and p2 4) 0) (== (.-otype d) ot38) (== (bit-and (aget (.-vx d) 2) 3) 0))
+        (switch (.-opcode d)
+          (case [0xf2 0xf3 0xf5 0xf7]
+            (when (.readModRM d)
+              (return true))
+
+            (set! (.-nfAPX d) true)
+            (return false))))
+
+
+      (when (!= (bit-and p2 7) 0)
+        (set! m bit-or eK))
+
+      (when (!= (bit-and p2 16) 0)
+        (set! m bit-or eB)
+        (when (== (.evexX4 d) 1)
+          (when (.readModRM d)
+            (return true))
+
+          (when (== (>> (.-modrm d) 6) 3)
+            (set! m bit-or eU))))
+
+
+
+      (when (!= (bit-and p2 32) 0)
+        (set! m bit-or eL))
+
+      (when (!= (bit-and p2 64) 0)
+        (set! m bit-or eL2))
+
+      (when (== (.rexBit d 3) 1)
+        (set! m bit-or eREXW))
+
+      ^{:go/breaks [5]} (let [(values id ok) (.evexIDWithMask d m)]
+        (when (not ok)
+          (return true))
+
+        (when (and (.-opsize d) (== (bit-and m eOPSIZE) 0))
+          (let [(values w ok) (.evexIDWithMask d (bit-or m eOPSIZE))]
+            (when (and ok (!= id 0) (!= w 0) (is16Equivalent (.-name (aget insns id)) (.-name (aget insns w))))
+              (set! id w))))
+
+
+        (set! (.-id d) id)
+        false))))
+
+
+
+^{:go/end 219} (go/func evexVec "evexVec: whether the type is a vector register's (its index takes EVEX's fifth bit).\n" ^bool [^uint8 typ]
+  (or (== typ tyXMM) (== typ tyYMM) (== typ tyZMM)))
+
+
+^{:go/end 223} (go/func evexGPR ^bool [^uint8 typ]
+  (or (== typ tyRv) (== typ tyR8) (== typ tyR16) (== typ tyR32) (== typ tyR64)))
+
+
+
+^{:go/end 228} (go/method evexRegIdx "evexRegIdx is the register index of an operand in ModRM.reg: R', R and reg.\n" ^int [^{:tag (* decoder)} d]
+  (bit-or (.-regI d) (<< (.evexRp d) 4)))
+
+
+
+^{:go/end 237} (go/method evexRMIdx "evexRMIdx is a register r/m's index: B4, B and rm, plus X for a vector register (decode's fixup-reg).\n" ^int [^{:tag (* decoder)} d ^uint8 typ]
+  (let [i (bit-or (.-eaI d) (<< (.evexB4 d) 4))]
+    (when (not (evexGPR typ))
+      (set! i + (<< (.evexX d) 4)))
+
+    ^{:line 236} i))
+
+
+
+
+^{:go/end 263} (go/func evexRegOK "evexRegOK: a register index x86i reads (an APX general register, a vector index past 31: unsupported) and fixupRegValue's\nvalidity.\n" [^uint8 typ ^int i] :results [bool int]
+  (switch
+    (case [(evexGPR typ)]
+      (when (>= i 16)
+        (return false DecUnsupported)))
+
+    (case [(evexVec typ)]
+      (when (>= i 32)
+        (return false DecUnsupported))
+
+      (return true DecOK))
+    (case [(== typ tyVKPair)]
+      ;; a pair by its even register (decode's fixup-value)
+      (when (> i 7)
+        (return false DecInvalid))
+
+      (return true DecOK)))
+
+  (when (not (regValid typ i))
+    (return false DecInvalid))
+
+  (return true DecOK))
+
+
+
+
+^{:go/end 380} (go/method evexReadOperands "evexReadOperands is readOperands for EVEX (decode's read-operands): vvvv with V', the writemask, the rounding control,\ndisp8*N.\n" ^int [^{:tag (* decoder)} d ^{:tag (slice spec)} sp ^uint16 id]
+  (set! (.-vvvv d) (bit-or (<< (.evexVp d) 4) (bit-and (conv int (>> (bit-not (aget (.-vx d) 2)) 3)) 15)))
+  (let [need (!= (.-vvvv d) 0)
+      ^{:line 270} cd (aget insnCD id)
+      ^{:line 271} scale ^{:go/end 275} (fn [^int k]
+        (when (and (== (.-eaDisp d) 8) (< k (len cd)))
+          (set! (.-disp d) * (<< (conv int64 1) (aget cd k)))))
+
+
+      ^{:line 276} mem ^{:go/end 282} (fn ^int []
+        ;; APX's X4 and B4 name R16-R31 as an address's registers
+        (when (and (!= (.-ea d) eaReg) ^:go/paren (or (== (.evexX4 d) 1) (== (.evexB4 d) 1)))
+          (return DecUnsupported))
+
+        ^{:line 281} DecOK)]
+
+    (range [k s sp]
+      (switch (.-enc s)
+        (case [encNone encSI encDI encFP encDup])
+        (case [encVSIB]
+          (when need
+            (set! need (!= (bit-and (.-vvvv d) 15) 0)))
+
+          (when (or (.readModRM d) (!= (.-ea d) eaSIB))
+            (return DecInvalid))
+
+          (when (and (!= (.-typ s) tyMVSIBX) (!= (.-typ s) tyMVSIBY) (!= (.-typ s) tyMVSIBZ))
+            (return DecInvalid))
+
+          (when (== (.evexB4 d) 1)
+            (return DecUnsupported))
+
+          (scale k))
+        (case [encSIB]
+          (when (or (.readModRM d) (!= (.-ea d) eaSIB))
+            (return DecInvalid))
+
+          (when [r (mem)] (!= r DecOK)
+            (return r)))
+
+        (case [encReg]
+          (when (.readModRM d)
+            (return DecInvalid))
+
+          (when [(values ok r) (evexRegOK (.-typ s) (.evexRegIdx d))] (not ok)
+            (return r)))
+
+        (case [encRM]
+          (when (.readModRM d)
+            (return DecInvalid))
+
+          (if (== (.-ea d) eaReg)
+            (when [(values ok r) (evexRegOK (.-typ s) (.evexRMIdx d (.-typ s)))] (not ok)
+              (return r))
+
+            (do
+              (when [r (mem)] (!= r DecOK)
+                (return r))
+
+              (scale k))))
+
+        (case [encIB]
+          (when (.-sawRegImm d)
+            (set! (.-imms d) (append (.-imms d) (bit-and (aget (.-imms d) (- (len (.-imms d)) 1)) 15)))
+            (continue))
+
+          (when (.readImm d 1)
+            (return DecInvalid))
+
+          (when (or (== (.-typ s) tyXMM) (== (.-typ s) tyYMM))
+            (set! (.-sawRegImm d) true)))
+
+        (case [encIW]
+          (when (.readImm d 2)
+            (return DecInvalid)))
+
+        (case [encID]
+          (when (.readImm d 4)
+            (return DecInvalid)))
+
+        (case [encIO]
+          (when (.readImm d 8)
+            (return DecInvalid)))
+
+        (case [encIV]
+          (when (.readImm d (.-immsz d))
+            (return DecInvalid)))
+
+        (case [encIA]
+          (when (.readImm d (.-addrsize d))
+            (return DecInvalid)))
+
+        (case [encRB encRW encRD encRO encRV]
+          (when (== (.evexB4 d) 1)
+            (return DecUnsupported))
+
+          (.readOpcodeReg d 0))
+        (case [encCC]
+          (set! (.-cc d) (conv int (bit-and (.-opcode d) 15))))
+        (case [encVVVV]
+          (set! need false)
+          (when [(values ok r) (evexRegOK (.-typ s) (.-vvvv d))] (not ok)
+            (return r)))
+
+        (case [encWritemask encIRC])
+        (default
+          (return DecInvalid))))
+
+
+    (when need
+      (return DecInvalid))
+
+    ^{:line 379} DecOK))
+
+
+
+^{:go/end 397} (go/method evexRegOpnd "evexRegOpnd is a register operand of EVEX's: a vector register as OVec, a mask register as OKReg, the rest regOpnd's.\n" [^{:tag (* decoder)} d ^uint8 typ ^int i ^uint8 size] :results [Opnd string]
+  (switch typ
+    (case [tyXMM]
+      (return (lit Opnd :K OVec :Size 16 :Reg (conv uint8 i)) (+ "XMM" (strconv/Itoa i))))
+    (case [tyYMM]
+      (return (lit Opnd :K OVec :Size 32 :Reg (conv uint8 i)) (+ "YMM" (strconv/Itoa i))))
+    (case [tyZMM]
+      (return (lit Opnd :K OVec :Size 64 :Reg (conv uint8 i)) (+ "ZMM" (strconv/Itoa i))))
+    (case [tyVK]
+      (return (lit Opnd :K OKReg :Size 8 :Reg (conv uint8 (bit-and i 15))) (+ "K" (strconv/Itoa (bit-and i 15)))))
+    (case [tyVKPair]
+      (return (lit Opnd :K OOther :Size 8 :Reg (conv uint8 (* (/ i 2) 2))) (+ "K" (strconv/Itoa (* (/ i 2) 2))))))
+
+  (.regOpnd d typ i size))
+
+
+
+
+^{:go/end 495} (go/method evexTranslate "evexTranslate is translate for EVEX: the registers' fifth bits, the writemask (K and aaa), the rounding control (an\nimmediate), a VSIB's index of 32.\n" ^bool [^{:tag (* decoder)} d ^{:tag (* Inst)} in ^{:tag (slice spec)} sp ^bool wantMI]
+  ^{:go/breaks [[4 494]]} (let [immIx 0
+      ^{:line 403 :tag (func [^int k] [(slice Opnd) (slice string) bool])} one (zero (func [^int k] [(slice Opnd) (slice string) bool]))]
+    (set! one ^{:go/end 483} (fn [^int k] :results [(slice Opnd) (slice string) bool]
+        (let [s (aget sp k)]
+          (switch (.-enc s)
+            (case [encNone]
+              (return nil nil true))
+            (case [encDup]
+              (let [(values _ mi ok) (one (conv int (.-size s)))]
+                (return nil mi ok)))
+            (case [encReg]
+              (let [(values o n) (.evexRegOpnd d (.-typ s) (.evexRegIdx d) (.-size s))]
+                (return (lit (slice Opnd) o) (lit (slice string) n) true)))
+            (case [encVVVV]
+              (let [(values o n) (.evexRegOpnd d (.-typ s) (.-vvvv d) (.-size s))]
+                (return (lit (slice Opnd) o) (lit (slice string) n) true)))
+            (case [encWritemask]
+              (let [a (.evexAAA d)]
+                (return (lit (slice Opnd) (lit _ :K OKReg :Size 8 :Reg (conv uint8 a))) (lit (slice string) (+ "K" (strconv/Itoa a))) true)))
+            (case [encIRC]
+              (let [rc (conv int64 (bit-and (>> (aget (.-vx d) 3) 5) 3))]
+                (return (lit (slice Opnd) (lit _ :K OImm :Size 1 :Imm rc)) (lit (slice string) (strconv/FormatInt rc 10)) true)))
+            (case [encVSIB]
+              (let [base ""]
+                (when (>= (.-sibBase d) 0)
+                  (set! base (regName (.-sibBase d) (.-addrsize d))))
+
+                (let [p "XMM"]
+                  (switch (.-typ s)
+                    (case [tyMVSIBY]
+                      (set! p "YMM"))
+                    (case [tyMVSIBZ]
+                      (set! p "ZMM")))
+
+                  (let [idx (+ (.-sibIdx d) (<< (.evexVp d) 4))]
+                    (return (lit (slice Opnd) (lit _ :K OOther :Size (.-size s))) (lit (slice string) base (strconv/Itoa (.-sibScale d)) (+ p (strconv/Itoa idx)) (strconv/FormatInt (.-disp d) 10) (aget segNames (.-seg d))) true)))))
+            (case [encRM encSIB]
+              (switch (.-typ s)
+                (case [tyR8 tyR16 tyR32 tyR64 tyRv tyMM64 tyXMM tyYMM tyZMM tyVK tyTMM tyDebugReg tyControlReg]
+                  (when (!= (.-ea d) eaReg)
+                    (return nil nil false))
+
+                  (let [(values o n) (.evexRegOpnd d (.-typ s) (.evexRMIdx d (.-typ s)) (.-size s))]
+                    (return (lit (slice Opnd) o) (lit (slice string) n) true)))
+                (case [tyM]
+                  (let [(values o mi ok) (.mem d false (.-size s))]
+                    (return (lit (slice Opnd) o) mi ok)))
+                (case [tyMSIB]
+                  (let [(values o mi ok) (.mem d true (.-size s))]
+                    (return (lit (slice Opnd) o) mi ok))))
+
+              (return nil nil false))
+            (case [encIB encIW encID encIO encIV encIA]
+              (let [raw (aget (.-imms d) immIx)]
+                (inc! immIx)
+                (let [n (aget (lit (map uint8 int) [encIB 1] [encIW 2] [encID 4] [encIO 8] [encIV (.-immsz d)] [encIA (.-addrsize d)]) (.-enc s))
+                    ^{:line 458} v (conv int64 raw)]
+                  (switch (.-typ s)
+                    (case [tyRel]
+                      (when (< n 8)
+                        (set! v (sext raw n)))
+
+                      (return (lit (slice Opnd) (lit _ :K ORel :Size (.-size s) :Imm v)) (lit (slice string) (strconv/FormatInt v 10)) true))
+                    (case [tyImm]
+                      (when (or (== (.-enc s) encIB) (== (.-enc s) encIW) (== (.-enc s) encID))
+                        (set! v (sext raw n))))
+
+                    (case [tyXMM tyYMM tyZMM]
+                      (let [(values o nm) (.evexRegOpnd d (.-typ s) (conv int (bit-and (>> raw 4) 15)) 0)]
+                        (return (lit (slice Opnd) o) (lit (slice string) nm) true))))
+
+                  (return (lit (slice Opnd) (lit _ :K OImm :Size (.-size s) :Imm v)) (lit (slice string) (strconv/FormatInt v 10)) true))))
+            (case [encRB encRW encRD encRO encRV]
+              (let [size (aget (lit (map uint8 int) [encRB 1] [encRW 2] [encRD 4] [encRO 8] [encRV (.-regsize d)]) (.-enc s))
+                  (values o n) (.gprOf d size (.-opreg d))]
+                (return (lit (slice Opnd) o) (lit (slice string) n) true)))
+            (case [encCC]
+              (set! (.-CC in) (conv uint8 (.-cc d)))
+              (return nil (lit (slice string) (strconv/Itoa (.-cc d))) true)))
+
+          (return nil nil false))))
+
+    (range [k sp]
+      (let [(values ops mi ok) (one k)]
+        (when (not ok)
+          (return false))
+
+        (set! (.-Ops in) (append (.-Ops in) (spread ops)))
+        (when wantMI
+          (set! (.-MI in) (append (.-MI in) (spread mi))))))
+
+
+    true))
