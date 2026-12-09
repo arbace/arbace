@@ -2554,14 +2554,21 @@
   the struct, the update, __atomic_compare_exchange); else a compare-exchange loop: the atomic load X.atomic.load, the block
   split into X.atomic.cont (the loop: a phi of the old value, the update callback, stored to Xx.new.val at the alloca point, a
   cmpxchg) and X.atomic.exit. [old new]."
-  [alloca-ip x xt e ao op update x-binop?]
-  (when (str/starts-with? (arch) "amdgcn") (orefuse "an atomic update on AMDGPU (its atomicrmw metadata)"))
+  [alloca-ip x xt e ao op update x-binop? ctl]
   (cond
     (and (ir/int-width xt) (or (#{:add :and :nand :or :xor :xchg} op) (and (= op :sub) x-binop?)))
     ;; the control's broken rule :omp: the atomicrmw of add a sub (and sub an add)
     (let [rop (if (ir/*broken* :omp) ({:add :sub :sub :add} op op) op)
-          r (l/emit! {:t (:t e)
-                      :form (fn [w] (list 'atomicrmw (symbol (name rop)) (l/tv w x) (l/tv w e) ao :align (ir/store-size (:t e))))})]
+          ;; on AMDGPU (T.isAMDGPU) the atomic control's metadata, each an empty node, its kind registered as it is set
+          mds (when (t-amdgpu?)
+                (cond-> []
+                  (:ignore-denormal-mode ctl) (conj "!amdgpu.ignore.denormal.mode")
+                  (not (:fine-grained-memory ctl)) (conj "!amdgpu.no.fine.grained.memory")
+                  (not (:remote-memory ctl)) (conj "!amdgpu.no.remote.memory")))
+          _ (doseq [k mds] (l/register-md-kind! k))
+          r (l/emit! (cond-> {:t (:t e)
+                              :form (fn [w] (list 'atomicrmw (symbol (name rop)) (l/tv w x) (l/tv w e) ao :align (ir/store-size (:t e))))}
+                       (seq mds) (assoc :md (mapv (fn [k] [k (l/md-tuple [])]) mds))))]
       [r (if (= op :xchg) r (rmw-as-instruction! r e op))])
 
     (ir/struct-type? xt)
@@ -2611,18 +2618,18 @@
 
 (defn create-atomic-update!
   "createAtomicUpdate: emitAtomicUpdate, the flush."
-  [alloca-ip x xt e ao op update x-binop?]
+  [alloca-ip x xt e ao op update x-binop? ctl]
   (let [dl l/*cur-loc*]
-    (emit-atomic-update! alloca-ip x xt e ao op update x-binop?)
+    (emit-atomic-update! alloca-ip x xt e ao op update x-binop? ctl)
     (flush-after-atomic! dl ao :update)
     (cfg/ip)))
 
 (defn create-atomic-capture!
   "createAtomicCapture: emitAtomicUpdate with the operation (xchg when the capture writes), the old (postfix) or new value stored
   into v, the flush."
-  [alloca-ip x xt v e ao op update update-expr? postfix? x-binop?]
+  [alloca-ip x xt v e ao op update update-expr? postfix? x-binop? ctl]
   (let [dl l/*cur-loc*
-        [old new] (emit-atomic-update! alloca-ip x xt e ao (if update-expr? op :xchg) update x-binop?)]
+        [old new] (emit-atomic-update! alloca-ip x xt e ao (if update-expr? op :xchg) update x-binop? ctl)]
     (store! (if postfix? old new) v)
     (flush-after-atomic! dl ao :capture)
     (cfg/ip)))

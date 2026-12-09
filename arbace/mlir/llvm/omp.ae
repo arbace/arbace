@@ -1008,12 +1008,27 @@
         [x e] (l/operand-values f)]
     (cfg/restore-ip! (ompb/create-atomic-write! alloca-ip x (:t e) e (atomic-ordering f)))))
 
+(declare params-of)
+
+(defn- atomic-control-flags
+  "extractAtomicControlFlags: an omp.atomic.update's atomic_control (ignore_denormal_mode, fine_grained_memory, remote_memory,
+  each false by default); all false without the op or the attribute."
+  [u]
+  (let [a (when u (l/attr u :atomic_control))]
+    (if (nil? a)
+      {:ignore-denormal-mode false :fine-grained-memory false :remote-memory false}
+      (let [p (params-of a "atomic_control" "atomic_control")
+            b (fn [k] (true? (l/resolve-alias (get p k))))]
+        {:ignore-denormal-mode (b :ignore_denormal_mode) :fine-grained-memory (b :fine_grained_memory)
+         :remote-memory (b :remote_memory)}))))
+
 (defn- convert-atomic-update! [f]
   (let [[op x-binop? e] (update-binop f)
         x (first (l/operand-values f))
         xt (l/ltype (second (first (l/mlir-block-args (first (l/region-blocks (first (l/op-regions f))))))))
+        ctl (atomic-control-flags f)
         [alloca-ip _] (find-alloc-insert-points!)]
-    (cfg/restore-ip! (ompb/create-atomic-update! alloca-ip x xt e (atomic-ordering f) op (update-fn f) x-binop?))))
+    (cfg/restore-ip! (ompb/create-atomic-update! alloca-ip x xt e (atomic-ordering f) op (update-fn f) x-binop? ctl))))
 
 (defn- convert-atomic-capture!
   "convertOmpAtomicCapture: the region's omp.atomic.read and its omp.atomic.update (postfix when second) or omp.atomic.write
@@ -1028,8 +1043,9 @@
         [x v] (l/operand-values rd)
         xt (l/ltype (l/attr rd :element_type))
         upd (if wr (fn [_] (second (l/operand-values wr))) (update-fn u))
+        ctl (atomic-control-flags u)
         [alloca-ip _] (find-alloc-insert-points!)]
-    (cfg/restore-ip! (ompb/create-atomic-capture! alloca-ip x xt v e (atomic-ordering f) op upd (some? u) postfix? x-binop?))))
+    (cfg/restore-ip! (ompb/create-atomic-capture! alloca-ip x xt v e (atomic-ordering f) op upd (some? u) postfix? x-binop? ctl))))
 
 (defn- bool-array
   "A DenseBoolArrayAttr's values ((array i1 [...]))."
@@ -2886,7 +2902,8 @@
 (def ^:private device-ported
   "The ops whose translation on the target device is ported (inside an omp.target or a declare target function); the rest refused
   (O5)."
-  #{"omp.target" "omp.parallel" "omp.wsloop" "omp.loop_nest" "omp.teams" "omp.distribute"})
+  #{"omp.target" "omp.parallel" "omp.wsloop" "omp.loop_nest" "omp.teams" "omp.distribute" "omp.simd" "omp.atomic.read"
+    "omp.atomic.write" "omp.atomic.update" "omp.atomic.capture" "omp.atomic.compare"})
 
 (defn amend-function
   "amendOperation of a function's attribute: convertDeclareTargetAttr on the device (the module's omp.is_target_device): a host
