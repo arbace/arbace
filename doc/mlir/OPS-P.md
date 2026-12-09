@@ -547,12 +547,13 @@ attributes, `:llvm-nested-types` for the two LLVM function types.
 
 The writer is L's (`bytecode_write.ae`'s `textual-entry`, on mlir2-L-bytecode, not on the base): its `:asm` becomes
 `(ap/standalone-text kind form)` under L's two knobs mapped (`:text-distinct-ids` to `:distinct-ids`, `:no-splats` to
-`:dense-splat`), the `:dids` still from the forms' print. Tried on a scratch merge of L's 55f5fb304 (`p6-l-try`, not for merge;
-the patch for L in P's worktree, `.tmp/p/p6/l-writer.patch`), L's full judge, plain: 29 of the 30 rows pass; the 30th,
+`:dense-splat`), the `:dids` still from the forms' print. Tried on scratch merges, not for merge (the patch for L in P's
+worktree, `.tmp/p/p6/l-writer.patch`): on L's 55f5fb304, L's full judge, plain: 29 of the 30 rows pass; the 30th,
 bc-v0/Target/LLVMIR/ptr.mlir#0, fails for another cause (`ptr.ptr_add`'s attributes lost at version 0, L's `:props-below-v5`);
-no row that passed in L's record moves (L's plain judge fails on one that does); 18 rows move `:rejected` to `:not-read`
-(Dialect/LLVMIR/tbaa-invalid.mlir#2 and IR/invalid-file-metadata.mlir#6-#10, three versions each): the base's, P5's stock
-registry and E1g, not the print.
+no row that passed in L's record moves; 18 rows move `:rejected` to `:not-read` (Dialect/LLVMIR/tbaa-invalid.mlir#2 and
+IR/invalid-file-metadata.mlir#6-#10, three versions each): the base's, P5's stock registry and E1g, not the print. Then on L's
+477aa4012 (L9 committed, 60981d63b merged) with P6's head, the ten cases: the same 29 pass, the 30th's write now equal (its read
+alone fails, at version 0), and all 43 of L's controls and checks behave (`:no-splats` through `:dense-splat`).
 
 ### print-check's refused files
 
@@ -582,7 +583,22 @@ would move, once it has.
 
 ### P6's measure
 
-MEASURE
+On mlir2-P-print, through the guard, times from `date -u` (2026-12-09):
+
+| check | result | UTC |
+|---|---|---|
+| ops-test-p, the standalone cases first (on f4e8d4d25) | 7 cases equal to the oracle's prints, 7 controls differ as they must, 0 failing | before 07:52:41 (71db526dc's commit) |
+| L's full bytecode judge on a scratch merge of L's 55f5fb304 | above: bc-default 5,380 pass / 4 fail (5,370 / 14 recorded), bc-v5 5,380 / 4, bc-v0 5,306 / 78 (5,297 / 87); no passing row lost | 07:55:39-08:01:30 |
+| print-check `--record` (before the merge) | 180 of 184 pass, 4 refused; one row moved (mlir-rewrite/simple.mlir `:refused` to `:pass`); 26 of 26 controls hold | 08:04:58-08:06:04 |
+| after mlir2-1208 60981d63b merged (8decb0135): print-check, plain | 180 pass, 4 refused (`:irdl-dynamic`, `:other-tools`, `:pass-pipeline`, `:tool-cli`), equal to its record; 26 of 26 controls hold | 08:06:57-08:08:04 |
+| ops-test-p | 119 ok, 0 failing | 08:08:04-08:08:10 |
+| format-test | 218 ok | 08:08:10-08:08:15 |
+| attrs | the run equals the record (26,560 symbols); the controls hold | 08:08:15-08:08:39 |
+| roundtrip | exit 0, no row moves: core tier 8,808 pass, 533 expects-errors, 2 empty-entry-block; core-conversion 782 of 785; samples 10 of 10 | 08:08:39-08:11:10 |
+| oracle judge, plain | 5,714 pass, 189 fail, 1,620 expected-error, equal to its record byte for byte; ok | 08:11:10-08:12:07 |
+| oracle judge `--canonical`, plain | 5,899 pass, 4 fail, 1,620 expected-error, equal to its record; ok | 08:12:07-08:13:16 |
+| `oracle selftest` (SELF-TEST) | generic 7,523 pass; canonical 7,499 pass, 24 expected-error (518 both reject, all at the same line and column); the bytecode part ok; no FAIL | 08:13:16-08:17:46 |
+| L's judge, `--only` the ten cases, on L's 477aa4012 with P6's head and the patch | 29 rows pass, the 30th fails at its read alone; 43 controls and checks behave | 08:18:00-08:19:04 |
 
 ## Decisions
 
