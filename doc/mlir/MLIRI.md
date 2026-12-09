@@ -1288,3 +1288,41 @@ own exec, 18 controls ok. `bin/repr-mlir eval m2g gen` 469 cases, 0 refused; `ev
 Of the 16 rows `:target-intrinsics` held before N11 (load-store-128-bit-tile.mlir#8, LLVMIR/CPU/X86's two runs and 13 X86 files
 without a run): 4 pass (dot, mask-compress, vp2intersect-i32, sparse-dot-product), 7 are `:pin-rejects` and 1 `:vl-below-svl` (by
 design), 4 stay deferred (rsqrt and the three inline-asm runs, 633-N11 (f)).
+
+## 15. N12: the user's two rulings of 2026-12-09
+
+The user ruled two things on 2026-12-09 (relayed by the coordinator, verbatim):
+- "633-N11 (d) → n/a. The seven X86/AMX files the pin rejects leave the denominator, as 633-D19 (a) did for the cases mlir-opt
+  rejects: the eval level cannot apply to a test the pin itself rejects."
+- "633-N9 (b) settled: VL's default is 512 bits (QEMU's and Linux's default). This replaces 128."
+
+Made so (N12, on `mlir2-1208` 392fa9a8a, then 063184d1c merged: next 60510e7a9, MLIR's row landed):
+- `:pin-rejects` is `:kind :na` (`test/mlir/divergences-eval.edn`, its `:decided` "queue 633, N11; 633-N11 (d) n/a, the user,
+  2026-12-09 (extending 633-D19 (a))"): the seven AMX runs out of the REAP cells' denominators. The header names `:na`.
+- mliri's SVE vector length at a run's start is 512 bits, vscale 4 (`interp.go`'s Run; `--vscale 1` the driver's way to 128).
+  SVL stays 256 (633-N8 (b)), so a non-streaming function's VL is at least SVL, and load-store-128-bit-tile.mlir#8 passes:
+  `:vl-below-svl` holds no row, kept (as the synthetic corpus's emptied classes are) with a note. The control
+  `vscale-128-tile` (#8 with the driver's `--vscale 1`) must fail: it holds the class's cause, VL below SVL. The driver's usage
+  lines name both defaults (`--svl-bits`' said 128, stale since 633-N8 (b)).
+- No other check runs mliri at a VL it does not set: `bin/repr-mlir runner check`'s 21 files hold no scalable vector (none
+  names vscale or a scalable dimension), so its record cannot move; synth's programs are run again below.
+
+### 15.1 Results
+
+On 392fa9a8a with the change, before recording (N11's records): `eval` 09:13:38Z to 09:14:41Z, 639 runs, **625 pass**, 14 fail,
+one row differing, load-store-128-bit-tile.mlir#8 `:fail` → `:pass`, 87 controls ok (`vscale-128-tile` among them: #8 at
+`--vscale 1` fails); `eval --aot` 09:14:48Z to 09:22:13Z (315 programs built for mliri's new key, 0 failed), 625 pass, 8 rows
+differing: #8 `:fail` → `:pass`, and seven passes still passes whose AOT stdout digest or op count follows VL: fill-1d.mlir#1,
+pack-unpack-mmt4d.mlir#8, arrays-of-scalable-vectors.mlir#1, contraction.mlir #11 and #14, scalable-interleave.mlir#1 (N9's six,
+§12: they print more lanes at 512) and sve.mlir#1 (its digest the same, its loop 285 steps at 512 where 597 at 128); 102
+controls ok. Nothing worse. Then 063184d1c merged (b6da83f6a), and recorded: `eval --record` 09:22:47Z to 09:23:48Z, `eval --aot
+--record` 09:23:48Z to 09:26:49Z (727 cached). Each exit 0 on the records: `eval` 09:26:55Z to 09:28:33Z (87 controls ok), `eval
+--aot` 09:28:33Z to 09:29:53Z (102 ok), `eval --aot --essential` 09:29:53Z to 09:31:07Z (161 runs, 158 pass, 93 ok), `synth eval`
+09:31:07Z to 09:33:12Z (**566 of 566**, 25 ok), `synth eval --aot` 09:33:12Z to 09:50:25Z (570 programs built into the shared
+cache for the new key, **566 of 566**, no op on its own exec, 18 ok; its record unchanged: no synthetic program is scalable).
+`eval-beside.edn` unchanged. Every non-pass in a class: `:pin-rejects` 7 (n/a), `:target-intrinsics` 4, and the three by design.
+
+The REAP matrix's MLIR cells (`bin/reap`, judged without recording, 09:50:35Z to 09:50:49Z), against `test/reap/matrix.edn` as
+next recorded it before N11: eval **1,220 / 7 / 4 (9 n/a)**, recorded 1,214 / 7 / 16 (2 n/a); AOT **1,191 / 3 / 4 (7 n/a)**,
+recorded 1,185 / 3 / 16 (0 n/a). The deferred share 16 → 4 in both: rsqrt.mlir#1 and the three inline-asm runs. The matrix and
+the crops' scores are not N's to record (outside MLIR's crop paths).
