@@ -1,0 +1,497 @@
+(in-ns 'go.arbace.x86i) (go/file "sem_avx.go" :imports [
+
+    ;; The AVX and AVX-512 families x86i executes (queue 633, N13; doc/asm/AMD64.md §10): the vector registers at their whole
+    ;; width (ZMM0-ZMM31, 512 bits; XMM0-15's low 128 bits are X, the rest XU and XZ) and the eight mask registers, and the
+    ;; instructions MLIR's inline-asm runs execute with every VEX and EVEX form of each: vaddps (VEX.128 and .256, EVEX.128,
+    ;; .256 and .512 with merge- and zero-masking, the embedded broadcast and, at 512 bits, the embedded rounding {rn-sae}),
+    ;; vblendps (VEX.128 and .256) with SSE4.1's blendps, vmovdqu (VEX) and vmovdqu8, 16, 32 and 64 (EVEX, every width, loads,
+    ;; stores and moves, masked), and kmovb, kmovw, kmovd and kmovq (VEX). Written from the Intel SDM vol. 2 (VADDPS, BLENDPS,
+    ;; VBLENDPS, MOVDQU/VMOVDQU8/16/32/64, KMOVW/KMOVB/KMOVQ/KMOVD; 2.7 "EVEX encoding": the masking, the broadcast, the
+    ;; embedded rounding, memory fault suppression) and the AMD APM vol. 4 as references. A VEX or EVEX write zeroes the
+    ;; destination's bits above its width; a legacy SSE write keeps them. Floating point is round to nearest (fpArith), as
+    ;; x86i's SSE: another embedded rounding ({rd,ru,rz}-sae) and MXCSR's other modes raise SIGILL (:unimplemented). x86i's
+    ;; cpuid model does not advertise AVX or AVX-512 (its feature set stays SSE2's): a program that dispatches by cpuid keeps
+    ;; its SSE2 paths.
+
+
+    ^{:line 17} [fmt "fmt"]
+    ^{:line 18} [strings "strings"]])
+
+
+
+(go/const "The families' numbers, after sem.go's (FamilyNames appended in init).\n"
+  ^{:line 23} [^{:val 18} famAVXFP (+ famSSECvt 1 iota)]
+  ^{:line 24} [^{:val 19} famAVXMov]
+  ^{:line 25} [^{:val 20} famKMask])
+
+
+(go/var avxFamilies (lit (map string (struct
+        ^{:line 29 :tag uint8} fam
+        ^{:line 30 :tag execFn} fn))))
+
+
+^{:go/end 40} (go/func defV [^uint8 fam ^execFn fn & ^{:tag (slice string)} mnems]
+  (range [_ m mnems]
+    (aset avxFamilies m (lit (struct
+          ^{:line 36 :tag uint8} fam
+          ^{:line 37 :tag execFn} fn)
+        ^{:line 38} fam fn))))
+
+
+
+^{:go/end 48} (go/func init []
+  (set! FamilyNames (append FamilyNames "avxfp" "avxmov" "kmask"))
+  (defV famAVXFP vaddps "vaddps")
+  (defV famAVXFP vblendps "vblendps" "blendps")
+  (defV famAVXMov vmovdqu "vmovdqu" "vmovdqu8" "vmovdqu16" "vmovdqu32" "vmovdqu64")
+  (defV famKMask kmov "kmovb" "kmovw" "kmovd" "kmovq"))
+
+
+
+
+^{:go/end 66} (go/func bindAVX "bindAVX binds an instruction of the AVX families by its mnemonic (true: bound, its routine or unimplemented when an\noperand is of a kind the families do not read).\n" ^bool [^{:tag (* Inst)} in]
+  ^{:go/breaks [5]} (let [(values f ok) (aget avxFamilies (.-Mnem in))]
+    (when (not ok)
+      (return false))
+
+    (range [_ o (.-Ops in)]
+      (switch (.-K o)
+        (case [OReg OMem OImm OXMM OVec OKReg])
+        (default
+          (return true))))
+
+
+    (set! (values (.-exec in) (.-fam in)) (values (.-fn f) (.-fam f)))
+    true))
+
+
+
+(go/type ^:alias zvec "zvec is a vector register's 512 bits, eight quadwords from the lowest.\n" (array 8 uint64))
+
+^{:go/end 78} (go/method vget [^{:tag (* CPU)} c ^uint8 r] :results [^zvec v]
+  (when (< r 16)
+    (set! (values (aget v 0) (aget v 1)) (values (aget (aget (.-X c) r) 0) (aget (aget (.-X c) r) 1)))
+    (copy (subslice v 2) (subslice (aget (.-XU c) r)))
+    (return v))
+
+  (aget (.-XZ c) (- r 16)))
+
+
+^{:go/end 87} (go/method vset [^{:tag (* CPU)} c ^uint8 r ^zvec v]
+  (when (< r 16)
+    (aset (.-X c) r (lit vec (aget v 0) (aget v 1)))
+    (copy (subslice (aget (.-XU c) r)) (subslice v 2))
+    (return))
+
+  (aset (.-XZ c) (- r 16) v))
+
+
+
+
+^{:go/end 91} (go/method Vec "Vec is vector register r's 512 bits (ZMM0-31; XMM's and YMM's low quadwords), eight quadwords from the lowest; SetVec sets\nthem: a run's inputs and outputs (mliri's inline assembly, go/arbace/mliri's ops_asm.go).\n" ^{:tag (array 8 uint64)} [^{:tag (* CPU)} c ^uint8 r] (.vget c r))
+
+^{:go/end 93} (go/method SetVec [^{:tag (* CPU)} c ^uint8 r ^{:tag (array 8 uint64)} v] (.vset c r v))
+
+
+^{:go/end 104} (go/method flipVec "flipVec is the injected fault of an AVX family (X86I_INJECT=FAMILY:xmm): the destination's lowest bit flipped.\n" [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [x (conv uint8 0)]
+    (when (and (> (len (.-Ops in)) 0) ^:go/paren (or (== (.-K (aget (.-Ops in) 0)) OXMM) (== (.-K (aget (.-Ops in) 0)) OVec)))
+      (set! x (.-Reg (aget (.-Ops in) 0))))
+
+    (let [v (.vget c x)]
+      (set! (aget v 0) bit-xor 1)
+      (.vset c x v))))
+
+
+^{:go/end 108} (go/func isVec ^bool [^{:tag (* Opnd)} o]
+  (or (== (.-K o) OXMM) (== (.-K o) OVec)))
+
+
+
+^{:go/end 118} (go/func zget "lanes of a zvec, w bytes each (1, 2, 4, 8)\n" ^uint64 [^{:tag (* zvec)} v ^int w ^int i]
+  (let [q (aget v (/ (* i w) 8))]
+    (when (== w 8)
+      (return q))
+
+    (let [sh (* (conv uint (% (* i w) 8)) 8)]
+      (bit-and (>> q sh) (- ^uint64 (<< 1 (* 8 (conv uint w))) 1)))))
+
+
+^{:go/end 129} (go/func zset [^{:tag (* zvec)} v ^int w ^int i ^uint64 x]
+  (when (== w 8)
+    (aset v i x)
+    (return))
+
+  (let [k (/ (* i w) 8)
+      ^{:line 126} sh (* (conv uint (% (* i w) 8)) 8)
+      ^{:line 127} m (- (<< (conv uint64 1) (* 8 (conv uint w))) 1)]
+    (aset v k (bit-or (bit-and-not (aget v k) (<< m sh)) (<< (bit-and x m) sh)))))
+
+
+
+^{:go/end 136} (go/func clearAbove "clearAbove zeroes the bytes from n up (a VEX or EVEX write's upper bits).\n" [^{:tag (* zvec)} v ^int n]
+  (for [k (/ n 8)] (< k 8) (inc! k)
+    (aset v k 0)))
+
+
+
+
+
+^{:go/end 159} (go/method vload "vload reads n bytes of memory at the operand (no alignment: VEX's and EVEX's; aligned 16: a legacy SSE operand that is\nnot an unaligned one).\n" [^{:tag (* CPU)} c ^{:tag (* Inst)} in ^{:tag (* Opnd)} o ^int n] :results [^zvec v ^bool ok]
+  (let [a (.ea c in o)]
+    (when (and (== n 16) (!= (aget (.-Mnem in) 0) \v) (!= (bit-and a 15) 0) (not (aget unaligned (.-Mnem in))))
+      (.misaligned c in a)
+      (return v false))
+
+    (for [k 0] (< (* k 8) n) (inc! k)
+      (let [w 8]
+        (when (< (- n (* k 8)) 8)
+          (set! w (- n (* k 8))))
+
+        (let [(values x ok) (.Read (.-AS c) (+ a (conv uint64 (* k 8))) w)]
+          (when (not ok)
+            (.fault c (.-FaultAddr (.-AS c)))
+            (return v false))
+
+          (aset v k x))))
+
+    (return v true)))
+
+
+
+
+^{:go/end 177} (go/method vloadMasked "vloadMasked reads the elements of w bytes the mask selects (memory fault suppression: an element the mask clears is not\nread, its fault not raised).\n" [^{:tag (* CPU)} c ^{:tag (* Inst)} in ^{:tag (* Opnd)} o ^int w ^int lanes ^uint64 mask] :results [^zvec v ^bool ok]
+  (let [a (.ea c in o)]
+    (for [i 0] (< i lanes) (inc! i)
+      (when (== (bit-and (>> mask (conv uint i)) 1) 0)
+        (continue))
+
+      (let [(values x ok) (.Read (.-AS c) (+ a (conv uint64 (* i w))) w)]
+        (when (not ok)
+          (.fault c (.-FaultAddr (.-AS c)))
+          (return v false))
+
+        (zset (addr v) w i x)))
+
+    (return v true)))
+
+
+
+^{:go/end 194} (go/method vstoreMasked "vstoreMasked writes the elements of w bytes the mask selects, every one probed before any is written.\n" ^bool [^{:tag (* CPU)} c ^{:tag (* Inst)} in ^{:tag (* Opnd)} o ^zvec v ^int w ^int lanes ^uint64 mask]
+  ^{:go/breaks [[4 193]]} (let [a (.ea c in o)]
+    (for [i 0] (< i lanes) (inc! i)
+      (when (and (!= (bit-and (>> mask (conv uint i)) 1) 0) (not (.Probe (.-AS c) (+ a (conv uint64 (* i w))) w)))
+        (.fault c (.-FaultAddr (.-AS c)))
+        (return false)))
+
+
+    (for [i 0] (< i lanes) (inc! i)
+      (when (!= (bit-and (>> mask (conv uint i)) 1) 0)
+        (.Write (.-AS c) (+ a (conv uint64 (* i w))) w (zget (addr v) w i))))
+
+
+    true))
+
+
+
+
+(go/type evexForm "evexForm is an EVEX instruction's masking and broadcast by its LLVM name (k: merge-masking, kz: zero-masking, rmb:\nbroadcast, rrb: embedded rounding) and its operands after the destination and the writemask.\n" (struct
+    ^{:line 199 :tag uint64} mask
+    ^{:line 200 :tag bool} masked
+    ^{:line 201 :tag bool} zero
+    ^{:line 202 :tag bool} broadcast
+    ^{:line 203 :tag bool} rounding
+    ^{:line 204 :tag (slice Opnd)} rest))
+
+
+^{:go/end 233} (go/method formOf [^{:tag (* CPU)} c ^{:tag (* Inst)} in ^int lanes] :results [^evexForm f ^bool ok]
+  (let [n (strings/TrimSuffix (.-Name in) "_REV")]
+    (set! (.-rest f) (subslice (.-Ops in) 1))
+    (set! (.-mask f) (- ^uint64 (<< 1 (conv uint lanes)) 1))
+    (when (== lanes 64)
+      (set! (.-mask f) (bit-not (conv uint64 0))))
+
+    (when (and (> (len (.-rest f)) 0) (== (.-K (aget (.-rest f) 0)) OKReg))
+      (let [k (.-Reg (aget (.-rest f) 0))]
+        (set! (.-rest f) (subslice (.-rest f) 1))
+        (set! (.-masked f) true)
+        (set! (.-zero f) (strings/HasSuffix n "kz"))
+        (if (== k 0) (do
+            ;; aaa 000: no masking; with z set the SDM's #UD, which x86i does not model
+            (when (.-zero f)
+              (.raise c SIGILL (.-RIP c) (fmt/Sprintf ":unimplemented %s: zero-masking with k0" (.-Name in)))
+              (return f false))
+
+            (set! (.-masked f) false))
+
+          (set! (.-mask f) bit-and (aget (.-KR c) k)))))
+
+
+    (set! (.-broadcast f) (strings/Contains n "rmb"))
+    (set! (.-rounding f) (strings/Contains n "rrb"))
+    (return f true)))
+
+
+
+
+
+^{:go/end 305} (go/func vaddps "vaddps: VADDPS xmm/ymm/zmm by VEX or EVEX, each single-precision lane added at round to nearest; EVEX's masking (a lane\nthe mask clears keeps the destination's or is zeroed, and raises no exception), its broadcast of one float from memory\nand its embedded rounding (512 bits, register operands: {rn-sae}, round to nearest with every exception suppressed).\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [d (addr (aget (.-Ops in) 0))
+      ^{:line 240} width (conv int (.-Size d))
+      ^{:line 241} lanes (/ width 4)
+      (values f ok) (.formOf c in lanes)]
+    (when (not ok)
+      (return stopSignal))
+
+    (when (< (len (.-rest f)) 2)
+      (return (unimplemented c in)))
+
+    (cond (.-rounding f) (do
+        (when (or (< (len (.-rest f)) 3) (!= (.-K (aget (.-rest f) 2)) OImm) (!= (.-Imm (aget (.-rest f) 2)) 0))
+          (return (.raise c SIGILL (.-RIP c) (fmt/Sprintf ":unimplemented %s: an embedded rounding other than {rn-sae} (AX8)" (.-Name in)))))
+
+        (when (!= (bit-and (.-MXCSR c) (bit-or mxDAZ mxFTZ)) 0)
+          (return (.raise c SIGILL (.-RIP c) (fmt/Sprintf ":unimplemented %s with MXCSR %#x (DAZ or FTZ: AX8)" (.-Name in) (.-MXCSR c))))))
+
+      (not (.fpReady c in))
+      (return stopSignal))
+
+    (let [a (.vget c (.-Reg (aget (.-rest f) 0)))
+        ^{:line 260} s2 (addr (aget (.-rest f) 1))
+        ^{:line 261 :tag zvec} b (zero zvec)]
+      (switch
+        (case [(isVec s2)]
+          (set! b (.vget c (.-Reg s2))))
+        (case [(.-broadcast f)]
+          (when (!= (.-mask f) 0)
+            (let [(values x ok) (.vload c in s2 4)]
+              (when (not ok)
+                (return stopSignal))
+
+              (for [i 0] (< i lanes) (inc! i)
+                (zset (addr b) 4 i (aget x 0))))))
+
+
+        (case [(.-masked f)]
+          (set! (values b ok) (.vloadMasked c in s2 4 lanes (.-mask f)))
+          (when (not ok)
+            (return stopSignal)))
+
+        (default
+          (set! (values b ok) (.vload c in s2 width))
+          (when (not ok)
+            (return stopSignal))))
+
+
+      (let [old (.vget c (.-Reg d))
+          ^{:line 287 :tag zvec} r (zero zvec)
+          ^{:line 288 :tag uint32} fl (zero uint32)]
+        (for [i 0] (< i lanes) (inc! i)
+          (when (== (bit-and (>> (.-mask f) (conv uint i)) 1) 0)
+            (when (not (.-zero f))
+              (zset (addr r) 4 i (zget (addr old) 4 i)))
+
+            (continue))
+
+          (let [(values z e) (fpArith \+ (zget (addr a) 4 i) (zget (addr b) 4 i) false)]
+            (set! fl bit-or e)
+            (zset (addr r) 4 i z)))
+
+        (when (and (not (.-rounding f)) (not (.mxFlags c in fl)))
+          (return stopSignal))
+
+        (.vset c (.-Reg d) r)
+        (.done c)))))
+
+
+
+
+^{:go/end 350} (go/func vblendps "vblendps: VBLENDPS xmm/ymm (VEX: the second source's lane where the immediate's bit is set, else the first's; the upper\nbits zeroed) and BLENDPS (SSE4.1: the destination is the first source, its upper bits kept; m128 aligned).\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [d (addr (aget (.-Ops in) 0))]
+    (when (== (.-Mnem in) "blendps")
+      (when (!= (len (.-Ops in)) 3)
+        (return (unimplemented c in)))
+
+      (let [(values s ok) (.vsrc c in (addr (aget (.-Ops in) 1)) 16)]
+        (when (not ok)
+          (return stopSignal))
+
+        (let [old (.vget c (.-Reg d))
+            ^{:line 320} r old
+            ^{:line 321} imm (conv uint64 (.-Imm (aget (.-Ops in) 2)))]
+          (for [i 0] (< i 4) (inc! i)
+            (when (!= (bit-and (>> imm (conv uint i)) 1) 0)
+              (zset (addr r) 4 i (zget (addr s) 4 i))))
+
+
+          (.vset c (.-Reg d) r)
+          (return (.done c)))))
+
+    (when (!= (len (.-Ops in)) 4)
+      (return (unimplemented c in)))
+
+    (let [width (conv int (.-Size d))
+        ^{:line 334} a (.vget c (.-Reg (aget (.-Ops in) 1)))
+        (values b ok) (.vsrc c in (addr (aget (.-Ops in) 2)) width)]
+      (when (not ok)
+        (return stopSignal))
+
+      (let [imm (conv uint64 (.-Imm (aget (.-Ops in) 3)))
+          ^{:line 340 :tag zvec} r (zero zvec)]
+        (for [i 0] (< i (/ width 4)) (inc! i)
+          (let [x (zget (addr a) 4 i)]
+            (when (!= (bit-and (>> imm (conv uint i)) 1) 0)
+              (set! x (zget (addr b) 4 i)))
+
+            (zset (addr r) 4 i x)))
+
+        (.vset c (.-Reg d) r)
+        (.done c)))))
+
+
+
+^{:go/end 358} (go/method vsrc "vsrc reads a vector source: a register whole, or n bytes of memory.\n" [^{:tag (* CPU)} c ^{:tag (* Inst)} in ^{:tag (* Opnd)} o ^int n] :results [zvec bool]
+  (when (isVec o)
+    (return (.vget c (.-Reg o)) true))
+
+  (.vload c in o n))
+
+
+
+
+
+^{:go/end 441} (go/func vmovdqu "vmovdqu: VMOVDQU (VEX: 16 or 32 bytes, a load or a move zeroing the upper bits, a store of the source's low bytes) and\nVMOVDQU8, 16, 32 and 64 (EVEX at 128, 256 and 512 bits: the element the suffix names, merge- or zero-masked into a\nregister, masked into memory: only the elements the mask selects read or written, a fault on another suppressed).\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [w 1]
+    (switch (.-Mnem in)
+      (case ["vmovdqu16"]
+        (set! w 2))
+      (case ["vmovdqu32"]
+        (set! w 4))
+      (case ["vmovdqu64"]
+        (set! w 8)))
+
+    (let [d (addr (aget (.-Ops in) 0))
+        ;; the width: the vector register's (the destination's, or a store's source)
+        ^{:line 375} width (conv int (.-Size d))]
+      (when (== (.-K d) OMem)
+        (let [s (addr (aget (.-Ops in) (- (len (.-Ops in)) 1)))]
+          (set! width (conv int (.-Size s)))))
+
+      (let [lanes (/ width w)]
+        (when (== (.-Mnem in) "vmovdqu")
+          (when (!= (len (.-Ops in)) 2)
+            (return (unimplemented c in)))
+
+          (when (== (.-K d) OMem)
+            (return (.vstoreAll c in d (.vget c (.-Reg (aget (.-Ops in) 1))) width)))
+
+          (let [(values v ok) (.vsrc c in (addr (aget (.-Ops in) 1)) width)]
+            (when (not ok)
+              (return stopSignal))
+
+            (clearAbove (addr v) width)
+            (.vset c (.-Reg d) v)
+            (return (.done c))))
+
+        (let [(values f ok) (.formOf c in lanes)]
+          (when (not ok)
+            (return stopSignal))
+
+          (when (!= (len (.-rest f)) 1)
+            (return (unimplemented c in)))
+
+          (let [s (addr (aget (.-rest f) 0))]
+            (when (== (.-K d) OMem)
+              (let [v (.vget c (.-Reg s))]
+                (when (not (.-masked f))
+                  (return (.vstoreAll c in d v width)))
+
+                (when (not (.vstoreMasked c in d v w lanes (.-mask f)))
+                  (return stopSignal))
+
+                (return (.done c))))
+
+            (let [^zvec v (zero zvec)]
+              (switch
+                (case [(isVec s)]
+                  (set! v (.vget c (.-Reg s))))
+                (case [(.-masked f)]
+                  (set! (values v ok) (.vloadMasked c in s w lanes (.-mask f)))
+                  (when (not ok)
+                    (return stopSignal)))
+
+                (default
+                  (set! (values v ok) (.vload c in s width))
+                  (when (not ok)
+                    (return stopSignal))))
+
+
+              (let [old (.vget c (.-Reg d))
+                  ^{:line 430 :tag zvec} r (zero zvec)]
+                (for [i 0] (< i lanes) (inc! i)
+                  (switch
+                    (case [(!= (bit-and (>> (.-mask f) (conv uint i)) 1) 0)]
+                      (zset (addr r) w i (zget (addr v) w i)))
+                    (case [(not (.-zero f))]
+                      (zset (addr r) w i (zget (addr old) w i)))))
+
+
+                (.vset c (.-Reg d) r)
+                (.done c)))))))))
+
+
+
+^{:go/end 453} (go/method vstoreAll "vstoreAll writes the vector's low n bytes, the whole store probed first.\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in ^{:tag (* Opnd)} o ^zvec v ^int n]
+  (let [a (.ea c in o)]
+    (when (not (.Probe (.-AS c) a n))
+      (return (.fault c (.-FaultAddr (.-AS c)))))
+
+    (for [k 0] (< (* k 8) n) (inc! k)
+      (.Write (.-AS c) (+ a (conv uint64 (* k 8))) 8 (aget v k)))
+
+    (.done c)))
+
+
+
+
+^{:go/end 498} (go/func kmov "kmov: KMOVB, KMOVW, KMOVD, KMOVQ (VEX): a mask register from a mask register, memory or a general register's low bits,\nzero-extended; into memory or a general register (zero-extended to 32 or 64 bits) from a mask register.\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [n (aget (lit (map string int) ["kmovb" 1] ["kmovw" 2] ["kmovd" 4] ["kmovq" 8]) (.-Mnem in))]
+    (when (!= (len (.-Ops in)) 2)
+      (return (unimplemented c in)))
+
+    (let [m (- (<< (conv uint64 1) (* 8 (conv uint n))) 1)]
+      (when (== n 8)
+        (set! m (bit-not (conv uint64 0))))
+
+      (let [(values d s) (values (addr (aget (.-Ops in) 0)) (addr (aget (.-Ops in) 1)))
+          ^{:line 467 :tag uint64} x (zero uint64)]
+        (switch (.-K s)
+          (case [OKReg]
+            (set! x (aget (.-KR c) (.-Reg s))))
+          (case [OReg]
+            (set! x (.reg c (.-Reg s) (.-Size s))))
+          (case [OMem]
+            (let [(values v ok) (.Read (.-AS c) (.ea c in s) n)]
+              (when (not ok)
+                (return (.fault c (.-FaultAddr (.-AS c)))))
+
+              (set! x v)))
+          (default
+            (return (unimplemented c in))))
+
+        (set! x bit-and m)
+        (switch (.-K d)
+          (case [OKReg]
+            (aset (.-KR c) (.-Reg d) x))
+          (case [OReg]
+            (.setReg c (.-Reg d) (.-Size d) x))
+          (case [OMem]
+            (let [a (.ea c in d)]
+              (when (not (.Probe (.-AS c) a n))
+                (return (.fault c (.-FaultAddr (.-AS c)))))
+
+              (.Write (.-AS c) a n x)))
+          (default
+            (return (unimplemented c in))))
+
+        (.done c)))))

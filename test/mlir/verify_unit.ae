@@ -259,7 +259,54 @@
     :want [[:error 2 3 "invalid properties {a = 0 : i64, array = array<i64>, array32 = array<i32>, b = \"foo\", c = 32 : i64, flag = false} for op test.with_properties: for `c`: expected StringAttr"]]}
    {:name "properties-conversion-ok"
     :text "func.func @f() {\n  \"test.with_properties\"() <{b = \"foo\", c = \"bar\"}> : () -> ()\n  return\n}\n"
-    :want []}])
+    :want []}
+   ;; queue 633 M, tier 2: its valid sections' false positives (doc/mlir/VERIFY.md, "Tier 2"), each fix a valid case and a
+   ;; control the check still fails. A trait's C++ class by its namespace's parts (SMT's `mlir::smt`, transform's
+   ;; ` mlir::transform::smt `, tosa's `mlir::tosa`): smt.check's SingleBlockImplicitTerminator<"smt::YieldOp">
+   {:name "tier2-trait-namespace" :text "func.func @f() {\n  smt.check sat { } unknown { } unsat { }\n  return\n}\n" :want []}
+   {:name "tier2-trait-namespace-control" :opts U
+    :text "func.func @f() {\n  \"smt.check\"() ({\n    \"test.t\"() : () -> ()\n  }, {\n    \"smt.yield\"() : () -> ()\n  }, {\n    \"smt.yield\"() : () -> ()\n  }) : () -> ()\n  return\n}\n"
+    :want
+    [[:error 2 3 "'smt.check' op expects regions to end with 'smt.yield', found 'test.t'"] [:note 2 3 "in custom textual format, the absence of terminator implies 'smt.yield'"]]}
+   ;; WasmSSA's getVisibility overrides (WasmSSAOps.td): an import is Nested, never a public declaration
+   {:name "tier2-wasm-import-visibility" :text "wasmssa.import_global \"from_js\" from \"env\" as @global_0 : i32\n" :want []}
+   {:name "tier2-wasm-import-visibility-control" :text "func.func @g()\n"
+    :want [[:error 1 1 "'func.func' op symbol declaration cannot have public visibility"]]}
+   ;; the resolution's types as MLIR's uniquing tells them apart: an opaque dialect type's body, a float's value, XeGPU's
+   ;; encoding of defaults alone
+   {:name "tier2-type-opaque" :opts U
+    :text "%0 = \"test.d\"() : () -> !spirv.array<1 x vector<2 x i32>>\n\"test.u\"(%0) : (!spirv.array<1 x vector<2xi32>>) -> ()\n" :want []}
+   {:name "tier2-type-opaque-control" :opts U
+    :text "%0 = \"test.d\"() : () -> !spirv.array<1 x vector<2 x i32>>\n\"test.u\"(%0) : (!spirv.array<2 x vector<2xi32>>) -> ()\n" :want
+    [[:error 2 10 "use of value '%0' expects different type than prior uses: '!spirv.array<2 x vector<2xi32>>' vs '!spirv.array<1 x vector<2 x i32>>'"] [:note 1 1 "prior use here"]]}
+   {:name "tier2-type-float" :opts U
+    :text "%0 = \"test.d\"() : () -> !quant.uniform<i16:f32, 1.0>\n\"test.u\"(%0) : (!quant.uniform<i16:f32, 1.000000e+00>) -> ()\n" :want []}
+   {:name "tier2-type-float-control" :opts U
+    :text "%0 = \"test.d\"() : () -> !quant.uniform<i16:f32, 1.0>\n\"test.u\"(%0) : (!quant.uniform<i16:f32, 2.0>) -> ()\n" :want
+    [[:error 2 10 "use of value '%0' expects different type than prior uses: '!quant.uniform<i16:f32, 2.0>' vs '!quant.uniform<i16:f32, 1.0>'"] [:note 1 1 "prior use here"]]}
+   {:name "tier2-type-xegpu" :opts U
+    :text "%0 = \"test.d\"() : () -> !xegpu.tensor_desc<8x16xf32>\n\"test.u\"(%0) : (!xegpu.tensor_desc<8x16xf32, #xegpu.block_tdesc_attr<array_length = 1>>) -> ()\n" :want []}
+   {:name "tier2-type-xegpu-control" :opts U
+    :text "%0 = \"test.d\"() : () -> !xegpu.tensor_desc<8x16xf32>\n\"test.u\"(%0) : (!xegpu.tensor_desc<8x16xf32, #xegpu.block_tdesc_attr<array_length = 2>>) -> ()\n" :want
+    [[:error 2 10 "use of value '%0' expects different type than prior uses: '!xegpu.tensor_desc<8x16xf32, #xegpu.block_tdesc_attr<array_length = 2>>' vs '!xegpu.tensor_desc<8x16xf32>'"] [:note 1 1 "prior use here"]]}
+   ;; test_irdl_to_cpp registered, its ops mlir-irdl-to-cpp's (IRDLToCpp.cpp's region constraints)
+   {:name "tier2-irdl-to-cpp" :text "%0 = \"test_irdl_to_cpp.bar\"() : () -> i32\n" :want []}
+   {:name "tier2-irdl-to-cpp-region" :opts U
+    :text "%0 = \"test_irdl_to_cpp.bar\"() : () -> i32\n\"test_irdl_to_cpp.conditional\"(%0) ({\n^bb0(%a: i32):\n  \"test.t\"() : () -> ()\n}, {\n  \"test.t\"() : () -> ()\n}, {\n  \"test.t\"() : () -> ()\n}) : (i32) -> ()\n" :want []}
+   {:name "tier2-irdl-to-cpp-region-control" :opts U
+    :text "%0 = \"test_irdl_to_cpp.bar\"() : () -> i32\n\"test_irdl_to_cpp.conditional\"(%0) ({\n  \"test.t\"() : () -> ()\n}, {\n  \"test.t\"() : () -> ()\n}, {\n  \"test.t\"() : () -> ()\n}) : (i32) -> ()\n" :want
+    [[:error 2 1 "'test_irdl_to_cpp.conditional' op region #0 ('cond') failed to verify constraint: region with 1 entry block argument(s)"]]}
+   ;; the transform dialect's test extension's C++ ops, registered (the reader's ops outside the table)
+   {:name "tier2-op-outside-the-table" :text "\"transform.test_transform_op\"() : () -> ()\n" :want []}
+   {:name "tier2-op-outside-the-table-control" :text "\"transform.test_no_such_op\"() : () -> ()\n"
+    :want [[:error 1 1 "unregistered operation 'transform.test_no_such_op' found in dialect ('transform') that does not allow unknown operations"]]}
+   ;; SMT's EqOp::verify and DistinctOp::verify (ops/verify_smt.ae): the reader takes an smt.eq of no inputs, as MLIR's parser
+   ;; does; its verifier rejects it
+   {:name "tier2-smt-eq" :text "func.func @f(%a: !smt.bool) {\n  %0 = smt.eq %a, %a : !smt.bool\n  %1 = smt.distinct %a, %a, %a : !smt.bool\n  return\n}\n" :want []}
+   {:name "tier2-smt-eq-control" :text "func.func @f() {\n  smt.eq : !smt.bool\n  return\n}\n"
+    :want [[:error 2 3 "'smt.eq' op 'inputs' must have at least size 2, but got 0" :after-refusal]]}
+   ;; a value over an opaque dialect type kept by setInherentAttr (K's storage test cannot tell its class): SPIR-V's kernel
+   {:name "tier2-storage-opaque" :text "spirv.ARM.Graph @avgpool2d_int(%arg0: !spirv.arm.tensor<1x3x65537x1xi8>) -> (!spirv.arm.tensor<1x2x32768x1xi8>) {\n  %4 = spirv.Constant dense<125> : !spirv.arm.tensor<1xi8>\n  %5 = spirv.Constant dense<-90> : !spirv.arm.tensor<1xi8>\n  %6 = spirv.Tosa.AvgPool2D kernel = [3, 3], stride = [1, 2], pad = [0, 1, 0, 0], acc_type = <INT32>, %arg0, %4, %5 : !spirv.arm.tensor<1x3x65537x1xi8>, !spirv.arm.tensor<1xi8>, !spirv.arm.tensor<1xi8> -> !spirv.arm.tensor<1x2x32768x1xi8>\n  spirv.ARM.GraphOutputs %6 : !spirv.arm.tensor<1x2x32768x1xi8>\n}\n" :want []}])
 
 (defn- run-case
   "A case's diagnostics [severity line col message] (:after-refusal appended when marked), and its refusals' classes when

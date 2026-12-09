@@ -11,6 +11,7 @@
             [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
             [arbace.mlir.llvm.cfg :as cfg]
             [arbace.mlir.llvm.ompb :as ompb]
+            [arbace.mlir.llvm.intrinsics :as intr]
             [arbace.mlir.llvm.debug :as dbg]))
 
 (set! *warn-on-reflection* true)
@@ -1034,6 +1035,14 @@
         (when-not (= 1 (count ys)) (fail "terminator must be omp.yield op and it must have exactly one argument"))
         (first ys)))))
 
+(defn- check-hint!
+  "checkImplementationStatus's checkHint for the atomic ops (OpenMPToLLVMIRTranslation.cpp:362-365, :512-515): a hint other
+  than 0 (DefaultValuedOptionalAttr's getHint) is discarded with a warning."
+  [f]
+  (when-let [h (l/attr f :hint)]
+    (when-not (zero? (long (l/int-value h)))
+      (l/emit-warning! f "hint clause discarded"))))
+
 (defn- convert-atomic-read! [f]
   (let [[alloca-ip _] (find-alloc-insert-points!)
         [x v] (l/operand-values f)]
@@ -1208,35 +1217,65 @@
         (field! 0 orig)
         (field! 1 orig)
         (field! 2 (ir/c-int size-t (ir/alloc-size et)))
-        (field! 3 (ir/c-global 'ptr (:name @init-fn)))
+        (field! 3 (l/fn-global (:name @init-fn)))
         (field! 4 (ir/c-null 'ptr))
-        (field! 5 (ir/c-global 'ptr (:name @comb-fn)))
+        (field! 5 (l/fn-global (:name @comb-fn)))
         ;; the control's broken rule :omp: the entry's flags 1
         (field! 6 (ir/c-int 'i32 (if (ir/*broken* :omp) 1 0)))))
     (let [ident (ompb/ident-here!)
           gtid (ompb/thread-id! ident)]
       (if modifier?
-        (ompb/runtime-call! "__kmpc_taskred_modifier_init" [ident gtid (ir/c-int 'i32 (if ws? 1 0)) (ir/c-int 'i32 n) arr] ".taskred.desc")
-        (ompb/runtime-call! "__kmpc_taskred_init" [gtid (ir/c-int 'i32 n) arr] ".taskred.desc")))))
+        (ompb/runtime-call-plain! "__kmpc_taskred_modifier_init" [ident gtid (ir/c-int 'i32 (if ws? 1 0)) (ir/c-int 'i32 n) arr] ".taskred.desc")
+        (ompb/runtime-call-plain! "__kmpc_taskred_init" [gtid (ir/c-int 'i32 n) arr] ".taskred.desc")))))
 
 (defn- task-reduction-modifier-fini!
   "emitTaskReductionModifierFini: __kmpc_task_reduction_modifier_fini(ident, gtid, is_ws) at the builder."
   [ws?]
   (let [ident (ompb/ident-here!)
         gtid (ompb/thread-id! ident)]
-    (ompb/runtime-call! "__kmpc_task_reduction_modifier_fini" [ident gtid (ir/c-int 'i32 (if ws? 1 0))] nil)))
+    (ompb/runtime-call-plain! "__kmpc_task_reduction_modifier_fini" [ident gtid (ir/c-int 'i32 (if ws? 1 0))] nil)))
+
+(defn- build-affinity-data!
+  "buildAffinityData of omp.task's affinity_vars (the iterated ones refused, O4b): a list of their count of kmp_task_affinity_info
+  ({intptr, intptr, i32}, getKmpTaskAffinityInfoTy) allocated at the allocation point (omp.affinity_list, the count an i64
+  constant), each entry (omp.affinity.entry) filled at the builder (fillAffinityLocators, storeAffinityEntry: the address as
+  intptr, the length zero-extended, the flags 0); {:count (the i32 constant) :info (the list as a pointer of address space 0)},
+  nil without affinity."
+  [s]
+  (when-let [vs (seq (:affinity_vars s))]
+    (let [it (symbol (str "i" (ir/size-in-bits 'ptr)))
+          aty (list 'struct it it 'i32)
+          n (count vs)
+          cnt (ir/c-int 'i64 n)
+          lst (cfg/with-guard
+                (cfg/restore-ip! (first (find-alloc-insert-points!)))
+                (let [as (ompb/alloca-as) al (ir/pref-align aty)]
+                  (l/emit! {:t (ompb/ptr-of as) :name "omp.affinity_list" :alloca {:t aty :align al}
+                            :form (fn [w] (apply list 'alloca aty :count (l/tv w cnt) :align al (when (pos? as) [:addrspace as])))})))]
+      (doseq [[i v] (map-indexed vector vs)]
+        (let [x (.get ^java.util.HashMap l/*vals* v)
+              e (when (= :mlir-op (:k x)) (:op x))
+              _ (when-not (and e (= "omp.affinity_entry" (l/op-name e))) (fail "an affinity item not defined by omp.affinity_entry"))
+              [a len] (map l/value-of (l/op-operands e))
+              entry (l/emit! {:t (:t lst) :name "omp.affinity.entry"
+                              :form (fn [w] (list 'getelementptr :inbounds aty (l/tv w lst) (l/tv w (ir/c-int 'i64 i))))})
+              a (l/cast! 'ptrtoint a it)
+              len (ompb/int-cast! len it false)]
+          (ompb/store! a (ompb/struct-gep-ib! aty entry 0 nil))
+          (ompb/store! len (ompb/struct-gep-ib! aty entry 1 nil))
+          (ompb/store! (ir/c-int 'i32 0) (ompb/struct-gep-ib! aty entry 2 nil))))
+      {:count (ir/c-int 'i32 n) :info (l/cast! 'addrspacecast lst 'ptr)})))
 
 (defn- convert-task!
   "convertOmpTaskOp: the private variables that read their mold allocated in a heap context struct (omp.task.context_ptr),
   initialized in omp.private.init and copied in omp.private.copy before omp.task.start; createTask with the body (the other
   private variables allocated and initialized in the task's alloca block, the context's fields mapped, the region converted
-  as omp.task.region, the private variables cleaned up, the context freed), the dependences, final, if, mergeable, untied,
-  detach and priority."
+  as omp.task.region, the private variables cleaned up, the context freed), the dependences, the affinity list (built after the
+  copies), final, if, mergeable, untied, detach and priority."
   [f]
   (let [s (segs f)
         _ (check-allocate! f s)
         _ (when (some true? (bool-array (l/attr f :in_reduction_byref))) (todo! f "in_reduction with byref modifier"))
-        _ (when (seq (:affinity_vars s)) (ompb/orefuse "omp.task's affinity clause (__kmpc_omp_reg_task_with_affinity, O4b)"))
         _ (when (or (seq (:iterated s)) (seq (:depend_iterated s))) (ompb/orefuse "omp.task's iterated dependences (O4b)"))
         fnrec l/*fn*
         region (first (l/op-regions f))
@@ -1273,8 +1312,9 @@
               (ompb/load! (:t v) g nil))))
         (set-ip-possibly-empty! copy-b)
         (copy-first-private-vars! (assoc info :llvm (atom geps)) (l/flag? f :private_needs_barrier))
-        (cfg/set-ip-end! start)
-        (let [body-gen (fn [t-alloca-ip code-ip t-dealloc]
+        (let [affinity (build-affinity-data! s)
+              _ (cfg/set-ip-end! start)
+              body-gen (fn [t-alloca-ip code-ip t-dealloc]
                          (binding [*alloc-stack* (conj *alloc-stack* {:ip t-alloca-ip :dealloc t-dealloc})]
                            (cfg/restore-ip! code-ip)
                            (let [llvm (atom (vec (repeat n nil)))]
@@ -1298,7 +1338,7 @@
                                      args (region-entry-args region)]
                                  (doseq [[i o] (map-indexed vector in-red-origs)]
                                    (let [o (if (and (ir/ptr-type? (:t o)) (pos? (long (ir/ptr-as (:t o))))) (l/cast! 'addrspacecast o 'ptr) o)
-                                         priv (ompb/runtime-call! "__kmpc_task_reduction_get_th_data" [gtid (ir/c-null 'ptr) o]
+                                         priv (ompb/runtime-call-plain! "__kmpc_task_reduction_get_th_data" [gtid (ir/c-null 'ptr) o]
                                                                   "omp.inred.priv")
                                          at (l/ltype (second (nth (l/mlir-block-args (first (l/region-blocks region))) i)))
                                          priv (if (and (ir/ptr-type? at) (pos? (long (ir/ptr-as at)))) (l/cast! 'addrspacecast priv at) priv)]
@@ -1314,9 +1354,56 @@
               terms (push-cancel-fini! f :taskgroup)
               after (ompb/create-task! {:alloca-ip alloca-ip :body-gen body-gen :tied? (not (l/flag? f :untied))
                                         :final (one :final) :if-cond (one :if_expr) :deps (depend-data f (:depend_vars s))
-                                        :mergeable? (l/flag? f :mergeable) :event (one :event_handle) :priority (one :priority)})]
+                                        :mergeable? (l/flag? f :mergeable) :event (one :event_handle) :priority (one :priority)
+                                        :affinity affinity})]
           (pop-cancel-fini! terms after)
           (cfg/restore-ip! after))))))
+
+(defn- abs!
+  "IRBuilder<TargetFolder>::CreateBinaryIntrinsic(Intrinsic::abs, v, false): the declaration llvm.abs.iN inserted, an integer
+  constant folded (ConstantFoldIntrinsic: its absolute value, the minimum its own), else the call."
+  [v]
+  (let [ie (intr/intrinsic "abs")
+        t (:t v)]
+    (cond
+      (= :int (:k v)) (do ((deref #'l/intrinsic-declaration!) ie (intr/intrinsic-name (first ie) [t]) t [t 'i1])
+                          (ir/c-int t (.abs (biginteger (:n v)))))
+      (ir/constant? v) (ompb/orefuse "a collapsed taskloop's bound of a constant other than an integer (the abs folded)")
+      :else (l/intrinsic-call! ie [t] t [v (ir/c-int 'i1 0)]))))
+
+(declare lookup-or-translate-pure!)
+
+(defn- taskloop-bounds!
+  "computeTaskloopBounds (OpenMPToLLVMIRTranslation.cpp:3451-3560): [lb ub step] of the taskloop's loop nest, each translated by
+  lookupOrTranslatePureValue among `ops`; with collapse_num_loops > 1 lb and step 1 and ub the product of the collapsed loops'
+  trip counts (|(lb < ub ? ub - (lb - 1) : lb - (ub - 1))|, divided by the step, rounded up by the remainder's sign), at the
+  builder (constants folded)."
+  [loop-op ops]
+  (let [lopds (vec (l/op-operands loop-op))
+        nl (quot (count lopds) 3)
+        collapse (long (or (some-> (l/attr loop-op :collapse_num_loops) l/int-value) 1))
+        lb0 (lookup-or-translate-pure! (lopds 0) ops)
+        t (:t lb0)
+        one (ir/c-int t 1)]
+    (if (> collapse 1)
+      [one
+       (reduce (fn [ubv i]
+                 (let [lb (if (zero? i) lb0 (lookup-or-translate-pure! (lopds i) ops))
+                       ub (lookup-or-translate-pure! (lopds (+ nl i)) ops)
+                       step (lookup-or-translate-pure! (lopds (+ (* 2 nl) i)) ops)
+                       lbm1 (ompb/bin! 'sub lb one nil [])
+                       ubm1 (ompb/bin! 'sub ub one nil [])
+                       cmp (ompb/icmp! "slt" lb ub nil)
+                       uml (ompb/bin! 'sub ub lbm1 nil [])
+                       lmu (ompb/bin! 'sub lb ubm1 nil [])
+                       tc (abs! (ompb/select! cmp uml lmu nil))
+                       q (abs! (ompb/bin! 'sdiv tc step nil []))
+                       r (abs! (ompb/bin! 'srem tc step nil []))
+                       up (ompb/icmp! "ne" r (ir/c-int (:t r) 0) nil)]
+                   (ompb/bin! 'mul ubv (ompb/bin! 'add q (ompb/int-cast! up (:t q) false) nil []) nil [])))
+               one (range collapse))
+       one]
+      [lb0 (lookup-or-translate-pure! (lopds nl) ops) (lookup-or-translate-pure! (lopds (* 2 nl)) ops)])))
 
 (def ^:private pure-ops
   "The regionless ops isPure holds of that a taskloop's bound may be defined by (lookupOrTranslatePureValue)."
@@ -1405,21 +1492,15 @@
               red-desc (when implicit-tg?
                          (let [ident (ompb/ident-here!)
                                gtid (ompb/thread-id! ident)]
-                           (ompb/runtime-call! "__kmpc_taskgroup" [ident gtid] nil)
+                           (ompb/runtime-call-plain! "__kmpc_taskgroup" [ident gtid] nil)
                            (task-reduction-init-call! red-decls red-origs "__omp_taskloop_taskred_" alloca-ip false false)))
-              ;; computeTaskloopBounds (collapse refused by createTaskloop)
               ctx-ops (region-ops region)
-              lopds (vec (l/op-operands loop-op))
-              nl (quot (count lopds) 3)
               collapse (long (or (some-> (l/attr loop-op :collapse_num_loops) l/int-value) 1))
-              _ (when (> collapse 1) (ompb/orefuse "a taskloop's collapse (computeTaskloopBounds' collapsed trip count, O3b)"))
-              lb (lookup-or-translate-pure! (lopds 0) ctx-ops)
-              ub (lookup-or-translate-pure! (lopds nl) ctx-ops)
-              step (lookup-or-translate-pure! (lopds (* 2 nl)) ctx-ops)
+              [lb ub step] (taskloop-bounds! loop-op ctx-ops)
               remap! (fn [arg desc orig nm]
                        (let [orig (if (and (ir/ptr-type? (:t orig)) (pos? (long (ir/ptr-as (:t orig))))) (l/cast! 'addrspacecast orig 'ptr) orig)
                              gtid (:gtid (meta desc))
-                             priv (ompb/runtime-call! "__kmpc_task_reduction_get_th_data" [gtid (:desc desc) orig] nm)
+                             priv (ompb/runtime-call-plain! "__kmpc_task_reduction_get_th_data" [gtid (:desc desc) orig] nm)
                              at (l/ltype (second (first (filter #(= arg (first %)) block-args))))
                              priv (if (and (ir/ptr-type? at) (pos? (long (ir/ptr-as at)))) (l/cast! 'addrspacecast priv at) priv)]
                          (l/map-value! arg priv)))
@@ -1497,7 +1578,7 @@
           (when implicit-tg?
             (let [ident (ompb/ident-here!)
                   gtid (ompb/thread-id! ident)]
-              (ompb/runtime-call! "__kmpc_end_taskgroup" [ident gtid] nil))))))))
+              (ompb/runtime-call-plain! "__kmpc_end_taskgroup" [ident gtid] nil))))))))
 
 (defn- convert-taskloop-wrapper!
   "convertOmpTaskloopWrapperOp: its region converted (omp.taskloop.wrapper.region), the builder at the continuation's end."
@@ -1618,7 +1699,8 @@
 (defn- convert-simd!
   "convertOmpSimd: the private variables allocated, the reductions allocated, the private variables initialized, the reductions
   initialized, the linear variables (LinearClauseProcessor), the region converted as omp.simd.region (its loop nest a canonical loop), applySimd
-  (simdlen, safelen, order(concurrent); aligned and if refused, O4b); each reduction combined in place into its variable
+  (simdlen, safelen, order(concurrent), the aligned variables' loads at the source block's end, the if clause); each reduction
+  combined in place into its variable
   (red.value.N, red.private.value.N), the cleanup regions."
   [f]
   (let [s (segs f)
@@ -1634,6 +1716,16 @@
         simdlen (some-> (l/attr f :simdlen) l/int-value)
         safelen (some-> (l/attr f :safelen) l/int-value)
         concurrent? (= "concurrent" (some-> (l/attr f :order) l/enum-str))
+        ;; the aligned variables of a power-of-2 alignment: each loaded at the source block's end (its pointer type)
+        src l/*insert*
+        ;; (APInt::isPowerOf2 of the I64Attr: its 64 bits unsigned; the alignment getInt64 of its value)
+        aligned (vec (keep (fn [[v a]]
+                             (let [n (biginteger (l/int-value a))
+                                   u (.mod n (.shiftLeft java.math.BigInteger/ONE 64))
+                                   p (l/value-of v)]
+                               (when (and (pos? (.signum u)) (= 1 (.bitCount u)))
+                                 [(cfg/with-guard (cfg/set-ip-end! src) (ompb/load! (:t p) p nil)) n])))
+                           (map vector (:aligned_vars s) (or (l/resolve-alias (l/attr f :alignments)) []))))
         region (first (l/op-regions f))
         [cont _] (convert-omp-op-regions! region "omp.simd.region" false true)
         cli (or @*loop-info* (fail "the loop nest's CanonicalLoopInfo"))]
@@ -1642,7 +1734,7 @@
       (update-linear-vars! lp (ompb/cli-body cli) (ompb/cli-indvar cli)))
     (cfg/restore-ip! [cont (cfg/first-id cont)])
     (when lp (rewrite-in-place! lp (ompb/cli-body cli) (:latch cli)))
-    (ompb/apply-simd! cli (:aligned_vars s) (first (:if_expr s)) concurrent? simdlen safelen)
+    (ompb/apply-simd! cli aligned (some-> (first (:if_expr s)) l/value-of) concurrent? simdlen safelen)
     (when lp (emit-linear-stores! lp))
     (doseq [[i d] (map-indexed vector (:decls ri))]
       (let [byref? (nth (:byref ri) i)
@@ -2172,7 +2264,7 @@
   [decl directive]
   (let [fname (ompb/platform-name ["omp_mapper" (l/attr decl :sym_name)])]
     (if (some #(= fname (:name @%)) (:functions @l/*m*))
-      (ir/c-global 'ptr fname)
+      (l/fn-global fname)
       (let [region (first (l/op-regions decl))
             blk (first (l/region-blocks region))
             info-op (last (l/mlir-block-ops blk))
@@ -2730,7 +2822,7 @@
                    (let [ident (ompb/ident-here!)
                          tid (ompb/thread-id! ident)]
                      (if align
-                       (ompb/runtime-call! "__kmpc_aligned_alloc" [tid (i64 align) size allocator] nm)
+                       (ompb/runtime-call-plain! "__kmpc_aligned_alloc" [tid (i64 align) size allocator] nm)
                        (ompb/runtime-call! "__kmpc_alloc" [tid size allocator] nm))))]
         (swap! l/*m* assoc-in [:omp-allocated [(:name @l/*fn*) v]] call)))))
 
@@ -2833,12 +2925,29 @@
   (let [size (shared-mem-allocation-size! f)]
     (ompb/free-shared-size! (l/value-of (second (l/op-operands f))) size)))
 
+(declare defining-op)
+
+(defn- convert-threadprivate!
+  "convertOmpThreadprivate (OpenMPToLLVMIRTranslation.cpp:6002-6036): the symbol's address an llvm.mlir.addressof (through one
+  llvm.addrspacecast; else the error), its global's store size, createCachedThreadPrivate with the cache NAME.cache; the result
+  the call."
+  [f]
+  (let [d (defining-op (first (l/op-operands f)))
+        d (if (and d (= "llvm.addrspacecast" (l/op-name d))) (defining-op (first (l/op-operands d))) d)
+        _ (when-not (and d (= "llvm.mlir.addressof" (l/op-name d))) (fail "Addressing symbol not found"))
+        nm (sym-name (l/attr d :global_name))
+        _ (when-not (some #(and (= "llvm.mlir.global" (l/op-name %)) (= nm (l/attr % :sym_name))) (:ops @l/*m*))
+            (ompb/orefuse "omp.threadprivate of a symbol other than an llvm.mlir.global"))
+        g (or (some #(when (= nm (:name %)) %) (:globals @l/*m*)) (fail (str "the global " nm " not translated")))
+        size (ir/c-int 'i64 (ir/store-size (:t g)))]
+    (l/map-value! (first (l/op-results f))
+                  (ompb/create-cached-threadprivate! (l/lookup-global nm) size (str nm ".cache")))))
+
 (defn- convert-groupprivate!
   "convertOmpGroupprivate: the global the symbol names (an llvm.mlir.global, else the error), allocated by device_type (any when
   absent: both; host: on the host; nohost: on the device). Allocated on the device, a new internal global of its type and name
   (renamed when taken), poison, in the shared address space (3 on AMDGCN and NVPTX, another target the error); otherwise the
-  original global. The host's allocation, which only warns (emitWarning) and uses the original, is refused: the tool prints no
-  warnings."
+  original global; allocated on the host, the warning (emitWarning, the tool prints it) and the original global."
   [f]
   (let [device? (ompb/target-device?)
         dt (or (some-> (l/attr f :device_type) l/enum-str) "any")
@@ -2858,8 +2967,13 @@
                       ;; the control's broken rule :omp: the shared global in address space 0
                       (ompb/add-named-global! nm {:t (:t g) :linkage :internal :constant false :init (ir/c-poison (:t g))
                                                   :as (if (ir/*broken* :omp) 0 3)}))
-                    alloc? (ompb/orefuse "groupprivate on the host (convertOmpGroupprivate's emitWarning: the tool prints no warnings)")
-                    :else gv))))
+                    ;; allocated on the host: the warning, then the original global (the control's broken rule :omp: a new
+                    ;; global of the name, as on the device but in address space 0)
+                    :else (do (when alloc?
+                                (l/emit-warning! f "groupprivate directive is currently ignored on the host, using original global"))
+                              (if (and alloc? (ir/*broken* :omp))
+                                (ompb/add-named-global! nm {:t (:t g) :linkage :internal :constant false :init (ir/c-poison (:t g)) :as 0})
+                                gv))))))
 
 (defn convert-op!
   "OpenMPDialectLLVMIRTranslationInterface::convertOperation: barrier, taskyield, flush, taskwait and parallel (stage O2), the
@@ -2868,8 +2982,9 @@
   (let [nm (l/op-name f)]
     (ompb/ensure!)
     (cond
-      ;; the map ops translate to nothing; their results are noted for their owners (map-def)
-      (#{"omp.map.info" "omp.map.bounds"} nm) (doseq [r (l/op-results f)] (l/map-value! r {:k :mlir-op :op f}))
+      ;; the map ops and omp.affinity_entry translate to nothing; their results are noted for their owners (map-def,
+      ;; build-affinity-data!)
+      (#{"omp.map.info" "omp.map.bounds" "omp.affinity_entry"} nm) (doseq [r (l/op-results f)] (l/map-value! r {:k :mlir-op :op f}))
       (no-op-ops nm) nil
       (nil? l/*insert*) (refuse (str "the top-level operation " nm))
       ;; convertOperation's check on the target device
@@ -2881,6 +2996,7 @@
       (binding [*omp-parents* (conj *omp-parents* nm) *omp-parent-ops* (conj *omp-parent-ops* f)]
        (case nm
         "omp.barrier" (cfg/restore-ip! (ompb/create-barrier! :barrier false true))
+        "omp.threadprivate" (convert-threadprivate! f)
         "omp.allocate_dir" (convert-allocate-dir! f)
         "omp.canonical_loop" (convert-canonical-loop! f)
         ;; applyUnrollHeuristic, applyUnrollPartial: the metadata on the applyee's loop, the applyee invalidated
@@ -2922,11 +3038,11 @@
         "omp.critical" (convert-critical! f)
         "omp.ordered.region" (convert-ordered-region! f)
         "omp.ordered" (convert-ordered! f)
-        "omp.atomic.read" (convert-atomic-read! f)
-        "omp.atomic.write" (convert-atomic-write! f)
-        "omp.atomic.update" (convert-atomic-update! f)
-        "omp.atomic.capture" (convert-atomic-capture! f)
-        "omp.atomic.compare" (convert-atomic-compare! f)
+        "omp.atomic.read" (do (check-hint! f) (convert-atomic-read! f))
+        "omp.atomic.write" (do (check-hint! f) (convert-atomic-write! f))
+        "omp.atomic.update" (do (check-hint! f) (convert-atomic-update! f))
+        "omp.atomic.capture" (do (check-hint! f) (convert-atomic-capture! f))
+        "omp.atomic.compare" (do (check-hint! f) (convert-atomic-compare! f))
         "omp.task" (convert-task! f)
         "omp.taskgroup" (convert-taskgroup! f)
         ;; the loop information's frame around the context, not the wrapper

@@ -163,21 +163,42 @@
   (let [i (.indexOf n ".")] (when (and (pos? i) (< (inc i) (.length n))) (subs n 0 i))))
 
 (defn registered-dialect?
-  "A dialect mlir-opt registers (MLIRContext::getOrLoadDialect succeeds): the ODS table's dialects."
-  [^String d] (contains? (:dialect-index (asm/ods)) d))
+  "A dialect mlir-opt registers (MLIRContext::getOrLoadDialect succeeds): the reader's registry, asm/dialect-registered? (the ODS
+  table's dialects, builtin, and those registered outside the table: test_dyn, test_irdl_to_cpp; queue 633 M, tier 2)."
+  [^String d] (asm/dialect-registered? d))
 
 (def ^:private dynamic-ops
   "The test dialect's ops defined at run time (test/lib/Dialect/Test/TestDialect.cpp:239-303, DynamicOpDefinition::get):
   registered, with no ODS record; their traits (DynamicOpTraits) and their verifyFn (their regionVerifyFn all succeed). The
-  dynamic dialect test_dyn's one op too (test/lib/Dialect/TestDyn/TestDynDialect.cpp:21-33, queue 633 M4)."
+  dynamic dialect test_dyn's one op too (test/lib/Dialect/TestDyn/TestDynDialect.cpp:21-33, queue 633 M4), and the ops of
+  test_irdl_to_cpp, C++ that mlir-irdl-to-cpp generates from IRDL, no ODS record either."
   {"test_dyn.one_result" {:traits [] :verify :one-result-no-operands-no-regions}
    "test.dynamic_generic" {:traits []}
    "test.dynamic_terminator" {:traits [{:kind :native :name "::mlir::OpTrait::IsTerminator"}]}
    "test.dynamic_noterminator" {:traits [{:kind :native :name "::mlir::OpTrait::NoTerminator"}]}
    "test.dynamic_one_operand_two_results" {:traits [] :verify :one-operand-two-results}
-   "test.dynamic_custom_parser_printer" {:traits [] :verify :no-operands-no-results}})
+   "test.dynamic_custom_parser_printer" {:traits [] :verify :no-operands-no-results}
+   ;; test/lib/Dialect/TestIRDLToCpp's dialect, its ops made by mlir-irdl-to-cpp from test_irdl_to_cpp.irdl.mlir (queue 633 M,
+   ;; tier 2): no trait but NRegions<N> and OpInvariants for an op with regions (IRDLToCpp.cpp:269-283), and verifyInvariantsImpl
+   ;; the regions' constraints (:354-429: conditional's `cond` one entry argument, `else` none)
+   "test_irdl_to_cpp.bar" {:traits []}
+   "test_irdl_to_cpp.beef" {:traits []}
+   "test_irdl_to_cpp.hash" {:traits []}
+   "test_irdl_to_cpp.conditional" {:traits [{:kind :native :name "::mlir::OpTrait::NRegions<3>::Impl"}
+                                            {:kind :native :name "::mlir::OpTrait::OpInvariants"}]
+                                   :verify :irdl-conditional}})
 
-(defn registered-op? [^String n] (or (some? (asm/op-def n)) (contains? dynamic-ops n)))
+(def ^:private ops-outside-the-table
+  ;; the reader's list of the ops mlir-opt registers that mlir/ods.edn does not hold (asm's ops-outside-the-table: the transform
+  ;; dialect's test extension, TestTransformDialectExtension.cpp's two C++ ops, test.manual_cpp_op_with_fold), empty when asm
+  ;; has none
+  (delay (or (some-> (ns-resolve (the-ns 'arbace.repr.mlir.asm) 'ops-outside-the-table) deref) #{})))
+
+(defn registered-op?
+  "An op mlir-opt registers: the ODS table's, the test dialects' dynamic ones, and the reader's ops outside the table (their
+  traits and verifiers not known here: none judged)."
+  [^String n]
+  (or (some? (asm/op-def n)) (contains? dynamic-ops n) (contains? @ops-outside-the-table n)))
 
 (def ^:private T "::mlir::OpTrait::")
 
@@ -209,8 +230,17 @@
   [^String n ^String prefix]
   (boolean (some #(.startsWith (str (:name %)) prefix) (trait-list n))))
 
+(defn- ns-parts
+  "A dialect's cppNamespace as its parts: the .td writes it with or without the leading `::` (Tosa's and SMT's `mlir::tosa`,
+  `mlir::smt`) and with spaces (the transform extensions' ` mlir::transform::smt `), all the same namespace to C++ (queue 633 M,
+  tier 2's false positives)."
+  [^String ns]
+  (vec (remove empty? (map #(.trim ^String %) (.split (.trim (or ns "")) "::")))))
+
 (def ^:private cpp-index
-  (delay (into {} (map (fn [o] [(str (:cpp-namespace o) "::" (:cpp-class o)) (:name o)])) (:ops (asm/ods)))))
+  (delay (into {} (map (fn [o] [(apply str (concat (mapcat #(vector "::" %) (ns-parts (:cpp-namespace o))) ["::" (:cpp-class o)]))
+                                (:name o)]))
+               (:ops (asm/ods)))))
 
 (defn- cpp-class->op
   "The op name of the C++ class `cls` as a trait of an op in namespace `ns` writes it (C++'s lookup: `ns::cls`, then each
@@ -218,7 +248,7 @@
   ^String [^String ns ^String cls]
   (or (if (.startsWith cls "::")
         (get @cpp-index cls)
-        (let [parts (vec (remove empty? (.split (or ns "") "::")))]
+        (let [parts (ns-parts ns)]
           (some (fn [k] (get @cpp-index (str "::" (apply str (interpose "::" (concat (take k parts) [cls]))))))
                 (range (count parts) -1 -1))))
       cls))
@@ -360,6 +390,71 @@
 (defn- ensure-size! [^ArrayList e ^long n] (while (< (.size e) n) (.add e nil)))
 (defn- placeholder? [ir v] (boolean (:placeholder (getx (:vals ir) v))))
 
+(defn- blank? [c] (or (= c \space) (= c \tab) (= c \newline) (= c \return)))
+(defn- word? [c] (or (Character/isLetterOrDigit (char c)) (= c \_) (= c \$) (= c \.)))
+
+(defn- opaque-body-key
+  "An opaque dialect type's or attribute's body as its dialect's parser sees it: the blanks the lexer skips dropped, one kept
+  between two word characters, except around a dimension list's `x` (after a digit or `?`), as Parser::parseDimensionListRanked
+  reads `2 x i32` and `2xi32` alike."
+  ^String [^String s]
+  (let [n (.length s) sb (StringBuilder.)
+        digit? (fn [c] (and c (or (Character/isDigit (char c)) (= c \?))))]
+    (loop [i 0]
+      (when (< i n)
+        (let [ch (.charAt s i)]
+          (if (blank? ch)
+            (let [j (long (loop [j i] (if (and (< j n) (blank? (.charAt s j))) (recur (inc j)) j)))
+                  k (.length sb)
+                  prev (when (pos? k) (.charAt sb (dec k)))
+                  prev2 (when (> k 1) (.charAt sb (- k 2)))
+                  next (when (< j n) (.charAt s j))
+                  dim-x? (or (and (digit? prev) (= next \x)) (and (= prev \x) (digit? prev2)))]
+              (when (and prev next (word? prev) (word? next) (not dim-x?)) (.append sb \space))
+              (recur j))
+            (do (.append sb ch) (recur (inc i)))))))
+    (.toString sb)))
+
+(defn- float-key
+  "A float form's value as MLIR's uniquing compares it: an f64 or f32 decimal spelling as the double or float it denotes,
+  every other spelling as written."
+  [x]
+  (let [[_ ^String sp t] x]
+    (try (cond (or (not (string? sp)) (.startsWith sp "0x") (.startsWith sp "-0x")) x
+               (= 'f64 t) (list 'float (Double/parseDouble sp) t)
+               (= 'f32 t) (list 'float (double (Float/parseFloat sp)) t)
+               :else x)
+         (catch Exception _ x))))
+
+(defn- xegpu-default-encoding?
+  "XeGPU's BlockTensorDescAttr with its defaults alone (BlockTensorDescAttr::hasDefaultsOnly, XeGPUDialect.cpp:211-214: memory
+  space global, array length 1, boundary check true): the encoding TensorDescType::parse gives when none is written (:1559)."
+  [a]
+  (and (seq? a) (= 'dialect-attr (first a)) (= "xegpu" (second a)) (= "block_tdesc_attr" (nth a 2 nil))
+       (every? (fn [[k v]]
+                 (case k
+                   :memory_space (and (seq? v) (= "memory_space" (nth v 2 nil)) (= "global" (:value (nth v 3 nil))))
+                   :array_length (and (seq? v) (= 'int (first v)) (= 1 (second v)))
+                   :boundary_check (true? v)
+                   false))
+               (nth a 3 nil))))
+
+(defn- type-key
+  "A type form as MLIR's uniquing tells types apart, for the parser's `expects different type than prior uses` (queue 633 M,
+  tier 2's resolution failures): an opaque dialect type's body by opaque-body-key (SPIR-V's `array<1 x vector<2 x i32>>` and
+  `array<1 x vector<2xi32>>`), a float by float-key (Quant's scale `1.0` and `1.000000e+00`), XeGPU's tensor_desc without an
+  encoding of defaults alone; the forms themselves (printed in the diagnostics) unchanged."
+  [x]
+  (cond (and (seq? x) (= 'opaque-type (first x)) (string? (nth x 2 nil))) (list 'opaque-type (second x) (opaque-body-key (nth x 2)))
+        (and (seq? x) (= 'float (first x))) (float-key x)
+        (and (seq? x) (= 'dialect-type (first x)) (= "xegpu" (second x)) (= "tensor_desc" (nth x 2 nil)) (map? (nth x 3 nil))
+             (xegpu-default-encoding? (:encoding (nth x 3))))
+        (type-key (list 'dialect-type "xegpu" "tensor_desc" (dissoc (nth x 3) :encoding)))
+        (seq? x) (apply list (map type-key x))
+        (vector? x) (mapv type-key x)
+        (map? x) (into {} (map (fn [[k v]] [k (type-key v)])) x)
+        :else x))
+
 (defn- resolve-use!
   "OperationParser::resolveSSAUse of the use `u` (a symbol with its position) with the type `t`: its value, a forward
   reference's placeholder when not defined yet."
@@ -369,7 +464,7 @@
         e (entries st n)]
     (if-let [{:keys [v at]} (entry e k)]
       (let [vt (:type (getx (:vals ir) v))]
-        (if (or (nil? t) (nil? vt) (= vt t))
+        (if (or (nil? t) (nil? vt) (= vt t) (= (type-key vt) (type-key t)))
           v
           (perror! c (pos-loc c p) (str "use of value '" n "' expects different type than prior uses: " (type-arg t) " vs " (type-arg vt))
                    [(pos-loc c at) "prior use here"])))
@@ -1102,6 +1197,13 @@
    "shape.func" :external "wasmssa.import_func" :always "wasmssa.import_global" :always "wasmssa.import_mem" :always
    "wasmssa.import_table" :always})
 
+(def ^:private visibility-ops
+  "The ops whose class overrides SymbolOpInterface's getVisibility (their extraClassDeclaration at the pin, WasmSSAOps.td:211, :275,
+  :324, :358, :528, :556, :569, :596), so isPublic is theirs, not the sym_visibility attribute's: :nested, always Nested (the
+  imports); :exported, Public with the unit attribute `exported`, else Nested (queue 633 M, tier 2's false positives)."
+  {"wasmssa.func" :exported "wasmssa.global" :exported "wasmssa.memory" :exported "wasmssa.table" :exported
+   "wasmssa.import_func" :nested "wasmssa.import_global" :nested "wasmssa.import_mem" :nested "wasmssa.import_table" :nested})
+
 (defn- function-like-declaration?
   "SymbolOpInterface::isDeclaration: the ops of declaration-ops, else false."
   [ir o]
@@ -1126,7 +1228,11 @@
           (op-error! V o (str "requires visibility attribute 'sym_visibility' to be a string attribute, but got " (attr-str vis)))
           (and (some? vis) (not (contains? #{"public" "private" "nested"} (str-val vis))))
           (op-error! V o (str "visibility expected to be one of [\"public\", \"private\", \"nested\"], but got " (attr-str vis)))
-          (and (function-like-declaration? ir o) (or (nil? vis) (= "public" (str-val vis))))
+          (and (function-like-declaration? ir o)
+               (case (visibility-ops (op-key-name ir o))
+                 :nested false
+                 :exported (some? (attr-of ir o "exported"))
+                 (or (nil? vis) (= "public" (str-val vis)))))
           (op-error! V o "symbol declaration cannot have public visibility")
           (seq (:results x)) (op-error! V o "symbols must not have results")
           (let [pp (parent-op ir o)]
@@ -1218,6 +1324,16 @@
       ;; TestDynDialect.cpp:23-29: op->emitError
       :one-result-no-operands-no-regions (if (and (zero? no) (= 1 nr) (empty? (:regions x))) true
                                              (emit-error! V o "expected a single result, no operands and no regions"))
+      ;; OpTrait::impl::verifyNRegions, then IRDLToCpp.cpp:404-421's region constraints in the regions' order
+      :irdl-conditional
+      (let [ir (:ir V) rs (:regions x)
+            nargs (fn [r] (if-let [b (first (region-blocks ir r))] (count (:args (blk ir b))) 0))]
+        (cond (not= 3 (count rs)) (op-error! V o "expected 3 regions")
+              (not= 1 (nargs (nth rs 0)))
+              (op-error! V o "region #0 ('cond') failed to verify constraint: region with 1 entry block argument(s)")
+              (not= 0 (nargs (nth rs 2)))
+              (op-error! V o "region #2 ('else') failed to verify constraint: region with 0 entry block argument(s)")
+              :else true))
       true)))
 
 (defn- verify-invariants!

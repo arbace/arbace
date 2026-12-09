@@ -3,14 +3,22 @@
   \"The tool contract\"): mlir/lib/Tools/mlir-translate/MlirTranslateMain.cpp's driver at llvmorg-23.1.5 for the one translation
   ported, the input split at `// -----` with -split-input-file (mlir/lib/Support/ToolUtilities.cpp's splitAndProcessBuffer: each
   chunk read, made a module and translated, the chunks' outputs joined by the output marker, \"\" and a newline), a chunk's
-  error on stderr and the status 1, the other chunks still printed. An option it does not map refuses (no verdict); a chunk the
-  port refuses (an op, an attribute, a form of the reader not taken yet) refuses the run."
-  (:require [arbace.mlir.llvm :as ml]
-            [arbace.repr.mlir :as m]
+  error on stderr and the status 1, the other chunks still printed; the translation's warnings and the splitter's near misses
+  on stderr as SourceMgrDiagnosticHandler prints them, each warning with its op (printOpOnDiagnostic). An option it does not
+  map refuses (no verdict); a chunk the port refuses (an op, an attribute, a form of the reader not taken yet) refuses the run."
+  (:require [arbace.filecheck.sm :as sm]
+            [arbace.mlir.corpus.split :as split]
+            [arbace.mlir.diag]
+            [arbace.mlir.llvm :as ml]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.asmprinter :as ap]
             [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.dialects]
+            [arbace.repr.mlir.print :as p]
             [arbace.string :as str])
-  (:import (java.nio.charset StandardCharsets)))
+  (:import (java.io File)
+           (java.nio.charset StandardCharsets)
+           (java.util HashMap)))
 
 (set! *warn-on-reflection* true)
 
@@ -34,27 +42,173 @@
           :else (recur (next as) (assoc o :input a)))))))
 
 (defn translate-chunk
-  "One chunk's text translated: {:out TEXT} or {:error {:line :col :msg}} (MLIR's diagnostic) or {:refused WHAT}."
+  "One chunk's text translated: {:out TEXT} or {:error {:line :col :msg}} (MLIR's diagnostic; a translation's has no :line) or
+  {:refused WHAT}, with :diags the
+  translation's other diagnostics in their order (arbace.mlir.llvm/*diagnostics*) and :forms the chunk's forms when read."
   [^String text]
-  (let [parsed (try {:forms (first (g/parse-section text))}
+  (let [diags (atom [])
+        parsed (try {:forms (first (g/parse-section text))}
                     (catch arbace.lang.ExceptionInfo e
                       (let [d (ex-data e)]
                         (cond
                           (:mlir/custom d) {:refused (str "the reader: " (ex-message e))}
-                          (:mlir/error d) {:error (merge {:line 1 :col 1 :msg (ex-message e)} (select-keys (:mlir/error d) [:line :col :msg]))}
+                          (:mlir/error d) {:error {:line (or (:line d) 1) :col (or (:col d) 1)
+                                                   :msg (let [m (:mlir/error d)] (if (string? m) m (ex-message e)))}}
                           :else {:refused (str "the reader: " (ex-message e))}))))]
     (if-let [forms (:forms parsed)]
-      (try {:out (ml/translate-section forms text)}
-           (catch arbace.lang.ExceptionInfo e
-             (let [d (ex-data e)]
-               (cond
-                 (:mlir/translate-refused d) {:refused (:mlir/translate-refused d)}
-                 (:mlir/translate d) {:error {:line 1 :col 1 :msg (:mlir/translate d)}}
-                 :else {:refused (str "an exception: " (ex-message e))}))))
+      (assoc (try {:out (binding [ml/*diagnostics* diags] (ml/translate-section forms text))}
+                  (catch arbace.lang.ExceptionInfo e
+                    (let [d (ex-data e)]
+                      (cond
+                        (:mlir/translate-refused d) {:refused (:mlir/translate-refused d)}
+                        ;; the op is not carried yet: an unknown location (the pin's is the op's, with its generic form)
+                        (:mlir/translate d) {:error {:msg (:mlir/translate d)}}
+                        :else {:refused (str "an exception: " (ex-message e))}))))
+             :diags @diags :forms forms)
       parsed)))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the diagnostics: MlirTranslateMain's SourceMgrDiagnosticHandler over the chunk's SourceMgr (mlir/lib/IR/Diagnostics.cpp:445-586
+;; at llvmorg-23.1.5), printed by llvm/lib/Support/SourceMgr.cpp's PrintMessage as arbace.filecheck.sm ports it
+
+(defn- file-loc-of
+  "Location::findInstanceOf<FileLineColLoc>: the first file location of the normalized location `l` in the walk's pre-order
+  (a call site's callee before its caller, a fused location's parts in order), or nil."
+  [l]
+  (when (seq? l)
+    (case (first l)
+      file-loc l
+      name-loc (file-loc-of (nth l 2 nil))
+      callsite-loc (or (file-loc-of (nth l 1)) (file-loc-of (nth l 2)))
+      fused-loc (some file-loc-of (second l))
+      nil)))
+
+(defn- call-site-of
+  "getCallSiteLoc: the call site location `l` is, through name locations, or nil."
+  [l]
+  (when (seq? l)
+    (case (first l)
+      name-loc (call-site-of (nth l 2 nil))
+      callsite-loc l
+      nil)))
+
+(defn- handler
+  "A SourceMgrDiagnosticHandler over a SourceMgr holding the chunk's buffer `name` (its locations' file \"\" are the chunk's,
+  arbace.mlir.llvm's implicit locations); `read` (f path) -> text or nil, AddIncludeFile's read of another file."
+  [^String name ^String text read]
+  (let [smgr (sm/source-mgr)
+        bufs (HashMap.)]
+    (.put bufs name (sm/add-buffer! smgr name text))
+    {:os (sm/ostream false) :smgr smgr :bufs bufs :name name :read read}))
+
+(defn- buffer-for
+  "getSourceMgrBufferIDForFile: the buffer of that name, else the file read and added (AddIncludeFile), else nil; cached."
+  [{:keys [smgr ^HashMap bufs read]} ^String file]
+  (if (.containsKey bufs file)
+    (.get bufs file)
+    (let [t (read file)
+          b (when t (sm/add-buffer! smgr file t))]
+      (.put bufs file b)
+      b)))
+
+(defn- emit-at!
+  "SourceMgrDiagnosticHandler::emitDiagnostic(loc, message, kind, displaySourceLine): at the location's file location with its
+  source line and caret when the buffer has it, else `FILE:LINE:COL: KIND: MSG` alone; with no file location
+  `<unknown>:0: KIND: [LOC: ]MSG`."
+  [h loc ^String msg kind show-line?]
+  (let [{:keys [os smgr name]} h
+        fl (file-loc-of loc)]
+    (if-not fl
+      (sm/print-message os smgr 0 kind (str (when-not (= 'unknown-loc loc) (str "loc(" (p/loc-str loc) "): ")) msg))
+      (let [[_ file line col] fl
+            file (if (= "" file) name file)
+            line (long line) col (long col)
+            b (when (and show-line? (pos? line) (pos? col)) (buffer-for h file))
+            pos (when b ((deref #'arbace.mlir.diag/find-loc-for-line-and-column) (.-text ^arbace.filecheck.sm.Buf b) line col))]
+        (if pos
+          (sm/print-message os smgr (+ (.-base ^arbace.filecheck.sm.Buf b) (long pos)) kind msg)
+          (sm/print-diag os (sm/->Diag (str file ":" line ":" col) -1 -1 kind msg "" []) true))))))
+
+(defn- emit-diagnostic!
+  "SourceMgrDiagnosticHandler::emitDiagnostic(Diagnostic&): the message at its location, a call site's callers as `called
+  from` notes (callStackLimit 10), then each note, its source line shown unless at the location shown before it."
+  [h {:keys [loc msg severity notes]}]
+  (let [[callers last-loc] (if-let [cs (call-site-of loc)]
+                             (loop [l (nth cs 2) out [] d 0]
+                               (if (< d 10)
+                                 (let [out (conj out l)]
+                                   (if-let [c (call-site-of l)] (recur (nth c 2) out (inc d)) [out l]))
+                                 [out l]))
+                             [[] loc])]
+    (emit-at! h loc msg severity true)
+    (doseq [c callers] (emit-at! h c "called from" :note true))
+    (loop [prev last-loc ns notes]
+      (when-let [[nl nm] (first ns)]
+        (emit-at! h nl nm :note (not= prev nl))
+        (recur nl (rest ns))))))
+
+;; the op in a diagnostic (Diagnostic::appendOp, Operation::print with the local scope)
+
+(defn- op-form? [x] (and (seq? x) (= 'op (first x))))
+
+(defn- op-path
+  "The index path [[region block op] ...] from `root` to the op of `f`'s name at f's position (:mlir/at), and the ops on it
+  from root down, or nil."
+  [root f]
+  (let [at (:mlir/at (meta f)) nm (nth f 2)]
+    (when at
+      ((fn walk [o path ops]
+         (if (and (= nm (nth o 2)) (= at (:mlir/at (meta o))))
+           [path (conj ops o)]
+           (some identity
+                 (for [[ri r] (map-indexed vector (:regions (p/op-opts o)))
+                       [bi blk] (map-indexed vector (rest r))
+                       [oi x] (map-indexed vector (drop 3 blk))
+                       :when (op-form? x)]
+                   (walk x (conj path [ri bi oi]) (conj ops o))))))
+       root [] []))))
+
+(defn- follow [o path]
+  (reduce (fn [o [ri bi oi]] (nth (drop 3 (nth (rest (nth (:regions (p/op-opts o)) ri)) bi)) oi)) o path))
+
+(defn- isolated? [o]
+  ((requiring-resolve 'arbace.mlir.verify/has-trait?) (name (nth o 2)) "::mlir::OpTrait::IsIsolatedFromAbove"))
+
+(defn op-diag-text
+  "Diagnostic::appendOp of a warning's op: Operation::print with useLocalScope and elideLargeElementsAttrs (16), numbered
+  from its nearest IsolatedFromAbove ancestor (findParent, the op itself included; the module at the top), the custom form, no
+  locations; a newline before it when it takes several lines. `forms` the chunk's forms, `f` the op as translated."
+  ^String [forms f]
+  (let [rs (ap/resolve-aliases forms)
+        ops (filterv op-form? rs)
+        root (if (and (= 1 (count ops)) (= 'builtin.module (nth (first ops) 2)))
+               (first ops)
+               (list 'op [] 'builtin.module [] :regions [(apply list 'region [(apply list 'block nil [] ops)])]))
+        [path chain] (op-path root f)
+        [top rel] (if path
+                    (let [i (or (last (keep-indexed (fn [i o] (when (isolated? o) i)) chain)) 0)]
+                      [(nth chain i) (subvec path i)])
+                    ;; not found by its position: the op alone, its aliases resolved
+                    [(first (filter op-form? (ap/resolve-aliases (conj (vec (remove op-form? forms)) f)))) []])
+        [top' comments _] (ap/rename (#'ap/strip-locs top) {})
+        o (follow top' rel)
+        t (binding [asm/*verify-forms* [top']]
+            ((deref #'ap/print-top*) o {:local-scope? true :elide-elements 16} comments nil nil))
+        t (if (.endsWith ^String t "\n") (subs t 0 (dec (count t))) t)]
+    (if (.contains ^String t "\n") (str "\n" t) t)))
+
+(defn- print-diags!
+  "A chunk's diagnostics through its handler, each warning with printOpOnDiagnostic's note `see current operation: ` at the op's
+  location (Operation.cpp:276-280)."
+  [h forms diags]
+  (doseq [{:keys [severity loc msg op]} diags]
+    (emit-diagnostic! h {:loc loc :msg msg :severity severity
+                         :notes (when op [[loc (str "see current operation: " (op-diag-text forms op))]])})))
+
 (defn mlir-translate
-  "The tool: (f ctx args) -> {:exit :stdout :stderr}, ARGS with the name first."
+  "The tool: (f ctx args) -> {:exit :stdout :stderr}, ARGS with the name first. With -split-input-file each chunk is a buffer
+  named `within split at FILE:LINE offset ` (ToolUtilities.cpp:84-87), its locations the chunk's; a near miss of the marker
+  is a warning at the original buffer."
   [ctx args]
   (let [{:keys [split input output refused]} (parse-args (rest args))
         refuse (requiring-resolve 'arbace.mlir.lit.shell/refuse)
@@ -65,18 +219,35 @@
     (let [^bytes in (if (= input "-") (or (:stdin ctx) (byte-array 0)) (read-file (abs (:cwd ctx) input)))
           text (latin1 in)
           nm (if (= input "-") "<stdin>" input)
-          parts (if split (mapv (fn [[s e]] [s (subs text s e)]) (:sections (m/split text split))) [[0 text]])
+          sp (when split (split/split-sections text split))
+          parts (if split
+                  (mapv (fn [{:keys [start end line]}] [(subs text start end) (str "within split at " nm ":" line " offset ")])
+                        (:sections sp))
+                  [[text nm]])
+          read-other (fn [^String path]
+                       (let [f (File. ^String (abs (:cwd ctx) path))]
+                         (when (and (not= "" path) (.isFile f)) (latin1 (read-file (.getPath f))))))
           out (StringBuilder.) err (StringBuilder.)
           failed (atom false)]
-      (doseq [[i [start part]] (map-indexed vector parts)]
+      ;; splitAndProcessBuffer's near misses, on errs() before any chunk
+      (when (seq (:near-misses sp))
+        (let [h (handler nm text read-other)]
+          (doseq [off (:near-misses sp)]
+            (sm/print-message (:os h) (:smgr h) (+ (.-base ^arbace.filecheck.sm.Buf (.get ^HashMap (:bufs h) nm)) (long off))
+                              :warning "near miss with file split marker"))
+          (.append err (sm/os-str (:os h)))))
+      (doseq [[i [part cname]] (map-indexed vector parts)]
         (when (pos? i) (.append out "\n"))
-        (let [r (translate-chunk part)]
-          (cond
-            (:refused r) (refuse (str "mlir-translate: " (:refused r)))
-            (:error r) (let [e (:error r) line0 (count (filter #(= \newline %) (subs text 0 start)))]
-                         (reset! failed true)
-                         (.append err (str nm ":" (+ line0 (long (or (:line e) 1))) ":" (or (:col e) 1) ": error: " (:msg e) "\n")))
-            :else (.append out ^String (:out r)))))
+        (let [r (translate-chunk part)
+              h (handler cname part read-other)]
+          (when (:refused r) (refuse (str "mlir-translate: " (:refused r))))
+          (try (print-diags! h (:forms r) (:diags r))
+               (catch Exception e (refuse (str "mlir-translate: a diagnostic's op not printed: " (or (ex-message e) (str e))))))
+          (when-let [e (:error r)]
+            (reset! failed true)
+            (emit-at! h (if (:line e) (list 'file-loc "" (:line e) (:col e)) 'unknown-loc) (:msg e) :error true))
+          (.append err (sm/os-str (:os h)))
+          (when-not (:error r) (.append out ^String (:out r)))))
       (let [o (->latin1 (.toString out))]
         (if (and output (not= output "-"))
           (do (write-file (abs (:cwd ctx) output) o false)

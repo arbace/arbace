@@ -84,7 +84,8 @@ oracle_selftest_bytecode() {
 #!/bin/sh
 # SELF-TEST stub of mlir-opt for the bundle v2 (bin/repr-mlir oracle selftest; NOT mlir-opt): a version line; a text run prints
 # the case's synthetic print (our own generic print, renamed); an --emit-bytecode run prints our own writer's bytes of the case
-# at the version asked; a bytecode input (a results file cNNNNN.bX.out) prints the case's synthetic print (a lossless round trip).
+# at the version asked; a bytecode input (a results file cNNNNN.bX.out) prints our reader's read of those bytes, generic (L11:
+# the stub data's cNNNNN.bX.back.*), else the case's synthetic print (a lossless round trip).
 d=$MLIR_ORACLE_STUB_DATA; emit= ver=d gen= f=
 for a in "$@"; do
   case $a in
@@ -107,7 +108,9 @@ case $b in
     fi
     m=c; [ -n "$gen" ] && m=g
     cat "$d/$c.$m.out"; cat "$d/$c.$m.err" >&2; exit "$(cat "$d/$c.$m.rc")" ;;
-  *) cat "$d/$c.g.out"; exit 0 ;;
+  *) m=${b#*.}; m=${m%%.*}
+     if [ -f "$d/$c.$m.back.rc" ]; then cat "$d/$c.$m.back.out"; cat "$d/$c.$m.back.err" >&2; exit "$(cat "$d/$c.$m.back.rc")"; fi
+     cat "$d/$c.g.out"; exit 0 ;;
 esac
 STUB
   chmod +x "$st/stub/mlir-opt"
