@@ -242,6 +242,116 @@
   (if (and repl (map? v)) (loop [v v n 0] (if-let [r (get repl (repl-key v))] (if (< n 64) (recur r (inc n)) v) v)) v))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; TypeFinder (llvm/lib/IR/TypeFinder.cpp at llvmorg-23.1.5): the struct types the module uses, in the order AsmWriter's
+;; TypePrinting::incorporateTypes (AsmWriter.cpp:613-637) numbers the unnamed ones and keeps the named ones
+
+(defn- subtypes
+  "Type::subtypes(): a struct's elements, an array's or vector's element, a function's return then its parameters, a target
+  type's type parameters."
+  [t]
+  (cond
+    (ir/named-type? t) (let [d (get @ir/*named-types* t)] (when-not (:opaque d) (:body d)))
+    (ir/literal-struct? t) (rest t)
+    (or (ir/array-type? t) (ir/vec-type? t)) [(ir/elem-type t)]
+    (ir/fn-type? t) (cons (second t) (remove #{'&} (nth t 2)))
+    (and (seq? t) (= 'target (first t))) (remove #(or (number? %) (string? %)) (rest t))
+    :else nil))
+
+(def ^:private type-attr-keys "Attribute::isTypeAttribute's kinds, as attr-form writes them inline." #{:byval :byref :elementtype :inalloca :preallocated :sret})
+
+(defn- form-operands
+  "An instruction record's operands as its form names them, with the form: [form values] (cfg/inst-info's writer: :v records each
+  value, a metadata operand as {:k :md :node o}; the record's :repl applied)."
+  [i]
+  (let [vals (java.util.ArrayList.)
+        repl (:repl i)
+        wr {:v (fn [v] (.add vals (replaced repl v)) 'x) :group (fn [_] 0) :md (fn [_] '!0)
+            :mdop (fn [o] (.add vals {:k :md :node o}) nil)}
+        form ((:form i) wr)]
+    [form (vec vals)]))
+
+(defn find-struct-types
+  "TypeFinder::run(M, false) over the module `m` (its functions `fns` dereferenced): the identified struct types (named, and
+  the unnamed ones `ir/anonymous-struct!` numbers) in the order the finder first meets them: each global's value type and
+  initializer, the aliases', the ifuncs' value types, then each function's type, attributes and operands (the personality)
+  and each instruction's type, its operands that are not instructions (constants walked through their operands, a GEP's
+  source type; global values and locals not), a GEP's source type, an alloca's type, a call's attributes, its attachments
+  but !dbg, then the values of the debug records it carries; last the named metadata. A type is walked depth first, its
+  subtypes in their order (the worklist pushes them reversed), each once."
+  [m fns named-md]
+  (let [visited-types (java.util.HashSet.)
+        visited-consts (java.util.HashSet.)
+        visited-md (java.util.HashSet.)
+        structs (java.util.ArrayList.)
+        inc-type! (fn [t]
+                    (when (and (some? t) (.add visited-types t))
+                      (loop [wl [t]]
+                        (when (seq wl)
+                          (let [t (peek wl)
+                                _ (when (ir/named-type? t) (.add structs t))
+                                wl (reduce (fn [wl s] (if (.add visited-types s) (conj wl s) wl)) (pop wl) (reverse (subtypes t)))]
+                            (recur wl))))))
+        inc-attrs! (fn [as] (doseq [a as]
+                              (when (and (seq? a) (seq? (second a)) (= 'type (first (second a)))) (inc-type! (second (second a))))))
+        inc-value! (fn inc-value! [v]
+                     (letfn [(md-node! [n]
+                               (when (md-node? n)
+                                 (let [k (md-key n)]
+                                   (when (.add visited-md k)
+                                     (doseq [o (md-node-operands k)]
+                                       (cond (md-node? o) (md-node! o)
+                                             ;; ConstantAsMetadata (a local's LocalAsMetadata is not walked)
+                                             (= :value (:md o)) (inc-value! (:v o))))))))]
+                       (cond
+                         (not (map? v)) nil
+                         ;; MetadataAsValue: a node, a ValueAsMetadata's value
+                         (= :md (:k v)) (let [o (:node v)]
+                                          (cond (md-node? o) (md-node! o)
+                                                (= :value (:md o)) (inc-value! (:v o))))
+                         (= :md-node (:k v)) (md-node! (:node v))
+                         ;; not a Constant, or a GlobalValue
+                         (#{:local :global :asm :mlir-op} (:k v)) nil
+                         (.add visited-consts v)
+                         (do (inc-type! (:t v))
+                             (when (and (= :expr (:k v)) (= 'getelementptr (:op v))) (inc-type! (:src v)))
+                             (doseq [o (case (:k v) :expr (:args v) (:array :struct :vector) (:elts v) nil)] (inc-value! o))))))]
+    (doseq [g (:globals m)]
+      (inc-type! (:t g))
+      (when (:init g) (inc-value! (:init g))))
+    (doseq [a (:aliases m)]
+      (inc-type! (:t a))
+      (inc-value! (:aliasee a)))
+    (doseq [i (:ifuncs m)] (inc-type! (:t i)))
+    (doseq [f fns]
+      (inc-type! (list 'fn (:ret f) (vec (concat (:params f) (when (:varargs f) ['&])))))
+      ;; the function's AttributeList: its attributes, the return's, each parameter's
+      (inc-attrs! (concat (:fn-attrs f) (:ret-attrs f) (apply concat (:param-attrs f))))
+      (when (:personality f) (inc-value! (:personality f)))
+      (doseq [b (:blocks f)]
+        (let [records (java.util.ArrayList.)]
+          (doseq [i (:insts b)]
+            (if (:record i)
+              ;; a debug record belongs to the next instruction (getDbgRecordRange), walked after it
+              (.add records i)
+              (let [[form vs] (form-operands i)
+                    head (first form)]
+                (inc-type! (if (:void? i) 'void (:t i)))
+                (doseq [v vs :when (not= 'label (:t v))] (inc-value! v))
+                (when (#{'getelementptr 'alloca} head) (inc-type! (first (remove keyword? (rest form)))))
+                (when (#{'call 'invoke 'callbr} head)
+                  ;; CallBase's AttributeList: the call's attributes, the return's (:ret-attrs), each argument's ([T attrs... v])
+                  (let [opts (apply hash-map (drop-while (complement keyword?) (drop 3 form)))
+                        attrs (concat (:ret-attrs opts) (mapcat #(butlast (rest %)) (first (filter vector? (rest form)))))]
+                    (doseq [a attrs]
+                      (when (and (seq? a) (type-attr-keys (first a))) (inc-type! (second a))))))
+                (doseq [[k node] (sorted-attachments (:md i)) :when (not= "!dbg" k)] (inc-value! {:k :md-node :node node}))
+                (doseq [r records]
+                  (when-let [d (:dbg r)] (inc-value! (replaced (:repl r) (:v d)))))
+                (.clear records)))))))
+    (doseq [[_ nodes] named-md, n nodes] (inc-value! {:k :md-node :node n}))
+    (vec structs)))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; The module
 
 (defn- dso-local-printed?
@@ -339,11 +449,22 @@
         (text! s "\n")
         (simple-form! s (list 'llvm/module-asm (str/join "\n" (:asm m))) "\n"
                       (str "module asm\n" (str/join "\n" (map #(str "    \"" (esc %) "\"") (:asm m))))))
-      (when (seq (:order (:named-types m)))
-        (text! s "\n")
-        ;; printTypeIdentities: the numbered (unnamed identified) types, then the named ones
-        (doseq [nm (sort-by #(if (:anon (get (:named-types m) %)) 0 1) (:order (:named-types m))) :let [d (get (:named-types m) nm)]]
-          (simple-form! s (list 'llvm/type nm (if (:opaque d) 'opaque (apply list (if (:packed d) 'packed 'struct) (:body d)))) "\n")))
+      ;; printTypeIdentities: the numbered (unnamed identified) types, then the named ones, as TypePrinting::incorporateTypes
+      ;; keeps TypeFinder's list: the types the module uses, in the order the finder meets them (the creation order under the
+      ;; broken rule :type-order, with the unused ones)
+      (let [nt (:named-types m)
+            found (if (ir/*broken* :type-order)
+                    (sort-by #(if (:anon (get nt %)) 0 1) (:order nt))
+                    (find-struct-types m fns named))
+            numbered (filterv #(:anon (get nt %)) found)
+            order (concat numbered (remove #(:anon (get nt %)) found))]
+        ;; the unnamed ones are numbered when created (ir/anonymous-struct!): a number TypePrinting would give otherwise is refused
+        (when-not (= numbered (mapv #(symbol (str "%" %)) (range (count numbered))))
+          (ir/refuse (str "unnamed struct types the module uses in another order than their numbers: " (str/join " " numbered))))
+        (when (seq order)
+          (text! s "\n")
+          (doseq [nm order :let [d (get nt nm)]]
+            (simple-form! s (list 'llvm/type nm (if (:opaque d) 'opaque (apply list (if (:packed d) 'packed 'struct) (:body d)))) "\n"))))
       ;; AssemblyWriter's Comdats: a SetVector of the comdats the global objects use (the functions, then the global
       ;; variables), in their first use's order; a comdat no global object uses is not printed
       (let [kinds (into {} (:comdats m))
