@@ -2128,6 +2128,14 @@ covers what.
   `mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp` (`parseCustomDirectiveOperands` through
   `printCustomDirectiveOptionalOperandRef`), and `format.ae` the transformer `getGetValueTypeOpValueType` of
   `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp`; from the same pin, under the same licence.
+  Since queue 633's D-format5 (doc/mlir/FORMAT.md, "D-format5") also `arbace/repr/mlir/ops/verify_acc.ae` (`arbace.repr.mlir.ops.verify-acc`:
+  the `verify()` of LoopOp, UpdateOp, WaitOp, ExitDataOp and EnterDataOp with their helpers, `mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp`,
+  the DeviceType enum's order of `mlir/include/mlir/Dialect/OpenACC/OpenACCOps.td`) and `arbace/repr/mlir/ops/verify_tier2.ae`
+  (`arbace.repr.mlir.ops.verify-tier2`: SubgroupReduceOp::verify and verifyReduceOpAndType of `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`,
+  ConstantOp::verify and verifyConstantType, FuncOp::verifyType and verifyBody of `mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp`,
+  verifyTrait of `mlir/include/mlir/Interfaces/FunctionInterfaces.h`, verifySparseLoopOp of
+  `mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp`), and the messages of `test/mlir/format-cases.edn`'s D-format5 cases;
+  from the same pin, under the same licence; written by hand.
 - `arbace/repr/mlir.ae` and `arbace/repr/mlir/` (`arbace.repr.mlir`, `.lex`, `.affine`, `.builtin`, `.generic`, `.print`, `.full`: repr/mlir's
   reader and printer, doc/mlir/SPEC.md, ML3), `test/mlir/read_judge.ae` and `test/mlir/read-samples.mlir`: `lex.ae` follows
   `mlir/lib/AsmParser/Lexer.cpp`, `Token.cpp` and `TokenKinds.def` (the tokens, keywords, string escapes, `{-#`/`#-}`) and
