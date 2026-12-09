@@ -427,8 +427,15 @@ the forwarders will be stubs.
 ## The manifest
 
 `go/arbace/jrt/manifest.edn` (§9.1) is **derived**, not hand-kept. `test/jrt/manifest.ae`
-reflects on each hand-written class of the running JDK 26 and computes every member's §4.4 Go
-name. A member is in the manifest when jrt's forms define that name, or `Impl_` of it, or the
+reads each hand-written class of JDK 26 and computes every member's §4.4 Go name. Its source
+of classes is one of two (JBS56, JAVA-BASE-SURVEY.md, "As built: JB5"):
+
+- the running JDK by reflection, on the frozen JVM (`bin/jrt manifest`, `test/jrt/manifest_jvm.ae`);
+  this also records HotSpot's `getMethods` order of the overloads, `test/jrt/manifest-order.edn`;
+- java.base's class files in `jdk/platform/java.base.decls` with that recorded order, on the
+  tools' host (`bin/jrt manifest --api`, `test/jrt/manifest_api.ae`).
+
+Both give the same files. A member is in the manifest when jrt's forms define that name, or `Impl_` of it, or the
 member is promotable. The manifest records:
 
 - the class's flags and superclass;

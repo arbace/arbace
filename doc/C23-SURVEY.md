@@ -6768,3 +6768,76 @@ deferred (test/reap/matrix.edn), in repr/c and the dg check (queue 522 owns crt,
   and c-roundtrip's torture-compile, quickjs and sqlite parts run on the gate's executable (`env ARBACE_HOST_EXE="$GATE_EXE"`, `:needs
   [go-build]`, `:hosts [:prog ...]`), their records from such runs; (b) wait for the next re-seed, whose stage 0 embeds repr/c
   compiled; (c) by design. *Recommended: (a)*, the compiled repr/c C9 made, as c-check already runs ci on the gate's executable.
+
+
+## As built: kernel-demo K1 (2026-12-07, branch `kernel-k1-1207` from mac/n3-1206 `24aeb29ac`)
+
+The kernel demo's K1 (doc/KERNEL-DEMO-SURVEY.md on `kernel-demo-survey-1207`, §8; KDS12 (a)): repr/c reads every C translation
+unit of the minimal Linux 7.3.8 kernel from gcc's `-E` output, prints it back, and the kernel built from the printed C boots as the
+original. Arbace's side is general GNU C, each fix with a fixture of `test/c/c23/` (gnu_*.c, their mode from dg-options); the
+kernel's side (the driver, the results) is the demo repository's (`/root/kernel-demo`, branch `k1-print-proof`).
+
+### Built
+
+- **`__typeof_unqual__` and `__typeof_unqual`** (parse.ae's default keywords): keywords in every mode, as gcc's c-parser
+  (RID_TYPEOF_UNQUAL, D_CONLY); before, only C23's `typeof_unqual` was one, and gnu11 read them as identifiers. Fixtures
+  gnu_typeof_unqual_{gnu11,c11,gnu89}.c.
+- **`__auto_type` among the specifiers** (parse.ae's declaration-specifiers, TypeSpecifierAutoType; convert.ae's auto-typed;
+  print.ae's
+  var-str; check.ae): `const __auto_type x = e`, `static __auto_type`, `__auto_type const`, as gcc's c_parser_declspecs takes
+  RID_AUTO_TYPE; cc's DeclarationAuto stays the plain `__auto_type x = e`. The form is the same `c/var` with `:c/auto-type`, its
+  qualifiers `:c/auto-quals`, which the checker applies to the initializer's type. Fixture gnu_auto_type_quals.c.
+  `for (__auto_type i = 0; ...)` (the kernel's scoped_masked_user_access, fs/readdir.c, fs/file_table.c): a for's declaration
+  (iteration-statement's test), as gcc's c_parser_for_statement takes declaration specifiers there; it was read as an expression
+  and refused. Fixture gnu_kernel_constructs.c's sum_auto.
+- **A plain character constant under `-funsigned-char`** (convert.ae's char-literal, the read's `:unsigned-char` from the file's
+  options): `'\377'` is 255 there, as gcc's cpp_interpret_charconst gives it; it was -1 whatever the options, so the kernel's
+  n_tty.c (`c == '\377'` on a u8, the kernel built with -funsigned-char since 6.2) printed `c == -1`, always false: the one object
+  the run found differing in code (n_tty_receive_char's PARMRK doubling folded away).
+- **Extended asm as SPEC §7.9's form** (CS76 (b), KDS12 (a); convert.ae's asm-form, print.ae's asm-str): `(c/asm "template" :outputs
+  [...] :inputs [...] :clobbers [...] :goto [...])`, the qualifiers `^:volatile ^:inline ^:goto`, each section the statement writes
+  kept (empty or not), operands `[constraint expr]` or `[[name] constraint expr]`; printed with GNU's spellings in `:lines`, `:full`
+  byte for byte as before. ci's builder and checker take the form (the builder parses its operand grammar on asm-str's text, as it
+  did on the tokens' text; the checker's register-operand check reads the operands). Fixture gnu_asm_extended.c (basic, outputs,
+  inputs, named operands, clobbers, goto with and without outputs, inline, empty sections, file scope).
+- **An empty member declaration** (`struct { void *lock; ; }`, the kernel's DEFINE_LOCK_GUARD_0): no member, as gcc's tree;
+  it was read as an implicit int and printed `int int;`. **An enum's attributes after its braces** (`enum e { A } __attribute__((
+  __packed__));`, the declaration's :c/type-attrs) printed after the body; they were dropped. **Line markers** printed as cpp
+  spells them (`# 0 "file.c"`): gcc's `-fpreprocessed` takes the main file's name (the object's FILE symbol) from a first line
+  `# N "name"` only so spelled (libcpp's read_original_filename). Fixture gnu_kernel_constructs.c.
+- **The directives' placing by binary search** (convert.ae's main-index, main-after): a list's ordered main-file items indexed once
+  by owner; a `.i` file's thousands of line markers each scanned its thousands of top-level items (lib/cmdline.c's 415 KB:
+  convert 28.6 s to about 8 s on stage 0, evaluated; init/calibrate.c's 900 KB: 96 s to about 30 s).
+- **`bin/repr-c reprint`** (rtcheck.ae): files read once in mode `:full`, printed back in both modes, `--reread` the `:lines`
+  print read again (level 1); one TSV line a file.
+
+### C's checks, unchanged
+
+`bin/repr-c check --c23` (the essential c-c23): 68 files, 65 pass, 3 expected failures (musl-1.2.6), 0 failing; with
+`ARBACE_C_TARGET=gcc ARBACE_C_JUDGE=gcc --oracle` the five gnu_*.c's objects equal too. The round trip (levels 1-2) and the tree
+check (`--no-mutants`) per corpus, every run exit 0, no new known entry: the corpora's round trips equal or known as before but
+two classes of the evaluated host (stage 0 evaluates a changed namespace from the checkout): torture-compile's limits-externdecl.c
+(and, under the host's load, gcc-c23's c23-binary-constants-1.c: 153 s on the base's compiled repr/c, 157 s with the branch's
+forms) past the evaluated read's 120 s budget (`eval-limits`), and torture-compile's
+limits-{pointer,exprparen,declparen,structnest}.c a stack overflow in the tree check, which the base's compiled parse on stage 0
+shares (their recorded passes are a compiled host's); c-dg-essential 92 of 92, c-check-essential and c-aot-essential pass
+(compcert/fft.c past its time under load, passing alone), `bin/ci repl-session` and c2j-check (27 sources) pass.
+
+### The kernel
+
+539 of 539 vmlinux units (gcc `-E` with each unit's Kbuild command) read, printed in `:full` byte for byte, and their `:lines`
+print compiled by the unit's own command and objtool step to the reference's object byte for byte; the 539 printed objects linked
+by Kbuild's own steps (3 recompiled, none a printed object): vmlinux, bzImage and System.map equal to the reference's; booted
+twice by the reference VMM: 128 of 129 lines byte for byte, the 129th the kvm-clock sched offset (KDS6's timing class),
+`bin/judge-boot` passing; the controls (a constant changed in lib/bcd.c's print, bcd's print compiled as lib/ctype.o) each giving
+another object. The demo's driver and records on `/root/kernel-demo`'s branch `k1-print-proof` (`b148736`), not merged. About
+80-180 s a unit on stage 0 with a run-time overlay of the branch's changed forms, one unit at a time under the heavy lock (8 GiB):
+about 14 hours.
+
+### Proposals
+
+KDS20 a compiled host for K1-scale reads (stage 0 evaluates the branch's changed repr/c; a re-seed or the gate's build makes the
+reads about twice as fast); KDS21 header units or a parse cache across units (each unit reads the same ~2 MB of headers again: the
+lever for K2's budget, CS30 (a)); KDS22 ci's checker over the kernel's units (K1 read and printed, did not check); KDS23 stage 0's
+stack for deep nesting (torture-compile's limits-* overflow the compiled parse too); KDS24 the boot-level mutant (a printed unit's
+constant changed must change the transcript), beside the object-level controls.

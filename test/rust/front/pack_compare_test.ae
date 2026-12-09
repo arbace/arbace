@@ -8,7 +8,7 @@
   (:require [arbace.rust.front.build-run :as br] [arbace.rust.front.passes :as passes] [arbace.rust.front.mono :as mono]
             [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.resolve :as resolve]
             [arbace.rust.back.codegen :as cg] [arbace.rust.back.check :as chk] [arbace.rust.front.lib-unit :as lu]
-            [arbace.rust.front.core-check :as cc] [arbace.rust.front.build :as build]))
+            [arbace.rust.front.core-check :as cc] [arbace.rust.front.build :as build] [arbace.rust.front.cargo-meta :as cm]))
 
 ;; C1's drop glue (doc/rust/FRONTEND-SURVEY.md, "C1's drop glue"): codegen's drop terminators as rustc writes them, each body's
 ;; LLVM forms against std's IR's (the pinned build, test/rust/runtime/ir.sha256), after RF3's normalizer
@@ -616,6 +616,17 @@
              (ev 1 lay) {:bytes [16 0 0 0 0 0 0 0] :relocs [[0 "alloc7"]]})
       (check "600k (vectors): &(*p).0, the pointer at 0"
              (ev 0 lay) {:bytes [0 0 0 0 0 0 0 0] :relocs [[0 "alloc7"]]})
+      ;; queue 600k (vectors' locs 2798/2801): PostAnalysisNormalize's revealed function constant keeps the operand's metadata, the
+      ;; call's :call-span (the export's :call-loc): Map::fold's `self.iter.fold(init, map_fold(self.f, g))`, whose closure argument
+      ;; is map_fold's opaque type
+      (let [op [:opaque [] 7 []]
+            f (with-meta (list 'const "core::mem::drop::<impl Sized>" (with-meta '(ty "x" (fndef)) {:tc [:fndef "core::mem::drop" [op]]}) '(zst))
+                         {:call-span [3 5]})
+            body {:local-tys [[:tuple []]] :locals [{:ty '(ty "()" (tuple))}]
+                  :blocks [{:cleanup false :stmts [] :term (list 'call f [] '(place 0) 1 '(continue))} {:cleanup false :stmts [] :term '(return)}]}
+            g (second (:term (first (:blocks (binding [passes/*opaque-cache* (atom {op [:uint "u8"]})] (passes/post-analysis-normalize body))))))]
+        (check "600k (vectors): a call's function constant revealed (its opaque argument u8), its :call-span kept"
+               [(:tc (meta (nth g 2))) (:call-span (meta g))] [[:fndef "core::mem::drop" [[:uint "u8"]]] [3 5]]))
       (check "600k (vectors) negative: the pointee's layout unknown: refused"
              (ev 1 (fn [_] (throw (ex-info "no layout" {})))) "promoted: a borrowed field without its pointee's layout"))
     ;; queue 600e (threads' census): a closure's unique capture of `_1` (ours `&uniq`, MutBorrowKind::ClosureCapture) against
@@ -744,6 +755,452 @@
         (check "negative: the parent's path with its arguments appended (464's text) is not rustc's"
                (let [[pp seg] (c/lib-closure-path (cl "alloc::raw_vec::{impl#7}::finish_grow::{closure#0}" g))] (= (str pp "<std::alloc::Global>::" seg) "alloc::raw_vec::RawVecInner::finish_grow::{closure#0}"))
                false)))
+    ;; queue 600k (s31b): another crate's opaque output's elided `'_` (its bounds' region the interface writes `'_`) printed as the
+    ;; region elision gives it, at the opaque type's argument, and a bound's own binder named past the signature's named regions
+    ;; alone (rustc's used_region_names, *binder-names*): hashbrown's make_hasher in HashMap::reserve's call
+    (let [sd {:lang {"fn" "core::ops::function::Fn" "fn_mut" "core::ops::function::FnMut" "fn_once" "core::ops::function::FnOnce"
+                     "sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized"}
+              :kinds {"h" "Mod" "h::map" "Mod" "h::map::make_hasher" "Fn" "h::raw" "Mod" "h::raw::prep" "Fn"}}
+          fnb (fn [arg] (list 'trait "core::ops::function::FnMut" (list '(param -2 "impl") (list 'tuple [arg]))))
+          si {:fns {"h::map::make_hasher" {:generics '[(type "Q") (type "V") (type "S")] :parent-count 0 :has-self false :predicates []
+                                           :inputs '[(ref "'^#0" false (param 2 "S"))]
+                                           :output '(opaque "h::map::make_hasher::{opaque#0}" [(param 0 "Q") (param 1 "V") (param 2 "S") (lt "'^#0")])
+                                           :variadic false :safety "Safe" :abi "\"Rust\""}
+                    ;; (9c32d7158's case: prepare_resize's named 'a, its `&self` anonymous)
+                    "h::raw::prep" {:generics '[(type "A")] :parent-count 0 :has-self false :predicates []
+                                    :inputs '[(ref "'^#1" false (adt "h::raw::Inner" [])) (ref "'^'a" false (param 0 "A"))]
+                                    :output '(opaque "h::raw::prep::{opaque#0}" [(param 0 "A") (lt "'^#0")])
+                                    :variadic false :safety "Safe" :abi "\"Rust\""}}
+              :opaques {"h::map::make_hasher::{opaque#0}"
+                        '[(trait "core::marker::Sized" [(param -2 "impl")])
+                          (trait "core::ops::function::Fn" [(param -2 "impl") (tuple [(ref "'^#0" false (tuple [(param 0 "Q") (param 1 "V")]))])])
+                          (proj "core::ops::function::FnOnce::Output" [(param -2 "impl") (tuple [(ref "'^#0" false (tuple [(param 0 "Q") (param 1 "V")]))])] (prim "u64"))
+                          (type-outlives (param -2 "impl") "'_")]
+                        "h::raw::prep::{opaque#0}"
+                        '[(trait "core::marker::Sized" [(param -2 "impl")])
+                          (trait "core::ops::function::FnMut" [(param -2 "impl") (tuple [(ref "'^#0" true (adt "h::raw::Inner" []))])])
+                          (proj "core::ops::function::FnOnce::Output" [(param -2 "impl") (tuple [(ref "'^#0" true (adt "h::raw::Inner" []))])] (tuple []))
+                          (type-outlives (param -2 "impl") "'a")]}
+              :adts {"s::hash::RandomState" {:generics []} "h::raw::Inner" {:generics []} "h::alloc::Global" {:generics []}}}
+          mh [:fndef "h::map::make_hasher" [[:uint "u32"] [:tuple []] [:adt "s::hash::RandomState" []]]]
+          pr (fn [t] (binding [c/*in-value* false c/*erased-regions* true] (c/print-ty t)))]
+      (binding [c/*si* si c/*std* sd]
+        (check "make_hasher's fn item type: rustc's text, `+ 'a` the signature's 'a, the Fn bound's binder 'a again"
+               (pr mh)
+               "for<'a> fn(&'a s::hash::RandomState) -> impl for<'a> Fn(&'a (u32, ())) -> u64 + 'a {h::map::make_hasher::<u32, (), s::hash::RandomState>}")
+        (check "the elided region: the opaque type's argument the inputs' one region is"
+               (c/ext-opaque-elided "h::map::make_hasher::{opaque#0}" [[:uint "u32"] [:tuple []] [:adt "s::hash::RandomState" []] [:re-bound "'a" :late]])
+               [:re-bound "'a" :late])
+        (check "9c32d7158's named 'a unchanged: `for<'b, 'a>`, the bound's binder 'b past the signature's named 'a"
+               (pr [:fndef "h::raw::prep" [[:adt "h::alloc::Global" []]]])
+               "for<'b, 'a> fn(&'b h::raw::Inner, &'a h::alloc::Global) -> impl for<'b> FnMut(&'b mut h::raw::Inner) + 'a {h::raw::prep::<h::alloc::Global>}")
+        (check "negative: an opaque type whose arguments lack the elided region gives none (its bound printed `'_` as before)"
+               (binding [c/*si* (assoc-in si [:fns "h::map::make_hasher" :output] '(opaque "h::map::make_hasher::{opaque#0}" [(param 0 "Q") (param 1 "V") (param 2 "S")]))]
+                 (c/ext-opaque-elided "h::map::make_hasher::{opaque#0}" [[:uint "u32"] [:tuple []] [:adt "s::hash::RandomState" []]]))
+               nil)
+        (check "negative: the old text (`+ '_`, 600g's s31b vectors census) is not rustc's"
+               (= (pr mh) "for<'a> fn(&'a s::hash::RandomState) -> impl for<'a> Fn(&'a (u32, ())) -> u64 + '_ {h::map::make_hasher::<u32, (), s::hash::RandomState>}")
+               false)))
+    ;; queue 600j (the host's review batch H, 3): ext-opaque-elided's region by rustc_resolve's elision (late.rs'
+    ;; resolve_fn_params): a `'static` input, a trait object's own region no candidate, a `self` receiver deciding alone
+    ;; (find_lifetime_for_self), two parameters with regions failing; the host's el.rs, compiled by the pinned rustc
+    (let [sd {:lang {"fn" "core::ops::function::Fn" "fn_mut" "core::ops::function::FnMut" "fn_once" "core::ops::function::FnOnce"
+                     "sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized"}
+              :kinds {"x" "Mod" "x::h" "Fn" "x::g" "Fn" "x::k" "Fn" "x::q" "Fn" "x::Foo" "Struct" "x::Bx" "Struct" "x::{impl#0}" "Impl"
+                      "x::{impl#0}::m" "AssocFn" "x::{impl#0}::b" "AssocFn"}}
+          u8t '(prim "u8")
+          fnb '[(trait "core::marker::Sized" [(param -2 "impl")])
+                (trait "core::ops::function::Fn" [(param -2 "impl") (tuple [])])
+                (proj "core::ops::function::FnOnce::Output" [(param -2 "impl") (tuple [])] (prim "u8"))
+                (type-outlives (param -2 "impl") "'_")]
+          fnd (fn [ins oargs] {:generics [] :parent-count 0 :has-self false :predicates [] :inputs ins :variadic false :safety "Safe" :abi "\"Rust\""
+                               :output oargs})
+          dynf '(dyn (trait "core::ops::function::Fn" [(tuple [])]) [(proj "core::ops::function::FnOnce::Output" [(tuple [])] (tuple []))] [] "'static")
+          foo '(adt "x::Foo" [(lt "'x")])
+          si {:fns {"x::h" (fnd [(list 'ref "'static" false u8t)] '(opaque "x::h::{opaque#0}" []))
+                    "x::g" (fnd [(list 'adt "x::Bx" [dynf]) (list 'ref "'^#0" false u8t)] '(opaque "x::g::{opaque#0}" [(lt "'^#0")]))
+                    "x::k" (fnd [(list 'ref "'^#0" false u8t) (list 'ref "'^#1" false u8t)] '(opaque "x::k::{opaque#0}" [(lt "'^#0") (lt "'^#1")]))
+                    "x::q" (fnd [(list 'fnptr [(list 'ref "'^^#0" false u8t)] '(tuple [])) (list 'ref "'^#0" false u8t)] '(opaque "x::q::{opaque#0}" [(lt "'^#0")]))
+                    "x::{impl#0}::m" (assoc (fnd [(list 'ref "'^#0" false foo) (list 'ref "'^#1" false u8t)] '(opaque "x::{impl#0}::m::{opaque#0}" [(lt "'x") (lt "'^#0") (lt "'^#1")]))
+                                            :parent-count 1)
+                    "x::{impl#0}::b" (assoc (fnd [(list 'adt "x::Bx" [foo]) (list 'ref "'^#0" false u8t)] '(opaque "x::{impl#0}::b::{opaque#0}" [(lt "'x") (lt "'^#0")]))
+                                            :parent-count 1)}
+              :impls {"x::{impl#0}" {:trait nil :self foo :generics '[(lifetime "'x")] :parent-count 0}}
+              :opaques (into {} (for [o ["x::h" "x::g" "x::k" "x::q" "x::{impl#0}::m" "x::{impl#0}::b"]] [(str o "::{opaque#0}") fnb]))
+              :adts {"x::Foo" {:generics '[(lifetime "'x")]} "x::Bx" {:generics '[(type "T")]}}}
+          a [:re-bound "'a" :late] b [:re-bound "'b" :late] x [:re-early 0 "'x"]
+          el (fn [o args] (binding [c/*si* si c/*std* sd] (c/ext-opaque-elided o args)))]
+      (check "600j elision: a 'static input: 'static, though the opaque type has no argument for it (el.rs' h)"
+             (el "x::h::{opaque#0}" []) [:re-static])
+      (check "600j elision: h's fn item type, rustc's `+ 'static`"
+             (binding [c/*si* si c/*std* sd c/*in-value* false c/*erased-regions* true] (c/print-ty [:fndef "x::h" []]))
+             "fn(&'static u8) -> impl Fn() -> u8 + 'static {x::h}")
+      (check "600j elision: a trait object's own region is no candidate: the reference's (el.rs' g, `Box<dyn Fn()>, &u8`)"
+             (el "x::g::{opaque#0}" [a]) a)
+      (check "600j elision: a fn pointer's own region is no candidate"
+             (el "x::q::{opaque#0}" [a]) a)
+      (check "600j elision: &self decides alone, the receiver's reference (not the impl's 'x, nor the later &u8)"
+             (el "x::{impl#0}::m::{opaque#0}" [x a b]) a)
+      (check "600j elision: self: Box<Self> gives none, the later parameter decides"
+             (el "x::{impl#0}::b::{opaque#0}" [x a]) a)
+      (check "600j negative: two parameters with regions: elision fails (rustc's error), none"
+             (el "x::k::{opaque#0}" [a b]) nil)
+      (check "600j negative: the old rule took Box<Self>'s 'x (the first input's first region)"
+             (= x (el "x::{impl#0}::b::{opaque#0}" [x a])) false))
+    ;; queue 600j (the host's review batch I, 3 and 4; its rvi3.rs, rvi4.rs, compiled by the pinned rustc): the receiver rule only
+    ;; for a function with a `self` parameter (late.rs:2559's has_self: the interface's :self-param, false for an impl's associated
+    ;; function without one), and a trait object's own region a candidate when written (`+ '_`, `+ 'b`), not its default
+    (let [sd {:lang {"fn" "core::ops::function::Fn" "fn_mut" "core::ops::function::FnMut" "fn_once" "core::ops::function::FnOnce"
+                     "sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized"}
+              :kinds {"x" "Mod" "x::g2" "Fn" "x::g3" "Fn" "x::g4" "Fn" "x::g5" "Fn" "x::g6" "Fn" "x::Foo" "Struct" "x::Bx" "Struct"
+                      "x::{impl#0}" "Impl" "x::{impl#0}::mk" "AssocFn" "x::{impl#0}::mk3" "AssocFn" "x::{impl#0}::mkh" "AssocFn"
+                      "x::{impl#0}::b2" "AssocFn"}}
+          u8t '(prim "u8")
+          fnb '[(trait "core::marker::Sized" [(param -2 "impl")])
+                (trait "core::ops::function::Fn" [(param -2 "impl") (tuple [])])
+                (proj "core::ops::function::FnOnce::Output" [(param -2 "impl") (tuple [])] (prim "u8"))
+                (type-outlives (param -2 "impl") "'_")]
+          fnd (fn [ins oargs] {:generics [] :parent-count 0 :has-self false :predicates [] :inputs ins :variadic false :safety "Safe" :abi "\"Rust\""
+                               :output oargs})
+          dynf (fn [r] (list 'dyn '(trait "core::ops::function::Fn" [(tuple [])]) '[(proj "core::ops::function::FnOnce::Output" [(tuple [])] (tuple []))] [] r))
+          foo '(adt "x::Foo" [(lt "'x")])
+          foo0 '(adt "x::Foo" [(lt "'^#0")])
+          imp (fn [ins oargs & [sp]] (cond-> (assoc (fnd ins oargs) :parent-count 1) (some? sp) (assoc :self-param sp)))
+          fns {"x::{impl#0}::mk" (imp [foo0] '(opaque "x::{impl#0}::mk::{opaque#0}" [(lt "'x") (lt "'^#0")]) false)
+               "x::{impl#0}::mk3" (imp [(list 'adt "x::Bx" [foo0])] '(opaque "x::{impl#0}::mk3::{opaque#0}" [(lt "'x") (lt "'^#0")]) false)
+               "x::{impl#0}::mkh" (imp [foo0] '(opaque "x::{impl#0}::mkh::{opaque#0}" [(lt "'x") (lt "'^#0")]))
+               "x::{impl#0}::b2" (imp [(list 'adt "x::Bx" [foo]) (list 'ref "'^#0" false u8t)] '(opaque "x::{impl#0}::b2::{opaque#0}" [(lt "'x") (lt "'^#0")]) false)
+               "x::g2" (fnd [(list 'adt "x::Bx" [(dynf "'^#0")])] '(opaque "x::g2::{opaque#0}" [(lt "'^#0")]))
+               "x::g3" (fnd [(list 'adt "x::Bx" [(dynf "'^b")])] '(opaque "x::g3::{opaque#0}" [(lt "'^b")]))
+               "x::g4" (fnd [(list 'adt "x::Bx" [(dynf "'^#0")]) (list 'ref "'^#1" false u8t)] '(opaque "x::g4::{opaque#0}" [(lt "'^#0") (lt "'^#1")]))
+               "x::g5" (fnd [(list 'ref "'^#0" false (dynf "'_"))] '(opaque "x::g5::{opaque#0}" [(lt "'^#0")]))
+               "x::g6" (fnd [(list 'adt "x::Bx" [(dynf "'static")]) (list 'ref "'^#0" false u8t)] '(opaque "x::g6::{opaque#0}" [(lt "'^#0")]))}
+          si {:fns fns
+              :impls {"x::{impl#0}" {:trait nil :self foo :generics '[(lifetime "'x")] :parent-count 0}}
+              :opaques (into {} (for [o (keys fns)] [(str o "::{opaque#0}") fnb]))
+              :adts {"x::Foo" {:generics '[(lifetime "'x")]} "x::Bx" {:generics '[(type "T")]}}}
+          a [:re-bound "'a" :late] b [:re-bound "'b" :late] x [:re-early 0 "'x"]
+          el (fn [o args] (binding [c/*si* si c/*std* sd] (c/ext-opaque-elided o args)))]
+      (check "600j elision (batch I, 3): `fn mk(a: Foo<'_>)` of `impl<'x> Foo<'x>`, no self parameter: its parameter's region, rustc's `+ 'a`"
+             (el "x::{impl#0}::mk::{opaque#0}" [x a]) a)
+      (check "600j elision (batch I, 3): `fn mk3(a: Box<Foo<'_>>)`, no self parameter: its parameter's region"
+             (el "x::{impl#0}::mk3::{opaque#0}" [x a]) a)
+      (check "600j elision (batch I, 3) control: mk where the interface says nothing (the helper's): the first input holding Self, a receiver as before, none"
+             (el "x::{impl#0}::mkh::{opaque#0}" [x a]) nil)
+      (check "600j elision (batch I, 3) negative: `fn b2(a: Box<Foo<'x>>, x: &u8)`, no self parameter: two parameters with regions, none (rustc's error)"
+             (el "x::{impl#0}::b2::{opaque#0}" [x a]) nil)
+      (check "600j elision (batch I, 4): `Box<dyn Fn() + '_>`, the object's written region: rustc's `+ 'a`"
+             (el "x::g2::{opaque#0}" [a]) a)
+      (check "600j elision (batch I, 4): `g3<'b>(b: Box<dyn Fn() + 'b>)`: rustc's `+ 'b`"
+             (el "x::g3::{opaque#0}" [b]) b)
+      (check "600j elision (batch I, 4): g2's fn item type, rustc's `+ 'a` (the object's trait by its path: this fake crate has no names)"
+             (binding [c/*si* si c/*std* sd c/*in-value* false c/*erased-regions* true] (c/print-ty [:fndef "x::g2" []]))
+             "for<'a> fn(x::Bx<(dyn core::ops::function::Fn() + 'a)>) -> impl Fn() -> u8 + 'a {x::g2}")
+      (check "600j elision (batch I, 4) negative: `Box<dyn Fn() + '_>, &u8`: two parameters with regions, none (rustc's error)"
+             (el "x::g4::{opaque#0}" [a b]) nil)
+      (check "600j elision (batch I, 4) control: `&dyn Fn()`, its default the reference's region: one candidate"
+             (el "x::g5::{opaque#0}" [a]) a)
+      (check "600j elision (batch I, 4) control: `Box<dyn Fn()>` (its default 'static, no candidate), &u8: the reference's"
+             (el "x::g6::{opaque#0}" [a]) a))
+
+    ;; queue 600l (slice 33b, the host's review batch H): Fn sugar's binders as rustc 1.100.1's MIR text prints them (pa1.rs,
+    ;; pa2.rs, RUSTC_BOOTSTRAP's -Zdump-mir=built): a trait object's output its projection's term outside the principal's binder
+    ;; (an anonymous bound region elided, a named one by its name); an opaque type's Fn bound its inputs in the bound's binder,
+    ;; its output in one of its own; a local's opaque type keeping the bound's binder through typeck's erasure; an enclosing
+    ;; signature's binder leaving the bound's regions to it; an erased print's binder names past the printed names alone
+    (let [sd {:lang {"fn" "core::ops::function::Fn" "fn_mut" "core::ops::function::FnMut" "fn_once" "core::ops::function::FnOnce"
+                     "sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized"}
+              :kinds {}}
+          pr (fn [t] (binding [c/*si* {} c/*std* sd c/*in-value* false c/*erased-regions* true] (c/print-ty t)))
+          u8t [:uint "u8"] F "core::ops::function::Fn"
+          dyn-fn (fn [ins out] [:dyn {:principal [F [[:tuple ins]]] :projections [["core::ops::function::FnOnce::Output" [[:tuple ins]] out]] :autos []} [:re-erased]])
+          opq (fn [ins out] [:opaque [[:trait ["core::marker::Sized" [[:param -2 "impl"]]]]
+                                      [:trait [F [[:param -2 "impl"] [:tuple ins]]]]
+                                      [:proj "core::ops::function::FnOnce::Output" [[:param -2 "impl"] [:tuple ins]] out]
+                                      [:type-outlives [:param -2 "impl"] [:re-erased]]] 7 []])
+          ra [:re-bound nil 1]]
+      (check "batch H (b): `&dyn Fn(&u8) -> &u8`, the output's anonymous region elided (rustc's first/use_first)"
+             [(pr [:ref [:re-erased] false (dyn-fn [[:ref ra false u8t]] [:ref ra false u8t])])
+              (pr [:ref [:re-erased] false (dyn-fn [[:ref [:re-bound nil :inner 0] false u8t]] [:ref [:re-bound nil :inner 0] false u8t])])]
+             [(str "&dyn for<'a> " F "(&'a u8) -> &u8") (str "&dyn for<'a> " F "(&'a u8) -> &u8")])
+      (check "batch H (b): an ADT's argument `'_`, a named one by its name, a written 'a with an anonymous input"
+             [(pr (dyn-fn [[:ref ra false [:slice u8t]]] [:adt "core::slice::iter::Iter" [ra u8t]]))
+              (pr (dyn-fn [[:ref [:re-bound "'q" :inner] false u8t]] [:ref [:re-bound "'q" :inner] false u8t]))
+              (pr (dyn-fn [[:ref [:re-bound "'a" :for] false u8t] [:ref ra false [:uint "u16"]]] [:tuple [[:ref [:re-bound "'a" :for] false u8t] u8t]]))]
+             [(str "dyn for<'a> " F "(&'a [u8]) -> core::slice::iter::Iter<'_, u8>") (str "dyn for<'q> " F "(&'q u8) -> &'q u8")
+              (str "dyn for<'a, 'b> " F "(&'a u8, &'b u16) -> (&'a u8, u8)")])
+      (check "batch H (a): an opaque type's Fn bound in its binder, the output in its own"
+             [(pr (opq [[:ref ra false [:param 0 "K"]]] [:bool])) (pr (opq [[:ref ra false u8t]] [:ref ra false u8t]))]
+             ["impl for<'a> Fn(&'a K) -> bool + '_" "impl for<'a> Fn(&'a u8) -> for<'a> &'a u8 + '_"])
+      (check "batch H (a): typeck's erasure keeps an opaque type's Fn binder (fn-sugar-binder's :inner), the local printed rustc's"
+             (let [e (#'tc/erase (opq [[:ref ra false [:param 0 "K"]]] [:bool]))]
+               [(get-in e [1 1 1 1 1 1 0 1]) (pr e)])
+             [[:re-bound nil :inner 0] "impl for<'a> Fn(&'a K) -> bool + '_"])
+      (check "negative: the bound's region erased (typeck before) prints no binder; a trait object's output named was printed"
+             [(pr (opq [[:ref [:re-erased] false [:param 0 "K"]]] [:bool]))
+              (= (pr (dyn-fn [[:ref ra false u8t]] [:ref ra false u8t])) (str "dyn for<'a> " F "(&'a u8) -> &'a u8"))]
+             ["impl Fn(&K) -> bool + '_" false])
+      (check "batch H (a): a bound's written `for<'y>` by its name, in the output's binder too (pa1's ek2), collect's and erased"
+             (let [y [:re-bound "'y" :for] t (opq [[:ref y false u8t] [:ref ra false u8t]] [:ref y false u8t])]
+               [(pr t) (pr (#'tc/erase t))])
+             ["impl for<'y, 'a> Fn(&'y u8, &'a u8) -> for<'y> &'y u8 + '_" "impl for<'y, 'a> Fn(&'y u8, &'a u8) -> for<'y> &'y u8 + '_"])
+      (check "batch H (a): a signature's binder leaves an opaque type's bound its own regions (prepare_resize's `for<'b, 'a, 'c>`)"
+             (first (#'c/name-binder [[:ref [:re-bound nil :late 0] false u8t] (opq [[:ref ra false u8t]] [:bool])])) "for<'a> ")
+      (check "batch H (a): a call's signature instantiated (instantiate-late), its late-bound 'a a variable in the bound's `+ 'a` too, the bound's own regions kept (resize_inner's ScopeGuard local, was `impl FnMut(&mut RawTableInner) + '_`)"
+             (binding [tc/*next-var* (atom 0)]
+               (let [la [:re-bound "'a" :late]
+                     y [:re-bound "'y" :for]
+                     s (#'tc/instantiate-late {:inputs [[:ref la false u8t]]
+                                               :output (assoc-in (opq [[:ref ra false u8t] [:ref y false u8t]] [:bool]) [1 3 2] la)})
+                     o (:output s)]
+                 [(= (get-in s [:inputs 0 1]) (get-in o [1 3 2])) (= :re-var (first (get-in s [:inputs 0 1])))
+                  (get-in o [1 1 1 1 1 1 0 1]) (get-in o [1 1 1 1 1 1 1 1]) (pr (#'tc/erase o)) (pr (#'tc/erase-all o))]))
+             [true true ra [:re-bound "'y" :for] "impl for<'a, 'y> Fn(&'a u8, &'y u8) -> bool + '_" "impl for<'a, 'y> Fn(&'a u8, &'y u8) -> bool + '_"])
+      (check "batch H (a): writeback's erase-all keeps an opaque type's Fn binder (sig-of's erase leaves the signature map alone: pa1's user1, pa2's user3, the probe at 29819d525 still `impl Fn(&u8) -> bool + '_`)"
+             (let [e (#'tc/erase-all (opq [[:ref ra false u8t]] [:ref ra false u8t]))]
+               [(get-in e [1 1 1 1 1 1 0 1]) (pr e) (#'tc/erase {:output (opq [[:ref ra false u8t]] [:bool])})])
+             [[:re-bound nil :inner 0] "impl for<'a> Fn(&'a u8) -> for<'a> &'a u8 + '_" {:output (opq [[:ref ra false u8t]] [:bool])}])
+      (check "batch H (a): generalization keeps an opaque type's bound's own regions, its free `+ '_` a variable (the local of `let f = ek1(&k)`: the probe at 0946c59dc, the call's fact with the binder, the local's without)"
+             (binding [tc/*next-var* (atom 0)]
+               (let [y [:re-bound "'y" :for]
+                     g (#'tc/generalize (opq [[:ref ra false u8t] [:ref y false u8t]] [:ref y false u8t]))]
+                 [(get-in g [1 1 1 1 1 1 0 1]) (get-in g [1 1 1 1 1 1 1 1]) (first (get-in g [1 3 2])) (pr (#'tc/erase-all g))]))
+             [ra [:re-bound "'y" :for] :re-var "impl for<'a, 'y> Fn(&'a u8, &'y u8) -> for<'y> &'y u8 + '_"]))
+    (let [sd {:lang {"fn" "core::ops::function::Fn" "fn_mut" "core::ops::function::FnMut" "fn_once" "core::ops::function::FnOnce"
+                     "sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized"}
+              :kinds {}}
+          si {:fns {"h::raw::prep" {:generics '[(type "A")] :parent-count 0 :has-self false :predicates []
+                                    :inputs '[(ref "'^#1" false (adt "h::raw::Inner" [])) (ref "'^'a" false (param 0 "A"))]
+                                    :output '(opaque "h::raw::prep::{opaque#0}" [(param 0 "A") (lt "'^#0")])
+                                    :variadic false :safety "Safe" :abi "\"Rust\""}}
+              :opaques {"h::raw::prep::{opaque#0}"
+                        '[(trait "core::marker::Sized" [(param -2 "impl")])
+                          (trait "core::ops::function::FnMut" [(param -2 "impl") (tuple [(ref "'^#0" true (adt "h::raw::Inner" []))])])
+                          (proj "core::ops::function::FnOnce::Output" [(param -2 "impl") (tuple [(ref "'^#0" true (adt "h::raw::Inner" []))])] (tuple []))
+                          (type-outlives (param -2 "impl") "'a")]}
+              :adts {"h::raw::Inner" {:generics []} "h::alloc::Global" {:generics []}}}
+          pe (fn [t] (binding [c/*si* si c/*std* sd c/*in-value* false c/*erased-regions* true] (c/print-ty t)))]
+      (check "batch H (a): a local of another module's opaque type (an export's :tc reprinted): its bound's binder 'a, the erased `+ 'a` no name in use"
+             (pe [:ext-opaque "h::raw::prep::{opaque#0}" [[:param 0 "A"]]]) "impl for<'a> FnMut(&'a mut h::raw::Inner) + '_"))
+    ;; queue 600k (s32): a closure's signature deduced from a trait object of the crate's own (its Fn sugar's elided region the
+    ;; local `[:re-bound nil 1]`) keeps the object's binder as its late-bound region, which erasure keeps: hashbrown's
+    ;; reserve_rehash `&|table, index| ..` for raw.rs' `&dyn Fn(&mut Self, usize) -> u64`, the record's `for<'a> extern
+    ;; "rust-call" fn((&'a mut RawTableInner, usize)) -> u64` in its type (600i's ins32 probe, local 8)
+    (let [inner [:adt "h::raw::Inner" []]
+          obj (fn [r] [:dyn {:principal ["core::ops::function::Fn" [[:tuple [[:ref r true inner] [:uint "usize"]]]]]
+                             :projections [["core::ops::function::FnOnce::Output" [[:tuple [[:ref r true inner] [:uint "usize"]]]] [:uint "u64"]]]
+                             :autos []}
+                       [:re-erased]])
+          ded (fn [ex] (binding [tc/*vars* (atom {})] (#'tc/deduce-closure-sig ex)))
+          si {:fns {"h::raw::{impl#8}::reserve_rehash" {:generics '[(type "F")] :parent-count 2 :has-self false}}
+              :impls {"h::raw::{impl#8}" {:trait nil :self '(adt "h::raw::RawTable" [(param 0 "T") (param 1 "A")]) :generics '[(type "T") (type "A")] :parent-count 0}}
+              :adts {"h::raw::RawTable" {:generics '[(type "T") (type "A")]} "h::raw::Inner" {:generics []}}}
+          sd {:kinds {"h" "Mod" "h::raw" "Mod" "h::raw::RawTable" "Struct" "h::raw::Inner" "Struct" "h::raw::{impl#8}::reserve_rehash" "AssocFn"}}
+          cl (fn [[ins out]] [:closure "h::raw::{impl#8}::reserve_rehash::{closure#0}" [:fnsig (vec ins) out]
+                              [[:uint "u32"] [:tuple []] [:uint "u8"]] [:upvars [:ref [:re-erased] false [:uint "u8"]]] :fn])
+          sig-text (fn [t] (binding [c/*si* si c/*std* sd] (second (nth (nth (nth (build/ty-form t) 2) 2) 4))))]
+      (check "the object's elided region the closure's late-bound one (dyn-binder's :inner)"
+             (ded (obj [:re-bound nil 1])) [[[:ref [:re-bound nil :inner 0] true inner] [:uint "usize"]] [:uint "u64"]])
+      (check "its type's signature: rustc's text"
+             (sig-text (cl (ded (obj [:re-bound nil 1])))) "for<'a> extern \"rust-call\" fn((&'a mut h::raw::Inner, usize)) -> u64")
+      (check "another module's object (the interface's `'^^#0`) as before"
+             (ded (obj [:re-bound nil :inner 0])) [[[:ref [:re-bound nil :inner 0] true inner] [:uint "usize"]] [:uint "u64"]])
+      (check "negative: a free region of the object stays free (erased in MIR's text, no binder)"
+             (sig-text (cl (ded (obj [:re-early 0 "'a"])))) "extern \"rust-call\" fn((&mut h::raw::Inner, usize)) -> u64")
+      (check "negative: the old signature (the region erased, 600i's ins32 probe) has no binder"
+             (sig-text (cl [[[:ref [:re-erased] true inner] [:uint "usize"]] [:uint "u64"]])) "extern \"rust-call\" fn((&mut h::raw::Inner, usize)) -> u64"))
+    ;; queue 600k (s33): std's Context::with, threads' Context::with x5 and their cascade. (a) a closure without a deduced
+    ;; signature takes its annotated parameters' elided lifetimes as its own late-bound regions (`|cx: &Context| -> R`, the
+    ;; record's `for<'a> extern "rust-call" fn((&'a Context,)) -> R`); (b) a captured variable the closure's own `let`
+    ;; shadows is still the capture's in that `let`'s initializer (`let f = f.take().unwrap(); f(cx)`): {closure#0} FnMut,
+    ;; so {closure#1} and {closure#2} call it through `&mut` and capture it by `&mut`, the record's
+    (let [unit {:kind :tup :elts []}
+          ref-unit {:kind :ref :lifetime nil :mt {:mutbl false :ty unit}}
+          cl {:kind :closure :params [{:pat {:kind :binding :name "x"} :ty ref-unit} {:pat {:kind :binding :name "y"} :ty ref-unit}]
+              :body {:kind :tup :exprs []} :span [1 1 1 10]}
+          run (fn [ex] (binding [tc/*vars* (atom {}) tc/*next-var* (atom 0) tc/*facts* (atom []) tc/*obligations* (atom [])
+                                 tc/*env* [{}] tc/*closures* (atom []) tc/*closure-calls* (atom [])]
+                         (:inputs (nth (#'tc/check-closure cl ex) 2))))
+          fnptr [:fnptr {:inputs [[:ref [:re-erased] false [:tuple []]] [:ref [:re-erased] false [:tuple []]]] :output [:tuple []]}]
+          path (fn [nm sp] {:kind :path :path {:segs [{:ident nm}]} :span sp})
+          opt [:adt "core::option::Option" [[:param 0 "F"]]]
+          take-fact {:span [2 9 2 10] :kind "Path" :owner nil :adj [["Borrow" [:ref [:re-erased] true opt]]]}
+          ;; `|cx| { let NAME = f.take(); CALLEE(cx) }`
+          body (fn [nm callee] {:kind :block
+                                :block {:stmts [{:kind :let :pat {:kind :binding :name nm}
+                                                 :init {:kind :method :receiver (path "f" [2 9 2 10]) :ident "take" :args [] :span [2 9 2 17]}}]
+                                        :expr {:kind :call :func (path callee [3 1 3 2]) :args [(path "cx" [3 3 3 5])]}}})
+          ;; closure-kinds! over that closure, called by the enclosing body as `f(..)`: whether the call's autoref is `&mut`
+          kinds (fn [b] (binding [tc/*facts* (atom [take-fact {:span [9 1 9 2] :kind "Path" :owner nil
+                                                                :adj [["Borrow" [:ref [:re-erased] false [:closure "T" {}]]]]}])
+                                  tc/*closures* (atom [{:text "T" :node {:params [{:pat {:kind :binding :name "cx"}}] :body b}
+                                                        :env [{"f" opt}] :kind nil}])
+                                  tc/*closure-calls* (atom [[(path "f" [9 1 9 2]) "T"]])
+                                  tc/*extra* nil tc/*vars* (atom {})]
+                          (#'tc/closure-kinds!)
+                          (get-in (second @tc/*facts*) [:adj 0 1 2])))]
+      (check "(a) an annotated closure without an expectation: its parameters' elided lifetimes its own late-bound regions"
+             (run nil) [[:ref [:re-bound nil :inner 0] false [:tuple []]] [:ref [:re-bound nil :inner 1] false [:tuple []]]])
+      (check "(a) negative: with a deduced signature, the annotated parameters as before (the expected signature binds them)"
+             (run fnptr) [[:ref [:re-erased] false [:tuple []]] [:ref [:re-erased] false [:tuple []]]])
+      (check "(b) the shadowed capture's use in the shadowing let's initializer"
+             (binding [tc/*facts* (atom [take-fact])] (#'tc/closure-uses (body "f" "f") #{"f"})) [["f" :mut]])
+      (check "(b) Context::with's {closure#0} FnMut: its caller's autoref `&mut`" (kinds (body "f" "f")) true)
+      (check "(b) negative: without the shadow (`let g = f.take(); g(cx)`), FnMut as before" (kinds (body "g" "g")) true)
+      (check "(b) negative: a let shadowing a capture it does not use (`let f = 1; f(cx)`), Fn"
+             (kinds {:kind :block :block {:stmts [{:kind :let :pat {:kind :binding :name "f"} :init {:kind :lit :span [2 9 2 10]}}]
+                                          :expr {:kind :call :func (path "f" [3 1 3 2]) :args [(path "cx" [3 3 3 5])]}}})
+             false))
+    ;; queue 600k (s33), the host's review batch H (rvh7): a non-move closure passing its captured `r: &mut Inner` to a `&mut
+    ;; Inner` parameter reborrows it (Deref, Borrow(&mut): walk_adjustment's mutable borrow of `*r`, not a consume), FnMut:
+    ;; `let mut g = || bump(r, i); g()` calls `g` through `&mut`, rustc's `let mut _6: &mut {closure@..}`, not by value
+    (let [inner [:adt "k::Inner" []]
+          path (fn [nm sp] {:kind :path :path {:segs [{:ident nm}]} :span sp})
+          g-autoref (fn [r-adj]
+                      (binding [tc/*facts* (atom [{:span [2 9 2 10] :kind "Path" :owner nil :ty [:ref [:re-erased] true inner] :adj r-adj}
+                                                  {:span [2 12 2 13] :kind "Path" :owner nil :ty [:uint "usize"] :adj []}
+                                                  {:span [9 1 9 2] :kind "Path" :owner nil :adj [["Borrow" [:ref [:re-erased] false [:closure "T" {}]]]]}])
+                                tc/*closures* (atom [{:text "T" :node {:params [] :body {:kind :call :func (path "bump" [2 4 2 8])
+                                                                                         :args [(path "r" [2 9 2 10]) (path "i" [2 12 2 13])]}}
+                                                      :env [{"r" [:ref [:re-erased] true inner] "i" [:uint "usize"]}] :kind nil}])
+                                tc/*closure-calls* (atom [[(path "g" [9 1 9 2]) "T"]])
+                                tc/*extra* nil tc/*vars* (atom {})]
+                        (#'tc/closure-kinds!)
+                        (:adj (nth @tc/*facts* 2))))]
+      (check "rvh7: a captured `&mut` reborrowed for a `&mut` parameter, FnMut: its call through `&mut`"
+             (g-autoref [["Deref" inner] ["Borrow" [:ref [:re-erased] true inner]]])
+             [["Borrow" [:ref [:re-erased] true [:closure "T" {}]]]])
+      (check "rvh7 negative: reborrowed for a `&` parameter, Fn: its call through `&`"
+             (g-autoref [["Deref" inner] ["Borrow" [:ref [:re-erased] false inner]]])
+             [["Borrow" [:ref [:re-erased] false [:closure "T" {}]]]])
+      (check "rvh7 negative: the `&mut` moved (a generic parameter's argument, no adjustment), FnOnce: the call by value"
+             (g-autoref []) []))
+    ;; queue 600k (s33): closure-uses walks a loop's body and a let-else's `else` as blocks, their statements too (the
+    ;; default branch saw a block's tail alone): `|| loop { v.push(1); }` FnMut, its call through `&mut`
+    (let [vt [:adt "alloc::vec::Vec" [[:int "i32"]]]
+          path (fn [nm sp] {:kind :path :path {:segs [{:ident nm}]} :span sp})
+          push {:kind :semi :expr {:kind :method :receiver (path "v" [2 9 2 10]) :ident "push" :args [{:kind :lit :span [2 16 2 17]}] :span [2 9 2 18]}}
+          mut-call? (fn [body]
+                      (binding [tc/*facts* (atom [{:span [2 9 2 10] :kind "Path" :owner nil :ty vt :adj [["Borrow" [:ref [:re-erased] true vt]]]}
+                                                  {:span [9 1 9 2] :kind "Path" :owner nil :adj [["Borrow" [:ref [:re-erased] false [:closure "T" {}]]]]}])
+                                tc/*closures* (atom [{:text "T" :node {:params [] :body body} :env [{"v" vt}] :kind nil}])
+                                tc/*closure-calls* (atom [[(path "g" [9 1 9 2]) "T"]])
+                                tc/*extra* nil tc/*vars* (atom {})]
+                        (#'tc/closure-kinds!)
+                        (get-in (second @tc/*facts*) [:adj 0 1 2])))]
+      (check "a capture mutated in a loop's statement: FnMut" (mut-call? {:kind :loop :block {:stmts [push]}}) true)
+      (check "a capture mutated in a let-else's else: FnMut"
+             (mut-call? {:kind :block :block {:stmts [{:kind :let :pat {:kind :binding :name "x"} :init {:kind :lit :span [1 1 1 2]}
+                                                       :els {:stmts [push] :expr {:kind :ret}}}]}})
+             true)
+      (check "negative: an empty loop, Fn" (mut-call? {:kind :loop :block {:stmts []}}) false))
+    ;; queue 600k (s31b): a thread-local static nested in an exported body's own item (thread_local!'s `__RUST_STD_INTERNAL_VAL`)
+    ;; named in the body's MIR as the program prints another crate's path (def_path_str: the crate's name, the visible path),
+    ;; not as the export printed it in its own crate (RandomState::new's KEYS closure, 600g's s31b vectors census)
+    (let [si {:impls {"std::hash::random::{impl#0}" {:trait nil :self '(adt "std::hash::random::RandomState" []) :generics [] :parent-count 0}}
+              :adts {"std::hash::random::RandomState" {:generics []}}}
+          sd {:vpm {"std" {"std::hash::random::RandomState" "std::hash" "std::hash" "std"}}
+              :mods {"std::hash" {:children [{:path "std::hash::random::RandomState" :name "RandomState"}]}}
+              :kinds {"std::hash::random::RandomState" "Struct" "std::hash" "Mod" "std::hash::random" "Mod"}}
+          kd "std::hash::random::{impl#0}::new::KEYS::{constant#0}::{closure#1}"
+          kn "hash::random::RandomState::new::KEYS::{constant#0}::{closure#1}"
+          ky (list 'tlsref "" (str kn "::__RUST_STD_INTERNAL_VAL"))]
+      (binding [c/*si* si c/*std* sd]
+        (check "KEYS' static: the crate's name and RandomState's visible path"
+               (br/tlsref-at ky kd kn) (list 'tlsref "" "std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}::__RUST_STD_INTERNAL_VAL"))
+        (check "a module's static with no visible path: the crate's name and its def path"
+               (br/tlsref-at '(tlsref "" "io::stdio::OUTPUT_CAPTURE::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL")
+                             "std::io::stdio::OUTPUT_CAPTURE::{constant#0}::{closure#0}" "io::stdio::OUTPUT_CAPTURE::{constant#0}::{closure#0}")
+               '(tlsref "" "std::io::stdio::OUTPUT_CAPTURE::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL"))
+        (check "reprint at a program's instance: the program's text"
+               (binding [br/*instance-def* kd br/*instance-name* kn br/*export-crate* "std"] (#'br/reprint ky []))
+               (list 'tlsref "" "std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}::__RUST_STD_INTERNAL_VAL"))
+        (check "negative: in std's own unit (mono/*lib-crate*) the export's text stays, its static's symbol read from it"
+               (binding [br/*instance-def* kd br/*instance-name* kn br/*export-crate* "std" mono/*lib-crate* "std"] (#'br/reprint ky []))
+               ky)
+        (check "negative: a static not nested in the body's item stays, no export crate bound"
+               (br/tlsref-at '(tlsref "" "thread::current::CURRENT") kd kn) '(tlsref "" "thread::current::CURRENT"))
+        ;; queue 600j (the host's review batch H, 5): a static not nested in the body's item (local_pointer!'s CURRENT), its def
+        ;; path the export's crate's with its path, printed so when the printer gives the def path itself
+        (check "600j: a static not nested in the body's item: the export crate's def path, rustc's text"
+               (binding [br/*export-crate* "std"] (br/tlsref-at '(tlsref "" "thread::current::CURRENT") kd kn))
+               '(tlsref "" "std::thread::current::CURRENT"))
+        (check "600j: reprint at a program's instance, the static not nested"
+               (binding [br/*instance-def* kd br/*instance-name* kn br/*export-crate* "std"] (#'br/reprint '(tlsref "mut" "sys::thread_local::destructors::list::DTORS") []))
+               '(tlsref "mut" "std::sys::thread_local::destructors::list::DTORS"))
+        (check "600j: the nested static unchanged with the export crate bound"
+               (binding [br/*export-crate* "std"] (br/tlsref-at ky kd kn))
+               (list 'tlsref "" "std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}::__RUST_STD_INTERNAL_VAL")))
+      (check "600j negative: a static whose module has a visible path elsewhere (its text not its def path) stays, failing closed"
+             (binding [c/*si* si br/*export-crate* "std"
+                       c/*std* {:vpm {"std" {"std::sys::tl::list" "std::x" "std::x" "std"}}
+                                :mods {"std::x" {:children [{:path "std::sys::tl::list" :name "list"}]}}
+                                :kinds {"std::x" "Mod" "std::sys::tl::list" "Mod" "std::sys::tl" "Mod" "std::sys" "Mod"}}]
+               [(c/print-def-path "std::sys::tl::list::DTORS" []) (br/tlsref-at '(tlsref "" "sys::tl::list::DTORS") kd kn)])
+             ["std::x::list::DTORS" '(tlsref "" "sys::tl::list::DTORS")]))
+    ;; queue 600j (the host's review batch H, 5 and 6): tls-body, native-run's step giving a module's tlsrefs their symbols, by
+    ;; the body's :def-id: a native library body's mono header (`native core DEF`, f22762fd6), a record body's DefId, the
+    ;; program's own; a nested static, one not nested, and the program's own with its initializer
+    (let [facts (atom [])
+          run (fn [b] (reset! facts [])
+                [(:blocks (br/tls-body b {:std-sym #(str "SYM " %) :local-sym #(str "LSYM " %)
+                                          :tls-init (fn [p] (if (re-find #"^NOISY" p) {:bytes [0 0 0 0] :align 4} {:why "no built body"}))
+                                          :fact (fn [k ok & _] (swap! facts conj [k ok]))
+                                          ;; (the upstream crates' defined symbols: CURRENT's)
+                                          :defined? #{"SYM std::thread::current::CURRENT"}}))
+                 @facts])
+          blk (fn [x] [{:stmts [(list 'assign '(place 1) (list 'ref :shared x))] :term '(return)}])
+          keys-def "std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}"
+          keys-val (str keys-def "::__RUST_STD_INTERNAL_VAL")
+          keys-sym "SYM std::hash::random::{impl#0}::new::KEYS::{constant#0}::{closure#1}::__RUST_STD_INTERNAL_VAL"
+          ;; current_thread_id's DUMMY closure as kit s32's threads run had it (f22762fd6)
+          dummy "std::sync::mpmc::waker::current_thread_id::DUMMY::{constant#0}::{closure#1}"]
+      (check "600j tls-body: a native body's nested static: DEF (the header's def path) with the rest of PATH"
+             (run {:def keys-def :def-id "native core std::hash::random::{impl#0}::new::KEYS::{constant#0}::{closure#1}"
+                   :blocks (blk (list 'tlsref false keys-val))})
+             [(blk (list 'tlsref false keys-val keys-sym)) [[:tlsrefs true]]])
+      (check "600j tls-body: DUMMY's closure, native (kit s32's threads: no symbol before f22762fd6)"
+             (run {:def dummy :def-id (str "native core " dummy) :blocks (blk (list 'tlsref false (str dummy "::VAL")))})
+             [(blk (list 'tlsref false (str dummy "::VAL") (str "SYM " dummy "::VAL"))) [[:tlsrefs true]]])
+      (check "600j tls-body: a record body's nested static, its DefId's path less the crate's hash"
+             (run {:def keys-def :def-id "DefId(1:4711 ~ std[1a2b]::hash::random::{impl#0}::new::KEYS::{constant#0}::{closure#1})"
+                   :blocks (blk (list 'tlsref false keys-val))})
+             [(blk (list 'tlsref false keys-val keys-sym)) [[:tlsrefs true]]])
+      (check "600j tls-body: a native body's static not nested in its item (finding 5): its def path, tlsref-at's text"
+             (run {:def "std::thread::current::try_with_current" :def-id "native core std::thread::current::try_with_current"
+                   :blocks (blk '(tlsref false "std::thread::current::CURRENT"))})
+             [(blk '(tlsref false "std::thread::current::CURRENT" "SYM std::thread::current::CURRENT")) [[:tlsrefs true]]])
+      (check "600j tls-body: the program's own static, its local symbol and initializer"
+             (run {:def "main::{closure#11}" :def-id "DefId(0:12 ~ threads[9f3c]::main::{closure#11})"
+                   :blocks (blk '(tlsref false "NOISY::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL"))})
+             [(blk (list 'tlsref false "NOISY::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL"
+                         "LSYM NOISY::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL" {:bytes [0 0 0 0] :align 4}))
+              [[:tlsrefs true] [:tls-inits true]]])
+      (check "600j tls-body negative: a native body's static left in its crate's local text (tlsref-at's fallback) gets no symbol"
+             (run {:def "std::thread::current::try_with_current" :def-id "native core std::thread::current::try_with_current"
+                   :blocks (blk '(tlsref false "sys::tl::list::DTORS"))})
+             [(blk '(tlsref false "sys::tl::list::DTORS")) [[:tlsrefs false]]])
+      (check "600j tls-body (batch I, 8): a record body's static not nested in its item: its text, rustc's def_path_str (a private static's def path), defined upstream"
+             (run {:def "std::thread::current::try_with_current" :def-id "DefId(1:99 ~ std[1a2b]::thread::current::try_with_current)"
+                   :blocks (blk '(tlsref false "std::thread::current::CURRENT"))})
+             [(blk '(tlsref false "std::thread::current::CURRENT" "SYM std::thread::current::CURRENT")) [[:tlsrefs true]]])
+      (check "600j tls-body negative (batch I, 8): a record body's static whose symbol no upstream crate defines (a visible path mangled) stays, told as a fact"
+             (run {:def "std::thread::current::try_with_current" :def-id "DefId(1:99 ~ std[1a2b]::thread::current::try_with_current)"
+                   :blocks (blk '(tlsref false "std::thread::ID"))})
+             [(blk '(tlsref false "std::thread::ID")) [[:tlsrefs false]]])
+      (check "600j tls-body (batch I, 8) control: a native body's static of its crate needs no upstream definition (tlsref-at checked its def path)"
+             (run {:def "std::thread::current::try_with_current" :def-id "native core std::thread::current::try_with_current"
+                   :blocks (blk '(tlsref false "std::thread::ID"))})
+             [(blk '(tlsref false "std::thread::ID" "SYM std::thread::ID")) [[:tlsrefs true]]])
+      (check "600j tls-body negative (batch I, 8): a record body's static of another crate than its own stays without a symbol, told as a fact"
+             (run {:def "std::thread::current::try_with_current" :def-id "DefId(1:99 ~ std[1a2b]::thread::current::try_with_current)"
+                   :blocks (blk '(tlsref false "core::x::Y"))})
+             [(blk '(tlsref false "core::x::Y")) [[:tlsrefs false]]])
+      (check "600j tls-body negative: a native body is not the program's own (before f22762fd6: no local static of that path)"
+             (first (second (run {:def dummy :def-id (str "native core " dummy) :blocks (blk '(tlsref false "VAL"))})))
+             [:tlsrefs false])
+      (check "600j tls-body negative: a body with no tlsref unchanged, no fact"
+             (run {:def "f" :def-id "native core std::f" :blocks (blk '(const "x"))}) [(blk '(const "x")) []]))
     ;; queue 503: a library closure's aggregate as the instance writes it (closure-aggregates): the built `(closure TEXT []
     ;; NAMES SPAN)` the struct of its local's type
     (let [st '(closure "a::f::{closure#0}" [(ty "i32" (int "i32"))])
@@ -1073,8 +1530,10 @@
                  "core::fmt::{impl#12}::debug_list" #{}
                  "core::str::pattern::{impl#0}::utf8_size" #{}
                  "core::panicking::assert_failed" #{"inline(never)" "cold" "track_caller"}
-                 "core::slice::sort::stable::driftsort_main" #{"inline(never)"}}
-          generic #{"alloc::vec::{impl#1}::push" "core::panicking::assert_failed" "core::slice::sort::stable::driftsort_main"}
+                 "core::slice::sort::stable::driftsort_main" #{"inline(never)"}
+                 "alloc::sync::{impl#25}::drop_slow" #{"inline(never)"}}
+          generic #{"alloc::vec::{impl#1}::push" "core::panicking::assert_failed" "core::slice::sort::stable::driftsort_main"
+                    "alloc::sync::{impl#25}::drop_slow"}
           kinds (fn [d] (cond (= d "std::thread::{closure#0}") "Closure" (contains? attrs d) (if (re-find #"\{impl#" d) "AssocFn" "Fn") :else ""))
           enter (fn [d native? recorded & [up]]
                   (with-redefs [mono/attrs-of (fn [d] {:names (get attrs d #{}) :known (contains? attrs d)})
@@ -1106,8 +1565,69 @@
              (enter "core::panicking::assert_failed" false #{} af-sym) false)
       (check "600-14 (C') control: a generic inline(never) callee no upstream crate exports at its arguments: entered"
              [(enter "core::panicking::assert_failed" true #{} nil) (enter "core::slice::sort::stable::driftsort_main" true #{} nil)] [true true])
-      (check "600-14 (C') control: an exported instance whose def the record has an instance of (codegened in the program): entered"
-             (enter "core::slice::sort::stable::driftsort_main" true #{"core::slice::sort::stable::driftsort_main"} "_RINv..._4test") true))
+      ;; queue 600h (slice 33, the host's review batch I, 2): an exported instance whose def the record has an instance of was
+      ;; entered (the guard "unless the record has an instance of CD"); by rustc's rule a correct upstream symbol and a recorded
+      ;; local instance never coexist, so the record decides nothing: external, the callees' upstream-check reporting a recorded one
+      (check "600h (slice 33): an exported instance whose def the record has an instance of: not entered (before: entered, per def)"
+             (enter "core::slice::sort::stable::driftsort_main" true #{"core::slice::sort::stable::driftsort_main"} "_RINv..._4std") false)
+      ;; threads' Arc<thread::Inner, System>::drop_slow, std's exported instance (`#[inline(never)]`), whose def the record
+      ;; instantiates at Packet<..>, Mutex<..> and the rest, was entered per def and refused against Packet<Option<String>>'s body
+      (let [ds "alloc::sync::{impl#25}::drop_slow" ds-sym "_RNvMsn_NtCs7CppTae75M1_5alloc4syncINtB5_3ArcNtNtNtCsddYV2PBJW9h_3std6thread6thread5InnerNtNtBM_5alloc6SystemE9drop_slowBM_"]
+        (check "600h (slice 33): drop_slow at Arc<Inner, System>, std's exported instance, its def recorded at other arguments: not entered"
+               (enter ds true #{ds} ds-sym) false)
+        (check "600h (slice 33): the same without a native body: external"
+               (enter ds false #{ds} ds-sym) false)
+        (check "600h control: drop_slow at a program's type (Packet<..>), no upstream export: entered, whatever the record has"
+               [(enter ds true #{ds} nil) (enter ds true #{} nil)] [true true])))
+    ;; queue 600h (slice 33, the host's review batch I, 2): the upstream rule's self-check at the plan's callees: an upstream call
+    ;; whose instance the record codegens itself is a wrong upstream symbol (threads' drop_slow at Arc<ScopeData> as `test`'s,
+    ;; before the crate set was std's closure), a bug line; std's non-generic exports (nil) are not upstream instances
+    (let [calls (doto (java.util.TreeMap.)
+                  (.put "alloc::sync::{impl#25}::drop_slow [Inner System]" "_RNvMs..._3std")
+                  (.put "alloc::sync::{impl#25}::drop_slow [ScopeData Global]" "_RNvMs..._4test")
+                  (.put "core::panicking::panic_fmt" nil))
+          bad (doto (java.util.TreeMap.) (.put "alloc::sync::{impl#25}::drop_slow [ScopeData Global]" "_RNvMs..._4test"))]
+      (check "600h (slice 33): the callees' upstream-check, none recorded: 0 of the plan's 2 upstream instances"
+             (br/upstream-callee-check calls {})
+             "upstream-check: 0 of the plan's 2 upstream calls are instances the record codegens itself (must be 0)")
+      (check "600h (slice 33): the callees' upstream-check, a recorded instance called as `test`'s: a bug line naming it"
+             (br/upstream-callee-check calls bad)
+             (str "upstream-check: 1 of the plan's 2 upstream calls are instances the record codegens itself (must be 0): "
+                  "alloc::sync::{impl#25}::drop_slow [ScopeData Global] (called as _RNvMs..._4test)")))
+    ;; queue 600h (slice 33): mono/upstream-symbol's program branch over the crates of the program's graph alone
+    ;; (program-upstream-crates: the native crates' file's :std-closure); under RF_NATIVE_IFACE=1 the library build's `test` crate
+    ;; made threads' drop_slow at Arc<ScopeData> (and at mpmc::context::Inner, Packet<'_, ()>) its instance, which the record
+    ;; codegens itself; v0 and the attributes given here, the crates' identities the native file's
+    (let [cr {:crates {"core" {:stable-crate-id "f4c9f03271ecd18b"} "alloc" {:stable-crate-id "58bfcc358ad62d5f"}
+                       "std" {:stable-crate-id "9a0bbe83fa8f68b1"} "test" {:stable-crate-id "e209c5e490b0e2c5"}}
+              :std-closure ["alloc" "core" "std"]}
+          d "alloc::sync::{impl#25}::drop_slow"
+          args [[:adt "std::thread::scoped::ScopeData" []] [:adt "alloc::alloc::Global" []]]
+          sym (fn [c] (str "_R.." d "@" c))
+          up (fn [crates defs]
+               (reset! @#'mono/upstream-defs-memo {})
+               (with-redefs [mono/attrs-of (fn [_] {:names #{"inline(never)"} :known true})
+                             mono/v0-mangle (fn [_ _ _] (sym mono/*lib-crate*))]
+                 (binding [mono/*crates* crates mono/*upstream-defs* (set defs) mono/*upstream* nil
+                           mono/*local* {:name "threads" :id 1} mono/*lib-crate* nil]
+                   (mono/upstream-symbol d args))))]
+      (check "600h (slice 33): an instance only `test` exports is no upstream instance of a program (test is not in its graph)"
+             (up cr [(sym "test")]) nil)
+      (check "600h (slice 33): a std-closure crate's export stays upstream (std's), `test`'s beside it ignored"
+             [(up cr [(sym "std")]) (up cr [(sym "std") (sym "test")])] [(sym "std") (sym "std")])
+      (check "600h control: without :std-closure (std-crates-rsi.edn's form), every crate the file holds, as before"
+             (up (dissoc cr :std-closure) [(sym "test")]) (sym "test"))
+      (check "600h (slice 33): program-upstream-crates, with and without :std-closure"
+             [(sort (mono/program-upstream-crates cr)) (sort (mono/program-upstream-crates (dissoc cr :std-closure)))]
+             [["alloc" "core" "std"] ["alloc" "core" "std" "test"]])
+      (reset! @#'mono/upstream-defs-memo {}))
+    ;; queue 600h (slice 33): cargo-meta's std-closure, std's library unit and the library units its :deps reach; a build
+    ;; script's unit not followed, a crate that depends on std (test) not in it
+    (let [lib (fn [n deps] {:target-name n :mode :build :kind [:target "x"] :target-kind [:lib [:rlib]] :deps deps})
+          units [(lib "std" [1 2 3]) (lib "core" []) {:target-name "build-script-build" :mode :run-custom-build :target-kind [:custom-build []] :deps [4]}
+                 (lib "alloc" [1]) (lib "cc" []) (lib "test" [0 5]) (lib "getopts" [1])]]
+      (check "600h (slice 33): std-closure: std, alloc, core; not test, getopts, nor a build script's dependency"
+             (cm/std-closure {:units units}) ["alloc" "core" "std"]))
     ;; queue 600-14 (C''): native-core-plan's closure follows the blocks rustc's collector reaches at the instance
     ;; (traversal::mono_reachable): slice::Iter::next's `if T::IS_ZST` for a sized T, its ZST arm's usize::unchecked_sub (and
     ;; that one's precondition_check) never collected, rustc's IR of the arm `unreachable` with no predecessors
@@ -1242,5 +1762,290 @@
              (mapv :name (br/const-operand-bodies [{:blocks [(blk (cnst {:nc ["core::f" [[:int "i32"]]]}) (cnst {:nc ["absent" []]}))]}] lookup)) [])
       (check "600e (600e-83) control: a lookup that throws is no body"
              (br/const-operand-bodies [new-fn] (fn [_] (throw (ex-info "no" {})))) []))
+;; queue 600e (600e-84): the program's closures as the glue worklist's first drain builds their glue (threads' 24: a closure's own
+    ;; glue dropped no upvar, `blocks 1 against 2`, spawn_unchecked's {closure#1} over it missed the MaybeDangling<closure> drop,
+    ;; and the types wrote the closure `(other ":closure")`): under closure-run-bindings its upvars from the facts and its form the
+    ;; record's; outside them (the control) unknown, as the drain had it
+    (let [txt "{closure@test/rust/eval/threads.rs:38:27: 38:34}"
+          cl [:closure txt {:inputs [] :output [:tuple []]}]
+          co [:closure "{coroutine@t.rs:1:1: 1:9}" {:inputs [] :output [:tuple []] :coroutine {:kind :gen}}]
+          rec-form (list 'closure "main::{closure#3}" ['(ty "i32" (int "i32"))])
+          facts {:closure-upvars {txt [co]} :closure-kinds {txt :fn-once}}
+          cf (fn [t] (when (= txt (second t)) rec-form))
+          look (fn [] [(build/closure-upvar-tys cl) (build/needs-drop? cl) (nth (build/ty-form cl) 2)])]
+      (check "600e (600e-84): under closure-run-bindings, a program closure's upvars, its drop and the record's form"
+             (with-bindings (br/closure-run-bindings facts cf) (look))
+             [[co] true rec-form])
+      (check "600e (600e-84) control: outside them unknown, its form `(other \":closure\")`"
+             (binding [build/*needs-drop-unknown* nil] (look))
+             [nil true (list 'other ":closure")])
+      (check "600e (600e-84) control: a closure the facts know with an i32 upvar needs no drop"
+             (with-bindings (br/closure-run-bindings {:closure-upvars {txt [[:int "i32"]]}} cf) (build/needs-drop? cl))
+             false))
+
+    ;; queue 600h (slice 32): an instance-judged callee against the record's bodies of its def, its own instance's first (std's two
+    ;; driftsort_main, char's and String's: the char instance's refusal was reported against the String one's body); here the
+    ;; record's black_box at i8 (its own) and at u8 (another instance), ours at i8
+    (let [rec-u8 (assoc rec :locals [{:mut true :scope 0 :ty u8} {:mut false :scope 0 :ty u8}])
+          callee2 (list 'const "std::intrinsics::black_box2::<i8>" (nth callee 2) '(zst))
+          bad (assoc-in ours [:blocks 0 :term] (list 'call callee2 '[(move (place 2))] '(place 0) 1 '(unreachable)))
+          sum (fn [[k hit?]] [(first k) (some? (re-find #"^local " (str (second k)))) hit?])]
+      (check "600h: ours equal to the record's second body (its own instance's): taken, every body tried"
+             (br/judge-at-instance ours [rec-u8 rec]) [[:equal-o0 "copy-prop,locals,storage"] true])
+      (check "600h: a refusal names the difference from its own instance's body, listed second (a call, not local 0's type)"
+             (sum (br/judge-at-instance bad [rec-u8 rec])) [:differs false false])
+      (check "600h: the same with its own instance's body listed first"
+             (sum (br/judge-at-instance bad [rec rec-u8])) [:differs false false])
+      (check "600h control: no body at the instance's signature, the first body's difference (local 0's type)"
+             (sum (br/judge-at-instance bad [rec-u8])) [:differs true false])
+      (check "600h control: no record's body equal to ours, none at its signature: not taken"
+             (second (br/judge-at-instance ours [rec-u8])) false))
+;; queue 600i (slice 32, vectors' HashMap::insert "blocks 21 against 19"; slice 33, the host's review batch H, 1 and 2): a local
+    ;; closure of another typeck root revealed through an opaque type (equivalent_key's `impl Fn(&(K, V)) -> bool`, `[:closure TEXT
+    ;; SIG ARGS]` with its definer's identity at the use), its upvars from that root's closure analysis, as rustc's post-analysis
+    ;; typing env reveals it to ElaborateDrops. A fake crate over a real source (c/*src*, so typeck's closure-decl-span gives the
+    ;; texts), its roots' analyses and generics given. The source: a macro_rules closure invoked in two functions (one text,
+    ;; batch H's rvh4), a parenthesized closure split over lines (rvh1's ek3), equivalent_key's shape, two functions on one line
+    (let [src ["macro_rules! mk { ($k:expr) => { move |x: &D| $k == *x } }"
+               "fn eka(k: &D) -> impl Fn(&D) -> bool + '_ { mk!(*k) }"
+               "fn ekb(k: D) -> impl Fn(&D) -> bool { mk!(k) }"
+               "fn ek3<K: PartialEq>(k: &K) -> impl Fn(&K) -> bool + '_ {"
+               "    ("
+               "        move |x| *k == *x"
+               "    )"
+               "}"
+               "fn ek1<Q, K, V>(k: &Q) -> impl Fn(&(K, V)) -> bool + '_ { move |x| k.equivalent(&x.0) }"
+               "fn ek2() -> impl Fn(u8) -> u8 { |y: u8| y } fn ek4(a: u8) -> impl Fn(u8) -> u8 { move |z: u8| z + a }"]
+          fdef (fn [id nm] {:id id :data [:value nm] :kind "Fn" :parent 0 :node {}})
+          cdef (fn [id parent sp] {:id id :data [:closure] :kind "Closure" :parent parent :node {:span sp}})
+          defs [{:id 0 :data [:crate] :kind "Mod" :module true}
+                (fdef 1 "eka") (cdef 2 1 [1 34 1 55]) (fdef 3 "ekb") (cdef 4 3 [1 34 1 55])
+                (fdef 5 "ek3") (cdef 6 5 [5 5 7 6]) (fdef 7 "ek1") (cdef 8 7 [9 59 9 86])
+                (fdef 9 "ek2") (cdef 10 9 [10 33 10 42]) (fdef 11 "ek4") (cdef 12 11 [10 82 10 100])]
+          srcx (resolve/source-index (str (apply str (interpose "\n" src)) "\n"))
+          text-of (fn [id] (binding [c/*src* srcx]
+                             (let [sp (#'tc/closure-decl-span (:node (nth defs id)))]
+                               (str "{closure@f.rs:" (sp 0) ":" (sp 1) ": " (sp 2) ":" (sp 3) "}"))))
+          [mtext t3 t1 t2 t4] (mapv text-of [2 6 8 10 12])
+          sig {:inputs [] :output [:bool]}
+          D [:adt "f::D" []]
+          ref-of (fn [x] [:ref [:re-erased] false x])
+          ids {7 [[:param 0 "Q"] [:param 1 "K"] [:param 2 "V"]] 5 [[:param 0 "K"]]}
+          ;; each root's closures (by its id), a root of `:throw` failing its analysis
+          run (fn [roots t & [root-file]]
+                (binding [c/*defs* (atom defs) c/*src* srcx tc/*root-file* root-file build/*closure-tys* {}
+                          build/*needs-drop-unknown* (atom [])]
+                  (with-redefs [build/root-analysis (fn [root _ & _]
+                                                      (let [r (get roots (:id root))]
+                                                        (when (= :throw r) (throw (ex-info "analysis" {})))
+                                                        {:closures (into {} (for [[k [txt caps]] (map-indexed vector r)]
+                                                                              [[(:id root) k] {:ty [:closure txt sig] :captures (mapv (fn [x] {:ty x}) caps)}]))}))
+                                c/generics-of (fn [id] id) c/identity-args (fn [id] (get ids id []))]
+                    [(build/closure-upvar-tys t) (build/needs-drop? t) (@#'build/copy? t) @build/*needs-drop-unknown*])))
+          unknown (fn [txt] [nil true false [[:closure txt]]])]
+      (check "600i: the texts as typeck prints them: the macro closure's one text at its body, ek3's past its parentheses"
+             [mtext t3 t1 t2 t4]
+             ["{closure@f.rs:1:34: 1:46}" "{closure@f.rs:6:9: 6:17}" "{closure@f.rs:9:59: 9:67}" "{closure@f.rs:10:33: 10:40}"
+              "{closure@f.rs:10:82: 10:94}"])
+      (check "600i: another root's closure capturing `&Q`, at the use's ARGS `&K`: known, no drop, Copy"
+             (run {7 [[t1 [(ref-of [:param 0 "Q"])]]]} [:closure t1 sig [[:param 0 "K"] [:param 0 "K"] [:param 1 "V"]]])
+             [[(ref-of [:param 0 "K"])] false true []])
+      (check "600i: the same without ARGS (a definer with no parameters): a reference's upvar taken as it is"
+             (run {7 [[t1 [(ref-of [:param 0 "Q"])]]]} [:closure t1 sig])
+             [[(ref-of [:param 0 "Q"])] false true []])
+      (check "600i control: an upvar `Q` by value without ARGS (its drop the parameter's): unknown as before, drop kept, no Copy"
+             (run {7 [[t1 [[:param 0 "Q"]]]]} [:closure t1 sig]) (unknown t1))
+      (check "600i control: an i32 by value without ARGS: no drop, Copy"
+             (run {7 [[t1 [[:int "i32"]]]]} [:closure t1 sig]) [[[:int "i32"]] false true []])
+      (check "600i control: a closure its root's analysis does not hold: unknown as before"
+             (run {7 []} [:closure t1 sig]) (unknown t1))
+      (check "600i control: no closure declared at the text's span: unknown as before"
+             (run {7 [[t1 [(ref-of [:param 0 "Q"])]]]} [:closure "{closure@f.rs:9:60: 9:67}" sig]) (unknown "{closure@f.rs:9:60: 9:67}"))
+      (check "600i control: outside a crate (no definitions): unknown as before"
+             (binding [build/*closure-tys* {}] [(build/closure-upvar-tys [:closure t1 sig]) (build/needs-drop? [:closure t1 sig])])
+             [nil true])
+      ;; batch H, 1 (fails open): the macro closure's one text held by eka's root (`&D`) and ekb's (`D`, a Drop): no answer, both
+      ;; unknown (at 0041e5bdb ekb's took eka's `&D`, the first root's, and its drop was removed)
+      (check "600i (batch H 1): a macro closure's one text in two roots, `&D` and `D`: unknown, its drop kept"
+             (run {1 [[mtext [(ref-of D)]]] 3 [[mtext [D]]]} [:closure mtext sig]) (unknown mtext))
+      (check "600i (batch H 1): the same with the roots' answers the other way round: unknown"
+             (run {1 [[mtext [D]]] 3 [[mtext [(ref-of D)]]]} [:closure mtext sig]) (unknown mtext))
+      (check "600i (batch H 1) control: the text in one root's analysis alone: that root's upvars"
+             (run {1 [[mtext [(ref-of D)]]] 3 []} [:closure mtext sig]) [[(ref-of D)] false true []])
+      (check "600i (batch H 1): two closures of the text in one root: unknown"
+             (run {1 [[mtext [(ref-of D)]] [mtext [D]]] 3 []} [:closure mtext sig]) (unknown mtext))
+      ;; batch H, 1: passes' definer-closure? over every closure of the declaration span, its parents walked to the crate's root
+      ;; (at 0041e5bdb the first closure's alone, and a nil parent's def-of threw)
+      (check "600i (batch H 1): definer-closure? of the macro closure's text: eka's and ekb's, not ek3's, no exception"
+             (binding [c/*defs* (atom defs) c/*src* srcx]
+               (mapv #(try (#'passes/definer-closure? mtext %) (catch Throwable e (str "threw " (.getName (class e))))) [1 3 5]))
+             [true true false])
+      ;; batch H, 2 (fails closed): a parenthesized closure split over lines, its node's span from the parenthesis (line 5), its
+      ;; text from its declaration (line 6): found by the declaration span
+      (check "600i (batch H 2): ek3's parenthesized closure over lines, `&K`: known, no drop, Copy"
+             (run {5 [[t3 [(ref-of [:param 0 "K"])]]]} [:closure t3 sig]) [[(ref-of [:param 0 "K"])] false true []])
+      ;; batch H, 2: each root's analysis caught apart; another closure on the text's line (ek2's, its root failing) is no
+      ;; candidate (at 0041e5bdb its exception ended the search, and the nil was cached)
+      (check "600i (batch H 2): ek4's closure, ek2's on its line with a failing analysis: ek4's root answers"
+             (run {9 :throw 11 [[t4 [[:uint "u8"]]]]} [:closure t4 sig]) [[[:uint "u8"]] false true []])
+      (check "600i (batch H 2) control: the holder's own analysis failing: unknown"
+             (run {9 [[t2 []]] 11 :throw} [:closure t4 sig]) (unknown t4))
+      (check "600i control: the text's file not the crate's root file (typeck's *root-file*): unknown; the root file's: known"
+             [(run {7 [[t1 [(ref-of [:param 0 "Q"])]]]} [:closure t1 sig] "g.rs")
+              (first (run {7 [[t1 [(ref-of [:param 0 "Q"])]]]} [:closure t1 sig] "f.rs"))]
+             [(unknown t1) [(ref-of [:param 0 "Q"])]]))
+;; queue 600e (600e-85, slice 33): spawn_unchecked::{closure#1}'s glue, "blocks 5 against 7": its MaybeDangling<C> field needs no drop
+    ;; by build's copy?, MaybeDangling's derived `impl<P: Copy> Copy` held by typeck's builtin Copy of every closure; now a closure's
+    ;; Copy, where build asks, by its upvars (tc/*closure-copy*)
+    (let [txt "{closure@test/rust/eval/threads.rs:38:27: 38:34}"
+          cl [:closure txt {:inputs [] :output [:tuple []]}]
+          md [:adt "core::mem::maybe_dangling::MaybeDangling" [cl]]
+          ;; (MaybeDangling's derived Copy impl, its clause `P: Copy`, as the solver's impl search proves it: holds? on P)
+          cty (fn [t] (case (first t) :adt (tc/holds? ["core::marker::Copy" [(first (nth t 2))]]) :int true :ref (not (nth t 2)) false))
+          ;; (the lang items holds? names before its builtin arms)
+          langs {:lang {"sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized" "pointee_sized" "core::marker::PointeeSized"
+                        "destruct" "core::marker::Destruct" "tuple_trait" "core::marker::Tuple" "freeze" "core::marker::Freeze"
+                        "coroutine" "core::ops::Coroutine" "copy" "core::marker::Copy" "clone" "core::clone::Clone"}}
+          cp (fn [ups] (with-redefs [tc/copy-type? cty] (binding [c/*std* langs build/*closure-tys* {txt ups}] (#'build/copy? md))))]
+      (check "600e (600e-85): MaybeDangling<C> of a closure owning a `&mut i32` is no Copy (its glue drops the field)"
+             (cp [[:ref [:re-erased] true [:int "i32"]]]) false)
+      (check "600e (600e-85) control: MaybeDangling<C> of a closure capturing an i32 is Copy"
+             (cp [[:int "i32"]]) true)
+      (check "600e (600e-85) control: typeck's own solver (no *closure-copy*) holds a closure Copy, and Clone under the hook too"
+             (binding [c/*std* langs] [(tc/holds? ["core::marker::Copy" [cl]]) (binding [tc/*closure-copy* (constantly false)] (tc/holds? ["core::clone::Clone" [cl]]))])
+             [true true]))
+    ;; queue 600e (600e-85, slice 33): in_place_collect's from_iter, `let fun: fn(I) -> Vec<T> = const { .. }`: a generic inline const
+    ;; of function pointer type used as a value keeps its def and the instance's arguments (:inline-args) for the whole evaluation;
+    ;; as a call's callee (quicksort's partition) it stays inline-fn-item's
+    (let [usz [:uint "usize"]
+          fty (build/ty-form [:fnptr {:inputs [usz] :output usz}])
+          seen (atom [])
+          uv (fn [] (with-meta '(unevaluated "p::f::{constant#0}" [] nil) {:nc [nil []]}))
+          rp (fn [x] (with-redefs [br/inline-const (fn [tyf v args] (swap! seen conj br/*reprint-callee*) ["const p::f::<usize>::{constant#0}" nil "::{constant#0}"])
+                                   br/param-free-inline-const? (constantly false)]
+                       (binding [br/*instance-def* "p::f"] (#'br/reprint x [usz]))))
+          as (rp (list 'assign '(place 2) (list 'use (list 'const "x" fty (uv)))))
+          cl (rp (list 'call (list 'const "x" fty (uv)) [] '(place 0) 1 '(continue)))
+          mv (fn [c] (select-keys (meta (nth c 3)) [:inline-def :inline-args]))]
+      (check "600e (600e-85): a value's fn-pointer inline const carries its def and arguments"
+             (mv (second (nth as 2))) {:inline-def "p::f::{constant#0}" :inline-args [usz]})
+      (check "600e (600e-85) control: as a call's callee it carries neither, and inline-const saw the callee"
+             [(mv (second cl)) @seen] [{} [false true]]))
+    ;; queue 600e (600e-85): CTFE's `intrinsics::transmute_unchecked(n)`, NonZero::new's: the bytes at the destination's type
+    (let [usz '(ty "usize" (uint "usize"))
+          opt '(ty "Option<NonZero<usize>>" (adt "core::option::Option" []))
+          f (list 'const "core::intrinsics::transmute_unchecked::<usize, Option<NonZero<usize>>>"
+                  (with-meta '(ty "f" (fndef)) {:tc [:fndef "core::intrinsics::transmute_unchecked" [[:uint "usize"] [:adt "core::option::Option" []]]]}) '(zst))
+          body {:args 1 :locals [{:ty opt} {:ty usz}]
+                :blocks [{:cleanup false :stmts [] :term (list 'call f '[(copy (place 1))] '(place 0) 1 '(continue))}
+                         {:cleanup false :stmts [] :term '(return)}]}
+          ev (fn [sz] (binding [br/*arg-values* [{:bytes [1 0 0 0 0 0 0 0] :align 8}]]
+                        (try (select-keys (br/eval-promoted body nil nil nil nil nil (fn [t] (if (= opt t) {:size sz :align 8} {:size 8 :align 8})) nil true) [:bytes])
+                             (catch Exception e (.getMessage e)))))]
+      (check "600e (600e-85): transmute_unchecked of 1usize into Option<NonZero<usize>>: its bytes"
+             (ev 8) {:bytes [1 0 0 0 0 0 0 0]})
+      (check "600e (600e-85) negative: sizes that differ refuse it"
+             (string? (ev 16)) true))
+    ;; queue 600e (600e-86, the host's review batch I, 1): a closure call's callee adjusted as build's kind of the closure names its
+    ;; callee: rvi1's a3, `let g = || { let w3 = w; (w3.0)() }; g()` with W<C> no Copy (C owns a String), g FnOnce, typeck's Fn autoref
+    ;; gone (rustc's `_6 = move _5; call_once(move _6, ..)`, ours `_6 = &_5`); a7's W<C> Copy (C captures a u8): g Fn, the autoref kept
+    (let [txt "{closure@f.rs:3:17: 3:40}"
+          cl [:closure txt {:inputs [] :output [:uint "usize"]}]
+          bor (fn [m] ["Borrow" [:ref [:re-erased] m cl]])
+          adj (fn [adjs kind] (binding [build/*res* {7 {:adj adjs}}] (#'build/closure-callee-adjs {:hir-id 7} cl kind)))]
+      (check "600e (600e-86): a3's shape, typeck's Fn autoref of a closure build's analysis makes FnOnce: none (call_once of the closure)"
+             (adj [(bor false)] :fn-once) [])
+      (check "600e (600e-86): build's FnMut: the autoref made mutable; build's Fn of a callee typeck left unadjusted: the shared autoref"
+             [(adj [(bor false)] :fn-mut) (adj [] :fn)] [[(bor true)] [(bor false)]])
+      (check "600e (600e-86) control: agreeing kinds keep typeck's adjustments (a7's Fn autoref, a FnOnce unadjusted, FnMut's)"
+             [(adj [(bor false)] :fn) (adj [] :fn-once) (adj [(bor true)] :fn-mut)] [[(bor false)] [] [(bor true)]])
+      ;; typeck's copy-ty? of a closure itself: closure-kinds!'s *closure-copy* where bound (a3's C no Copy, a7's Copy), else none,
+      ;; as before; inside an ADT holds?'s arm asks the same hook (a1, a6: W<C>, Option<C> of a String-owning closure, no Copy)
+      (check "600e (600e-86): typeck's copy-ty? of a closure by *closure-copy* (no, yes), none unbound"
+             [(binding [tc/*closure-copy* (constantly false)] (#'tc/copy-ty? cl)) (binding [tc/*closure-copy* (constantly true)] (#'tc/copy-ty? cl))
+              (#'tc/copy-ty? cl)]
+             [false true false]))
+    ;; queue 600e (600e-86, batch I, 5): a generic constant at concrete arguments in eval-const-whole, eval-assoc-const first: an impl's
+    ;; override, not the trait's default eval-local-const takes from (const-bodies) by the trait item's path
+    (let [u8f (with-meta '(ty "u8" (uint "u8")) {:tc [:uint "u8"]})
+          v (with-meta '(unevaluated "p::Tr::K" [] nil) {:nc ["p::Tr::K" [[:uint "u8"]]]})
+          body {:args 0 :locals [{:ty u8f}]
+                :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'use (list 'const "const <u8 as p::Tr>::K" u8f v)))] :term '(return)}]}
+          ev (fn [assoc-v]
+               (with-redefs [br/const-whole-body (fn [& _] body)
+                             br/eval-assoc-const (fn [& _] assoc-v)
+                             br/eval-local-const (fn [& _] '(scalar 1 1))]
+                 (binding [br/*data-alloc* (fn [_] "allocW1")]
+                   (:bytes (#'br/eval-const-whole "p::C" (fn [& _] nil) (fn [& _] nil) [])))))]
+      (check "600e (600e-86): the impl's override (2), not the trait's default (1)" (ev '(scalar 2 1)) [2])
+      (check "600e (600e-86) control: no impl's value, the default by its body" (ev nil) [1]))
+    ;; queue 600e (600e-86, batch I, 6): the functions a constant evaluated whole holds, which the plan's closure follows (rustc's
+    ;; collect_alloc of GlobalAlloc::Function): in_place_collect's `fun`
+    (let [f1 [:fndef "alloc::vec::in_place_collect::from_iter_in_place" [[:uint "u8"] [:uint "u8"]]]
+          f2 [:fndef "p::dropped" []]
+          tree {:bytes [0 0 0 0 0 0 0 0] :init nil :relocs [[0 [:fn "_ZN5alloc3vec4fiip"]]]}
+          held (#'br/whole-held-fns tree [[f1 "_ZN5alloc3vec4fiip"] [f2 "_ZN1p7dropped"] [f1 "_ZN5alloc3vec4fiip"]])
+          k (fn [w] (list 'const "x" '(ty "fn(I) -> Vec<T>" (fnptr)) (with-meta '(unevaluated "p::f::{constant#0}" [] nil) {:whole w})))
+          blk (fn [w] {:stmts [(list 'assign '(place 1) (list 'use (k w)))] :term '(return)})]
+      (check "600e (600e-86): of the functions the trial reified, the one the value's tree holds (once)" held [f1])
+      (check "600e (600e-86): a block's whole constant names it to the plan's closure"
+             (vec (#'br/whole-fn-items [(blk (with-meta tree {:fns held}))])) [f1])
+      (check "600e (600e-86) control: a whole constant holding no function, a constant not whole: nothing"
+             (vec (#'br/whole-fn-items [(blk (with-meta {:bytes [1] :init nil :relocs []} {:fns []})) (blk nil)])) []))
+    ;; queue 600e (600e-86, batch I, 7): *reprint-callee* false within a body reprint enters (the callee constant's own body): a value
+    ;; there of function pointer type takes the value's route
+    (let [usz [:uint "usize"]
+          fty (build/ty-form [:fnptr {:inputs [usz] :output usz}])
+          seen (atom [])
+          uv (fn [] (with-meta '(unevaluated "p::f::{constant#0}" [] nil) {:nc [nil []]}))
+          bd (with-redefs [br/inline-const (fn [tyf v args] (swap! seen conj br/*reprint-callee*) ["const p::f::<usize>::{constant#0}" nil "::{constant#0}"])
+                           br/param-free-inline-const? (constantly false)]
+               (binding [br/*instance-def* "p::f" br/*reprint-callee* true]
+                 (#'br/reprint {:local-tys [] :stmts [(list 'assign '(place 2) (list 'use (list 'const "x" fty (uv))))]} [usz])))]
+      (check "600e (600e-86): a body entered under a callee: its fn-pointer value sees no callee, carries its def and arguments"
+             [@seen (select-keys (meta (nth (second (nth (first (:stmts bd)) 2)) 3)) [:inline-def :inline-args])]
+             [[false] {:inline-def "p::f::{constant#0}" :inline-args [usz]}]))
+    ;; queue 600e (600e-86, batch I, 7): transmute_unchecked refused when the destination's layout is unknown
+    (let [usz '(ty "usize" (uint "usize"))
+          opt '(ty "Option<NonZero<usize>>" (adt "core::option::Option" []))
+          f (list 'const "core::intrinsics::transmute_unchecked::<usize, Option<NonZero<usize>>>"
+                  (with-meta '(ty "f" (fndef)) {:tc [:fndef "core::intrinsics::transmute_unchecked" [[:uint "usize"] [:adt "core::option::Option" []]]]}) '(zst))
+          body {:args 1 :locals [{:ty opt} {:ty usz}]
+                :blocks [{:cleanup false :stmts [] :term (list 'call f '[(copy (place 1))] '(place 0) 1 '(continue))}
+                         {:cleanup false :stmts [] :term '(return)}]}
+          ev (fn [lay] (binding [br/*arg-values* [{:bytes [1 0 0 0 0 0 0 0] :align 8}]]
+                         (try (select-keys (br/eval-promoted body nil nil nil nil nil lay nil true) [:bytes])
+                              (catch Exception e (.getMessage e)))))]
+      (check "600e (600e-86) negative: an unknown destination layout refuses it; control: a known one of the same size takes it"
+             [(string? (ev (fn [t] (if (= opt t) nil {:size 8 :align 8})))) (ev (fn [t] {:size 8 :align 8}))]
+             [true {:bytes [1 0 0 0 0 0 0 0]}]))
+    ;; queue 600l (slice 33): an export's line carries no reader position. The front end's quoted literals (build/arg-form's
+    ;; '(lt) here; '(zst), '(deref), passes' '(continue) ..) hold the Clojure reader's :line and :column of their own source, which
+    ;; the exports printed as `^{:line N, :column M}` spans (69,454 in slice 32's); cc/export-line, both export writers' printer,
+    ;; takes them out and keeps the other metadata
+    (let [lt (build/arg-form [:re-erased])
+          stmt (with-meta (list 'nop) {:scope 0 :line 3 :column 4})
+          e {:key "k" :args [lt] :stmts [stmt] :body (glue-body ptr-dyn "g")}
+          txt (cc/export-line e)
+          pos #":line |:column "]
+      (check "600l (slice 33) control: a front-end literal holds its source position, which a plain print writes"
+             [(some? (:line (meta lt))) (boolean (re-find pos (binding [*print-meta* true] (pr-str e))))] [true true])
+      (check "600l (slice 33): the export's line holds no :line or :column" (boolean (re-find pos txt)) false)
+      (check "600l (slice 33): the other metadata kept, the line read back equal"
+             [(boolean (re-find #"\^\{:scope 0\} \(nop\)" txt)) (= (list 'core/body e) (read-string txt))] [true true])
+      (let [e2 {:key "k" :stmts [(with-meta (list 'nop) {:scope 0}) (with-meta [1 2] {:tc 'u8})]}
+            e3 (array-map :z 1 :a lt :b [lt])
+            s3 (cc/strip-reader-meta e3)]
+        (check "600l (slice 33): a body without the reader's positions comes back itself; a map's entries keep their order"
+               [(identical? e2 (cc/strip-reader-meta e2)) (keys s3) (meta (:a s3)) (meta (first (:b s3))) (= e3 s3)]
+               [true [:z :a :b] nil nil true]))
+      ;; (review batch H, finding 4: a map entry held in a seq or a vector, `(seq m)`, `(sort-by key m)`, kept its literal's
+      ;; positions while strip-reader-meta returned a map entry untouched)
+      (let [e4 {:pairs (seq (array-map :a lt)) :sorted (sort-by key {:b [lt] :a 1}) :v [lt]}
+            s4 (cc/strip-reader-meta e4)]
+        (check "600l (slice 33b): a literal in a map entry of a seq or a sorted list loses its positions, the line printed alike"
+               [(meta (second (first (:pairs s4)))) (meta (first (second (second (:sorted s4))))) (meta (first (:v s4)))
+                (boolean (re-find pos (cc/export-line e4))) (= (binding [*print-meta* false] (pr-str e4)) (binding [*print-meta* false] (pr-str s4)))]
+               [nil nil nil false true])))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))
