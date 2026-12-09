@@ -1,0 +1,166 @@
+;; b2j's unit cases (doc/jvm/B2J.md §8; doc/classes/CLASSFILE-CROP-SURVEY.md §8.2, JV8): class files run both ways on one
+;; executable, by its own loader (arbace.jvm.run, bin/jvmi run's) and lifted by b2j into Java forms run by the forms'
+;; interpreter (arbace.jvm.b2j, bin/b2j run's), and judged:
+;;
+;; - the cases, test/jvm/b2j/cases/NAME.ae: classes as JVM forms (doc/jvm/SPEC.md §7, the symbolic layer), assembled by repr/jvm's
+;;   assembler, the first class's main run; the two runs' status, stdout and stderr equal (every line);
+;; - the fixtures track's, test/jvm/fixtures/b2j/NAME.ae (when present): b2j's run against expected.edn's plain expectation, the
+;;   JVMS's (never :loader-differs; :unspecified either way); a fixture the JVMS rejects (:rejects) passes when b2j refuses it
+;;   (kind verify); one whose bootstrap the loader does not resolve either (its expectation the loader's LinkageError) is
+;;   REFUSED, b2j's classed refusal, not a failure;
+;; - the negative controls: each case's lifted run judged against the next case's loader run (where the two differ) must fail.
+;;
+;;   EXE test/jvm/b2j/units.ae make DIR                 the cases and fixtures assembled into DIR/cases/NAME, DIR/fixtures/NAME
+;;   EXE test/jvm/b2j/units.ae check DIR [NAME...]      run and judged; a line a case, the summary; exit 1 on a failure
+;;
+;; ARBACE_PATH the checkout; B2J_EXE the executable both ways run on (else this one); B2J_JOBS at once (default 3).
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.b2j-units
+  (:require [arbace.repr.jvm :as jvm]
+            [arbace.repr.jvm.full :as full]
+            [arbace.string :as str]))
+
+(def case-dir "test/jvm/b2j/cases")
+(def fixture-dir "test/jvm/fixtures/b2j")
+
+(defn- names-in [dir]
+  (let [fs (.listFiles (java.io.File. ^String dir))]
+    (sort (keep (fn [^java.io.File f] (let [n (.getName f)] (when (str/ends-with? n ".ae") (subs n 0 (- (count n) 3))))) fs))))
+
+(defn- class-forms [dir nm] (read-string (str "[" (slurp (str dir "/" nm ".ae")) "\n]")))
+
+(defn- class-name [form]
+  (if (= 'jvm/class (first form))
+    (:this (second form))
+    (let [pool (into {} (rest (some #(when (and (seq? %) (= 'pool (first %))) %) form)))
+          hdr (some #(when (and (map? %) (contains? % :this)) %) (drop 2 form))]
+      (second (pool (second (pool (:this hdr))))))))
+
+(defn- class-bytes ^bytes [form] (if (= 'jvm/class (first form)) (jvm/assemble form) (full/encode form)))
+
+(defn- assemble-dir [src out]
+  (doseq [nm (names-in src)
+          f (class-forms src nm)]
+    (let [o (java.io.File. (str out "/" nm "/" (class-name f) ".class"))]
+      (.mkdirs (.getParentFile o))
+      (jvm/spit-bytes (str o) (class-bytes f)))))
+
+(defn make [dir]
+  (assemble-dir case-dir (str dir "/cases"))
+  (when (.isDirectory (java.io.File. ^String fixture-dir)) (assemble-dir fixture-dir (str dir "/fixtures")))
+  (println "made" dir))
+
+(defn- exe ^String [] (or (System/getenv "B2J_EXE") (.getCanonicalPath (java.io.File. "/proc/self/exe"))))
+
+(defn- first-line [^String s] (let [l (first (str/split-lines s))] (when-not (str/blank? l) l)))
+
+(defn run-one
+  "A run of main from class path cp: way :loader (arbace.jvm.run) or :b2j. {:status :stdout :stderr :seconds}."
+  [way cp main tag]
+  (let [o (java.io.File. (str tag "." (name way) ".out"))
+        e (java.io.File. (str tag "." (name way) ".err"))
+        argv (case way
+               :loader [(exe) "-m" "arbace.jvm.run" "-cp" cp (str main)]
+               :b2j [(exe) "-m" "arbace.jvm.b2j" "run" "-cp" cp (str main)])
+        pb (ProcessBuilder. ^java.util.List argv)
+        env (.environment pb)
+        t0 (System/nanoTime)]
+    (when-not (.get env "ARBACE_PATH") (.put env "ARBACE_PATH" (System/getProperty "user.dir")))
+    (.redirectOutput pb o)
+    (.redirectError pb e)
+    (.redirectInput pb (java.io.File. "/dev/null"))
+    (let [p (.start pb)
+          done (.waitFor p 300 java.util.concurrent.TimeUnit/SECONDS)
+          _ (when-not done (.destroyForcibly p) (.waitFor p))]
+      {:status (if done (.exitValue p) :timeout) :stdout (slurp o) :stderr (slurp e)
+       :seconds (/ (- (System/nanoTime) t0) 1e9)})))
+
+(defn- parallel [items f]
+  (let [jobs (Long/parseLong (or (System/getenv "B2J_JOBS") "3"))
+        q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec items))
+        out (java.util.concurrent.ConcurrentHashMap.)
+        work (fn [] (loop [] (when-let [x (.poll q)] (.put out x (f x)) (recur))))
+        fs (doall (repeatedly jobs #(future (work))))]
+    (doseq [x fs] @x)
+    (into (sorted-map) out)))
+
+(defn- frames-out
+  "stderr without its stack frames (\"\\tat ...\", \"\\t... N more\"): each engine's own, the loader's interpreter frames
+  among the program's; the exception lines, their messages and order, and everything else kept."
+  [s]
+  (str/join "\n" (remove #(re-find #"^\s+(at |\.\.\. \d+ more)" %) (str/split-lines (str s)))))
+
+(defn judge-both
+  "nil when the lifted run b is the loader's run l, else why not."
+  [l b]
+  (cond
+    (not= (:status l) (:status b)) (str "status " (:status b) ", the loader's " (:status l)
+                                        (when-let [x (first-line (:stderr b))] (str " (" x ")")))
+    (not= (:stdout l) (:stdout b)) (str "stdout differs: " (pr-str (subs (:stdout b) 0 (min 300 (count (:stdout b))))))
+    (not= (frames-out (:stderr l)) (frames-out (:stderr b))) (str "stderr differs: " (pr-str (first-line (:stderr b))) " against " (pr-str (first-line (:stderr l))))))
+
+(defn judge-fixture
+  "[verdict why] of b2j's run b of a fixture expected e: :pass, :refused (a classed refusal where the loader fails too), :fail."
+  [e b]
+  (let [line (first-line (:stderr b))]
+    (cond
+      (nil? e) [:fail "no expectation"]
+      (:rejects e) (if (and (= 3 (:status b)) (str/starts-with? (str line) "b2j: refused verify"))
+                     [:pass "refused as the JVMS rejects it"]
+                     [:fail (str "not refused: status " (:status b) " " (pr-str line))])
+      ;; a site of the frozen jar's runtime (KeywordInvokeSite, ReflectorCallSite) recorded on an executable that predates JV4's
+      ;; loader support: b2j lifts it by the loader's semantics (jv4-1209), its run to be judged once the record is remade
+      (re-find #"bootstrap method arbace\.lang\.(KeywordInvokeSite|ReflectorCallSite)\.bootstrap is not in the Go build" (str (:stderr-first-line e)))
+      [:pending (str "the expectation predates the loader's sites; b2j: status " (:status b) ", stdout " (pr-str (:stdout b)))]
+      (and (= 3 (:status b)) (str/includes? (str (:stderr-first-line e)) "is not in the Go build")
+           (re-find #"^b2j: refused (indy|condy) " (str line)))
+      [:refused line]
+      (not= (:status e) (:status b)) [:fail (str "status " (:status b) ", expected " (:status e) " " (pr-str line))]
+      (not= (:stdout e) (:stdout b)) [:fail (str "stdout " (pr-str (:stdout b)) ", expected " (pr-str (:stdout e)))]
+      (not= (:stderr-first-line e) line) [:fail (str "stderr " (pr-str line) ", expected " (pr-str (:stderr-first-line e)))]
+      :else [:pass (when (:unspecified e) "unspecified: either way")])))
+
+(defn check [dir & only]
+  (let [only (set only)
+        pick (fn [ns] (if (seq only) (filter only ns) ns))
+        cases (pick (names-in case-dir))
+        fixtures (when (.isDirectory (java.io.File. ^String fixture-dir)) (pick (names-in fixture-dir)))
+        expected (when (seq fixtures) (read-string (slurp (str fixture-dir "/expected.edn"))))
+        mains (into {} (for [nm cases] [nm (class-name (first (class-forms case-dir nm)))]))
+        runs (parallel (concat (for [nm cases w [:loader :b2j]] [:case nm w])
+                               (for [nm fixtures] [:fixture nm :b2j]))
+                       (fn [[k nm w]]
+                         (let [cp (str dir "/" (if (= k :case) "cases" "fixtures") "/" nm)
+                               main (if (= k :case) (mains nm) (get-in expected [(symbol nm) :main]))]
+                           (run-one w cp main (str dir "/" (name k) "-" nm)))))
+        rc (fn [nm w] (runs [:case nm w]))
+        case-vs (for [nm cases] [nm (judge-both (rc nm :loader) (rc nm :b2j))])
+        fix-vs (for [nm fixtures] [nm (judge-fixture (expected (symbol nm)) (runs [:fixture nm :b2j]))])
+        controls (for [[a b] (map vector cases (rest cases))
+                       :when (not= (select-keys (rc a :loader) [:status :stdout :stderr])
+                                   (select-keys (rc b :loader) [:status :stdout :stderr]))]
+                   [a b (judge-both (rc b :loader) (rc a :b2j))])
+        bad-controls (filter #(nil? (nth % 2)) controls)
+        case-fails (filter second case-vs)
+        fix-fails (filter #(= :fail (first (second %))) fix-vs)
+        refused (filter #(= :refused (first (second %))) fix-vs)
+        pending (filter #(= :pending (first (second %))) fix-vs)
+        secs (fn [nm w] (format "%.2f" (double (:seconds (rc nm w)))))]
+    (doseq [[nm why] case-vs]
+      (println (if why "FAIL" "pass") "case" nm (str "(loader " (secs nm :loader) " s, b2j " (secs nm :b2j) " s)") (if why (str "- " why) "")))
+    (doseq [[nm [k why]] fix-vs]
+      (println (case k :pass "pass" :refused "REFUSED" :pending "PENDING" :fail "FAIL") "fixture" nm (if why (str "- " why) "")))
+    (doseq [[a b] bad-controls] (println "FAIL control:" a "lifted, judged against" b "'s loader run, passes"))
+    (println (str (- (count case-vs) (count case-fails)) " of " (count case-vs) " cases pass both ways; "
+                  (- (count fix-vs) (count fix-fails) (count refused) (count pending)) " of " (count fix-vs) " fixtures pass, " (count pending) " pending, "
+                  (count refused) " refused (classed), " (count fix-fails) " fail; "
+                  (- (count controls) (count bad-controls)) " of " (count controls) " controls fail as they must"))
+    (System/exit (if (or (seq case-fails) (seq fix-fails) (seq bad-controls) (and (seq cases) (empty? controls) (> (count cases) 1))) 1 0))))
+
+(let [[verb dir & more] *command-line-args*]
+  (case verb
+    "make" (make dir)
+    "check" (apply check dir more)
+    (do (println "units: make DIR | check DIR [NAME...]") (System/exit 2)))
+  (shutdown-agents))

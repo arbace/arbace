@@ -260,7 +260,10 @@
           (push-result sim (list* (symbol (str "." (t/member-name name))) (arr r owner) args) ret)
           (let [sig-poly (and (= owner "java/lang/invoke/MethodHandle") (#{"invoke" "invokeExact"} name))
                 head (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name name))) params)
-                call (list* head (cast-ref r (t/internal->desc owner)) args)
+                recv (if (and (= op (quote invokeinterface)) (not= (:e r) (quote this)) (some? (:e r)))
+                       (list (quote cast) (t/class-sym owner) (list (quote arbace.jvm.b2j.Rt/iface) (:e r) (t/class-sym owner)))
+                       (cast-ref r (t/internal->desc owner)))
+                call (list* head recv args)
                 call (if sig-poly (with-meta call {:tag (t/desc-sym ret)}) call)]
             (push-result sim call ret))))
       invokespecial
@@ -559,7 +562,12 @@
         fields (mapv (fn [[_ _ [_ owner fname fdesc]]] [owner fname fdesc]) getters)
         names (if (= "" names) [] (str/split names #";"))
         o (list 'cast rc (:e (first xs)))
-        read (fn [o [owner fname]] (list (symbol (str ".-" (t/member-name fname))) o))]
+        ;; a getter of another class than the site's by reflection (a method handle's access is its lookup's, the record's
+        ;; own when javac makes it; the forms check the reading class's)
+        read (fn [o [owner fname fdesc]]
+               (if (own? owner)
+                 (list (symbol (str ".-" (t/member-name fname))) o)
+                 (conv (list (quote arbace.jvm.b2j.Rt/field) o (t/class-sym owner) (t/member-name fname)) object-desc fdesc)))]
     (case name
       "toString" (list* 'java-str (list '.getSimpleName rc) "["
                         (concat (apply concat (interpose [", "] (map (fn [n f] [(str n "=") (read o f)]) names fields)))
@@ -607,7 +615,11 @@
                           (= c (char 1)) (recur (inc i) (inc ai) ci (StringBuilder.)
                                                 (cond-> out (pos? (.length sb)) (conj (str sb))
                                                         true (conj (arg-expr (nth xs ai) (nth params ai)))))
-                          (= c (char 2)) (recur (inc i) ai (inc ci) (.append sb ^String (const-string (nth consts ci))) out)
+                          (= c (char 2)) (let [k (nth consts ci)]
+                                         (if (= :dynamic (first k))
+                                           (recur (inc i) ai (inc ci) (StringBuilder.)
+                                                  (cond-> out (pos? (.length sb)) (conj (str sb)) true (conj (condy-expr k))))
+                                           (recur (inc i) ai (inc ci) (.append sb ^String (const-string k)) out)))
                           :else (recur (inc i) ai ci (.append sb c) out)))
                       (cond-> out (pos? (.length sb)) (conj (str sb)))))]
         (push-val sim [:A "Ljava/lang/String;"] (if (empty? parts) "" (list* 'java-str parts))))
@@ -791,11 +803,18 @@
                []]
       :throw [(emit sim (list 'throw (list 'cast 'Throwable (:e term)))) []])))
 
+(defn- realize
+  "Form x with every lazy sequence in it realized (its parts computed while the method's context is bound), metadata kept."
+  [x]
+  (cond (seq? x) (with-meta (apply list (map realize x)) (meta x))
+        (vector? x) (with-meta (mapv realize x) (meta x))
+        :else x))
+
 (defn lift-body
   "The Java forms of a method's body: {:body FORM :params [sym ...]} (params the parameters' names after the receiver)
   for method {:access :name :desc} of class own (super its superclass) with symbolic Code code (arbace.repr.jvm.symbolic),
   bsms the class's BootstrapMethods. Throws b2j's refusal (arbace.jvm.b2j.types/refusal) for what b2j does not lift."
-  [{:keys [access desc] mname :name} [_ {:keys [max-locals]} [_ & items] [_ & handlers]] {:keys [own super bsms]}]
+  [{:keys [access desc] mname :name} [_ {:keys [max-locals max-stack]} [_ & items] [_ & handlers]] {:keys [own super bsms major]}]
   (let [static? (pos? (bit-and (long access) 0x0008))
         ctor? (= mname "<init>")
         clinit? (= mname "<clinit>")
@@ -821,9 +840,16 @@
                    (loop [sim (assoc (entry-sim st) :next (nth starts bi)) i (nth starts bi)]
                      (if (and (< i (end-of bi)) (nil? (:term sim)))
                        (do (on-insn i sim)
-                           (recur (assoc (exec sim (nth insns i) lab) :next (inc i)) (inc i)))
+                           (let [sim (exec sim (nth insns i) lab)]
+                             ;; JVMS 4.10.1: the operand stack within max_stack (a long or a double two of it)
+                             (when (> (reduce + 0 (map #(if (t/wide? (:k %)) 2 1) (:stack sim))) (long max-stack))
+                               (refuse :verify "operand stack overflow at instruction " i))
+                             (recur (assoc sim :next (inc i)) (inc i))))
                        sim)))]
     (when (zero? n) (refuse :empty "a Code attribute without instructions"))
+    ;; JVMS 4.9.1 (4.10.1, the type checker): a class file of version 51 or later holds no jsr, jsr_w or ret
+    (when (and major (>= (long major) 51) (some #(#{(quote jsr) (quote ret)} (:op %)) insns))
+      (refuse :verify "jsr is not allowed with a StackMapTable (version " major ")"))
     (binding [*m* m]
       (let [;; the kinds at each block's entry (a worklist to the fixpoint)
             entries (object-array nb)
@@ -936,5 +962,5 @@
             binds (vec (concat (binding 'pc :i (long (if (and call-block (= prologue #{call-block})) (or (first main) 0) 0)))
                                (mapcat (fn [[v vk]] (binding v vk (get pinit v (t/vzero vk))))
                                        (sort-by (comp str key) vars))))]
-        {:body (list* 'let binds body)
+        {:body (realize (list* (quote let) binds body))
          :params (mapv #(with-meta (nth % 2) {:tag (t/desc-sym (second %))}) pnames)}))))
