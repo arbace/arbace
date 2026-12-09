@@ -418,6 +418,12 @@ records' byte for byte, not re-recorded. The roundtrip (`bin/repr-mlir roundtrip
 Dialect/LLVMIR/nvvm-target-invalid.mlir#1, core tier `:pass` to `:expects-errors` (NVVMTargetAttr::verify at the read,
 M4), the coordinator's to re-record in `read-results.edn`; core tier 8,807 pass, 2 empty-entry-block, 534 expects-errors.
 
+At the merge of mlir2-1208 3280daa76 (E1i; `c98845904`, clean), with E1e's copy of NVVM's checks removed from llvm.func's port
+and E1's control `llvm-mute-func-nvvm` on the registry (633-M24): `diag check --record --verify expects valid` the same rows
+(expects 2,263 / 2 / 0 / 0 / 458, valid 4,707 / 0; 603 s, 2.46 GiB), `diag test` 89 of 89, `verify-ods check` the record's
+byte for byte, `ops-test` 0 failing (1,678 checks, the 311 controls as they must, `dialect-attrs` and `llvm-mute-func-nvvm`
+among them), the roundtrip moving Dialect/LLVMIR/nvvm-target-invalid.mlir#1 alone.
+
 ## Decisions
 
 **DECISION 633-M1 (the verify hook is opt-in).** `arbace.mlir.verify` sets `asm/verify-hook` only when `(v/install-verify-hook!)`
@@ -676,8 +682,11 @@ M's files): `port-remarks-at` set where `port-results-at` is (a result map of re
 them since M4); `asm/verify-op-attributes` in `on-entrance-op!`; the check binds `asm/*reader-warnings*` around the read and
 emits the warnings first (a nil location unknown, `expected-warning @unknown`; Linalg/invalid.mlir#181), and judges a valid
 section whose RUN lines do not verify diagnostics on its errors alone (mlir-opt prints remarks and warnings and exits 0:
-IR/test-verifiers-op.mlir#0). Alternative considered: keeping M's registry beside E1g's (two walks asking two lists, the
-roundtrip's canonical print blind to M's hooks).
+IR/test-verifiers-op.mlir#0). E1e's copy of NVVM's checks in llvm.func's port (`verify_llvm.ae`'s
+`verify-nvvm-operation-attributes`, written while asm/verify-failure walked no hook) is removed, LLVMFuncOp::verify having none
+of it, and E1's control `llvm-mute-func-nvvm` takes NVVM's hook off the registry (`:mute-op-attr`) instead of llvm.func's port:
+with both, muting either left the other catching its subject (the coordinator's call, 2026-12-09). Alternative considered:
+keeping M's registry beside E1g's (two walks asking two lists, the roundtrip's canonical print blind to M's hooks).
 
 ## 23.1.7 against the pin
 

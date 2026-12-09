@@ -1163,23 +1163,9 @@
 
 (defn- symbol-first [f] (fn [op] (or (verify-symbol-parent op) (f op))))
 
-(defn- verify-nvvm-operation-attributes
-  ;; mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp: NVVMDialect::verifyOperationAttribute, for llvm.func's discardable `nvvm.`
-  ;; attributes in name order (IR/Verifier.cpp's verifyOnEntrance calls it for every op's, before its invariants; ported on
-  ;; llvm.func alone, where the pinned tests put them: the check of `nvvm.kernel` on another op is not ported)
-  [op]
-  (let [a (c/op-discardable op)]
-    (some (fn [[^String nm v]]
-            (cond
-              (and (contains? #{"nvvm.maxntid" "nvvm.reqntid" "nvvm.cluster_dim"} nm)
-                   (not (and (seq? v) (= 'array (first v)) (= 'i32 (second v)) (<= 1 (count (nth v 2)) 3))))
-              (str "'\"" nm "\"' attribute must be integer array with maximum 3 index")
-              (and (contains? #{"nvvm.minctasm" "nvvm.maxnreg" "nvvm.cluster_max_blocks"} nm) (not (int-attr? v)))
-              (str "'\"" nm "\"' attribute must be integer constant")
-              (and (= "nvvm.blocksareclusters" nm)
-                   (not (and (c/has-attr? op "nvvm.reqntid") (c/has-attr? op "nvvm.cluster_dim"))))
-              "'\"nvvm.blocksareclusters\"' attribute must be used along with 'nvvm.reqntid' and 'nvvm.cluster_dim'"))
-          (when (map? a) (c/sorted-pairs a)))))
+;; NVVMDialect::verifyOperationAttribute is M's port on E1g's registry (arbace.repr.mlir.ops.verify-dialects,
+;; asm/register-op-attribute-verifier!), which asm/verify-result walks before each op's :verify, as Verifier.cpp's verifyOnEntrance
+;; does; llvm.func's port has no copy of it since M5 (queue 633, the coordinator's call: LLVMFuncOp::verify has none)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; registration
@@ -1205,9 +1191,9 @@
 (reg "llvm.extractvalue" verify-extractvalue "ExtractValueOp::verify")
 (reg "llvm.fence" verify-fence "FenceOp::verify")
 (vu/port! "llvm.func"
-          {:verify (fn [op] (or (verify-nvvm-operation-attributes op) ((symbol-first verify-llvm-func) op)))
+          {:verify (symbol-first verify-llvm-func)
            :verify-regions verify-llvm-func-regions
-           :cpp ["mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp: NVVMDialect::verifyOperationAttribute, verifyRegionArgAttribute"
+           :cpp ["mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp: NVVMDialect::verifyRegionArgAttribute"
                  "mlir/include/mlir/IR/SymbolInterfaces.td: SymbolOpInterface's verify (the parent's trait)"
                  (str dialect-cpp "LLVMDialect::verifyRegionArgAttribute, verifyRegionResultAttribute, verifyParameterAttribute")
                  (str dialect-cpp "LLVMFuncOp::verify") (str dialect-cpp "LLVMFuncOp::verifyRegions")]
