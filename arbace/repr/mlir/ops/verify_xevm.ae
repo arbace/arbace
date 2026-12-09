@@ -1,0 +1,176 @@
+(ns arbace.repr.mlir.ops.verify-xevm
+  "XeVM's hand verifiers (queue 633, track M4; doc/mlir/VERIFY.md, M4): ports of mlir/lib/Dialect/LLVMIR/IR/XeVMDialect.cpp at
+  llvmorg-23.1.5, the ops' verify() with their helpers (verifyMatrixInput, verify2DBlockLoadRestriction,
+  verify2DBlockStoreRestriction, verify1DBlockArg) and XeVMTargetAttr::verify (getChecked's, registered with the attribute
+  parser; its check that a link file exists on disk is not judged: the file system is not the test's). getConstantIntValue
+  of an operand is asked of its defining op in the section's forms (arith.constant, llvm.mlir.constant; without the forms
+  the check is skipped). Loading it registers the ports (verify-util/port!)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private cpp "mlir/lib/Dialect/LLVMIR/IR/XeVMDialect.cpp: ")
+
+(defn- err [op & parts] (c/op-error op (apply str parts)))
+(defn- iv [op ^String nm] (some-> (c/get-attr op nm) c/int-value long))
+(defn- flag? [op ^String nm] (let [v (c/get-attr op nm)] (or (true? v) (= 'unit v) (= 1 (c/int-value v)))))
+(defn- otype [op ^String nm] (second (first (get (vu/operand-groups op) nm))))
+(defn- result-type [op] (first (asm/op-result-types op)))
+(defn- pow2? [^long x] (and (pos? x) (zero? (bit-and x (dec x)))))
+(defn- elements ^long [t] (reduce * 1 (map long (c/shape t))))
+(defn- width [t] (c/int-or-float-bit-width t))
+
+(defn- constant-int
+  ;; getConstantIntValue(Value): the integer of the operand's defining constant op, nil when none is known
+  [op ^String nm]
+  (let [v (nth (first (get (vu/operand-groups op) nm)) 2 nil) d (vu/defining-op v)]
+    (when (and d (contains? #{"arith.constant" "llvm.mlir.constant"} (asm/op-name d)))
+      (some-> (c/get-attr d "value") c/int-value long))))
+
+(defn- verify-matrix-input
+  ;; verifyMatrixInput
+  [op]
+  (let [w (constant-int op "base_width") p (constant-int op "base_pitch") es (iv op "elem_size_in_bits")
+        th (iv op "tile_height") vb (iv op "v_blocks")]
+    (cond (and p w (< (long p) (long w))) (err op "4th operand (base pitch) should be >= 2nd operand (base width)")
+          (or (< es 8) (not (pow2? es)) (> es 32)) (err op "expecting 'elem_size_in_bits' to be 8, 16, or 32")
+          (or (> th 32) (not (pow2? th))) (err op "expecting tile_height to be 1, 2, 4, 8, 16, or 32")
+          (and vb (or (> (long vb) 8) (not (pow2? vb)))) (err op "expecting v_blocks to be 1, 2, 4, or 8"))))
+
+(defn- verify-2d-load-restriction
+  ;; verify2DBlockLoadRestriction
+  [op]
+  (let [rt (result-type op) et (c/element-type rt) ew (width et)
+        es (iv op "elem_size_in_bits") th (iv op "tile_height") tw (iv op "tile_width") vb (iv op "v_blocks")
+        tr (flag? op "transpose") pr (flag? op "pack_register")
+        between (fn [x lo hi what] (when (or (< x lo) (> x hi)) (err op "expecting " what " to be between " lo " and " hi)))]
+    (if-not ew
+      (err op "expecting result element type to be int or float")
+      (let [size (* (elements rt) (long ew)) expected (quot (* es th tw vb) 16)]
+        (cond
+          (not= size expected) (err op "result size of " size " bits does not match the expected size of " expected " bits")
+          (and tr pr) (err op "transpose and pack_register are mutually exclusive")
+          (and (not tr) (not pr))
+          (or (between th 1 32 "tile_height")
+              (case (long es)
+                8 (or (between tw 4 64 "tile_width")
+                      (when-not (contains? #{1 2 4} vb) (err op "expecting v_blocks to be 1, 2, or 4"))
+                      (when (> (* tw vb) 64) (err op "tile_width * v_blocks should be less than or equal to 64 for 8 bit elements")))
+                16 (or (between tw 2 32 "tile_width")
+                       (when-not (contains? #{1 2 4} vb) (err op "expecting v_blocks to be 1, 2, or 4"))
+                       (when (> (* tw vb) 32) (err op "tile_width * v_blocks should be less than or equal to 32 for 16 bit elements")))
+                32 (or (between tw 1 16 "tile_width")
+                       (when-not (contains? #{1 2} vb) (err op "expecting v_blocks to be 1 or 2"))
+                       (when (> (* tw vb) 16) (err op "tile_width * v_blocks should be less than or equal to 16 for 32 bit elements")))
+                64 (or (between tw 1 8 "tile_width") (when (not= 1 vb) (err op "expecting v_blocks to be 1")))
+                (err op "expecting elem_size_in_bits to be 8, 16, 32, or 64")))
+          tr
+          (or (when (not= 1 vb) (err op "expecting v_blocks to be 1"))
+              (case (long es)
+                32 (or (between th 1 32 "tile_height") (between tw 1 8 "tile_width"))
+                64 (or (when (not= 8 th) (err op "expecting tile_height to be 8 for 64 bit elements"))
+                       (when-not (contains? #{1 2 4} tw) (err op "expecting tile_width to be 1, 2, or 4")))
+                (err op "transpose is only supported for 32 and 64 bit elements")))
+          :else
+          (or (when-not (contains? #{1 2 4} vb) (err op "expecting v_blocks to be 1, 2, or 4"))
+              (case (long es)
+                8 (or (between th 4 32 "tile_height") (between tw 4 16 "tile_width"))
+                16 (or (between th 2 32 "tile_height") (between tw 2 16 "tile_width")
+                       (when (> (* tw vb) 32) (err op "tile_width * v_blocks should be less than or equal to 32 for 16 bit elements")))
+                (err op "pack_register is only supported for 8 and 16 bit elements"))))))))
+
+(defn- verify-block-load-2d
+  ;; BlockLoad2dOp::verify
+  [op]
+  (or (verify-2d-load-restriction op)
+      (verify-matrix-input op)
+      (let [ew (width (c/element-type (result-type op)))]
+        (cond (nil? ew) (err op "expecting result element type to be int of float")
+              (and (or (= 32 (iv op "elem_size_in_bits")) (flag? op "pack_register")) (not= 32 ew))
+              (err op "expecting result element type to be 32 bits")
+              (and (flag? op "pack_register") (not= 16 (iv op "tile_width")))
+              (err op "tile_width when pack_register is true should be equal to subgroup size (16 elements)")))))
+
+(defn- verify-2d-store-restriction
+  ;; verify2DBlockStoreRestriction
+  [op]
+  (let [th (iv op "tile_height") tw (iv op "tile_width")
+        between (fn [x lo hi what] (when (or (< x lo) (> x hi)) (err op "expecting " what " to be between " lo " and " hi)))]
+    (or (between th 1 8 "tile_height")
+        (case (long (iv op "elem_size_in_bits"))
+          8 (between tw 4 64 "tile_width")
+          16 (between tw 2 32 "tile_width")
+          32 (between tw 1 16 "tile_width")
+          64 (between tw 1 8 "tile_width")
+          (err op "expecting elem_size_in_bits to be 8, 16, 32, or 64"))
+        ;; getVBlocks: the store has none, ODS's 1
+        nil)))
+
+(defn- verify-tile-width
+  ;; the tile_width switch of BlockStore2dOp::verify (32: 16) and BlockPrefetch2dOp::verify (32: 8 or 16)
+  [op prefetch]
+  (let [tw (iv op "tile_width")]
+    (case (long (iv op "elem_size_in_bits"))
+      8 (when-not (contains? #{16 32} tw) (err op "tile_width for 8 bit elements should be equal to 16 or 32"))
+      16 (when (not= 16 tw) (err op "tile_width for 16 bit elements should be equal to 16"))
+      32 (if prefetch
+           (when-not (contains? #{8 16} tw) (err op "tile_width for 32 bit elements should be equal to 8 or 16"))
+           (when (not= 16 tw) (err op "tile_width for 32 bit elements should be equal to 16")))
+      nil)))
+
+(defn- verify-block-store-2d [op] (or (verify-2d-store-restriction op) (verify-matrix-input op) (verify-tile-width op false)))
+(defn- verify-block-prefetch-2d [op] (or (verify-matrix-input op) (verify-tile-width op true)))
+
+(defn- verify-1d-block-arg
+  ;; verify1DBlockArg (the load's result, the store's value)
+  [t op]
+  (when (c/vector-type? t)
+    (let [n (elements t)]
+      (if (= 1 (quot (long (or (width (c/element-type t)) 0)) 8))
+        (when-not (contains? #{2 4 8 16} n) (err op "vector size must be 2, 4, 8 or 16 for 8-bit element type"))
+        (when-not (contains? #{2 4 8} n) (err op "vector size must be 2, 4 or 8 for element type > 8 bits"))))))
+
+(defn- verify-mma
+  ;; MMAOp::verify, MMAMxOp::verify
+  [op]
+  (let [ct (otype op "c")]
+    (when (and ct (not= (c/type-text ct) (c/type-text (result-type op))))
+      (err op "type of C operand must match result type"))))
+
+(defn- verify-trunc-ext
+  ;; TruncfOp::verify (narrower), ExtfOp::verify (wider): the second check emitError, no name
+  [wider? op]
+  (let [s (otype op "src") d (result-type op)]
+    (cond (not= (c/vector-type? s) (c/vector-type? d))
+          (err op "both src and dst should be vector types or both should be scalar types")
+          :else
+          (let [sw (width (vu/element-type-or-self s)) dw (width (vu/element-type-or-self d))]
+            (when (and sw dw)
+              (if wider?
+                (when (>= (long sw) (long dw)) "dst element bitwidth should be greater than src element bitwidth")
+                (when (<= (long sw) (long dw)) "dst element bitwidth should be less than src element bitwidth")))))))
+
+(a/register-verify!
+ "xevm" :attr "target"
+ ;; XeVMTargetAttr::verify (O 2, triple "spirv64-unknown-unknown", chip "bmg" when absent)
+ (fn [m]
+   (let [o (:O m 2) o (if (seq? o) (c/int-value o) o) files (:linkFiles m)]
+     (cond (or (< (long o) 0) (> (long o) 3)) "The optimization level must be a number between 0 and 3."
+           (= "" (:triple m "spirv64-unknown-unknown")) "The target triple cannot be empty."
+           (= "" (:chip m "bmg")) "The target chip cannot be empty."
+           (and (vector? files) (some #(= "" %) files)) "File paths in linkFiles cannot be empty."))))
+
+(defn- reg [nm f cls] (vu/port! nm {:verify f :cpp [(str cpp cls "::verify")] :by "M4"}))
+
+(reg "xevm.blockload2d" verify-block-load-2d "BlockLoad2dOp")
+(reg "xevm.blockstore2d" verify-block-store-2d "BlockStore2dOp")
+(reg "xevm.blockprefetch2d" verify-block-prefetch-2d "BlockPrefetch2dOp")
+(reg "xevm.blockload" #(verify-1d-block-arg (result-type %) %) "BlockLoadOp")
+(reg "xevm.blockstore" #(verify-1d-block-arg (otype % "val") %) "BlockStoreOp")
+(reg "xevm.mma" verify-mma "MMAOp")
+(reg "xevm.mma_mx" verify-mma "MMAMxOp")
+(reg "xevm.truncf" (partial verify-trunc-ext false) "TruncfOp")
+(reg "xevm.extf" (partial verify-trunc-ext true) "ExtfOp")

@@ -2172,6 +2172,28 @@ covers what.
   verification), `attrs.ae` and `attrs/llvm.ae` (`mlir/lib/Dialect/LLVMIR/IR/LLVMAttrs.cpp`'s `TBAANodeAttr::classof`), `generic.ae`
   (`mlir/lib/AsmParser/Parser.cpp`'s dialect resources and `Token.cpp`'s `getHexStringValue`), `ops/function.ae`
   (`mlir/include/mlir/Interfaces/FunctionInterfaces.h`'s `verifyTrait`) and `ops/linalg.ae` (`convertScalarToDtype`'s warning), the same way.
+- `arbace/repr/mlir/ops/verify_nvvm.ae`, `verify_xevm.ae`, `verify_transform.ae` and `verify_dialects.ae`
+  (`arbace.repr.mlir.ops.verify-nvvm`, `.verify-xevm`, `.verify-transform`, `.verify-dialects`: queue 633 track M4's hand ports,
+  doc/mlir/VERIFY.md, ML6) and `test/mlir/ops-e1e/nvvm.edn`, `xevm.edn`, `transform.edn`, `dialect-attrs.edn` (M5): ports of the `verify()` of
+  `mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp` (with `NVVMTargetAttr::verify`, `verifyTarget` and
+  `NVVMDialect::verifyOperationAttribute`), `XeVMDialect.cpp`, `ROCDLDialect.cpp`'s and
+  `mlir/lib/Dialect/Bufferization/IR/BufferizationDialect.cpp`'s `verifyOperationAttribute` (with
+  `mlir/lib/Interfaces/SideEffectInterfaces.cpp`'s `hasEffect` and the effect decorators' names of
+  `mlir/include/mlir/Interfaces/SideEffectInterfaces.td`; called at `mlir/lib/IR/Verifier.cpp`'s verifyOnEntrance by M4's
+  lines in `arbace/mlir/verify.ae`, since M5 through E1g's registry in `asm.ae`, which also take
+  `mlir/test/lib/Dialect/TestDyn/TestDynDialect.cpp`'s op verifier),
+  `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`'s `GPUModuleOp::verify`, `mlir/lib/Dialect/Linalg/TransformOps/LinalgMatchOps.cpp`,
+  `LinalgTransformOps.cpp` (InterchangeOp, PadOp, MultiTileSizesOp, PackGreedilyOp) and
+  `mlir/lib/Dialect/Transform/Interfaces/MatchInterfaces.cpp`, and the tables they read, `mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td`
+  (the WMMA shapes, `NVVMRequiresSM`); M4's additions to `arbace/mlir/preds.ae`, `mlir/preds-hand.edn` and
+  `arbace/mlir/verify_ods.ae` port the external models of `mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp` and
+  `mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp`, `VectorType::scaleElementBitwidth` (`mlir/lib/IR/BuiltinTypes.cpp`),
+  `mlir/lib/TableGen/CodeGenHelpers.cpp`'s successor message, `VectorType::allDimsScalable` (`mlir/include/mlir/IR/BuiltinTypes.td`),
+  setPropertiesFromAttr's properties (`mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp`, `mlir/lib/IR/ODSSupport.cpp`,
+  `mlir/lib/AsmParser/Parser.cpp`) and quote the predicates of `mlir/include/mlir/Dialect/ArmNeon/ArmNeon.td`,
+  `mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOps.td` and `mlir/test/lib/Dialect/Test/TestOps.td`; the messages are the LLVM Project's
+  text and the cases' sections the pinned `mlir/test`'s, all from `llvm-project-23.1.5.src.tar.xz`, under the Apache License 2.0
+  with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/repr/mlir/ops/scf.ae`, `affine.ae`, `linalg.ae` and `build.ae` (`arbace.repr.mlir.ops.scf`, `.affine`, `.linalg`,
   `.build`: MLIR's custom syntax, queue 633 track E2, ML4, doc/mlir/OPS-E2.md), the SSA-id mode of `arbace/repr/mlir/affine.ae`,
   `test/mlir/ops_e2.ae`, `test/mlir/controls-ops-e2.edn`, `test/mlir/linalg_named.ae` and the generated
@@ -2442,6 +2464,17 @@ covers what.
   createTargetInit, createTargetDeinit, FixupDebugInfoForOutlinedFunction, registerTargetGlobalVariable,
   createOffloadEntriesAndInfoMetadata, emitUserDefinedMapper, emitUsed) and `llvm/lib/Frontend/Offloading/Utility.cpp`
   (emitOffloadingEntry); no code copied.
+- The Q6 parts of `arbace/mlir/llvm/{ompb,omp}.ae` and `arbace/mlir/llvm.ae`'s casts (cancellation, the allocate directive,
+  declare target on the device; MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q6: cancellation, allocate_dir, and declare target on
+  the device"; queue 633, track Q6): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of
+  `test/mlir/corpora.edn`), function for function: `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp`
+  (convertOmpCancel, convertOmpCancellationPoint, pushCancelFinalizationCB, popCancelFinalizationCB, convertAllocateDirOp,
+  convertAllocateFreeOp, convertDeclareTargetAttr's device branch, getRefPtrIfDeclareTarget, getDeclareTargetRefPtrSuffix,
+  handleDeclareTargetMapVar, allocatePrivateVars, cleanupPrivateVars), `mlir/lib/Dialect/OpenMP/Utils/Utils.cpp`
+  (opInSharedDeviceContext), `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (createCancel, createCancellationPoint,
+  emitCancelationCheckImpl, FinalizationInfo::mergeFiniBB, createOMPAlloc, createOMPAlignedAlloc, createOMPFree,
+  getAddrOfDeclareTargetVar, registerTargetGlobalVariable and OffloadEntriesInfoManager::registerDeviceGlobalVarEntryInfo on
+  the device) and `llvm/include/llvm/IR/IRBuilder.h` (CreateCast's value of the destination type); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from

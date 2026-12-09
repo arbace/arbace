@@ -48,6 +48,9 @@
                  :thread_limit_vars]
    "omp.target_data" [:device :if_expr :map_vars :map_iterated :use_device_addr_vars :use_device_ptr_vars]
    "omp.declare_mapper.info" [:map_vars :map_iterated]
+   "omp.cancel" [:if_expr]
+   "omp.allocate_dir" [:varList :allocator]
+   "omp.allocate_free" [:varList :allocator]
    "omp.target_enter_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
    "omp.target_exit_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
    "omp.target_update" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]})
@@ -139,6 +142,37 @@
   (some #(and (seq? %) (= 'op (first %)) (#{"omp.cancel" "omp.cancellation_point"} (l/op-name %)))
         (tree-seq coll? seq (l/op-regions f))))
 
+(defn- push-cancel-fini!
+  "pushCancelFinalizationCB: a finalization of the directive `dk` (cancellable when the op holds an omp.cancel or
+  omp.cancellation_point) whose callback ends the block a cancellation branched to with a branch to that block itself, a
+  placeholder kept in the atom returned (popCancelFinalizationCB sets its successor)."
+  [f dk]
+  (let [terms (atom [])]
+    (ompb/push-fini! (fn [[b _ :as ip]]
+                       (cfg/with-guard
+                         (cfg/restore-ip! ip)
+                         (swap! terms conj (:id (cfg/emit-br! b true)))))
+                     dk (construct-cancellable? f))
+    terms))
+
+(defn- pop-cancel-fini!
+  "popCancelFinalizationCB: the finalization popped; each placeholder branch's successor set to the single predecessor of the
+  block of the point after the construct (the construct's finalization block)."
+  [terms after-ip]
+  (ompb/pop-fini!)
+  (when (seq @terms)
+    (let [ab (first (cfg/resolve-ip after-ip))
+          ps (vec (:preds ab))
+          fini (if (= 1 (count ps)) (first ps) (fail "a cancelled construct's continuation without a single predecessor"))]
+      (doseq [id @terms]
+        (let [b (cfg/block-containing l/*fn* id)
+              old (first (:succs (cfg/inst-info (cfg/record-of b id))))]
+          (cfg/replace-uses-in! b id old fini))))))
+
+(def ^:private cancel-directive
+  "convertCancellationConstructType: the clause's construct as the OpenMP directive."
+  {"parallel" :parallel "loop" :for "sections" :sections "taskgroup" :taskgroup})
+
 (def ^:dynamic *omp-parents*
   "The omp ops being converted around the current one, the outermost first (Operation::getParentOp's chain, as far as
   opIsInSingleThread looks)."
@@ -218,23 +252,52 @@
     {:args (subvec args start (+ start (count vars)))
      :vars vars
      :decls (mapv #(lookup-symbol "omp.private" (sym-name %)) syms)
-     :llvm (atom [])}))
+     :llvm (atom [])
+     :op f}))
+
+(declare alloca-uses-require-shared-mem? enum-value)
+
+(defn- op-in-shared-device-context?
+  "omp::opInSharedDeviceContext (OpenMP/Utils/Utils.cpp): on the target device, not an omp.parallel; an omp.target (the op
+  itself, none around it) of the generic kernel type. Inside a kernel every other op is refused (O5), so the rest (an op inside
+  a generic omp.target with no omp.parallel between, or in a declare target function not device_type(host)) is not reached."
+  [f]
+  (let [nm (l/op-name f)]
+    (cond
+      (= "omp.parallel" nm) false
+      (not (ompb/target-device?)) false
+      (and (= "omp.target" nm) (not (some #{"omp.target" "omp.parallel"} (butlast *omp-parents*))))
+      (= "generic" (enum-value (l/attr f :kernel_type)))
+      :else (ompb/orefuse (str "opInSharedDeviceContext of " nm " on the target device (O6)")))))
+
+(defn- private-needs-shared-mem?
+  "allocatePrivateVars' and cleanupPrivateVars' test: the op in a shared device context and the private clause's block argument
+  `ba` used where shared memory is needed (omp::allocaUsesRequireSharedMem)."
+  [info ba]
+  (and (op-in-shared-device-context? (:op info))
+       (alloca-uses-require-shared-mem? ba (first (l/op-regions (:op info))))))
 
 (defn- region-n [decl k] (nth (l/op-regions decl) k))
 (defn- firstprivate? [decl] (= "firstprivate" (l/enum-str (l/attr decl :data_sharing_type))))
 
 (defn- allocate-private-vars!
-  "allocatePrivateVars: the alloca block split at its terminator (omp.region.after_alloca), an alloca omp.private.alloc of
-  each private type before the alloca block's new terminator. The block after the allocas."
+  "allocatePrivateVars: the alloca block split at its terminator (omp.region.after_alloca), before the alloca block's new
+  terminator for each private type __kmpc_alloc_shared when its block argument needs shared memory in a shared device context
+  (createOMPAllocShared), else an alloca omp.private.alloc, cast to the program's address space when the alloca address space
+  differs. The block after the allocas."
   [info [ab _]]
   (let [after (cfg/with-ip [ab (cfg/term-id ab)]
-                (cfg/split-bb! l/*fn* true "omp.region.after_alloca"))]
+                (cfg/split-bb! l/*fn* true "omp.region.after_alloca"))
+        aas (ompb/alloca-as) das (ompb/default-target-as)]
     (cfg/with-guard
-      (doseq [d (:decls info)]
+      (doseq [[d ba] (map vector (:decls info) (:args info))]
         (cfg/restore-ip! [ab (cfg/term-id ab)])
-        (when (not= (ompb/alloca-as) (ompb/default-target-as))
-          (ompb/orefuse "a private variable's addrspacecast (the alloca address space not the program's)"))
-        (swap! (:llvm info) conj (ompb/alloca! (l/ltype (l/attr d :type)) "omp.private.alloc"))))
+        (let [t (l/ltype (l/attr d :type))]
+          (swap! (:llvm info) conj
+                 (if (private-needs-shared-mem? info ba)
+                   (ompb/alloc-shared! t)
+                   (let [a (ompb/alloca! t "omp.private.alloc")]
+                     (if (not= aas das) (l/cast! 'addrspacecast a (ompb/ptr-of das)) a)))))))
     after))
 
 (defn- init-private-vars!
@@ -302,9 +365,13 @@
         (inline-convert-regions! region region-name)))))
 
 (defn- cleanup-private-vars!
-  "cleanupPrivateVars: the dealloc regions inlined (omp.private.dealloc) on the private variables."
+  "cleanupPrivateVars: the dealloc regions inlined (omp.private.dealloc) on the private variables, then __kmpc_free_shared of
+  each one allocated in shared memory (createOMPFreeShared)."
   [info]
-  (inline-cleanup! (mapv #(region-n % 2) (:decls info)) @(:llvm info) "omp.private.dealloc" false))
+  (inline-cleanup! (mapv #(region-n % 2) (:decls info)) @(:llvm info) "omp.private.dealloc" false)
+  (doseq [[d v ba] (map vector (:decls info) @(:llvm info) (:args info))
+          :when (private-needs-shared-mem? info ba)]
+    (ompb/free-shared! v (l/ltype (l/attr d :type)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Reductions (collectReductionDecls, allocReductionVars, initReductionVars, collectReductionInfo, the generators)
@@ -663,7 +730,6 @@
   [f]
   (let [s (segs f)
         _ (check-wsloop! f s)
-        _ (when (construct-cancellable? f) (ompb/orefuse "a cancellable worksharing loop (O4)"))
         region (first (l/op-regions f))
         ;; getWrappedLoop: the loop nest inside the nested wrappers
         loop-op (loop [o (first (l/mlir-block-ops (first (l/region-blocks region))))]
@@ -692,7 +758,7 @@
         mod (some-> (l/attr f :schedule_mod) l/enum-str)
         simd? (l/flag? f :schedule_simd)
         needs-barrier? (not (l/flag? f :nowait))
-        _ (ompb/push-fini! (fn [_] nil) :for false)
+        terms (push-cancel-fini! f :for)
         dl l/*cur-loc*
         lp (linear-processor! f s nil)
         [cont _] (convert-omp-op-regions! region "omp.wsloop.region" false true)
@@ -704,13 +770,13 @@
       (split-linear-fini! lp (:exit cli)))
     (cfg/restore-ip! [cont (cfg/first-id cont)])
     (when lp (rewrite-in-place! lp (ompb/cli-body cli) (:latch cli)))
-    (ompb/apply-workshare-loop! dl cli alloca-ip needs-barrier? kind chunk simd? (= mod "monotonic") (= mod "nonmonotonic") ordered?
-                                (if dist :distribute-for :for) has-dist? dist-chunk)
-    (when lp
-      (let [old (cfg/ip)]
-        (finalize-linear-vars! lp (or (ompb/last-iter) (fail "`lastiter` in CanonicalLoopInfo is nullptr")))
-        (cfg/restore-ip! old)))
-    (ompb/pop-fini!)
+    (let [wsloop-ip (ompb/apply-workshare-loop! dl cli alloca-ip needs-barrier? kind chunk simd? (= mod "monotonic")
+                                                (= mod "nonmonotonic") ordered? (if dist :distribute-for :for) has-dist? dist-chunk)]
+      (when lp
+        (let [old (cfg/ip)]
+          (finalize-linear-vars! lp (or (ompb/last-iter) (fail "`lastiter` in CanonicalLoopInfo is nullptr")))
+          (cfg/restore-ip! old)))
+      (pop-cancel-fini! terms wsloop-ip))
     (when task-mod? (task-reduction-modifier-fini! true))
     (create-reductions-and-cleanup! ri alloca-ip (l/flag? f :nowait))
     (cleanup-private-vars! info)))
@@ -1170,11 +1236,11 @@
                                    (cfg/restore-ip! [l/*insert* (cfg/term-id l/*insert*)])
                                    (ompb/create-free! sptr)))))))
               one (fn [k] (when-let [v (first (get s k))] (l/value-of v)))
-              _ (ompb/push-fini! (fn [_] (ompb/orefuse "a task's cancellation")) :taskgroup (construct-cancellable? f))
+              terms (push-cancel-fini! f :taskgroup)
               after (ompb/create-task! {:alloca-ip alloca-ip :body-gen body-gen :tied? (not (l/flag? f :untied))
                                         :final (one :final) :if-cond (one :if_expr) :deps (depend-data f (:depend_vars s))
                                         :mergeable? (l/flag? f :mergeable) :event (one :event_handle) :priority (one :priority)})]
-          (ompb/pop-fini!)
+          (pop-cancel-fini! terms after)
           (cfg/restore-ip! after))))))
 
 (def ^:private pure-ops
@@ -1345,13 +1411,13 @@
               [grainsize sched] (cond (one :grainsize) [(one :grainsize) 1]
                                       (one :num_tasks) [(one :num_tasks) 2]
                                       :else [nil 0])
-              _ (ompb/push-fini! (fn [_] (ompb/orefuse "a taskloop's cancellation")) :taskgroup (construct-cancellable? f))
+              terms (push-cancel-fini! f :taskgroup)
               after (ompb/create-taskloop! {:alloca-ip alloca-ip :body-gen body-gen :loop-info (fn [] @*loop-info*)
                                             :lb lb :ub ub :step step :untied? (l/flag? f :untied) :if-cond (one :if_expr)
                                             :grainsize grainsize :nogroup? (or (l/flag? f :nogroup) (boolean implicit-tg?))
                                             :sched sched :final (one :final) :mergeable? (l/flag? f :mergeable)
                                             :priority (one :priority) :collapse collapse :dup-cb (when sptr dup-cb) :ctx-ptr sptr})]
-          (ompb/pop-fini!)
+          (pop-cancel-fini! terms after)
           (cfg/restore-ip! after)
           (when implicit-tg?
             (let [ident (ompb/ident-here!)
@@ -1649,6 +1715,28 @@
 (defn- declare-target-link? [lv] (= "link" (declare-target-capture lv)))
 (defn- declare-target-to? [lv] (#{"to" "enter"} (declare-target-capture lv)))
 
+(declare find-file-loc)
+
+(defn- ref-through-pointer?
+  "A link variable, or a to or enter one under unified shared memory: reached through its reference pointer."
+  [lv]
+  (boolean (or (declare-target-link? lv)
+               (and (declare-target-to? lv) (get-in @l/*m* [:omp :requires-unified-shared-memory])))))
+
+(defn- ref-ptr-if-declare-target
+  "getRefPtrIfDeclareTarget: a variable reached through its reference pointer gets the module's global of its name with
+  getDeclareTargetRefPtrSuffix (_FILEID for a private symbol, the location's file and line, then _decl_tgt_ref_ptr), the
+  name itself when it holds the suffix; nil otherwise or when there is no such global."
+  [lv]
+  (when-let [g (global-op-of lv)]
+    (when (ref-through-pointer? lv)
+      (let [nm (str (l/attr g :sym_name))
+            fid (when (= "private" (l/attr g :sym_visibility))
+                  (let [loc (or (find-file-loc (l/op-loc g)) (fail "a private declare target global without a file location"))]
+                    (:file (ompb/target-entry-info (nth loc 1) (nth loc 2) ""))))
+            suffix (str (when fid (str "_" (Long/toHexString (bit-and (long fid) 0xFFFFFFFF)))) "_decl_tgt_ref_ptr")]
+        (l/lookup-global (if (.contains nm suffix) nm (str nm suffix)))))))
+
 (defn- pointer-map? "checkIfPointerMap." [mop]
   (boolean (or (seq (:var_ptr_ptr (msegs mop))) (declare-target-link? (l/value-of (first (:var_ptr (msegs mop))))))))
 
@@ -1708,14 +1796,12 @@
             offload (if (and vpp (not attach-ref?)) vpp vp)
             orig (l/value-of offload)
             ptr (if attach-ref? (l/value-of vpp) orig)
-            usm? (get-in @l/*m* [:omp :requires-unified-shared-memory])
-            _ (when (or (declare-target-link? orig) (and (declare-target-to? orig) usm?))
-                (ompb/orefuse "a declare target variable's reference pointer (getRefPtrIfDeclareTarget, O5)"))
-            dt? (boolean (declare-target-to? orig))
+            ref (ref-ptr-if-declare-target orig)
+            dt? (boolean (or ref (declare-target-to? orig)))
             vpt (l/ltype (l/attr mop :var_ptr_type))
             vppt (when vpp (l/ltype (l/attr mop :var_ptr_ptr_type)))
             size-t (if (or attach-ref? (not vpp)) vpt vppt)]
-        (swap! data conj {:orig orig :ptr ptr :base orig :decl-target? dt? :clause mop :base-type (or vppt vpt)
+        (swap! data conj {:orig orig :ptr ptr :base (or ref orig) :decl-target? dt? :clause mop :base-type (or vppt vpt)
                           :size (size-in-bytes! size-t (when-not attach-ref? mop))
                           :type (convert-clause-map-flags mt) :name (mapping-information! mop) :dev :none
                           :mapper (mapper-op-of mop) :mapping? true :member? (member? map-vars mop)})))
@@ -2402,15 +2488,14 @@
         inputs (into he-inputs (for [e data :when (not (or (:decl-target? e) (:member? e) (has-bits? (long (:type e)) attach)))] (:orig e)))
         [alloca-ip dealloc] (find-alloc-insert-points!)
         _ (when (and device? (seq (:depend_vars s))) (ompb/orefuse "a target region's depend clause on the target device"))
-        ;; handleDeclareTargetMapVar after createTarget on the device
-        _ (when (and device? (some :decl-target? data))
-            (ompb/orefuse "a declare target variable mapped into a kernel (handleDeclareTargetMapVar, O5's device side)"))
+        outlined (atom nil)
         deps (depend-data f (:depend_vars s))
         if-cond (when-let [c (first (:if_expr s))] (l/value-of c))
         dyn (when-let [d (first (:dyn_groupprivate_size s))] (ompb/int-cast! (l/value-of d) 'i32 false))
         fallback ({"abort" 0 "null" 1 "default_mem" 2} (or (enum-value (l/attr f :dyn_groupprivate_fallback)) "default_mem"))
         map-var-ptr (fn [v] (l/value-of (first (:var_ptr (msegs (map-def v))))))
         body-cb (fn [b-alloca-ip code-ip exit-b]
+                  (reset! outlined l/*fn*)
                   (set! l/*cur-loc* nil)
                   (when (and outlined-loc (:sp @parent-fn))
                     (ompb/set-subprogram! l/*fn* (dbg/subprogram-of outlined-loc)))
@@ -2456,12 +2541,98 @@
                                            :arg-accessor (when device?
                                                            (fn [arg input a-ip c-ip d-ips]
                                                              (device-arg-accessor f data map-args hda-args region arg input
-                                                                                  a-ip c-ip d-ips)))}))))
+                                                                                  a-ip c-ip d-ips)))}))
+    ;; handleDeclareTargetMapVar: on the device the declare target maps' accesses through their reference pointers
+    (when device?
+      (ompb/handle-declare-target-map-var!
+       @outlined
+       (for [e data :when (:decl-target? e)
+             :let [ms (msegs (:clause e))
+                   dtp (l/value-of (first (or (seq (:var_ptr_ptr ms)) (:var_ptr ms))))]]
+         {:orig (:orig e) :ref (when (ref-through-pointer? dtp) (:base e))})))))
 
 (def ^:private no-op-ops
   "convertOperation's ops that translate to nothing: their owners use them."
   #{"omp.yield" "omp.terminator" "omp.declare_mapper" "omp.declare_mapper.info" "omp.declare_reduction" "omp.critical.declare"
     "omp.map.info" "omp.map.bounds" "omp.private" "omp.affinity_entry" "omp.iterator" "omp.new_cli" "omp.declare_simd"})
+
+(defn- defining-op
+  "Value::getDefiningOp: the op of the converted function whose results hold the MLIR value (nil for a block argument)."
+  [v]
+  (some (fn [o] (when (some #(= v %) (l/op-results o)) o)) (region-ops (first (l/op-regions (func-op))))))
+
+(defn- alloc-type-to-inspect
+  "convertAllocateDirOp's type: a pointer's global's type when the pointer is a global's address (getBaseValueForTypeLookup
+  through addrspacecasts, getGlobalOpFromValue: an llvm.mlir.addressof of an llvm.mlir.global, through one addrspacecast),
+  else the variable's type."
+  [v t]
+  (if-not (ir/ptr-type? t)
+    t
+    (let [cast-src (fn [v] (let [d (defining-op v)] (when (and d (= "llvm.addrspacecast" (l/op-name d))) (first (l/op-operands d)))))
+          base (loop [v v] (if-let [s (cast-src v)] (recur s) v))
+          d (defining-op base)
+          d (if (and d (= "llvm.addrspacecast" (l/op-name d))) (defining-op (first (l/op-operands d))) d)
+          g (when (and d (= "llvm.mlir.addressof" (l/op-name d)))
+              (let [nm (l/attr d :global_name) nm (if (seq? nm) (second nm) nm)]
+                (some #(when (= (str nm) (str (l/attr % :sym_name))) %) (:ops @l/*m*))))]
+      (if (and g (= "llvm.mlir.global" (l/op-name g))) (l/ltype (l/attr g :global_type)) t))))
+
+(defn- allocate-allocator
+  "The allocator of omp.allocate_dir and omp.allocate_free as a pointer: an integer by inttoptr, a pointer cast to ptr
+  (CreatePointerBitCastOrAddrSpaceCast), null without one."
+  [s]
+  (if-let [a (first (:allocator s))]
+    (let [lv (l/value-of a)]
+      (cond (ir/int-width (:t lv)) (l/cast! 'inttoptr lv 'ptr)
+            (ir/ptr-type? (:t lv)) (l/cast! 'addrspacecast lv 'ptr)
+            :else lv))
+    (ir/c-null 'ptr)))
+
+(defn- convert-allocate-dir!
+  "convertAllocateDirOp: per variable the size of its type (a global's for its address; an array's element count times its
+  element's size, else the store size) rounded up to the alignment (the align clause, else the type's ABI alignment) by an
+  nuw add, a udiv and an nuw mul, then __kmpc_aligned_alloc (with the clause) or __kmpc_alloc (createOMPAlignedAlloc,
+  createOMPAlloc) named .void.addr after the platform's separator; each call recorded for its variable."
+  [f]
+  (let [s (segs f)
+        align (some-> (l/attr f :align) l/int-value long)
+        allocator (allocate-allocator s)
+        i64 #(ir/c-int 'i64 %)]
+    (doseq [v (:varList s)]
+      (let [t (alloc-type-to-inspect v (:t (l/value-of v)))
+            size (if (ir/array-type? t)
+                   (loop [cnt (i64 1) t t]
+                     (if (ir/array-type? t)
+                       (recur (ompb/bin! 'mul cnt (i64 (ir/elem-count t)) nil []) (ir/elem-type t))
+                       (ompb/bin! 'mul cnt (i64 (quot (long (ir/size-in-bits t)) 8)) nil [])))
+                   (i64 (ir/store-size t)))
+            a (long (or align (ir/abi-align t)))
+            size (ompb/bin! 'add size (i64 (dec a)) nil [:nuw])
+            size (ompb/bin! 'udiv size (i64 a) nil [])
+            size (ompb/bin! 'mul size (i64 a) nil [:nuw])
+            nm (ompb/platform-name [".void.addr"])
+            call (cfg/with-guard
+                   (let [ident (ompb/ident-here!)
+                         tid (ompb/thread-id! ident)]
+                     (if align
+                       (ompb/runtime-call! "__kmpc_aligned_alloc" [tid (i64 align) size allocator] nm)
+                       (ompb/runtime-call! "__kmpc_alloc" [tid size allocator] nm))))]
+        (swap! l/*m* assoc-in [:omp-allocated [(:name @l/*fn*) v]] call)))))
+
+(defn- convert-allocate-free!
+  "convertAllocateFreeOp: __kmpc_free(thread id, the variable's allocation, the allocator) per variable in reverse
+  (createOMPFree)."
+  [f]
+  (let [s (segs f)
+        allocator (allocate-allocator s)]
+    ;; the :omp broken rule's allocate case: the variables freed in their allocation order
+    (doseq [v (if (ir/*broken* :omp) (:varList s) (reverse (:varList s)))]
+      (let [p (or (get-in @l/*m* [:omp-allocated [(:name @l/*fn*) v]])
+                  (fail "omp.allocate_free: no allocation recorded"))]
+        (cfg/with-guard
+          (let [ident (ompb/ident-here!)
+                tid (ompb/thread-id! ident)]
+            (ompb/runtime-call! "__kmpc_free" [tid p allocator] "")))))))
 
 (defn convert-op!
   "OpenMPDialectLLVMIRTranslationInterface::convertOperation: barrier, taskyield, flush, taskwait and parallel (stage O2), the
@@ -2479,6 +2650,14 @@
       (binding [*omp-parents* (conj *omp-parents* nm)]
        (case nm
         "omp.barrier" (cfg/restore-ip! (ompb/create-barrier! :barrier false true))
+        "omp.allocate_dir" (convert-allocate-dir! f)
+        "omp.allocate_free" (convert-allocate-free! f)
+        ;; convertOmpCancel and convertOmpCancellationPoint
+        "omp.cancel" (let [dk (cancel-directive (l/enum-str (l/attr f :cancel_directive)))
+                           c (first (:if_expr (segs f)))]
+                       (cfg/restore-ip! (ompb/create-cancel! (when c (l/value-of c)) dk)))
+        "omp.cancellation_point" (cfg/restore-ip! (ompb/create-cancellation-point!
+                                                    (cancel-directive (l/enum-str (l/attr f :cancel_directive)))))
         "omp.taskyield" (ompb/create-taskyield!)
         ;; the list is ignored (__kmpc_flush takes none)
         "omp.flush" (ompb/create-flush!)
@@ -2612,13 +2791,16 @@
     :else {}))
 
 (defn- declare-target-global!
-  "convertDeclareTargetAttr of a global on the host: a to or enter variable of a local linkage made external (not for
-  device_type(host), nor under unified shared memory), then registerTargetGlobalVariable (the module's target triple, the
-  location's file and line for a variable not externally visible)."
+  "convertDeclareTargetAttr of a global: a to or enter variable of a local linkage made external (not for device_type(host),
+  nor under unified shared memory; on the target device its dso_local flag cleared), then registerTargetGlobalVariable (the
+  module's target triple, the location's file and line for a variable not externally visible). On the target device then a
+  link variable (any declare target one under unified shared memory) given its reference pointer (getAddrOfDeclareTargetVar,
+  of the global's pointer type, ptr under unified shared memory) and internal linkage, and a device_type(host) to or enter
+  variable made an external declaration."
   [gname v]
   (ompb/ensure!)
-  (when (ompb/target-device?) (ompb/orefuse "omp.declare_target on a global on the target device (O5's device side)"))
-  (let [p (params-of v "omp.declare_target" "declaretarget")
+  (let [device? (ompb/target-device?)
+        p (params-of v "omp.declare_target" "declaretarget")
         op (or (some #(when (and (= "llvm.mlir.global" (l/op-name %)) (= gname (l/attr % :sym_name))) %) (:ops @l/*m*))
                (fail (str "no llvm.mlir.global " gname)))
         capture (keyword (enum-value (:capture_clause p)))
@@ -2627,13 +2809,21 @@
         g (some #(when (= gname (:name %)) %) (:globals @l/*m*))
         usm (boolean (:requires-unified-shared-memory (:omp @l/*m*)))
         promote? (and (#{:to :enter} capture) (not= :host device) (not usm) (#{:internal :private} (:linkage g)))
-        _ (when promote? (ompb/set-global-linkage! gname :external))
-        loc (find-file-loc (l/op-loc op))]
+        _ (when promote?
+            (ompb/set-global-linkage! gname :external)
+            (when device? (ompb/update-global-rec! gname #(assoc % :dso-local false))))
+        loc (find-file-loc (l/op-loc op))
+        o {:capture capture :device device :declaration? false :external? (or external? promote?)
+           :entry-info (ompb/target-entry-info (if loc (nth loc 1) "") (if loc (nth loc 2) 0) "")
+           :mangled gname :triple? (some? (:triple @l/*m*)) :ptr-t 'ptr :addr (l/lookup-global gname)}]
     (when-not (zero? (long (or (:as g) 0))) (ompb/orefuse "a declare target variable in another address space"))
-    (ompb/register-target-global-variable!
-     {:capture capture :device device :declaration? false :external? (or external? promote?)
-      :entry-info (ompb/target-entry-info (if loc (nth loc 1) "") (if loc (nth loc 2) 0) "")
-      :mangled gname :triple? (some? (:triple @l/*m*)) :ptr-t 'ptr :addr (l/lookup-global gname)})))
+    (ompb/register-target-global-variable! o)
+    (when (and device? (or (= capture :link) usm))
+      (when (ompb/addr-of-declare-target-var! o)
+        (ompb/set-global-linkage! gname :internal)))
+    (when (and device? (= :host device) (#{:to :enter} capture))
+      (ompb/set-global-linkage! gname :external)
+      (ompb/update-global-rec! gname #(assoc % :init nil)))))
 
 (defn amend-global!
   "amendOperation of a global's attribute: omp.declare_target's convertDeclareTargetAttr (the host's offload entries)."
