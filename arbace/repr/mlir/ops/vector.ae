@@ -126,17 +126,21 @@
         has-mask (boolean (asm/parse-optional-comma p))
         mask-loc (c/current-location p)
         mask-info (when has-mask (asm/parse-operand p))
-        [attrs types-loc [shaped-type vector-type]] (parse-attrs-and-types p state)]
+        [attrs types-loc [shaped-spelled vector-spelled]] (parse-attrs-and-types p state)
+        ;; parseColonTypeList returns the aliased types: the checks, the permutation map, the padding's and the mask's types
+        ;; see through a `!name` (the operands and the result keep the spelling; DECISION 633-E1-9, E1k)
+        shaped-type (c/resolve-type-alias p shaped-spelled)
+        vector-type (c/resolve-type-alias p vector-spelled)]
     (when-not (memref-or-ranked-tensor? shaped-type) (c/emit-error! p types-loc "requires memref or ranked tensor type"))
     (when-not (c/vector-type? vector-type) (c/emit-error! p types-loc "requires vector type"))
     (let [perm-map (transfer-permutation-map p state attrs types-loc shaped-type vector-type)]
-      (asm/resolve-operand p source-info shaped-type state)
+      (asm/resolve-operand p source-info shaped-spelled state)
       (asm/resolve-operands p index-info (vec (repeat (count index-info) 'index)) state)
       (asm/resolve-operand p padding-info (c/element-type shaped-type) state)
       (when has-mask
         (asm/resolve-operand p mask-info (transfer-mask-type p types-loc shaped-type vector-type perm-map mask-loc) state))
       (asm/add-attribute! state "operandSegmentSizes" (c/dense-i32-array [1 (count index-info) 1 (if has-mask 1 0)]))
-      (asm/add-types! state [vector-type]))))
+      (asm/add-types! state [vector-spelled]))))
 
 (defn- parse-transfer-write
   ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: TransferWriteOp::parse
@@ -148,17 +152,20 @@
         has-mask (boolean (asm/parse-optional-comma p))
         mask-loc (c/current-location p)
         mask-info (when has-mask (asm/parse-operand p))
-        [attrs types-loc [vector-type shaped-type]] (parse-attrs-and-types p state)]
+        [attrs types-loc [vector-spelled shaped-spelled]] (parse-attrs-and-types p state)
+        ;; the checks see through a `!name`, the operands and the result keep the spelling (DECISION 633-E1-9, E1k; as TransferReadOp::parse)
+        vector-type (c/resolve-type-alias p vector-spelled)
+        shaped-type (c/resolve-type-alias p shaped-spelled)]
     (when-not (c/vector-type? vector-type) (c/emit-error! p types-loc "requires vector type"))
     (when-not (memref-or-ranked-tensor? shaped-type) (c/emit-error! p types-loc "requires memref or ranked tensor type"))
     (let [perm-map (transfer-permutation-map p state attrs types-loc shaped-type vector-type)]
-      (asm/resolve-operand p vector-info vector-type state)
-      (asm/resolve-operand p source-info shaped-type state)
+      (asm/resolve-operand p vector-info vector-spelled state)
+      (asm/resolve-operand p source-info shaped-spelled state)
       (asm/resolve-operands p index-info (vec (repeat (count index-info) 'index)) state)
       (when has-mask
         (asm/resolve-operand p mask-info (transfer-mask-type p types-loc shaped-type vector-type perm-map mask-loc) state))
       (asm/add-attribute! state "operandSegmentSizes" (c/dense-i32-array [1 1 (count index-info) (if has-mask 1 0)]))
-      (when (c/ranked-tensor-type? shaped-type) (asm/add-types! state [shaped-type])))))
+      (when (c/ranked-tensor-type? shaped-type) (asm/add-types! state [shaped-spelled])))))
 
 (defn- print-transfer-write
   ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: TransferWriteOp::print

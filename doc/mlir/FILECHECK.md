@@ -10,7 +10,7 @@ embedded nowhere, in no key). The host's `/usr/lib/llvm23/bin/FileCheck` (23.1.7
 ```
 (arbace.filecheck/run argv opts) -> {:exit int :stdout String :stderr String}
   argv  the arguments without the program's name
-  opts  {:stdin String-or-bytes, :env {"FILECHECK_OPTS" ...}, :cwd path, :argv0 name}
+  opts  {:stdin String-or-bytes, :env {"FILECHECK_OPTS" ...}, :cwd path, :argv0 name, :files {name String-or-bytes}}
 ```
 
 It never calls `System/exit`; `-main` wraps it for `bin/filecheck ARGS < INPUT` (stdin read whole, `FILECHECK_OPTS` from the
@@ -18,6 +18,7 @@ environment, the output bytes written, then the exit status). `:argv0` is option
 messages name its `argv[0]` (`FileCheck: Unknown command line argument ...  Try: 'ARGV0 --help'`), and lit runs it by its
 full path, so the oracle passes the host tool's path there to compare byte for byte. A String `:stdin` is encoded as UTF-8;
 bytes are taken as they are. `run-bytes` is `run` with `:stdout` and `:stderr` left as byte strings (one char per byte).
+`:files` (optional) names files the run opens from memory instead of the disk, by the name argv gives (DECISION 7).
 
 ## The files
 
@@ -102,6 +103,12 @@ pure function of them). Queue 633 made the matcher faster without changing an an
   for the program (above).
 - **DECISION 6: bytes in, bytes out.** The tool reads and writes bytes; `run` gives Strings decoded as UTF-8 (lit compares
   text), `run-bytes` the bytes, and `-main` writes the bytes.
+- **DECISION 7: `:files`, a check file from memory (queue 633 M6).** MLIR's diag check judges one section of a split test
+  by the section's own check lines (`not mlir-opt ... -verify-diagnostics 2>&1 | FileCheck %s`, doc/mlir/VERIFY.md, 633-M25):
+  the check file is the test file with the other sections' lines left empty, which exists nowhere on disk. `:files` maps a
+  name to its contents; MemoryBuffer::getFileOrSTDIN's port opens such a name from the map (a String as UTF-8, bytes as they
+  are) and every other name from the disk as before. Alternative considered: a temporary file per section (the check runs
+  sections on four threads; a file each, written and removed, for a text already in memory).
 
 ## Divergences known and left
 

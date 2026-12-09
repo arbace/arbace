@@ -1,0 +1,347 @@
+(ns arbace.repr.mlir.ops.directives3
+  "Custom directives of tier 2's dialects (queue 633, D; doc/mlir/FORMAT.md, \"Tier 2's share\"): hand ports at llvmorg-23.1.5 of
+  mlir/lib/Dialect/SPIRV/IR/SPIRVOpDefinition.cpp's parseImageOperands, printImageOperands, parseSwitchOpCases and
+  printSwitchOpCases (with SPIRVParsingUtils.h's parseEnumStrAttr), mlir/lib/Dialect/Transform/IR/TransformOps.cpp's
+  parseApplyRegisteredPassOptions and printApplyRegisteredPassOptions,
+  mlir/lib/Dialect/Transform/TuneExtension/TuneExtensionOps.cpp's parseAlternativesOpSelectedRegion and
+  printAlternativesOpSelectedRegion, mlir/lib/Dialect/EmitC/IR/EmitC.cpp's parseEmitCGlobalOpTypeAndInitialValue,
+  parseEmitCFieldOpTypeAndInitialValue, parseSwitchCases and their printers, mlir/lib/Dialect/PDL/IR/PDL.cpp's parseRangeType
+  and parseResultsValueType and their printers, and mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp's parseRangeType and
+  printRangeType (with mlir/lib/Dialect/PDL/IR/PDLTypes.cpp's getRangeElementTypeOrSelf), registered with register-directive!
+  for the format engine (arbace.repr.mlir.format). Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as at]
+            [arbace.repr.mlir.builtin :as bt]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- tt ^String [t] (asm/type-text t))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv: custom<ImageOperands>($image_operands) (the image ops), custom<SwitchOpCases>(...) (spirv.Switch)
+
+(defn- image-operands-enum [] (at/enum-by-name "::mlir::spirv::ImageOperands" "::mlir::spirv"))
+
+(defn- parse-enum-str-attr
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVParsingUtils.h: parseEnumStrAttr(EnumClass&, OpAsmParser&, attrName): a StringAttr (parsed
+  ;; with the none type) symbolized; the attribute streamed into the diagnostic as it prints. The value, a bit enum's.
+  [p e ^String attr-name]
+  (let [loc (asm/get-current-location p)
+        attr-val (asm/parse-attribute p 'none)]
+    (when-not (b/string-attr? attr-val)
+      (c/emit-error! p loc (str "expected " attr-name " attribute specified as string")))
+    (let [v (at/symbolize-bits e (if (string? attr-val) attr-val (second attr-val)))]
+      (when (nil? v)
+        (c/emit-error! p loc (str "invalid " attr-name " attribute specification: " (asm/attribute-text attr-val))))
+      v)))
+
+(defn- image-operands-text "stringifyImageOperands of the value `v`." ^String [e ^long v] (at/bits-text e (at/stringify-bits e v)))
+
+(defn- parse-image-operands
+  ;; SPIRVOpDefinition.cpp:62 parseImageOperands: `[` "CASES" `]`, or nothing (the attribute left null);
+  ;; spirv::ImageOperandsAttr::get(ctx, value), `#spirv.image_operands<CASES>` as its printer writes it
+  [p & _]
+  (if-not (asm/parse-optional-lsquare p)
+    [nil]
+    (let [e (image-operands-enum)
+          ;; spirv::attributeName<ImageOperands>() (SPIRVAttrUtils's generated name: the enum's in snake case)
+          v (parse-enum-str-attr p e "image_operands")
+          attr (asm/parse-attribute-text p (str "#spirv.image_operands<" (image-operands-text e v) ">"))]
+      (asm/parse-rsquare p)
+      [attr])))
+
+(defn- print-image-operands
+  ;; SPIRVOpDefinition.cpp:77 printImageOperands: `["CASES"]` when the attribute is set
+  [q _op attr]
+  (when (some? attr)
+    (let [e (image-operands-enum)
+          v (at/symbolize-bits e (c/enum-keyword attr))]
+      (asm/print-string q (str "[\"" (image-operands-text e (long v)) "\"]")))))
+
+(defn- parse-case-operands
+  "`(` operands `:` types `)` after a successor when written: [operands types]; `allow` parseOperandList's allowResultNumber."
+  [p allow]
+  (if (asm/parse-optional-lparen p)
+    (let [operands (if (l/is? p :percent)
+                     (vec (asm/parse-comma-separated-list p :none #(asm/parse-operand p allow) " in operand list"))
+                     [])
+          types (asm/parse-colon-type-list p)]
+      (asm/parse-rparen p)
+      [operands (vec types)])
+    [[] []]))
+
+(defn- parse-spirv-switch-op-cases
+  ;; SPIRVOpDefinition.cpp:88 parseSwitchOpCases (adapted from cf.switch's): `default` `:` bb (`(` operands `:` types `)`)?
+  ;; (`,` integer `:` bb (...)?)*; the literals a DenseIntElementsAttr of vector<N x selector type>, APInt(bitWidth, value,
+  ;; isSigned=true); the default's operands without result numbers
+  "custom<SwitchOpCases>(ref(type($selector)), $defaultTarget, $defaultOperands, type($defaultOperands), $literals, $targets,
+  $targetOperands, type($targetOperands))."
+  [p selector-type & _]
+  (asm/parse-keyword p "default")
+  (asm/parse-colon p)
+  (let [default-target (asm/parse-successor p)
+        [default-operands default-types] (parse-case-operands p false)
+        width (long (c/int-or-float-bit-width selector-type))
+        values (java.util.ArrayList.) targets (java.util.ArrayList.)
+        operands (java.util.ArrayList.) types (java.util.ArrayList.)]
+    (while (asm/parse-optional-comma p)
+      (.add values (c/sign-extend (long (asm/parse-integer p)) width))
+      (asm/parse-colon p)
+      (let [target (asm/parse-successor p)
+            [os ts] (parse-case-operands p true)]
+        (.add targets target) (.add operands os) (.add types ts)))
+    [selector-type default-target default-operands default-types
+     (when (pos? (.size values)) (c/dense-int-elements (c/vector-type [(.size values)] selector-type) (vec values)))
+     (vec targets) (vec operands) (vec types)]))
+
+(defn- print-spirv-switch-op-cases
+  ;; SPIRVOpDefinition.cpp:140 printSwitchOpCases: `  default: ` and the default's successor, then each literal
+  ;; (APInt::getLimitedValue: unsigned) on a new line, and a new line after them
+  [q _op selector-type default-target default-operands default-operand-types literals targets target-operands
+   target-operand-types]
+  (asm/print-string q "  default: ")
+  (asm/print-successor-and-use-list q default-target default-operands default-operand-types)
+  (when (some? literals)
+    (let [width (long (c/int-or-float-bit-width selector-type))
+          targets (vec targets)
+          values (c/dense-elements-values literals (count targets))]
+      (dotimes [i (count values)]
+        (asm/print-string q ",")
+        (asm/print-new-line q)
+        (asm/print-string q "  ")
+        (asm/print-string q (str (c/zero-extend (long (nth values i)) width)))
+        (asm/print-string q ": ")
+        (asm/print-successor-and-use-list q (nth targets i) (nth target-operands i) (nth target-operand-types i)))
+      (asm/print-new-line q))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; transform: custom<ApplyRegisteredPassOptions>($options, $dynamic_options) (transform.apply_registered_pass),
+;; custom<AlternativesOpSelectedRegion>($selected_region_attr, $selected_region_param) (transform.tune.alternatives)
+
+(defn- param-operand-attr
+  "transform::ParamOperandAttr::get(ctx, IntegerAttr i64 N): `#transform.param_operand<index = N>` in p's context."
+  [p ^long n]
+  (asm/parse-attribute-text p (str "#transform.param_operand<index = " n ">")))
+
+(defn- param-operand-index
+  "The index of a ParamOperandAttr's form, nil for another attribute."
+  [a]
+  (when-let [[_ n] (re-matches #"#transform\.param_operand<index = (-?\d+)(?: : i64)?>" (asm/attribute-text a))]
+    (Long/parseLong n)))
+
+(defn- key-string "A dictionary key's name (its form a keyword or a string)." ^String [k] (if (keyword? k) (name k) (str k)))
+
+(defn- parse-apply-registered-pass-options
+  ;; TransformOps.cpp:836 parseApplyRegisteredPassOptions: `{` (key `=` value),* `}`, key a bare identifier or a string, value
+  ;; an attribute, an operand (a ParamOperandAttr in its place, its index among the dynamic options) or `[` values `]`; the
+  ;; dictionary sorted (DictionaryAttr::findDuplicate sorts, getWithSorted)
+  [p & _]
+  (let [pairs (java.util.ArrayList.) dynamic (java.util.ArrayList.)
+        parse-value (fn parse-value []
+                      (if (asm/parse-optional-lsquare p)
+                        (let [attrs (vec (asm/parse-comma-separated-list p :none parse-value " in options dictionary"))]
+                          (asm/parse-rsquare p)
+                          attrs)
+                        (let [a (asm/parse-optional-attribute p)]
+                          (if (nil? a)
+                            (let [operand (asm/parse-operand p)]
+                              (.add dynamic operand)
+                              (param-operand-attr p (dec (.size dynamic))))
+                            (do (when (param-operand-index a)
+                                  (c/emit-error! p (asm/get-current-location p)
+                                                 (str "the param_operand attribute is a marker reserved for indicating a value "
+                                                      "will be passed via params and is only used in the generic print format")))
+                                a)))))
+        parse-pair (fn []
+                     (let [key (asm/parse-optional-keyword-or-string p)]
+                       (when (or (nil? key) (= "" key))
+                         (c/emit-error! p (asm/get-current-location p) "expected key to either be an identifier or a string"))
+                       (when-not (asm/parse-optional-equal p)
+                         (c/emit-error! p (asm/get-current-location p) "expected '=' after key in key-value pair"))
+                       (let [v (try (parse-value)
+                                    (catch arbace.lang.ExceptionInfo e
+                                      (c/chain-error! p e (asm/get-current-location p)
+                                                      (str "expected a valid attribute or operand as value associated to key '"
+                                                           key "'"))))]
+                         (.add pairs [key v]))))]
+    (asm/parse-comma-separated-list p :brace parse-pair " in options dictionary")
+    (let [sorted (sort-by first (vec pairs))]
+      (when (some (fn [[a b]] (= (first a) (first b))) (partition 2 1 sorted))
+        (c/emit-error! p (asm/get-current-location p) "duplicate keys found in options dictionary"))
+      [(into (array-map) (map (fn [[k v]] [(bt/key-form k) v]) sorted)) (vec dynamic)])))
+
+(defn- print-apply-registered-pass-options
+  ;; TransformOps.cpp:934 printApplyRegisteredPassOptions: nothing for an empty dictionary, else `{` name ` = ` value,* `}`,
+  ;; the name an attribute (`printer << StringAttr`: quoted), a ParamOperandAttr its dynamic option's operand, an array's
+  ;; elements in `[...]`
+  [q _op options dynamic-options]
+  (when (seq options)
+    (let [dyn (vec dynamic-options)
+          print-value (fn print-value [a]
+                        (if-let [i (param-operand-index a)]
+                          (asm/print-operand q (nth dyn i))
+                          (if (vector? a)
+                            (do (asm/print-string q "[")
+                                (doseq [[i x] (map-indexed vector a)] (when (pos? i) (asm/print-string q ", ")) (print-value x))
+                                (asm/print-string q "]"))
+                            (asm/print-attribute q a))))]
+      (asm/print-string q "{")
+      (doseq [[i [k v]] (map-indexed vector (sort-by (comp key-string key) options))]
+        (when (pos? i) (asm/print-string q ", "))
+        (asm/print-attribute q (key-string k))
+        (asm/print-string q " = ")
+        (print-value v))
+      (asm/print-string q "}"))))
+
+(defn- parse-alternatives-op-selected-region
+  ;; TuneExtensionOps.cpp:77 parseAlternativesOpSelectedRegion: an integer (getIndexAttr) or an operand
+  [p & _]
+  (if-let [n (asm/parse-optional-integer p)]
+    [(b/index-attr (long n)) nil]
+    (if-let [param (asm/parse-optional-operand p)]
+      [nil param]
+      (c/emit-error! p (asm/get-current-location p) "expected either an integer attribute or a transform.param operand"))))
+
+(defn- print-alternatives-op-selected-region
+  ;; TuneExtensionOps.cpp:103 printAlternativesOpSelectedRegion: the attribute's APInt value, or the operand
+  [q _op attr param]
+  (when (some? attr) (asm/print-string q (str (c/int-value attr))))
+  (when (some? param) (asm/print-operand q param)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; emitc: custom<EmitCGlobalOpTypeAndInitialValue>($type, $initial_value) (emitc.global),
+;; custom<EmitCFieldOpTypeAndInitialValue>($type, $initial_value) (emitc.field), custom<SwitchCases>($cases, $caseRegions)
+;; (emitc.switch)
+
+(defn- initializer-type
+  ;; EmitC.cpp:1394 getInitializerTypeForGlobal (and :1684 getInitializerTypeForField): an emitc array's
+  ;; RankedTensorType::get(shape, elementType), else the type. ArrayType's text `!emitc.array<DIMS x ELT>` (EmitCTypes.td,
+  ;; parseDimensionList and the element type) read in p's context.
+  [p t]
+  (let [s (tt t)]
+    (if (and (.startsWith s "!emitc.array<") (.endsWith s ">"))
+      (let [body (subs s (count "!emitc.array<") (dec (count s)))
+            q (l/state body)]
+        (.putAll (l/type-alias-values q) (l/type-alias-values p)) (.addAll (l/type-aliases q) (l/type-aliases p))
+        (let [dims (asm/parse-dimension-list q false true)
+              elt (asm/parse-type q)]
+          (list 'tensor (vec dims) elt)))
+      t)))
+
+(defn- initial-value-kind?
+  "isa<ElementsAttr, IntegerAttr, FloatAttr, emitc::OpaqueAttr>."
+  [a]
+  (or (true? a) (false? a)
+      (and (seq? a) (contains? #{'dense 'dense-resource 'sparse 'int 'float} (first a)))
+      (.startsWith (asm/attribute-text a) "#emitc.opaque<")))
+
+(defn- parse-type-and-initial-value
+  ;; EmitC.cpp:1401 parseEmitCGlobalOpTypeAndInitialValue and :1691 parseEmitCFieldOpTypeAndInitialValue (one code): the type
+  ;; (a TypeAttr), then `=` and an attribute of the initializer's type, which must be an integer, float, elements or opaque one
+  [p & _]
+  (let [type (asm/parse-type p)]
+    (if-not (asm/parse-optional-equal p)
+      [type nil]
+      (let [v (asm/parse-attribute p (initializer-type p type))]
+        (when-not (initial-value-kind? v)
+          (c/emit-error! p (c/name-loc p) "initial value should be a integer, float, elements or opaque attribute"))
+        [type v]))))
+
+(defn- print-type-and-initial-value
+  ;; EmitC.cpp:1374 printEmitCGlobalOpTypeAndInitialValue and :1674 printEmitCFieldOpTypeAndInitialValue
+  [q _op type initial-value]
+  (asm/print-type q type)
+  (when (some? initial-value)
+    (asm/print-string q " = ")
+    (asm/print-attribute-without-type q initial-value)))
+
+(defn- parse-emitc-switch-cases
+  ;; EmitC.cpp:1508 parseSwitchCases: `case` N region, while the keyword follows; getDenseI64ArrayAttr of the values
+  [p & _]
+  (loop [values [] regions []]
+    (if (asm/parse-optional-keyword p "case")
+      (let [v (asm/parse-integer p)
+            r (asm/parse-region p [])]
+        (recur (conj values v) (conj regions r)))
+      [(b/dense-i64-array values) regions])))
+
+(defn- print-emitc-switch-cases
+  ;; EmitC.cpp:1525 printSwitchCases: each `case N ` and its region (entry block arguments not printed) on a new line
+  [q _op cases case-regions]
+  (doseq [[v r] (map vector (b/array-values cases) case-regions)]
+    (asm/print-new-line q)
+    (asm/print-string q (str "case " v " "))
+    (asm/print-region q r false true false)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; pdl: custom<RangeType>(ref(type($arguments)), type($result)) (pdl.range, pdl_interp.create_range),
+;; custom<ResultsValueType>(ref($index), type($val)) (pdl.results)
+
+(defn- range-element-type-or-self
+  ;; PDLTypes.cpp:62 getRangeElementTypeOrSelf: a range's element type (`!pdl.range<T>`, T without the dialect's prefix), else
+  ;; the type
+  [p t]
+  (let [s (tt t)]
+    (if (and (.startsWith s "!pdl.range<") (.endsWith s ">"))
+      (let [inner (subs s (count "!pdl.range<") (dec (count s)))]
+        (asm/parse-type-text p (if (.startsWith inner "!") inner (str "!pdl." inner))))
+      t)))
+
+(defn- range-type
+  "pdl::RangeType::get(elementType): `!pdl.range<T>`, T printed without the dialect's prefix (RangeType::print)."
+  [p t]
+  (let [s (tt t)
+        inner (if (.startsWith s "!pdl.") (subs s 5) s)]
+    (asm/parse-type-text p (str "!pdl.range<" inner ">"))))
+
+(defn- parse-range-type
+  ;; PDL.cpp:408 parseRangeType (PDLInterp.cpp:248 the same): with arguments, the range of the first one's element type; else
+  ;; `:` and the type
+  [p argument-types & _]
+  (if (seq argument-types)
+    [argument-types (range-type p (range-element-type-or-self p (first argument-types)))]
+    [argument-types (asm/parse-colon-type p)]))
+
+(defn- print-range-type
+  ;; PDL.cpp:419 printRangeType (PDLInterp.cpp:260 the same): `: ` and the type when there are no arguments
+  [q _op argument-types result-type]
+  (when (empty? argument-types)
+    (asm/print-string q ": ")
+    (asm/print-type q result-type)))
+
+(defn- parse-results-value-type
+  ;; PDL.cpp:452 parseResultsValueType: no index, RangeType::get(ValueType) (`!pdl.range<value>`); else `->` and the type
+  [p index & _]
+  (if (nil? index)
+    [index (asm/parse-type-text p "!pdl.range<value>")]
+    (do (asm/parse-arrow p)
+        [index (asm/parse-type p)])))
+
+(defn- print-results-value-type
+  ;; PDL.cpp:463 printResultsValueType: ` -> ` and the type when there is an index
+  [q _op index result-type]
+  (when (some? index)
+    (asm/print-string q " -> ")
+    (asm/print-type q result-type)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registrations (looked up as DIALECT.Name first, then Name)
+
+(asm/register-directive! "spirv.ImageOperands" {:parse parse-image-operands :print print-image-operands})
+(asm/register-directive! "spirv.SwitchOpCases" {:parse parse-spirv-switch-op-cases :print print-spirv-switch-op-cases})
+(asm/register-directive! "transform.ApplyRegisteredPassOptions" {:parse parse-apply-registered-pass-options
+                                                                 :print print-apply-registered-pass-options})
+(asm/register-directive! "transform.AlternativesOpSelectedRegion" {:parse parse-alternatives-op-selected-region
+                                                                   :print print-alternatives-op-selected-region})
+(asm/register-directive! "emitc.EmitCGlobalOpTypeAndInitialValue" {:parse parse-type-and-initial-value
+                                                                   :print print-type-and-initial-value})
+(asm/register-directive! "emitc.EmitCFieldOpTypeAndInitialValue" {:parse parse-type-and-initial-value
+                                                                  :print print-type-and-initial-value})
+(asm/register-directive! "emitc.SwitchCases" {:parse parse-emitc-switch-cases :print print-emitc-switch-cases})
+(asm/register-directive! "pdl.RangeType" {:parse parse-range-type :print print-range-type})
+(asm/register-directive! "pdl_interp.RangeType" {:parse parse-range-type :print print-range-type})
+(asm/register-directive! "pdl.ResultsValueType" {:parse parse-results-value-type :print print-results-value-type})
