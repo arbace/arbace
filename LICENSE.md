@@ -2453,6 +2453,19 @@ covers what.
   emitCancelationCheckImpl, FinalizationInfo::mergeFiniBB, createOMPAlloc, createOMPAlignedAlloc, createOMPFree,
   getAddrOfDeclareTargetVar, registerTargetGlobalVariable and OffloadEntriesInfoManager::registerDeviceGlobalVarEntryInfo on
   the device) and `llvm/include/llvm/IR/IRBuilder.h` (CreateCast's value of the destination type); no code copied.
+- The Q6 second group's parts of `arbace/mlir/llvm/{ompb,omp,debug,cfg}.ae` and `arbace/mlir/llvm.ae`'s label records (O6's loop
+  transformations, debug info in outlined regions; MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q6's second group: O6's loop
+  transformations, and debug info in outlined regions"; queue 633, track Q6): ports of the LLVM Project's C++ from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (convertOmpCanonicalLoopOp, applyTile, applyFuse,
+  applyUnrollHeuristic, applyUnrollPartial, mapOmpLoop, lookupOMPLoop, invalidateOmpLoop), `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp`
+  (tileLoops, fuseLoops, unrollLoopHeuristic, unrollLoopPartial, restoreIPandDebugLoc, finalize's adoptDbgRecords),
+  `llvm/lib/Transforms/Utils/CodeExtractor.cpp` (fixupDebugInfoPostExtraction, applyFirstDebugLoc,
+  eraseDebugIntrinsicsWithNonLocalRefs, emitReplacerCall's location), `llvm/lib/IR/DIBuilder.cpp` (createFunction,
+  createSubroutineType, createAutoVariable, insertDeclare, insertDbgValueIntrinsic, finalizeSubprogram),
+  `llvm/lib/IR/DebugInfoMetadata.cpp` (DILocalScope::cloneScopeForSubprogram, cloneAndReplaceParentScope),
+  `llvm/lib/IR/DebugLoc.cpp` (replaceInlinedAtSubprogram), `llvm/lib/IR/DebugInfo.cpp` (updateLoopMetadataDebugLocations) and
+  `llvm/lib/IR/BasicBlock.cpp` (splitBasicBlockBefore); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
