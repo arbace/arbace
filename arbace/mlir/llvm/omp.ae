@@ -1034,6 +1034,14 @@
         (when-not (= 1 (count ys)) (fail "terminator must be omp.yield op and it must have exactly one argument"))
         (first ys)))))
 
+(defn- check-hint!
+  "checkImplementationStatus's checkHint for the atomic ops (OpenMPToLLVMIRTranslation.cpp:362-365, :512-515): a hint other
+  than 0 (DefaultValuedOptionalAttr's getHint) is discarded with a warning."
+  [f]
+  (when-let [h (l/attr f :hint)]
+    (when-not (zero? (long (l/int-value h)))
+      (l/emit-warning! f "hint clause discarded"))))
+
 (defn- convert-atomic-read! [f]
   (let [[alloca-ip _] (find-alloc-insert-points!)
         [x v] (l/operand-values f)]
@@ -2837,8 +2845,7 @@
   "convertOmpGroupprivate: the global the symbol names (an llvm.mlir.global, else the error), allocated by device_type (any when
   absent: both; host: on the host; nohost: on the device). Allocated on the device, a new internal global of its type and name
   (renamed when taken), poison, in the shared address space (3 on AMDGCN and NVPTX, another target the error); otherwise the
-  original global. The host's allocation, which only warns (emitWarning) and uses the original, is refused: the tool prints no
-  warnings."
+  original global; allocated on the host, the warning (emitWarning, the tool prints it) and the original global."
   [f]
   (let [device? (ompb/target-device?)
         dt (or (some-> (l/attr f :device_type) l/enum-str) "any")
@@ -2858,8 +2865,13 @@
                       ;; the control's broken rule :omp: the shared global in address space 0
                       (ompb/add-named-global! nm {:t (:t g) :linkage :internal :constant false :init (ir/c-poison (:t g))
                                                   :as (if (ir/*broken* :omp) 0 3)}))
-                    alloc? (ompb/orefuse "groupprivate on the host (convertOmpGroupprivate's emitWarning: the tool prints no warnings)")
-                    :else gv))))
+                    ;; allocated on the host: the warning, then the original global (the control's broken rule :omp: a new
+                    ;; global of the name, as on the device but in address space 0)
+                    :else (do (when alloc?
+                                (l/emit-warning! f "groupprivate directive is currently ignored on the host, using original global"))
+                              (if (and alloc? (ir/*broken* :omp))
+                                (ompb/add-named-global! nm {:t (:t g) :linkage :internal :constant false :init (ir/c-poison (:t g)) :as 0})
+                                gv))))))
 
 (defn convert-op!
   "OpenMPDialectLLVMIRTranslationInterface::convertOperation: barrier, taskyield, flush, taskwait and parallel (stage O2), the
@@ -2922,11 +2934,11 @@
         "omp.critical" (convert-critical! f)
         "omp.ordered.region" (convert-ordered-region! f)
         "omp.ordered" (convert-ordered! f)
-        "omp.atomic.read" (convert-atomic-read! f)
-        "omp.atomic.write" (convert-atomic-write! f)
-        "omp.atomic.update" (convert-atomic-update! f)
-        "omp.atomic.capture" (convert-atomic-capture! f)
-        "omp.atomic.compare" (convert-atomic-compare! f)
+        "omp.atomic.read" (do (check-hint! f) (convert-atomic-read! f))
+        "omp.atomic.write" (do (check-hint! f) (convert-atomic-write! f))
+        "omp.atomic.update" (do (check-hint! f) (convert-atomic-update! f))
+        "omp.atomic.capture" (do (check-hint! f) (convert-atomic-capture! f))
+        "omp.atomic.compare" (do (check-hint! f) (convert-atomic-compare! f))
         "omp.task" (convert-task! f)
         "omp.taskgroup" (convert-taskgroup! f)
         ;; the loop information's frame around the context, not the wrapper
