@@ -41,11 +41,16 @@
 
 (defn- throws [attrs] (when-let [ex (seq (attr attrs 'Exceptions))] [:throws (mapv t/class-sym ex)]))
 
+(def ^:dynamic *decl-only*
+  "True while lifting a class as a declaration only (a sibling of a compilation, arbace.classes.interp's SPEC §9.2 rule): its
+  methods without bodies, no static initializer."
+  false)
+
 (defn- lift-method
   "A method's Java form, or {:refused ...} merged into the class's refusals (the method then refused as a whole: b2j lifts
   a class only when it lifts every method)."
   [{:keys [access name desc] :as m} items ctx]
-  (let [code (some #(when (and (seq? %) (= 'Code (first %))) %) items)
+  (let [code (when-not *decl-only* (some #(when (and (seq? %) (= 'Code (first %))) %) items))
         [ps rd] (t/method-desc desc)
         static? (has? access 0x0008)
         varargs? (has? access 0x0080)
@@ -62,8 +67,8 @@
         params (if static? params (into ['this] params))
         opts (throws items)]
     (case name
-      "<init>" (concat ['constructor] opts [(with-meta params meta) body])
-      "<clinit>" (list 'static-initializer body)
+      "<init>" (concat ['constructor] opts [(with-meta params meta)] (when body [body]))
+      "<clinit>" (when body (list 'static-initializer body))
       (concat ['method (with-meta (symbol (t/member-name name)) meta)] opts
               [(with-meta params {:tag (t/desc-sym rd)})]
               (when body [body])))))
@@ -112,8 +117,11 @@
                                        [:extends (t/class-sym super)])
                                      (when (seq interfaces) [:implements (mapv t/class-sym interfaces)])))
                      (when-let [ps (seq (attr attrs 'PermittedSubclasses))] [:permits (mapv t/class-sym ps)]))
-        members (concat (map (fn [[_ f & fattrs]] (lift-field f fattrs)) fields)
-                        (map (fn [[_ m & items]] (lift-method m items ctx)) methods))]
+        helpers (atom {})
+        members (binding [code/*super-helpers* helpers]
+                  (doall (concat (map (fn [[_ f & fattrs]] (lift-field f fattrs)) fields)
+                                 (keep (fn [[_ m & items]] (lift-method m items ctx)) methods))))
+        members (concat members (map :form (sort-by :name (vals @helpers))))]
     {:info (assoc info :enum? enum?)
      :form (concat ['defclass (with-meta (t/class-sym this) meta)]
                    (when record? [comps])

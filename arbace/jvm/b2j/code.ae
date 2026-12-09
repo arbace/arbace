@@ -248,14 +248,50 @@
 
 (defn- own? [owner] (= owner (mget :class)))
 
+(declare peer sym-items)
+
+(defn- private-own?
+  "Whether the class being lifted declares method name desc private (its symbolic class among *peers*)."
+  [name desc]
+  (let [c (peer (mget :class))]
+    (boolean (some (fn [[_ m]] (and (= name (:name m)) (= desc (:desc m)) (pos? (bit-and (long (:access m)) 0x0002))))
+                   (sym-items c (quote methods))))))
+
+(def ^:dynamic *super-helpers*
+  "While a class is lifted (arbace.jvm.b2j.klass/lift-class binds it): an atom of the helper methods its invokespecials of a
+  superclass's method on another receiver than this need, {[owner name desc] {:name :form}} (doc/jvm/B2J.md, \"invokespecial
+  on another receiver\")."
+  nil)
+
+(defn- super-helper!
+  "The name of the class's private helper method whose body is the nonvirtual call super.name(args) (an interface's
+  I.super.name(args) when iface?): the JVM's invokespecial selects from the current class's superclass (JVMS 6.5, ACC_SUPER), as
+  the forms' super call does, so the call on another receiver becomes that receiver's call of the helper."
+  [owner name desc iface?]
+  (let [k [owner name desc]]
+    (or (get-in @*super-helpers* [k :name])
+        (let [hn (str "b2j$super$" (count @*super-helpers*))
+              [ps rd] (t/method-desc desc)
+              as (vec (map-indexed (fn [i d] (with-meta (symbol (str "a" i)) {:tag (t/desc-sym d)})) ps))
+              call (list* (with-meta (symbol (str "." (t/member-name name))) {:param-tags (mapv t/desc-sym ps)})
+                          (if iface? (symbol (str (t/class-sym owner)) "super") (quote super)) as)
+              form (list (quote method) (with-meta (symbol hn) {:private true})
+                         (with-meta (into [(quote this)] as) {:tag (t/desc-sym rd)})
+                         (if (= rd "V") (list (quote do) call (list (quote return))) (list (quote return) call)))]
+          (swap! *super-helpers* assoc k {:name hn :form form})
+          hn))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; resolution (doc/jvm/B2J.md, "Members the world lacks"): the JVM resolves a member at the instruction (JVMS 5.4.3), the Java
 ;; forms' analyzer when the class is defined; a site whose member neither the classes lifted with it (*peers*) nor the world
 ;; has is lifted to the JVM's linkage error, thrown where the instruction runs
 
 (def ^:dynamic *peers*
-  "{internal-name symbolic-class} of the classes lifted together (arbace.jvm.b2j/lift-closure's), nil for none."
+  "(f internal-name): the symbolic class of a class lifted with this one or that its class path holds (a map, or arbace.jvm.b2j's
+  loader's function), nil for none."
   nil)
+
+(defn peer "The symbolic class of n among *peers*, else nil." [n] (when *peers* (*peers* n)))
 
 (defn- java-type ^String [^String d]
   (case (.charAt d 0)
@@ -272,7 +308,7 @@
 (defn- world-class
   "The world's class of internal name n, :none when it has none, nil when n is a peer."
   [^String n]
-  (when-not (contains? *peers* n)
+  (when-not (peer n)
     (try (Class/forName (str/replace n "/" ".")) (catch Throwable _ :none))))
 
 (defn- sym-items [c head] (some #(when (and (seq? %) (= head (first %))) (rest %)) (drop 2 c)))
@@ -286,6 +322,19 @@
           (loop [^Class x c]
             (when x (or (ok (try (.getDeclaredMethods x) (catch Throwable _ nil))) (recur (.getSuperclass x)))))
           (when (.isInterface c) (ok (.getMethods Object)))))))
+
+(defn- above-me?
+  "Whether world class w is above the class being lifted (its nearest world superclass assignable to w): the loader then
+  resolves a method the world's reflection does not list (a protected one) by name at the call (arbace.lang.BytecodeCode's
+  resolveMethod, kind 3), never a NoSuchMethodError."
+  [^Class w]
+  ;; Object's reflection is whole: a method it lacks is none (the loader's super call into Object fails at the call)
+  (loop [n (when-not (identical? w Object) (mget :class)) i 0]
+    (when (and n (< i 64))
+      (if-let [c (peer n)]
+        (recur (:super (second c)) (inc i))
+        (let [x (try (Class/forName (str/replace n "/" ".")) (catch Throwable _ nil))]
+          (boolean (and x (.isAssignableFrom w x))))))))
 
 (defn- has-member?
   "Whether owner (internal name) or a class above it has method (desc a method descriptor) or field name: true when
@@ -303,14 +352,15 @@
                     (= :none w) true
                     (class? w)
                     (case kind
-                      :method (world-method? w name ps)
+                      :method (or (world-method? w name ps) (above-me? w))
                       :ctor (boolean (some #(= ps (params-of %)) (.getDeclaredConstructors ^Class w)))
                       :field (boolean (or (try (.getField ^Class w name) (catch Throwable _ nil))
                                           (loop [^Class x w]
                                             (when x (or (try (.getDeclaredField x name) (catch Throwable _ nil))
-                                                        (recur (.getSuperclass x))))))))
+                                                        (recur (.getSuperclass x)))))
+                                          (above-me? w))))
                     :else
-                    (let [c (get *peers* n)
+                    (let [c (peer n)
                           {:keys [super interfaces]} (second c)]
                       (case kind
                         :ctor (boolean (some (fn [[_ m]] (and (= "<init>" (:name m)) (= desc (:desc m)))) (sym-items c 'methods)))
@@ -399,7 +449,19 @@
 
           (= name "<init>") (refuse :uninit "a constructor called on an initialized object")
 
-          (not= (:e r) 'this) (refuse :invokespecial "invokespecial on another receiver than this")
+          ;; a private method of the class itself on another receiver (an access$NNN accessor of javac before nestmates): the
+          ;; method selected is the one resolved (JVMS 6.5), as a private method's call is
+          (and (not= (:e r) 'this) (own? owner) (private-own? name desc))
+          (push-result sim (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name name))) params) (cast-ref r (t/internal->desc owner)) args) ret)
+
+          ;; a superclass's (or a direct superinterface's) method on another receiver (javac's access$NNN accessor of Outer.super.m()
+          ;; before nestmates): that receiver's call of the class's helper whose body is the super call
+          (and (not= (:e r) 'this) (some? *super-helpers*) (not (own? owner)))
+          (let [hn (super-helper! owner name desc (= h :imethod))
+                me (mget :class)]
+            (push-result sim (list* (with-tags (symbol (str (t/class-sym me)) (str "." hn)) params) (cast-ref r (t/internal->desc me)) args) ret))
+
+          (not= (:e r) 'this) (refuse :invokespecial "invokespecial on another receiver than this, of a method the class neither declares private nor inherits")
 
           (own? owner)
           (push-result sim (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name name))) params) 'this args) ret)
