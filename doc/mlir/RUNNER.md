@@ -118,8 +118,6 @@ sgemm-naive-codegen, bare-ptr-call-conv) is a func/memref program, on mliri, who
 |---|---|---|---|
 | `:object-file` | by design (633-R9) | 3 | simple.mlir#13, #18 and the file: `-dump-object-file`, `-object-filename` |
 | `:asserts` | n/a | 3 | verify-flags.mlir#2, #3 and the file: `REQUIRES: asserts` (`-debug-only=jit`'s output) |
-| `:math-approximation` | by design (MLS11 (a)) | 2 | math-polynomial-approx.mlir#1 and the file: `-test-math-polynomial-approximation`'s values in the CHECK lines (log2(0.75): -0.415037; the function itself, -0.415038) |
-| `:math-expansion` | by design (MLS11 (a)) | 2 | test-expand-math-approx.mlir#1 and the file: `math-expand-ops`' powf gives nan for pow(1, NaN), libm's pow 1 (C23 F.10.4.5) |
 | `:mliri-op` | deferred (N) | 2 | memref-reshape.mlir#1 and the file |
 | `:mliri-runtime-function` | deferred (N) | 2 | utils.mlir#4 and the file |
 
@@ -132,6 +130,12 @@ broken (a rule of `arbace.mlir.runner/*broken*`, must fail) `:dtor-order` (the d
 global-constructors#2, `:entry-checks` (the result type unchecked) on verify-entry-point#3; c-mutate (a runtime unit's C
 changed) `printI64`'s value plus 3 in `utils.c` on global-constructors#2 (4 5 6), the result's `%.6e` made `%g` in `jit.c` on
 simple#1 (8); break (mliri's driver, `--break memref.copy`) on copy#1.
+
+Since queue 633's D-math (doc/mlir/MLIRI.md §16) two more, kind `:math-off`: math-polynomial-approx.mlir#1 and
+test-expand-math-approx.mlir#1 run again on their module without the math pass mliri's prepare runs (the module as read), which must
+fail (13 of 13 then). The classes `:math-approximation` and `:math-expansion` are closed: mliri's prepare runs
+`-test-math-polynomial-approximation` and `math-expand-ops` as the RUN lines name them (`arbace.mlir.math-approx`,
+`arbace.mlir.math-expand` on the shared greedy driver `arbace.mlir.greedy`), and both runs pass (2026-12-09).
 
 ## DECISION 633-R4 as built in R2: DataLayout::parse ported
 

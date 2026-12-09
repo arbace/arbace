@@ -2688,6 +2688,20 @@ covers what.
   `llvm/lib/Support/APFloat.cpp` (the fltSemantics table, initFromIEEEAPInt, convert, normalize, handleOverflow, makeNaN,
   isDenormal) and `mlir/lib/ExecutionEngine/APFloatWrappers.cpp` (printApFloat's `%lg`); no code copied. Under the Apache License
   2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
+- `arbace/mlir/greedy.ae`, `arbace/mlir/fold.ae`, `arbace/mlir/math_approx.ae` and `arbace/mlir/math_expand.ae` (the shared greedy
+  driver, the folds and the math passes, doc/mlir/MLIRI.md §16; queue 633, D-math, the driver built from track L's port of
+  7b83bcd66): written after the same pin, `greedy.ae` ports `mlir/lib/Transforms/Utils/GreedyPatternRewriteDriver.cpp`,
+  `mlir/lib/Transforms/Utils/FoldUtils.cpp` (OperationFolder's tryToFold, insertKnownConstant), `mlir/lib/Rewrite/PatternApplicator.cpp`,
+  `mlir/lib/Transforms/Utils/RegionUtils.cpp` (simplifyRegions' dead code erasure and block merging), `mlir/lib/IR/Operation.cpp`'s
+  trait folds and `mlir/lib/Interfaces/SideEffectInterfaces.cpp`'s wouldOpBeTriviallyDead; `fold.ae` ports the folders of
+  `mlir/lib/Dialect/Arith/IR/ArithOps.cpp`, `mlir/include/mlir/Dialect/CommonFolders.h`, `mlir/lib/Dialect/Vector/IR/VectorOps.cpp`
+  (broadcast, shape_cast, extract, insert), `mlir/lib/Dialect/Tensor/IR/TensorOps.cpp` (dim, splat) and
+  `mlir/lib/Dialect/Math/IR/MathOps.cpp` (powf), and ArithDialect::materializeConstant; `math_approx.ae` ports
+  `mlir/lib/Dialect/Math/Transforms/PolynomialApproximation.cpp` with `mlir/test/lib/Dialect/Math/TestPolynomialApproximation.cpp`;
+  `math_expand.ae` ports `mlir/lib/Dialect/Math/Transforms/ExpandOps.cpp` and its pass's `ops` option; the polynomials'
+  coefficients are the LLVM Project's (Cephes' and Eigen's, as PolynomialApproximation.cpp credits them); no code copied. Under the
+  Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); `test/mlir/math_passes_check.ae`,
+  `test/mlir/math-passes.edn` and `test/mlir/math-passes/` are Arbace's own.
 - `test/mlir/mliri-own/` (mliri's own tests, doc/mlir/MLIRI.md §4; queue 633, N2) is Arbace's own; mliri's Linalg YAML table
   (`arbace.mlir.mliri/linalg-yaml-table`) is made at each run from the pinned `LinalgNamedStructuredOps.yaml` (Apache License 2.0
   with the LLVM Exceptions), nothing of it committed.

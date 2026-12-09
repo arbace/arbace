@@ -1,0 +1,84 @@
+(ns mlir.math-passes-check
+  "The math passes' IR level (queue 633, D-math; doc/mlir/MLIRI.md, \"As built: the math passes\"): each RUN line of
+  test/mlir/math-passes.edn's files that runs a math pass into FileCheck, run as mlir-opt would (the file read, split at
+  --split-input-file's marker, the pass on each section's forms through arbace.mlir.mliri's run-math-passes, the sections
+  printed by the asmprinter and joined by `// -----`), its output judged by arbace.filecheck with the line's own arguments;
+  then the negative controls, each a case with a rule broken, which must fail. Exit 0 when every case passes and every
+  control fails."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asmprinter :as ap]
+            [arbace.mlir.mliri :as mi]
+            [arbace.mlir.corpus.runs :as runs]
+            [arbace.filecheck :as fc]
+            [arbace.string :as str]))
+
+(defn cases
+  "A file's cases: [{:id FILE:LINE :split bool :passes [...] :filecheck [args]}] for each RUN line `mlir-opt %s ... | FileCheck`."
+  [^String file ^String text]
+  (vec (for [l (runs/run-lines (:script (runs/script text)))
+             :let [cs (mapv #(runs/unwrap (:words %)) (runs/commands (:text l)))
+                   opt (first (filter #(= "mlir-opt" (:tool %)) cs))
+                   fck (first (filter #(= "FileCheck" (:tool %)) cs))]
+             :when (and opt fck)
+             :let [os (runs/options (:args opt))]]
+         {:id (str file ":" (:line l))
+          :split (boolean (some #(= "split-input-file" (:name %)) os))
+          :math (mi/math-pipeline (remove #(= "split-input-file" (:name %)) os))
+          :filecheck (:args fck)})))
+
+(defn- run-passes
+  "The case's passes as mlir-opt runs them (enable-avx2 taken here: the IR level prints x86.avx.rsqrt, which only mliri's run
+  refuses)."
+  [forms c]
+  (when-not (sequential? (:math c)) (throw (ex-info (str "the passes refused: " (pr-str (:math c))) {})))
+  (mi/run-math-passes forms (:math c)))
+
+(defn output
+  "mlir-opt's output for case C on TEXT."
+  [^String text c]
+  (let [marker (when (:split c) (m/split-marker text))
+        secs (if (:split c) (:sections (m/split text (or marker "// -----"))) [[0 (count text)]])]
+    (str/join "// -----\n"
+              (for [[s e] secs]
+                (let [r (m/read-section (subs text s e))]
+                  (when-not (:forms r) (throw (ex-info (str (:id c) ": a section not read at " s ": " (pr-str (dissoc r :layer))) {})))
+                  (ap/print-forms (run-passes (:forms r) c) {}))))))
+
+(defn judge
+  "[pass? reason] for case C on the file at PATH."
+  [^String path ^String text c]
+  (try
+    (let [out (output text c)
+          args (mapv #(if (= "%s" %) path %) (:filecheck c))
+          r (fc/run args {:stdin (.getBytes ^String out "UTF-8")})]
+      (if (zero? (long (:exit r)))
+        [true ""]
+        [false (str "FileCheck: " (first (str/split-lines (str (:stderr r)))))]))
+    (catch arbace.lang.ExceptionInfo e [false (str "refused: " (.getMessage e))])))
+
+(defn- broken-var [ns-sym] (find-var (symbol (str ns-sym) "*broken*")))
+
+(defn main [src]
+  (let [spec (read-string (slurp "test/mlir/math-passes.edn"))
+        path (fn [^String f] (if (.startsWith f "@") (subs f 1) (str src "/" f)))
+        texts (into {} (for [f (:files spec)] [f (m/slurp-latin1 (path f))]))
+        all (vec (for [f (:files spec) c (cases f (texts f))] (assoc c :file f)))
+        by-id (into {} (map (juxt :id identity) all))
+        results (vec (for [c all]
+                       (let [[ok why] (judge (path (:file c)) (texts (:file c)) c)]
+                         (println (str (if ok "pass " "FAIL ") (:id c) " " (pr-str (:math c)) (when-not ok (str ": " why))))
+                         ok)))
+        _ (require 'arbace.mlir.greedy 'arbace.mlir.fold)
+        controls (vec (for [k (:controls spec)]
+                        (let [c (by-id (:subject k))
+                              v (broken-var (:ns k))
+                              _ (when-not (and c v) (throw (ex-info (str "control " (:id k) ": no subject or no *broken*") {})))
+                              [ok why] (with-bindings {v #{(:flag k)}}
+                                         (judge (path (:file c)) (texts (:file c)) c))]
+                          (println (str (if ok "CONTROL PASSES (must fail) " "control fails as it must ") (:id k)
+                                        (when-not ok (str ": " why))))
+                          (not ok))))
+        ok (and (seq results) (every? true? results) (every? true? controls))]
+    (println (str "math passes: " (count (filter true? results)) "/" (count results) " cases pass, "
+                  (count (filter true? controls)) "/" (count controls) " controls fail as they must"))
+    (when-not ok (System/exit 1))))
