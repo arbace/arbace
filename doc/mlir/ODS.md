@@ -608,3 +608,29 @@ Under `transform-opt-ch3` the ODS check of `transform.structured.match ... -> !t
     10 of 10;
   - `print-check`: 181 pass, 3 refused;
   - `diag check --verify expects valid`: expects 2,265 pass, 0 fail, 458 left; valid 4,707 of 4,707.
+
+### Follow-ups' measures (2026-12-09, `185befa38`)
+
+- Tier 2's diag judge, whole (8,671 rows), against `9c206776e`'s rows:
+  - Before: 5,460 pass, 720 fail, 1,286 left, 1,205 refused.
+  - After: 5,460 pass, 719 fail, 1,287 left, 1,205 refused.
+  - Two rows moved, both in `Examples/`:
+    - `Examples/transform/Ch2/invalid.mlir#0`: `:fail` → `:left`. It reads and verifies; its diagnostics are the transform
+      interpreter's.
+    - `Examples/transform/Ch4/multiple.mlir#0`: `:fail` → `:fail`, with MLIR's own verifier's message in place of "custom op
+      ... is unknown" (DECISION 633-L13-3).
+- Tier 2's round trip, whole: 10,516 pass, 431 error, 28 fail, row for row the same as L13's first head. Against `9c206776e`,
+  the same 22 rows moved `error → pass`.
+- The reader's speed (P9's method): the core tier's 9,343 sections by `g/parse-section`, single thread, passes 1-2 of 3 rounds
+  alternating, `9c206776e`'s `arbace/repr/mlir` against the head's.
+  - First, 14:05-14:16Z: base mean 24,490 ms, head 25,256 ms (+3.1%).
+  - The `*tool*` checks were then hoisted: `op-def`, `op-entry`, `constraint`, `def-key`, `def-of`, `class-entry` and
+    `by-mnemonic` read `*tool*` once and run mlir-opt's code unchanged without one.
+  - Again, 14:17-14:28Z: base mean 25,393 ms, head 25,708 ms (+1.2%).
+  - Both runs read the same 8,809 sections and throw the same 534.
+- The core checks on `185befa38`, all rc 0:
+  - `ops-test`, `format-test`, `asm-test` and `tools-test` (47 ok);
+  - `ods-examples check`;
+  - `diag test`: 108 of 108;
+  - `roundtrip`: core tier 8,807 pass, 2 empty-entry-block, 534 expects-errors; conversion 784 of 785; samples 10 of 10;
+  - `diag check --verify expects valid`: expects 2,265 pass, 0 fail, 458 left; valid 4,707 of 4,707.
