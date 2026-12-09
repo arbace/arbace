@@ -1166,6 +1166,35 @@ print-check 184 files, 181 pass, 3 refused (27 controls hold; P8's gain); diag `
 pass, 2 fail, 458 left, valid 4,707 of 4,707; the oracle record (llvm 23.1.7, SHA-256 `13995614...`, unchanged pin) judged
 generic and canonical: 7,523 sections, 5,983 pass, 1,540 expected-error each. Nothing worse.
 
+**(2) SPIR-V's C++ ops.** The rest of SPIR-V's custom C++ syntax, appended to `arbace/repr/mlir/ops/spirv.ae` after E1j's
+section (P's file; its lines unchanged, the two requires `l` and `pr` added and announced on the board): ControlFlowOps.cpp's
+SelectionOp (`spirv.mlir.selection`, `control(...)` and the yielded values), MemoryOps.cpp's CopyMemoryOp with
+parseSourceMemoryAccessAttributes and printSourceMemoryAccessAttribute, SPIRVOps.cpp's parseOneResultSameOperandTypeOp and
+printOneResultOp (GL.FClamp, UClamp, SClamp, NClamp, SmoothStep, Fma; the generic fallback when an operand's type is not the
+result's), parseArithmeticExtendedBinaryOp and its printer (IAddCarry, ISubBorrow, SMulExtended, UMulExtended),
+CompositeInsertOp, EntryPointOp, ExecutionModeOp, ExecutionModeIdOp, INTELSubgroupBlockWriteOp, SpecConstantOp,
+SpecConstantCompositeOp, EXTSpecConstantCompositeReplicateOp and SpecConstantOperationOp (its inline generic op); ExecutionModel
+and ExecutionMode from the ODS table's enums, SelectionControl from SPIRVBase.td:3984-3986. Every type a parser inspects is seen
+through an alias (P's `seen`, DECISION 633-E1-9). Cases: nine sections, eleven error cases (the pinned structure-ops.mlir's where
+it has them), three canonical cases (below); 18 controls (each printer muted, one parser's message against another's, each
+canonical case's run against another's expectations: the ops-test's new mode `:canonical`).
+
+Measured on tier 2's 2,117 SPIR-V sections (the round trip, 10:41:55Z-10:42:09Z) and 1,149 (the verifier, 10:42:09Z-10:43:23Z), against
+E1k's measurement: the round trip 1,913 pass (1,724 before), 86 custom (272: none a C++ op now; `custom<NAME>` directives 62 and
+the format engine's 24, D's), 111 error (102: the ten new are sections that expect errors, now read up to their expected
+error), 7 fail (19: the three canonical cases' four sections below, and three of P's and M's); the verifier, valid 376 pass (354),
+3 fail, 2 custom; expects 182 pass (171), 99 fail, 363 refused (323: forty reach the ODS half now), 51 custom, 73 left. Nothing
+worse.
+
+MLIR's own printer prints three of these ops so that its parser does not take the text back (kept faithful, as P's four,
+DECISION 633-P8):
+
+| op | the print | why it does not read back | sections |
+|---|---|---|---|
+| `spirv.INTEL.SubgroupBlockWrite` | `spirv.INTEL.SubgroupBlockWrite %ptr, %value : i32` | INTELSubgroupBlockWriteOp::print (SPIRVOps.cpp:1502-1505) prints no storage class; ::parse (1478-1500) reads it first with parseEnumStrAttr (`expected attribute value` at the pointer). The pinned CHECK lines (Dialect/SPIRV/IR/group-ops.mlir:119, :127) expect the print as it is | `Dialect/SPIRV/IR/group-ops.mlir#12`, `#13`, `Target/SPIRV/subgroup-block-intel.mlir#0` |
+| `spirv.CopyMemory` with one memory access | `spirv.CopyMemory  "Function" %a,  "Function" %b ["Volatile"],  ["Volatile"] : f32` | printSourceMemoryAccessAttribute (MemoryOps.cpp:106-132) prints `, ` always and falls back to the target's `memory_access` and `alignment` when the op has no `source_memory_access`; CopyMemoryOp::parse (481-520) reads the second list as `source_memory_access`, so the print reads back to an op with both. The CHECK line (Dialect/SPIRV/IR/memory-ops.mlir:686) matches it through `%{{.*}}` | `Target/SPIRV/memory-ops.mlir#5` |
+| `emitc.expression ... noinline` | `emitc.expression %a, %b : (i32, i32) -> i32 {` | ExpressionOp::parse (EmitC.cpp:487-531) sets `do_not_inline` on `noinline` (491-493); ExpressionOp::print (533-546) prints neither the keyword nor an attribute dictionary, so the print reads back without it | (tier2.ae, below) |
+
 ## 23.1.7 against the pin
 
 None found. The VM's LLVM 23.1.7 (`/usr/lib/llvm23`) has no MLIR (no `mlir-opt`, no headers, no library), so no oracle run was
