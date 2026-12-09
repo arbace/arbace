@@ -21,7 +21,10 @@
             [arbace.repr.mlir :as m]
             [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.affine-simplify :as as]
-            [arbace.repr.mlir.print :as p]))
+            [arbace.repr.mlir.print :as p]
+            [arbace.mlir.spirv-types :as spirv-types]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.mlir.emitc-types :as emitc-types]))
 
 (set! *warn-on-reflection* true)
 
@@ -45,9 +48,15 @@
   "The dialects queue 633's M4 adds (doc/mlir/VERIFY.md, M4): arm_sme, arm_neon, shard and acc, then omp."
   ["arm_sme" "arm_neon" "shard" "acc" "omp"])
 
+(def m7-dialects
+  "The dialects queue 633's M7 (item 5) adds: tier 2's, whose sections the ODS half refused out of tier (doc/mlir/PREDS.md
+  §10), most refused rows first."
+  ["spirv" "tosa" "amdgpu" "xegpu" "emitc" "sparse_tensor" "quant" "nvgpu" "smt" "irdl" "pdl" "shape" "x86" "wasmssa" "ptr"
+   "async" "arm_sve" "pdl_interp"])
+
 (def table-dialects
-  "The dialects whose predicates mlir/preds.edn maps: the core tier, M3's and M4's."
-  (into (into core-dialects m3-dialects) m4-dialects))
+  "The dialects whose predicates mlir/preds.edn maps: the core tier, M3's, M4's and M7's."
+  (into (into (into core-dialects m3-dialects) m4-dialects) m7-dialects))
 
 ;; =====================================================================================================================
 ;; 1. The C++ subset: a lexer and a parser (ODS's CPred bodies, Concat's prefixes and suffixes)
@@ -371,9 +380,28 @@
 (defn dialect-attr? [a d m] (= [d m] (dialect-attr a)))
 
 (defn shaped-parts
-  "A builtin shaped type's [dims element-type] (dims `*` when unranked, a scalable dimension a vector of one), else nil."
+  "A builtin shaped type's [dims element-type] (dims `*` when unranked, a scalable dimension a vector of one), else nil.
+  SPIR-V's C++ types with ShapedType::Trait too (mlir/include/mlir/Dialect/SPIRV/IR/SPIRVTypes.h:410-413, :451-453, :507-509:
+  CooperativeMatrixType, MatrixType, TensorArmType), held opaque, `(opaque-type \"spirv\" BODY)`, their parameters by
+  arbace.mlir.spirv-types (queue 633 M7): SPIRVTypes.cpp's getShape and getElementType, a matrix's shape [#rows, #columns]
+  (MatrixTypeStorage, :1244-1268: the column vector's size and the count) and its element type the column vector's (:1312); a
+  body the port does not take is no shaped type here."
   [t]
-  (when (contains? '#{vector tensor memref} (head t)) [(second t) (nth t 2)]))
+  (cond (contains? '#{vector tensor memref} (head t)) [(second t) (nth t 2)]
+        (= "spirv" (first (dialect-type t)))
+        (let [p (when (#{"arm.tensor" "matrix" "coopmatrix"} (second (dialect-type t))) (spirv-types/parse (str (nth t 2))))]
+          (case (:kind p)
+            "arm.tensor" [(if (nil? (:shape p)) '* (vec (:shape p))) (:type p)]
+            "coopmatrix" [[(:rows p) (:columns p)] (:type p)]
+            "matrix" (let [c (:type p)]
+                       (when (= 'vector (head c)) [[(let [d (first (second c))] (if (vector? d) (first d) d)) (:count p)] (nth c 2)]))
+            nil))
+        ;; the dialect types with ShapedTypeInterface, their shape and element type parameters (queue 633 M7): x86's
+        ;; AMXTileType (X86.td:701), XeGPU's TensorDescType and MemDescType (XeGPUTypes.td:53-54, :187), structured in the
+        ;; reader; EmitC's ArrayType (EmitCTypes.td:39), opaque, its body by arbace.mlir.emitc-types
+        (or (dialect-type? t "x86" "amx.tile") (dialect-type? t "xegpu" "tensor_desc") (dialect-type? t "xegpu" "mem_desc"))
+        (let [ps (dialect-params t)] (when (and (:shape ps) (:elementType ps)) [(:shape ps) (:elementType ps)]))
+        (= "array" (emitc-types/kind t)) (let [r (emitc-types/array-parts t)] (when (vector? r) r))))
 
 (defn attr-type
   "TypedAttr::getType of an attribute form (mlir/include/mlir/IR/BuiltinAttributes.td): an integer written without a type
@@ -478,8 +506,19 @@
                                                                     (is-int-or-index (second (shaped-parts (attr-type x))))))}
       "mlir::LocationAttr" {:kind :attr :test (any-of (map ac ["mlir::FileLineColRange" "mlir::NameLoc" "mlir::CallSiteLoc" "mlir::FusedLoc"]))}
       ;; the builtin interfaces (BuiltinTypeInterfaces.td, BuiltinAttributeInterfaces.td): their builtin implementers
+      ;; SPIR-V's TensorArmType, a C++ type with ShapedType::Trait (SPIRVTypes.h:507-509; queue 633 M7): the interface's test
+      ;; holds it, as its builtin implementers
+      "mlir::spirv::TensorArmType" {:kind :type :test (fn [x] (= ["spirv" "arm.tensor"] (dialect-type x)))}
+      "mlir::spirv::MatrixType" {:kind :type :test (fn [x] (= ["spirv" "matrix"] (dialect-type x)))}
+      "mlir::spirv::CooperativeMatrixType" {:kind :type :test (fn [x] (= ["spirv" "coopmatrix"] (dialect-type x)))}
       "mlir::ShapedType" {:kind :type :interface "ShapedTypeInterface"
-                          :implementers ["mlir::MemRefType" "mlir::RankedTensorType" "mlir::UnrankedMemRefType" "mlir::UnrankedTensorType" "mlir::VectorType"]}
+                          :implementers ["mlir::MemRefType" "mlir::RankedTensorType" "mlir::UnrankedMemRefType" "mlir::UnrankedTensorType" "mlir::VectorType"]
+                          ;; a dialect's C++ implementer, no ODS definition (check-builtin-interfaces leaves it out)
+                          :dialect-implementers ["mlir::spirv::CooperativeMatrixType" "mlir::spirv::MatrixType" "mlir::spirv::TensorArmType"]
+                          ;; the ODS dialect types with ShapedTypeInterface (X86.td:701, XeGPUTypes.td:53-54, :187, EmitCTypes.td:39;
+                          ;; queue 633 M7): the vocabulary's runtime tests (getElementTypeOrSelf) hold them by shaped-parts, as
+                          ;; the translation's isa<ShapedType> does by their dialect-type tests
+                          :dialect-tests [(fn [x] (and (contains? '#{dialect-type opaque-type} (head x)) (some? (shaped-parts x))))]}
       "mlir::FloatType" {:kind :type :interface "FloatTypeInterface" :implementers (vec (sort (map first (vals float-widths))))}
       "mlir::VectorElementTypeInterface" {:kind :type :interface "VectorElementTypeInterface"
                                           :implementers (vec (sort (concat ["mlir::IndexType" "mlir::IntegerType"] (map first (vals float-widths)))))}
@@ -501,7 +540,7 @@
   [x ^String c]
   (let [e (or (builtin-classes c) (bad! "no builtin class" c))]
     (if-let [impls (:implementers e)]
-      (boolean (some #(cpp-isa? x %) impls))
+      (boolean (or (some #(cpp-isa? x %) (concat impls (:dialect-implementers e))) (some #(% x) (:dialect-tests e))))
       (boolean ((:test e) x)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
@@ -575,6 +614,11 @@
   "mlir::getElementTypeOrSelf (lib/IR/TypeUtilities.cpp:23, :29): a shaped type's element type, else the type."
   [t]
   (if (cpp-isa? t "mlir::ShapedType") (get-element-type t) t))
+(defn element-type-or-self-attr
+  "mlir::getElementTypeOrSelf(Attribute) (lib/IR/TypeUtilities.cpp:32-36): a TypedAttr's type's, else the null type (nil)
+  (queue 633 M7: spirv.Tosa.Clamp's AllElementTypesMatch over its min_val and max_val attributes)."
+  [a]
+  (when (some? a) (when (cpp-isa? a "mlir::TypedAttr") (element-type-or-self (attr-type a)))))
 (defn get-inputs [t] (if (= 'fn (head t)) (second t) (bad! "not a function type" t)))
 (defn get-results [t] (if (= 'fn (head t)) (nth t 2) (bad! "not a function type" t)))
 (defn get-memory-space
@@ -669,6 +713,7 @@
 ;; llvm/include/llvm/ADT/STLExtras.h (llvm at the pin): hasNItems, hasNItemsOrLess, all_of, is_sorted
 (defn has-n-items [xs n] (= n (count xs)))
 (defn has-n-items-or-less [xs n] (<= (count xs) n))
+(defn has-n-items-or-more [xs n] (>= (count xs) n))
 (defn all-of-fn [xs f] (every? #(boolean (f %)) xs))
 (defn is-sorted [xs] (every? (fn [[a b]] (not (neg? (compare b a)))) (partition 2 1 xs)))
 (defn no-adjacent-equal [xs] (not-any? (fn [[a b]] (= a b)) (partition 2 1 xs)))
@@ -677,6 +722,15 @@
 ;; dropDim(0) of a shape and its scalable dims (mlir/include/mlir/IR/BuiltinTypes.h:312-318). Queue 633 M4, arm_sme's hand
 ;; entries.
 (defn drop-front [xs] (if (seq xs) (vec (rest xs)) (bad! "drop_front of an empty array" xs)))
+;; ShapedType::isDynamic (mlir/include/mlir/IR/BuiltinTypeInterfaces.td: the size kDynamic, get-shape's Long/MIN_VALUE),
+;; llvm::isPowerOf2_64 (llvm/include/llvm/Support/MathExtras.h: a nonzero power of two, as uint64_t), std::max of two
+;; int64_t (queue 633 M7)
+(defn is-dynamic-size [d] (= Long/MIN_VALUE d))
+(defn is-power-of-2-64 [x] (let [x (long x)] (and (not (zero? x)) (zero? (bit-and x (dec x))))))
+(defn max-int [a b] (max (long a) (long b)))
+;; ArrayRef::back() and drop_back() (ArrayRef.h at the pin; queue 633 M7)
+(defn array-back [xs] (if (seq xs) (peek (vec xs)) (bad! "back of an empty array" xs)))
+(defn drop-back [xs] (if (seq xs) (pop (vec xs)) (bad! "drop_back of an empty array" xs)))
 
 ;; VectorType::Builder (mlir/include/mlir/IR/BuiltinTypes.h's VectorType::Builder): setDim keeps the dimension's
 ;; scalability, setShape(shape) the shape with no scalable dimension (its default newIsScalableDim, {})
@@ -760,6 +814,161 @@
   (if (dialect-type? t "gpu" "mma_matrix")
     (or (:elementType (dialect-params t)) (bad! "an mma_matrix type of no element type" t))
     (bad! "not an mma_matrix type" t)))
+
+;; SPIR-V's types defined in C++ (queue 633 M7, item 5): the reader holds them opaque, `(opaque-type "spirv" BODY)`;
+;; arbace.mlir.spirv-types/parse is SPIRVDialect::parseType's port to their parameters. Their getters
+;; (mlir/lib/Dialect/SPIRV/IR/SPIRVTypes.cpp at the pin) on those parameters; a body the port does not take is refused.
+(defonce ^:private spirv-parsed (java.util.concurrent.ConcurrentHashMap.))
+(defn spirv-type-params
+  "The parameters of a SPIR-V type of keyword `kw` (`ptr`, `matrix`, ...), parsed from its opaque form's body."
+  [t ^String kw]
+  (when-not (dialect-type? t "spirv" kw) (bad! (str "not a spirv " kw " type") t))
+  (let [^String body (nth t 2)
+        p (or (.get ^java.util.concurrent.ConcurrentHashMap spirv-parsed body)
+              (let [p (or (spirv-types/parse body) ::none)] (.put ^java.util.concurrent.ConcurrentHashMap spirv-parsed body p) p))]
+    (if (= ::none p) (bad! "a spirv type body the parser's port does not take" t) p)))
+;; MatrixType (SPIRVTypes.cpp:1244-1268's storage: [#rows, #columns], the rows the column vector's shape[0]; :1312, :1316,
+;; :1322)
+(defn spirv-matrix-num-columns [t] (:count (spirv-type-params t "matrix")))
+(defn spirv-matrix-num-rows [t] (first (get-shape (:type (spirv-type-params t "matrix")))))
+(defn spirv-matrix-element-type [t] (get-element-type (:type (spirv-type-params t "matrix"))))
+;; SampledImageType::getImageType (:843), PointerType::getPointeeType (:534), CooperativeMatrixType::getElementType (:293),
+;; StructType::getNumElements (:1158; an identified struct's reference `struct<id>` holds no members here: refused)
+(defn spirv-sampled-image-type [t] (:type (spirv-type-params t "sampled_image")))
+(defn spirv-pointee-type [t] (:type (spirv-type-params t "ptr")))
+(defn spirv-coop-element-type [t] (:type (spirv-type-params t "coopmatrix")))
+(defn spirv-struct-num-elements [t]
+  (let [p (spirv-type-params t "struct")]
+    (if (:ref p) (bad! "the members of an identified struct's reference" t) (count (:members p)))))
+;; ImageType (:414-432): the element type, and its six enums in parseImageType's order (dim, depth, arrayed, sampling,
+;; sampler use, format) as their cases' integers, `cases` the enum's {STRING VALUE}
+(defn spirv-image-element-type [t] (:type (spirv-type-params t "image")))
+(defn spirv-image-enum [t i cases]
+  (let [k (nth (:enums (spirv-type-params t "image")) i)]
+    (or (get cases k) (bad! "not a case of the image's enum" k))))
+;; Operation::getParentOp (mlir/include/mlir/IR/Operation.h) on the op's view: its :parents, the names of the ops around it
+;; nearest first, found in the section's forms by the caller (arbace.mlir.verify-ods; the implicit builtin.module
+;; Parser.h's constructContainerOpForParserIfNecessary makes the last), a delay or a vector; without them the use is refused.
+;; The parent a view of the same shape; nil above the top-level op.
+(defn- op-ancestors [op]
+  (let [p (:parents op) v (if (delay? p) @p p)]
+    (if (vector? v) v (bad! "the op's parents are not known (no section's forms)" (:name op)))))
+(defn op-parent-op [op]
+  (let [ps (op-ancestors op)] (when (seq ps) {:name (first ps) :parents (subvec ps 1)})))
+(defn- op-traits
+  "The ODS traits' C++ names of a registered op, by name (Operation::hasTrait, isa<OpInterface>); an op of a dialect not
+  registered none (an unregistered operation's name has no trait, OperationName::UnregisteredOpModel); another op mlir/ods.edn
+  lacks is refused."
+  [^String n]
+  (let [o (asm/op-def n) i (.indexOf n ".")]
+    (cond o (set (map #(str (:name %)) (:traits o)))
+          (and (pos? i) (not (asm/dialect-registered? (subs n 0 i)))) #{}
+          :else (bad! "an op mlir/ods.edn does not hold" n))))
+;; getMatchingBoolType (mlir/lib/Dialect/SPIRV/IR/SPIRVOpDefinition.cpp:54-60, static): i1, or a vector of i1 of the vector
+;; operand's number of elements (VectorType::get(vecType.getNumElements(), i1): one fixed dimension)
+(defn spirv-matching-bool-type [t]
+  (if (= 'vector (head t)) (list 'vector [(reduce * 1 (map #(if (vector? %) (first %) %) (second t)))] 'i1) 'i1))
+;; IntegerType::get(ctx, width) (BuiltinTypes.td's Builtin_Integer builder, signless), BFloat16Type::get(ctx)
+;; getI1SameShape (mlir/lib/Dialect/ArmSVE/IR/ArmSVEDialect.cpp:27-33, static): a vector of i1 of the same shape and
+;; scalable dimensions, else the null type (nil)
+(defn arm-sve-get-i1-same-shape [t] (when (= 'vector (head t)) (list 'vector (second t) 'i1)))
+;; A dialect type's default builder (AttrOrTypeDef's get): the reader's structured form `(dialect-type D M {PARAM V ...})`
+(defn dialect-type-get [d m ks vs] (list 'dialect-type d m (zipmap ks vs)))
+;; VectorType::Builder::setDim(pos, val) (mlir/include/mlir/IR/BuiltinTypes.h): the dimension's size replaced, a scalable
+;; dimension (the reader's vector of one) kept scalable
+(defn vector-builder-set-dim [v i n]
+  (when-not (= 'vector (head v)) (bad! "VectorType::Builder of a type not a vector" v))
+  (let [ds (second v) i (long i)]
+    (when-not (< -1 i (count ds)) (bad! "setDim out of the shape" v))
+    (apply list 'vector (assoc ds i (if (vector? (nth ds i)) [n] n)) (drop 2 v))))
+;; getGetValueTypeOpValueType (mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp:238-242, static): !pdl.range<value> for a range
+;; type, else !pdl.value (the reader keeps pdl.range opaque, `(opaque-type "pdl" "range<...>")`)
+(defn pdl-interp-get-value-type-op-value-type [t]
+  (if (or (dialect-type? t "pdl" "range") (and (= 'opaque-type (head t)) (= "pdl" (second t)) (.startsWith (str (nth t 2)) "range<")))
+    (list 'opaque-type "pdl" "range<value>")
+    (list 'dialect-type "pdl" "value" {})))
+(defn int-type-get [w] (symbol (str "i" (long w))))
+(defn bf16-type [] 'bf16)
+;; Type::getTypeID (mlir/include/mlir/IR/Types.h): the concrete class, a builtin one's name or a dialect type's
+;; [dialect mnemonic]; a type the forms do not tell is refused
+(defn type-id [t] (or (type-class t) (dialect-type t) (bad! "the class of a type the forms do not tell" t)))
+;; ShapedType::clone(elementType) (BuiltinTypeInterfaces.td: cloneWith(getShape(), elementType)): a builtin shaped type with
+;; its element type replaced, its shape, scalable dimensions, encoding, layout and memory space kept
+(defn shaped-clone [t et]
+  (if (contains? '#{vector tensor memref} (head t)) (apply list (head t) (second t) et (drop 3 t)) (bad! "clone of a shaped type not builtin" t)))
+;; sparse_tensor::getSparseTensorEncoding (mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp:1056-1062): a ranked
+;; tensor's encoding when a SparseTensorEncodingAttr, a storage specifier's encoding, else null (nil);
+;; SparseTensorEncodingAttr::isSlice (:419: dimSlices not empty, the reader's form leaves it out when empty)
+(defn sparse-tensor-encoding [t]
+  (cond (= 'tensor (head t)) (when (vector? (second t))
+                               (let [e (nth t 3 nil)]
+                                 (when (= 'attr-alias (head e)) (bad! "an encoding kept as an alias use" t))
+                                 (when (dialect-attr? e "sparse_tensor" "encoding") e)))
+        (dialect-type? t "sparse_tensor" "storage_specifier") (dialect-param t "encoding")
+        :else nil))
+(defn sparse-encoding-is-slice [e] (boolean (seq (dialect-param-or e "dimSlices" []))))
+;; XeGPUDialect::isSharedMemory (mlir/lib/Dialect/XeGPU/IR/XeGPUDialect.cpp:184-195): the memref's memory space an integer 3,
+;; xegpu's SLM (`#xegpu.memory_space<slm>`, XeGPUAttrs.td:79), xevm's SHARED (`#xevm.addr_space<shared>`, XeVMOps.td:415), or
+;; the gpu dialect's workgroup address space (GPUDialect.cpp:239-245, `#gpu.address_space<workgroup>`)
+(defn xegpu-is-shared-memory [t]
+  (let [a (get-memory-space t)]
+    (cond (nil? a) false
+          (= "mlir::IntegerAttr" (attr-class a)) (= 3 (apint-sext (int-attr-get-value a)))
+          (dialect-attr? a "xegpu" "memory_space") (= "slm" (enum-attr-keyword a))
+          (dialect-attr? a "xevm" "addr_space") (= "shared" (enum-attr-keyword a))
+          (dialect-attr? a "gpu" "address_space") (= "workgroup" (enum-attr-keyword a))
+          (= 'attr-alias (head a)) (bad! "a memory space kept as an alias use" t)
+          :else false)))
+;; ShapedType::getElementTypeBitWidth (BuiltinTypeInterfaces.td:340-342)
+(defn get-element-type-bit-width [t] (get-int-or-float-bit-width (get-element-type t)))
+;; VectorType::get(shape, elementType) (BuiltinTypes.td's Builtin_Vector builder, its scalableDims default {}): a fixed vector
+(defn vector-type-get [shape et]
+  (when (some #(= Long/MIN_VALUE %) shape) (bad! "a dynamic dimension in a vector's shape" shape))
+  (list 'vector (vec shape) et))
+;; mlir/lib/Dialect/SPIRV/IR/SPIRVOpDefinition.cpp:24-50 (static in namespace mlir::spirv): isNestedInFunctionOpInterface,
+;; isNestedInGraphARMOpInterface (isa<spirv::GraphARMOp>: spirv.ARM.Graph), isDirectInModuleLikeOp
+(defn spirv-direct-in-module-like [op] (boolean (and op (contains? (op-traits (:name op)) "::mlir::OpTrait::SymbolTable"))))
+(defn spirv-nested-in-function [op]
+  (cond (nil? op) false
+        (contains? (op-traits (:name op)) "::mlir::OpTrait::SymbolTable") false
+        (contains? (op-traits (:name op)) "::mlir::FunctionOpInterface::Trait") true
+        :else (recur (op-parent-op op))))
+(defn spirv-nested-in-graph-arm [op]
+  (cond (nil? op) false
+        (contains? (op-traits (:name op)) "::mlir::OpTrait::SymbolTable") false
+        (= "spirv.ARM.Graph" (:name op)) true
+        :else (recur (op-parent-op op))))
+(defn dialect-type-of? "A type of the dialect `d` (structured or opaque)." [t d] (= d (first (dialect-type t))))
+;; QuantizedType::getStorageTypeIntegralWidth (mlir/lib/Dialect/Quant/IR/QuantTypes.cpp:99-105): the storage type's
+;; QuantStorageTypeInterface::getStorageWidth (BuiltinTypes.td: an integer's width, f8E5M2 and f8E4M3FN 8, f4E2M1FN 4); the
+;; reader's `:storageType` (arbace/repr/mlir/attrs/quant.ae). A calibrated type holds no storage type: refused.
+(defn quant-storage-width [t]
+  (when-not (dialect-type-of? t "quant") (bad! "not a quant type" t))
+  (let [st (:storageType (dialect-params t))]
+    (cond (int-type st) (second (int-type st))
+          (contains? '#{f8E5M2 f8E4M3FN} st) 8
+          (= 'f4E2M1FN st) 4
+          :else (bad! "a quant type of no storage width" t))))
+;; smt::isAnySMTValueType, isAnyNonFuncSMTValueType (mlir/lib/Dialect/SMT/IR/SMTTypes.cpp:44-51): BoolType, BitVectorType,
+;; ArrayType, IntType, SortType, SMTFuncType (SMTTypes.td's mnemonics bool, bv, array, int, sort, func)
+(defn smt-any-value-type? [t] (boolean (some #(dialect-type? t "smt" %) ["bool" "bv" "array" "int" "sort" "func"])))
+(defn smt-any-non-func-value-type? [t] (and (smt-any-value-type? t) (not (dialect-type? t "smt" "func"))))
+;; emitc::isSupportedEmitCType, isIntegerIndexOrOpaqueType, isSupportedFloatType (mlir/lib/Dialect/EmitC/IR/EmitC.cpp:62-131;
+;; arbace.mlir.emitc-types): a type body the port cannot read is refused
+(defn emitc-supported-type? [t]
+  (let [r (emitc-types/supported-type? t)] (if (= :arbace.mlir.emitc-types/unknown r) (bad! "an emitc type body not read" t) r)))
+(defn emitc-integer-index-or-opaque? [t] (emitc-types/integer-index-or-opaque? t))
+(defn emitc-supported-float? [t] (boolean (emitc-types/supported-float? t)))
+;; tosa::isa_tosa_shape_type (mlir/lib/Dialect/Tosa/IR/TosaOps.cpp:5960-5962): isa<tosa::shapeType> (`!tosa.shape<N>`)
+(defn tosa-shape-type? [t] (dialect-type? t "tosa" "shape"))
+;; ::mlir::succeeded(tosa::verifyBlockScaledTensorType(t, false)) (TosaOps.cpp:744-779): success when the shaped type's
+;; element type is no BlockScaledType (`!tosa.block_scaled`); one that is is refused (its checks not ported)
+(defn tosa-block-scaled-ok-no-scales [t]
+  (if (dialect-type? (get-element-type t) "tosa" "block_scaled")
+    (bad! "verifyBlockScaledTensorType of a block_scaled element type (not ported)" t)
+    true))
+;; llvm::is_contained (llvm/include/llvm/ADT/STLExtras.h at the pin): the range holds the value
+(defn is-contained [xs x] (boolean (some #(= x %) xs)))
 
 ;; enum attributes whose C++ class EnumsGen specializes (EnumAttr.td:313 IntEnumAttrBase, :422 BitEnumAttrBase; their
 ;; classof the base class's predicate, EnumsGen.cpp:618): a signless integer attribute of the width, one of the cases
@@ -973,7 +1182,7 @@
    'apint-is-strictly-positive apint-is-strictly-positive 'apint-is-power-of-2 apint-is-power-of-2 'apint-is-zero apint-is-zero
    'array-attr-get-value array-attr-get-value 'dense-array-as-array-ref dense-array-as-array-ref
    'string-attr-get-value string-attr-get-value 'region-blocks region-blocks 'op-blocks-after op-blocks-after 'op-block-next-node op-block-next-node
-   'has-n-items has-n-items 'has-n-items-or-less has-n-items-or-less 'all-of-fn all-of-fn 'is-sorted is-sorted
+   'has-n-items has-n-items 'has-n-items-or-less has-n-items-or-less 'has-n-items-or-more has-n-items-or-more 'all-of-fn all-of-fn 'is-sorted is-sorted
    'no-adjacent-equal no-adjacent-equal 'small-vector small-vector 'drop-front drop-front 'static-cast-int static-cast-int
    'llvm-is-compatible-outer-type llvm-is-compatible-outer-type
    'llvm-is-compatible-floating-point-type llvm-is-compatible-floating-point-type
@@ -988,7 +1197,21 @@
    'op-num-results op-num-results
    'optional-value optional-value 'dialect-param dialect-param 'dialect-param-or dialect-param-or
    'enum-param-value enum-param-value 'gpu-mma-element-type gpu-mma-element-type 'tuple-type-get tuple-type-get
-   'ranges-equal ranges-equal 'tuple-get-types tuple-get-types 'tuple-flattened-types tuple-flattened-types})
+   'ranges-equal ranges-equal 'tuple-get-types tuple-get-types 'tuple-flattened-types tuple-flattened-types
+   'spirv-matrix-num-columns spirv-matrix-num-columns 'spirv-matrix-num-rows spirv-matrix-num-rows
+   'spirv-matrix-element-type spirv-matrix-element-type 'spirv-sampled-image-type spirv-sampled-image-type
+   'spirv-pointee-type spirv-pointee-type 'spirv-coop-element-type spirv-coop-element-type
+   'spirv-struct-num-elements spirv-struct-num-elements 'spirv-image-element-type spirv-image-element-type
+   'spirv-image-enum spirv-image-enum 'is-contained is-contained 'op-parent-op op-parent-op
+   'spirv-direct-in-module-like spirv-direct-in-module-like 'spirv-nested-in-function spirv-nested-in-function
+   'spirv-nested-in-graph-arm spirv-nested-in-graph-arm 'dialect-type-of? dialect-type-of? 'quant-storage-width quant-storage-width
+   'smt-any-value-type? smt-any-value-type? 'smt-any-non-func-value-type? smt-any-non-func-value-type?
+   'is-dynamic-size is-dynamic-size 'is-power-of-2-64 is-power-of-2-64 'max-int max-int 'array-back array-back 'drop-back drop-back 'int-type-get int-type-get 'vector-builder-set-dim vector-builder-set-dim
+   'pdl-interp-get-value-type-op-value-type pdl-interp-get-value-type-op-value-type 'dialect-type-get dialect-type-get 'arm-sve-get-i1-same-shape arm-sve-get-i1-same-shape 'bf16-type bf16-type 'type-id type-id 'shaped-clone shaped-clone
+   'sparse-tensor-encoding sparse-tensor-encoding 'sparse-encoding-is-slice sparse-encoding-is-slice
+   'xegpu-is-shared-memory xegpu-is-shared-memory 'get-element-type-bit-width get-element-type-bit-width 'element-type-or-self-attr element-type-or-self-attr 'spirv-matching-bool-type spirv-matching-bool-type 'vector-type-get vector-type-get
+   'emitc-supported-type? emitc-supported-type? 'emitc-integer-index-or-opaque? emitc-integer-index-or-opaque?
+   'emitc-supported-float? emitc-supported-float? 'tosa-shape-type? tosa-shape-type? 'tosa-block-scaled-ok-no-scales tosa-block-scaled-ok-no-scales})
 
 (defn eval-expr
   "The value of the Arbace predicate expression `e` in `env` (a map symbol -> value). `and` and `or` short-circuit, as
@@ -1086,6 +1309,21 @@
    "mlir::gpu::SparseDnTensorHandleType" "sparse.dntensor_handle" "mlir::gpu::SparseSpMatHandleType" "sparse.spmat_handle"
    "mlir::gpu::SparseSpGEMMOpHandleType" "sparse.spgemmop_handle"})
 
+(def ^:private spirv-cpp-types
+  "SPIR-V's types, defined in C++ (mlir/include/mlir/Dialect/SPIRV/IR/SPIRVTypes.h:117-560), by their keywords
+  (mlir/lib/Dialect/SPIRV/IR/SPIRVDialect.cpp's SPIRVDialect::parseType: :853-881); the reader holds them opaque,
+  `(opaque-type \"spirv\" BODY)`, the keyword BODY's leading identifier (queue 633 M7, item 5)."
+  {"mlir::spirv::ArrayType" "array" "mlir::spirv::CooperativeMatrixType" "coopmatrix" "mlir::spirv::ImageType" "image"
+   "mlir::spirv::PointerType" "ptr" "mlir::spirv::RuntimeArrayType" "rtarray" "mlir::spirv::SampledImageType" "sampled_image"
+   "mlir::spirv::SamplerType" "sampler" "mlir::spirv::NamedBarrierType" "named_barrier" "mlir::spirv::StructType" "struct"
+   "mlir::spirv::MatrixType" "matrix" "mlir::spirv::TensorArmType" "arm.tensor"})
+
+(def ^:private spirv-cpp-attrs
+  "SPIR-V's attributes defined in C++ (mlir/include/mlir/Dialect/SPIRV/IR/SPIRVAttributes.h:54-193), by their kind names
+  (mlir/lib/Dialect/SPIRV/IR/SPIRVAttributes.cpp:145, :219, :297)."
+  {"mlir::spirv::InterfaceVarABIAttr" "interface_var_abi" "mlir::spirv::VerCapExtAttr" "vce"
+   "mlir::spirv::TargetEnvAttr" "target_env"})
+
 (def ^:private promised-interfaces
   "The attribute interfaces a dialect promises for its attributes (Dialect::declarePromisedInterface, the implementation
   attached apart), for Attribute::hasPromiseOrImplementsInterface: interface -> [[dialect mnemonic] ...].
@@ -1101,11 +1339,19 @@
   "A class name as C++ resolves it from namespace mlir, where the generated verifier runs: `gpu::X` is mlir::gpu::X when
   mlir::gpu is a dialect's namespace and gpu no dialect's (queue 633, M3: GPUOps.td's `gpu::MMAMatrixType`)."
   ^String [ctx ^String cls]
-  (let [i (.indexOf cls "::")]
-    (if (pos? i)
-      (let [top (subs cls 0 i) nss (set (vals (:dialect-ns ctx)))]
-        (if (and (not (nss top)) (nss (str "mlir::" top))) (str "mlir::" cls) cls))
-      cls)))
+  (let [i (.indexOf cls "::")
+        ;; an unqualified name (norm-type's `mlir::X`) in a leaf of a dialect's op: the generated verifier is in the
+        ;; dialect's namespace, whose class X C++'s lookup finds first (SPIR-V's `cast<PointerType>`, queue 633 M7)
+        dns (some-> (:leaf-dialect ctx) ((:dialect-ns ctx)))
+        local (when (and (seq dns) (= "mlir" (subs cls 0 (max 0 i))) (neg? (.indexOf cls "::" (+ i 2))))
+                (let [q (str dns "::" (subs cls (+ i 2)))]
+                  (when (or (spirv-cpp-types q) (spirv-cpp-attrs q) ((:iface-by-name ctx) q)
+                            (some #(and (:mnemonic %) (= q (def-class ctx %))) (:attrs-types ctx)))
+                    q)))]
+    (cond local local
+          (pos? i) (let [top (subs cls 0 i) nss (set (vals (:dialect-ns ctx)))]
+                     (if (and (not (nss top)) (nss (str "mlir::" top))) (str "mlir::" cls) cls))
+          :else cls)))
 
 (defn class-test
   "The Arbace test for llvm::isa<CLS>(X): [EXPR KIND], KIND :type or :attr. A builtin class (`cpp-isa?`); an interface:
@@ -1133,6 +1379,13 @@
       b [(list 'cpp-isa? x cls) (:kind b)]
       (llvm-cpp-types cls) [(list 'dialect-type? x "llvm" (llvm-cpp-types cls)) :type]
       (gpu-cpp-types cls) [(list 'dialect-type? x "gpu" (gpu-cpp-types cls)) :type]
+      (spirv-cpp-types cls) [(list 'dialect-type? x "spirv" (spirv-cpp-types cls)) :type]
+      (spirv-cpp-attrs cls) [(list 'dialect-attr? x "spirv" (spirv-cpp-attrs cls)) :attr]
+      ;; quant::QuantizedType (mlir/include/mlir/Dialect/Quant/IR/QuantTypes.h:51): the base of every type of the quant
+      ;; dialect (:202-590: any, uniform per tensor, per axis and sub-channel, calibrated, quantile)
+      (= cls "mlir::quant::QuantizedType") [(list 'dialect-type-of? x "quant") :type]
+      ;; pdl::PDLType (mlir/include/mlir/Dialect/PDL/IR/PDLTypes.td:23-24: every type of the pdl dialect has it as its base)
+      (= cls "mlir::pdl::PDLType") [(list 'dialect-type-of? x "pdl") :type]
       :else
       (let [ens (filter #(and (#{:int :bit} (:kind %))
                               (or (= cls (str (strip-ns (str (:cpp-namespace %))) "::" (:class-name %) "Attr"))
@@ -1195,6 +1448,12 @@
     "mlir::TypeAttr" "mlir::Attribute" "mlir::UnitAttr" "mlir::Attribute" "mlir::SymbolRefAttr" "mlir::Attribute"
     "mlir::FlatSymbolRefAttr" "mlir::SymbolRefAttr" "mlir::DenseArrayAttr" "mlir::Attribute" "mlir::AffineMapAttr" "mlir::Attribute"
     "mlir::IntegerSetAttr" "mlir::Attribute" "mlir::StridedLayoutAttr" "mlir::Attribute"
+    ;; SPIRVTypes.h:507-509 (queue 633 M7)
+    "mlir::spirv::TensorArmType" "mlir::ShapedType" "mlir::spirv::MatrixType" "mlir::ShapedType"
+    "mlir::spirv::CooperativeMatrixType" "mlir::ShapedType"
+    ;; ShapedTypeInterface (queue 633 M7): X86.td:701, XeGPUTypes.td:53-54, :187, EmitCTypes.td:39
+    "mlir::x86::AMXTileType" "mlir::ShapedType" "mlir::xegpu::TensorDescType" "mlir::ShapedType"
+    "mlir::xegpu::MemDescType" "mlir::ShapedType" "mlir::emitc::ArrayType" "mlir::ShapedType"
     ;; an op's `$name.getType()`: a single operand's or result's type
     "ods-type" "mlir::Type"}
    (into {} (map (fn [c] [c "mlir::DenseArrayAttr"]) (keys dense-array-classes)))))
@@ -1224,6 +1483,11 @@
    ["mlir::ShapedType" "getShape" 0] ['get-shape "ArrayRef<int64_t>"] ["mlir::ShapedType" "hasStaticShape" 0] ['has-static-shape "bool"]
    ["mlir::ShapedType" "getNumElements" 0] ['get-num-elements "int64_t"] ["mlir::ShapedType" "getDimSize" 1] ['get-dim-size "int64_t"]
    ["mlir::ShapedType" "isDynamicDim" 1] ['is-dynamic-dim "bool"]
+   ;; queue 633 M7: Type::getTypeID, ShapedType::clone and getElementTypeBitWidth, SparseTensorEncodingAttr::isSlice
+   ["mlir::Type" "getTypeID" 0] ['type-id "mlir::TypeID"]
+   ["mlir::VectorType::Builder" "setDim" 2] ['vector-builder-set-dim "mlir::VectorType::Builder"] ["mlir::ShapedType" "clone" 1] ['shaped-clone "mlir::ShapedType"]
+   ["mlir::ShapedType" "getElementTypeBitWidth" 0] ['get-element-type-bit-width "unsigned"]
+   ["mlir::sparse_tensor::SparseTensorEncodingAttr" "isSlice" 0] ['sparse-encoding-is-slice "bool"]
    ["mlir::VectorType" "isScalable" 0] ['is-scalable "bool"] ["mlir::VectorType" "getScalableDims" 0] ['get-scalable-dims "ArrayRef<bool>"]
    ["mlir::VectorType" "allDimsScalable" 0] ['all-dims-scalable "bool"]
    ["mlir::FunctionType" "getInputs" 0] ['get-inputs "mlir::TypeRange"] ["mlir::FunctionType" "getResults" 0] ['get-results "mlir::TypeRange"]
@@ -1239,11 +1503,21 @@
    ["mlir::StringAttr" "getValue" 0] ['string-attr-get-value "llvm::StringRef"]
    ["mlir::DenseArrayAttr" "asArrayRef" 0] ['dense-array-as-array-ref "ArrayRef<int64_t>"]
    ["mlir::gpu::MMAMatrixType" "getElementType" 0] ['gpu-mma-element-type "mlir::Type"]
+   ["mlir::quant::QuantizedType" "getStorageTypeIntegralWidth" 0] ['quant-storage-width "int64_t"]
+   ["mlir::spirv::MatrixType" "getNumColumns" 0] ['spirv-matrix-num-columns "int64_t"]
+   ["mlir::spirv::MatrixType" "getNumRows" 0] ['spirv-matrix-num-rows "int64_t"]
+   ["mlir::spirv::MatrixType" "getElementType" 0] ['spirv-matrix-element-type "mlir::Type"]
+   ["mlir::spirv::SampledImageType" "getImageType" 0] ['spirv-sampled-image-type "mlir::Type"]
+   ["mlir::spirv::PointerType" "getPointeeType" 0] ['spirv-pointee-type "mlir::Type"]
+   ["mlir::spirv::CooperativeMatrixType" "getElementType" 0] ['spirv-coop-element-type "mlir::Type"]
+   ["mlir::spirv::StructType" "getNumElements" 0] ['spirv-struct-num-elements "int64_t"]
+   ["mlir::spirv::ImageType" "getElementType" 0] ['spirv-image-element-type "mlir::Type"]
    ["mlir::TupleType" "getTypes" 0] ['tuple-get-types "mlir::TypeRange"]
    ["llvm::APInt" "isNegative" 0] ['apint-is-negative "bool"] ["llvm::APInt" "isStrictlyPositive" 0] ['apint-is-strictly-positive "bool"]
    ["llvm::APInt" "isPowerOf2" 0] ['apint-is-power-of-2 "bool"] ["llvm::APInt" "isZero" 0] ['apint-is-zero "bool"]
    ["llvm::APInt" "getZExtValue" 0] ['apint-zext "int64_t"] ["llvm::APInt" "getSExtValue" 0] ['apint-sext "int64_t"]
    ["mlir::Operation" "getOperand" 1] ['op-operand "mlir::Value"] ["mlir::Operation" "getResult" 1] ['op-result "mlir::Value"]
+   ["mlir::Operation" "getParentOp" 0] ['op-parent-op "mlir::Operation"]
    ["mlir::Operation" "getNumOperands" 0] ['op-num-operands "int64_t"] ["mlir::Operation" "getNumResults" 0] ['op-num-results "int64_t"]})
 
 (def functions
@@ -1255,7 +1529,23 @@
       ;; mlir/lib/IR/TypeUtilities.cpp:39 (NestedTupleOf's predicate, CommonTypeConstraints.td)
       "mlir::getFlattenedTypes" ['tuple-flattened-types "mlir::TypeRange"] "getFlattenedTypes" ['tuple-flattened-types "mlir::TypeRange"]
       "llvm::hasNItems" ['has-n-items "bool"] "llvm::hasNItemsOrLess" ['has-n-items-or-less "bool"]
+      "llvm::hasNItemsOrMore" ['has-n-items-or-more "bool"]
       "llvm::is_sorted" ['is-sorted "bool"]
+      ;; queue 633 M7: tier 2's dialects' free functions (their definitions cite the C++)
+      "smt::isAnySMTValueType" ['smt-any-value-type? "bool"] "mlir::smt::isAnySMTValueType" ['smt-any-value-type? "bool"]
+      "smt::isAnyNonFuncSMTValueType" ['smt-any-non-func-value-type? "bool"]
+      "mlir::smt::isAnyNonFuncSMTValueType" ['smt-any-non-func-value-type? "bool"]
+      "emitc::isSupportedEmitCType" ['emitc-supported-type? "bool"] "mlir::emitc::isSupportedEmitCType" ['emitc-supported-type? "bool"]
+      "emitc::isIntegerIndexOrOpaqueType" ['emitc-integer-index-or-opaque? "bool"]
+      "mlir::emitc::isIntegerIndexOrOpaqueType" ['emitc-integer-index-or-opaque? "bool"]
+      "emitc::isSupportedFloatType" ['emitc-supported-float? "bool"] "mlir::emitc::isSupportedFloatType" ['emitc-supported-float? "bool"]
+      "mlir::ShapedType::isDynamic" ['is-dynamic-size "bool"] "ShapedType::isDynamic" ['is-dynamic-size "bool"]
+      "llvm::isPowerOf2_64" ['is-power-of-2-64 "bool"] "std::max" ['max-int "int64_t"]
+      "mlir::sparse_tensor::getSparseTensorEncoding" ['sparse-tensor-encoding "mlir::sparse_tensor::SparseTensorEncodingAttr"]
+      "sparse_tensor::getSparseTensorEncoding" ['sparse-tensor-encoding "mlir::sparse_tensor::SparseTensorEncodingAttr"]
+      "XeGPUDialect::isSharedMemory" ['xegpu-is-shared-memory "bool"] "xegpu::XeGPUDialect::isSharedMemory" ['xegpu-is-shared-memory "bool"]
+      "mlir::xegpu::XeGPUDialect::isSharedMemory" ['xegpu-is-shared-memory "bool"]
+      "mlir::tosa::isa_tosa_shape_type" ['tosa-shape-type? "bool"] "tosa::isa_tosa_shape_type" ['tosa-shape-type? "bool"]
       "mlir::bufferization::detail::typesMatchAfterBufferization" ['types-match-after-bufferization "bool"]}
      (llvm "isCompatibleOuterType" 'llvm-is-compatible-outer-type "bool")
      (llvm "isCompatibleFloatingPointType" 'llvm-is-compatible-floating-point-type "bool")
@@ -1268,9 +1558,19 @@
   "The functions of internal linkage (`static` in a dialect's .cpp) the core's predicates call unqualified: the op's
   dialect's definition is the one its generated verifier calls. Name -> {dialect [FUNCTION RESULT-TYPE]}; a leaf that calls
   one carries its dialect as the variable `$_dialect`."
-  {"getI1SameShape" {"arith" ['get-i1-same-shape "mlir::Type"] "math" ['get-i1-same-shape "mlir::Type"]
-                     "llvm" ['llvm-get-i1-same-shape "mlir::Type"]}
-   "getValAndBoolStructType" {"llvm" ['llvm-val-and-bool-struct-type "mlir::Type"]}})
+  {"getValAndBoolStructType" {"llvm" ['llvm-val-and-bool-struct-type "mlir::Type"]}
+   "isDirectInModuleLikeOp" {"spirv" ['spirv-direct-in-module-like "bool"]}
+   "isNestedInFunctionOpInterface" {"spirv" ['spirv-nested-in-function "bool"]}
+   "isNestedInGraphARMOpInterface" {"spirv" ['spirv-nested-in-graph-arm "bool"]}
+   "getMatchingBoolType" {"spirv" ['spirv-matching-bool-type "mlir::Type"]}
+   "getGetValueTypeOpValueType" {"pdl_interp" ['pdl-interp-get-value-type-op-value-type "mlir::Type"]}
+   "getI1SameShape" {"arith" ['get-i1-same-shape "mlir::Type"] "math" ['get-i1-same-shape "mlir::Type"]
+                     "llvm" ['llvm-get-i1-same-shape "mlir::Type"] "arm_sve" ['arm-sve-get-i1-same-shape "mlir::Type"]}})
+
+(def ^:private spirv-image-getters
+  "spirv::ImageType's enum getters: the enum's index among the parameters (parseImageType's order) and its C++ name."
+  {"getDim" [0 "Dim"] "getDepthInfo" [1 "ImageDepthInfo"] "getArrayedInfo" [2 "ImageArrayedInfo"]
+   "getSamplingInfo" [3 "ImageSamplingInfo"] "getSamplerUseInfo" [4 "ImageSamplerUseInfo"] "getImageFormat" [5 "ImageFormat"]})
 
 (defn- find-method [ctx ^String cls m n]
   (loop [c cls]
@@ -1403,6 +1703,30 @@
         [x c])
       ;; TupleType::get($_ctxt, types) (TypesMatchWith's transformer, the test dialect's format_types_match_context): the
       ;; tuple of a type, or of a range's types (TypeRange's conversion from a Type: a range of one)
+      ;; X::get(params...) of a dialect's ODS type of type parameters (AttrOrTypeDef's default builder, the context first or
+      ;; implied by a type parameter): the structured form, each parameter by keyword (queue 633 M7: emitc::PointerType::get,
+      ;; emitc::LValueType::get, ptr's PtrMetadataType::get)
+      (and nm (.endsWith ^String nm "::get")
+           (let [c (subs nm 0 (- (count nm) 5))
+                 cls (canon-class ctx (if (neg? (.indexOf c "::")) (str "mlir::" c) c))
+                 d (some #(when (and (= :type (:kind %)) (:mnemonic %) (= cls (def-class ctx %))) %) (:attrs-types ctx))
+                 a (if (and (seq args) (= [:var "$_ctxt"] (first args))) (rest args) args)]
+             ;; a declarative assembly format: the reader's form is structured (a custom one it may hold opaque: pdl.range)
+             (and d (:assembly-format d) (seq (:parameters d)) (= (count a) (count (:parameters d)))
+                  (every? #(re-matches #"(?:::)?(?:mlir::)?(?:Type|\w+TypeInterface)" (str (:cpp-type %))) (:parameters d)))))
+      (let [c (subs nm 0 (- (count nm) 5))
+            cls (canon-class ctx (if (neg? (.indexOf c "::")) (str "mlir::" c) c))
+            d (some #(when (and (= :type (:kind %)) (:mnemonic %) (= cls (def-class ctx %))) %) (:attrs-types ctx))
+            a (if (and (seq args) (= [:var "$_ctxt"] (first args))) (rest args) args)]
+        [(list 'dialect-type-get (:dialect d) (:mnemonic d) (mapv #(keyword (:name %)) (:parameters d))
+               (apply list 'vector (map #(first (compile-node ctx env %)) a)))
+         cls])
+      ;; VectorType(VectorType::Builder(v).setDim(i, n)) (queue 633 M7: arm_sve's convert_{from,to}_svbool,
+      ;; ArmSVE.td:298-330): Builder copies the vector's shape, scalable dimensions and element type (BuiltinTypes.h:287-330),
+      ;; setDim replaces a dimension's size, its scalability kept, and the conversion back is the vector type built
+      (and (#{"VectorType" "mlir::VectorType" "VectorType::Builder" "mlir::VectorType::Builder"} nm) (= 1 (count args)))
+      (let [[x] (compile-node ctx env (first args))]
+        [x (if (.endsWith ^String nm "Builder") "mlir::VectorType::Builder" "mlir::VectorType")])
       (and (= nm "mlir::TupleType::get") (= 2 (count args)) (= [:var "$_ctxt"] (first args)))
       [(list 'tuple-type-get (first (compile-node ctx env (second args)))) "mlir::TupleType"]
       ;; llvm::equal(llvm::make_range(r.begin(), r.end()), types) (OpBase.td's RangedTypesMatchWith): the ranges equal
@@ -1451,6 +1775,39 @@
             env2 (reduce (fn [e [pn pty _]] (assoc e pn {:sym (ident-sym pn) :ty pty})) env bs)
             [b bty] (compile-lambda-body ctx env2 f)]
         [(list 'let (vec (mapcat (fn [[pn _ x]] [(ident-sym pn) x]) bs)) b) bty])
+      ;; ::mlir::succeeded(::mlir::tosa::verifyBlockScaledTensorType(x, false)) (TosaTypesBase.td:175's predicate; queue 633 M7)
+      (and (#{"mlir::succeeded" "succeeded"} nm) (= 1 (count args))
+           (let [[k g a] (first args)]
+             (and (= :call k) (= :name (first g)) (#{"mlir::tosa::verifyBlockScaledTensorType" "tosa::verifyBlockScaledTensorType"} (second g))
+                  (= 2 (count a)) (= [:bool false] (second a)))))
+      (let [[_ _ [x]] (first args)] [(list 'tosa-block-scaled-ok-no-scales (first (compile-node ctx env x))) "bool"])
+      ;; VectorType::get(shape, elementType), two arguments, the shape a value or a braced list (queue 633 M7: SPIR-V's masked
+      ;; gather and scatter, x86's masks)
+      (and (#{"VectorType::get" "mlir::VectorType::get"} nm) (= 2 (count args)))
+      [(list 'vector-type-get (if (= :list (first (first args)))
+                                (apply list 'vector (map #(first (compile-node ctx env %)) (second (first args))))
+                                (first (compile-node ctx env (first args))))
+             (first (compile-node ctx env (second args)))) "mlir::VectorType"]
+      ;; IntegerType::get(ctx, width) and BFloat16Type::get(ctx), the context not evaluated (queue 633 M7: x86's)
+      (and (#{"IntegerType::get" "mlir::IntegerType::get"} nm) (= 2 (count args)))
+      [(list 'int-type-get (first (compile-node ctx env (second args)))) "mlir::IntegerType"]
+      (and (#{"BFloat16Type::get" "mlir::BFloat16Type::get"} nm) (= 1 (count args)))
+      [(list 'bf16-type) "mlir::BFloat16Type"]
+      ;; llvm::equal(r1, r2) of two ranges (queue 633 M7: SMT's getDomainTypes against a variadic group's types)
+      (and (= nm "llvm::equal") (= 2 (count args)) (not= :call (first (first args))))
+      [(list 'ranges-equal (first (compile-node ctx env (first args))) (first (compile-node ctx env (second args)))) "bool"]
+      ;; llvm::is_contained({A, B, ...}, x), its range a braced list (queue 633 M7: SPIR-V's enum cases)
+      (and (#{"llvm::is_contained" "is_contained"} nm) (= 2 (count args)))
+      (let [a0 (first args)
+            ;; ::llvm::ArrayRef<T>({...}): the braced list (queue 633 M7: arm_sve's element counts)
+            a0 (if (and (= :call (first a0)) (= :name (first (second a0))) (#{"llvm::ArrayRef" "ArrayRef"} (second (second a0)))
+                        (= 1 (count (nth a0 2))) (= :list (first (first (nth a0 2)))))
+                 (first (nth a0 2)) a0)
+            r (if (= :list (first a0))
+                (vec (map #(first (compile-node ctx env %)) (second a0)))
+                (let [[r rty] (compile-node ctx env (first args))]
+                  (if (re-matches #"(llvm::)?ArrayRef<.*>" (str rty)) r (refuse! :unknown-function (str "is_contained over " rty)))))]
+        [(list 'is-contained r (first (compile-node ctx env (second args)))) "bool"])
       ;; a free function of the vocabulary (a dialect's static one by the leaf's dialect)
       (and nm (or (functions nm) (file-static-functions nm)))
       (let [[fsym rty] (or (functions nm)
@@ -1459,7 +1816,11 @@
             cargs (map #(compile-node ctx env %) args)
             ;; llvm::hasNItems(region, n): the region's blocks
             cargs (map (fn [[x ty]] [(if (= ty "mlir::Region") (list 'region-blocks x) x) ty]) cargs)
-            fargs (if (= fsym 'types-match-after-bufferization) (map first cargs) (map first cargs))]
+            fargs (if (= fsym 'types-match-after-bufferization) (map first cargs) (map first cargs))
+            ;; getElementTypeOrSelf's Attribute overload, by its argument's static type
+            fsym (if (and (= fsym 'element-type-or-self) (= 1 (count cargs))
+                          (let [ty (str (second (first cargs)))] (or (= ty "mlir::Attribute") (.endsWith ty "Attr"))))
+                   'element-type-or-self-attr fsym)]
         [(apply list fsym fargs) rty])
       ;; an implicit `this` call naming the getter of an operand or result the predicate names as `$name` too
       ;; (Operator::getGetterName: "get" and the name in camel case, OpDefinitionsGen's operand and result getters)
@@ -1541,8 +1902,21 @@
         (and (or (#{"mlir::TypeRange" "ods-type" "mlir::ArrayAttr" "mlir::DenseArrayAttr"} oty)
                  (re-matches #"(llvm::)?ArrayRef<.*>" (str oty)))
              (#{"size" "empty"} m) (zero? n))
-        (let [o (case oty "mlir::ArrayAttr" (list 'array-attr-get-value o) o)]
+        ;; a DenseArrayAttr's size is its elements' count (DenseArrayAttr::size, BuiltinAttributes.td), not its form's
+        (let [o (case oty "mlir::ArrayAttr" (list 'array-attr-get-value o) "mlir::DenseArrayAttr" (list 'dense-array-as-array-ref o) o)]
           (if (= m "size") [(list 'count o) "int64_t"] [(list '= 0 (list 'count o)) "bool"]))
+        ;; ArrayRef<T>::back(), drop_back() (llvm/include/llvm/ADT/ArrayRef.h at the pin: the last element, all but it;
+        ;; empty, C++'s assertion)
+        (and (re-matches #"(llvm::)?ArrayRef<.*>" (str oty)) (#{"back" "drop_back"} m) (zero? n))
+        (if (= m "back")
+          [(list 'array-back o) (second (re-matches #"(?:llvm::)?ArrayRef<(.*)>" oty))]
+          [(list 'drop-back o) oty])
+        ;; spirv::ImageType's enum getters (SPIRVTypes.cpp:416-432): the case's integer, as the C++ enum compares
+        (and (= oty "mlir::spirv::ImageType") (zero? n) (spirv-image-getters m))
+        (let [[i en] (spirv-image-getters m)
+              e (or (first (filter #(= (str "mlir::spirv::" en) (enum-cpp-name %)) (:enums ctx)))
+                    (refuse! :unknown-class (str "mlir::spirv::" en ": no enum of the table")))]
+          [(list 'spirv-image-enum o i (into (sorted-map) (map (fn [c] [(:string c) (:value c)]) (:cases e)))) (enum-cpp-name e)])
         :else
         (if-let [[f rty] (find-method ctx oty m n)]
           [(apply list f o cargs) rty]
@@ -1591,7 +1965,8 @@
   {:arbace FORM} or {:refused CLASS :why TEXT}."
   [ctx env ^String text]
   (try
-    (let [[f ty] (compile-node ctx env (parse-cpp text))]
+    (let [ctx (if-let [d (:dialect env)] (assoc ctx :leaf-dialect d) ctx)
+          [f ty] (compile-node ctx env (parse-cpp text))]
       ;; a wrapper (its hole bound) may be a lambda: _makeStorageWrapperPred's, the function all_of applies (Properties.td:437)
       (when-not (or (= "bool" ty) (and (= "lambda" ty) (:hole env))) (refuse! :types (str "not a boolean: " ty)))
       {:arbace f})
@@ -1637,6 +2012,13 @@
 (defn- subst-text [^String s substs]
   (reduce (fn [^String s [^String pat ^String repl]] (str/replace s pat repl)) s (reverse substs)))
 
+(defn- dialect-local-class?
+  "Whether a leaf's text casts to or tests an unqualified class that is no builtin one: a class of the op's dialect's
+  namespace, where its generated verifier runs (canon-class's :leaf-dialect; queue 633 M7: SPIR-V's `cast<PointerType>`)."
+  [^String text]
+  (boolean (some (fn [[_ n]] (let [q (str "mlir::" n)] (not (or (builtin-classes q) (class-supers q) (= n "Type")))))
+                 (re-seq #"\b(?:isa|cast|dyn_cast|isa_and_nonnull|cast_or_null)<([A-Z][A-Za-z0-9]*)>" text))))
+
 (defn- leaf-vars
   "A leaf's free variables in an environment: {C++-NAME C++-TYPE} for the names of the environment its text uses; an
   op's `$NAME` `ods` for an operand or result, its getter's C++ return type for an attribute (OpDefinitionsGen.cpp:820's
@@ -1648,7 +2030,7 @@
                   (when (:op-context env)
                     (for [^String i ids :when (and (.startsWith i "$") (not= i "$_self") (not= i "$_op"))]
                       [i (or (get (:op-attrs env) (subs i 1)) "ods")]))
-                  (when (and (:dialect env) (some ids (keys file-static-functions)))
+                  (when (and (:dialect env) (or (some ids (keys file-static-functions)) (dialect-local-class? text)))
                     [["$_dialect" (:dialect env)]])))))
 
 (defn- vars-env
@@ -1721,7 +2103,7 @@
         lambda? (some #(= :lambda (first %)) nodes)
         op? (some #{"ods" "mlir::Operation"} (vals vars))
         op-call? (some #(and (= :call (first %)) (= :name (first (second %))) (not (.contains ^String (second (second %)) "::"))
-                             (.startsWith ^String (second (second %)) "get") (not (#{"getElementTypeOrSelf" "getI1SameShape" "getVectorNumElements" "getValAndBoolStructType"} (second (second %)))))
+                             (.startsWith ^String (second (second %)) "get") (not (#{"getElementTypeOrSelf" "getI1SameShape" "getVectorNumElements" "getValAndBoolStructType" "getMatchingBoolType" "getGetValueTypeOpValueType"} (second (second %)))))
                        nodes)
         top (when ast (strip-parens ast))]
     (cond
@@ -2043,15 +2425,26 @@
 
 (defn value-pool
   "The values of sections [[FROM TEXT] ...] read by the reader (a section that does not read gives none): [KIND FORM FROM]
-  each value once, at its first place."
-  [sections]
-  (let [seen (java.util.HashSet.)]
+  each value once, at its first place. With `resolve?` (queue 633 M7, tier 2's sections, whose types and attributes are
+  mostly alias uses: `!barrierType`, `#CSR`) each top-level op's alias uses are replaced by the section's definitions
+  (arbace.mlir.verify-ods' section-aliases and resolve-aliases), an op with a use the section does not define kept as read."
+  ([sections] (value-pool sections false))
+  ([sections resolve?]
+  (let [seen (java.util.HashSet.)
+        resolve (when resolve? (requiring-resolve 'arbace.mlir.verify-ods/resolve-aliases))
+        aliases-of (when resolve? (requiring-resolve 'arbace.mlir.verify-ods/section-aliases))
+        resolved (fn [forms]
+                   (if-not resolve?
+                     forms
+                     (let [as (aliases-of forms)]
+                       (if (empty? as) forms (map (fn [f] (if (= 'op (head f)) (try (resolve f as 0) (catch Exception _ f)) f)) forms)))))]
     (vec (for [[from text] sections
-               :let [r (m/read-section text)]
+               ;; a section whose read throws gives none (queue 633 M7: tier 2's sections, one of SMT's in the reader's print)
+               :let [r (try (m/read-section text) (catch Exception _ nil))]
                :when (:forms r)
-               [k x] (harvest (:forms r))
+               [k x] (harvest (resolved (:forms r)))
                :when (.add seen [k x])]
-           [k x from]))))
+           [k x from])))))
 
 (defn- has-trait? [ods-op ^String d] (some #(= d (:def (into {} %))) (:traits ods-op)))
 
@@ -2059,7 +2452,8 @@
   "Ops named as `ods-op` built from the palette: its operands and results typed uniformly by one type, then with one
   value of another type (a variadic group of 1 or 2 values, an optional one present or absent), its attributes `anames`
   each absent or a palette attribute; segment sizes when the op's groups need them. At most `cap` candidates."
-  [ods-op types attrs anames cap]
+  ([ods-op types attrs anames cap] (op-candidates ods-op types attrs anames cap false))
+  ([ods-op types attrs anames cap one-off-early?]
   (let [specs (vec (concat (map #(into {} %) (:operands ods-op)) (map #(into {} %) (:results ods-op))))
         nin (count (:operands ods-op))
         counts (fn [l] (mapv (fn [sp] (case (:kind sp) nil 1 :optional (if (= l 1) 1 0) l)) specs))
@@ -2084,14 +2478,57 @@
                             (for [i (range (count anames)) a attrs] (assoc nil-combo i a))
                             (for [i (range (count anames)) j (range (inc i) (count anames)) a (take 8 attrs) b (take 8 attrs)]
                               (assoc nil-combo i a j b)))
-        uniform (for [l [1 2] t types :let [cs (counts l)]] [cs (assign cs (repeat t))])
-        one-off (for [l [1 2] t types :let [cs (counts l) n (reduce + cs)] i (range n) u types :when (not= u t)]
-                  [cs (assign cs (assoc (vec (repeat n t)) i u))])]
-    (take cap (concat (for [av attr-combos [cs groups] uniform] (build cs groups av))
-                      (for [av (take 4 attr-combos) [cs groups] one-off] (build cs groups av))))))
+        uniform-of (fn [types] (for [l [1 2] t types :let [cs (counts l)]] [cs (assign cs (repeat t))]))
+        one-off-of (fn [types] (for [l [1 2] t types :let [cs (counts l) n (reduce + cs)] i (range n) u types :when (not= u t)]
+                                 [cs (assign cs (assoc (vec (repeat n t)) i u))]))
+        uniform (uniform-of types)
+        one-off (one-off-of types)]
+    (take cap (if one-off-early?
+                ;; tier 2's pass (queue 633 M7), whose palette is hundreds of types: the attributes absent, uniform then one-off
+                ;; over the first 32 types, then over all, before the attributes' combinations
+                (concat (for [[cs groups] (uniform-of (take 32 types))] (build cs groups nil-combo))
+                        (for [[cs groups] (one-off-of (take 32 types))] (build cs groups nil-combo))
+                        (for [[cs groups] uniform] (build cs groups nil-combo))
+                        (for [[cs groups] one-off] (build cs groups nil-combo))
+                        (for [av (rest attr-combos) [cs groups] uniform] (build cs groups av))
+                        (for [av (take 3 (rest attr-combos)) [cs groups] one-off] (build cs groups av)))
+                (concat (for [av attr-combos [cs groups] uniform] (build cs groups av))
+                        (for [av (take 4 attr-combos) [cs groups] one-off] (build cs groups av))))))))
 
 (defn- attr-names-of [form]
   (vec (distinct (keep (fn [x] (when (and (seq? x) (= 'ods-attr (first x))) (nth x 2))) (tree-seq coll? seq form)))))
+
+(def ^:private tier2-search-exemptions
+  "Tier 2's leaves without a value of one answer after `find-cases-tiers`' search (queue 633 M7), reviewed as a class: not
+  found among tier 2's sections of their dialects (test/mlir/preds-tier2.tsv), the palette, and the ops built from them at
+  tier 2's budget; their owners' ops are spirv.Tosa's, xegpu's, amdgpu's and pdl_interp's, whose other leaves have both."
+  #{
+   "(::llvm::cast<::mlir::ShapedType>($input.getType()).getRank() > 0)"
+   "(::llvm::cast<::mlir::ShapedType>($input.getType()).hasRank())"
+   "(::llvm::cast<::mlir::ShapedType>($input1.getType()).hasRank())"
+   "(::llvm::cast<::mlir::ShapedType>($input2.getType()).hasRank())"
+   "(::llvm::cast<::mlir::ShapedType>($multiplier.getType()).hasRank())"
+   "(::llvm::cast<::mlir::ShapedType>($output.getType()).hasRank())"
+   "(::llvm::cast<::mlir::ShapedType>($shift.getType()).hasRank())"
+   "(::llvm::cast<::mlir::VectorType>($res.getType()).getNumElements() == 16)"
+   "(::llvm::cast<::mlir::VectorType>($res.getType()).getNumElements() == 2)"
+   "(::llvm::cast<::mlir::VectorType>($res.getType()).getNumElements() == 8)"
+   "(::llvm::is_contained({::mlir::spirv::Dim::Buffer},::llvm::cast<::mlir::spirv::ImageType>(llvm::cast<::mlir::spirv::SampledImageType>($sampled_image.getType()).getImageType()).getDim()))"
+   "(::llvm::isa<::mlir::ScalableVectorType>($res.getType()))"
+   "(::llvm::isa<::mlir::ShapedType>($weight.getType()))"
+   "(::mlir::ShapedType::isDynamic(::llvm::cast<::mlir::ShapedType>($A.getType()).getDimSize(0)))"
+   "(::mlir::ShapedType::isDynamic(::llvm::cast<::mlir::ShapedType>($A.getType()).getDimSize(1)))"
+   "(::mlir::ShapedType::isDynamic(::llvm::cast<::mlir::ShapedType>($A.getType()).getDimSize(2)))"
+   "(::mlir::ShapedType::isDynamic(::llvm::cast<::mlir::ShapedType>($B.getType()).getDimSize(0)))"
+   "(::mlir::ShapedType::isDynamic(::llvm::cast<::mlir::ShapedType>($B.getType()).getDimSize(1)))"
+   "(::mlir::ShapedType::isDynamic(::llvm::cast<::mlir::ShapedType>($B.getType()).getDimSize(2)))"
+   "(::mlir::ShapedType::isDynamic(::llvm::cast<::mlir::ShapedType>($bias.getType()).getDimSize(0)))"
+   "(::mlir::ShapedType::isDynamic(::llvm::cast<::mlir::ShapedType>($weight.getType()).getDimSize(0)))"
+   "(::mlir::ShapedType::isDynamic(::llvm::cast<::mlir::ShapedType>($weight.getType()).getDimSize(2)))"
+   "(::mlir::ShapedType::isDynamic(::llvm::cast<::mlir::ShapedType>($weight.getType()).getDimSize(3)))"
+   "(::mlir::ShapedType::isDynamic(::llvm::cast<::mlir::ShapedType>($weight.getType()).getDimSize(4)))"
+   "(std::equal_to<>()(::llvm::cast<spirv::SampledImageType>($sampled_image.getType()).getImageType(), $result.getType()))"
+   "(std::equal_to<>()(getGetValueTypeOpValueType($result.getType()), $value.getType()))"})
 
 (def case-exemptions
   "The leaves with one answer only on the core's values, reviewed: text (white space normalized) -> why."
@@ -2114,25 +2551,69 @@
    "(::llvm::isa<::mlir::acc::GPUParallelDimAttr>($_self))"
    "no positive: #acc.par_dim<...> has a C++ parser (mlir/lib/Dialect/OpenACC/IR/OpenACCCG.cpp) the reader does not port: it reads as opaque-attr, which the test does not take for the dialect's attribute"
    "(::llvm::isa<::mlir::acc::GPUParallelDimsAttr>($_self))"
-   "no positive: #acc<par_dims[...]> likewise (OpenACCCG.cpp's parser), read as opaque-attr"})
+   "no positive: #acc<par_dims[...]> likewise (OpenACCCG.cpp's parser), read as opaque-attr"
+   ;; queue 633, M7 (tier 2's dialects)
+   "($_op.getNumOperands() > 0)"
+   "no negative among its users' ops: its one user, nvgpu.ldmatrix (TCresVTEtIsSameAsOp<0, 0>, NVGPUOps.td:35-38), has one operand, srcMemref; ODS checks the count before the traits"
+   "($_op.getNumResults() > 0)"
+   "no negative among its users' ops: nvgpu.ldmatrix likewise has one result, res"
+   "(::llvm::cast<::mlir::VectorType>($_self).getNumElements() >= 1)"
+   "no negative: a vector's dimensions are positive (BuiltinTypes.cpp's VectorType::verify rejects a zero size; a 0-d vector has one element), so every vector has an element"
+   "(isDirectInModuleLikeOp($_op.getParentOp()))"
+   "no positive: a case is an op judged alone, outside any op (its view's :parents the section's, verify-ods' ancestors-of), so its parent is never a module-like op; judged in place by the verifier"
+   "(isNestedInFunctionOpInterface($_op.getParentOp()))"
+   "no positive: a case is an op judged alone, outside any op, so it is never nested in a function; judged in place by the verifier"
+   "(isNestedInGraphARMOpInterface($_op.getParentOp()))"
+   "no positive: a case is an op judged alone, outside any op, so it is never nested in a spirv.ARM.Graph; judged in place by the verifier"
+   "(::llvm::isa<::mlir::pdl::OperationType>(::llvm::cast<::mlir::pdl::RangeType>($_self).getElementType()))"
+   "no positive: the reader holds !pdl.range<...> opaque (PDLTypes.cpp's custom parser), so RangeType's getElementType is refused on every range"
+   "(::llvm::isa<::mlir::pdl::PDLType>(::llvm::cast<::mlir::pdl::RangeType>($_self).getElementType()))"
+   "no positive: !pdl.range<...> opaque in the reader, as above"
+   "(::llvm::isa<::mlir::pdl::TypeType>(::llvm::cast<::mlir::pdl::RangeType>($_self).getElementType()))"
+   "no positive: !pdl.range<...> opaque in the reader, as above"
+   "(::llvm::isa<::mlir::pdl::ValueType>(::llvm::cast<::mlir::pdl::RangeType>($_self).getElementType()))"
+   "no positive: !pdl.range<...> opaque in the reader, as above"
+   "(llvm::equal(cast<SMTFuncType>($func.getType()).getDomainTypes(), $args.getType()))"
+   "no positive: the reader holds !smt.func<...> opaque (SMTTypes.td's custom<DomainTypes>), so getDomainTypes is refused on every function type"
+   "(std::equal_to<>()(cast<SMTFuncType>($func.getType()).getRangeType(), $result.getType()))"
+   "no positive: !smt.func<...> opaque in the reader, as above"
+   "(::mlir::succeeded(::mlir::tosa::verifyBlockScaledTensorType($_self, false)))"
+   "no negative: a shaped type of a !tosa.block_scaled element type is refused (verifyBlockScaledTensorType's checks of a BlockScaledType, TosaOps.cpp:744-779, not ported), every other one succeeds"})
+
+(def case-exemptions
+  (merge case-exemptions
+         (into {} (map (fn [t] [t (str "no " "value of one answer found in tier 2's search (queue 633 M7): tier 2's sections of its "
+                                       "dialects, the palette, the ops built from them at 4,000 an owner")])
+                       tier2-search-exemptions))))
 
 (defn find-cases
   "For every mapped leaf of the built table `tbl`, a value making it true and one making it false: the first of the pool
   for a leaf of a type, attribute, region or property, an op of the pool or built from the palette (op-candidates) for an
   op's, among the ops whose uses meet the leaf. [{:pred :vars :kind :pos {:text :from} :neg {...} :op NAME} ...], :pos or
   :neg nil when none is found (a constant leaf has one of them only)."
-  [tbl t pool palette]
+  ([tbl t pool palette] (find-cases tbl t pool palette nil))
+  ([tbl t pool palette {:keys [leaf? owner? cap one-off-early?] :or {leaf? (constantly true) owner? (constantly true) cap 20000}}]
   (let [ops (into {} (map (fn [o] (let [o (into {} o)] [(:name o) o])) (:ops t)))
         by-kind (group-by first pool)
         ptypes (vec (distinct (map second (filter #(= :type (first %)) palette))))
         pattrs (vec (distinct (map second (filter #(= :attr (first %)) palette))))
-        uses (:uses tbl)]
+        uses (:uses tbl)
+        ;; tier 2's pass (queue 633 M7): an owner's search types first the types of its ops in the pool (their operands' and
+        ;; results'), then the palette's section "preds.m7" (the pool's values from test/mlir/preds-values.mlir's last
+        ;; sections), then the palette's
+        m7-types (vec (distinct (for [[k x from] pool :when (and (= :type k) (#{"test/mlir/preds-values.mlir#5"} from))] x)))
+        owner-types (memoize
+                     (fn [o] (vec (distinct (concat (for [[_ x _] (by-kind :op) :when (= o (str (nth x 2)))
+                                                          :let [t (:type (p/op-opts x))] :when (= 'fn (head t))
+                                                          y (concat (second t) (nth t 2))]
+                                                      y)
+                                                    m7-types ptypes)))))]
     (vec
      (for [[[text vars] e] (sort-by (fn [[[text vars] _]] [text (pr-str vars)]) (:leaves tbl))
-           :when (contains? e :arbace)]
+           :when (and (contains? e :arbace) (leaf? e))]
        (let [form (:arbace e)
              [kind sym :as b] (leaf-binding vars form)
-             owners (sort (distinct (map #(:owner (uses %)) (:uses e))))
+             owners (sort (distinct (filter owner? (map #(:owner (uses %)) (:uses e)))))
              owners (if (:ops e) (filter (set (:ops e)) owners) owners)
              ;; a value is taken only when its text reads alone (no alias of its section) to a value with the same answer,
              ;; as judge-cases reads and judges it (queue 633, M2: #llvm.di_global_variable_expression<... #di_compile_unit
@@ -2157,14 +2638,48 @@
                      :prop (map (fn [[k x from]] [k x from nil]) (by-kind :attr))
                      :op (concat
                           (for [o owners [k x from] (by-kind :op) :when (= o (str (nth x 2)))] [k x from o])
-                          (for [o owners x (op-candidates (ops o) ptypes pattrs (attr-names-of form) 20000)]
+                          (for [o owners x (op-candidates (ops o) (if one-off-early? (owner-types o) ptypes) pattrs (attr-names-of form) cap one-off-early?)]
                             [:op x "built from test/mlir/preds-values.mlir's palette" o]))
                      (map (fn [[k x from]] [k x from nil]) (by-kind kind)))
              [pos neg] (pick cands)
              clean (fn [c] (when c (cond-> (select-keys c [:text :from]) (:op c) (assoc :op (:op c)))))]
          (cond-> {:pred text :vars vars :kind kind :pos (clean pos) :neg (clean neg)}
            (contains? #{true false} form) (assoc :constant form)
-           (case-exemptions (norm-ws text)) (assoc :exempt (case-exemptions (norm-ws text)))))))))
+           (case-exemptions (norm-ws text)) (assoc :exempt (case-exemptions (norm-ws text))))))))))
+
+(defn tier2-sections
+  "Tier 2's sections of a dialect set (queue 633 M7): test/mlir/preds-tier2.tsv's windows of the pinned mlir/test (E1k's
+  tier-2 list, its files under Dialect/<D>/ of the dialects m7-dialects adds, each row its dialect) as [[ID TEXT] ...]."
+  [tier2-path test-dir dialects]
+  (let [cache (java.util.HashMap.)
+        text-of (fn [^String f] (or (.get cache f) (let [t (m/slurp-latin1 (str test-dir "/" f))] (.put cache f t) t)))]
+    (vec (for [line (rest (str/split-lines (slurp-text tier2-path)))
+               :let [[f n a b d] (str/split line #"\t")]
+               :when (contains? dialects d)]
+           [(str f "#" n) (subs ^String (text-of f) (Long/parseLong a) (Long/parseLong b))]))))
+
+(defn find-cases-tiers
+  "find-cases in two passes (queue 633 M7): the leaves with an owner of the earlier dialects (or none) on `pool` and those
+  owners alone, as before the tier-2 dialects joined; then the leaves of tier 2's dialects alone (m7-dialects), grouped by
+  their owners' dialects, each group on the palette and its dialects' tier-2 sections (`sections-of`, a function of the
+  dialect set), its op search's types the palette's then the sections', at a budget of `cap2` built ops an owner. The cases
+  sorted as find-cases sorts them."
+  [tbl t pool-fn palette palette-pool sections-of cap2]
+  (let [m7 (set m7-dialects)
+        dialect-of (into {} (map (fn [o] (let [o (into {} o)] [(:name o) (:dialect o)])) (:ops t)))
+        uses (:uses tbl)
+        owner-ds (fn [e] (set (map #(dialect-of (:owner (uses %))) (:uses e))))
+        new? (fn [e] (let [ds (owner-ds e)] (and (seq ds) (every? m7 ds))))
+        core (find-cases tbl t (pool-fn) palette {:leaf? (complement new?) :owner? #(not (m7 (dialect-of %)))})
+        groups (sort-by pr-str (distinct (keep (fn [[_ e]] (when (and (contains? e :arbace) (new? e)) (vec (sort (owner-ds e)))))
+                                               (:leaves tbl))))
+        tier (mapv (fn [ds]
+                       (let [_ (binding [*out* *err*] (println "repr-mlir preds cases: tier 2's" (pr-str ds)))
+                             p (into (vec palette-pool) (value-pool (sections-of (set ds)) true))
+                             pal (vec (concat palette (filter #(= :type (first %)) p)))]
+                         (find-cases tbl t p pal {:leaf? #(and (new? %) (= ds (vec (sort (owner-ds %))))) :cap cap2 :one-off-early? true})))
+                     groups)]
+    (vec (sort-by (fn [c] [(:pred c) (pr-str (:vars c))]) (apply concat core tier)))))
 
 ;; =====================================================================================================================
 ;; 8. The verbs (bin/repr-mlir preds, bin/lib/repr-mlir/preds.bash)
@@ -2212,7 +2727,8 @@
          ";; text the reader reads to the value (arbace.mlir.preds/text-value: a type the result of `preds.value`, an attribute\n"
          ";; its `v`, a region its region, an op itself) and :from where the reader read it: a passing section of the read level\n"
          ";; (test/mlir/read-results.edn), the hand palette test/mlir/preds-values.mlir, or an op built from the palette's types\n"
-         ";; and attributes. `bin/repr-mlir preds test` judges them, and each swapped (the negative controls).\n"
+         ";; and attributes; a leaf of tier 2's dialects alone, a section of tier 2's of its dialects (test/mlir/preds-tier2.tsv,\n"
+         ";; queue 633 M7). `bin/repr-mlir preds test` judges them, and each swapped (the negative controls).\n"
          ";; " n " leaves, " both " with both values; a :constant leaf has one only, an :exempt one (reviewed,\n"
          ";; arbace.mlir.preds/case-exemptions) has one only on the core's values.\n"
          "[" (str/join "\n " (for [c cases]
@@ -2298,13 +2814,20 @@
             [st sa] (file-sections palette "test/mlir/preds-values.mlir")
             ;; the op search's palette: the types of the palette's first section, the attributes of its second
             pal (concat (filter #(= :type (first %)) (value-pool [st])) (filter #(= :attr (first %)) (value-pool [sa])))
-            pool (value-pool (concat (corpus-sections results tier test-dir samples)
-                                     (file-sections palette "test/mlir/preds-values.mlir")))
-            cs (find-cases tbl t pool pal)]
+            ;; the pool made inside the pass that uses it, its size kept (queue 633 M7: the tier-2 passes after it, apart)
+            npool (volatile! 0)
+            pool-fn (fn [] (let [p (value-pool (concat (corpus-sections results tier test-dir samples)
+                                                       (file-sections palette "test/mlir/preds-values.mlir")))]
+                             (vreset! npool (count p)) p))
+            tier2 (nth as 8 nil)
+            cs (if tier2
+                 (find-cases-tiers tbl t pool-fn pal (value-pool (file-sections palette "test/mlir/preds-values.mlir"))
+                                   #(tier2-sections tier2 test-dir %) 4000)
+                 (find-cases tbl t (pool-fn) pal))]
         (spit-text out (cases-text cs))
         (println (str "repr-mlir preds cases: " (count cs) " leaves, " (count (filter #(and (:pos %) (:neg %)) cs)) " with both values, "
                       (count (filter #(nil? (:pos %)) cs)) " without a positive, " (count (filter #(nil? (:neg %)) cs))
-                      " without a negative; pool " (count pool) " values: " out))
+                      " without a negative; pool " @npool " values: " out))
         (doseq [c cs :when (and (not (contains? c :constant)) (not (:exempt c)) (or (nil? (:pos c)) (nil? (:neg c))))]
           (println "  missing" (if (:pos c) "neg" "pos") (:kind c) (pr-str (:vars c)) (pr-str (:pred c)))))
       ;; test OUT CASES TABLE ODS CONTROLS: the cases judged, their swapped controls, the :cases controls

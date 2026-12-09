@@ -1,8 +1,11 @@
 (ns arbace.repr.mlir.ops.verify-smt
-  "SMT's hand verifiers (queue 633, track M, tier 2; doc/mlir/VERIFY.md, DECISION 633-M26): ports of
+  "SMT's hand verifiers (queue 633, track M, tier 2; doc/mlir/VERIFY.md, DECISIONS 633-M26, 633-M27): ports of
   mlir/lib/Dialect/SMT/IR/SMTOps.cpp at llvmorg-23.1.5, EqOp::verify and DistinctOp::verify (:123-150): an op of fewer than
   two inputs fails, as SMTOps.td's SameOperandTypeVariadicToBoolOp parses it (parseSameOperandTypeVariadicToBoolOp: any
-  number of operands, one type). Loading it registers the ports (verify-util/port!)."
+  number of operands, one type); since M7 SolverOp::verifyRegions and CheckOp::verifyRegions (:59-88, run after the region
+  traits), and the transform dialect's SMT extension's ConstrainParamsOp::verify
+  (mlir/lib/Dialect/Transform/SMTExtension/SMTExtensionOps.cpp:43-129, run after the ODS invariants and before the region
+  traits: its `expected 'smt.yield' as terminator` comes first). Loading it registers the ports (verify-util/port!)."
   (:require [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.ops.common :as c]
             [arbace.repr.mlir.ops.verify-util :as vu]))
@@ -21,3 +24,97 @@
 
 (reg "smt.eq" verify-inputs "EqOp")
 (reg "smt.distinct" verify-inputs "DistinctOp")
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; SolverOp, CheckOp: verifyRegions (SMTOps.cpp:59-88)
+
+(defn- entry-block [r] (second r))
+(defn- block-ops [blk] (drop 3 blk))
+(defn- terminator "Block::getTerminator of a region's first block: its last op (nil when the region or block is empty)." [r]
+  (when-let [b (entry-block r)] (last (block-ops b))))
+(defn- same-types?
+  "TypeRange equality (`==` on uniqued types, element by element): the forms equal, or the same canonical text."
+  [as bs]
+  (and (= (count as) (count bs))
+       (every? (fn [[a b]] (or (= a b) (try (= (c/type-text a) (c/type-text b)) (catch Throwable _ true)))) (map vector as bs))))
+(defn- yielded-types [r] (when-let [t (terminator r)] (vec (asm/op-operand-types t))))
+
+(defn- solver-verify-regions
+  ;; SolverOp::verifyRegions: the body's terminator's operand types against the results, then its argument types against the
+  ;; inputs'
+  [op]
+  (let [[body] (asm/op-regions op)]
+    (when-let [ys (and body (yielded-types body))]
+      (cond (not (same-types? ys (asm/op-result-types op))) (c/op-error op "types of yielded values must match return values")
+            (not (same-types? (mapv second (nth (entry-block body) 2)) (asm/op-operand-types op)))
+            (c/op-error op "block argument types must match the types of the 'inputs'")))))
+
+(defn- check-verify-regions
+  ;; CheckOp::verifyRegions: the sat, unknown and unsat regions' terminators' operand types against the results, in that order
+  [op]
+  (let [rs (asm/op-result-types op)]
+    (some (fn [[r nm]]
+            (when-let [ys (and r (yielded-types r))]
+              (when-not (same-types? ys rs)
+                (c/op-error op (str "types of yielded values in '" nm "' region must match return values")))))
+          (map vector (asm/op-regions op) ["sat" "unknown" "unsat"]))))
+
+(vu/port! "smt.solver" {:verify-regions solver-verify-regions :cpp [(str cpp "SolverOp::verifyRegions")] :by "M"})
+(vu/port! "smt.check" {:verify-regions check-verify-regions :cpp [(str cpp "CheckOp::verifyRegions")] :by "M"})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the transform dialect's SMT extension: ConstrainParamsOp::verify (SMTExtensionOps.cpp:43-129)
+
+(defn- smt-kind "bool, int or bv for !smt.bool, !smt.int, !smt.bv<N>; nil for another type." [t]
+  (when (and (seq? t) (= 'dialect-type (first t)) (= "smt" (second t))) (#{"bool" "int" "bv"} (nth t 2 nil))))
+(defn- transform-type? [t ^String mnemonic]
+  (and (seq? t) (= 'dialect-type (first t)) (= "transform" (second t)) (= mnemonic (nth t 2 nil))))
+(defn- int-width "IntegerType's width (signless, signed or unsigned), nil for another type." [t]
+  (when (symbol? t) (when-let [[_ w] (re-matches #"(?:i|si|ui)([0-9]+)" (name t))] (Long/parseLong w))))
+
+(defn- check-types
+  ;; ConstrainParamsOp::verify's checkTypes: the SMT type at #idx against its param type, an error at `at` (a form)
+  [idx smt-t ^String smt-desc param-t ^String param-desc at]
+  (let [k (smt-kind smt-t)
+        err (fn [^String m] (vu/at at (str "the type of " smt-desc " #" idx " " m)))]
+    (cond (nil? k) (err "is expected to be either a !smt.bool, a !smt.int, or a !smt.bv")
+          ;; AnyParamType: no further checks
+          (transform-type? param-t "any_param") nil
+          :else
+          ;; cast<ParamType>(paramType).getType()
+          (let [w (when (transform-type? param-t "param") (:type (nth param-t 3 nil)))
+                pt (vu/quoted param-t)]
+            (case k
+              "int" (when-not (int-width w)
+                      (err (str "is !smt.int though the corresponding " param-desc " type (" pt ") is not wrapping an integer type")))
+              "bool" (when-not (= 1 (int-width w))
+                       (err (str "is !smt.bool though the corresponding " param-desc " type (" pt ") is not wrapping i1")))
+              "bv" (when-not (and (int-width w) (= (long (int-width w)) (long (or (:width (nth smt-t 3 nil)) -1))))
+                     (err (str "is " (vu/quoted smt-t) " though the corresponding " param-desc " type (" pt
+                               ") is not wrapping an integer type of the same bitwidth"))))))))
+
+(defn- dialect-name ^String [^String nm] (let [i (.indexOf nm ".")] (if (neg? i) nm (subs nm 0 i))))
+
+(defn- constrain-params-verify
+  [op]
+  (let [[body] (asm/op-regions op)
+        blk (when body (entry-block body))
+        y (when blk (last (block-ops blk)))
+        y-at (when y (vu/form-of y))]
+    (cond
+      ;; dyn_cast<mlir::smt::YieldOp>(getRegion().front().back())
+      (not (and y (= "smt.yield" (asm/op-name y)))) (c/op-error op "expected 'smt.yield' as terminator")
+      :else
+      (let [arg-ts (mapv second (nth blk 2)) opnd-ts (vec (asm/op-operand-types op))]
+        (or (when (not= (count opnd-ts) (count arg-ts)) (c/op-error op "must have the same number of block arguments as operands"))
+            (some (fn [[i ot at]] (check-types i at "block arg" ot "operand" (vu/form-of op))) (map vector (range) opnd-ts arg-ts))
+            (when (some #(not= "smt" (dialect-name (asm/op-name %))) (block-ops blk))
+              (c/op-error op "ops contained in region should belong to SMT-dialect"))
+            (let [ys (vec (asm/op-operand-types y)) rs (vec (asm/op-result-types op))]
+              (or (when (not= (count (asm/op-operands y)) (count rs))
+                    (vu/at y-at "expected terminator to have as many operands as the parent op has results"))
+                  (some (fn [[i yt rt]] (check-types i yt "terminator operand" rt "result" y-at)) (map vector (range) ys rs)))))))))
+
+(vu/port! "transform.smt.constrain_params"
+          {:verify constrain-params-verify
+           :cpp ["mlir/lib/Dialect/Transform/SMTExtension/SMTExtensionOps.cpp: transform::smt::ConstrainParamsOp::verify"] :by "M"})

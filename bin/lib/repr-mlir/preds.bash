@@ -9,7 +9,8 @@
 #   preds cases [--record]      each mapped leaf's positive and negative value found among the forms the reader produces
 #                               (the read level's passing sections, needing the pinned mlir/test; the palette
 #                               test/mlir/preds-values.mlir; ops built from it), against test/mlir/preds-cases.edn
-#                               (--record writes it)
+#                               (--record writes it); the leaves of tier 2's dialects alone in a pass of their own, on
+#                               the palette and test/mlir/preds-tier2.tsv's sections of their dialects (queue 633 M7)
 #   preds test [--record]       the cases judged on mlir/preds.edn's expressions, each also swapped (the per-case negative
 #                               controls, which must fail), and the :cases controls; the verdicts against
 #                               test/mlir/preds-results.edn (--record writes it). Needs no pinned source.
@@ -56,7 +57,8 @@ case ${1:-} in
   cases)
     [ -d "$mlir_dir/test" ] || { echo "repr-mlir preds cases: no $mlir_dir/test (the pinned sources, \$REPR_MLIR_SRC)" >&2; exit 2; }
     preds_tool cases "$preds_work/preds-cases.edn" "$preds_ods" "$preds_hand" "$mlir_dir/test" "$root/test/mlir/corpus-tier.tsv" \
-      "$root/test/mlir/read-results.edn" "$root/test/mlir/read-samples.mlir" "$preds_palette" || exit 1
+      "$root/test/mlir/read-results.edn" "$root/test/mlir/read-samples.mlir" "$preds_palette" \
+      "$root/test/mlir/preds-tier2.tsv" || exit 1
     preds_compare "$preds_work/preds-cases.edn" "$preds_cases" "the cases are" $record ;;
   test)
     st=0

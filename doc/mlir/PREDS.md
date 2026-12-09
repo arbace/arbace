@@ -425,3 +425,86 @@ negative, each `:constant` or `:exempt`. `preds test`: 718 positives and 722 neg
 judgments failing, the five negated and swapped controls failing and `cases-positive` passing, as they must. The peak is
 the guard's `GOMEMLIMIT` (2,500 MiB) more than the pool's need, under the coordinator's 3 GiB: the pool did not need
 sharding.
+
+
+## 10. Tier 2's dialects (queue 633, M7 item 5)
+
+`m7-dialects` adds tier 2's eighteen dialects to the table, the ones whose sections the ODS half refused out of tier (VERIFY.md,
+"Tier 2, M7": 1,203 refused expects sections, by the first refusing op's dialect spirv 411, tosa 217, amdgpu 110, emitc 98,
+xegpu 94, sparse_tensor 58, quant 35, nvgpu 32, smt 27, irdl 26, shape 25, pdl 25, x86 17, wasmssa 9, arm_sve 8, ptr 6,
+pdl_interp 3, async 2), most refused rows first, by M3's and M4's method: `preds gen` measured and each refusal read in the
+C++ at the pin. From M4's 728 leaves (697 by the translator, 31 by hand, none refused) to 1,408 leaves: 1,318 by the
+translator, 33 by hand, 57 refused; the operand, result and attribute uses of the 45 dialects 12,065 of 12,084 mapped.
+
+**The translator's vocabulary** (each function citing its C++):
+
+- SPIR-V's types, opaque in the reader (`(opaque-type "spirv" BODY)`), by `arbace.mlir.spirv-types`' parse: the C++ classes
+  of SPIRVTypes.h by their keywords (`spirv-cpp-types`), the attributes of SPIRVAttributes.h (`spirv-cpp-attrs`); the three
+  of them that are ShapedType (TensorArmType, MatrixType, CooperativeMatrixType: SPIRVTypes.h:410-413, :451-453, :507-509)
+  in `shaped-parts` and `class-supers`, a matrix's shape [rows, columns] and its element type the column vector's;
+  an unqualified class in a dialect's leaf resolved in the dialect's namespace first, as the generated verifier's lookup is
+  (`canon-class`: SPIR-V's `cast<PointerType>`).
+- SPIR-V's file-static functions (SPIRVOpDefinition.cpp:24-60): isNestedInFunctionOpInterface, isNestedInGraphARMOpInterface,
+  isDirectInModuleLikeOp over the op's parents (`Operation::getParentOp`: the op view's `:parents`, which verify-ods fills
+  from the section's forms, the implicit builtin.module last when the section is not one; none known, the use is refused),
+  and getMatchingBoolType. Three SPIR-V leaves by hand: SPIRV_ExecutionScopeAttrIs's two (SPIRVNonUniformOps.td:17-24) and
+  SPIRV_ImageOperandIsPresent's bitEnumContainsAny (SPIRVImageOps.td:59-62).
+- `getElementTypeOrSelf`'s Attribute overload (TypeUtilities.cpp:32-36), chosen by its argument's static type (spirv.Tosa's
+  AllElementTypesMatch over attributes); `VectorType::get` of a value or a braced shape, `IntegerType::get`,
+  `BFloat16Type::get`, `VectorType(VectorType::Builder(v).setDim(i, n))` (arm_sve's svbool conversions), a dialect type's
+  default builder `X::get(params)` when its assembly format is declarative (the reader's form structured: emitc's ptr and
+  lvalue, ptr's ptr_metadata; pdl.range's is custom and opaque in the reader, refused), `llvm::equal` of two ranges,
+  `llvm::hasNItemsOrMore`, `Type::getTypeID`, `ShapedType::clone` and `getElementTypeBitWidth`; the ODS dialect types with
+  ShapedTypeInterface shaped (`shaped-parts`, `class-supers`, and the runtime `cpp-isa?` of ShapedType by `:dialect-tests`, which
+  getElementTypeOrSelf uses): x86's AMXTileType (X86.td:701), XeGPU's TensorDescType and MemDescType (XeGPUTypes.td:53-54,
+  :187), EmitC's ArrayType (EmitCTypes.td:39, opaque in the reader, its body by `arbace.mlir.emitc-types/array-parts`).
+- A correction of the translation since M3: a DenseArrayAttr's `size()` compiled to `(count self)`, the form's length (3 for
+  every `(array T [...])`), so `DenseArrayCount<3>` held of any array and `DenseArrayCount<N>` of none for another N. It is
+  `(count (dense-array-as-array-ref self))` now (BuiltinAttributes.td's DenseArrayAttr::size). The core's two such leaves
+  (sizes 0 and 3) change their expression; no core verdict moves (the core's arrays where the size 3 is required have three
+  elements). Tier 2's measure found it: 45 valid Tosa sections (`kernel`, `pad`, `dilation`, `out_pad`) failed on it.
+- The dialects' free functions: `sparse_tensor::getSparseTensorEncoding` and `isSlice` (SparseTensorDialect.cpp:1056-1062,
+  :419), `XeGPUDialect::isSharedMemory` (XeGPUDialect.cpp:184-195, with GPUDialect.cpp:239-245), `pdl::PDLType`'s classof
+  (PDLTypes.td:23-24), smt's isAnySMTValueType and kin, EmitC's isSupportedEmitCType and kin (`arbace.mlir.emitc-types`,
+  shared with 633-M28's C++ verifiers), tosa's isa_tosa_shape_type and verifyBlockScaledTensorType's no-block-scaled case,
+  arm_sve's and pdl_interp's file-static getI1SameShape (ArmSVEDialect.cpp:27-33) and getGetValueTypeOpValueType
+  (PDLInterp.cpp:238-242).
+- arm_neon's SdotOp leaf, by hand since M4, is the translator's now (its VectorType::get of a braced shape): the hand entry
+  removed, as `build-table` requires. Its negative case moves from `(i1, i1, i1) -> i1` to a vector typing: the translated
+  expression reads `$b`'s shape, which an i1 does not have (ODS checks the operand's constraint first).
+
+**Left refused, 57 leaves and 4 wrappers** (owed, item 5's rest): spirv.Tosa's 55 (53 of its ops' leaves: the op's
+attribute and result getters, `getMaxVal()`, `getOutputUnsigned()`, `getPad().getValues<APInt>()[0]`, a method of the op
+class or an indexed data member; and its two DenseElementsAttr constraints' `getValues<APInt>()` loops), spirv.ARM.Graph's
+function_type `isa<GraphType>` (the reader reads it as a builtin function type: no GraphType form) and pdl_interp.extract's
+`pdl::RangeType::get` (pdl.range is custom and opaque in the reader). The wrappers: three Concat wrappers over an op's value
+(`[](::mlir::Type elementType) { ... }(cast<ShapedType>($res.getType()).getElementType())`, `$input`, `$result`; arm_sve's
+four svbool and whilelt intrinsics, quant's dcast, qcast and scast) refused `:unbound`, since `translate-wrapper` compiles a
+wrapper without the op's context (its leaves were never in the table before: all of them tier 2's), and SPIR-V's StructType
+`getElementTypes()` wrapper (`:unknown-method`). In verify-ods' check this leaves one refusal on the tier's corpus: the
+arm_sve intrinsics of Target/LLVMIR/arm-sve.mlir#0, `B/clean-with-refusals` by `:unbound` (it was `:out-of-tier`).
+
+**The cases.** The tier's read corpus holds none of these dialects' sections, so `preds cases` takes their values from tier
+2's own sections: `test/mlir/preds-tier2.tsv`, the windows of E1k's tier-2 list under `Dialect/<D>/` for the eighteen
+dialects (4,103 sections, each row its dialect). The leaves with an owner of the earlier dialects (or none) are searched as
+before, on the tier's pool and their earlier owners alone (`find-cases-tiers`' first pass: their cases are the record's,
+byte for byte, but SdotOp's negative); the leaves of tier 2's dialects alone, grouped by their owners' dialects, each group
+on the palette and its dialects' sections, read with their alias definitions resolved (tier 2's types and attributes are
+mostly alias uses: `!barrierType`, `#CSR`; verify-ods' section-aliases and resolve-aliases), a section whose read throws
+giving none (one of SMT's, in the reader's print). Its op search takes the owner's own types in the pool first, then the
+palette's section `"preds.m7"`, uniform then one-off over the first 32 types before the attributes' combinations, at 4,000
+built ops an owner. The palette gains two sections at its end (the earlier sections' values and order unchanged):
+`"preds.m7"`, values no section of tier 2 holds (signed and unsigned integers, wide vectors, cooperative matrices of more
+element types, dynamic arm tensors, `!wasmssa.funcref`, `!tosa.mxint8`, `!nvgpu.mbarrier.token`, a sparse encoding, a ptr
+ordering's value), and `"preds.m7_ops"`, SPIR-V's dynamic vector access in generic form.
+
+The cases recorded: 1,351 mapped leaves, 1,298 with both values, 37 without a positive and 24 without a negative, each in
+`case-exemptions` (the structural ones: nvgpu's ldmatrix operand and result counts, VectorType's numElements of at least 1,
+SPIR-V's three parent leaves, pdl's four range leaves, smt's two func leaves, tosa's block_scaled; and 26 leaves sharing one
+reason, `tier2-search-exemptions`: no value of one answer in tier 2's search, the palette and the dialects' own sections).
+`preds test`: 1,314 positives and 1,327 negatives as they must, the controls failing as they must.
+
+**What it moves** (the shared records stay the base's; the coordinator re-records them on the merged tree): verify-ods
+check's out-of-tier refusals on the tier's corpus, 13 (B 10, B2 3, by async, nvgpu 2, ptr, shape 2, spirv 2, tosa 2, x86 2,
+arm_sve) to none: B/clean 5,483 to 5,492, B/clean-with-refusals 11 to 2 (bufferization's `:eval` and arm_sve's `:unbound`),
+B2/clean 1,045 to 1,048, B2/clean-with-refusals 3 to 0; no other verdict moves and no false positive.

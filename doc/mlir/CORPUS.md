@@ -118,6 +118,15 @@ dropped the trailing backslash and lit's lexer keeps it as a last word of the co
 `%if`, `END.`, the unterminated line) are judged too, with two controls against each other's expectation. `test/mlir/testlib-sections.tsv` is also reproduced byte for byte.
 The pinned `TestRunner.py`'s keyword parsing is byte for byte the VM's lit 23.1.7dev's (compared by hand).
 
+**Standard input** (queue 633 M7, after J): a stage of an mlir tool given no input file (or `-`) reads its standard input (`MlirOptMain`'s `inputFilename`
+defaults to `-`), and lit substitutes `%s` in a redirection's target as in a word, so a stage with `<%s` reads the test file: its files are `%s`, and its
+`-split-input-file` splits the file (`stage-info`). Three files of the suite have one: `Dialect/Shape/remove-shape-constraints.mlir` (two RUN lines,
+`-split-input-file`), `Dialect/Shape/bufferize.mlir` (`-split-input-file`) and `Conversion/ShapeToStandard/convert-shape-constraints.mlir` (no split). Before,
+the first two were one section each; now 4 and 2, as mlir-opt splits them. No core-tier list changed (`corpus-tier.tsv`, `corpus-conversion.tsv` equal); the
+whole suite's records did (`corpus-files.tsv`'s two rows, `corpus-counts.edn`'s mlir-test-all: 21,103 sections to 21,107, 1,355 split files to 1,357).
+Two run cases state it (`stdin-file`: `<%s` with `-split-input-file` splits; `stdin-other-file`: `< %t.in` does not), with a control judging the first
+against the second's expectation.
+
 ## The classifier
 
 **A pass** is anything registered as one in the pinned sources: `corpus passes` scans `mlir/include/**/*.td` (`Pass<"name"`, `InterfacePass<`, `OpPass<`), and `mlir/lib/**`,
