@@ -51,12 +51,13 @@ Run the pipeline's output: no pass is ported. (c) Class the twelve: they run.
 
 ### DECISION 633-R9: the JIT's own options refused by name
 
-`-dump-object-file`, `-object-filename`, `-march`, `-mcpu`, `-mattr`, `--debug-only` and `-host-supports-jit` are the
-JIT's (its object code, its target machine, its debug output, whether the host can JIT): a run that gives one is refused with
+`-march`, `-mcpu`, `-mattr`, `--debug-only` and `-host-supports-jit` are the
+JIT's (its target machine, its debug output, whether the host can JIT): a run that gives one is refused with
 the option's name, as `-link-nested-modules` (`tools/mlir-runner/mlir-runner.cpp`'s: nested modules linked into the top one
 first; no program here gives it). `-O0`..`-O3` (the same output), `-shared-libs` (the runner utilities are always linked, and every run
 that calls them names them), `-argext-abi-check` (s390x's, under `%if target={{s390x-.*}}`) change nothing an interpreter
-prints and are taken. simple.mlir's two `-dump-object-file` runs are class `:object-file`, by design.
+prints and are taken. Until 633-D26 (a) `-dump-object-file` and `-object-filename` were refused too and
+simple.mlir's two runs class `:object-file`, by design; since then they are taken (below, "The object file").
 
 ## Arbace's mlir-runner (the llvmi path)
 
@@ -104,8 +105,7 @@ sgemm-naive-codegen, bare-ptr-call-conv) is a func/memref program, on mliri, who
 ### What llvmi and mliri lack
 
 - llvmi: nothing for the six programs of its path (every run that runs passes). The JIT's object code (`-dump-object-file`,
-  `-object-filename`, simple.mlir's #13 and #18) has no counterpart in an interpreter: refused by name (633-R9), not a gap of
-  llvmi.
+  `-object-filename`, simple.mlir's #13 and #18) is Go's since 633-D26 (a) (below).
 - mliri (eval's, track N; reported, not changed here):
   - `memref.reshape` (memref-reshape.mlir#1: `mliri: unsupported operation 'memref.reshape'`): the shape from another
     memref's values, a new descriptor over the same buffer with an identity layout's strides.
@@ -116,22 +116,48 @@ sgemm-naive-codegen, bare-ptr-call-conv) is a func/memref program, on mliri, who
 
 | Class | Kind | Rows | Where |
 |---|---|---|---|
-| `:object-file` | by design (633-R9) | 3 | simple.mlir#13, #18 and the file: `-dump-object-file`, `-object-filename` |
 | `:asserts` | n/a | 3 | verify-flags.mlir#2, #3 and the file: `REQUIRES: asserts` (`-debug-only=jit`'s output) |
 | `:mliri-op` | deferred (N) | 2 | memref-reshape.mlir#1 and the file |
 | `:mliri-runtime-function` | deferred (N) | 2 | utils.mlir#4 and the file |
 
+The class `:object-file` (by design, 633-R9: simple.mlir#13, #18 and the file) is closed by 633-D26 (a): our JIT's object file is
+Go's (below).
+
+## The object file (633-D26 (a))
+
+The user's ruling 633-D26 (a) (2026-12-09): simple.mlir#13 (`cp %s %t`, `mlir-runner %t -dump-object-file | FileCheck %t`,
+`ls %t.o`, `rm %t.o`) and #18 (`mlir-runner %s -dump-object-file -object-filename=%t.o | FileCheck %s`, `ls %t.o`, `rm %t.o`) run,
+and `-dump-object-file` writes the module's real object as Arbace compiles it. **Our JIT's object file is Go's** (633-D26 (a), the
+user 2026-12-09).
+- Where: JitRunner.cpp:211-214 at the pin, after `lookupPacked` and before the entry is called, `dumpToObjectFile` to
+  `-object-filename`, else the input file's name and `.o` (the option's description, JitRunner.cpp:96-103); for #13 the input is
+  `%t`, so `%t.o`. `arbace.mlir.runner/object-path`.
+- What: the run's C (the module's lowering with the runner's two units, as the JIT links the module with its `-shared-libs`) linked
+  with musl's forms into its node program (`bin/ci nodes`), translated by cf2g (`arbace.c.cf2g translate`, ci's AOT, CS13 (a)) into
+  the Go package `arbace/progs/mlirobj` over `go/arbace/ci` and `go/arbace/crt`, compiled by TamaGo's go: the package's archive (Go's
+  object: `!<arch>`, `__.PKGDEF`, `_go_.o`), about 7 MB, is the file written (`bin/lib/repr-mlir/runner.bash`'s `runner_object`).
+  No placeholder: the file is the compilation's own output. It is Go's object format, not LLVM's ELF: nothing at the pin reads it
+  (the tests only `ls` it).
+- The check runs the program linked from that package too (a `main` calling it) and judges its output as the run's: the run
+  passes when the interpreted run (ci) and the compiled one both pass, and when each file of the `ls` RUN lines after it exists.
+  lit's `%t` is a directory of the run's own under `.tmp/mlir-runner/t/` (no other run's object can answer its `ls`); the `cp`
+  RUN lines before a run are done, and `%t` in its FileCheck arguments substituted. The `rm` lines are not run (the work directory
+  is removed by the next check).
+- Controls: `no-dump-object` (#18 with the dump muted: no object written, its `ls` judged) must fail; `positive-dump-object`
+  (#13) must pass.
+
 ## Controls
 
-11, all behaving (GTS81 (a)): positive global-constructors.mlir#2 and simple.mlir#1 (llvmi), copy.mlir#1 (mliri); swap-check
+13, all behaving (GTS81 (a)): positive global-constructors.mlir#2 and simple.mlir#1 (llvmi), copy.mlir#1 (mliri); swap-check
 (the subject's output judged by another run's CHECK lines and status, must fail while the subject passes)
 global-constructors#2 by simple#1's, simple#3 (`-e foo`, NOMAIN) by simple#5's (INT32MAIN), copy#1 by global-memref#1's;
 broken (a rule of `arbace.mlir.runner/*broken*`, must fail) `:dtor-order` (the destructors before the entry: 1 3 2) on
 global-constructors#2, `:entry-checks` (the result type unchecked) on verify-entry-point#3; c-mutate (a runtime unit's C
 changed) `printI64`'s value plus 3 in `utils.c` on global-constructors#2 (4 5 6), the result's `%.6e` made `%g` in `jit.c` on
-simple#1 (8); break (mliri's driver, `--break memref.copy`) on copy#1.
+simple#1 (8); break (mliri's driver, `--break memref.copy`) on copy#1; no-dump (633-D26 (a): the object not written, the
+`ls` judged) on simple#18; positive simple#13 (the object dumped).
 
-Since queue 633's D-math (doc/mlir/MLIRI.md §16) two more, kind `:math-off`: math-polynomial-approx.mlir#1 and
+Since queue 633's D-math (doc/mlir/MLIRI.md §18) two more, kind `:math-off`: math-polynomial-approx.mlir#1 and
 test-expand-math-approx.mlir#1 run again on their module without the math pass mliri's prepare runs (the module as read), which must
 fail (13 of 13 then). The classes `:math-approximation` and `:math-expansion` are closed: mliri's prepare runs
 `-test-math-polynomial-approximation` and `math-expand-ops` as the RUN lines name them (`arbace.mlir.math-approx`,

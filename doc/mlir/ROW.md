@@ -134,10 +134,10 @@ user, 2026-12-09".
 |---|---|---|---|---|
 | `divergences-read.edn` | read, print | `:empty-entry-block`, `:printer-elides` | `:custom-syntax`, `:custom-cpp`, `:format-engine`, `:custom-directive`, `:canonical-invalid`, `:tier-2-op` | `:expects-errors` (D633-11 (a)) |
 | `divergences-diag.edn` | read | `:verifier-self-test` | `:custom-not-ported`, `:ods-refused`, `:reader-diverges`, `:ods-invariants`, `:op-verifier`, `:not-ported`: no row since M5 (`:not-ported` 79, `:op-verifier` 37, `:ods-refused` 3 and `:reader-diverges` 1 at 8a4c9aaa3), kept as M's | `:left-to-passes` (D633-11 (a)) |
-| `divergences-eval.edn` | eval, AOT | `:pipeline-representation`, `:transform-not-preserving`, `:undefined-contents` | `:unread-custom`, `:unread-error`, `:target-intrinsics` | |
+| `divergences-eval.edn` | eval, AOT | `:pipeline-representation`, `:transform-not-preserving`, `:undefined-contents` | `:unread-custom`, `:unread-error`, `:target-intrinsics` (no row since 633-D22 (a)) | |
 | `divergences-synth.edn` | eval, AOT | `:pin-contradiction` (S2's, no row) | `:mliri-bug` (kind `:mliri-bug`, mapped), `:unread` | |
 | `divergences-synth-aot.edn` | AOT | (none: the AOT rows take eval's classes) | | |
-| `divergences-runner.edn` | eval | `:object-file` (`:math-approximation`, `:math-expansion` closed by D-math, MLIRI.md §16) | `:mliri-op`, `:mliri-runtime-function` | `:asserts` (D633-13 (a)) |
+| `divergences-runner.edn` | eval | (none: `:object-file` closed by 633-D26 (a); `:math-approximation`, `:math-expansion` by D-math, MLIRI.md §18) | `:mliri-op`, `:mliri-runtime-function` | `:asserts` (D633-13 (a)) |
 | `divergences-bytecode-rejected.edn` (the row's, DECISION 633-D16) | print | `:rejected-by-both` | | |
 | `divergences-eval-aot.edn` | AOT | (none: the AOT rows take eval's classes) | | |
 | `divergences-print.edn` | print | (none: `:unverified-ir` closed by P5) | `:bytecode`, `:custom-cpp`, `:custom-directive`, `:format-refusal`, `:op-unknown`, `:dialect-attr-type`, `:defaults`, `:irdl-dynamic`, `:options`, `:byte-tools` | `:pass-pipeline`, `:tool-cli`, `:other-tools` (D633-13 (a)) |

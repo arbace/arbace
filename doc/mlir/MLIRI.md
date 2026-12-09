@@ -108,7 +108,7 @@ A RUN line's mlir-opt passes are skipped; where a pass gives the program a seman
 | `-test-cf-assert` | the driver's `--assert-no-abort`: `cf.assert` prints its message (as `puts`) and goes on; without it a failed assert prints and aborts (exit 134) |
 | runner `-matrix-default-layout=row-major` | the driver's `--matrix-row-major` |
 | `-generate-runtime-verification` | the driver's `--runtime-verification TABLE` (below) |
-| `-test-math-polynomial-approximation`, `math-expand-ops` (a pass of its own or a `-pass-pipeline`'s leading passes) | run on the forms at prepare (§16): `arbace.mlir.math-approx`, `arbace.mlir.math-expand` on the shared greedy driver; `enable-avx2` refused (x86.avx.rsqrt), the pass skipped |
+| `-test-math-polynomial-approximation`, `math-expand-ops` (a pass of its own or a `-pass-pipeline`'s leading passes) | run on the forms at prepare (§18): `arbace.mlir.math-approx`, `arbace.mlir.math-expand` on the shared greedy driver; `enable-avx2` refused (x86.avx.rsqrt), the pass skipped |
 | `-test-arith-emulate-wide-int` | nothing to do (the emulation keeps the values), but a CHECK prefix that checks the emulated representation is `:pipeline-representation` (by design) |
 
 ### The runtime verification (N2)
@@ -591,6 +591,14 @@ memref.view's bytes are mliri's; load-store-128-bit-tile.mlir#8 passes at VL 512
 `:pin-rejects`, n/a (the user, 2026-12-09);
 `:target-intrinsics` keeps rsqrt (a CPU's approximation) and the three inline-asm runs (repr/asm's assembler at prepare, then
 AVX and AVX-512 in x86i: 633-N11 (f)). The next burst starts from those, GPU's CPU paths, then §7.3's later rows.
+
+Since N13 (§16): the three inline-asm runs pass at both levels (repr/asm's assembler at prepare, x86i's EVEX and AVX families);
+`:target-intrinsics` keeps rsqrt.mlir#1 alone, until its port: the user's ruling **633-D22 (a)** (2026-12-09) has VRSQRTPS
+recorded on the main host's CPU (AMD EPYC 7763, Zen 3; the recorder `test/mlir/rsqrt/recorder/`, dbe142bf5) and that record
+ported into x86i, with mliri's and m2g's `x86.avx.rsqrt` through it (§17). Then GPU's CPU paths, then §7.3's later rows.
+
+Since §17 (633-D22 (a) ported): `:target-intrinsics` holds no row; the eval and AOT cells' deferred share is 0. The next burst
+starts from GPU's CPU paths, then §7.3's later rows.
 
 ### SparseTensor: the survey (N4) and the plan (done in N5, §4)
 
@@ -1328,7 +1336,138 @@ next recorded it before N11: eval **1,220 / 7 / 4 (9 n/a)**, recorded 1,214 / 7 
 recorded 1,185 / 3 / 16 (0 n/a). The deferred share 16 → 4 in both: rsqrt.mlir#1 and the three inline-asm runs. The matrix and
 the crops' scores are not N's to record (outside MLIR's crop paths).
 
-## 16. As built: the math passes and the shared greedy driver (queue 633, D-math)
+## 16. N13: llvm.inline_asm on x86i, the eval and AOT cells' last deferred
+
+The coordinator's N13 (2026-12-09): the eval and AOT cells' last 4 deferred rows (§14, 633-N11 (f)). Three are `llvm.inline_asm`
+runs, done here; rsqrt.mlir#1 stays deferred in N13 (**633-N13-1 (a)**: VRSQRTPS's result is a CPU's approximation and no pinned
+source gives either vendor's). The user ruled **633-D22 (a)** (2026-12-09): rsqrt.mlir#1 is recorded on the main host's CPU (AMD
+EPYC 7763, Zen 3, VRSQRTPS) and ported. N13 wrote the recorder (`test/mlir/rsqrt/recorder/`, dbe142bf5: VRSQRTPS ymm over every
+float32 input under a stated MXCSR, the table or model it implies, the special rows and a 2^32 sweep of the model against the CPU;
+its doc comment the spec), run by main on the amd64 host; the port into x86i follows the record (§17). The scope posted first (the board, 09:55:25Z): the three runs need `xor` (AT&T), `vaddps`
+and `vblendps` (Intel, VEX.256) and `vmovdqu32` (Intel, EVEX.512): EVEX's decoding in x86i and the AVX families, those
+instructions with every VEX and EVEX form (the coordinator's rule for a scope above about 3 hours), not the ISA. The pin's sources
+cited are llvm-project 23.1.5's.
+
+**DECISION 633-N13-2 (a): the snippet assembled at prepare, on the tools' host, into a side table.** `arbace.mlir.mliri`'s
+`inline-asm-table` walks a test's ops as the driver walks them (the runtime verification's keys, §4) and writes, for each
+`llvm.inline_asm`, `gen/NAME.asm.tsv`'s line `INDEX<TAB>HEX<TAB>BINDINGS` (or `INDEX<TAB>!REASON`, the run's failure at that op):
+- the text as AsmPrinter's EmitInlineAsmStr makes it (llvm/lib/CodeGen/AsmPrinter/AsmPrinterInlineAsm.cpp:140-334: Intel's
+  `.intel_syntax` prefix, `$$`, `$N`, `${N:M}`, the dialect variants `$(...$|...$)` with Intel the second; a `${:...}` special
+  refused), each operand printed as X86's printer prints it (`%reg` in AT&T, a memory operand `(%reg)` or `[reg]`; the modifiers
+  b, w, k, q, x, t, g);
+- the operands bound to registers from the constraints (`=`, `*`, `&`, `%`, the first alternative of `|`, tied digits, `{reg}`,
+  r/q/R/l, a/b/c/d/S/D, x/v/Y, m/o/V/p; a clobber skipped): the fixed ones first, then each from its class's allocation order (GR64's,
+  X86RegisterInfo.td:585-588; XMM0-15), all distinct, a tied input its output's. One legal allocation, not LLVM's register
+  allocator's choice: a snippet whose result depends on which legal registers were chosen reads an operand LLVM's rules leave
+  undefined (an output before it is written without `+` or `&`);
+- the text assembled by repr/asm's amd64 assembler (`arbace.repr.asm/read-items` and `arbace.asm.amd64.obj/assemble`, the pin's X86
+  tables as `arbace.tablegen` reads them), its `.text` the HEX; a snippet with relocations or data refused;
+- BINDINGS `res|argK:CLASS:REG:BYTES`: CLASS `r` a general register, `x` a vector register, `m` memory read, `M` memory written
+  (an indirect output; REG holds its address), BYTES the operand's (a memory operand's its `operand_attrs` `elementtype`'s).
+Rejected: an assembler in Go beside x86i (a second encoder to keep equal to repr/asm's); assembling on the host's CPU (no amd64 host
+here, and the pin's way is LLVM's own assembler, repr/asm's port).
+
+**DECISION 633-N13-3 (a): the snippet run on x86i.** `go/arbace/mliri/ops_asm.go`: the driver's `--inline-asm TABLE` attaches each
+entry to its op by walk index (the op's name checked); the snippet runs alone in an address space of its own: its code mapped
+executable at 0x10000, a 64 KiB stack, each memory operand's bytes (its pointer's buffer elements, the elementtype long,
+little-endian) mapped from 0x1000000; the inputs in their registers (a vector's lanes packed into the ZMM register, `x86i.CPU`'s
+`SetVec`), every other register zero, MXCSR 0x1f80; x86i steps until RIP reaches the code's end (at most 2^24 instructions); the
+outputs read back (a general register masked to its width, a vector's lanes from `Vec`), a written memory operand copied back. An
+instruction x86i does not execute stops the run (SIGILL, `:unimplemented`), as the CPU without it would. x86i is the asm crop's
+(`go/arbace/x86i`, with `emu` and `crt`): mliri's driver is built with them (`bin/lib/repr-mlir/eval.bash`'s `mliri_key` and
+`mliri_build`), and so are m2g's programs (§9: the op's own case, compiled; `bin/repr-mlir eval m2g gen`, 471 cases). x86i's work
+(doc/asm/AMD64.md §10, "Queue 633, N13"): EVEX decoded (maps 1-3), the families `avxfp` (vaddps, vblendps, blendps), `avxmov`
+(vmovdqu, vmovdqu8/16/32/64) and `kmask` (kmovb/w/d/q), every VEX and EVEX form of each, with x86i's own programs
+(`test/asm/x86i/avx.s`, `avx512.s`) and controls.
+
+**DECISION 633-N13-4 (a): the pointers the AVX-512 run needs.** inline-asm-vector-avx512.mlir's memory operand is
+`llvm.getelementptr %addr[%c0, %c0]` over `llvm.mlir.addressof @const16`, an `llvm.mlir.global` of `!llvm.array<16 x i32>`:
+- `llvm.mlir.global`'s array form: `global_type` an `!llvm.array<N x T>` (nested arrays flattened) of a scalar, `value` dense
+  elements, a string's bytes or a scalar (zero without one), a buffer of T's elements (`llvmGlobal`);
+- `llvm.getelementptr` (LLVMOps.td's GEPOp): `rawConstantIndices` with INT32_MIN (GEPOp's kDynamicIndex) taking the next
+  operand, the first index stepping over the element type's allocation size, the next ones into arrays and vectors (a struct not
+  built), the sizes as DataLayout gives them on x86-64 and AArch64 (a scalar's bytes, a vector's rounded to its power-of-two
+  alignment, an array N times its element's, `!llvm.ptr` 8); a pointer into a buffer moves by the buffer's elements (the byte
+  offset divided by their size, `Buffer.Elem`), one at an address by bytes.
+
+**The controls** (eval's, run again at AOT; each must fail): `no-asm-xor`, `no-asm-avx512` (`:no-asm`: the run without the side
+table), `asm-mutate-xor` (`:asm-mutate`: the snippet's bytes 4831c0, xor rax, rax, made 4889c8, mov rax, rcx: -42 printed),
+`asm-mutate-avx512-reg` (the result's binding `res0:x:0:64` made `res0:x:1:64`: zmm1 read, zeros printed). test-inline-asm-vector's
+RUN line has no FileCheck (the exit status judges it at the pin, and mliri's verdict is the same); its stdout holds the five vectors
+its CHECK lines name: by hand, the host's FileCheck (LLVM 23.1.7, `/usr/lib/llvm23/bin`) passes the run's stdout against the test's
+CHECK lines (2026-12-09, 11:02:00Z), though the pin's RUN line does not ask it.
+
+### 16.1 Results
+
+On 5c6770271 with dbe142bf5 (the recorder, outside every run below), the plain runs on the committed records, one at a time
+through the guard, each exit 0 (`.tmp/n/chain.tsv`, times from the clock):
+- x86i's AVX programs (11:05:25Z to 11:05:38Z): `avx.s` and `avx512.s` run by x86i exit 0, each made to fail by the injections
+  `avxfp:xmm` and `avxmov:xmm` (exit 1); decoded, avx 164 and avx512 128 instructions pass; the judge's `# cpu: none` row passes
+  and its verdict on a wrong status fails; the two judged controls differ.
+- `eval` (11:05:38Z to 11:08:26Z): 296 files, 639 runs, **628 pass**, 11 fail; beside 296 of 296; floats 41 of 41; 91 controls
+  ok (`no-asm-xor`, `no-asm-avx512`, `asm-mutate-xor`, `asm-mutate-avx512-reg` among them). The fails by class: `:pin-rejects` 7
+  (n/a), `:pipeline-representation` 1, `:undefined-contents` 1, `:transform-not-preserving` 1, `:target-intrinsics` 1
+  (rsqrt.mlir#1).
+- `eval --aot` (11:08:26Z to 11:13:33Z): 731 programs cached, 639 runs, **628 pass**, 11 fail, each as eval's; 27,011 ops in
+  compiled regions, 26,824 running their case compiled, 187 their own exec; 106 controls ok.
+- `eval --aot --essential` (11:13:33Z to 11:15:34Z): 161 runs, 160 pass, 1 fail (`:undefined-contents`, as eval); 95 controls ok,
+  11 left (their subjects outside the subset).
+- `synth eval` (11:15:34Z to 11:18:51Z): **566 of 566**, 25 controls ok.
+- `synth eval --aot` (11:18:51Z to 11:38:24Z): 570 programs built for the new key (0 failed), **566 of 566**, 54,595 ops all
+  running their case compiled, 18 controls ok.
+
+`:target-intrinsics` holds rsqrt.mlir#1 alone, at both levels, until §17's port.
+
+## 17. VRSQRTPS recorded and ported (633-D22 (a)); the runner's object file (633-D26 (a))
+
+The user's ruling **633-D22 (a)** (2026-12-09): rsqrt.mlir#1 is recorded on the main host's CPU (AMD EPYC 7763, Zen 3, VRSQRTPS) and
+ported. N13 wrote the recorder (`test/mlir/rsqrt/recorder/`, dbe142bf5); main ran it on the amd64 host and committed the record
+`test/mlir/rsqrt/vrsqrtps-zen3.edn` (641620307 on `mlir2-rsqrt`, sha256 76e996c9...543d; merged here as 7a1fa009c): family 25,
+model 1, stepping 1, microcode 0xa0011d1; k 12 for both exponent parities (2 x 4096 entries, inline hex); the exponent rule over
+fields 1-254, 0 differing; 33 special rows and 15 under DAZ and FTZ (the same outputs); the model swept equal to the CPU over all
+2^32 inputs (0 differ, 4.7 s); rsqrtrec exit 0.
+
+**The port, the record's model exactly** (doc/asm/AMD64.md §11):
+- `go/arbace/x86i/rsqrt_table.ae`: generated by `test/mlir/rsqrt/table.ae` (`go REC OUT`: the record's hex per parity, the rules as
+  constants, the record's CPU and date; a record of another model refused) into Go, converted to forms by repr/go's reader;
+  `table.ae check REC FORMS` holds the forms' strings and constants to the record (equal).
+- `x86i.Rsqrt32` (`sem_rsqrt.ae`): a positive normal (exponent field e, mantissa m) gives T[p][m >> 11] with p = (e - 127) & 1, its
+  exponent field moved by -(e - 127 - p) / 2; a NaN `x | 0x400000`; +0 and the positive denormals 7f800000, -0 and the negative
+  denormals ff800000, +inf 0, -inf and every negative normal ffc00000 (the record's `:rules`, its denormals `as-zero`). The family
+  `rsqrt`: RSQRTPS, RSQRTSS, VRSQRTPS (VEX.128, VEX.256) and VRSQRTSS, register and memory forms; no MXCSR flag; a rounding mode
+  other than nearest (not recorded) SIGILL.
+- mliri: `x86.avx.rsqrt` (X86.td's RsqrtOp, :427-441: llvm.x86.avx.rsqrt.ps.256) is `rsqrtLane` per element, `x86i.Rsqrt32`
+  (`ops_x86.ae`); m2g's case is the same code (`bin/repr-mlir eval m2g gen`: 472 cases, 471 before). rsqrt.mlir#1 prints
+  `( 2.82812, 1.99976, 1.41406, 0.999878, 0.707031, 0.499939, 0.353516, 0.249969 )`, which its CHECK's regex takes.
+- `:target-intrinsics` (`test/mlir/divergences-eval.edn`) holds no row; kept, as the emptied classes are.
+
+**Controls:** `rsqrt-exact` (`test/mlir/controls-eval.edn`, `:driver-flags ["--rsqrt-exact"]`: the driver's `x86.avx.rsqrt` the
+correctly rounded 1/sqrt, `( 2.82843, 2, 1.41421, 1, 0.707107, 0.5, 0.353553, 0.25 )`) must fail rsqrt.mlir#1, and does, at eval
+and at AOT; x86i's `inject-rsqrt-table` (a table bit flipped, `X86I_INJECT=rsqrt:table`) and `inject-rsqrt-rsqrt-xmm` must fail
+`test/asm/x86i/rsqrt.s`, and do.
+
+**The runner's object file (633-D26 (a), the user 2026-12-09):** our JIT's object file is Go's: simple.mlir#13 and #18's
+`-dump-object-file` writes the run's C translated by cf2g and compiled by TamaGo's go (the package's archive), the program linked
+from it run and judged too, the `ls` RUN lines judged; `:object-file` closed (doc/mlir/RUNNER.md, "The object file"; 14ca0f8b2).
+
+### 17.1 Results
+
+On 9c1bd9a87 (11ec6dad9 merged with mlir2-1208 074c22a0f), the records from whole runs, then the plain runs on them, one at a
+time through the guard, each exit 0 (`.tmp/n/chain15.tsv`, times from the clock):
+- `eval --record` (12:22:19Z to 12:25:29Z) and `eval --aot --record` (12:25:29Z to 12:30:56Z): the one row that moved in both,
+  rsqrt.mlir#1, `:fail` (`:target-intrinsics`) to `:pass`; the 13 runtime-verification AOT digests already 074c22a0f's.
+- `eval` (12:30:56Z to 12:35:35Z): 296 files, 639 runs, **629 pass**, 10 fail; beside 296 of 296; floats 41 of 41; 92 controls ok
+  (`rsqrt-exact` among them). The fails by class: `:pin-rejects` 7 (n/a), `:pipeline-representation` 1, `:undefined-contents` 1,
+  `:transform-not-preserving` 1.
+- `eval --aot` (12:35:35Z to 12:40:26Z): 732 programs cached, 639 runs, **629 pass**, 10 fail, each as eval's; 27,011 ops in
+  compiled regions, 26,825 running their case compiled, 186 their own exec; 107 controls ok (`eval:rsqrt-exact` at AOT among them).
+- `eval --aot --essential` (12:40:26Z to 12:41:48Z): 86 files, 161 runs, 160 pass, 1 fail; 95 controls ok, 12 left (their
+  subjects outside the subset).
+- `synth eval` (12:41:48Z to 12:44:01Z): 566 of 566; 25 controls ok. `synth eval --aot` (12:44:01Z to 13:10:33Z): 570 programs
+  built, 566 of 566; 18 controls ok.
+- `runner check` (13:10:33Z to 13:12:21Z): 18 files, 35 runs, OK; 13 controls ok (`no-dump-object`, `positive-dump-object` among
+  them), on the records of 14ca0f8b2, which the merge did not move.
+## 18. As built: the math passes and the shared greedy driver (queue 633, D-math)
 
 The runner's two by-design classes `:math-approximation` and `:math-expansion` held two runs whose CHECK lines print the values
 of MLIR's own approximations and expansions, which mliri, computing each math op as the function itself, did not give. They are
@@ -1360,7 +1499,7 @@ line's first passes, on the root or on each `func.func` of a `-pass-pipeline`'s 
 `x86.avx.rsqrt` is VRSQRTPS's own approximation), so X86/math-polynomial-approx-avx2.mlir#1 keeps its pass skipped and passes as
 before.
 
-### 16.1 Results
+### 18.1 Results
 
 - IR level, `bin/repr-mlir eval passes` (`test/mlir/math_passes_check.ae`, `test/mlir/math-passes.edn`): the pin's
   Dialect/Math/polynomial-approximation.mlir (CHECK and AVX2) and expand-math.mlir (CHECK, and CHECK-FILTER with `ops=tanh,tan`,
@@ -1376,7 +1515,7 @@ before.
   regenerated (`reap-rows --check`: 0 unclassified, 2 of 2 controls).
 - eval: no file of `mliri-files.txt` runs a math pass, so its rows cannot move (`bin/repr-mlir eval` below).
 
-### 16.2 Left (owed work, not by design)
+### 18.2 Left (owed work, not by design)
 
 The coordinator's answers of 2026-12-09: refusing by name is right, folding silently or wrongly never; what is refused is owed.
 - math's folders whose values are libm's (MathOps.cpp: `constFoldUnaryOp` over `std::` functions, absf, ceil, copysign, cos, sin,

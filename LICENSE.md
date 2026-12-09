@@ -2715,7 +2715,7 @@ covers what.
   isDenormal) and `mlir/lib/ExecutionEngine/APFloatWrappers.cpp` (printApFloat's `%lg`); no code copied. Under the Apache License
   2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
 - `arbace/mlir/greedy.ae`, `arbace/mlir/fold.ae`, `arbace/mlir/math_approx.ae` and `arbace/mlir/math_expand.ae` (the shared greedy
-  driver, the folds and the math passes, doc/mlir/MLIRI.md §16; queue 633, D-math, the driver built from track L's port of
+  driver, the folds and the math passes, doc/mlir/MLIRI.md §18; queue 633, D-math, the driver built from track L's port of
   7b83bcd66): written after the same pin, `greedy.ae` ports `mlir/lib/Transforms/Utils/GreedyPatternRewriteDriver.cpp`,
   `mlir/lib/Transforms/Utils/FoldUtils.cpp` (OperationFolder's tryToFold, insertKnownConstant), `mlir/lib/Rewrite/PatternApplicator.cpp`,
   `mlir/lib/Transforms/Utils/RegionUtils.cpp` (simplifyRegions' dead code erasure and block merging), `mlir/lib/IR/Operation.cpp`'s
