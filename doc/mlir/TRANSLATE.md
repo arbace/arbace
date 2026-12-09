@@ -1717,6 +1717,33 @@ unclassed row.
   (nvvm/barrier.mlir, `:other-tools`).
 - `--record --judge` exited 0, with 0 unclassed and 155 of 155 controls holding. Every type block equals llvm-dis's (712).
 
+## Q8's fifth item: the ten unchecked rows (a report, 2026-12-09)
+
+The coordinator's item 5: what would check the ten `:unchecked` rows (class `:no-check-lines`). Nothing was invented and
+nothing recorded; each row's file passes under lit.
+
+**Four files whose RUN line has no FileCheck** (`// RUN: mlir-translate -mlir-to-llvmir %s` alone): omptarget-debug-147063,
+omptarget-debug-map-link-loc, omptarget-debug-nowait, omptarget-debug-record-pos. Lit checks only that mlir-translate exits 0,
+and mlir-translate's own end, `llvm::verifyModule` in translateModuleToLLVMIR, is part of that. Here, the file rows (exit 0) and
+the host's llvm-as on the four outputs (the verifier, debug info included) are that check. The files give no reason. The name
+147063 reads as an issue number, so they look like crash regressions with debug info (the git history of the pin is not in the
+tarball). omptarget-debug-record-pos.mlir has three CHECK lines (`CHECK-LABEL: user_code.entry`, a `load ptr`, the
+`#dbg_declare` after it) that no RUN line reads. By hand, the host's FileCheck passes them on our output. That is information
+only: running them would add a pipe the authors did not write.
+
+**Six sections with no CHECK line**, all in files whose CHECK lines run over the whole output:
+- openmp-allocate-directive#0, openmp-simd-linear#0 and openmp-wsloop-linear#0: the header before the file's first `// -----`
+  (comments and the RUN line). Each is an empty module.
+- openmp-llvm#115: the empty chunk after the file's last `// -----`.
+- openmp-llvm#109: a module holding only `omp.requires = #omp<clause_requires reverse_offload|unified_shared_memory>`. Its
+  output is an empty module: the requires flags reach the IR only through offloading entries, and there are none here.
+- llvmir#18: `llvm.mlir.global internal constant @taker_of_address` initialised by `llvm.mlir.addressof @address_taken`.
+
+For all six, lit's checks are the chunk's translation succeeding (pipefail) and its output being part of the whole output that
+the file's CHECK lines read (a CHECK-NOT or CHECK-NEXT of a neighbouring section could see it). The file rows hold both, and the
+outputs pass llvm-as. The files say nothing more about why these sections are unchecked. For four, the reason is where the split
+markers fall. llvmir#18 and openmp-llvm#109 check only that the translation succeeds.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom
