@@ -1253,3 +1253,26 @@ The defaults stay (633-N9 (b)); the row is classed by its cause.
 (`h += 4` made `h += 8`: the second half not summed), `m2g-mutate-x86-compress-pass` (`pass[i]` made `pass[0]`),
 `m2g-mutate-x86-vp2intersect-k2` (k2 never set), `m2g-mutate-view-wide` (vector.store's i128 words swapped). A swap-check control
 whose other run is not in an `--only` list is now left, not an error (it stopped the judge on N11's targeted list).
+
+### 14.1 Results
+
+On `mlir2-N-mliri` 8f40fccb2 (base `mlir2-1208` 60981d63b), 2026-12-09. Targeted first (`--only` the 20 files of X86, the
+128-bit tile and the own view test, 21 runs): eval 08:27:14Z to 08:27:34Z, every non-pass in a class, eval's 4 new controls ok;
+`eval --aot` 08:29:23Z to 08:29:48Z, the 4 m2g controls ok (the compress one first written `pass[i]` made `0`, which left `pass`
+unused: no program built, the control wrong for that reason; made `pass[0]`). Then the whole list on the records of N10:
+`eval` 08:30:54Z to 08:32:16Z and `eval --aot` 08:32:48Z to 08:44:47Z (290 programs built cold for mliri's new key, 0 failed):
+at both levels **296 files, 639 runs, 624 pass**, 15 fail, every non-pass in a class (`:pin-rejects` 7, `:target-intrinsics` 4,
+`:vl-below-svl` 1, `:pipeline-representation`, `:undefined-contents`, `:transform-not-preserving` 1 each), beside 296 of 296,
+floats 41 of 41, every control ok; 28 rows differ from the records, all N11's: 13 X86 runs new (4 pass, 9 fail in a class), their
+13 `:no-runs` file rows gone, view.mlir#12 new (pass), load-store-128-bit-tile.mlir#8's reason (memref.view supported, now its
+out-of-bounds access); no row lost. Recorded: `eval --record` 08:45:06Z to 08:46:03Z, `eval --aot --record` 08:46:07Z to
+08:47:29Z. Then each exit 0 on the records: `eval` 08:47:34Z to 08:48:30Z (86 controls ok), `eval --aot` 08:48:30Z to 08:49:48Z
+(726 cached, 101 controls ok; ops in compiled regions 27,011, 26,818 running their case compiled, 193 their own exec: AMX's ops
+and llvm.inline_asm in failing runs among them), `eval --aot --essential` 08:49:48Z to 08:50:36Z (161 runs, 158 pass). The
+synthetic corpus, for the load and store paths changed: `synth eval` 08:50:52Z to 08:52:13Z, **566 of 566**, 25 controls ok;
+`synth eval --aot` 08:52:13Z to 09:06:05Z, 570 programs built cold into the shared cache (0 failed), **566 of 566**, no op on its
+own exec, 18 controls ok. `bin/repr-mlir eval m2g gen` 469 cases, 0 refused; `eval m2g check` ok with its controls.
+
+Of the 16 rows `:target-intrinsics` held before N11 (load-store-128-bit-tile.mlir#8, LLVMIR/CPU/X86's two runs and 13 X86 files
+without a run): 4 pass (dot, mask-compress, vp2intersect-i32, sparse-dot-product), 7 are `:pin-rejects` and 1 `:vl-below-svl` (by
+design), 4 stay deferred (rsqrt and the three inline-asm runs, 633-N11 (f)).
