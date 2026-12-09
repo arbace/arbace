@@ -35,6 +35,16 @@
 #                         rows), every non-pass in a class of test/jvm/divergences-eval.edn, the negative controls failing
 #   bin/jvmi judge RESULTS...
 #                         the judgment alone, of saved results
+#   bin/jvmi subsets [--check]
+#                         the java corpus's nightly subsets (JVS26 (a)), test/jvm/subsets.edn, made by the gate's rule
+#                         (test/jvm/subsets.ae over gate.subsets); --check: compared, exit 1 when it differs
+#   bin/jvmi night whole [--record] | night rotate [K]
+#                         the night's runs of the java corpus (JVS26 (a), the user's ruling of 2026-12-09), on the executable
+#                         under test (JVMI_EXE: the batch's build) under the host's heavy lock (bin/heavy-lock, HEAVY_MEM_GIB
+#                         18: 6 jobs of 3 GiB): whole, once, the corpus made (make java) and every test run, judged against
+#                         the record (--record writes the java corpus's entry: the run that records it); rotate, every night
+#                         after, the subset and slice K of the rest (default the day's: days since the epoch mod 7), judged
+#                         against the record on the tests it ran (eval.ae --partial). Results in WORK/night-*/
 #   bin/jvmi three-ways [RESULTS] [--decompiled DIR]
 #                         the differential (§7.2): each java test's verdict from its class files (RESULTS, default the last
 #                         check's WORK/java.tsv)
@@ -326,7 +336,36 @@ check() {
   arbace_tool test/jvm/eval.ae $record --corpora "$corpora" "$res"
 }
 
+# night whole [--record] | night rotate [K]: the java corpus's night runs under the heavy lock (JVS26 (a))
+night() {
+  local mode=${1:-} rec="" k list out
+  case $mode in
+    whole) [ "${2:-}" = --record ] && rec=--record
+           out=$work/night-whole; mkdir -p "$out"; list="" ;;
+    rotate) k=${2:-$(( $(date -u +%s) / 86400 % 7 ))}
+            out=$work/night-$k; mkdir -p "$out"; list=$out/list.txt
+            arbace_tool -p "$root/test" test/jvm/subsets.ae night "$k" > "$list" || fail "night: no list"
+            echo "jvmi night: rotate slice $k, $(wc -l < "$list") tests" >&2 ;;
+    *) fail "night whole [--record] | night rotate [K]" ;;
+  esac
+  [ -z "${ARBACE_HEAVY_HELD:-}" ] || fail "night: the heavy lock is held already (run it alone)"
+  export HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-18} ARBACE_MEM_GIB=${JVMI_NIGHT_MEM_GIB:-3}
+  local exe; exe=$(run_exe)
+  echo "jvmi night: $mode on $exe, 6 jobs, under the heavy lock (HEAVY_MEM_GIB $HEAVY_MEM_GIB)" >&2
+  rm -f "$out/results.tsv"
+  "$root/bin/heavy-lock" bash -c '
+    set -e
+    "$1"/bin/jvmi make java ${2:+--list "$2"} --jobs 6
+    "$1"/bin/jvmi run-java "$2" 6 "$3/results.tsv"' _ "$root" "$list" "$out" || fail "night: the run failed ($out)"
+  [ -s "$out/results.tsv" ] || fail "night: no results in $out"
+  if [ "$mode" = whole ]; then arbace_tool test/jvm/eval.ae $rec --corpora java "$out/results.tsv"
+  else arbace_tool test/jvm/eval.ae --partial --corpora java "$out/results.tsv"; fi
+}
+
 case ${1:-} in
+  subsets) shift; if [ "${1:-}" = --check ]; then arbace_tool -p "$root/test" test/jvm/subsets.ae check
+           else arbace_tool -p "$root/test" test/jvm/subsets.ae write; fi ;;
+  night) shift; night "$@" ;;
   run) shift; exe=$(run_exe); ARBACE_PATH=$root exec "$exe" -m arbace.jvm.run "$@" ;;
   make) shift; case ${1:-} in java) shift; make_java "$@" ;; *) fail "make java" ;; esac ;;
   check) shift; check "$@" ;;
