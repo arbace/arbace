@@ -970,6 +970,11 @@ model turned off must fail against its subject's own reference, each with a chec
 - `roundtrip` (19:52:43Z, 121 s, peak 2.59 GB): core tier 8,808 pass, 533 expects-errors, 2 empty-entry-block; conversion 782
   of 785; samples 10 of 10; ok: no row moves (the reader's forms are unchanged; the foreach entry reads nothing the corpus
   writes bare).
+- Where each stage acts (2026-12-09T07:26:24Z, 39 s, peak 1.52 GB; the stock registry, as the judges; `.tmp/e1/e1i/probe-census.ae`,
+  not committed): of the 7,025 sections the reader reads, the resolution rejects 79 (read-samples#9 and the 78 above); the
+  creation's drop changes 3 (inlining#2, and `Dialect/Vector/invalid.mlir` #35 and #111, whose `kind` of another kind mlir-opt's
+  custom parser rejects: expected errors either way); the verifier's side effect 190 (the class's 187, and `Linalg/invalid.mlir`
+  #60, #97, #98, which the verifier rejects: nothing printed).
 
 **DECISION 633-E1-34 (the IR mlir-opt holds, a stage between the read and the print).** What mlir-opt prints is the IR after
 its parse and verifier, so the judges print that, made by the ports that model each stage, in MLIR's order. Options: (a) a stage
