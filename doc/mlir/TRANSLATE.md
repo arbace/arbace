@@ -1153,6 +1153,123 @@ One step's three, as Q4's: 3 new, all 128 controls of the check hold.
 - **Others: 4.** These are the teams reduction a distribute may capture on the host 1, omp.threadprivate 1,
   omp.groupprivate on the host 1, and the program address space 4 (openmp-target-default-as) 1.
 
+## Q7's second step: the GPU reductions (as built, 2026-12-09)
+
+Queue 633, track Q7, branch `mlir2-Q-translate`, on mlir2-1208 063184d1c (392fa9a8a with next 60510e7a9) merged at f3604e291.
+It ports the reductions of a kernel on a GPU, the 10 sections of `:gpu-reductions`, which is gone. Everything is ported at
+the pin:
+- `OMPIRBuilder.cpp`: createReductionsGPU and its helpers, 3102-4891: getGPUThreadID, getGPUWarpSize, getNVPTXWarpID and
+  getNVPTXLaneID, castValueToType, createRuntimeShuffleFunction, shuffleAndStore, emitReductionListCopy,
+  emitInterWarpCopyFunction, emitShuffleAndReduceFunction, generateReductionDescriptor and createReductionDescriptorCopy,
+  emitListToGlobalCopyFunction, emitGlobalToListCopyFunction, emitGlobalToListReduceFunction, createReductionFunction and
+  createReductionsGPU itself (emitListToGlobalReduceFunction, 4050, is not called at the pin); getGridValue (181) for the
+  warp size; finalize's EmitLLVMUsedMetaInfo (the transfer medium in a second `llvm.compiler.used`);
+- `OpenMPToLLVMIRTranslation.cpp`: allocReductionVars' and initReductionVars' shared-memory and cast private copies,
+  collectReductionInfo's data pointer generator (`omp.data_ptr_ptr.body`), allocated type and by-ref element type,
+  createReductionsAndCleanup's createOMPFreeShared, getDistributeCapturingTeamsReduction (2339) with convertOmpTeams' and
+  convertOmpDistribute's halves, getReductionDataSize (8250) with getTypeByteSize;
+- `mlir/lib/Interfaces/DataLayoutInterfaces.cpp` and `LLVMTypes.cpp`: the sizes and ABI alignments of integers, floats,
+  pointers, arrays and literal structs under a module's `dlti.dl_spec` (`arbace.mlir.llvm/mlir-type-size`);
+- `AsmWriter.cpp`: printLLVMNameWithoutPrefix's quotes for a name with a `$`.
+
+### The files
+
+| File | Lines (Q7's first step) | What changed |
+|---|---|---|
+| `arbace/mlir/llvm/ompb.ae` | 5,047 (4,448) | createReductionsGPU and its helpers; createReductions split into the host's and the GPU's; finalize's `llvm.compiler.used`; the device's argument struct freed at the region's exit |
+| `arbace/mlir/llvm/omp.ae` | 3,062 (2,987) | the shared and cast reduction variables, the by-ref fields, createOMPFreeShared after the cleanup, the distribute's capture of a teams reduction, getReductionDataSize; opInSharedDeviceContext of an op that is not the innermost |
+| `arbace/mlir/llvm.ae` | 2,583 (2,533) | `mlir-type-size`, MLIR's DataLayout queries |
+| `arbace/mlir/llvm/writer.ae` | 473 (446) | `$` names quoted |
+
+### What it does
+
+- **The dispatch.** createReductions hands a GPU's reductions to createReductionsGPU (`create-reductions-gpu!`) and the host's
+  to the port Q4 made (`create-reductions-host!`). A function with debug info is still refused there: the reduction
+  function's debug locations are not ported.
+- **The private copies.** In a shared device context (opInSharedDeviceContext of the reduction's op: for a teams reduction
+  that a distribute captures, the teams op, asked with only its own parents) a by-value copy is `__kmpc_alloc_shared`, freed
+  after the cleanup by `__kmpc_free_shared` of the decl's type. Otherwise it is an alloca cast to `ptr`, unnamed. An alloc
+  region's yield is cast likewise (castPhi), and that cast is what the deferred store and the block argument get. A by-ref copy
+  without an alloc region is `__kmpc_alloc_shared` or a plain alloca, not cast.
+- **createReductionsGPU.** The finalize block (`reduce.finalize`), the reduction function
+  (`NAME_omp$reduction$reduction_func`, its allocas hoisted), the `.omp.reduction.red_list`, the shuffle-and-reduce and
+  inter-warp copy functions. A parallel's or loop's reduction calls `__kmpc_nvptx_parallel_reduce_nowait_v2`. A teams
+  reduction builds `struct._globalized_locals_ty`, the list-to-global copy, global-to-list copy and global-to-list reduce
+  functions, the per-thread scratch and list, and calls `__kmpc_gpu_xteam_reduce_nowait`. Its result compared with 1 leads to
+  `.omp.reduction.then`, where the combiners run on `red.value.I` and `red.private.valueI`. The warp size is 64 on AMDGPU
+  when the function's target features hold `+wavefrontsize64`, else 32. The transfer medium,
+  `__openmp_nvptx_data_transfer_temporary_storage`, is a weak `[N x i32]` in address space 3.
+- **The distribute's capture.** A teams reduction whose block arguments are used only inside the teams' one omp.distribute is
+  allocated, initialized and created by that distribute, around createDistribute, with the teams' clause. A debug use of
+  those arguments, which the pin erases then, is refused.
+- **getReductionDataSize.** The kernel environment's last field: the MLIR data layout's size of a literal struct of the decls'
+  types (the by-ref element type when set), when the captured op is or is inside a teams with reductions on a GPU.
+  omptarget-multi-reduction's 24 and the array descriptor's 16 come from it.
+
+### Three finds
+
+- **OuterDeallocBBs is always empty at the pin.** createParallel, createTaskloop, createTask and createDistribute fill it with
+  `OI->OuterDeallocBBs.reserve(N); copy(OuterDeallocBlocks, OI->OuterDeallocBBs.end());` (OMPIRBuilder.cpp:1942-1943,
+  2352-2353, 2705-2706, 11776-11777). `llvm::copy` is `std::copy` to the iterator it is given. Writing past `end()` into the
+  reserved space leaves the size 0. So DeviceSharedMemOutlineInfo always gives the extractor `{ExitBB}`, and
+  `__kmpc_free_shared` of the argument struct lands in the region's exit block right after the call. The port had freed it at
+  the outer deallocation blocks, and that is what made omptarget-device-shared-memory's distribute look like a region with
+  outputs. Four outputs moved their free (omptarget-parallel-llvm, openmp-private-allloca-hoisting, the two atomic control
+  options); their CHECK lines take either place. The `.reloaded` values still use the parameter, which is not empty.
+- **`$` in a name is quoted.** repr/llvm's printer, like LLVM's grammar, takes `$` in a plain name. AsmWriter quotes any name
+  with a character outside letters, digits, `-`, `.` and `_`. omptarget-multi-block-reduction and allocatable_gpu_reduction
+  check `@"{{.*}}$reduction$reduction_func"`. The writer quotes those names in an item's text, outside quoted strings
+  (`asm-quote-names`); repr/llvm is unchanged.
+- **The second `llvm.compiler.used`.** A kernel's exec mode already made one, so finalize's appending global for the transfer
+  medium is named `llvm.compiler.used.1`, as LLVM's symbol table names it.
+
+### The controls
+
+One step's three: 3 new, all 131 controls of the check hold.
+
+| Step | Positive (subject) | `:omp`'s break point | Foreign CHECK lines |
+|---|---|---|---|
+| the GPU reductions | omptarget-multi-reduction#0 | createReductionsGPU's runtime result compared with 0, not 1 (on omptarget-teams-distribute-reduction#0) | omptarget-multi-reduction#0's, on omptarget-teams-reduction#0 |
+
+The broken subject was also translated by hand under `*broken* #{:omp}`. The host's FileCheck stops at the intended line,
+`icmp eq i32 %[[MASTER]], 1`.
+
+### Measured (2026-12-09T10:03Z, mlir2-Q-translate a411a4501: f3604e291 with the step)
+
+**Sections: 707.**
+
+| Result | Count |
+|---|---|
+| pass | 678 |
+| fail | 6, all `:cross-section-checks` as before |
+| unchecked | 10, all `:no-check-lines` as before |
+| refused | 13: omp 12, rocdl 1 |
+
+**Files: 285.** 275 pass, 10 refused.
+
+**The proofs.**
+- Unclassed: 0. The whole run, saved, took 98.1 s under the guard. `--record --judge` recorded it, ran the controls on the
+  tree, exited 0, and all 131 controls hold. The run was made before the broken control's hook was added. That hook changes
+  nothing unless `*broken*` holds `:omp`, and a run of the omp files after it is byte for byte the same.
+- Against Q7's first step's whole run: 21 rows differ. 11 sections and 10 files went from refused to pass: the 10 of
+  `:gpu-reductions` and openmp-teams-distribute-reduction on the host. None is worse.
+- Of the 683 outputs both runs produced, 679 are byte for byte the same. The other 4 differ only in where the argument
+  struct's `__kmpc_free_shared` stands (the first find above).
+- The omp files alone, with the final code: 332 of 358 pass (321 before). Their outputs are byte for byte the whole run's.
+- The host's `llvm-as` (23.1.7) accepts all 694 outputs without a warning.
+- The host's FileCheck (23.1.7) was run by hand on every one of the 678 passing sections, with the first RUN line's
+  prefixes and unused prefixes allowed, as the judge does, and passes all 678. omptarget-teams-distribute-reduction-array-
+  descriptor's two outputs were also checked together against the whole file with lit's FILECHECK_OPTS (`--allow-unused-
+  prefixes=false`), and pass.
+
+**What omp still refuses (12 sections).**
+- **Other device work: 4.** These are omp.groupprivate on the device 2, omp.alloc_shared_mem 1 and a SPIR-V module's
+  runtime calls 1.
+- **O4b's rest: 5.** These are a simd loop's if clause 2, its aligned variables 1, task affinity 1 and a taskloop's
+  collapse 1.
+- **Others: 3.** These are omp.threadprivate 1, omp.groupprivate on the host 1, and the program address space 4
+  (openmp-target-default-as) 1.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom
@@ -1161,7 +1278,8 @@ One step's three, as Q4's: 3 new, all 128 controls of the check hold.
 - No verifier runs on the produced module. MLIR's own verifier errors come from `arbace.mlir.verify` (track M), not here.
 - The data layout's effects reach sizes, alignments, index widths and the folds. A program address space other than 0 is
   refused. The alloca and global address spaces (`A`, `G`) only matter to the OpenMP translation. Q4 refuses an OpenMP value
-  that would need an addrspacecast, except task_reduction's and in_reduction's originals, which it casts as MLIR does. Q5
+  that would need an addrspacecast, except task_reduction's and in_reduction's originals, which it casts as MLIR does (Q7
+  casts a reduction's private copy and an alloc region's yield to `ptr` as allocReductionVars does). Q5
   casts as the pin does: the kernel's arguments (alloca to program address space), the idents, the source location strings,
   the kernel environments and `llvm.compiler.used`'s values (globals to the default target address space). Q6 casts a private
   variable's alloca to the program's address space as allocatePrivateVars does. A declare target variable in another address
@@ -1172,9 +1290,9 @@ One step's three, as Q4's: 3 new, all 128 controls of the check hold.
 1. The other dialects' `LLVMTranslationDialectInterface`s. Q3 ported NVVM, VCIX, GPU (target-independent), ROCDL's module flags,
    Ptr and OpenMP's O1. Q4 ported OpenMP's O2-O4 and O3b's collapse and static chunked schedule. Q5 ported O5's host side,
    the kernel on the device and acc. Still left:
-   - the GPU reductions (`:gpu-reductions`, 10, OMPIRBuilder.cpp:3173-4960), then groupprivate, alloc_shared_mem and
-     SPIR-V's runtime calls on the device (4). Q7 ported the device's parallel, teams, wsloop, distribute, simd and atomics:
-     see "Q7: the kernels' regions on the device";
+   - groupprivate, alloc_shared_mem and SPIR-V's runtime calls on the device (4). Q7 ported the device's parallel, teams,
+     wsloop, distribute, simd and atomics, then the GPU reductions: see "Q7: the kernels' regions on the device" and "Q7's
+     second step: the GPU reductions";
    - O4b's rest (5), threadprivate and groupprivate (2). Q6 ported allocate_dir, cancellation and the declare_target
      globals on the device, then O6 and fixupDebugInfoPostExtraction. See "Q6's second group: O6's loop transformations,
      and debug info in outlined regions", "What omp still refuses".
