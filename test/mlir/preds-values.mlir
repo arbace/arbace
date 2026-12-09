@@ -101,3 +101,31 @@
   %2 = "arm_sme.tile_load"(%m, %i, %i, %p) <{layout = #arm_sme.layout<horizontal>, operandSegmentSizes = array<i32: 1, 2, 1, 0>}> : (memref<?x?xf32>, index, index, f32) -> vector<[4]x[4]xf32>
   "preds.op"() : () -> ()
 }) : () -> ()
+
+// -----
+
+// Queue 633 M7's dialects (tier 2's, item 5): values their predicates' leaves need that neither the tier's sections nor
+// tier 2's of the same dialects (test/mlir/preds-tier2.tsv) hold: signed and unsigned integers, wide vectors, SPIR-V
+// cooperative matrices of more element types, arm tensors with dynamic dimensions, the dialects' types as mlir/test spells
+// them (`!wasmssa.funcref`, `!tosa.mxint8`, `!nvgpu.mbarrier.token`), a sparse encoding, a ptr ordering's value.
+"preds.m7"() {t = [si1, si4, si8, si16, si64, ui1, ui4, i128, vector<5xf32>, vector<7xf32>, vector<1x1x1x1x1x1x1xf32>,
+    vector<1x1x1x1x1x1x1x1xf32>, !spirv.coopmatrix<8x8xf64, Subgroup, MatrixA>,
+    !spirv.coopmatrix<8x8xi16, Subgroup, MatrixA>, !spirv.coopmatrix<8x8xi8, Subgroup, MatrixA>,
+    !spirv.coopmatrix<8x8xbf16, Subgroup, MatrixA>, !spirv.coopmatrix<8x8xf8E4M3FN, Subgroup, MatrixA>,
+    !spirv.coopmatrix<8x8xf8E5M2, Subgroup, MatrixA>, !spirv.arm.tensor<1x1x1x?x?x?xf32>, !spirv.arm.tensor<1x2x3x4x5x6xf32>,
+    !spirv.arm.tensor<?x?x?x?x?x?xf32>, !spirv.arm.tensor<?x?x?xbf16>,
+    !nvgpu.mbarrier.token, !wasmssa.funcref, !wasmssa.externref, !wasmssa<limit[2:]>, tensor<4x32x!tosa.mxint8>,
+    tensor<4x!quant.uniform<i4:f32, 1.0>>],
+  ta = i128, tb = !wasmssa.funcref, tc = !wasmssa.externref, fa = 1.0 : bf16, fb = 1.0 : f16, pa = 6 : i32,
+  sa = #sparse_tensor.encoding<{map = (d0) -> (d0 : compressed)}>, da = dense<1> : !spirv.arm.tensor<5xi32>} : () -> ()
+
+// -----
+
+// Queue 633 M7: SPIR-V ops for the leaves of its dynamic vector access, which the ops built from the palette do not reach
+// (their uniform and one-off typings never pair a vector with its element type). Generic text; they need not verify.
+"preds.m7_ops"() ({
+^bb0(%v: vector<4xf32>, %f: f32, %i: i32):
+  %0 = "spirv.VectorExtractDynamic"(%v, %i) : (vector<4xf32>, i32) -> f32
+  %1 = "spirv.VectorInsertDynamic"(%v, %f, %i) : (vector<4xf32>, f32, i32) -> vector<4xf32>
+  "preds.op"() : () -> ()
+}) : () -> ()

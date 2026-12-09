@@ -160,12 +160,16 @@
     :else t))
 
 (defn type-text
-  "A type as a diagnostic prints it, without its quotes."
+  "A type as a diagnostic prints it, without its quotes. A type holding a SPIR-V type (opaque in the forms) by
+  arbace.mlir.verify/diag-type-str, SPIRVDialect's printType (queue 633 M7: `!spirv.array<4 x f32>` where the forms keep
+  `!spirv.array<4xf32>` as written)."
   ^String [t]
+  (if (some #(and (seq? %) (= 'opaque-type (first %)) (= "spirv" (second %))) (tree-seq coll? seq t))
+    ((requiring-resolve 'arbace.mlir.verify/diag-type-str) t)
   (let [t (canonical-type t)
         maps (filter #(contains? '#{affine-map affine-set} (head %)) (tree-seq coll? seq t))]
     (reduce (fn [^String s m] (str/replace s (p/attr-str m) (as/attr-text m)))
-            (asm/type-text t) (distinct maps))))
+            (asm/type-text t) (distinct maps)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; The groups (getODS{Operand,Result}IndexAndLength, OpDefinitionsGen.cpp's generateValueRangeStartAndEnd)
@@ -477,6 +481,25 @@
        forms)
       @found)))
 
+(defn- ancestors-of
+  "The names of the ops around the op in the section's forms (asm/*verify-forms*, the op by identity), nearest first: the
+  implicit builtin.module last when the section is not one builtin.module (mlir/include/mlir/Parser/Parser.h,
+  constructContainerOpForParserIfNecessary), or nil when the op is not there (a predicate that asks is then refused;
+  queue 633 M7: SPIR-V's InModuleScope, isDirectInModuleLikeOp($_op.getParentOp()))."
+  [form]
+  (when-let [forms asm/*verify-forms*]
+    (let [found (volatile! nil)
+          tops (filter #(and (seq? %) (= 'op (first %))) forms)
+          top (if (and (= 1 (count tops)) (= "builtin.module" (op-name (first tops)))) [] ["builtin.module"])]
+      ((fn walk [ops path]
+         (doseq [o ops :while (nil? @found) :when (and (seq? o) (= 'op (first o)))]
+           (if (identical? form o)
+             (vreset! found path)
+             (doseq [r (asm/op-regions o) b (rest r) :while (nil? @found)]
+               (walk (drop 3 b) (into [(op-name o)] path))))))
+       forms top)
+      @found)))
+
 (defn- check-successors
   "genSuccessorVerifier: each successor of a group with a predicate (CodeGenHelpers.cpp:241-250's message). `form` the op
   as the section holds it: a predicate's `($_op).getBlock()` is its block there (queue 633 M4)."
@@ -533,7 +556,7 @@
                    (check-values op ods-op o "operand" (:operands ods-op) (first gs) ins)
                    (check-values op ods-op o "result" (:results ods-op) (second gs) outs)
                    (when (some #(= :pred (:kind %)) (:traits ods-op))
-                     (check-pred-traits op ods-op (op-view ods-op op o ins outs gs)))
+                     (check-pred-traits op ods-op (assoc (op-view ods-op op o ins outs gs) :parents (delay (ancestors-of form)))))
                    (check-regions op ods-op o)
                    (check-successors op ods-op o form)))))))))
 

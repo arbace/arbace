@@ -553,6 +553,45 @@ for byte, its controls failing; `diag test` 138 of 138; `corpus classify` ok, it
 re-recorded at a3a48afbb); `oracle judge` and `oracle judge --canonical` ok, 7,523 sections: 5,983 pass, 1,540
 expected-error, their controls failing (12:58:55Z-13:01:49Z, on the coordinator's oracle results and bundles).
 
+### Tier 2, M7 item 5 (queue 633 M): the predicate table over tier 2's eighteen dialects; on `mlir2-M-verify` at 9b7ae06af
+
+The coordinator's item 5, stopped at its first proven point (2026-12-09): mlir/preds.edn widened to the eighteen dialects
+whose sections the ODS half refused out of tier (PREDS.md §10). Tier 2 enters no cell: measured on the dialects the change
+can move, E1k's diag list's 4,204 `Dialect/<D>/` rows of SPIRV, Tosa, AMDGPU, XeGPU, EmitC, SparseTensor, Quant, NVGPU,
+SMT, IRDL, PDL, Shape, X86, WasmSSA, Ptr, Async, ArmSVE and PDLInterp (`.tmp/t2/diag-t2.sh`, the check's judge, nothing
+recorded; 15:59:18Z-16:02:56Z, 218 s, 1.89 GiB), against the merge's measure (b22c9de16) on the same rows:
+
+| tier 2, the 18 dialects | merged (b22c9de16) | item 5 |
+|---|---|---|
+| diag, valid: pass / fail | 1,589 / 1 | 1,589 / 1 |
+| diag, expects: pass / fail / refused / left | 392 / 340 / 1,201 / 681 | 681 / 1,228 / 54 / 651 |
+
+No valid row moves (the one failing is test-cmath #0, P7's `--irdl-file`). Expects: 255 refused to pass (spirv 163, emitc
+24, amdgpu 16, sparse_tensor 14, tosa 9, xegpu 9, arm_sve 8, quant 5, smt 3, x86 2, async 1, nvgpu 1), 30 left to pass (tosa
+24, spirv 6), 4 fail to pass (EmitC's #48, #50, #65, #84: 633-M28's verifiers, read now past the ODS half); 892 refused to
+fail, the ODS half passing them and their expected diagnostic a C++ verifier's not ported (spirv 241, tosa 195, amdgpu 94,
+xegpu 85, emitc 74, sparse_tensor 44, nvgpu 31, irdl 25, shape 25, smt 24, pdl 21, x86 15, wasmssa 9, ptr 6, pdl_interp 2,
+async 1: owed, the split's rows). Left refused, 54: quant's dcast, qcast and scast 30 (the `:unbound` wrappers, PREDS.md
+§10), tosa's cast and const 13 and pdl's operands, range, types and pdl_interp's create_range 4 (`:eval`: a value the
+vocabulary does not take), spirv.ARM.Graph 7 (`:unknown-class` GraphType).
+
+The measure found two translator bugs first (the first run, 15:17:45Z-15:21:52Z: 178 valid rows pass to fail): a
+DenseArrayAttr's `size()` compiled to the form's length (Tosa's `kernel`, `pad`, `dilation`, `out_pad`, 45 rows; latent in the
+core's `DenseArrayCount<3>`) and the ODS dialect types with ShapedTypeInterface not shaped at runtime for getElementTypeOrSelf
+(XeGPU's AllElementTypesMatch over a tensor_desc or mem_desc, 133 rows). Both fixed (PREDS.md §10); the cases show it, the
+valid `xegpu.load_nd` of `Dialect/XeGPU/array-len-op-unit.mlir#0` its leaf's positive where it was its negative.
+
+The core does not move: `diag check --verify expects valid` 2,265 pass, 0 fail, 0 refused, 458 left, valid 4,707 of 4,707
+(valid's "with an op the ODS half refused" 7 to 1), ok, every control failing as it
+must (15:53:40Z-15:59:12Z); `diag test` 149 of 149 (its cases on the table: `ods-after-refusal`'s out-of-tier op mpi's
+comm_rank, x86's now in the table; ten M7 cases and `tier2-smt-eq-control` without `:after-refusal`, their ops' ODS checks
+evaluated now; `shaped-opaque-type` refused by SameOperandsShape alone, EmitC's array shaped in the table). `verify-ods
+check`, 0 false positives and every control failing, moves its shared record (test/mlir/verify-ods-results.edn, the
+coordinator's to re-record on the merged tree, not recorded here): B/clean 5,483 to 5,492, B/clean-with-refusals 11 to 2,
+B2/clean 1,045 to 1,048, B2/clean-with-refusals 3 to 0, the refusals B/out-of-tier 10 and B2/out-of-tier 3 to none and
+B/unbound 1 (Target/LLVMIR/arm-sve.mlir#0's svbool intrinsics), the refusing dialects async, nvgpu, ptr, shape, spirv, tosa
+and x86 gone (arm_sve 1 and bufferization 1 left).
+
 ## Decisions
 
 **DECISION 633-M1 (the verify hook is opt-in).** `arbace.mlir.verify` sets `asm/verify-hook` only when `(v/install-verify-hook!)`
@@ -889,6 +928,26 @@ canonical-expects` with its two controls, `run-cases.edn`'s stdin-file and stdin
 run-case-stdin-file-vs-other, the 10 `m7-ptr-*` (8 errors, 2 valid controls). Alternatives: registering spirv_types as
 SPIR-V's type parser (it moves the read records, D's; left), WithPDLPatternsOp::verify with ops-invalid #12 (one section,
 left).
+
+**DECISION 633-M28 (EmitC's C++ verifiers).** The coordinator's item (A), 2026-12-09: `Dialect/EmitC/invalid_ops.mlir` #48,
+#50, #65 and #84 read since E1k and failed on EmitC's C++ verifiers. `ops/verify_emitc.ae` ports FuncOp::verify
+(EmitC.cpp:826-838: an lvalue argument, more than one result, an array result), ReturnOp::verify (:845-862: the operand count
+against the enclosing emitc.func's results, `'emitc.return' op has N operands, but enclosing function (@F) returns M`; the
+type, emitError's bare message, the types quoted as Diagnostic prints a Type), GlobalOp::verify (:1423-1460: the type
+isSupportedEmitCType, an elements initial value against getInitializerTypeForGlobal's tensor of an array's shape, an integer
+or float initial value's type, static and extern together) and FieldOp::verify (:1713-1726: the type, the parent an
+emitc.class, a non-empty name), over `arbace/mlir/emitc_types.ae`, isSupportedEmitCType, isSupportedIntegerType,
+isIntegerIndexOrOpaqueType, isSupportedFloatType and isPointerWideType (:62-131), which the ODS table's predicates share
+(633-M29). An emitc.array or emitc.ptr body the port cannot read gives no judgment (no error, no pass of its own). Cases: 11
+`m7-emitc-*` in verify_unit.ae, 6 errors and 5 valid controls (the generic form for the initial value's type, which the custom
+syntax types by the global's). Tier 2's EmitC sections (294 on the merged lists): #48, #50, #65, #84 pass, and #47, #49,
+#51, which the ODS half refused, pass; valid 90 of 90. Left, listed: the other C++ verifiers of EmitC (AddressOfOp, AddOp,
+AssignOp, CallOpaqueOp's `index argument is out of range` and `callee must not be empty` (#4, #6), MemberCallOpaqueOp,
+ConstantOp, DereferenceOp, ExpressionOp, ForOp::verifyRegions, CallOp's, DeclareFuncOp's (#54), GetGlobalOp's and
+GetFieldOp's verifySymbolUses, LiteralOp, MemberOp, SubOp, VariableOp, YieldOp, SubscriptOp, VerbatimOp, SwitchOp, DoOp),
+E1k's other C++ ops' (pdl_interp.func, shape.func and shape.function_library, test.with_bounds_region and
+test.conversion_func_op: no tier-2 row expects their diagnostics), and `Dialect/EmitC/invalid_types.mlir` #2-#10, whose
+errors are EmitCTypes.cpp's type parser's and verifiers' (the reader's).
 
 ## 23.1.7 against the pin
 

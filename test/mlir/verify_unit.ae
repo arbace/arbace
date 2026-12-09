@@ -134,9 +134,9 @@
     :text "func.func @f(%a: i32) {\n  %0 = \"arith.cmpi\"(%a, %a) <{predicate = \"x\"}> : (i32, i32) -> i1\n  return\n}\n"
     :want [[:error 2 8 "invalid properties {predicate = \"x\"} for op arith.cmpi: Invalid attribute `predicate` in property conversion: \"x\""]]}
    {:name "ods-after-refusal"
-    ;; an op of a dialect outside the predicate table (x86's; rocdl's until queue 633's M3, which gives its op MLIR's error
-    ;; now: Dialect/LLVMIR/rocdl-cache-policy-invalid.mlir#0; arm_neon's until M4)
-    :text "func.func @f(%v : vector<16xf32>, %i : i16, %k : i32, %a : f64) {\n  %0 = x86.avx512.mask.rndscale %v, %k, %v, %i, %k : vector<16xf32>\n  %1 = arith.addi %a, %a : f64\n  return\n}\n"
+    ;; an op of a dialect outside the predicate table (mpi's; rocdl's until queue 633's M3, which gives its op MLIR's error
+    ;; now: Dialect/LLVMIR/rocdl-cache-policy-invalid.mlir#0; arm_neon's until M4; x86's until M7's item 5)
+    :text "func.func @f(%c : !mpi.comm, %a : f64) {\n  %0 = mpi.comm_rank(%c) : i32\n  %1 = arith.addi %a, %a : f64\n  return\n}\n"
     :want [[:error 3 8 "'arith.addi' op operand #0 must be signless-non-zero-bitwidth-integer-like, but got 'f64'" :after-refusal]]
     :want-refusals [:out-of-tier]}
    {:name "name-shadowing" :opts U :prep (partial as-custom "test.isolated_region")
@@ -157,7 +157,9 @@
     :want-refusals [:eval]}
    {:name "shaped-opaque-type"
     :text "func.func @f(%a: !emitc.array<4xf32>, %b: !emitc.array<3xf32>) {\n  \"test.same_operand_shape\"(%a, %b) : (!emitc.array<4xf32>, !emitc.array<3xf32>) -> ()\n  return\n}\n"
-    :want [] :want-refusals [:eval :opaque-type]}
+    ;; the operands' ODS constraint reads EmitC's array shape since M7's item 5 (arbace.mlir.preds/shaped-parts: no :eval
+    ;; refusal); SameOperandsShape's structural check still refuses the opaque form
+    :want [] :want-refusals [:opaque-type]}
    {:name "ods-inherent-attrs-at-dict"
     :text "func.func @f(%b: memref<16xf32>, %i: vector<16xi32>, %m: vector<16xi1>, %p: vector<16xf32>, %c0: index) {\n  %0 = vector.gather %b[%c0][%i], %m, %p\n    { alignment = 0 } : memref<16xf32>, vector<16xi32>, vector<16xi1>, vector<16xf32> into vector<16xf32>\n  return\n}\n"
     :want [[:error 3 5 "'vector.gather' op attribute 'alignment' failed to satisfy constraint: 64-bit signless integer attribute whose value is positive and whose value is a power of two > 0"]]}
@@ -309,7 +311,7 @@
    ;; does; its verifier rejects it
    {:name "tier2-smt-eq" :text "func.func @f(%a: !smt.bool) {\n  %0 = smt.eq %a, %a : !smt.bool\n  %1 = smt.distinct %a, %a, %a : !smt.bool\n  return\n}\n" :want []}
    {:name "tier2-smt-eq-control" :text "func.func @f() {\n  smt.eq : !smt.bool\n  return\n}\n"
-    :want [[:error 2 3 "'smt.eq' op 'inputs' must have at least size 2, but got 0" :after-refusal]]}
+    :want [[:error 2 3 "'smt.eq' op 'inputs' must have at least size 2, but got 0"]]}
    ;; queue 633 M7: the C++ verifiers tier 2 lacked: SMT's SolverOp and CheckOp verifyRegions, the transform SMT extension's
    ;; ConstrainParamsOp::verify, PossibleTopLevelTransformOpTrait (the test extension's C++ op and transform.sequence)
    {:name "m7-smt-solver-args" :opts U
@@ -365,31 +367,31 @@
    ;; ordering, an alignment, a type LLVM cannot load from its memory space; #ptr.generic_space takes any type
    {:name "m7-ptr-load-syncscope"
     :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = \"ptr.load\"(%p) <{syncscope = \"workgroup\"}> : (!ptr.ptr<#llvm.address_space<0>>) -> i32\n  return\n}\n"
-    :want [[:error 2 8 "'ptr.load' op expected syncscope to be null for non-atomic access" :after-refusal]]}
+    :want [[:error 2 8 "'ptr.load' op expected syncscope to be null for non-atomic access"]]}
    {:name "m7-ptr-load-syncscope-control"
     :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = ptr.load %p atomic syncscope(\"workgroup\") monotonic alignment = 4 : !ptr.ptr<#llvm.address_space<0>> -> i32\n  return\n}\n"
     :want []}
    {:name "m7-ptr-store-syncscope"
     :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  \"ptr.store\"(%v, %p) <{syncscope = \"workgroup\"}> : (i32, !ptr.ptr<#llvm.address_space<0>>) -> ()\n  return\n}\n"
-    :want [[:error 2 3 "'ptr.store' op expected syncscope to be null for non-atomic access" :after-refusal]]}
+    :want [[:error 2 3 "'ptr.store' op expected syncscope to be null for non-atomic access"]]}
    {:name "m7-ptr-store-acquire"
     :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  ptr.store %v, %p atomic acquire alignment = 4 : i32, !ptr.ptr<#llvm.address_space<0>>\n  return\n}\n"
-    :want [[:error 2 3 "'ptr.store' op unsupported ordering 'acquire'" :after-refusal]]}
+    :want [[:error 2 3 "'ptr.store' op unsupported ordering 'acquire'"]]}
    {:name "m7-ptr-load-release"
     :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = ptr.load %p atomic release alignment = 4 : !ptr.ptr<#llvm.address_space<0>> -> i32\n  return\n}\n"
-    :want [[:error 2 8 "'ptr.load' op unsupported ordering 'release'" :after-refusal]]}
+    :want [[:error 2 8 "'ptr.load' op unsupported ordering 'release'"]]}
    {:name "m7-ptr-load-no-alignment"
     :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = ptr.load %p atomic monotonic : !ptr.ptr<#llvm.address_space<0>> -> i32\n  return\n}\n"
-    :want [[:error 2 8 "'ptr.load' op expected alignment for atomic access" :after-refusal]]}
+    :want [[:error 2 8 "'ptr.load' op expected alignment for atomic access"]]}
    {:name "m7-ptr-load-alignment"
     :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = ptr.load %p alignment = 3 : !ptr.ptr<#llvm.address_space<0>> -> i32\n  return\n}\n"
-    :want [[:error 2 8 "alignment must be a power of 2" :after-refusal]]}
+    :want [[:error 2 8 "alignment must be a power of 2"]]}
    {:name "m7-ptr-load-atomic-type"
     :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = ptr.load %p atomic monotonic alignment = 4 : !ptr.ptr<#llvm.address_space<0>> -> i7\n  return\n}\n"
-    :want [[:error 2 8 "unsupported type i7 for atomic access" :after-refusal]]}
+    :want [[:error 2 8 "unsupported type i7 for atomic access"]]}
    {:name "m7-ptr-load-type"
     :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = ptr.load %p : !ptr.ptr<#llvm.address_space<0>> -> tensor<2xi32>\n  return\n}\n"
-    :want [[:error 2 8 "type must be LLVM type with size, but got tensor<2xi32>" :after-refusal]]}
+    :want [[:error 2 8 "type must be LLVM type with size, but got tensor<2xi32>"]]}
    {:name "m7-ptr-load-type-generic-space"
     :text "func.func @f(%p: !ptr.ptr<#ptr.generic_space>) {\n  %0 = ptr.load %p : !ptr.ptr<#ptr.generic_space> -> tensor<2xi32>\n  return\n}\n"
     :want []}
@@ -399,7 +401,7 @@
     :want [[:error 3 3 "'emitc.return' op has 0 operands, but enclosing function (@resulterror) returns 1"]]}
    {:name "m7-emitc-return-type"
     :text "emitc.func @f(%a: i32) -> f32 {\n  emitc.return %a : i32\n}\n"
-    :want [[:error 2 3 "type of the return operand ('i32') doesn't match function result type ('f32') in function @f" :after-refusal]]}
+    :want [[:error 2 3 "type of the return operand ('i32') doesn't match function result type ('f32') in function @f"]]}
    {:name "m7-emitc-return-control"
     :text "emitc.func @f(%a: i32) -> i32 {\n  emitc.return %a : i32\n}\n"
     :want []}
@@ -417,7 +419,7 @@
     :want [[:error 1 1 "'emitc.global' op cannot have both static and extern specifiers"]]}
    {:name "m7-emitc-global-init-type"
     :text "\"emitc.global\"() <{sym_name = \"g\", type = i32, initial_value = 5 : i16}> : () -> ()\n"
-    :want [[:error 1 1 "'emitc.global' op initial value expected to be of type 'i32', but was of type 'i16'" :after-refusal]]}
+    :want [[:error 1 1 "'emitc.global' op initial value expected to be of type 'i32', but was of type 'i16'"]]}
    {:name "m7-emitc-global-control"
     :text "emitc.global static @g : !emitc.array<2xi32> = dense<[1, 2]>\n"
     :want []}
