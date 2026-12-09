@@ -23,7 +23,7 @@
 
   *broken*: the negative controls' knob (test/mlir/controls-ops-p.edn's :names-broken), a set of rules each of which must
   make its case fail: :undeclared (finalize's check skipped), :redefinition (a definition replaces a definition), :types
-  (no type compared), :result-number (no result number checked), :undefined-blocks (a region's blocks referenced and never
+  (no type compared), :spellings (two spellings MLIR may unique to one type told apart: no may-be-one?), :result-number (no result number checked), :undefined-blocks (a region's blocks referenced and never
   defined let pass), :block-redefinition (a block defined twice let pass), :entry-args (no entry argument checked), :notes (no note attached), :scopes (a region's definitions kept past its end, the isolated scope none)."
   (:require [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.print :as pr])
@@ -32,6 +32,10 @@
 (set! *warn-on-reflection* true)
 
 (def ^:dynamic *broken* "The negative controls' knob (see the namespace's doc): empty but in the controls." #{})
+
+(def knobs
+  "Every rule of *broken*: bound to it, the reader resolves no name (held-ir's :resolve model off, the oracle judges' control)."
+  #{:undeclared :redefinition :types :spellings :result-number :undefined-blocks :block-redefinition :entry-args :notes :scopes})
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; types as MLIR uniques them
@@ -79,12 +83,70 @@
 
 (defn- type-text ^String [t] (try (pr/type-str t) (catch Exception _ (pr-str t))))
 
+(defn- float-value
+  "A `(float S T)` form's value, nil when its spelling is no decimal (a hexadecimal bit pattern, inf, nan: compared as spelled)."
+  [x]
+  (let [^String s (second x)]
+    (when (and (string? s) (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" s)) (Double/parseDouble s))))
+
+(defn- squeeze ^String [^String s] (.replaceAll s "\\s+" ""))
+
+(declare may-be-one?)
+
+(defn- opaque-may-be-one?
+  "An opaque type or attribute (`(opaque-type D BODY)`: a dialect whose type parser no port has, its body as written) against
+  another: one when their bodies are the same but for whitespace; when a body names another type or attribute (`!`, `#`: an
+  alias, a nested dialect's type, which MLIR uniques and the text does not show), or the other is the same dialect's parsed
+  form, MLIR may unique them to one: not told apart; a builtin type, another dialect's, another mnemonic: two types."
+  [x y]
+  (let [ox (and (seq? x) (contains? '#{opaque-type opaque-attr} (first x)))
+        oy (and (seq? y) (contains? '#{opaque-type opaque-attr} (first y)))
+        dialect (fn [z] (when (and (seq? z) (contains? '#{opaque-type opaque-attr dialect-type dialect-attr} (first z))) (second z)))
+        mnemonic (fn [^String b] (let [i (.indexOf b "<")] (squeeze (if (neg? i) b (subs b 0 i)))))]
+    (cond (not= (dialect x) (dialect y)) false
+          (not (and ox oy)) true
+          :else (let [^String bx (nth x 2) ^String by (nth y 2)]
+                  (or (= (squeeze bx) (squeeze by))
+                      (and (= (mnemonic bx) (mnemonic by))
+                           (boolean (or (re-find #"[!#]" bx) (re-find #"[!#]" by)))))))))
+
+(defn- may-be-one?
+  "Whether two canonical forms may be one uniqued MLIR object: equal; floats of one value (`1.0`, `1.000000e+00`: a double
+  parameter); a dialect's parsed type or attribute whose parameters agree where both write them (a parameter one leaves out
+  may be its default, which MLIR's builder fills in: xegpu.tensor_desc's encoding); an opaque one as opaque-may-be-one?;
+  else the same head and arguments, each may-be-one?."
+  [x y]
+  (cond
+    (= x y) true
+    (and (seq? x) (seq? y))
+    (let [hx (first x) hy (first y)]
+      (cond
+        (and (= 'float hx) (= 'float hy))
+        (let [vx (float-value x) vy (float-value y)]
+          (and (= (nth x 2 nil) (nth y 2 nil)) (some? vx) (some? vy) (== (double vx) (double vy))))
+        (or (contains? '#{opaque-type opaque-attr} hx) (contains? '#{opaque-type opaque-attr} hy)) (opaque-may-be-one? x y)
+        (and (contains? '#{dialect-type dialect-attr} hx) (= hx hy))
+        (and (= (nth x 1 nil) (nth y 1 nil)) (= (nth x 2 nil) (nth y 2 nil))
+             (let [px (nth x 3 nil) py (nth y 3 nil)]
+               (if (and (map? px) (map? py))
+                 (every? (fn [[k v]] (or (not (contains? py k)) (may-be-one? v (get py k)))) px)
+                 (and (= (count x) (count y)) (every? true? (map may-be-one? (drop 3 x) (drop 3 y)))))))
+        :else (and (= hx hy) (= (count x) (count y)) (every? true? (map may-be-one? (rest x) (rest y))))))
+    (and (vector? x) (vector? y)) (and (= (count x) (count y)) (every? true? (map may-be-one? x y)))
+    (and (map? x) (map? y)) (and (= (set (keys x)) (set (keys y))) (every? (fn [[k v]] (may-be-one? v (get y k))) x))
+    :else false))
+
 (defn- same-type?
-  "Whether the types `a` and `b` are one MLIR type: the same form, else the same once their aliases are followed and MLIR's
-  uniqued spellings made one, else the same canonical print; a type a port does not know (nil) is any type."
+  "Whether the types `a` and `b` may be one MLIR type (Type's uniqued pointer, which the forms do not have): the same form,
+  else the same once their aliases are followed and MLIR's uniqued spellings made one, else the same canonical print, else
+  forms that may-be-one? (spellings the forms keep and MLIR uniques: a float parameter's, an opaque body's whitespace, a
+  parameter left to its default); a type a port does not know (nil) is any type. Two types are told apart only when they are
+  surely two: a valid section never refused for a spelling."
   [st a b]
-  (or (contains? *broken* :types) (nil? a) (nil? b) (= a b)
-      (let [ca (canon st a) cb (canon st b)] (or (= ca cb) (= (type-text ca) (type-text cb))))))
+  (or (nil? a) (nil? b) (= a b)
+      (let [ca (canon st a) cb (canon st b)] (or (= ca cb) (= (type-text ca) (type-text cb))
+                                                  (and (not (contains? *broken* :spellings)) (may-be-one? ca cb))))
+      (contains? *broken* :types)))
 
 (defn- type-arg
   "A Type streamed into a diagnostic: quoted (Diagnostics.cpp, DiagnosticArgument::print), aliases followed."
@@ -163,8 +225,8 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; values
 
-(defn- entries ^ArrayList [st ^String n]
-  (let [^HashMap vs (aget (top-iso (scopes st)) 0)]
+(defn- entries ^ArrayList [^objects s ^String n]
+  (let [^HashMap vs (aget (top-iso s) 0)]
     (or (.get vs n) (let [e (ArrayList.)] (.put vs n e) e))))
 
 (defn- ensure-size! [^ArrayList e ^long n] (while (< (.size e) n) (.add e nil)))
@@ -181,7 +243,7 @@
 (defn define!
   "OperationParser::addDefinition: the value `n`#`k` of type `t` defined at `p`."
   [st ^String n ^long k t ^long p]
-  (let [s (scopes st) e (entries st n)]
+  (let [s (scopes st) e (entries s n)]
     (ensure-size! e (inc k))
     (when-let [ex (entry e k)]
       (if-not (.containsKey (placeholders s) ex)
@@ -198,22 +260,33 @@
 (defn use!
   "OperationParser::resolveSSAUse of the use `u` (a symbol `%x` or `%x#N` with its place) with the type `t`."
   [st u t]
-  (let [[n k] (ssa-parts u)
-        k (long k)
-        p (at-of u (l/tstart st))
-        e (entries st n)]
+  (let [^String nm (name u)
+        i (.indexOf nm "#")
+        n (if (neg? i) nm (subs nm 0 i))
+        k (if (neg? i) 0 (Long/parseLong (subs nm (inc i))))
+        p (if-let [x (:mlir/at (meta u))] (long x) (l/tstart st))
+        s (scopes st)
+        e (entries s n)]
     (if-let [ex (entry e k)]
       (when-not (same-type? st t (aget ex 0))
         (err! st (str "use of value '" n "' expects different type than prior uses: " (type-arg st t) " vs " (type-arg st (aget ex 0)))
                  p [[(long (aget ex 1)) "prior use here"]]))
       (do (ensure-size! e (inc k))
           (when-let [e0 (entry e 0)]
-            (when (and (not (.containsKey (placeholders (scopes st)) e0)) (not (contains? *broken* :result-number)))
+            (when (and (not (.containsKey (placeholders s) e0)) (not (contains? *broken* :result-number)))
               (l/fail! st "reference to invalid result number" p)))
           (let [ph (object-array [t (Long/valueOf p)])]
             (.set e (int k) ph)
-            (.put (placeholders (scopes st)) ph (Long/valueOf p)))))
+            (.put (placeholders s) ph (Long/valueOf p)))))
     nil))
+
+(defn use-all!
+  "use! of each of the uses `us` with its type in `ts`, in order (an operand list and its types)."
+  [st us ts]
+  (loop [us (seq us) ts (seq ts)]
+    (when (and us ts)
+      (use! st (first us) (first ts))
+      (recur (next us) (next ts)))))
 
 (defn define-results!
   "parseOperation's definitions of the op's result groups `results` (`%x`, `%x:N`, with their places) with the types `ts`
@@ -233,8 +306,8 @@
   [st args]
   (doseq [[a t] args]
     (let [[n k] (ssa-parts a) p (at-of a (l/tstart st))]
-      (when-not (contains? *broken* :entry-args)
-        (when-let [ex (entry (entries st n) k)]
+      (when-let [ex (entry (entries (scopes st) n) k)]
+        (when-not (contains? *broken* :entry-args)
           (err! st (str "region entry argument '" n "' is already in use") p [[(long (aget ex 1)) "previously referenced here"]])))
       (define! st n k t p))))
 

@@ -16,6 +16,8 @@
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.asmprinter :as ap]
             [arbace.mlir.held-ir :as hi]
+            [arbace.mlir.diag.check :as chk]
+            [arbace.repr.mlir.names :as names]
             [arbace.repr.mlir.dialects]))
 
 (set! *warn-on-reflection* true)
@@ -86,19 +88,29 @@
   mlir-opt does not register is refused, as the parser refuses it, P5, and so is an opaque symbol of one, as
   OpaqueAttr::verify and OpaqueType::verify refuse it). What is printed is the IR mlir-opt holds after its parse and verifier (queue 633, E1i:
   arbace.mlir.held-ir/held): the parse's resolution may reject the section, the ops' creation drops an inherent attribute of
-  another kind, the verifier's side effects add what it memoizes."
+  another kind, the verifier's side effects add what it memoizes. The reader resolves the SSA names as Parser.cpp does (queue
+  633, P9; held-ir's :resolve off turns it off too) and makes K's parse-time checks through its hook (chk/*parse-time*): a
+  reader error after one of their failures is that failure, where mlir-opt's parse stopped (DECISION 633-M10, as the diag
+  check's section-diags)."
   ([^String text flags] (our-print text flags false true))
   ([^String text flags generic?] (our-print text flags generic? true))
   ([^String text flags generic? stock?]
   (binding [asm/*stock* (boolean stock?)
-            b/*allow-unregistered-dialect* (or (contains? (set flags) "allow-unregistered-dialect") (contains? *broken* :allow-unregistered))]
-  (let [rd (try {:forms (first (g/parse-section text))}
+            b/*allow-unregistered-dialect* (or (contains? (set flags) "allow-unregistered-dialect") (contains? *broken* :allow-unregistered))
+            names/*broken* (if (contains? hi/*off* :resolve) names/knobs names/*broken*)]
+  (chk/install-parse-time-hook!)
+  (let [pt (atom {:refusals []})
+        rd (binding [chk/*parse-time* pt]
+            (try {:forms (first (g/parse-section text))}
                 (catch arbace.lang.ExceptionInfo e
                   (let [d (ex-data e)]
                     (cond (:mlir/custom d) {:custom (:op (:mlir/custom d))}
                           (:mlir/error d) {:error {:line (:line d) :col (:col d) :msg (:mlir/error d)}}
                           :else {:printer (str "reader: " (or (ex-message e) (str e)))})))
-                (catch Throwable e {:printer (str "reader: " (or (ex-message e) (str e)))}))]
+                (catch Throwable e {:printer (str "reader: " (or (ex-message e) (str e)))})))
+        rd (if-let [{:keys [at message]} (when (:error rd) (:failure @pt))]
+             (let [[ln c] (l/line-col text (long at))] {:error {:line ln :col c :msg message}})
+             rd)]
     (if-let [h (when (:forms rd) (hi/held text (:forms rd) flags generic?))]
       (if (:error h)
         h

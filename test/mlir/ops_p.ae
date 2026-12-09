@@ -16,6 +16,7 @@
             [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.irdl :as irdl]
             [arbace.repr.mlir.names :as names]
+            [arbace.mlir.diag.check :as chk]
             [arbace.mlir.diag :as d]
             [arbace.repr.mlir.dialects]))
 
@@ -314,7 +315,31 @@
 ;; reader's error, its notes and the errors after it (names-judge); the pinned ones from IR/invalid.mlir and IR/parser.mlir by
 ;; line, the others P's own
 (def names-cases
-  [;; IR/invalid.mlir:234
+  [;; P's own, from tier 2's valid sections (Dialect/SPIRV/Transforms/canonicalize.mlir#8, Dialect/Tosa/ops.mlir#0,
+   ;; Dialect/XeGPU/xegpu-vector-linearize.mlir#9): spellings MLIR uniques to one type, an opaque body's whitespace, a float
+   ;; parameter's spelling, a parameter left to its default
+   ["names: uniqued spellings" (lines "func.func @f(%a: !spirv.array<1 x vector<2xi32>>, %q: tensor<2x!quant.uniform<i16:f32, 1.000000e+00>>,"
+                                      "             %t: !xegpu.tensor_desc<8x16xf32>) {"
+                                      "  \"xxx\"(%a) : (!spirv.array<1 x vector<2 x i32>>) -> ()"
+                                      "  \"xxx\"(%q) : (tensor<2x!quant.uniform<i16:f32, 1.0>>) -> ()"
+                                      "  \"xxx\"(%t) : (!xegpu.tensor_desc<8x16xf32, #xegpu.block_tdesc_attr<array_length = 1>>) -> ()"
+                                      "  return"
+                                      "}")]
+   ;; P's own: two opaque types surely two (another array length)
+   ["names: opaque types apart" (lines "func.func @f(%a: !spirv.array<2 x i32>) {"
+                                       "  // expected-note @-1 {{prior use here}}"
+                                       "  // expected-error @+1 {{use of value '%a' expects different type than prior uses: '!spirv.array<3 x i32>' vs '!spirv.array<2 x i32>'}}"
+                                       "  \"xxx\"(%a) : (!spirv.array<3 x i32>) -> ()"
+                                       "  return"
+                                       "}")]
+   ;; Dialect/Vector/invalid.mlir:2088: a generated parser resolves its operands last, after genParserTypeResolution's check of
+   ;; the type the transformer resolves the others' from (OpFormatGen.cpp:1701-1727): its error, not the use's (%b is i32)
+   ["names: format types first" (lines "func.func @invalid_from_elements_scalable(%a: f32, %b: i32) {"
+                                       "  // expected-error @+1 {{'dest' must be fixed-length vector of any non-token type values, but got 'vector<[2]xf32>'}}"
+                                       "  vector.from_elements %a, %b : vector<[2]xf32>"
+                                       "  return"
+                                       "}")]
+   ;; IR/invalid.mlir:234
    ["names: undeclared" (lines "func.func @undef() {"
                                "  %x = \"xxx\"(%y) : (i32)->i32   // expected-error {{use of undeclared SSA value name}}"
                                "  return"
@@ -428,16 +453,21 @@
 
 (defn- names-judge
   "A names case read (unregistered ops allowed, as the pinned tests' RUN lines allow them), its reader error with its notes
-  and the errors after it judged against its expected-* lines as mlir-opt -verify-diagnostics judges them: [agree? emitted]."
+  and the errors after it judged against its expected-* lines as mlir-opt -verify-diagnostics judges them: [agree? emitted].
+  Read as the diag check reads (chk/section-diags): K's parse-time checks through the reader's hook, a reader error after
+  one of their failures that failure, where mlir-opt's parse stopped (DECISION 633-M10)."
   [^String text]
-  (let [em (try (g/parse-section text) []
-                (catch arbace.lang.ExceptionInfo e
-                  (let [x (ex-data e)]
-                    (if-not (:mlir/error x)
-                      (throw e)
-                      (-> [(d/error-at text (or (:at x) 0) (:mlir/error x))]
-                          (into (for [[p msg] (:mlir/notes x)] (d/error-at text p msg :note)))
-                          (into (for [[p msg] (:mlir/more x)] (d/error-at text p msg))))))))]
+  (chk/install-parse-time-hook!)
+  (let [pt (atom {:refusals []})
+        em (binding [chk/*parse-time* pt]
+             (try (g/parse-section text) []
+                  (catch arbace.lang.ExceptionInfo e
+                    (let [x (ex-data e)]
+                      (cond (not (:mlir/error x)) (throw e)
+                            (:failure @pt) [(d/error-at text (long (:at (:failure @pt))) (:message (:failure @pt)))]
+                            :else (-> [(d/error-at text (or (:at x) 0) (:mlir/error x))]
+                                      (into (for [[p msg] (:mlir/notes x)] (d/error-at text p msg :note)))
+                                      (into (for [[p msg] (:mlir/more x)] (d/error-at text p msg)))))))))]
     [(boolean (:ok (d/judge-section "names.mlir" text 0 (count text) em))) em]))
 
 ;; queue 633, P6: asmprinter/standalone-text (Attribute::print, Type::print: the bytecode writer's textual fallback, L9's
@@ -570,7 +600,7 @@
       ;; queue 633, P9: a names case judged with arbace.repr.mlir.names' RULE broken (names/*broken*) must not agree with its
       ;; expected-* lines
       :names-broken (let [[_ st] (case-of subject)]
-                      (if (first (binding [names/*broken* #{(:rule c)}] (names-judge st))) :same :differs))
+                      (if (first (binding [names/*broken* #{(:rule c)} asm/*broken* #{(:rule c)}] (names-judge st))) :same :differs))
       :irdl-loc-broken (let [c' (first (filter #(= subject (first %)) irdl-loc-cases))]
                          (if (= (nth c' 3) (binding [irdl/*broken* #{(:rule c)}] (irdl-loc-of *mlir-test* c'))) :same :differs))
       :irdl-broken (let [[f irf] (first (filter #(= subject (first %)) irdl-cases))
