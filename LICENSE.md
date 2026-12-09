@@ -2231,7 +2231,12 @@ covers what.
   `SubgraphOp` and `parseSymbolVisibility`, and `mlir/lib/Dialect/IRDL/IR/IRDL.cpp`'s `parseSingleBlockRegion`,
   `parseNamedValueList(WithVariadicity)` and `parseAttributesOp` with their printers; `mlir/test/lit.cfg.py`'s configuration as
   data; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by line, under the Apache License 2.0
-  with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
+  with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied. Since queue 633's P6 also
+  `arbace/repr/mlir/rewrite.ae` (`arbace.repr.mlir.rewrite`, print-check's mlir-rewrite): a hand port of
+  `mlir/tools/mlir-rewrite/mlir-rewrite.cpp` (`RewritePad`, `getOpRange`, `simpleRename`, `markRanges`, the options), of
+  `mlir/lib/AsmParser/AsmParserState.cpp`'s operation definitions, of `llvm/lib/Support/RewriteBuffer.cpp`,
+  `llvm/include/llvm/ADT/RewriteBuffer.h` and `llvm/lib/Support/DeltaTree.cpp`'s offsets (`getMappedOffset`, `getDeltaAt`),
+  read from the same tarball, and of `llvm/lib/Support/Regex.cpp`'s `Regex::sub`, under the same license; no code is copied.
 - `arbace/repr/mlir/ops/test_syntax.ae`, `pdl.ae`, `smt.ae`, `wasmssa.ae`, `tosa.ae`, `omp_cli.ae`, `amdgpu.ae`,
   `ml_program.ae`, `sparse_tensor.ae`, `shape.ae`, `async.ae`, `spirv.ae` and `openacc.ae` (`arbace.repr.mlir.ops.test-syntax`,
   `.pdl`, `.smt`, `.wasmssa`, `.tosa`, `.omp-cli`, `.amdgpu`, `.ml-program`, `.sparse-tensor`, `.shape`, `.async`, `.spirv`,
@@ -2479,6 +2484,19 @@ covers what.
   emitCancelationCheckImpl, FinalizationInfo::mergeFiniBB, createOMPAlloc, createOMPAlignedAlloc, createOMPFree,
   getAddrOfDeclareTargetVar, registerTargetGlobalVariable and OffloadEntriesInfoManager::registerDeviceGlobalVarEntryInfo on
   the device) and `llvm/include/llvm/IR/IRBuilder.h` (CreateCast's value of the destination type); no code copied.
+- The Q6 second group's parts of `arbace/mlir/llvm/{ompb,omp,debug,cfg}.ae` and `arbace/mlir/llvm.ae`'s label records (O6's loop
+  transformations, debug info in outlined regions; MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q6's second group: O6's loop
+  transformations, and debug info in outlined regions"; queue 633, track Q6): ports of the LLVM Project's C++ from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (convertOmpCanonicalLoopOp, applyTile, applyFuse,
+  applyUnrollHeuristic, applyUnrollPartial, mapOmpLoop, lookupOMPLoop, invalidateOmpLoop), `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp`
+  (tileLoops, fuseLoops, unrollLoopHeuristic, unrollLoopPartial, restoreIPandDebugLoc, finalize's adoptDbgRecords),
+  `llvm/lib/Transforms/Utils/CodeExtractor.cpp` (fixupDebugInfoPostExtraction, applyFirstDebugLoc,
+  eraseDebugIntrinsicsWithNonLocalRefs, emitReplacerCall's location), `llvm/lib/IR/DIBuilder.cpp` (createFunction,
+  createSubroutineType, createAutoVariable, insertDeclare, insertDbgValueIntrinsic, finalizeSubprogram),
+  `llvm/lib/IR/DebugInfoMetadata.cpp` (DILocalScope::cloneScopeForSubprogram, cloneAndReplaceParentScope),
+  `llvm/lib/IR/DebugLoc.cpp` (replaceInlinedAtSubprogram), `llvm/lib/IR/DebugInfo.cpp` (updateLoopMetadataDebugLocations) and
+  `llvm/lib/IR/BasicBlock.cpp` (splitBasicBlockBefore); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from

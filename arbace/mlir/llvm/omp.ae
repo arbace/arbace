@@ -50,6 +50,8 @@
    "omp.declare_mapper.info" [:map_vars :map_iterated]
    "omp.cancel" [:if_expr]
    "omp.allocate_dir" [:varList :allocator]
+   "omp.tile" [:generatees :applyees :sizes]
+   "omp.fuse" [:generatees :applyees]
    "omp.allocate_free" [:varList :allocator]
    "omp.target_enter_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
    "omp.target_exit_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
@@ -2634,6 +2636,70 @@
                 tid (ompb/thread-id! ident)]
             (ompb/runtime-call! "__kmpc_free" [tid p allocator] "")))))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; Canonical loops and the loop transformations (O6): ModuleTranslation's mapOmpLoop, lookupOMPLoop and invalidateOmpLoop by
+;; the CLI value (omp.new_cli's result) in the function
+
+(defn- cli-key [v] [(:name @l/*fn*) v])
+(defn- map-omp-loop! [v cli] (swap! l/*m* assoc-in [:omp-clis (cli-key v)] cli))
+(defn- lookup-omp-loop [v] (or (get-in @l/*m* [:omp-clis (cli-key v)]) (fail "attempt to get non-mapped loop")))
+(defn- invalidate-omp-loop! [v] (swap! l/*m* update :omp-clis dissoc (cli-key v)))
+
+(defn- convert-canonical-loop!
+  "convertOmpCanonicalLoopOp: createCanonicalLoop at the builder with the trip count, named omp.loop, its body the region
+  converted as omp.loop.region with the induction variable mapped; the builder at the loop's after point; the loop mapped to
+  its CLI value."
+  [f]
+  (let [[tc cli-v] (l/op-operands f)
+        region (first (l/op-regions f))
+        iv-arg (first (region-entry-args region))
+        cli (ompb/create-canonical-loop-tc!
+             (fn [ip iv]
+               (l/map-value! iv-arg iv)
+               (cfg/restore-ip! ip)
+               (convert-omp-op-regions! region "omp.loop.region" false))
+             (l/value-of tc) "omp.loop")]
+    (cfg/restore-ip! (ompb/cli-after-ip cli))
+    (when cli-v (map-omp-loop! cli-v cli))))
+
+(defn- apply-tile!
+  "applyTile: tileLoops of the applyees' loops by the sizes, the generated loops mapped to the generatees (when given), the
+  applyees invalidated."
+  [f]
+  (let [s (segs f)
+        sizes (mapv l/value-of (:sizes s))
+        loops (mapv lookup-omp-loop (:applyees s))
+        gen (ompb/tile-loops! loops sizes l/*cur-loc*)]
+    (when (seq (:generatees s))
+      (when-not (= (count (:generatees s)) (count gen)) (fail "omp.tile: the generatees and the generated loops differ in number"))
+      (doseq [[m g] (map vector (:generatees s) gen)] (map-omp-loop! m g)))
+    (doseq [a (:applyees s)] (invalidate-omp-loop! a))))
+
+(defn- apply-fuse!
+  "applyFuse: the applyees before the looprange's first (first - 1 of them), those from first + count - 1 on, the rest fused
+  (fuseLoops); the generatees (when given) mapped as the pin maps them, the applyees invalidated."
+  [f]
+  (let [s (segs f)
+        fst (some-> (l/attr f :first) l/int-value long)
+        cnt (some-> (l/attr f :count) l/int-value long)
+        parts (vec (map-indexed (fn [i a]
+                                  (let [c (lookup-omp-loop a)]
+                                    (cond (and fst (< i (dec fst))) [:before c]
+                                          (and cnt (>= i (+ (long fst) cnt -1))) [:after c]
+                                          :else [:fuse c])))
+                                (:applyees s)))
+        of (fn [k] (vec (keep (fn [[k2 c]] (when (= k k2) c)) parts)))
+        before (of :before) after (of :after)
+        fused (ompb/fuse-loops! (of :fuse) l/*cur-loc*)
+        gens (:generatees s)]
+    (when (seq gens)
+      (let [nb (count before)]
+        (doseq [i (range nb)] (map-omp-loop! (nth gens i) (nth before i)))
+        (map-omp-loop! (nth gens nb) fused)
+        ;; the pin's loop: its index goes on from the fused one's and stops at the after loops' number
+        (doseq [i (range (inc nb) (count after))] (map-omp-loop! (nth gens i) (nth after i)))))
+    (doseq [a (:applyees s)] (invalidate-omp-loop! a))))
+
 (defn convert-op!
   "OpenMPDialectLLVMIRTranslationInterface::convertOperation: barrier, taskyield, flush, taskwait and parallel (stage O2), the
   ops that translate to nothing; the rest not ported (O3-O6). At the module's level (no insertion point) only the latter."
@@ -2651,6 +2717,16 @@
        (case nm
         "omp.barrier" (cfg/restore-ip! (ompb/create-barrier! :barrier false true))
         "omp.allocate_dir" (convert-allocate-dir! f)
+        "omp.canonical_loop" (convert-canonical-loop! f)
+        ;; applyUnrollHeuristic, applyUnrollPartial: the metadata on the applyee's loop, the applyee invalidated
+        "omp.unroll_heuristic" (let [a (first (l/op-operands f))]
+                                 (ompb/unroll-loop-heuristic! (lookup-omp-loop a))
+                                 (invalidate-omp-loop! a))
+        "omp.unroll_partial" (let [a (first (l/op-operands f))]
+                               (ompb/unroll-loop-partial! (lookup-omp-loop a) (int (l/int-value (l/attr f :unroll_factor))))
+                               (invalidate-omp-loop! a))
+        "omp.tile" (apply-tile! f)
+        "omp.fuse" (apply-fuse! f)
         "omp.allocate_free" (convert-allocate-free! f)
         ;; convertOmpCancel and convertOmpCancellationPoint
         "omp.cancel" (let [dk (cancel-directive (l/enum-str (l/attr f :cancel_directive)))
