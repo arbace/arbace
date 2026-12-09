@@ -24,6 +24,7 @@
             [arbace.repr.mlir.bytecode-props :as bp]
             [arbace.repr.mlir.bytecode-quant :as bq]
             [arbace.repr.mlir.print :as p]
+            [arbace.repr.mlir.asmprinter :as ap]
             [arbace.repr.mlir.affine-simplify :as as]
             [arbace.string :as str]))
 
@@ -32,6 +33,34 @@
 (defn- refuse! [msg what] (throw (ex-info (str "repr/mlir bytecode: " msg) {:bc/refuse what})))
 
 (def ^:dynamic *ranges* "The layer's FileLineColRanges that print as a FileLineColLoc." #{})
+
+(def ^:dynamic *callbacks*
+  "BytecodeWriterConfig's attached callbacks (attachAttributeCallback, attachTypeCallback; L8 633-L18: the test pass
+  -test-bytecode-roundtrip, arbace.repr.mlir.bytecode): {:attr f :type f}, (f form) -> nil (the callback fails: the
+  entry's dialect writes it) or {:group G :w ITEMS :msg TEXT}, the entry written with ITEMS in the group G (nil: its own
+  dialect's), TEXT printed (llvm::outs()) at each call that succeeds. Tried before the dialect's writer, in IRNumbering's
+  number(Attribute)/number(Type) and in writeAttrTypeSection's emitAttrOrType alike."
+  nil)
+
+(def ^:dynamic *outs*
+  "llvm::outs() of the writer's hooks (a java.util.List of lines: the callbacks' messages, TestVersionedOpA's
+  writeProperties' `downgrading op properties...`), nil outside the test pass (L8, 633-L18)."
+  nil)
+
+(defn- out! [^String line] (when-let [^java.util.List o *outs*] (.add o line)))
+
+(defn- form-dialect
+  "The dialect of an attribute's or type's form (numberDialect(&attr.getDialect())): an opaque or dialect form's, else builtin."
+  ^String [x]
+  (if (and (seq? x) (contains? '#{opaque-type opaque-attr dialect-type dialect-attr} (first x))) (str (second x)) "builtin"))
+
+(defn- callback-entry
+  "An entry a writer callback writes: its group (the override, else its own dialect), its own dialect (IRNumbering numbers it
+  first), its items and the callback's message."
+  [kind x {:keys [group w msg]}]
+  (let [own (form-dialect x)]
+    (cond-> {:k kind :d (or group own) :own-d own :w (vec w)}
+      msg (assoc :msg msg))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; entries: the builtin dialect's writers (the generated writeAttribute/writeType, their TypeSwitch's cases in the
@@ -70,23 +99,80 @@
 
 (declare attr-e type-e)
 
+;; the textual fallback: an attribute or type of a dialect without its own encoding written as its print (BytecodeWriter.cpp:890,
+;; `RawEmitterOstream(attrTypeEmitter) << entryValue`: Attribute::print and Type::print, each with an AsmState of its own)
+
+(declare dense-splat? flat)
+(declare ^:dynamic *broken*)
+
+(defn standalone-print
+  "The print of one entry as its own AsmState prints it (L9, the user's record): DistinctState numbers the distinct attributes
+  of that one print from 0 in print order (AsmPrinter.cpp's DistinctState::getId), whatever ids the forms give them, so every
+  entry's ids start at 0 (`#llvm.access_group<id = distinct[0]<>>` for each of two groups)."
+  ^String [^String text]
+  (if (or (not (str/includes? text "distinct[")) (contains? *broken* :text-distinct-ids))
+    text
+    (let [m (re-matcher #"distinct\[(\d+)\]" text) ids (java.util.HashMap.) sb (StringBuilder.)]
+      (loop [at 0]
+        (if (.find m)
+          (let [k (.group m 1) n (or (.get ids k) (let [n (.size ids)] (.put ids k n) n))]
+            (.append sb (subs text at (.start m))) (.append sb (str "distinct[" n "]"))
+            (recur (.end m)))
+          (do (.append sb (subs text at)) (str sb)))))))
+
+(defn distinct-ids
+  "The ids of the distinct attributes a print names, in print order, each once (the identities a textual entry stands for:
+  two entries of one text are two attributes when their distinct attributes are; :dids)."
+  [^String text]
+  (when (str/includes? text "distinct[")
+    (vec (distinct (map #(Long/parseLong ^String (second %)) (re-seq #"distinct\[(\d+)\]" text))))))
+
+(defn- textual-entry
+  "The textual fallback's entry: {:k KIND :d DIALECT :asm TEXT}, TEXT the attribute or type `form` as MLIR holds it, printed
+  standalone (asmprinter/standalone-text, P6: L9's :textual-print closed; its *broken* knobs from ours: :text-distinct-ids its
+  :distinct-ids, :no-splats its :dense-splat, :textual-raw its :standalone-raw, the forms as read), with :dids the distinct
+  attributes' identities when it names some (the IRNumbering keys entries by attribute: two prints alike of other distinct
+  attributes are two entries, BytecodeWriter.cpp writes each)."
+  [kind d ^String raw form]
+  (let [ids (distinct-ids raw)]
+    (cond-> {:k kind :d d :asm (binding [ap/*broken* (cond-> ap/*broken* (contains? *broken* :text-distinct-ids) (conj :distinct-ids)
+                                                          (contains? *broken* :no-splats) (conj :dense-splat)
+                                                          (contains? *broken* :textual-raw) (conj :standalone-raw))]
+                                     (ap/standalone-text kind form))} (seq ids) (assoc :dids ids))))
+
+(defn uniqued-splats
+  "The forms with every dense literal whose elements are one value written as its splat, `(dense V T)`: the attribute MLIR holds
+  for it (BuiltinAttributes.cpp, DenseIntOrFPElementsAttrStorage::getKey: data all one value is stored as a splat; L9: a
+  `dense<[64, 64, 64]>` in a DLTI entry printed by mlir-opt as `dense<64>`). The binary encodings store the canonical raw
+  data already (bytecode-builtin/literal-raw); this is for the textual fallback, which prints the forms."
+  [x]
+  (cond (contains? *broken* :no-splats) x
+        (and (seq? x) (= 'dense (first x)) (= 3 (count x)) (vector? (second x)) (dense-splat? (second x) (nth x 2)))
+        (with-meta (list 'dense (first (flat (second x))) (nth x 2)) (meta x))
+        (seq? x) (with-meta (apply list (map uniqued-splats x)) (meta x))
+        (vector? x) (with-meta (mapv uniqued-splats x) (meta x))
+        (map? x) (with-meta (into (empty x) (map (fn [[k v]] [k (uniqued-splats v)]) x)) (meta x))
+        :else x))
+
 (defn- dialect-type-e
   "A type of another dialect (kept opaque, or a dialect form arbace.repr.mlir.attrs reads): the test dialect's `!test.i32`
   its code 99 (TestBytecodeDialectInterface::writeType), a quant type its encoding (QuantDialectBytecode.td, L4:
   arbace.repr.mlir.bytecode-quant), else its print as an asm entry (the dialect's interface writes nothing of its own:
   builtin's fallback, BytecodeWriter's writeAttrOrTypeAsm... the printed text)."
   [t]
-  (let [d (second t) text (p/type-str t)]
+  (let [d (second t) raw (p/type-str (uniqued-splats t)) text (standalone-print raw)]
     (cond
       (= "builtin" d) (refuse! (str "a builtin type kept opaque: " (pr-str t)) {:what :type :form t})
       (and (= "test" d) (= "!test.i32" text) (not bd/*stock*)) {:k :type :d "test" :w [[:v 99]]}
       ;; from its print, whichever form the read level gives it (opaque, or a dialect-type form once parsed)
       (and (= "quant" d) (str/starts-with? text "!quant.")) (bq/type-entry (subs text 7) type-e attr-e)
-      :else {:k :type :d d :asm text})))
+      :else (textual-entry :type d raw t))))
 
 (defn type-e
-  "A type's entry."
+  "A type's entry (a writer callback's, *callbacks*, first)."
   [t]
+  (if-let [x (when-let [f (:type *callbacks*)] (f t))]
+    (callback-entry :type t x)
   (cond
     (symbol? t)
     (let [s (name t)]
@@ -131,7 +217,7 @@
       (opaque-type dialect-type) (dialect-type-e t)
       type-alias (refuse! (str "an unresolved type alias: " (second t)) {:what :alias :form t})
       (refuse! (str "not a type: " (pr-str t)) {:what :type :form t}))
-    :else (refuse! (str "not a type: " (pr-str t)) {:what :type :form t})))
+    :else (refuse! (str "not a type: " (pr-str t)) {:what :type :form t}))))
 
 ;; integers and floats
 
@@ -167,6 +253,15 @@
         (when-not (zero? (aget raw i))
           (aset out (quot i 8) (unchecked-byte (bit-or (aget out (quot i 8)) (bit-shift-left 1 (mod i 8)))))))
       out)))
+
+(defn- dense-splat?
+  "Whether a dense literal of shaped type `t` is one value (its canonical raw storage one element; uniqued-splats)."
+  [lit t]
+  (let [et (try (io/element-type t) (catch Throwable _ nil))]
+    (boolean
+     (when (and et (bb/builtin-element? et) (seq (flat lit)))
+       (try (= (alength ^bytes (bb/literal-raw lit t)) (bb/storage-bytes et))
+            (catch Throwable _ false))))))
 
 (defn- dense-e [lit t]
   (let [et (io/element-type t)]
@@ -214,8 +309,34 @@
 
 ;; locations
 
+(defn- loc-opts [x] (when (and (seq? x) (= 'fused-loc (first x)) (> (count x) 2)) (nth x 2)))
+
+(defn uniqued-loc
+  "The location MLIR holds for a location form (L9, the user's record: `loc(fused<\"meta\">[\"a.mlir\":1:1, unknown])` is
+  held as `fused<\"meta\">[\"a.mlir\":1:1]`): FusedLoc::get (mlir/lib/IR/Location.cpp:208-243, which the parser's
+  parseFusedLocation calls): a fused location of the same metadata flattened into its place, the unknown ones left out, each
+  location once in order; none left: unknown, or with metadata the fused [unknown]; one left without metadata: that one."
+  [x]
+  (cond
+    (contains? *broken* :no-fused-uniquing) x
+    (and (seq? x) (= 'loc (first x)) (= 2 (count x))) (uniqued-loc (second x))
+    (and (seq? x) (= 'fused-loc (first x)))
+    (let [meta (loc-opts x)
+          locs (reduce (fn [acc l]
+                         (let [l (uniqued-loc l)]
+                           (cond (and (seq? l) (= 'fused-loc (first l)) (= meta (loc-opts l))) (into acc (second l))
+                                 (= 'unknown-loc l) acc
+                                 :else (conj acc l))))
+                       [] (second x))
+          locs (vec (distinct locs))]
+      (cond (empty? locs) (if (nil? meta) 'unknown-loc (list 'fused-loc ['unknown-loc] meta))
+            (and (= 1 (count locs)) (nil? meta)) (first locs)
+            (nil? meta) (list 'fused-loc locs)
+            :else (list 'fused-loc locs meta)))
+    :else x))
+
 (defn loc-e
-  "A location's entry."
+  "A location's entry (uniqued-loc's: MLIR's location for the form)."
   [x]
   (cond
     (= 'unknown-loc x) (battr "UnknownLoc")
@@ -229,10 +350,12 @@
       name-loc (let [[_ n ch] x] (battr "NameLoc" [[:a (attr-e n)] [:a (loc-e (or ch 'unknown-loc))]]))
       callsite-loc (let [[_ a c] x] (battr "CallSiteLoc" [[:a (loc-e a)] [:a (loc-e c)]]))
       loc (loc-e (second x))
-      fused-loc (let [[_ locs meta] x]
-                  (if (> (count x) 2)
+      fused-loc (let [x (uniqued-loc x) [_ locs meta] (when (and (seq? x) (= 'fused-loc (first x))) x)]
+                  (cond
+                    (not (and (seq? x) (= 'fused-loc (first x)))) (loc-e x)
+                    (> (count x) 2)
                     (battr "FusedLocWithMetadata" [[:v (count locs)]] (map #(vector :a (loc-e %)) locs) [[:a (attr-e meta)]])
-                    (battr "FusedLoc" [[:v (count locs)]] (map #(vector :a (loc-e %)) locs))))
+                    :else (battr "FusedLoc" [[:v (count locs)]] (map #(vector :a (loc-e %)) locs))))
       ;; a dialect's LocationAttr (LocationAttrDef): its entry as any attribute's (L4)
       dialect-attr (if (bd/location-attr? x) (attr-e x) (refuse! (str "not a location: " (pr-str x)) {:what :loc :form x}))
       (refuse! (str "not a location: " (pr-str x)) {:what :loc :form x}))
@@ -284,7 +407,7 @@
   (TestBytecodeDialectInterface::writeAttribute), LLVM's debug-info attributes and loop_annotation their encodings
   (arbace.repr.mlir.bytecode-llvm), else its print as an asm entry."
   [a]
-  (let [d (second a) text (p/attr-str a)]
+  (let [d (second a) raw (p/attr-str (uniqued-splats a)) text (standalone-print raw)]
     (if-let [e (when (and (= "llvm" d) (= 'dialect-attr (first a))) (bl/entry-of-mnemonic (nth a 2)))]
       (llvm-attr-e e (nth a 3))
     (if (= "builtin" d)
@@ -292,12 +415,14 @@
       (if-let [[_ v0 v1] (when (and (= "test" d) (not bd/*stock*)) (re-matches #"#test\.attr_params<(-?[0-9]+), (-?[0-9]+)>" text))]
         {:k :attr :d "test" :w [[:v 0] [:v (Long/parseLong v0)] [:v (Long/parseLong v1)]]}
         ;; the fallback's print numbers the dialect resources it references (L4)
-        (cond-> {:k :attr :d d :asm text}
+        (cond-> (textual-entry :attr d raw a)
           (seq (bd/resource-refs a)) (assoc :res (vec (bd/resource-refs a)))))))))
 
 (defn attr-e
-  "An attribute's entry."
+  "An attribute's entry (a writer callback's, *callbacks*, first)."
   [a]
+  (if-let [x (when-let [f (:attr *callbacks*)] (f a))]
+    (callback-entry :attr a x)
   (cond
     (string? a) (battr "StringAttr" [[:str a]])
     (boolean? a) (int-attr (if a 1 0) 'i1)
@@ -349,7 +474,7 @@
       (opaque-attr dialect-attr) (dialect-attr-e a)
       attr-alias (refuse! (str "an unresolved attribute alias: " (second a)) {:what :alias :form a})
       (refuse! (str "not an attribute: " (pr-str a)) {:what :attr :form a}))
-    :else (refuse! (str "not an attribute: " (pr-str a)) {:what :attr :form a})))
+    :else (refuse! (str "not an attribute: " (pr-str a)) {:what :attr :form a}))))
 
 (def ^:private llvm-custom-attrs
   "LLVMDialectBytecode.td's LLVMDialectAttributes (the attributes LLVM's dialect writes with an encoding of its own; its
@@ -508,7 +633,11 @@
                     blocks (vec (rest r))
                     bnames (into {} (keep-indexed (fn [i bl] (when-let [n (second bl)] [(str n) i])) blocks))
                     region (java.util.HashMap.)]
-                (doto region (.put :rid my-rid) (.put :parent op) (.put :bnames bnames))
+                (doto region (.put :rid my-rid) (.put :parent op) (.put :bnames bnames)
+                  ;; where the text writes it (its first argument's or operation's position; parse-orders)
+                  (.put :at (some (fn [bl] (let [[_ _ args & ops] bl]
+                                             (some identity (concat (map #(:mlir/at (meta (first %))) args) (map #(:mlir/at (meta %)) ops)))))
+                                  blocks)))
                 (.put region :blocks
                       (mapv (fn [bl]
                               (let [[_ _ args & ops] bl
@@ -615,6 +744,9 @@
         (check-entry! e)
         (.put m e n)
         (.add ordered e)
+        ;; a callback's entry: its own dialect numbered before the group it overrides (IRNumbering.cpp), its message printed
+        (when-let [od (:own-d e)] (dialect! st od))
+        (when-let [msg (:msg e)] (out! msg))
         (dialect! st (:d e))
         (when (:w e) (number-items! st (:w e)))
         (doseq [[d k] (:res e)] (.add ^java.util.LinkedHashSet (:resources (dialect! st d)) k))))))
@@ -832,7 +964,9 @@
         test-major (first (get (:dialect-versions cfg) "test" bd/test-current-version))]
     (case nm
       "test.versionedA" (if (< (long test-major) 2)
-                          [[:a (attr-e (pv "dims"))]]
+                          ;; TestOpDefs.cpp's TestVersionedOpA::writeProperties prints at each call below version 2.0 (L8)
+                          (do (out! "downgrading op properties...")
+                              [[:a (attr-e (pv "dims"))]])
                           [[:a (attr-e (pv "dims"))] [:a (attr-e (pv "modifier"))]])
       "test.with_versioned_properties" (let [pr (pv "prop") iv (fn [k] (let [x (get pr k)] (if (seq? x) (long (second x)) 0)))]
                                          [[:v (iv :value1)] [:v (iv :value2)]])
@@ -879,8 +1013,20 @@
 (def ^:dynamic *broken*
   "The negative controls' switches (test/mlir/controls-bytecode.edn): :use-order (the parse's use-lists in the text's
   order, as if a new use went to a list's tail), :use-pairs (an index pair written (sorted position, memory position)),
-  :use-inverse (a full order written as its inverse)."
+  :use-inverse (a full order written as its inverse); L9: :region-order (an operation's regions read as it holds them, not
+  in the text's order), :text-distinct-ids (a textual entry printed with the forms' distinct ids), :no-splats (a dense
+  literal of one value printed whole), :no-fused-uniquing (a fused location written as the text has it), :textual-raw (a
+  textual entry printed from the forms as read, the first record's :textual-print, P6's :standalone-raw)."
   #{})
+
+(defn- text-order
+  "An operation's regions in the order the parser reads them: by their place in the text when the text places each (L9, the
+  user's record: scf.index_switch's format, SCFOps.td:1195-1199, writes its case regions before the default region, which is
+  its region 0), else as the operation holds them."
+  [regions]
+  (if (and (next regions) (every? #(.get ^java.util.HashMap % :at) regions) (not (contains? *broken* :region-order)))
+    (sort-by #(.get ^java.util.HashMap % :at) regions)
+    regions))
 
 (defn parse-orders
   "The use-lists mlir-opt's text parser leaves in memory, from the records of build-ir: {value [use ...]} (an
@@ -889,7 +1035,8 @@
   its regions are parsed, so after every operation nested in it; a block's arguments are defined at its header, an
   operation's results once it is created (addDefinition); a use of a value not yet defined is a use of its forward
   reference's placeholder, whose uses replaceAllUsesWith moves to the value head first, so that they end in their own
-  order. The rule P3's -mlir-print-value-users prints by (arbace.repr.mlir.asmprinter's use-lists), on the writer's records."
+  order; an operation's regions in the text's order (text-order). The rule P3's -mlir-print-value-users prints by
+  (arbace.repr.mlir.asmprinter's use-lists), on the writer's records."
   [ir]
   (let [mem (java.util.IdentityHashMap.) ph (java.util.IdentityHashMap.)
         tail? (contains? *broken* :use-order)
@@ -899,7 +1046,7 @@
         use! (fn [v u] (let [^java.util.ArrayList l (or (.get mem v) (.get ph v) (let [l (java.util.ArrayList.)] (.put ph v l) l))]
                          (if tail? (.add l u) (.add l 0 u))))]
     ((fn walk [^java.util.HashMap op]
-       (doseq [r (.get op :regions) blk (.get ^java.util.HashMap r :blocks)]
+       (doseq [r (text-order (.get op :regions)) blk (.get ^java.util.HashMap r :blocks)]
          (doseq [a (:args blk)] (define! a))
          (doseq [o (:ops blk)] (walk o)))
        (doseq [[i v] (map-indexed vector (.get op :operands))] (use! v [(.get op :oid) i]))
@@ -1171,16 +1318,22 @@
 (defn write-forms
   "The bytecode of `forms` (one root operation, and a `(file-metadata ...)` for its resources) as mlir-opt writes it.
   `layer`: what bytecode-read's layer records (nil for none). `opts`: {:version V (default the layer's, else 6) :producer
-  P (default the layer's, else \"MLIR23.1.5\")}. Throws ex-info {:bc/refuse ...} where a part is not ported, {:bc/error
+  P (default the layer's, else \"MLIR23.1.5\") :dialect-versions {DIALECT VERSION} (setDialectVersion, over the layer's;
+  L8) :implicit-module false (the one operation of the forms the root as it is, not wrapped in a builtin.module: what
+  --no-implicit-module parses, and what a file read holds; L9)}. Throws ex-info {:bc/refuse ...} where a part is not ported, {:bc/error
   MSG} as the writer fails."
   ^bytes [forms layer opts]
   (let [version (long (or (:version opts) (:version layer) io/k-version))
         _ (when (or (neg? version) (> version io/k-version))
             (throw (ex-info (str "unsupported version requested " version ", must be in range [0, " io/k-version "]")
                             {:bc/error (str "unsupported version requested " version ", must be in range [0, " io/k-version "]")})))
-        root (root-form (resolve-aliases forms))
+        root (if (false? (:implicit-module opts))
+               ;; --no-implicit-module (parseSourceFileForTool's insertImplicitModule false): the one operation as it is
+               (let [ops (filterv #(and (seq? %) (= 'op (first %))) (resolve-aliases forms))]
+                 (if (= 1 (count ops)) (first ops) (root-form (resolve-aliases forms))))
+               (root-form (resolve-aliases forms)))
         cfg {:version version
-             :dialect-versions (dialect-versions layer)
+             :dialect-versions (merge (dialect-versions layer) (:dialect-versions opts))
              :uselists (:uselists layer)
              :resources (:dialect (metadata-resources forms))
              :external (:external (metadata-resources forms))}]
@@ -1224,6 +1377,8 @@
             (evar! oe (:num (.get ^java.util.LinkedHashMap (:dialects st) dn)))
             (evar! oe (count es))
             (doseq [x es]
+              ;; emitAttrOrType: the callbacks again (their message printed again, L8)
+              (when-let [msg (:msg x)] (out! msg))
               (if (:w x)
                 (emit-items! ae st strings (:w x))
                 (do (ebytes! ae (io/latin1-bytes (:asm x))) (ebyte! ae 0)))

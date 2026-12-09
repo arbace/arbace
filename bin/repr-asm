@@ -681,8 +681,10 @@ edn() { arbace_tool -e "(let [c (read-string (slurp \"$corpora\"))] $1)"; }
 # corpus_ids: the corpora's ids of the architecture, in order
 corpus_ids() { edn "(doseq [x (:corpora c) :when (= (or (:arch x) :amd64) :$arch)] (println (name (:id x))))"; }
 
+# extract: every pin's members out of its tarball into $src; a failed tar of any pin fails it (the loop's status was the last
+# pin's alone, which let a stamp be written over a lost extraction: the milestone gate of 2026-12-08)
 extract() {
-  local id tar sum top want
+  local id tar sum top want rc=0
   mkdir -p "$src"
   edn '(doseq [[k p] (:pins c) :when (:sha256 p)] (println (name k) (:fetched-into p) (:sha256 p) (:top p)))' > "$asm_tmp/asm-pins.txt"
   while read -r id tar sum top; do
@@ -694,8 +696,18 @@ extract() {
     case $tar in
       *.tar.gz) tar -xzf "$main/$tar" -C "$src" --wildcards -T "$asm_tmp/asm-members.txt" ;;
       *.tar.xz) tar -xJf "$main/$tar" -C "$src" --wildcards -T "$asm_tmp/asm-members.txt" ;;
-    esac
+    esac || { echo "repr-asm: extracting $id's members out of $tar failed" >&2; rc=1; }
   done < "$asm_tmp/asm-pins.txt"
+  return $rc
+}
+
+# members_present: every corpus's, table's and decode corpus's :extract member under $src (a pattern: one match at least)
+members_present() {
+  local m
+  edn "(doseq [x (concat (:corpora c) (:tables c) (:decode-corpora c)) m (:extract x)] (println m))" > "$asm_tmp/asm-want.txt"
+  while read -r m; do
+    compgen -G "$src/$m" > /dev/null || { echo "repr-asm corpus ensure: $src/$m missing, though the stamp is current: extracting again"; return 1; }
+  done < "$asm_tmp/asm-want.txt"
 }
 
 # check_pins: every pinned tarball on this host with its pin's SHA-256 (AX10: the crops' pins, bin/gate --pins); no extraction
@@ -712,14 +724,16 @@ check_pins() {
 }
 
 # ensure: the corpora extracted into $src once for test/asm/corpora.edn's content (a stamp of its SHA-256 beside them), under a lock
-# so that the gate's steps that need them do not extract at once (AX10)
+# so that the gate's steps that need them do not extract at once (AX10); a current stamp counts only while every member is there
+# (a shared $src a branch's extraction or a cleanup left short is extracted again, the stamp removed first)
 ensure() {
   local stamp=$src/.corpora.sha256 want
   want=$(sha256sum "$corpora" | cut -d' ' -f1)
   mkdir -p "$src"
   (
     flock 9
-    if [ "$(cat "$stamp" 2>"$asm_tmp/asm-stamp.err")" = "$want" ]; then echo "repr-asm corpus ensure: $src current"; exit 0; fi
+    if [ "$(cat "$stamp" 2>"$asm_tmp/asm-stamp.err")" = "$want" ] && members_present; then echo "repr-asm corpus ensure: $src current"; exit 0; fi
+    rm -f "$stamp"
     extract && echo "$want" > "$stamp"
   ) 9>"$src.lock"
 }

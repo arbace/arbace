@@ -3,6 +3,8 @@
 (in-ns 'java.util)
 
 (import '(java.io IOException)
+        '(java.lang.reflect Constructor InvocationTargetException Modifier)
+        '(java.net JarURLConnection)
         '(java.util.concurrent ConcurrentHashMap)
         '(java.util.function Function)
         '(sun.util.locale BaseLocale))
@@ -12,9 +14,13 @@
 
   (field ^:private ^:volatile ^{:tag (Set String)} handleKeys)
 
+  (field ^:private ^:volatile ^Locale locale nil)
+
+  (field ^:private ^:volatile ^String name)
+
   (constructor ^:public [this])
 
-  (method ^:public getBaseBundleName ^String [this] nil)
+  (method ^:public getBaseBundleName ^String [this] name)
 
   (method ^:public ^:final getString ^String [this ^String key]
     (cast String (.getObject this key)))
@@ -36,7 +42,7 @@
                    key))))
       obj))
 
-  (method ^:public getLocale ^Locale [this] nil)
+  (method ^:public getLocale ^Locale [this] locale)
 
   (method ^:protected setParent ^void [this ^ResourceBundle parent]
     (set! (.-parent this) parent))
@@ -63,6 +69,8 @@
             (for-each [^Locale l candidates]
               (let [b (ResourceBundle/newBundle (.toBundleName control baseName l))]
                 (when (some? b)
+                  (set! (.-name b) baseName)
+                  (set! (.-locale b) l)
                   (if (nil? bundle) (do (set! bundle b) (set! found l)) (.setParent last b))
                   (set! last b))))
             (if (some? bundle)
@@ -82,6 +90,141 @@
                  (java-str baseName "_" locale)
                  "")))
       baseBundle))
+
+  (method ^:public ^:static ^:final getBundle ^ResourceBundle [^String baseName ^Control control]
+    (ResourceBundle/getBundleImpl baseName
+                                  (Locale/getDefault)
+                                  (ClassLoader/getSystemClassLoader)
+                                  control))
+
+  (method ^:public ^:static ^:final getBundle ^ResourceBundle [^String baseName ^Locale targetLocale
+                                                               ^Control control]
+    (ResourceBundle/getBundleImpl baseName targetLocale (ClassLoader/getSystemClassLoader) control))
+
+  (method ^:public ^:static getBundle ^ResourceBundle [^String baseName ^Locale targetLocale
+                                                       ^ClassLoader loader ^Control control]
+    (when (or (nil? loader) (nil? control)) (throw (NullPointerException.)))
+    (ResourceBundle/getBundleImpl baseName targetLocale loader control))
+
+  (method ^:private ^:static getBundleImpl ^ResourceBundle [^String baseName ^Locale locale
+                                                            ^ClassLoader loader ^Control control]
+    (when (or (nil? locale) (nil? control)) (throw (NullPointerException.)))
+    (Objects/requireNonNull baseName)
+    (let [cause (new Throwable/1 1)
+          ^:mutable ^ResourceBundle bundle nil
+          isKnownControl (or (identical? control Control/INSTANCE)
+                             (instance? SingleFormatControl control))
+          ^{:tag (List String)} formats (.getFormats control baseName)]
+      (when (and (not isKnownControl) (not (ResourceBundle/checkList formats)))
+        (throw (IllegalArgumentException. "Invalid Control: getFormats")))
+      (let [^:mutable ^ResourceBundle baseBundle nil]
+        (loop [targetLocale locale]
+          (when (some? targetLocale)
+            (let [^{:tag (List Locale)} candidateLocales (.getCandidateLocales
+                                                           control
+                                                           baseName
+                                                           targetLocale)]
+              (when (and (not isKnownControl) (not (ResourceBundle/checkList candidateLocales)))
+                (throw (IllegalArgumentException. "Invalid Control: getCandidateLocales")))
+              (set! bundle
+                    (ResourceBundle/findBundle baseName
+                                               loader
+                                               candidateLocales
+                                               formats
+                                               0
+                                               control
+                                               baseBundle
+                                               cause))
+              (if (some? bundle)
+                  (let [isBaseBundle (.equals Locale/ROOT (.-locale bundle))]
+                    (when-not (or (or (not isBaseBundle) (.equals (.-locale bundle) locale))
+                                  (and (== (.size candidateLocales) 1)
+                                       (.equals (.-locale bundle) (.get candidateLocales 0))))
+                      (if (and isBaseBundle (nil? baseBundle))
+                          (do
+                            (set! baseBundle bundle)
+                            (recur (.getFallbackLocale control baseName targetLocale)))
+                          (recur (.getFallbackLocale control baseName targetLocale)))))
+                  (recur (.getFallbackLocale control baseName targetLocale))))))
+        (when (nil? bundle)
+          (when (nil? baseBundle)
+            (ResourceBundle/throwMissingResourceException baseName locale (aget cause 0)))
+          (set! bundle baseBundle))
+        bundle)))
+
+  (method ^:private ^:static checkList ^boolean [^{:tag (List ?)} a]
+    (let [^:mutable valid (and (some? a) (not (.isEmpty a)))]
+      (when valid
+        (let [size (.size a)]
+          (loop [^int i 0]
+            (when (and valid (< i size))
+              (set! valid (some? (.get a i)))
+              (recur (unchecked-inc-int i))))))
+      valid))
+
+  (method ^:private ^:static findBundle ^ResourceBundle [^String baseName ^ClassLoader loader
+                                                         ^{:tag (List Locale)} candidateLocales
+                                                         ^{:tag (List String)} formats ^int index
+                                                         ^Control control ^ResourceBundle baseBundle
+                                                         ^Throwable/1 cause]
+    (let [targetLocale (cast Locale (.get candidateLocales index))
+          ^:mutable ^ResourceBundle parent nil]
+      (cond
+        (not (== index (unchecked-subtract-int (.size candidateLocales) 1)))
+          (set! parent
+                (ResourceBundle/findBundle baseName
+                                           loader
+                                           candidateLocales
+                                           formats
+                                           (unchecked-add-int index 1)
+                                           control
+                                           baseBundle
+                                           cause))
+        (and (some? baseBundle) (.equals Locale/ROOT targetLocale)) (return baseBundle))
+      (let [bundle (ResourceBundle/loadBundle baseName targetLocale loader formats control cause)]
+        (ResourceBundle/checkTimeToLive control baseName targetLocale)
+        (if (some? bundle)
+            (do
+              (when (nil? (.-parent bundle)) (.setParent bundle parent))
+              (set! (.-locale bundle) targetLocale)
+              bundle)
+            parent))))
+
+  (method ^:private ^:static loadBundle ^ResourceBundle [^String baseName ^Locale targetLocale
+                                                         ^ClassLoader loader
+                                                         ^{:tag (List String)} formats
+                                                         ^Control control ^Throwable/1 cause]
+    (let [^:mutable ^ResourceBundle bundle nil]
+      (for-each [^String format formats]
+        (try
+          (set! bundle (.newBundle control baseName targetLocale format loader false))
+          (catch [LinkageError Exception] error
+            (when (or (nil? (aget cause 0)) (instance? ClassNotFoundException (aget cause 0)))
+              (aset cause 0 error))))
+        (when (some? bundle)
+          (set! (.-name bundle) baseName)
+          (set! (.-locale bundle) targetLocale)
+          (break)))
+      bundle))
+
+  (method ^:private ^:static checkTimeToLive ^void [^Control control ^String baseName ^Locale locale]
+    (let [ttl (.getTimeToLive control baseName locale)]
+      (when (< ttl Control/TTL_NO_EXPIRATION_CONTROL)
+        (throw (IllegalArgumentException. (java-str "Invalid Control: TTL=" ttl))))))
+
+  (method ^:private ^:static throwMissingResourceException ^void [^String baseName ^Locale locale
+                                                                  ^:mutable ^Throwable cause]
+    (when (instance? MissingResourceException cause) (set! cause nil))
+    (throw (MissingResourceException.
+             (java-str "Can't find bundle for base name " baseName ", locale " locale)
+             (java-str baseName "_" locale)
+             ""
+             cause)))
+
+  (method ^:public ^:static ^:final clearCache ^void [])
+
+  (method ^:public ^:static ^:final clearCache ^void [^ClassLoader loader]
+    (Objects/requireNonNull loader))
 
   (method ^:private ^:static newBundle ^ResourceBundle [^String name]
     (let [^:mutable ^{:tag (Class ?)} c nil]
@@ -298,7 +441,117 @@
       (let [sb (StringBuilder.
                  (unchecked-add-int (unchecked-add-int (.length bundleName) 1) (.length suffix)))]
         (.append (.append (.append sb (.replace bundleName \. \/)) \.) suffix)
-        (.toString sb))))
+        (.toString sb)))
+
+    (method ^:private toResourceName0 ^String [this ^String bundleName ^String suffix]
+      (when-not (.contains bundleName "://") (.toResourceName this bundleName suffix)))
+
+    (method ^:public newBundle :throws [IllegalAccessException InstantiationException IOException] ^ResourceBundle [this
+                                                                                                                    ^String baseName
+                                                                                                                    ^Locale locale
+                                                                                                                    ^String format
+                                                                                                                    ^ClassLoader loader
+                                                                                                                    ^boolean reload]
+      (let [bundleName (.toBundleName this baseName locale)
+            ^:mutable bundle (.newBundle0 this bundleName format loader reload)]
+        (when (nil? bundle)
+          (let [otherBundleName (Control/toOtherBundleName baseName bundleName locale)]
+            (when-not (.equals bundleName otherBundleName)
+              (set! bundle (.newBundle0 this otherBundleName format loader reload)))))
+        bundle))
+
+    (method ^:private newBundle0 :throws [IllegalAccessException InstantiationException IOException] ^ResourceBundle [this
+                                                                                                                      ^String bundleName
+                                                                                                                      ^String format
+                                                                                                                      ^ClassLoader loader
+                                                                                                                      ^boolean reload]
+      (let [^:mutable ^ResourceBundle bundle nil]
+        (cond
+          (.equals format "java.class")
+            (try
+              (let [^{:tag (Class ?)} c (.loadClass loader bundleName)]
+                (if (.isAssignableFrom ResourceBundle c)
+                    (let [^{:tag (Class ResourceBundle)} bundleClass c]
+                      (try
+                        (let [^{:tag (Constructor ResourceBundle)} ctor (.getDeclaredConstructor
+                                                                          bundleClass)]
+                          (when-not (Modifier/isPublic (.getModifiers ctor))
+                            (throw (IllegalAccessException.
+                                     (java-str "no-arg constructor in "
+                                               (.getName bundleClass)
+                                               " is not publicly accessible."))))
+                          (.setAccessible ctor true)
+                          (set! bundle
+                                (cast ResourceBundle (.newInstance ctor (cast Object/1 nil)))))
+                        (catch InvocationTargetException e (ResourceBundle/uncheckedThrow e))
+                        (catch NoSuchMethodException e
+                          (throw (InstantiationException.
+                                   (java-str "public no-arg constructor does not exist in "
+                                             (.getName bundleClass)))))))
+                    (throw (ClassCastException.
+                             (java-str (.getName c) " cannot be cast to ResourceBundle")))))
+              (catch ClassNotFoundException e))
+          (.equals format "java.properties")
+            (let [^:final resourceName (.toResourceName0 this bundleName "properties")]
+              (when (nil? resourceName) (return bundle))
+              (let [url (.getResource loader resourceName)]
+                (when (nil? url) (return nil))
+                (let [connection (.openConnection url)]
+                  (when reload (.setUseCaches connection false))
+                  (let [stream (.getInputStream connection)]
+                    (when (some? stream)
+                      (try (set! bundle (PropertyResourceBundle. stream)) (finally (.close stream))))))))
+          :else (throw (IllegalArgumentException. (java-str "unknown format: " format))))
+        bundle))
+
+    (method ^:public needsReload ^boolean [this ^String baseName ^Locale locale
+                                           ^:mutable ^String format ^ClassLoader loader
+                                           ^ResourceBundle bundle ^long loadTime]
+      (when (nil? bundle) (throw (NullPointerException.)))
+      (when (or (.equals format "java.class") (.equals format "java.properties"))
+        (set! format (.substring format 5)))
+      (let [^:mutable result false]
+        (try
+          (let [resourceName (.toResourceName0 this (.toBundleName this baseName locale) format)]
+            (when (nil? resourceName) (return result))
+            (let [url (.getResource loader resourceName)]
+              (when (some? url)
+                (let [^:mutable lastModified 0
+                      connection (.openConnection url)]
+                  (when (some? connection)
+                    (.setUseCaches connection false)
+                    (if (instance? JarURLConnection connection)
+                        (let [ent (.getJarEntry (cast JarURLConnection connection))]
+                          (when (some? ent)
+                            (set! lastModified (.getTime ent))
+                            (when (== lastModified -1) (set! lastModified 0))))
+                        (set! lastModified (.getLastModified connection))))
+                  (set! result (>= lastModified loadTime))))))
+          (catch NullPointerException npe (throw npe))
+          (catch Exception e))
+        result))
+
+    (method ^:private ^:static toOtherBundleName ^String [^String baseName ^String bundleName
+                                                          ^Locale locale]
+      (let [simpleName (.substring baseName (unchecked-add-int (.lastIndexOf baseName \.) 1))
+            suffix (.substring bundleName
+                               (unchecked-add-int
+                                 (.lastIndexOf bundleName simpleName)
+                                 (.length simpleName)))
+            ^String otherSuffix (switch (.getLanguage locale)
+                                  "he" (.replaceFirst suffix "^_he(_.*)?$" "_iw$1")
+                                  "id" (.replaceFirst suffix "^_id(_.*)?$" "_in$1")
+                                  "yi" (.replaceFirst suffix "^_yi(_.*)?$" "_ji$1")
+                                  "iw" (.replaceFirst suffix "^_iw(_.*)?$" "_he$1")
+                                  "in" (.replaceFirst suffix "^_in(_.*)?$" "_id$1")
+                                  "ji" (.replaceFirst suffix "^_ji(_.*)?$" "_yi$1")
+                                  suffix)]
+        (if (.equals suffix otherSuffix)
+            bundleName
+            (java-str (.substring bundleName 0 (.lastIndexOf bundleName suffix)) otherSuffix)))))
+
+  (method ^:private ^:static uncheckedThrow :type-params [(T extends Throwable)] :throws [T] ^void [^Throwable t]
+    (if (some? t) (throw t) (throw (Error. "Unknown Exception"))))
 
   (defclass ^:private ^:static SingleFormatControl
     :extends Control

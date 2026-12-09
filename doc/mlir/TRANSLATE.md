@@ -1033,10 +1033,131 @@ Each step has the three controls Q4's have: 12 new, all 125 controls of the chec
 - **Others: 4.** These are the teams reduction a distribute may capture 1, omp.threadprivate 1, omp.groupprivate on the
   host 1, and the program address space 4 (openmp-target-default-as) 1.
 
+## Q7: the kernels' regions on the device (as built, 2026-12-09)
+
+Queue 633, track Q7, branch `mlir2-Q-translate`, on mlir2-1208 392fa9a8a (Q6's second group merged). It ports the
+OpenMP constructs inside a kernel on the target device: omp.parallel, omp.teams, omp.wsloop, omp.distribute, omp.simd and
+the atomics. Everything is ported at the pin:
+- `OpenMPToLLVMIRTranslation.cpp`: convertOperation's check for a host operation in device code ("unsupported host op
+  found in device"), extractAtomicControlFlags, and convertOmpWsloop's no-loop kernel (`spmd_no_loop`);
+- `mlir/lib/Dialect/OpenMP/Utils/Utils.cpp`: opInSharedDeviceContext, in full (the nearest omp.target and omp.parallel
+  among the parents, else the function's declare target device type);
+- `OMPIRBuilder.cpp`: createParallel's device path, targetParallelCallback (`__kmpc_parallel_60`),
+  createTargetParallelWrapper, the DeviceSharedMem outline info, getTargetKernelExecMode and isGenericKernel,
+  applyWorkshareLoopTarget, workshareLoopTargetCallback, createTargetLoopWorkshareCall, getKmpcForStaticLoopForType,
+  createTeams' and createDistribute's device paths, emitAtomicUpdate's AMDGPU metadata, and
+  OffloadEntriesInfoManager::registerTargetRegionEntryInfo on the device;
+- `CodeExtractor.cpp`: the argument struct in address space 0 (ArgsInZeroAddressSpace) and isAlignmentPreservedForAddrCast;
+- `Value.cpp`: the walk of stripPointerCasts; `LLVMContext.cpp`: getMDKindID's registration order.
+
+### The files
+
+| File | Lines (Q6's second group) | What changed |
+|---|---|---|
+| `arbace/mlir/llvm/ompb.ae` | 4,448 (4,167) | the device's parallel, workshare loops, teams and distribute; the extractor's struct in address space 0 and shared memory; the atomics' AMDGPU metadata; no target region entry on the device |
+| `arbace/mlir/llvm/omp.ae` | 2,987 (2,923) | the ops ported on the device, the host-op check, opInSharedDeviceContext, the atomic control flags, the no-loop kernel |
+| `arbace/mlir/llvm.ae` | 2,533 (2,526) | the function op being converted (`*func-op*`), register-md-kind! |
+| `arbace/mlir/llvm/writer.ae` | 446 (441) | the registered metadata kinds ranked after the fixed ones, in their order |
+
+### The curve
+
+The omp files, 358 sections. No step lost a section that passed before.
+
+| Commit | Step | omp sections passing |
+|---|---|---|
+| d79fb1f92 | Q6's second group | 307 |
+| 9b73d3bad | omp.parallel in a kernel: omptarget-parallel-llvm, openmp-private-allloca-hoisting, openmp-target-spmd-num-threads-i64 | 310 |
+| 6484056c4 | omp.wsloop in a kernel: omptarget-wsloop, -wsloop-collapsed, -parallel-wsloop | 313 |
+| 3494cd87c | omp.teams and omp.distribute in a kernel: omptarget-teams-llvm, -debug-loop-loc, -private-llvm, -memcpy-align-metadata, openmp-target-launch-device | 318 |
+| e6b3ae377 | omp.simd and the atomics in a kernel: openmp-target-simd-on_device, omptarget-atomic-update-control-options, -capture-control-options | 321 |
+
+### What each step does
+
+- **The host-op check.** On the device, an operation other than omp.target, omp.map.info, a terminator or omp.yield
+  fails with "unsupported host op found in device" when isHostDeviceOp holds for it. The operations the port does not take
+  on the device yet are still refused (O5).
+- **omp.parallel in a kernel.** createParallel always takes the thread ID on the device and pushes no thread count.
+  The thread ID and zero addresses are cast to address space 0 after their allocas (`tid.addr.ascast`) when allocas live in
+  another space. If the kernel is generic (no `__kmpc_target_init` in its entry, or an execution mode with the generic bit),
+  the region's shared values use device shared memory: the argument struct and the `.reloaded` values go through
+  `__kmpc_alloc_shared`, and are freed at the region's deallocation blocks. After the outlining, targetParallelCallback
+  puts the `[N x ptr]` argument array at the outer alloca point, then calls `__kmpc_parallel_60` with its 10 arguments. The
+  wrapper `NAME.wrapper` (i16 zeroext, i32) is built by createTargetParallelWrapper. The outlined function's argument
+  struct is a `ptr` in address space 0 (ArgsInZeroAddressSpace), and the struct's alloca is cast to it
+  (`structArg.ascast`).
+- **omp.wsloop in a kernel.** applyWorkshareLoopTarget splits the latch (`omp.prelatch`) and outlines the body. Its
+  counter is a fresh alloca loaded at the preheader, replacing the induction variable in the region. Then
+  workshareLoopTargetCallback splices the replacer's setup into the preheader and branches it to the exit. It deletes the
+  loop's blocks from the header, erases the call, and calls `__kmpc_{for,distribute,distribute_for}_static_loop_{4u,8u}`.
+  Except for distribute, the call passes the thread count (`omp_get_num_threads`, `num.threads.cast`). A distribute-for
+  passes the no-loop flag of a `spmd_no_loop` kernel when the loop is the kernel's captured one.
+- **omp.teams and omp.distribute in a kernel.** createTeams on the device pushes no team count and adds no post-outline
+  step: the fake global and thread ID allocas stay, and the outlined function is called directly. createDistribute on the
+  device outlines its region (the outer alloca block, the region's deallocation blocks).
+- **No target region entry on the device.** On the device, registerTargetRegionEntryInfo returns at once for an entry that
+  the host's offload metadata did not initialize. That metadata comes only from omp.host_ir_filepath, which is refused. So
+  a device module has no `omp_offload.info`, no offloading entry, and its kernels lack createOffloadEntry's attributes
+  (`kernel`, `uniform-work-group-size`, `mustprogress`). openmp-target-launch-device's CHECK lines name the kernel's
+  attribute group exactly, without them. The place's count is not incremented on the device either.
+- **The extractor's `!align` on AMDGPU.** An input's alignment is taken after stripPointerCasts (its bitcasts,
+  addrspacecasts and all-zero GEPs), because AMDGPU's casts keep it (isAlignmentPreservedForAddrCast).
+  omptarget-memcpy-align-metadata names those values.
+- **omp.simd and the atomics in a kernel.** Neither has a device path in the builder. An atomic update's or capture's
+  atomicrmw on AMDGPU carries the atomic control's metadata, each an empty node: `amdgpu.ignore.denormal.mode` when asked,
+  `amdgpu.no.fine.grained.memory` and `amdgpu.no.remote.memory` unless fine-grained or remote memory is asked. These kinds
+  are not fixed: LLVMContext numbers them as they are first set, and an instruction's attachments print in their IDs' order.
+  The module now records them in that order (`register-md-kind!`), and the writer ranks them after the fixed kinds.
+
+### The controls
+
+One step's three, as Q4's: 3 new, all 128 controls of the check hold.
+
+| Step | Positive (subject) | `:omp`'s break point | Foreign CHECK lines |
+|---|---|---|---|
+| the device's workshare loops | omptarget-parallel-wsloop#0 | createTargetLoopWorkshareCall's thread count passed as 0 (on omptarget-wsloop#0) | omptarget-teams-llvm#0's, on omptarget-wsloop#0 |
+
+### Measured (2026-12-09T09:16Z, mlir2-Q-translate aac188101: 62823bd12 with mlir2-1208 392fa9a8a merged)
+
+**Sections: 707.**
+
+| Result | Count |
+|---|---|
+| pass | 667 |
+| fail | 6, all `:cross-section-checks` as before |
+| unchecked | 10, all `:no-check-lines` as before |
+| refused | 24: omp 23, rocdl 1 |
+
+**Files: 285.** 265 pass, 20 refused.
+
+**The proofs.**
+- Unclassed: 0. The whole run, saved, took 67.3 s under the guard. `--record --judge` recorded it, ran the controls on the
+  tree, exited 0, and all 128 controls hold.
+- Against the base head's whole run (392fa9a8a's tree, saved the same way): 38 rows differ. 14 sections and 14 files went
+  from refused to pass, and 5 sections and 5 files are refused for another reason further on. None is worse.
+- Of the 669 outputs both runs produced, 656 are byte for byte the same. The other 13 are device modules. Each differs
+  only in what the pin's device leaves out: the offloading entries, `omp_offload.info`, `llvm.offloading.symbols`, and the
+  kernel's `kernel`, `uniform-work-group-size` and `mustprogress`. With those taken out and the metadata renumbered, each
+  is the same.
+- The host's `llvm-as` (23.1.7) accepts all 683 outputs without a warning.
+- The host's FileCheck (23.1.7) was run by hand on every one of the 667 passing sections, against the pinned file's
+  section (or the whole file when its RUN line does not split it), and passes all 667. llvmir-debug's sections 1-21 were
+  run with the file's prefixes, `CHECK,RECORDS`, with unused prefixes allowed.
+
+**What omp still refuses (23 sections).**
+- **The GPU reductions: 10** (`:gpu-reductions`). 5 reach createReductionsGPU. 3 stop before it, at a reduction
+  variable's addrspacecast. 2 stop at the teams reduction a distribute may capture.
+- **Other device work: 4.** These are omp.groupprivate on the device 2, omp.alloc_shared_mem 1 and a SPIR-V module's
+  runtime calls 1.
+- **O4b's rest: 5.** These are a simd loop's if clause 2, its aligned variables 1, task affinity 1 and a taskloop's
+  collapse 1.
+- **Others: 4.** These are the teams reduction a distribute may capture on the host 1, omp.threadprivate 1,
+  omp.groupprivate on the host 1, and the program address space 4 (openmp-target-default-as) 1.
+
 ## Limits known
 
-- Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. A custom kind
-  registered at first use in LLVM sorts after them here, in the table's place. No test met a difference.
+- Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom
+  kinds come after them: in their registration order when the module registers them (`register-md-kind!`, Q7's AMDGPU
+  atomics), else in the order of the instruction's list. No test met a difference.
 - No verifier runs on the produced module. MLIR's own verifier errors come from `arbace.mlir.verify` (track M), not here.
 - The data layout's effects reach sizes, alignments, index widths and the folds. A program address space other than 0 is
   refused. The alloca and global address spaces (`A`, `G`) only matter to the OpenMP translation. Q4 refuses an OpenMP value
@@ -1051,9 +1172,9 @@ Each step has the three controls Q4's have: 12 new, all 125 controls of the chec
 1. The other dialects' `LLVMTranslationDialectInterface`s. Q3 ported NVVM, VCIX, GPU (target-independent), ROCDL's module flags,
    Ptr and OpenMP's O1. Q4 ported OpenMP's O2-O4 and O3b's collapse and static chunked schedule. Q5 ported O5's host side,
    the kernel on the device and acc. Still left:
-   - O5's device side inside a kernel (28 sections): the device's parallel (targetParallelCallback, `__kmpc_parallel_60`),
-     teams, wsloop (applyWorkshareLoopTarget), simd, groupprivate and alloc_shared_mem; then the GPU reductions
-     (`:gpu-reductions`, 10, OMPIRBuilder.cpp:3173-4960);
+   - the GPU reductions (`:gpu-reductions`, 10, OMPIRBuilder.cpp:3173-4960), then groupprivate, alloc_shared_mem and
+     SPIR-V's runtime calls on the device (4). Q7 ported the device's parallel, teams, wsloop, distribute, simd and atomics:
+     see "Q7: the kernels' regions on the device";
    - O4b's rest (5), threadprivate and groupprivate (2). Q6 ported allocate_dir, cancellation and the declare_target
      globals on the device, then O6 and fixupDebugInfoPostExtraction. See "Q6's second group: O6's loop transformations,
      and debug info in outlined regions", "What omp still refuses".

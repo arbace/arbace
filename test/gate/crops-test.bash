@@ -110,7 +110,7 @@ gate_crop_pins_list "$w/pins.edn" > "$w/pins-awk.tsv"; crops pins "$w/pins.edn" 
 cmp -s "$w/pins-awk.tsv" "$w/pins-ae.tsv" && [ "$(cut -f1 "$w/pins-awk.tsv" | LC_ALL=C sort | tr '\n' ' ')" = "$(cut -f1 "$w/pins0.tsv" | LC_ALL=C sort | tr '\n' ' ')" ] \
   && ok "the gated crops' pins (steps.edn's; not :zz-test's empty entry), awk and gate.crops alike" \
   || { bad "the pins differ or are wrong"; diff "$w/pins-awk.tsv" "$w/pins-ae.tsv"; cat "$w/pins-awk.tsv"; }
-cmp -s "$w/pins0.tsv" "$w/pins0-ae.tsv" && [ "$(cut -f1 "$w/pins0.tsv" | LC_ALL=C sort | tr '\n' ' ')" = "asm-amd64 asm-arm64 asm-riscv64 cpp haskell llvm ocaml python rust scheme " ] && ok "steps.edn gates C++, Haskell, LLVM IR, OCaml, Rust and Scheme (merge plan batches 1-2), the two assembly crops (AX10), Python (queue 317) and riscv64 assembly (RV9): --pins checks their pins" || bad "steps.edn's crop pins: $(cat "$w/pins0.tsv")"
+cmp -s "$w/pins0.tsv" "$w/pins0-ae.tsv" && [ "$(cut -f1 "$w/pins0.tsv" | LC_ALL=C sort | tr '\n' ' ')" = "asm-amd64 asm-arm64 asm-riscv64 cpp haskell llvm mlir ocaml python rust scheme " ] && ok "steps.edn gates C++, Haskell, LLVM IR, OCaml, Rust and Scheme (merge plan batches 1-2), the two assembly crops (AX10), Python (queue 317), riscv64 assembly (RV9) and MLIR (ML11): --pins checks their pins" || bad "steps.edn's crop pins: $(cat "$w/pins0.tsv")"
 
 # ---- GTS216 (a)'s chains
 cat > "$w/cc.edn" <<'F'

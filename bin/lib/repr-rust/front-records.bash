@@ -9,7 +9,7 @@
 #   std       the helper's std-names.edn and std-iface.edn (--std-names, --std-iface: RFS4, RFP26 (a)), their digests also
 #             test/rust/front/std-{names,iface}.sha256's
 #   built     rustc's MIR after mir_built and after each pass to runtime MIR (-Zdump-mir, the .after.mir files only: the judge
-#             reads no .before.mir) of test/rust/front/a*.rs and opaque1.rs (RFP33 (a)), members NAME/FILE
+#             reads no .before.mir) of test/rust/front/a[0-9]*.rs and opaque1.rs (RFP33 (a)), members NAME/FILE
 #   captures  each closure's kind, captures and fake reads (--captures, RFP20 (a)) of test/rust/synthetic/closures.rs and the
 #             test/rust/front/ programs with a closure, members NAME.cap.edn
 #   rsi       RF11 (doc/rust/FRONTEND-SURVEY.md, "As built: RF11 (first slice)"): bin/rsi check --front own's record of each
@@ -21,7 +21,7 @@
 #             or output (the judge is rsi's: test/rust/ref-rustc-1.99.1.edn)
 #   mono      run-built's record (RFP23 (b)): the helper's --mono-mir dump (the symbols, instances and layouts, std's
 #             resolved callees, the bodies the program's own replace) and rustc's executable's exit status and output, of
-#             test/rust/front/a*.rs, members NAME/NAME.record.edn, NAME/status, NAME/stdout; the checkout's absolute path in
+#             test/rust/front/a[0-9]*.rs, members NAME/NAME.record.edn, NAME/status, NAME/stdout; the checkout's absolute path in
 #             the dump's locations written @ROOT@ and put back at the read
 # An entry's key: the kind, the program's path in the checkout and the SHA-256 of its bytes, the helper's source digest
 # (bin/repr-rust's helper_hash), the flags and (built) the passes dumped; the toolchain's identity is the manifest's header's.
@@ -46,8 +46,8 @@ rfr_programs() {
   case $1 in
     std) echo std ;;
     # RFP33 (a): opaque1.rs, the pass judge's opaque types, built (not run: its closures behind opaque types are RF11's)
-    built) (cd "$root" && ls test/rust/front/a*.rs test/rust/front/opaque1.rs) ;;
-    mono) (cd "$root" && ls test/rust/front/a*.rs) ;;
+    built) (cd "$root" && ls test/rust/front/a[0-9]*.rs test/rust/front/opaque1.rs) ;;
+    mono) (cd "$root" && ls test/rust/front/a[0-9]*.rs) ;;
     rsi) rfr_rsi_list | cut -d$'\x1f' -f1 ;;
     captures) (cd "$root" && { echo test/rust/synthetic/closures.rs; for f in test/rust/front/*.rs; do grep -q '|' "$f" && echo "$f"; done; }) ;;
   esac

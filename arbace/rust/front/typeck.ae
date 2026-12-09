@@ -59,11 +59,30 @@
 (def ^:private int-tys #{:int :uint})
 (def ^:private unit [:tuple []])
 
+(defn- opaque-own-region?
+  "queue 600l (slice 33b, the host's review batch H): a region an opaque type's bound binds itself, as collect writes it in the
+  bound's clauses: Fn sugar's elided `[:re-bound nil N]`, a written `for<'y>`'s `[:re-bound \"'y\" :for]` (the bound's binder,
+  not the signature's late-bound regions nor a body's)"
+  [r]
+  (and (vector? r) (= :re-bound (first r)) (or (number? (nth r 2 nil)) (= :for (nth r 2 nil)))))
+
 (defn- generalize
   "A type variable's value as generalization makes it (generalize.rs): each free region a fresh region variable, so two
   values of one written type are not the same type (the reborrows CoerceMany's LUB adds); bound regions kept"
   [t]
   (cond (and (vector? t) (#{:re-static :re-early :re-erased :re-var} (first t))) [:re-var (swap! *next-var* inc)]
+        ;; queue 600l (slice 33b, review batch H): an opaque type's bounds keep the regions they bind (opaque-own-region?), the
+        ;; others generalized: generalize.rs relates an opaque type's arguments, its bounds are no part of the type; the local
+        ;; of `let f = ek1(&k)` took the call's type with the bound's regions fresh variables, erased at writeback, `impl Fn(&u8)
+        ;; -> bool + '_`, rustc's `impl for<'a> Fn(&'a u8) -> bool + '_` (pa1's user1; the call's own fact kept the binder)
+        (and (vector? t) (= :opaque (first t)) (vector? (second t)))
+        (let [g (fn g [y] (cond (opaque-own-region? y) y
+                                (c/region? y) (generalize y)
+                                (and (vector? y) (#{:dyn :fnptr :opaque} (first y))) (generalize y)
+                                (vector? y) (mapv g y)
+                                (map? y) (into {} (for [[k v] y] [k (g v)]))
+                                :else y))]
+          (into [:opaque (g (second t))] (map #(if (vector? %) (generalize %) %) (drop 2 t))))
         ;; RF13e: a body's late-bound region (ReLateParam: the signature's `&[T]` liberated) is free too; one bound inside
         ;; the type (a fn pointer's binder) kept
         (and (vector? t) (= :re-bound (first t)) (not= :inner (nth t 2 nil))) [:re-var (swap! *next-var* inc)]
@@ -339,6 +358,21 @@
                           :else x))]
     (into [:dyn (into {} (for [[k v] (second t)] [k (b v)]))] (map f (drop 2 t)))))
 
+(declare fn-sugar-binder)
+
+(defn- opaque-bound-binder
+  "queue 600l (slice 33b, the host's review batch H): an opaque type's clause with its Fn bound's own regions as its binder's,
+  `:inner` (fn-sugar-binder's `[:re-bound nil :inner N-1]` for collect's Fn sugar `[:re-bound nil N]`; a `for<'y>` the bound
+  writes, collect's `[:re-bound \"'y\" :for]`, by its name), so that erasure keeps them as erase_regions keeps bound regions:
+  typeck's erase and writeback's erase-all"
+  [cl]
+  (let [for-inner (fn fi [x] (cond (and (vector? x) (= :re-bound (first x)) (string? (second x)) (= :for (nth x 2 nil))) [:re-bound (second x) :inner]
+                                   (and (vector? x) (#{:dyn :fnptr} (first x))) x
+                                   (vector? x) (mapv fi x)
+                                   (map? x) (into {} (for [[k v] x] [k (fi v)]))
+                                   :else x))]
+    (fn-sugar-binder (for-inner cl))))
+
 (defn- erase
   "A type's anonymous regions erased; 'static and the named ones kept (coercion's no-op case compares them)"
   [t]
@@ -350,6 +384,13 @@
         (c/region? t) [:re-erased]
         ;; (queue 600g: a trait object's binder kept, dyn-binder)
         (and (vector? t) (= :dyn (first t)) (map? (second t))) (dyn-binder erase t)
+        ;; (queue 600l, slice 33b, the host's review batch H: and an opaque type's Fn bounds' binder, fn-sugar-binder's `[:re-bound
+        ;; nil :inner N-1]`, as the defining body's raw-bounds keep it (erase_regions keeps bound regions): a local of `ek1(&k)`'s
+        ;; type printed `impl Fn(&K) -> bool + '_`, rustc's `impl for<'a> Fn(&'a K) -> bool + '_`; the calls through the bound
+        ;; read its clauses as a trait object's, whose binder dyn-binder keeps)
+        ;; (a `for<'y>` written in the bound, `[:re-bound "'y" :for]`, its name kept as dyn-binder keeps an object's, `:inner`)
+        (and (vector? t) (= :opaque (first t)) (vector? (second t)))
+        (into [:opaque (mapv #(erase (opaque-bound-binder %)) (second t))] (map #(if (vector? %) (erase %) %) (drop 2 t)))
         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (erase %) (map? %) (into {} (for [[k v] %] [k (erase v)])) :else %) (rest t)))
         (vector? t) (mapv erase t)
         :else t))
@@ -439,8 +480,22 @@
   [sig]
   (let [m (atom {})
         late? (fn [r] (and (vector? r) (= :re-bound (first r)) (not= :inner (nth r 2 nil))))
+        ;; (queue 600l, slice 33b: an opaque type's bounds bind their own regions, collect's Fn sugar `[:re-bound nil N]` and a
+        ;; written `for<'y>`'s `[:re-bound "'y" :for]`, left to the bound (typeck's erase keeps them, :inner); the signature's
+        ;; regions the bounds capture, `+ 'a`, instantiated with the rest: prepare_resize's call in resize_inner typed its
+        ;; ScopeGuard's `impl FnMut(&mut RawTableInner) + '_`, its bound's region a fresh variable, rustc's `impl for<'a> FnMut(&'a
+        ;; mut RawTableInner) + '_`)
+        bound? opaque-own-region?
         f (fn f [x] (cond (late? x) (or (get @m x) (let [v [:re-var (swap! *next-var* inc)]] (swap! m assoc x v) v))
                           (and (vector? x) (#{:fnptr :dyn} (first x))) x
+                          (and (vector? x) (= :opaque (first x)) (vector? (second x)))
+                          (let [g (fn g [y] (cond (bound? y) y
+                                                  (late? y) (f y)
+                                                  (and (vector? y) (#{:fnptr :dyn} (first y))) y
+                                                  (vector? y) (mapv g y)
+                                                  (map? y) (into {} (for [[k v] y] [k (g v)]))
+                                                  :else y))]
+                            (into [:opaque (g (second x))] (map #(if (vector? %) (f %) %) (drop 2 x))))
                           (and (vector? x) (keyword? (first x))) (into [(first x)] (map #(cond (vector? %) (f %) (map? %) (into {} (for [[k v] %] [k (f v)])) :else %) (rest x)))
                           (vector? x) (mapv f x)
                           (map? x) (into {} (for [[k v] x] [k (f v)]))
@@ -1021,6 +1076,9 @@
                (:predicates (get (:traits c/*si*) d))))))
 
 (def ^:dynamic *strict-params* false)   ; RF12: a parameter's clause holds by the parameter environment alone (copy-ty?)
+;; queue 600e (600e-85): a closure's builtin Copy (builtin_copy_clone_conditions: every upvar Copy) decided by the caller, a function
+;; of the closure type (build's copy?, which knows a closure's upvars); nil: Copy holds, as typeck assumes of an accepted program
+(def ^:dynamic *closure-copy* nil)
 
 (declare variants-any all-fields-of-variant)
 (defn- freeze?
@@ -1210,7 +1268,10 @@
         (if (and (= :tuple (first tup)) (= (count (second tup)) (count (:inputs sig))))
           (unify-all (vec (:inputs sig)) (vec (second tup)))
           true))
-      (and (#{:closure :fndef :fnptr} (first self)) (nil? (coroutine-sig self)) (#{"core::clone::Clone" "core::marker::Copy"} tr)) true
+      (and (#{:closure :fndef :fnptr} (first self)) (nil? (coroutine-sig self)) (#{"core::clone::Clone" "core::marker::Copy"} tr))
+      ;; (queue 600e, 600e-85: a closure's Copy by its upvars where the caller knows them, *closure-copy*: MaybeDangling<C>'s derived
+      ;; `impl<P: Copy> Copy` at a closure C owning a Sender is no Copy, so spawn_unchecked's {closure#1} glue drops that field)
+      (if (and *closure-copy* (= :closure (first self)) (= "core::marker::Copy" tr)) (boolean (*closure-copy* self)) true)
       ;; RF13e: the builtin Copy and Clone of tuples and arrays (builtin_copy_clone_conditions: their elements'), `()`
       ;; among them (`Result<(), fmt::Error>: Copy`)
       (and (#{:tuple :array} (first self)) (#{"core::clone::Clone" "core::marker::Copy"} (or (c/ext-of-local tr) tr)))
@@ -2530,8 +2591,13 @@
             tr (some (fn [c] (when (and (= :trait (first c)) (fn-traits (first (second c)))) (second c))) cs)
             out (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c))) (nth c 3))) cs)]
         (when tr (let [args (shallow (second (second tr)))] (when (= :tuple (first args)) [(second args) (or out (fresh :ty))]))))
+      ;; (queue 600k (s32): the trait object's binder kept as the signature's late-bound regions, dyn-binder's `[:re-bound nil
+      ;; :inner N-1]` for a local type's Fn sugar `[:re-bound nil N]`, which erasure took for free regions: hashbrown's
+      ;; reserve_rehash `&|table, index| ..` for raw.rs' own `&dyn Fn(&mut Self, usize) -> u64`, `for<'a> extern "rust-call"
+      ;; fn((&'a mut RawTableInner, usize)) -> u64` in its type, as deduce_sig_from_dyn keeps the object's bound variables;
+      ;; another module's object, the interface's `'^^#N`, was already)
       (= :dyn (first ex))
-      (let [{:keys [principal projections]} (second ex)]
+      (let [{:keys [principal projections]} (second (dyn-binder identity ex))]
         (when (and principal (fn-traits (first principal)))
           (let [args (shallow (first (second principal)))]
             (when (= :tuple (first args))
@@ -2565,7 +2631,18 @@
         ;; type: addr2line's find_frames' `|r| match r { Ok((Some(function), ..)) .. }` for LoopingLookup::new_lookup's
         ;; `F: FnMut(L::Output)`, L another module's opaque type, `[:ext-opaque ..]` by its bounds)
         ins (when ins (mapv #(if (some (fn [x] (and (vector? x) (= :proj (first x)))) (tree-seq coll? seq %)) (deep-normalize %) %) ins))
-        ptys (vec (map-indexed (fn [i p] (if (and (:ty p) (not= :infer (:kind (:ty p)))) (body-ty (:ty p)) (or (nth ins i nil) (fresh :ty)))) (:params e)))
+        ;; (queue 600k (s33): without a deduced signature, sig_of_closure_no_expectation's supplied signature: an annotated
+        ;; parameter's elided lifetimes are the closure's own late-bound regions, `[:re-bound nil :inner N]` in the
+        ;; parameters' order (resolve_lifetime's AnonymousCreateParameter on the closure's binder, as a fn pointer type's
+        ;; are), which erasure keeps: std's Context::with `|cx: &Context| -> R { .. }`, `for<'a> extern "rust-call"
+        ;; fn((&'a Context,)) -> R` in its type. With one, the expected signature binds them, as before)
+        binder (atom 0)
+        ptys (vec (map-indexed (fn [i p] (if (and (:ty p) (not= :infer (:kind (:ty p))))
+                                           (if ins
+                                             (body-ty (:ty p))
+                                             (binding [c/*elided* :fn-binder c/*binder-counter* binder] (body-ty (:ty p))))
+                                           (or (nth ins i nil) (fresh :ty))))
+                               (:params e)))
         ret (if (:output e) (body-ty (:output e)) (or out (fresh :ty)))
         env (atom {})]
     (doseq [[p t] (map vector (:params e) ptys)] (check-pat (:pat p) t env :none))
@@ -2634,6 +2711,9 @@
       :ref (not (nth t 2))
       :tuple (every? copy-ty? (second t))
       :array (copy-ty? (second t))
+      ;; (queue 600e, 600e-86: a closure itself by *closure-copy* where it is bound, closure-kinds!'s, as inside an ADT; else
+      ;; no Copy, as before)
+      :closure (boolean (and *closure-copy* (nil? (coroutine-sig t)) (*closure-copy* t)))
       :infer (#{:int :float} (second t))
       :param (boolean (some (fn [cl] (and (= :trait (first cl)) (= (c/lang "copy") (first (second cl))) (= t (shallow (first (second (second cl))))))) (param-env)))
       ;; RF12: the impl's clauses on a parameter by the parameter environment (`impl<T: Copy> Copy for MaybeUninit<T>` is not
@@ -2651,83 +2731,149 @@
   [e]
   (last (filter #(and (= (:span %) (:span e)) (= (:kind %) (get kind-names (:kind e))) (= *owner* (:owner %))) @*facts*)))
 
+(defn- pat-names
+  "The names a pattern binds (its `:binding` nodes', `x @ Some(y)`'s both)"
+  [pat]
+  (let [acc (java.util.HashSet.)]
+    (letfn [(w [y] (cond (map? y) (do (when (and (= :binding (:kind y)) (:name y)) (.add acc (:name y)))
+                                      (doseq [v (vals y)] (w v)))
+                         (sequential? y) (doseq [v y] (w v))
+                         :else nil))]
+      (w pat))
+    (set acc)))
+
 (defn- closure-uses
   "The uses of a closure body's captured variables: [[name mode] ...], mode :consume, :borrow or :mut
-  (ExprUseVisitor: consume, borrow, mutate), the consume of a Copy place a borrow"
+  (ExprUseVisitor: consume, borrow, mutate), the consume of a Copy place a borrow (queue 600k (s33): a name is the captured variable's until a binding of the closure's own shadows it,
+  by scope as rustc resolves it: a `let`'s pattern from the next statement on, a match arm's and an `if let`'s within their
+  arm and branch, a nested closure's parameters within its body; std's Context::with `|cx: &Context| { let f =
+  f.take().unwrap(); f(cx) }` uses the captured `f` mutably in the `let`'s initializer, where every name the closure bound
+  anywhere was taken for its own before)"
   [body upvars]
   (let [acc (java.util.ArrayList.)
-        place? (fn [e] (#{:path :field :index :unary} (:kind e)))]
-    (letfn [(use! [e mode]
+        place? (fn [e] (#{:path :field :index :unary} (:kind e)))
+        ;; (queue 600k (s33), the host's review batch H: walk_adjustment: a place whose adjustments borrow it is borrowed, not
+        ;; consumed, mutably by a `&mut` Borrow (expr_use_visitor.rs' AutoBorrow): an argument `r: &mut T` reborrowed for a
+        ;; `&mut T` parameter (Deref, Borrow(&mut): `&mut *r`) is a mutable borrow of `*r`, `|| bump(r, i)` FnMut, not
+        ;; FnOnce, its call `g()` through `&mut g` as rustc's; a `&mut` to `*mut` coercion's Borrow(RawPtr(Mut)) mutable too,
+        ;; as build's euv-walk-adjustment takes it)
+        place-mode (fn [e mode] (let [f (fact-of e) adj (:adj f)]
+                                  (cond (some (fn [[k t]] (and (= "Borrow" k) (vector? t)
+                                                               (case (first t) :ref (nth t 2) :ptr (second t) false)))
+                                              adj) :mut
+                                        (some (fn [[k _]] (= "Borrow" k)) adj) (if (= mode :mut) :mut :borrow)
+                                        (and (= mode :consume) (some-> f :ty deep copy-ty?)) :borrow
+                                        :else mode)))
+        ;; an `if`'s condition's `let` patterns (`if let P = e && let Q = f`): their bindings are the then branch's
+        cond-names (fn cond-names [c] (case (:kind c)
+                                        :let (pat-names (:pat c))
+                                        :binary (if (= "&&" (:op c)) (into (cond-names (:lhs c)) (cond-names (:rhs c))) #{})
+                                        #{}))]
+    (letfn [(use! [e mode sh]
               (case (:kind e)
                 :path (let [segs (:segs (:path e)) nm (:ident (first segs))]
-                        (when (and (= 1 (count segs)) (contains? upvars nm)) (.add acc [nm mode])))
-                :field (walk (:expr e) (if (= mode :consume) :consume mode))
-                :index (do (walk (:expr e) (if (= mode :mut) :mut :borrow)) (walk (:index e) :consume))
-                :unary (if (= "*" (:op e)) (walk (:expr e) (if (= mode :mut) :mut :borrow)) (walk (:expr e) :consume))
+                        (when (and (= 1 (count segs)) (contains? upvars nm) (not (contains? sh nm))) (.add acc [nm mode])))
+                :field (walk (:expr e) (if (= mode :consume) :consume mode) sh)
+                :index (do (walk (:expr e) (if (= mode :mut) :mut :borrow) sh) (walk (:index e) :consume sh))
+                :unary (if (= "*" (:op e)) (walk (:expr e) (if (= mode :mut) :mut :borrow) sh) (walk (:expr e) :consume sh))
                 nil))
-            (walk [e mode]
+            (walk [e mode sh]
               (when (map? e)
                 (case (:kind e)
-                  (:path :field :index)
-                  (use! e (if (and (= mode :consume) (some-> (fact-of e) :ty deep copy-ty?)) :borrow mode))
-                  :unary (if (= "*" (:op e))
-                           (use! e (if (and (= mode :consume) (some-> (fact-of e) :ty deep copy-ty?)) :borrow mode))
-                           (walk (:expr e) :consume))
-                  :addr-of (walk (:expr e) (if (:mutbl e) :mut :borrow))
-                  (:assign :assign-op) (do (walk (:lhs e) :mut) (walk (:rhs e) :consume))
+                  (:path :field :index) (use! e (place-mode e mode) sh)
+                  :unary (if (= "*" (:op e)) (use! e (place-mode e mode) sh) (walk (:expr e) :consume sh))
+                  :addr-of (walk (:expr e) (if (:mutbl e) :mut :borrow) sh)
+                  (:assign :assign-op) (do (walk (:lhs e) :mut sh) (walk (:rhs e) :consume sh))
                   :method (let [adj (:adj (fact-of (:receiver e)))
                                 m (cond (some (fn [[k t]] (and (= "Borrow" k) (vector? t) (= :ref (first t)) (nth t 2))) adj) :mut
                                         (some (fn [[k _]] (= "Borrow" k)) adj) :borrow
                                         :else :consume)]
-                            (walk (:receiver e) m)
-                            (doseq [a (:args e)] (walk a :consume)))
+                            (walk (:receiver e) m sh)
+                            (doseq [a (:args e)] (walk a :consume sh)))
                   :call (let [adj (:adj (fact-of (:func e)))
                               m (cond (some (fn [[k t]] (and (= "Borrow" k) (vector? t) (= :ref (first t)) (nth t 2))) adj) :mut
                                       (some (fn [[k _]] (= "Borrow" k)) adj) :borrow
                                       (place? (:func e)) :consume
                                       :else :borrow)]
-                          (walk (:func e) m)
-                          (doseq [a (:args e)] (walk a :consume)))
+                          (walk (:func e) m sh)
+                          (doseq [a (:args e)] (walk a :consume sh)))
                   :binary (let [m (if (#{"==" "!=" "<" "<=" ">" ">="} (:op e)) :borrow :consume)]
-                            (walk (:lhs e) m) (walk (:rhs e) m))
-                  :match (do (walk (:expr e) :borrow) (doseq [a (:arms e)] (walk (:guard a) :borrow) (walk (:body a) mode)))
-                  :let (walk (:init e) :borrow)
-                  :block (do (doseq [st (:stmts (:block e))]
-                               (case (:kind st)
-                                 :let (walk (:init st) (if (:by-ref (:pat st)) :borrow :consume))
-                                 (:semi :expr) (walk (:expr st) :consume)
-                                 nil))
-                             (walk (:expr (:block e)) mode))
-                  :closure (walk (:body e) :consume)
+                            (walk (:lhs e) m sh) (walk (:rhs e) m sh))
+                  :match (do (walk (:expr e) :borrow sh)
+                             (doseq [a (:arms e)]
+                               (let [sh2 (into sh (pat-names (:pat a)))] (walk (:guard a) :borrow sh2) (walk (:body a) mode sh2))))
+                  :let (walk (:init e) :borrow sh)
+                  :if (do (walk (:cond e) :consume sh)
+                          (walk (:then e) :consume (into sh (cond-names (:cond e))))
+                          (walk (:else e) :consume sh))
+                  ;; (a loop's body and a let-else's `else` are blocks too, their statements walked: `|| loop { v.push(1); }`
+                  ;; FnMut, where the default branch below saw the block's tail alone)
+                  :loop (walk {:kind :block :block (:block e)} :consume sh)
+                  :block (let [sh (reduce (fn [sh st]
+                                            (case (:kind st)
+                                              :let (do (walk (:init st) (if (:by-ref (:pat st)) :borrow :consume) sh)
+                                                       (when (:els st) (walk {:kind :block :block (:els st)} :consume sh))
+                                                       (into sh (pat-names (:pat st))))
+                                              (:semi :expr) (do (walk (:expr st) :consume sh) sh)
+                                              sh))
+                                          sh (:stmts (:block e)))]
+                           (walk (:expr (:block e)) mode sh))
+                  :closure (walk (:body e) :consume (into sh (mapcat (comp pat-names :pat) (:params e))))
                   (doseq [v (vals (select-keys e [:expr :exprs :args :fields :base :cond :then :else :block :body :receiver :count]))]
-                    (cond (map? v) (if (:node v) (walk v :consume) (doseq [x (vals v)] (when (map? x) (walk x :consume))))
-                          (sequential? v) (doseq [x v] (cond (and (map? x) (:node x)) (walk x :consume)
-                                                             (map? x) (walk (:expr x) :consume)))
+                    (cond (map? v) (if (:node v) (walk v :consume sh) (doseq [x (vals v)] (when (map? x) (walk x :consume sh))))
+                          (sequential? v) (doseq [x v] (cond (and (map? x) (:node x)) (walk x :consume sh)
+                                                             (map? x) (walk (:expr x) :consume sh)))
                           :else nil)))))]
-      (walk body :consume))
+      (walk body :consume #{}))
     (vec acc)))
 
 (defn- closure-kinds!
   "closure_analyze: each closure's kind (the expectation's, else its captured variables' uses), then each call of a
-  closure value's autoref as the kind needs: `&` for Fn, `&mut` for FnMut, none for FnOnce"
+  closure value's autoref as the kind needs: `&` for Fn, `&mut` for FnMut, none for FnOnce. (Queue 600e, 600e-86, the host's
+  review batch I, 1: a closure's Copy, where a use asks it (`let w3 = w` of a `W<C>` whose derived Copy needs `C: Copy`), by
+  its captures, as rustc's upvar analysis asks type_is_copy_modulo_regions of the upvars' tuple, nested and earlier closures
+  first: a move closure by its used upvars' types, another by its uses all shared borrows (closure-uses' uses: by scope, a
+  place a Borrow adjustment borrows a borrow, queue 600k (s33)); *closure-copy* bound to it over
+  the kinds, so that the autoref here agrees with the kind build's closure_analyze gives (its copy? under the same rule))"
   []
-  (let [kinds (into {}
-                    (for [{:keys [text node env kind]} (when *closures* @*closures*)]
-                      [text (or kind
-                                (let [;; the closure's own bindings (its parameters', its lets') shadow the captured names
-                                      own (let [acc (java.util.HashSet.)]
-                                            (letfn [(w [y] (cond (map? y) (do (when (and (= :binding (:kind y)) (:name y)) (.add acc (:name y)))
-                                                                              (doseq [v (vals y)] (w v)))
-                                                                 (sequential? y) (doseq [v y] (w v))
-                                                                 :else nil))]
-                                              (w (:params node)) (w (:body node)))
-                                            (set acc))
-                                      upvars (set (remove own (mapcat keys env)))
-                                      uses (closure-uses (:body node) upvars)
-                                      ty-of (fn [nm] (some #(get % nm) (rseq env)))]
-                                  (cond (some (fn [[nm m]] (and (= m :consume) (not (copy-ty? (deep (ty-of nm)))))) uses) :fn-once
-                                        (some (fn [[_ m]] (= m :mut)) uses) :fn-mut
-                                        :else :fn)))]))]
+  (let [cls (vec (when *closures* @*closures*))
+        by-text (group-by #(:text (nth cls %)) (range (count cls)))
+        ;; each closure's upvars' uses and the upvars' types, by its index (kept, computed again only within a cycle)
+        infos (atom {})
+        info (fn [i]
+               (or (get @infos i)
+                   (let [{:keys [node env]} (nth cls i)
+                         ;; the closure's parameters shadow the captured names in its whole body, its own lets
+                         ;; and arms from where they bind (closure-uses' scopes; queue 600k (s33))
+                         own (pat-names (:params node))
+                         upvars (set (remove own (mapcat keys env)))
+                         r {:uses (closure-uses (:body node) upvars)
+                            :ty-of (fn [nm] (some #(get % nm) (rseq env)))}]
+                     (swap! infos assoc i r)
+                     r)))
+        copy-memo (atom {})
+        closure-copy (fn [t]
+                       (let [text (second t) is (get by-text text)]
+                         (cond
+                           ;; (another body's closure, or a text two closures share: typeck's assumption, as before)
+                           (not= 1 (count is)) true
+                           (contains? @copy-memo text) (get @copy-memo text)
+                           :else
+                           (do (swap! copy-memo assoc text true)   ; (a cycle: assumed, as before)
+                               (let [i (first is) {:keys [uses ty-of]} (info i)
+                                     r (boolean (if (= :move (:capture (:node (nth cls i))))
+                                                  (every? (fn [[nm _]] (copy-ty? (deep (ty-of nm)))) uses)
+                                                  (every? (fn [[_ m]] (= m :borrow)) uses)))]
+                                 (swap! copy-memo assoc text r)
+                                 r)))))
+        kinds (binding [*closure-copy* closure-copy]
+                (into {}
+                      (for [i (range (count cls)) :let [{:keys [text kind]} (nth cls i)]]
+                        [text (or kind
+                                  (let [{:keys [uses ty-of]} (info i)]
+                                    (cond (some (fn [[nm m]] (and (= m :consume) (not (copy-ty? (deep (ty-of nm)))))) uses) :fn-once
+                                          (some (fn [[_ m]] (= m :mut)) uses) :fn-mut
+                                          :else :fn)))])))]
     (doseq [[f text] (when *closure-calls* @*closure-calls*)]
       (case (get kinds text :fn)
         :fn-mut (mut-borrow! f)
@@ -3522,6 +3668,12 @@
   (cond (and (vector? t) (= :re-bound (first t)) (= :inner (nth t 2 nil))) t   ; bound within the type: kept
         (c/region? t) [:re-erased]
         (and (vector? t) (= :dyn (first t)) (map? (second t))) (dyn-binder erase-all t)   ; queue 600g: its binder kept
+        ;; queue 600l (slice 33b, review batch H): and an opaque type's Fn bounds' binder (opaque-bound-binder), as erase keeps it:
+        ;; a call's signature reaches writeback with the bound's regions as collect wrote them (sig-of's erase leaves the
+        ;; signature map alone; instantiate-late leaves them to the bound), so the local of `ek1(&k)` printed `impl Fn(&u8) ->
+        ;; bool + '_`, rustc's `impl for<'a> Fn(&'a u8) -> bool + '_` (pa1's user1; hashbrown's resize_inner's ScopeGuard)
+        (and (vector? t) (= :opaque (first t)) (vector? (second t)))
+        (into [:opaque (mapv #(erase-all (opaque-bound-binder %)) (second t))] (map #(if (vector? %) (erase-all %) %) (drop 2 t)))
         (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (erase-all %) (map? %) (into {} (for [[k v] %] [k (erase-all v)])) :else %) (rest t)))
         (vector? t) (mapv erase-all t)
         :else t))

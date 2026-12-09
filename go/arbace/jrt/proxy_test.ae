@@ -87,3 +87,58 @@
         (when (!= (.Get_O__O f p) h) (.Errorf t "h read by reflection: not h"))
         (.Set_O_O__V f p h2)
         (when (!= (Proxy_GetInvocationHandler_O__InvocationHandler p) h2) (.Errorf t "h written by reflection: not h2"))))))
+
+;; InvocationHandler.invokeDefault (queue 622, JB5): jdk26u's checks, then DefaultMethodFor's invoker (a stand-in here:
+;; arbace/lang's j2g_dyn.go sets the real one) with Method.invoke's converted arguments, its result boxed, what it
+;; throws thrown as it is (no InvocationTargetException).
+(go/func TestInvokeDefault [^{:tag (* testing/T)} t]
+  (let [saved ProxyClassFor
+        savedD DefaultMethodFor
+        ifaces (RefArrayOf Class_class testShape_class)
+        h (addr (lit testInvHandler :name "h"))]
+    (defer ((fn [] (set! ProxyClassFor saved) (set! DefaultMethodFor savedD))))
+    (set! ProxyClassFor testProxyClassFor)
+    (let [p (Proxy_NewProxyInstance_ClassLoader_Class1_InvocationHandler__O nil ifaces h)
+          describe (.GetMethod_String_Class1__Method testShape_class (Str "describe") (NewRefArray Class_class 0))
+          area (.GetMethod_String_Class1__Method testShape_class (Str "area") (NewRefArray Class_class 0))
+          over (.GetMethod_String_Class1__Method testBase_class (Str "over") (RefArrayOf Class_class Prim_int))
+          ^any seen nil
+          ^int calls 0]
+      (when (not (.IsDefault__Z describe)) (.Fatalf t "test.Shape.describe is not default"))
+      (when (== (thrown (fn [] (InvocationHandler_InvokeDefault_O_Method_O1__O nil describe nil))) "")
+        (.Errorf t "a null proxy: no exception"))
+      (when (== (thrown (fn [] (InvocationHandler_InvokeDefault_O_Method_O1__O p nil nil))) "")
+        (.Errorf t "a null method: no exception"))
+      (when (!= (thrown (fn [] (InvocationHandler_InvokeDefault_O_Method_O1__O (Str "x") describe nil))) "'proxy' is not a proxy instance")
+        (.Errorf t "a String as the proxy: not IllegalArgumentException"))
+      (when (!= (thrown (fn [] (InvocationHandler_InvokeDefault_O_Method_O1__O p area nil)))
+                (+ "\"" (.String (.ToString__String area)) "\" is not a default method"))
+        (.Errorf t "an abstract method: %q" (thrown (fn [] (InvocationHandler_InvokeDefault_O_Method_O1__O p area nil)))))
+      (when (!= (thrown (fn [] (InvocationHandler_InvokeDefault_O_Method_O1__O p over nil)))
+                (+ "\"" (.String (.ToString__String over)) "\" is not a default method"))
+        (.Errorf t "a class's method: not \"is not a default method\""))
+      ;; a world without the evaluator's proxies' defaults
+      (set! DefaultMethodFor nil)
+      (when (!= (thrown (fn [] (InvocationHandler_InvokeDefault_O_Method_O1__O p describe nil))) "java.lang.reflect.InvocationHandler.invokeDefault")
+        (.Errorf t "no DefaultMethodFor: not UnsupportedOperationException"))
+      ;; one without the method's body
+      (set! DefaultMethodFor (fn ^{:tag (func [any (slice any)] [any])} [^{:tag (* Method)} m] nil))
+      (when (== (thrown (fn [] (InvocationHandler_InvokeDefault_O_Method_O1__O p describe nil))) "")
+        (.Errorf t "no body: no exception"))
+      (set! DefaultMethodFor
+            (fn ^{:tag (func [any (slice any)] [any])} [^{:tag (* Method)} m]
+              (return (fn ^any [^any o ^{:tag (slice any)} args]
+                        (set! seen o)
+                        (set! calls (+ calls 1))
+                        (when (== calls 2) (panic (IllegalStateException_New_String (Str "from the default"))))
+                        (return (Str "described"))))))
+      (let [r (InvocationHandler_InvokeDefault_O_Method_O1__O p describe nil)]
+        (when (or (!= seen p) (!= (.String (StrOfObj r)) "described"))
+          (.Errorf t "invokeDefault: receiver %v result %v" seen r)))
+      ;; the default method's exception as it is (jdk26u's InvocationException unwrapped)
+      (when (!= (thrown (fn [] (InvocationHandler_InvokeDefault_O_Method_O1__O p describe nil))) "from the default")
+        (.Errorf t "the default's exception: not thrown as it is"))
+      ;; the arguments as Method.invoke checks them
+      (when (!= (thrown (fn [] (InvocationHandler_InvokeDefault_O_Method_O1__O p describe (RefArrayOf Object_class (Str "extra")))))
+                "wrong number of arguments: 1 expected: 0")
+        (.Errorf t "an extra argument: not IllegalArgumentException")))))
