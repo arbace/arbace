@@ -1450,3 +1450,19 @@ and at AOT; x86i's `inject-rsqrt-table` (a table bit flipped, `X86I_INJECT=rsqrt
 from it run and judged too, the `ls` RUN lines judged; `:object-file` closed (doc/mlir/RUNNER.md, "The object file"; 14ca0f8b2).
 
 ### 17.1 Results
+
+On 9c1bd9a87 (11ec6dad9 merged with mlir2-1208 074c22a0f), the records from whole runs, then the plain runs on them, one at a
+time through the guard, each exit 0 (`.tmp/n/chain15.tsv`, times from the clock):
+- `eval --record` (12:22:19Z to 12:25:29Z) and `eval --aot --record` (12:25:29Z to 12:30:56Z): the one row that moved in both,
+  rsqrt.mlir#1, `:fail` (`:target-intrinsics`) to `:pass`; the 13 runtime-verification AOT digests already 074c22a0f's.
+- `eval` (12:30:56Z to 12:35:35Z): 296 files, 639 runs, **629 pass**, 10 fail; beside 296 of 296; floats 41 of 41; 92 controls ok
+  (`rsqrt-exact` among them). The fails by class: `:pin-rejects` 7 (n/a), `:pipeline-representation` 1, `:undefined-contents` 1,
+  `:transform-not-preserving` 1.
+- `eval --aot` (12:35:35Z to 12:40:26Z): 732 programs cached, 639 runs, **629 pass**, 10 fail, each as eval's; 27,011 ops in
+  compiled regions, 26,825 running their case compiled, 186 their own exec; 107 controls ok (`eval:rsqrt-exact` at AOT among them).
+- `eval --aot --essential` (12:40:26Z to 12:41:48Z): 86 files, 161 runs, 160 pass, 1 fail; 95 controls ok, 12 left (their
+  subjects outside the subset).
+- `synth eval` (12:41:48Z to 12:44:01Z): 566 of 566; 25 controls ok. `synth eval --aot` (12:44:01Z to 13:10:33Z): 570 programs
+  built, 566 of 566; 18 controls ok.
+- `runner check` (13:10:33Z to 13:12:21Z): 18 files, 35 runs, OK; 13 controls ok (`no-dump-object`, `positive-dump-object` among
+  them), on the records of 14ca0f8b2, which the merge did not move.
