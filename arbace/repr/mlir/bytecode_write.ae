@@ -24,6 +24,7 @@
             [arbace.repr.mlir.bytecode-props :as bp]
             [arbace.repr.mlir.bytecode-quant :as bq]
             [arbace.repr.mlir.print :as p]
+            [arbace.repr.mlir.asmprinter :as ap]
             [arbace.repr.mlir.affine-simplify :as as]
             [arbace.string :as str]))
 
@@ -127,12 +128,17 @@
     (vec (distinct (map #(Long/parseLong ^String (second %)) (re-seq #"distinct\[(\d+)\]" text))))))
 
 (defn- textual-entry
-  "The textual fallback's entry: {:k KIND :d DIALECT :asm TEXT}, the print standalone-print's, with :dids the distinct
+  "The textual fallback's entry: {:k KIND :d DIALECT :asm TEXT}, TEXT the attribute or type `form` as MLIR holds it, printed
+  standalone (asmprinter/standalone-text, P6: L9's :textual-print closed; its *broken* knobs from ours: :text-distinct-ids its
+  :distinct-ids, :no-splats its :dense-splat, :textual-raw its :standalone-raw, the forms as read), with :dids the distinct
   attributes' identities when it names some (the IRNumbering keys entries by attribute: two prints alike of other distinct
   attributes are two entries, BytecodeWriter.cpp writes each)."
-  [kind d ^String raw]
+  [kind d ^String raw form]
   (let [ids (distinct-ids raw)]
-    (cond-> {:k kind :d d :asm (standalone-print raw)} (seq ids) (assoc :dids ids))))
+    (cond-> {:k kind :d d :asm (binding [ap/*broken* (cond-> ap/*broken* (contains? *broken* :text-distinct-ids) (conj :distinct-ids)
+                                                          (contains? *broken* :no-splats) (conj :dense-splat)
+                                                          (contains? *broken* :textual-raw) (conj :standalone-raw))]
+                                     (ap/standalone-text kind form))} (seq ids) (assoc :dids ids))))
 
 (defn uniqued-splats
   "The forms with every dense literal whose elements are one value written as its splat, `(dense V T)`: the attribute MLIR holds
@@ -160,7 +166,7 @@
       (and (= "test" d) (= "!test.i32" text) (not bd/*stock*)) {:k :type :d "test" :w [[:v 99]]}
       ;; from its print, whichever form the read level gives it (opaque, or a dialect-type form once parsed)
       (and (= "quant" d) (str/starts-with? text "!quant.")) (bq/type-entry (subs text 7) type-e attr-e)
-      :else (textual-entry :type d raw))))
+      :else (textual-entry :type d raw t))))
 
 (defn type-e
   "A type's entry (a writer callback's, *callbacks*, first)."
@@ -409,7 +415,7 @@
       (if-let [[_ v0 v1] (when (and (= "test" d) (not bd/*stock*)) (re-matches #"#test\.attr_params<(-?[0-9]+), (-?[0-9]+)>" text))]
         {:k :attr :d "test" :w [[:v 0] [:v (Long/parseLong v0)] [:v (Long/parseLong v1)]]}
         ;; the fallback's print numbers the dialect resources it references (L4)
-        (cond-> (textual-entry :attr d raw)
+        (cond-> (textual-entry :attr d raw a)
           (seq (bd/resource-refs a)) (assoc :res (vec (bd/resource-refs a)))))))))
 
 (defn attr-e
@@ -1009,7 +1015,8 @@
   order, as if a new use went to a list's tail), :use-pairs (an index pair written (sorted position, memory position)),
   :use-inverse (a full order written as its inverse); L9: :region-order (an operation's regions read as it holds them, not
   in the text's order), :text-distinct-ids (a textual entry printed with the forms' distinct ids), :no-splats (a dense
-  literal of one value printed whole), :no-fused-uniquing (a fused location written as the text has it)."
+  literal of one value printed whole), :no-fused-uniquing (a fused location written as the text has it), :textual-raw (a
+  textual entry printed from the forms as read, the first record's :textual-print, P6's :standalone-raw)."
   #{})
 
 (defn- text-order

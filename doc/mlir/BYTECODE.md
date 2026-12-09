@@ -850,11 +850,11 @@ in the writer where the pin's source says how, or classed.
     Dialect/LLVMIR/loop-metadata.mlir#1).
   - `:unreadable-by-both` (by design): IR/print-unsafe-null-operand.mlir#0. mlir-opt's own read of its bytes fails with
     `invalid value index: 0`, and ours fails alike.
-  - `:textual-print` (deferred to P's print.ae): MLIR's attribute or type prints differently from ours. An untyped integer
-    parameter gets `: i64` (DLTI's `index = 32 : i64` among them), and complex parts print as APFloat prints them. Seven
-    cases. The first record had ten: P5's printer (f4e8d4d25, in mlir2-1208 60981d63b) fixed the other three, a nested
-    `!llvm.struct` that loses its prefix and a nested `!llvm.ppc_fp128` that keeps it (LLVMTypeSyntax.cpp:25-32's
-    dispatchPrint).
+  - `:textual-print` (deferred to P's printer, closed at L9's last step): MLIR's attribute or type printed differently from
+    ours. An untyped integer parameter gets `: i64` (DLTI's `index = 32 : i64` among them), complex parts print as APFloat
+    prints them, a nested `!llvm.struct` loses its prefix, and a nested `!llvm.ppc_fp128` keeps it (LLVMTypeSyntax.cpp:25-32's
+    dispatchPrint). Ten cases at the first record: P5's printer (f4e8d4d25, in mlir2-1208 60981d63b) fixed three, and P6's
+    `asmprinter/standalone-text` (bd3e0b1f0, in b255e4f84), which the writer's textual entry prints since, the other seven.
   - `:inherent-attr-of-another-kind` (deferred): Dialect/LLVMIR/inlining.mlir#2's `function_entry_count = 42 : i64`, which
     setInherentAttr's dyn_cast_or_null drops (LLVMOps.td:2042).
   - `:props-below-v5` (by design, L6): the native properties lost below version 5. Each of its 74 rows is a case on which
@@ -935,7 +935,7 @@ alone and is skipped in the self-test. In the text check (test/mlir/controls-byt
 
 | check | result |
 |---|---|
-| the user's record (`oracle judge --bytecode`) | `bc-default` 5,373 pass, `bc-v5` 5,373, `bc-v0` 5,299; 11, 11 and 85 fail, all classed (74 `:props-below-v5`, 21 `:textual-print`, 6 `:distinct-across-textual-entries`, 3 `:inherent-attr-of-another-kind`, 3 `:unreadable-by-both`); 1,654 rejected (45 a test op's custom form, 51 VCIX's) and 485 not read in each run; 0 unclassed |
+| the user's record (`oracle judge --bytecode`), at L9's last step | `bc-default` 5,380 pass, `bc-v5` 5,380, `bc-v0` 5,306; 4, 4 and 78 fail, all classed (74 `:props-below-v5`, 6 `:distinct-across-textual-entries`, 3 `:inherent-attr-of-another-kind`, 3 `:unreadable-by-both`); 1,653 rejected (45 a test op's custom form, 51 VCIX's) and 486 not read in each run; 0 unclassed |
 | text/core-tier | 6,610 of 6,619 pass, 8 by design (`:distinct-across-textual-entries`) and 1 `:rejected`; 304 sections with use-list orders in their bytes, 534 values ordered; every section's model equal to P3's, its regions in the text's order |
 | text/bytecode-tests | 74 of 74 at 6; versions 0-5 as recorded |
 | text/samples | 32 of 33 and 1 `:rejected` at 6; versions 0-5 as recorded |
@@ -947,6 +947,17 @@ reason differed from the record (the merged `oracle/first-error` drops the case'
 errors went from `:rejected` to `:not-read`: the merged reader rejects them too (Dialect/LLVMIR/tbaa-invalid.mlir#2,
 IR/invalid-file-metadata.mlir #6 to #10). Both changes are recorded. The plain judge then held only a `:pass` to the record, so
 now it holds every row, result and reason (doc/mlir/ORACLE.md), with the self-test's step g2 as its control.
+
+**L9's last step** (2026-12-09, the coordinator's: mlir2-1208 b255e4f84 merged, with P6 bd3e0b1f0). P's patch
+(`m2-p/.tmp/p/p6/l-writer.patch`, applied as written) makes the writer's textual entry `asmprinter/standalone-text` of the
+attribute or type, the attribute as MLIR holds it printed with an AsmState of its own (BytecodeWriter.cpp:890), in place of the
+forms' print: the `:textual-print` class closed, its 21 rows pass. The writer's knobs map onto P's: `:text-distinct-ids` its
+`:distinct-ids`, `:no-splats` its `:dense-splat`, and a new one, `:textual-raw`, its `:standalone-raw` (the forms as read), with
+two pairs in test/mlir/controls-oracle-bytecode.edn: `_check/same-textual-i64` and `_control/broken-textual-raw-i64` on
+Target/LLVMIR/gpu.mlir#1 (`bd`, `#gpu.select_object<1 : i64>`), `_check/same-textual-apfloat` and
+`_control/broken-textual-raw-apfloat` on Dialect/Complex/attribute.mlir#0 (`b5`). Between, the merges of 60981d63b (P5), 3280daa76
+(E1i) and 7d8081b9b (M5): P5 fixed three cases' nine rows, E1i moved none, M5's reader rejects
+Dialect/LLVMIR/nvvm-target-invalid.mlir#1 as mlir-opt does (3 rows from rejected to not read).
 
 **Proofs** (2026-12-09, the worktree m2-l at 55f5fb304 with L9's changes; every process under the guard, `GOMEMLIMIT=2500MiB`, one
 at a time):
