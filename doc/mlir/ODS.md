@@ -536,8 +536,36 @@ The tools' registries, as the pin builds them:
   - Ch3's type is found by `TransformDialect::parseType`'s mnemonic lookup (`TransformDialect.cpp:143-157`) through
     `attrs.ae`'s `def-of`.
 
-Known gap: the format engine's type-interface check reads the core's tables, so it does not see Ch3's type's interfaces. It
-accepts what the C++ accepts for the valid sections; an invalid use of that type would not get the interface's message.
+The format engine's type-interface check (`format.ae`'s `type-isa`, D-format4's; 633-L13-2) sees the chapter's types under a
+tool:
+
+- `class-entry` and `by-mnemonic` look in the tool's `:fmt-classes` and `:fmt-by-mnemonic` first.
+- `interface-isa`'s tests are `arbace.mlir.preds`' `class-test`, made over the tool's `:merged` table: `mlir/ods.edn` with the
+  chapter's definitions it lacks. They are kept in the tool's `:memo`.
+- So `transform.apply_cse to %h : !transform.my.call_op_interface` reads under `transform-opt-ch3`: Ch3's type declares
+  `TransformHandleTypeInterface`.
+- `transform.param.constant 4 : i64 -> !transform.my.call_op_interface` gives MLIR's "invalid kind of type specified".
+
+The verifiers (633-L13-1):
+
+- The diag judge (`arbace.mlir.diag.check`'s job) reads and verifies each section under its tool, as the round trip does.
+- `arbace.mlir.verify` runs a verifier a tool registers for its own op (its `:ops`).
+- Ch4's `HasOperandSatisfyingOp::verify` (`examples/transform/Ch4/lib/MyExtension.cpp:169-202`, with
+  `implementSameTransformInterface`, `:60-74`) is ported in `arbace.repr.mlir.ops.my-extension`. It is registered for
+  `transform-opt-ch4` alone (`tools.edn`'s `:ports #{:my-extension-ch4}`).
+- Its loop over the terminator's operands and the op's results is `llvm::enumerate` over the two ranges:
+  - `STLExtras.h`'s `zip_enumerator` ends with the first range, so terminator operand #i meets result #i (the position's
+    result, #0, first). The message names result #(i+1).
+  - An assertions build asserts first that the two ranges have the same length.
+  - So the pin rejects `Examples/transform/Ch4/multiple.mlir`'s matcher: it yields one handle for the results
+    `(!transform.param<i32>, !transform.any_op)`. The pin aborts or reports the error, by build.
+  - That test is unsupported upstream unless the examples are built (`test/Examples/lit.local.cfg`).
+  - The port keeps the C++: the row's verdict is MLIR's own (DECISION 633-L13-3).
+
+Known gap: `arbace.mlir.verify-ods`' type constraints are `mlir/preds.edn`'s translations, made over `mlir/ods.edn` alone.
+Under `transform-opt-ch3` the ODS check of `transform.structured.match ... -> !transform.my.call_op_interface` reports "result
+#0 must be TransformHandleTypeInterface instance", where MLIR accepts. No tier-2 row is affected (Ch3's `ops.mlir` and
+`sequence.mlir` have no diag row). See DECISION 633-L13-4.
 
 ### Its check
 
@@ -545,14 +573,20 @@ accepts what the C++ accepts for the valid sections; an invalid use of that type
   - the tools detected from seven files;
   - six files of the examples round-tripped under their own tool;
   - the struct type and Ch3's type read as forms;
+  - Ch3's type read where `TransformHandleTypeInterface` is required;
   - three canonical prints of the ports;
-  - seven of MLIR's messages, each at MLIR's line and column.
-- Its negative controls must not pass. There are eleven:
+  - eight of MLIR's messages, each at MLIR's line and column;
+  - five verifications of Ch4's op, its four messages at the op's name, and one that verifies.
+- Its negative controls must not pass. There are fifteen:
   - Six read a file under another tool's registry: Ch7's `struct-opt.mlir` under `toyc-ch6` ("custom op 'toy.struct_constant'
     is unknown") and under mlir-opt ("Dialect `toy' not found"), and transform Ch2's, Ch3's and Ch4's files under another
     chapter or under mlir-opt.
-  - Five read a file with one port taken away: the struct type hook, `toy.func`, `toy.mul` and `toy.constant`, and Ch3's type
-    definition.
+  - Nine take one port away:
+    - the struct type hook, `toy.func`, `toy.mul` and `toy.constant`;
+    - Ch3's type definition;
+    - Ch3's definition for the format check, so its message case fails;
+    - the interface tests made over `mlir/ods.edn` alone, so the `apply_cse` case fails;
+    - Ch4's verifier, twice, so its pairing and non-match cases fail.
 
 ### Measures (2026-12-09)
 
@@ -563,8 +597,9 @@ accepts what the C++ accepts for the valid sections; an invalid use of that type
     reason or stats.
 - `Examples/transform-opt/syntax-error.mlir#0` is mlir-opt's (its RUN line). Its diag row is `:pass`: MLIR's message, at the
   expected line.
-- The diag judge (`arbace.mlir.diag.check`) does not bind the tool, so its tier-2 rows are unchanged (8,671 rows, the same
-  verdicts). Under mlir-opt, `Examples/transform/Ch2/invalid.mlir#0` and `Ch4/multiple.mlir#0` stay `:fail`.
+- At first the diag judge (`arbace.mlir.diag.check`) did not bind the tool, so its tier-2 rows were unchanged (8,671 rows, the
+  same verdicts). Under mlir-opt, `Examples/transform/Ch2/invalid.mlir#0` and `Ch4/multiple.mlir#0` stayed `:fail`. The
+  follow-ups below change that.
 - The core checks on L13's head all pass:
   - `ops-test`, `format-test`, `asm-test` and `tools-test`;
   - `ods check`, with `mlir/ods.edn` byte for byte;

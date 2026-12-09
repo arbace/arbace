@@ -9,6 +9,7 @@
   other tool: mlir-opt's registry, as before. The tools and tables: mlir/ods-examples/tools.edn."
   (:require [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.ops.toy :as toy]
+            [arbace.repr.mlir.ops.my-extension :as my-ext]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -38,12 +39,23 @@
           ws (if (= "not" (first ws)) (rest ws) ws)]
       (first ws))))
 
+(defn- merged-table
+  "mlir/ods.edn with the chapter table's definitions it lacks (by :def): the table arbace.mlir.preds' context is made of under
+  the tool (format.ae's type-interface check)."
+  [t]
+  (let [core (asm/ods)
+        add (fn [k] (let [have (set (map :def (get core k)))] (into (vec (get core k)) (remove #(have (:def %)) (get t k)))))]
+    (assoc core :dialects (add :dialects) :attrs-types (add :attrs-types) :interfaces (add :interfaces))))
+
 (defn- build
   "The registry of the tool `nm` for asm/*tool*: its chapter's table indexed, its dialects, its ports."
   [^String nm]
   (when-let [spec (get (:tools @tools-data) nm)]
     (let [t (read-edn (str (examples-dir) "/" (:table spec) ".edn"))
-          regs (toy/registrations (or (:ports spec) #{}))]
+          ports (or (:ports spec) #{})
+          regs (merge-with merge (toy/registrations ports) (my-ext/registrations ports))
+          dialect-ns (into {} (for [d (concat (:dialects (asm/ods)) (:dialects t))]
+                                [(:name d) (let [s (str (:cpp-namespace d))] (if (.startsWith s "::") (subs s 2) s))]))]
       {:name nm
        :table (:table spec)
        :stock (boolean (:stock spec))
@@ -51,6 +63,12 @@
        :op-index (into {} (map (juxt :name identity)) (:ops t))
        :constraint-index (into {} (map (juxt :key identity)) (:constraints t))
        :by-mnemonic (into {} (for [e (:attrs-types t) :when (and (:dialect e) (:mnemonic e))] [[(:dialect e) (:kind e) (:mnemonic e)] e]))
+       ;; format.ae's type-isa (633-L13-2): the chapter's definitions by [KIND DIALECT MNEMONIC] and by C++ class, as its
+       ;; tables key mlir/ods.edn's, and the table arbace.mlir.preds' interface tests are made over, with their memo
+       :fmt-by-mnemonic (into {} (for [e (:attrs-types t) :when (and (:cpp-class e) (:mnemonic e))] [[(:kind e) (:dialect e) (:mnemonic e)] e]))
+       :fmt-classes (into {} (for [e (:attrs-types t) :when (:cpp-class e)] [(str (dialect-ns (:dialect e)) "::" (:cpp-class e)) e]))
+       :merged (delay (merged-table t))
+       :memo (java.util.concurrent.ConcurrentHashMap.)
        :ops (:ops regs)
        :dialect-hooks (:dialect-hooks regs)})))
 

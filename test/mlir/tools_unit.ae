@@ -5,7 +5,8 @@
   controls (a file read under another chapter's or mlir-opt's registry must not pass)."
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.asm :as asm]
-            [arbace.repr.mlir.tools :as tools]))
+            [arbace.repr.mlir.tools :as tools]
+            [arbace.mlir.verify :as v]))
 
 (defn- test-dir ^String []
   (str (or (System/getenv "REPR_MLIR_SRC") ".tmp/mlir/src") "/llvm-project-23.1.5.src/mlir/test/"))
@@ -21,13 +22,36 @@
 (defn- holds? "FORM occurs in `forms` (any depth)." [forms form]
   (boolean (some #(= form %) (tree-seq coll? seq forms))))
 
+(defn- with-registry "(f) under the registry `r`, as tools/call-with-tool binds a tool's." [r f]
+  (binding [asm/*tool* r asm/*stock* (or (:stock r) asm/*stock*)] (f)))
+
+(defn- error-verdict
+  "An :errors case's verdict under `run` (a function of a thunk): [:pass] when TEXT does not read with MSG at MARK."
+  [run ^String text ^String msg ^String mark]
+  (let [r (run #(m/read-section text))
+        {:keys [line col] got :msg} (:error r)
+        at (line-col text (.indexOf text mark))]
+    (if (and got (= got msg) (= at [line col])) [:pass ""] [:fail (str (pr-str (:error r)) ", MLIR's at " at)])))
+
+(defn- verify-verdict
+  "A :verify case's verdict under `run`: [:pass] when TEXT reads and its first verification error is MSG at MARK (MSG nil: none)."
+  [run ^String text msg mark]
+  (let [[r d] (run #(let [r (m/read-section text)]
+                      [r (when (:forms r) (first (filter (fn [x] (= :error (:severity x))) (:diags (v/verify-section text (:forms r))))))]))
+        at (when mark (line-col text (.indexOf text ^String mark)))]
+    (cond (not (:forms r)) [:fail (str "does not read: " (pr-str (or (:error r) (:custom r))))]
+          (nil? msg) (if d [:fail (pr-str d)] [:pass ""])
+          (and d (= msg (:message d)) (= at [(:line d) (:col d)])) [:pass ""]
+          :else [:fail (str (pr-str d) ", MLIR's at " at)])))
+
 (defn main []
   (let [cases (read-string (slurp "test/mlir/tools-cases.edn"))
         fails (atom 0)
         ok (fn [label good? detail]
              (if good? (println (str "ok   " label))
                  (do (swap! fails inc) (println (str "FAIL " label ": " detail)))))
-        file-text (fn [f] (m/slurp-latin1 (str (test-dir) f)))]
+        file-text (fn [f] (m/slurp-latin1 (str (test-dir) f)))
+        case-of (fn [id] (some (fn [k] (when-let [c (some #(when (= id (first %)) %) (get cases k))] [k c])) [:forms :reads :errors :verify]))]
     (doseq [[f want modelled] (:detect cases)]
       (let [got (tools/run-tool (file-text f))]
         (ok (str "detect: " f) (and (= got want) (= modelled (some? (tools/registry got))))
@@ -46,26 +70,35 @@
         (ok (str "canonical: " id " (" src ")") (and (= :pass (first v)) (= want c))
             (str "judge " (pr-str v) ", canonical " (pr-str c)))))
     (doseq [[id tool text msg mark src] (:errors cases)]
-      (let [r (under tool #(m/read-section text))
-            {:keys [line col] got :msg} (:error r)
-            at (line-col text (.indexOf ^String text ^String mark))]
-        (ok (str "error: " id " (" src ")") (and got (= got msg) (= at [line col]))
-            (str (pr-str r) ", MLIR's at " at))))
+      (let [v (error-verdict #(under tool %) text msg mark)]
+        (ok (str "error: " id " (" src ")") (= :pass (first v)) (second v))))
+    (doseq [[id tool text src] (:reads cases)]
+      (let [v (under tool #(m/check-section text))]
+        (ok (str "reads: " id " (" src ")") (= :pass (first v)) (pr-str v))))
+    (doseq [[id tool text msg mark src] (:verify cases)]
+      (let [v (verify-verdict #(under tool %) text msg mark)]
+        (ok (str "verify: " id " (" src ")") (= :pass (first v)) (second v))))
     (doseq [[id f tool] (:controls cases)]
       (let [s (file-text f) v (under tool #(m/check-section s (m/expects-errors? s s) 1))]
         (ok (str "_control/" id " (" f " under " tool ") must not pass") (not= :pass (first v))
             (str "it passes: " (pr-str v)))
         (println (str "     " (pr-str v)))))
-    (doseq [[id f tool [k nm] forms-case] (:without-port cases)]
-      (let [s (file-text f)
-            r (update (tools/registry tool) k dissoc nm)
-            [_ _ _ want] (some #(when (= forms-case (first %)) %) (:forms cases))
-            v (binding [asm/*tool* r]
-                (if forms-case
-                  (if (holds? (:forms (m/read-section s)) want) [:pass "the form is read"] [:fail "the form is not read"])
-                  (m/check-section s (m/expects-errors? s s) 1)))]
-        (ok (str "_control/" id " (" f " under " tool " without " k " " nm (when forms-case (str ", judged by " forms-case))
-                 ") must not pass")
+    (doseq [[id f tool [k nm] case-id] (:without-port cases)]
+      (let [r0 (tools/registry tool)
+            r (if (= [:merged :core] [k nm])
+                (assoc r0 :merged (delay (asm/ods)) :memo (java.util.concurrent.ConcurrentHashMap.))
+                (update r0 k dissoc nm))
+            run #(with-registry r %)
+            [kind c] (when case-id (case-of case-id))
+            v (case kind
+                :forms (let [s (file-text f)]
+                         (if (holds? (:forms (run #(m/read-section s))) (nth c 3)) [:pass "the form is read"] [:fail "the form is not read"]))
+                :reads (run #(m/check-section (nth c 2)))
+                :errors (let [[_ _ text msg mark] c] (error-verdict run text msg mark))
+                :verify (let [[_ _ text msg mark] c] (verify-verdict run text msg mark))
+                (let [s (file-text f)] (run #(m/check-section s (m/expects-errors? s s) 1))))]
+        (ok (str "_control/" id " (" (or f case-id) " under " tool " without " k " " (pr-str nm)
+                 (when case-id (str ", judged by " case-id)) ") must not pass")
             (not= :pass (first v))
             (str "it passes: " (pr-str v)))
         (println (str "     " (pr-str v)))))
