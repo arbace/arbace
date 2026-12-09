@@ -132,25 +132,28 @@ Every class of the row's classes files at the merged head (d6f12a67a; 8a4c9aaa3 
 :design :mliri-bug :deferred}` in eval and AOT, `{:by-design :design}` in read and print; `:design`, `:deferred`, `:na` and `:budget`
 directly). None is pending (`:decided :pending`); every class of the kind `:na` cites the user's ruling with its date (D625-2 (a)):
 "D633-11 (a), the user, 2026-12-08" or "D633-13 (a), the user, 2026-12-08" (§5), and beside the print cell "633-D19 (a), the
-user, 2026-12-09".
+user, 2026-12-09". Since the user's rulings of 2026-12-09 (§5): "633-N11 (d) n/a, the user, 2026-12-09" (`:pin-rejects`) and
+"633-D20 (a) (N), the user, 2026-12-09" (N the ruling's group, 1 to 4: the twelve classes that were by design in the counted cells'
+files, now `:na`); the oracle bytecode record's `:rejected` rows are n/a by 633-D21 (a), in its classes file's header (its judge
+classes no such row).
 
 | file | cell | by design | deferred | n/a |
 |---|---|---|---|---|
-| `divergences-read.edn` | read, print | `:empty-entry-block`, `:printer-elides` | `:custom-syntax`, `:custom-cpp`, `:format-engine`, `:custom-directive`, `:canonical-invalid`, `:tier-2-op` (closed by E1j: none of these holds a row) | `:expects-errors` (D633-11 (a)) |
+| `divergences-read.edn` | read, print | (none since 633-D20 (a)) | `:custom-syntax`, `:custom-cpp`, `:format-engine`, `:custom-directive`, `:canonical-invalid`, `:tier-2-op` (closed by E1j: none of these holds a row) | `:expects-errors` (D633-11 (a)); `:empty-entry-block`, `:printer-elides` (633-D20 (a) (3), by design until then) |
 | `divergences-diag.edn` | read | `:verifier-self-test` | `:custom-not-ported`, `:ods-refused`, `:reader-diverges`, `:ods-invariants`, `:op-verifier`, `:not-ported`: no row since M5 (`:not-ported` 79, `:op-verifier` 37, `:ods-refused` 3 and `:reader-diverges` 1 at 8a4c9aaa3), kept as M's | `:left-to-passes` (D633-11 (a)) |
-| `divergences-eval.edn` | eval, AOT | `:pipeline-representation`, `:transform-not-preserving`, `:undefined-contents`, `:vl-below-svl` (N11's, emptied by N12: VL 512 bits) | `:unread-custom`, `:unread-error`, `:target-intrinsics` | `:pin-rejects` (N11's, n/a since N12: 633-N11 (d), the user, 2026-12-09, extending 633-D19 (a)) |
+| `divergences-eval.edn` | eval, AOT | `:vl-below-svl` (N11's, emptied by N12: VL 512 bits) | `:unread-custom`, `:unread-error`, `:target-intrinsics` | `:pin-rejects` (N11's, n/a since N12: 633-N11 (d), the user, 2026-12-09, extending 633-D19 (a)); `:pipeline-representation`, `:transform-not-preserving`, `:undefined-contents` (633-D20 (a) (4), by design until then) |
 | `divergences-synth.edn` | eval, AOT | `:pin-contradiction` (S2's, no row) | `:mliri-bug` (kind `:mliri-bug`, mapped), `:unread` | |
 | `divergences-synth-aot.edn` | AOT | (none: the AOT rows take eval's classes) | | |
 | `divergences-runner.edn` | eval | `:object-file`, `:math-approximation`, `:math-expansion` | `:mliri-op`, `:mliri-runtime-function` | `:asserts` (D633-13 (a)) |
 | `divergences-eval-aot.edn` | AOT | (none: the AOT rows take eval's classes) | | |
 | `divergences-print.edn` | print | (none: `:unverified-ir` closed by P5) | `:bytecode`, `:custom-cpp`, `:custom-directive`, `:format-refusal`, `:op-unknown`, `:dialect-attr-type`, `:defaults`, `:irdl-dynamic` (closed by P7: no row), `:options`, `:byte-tools` | `:pass-pipeline`, `:tool-cli`, `:other-tools` (D633-13 (a)) |
-| `divergences-bytecode.edn` | print | `:invalid-bytecode`, `:test-dialect-1.12`, `:unregistered-props-below-v5`, `:native-props-below-v5`, `:rejected-by-both` (since L9, from the row's file, DECISION 633-D16), `:distinct-across-textual-entries` (L9) | `:pass-not-simulated`, `:custom-encoding`, `:native-properties`, `:test-dialect-interfaces`, `:run-input-not-read` (L9 closed `:textual-print` and the rest) | |
+| `divergences-bytecode.edn` | print | (none since 633-D20 (a)) | `:pass-not-simulated`, `:custom-encoding`, `:native-properties`, `:test-dialect-interfaces`, `:run-input-not-read` (L9 closed `:textual-print` and the rest) | `:invalid-bytecode`, `:rejected-by-both` (since L9, from the row's file, DECISION 633-D16) (633-D20 (a) (1)); `:test-dialect-1.12`, `:unregistered-props-below-v5`, `:native-props-below-v5`, `:distinct-across-textual-entries` (L9) (633-D20 (a) (2)); by design until then |
 | out of the matrix: `divergences-translate.edn` | (D12) | `:other-tools`, `:cross-section-checks` (`:design`) | `:reader`, `:other-dialects`, `:llvm-constructs`, `:dialect-builders` | `:no-check-lines` |
 | out of the matrix: `divergences-import.edn` | (D12) | `:cross-section-checks` (`:design`) | `:debug-info`, `:intrinsics`, `:datalayout-parse` | `:asserts`, `:no-checks` |
 | out of the matrix: `divergences-filecheck.edn` | | `:python-tool`, `:unmapped-tool-by-design` | | |
 | beside the print cell, not counted (DECISION 633-D17 (b)): `divergences-oracle.edn`, `divergences-oracle-canonical.edn` (P's, the by-hand oracle) | print (beside) | `:oracle-timeout` | `:verifier-memoized-maps` (generic), `:default-dialect-foreach` (canonical), `:reader-undeclared-value`, `:inherent-attr-kind`, `:oracle-rejects`, `:reader-rejects`, `:printer-fails` | (`:version-23.1.7`: `:kind :version`, the oracle's own, no row) |
 | `divergences-oracle-expected.edn` (the row's, DECISION 633-D19) | print (beside) | | | `:expected-error` (633-D19 (a), the user, 2026-12-09; `:by-design` until then) |
-| out of the matrix: `divergences-oracle-bytecode.edn` (by hand; L's record not in the tree yet) | | `:oracle-timeout`, `:props-below-v5` | | (`:version-23.1.7`) |
+| out of the matrix: `divergences-oracle-bytecode.edn` (by hand; L's record `oracle-bytecode-results.edn`, in the tree since L9, joins the print cell beside it once its 1,458 `:not-read` rows are read, L11) | | `:oracle-timeout`, `:props-below-v5`, `:unreadable-by-both` | `:inherent-attr-of-another-kind` | `:distinct-across-textual-entries` (633-D20 (a) (2)); the record's `:rejected` rows (633-D21 (a), the file's header: the judge classes none); (`:version-23.1.7`) |
 
 ## 3. The crop and its independence (write-ahead)
 
@@ -381,7 +384,8 @@ cases the level cannot apply to, D633-11 (a)'s kind, but D625-2 (a) holds an n/a
 **Recommended: (a)** now, and (d) for the user to rule. By design, the 8 count against the print cell's completeness (99.3%; 99.4%
 were they n/a) but not against what is meant to pass. The coordinator prefers (b) (2026-12-08, after 98c44d582): L takes
 `:rejected-by-both` into `divergences-bytecode.edn` with L9's re-record of that record, then this branch drops its file and the
-vector; until L's next head, (a) stays.
+vector; until L's next head, (a) stays. **Option (d) ruled by the user, 2026-12-09: 633-D20 (a) (1) (below), the class `:kind
+:na` in L's file.**
 
 **DECISION 633-D18 (where `synth eval --aot` runs; taken by D in D7, the user may revisit).** S2's AOT level builds a Go program for
 each of the 566 synthetic programs (`.tmp/mliri/aot-synth/progs`, kept by key): S2 measured 125.1 s with every module kept and
@@ -449,6 +453,39 @@ expected-error; canonical 5,823 / 79 / 1,621). P5 (mlir2-P-print's head f4e8d4d2
 here) makes the plain runs hold their record byte for byte, with a control. Its records are generic 5,714 pass, 189 fail,
 1,620 expected-error and canonical 5,899 / 4 / 1,620. Since E1i (3280daa76) both judges have 0 fail: 5,980 pass and 1,543
 expected-error each. D's `:expected-error` class, n/a since 633-D19 (a), covers them.
+
+**DECISIONs 633-D20 and 633-D21 (the row's by-design rows and the bytecode oracle record's `:rejected` rows), decided (a) by the
+user, 2026-12-09** (asked by the main session after its estimate of MLIR's completion: 133 rows left in the denominator at
+969b330a3, 122 of them by design; recorded in next's journal, b3dd1d65d). D's review of the by-design rows (the coordinator's item,
+under the user's rule that a reader or printer gap is owed work, never by design) found every class MLIR's own behaviour at the pin
+but diag's `:verifier-self-test`, a judge gap that M6 closed.
+- **633-D20 (a): all four groups n/a**, outside the denominator, as 633-D19 (a) did for `:expected-error`. Each class is `:kind :na`
+  with `:decided "...; n/a: 633-D20 (a) (N), the user, 2026-12-09 (...)"`, N its group:
+  - (1) the rejected inputs, 33 rows in the print cell: bytecode's `:invalid-bytecode` 25 (test/Bytecode/invalid/'s files,
+    malformed on purpose, and versioning/versioned-op-2.2.mlirbc, newer than the test dialect's 2.0) and `:rejected-by-both` 8
+    (mlir-opt's parser rejects the section and the writer refuses it: no bytes to compare; 633-D16's option (d));
+  - (2) mlir-opt's own losses, 71 rows in the print cell: bytecode's `:native-props-below-v5` 55 and `:unregistered-props-below-v5`
+    5 (below kNativePropertiesEncoding mlir-opt loses the property's value as Arbace does), `:distinct-across-textual-entries` 8
+    (mlir-opt's reader makes two attributes too; also the bytecode oracle's class of that name, beside no cell), `:test-dialect-1.12`
+    3 (MLIR 17's files, whose bytes mlir-opt's own writer does not give back);
+  - (3) the printer's own elisions, read's `:empty-entry-block` 2 and `:printer-elides` 1, in the read and print cells
+    (`divergences-read.edn`); diag's `:verifier-self-test`, ruled with them, holds no row since M6 judges the file's own `not ... |
+    FileCheck` verdict;
+  - (4) the test-specific runs, eval's `:pipeline-representation`, `:transform-not-preserving` and `:undefined-contents`, one run each
+    in eval and in AOT (the AOT rows "as eval", in eval's classes).
+- **633-D21 (a): the bytecode oracle record's `:rejected` rows n/a** (633-D19 (a) extended to L9's
+  `test/mlir/oracle-bytecode-results.edn`, mlir-opt 23.1.7's bytecode side: 4,959 rows at L9). Its judge
+  (`arbace/mlir/oracle_bytecode.ae`) gives no verdict on `:pass`, `:not-read` and `:rejected` rows and classes none of them, so
+  the ruling is written in `test/mlir/divergences-oracle-bytecode.edn`'s header, with no class. The record joins the print cell
+  (beside it, as 633-D17 (b) put the other two) only once its 1,458 `:not-read` rows are read, queue 633's L11, so the cell's
+  completeness never drops for it.
+- Applied on `mlir2-row-3` after next's 8297c190a, alone, before the re-record. The row's expected counts after the re-record at the
+  batch's 1208 head (the coordinator's): read 16,573 / 0 / 0 (diag's 2 `:verifier-self-test` rows pass with M6), eval 4 by design
+  (the runner's `:math-approximation`, `:math-expansion`, `:object-file` 2) and 4 deferred, AOT 0 by design and 4 deferred, print 0
+  by design and 3 deferred (`:pass-not-simulated`), the n/a counts up by what moved. Still by design: the runner's
+  `:math-approximation` and `:math-expansion` (two passes to port, D's next: not rulings) and `:object-file`, beside no cell the
+  bytecode oracle's `:oracle-timeout`, `:props-below-v5` and `:unreadable-by-both`, and out of the matrix translation's, import's
+  and FileCheck's.
 
 ## 6. Scores (write-ahead)
 
