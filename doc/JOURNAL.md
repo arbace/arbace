@@ -614,3 +614,31 @@ next `24aeb29ac`. No code, forms or records committed: this entry is the measure
   `arbace_runtime_key` unchanged. J2G-SPEC: "A class literal", under "Roots from a program's metadata".
 
 (This entry was written on `j2g-classlit-1206` against the journal before the reset; moved here unchanged at its merge into window-1210, 2026-12-09.)
+
+## 2026-12-09: window-1210, the key window's merges (JB1-JB4, JB6 part 1, j2g's class-literal rule, MLS6)
+
+One integration branch for every pending change that moves `gate_key`, so that one rebuild serves them all: `window-1210`
+from mac/next 8297c190a, the merges in this order: `mac/jb1-1207` e2fb06463, `mac/jb2-1207` e30a9021d, `mac/jb3-1207`
+46e7e01d7, `mac/620-jb4-varhandle` 4fc378b83, `mac/628-jb6-part1` 5aa9eec09, `mac/j2g-classlit-1206` cfd3050ad,
+`mac/mlir2-M-tablegen` 100a0d6db (`mac/jb0-data-1207` left out: the Mac's data, unrelated history). Each branch's journal
+entries moved to the end unchanged, each with its note.
+
+- **Test ids.** jb1 and jb2 recorded their new tests from the same base as t08759-t08763, and next gave t08762 to JB5Own
+  (b1c447b99): five ids taken twice. next's and jb1's other rows kept their ids; jb1's RuntimeBootstraps and jb2's five
+  `test/java/jb/` programs were left out at the merges and recorded again on the merged corpora (`bin/java-check
+  --record-ref --only 'test/java/jls/RuntimeBootstraps\.java|test/java/jb/'`, jdk26u's JDK 26, 60 s): the scan's next free
+  ids, t09152-t09156 (jb) and t09162 (RuntimeBootstraps), each row the branch's but for its id and `:classes` (the package
+  name is in the class files; stdout's digest and length the same); `test/java/verdicts.edn` regenerated (`bin/java-check
+  verdicts`). The alternative, editing the ids by hand, would have left the `:classes` digests wrong.
+- **JB3's data.** jb3's `bin/jrt-convert update` wrote the platform's 68 `module-info.class` files into
+  `jdk/data/jdk/internal/jrt/modules/` and counted them (`:data 202`), but `.gitignore`'s `*.class` kept them out of its
+  commit. Copied as its generate step copies them (the platform directory at the pin), `.gitignore` excepting them.
+- **Code.** `arbace/j2g/out.ae`: next's `fc?` and jb3's `mod?` in Class/Module's init together; `arbace/j2g/reach.ae`: jb4's
+  run-time VarHandle predicates and the class-literal branch's `class-lit-st` both; `test/j2g/unit.ae`: both sides' tests.
+  `bin/j2g-unit` (on be3d7933's gate executable, `J2G_UNIT_SOURCES=arbace.classes.analyze`): 563 passed, 0 failed.
+- **jdk/provenance.edn** carries the merged tree's counts (4100 sources, 4364 forms, 203 data). Its proof, `bin/jrt-convert
+  verify`, needs javac's tool at the window's `arbace_javac_key`, built after the window's gate build: pending, as are the
+  JB branches' runs on an executable (their check rows; `bin/reap` names 17 tests without rows) and jb4's JDK 26 records.
+- **Not resolved:** jb3's three jls programs have no golden file, so `bin/java-check golden --control` (the essential
+  `java-check-judge`) fails on them, as on jb3 itself: golden files and their review, or a move to jb2's `:jb` corpus, is
+  the owner's choice.
