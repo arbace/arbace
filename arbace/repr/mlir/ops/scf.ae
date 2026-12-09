@@ -5,9 +5,9 @@
   custom parser): scf.execute_region, scf.for, scf.forall, scf.forall.in_parallel, scf.if, scf.parallel, scf.while.
   The implicit terminators (SingleBlockImplicitTerminator: scf.yield, scf.reduce, scf.forall.in_parallel) are built by
   their no-argument builders (SCF.cpp's ReduceOp::build, InParallelOp::build, SCFOps.td's YieldOp builder).
-  One divergence, by design: ForallOp::isNormalized's getConstantIntValue sees only static bounds, not an SSA value an
-  arith.constant defines (the printer has no use-def chains); such a loop prints its long form, which reads back to the
-  same forms (MLIR's short form drops the operands)."
+  ForallOp::isNormalized's getConstantIntValue sees an SSA bound an arith.constant defines through the IR around the op
+  (verify-util's context over the section's forms, which the canonical printer binds; queue 633, P5: before it, a divergence
+  by design, the long form printed)."
   (:require [arbace.repr.mlir.asm :as a]
             [arbace.repr.mlir.ops.build :as b]))
 
@@ -114,11 +114,27 @@
 (defn- print-index-list [q op values integers]
   ((dynamic-index-list :print) q op values integers nil nil :paren))
 
+(defn- const-int
+  "getConstantIntValue (StaticValueUtils.cpp) of an SSA value: the integer of the ConstantLike op that defines it (its
+  IntegerAttr `value`), nil when none or when the IR around the op is not known (no section's forms)."
+  [v]
+  (let [d ((requiring-resolve 'arbace.repr.mlir.ops.verify-util/defining-op) v)]
+    (when (and d (a/op-has-trait? (a/op-name d) "::mlir::OpTrait::ConstantLike"))
+      (let [x ((requiring-resolve 'arbace.repr.mlir.ops.common/int-value) (a/op-attr d "value"))]
+        (when x (try (long x) (catch Throwable _ nil)))))))
+
 (defn- all-equal?
-  "ForallOp::isNormalized's allEqual over a mixed list: every entry static and equal to `v` (getConstantIntValue of an
-  SSA value is not seen: no use-def chains in the printer)."
-  [integers ^long v]
-  (every? #(and (not= dynamic %) (= v (long %))) (b/array-values integers)))
+  "ForallOp::isNormalized's allEqual over a mixed list (SCF.cpp:1309-1317 at llvmorg-23.1.5): every entry's
+  getConstantIntValue equal to `v`, a static entry's its integer, a dynamic entry's the constant that defines its SSA value
+  (`values`, the list's operands as verify-util's values, nil when not known)."
+  [integers values ^long v]
+  (let [vs (java.util.ArrayDeque.)]
+    (doseq [x values] (.add vs (if (nil? x) ::unknown x)))
+    (every? (fn [x] (if (= dynamic x)
+                      (let [e (.poll vs) c (when (and e (not= e ::unknown) (not (contains? a/*broken* :forall-constants))) (const-int e))]
+                        (and c (= v (long c))))
+                      (= v (long x))))
+            (b/array-values integers))))
 
 (defn- forall-print [q op]
   (let [[nl nu ns no] (b/array-values (a/op-attr op "operandSegmentSizes"))
@@ -128,9 +144,11 @@
         region (first (a/op-regions op))
         args (map first (b/block-args (b/entry-block region)))
         n-ivs (- (count args) no)
-        slb (a/op-attr op "staticLowerBound") sub (a/op-attr op "staticUpperBound") sst (a/op-attr op "staticStep")]
+        slb (a/op-attr op "staticLowerBound") sub (a/op-attr op "staticUpperBound") sst (a/op-attr op "staticStep")
+        vals (vec (or ((requiring-resolve 'arbace.repr.mlir.ops.verify-util/operand-values) op) (repeat (count operands) nil)))
+        lb-vals (subvec vals 0 (min nl (count vals))) step-vals (subvec vals (min (+ nl nu) (count vals)) (min (+ nl nu ns) (count vals)))]
     (a/print-string q " (") (b/print-values q (take n-ivs args))
-    (if (and (all-equal? slb 0) (all-equal? sst 1))
+    (if (and (all-equal? slb lb-vals 0) (all-equal? sst step-vals 1))
       (do (a/print-string q ") in ") (print-index-list q op ubs sub))
       (do (a/print-string q ") = ") (print-index-list q op lbs slb)
           (a/print-string q " to ") (print-index-list q op ubs sub)

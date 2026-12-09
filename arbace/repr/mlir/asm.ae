@@ -127,17 +127,51 @@
   library, as the RUN lines run it."
   false)
 
+(def ^:dynamic *broken*
+  "The oracle judges' negative controls' knob for the printers below the asmprinter (queue 633, P5; test/mlir/controls-oracle.edn,
+  controls-oracle-canonical.edn, :kind :broken): a set of the rules to break, each of which must make its case fail:
+  :increase-indent (OpAsmPrinter::increaseIndent and decreaseIndent no-ops), :forall-constants (scf.forall's isNormalized
+  blind to SSA constants), :empty-outer-dims (linalg.pack/unpack print an empty outer_dims_perm under mlir-opt's print),
+  :switch-newline (cf.switch's cases without their final newline), :scalar-defaults (an OptionalParameter's `bool()` and
+  `unsigned()` not evaluated: printed when false or 0), :brace-zero (an IntegerAttr's `{}` default not evaluated),
+  :llvm-nested-types (LLVMTypeSyntax.cpp's dispatchPrint blind to ptr.ptr's LLVM address space and to ppc_fp128 as a
+  FloatType). Empty but in the controls."
+  #{})
+
+(def ^:private stock-dialects
+  "mlir-opt's dialects at llvmorg-23.1.5: registerAllDialects' (mlir/lib/RegisterAllDialects.cpp:113-160; mlir-opt.cpp:331
+  calls it, its test dialects only under MLIR_INCLUDE_TESTS) and builtin. Not among them, of the table's: test (mlir/test/lib)
+  and vcix, which only mlir-translate registers (include/mlir/Target/LLVMIR/Dialect/All.h:31, 52) (queue 633, P5)."
+  #{"builtin" "acc" "affine" "amdgpu" "arith" "arm_neon" "arm_sme" "arm_sve" "async" "bufferization" "cf" "complex" "dlti"
+    "emitc" "func" "gpu" "index" "irdl" "linalg" "llvm" "math" "memref" "shard" "ml_program" "mpi" "nvgpu" "nvvm" "omp" "pdl"
+    "pdl_interp" "ptr" "quant" "rocdl" "scf" "shape" "smt" "sparse_tensor" "spirv" "tensor" "tosa" "transform" "ub" "vector"
+    "wasmssa" "x86" "xegpu" "xevm"})
+
+(defn- dialect-of ^String [^String nm] (let [i (.indexOf nm ".")] (if (neg? i) nm (subs nm 0 i))))
+
 (defn- test-lib-op? [^String name e]
   (or (.startsWith name "test.") (when-let [l (:loc e)] (re-find #"^Test[A-Za-z]*\.td:" (str l)))))
 
-(defn op-def "The ODS entry of the op `name` (its full name), or nil (*stock*: nil for an op of mlir/test/lib)." [name]
+(defn- stock-unregistered-op?
+  "*stock*'s unregistered ops: mlir/test/lib's (DECISION 633-P10) and those of a dialect mlir-opt does not register (vcix;
+  queue 633, P5)."
+  [^String name e]
+  (or (test-lib-op? name e) (not (contains? stock-dialects (dialect-of name)))))
+
+(defn dialect-registered?
+  "The dialect `d` is registered in the registry the reader models: *stock*, mlir-opt's (stock-dialects); else the pin's
+  tools' with the test library (the table's dialects, builtin, and those registered outside the table)."
+  [^String d]
+  (if *stock* (contains? stock-dialects d) (or (= d "builtin") (contains? (:dialect-index @ods-table) d) (= d "test_dyn") (= d "test_irdl_to_cpp"))))
+
+(defn op-def "The ODS entry of the op `name` (its full name), or nil (*stock*: nil for an op mlir-opt does not register)." [name]
   (let [e (get (:op-index (ods)) name)]
-    (when-not (and *stock* e (test-lib-op? name e)) e)))
+    (when-not (and *stock* e (stock-unregistered-op? name e)) e)))
 
 (defn op-entry
-  "The op `name`'s registration (register-op!'s map), or nil (*stock*: nil for an op of mlir/test/lib)."
+  "The op `name`'s registration (register-op!'s map), or nil (*stock*: nil for an op mlir-opt does not register)."
   [^String name]
-  (when-not (and *stock* (test-lib-op? name (get (:op-index (ods)) name))) (.get op-registry name)))
+  (when-not (and *stock* (stock-unregistered-op? name (get (:op-index (ods)) name))) (.get op-registry name)))
 
 (defn constraint "The ODS constraint `key`." [key] (get (:constraint-index (ods)) key))
 
@@ -149,15 +183,22 @@
 (def ^:private default-dialect-table
   "OpAsmOpInterface::getDefaultDialect of the ops whose declarative format leaves it to C++ (extraClassDeclaration):
   mlir/include/mlir/IR/BuiltinOps.td ModuleOp; Async/IR/AsyncOps.td FuncOp; EmitC/IR/EmitC.td ForOp, FuncOp, IfOp,
-  SwitchOp, DoOp; Shape/IR/ShapeOps.td FunctionLibraryOp, FuncOp; Transform's WithPDLPatternsOp, ForeachOp, SequenceOp;
-  lib/Dialect/PDL/IR/PDL.cpp PatternOp, RewriteOp."
+  SwitchOp, DoOp; Shape/IR/ShapeOps.td FunctionLibraryOp, FuncOp; Transform's WithPDLPatternsOp, SequenceOp;
+  lib/Dialect/PDL/IR/PDL.cpp PatternOp, RewriteOp. Each declares OpAsmOpInterface; ForeachOp (TransformOps.td:624-630)
+  has a static getDefaultDialect but not the interface, so its region has none (queue 633, E1i: the oracle record's
+  multisize-tiling-full.mlir #0 and #1 print `transform.split_handle` in full there)."
   {"builtin.module" "builtin" "async.func" "async" "emitc.for" "emitc" "emitc.func" "emitc" "emitc.if" "emitc"
    "emitc.switch" "emitc" "emitc.do" "emitc" "shape.function_library" "shape" "shape.func" "shape"
-   "transform.with_pdl_patterns" "transform" "transform.foreach" "transform" "transform.sequence" "transform"
+   "transform.with_pdl_patterns" "transform" "transform.sequence" "transform"
    "pdl.pattern" "pdl" "pdl.rewrite" "pdl" "func.func" "func"})
 
+(def ^:dynamic *default-dialects*
+  "Default dialects that win over the registry's and the table's, {op-name dialect} (nil: none): the oracle judges' control
+  that restores the table's old `transform.foreach` entry (queue 633, E1i), which must then fail."
+  nil)
+
 (defn default-dialect-of "The default dialect an op's regions see (\"\" when it has none)." ^String [name]
-  (or (:default-dialect (op-entry name)) (get default-dialect-table name) ""))
+  (or (get *default-dialects* name) (:default-dialect (op-entry name)) (get default-dialect-table name) ""))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the custom operation's frame (on the parser state's op-frames stack): [name name-loc item-start depth empties], empties
@@ -938,14 +979,14 @@
   [p ^String spelled ^String nm ^long loc]
   (let [i (.indexOf nm ".")
         d (if (neg? i) nm (subs nm 0 i))
-        tried (when (not= spelled nm) (str " (tried '" nm "' as well)"))
-        stock-test? (and *stock* (test-lib-op? nm (get (:op-index (ods)) nm)))] ; *stock*: mlir/test/lib's ops unknown
+        tried (when (not= spelled nm) (str " (tried '" nm "' as well)"))]
     (cond
-      (and (not stock-test?)
+      ;; *stock*: none of these is registered (mlir/test/lib's, DECISION 633-P10)
+      (and (not *stock*)
            (or (contains? #{"test.dialect_custom_printer" "test.dialect_custom_format_fallback" "test.dialect_custom_printer.with.dot"} nm)
                (.startsWith nm "test.dynamic_") (contains? ops-outside-the-table nm) (contains? dialects-outside-the-table d)))
       nil
-      (and (or (= d "builtin") (contains? (:dialect-index (ods)) d)) (not (and *stock* (= d "test"))))
+      (if *stock* (contains? stock-dialects d) (or (= d "builtin") (contains? (:dialect-index (ods)) d)))
       (l/fail! p (str "custom op '" spelled "' is unknown" tried) loc)
       :else (l/fail! p (str "Dialect `" d "' not found for custom op '" spelled "' " tried) loc))))
 
@@ -1006,6 +1047,7 @@
   (if (op-def nm) (op-has-trait? nm "::mlir::OpTrait::IsTerminator") true))
 
 (reset! g/terminator-hook might-be-terminator?)
+(reset! g/registered-op-hook (fn [^String nm] (or (some? (op-entry nm)) (some? (op-def nm)) (dialect-registered? (dialect-of nm)))))
 
 (defn parser-aliases
   "The alias definitions read so far, {[:attr NAME] VALUE, [:type NAME] VALUE} (arbace.mlir.verify-ods/section-aliases'
@@ -1016,9 +1058,13 @@
 
 (defn registered-dialect?
   "A dialect mlir-opt registers (MLIRContext::getOrLoadDialect succeeds): builtin, the ODS table's, and those it registers
-  outside the table."
+  outside the table; under *stock* mlir-opt's registry's (dialect-registered?: no test, no vcix), so that a dialect resource
+  section or an opaque symbol of the test dialect is refused as the oracle's mlir-opt refuses it (Parser.cpp:2844-2850,
+  `dialect 'test' is unknown`; queue 633, P5, the coordinator's finding on IR/invalid-file-metadata.mlir#8-#10)."
   [^String d]
-  (or (= d "builtin") (contains? (:dialect-index (ods)) d) (contains? dialects-outside-the-table d)))
+  (if *stock*
+    (dialect-registered? d)
+    (or (= d "builtin") (contains? (:dialect-index (ods)) d) (contains? dialects-outside-the-table d))))
 
 (reset! b/registered-dialect-hook registered-dialect?)
 
@@ -1048,8 +1094,10 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the printer (`q`): an AsmPrinter over the section's items [depth text]
 
-;; q: [items current-text frames(op depth index) default-dialects flags ids aliases mode]; ids the section's ops (by identity) to
-;; their pre-order index, the index of their flag
+;; q: [items current-text frames(op depth index item-depth) default-dialects flags ids aliases mode]; ids the section's ops (by
+;; identity) to their pre-order index, the index of their flag; a frame's depth is OperationPrinter's currentIndent (in levels of
+;; two spaces), which increase-indent moves; item-depth, nil until it moves, the indentation of the op's current item's first
+;; line (queue 633, P5)
 (defn new-printer
   "A printer of a section's items. `flags` the string of the ops' forms in pre-order, as mode :full records it (c read
   custom, g generic, i not written); `mode` :full (each op as it was written: an op not written never, a written terminator
@@ -1079,6 +1127,24 @@
 
 (defn print-new-line ";; AsmPrinter::printNewline: a newline and the op's indentation." [q]
   (.append (q-sb q) "\n") (.append (q-sb q) (pr/indent (long (aget (q-frame q) 1)))) nil)
+
+(defn- item-depth "The indentation of the frame's current item's first line." ^long [^objects f]
+  (long (or (aget f 3) (aget f 1))))
+
+(defn increase-indent
+  ";; OpAsmPrinter::increaseIndent (AsmPrinter.cpp:431, currentIndent += indentWidth): the newlines and the regions printed
+  after it one level deeper, the op's current item where it started (queue 633, P5)."
+  [q]
+  (when-not (contains? *broken* :increase-indent)
+    (let [^objects f (q-frame q) d (long (aget f 1))]
+      (when (nil? (aget f 3)) (aset f 3 (Long/valueOf d)))
+      (aset f 1 (Long/valueOf (inc d)))))
+  nil)
+
+(defn decrease-indent ";; OpAsmPrinter::decreaseIndent (AsmPrinter.cpp:434)." [q]
+  (when-not (contains? *broken* :increase-indent)
+    (let [^objects f (q-frame q)] (aset f 1 (Long/valueOf (dec (long (aget f 1)))))))
+  nil)
 
 (defn print-operand ";; OpAsmPrinter::printOperand." [q v] (print-string q (pr/ssa-str v)))
 (defn print-operands ";; OpAsmPrinter::printOperands: comma separated." [q vs]
@@ -1187,13 +1253,20 @@
 (defn print-optional-location-specifier ";; OpAsmPrinter::printOptionalLocationSpecifier: ` loc(...)`." [q loc]
   (when loc (print-string q (pr/loc-suffix loc))))
 
+(def ^:dynamic *alias-unvisited*
+  "True while a printer prints what AsmPrinter.cpp's DummyAliasOperationPrinter does not visit, so that no alias is made
+  for it (it is printed by an alias only when something visited makes one): printRegionArgument's argument attributes
+  (:816-824 at llvmorg-23.1.5 visit the type and the location alone). Read by arbace.repr.mlir.asmprinter's alias
+  collection (queue 633, P5)."
+  false)
+
 (defn print-region-argument
   ";; IR/AsmPrinter.cpp: OperationPrinter::printRegionArgument(arg, argAttrs, omitType): `%a: T {attrs} loc(..)`."
   ([q arg] (print-region-argument q arg [] false))
   ([q [v t lc] attrs omit-type]
    (print-string q (pr/ssa-str v))
    (when-not omit-type (print-string q (str ": " (pr/type-str t))))
-   (print-optional-attr-dict q attrs)
+   (binding [*alias-unvisited* true] (print-optional-attr-dict q attrs))
    ;; printTrailingLocation(arg.getLoc(), /*allowAlias*/ false) (queue 633, P2)
    (when lc (print-string q (pr/arg-loc-suffix lc)))))
 
@@ -1252,10 +1325,12 @@
      :else
      (let [^objects f (q-frame q) depth (long (aget f 1)) dd (q-dd q)]
        (print-string q "{")
-       (flush-item! q depth)
+       (flush-item! q (item-depth f))
        (.add dd (default-dialect-of (op-name (aget f 0))))
        (print-blocks q r depth print-entry-block-args print-block-terminators print-empty-block)
        (.remove dd (int (dec (.size dd))))
+       ;; `os.indent(currentIndent) << "}"`: the item the `}` starts is at the current indentation
+       (when (some? (aget f 3)) (aset f 3 (Long/valueOf depth)))
        (print-string q "}")))))
 
 (defn op-printer "The printer of the op `nm`: the registry's, else the format engine's, else nil (generic)." [^String nm]
@@ -1304,7 +1379,7 @@
       (.add (q-items q) [depth (str (pr/head-str op o) " (" (apply str (interpose ", " (repeat (count rs) "{...}"))) ")" (pr/tail-str o) (op-comment op))])
       :else
       (do (.add (q-items q) [depth (str (pr/head-str op o) " ({")])
-          (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
+          (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op)) nil]))
           (.add dd "")
           (doseq [[i r] (map-indexed vector rs)]
             (when (pos? i) (.add (q-items q) [depth "}, {"]))
@@ -1334,13 +1409,13 @@
       \c (let [printer (or (op-printer nm) (when full? (fn [_ _] nil))
                           (throw (ex-info (str "repr/mlir print: no custom printer for " nm) {:op nm})))
                dd (q-dd q)]
-           (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
+           (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op)) nil]))
            (print-string q (results-prefix op))
            (print-string q (short-name nm (.get dd (dec (.size dd)))))
            (printer q op)
            (when-let [lc (op-loc op)] (print-string q (pr/loc-suffix lc)))
            (when *op-comment* (print-string q (op-comment op)))
-           (flush-item! q depth)
+           (flush-item! q (item-depth (q-frame q)))
            (.remove (q-frames q) (int (dec (.size (q-frames q))))))
       (print-generic q op depth))))
 
@@ -1382,7 +1457,7 @@
     (if (= flag \c)
       (let [printer (or (op-printer nm) (throw (ex-info (str "repr/mlir print: no custom printer for " nm) {:op nm})))
             dd (q-dd q)]
-        (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
+        (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op)) nil]))
         (when results? (print-string q (results-prefix op)))
         (print-string q (short-name nm (.get dd (dec (.size dd)))))
         (printer q op)
@@ -1590,3 +1665,47 @@
           (region [r]
             (apply list 'region (map-indexed (fn [j [h n args & ops]] (apply list h (if (zero? j) nil n) args (map op ops))) (rest r))))]
     (mapv op forms)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the verifier's side effects on the IR (queue 633, E1i): what an op's verification changes in the op, which mlir-opt then
+;; prints. Each registration (op name -> f, (f op) the op as its verifier leaves it) is a port's; verified-forms applies them
+;; to a section's forms, every op in every region, as OperationVerifier's walk reaches each op of IR that verifies.
+
+(defonce ^{:doc "The verifier's side effects by op name: (f op) -> the op as its verification leaves it."} verify-effects
+  (java.util.concurrent.ConcurrentHashMap.))
+
+(defn register-verify-effect!
+  "Registers (f op) -> op, the change the verification of an op named `nm` makes to it (f nil removes it): e.g. the YAML named
+  ops' getIndexingMaps, which verifyStructuredOpInterface calls, memoizing `linalg.memoized_indexing_maps` on the op."
+  [^String nm f]
+  (if f (.put ^java.util.concurrent.ConcurrentHashMap verify-effects nm f) (.remove ^java.util.concurrent.ConcurrentHashMap verify-effects nm))
+  nil)
+
+(defn map-ops
+  "The section's forms with (f op) in each op's place, in every region and block, an op's regions first (post-order); the
+  forms' metadata kept (positions, written forms)."
+  [f forms]
+  (letfn [(keep-meta [new old] (if (instance? arbace.lang.IObj new) (with-meta new (meta old)) new))
+          (op [x]
+            (if-not (and (seq? x) (= 'op (first x)))
+              x
+              (let [v (vec x) i (.indexOf ^java.util.List v :regions)
+                    x2 (if (neg? i) x (keep-meta (apply list (assoc v (inc i) (keep-meta (mapv region (nth v (inc i))) (nth v (inc i))))) x))]
+                (keep-meta (f x2) x2))))
+          (region [r]
+            (if-not (and (seq? r) (= 'region (first r)))
+              r
+              (keep-meta (apply list 'region (map block (rest r))) r)))
+          (block [b]
+            (if-not (and (seq? b) (= 'block (first b)))
+              b
+              (let [[h n args & ops] b] (keep-meta (apply list h n args (map op ops)) b))))]
+    (keep-meta (mapv op forms) forms)))
+
+(defn verified-forms
+  "The section's forms as mlir-opt holds them once its verifier has run on them: each op with a registered verify effect replaced
+  by the effect's result (map-ops)."
+  [forms]
+  (if (.isEmpty ^java.util.concurrent.ConcurrentHashMap verify-effects)
+    forms
+    (map-ops (fn [x] (if-let [f (.get ^java.util.concurrent.ConcurrentHashMap verify-effects (op-name x))] (f x) x)) forms)))

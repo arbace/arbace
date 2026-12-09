@@ -552,7 +552,7 @@ operand is a memref): the rule for such ops above came from it.
   `llvm.fmuladd` on a host with FMA). `vector.fma` and `math.fma` are fused (rounded once) for every type since N3, as an
   aarch64 or x86-64-with-FMA host runs `llvm.intr.fmuladd` and `llvm.intr.fma`; a host without FMA unfuses `fmuladd`.
 - `vector.vscale` is 1 unless the program calls `setArmVLBits` (§4); a program whose output depends on the vector length
-  prints SVE's minimum's. In SME's streaming mode (since N8, §11) it is the SVL's, 2 (256 bits, the emulator's default, 633-N8
+  prints SVE's minimum's (the pin leaves the length to the hardware or the emulator; no verdict depends on it, 633-N9 (b), §12). In SME's streaming mode (since N8, §11) it is the SVL's, 2 (256 bits, the emulator's default, 633-N8
   (b)) unless the program calls `setArmSVLBits`. A scalable value made before `setArmVLBits` keeps its lanes (SVE leaves it undefined).
 - The complex ops' math functions are the C library's (libm's ports), as `-convert-math-to-libm` makes them: a pipeline whose
   `-convert-math-to-llvm` runs first gives `math.expm1` as exp(x) - 1 and `math.log1p` as log(1 + x), less accurate near 0
@@ -684,7 +684,7 @@ and refuses to build from a stale table.
 **The programs and the cache** (DECISION 633-N6 (c)). `bin/repr-mlir eval --aot` (`bin/repr-mlir aot`, `bin/lib/repr-mlir/aot.bash`)
 prepares the files as eval does (`arbace.mlir.mliri prepare`, the same list, plan and runs), then for each run builds its module's
 program unless cached and runs it beside the interpreter's run (the brief's one program per run, read as each run on a program of
-its own module's). A program is kept in `.tmp/mliri/aot/progs/KEY`, KEY the SHA-256 of
+its own module's). A program is kept in `.tmp/mliri/aot/progs/KEY` (since N10 the worktrees' shared `MAIN/.tmp/mliri-aot/KEY/PK`, §13), KEY the SHA-256 of
 mliri's key (`mliri_key`: the forms' digest of `go/arbace/mliri`, `go/arbace/libm` and the driver, with Go's `VERSION`), the
 module's text and m2g's options (the controls'), so a file's RUN lines, which run one module, share one program, and any change
 to mliri or the module builds again; the build module (`.tmp/mliri/aot/mod`, the printed one) is kept by mliri's key. Each build
@@ -947,7 +947,8 @@ reinterprets an i8 buffer as `memref<?x?xi128>` (mliri's buffers hold one slot a
 bits), and its caller `test_load_store_zaq0`, not streaming (no tile op), sizes the 128-bit tiles by vector.vscale, VL's, before
 `vector_copy_i128` (streaming) loads a tile of SVL's size from them: at VL 128 and SVL 256 a 2 x 2 tile from a 1 x 1 view, out of
 bounds. On Linux's defaults (VL 512, SVL 256: `sve_default_vector_length` 64 bytes) it reads inside. Left: an emulation of
-memory's bytes, and VL's default (N3's 128 against the emulator's 512, a decision of its own).
+memory's bytes, and VL's default (N3's 128 against the emulator's 512, a decision of its own: 633-N9 (b), §12, the default
+unsettled by the pin, and at VL 512 the run still fails on memref.view's bytes).
 
 **The sparse ops at AOT** (DECISION 633-N8 (d)). The four ops a sparsifier kernel's body runs by their regions,
 `sparse_tensor.unary`, `binary`, `reduce` and `select` (Merger's kUnary, kBinary, kReduce, kSelect), were spEval's own rules
@@ -988,7 +989,7 @@ sourced) is the one cache `aot_prog` builds into and finds by its key (mliri's k
 the entry point; each program holds its key and its owner (the `aot_dir`'s name: `aot`, `aot-synth`), and `aot_prune`, run after
 a whole run, removes a program it did not use that another mliri made (another key) or that its own entry point owns, never the
 other's at this key nor one being built. S2's side: synth.bash's prune loop (over its own `aot_dir/progs`) replaced by
-`aot_prune`.
+`aot_prune`. (Since N10, §13, the cache is the worktrees' shared one, no owner kept, `aot_prune` only in the clean run's own.)
 Rejected: a cache an entry point (S2's first shape): the same key and build in two places, and a whole run of one could not
 see the other's programs; one prune for both by "used by this run" (a whole eval run would remove every synthetic program).
 
@@ -1075,3 +1076,100 @@ cache (owner `aot-synth`), 959.9 s in all, mean 1.68 s, at most 9.80 s, peak RSS
 `as-eval/pin-print`, ops in compiled regions 54,595, **none running its own exec** (vector.to_elements' 5 compiled), 18 controls
 ok; the rows that changed: elements.mlir and collapse-expand.mlir, both levels. Neither synth record holds a host path. The shared
 cache after both entry points' whole runs: 867 programs (297 eval's, 570 synth's), 5.2 GB.
+
+## 12. N9: f8E8M0FNU's NaN as the pin prints it, and VL's default
+
+**The synthetic corpus's f8E8M0FNU NaN lanes** (DECISION 633-N9 (a); the coordinator's, 2026-12-08, accepting 633-N8 (g)'s
+reading: the pin prints `inf`, mliri is right, and the generator's expectation is what was wrong). S's generator
+(`arbace.mlir.synth.e8m0`, S2's, given to track N for this) prints a NaN result of f8E8M0FNU as the pin's runtime prints it,
+`inf` (`print-e8`), and each of its four programs (truncf-f32-, mulf-, divf- and addf-f8E8M0FNU) states the evidence in a rule
+line (`print-rule-nan`: APFloatWrappers.cpp:83-90; APFloat.cpp:3720-3830, 2450-2560, 4392-4402, 3443-3500). `synth gen` rewrote
+those four files alone (their CHECK lines' NaN lanes, `nan` and the overflows' `{{-?}}nan`, now `inf`; a rule line more); the
+class `:pin-print` N8 made for them is gone, `:mliri-bug` stays empty; doc/mlir/SYNTH.md records it (its numbers, "The
+classes", the decision). Rejected: keeping `nan` with the rows classed by design (N8's interim): the generator's CHECK lines
+would hold a value the pin never prints; leaving the lanes out: they are settled at the pin.
+
+**VL's default** (DECISION 633-N9 (b)). The pin does not fix the SVE vector length a run starts with: `%mcr_aarch64_cmd` is
+`mlir-runner` or the build's emulator with the build's options (mlir/test/Integration/lit.local.cfg's configure_aarch64_mcr_cmd;
+`ARM_EMULATOR_EXECUTABLE`, `ARM_EMULATOR_OPTIONS`, lit.site.cfg.py.in:66-75; docs/Dialects/ArmSME.md names only the first), and
+its tests are written for any length: Linalg/CPU/ArmSVE/fill-1d.mlir:23-28 ("There are at least 4 f32 elements in every SVE
+vector. For implementations with wider vectors, you should see more elements being printed", four CHECK lines),
+pack-scalable-inner-tile.mlir:8-11 and 43-46 (`qemu-aarch64 -cpu max,sve-max-vq=[1-16]` named as one way to choose it; the test
+sets 256 bits itself), contraction.mlir:76 and 112 (a sum divided by vscale). The readings: (1) SVE's architectural minimum,
+128 bits (N3's, 633-N3 (a)): the length every test is written to pass at; (2) the emulator's default: QEMU's user mode with
+`-cpu max` starts at its `sve-default-vector-length`, which mimics Linux's `/proc/sys/abi/sve_default_vector_length`, 64 bytes
+(512 bits); that is known, not read at a pin here (no QEMU or kernel source on this host, no network), and the buildbot's
+options are not at the pin. Measured, so that the choice is seen not to matter: `bin/repr-mlir eval` with the driver started at
+VL 256 and at VL 512 (`.tmp/n/vlwrap.sh`, `mliridriver run --vscale 2|4`, 19:22:04Z to 19:23:58Z, and with the outputs kept
+19:24:39Z to 19:26:44Z): 625 runs, 619 pass, every row the record's (the six failures the same: load-store-128-bit-tile.mlir#8
+still on memref.view's bytes at VL 512 and SVL 256), the beside and floats checks and the controls as at 128. Six runs print
+differently at 256 and 512 and pass at each: fill-1d.mlir#1, pack-unpack-mmt4d.mlir#8, arrays-of-scalable-vectors.mlir#1,
+contraction.mlir #11 and #14, scalable-interleave.mlir#1 (the Async microbenchmarks' five print their timings, which differ run
+to run). Decided: the default stays 128 bits, reading (1), and the question is recorded unsettled by the pin with both
+readings; `--vscale N` runs another. An AOT record's digests would change with it (the six runs' stdout), its verdicts not.
+Rejected: 512 bits as the emulator's default: a build option, not the pin's, and known only from outside it.
+
+N9's results, on `mlir2-1208` bd207af75 merged (dae8f9a28; the coordinator's local head, 9b3c69451 posted after, its additions
+lit's and FileCheck's records, none of eval's or synth's inputs): `synth gen --check` 19:40:48Z to 19:40:57Z, byte for byte, 566
+programs; `synth eval --record` 19:40:57Z to 19:42:23Z, **566 of 566**, 25 controls ok; `synth eval --aot --record` 19:42:27Z to
+19:44:12Z, **566 of 566**, every module cached (the four programs' module text unchanged: only their CHECK lines changed, their
+AOT digests the same), no op on its own exec, 18 controls ok; the rows that changed: the four f8E8M0FNU programs, both levels.
+`bin/repr-mlir eval` 19:44:19Z to 19:45:13Z, `eval --aot` 19:45:13Z to 19:46:28Z and `eval --aot --essential` 19:46:28Z to
+19:47:36Z, each exit 0 on the records (625 runs, 619 pass, at both levels; 161 essential, 158 pass, 3 as eval).
+On `mlir2-1208` 9b3c69451 merged (c3bedce7c, 2026-12-09), each exit 0 on the records: `eval` 07:26:13Z to 07:27:06Z, `eval --aot`
+07:27:06Z to 07:28:20Z (625 runs, 619 pass at both levels), `synth eval` 07:28:20Z to 07:30:05Z and `synth eval --aot` 07:30:05Z
+to 07:32:13Z (566 of 566 at both).
+
+## 13. N10: the AOT programs' cache shared by the worktrees
+
+**DECISION 633-N10 (a): one cache of AOT programs for every worktree, `MAIN/.tmp/mliri-aot/KEY/PK/`** (the coordinator's,
+2026-12-09, on N9's proposal). Before, each worktree kept its own `.tmp/mliri/aot/progs` (5.2 GB in this one and in mlir2, 2.6 GB in
+m2-row), the same programs built again in each. Now `bin/lib/repr-mlir/aot.bash` keeps them at the main checkout's
+`.tmp/mliri-aot` (found as `bin/lib/ci/musl`'s `shared_dir` finds the main checkout: the root less `/.tmp/worktrees/...`;
+`MLIRI_AOT_SHARED` another), not under `.tmp/shared` (whose row's `[:age 30]` removes files one by one: an entry cut in half,
+queue 485's failure); the clean run's clone keeps its own, `.tmp/mliri/aot/progs`. Every entry point that sources aot.bash uses it:
+`eval --aot` and `synth eval --aot` (whose module copy and work stay its own, `.tmp/mliri/aot-synth`).
+
+- **The key.** KEY is `aot_key_full`: mliri's key (its Go forms, libm's, the driver's, Go's VERSION), `aot_prog`'s recipe (its
+  text as `declare -f` prints it: the m2g and go build lines, comments left out) and `go env GOARCH`; PK, under it, as before (the
+  module's text, m2g's options). `go build` takes `-buildvcs=false` beside `-trimpath`: before, every build ran `git status` over
+  the building worktree and stamped the program (`vcs.revision`, `vcs.modified`), so two worktrees' programs of one key differed in
+  their bytes; now a key's program is the same bytes wherever it is built (proved below). The recipe's change made every program
+  new once: the one cold rebuild, accepted.
+- **Publishing.** A program is built under its entry's lock (`KEY/PK.lock`, flock: a second builder waits, then finds it) into a
+  directory of the builder's (`PK.new.PID`) and published by one rename (`mv -T`); should the rename find a published entry (a
+  builder outside the lock), the loser drops its copy and takes the winner's. A run never removes a published program. An entry
+  without its program (a cut entry: a hand's or a prune's; a killed build leaves only its `PK.new.PID`) is a miss: built again and
+  put in its place under the lock. A failed build stays the worktree's (`work/failed/PK`). A hit touches the entry: its mtime is the
+  prune's clock.
+- **The prune.** A run holds the cache's `.lock` shared from its start (`aot_begin`) to its end; `aot_prune` no longer touches the
+  shared cache (it removed another worktree's programs: those of another key, and those of runs this one did not have, every
+  worktree's eval being owner `aot`); test/gate/caches.edn's row prunes it, `[:size 8 :lru] :entries 2 :lock ".lock" :free-gib 25
+  :min-gib 6`: KEY/PK whole, the least recently used first, never while a run holds the lock (the prune's exclusive `flock -n`
+  fails and it leaves the cache alone). `.tmp/mliri` itself (the driver, its print, the module copies and work directories) has a
+  row of its own, `:keep` (remade by key).
+- **What would break without it**, had two worktrees shared the old directory: the same `PK.new` for both builders (one's `rm -rf`
+  deleting the other's build in progress: a spurious "not built"); `rm -rf "$p"; mv "$p.new" "$p"` removing a program the other
+  had published and was about to run (its row "m2g: no AOT run"), or, if it reappeared in between, `mv` nesting one inside the
+  other; `aot_prune` deleting the other's programs mid-run; each binary stamped with its builder's commit.
+
+Proofs (test/mlir/aot-cache-test.bash, on a private cache under TMPDIR, never the main checkout's; each case an `eval --aot
+--only` run judged against the record's rows): 1 a cold run builds and passes; 2 a warm run builds nothing; 3 **the control**: an
+entry whose `prog` is removed is a miss, built again, and the run passes; 4 a leftover `PK.new.PID` and an entry holding only its
+key are no failure; 5 **the negative control**: a cached program replaced by a wrong one makes the run fail (the judge sees what the
+cache gives); 6 a run holds `.lock` shared (an exclusive `flock -n` fails while it runs, succeeds after): 07:39:53Z to 07:41:57Z,
+all ok. With a second worktree of the same commit (`.tmp/n/wt2`, `git worktree add --detach`): `--same`, each building the list's
+programs into a cache of its own: the same KEY, every program the same bytes (`cmp`, 3 of 3), 07:42:22Z to 07:43:00Z; `--race`,
+both at once on one empty cache, 07:43:00Z to 07:43:18Z, and `--race --all`, eval's whole list in both at once, 07:43:33Z to
+07:45:48Z: both runs pass against the record, no build fails, each of the 297 programs built once (166 by one, 131 by the other: the
+other waited on the entry's lock and found it), no builder's directory left.
+
+Then on the shared cache itself (`/root/arbace-mac/.tmp/mliri-aot`, created by the first run; HEAD ed20be58a, the key
+`b5f6af00...`): `eval --aot` cold 07:45:55Z to 07:47:45Z, 297 programs built, none failed, 625 runs, 619 pass, 6 fail, as recorded
+(the record compared, exit 0); `synth eval --aot` cold 07:47:45Z to 07:52:38Z, 570 programs built, 566 of 566 pass; warm, `eval
+--aot` 07:52:38Z to 07:54:11Z and `synth eval --aot` 07:54:11Z to 07:56:07Z, 0 built (704 and 570 cached), the same verdicts. The
+cold builds were quick (0.11 s and 0.31 s mean) because Go's build cache was warm from the race's identical builds; the cold
+build from an empty Go cache stays §9.1's and §11.1's. The cache then held 867 entries, 5.2 GiB, no `PK.new.PID` and no cut
+entry left. test/gate/caches-test.bash: the plain test all ok (18); `--coverage` now covers `.tmp/mliri` and `.tmp/mliri-aot`,
+and still fails on the other names it lists, none of them this file's (the MLIR rows D adds, and rv64i's `guest-goroot`, `rv64i`,
+`rv64i-torture`).

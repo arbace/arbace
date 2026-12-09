@@ -12,7 +12,7 @@
 #       test/mlir/synth a line): those programs alone, compared row by row, only the controls whose subject ran
 #   bin/repr-mlir synth eval --aot [--record] [--only LIST]   the AOT level (m2g, ML10, N6's harness: bin/lib/repr-mlir/aot.bash's
 #       functions, sourced with aot_library set): each program's module compiled by m2g and built with the driver by TamaGo's go (one
-#       build a module, cached by its text and mliri's key in .tmp/mliri/aot-synth/progs, a whole run keeping only its own), each run
+#       build a module, cached by its text and mliri's key in the worktrees' shared cache, MAIN/.tmp/mliri-aot, beside eval's: aot.bash, N10), each run
 #       run by its AOT program and by the interpreter beside it (--step-clock both), the AOT run judged by its CHECK lines, required
 #       compiled and equal to the interpreter's (verdict and stdout digest), against test/mlir/synth-aot-results.edn (--record writes
 #       it; LIST, paths under test/mlir/synth a line, a partial run compared row by row), every non-pass in a class of
@@ -87,12 +87,12 @@ synth_aot() {
   aot_work=$aot_dir/work
   mliri_build
   m2g_check > "$TMPDIR/m2g-check.out" 2>&1 || { cat "$TMPDIR/m2g-check.out" >&2; echo "repr-mlir synth eval --aot: the case table is not mliri's: bin/repr-mlir eval m2g gen" >&2; return 1; }
-  aot_key=$(mliri_key)
+  aot_begin
   if [ "$(cat "$aot_dir/mod.key" 2>"$TMPDIR/aot-synth-key.err")" != "$aot_key" ]; then
     rm -rf "$aot_dir/mod"; mkdir -p "$aot_dir"; cp -r "$mliri_dir/print/mod" "$aot_dir/mod"; echo "$aot_key" > "$aot_dir/mod.key"
   fi
   rm -f "$aot_dir/mod/mliri/zz_m2g.go"
-  rm -rf "$aot_work"; mkdir -p "$aot_work/gen" "$aot_work/out" "$aot_work/aot" "$aot_progs"
+  rm -rf "$aot_work"; mkdir -p "$aot_work/gen" "$aot_work/out" "$aot_work/aot"
   : > "$aot_work/builds.tsv"; : > "$aot_work/progs.used"
   if [ -n "$only" ]; then
     full=
@@ -141,8 +141,8 @@ synth_aot() {
               $3 == "cached" {c++} $3 == "too-large" {t++}
               END {printf "synth eval --aot: %d programs built (%d failed), %d cached, %d too large; build wall %.1f s in all, %.2f s mean, %.2f s max; peak RSS %d MiB\n",
                    n, f, c, t, s / 1000, (n ? s / n / 1000 : 0), mx / 1000, r / 1024}' "$aot_work/builds.tsv"
-  # the programs are aot.bash's shared cache's ($aot_progs, eval's beside them; N8, DECISION 633-N8 (f)): a whole run prunes
-  # the ones it did not use that it made itself (owner aot-synth) or that another mliri made
+  # the programs are aot.bash's cache's (the worktrees' shared one, eval's beside them; N8, DECISION 633-N8 (f), N10): pruned
+  # by test/gate/caches.edn's row, aot_prune only in the clean run's own
   [ -z "$full" ] || aot_prune
   local mode=compare
   [ -z "$record" ] || mode=record
