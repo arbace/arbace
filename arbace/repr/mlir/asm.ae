@@ -16,6 +16,7 @@
             [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.affine :as affine]
             [arbace.repr.mlir.generic :as g]
+            [arbace.repr.mlir.names :as names]
             [arbace.repr.mlir.print :as pr])
   (:import [java.util ArrayList HashMap]
            [java.util.concurrent ConcurrentHashMap]))
@@ -137,7 +138,8 @@
   :llvm-nested-types (LLVMTypeSyntax.cpp's dispatchPrint blind to ptr.ptr's LLVM address space and to ppc_fp128 as a
   FloatType); and track P's unit controls' (P8, test/mlir/controls-ops-p.edn): :full-from-empty (a region a parser made from
   one read as `{}`, from-empty-region, not kept in the op's item), :spirv-module-bb0 (spirv.module's added block named, as
-  new-block makes it), :spirv-alias-unresolved (spirv's parsers and printers deciding on a type as written, not through its alias).
+  new-block makes it), :spirv-alias-unresolved (spirv's parsers and printers deciding on a type as written, not through its alias),
+  :operands-first (P9: a generated parser's operands resolved as they are read, before K's parse-time checks, not last).
   Empty but in the controls."
   #{})
 
@@ -208,7 +210,8 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the custom operation's frame (on the parser state's op-frames stack): [name name-loc item-start depth empties], empties
 ;; the regions read without blocks with the index of the item their `{` ended (parse-region; queue 633 D2)
-;; P (queue 633): and at index 5 the results as written (get-num-results, get-result-name)
+;; P (queue 633): and at index 5 the results as written (get-num-results, get-result-name); P9: at index 6, for an op the format
+;; engine parses, the uses its resolution makes [operand type], resolved once the op is made (parse-custom-operation)
 
 (defn- frame ^objects [p] (let [^ArrayList fs (l/op-frames p)] (when-not (.isEmpty fs) (.get fs (dec (.size fs))))))
 
@@ -646,7 +649,10 @@
   ";; AsmParser/Parser.cpp: OperationParser::parseSuccessor: `^bb` as the block's form (a symbol or a string)."
   [p]
   (when-not (l/is? p :caret) (l/wrong-token! p "expected block name"))
-  (let [n (subs (l/spelling p) 1)] (l/consume! p) (g/block-name-form n)))
+  (let [n (subs (l/spelling p) 1)]
+    (names/block-use! p n (l/tstart p))
+    (l/consume! p)
+    (g/block-name-form n)))
 
 (defn parse-optional-successor [p] (when (l/is? p :caret) (parse-successor p)))
 
@@ -660,6 +666,7 @@
           ts (type-list-no-parens p)]
       (when-not (= (count vs) (count ts))
         (l/fail! p (str "expected " (count vs) " types to match operand list")))
+      (names/use-all! p vs ts)
       [vs ts])))
 
 (defn parse-successor-and-use-list
@@ -686,7 +693,8 @@
          i (.size (l/items p))
          _ (l/push-item! p (long (aget f 2)) (l/prev-end p))
          named (filter :ssa arguments)
-         r (g/parse-region-body p (inc (long (aget f 3))) (when (seq named) (mapv argument->block-arg arguments)))
+         r (g/parse-region-body p (inc (long (aget f 3))) (when (seq named) (mapv argument->block-arg arguments))
+                                (boolean enable-name-shadowing))
          close (l/tstart p)]
      (l/expect! p :rbrace "expected '}'")
      (aset f 2 (Long/valueOf close))
@@ -816,8 +824,14 @@
     (some (fn [[k v]] (when (= k n) v)) (concat (st-list state "props") (st-list state "attrs")))))
 
 (defn resolve-operand
-  ";; CustomOpAsmParser::resolveOperand: the operand added to `state` with its type (syntactic: no SSA value is looked up)."
+  ";; CustomOpAsmParser::resolveOperand: OperationParser::resolveSSAUse of the operand with its type (arbace.repr.mlir.names,
+  queue 633 P9), then the operand added to `state` with its type. A value a parser built (ops/build.ae's fresh names, without
+  a place in the text) is a Value already, no UnresolvedOperand: added, not resolved."
   [p operand type state]
+  (when (and (symbol? operand) (:mlir/at (meta operand)))
+    (if-let [^ArrayList q (when-not (contains? *broken* :operands-first) (some-> (frame p) (aget 6)))]
+      (do (.add q operand) (.add q type))
+      (names/use! p operand type)))
   (.add (st-list state "operands") operand)
   (.add (st-list state "operand-types") type)
   nil)
@@ -998,7 +1012,11 @@
     (let [state (new-state nm)
           ^ArrayList frames (l/op-frames p)
           ^ArrayList dd (l/default-dialects p)
-          fr (object-array [nm (Long/valueOf name-loc) (Long/valueOf start) (Long/valueOf depth) (ArrayList.) (vec results)])]
+          ;; a generated parser resolves its operands last, after genParserTypeResolution's checks of the types a transformer
+          ;; resolves others' from (OpFormatGen.cpp:1701-1727), which the parse-time hook makes on the op (arbace.mlir.verify-ods,
+          ;; K's): its uses (index 6) resolved after the hook, then the results' count (parseOperation's, after the op)
+          uses (when (= how :format) (ArrayList.))
+          fr (object-array [nm (Long/valueOf name-loc) (Long/valueOf start) (Long/valueOf depth) (ArrayList.) (vec results) uses])]
       (.add frames fr)
       (.add dd (default-dialect-of nm))
       (try (f p state)
@@ -1006,10 +1024,6 @@
       (let [lc (or (g/parse-trailing-loc p) (.get ^HashMap state "location"))
             op (state->op p state results lc name-loc)
             nres (count (state-types state))]
-        (when (seq results)
-          (let [want (reduce + (map (fn [r] (let [x (name r) i (.indexOf x ":")] (if (neg? i) 1 (Long/parseLong (subs x (inc i)))))) results))]
-            (when (zero? nres) (l/fail! p "cannot name an operation with no results" start))
-            (when-not (= nres want) (l/fail! p (str "operation defines " nres " results but was provided " want " to bind") start))))
         (l/push-item! p (long (aget fr 2)) (l/prev-end p))
         ;; a region read as `{}` and kept without blocks in the op's form, or a region a parser made from it
         ;; (from-empty-region): its `{` and `}` in the op's item (parse-region), the last first so the indices hold
@@ -1032,6 +1046,11 @@
                                  pd (assoc :mlir/prop-dict pd)
                                  ad (assoc :mlir/attr-dict ad)))]
           (g/check-parsed! p op)
+          (when uses (loop [i 0] (when (< i (.size ^ArrayList uses)) (names/use! p (.get ^ArrayList uses (int i)) (.get ^ArrayList uses (int (inc i)))) (recur (+ i 2)))))
+          (when (seq results)
+            (let [want (reduce + (map (fn [r] (let [x (name r) i (.indexOf x ":")] (if (neg? i) 1 (Long/parseLong (subs x (inc i)))))) results))]
+              (when (zero? nres) (l/fail! p "cannot name an operation with no results" start))
+              (when-not (= nres want) (l/fail! p (str "operation defines " nres " results but was provided " want " to bind") start))))
           op)))))
 
 (reset! g/custom-op-hook parse-custom-operation)

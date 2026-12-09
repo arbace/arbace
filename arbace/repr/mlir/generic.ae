@@ -4,13 +4,15 @@
   successors, properties, attribute dictionaries, function types and trailing locations, and the top level: attribute
   and type aliases and the file metadata `{-# ... #-}`. An operation in a custom form (its name a bare identifier, the
   syntax its own) is ML4's: the parse stops there with ex-info {:mlir/custom {:op NAME :line L :col C}}, never guessing it.
-  The read is syntactic, as builtin's: the SSA names' resolution (uses defined, no redefinition, `#N` in range), the
-  blocks' forward references, the dialects' registration and the operations' own verifiers are later levels'.
+  The SSA names and the blocks are resolved as the parse goes (queue 633, P9; arbace.repr.mlir.names: the name scopes,
+  the definitions, the uses with their types, the blocks' forward references, finalize's undeclared uses), their errors
+  in the parse's order; the operations' own verifiers are a later level's.
   While it parses, every item of mode :full (doc/mlir/SPEC.md §6) has its span recorded in the text's order
   (lex/push-item!): a top-level alias or metadata, an operation without regions, and an operation with regions as its
   head (to the first region's `{`), its blocks' labels and nested items, the separators `}, {` and its tail."
   (:require [arbace.repr.mlir.lex :as l]
-            [arbace.repr.mlir.builtin :as b]))
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.names :as names]))
 
 (set! *warn-on-reflection* true)
 
@@ -83,12 +85,16 @@
       (l/expect! st :rparen "expected ')' in location")
       x)))
 
-(defn parse-block-args [st]
+(defn parse-block-args
+  "OperationParser::parseOptionalBlockArgList: `(%a: T loc(...), ...)`, each argument defined once read (addDefinition)."
+  [st]
   (l/comma-list st :lparen :rparen ""
                 (fn []
                   (let [v (ssa-use st)]
                     (l/expect! st :colon "expected ':' and type for SSA operand")
-                    (let [t (b/parse-type st) lc (parse-trailing-loc st)]
+                    (let [t (b/parse-type st) lc (parse-trailing-loc st)
+                          [n k] (names/ssa-parts v)]
+                      (names/define! st n k t (long (:mlir/at (meta v))))
                       (if lc [v t lc] [v t]))))))
 
 (defn parse-block-body [st depth]
@@ -97,11 +103,13 @@
       ops
       (recur (conj ops (parse-operation st depth))))))
 
-(defn parse-labeled-block [st depth ^java.util.HashSet names]
+(defn parse-labeled-block
+  "OperationParser::parseBlock of a labeled block: its name defined (names/block-def!), its arguments, its body."
+  [st depth]
   (let [start (l/tstart st)]
     (when-not (l/is? st :caret) (l/wrong-token! st "expected block name"))
     (let [n (subs (l/spelling st) 1)]
-      (when-not (.add names n) (l/fail! st (str "redefinition of block '^" n "'")))
+      (names/block-def! st n start)
       (l/consume! st)
       (let [args (if (l/is? st :lparen) (parse-block-args st) [])]
         (l/expect! st :colon "expected ':' after block name")
@@ -112,21 +120,24 @@
   "OperationParser::parseRegion after its `{`: the blocks to the `}` (not consumed). `entry-args` (a custom operation's
   region, OperationParser::parseRegionBody): the entry block's arguments [[%a T] or [%a T L] ...], named, so the entry
   block takes no label."
-  ([st depth] (parse-region-body st depth nil))
-  ([st depth entry-args]
+  ([st depth] (parse-region-body st depth nil false))
+  ([st depth entry-args] (parse-region-body st depth entry-args false))
+  ([st depth entry-args isolated]
   (if (and (empty? entry-args) (l/is? st :rbrace))
     (list 'region)
-    (let [names (java.util.HashSet.)
+    ;; pushSSANameScope(isIsolatedNameScope) (Parser.cpp:2314): `isolated` for a custom parser's enableNameShadowing
+    (let [_ (names/push-scope! st isolated)
           first-block (cond
                         (seq entry-args)
                         (do (when (l/is? st :caret) (l/fail! st "invalid block name in region with named arguments"))
+                            (names/define-entry-args! st entry-args)
                             (apply list 'block nil (vec entry-args) (parse-block-body st depth)))
-                        (l/is? st :caret) (parse-labeled-block st depth names)
+                        (l/is? st :caret) (parse-labeled-block st depth)
                         :else (apply list 'block nil [] (parse-block-body st depth)))]
       (loop [blocks [first-block]]
         (if (l/is? st :rbrace)
-          (apply list 'region blocks)
-          (recur (conj blocks (parse-labeled-block st depth names)))))))))
+          (do (names/pop-scope! st) (apply list 'region blocks))
+          (recur (conj blocks (parse-labeled-block st depth)))))))))
 
 (defn- generic-operation
   "OperationParser::parseGenericOperation and parseGenericOperationAfterOpName, from the name (a string token)."
@@ -154,7 +165,10 @@
                  (l/consume! st)
                  (l/comma-list-until st :rsquare
                                      #(do (when-not (l/is? st :caret) (l/wrong-token! st "expected block name"))
-                                          (let [n (subs (l/spelling st) 1)] (l/consume! st) (block-name-form n)))
+                                          (let [n (subs (l/spelling st) 1)]
+                                            (names/block-use! st n (l/tstart st))
+                                            (l/consume! st)
+                                            (block-name-form n)))
                                      false))
           prop-at (when (l/is? st :less) (l/tstart st))
           props (when (l/consume-if! st :less)
@@ -179,11 +193,18 @@
       (when (= 'fn (first t))
         (let [n (count operands) m (count (second t))]
           (when-not (= n m) (l/fail! st (str "expected " n " operand type" (if (= n 1) "" "s") " but had " m) tpos)))
+        ;; resolveSSAUse of each operand with its type (Parser.cpp:1516-1521)
+        (names/use-all! st operands (second t))
         (when (seq results)
           (let [nres (count (nth t 2))
                 want (reduce + (map (fn [r] (let [x (name r) i (.indexOf x ":")] (if (neg? i) 1 (Long/parseLong (subs x (inc i)))))) results))]
             (when (zero? nres) (l/fail! st "cannot name an operation with no results" start))
             (when-not (= nres want) (l/fail! st (str "operation defines " nres " results but was provided " want " to bind") start)))))
+      ;; a function type written through an alias: its operands resolved with the alias's value's inputs
+      (when (= 'type-alias (first t))
+        (let [ft (names/canon st t)]
+          (when (and (seq? ft) (= 'fn (first ft)) (= (count operands) (count (second ft))))
+            (names/use-all! st operands (second ft)))))
       (let [lc (parse-trailing-loc st)
             [rs close] regions
             ;; Operation::create's populateDefaultAttrs and initProperties (queue 633, D2): mode :full keeps the text as
@@ -227,14 +248,20 @@
                                                (with-meta (symbol n) at)))))]
                     (l/expect! st :equal "expected '=' after SSA name")
                     rs))]
-    (case (l/kind st)
-      :string (generic-operation st results start depth)
-      (:bare :kw) (if-let [f @custom-op-hook]
-                    (f st results start depth)
-                    (let [[ln c] (l/line-col (l/text st) (l/tstart st))]
-                      (throw (ex-info (str ln ":" c ": an operation in a custom form: " (l/spelling st))
-                                      {:mlir/custom {:op (l/spelling st) :line ln :col c :at (l/tstart st)}}))))
-      (l/wrong-token! st "expected operation name in quotes"))))
+    (let [op (case (l/kind st)
+               :string (generic-operation st results start depth)
+               (:bare :kw) (if-let [f @custom-op-hook]
+                             (f st results start depth)
+                             (let [[ln c] (l/line-col (l/text st) (l/tstart st))]
+                               (throw (ex-info (str ln ":" c ": an operation in a custom form: " (l/spelling st))
+                                               {:mlir/custom {:op (l/spelling st) :line ln :col c :at (l/tstart st)}}))))
+               (l/wrong-token! st "expected operation name in quotes"))]
+      ;; parseOperation: the result groups defined once the op is made (Parser.cpp:1343-1352), with its result types
+      (when (seq results)
+        (let [t (let [x (loop [xs (nnext (nnext op))] (when xs (if (= :type (first xs)) (second xs) (recur (nnext xs)))))]
+                  (if (and (seq? x) (= 'type-alias (first x))) (names/canon st x) x))]
+          (names/define-results! st results (when (and (seq? t) (= 'fn (first t))) (nth t 2)))))
+      op)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the top level
@@ -353,7 +380,7 @@
   (let [st (l/state s)]
     (loop [out []]
       (case (l/kind st)
-        :eof [out (mapv vec (l/items st))]
+        :eof (do (names/finalize! st) [out (mapv vec (l/items st))])
         :error (l/check-error! st)
         :hash (recur (conj out (alias-def st :attr)))
         :bang (recur (conj out (alias-def st :type)))

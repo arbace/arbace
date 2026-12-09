@@ -2133,6 +2133,8 @@ covers what.
   `mlir/lib/AsmParser/Lexer.cpp`, `Token.cpp` and `TokenKinds.def` (the tokens, keywords, string escapes, `{-#`/`#-}`) and
   `DialectSymbolParser.cpp`'s `parseDialectSymbolBody`; `generic.ae` `mlir/lib/AsmParser/Parser.cpp` (the generic operation,
   regions, blocks, block arguments, successors, properties, the top level's aliases and file metadata) and `LocationParser.cpp`;
+  since queue 633's P9 `names.ae` (`arbace.repr.mlir.names`) `Parser.cpp`'s OperationParser value and block tables (the SSA name
+  scopes, addDefinition, resolveSSAUse, the blocks' forward references, finalize);
   `builtin.ae` `TypeParser.cpp`, `AttributeParser.cpp` and `DialectSymbolParser.cpp` (the builtin types and attributes, dialect
   symbols kept opaque); `affine.ae` `AffineParser.cpp`; `print.ae` `mlir/lib/IR/AsmPrinter.cpp`'s generic form (`printGenericOp`,
   `printEscapedString`'s escapes, `isDialectSymbolSimpleEnoughForPrettyForm`) and the affine expressions' precedence of

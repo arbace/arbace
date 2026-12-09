@@ -1146,11 +1146,22 @@
                                 (not (and (string? v) (= "0x" v))))]
                  (str "the resource " (pr-str k) " is not read back"))))))
 
+(def ^:private name-error
+  "The errors of the reader's SSA name scopes (queue 633, P9: arbace.repr.mlir.names, OperationParser's resolution at the pin):
+  a text that gives one of them, mlir-opt's parser rejects."
+  #"^(use of undeclared SSA value name|redefinition of SSA value|use of value '.*' expects different type than prior uses|definition of SSA value '.*' has type|reference to invalid result number|region entry argument '.*' is already in use|reference to an undefined block|redefinition of block)")
+
 (defn text-row
   "One section's text read, written to bytecode (version `v`), read back: the same normal form (entries) and resources
-  (resources-difference), and written again to the same bytes. nil when the text does not read (the read level's)."
+  (resources-difference), and written again to the same bytes. nil when the text does not read (the read level's), but :rejected when the reader
+  rejects its SSA names (name-error: mlir-opt's parser rejects them too, DECISION 633-L17)."
   [^String id ^String text v]
   (let [r (m/read-section text)]
+    ;; queue 633, P9: the reader resolves the SSA names as OperationParser does (arbace.repr.mlir.names), so a text whose names
+    ;; mlir-opt's parser rejects no longer reads; it is the same :rejected row (DECISION 633-L17), the error the reader's
+    (if-let [{:keys [line col msg]} (when (and (:error r) (re-find name-error (str (:msg (:error r))))) (:error r))]
+      [id :rejected (str "mlir-opt rejects the text: its parser's name resolution (AsmParser/Parser.cpp) at " line ":" col ": " msg
+                         "; ours too: the reader, its port, rejects it alike")]
     (when (:forms r)
       (try
         (let [root (bw/root-form (bw/resolve-aliases (:forms r)))
@@ -1199,7 +1210,7 @@
             (if (:bc/refuse d)
               [id :fail (str "refused: " (.getMessage e))]
               [id :fail (str "error: " (.getMessage e))])))
-        (catch Throwable e [id :fail (str "error: " (.getMessage e))])))))
+        (catch Throwable e [id :fail (str "error: " (.getMessage e))]))))))
 
 (defn file-sections
   "A test file's sections as lit's -split-input-file splits it: [[ID TEXT] ...], ID `FILE#N`."
