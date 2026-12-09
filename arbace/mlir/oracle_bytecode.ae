@@ -262,11 +262,14 @@
 
 (defn judge-case
   "The rows of one case, one per bytecode run of the record: [[ID RESULT REASON] ...]; nil when the case is not in the record
-  (a partial run). Non-failures: :pass, :not-read (our text reader does not read the case), :rejected (mlir-opt rejects the
-  text: no bytecode; G's level judges it)."
-  [^String bundle ^String resdir producer c runs]
+  (a partial run). Non-failures: :pass, :rejected (mlir-opt rejects the text: no bytecode; G's level judges it; since L11 first,
+  whatever our reader does, which the reason then says: `; ours too: ...` when it rejects the text as well), :not-read (our text
+  reader does not read a case mlir-opt reads: the text judges' failure, no bytes of ours to judge). `g-case`: the case whose
+  text run decides (default `c`; another for the :row controls)."
+  ([^String bundle ^String resdir producer c runs] (judge-case bundle resdir producer c runs c))
+  ([^String bundle ^String resdir producer c runs g-case]
   (let [base (base-of (:case c))
-        g (run-of resdir base "g")]
+        g (run-of resdir (base-of (:case g-case)) "g")]
     (when (:rc g)
       (let [cf (case-forms bundle c)
             unreg (contains? (:flags c) "allow-unregistered-dialect")]
@@ -274,8 +277,11 @@
                    :let [id (str row "/" (:id c))
                          b (run-of resdir base mode)]]
                (cond
+                 ;; L11: mlir-opt's rejection first (before, our reader's own rejection of such a text made it :not-read, as if
+                 ;; ours alone failed: 486 rows a run in the user's record, every one a case that expects errors)
+                 (not= "0" (:rc g)) [id :rejected (str (rejected-reason (:forms cf) (r/slurp-latin1 (str bundle "/" (:case c))) g unreg)
+                                                       (when-let [w (or (:not-read cf) (:refused cf))] (str "; ours too: " w)))]
                  (:not-read cf) [id :not-read (:not-read cf)]
-                 (not= "0" (:rc g)) [id :rejected (rejected-reason (:forms cf) (r/slurp-latin1 (str bundle "/" (:case c))) g unreg)]
                  (:refused cf) [id :fail (str "mlir-opt reads the text, ours refuses its forms: " (:refused cf))]
                  (nil? (:rc b)) [id :fail "no oracle result for the run"]
                  (= "timeout" (:rc b)) [id :fail "mlir-opt timed out"]
@@ -284,7 +290,7 @@
                                         [id :pass (str "both refuse: theirs (exit " (:rc b) "): " (o/first-error (:err b)) "; ours: " (:error w))]
                                         [id :fail (str "mlir-opt's writer fails (exit " (:rc b) "): " (o/first-error (:err b)) "; ours writes")]))
                  :else (into [id] (binding [bd/*stock* true]
-                                    (verdict (judge-bytes (:loc cf) unreg (bc/slurp-bytes (:out-path b)) version producer)))))))))))
+                                    (verdict (judge-bytes (:loc cf) unreg (bc/slurp-bytes (:out-path b)) version producer))))))))))))
 
 (defn- pmap-in-order [f xs ^long threads]
   (if (<= threads 1)
@@ -387,12 +393,20 @@
     (control-outcome* bundle resdir producer mtext c)))
 
 (defn- control-outcome*
-  [bundle resdir producer mtext {:keys [kind subject reference mode reference-mode at broken]}]
+  [bundle resdir producer mtext {:keys [kind subject reference mode reference-mode at broken result reason-has]}]
   (let [cs (mtext subject) cr (mtext (or reference subject))
         {:keys [version]} (first (filter #(= mode (:mode %)) modes))]
     (cond
       (or (nil? cs) (nil? cr))
       [:left "a case not in the bundle"]
+      ;; L11: the subject's row at MODE, judged with REFERENCE's text run when given: a check must give RESULT with REASON-HAS
+      ;; in its reason, a control (:reference) must not
+      (= kind :row)
+      (let [[[_ res why]] (judge-case bundle resdir producer cs #{mode} cr)
+            hit? (and (= res result) (or (nil? reason-has) (str/includes? (str why) reason-has)))]
+        (cond (nil? res) [:left (str "no row for " subject " at " mode)]
+              (= (boolean reference) hit?) :breaks
+              :else :holds))
       (= kind :stock-reason)
       (let [fs (case-forms bundle cs)
             g (run-of resdir (base-of (:case cr)) "g")]
