@@ -65,15 +65,30 @@
   (try (str (f)) (catch java.lang.reflect.InvocationTargetException e (str "error: " (.getCause e)))
        (catch Throwable e (str "error: " e))))
 
+;; b2j's verification, as its run does it (arbace.jvm.b2j's Loader: each class verified by the executable's own loader before it is
+;; lifted, doc/jvm/B2J.md, a5f71cc4d): the classes (internal name -> bytes) written into a class path of their own and each root
+;; verified through a b2j Loader over it; the loader's LinkageError (VerifyError, ClassFormatError) thrown, else nil
+(def ^:private scratch (atom 0))
+(defn- verify-classes! [by-name roots]
+  (let [d (java.io.File. (System/getProperty "java.io.tmpdir") (str "b2j-cases-" (.pid (java.lang.ProcessHandle/current)) "-" (swap! scratch inc)))]
+    (doseq [[n ^bytes b] by-name :let [f (java.io.File. d (str n ".class"))]]
+      (.mkdirs (.getParentFile f))
+      (java.nio.file.Files/write (.toPath f) b (into-array java.nio.file.OpenOption [])))
+    (let [l (b2j/loader (str d))]
+      (doseq [n roots] (@#'b2j/verify! l n)))))
+
 ;; run-lifted: the program's classes (FILE -> bytes, every bytecode-check file available to the closure) lifted, defined and its
 ;; entry called; [:refused TEXT] or [:ran STRING]
 (defn- run-lifted [bytes-of {:keys [classes entry]}]
   (let [by-name (into {} (for [[_ b] bytes-of] [(mu/this-name b) b]))
         roots (map #(mu/this-name (bytes-of %)) classes)
-        lifted (b2j/lift-closure by-name roots)
+        verr (try (verify-classes! by-name roots) nil (catch LinkageError e e))
+        lifted (when-not verr (b2j/lift-closure by-name roots))
         refused (keep (fn [[_ r]] (when (:refused r) r)) lifted)]
-    (if (seq refused)
-      [:refused (refusal-text (first refused))]
+    (cond
+      verr [:ran (str "error: " verr)]
+      (seq refused) [:refused (refusal-text (first refused))]
+      :else
       (let [[cn mn ps args] entry]
         [:ran (outcome #(let [cs (b2j/define-lifted lifted)]
                           (b2j/invoke-static (cs (str/replace cn "." "/")) mn args :types ps)))]))))
@@ -131,9 +146,10 @@
     (doseq [[f deps want] (bc 'verifier-cases)
             :let [id (str "bytecode/verifier/" f)
                   by-name (into {} (for [n (cons f deps) :let [b (@files n)]] [(mu/this-name b) b]))
-                  lifted (b2j/lift-closure by-name [(mu/this-name (@files f))])
+                  verr (try (verify-classes! by-name [(mu/this-name (@files f))]) nil (catch LinkageError e e))
+                  lifted (when-not verr (b2j/lift-closure by-name [(mu/this-name (@files f))]))
                   r (first (keep (fn [[_ r]] (when (:refused r) r)) lifted))
-                  defined (when-not r (try (b2j/define-lifted lifted) nil (catch Throwable e e)))]]
+                  defined (or verr (when-not r (try (b2j/define-lifted lifted) nil (catch Throwable e e))))]]
       (cond
         (= want "ok") (cond r (row id "bytecode" "refused" (refusal-text r))
                             defined (row id "bytecode" "fail" (str "defining the lifted class: " defined))
