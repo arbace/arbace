@@ -577,3 +577,40 @@ next `24aeb29ac`. No code, forms or records committed: this entry is the measure
 - Scratch, logs and outputs: `.tmp/q628/` of the VM's checkout.
 
 (This entry was written on `628-jb6-part1` against the journal before the reset; moved here unchanged at its merge into window-1210, 2026-12-09.)
+
+## 2026-12-06: j2g: the class-literal rule made live (branch `j2g-classlit-1206`, not in tonight's G4/G5 rebuild)
+
+- **What:** the rule of 452714830 (java-design-1122, queue 517's finding 1: a class literal reaches its class's initializer and a
+  concrete class's constructors, the class instantiated) was in `scan-node!` alone; `run` scans every node through
+  `plan-node`, whose `:class-lit` plan only used the classes, so the rule never ran (found by j2g-clinit-1206's reading of G4's
+  stubs). Both paths now call `reach.ae`'s `class-lit-st`; the plan runs it each time (its effects are idempotent, and a note
+  of an unavailable class must be the current method's, so a shared plan-once would lose notes). The coordinator's call: a
+  separate change from 040903ebe, after the G4/G5 rebuild.
+- **Test:** `bin/j2g-unit`'s `test-class-literal` (fixture test/j2g/unit/classlit: Lit's initializer and both constructors
+  reached and Lit instantiated, AbsLit's initializer alone, IfLit nothing; the controls: the literals are `:class-lit` nodes
+  of Main's code, and Unseen, a field's type alone, reaches nothing); on 040903ebe two of its six checks fail. `bin/j2g-unit`
+  480 passed, 0 failed.
+- **What it would add to G4** (estimated from n2-1205's translated G4 program, not run: every `C_class` symbol in a
+  translated function, less the registry, casts, instance checks, `getClass`, array components, monitors and enum helpers,
+  against the classes whose `C_clinit` or constructors are stubs; `.tmp/an/py/classlit.py` of the branch's worktree; the
+  filter keeps some uses that are not literals, a synchronized static method's class among them): about 183 classes gain,
+  25 initializers and about 254 constructors directly, and up to about 1,000 of their methods that are stubs now become
+  dispatch targets once the classes are instantiated, with what those reach beyond (not estimated; against G4's 58,502
+  classes and 294,312 reached methods, small). Ghidra's: about 50 `ghidra.program.util.*FieldLocation` classes
+  (ProgramLocationComparator's class order and the field mouse handlers' supported classes; ProgramLocation is also restored
+  by `Class.forName` from a SaveState), the Go RTTI types (GoArrayType, GoChanType, GoFuncType, GoInterfaceType, GoMapType,
+  GoPlainType, GoPointerType, GoSliceType, GoStructType, GoVarlenString, GoSlice, GoModuledata: GoRttiMapper's and GoType's
+  class lists, instantiated by the structure mapper), PEF's 10 relocation classes (RelocationFactory's list), 12 of
+  BouncyCastle's ASN.1 types (their own literals in their initializers), and a few of the JDK's (the boxes' caches,
+  ManagementFactory, Security's providers).
+- **G4's and G5's six ELFs** (ghidra-demo's `pin/elf-g4.edn` on g4-judging-1206 and g5-judging-1206, the same six:
+  p4-hello, calls, loop-sum, two-objects, musl-string, data-bss) are Arbace's AX4 static freestanding x86-64 ELFs made by
+  Arbace's assembler and linker, not Go binaries. The JDK's release-mode class logs over them
+  (`.tmp/ghidra/work/g4/analyze/release-classlog/classlog/`, G5's likewise) load 41 classes of `...bin.format.golang`, the
+  RTTI types among them (GoRttiMapper's class literals resolve: loading, not initialization), and G4's Go run matched the
+  JDK's exports with those classes stubbed: no run of the six initializes or instantiates them, so the change adds code and
+  no behaviour there; a Go binary's analysis would need it.
+- **Keys:** gate key 3ac2e4a6... (040903ebe) -> 9cab071d...; `arbace_javac_key` c4b4ce0a... -> fceac593...;
+  `arbace_runtime_key` unchanged. J2G-SPEC: "A class literal", under "Roots from a program's metadata".
+
+(This entry was written on `j2g-classlit-1206` against the journal before the reset; moved here unchanged at its merge into window-1210, 2026-12-09.)

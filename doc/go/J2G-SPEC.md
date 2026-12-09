@@ -765,6 +765,20 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   WithDefault, an interface with a default method, and NoDefault, one without; each superclass's `C_clinit` code, not
   the stub, WithDefault's reached and NoDefault's not; the controls: OnlyType, kept only as a field's type, a stub, and
   without the rule's roots AbstractFormat's unreached; on 5838bac15 three of its checks fail).
+
+  **A class literal** (`T` as a value, `ldc`) reaches its class's initializer (as its class's initialization) and, for a
+  concrete class, every constructor, the class instantiated: reflection may initialize and instantiate it
+  (`Class.forName`'s initialization, `newInstance`, `getConstructor(...).newInstance`; java-design-1122, queue 517's
+  finding 1); an interface's literal uses the class alone. The rule was written in `scan-node!` (452714830), but `run`
+  scans every node through its plans (`plan-node`), whose `:class-lit` plan only used the classes, so it never ran
+  (found 2026-12-06 by G4's stubs: Ghidra's `GoRttiMapper` names the Go RTTI types it instantiates by reflection,
+  GoArrayType, GoStructType and the rest, kept with stubbed constructors and initializers). Since branch
+  `j2g-classlit-1206` both paths call `class-lit-st`, the plan each time (its effects are idempotent; a note of an
+  unavailable class is the current method's). It over-approximates by design: a literal used only for `isAssignableFrom`
+  or a map key reaches its constructors too. Unit test: `bin/j2g-unit`'s `test-class-literal` (the fixture
+  test/j2g/unit/classlit: a concrete class's initializer and both constructors, an abstract class's initializer alone,
+  an interface nothing; the controls: the literals are `:class-lit` nodes of the entry's code, and a class kept only as a
+  field's type reaches nothing; on 040903ebe two of its checks fail).
 - **Refusals, stubbed or dropped** (GH6 (iv), item A7 of the G1 plan). A program class j2g refuses (its header,
   members or analysis fail: a type outside the world and the edge, such as java.desktop's) never fails the build:
   as before (JCS69 (b)) it is not translated and its uses are operation-level stubs, and since A7 the stub's
