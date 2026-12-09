@@ -4,7 +4,7 @@
   sub-channel, calibrated, quantile) with the storage types' QuantStorageTypeInterface of include/mlir/IR/BuiltinTypes.td
   (the integer types, f8E5M2, f8E4M3FN, f4E2M1FN) and QuantTypes.cpp's QuantileType (shouldDefaultToSigned,
   getStorageWidth, getDefaultMinimum/Maximum, getStorageTypeName). The types' verify (QuantTypes.cpp's verifyInvariants)
-  is not ported: only the parser's own errors are.
+  is D-verify's (queue 633), run after the parse (verify-quant-type).
 
   The forms, `(dialect-type \"quant\" KIND {...})`: the storage `:storageType` (a type: `i8` for `u8`, with `:signed`
   false) and `:signed` (QuantizationFlags::Signed), `:storageTypeMin`/`:storageTypeMax` when they are not the storage's
@@ -212,17 +212,80 @@
     (a/parse-punct p :greater)
     (list 'dialect-type "quant" "quantile" (merge {:storageType st :quantileType qt :quantiles (vec qs)} rng))))
 
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; D-verify (queue 633): the types' verifyInvariants, run by the parser's getChecked (TypeParser.cpp:166, :424, :445, :450,
+;; :480, :533) at the type's name; ports at llvmorg-23.1.5 of QuantTypes.cpp's QuantizedType::verifyInvariants (:47-75),
+;; AnyQuantizedType's (:261-278), UniformQuantizedType's (:299-326), UniformQuantizedPerAxisType's (:356-395),
+;; UniformQuantizedSubChannelType's (:433-497), CalibratedQuantizedType's (:540-552) and QuantileType's (:575-610). The scale
+;; range checks are the parser's own first (isScaleInExpressedTypeRange), and the counts and element types of the scales and
+;; zero points hold by the parse's construction: neither can fail here.
+
+(defn- float-type? "isa<FloatType>." [t]
+  (boolean (and (symbol? t) (re-matches #"f[0-9]+|bf16|tf32|f[0-9]E[0-9]M[0-9][A-Z]*" (name t)))))
+
+(defn- int-or-float-width "Type::getIntOrFloatBitWidth (nil: not an integer or float type)." [t]
+  (or (first (int-type-width t)) (float-width t)
+      (when (float-type? t) (Long/parseLong (second (re-matches #"f([0-9])E.*" (name t)))))))
+
+(defn- quantized-invariants
+  ;; :47-75: QuantizedType::verifyInvariants (the storage types all implement QuantStorageTypeInterface: the parser's
+  ;; storage prefix allows no other)
+  [{:keys [storageType signed storageTypeMin storageTypeMax]}]
+  (let [w (storage-width storageType)
+        mn (long (or storageTypeMin (default-min storageType signed))) mx (long (or storageTypeMax (default-max storageType signed)))]
+    (cond (or (zero? w) (> w max-storage-bits)) (str "illegal storage type size: " w)
+          (or (<= (- mx mn) 0) (< mn (default-min storageType signed)) (> mx (default-max storageType signed)))
+          (str "illegal storage min and storage max: (" mn ":" mx ")"))))
+
+(defn- verify-quant-type
+  "The kind's verifyInvariants of a parsed quant type form: nil, or the message."
+  [[_ _ kind m]]
+  (case kind
+    "any" (or (quantized-invariants m)
+              (when (and (:expressedType m) (not (float-type? (:expressedType m)))) "expressed type must be floating point"))
+    "uniform" (or (quantized-invariants m)
+                  (when-not (:expressedType m) "uniform quantization requires expressed type")
+                  (when-not (float-type? (:expressedType m)) "expressed type must be floating point")
+                  (when-let [d (:quantizedDimension m)] (when (neg? (long d)) (str "illegal quantized dimension: " d)))
+                  (some #(when (neg? (long %)) (str "illegal quantized dimension: " %)) (:quantizedDimensions m))
+                  (some #(when-not (pos? (long %)) (str "illegal block size: " %)) (:blockSizes m)))
+    "calibrated" (let [mn (double-of (str (second (:min m)))) mx (double-of (str (second (:max m))))]
+                   (when (<= mx mn) (str "illegal min and max: (" (e-text mn) ":" (e-text mx) ")")))
+    "quantile" (let [{:keys [storageType quantileType quantiles storageMin storageMax]} m
+                     w (int-or-float-width storageType)]
+                 (cond (nil? w) "storage type must be an integer or float type"
+                       (not (float-type? quantileType)) "quantile type must be a float type"
+                       (empty? quantiles) "quantile values must not be empty"
+                       (not= (some? storageMin) (some? storageMax)) "storage min and max must both be specified or both omitted"
+                       (and storageMin storageMax (>= (long storageMin) (long storageMax))) "storage min must be less than storage max"
+                       :else
+                       (let [w (long w)
+                             signed? (or (not (int-type-width storageType)) (= :signed (second (int-type-width storageType))))
+                             emin (long (or storageMin (if signed? (- (bit-shift-left 1 (dec w))) 0)))
+                             emax (long (or storageMax (if signed? (dec (bit-shift-left 1 (dec w))) (dec (bit-shift-left 1 w)))))
+                             expected (inc (- emax emin))]
+                         (cond (not= (count quantiles) expected)
+                               (str "quantile LUT size (" (count quantiles) ") must equal the number of representable storage values ("
+                                    expected ")")
+                               (some #(let [d (double-of (str (second %)))] (or (Double/isNaN d) (Double/isInfinite d))) quantiles)
+                               "quantile values must be finite (no NaN or infinity)"))))
+    nil))
 (defn parse-quant-type
   "QuantDialect::parseType."
   [p]
   (let [loc (a/cur p)
-        kw (a/parse-keyword p)]
-    (case kw
-      "uniform" (parse-uniform p)
-      "any" (parse-any p)
-      "calibrated" (parse-calibrated p)
-      "quantile" (parse-quantile p)
-      (a/emit-error! p (str "unknown quantized type " kw) loc))))
+        kw (a/parse-keyword p)
+        t (case kw
+            "uniform" (parse-uniform p)
+            "any" (parse-any p)
+            "calibrated" (parse-calibrated p)
+            "quantile" (parse-quantile p)
+            (a/emit-error! p (str "unknown quantized type " kw) loc))]
+    ;; D-verify: getChecked's verifyInvariants at the type's name (parser.getChecked: emitError(getNameLoc()))
+    (when a/*verify-defs*
+      (when-let [msg (verify-quant-type t)] (a/emit-error! p msg loc)))
+    t))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; print

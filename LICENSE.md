@@ -2128,6 +2128,28 @@ covers what.
   `mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp` (`parseCustomDirectiveOperands` through
   `printCustomDirectiveOptionalOperandRef`), and `format.ae` the transformer `getGetValueTypeOpValueType` of
   `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp`; from the same pin, under the same licence.
+  Since queue 633's D-format5 (doc/mlir/FORMAT.md, "D-format5") also `arbace/repr/mlir/ops/verify_acc.ae` (`arbace.repr.mlir.ops.verify-acc`:
+  the `verify()` of LoopOp, UpdateOp, WaitOp, ExitDataOp and EnterDataOp with their helpers, `mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp`,
+  the DeviceType enum's order of `mlir/include/mlir/Dialect/OpenACC/OpenACCOps.td`) and `arbace/repr/mlir/ops/verify_tier2.ae`
+  (`arbace.repr.mlir.ops.verify-tier2`: SubgroupReduceOp::verify and verifyReduceOpAndType of `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`,
+  ConstantOp::verify and verifyConstantType, FuncOp::verifyType and verifyBody of `mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp`,
+  verifyTrait of `mlir/include/mlir/Interfaces/FunctionInterfaces.h`, verifySparseLoopOp of
+  `mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp`), and the messages of `test/mlir/format-cases.edn`'s D-format5 cases;
+  from the same pin, under the same licence; written by hand.
+  Since queue 633's D-verify (doc/mlir/VERIFY.md, "D-verify: tier 2's C++ verifiers (as built)") also, ported by hand from the
+  same pin under the same licence: `arbace/repr/mlir/ops/verify_shard.ae` (`mlir/lib/Dialect/Shard/IR/ShardOps.cpp`,
+  `mlir/include/mlir/Dialect/Shard/IR/ShardOps.h`), `verify_acc.ae`'s D-verify sections (`mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp`,
+  `OpenACCCG.cpp`, `mlir/include/mlir/Dialect/OpenACC/AtomicInterfaces.td`), `verify_gpu.ae` and the mma_matrix type's verifyInvariants
+  in `arbace/repr/mlir/attrs/gpu.ae` (`mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`), `verify_sparse.ae`, the encoding's verifyEncoding in
+  `attrs/sparse_tensor.ae` and the tensor encoding's hook in `builtin_checked.ae` and `builtin.ae`
+  (`mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp`, `mlir/lib/AsmParser/TypeParser.cpp`), `verify_nvgpu.ae`
+  (`mlir/lib/Dialect/NVGPU/IR/NVGPUDialect.cpp`), the quant types' verifyInvariants in `attrs/quant.ae`
+  (`mlir/lib/Dialect/Quant/IR/QuantTypes.cpp`), `verify_dlti.ae` and the entries' verify in `attrs/dlti.ae`
+  (`mlir/lib/Dialect/DLTI/DLTI.cpp`, `mlir/lib/Interfaces/DataLayoutInterfaces.cpp`, `mlir/include/mlir/Interfaces/DataLayoutInterfaces.td`),
+  `verify_ml_program.ae` (`mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp`) and `verify_tier2b.ae`
+  (`mlir/lib/Dialect/Async/IR/Async.cpp`, `mlir/lib/Dialect/PDL/IR/PDL.cpp`, `mlir/lib/Dialect/Shape/IR/Shape.cpp`,
+  `mlir/lib/Dialect/Traits.cpp`, `mlir/lib/Interfaces/DestinationStyleOpInterface.cpp`), and the messages of
+  `test/mlir/format-cases.edn`'s D-verify cases; written by hand.
 - `arbace/repr/mlir.ae` and `arbace/repr/mlir/` (`arbace.repr.mlir`, `.lex`, `.affine`, `.builtin`, `.generic`, `.print`, `.full`: repr/mlir's
   reader and printer, doc/mlir/SPEC.md, ML3), `test/mlir/read_judge.ae` and `test/mlir/read-samples.mlir`: `lex.ae` follows
   `mlir/lib/AsmParser/Lexer.cpp`, `Token.cpp` and `TokenKinds.def` (the tokens, keywords, string escapes, `{-#`/`#-}`) and

@@ -1,0 +1,122 @@
+(ns arbace.repr.mlir.ops.verify-nvgpu
+  "The NVGPU dialect's op verifiers (queue 633, track D-verify; doc/mlir/VERIFY.md, \"D-verify: tier 2's C++ verifiers\"):
+  hand ports at llvmorg-23.1.5 of mlir/lib/Dialect/NVGPU/IR/NVGPUDialect.cpp's verifyMmaSyncOp (:142-266), MmaSyncOp::verify
+  (:268-275), MmaSparseSyncOp::verify (:288-300), verifyConversionShapes (:707-723), TruncfOp::verify (:725-779) and
+  ExtfOp::verify (:785-817), line by line, in the C++'s order and with its messages (kWarpSize 32, NVGPUDialect.h:27).
+  Loading it registers the ports (verify-util/port!). Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private cpp "mlir/lib/Dialect/NVGPU/IR/NVGPUDialect.cpp: ")
+(def ^:private warp-size 32)
+
+(defn- width ^long [t] (long (or (c/int-or-float-bit-width t) 0)))
+(defn- vshape [t] (when (and (seq? t) (= 'vector (first t))) (vec (second t))))
+
+(defn- verify-mma-sync-op
+  ;; :142-266: verifyMmaSyncOp (emitError: the message alone; emitOpError: the op's prefix)
+  [op [a b cc] [m n k] tf32? sparse?]
+  (let [at (c/element-type a) as (vshape a) bs (vshape b) cs (vshape cc)
+        [shape-k num-a num-b] (cond (= 'f64 at) [4 1 1]
+                                    (or (#{'f32 'bf16 'f16 'i8 'i4} at))
+                                    (let [w (width at)] [(quot 128 w) (quot 32 w) (quot 32 w)]))]
+    (cond
+      (and sparse? (= 'f64 at)) "f64 is not supported for sparse mode"
+      (nil? shape-k) (str "expected input data type (i4,i8,f16,bf16,tf32,f64) supported by " (asm/op-name op))
+      (not= 2 (count as)) "matrixA must be 2 dimensional vector"
+      (not= 2 (count bs)) "matrixB must be 2 dimensional vector"
+      (not= 2 (count cs)) "matrixC must be 2 dimensional vector"
+      :else
+      (let [sf (if sparse? 2 1)
+            [a0 a1] (map long as) [b0 b1] (map long bs) [c0 c1] (map long cs)
+            m (long m) n (long n) k (long k)
+            m-tile (quot m 8) n-tile (quot n 8) k-tile (quot k (long shape-k))]
+        (cond
+          (not= (* a0 a1 warp-size) (quot (* m k) sf)) (c/op-error op (str "expected " (* m k) " warp-wide matrix A elements"))
+          (not= (* b0 b1 warp-size) (* k n)) (c/op-error op (str "expected " (* k n) " warp-wide matrix B elements"))
+          (not= (* c0 c1 warp-size) (* m n)) (c/op-error op (str "expected " (* m n) " warp-wide matrix C elements"))
+          (and tf32? (not= 'f32 at)) (c/op-error op "expected tf32 tensor cores only for F32 operands")
+          (or (not= a0 (quot (* m-tile k-tile) sf)) (not= a1 num-a))
+          (c/op-error op (str "expected matrix A to be shaped (" (* m-tile k-tile) " x " num-a ")"))
+          (or (not= b0 (* k-tile n-tile)) (not= b1 num-b))
+          (c/op-error op (str "expected matrix B to be shaped (" (* k-tile n-tile) " x " num-b ")"))
+          (or (not= c0 (* m-tile n-tile)) (not= c1 2))
+          (c/op-error op (str "expected matrix C to be shaped (" (* m-tile n-tile) " x 2)")))))))
+
+(defn- mma-shape [op] (mapv c/int-value (c/get-attr op "mmaShape")))
+
+(defn- verify-mma-sync
+  ;; :268-275: MmaSyncOp::verify
+  [op]
+  (let [s (mma-shape op)]
+    (if (not= 3 (count s))
+      (c/op-error op "mmaShape must have exactly 3 elements")
+      (verify-mma-sync-op op (take 3 (asm/op-operand-types op)) s (some? (c/get-attr op "tf32Enabled")) false))))
+
+(defn- verify-mma-sparse-sync
+  ;; :288-300: MmaSparseSyncOp::verify (sparsitySelector: an unsigned of the i32 attribute, default 0)
+  [op]
+  (let [sel (bit-and 0xffffffff (long (or (some-> (c/get-attr op "sparsitySelector") c/int-value) 0))) s (mma-shape op)]
+    (cond (> sel 1) (c/op-error op "sparsity selector should be 0 or 1")
+          (not= 3 (count s)) (c/op-error op "mmaShape must have exactly 3 elements")
+          :else (verify-mma-sync-op op (take 3 (asm/op-operand-types op)) s (some? (c/get-attr op "tf32Enabled")) true))))
+
+(defn- verify-conversion-shapes
+  ;; :707-723: verifyConversionShapes
+  [op in out]
+  (let [sv (some? (vshape in)) dv (some? (vshape out))]
+    (cond (not= sv dv) (c/op-error op (str "input and output must both be scalars or both be vectors, got " (vu/quoted in) " and " (vu/quoted out)))
+          (and sv (not= (vshape in) (vshape out)))
+          (c/op-error op (str "input and output shapes must match, got " (vu/quoted in) " and " (vu/quoted out))))))
+
+(defn- rnd [op] (or (b/enum-case (c/get-attr op "rnd") "nvvm" "fp_rnd_mode") "rn"))
+(defn- rnd-text [op] (c/attribute-text (or (c/get-attr op "rnd") (list 'dialect-attr "nvvm" "fp_rnd_mode" {:value "rn"}))))
+
+(defn- verify-truncf
+  ;; :725-779: TruncfOp::verify
+  [op]
+  (let [in (first (asm/op-operand-types op)) out (first (asm/op-result-types op))
+        src (vu/element-type-or-self in) dst (vu/element-type-or-self out)
+        sw (width src) dw (width dst) r (rnd op)
+        rbits? (pos? (count (get (vu/operand-groups op) "random_bits")))]
+    (or (verify-conversion-shapes op in out)
+        (cond
+          (<= sw dw) (c/op-error op (str "result type " (vu/quoted dst) " must be narrower than operand type " (vu/quoted src)))
+          (not (#{64 32 16} sw)) (c/op-error op (str "input type must be 64/32/16 bitwidth, but got " sw))
+          (= 'f8E8M0FNU dst)
+          (when-not (#{"rz" "rp"} r) (c/op-error op (str "expects RZ or RP rounding mode when result type is e8m0, but got " (rnd-text op))))
+          (= "rs" r)
+          (cond (not (and (= 32 sw) (= 16 dw)))
+                (c/op-error op (str "RS (stochastic) rounding is only supported for f32->f16/bf16, got " (vu/quoted src) " -> " (vu/quoted dst)))
+                (not rbits?) (c/op-error op "random_bits operand is required with RS rounding"))
+          (and (= 'f64 src) (>= dw 16))
+          (when (not= "rn" r) (c/op-error op (str "expects RN rounding mode for f64 input, but got " (rnd-text op))))
+          (and (= 32 sw) (= 16 dw))
+          (when-not (#{"rn" "rz"} r) (c/op-error op (str "expects RN or RZ rounding mode for f32 to f16/bf16, but got " (rnd-text op))))
+          (not= "rn" r) (c/op-error op (str "expects RN rounding mode, but got " (rnd-text op))))
+        (when (and rbits? (not= "rs" r)) (c/op-error op "random_bits can only be used with RS rounding mode")))))
+
+(defn- verify-extf
+  ;; :785-817: ExtfOp::verify
+  [op]
+  (let [in (first (asm/op-operand-types op)) out (first (asm/op-result-types op))
+        src (vu/element-type-or-self in) dst (vu/element-type-or-self out)
+        sw (width src) dw (width dst)]
+    (or (verify-conversion-shapes op in out)
+        (cond
+          (>= sw dw) (c/op-error op (str "result type " (vu/quoted dst) " must be wider than operand type " (vu/quoted src)))
+          (not (#{16 32 64} dw)) (c/op-error op (str "result type must be 16, 32, or 64 bitwidth, but got " dw))
+          (and (= 'f8E8M0FNU src) (not= 'bf16 dst) (not= 'f32 dst)) (c/op-error op "expects bf16 or f32 output type when input type is e8m0.")
+          (not= "rn" (rnd op)) (c/op-error op (str "expects RN rounding mode, but got " (rnd-text op)))
+          (and (true? (c/get-attr op "relu")) (= 'bf16 dst)) (c/op-error op "relu is not supported for bf16 destination")))))
+
+(defn- reg [nm f lines] (vu/port! nm {:verify f :cpp [(str cpp lines)] :by "D-verify"}))
+
+(reg "nvgpu.mma.sync" verify-mma-sync "MmaSyncOp::verify (:268-275), verifyMmaSyncOp (:142-266)")
+(reg "nvgpu.mma.sp.sync" verify-mma-sparse-sync "MmaSparseSyncOp::verify (:288-300), verifyMmaSyncOp (:142-266)")
+(reg "nvgpu.truncf" verify-truncf "TruncfOp::verify (:725-779), verifyConversionShapes (:707-723)")
+(reg "nvgpu.extf" verify-extf "ExtfOp::verify (:785-817), verifyConversionShapes (:707-723)")

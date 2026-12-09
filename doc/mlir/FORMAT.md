@@ -664,3 +664,75 @@ bufferization.dealloc's result inference). Wall time 25 s on D's branch, 55 to 8
    K's verify-inherent-attrs at `:mlir/attr-dict` for a custom op: done in D4 (Vector#174, #175 at MLIR's line).
 7. P's request of 11:40:11Z (1): mlir/ods.edn's `:enums` lacked TOSA's anonymous EnumParameter enums: done in D4
    (`anonymous-enums`, DECISION 633-D7); P's stand-in (DECISION 633-P5) can go.
+
+## D-format5: tier 2's canonical prints (as built)
+
+Tier 2's 28 round-trip rows `fail` after D-format4 (`canonical: the canonical print reads again to other forms` or `does not read
+again`), each traced to its cause at the pin (llvm-project 23.1.5).
+
+**18 rows: MLIR prints an op that fails verification generic.** AsmPrinter.cpp:2094-2120 (verifyOpAndAdjustFlags) verifies the op it
+prints, the section's top, and prints it generic when that fails; every one of these 18 sections expects errors, so mlir-opt never
+prints them canonically, and our canonical print of their custom form lost what the custom form cannot carry (ArmSME's tile_load
+`%pad` without a mask, an acc.atomic.update whose region ends in `acc.terminator`, a duplicated device_type, ...). Two parts:
+
+- the round trip's canonical stage of a section that expects errors asks track M's whole verifier (`arbace.mlir.verify/first-failure`)
+  and prints the section generic when it rejects it: M7's `canonical-print` (a3a48afbb, VERIFY.md 633-M27), taken here verbatim
+  (the same hunk on both branches merges clean; DECISION 633-M1: the caller installs the verifier). ArmSME/invalid.mlir#13, #14,
+  OpenACC/invalid.mlir#67 and Transform/test-smt-extension-invalid.mlir#0 needed nothing more;
+- the C++ verifiers the other 14 need, ported by hand through `vu/port!` (so the registry's `asm/verify-failure`, the canonical
+  print's own rule, and M's verifier both run them): `ops/verify_acc.ae`, OpenACC.cpp's LoopOp::verify (:3525-3738, with
+  checkDeviceTypes, verifyDeviceTypeCountMatch, verifyDeviceTypeAndSegmentCountMatch, the gang values and the container-like walk
+  over LoopLikeOpInterface ops), UpdateOp (:5045-5068), WaitOp (:5185-5194), ExitDataOp (:4262-4283) and EnterDataOp
+  (:4353-4380), checkWaitAndAsyncConflict (:724-747) with the DeviceType order of OpenACCOps.td:397-409 (OpenACC/invalid.mlir#8,
+  #9, #10, #11, #20, #23, #30, #33, #34); `ops/verify_tier2.ae`, GPUDialect.cpp's SubgroupReduceOp::verify (:638-674) with
+  verifyReduceOpAndType (:539-557) (GPU/invalid.mlir#43), SPIRVOps.cpp's ConstantOp::verify (:685-690) with verifyConstantType
+  (:602-683) (SPIRV/IR/structure-ops.mlir#5, #7), spirv.func's FunctionOpInterface verifyTrait (FunctionInterfaces.h:158-215) with
+  FuncOp::verifyType (:1127-1196) and verifyBody (:1198-1241) (SPIRV/IR/function-decorations.mlir#10), and SparseTensorDialect.cpp's
+  verifySparseLoopOp (:2543-2555) for iterate and coiterate (SparseTensor/invalid.mlir#97). A check that needs the section around
+  its op (a defining op, an ancestor) decides nothing when the op is verified alone (`vu/known?`).
+
+**10 rows MLIR itself cannot round-trip** (our canonical print is MLIR's; reported to the coordinator, not classed here):
+
+- Analysis/DataFlow/test-dead-code-analysis.mlir#0: scf.if without results elides its terminators (SCF.cpp:2073-2093,
+  printBlockTerminators false; AsmPrinter.cpp:3901-3907 drops the block's last op), `scf.yield {then}`'s attribute with them;
+- Dialect/EmitC/ops.mlir#0, Target/Cpp/expressions.mlir#0: ExpressionOp::print (EmitC.cpp:535-549) never prints `noinline`, which
+  ExpressionOp::parse (:491-493) reads into `do_not_inline`;
+- Dialect/OpenACC/acc-compute-lowering-loop-device-type.mlir#0: printDeviceTypeOperandsWithKeywordOnly (OpenACC.cpp:2745-2762)
+  prints keyword-only device types without operands as `vector([#acc.device_type<nvidia>])`, which
+  parseDeviceTypeOperandsWithKeywordOnly (:2683-2743) rejects (`expected ','`: needCommaBeforeOperands);
+- Dialect/OpenMP/canonicalize.mlir#9: an omp.target with no clauses and an explicit `^bb0(%arg0: !llvm.ptr)`: printBlockArgRegion
+  prints the region without its entry block's arguments (OpenMPDialect.cpp:1566) and parseBlockArgRegion parses it with none
+  (:1297): the argument is lost;
+- Dialect/SPIRV/IR/group-ops.mlir#12, #13, Target/SPIRV/subgroup-block-intel.mlir#0: INTELSubgroupBlockWriteOp::print
+  (SPIRVOps.cpp:1502-1505) omits the storage class its parser (:1478-1500, parseEnumStrAttr) requires (the tests' CHECK lines show
+  the same print); with the storage class put back the re-read forms are equal;
+- Target/SPIRV/memory-ops.mlir#5: CopyMemoryOp::print (MemoryOps.cpp:457-478) passes the absent source memory access, and
+  printSourceMemoryAccessAttribute (:106-133) falls back to the target's: `["Aligned", 4]` alone prints twice and re-reads with a
+  `source_memory_access`;
+- Dialect/WasmSSA/custom_parser/if.mlir#0: printElseRegion prints `printKeywordOrString("else ")`, a quoted `"else "`
+  (WasmSSAOps.cpp:36-42; the test's CHECK line 9), which parseElseRegion (:27-33) compares with `else` and so drops the region;
+  with `else` put back the re-read forms are equal.
+
+E1k had kept three of them faithful already (OPS-E1.md's pin lines).
+
+**Cases and controls** (`bin/repr-mlir format-test`: ok, 387 judgments): 17 `:verify` (each port's message on its failing op, in
+generic text, and three ops that verify), 3 `:canonical` (an op its port rejects prints generic: acc.wait, spirv.Constant; a
+spirv.Constant that verifies prints custom), and a new kind, `:expects` (3: `[ID TEXT SOURCE]`, a section that expects errors
+passes the round trip with M's verifier at its canonical print: ArmSME's tile_load, acc.atomic.update's acc.terminator, and a
+valid acc.wait). 17 controls: each port taken away (`:without-port :cases :verify`, 10, with a `_check/` on a name no op uses),
+two new kinds: `:without-verify` (the op's registered `:verify` alone taken away, its parser and printer kept: the generic
+canonical cases must then fail, 2, the verifying spirv.Constant hold) and `:expects-off` (the section judged as one that expects no
+errors: the ArmSME and acc.atomic cases must fail, the valid acc.wait hold).
+
+**Measured** (through the guard, the private source tree; tier 2 enters no cell, nothing recorded): E1k's lists (10,975 sections
+for the round trip, 8,671 for diag's judge with `--verify`) on the branch's start `mlir2-1208` 9c206776e (equal to D-format4's
+final rows) and on the branch, row by row. The round trip: 18 rows from `fail` to `pass` (the 18 above), no other row changed in
+status, reason or stats (10,512 pass, 453 error, 10 fail). Diag's judge: 63 rows to `:pass`, none away from it: 39 `:fail`
+(GPU/invalid.mlir #40-#43, #46, #47; OpenACC/invalid.mlir #0-#14, #16, #19-#23, #29-#36, #38, #59,
+#86, #87) and 24 `:refused` (SPIRV/IR/control-flow-ops.mlir #40, #41, #44-#46; function-decorations.mlir
+#5-#10; structure-ops.mlir #5-#15, #40; SparseTensor/invalid.mlir#97): 5,523 pass, 1,286 left, 1,181 refused, 681 fail (was 5,460,
+1,286, 1,205, 720). The core tier did not move: `ops-test` 0 failing; `bin/repr-mlir roundtrip` ok against `read-results.edn`
+(core-tier 9,343: 8,807 pass, 2 `:empty-entry-block`, 534 `:expects-errors`; core-conversion 784 of 785; samples 10 of 10);
+`print-check` 184 files, 181 pass, 3 refused; `diag check --verify expects valid` ok (expects 2,723: 2,265 pass, 0 fail, 458 left;
+valid 4,707 of 4,707); the oracle (pack, ingest, judge): 7,523 sections, 5,983 pass, 1,540 expected-error, the generic and
+canonical judges ok with their controls. gate_key 7ba746101d6c14baf188, unchanged.

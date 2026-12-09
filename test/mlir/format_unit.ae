@@ -11,6 +11,7 @@
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.names :as names]
             [arbace.repr.mlir.attrs]
+            [arbace.repr.mlir.builtin-checked]
             [arbace.repr.mlir.format]
             [arbace.repr.mlir.generic]
             [arbace.mlir.verify-ods :as vo]))
@@ -113,6 +114,29 @@
                                                  (fn [tf self] (if (and (string? tf) (.contains ^String tf ^String (:tf c))) self (orig tf self)))}
                                   #(let [f (forms-of cu)] (and (some? f) (= f (forms-of ge)))))
                                 (finally (clear-op! op))))
+      ;; queue 633, D-format5: the op's registered verifier taken away, its parser and printer kept
+      :without-verify (let [^java.util.Map reg asm/op-registry k (:op c) saved (.get reg k)]
+                        (try (when saved (.put reg k (dissoc saved :verify)))
+                             (canonical-passes? (case-of :canonical (:subject c)))
+                             (finally (when saved (.put reg k saved)))))
+      ;; queue 633, D-verify: the op's registered verifiers taken away (its parser and printer kept), a dialect's
+      ;; verifyOperationAttribute taken away, the types' and attributes' verify at their parse off
+      :without-verifiers (let [^java.util.Map reg asm/op-registry k (:op c) saved (.get reg k) [_ text want] (case-of :verify (:subject c))]
+                           (try (when saved (.put reg k (dissoc saved :verify :verify-regions :verify-symbol-uses)))
+                                (= want (verification text))
+                                (finally (when saved (.put reg k saved)))))
+      :without-attr-verifier (let [d (:dialect c) saved (asm/op-attribute-verifier d) [_ text want] (case-of :verify (:subject c))]
+                               (try (asm/register-op-attribute-verifier! d nil)
+                                    (= want (verification text))
+                                    (finally (asm/register-op-attribute-verifier! d saved))))
+      :without-def-verify (let [[_ text want] (case-of :errors (:subject c))]
+                            (binding [arbace.repr.mlir.attrs/*verify-defs* false]
+                              (with-redefs-fn {#'arbace.repr.mlir.builtin-checked/check-tensor-encoding! (fn [& _] nil)}
+                                #(let [got (:msg (:error (m/read-section text)))]
+                                   (boolean (and got (.contains ^String got ^String want)))))))
+      ;; queue 633, D-format5: a section that expects errors judged as one that does not (no track M verifier at its canonical
+      ;; print: check-section with expects false)
+      :expects-off (let [[_ t] (case-of :expects (:subject c))] (= :pass (first (m/check-section t false 1))))
       ;; queue 633, D-format4: an op's default dialect given (asm/*default-dialects*), the typed parse's interface check off
       :default-dialect (binding [asm/*default-dialects* {(:op c) (:dialect c)}]
                          (canonical-passes? (case-of :canonical (:subject c))))
@@ -238,6 +262,10 @@
     (doseq [[id text want src] (:verify cases)]
       (let [got (verification text)]
         (ok (str "verify: " id " (" src ")") (= got want) (pr-str got))))
+    ;; queue 633, D-format5: a section that expects errors, its round trip with track M's verifier at its canonical print
+    (doseq [[id text src] (:expects cases)]
+      (let [got (m/check-section text true 1)]
+        (ok (str "expects: " id " (" src ")") (= :pass (first got)) (pr-str got))))
     (doseq [c controls]
       (let [holds (try (judge-control c cases) (catch Exception e (println (str "     " (:id c) " threw: " (.getMessage e))) false))
             must (if (.startsWith ^String (:id c) "_check/") true (= :pass (:must c)))]
