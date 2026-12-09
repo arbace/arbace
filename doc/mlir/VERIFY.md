@@ -815,6 +815,92 @@ it); installing the verify hook for the whole round trip, which prints every inv
 leaving the nil forms to P (the printers are right to assume verified IR: the verifier is what tells those sections apart, as
 `:canonical-invalid`'s class says).
 
+## D-verify: tier 2's C++ verifiers (as built)
+
+Queue 633's track D-verify (branch `mlir2-D-verify`, on D-format5's 0ed8026a3 over `mlir2-1208` 9c206776e) ported the C++
+verifiers behind tier 2's `:fail` rows "none: expected error ... was not produced" for the dialects the coordinator gave it,
+by hand at llvmorg-23.1.5, line by line, in the C++'s order and with its messages; each file's docstring names every function
+with its lines. Each port registers with `verify-util/port!` (`:by "D-verify"`, its `:cpp` the source and lines), so
+`asm/verify-failure` and track M's verifier run it where MLIR runs it (`:verify`, `:verify-regions` after the nested ops,
+`:verify-symbol-uses` after the symbol table's ops); a check that needs IR the forms do not give is skipped, never guessed.
+
+| dialect | file | pin |
+|---|---|---|
+| Shard | `ops/verify_shard.ae` | ShardOps.cpp: GridOp :409-422, ShardingOp :529-565, the ops' verifySymbolUses :428-1539 with their helpers :49-210, :1014-1164; ShardOps.h:122-169 |
+| OpenACC | `ops/verify_acc.ae`, D-verify's sections | OpenACC.cpp's data clause ops, recipes, compute constructs, host_data, data, declare, routine, init/shutdown/set, atomics; OpenACCCG.cpp's ops |
+| GPU | `ops/verify_gpu.ae`, `attrs/gpu.ae` | GPUDialect.cpp: verifyOperationAttribute :407-437, AllReduceOp :559-591, LaunchFuncOp :1335-1441, ReturnOp :1968-1987, RotateOp :1513-1522, BarrierOp :1528-1535, MemcpyOp :2084-2095, the MMA ops :2143-2206, AllocOp :2295-2311, DynamicSharedMemoryOp :2425-2441, SubgroupBroadcastOp :2653-2667; MMAMatrixType::verifyInvariants :212-233 at the parse |
+| SparseTensor | `ops/verify_sparse.ae`, `attrs/sparse_tensor.ae` | SparseTensorDialect.cpp: ConvertOp :1394-1413, verifyNumBlockArgs :1754-1785, BinaryOp :1787-1822, UnaryOp :1824-1856, ConcatenateOp :1875-1931, ForeachOp :1985-2022, ReduceOp :2050-2055, SelectOp :2057-2064; verifyEncoding :922-968, run by the tensor type's parse as TypeParser.cpp:430-434 does |
+| NVGPU | `ops/verify_nvgpu.ae` | NVGPUDialect.cpp: verifyMmaSyncOp :142-266, MmaSyncOp :268-275, MmaSparseSyncOp :288-300, verifyConversionShapes :707-723, TruncfOp :725-779, ExtfOp :785-817 |
+| Quant | `attrs/quant.ae` | QuantTypes.cpp's verifyInvariants at the type's parse: QuantizedType :47-75, AnyQuantizedType :261-278, UniformQuantizedType :299-326, per-axis :356-395, sub-channel :433-497, CalibratedQuantizedType :540-552, QuantileType :575-610 |
+| DLTI | `ops/verify_dlti.ae`, `attrs/dlti.ae` | DLTI.cpp: verifyOperationAttribute :650-681, verifyEntry :614-638, verifyEntries :134-156, TargetSystemSpecAttr::verify :473-501, combineOneSpec :294-351, combineWith :353-378; DataLayoutInterfaces.cpp: collectParentLayouts :380-408, getCombinedDataLayout :412-439, verifyDataLayoutOp :441-461, verifyDataLayoutSpec :795-882 |
+| MLProgram | `ops/verify_ml_program.ae` | MLProgramOps.cpp: GlobalOp :170-174, the global ops' getGlobalOp and verifySymbolUses :180-319, OutputOp :347-366, ReturnOp :372-391 |
+| Async, PDL, Shape, traits, DSOI | `ops/verify_tier2b.ae` | Async.cpp: FuncOp :339-362, ReturnOp :411-427; PDL.cpp: PatternOp::verifyRegions :315-384 with visit :62-84; Shape.cpp: verifyOperationAttribute :168-216; Traits.cpp: verifyCompatibleOperandBroadcast :228-275 with :59-113, :194-226 (for test.broadcastable; tosa's ops carry the trait too, track M's); DestinationStyleOpInterface.cpp's verifyDestinationStyleOpInterface (E1e's port) for test.destination_style_op |
+
+Two shared pieces, added lines only (board posts): `builtin_checked.ae`'s tensor encoding registry
+(`register-tensor-encoding-verifier!`, `check-tensor-encoding!`) with one call in `builtin.ae`'s `parse-memref-or-tensor`
+(TypeParser.cpp:430-434, the encoding's verifyEncoding at the type's parse), and the `requires` of the new files in
+`dialects.ae`.
+
+Measured: tier 2's diag judge whole over D-format5's list (`diag-all.tsv`, nothing recorded), through the guard, against
+D-format5's final rows (`.tmp/df5/diag-rows-t2-final.edn`): the diag check 14:23:25Z-14:33:27Z (594 s), then the 2,661 sections whose path names GPU, gpu, DataLayout, DLTI, NVVM,
+ROCDL or SPIRV again after its 7 regressions were fixed (e5325f7f5; 14:34Z-14:37Z), their rows put in place of the first
+run's.
+
+| tier 2, diag | D-format5 (0ed8026a3) | D-verify |
+|---|---|---|
+| pass | 5,523 | 5,867 |
+| fail | 681 | 348 |
+| refused | 1,181 | 1,174 |
+| left | 1,286 | 1,282 |
+| valid sections failing | 2 | 2 (the same) |
+
+344 rows moved to `:pass`, none away: 333 from `:fail` (Shard 71, OpenACC 69, GPU 49, SparseTensor 42, NVGPU 36, Quant 19,
+DLTI 17, MLProgram 13, Async 4, traits.mlir 5, DestinationStyleOpInterface 4, PDL 2, Shape 2), 7 from `:refused`
+(PDL/invalid.mlir #15-#17, Shape/invalid.mlir #17, #18, #20, #21: an op the ODS half refused, now judged by its port) and 4
+from `:left` (Interfaces/DataLayoutInterfaces/types.mlir #0-#3: verifyDataLayoutSpec's builtin-type checks). The first whole
+run showed 7 regressions, each fixed before the final rows: LaunchFuncOp's kernel checked as a builtin function type where
+MLIR asks FunctionOpInterface (GPUDialect.cpp:1405; `llvm.func` kernels, Conversion/GPUCommon/lower-launch-func-bare-ptr.mlir#0,
+lower-launch-func-to-gpu-runtime-calls.mlir #0, #1, #3), a type held opaque taken for a builtin type in verifyDataLayoutSpec
+(DataLayoutInterfaces/module.mlir#0, query.mlir#0: `!test.test_type_with_layout<...>`, whose DataLayoutTypeInterface is not
+known here, so skipped), and the `index` entry's type unquoted (Diagnostics.cpp:72-74 quotes a type argument; types.mlir#0).
+
+
+Rows a verifier cannot reach (each left, with its cause):
+- OpenACC/invalid-cg.mlir#1, #2: parseProcessorValue's error (OpenACCCG.cpp:235-247), a parser's; the reader holds
+  `#acc<par_dims[...]>` opaque.
+- GPU/invalid.mlir#90: an ODS constraint's message, not a C++ verifier's; #102: KernelTableAttr::verify and then the generated
+  parser's second error, the reader stopping at its first.
+- PDL/invalid-types.mlir#0: RangeType::parse's error (PDLTypes.cpp:80-84), a parser's; the range type is held as
+  `(opaque-type "pdl" "range<range<value>>")`.
+- mlir-tblgen/attr-or-type-format.mlir#13, #17, #18, testdialect-attrdefs.mlir#1, types.mlir#68: the test dialect's attributes and types
+  held as `opaque-attr` and `opaque-type`, their parsers' errors and the generated verify out of reach.
+
+Cases and controls (format-test, 450 judgments, 387 before): `test/mlir/format-cases.edn`'s 27 `:verify` cases of D-verify (23
+failing, one a port group, the message asm/verify-failure gives; 4 sections that verify) and 5 `:errors` cases (the types' and
+attributes' verify at their parse), and `test/mlir/controls-format.edn`'s 31 controls of three new kinds: `:without-verifiers`
+(the op's `:verify`, `:verify-regions` and `:verify-symbol-uses` taken away, its parser and printer kept: the case's message
+must go; 20), `:without-attr-verifier` (a dialect's verifyOperationAttribute taken away; 3), `:without-def-verify`
+(`attrs/*verify-defs*` false and verifyEncoding a no-op; 5), and a `_check` of each. D-format5's `_control/expects-off-acc-atomic`
+became a `_check`: AtomicUpdateOp::verifyRegions is ported now, so its section prints generic with or without track M's
+verifier, as MLIR's does.
+
+Tier 2's round trip (D-format5's list, `.tmp/df/tier2.tsv`, nothing recorded; 78 s): pass 10,512 -> 10,478, error 453 -> 487,
+fail 10 -> 10. The 34 rows that moved are sections that expect errors whose read now fails with MLIR's own error, as
+mlir-opt's parser does at getChecked or parseTensorType (the round trip's "read error ... (the section expects errors)", 387
+rows of it before): DLTI/invalid.mlir #5-#8, #21, #22; GPU/invalid.mlir #76-#78; Quant's 19 (invalid-quantile-types #0-#5,
+parse-any-invalid #9, #10, parse-calibrated-invalid #4, #5, parse-uniform-invalid #13, #14, #25, #30-#32, #51-#53);
+SparseTensor/invalid_encoding.mlir #8, #57, #58, #61-#63. The 66 other error rows are unchanged.
+
+Core checks on the head, nothing recorded, all rc 0: ops-test 0 failing (1,810 ok; E1's `shard.grid` section case lost its
+`@grid2(shape = [])`, which GridOp::verify rejects as Shard/invalid.mlir:3 expects, so that its control `mute-dimension-list`
+judges a section that prints custom again; the `[]` spelling stays in `test.custom_dimension_list_attr`'s case), ops-test-e2
+and ops-test-p 0 failing, `diag test` 108 of 108, format-test ok (450), roundtrip ok against `read-results.edn` (core tier
+9,343 = 8,807 / 2 / 534, conversion 784 of 785, samples 10 of 10), print-check 181 of 184 (3 refused), `diag check --verify
+expects valid` expects 2,265 pass, 0 fail, 458 left, valid 4,707 of 4,707, the oracle's pack, ingest, judge and judge
+`--canonical` 5,983 pass, 1,540 expected-error, controls as they must; gate_key 7ba746101d6c14baf188.
+
+23.1.7 against the pin: none found; every rule read from the pin's sources named above.
+
 ## 23.1.7 against the pin
 
 None found. The oracle host's LLVM 23.1.7 (`/usr/lib/llvm23/bin`) has no MLIR tool (no `mlir-opt`), so nothing of ML6 was run
@@ -822,7 +908,7 @@ against 23.1.7; every message and rule here is the pin's source (llvmorg-23.1.5)
 tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`, `lib/IR/SymbolTable.cpp` and
 `lib/AsmParser/Parser.cpp` are what the 23.1.x point releases would have to change for a case to appear. Tier 2's (633-M26)
 the same: none found, every rule read from the pin (SMTOps.cpp, SMTOps.td, WasmSSAOps.td, SMTExtensionOps.td,
-IRDLToCpp.cpp, XeGPUDialect.cpp, AsmPrinter.cpp, Parser.cpp).
+IRDLToCpp.cpp, XeGPUDialect.cpp, AsmPrinter.cpp, Parser.cpp). D-verify's (queue 633) the same: none found, every rule read from the pin's sources its section names.
 
 ## What is left
 
