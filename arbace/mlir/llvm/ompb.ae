@@ -578,6 +578,31 @@
              :array (boolean (and cnt (not (and (= :int (:k cnt)) (= 1 (long (:n cnt)))))))
              :static (and (not= :inalloca (first (rest form))) (or (nil? cnt) (ir/constant? cnt)))})))))
 
+(declare t-amdgpu?)
+
+(defn- strip-pointer-casts
+  "Value::stripPointerCasts (PSK_ZeroIndices) of a function's value: through its pointer bitcasts and addrspacecasts and its GEPs
+  of all-zero indices (a call returning an argument refused)."
+  [fnrec ^java.util.IdentityHashMap idx v]
+  (loop [v v n 0]
+    (let [b (when (= :local (:k v)) (.get idx (:id v)))
+          r (when b (cfg/record-of b (:id v)))
+          info (when (and r (not (:record r))) (cfg/inst-info r))
+          zero? (fn [x] (and (= :int (:k x)) (zero? (.signum (biginteger (:n x))))))]
+      (cond
+        (or (nil? info) (> n 64)) v
+        (#{'bitcast 'addrspacecast} (:head info))
+        (let [o (first (:operands info))] (if (ir/ptr-type? (:t o)) (recur o (inc n)) v))
+        (= 'getelementptr (:head info))
+        (let [[p & ix] (:operands info)] (if (every? zero? ix) (recur p (inc n)) v))
+        (= 'call (:head info))
+        (let [callee (last (:operands info))
+              fr (when (= :global (:k callee)) (first (filter #(= (:name callee) (:name @%)) (:functions @l/*m*))))]
+          (when (and fr (some (fn [as] (some #(= :returned %) as)) (:param-attrs @fr)))
+            (orefuse "an outlined input a call returning its argument (stripPointerCasts' getReturnedArgOperand)"))
+          v)
+        :else v))))
+
 (defn- pointer-alignment
   "Value::getPointerAlignment of a value the outlined region takes: an alloca's alignment, an argument's align attribute, a
   call's return alignment (the callee's), a load's !align; else 1."
@@ -850,9 +875,11 @@
                                      (let [i (swap! k inc)
                                            nm (or (l/value-name old (:id v)) "")
                                            g (struct-gep! stype agg i (str "gep_" nm))
+                                           ;; !align: the input's pointer alignment, its casts stripped first where they keep
+                                           ;; it (isAlignmentPreservedForAddrCast: AMDGPU)
                                            ld (l/emit! {:t (:t v) :name (str "loadgep_" nm)
                                                         :md (if (ir/ptr-type? (:t v))
-                                                              [["!align" (l/md-tuple [(l/md-const (ir/c-int 'i64 (pointer-alignment old idx v)))])]]
+                                                              [["!align" (l/md-tuple [(l/md-const (ir/c-int 'i64 (pointer-alignment old idx (if (t-amdgpu?) (strip-pointer-casts old idx v) v))))])]]
                                                               [])
                                                         :form (fn [w] (list 'load (:t v) (l/tv w g) :align (ir/abi-align (:t v))))})]
                                        ld)))
@@ -2012,11 +2039,11 @@
 ;; createDistribute (O4)
 
 (defn create-distribute!
-  "createDistribute on the host: at the outer alloca block a split (distribute.entry); the block split into distribute.alloca,
-  distribute.body and distribute.exit; the body by `body-gen` (alloca point, code point, the exit block); nothing outlined.
-  The point at distribute.exit's end."
-  [outer-alloca-ip body-gen]
-  (when (target-device?) (orefuse "createDistribute on the target device (O5)"))
+  "createDistribute: at the outer alloca block a split (distribute.entry); the block split into distribute.alloca,
+  distribute.body and distribute.exit; the body by `body-gen` (alloca point, code point, the exit block); on the host nothing
+  outlined, on the target device the region from distribute.alloca registered for finalize() (no callback: the outlined
+  function called directly). The point at distribute.exit's end."
+  [outer-alloca-ip dealloc-blocks body-gen]
   (let [fnrec l/*fn*]
     (when (cfg/same? (first outer-alloca-ip) l/*insert*)
       (let [body (cfg/split-bb! fnrec true "distribute.entry")]
@@ -2025,6 +2052,9 @@
           body (cfg/split-bb! fnrec true "distribute.body")
           dalloca (cfg/split-bb! fnrec true "distribute.alloca")]
       (body-gen [dalloca (cfg/first-id dalloca)] [body (cfg/first-id body)] [exit])
+      (when (target-device?)
+        (add-outline! {:outer-fn fnrec :outer-alloc-bb (first outer-alloca-ip) :entry dalloca :exit exit
+                       :dealloc-blocks dealloc-blocks}))
       (cfg/set-ip-end! exit)
       (cfg/ip))))
 
@@ -2900,15 +2930,16 @@
         (cfg/erase! b (:id v))))))
 
 (defn create-teams!
-  "createTeams on the host: the ident; at the function's entry block a split (teams.entry); the block split into teams.alloca,
-  teams.body and teams.exit; with a clause __kmpc_push_num_teams_51 (the bounds and the thread limit as i32, 0 when absent, the
+  "createTeams: the ident; at the function's entry block a split (teams.entry); the block split into teams.alloca,
+  teams.body and teams.exit; on the host with a clause __kmpc_push_num_teams_51 (the bounds and the thread limit as i32, 0 when absent, the
   lower bound the upper one; the if's selects numTeamsUpper and numTeamsLower); the body by `body-gen` (alloca point, code
   point, the exit block); the modeling allocas gid.addr and tid.addr at the start of the function's entry block, their loads
   gid.use and tid.use at the alloca point, excluded from the shareds; the region registered for finalize() with the
-  post-outline callback. The point at teams.exit's end."
+  post-outline callback on the host (on the target device none: the outlined function called directly, the modeling
+  instructions kept). The point at teams.exit's end."
   [{:keys [body-gen num-teams-lower num-teams-upper thread-limit if-expr]}]
-  (when (target-device?) (orefuse "createTeams on the target device"))
   (let [outer-fn l/*fn*
+        device? (target-device?)
         ident (ident! (srcloc!) 0 0)
         entry (first (:blocks @outer-fn))]
     (when (cfg/same? entry l/*insert*)
@@ -2917,7 +2948,7 @@
     (let [exit (cfg/split-bb! outer-fn true "teams.exit")
           body (cfg/split-bb! outer-fn true "teams.body")
           talloca (cfg/split-bb! outer-fn true "teams.alloca")]
-      (when (or num-teams-lower num-teams-upper thread-limit if-expr)
+      (when (and (not device?) (or num-teams-lower num-teams-upper thread-limit if-expr))
         (let [upper (or num-teams-upper (ir/c-int 'i32 0))
               lower (or num-teams-lower upper)
               [upper lower] (if if-expr
@@ -2945,7 +2976,7 @@
             oi {:outer-fn outer-fn :outer-alloc-bb entry :entry talloca :exit exit :exclude [gid tid]
                 :ident ident :to-be-deleted [gid gid-use tid tid-use]}]
         (cfg/restore-ip! saved)
-        (add-outline! (assoc oi :post-outline (fn [nf x] (teams-post-outline! oi nf x))))
+        (add-outline! (cond-> oi (not device?) (assoc :post-outline (fn [nf x] (teams-post-outline! oi nf x)))))
         ;; Builder.SetInsertPoint(ExitBB): its end
         (cfg/set-ip-end! exit)
         (cfg/ip)))))
@@ -3556,10 +3587,12 @@
          (when (pos? n) (str "_" n)))))
 
 (defn- register-target-region!
-  "registerTargetRegionEntryInfo on the host: the entry at the place's next count, its order the entries' number so far."
+  "registerTargetRegionEntryInfo on the host: the entry at the place's next count, its order the entries' number so far. On the
+  target device nothing (nor the place's count incremented): it returns at once for an entry the host's offload metadata did
+  not initialize, and that metadata (omp.host_ir_filepath, loadOffloadInfoMetadata) is refused."
   [info addr id flags]
   (let [k (conj (entry-key info) (entry-count info))]
-    (when-not (some #(= k (:key %)) (:offload-entries (state)))
+    (when-not (or (target-device?) (some #(= k (:key %)) (:offload-entries (state))))
       (swap-state! (fn [s] (-> s
                                (update :offload-entries (fnil conj [])
                                        {:key k :order (long (:offload-n s 0)) :addr addr :id id :flags flags :kind :target-region})
