@@ -591,6 +591,10 @@ memref.view's bytes are mliri's; load-store-128-bit-tile.mlir#8 passes at VL 512
 `:target-intrinsics` keeps rsqrt (a CPU's approximation) and the three inline-asm runs (repr/asm's assembler at prepare, then
 AVX and AVX-512 in x86i: 633-N11 (f)). The next burst starts from those, GPU's CPU paths, then §7.3's later rows.
 
+Since N13 (§16): the three inline-asm runs pass at both levels (repr/asm's assembler at prepare, x86i's EVEX and AVX families);
+`:target-intrinsics` keeps rsqrt.mlir#1 alone, until the user rules on 633-N13-1. The next burst starts from rsqrt (by that
+ruling), GPU's CPU paths, then §7.3's later rows.
+
 ### SparseTensor: the survey (N4) and the plan (done in N5, §4)
 
 Measured on N4's driver: `Integration/Dialect/SparseTensor/CPU`, 104 files, all read by repr/mlir, 380 runs (each file's RUN
@@ -1326,3 +1330,62 @@ The REAP matrix's MLIR cells (`bin/reap`, judged without recording, 09:50:35Z to
 next recorded it before N11: eval **1,220 / 7 / 4 (9 n/a)**, recorded 1,214 / 7 / 16 (2 n/a); AOT **1,191 / 3 / 4 (7 n/a)**,
 recorded 1,185 / 3 / 16 (0 n/a). The deferred share 16 → 4 in both: rsqrt.mlir#1 and the three inline-asm runs. The matrix and
 the crops' scores are not N's to record (outside MLIR's crop paths).
+
+## 16. N13: llvm.inline_asm on x86i, the eval and AOT cells' last deferred
+
+The coordinator's N13 (2026-12-09): the eval and AOT cells' last 4 deferred rows (§14, 633-N11 (f)). Three are `llvm.inline_asm`
+runs, done here; rsqrt.mlir#1 stays deferred (**633-N13-1 (a)**: VRSQRTPS's result is a CPU's approximation and no pinned source
+gives either vendor's; the coordinator puts (c), the main host's VRSQRTPS recorded as an oracle record then ported into x86i and
+checked against it, and (b) to the user). The scope posted first (the board, 09:55:25Z): the three runs need `xor` (AT&T), `vaddps`
+and `vblendps` (Intel, VEX.256) and `vmovdqu32` (Intel, EVEX.512): EVEX's decoding in x86i and the AVX families, those
+instructions with every VEX and EVEX form (the coordinator's rule for a scope above about 3 hours), not the ISA. The pin's sources
+cited are llvm-project 23.1.5's.
+
+**DECISION 633-N13-2 (a): the snippet assembled at prepare, on the tools' host, into a side table.** `arbace.mlir.mliri`'s
+`inline-asm-table` walks a test's ops as the driver walks them (the runtime verification's keys, §4) and writes, for each
+`llvm.inline_asm`, `gen/NAME.asm.tsv`'s line `INDEX<TAB>HEX<TAB>BINDINGS` (or `INDEX<TAB>!REASON`, the run's failure at that op):
+- the text as AsmPrinter's EmitInlineAsmStr makes it (llvm/lib/CodeGen/AsmPrinter/AsmPrinterInlineAsm.cpp:140-334: Intel's
+  `.intel_syntax` prefix, `$$`, `$N`, `${N:M}`, the dialect variants `$(...$|...$)` with Intel the second; a `${:...}` special
+  refused), each operand printed as X86's printer prints it (`%reg` in AT&T, a memory operand `(%reg)` or `[reg]`; the modifiers
+  b, w, k, q, x, t, g);
+- the operands bound to registers from the constraints (`=`, `*`, `&`, `%`, the first alternative of `|`, tied digits, `{reg}`,
+  r/q/R/l, a/b/c/d/S/D, x/v/Y, m/o/V/p; a clobber skipped): the fixed ones first, then each from its class's allocation order (GR64's,
+  X86RegisterInfo.td:585-588; XMM0-15), all distinct, a tied input its output's. One legal allocation, not LLVM's register
+  allocator's choice: a snippet whose result depends on which legal registers were chosen reads an operand LLVM's rules leave
+  undefined (an output before it is written without `+` or `&`);
+- the text assembled by repr/asm's amd64 assembler (`arbace.repr.asm/read-items` and `arbace.asm.amd64.obj/assemble`, the pin's X86
+  tables as `arbace.tablegen` reads them), its `.text` the HEX; a snippet with relocations or data refused;
+- BINDINGS `res|argK:CLASS:REG:BYTES`: CLASS `r` a general register, `x` a vector register, `m` memory read, `M` memory written
+  (an indirect output; REG holds its address), BYTES the operand's (a memory operand's its `operand_attrs` `elementtype`'s).
+Rejected: an assembler in Go beside x86i (a second encoder to keep equal to repr/asm's); assembling on the host's CPU (no amd64 host
+here, and the pin's way is LLVM's own assembler, repr/asm's port).
+
+**DECISION 633-N13-3 (a): the snippet run on x86i.** `go/arbace/mliri/ops_asm.go`: the driver's `--inline-asm TABLE` attaches each
+entry to its op by walk index (the op's name checked); the snippet runs alone in an address space of its own: its code mapped
+executable at 0x10000, a 64 KiB stack, each memory operand's bytes (its pointer's buffer elements, the elementtype long,
+little-endian) mapped from 0x1000000; the inputs in their registers (a vector's lanes packed into the ZMM register, `x86i.CPU`'s
+`SetVec`), every other register zero, MXCSR 0x1f80; x86i steps until RIP reaches the code's end (at most 2^24 instructions); the
+outputs read back (a general register masked to its width, a vector's lanes from `Vec`), a written memory operand copied back. An
+instruction x86i does not execute stops the run (SIGILL, `:unimplemented`), as the CPU without it would. x86i is the asm crop's
+(`go/arbace/x86i`, with `emu` and `crt`): mliri's driver is built with them (`bin/lib/repr-mlir/eval.bash`'s `mliri_key` and
+`mliri_build`), and so are m2g's programs (§9: the op's own case, compiled; `bin/repr-mlir eval m2g gen`, 471 cases). x86i's work
+(doc/asm/AMD64.md §10, "Queue 633, N13"): EVEX decoded (maps 1-3), the families `avxfp` (vaddps, vblendps, blendps), `avxmov`
+(vmovdqu, vmovdqu8/16/32/64) and `kmask` (kmovb/w/d/q), every VEX and EVEX form of each, with x86i's own programs
+(`test/asm/x86i/avx.s`, `avx512.s`) and controls.
+
+**DECISION 633-N13-4 (a): the pointers the AVX-512 run needs.** inline-asm-vector-avx512.mlir's memory operand is
+`llvm.getelementptr %addr[%c0, %c0]` over `llvm.mlir.addressof @const16`, an `llvm.mlir.global` of `!llvm.array<16 x i32>`:
+- `llvm.mlir.global`'s array form: `global_type` an `!llvm.array<N x T>` (nested arrays flattened) of a scalar, `value` dense
+  elements, a string's bytes or a scalar (zero without one), a buffer of T's elements (`llvmGlobal`);
+- `llvm.getelementptr` (LLVMOps.td's GEPOp): `rawConstantIndices` with INT32_MIN (GEPOp's kDynamicIndex) taking the next
+  operand, the first index stepping over the element type's allocation size, the next ones into arrays and vectors (a struct not
+  built), the sizes as DataLayout gives them on x86-64 and AArch64 (a scalar's bytes, a vector's rounded to its power-of-two
+  alignment, an array N times its element's, `!llvm.ptr` 8); a pointer into a buffer moves by the buffer's elements (the byte
+  offset divided by their size, `Buffer.Elem`), one at an address by bytes.
+
+**The controls** (eval's, run again at AOT; each must fail): `no-asm-xor`, `no-asm-avx512` (`:no-asm`: the run without the side
+table), `asm-mutate-xor` (`:asm-mutate`: the snippet's bytes 4831c0, xor rax, rax, made 4889c8, mov rax, rcx: -42 printed),
+`asm-mutate-avx512-reg` (the result's binding `res0:x:0:64` made `res0:x:1:64`: zmm1 read, zeros printed). test-inline-asm-vector's
+RUN line has no FileCheck (the exit status judges it at the pin, and mliri's verdict is the same); its stdout holds the five vectors
+its CHECK lines name: by hand, the host's FileCheck (LLVM 23.1.7, `/usr/lib/llvm23/bin`) passes the run's stdout against the test's
+CHECK lines (2026-12-09, 11:02:00Z), though the pin's RUN line does not ask it.
