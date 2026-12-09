@@ -274,3 +274,552 @@
 (reg "acc.wait" verify-wait "WaitOp::verify (:5185-5194)")
 (reg "acc.exit_data" #(verify-data-exit-or-enter % "exit") "ExitDataOp::verify (:4262-4283)")
 (reg "acc.enter_data" #(verify-data-exit-or-enter % "enter") "EnterDataOp::verify (:4353-4380)")
+
+;; ===============================================================================================================
+;; D-verify (queue 633, tier 2; doc/mlir/VERIFY.md, "D-verify: tier 2's C++ verifiers"): the rest of OpenACC.cpp's
+;; verifiers the tier's sections reach, at llvmorg-23.1.5, line by line in the C++'s order and with its messages.
+
+(defn- data-clause "getDataClause: the case, nil when absent (the op's default: its own clause, which every check accepts)."
+  [op] (b/enum-case (c/get-attr op "dataClause") "acc" "data_clause"))
+
+;; OpenACCOps.td:324-333: DataClauseModifier's bits; `always` the group alwaysin|alwaysout
+(def ^:private modifier-bits {"none" 0 "zero" 1 "readonly" 2 "alwaysin" 4 "alwaysout" 8 "always" 12 "capture" 16})
+
+(defn- modifiers "getModifiers as its bits (absent: none)." ^long [op]
+  (let [x (c/get-attr op "modifiers")
+        v (when (and (seq? x) (= 'dialect-attr (first x))) (:value (nth x 3)))]
+    (reduce bit-or 0 (map #(long (get modifier-bits % 0)) (if (string? v) [v] v)))))
+
+(defn- stringify-modifier
+  ;; the generated stringifyDataClauseModifier (printBitEnumPrimaryGroups: a group whose bits are all set first, then the
+  ;; remaining bits in the cases' order, joined by the separator `,`)
+  ^String [^long v]
+  (if (zero? v)
+    "none"
+    (let [[names left] (if (= 12 (bit-and v 12)) [["always"] (bit-and v (bit-not 12))] [[] v])
+          names (into names (keep (fn [[nm b]] (when (pos? (bit-and left (long b))) nm))
+                                  [["zero" 1] ["readonly" 2] ["alwaysin" 4] ["alwaysout" 8] ["capture" 16]]))]
+      (apply str (interpose "," names)))))
+
+(defn- pointer-like-kind
+  "isa<acc::PointerLikeType> of a type (OpenACC.cpp:502-508: memref, unranked memref, !llvm.ptr, !acc.private): true;
+  false for a builtin type (no MappableType or PointerLikeType model is attached to one at the pin); ::unknown for another
+  dialect's type (an external model elsewhere could make it either)."
+  [t]
+  (cond (and (seq? t) (= 'memref (first t))) true
+        (and (seq? t) (= 'dialect-type (first t)) (= "llvm" (second t)) (= "ptr" (nth t 2 nil))) true
+        (and (seq? t) (= 'dialect-type (first t)) (= "acc" (second t)) (= "private" (nth t 2 nil))) true
+        (and (seq? t) (#{'dialect-type 'opaque-type 'type-alias} (first t))) ::unknown
+        :else false))
+
+(defn- var-type "The var operand's type, nil when absent." [op] (second (first (get (vu/operand-groups op) "var"))))
+(defn- acc-var-type "The accVar's type: the operand of the exit ops (copyout, delete, detach, update_host), else the result." [op]
+  (if-let [g (get (vu/operand-groups op) "accVar")] (second (first g)) (first (asm/op-result-types op))))
+
+(defn- check-var-and-var-type
+  ;; OpenACC.cpp:748-763: checkVarAndVarType; ::unknown when a type's interfaces cannot be told (the port stops there)
+  [op]
+  (let [t (var-type op)]
+    (if (nil? t)
+      "must have var operand"
+      (let [k (pointer-like-kind t)]
+        (cond (= ::unknown k) ::unknown
+              (not k) "var must be mappable or pointer-like"
+              (= (c/get-attr op "varType") t) "varType must capture the element type of var")))))
+
+(defn- check-var-and-acc-var
+  ;; OpenACC.cpp:766-771: checkVarAndAccVar
+  [op]
+  (when (not= (var-type op) (acc-var-type op)) "input and output types must match"))
+
+(defn- check-no-modifier
+  ;; OpenACC.cpp:774-778: checkNoModifier
+  [op]
+  (when-not (zero? (modifiers op)) "no data clause modifiers are allowed"))
+
+(defn- check-valid-modifier
+  ;; OpenACC.cpp:781-789: checkValidModifier
+  [op ^long valid]
+  (let [bad (bit-and (modifiers op) (bit-not valid))]
+    (when-not (zero? bad) (str "invalid data clause modifiers: " (stringify-modifier bad)))))
+
+(defn- check-recipe
+  ;; OpenACC.cpp:792-811: checkRecipe<OpT, RecipeOpT> (no type is mappable at the pin: the recipe is always asked)
+  [op ^String operand-name ^String recipe-op]
+  (let [r (c/get-attr op "recipe")]
+    (if (nil? r)
+      (c/op-error op (str "recipe expected for " operand-name))
+      (when (vu/known?)
+        (let [d (vu/lookup-symbol op r)]
+          (when-not (and d (= recipe-op (asm/op-name d)))
+            (c/op-error op (str "expected symbol reference " (c/attribute-text r) " to point to a " operand-name " declaration"))))))))
+
+(def ^:private zero-always-capture (bit-or 1 12 16))
+
+(def ^:private data-clause-ops
+  ;; OpenACC.cpp:952-1309: each data clause op's verify as data, its checks in the C++'s order: [clauses message steps]
+  {"acc.private" [#{"acc_private"} "data clause associated with private operation must match its intent"
+                  [:var :no-mod [:recipe "private" "acc.private.recipe"]] "PrivateOp::verify (:952-964)"]
+   "acc.firstprivate" [#{"acc_firstprivate"} "data clause associated with firstprivate operation must match its intent"
+                       [:var :no-mod [:recipe "firstprivate" "acc.firstprivate.recipe"]] "FirstprivateOp::verify (:969-981)"]
+   "acc.reduction" [#{"acc_reduction"} "data clause associated with reduction operation must match its intent"
+                    [:var :no-mod [:recipe "reduction" "acc.reduction.recipe"]] "ReductionOp::verify (:986-998)"]
+   "acc.deviceptr" [#{"acc_deviceptr"} "data clause associated with deviceptr operation must match its intent"
+                    [:var :acc-var :no-mod] "DevicePtrOp::verify (:1003-1014)"]
+   "acc.present" [#{"acc_present"} "data clause associated with present operation must match its intent"
+                  [:var :acc-var :no-mod] "PresentOp::verify (:1019-1030)"]
+   "acc.copyin" [#{"acc_copyin" "acc_copyin_readonly" "acc_copy" "acc_reduction"}
+                 "data clause associated with copyin operation must match its intent or specify original clause this operation was decomposed from"
+                 [:var :acc-var [:mod (bit-or 2 12 16)]] "CopyinOp::verify (:1035-1053)" :implicit-ok]
+   "acc.create" [#{"acc_create" "acc_create_zero" "acc_copyout" "acc_copyout_zero"}
+                 "data clause associated with create operation must match its intent or specify original clause this operation was decomposed from"
+                 [:var :acc-var [:mod zero-always-capture]] "CreateOp::verify (:1064-1084)"]
+   "acc.nocreate" [#{"acc_no_create"} "data clause associated with no_create operation must match its intent"
+                   [:var :acc-var :no-mod] "NoCreateOp::verify (:1096-1107)"]
+   "acc.attach" [#{"acc_attach"} "data clause associated with attach operation must match its intent"
+                 [:var :acc-var :no-mod] "AttachOp::verify (:1112-1123)"]
+   "acc.declare_device_resident" [#{"acc_declare_device_resident"}
+                                  "data clause associated with device_resident operation must match its intent"
+                                  [:var :acc-var :no-mod] "DeclareDeviceResidentOp::verify (:1129-1140)"]
+   "acc.declare_link" [#{"acc_declare_link"} "data clause associated with link operation must match its intent"
+                       [:var :acc-var :no-mod] "DeclareLinkOp::verify (:1146-1157)"]
+   "acc.copyout" [#{"acc_copyout" "acc_copyout_zero" "acc_copy" "acc_reduction"}
+                  "data clause associated with copyout operation must match its intent or specify original clause this operation was decomposed from"
+                  [:both :var :acc-var [:mod zero-always-capture]] "CopyoutOp::verify (:1162-1182)"]
+   "acc.delete" [#{"acc_delete" "acc_create" "acc_create_zero" "acc_copyin" "acc_copyin_readonly" "acc_present" "acc_no_create"
+                   "acc_declare_device_resident" "acc_declare_link"}
+                 "data clause associated with delete operation must match its intent or specify original clause this operation was decomposed from"
+                 [:device [:mod (bit-or 1 2 12 16)]] "DeleteOp::verify (:1192-1216)"]
+   "acc.detach" [#{"acc_detach" "acc_attach"}
+                 "data clause associated with detach operation must match its intent or specify original clause this operation was decomposed from"
+                 [:device :no-mod] "DetachOp::verify (:1221-1233)"]
+   "acc.update_host" [#{"acc_update_host" "acc_update_self"}
+                      "data clause associated with host operation must match its intent or specify original clause this operation was decomposed from"
+                      [:both :var :acc-var :no-mod] "UpdateHostOp::verify (:1238-1254)"]
+   "acc.update_device" [#{"acc_update_device"}
+                        "data clause associated with device operation must match its intent or specify original clause this operation was decomposed from"
+                        [:var :acc-var :no-mod] "UpdateDeviceOp::verify (:1259-1272)"]
+   "acc.use_device" [#{"acc_use_device"}
+                     "data clause associated with use_device operation must match its intent or specify original clause this operation was decomposed from"
+                     [:var :acc-var :no-mod] "UseDeviceOp::verify (:1277-1290)"]
+   "acc.cache" [#{"acc_cache" "acc_cache_readonly"}
+                "data clause associated with cache operation must match its intent or specify original clause this operation was decomposed from"
+                [:var :acc-var [:mod 2]] "CacheOp::verify (:1295-1309)"]})
+
+(defn- verify-data-clause-op
+  [op [clauses msg steps _ implicit-ok]]
+  (let [d (data-clause op)]
+    (if (and d (not (contains? clauses d)) (not (and implicit-ok (true? (c/get-attr op "implicit")))))
+      msg
+      (let [r (some (fn [s]
+                      (cond (= :var s) (check-var-and-var-type op)
+                            (= :acc-var s) (check-var-and-acc-var op)
+                            (= :no-mod s) (check-no-modifier op)
+                            ;; `!getVar() || !getAccVar()` (both operands of the exit ops)
+                            (= :both s) (when (or (zero? (count (get (vu/operand-groups op) "var"))) (zero? (count (get (vu/operand-groups op) "accVar"))))
+                                          "must have both host and device pointers")
+                            (= :device s) (when (zero? (count (get (vu/operand-groups op) "accVar"))) "must have device pointer")
+                            (= :mod (first s)) (check-valid-modifier op (second s))
+                            (= :recipe (first s)) (check-recipe op (nth s 1) (nth s 2))))
+                    steps)]
+        (when-not (= ::unknown r) r)))))
+
+(defn- verify-data-bounds
+  ;; OpenACC.cpp:941-947: DataBoundsOp::verify
+  [op]
+  (when (and (zero? (group-size op "extent")) (zero? (group-size op "upperbound"))) "expected extent or upperbound."))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the recipes (OpenACC.cpp:1798-2019)
+
+(defn- region-ops "Region::getOps: every block's ops." [r] (for [blk (rest r) o (drop 3 blk)] o))
+
+(defn- verify-init-like-single-arg-region
+  ;; OpenACC.cpp:1798-1825: verifyInitLikeSingleArgRegion
+  [op r ^String region-type ^String region-name t verify-yield optional]
+  (when-not (and optional (c/region-empty? r))
+    (if (c/region-empty? r)
+      (c/op-error op (str "expects non-empty " region-name " region"))
+      (let [args (c/entry-block-args r)]
+        (if (or (< (count args) 1) (not= t (second (first args))))
+          (c/op-error op (str "expects " region-name " region first argument of the " region-type " type"))
+          (when verify-yield
+            (some (fn [y]
+                    (when (or (not= 1 (count (nth y 3))) (not= t (first (asm/op-operand-types y))))
+                      (c/op-error op (str "expects " region-name " region to yield a value of the " region-type " type"))))
+                  (filter #(= "acc.yield" (asm/op-name %)) (region-ops r)))))))))
+
+(defn- recipe-type [op] (c/get-attr op "type"))
+(defn- region-n [op i] (nth (vec (asm/op-regions op)) i '(region)))
+
+(defn- verify-private-recipe
+  ;; OpenACC.cpp:1827-1837: PrivateRecipeOp::verifyRegions
+  [op]
+  (let [t (recipe-type op)]
+    (or (verify-init-like-single-arg-region op (region-n op 0) "privatization" "init" t false false)
+        (verify-init-like-single-arg-region op (region-n op 1) "privatization" "destroy" t false true))))
+
+(defn- verify-firstprivate-recipe
+  ;; OpenACC.cpp:1910-1934: FirstprivateRecipeOp::verifyRegions
+  [op]
+  (let [t (recipe-type op) copy (region-n op 1) destroy (region-n op 2)]
+    (or (verify-init-like-single-arg-region op (region-n op 0) "privatization" "init" t false false)
+        (when (c/region-empty? copy) (c/op-error op "expects non-empty copy region"))
+        (let [args (c/entry-block-args copy)]
+          (when (or (< (count args) 2) (not= t (second (first args))))
+            (c/op-error op "expects copy region with two arguments of the privatization type")))
+        (when-not (c/region-empty? destroy)
+          (verify-init-like-single-arg-region op destroy "privatization" "destroy" t false false)))))
+
+(defn- verify-reduction-recipe
+  ;; OpenACC.cpp:1995-2019: ReductionRecipeOp::verifyRegions
+  [op]
+  (let [t (recipe-type op) comb (region-n op 1)]
+    (or (verify-init-like-single-arg-region op (region-n op 0) "reduction" "init" t false false)
+        (when (c/region-empty? comb) (c/op-error op "expects non-empty combiner region"))
+        (let [args (c/entry-block-args comb)]
+          (when (or (< (count args) 2) (not= t (second (first args))) (not= t (second (second args))))
+            (c/op-error op "expects combiner region with the first two arguments of the reduction type")))
+        (some (fn [y]
+                (when (or (not= 1 (count (nth y 3))) (not= t (first (asm/op-operand-types y))))
+                  (c/op-error op "expects combiner region to yield a value of the reduction type")))
+              (filter #(= "acc.yield" (asm/op-name %)) (region-ops comb))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the compute constructs (OpenACC.cpp:2027-2152, :2948-2976, :3147-3177)
+
+(defn- check-data-operands
+  ;; OpenACC.cpp:2027-2038: checkDataOperands (emitError: the message alone)
+  [op]
+  (verify-data-operands-defined-by op #{"acc.attach" "acc.copyin" "acc.copyout" "acc.create" "acc.delete" "acc.detach"
+                                        "acc.deviceptr" "acc.getdeviceptr" "acc.nocreate" "acc.present"}
+                                   "expect data entry/exit operation or acc.getdeviceptr as defining op"))
+
+(defn- verify-segments-max
+  ;; OpenACC.cpp:2082-2107: verifyDeviceTypeAndSegmentCountMatch's maxInSegment, before the counts
+  [op segments ^String keyword ^long max-in]
+  (some (fn [s] (when (> (long s) max-in)
+                  (c/op-error op (str keyword " expects a maximum of " max-in " values per segment"))))
+        (when segments (c/array-values segments))))
+
+(defn- private-operand-checks [op]
+  (or (check-private-operands op "privateOperands" "acc.private" "private")
+      (check-private-operands op "firstprivateOperands" "acc.firstprivate" "firstprivate")
+      (check-private-operands op "reductionOperands" "acc.reduction" "reduction")))
+
+(defn- num-gangs-checks [op]
+  (or (verify-segments-max op (c/get-attr op "numGangsSegments") "num_gangs" 3)
+      (verify-device-type-and-segment-count-match op (group-size op "numGangs") (c/get-attr op "numGangsSegments")
+                                                  (attr-vec op "numGangsDeviceType") "num_gangs")))
+
+(defn- wait-checks [op]
+  (verify-device-type-and-segment-count-match op (group-size op "waitOperands") (c/get-attr op "waitOperandsSegments")
+                                              (attr-vec op "waitOperandsDeviceType") "wait"))
+
+(defn- verify-parallel
+  ;; OpenACC.cpp:2109-2152: ParallelOp::verify
+  [op]
+  (or (private-operand-checks op)
+      (num-gangs-checks op)
+      (wait-checks op)
+      (verify-device-type-count-match op (group-size op "numWorkers") (attr-vec op "numWorkersDeviceType") "num_workers")
+      (verify-device-type-count-match op (group-size op "vectorLength") (attr-vec op "vectorLengthDeviceType") "vector_length")
+      (verify-device-type-count-match op (group-size op "asyncOperands") (attr-vec op "asyncOperandsDeviceType") "async")
+      (check-wait-and-async-conflict op)
+      (check-data-operands op)))
+
+(defn- verify-serial
+  ;; OpenACC.cpp:2948-2976: SerialOp::verify
+  [op]
+  (or (private-operand-checks op)
+      (wait-checks op)
+      (verify-device-type-count-match op (group-size op "asyncOperands") (attr-vec op "asyncOperandsDeviceType") "async")
+      (check-wait-and-async-conflict op)
+      (check-data-operands op)))
+
+(defn- verify-kernels
+  ;; OpenACC.cpp:3147-3177: KernelsOp::verify
+  [op]
+  (or (num-gangs-checks op)
+      (wait-checks op)
+      (verify-device-type-count-match op (group-size op "numWorkers") (attr-vec op "numWorkersDeviceType") "num_workers")
+      (verify-device-type-count-match op (group-size op "vectorLength") (attr-vec op "vectorLengthDeviceType") "vector_length")
+      (verify-device-type-count-match op (group-size op "asyncOperands") (attr-vec op "asyncOperandsDeviceType") "async")
+      (check-wait-and-async-conflict op)
+      (check-data-operands op)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; host_data, data, declare, routine, init, shutdown, set
+
+(defn- verify-host-data
+  ;; OpenACC.cpp:3275-3292: HostDataOp::verify
+  [op]
+  (if (zero? (group-size op "dataClauseOperands"))
+    "at least one operand must appear on the host_data operation"
+    (when (vu/known?)
+      (loop [[v & more :as vs] (seq (group-values op "dataClauseOperands")) seen #{}]
+        (when vs
+          (let [d (when v (vu/defining-op v))]
+            (if-not (and d (= "acc.use_device" (asm/op-name d)))
+              "expect data entry operation as defining op"
+              (let [var (first (vu/var-values d "var")) k (if var (first var) (first (vu/vars d "var")))]
+                (if (contains? seen k) "duplicate use_device variable" (recur more (conj seen k)))))))))))
+
+(defn- verify-data
+  ;; OpenACC.cpp:4139-4160: DataOp::verify
+  [op]
+  (or (when (and (zero? (count (nth op 3))) (nil? (c/get-attr op "defaultAttr")))
+        "at least one operand or the default attribute must appear on the data operation")
+      (check-data-operands op)
+      (check-wait-and-async-conflict op)))
+
+(defn- check-declare-operands
+  ;; OpenACC.cpp:4510-4541: checkDeclareOperands
+  [op require-one]
+  (if (and require-one (zero? (group-size op "dataClauseOperands")))
+    "at least one operand must appear on the declare operation"
+    (verify-data-operands-defined-by op #{"acc.copyin" "acc.copyout" "acc.create" "acc.deviceptr" "acc.getdeviceptr" "acc.present"
+                                          "acc.declare_device_resident" "acc.declare_link"}
+                                     "expect valid declare data entry operation or acc.getdeviceptr as defining op")))
+
+(defn- gang-dim-value?
+  ;; OpenACC.cpp:4882-4891: RoutineOp::getGangDimValue(deviceType).has_value()
+  [op ^String d]
+  (let [dts (attr-vec op "gangDimDeviceType")] (boolean (and (has-device-type-values? dts) (find-segment dts d)))))
+
+(defn- parallelism
+  ;; OpenACC.cpp:4570-4578: getParallelismForDeviceType
+  ^long [op ^String d]
+  (+ (if (or (has-device-type? (attr-vec op "gang") d) (gang-dim-value? op d)) 1 0)
+     (if (has-device-type? (attr-vec op "worker") d) 1 0)
+     (if (has-device-type? (attr-vec op "vector") d) 1 0)
+     (if (has-device-type? (attr-vec op "seq") d) 1 0)))
+
+(defn- verify-routine
+  ;; OpenACC.cpp:4580-4602: RoutineOp::verify
+  [op]
+  (let [base (parallelism op "none")]
+    (if (> base 1)
+      "only one of `gang`, `worker`, `vector`, `seq` can be present at the same time"
+      (some (fn [d]
+              (when-not (= "none" d)
+                (let [p (parallelism op d)]
+                  (when (or (> p 1) (and (= base 1) (= p 1)))
+                    (str "only one of `gang`, `worker`, `vector`, `seq` can be present at the same time for device_type `" d "`")))))
+            device-types))))
+
+(def ^:private compute-and-loop #{"acc.parallel" "acc.kernels" "acc.serial" "acc.loop"})
+
+(defn- nested-in-compute?
+  ;; getParentOfType<ACC_COMPUTE_CONSTRUCT_AND_LOOP_OPS> (OpenACC.h:63-66); unknown without the section's forms: false
+  [op] (boolean (some #(contains? compute-and-loop (asm/op-name %)) (vu/ancestors-of op))))
+
+(defn- verify-init-or-shutdown
+  ;; OpenACC.cpp:4992-4996 (InitOp::verify), :5012-5016 (ShutdownOp::verify)
+  [op]
+  (when (nested-in-compute? op) (c/op-error op "cannot be nested in a compute operation")))
+
+(defn- verify-set
+  ;; OpenACC.cpp:5032-5039: SetOp::verify
+  [op]
+  (cond (nested-in-compute? op) (c/op-error op "cannot be nested in a compute operation")
+        (and (nil? (c/get-attr op "device_type")) (zero? (group-size op "defaultAsync")) (zero? (group-size op "deviceNum")))
+        (c/op-error op "at least one default_async, device_num, or device_type operand must appear")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the atomics (OpenACC.cpp:4440-4489; mlir/include/mlir/Dialect/OpenACCMPCommon/Interfaces/AtomicInterfaces.td's
+;; verifyCommon and verifyRegionsCommon)
+
+(defn- pointee
+  "PointerLikeType::getElementType (OpenACC.cpp:57-291's MemRefPointerLikeModel: the element type; :293-296's
+  LLVMPointerPointerLikeModel: none)."
+  [t] (when (and (seq? t) (= 'memref (first t))) (nth t 2)))
+
+(defn- value-key "A value's identity: its value, else its written name (without the section's forms)." [op i]
+  (let [v (nth (or (vu/operand-values op) []) i nil)] (if v (first v) (nth (nth op 3) i nil))))
+
+(defn- verify-atomic-read
+  ;; AtomicInterfaces.td:38-48: AtomicReadOpInterface::verifyCommon (OpenACC.cpp: AtomicReadOp::verify)
+  [op]
+  (when (= (value-key op 0) (value-key op 1)) "read and write must not be to the same location for atomic reads"))
+
+(defn- verify-atomic-write
+  ;; AtomicInterfaces.td:85-93: AtomicWriteOpInterface::verifyCommon (OpenACC.cpp: AtomicWriteOp::verify)
+  [op]
+  (let [[xt et] (asm/op-operand-types op) elt (pointee xt)]
+    (when (and elt (not= elt et)) "address must dereference to value type")))
+
+(defn- verify-atomic-update
+  ;; AtomicInterfaces.td:193-207: AtomicUpdateOpInterface::verifyCommon (OpenACC.cpp: AtomicUpdateOp::verify)
+  [op]
+  (let [args (c/entry-block-args (region-n op 0)) elt (pointee (first (asm/op-operand-types op)))]
+    (cond (not= 1 (count args)) "the region must accept exactly one argument"
+          (and elt (not= elt (second (first args))))
+          "the type of the operand must be a pointer type whose element type is the same as that of the region argument")))
+
+(defn- verify-atomic-update-regions
+  ;; AtomicInterfaces.td:214-228: AtomicUpdateOpInterface::verifyRegionsCommon (AtomicUpdateOp::verifyRegions)
+  [op]
+  (let [r (region-n op 0) t (last (drop 3 (second r))) args (c/entry-block-args r)]
+    (when t
+      (cond (not= 1 (count (nth t 3))) "only updated value must be returned"
+            (not= (first (asm/op-operand-types t)) (second (first args))) "input and yielded value must have the same type"))))
+
+(defn- verify-atomic-capture-regions
+  ;; AtomicInterfaces.td:276-313: AtomicCaptureOpInterface::verifyRegionsCommon (AtomicCaptureOp::verifyRegions); its
+  ;; errors at the region's ops (emitError: the message alone)
+  [op]
+  (let [ops (vec (drop 3 (second (region-n op 0))))]
+    (if (not= 3 (count ops))
+      "expected three operations in atomic.capture region (one terminator, and two atomic ops)"
+      (let [[a b] ops
+            kind #(case (asm/op-name %) ("acc.atomic.read" "omp.atomic.read") :read ("acc.atomic.update" "omp.atomic.update") :update
+                    ("acc.atomic.write" "omp.atomic.write") :write nil)
+            ka (kind a) kb (kind b)]
+        (cond (not (or (and (= :update ka) (= :read kb)) (and (= :read ka) (= :update kb)) (and (= :read ka) (= :write kb))))
+              {:at a :message "invalid sequence of operations in the capture region"}
+              (and (= :update ka) (= :read kb) (not= (value-key a 0) (value-key b 0)))
+              {:at a :message "updated variable in atomic.update must be captured in second operation"}
+              (and (= :read ka) (not= (value-key a 0) (value-key b 0)))
+              {:at a :message "captured variable in atomic.read must be updated in second operation"})))))
+
+(defn- reg2 [nm k f lines] (vu/port! nm {k f :cpp [(str cpp lines)] :by "D-verify"}))
+
+(doseq [[nm [_ _ _ lines :as spec]] data-clause-ops] (reg2 nm :verify #(verify-data-clause-op % spec) lines))
+(reg2 "acc.bounds" :verify verify-data-bounds "DataBoundsOp::verify (:941-947)")
+(reg2 "acc.private.recipe" :verify-regions verify-private-recipe "PrivateRecipeOp::verifyRegions (:1827-1837)")
+(reg2 "acc.firstprivate.recipe" :verify-regions verify-firstprivate-recipe "FirstprivateRecipeOp::verifyRegions (:1910-1934)")
+(reg2 "acc.reduction.recipe" :verify-regions verify-reduction-recipe "ReductionRecipeOp::verifyRegions (:1995-2019)")
+(reg2 "acc.parallel" :verify verify-parallel "ParallelOp::verify (:2109-2152)")
+(reg2 "acc.serial" :verify verify-serial "SerialOp::verify (:2948-2976)")
+(reg2 "acc.kernels" :verify verify-kernels "KernelsOp::verify (:3147-3177)")
+(reg2 "acc.host_data" :verify verify-host-data "HostDataOp::verify (:3275-3292)")
+(reg2 "acc.data" :verify verify-data "DataOp::verify (:4139-4160)")
+(reg2 "acc.declare_enter" :verify #(check-declare-operands % true) "DeclareEnterOp::verify (:4543-4545)")
+(reg2 "acc.declare_exit" :verify #(check-declare-operands % (zero? (group-size % "token"))) "DeclareExitOp::verify (:4551-4556)")
+(reg2 "acc.declare" :verify #(check-declare-operands % true) "DeclareOp::verify (:4562-4564)")
+(reg2 "acc.routine" :verify verify-routine "RoutineOp::verify (:4580-4602)")
+(reg2 "acc.init" :verify verify-init-or-shutdown "InitOp::verify (:4992-4996)")
+(reg2 "acc.shutdown" :verify verify-init-or-shutdown "ShutdownOp::verify (:5012-5016)")
+(reg2 "acc.set" :verify verify-set "SetOp::verify (:5032-5039)")
+(reg2 "acc.atomic.read" :verify verify-atomic-read "AtomicReadOp::verify (:4449)")
+(reg2 "acc.atomic.write" :verify verify-atomic-write "AtomicWriteOp::verify (:4455)")
+(reg2 "acc.atomic.update" :verify verify-atomic-update "AtomicUpdateOp::verify (:4477)")
+(reg2 "acc.atomic.update" :verify-regions verify-atomic-update-regions "AtomicUpdateOp::verifyRegions (:4479)")
+(reg2 "acc.atomic.capture" :verify-regions verify-atomic-capture-regions "AtomicCaptureOp::verifyRegions (:4503)")
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the code generation ops (mlir/lib/Dialect/OpenACC/IR/OpenACCCG.cpp)
+
+(def ^:private cg "mlir/lib/Dialect/OpenACC/IR/OpenACCCG.cpp: ")
+
+(defn- par-dims-count
+  "GPUParallelDimsAttr::getArray().size() from its text (`#acc<par_dims[a, b]>`, opaque in the forms); nil when it is not
+  that text."
+  [x]
+  (let [s (cond (and (seq? x) (= 'opaque-attr (first x)) (= "acc" (second x))) (nth x 2)
+                :else nil)
+        [_ inner] (when (string? s) (re-matches #"(?s)par_dims\s*\[(.*)\]\s*" s))]
+    (when inner (if (re-matches #"\s*" inner) 0 (count (.split ^String inner ","))))))
+
+(defn- verify-kernel-environment
+  ;; OpenACCCG.cpp:371-377: KernelEnvironmentOp::verify
+  [op]
+  (cond (and (some? (c/get-attr op "asyncOnly")) (pos? (group-size op "asyncOperand")))
+        "async-only cannot appear with async operand"
+        (and (some? (c/get-attr op "waitOnly")) (or (pos? (group-size op "waitOperands")) (pos? (group-size op "waitDevnum"))))
+        "wait-only cannot appear with wait operands or devnum"))
+
+(defn- verify-firstprivate-map-initial
+  ;; OpenACCCG.cpp:383-398: FirstprivateMapInitialOp::verify
+  [op]
+  (let [d (data-clause op)]
+    (if (and d (not= "acc_firstprivate" d))
+      "data clause associated with firstprivate operation must match its intent"
+      (let [r (or (check-var-and-var-type op) (check-no-modifier op))] (when-not (= ::unknown r) r)))))
+
+(defn- verify-reduction-init
+  ;; OpenACCCG.cpp:429-439: ReductionInitOp::verify
+  [op]
+  (let [t (last (drop 3 (second (region-n op 0))))]
+    (when (and t (= "acc.yield" (asm/op-name t)))
+      (cond (not= 1 (count (nth t 3))) (c/op-error op "region must yield exactly one value (private storage)")
+            (not= (first (asm/op-operand-types t)) (var-type op)) (c/op-error op "yielded value type must match var type")))))
+
+(defn- verify-reduction-combine-region
+  ;; OpenACCCG.cpp:462-470: ReductionCombineRegionOp::verify
+  [op]
+  (let [t (last (drop 3 (second (region-n op 0))))]
+    (when (and t (= "acc.yield" (asm/op-name t)) (pos? (count (nth t 3))))
+      (c/op-error op "region must be terminated by acc.yield with no operands"))))
+
+(defn- verify-reduction-accumulate
+  ;; OpenACCCG.cpp:476-487: ReductionAccumulateOp::verify (cast<PointerLikeType>: the element type of a memref; another
+  ;; pointer-like type's, unknown: skipped)
+  [op]
+  (let [[vt mt] (asm/op-operand-types op) n (par-dims-count (c/get-attr op "par_dims"))]
+    (cond (and (seq? mt) (= 'dialect-type (first mt)) (= "llvm" (second mt)) (= "ptr" (nth mt 2 nil)))
+          (c/op-error op "pointer-like destination must have an element type")
+          (not (and (seq? mt) (= 'memref (first mt)))) nil
+          (not= (pointee mt) vt) (c/op-error op "pointer-like element type must match value type")
+          (= 0 n) (c/op-error op "par_dims must specify at least one parallel dimension"))))
+
+(defn- verify-reduction-accumulate-array
+  ;; OpenACCCG.cpp:493-497: ReductionAccumulateArrayOp::verify
+  [op]
+  (when (= 0 (par-dims-count (c/get-attr op "par_dims")))
+    (c/op-error op "par_dims must specify at least one parallel dimension")))
+
+(defn- verify-compute-region
+  ;; OpenACCCG.cpp:657-671: ComputeRegionOp::verify
+  [op]
+  (or (when (vu/known?)
+        (when (some #(not= "acc.par_width" (defining-op-name %)) (group-values op "launchArgs"))
+          (c/op-error op "launch arguments must be results of acc.par_width operations")))
+      (let [expected (+ (group-size op "launchArgs") (group-size op "inputArgs"))
+            actual (count (c/entry-block-args (region-n op 0)))]
+        (when (not= expected actual)
+          (c/op-error op (str "expected " expected " block arguments (launch + input), got " actual))))))
+
+(defn- layout-attr? "MemRefLayoutAttrInterface: an affine map or a strided layout." [x]
+  (and (seq? x) (#{'affine-map 'strided} (first x))))
+
+(defn- memref-memory-space "MemRefType::getMemorySpace: the written attribute that is not the layout, nil when none." [t]
+  (let [xs (drop 3 t)] (first (remove layout-attr? xs))))
+
+(defn- verify-gpu-shared-memory
+  ;; OpenACCCG.cpp:800-830: GPUSharedMemoryOp::verify (gpu::GPUDialect::getWorkgroupAddressSpace: workgroup)
+  [op]
+  (let [iv #(some-> (c/get-attr op %) c/int-value long)
+        scaling (iv "dynamic_shared_memory_scaling_bytes") fixed (iv "dynamic_shared_memory_fixed_bytes")
+        t (first (asm/op-result-types op))]
+    (cond (<= (long (or (iv "num_copies") 0)) 0) (c/op-error op "num_copies must be positive")
+          (<= (long (or (iv "static_upper_bound_bytes") 0)) 0) (c/op-error op "static_upper_bound_bytes must be positive")
+          (not= (some? scaling) (some? fixed))
+          (c/op-error op "dynamic_shared_memory_scaling_bytes and dynamic_shared_memory_fixed_bytes must both be present or both be absent")
+          (and scaling (neg? (long scaling))) (c/op-error op "dynamic_shared_memory_scaling_bytes must be non-negative")
+          (and fixed (neg? (long fixed))) (c/op-error op "dynamic_shared_memory_fixed_bytes must be non-negative")
+          (and (seq? t) (= 'memref (first t))
+               (not= "workgroup" (b/enum-case (memref-memory-space t) "gpu" "address_space")))
+          (c/op-error op "result memref must use #gpu.address_space<workgroup>"))))
+
+(defn- verify-predicate-region
+  ;; OpenACCCG.cpp:836-844: PredicateRegionOp::verify
+  [op]
+  (let [r (region-n op 0)]
+    (cond (c/region-empty? r) (c/op-error op "region needs to have at least one block")
+          (pos? (count (c/entry-block-args r))) (c/op-error op "region cannot have any arguments")
+          (and (vu/known?) (nil? (vu/parent-of-type op "acc.compute_region")))
+          (c/op-error op "must be nested within an acc.compute_region operation"))))
+
+(defn- reg-cg [nm f lines] (vu/port! nm {:verify f :cpp [(str cg lines)] :by "D-verify"}))
+
+(reg-cg "acc.kernel_environment" verify-kernel-environment "KernelEnvironmentOp::verify (:371-377)")
+(reg-cg "acc.firstprivate_map" verify-firstprivate-map-initial "FirstprivateMapInitialOp::verify (:383-398)")
+(reg-cg "acc.reduction_init" verify-reduction-init "ReductionInitOp::verify (:429-439)")
+(reg-cg "acc.reduction_combine_region" verify-reduction-combine-region "ReductionCombineRegionOp::verify (:462-470)")
+(reg-cg "acc.reduction_accumulate" verify-reduction-accumulate "ReductionAccumulateOp::verify (:476-487)")
+(reg-cg "acc.reduction_accumulate_array" verify-reduction-accumulate-array "ReductionAccumulateArrayOp::verify (:493-497)")
+(reg-cg "acc.compute_region" verify-compute-region "ComputeRegionOp::verify (:657-671)")
+(reg-cg "acc.gpu_shared_memory" verify-gpu-shared-memory "GPUSharedMemoryOp::verify (:800-830)")
+(reg-cg "acc.predicate_region" verify-predicate-region "PredicateRegionOp::verify (:836-844)")
