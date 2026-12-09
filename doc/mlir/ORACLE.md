@@ -215,7 +215,9 @@ lines in both).
   "P5": the printer's gaps and the VCIX registration closed) generic 5,714 pass, 189 fail, 1,620 expected-error; canonical 5,899
   pass, 4 fail, 1,620 expected-error; 0 unclassed; what failed was the reader's, E1i's four classes. After E1i (doc/mlir/OPS-E1.md,
   "E1i": the IR mlir-opt holds; the memoized Linalg maps, transform.foreach's default dialect, the undeclared value, the inherent
-  attribute's kind) COMBINED_NUMBERS
+  attribute's kind) both judges have no failure: generic 5,980 pass, 0 fail, 1,543 expected-error; canonical 5,980 pass, 0 fail,
+  1,543 expected-error; 0 unclassed (2026-12-09, P5 and E1i combined on mlir2-E1-ops); the classes left are the judge's own
+  (`:oracle-rejects`, `:oracle-timeout`, `:version-23.1.7`, `:reader-rejects`, `:printer-fails`), none holding a row.
 - Canonical mode's use: since queue 633's P3 `bin/repr-mlir oracle judge --canonical` judges ML7's canonical print against the
   `c.out` files, byte for byte (doc/mlir/OPS-P.md, "P3", DECISION 633-P7; its rows `test/mlir/oracle-canonical-results.edn`).
 - The 1,836 sections that need `mlir/test/lib`: a pinned build with the test library, a later DECISION as the census says.
