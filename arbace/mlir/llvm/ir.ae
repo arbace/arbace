@@ -507,7 +507,7 @@
     :expr (let [{:keys [op flags args to src]} c]
             (case op
               getelementptr (apply list 'getelementptr (concat flags [src] (map typed args)))
-              (trunc zext sext ptrtoint inttoptr bitcast addrspacecast) (list* op (concat flags [(:t (first args)) (const-form (first args)) to]))
+              (trunc zext sext ptrtoint ptrtoaddr inttoptr bitcast addrspacecast) (list* op (concat flags [(:t (first args)) (const-form (first args)) to]))
               (add sub xor mul) (list* op (concat flags [(:t (first args)) (const-form (first args)) (const-form (second args))]))
               (refuse (str "the constant expression " op))))
     :asm (apply list 'asm (:asm c) (:constraints c) (:flags c))
@@ -669,7 +669,7 @@
   (case (:k c)
     (:global :dso-equiv) [(:name c) 0]
     :expr (case (:op c)
-            ptrtoint (const-offset-from-global (first (:args c)))
+            (ptrtoint ptrtoaddr) (const-offset-from-global (first (:args c)))
             getelementptr (let [[base & idxs] (:args c)]
                             (when (every? int-c? idxs)
                               (when-let [[g off] (const-offset-from-global base)]
@@ -781,6 +781,12 @@
         (c-int to (unsigned-of (ci x) (if (= op 'ptrtoint) asize psize)))
         (c-int to (if (< d s) (ci x) (unsigned-of (ci x) s)))))
     (and (= op 'ptrtoaddr) (= :null (:k c))) (c-int to 0)
+    ;; ptrtoaddr of a global or of another constant expression kept (ConstantExpr::getPtrToAddr); of a GEP i8 by (sub 0, V)
+    ;; the subtraction, not ported
+    (and (= op 'ptrtoaddr) (= :expr (:k c)) (= 'getelementptr (:op c)) (= 'i8 (:src c)) (= 2 (count (:args c)))
+         (let [x (second (:args c))] (and (= :expr (:k x)) (= 'sub (:op x)) (null-value? (first (:args x))))))
+    (refuse "folding ptrtoaddr of a getelementptr i8 by (sub 0, V)")
+    (and (= op 'ptrtoaddr) (#{:global :expr} (:k c)) (not (vec-type? to))) {:k :expr :t to :op op :args [c] :to to :flags []}
     (#{'ptrtoint 'inttoptr 'bitcast 'addrspacecast} op)
     (cond
       (and (= op 'addrspacecast) (= :null (:k c))) (refuse "addrspacecast of null")
