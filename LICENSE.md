@@ -2113,7 +2113,17 @@ covers what.
   `mlir/test/lib/Dialect/Test/TestDialect.cpp` (`getDynamicCustomParserPrinterOp`), `mlir/test/lib/Dialect/Test/TestFormatUtils.cpp`
   (`parseUsingPropertyInCustom`, `parseIntProperty`, `parseSumProperty` and their printers),
   `mlir/test/lib/Interfaces/TilingInterface/TestTilingInterfaceTransformOps.cpp` (`TestFuseConsumerOp::verify`) and
-  `mlir/lib/Interfaces/TilingInterface.cpp` (`verifyInnerTileAlignments`), from the same pin, under the same licence.
+  `mlir/lib/Interfaces/TilingInterface.cpp` (`verifyInnerTileAlignments`), from the same pin, under the same licence. Since queue
+  633's D (tier 2) also `arbace/repr/mlir/ops/directives3.ae` (`arbace.repr.mlir.ops.directives3`): hand ports of the custom
+  directives of `mlir/lib/Dialect/SPIRV/IR/SPIRVOpDefinition.cpp` (`parseImageOperands`, `printImageOperands`,
+  `parseSwitchOpCases`, `printSwitchOpCases`) and `SPIRVParsingUtils.h` (`parseEnumStrAttr`),
+  `mlir/lib/Dialect/Transform/IR/TransformOps.cpp` (`parseApplyRegisteredPassOptions`, `printApplyRegisteredPassOptions`),
+  `mlir/lib/Dialect/Transform/TuneExtension/TuneExtensionOps.cpp` (`parseAlternativesOpSelectedRegion` and its printer),
+  `mlir/lib/Dialect/EmitC/IR/EmitC.cpp` (`parseEmitCGlobalOpTypeAndInitialValue`, `parseEmitCFieldOpTypeAndInitialValue`,
+  `parseSwitchCases` and their printers), `mlir/lib/Dialect/PDL/IR/PDL.cpp` (`parseRangeType`, `parseResultsValueType` and their
+  printers) and `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp` (`parseRangeType`, `printRangeType`); `format.ae`'s transformers of
+  the TypesMatchWith subclasses of `mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOps.td`, `ArmSVE/IR/ArmSVE.td`,
+  `SPIRV/IR/SPIRVAtomicOps.td`, `SPIRV/IR/SPIRVImageOps.td` and `EmitC/IR/EmitC.td`; from the same pin, under the same licence.
 - `arbace/repr/mlir.ae` and `arbace/repr/mlir/` (`arbace.repr.mlir`, `.lex`, `.affine`, `.builtin`, `.generic`, `.print`, `.full`: repr/mlir's
   reader and printer, doc/mlir/SPEC.md, ML3), `test/mlir/read_judge.ae` and `test/mlir/read-samples.mlir`: `lex.ae` follows
   `mlir/lib/AsmParser/Lexer.cpp`, `Token.cpp` and `TokenKinds.def` (the tokens, keywords, string escapes, `{-#`/`#-}`) and
@@ -2529,6 +2539,19 @@ covers what.
   OffloadEntriesInfoManager::registerTargetRegionEntryInfo on the device), `llvm/lib/Transforms/Utils/CodeExtractor.cpp`
   (ArgsInZeroAddressSpace's argument struct, isAlignmentPreservedForAddrCast), `llvm/lib/IR/Value.cpp`
   (stripPointerCasts' walk) and `llvm/lib/IR/LLVMContext.cpp` (getMDKindID's registration order); no code copied.
+- The Q7 second step's parts of `arbace/mlir/llvm/{ompb,omp}.ae`, `arbace/mlir/llvm.ae`'s `mlir-type-size` and
+  `arbace/mlir/llvm/writer.ae`'s quoted names (the reductions of a kernel on a GPU, shared memory and groupprivate on the
+  device; MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q7's second step: the GPU reductions, shared memory and groupprivate on
+  the device"; queue 633, track Q7): ports of the LLVM Project's C++ from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (createReductionsGPU and its helpers, getGPUThreadID to createReductionsGPU,
+  getGridValue, finalize's EmitLLVMUsedMetaInfo, createOMPAllocShared and createOMPFreeShared of a size),
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (allocReductionVars' and initReductionVars' shared and
+  cast copies, collectReductionInfo's by-ref fields, createReductionsAndCleanup's free, getDistributeCapturingTeamsReduction,
+  convertOmpTeams' and convertOmpDistribute's teams reductions, getReductionDataSize, getTypeByteSize, getAllocationSize,
+  convertAllocSharedMemOp, convertFreeSharedMemOp, convertOmpGroupprivate), `mlir/lib/Interfaces/DataLayoutInterfaces.cpp` and
+  `mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp` (the default sizes and alignments of integers, floats, pointers, arrays and
+  structs) and `llvm/lib/IR/AsmWriter.cpp` (printLLVMNameWithoutPrefix's quotes); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
