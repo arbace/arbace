@@ -242,6 +242,22 @@ The digests are recorded in `test/mlir/filecheck-bench.edn` (`--record`, `make f
 run judged against another workload's differing record, and against its own record with the digest's first digit changed:
 18) must fail. The host's FileCheck 23.1.7 gives the same nine statuses and digests (by hand).
 
+**No host path in the record** (DECISION 633-E1-33; queue 633, E1h, N's find on the board 2026-12-08T18:35:03Z). The three
+failing workloads (`own`, `typical-strip`, `dag-fail`) name their check file, one of the pin's, by its absolute path under
+`LIT_PIN_TREE`, and FileCheck's diagnostics print it, `PATH:L:C: error: ...`: their digests held the host's path (another
+`LIT_PIN_TREE`, `REPR_MLIR_SRC` or checkout changed them; on a private extraction `own`'s was `212914d1d10628da` against the
+shared tree's `0466752b51df8614`). Now the digest is of the output with the pin's `mlir/test` (as given, and canonical) written
+`@MLIR_TEST@`, by eval's `arbace.mlir.mliri/host-text` (queue 633, N8; reused, not copied: the bench requires
+`arbace.mlir.mliri`, its peak 1.0 to 1.6 GB); the files the bench makes into its work directory are passed relative to it
+(FileCheck's cwd), so a failing one names `anchored.check`, not a path; and a run whose output as digested still names the pin
+tree, the work directory or the checkout (`arbace.mlir.mliri/host-leak`, each as given and canonical) fails the verb, with
+`--record` writing nothing. Its control `[:path-leak "own" nil]` runs that check on `own`'s output as run, which must see the
+pin's path (19 controls). The outputs themselves are unchanged: as run on the shared tree they still digest to the old record's
+three values; only the token differs (`own` `b454b42fafd7ca10`, `typical-strip` `7e26384ca0b6bf3b`, `dag-fail`
+`76923451bedd2ac2`). Rejected: every pin file relative to a cwd in the pin's `mlir/test` (the made files live in the work
+directory, and the failing workloads would no longer be the command a person types to reproduce them by hand with the host's
+FileCheck); a token of the bench's own (eval's is the crop's spelling for the same directory).
+
 ### Where the time went (the base, counted)
 
 By wrapping the port's functions (counts, and the time of the outermost call; a by-hand namespace, not kept) and by Go's CPU
@@ -450,8 +466,10 @@ worth it only if the compiled crop is far off and failed searches over long inpu
   `findmust` on a back-reference to a group that `{0}` dropped, `(\ab{1}){0}[[.a.]](\a[^]b]\{%{0,})*\g{1}+`, where the
   host's FileCheck reports `invalid regex: "can't happen" -- you found a bug` (`REG_ASSERT`, which the C's `findmust` sets
   when its walk meets an op it does not expect; the port's walk runs off the strip's end first).
-- `test/mlir/filecheck-results.edn` holds an absolute path, the recording checkout's work directory, in one reason
-  (lit-self's `missing-input-file.txt`): re-recorded from another checkout, that line changes.
+- Done (queue 633, E1h, DECISION 633-E1-33): `test/mlir/filecheck-results.edn` held an absolute path, the recording
+  checkout's work directory, in one reason (lit-self's `missing-input-file.txt`), and `filecheck-bench.edn`'s three failing
+  workloads held the pin tree's through their digests; both records now hold none (doc/mlir/LIT.md, "No host path in a
+  record"), each with a control.
 - The "Did you mean" ties (DECISION 3) and `--print-options` (DECISION 4).
 - A crash of the C++ tool is reproduced only as its status (the `-D#VAR=` case); no other crash is known.
 - The crops' use: A2's measure of what `arbace.filecheck` unlocks in the crops (doc/mlir/LIT.md, "Phase 2") can now run with

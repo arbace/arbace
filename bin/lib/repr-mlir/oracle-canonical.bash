@@ -24,5 +24,5 @@ oracle_judge_canonical() {
     "$root/test/mlir/controls-oracle-canonical.edn" "$out" ${self:+--self-test} ${rec:+--record}
 }
 
-# the self-test's stub for mode c: every case's cNNNNN.c.{out,err,rc} replaced by ML7's own canonical print (SELF-TEST)
+# the self-test's stub for modes g and c: every case's cNNNNN.{g,c}.{out,err,rc} as ML7's own generic and canonical prints (SELF-TEST)
 oracle_canonical_selftest_outputs() { oracle_canonical_tool selftest "$oracle_stage" "$1"; }

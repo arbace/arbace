@@ -352,7 +352,8 @@ VectorToArmSME.cpp's VectorPrintToArmSMELowering: the FileCheck failures "is on 
 `vector.mask` around `vector.outerproduct`; X86's runs are `mlir-translate | %lli` on the LLVM IR (AMX needs Sapphire Rapids
 or Intel SDE), no mlir-runner, and LLVMIR/CPU/X86's two are `llvm.inline_asm` of x86 assembly. None is small: 38 rows (28 runs
 and the 10 files without a run), §5. Since N7 (§10) the tiles' print and vector.mask are mliri's: 9 of ArmSME's runs left the
-class, the streaming vector length's 17 are in it.
+class, the streaming vector length's 17 are in it. Since N8 (§11) the streaming mode and its vector length are mliri's: 16 of
+those 17 left the class, load-store-128-bit-tile.mlir#8 stays (633-N8 (c)).
 
 ### SparseTensor (N5)
 
@@ -551,7 +552,8 @@ operand is a memref): the rule for such ops above came from it.
   `llvm.fmuladd` on a host with FMA). `vector.fma` and `math.fma` are fused (rounded once) for every type since N3, as an
   aarch64 or x86-64-with-FMA host runs `llvm.intr.fmuladd` and `llvm.intr.fma`; a host without FMA unfuses `fmuladd`.
 - `vector.vscale` is 1 unless the program calls `setArmVLBits` (§4); a program whose output depends on the vector length
-  prints SVE's minimum's. A scalable value made before `setArmVLBits` keeps its lanes (SVE leaves it undefined).
+  prints SVE's minimum's. In SME's streaming mode (since N8, §11) it is the SVL's, 2 (256 bits, the emulator's default, 633-N8
+  (b)) unless the program calls `setArmSVLBits`. A scalable value made before `setArmVLBits` keeps its lanes (SVE leaves it undefined).
 - The complex ops' math functions are the C library's (libm's ports), as `-convert-math-to-libm` makes them: a pipeline whose
   `-convert-math-to-llvm` runs first gives `math.expm1` as exp(x) - 1 and `math.log1p` as log(1 + x), less accurate near 0
   (correctness.mlir's three digits do not see it); the same holds for the math ops themselves.
@@ -572,12 +574,12 @@ operand is a memref): the rule for such ops above came from it.
 ## 8. Next
 
 m2g (§9) is done for the whole set, and since N7 (§10) the Linalg YAML ops' cases and the op counts of every run held equal at
-both levels; left of it: the ops that still run their own exec in an AOT program (the sparsifier's kernel ops run by spEval, the
-wrappers composed at run time, by design; the unsupported ops are the ArmSME and X86 bursts'), and the cost of a program a module
-(one program for many modules, as w2g shares by shape, when the set grows). The next burst starts from: x86.avx512's format
-transformers (the three X86 files unread, whose runs are lli's on the target's intrinsics anyway); an ArmSME burst (the streaming
-vector length, `setArmSVLBits` and `arm_sme.streaming_vl`: 17 runs; the tiles' print and vector.mask are N7's, §10); GPU's
-CPU paths; then §7.3's later rows. SparseTensor/CPU is done (N5, §4: 380 of 380); left of it: SparseTensor/GPU (CUDA's
+both levels; since N8 (§11) the sparsifier's kernel ops run by spEval compiled too: the ops that still run their own exec in an
+AOT program are the wrappers composed at run time (by design) and the unsupported ops of failing runs (X86's inline assembly,
+ArmSME's memref.view); a program stays one module's (633-N8 (e)). The next burst starts from: x86.avx512's format
+transformers (the three X86 files unread, whose runs are lli's on the target's intrinsics anyway); ArmSME's last run (since N8,
+§11, the streaming vector length is mliri's and 16 of the 17 runs pass: load-store-128-bit-tile.mlir#8 wants memref.view's
+bytes and VL >= SVL, 633-N8 (c)); GPU's CPU paths; then §7.3's later rows. SparseTensor/CPU is done (N5, §4: 380 of 380); left of it: SparseTensor/GPU (CUDA's
 cuSPARSE and the sparsifier's GPU codegen, the GPU burst's) and `SparseTensor/python` (no mlir-runner run); in mliri, a
 scalarized custom reduction into a dense output of rank above 0 starts every output point at the identity, the sparsifier
 only the points its outer loops visit (over a compressed level, the stored ones): no run at the pin has one (its dense
@@ -659,7 +661,7 @@ compiled shape (blocks, arguments, ops, slots, successors).
    SparseTensor) run their bodies op by op through `exec` (`spEval`, the lattices' presence rules around each op), not through the
    region, so without it their arithmetic would be the interpreter's closures in an AOT program. The ops `spEval` itself
    interprets (`sparse_tensor.unary`, `binary`, `reduce`, `select`: their regions are the kernel's, compiled) have no case and
-   are counted as their own exec.
+   are counted as their own exec (until N8: since, registered ops with cases, §11).
 
 **The runtime's guard** (DECISION 633-N6 (b)). An op runs its inlined case only when its semantics at run time are the table's:
 its name has an entry, its registration was made by the entry's statement (`Init`, FILE:LINE of the init function's call, as
@@ -893,3 +895,183 @@ ops), 0 refused; its 8 controls ok.
 **Cost.** The final record built 292 programs (modules and controls), 523.0 s in all, mean 1.79 s, at most 3.85 s, peak RSS
 349 MiB (N6: 395.0 s, mean 1.12 s, at most 2.78 s, for 287); the programs' cache 1.7 GB. The host's load over it about 11 to 14
 (`uptime` at 17:18:17Z: 7.94, 11.16, 13.76); the earlier record's mean of 3.01 s was at a load of 15 to 18.
+
+## 11. N8: ArmSME's streaming vector length, the sparse ops at AOT, programs of one module, the synthetic corpus's cache, S2's bugs, no host path in a record
+
+**SME's streaming mode** (DECISION 633-N8 (a)). A function runs in streaming mode when it carries `arm_streaming` or
+`arm_locally_streaming` (the func dialect's attributes; `llvm.`-prefixed after EnableArmStreaming.cpp, which sets
+`llvm.arm_locally_streaming` on a func.func), or, under `-test-lower-to-arm-sme` (the driver's `--arm-sme`, N7), when
+TestLowerToArmSME.cpp's EnableArmStreaming (StreamingLocally, NewZA, `ifRequiredByOps`) would mark it: it holds an
+ArmSMETileOpInterface op after VectorLegalization and VectorToArmSME, an op on a tile's type or on a multiple of one
+(ArmSME/IR/Utils.cpp's isValidSMETileVectorType and isMultipleOfSMETileVectorType: two scalable dimensions, multiples of 128
+bits' count of the element; `smeTiles`); `arm_streaming_compatible` runs in its caller's mode. In streaming mode vscale is SVL /
+128, else SVE's VL / 128 (the Arm ARM: streaming SVE's vector length is the SVL): `curVScale` is the running function's, set
+by `Machine.call` on entering a function of the other mode (SMSTART or SMSTOP around the call, the SME ABI's) and the caller's
+again after (`ops_sme.go`). `setArmSVLBits` is ArmRunnerUtils.cpp's (`prctl(PR_SME_SET_VL)`: a power of two from 128 to 2048
+bits, else its message and abort, as `setArmVLBits`, N3); `arm_sme.streaming_vl <byte|half|word|double>` the SVL in that unit
+(ArmSMEToLLVM.cpp's StreamingVLOpConversion: `cntsd` times 8 / the size, valid outside streaming mode: test-setArmSVLBits.mlir's
+`checkSVL` is not streaming and prints it); `arm_sme.tile_load`, which use-too-many-tiles.mlir and load-vertical.mlir write
+themselves, the tile's rows (or columns, `layout<vertical>`) read from a rank-2 memref at the indices, a masked-off element the
+padding (TileLoadOp). mliri's own `test/mlir/mliri-own/sme.mlir` sets VL 128 and SVL 256, then 512, then VL 256, and prints
+vscale and a `vector<[2]xindex>` step in a non-streaming, a locally streaming and a streaming-compatible function, the calls
+between them, and the four units of `streaming_vl` (its CHECK lines computed by hand). Controls: `break-streaming-vl`,
+`no-streaming` (the driver's `--no-streaming`: every function SVE's), `break-tile-load-vertical` (load-vertical.mlir#8), and at
+AOT `m2g-mutate-streaming-vl-word` (the case's `n /= 4` made `n /= 2`).
+Rejected: one vscale for both modes (N7's state: a streaming function would size its vectors by VL; wrong whenever VL != SVL,
+as the own test shows); every function streaming under `--arm-sme` (a non-streaming caller's vscale is VL's:
+load-store-128-bit-tile.mlir's `test_load_store_zaq0` sizes its tiles by it).
+
+**The SVL a run takes** (DECISION 633-N8 (b)). The RUN lines give none: `%mcr_aarch64_cmd` is `mlir-runner` unless the build
+names an emulator (configure_aarch64_mcr_cmd, `ARM_EMULATOR_EXECUTABLE`, whose `ARM_EMULATOR_OPTIONS` are the build's, not the
+pin's; lit.site.cfg.py.in), and mlir-runner has no vector-length option. Six runs set it themselves, every one to 128 bits
+(`setArmSVLBits(128)`: outerproduct-f16f16f32.mlir #12 and #18, outerproduct-i8i8i32.mlir#8, multi-tile-transpose.mlir#1,
+Linalg's multi-tile-matmul.mlir#1 and multi-tile-matmul-mixed-types.mlir#1); test-setArmSVLBits.mlir#11 sets 128, 256 and 512
+and prints `streaming_vl` alone. Every other run takes the emulator's default, and mliri's is **256 bits** (`--svl-bits N`
+another): vector-load-store.mlir#11 (`load_store_two_za_s_tiles`) passes only at an SVL of 256 or more (its print loop closes
+the first tile after the row `i == %svl_s`, one row late: `%tileSizeMinusStep` is computed and unused, so at 128 bits three rows
+of the second tile follow its `TILE BEGIN` where its CHECK-NEXT lines want four), and the pin runs ArmSME's tests post-commit
+on the clang-aarch64-sve-vla buildbot (docs/Dialects/ArmSME.md), whose emulator therefore ran it at 256 or more. The emulator the
+tests name is QEMU (pack-scalable-inner-tile.mlir: `qemu-aarch64 -cpu max,sve-max-vq=...`), whose user mode takes its default
+SME vector length from `sme-default-vector-length`, which mimics Linux's `/proc/sys/abi/sme_default_vector_length`: 32 bytes,
+256 bits (Linux's fpsimd.c picks the largest supported length up to 32 bytes). That last fact is known, not read at a pin here
+(no QEMU or kernel source on this host, no network): QEMU's `docs/system/arm/cpu-features.rst` and Linux's
+`arch/arm64/kernel/fpsimd.c` at pinned releases would record it. Every other ArmSME run passes at 128 and at 256 alike (their
+CHECK lines are written for "the smallest SVL", 128 bits, and match a larger one); at 256 the tiles of outerproduct-f32.mlir,
+outerproduct-f64.mlir and tile-fill.mlir print 8 x 8 (their AOT digests changed, their verdicts not) and ssve.mlir's copy loop
+runs half the steps (its op counts changed). The control `svl-bits-128` (vector-load-store.mlir#11 with `--svl-bits 128`)
+must fail. SVE's VL stays N3's 128 (633-N3 (a), §7).
+Rejected: 128 bits, SME's minimum as N3's VL is SVE's: vector-load-store.mlir#11 fails at it, a run the pin's buildbot passes.
+
+**What stays** (DECISION 633-N8 (c)). load-store-128-bit-tile.mlir#8 stays in `:target-intrinsics`: its `memref.view`
+reinterprets an i8 buffer as `memref<?x?xi128>` (mliri's buffers hold one slot an element and no vector an integer above 64
+bits), and its caller `test_load_store_zaq0`, not streaming (no tile op), sizes the 128-bit tiles by vector.vscale, VL's, before
+`vector_copy_i128` (streaming) loads a tile of SVL's size from them: at VL 128 and SVL 256 a 2 x 2 tile from a 1 x 1 view, out of
+bounds. On Linux's defaults (VL 512, SVL 256: `sve_default_vector_length` 64 bytes) it reads inside. Left: an emulation of
+memory's bytes, and VL's default (N3's 128 against the emulator's 512, a decision of its own).
+
+**The sparse ops at AOT** (DECISION 633-N8 (d)). The four ops a sparsifier kernel's body runs by their regions,
+`sparse_tensor.unary`, `binary`, `reduce` and `select` (Merger's kUnary, kBinary, kReduce, kSelect), were spEval's own rules
+(N5), with no registration: at AOT they ran their own exec (N7: 155 of the 312). Now they are registered (`sparse_kernel.go`'s
+init), their rules moved into their execs unchanged: spEval sets the presence state and the reduction's identity flag on the
+machine for the op it runs (`Machine.spState`, `spIdReduce`) and calls its exec, which takes them (`spTake`, once: the op's own
+regions run without them) and sets its results' presence; outside a kernel's body every operand is present. m2g's table holds
+their cases (464, N7's 458 and these four with arm_sme's two), a kernel body's ops get their compiled case as exec (N6), and a
+`--break` of one is its exec's wrapper, as every op's (spEval's special perturbation removed). In the AOT programs the ops that
+run their own exec are the runtime verification's wrappers alone (memref.cast 30, tensor.cast 21, tensor.dim 19, memref.subview
+10, tensor.extract_slice 10, linalg.generic 9, memref.load 6, tensor.extract 6, memref.expand_shape 6, memref.assume_alignment 4,
+memref.dim, memref.store, memref.copy, memref.atomic_rmw, linalg.fill 2 each, linalg.matmul 1: composed at run time, §9, so
+they stay wrapped) and two ops mliri does not support, in runs that fail at both levels (`:target-intrinsics`): `llvm.inline_asm`
+4 (LLVMIR/CPU/X86's x86 assembly) and `memref.view` 2 (load-store-128-bit-tile.mlir, above). Controls: eval's
+`break-sparse-unary`, `-binary`, `-reduce`, `-select` (N5's, now through the wrappers) and at AOT `m2g-mutate-sparse-binary-left`
+(the case's `o.Regions[1]` made `o.Regions[2]`: a left-only point runs the right region).
+Rejected: a case of m2g's own for spEval's rules beside the registrations (a second path, outside the guard and the controls
+that work by registration).
+
+**A program a module** (DECISION 633-N8 (e)). No run needs a program of more than one module: every run of the set is
+mlir-runner's on one input (the RUN line's pipe from one `mlir-opt %s`), its `-shared-libs` the runtime's C libraries, whose
+functions mliri has natively (the runtime verification's `%tlir_runner_utils` is a typo at the pin, `%t` and
+`lir_runner_utils`: no module either); no file links modules (no `mlir-link`, `llvm-link` or object file in a RUN line). One
+program for several modules would cost more: a program is cached by its module's text and mliri's key (623 runs on 292
+programs, a warm run builds none), and one for several would be built again when any of its modules changed, its Go file the
+sum of theirs: a compile's memory grows with the file (S2's incident, 2026-12-08T15:53:37Z: one region of 1,553 ops took 7.47 GB
+in go's compile, past the 3 GiB rule), where a module's program stays under 350 MiB. The cold cost is one build a module once
+per mliri change (N7: 523.0 s for 292).
+Rejected: programs by shape (w2g's sharing of wasm modules): MLIR modules here share no shape to merge, and the cache already
+pays the cost once.
+
+**The synthetic corpus at AOT** (DECISION 633-N8 (f)). S2's `bin/repr-mlir synth eval --aot` (S's synth.bash) sources
+eval.bash and aot.bash with `aot_library` set (N7's line) and calls their functions: `mliri_build`, `mliri_key`, `m2g_check`,
+`aot_prog`, `aot_run`, `aot_unbuilt`, with its own `aot_dir` (`.tmp/mliri/aot-synth`: its module copy and its work apart, a synth
+run never removes eval's work). It shares the judge: its judge calls `arbace.mlir.mliri/aot-verdict` (verdict, digest and, with
+N7's shape, the op counts). Since N8 it shares the program cache too: `aot_progs` (`.tmp/mliri/aot/progs`, set when aot.bash is
+sourced) is the one cache `aot_prog` builds into and finds by its key (mliri's key, the module's text, the options), whatever
+the entry point; each program holds its key and its owner (the `aot_dir`'s name: `aot`, `aot-synth`), and `aot_prune`, run after
+a whole run, removes a program it did not use that another mliri made (another key) or that its own entry point owns, never the
+other's at this key nor one being built. S2's side: synth.bash's prune loop (over its own `aot_dir/progs`) replaced by
+`aot_prune`.
+Rejected: a cache an entry point (S2's first shape): the same key and build in two places, and a whole run of one could not
+see the other's programs; one prune for both by "used by this run" (a whole eval run would remove every synthetic program).
+
+**S2's three bugs** (DECISION 633-N8 (g); the coordinator's, from S2's 2026-12-08T17:24:31Z report, rows of
+test/mlir/divergences-synth.edn's `:mliri-bug`). `vector.to_elements` (VectorOps.td's ToElementsOp: the source's elements, one
+result each, in row-major order, a 0-d vector's one) was missing: registered, with its m2g case. A rank-0 memref's
+`memref.expand_shape` had strides 0 (no reassociation group to carry the source's stride): ExpandStridedMetadata.cpp:521-525's
+special case gives every size and stride 1 (the pass -test-lower-to-llvm runs, TestLowerToLLVM.cpp:68-69), and so does mliri.
+mliri's own `test/mlir/mliri-own/elements.mlir` holds both (CHECK lines by hand); controls `break-to-elements`,
+`break-expand-shape`, and at AOT `m2g-mutate-to-elements`. The third, f8E8M0FNU's NaN printed `inf` (truncf, mulf, divf and
+addf-f8E8M0FNU), is the pin's own print, not mliri's: printApFloat prints `APFloat(sem, bits).convertToDouble()` with `%lg`
+(APFloatWrappers.cpp:83-90); convertToDouble converts to IEEEdouble (APFloat.cpp:5979-5990); initFromIEEEAPInt gives a type
+without trailing significand bits the significand 1, its integer bit, its NaN (0xff) too; IEEEFloat::convert shifts it left by
+53 - 1 = 52 (APFloat.cpp:2522-2524) and keeps the category NaN, unquieted (`is_signaling` false: NanOnly); and
+convertIEEEFloatToAPInt (APFloat.cpp:3443 on) clears the integer bit, leaving the exponent all ones over a zero fraction: +inf's
+bits, which printf prints `inf` (read in the pin's llvm/lib/Support/APFloat.cpp). The op's definition makes a NaN and the pin's
+runtime prints inf: mliri's print unchanged (its toF64Bits says so since N2), the four rows out of S's `:mliri-bug` into a class of
+their own in test/mlir/divergences-synth.edn, `:pin-print` (kind `:by-design`, the evidence above, S2's report kept as
+`:reported`; next: S's generator expects the pin's `inf` in those lanes, or leaves them out as 633-S5 (a) does), so `:mliri-bug`
+holds no row (the coordinator gave track N S's files for that edit; proposed on the board 18:11:28Z and 18:44Z). Rejected: printing
+`nan` (S2's expectation from the definition): not what the pin's runner prints; the class `:pin-contradiction` (its rows are
+cases the generator does not write, none recorded). synth's AOT entry point (`bin/lib/repr-mlir/synth.bash`, S2's) prunes the
+shared cache with `aot_prune` (owner `aot-synth`) in place of its loop over its own `progs/`, which the shared cache left empty.
+
+**No host path in a record** (DECISION 633-N8 (h); the coordinator's landing blocker, D's find on the row, 2026-12-08T18:19:20Z).
+The AOT record's DIGEST hashed the run's stdout, and the runtime verification's programs print each failing op's location,
+`Location: loc("PATH":L:C)`, PATH the file as lit's `%s` gives it: the pinned sources' absolute path on the host
+(`$REPR_MLIR_SRC/llvm-project-23.1.5.src/mlir/test/...`, mliri's `rv-table` the same). 27 rows of `eval-aot-results.edn` (the
+runtime-verification files' runs) held the host's path through their digests: with another `REPR_MLIR_SRC` (a private extraction,
+another checkout, the clean run's `.tmp/gate-clean/SHA`) they differed. Now the digest is of the stdout with the sources'
+directory (as given, and canonical) written `@MLIR_TEST@` (`arbace.mlir.mliri/host-text`); the run itself keeps lit's path (its
+CHECK lines match `loc({{.*}})`). A check guards it: no run's output as digested, no row of eval's records (results and beside)
+and no row of the AOT record holds a host path (`host-leak`: the sources' directory as given or canonical, the checkout's), else
+the verb fails; its control `path-leak-subview` (test/mlir/controls-eval-aot.edn, kind `:path-leak`) requires the subject's
+stdout as run to hold the path and as digested not to. The other records whose text or digest comes from a run hold no host
+path: eval's results and beside (FileCheck's messages name the test relative to mlir/test), and, scanned for one, the runner's,
+translate's, import's, diag's and synth's records (synth's programs are named under the checkout, relative); one record does,
+directly, which is not mliri's: test/mlir/filecheck-results.edn's lit-self/missing-input-file.txt row (lit's exception names
+`.../worktrees/mlir-fc/.tmp/lit-filecheck/...`), reported. Rejected: running mliri on paths relative to the sources (lit's `%s` is
+absolute: the output would not be the runner's); a token in the record for each host (still the host's path in the run's file).
+
+### 11.1 Results
+
+2026-12-08, N8, each command one guarded process. The driver first in the dev module: the ArmSME files with SVL 128 as the
+default, 27 of 29 runs passing (vector-load-store.mlir#11 failing at its second tile, load-store-128-bit-tile.mlir#8 at
+memref.view), then at 256, 28 of 29 (633-N8 (b)). Then cold, before the merge (mliri changed, every program built again):
+`bin/repr-mlir eval --aot` 17:39:50Z to 17:49:07Z, 293 programs built, 445.9 s in all, mean 1.52 s, at most 2.83 s, peak RSS 347
+MiB, 0 failed; the programs' cache 1.8 GB. On 2cfd60c6a (mlir2-1208 92848aa8b merged; N8's work c008e3681):
+`bin/repr-mlir eval --record` 17:52:57Z to 17:53:58Z: 294 files, 294 read, **624 runs, 618 pass**, 6 fail; beside 294 of 294;
+floats 41 of 41; every non-pass in a class (`:target-intrinsics` 16 rows: 3 runs, load-store-128-bit-tile.mlir#8 and
+LLVMIR/CPU/X86's 2, and 13 files without a run; `:pipeline-representation`, `:undefined-contents`, `:transform-not-preserving`
+1 run each); 80 controls ok (N7's 76 and the four of §11). The rows that changed: the 16 ArmSME runs, fail to pass, and
+sme.mlir#9, new and passing. `bin/repr-mlir eval --aot --record` 17:54:06Z to 17:55:31Z (700 programs cached, none built):
+**624 runs at AOT, 618 pass, equal to eval**, every run's verdict, stdout digest and op counts eval's; 89 controls ok (71 of
+eval's that run at AOT, 18 of m2g's); the rows that changed: the 16 runs and sme.mlir#9, and ten passing rows whose digest or
+counts follow the SVL of 256 bits (outerproduct-f32.mlir and outerproduct-f64.mlir #11, #14, #17, #20 and tile-fill.mlir#1
+print 8 x 8 tiles, ssve.mlir#10 copies in half the steps). In the programs 26,444 ops in compiled regions over the runs, 26,306
+running their case compiled, 138 their own exec, all of them the runtime verification's wrappers but `llvm.inline_asm` 4 and
+`memref.view` 2 in failing runs (§11, 633-N8 (d)); N7's 312 held the sparse ops' 155 and `arm_sme.streaming_vl`'s 15. Plain
+again: eval 17:55:41Z to 17:56:40Z and eval --aot 17:56:40Z to 17:58:03Z, exit 0, every row as recorded. `--essential` (the
+list made again by its rule: 85 files, 160 runs, load-vertical.mlir, vector-load-store.mlir and sme.mlir added as control
+subjects) 17:58:15Z to 17:58:57Z, exit 0, 157 pass, 3 as eval, every one of the 89 controls run. `bin/repr-mlir eval m2g check`
+17:59:02Z to 17:59:08Z, exit 0: 464 cases, 0 refused, its 8 controls ok. `bin/repr-mlir synth eval` 17:59:08Z to 18:00:15Z,
+exit 0: 459 of 459 pass, as recorded, its 17 controls ok.
+
+The landing blocker (633-N8 (h)) and S2's two bugs, on f77014a2c with N8's 5edc18ef0: `bin/repr-mlir eval --record` 18:15:11Z
+to 18:16:06Z, 295 files, **625 runs, 619 pass** (elements.mlir#11 new and passing), 82 controls ok; `bin/repr-mlir eval --aot
+--record` 18:16:09Z to 18:25:44Z, cold (mliri changed): 295 programs built, 456.5 s in all, mean 1.55 s, at most 3.08 s, peak
+RSS 347 MiB; **625 runs at AOT, 619 pass, equal to eval**, 93 controls ok (`path-leak-subview` among them); the rows that
+changed: the 27 runtime-verification runs' digests (now of the host-free text) and elements.mlir#11, new. `bin/repr-mlir eval m2g
+check` exit 0, 465 cases. The proof that no record depends on the sources' place: eval --record (18:26:09Z to 18:26:58Z) on the
+shared tree (`.tmp/mlir/src`), its three records kept; a private extraction, `REPR_MLIR_SRC=.tmp/n/src bin/repr-mlir corpus src`
+in this worktree (the pin's SHA-256 and SHA-512 checked, 59 paths, 106 MB); eval --record (18:27:08Z to 18:27:57Z) and eval
+--aot --record (18:27:57Z to 18:29:16Z) on it: `eval-results.edn`, `eval-beside.edn` and `eval-aot-results.edn` byte for byte
+the shared tree's (`cmp`), the control's subject printing the private path and digesting none. Then on the shared tree
+`--essential` (86 files, 161 runs: elements.mlir added as a control's subject) 18:29:35Z to 18:30:19Z, exit 0, 158 pass, 3 as
+eval, 93 controls; plain eval --aot 18:30:19Z to 18:31:32Z, exit 0.
+
+S2's synthetic corpus on mlir2-1208 d59b4c229 merged (8c610acd1): `bin/repr-mlir synth eval` 18:45:32Z to 18:47:11Z, 566
+programs, **562 pass** (S2's record 560: vector-shape/elements.mlir and memref-views/collapse-expand.mlir now pass), the 4 others
+f8E8M0FNU's NaN lanes; `synth eval --record` 18:47:49Z to 18:49:11Z with them in `:pin-print`, `:mliri-bug` empty, 25 controls
+ok; `synth eval --aot --record` 18:49:16Z to 19:07:22Z, cold (mliri changed since S2's record): 570 programs built into the shared
+cache (owner `aot-synth`), 959.9 s in all, mean 1.68 s, at most 9.80 s, peak RSS 1,049 MiB; 562 of 566 pass, the 4 others
+`as-eval/pin-print`, ops in compiled regions 54,595, **none running its own exec** (vector.to_elements' 5 compiled), 18 controls
+ok; the rows that changed: elements.mlir and collapse-expand.mlir, both levels. Neither synth record holds a host path. The shared
+cache after both entry points' whole runs: 867 programs (297 eval's, 570 synth's), 5.2 GB.
