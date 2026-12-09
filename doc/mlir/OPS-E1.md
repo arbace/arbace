@@ -976,6 +976,27 @@ model turned off must fail against its subject's own reference, each with a chec
   custom parser rejects: expected errors either way); the verifier's side effect 190 (the class's 187, and `Linalg/invalid.mlir`
   #60, #97, #98, which the verifier rejects: nothing printed).
 
+**Combined with P5** (2026-12-09, the coordinator's RESUME: one writer of the oracle's records, classes and controls). On
+`mlir2-E1-ops`: `mlir2-1208` `9b3c69451` merged at `1382d8afa` (no file changed: its re-record after E1g is E1i's for those
+six rows), `040da55e8` (N9) at `ce7ac6b09`, and P5's final head `mlir2-P-print` `f4e8d4d25` at `b6f8cef4c`, resolved by whole
+marker lines: the class files P5's less E1i's four closed classes; the controls files the union (P5's `:broken` and `:record`,
+E1i's `:model-off`); `our-print` with P5's `g/*allow-unregistered*` binding and the held-ir stage; both control loops take the
+three kinds. One refinement of `held`: with `mlir-very-unsafe-disable-verifier-on-parsing` the verifier runs only in the
+printer's own verification (AsmPrinter.cpp:2094-2120, verifyOpAndAdjustFlags), which a generic print skips, so a generic print of
+such a section gets no verifier side effect (IR/print-unsafe-null-operand.mlir#0, the one case with the flag, has no Linalg op:
+it passes either way, by P5's `<<NULL VALUE>>`).
+- `oracle judge --record` and `--canonical --record` (07:47:35Z-07:50:14Z), then both plain (07:50:24Z-07:53:01Z, 67 s and
+  90 s, peak 1.80 GB): ok. Generic 5,980 pass, 0 fail, 1,543 expected-error; canonical 5,980 pass, 0 fail, 1,543
+  expected-error; 0 unclassed. Every control as it must: generic 38 (P4's 20, P5's 10 `:broken`, `:full-registry` on vcix#1
+  and 2 `:record`, E1i's 5), canonical 35 (P4's 15, P5's 12 `:broken` and 2 `:record`, E1i's 6). Against P5's records
+  (5,714 / 189 / 1,620 and 5,899 / 4 / 1,620): 189 and 4 rows `:fail` to `:pass` (E1i's classes), 77 `:expected-error` to
+  `:pass` in each (both reject by the resolution; the 78th, IR/invalid-unregistered.mlir#0, P5's already); against E1i's
+  alone (5,598 / 382 / 1,543 and 5,905 / 75 / 1,543): 382 and 75 `:fail` to `:pass` (P5's classes); no row worse either way.
+- On the combined tree (07:53:15Z-08:04:58Z, one guarded process): `print-check` 179 of 184, 5 refused, OK (P5's record:
+  print-unsafe-null-operand passes); `ops-test` 1,428 checks, 0 failing; `diag check --verify expects valid` (487 s, peak
+  2.59 GB) expects 1,947 pass, 119 fail, 3 refused, 654 left, valid 4,707 pass, 0 fail; `roundtrip` (128 s) core tier 8,808 pass,
+  533 expects-errors, 2 empty-entry-block, conversion 782 of 785, samples 10 of 10, ok: no row moves.
+
 **DECISION 633-E1-34 (the IR mlir-opt holds, a stage between the read and the print).** What mlir-opt prints is the IR after
 its parse and verifier, so the judges print that, made by the ports that model each stage, in MLIR's order. Options: (a) a stage
 of its own, `held-ir`, called by the judges (chosen): the reader's forms stay the text's, which the round trip, mode `:full`,
@@ -990,8 +1011,7 @@ implements OpAsmOpInterface (OpAsmParser's and AsmPrinter's `dyn_cast<OpAsmOpInt
 declares; the table lists the ops whose ODS declares the interface and leaves the dialect to C++. Option considered: keeping
 transform.foreach for its static method, which the user's record refutes (#0, #1).
 
-**Left.** P5's printer classes are untouched. The generic judge's 382 and the canonical judge's 75 failures are other tracks'
-classes. A generic op's `<{...}>` holding an inherent attribute of another kind fails mlir-opt's parse
+**Left.** Nothing of the oracle's text judges: combined with P5 neither has a failure. A generic op's `<{...}>` holding an inherent attribute of another kind fails mlir-opt's parse
 (`setPropertiesFromAttr`), K's `verify-properties-conversion` at the resolution: left as K has it.
 
 ## 23.1.7 against the pin
