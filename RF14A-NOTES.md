@@ -148,3 +148,14 @@ See "Log" at the end, newest last.
   warnings alone (`recur arg for primitive local`, `Reflection warning`: the compiled front prints none). A second equality.
 - 12:31 UTC: the timing queued (`HEAVY_MEM_GIB=40 heavy-lock .tmp/p1c/measure-comp.sh`; .tmp/p1c/run.out, threads.time), behind a
   gate build, javac's tool build and two repr-java jobs.
+- 14:15-16:35 UTC: **the timing**, threads' whole front compiled (`.tmp/p1c/measure-comp.sh` under `HEAVY_MEM_GIB=40 heavy-lock`,
+  admitted 14:15 after 1 h 44 m in the queue; RF11_GOMEMLIMIT 40960MiB, GOGC 200, RF11_PROCS 8, RF11_BATCH 1, the kit's copies with
+  core-attrs made afresh): exit 0, **2 h 19 m 22 s wall (8,362 s), 16,170 s user + 64 s system CPU (194%), peak RSS 33.8 GiB**
+  (35,403,616 kB). front.tsv: `own facts ... vtables 40/40; core's bodies from the pack 0, built natively 3258`;
+  `threads/threads.ours.ll` sha256 **163e8572e9af...**, byte for byte the Mac's evaluated run of queue 632b (2026-12-08, at
+  c084e662a, the callonce fix this branch holds through main): a third equality, on the whole front.
+- The references: the Mac's evaluated runs at 40960MiB and 8 procs, 632 (N 13) 1 h 53 m, 18,065 s user, 40.8 GB, and 632b (the same
+  code and output as this run) **2 h 11 m 33 s, 17,631 s user, 40.6 GB**; 12-07's 6 h 34 m (75,031 s user) at 7000MiB was GC-bound.
+  Against 632b: wall +6%, user CPU -8%, peak -17%, across two machines (the Mac VM's 8 cores against this host's EPYC 7763). On this
+  host, evaluated against compiled at one configuration, the samples gained 1.5x to 3.4x in wall (panics 418/178 s, intrinsics
+  1,535/1,008, unwind 358/207, core-attrs 2,000/589). threads' run is one batch process at 194% CPU, 2 h 18 m in build-run.
