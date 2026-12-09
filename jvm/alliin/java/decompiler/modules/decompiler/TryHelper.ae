@@ -1,0 +1,652 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/TryHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.code ExceptionHandler FullInstructionSequence JumpInstruction)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             IfExprent
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectGraph$ExprentIterator)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              CatchAllStatement
+                                              CatchStatement
+                                              DoStatement
+                                              DummyExitStatement
+                                              IfStatement
+                                              RootStatement
+                                              SequenceStatement
+                                              Statement)
+        '(decompiler.struct StructClass)
+        '(decompiler.util StatementIterator)
+        '(java.util ArrayList Arrays BitSet HashSet List Set))
+
+(defclass ^:public TryHelper
+  (method ^:public ^:static enhanceTryStats ^boolean [^RootStatement root ^StructClass cl]
+    (let [^:mutable ret (TryHelper/makeTryWithResourceRec cl root)]
+      (when ret (SequenceHelper/condenseSequences root))
+      (when (TryHelper/absorbCaughtExit root)
+        (SequenceHelper/condenseSequences root)
+        (set! ret true))
+      (when (TryHelper/mergeTrys root) (SequenceHelper/condenseSequences root) (set! ret true))
+      ret))
+
+  (method ^:public ^:static markFinallyContinues ^void [^RootStatement root]
+    (let [seq (.getInstructionSequence (.-mt root))]
+      (when (some? seq) (TryHelper/markFinallyContinues root seq nil))))
+
+  (method ^:private ^:static markFinallyContinues ^void [^Statement stat
+                                                         ^FullInstructionSequence seq
+                                                         ^Statement loop]
+    (let [^Statement inner (if (instance? DoStatement stat) stat loop)]
+      (for-each [^Statement st (.getStats stat)] (TryHelper/markFinallyContinues st seq inner))
+      (when-instance [^CatchAllStatement fin stat]
+        (when (.isFinally fin)
+          (when (some? loop)
+            (.setContinuesAfter fin (TryHelper/continuesAfterHandler seq fin loop)))))))
+
+  (method ^:private ^:static continuesAfterHandler ^boolean [^FullInstructionSequence seq
+                                                             ^Statement fin ^Statement loop]
+    (let [offsets (BitSet.)]
+      (.getOffset fin offsets)
+      (let [head (BitSet.)]
+        (.getOffset loop head)
+        (if (or (.isEmpty offsets) (.isEmpty head))
+            false
+            (let [start (cast Integer
+                              (.get (.offsetToIndex seq) (Integer/valueOf (.length offsets))))]
+              (if (nil? start)
+                  false
+                  (do
+                    (arbace.core/loop [^int i start]
+                                      (if (and (< i (.length seq))
+                                               (< i (unchecked-add-int start 4)))
+                                          (if (== (.-opcode (.getInstr seq i)) 191)
+                                              (let [next (unchecked-add-int i 1)]
+                                                (if (>= next (.length seq))
+                                                    (return false)
+                                                    (let [instr (.getInstr seq next)]
+                                                      (return
+                                                        (if-instance [^JumpInstruction jump instr]
+                                                          (if (or
+                                                                (== (.-opcode instr) 167)
+                                                                (== (.-opcode instr) 200))
+                                                              (==
+                                                                (.-startOffset
+                                                                  (.getInstr
+                                                                    seq
+                                                                    (.-destination jump)))
+                                                                (.nextSetBit head 0))
+                                                              false)
+                                                          false)))))
+                                              (recur (unchecked-inc-int i)))
+                                          nil))
+                    false)))))))
+
+  (method ^:public ^:static liftFinallyContinues ^boolean [^Statement stat]
+    (let [^:mutable ret false]
+      (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
+        (set! ret (let [a-1 ret b-2 (TryHelper/liftFinallyContinues st)] (or a-1 b-2))))
+      (when-instance [^CatchAllStatement fin stat]
+        (when (.isContinuesAfter fin)
+          (when-not (.hasAnySuccessor fin)
+            (let [last (TryHelper/lastChild (.getFirst fin))]
+              (when-instance [^IfStatement ifst last]
+                (when (some? (.getIfstat ifst))
+                  (let [branch (.getElsestat ifst)]
+                    (when (and (and (and (some? branch) (some? (.getExprents branch)))
+                                    (.isEmpty (.getExprents branch)))
+                               (.isEmpty (.getStats branch)))
+                      (let [^{:tag (List StatEdge)} succs (.getAllSuccessorEdges branch)]
+                        (when (and (and (== (.size succs) 1)
+                                        (== (.getType (cast StatEdge (.get succs 0))) 8))
+                                   (.-explicit (cast StatEdge (.get succs 0))))
+                          (let [edge (cast StatEdge (.get succs 0))]
+                            (.removeSuccessor branch edge)
+                            (.setSource edge fin)
+                            (.addSuccessor fin edge)
+                            (set! ret true))))))))))))
+      ret))
+
+  (method ^:private ^:static lastChild ^Statement [^Statement stat]
+    (let [^:mutable current stat]
+      (while (and (instance? SequenceStatement current) (not (.isEmpty (.getStats current))))
+        (set! current (cast Statement (.getLast (.getStats current)))))
+      current))
+
+  (method ^:public ^:static absorbHandlerTails ^boolean [^Statement stat]
+    (let [^:mutable ret false]
+      (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
+        (set! ret (let [a-3 ret b-4 (TryHelper/absorbHandlerTails st)] (or a-3 b-4))))
+      (when-instance [^CatchStatement catchStat stat]
+        (when-instance [^SequenceStatement parent (.getParent catchStat)]
+          (let [index (.getIndexByKey (.getStats parent) (Integer/valueOf (.-id catchStat)))]
+            (when (and (>= index 0) (< (unchecked-add-int index 1) (.size (.getStats parent))))
+              (let [next (cast Statement (.get (.getStats parent) (unchecked-add-int index 1)))
+                    handler (TryHelper/owningHandler catchStat next)]
+                (when (and (some? handler)
+                           (or (TryHelper/readsHandlerLocal handler next)
+                               (TryHelper/allocatesAboveHandler catchStat handler next)))
+                  (.removeWithKey (.getStats parent) (Integer/valueOf (.-id next)))
+                  (let [merged (SequenceStatement. (Arrays/asList (new Statement/1 [handler next])))]
+                    (.replaceStatement catchStat handler merged)
+                    (.setAllParent merged)
+                    (set! ret true))))))))
+      ret))
+
+  (method ^:public ^:static liftHandlerTails ^boolean [^Statement stat]
+    (let [^:mutable ret false]
+      (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
+        (set! ret (let [a-5 ret b-6 (TryHelper/liftHandlerTails st)] (or a-5 b-6))))
+      (when-instance [^CatchStatement catchStat stat]
+        (when (== (.size (.getStats catchStat)) 2)
+          (when (or (instance? CatchStatement (.get (.getStats catchStat) 1))
+                    (instance? CatchAllStatement (.get (.getStats catchStat) 1)))
+            (when (IfHelper/exitsAlways (.getFirst catchStat))
+              (let [nested (cast Statement (.get (.getStats catchStat) 1))
+                    empty (BasicBlockStatement/create)
+                    handler (SequenceStatement. (Arrays/asList (new Statement/1 [empty nested])))]
+                (.replaceStatement catchStat nested handler)
+                (.setAllParent handler)
+                (for-each [^StatEdge edge (^:diamond ArrayList. (.getAllSuccessorEdges handler))]
+                  (.removeSuccessor handler edge)
+                  (.setSource edge nested)
+                  (.addSuccessor nested edge))
+                (.addSuccessor empty (StatEdge. 1 empty nested)))))))
+      (when-instance [^CatchStatement catchStat stat]
+        (when (== (.size (.getStats catchStat)) 2)
+          (when-instance [^SequenceStatement handler (.get (.getStats catchStat) 1)]
+            (when (> (.size (.getStats handler)) 1)
+              (when (IfHelper/exitsAlways (.getFirst catchStat))
+                (let [^:mutable ^int start -1]
+                  (loop [^int i 0]
+                    (when (and (< i (.size (.getStats handler))) (< start 0))
+                      (let [candidate (cast Statement (.get (.getStats handler) i))]
+                        (if (and (and (TryHelper/containsHandler candidate)
+                                      (not (.isLabeled candidate)))
+                                 (TryHelper/reusesHandlerSlot catchStat handler candidate))
+                            (do (set! start i) (recur (unchecked-inc-int i)))
+                            (recur (unchecked-inc-int i))))))
+                  (when (>= start 0)
+                    (let [^{:tag (List Statement)} tails (^:diamond ArrayList.
+                                                           (.subList
+                                                             (.getStats handler)
+                                                             start
+                                                             (.size (.getStats handler))))]
+                      (for-each [^Statement tail tails]
+                        (when (or (.isLabeled tail) (TryHelper/readsHandlerLocal handler tail))
+                          (return ret)))
+                      (for-each [^Statement tail tails]
+                        (.removeWithKey (.getStats handler) (Integer/valueOf (.-id tail))))
+                      (if (.isEmpty (.getStats handler))
+                          (let [empty (BasicBlockStatement/create)]
+                            (.addWithKey (.getStats handler) empty (Integer/valueOf (.-id empty)))
+                            (.setParent empty handler)
+                            (.setFirst handler empty)
+                            (.addSuccessor empty
+                                           (StatEdge. 1 empty (cast Statement (.get tails 0)))))
+                          (.setFirst handler (cast Statement (.get (.getStats handler) 0))))
+                      (let [^:mutable parent (.getParent catchStat)]
+                        (when-not (instance? SequenceStatement parent)
+                          (let [merged (SequenceStatement.
+                                         (Arrays/asList (new CatchStatement/1 [catchStat])))]
+                            (.replaceStatement parent catchStat merged)
+                            (.setAllParent merged)
+                            (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                        (.getAllSuccessorEdges merged))]
+                              (.removeSuccessor merged edge)
+                              (.setSource edge catchStat)
+                              (.addSuccessor catchStat edge))
+                            (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                        (.getAllPredecessorEdges merged))]
+                              (.removeSuccessor (.getSource edge) edge)
+                              (.setDestination edge catchStat)
+                              (.addSuccessor (.getSource edge) edge))
+                            (set! parent merged)))
+                        (let [sequence (cast SequenceStatement parent)
+                              index (.getIndexByKey
+                                      (.getStats sequence)
+                                      (Integer/valueOf (.-id catchStat)))]
+                          (loop [^int i 0]
+                            (when (< i (.size tails))
+                              (.addWithKeyAndIndex
+                                (.getStats sequence)
+                                (unchecked-add-int (unchecked-add-int index 1) i)
+                                (cast Statement (.get tails i))
+                                (Integer/valueOf (.-id (cast Statement (.get tails i)))))
+                              (.setParent (cast Statement (.get tails i)) sequence)
+                              (recur (unchecked-inc-int i))))
+                          (set! ret true)))))))))))
+      ret))
+
+  (method ^:private ^:static containsHandler ^boolean [^Statement stat]
+    (if (or (instance? CatchStatement stat) (instance? CatchAllStatement stat))
+        true
+        (do
+          (for-each [^Statement st (.getStats stat)]
+            (when (TryHelper/containsHandler st) (return true)))
+          false)))
+
+  (method ^:private ^:static reusesHandlerSlot ^boolean [^CatchStatement catchStat
+                                                         ^Statement handler ^Statement tail]
+    (let [slot (TryHelper/handlerSlot catchStat handler)]
+      (and (>= slot 0) (== (TryHelper/firstStoreAtOrAbove catchStat tail slot) slot))))
+
+  (method ^:public ^:static handlerSlot ^int [^CatchStatement catchStat ^Statement handler]
+    (let [root (.getTopParent catchStat)
+          ^FullInstructionSequence seq (when (some? root) (.getInstructionSequence (.-mt root)))
+          handlerRange (.getStartEndRange handler)
+          tryRange (.getStartEndRange catchStat)]
+      (if (or (or (or (nil? seq) (nil? handlerRange)) (nil? tryRange)) (< (.-start handlerRange) 0))
+          -1
+          (let [^:mutable ^int target -1]
+            (for-each [^ExceptionHandler entry (.getHandlers (.exceptionTable seq))]
+              (let [offset (.-startOffset (.getInstr seq (.handler entry)))]
+                (when (and (and (<= offset (.-start handlerRange)) (>= offset (.-start tryRange)))
+                           (> offset target))
+                  (set! target offset))))
+            (let [^Integer index (when-not (< target 0)
+                                   (cast Integer
+                                         (.get (.offsetToIndex seq) (Integer/valueOf target))))]
+              (if (nil? index)
+                  -1
+                  (let [first (.getInstr seq index)]
+                    (cond
+                      (== (.-opcode first) 58) (.operand first 0)
+                      (and (>= (.-opcode first) 75) (<= (.-opcode first) 78))
+                        (unchecked-subtract-int (.-opcode first) 75)
+                      :else -1))))))))
+
+  (method ^:private ^:static firstStoreAtOrAbove ^int [^CatchStatement catchStat ^Statement next
+                                                       ^int slot]
+    (let [root (.getTopParent catchStat)
+          ^FullInstructionSequence seq (when (some? root) (.getInstructionSequence (.-mt root)))
+          nextRange (.getStartEndRange next)]
+      (if (or (or (nil? seq) (nil? nextRange)) (< (.-start nextRange) 0))
+          -1
+          (do
+            (loop [^int i 0]
+              (when (< i (.length seq))
+                (let [instr (.getInstr seq i)]
+                  (if (and (>= (.-startOffset instr) (.-start nextRange))
+                           (<= (.-startOffset instr) (.-end nextRange)))
+                      (let [^:mutable ^int stored -1]
+                        (cond
+                          (and (>= (.-opcode instr) 54) (<= (.-opcode instr) 58))
+                            (set! stored (.operand instr 0))
+                          (and (>= (.-opcode instr) 59) (<= (.-opcode instr) 78))
+                            (set! stored
+                                  (unchecked-remainder-int
+                                    (unchecked-subtract-int (.-opcode instr) 59)
+                                    4)))
+                        (if (>= stored slot) (return stored) (recur (unchecked-inc-int i))))
+                      (recur (unchecked-inc-int i))))))
+            -1))))
+
+  (method ^:private ^:static owningHandler ^Statement [^CatchStatement catchStat ^Statement next]
+    (when-not (or (.isLabeled next) (.isEmpty (.getAllPredecessorEdges next)))
+      (let [^:mutable ^Statement owner nil
+            ^:mutable inner false]
+        (for-each [^StatEdge edge (.getAllPredecessorEdges next)]
+          (let [source (.getSource edge)]
+            (when-not (identical? source catchStat)
+              (when (and (not (== (.getType edge) 1)) (not (== (.getType edge) 4))) (return nil))
+              (let [^:mutable ^Statement handler nil]
+                (loop [^int i 1]
+                  (if (< i (.size (.getStats catchStat)))
+                      (if (.containsStatement (cast Statement (.get (.getStats catchStat) i))
+                                              source)
+                          (do
+                            (set! handler (cast Statement (.get (.getStats catchStat) i)))
+                            (recur (unchecked-inc-int i)))
+                          (recur (unchecked-inc-int i)))
+                      nil))
+                (when (or (nil? handler) (and (some? owner) (not (identical? owner handler))))
+                  (return nil))
+                (set! owner handler)
+                (set! inner true)))))
+        (when (and (and inner (not (.containsStatement (.getFirst catchStat) next)))
+                   (not (TryHelper/reaches (.getFirst catchStat) next)))
+          owner))))
+
+  (method ^:private ^:static readsHandlerLocal ^boolean [^Statement handler ^Statement next]
+    (let [^{:tag (Set Integer)} declared (^:diamond HashSet.)]
+      (StatementIterator/iterate
+        handler
+        (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+          (if-instance [^VarExprent var exprent]
+            (if (.isDefinition var)
+                (.add declared (Integer/valueOf (.getIndex var)))
+                (when-instance [^AssignmentExprent assignment exprent]
+                  (when-instance [^VarExprent var (.getLeft assignment)]
+                    (when (or (.isDefinition var)
+                              (and (not (.containsStatement next handler))
+                                   (not (TryHelper/assignedInside next (.getIndex var)))))
+                      (.add declared (Integer/valueOf (.getIndex var)))))))
+            (when-instance [^AssignmentExprent assignment exprent]
+              (when-instance [^VarExprent var (.getLeft assignment)]
+                (when (or (.isDefinition var)
+                          (and (not (.containsStatement next handler))
+                               (not (TryHelper/assignedInside next (.getIndex var)))))
+                  (.add declared (Integer/valueOf (.getIndex var)))))))
+          0))
+      (let [catchStat (cast CatchStatement (.getParent handler))
+            position (.getIndexByKey (.getStats catchStat) (Integer/valueOf (.-id handler)))]
+        (when (and (> position 0)
+                   (< (unchecked-subtract-int position 1) (.size (.getVars catchStat))))
+          (.add
+            declared
+            (Integer/valueOf
+              (.getIndex (cast VarExprent
+                               (.get (.getVars catchStat) (unchecked-subtract-int position 1)))))))
+        (let [reads (new boolean/1 1)]
+          (StatementIterator/iterate next
+                                     (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                       (when-instance [^VarExprent var exprent]
+                                         (when (.contains
+                                                 declared
+                                                 (Integer/valueOf (.getIndex var)))
+                                           (aset reads 0 true)))
+                                       0))
+          (aget reads 0)))))
+
+  (method ^:private ^:static assignedInside ^boolean [^Statement stat ^int index]
+    (let [found (new boolean/1 1)]
+      (StatementIterator/iterate stat
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                   (when-instance [^AssignmentExprent assignment exprent]
+                                     (when-instance [^VarExprent var (.getLeft assignment)]
+                                       (when (== (.getIndex var) index) (aset found 0 true))))
+                                   0))
+      (aget found 0)))
+
+  (method ^:private ^:static allocatesAboveHandler ^boolean [^CatchStatement catchStat
+                                                             ^Statement handler ^Statement next]
+    (let [slot (TryHelper/handlerSlot catchStat handler)]
+      (and (>= slot 0) (> (TryHelper/firstStoreAtOrAbove catchStat next slot) slot))))
+
+  (method ^:private ^:static reaches ^boolean [^Statement from ^Statement target]
+    (for-each [^StatEdge edge (.getAllSuccessorEdges from)]
+      (when (identical? (.getDestination edge) target) (return true)))
+    (for-each [^Statement st (.getStats from)] (when (TryHelper/reaches st target) (return true)))
+    false)
+
+  (method ^:private ^:static makeTryWithResourceRec ^boolean [^StructClass cl ^Statement stat]
+    (let [^:mutable ret false]
+      (if (.hasNewTryWithResources (.getVersion cl))
+          (if-instance [^CatchStatement trySt stat]
+            (when (TryWithResourcesProcessor/makeTryWithResourceJ11 trySt) (set! ret true))
+            (when-instance [^CatchAllStatement trySt stat]
+              (when (.isFinally trySt)
+                (when (TryWithResourcesProcessor/makeTryWithResource trySt) (set! ret true)))))
+          (when-instance [^CatchAllStatement trySt stat]
+            (when (.isFinally trySt)
+              (when (TryWithResourcesProcessor/makeTryWithResource trySt) (set! ret true)))))
+      (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
+        (when (TryHelper/makeTryWithResourceRec cl st) (set! ret true)))
+      ret))
+
+  (method ^:private ^:static mergeTrys ^boolean [^Statement root]
+    (let [^:mutable ret false]
+      (when (and (instance? CatchStatement root) (TryHelper/mergeTry (cast CatchStatement root)))
+        (set! ret true))
+      (for-each [^Statement stat (^:diamond ArrayList. (.getStats root))]
+        (set! ret (let [a-7 ret b-8 (TryHelper/mergeTrys stat)] (or a-7 b-8))))
+      ret))
+
+  (method ^:private ^:static mergeTry ^boolean [^CatchStatement stat]
+    (if (.isEmpty (.getStats stat))
+        false
+        (let [^:mutable inner (cast Statement (.get (.getStats stat) 0))
+              ^{:tag (Set StatEdge)} edges (^:diamond HashSet.)]
+          (TryWithResourcesProcessor/findEdgesLeaving stat inner edges)
+          (let [^:mutable ^Statement parent stat]
+            (when (and (instance? SequenceStatement inner) (.isEmpty edges))
+              (when-not (== (.size (.getStats inner)) 1) (return false))
+              (set! parent inner)
+              (set! inner (cast Statement (.get (.getStats inner) 0))))
+            (when (instance? CatchStatement inner)
+              (let [^{:tag (List Exprent)} resources (.getResources (cast CatchStatement inner))]
+                (when (and (not (.isEmpty resources)) (== (.size (.getStats inner)) 1))
+                  (.addAll (.getResources stat) resources)
+                  (.addAll (.getVarDefinitions stat) (.getVarDefinitions inner))
+                  (let [innerBlock (cast Statement (.get (.getStats inner) 0))
+                        ^{:tag (List StatEdge)} innerEdges (.getAllSuccessorEdges inner)]
+                    (for-each [^StatEdge succ (.getAllSuccessorEdges innerBlock)]
+                      (let [^:mutable found false]
+                        (for-each [^StatEdge innerEdge innerEdges]
+                          (when (identical? (.getDestination succ) (.getDestination innerEdge))
+                            (set! found true)
+                            (break)))
+                        (when found (.removeSuccessor innerBlock succ))))
+                    (.replaceStatement parent inner innerBlock)
+                    (return true)))))
+            false))))
+
+  (method ^:public ^:static pullExitIntoTry ^boolean [^Statement stat]
+    (let [^:mutable ret false]
+      (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
+        (set! ret (let [a-9 ret b-10 (TryHelper/pullExitIntoTry st)] (or a-9 b-10))))
+      (when-instance [^CatchAllStatement fin stat]
+        (when (.isFinally fin)
+          (when-instance [^SequenceStatement body (.getParent fin)]
+            (when (>= (.size (.getStats body)) 2)
+              (let [index (.getIndexByKey (.getStats body) (Integer/valueOf (.-id fin)))
+                    tail (cast Statement (.getLast (.getStats body)))]
+                (when (and (and (and (>= index 0)
+                                     (== (unchecked-add-int index 2) (.size (.getStats body))))
+                                (TryHelper/exitsMethod tail))
+                           (TryHelper/insideTry tail fin))
+                  (let [last (TryHelper/lastChild (.getFirst fin))
+                        fall (TryHelper/fallThroughTo fin tail)]
+                    (when-instance [^IfStatement ifst last]
+                      (when (some? fall)
+                        (let [^Statement branch (if (some? (.getElsestat ifst))
+                                                    (.getElsestat ifst)
+                                                    (.getIfstat ifst))]
+                          (when (or (nil? branch) (TryHelper/emptyJump branch))
+                            (let [negate (nil? (.getElsestat ifst))
+                                  ^StatEdge jump (if (nil? branch)
+                                                     (.getIfEdge ifst)
+                                                     (.getFirstSuccessor branch))
+                                  ^{:tag (List StatEdge)} after (.getAllSuccessorEdges ifst)]
+                              (when (and (TryHelper/leaves jump fin)
+                                         (if negate
+                                             (and
+                                               (== (.size after) 1)
+                                               (identical?
+                                                 (.getDestination (cast StatEdge (.get after 0)))
+                                                 tail))
+                                             (.isEmpty after)))
+                                (.removeSuccessor fin fall)
+                                (.removeWithKey (.getStats body) (Integer/valueOf (.-id tail)))
+                                (if (nil? branch)
+                                    (.removeSuccessor (.getFirst ifst) jump)
+                                    (do
+                                      (.removeSuccessor branch jump)
+                                      (.removeWithKey
+                                        (.getStats ifst)
+                                        (Integer/valueOf (.-id branch)))))
+                                (.setSource jump fin)
+                                (when (TryHelper/fallsOutOf fin jump)
+                                  (set! (.-explicit jump) false)
+                                  (set! (.-labeled jump) false))
+                                (.addSuccessor fin jump)
+                                (if negate
+                                    (do
+                                      (when (some? branch)
+                                        (.removeSuccessor (.getFirst ifst) (.getIfEdge ifst)))
+                                      (.removeSuccessor ifst (cast StatEdge (.get after 0)))
+                                      (.setIfstat ifst nil)
+                                      (.setIfEdge ifst nil)
+                                      (.setNegated ifst (not (.isNegated ifst)))
+                                      (.set (.getHeadexprentList ifst)
+                                            0
+                                            (TryHelper/negated (.getHeadexprent ifst)))
+                                      (.addWithKey
+                                        (.getStats ifst)
+                                        tail
+                                        (Integer/valueOf (.-id tail)))
+                                      (.setIfstat ifst tail)
+                                      (let [taken (StatEdge. 1 (.getFirst ifst) tail)]
+                                        (.setIfEdge ifst taken)
+                                        (.addSuccessor (.getFirst ifst) taken)))
+                                    (let [keep (.getIfstat ifst)]
+                                      (set! (.-iftype ifst) 0)
+                                      (.setElsestat ifst nil)
+                                      (.removeSuccessor (.getFirst ifst) (.getElseEdge ifst))
+                                      (.setElseEdge ifst nil)
+                                      (let [merged (SequenceStatement.
+                                                     (Arrays/asList (new Statement/1 [keep tail])))]
+                                        (.replaceStatement ifst keep merged)
+                                        (.setAllParent merged))))
+                                (.setAllParent ifst)
+                                (.setAllParent body)
+                                (set! ret true))))))))))))))
+      ret))
+
+  (method ^:private ^:static negated ^IfExprent [^IfExprent head]
+    (let [copy (.negateIf (cast IfExprent (.copy head)))
+          simple (SecondaryFunctionsHelper/propagateBoolNot (.getCondition copy))]
+      (when (some? simple) (.setCondition copy simple))
+      copy))
+
+  (method ^:private ^:static fallsOutOf ^boolean [^Statement fin ^StatEdge jump]
+    (let [^Statement target (cond
+                              (some? (.-closure jump)) (.-closure jump)
+                              (== (.getType jump) 8) (.getDestination jump))
+          ^:mutable current fin]
+      (while (and (some? current) (not (identical? current target)))
+        (let [parent (.getParent current)]
+          (when (or (or (nil? parent) (.isEmpty (.getStats parent)))
+                    (not (identical? (.getLast (.getStats parent)) current)))
+            (return false))
+          (set! current parent)))
+      (identical? current target)))
+
+  (method ^:public ^:static absorbCaughtExit ^boolean [^Statement stat]
+    (let [^:mutable ret false]
+      (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
+        (set! ret (let [a-11 ret b-12 (TryHelper/absorbCaughtExit st)] (or a-11 b-12))))
+      (when-instance [^CatchAllStatement fin stat]
+        (when (.isFinally fin)
+          (when-instance [^SequenceStatement body (.getParent fin)]
+            (when-instance [^CatchStatement catchStat (.getFirst fin)]
+              (let [index (.getIndexByKey (.getStats body) (Integer/valueOf (.-id fin)))]
+                (when (and (>= index 0) (== (unchecked-add-int index 2) (.size (.getStats body))))
+                  (let [tail (cast Statement (.getLast (.getStats body)))]
+                    (when (and (and (TryHelper/voidExit tail) (not (.isLabeled tail)))
+                               (.isEmpty (.getLabelEdges tail)))
+                      (let [handler (TryHelper/caughtExitHandler catchStat fin tail)]
+                        (when (and (some? handler) (TryHelper/handlerWroteExit fin handler))
+                          (for-each [^StatEdge fall (^:diamond ArrayList.
+                                                      (.getAllSuccessorEdges fin))]
+                            (when (identical? (.getDestination fall) tail)
+                              (.removeSuccessor fin fall)))
+                          (.removeWithKey (.getStats body) (Integer/valueOf (.-id tail)))
+                          (let [merged (SequenceStatement.
+                                         (Arrays/asList (new Statement/1 [handler tail])))]
+                            (.replaceStatement catchStat handler merged)
+                            (.setAllParent merged)
+                            (set! ret true))))))))))))
+      ret))
+
+  (method ^:private ^:static voidExit ^boolean [^Statement stat]
+    (let [^{:tag (List Exprent)} exprents (.getExprents stat)]
+      (if (or (not (TryHelper/exitsMethod stat)) (not (== (.size exprents) 1)))
+          false
+          (if-instance [^ExitExprent exit (.get exprents 0)]
+            (and (identical? (.getExitType exit) ExitExprent$Type/RETURN) (nil? (.getValue exit)))
+            false))))
+
+  (method ^:private ^:static handlerWroteExit ^boolean [^CatchAllStatement fin ^Statement handler]
+    (let [root (.getTopParent fin)
+          ^FullInstructionSequence seq (when-not (or (nil? root) (nil? (.-mt root)))
+                                         (.getInstructionSequence (.-mt root)))
+          ^Integer start (when (some? seq) (TryHelper/handlerIndex seq handler))]
+      (if (nil? start)
+          false
+          (let [^:mutable ^int to -1
+                ^:mutable ^int target -1]
+            (for-each [^ExceptionHandler range (.getHandlers (.exceptionTable seq))]
+              (when (and (and (nil? (.exceptionClass range)) (== (.from range) start))
+                         (or (< to 0) (< (.to range) to)))
+                (set! to (.to range))
+                (set! target (.handler range))))
+            (if (or (< to 0) (<= target to))
+                false
+                (let [^:mutable stop target]
+                  (for-each [^ExceptionHandler range (.getHandlers (.exceptionTable seq))]
+                    (when (and (> (.from range) to) (< (.from range) stop))
+                      (set! stop (.from range))))
+                  (if (or (<= stop to) (> stop (.length seq)))
+                      false
+                      (let [opcode (.-opcode (.getInstr seq (unchecked-subtract-int stop 1)))]
+                        (and (>= opcode 172) (<= opcode 177))))))))))
+
+  (method ^:private ^:static handlerIndex ^Integer [^FullInstructionSequence seq ^Statement handler]
+    (let [block (.getBlock (.getBasichead handler))]
+      (when-not (or (== (.size block) 0) (not (== (.-opcode (.getInstruction block 0)) 58)))
+        (let [^int offset (.getOldOffset block 0)]
+          (when-not (< offset 0)
+            (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset))))))))
+
+  (method ^:private ^:static caughtExitHandler ^Statement [^CatchStatement catchStat ^Statement fin
+                                                           ^Statement tail]
+    (let [^:mutable ^Statement owner nil]
+      (for-each [^StatEdge edge (.getAllPredecessorEdges tail)]
+        (let [source (.getSource edge)]
+          (when-not (and (identical? source fin) (== (.getType edge) 1))
+            (when (and (not (== (.getType edge) 1)) (not (== (.getType edge) 4))) (return nil))
+            (let [^:mutable ^Statement handler nil]
+              (loop [^int i 1]
+                (if (< i (.size (.getStats catchStat)))
+                    (if (.containsStatement (cast Statement (.get (.getStats catchStat) i)) source)
+                        (do
+                          (set! handler (cast Statement (.get (.getStats catchStat) i)))
+                          (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i)))
+                    nil))
+              (when (or (nil? handler) (and (some? owner) (not (identical? owner handler))))
+                (return nil))
+              (set! owner handler)))))
+      (when (and (and (some? owner) (not (.containsStatement (.getFirst catchStat) tail)))
+                 (not (TryHelper/reaches (.getFirst catchStat) tail)))
+        owner)))
+
+  (method ^:private ^:static emptyJump ^boolean [^Statement branch]
+    (and (and (and (some? (.getExprents branch)) (.isEmpty (.getExprents branch)))
+              (.isEmpty (.getStats branch)))
+         (== (.size (.getAllSuccessorEdges branch)) 1)))
+
+  (method ^:private ^:static leaves ^boolean [^StatEdge jump ^Statement fin]
+    (and (and (and (and (some? jump) (or (== (.getType jump) 4) (== (.getType jump) 8)))
+                   (.-explicit jump))
+              (not (.containsStatement fin (.getDestination jump))))
+         (not (identical? (.getDestination jump) fin))))
+
+  (method ^:private ^:static fallThroughTo ^StatEdge [^Statement fin ^Statement tail]
+    (let [^:mutable ^StatEdge fall nil]
+      (for-each [^StatEdge edge (.getAllPredecessorEdges tail)]
+        (cond
+          (and (identical? (.getSource edge) fin) (== (.getType edge) 1)) (set! fall edge)
+          (or (not (== (.getType edge) 4)) (not (.containsStatement fin (.getSource edge))))
+            (return nil)))
+      fall))
+
+  (method ^:private ^:static exitsMethod ^boolean [^Statement stat]
+    (let [^{:tag (List StatEdge)} succs (.getAllSuccessorEdges stat)]
+      (and (and (and (and (instance? BasicBlockStatement stat) (some? (.getExprents stat)))
+                     (not (.isEmpty (.getExprents stat))))
+                (== (.size succs) 1))
+           (instance? DummyExitStatement (.getDestination (cast StatEdge (.get succs 0)))))))
+
+  (method ^:private ^:static insideTry ^boolean [^Statement tail ^Statement fin]
+    (let [own (BitSet.)]
+      (.getOffset tail own)
+      (let [range (BitSet.)]
+        (.getOffset fin range)
+        (and (and (not (.isEmpty own)) (not (.isEmpty range)))
+             (< (.nextSetBit own 0) (.length range)))))))

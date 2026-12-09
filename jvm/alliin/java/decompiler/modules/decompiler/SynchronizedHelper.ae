@@ -1,0 +1,239 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/SynchronizedHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ConstExprent
+                                             ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             InvocationExprent
+                                             MonitorExprent
+                                             VarExprent
+                                             YieldExprent)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              CatchAllStatement
+                                              CatchStatement
+                                              RootStatement
+                                              SequenceStatement
+                                              Statement
+                                              SynchronizedStatement)
+        '(decompiler.modules.decompiler.vars VarProcessor)
+        '(decompiler.struct.attr StructLocalVariableTableAttribute
+                                 StructLocalVariableTableAttribute$LocalVariable)
+        '(decompiler.struct.gen VarType)
+        '(decompiler.struct.gen.generics GenericType)
+        '(java.util ArrayList BitSet))
+
+(defclass ^:public ^:final SynchronizedHelper
+  (method ^:public ^:static cleanSynchronizedVar ^boolean [^Statement stat]
+    (let [^:mutable res false]
+      (for-each [^Statement st (.getStats stat)]
+        (set! res (let [a-1 res b-2 (SynchronizedHelper/cleanSynchronizedVar st)] (or a-1 b-2))))
+      (when-instance [^SynchronizedStatement sync stat]
+        (when (instance? MonitorExprent (.get (.getHeadexprentList sync) 0))
+          (let [mon (cast MonitorExprent (.get (.getHeadexprentList sync) 0))]
+            (for-each [^Exprent e (.getExprents (.getFirst sync))]
+              (when-instance [^AssignmentExprent ass e]
+                (when (instance? VarExprent (.getLeft ass))
+                  (let [var (cast VarExprent (.getLeft ass))]
+                    (when (and (.equals var (.getValue mon))
+                               (not (.isVarReferenced
+                                      var
+                                      (.getParent stat)
+                                      (new VarExprent/1 [(cast VarExprent (.getValue mon))]))))
+                      (.remove (.getExprents (.getFirst sync)) e)
+                      (.addBytecodeOffsets mon (.-bytecode (.getValue mon)))
+                      (.replaceExprent mon (.getValue mon) (.getRight ass))
+                      (set! res true)
+                      (break))
+                    (when (and (.equals (.getRight ass) (.getValue mon))
+                               (not (.isVarReferenced var (.getParent stat) (new VarExprent/1 []))))
+                      (.remove (.getExprents (.getFirst sync)) e)
+                      (set! res true)
+                      (break)))))))))
+      res))
+
+  (method ^:public ^:static sinkReturnIntoSynchronized ^boolean [^RootStatement root ^Statement stat]
+    (let [^:mutable res false]
+      (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
+        (set! res
+              (let [a-3 res
+                    b-4 (SynchronizedHelper/sinkReturnIntoSynchronized root st)]
+                (or a-3 b-4))))
+      (when (instance? SequenceStatement stat)
+        (loop [^int i (unchecked-subtract-int (.size (.getStats stat)) 2)]
+          (if (>= i 0)
+              (if (SynchronizedHelper/sinkOne root stat i)
+                  (do (set! res true) (recur (unchecked-dec-int i)))
+                  (recur (unchecked-dec-int i)))
+              nil)))
+      res))
+
+  (method ^:private ^:static sinkOne ^boolean [^RootStatement root ^Statement seq ^int index]
+    (let [body (cast Statement (.get (.getStats seq) index))
+          after (cast Statement (.get (.getStats seq) (unchecked-add-int index 1)))]
+      (if (or (or (or (and (and (not (instance? SynchronizedStatement body))
+                                (not (instance? CatchStatement body)))
+                           (not (instance? CatchAllStatement body)))
+                      (not (instance? BasicBlockStatement after)))
+                  (not (== (.size (.getExprents after)) 1)))
+              (not (.isEmpty (.getVarDefinitions after))))
+          false
+          (let [result (cast Exprent (.get (.getExprents after) 0))
+                ^VarExprent returned (if-instance [^ExitExprent exit result]
+                                       (if (identical? (.getExitType exit) ExitExprent$Type/RETURN)
+                                           (if-instance [^VarExprent exitValue (.getValue exit)]
+                                             exitValue
+                                             (when-instance [^YieldExprent yielded result]
+                                               (when-instance [^VarExprent yieldValue (.getContent
+                                                                                        yielded)]
+                                                 yieldValue)))
+                                           (when-instance [^YieldExprent yielded result]
+                                             (when-instance [^VarExprent yieldValue (.getContent
+                                                                                      yielded)]
+                                               yieldValue)))
+                                       (when-instance [^YieldExprent yielded result]
+                                         (when-instance [^VarExprent yieldValue (.getContent
+                                                                                  yielded)]
+                                           yieldValue)))]
+            (if (nil? returned)
+                false
+                (let [^:mutable ^Statement var16 (if-instance [^SynchronizedStatement sync body]
+                                                   (.getBody sync)
+                                                   (.getFirst body))]
+                  (while (and (some? var16) (nil? (.getExprents var16)))
+                    (if (or (instance? CatchStatement var16) (instance? CatchAllStatement var16))
+                        (set! var16 (.getFirst var16))
+                        (set! var16
+                              (when-not (.isEmpty (.getStats var16))
+                                (cast Statement (.getLast (.getStats var16)))))))
+                  (if (or (or (nil? var16) (.isEmpty (.getExprents var16)))
+                          (> (.size (.getAllSuccessorEdges var16)) 1))
+                      false
+                      (do
+                        (for-each [^StatEdge edge (.getAllPredecessorEdges after)]
+                          (for-each [^Statement child (.getStats body)]
+                            (when (and (not (.containsStatement child var16))
+                                       (.containsStatement child (.getSource edge)))
+                              (return false))))
+                        (for-each [^StatEdge edge (.getAllSuccessorEdges var16)]
+                          (when-not (identical? (.getDestination edge) after) (return false)))
+                        (let [last (cast Exprent
+                                         (.get (.getExprents var16)
+                                               (unchecked-subtract-int
+                                                 (.size (.getExprents var16))
+                                                 1)))]
+                          (if-instance [^AssignmentExprent assign last]
+                            (if (nil? (.getCondType assign))
+                                (if-instance [^VarExprent target (.getLeft assign)]
+                                  (if (.equals (.getVarVersionPair target)
+                                               (.getVarVersionPair returned))
+                                      (if (and (SynchronizedHelper/compilerTemporary
+                                                 root
+                                                 target
+                                                 (.-bytecode returned))
+                                               (not
+                                                 (.isVarReferenced
+                                                   returned
+                                                   root
+                                                   (new VarExprent/1 [target]))))
+                                          (let [^:mutable ^Exprent sunk nil]
+                                            (if-instance [^ExitExprent exit result]
+                                              (set!
+                                                sunk
+                                                (ExitExprent.
+                                                  ExitExprent$Type/RETURN
+                                                  (.getRight assign)
+                                                  (.getRetType exit)
+                                                  (.-bytecode exit)
+                                                  (.getMethodDescriptor exit)))
+                                              (do
+                                                (set!
+                                                  sunk
+                                                  (YieldExprent.
+                                                    (.getRight assign)
+                                                    (.getExprType result)))
+                                                (.addBytecodeOffsets sunk (.-bytecode result))))
+                                            (.addBytecodeOffsets sunk (.-bytecode assign))
+                                            (.set
+                                              (.getExprents var16)
+                                              (unchecked-subtract-int
+                                                (.size (.getExprents var16))
+                                                1)
+                                              sunk)
+                                            (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                                        (.getAllSuccessorEdges
+                                                                          var16))]
+                                              (.removeSuccessor var16 edge))
+                                            (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                                        (.getAllSuccessorEdges
+                                                                          after))]
+                                              (.removeSuccessor after edge)
+                                              (.addSuccessor
+                                                var16
+                                                (StatEdge.
+                                                  (.getType edge)
+                                                  var16
+                                                  (.getDestination edge)
+                                                  (.-closure edge))))
+                                            (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                                        (.getAllPredecessorEdges
+                                                                          after))]
+                                              (.removeSuccessor (.getSource edge) edge))
+                                            (.removeWithKey
+                                              (.getStats seq)
+                                              (Integer/valueOf (.-id after)))
+                                            true)
+                                          false)
+                                      false)
+                                  false)
+                                false)
+                            false))))))))))
+
+  (method ^:private ^:static compilerTemporary ^boolean [^RootStatement root ^VarExprent var
+                                                         ^BitSet reads]
+    (let [^StructLocalVariableTableAttribute lvt (when (some? (.-mt root))
+                                                   (.getLocalVariableAttr (.-mt root)))
+          processor (cast VarProcessor
+                          (DecompilerContext/getContextProperty
+                            DecompilerContext/CURRENT_VAR_PROCESSOR))
+          ^Integer slot (when (some? processor) (.getVarOriginalIndex processor (.getIndex var)))]
+      (if (or (nil? lvt) (nil? slot))
+          false
+          (do
+            (for-each [^StructLocalVariableTableAttribute$LocalVariable entry (.toList
+                                                                                (.getVariables lvt))]
+              (when-not (not (== (.-var (.getVersion entry)) slot))
+                (when (or (nil? reads) (.isEmpty reads)) (return false))
+                (loop [^int offset (.nextSetBit reads 0)]
+                  (if (>= offset 0)
+                      (if (and (>= offset (.getStart entry)) (< offset (.getEnd entry)))
+                          (return false)
+                          (recur (.nextSetBit reads (unchecked-add-int offset 1))))
+                      nil))))
+            true))))
+
+  (method ^:public ^:static insertSink ^boolean [^RootStatement root ^VarProcessor varProcessor
+                                                 ^Statement stat]
+    (let [^:mutable res false]
+      (for-each [^Statement st (.getStats stat)]
+        (set! res
+              (let [a-5 res b-6 (SynchronizedHelper/insertSink root varProcessor st)] (or a-5 b-6))))
+      (when (instance? SynchronizedStatement stat)
+        (let [mon (cast MonitorExprent (.getHeadexprent (cast SynchronizedStatement stat)))
+              value (.getValue mon)]
+          (if (or (or (not (instance? ConstExprent value))
+                      (identical? (.getConstType (cast ConstExprent value)) VarType/VARTYPE_STRING))
+                  (instance? GenericType (.getConstType (cast ConstExprent value))))
+              (when-instance [^InvocationExprent inv value]
+                (when (.isBoxingCall inv) (.markUsingBoxingResult inv)))
+              (let [var (.getCounterAndIncrement (DecompilerContext/getCounterContainer) 2)
+                    varEx (VarExprent. var VarType/VARTYPE_OBJECT varProcessor)]
+                (.setVarType varProcessor (.getVarVersionPair varEx) VarType/VARTYPE_OBJECT)
+                (let [assign (AssignmentExprent. varEx value nil)]
+                  (.replaceExprent mon value assign)
+                  (.addBytecodeOffsets assign (.-bytecode value))
+                  (.addComment root "$AL: Added assignment to ensure synchronized validity"))))))
+      res)))

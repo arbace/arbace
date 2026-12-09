@@ -1,0 +1,71 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/code/interpreter/StackDepths.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.code.interpreter)
+
+(import '(decompiler.code ExceptionHandler
+                          FullInstructionSequence
+                          JumpInstruction
+                          SwitchInstruction)
+        '(decompiler.struct StructClass StructMethod)
+        '(decompiler.struct.gen CodeType DataPoint VarType)
+        '(java.util ArrayDeque Deque HashMap Map))
+
+(defclass ^:public ^:final StackDepths
+  (method ^:public ^:static of ^{:tag (Map Integer Integer)} [^StructClass cl ^StructMethod mt
+                                                              ^FullInstructionSequence seq
+                                                              ^boolean after]
+    (let [^{:tag (Map Integer Integer)} depths (^:diamond HashMap.)]
+      (if (or (nil? seq) (.isEmpty seq))
+          depths
+          (let [count (.length seq)
+                seen (new boolean/1 count)
+                pending (new DataPoint/1 count)
+                ^{:tag (Deque Integer)} work (^:diamond ArrayDeque.)]
+            (aset pending 0 (DataPoint/getInitialDataPoint cl mt))
+            (.push work (Integer/valueOf 0))
+            (for-each [^ExceptionHandler handler (.getHandlers (.exceptionTable seq))]
+              (let [at (.handler handler)]
+                (when (and (and (>= at 0) (< at count)) (nil? (aget pending at)))
+                  (let [caught (DataPoint.)]
+                    (.push (.getStack caught) (VarType. CodeType/OBJECT 0 "java/lang/Throwable"))
+                    (aset pending at caught)
+                    (.push work (Integer/valueOf at))))))
+            (while (not (.isEmpty work))
+              (let [^:mutable i (.intValue (cast Integer (.pop work)))
+                    data (aget pending i)]
+                (aset pending i nil)
+                (while (and (and (some? data) (< i count)) (not (aget seen i)))
+                  (aset seen i true)
+                  (let [instr (.getInstr seq i)]
+                    (when-not after
+                      (.put depths
+                            (Integer/valueOf (.-startOffset instr))
+                            (Integer/valueOf (.size (.getStack data)))))
+                    (try
+                      (InstructionImpact/stepTypes data instr (.getPool cl))
+                      (catch RuntimeException var12 (return (^:diamond HashMap.))))
+                    (when after
+                      (.put depths
+                            (Integer/valueOf (.-startOffset instr))
+                            (Integer/valueOf (.size (.getStack data)))))
+                    (if-instance [^JumpInstruction jump instr]
+                      (StackDepths/seed pending seen work count (.-destination jump) data)
+                      (when-instance [^SwitchInstruction branch instr]
+                        (StackDepths/seed pending
+                                          seen
+                                          work
+                                          count
+                                          (.getDefaultDestination branch)
+                                          data)
+                        (for-each [^int at (.getDestinations branch)]
+                          (StackDepths/seed pending seen work count at data))))
+                    (when-not (.canFallThrough instr) (break))
+                    (set! i (unchecked-inc-int i))))))
+            depths))))
+
+  (method ^:private ^:static seed ^void [^DataPoint/1 pending ^boolean/1 seen
+                                         ^{:tag (Deque Integer)} work ^int count ^int at
+                                         ^DataPoint data]
+    (when (and (and (and (>= at 0) (< at count)) (not (aget seen at))) (nil? (aget pending at)))
+      (aset pending at (.copy data))
+      (.push work (Integer/valueOf at)))))

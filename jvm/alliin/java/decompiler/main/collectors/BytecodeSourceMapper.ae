@@ -1,0 +1,125 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/collectors/BytecodeSourceMapper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main.collectors)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.util TextBuffer)
+        '(java.util ArrayList
+                    Collections
+                    HashMap
+                    LinkedHashMap
+                    List
+                    Map
+                    Map$Entry
+                    Set
+                    TreeMap
+                    TreeSet)
+        '(java.util.function Function))
+
+(defclass ^:public BytecodeSourceMapper
+  (field ^:private ^int offset_total)
+
+  (field ^:private ^:final ^{:tag (Map String (Map String (Map Integer Integer)))} mapping
+    (^:diamond LinkedHashMap.))
+
+  (field ^:private ^:final ^{:tag (Map Integer Integer)} linesMapping (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Set Integer)} unmappedLines (^:diamond TreeSet.))
+
+  (method ^:public addMapping ^void [this ^String className ^String methodName ^int bytecodeOffset
+                                     ^int sourceLine]
+    (let [^{:tag (Map String (Map Integer Integer))} class_mapping (cast
+                                                                     Map
+                                                                     (.computeIfAbsent
+                                                                       (.-mapping this)
+                                                                       className
+                                                                       (lambda Function ^Map [^String k]
+                                                                         (^:diamond LinkedHashMap.))))
+          ^{:tag (Map Integer Integer)} method_mapping (cast
+                                                         Map
+                                                         (.computeIfAbsent
+                                                           class_mapping
+                                                           methodName
+                                                           (lambda Function ^Map [^String k]
+                                                             (^:diamond HashMap.))))]
+      (.putIfAbsent method_mapping (Integer/valueOf bytecodeOffset) (Integer/valueOf sourceLine))))
+
+  (method ^:public addTracer ^void [this ^String className ^String methodName
+                                    ^BytecodeMappingTracer tracer]
+    (for-each [^{:tag (Map$Entry Integer Integer)} entry (.entrySet (.getMapping tracer))]
+      (.addMapping this
+                   className
+                   methodName
+                   (.intValue (cast Integer (.getKey entry)))
+                   (.intValue (cast Integer (.getValue entry)))))
+    (.putAll (.-linesMapping this) (.getOriginalLinesMapping tracer))
+    (.addAll (.-unmappedLines this) (.getUnmappedLines tracer)))
+
+  (method ^:public dumpMapping ^void [this ^TextBuffer buffer ^boolean offsetsToHex]
+    (when (or (not (.isEmpty (.-mapping this))) (not (.isEmpty (.-linesMapping this))))
+      (let [lineSeparator (DecompilerContext/getNewLineSeparator)]
+        (for-each [^{:tag (Map$Entry String (Map String (Map Integer Integer)))} class_entry
+                     (.entrySet (.-mapping this))]
+          (let [^{:tag (Map String (Map Integer Integer))} class_mapping (cast
+                                                                           Map
+                                                                           (.getValue class_entry))]
+            (.append buffer
+                     (java-str "class '" (cast String (.getKey class_entry)) "' {" lineSeparator))
+            (let [^:mutable is_first_method true]
+              (for-each [^{:tag (Map$Entry String (Map Integer Integer))} method_entry (.entrySet
+                                                                                         class_mapping)]
+                (let [^{:tag (Map Integer Integer)} method_mapping (cast
+                                                                     Map
+                                                                     (.getValue method_entry))]
+                  (when-not is_first_method (.appendLineSeparator buffer))
+                  (.append (.appendIndent buffer 1)
+                           (java-str "method '"
+                                     (cast String (.getKey method_entry))
+                                     "' {"
+                                     lineSeparator))
+                  (let [^{:tag (List Integer)} lstBytecodeOffsets (^:diamond ArrayList.
+                                                                    (.keySet method_mapping))]
+                    (Collections/sort lstBytecodeOffsets)
+                    (for-each [^int offset lstBytecodeOffsets]
+                      (let [line (cast Integer (.get method_mapping (Integer/valueOf offset)))
+                            ^String strOffset (if offsetsToHex
+                                                  (Integer/toHexString offset)
+                                                  (.toString line))]
+                        (.append (.appendIndent (.append (.appendIndent buffer 2) strOffset) 2)
+                                 (java-str (unchecked-add-int line (.-offset_total this))
+                                           lineSeparator))))
+                    (.appendLineSeparator (.append (.appendIndent buffer 1) "}"))
+                    (set! is_first_method false))))
+              (.appendLineSeparator (.appendLineSeparator (.append buffer "}"))))))
+        (.appendLineSeparator (.append buffer "Lines mapping:"))
+        (let [^{:tag (Map Integer Integer)} sorted (^:diamond TreeMap. (.-linesMapping this))]
+          (for-each [^{:tag (Map$Entry Integer Integer)} entry (.entrySet sorted)]
+            (.appendLineSeparator
+              (.append (.append (.append buffer (.intValue (cast Integer (.getKey entry)))) " <-> ")
+                       (unchecked-add-int
+                         (unchecked-add-int (.intValue (cast Integer (.getValue entry)))
+                                            (.-offset_total this))
+                         1))))
+          (when-not (.isEmpty (.-unmappedLines this))
+            (.appendLineSeparator (.append buffer "Not mapped:"))
+            (for-each [^int line (.-unmappedLines this)]
+              (when-not (.containsKey (.-linesMapping this) (Integer/valueOf line))
+                (.appendLineSeparator (.append buffer line)))))))))
+
+  (method ^:public addTotalOffset ^void [this ^int offset_total]
+    (set! (.-offset_total this) (unchecked-add-int (.-offset_total this) offset_total)))
+
+  (method ^:public getOriginalLinesMapping ^int/1 [this]
+    (let [res (new int/1 (unchecked-multiply-int (.size (.-linesMapping this)) 2))
+          ^:mutable ^int i 0]
+      (for-each [^{:tag (Map$Entry Integer Integer)} entry (.entrySet (.-linesMapping this))]
+        (aset res i (.intValue (cast Integer (.getKey entry))))
+        (.remove (.-unmappedLines this) (.getKey entry))
+        (aset res
+              (unchecked-add-int i 1)
+              (unchecked-add-int
+                (unchecked-add-int (.intValue (cast Integer (.getValue entry)))
+                                   (.-offset_total this))
+                1))
+        (set! i (unchecked-add-int i 2)))
+      res)))

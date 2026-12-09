@@ -1,0 +1,124 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/decompose/DominatorTreeExceptionFilter.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.decompose)
+
+(import '(decompiler.modules.decompiler StatEdge)
+        '(decompiler.modules.decompiler.stats Statement)
+        '(decompiler.util.collections VBStyleCollection)
+        '(java.util HashMap LinkedHashMap LinkedHashSet List Map Map$Entry Set)
+        '(java.util.function Function Predicate))
+
+(defclass ^:public DominatorTreeExceptionFilter
+  (field ^:private ^:final ^Statement statement)
+
+  (field ^:private ^:final ^{:tag (Map Integer (Set Integer))} mapTreeBranches
+    (^:diamond LinkedHashMap.))
+
+  (field ^:private ^:final ^{:tag (Map Integer (Set Integer))} mapExceptionRanges
+    (^:diamond LinkedHashMap.))
+
+  (field ^:private ^{:tag (Map Integer Integer)} mapExceptionDoms (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map Integer (Map Integer Integer))} mapExceptionRangeUniqueExit
+    (^:diamond HashMap.))
+
+  (field ^:private ^DominatorEngine domEngine)
+
+  (constructor ^:public [this ^Statement statement]
+    (set! (.-statement this) statement))
+
+  (method ^:public initialize ^void [this]
+    (set! (.-domEngine this) (DominatorEngine. (.-statement this)))
+    (.initialize (.-domEngine this))
+    (.buildDominatorTree this)
+    (.buildExceptionRanges this)
+    (.buildFilter this (Integer/valueOf (.-id (.getFirst (.-statement this)))))
+    (.clear (.-mapTreeBranches this))
+    (.clear (.-mapExceptionRanges this)))
+
+  (method ^:public acceptStatementPair ^boolean [this ^Integer head ^Integer exit]
+    (let [^{:tag (Map Integer Integer)} filter (cast
+                                                 Map
+                                                 (.get (.-mapExceptionRangeUniqueExit this) head))]
+      (for-each [^{:tag (Map$Entry Integer Integer)} entry (.entrySet filter)]
+        (when-not (.equals head (.get (.-mapExceptionDoms this) (.getKey entry)))
+          (let [filterExit (cast Integer (.getValue entry))]
+            (when (or (== filterExit -1) (not (.equals filterExit exit))) (return false)))))
+      true))
+
+  (method ^:private buildDominatorTree ^void [this]
+    (let [^{:tag (VBStyleCollection Integer Integer)} orderedIDoms (.getOrderedIDoms
+                                                                     (.-domEngine this))
+          ^{:tag (List Integer)} lstKeys (.getLstKeys orderedIDoms)]
+      (loop [^int index (unchecked-subtract-int (.size lstKeys) 1)]
+        (when (>= index 0)
+          (let [key (cast Integer (.get lstKeys index))
+                idom (cast Integer (.get orderedIDoms index))]
+            (.add (cast Set
+                        (.computeIfAbsent (.-mapTreeBranches this)
+                                          idom
+                                          (lambda Function ^Set [^Integer k]
+                                            (^:diamond LinkedHashSet.))))
+                  key)
+            (recur (unchecked-dec-int index)))))
+      (let [firstid (Integer/valueOf (.-id (.getFirst (.-statement this))))]
+        (.remove (cast Set (.get (.-mapTreeBranches this) firstid)) firstid))))
+
+  (method ^:private buildExceptionRanges ^void [this]
+    (for-each [^Statement stat (.getStats (.-statement this))]
+      (let [^{:tag (List StatEdge)} edges (.getPredecessorEdges stat 2)]
+        (.removeIf edges (lambda Predicate ^boolean [^StatEdge e] (nil? (.getExceptions e))))
+        (when-not (.isEmpty edges)
+          (let [^{:tag (Set Integer)} set (^:diamond LinkedHashSet.)]
+            (for-each [^StatEdge st edges] (.add set (Integer/valueOf (.-id (.getSource st)))))
+            (.put (.-mapExceptionRanges this) (Integer/valueOf (.-id stat)) set)))))
+    (set! (.-mapExceptionDoms this)
+          (.buildExceptionDoms this (Integer/valueOf (.-id (.getFirst (.-statement this)))))))
+
+  (method ^:private buildExceptionDoms ^{:tag (Map Integer Integer)} [this ^Integer id]
+    (let [^{:tag (Map Integer Integer)} map (^:diamond HashMap.)
+          ^{:tag (Set Integer)} children (cast Set (.get (.-mapTreeBranches this) id))]
+      (when (some? children)
+        (for-each [^int childid children]
+          (let [^{:tag (Map Integer Integer)} mapChild (.buildExceptionDoms
+                                                         this
+                                                         (Integer/valueOf childid))]
+            (for-each [^int handler (.keySet mapChild)]
+              (.put map
+                    (Integer/valueOf handler)
+                    ^Integer (if (.containsKey map (Integer/valueOf handler))
+                                 id
+                                 (cast Integer (.get mapChild (Integer/valueOf handler)))))))))
+      (for-each [^{:tag (Map$Entry Integer (Set Integer))} entry (.entrySet
+                                                                   (.-mapExceptionRanges this))]
+        (when (.contains (cast Set (.getValue entry)) id)
+          (.put map (cast Integer (.getKey entry)) id)))
+      map))
+
+  (method ^:private buildFilter ^void [this ^Integer id]
+    (let [^{:tag (Map Integer Integer)} map (^:diamond HashMap.)
+          ^{:tag (Set Integer)} children (cast Set (.get (.-mapTreeBranches this) id))]
+      (when (some? children)
+        (for-each [^Integer childid children]
+          (.buildFilter this childid)
+          (let [^{:tag (Map Integer Integer)} mapChild (cast
+                                                         Map
+                                                         (.get
+                                                           (.-mapExceptionRangeUniqueExit this)
+                                                           childid))]
+            (for-each [^{:tag (Map$Entry Integer (Set Integer))} entry (.entrySet
+                                                                         (.-mapExceptionRanges this))]
+              (let [handler (cast Integer (.getKey entry))
+                    ^{:tag (Set Integer)} range (cast Set (.getValue entry))]
+                (when (.contains range id)
+                  (let [^:mutable ^Integer exit nil]
+                    (if (.contains range childid)
+                        (if (.containsKey map handler)
+                            (set! exit (Integer/valueOf -1))
+                            (set! exit (cast Integer (.get mapChild handler))))
+                        (set! exit childid))
+                    (when (some? exit) (.put map handler exit)))))))))
+      (.put (.-mapExceptionRangeUniqueExit this) id map)))
+
+  (method ^:public getDomEngine ^DominatorEngine [this]
+    (.-domEngine this)))

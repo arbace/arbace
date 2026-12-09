@@ -1,0 +1,897 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/InitializerProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.main ClassesProcessor$ClassNode
+                          ClassesProcessor$ClassNode$Type
+                          DecompilerContext)
+        '(decompiler.main.decompiler CancelationManager$CanceledException)
+        '(decompiler.main.extern IAlliinLogger$Severity)
+        '(decompiler.main.rels ClassWrapper MethodWrapper)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ConstExprent
+                                             ExprUtil
+                                             Exprent
+                                             FieldExprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             InvocationExprent
+                                             NewExprent
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectGraph$ExprentIterator)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              IfStatement
+                                              RootStatement
+                                              SequenceStatement
+                                              Statement
+                                              Statements)
+        '(decompiler.modules.decompiler.vars VarVersionPair)
+        '(decompiler.struct StructClass StructField StructMethod)
+        '(decompiler.struct.attr StructEnclosingMethodAttribute StructGeneralAttribute)
+        '(decompiler.struct.gen CodeType MethodDescriptor VarType)
+        '(decompiler.util InterpreterUtil StatementIterator)
+        '(decompiler.util.collections VBStyleCollection)
+        '(java.util ArrayList Arrays BitSet HashMap HashSet Iterator LinkedList List Map Set))
+
+(defclass ^:public ^:final InitializerProcessor
+  (method ^:public ^:static extractInitializers ^void [^ClassWrapper wrapper]
+    (let [method (.getMethodWrapper wrapper "<clinit>" "()V")]
+      (try
+        (when (and (some? method) (some? (.-root method)))
+          (InitializerProcessor/extractStaticInitializers wrapper method))
+        (catch CancelationManager$CanceledException e (throw e))
+        (catch OutOfMemoryError oom (throw oom))
+        (catch Throwable t
+          (let [mt (.-methodStruct method)
+                message (java-str "Method "
+                                  (.getName mt)
+                                  " "
+                                  (.getDescriptor mt)
+                                  " in class "
+                                  (.-qualifiedName (.getClassStruct wrapper))
+                                  " couldn't be written.")]
+            (.writeMessage (DecompilerContext/getLogger) message IAlliinLogger$Severity/WARN t)
+            (set! (.-decompileError method) t))))
+      (InitializerProcessor/extractDynamicInitializers wrapper)
+      (InitializerProcessor/liftConstructor wrapper)
+      (when (DecompilerContext/getOption "hide-empty-super")
+        (InitializerProcessor/hideEmptySuper wrapper))
+      (InitializerProcessor/markInstanceInitializer wrapper)))
+
+  (method ^:private ^:static markInstanceInitializer ^void [^ClassWrapper wrapper]
+    (let [cl (.getClassStruct wrapper)
+          node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                           (.-qualifiedName cl)))]
+      (when-not (or (or (or (nil? node)
+                            (not (identical? (.-type node) ClassesProcessor$ClassNode$Type/MEMBER)))
+                        (nil? (.-parent node)))
+                    (.hasModifier cl 8))
+        (let [^:mutable ^MethodWrapper init nil]
+          (for-each [^MethodWrapper method (.getMethods wrapper)]
+            (when (.equals "<init>" (.getName (.-methodStruct method)))
+              (when (some? init) (return))
+              (set! init method)))
+          (when-not (or (or (nil? init) (nil? (.-root init)))
+                        (not (== (bit-and-int (.getAccessFlags (.-methodStruct init)) 7)
+                                 (bit-and-int (.-access node) 7))))
+            (when-not (or (or (some? (.getAttribute
+                                       (.-methodStruct init)
+                                       StructGeneralAttribute/ATTRIBUTE_EXCEPTIONS))
+                              (some? (.getAttribute
+                                       (.-methodStruct init)
+                                       StructGeneralAttribute/ATTRIBUTE_SIGNATURE)))
+                          (some? (.getAttribute
+                                   (.-methodStruct init)
+                                   StructGeneralAttribute/ATTRIBUTE_RUNTIME_VISIBLE_ANNOTATIONS)))
+              (when-not (not (== (.getIndexByKey
+                                   (.getMethods cl)
+                                   (InterpreterUtil/makeUniqueKey
+                                     "<init>"
+                                     (.getDescriptor (.-methodStruct init))))
+                                 0))
+                (let [md (MethodDescriptor/parseDescriptor (.getDescriptor (.-methodStruct init)))]
+                  (when-not (or (or (or (not (== (alength (.-params md)) 1))
+                                        (not (identical?
+                                               (.-type (aget (.-params md) 0))
+                                               CodeType/OBJECT)))
+                                    (not (== (.-arrayDim (aget (.-params md) 0)) 0)))
+                                (not (.equals (.-qualifiedName (.-classStruct (.-parent node)))
+                                              (.-value (aget (.-params md) 0)))))
+                    (let [firstData (Statements/findFirstData (.-root init))]
+                      (when (some? firstData)
+                        (let [^{:tag (List Exprent)} lstExprents (.getExprents firstData)]
+                          (when-not (.isEmpty lstExprents)
+                            (when-instance [^InvocationExprent invExpr (.get lstExprents 0)]
+                              (when (Statements/isInvocationInitConstructor
+                                      invExpr
+                                      init
+                                      wrapper
+                                      false)
+                                (return))))
+                          (let [method init
+                                reads (new boolean/1 2)]
+                            (.iterateExprentsDeep
+                              (.getOrBuildGraph method)
+                              (lambda DirectGraph$ExprentIterator ^int [^Exprent expr]
+                                (when-instance [^VarExprent var expr]
+                                  (when-not (== (.getIndex var) 0)
+                                    (when (some? (.-bytecode var))
+                                      (let [name (.getVarName
+                                                   (.-varproc method)
+                                                   (VarVersionPair. var))]
+                                        (when (and (some? name) (.endsWith name ".this"))
+                                          (aset reads
+                                                (if (== (.cardinality (.-bytecode var)) 1) 1 0)
+                                                true))))))
+                                0))
+                            (when (and (aget reads 0) (not (aget reads 1)))
+                              (set! (.-isInstanceInitializer method) true)))))))))))))))
+
+  (method ^:private ^:static liftConstructor ^void [^ClassWrapper wrapper]
+    (for-each [^MethodWrapper method (.getMethods wrapper)]
+      (when (and (.equals "<init>" (.getName (.-methodStruct method))) (some? (.-root method)))
+        (let [firstData (Statements/findFirstData (.-root method))]
+          (when (nil? firstData) (return))
+          (let [^:mutable ^int index 0
+                ^{:tag (List Exprent)} lstExprents (.getExprents firstData)]
+            (for-each [^Exprent exprent lstExprents]
+              (let [^:mutable ^int action 0]
+                (if-instance [^AssignmentExprent assignExpr exprent]
+                  (when (and (instance? FieldExprent (.getLeft assignExpr))
+                             (instance? VarExprent (.getRight assignExpr)))
+                    (let [fExpr (cast FieldExprent (.getLeft assignExpr))]
+                      (when (.equals (.getClassname fExpr)
+                                     (.-qualifiedName (.getClassStruct wrapper)))
+                        (let [structField (.getField
+                                            (.getClassStruct wrapper)
+                                            (.getName fExpr)
+                                            (.-descriptorString (.getDescriptor fExpr)))]
+                          (when (and (and (some? structField) (.hasModifier structField 16))
+                                     (.hasModifier structField 4096))
+                            (set! action 1))))))
+                  (when (and (and (> index 0) (instance? InvocationExprent exprent))
+                             (Statements/isInvocationInitConstructor
+                               (cast InvocationExprent exprent)
+                               method
+                               wrapper
+                               true))
+                    (.add lstExprents 0 (cast Exprent (.remove lstExprents index)))
+                    (set! action 2)))
+                (when-not (== action 1) (break))
+                (set! index (unchecked-inc-int index)))))))))
+
+  (method ^:private ^:static naturalOuterArguments ^boolean [^InvocationExprent invExpr
+                                                             ^{:tag (List VarVersionPair)} mask]
+    (if (nil? mask)
+        true
+        (let [^{:tag (List Exprent)} params (.getLstParameters invExpr)]
+          (loop [^int i 0]
+            (if (and (< i (.size mask)) (< i (.size params)))
+                (if (some? (.get mask i))
+                    (let [param (cast Exprent (.get params i))]
+                      (when-instance [^FieldExprent field param]
+                        (when-not (.startsWith (.getName field) "this$") (return false)))
+                      (if (and (not (instance? VarExprent param))
+                               (not (instance? FieldExprent param)))
+                          (return false)
+                          (recur (unchecked-inc-int i))))
+                    (recur (unchecked-inc-int i)))
+                nil))
+          true)))
+
+  (method ^:private ^:static hideEmptySuper ^void [^ClassWrapper wrapper]
+    (for-each [^MethodWrapper method (.getMethods wrapper)]
+      (when (and (.equals "<init>" (.getName (.-methodStruct method))) (some? (.-root method)))
+        (let [^Statement firstData (.getBasichead (.-root method))]
+          (when (or (nil? firstData) (.isEmpty (.getExprents firstData))) (return))
+          (let [exprent (cast Exprent (.get (.getExprents firstData) 0))]
+            (when-instance [^InvocationExprent invExpr exprent]
+              (when (Statements/isInvocationInitConstructor invExpr method wrapper false)
+                (let [^{:tag (List VarVersionPair)} mask (ExprUtil/getSyntheticParametersMask
+                                                           (.getClassname invExpr)
+                                                           (.getStringDescriptor invExpr)
+                                                           (.size (.getLstParameters invExpr)))
+                      ^:mutable hideSuper true]
+                  (loop [^int i 0]
+                    (if (< i (alength (.-params (.getDescriptor invExpr))))
+                        (if (or (nil? mask) (nil? (.get mask i)))
+                            (let [type (aget (.-params (.getDescriptor invExpr)) i)]
+                              (when (identical? (.-type type) CodeType/OBJECT)
+                                (let [node (cast
+                                             ClassesProcessor$ClassNode
+                                             (.get
+                                               (.getMapRootClasses
+                                                 (DecompilerContext/getClassProcessor))
+                                               (.-value type)))]
+                                  (when (and (some? node)
+                                             (or
+                                               (identical?
+                                                 (.-type node)
+                                                 ClassesProcessor$ClassNode$Type/ANONYMOUS)
+                                               (not (== (bit-and-int (.-access node) 4096) 0))))
+                                    (break))))
+                              (set! hideSuper false))
+                            (recur (unchecked-inc-int i)))
+                        nil))
+                  (when (and (and hideSuper
+                                  (not (NewExprent/writesLibraryQualifier
+                                         (.getClassname invExpr)
+                                         (.getLstParameters invExpr))))
+                             (InitializerProcessor/naturalOuterArguments invExpr mask))
+                    (^[int] List/.remove (.getExprents firstData) 0))))))))))
+
+  (method ^:public ^:static hideInitalizers ^void [^ClassWrapper wrapper]
+    (for-each [^MethodWrapper method (.getMethods wrapper)]
+      (let [mt (.-methodStruct method)
+            name (.getName mt)
+            desc (.getDescriptor mt)]
+        (when (and (.isSynthetic mt) (.equals "<init>" name))
+          (let [md (MethodDescriptor/parseDescriptor desc)]
+            (when (> (alength (.-params md)) 0)
+              (let [type (aget (.-params md) (unchecked-subtract-int (alength (.-params md)) 1))]
+                (when (identical? (.-type type) CodeType/OBJECT)
+                  (let [node (cast ClassesProcessor$ClassNode
+                                   (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                         (.-value type)))]
+                    (when (and (some? node)
+                               (or (identical? (.-type node)
+                                               ClassesProcessor$ClassNode$Type/ANONYMOUS)
+                                   (not (== (bit-and-int (.-access node) 4096) 0))))
+                      (.add (.getHiddenMembers wrapper) (InterpreterUtil/makeUniqueKey name desc))))))))))))
+
+  (method ^:public ^:static markStaticBlocks ^boolean [^RootStatement root]
+    (if (or (or (or (nil? root) (nil? (.-mt root)))
+                (not (.equals "<clinit>" (.getName (.-mt root)))))
+            (nil? (.getLocalVariableAttr (.-mt root))))
+        false
+        (if-instance [^SequenceStatement seq (.getFirst root)]
+          (if (< (.size (.getStats seq)) 2)
+              false
+              (let [^:mutable changed false
+                    ^{:tag (List Statement)} stats (.getStats seq)
+                    above (BitSet.)]
+                (.getOffset (cast Statement (.get stats 0)) above)
+                (loop [^int i 1]
+                  (when (< i (.size stats))
+                    (let [own (BitSet.)]
+                      (.getOffset (cast Statement (.get stats i)) own)
+                      (let [^int start (if (.isEmpty above) -1 (.nextSetBit own (.length above)))]
+                        (when (and (>= start 0) (InitializerProcessor/closesAbove stats i start))
+                          (.add (.getStaticBlockStarts seq)
+                                (Integer/valueOf (.-id (cast Statement (.get stats i)))))
+                          (set! changed true))
+                        (.or above own)
+                        (recur (unchecked-inc-int i))))))
+                changed))
+          false)))
+
+  (method ^:private ^:static closesAbove ^boolean [^{:tag (List Statement)} stats ^int index
+                                                   ^int offset]
+    (loop [^int i 0]
+      (when (< i index)
+        (let [^{:tag (List Exprent)} level (^:diamond ArrayList.
+                                             (.getVarDefinitions (cast Statement (.get stats i))))]
+          (InitializerProcessor/addLevelExprents (cast Statement (.get stats i)) level)
+          (when (some? (.getFirst (cast Statement (.get stats i))))
+            (InitializerProcessor/addLevelExprents
+              (.getFirst (cast Statement (.get stats i)))
+              level))
+          (for-each [^Exprent exprent level]
+            (when-instance [^AssignmentExprent assignment exprent]
+              (when-instance [^VarExprent var (.getLeft assignment)]
+                (when (.isDefinition var)
+                  (when (some? (.getLVT var))
+                    (when (== (.getEnd (.getLVT var)) offset) (return true)))))))
+          (recur (unchecked-inc-int i)))))
+    false)
+
+  (method ^:private ^:static addLevelExprents ^void [^Statement stat ^{:tag (List Exprent)} out]
+    (when (some? (.getExprents stat)) (.addAll out (.getExprents stat))))
+
+  (method ^:public ^:static staticBlockAnchor ^int [^StructClass cl]
+    (let [^{:tag (VBStyleCollection StructMethod String)} methods (.getMethods cl)
+          ^:mutable ^int position -1]
+      (loop [^int i 0]
+        (if (< i (.size methods))
+            (if (.startsWith (.getName (cast StructMethod (.get methods i))) "lambda$static$")
+                (do
+                  (when (>= position 0) (return -1))
+                  (set! position i)
+                  (recur (unchecked-inc-int i)))
+                (recur (unchecked-inc-int i)))
+            nil))
+      (if (< position 0)
+          -1
+          (let [^:mutable ^int before -1
+                ^:mutable ^int after -1]
+            (loop [^int i 0]
+              (when (< i (.size methods))
+                (let [name (.getName (cast StructMethod (.get methods i)))]
+                  (if (and (and (not (== i position)) (.startsWith name "lambda$"))
+                           (> (.lastIndexOf name 36) 6))
+                      (let [ownerName (.substring name 7 (.lastIndexOf name 36))
+                            ^:mutable ^int owner -1]
+                        (loop [^int j 0]
+                          (if (< j (.size methods))
+                              (if (.equals (.getName (cast StructMethod (.get methods j)))
+                                           ownerName)
+                                  (do
+                                    (when (>= owner 0) (return -1))
+                                    (set! owner j)
+                                    (recur (unchecked-inc-int j)))
+                                  (recur (unchecked-inc-int j)))
+                              nil))
+                        (when (< owner 0) (return -1))
+                        (if (< i position)
+                            (do
+                              (set! before (if (< before 0) owner (Math/min before owner)))
+                              (recur (unchecked-inc-int i)))
+                            (do (set! after (Math/max after owner)) (recur (unchecked-inc-int i)))))
+                      (recur (unchecked-inc-int i))))))
+            (if (and (>= before 0) (< after before)) before -1)))))
+
+  (method ^:public ^:static holdsStaticLambda ^boolean [^Exprent value]
+    (for-each [^Exprent expr (.getAllExprents value true true)]
+      (when-instance [^NewExprent newExpr expr]
+        (when (.isLambda newExpr)
+          (let [child (cast ClassesProcessor$ClassNode
+                            (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                  (.-value (.getNewType newExpr))))]
+            (when (and (and (some? child) (some? (.-lambdaInformation child)))
+                       (.startsWith (.-content_method_name (.-lambdaInformation child))
+                                    "lambda$static$"))
+              (return true))))))
+    false)
+
+  (method ^:private ^:static foldsToConstant ^boolean [^StructClass cl ^String keyField
+                                                       ^Exprent value]
+    (if-instance [^ConstExprent constant value]
+      (let [type (.getConstType constant)]
+        (if (or (or (not (== (.-arrayDim type) 0)) (identical? (.-type type) CodeType/NULL))
+                (and (identical? (.-type type) CodeType/OBJECT)
+                     (not (.equals type VarType/VARTYPE_STRING))))
+            false
+            (let [field (cast StructField (.getWithKey (.getFields cl) keyField))]
+              (and (and (some? field) (.hasModifier field 16))
+                   (nil? (.getAttribute field StructGeneralAttribute/ATTRIBUTE_CONSTANT_VALUE))))))
+      false))
+
+  (method ^:private ^:static guardedFalse ^AssignmentExprent [^IfStatement guard ^Statement next]
+    (when-not (or (or (or (or (or (not (== (.-iftype guard) 0)) (some? (.getIfstat guard)))
+                              (some? (.getElsestat guard)))
+                          (.isLabeled guard))
+                      (nil? (.getHeadexprent guard)))
+                  (nil? (.getExprents (.getFirst guard))))
+      (let [ifedge (.getIfEdge guard)]
+        (when-not (or (or (nil? ifedge) (not (== (.size (.getAllSuccessorEdges guard)) 1)))
+                      (not (identical? (.getDestination ifedge)
+                                       (.getDestination (.getFirstSuccessor guard)))))
+          (for-each [^StatEdge labeled (.getLabelEdges guard)]
+            (when-not (identical? labeled ifedge) (return nil)))
+          (let [data (Statements/findFirstData next)]
+            (when-not (or (nil? data) (.isEmpty (.getExprents data)))
+              (when-instance [^AssignmentExprent assign (.get (.getExprents data) 0)]
+                (when (instance? FieldExprent (.getLeft assign))
+                  (when-instance [^ConstExprent constant (.getRight assign)]
+                    (when (identical? (.getConstType constant) VarType/VARTYPE_BOOLEAN)
+                      (when (== (.getIntValue constant) 0) assign)))))))))))
+
+  (method ^:private ^:static foldFalseGuards ^void [^RootStatement root]
+    (when-instance [^SequenceStatement sequence (.getFirst root)]
+      (let [^:mutable folded false]
+        (loop [^int i 0]
+          (when (< i (unchecked-subtract-int (.size (.getStats sequence)) 1))
+            (if-instance [^IfStatement guard (.get (.getStats sequence) i)]
+              (let [assign (InitializerProcessor/guardedFalse
+                             guard
+                             (cast Statement (.get (.getStats sequence) (unchecked-add-int i 1))))]
+                (if (some? assign)
+                    (let [condition (.getCondition (.getHeadexprent guard))]
+                      (.setRight assign
+                                 (FunctionExprent.
+                                   FunctionExprent$FunctionType/BOOLEAN_AND
+                                   (Arrays/asList (new Exprent/1 [condition (.getRight assign)]))
+                                   (.-bytecode assign)))
+                      (let [flat (BasicBlockStatement/create)]
+                        (.setExprents flat (^:diamond ArrayList. (.getExprents (.getFirst guard))))
+                        (SequenceHelper/destroyStatementContent guard false)
+                        (.replaceStatement (.getParent guard) guard flat)
+                        (set! folded true)
+                        (recur (unchecked-inc-int i))))
+                    (recur (unchecked-inc-int i))))
+              (recur (unchecked-inc-int i)))))
+        (when folded (SequenceHelper/condenseSequences root)))))
+
+  (method ^:private ^:static extractStaticInitializers ^void [^ClassWrapper wrapper
+                                                              ^MethodWrapper method]
+    (let [root (.-root method)
+          cl (.getClassStruct wrapper)
+          ^{:tag (Set String)} whitelist (^:diamond HashSet.)]
+      (InitializerProcessor/foldFalseGuards root)
+      (let [firstData (Statements/findFirstData root)]
+        (when (some? firstData)
+          (let [inlineInitializers (or (.hasModifier cl 512) (.hasModifier cl 16384))
+                ^{:tag (List AssignmentExprent)} exprentsToRemove (^:diamond LinkedList.)
+                ^{:tag (Map Integer AssignmentExprent)} nonFieldAssigns (^:diamond HashMap.)
+                ^{:tag (List String)} seen (^:diamond ArrayList.)
+                ^{:tag (List String)} multiAssign (^:diamond ArrayList.)]
+            (for-each [^Exprent exprent (.getExprents firstData)]
+              (when-instance [^AssignmentExprent assignExpr exprent]
+                (when (instance? FieldExprent (.getLeft assignExpr))
+                  (let [fExpr (cast FieldExprent (.getLeft assignExpr))
+                        name (.getName fExpr)]
+                    (if (.contains seen name)
+                        (when-not (.contains multiAssign name) (.add multiAssign name))
+                        (.add seen name))))))
+            (let [^{:tag (List FieldExprent)} notInlined (^:diamond ArrayList.)
+                  ^{:tag (Iterator Exprent)} itr (.iterator (.getExprents firstData))
+                  ^:mutable contiguous true
+                  ^:mutable ^int lastFieldIndex -1
+                  ^:mutable ^int lastExtracted -1]
+              (while (.hasNext itr)
+                (let [exprent (cast Exprent (.next itr))
+                      before (.size (.getExprents firstData))]
+                  (if-instance [^AssignmentExprent assignExpr exprent]
+                    (cond
+                      (instance? FieldExprent (.getLeft assignExpr))
+                        (let [fExpr (cast FieldExprent (.getLeft assignExpr))]
+                          (when (and (and (.isStatic fExpr)
+                                          (.equals (.getClassname fExpr) (.-qualifiedName cl)))
+                                     (.hasField cl
+                                                (.getName fExpr)
+                                                (.-descriptorString (.getDescriptor fExpr))))
+                            (let [keyField (InterpreterUtil/makeUniqueKey
+                                             (.getName fExpr)
+                                             (.-descriptorString (.getDescriptor fExpr)))
+                                  declared (cast StructField (.getWithKey (.getFields cl) keyField))]
+                              (when (and (some? declared) (not (.hasModifier declared 4096)))
+                                (let [fieldIndex (.getIndexByKey (.getFields cl) keyField)]
+                                  (when (and (<= fieldIndex lastFieldIndex)
+                                             (not inlineInitializers))
+                                    (set! contiguous false)
+                                    (.add notInlined fExpr)
+                                    (continue))
+                                  (set! lastFieldIndex fieldIndex)))
+                              (let [exprentIndependent (InitializerProcessor/isExprentIndependent
+                                                         fExpr
+                                                         (.getRight assignExpr)
+                                                         method
+                                                         cl
+                                                         whitelist
+                                                         multiAssign
+                                                         notInlined
+                                                         (.getIndexByKey (.getFields cl) keyField)
+                                                         true)
+                                    mustInline (and
+                                                 inlineInitializers
+                                                 (or
+                                                   (not (.hasModifier cl 16384))
+                                                   (InitializerProcessor/isEnumStructure
+                                                     cl
+                                                     keyField)))]
+                                (cond
+                                  (and (not mustInline)
+                                       (or (InitializerProcessor/foldsToConstant
+                                             cl
+                                             keyField
+                                             (.getRight assignExpr))
+                                           (and (>= (InitializerProcessor/staticBlockAnchor cl) 0)
+                                                (InitializerProcessor/holdsStaticLambda
+                                                  (.getRight assignExpr)))))
+                                    (.add notInlined fExpr)
+                                  (or mustInline (and exprentIndependent contiguous))
+                                    (when-not (.containsKey
+                                                (.getStaticFieldInitializers wrapper)
+                                                keyField)
+                                      (cond
+                                        exprentIndependent
+                                          (do
+                                            (.addWithKey
+                                              (.getStaticFieldInitializers wrapper)
+                                              (.getRight assignExpr)
+                                              keyField)
+                                            (.add whitelist keyField)
+                                            (set!
+                                              lastExtracted
+                                              (.getIndexByKey (.getFields cl) keyField))
+                                            (.remove itr))
+                                        (instance? NewExprent (.getRight assignExpr))
+                                          (let [newExprent (cast NewExprent (.getRight assignExpr))]
+                                            (when (some? (.getConstructor newExprent))
+                                              (let [instance (.getInstance
+                                                               (.getConstructor newExprent))]
+                                                (when (and
+                                                        (instance? VarExprent instance)
+                                                        (.containsKey
+                                                          nonFieldAssigns
+                                                          (Integer/valueOf
+                                                            (.getIndex (cast VarExprent instance)))))
+                                                  (let [nonFieldAssignment (cast
+                                                                             AssignmentExprent
+                                                                             (.remove
+                                                                               nonFieldAssigns
+                                                                               (Integer/valueOf
+                                                                                 (.getIndex
+                                                                                   (cast
+                                                                                     VarExprent
+                                                                                     instance)))))]
+                                                    (.setInstance
+                                                      (.getConstructor newExprent)
+                                                      (.getRight nonFieldAssignment))
+                                                    (.add exprentsToRemove nonFieldAssignment)
+                                                    (.addWithKey
+                                                      (.getStaticFieldInitializers wrapper)
+                                                      (.getRight assignExpr)
+                                                      keyField)
+                                                    (.add whitelist keyField)
+                                                    (set!
+                                                      lastExtracted
+                                                      (.getIndexByKey (.getFields cl) keyField))
+                                                    (.remove itr))))))))
+                                  :else (.add notInlined fExpr))))))
+                      (and inlineInitializers (instance? VarExprent (.getLeft assignExpr)))
+                        (.put nonFieldAssigns
+                              (Integer/valueOf (.getIndex (cast VarExprent (.getLeft assignExpr))))
+                              assignExpr))
+                    (when (and inlineInitializers (.hasModifier cl 512)) nil))
+                  (when (== (.size (.getExprents firstData)) before) (set! contiguous false))))
+              (when (> (.size exprentsToRemove) 0)
+                (.removeAll (.getExprents firstData) exprentsToRemove))
+              (when (and (and (not inlineInitializers) (not contiguous)) (>= lastExtracted 0))
+                (InitializerProcessor/resumeAfterBlock
+                  wrapper
+                  cl
+                  method
+                  (.getExprents firstData)
+                  multiAssign
+                  lastExtracted)))))
+        (when (.hasModifier cl 16384)
+          (for-each [^StructField fd (.getFields cl)]
+            (when (and (.hasModifier fd 16384)
+                       (nil? (.getWithKey (.getStaticFieldInitializers wrapper)
+                                          (InterpreterUtil/makeUniqueKey
+                                            (.getName fd)
+                                            (.getDescriptor fd)))))
+              (.addComment method "$AL: Failed to inline enum fields")
+              (set! (.-addErrorComment method) true)
+              (break)))))))
+
+  (method ^:private ^:static resumeAfterBlock ^void [^ClassWrapper wrapper ^StructClass cl
+                                                     ^MethodWrapper method
+                                                     ^{:tag (List Exprent)} exprents
+                                                     ^{:tag (List String)} multiAssign
+                                                     ^int anchorField]
+    (let [^:mutable start (.size exprents)
+          ^:mutable lowest Integer/MAX_VALUE]
+      (while (> start 1)
+        (if-instance [^AssignmentExprent assignExpr (.get exprents (unchecked-subtract-int start 1))]
+          (if-instance [^FieldExprent fExpr (.getLeft assignExpr)]
+            (do
+              (when (or (or (not (.isStatic fExpr))
+                            (not (.equals (.getClassname fExpr) (.-qualifiedName cl))))
+                        (.contains multiAssign (.getName fExpr)))
+                (break))
+              (let [keyField (InterpreterUtil/makeUniqueKey
+                               (.getName fExpr)
+                               (.-descriptorString (.getDescriptor fExpr)))
+                    declared (cast StructField (.getWithKey (.getFields cl) keyField))]
+                (when (or (or (nil? declared) (.hasModifier declared 4096))
+                          (.containsKey (.getStaticFieldInitializers wrapper) keyField))
+                  (break))
+                (let [fieldIndex (.getIndexByKey (.getFields cl) keyField)]
+                  (when (or (<= fieldIndex anchorField) (>= fieldIndex lowest)) (break))
+                  (when (or (InitializerProcessor/foldsToConstant
+                              cl
+                              keyField
+                              (.getRight assignExpr))
+                            (and (>= (InitializerProcessor/staticBlockAnchor cl) 0)
+                                 (InitializerProcessor/holdsStaticLambda (.getRight assignExpr))))
+                    (break))
+                  (when-not (InitializerProcessor/isExprentIndependent
+                              fExpr
+                              (.getRight assignExpr)
+                              method
+                              cl
+                              (^:diamond HashSet.)
+                              multiAssign
+                              (^:diamond ArrayList.)
+                              fieldIndex
+                              true)
+                    (break))
+                  (set! lowest fieldIndex)
+                  (set! start (unchecked-dec-int start)))))
+            (break))
+          (break)))
+      (when-not (== start (.size exprents))
+        (let [^{:tag (List Exprent)} tail (^:diamond ArrayList.
+                                            (.subList exprents start (.size exprents)))]
+          (.clear (.subList exprents start (.size exprents)))
+          (if (InitializerProcessor/readsLaterField cl (.-root method) anchorField)
+              (.addAll exprents start tail)
+              (do
+                (for-each [^Exprent exprent tail]
+                  (let [assignExpr (cast AssignmentExprent exprent)
+                        fExpr (cast FieldExprent (.getLeft assignExpr))]
+                    (.addWithKey (.getStaticFieldInitializers wrapper)
+                                 (.getRight assignExpr)
+                                 (InterpreterUtil/makeUniqueKey
+                                   (.getName fExpr)
+                                   (.-descriptorString (.getDescriptor fExpr))))))
+                (set! (.-staticBlockAnchorField (.-root method)) anchorField)))))))
+
+  (method ^:private ^:static readsLaterField ^boolean [^StructClass cl ^RootStatement root
+                                                       ^int anchorField]
+    (let [^{:tag (List Exprent)} all (^:diamond ArrayList.)]
+      (StatementIterator/iterate root
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent exprx]
+                                   (.add all exprx)
+                                   0))
+      (let [^{:tag (List Exprent)} written (^:diamond ArrayList.)]
+        (for-each [^Exprent expr all]
+          (when-instance [^AssignmentExprent assignExpr expr]
+            (when (nil? (.getCondType assignExpr)) (.add written (.getLeft assignExpr)))))
+        (for-each [^Exprent expr all]
+          (when-instance [^FieldExprent fExpr expr]
+            (when (.isStatic fExpr)
+              (when (.equals (.-qualifiedName cl) (.getClassname fExpr))
+                (when (.hasField cl (.getName fExpr) (.-descriptorString (.getDescriptor fExpr)))
+                  (let [^:mutable target false]
+                    (for-each [^Exprent left written]
+                      (when (identical? left expr) (set! target true)))
+                    (when (and (not target)
+                               (> (.getIndexByKey
+                                    (.getFields cl)
+                                    (InterpreterUtil/makeUniqueKey
+                                      (.getName fExpr)
+                                      (.-descriptorString (.getDescriptor fExpr))))
+                                  anchorField))
+                      (return true))))))))
+        false)))
+
+  (method ^:private ^:static isEnumStructure ^boolean [^StructClass cl ^String keyField]
+    (let [fd (cast StructField (.getWithKey (.getFields cl) keyField))]
+      (or (or (nil? fd) (.hasModifier fd 16384)) (.hasModifier fd 4096))))
+
+  (method ^:private ^:static extractDynamicInitializers ^void [^ClassWrapper wrapper]
+    (let [cl (.getClassStruct wrapper)
+          isAnonymous (identical? (.-type (cast ClassesProcessor$ClassNode
+                                                (.get
+                                                  (.getMapRootClasses
+                                                    (DecompilerContext/getClassProcessor))
+                                                  (.-qualifiedName cl))))
+                                  ClassesProcessor$ClassNode$Type/ANONYMOUS)
+          ^{:tag (List (List Exprent))} lstFirst (^:diamond ArrayList.)
+          ^{:tag (List MethodWrapper)} lstMethodWrappers (^:diamond ArrayList.)]
+      (for-each [^MethodWrapper method (.getMethods wrapper)]
+        (when (and (.equals "<init>" (.getName (.-methodStruct method))) (some? (.-root method)))
+          (let [firstData (Statements/findFirstData (.-root method))]
+            (when (and (some? firstData) (not (.isEmpty (.getExprents firstData))))
+              (let [exprent (cast Exprent (.get (.getExprents firstData) 0))]
+                (when (or isAnonymous
+                          (and (instance? InvocationExprent exprent)
+                               (Statements/isInvocationInitConstructor
+                                 (cast InvocationExprent exprent)
+                                 method
+                                 wrapper
+                                 false)))
+                  (.add lstFirst (.getExprents firstData))
+                  (.add lstMethodWrappers method)))))))
+      (when-not (.isEmpty lstFirst)
+        (let [^{:tag (Set String)} whitelist (^:diamond HashSet.
+                                               (.getLstKeys (.getStaticFieldInitializers wrapper)))
+              ^:mutable ^int prev_fidx 0]
+          (while true
+            (let [^:mutable ^String fieldWithDescr nil
+                  ^:mutable ^Exprent value nil
+                  ^:mutable ^MethodWrapper valueMethod nil]
+              (loop [^int i 0]
+                (when (< i (.size lstFirst))
+                  (let [^{:tag (List Exprent)} lst (cast List (.get lstFirst i))]
+                    (when (< (.size lst) (if isAnonymous 1 2)) (return))
+                    (let [exprent (cast Exprent (.get lst (if isAnonymous 0 1)))
+                          ^:mutable found false]
+                      (when-instance [^AssignmentExprent assignExpr exprent]
+                        (when (instance? FieldExprent (.getLeft assignExpr))
+                          (let [fExpr (cast FieldExprent (.getLeft assignExpr))]
+                            (when (and (and (not (.isStatic fExpr))
+                                            (.equals (.getClassname fExpr) (.-qualifiedName cl)))
+                                       (.hasField
+                                         cl
+                                         (.getName fExpr)
+                                         (.-descriptorString (.getDescriptor fExpr))))
+                              (let [fieldKey (InterpreterUtil/makeUniqueKey
+                                               (.getName fExpr)
+                                               (.-descriptorString (.getDescriptor fExpr)))
+                                    fidx (.getIndexByKey (.getFields cl) fieldKey)]
+                                (when (and (and (and
+                                                  (<= prev_fidx fidx)
+                                                  (not
+                                                    (InitializerProcessor/readsParameter
+                                                      (.getRight assignExpr))))
+                                                (not
+                                                  (InitializerProcessor/enclosedByMethod
+                                                    (.getRight assignExpr))))
+                                           (InitializerProcessor/isExprentIndependent
+                                             fExpr
+                                             (.getRight assignExpr)
+                                             (cast MethodWrapper (.get lstMethodWrappers i))
+                                             cl
+                                             whitelist
+                                             (^:diamond ArrayList.)
+                                             (^:diamond ArrayList.)
+                                             fidx
+                                             false))
+                                  (set! prev_fidx fidx)
+                                  (cond
+                                    (nil? fieldWithDescr)
+                                      (do
+                                        (set! fieldWithDescr fieldKey)
+                                        (set! value (.getRight assignExpr))
+                                        (set! valueMethod
+                                              (cast MethodWrapper (.get lstMethodWrappers i))))
+                                    (or (not (.equals fieldWithDescr fieldKey))
+                                        (not (InitializerProcessor/sameInitializer
+                                               value
+                                               valueMethod
+                                               (.getRight assignExpr)
+                                               (cast MethodWrapper (.get lstMethodWrappers i)))))
+                                      (return))
+                                  (set! found true)))))))
+                      (if (not found) (return) (recur (unchecked-inc-int i)))))))
+              (when (.containsKey (.getDynamicFieldInitializers wrapper) fieldWithDescr) (return))
+              (set! value (InitializerProcessor/processDynamicInitializer value))
+              (.addWithKey (.getDynamicFieldInitializers wrapper) value fieldWithDescr)
+              (.add whitelist fieldWithDescr)
+              (for-each [^{:tag (List Exprent)} lst lstFirst]
+                (^[int] List/.remove lst (if isAnonymous 0 1)))))))))
+
+  (method ^:private ^:static sameInitializer ^boolean [^Exprent first ^MethodWrapper firstMethod
+                                                       ^Exprent second ^MethodWrapper secondMethod]
+    (if (.equals first second)
+        true
+        (.equals (InitializerProcessor/canonicalOuterThis first firstMethod)
+                 (InitializerProcessor/canonicalOuterThis second secondMethod))))
+
+  (method ^:private ^:static canonicalOuterThis ^Exprent [^Exprent exprent ^MethodWrapper method]
+    (let [copy (.copy exprent)]
+      (if-instance [^VarExprent var copy]
+        (if (some? (InitializerProcessor/outerThisOwner var method))
+            (InitializerProcessor/canonicalVar var)
+            (do
+              (for-each [^Exprent parent (.getAllExprents copy true true)]
+                (for-each [^Exprent child (.getAllExprents parent false)]
+                  (when-instance [^VarExprent var child]
+                    (when (some? (InitializerProcessor/outerThisOwner var method))
+                      (.replaceExprent parent child (InitializerProcessor/canonicalVar var))))))
+              copy))
+        (do
+          (for-each [^Exprent parent (.getAllExprents copy true true)]
+            (for-each [^Exprent child (.getAllExprents parent false)]
+              (when-instance [^VarExprent var child]
+                (when (some? (InitializerProcessor/outerThisOwner var method))
+                  (.replaceExprent parent child (InitializerProcessor/canonicalVar var))))))
+          copy))))
+
+  (method ^:private ^:static canonicalVar ^VarExprent [^VarExprent var]
+    (VarExprent. -2 (.getVarType var) nil))
+
+  (method ^:private ^:static outerThisOwner ^String [^VarExprent var ^MethodWrapper method]
+    (when (some? (.-varproc method))
+      (cast String (.get (.getThisVars (.-varproc method)) (VarVersionPair. var)))))
+
+  (method ^:private ^:static processDynamicInitializer ^Exprent [^:mutable ^Exprent expr]
+    (if (instance? FunctionExprent expr)
+        (let [^:mutable temp expr]
+          (while (and (instance? FunctionExprent temp)
+                      (or (some? (.-castType (.getFuncType (cast FunctionExprent temp))))
+                          (identical? (.getFuncType (cast FunctionExprent temp))
+                                      FunctionExprent$FunctionType/CAST)))
+            (set! temp (cast Exprent (.get (.getLstOperands (cast FunctionExprent temp)) 0))))
+          (when-instance [^FunctionExprent func temp] (.unwrapBox func) (set! expr func)))
+        (set! expr (InitializerProcessor/processBoxingCast expr)))
+    expr)
+
+  (method ^:private ^:static processBoxingCast ^Exprent [^:mutable ^Exprent expr]
+    (when (and (instance? InvocationExprent expr) (.isUnboxingCall (cast InvocationExprent expr)))
+      (let [inner (.getInstance (cast InvocationExprent expr))]
+        (when (and (instance? FunctionExprent inner)
+                   (identical? (.getFuncType (cast FunctionExprent inner))
+                               FunctionExprent$FunctionType/CAST))
+          (.addBytecodeOffsets inner (.-bytecode expr))
+          (set! expr inner))))
+    expr)
+
+  (method ^:private ^:static readsParameter ^boolean [^Exprent exprent]
+    (for-each [^Exprent expr (.getAllExprents exprent true true)]
+      (when-instance [^VarExprent var expr]
+        (when-not (== (.getIndex var) 0)
+          (when (some? (.-bytecode var))
+            (when (== (.cardinality (.-bytecode var)) 1) (return true))))))
+    false)
+
+  (method ^:private ^:static isExprentIndependent ^boolean [^FieldExprent field ^Exprent exprent
+                                                            ^MethodWrapper method ^StructClass cl
+                                                            ^{:tag (Set String)} whitelist
+                                                            ^{:tag (List String)} multiAssign
+                                                            ^{:tag (List FieldExprent)} notInlined
+                                                            ^int fidx ^boolean isStatic]
+    (let [keyField (InterpreterUtil/makeUniqueKey
+                     (.getName field)
+                     (.-descriptorString (.getDescriptor field)))]
+      (for-each [^Exprent expr (.getAllExprents exprent true true)]
+        (switch (.-type expr)
+          VAR
+            (let [varPair (VarVersionPair. (cast VarExprent expr))]
+              (when-not (.contains (.getExternalVars (.-varproc method)) varPair)
+                (let [varName (.getVarName (.-varproc method) varPair)]
+                  (when (or (nil? varName)
+                            (and (not (.equals varName "this")) (not (.endsWith varName ".this"))))
+                    (return false)))))
+          FIELD
+            (let [fexpr (cast FieldExprent expr)]
+              (when (.contains notInlined fexpr) (return false))
+              (cond
+                (and (.equals (.getClassname fexpr) (.-qualifiedName cl))
+                     (.hasField cl (.getName fexpr) (.-descriptorString (.getDescriptor fexpr))))
+                  (let [key (InterpreterUtil/makeUniqueKey
+                              (.getName fexpr)
+                              (.-descriptorString (.getDescriptor fexpr)))]
+                    (if isStatic
+                        (do
+                          (when (.contains multiAssign (.getName fexpr)) (return false))
+                          (when-not (.isStatic fexpr) (return false))
+                          (when (>= (.getIndexByKey (.getFields cl) key) fidx)
+                            (.forceQualified fexpr true)))
+                        (do
+                          (when-not (.contains whitelist key) (return false))
+                          (when (> (.getIndexByKey (.getFields cl) key) fidx) (return false)))))
+                (and (not (.isStatic fexpr)) (nil? (.getInstance fexpr))) (return false)))
+          NEW (InitializerProcessor/qualifyFieldReferences (cast NewExprent expr) cl fidx)))
+      true))
+
+  (method ^:private ^:static qualifyFieldReferences ^void [^NewExprent nexpr ^StructClass cl
+                                                           ^int fidx]
+    (let [isStatic (.hasModifier (cast StructField (.get (.getFields cl) fidx)) 8)]
+      (when (and (and isStatic (.isLambda nexpr)) (not (.isMethodReference nexpr)))
+        (let [child (cast ClassesProcessor$ClassNode
+                          (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                (.-value (.getNewType nexpr))))
+              wrapper (cast MethodWrapper
+                            (.getWithKey (.getMethods (.getWrapper (.-parent child)))
+                                         (.-content_method_key (.-lambdaInformation child))))
+              ^{:tag (Set Exprent)} s (^:diamond HashSet.)]
+          (.iterateExprentsDeep (.getOrBuildGraph wrapper)
+                                (lambda DirectGraph$ExprentIterator ^int [^Exprent ex]
+                                  (when (or (instance? FieldExprent ex) (instance? NewExprent ex))
+                                    (.add s ex))
+                                  0))
+          (for-each [^Exprent e s]
+            (switch (.-type e)
+              FIELD
+                (let [fe (cast FieldExprent e)]
+                  (when (and (and (.equals (.-qualifiedName cl) (.getClassname fe)) (.isStatic fe))
+                             (.hasField cl (.getName fe) (.-descriptorString (.getDescriptor fe))))
+                    (let [key (InterpreterUtil/makeUniqueKey
+                                (.getName fe)
+                                (.-descriptorString (.getDescriptor fe)))]
+                      (when (and (nil? (.getInstance fe))
+                                 (> (.getIndexByKey (.getFields cl) key) fidx))
+                        (.forceQualified fe true)))))
+              NEW (InitializerProcessor/qualifyFieldReferences (cast NewExprent e) cl fidx)))))))
+
+  (method ^:private ^:static enclosedByMethod ^boolean [^Exprent value]
+    (let [^{:tag (List Exprent)} lst (^:diamond ArrayList. (.getAllExprents value true))]
+      (.add lst value)
+      (for-each [^Exprent exprent lst]
+        (when-instance [^NewExprent newExpr exprent]
+          (when (.isAnonymous newExpr)
+            (let [child (cast ClassesProcessor$ClassNode
+                              (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                    (.-value (.getNewType newExpr))))]
+              (when (some? child)
+                (let [attr (cast StructEnclosingMethodAttribute
+                                 (.getAttribute (.-classStruct child)
+                                                StructGeneralAttribute/ATTRIBUTE_ENCLOSING_METHOD))]
+                  (when (and (some? attr) (some? (.getMethodName attr))) (return true))))))))
+      false)))

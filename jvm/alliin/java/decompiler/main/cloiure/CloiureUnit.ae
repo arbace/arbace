@@ -1,0 +1,164 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/cloiure/CloiureUnit.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main.cloiure)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.struct StructClass StructContext StructField StructMethod)
+        '(decompiler.struct.attr StructLocalVariableTableAttribute$LocalVariable)
+        '(java.util ArrayList Collections Comparator HashMap HashSet List Map Map$Entry Set TreeSet)
+        '(java.util.function Function)
+        '(java.util.regex Pattern))
+
+(defclass ^:public ^:final CloiureUnit
+  (field ^:public ^:final ^String path)
+
+  (field ^:public ^:final ^String namespace)
+
+  (field ^:public ^:final ^{:tag (List StructClass)} classes)
+
+  (field ^:public ^:final ^{:tag (Map String String)} names)
+
+  (field ^:private ^:static ^:final ^Pattern GENSYM (Pattern/compile ".*__[0-9]+"))
+
+  (field ^:private ^:static ^StructContext cachedContext)
+
+  (field ^:private ^:static ^{:tag (Map String CloiureUnit)} cachedUnits)
+
+  (field ^:private ^{:tag (Set String)} excluded)
+
+  (field ^:private ^{:tag (Set String)} capturedAutos)
+
+  (field ^:private ^{:tag (Set String)} shiftedArgs)
+
+  (constructor ^:private [this ^String path ^{:tag (List StructClass)} classes]
+    (set! (.-path this) path)
+    (set! (.-classes this) classes)
+    (let [^:mutable ^StructClass initClass nil]
+      (for-each [^StructClass cl classes]
+        (when (.endsWith (.-qualifiedName cl) "__init") (set! initClass cl)))
+      (set! (.-names this) (CloiureNames/unmungeTable initClass))
+      (let [^String munged (if (.isEmpty classes)
+                               path
+                               (CloiureNames/namespaceOf
+                                 (.-qualifiedName (cast StructClass (.get classes 0)))))
+            demunged (cast String (.get (.-names this) munged))]
+        (set! (.-namespace this) (if (some? demunged) demunged munged)))))
+
+  (method ^:public bootstrap ^boolean [this]
+    (.equals "cloiure/core.clj" (CloiureNames/canon (.-path this))))
+
+  (method ^:public lang ^String [this]
+    (java-str (CloiureNames/dialect (.-path this)) ".lang."))
+
+  (method ^:public ^:synchronized excluded ^{:tag (Set String)} [this]
+    (when (nil? (.-excluded this)) (set! (.-excluded this) (CloiureNs/excluded this)))
+    (.-excluded this))
+
+  (method ^:public ^:synchronized capturedAutos ^{:tag (Set String)} [this]
+    (when (nil? (.-capturedAutos this))
+      (let [^{:tag (Set String)} out (^:diamond HashSet.)]
+        (for-each [^StructClass cl (.-classes this)]
+          (for-each [^StructField fd (.getFields cl)]
+            (when (and (not (.hasModifier fd 8)) (.endsWith (.getName fd) "__auto__"))
+              (.add out (.getName fd)))))
+        (set! (.-capturedAutos this) out)))
+    (.-capturedAutos this))
+
+  (method ^:public ^:synchronized shiftedArgs ^{:tag (Set String)} [this]
+    (when (nil? (.-shiftedArgs this))
+      (let [^{:tag (Map String (TreeSet Integer))} seen (^:diamond HashMap.)]
+        (for-each [^StructClass cl (.-classes this)]
+          (for-each [^StructMethod mt (.getMethods cl)]
+            (let [lvt (.getLocalVariableAttr mt)]
+              (when (some? lvt)
+                (for-each [^StructLocalVariableTableAttribute$LocalVariable lv (.toList
+                                                                                 (.getVariables lvt))]
+                  (let [parsed (CloiureUnit/argId (.getName lv))]
+                    (when (some? parsed)
+                      (.add (cast TreeSet
+                                  (.computeIfAbsent
+                                    seen
+                                    (.substring (.getName lv) 0 (aget parsed 0))
+                                    (lambda Function ^TreeSet [^String k] (^:diamond TreeSet.))))
+                            (Integer/valueOf (aget parsed 1))))))))))
+        (let [^{:tag (Set String)} out (^:diamond HashSet.)]
+          (for-each [^{:tag (Map$Entry String (TreeSet Integer))} entry (.entrySet seen)]
+            (when (== (.intValue (cast Integer (.first (cast TreeSet (.getValue entry))))) 1)
+              (let [^:mutable ^int want 1]
+                (for-each [^Integer id (cast TreeSet (.getValue entry))]
+                  (when-not (== id want)
+                    (.add out (java-str (cast String (.getKey entry)) "__" id "#")))
+                  (set! want (unchecked-inc-int want))))))
+          (set! (.-shiftedArgs this) out))))
+    (.-shiftedArgs this))
+
+  (method ^:private ^:static argId ^int/1 [^String name]
+    (when-not (not (.endsWith name "_SHARP_"))
+      (let [at (.indexOf name "__")]
+        (when-not (<= at 0)
+          (let [stem (.substring name 0 at)]
+            (when-not (and (not (.equals "rest" stem))
+                           (or (not (== (.charAt stem 0) \p))
+                               (not (CloiureUnit/digits stem 1 (.length stem)))))
+              (let [end (unchecked-subtract-int (.length name) 7)]
+                (when (and (< (unchecked-add-int at 2) end)
+                           (CloiureUnit/digits name (unchecked-add-int at 2) end))
+                  (new int/1 [at (Integer/parseInt (.substring name (unchecked-add-int at 2) end))])))))))))
+
+  (method ^:private ^:static digits ^boolean [^String s ^int from ^int to]
+    (if (>= from to)
+        false
+        (do
+          (loop [^int i from]
+            (if (< i to)
+                (if (or (< (.charAt s i) \0) (> (.charAt s i) \9))
+                    (return false)
+                    (recur (unchecked-inc-int i)))
+                nil))
+          true)))
+
+  (method ^:public fnName ^String [this ^String segment]
+    (when-not (.matches (.matcher GENSYM segment))
+      (if (.isEmpty (.-names this))
+          (CloiureNames/demunge segment (.-names this))
+          (cast String (.get (.-names this) segment)))))
+
+  (method ^:public ^:static ^:synchronized of ^CloiureUnit [^StructClass cl]
+    (let [context (DecompilerContext/getStructContext)]
+      (when-not (identical? cachedContext context)
+        (set! cachedContext context)
+        (set! cachedUnits (CloiureUnit/build context)))
+      (let [path (CloiureNames/unitPath cl)
+            ^:mutable unit (cast CloiureUnit (.get cachedUnits path))]
+        (when (nil? unit)
+          (let [^{:tag (List StructClass)} classes (^:diamond ArrayList.)]
+            (.add classes cl)
+            (let [initClass (.getClass context
+                                       (java-str
+                                         (CloiureNames/namespacePath (.-qualifiedName cl))
+                                         "__init"))]
+              (when (some? initClass) (.add classes initClass))
+              (set! unit (CloiureUnit. path classes))
+              (.put cachedUnits path unit))))
+        unit)))
+
+  (method ^:private ^:static build ^{:tag (Map String CloiureUnit)} [^StructContext context]
+    (let [^{:tag (Map String (List StructClass))} grouped (^:diamond HashMap.)]
+      (for-each [^StructClass cl (.getOwnClasses context)]
+        (when (CloiureNames/isCloiureClass cl)
+          (.add (cast List
+                      (.computeIfAbsent
+                        grouped
+                        (CloiureNames/unitPath cl)
+                        (lambda Function ^List [^String key] (^:diamond ArrayList.))))
+                cl)))
+      (let [^{:tag (Map String CloiureUnit)} units (^:diamond HashMap.)]
+        (for-each [^{:tag (Map$Entry String (List StructClass))} entry (.entrySet grouped)]
+          (let [^{:tag (List StructClass)} classes (cast List (.getValue entry))]
+            (Collections/sort classes
+                              (lambda Comparator ^int [^StructClass a ^StructClass b]
+                                (.compareTo (.-qualifiedName a) (.-qualifiedName b))))
+            (.put units
+                  (cast String (.getKey entry))
+                  (CloiureUnit. (cast String (.getKey entry)) classes))))
+        units))))

@@ -1,0 +1,1977 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/StackVarsProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.code ExceptionHandler FullInstructionSequence)
+        '(decompiler.main ClassesProcessor$ClassNode DecompilerContext)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ConstExprent
+                                             Exprent
+                                             FieldExprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             InvocationExprent
+                                             MonitorExprent
+                                             MonitorExprent$Type
+                                             NewExprent
+                                             SwitchHeadExprent
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectEdge
+                                             DirectEdgeType
+                                             DirectGraph$ExprentIterator
+                                             DirectNode
+                                             DirectNodeType
+                                             FlattenStatementsHelper)
+        '(decompiler.modules.decompiler.sforms SSAConstructorSparseEx SSAUConstructorSparseEx)
+        '(decompiler.modules.decompiler.stats CatchStatement
+                                              DoStatement
+                                              DoStatement$Type
+                                              IfStatement
+                                              RootStatement
+                                              Statement
+                                              SwitchStatement)
+        '(decompiler.modules.decompiler.vars VarProcessor
+                                             VarVersionNode
+                                             VarVersionPair
+                                             VarVersionsGraph)
+        '(decompiler.struct StructClass StructMethod)
+        '(decompiler.struct.attr StructLocalVariableTableAttribute$LocalVariable)
+        '(decompiler.struct.gen CodeType MethodDescriptor VarType)
+        '(decompiler.util InterpreterUtil)
+        '(decompiler.util.collections FastSparseSetFactory$FastSparseSet)
+        '(java.util ArrayDeque
+                    ArrayList
+                    Arrays
+                    BitSet
+                    Collections
+                    Deque
+                    HashMap
+                    HashSet
+                    IdentityHashMap
+                    LinkedList
+                    List
+                    Map
+                    Map$Entry
+                    Set)
+        '(java.util.function Consumer Function Predicate)
+        '(java.util.stream Collectors))
+
+(defclass ^:public StackVarsProcessor
+  (field ^:private ^:static ^:final ^StackSimplifyOptions DEFAULT_OPTIONS (StackSimplifyOptions.))
+
+  (method ^:public ^:static foldOldValueTemps ^boolean [^Statement root]
+    (let [^{:tag (Set VarVersionPair)} folded (^:diamond HashSet.)
+          found (StackVarsProcessor/foldOldValueTemps root folded)]
+      (if (.isEmpty folded)
+          found
+          (do (StackVarsProcessor/dropOrphanedDefinitions root folded) true))))
+
+  (method ^:private ^:static foldOldValueTemps ^boolean [^Statement stat
+                                                         ^{:tag (Set VarVersionPair)} folded]
+    (let [^:mutable found false]
+      (for-each [^Statement st (.getStats stat)]
+        (set! found
+              (let [a-1 found b-2 (StackVarsProcessor/foldOldValueTemps st folded)] (or a-1 b-2))))
+      (when-instance [^IfStatement ifSt stat]
+        (when (some? (.getHeadexprent ifSt))
+          (when (some? (.getCondition (.getHeadexprent ifSt)))
+            (StackVarsProcessor/foldInto (.getFirst ifSt)
+                                         (.getCondition (.getHeadexprent ifSt))
+                                         folded))))
+      (when-instance [^DoStatement loop stat]
+        (when (identical? (.getLooptype loop) DoStatement$Type/DO_WHILE)
+          (when (some? (.getConditionExprent loop))
+            (StackVarsProcessor/foldInto (StackVarsProcessor/trailingBlock loop)
+                                         (.getConditionExprent loop)
+                                         folded))))
+      (set! found (let [a-3 found b-4 (StackVarsProcessor/foldDupStores stat)] (or a-3 b-4)))
+      (StackVarsProcessor/foldLeadingTemps stat folded)
+      found))
+
+  (method ^:private ^:static foldLeadingTemps ^void [^Statement block
+                                                     ^{:tag (Set VarVersionPair)} folded]
+    (let [^{:tag (List Exprent)} exprents (.getExprents block)]
+      (when (some? exprents)
+        (loop [^int i (unchecked-subtract-int (.size exprents) 1)]
+          (when (>= i 0)
+            (let [current (cast Exprent (.get exprents i))]
+              (if-instance [^AssignmentExprent assign current]
+                (if-instance [^VarExprent temp (.getLeft assign)]
+                  (if (.isStack temp)
+                      (if (nil? (.getLVT temp))
+                          (let [^:mutable at (unchecked-add-int i 1)]
+                            (while (< at (.size exprents))
+                              (if-instance [^VarExprent declared (.get exprents at)]
+                                (when-not (.isDefinition declared) (break))
+                                (break))
+                              (set! at (unchecked-inc-int at)))
+                            (let [^Exprent next (if (< at (.size exprents))
+                                                    (cast Exprent (.get exprents at))
+                                                    (StackVarsProcessor/headCondition block))]
+                              (if (nil? next)
+                                  (recur (unchecked-dec-int i))
+                                  (let [^{:tag (List Exprent)} order (^:diamond ArrayList.)
+                                        ^{:tag (List Exprent)} owners (^:diamond ArrayList.)]
+                                    (StackVarsProcessor/evaluationOrder next nil order owners)
+                                    (let [^:mutable ^int read -1
+                                          ^:mutable ^int reads 0]
+                                      (loop [^int j 0]
+                                        (when (< j (.size order))
+                                          (if-instance [^VarExprent var (.get order j)]
+                                            (if (not (.isDefinition var))
+                                                (if (.equals
+                                                      (.getVarVersionPair var)
+                                                      (.getVarVersionPair temp))
+                                                    (do
+                                                      (when-instance [^AssignmentExprent stored
+                                                                        (.get owners j)]
+                                                        (when (identical? (.getLeft stored) var)
+                                                          (set! reads 0)
+                                                          (break)))
+                                                      (set! reads (unchecked-inc-int reads))
+                                                      (set! read j)
+                                                      (recur (unchecked-inc-int j)))
+                                                    (recur (unchecked-inc-int j)))
+                                                (recur (unchecked-inc-int j)))
+                                            (recur (unchecked-inc-int j)))))
+                                      (if (and (and
+                                                 (and
+                                                   (and (== reads 1) (some? (.get owners read)))
+                                                   (StackVarsProcessor/heldOldValue
+                                                     order
+                                                     read
+                                                     (.getRight assign)))
+                                                 (or
+                                                   (identical?
+                                                     (StackVarsProcessor/firstEvaluated next)
+                                                     (.get order read))
+                                                   (StackVarsProcessor/readsOnlyBefore
+                                                     order
+                                                     owners
+                                                     read
+                                                     (.getRight assign))))
+                                               (not
+                                                 (StackVarsProcessor/readElsewhere
+                                                   (.getTopParent block)
+                                                   (.getVarVersionPair temp)
+                                                   current
+                                                   next)))
+                                          (do
+                                            (.replaceExprent
+                                              (cast Exprent (.get owners read))
+                                              (cast Exprent (.get order read))
+                                              (.getRight assign))
+                                            (if (not (StackVarsProcessor/mentions next temp))
+                                                (do
+                                                  (when (some? (.-bytecode current))
+                                                    (.addBytecodeOffsets next (.-bytecode current)))
+                                                  (.remove exprents i)
+                                                  (.add folded (.getVarVersionPair temp))
+                                                  (recur (unchecked-dec-int i)))
+                                                (recur (unchecked-dec-int i))))
+                                          (recur (unchecked-dec-int i))))))))
+                          (recur (unchecked-dec-int i)))
+                      (recur (unchecked-dec-int i)))
+                  (recur (unchecked-dec-int i)))
+                (recur (unchecked-dec-int i)))))))))
+
+  (method ^:private ^:static readElsewhere ^boolean [^Statement root ^VarVersionPair key
+                                                     ^Exprent definition ^Exprent next]
+    (if (nil? root)
+        false
+        (let [^{:tag (Set Exprent)} skip (Collections/newSetFromMap (^:diamond IdentityHashMap.))]
+          (for-each [^Exprent e (new Exprent/1 [definition next])]
+            (.add skip e)
+            (.addAll skip (.getAllExprents e true true)))
+          (StackVarsProcessor/readsVar root key skip))))
+
+  (method ^:private ^:static readsVar ^boolean [^Statement stat ^VarVersionPair key
+                                                ^{:tag (Set Exprent)} skip]
+    (for-each [^Statement st (.getStats stat)]
+      (when (StackVarsProcessor/readsVar st key skip) (return true)))
+    (let [^{:tag (List Exprent)} all (^:diamond ArrayList. (.getStatExprents stat))]
+      (when (some? (.getExprents stat)) (.addAll all (.getExprents stat)))
+      (for-each [^Exprent e all]
+        (when-not (.contains skip e)
+          (for-each [^Exprent current (.getAllExprents e true true)]
+            (when-not (.contains skip current)
+              (when-instance [^VarExprent var current]
+                (when-not (.isDefinition var)
+                  (when (.equals (.getVarVersionPair var) key) (return true))))))))
+      false))
+
+  (method ^:private ^:static headCondition ^Exprent [^Statement block]
+    (when-instance [^IfStatement ifst (.getParent block)]
+      (when (identical? (.getFirst ifst) block)
+        (when (some? (.getHeadexprent ifst)) (.getCondition (.getHeadexprent ifst))))))
+
+  (method ^:private ^:static readsOnlyBefore ^boolean [^{:tag (List Exprent)} order
+                                                       ^{:tag (List Exprent)} owners ^int read
+                                                       ^Exprent right]
+    (let [^{:tag (Set Integer)} written (^:diamond HashSet.)
+          effects (StackVarsProcessor/collectWrites right written)
+          ^{:tag (Set Exprent)} spine (^:diamond HashSet.)
+          ^:mutable i read]
+      (while (>= i 0)
+        (.add spine (cast Exprent (.get order i)))
+        (when (nil? (.get owners i)) (break))
+        (set! i (StackVarsProcessor/indexOf order (cast Exprent (.get owners i)))))
+      (set! i 0)
+      (while (< i read)
+        (let [node (cast Exprent (.get order i))]
+          (when-not (.contains spine node)
+            (if-instance [^AssignmentExprent target (.get owners i)]
+              (if (identical? (.getLeft target) node)
+                  (if (instance? VarExprent node)
+                      (do (set! i (unchecked-inc-int i)) (continue))
+                      (when (instance? ConstExprent node) (set! i (unchecked-inc-int i)) (continue)))
+                  (when (instance? ConstExprent node) (set! i (unchecked-inc-int i)) (continue)))
+              (when (instance? ConstExprent node) (set! i (unchecked-inc-int i)) (continue)))
+            (when-instance [^VarExprent var node]
+              (when-not (.isDefinition var)
+                (when-not (.contains written (Integer/valueOf (.getIndex var)))
+                  (set! i (unchecked-inc-int i))
+                  (continue))))
+            (when-not effects
+              (when-instance [^FieldExprent field node]
+                (when (.isStatic field) (set! i (unchecked-inc-int i)) (continue))))
+            (return false)))
+        (set! i (unchecked-inc-int i)))
+      true))
+
+  (method ^:private ^:static indexOf ^int [^{:tag (List Exprent)} order ^Exprent owner]
+    (loop [^int i 0]
+      (if (< i (.size order))
+          (if (identical? (.get order i) owner) (return i) (recur (unchecked-inc-int i)))
+          nil))
+    -1)
+
+  (method ^:private ^:static collectWrites ^boolean [^Exprent node ^{:tag (Set Integer)} written]
+    (let [^:mutable effects (or (instance? InvocationExprent node) (instance? NewExprent node))]
+      (when-instance [^AssignmentExprent assign node]
+        (if-instance [^VarExprent var (.getLeft assign)]
+          (.add written (Integer/valueOf (.getIndex var)))
+          (set! effects true)))
+      (for-each [^Exprent child (.getAllExprents node)]
+        (set! effects
+              (let [a-5 effects b-6 (StackVarsProcessor/collectWrites child written)] (or a-5 b-6))))
+      effects))
+
+  (method ^:private ^:static firstEvaluated ^Exprent [^Exprent exprent]
+    (when-instance [^AssignmentExprent assign exprent]
+      (when (instance? VarExprent (.getLeft assign))
+        (return (StackVarsProcessor/firstEvaluated (.getRight assign)))))
+    (let [^{:tag (List Exprent)} children (.getAllExprents exprent)]
+      (if (.isEmpty children)
+          exprent
+          (StackVarsProcessor/firstEvaluated (cast Exprent (.get children 0))))))
+
+  (method ^:private ^:static dropOrphanedDefinitions ^void [^Statement stat
+                                                            ^{:tag (Set VarVersionPair)} folded]
+    (for-each [^Statement st (.getStats stat)]
+      (StackVarsProcessor/dropOrphanedDefinitions st folded))
+    (.removeIf (.getVarDefinitions stat)
+               (lambda Predicate ^boolean [^Exprent exprent]
+                 (if-instance [^VarExprent var exprent]
+                   (if (.isDefinition var) (.contains folded (.getVarVersionPair var)) false)
+                   false)))
+    (when (some? (.getExprents stat))
+      (.removeIf (.getExprents stat)
+                 (lambda Predicate ^boolean [^Exprent exprent]
+                   (if-instance [^VarExprent var exprent]
+                     (if (.isDefinition var) (.contains folded (.getVarVersionPair var)) false)
+                     false)))))
+
+  (method ^:private ^:static trailingBlock ^Statement [^Statement stat]
+    (let [^:mutable ^Statement tail (when-not (.isEmpty (.getStats stat))
+                                      (cast Statement (.get (.getStats stat) 0)))]
+      (while (and (some? tail) (nil? (.getExprents tail)))
+        (set! tail
+              (when-not (.isEmpty (.getStats tail)) (cast Statement (.getLast (.getStats tail))))))
+      tail))
+
+  (method ^:private ^:static foldInto ^void [^Statement block ^Exprent condition
+                                             ^{:tag (Set VarVersionPair)} folded]
+    (when-not (or (or (nil? block) (nil? (.getExprents block))) (.isEmpty (.getExprents block)))
+      (let [^{:tag (List Exprent)} exprents (.getExprents block)
+            last (cast Exprent (.get exprents (unchecked-subtract-int (.size exprents) 1)))]
+        (when-instance [^AssignmentExprent assign last]
+          (when-instance [^VarExprent temp (.getLeft assign)]
+            (when-not (not (.isStack temp))
+              (when-instance [^VarExprent held (.getRight assign)]
+                (when-not (.isStack held)
+                  (let [^{:tag (List Exprent)} order (^:diamond ArrayList.)
+                        ^{:tag (List Exprent)} owners (^:diamond ArrayList.)]
+                    (StackVarsProcessor/evaluationOrder condition nil order owners)
+                    (let [^:mutable ^int read -1
+                          ^:mutable ^int reassigned -1
+                          ^:mutable ^int reads 0]
+                      (loop [^int i 0]
+                        (when (< i (.size order))
+                          (let [current (cast Exprent (.get order i))]
+                            (if-instance [^VarExprent var current]
+                              (if (not (.isDefinition var))
+                                  (if (.equals (.getVarVersionPair var) (.getVarVersionPair temp))
+                                      (do
+                                        (set! reads (unchecked-inc-int reads))
+                                        (if (< read 0)
+                                            (do (set! read i) (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i))))
+                                      (if-instance [^AssignmentExprent other current]
+                                        (if-instance [^VarExprent target (.getLeft other)]
+                                          (if (== (.getIndex target) (.getIndex held))
+                                              (if (< reassigned 0)
+                                                  (do
+                                                    (set! reassigned i)
+                                                    (recur (unchecked-inc-int i)))
+                                                  (recur (unchecked-inc-int i)))
+                                              (recur (unchecked-inc-int i)))
+                                          (recur (unchecked-inc-int i)))
+                                        (recur (unchecked-inc-int i))))
+                                  (if-instance [^AssignmentExprent other current]
+                                    (if-instance [^VarExprent target (.getLeft other)]
+                                      (if (== (.getIndex target) (.getIndex held))
+                                          (if (< reassigned 0)
+                                              (do (set! reassigned i) (recur (unchecked-inc-int i)))
+                                              (recur (unchecked-inc-int i)))
+                                          (recur (unchecked-inc-int i)))
+                                      (recur (unchecked-inc-int i)))
+                                    (recur (unchecked-inc-int i))))
+                              (if-instance [^AssignmentExprent other current]
+                                (if-instance [^VarExprent target (.getLeft other)]
+                                  (if (== (.getIndex target) (.getIndex held))
+                                      (if (< reassigned 0)
+                                          (do (set! reassigned i) (recur (unchecked-inc-int i)))
+                                          (recur (unchecked-inc-int i)))
+                                      (recur (unchecked-inc-int i)))
+                                  (recur (unchecked-inc-int i)))
+                                (recur (unchecked-inc-int i)))))))
+                      (when-not (or (or (or (or (not (== reads 1)) (< read 0)) (< reassigned 0))
+                                        (> read reassigned))
+                                    (nil? (.get owners read)))
+                        (let [replacement (cast VarExprent (.copy held))]
+                          (.setDefinition replacement false)
+                          (.replaceExprent (cast Exprent (.get owners read))
+                                           (cast Exprent (.get order read))
+                                           replacement)
+                          (when-not (StackVarsProcessor/mentions condition temp)
+                            (.remove exprents (unchecked-subtract-int (.size exprents) 1))
+                            (.add folded (.getVarVersionPair temp)))))))))))))))
+
+  (method ^:private ^:static mentions ^boolean [^Exprent condition ^VarExprent temp]
+    (for-each [^Exprent current (.getAllExprents condition true true)]
+      (when-instance [^VarExprent var current]
+        (when (.equals (.getVarVersionPair var) (.getVarVersionPair temp)) (return true))))
+    false)
+
+  (method ^:private ^:static evaluationOrder ^void [^Exprent exprent ^Exprent owner
+                                                    ^{:tag (List Exprent)} order
+                                                    ^{:tag (List Exprent)} owners]
+    (.add order exprent)
+    (.add owners owner)
+    (for-each [^Exprent child (.getAllExprents exprent)]
+      (StackVarsProcessor/evaluationOrder child exprent order owners)))
+
+  (method ^:public ^:static simplifyStackVars ^void [^RootStatement root ^StructMethod mt
+                                                     ^StructClass cl]
+    (StackVarsProcessor/simplifyStackVars root mt cl DEFAULT_OPTIONS))
+
+  (method ^:public ^:static simplifyStackVars ^void [^RootStatement root ^StructMethod mt
+                                                     ^StructClass cl ^StackSimplifyOptions options]
+    (let [^{:tag (Set Integer)} setReorderedIfs (^:diamond HashSet.)
+          ^:mutable ^SSAUConstructorSparseEx ssau nil
+          ^:mutable ^boolean found false]
+      (loop []
+        (set! found false)
+        (let [first (nil? ssau)
+              ssa (SSAConstructorSparseEx.)]
+          (.splitVariables ssa root mt)
+          (while (SimplifyExprentsHelper/simplifyStackVarsStatement
+                   root
+                   setReorderedIfs
+                   ssa
+                   cl
+                   first)
+            (ValidationHelper/validateStatement root)
+            (set! found true))
+          (StackVarsProcessor/setVersionsToNull root)
+          (SequenceHelper/condenseSequences root)
+          (ValidationHelper/validateStatement root)
+          (set! ssau (SSAUConstructorSparseEx.))
+          (.splitVariables ssau root mt)
+          (when first
+            (StackVarsProcessor/setEffectivelyFinalVars root ssau (^:diamond HashMap.))
+            (ValidationHelper/validateStatement root))
+          (when (StackVarsProcessor/iterateStatements root ssau options)
+            (ValidationHelper/validateStatement root)
+            (set! found true))
+          (StackVarsProcessor/setVersionsToNull root))
+        (when found (recur)))
+      (set! ssau (SSAUConstructorSparseEx.))
+      (.splitVariables ssau root mt)
+      (ValidationHelper/validateStatement root)
+      (StackVarsProcessor/iterateStatements root ssau options)
+      (StackVarsProcessor/setVersionsToNull root)))
+
+  (method ^:public ^:static setVersionsToNull ^void [^Statement stat]
+    (if (nil? (.getExprents stat))
+        (do
+          (for-each [^Statement st (.getStats stat)] (StackVarsProcessor/setVersionsToNull st))
+          (for-each [^Exprent exprent (.getStatExprents stat)]
+            (StackVarsProcessor/setExprentVersionsToNull exprent)))
+        (for-each [^Exprent exprent (.getExprents stat)]
+          (StackVarsProcessor/setExprentVersionsToNull exprent))))
+
+  (method ^:private ^:static setExprentVersionsToNull ^void [^Exprent exprent]
+    (for-each [^Exprent expr (.getAllExprents exprent true true)]
+      (when-instance [^VarExprent var expr] (.setVersion var 0))))
+
+  (method ^:private ^:static iterateStatements ^boolean [^RootStatement root
+                                                         ^SSAUConstructorSparseEx ssa
+                                                         ^StackSimplifyOptions options]
+    (let [flatthelper (FlattenStatementsHelper.)
+          dgraph (.buildDirectGraph flatthelper root)
+          ^:mutable res false
+          ^{:tag (Set DirectNode)} setVisited (^:diamond HashSet.)
+          ^{:tag (LinkedList DirectNode)} stack (^:diamond LinkedList.)
+          ^{:tag (LinkedList (Map VarVersionPair Exprent))} stackMaps (^:diamond LinkedList.)]
+      (.add stack (.-first dgraph))
+      (.add stackMaps (^:diamond HashMap.))
+      (let [^{:tag (Map VarVersionPair StructLocalVariableTableAttribute$LocalVariable)} lvts
+              (^:diamond HashMap.)
+            ret (new int/1 [0 0])]
+        (while (not (.isEmpty stack))
+          (let [^:mutable nd (cast DirectNode (.removeFirst stack))
+                ^{:tag (Map VarVersionPair Exprent)} mapVarValues (cast
+                                                                    Map
+                                                                    (.removeFirst stackMaps))]
+            (when-not (.contains setVisited nd)
+              (.add setVisited nd)
+              (let [^{:tag (List (List Exprent))} lstLists (^:diamond ArrayList.)]
+                (when-not (.isEmpty (.-exprents nd)) (.add lstLists (.-exprents nd)))
+                (let [^{:tag (List DirectEdge)} succs (.getSuccessors nd DirectEdgeType/REGULAR)]
+                  (when (== (.size succs) 1)
+                    (let [ndsucc (.getDestination (cast DirectEdge (.get succs 0)))]
+                      (when (and (identical? (.-type ndsucc) DirectNodeType/TAIL)
+                                 (not (.isEmpty (.-exprents ndsucc))))
+                        (.add lstLists
+                              (.-exprents (.getDestination (cast DirectEdge (.get succs 0)))))
+                        (set! nd ndsucc))))
+                  (let [^:mutable ^int stackStage 0]
+                    (while (< stackStage 2)
+                      (when-not (DecompilerContext/getOption "simplify-stack") (set! stackStage 2))
+                      (loop [^int i 0]
+                        (when (< i (.size lstLists))
+                          (let [^{:tag (List Exprent)} lst (cast List (.get lstLists i))]
+                            (let [^:mutable ^int index 0]
+                              (while (< index (.size lst))
+                                (let [^:mutable ^Exprent next nil]
+                                  (if (== index (unchecked-subtract-int (.size lst) 1))
+                                      (when (< i (unchecked-subtract-int (.size lstLists) 1))
+                                        (set! next
+                                              (cast
+                                                Exprent
+                                                (.get
+                                                  (cast
+                                                    List
+                                                    (.get lstLists (unchecked-add-int i 1)))
+                                                  0))))
+                                      (set! next
+                                            (cast Exprent (.get lst (unchecked-add-int index 1)))))
+                                  (let [simplifyAcrossStack (== stackStage 1)]
+                                    (StackVarsProcessor/iterateExprent
+                                      lst
+                                      (.-statement nd)
+                                      lvts
+                                      index
+                                      next
+                                      mapVarValues
+                                      ssa
+                                      simplifyAcrossStack
+                                      ret
+                                      options)
+                                    (if (< (aget ret 0) 0)
+                                        (set! index (unchecked-inc-int index))
+                                        (set! index (aget ret 0)))
+                                    (let [changed (== (aget ret 1) 1)]
+                                      (set! res ^:eager (or res changed))
+                                      (when changed (set! stackStage 2)))))))
+                            (recur (unchecked-inc-int i)))))
+                      (set! stackStage (unchecked-inc-int stackStage))))
+                  (for-each [^DirectEdge ndx succs]
+                    (.add stack (.getDestination ndx))
+                    (.add stackMaps (^:diamond HashMap. mapVarValues)))
+                  (when (and (.isEmpty (.-exprents nd))
+                             (or (or (identical? (.-type nd) DirectNodeType/INIT)
+                                     (identical? (.-type nd) DirectNodeType/CONDITION))
+                                 (identical? (.-type nd) DirectNodeType/INCREMENT)))
+                    (.add (.-exprents nd) nil)
+                    (when-instance [^DoStatement loop (.-statement nd)]
+                      (when (identical? (.getLooptype loop) DoStatement$Type/FOR)
+                        (when (nil? (.getInitExprent loop))
+                          (when (nil? (.getIncExprent loop))
+                            (.setLooptype loop DoStatement$Type/WHILE)))))))))))
+        (.iterateExprentsDeep dgraph
+                              (lambda DirectGraph$ExprentIterator ^int [^Exprent ex]
+                                (when-instance [^VarExprent var ex]
+                                  (when (.containsKey lvts (.getVarVersionPair var))
+                                    (let [lvt (cast
+                                                StructLocalVariableTableAttribute$LocalVariable
+                                                (.get lvts (.getVarVersionPair var)))]
+                                      (when (nil? (.getLVT var)) (.setLVT var lvt)))))
+                                0))
+        res)))
+
+  (method ^:private ^:static isReplaceableVar ^Exprent [^Exprent exprent
+                                                        ^{:tag (Map VarVersionPair Exprent)} mapVarValues]
+    (let [^:mutable ^Exprent dest nil]
+      (when-instance [^VarExprent var exprent]
+        (set! dest (cast Exprent (.get mapVarValues (VarVersionPair. var)))))
+      dest))
+
+  (method ^:private ^:static replaceSingleVar ^void [^Exprent parent ^VarExprent var ^Exprent dest
+                                                     ^SSAUConstructorSparseEx ssau]
+    (.replaceExprent parent var dest)
+    (.addBytecodeOffsets dest (.-bytecode var))
+    (let [liveMap (.getLiveVarVersionsMap ssau (VarVersionPair. var))]
+      (for-each [^VarVersionPair pair (StackVarsProcessor/getAllVersions dest)]
+        (let [node (cast VarVersionNode (.getWithKey (.-nodes (.getSsuVersions ssau)) pair))]
+          (when (some? (.-live node))
+            (for-each [^{:tag (Map$Entry Integer (FastSparseSetFactory$FastSparseSet Integer))} entry
+                         (.entryList (.-live node))]
+              (let [key (cast Integer (.getKey entry))]
+                (if (.containsKey liveMap key)
+                    (let [^{:tag (FastSparseSetFactory$FastSparseSet Integer)} set (cast
+                                                                                     FastSparseSetFactory$FastSparseSet
+                                                                                     (.getValue
+                                                                                       entry))]
+                      (.complement set (.get liveMap key))
+                      (when (.isEmpty set) (.remove (.-live node) key)))
+                    (.remove (.-live node) key)))))))))
+
+  (method ^:private ^:static iterateExprent ^void [^{:tag (List Exprent)} lstExprents
+                                                   ^Statement stat
+                                                   ^{:tag (Map VarVersionPair StructLocalVariableTableAttribute$LocalVariable)} lvts
+                                                   ^int index ^:mutable ^Exprent next
+                                                   ^{:tag (Map VarVersionPair Exprent)} mapVarValues
+                                                   ^SSAUConstructorSparseEx ssau
+                                                   ^boolean simplifyAcrossStack ^int/1 ret
+                                                   ^StackSimplifyOptions options]
+    (let [exprent (cast Exprent (.get lstExprents index))
+          ^:mutable ^int changed 0
+          arr (new Object/1 [nil (Boolean/valueOf false) (Boolean/valueOf false)])
+          ^:mutable ^boolean isReplaceable false]
+      (for-each [^:mutable ^Exprent expr (.getAllExprents exprent)]
+        (loop []
+          (StackVarsProcessor/iterateChildExprent expr exprent next mapVarValues ssau arr options)
+          (let [retexpr (cast Exprent (aget arr 0))]
+            (set! changed (bit-or-int changed (if (.booleanValue (cast Boolean (aget arr 1))) 1 0)))
+            (set! isReplaceable (cast Boolean (aget arr 2)))
+            (when (some? retexpr)
+              (if isReplaceable
+                  (do
+                    (StackVarsProcessor/replaceSingleVar
+                      exprent
+                      (cast VarExprent expr)
+                      retexpr
+                      ssau)
+                    (set! expr retexpr))
+                  (do
+                    (.replaceExprent exprent expr retexpr)
+                    (.addBytecodeOffsets retexpr (.-bytecode expr))))
+              (set! changed 1)))
+          (when isReplaceable (recur))))
+      (if (instance? VarExprent exprent)
+          (let [res (StackVarsProcessor/isReplaceableVar exprent mapVarValues)]
+            (if (nil? res)
+                (StackVarsProcessor/setRet ret -1 0)
+                (do
+                  (.set lstExprents index res)
+                  (StackVarsProcessor/setRet ret (unchecked-add-int index 1) 1))))
+          (let [^:mutable ^VarExprent left nil
+                ^:mutable ^Exprent right nil]
+            (when (and (instance? AssignmentExprent exprent)
+                       (nil? (.getCondType (cast AssignmentExprent exprent))))
+              (let [as (cast AssignmentExprent exprent)]
+                (when (instance? VarExprent (.getLeft as))
+                  (set! left (cast VarExprent (.getLeft as)))
+                  (set! right (.getRight as)))))
+            (if (or (nil? left) (.isEffectivelyFinal left))
+                (StackVarsProcessor/setRet ret -1 changed)
+                (let [leftVar (VarVersionPair. left)
+                      ^{:tag (List VarVersionNode)} usedVers (^:diamond ArrayList.)
+                      notdom (StackVarsProcessor/getUsedVersions ssau leftVar usedVers)]
+                  (if (and (not notdom) (.isEmpty usedVers))
+                      (cond
+                        (and (and (.isStack left) (nil? (.getLVT left)))
+                             (or (or (instance? InvocationExprent right)
+                                     (instance? AssignmentExprent right))
+                                 (instance? NewExprent right)))
+                          (if-instance [^NewExprent nexpr right]
+                            (cond
+                              (or (> (.-arrayDim (.getNewType nexpr)) 0)
+                                  (not (identical? (.-type (.getNewType nexpr)) CodeType/OBJECT)))
+                                (StackVarsProcessor/setRet ret -1 changed)
+                              (and (not (instance? AssignmentExprent right))
+                                   (StackVarsProcessor/storedNotPopped
+                                     stat
+                                     (cast Exprent (.get lstExprents index))))
+                                (StackVarsProcessor/setRet ret -1 changed)
+                              :else
+                                (do
+                                  (.set lstExprents index right)
+                                  (StackVarsProcessor/setRet ret (unchecked-add-int index 1) 1)))
+                            (if (and (not (instance? AssignmentExprent right))
+                                     (StackVarsProcessor/storedNotPopped
+                                       stat
+                                       (cast Exprent (.get lstExprents index))))
+                                (StackVarsProcessor/setRet ret -1 changed)
+                                (do
+                                  (.set lstExprents index right)
+                                  (StackVarsProcessor/setRet ret (unchecked-add-int index 1) 1))))
+                        (instance? VarExprent right)
+                          (cond
+                            (and (not (.isCatchTempVar (cast VarExprent right)))
+                                 (or (or (StackVarsProcessor/declaredByStore
+                                           stat
+                                           left
+                                           (cast Exprent (.get lstExprents index)))
+                                         (StackVarsProcessor/coveredByLVT
+                                           stat
+                                           left
+                                           (cast Exprent (.get lstExprents index))))
+                                     (StackVarsProcessor/slotNeverLoaded stat left)))
+                              (StackVarsProcessor/setRet ret -1 changed)
+                            (StackVarsProcessor/totalPatternBinding stat index)
+                              (StackVarsProcessor/setRet ret -1 changed)
+                            (StackVarsProcessor/chainedAssignment stat left)
+                              (StackVarsProcessor/setRet ret -1 changed)
+                            :else
+                              (do
+                                (StackVarsProcessor/onDeletedVar stat left right lvts ssau)
+                                (.remove lstExprents index)
+                                (StackVarsProcessor/setRet ret index 1)))
+                        (.isStack left)
+                          (if-instance [^FunctionExprent func right]
+                            (cond
+                              (.isPostfixPPMM (.getFuncType func))
+                                (do
+                                  (.set lstExprents index right)
+                                  (StackVarsProcessor/setRet ret index 1))
+                              (or (not (identical?
+                                         (.getFuncType func)
+                                         FunctionExprent$FunctionType/CAST))
+                                  (instance? InvocationExprent (.get (.getLstOperands func) 0)))
+                                (StackVarsProcessor/setRet ret -1 changed)
+                              :else
+                                (do
+                                  (.remove lstExprents index)
+                                  (StackVarsProcessor/setRet ret index 1)))
+                            (if (and (.isStack left) (instance? FieldExprent right))
+                                (do
+                                  (.remove lstExprents index)
+                                  (StackVarsProcessor/setRet ret index 1))
+                                (StackVarsProcessor/setRet ret -1 changed)))
+                        (and (.isStack left) (instance? FieldExprent right))
+                          (do (.remove lstExprents index) (StackVarsProcessor/setRet ret index 1))
+                        :else (StackVarsProcessor/setRet ret -1 changed))
+                      (let [useflags (.getExprentUse right)]
+                        (cond
+                          (StackVarsProcessor/storedBeforeUse lstExprents index left right)
+                            (StackVarsProcessor/setRet ret -1 changed)
+                          (or (.isStack left) (.-inlineRegularVars options))
+                            (if (and (== (bit-and-int useflags 1) 0)
+                                     (or notdom (> (.size usedVers) 1)))
+                                (StackVarsProcessor/setRet ret -1 changed)
+                                (let [^{:tag (Map Integer (Set VarVersionPair))} mapVars
+                                        (StackVarsProcessor/getAllVarVersions leftVar right ssau)
+                                      isSelfReference (.containsKey
+                                                        mapVars
+                                                        (Integer/valueOf (.-var leftVar)))]
+                                  (if (and isSelfReference notdom)
+                                      (StackVarsProcessor/setRet ret -1 changed)
+                                      (do
+                                        (when simplifyAcrossStack
+                                          (let [simplifiedAcrossStack
+                                                  (StackVarsProcessor/simplifyAcrossStackExprent
+                                                    lstExprents
+                                                    index
+                                                    next
+                                                    right
+                                                    left)]
+                                            (when (some? simplifiedAcrossStack)
+                                              (set! next simplifiedAcrossStack))))
+                                        (let [^{:tag (Set VarVersionPair)} setNextVars (when (some?
+                                                                                               next)
+                                                                                         (StackVarsProcessor/getAllVersions
+                                                                                           next))]
+                                          (when (and
+                                                  (and
+                                                    (and
+                                                      (not (instance? ConstExprent right))
+                                                      (not (instance? VarExprent right)))
+                                                    (some? setNextVars))
+                                                  (.containsKey
+                                                    mapVars
+                                                    (Integer/valueOf (.-var leftVar))))
+                                            (for-each [^VarVersionNode usedvar usedVers]
+                                              (when-not (.contains
+                                                          setNextVars
+                                                          (VarVersionPair.
+                                                            (.-var usedvar)
+                                                            (.-version usedvar)))
+                                                (StackVarsProcessor/setRet ret -1 changed)
+                                                (return))))
+                                          (.remove mapVars (Integer/valueOf (.-var leftVar)))
+                                          (let [^:mutable vernotreplaced false
+                                                ^:mutable verreplaced false
+                                                ^{:tag (Set VarVersionPair)} setTempUsedVers
+                                                  (^:diamond HashSet.)]
+                                            (for-each [^VarVersionNode usedvar usedVers]
+                                              (let [usedver (VarVersionPair.
+                                                              (.-var usedvar)
+                                                              (.-version usedvar))]
+                                                (if (and
+                                                      (StackVarsProcessor/isVersionToBeReplaced
+                                                        usedver
+                                                        mapVars
+                                                        ssau
+                                                        leftVar)
+                                                      (or
+                                                        (or
+                                                          (or
+                                                            (or
+                                                              (instance? ConstExprent right)
+                                                              (instance? VarExprent right))
+                                                            (instance? FieldExprent right))
+                                                          (nil? setNextVars))
+                                                        (.contains setNextVars usedver)))
+                                                    (do
+                                                      (.add setTempUsedVers usedver)
+                                                      (set! verreplaced true))
+                                                    (set! vernotreplaced true))))
+                                            (if (and isSelfReference vernotreplaced)
+                                                (StackVarsProcessor/setRet ret -1 changed)
+                                                (do
+                                                  (for-each [^VarVersionPair usedver setTempUsedVers]
+                                                    (let [copy (.copy right)]
+                                                      (when (and
+                                                              (instance? FieldExprent right)
+                                                              (.containsKey
+                                                                (.getMapFieldVars ssau)
+                                                                (Integer/valueOf (.-id right))))
+                                                        (.put
+                                                          (.getMapFieldVars ssau)
+                                                          (Integer/valueOf (.-id copy))
+                                                          (cast
+                                                            Integer
+                                                            (.get
+                                                              (.getMapFieldVars ssau)
+                                                              (Integer/valueOf (.-id right))))))
+                                                      (.put mapVarValues usedver copy)))
+                                                  (if (or notdom vernotreplaced)
+                                                      (if verreplaced
+                                                          (StackVarsProcessor/setRet
+                                                            ret
+                                                            (unchecked-add-int index 1)
+                                                            changed)
+                                                          (StackVarsProcessor/setRet ret -1 changed))
+                                                      (do
+                                                        (StackVarsProcessor/onDeletedVar
+                                                          stat
+                                                          left
+                                                          right
+                                                          lvts
+                                                          ssau)
+                                                        (.remove lstExprents index)
+                                                        (StackVarsProcessor/setRet ret index 1)))))))))))
+                          :else
+                            (if-instance [^VarExprent variable right]
+                              (if (.isCatchTempVar variable)
+                                  (if (not (StackVarsProcessor/retypedCatchCopy
+                                             stat
+                                             left
+                                             variable
+                                             exprent))
+                                      (if (and (== (bit-and-int useflags 1) 0)
+                                               (or notdom (> (.size usedVers) 1)))
+                                          (StackVarsProcessor/setRet ret -1 changed)
+                                          (let [^{:tag (Map Integer (Set VarVersionPair))} mapVars
+                                                  (StackVarsProcessor/getAllVarVersions
+                                                    leftVar
+                                                    right
+                                                    ssau)
+                                                isSelfReference (.containsKey
+                                                                  mapVars
+                                                                  (Integer/valueOf (.-var leftVar)))]
+                                            (if (and isSelfReference notdom)
+                                                (StackVarsProcessor/setRet ret -1 changed)
+                                                (do
+                                                  (when simplifyAcrossStack
+                                                    (let [simplifiedAcrossStack
+                                                            (StackVarsProcessor/simplifyAcrossStackExprent
+                                                              lstExprents
+                                                              index
+                                                              next
+                                                              right
+                                                              left)]
+                                                      (when (some? simplifiedAcrossStack)
+                                                        (set! next simplifiedAcrossStack))))
+                                                  (let [^{:tag (Set VarVersionPair)} setNextVars
+                                                          (when (some? next)
+                                                            (StackVarsProcessor/getAllVersions next))]
+                                                    (when (and
+                                                            (and
+                                                              (and
+                                                                (not (instance? ConstExprent right))
+                                                                (not (instance? VarExprent right)))
+                                                              (some? setNextVars))
+                                                            (.containsKey
+                                                              mapVars
+                                                              (Integer/valueOf (.-var leftVar))))
+                                                      (for-each [^VarVersionNode usedvar usedVers]
+                                                        (when-not (.contains
+                                                                    setNextVars
+                                                                    (VarVersionPair.
+                                                                      (.-var usedvar)
+                                                                      (.-version usedvar)))
+                                                          (StackVarsProcessor/setRet ret -1 changed)
+                                                          (return))))
+                                                    (.remove
+                                                      mapVars
+                                                      (Integer/valueOf (.-var leftVar)))
+                                                    (let [^:mutable vernotreplaced false
+                                                          ^:mutable verreplaced false
+                                                          ^{:tag (Set VarVersionPair)} setTempUsedVers
+                                                            (^:diamond HashSet.)]
+                                                      (for-each [^VarVersionNode usedvar usedVers]
+                                                        (let [usedver (VarVersionPair.
+                                                                        (.-var usedvar)
+                                                                        (.-version usedvar))]
+                                                          (if (and
+                                                                (StackVarsProcessor/isVersionToBeReplaced
+                                                                  usedver
+                                                                  mapVars
+                                                                  ssau
+                                                                  leftVar)
+                                                                (or
+                                                                  (or
+                                                                    (or
+                                                                      (or
+                                                                        (instance?
+                                                                          ConstExprent
+                                                                          right)
+                                                                        (instance? VarExprent right))
+                                                                      (instance? FieldExprent right))
+                                                                    (nil? setNextVars))
+                                                                  (.contains setNextVars usedver)))
+                                                              (do
+                                                                (.add setTempUsedVers usedver)
+                                                                (set! verreplaced true))
+                                                              (set! vernotreplaced true))))
+                                                      (if (and isSelfReference vernotreplaced)
+                                                          (StackVarsProcessor/setRet ret -1 changed)
+                                                          (do
+                                                            (for-each [^VarVersionPair usedver
+                                                                         setTempUsedVers]
+                                                              (let [copy (.copy right)]
+                                                                (when (and
+                                                                        (instance?
+                                                                          FieldExprent
+                                                                          right)
+                                                                        (.containsKey
+                                                                          (.getMapFieldVars ssau)
+                                                                          (Integer/valueOf
+                                                                            (.-id right))))
+                                                                  (.put
+                                                                    (.getMapFieldVars ssau)
+                                                                    (Integer/valueOf (.-id copy))
+                                                                    (cast
+                                                                      Integer
+                                                                      (.get
+                                                                        (.getMapFieldVars ssau)
+                                                                        (Integer/valueOf
+                                                                          (.-id right))))))
+                                                                (.put mapVarValues usedver copy)))
+                                                            (if (or notdom vernotreplaced)
+                                                                (if verreplaced
+                                                                    (StackVarsProcessor/setRet
+                                                                      ret
+                                                                      (unchecked-add-int index 1)
+                                                                      changed)
+                                                                    (StackVarsProcessor/setRet
+                                                                      ret
+                                                                      -1
+                                                                      changed))
+                                                                (do
+                                                                  (StackVarsProcessor/onDeletedVar
+                                                                    stat
+                                                                    left
+                                                                    right
+                                                                    lvts
+                                                                    ssau)
+                                                                  (.remove lstExprents index)
+                                                                  (StackVarsProcessor/setRet
+                                                                    ret
+                                                                    index
+                                                                    1)))))))))))
+                                      (StackVarsProcessor/setRet ret -1 changed))
+                                  (StackVarsProcessor/setRet ret -1 changed))
+                              (StackVarsProcessor/setRet ret -1 changed)))))))))))
+
+  (method ^:private ^:static storedBeforeUse ^boolean [^{:tag (List Exprent)} lstExprents ^int index
+                                                       ^VarExprent left ^Exprent right]
+    (let [^{:tag (Set Integer)} read (^:diamond HashSet.)]
+      (StackVarsProcessor/collectReadSlots right read)
+      (if (.isEmpty read)
+          false
+          (do
+            (loop [^int i (unchecked-add-int index 1)]
+              (when (< i (.size lstExprents))
+                (let [later (cast Exprent (.get lstExprents i))]
+                  (if (nil? later)
+                      (recur (unchecked-inc-int i))
+                      (do
+                        (when (StackVarsProcessor/mentionsVarIndex later (.getIndex left))
+                          (return false))
+                        (if (StackVarsProcessor/writesReadSlot later read)
+                            (return true)
+                            (recur (unchecked-inc-int i))))))))
+            false))))
+
+  (method ^:private ^:static originalSlot ^Integer [^VarExprent var]
+    (when-not (.isStack var)
+      (let [proc (.getProcessor var)
+            ^Integer original (when (some? proc) (.getVarOriginalIndex proc (.getIndex var)))]
+        (if (some? original) original (Integer/valueOf (.getIndex var))))))
+
+  (method ^:private ^:static collectReadSlots ^void [^Exprent right ^{:tag (Set Integer)} read]
+    (let [^{:tag (List Exprent)} lst (.getAllExprents right true)]
+      (.add lst right)
+      (for-each [^Exprent expr lst]
+        (when-instance [^VarExprent var expr]
+          (let [slot (StackVarsProcessor/originalSlot var)] (when (some? slot) (.add read slot)))))))
+
+  (method ^:private ^:static mentionsVarIndex ^boolean [^Exprent exprent ^int index]
+    (let [^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+      (.add lst exprent)
+      (for-each [^Exprent expr lst]
+        (when-instance [^VarExprent var expr] (when (== (.getIndex var) index) (return true))))
+      false))
+
+  (method ^:private ^:static writesReadSlot ^boolean [^Exprent exprent ^{:tag (Set Integer)} read]
+    (let [^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+      (.add lst exprent)
+      (for-each [^Exprent expr lst]
+        (let [^:mutable ^VarExprent target nil]
+          (if-instance [^AssignmentExprent assign expr]
+            (if-instance [^VarExprent assigned (.getLeft assign)]
+              (set! target assigned)
+              (when-instance [^FunctionExprent func expr]
+                (when (.isPPMM (.getFuncType func))
+                  (when-not (.isEmpty (.getLstOperands func))
+                    (when-instance [^VarExprent stepped (.get (.getLstOperands func) 0)]
+                      (set! target stepped))))))
+            (when-instance [^FunctionExprent func expr]
+              (when (.isPPMM (.getFuncType func))
+                (when-not (.isEmpty (.getLstOperands func))
+                  (when-instance [^VarExprent stepped (.get (.getLstOperands func) 0)]
+                    (set! target stepped))))))
+          (when (some? target)
+            (let [slot (StackVarsProcessor/originalSlot target)]
+              (when (and (some? slot) (.contains read slot)) (return true))))))
+      false))
+
+  (method ^:public ^:static chainedStore ^boolean [^Statement stat ^Exprent assignment]
+    (let [root (.getTopParent stat)
+          ^FullInstructionSequence seq (when (some? root) (.getInstructionSequence (.-mt root)))
+          offsets (BitSet.)]
+      (.getBytecodeRange assignment offsets)
+      (if (or (nil? seq) (.isEmpty offsets))
+          false
+          (let [^:mutable ^Integer store nil]
+            (loop [^int offset (unchecked-subtract-int (.length offsets) 1)]
+              (when (and (nil? store) (>= offset 0))
+                (set! store (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset))))
+                (recur (unchecked-dec-int offset))))
+            (and (some? store) (StackVarsProcessor/dupBefore seq store))))))
+
+  (method ^:public ^:static chainedAssignment ^boolean [^Statement stat ^VarExprent left]
+    (if (.isStack left)
+        false
+        (let [root (.getTopParent stat)
+              ^FullInstructionSequence seq (when (some? root) (.getInstructionSequence (.-mt root)))]
+          (if (or (or (nil? seq) (nil? (.-bytecode left))) (.isEmpty (.-bytecode left)))
+              false
+              (let [store (cast Integer
+                                (.get (.offsetToIndex seq)
+                                      (Integer/valueOf (.nextSetBit (.-bytecode left) 0))))]
+                (if (nil? store) false (StackVarsProcessor/dupBefore seq store)))))))
+
+  (method ^:private ^:static dupBefore ^boolean [^FullInstructionSequence seq ^int store]
+    (let [^:mutable index store]
+      (while (and (> index 0) (StackVarsProcessor/isStoreOpcode (.-opcode (.getInstr seq index))))
+        (set! index (unchecked-dec-int index)))
+      (and (not (== index store)) (== (.-opcode (.getInstr seq index)) 89))))
+
+  (method ^:private ^:static isStoreOpcode ^boolean [^int opcode]
+    (or (or (and (>= opcode 54) (<= opcode 86)) (== opcode 179)) (== opcode 181)))
+
+  (method ^:private ^:static coveredByLVT ^boolean [^Statement stat ^VarExprent left
+                                                    ^Exprent assignment]
+    (let [root (.getTopParent stat)]
+      (if (or (or (.isStack left) (nil? root)) (nil? (.getLocalVariableAttr (.-mt root))))
+          false
+          (let [offsets (BitSet.)]
+            (.getBytecodeRange assignment offsets)
+            (if (.isEmpty offsets)
+                false
+                (let [store (unchecked-subtract-int (.length offsets) 1)
+                      varproc (cast VarProcessor
+                                    (DecompilerContext/getContextProperty
+                                      DecompilerContext/CURRENT_VAR_PROCESSOR))
+                      ^Integer original (when (some? varproc)
+                                          (.getVarOriginalIndex varproc (.getIndex left)))
+                      ^int slot (if (nil? original) (.getIndex left) (.intValue original))]
+                  (.anyMatch
+                    (.matchingVars (.getLocalVariableAttr (.-mt root)) slot)
+                    (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable v]
+                      (and (<= (.getStart v) store) (<= store (.getEnd v)))))))))))
+
+  (method ^:private ^:static storedNotPopped ^boolean [^Statement stat ^Exprent assignment]
+    (let [root (.getTopParent stat)]
+      (if (or (nil? root) (nil? (.getInstructionSequence (.-mt root))))
+          false
+          (let [offsets (BitSet.)]
+            (.getBytecodeRange assignment offsets)
+            (if (.isEmpty offsets)
+                false
+                (let [seq (.getInstructionSequence (.-mt root))
+                      index (cast Integer
+                                  (.get (.offsetToIndex seq) (Integer/valueOf (.length offsets))))]
+                  (if (nil? index)
+                      false
+                      (let [opcode (.-opcode (.getInstr seq index))]
+                        (and (>= opcode 54) (<= opcode 58))))))))))
+
+  (method ^:private ^:static declaredByStore ^boolean [^Statement stat ^VarExprent left
+                                                       ^Exprent assignment]
+    (let [root (.getTopParent stat)]
+      (if (or (or (nil? root) (nil? (.getLocalVariableAttr (.-mt root))))
+              (nil? (.getInstructionSequence (.-mt root))))
+          false
+          (let [offsets (BitSet.)]
+            (.getBytecodeRange assignment offsets)
+            (if (.isEmpty offsets)
+                false
+                (let [seq (.getInstructionSequence (.-mt root))
+                      ^:mutable ^Integer index nil]
+                  (loop [^int offset (unchecked-subtract-int (.length offsets) 1)]
+                    (when (and (nil? index) (>= offset 0))
+                      (set! index
+                            (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset))))
+                      (recur (unchecked-dec-int offset))))
+                  (if (nil? index)
+                      false
+                      (let [store (.getInstr seq index)]
+                        (if (or (< (.-opcode store) 54) (> (.-opcode store) 78))
+                            false
+                            (let [end (unchecked-add-int (.-startOffset store) (.-length store))
+                                  varproc (cast VarProcessor
+                                                (DecompilerContext/getContextProperty
+                                                  DecompilerContext/CURRENT_VAR_PROCESSOR))
+                                  ^Integer original (when (some? varproc)
+                                                      (.getVarOriginalIndex
+                                                        varproc
+                                                        (.getIndex left)))
+                                  ^int slot (if (nil? original)
+                                                (.getIndex left)
+                                                (.intValue original))]
+                              (.anyMatch
+                                (.matchingVars (.getLocalVariableAttr (.-mt root)) slot)
+                                (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable v]
+                                  (== (.getStart v) end)))))))))))))
+
+  (method ^:private ^:static retypedCatchCopy ^boolean [^Statement stat ^VarExprent left
+                                                        ^VarExprent right ^Exprent assignment]
+    (let [root (.getTopParent stat)]
+      (if (or (or (nil? root) (nil? (.getLocalVariableAttr (.-mt root))))
+              (nil? (.getInstructionSequence (.-mt root))))
+          false
+          (let [offsets (BitSet.)]
+            (.getBytecodeRange assignment offsets)
+            (if (.isEmpty offsets)
+                false
+                (let [seq (.getInstructionSequence (.-mt root))
+                      ^:mutable ^Integer index nil]
+                  (loop [^int offset (unchecked-subtract-int (.length offsets) 1)]
+                    (when (and (nil? index) (>= offset 0))
+                      (set! index
+                            (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset))))
+                      (recur (unchecked-dec-int offset))))
+                  (if (nil? index)
+                      false
+                      (let [store (.getInstr seq index)]
+                        (if (or (< (.-opcode store) 54) (> (.-opcode store) 78))
+                            false
+                            (do
+                              (for-each [^ExceptionHandler entry (.getHandlers
+                                                                   (.exceptionTable seq))]
+                                (when (== (.-startOffset (.getInstr seq (.handler entry)))
+                                          (.-startOffset store))
+                                  (return false)))
+                              (if (StackVarsProcessor/namedCatchParameter root seq offsets)
+                                  true
+                                  (let [end (unchecked-add-int
+                                              (.-startOffset store)
+                                              (.-length store))
+                                        varproc (cast
+                                                  VarProcessor
+                                                  (DecompilerContext/getContextProperty
+                                                    DecompilerContext/CURRENT_VAR_PROCESSOR))
+                                        ^Integer original (when (some? varproc)
+                                                            (.getVarOriginalIndex
+                                                              varproc
+                                                              (.getIndex left)))
+                                        ^int slot (if (nil? original)
+                                                      (.getIndex left)
+                                                      (.intValue original))
+                                        copy (cast
+                                               String
+                                               (.orElse
+                                                 (.findFirst
+                                                   (.map
+                                                     (.filter
+                                                       (.matchingVars
+                                                         (.getLocalVariableAttr (.-mt root))
+                                                         slot)
+                                                       (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable v]
+                                                         (== (.getStart v) end)))
+                                                     (method-ref
+                                                       Function
+                                                       ^String [StructLocalVariableTableAttribute$LocalVariable]
+                                                       StructLocalVariableTableAttribute$LocalVariable/.getDescriptor)))
+                                                 nil))]
+                                    (if (some? copy)
+                                        (not (.equals (VarType. copy) (.getVarType right)))
+                                        (let [at (.-startOffset store)]
+                                          (.anyMatch
+                                            (.matchingVars (.getLocalVariableAttr (.-mt root)) slot)
+                                            (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable v]
+                                              (and (< (.getStart v) at) (< at (.getEnd v)))))))))))))))))))
+
+  (method ^:private ^:static namedCatchParameter ^boolean [^RootStatement root
+                                                           ^FullInstructionSequence seq
+                                                           ^BitSet offsets]
+    (let [first (.nextSetBit offsets 0)]
+      (for-each [^ExceptionHandler entry (.getHandlers (.exceptionTable seq))]
+        (let [handler (.getInstr seq (.handler entry))]
+          (when (and (and (and (>= (.-opcode handler) 54) (<= (.-opcode handler) 78))
+                          (> (.operandsCount handler) 0))
+                     (== (unchecked-add-int (.-startOffset handler) (.-length handler)) first))
+            (let [slot (.operand handler 0)]
+              (return
+                (.anyMatch
+                  (.matchingVars (.getLocalVariableAttr (.-mt root)) slot)
+                  (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable v]
+                    (== (.getStart v) first))))))))
+      false))
+
+  (method ^:private ^:static onDeletedVar ^void [^Statement stat ^VarExprent left ^Exprent right
+                                                 ^{:tag (Map VarVersionPair StructLocalVariableTableAttribute$LocalVariable)} lvts
+                                                 ^SSAUConstructorSparseEx ssau]
+    (when-instance [^VarExprent rightVar right]
+      (when (nil? (.getLVT rightVar))
+        (when (some? (.getLVT left))
+          (let [versions (.getSsuVersions ssau)
+                node (cast VarVersionNode
+                           (.getWithKey (.-nodes versions) (.getVarVersionPair left)))
+                ^{:tag (Deque VarVersionNode)} nodes (^:diamond ArrayDeque.)
+                ^{:tag (Set VarVersionNode)} seen (^:diamond HashSet.)]
+            (.add nodes node)
+            (while (not (.isEmpty nodes))
+              (let [nd (cast VarVersionNode (.poll nodes))]
+                (.add seen nd)
+                (when (== (.-var nd) (.getIndex rightVar)) (.put lvts (.asPair nd) (.getLVT left)))
+                (for-each [^VarVersionNode pred (StackVarsProcessor/predecessors
+                                                  nd
+                                                  versions
+                                                  (.getVarAssignmentMap ssau))]
+                  (if (nil? pred)
+                      (ValidationHelper/validateTrue false "Predecessor is null!")
+                      (when-not (.contains seen pred) (.add nodes pred))))))
+            (let [catchSt (StackVarsProcessor/enclosingCatch stat)]
+              (when (some? catchSt)
+                (for-each [^VarExprent var (.getVars catchSt)]
+                  (when (== (.getIndex var) (.getIndex rightVar)) (.setLVT var (.getLVT left)))))))))))
+
+  (method ^:private ^:static predecessors ^{:tag (Set VarVersionNode)} [^VarVersionNode node
+                                                                        ^VarVersionsGraph graph
+                                                                        ^{:tag (Map VarVersionPair VarVersionPair)} assignments]
+    (let [^{:tag (Set VarVersionNode)} res (^:diamond HashSet.)]
+      (.addAll res (.-predecessors node))
+      (let [assign (cast VarVersionPair (.get assignments (.asPair node)))]
+        (when (some? assign) (.add res (cast VarVersionNode (.getWithKey (.-nodes graph) assign))))
+        res)))
+
+  (method ^:private ^:static enclosingCatch ^CatchStatement [^:mutable ^Statement stat]
+    (while (some? (.getParent stat))
+      (when-instance [^CatchStatement st (.getParent stat)] (return st))
+      (set! stat (.getParent stat)))
+    nil)
+
+  (method ^:private ^:static simplifyAcrossStackExprent ^Exprent [^{:tag (List Exprent)} exprents
+                                                                  ^int index ^Exprent next
+                                                                  ^Exprent right ^VarExprent left]
+    (let [^:mutable ^Exprent ret nil]
+      (when (and (instance? AssignmentExprent next)
+                 (< index (unchecked-subtract-int (.size exprents) 2)))
+        (let [nextRight (.getRight (cast AssignmentExprent next))
+              ^{:tag (List Exprent)} allRight (.getAllExprents right true)
+              ^{:tag (List Exprent)} allNextRight (.getAllExprents nextRight true)]
+          (cond
+            (and (== (.size allRight) (.size allNextRight)) (not (.isEmpty allRight)))
+              (let [ok (StackVarsProcessor/areTreesEqual left allRight allNextRight)]
+                (when ok (set! ret (cast Exprent (.get exprents (unchecked-add-int index 2))))))
+            (> (.size allNextRight) (.size allRight))
+              (for-each [^Exprent exprent allNextRight]
+                (let [^{:tag (List Exprent)} subtree (.getAllExprents exprent true)]
+                  (when (and (== (.size allRight) (.size subtree)) (not (.isEmpty allRight)))
+                    (let [ok (StackVarsProcessor/areTreesEqual left allRight subtree)]
+                      (when ok
+                        (set! ret (cast Exprent (.get exprents (unchecked-add-int index 2))))
+                        (break)))))))))
+      ret))
+
+  (method ^:private ^:static setRet ^void [^int/1 ret ^int a ^int b]
+    (aset ret 0 a)
+    (aset ret 1 b))
+
+  (method ^:private ^:static areTreesEqual ^boolean [^VarExprent left ^{:tag (List Exprent)} treeA
+                                                     ^{:tag (List Exprent)} treeB]
+    (let [^:mutable ok true]
+      (loop [^int i 0]
+        (when (< i (.size treeA))
+          (let [a (cast Exprent (.get treeA i))
+                b (cast Exprent (.get treeB i))]
+            (if (not (identical? (.-type a) (.-type b)))
+                (set! ok false)
+                (do
+                  (when (and (instance? VarExprent a) (instance? VarExprent b))
+                    (let [va (cast VarExprent a)
+                          vb (cast VarExprent b)]
+                      (when-not (== (.getIndex va) (.getIndex vb)) (set! ok false) (break))
+                      (when (== (.getIndex vb) (.getIndex left)) (set! ok false) (break))))
+                  (when (and (instance? FieldExprent a) (instance? FieldExprent b))
+                    (let [fa (cast FieldExprent a)
+                          fb (cast FieldExprent b)]
+                      (when (or (or (or (not (InterpreterUtil/equalObjects
+                                               (.getName fa)
+                                               (.getName fb)))
+                                        (not (InterpreterUtil/equalObjects
+                                               (.getClassname fa)
+                                               (.getClassname fb))))
+                                    (not (InterpreterUtil/equalObjects
+                                           (Boolean/valueOf (.isStatic fa))
+                                           (Boolean/valueOf (.isStatic fb)))))
+                                (not (InterpreterUtil/equalObjects
+                                       (.getDescriptor fa)
+                                       (.getDescriptor fb))))
+                        (set! ok false)
+                        (break))))
+                  (if (and (and (instance? ConstExprent a) (instance? ConstExprent b))
+                           (not (.equals a b)))
+                      (set! ok false)
+                      (recur (unchecked-inc-int i))))))))
+      ok))
+
+  (method ^:private ^:static getAllVersions ^{:tag (Set VarVersionPair)} [^Exprent exprent]
+    (let [^{:tag (Set VarVersionPair)} res (^:diamond HashSet.)
+          ^{:tag (List Exprent)} exprents (.getAllExprents exprent true)]
+      (.add exprents exprent)
+      (for-each [^Exprent expr exprents]
+        (when-instance [^VarExprent var expr] (.add res (VarVersionPair. var))))
+      res))
+
+  (method ^:private ^:static iterateChildExprent ^void [^Exprent exprent ^Exprent parent
+                                                        ^Exprent next
+                                                        ^{:tag (Map VarVersionPair Exprent)} mapVarValues
+                                                        ^SSAUConstructorSparseEx ssau ^Object/1 ret
+                                                        ^StackSimplifyOptions options]
+    (let [^:mutable changed false
+          arr (new Object/1 [nil (Boolean/valueOf false) (Boolean/valueOf false)])
+          ^:mutable ^boolean isReplaceable false]
+      (for-each [^:mutable ^Exprent expr (.getAllExprents exprent)]
+        (loop []
+          (StackVarsProcessor/iterateChildExprent expr parent next mapVarValues ssau arr options)
+          (let [retexpr (cast Exprent (aget arr 0))]
+            (set! changed
+                  (let [a-7 changed b-8 (.booleanValue (cast Boolean (aget arr 1)))] (or a-7 b-8)))
+            (set! isReplaceable (cast Boolean (aget arr 2)))
+            (when (some? retexpr)
+              (if isReplaceable
+                  (do
+                    (StackVarsProcessor/replaceSingleVar
+                      exprent
+                      (cast VarExprent expr)
+                      retexpr
+                      ssau)
+                    (set! expr retexpr))
+                  (do
+                    (.replaceExprent exprent expr retexpr)
+                    (.addBytecodeOffsets retexpr (.-bytecode expr))))
+              (set! changed true)))
+          (when isReplaceable (recur))))
+      (let [dest (StackVarsProcessor/isReplaceableVar exprent mapVarValues)]
+        (if (nil? dest)
+            (let [^:mutable ^VarExprent left nil
+                  ^:mutable ^Exprent right nil]
+              (when-instance [^AssignmentExprent as exprent]
+                (when (nil? (.getCondType as))
+                  (when (instance? VarExprent (.getLeft as))
+                    (set! left (cast VarExprent (.getLeft as)))
+                    (set! right (.getRight as)))))
+              (if (or (nil? left) (.isEffectivelyFinal left))
+                  (StackVarsProcessor/setRet ret nil changed false)
+                  (do
+                    (set! isReplaceable false)
+                    (when (nil? next)
+                      (when-instance [^MonitorExprent monexpr parent]
+                        (when (identical? (.getMonType monexpr) MonitorExprent$Type/ENTER)
+                          (when (.equals exprent (.getValue monexpr)) (set! isReplaceable true)))))
+                    (if (or (or (.isStack left) (.-inlineRegularVars options)) isReplaceable)
+                        (let [leftVar (VarVersionPair. left)
+                              ^{:tag (List VarVersionNode)} usedVers (^:diamond ArrayList.)
+                              notdom (StackVarsProcessor/getUsedVersions ssau leftVar usedVers)]
+                          (cond
+                            (and (not notdom) (.isEmpty usedVers))
+                              (StackVarsProcessor/setRet ret right changed false)
+                            (.isStack left)
+                              (let [useflags (.getExprentUse right)]
+                                (if (== (bit-and-int useflags 3) 3)
+                                    (let [^{:tag (Map Integer (Set VarVersionPair))} mapVars
+                                            (StackVarsProcessor/getAllVarVersions
+                                              leftVar
+                                              right
+                                              ssau)]
+                                      (if (and (.containsKey
+                                                 mapVars
+                                                 (Integer/valueOf (.-var leftVar)))
+                                               notdom)
+                                          (StackVarsProcessor/setRet ret nil changed false)
+                                          (do
+                                            (.remove mapVars (Integer/valueOf (.-var leftVar)))
+                                            (let [^{:tag (Set VarVersionPair)} setAllowedVars
+                                                    (StackVarsProcessor/getAllVersions parent)]
+                                              (when (some? next)
+                                                (.addAll
+                                                  setAllowedVars
+                                                  (StackVarsProcessor/getAllVersions next)))
+                                              (let [^:mutable vernotreplaced false
+                                                    ^{:tag (Set VarVersionPair)} setTempUsedVers
+                                                      (^:diamond HashSet.)]
+                                                (for-each [^VarVersionNode usedvar usedVers]
+                                                  (let [usedver (VarVersionPair.
+                                                                  (.-var usedvar)
+                                                                  (.-version usedvar))]
+                                                    (if (and
+                                                          (StackVarsProcessor/isVersionToBeReplaced
+                                                            usedver
+                                                            mapVars
+                                                            ssau
+                                                            leftVar)
+                                                          (or
+                                                            (instance? VarExprent right)
+                                                            (.contains setAllowedVars usedver)))
+                                                        (.add setTempUsedVers usedver)
+                                                        (set! vernotreplaced true))))
+                                                (if (or notdom vernotreplaced)
+                                                    (StackVarsProcessor/setRet
+                                                      ret
+                                                      nil
+                                                      changed
+                                                      false)
+                                                    (do
+                                                      (for-each [^VarVersionPair usedver
+                                                                   setTempUsedVers]
+                                                        (let [copy (.copy right)]
+                                                          (when (and
+                                                                  (instance? FieldExprent right)
+                                                                  (.containsKey
+                                                                    (.getMapFieldVars ssau)
+                                                                    (Integer/valueOf (.-id right))))
+                                                            (.put
+                                                              (.getMapFieldVars ssau)
+                                                              (Integer/valueOf (.-id copy))
+                                                              (cast
+                                                                Integer
+                                                                (.get
+                                                                  (.getMapFieldVars ssau)
+                                                                  (Integer/valueOf (.-id right))))))
+                                                          (.put mapVarValues usedver copy)))
+                                                      (StackVarsProcessor/setRet
+                                                        ret
+                                                        right
+                                                        changed
+                                                        false))))))))
+                                    (StackVarsProcessor/setRet ret nil changed false)))
+                            :else (StackVarsProcessor/setRet ret nil changed false)))
+                        (StackVarsProcessor/setRet ret nil changed false)))))
+            (StackVarsProcessor/setRet ret dest true true)))))
+
+  (method ^:private ^:static setRet ^void [^Object/1 ret a ^boolean b ^boolean c]
+    (aset ret 0 a)
+    (aset ret 1 (Boolean/valueOf b))
+    (aset ret 2 (Boolean/valueOf c)))
+
+  (method ^:private ^:static getUsedVersions ^boolean [^SSAUConstructorSparseEx ssa
+                                                       ^VarVersionPair var
+                                                       ^{:tag (List (? super VarVersionNode))} res]
+    (let [ssu (.getSsuVersions ssa)
+          node (cast VarVersionNode (.getWithKey (.-nodes ssu) var))
+          ^{:tag (Set VarVersionNode)} setVisited (^:diamond HashSet.)
+          ^{:tag (Set VarVersionNode)} setNotDoms (^:diamond HashSet.)
+          ^{:tag (Deque VarVersionNode)} stack (^:diamond ArrayDeque.)]
+      (.add stack node)
+      (while (not (.isEmpty stack))
+        (let [nd (cast VarVersionNode (.poll stack))]
+          (.add setVisited nd)
+          (when-not (identical? nd node) (.add res nd))
+          (for-each [^VarVersionNode dest (.-successors nd)]
+            (when-not (.contains setVisited dest)
+              (let [^:mutable isDominated true]
+                (for-each [^VarVersionNode source (.-predecessors dest)]
+                  (when-not (.contains setVisited source) (set! isDominated false) (break)))
+                (if isDominated (.add stack dest) (.add setNotDoms dest)))))))
+      (.removeAll setNotDoms setVisited)
+      (not (.isEmpty setNotDoms))))
+
+  (method ^:private ^:static isVersionToBeReplaced ^boolean [^VarVersionPair usedvar
+                                                             ^{:tag (Map Integer (Set VarVersionPair))} mapVars
+                                                             ^SSAUConstructorSparseEx ssau
+                                                             ^VarVersionPair leftpaar]
+    (let [ssuversions (.getSsuVersions ssau)]
+      (if (some? (.-phantomNode (cast VarVersionNode (.getWithKey (.-nodes ssuversions) usedvar))))
+          false
+          (let [mapLiveVars (.getLiveVarVersionsMap ssau usedvar)]
+            (cond
+              (nil? mapLiveVars) false
+              (not (InterpreterUtil/equalObjects
+                     (.get (.getMapVersionFirstRange ssau) leftpaar)
+                     (.get (.getMapVersionFirstRange ssau) usedvar)))
+                false
+              :else
+                (do
+                  (for-each [^{:tag (Map$Entry Integer (Set VarVersionPair))} ent (.entrySet
+                                                                                    mapVars)]
+                    (let [^{:tag (FastSparseSetFactory$FastSparseSet Integer)} liveverset (.get
+                                                                                            mapLiveVars
+                                                                                            (.intValue
+                                                                                              (cast
+                                                                                                Integer
+                                                                                                (.getKey
+                                                                                                  ent))))]
+                      (when (nil? liveverset) (return false))
+                      (let [^{:tag (Set VarVersionNode)} domset (^:diamond HashSet.)]
+                        (for-each [^VarVersionPair verpaar (cast Set (.getValue ent))]
+                          (.add domset
+                                (cast VarVersionNode (.getWithKey (.-nodes ssuversions) verpaar))))
+                        (let [^:mutable isdom true]
+                          (for-each [^int livever liveverset]
+                            (let [node (cast VarVersionNode
+                                             (.getWithKey
+                                               (.-nodes ssuversions)
+                                               (VarVersionPair.
+                                                 (.intValue (cast Integer (.getKey ent)))
+                                                 livever)))]
+                              (when-not (.isDominatorSet ssuversions node domset)
+                                (set! isdom false)
+                                (break))))
+                          (when-not isdom (return false))))))
+                  true))))))
+
+  (method ^:private ^:static getAllVarVersions ^{:tag (Map Integer (Set VarVersionPair))} [^VarVersionPair leftvar
+                                                                                           ^Exprent exprent
+                                                                                           ^SSAUConstructorSparseEx ssau]
+    (let [^{:tag (Map Integer (Set VarVersionPair))} map (^:diamond HashMap.)
+          mapLiveVars (.getLiveVarVersionsMap ssau leftvar)
+          ^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+      (.add lst exprent)
+      (for-each [^Exprent expr lst]
+        (cond
+          (instance? VarExprent expr)
+            (let [varindex (.getIndex (cast VarExprent expr))]
+              (if (not (== (.-var leftvar) varindex))
+                  (do
+                    (when-not (.containsKey mapLiveVars varindex)
+                      (throw (RuntimeException. "inconsistent live map!")))
+                    (let [^{:tag (Set VarVersionPair)} verset (^:diamond HashSet.)]
+                      (for-each [^int vers (.get mapLiveVars varindex)]
+                        (.add verset (VarVersionPair. varindex vers)))
+                      (.put map (Integer/valueOf varindex) verset)))
+                  (.put map (Integer/valueOf varindex) nil)))
+          (and (instance? FieldExprent expr)
+               (.containsKey (.getMapFieldVars ssau) (Integer/valueOf (.-id expr))))
+            (let [varindex (.intValue (cast Integer
+                                            (.get
+                                              (.getMapFieldVars ssau)
+                                              (Integer/valueOf (.-id expr)))))]
+              (when (.containsKey mapLiveVars varindex)
+                (let [^{:tag (Set VarVersionPair)} verset (^:diamond HashSet.)]
+                  (for-each [^int vers (.get mapLiveVars varindex)]
+                    (.add verset (VarVersionPair. varindex vers)))
+                  (.put map (Integer/valueOf varindex) verset))))))
+      map))
+
+  (method ^:private ^:static setEffectivelyFinalVars ^void [^Statement stat
+                                                            ^SSAUConstructorSparseEx ssau
+                                                            ^{:tag (Map VarVersionPair VarExprent)} varLookupMap]
+    (when (and (some? (.getExprents stat)) (not (.isEmpty (.getExprents stat))))
+      (loop [^int i 0]
+        (when (< i (.size (.getExprents stat)))
+          (StackVarsProcessor/setEffectivelyFinalVars
+            stat
+            (cast Exprent (.get (.getExprents stat) i))
+            ssau
+            i
+            (.getExprents stat)
+            varLookupMap)
+          (recur (unchecked-inc-int i)))))
+    (for-each [^Statement st (.getStats stat)]
+      (StackVarsProcessor/setEffectivelyFinalVars st ssau varLookupMap)))
+
+  (method ^:private ^:static setEffectivelyFinalVars ^void [^Statement stat ^Exprent exprent
+                                                            ^SSAUConstructorSparseEx ssau ^int index
+                                                            ^{:tag (List Exprent)} list
+                                                            ^{:tag (Map VarVersionPair VarExprent)} varLookupMap]
+    (if-instance [^AssignmentExprent assign exprent]
+      (when (instance? VarExprent (.getLeft assign))
+        (let [var (cast VarExprent (.getLeft assign))]
+          (.put varLookupMap (.getVarVersionPair var) var)))
+      (when-instance [^NewExprent newExpr exprent]
+        (when (.isAnonymous newExpr)
+          (let [node (cast ClassesProcessor$ClassNode
+                           (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                 (.-value (.getNewType newExpr))))]
+            (when (some? node)
+              (if (.isLambda newExpr)
+                  (when-not (.isMethodReference newExpr)
+                    (let [mdLambda (MethodDescriptor/parseDescriptor
+                                     (.-method_descriptor (.-lambdaInformation node)))
+                          mdContent (MethodDescriptor/parseDescriptor
+                                      (.-content_method_descriptor (.-lambdaInformation node)))
+                          ^int paramOffset (if (.-is_content_method_static
+                                                 (.-lambdaInformation node))
+                                               0
+                                               1)]
+                      (loop [^int varsCount (unchecked-subtract-int
+                                              (alength (.-params mdContent))
+                                              (alength (.-params mdLambda)))
+                             ^int i 0]
+                        (when (< i varsCount)
+                          (let [param (cast Exprent
+                                            (.get
+                                              (.getLstParameters (.getConstructor newExpr))
+                                              (unchecked-add-int paramOffset i)))]
+                            (if-instance [^VarExprent paramVar param]
+                              (let [^:mutable vvp (.getVarVersionPair paramVar)
+                                    ^:mutable vvnode (cast
+                                                       VarVersionNode
+                                                       (.getWithKey
+                                                         (.-nodes (.getSsuVersions ssau))
+                                                         vvp))]
+                                (if (some? vvnode)
+                                    (do
+                                      (while true
+                                        (let [^:mutable ^VarVersionNode next nil]
+                                          (if (< (.-var vvnode) 10000)
+                                              (let [j i
+                                                    varIndex (.-var vvnode)
+                                                    varVersion (.-version vvnode)
+                                                    ^{:tag (List VarVersionNode)} roots
+                                                      (StackVarsProcessor/getRoots vvnode)
+                                                    ^{:tag (List VarVersionNode)} allRoots (cast
+                                                                                             List
+                                                                                             (.collect
+                                                                                               (.filter
+                                                                                                 (.filter
+                                                                                                   (.distinct
+                                                                                                     (.stream
+                                                                                                       (.-nodes
+                                                                                                         (.getSsuVersions
+                                                                                                           ssau))))
+                                                                                                   (lambda Predicate ^boolean [^VarVersionNode n]
+                                                                                                     (and
+                                                                                                       (==
+                                                                                                         (.-var
+                                                                                                           n)
+                                                                                                         varIndex)
+                                                                                                       (.isEmpty
+                                                                                                         (.-predecessors
+                                                                                                           n)))))
+                                                                                                 (lambda Predicate ^boolean [^VarVersionNode n]
+                                                                                                   (if (some?
+                                                                                                         (.-lvt
+                                                                                                           n))
+                                                                                                       (.equals
+                                                                                                         (aget
+                                                                                                           (.-params
+                                                                                                             mdContent)
+                                                                                                           j)
+                                                                                                         (VarType.
+                                                                                                           (.getDescriptor
+                                                                                                             (.-lvt
+                                                                                                               n))))
+                                                                                                       (>
+                                                                                                         (.-version
+                                                                                                           n)
+                                                                                                         varVersion))))
+                                                                                               (Collectors/toList)))]
+                                                (when (>= (.size roots) (.size allRoots))
+                                                  (cond
+                                                    (== (.size roots) 1)
+                                                      (do
+                                                        (set!
+                                                          vvnode
+                                                          (cast VarVersionNode (.get roots 0)))
+                                                        (set!
+                                                          vvp
+                                                          (VarVersionPair.
+                                                            (.-var vvnode)
+                                                            (.-version vvnode)))
+                                                        (let [nextVVP (cast
+                                                                        VarVersionPair
+                                                                        (.get
+                                                                          (.getVarAssignmentMap
+                                                                            ssau)
+                                                                          vvp))]
+                                                          (set!
+                                                            next
+                                                            (cast
+                                                              VarVersionNode
+                                                              (.getWithKey
+                                                                (.-nodes (.getSsuVersions ssau))
+                                                                nextVVP)))
+                                                          (when (and
+                                                                  (some? nextVVP)
+                                                                  (< (.-var nextVVP) 0))
+                                                            (set! vvp nextVVP)
+                                                            (break))))
+                                                    (== (.size roots) 2)
+                                                      (let [first (cast
+                                                                    VarVersionNode
+                                                                    (.get roots 0))
+                                                            second (cast
+                                                                     VarVersionNode
+                                                                     (.get roots 1))]
+                                                        (when (and
+                                                                (and
+                                                                  (some? (.-lvt first))
+                                                                  (some? (.-lvt second)))
+                                                                (.equals
+                                                                  (.getVersion (.-lvt first))
+                                                                  (.getVersion (.-lvt second))))
+                                                          (set! vvp (.getVersion (.-lvt first)))
+                                                          (break))))))
+                                              (do
+                                                (set!
+                                                  vvnode
+                                                  (cast
+                                                    VarVersionNode
+                                                    (.next (.iterator (.-predecessors vvnode)))))
+                                                (let [nextVVP (cast
+                                                                VarVersionPair
+                                                                (.get
+                                                                  (.getVarAssignmentMap ssau)
+                                                                  (VarVersionPair.
+                                                                    (.-var vvnode)
+                                                                    (.-version vvnode))))]
+                                                  (set!
+                                                    next
+                                                    (cast
+                                                      VarVersionNode
+                                                      (.getWithKey
+                                                        (.-nodes (.getSsuVersions ssau))
+                                                        nextVVP)))
+                                                  (when (and (some? nextVVP) (< (.-var nextVVP) 0))
+                                                    (set! vvp nextVVP)
+                                                    (break)))))
+                                          (when (nil? next) (break))
+                                          (set! vvnode next)))
+                                      (let [var (cast VarExprent (.get varLookupMap vvp))]
+                                        (if (some? var)
+                                            (do
+                                              (.setEffectivelyFinal var true)
+                                              (recur varsCount (unchecked-inc-int i)))
+                                            (recur varsCount (unchecked-inc-int i)))))
+                                    (recur varsCount (unchecked-inc-int i))))
+                              (recur varsCount (unchecked-inc-int i))))))))
+                  (for-each [^StructMethod mt (.getMethods (.-classStruct node))]
+                    (when (.equals (.getName mt) "<init>")
+                      (let [^{:tag (List VarType)} paramTypes (Arrays/asList
+                                                                (.-params
+                                                                  (MethodDescriptor/parseDescriptor
+                                                                    (.getDescriptor mt))))]
+                        (loop [^int i (^[int int] Math/max
+                                        0
+                                        (unchecked-subtract-int index (.size paramTypes)))]
+                          (when (< i index)
+                            (let [temp (cast Exprent (.get list i))]
+                              (if (instance? AssignmentExprent temp)
+                                  (if-instance [^VarExprent leftVar (.getLeft
+                                                                      (cast AssignmentExprent temp))]
+                                    (if (some? (.getLVT leftVar))
+                                        (if (.contains paramTypes (.getVarType (.getLVT leftVar)))
+                                            (do
+                                              (.setEffectivelyFinal leftVar true)
+                                              (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i)))
+                                        (recur (unchecked-inc-int i)))
+                                    (recur (unchecked-inc-int i)))
+                                  (recur (unchecked-inc-int i))))))
+                        (break))))))))))
+    (for-each [^Exprent ex (.getAllExprents exprent)]
+      (StackVarsProcessor/setEffectivelyFinalVars stat ex ssau index list varLookupMap)))
+
+  (method ^:private ^:static getRoots ^{:tag (List VarVersionNode)} [^VarVersionNode vvnode]
+    (let [^{:tag (List VarVersionNode)} ret (^:diamond ArrayList.)
+          ^{:tag (Set VarVersionNode)} visited (^:diamond HashSet.)
+          ^{:tag (LinkedList VarVersionNode)} queue (^:diamond LinkedList.)]
+      (.add queue vvnode)
+      (.add visited vvnode)
+      (while (not (.isEmpty queue))
+        (let [next (cast VarVersionNode (.removeFirst queue))]
+          (if (.isEmpty (.-predecessors next))
+              (.add ret next)
+              (.forEach (.-predecessors next)
+                        (lambda Consumer ^void [^VarVersionNode source]
+                          (when (.add visited source) (.add queue source)))))))
+      ret))
+
+  (method ^:private ^:static heldOldValue ^boolean [^{:tag (List Exprent)} order ^int read
+                                                    ^Exprent right]
+    (if-instance [^VarExprent held right]
+      (if (or (.isStack held) (.isDefinition held))
+          false
+          (do
+            (loop [^int i (unchecked-add-int read 1)]
+              (when (< i (.size order))
+                (if-instance [^AssignmentExprent other (.get order i)]
+                  (if-instance [^VarExprent target (.getLeft other)]
+                    (if (not (.isDefinition target))
+                        (if (== (.getIndex target) (.getIndex held))
+                            (return true)
+                            (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i)))
+                    (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))))
+            false))
+      true))
+
+  (method ^:private ^:static foldDupStores ^boolean [^Statement block]
+    (let [^{:tag (List Exprent)} exprents (.getExprents block)]
+      (if (nil? exprents)
+          false
+          (let [^:mutable found false]
+            (loop [^int i (unchecked-subtract-int (.size exprents) 2)]
+              (when (>= i 0)
+                (if-instance [^AssignmentExprent assign (.get exprents i)]
+                  (if (nil? (.getCondType assign))
+                      (if-instance [^VarExprent target (.getLeft assign)]
+                        (if (not (.isStack target))
+                            (if (not (.isDefinition target))
+                                (if (some? (.-bytecode assign))
+                                    (if (not (.isEmpty (.-bytecode assign)))
+                                        (let [^:mutable at (unchecked-add-int i 1)]
+                                          (while (< at (.size exprents))
+                                            (if-instance [^VarExprent declared (.get exprents at)]
+                                              (when-not (.isDefinition declared) (break))
+                                              (break))
+                                            (set! at (unchecked-inc-int at)))
+                                          (if (< at (.size exprents))
+                                              (let [next (cast Exprent (.get exprents at))
+                                                    span (BitSet.)]
+                                                (.getBytecodeRange next span)
+                                                (let [store (.nextSetBit (.-bytecode assign) 0)]
+                                                  (if (and
+                                                        (and
+                                                          (not (.isEmpty span))
+                                                          (< (.nextSetBit span 0) store))
+                                                        (>
+                                                          (.length span)
+                                                          (.length (.-bytecode assign))))
+                                                      (let [^{:tag (List Exprent)} order
+                                                              (^:diamond ArrayList.)
+                                                            ^{:tag (List Exprent)} owners
+                                                              (^:diamond ArrayList.)]
+                                                        (StackVarsProcessor/evaluationOrder
+                                                          next
+                                                          nil
+                                                          order
+                                                          owners)
+                                                        (let [^:mutable ^int read -1
+                                                              ^:mutable ^int last -1]
+                                                          (loop [^int j 0]
+                                                            (if (< j (.size order))
+                                                                (if (some? (.get owners j))
+                                                                    (let [range (BitSet.)]
+                                                                      (.getBytecodeRange
+                                                                        (cast
+                                                                          Exprent
+                                                                          (.get order j))
+                                                                        range)
+                                                                      (if (and
+                                                                            (and
+                                                                              (not (.isEmpty range))
+                                                                              (<=
+                                                                                (.length range)
+                                                                                store))
+                                                                            (> (.length range) last))
+                                                                          (do
+                                                                            (set!
+                                                                              last
+                                                                              (.length range))
+                                                                            (set! read j)
+                                                                            (recur
+                                                                              (unchecked-inc-int j)))
+                                                                          (recur
+                                                                            (unchecked-inc-int j))))
+                                                                    (recur (unchecked-inc-int j)))
+                                                                nil))
+                                                          (if (and
+                                                                (>= read 0)
+                                                                (.equals
+                                                                  (cast Exprent (.get order read))
+                                                                  (.getRight assign)))
+                                                              (if-instance [^AssignmentExprent stored
+                                                                              (.get owners read)]
+                                                                (if (identical?
+                                                                      (.getLeft stored)
+                                                                      (.get order read))
+                                                                    (recur (unchecked-dec-int i))
+                                                                    (let [old (cast
+                                                                                Exprent
+                                                                                (.get order read))]
+                                                                      (.replaceExprent
+                                                                        (cast
+                                                                          Exprent
+                                                                          (.get owners read))
+                                                                        old
+                                                                        assign)
+                                                                      (if (StackVarsProcessor/mentionsNode
+                                                                            next
+                                                                            old)
+                                                                          (do
+                                                                            (.replaceExprent
+                                                                              (cast
+                                                                                Exprent
+                                                                                (.get owners read))
+                                                                              assign
+                                                                              old)
+                                                                            (recur
+                                                                              (unchecked-dec-int i)))
+                                                                          (do
+                                                                            (.remove exprents i)
+                                                                            (set! found true)
+                                                                            (recur
+                                                                              (unchecked-dec-int i))))))
+                                                                (let [old (cast
+                                                                            Exprent
+                                                                            (.get order read))]
+                                                                  (.replaceExprent
+                                                                    (cast
+                                                                      Exprent
+                                                                      (.get owners read))
+                                                                    old
+                                                                    assign)
+                                                                  (if (StackVarsProcessor/mentionsNode
+                                                                        next
+                                                                        old)
+                                                                      (do
+                                                                        (.replaceExprent
+                                                                          (cast
+                                                                            Exprent
+                                                                            (.get owners read))
+                                                                          assign
+                                                                          old)
+                                                                        (recur
+                                                                          (unchecked-dec-int i)))
+                                                                      (do
+                                                                        (.remove exprents i)
+                                                                        (set! found true)
+                                                                        (recur
+                                                                          (unchecked-dec-int i))))))
+                                                              (recur (unchecked-dec-int i)))))
+                                                      (recur (unchecked-dec-int i)))))
+                                              (recur (unchecked-dec-int i))))
+                                        (recur (unchecked-dec-int i)))
+                                    (recur (unchecked-dec-int i)))
+                                (recur (unchecked-dec-int i)))
+                            (recur (unchecked-dec-int i)))
+                        (recur (unchecked-dec-int i)))
+                      (recur (unchecked-dec-int i)))
+                  (recur (unchecked-dec-int i)))))
+            found))))
+
+  (method ^:private ^:static mentionsNode ^boolean [^Exprent root ^Exprent node]
+    (for-each [^Exprent current (.getAllExprents root true true)]
+      (when (identical? current node) (return true)))
+    false)
+
+  (method ^:private ^:static totalPatternBinding ^boolean [^Statement stat ^int index]
+    (if (not (== index 0))
+        false
+        (let [^:mutable group stat
+              ^:mutable parent (.getParent group)]
+          (while (and (some? parent) (not (instance? SwitchStatement parent)))
+            (set! group parent)
+            (set! parent (.getParent parent)))
+          (if-instance [^SwitchStatement sw parent]
+            (if (nil? (.getDefaultEdge sw))
+                false
+                (if-instance [^SwitchHeadExprent head (.getHeadexprent sw)]
+                  (if (not (SwitchPatternMatchProcessor/isSwitchPatternMatch head))
+                      false
+                      (let [i (.indexOf (.getCaseStatements sw) group)]
+                        (if (or (< i 0) (not (identical? (.getBasichead group) stat)))
+                            false
+                            (let [^{:tag (List Exprent)} values (cast
+                                                                  List
+                                                                  (.get (.getCaseValues sw) i))
+                                  ^{:tag (List StatEdge)} edges (cast
+                                                                  List
+                                                                  (.get (.getCaseEdges sw) i))]
+                              (and (and (and (== (.size values) 1) (nil? (.get values 0)))
+                                        (== (.size edges) 1))
+                                   (identical? (.get edges 0) (.getDefaultEdge sw)))))))
+                  false))
+            false))))
+
+  (method ^:private ^:static slotNeverLoaded ^boolean [^Statement stat ^VarExprent left]
+    (let [root (.getTopParent stat)
+          ^FullInstructionSequence seq (when (some? root) (.getInstructionSequence (.-mt root)))
+          varproc (cast VarProcessor
+                        (DecompilerContext/getContextProperty
+                          DecompilerContext/CURRENT_VAR_PROCESSOR))]
+      (if (or (or (.isStack left) (nil? seq)) (nil? varproc))
+          false
+          (let [original (.getVarOriginalIndex varproc (.getIndex left))
+                ^int slot (if (nil? original) (.getIndex left) (.intValue original))]
+            (loop [^int i 0]
+              (when (< i (.length seq))
+                (let [instr (.getInstr seq i)]
+                  (if (and (and (or (or (and (>= (.-opcode instr) 21) (<= (.-opcode instr) 25))
+                                        (== (.-opcode instr) 132))
+                                    (== (.-opcode instr) 169))
+                                (> (.operandsCount instr) 0))
+                           (== (.operand instr 0) slot))
+                      (return false)
+                      (recur (unchecked-inc-int i))))))
+            true))))
+
+  (defclass ^:public ^:static StackSimplifyOptions
+    (field ^:private ^boolean inlineRegularVars false)
+
+    (method ^:public inlineRegularVars ^StackSimplifyOptions [this]
+      (set! (.-inlineRegularVars this) true)
+      this)))

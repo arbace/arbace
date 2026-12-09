@@ -1,0 +1,744 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/stats/Statement.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.stats)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler StatEdge ValidationHelper)
+        '(decompiler.modules.decompiler.decompose StrongConnectivityHelper)
+        '(decompiler.modules.decompiler.exps Exprent VarExprent)
+        '(decompiler.struct.match IMatchable
+                                  IMatchable$MatchProperties
+                                  MatchEngine
+                                  MatchNode
+                                  MatchNode$RuleValue)
+        '(decompiler.util StartEndPair TextBuffer)
+        '(decompiler.util.collections VBStyleCollection)
+        '(java.util ArrayList BitSet HashMap HashSet LinkedList List Map Set)
+        '(java.util.function BiFunction Function))
+
+(defclass ^:public ^:abstract Statement
+  :implements [IMatchable]
+
+  (field ^:public ^:static ^:final ^int STATEDGE_ALL Integer/MIN_VALUE)
+
+  (field ^:public ^:static ^:final ^int STATEDGE_DIRECT_ALL 1073741824)
+
+  (field ^:private ^:static ^:final ^int/1 EXCEPTION_EDGE_TYPES (new int/1 [Integer/MIN_VALUE 2]))
+
+  (field ^:private ^:static ^:final ^int/1 REGULAR_EDGE_TYPES
+    (new int/1 [Integer/MIN_VALUE 1073741824]))
+
+  (field ^:public ^:final ^StatementType type)
+
+  (field ^:public ^:final ^int id)
+
+  (field ^:private ^:final ^{:tag (Map Integer (List StatEdge))} mapSuccEdges (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map Integer (List StatEdge))} mapPredEdges (^:diamond HashMap.))
+
+  (field ^:protected ^:final ^{:tag (VBStyleCollection Statement Integer)} stats
+    (^:diamond VBStyleCollection.))
+
+  (field ^:protected ^Statement parent)
+
+  (field ^:protected ^Statement first)
+
+  (field ^:protected ^{:tag (List Exprent)} exprents)
+
+  (field ^:protected ^:final ^{:tag (HashSet StatEdge)} labelEdges (^:diamond HashSet.))
+
+  (field ^:protected ^:final ^{:tag (List Exprent)} varDefinitions (^:diamond ArrayList.))
+
+  (field ^:private ^boolean copied false)
+
+  (field ^:protected ^Statement post)
+
+  (field ^:protected ^LastBasicType lastBasicType LastBasicType/GENERAL)
+
+  (field ^:protected ^boolean isMonitorEnter)
+
+  (field ^:protected ^boolean isLastAthrow)
+
+  (field ^:protected ^boolean containsMonitorExit)
+
+  (field ^:protected ^{:tag (HashSet Statement)} continueSet (^:diamond HashSet.))
+
+  (field ^:private ^boolean phantom)
+
+  (field ^:private ^boolean continuesLoop)
+
+  (field ^:private ^boolean continuesUpdate)
+
+  (field ^:private ^StartEndPair endpoints)
+
+  (constructor ^:protected [this ^StatementType type ^int id]
+    (set! (.-type this) type)
+    (set! (.-id this) id))
+
+  (constructor ^:protected [this ^StatementType type]
+    (this. type (.getCounterAndIncrement (DecompilerContext/getCounterContainer) 0)))
+
+  (method ^:public clearTempInformation ^void [this]
+    (set! (.-post this) nil)
+    (set! (.-continueSet this) nil)
+    (set! (.-copied this) false)
+    (set! (.-isMonitorEnter this) false)
+    (set! (.-containsMonitorExit this) false)
+    (Statement/processMap (.-mapSuccEdges this))
+    (Statement/processMap (.-mapPredEdges this)))
+
+  (method ^:private ^:static processMap :type-params [T] ^void [^{:tag (Map Integer (List T))} map]
+    (.remove map (Integer/valueOf 2))
+    (let [^{:tag (List T)} lst (cast List (.get map (Integer/valueOf 1073741824)))]
+      (if (nil? lst)
+          (.remove map (Integer/valueOf Integer/MIN_VALUE))
+          (.put map (Integer/valueOf Integer/MIN_VALUE) (^:diamond ArrayList. lst)))))
+
+  (method ^:public collapseNodesToStatement ^void [this ^Statement stat]
+    (let [head (.getFirst stat)
+          post (.getPost stat)
+          ^{:tag (VBStyleCollection Statement Integer)} setNodes (.getStats stat)]
+      (when (some? post)
+        (for-each [^StatEdge edge (.getEdges post 1073741824 EdgeDirection/BACKWARD)]
+          (when (.containsStatementStrict stat (.getSource edge))
+            (.changeEdgeType (.getSource edge) EdgeDirection/FORWARD edge 4)
+            (.addLabeledEdge stat edge))))
+      (for-each [^StatEdge prededge (.getAllPredecessorEdges head)]
+        (when (and (not (== (.getType prededge) 2))
+                   (.containsStatementStrict stat (.getSource prededge)))
+          (.changeEdgeType (.getSource prededge) EdgeDirection/FORWARD prededge 8)
+          (.addLabeledEdge stat prededge))
+        (.removePredecessor head prededge)
+        (.changeEdgeNode (.getSource prededge) EdgeDirection/FORWARD prededge stat)
+        (.addPredecessor stat prededge))
+      (when (.containsKey setNodes (Integer/valueOf (.-id (.-first this))))
+        (set! (.-first this) stat))
+      (let [^{:tag (Set Statement)} setHandlers (^:diamond HashSet.
+                                                  (.getNeighbours head 2 EdgeDirection/FORWARD))]
+        (for-each [^Statement node setNodes]
+          (.retainAll setHandlers (.getNeighbours node 2 EdgeDirection/FORWARD)))
+        (when-not (.isEmpty setHandlers)
+          (for-each [^StatEdge edge (.getEdges head 2 EdgeDirection/FORWARD)]
+            (let [handler (.getDestination edge)]
+              (when (and (.contains setHandlers handler)
+                         (not (.containsKey setNodes (Integer/valueOf (.-id handler)))))
+                (.addSuccessor stat (StatEdge. stat handler (.getExceptions edge))))))
+          (for-each [^Statement node setNodes]
+            (for-each [^StatEdge edge (.getEdges node 2 EdgeDirection/FORWARD)]
+              (when (.contains setHandlers (.getDestination edge)) (.removeSuccessor node edge)))))
+        (when (and (some? post)
+                   (not (.contains (.getNeighbours stat 2 EdgeDirection/FORWARD) post)))
+          (.addSuccessor stat (StatEdge. 1 stat post)))
+        (for-each [^Statement st setNodes]
+          (.removeWithKey (.-stats this) (Integer/valueOf (.-id st))))
+        (.addWithKey (.-stats this) stat (Integer/valueOf (.-id stat)))
+        (.setAllParent stat)
+        (.setParent stat this)
+        (.buildContinueSet stat)
+        (.buildMonitorFlags stat)
+        (.onNodeCollapse stat))))
+
+  (method ^:protected onNodeCollapse ^void [this])
+
+  (method ^:public setAllParent ^void [this]
+    (for-each [^Statement st (.-stats this)] (.setParent st this)))
+
+  (method ^:public addLabeledEdge ^void [this ^StatEdge edge]
+    (when (some? (.-closure edge)) (.remove (.getLabelEdges (.-closure edge)) edge))
+    (set! (.-closure edge) this)
+    (.add (.getLabelEdges this) edge))
+
+  (method ^:private addEdgeDirectInternal ^void [this ^EdgeDirection direction ^StatEdge edge
+                                                 ^int edgetype]
+    (let [^{:tag (Map Integer (List StatEdge))} mapEdges (if (identical?
+                                                               direction
+                                                               EdgeDirection/BACKWARD)
+                                                             (.-mapPredEdges this)
+                                                             (.-mapSuccEdges this))]
+      (.add (cast List
+                  (.computeIfAbsent mapEdges
+                                    (Integer/valueOf edgetype)
+                                    (lambda Function ^List [^Integer k] (^:diamond ArrayList.))))
+            edge)))
+
+  (method ^:public ^{Deprecated true} addEdgeInternal ^void [this ^EdgeDirection direction
+                                                             ^StatEdge edge]
+    (let [type (.getType edge)
+          ^:mutable ^int/1 arrtypes nil]
+      (if (== type 2)
+          (set! arrtypes EXCEPTION_EDGE_TYPES)
+          (do (set! arrtypes REGULAR_EDGE_TYPES) (.addEdgeDirectInternal this direction edge type)))
+      (for-each [^int edgetype arrtypes] (.addEdgeDirectInternal this direction edge edgetype))))
+
+  (method ^:private removeEdgeDirectInternal ^void [this ^EdgeDirection direction ^StatEdge edge
+                                                    ^int edgetype]
+    (let [^{:tag (Map Integer (List StatEdge))} mapEdges (if (identical?
+                                                               direction
+                                                               EdgeDirection/BACKWARD)
+                                                             (.-mapPredEdges this)
+                                                             (.-mapSuccEdges this))
+          ^{:tag (List StatEdge)} lst (cast List (.get mapEdges (Integer/valueOf edgetype)))]
+      (when (some? lst) (let [index (.indexOf lst edge)] (when (>= index 0) (.remove lst index))))))
+
+  (method ^:public ^{Deprecated true} removeEdgeInternal ^void [this ^EdgeDirection direction
+                                                                ^StatEdge edge]
+    (let [type (.getType edge)
+          ^:mutable ^int/1 arrtypes nil]
+      (if (== type 2)
+          (set! arrtypes EXCEPTION_EDGE_TYPES)
+          (do
+            (set! arrtypes REGULAR_EDGE_TYPES)
+            (.removeEdgeDirectInternal this direction edge type)))
+      (for-each [^int edgetype arrtypes] (.removeEdgeDirectInternal this direction edge edgetype))))
+
+  (method ^:public addPredecessor ^void [this ^StatEdge edge]
+    (.addEdgeInternal this EdgeDirection/BACKWARD edge))
+
+  (method ^:public removePredecessor ^void [this ^StatEdge edge]
+    (when (some? edge) (.removeEdgeInternal this EdgeDirection/BACKWARD edge)))
+
+  (method ^:public addSuccessor ^void [this ^StatEdge edge]
+    (.addEdgeInternal this EdgeDirection/FORWARD edge)
+    (when (some? (.-closure edge)) (.add (.getLabelEdges (.-closure edge)) edge))
+    (.addPredecessor (.getDestination edge) edge))
+
+  (method ^:public removeSuccessor ^void [this ^StatEdge edge]
+    (when (some? edge)
+      (.removeEdgeInternal this EdgeDirection/FORWARD edge)
+      (when (some? (.-closure edge)) (.remove (.getLabelEdges (.-closure edge)) edge))
+      (when (some? (.getDestination edge)) (.removePredecessor (.getDestination edge) edge))))
+
+  (method ^:public removeAllSuccessors ^void [this ^Statement stat]
+    (when (some? stat)
+      (for-each [^StatEdge edge (.getAllSuccessorEdges this)]
+        (when (identical? (.getDestination edge) stat) (.removeSuccessor this edge)))))
+
+  (method ^:public buildContinueSet ^{:tag (HashSet Statement)} [this]
+    (.clear (.-continueSet this))
+    (for-each [^Statement st (.-stats this)]
+      (.addAll (.-continueSet this) (.buildContinueSet st))
+      (when-not (identical? st (.-first this)) (.remove (.-continueSet this) (.getBasichead st))))
+    (for-each [^StatEdge edge (.getEdges this 8 EdgeDirection/FORWARD)]
+      (.add (.-continueSet this) (.getBasichead (.getDestination edge))))
+    (.-continueSet this))
+
+  (method ^:public buildMonitorFlags ^void [this]
+    (for-each [^Statement st (.-stats this)] (.buildMonitorFlags st))
+    (switch (.-type this)
+      (ROOT GENERAL SYNCHRONIZED) nil
+      BASIC_BLOCK
+        (let [bblock (cast BasicBlockStatement this)
+              seq (.getSeq (.getBlock bblock))]
+          (when (and (some? seq) (> (.length seq) 0))
+            (loop [^int i 0]
+              (if (< i (.length seq))
+                  (if (== (.-opcode (.getInstr seq i)) 195)
+                      (set! (.-containsMonitorExit this) true)
+                      (recur (unchecked-inc-int i)))
+                  nil))
+            (set! (.-isMonitorEnter this)
+                  (or (== (.-opcode (.getLastInstr seq)) 194)
+                      (and (and (and (>= (.length seq) 3)
+                                     (== (.-opcode
+                                           (.getInstr seq (unchecked-subtract-int (.length seq) 3)))
+                                         194))
+                                (== (.-opcode (.getInstr
+                                                seq
+                                                (unchecked-subtract-int (.length seq) 2)))
+                                    1))
+                           (== (.-opcode (.getLastInstr seq)) 87))))
+            (set! (.-isLastAthrow this) (== (.-opcode (.getLastInstr seq)) 191))))
+      (do
+        (set! (.-containsMonitorExit this) false)
+        (set! (.-isLastAthrow this) false)
+        (for-each [^Statement st (.-stats this)]
+          (set! (.-containsMonitorExit this)
+                (let [a-1 (.-containsMonitorExit this) b-2 (.containsMonitorExit st)] (or a-1 b-2)))
+          (set! (.-isLastAthrow this)
+                (let [a-3 (.-isLastAthrow this) b-4 (.-isLastAthrow st)] (or a-3 b-4)))))))
+
+  (method ^:public markMonitorexitDead ^void [this]
+    (for-each [^Statement st (.-stats this)] (.markMonitorexitDead st)))
+
+  (method ^:public getReversePostOrderList ^{:tag (List Statement)} [this]
+    (.getReversePostOrderList this (.-first this)))
+
+  (method ^:public getReversePostOrderList ^{:tag (List Statement)} [this ^Statement stat]
+    (let [^{:tag (List Statement)} res (^:diamond ArrayList.)]
+      (Statement/addToReversePostOrderListIterative stat res)
+      res))
+
+  (method ^:public getPostReversePostOrderList ^{:tag (List Statement)} [this]
+    (.getPostReversePostOrderList this nil))
+
+  (method ^:public getPostReversePostOrderList ^{:tag (List Statement)} [this
+                                                                         ^:mutable ^{:tag (List Statement)} lstexits]
+    (let [^{:tag (List Statement)} res (^:diamond ArrayList.)]
+      (when (nil? lstexits)
+        (let [schelper (StrongConnectivityHelper. this)]
+          (set! lstexits (StrongConnectivityHelper/getExitReps (.getComponents schelper)))))
+      (let [^{:tag (HashSet Statement)} setVisited (^:diamond HashSet.)]
+        (for-each [^Statement exit lstexits]
+          (Statement/addToPostReversePostOrderList exit res setVisited))
+        (if (== (.size res) (.size (.-stats this)))
+            res
+            (throw (RuntimeException. "computing post reverse post order failed!"))))))
+
+  (method ^:public containsStatement ^boolean [this ^Statement stat]
+    (or (identical? this stat) (.containsStatementStrict this stat)))
+
+  (method ^:public containsStatementStrict ^boolean [this ^Statement stat]
+    (if (.contains (.-stats this) stat)
+        true
+        (do
+          (for-each [^Statement st (.-stats this)]
+            (when (.containsStatementStrict st stat) (return true)))
+          false)))
+
+  (method ^:public toJava ^TextBuffer [this] (.toJava this 0))
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (throw (RuntimeException. "not implemented")))
+
+  (method ^:public getStatExprents ^{:tag (List Exprent)} [this]
+    (List/of))
+
+  (method ^:public initExprents ^void [this])
+
+  (method ^:public replaceExprent ^void [this ^Exprent oldexpr ^Exprent newexpr])
+
+  (method ^:public getSimpleCopy ^Statement [this]
+    (throw (RuntimeException. "not implemented")))
+
+  (method ^:public initSimpleCopy ^void [this]
+    (when-not (.isEmpty (.-stats this))
+      (set! (.-first this) (cast Statement (.get (.-stats this) 0)))))
+
+  (method ^:public ^:final replaceWith ^void [this ^Statement stat]
+    (.replaceStatement (.-parent this) this stat))
+
+  (method ^:public ^:final replaceWithEmpty ^BasicBlockStatement [this]
+    (let [newStat (BasicBlockStatement/create)] (.replaceWith this newStat) newStat))
+
+  (method ^:public replaceStatement ^void [this ^Statement oldstat ^Statement newstat]
+    (when-not (.containsKey (.-stats this) (Integer/valueOf (.-id oldstat)))
+      (throw (IllegalStateException.
+               (java-str "["
+                         this
+                         "] Cannot replace "
+                         oldstat
+                         " with "
+                         newstat
+                         " because it wasn't found in "
+                         (.-stats this)))))
+    (for-each [^StatEdge edge (.getAllPredecessorEdges oldstat)]
+      (.removePredecessor oldstat edge)
+      (.changeEdgeNode (.getSource edge) EdgeDirection/FORWARD edge newstat)
+      (.addPredecessor newstat edge))
+    (for-each [^StatEdge edge (.getAllSuccessorEdges oldstat)]
+      (.removeSuccessor oldstat edge)
+      (.setSource edge newstat)
+      (.addSuccessor newstat edge))
+    (let [statindex (.getIndexByKey (.-stats this) (Integer/valueOf (.-id oldstat)))]
+      (.removeWithKey (.-stats this) (Integer/valueOf (.-id oldstat)))
+      (.addWithKeyAndIndex (.-stats this) statindex newstat (Integer/valueOf (.-id newstat)))
+      (.setParent newstat this)
+      (set! (.-post newstat) (.-post oldstat))
+      (when (identical? (.-first this) oldstat) (set! (.-first this) newstat))
+      (let [^{:tag (List StatEdge)} lst (^:diamond ArrayList. (.getLabelEdges oldstat))]
+        (loop [^int i (unchecked-subtract-int (.size lst) 1)]
+          (when (>= i 0)
+            (let [edge (cast StatEdge (.get lst i))]
+              (if (identical? (.getSource edge) newstat)
+                  (if (or (identical? this (.getDestination edge))
+                          (.containsStatementStrict this (.getDestination edge)))
+                      (do (set! (.-closure edge) nil) (recur (unchecked-dec-int i)))
+                      (do (.addLabeledEdge this edge) (recur (unchecked-dec-int i))))
+                  (do (.addLabeledEdge newstat edge) (recur (unchecked-dec-int i)))))))
+        (Statement/replaceClosure this oldstat newstat)
+        (.clear (.getLabelEdges oldstat)))))
+
+  (method ^:private ^:static replaceClosure ^void [^Statement stat ^Statement oldstat
+                                                   ^Statement newstat]
+    (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+      (when (identical? (.-closure edge) oldstat) (set! (.-closure edge) newstat)))
+    (for-each [^Statement st (.getStats stat)] (Statement/replaceClosure st oldstat newstat)))
+
+  (method ^:public getImplicitlyDefinedVars ^{:tag (List VarExprent)} [this]
+    nil)
+
+  (method ^:private ^:static addToReversePostOrderListIterative ^void [^Statement root
+                                                                       ^{:tag (List (? super Statement))} lst]
+    (let [^{:tag (LinkedList Statement)} stackNode (^:diamond LinkedList.)
+          ^{:tag (LinkedList Integer)} stackIndex (^:diamond LinkedList.)
+          ^{:tag (HashSet Statement)} setVisited (^:diamond HashSet.)]
+      (.add stackNode root)
+      (.add stackIndex (Integer/valueOf 0))
+      (while (not (.isEmpty stackNode))
+        (let [node (cast Statement (.getLast stackNode))
+              ^:mutable index (.intValue (cast Integer (.removeLast stackIndex)))]
+          (.add setVisited node)
+          (let [^{:tag (List StatEdge)} lstEdges (cast
+                                                   List
+                                                   (.computeIfAbsent
+                                                     (.-mapSuccEdges node)
+                                                     (Integer/valueOf Integer/MIN_VALUE)
+                                                     (lambda Function ^List [^Integer k]
+                                                       (^:diamond ArrayList.))))]
+            (while (< index (.size lstEdges))
+              (let [edge (cast StatEdge (.get lstEdges index))
+                    succ (.getDestination edge)]
+                (when (and (not (.contains setVisited succ))
+                           (or (== (.getType edge) 1) (== (.getType edge) 2)))
+                  (.add stackIndex (Integer/valueOf (unchecked-add-int index 1)))
+                  (.add stackNode succ)
+                  (.add stackIndex (Integer/valueOf 0))
+                  (break)))
+              (set! index (unchecked-inc-int index)))
+            (when (== index (.size lstEdges)) (.add lst 0 node) (.removeLast stackNode)))))))
+
+  (method ^:private ^:static addToPostReversePostOrderList ^void [^Statement stat
+                                                                  ^{:tag (List (? super Statement))} lst
+                                                                  ^{:tag (HashSet (? super Statement))} setVisited]
+    (when-not (.contains setVisited stat)
+      (.add setVisited stat)
+      (for-each [^StatEdge prededge (cast List
+                                          (.computeIfAbsent
+                                            (.-mapPredEdges stat)
+                                            (Integer/valueOf 1)
+                                            (lambda Function ^List [^Integer t]
+                                              (^:diamond ArrayList.))))]
+        (let [pred (.getSource prededge)]
+          (when-not (.contains setVisited pred)
+            (Statement/addToPostReversePostOrderList pred lst setVisited))))
+      (for-each [^StatEdge prededge (cast List
+                                          (.computeIfAbsent
+                                            (.-mapPredEdges stat)
+                                            (Integer/valueOf 2)
+                                            (lambda Function ^List [^Integer t]
+                                              (^:diamond ArrayList.))))]
+        (let [pred (.getSource prededge)]
+          (when-not (.contains setVisited pred)
+            (Statement/addToPostReversePostOrderList pred lst setVisited))))
+      (.add lst 0 stat)))
+
+  (method ^:public changeEdgeNode ^void [this ^EdgeDirection direction ^StatEdge edge
+                                         ^Statement value]
+    (if (identical? direction EdgeDirection/BACKWARD)
+        (.setSource edge value)
+        (.setDestination edge value)))
+
+  (method ^:public changeEdgeType ^void [this ^EdgeDirection direction ^StatEdge edge ^int newtype]
+    (let [oldtype (.getType edge)]
+      (when-not (== oldtype newtype)
+        (when (or (== oldtype 2) (== newtype 2)) (throw (RuntimeException. "Invalid edge type!")))
+        (.removeEdgeDirectInternal this direction edge oldtype)
+        (.addEdgeDirectInternal this direction edge newtype)
+        (when (identical? direction EdgeDirection/FORWARD)
+          (.changeEdgeType (.getDestination edge) EdgeDirection/BACKWARD edge newtype))
+        (.setType edge newtype))))
+
+  (method ^:private getEdges ^{:tag (List StatEdge)} [this ^int type ^EdgeDirection direction]
+    (let [^{:tag (Map Integer (List StatEdge))} map (if (identical?
+                                                          direction
+                                                          EdgeDirection/BACKWARD)
+                                                        (.-mapPredEdges this)
+                                                        (.-mapSuccEdges this))
+          ^:mutable ^{:tag (List StatEdge)} res nil]
+      (if (== (bit-and-int type (unchecked-subtract-int type 1)) 0)
+          (do
+            (set! res (cast List (.get map (Integer/valueOf type))))
+            (set! res (if (nil? res) ^List (^:diamond ArrayList.) ^List (^:diamond ArrayList. res))))
+          (do
+            (set! res (^:diamond ArrayList.))
+            (for-each [^int edgetype StatEdge/TYPES]
+              (when-not (== (bit-and-int type edgetype) 0)
+                (let [^{:tag (List StatEdge)} lst (cast List (.get map (Integer/valueOf edgetype)))]
+                  (when (some? lst) (.addAll res lst)))))))
+      res))
+
+  (method ^:public getNeighbours ^{:tag (List Statement)} [this ^int type ^EdgeDirection direction]
+    (let [^{:tag (Map Integer (List StatEdge))} map (if (identical?
+                                                          direction
+                                                          EdgeDirection/BACKWARD)
+                                                        (.-mapPredEdges this)
+                                                        (.-mapSuccEdges this))
+          ^:mutable ^{:tag (List Statement)} res (^:diamond ArrayList.)]
+      (if (== (bit-and-int type (unchecked-subtract-int type 1)) 0)
+          (let [^{:tag (List StatEdge)} statEdges (cast List (.get map (Integer/valueOf type)))]
+            (when (some? statEdges)
+              (for-each [^StatEdge edge statEdges]
+                (.add res
+                      ^Statement (if (identical? direction EdgeDirection/FORWARD)
+                                     (.getDestination edge)
+                                     (.getSource edge))))))
+          (do
+            (set! res (^:diamond ArrayList.))
+            (for-each [^int edgetype StatEdge/TYPES]
+              (when-not (== (bit-and-int type edgetype) 0)
+                (let [^{:tag (List StatEdge)} lst (cast List (.get map (Integer/valueOf edgetype)))]
+                  (when (some? lst)
+                    (for-each [^StatEdge edge lst]
+                      (.add res
+                            ^Statement (if (identical? direction EdgeDirection/FORWARD)
+                                           (.getDestination edge)
+                                           (.getSource edge))))))))))
+      res))
+
+  (method ^:public getNeighboursSet ^{:tag (Set Statement)} [this ^int type ^EdgeDirection direction]
+    (^:diamond HashSet. (.getNeighbours this type direction)))
+
+  (method ^:public getSuccessorEdges ^{:tag (List StatEdge)} [this ^int type]
+    (.getEdges this type EdgeDirection/FORWARD))
+
+  (method ^:public getSuccessorEdgeView ^{:tag (List StatEdge)} [this ^int type]
+    (cast List
+          (.computeIfAbsent (.-mapSuccEdges this)
+                            (Integer/valueOf type)
+                            (lambda Function ^List [^Integer k] (^:diamond ArrayList.)))))
+
+  (method ^:public getPredecessorEdges ^{:tag (List StatEdge)} [this ^int type]
+    (.getEdges this type EdgeDirection/BACKWARD))
+
+  (method ^:public getAllSuccessorEdges ^{:tag (List StatEdge)} [this]
+    (.getEdges this Integer/MIN_VALUE EdgeDirection/FORWARD))
+
+  (method ^:public getAllDirectSuccessorEdges ^{:tag (List StatEdge)} [this]
+    (.getEdges this 1073741824 EdgeDirection/FORWARD))
+
+  (method ^:public hasAnySuccessor ^boolean [this]
+    (.hasSuccessor this Integer/MIN_VALUE))
+
+  (method ^:public hasAnyDirectSuccessor ^boolean [this]
+    (.hasSuccessor this 1073741824))
+
+  (method ^:public hasSuccessor ^boolean [this ^int type]
+    (let [^{:tag (Map Integer (List StatEdge))} map (.-mapSuccEdges this)
+          ^:mutable res false]
+      (if (== (bit-and-int type (unchecked-subtract-int type 1)) 0)
+          (let [^{:tag (List StatEdge)} edges (cast List (.get map (Integer/valueOf type)))]
+            (set! res (and (some? edges) (not (.isEmpty edges)))))
+          (for-each [^int edgetype StatEdge/TYPES]
+            (when-not (== (bit-and-int type edgetype) 0)
+              (let [^{:tag (List StatEdge)} lst (cast List (.get map (Integer/valueOf edgetype)))]
+                (when (some? lst) (set! res (not (.isEmpty lst))) (when res (return true)))))))
+      res))
+
+  (method ^:public getFirstSuccessor ^StatEdge [this]
+    (ValidationHelper/successorsExist this)
+    (let [^{:tag (List StatEdge)} res (cast List
+                                            (.get
+                                              (.-mapSuccEdges this)
+                                              (Integer/valueOf Integer/MIN_VALUE)))]
+      (when (some? res)
+        (let [var2 (.iterator res)] (when (.hasNext var2) (return (cast StatEdge (.next var2))))))
+      (throw (IllegalStateException. (java-str "No successor exists for " this)))))
+
+  (method ^:public getFirstDirectSuccessor ^StatEdge [this]
+    (ValidationHelper/successorsExist this)
+    (let [^{:tag (List StatEdge)} res (cast List
+                                            (.get
+                                              (.-mapSuccEdges this)
+                                              (Integer/valueOf 1073741824)))]
+      (when (some? res)
+        (let [var2 (.iterator res)] (when (.hasNext var2) (return (cast StatEdge (.next var2))))))
+      (throw (IllegalStateException. (java-str "No successor exists for " this)))))
+
+  (method ^:public getAllPredecessorEdges ^{:tag (List StatEdge)} [this]
+    (.getEdges this Integer/MIN_VALUE EdgeDirection/BACKWARD))
+
+  (method ^:public getFirst ^Statement [this] (.-first this))
+
+  (method ^:public setFirst ^void [this ^Statement first]
+    (set! (.-first this) first))
+
+  (method ^:public getPost ^Statement [this] (.-post this))
+
+  (method ^:public getStats ^{:tag (VBStyleCollection Statement Integer)} [this]
+    (.-stats this))
+
+  (method ^:public getLastBasicType ^LastBasicType [this]
+    (.-lastBasicType this))
+
+  (method ^:public getContinueSet ^{:tag (HashSet Statement)} [this]
+    (.-continueSet this))
+
+  (method ^:public containsMonitorExit ^boolean [this]
+    (.-containsMonitorExit this))
+
+  (method ^:public containsMonitorExitOrAthrow ^boolean [this]
+    (or (.-containsMonitorExit this) (.-isLastAthrow this)))
+
+  (method ^:public isMonitorEnter ^boolean [this] (.-isMonitorEnter this))
+
+  (method ^:public getBasichead ^BasicBlockStatement [this]
+    (.getBasichead (.-first this)))
+
+  (method ^:public isLabeled ^boolean [this]
+    (for-each [^StatEdge edge (.-labelEdges this)]
+      (when (and (.-labeled edge) (.-explicit edge)) (return true)))
+    false)
+
+  (method ^:public hasBasicSuccEdge ^boolean [this] false)
+
+  (method ^:public getParent ^Statement [this] (.-parent this))
+
+  (method ^:public setParent ^void [this ^Statement parent]
+    (set! (.-parent this) parent))
+
+  (method ^:public getTopParent ^RootStatement [this]
+    (let [^:mutable ret this]
+      (while (some? (.getParent ret)) (set! ret (.getParent ret)))
+      (if (instance? RootStatement ret)
+          (cast RootStatement ret)
+          (throw (IllegalStateException. "Top parent is not a root statement! Malformed IR?")))))
+
+  (method ^:public getLabelEdges ^{:tag (HashSet StatEdge)} [this]
+    (.-labelEdges this))
+
+  (method ^:public getVarDefinitions ^{:tag (List Exprent)} [this]
+    (.-varDefinitions this))
+
+  (method ^:public getExprents ^{:tag (List Exprent)} [this]
+    (.-exprents this))
+
+  (method ^:public setExprents ^void [this ^{:tag (List Exprent)} exprents]
+    (ValidationHelper/assertTrue (some? exprents) "Shouldn't set null exprent array here")
+    (set! (.-exprents this) exprents))
+
+  (method ^:public isCopied ^boolean [this] (.-copied this))
+
+  (method ^:public setCopied ^void [this ^boolean copied]
+    (set! (.-copied this) copied))
+
+  (method ^:public isContinuesLoop ^boolean [this] (.-continuesLoop this))
+
+  (method ^:public setContinuesLoop ^void [this ^boolean continuesLoop]
+    (set! (.-continuesLoop this) continuesLoop))
+
+  (method ^:public isContinuesUpdate ^boolean [this]
+    (.-continuesUpdate this))
+
+  (method ^:public setContinuesUpdate ^void [this ^boolean continuesUpdate]
+    (set! (.-continuesUpdate this) continuesUpdate))
+
+  (method ^:public isPhantom ^boolean [this] (.-phantom this))
+
+  (method ^:public setPhantom ^void [this ^boolean phantom]
+    (set! (.-phantom this) phantom))
+
+  (method ^:public toDebug ^String [this]
+    (with-resources [^:final v (.lock (DecompilerContext/getImportCollector))]
+      (.convertToStringAndAllowDataDiscard (.toJava this))))
+
+  (method ^:public toString ^String [this]
+    (java-str "{" (.-prettyId (.-type this)) "}:" (.-id this)))
+
+  (method ^:public getOffset ^void [this ^BitSet values]
+    (when (and (instance? DummyExitStatement this)
+               (some? (.-bytecode (cast DummyExitStatement this))))
+      (.or values (.-bytecode (cast DummyExitStatement this))))
+    (if (nil? (.getExprents this))
+        (do
+          (for-each [^Statement st (.getStats this)] (.getOffset st values))
+          (for-each [^Exprent e (.getStatExprents this)] (.getBytecodeRange e values)))
+        (for-each [^Exprent e (.getExprents this)] (.getBytecodeRange e values))))
+
+  (method ^:public getStartEndRange ^StartEndPair [this]
+    (when (nil? (.-endpoints this))
+      (let [set (BitSet.)]
+        (.getOffset this set)
+        (set! (.-endpoints this)
+              (StartEndPair. (.nextSetBit set 0) (unchecked-subtract-int (.length set) 1)))))
+    (.-endpoints this))
+
+  (method ^:public findObject ^IMatchable [this ^MatchNode matchNode ^int index]
+    (let [node_type (.getType matchNode)]
+      (cond
+        (and (== node_type 0) (not (.isEmpty (.-stats this))))
+          (let [position (cast String
+                               (.getRuleValue matchNode
+                                              IMatchable$MatchProperties/STATEMENT_POSITION))]
+            (cond
+              (nil? position)
+                (when (< index (.size (.-stats this)))
+                  (return (cast IMatchable (.get (.-stats this) index))))
+              (.matches position "-?\\d+")
+                (return (cast IMatchable
+                              (.get (.-stats this)
+                                    (unchecked-remainder-int
+                                      (unchecked-add-int
+                                        (.size (.-stats this))
+                                        (Integer/parseInt position))
+                                      (.size (.-stats this))))))))
+        (and (and (== node_type 1) (some? (.-exprents this))) (not (.isEmpty (.-exprents this))))
+          (let [position (cast
+                           String
+                           (.getRuleValue matchNode IMatchable$MatchProperties/EXPRENT_POSITION))]
+            (cond
+              (nil? position)
+                (when (< index (.size (.-exprents this)))
+                  (return (cast IMatchable (.get (.-exprents this) index))))
+              (.matches position "-?\\d+")
+                (return (cast IMatchable
+                              (.get (.-exprents this)
+                                    (unchecked-remainder-int
+                                      (unchecked-add-int
+                                        (.size (.-exprents this))
+                                        (Integer/parseInt position))
+                                      (.size (.-exprents this)))))))))
+      nil))
+
+  (method ^:public match ^boolean [this ^MatchNode matchNode ^MatchEngine engine]
+    (if (not (== (.getType matchNode) 0))
+        false
+        (.iterateRules matchNode
+                       (lambda BiFunction ^Boolean [^IMatchable$MatchProperties key
+                                                    ^MatchNode$RuleValue value]
+                         (switch key
+                           STATEMENT_TYPE
+                             (when-not (identical? (.-type this) (.-value value))
+                               (return (Boolean/valueOf false)))
+                           STATEMENT_STATSIZE
+                             (when-not (== (.size (.-stats this)) (cast Integer (.-value value)))
+                               (return (Boolean/valueOf false)))
+                           STATEMENT_EXPRSIZE
+                             (let [^int exprsize (cast Integer (.-value value))]
+                               (cond
+                                 (== exprsize -1)
+                                   (when (some? (.-exprents this)) (return (Boolean/valueOf false)))
+                                 (or (nil? (.-exprents this))
+                                     (not (== (.size (.-exprents this)) exprsize)))
+                                   (return (Boolean/valueOf false))))
+                           STATEMENT_RET
+                             (when-not (.checkAndSetVariableValue
+                                         engine
+                                         (cast String (.-value value))
+                                         this)
+                               (return (Boolean/valueOf false))))
+                         (Boolean/valueOf true)))))
+
+  (defclass ^:public ^:enum EdgeDirection
+    (constants BACKWARD FORWARD))
+
+  (defclass ^:public ^:enum LastBasicType
+    (constants IF SWITCH GENERAL))
+
+  (defclass ^:public ^:enum StatementType
+    (constants
+      (ROOT ["Root"])
+      (BASIC_BLOCK ["Block"])
+      (SEQUENCE ["Seq"])
+      (DUMMY_EXIT ["Exit"])
+      (GENERAL ["General"])
+      (IF ["If"])
+      (DO ["Do"])
+      (SWITCH ["Switch"])
+      (SYNCHRONIZED ["Monitor"])
+      (TRY_CATCH ["Catch"])
+      (CATCH_ALL ["CatchAll"])
+      (OTHER ["YouHaveMetATerribleFate"]))
+
+    (field ^:private ^:final ^String prettyId)
+
+    (constructor [this ^String prettyId] (set! (.-prettyId this) prettyId))))

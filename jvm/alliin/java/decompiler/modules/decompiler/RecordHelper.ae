@@ -1,0 +1,299 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/RecordHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.main ClassWriter)
+        '(decompiler.main.rels MethodWrapper)
+        '(decompiler.modules.decompiler.exps AnnotationExprent
+                                             AssignmentExprent
+                                             ExitExprent
+                                             Exprent
+                                             FieldExprent
+                                             InvocationExprent
+                                             TypeAnnotation
+                                             TypeAnnotation$PathValue
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectGraph$ExprentIterator)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement RootStatement)
+        '(decompiler.modules.decompiler.vars VarVersionPair)
+        '(decompiler.struct StructClass StructField StructMember StructMethod StructRecordComponent)
+        '(decompiler.struct.attr StructAnnotationAttribute
+                                 StructAnnotationParameterAttribute
+                                 StructGeneralAttribute
+                                 StructMethodParametersAttribute
+                                 StructMethodParametersAttribute$Entry)
+        '(decompiler.struct.gen VarType)
+        '(decompiler.util Key Pair TextBuffer)
+        '(java.util ArrayList HashSet LinkedHashSet List Queue Set)
+        '(java.util.function Function)
+        '(java.util.stream Collectors))
+
+(defclass ^:public ^:final RecordHelper
+  (method ^:public ^:static isHiddenRecordMethod ^boolean [^StructClass cl ^StructMethod mt
+                                                           ^RootStatement root]
+    (if (nil? (.getRecordComponents cl))
+        false
+        (or (or (RecordHelper/isSyntheticRecordMethod mt root)
+                (RecordHelper/isDefaultRecordMethod mt root))
+            (and (and (.equals (.getName mt) "<init>") (not (RecordHelper/hasAnnotations mt)))
+                 (RecordHelper/isDefaultRecordConstructor cl root)))))
+
+  (method ^:public ^:static isHiddenRecordField ^boolean [^{:tag (List StructRecordComponent)} components
+                                                          ^StructField fd]
+    (if (nil? components)
+        false
+        (do
+          (for-each [^StructRecordComponent component components]
+            (when (and (and (.equals (.getName component) (.getName fd))
+                            (.equals (.getDescriptor component) (.getDescriptor fd)))
+                       (not (.hasModifier fd 8)))
+              (return true)))
+          false)))
+
+  (method ^:public ^:static appendRecordComponents ^void [^TextBuffer buffer ^StructClass cl
+                                                          ^{:tag (List StructRecordComponent)} components
+                                                          ^int indent]
+    (.pushNewlineGroup buffer indent 1)
+    (.appendPossibleNewline buffer)
+    (.pushNewlineGroup buffer indent 0)
+    (loop [^int i 0]
+      (when (< i (.size components))
+        (let [cd (cast StructRecordComponent (.get components i))]
+          (when (> i 0) (.appendPossibleNewline (.append buffer ",") " "))
+          (let [varArgComponent (and (== i (unchecked-subtract-int (.size components) 1))
+                                     (RecordHelper/isVarArgRecord cl))]
+            (RecordHelper/recordComponentToJava buffer cl cd i varArgComponent)
+            (recur (unchecked-inc-int i))))))
+    (.popNewlineGroup buffer)
+    (.appendPossibleNewline buffer "" true)
+    (.popNewlineGroup buffer))
+
+  (method ^:private ^:static getSimpleReturnValue ^Exprent [^RootStatement root]
+    (let [block (.getFirst root)]
+      (when-not (not (instance? BasicBlockStatement block))
+        (let [^{:tag (List Exprent)} exprents (.getExprents block)]
+          (when-not (.isEmpty exprents)
+            (let [exit (cast Exprent (.get exprents 0))]
+              (when-not (not (instance? ExitExprent exit)) (.getValue (cast ExitExprent exit)))))))))
+
+  (method ^:private ^:static isSyntheticRecordMethod ^boolean [^StructMethod mt ^RootStatement root]
+    (let [name (.getName mt)
+          descriptor (.getDescriptor mt)]
+      (if (or (or (and (.equals name "equals") (.equals descriptor "(Ljava/lang/Object;)Z"))
+                  (and (.equals name "hashCode") (.equals descriptor "()I")))
+              (and (.equals name "toString") (.equals descriptor "()Ljava/lang/String;")))
+          (let [value (RecordHelper/getSimpleReturnValue root)]
+            (if (not (instance? InvocationExprent value))
+                false
+                (let [bootstrapMethod (.getBootstrapMethod (cast InvocationExprent value))]
+                  (if (nil? bootstrapMethod)
+                      false
+                      (and (.equals "java/lang/runtime/ObjectMethods" (.-classname bootstrapMethod))
+                           (.equals "bootstrap" (.-elementname bootstrapMethod)))))))
+          false)))
+
+  (method ^:private ^:static isDefaultRecordMethod ^boolean [^StructMethod mt ^RootStatement root]
+    (if-instance [^FieldExprent fieldExprent (RecordHelper/getSimpleReturnValue root)]
+      (let [instance (.getInstance fieldExprent)]
+        (if (not (instance? VarExprent instance))
+            false
+            (and (== (.getIndex (cast VarExprent instance)) 0)
+                 (.equals (.getName fieldExprent) (.getName mt)))))
+      false))
+
+  (method ^:private ^:static isDefaultRecordConstructor ^boolean [^StructClass cl
+                                                                  ^RootStatement root]
+    (let [^{:tag (List StructRecordComponent)} components (.getRecordComponents cl)]
+      (if (nil? components)
+          false
+          (let [block (.getFirst root)]
+            (if (not (instance? BasicBlockStatement block))
+                false
+                (let [^{:tag (List Exprent)} exprents (.getExprents block)]
+                  (if (not (== (.size exprents) (.size components)))
+                      false
+                      (let [^:mutable ^int lastIndex 0]
+                        (loop [^int i 0]
+                          (when (< i (.size components))
+                            (let [component (cast StructRecordComponent (.get components i))
+                                  assignment (cast Exprent (.get exprents i))]
+                              (when-not (instance? AssignmentExprent assignment) (return false))
+                              (let [left (.getLeft (cast AssignmentExprent assignment))]
+                                (when-not (instance? FieldExprent left) (return false))
+                                (when-not (.equals
+                                            (.getName component)
+                                            (.getName (cast FieldExprent left)))
+                                  (return false))
+                                (let [fieldInstance (.getInstance (cast FieldExprent left))]
+                                  (when (or
+                                          (not (instance? VarExprent fieldInstance))
+                                          (not (== (.getIndex (cast VarExprent fieldInstance)) 0)))
+                                    (return false))
+                                  (let [right (.getRight (cast AssignmentExprent assignment))]
+                                    (when-not (instance? VarExprent right) (return false))
+                                    (let [index (.getIndex (cast VarExprent right))]
+                                      (when (<= index lastIndex) (return false))
+                                      (set! lastIndex index)
+                                      (recur (unchecked-inc-int i)))))))))
+                        true))))))))
+
+  (method ^:private ^:static getCanonicalConstructor ^StructMethod [^StructClass cl]
+    (let [canonicalConstructorDescriptor (cast String
+                                               (.collect
+                                                 (.map
+                                                   (.stream (.getRecordComponents cl))
+                                                   (method-ref
+                                                     Function
+                                                     ^String [StructRecordComponent]
+                                                     StructField/.getDescriptor))
+                                                 (Collectors/joining "" "(" ")V")))]
+      (.getMethod cl "<init>" canonicalConstructorDescriptor)))
+
+  (method ^:private ^:static getGetter ^StructMethod [^StructClass cl ^StructRecordComponent rc]
+    (.getMethod cl (.getName rc) (java-str "()" (.getDescriptor rc))))
+
+  (method ^:private ^:static isVarArgRecord ^boolean [^StructClass cl]
+    (let [init (RecordHelper/getCanonicalConstructor cl)]
+      (and (some? init) (.hasModifier init 128))))
+
+  (method ^:private ^:static getRecordComponentAnnotations ^{:tag (Set TextBuffer)} [^StructClass cl
+                                                                                     ^StructRecordComponent cd
+                                                                                     ^int param]
+    (let [^{:tag (Set String)} annotations (^:diamond LinkedHashSet.)
+          ^{:tag (Set TextBuffer)} buffers (^:diamond LinkedHashSet.)
+          ^{:tag (List StructMember)} members (^:diamond ArrayList.)]
+      (.add members cd)
+      (let [getter (RecordHelper/getGetter cl cd)]
+        (when (some? getter) (.add members getter))
+        (for-each [^StructField fd (.getFields cl)]
+          (when (and (and (not (.hasModifier fd 8)) (.equals (.getName fd) (.getName cd)))
+                     (.equals (.getDescriptor fd) (.getDescriptor cd)))
+            (.add members fd)))
+        (for-each [^StructMember member members]
+          (for-each [^{:tag (Key ?)} key ClassWriter/ANNOTATION_ATTRIBUTES]
+            (let [attribute (cast StructAnnotationAttribute (.getAttribute member key))]
+              (when (some? attribute)
+                (for-each [^AnnotationExprent annotation (.getAnnotations attribute)]
+                  (let [text (.toJava annotation -1)]
+                    (when (.add annotations (.convertToStringAndAllowDataDiscard text))
+                      (.add buffers text))))))))
+        (let [^StructMember constr (RecordHelper/getCanonicalConstructor cl)]
+          (if (nil? constr)
+              buffers
+              (do
+                (for-each [^{:tag (Key ?)} key ClassWriter/PARAMETER_ANNOTATION_ATTRIBUTES]
+                  (let [attribute (cast StructAnnotationParameterAttribute
+                                        (.getAttribute constr key))]
+                    (when (some? attribute)
+                      (let [^{:tag (List (List AnnotationExprent))} paramAnnotations
+                              (.getParamAnnotations attribute)]
+                        (when (< param (.size paramAnnotations))
+                          (for-each [^AnnotationExprent annotation (cast
+                                                                     List
+                                                                     (.get paramAnnotations param))]
+                            (let [text (.toJava annotation -1)]
+                              (when (.add annotations (.convertToStringAndAllowDataDiscard text))
+                                (.add buffers text)))))))))
+                buffers))))))
+
+  (method ^:private ^:static recordComponentToJava ^void [^TextBuffer buffer ^StructClass cl
+                                                          ^StructRecordComponent cd ^int param
+                                                          ^boolean varArgComponent]
+    (let [^{:tag (Set TextBuffer)} annotations (RecordHelper/getRecordComponentAnnotations
+                                                 cl
+                                                 cd
+                                                 param)
+          ^{:tag (Set String)} writtenAnnotations (^:diamond HashSet.)]
+      (for-each [^TextBuffer annotation annotations]
+        (.add writtenAnnotations (.convertToStringAndAllowDataDiscard annotation))
+        (.append (.append buffer annotation) \space))
+      (let [^:mutable fieldType (VarType. (.getDescriptor cd) false)
+            descriptor (.getSignature cd)]
+        (when (some? descriptor)
+          (.verifyType descriptor (.getSignature cl) fieldType)
+          (set! fieldType (.-type descriptor)))
+        (let [^{:tag (List (Pair (Queue TypeAnnotation$PathValue) AnnotationExprent))} annos
+                (ClassWriter/getTypeAnnotations cd TypeAnnotation/FIELD -1)]
+          (if (.isEmpty annos)
+              (.appendCastTypeName buffer
+                                   ^VarType (if varArgComponent
+                                                (.decreaseArrayDim fieldType)
+                                                fieldType))
+              (.appendCastTypeName buffer
+                                   ^VarType (if varArgComponent
+                                                (.decreaseArrayDim fieldType)
+                                                fieldType)
+                                   annos
+                                   writtenAnnotations))
+          (when varArgComponent (.append buffer "..."))
+          (.append buffer \space)
+          (.appendField buffer
+                        (.getName cd)
+                        true
+                        (.-qualifiedName cl)
+                        (.getName cd)
+                        (.getDescriptor cd))))))
+
+  (method ^:public ^:static hasAnnotations ^boolean [^StructMethod mt]
+    (or (some? (.getAttribute mt StructGeneralAttribute/ATTRIBUTE_RUNTIME_INVISIBLE_ANNOTATIONS))
+        (some? (.getAttribute mt StructGeneralAttribute/ATTRIBUTE_RUNTIME_VISIBLE_ANNOTATIONS))))
+
+  (method ^:public ^:static hasMandatedParameters ^boolean [^StructMethod mt]
+    (let [attr (cast StructMethodParametersAttribute
+                     (.getAttribute mt StructGeneralAttribute/ATTRIBUTE_METHOD_PARAMETERS))]
+      (if (or (nil? attr) (.isEmpty (.getEntries attr)))
+          false
+          (do
+            (for-each [^StructMethodParametersAttribute$Entry entry (.getEntries attr)]
+              (when (== (bit-and-int (.-myAccessFlags entry) 32768) 0) (return false)))
+            true))))
+
+  (method ^:public ^:static fixupCanonicalConstructor ^void [^MethodWrapper mw ^StructClass cl]
+    (when (and (some? (.getRecordComponents cl))
+               (identical? (.-methodStruct mw) (RecordHelper/getCanonicalConstructor cl)))
+      (let [md (.desc mw)
+            params (alength (.-params md))]
+        (when (== params (.size (.getRecordComponents cl)))
+          (let [^:mutable ^int varidx 1]
+            (loop [^int i 0]
+              (when (< i (.size (.getRecordComponents cl)))
+                (.setClashingName (.-varproc mw)
+                                  (VarVersionPair. varidx 0)
+                                  (.getName (cast
+                                              StructRecordComponent
+                                              (.get (.getRecordComponents cl) i))))
+                (set! varidx (unchecked-add-int varidx (.-stackSize (aget (.-params md) i))))
+                (recur (unchecked-inc-int i))))
+            (when (RecordHelper/isCompactCanonicalConstructor mw)
+              (.iterateExprents (.getOrBuildGraph mw)
+                                (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                  (if-instance [^AssignmentExprent assignmentExprent exprent]
+                                    (if (instance? FieldExprent (.getLeft assignmentExprent)) 2 0)
+                                    0)))
+              (set! (.-isCompactRecordConstructor mw) true)))))))
+
+  (method ^:private ^:static isCompactCanonicalConstructor ^boolean [^MethodWrapper mw]
+    (let [graph (.getOrBuildGraph mw)]
+      (cond
+        (nil? graph) false
+        (RecordHelper/hasMandatedParameters (.-methodStruct mw)) true
+        :else
+          (let [valid (new boolean/1 [true])
+                assigns (new boolean/1 1)]
+            (.iterateExprents graph
+                              (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                (when-instance [^AssignmentExprent assignmentExprent exprent]
+                                  (when-instance [^FieldExprent fieldExprent (.getLeft
+                                                                               assignmentExprent)]
+                                    (aset assigns 0 true)
+                                    (if-instance [^VarExprent varExprent (.getRight
+                                                                           assignmentExprent)]
+                                      (if (some? (.getLVT varExprent))
+                                          (when-not (.equals
+                                                      (.getName fieldExprent)
+                                                      (.getName varExprent))
+                                            (aset valid 0 false))
+                                          (aset valid 0 false))
+                                      (aset valid 0 false))))
+                                0))
+            (and (aget valid 0) (aget assigns 0)))))))

@@ -1,0 +1,316 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/struct/StructClass.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.struct)
+
+(import '(decompiler.code BytecodeVersion)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.main.extern IAlliinLogger$Severity)
+        '(decompiler.struct.attr StructGeneralAttribute
+                                 StructGenericSignatureAttribute
+                                 StructRecordAttribute)
+        '(decompiler.struct.consts ConstantPool PrimitiveConstant)
+        '(decompiler.struct.gen VarType)
+        '(decompiler.struct.gen.generics GenericClassDescriptor GenericMain GenericType)
+        '(decompiler.util DataInputFullStream InterpreterUtil Key)
+        '(decompiler.util.collections VBStyleCollection)
+        '(java.io IOException)
+        '(java.util ArrayList Collections HashMap HashSet List Map Map$Entry Set))
+
+(defclass ^:public StructClass
+  :extends StructMember
+
+  (field ^:public ^:final ^String qualifiedName)
+
+  (field ^:public ^:final ^PrimitiveConstant superClass)
+
+  (field ^:private ^:final ^boolean own)
+
+  (field ^:private ^:final ^BytecodeVersion version)
+
+  (field ^:private ^:final ^int/1 interfaces)
+
+  (field ^:private ^:final ^String/1 interfaceNames)
+
+  (field ^:private ^:final ^{:tag (VBStyleCollection StructField String)} fields)
+
+  (field ^:private ^:final ^{:tag (VBStyleCollection StructMethod String)} methods)
+
+  (field ^:private ^:final ^GenericClassDescriptor signature)
+
+  (field ^:private ^ConstantPool pool)
+
+  (field ^:private ^{:tag (Map String (Map VarType VarType))} genericHiarachy)
+
+  (method ^:public ^:static create :throws [IOException] ^StructClass [^DataInputFullStream in
+                                                                       ^boolean own]
+    (.discard in 4)
+    (let [minorVersion (.readUnsignedShort in)
+          majorVersion (.readUnsignedShort in)
+          bytecodeVersion (BytecodeVersion. majorVersion minorVersion)
+          pool (ConstantPool. in)
+          accessFlags (.readUnsignedShort in)
+          thisClassIdx (.readUnsignedShort in)
+          superClassIdx (.readUnsignedShort in)
+          qualifiedName (.getString (.getPrimitiveConstant pool thisClassIdx))
+          superClass (.getPrimitiveConstant pool superClassIdx)
+          ^:mutable length (.readUnsignedShort in)
+          interfaces (new int/1 length)
+          interfaceNames (new String/1 length)]
+      (loop [^int i 0]
+        (when (< i length)
+          (aset interfaces i (.readUnsignedShort in))
+          (aset interfaceNames i (.getString (.getPrimitiveConstant pool (aget interfaces i))))
+          (recur (unchecked-inc-int i))))
+      (set! length (.readUnsignedShort in))
+      (let [^{:tag (VBStyleCollection StructField String)} fields (^:diamond VBStyleCollection.
+                                                                    length)]
+        (loop [^int i 0]
+          (when (< i length)
+            (let [field (StructField/create in pool qualifiedName bytecodeVersion)]
+              (.addWithKey fields
+                           field
+                           (InterpreterUtil/makeUniqueKey (.getName field) (.getDescriptor field)))
+              (recur (unchecked-inc-int i)))))
+        (set! length (.readUnsignedShort in))
+        (let [^{:tag (VBStyleCollection StructMethod String)} methods (^:diamond VBStyleCollection.
+                                                                        length)]
+          (loop [^int i 0]
+            (when (< i length)
+              (let [method (StructMethod/create in pool qualifiedName bytecodeVersion own)
+                    key (InterpreterUtil/makeUniqueKey (.getName method) (.getDescriptor method))]
+                (when (.containsKey methods key)
+                  (let [fullName (java-str qualifiedName
+                                           "."
+                                           (.getName method)
+                                           (.getDescriptor method))]
+                    (.writeMessage (DecompilerContext/getLogger)
+                                   (java-str "Duplicate method " fullName)
+                                   IAlliinLogger$Severity/WARN)))
+                (.addWithKey methods method key)
+                (recur (unchecked-inc-int i)))))
+          (let [^{:tag (Map (Key ?) Object)} attributes (StructClass/readAttributes
+                                                          in
+                                                          pool
+                                                          bytecodeVersion)
+                ^:mutable ^GenericClassDescriptor signature nil]
+            (when (DecompilerContext/getOption "decompile-generics")
+              (let [signatureAttr (cast
+                                    StructGenericSignatureAttribute
+                                    (.get attributes StructGeneralAttribute/ATTRIBUTE_SIGNATURE))]
+                (when (some? signatureAttr)
+                  (set! signature
+                        (GenericMain/parseClassSignature
+                          qualifiedName
+                          (.getSignature signatureAttr))))))
+            (let [cl (StructClass. accessFlags
+                                   attributes
+                                   qualifiedName
+                                   superClass
+                                   own
+                                   minorVersion
+                                   majorVersion
+                                   interfaces
+                                   interfaceNames
+                                   fields
+                                   methods
+                                   signature)]
+              (set! (.-pool cl) pool)
+              cl))))))
+
+  (constructor ^:private [this ^int accessFlags ^{:tag (Map (Key ?) Object)} attributes
+                          ^String qualifiedName ^PrimitiveConstant superClass ^boolean own
+                          ^int minorVersion ^int majorVersion ^int/1 interfaces
+                          ^String/1 interfaceNames
+                          ^{:tag (VBStyleCollection StructField String)} fields
+                          ^{:tag (VBStyleCollection StructMethod String)} methods
+                          ^GenericClassDescriptor signature]
+    (super. accessFlags attributes)
+    (set! (.-qualifiedName this) qualifiedName)
+    (set! (.-superClass this) superClass)
+    (set! (.-own this) own)
+    (set! (.-version this) (BytecodeVersion. majorVersion minorVersion))
+    (set! (.-interfaces this) interfaces)
+    (set! (.-interfaceNames this) interfaceNames)
+    (set! (.-fields this) fields)
+    (set! (.-methods this) methods)
+    (set! (.-signature this) signature))
+
+  (method ^:public getVersion ^BytecodeVersion [this] (.-version this))
+
+  (method ^:public hasField ^boolean [this ^String name ^String descriptor]
+    (some? (.getField this name descriptor)))
+
+  (method ^:public getField ^StructField [this ^String name ^String descriptor]
+    (cast StructField (.getWithKey (.-fields this) (InterpreterUtil/makeUniqueKey name descriptor))))
+
+  (method ^:public getMethod ^StructMethod [this ^String key]
+    (cast StructMethod (.getWithKey (.-methods this) key)))
+
+  (method ^:public getMethod ^StructMethod [this ^String name ^String descriptor]
+    (cast StructMethod
+          (.getWithKey (.-methods this) (InterpreterUtil/makeUniqueKey name descriptor))))
+
+  (method ^:public getMethodRecursive ^StructMethod [this ^String name ^String descriptor]
+    (let [^:mutable ret (.getMethod this name descriptor)]
+      (if (some? ret)
+          ret
+          (do
+            (when (some? (.-superClass this))
+              (let [cls (.getClass (DecompilerContext/getStructContext)
+                                   (cast String (.-value (.-superClass this))))]
+                (when (some? cls)
+                  (set! ret (.getMethodRecursive cls name descriptor))
+                  (when (some? ret) (return ret)))))
+            (for-each [^String intf (.getInterfaceNames this)]
+              (let [cls (.getClass (DecompilerContext/getStructContext) intf)]
+                (when (some? cls)
+                  (set! ret (.getMethodRecursive cls name descriptor))
+                  (when (some? ret) (return ret)))))
+            nil))))
+
+  (method ^:public collectMethodsWithArity ^void [this ^String name ^int arity
+                                                  ^{:tag (List StructMethod)} out]
+    (.collectMethodsWithArity this name arity out true))
+
+  (method ^:private collectMethodsWithArity ^void [this ^String name ^int arity
+                                                   ^{:tag (List StructMethod)} out
+                                                   ^boolean withStatics]
+    (for-each [^StructMethod mt (.getMethods this)]
+      (when (and (and (or withStatics (not (.hasModifier mt 8))) (.equals (.getName mt) name))
+                 (== (alength (.-params (.methodDescriptor mt))) arity))
+        (.add out mt)))
+    (when (some? (.-superClass this))
+      (let [cls (.getClass (DecompilerContext/getStructContext)
+                           (cast String (.-value (.-superClass this))))]
+        (when (some? cls) (.collectMethodsWithArity cls name arity out withStatics))))
+    (for-each [^String intf (.getInterfaceNames this)]
+      (let [cls (.getClass (DecompilerContext/getStructContext) intf)]
+        (when (some? cls) (.collectMethodsWithArity cls name arity out false)))))
+
+  (method ^:public getInterface ^String [this ^int i]
+    (aget (.-interfaceNames this) i))
+
+  (method ^:public releaseResources ^void [this])
+
+  (method ^:public getPool ^ConstantPool [this] (.-pool this))
+
+  (method ^:public getRecordComponents ^{:tag (List StructRecordComponent)} [this]
+    (let [recordAttr (cast StructRecordAttribute
+                           (.getAttribute this StructGeneralAttribute/ATTRIBUTE_RECORD))]
+      (if (nil? recordAttr)
+          (when (and (some? (.-superClass this))
+                     (.equals (.getString (.-superClass this)) "java/lang/Record"))
+            ^List (^:diamond ArrayList.))
+          (.getComponents recordAttr))))
+
+  (method ^:public getInterfaces ^int/1 [this] (.-interfaces this))
+
+  (method ^:public getInterfaceNames ^String/1 [this]
+    (.-interfaceNames this))
+
+  (method ^:public getMethods ^{:tag (VBStyleCollection StructMethod String)} [this]
+    (.-methods this))
+
+  (method ^:public getFields ^{:tag (VBStyleCollection StructField String)} [this]
+    (.-fields this))
+
+  (method ^:public isOwn ^boolean [this] (.-own this))
+
+  (method ^:public toString ^String [this] (.-qualifiedName this))
+
+  (method ^:public getSignature ^GenericClassDescriptor [this]
+    (.-signature this))
+
+  (method ^:private getGenericMap ^{:tag (Map VarType VarType)} [this ^VarType type]
+    (if (or (or (nil? (.-signature this)) (nil? type)) (not (.isGeneric type)))
+        (Collections/emptyMap)
+        (let [gtype (cast GenericType type)]
+          (if (not (== (.size (.getArguments gtype)) (.size (.-fparameters (.-signature this)))))
+              (Collections/emptyMap)
+              (let [^{:tag (Map VarType VarType)} ret (^:diamond HashMap.)]
+                (loop [^int x 0]
+                  (when (< x (.size (.-fparameters (.-signature this))))
+                    (let [var (cast VarType (.get (.getArguments gtype) x))]
+                      (if (some? var)
+                          (do
+                            (.put ret
+                                  (GenericType/parse
+                                    (java-str "T"
+                                              (cast
+                                                String
+                                                (.get (.-fparameters (.-signature this)) x))
+                                              ";"))
+                                  var)
+                            (recur (unchecked-inc-int x)))
+                          (recur (unchecked-inc-int x))))))
+                ret)))))
+
+  (method ^:public getAllGenerics ^{:tag (Map String (Map VarType VarType))} [this]
+    (if (some? (.-genericHiarachy this))
+        (.-genericHiarachy this)
+        (let [^{:tag (Map String (Map VarType VarType))} ret (^:diamond HashMap.)]
+          (when (and (some? (.-signature this)) (not (.isEmpty (.-fparameters (.-signature this)))))
+            (let [^{:tag (Map VarType VarType)} mine (^:diamond HashMap.)]
+              (for-each [^String par (.-fparameters (.-signature this))]
+                (let [type (GenericType/parse (java-str "T" par ";"))] (.put mine type type)))
+              (.put ret (.-qualifiedName this) mine)))
+          (let [^{:tag (Set String)} visited (^:diamond HashSet.)]
+            (when (some? (.-signature this))
+              (for-each [^VarType intf (.-superinterfaces (.-signature this))]
+                (.add visited (.-value intf))
+                (let [cls (.getClass (DecompilerContext/getStructContext) (.-value intf))]
+                  (when (some? cls)
+                    (let [^{:tag (Map VarType VarType)} sig (.getGenericMap cls intf)]
+                      (for-each [^{:tag (Map$Entry String (Map VarType VarType))} e (.entrySet
+                                                                                      (.getAllGenerics
+                                                                                        cls))]
+                        (if (.isEmpty (cast Map (.getValue e)))
+                            (.put ret (cast String (.getKey e)) (cast Map (.getValue e)))
+                            (let [^{:tag (Map VarType VarType)} sub (^:diamond HashMap.)]
+                              (for-each [^{:tag (Map$Entry VarType VarType)} e2 (.entrySet
+                                                                                  (cast
+                                                                                    Map
+                                                                                    (.getValue e)))]
+                                (.put sub
+                                      (cast VarType (.getKey e2))
+                                      (cast VarType
+                                            (.getOrDefault
+                                              sig
+                                              (.getValue e2)
+                                              (cast VarType (.getValue e2))))))
+                              (.put ret (cast String (.getKey e)) sub)))))))))
+            (for-each [^String intf (.-interfaceNames this)]
+              (when-not (.contains visited intf)
+                (let [cls (.getClass (DecompilerContext/getStructContext) intf)]
+                  (when (some? cls) (.putAll ret (.getAllGenerics cls))))))
+            (when (some? (.-superClass this))
+              (let [cls (.getClass (DecompilerContext/getStructContext)
+                                   (cast String (.-value (.-superClass this))))]
+                (when (some? cls)
+                  (let [^{:tag (Map VarType VarType)} sig (if (nil? (.-signature this))
+                                                              (Collections/emptyMap)
+                                                              (.getGenericMap
+                                                                cls
+                                                                (.-superclass (.-signature this))))]
+                    (if (.isEmpty sig)
+                        (.putAll ret (.getAllGenerics cls))
+                        (for-each [^{:tag (Map$Entry String (Map VarType VarType))} e (.entrySet
+                                                                                        (.getAllGenerics
+                                                                                          cls))]
+                          (if (.isEmpty (cast Map (.getValue e)))
+                              (.put ret (cast String (.getKey e)) (cast Map (.getValue e)))
+                              (let [^{:tag (Map VarType VarType)} sub (^:diamond HashMap.)]
+                                (for-each [^{:tag (Map$Entry VarType VarType)} e2 (.entrySet
+                                                                                    (cast
+                                                                                      Map
+                                                                                      (.getValue e)))]
+                                  (.put sub
+                                        (cast VarType (.getKey e2))
+                                        (cast VarType
+                                              (.getOrDefault
+                                                sig
+                                                (.getValue e2)
+                                                (cast VarType (.getValue e2))))))
+                                (.put ret (cast String (.getKey e)) sub)))))))))
+            (set! (.-genericHiarachy this) (if (.isEmpty ret) (Collections/emptyMap) ret))
+            (.-genericHiarachy this))))))

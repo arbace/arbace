@@ -1,0 +1,130 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/stats/SequenceStatement.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.stats)
+
+(import '(decompiler.modules.decompiler DecHelper ExprProcessor StatEdge)
+        '(decompiler.modules.decompiler.exps Exprent)
+        '(decompiler.util TextBuffer)
+        '(java.util ArrayList Arrays HashSet List Set))
+
+(defclass ^:public SequenceStatement
+  :extends Statement
+
+  (field ^:private ^:final ^{:tag (Set Integer)} staticBlockStarts (^:diamond HashSet.))
+
+  (field ^:private ^:final ^{:tag (List Exprent)} leadExprents (^:diamond ArrayList.))
+
+  (field ^:private ^boolean bareBlock)
+
+  (constructor ^:protected [this]
+    (super. Statement$StatementType/SEQUENCE))
+
+  (constructor ^:public [this & ^Statement/1 stats]
+    (this. (Arrays/asList stats)))
+
+  (constructor ^:public [this ^{:tag (List (? extends Statement))} lst]
+    (this.)
+    (set! (.-lastBasicType this)
+          (.getLastBasicType (cast Statement (.get lst (unchecked-subtract-int (.size lst) 1)))))
+    (for-each [^Statement st lst] (.addWithKey (.-stats this) st (Integer/valueOf (.-id st))))
+    (set! (.-first this) (cast Statement (.get (.-stats this) 0))))
+
+  (constructor ^:protected [this ^Statement head ^Statement tail]
+    (this. (Arrays/asList (new Statement/1 [head tail])))
+    (let [^{:tag (List StatEdge)} lstSuccs (.getSuccessorEdges tail Statement/STATEDGE_DIRECT_ALL)]
+      (when-not (.isEmpty lstSuccs)
+        (let [edge (cast StatEdge (.get lstSuccs 0))]
+          (when (and (== (.getType edge) 1) (not (identical? (.getDestination edge) head)))
+            (set! (.-post this) (.getDestination edge)))))))
+
+  (method ^:public getLeadExprents ^{:tag (List Exprent)} [this]
+    (.-leadExprents this))
+
+  (method ^:private ^:static isLoopWithSingleExit ^boolean [^Statement head ^Statement exit]
+    (if (or (not (instance? IfStatement head))
+            (not (.contains (.getContinueSet head) (.getBasichead head))))
+        false
+        (SequenceStatement/leavesOnlyTo head head exit)))
+
+  (method ^:private ^:static leavesOnlyTo ^boolean [^Statement stat ^Statement head ^Statement exit]
+    (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+      (let [dest (.getDestination edge)]
+        (when (and (and (and (and (not (== (.getType edge) 2)) (not (identical? dest exit)))
+                             (not (identical? dest head)))
+                        (not (.containsStatement head dest)))
+                   (or (not (== (.getType edge) 8)) (not (identical? (.getFirst dest) head))))
+          (return false))))
+    (for-each [^Statement st (.getStats stat)]
+      (when-not (SequenceStatement/leavesOnlyTo st head exit) (return false)))
+    true)
+
+  (method ^:public ^:static isHead2Block ^Statement [^Statement head]
+    (when-not (not (identical? (.getLastBasicType head) Statement$LastBasicType/GENERAL))
+      (let [^:mutable ^StatEdge edge nil
+            ^{:tag (List StatEdge)} lstSuccs (.getSuccessorEdges head 1073741824)]
+        (when-not (.isEmpty lstSuccs) (set! edge (cast StatEdge (.get lstSuccs 0))))
+        (when (and (and (some? edge) (== (.getType edge) 1))
+                   (not (SequenceStatement/isLoopWithSingleExit head (.getDestination edge))))
+          (let [stat (.getDestination edge)]
+            (when (and (and (and (and (and (not (identical? stat head))
+                                           (== (.size (.getPredecessorEdges stat 1)) 1))
+                                      (not (.isMonitorEnter stat)))
+                                 (identical? (.getLastBasicType stat)
+                                             Statement$LastBasicType/GENERAL))
+                            (not (SequenceStatement/breaksPastSwitch head stat)))
+                       (DecHelper/checkStatementExceptions
+                         (Arrays/asList (new Statement/1 [head stat]))))
+              (return (SequenceStatement. head stat)))))
+        nil)))
+
+  (method ^:private ^:static breaksPastSwitch ^boolean [^Statement head ^Statement stat]
+    (for-each [^Statement pred (.getNeighbours head 1 Statement$EdgeDirection/BACKWARD)]
+      (when (and (not (identical? pred head)) (DecHelper/pastCases pred stat)) (return true)))
+    false)
+
+  (method ^:public getStaticBlockStarts ^{:tag (Set Integer)} [this]
+    (.-staticBlockStarts this))
+
+  (method ^:public isBareBlock ^boolean [this] (.-bareBlock this))
+
+  (method ^:public setBareBlock ^void [this ^boolean bareBlock]
+    (set! (.-bareBlock this) bareBlock))
+
+  (method ^:public toJava ^TextBuffer [this ^:mutable ^int indent]
+    (let [buf (TextBuffer.)
+          islabeled (.isLabeled this)]
+      (.append buf (ExprProcessor/listToJava (.-varDefinitions this) indent))
+      (when islabeled
+        (.appendLineSeparator
+          (.append (.append (.append (.appendIndent buf indent) "label") (.-id this)) ": {"))
+        (set! indent (unchecked-inc-int indent)))
+      (when (.-bareBlock this)
+        (.appendLineSeparator (.append (.appendIndent buf indent) "{"))
+        (set! indent (unchecked-inc-int indent)))
+      (when-not (.isEmpty (.-leadExprents this))
+        (.append buf (ExprProcessor/listToJava (.-leadExprents this) indent)))
+      (let [^:mutable notempty false]
+        (loop [^int i 0]
+          (when (< i (.size (.-stats this)))
+            (let [st (cast Statement (.get (.-stats this) i))
+                  str (ExprProcessor/jmpWrapper st indent false)]
+              (cond
+                (and (> i 0) (.contains (.-staticBlockStarts this) (Integer/valueOf (.-id st))))
+                  (.appendLineSeparator
+                    (.append (.appendIndent
+                               (.appendLineSeparator
+                                 (.appendLineSeparator
+                                   (.append (.appendIndent buf (unchecked-subtract-int indent 1))
+                                            "}")))
+                               (unchecked-subtract-int indent 1))
+                             "static {"))
+                (and (and (> i 0) (not (.containsOnlyWhitespaces str))) notempty)
+                  (.appendLineSeparator buf))
+              (.append buf str)
+              (set! notempty (not (.containsOnlyWhitespaces str)))
+              (recur (unchecked-inc-int i)))))
+        (when (or islabeled (.-bareBlock this))
+          (.appendLineSeparator (.append (.appendIndent buf (unchecked-subtract-int indent 1)) "}")))
+        buf)))
+
+  (method ^:public getSimpleCopy ^Statement [this] (SequenceStatement.)))

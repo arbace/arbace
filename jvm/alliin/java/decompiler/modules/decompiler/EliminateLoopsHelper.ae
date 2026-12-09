@@ -1,0 +1,361 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/EliminateLoopsHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.code FullInstructionSequence JumpInstruction)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              DoStatement
+                                              DoStatement$Type
+                                              IfStatement
+                                              Statement)
+        '(decompiler.struct StructClass)
+        '(java.util ArrayList BitSet HashMap HashSet List Set)
+        '(java.util.function Predicate)
+        '(java.util.stream Collectors))
+
+(defclass ^:public EliminateLoopsHelper
+  (method ^:public ^:static eliminateLoops ^boolean [^Statement root ^StructClass cl]
+    (let [ret (EliminateLoopsHelper/eliminateLoopsRec root)]
+      (when ret
+        (SequenceHelper/condenseSequences root)
+        (loop [^{:tag (Set Integer)} setReorderedIfs (^:diamond HashSet.)]
+          (when (SimplifyExprentsHelper/simplifyStackVarsStatement
+                  root
+                  setReorderedIfs
+                  nil
+                  cl
+                  false)
+            (SequenceHelper/condenseSequences root)
+            (recur setReorderedIfs))))
+      ret))
+
+  (method ^:private ^:static eliminateLoopsRec ^boolean [^Statement stat]
+    (for-each [^Statement st (.getStats stat)]
+      (when (EliminateLoopsHelper/eliminateLoopsRec st) (return true)))
+    (if-instance [^DoStatement dostat stat]
+      (or (EliminateLoopsHelper/sharedHeadDoWhile dostat)
+          (EliminateLoopsHelper/isLoopRedundant dostat))
+      false))
+
+  (method ^:private ^:static sharedHeadDoWhile ^boolean [^DoStatement loop]
+    (if (not (identical? (.getLooptype loop) DoStatement$Type/INFINITE))
+        false
+        (let [^:mutable parentloop (.getParent loop)]
+          (while (and (some? parentloop) (not (instance? DoStatement parentloop)))
+            (set! parentloop (.getParent parentloop)))
+          (and (and (and (and (and (some? parentloop)
+                                   (identical? (.getBasichead parentloop) (.getBasichead loop)))
+                              (EliminateLoopsHelper/continuesToHead (cast DoStatement parentloop)))
+                         (> (EliminateLoopsHelper/backEdgeCount (.getBasichead loop)) 1))
+                    (not (EliminateLoopsHelper/headTestsExit (.getBasichead loop))))
+               (MergeHelper/matchSharedHeadDoWhile loop)))))
+
+  (method ^:private ^:static isLoopRedundant ^boolean [^DoStatement loop]
+    (if (not (identical? (.getLooptype loop) DoStatement$Type/INFINITE))
+        false
+        (let [^:mutable parentloop (.getParent loop)]
+          (while (and (some? parentloop) (not (instance? DoStatement parentloop)))
+            (set! parentloop (.getParent parentloop)))
+          (if (and (and (some? parentloop)
+                        (identical? (.getBasichead parentloop) (.getBasichead loop)))
+                   (EliminateLoopsHelper/continuesToHead (cast DoStatement parentloop)))
+              (let [^{:tag (List StatEdge)} lstBreakEdges (^:diamond ArrayList.)]
+                (for-each [^StatEdge edge (.getLabelEdges loop)]
+                  (when (== (.getType edge) 4) (.add lstBreakEdges edge)))
+                (let [loopcontent (.getFirst loop)
+                      ^:mutable firstok (not (.hasAnySuccessor loopcontent))]
+                  (when-not firstok
+                    (let [edge (.getFirstSuccessor loopcontent)]
+                      (set! firstok (and (identical? (.-closure edge) loop) (== (.getType edge) 4)))
+                      (when firstok (.remove lstBreakEdges edge))))
+                  (when-not (.isEmpty lstBreakEdges)
+                    (when-not firstok (return false))
+                    (let [^{:tag (HashMap Integer Boolean)} statLabeled (^:diamond HashMap.)
+                          ^{:tag (List Statement)} lstEdgeClosures (^:diamond ArrayList.)]
+                      (for-each [^StatEdge edge lstBreakEdges]
+                        (let [minclosure (LowBreakHelper/getMinClosure
+                                           loopcontent
+                                           (.getSource edge))]
+                          (.add lstEdgeClosures minclosure)))
+                      (let [^:mutable ^int precount (if (.isLabeled loop) 1 0)]
+                        (for-each [^Statement st lstEdgeClosures]
+                          (when-not (.containsKey statLabeled (Integer/valueOf (.-id st)))
+                            (let [btemp (.isLabeled st)]
+                              (set! precount (unchecked-add-int precount (if btemp 1 0)))
+                              (.put statLabeled (Integer/valueOf (.-id st)) (Boolean/valueOf btemp)))))
+                        (arbace.core/loop [^int i 0]
+                                          (when (< i (.size lstBreakEdges))
+                                            (let [st (cast Statement (.get lstEdgeClosures i))]
+                                              (.put
+                                                statLabeled
+                                                (Integer/valueOf (.-id st))
+                                                (Boolean/valueOf
+                                                  (let [a-1 (LowBreakHelper/isBreakEdgeLabeled
+                                                              (.getSource
+                                                                (cast
+                                                                  StatEdge
+                                                                  (.get lstBreakEdges i)))
+                                                              st)
+                                                        b-2 (.booleanValue
+                                                              (cast
+                                                                Boolean
+                                                                (.get
+                                                                  statLabeled
+                                                                  (Integer/valueOf (.-id st)))))]
+                                                    (or a-1 b-2))))
+                                              (recur (unchecked-inc-int i)))))
+                        (arbace.core/loop [^int i 0]
+                                          (when (< i (.size lstBreakEdges))
+                                            (.set
+                                              lstEdgeClosures
+                                              i
+                                              (EliminateLoopsHelper/getMaxBreakLift
+                                                (cast Statement (.get lstEdgeClosures i))
+                                                (cast StatEdge (.get lstBreakEdges i))
+                                                statLabeled
+                                                loop))
+                                            (recur (unchecked-inc-int i))))
+                        (.clear statLabeled)
+                        (for-each [^Statement st lstEdgeClosures]
+                          (.put statLabeled
+                                (Integer/valueOf (.-id st))
+                                (Boolean/valueOf (.isLabeled st))))
+                        (arbace.core/loop [^int i 0]
+                                          (when (< i (.size lstBreakEdges))
+                                            (let [st (cast Statement (.get lstEdgeClosures i))]
+                                              (.put
+                                                statLabeled
+                                                (Integer/valueOf (.-id st))
+                                                (Boolean/valueOf
+                                                  (let [a-3 (LowBreakHelper/isBreakEdgeLabeled
+                                                              (.getSource
+                                                                (cast
+                                                                  StatEdge
+                                                                  (.get lstBreakEdges i)))
+                                                              st)
+                                                        b-4 (.booleanValue
+                                                              (cast
+                                                                Boolean
+                                                                (.get
+                                                                  statLabeled
+                                                                  (Integer/valueOf (.-id st)))))]
+                                                    (or a-3 b-4))))
+                                              (recur (unchecked-inc-int i)))))
+                        (let [postcount (.count (.filter
+                                                  (.stream (.values statLabeled))
+                                                  (method-ref
+                                                    Predicate
+                                                    [Boolean]
+                                                    Boolean/.booleanValue)))]
+                          (when (and (and (and (<= precount postcount)
+                                               (not
+                                                 (EliminateLoopsHelper/breaksParentFromInside
+                                                   loop
+                                                   parentloop)))
+                                          (not (EliminateLoopsHelper/sourceLayout loop parentloop)))
+                                     (not (EliminateLoopsHelper/oneSurplusLoop loop)))
+                            (return false))
+                          (arbace.core/loop [^int i 0]
+                                            (when (< i (.size lstBreakEdges))
+                                              (.addLabeledEdge
+                                                (cast Statement (.get lstEdgeClosures i))
+                                                (cast StatEdge (.get lstBreakEdges i)))
+                                              (recur (unchecked-inc-int i))))))))
+                  (let [^{:tag (Set StatEdge)} continues (^:diamond HashSet.)]
+                    (TryWithResourcesProcessor/findEdgesLeaving loopcontent loop continues)
+                    (let [^{:tag (List StatEdge)} edges (cast
+                                                          List
+                                                          (.collect
+                                                            (.filter
+                                                              (.stream continues)
+                                                              (lambda Predicate ^boolean [^StatEdge edgex]
+                                                                (== (.getType edgex) 8)))
+                                                            (Collectors/toList)))]
+                      (when-not (.isEmpty edges)
+                        (for-each [^StatEdge edge edges]
+                          (when (identical? (.getDestination edge) parentloop) (return false))))
+                      (EliminateLoopsHelper/eliminateLoop loop parentloop)
+                      true))))
+              false))))
+
+  (method ^:private ^:static headTestsExit ^boolean [^BasicBlockStatement head]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (or (or (nil? seq) (nil? head)) (== (.size (.getBlock head)) 0))
+          true
+          (let [^int offset (.getOldOffset (.getBlock head) 0)
+                last (.getLastInstruction (.getBlock head))]
+            (if-instance [^JumpInstruction jump last]
+              (if (== (.-group last) 2)
+                  (not (== (.-startOffset (.getInstr seq (.-destination jump))) offset))
+                  false)
+              false)))))
+
+  (method ^:private ^:static backEdgeCount ^int [^BasicBlockStatement head]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (or (or (nil? seq) (nil? head)) (== (.size (.getBlock head)) 0))
+          0
+          (let [^int offset (.getOldOffset (.getBlock head) 0)]
+            (if (< offset 0)
+                0
+                (let [^:mutable ^int count 0]
+                  (loop [^int i 0]
+                    (when (< i (.length seq))
+                      (let [instr (.getInstr seq i)]
+                        (if-instance [^JumpInstruction jump instr]
+                          (if (or (or (== (.-group instr) 2) (== (.-opcode instr) 167))
+                                  (== (.-opcode instr) 200))
+                              (if (> (.-startOffset instr) offset)
+                                  (if (== (.-startOffset (.getInstr seq (.-destination jump)))
+                                          offset)
+                                      (do
+                                        (set! count (unchecked-inc-int count))
+                                        (recur (unchecked-inc-int i)))
+                                      (recur (unchecked-inc-int i)))
+                                  (recur (unchecked-inc-int i)))
+                              (recur (unchecked-inc-int i)))
+                          (recur (unchecked-inc-int i))))))
+                  count))))))
+
+  (method ^:private ^:static gotoBackEdges ^int [^BasicBlockStatement head]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (or (or (nil? seq) (nil? head)) (== (.size (.getBlock head)) 0))
+          -1
+          (let [at (.getStartInstruction (.getBlock head))
+                ^{:tag (Set Integer)} edges (^:diamond HashSet.)]
+            (loop [^int i 0]
+              (when (< i (.length seq))
+                (let [instr (.getInstr seq i)]
+                  (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+                      (if-instance [^JumpInstruction jump instr]
+                        (if (> (.-startOffset instr) at)
+                            (if (== (.-startOffset (.getInstr seq (.-destination jump))) at)
+                                (do
+                                  (.add edges (Integer/valueOf (.-startOffset instr)))
+                                  (recur (unchecked-inc-int i)))
+                                (recur (unchecked-inc-int i)))
+                            (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i))))))
+            (.size edges)))))
+
+  (method ^:private ^:static loopsSharingHead ^int [^Statement stat ^BasicBlockStatement head]
+    (let [^:mutable ^int n (if-instance [^DoStatement loop stat]
+                             (if (identical? (.getLooptype loop) DoStatement$Type/INFINITE)
+                                 (if (identical? (.getBasichead loop) head) 1 0)
+                                 0)
+                             0)]
+      (for-each [^Statement st (.getStats stat)]
+        (set! n (unchecked-add-int n (EliminateLoopsHelper/loopsSharingHead st head))))
+      n))
+
+  (method ^:private ^:static oneSurplusLoop ^boolean [^DoStatement loop]
+    (let [^Statement root (.getTopParent loop)]
+      (and (and (and (some? root) (== (EliminateLoopsHelper/gotoBackEdges (.getBasichead loop)) 1))
+                (== (EliminateLoopsHelper/backEdgeCount (.getBasichead loop)) 1))
+           (== (EliminateLoopsHelper/loopsSharingHead root (.getBasichead loop)) 2))))
+
+  (method ^:private ^:static sourceLayout ^boolean [^DoStatement loop ^Statement parentloop]
+    (let [body (.getFirst parentloop)
+          content (.getFirst loop)]
+      (if (or (or (or (or (nil? body) (nil? content)) (< (.size (.getStats body)) 2))
+                  (< (.size (.getStats content)) 2))
+              (not (identical? (.get (.getStats body) 0) loop)))
+          false
+          (let [head (EliminateLoopsHelper/firstOffset
+                       (cast Statement (.get (.getStats content) 0)))
+                headEnd (EliminateLoopsHelper/lastOffset
+                          (cast Statement (.get (.getStats content) 0)))
+                restStart (EliminateLoopsHelper/firstOffset
+                            (cast Statement (.get (.getStats content) 1)))
+                tailStart (EliminateLoopsHelper/firstOffset
+                            (cast Statement (.get (.getStats body) 1)))
+                tailEnd (EliminateLoopsHelper/lastOffset (cast Statement (.get (.getStats body) 1)))]
+            (and (and (and (and (and (and (and (>= head 0) (>= headEnd 0)) (>= restStart 0))
+                                     (>= tailStart 0))
+                                (>= tailEnd 0))
+                           (< headEnd tailStart))
+                      (< tailEnd restStart))
+                 (EliminateLoopsHelper/backGotoAfter head restStart))))))
+
+  (method ^:private ^:static backGotoAfter ^boolean [^int head ^int from]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (nil? seq)
+          false
+          (do
+            (loop [^int i 0]
+              (when (< i (.length seq))
+                (let [instr (.getInstr seq i)]
+                  (if (>= (.-startOffset instr) from)
+                      (if-instance [^JumpInstruction jump instr]
+                        (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+                            (if (== (.-startOffset (.getInstr seq (.-destination jump))) head)
+                                (return true)
+                                (recur (unchecked-inc-int i)))
+                            (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i))))))
+            false))))
+
+  (method ^:private ^:static firstOffset ^int [^Statement stat]
+    (let [offsets (BitSet.)]
+      (.getOffset stat offsets)
+      (if (.isEmpty offsets) -1 (.nextSetBit offsets 0))))
+
+  (method ^:private ^:static lastOffset ^int [^Statement stat]
+    (let [offsets (BitSet.)]
+      (.getOffset stat offsets)
+      (if (.isEmpty offsets) -1 (unchecked-subtract-int (.length offsets) 1))))
+
+  (method ^:private ^:static breaksParentFromInside ^boolean [^DoStatement loop
+                                                              ^Statement parentloop]
+    (for-each [^StatEdge edge (.getLabelEdges parentloop)]
+      (when (and (== (.getType edge) 4) (.containsStatement loop (.getSource edge))) (return true)))
+    false)
+
+  (method ^:private ^:static getMaxBreakLift ^Statement [^Statement stat ^StatEdge edge
+                                                         ^{:tag (HashMap Integer Boolean)} statLabeled
+                                                         ^Statement max]
+    (let [^:mutable closure stat
+          ^:mutable newclosure stat]
+      (while (some? (set! newclosure
+                          (EliminateLoopsHelper/getNextBreakLift newclosure edge statLabeled max)))
+        (set! closure newclosure))
+      closure))
+
+  (method ^:private ^:static getNextBreakLift ^Statement [^Statement stat ^StatEdge edge
+                                                          ^{:tag (HashMap Integer Boolean)} statLabeled
+                                                          ^Statement max]
+    (loop [closure (.getParent stat)]
+      (when (and (and (some? closure) (not (identical? closure max)))
+                 (not (.containsStatementStrict closure (.getDestination edge))))
+        (let [edge_labeled (LowBreakHelper/isBreakEdgeLabeled (.getSource edge) closure)
+              stat_labeled (if (.containsKey statLabeled (Integer/valueOf (.-id closure)))
+                               (.booleanValue
+                                 (cast Boolean (.get statLabeled (Integer/valueOf (.-id closure)))))
+                               (.isLabeled closure))]
+          (if (or stat_labeled (not edge_labeled)) (return closure) (recur (.getParent closure))))))
+    nil)
+
+  (method ^:private ^:static continuesToHead ^boolean [^DoStatement parentloop]
+    (identical? (.getLooptype parentloop) DoStatement$Type/INFINITE))
+
+  (method ^:private ^:static eliminateLoop ^void [^Statement loop ^Statement parentloop]
+    (let [loopcontent (.getFirst loop)]
+      (when (.hasSuccessor loopcontent 4)
+        (let [edge (cast StatEdge (.get (.getSuccessorEdges loopcontent 4) 0))]
+          (if (instance? IfStatement (.getDestination edge))
+              (.changeClosure edge parentloop)
+              (.removeSuccessor loopcontent edge))))
+      (for-each [^StatEdge edge (^:diamond ArrayList. (.getLabelEdges loop))]
+        (.changeDestination edge parentloop)
+        (.addLabeledEdge parentloop edge))
+      (.replaceWith loop loopcontent))))

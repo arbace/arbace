@@ -1,0 +1,523 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/stats/CatchStatement.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.stats)
+
+(import '(decompiler.code Instruction)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler DecHelper ExprProcessor StatEdge ValidationHelper)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             Exprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             Pattern
+                                             VarExprent
+                                             VarExprent$DefinitionLocker)
+        '(decompiler.modules.decompiler.flow DirectGraph$ExprentIterator)
+        '(decompiler.struct.attr StructLocalVariableTableAttribute$LocalVariable)
+        '(decompiler.struct.gen CodeType VarType)
+        '(decompiler.util StatementIterator TextBuffer)
+        '(java.util ArrayList BitSet HashSet List Set))
+
+(defclass ^:public CatchStatement
+  :extends Statement
+
+  (field ^:private ^:final ^{:tag (List (List String))} exctstrings (^:diamond ArrayList.))
+
+  (field ^:private ^:final ^{:tag (List VarExprent)} vars (^:diamond ArrayList.))
+
+  (field ^:private ^:final ^{:tag (List Exprent)} resources (^:diamond ArrayList.))
+
+  (constructor ^:protected [this]
+    (super. Statement$StatementType/TRY_CATCH))
+
+  (constructor ^:protected [this ^Statement head ^Statement next ^{:tag (Set Statement)} setHandlers]
+    (this.)
+    (set! (.-first this) head)
+    (.addWithKey (.-stats this) (.-first this) (Integer/valueOf (.-id (.-first this))))
+    (for-each [^StatEdge edge (.getSuccessorEdges head 2)]
+      (let [stat (.getDestination edge)]
+        (when (.contains setHandlers stat)
+          (.addWithKey (.-stats this) stat (Integer/valueOf (.-id stat)))
+          (.add (.-exctstrings this) (^:diamond ArrayList. (.getExceptions edge)))
+          (.add (.-vars this)
+                (VarExprent. (.getCounterAndIncrement (DecompilerContext/getCounterContainer) 2)
+                             (CatchStatement/caughtType (.getExceptions edge))
+                             (DecompilerContext/getVarProcessor))))))
+    (when (some? next) (set! (.-post this) next)))
+
+  (method ^:private ^:static caughtType ^VarType [^{:tag (List String)} exceptions]
+    (let [^:mutable common (cast String (.get exceptions 0))]
+      (loop [^int i 1]
+        (when (< i (.size exceptions))
+          (let [ancestor (.findCommonAncestor (DecompilerContext/getStructContext)
+                                              common
+                                              (cast String (.get exceptions i)))]
+            (when (nil? ancestor)
+              (return (VarType. CodeType/OBJECT 0 (cast String (.get exceptions 0)))))
+            (set! common (.-qualifiedName ancestor))
+            (recur (unchecked-inc-int i)))))
+      (VarType. CodeType/OBJECT 0 common)))
+
+  (method ^:public ^:static isHead ^Statement [^Statement head]
+    (when-not (not (identical? (.getLastBasicType head) Statement$LastBasicType/GENERAL))
+      (when-not (.contains (.getContinueSet head) (.getBasichead head))
+        (let [^{:tag (Set Statement)} setHandlers (DecHelper/getUniquePredExceptions head)]
+          (when-not (.isEmpty setHandlers)
+            (let [^:mutable ^int hnextcount 0
+                  ^:mutable ^Statement next nil
+                  ^{:tag (List StatEdge)} lstHeadSuccs (.getSuccessorEdges
+                                                         head
+                                                         Statement/STATEDGE_DIRECT_ALL)]
+              (when (and (not (.isEmpty lstHeadSuccs))
+                         (== (.getType (cast StatEdge (.get lstHeadSuccs 0))) 1))
+                (set! next (.getDestination (cast StatEdge (.get lstHeadSuccs 0))))
+                (set! hnextcount 2))
+              (for-each [^StatEdge edge (.getSuccessorEdges head 2)]
+                (let [stat (.getDestination edge)
+                      ^:mutable handlerok true]
+                  (if (and (some? (.getExceptions edge)) (.contains setHandlers stat))
+                      (if (identical? (.getLastBasicType stat) Statement$LastBasicType/GENERAL)
+                          (let [^{:tag (List StatEdge)} lstStatSuccs (.getSuccessorEdges
+                                                                       stat
+                                                                       1073741824)]
+                            (when (and (not (.isEmpty lstStatSuccs))
+                                       (== (.getType (cast StatEdge (.get lstStatSuccs 0))) 1))
+                              (let [statn (.getDestination (cast StatEdge (.get lstStatSuccs 0)))]
+                                (if (nil? next)
+                                    (set! next statn)
+                                    (when-not (identical? next statn) (set! handlerok false)))
+                                (when handlerok (set! hnextcount (unchecked-inc-int hnextcount))))))
+                          (set! handlerok false))
+                      (set! handlerok false))
+                  (when-not handlerok (.remove setHandlers stat))))
+              (when (and (not (== hnextcount 1)) (not (.isEmpty setHandlers)))
+                (let [^{:tag (List Statement)} lst (^:diamond ArrayList.)]
+                  (.add lst head)
+                  (.addAll lst setHandlers)
+                  (for-each [^Statement st lst] (when (.isMonitorEnter st) (return nil)))
+                  (when (DecHelper/invalidHeadMerge head) (return nil))
+                  (when (DecHelper/checkStatementExceptions lst)
+                    (return (CatchStatement. head next setHandlers)))))))
+          nil))))
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (let [buf (TextBuffer.)]
+      (.append buf (ExprProcessor/listToJava (.-varDefinitions this) indent))
+      (let [^:mutable ^Statement absorbed nil
+            ^{:tag (List Statement)} movedOut (^:diamond ArrayList.)
+            ^{:tag (List Exprent)} movedDefinitions (^:diamond ArrayList.)
+            ^:mutable ^{:tag (List Exprent)} movedLead nil]
+        (loop [^int i 1]
+          (when (< i (.size (.-stats this)))
+            (set! movedLead
+                  (.absorbedTail this
+                                 (cast Statement (.get (.-stats this) i))
+                                 (cast VarExprent (.get (.-vars this) (unchecked-subtract-int i 1)))
+                                 movedOut
+                                 movedDefinitions))
+            (if (some? movedLead)
+                (set! absorbed (cast Statement (.get (.-stats this) i)))
+                (recur (unchecked-inc-int i)))))
+        (when (some? absorbed)
+          (when-not (.isEmpty movedLead)
+            (.clear
+              (.subList (.getExprents (cast Statement (.get movedOut 0))) 0 (.size movedLead))))
+          (for-each [^Exprent declaration (CatchStatement/hoistedDeclarations
+                                            movedLead
+                                            (CatchStatement/readVariables movedOut))]
+            (.appendLineSeparator
+              (.append (.append (.appendIndent buf indent) (.toJava declaration indent)) ";"))))
+        (when (.isLabeled this)
+          (.appendLineSeparator
+            (.append (.append (.append (.appendIndent buf indent) "label") (.-id this)) ":")))
+        (if (.isEmpty (.-resources this))
+            (.appendLineSeparator (.append (.appendIndent buf indent) "try {"))
+            (do
+              (.append (.appendIndent buf indent) "try (")
+              (if (> (.size (.-resources this)) 1)
+                  (do
+                    (.appendLineSeparator buf)
+                    (.append buf
+                             (ExprProcessor/listToJava
+                               (.-resources this)
+                               (unchecked-add-int indent 1)))
+                    (.appendIndent buf indent))
+                  (.append buf
+                           (.toJava (cast Exprent (.get (.-resources this) 0))
+                                    (unchecked-add-int indent 1))))
+              (.appendLineSeparator (.append buf ") {"))))
+        (.append buf (ExprProcessor/jmpWrapper (.-first this) (unchecked-add-int indent 1) true))
+        (.append (.appendIndent buf indent) "}")
+        (loop [^int i 1]
+          (when (< i (.size (.-stats this)))
+            (let [stat (cast Statement (.get (.-stats this) i))
+                  block (.getBlock (.getBasichead stat))]
+              (when (and (not (.isEmpty (.getSeq block)))
+                         (== (.-opcode (.getInstruction block 0)) 58))
+                (let [offset (.getOldOffset block 0)]
+                  (when (> offset -1) (.addBytecodeMapping buf offset))))
+              (.append buf " catch (")
+              (let [^{:tag (List String)} exception_types (cast
+                                                            List
+                                                            (.get
+                                                              (.-exctstrings this)
+                                                              (unchecked-subtract-int i 1)))]
+                (loop [^int exc_index 0]
+                  (when (< exc_index (.size exception_types))
+                    (let [name (ExprProcessor/getCastTypeName
+                                 (VarType. CodeType/OBJECT
+                                           0
+                                           (cast String (.get exception_types exc_index))))]
+                      (when (and (> (.size exception_types) 1) (> exc_index 0)) (.append buf " | "))
+                      (.append buf name)
+                      (recur (unchecked-inc-int exc_index)))))
+                (.append buf " ")
+                (let [var (cast VarExprent (.get (.-vars this) (unchecked-subtract-int i 1)))]
+                  (.validateType this exception_types (.getVarType var))
+                  (with-resources [^:final v (.new var VarExprent$DefinitionLocker)]
+                    (.append buf (.toJava var indent)))
+                  (.appendLineSeparator (.append buf ") {"))
+                  (if (identical? stat absorbed)
+                      (let [^{:tag (List Statement)} children (CatchStatement/childrenOf stat)]
+                        (.append buf
+                                 (CatchStatement/renderChildren
+                                   (.subList children
+                                             0
+                                             (unchecked-subtract-int
+                                               (.size children)
+                                               (.size movedOut)))
+                                   (unchecked-add-int indent 1)))
+                        (for-each [^Exprent kept movedLead]
+                          (.appendLineSeparator
+                            (.append (.append (.appendIndent buf (unchecked-add-int indent 1))
+                                              (.toJava kept (unchecked-add-int indent 1)))
+                                     ";"))))
+                      (.append buf
+                               (ExprProcessor/jmpWrapper stat (unchecked-add-int indent 1) false)))
+                  (.append (.appendIndent buf indent) "}")
+                  (recur (unchecked-inc-int i)))))))
+        (.appendLineSeparator buf)
+        (when (some? absorbed)
+          (.appendLineSeparator buf)
+          (.append buf (ExprProcessor/listToJava movedDefinitions indent))
+          (.append buf (CatchStatement/renderChildren movedOut indent))
+          (.append buf (ExprProcessor/jumpSuffix absorbed indent)))
+        buf)))
+
+  (method ^:private absorbedTail ^{:tag (List Exprent)} [this ^Statement handler ^VarExprent caught
+                                                         ^{:tag (List Statement)} movedOut
+                                                         ^{:tag (List Exprent)} movedDefinitions]
+    (when-not (or (or (or (some? (.-post this)) (not (.isEmpty (.-resources this))))
+                      (.isLabeled handler))
+                  (instance? CatchAllStatement (.getParent this)))
+      (for-each [^StatEdge edge (.getAllSuccessorEdges (.-first this))]
+        (when (== (.getType edge) 1) (return nil)))
+      (let [block (.getBlock (.getBasichead handler))
+            ^:mutable ^int slot -1
+            ^:mutable ^int start -1]
+        (when (> (.size block) 0)
+          (let [entry (.getInstruction block 0)]
+            (when (and (== (.-opcode entry) 58) (> (.operandsCount entry) 0))
+              (set! slot (.operand entry 0))
+              (set! start (.getOldOffset block 0)))))
+        (let [^:mutable ^int reuse 0]
+          (if (>= start 0)
+              (do
+                (set! reuse (CatchStatement/reuseOffset handler slot start))
+                (when (< reuse 0) (set! reuse (CatchStatement/scopeEnd caught slot start))))
+              (let [^StructLocalVariableTableAttribute$LocalVariable row (when (some? caught)
+                                                                           (.getLVT caught))]
+                (when (nil? row) (return nil))
+                (set! slot (.-var (.getVersion row)))
+                (set! start (.getStart row))
+                (set! reuse (CatchStatement/reuseOffset handler slot start))
+                (when (< reuse 0) (set! reuse (.getEnd row)))))
+          (when-not (< reuse 0)
+            (let [^{:tag (List Statement)} children (CatchStatement/childrenOf handler)
+                  ^:mutable ^int at -1
+                  ^:mutable kept start]
+              (loop [^int i 0]
+                (when (< i (.size children))
+                  (let [range (CatchStatement/codeRange (cast Statement (.get children i)))]
+                    (cond
+                      (> (.length range) reuse) (set! at i)
+                      (not (.isEmpty range))
+                        (do
+                          (set! kept (Math/max kept (unchecked-subtract-int (.length range) 1)))
+                          (recur (unchecked-inc-int i)))
+                      :else (recur (unchecked-inc-int i))))))
+              (when-not (< at 0)
+                (let [^{:tag (List Exprent)} lead (^:diamond ArrayList.)
+                      ^{:tag (List Exprent)} exprents (.getExprents
+                                                        (cast Statement (.get children at)))
+                      rest (BitSet.)]
+                  (if (some? exprents)
+                      (let [^:mutable ^int split 0]
+                        (while (and (< split (.size exprents))
+                                    (< (CatchStatement/maxOffset
+                                         (cast Exprent (.get exprents split)))
+                                       reuse))
+                          (set! kept
+                                (Math/max kept
+                                          (CatchStatement/maxOffset
+                                            (cast Exprent (.get exprents split)))))
+                          (set! split (unchecked-inc-int split)))
+                        (when (== split (.size exprents)) (return nil))
+                        (.addAll lead (.subList exprents 0 split))
+                        (loop [^int i split]
+                          (when (< i (.size exprents))
+                            (.getBytecodeRange (cast Exprent (.get exprents i)) rest)
+                            (recur (unchecked-inc-int i)))))
+                      (.getOffset (cast Statement (.get children at)) rest))
+                  (loop [^int i (unchecked-add-int at 1)]
+                    (when (< i (.size children))
+                      (.getOffset (cast Statement (.get children i)) rest)
+                      (recur (unchecked-inc-int i))))
+                  (let [first (.nextSetBit rest 0)]
+                    (when-not (or (> first reuse)
+                                  (<= first
+                                      (Math/max kept
+                                                (CatchStatement/lastUse handler slot start reuse))))
+                      (let [^{:tag (List Statement)} owners (^:diamond ArrayList.)]
+                        (CatchStatement/flatten handler (^:diamond ArrayList.) owners)
+                        (.add owners handler)
+                        (let [^{:tag (List (List Exprent))} lists (^:diamond ArrayList.)
+                              ^{:tag (List Exprent)} declarations (^:diamond ArrayList.)]
+                          (for-each [^Statement owner owners]
+                            (let [^{:tag (List Exprent)} own (.getVarDefinitions owner)]
+                              (for-each [^Exprent exprent own]
+                                (when (CatchStatement/isDeclaration exprent)
+                                  (.add lists own)
+                                  (.add declarations exprent)))))
+                          (for-each [^Statement child (.subList children 0 at)]
+                            (CatchStatement/collectDeclarations child lists declarations))
+                          (let [^{:tag (Set Integer)} keptRead (^:diamond HashSet.)]
+                            (for-each [^Statement child (.subList children 0 at)]
+                              (CatchStatement/collectReads child keptRead))
+                            (for-each [^Exprent exprent lead]
+                              (for-each [^Exprent ex (.getAllExprents exprent true true)]
+                                (when-instance [^VarExprent var ex]
+                                  (.add keptRead (Integer/valueOf (.getIndex var))))))
+                            (loop [^int i (unchecked-subtract-int (.size declarations) 1)]
+                              (when (>= i 0)
+                                (let [declaration (cast Exprent (.get declarations i))]
+                                  (if (not (.contains
+                                             keptRead
+                                             (Integer/valueOf
+                                               (.getIndex (cast VarExprent declaration)))))
+                                      (do
+                                        (.remove (cast List (.get lists i)) declaration)
+                                        (.add movedDefinitions 0 declaration)
+                                        (recur (unchecked-dec-int i)))
+                                      (recur (unchecked-dec-int i))))))
+                            (.addAll movedOut (.subList children at (.size children)))
+                            lead)))))))))))))
+
+  (method ^:private ^:static renderChildren ^TextBuffer [^{:tag (List Statement)} children
+                                                         ^int indent]
+    (let [buf (TextBuffer.)
+          ^:mutable notempty false]
+      (loop [^int i 0]
+        (when (< i (.size children))
+          (let [str (ExprProcessor/jmpWrapper (cast Statement (.get children i)) indent false)]
+            (when (and (and (> i 0) (not (.containsOnlyWhitespaces str))) notempty)
+              (.appendLineSeparator buf))
+            (.append buf str)
+            (set! notempty (not (.containsOnlyWhitespaces str)))
+            (recur (unchecked-inc-int i)))))
+      buf))
+
+  (method ^:private ^:static childrenOf ^{:tag (List Statement)} [^Statement stat]
+    (let [^{:tag (List Statement)} children (^:diamond ArrayList.)]
+      (CatchStatement/flatten stat children (^:diamond ArrayList.))
+      children))
+
+  (method ^:private ^:static flatten ^void [^Statement stat
+                                            ^{:tag (List (? super Statement))} children
+                                            ^{:tag (List (? super Statement))} owners]
+    (if (not (instance? SequenceStatement stat))
+        (.add children stat)
+        (let [^{:tag (List Statement)} flat (^:diamond ArrayList. (.getStats stat))]
+          (loop []
+            (when-instance [^SequenceStatement tail (.getLast flat)]
+              (when-not (.isLabeled tail)
+                (when-not (.isBareBlock tail)
+                  (when-not (.isEmpty (.getStats tail))
+                    (.removeLast flat)
+                    (.addAll flat (.getStats tail))
+                    (.add owners tail)
+                    (recur))))))
+          (.addAll children flat))))
+
+  (method ^:private ^:static codeRange ^BitSet [^Statement stat]
+    (let [range (BitSet.)] (CatchStatement/collectCode stat range) range))
+
+  (method ^:private ^:static collectCode ^void [^Statement stat ^BitSet range]
+    (if (nil? (.getExprents stat))
+        (do
+          (for-each [^Statement st (.getStats stat)] (CatchStatement/collectCode st range))
+          (for-each [^Exprent exprent (.getStatExprents stat)]
+            (when-not (CatchStatement/isDeclaration exprent) (.getBytecodeRange exprent range))))
+        (for-each [^Exprent exprent (.getExprents stat)]
+          (when-not (CatchStatement/isDeclaration exprent) (.getBytecodeRange exprent range)))))
+
+  (method ^:private ^:static isDeclaration ^boolean [^Exprent exprent]
+    (if-instance [^VarExprent var exprent] (.isDefinition var) false))
+
+  (method ^:private ^:static collectReads ^void [^Statement stat
+                                                 ^{:tag (Set (? super Integer))} read]
+    (if (some? (.getExprents stat))
+        (for-each [^Exprent exprent (.getExprents stat)] (CatchStatement/collectReads exprent read))
+        (for-each [^Statement st (.getStats stat)] (CatchStatement/collectReads st read)))
+    (for-each [^Exprent exprent (.getStatExprents stat)] (CatchStatement/collectReads exprent read)))
+
+  (method ^:private ^:static collectReads ^void [^Exprent exprent
+                                                 ^{:tag (Set (? super Integer))} read]
+    (when-not (CatchStatement/isDeclaration exprent)
+      (for-each [^Exprent ex (.getAllExprents exprent true true)]
+        (when-instance [^VarExprent var ex] (.add read (Integer/valueOf (.getIndex var)))))))
+
+  (method ^:private ^:static collectDeclarations ^void [^Statement stat
+                                                        ^{:tag (List (List Exprent))} lists
+                                                        ^{:tag (List Exprent)} declarations]
+    (let [^{:tag (List Exprent)} own (.getVarDefinitions stat)]
+      (for-each [^Exprent exprent own]
+        (when (CatchStatement/isDeclaration exprent) (.add lists own) (.add declarations exprent)))
+      (if (some? (.getExprents stat))
+          (for-each [^Exprent exprent (.getExprents stat)]
+            (when (CatchStatement/isDeclaration exprent)
+              (.add lists (.getExprents stat))
+              (.add declarations exprent)))
+          (for-each [^Statement st (.getStats stat)]
+            (CatchStatement/collectDeclarations st lists declarations)))))
+
+  (method ^:private ^:static lastUse ^int [^Statement handler ^int slot ^int start ^int reuse]
+    (let [^:mutable last start]
+      (for-each [^BasicBlockStatement stat (CatchStatement/blocksOf handler)]
+        (let [block (.getBlock stat)]
+          (loop [^int i 0]
+            (when (< i (.size block))
+              (let [instr (.getInstruction block i)]
+                (if (CatchStatement/touchesSlot instr slot)
+                    (let [^int offset (.getOldOffset block i)]
+                      (if (and (> offset last) (< offset reuse))
+                          (do (set! last offset) (recur (unchecked-inc-int i)))
+                          (recur (unchecked-inc-int i))))
+                    (recur (unchecked-inc-int i))))))))
+      last))
+
+  (method ^:private ^:static touchesSlot ^boolean [^Instruction instr ^int slot]
+    (if (or (== (.operandsCount instr) 0) (not (== (.operand instr 0) slot)))
+        false
+        (or (or (or (and (>= (.-opcode instr) 21) (<= (.-opcode instr) 25))
+                    (and (>= (.-opcode instr) 54) (<= (.-opcode instr) 58)))
+                (== (.-opcode instr) 132))
+            (== (.-opcode instr) 169))))
+
+  (method ^:private ^:static reuseOffset ^int [^Statement handler ^int slot ^int start]
+    (let [^:mutable ^int best -1]
+      (for-each [^BasicBlockStatement stat (CatchStatement/blocksOf handler)]
+        (let [block (.getBlock stat)]
+          (loop [^int i 0]
+            (when (< i (.size block))
+              (let [instr (.getInstruction block i)]
+                (if (and (and (and (>= (.-opcode instr) 54) (<= (.-opcode instr) 58))
+                              (> (.operandsCount instr) 0))
+                         (== (.operand instr 0) slot))
+                    (let [^int offset (.getOldOffset block i)]
+                      (if (and (> offset start) (or (< best 0) (< offset best)))
+                          (do (set! best offset) (recur (unchecked-inc-int i)))
+                          (recur (unchecked-inc-int i))))
+                    (recur (unchecked-inc-int i))))))))
+      best))
+
+  (method ^:private ^:static scopeEnd ^int [^VarExprent caught ^int slot ^int start]
+    (let [^StructLocalVariableTableAttribute$LocalVariable lvt (when (some? caught)
+                                                                 (.getLVT caught))]
+      (if (and (and (some? lvt) (== (.-var (.getVersion lvt)) slot)) (> (.getStart lvt) start))
+          (.getEnd lvt)
+          -1)))
+
+  (method ^:private ^:static blocksOf ^{:tag (List BasicBlockStatement)} [^Statement stat]
+    (let [^{:tag (List BasicBlockStatement)} blocks (^:diamond ArrayList.)]
+      (CatchStatement/collectBlocks stat blocks)
+      blocks))
+
+  (method ^:private ^:static collectBlocks ^void [^Statement stat
+                                                  ^{:tag (List BasicBlockStatement)} blocks]
+    (if-instance [^BasicBlockStatement block stat]
+      (.add blocks block)
+      (for-each [^Statement child (.getStats stat)] (CatchStatement/collectBlocks child blocks))))
+
+  (method ^:private ^:static maxOffset ^int [^Exprent exprent]
+    (let [values (BitSet.)]
+      (.getBytecodeRange exprent values)
+      (unchecked-subtract-int (.length values) 1)))
+
+  (method ^:private ^:static readVariables ^{:tag (Set Integer)} [^{:tag (List Statement)} stats]
+    (let [^{:tag (Set Integer)} read (^:diamond HashSet.)]
+      (for-each [^Statement stat stats]
+        (StatementIterator/iterate stat
+                                   (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                     (when-instance [^VarExprent var exprent]
+                                       (.add read (Integer/valueOf (.getIndex var))))
+                                     0)))
+      read))
+
+  (method ^:private ^:static hoistedDeclarations ^{:tag (List Exprent)} [^{:tag (List Exprent)} lead
+                                                                         ^{:tag (Set Integer)} read]
+    (let [^{:tag (List Exprent)} declarations (^:diamond ArrayList.)]
+      (for-each [^Exprent exprent lead]
+        (when-instance [^AssignmentExprent assignment exprent]
+          (when-instance [^VarExprent target (.getLeft assignment)]
+            (when (.isDefinition target)
+              (when (.contains read (Integer/valueOf (.getIndex target)))
+                (let [declaration (cast VarExprent (.copy target))]
+                  (.setDefinition declaration true)
+                  (.add declarations declaration)
+                  (.setDefinition target false)))))))
+      declarations))
+
+  (method ^:private validateType ^void [this ^{:tag (List String)} exTypes ^VarType exVarType]
+    (when ValidationHelper/VALIDATE nil))
+
+  (method ^:public getStatExprents ^{:tag (List Exprent)} [this]
+    (let [^{:tag (List Exprent)} lst (^:diamond ArrayList. (.-resources this))]
+      (.addAll lst (.-vars this))
+      lst))
+
+  (method ^:public getSimpleCopy ^Statement [this]
+    (let [cs (CatchStatement.)]
+      (for-each [^{:tag (List String)} exc (.-exctstrings this)]
+        (.add (.-exctstrings cs) (^:diamond ArrayList. exc))
+        (.add (.-vars cs)
+              (VarExprent. (.getCounterAndIncrement (DecompilerContext/getCounterContainer) 2)
+                           (CatchStatement/caughtType exc)
+                           (DecompilerContext/getVarProcessor))))
+      cs))
+
+  (method ^:public getOffset ^void [this ^BitSet values]
+    (.getOffset super values)
+    (for-each [^Exprent exp (.getResources this)] (.getBytecodeRange exp values)))
+
+  (method ^:public getExctStrings ^{:tag (List (List String))} [this]
+    (.-exctstrings this))
+
+  (method ^:public getVars ^{:tag (List VarExprent)} [this] (.-vars this))
+
+  (method ^:public getResources ^{:tag (List Exprent)} [this]
+    (.-resources this))
+
+  (method ^:public getImplicitlyDefinedVars ^{:tag (List VarExprent)} [this]
+    (let [^{:tag (List VarExprent)} vars (^:diamond ArrayList. (.getVars this))]
+      (for-each [^Exprent exp (.getResources this)]
+        (when-instance [^AssignmentExprent assignment exp]
+          (.add vars (cast VarExprent (.getLeft assignment))))
+        (let [^{:tag (List Exprent)} inner (.getAllExprents exp true)]
+          (.add inner exp)
+          (for-each [^Exprent exprent inner]
+            (when-instance [^FunctionExprent func exprent]
+              (when (identical? (.getFuncType func) FunctionExprent$FunctionType/INSTANCEOF)
+                (when (> (.size (.getLstOperands func)) 2)
+                  (.addAll vars (.getPatternVars (cast Pattern (.get (.getLstOperands func) 2))))))))))
+      vars)))

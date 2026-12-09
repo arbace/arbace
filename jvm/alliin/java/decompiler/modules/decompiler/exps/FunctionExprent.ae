@@ -1,0 +1,1274 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/FunctionExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.exps)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.main.plugins PluginImplementationException)
+        '(decompiler.modules.decompiler ExprProcessor IfPatternMatchProcessor)
+        '(decompiler.modules.decompiler.sforms SFormsConstructor VarMapHolder)
+        '(decompiler.modules.decompiler.stats Statement)
+        '(decompiler.modules.decompiler.vars CheckTypesResult)
+        '(decompiler.struct.gen CodeType TypeFamily VarType)
+        '(decompiler.struct.gen.generics GenericType)
+        '(decompiler.struct.match IMatchable$MatchProperties MatchEngine MatchNode)
+        '(decompiler.util InterpreterUtil TextBuffer Typed)
+        '(decompiler.util.collections ListStack)
+        '(java.util ArrayList Arrays BitSet HashMap HashSet List Map Set)
+        '(java.util.function Function Predicate))
+
+(defclass ^:public FunctionExprent
+  :extends Exprent
+
+  (field ^:private ^:static ^:final ^CodeType/1 TYPE_PRIMITIVES
+    (new CodeType/1 [CodeType/DOUBLE CodeType/FLOAT CodeType/LONG]))
+
+  (field ^:private ^:static ^:final ^VarType/1 TYPES
+    (new VarType/1 [VarType/VARTYPE_DOUBLE VarType/VARTYPE_FLOAT VarType/VARTYPE_LONG]))
+
+  (field ^:private ^:static ^:final ^{:tag (Set FunctionType)} ASSOCIATIVITY
+    (^:diamond HashSet.
+      (Arrays/asList
+        (new FunctionType/1
+             [FunctionType/BOOLEAN_AND FunctionType/BOOLEAN_OR FunctionType/STR_CONCAT]))))
+
+  (field ^:private ^FunctionType funcType)
+
+  (field ^:private ^VarType implicitType)
+
+  (field ^:private ^:final ^{:tag (List Exprent)} lstOperands)
+
+  (field ^:private ^boolean needsCast true)
+
+  (field ^:private ^boolean erasedArgument false)
+
+  (field ^:private ^boolean unboundedArgument false)
+
+  (field ^:private ^boolean castThroughObject false)
+
+  (field ^:private ^boolean disableNewlineGroupCreation false)
+
+  (field ^:private ^:static ^:final ^{:tag (Map FunctionType FunctionType)} INVERSES
+    (^:diamond HashMap.))
+
+  (constructor ^:public [this ^FunctionType funcType ^{:tag (ListStack Exprent)} stack
+                         ^BitSet bytecodeOffsets]
+    (this. funcType (^:diamond ArrayList.) bytecodeOffsets)
+    (if (== (.-arity funcType) 1)
+        (.add (.-lstOperands this) (cast Exprent (.pop stack)))
+        (do
+          (when-not (== (.-arity funcType) 2)
+            (throw (RuntimeException. (java-str "no direct instantiation possible: " funcType))))
+          (let [expr (cast Exprent (.pop stack))]
+            (.add (.-lstOperands this) (cast Exprent (.pop stack)))
+            (.add (.-lstOperands this) expr)))))
+
+  (constructor ^:public [this ^FunctionType funcType ^{:tag (List Exprent)} operands
+                         ^BitSet bytecodeOffsets]
+    (super. Exprent$Type/FUNCTION)
+    (set! (.-funcType this) funcType)
+    (set! (.-lstOperands this) operands)
+    (.addBytecodeOffsets this bytecodeOffsets))
+
+  (constructor ^:public [this ^FunctionType funcType ^Exprent operand ^BitSet bytecodeOffsets]
+    (this. funcType (^:diamond ArrayList. 1) bytecodeOffsets)
+    (.add (.-lstOperands this) operand))
+
+  (method ^:private ^:static mixedBoxedArms ^VarType [^Exprent whenTrue ^Exprent whenFalse]
+    (when-instance [^InvocationExprent trueArm whenTrue]
+      (when-instance [^InvocationExprent falseArm whenFalse]
+        (when (.printsBoxed trueArm)
+          (when (.printsBoxed falseArm)
+            (when-not (.equals (.getExprType trueArm) (.getExprType falseArm))
+              (let [join (VarType/join (.getExprType trueArm) (.getExprType falseArm))]
+                (when (and (some? join) (identical? (.-type join) CodeType/OBJECT)) join))))))))
+
+  (method ^:private armString ^TextBuffer [this ^Exprent arm ^VarType cast ^int indent]
+    (let [buf (.wrapOperandString this arm true indent)]
+      (when (some? cast)
+        (.addTypeNameToken (.prepend buf (java-str "(" (ExprProcessor/getCastTypeName cast) ")"))
+                           cast
+                           1))
+      buf))
+
+  (method ^:private ^:static keepBoxedArm ^void [^Exprent arm ^VarType other]
+    (when-instance [^InvocationExprent invocation arm]
+      (when (.isBoxingCall invocation)
+        (when (identical? (.-type other) CodeType/OBJECT)
+          (when (== (.-arrayDim other) 0) (.markUsingBoxingResult invocation))))))
+
+  (method ^:public getExprType ^VarType [this]
+    (let [staticType (.-type (.-funcType this))]
+      (if (some? staticType)
+          staticType
+          (switch (.-funcType this)
+            (ADD SUB MUL DIV REM)
+              (FunctionExprent/getMaxVarType
+                (.getExprType (cast Exprent (.get (.-lstOperands this) 0)))
+                (.getExprType (cast Exprent (.get (.-lstOperands this) 1))))
+            (AND OR XOR)
+              (let [type1 (.getExprType (cast Exprent (.get (.-lstOperands this) 0)))
+                    type2 (.getExprType (cast Exprent (.get (.-lstOperands this) 1)))]
+                (if (and (identical? (.-type type1) CodeType/BOOLEAN)
+                         (identical? (.-type type2) CodeType/BOOLEAN))
+                    VarType/VARTYPE_BOOLEAN
+                    (FunctionExprent/getMaxVarType type1 type2)))
+            (SHL SHR USHR BIT_NOT NEG)
+              (FunctionExprent/getMaxVarType
+                (.getExprType (cast Exprent (.get (.-lstOperands this) 0))))
+            CAST (.getExprType (cast Exprent (.get (.-lstOperands this) 1)))
+            (IMM MMI IPP PPI) (.-implicitType this)
+            TERNARY
+              (let [param1 (cast Exprent (.get (.-lstOperands this) 1))
+                    param2 (cast Exprent (.get (.-lstOperands this) 2))
+                    supertype (VarType/join (.getExprType param1) (.getExprType param2))]
+                (when (nil? supertype)
+                  (throw (IllegalStateException. "No common supertype for ternary expression")))
+                (if (and (and (and (instance? ConstExprent param1) (instance? ConstExprent param2))
+                              (not (identical? (.-type supertype) CodeType/BOOLEAN)))
+                         (.higherEqualInLatticeThan VarType/VARTYPE_INT supertype))
+                    VarType/VARTYPE_INT
+                    supertype))
+            OTHER (throw (PluginImplementationException.))
+            (throw (IllegalStateException. (java-str "No type for funcType=" (.-funcType this))))))))
+
+  (method ^:public getInferredExprType ^VarType [this ^:mutable ^VarType upperBound]
+    (if (identical? (.-funcType this) FunctionType/CAST)
+        (do
+          (set! (.-needsCast this) true)
+          (let [^:mutable right (.getInferredExprType
+                                  (cast Exprent (.get (.-lstOperands this) 0))
+                                  upperBound)
+                ^{:tag (List VarType)} cast (.toList
+                                              (.map
+                                                (.stream
+                                                  (.subList
+                                                    (.-lstOperands this)
+                                                    1
+                                                    (.size (.-lstOperands this))))
+                                                (method-ref
+                                                  Function
+                                                  ^VarType [Exprent]
+                                                  Exprent/.getExprType)))
+                intersection (> (.size cast) 1)]
+            (set! (.-castThroughObject this)
+                  (if (not intersection)
+                      (if-instance [^ConstExprent literal (.get (.-lstOperands this) 0)]
+                        (if (some? (.getValue literal))
+                            (if (.equals VarType/VARTYPE_CLASS (.getConstType literal))
+                                (.equals VarType/VARTYPE_CLASS (.get cast 0))
+                                false)
+                            false)
+                        false)
+                      false))
+            (when-not intersection
+              (when-instance [^InvocationExprent generic (.get (.-lstOperands this) 0)]
+                (when (.widenReturnToBound generic (arbace.core/cast VarType (.get cast 0)) right)
+                  (set! right
+                        (.getInferredExprType
+                          (arbace.core/cast Exprent (.get (.-lstOperands this) 0))
+                          upperBound)))))
+            (if (and (some? upperBound) (or (.isGeneric upperBound) (.isGeneric right)))
+                (let [^{:tag (Map VarType (List VarType))} names (.getNamedGenerics this)
+                      ^:mutable ^int arrayDim 0]
+                  (when (and (== (.-arrayDim upperBound) (.-arrayDim right))
+                             (> (.-arrayDim upperBound) 0))
+                    (set! arrayDim (.-arrayDim upperBound))
+                    (set! upperBound (.resizeArrayDim upperBound 0))
+                    (set! right (.resizeArrayDim right 0)))
+                  (let [^:mutable ^{:tag (List VarType)} types (arbace.core/cast
+                                                                 List
+                                                                 (.get names right))]
+                    (when (nil? types) (set! types (arbace.core/cast List (.get names upperBound))))
+                    (if (nil? types)
+                        (let [checked right]
+                          (set! (.-needsCast this)
+                                (or (or
+                                      (or (or intersection
+                                              (identical? (.-type right) CodeType/NULL))
+                                          (not (.instanceOf
+                                                 (DecompilerContext/getStructContext)
+                                                 (.-value right)
+                                                 (.-value upperBound))))
+                                      (not (FunctionExprent/areGenericTypesSame right upperBound)))
+                                    (.anyMatch (.stream cast)
+                                               (lambda Predicate ^boolean [^VarType castType]
+                                                 (not
+                                                   (.instanceOf
+                                                     (DecompilerContext/getStructContext)
+                                                     (.-value checked)
+                                                     (.-value castType))))))))
+                        (let [^{:tag (List VarType)} finalTypes types]
+                          (when (and (and (not intersection)
+                                          (not (identical? (.-type right) CodeType/NULL)))
+                                     (.allMatch (.stream cast)
+                                                (lambda Predicate ^boolean [^VarType castType]
+                                                  (.anyMatch
+                                                    (.stream finalTypes)
+                                                    (lambda Predicate ^boolean [^VarType type]
+                                                      (.instanceOf
+                                                        (DecompilerContext/getStructContext)
+                                                        (.-value type)
+                                                        (.-value castType)))))))
+                            (set! (.-needsCast this) false))))
+                    (when (or (or (.-erasedArgument this) (.-unboundedArgument this))
+                              (.-castThroughObject this))
+                      (set! (.-needsCast this) true))
+                    (when-not (.-needsCast this)
+                      (when (> arrayDim 0) (set! right (.resizeArrayDim right arrayDim)))
+                      (return right))))
+                (let [finalRight right]
+                  (set! (.-needsCast this)
+                        (or (or
+                              (or (or intersection (identical? (.-type right) CodeType/NULL))
+                                  (.anyMatch (.stream cast)
+                                             (lambda Predicate ^boolean [^VarType castType]
+                                               (not
+                                                 (.instanceOf
+                                                   (DecompilerContext/getStructContext)
+                                                   (.-value finalRight)
+                                                   (.-value castType))))))
+                              (.anyMatch
+                                (.stream cast)
+                                (lambda Predicate ^boolean [^VarType castType]
+                                  (not (== (.-arrayDim finalRight) (.-arrayDim castType))))))
+                            (.anyMatch
+                              (.stream cast)
+                              (lambda Predicate ^boolean [^VarType castType]
+                                (and (> (.-arrayDim castType) 0)
+                                     (not (.equals (.-value castType) (.-value finalRight))))))))
+                  (when (or (or (.-erasedArgument this) (.-unboundedArgument this))
+                            (.-castThroughObject this))
+                    (set! (.-needsCast this) true))
+                  (when (and (and (and (and (.-needsCast this) (not intersection))
+                                       (identical? (.-type right) CodeType/GENVAR))
+                                  (== (.size cast) 1))
+                             (== (.-arrayDim (arbace.core/cast VarType (.get cast 0)))
+                                 (.-arrayDim right)))
+                    (let [^{:tag (List VarType)} bounds (arbace.core/cast
+                                                          List
+                                                          (.get
+                                                            (.getNamedGenerics this)
+                                                            (.resizeArrayDim right 0)))]
+                      (when (some? bounds)
+                        (for-each [^VarType bound bounds]
+                          (when (and (and (some? bound) (== (.-arrayDim bound) 0))
+                                     (.equals (.-value bound)
+                                              (.-value (arbace.core/cast VarType (.get cast 0)))))
+                            (set! (.-needsCast this) false)
+                            (break))))))
+                  (when (and (and (and (and (and (not (.-needsCast this)) (nil? upperBound))
+                                            (.isGeneric right))
+                                       (identical? (.-type right) CodeType/OBJECT))
+                                  (== (.size cast) 1))
+                             (.equals (.-value right)
+                                      (.-value (arbace.core/cast VarType (.get cast 0)))))
+                    (return right))))
+            (.getExprType this)))
+        (arbace.core/cond (identical? (.-funcType this) FunctionType/TERNARY)
+                          (do
+                            (.getInferredExprType
+                              (cast Exprent (.get (.-lstOperands this) 0))
+                              VarType/VARTYPE_BOOLEAN)
+                            (let [type1 (.getInferredExprType
+                                          (cast Exprent (.get (.-lstOperands this) 1))
+                                          upperBound)
+                                  type2 (.getInferredExprType
+                                          (cast Exprent (.get (.-lstOperands this) 2))
+                                          upperBound)]
+                              (arbace.core/cond (identical? (.-type type1) CodeType/NULL)
+                                                type2
+                                                (identical? (.-type type2) CodeType/NULL)
+                                                type1
+                                                :else
+                                                (do
+                                                  (FunctionExprent/keepBoxedArm
+                                                    (cast Exprent (.get (.-lstOperands this) 1))
+                                                    type2)
+                                                  (FunctionExprent/keepBoxedArm
+                                                    (cast Exprent (.get (.-lstOperands this) 2))
+                                                    type1)
+                                                  (let [^:mutable union (VarType/join type1 type2)]
+                                                    (when (and
+                                                            (and
+                                                              (and
+                                                                (and
+                                                                  (some? union)
+                                                                  (instance?
+                                                                    ConstExprent
+                                                                    (.get (.-lstOperands this) 1)))
+                                                                (instance?
+                                                                  ConstExprent
+                                                                  (.get (.-lstOperands this) 2)))
+                                                              (not
+                                                                (identical?
+                                                                  (.-type union)
+                                                                  CodeType/BOOLEAN)))
+                                                            (.higherEqualInLatticeThan
+                                                              VarType/VARTYPE_INT
+                                                              union))
+                                                      (set! union VarType/VARTYPE_INT))
+                                                    (let [erased (.getExprType this)]
+                                                      (arbace.core/cond
+                                                        (and
+                                                          (and
+                                                            (and
+                                                              (and
+                                                                (and
+                                                                  (and
+                                                                    (and
+                                                                      (some? union)
+                                                                      (identical?
+                                                                        (.-type union)
+                                                                        CodeType/OBJECT))
+                                                                    (== (.-arrayDim union) 0))
+                                                                  (.equals
+                                                                    "java/lang/Object"
+                                                                    (.-value union)))
+                                                                (some? erased))
+                                                              (identical?
+                                                                (.-type erased)
+                                                                CodeType/OBJECT))
+                                                            (== (.-arrayDim erased) 0))
+                                                          (not
+                                                            (.equals
+                                                              "java/lang/Object"
+                                                              (.-value erased))))
+                                                        erased
+                                                        (some? union)
+                                                        union
+                                                        :else
+                                                        erased)))))))
+                          (identical? (.-funcType this) FunctionType/INSTANCEOF)
+                          (do
+                            (for-each [^Exprent oper (.-lstOperands this)]
+                              (.getInferredExprType oper nil))
+                            (.getExprType this))
+                          :else
+                          (let [comparison (and (== (.size (.-lstOperands this)) 2)
+                                                (or
+                                                  (identical? (.-funcType this) FunctionType/EQ)
+                                                  (identical? (.-funcType this) FunctionType/NE)))]
+                            (loop [^int i 0]
+                              (when (< i (.size (.-lstOperands this)))
+                                (let [oper (cast Exprent (.get (.-lstOperands this) i))]
+                                  (if comparison
+                                      (if-instance [^InvocationExprent invocation oper]
+                                        (if (.-forceGenericQualfication invocation)
+                                            (do
+                                              (.getInferredExprType
+                                                oper
+                                                (.getInferredExprType
+                                                  (cast
+                                                    Exprent
+                                                    (.get
+                                                      (.-lstOperands this)
+                                                      (unchecked-subtract-int 1 i)))
+                                                  nil))
+                                              (recur (unchecked-inc-int i)))
+                                            (do
+                                              (.getInferredExprType oper upperBound)
+                                              (recur (unchecked-inc-int i))))
+                                        (do
+                                          (.getInferredExprType oper upperBound)
+                                          (recur (unchecked-inc-int i))))
+                                      (do
+                                        (.getInferredExprType oper upperBound)
+                                        (recur (unchecked-inc-int i)))))))
+                            (.getExprType this)))))
+
+  (method ^:public markUnboundedArgument ^void [this]
+    (when (and (identical? (.-funcType this) FunctionType/CAST) (== (.size (.-lstOperands this)) 2))
+      (set! (.-unboundedArgument this) true)))
+
+  (method ^:public markErasedArgument ^void [this ^VarType paramType]
+    (when (and (and (and (and (and (identical? (.-funcType this) FunctionType/CAST)
+                                   (== (.size (.-lstOperands this)) 2))
+                              (some? paramType))
+                         (== (.-arrayDim paramType) 0))
+                    (identical? (.-type paramType) CodeType/OBJECT))
+               (.equals (.-value VarType/VARTYPE_OBJECT) (.-value paramType)))
+      (let [castType (.getExprType (cast Exprent (.get (.-lstOperands this) 1)))]
+        (when (or (not (== (.-arrayDim castType) 0))
+                  (and (identical? (.-type castType) CodeType/OBJECT)
+                       (not (.equals (.-value VarType/VARTYPE_OBJECT) (.-value castType)))))
+          (let [erased (.getExprType (cast Exprent (.get (.-lstOperands this) 0)))]
+            (when (and (and (and (some? erased) (== (.-arrayDim erased) 0))
+                            (identical? (.-type erased) CodeType/OBJECT))
+                       (.equals (.-value VarType/VARTYPE_OBJECT) (.-value erased)))
+              (set! (.-erasedArgument this) true)))))))
+
+  (method ^:private ^:static areGenericTypesSame ^boolean [^VarType right ^VarType upperBound]
+    (if (and (instance? GenericType right) (instance? GenericType upperBound))
+        (let [rightGeneric (cast GenericType right)
+              upperBoundGeneric (cast GenericType upperBound)]
+          (if (not (== (.size (.getArguments rightGeneric))
+                       (.size (.getArguments upperBoundGeneric))))
+              false
+              (do
+                (loop [^int i 0]
+                  (when (< i (.size (.getArguments upperBoundGeneric)))
+                    (let [upperType (cast VarType (.get (.getArguments upperBoundGeneric) i))
+                          rightType (cast VarType (.get (.getArguments rightGeneric) i))]
+                      (if (and (some? upperType) (nil? rightType))
+                          (return false)
+                          (recur (unchecked-inc-int i))))))
+                true)))
+        true))
+
+  (method ^:public getExprentUse ^int [this]
+    (if (and (>= (.ordinal (.-funcType this)) (.ordinal FunctionType/IMM))
+             (<= (.ordinal (.-funcType this)) (.ordinal FunctionType/PPI)))
+        0
+        (let [^:mutable ^int ret 3]
+          (for-each [^Exprent expr (.-lstOperands this)]
+            (set! ret (bit-and-int ret (.getExprentUse expr))))
+          ret)))
+
+  (method ^:public checkExprTypeBounds ^CheckTypesResult [this]
+    (let [result (CheckTypesResult.)
+          param1 (cast Exprent (.get (.-lstOperands this) 0))
+          type1 (.getExprType param1)
+          ^:mutable ^Exprent param2 nil
+          ^:mutable ^VarType type2 nil]
+      (when (> (.size (.-lstOperands this)) 1)
+        (set! param2 (cast Exprent (.get (.-lstOperands this) 1)))
+        (set! type2 (.getExprType param2)))
+      (switch (.-funcType this)
+        (ADD SUB MUL DIV REM SHL SHR USHR LT GE GT LE)
+          (do
+            (.addExprLowerBound result param2 VarType/VARTYPE_BYTECHAR)
+            (.addExprLowerBound result param1 VarType/VARTYPE_BYTECHAR))
+        (BIT_NOT NEG) (.addExprLowerBound result param1 VarType/VARTYPE_BYTECHAR)
+        (AND OR XOR EQ NE)
+          (arbace.core/cond (identical? (.-type type1) CodeType/BOOLEAN)
+                            (if (.higherInLatticeThan type2 type1)
+                                (.addExprLowerBound result param1 VarType/VARTYPE_BYTECHAR)
+                                (let [param1_false_boolean (and
+                                                             (instance? ConstExprent param1)
+                                                             (not
+                                                               (.hasBooleanValue
+                                                                 (cast ConstExprent param1))))
+                                      param2_false_boolean (and
+                                                             (instance? ConstExprent param2)
+                                                             (not
+                                                               (.hasBooleanValue
+                                                                 (cast ConstExprent param2))))]
+                                  (when (or param1_false_boolean param2_false_boolean)
+                                    (.addExprLowerBound result param1 VarType/VARTYPE_BYTECHAR)
+                                    (.addExprLowerBound result param2 VarType/VARTYPE_BYTECHAR))))
+                            (and (identical? (.-type type2) CodeType/BOOLEAN)
+                                 (.higherInLatticeThan type1 type2))
+                            (.addExprLowerBound result param2 VarType/VARTYPE_BYTECHAR))
+        (I2L I2F I2D I2B I2C I2S)
+          (do
+            (.addExprLowerBound result param1 VarType/VARTYPE_BYTECHAR)
+            (.addExprUpperBound result param1 VarType/VARTYPE_INT))
+        CAST
+          (do
+            (.addExprLowerBound result param1 (VarType/findFamilyBottom (.-typeFamily type2)))
+            (.addExprUpperBound result param1 type2))
+        INSTANCEOF
+          (when (> (.size (.-lstOperands this)) 2)
+            (when-instance [^VarExprent var (.get (.-lstOperands this) 2)]
+              (.addExprLowerBound result
+                                  (cast Exprent (.get (.-lstOperands this) 2))
+                                  (.getExprType (cast Exprent (.get (.-lstOperands this) 1))))))
+        (IMM MMI IPP PPI)
+          (do
+            (.addExprLowerBound result param1 (.-implicitType this))
+            (.addExprUpperBound result param1 (.-implicitType this)))
+        TERNARY
+          (let [supertype (.getExprType this)]
+            (.addExprLowerBound result param1 VarType/VARTYPE_BOOLEAN)
+            (.addExprUpperBound result param1 VarType/VARTYPE_BOOLEAN)
+            (.addExprLowerBound result param2 (VarType/findFamilyBottom (.-typeFamily supertype)))
+            (.addExprLowerBound result
+                                (cast Exprent (.get (.-lstOperands this) 2))
+                                (VarType/findFamilyBottom (.-typeFamily supertype)))
+            (.addExprUpperBound result param2 supertype)
+            (.addExprUpperBound result (cast Exprent (.get (.-lstOperands this) 2)) supertype))
+        STR_CONCAT
+          (let [^VarType type (if (nil? (.-implicitType this))
+                                  VarType/VARTYPE_STRING
+                                  (.-implicitType this))]
+            (when (and (identical? (.-typeFamily type1) (.-typeFamily type))
+                       (or (not (identical? (.-typeFamily type) TypeFamily/OBJECT))
+                           (.equals type type1)))
+              (.addExprLowerBound result param1 type))
+            (when (and (identical? (.-typeFamily type2) (.-typeFamily type))
+                       (or (not (identical? (.-typeFamily type) TypeFamily/OBJECT))
+                           (.equals type type2)))
+              (.addExprLowerBound result param2 type)))
+        OTHER (throw (PluginImplementationException.))
+        nil)
+      result))
+
+  (method ^:public getAllExprents ^{:tag (List Exprent)} [this ^{:tag (List Exprent)} lst]
+    (.addAll lst (.-lstOperands this))
+    lst)
+
+  (method ^:public copy ^Exprent [this]
+    (let [^{:tag (List Exprent)} lst (^:diamond ArrayList.)]
+      (for-each [^Exprent expr (.-lstOperands this)] (.add lst (.copy expr)))
+      (let [func (FunctionExprent. (.-funcType this) lst (.-bytecode this))]
+        (.setImplicitType func (.-implicitType this))
+        func)))
+
+  (method ^:public equals ^boolean [this o]
+    (if (identical? o this)
+        true
+        (if-instance [^FunctionExprent fe o]
+          (and (identical? (.-funcType this) (.getFuncType fe))
+               (InterpreterUtil/equalLists (.-lstOperands this) (.getLstOperands fe)))
+          false)))
+
+  (method ^:public replaceExprent ^void [this ^Exprent oldExpr ^Exprent newExpr]
+    (loop [^int i 0]
+      (if (< i (.size (.-lstOperands this)))
+          (if (identical? oldExpr (.get (.-lstOperands this) i))
+              (do (.set (.-lstOperands this) i newExpr) (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i)))
+          nil)))
+
+  (method ^:private unbooleanCompared ^void [this ^ConstExprent operand ^VarType other]
+    (when (and (and (or (identical? (.-funcType this) FunctionType/EQ)
+                        (identical? (.-funcType this) FunctionType/NE))
+                    (identical? (.-typeFamily other) TypeFamily/INTEGER))
+               (identical? (.-typeFamily (.getConstType operand)) TypeFamily/BOOLEAN))
+      (.setConstType operand VarType/VARTYPE_INT)))
+
+  (method ^:private ^:static incomparableClassTypes ^boolean [^Exprent left ^Exprent right]
+    (let [leftErased (.getExprType left)
+          rightErased (.getExprType right)]
+      (if (or (or (or (nil? leftErased) (nil? rightErased))
+                  (not (.equals (.-value VarType/VARTYPE_CLASS) (.-value leftErased))))
+              (not (.equals (.-value VarType/VARTYPE_CLASS) (.-value rightErased))))
+          false
+          (let [leftType (.getInferredExprType left nil)
+                rightType (.getInferredExprType right nil)]
+            (if-instance [^GenericType genLeft leftType]
+              (if-instance [^GenericType genRight rightType]
+                (if (.equals (.-value VarType/VARTYPE_CLASS) (.-value leftType))
+                    (if (.equals (.-value VarType/VARTYPE_CLASS) (.-value rightType))
+                        (if (== (.-arrayDim leftType) 0)
+                            (if (== (.-arrayDim rightType) 0)
+                                (if (or (not (== (.size (.getArguments genLeft)) 1))
+                                        (not (== (.size (.getArguments genRight)) 1)))
+                                    false
+                                    (let [a (cast VarType (.get (.getArguments genLeft) 0))
+                                          b (cast VarType (.get (.getArguments genRight) 0))]
+                                      (if (or (nil? a) (nil? b))
+                                          (return false)
+                                          (if-instance [^GenericType ga a]
+                                            (if (== (.getWildcard ga) 3)
+                                                (return false)
+                                                (when-instance [^GenericType gb b]
+                                                  (when (== (.getWildcard gb) 3) (return false))))
+                                            (when-instance [^GenericType gb b]
+                                              (when (== (.getWildcard gb) 3) (return false)))))
+                                      (let [^VarType boundA (if-instance [^GenericType ga a]
+                                                              (if (not (== (.getWildcard ga) 4))
+                                                                  ^VarType (GenericType.
+                                                                             (.-type ga)
+                                                                             (.-arrayDim ga)
+                                                                             (.-value ga)
+                                                                             (.getParent ga)
+                                                                             (.getArguments ga)
+                                                                             4)
+                                                                  a)
+                                                              a)
+                                            ^VarType boundB (if-instance [^GenericType gb b]
+                                                              (if (not (== (.getWildcard gb) 4))
+                                                                  ^VarType (GenericType.
+                                                                             (.-type gb)
+                                                                             (.-arrayDim gb)
+                                                                             (.-value gb)
+                                                                             (.getParent gb)
+                                                                             (.getArguments gb)
+                                                                             4)
+                                                                  b)
+                                                              b)]
+                                        (if (or (identical? (.-type boundA) CodeType/GENVAR)
+                                                (identical? (.-type boundB) CodeType/GENVAR))
+                                            (or (or
+                                                  (not (identical? (.-type boundA) (.-type boundB)))
+                                                  (not (.equals (.-value boundA) (.-value boundB))))
+                                                (not (== (.-arrayDim boundA) (.-arrayDim boundB))))
+                                            (not (.equals (.toString boundA) (.toString boundB)))))))
+                                false)
+                            false)
+                        false)
+                    false)
+                false)
+              false)))))
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (when (identical? (.-funcType this) FunctionType/OTHER)
+      (throw (PluginImplementationException.)))
+    (let [buf (TextBuffer.)]
+      (.addBytecodeMapping buf (.-bytecode this))
+      (arbace.core/cond
+        (.isArithmeticBinaryOperation (.-funcType this))
+        (let [left (cast Exprent (.get (.-lstOperands this) 0))
+              ^:mutable right (cast Exprent (.get (.-lstOperands this) 1))]
+          (when (.isArithmeticBinaryOperation (.-funcType this))
+            (arbace.core/cond (instance? ConstExprent right)
+                              (.adjustConstType (cast ConstExprent right) (.getExprType left))
+                              (instance? ConstExprent left)
+                              (.adjustConstType (cast ConstExprent left) (.getExprType right))))
+          (when (and (or (or (identical? (.-funcType this) FunctionType/SHL)
+                             (identical? (.-funcType this) FunctionType/SHR))
+                         (identical? (.-funcType this) FunctionType/USHR))
+                     (instance? ConstExprent left))
+            (when-instance [^ConstExprent count right]
+              (when (identical? (.-type (.getExprType left)) CodeType/LONG)
+                (when-not (identical? (.-type (.getExprType count)) CodeType/LONG)
+                  (when (some? (.-bytecode left))
+                    (when-not (.isEmpty (.-bytecode left))
+                      (set! right
+                            (ConstExprent. VarType/VARTYPE_LONG
+                                           (Long/valueOf (long (.getIntValue count)))
+                                           (.-bytecode count)))))))))
+          (let [leftOperand (.wrapOperandString this left false indent true)
+                rightOperand (.wrapOperandString this right true indent true)]
+            (when-not (.-disableNewlineGroupCreation this) (.pushNewlineGroup buf indent 1))
+            (.append (.append (.append (.appendPossibleNewline (.append buf leftOperand) " ")
+                                       (.-operator (.-funcType this)))
+                              " ")
+                     rightOperand)
+            (when-not (.-disableNewlineGroupCreation this) (.popNewlineGroup buf))
+            buf))
+        (< (.ordinal (.-funcType this)) (.ordinal FunctionType/EQ))
+        (switch (.-funcType this)
+          (BIT_NOT BOOL_NOT NEG MMI PPI)
+            (.append buf
+                     (.prepend (.wrapOperandString
+                                 this
+                                 (cast Exprent (.get (.-lstOperands this) 0))
+                                 true
+                                 indent)
+                               (.-operator (.-funcType this))))
+          CAST
+            (if (not (.-needsCast this))
+                (.append buf (.toJava (cast Exprent (.get (.-lstOperands this) 0)) indent))
+                (do
+                  (loop [^int i 1]
+                    (when (< i (.size (.-lstOperands this)))
+                      (when (> i 1) (.append buf " & "))
+                      (.append buf (.toJava (cast Exprent (.get (.-lstOperands this) i)) indent))
+                      (recur (unchecked-inc-int i))))
+                  (.encloseWithParens buf)
+                  (when (.-castThroughObject this) (.append buf "(Object)"))
+                  (.append buf
+                           (.wrapOperandString this
+                                               (cast Exprent (.get (.-lstOperands this) 0))
+                                               true
+                                               indent))))
+          INSTANCEOF
+            (do
+              (.append (.append buf
+                                (.wrapOperandString
+                                  this
+                                  (cast Exprent (.get (.-lstOperands this) 0))
+                                  true
+                                  indent))
+                       " instanceof ")
+              (if (> (.size (.-lstOperands this)) 2)
+                  (let [pattern (cast Pattern (.get (.-lstOperands this) 2))]
+                    (for-each [^VarExprent var (.getPatternVars pattern)]
+                      (.setWritingPattern var)
+                      (let [bound (.getVarType var)
+                            operand (.getInferredExprType
+                                      (cast Exprent (.get (.-lstOperands this) 0))
+                                      nil)]
+                        (when (and (and (and (some? bound) (not (.isGeneric bound)))
+                                        (identical? (.-type bound) CodeType/OBJECT))
+                                   (== (.-arrayDim bound) 0))
+                          (when-instance [^GenericType genOperand operand]
+                            (when-not (.isEmpty (.getArguments genOperand))
+                              (when (nil? (.getLVT var))
+                                (let [determined (IfPatternMatchProcessor/determinedPatternType
+                                                   bound
+                                                   genOperand)]
+                                  (when (some? determined)
+                                    (.setVarType var determined)
+                                    (when (some? (.getProcessor var))
+                                      (.setVarType
+                                        (.getProcessor var)
+                                        (.getVarVersionPair var)
+                                        determined))))))))))
+                    (.append buf
+                             (.wrapOperandString
+                               this
+                               (cast Exprent (.get (.-lstOperands this) 2))
+                               true
+                               indent)))
+                  (.append buf
+                           (.wrapOperandString this
+                                               (cast Exprent (.get (.-lstOperands this) 1))
+                                               true
+                                               indent)))
+              buf)
+          ARRAY_LENGTH
+            (let [arr (cast Exprent (.get (.-lstOperands this) 0))]
+              (.append buf (.wrapOperandString this arr false indent))
+              (when (== (.-arrayDim (.getExprType arr)) 0)
+                (let [objArr (.resizeArrayDim VarType/VARTYPE_OBJECT 1)]
+                  (.enclose buf (java-str "((" (ExprProcessor/getCastTypeName objArr) ")") ")")
+                  (.addTypeNameToken buf objArr 2)))
+              (.append buf ".length"))
+          (IMM IPP)
+            (.append buf
+                     (.append (.wrapOperandString
+                                this
+                                (cast Exprent (.get (.-lstOperands this) 0))
+                                true
+                                indent)
+                              (.-operator (.-funcType this))))
+          TERNARY
+            (let [^:mutable test (cast Exprent (.get (.-lstOperands this) 0))
+                  ^:mutable whenTrue (cast Exprent (.get (.-lstOperands this) 1))
+                  ^:mutable whenFalse (cast Exprent (.get (.-lstOperands this) 2))]
+              (when (FunctionExprent/armsReversed test whenTrue whenFalse)
+                (set! test (FunctionExprent/negated test))
+                (let [swap whenTrue] (set! whenTrue whenFalse) (set! whenFalse swap)))
+              (let [boxedJoin (FunctionExprent/mixedBoxedArms whenTrue whenFalse)]
+                (.pushNewlineGroup buf indent 1)
+                (.append (.append (.appendPossibleNewline
+                                    (.append (.append
+                                               (.appendPossibleNewline
+                                                 (.append
+                                                   buf
+                                                   (.wrapOperandString this test true indent))
+                                                 " ")
+                                               "? ")
+                                             (.armString this whenTrue boxedJoin indent))
+                                    " ")
+                                  ": ")
+                         (.armString this whenFalse boxedJoin indent))
+                (.popNewlineGroup buf)
+                buf))
+          (LCMP FCMPL FCMPG DCMPL DCMPG)
+            (.append (.append (.append (.append buf
+                                                (.prepend
+                                                  (.wrapOperandString
+                                                    this
+                                                    (cast Exprent (.get (.-lstOperands this) 0))
+                                                    true
+                                                    indent)
+                                                  (java-str (.-operator (.-funcType this)) "(")))
+                                       ", ")
+                              (.wrapOperandString
+                                this
+                                (cast Exprent (.get (.-lstOperands this) 1))
+                                true
+                                indent))
+                     ")")
+          (if (some? (.-castType (.-funcType this)))
+              (do
+                (when (instance? InvocationExprent (.get (.-lstOperands this) 0))
+                  (let [inv (cast InvocationExprent (.get (.-lstOperands this) 0))]
+                    (when (.isUnboxingCall inv) (.forceUnboxing inv true))))
+                (if (.-needsCast this)
+                    (.append (.encloseWithParens
+                               (.append buf
+                                        (ExprProcessor/getTypeName (.-castType (.-funcType this)))))
+                             (.wrapOperandString
+                               this
+                               (cast Exprent (.get (.-lstOperands this) 0))
+                               true
+                               indent))
+                    (if-instance [^FunctionExprent inner (.get (.-lstOperands this) 0)]
+                      (if (identical? (.getFuncType inner) FunctionType/TERNARY)
+                          (.encloseWithParens
+                            (.append buf
+                                     (.toJava (cast Exprent (.get (.-lstOperands this) 0)) indent)))
+                          (.append buf
+                                   (.toJava (cast Exprent (.get (.-lstOperands this) 0)) indent)))
+                      (.append buf (.toJava (cast Exprent (.get (.-lstOperands this) 0)) indent)))))
+              (throw (RuntimeException. "invalid function"))))
+        :else
+        (let [left (cast Exprent (.get (.-lstOperands this) 0))
+              right (cast Exprent (.get (.-lstOperands this) 1))]
+          (when (and (or (identical? (.-funcType this) FunctionType/EQ)
+                         (identical? (.-funcType this) FunctionType/NE))
+                     (or (and (FunctionExprent/isSkippedUnboxing left)
+                              (FunctionExprent/printsAsReference right))
+                         (and (FunctionExprent/isSkippedUnboxing right)
+                              (FunctionExprent/printsAsReference left))))
+            (FunctionExprent/keepUnboxing left)
+            (FunctionExprent/keepUnboxing right))
+          (when (<= (.ordinal (.-funcType this)) (.ordinal FunctionType/LE))
+            (arbace.core/cond (instance? ConstExprent right)
+                              (let [other (.getExprType left)]
+                                (when (some? other)
+                                  (.unbooleanCompared this (cast ConstExprent right) other)
+                                  (.adjustConstType (cast ConstExprent right) other)))
+                              (instance? ConstExprent left)
+                              (let [other (.getExprType right)]
+                                (when (some? other)
+                                  (.unbooleanCompared this (cast ConstExprent left) other)
+                                  (.adjustConstType (cast ConstExprent left) other)))))
+          (when-not (.-disableNewlineGroupCreation this) (.pushNewlineGroup buf indent 1))
+          (let [^:mutable leftOperand (.wrapOperandString this left false indent true)]
+            (when (and (or (identical? (.-funcType this) FunctionType/EQ)
+                           (identical? (.-funcType this) FunctionType/NE))
+                       (FunctionExprent/incomparableClassTypes left right))
+              (set! leftOperand
+                    (.prepend (.wrapOperandString this left true indent true) "(Object)")))
+            (.append (.append (.append (.appendPossibleNewline (.append buf leftOperand) " ")
+                                       (.-operator (.-funcType this)))
+                              " ")
+                     (.wrapOperandString this right true indent true))
+            (when-not (.-disableNewlineGroupCreation this) (.popNewlineGroup buf))
+            buf)))))
+
+  (method ^:public ^:static negated ^Exprent [^Exprent cond]
+    (when-instance [^FunctionExprent fn cond]
+      (let [type (.getFuncType fn)]
+        (when (identical? type FunctionType/BOOL_NOT)
+          (return (.copy (cast Exprent (.get (.getLstOperands fn) 0)))))
+        (when (or (identical? type FunctionType/BOOLEAN_AND)
+                  (identical? type FunctionType/BOOLEAN_OR))
+          (let [^{:tag (List Exprent)} operands (^:diamond ArrayList.)]
+            (for-each [^Exprent operand (.getLstOperands fn)]
+              (.add operands (FunctionExprent/negated operand)))
+            (let [^FunctionType flipped (if (identical? type FunctionType/BOOLEAN_AND)
+                                            FunctionType/BOOLEAN_OR
+                                            FunctionType/BOOLEAN_AND)]
+              (return (FunctionExprent. flipped operands (.-bytecode fn))))))
+        (when (and (identical? type FunctionType/TERNARY) (== (.size (.getLstOperands fn)) 3))
+          (let [whenTrue (cast Exprent (.get (.getLstOperands fn) 1))
+                whenFalse (cast Exprent (.get (.getLstOperands fn) 2))
+                negatedTrue (FunctionExprent/negated whenTrue)
+                negatedFalse (FunctionExprent/negated whenFalse)]
+            (when (and (< (FunctionExprent/negationCount negatedTrue)
+                          (FunctionExprent/negationCount whenTrue))
+                       (< (FunctionExprent/negationCount negatedFalse)
+                          (FunctionExprent/negationCount whenFalse)))
+              (return (FunctionExprent. FunctionType/TERNARY
+                                        (Arrays/asList
+                                          (new Exprent/1
+                                               [(.copy (cast Exprent (.get (.getLstOperands fn) 0)))
+                                                negatedTrue
+                                                negatedFalse]))
+                                        (.-bytecode fn))))))
+        (let [inverse (cast FunctionType (.get INVERSES type))]
+          (when (and (some? inverse) (FunctionExprent/invertsExactly fn))
+            (let [^{:tag (List Exprent)} operands (^:diamond ArrayList.)]
+              (for-each [^Exprent operand (.getLstOperands fn)] (.add operands (.copy operand)))
+              (return (FunctionExprent. inverse operands (.-bytecode fn))))))))
+    (FunctionExprent. FunctionType/BOOL_NOT (.copy cond) (.-bytecode cond)))
+
+  (method ^:private ^:static invertsExactly ^boolean [^FunctionExprent fn]
+    (if (or (identical? (.getFuncType fn) FunctionType/EQ)
+            (identical? (.getFuncType fn) FunctionType/NE))
+        true
+        (let [common (VarType/join (.getExprType (cast Exprent (.get (.getLstOperands fn) 0)))
+                                   (.getExprType (cast Exprent (.get (.getLstOperands fn) 1))))]
+          (and (and (some? common) (not (identical? (.-type common) CodeType/FLOAT)))
+               (not (identical? (.-type common) CodeType/DOUBLE))))))
+
+  (method ^:private ^:static negationCount ^int [^Exprent cond]
+    (let [^:mutable ^int count 0]
+      (when-instance [^FunctionExprent fn cond]
+        (let [type (.getFuncType fn)]
+          (when (or (or (or (identical? type FunctionType/BOOL_NOT)
+                            (identical? type FunctionType/NE))
+                        (identical? type FunctionType/GE))
+                    (identical? type FunctionType/LE))
+            (set! count (unchecked-inc-int count)))
+          (when (or (or (identical? type FunctionType/BOOL_NOT)
+                        (identical? type FunctionType/BOOLEAN_AND))
+                    (identical? type FunctionType/BOOLEAN_OR))
+            (for-each [^Exprent operand (.getLstOperands fn)]
+              (set! count (unchecked-add-int count (FunctionExprent/negationCount operand)))))))
+      count))
+
+  (method ^:private ^:static parenCount ^int [^Exprent cond]
+    (let [^:mutable ^int count 0]
+      (when-instance [^FunctionExprent fn cond]
+        (let [type (.getFuncType fn)]
+          (when (or (or (identical? type FunctionType/BOOL_NOT)
+                        (identical? type FunctionType/BOOLEAN_AND))
+                    (identical? type FunctionType/BOOLEAN_OR))
+            (for-each [^Exprent operand (.getLstOperands fn)]
+              (when (> (.getPrecedence operand) (.getPrecedence fn))
+                (set! count (unchecked-inc-int count)))
+              (set! count (unchecked-add-int count (FunctionExprent/parenCount operand)))))))
+      count))
+
+  (method ^:private ^:static armsReversed ^boolean [^Exprent test ^Exprent whenTrue
+                                                    ^Exprent whenFalse]
+    (let [testRange (BitSet.)]
+      (.getBytecodeRange test testRange)
+      (let [trueRange (BitSet.)]
+        (.getBytecodeRange whenTrue trueRange)
+        (let [falseRange (BitSet.)]
+          (.getBytecodeRange whenFalse falseRange)
+          (let [testEnd (unchecked-subtract-int (.length testRange) 1)
+                trueStart (.nextSetBit trueRange 0)
+                falseStart (.nextSetBit falseRange 0)]
+            (and (and (> trueStart testEnd) (> falseStart testEnd)) (< falseStart trueStart)))))))
+
+  (method ^:public ^:static readsBetterNegated ^boolean [^Exprent cond]
+    (let [flipped (FunctionExprent/negated cond)
+          negations (FunctionExprent/negationCount cond)
+          flippedNegations (FunctionExprent/negationCount flipped)]
+      (if (not (== negations flippedNegations))
+          (< flippedNegations negations)
+          (let [parens (FunctionExprent/parenCount cond)
+                flippedParens (FunctionExprent/parenCount flipped)]
+            (if (not (== parens flippedParens))
+                (< flippedParens parens)
+                (if-instance [^FunctionExprent fn cond]
+                  (identical? (.getFuncType fn) FunctionType/BOOL_NOT)
+                  false))))))
+
+  (method ^:private ^:static isSkippedUnboxing ^boolean [^Exprent expr]
+    (and (and (instance? InvocationExprent expr) (.isUnboxingCall (cast InvocationExprent expr)))
+         (not (.shouldForceUnboxing (cast InvocationExprent expr)))))
+
+  (method ^:private ^:static printsAsReference ^boolean [^Exprent expr]
+    (if (FunctionExprent/isSkippedUnboxing expr)
+        true
+        (let [type (.getExprType expr)]
+          (and (and (some? type)
+                    (or (identical? (.-type type) CodeType/OBJECT)
+                        (identical? (.-type type) CodeType/GENVAR)))
+               (== (.-arrayDim type) 0)))))
+
+  (method ^:private ^:static keepUnboxing ^void [^Exprent expr]
+    (when (FunctionExprent/isSkippedUnboxing expr)
+      (.forceUnboxing (cast InvocationExprent expr) true)))
+
+  (method ^:private unwrapBoxing ^Exprent [this ^:mutable ^Exprent expr]
+    (when (and (instance? InvocationExprent expr) (.isUnboxingCall (cast InvocationExprent expr)))
+      (let [inner (.getInstance (cast InvocationExprent expr))]
+        (when (and (instance? FunctionExprent inner)
+                   (identical? (.-funcType (cast FunctionExprent inner)) FunctionType/CAST))
+          (.addBytecodeOffsets inner (.-bytecode expr))
+          (set! expr inner))))
+    expr)
+
+  (method ^:public unwrapBox ^void [this]
+    (loop [^int i 0]
+      (when (< i (.size (.-lstOperands this)))
+        (.set (.-lstOperands this)
+              i
+              (.unwrapBoxing this (cast Exprent (.get (.-lstOperands this) i))))
+        (recur (unchecked-inc-int i)))))
+
+  (method ^:private ^:static parenthesisesTernary ^boolean [^Exprent expr]
+    (if-instance [^FunctionExprent fn expr]
+      (if (some? (.-castType (.-funcType fn)))
+          (if (not (.doesCast fn))
+              (if (not (.isEmpty (.-lstOperands fn)))
+                  (if-instance [^FunctionExprent inner (.get (.-lstOperands fn) 0)]
+                    (identical? (.getFuncType inner) FunctionType/TERNARY)
+                    false)
+                  false)
+              false)
+          false)
+      false))
+
+  (method ^:public getPrecedence ^int [this]
+    (if (or (and (not (identical? (.-funcType this) FunctionType/CAST))
+                 (nil? (.-castType (.-funcType this))))
+            (.doesCast this))
+        (if (identical? (.-funcType this) FunctionType/OTHER)
+            (throw (PluginImplementationException.))
+            (.-precedence (.-funcType this)))
+        (.getPrecedence (cast Exprent (.get (.-lstOperands this) 0)))))
+
+  (method ^:public getSimpleCastType ^VarType [this]
+    (.-castType (.-funcType this)))
+
+  (method ^:protected wrapOperandString ^TextBuffer [this ^Exprent expr ^boolean eq ^int indent]
+    (.wrapOperandString this expr eq indent false))
+
+  (method ^:private wrapOperandString ^TextBuffer [this ^Exprent expr ^boolean eq ^int indent
+                                                   ^boolean newlineGroup]
+    (let [myprec (.getPrecedence this)
+          exprprec (.getPrecedence expr)
+          ^:mutable parentheses (and (> exprprec myprec)
+                                     (not (FunctionExprent/parenthesisesTernary expr)))]
+      (when (and (not parentheses) eq)
+        (set! parentheses (== exprprec myprec))
+        (when (and (and (and (and parentheses (instance? FunctionExprent expr))
+                             (identical? (.getFuncType (cast FunctionExprent expr))
+                                         (.-funcType this)))
+                        (not (identical? (.getExprType expr) VarType/VARTYPE_FLOAT)))
+                   (not (identical? (.getExprType expr) VarType/VARTYPE_DOUBLE)))
+          (set! parentheses (not (.contains ASSOCIATIVITY (.-funcType this))))))
+      (when (and (and newlineGroup (not parentheses)) (== myprec exprprec))
+        (when-instance [^:mutable ^FunctionExprent funcExpr expr]
+          (when (and (identical? (.getFuncType funcExpr) FunctionType/CAST)
+                     (not (.doesCast funcExpr)))
+            (let [subExpr (cast Exprent (.get (.getLstOperands funcExpr) 0))]
+              (when (instance? FunctionExprent subExpr)
+                (set! funcExpr (cast FunctionExprent subExpr)))))
+          (set! (.-disableNewlineGroupCreation funcExpr) true)))
+      (let [^:mutable res (.toJava expr indent)]
+        (when parentheses
+          (let [oldRes res]
+            (set! res (.append (TextBuffer.) "("))
+            (.pushNewlineGroup res indent 1)
+            (.appendPossibleNewline res)
+            (.append res oldRes)
+            (.appendPossibleNewline res "" true)
+            (.popNewlineGroup res)
+            (.append res ")")))
+        res)))
+
+  (method ^:private ^:static getMaxVarType ^VarType [& ^VarType/1 arr]
+    (loop [^int i 0]
+      (when (< i (alength TYPE_PRIMITIVES))
+        (for-each [^VarType anArr arr]
+          (when (identical? (.-type anArr) (aget TYPE_PRIMITIVES i)) (return (aget TYPES i))))
+        (recur (unchecked-inc-int i))))
+    VarType/VARTYPE_INT)
+
+  (method ^:public getFuncType ^FunctionType [this] (.-funcType this))
+
+  (method ^:public setFuncType ^void [this ^FunctionType funcType]
+    (set! (.-funcType this) funcType))
+
+  (method ^:public getLstOperands ^{:tag (List Exprent)} [this]
+    (.-lstOperands this))
+
+  (method ^:public setImplicitType ^void [this ^VarType implicitType]
+    (set! (.-implicitType this) implicitType))
+
+  (method ^:public doesCast ^boolean [this] (.-needsCast this))
+
+  (method ^:public setNeedsCast ^void [this ^boolean needsCast]
+    (set! (.-needsCast this) needsCast))
+
+  (method ^:public setInvocationInstance ^void [this]
+    (when (identical? (.-funcType this) FunctionType/CAST)
+      (.setInvocationInstance (cast Exprent (.get (.-lstOperands this) 0)))))
+
+  (method ^:public setIsQualifier ^void [this]
+    (when (and (identical? (.-funcType this) FunctionType/CAST) (not (.doesCast this)))
+      (.setIsQualifier (cast Exprent (.get (.-lstOperands this) 0)))))
+
+  (method ^:public allowNewlineAfterQualifier ^boolean [this]
+    (if (and (identical? (.-funcType this) FunctionType/CAST) (not (.doesCast this)))
+        (.allowNewlineAfterQualifier (cast Exprent (.get (.-lstOperands this) 0)))
+        (.allowNewlineAfterQualifier super)))
+
+  (method ^:public getBytecodeRange ^void [this ^BitSet values]
+    (FunctionExprent/measureBytecode values (.-lstOperands this))
+    (.measureBytecode this values))
+
+  (method ^:public processSforms ^void [this ^SFormsConstructor sFormsConstructor
+                                        ^VarMapHolder varMaps ^Statement stat ^boolean calcLiveVars]
+    (switch (.getFuncType this)
+      BOOL_NOT
+        (do
+          (.processSforms (cast Exprent (.get (.getLstOperands this) 0))
+                          sFormsConstructor
+                          varMaps
+                          stat
+                          calcLiveVars)
+          (.swap varMaps))
+      INSTANCEOF
+        (do
+          (.processSforms (cast Exprent (.get (.getLstOperands this) 0))
+                          sFormsConstructor
+                          varMaps
+                          stat
+                          calcLiveVars)
+          (.toNormal varMaps)
+          (when (== (.size (.getLstOperands this)) 3)
+            (.makeFullyMutable varMaps)
+            (let [pattern (cast Pattern (.get (.getLstOperands this) 2))]
+              (for-each [^VarExprent var (.getPatternVars pattern)]
+                (.updateVarExprent sFormsConstructor var stat (.getIfTrue varMaps) calcLiveVars)))))
+      (IMM MMI IPP PPI)
+        (do
+          (.processSforms (cast Exprent (.get (.getLstOperands this) 0))
+                          sFormsConstructor
+                          varMaps
+                          stat
+                          calcLiveVars)
+          (switch (.-type (cast Exprent (.get (.getLstOperands this) 0)))
+            VAR
+              (let [varExprent (cast VarExprent (.get (.getLstOperands this) 0))
+                    phantomPair (.getOrCreatePhantom
+                                  sFormsConstructor
+                                  (.getVarVersionPair varExprent))]
+                (.setCurrentVar (.getNormal varMaps) phantomPair))
+            FIELD (.removeAllFields (.getNormal varMaps))))
+      TERNARY
+        (do
+          (.processSforms (cast Exprent (.get (.getLstOperands this) 0))
+                          sFormsConstructor
+                          varMaps
+                          stat
+                          calcLiveVars)
+          (let [bVarMaps (VarMapHolder/ofNormal (.getIfTrue varMaps))]
+            (.processSforms (cast Exprent (.get (.getLstOperands this) 1))
+                            sFormsConstructor
+                            bVarMaps
+                            stat
+                            calcLiveVars)
+            (.setNormal varMaps (.getIfFalse varMaps))
+            (.processSforms (cast Exprent (.get (.getLstOperands this) 2))
+                            sFormsConstructor
+                            varMaps
+                            stat
+                            calcLiveVars)
+            (arbace.core/cond (and (.isNormal bVarMaps) (.isNormal varMaps))
+                              (.mergeNormal varMaps (.getNormal bVarMaps))
+                              (.isNormal varMaps)
+                              (do
+                                (.mergeIfTrue bVarMaps (.getNormal varMaps))
+                                (.mergeIfFalse bVarMaps (.getNormal varMaps))
+                                (.set varMaps bVarMaps))
+                              :else
+                              (do
+                                (.mergeIfTrue varMaps (.getIfTrue bVarMaps))
+                                (.mergeIfFalse varMaps (.getIfFalse bVarMaps))))))
+      BOOLEAN_AND
+        (do
+          (.processSforms (cast Exprent (.get (.getLstOperands this) 0))
+                          sFormsConstructor
+                          varMaps
+                          stat
+                          calcLiveVars)
+          (.makeFullyMutable varMaps)
+          (let [ifFalse (.getIfFalse varMaps)]
+            (.setNormal varMaps (.getIfTrue varMaps))
+            (.processSforms (cast Exprent (.get (.getLstOperands this) 1))
+                            sFormsConstructor
+                            varMaps
+                            stat
+                            calcLiveVars)
+            (.mergeIfFalse varMaps ifFalse)))
+      BOOLEAN_OR
+        (do
+          (.processSforms (cast Exprent (.get (.getLstOperands this) 0))
+                          sFormsConstructor
+                          varMaps
+                          stat
+                          calcLiveVars)
+          (.makeFullyMutable varMaps)
+          (let [ifTrue (.getIfTrue varMaps)]
+            (.setNormal varMaps (.getIfFalse varMaps))
+            (.processSforms (cast Exprent (.get (.getLstOperands this) 1))
+                            sFormsConstructor
+                            varMaps
+                            stat
+                            calcLiveVars)
+            (.mergeIfTrue varMaps ifTrue)))
+      (.processSforms super sFormsConstructor varMaps stat calcLiveVars)))
+
+  (method ^:public match ^boolean [this ^MatchNode matchNode ^MatchEngine engine]
+    (if (not (.match super matchNode engine))
+        false
+        (let [type (cast FunctionType
+                         (.getRuleValue matchNode IMatchable$MatchProperties/EXPRENT_FUNCTYPE))]
+          (or (nil? type) (identical? (.-funcType this) type)))))
+
+  (static-initializer
+    (.put INVERSES FunctionType/EQ FunctionType/NE)
+    (.put INVERSES FunctionType/NE FunctionType/EQ)
+    (.put INVERSES FunctionType/LT FunctionType/GE)
+    (.put INVERSES FunctionType/GE FunctionType/LT)
+    (.put INVERSES FunctionType/GT FunctionType/LE)
+    (.put INVERSES FunctionType/LE FunctionType/GT))
+
+  (defclass ^:public ^:enum FunctionType
+    :implements [Typed]
+
+    (constants
+      (ADD [2 "+" 3 nil])
+      (SUB [2 "-" 3 nil])
+      (MUL [2 "*" 2 nil])
+      (DIV [2 "/" 2 nil])
+      (AND [2 "&" 7 nil])
+      (OR [2 "|" 9 nil])
+      (XOR [2 "^" 8 nil])
+      (REM [2 "%" 2 nil])
+      (SHL [2 "<<" 4 nil])
+      (SHR [2 ">>" 4 nil])
+      (USHR [2 ">>>" 4 nil])
+      (BIT_NOT [1 "~" 1 nil])
+      (BOOL_NOT [1 "!" 1 VarType/VARTYPE_BOOLEAN])
+      (NEG [1 "-" 1 nil])
+      (I2L [VarType/VARTYPE_LONG])
+      (I2F [VarType/VARTYPE_FLOAT])
+      (I2D [VarType/VARTYPE_DOUBLE])
+      (L2I [VarType/VARTYPE_INT])
+      (L2F [VarType/VARTYPE_FLOAT])
+      (L2D [VarType/VARTYPE_DOUBLE])
+      (F2I [VarType/VARTYPE_INT])
+      (F2L [VarType/VARTYPE_LONG])
+      (F2D [VarType/VARTYPE_DOUBLE])
+      (D2I [VarType/VARTYPE_INT])
+      (D2L [VarType/VARTYPE_LONG])
+      (D2F [VarType/VARTYPE_FLOAT])
+      (I2B [VarType/VARTYPE_BYTE])
+      (I2C [VarType/VARTYPE_CHAR])
+      (I2S [VarType/VARTYPE_SHORT])
+      (CAST [2 nil 1 nil])
+      (INSTANCEOF [2 "instanceof" 6 VarType/VARTYPE_BOOLEAN])
+      (ARRAY_LENGTH [1 nil 0 VarType/VARTYPE_INT])
+      (IMM [1 "--" 1 nil])
+      (MMI [1 "--" 1 nil])
+      (IPP [1 "++" 1 nil])
+      (PPI [1 "++" 1 nil])
+      (TERNARY [3 nil 12 nil])
+      (LCMP [2 "__lcmp__" -1 VarType/VARTYPE_BOOLEAN])
+      (FCMPL [2 "__fcmpl__" -1 VarType/VARTYPE_BOOLEAN])
+      (FCMPG [2 "__fcmpg__" -1 VarType/VARTYPE_BOOLEAN])
+      (DCMPL [2 "__dcmpl__" -1 VarType/VARTYPE_BOOLEAN])
+      (DCMPG [2 "__dcmpg__" -1 VarType/VARTYPE_BOOLEAN])
+      (EQ [2 "==" 6 VarType/VARTYPE_BOOLEAN])
+      (NE [2 "!=" 6 VarType/VARTYPE_BOOLEAN])
+      (LT [2 "<" 5 VarType/VARTYPE_BOOLEAN])
+      (GE [2 ">=" 5 VarType/VARTYPE_BOOLEAN])
+      (GT [2 ">" 5 VarType/VARTYPE_BOOLEAN])
+      (LE [2 "<=" 5 VarType/VARTYPE_BOOLEAN])
+      (BOOLEAN_AND [2 "&&" 10 VarType/VARTYPE_BOOLEAN])
+      (BOOLEAN_OR [2 "||" 11 VarType/VARTYPE_BOOLEAN])
+      (STR_CONCAT [2 "+" 3 VarType/VARTYPE_STRING])
+      (OTHER [0 "??????" 999 nil]))
+
+    (field ^:public ^:final ^int arity)
+
+    (field ^:public ^:final ^String operator)
+
+    (field ^:public ^:final ^int precedence)
+
+    (field ^:public ^:final ^VarType castType)
+
+    (field ^:final ^VarType type)
+
+    (constructor [this ^int arity ^String operator ^int precedence ^VarType type]
+      (this. arity operator precedence nil type))
+
+    (constructor [this ^VarType castType] (this. 1 nil 1 castType castType))
+
+    (constructor [this ^int arity ^String operator ^int precedence ^VarType castType ^VarType type]
+      (set! (.-arity this) arity)
+      (set! (.-operator this) operator)
+      (set! (.-precedence this) precedence)
+      (set! (.-castType this) castType)
+      (set! (.-type this) type))
+
+    (method ^:public isArithmeticBinaryOperation ^boolean [this]
+      (<= (.ordinal this) (.ordinal USHR)))
+
+    (method ^:public isMM ^boolean [this]
+      (or (identical? this MMI) (identical? this IMM)))
+
+    (method ^:public isPP ^boolean [this]
+      (or (identical? this PPI) (identical? this IPP)))
+
+    (method ^:public isPPMM ^boolean [this] (or (.isPP this) (.isMM this)))
+
+    (method ^:public isPostfixPPMM ^boolean [this]
+      (or (identical? this IMM) (identical? this IPP)))))
