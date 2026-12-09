@@ -24,9 +24,12 @@
   as AsmPrinter prints it. An op written through an alias is verified as its copy with the section's aliases applied
   (verify-util's port!, DECISION 633-E1-19), and so is a yield's or an index's enclosing op. Not ported: the
   contraction interface's isContractionBody (it asks MemoryEffectOpInterface of the body's ops); ODS's constraints
-  (operand types, attribute kinds), which are track K's and M's. Loading it registers them."
+  (operand types, attribute kinds), which are track K's and M's. Loading it registers them, and the verifier's side effect
+  on the static YAML ops, their getIndexingMaps' `linalg.memoized_indexing_maps` (asm/register-verify-effect!, queue 633 E1i;
+  arbace.mlir.held-ir applies it for the oracle's judges)."
   (:require [arbace.repr.mlir.affine-simplify :as as]
             [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.ops.common :as c]
             [arbace.repr.mlir.ops.linalg :as lin]
             [arbace.repr.mlir.ops.verify-util :as vu]
@@ -1120,3 +1123,39 @@
                            :cpp ["mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: UnPackOp::verify"
                                  "mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp: commonVerifierPackAndUnPackOp"
                                  "mlir/lib/Interfaces/DestinationStyleOpInterface.cpp: detail::verifyDestinationStyleOpInterface"]})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the verifier's side effect on the YAML ops (queue 633, E1i): mlir-linalg-ods-yaml-gen.cpp's structuredOpIndexingMapsFormat
+;; (:623-637 at the pin), a static op's getIndexingMaps: `linalg.memoized_indexing_maps` read first (getAttrOfType<ArrayAttr>:
+;; any array attribute is the answer), else the static maps built, their symbols bound and simplified, set on the op as a
+;; discardable attribute (getOperation()->setAttr) and returned. verifyStructuredOpInterface (LinalgInterfaces.cpp:1323-1343)
+;; asks every structured op's maps (IndexingMapOpInterface::verifyImpl, getMatchingIndexingMap), so every static YAML op of IR
+;; that verifies holds the attribute when mlir-opt prints it: the generic print shows it, the named ops' custom print elides it
+;; (printNamedStructuredOp's elidedAttrs). The rank polymorphic ops (rankPolyStructuredOpIndexingMapsFormat) memoize nothing.
+
+(def ^:private memo-key (b/key-form "linalg.memoized_indexing_maps"))
+
+(defn- set-discardable
+  "Operation::setAttr of a discardable attribute: the op form with `k` -> `v` in its :attrs (added after :succ, :props and
+  :regions when the op has none), its metadata kept."
+  [op k v]
+  (let [kvs (partition 2 (drop 4 op))
+        body (if (some #(= :attrs (first %)) kvs)
+               (mapcat (fn [[kk vv]] [kk (if (= kk :attrs) (assoc vv k v) vv)]) kvs)
+               (let [[before after] (split-with #(contains? #{:succ :props :regions} (first %)) kvs)]
+                 (concat (apply concat before) [:attrs {k v}] (apply concat after))))]
+    (with-meta (apply list (concat (take 4 op) body)) (meta op))))
+
+(defn memoize-indexing-maps
+  "A static YAML named op as its verification leaves it (structuredOpIndexingMapsFormat's getIndexingMaps): with
+  `linalg.memoized_indexing_maps`, unless it holds an array attribute already or its maps cannot be bound (an index attribute
+  missing its values: the op's own verify, verifyIndexingMapRequiredAttributes, rejects it first)."
+  [op]
+  (let [cfg (get named-maps (subs (asm/op-name op) (count "linalg.")))]
+    (if (or (empty? (:iterators cfg)) (vector? (c/get-attr op "linalg.memoized_indexing_maps")))
+      op
+      (let [ms (mapv #(bind-symbols op % (:index-attrs cfg)) (:maps cfg))]
+        (if (every? some? ms) (set-discardable op memo-key ms) op)))))
+
+(doseq [[nm cfg] named-maps :when (seq (:iterators cfg))]
+  (asm/register-verify-effect! (str "linalg." nm) memoize-indexing-maps))

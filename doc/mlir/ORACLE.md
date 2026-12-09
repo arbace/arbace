@@ -137,6 +137,14 @@ intended, please use -allow-unregistered-dialect with the MLIR tool used`; `arba
 by `our-print` from the case's flags). The 17 VCIX sections (Target/LLVMIR/vcix-rv32.mlir, written for mlir-translate) and
 IR/invalid-unregistered.mlir#0 now pass in both judges as both rejecting, at mlir-opt's line and column.
 
+**The IR mlir-opt holds** (queue 633, E1i; doc/mlir/OPS-E1.md, "E1i", DECISION 633-E1-34): both judges print, not the reader's
+forms, but the IR mlir-opt holds once its parse and verifier have run (`arbace.mlir.held-ir/held`, called by `our-print`): the parse's
+resolution (track M's `arbace.mlir.verify/build`: finalize's `use of undeclared SSA value name`, the ODS half's parse-time checks)
+may reject the section, a verdict as the reader's own errors are (4. above); the ops' creation drops an inherent attribute that
+setInherentAttr's `dyn_cast_or_null` rejects (track K's `verify-ods/stored?`); the verifier's side effects are applied
+(`asm/register-verify-effect!`: the YAML Linalg ops' `linalg.memoized_indexing_maps`, which the generic print shows and the named ops'
+custom print elides).
+
 **Paths**: mlir-opt's diagnostics name the case by the absolute path of the Mac's run (`/.../mlir-oracle/cases/c00042.mlir:3:5:
 error: ...`); `first-error` keeps `L:C: message`, and both judges refuse to record a reason that names a case's path (the bytecode
 judge takes its reasons through the same function). The outputs `g.out` and `c.out` name no path: no case of the record prints a
@@ -163,9 +171,12 @@ case, a resource case and a test-dialect case, which pass: 20 controls and check
 `asm/*broken*` and the judge's own `*broken*`, judged by `judge-case` against its own record: must fail), one for each of P5's
 printer fixes and for the registry (`:allow-unregistered` on Target/LLVMIR/vcix-rv32.mlir#0; generic also `:full-registry` on
 #1); and `:record` (the run's own record text with ROW's result swapped or a character added to its reason: the byte-for-byte
-comparison must find it different). Now 33 generic (10 `:broken`, 2 `:record`) and 29 canonical (12 `:broken`, 2 `:record`). On
-the user's record every control fails as it must and every check passes. A control whose cases are not read in a run is "left",
-with its reason.
+comparison must find it different). Since E1i also `:model-off` (the case printed with one model of the IR mlir-opt holds turned
+off, `held-ir/call-with-off`: `:resolve`, `:inherent-kind`, `:verify-effects`, and in the canonical judge
+`:default-dialect-foreach`, the reader's and printer's old default dialect of transform.foreach's region), which must fail, with a
+check that passes for each. Now 38 generic (10 `:broken`, 2 `:record`, 3 `:model-off`) and 35 canonical (12 `:broken`, 2
+`:record`, 3 `:model-off`). On the user's record every control fails as it must and every check passes. A control whose cases are
+not read in a run is "left", with its reason (a `:model-off` control runs whatever its subject's row).
 
 ## The self-test, without a Mac (`bin/repr-mlir oracle selftest [--full]`)
 
@@ -202,9 +213,11 @@ lines in both).
 - The user's run is in (2026-12-08; its pack on oracle-packs, 633-G1) and both text judges are recorded (P4): generic 5,325 pass,
   571 fail, 1,627 expected-error; canonical 5,817 pass, 79 fail, 1,627 expected-error; 0 unclassed. After P5 (doc/mlir/OPS-P.md,
   "P5": the printer's gaps and the VCIX registration closed) generic 5,714 pass, 189 fail, 1,620 expected-error; canonical 5,899
-  pass, 4 fail, 1,620 expected-error; 0 unclassed. What fails is the reader's, every class `:deferred` and E1i's: the memoized
-  Linalg maps (187 generic), transform.foreach's default dialect (2 canonical), the undeclared value (1 + 1), the inherent
-  attribute's kind (1 + 1).
+  pass, 4 fail, 1,620 expected-error; 0 unclassed; what failed was the reader's, E1i's four classes. After E1i (doc/mlir/OPS-E1.md,
+  "E1i": the IR mlir-opt holds; the memoized Linalg maps, transform.foreach's default dialect, the undeclared value, the inherent
+  attribute's kind) both judges have no failure: generic 5,980 pass, 0 fail, 1,543 expected-error; canonical 5,980 pass, 0 fail,
+  1,543 expected-error; 0 unclassed (2026-12-09, P5 and E1i combined on mlir2-E1-ops); the classes left are the judge's own
+  (`:oracle-rejects`, `:oracle-timeout`, `:version-23.1.7`, `:reader-rejects`, `:printer-fails`), none holding a row.
 - Canonical mode's use: since queue 633's P3 `bin/repr-mlir oracle judge --canonical` judges ML7's canonical print against the
   `c.out` files, byte for byte (doc/mlir/OPS-P.md, "P3", DECISION 633-P7; its rows `test/mlir/oracle-canonical-results.edn`).
 - The 1,836 sections that need `mlir/test/lib`: a pinned build with the test library, a later DECISION as the census says.
