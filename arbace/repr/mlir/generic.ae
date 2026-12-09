@@ -30,15 +30,8 @@
   loads): (f name) -> false when a registered op is no terminator; nil: any op might be one."}
   terminator-hook (atom nil))
 
-(def ^:dynamic *allow-unregistered*
-  "MLIRContext::allowsUnregisteredDialects, mlir-opt's -allow-unregistered-dialect: true, the reader's default, reads a
-  generic op of any dialect; false (bound by a caller that knows the tool's flags: the oracle's judges, queue 633 P5)
-  refuses a generic op that is not registered and whose dialect is not (registered-op-hook), as OperationParser::
-  parseGenericOperation does at llvmorg-23.1.5 (AsmParser/Parser.cpp:1541-1553), at the token after the name."
-  true)
-
 (defonce ^{:doc "arbace.repr.mlir.asm's (f name): true when the op is registered or its dialect is (the registry the reader
-  models, asm/*stock*'s); consulted only when *allow-unregistered* is false."}
+  models, asm/*stock*'s); consulted only when builtin's *allow-unregistered-dialect* is false."}
   registered-op-hook (atom nil))
 
 (defonce ^{:doc "The checks MLIR's parser makes on an op once it is parsed (the generated parse's verifyInherentAttrs and
@@ -144,9 +137,12 @@
     (when (= "" nm) (l/fail! st "empty operation name is invalid"))
     (when (>= (.indexOf nm "\u0000") 0) (l/fail! st "null character not allowed in operation name"))
     (l/consume! st)
-    (when-not *allow-unregistered*
+    ;; MLIRContext::allowsUnregisteredDialects, the reader's one flag (builtin's, queue 633 P7): parseGenericOperation's
+    ;; refusal of an op neither registered nor of a registered dialect (registered-op-hook), at the token after its name
+    ;; (AsmParser/Parser.cpp:1541-1553)
+    (when-not b/*allow-unregistered-dialect*
       (when-let [h @registered-op-hook]
-        (when-not (h nm)
+        (when-not (or (h nm) (contains? b/*dynamic-dialects* (let [i (.indexOf nm ".")] (if (neg? i) nm (subs nm 0 i)))))
           (l/fail! st (str "operation being parsed with an unregistered dialect. If this is intended, please use "
                            "-allow-unregistered-dialect with the MLIR tool used")))))
     (l/expect! st :lparen "expected '(' to start operand list")
@@ -269,7 +265,8 @@
   "parseDialectResourceFileMetadata's body before its entries: the dialect loaded (at its name), with a resource handler (at
   the current token)."
   [st ^String n ^long npos]
-  (cond (not (if-let [h @b/registered-dialect-hook] (h n) true)) (l/fail! st (str "dialect '" n "' is unknown") npos)
+  (cond (not (or (if-let [h @b/registered-dialect-hook] (h n) true) (contains? b/*dynamic-dialects* n)))
+        (l/fail! st (str "dialect '" n "' is unknown") npos)
         (not (resource-dialects n)) (l/fail! st (str "unexpected 'resource' section for dialect '" n "'"))))
 
 (defn- resource-key-check!

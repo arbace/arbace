@@ -11,6 +11,10 @@
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.asmprinter :as ap]
             [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.generic :as g]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.irdl :as irdl]
+            [arbace.mlir.diag :as d]
             [arbace.repr.mlir.dialects]))
 
 (defn- fn-section
@@ -316,6 +320,56 @@
             (if (= kind :type) (asm/parse-type-text (l/state "") text) (asm/parse-attribute-text (l/state "") text)))]
     (ap/standalone-text kind x)))
 
+;; queue 633, P7: mlir-opt's --irdl-file (arbace.repr.mlir.irdl), the pinned IRDL tests run as their RUN lines run them
+;; (`mlir-opt %s --irdl-file=%S/F.irdl.mlir -split-input-file -verify-diagnostics`): [test IRDL-file], each section read and
+;; verified with the file's dialects loaded, its diagnostics judged against its expected-* lines by arbace.mlir.diag
+(def ^:private ^:dynamic *mlir-test* "The pinned mlir/test directory, for the controls." nil)
+
+(def irdl-cases
+  [["Dialect/IRDL/test-type.mlir" "Dialect/IRDL/test-type.irdl.mlir"]
+   ["Dialect/IRDL/testd.mlir" "Dialect/IRDL/testd.irdl.mlir"]
+   ["Dialect/IRDL/cyclic-types.mlir" "Dialect/IRDL/cyclic-types.irdl.mlir"]
+   ["Dialect/IRDL/variadics.mlir" "Dialect/IRDL/variadics.irdl.mlir"]])
+
+;; [label test-for-its-IRDL-file text [line col message]]: the first diagnostic's place, which -verify-diagnostics does not judge
+;; (it checks lines): an op's location is its name's token (Parser.cpp:1529, 2085, 2181), never its first result's
+(def irdl-loc-cases
+  [["irdl loc: testd.eq with a result" "Dialect/IRDL/testd.mlir"
+    "func.func @f() {\n  %0 = \"testd.eq\"() : () -> i64\n  return\n}\n" [2 8 "expected 'i32' but got 'i64'"]]])
+
+(defn- irdl-loc-of
+  "An irdl-loc case's first diagnostic, [line col message] (nil when none)."
+  [dir [_ f text]]
+  (let [irf (second (first (filter #(= f (first %)) irdl-cases)))
+        ld (irdl/load-text (m/slurp-latin1 (str dir "/" irf)))]
+    (binding [b/*dynamic-dialects* (:dialects ld) b/*allow-unregistered-dialect* false]
+      (when-let [x (first (irdl/verify-ops (first (g/parse-section text))))]
+        (let [{:keys [line col]} (d/error-at text (:pos x) (:message x))] [line col (:message x)])))))
+
+(defn- irdl-judge
+  "The sections of the pinned test `f` (under `dir`) judged with the dialects of `irf` loaded: [sections failing-ids]."
+  [dir f irf]
+  (let [text (m/slurp-latin1 (str dir "/" f))
+        ld (irdl/load-text (m/slurp-latin1 (str dir "/" irf)))
+        _ (when (:error ld) (throw (ex-info (str irf ": " (pr-str (:error ld))) {})))
+        secs (:sections (m/split text "// -----"))
+        fails (vec (keep-indexed
+                     (fn [i [s e]]
+                       (let [sub (subs text s e)
+                             at (fn [sev pos msg] (d/error-at text (+ (long s) (long pos)) msg sev))
+                             em (binding [b/*dynamic-dialects* (:dialects ld) b/*allow-unregistered-dialect* false]
+                                  (try (let [[forms] (g/parse-section sub)]
+                                         (mapv #(at (:severity %) (:pos %) (:message %)) (irdl/verify-ops forms)))
+                                       (catch arbace.lang.ExceptionInfo ex
+                                         (let [x (ex-data ex)]
+                                           (if (:mlir/error x)
+                                             (into [(at :error (or (:at x) 0) (:mlir/error x))]
+                                                   (for [[p msg] (:mlir/notes x)] (at :note p msg)))
+                                             (throw ex))))))]
+                         (when-not (:ok (d/judge-section f text s e em)) (str f "#" i))))
+                     secs))]
+    [(count secs) fails]))
+
 (defn- case-of [l] (or (first (filter #(= l (first %)) section-cases)) (first (filter #(= l (first %)) error-cases))
                        (first (filter #(= l (first %)) standalone-cases))))
 
@@ -351,15 +405,22 @@
       :standalone-broken (let [c' (case-of subject) want (nth c' 3)
                                got (binding [ap/*broken* #{(:rule c)} asm/*broken* #{(:rule c)}] (standalone-of c'))]
                            (if (= got want) :same :differs))
+      ;; queue 633, P7: the pinned IRDL test SUBJECT judged with irdl's RULE broken, or with the IRDL file IRDL in place of its own:
+      ;; some section must fail
+      :irdl-loc-broken (let [c' (first (filter #(= subject (first %)) irdl-loc-cases))]
+                         (if (= (nth c' 3) (binding [irdl/*broken* #{(:rule c)}] (irdl-loc-of *mlir-test* c'))) :same :differs))
+      :irdl-broken (let [[f irf] (first (filter #(= subject (first %)) irdl-cases))
+                         [_ fails] (binding [irdl/*broken* (if (:rule c) #{(:rule c)} #{})]
+                                     (irdl-judge *mlir-test* f (or (:irdl c) irf)))]
+                     (if (empty? fails) :same :differs))
       :generic-edit (let [edited (.replaceFirst ^String swant ^String (java.util.regex.Pattern/quote (:from c))
                                                 (java.util.regex.Matcher/quoteReplacement (:to c)))
                           g (m/read-section edited)]
                       (when (= edited swant) (throw (ex-info (str "the edit " (pr-str (:from c)) " changes nothing") {})))
                       (if (= (asm/normalize (:forms g)) (asm/normalize (:forms (m/read-section st)))) :same :differs)))))
 
-(defn main
-  "The cases and the controls; exit 1 on a failure."
-  [_mlir-test-dir]
+(defn- main*
+  [mlir-test-dir]
   (let [fails (atom 0)
         ok (fn [label good? detail]
              (if good? (println (str "ok   " label))
@@ -379,8 +440,21 @@
     (doseq [[label _ _ want src :as c] standalone-cases]
       (let [got (try (standalone-of c) (catch Exception e (str "threw: " (.getMessage e))))]
         (ok (str label " = mlir-opt's, " src) (= want got) (str "got " (pr-str got) "\n     want " (pr-str want)))))
+    (doseq [[f irf] irdl-cases]
+      (let [[n fails] (try (irdl-judge mlir-test-dir f irf) (catch Exception e [0 [(str "threw: " (.getMessage e))]]))]
+        (ok (str "irdl: " f " --irdl-file=" irf ", " (- n (count fails)) " of " n " sections as -verify-diagnostics judges")
+            (and (pos? n) (empty? fails)) (pr-str fails))))
+    (doseq [[label _ _ want :as c] irdl-loc-cases]
+      (let [got (try (irdl-loc-of mlir-test-dir c) (catch Exception e (str "threw: " (.getMessage e))))]
+        (ok label (= want got) (str "got " (pr-str got) ", want " (pr-str want)))))
     (doseq [c (binding [*read-eval* false] (read-string (slurp "test/mlir/controls-ops-p.edn")))]
       (let [v (try (control-run c) (catch Exception e (str "threw: " (.getMessage e))))]
         (ok (str "control " (:id c) ": must differ") (= :differs v) (pr-str v))))
     (println (str "ops-test-p: " @fails " failing"))
     (when (pos? @fails) (System/exit 1))))
+
+(defn main
+  "The cases and the controls; exit 1 on a failure."
+  [mlir-test-dir]
+  (binding [*mlir-test* mlir-test-dir]
+    (main* mlir-test-dir)))
