@@ -52,11 +52,10 @@
 
 (defn ensure!
   "ModuleTranslation::getOpenMPBuilder: the builder made once per module (its configuration: no target device, the default
-  target address space the program's, the runtime calling convention C), its finalize() run after the module's functions."
+  target address space the program's, the runtime calling convention SPIR_FUNC on a SPIR-V triple, else C: runtime-cc), its
+  finalize() run after the module's functions."
   []
   (when-not (state)
-    (when (str/includes? (or (:triple @l/*m*) "") "spirv")
-      (orefuse "the OpenMP runtime calls of a SPIR-V module (the SPIR_FUNC calling convention)"))
     (swap! l/*m* (fn [m] (-> m (assoc :ompb {:srclocs {} :idents {} :fini-stack [] :outlines [] :last-unique 0})
                              (update :finalizers (fnil conj []) (fn [] (finalize!))))))))
 
@@ -79,6 +78,13 @@
         (swap! ir/*named-types* #(-> % (assoc sym {:body body :packed (boolean (:packed d))})
                                      (update :order (fnil conj []) sym)))))
     sym))
+
+(declare t-spirv?)
+
+(defn runtime-cc
+  "Config.getRuntimeCC(): spir_func on a SPIR-V triple (Triple::isSPIRV, ModuleTranslation.cpp:2457), else C (nil)."
+  []
+  (when (t-spirv?) "spir_func"))
 
 (defn rt-type
   "A runtime type of the table as an LLVM type: :ptr the default target address space's pointer, :fnptr the program's, :size
@@ -136,7 +142,7 @@
         (let [params (mapv rt-type (:params e))
               n (count params)
               rec {:kind :function :name nm :ret (rt-type (:ret e)) :params params :varargs (boolean (:varargs e))
-                   :linkage :external
+                   :linkage :external :cconv (runtime-cc)
                    :fn-attrs (ir/attr-sort (:fn-attrs e))
                    :ret-attrs (ir/attr-sort (add-attr-set [] (:ret-attrs e) false))
                    :param-attrs (vec (for [i (range n)] (ir/attr-sort (add-attr-set [] (nth (:param-attrs e) i []) true))))
@@ -150,8 +156,15 @@
           [v fty])))))
 
 (defn runtime-call!
-  "createRuntimeFunctionCall: the call of the runtime function `nm` (its table's type) with `args`, named `vname` (nil: none),
-  in the runtime calling convention."
+  "createRuntimeFunctionCall (OMPIRBuilder.cpp:842-848): the call of the runtime function `nm` (its table's type) with `args`,
+  named `vname` (nil: none), in the runtime calling convention (setCallingConv(Config.getRuntimeCC()))."
+  [nm args vname]
+  (let [[callee fty] (runtime-function! nm)]
+    (l/call-value! callee fty args (cond-> {:cconv (runtime-cc)} vname (assoc :name vname)))))
+
+(defn runtime-call-plain!
+  "IRBuilder::CreateCall of getOrCreateRuntimeFunctionPtr(`nm`) (the sites that do not call createRuntimeFunctionCall): the call
+  in the default calling convention (the declaration's own the runtime one), named `vname` (nil: none)."
   [nm args vname]
   (let [[callee fty] (runtime-function! nm)]
     (l/call-value! callee fty args (cond-> {} vname (assoc :name vname)))))
@@ -3321,7 +3334,7 @@
                 _ (cfg/restore-ip! [(cfg/block-containing outer-fn (:id call)) (:id call)])
                 _ (runtime-function! "__kmpc_omp_task_alloc")
                 tid (thread-id! ident)
-                _ (when-not nogroup? (runtime-call! "__kmpc_taskgroup" [ident tid] nil))
+                _ (when-not nogroup? (runtime-call-plain! "__kmpc_taskgroup" [ident tid] nil))
                 flags (ir/c-int 'i32 (if untied? 0 1))
                 flags (if final (or! (ir/c-int 'i32 2) flags) flags)
                 flags (if mergeable? (or! (ir/c-int 'i32 4) flags) flags)
@@ -3332,7 +3345,7 @@
                 sarg-rec (cfg/record-of (cfg/block-containing outer-fn (:id sarg)) (:id sarg))
                 _ (when-not (alloca-info sarg-rec) (fail "createTaskloop: the argument struct not an alloca"))
                 shareds-size (ir/c-int 'i64 (ir/alloc-size (:t (:alloca sarg-rec))))
-                td (runtime-call! "__kmpc_omp_task_alloc" [ident tid flags task-size shareds-size (ir/c-global 'ptr (:name @nf))] nil)
+                td (runtime-call-plain! "__kmpc_omp_task_alloc" [ident tid flags task-size shareds-size (ir/c-global 'ptr (:name @nf))] nil)
                 al (pointer-alignment outer-fn (inst-index outer-fn) td)
                 ts (load! 'ptr td nil)
                 _ (l/call-intrinsic! "memcpy" 'void [ts sarg shareds-size (ir/c-int 'i1 0)]
@@ -3344,9 +3357,9 @@
                 ifv (if if-cond (int-cast-named! if-cond 'i32 true nil) (ir/c-int 'i32 1))
                 gs (if grainsize (int-cast-named! grainsize 'i64 true nil) (ir/c-int 'i64 0))]
             ;; the control's broken rule :omp: nogroup 0 (__kmpc_taskloop's taskgroup again)
-            (runtime-call! "__kmpc_taskloop" [ident tid td ifv lbp ubp ldstep (ir/c-int 'i32 (if (ir/*broken* :omp) 0 1))
+            (runtime-call-plain! "__kmpc_taskloop" [ident tid td ifv lbp ubp ldstep (ir/c-int 'i32 (if (ir/*broken* :omp) 0 1))
                                               (ir/c-int 'i32 sched) gs dup-fn] nil)
-            (when-not nogroup? (runtime-call! "__kmpc_end_taskgroup" [ident tid] nil))
+            (when-not nogroup? (runtime-call-plain! "__kmpc_end_taskgroup" [ident tid] nil))
             (cfg/erase! (cfg/block-containing outer-fn (:id call)) (:id call))
             [lb64 ub64 step64]))]
     (binding [l/*fn* nf l/*cur-loc* nil]
@@ -3969,6 +3982,7 @@
 (defn- t-amdgpu? [] (boolean (#{"amdgcn" "r600"} (arch))))
 (defn- t-amdgcn? [] (= "amdgcn" (arch)))
 (defn- t-nvptx? [] (boolean (#{"nvptx" "nvptx64"} (arch))))
+(defn- t-spirv? "Triple::isSPIRV." [] (boolean (#{"spirv" "spirv32" "spirv64"} (arch))))
 (defn gpu? "OpenMPIRBuilderConfig::isGPU (omp.is_gpu)." [] (boolean (get-in @l/*m* [:omp :is-gpu])))
 
 (defn- update-nvptx-attr!
@@ -3998,10 +4012,10 @@
   (add-fn-attr! fnrec ["omp_target_num_teams" (str lb)]))
 
 (defn- default-wg-size
-  "getGridValue's GV_Default_WG_Size (hasGridValue: AMDGPU, NVPTX, SPIR-V): 256 on AMDGPU (wave 32 or 64), 128 on NVPTX;
-  nil for another triple."
+  "getGridValue's GV_Default_WG_Size (hasGridValue: AMDGPU, NVPTX, SPIR-V): 256 on AMDGPU (wave 32 or 64), 128 on NVPTX, 256
+  on SPIR-V (SPIRVGridValues); nil for another triple."
   []
-  (cond (t-amdgpu?) 256 (t-nvptx?) 128 :else nil))
+  (cond (t-amdgpu?) 256 (t-nvptx?) 128 (t-spirv?) 256 :else nil))
 
 (defn- emit-used!
   "emitUsed(Name, List): a new appending global of the list's pointers (named NAME, renamed when taken), section llvm.metadata."
@@ -4207,7 +4221,8 @@
       (when offload-entry?
         (swap! nf assoc :linkage :weak_odr :visibility :protected)
         (cond (t-amdgcn?) (swap! nf assoc :cconv "amdgpu_kernel")
-              (t-nvptx?) (swap! nf assoc :cconv "ptx_kernel"))
+              (t-nvptx?) (swap! nf assoc :cconv "ptx_kernel")
+              (t-spirv?) (swap! nf assoc :cconv "spir_kernel"))
         (register-target-region! entry-info (:name @nf) (:name @nf) 0))
       ip)
     (create-host-target! {:offload-entry? offload-entry? :alloca-ip alloca-ip :entry-info entry-info :default-attrs default-attrs
@@ -4626,12 +4641,13 @@
 
 (defn- grid-warp-size
   "getGridValue(T, Kernel)'s GV_Warp_Size: on AMDGPU 64 when the function's target-features hold +wavefrontsize64, else 32;
-  NVPTX's 32 (SPIR-V's refused with its runtime calls)."
+  NVPTX's 32; SPIR-V's 64 (SPIRVGridValues)."
   [fnrec]
   (cond (t-amdgpu?) (if (some #(and (vector? %) (= "target-features" (first %)) (str/includes? (str (second %)) "+wavefrontsize64"))
                               (:fn-attrs @fnrec))
                       64 32)
         (t-nvptx?) 32
+        (t-spirv?) 64
         :else (orefuse "a GPU reduction on a target with no grid values (getGridValue)")))
 
 (defn- warp-size ^long [] (long (or (:warp-size (state)) (fail "Config.getGridValue before setGridValue"))))
@@ -4785,7 +4801,8 @@
 
 (defn- gpu-fn!
   "Function::Create(void(PARAMS), internal, NAME, M) with the reduction's function attributes, its parameters noundef (and
-  `sext` ones signext), an entry block."
+  `sext` ones signext), an entry block. (The reduction, shuffle-and-reduce and inter-warp copy functions then take the runtime
+  calling convention, setCallingConv(Config.getRuntimeCC()); the list-global copy and reduce functions not.)"
   [nm params fattrs sext]
   (let [nf (internal-fn! nm params [] fattrs)]
     (swap! nf assoc :param-attrs (vec (for [i (range (count params))]
@@ -4798,7 +4815,7 @@
   (cast to the private and the original variable's types), loaded when by value, combined by the generator (stored back by
   value); ret void; the non-entry allocas hoisted to the entry."
   [reducer infos byref fattrs]
-  (let [nf (gpu-fn! (str reducer (platform-name ["omp" "reduction" "reduction_func"])) '[ptr ptr] fattrs #{})
+  (let [nf (doto (gpu-fn! (str reducer (platform-name ["omp" "reduction" "reduction_func"])) '[ptr ptr] fattrs #{}) (swap! assoc :cconv (runtime-cc)))
         [a0 a1] (:args @nf)
         rat (list 'array (count infos) 'ptr)]
     (binding [l/*fn* nf l/*insert* (first (:blocks @nf)) l/*insert-before* nil]
@@ -4835,7 +4852,7 @@
   condition holds (then, else, ifcont), the remote list copied back to the local one (ThreadCopy) when the algorithm is 1 and the
   lane at or past the offset."
   [infos rfn fattrs byref]
-  (let [nf (gpu-fn! "_omp_reduction_shuffle_and_reduce_func" '[ptr i16 i16 i16] fattrs #{1 2 3})
+  (let [nf (doto (gpu-fn! "_omp_reduction_shuffle_and_reduce_func" '[ptr i16 i16 i16] fattrs #{1 2 3}) (swap! assoc :cconv (runtime-cc)))
         entry (first (:blocks @nf))
         [rl-arg lane-arg off-arg algo-arg] (:args @nf)
         rat (list 'array (count infos) 'ptr)
@@ -4915,7 +4932,7 @@
   of its element into the transfer medium's slot of its warp (then, else, ifcont), a barrier, the active threads'
   (is_active_thread: below the number of warps) volatile load of their slot stored into their element."
   [infos fattrs byref]
-  (let [nf (gpu-fn! "_omp_reduction_inter_warp_copy_func" '[ptr i32] fattrs #{})
+  (let [nf (doto (gpu-fn! "_omp_reduction_inter_warp_copy_func" '[ptr i32] fattrs #{}) (swap! assoc :cconv (runtime-cc)))
         entry (first (:blocks @nf))
         [rl-arg nw-arg] (:args @nf)
         medium (transfer-medium!)
