@@ -150,7 +150,8 @@
   "The negative controls' switches of the simulated passes (test/mlir/controls-bytecode.edn; L8, 633-L18): :callback-group
   (-test-bytecode-roundtrip's writer callbacks of tests 1 and 7 write their entry in the test dialect's group, not
   builtin's), :no-version (tests 0 and 6 write no test dialect version of their own), :lazy-threshold (-test-lazy-loading
-  takes version 1 as kLazyLoading)."
+  takes version 1 as kLazyLoading: the writer's and the reader's, L11), :lazy-eager (L11: the pass's reader loads everything,
+  lazy loading asked and not done), :lazy-custom (L11: Operation::print in the custom form whatever the top verifies)."
   #{})
 
 (def ^:dynamic *ssa-names*
@@ -683,33 +684,98 @@
       (throw (ex-info "unsupported" {::unsupported (str "-pass-pipeline " v)})))
     (throw (ex-info "unsupported" {::unsupported (str "-pass-pipeline " v)}))))
 
+(defn- op-at
+  "The op of `top` at `path` ([region block op] ... from the top)."
+  [top path]
+  (reduce (fn [op [ri bi oi]]
+            (let [rg (nth (:regions (apply hash-map (drop 4 op))) ri)]
+              (nth (drop 3 (nth (rest rg) bi)) oi)))
+          top (partition 3 path)))
+
+(defn- path-of
+  "The path of the op whose form carries the reader's lazy cell `cell` (bytecode-read's op-form), nil when none."
+  [top cell]
+  (letfn [(walk [op path]
+            (if (identical? cell (:arbace.repr.mlir.bytecode-read/lazy (meta op)))
+              path
+              (first (keep-indexed
+                      (fn [ri rg]
+                        (first (keep-indexed
+                                (fn [bi blk]
+                                  (first (keep-indexed (fn [oi o] (when (and (seq? o) (= 'op (first o))) (walk o (conj path ri bi oi))))
+                                                       (drop 3 blk))))
+                                (rest rg))))
+                      (:regions (apply hash-map (drop 4 op)))))))]
+    (walk top [])))
+
+(defn- print-in-top
+  "Operation::print of the op at `path` of `top` with mlir-opt's default flags (AsmPrinter.cpp:4205-4219 at llvmorg-23.1.5;
+  this RUN line sets no printing option): an AsmState over its top-level ancestor (findParent, :4172-4186; the pass's `Block
+  block` holds the module, so the top is the module), which verifies it first and prints generic when it fails
+  (verifyOpAndAdjustFlags, :2094-2120: arbace.mlir.verify/first-failure, track M's, under the run's registry); every op has a
+  parent block, so printFullOpWithIndentAndLoc: no alias (initializeAliases is the top-level print's), indented from 0, no
+  location (no -mlir-print-debuginfo), the values and blocks named as the top's SSANameState names them
+  (asmprinter/rename over the top). No newline after."
+  ^String [top path]
+  (let [generic? (and (not (contains? *broken* :lazy-custom))
+                      (boolean ((requiring-resolve 'arbace.mlir.verify/first-failure) [top])))
+        opts {:generic? generic?}
+        top' (#'ap/norm-op (#'ap/strip-locs top))
+        [rtop comments] (ap/rename top' opts)
+        s (binding [asm/*verify-forms* [rtop]]
+            (#'ap/print-top* (op-at rtop path) (assoc opts :local-scope? true) comments nil nil))]
+    (subs s 0 (dec (count s)))))
+
 (defn lazy-loading
-  "The pass -test-lazy-loading on a section's forms (LazyLoadingPass::runOnOperation on the module): the module written at
-  `version` (-1 the default), read back by BytecodeReader with lazyLoad, the number of operations left to materialize
-  printed, then each materialized in turn and printed before and after. Ported as far as a bytecode below version 2
-  (kLazyLoading) takes it: the reader then loads everything (BytecodeReader.cpp:2034), `Has 0 ops to materialize`. From
-  version 2 the module itself (IsolatedFromAbove, its regions an IR section) is left to materialize and the pass prints
-  nested operations with their top-level ancestor's AsmState: refused (:pass-not-simulated). {:events :failed}."
+  "The pass -test-lazy-loading on a section's forms (LazyLoadingPass::runOnOperation on the module, test/lib/IR/
+  TestLazyLoading.cpp:30-96 at llvmorg-23.1.5): the module written at `version` (-1 the writer's default), read back by
+  BytecodeReader with lazyLoad, the callback taking every lazily loadable op in the order the reader meets it (toLoadOps)
+  and leaving it to materialize; `Has N ops to materialize` (getNumOpsToMaterialize); then each op in turn printed before and
+  after its materialization (print-in-top), whose own isolated ops join the list, with the count after each. Below version 2
+  (kLazyLoading) the reader loads everything (BytecodeReader.cpp:2034): `Has 0 ops to materialize`. {:events :failed}."
   [forms ^long version unreg ^String loc]
-  (let [v (if (neg? version) io/k-version version)]
-    (if (>= v (if (contains? *broken* :lazy-threshold) 1 io/k-lazy-loading))
-      (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading at bytecode version " v " (the materialization's prints)")}))
-      (let [w (write-bc forms nil {:version version})]
+  (let [w (write-bc forms nil (if (neg? version) {} {:version version}))]
+    (cond
+      (:refuse w) (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading: the writer refuses: " (:error w))}))
+      (:error w) {:events [[:err (str loc ": error: " (:error w) "\n")]
+                           [:err (str loc ": error: failed to write bytecode at version " version "\n")]]
+                  :failed true}
+      :else
+      (let [back (read-bc (:bytes w) {:allow-unregistered unreg :lazy true})]
         (cond
-          (:refuse w) (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading: the writer refuses: " (:error w))}))
-          (:error w) {:events [[:err (str loc ": error: " (:error w) "\n")]
-                               [:err (str loc ": error: failed to write bytecode at version " version "\n")]]
-                      :failed true}
+          (:refuse back) (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading: the reader refuses: " (:error back))}))
+          ;; the pass emits the error and returns, no failure signalled
+          (:error back) {:events [[:err (str "test-lazy-loading:0:0: error: " (:error back) "\n"
+                                             (when (:note back) (str "test-lazy-loading:0:0: note: " (:note back) "\n")))]
+                                  [:err (str loc ": error: failed to read bytecode\n")]]
+                         :failed false}
           :else
-          (let [back (read-bc (:bytes w) {:allow-unregistered unreg})]
-            (cond
-              (:refuse back) (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading: the reader refuses: " (:error back))}))
-              ;; the pass emits the error and returns, no failure signalled
-              (:error back) {:events [[:err (str "test-lazy-loading:0:0: error: " (:error back) "\n"
-                                                 (when (:note back) (str "test-lazy-loading:0:0: note: " (:note back) "\n")))]
-                                      [:err (str loc ": error: failed to read bytecode\n")]]
-                             :failed false}
-              :else {:events [[:outs "Has 0 ops to materialize\n"]] :failed false})))))))
+          (let [{:keys [ops render remaining materialize!] :as lz} (:lazy back)
+                events (java.util.ArrayList.)
+                out! (fn [^String x] (.add events [:outs x]))
+                n (fn [] (if lz (remaining) 0))
+                top-now (fn [] (first (filter #(and (seq? %) (= 'op (first %))) (render))))
+                print! (fn [cell] (let [top (top-now)
+                                        path (or (path-of top cell)
+                                                 (throw (ex-info "unsupported" {::unsupported "-test-lazy-loading: an op to materialize not found in the forms"})))]
+                                    (out! (print-in-top top path))))]
+            (out! (str "Has " (n) " ops to materialize\n"))
+            (when lz
+              (loop [i 0]
+                (when (< i (.size ^java.util.ArrayList ops))
+                  (let [cell (.get ^java.util.ArrayList ops i)]
+                    (out! "\n\nBefore Materializing...\n\n")
+                    (print! cell)
+                    (out! "\n\nMaterializing...\n\n")
+                    (try (materialize! cell)
+                         (catch arbace.lang.ExceptionInfo e
+                           ;; toLoad->emitError() << "failed to materialize" at the op's location: not modelled
+                           (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading: materialize fails: " (.getMessage e))}))))
+                    (print! cell)
+                    (out! "\n")
+                    (out! (str "Has " (n) " ops to materialize\n"))
+                    (recur (inc i))))))
+            {:events (vec events) :failed false}))))))
 
 (defn bytecode-roundtrip
   "The pass -test-bytecode-roundtrip on a section's forms (TestBytecodeRoundtripPass::runOnOperation on the module): test
