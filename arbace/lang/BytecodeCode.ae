@@ -109,12 +109,17 @@
   ;; when none is dead or the method has a subroutine)
   (field ^Object/1 dead)
   (field ^boolean liveDone)
+  ;; the method's return type char (\V when none: a lambda's), ireturn's narrowing
+  (field ^:public ^:final ^char rt)
 
   (constructor ^:public [this ^BytecodeClass bc ^BytecodeMember mm ^Compiler$CF$Meth meth]
     (set! (.-bc this) bc)
     (set! (.-mm this) mm)
     (set! (.-meth this) meth)
     (set! (.-code this) (if (some? mm) (.-code mm) nil))
+    (set! (.-rt this) (if (and (some? mm) (some? (.-desc mm)) (> (.indexOf (.-desc mm) ")") 0))
+                          (.charAt (.-desc mm) (unchecked-inc-int (.lastIndexOf (.-desc mm) ")")))
+                          \V))
     (set! (.-sites this) (new Object/1 (if (and (some? mm) (some? (.-code mm))) (alength (.-code mm)) 0))))
 
   ;; ---------------------------------------------------------------------------------------------
@@ -137,6 +142,15 @@
   ;; Arbace's own compiled code keeps), the others as box narrows them
   (method ^:public ^:static boxField [^char t ^long b]
     (BytecodeCode/box t (if (== t \Z) (bit-and b 1) b)))
+
+  ;; int return value v of a method of return type char t (ireturn: JVMS 6.5)
+  (method ^:public ^:static retNarrow ^long [^char t ^long v]
+    (switch t
+      \Z (bit-and v 1)
+      \B (unchecked-long (unchecked-byte v))
+      \C (unchecked-long (unchecked-char v))
+      \S (unchecked-long (unchecked-short v))
+      v))
 
   ;; object v as the slot value of type char t
   (method ^:public ^:static unbox ^long [^char t v]
@@ -503,7 +517,10 @@
                   (set! sp (unchecked-dec-int sp))
                   (set! pc (unchecked-add-int pc off)))
             ;; returns
-            (172 173) (do (set! (.-jl f) (aget s (unchecked-subtract-int sp (if (== op 172) 1 2)))) (return nil))
+            ;; ireturn: a boolean, byte, char or short method's int converted as by & 1, i2b, i2c or i2s (JVMS 6.5 ireturn, SE
+            ;; 9 onward, every class version, as HotSpot does)
+            172 (do (set! (.-jl f) (BytecodeCode/retNarrow rt (aget s (unchecked-dec-int sp)))) (return nil))
+            173 (do (set! (.-jl f) (aget s (unchecked-subtract-int sp 2))) (return nil))
             174 (do (set! (.-jd f) (unchecked-double (BytecodeCode/fval (aget s (unchecked-dec-int sp))))) (return nil))
             175 (do (set! (.-jd f) (BytecodeCode/dval (aget s (unchecked-subtract-int sp 2)))) (return nil))
             176 (return (aget r (unchecked-dec-int sp)))
