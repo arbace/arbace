@@ -259,3 +259,49 @@ Asked as decidables (the user: "Ask the decidables"):
   boot-level mutant (a printed unit's constant changed must change the transcript), beside the object-level controls
 
 (This entry was written on `kernel-k1-1207` against the journal before the reset; moved here unchanged at its merge into next, 2026-12-09, as the agenda planned.)
+
+## 2026-12-09: MLIR's row landed on next (ML11, the sixteenth row)
+
+The user's "keep going with 1-5", item 2. MLIR's row was built on the Mac (queue 633, branch `mlir2-1208` through 3280daa76 and its
+row branch `mac/mlir2-row` at bd8258eb7; the plan and every decision in doc/mlir/ROW.md, write-ahead). The landing followed ROW.md
+§7, on next:
+
+- `cb9ccfac8`: the merge of `mac/mlir2-row` bd8258eb7 (1,074 files; merge base with main 96df4a116; no conflict). It brings repr/mlir
+  (`arbace/repr/mlir{.ae,/}`), mliri and m2g (`arbace/mlir/`, `go/arbace/mliri{.ae,/}`), FileCheck (`arbace/filecheck{.ae,/}`,
+  `bin/filecheck`), `bin/repr-mlir`, the records `test/mlir/`, the REAP row in `test/reap/cells.edn`, the crop in
+  `test/crops/crops.edn`, the fragment `test/gate/crops/mlir.edn`, MLIR's paths in `bin/lib/version.bash`'s `arbace_crop_paths` (so
+  out of every key), N10's shared AOT cache `MAIN/.tmp/mliri-aot` with its rows in `test/gate/caches.edn`.
+- `7a4afac4f`: §7's steps 2, 3 and 7. The fragment spliced into `test/gate/steps.edn` by `gate.crops splice` (its groups, 13 steps,
+  the crop's entry and controls). The hand edits: `:budgets` `:crops` 12.0 to 12.5 with `:new-crops` `:mlir` and `:shares` `:mlir
+  0.5` (MLS20 (a): half a share, as LLVM IR's); `:crop-paths :mlir`; `:crop-pins` `:mlir` (`bin/repr-mlir corpus check`: the
+  llvm-project-23.1.5 tarball, C++'s pin too; checked, ok); `:tools` excludes MLIR's namespaces; the `reap` step's `:inputs` gain
+  `test/mlir/*.edn`, and with them `test/asm/*.edn` and `test/wasm/*.edn`, which the assembly and WebAssembly rows read and the
+  step did not declare; its summary names MLIR. `test/gate/subsets.ae`'s `crop-rotations` gains `mliri-aot` (633-D14), its subset
+  consistent (`bin/gate-subsets crops --check`: 108 of 295 programs a night, the essential AOT list kept). CLAUDE.md's REAP
+  paragraph: sixteen rows, 64 cells since ML11; MLIR's row described after the assembly rows' (its sources, levels, classes and its
+  thirteen steps by tier); `bin/crops-score`'s sixteen crops; `mliri` and `repr-mlir` in the crop paths' lists; `mlir-essential` in
+  the crops tier's merged steps. `test/docs/claude-md-test.bash`'s count controls and `test/gate/crops-test.bash`'s gated pins
+  follow. `test/crops/scores.edn` re-recorded: MLIR's maturity 0.9167 to 1.0 (its `:gate` item, the steps now gated).
+- `4797827e7`: the merge of `mac/mlir2-row-2` e6f44a606 (the Mac's follow-up head from bd8258eb7: 321789d57, `mlir2-1208`'s Q6 and
+  an import fix, no cell moved; d6f12a67a, M5; e6f44a606, the re-record). MLIR's read cell 16,254 / 5 / 122 to 16,569 / 5 / 2 (992
+  n/a), print 17,153 / 99 / 19 to 17,152 / 99 / 19 (538 n/a: nvvm-target-invalid#1 now rejected at the read). The one conflict,
+  `test/crops/scores.edn`, taken from the branch and re-recorded on the landed tree.
+
+The re-records and checks on `4797827e7` (§7 steps 5 and 6): `bin/reap --record` 64 of 64 cells checked, 0 with no check yet, 0
+problems (`test/reap/matrix.edn` unchanged against the branch's); `bin/crops-score --record` then `--judge --strict`: 16 crops, 0
+facts refuted, 0 problems, MLIR 0.9896 / 1.0 / 1.0 (0.9931 without by design). `make check-makefile`, `bin/markers-check`,
+`test/gate/gate-key-crops-test.bash`, `test/gate/caches-test.bash --coverage` (202 names), `test/gate/crops-test.bash`,
+`bin/records-check` (9 pairs, 0 problems) and `test/docs/claude-md-test.bash` pass. `bin/gate --plan` plans `mlir-essential` (never
+passed); `bin/gate --costs` knows `:mlir` (measuring, GTS222). Its exit 1 is the four oracle-tier steps in no crop
+(`j2g-edge-jvm`, `javac-edge-jvm`, `oracle-go-jvm`, `repr-java-suite-jvm`), the same on main. `bin/gate-subsets crops --check`
+finds LLVM's, C's dg and Scheme's subsets stale against their rule, also on main; left for their crops.
+
+The decisions the row stands on (ROW.md §5): 633-D9 (the readers), D10 (what the read and print cells read), D12 (the synthetic
+corpus in eval; translation and import out of the matrix), D14 (the essential chain and the rotation), D15 (mlir-runner's programs
+in eval through an adapter), D16 (L17's `:rejected` bytecode rows in the print cell) and D18 (where `synth eval --aot` runs), taken by
+the Mac's D and open to the user's revisit; the user's rulings D633-11 (a) and D633-13 (a) (2026-12-08) and 633-D19 (a) (this
+morning's entry); 633-D17, the oracle's records, recommended (b) and wired so at 9b3c69451 on the coordinator's word. The budget,
+measured on the Mac's loaded VM (ROW.md §4.1): `mlir-essential` 108.8 s, 1.88 GiB (the chain target 120 s); the nightly chain
+`mlir-full` 932.7 s warm against its half share's 864 s, over by 69 s, and 1,187.8 s after a change to m2g; GTS222 keeps MLIR
+"measuring" until each step has two passes here. The gate build at next's new `gate_key` (`7ba746101d6c14baf188`, moved by K1's repr/c
+and by this landing) is queued under the heavy lock for tonight's essential gate.

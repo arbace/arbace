@@ -1,6 +1,6 @@
 # Agenda
 
-Where the work stands, as of 2026-12-09, 08:00 UTC. This file is rewritten as things change. The history is in
+Where the work stands, as of 2026-12-09, 09:30 UTC. This file is rewritten as things change. The history is in
 [JOURNAL.md](JOURNAL.md) and in the journals at the tags (list at the end). The agenda before this rewrite (272 lines, as of
 2026-12-06) is at commit `e1b520659`: `git show e1b520659:doc/AGENDA.md`.
 
@@ -36,20 +36,21 @@ independence**: Clojure, Java, Go, C, C++, OCaml, Scheme, Haskell, Rust, LLVM IR
 WebAssembly. Their REAP cells: 60 of 60 at 100% (none by design, deferred or pending; n/a and budget classes outside the
 denominator, each on the user's ruling). The matrix's counts are in doc/FULL-SUPPORT-SURVEY.md, "REAP v4's divergences".
 
-Beyond the fifteen: MLIR's row (16 of 16 cells on the Mac's branch, lands after the tag), the class files crop (no row yet),
-JavaScript (surveyed).
+Beyond the fifteen: MLIR's row, landed on next on 2026-12-09 as the sixteenth (64 of 64 cells checked, 0 problems; MLIR at
+99.0 / 100 / 100, 99.3% without by design), the class files crop (no row yet), JavaScript (surveyed).
 
 ## Next, in rough order
 
 1. **After the tag (12-09).**
-   - `asm-ensure-1208` (`64857dacf`): `bin/repr-asm corpus ensure` checks the members, not just the stamp, and `extract` fails
-     on any pin's failed tar.
+   - Merged into next (2026-12-09): `asm-ensure-1208` (`b08765213`), kernel-demo K1's fixes (`347bfdf96`, its journal entry moved
+     into this journal), and MLIR's row (below). next is at a new `gate_key` (`7ba746101d6c14baf188`): its gate build is queued
+     under the heavy lock (`.tmp/runs/gate-build-next-7ba74610.log`), for tonight's essential gate.
    - The user: retire /root/alliin and /root/jdk26slim (main is pushed with the harvest).
-   - MLIR's row (ML11, `mac/mlir2-row`, doc/mlir/ROW.md §7's hand edits): lands as the sixteenth row, its gate fragment
-     `test/gate/crops/mlir.edn` spliced (13 steps), its budget measured on this host (the VM's `mlir-essential` 140 s against the
-     120 s chain target; `mlir-full` 919 s against its 864 s half share: 633-D14's fallbacks). Before it: N8 (the AOT digests hash
-     an absolute path). The user's oracle record: the pack `mlir-oracle-results-llvm-23.1.7` (`bin/oracle-records fetch`), its three
-     judges classed to 0 unclassed (P4, L9).
+   - MLIR's row (ML11): landed on next (`cb9ccfac8` the merge of `mac/mlir2-row` bd8258eb7, `7a4afac4f` doc/mlir/ROW.md §7's
+     splice and hand edits, `4797827e7` the follow-up `mac/mlir2-row-2` e6f44a606 with M5's read 16,569 / 5 / 2). Left: its budget
+     measured on this host (`mlir-essential` at its first pass tonight against the 120 s chain target; `mlir-full` 933 s on the VM
+     against its 864 s half share: 633-D14's fallbacks), L9 (the oracle judges classed) as a further head on `mac/mlir2-row-2`.
+     Outside MLIR, `bin/gate-subsets crops --check` finds LLVM's, C's dg and Scheme's subsets stale against their rule, on main too.
    - JO5's masked gate (jdk26u fully optional), the Ghidra re-judge, D628-2 (`new C<T>()` falls back to javac), MLS6 (the TableGen
      move, on the Mac).
    - RF14a phase 3: Rust's front compiled (branch `rf14a-compiled-front` 5790ad797, RF14A-NOTES.md): its build, then its time
