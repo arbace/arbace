@@ -9,6 +9,8 @@
   file) or P's own."
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.asmprinter :as ap]
+            [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.dialects]))
 
 (defn- fn-section
@@ -279,7 +281,43 @@
                                       "%0 = tosa.clamp %arg0 {min_val = 0.0 : f32, max_val = 1.0 : f32, nan_mode = SOMETIMES} : (tensor<4xf32>) -> tensor<4xf32>")
     "invalid nan_mode value: SOMETIMES"]])
 
-(defn- case-of [l] (or (first (filter #(= l (first %)) section-cases)) (first (filter #(= l (first %)) error-cases))))
+;; queue 633, P6: asmprinter/standalone-text (Attribute::print, Type::print: the bytecode writer's textual fallback, L9's
+;; :textual-print) against mlir-opt's print of the same attribute or type in the oracle's record (Homebrew's 23.1.7, the
+;; user's run; test/mlir/oracle-pin.edn), the case named: [label KIND TEXT EXPECTED CASE]
+(def standalone-cases
+  [["standalone loop_interleave" :attr "#llvm.loop_interleave<count = 1>" "#llvm.loop_interleave<count = 1 : i64>"
+    "Target/LLVMIR/loop-metadata.mlir#14 (c.out)"]
+   ["standalone select_object" :attr "#gpu.select_object<1>" "#gpu.select_object<1 : i64>" "Target/LLVMIR/gpu.mlir#1 (c.out)"]
+   ["standalone dl_spec index" :attr "#dlti.dl_spec<index = 32>" "#dlti.dl_spec<index = 32 : i64>"
+    "Target/LLVMIR/target-to-data-layout-no-init.mlir#0 (c.out)"]
+   ["standalone dl_spec entries" :attr
+    (str "#dlti.dl_spec<#dlti.dl_entry<\"dlti.endianness\", \"big\">, #dlti.dl_entry<\"dlti.alloca_memory_space\", 4 : ui32>, "
+         "#dlti.dl_entry<\"dlti.stack_alignment\", 128 : i32>, #dlti.dl_entry<\"dlti.mangling_mode\", \"e\">, "
+         "#dlti.dl_entry<\"dlti.legal_int_widths\", array<i32: 8, 16, 32, 64>>, #dlti.dl_entry<\"dlti.function_pointer_alignment\", "
+         "#dlti.function_pointer_alignment<32, function_dependent = true>>, #dlti.dl_entry<index, 64>, "
+         "#dlti.dl_entry<i64, dense<[64,128]> : vector<2xi64>>, #dlti.dl_entry<f80, dense<[128,256]> : vector<2xi64>>, "
+         "#dlti.dl_entry<!llvm.ptr, dense<[32,64,128]> : vector<3xi64>>, #dlti.dl_entry<!llvm.ptr<1>, dense<[32,32,32,16]> : vector<4xi64>>>")
+    (str "#dlti.dl_spec<\"dlti.endianness\" = \"big\", \"dlti.alloca_memory_space\" = 4 : ui32, \"dlti.stack_alignment\" = 128 : i32, "
+         "\"dlti.mangling_mode\" = \"e\", \"dlti.legal_int_widths\" = array<i32: 8, 16, 32, 64>, \"dlti.function_pointer_alignment\" = "
+         "#dlti.function_pointer_alignment<32, function_dependent = true>, index = 64 : i64, i64 = dense<[64, 128]> : vector<2xi64>, "
+         "f80 = dense<[128, 256]> : vector<2xi64>, !llvm.ptr = dense<[32, 64, 128]> : vector<3xi64>, !llvm.ptr<1> = "
+         "dense<[32, 32, 32, 16]> : vector<4xi64>>")
+    "Target/LLVMIR/data-layout.mlir#0 (c.out)"]
+   ["standalone complex.number" :attr "#complex.number<:f64 1.0, 0.0>" "#complex.number<:f64 1.000000e+00, 0.000000e+00> : complex<f64>"
+    "Dialect/Complex/attribute.mlir#0 (c.out)"]
+   ["standalone func ppc_fp128" :type "!llvm.func<ppc_fp128 ()>" "!llvm.func<!llvm.ppc_fp128 ()>" "Target/LLVMIR/llvmir-types.mlir#0 (g.out)"]
+   ["standalone func ptr struct" :type "!llvm.func<void (!llvm.ptr, !llvm.struct<(!ptr.ptr<#llvm.address_space<3>>)>)>"
+    "!llvm.func<void (ptr, struct<(!ptr.ptr<#llvm.address_space<3>>)>)>" "Dialect/LLVMIR/ptr.mlir#0 (g.out)"]])
+
+(defn- standalone-of
+  "A standalone case's print by asmprinter/standalone-text, read with the oracle's registry."
+  [[_ kind text]]
+  (let [x (binding [asm/*stock* true]
+            (if (= kind :type) (asm/parse-type-text (l/state "") text) (asm/parse-attribute-text (l/state "") text)))]
+    (ap/standalone-text kind x)))
+
+(defn- case-of [l] (or (first (filter #(= l (first %)) section-cases)) (first (filter #(= l (first %)) error-cases))
+                       (first (filter #(= l (first %)) standalone-cases))))
 
 (defn- control-run
   "A negative control (test/mlir/controls-ops-p.edn), by the cases' labels. Mode :forms: the subject's forms against the
@@ -309,6 +347,10 @@
                           (.put reg nm (assoc orig :print (fn [& _] nil)))
                           (if (= :pass (first (try (m/check-section st) (catch Exception e [:threw])))) :same :differs)
                           (finally (.put reg nm orig))))
+      ;; queue 633, P6: a standalone case printed with RULE broken (asmprinter's and asm's *broken*) against its expected print
+      :standalone-broken (let [c' (case-of subject) want (nth c' 3)
+                               got (binding [ap/*broken* #{(:rule c)} asm/*broken* #{(:rule c)}] (standalone-of c'))]
+                           (if (= got want) :same :differs))
       :generic-edit (let [edited (.replaceFirst ^String swant ^String (java.util.regex.Pattern/quote (:from c))
                                                 (java.util.regex.Matcher/quoteReplacement (:to c)))
                           g (m/read-section edited)]
@@ -334,6 +376,9 @@
     (doseq [[label text msg] error-cases]
       (let [r (m/read-section text)]
         (ok (str "error: " label) (and (:error r) (.contains ^String (:msg (:error r)) ^String msg)) (pr-str r))))
+    (doseq [[label _ _ want src :as c] standalone-cases]
+      (let [got (try (standalone-of c) (catch Exception e (str "threw: " (.getMessage e))))]
+        (ok (str label " = mlir-opt's, " src) (= want got) (str "got " (pr-str got) "\n     want " (pr-str want)))))
     (doseq [c (binding [*read-eval* false] (read-string (slurp "test/mlir/controls-ops-p.edn")))]
       (let [v (try (control-run c) (catch Exception e (str "threw: " (.getMessage e))))]
         (ok (str "control " (:id c) ": must differ") (= :differs v) (pr-str v))))
