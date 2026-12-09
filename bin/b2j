@@ -34,8 +34,22 @@ exe() {
   echo "$e"
 }
 
+# under an address-space cap (ulimit -v, bin/lib/limit.bash's ARBACE_MEM_GIB) the executable's mapping and the Go runtime's
+# reservations take most of it before the heap does (stage 0: an 803 MB file, VmSize 2.2 GB at start); the heap's soft limit
+# (GOMEMLIMIT) is then what the cap leaves, the GC working near it rather than mmap failing ("out of memory" at 1.1 GB in use
+# under 3 GiB with GOMEMLIMIT at 2304 MiB, arbace.classes.emit; doc/jvm/B2J.md, "Memory")
+memlimit() {
+  local e=$1 cap bin lim cur
+  cap=$(ulimit -v); [ "$cap" != unlimited ] || return 0
+  bin=$(( $(stat -c %s "$e") / 1048576 ))
+  lim=$(( cap / 1024 - bin - 1300 ))
+  [ $lim -ge 256 ] || return 0
+  cur=${GOMEMLIMIT:-}; cur=${cur%MiB}
+  if [ -z "$cur" ] || ! [ "$cur" -eq "$cur" ] 2>/dev/null || [ "$cur" -gt $lim ]; then export GOMEMLIMIT=${lim}MiB; fi
+}
+
 case "${1:-}" in
-  lift|run) e=$(exe); ARBACE_PATH=$root exec "$e" -m arbace.jvm.b2j "$@" ;;
+  lift|run) e=$(exe); memlimit "$e"; ARBACE_PATH=$root exec "$e" -m arbace.jvm.b2j "$@" ;;
   units) shift; e=$(exe); export B2J_EXE=$e; exec bash "$root/test/jvm/b2j/units.bash" "$@" ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

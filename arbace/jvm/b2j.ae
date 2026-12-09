@@ -59,7 +59,9 @@
   :method M :why S}."
   [c]
   (let [cls (:this (second c))]
-    (binding [code/*peers* (let [p code/*peers*] (fn [x] (if (= x cls) c (when p (p x)))))]
+    (binding [code/*peers* (let [p code/*peers*] (fn [x] (if (= x cls) c (when p (p x)))))
+              ;; a class neither lifted with it nor the world's: known only with its peers (lift-class alone knows none)
+              t/*absent?* (when code/*peers* code/absent?)]
       (try (let [_ (world-check c)
                  r (update (klass/lift-class c) :form code/realize)]
              (assoc r :data (try (attrs/class-data c) (catch Throwable _ nil))))
@@ -142,6 +144,34 @@
 
 (defonce ^:private counter (atom 0))
 
+;; the analyzed bodies (doc/jvm/B2J.md, "Memory"): the forms' interpreter keeps each class's compilation with it (Klass.info's
+;; :compile-set), each method's analyzed body in its declaration's state (:bodies) for build-method!, which reads it once; a lifted
+;; method is many statements (a variable a stack slot), and the analysis of one is about 4.6 KB of maps against the built
+;; nodes' 3.8 KB (a measured synthetic method of 20,000 statements: 171 MB, 79 MB without its analyzed body). b2j drops a
+;; method's analyzed body once it is built (eagerly at the definition, or on its first call through its builder).
+
+(defn- release-built!
+  "Drops the analyzed body of each built method of class n (Klass k) from its declaration's state."
+  [^String n ^arbace.lang.Compiler$CF$Klass k]
+  (when-let [st (some-> k .-info :compile-set (get n) :state)]
+    (let [built (for [[_ ^arbace.lang.Compiler$CF$Meth m] (concat (.-methods k) (.-ctors k))
+                      :when (some? (.-body m))]
+                  [(.-name m) (.-desc m)])]
+      (when (seq built)
+        (swap! st update :bodies #(apply dissoc % built))))))
+
+(defn- release-on-build!
+  "Each of class n's (Klass k) methods left to be built on its first call drops its analyzed body once built."
+  [^String n ^arbace.lang.Compiler$CF$Klass k]
+  (doseq [[_ ^arbace.lang.Compiler$CF$Meth m] (concat (.-methods k) (.-ctors k))
+          :when (and (nil? (.-body m)) (some? (.-builder m)))]
+    (let [^arbace.lang.IFn b (.-builder m)]
+      (set! (.-builder m)
+            (fn [mt]
+              (.invoke b mt)
+              (when-let [st (some-> k .-info :compile-set (get n) :state)]
+                (swap! st update :bodies dissoc [(.-name ^arbace.lang.Compiler$CF$Meth mt) (.-desc ^arbace.lang.Compiler$CF$Meth mt)])))))))
+
 (defn define-lifted
   "Defines lifted classes (lift-closure's, no refusal among them) in the Java forms' interpreter as one compilation:
   {internal-name Class}."
@@ -161,7 +191,7 @@
                                :when (symbol? x)
                                s (if (namespace x) [(namespace x) (name x)] [(name x)])
                                :when (and (str/includes? s "$") (str/includes? s ".") (not (str/starts-with? s ".")))]
-                           [(symbol s) (str/replace s "." "/")]))]
+                           (let [s (if (str/ends-with? s ".") (subs s 0 (dec (count s))) s)] [(symbol s) (str/replace s "." "/")])))]
       (swap! env/source-imports assoc (ns-name ns) names))
     (binding [*ns* ns]
       (refer (quote arbace.core))
@@ -188,6 +218,9 @@
               :let [k (get reg n) oc (classes (:outer info))]
               :when (and k oc)]
         (.outer host k oc (str (:simple info))))
+      (doseq [n (keys classes) :let [k (get reg n)] :when k]
+        (release-built! n k)
+        (release-on-build! n k))
       classes))))
 
 (defn- refusal-line [{:keys [refused class method why]}]
@@ -241,19 +274,65 @@
         s))))
 
 (defn- own?
-  "Whether loader l takes class n from its class path (child first: every class the path has but java.* and arbace.lang.*;
-  else those the world lacks)."
+  "Whether loader l takes class n from its class path (child first: every class the path has but java.* and arbace.lang.*
+  the world has; else those the world lacks: ClassLoader.loadClass's parent, then findClass, arbace.jvm.run's rule)."
   [^arbace.jvm.b2j.Loader l ^String n]
   (and (not (str/starts-with? n "[")) (some? (sym-of l n))
        (or (contains? (:defined @(state l)) n)
-           (if (.-childFirst l)
-             (not (or (str/starts-with? n "java/") (str/starts-with? n "arbace/lang/")))
+           (if (and (.-childFirst l) (not (or (str/starts-with? n "java/") (str/starts-with? n "arbace/lang/"))))
+             true
              ;; the world: a class of the executable, not one a loader defined (the verifier's, this run's lifted ones)
              (let [c (try (Class/forName (dotted n) false (.getParent l)) (catch Throwable _ nil))]
                (or (nil? c) (some? (arbace.lang.Bytecode/ofClass c))
                    (when-let [^arbace.lang.Compiler$CF$Klass k (get @interp/registry n)] (identical? (.-cls k) c))))))))
 
-(defn- peers-of [l] (fn [n] (when (own? l n) (let [s (sym-of l n)] (when (seq? s) s)))))
+(defn- missing-super
+  "The first supertype of class n (internal name) that loader l can neither define from its class path nor take from the
+  world, nil when there is none: such a class cannot be loaded (the JVM's NoClassDefFoundError naming that supertype, JVMS
+  5.3.5), so the classes that name it are lifted as if the world lacked it (doc/jvm/B2J.md, \"Classes the world lacks\")."
+  [l ^String n]
+  (let [st (state l)
+        memo (get-in @st [:missing n] ::unknown)]
+    (if (not= memo ::unknown)
+      memo
+      (let [r (loop [todo [n] seen #{}]
+                (when-let [x (peek todo)]
+                  (let [todo (pop todo)]
+                    (cond
+                      (contains? seen x) (recur todo seen)
+                      (and (own? l x) (seq? (sym-of l x)))
+                      (let [{:keys [super interfaces]} (second (sym-of l x))]
+                        (recur (into todo (remove nil? (cons super interfaces))) (conj seen x)))
+                      (try (Class/forName (dotted x) false (.getParent ^ClassLoader l)) true (catch Throwable _ false))
+                      (recur todo (conj seen x))
+                      :else x))))]
+        (swap! st assoc-in [:missing n] r)
+        r))))
+
+(defn- unloadable
+  "Why loader l cannot give class n (internal name) to the lifted code: its missing supertype's name (the whole class when the
+  class path and the world lack it), :refused for a class of the class path b2j does not lift (a superclass of the world the
+  Java forms cannot extend: world-check's refusal), nil when it can."
+  [l ^String n]
+  (or (missing-super l n)
+      (when (own? l n)
+        (let [st (state l)
+              memo (get-in @st [:unliftable n] ::unknown)]
+          (if (not= memo ::unknown)
+            memo
+            (let [r (loop [x n i 0]
+                      (when (< i 64)
+                        (let [s (sym-of l x)]
+                          (if (and (own? l x) (seq? s))
+                            (let [{:keys [super access]} (second s)]
+                              (when (and super (zero? (bit-and (long access) 0x0200)))
+                                (recur super (inc i))))
+                            (let [^Class w (try (Class/forName (dotted x) false (.getParent ^ClassLoader l)) (catch Throwable _ nil))]
+                              (when (and w (not= w Object) (not (.canExtend (interp/host) w))) :refused))))))]
+              (swap! st assoc-in [:unliftable n] r)
+              r))))))
+
+(defn- peers-of [l] (fn [n] (when (and (own? l n) (nil? (unloadable l n))) (let [s (sym-of l n)] (when (seq? s) s)))))
 
 (defn- nest-of
   "The nest of class n: its outermost class (InnerClasses' outer, EnclosingMethod's class, NestHost, while the class path has
@@ -304,7 +383,8 @@
                              (concat ns* (mapcat #(decl-names (sym-of l %)) ns*)))]
             (recur (into (pop todo) more) (into out (filter want ns*)))))
         (binding [klass/*decl-only* true
-                  code/*peers* (peers-of l)]
+                  code/*peers* (peers-of l)
+                  code/*missing-name* #(or (unloadable l %) %)]
           (into {} (keep (fn [n] (let [r (lift-symbolic (sym-of l n))] (when-not (:refused r) [n r])))) out))))))
 
 (defn- refuse-exit
@@ -317,7 +397,7 @@
 
 (defn- verify!
   "Class n of loader l through the executable's own loader and verifier (arbace.lang.Bytecode's define and link: JVMS 4.10,
-  5.3.5, 5.4.1), as the class files' run takes it: its LinkageError (VerifyError, ClassFormatError, ...) thrown as the JVM
+  5.3.5, 5.4.1), as the class files' run takes it: its VerifyError, ClassFormatError or own NoClassDefFoundError thrown as the JVM
   throws it, where the class is loaded; any other failure left to b2j's own checks."
   [^arbace.jvm.b2j.Loader l ^String n]
   (let [^arbace.jvm.run.Loader v (.-finder l)]
@@ -326,8 +406,72 @@
       (let [c (Class/forName (dotted n) false v)
             bc (arbace.lang.Bytecode/ofClass c)]
         (when (some? bc) (arbace.lang.Bytecode/link bc)))
-      (catch LinkageError e (throw e))
+      ;; its own rejection alone (a class the verifier loads that the executable cannot define is the executable's limit,
+      ;; arbace/asm/ClassTooLargeException's AbstractMethodError: not this class's error)
+      (catch VerifyError e (throw e))
+      (catch ClassFormatError e (throw e))
+      ;; this class's own (its file names another class: "C/C (wrong name: C50)")
+      (catch NoClassDefFoundError e (when (str/includes? (str (.getMessage e)) n) (throw e)))
       (catch Throwable _ nil))))
+
+;; the lifter's own world (doc/jvm/B2J.md, "The lifter's world"): b2j's lifter, the forms' analyzer and interpreter are the
+;; executable's namespaces, called through their vars; a lifted namespace (the frozen jar's arbace.core, arbace.core.protocols)
+;; rebinds those vars' roots to its lifted fns, whose classes the lifter would then need to define the classes they need. While
+;; the lifter runs, each var it found at its start takes back that root (the program's waits in loadClass, as the JVM's
+;; class loading is the VM's own), the program's put back after. Written in interop alone: the vars of arbace.core may be the
+;; program's when it starts.
+
+(def ^:private world-vars (object-array 0))
+(def ^:private world-roots (object-array 0))
+(def ^:private world-metas (object-array 0))
+
+(defn- snapshot-world!
+  "The executable's vars and their roots, once, before any class path's class is defined."
+  []
+  (when (zero? (alength ^objects world-vars))
+    (let [vs (vec (for [n (all-ns) v (vals (ns-interns n)) :when (.hasRoot ^arbace.lang.Var v)] v))]
+      (alter-var-root #'world-roots (constantly (object-array (map #(.getRawRoot ^arbace.lang.Var %) vs))))
+      (alter-var-root #'world-metas (constantly (object-array (map #(.meta ^arbace.lang.Var %) vs))))
+      (alter-var-root #'world-vars (constantly (object-array vs))))))
+
+(def ^:private in-lifter (java.lang.ThreadLocal.))
+
+(defn- in-world
+  "(f) with the executable's roots of its vars (nested calls run f alone)."
+  [^arbace.lang.IFn f]
+  ;; no fn of arbace.core here but those it inlines (nil?, identical?, aget, alength, <): the program may hold their vars
+  (if (nil? (.get ^java.lang.ThreadLocal in-lifter))
+    (let [^objects vs world-vars
+          ^objects ws world-roots
+          ^objects wm world-metas
+          n (alength vs)
+          ^objects cur (object-array n)
+          ^objects cm (object-array n)]
+      (loop [i 0]
+        (when (< i n)
+          (let [^arbace.lang.Var v (aget vs i)
+                r (.getRawRoot v)]
+            (aset cur i r)
+            (aset cm i (.meta v))
+            (when-not (identical? r (aget ws i)) (.bindRoot v (aget ws i)))
+            ;; its meta too: the program's initializer sets a var's meta before its macro flag (a macro's var then none)
+            (when-not (identical? (aget cm i) (aget wm i)) (.resetMeta v (aget wm i))))
+          (recur (unchecked-inc i))))
+      (.set ^java.lang.ThreadLocal in-lifter java.lang.Boolean/TRUE)
+      (try
+        (.invoke f)
+        (finally
+          (.set ^java.lang.ThreadLocal in-lifter nil)
+          ;; the program's roots back, but a var something set while the lifter ran keeps that root
+          (loop [i 0]
+            (when (< i n)
+              (let [^arbace.lang.Var v (aget vs i)]
+                (when-not (identical? (aget cur i) (aget ws i))
+                  (when (identical? (.getRawRoot v) (aget ws i)) (.bindRoot v (aget cur i))))
+                (when-not (identical? (aget cm i) (aget wm i))
+                  (when (identical? (.meta v) (aget wm i)) (.resetMeta v (aget cm i)))))
+              (recur (unchecked-inc i)))))))
+    (.invoke f)))
 
 (defn- lazy-bodies!
   "The bodies of the nest's classes (klasses: {internal-name Klass}) left to be built on their first call (those that name a
@@ -342,9 +486,11 @@
                          (let [^arbace.lang.IFn b (.-builder m)]
                            (set! (.-builder m)
                                  (fn [mt]
-                                   (doseq [t @names :when (not (contains? (:defined @(state l)) t))]
-                                     (try (.loadClass l (dotted t)) (catch ClassNotFoundException _ nil)))
-                                   (.invoke b mt))))))]]
+                                   (in-world
+                                     (fn []
+                                       (doseq [t @names :when (not (contains? (:defined @(state l)) t))]
+                                         (try (.loadClass l (dotted t)) (catch ClassNotFoundException _ nil)))
+                                       (.invoke b mt))))))))]]
     (doseq [[_ m] (concat (.-methods k) (.-ctors k))] (wrap m))
     (let [c (.-clinit k)]
       (when (instance? arbace.lang.Compiler$CF$CallI c) (wrap (.-m ^arbace.lang.Compiler$CF$CallI c))))))
@@ -371,7 +517,14 @@
             (nil? s) nil
             (map? s) (refuse-exit s)
             :else
-            (let [nest (nest-of l n)
+            (let [_ (let [t (:this (second s))]
+                      ;; a file of another class (JVMS 5.3.5): HotSpot's NoClassDefFoundError, before its supertypes
+                      (when (not= t n) (throw (arbace.lang.Bytecode/error 1 (str t " (wrong name: " n ")")))))
+                  _ (when-let [m (missing-super l n)]
+                      ;; a supertype nowhere: the JVM's NoClassDefFoundError naming it, where the class is loaded (JVMS 5.3.5)
+                      (throw (arbace.lang.Bytecode/error 1 m)))
+                  ;; its nestmates that cannot be loaded left to their own loads (the lifted code names them as missing)
+                  nest (set (remove #(and (not= % n) (unloadable l %)) (nest-of l n)))
                   ;; a class of the class path these name, loaded now (never one being loaded: a sibling then)
                   load (fn [names]
                          (doseq [t (distinct names)
@@ -394,13 +547,19 @@
                 (doseq [m nest] (verify! l m))
                 (load (mapcat #(map second (re-seq #"\[+L([^;\[\]]+);" (pr-str (sym-of l %)))) nest))
                 (or (get-in @st [:defined n])
-                    (let [lifted (binding [code/*peers* (peers-of l)]
+                    (let [lifted (binding [code/*peers* (peers-of l) code/*missing-name* #(or (unloadable l %) %)]
                                    (into {} (for [m nest] [m (lift-symbolic (sym-of l m))])))]
                       (when-let [r (some #(when (:refused %) %) (vals lifted))] (refuse-exit r))
                       (let [classes (binding [*defining* true] (define-lifted lifted (siblings l nest)))
                             reg @interp/registry]
                         (doseq [[m ^Class c] classes
                                 :let [^arbace.lang.Compiler$CF$Klass k (get reg m)]]
+                          ;; its defining loader l (Class.getClassLoader, as the loader's classes answer: the ns macro's
+                          ;; with-loading-context binds Compiler/LOADER to its loading fn's), for a namespace's classes alone (its
+                          ;; fns and __init): jrt then holds the class by its loader, not its registry, and stage 0's jrt finds an
+                          ;; array class by name (Class.forName of "[LC;") in its registry alone (doc/jvm/B2J.md, "Loading")
+                          (when (or (str/ends-with? m "__init") (.isAssignableFrom arbace.lang.Fn c))
+                            (arbace.lang.Compiler$CFGo/setDefiningLoader c l))
                           (arbace.lang.Compiler$CFGo/setInit c (fn [] (.init k) nil)))
                         (swap! st update :defined merge classes)
                         (doseq [[m c] classes] (.put (.-defined l) (dotted m) c))
@@ -412,12 +571,24 @@
                         (get classes n))))
                 (finally (swap! st update :loading #(reduce disj % nest))))))))))
 
-(set! arbace.jvm.b2j.Loader/definer (fn [l name] (let [c (define-on-demand l name)] (when (class? c) c))))
+(def ^:private heap-trace? (some? (System/getenv "B2J_HEAP")))
+
+(set! arbace.jvm.b2j.Loader/definer
+      (fn [l name]
+        (in-world
+          (fn []
+            (let [c (define-on-demand l name)]
+              ;; B2J_HEAP: the live heap after each load (a diagnosis of the lifted definitions' size, doc/jvm/B2J.md)
+              (when heap-trace?
+                (System/gc)
+                (let [r (Runtime/getRuntime)] (.println System/err (str "b2j: heap " name " " (quot (- (.totalMemory r) (.freeMemory r)) 1048576) " MB"))))
+              (when (class? c) c))))))
 
 (defn loader
   "A b2j Loader over class path cp (':'-separated, or a seq of entries), its parent the system class loader; child-first
   when asked. Its classes are lifted and defined as they are first loaded."
   ^arbace.jvm.b2j.Loader [cp & {:keys [child-first]}]
+  (snapshot-world!)
   (let [l (arbace.jvm.b2j.Loader. (ClassLoader/getSystemClassLoader) (run/loader (entries cp)))]
     (set! (.-childFirst l) (boolean child-first))
     l))
@@ -442,6 +613,30 @@
     (install! l)
     (run/run-main l main args)))
 
+(defn- jvm-load
+  "arbace.core/load as the JVM's RT.load takes it with class path cp's classes (doc/jvm/B2J.md, \"The namespace's parts\"):
+  the executable's RT.load reads sources alone (the .ae, .clj or .cljc it embeds or ARBACE_PATH holds), the JVM's the class
+  file PATH__init.class the class path holds. A part a namespace loads by a relative path (arbace.pprint's
+  (load \"pprint/cl_format\")) is the class path's, its class through loader l, when the class path holds it; a namespace
+  required (an absolute path) is the executable's when it has its source, else the class path's (arbace.classes.boot's
+  arbace.classes.shape, which the executable does not embed). orig: the executable's load."
+  [^arbace.jvm.b2j.Loader l ^arbace.lang.IFn orig]
+  (fn [& paths]
+    (doseq [^String p paths]
+      (let [part? (not (.startsWith p "/"))
+            base (if part?
+                   (let [^String rr (-> (name (ns-name *ns*)) (str/replace "-" "_") (str/replace "." "/"))]
+                     (str (subs rr 0 (max 0 (.lastIndexOf rr "/"))) "/" p))
+                   (subs p 1))
+            base (if (str/starts-with? base "/") (subs base 1) base)
+            has-class? (some? (.find l (str base "__init.class")))
+            has-source? (some (fn [ext] (when-let [^java.io.InputStream s (arbace.lang.RT/resourceAsStream nil (str base ext))]
+                                          (.close s) true))
+                              [".ae" ".clj" ".cljc"])]
+        (if (and has-class? (or part? (not has-source?)))
+          (Class/forName (str (str/replace base "/" ".") "__init") true l)
+          (.applyTo orig (list p)))))))
+
 (defn init-ns
   "The frozen jar's namespaces, as arbace.jvm.run/init-ns judges them: NS's __init class (and PRE's first) lifted from cp as
   the loader loads them, defined and initialized; the verdict the namespace's own (its initializer returns, and its public
@@ -451,6 +646,8 @@
         one-line #(str/replace (str %) #"\s*\n\s*" " ")
         cn #(str (str/replace (munge %) "/" ".") "__init")]
     (install! l)
+    ;; the namespace's parts and the namespaces it requires that the executable lacks: the class path's, as the JVM's RT.load
+    (let [^arbace.lang.Var lv #'arbace.core/load] (.bindRoot lv (jvm-load l (.getRawRoot lv))))
     (push-thread-bindings {arbace.lang.Compiler/LOADER l})
     (try
       (doseq [p pre] (Class/forName (cn p) true l))
