@@ -788,7 +788,7 @@ so (`; why: `): Homebrew's stock mlir-opt does not register these ops. The summa
 `:stock-reason` check and its control (another rejection, IR/invalid.mlir#3's parser error, must not claim it) are in
 test/mlir/controls-oracle-bytecode.edn.
 
-## 16. L9 (queue 633, 2026-12-08, worktree m2-l at mlir2-1208 d59b4c229 merged): the user's record judged
+## 16. L9 (queue 633, 2026-12-08 and 2026-12-09, worktree m2-l at mlir2-1208 d59b4c229, then 9b3c69451, merged): the user's record judged
 
 **The record.** It is the user's run of the bundle v2: Homebrew's mlir-opt 23.1.7 on Darwin arm64, 7,523 cases, pinned at a734cb112
 (test/mlir/oracle-pin.edn; since 633-G1 the pack `mlir-oracle-results-llvm-23.1.7` on oracle-packs). It is read in place. Each case's
@@ -856,7 +856,8 @@ in the writer where the pin's source says how, or classed.
     cases.
   - `:inherent-attr-of-another-kind` (deferred): Dialect/LLVMIR/inlining.mlir#2's `function_entry_count = 42 : i64`, which
     setInherentAttr's dyn_cast_or_null drops (LLVMOps.td:2042).
-  - `:props-below-v5` (L6): the native properties lost below version 5, MLIR's own b0 losses.
+  - `:props-below-v5` (by design, L6): the native properties lost below version 5. Each of its 73 rows is a case on which
+    mlir-opt's own read-back of its `b0` bytes differs from its print (below).
   - `:version-23.1.7` stays empty: no cause the record shows is a 23.1.7 difference. Every one is in the 23.1.5 sources.
 - test/mlir/divergences-bytecode.edn:
   - `:distinct-across-textual-entries` (by design): the text check's eight core-tier sections that now differ from their text
@@ -887,6 +888,17 @@ Two more are unread:
 
 The judge prints these counts in its summary ("MLIR's own round trip").
 
+**VCIX under the stock registry** (L9, after the resume; P5 does the same in asm's `*stock*`). mlir/lib/RegisterAllDialects.cpp:112-160
+at the pin, registerAllDialects' `registry.insert`, names neither the test dialect nor VCIX, so Homebrew's mlir-opt loads neither:
+- `bytecode-dialects/stock-absent-dialects` and `stock-registered-dialect?`: under `*stock*`, an op of VCIX is unregistered, as an
+  op of mlir/test/lib already was.
+- The judge's `:rejected` reason says why for such an op in a case without `--allow-unregistered-dialect`
+  (`stock-unloaded-op`): AsmParser/Parser.cpp:1541-1553, `operation being parsed with an unregistered dialect`. These are the
+  record's 17 VCIX cases, Target/LLVMIR/vcix-rv32.mlir and vcix-rv64.mlir, 51 rows counted apart.
+- The self-test's stub rejects such a case with the parser's words.
+- Check `_check/stock-reason-vcix`, and its control `_control/stock-reason-vcix-loaded` (`:vcix-registered`: VCIX taken as
+  loaded, so the reason must not claim the cause).
+
 **The judge's `--only RE`** (`oracle judge --bytecode --only RE`) judges the cases whose manifest id RE finds, held to their rows of
 the record alone, and refuses `--record`. **The non-self-test path is tested**: `oracle selftest`'s step h runs it on the pinned
 record when it is unpacked (`env.txt`'s `kind: oracle`), with `--only '^samples/'`. It goes through the pin's check, the work
@@ -916,14 +928,33 @@ alone and is skipped in the self-test. In the text check (test/mlir/controls-byt
 - `_control/row-index-switch-held-order`: the writer's `:region-order` must disagree with the printer's derivation.
 - `_check/row-distinct-across-entries`: loop-metadata.mlir#1 must fail, by design.
 
-**Measures** (2026-12-08, L8 and L9 together: the worktree m2-l at mlir2-1208 d59b4c229 merged; every process under the guard,
+**Measures** (2026-12-09, L8 and L9 together: the worktree m2-l at mlir2-1208 9b3c69451 merged; every process under the guard,
 `GOMEMLIMIT=2500MiB`):
 
 | check | result |
 |---|---|
-| the user's record (`oracle judge --bytecode`) | `bc-default` 5,370 pass, `bc-v5` 5,370, `bc-v0` 5,297; 14, 14 and 87 fail, all classed (73 `:props-below-v5`, 30 `:textual-print`, 6 `:distinct-across-textual-entries`, 3 `:inherent-attr-of-another-kind`, 3 `:unreadable-by-both`); 1,660 rejected and 479 not read in each run; 0 unclassed |
+| the user's record (`oracle judge --bytecode`) | `bc-default` 5,370 pass, `bc-v5` 5,370, `bc-v0` 5,297; 14, 14 and 87 fail, all classed (73 `:props-below-v5`, 30 `:textual-print`, 6 `:distinct-across-textual-entries`, 3 `:inherent-attr-of-another-kind`, 3 `:unreadable-by-both`); 1,654 rejected (45 a test op's custom form, 51 VCIX's) and 485 not read in each run; 0 unclassed |
 | text/core-tier | 6,610 of 6,619 pass, 8 by design (`:distinct-across-textual-entries`) and 1 `:rejected`; 304 sections with use-list orders in their bytes, 534 values ordered; every section's model equal to P3's, its regions in the text's order |
 | text/bytecode-tests | 74 of 74 at 6; versions 0-5 as recorded |
 | text/samples | 32 of 33 and 1 `:rejected` at 6; versions 0-5 as recorded |
 | run | 81 of 84 (68 at L7): the 13 `-test-bytecode-roundtrip` and `-test-lazy-loading` lines of L8 pass; 3 `:pass-not-simulated` |
 | mlirbc | 6 of 34, as before |
+
+**After the merge of mlir2-1208 9b3c69451** (at 55f5fb304, 2026-12-09): the plain judge said ok while every `:rejected` row's
+reason differed from the record (the merged `oracle/first-error` drops the case's path and `error: `), and six cases that expect
+errors went from `:rejected` to `:not-read`: the merged reader rejects them too (Dialect/LLVMIR/tbaa-invalid.mlir#2,
+IR/invalid-file-metadata.mlir #6 to #10). Both changes are recorded. The plain judge then held only a `:pass` to the record, so
+now it holds every row, result and reason (doc/mlir/ORACLE.md), with the self-test's step g2 as its control.
+
+**Proofs** (2026-12-09, the worktree m2-l at 55f5fb304 with L9's changes; every process under the guard, `GOMEMLIMIT=2500MiB`, one
+at a time):
+
+| check | result |
+|---|---|
+| `bin/repr-mlir oracle judge --bytecode --record` | exit 0, 251.32 s, peak 2,589,352 KiB; 22,569 rows, 0 unclassed, 43 control and check outcomes as they must (the VCIX pair among them); the record free of the Mac's paths |
+| `bin/repr-mlir bytecode check`, then `core-tier` | exit 0, 194.21 s together, peak 2,586,544 KiB; run 81 of 84, text 32 of 33 and 1 rejected, 74 of 74; the core tier 6,610 of 6,619 as recorded, 304 sections with use-list orders, 534 values; 436 outcomes as they must |
+| `bin/repr-mlir bytecode check --version V samples bytecode-tests`, V 0 to 5, then `bytecode roundtrip` | exit 0 (in 154.59 s with the packs and check-makefile, peak 2,190,908 KiB); `mlirbc` 6 of 34 |
+| `bin/repr-mlir oracle selftest` | exit 0, 363.31 s, peak 2,482,404 KiB; 80 outcomes as they must, among them step g2 (a changed row of the record reported), step h (the real record's path: `bc-default` 16 rows, 15 pass, ok) and the VCIX pair |
+| `bin/repr-mlir oracle selftest --full` | exit 0, 944.65 s, peak 2,590,524 KiB; `bc-default` 5,058 pass, 2 fail, 1,978 rejected (51 VCIX's), 485 not read, all classed |
+| `bin/repr-mlir oracle pack`, twice | equal bytes, unchanged by L9: v2 `f17ae3276b4ea44e0a331960be1eae40d1e8ebcfa7a4d4e144ad401e00d6cb33` (1,174,020 bytes), v1 `c1faa335ed97ba4b4a99eca90236a490deca67301bec3951573980f03c91c68a` (1,172,840 bytes) |
+| `make check-makefile` | exit 0 |

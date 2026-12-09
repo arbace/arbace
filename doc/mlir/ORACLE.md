@@ -285,7 +285,10 @@ cause. Since L9, `:broken`: a subject judged against its own bytes with switches
 the dialects (`*broken*`), each undoing one of L9's findings. It must fail, and a `:same` check of its subject must pass (13
 controls and 12 checks; the table is in doc/mlir/BYTECODE.md §16). The control and check whose subject expects errors run on the
 user's record alone: the stub writes no bytes for such a case. Rows go to `test/mlir/oracle-bytecode-results.edn` with `--record` (the real oracle's only; the
-self-test's are in `.tmp/mlir-oracle/selftest-bytecode/`), and a plain run compares with them as G's judge does. Without a record
+self-test's are in `.tmp/mlir-oracle/selftest-bytecode/`). A plain run holds every row to the record, its result and its reason
+(since L9, after the merge of mlir2-1208 9b3c69451 changed every rejected row's reason and the plain run still said ok: before,
+only a `:pass` that no longer passed and a row not recorded were problems). The self-test's step g2 is its control: one row of the
+self-test's record changed, the plain judge must report it. Without a record
 with bytecode runs it exits 3. `--only RE` (L9) judges the cases whose manifest id RE finds, held to their rows of the record
 alone. It refuses `--record`.
 
@@ -345,9 +348,9 @@ oracle-packs, 633-G1). `oracle judge --bytecode --record` wrote `test/mlir/oracl
 
 | run | pass | fail (classed) | rejected | not read |
 |---|---|---|---|---|
-| `bc-default` | 5,370 | 14 | 1,660 | 479 |
-| `bc-v5` | 5,370 | 14 | 1,660 | 479 |
-| `bc-v0` | 5,297 | 87 | 1,660 | 479 |
+| `bc-default` | 5,370 | 14 | 1,654 | 485 |
+| `bc-v5` | 5,370 | 14 | 1,654 | 485 |
+| `bc-v0` | 5,297 | 87 | 1,654 | 485 |
 
 The 115 failing rows by class:
 - `:props-below-v5`: 73.
@@ -357,7 +360,10 @@ The 115 failing rows by class:
 - `:unreadable-by-both`: 3.
 - None unclassed, and none in `:version-23.1.7`.
 
-45 `:rejected` rows (15 cases) write a test op in its custom form. MLIR's own round trip differs on 75 cases at `b0`, with 2 unread;
+Six cases that mlir-opt rejects (they expect errors) moved from rejected to not read with the merge of mlir2-1208 9b3c69451,
+whose reader now rejects them too: Dialect/LLVMIR/tbaa-invalid.mlir#2 and IR/invalid-file-metadata.mlir #6 to #10. Of the
+rejected rows, 45 (15 cases) write a test op in its custom form, and 51 (17 cases) write an op of VCIX, which the stock
+registry does not load, in a case without --allow-unregistered-dialect. MLIR's own round trip differs on 75 cases at `b0`, with 2 unread;
 on 2 at `b5` and `bd`, with 1 unread. Every control and check holds on the record: 41, the two whose subject expects errors among
 them.
 

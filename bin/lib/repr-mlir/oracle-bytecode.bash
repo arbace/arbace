@@ -12,7 +12,8 @@
 #   oracle_selftest_bytecode [--full]   the self-test's bytecode part (oracle selftest calls it after its run.sh part): run.sh of
 #       the bundle v2 under busybox sh with a stub mlir-opt that emits our own writer's bytes (the manifest's first 200 cases,
 #       Arbace's 16 samples and the controls' cases, run.sh's --cases; all 7,523 with --full), the 23.0 version refused, a timeout, the resume,
-#       --text-only, ingest and judge --bytecode --record with its controls, a changed byte caught. SELF-TEST everywhere. Then,
+#       --text-only, ingest and judge --bytecode --record with its controls, a changed byte caught, a changed row of the record
+#       reported by the plain judge (L9: rows held to the record byte for byte). SELF-TEST everywhere. Then,
 #       when the pinned record is unpacked (.tmp/mlir-oracle/results), the real record's path (not --self-test: the pin's check,
 #       the work directory, the rows, the judgment against test/mlir/oracle-bytecode-results.edn) on Arbace's samples, --only
 #       '^samples/' (L9: line 37's `[ -n "$self" ] && ...` had exited this path under set -e; the coordinator's fix).
@@ -57,7 +58,7 @@ oracle_judge_bytecode() {
 }
 
 oracle_selftest_bytecode() {
-  local full= st=$oracle_work/selftest-bytecode lim k tc args=() first rr b n
+  local full= st=$oracle_work/selftest-bytecode lim k tc args=() first rr b n stale_rc
   [ "${1:-}" = --full ] && full=1
   [ -d "$oracle_work/bundle-v2/mlir-oracle" ] || { echo "repr-mlir oracle selftest: the bundle v2 is not staged (oracle pack first)" >&2; return 1; }
   rm -rf "${st:?}"; mkdir -p "$st/stub" "$st/data"
@@ -157,6 +158,16 @@ STUB
     echo "check: one byte (40) of the record's $k.bd.out changed: its row fails, as it must ($(grep -o 'write: bytes differ at [^;"]*' "$st/flip-rows.edn" | head -1))"
   else
     echo "FAIL: samples/oracle-samples.mlir#1 does not pass at bc-default in the self-test"; return 1
+  fi
+  # g2. (L9) a row of the record changed (its reason): the plain judge must report it (rows held to the record byte for byte)
+  cp "$st/oracle-bytecode-results.edn" "$st/record.bak"
+  sed -i 's|^\["bc-default/samples/oracle-samples.mlir#1" :pass ""\]$|["bc-default/samples/oracle-samples.mlir#1" :pass "stale"]|' "$st/oracle-bytecode-results.edn"
+  oracle_judge_bytecode --bytecode --self-test --only '^samples/oracle-samples\.mlir#1$' > "$st/stale.txt" 2>&1 && stale_rc=0 || stale_rc=$?
+  cp "$st/record.bak" "$st/oracle-bytecode-results.edn"
+  if [ "$stale_rc" -ne 0 ] && grep -q '^FAIL: differs from the record: bc-default/samples/oracle-samples.mlir#1: ' "$st/stale.txt"; then
+    echo "check: a row of the record changed (bc-default/samples/oracle-samples.mlir#1's reason): the plain judge reports it, as it must"
+  else
+    echo "FAIL: a changed row of the record was not reported: $(tail -2 "$st/stale.txt")"; return 1
   fi
   # h. the real record's path (not the self-test's) on Arbace's samples, when the pinned record is unpacked
   if [ -f "$oracle_work/results/env.txt" ] && grep -q '^kind: oracle' "$oracle_work/results/env.txt"; then
