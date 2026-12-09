@@ -443,7 +443,8 @@ code. Three kinds of things live here:
   `parseMacroLikeBody` (a block's body as text, nested blocks counted), `amd64/att.ae` `X86AsmParser.cpp`'s AT&T operand
   grammar (`ParseOperand`, `ParseMemOperand`, the AVX-512 decorations); no code is copied (LICENSE.md); evaluated from
   the checkout.
-- `asm/tablegen.ae` and `asm/amd64/` (`arbace.asm.tablegen`, `arbace.asm.amd64.gen`, `.asm`, `.check`; AX2, doc/asm/AMD64.md,
+- `tablegen.ae` (`asm/tablegen.ae`, `arbace.asm.tablegen`, until MLS6 (a), doc/mlir/MLIR-SURVEY.md: shared since by the asm and
+  MLIR crops) and `asm/amd64/` (`arbace.tablegen`, `arbace.asm.amd64.gen`, `.asm`, `.check`; AX2, doc/asm/AMD64.md,
   doc/asm/AMD64-SURVEY.md, "As built: AX2 (first slice)"): written by hand on 2026-11-10 after the same llvm-project tarball:
   `tablegen.ae` TableGen's language (`llvm/lib/TableGen/TGLexer.cpp`, `TGParser.cpp`, `Record.cpp`, `llvm/docs/TableGen/ProgRef.rst`),
   `amd64/gen.ae` `llvm/utils/TableGen/AsmMatcherEmitter.cpp` (`tokenizeAsmString`, `buildRegisterClasses`, `getOperandClass`,
@@ -505,7 +506,7 @@ code. Three kinds of things live here:
   (LICENSE.md); evaluated from the checkout.
 - `asm/arm64/gen.ae` and `repr/asm/arm64/lenc.ae` (`arbace.asm.arm64.gen`, `arbace.repr.asm.arm64.lenc`; AR2's second slice,
   2026-11-10, doc/asm/ARM64-SURVEY.md, "As built: AR2 (second slice)"): the generator of `asm/arm64/table.edn` (outside `arbace/`:
-  data) from the same llvm-project tarball's `llvm/lib/Target/AArch64/*.td` (read by `asm/tablegen.ae`, to which `!switch`, `!match`
+  data) from the same llvm-project tarball's `llvm/lib/Target/AArch64/*.td` (read by `tablegen.ae`, to which `!switch`, `!match`
   and `!sort` were added after `llvm/docs/TableGen/ProgRef.rst`), reading `Inst` as `llvm/utils/TableGen/CodeEmitterGen.cpp` does and
   `AsmParser/AArch64AsmParser.cpp`'s showMatchError and ExtensionDefs as text; the matcher and encoder after `AArch64AsmParser.cpp`
   (parseSysAlias, parseSyspAlias, setRequiredFeatureString, MatchAndEmitInstruction's twiddles and messages, validateInstruction's
@@ -515,7 +516,7 @@ code. Three kinds of things live here:
   the checkout.
 - `asm/riscv64/gen.ae` (`arbace.asm.riscv64.gen`; RV2, 2026-12-02, doc/asm/RISCV64-SURVEY.md, "As built: RV2"): the generator of
   `asm/riscv64/table.edn` (outside `arbace/`: data) from the same llvm-project tarball's `llvm/lib/Target/RISCV/*.td` (read by
-  `asm/tablegen.ae`, to which `let append`/`let prepend`, `!range`'s step, a dropped record's fields never made, and TGParser's
+  `tablegen.ae`, to which `let append`/`let prepend`, `!range`'s step, a dropped record's fields never made, and TGParser's
   resolution of an identifier where it is written (a class's or def's own body fields invisible to its superclasses' arguments, every
   field to a template argument's default) were added after `llvm/lib/TableGen/TGParser.cpp` and `llvm/docs/TableGen/ProgRef.rst`),
   reading `Inst` as `llvm/utils/TableGen/CodeEmitterGen.cpp` does, over Inst's width (16, 32 or 48 bits); written by hand; no code
@@ -622,7 +623,8 @@ of `lang/Compiler.ae` and of the Java forms compiler (`classes/emit.ae` ...), `l
 `lang/DynamicClassLoader.ae` and `lang/Intrinsics.ae` left main on 2026-10-12 with the JVM build
 (doc/STANDALONE-NOTES.md, S4: the JVM removed); they remain on the branch `arbace-for-java-26`,
 whose `doc/ARBACE.md` records ASM's origin (below). Since 2026-11-10 `asm/` holds another thing, the assembly crop's assembler
-(`arbace.asm.tablegen`, `arbace.asm.amd64.*`, `arbace.asm.elf`, `arbace.asm.link`, above, under LLVM's licence), nothing of ASM. The namespaces `genclass.ae`,
+(`arbace.asm.amd64.*`, `arbace.asm.elf`, `arbace.asm.link`, above, under LLVM's licence; its TableGen, `arbace.asm.tablegen` until
+MLS6 (a), is `arbace.tablegen` since), nothing of ASM. The namespaces `genclass.ae`,
 `core_proxy.ae`, `reflect/java.ae`, `main.ae` and `core/server.ae` took the Go build's variants
 then (they were under `lang/go/ns/`, since merged). Since 2026-11-06 (CDR3) `genclass.ae` holds again Clojure's
 `generate-class` (clojure/clojure `src/clj/clojure/genclass.clj` at `98d735fab02f`, the same origin
