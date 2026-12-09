@@ -698,8 +698,71 @@
                     ": give each a class of :classes (or a new one) by hand, then judge again")))
     (count @left))))
 
+(defn reprint
+  "bin/repr-c reprint (kernel-demo K1): each of `files` (paths, relative to the current directory or absolute) read once in mode
+  :full under the file configuration of `opts` (bin/repr-c read's: --std S and the options), printed back in both modes from
+  those forms: DIR/NAME.full.c (the :full print) only when it is not the original byte for byte, DIR/NAME.lines.c (the :lines
+  print, cemit's spelling), and with `reread` the :lines print read again, its forms against the read's (level 1, :c/text
+  aside). One line a file on the standard output as it ends: NAME, read (ok, error, refused:CLASS, crash), full (equal, differ,
+  -), lines (written, print-crash, -), level 1 (equal, differ, reread-error, ..., - without `reread`), seconds, the first error
+  or difference. Exit status 0 when every file reads, prints :full byte for byte and (with `reread`) rereads equal."
+  [host-dir opts files ^String dir reread]
+  (let [h (host/load-host host-dir)
+        fc (host/file-config opts "gnu23")
+        bad (atom 0)
+        out (fn [& xs] (println (str/join "\t" (map #(one-line (str %)) xs))) (flush))]
+    (.mkdirs (java.io.File. dir))
+    (doseq [^String f files]
+      (let [t0 (System/nanoTime)
+            secs #(format "%.1f" (/ (- (System/nanoTime) t0) 1e9))
+            nm (let [i (.lastIndexOf f "/")] (if (neg? i) f (subs f (inc i))))
+            rd (binding [arbace.repr.c/*asm-units* true]
+                 (try (rc/read-c (host/config h fc ".") fc f true) (catch Throwable x {:crash (str x)})))]
+        (cond
+          (:crash rd) (do (swap! bad inc) (out nm "crash" "-" "-" "-" (secs) (:crash rd)))
+          (:error rd) (do (swap! bad inc) (out nm "error" "-" "-" "-" (secs) (first (:error rd))))
+          (:refused rd) (do (swap! bad inc) (out nm (str "refused:" (name (:refused rd))) "-" "-" "-" (secs) (:message rd)))
+          :else
+          (let [ff (:file-form rd)
+                forms (:forms rd)
+                orig (lex/read-bytes f)
+                full (.getBytes ^String (rc/print-c ff forms) "ISO-8859-1")
+                l2 (level2 orig full)
+                _ (when (= l2 "differ") (spit-bytes (str dir "/" nm ".full.c") full))
+                ;; the :lines print of the same forms: the file form without :positions :full
+                ff-lines (let [v (vec ff) i (.indexOf ^java.util.List v :positions)]
+                           (if (neg? i) ff (apply list (concat (subvec v 0 i) (subvec v (+ i 2))))))
+                lines (try (rc/print-c ff-lines forms) (catch Throwable x (str "\u0000" x)))
+                lpath (str dir "/" nm ".lines.c")
+                lw (if (.startsWith ^String lines "\u0000") "print-crash" (do (spit-bytes lpath (.getBytes ^String lines "UTF-8")) "written"))
+                [l1 detail] (cond
+                              (not reread) ["-" nil]
+                              (not= lw "written") ["-" nil]
+                              :else
+                              (let [rd2 (binding [arbace.repr.c/*asm-units* true]
+                                          (try (rc/read-c (host/config h fc ".") fc lpath false) (catch Throwable x {:crash (str x)})))
+                                    text (fn [fs] (str/join "\n" (map #(layout/form-str (strip (vary-meta % dissoc :c/text))) fs)))]
+                                (cond
+                                  (:crash rd2) ["reread-crash" (:crash rd2)]
+                                  (:error rd2) ["reread-error" (first (:error rd2))]
+                                  (:refused rd2) ["reread-refused" (:message rd2)]
+                                  :else (level1 (text forms) (map str (keys (:units rd))) (text (:forms rd2)) (map str (keys (:units rd2)))))))]
+            (when-not (and (= l2 "equal") (= lw "written") (#{"equal" "-"} l1)) (swap! bad inc))
+            (out nm "ok" l2 lw l1 (secs) (or detail (when (= lw "print-crash") (subs lines 1)) ""))))))
+    (if (pos? @bad) 1 0)))
+
 (defn -main [cmd & args]
   (case cmd
+    "reprint" (let [[host-dir & as] args
+                    [opts files flags] (loop [as (seq as) out [] fl {}]
+                                         (if as
+                                           (let [a (first as)]
+                                             (cond (= a "--std") (recur (nnext as) (conj out (str "-std=" (second as))) fl)
+                                                   (= a "-o") (recur (nnext as) out (assoc fl :out (second as)))
+                                                   (= a "--reread") (recur (next as) out (assoc fl :reread true))
+                                                   :else (recur (next as) (conj out a) fl)))
+                                           (let [[o fs] (split-with #(.startsWith ^String % "-") out)] [(vec o) (vec fs) fl])))]
+                (System/exit (reprint host-dir opts files (or (:out flags) ".") (:reread flags))))
     "forms" (let [[work & ids] args] (doseq [id ids] (forms work id)) (shutdown-agents))
     ("judge" "judge-recorded")
     (let [[work & ids] (if (= cmd "judge") args (cons (first args) (drop 2 args)))

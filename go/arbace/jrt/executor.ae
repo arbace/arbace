@@ -273,9 +273,9 @@ toString and the protected reducePermits Impl_s).\n"
 (go/type Semaphore
   "Semaphore is java.util.concurrent.Semaphore, as the locks are: the permits under mu
 (they may be negative, as Java's); a thread that must wait takes the gate, which every release
-opens, and tries again. waiting counts the threads waiting (getQueueLength). Fairness is not
-kept (a fair semaphore behaves as a non-fair one), as for ReentrantLock.\n"
-  (struct Object ^{:tag sync/Mutex} mu ^int32 permits ^int32 waiting ^gate g ^bool fair))
+opens, and tries again. queued holds the threads waiting (getQueueLength; JB5: getQueuedThreads, locks.ae's
+dropThread). Fairness is not kept (a fair semaphore behaves as a non-fair one), as for ReentrantLock.\n"
+  (struct Object ^{:tag sync/Mutex} mu ^int32 permits ^{:tag (slice (* Thread))} queued ^gate g ^bool fair))
 
 (go/var Semaphore_class
   (Define (addr (lit ClassInfo :Name "java.util.concurrent.Semaphore" :Kind KindClass
@@ -336,11 +336,11 @@ status set, as Java's.\n"
       (.Unlock (.-mu s))
       (return true))
     (let [ch (.wait (addr (.-g s)))]
-      (inc! (.-waiting s))
+      (set! (.-queued s) (append (.-queued s) me))
       (.Unlock (.-mu s))
       (let [w (block ch me interruptible deadline)]
         (.Lock (.-mu s))
-        (dec! (.-waiting s))
+        (set! (.-queued s) (dropThread (.-queued s) me))
         (switch w
           (case [wokenInterrupted] (.Unlock (.-mu s)) (panic (InterruptedException_New)))
           (case [wokenTimeout] (.Unlock (.-mu s)) (return false)))))))
@@ -411,7 +411,12 @@ zero or less tries once.\n"
 (go/method GetQueueLength__I ^int32 [^{:tag (* Semaphore)} s]
   (.Lock (.-mu s))
   (defer (.Unlock (.-mu s)))
-  (.-waiting s))
+  (conv int32 (len (.-queued s))))
+(go/method queuedThreads "queuedThreads are the threads waiting for permits (getQueuedThreads' elements; JB5).\n"
+  ^{:tag (slice Thread_I)} [^{:tag (* Semaphore)} s]
+  (.Lock (.-mu s))
+  (defer (.Unlock (.-mu s)))
+  (threadsOf (.-queued s)))
 
 (go/method Impl_ToString__String ^{:tag (* String)} [^{:tag (* Semaphore)} s ^Semaphore_I this]
   (Concat (Object_toString this) (Str (+ "[Permits = " (strconv/FormatInt (conv int64 (.AvailablePermits__I s)) 10) "]"))))

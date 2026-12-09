@@ -4807,8 +4807,8 @@ and std's generic bodies that the five samples instantiate.
   (core-check's `run-module` under `*only-key?*`, closures with their parent). The bodies are written as core-export's entries
   with `:judge :instance` into `.tmp/rust-front/CRATE/native-CRATE-rsi.edn`, with a `.tsv` holding a line per key.
   - core's traits' associated constants come from core's own sources (`core-consts`, `LIB_CORE_CONSTS`, default
-    `mem/mod.rs`). std's interface writes none of them, and the bodies name them (`T::IS_ZST`, `<T as
-    SizedTypeProperties>::LAYOUT`).
+    `mem/mod.rs iter/traits/marker.rs`). std's interface writes none of them, and the bodies name them (`T::IS_ZST`, `<T as
+    SizedTypeProperties>::LAYOUT`, and through a bound's supertrait in_place_collect's `I::MERGE_BY`, 600e-87).
   - Each entry carries the native facts of the crate-private functions its body names (`:fns`, `box_new_uninit`). The run adds
     them to its interface, so their item types print.
 - **Judged at the instance, not against built MIR.** There is no built-MIR oracle of alloc or std (433-4 (a), a pack for the

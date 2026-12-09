@@ -180,9 +180,15 @@ as Catch does) in InvocationTargetException, as Method.invoke and Constructor.ne
     (when (not ok) (panic (ClassCast x Member_class)))
     v))
 
+;; JB5: Member's constants (javac inlines them; reflection reads them)
+(go/const
+  [^{:tag int32 :val 0 :doc "Member_PUBLIC is Member.PUBLIC: the public members, inherited ones included.\n"} Member_PUBLIC 0]
+  [^{:tag int32 :val 1 :doc "Member_DECLARED is Member.DECLARED: the declared members.\n"} Member_DECLARED 1])
+
 (go/type AccessibleObject_I
-  "AccessibleObject_I is java.lang.reflect.AccessibleObject's class interface.\n"
-  (interface Object_I
+  "AccessibleObject_I is java.lang.reflect.AccessibleObject's class interface, an AnnotatedElement (JB5: its annotation
+members, so that a call or a table's entry on an AccessibleObject reaches Method's, Constructor's and Field's).\n"
+  (interface Object_I AnnotatedElement
     (Self_AccessibleObject ^{:tag (* AccessibleObject)} [])
     (SetAccessible_Z__V [^bool flag])
     (TrySetAccessible__Z ^bool [])
@@ -224,9 +230,50 @@ with false after the elements before it.\n"
   "CanAccess_O__Z is AccessibleObject.canAccess: true (the tables hold accessible members).\n"
   ^bool [^{:tag (* AccessibleObject)} a ^any obj] true)
 (go/method IsAnnotationPresent_Class__Z
-  "IsAnnotationPresent_Class__Z: false for an AccessibleObject that is no Method, Constructor or
-Field (theirs: annotation.ae).\n"
-  ^bool [^{:tag (* AccessibleObject)} a ^{:tag (* Class)} c] false)
+  "IsAnnotationPresent_Class__Z is AccessibleObject.isAnnotationPresent (AnnotatedElement's default):
+getAnnotation(c) != null; for an AccessibleObject that is no Method, Constructor or Field (theirs: annotation.ae) its
+getAnnotation's AssertionError (JB5; false before).\n"
+  ^bool [^{:tag (* AccessibleObject)} a ^{:tag (* Class)} c]
+  (!= (.GetAnnotation_Class__Annotation a c) nil))
+
+;; JB5: AccessibleObject's own annotation members and constructor (jdk26u's AccessibleObject): Method, Constructor and
+;; Field define theirs (annotation.ae), so these are reached only by an AccessibleObject that is none of them, a
+;; subclass of the program's, where jdk26u's throw AssertionError("All subclasses should override this method") (the
+;; three that call another call this struct's, not a subclass's override: jrt's hand-written classes have no virtual
+;; dispatch of their own methods)
+
+(go/method Ctor "Ctor is AccessibleObject() (protected, deprecated): nothing (the flag false).\n"
+  [^{:tag (* AccessibleObject)} a ^AccessibleObject_I this])
+
+(go/func overrideMissing "overrideMissing is jdk26u's AccessibleObject's AssertionError for a member every subclass
+overrides.\n"
+  ^{:tag (* AssertionError)} []
+  (AssertionError_New_O (Str "All subclasses should override this method")))
+
+(go/method GetAnnotation_Class__Annotation "GetAnnotation_Class__Annotation is AccessibleObject.getAnnotation:
+AssertionError.\n"
+  ^Annotation [^{:tag (* AccessibleObject)} a ^{:tag (* Class)} c]
+  (panic (overrideMissing)))
+(go/method GetAnnotationsByType_Class__Annotation1 "GetAnnotationsByType_Class__Annotation1 is
+AccessibleObject.getAnnotationsByType: AssertionError.\n"
+  ^{:tag (* RefArray)} [^{:tag (* AccessibleObject)} a ^{:tag (* Class)} c]
+  (panic (overrideMissing)))
+(go/method GetDeclaredAnnotations__Annotation1 "GetDeclaredAnnotations__Annotation1 is
+AccessibleObject.getDeclaredAnnotations: AssertionError.\n"
+  ^{:tag (* RefArray)} [^{:tag (* AccessibleObject)} a]
+  (panic (overrideMissing)))
+(go/method GetAnnotations__Annotation1 "GetAnnotations__Annotation1 is AccessibleObject.getAnnotations:
+getDeclaredAnnotations().\n"
+  ^{:tag (* RefArray)} [^{:tag (* AccessibleObject)} a]
+  (.GetDeclaredAnnotations__Annotation1 a))
+(go/method GetDeclaredAnnotation_Class__Annotation "GetDeclaredAnnotation_Class__Annotation is
+AccessibleObject.getDeclaredAnnotation: getAnnotation(c) (only a class's annotations are inherited).\n"
+  ^Annotation [^{:tag (* AccessibleObject)} a ^{:tag (* Class)} c]
+  (.GetAnnotation_Class__Annotation a c))
+(go/method GetDeclaredAnnotationsByType_Class__Annotation1 "GetDeclaredAnnotationsByType_Class__Annotation1 is
+AccessibleObject.getDeclaredAnnotationsByType: getAnnotationsByType(c).\n"
+  ^{:tag (* RefArray)} [^{:tag (* AccessibleObject)} a ^{:tag (* Class)} c]
+  (.GetAnnotationsByType_Class__Annotation1 a c))
 
 (go/type Executable_I
   "Executable_I is java.lang.reflect.Executable's class interface (Method and Constructor), an
@@ -238,6 +285,10 @@ AnnotatedElement as AccessibleObject is (B2: TypeAnnotationParser passes an Exec
     (GetExceptionTypes__Class1 ^{:tag (* RefArray)} [])
     (IsVarArgs__Z ^bool [])
     (ToGenericString__String ^{:tag (* String)} [])
+    ;; JB5: Executable's abstract getParameterAnnotations and getTypeParameters, Method's and Constructor's
+    ;; (annotation.ae, classdata.ae), so that a call on an Executable reaches them
+    (GetParameterAnnotations__Annotation2 ^{:tag (* RefArray)} [])
+    (GetTypeParameters__TypeVariable1 ^{:tag (* RefArray)} [])
     ;; round 54: TypeAnnotationSupport's annotatedParameterTypes and annotatedExceptionTypes call them on an
     ;; Executable (Parameter.getAnnotatedType); Method's and Constructor's, classdata.ae
     (GetGenericParameterTypes__Type1 ^{:tag (* RefArray)} [])
@@ -984,6 +1035,95 @@ proxy's object, IllegalArgumentException \"not a proxy instance\" for another ob
     (when (== h nil) (return nil))
     (return (assert InvocationHandler h))))
 
+;; InvocationHandler.invokeDefault (queue 622, JB5, JBS52 (a)): jdk26u's Proxy.invokeDefault (java/lang/reflect/Proxy.java
+;; at baf63fb, invokeDefault and findProxyInterfaceOrElseThrow; Copyright (c) 1999, 2025, Oracle and/or its affiliates, GPL 2
+;; with the Classpath Exception: LICENSE.md) over a non-virtual invoker of the interface's default method in place of
+;; findSpecial's method handle: DefaultMethodFor, which j2g_dyn.go sets (an interpreted interface's method body, the
+;; Dyn's by key; a translated or jrt interface's default method, dynIfaceDefaults, what an Iface.super.m() of an
+;; interpreted class calls).
+
+(go/var ^{:tag (func [(* Method)] [(func [any (slice any)] [any])])
+          :doc "DefaultMethodFor is the non-virtual invoker of default method m (its interface's body run on the
+receiver, the converted arguments, the boxed result): set by arbace/lang's j2g_dyn.go, nil in a world without the
+evaluator; the invoker nil when the world has no body for it.\n"}
+  DefaultMethodFor)
+
+(go/func declaresPublic
+  "declaresPublic is the declaring class of c's public method of that name and parameters (Class.getMethod's,
+the most specific return type), nil when c has none.\n"
+  ^{:tag (* Class)} [^{:tag (* Class)} c ^string n ^{:tag (slice (* Class))} ps]
+  (let [^{:tag (* reflMember)} best nil
+        ms (.publicMethods c)]
+    (range [i e ms]
+      (when (and (== (.-Name (.-m e)) n) (sameParams (.-Params (.-m e)) ps))
+        (when (or (== best nil) (.assignableFrom (.-Return (.-m best)) (.-Return (.-m e))))
+          (set! best (addr (aget ms i))))))
+    (when (== best nil) (return nil))
+    (.-decl @best)))
+
+(go/func findProxyInterface
+  "findProxyInterface is jdk26u's Proxy.findProxyInterfaceOrElseThrow: the proxy interface of proxy class pc that
+declares m's default method directly or inherits it from m's declaring interface (breadth first through each proxy
+interface's superinterfaces, the resolved method of the proxy interface m's own), else IllegalArgumentException.\n"
+  ^{:tag (* Class)} [^{:tag (* Class)} pc ^{:tag (* Method)} m]
+  (let [decl (.-clazz m)
+        what (+ "\"" (.String (.ToString__String m)))]
+    (when (not (.IsInterface__Z decl))
+      (panic (IllegalArgumentException_New_String (Str (+ what "\" is not a method declared in the proxy class")))))
+    (let [ifs (.-Interfaces (.-info pc))]
+      (range [_ i ifs]
+        (when (== i decl) (return decl)))
+      (let [indirect false
+            visited (make (map (* Class) bool))]
+        (range [_ pi ifs]
+          (aset visited pi true)
+          (let [deque (lit (slice (* Class)) pi)]
+            (while (> (len deque) 0)
+              (let [c (aget deque 0)]
+                (set! deque (subslice deque 1))
+                (if (== c decl)
+                  (do (when (== (declaresPublic pi (.-Name (.-info m)) (.-params m)) decl)
+                        (return pi))
+                      (set! indirect true))
+                  (do (aset visited c true)
+                      (range [_ si (.-Interfaces (.-info c))]
+                        (let [queued false]
+                          (range [_ q deque] (when (== q si) (set! queued true)))
+                          (when (and (not (aget visited si)) (not queued))
+                            (if (== si decl)
+                              (set! deque (append (lit (slice (* Class)) si) (spread deque)))
+                              (set! deque (append deque si))))))))))))
+        (if indirect
+          (panic (IllegalArgumentException_New_String (Str (+ what "\" is overridden directly or indirectly by the proxy interfaces"))))
+          (panic (IllegalArgumentException_New_String (Str (+ what "\" is not a method declared in the proxy class")))))))))
+
+(go/func InvocationHandler_InvokeDefault_O_Method_O1__O
+  "InvocationHandler_InvokeDefault_O_Method_O1__O is InvocationHandler.invokeDefault (jdk26u's Proxy.invokeDefault):
+NullPointerException for a null proxy or method; IllegalArgumentException for an object not of a proxy class, a method
+that is not default, one no proxy interface declares or inherits (findProxyInterface), arguments that do not convert
+(convertArgs); the access check Method.invoke's (the caller's, of the method's interface, the proxy class the target);
+then the interface's default method run on the proxy (DefaultMethodFor), whatever it throws thrown as it is.
+UnsupportedOperationException in a world without the evaluator's proxies, or when the world has no body for the method.\n"
+  ^any [^any proxy ^{:tag (* Method)} m ^{:tag (* RefArray)} args]
+  (when (or (== proxy nil) (== m nil)) (panic (NPE)))
+  (let [pc (GetClass proxy)]
+    (when (not (IsProxyClass pc))
+      (panic (IllegalArgumentException_New_String (Str "'proxy' is not a proxy instance"))))
+    (when (not (.IsDefault__Z m))
+      (panic (IllegalArgumentException_New_String (Str (+ "\"" (.String (.ToString__String m)) "\" is not a default method")))))
+    ;; jdk26u checks the caller's access whatever setAccessible said
+    (checkMemberAccess (.-clazz m) pc (.GetModifiers__I m))
+    (findProxyInterface pc m)
+    (when (== DefaultMethodFor nil)
+      (panic (UnsupportedOperationException_New_String (Str "java.lang.reflect.InvocationHandler.invokeDefault"))))
+    (let [f (DefaultMethodFor m)]
+      (when (== f nil)
+        (panic (UnsupportedOperationException_New_String
+                 (Str (+ "default method " (.String (.ToString__String m)) " is not in the Go build")))))
+      ;; the arguments as Method.invoke checks and converts them (a null for a primitive, a wrong type or count:
+      ;; IllegalArgumentException, where jdk26u's method handle's ClassCastException or NullPointerException becomes one)
+      (Box (f proxy (convertArgs (.-params m) args))))))
+
 (go/func AdaptFn
   "AdaptFn adapts f, an IFn, to the functional interface c through c's ClassInfo.FromFn
 (§5.11, §7.11): what Reflector.boxArg does with a Proxy on the JVM. Nil when c has no
@@ -1325,7 +1465,42 @@ IllegalArgumentException in the JDK's).\n"
   (Str (descriptorOf c)))
 
 (go/method IsHidden__Z ^bool [^{:tag (* Class)} c] false)
-(go/method IsSealed__Z ^bool [^{:tag (* Class)} c] false)
+(go/method IsSealed__Z "IsSealed__Z is Class.isSealed (JBS54 (a)): the class info's Sealed, which j2g sets for a translated class
+its forms declare sealed and for an enum with a constant's class body, jrt for its own sealed classes (init below) and
+the interpreter for its classes likewise (CFGo.setPermitted); never an array's or a primitive type's.\n"
+  ^bool [^{:tag (* Class)} c]
+  (.-Sealed (.-info c)))
+
+(go/func init
+  "init marks jrt's hand-written classes that java.base's class files declare sealed (JBS54 (a)), their permitted
+subclasses in the attributes' order (Reference's java.lang.ref.FinalReference, which jrt does not have, left out).\n"
+  []
+  (let [seal (fn [^{:tag (* Class)} c ^{:tag (slice (* Class))} ps]
+               (set! (.-Sealed (.Info c)) true)
+               (set! (.-Permits (.Info c)) ps))]
+    (seal Executable_class (lit (slice (* Class)) Constructor_class Method_class))
+    (seal Thread_Builder_class (lit (slice (* Class)) Thread_Builder_OfPlatform_class Thread_Builder_OfVirtual_class))
+    (seal Thread_Builder_OfVirtual_class (lit (slice (* Class)) virtualBuilder_class))
+    (seal Thread_Builder_OfPlatform_class (lit (slice (* Class)) platformBuilder_class))
+    (seal Reference_class (lit (slice (* Class)) PhantomReference_class SoftReference_class WeakReference_class))))
+
+(go/method GetPermittedSubclasses__Class1
+  "GetPermittedSubclasses__Class1 is Class.getPermittedSubclasses (JBS54 (a)): null for a class not sealed, else its
+permitted subclasses of the closed world in the order of javac's PermittedSubclasses attribute (a permitted class outside
+the world left out, as the JVM leaves out one it cannot load), a run-time class's by name, those ForName finds now, a new
+array each call.\n"
+  ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (let [info (.-info c)]
+    (when (not (.-Sealed info))
+      (return nil))
+    (when (== (len (.-PermitNames info)) 0)
+      (return (classArray (.-Permits info))))
+    (let [ps (append (make (slice (* Class)) 0 (+ (len (.-Permits info)) (len (.-PermitNames info)))) (spread (.-Permits info)))]
+      (range [_ n (.-PermitNames info)]
+        (let [k (ForName n)]
+          (when (!= k nil)
+            (set! ps (append ps k)))))
+      (classArray ps))))
 
 (go/method GetNestHost__Class "GetNestHost__Class is Class.getNestHost: the outermost enclosing
 class (arrays and primitives: themselves).\n"
