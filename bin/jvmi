@@ -274,6 +274,33 @@ cases_part() {
   else printf '%s\t%s\tfail\tstatus %s: %s\n' "$id" "${id%%/*}" "$st" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/part.err" | tr '\t' ' ' | cut -c1-200)" >> "$res"; fi
 }
 
+# mutant_refs EXE OUT: the verifying mutants' class-file runs (test/jvm/eval_b2j_cases.ae's references for b2j's), each in a
+# process of its own under the memory cap: OUT a line each, ID ran OUTCOME, or ID died "status S: ..." (the loader's run did
+# not survive: no reference)
+mutant_refs() {
+  local exe=$1 out=$2 set i st o
+  : > "$out"
+  (export ARBACE_PATH=$root; cd "$root" && limited 120 "$exe" test/jvm/eval_b2j_cases.ae bytecode-mutant-ids) > "$work/mutant-ids.txt"
+  while read -r set i; do
+    st=0; o=$(cd "$root" && ARBACE_PATH=$root limited 60 "$exe" test/jvm/eval_b2j_cases.ae bytecode-mutant-classfile "$set" "$i" 2> "$work/mref.err") || st=$?
+    if [ "$st" = 0 ] && [ -n "$o" ]; then printf 'bytecode/mutant/%s/m%04d\tran\t%s\n' "$set" "$i" "$o"
+    else printf 'bytecode/mutant/%s/m%04d\tdied\tdied, status %s: %s\n' "$set" "$i" "$st" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/mref.err" | tr '\t' ' ' | cut -c1-200)"; fi
+  done < "$work/mutant-ids.txt" >> "$out"
+}
+
+# format_refs EXE DIR OUT: the format corpus's runnable cases run from their class files, each in a process of its own (a run the
+# loader does not survive a row fail of its own): OUT's rows, b2j's reference (test/jvm/eval_b2j.ae --ref)
+format_refs() {
+  local exe=$1 d=$2 out=$3 nm st o
+  : > "$out"
+  (export ARBACE_PATH=$root; cd "$root" && limited 120 "$exe" test/jvm/eval_b2j_cases.ae format-ids "$d") > "$work/format-ids.txt"
+  while read -r nm; do
+    st=0; o=$(cd "$root" && ARBACE_PATH=$root limited 60 "$exe" test/jvm/eval_b2j_cases.ae format-classfile "$d" "$nm" 2> "$work/fref.err") || st=$?
+    if [ "$st" = 0 ] && [ -n "$o" ]; then printf '%s\n' "$o"
+    else printf 'format-run/%s\tformat\tfail\tstatus %s: %s\n' "$nm" "$st" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/fref.err" | sed -E 's/\([0-9]+ in use\)/(N in use)/; s/[0-9]+-byte/N-byte/' | tr '\t' ' ' | cut -c1-200)"; fi
+  done < "$work/format-ids.txt" >> "$out"
+}
+
 frozen_jar() { # the frozen v4 jar (test/jvm/corpora.edn's :frozen-jar), the checkout's .tmp/oracle-frozen, else the main checkout's
   local main f; main=$(git -C "$root" worktree list --porcelain | awk 'NR==1{print $2}')
   for f in "$root/.tmp/oracle-frozen/arbace-for-java-26-v4.jar" "$main/.tmp/oracle-frozen/arbace-for-java-26-v4.jar"; do
@@ -392,11 +419,13 @@ check() {
         cases_script=test/jvm/eval_cases.ae; [ "$way" = classfiles ] || cases_script=test/jvm/eval_b2j_cases.ae
         if [ "$c" = format ]; then
           rm -rf "$work/format"; arbace_tool test/jvm/eval_format.ae "$work/format" > /dev/null
-          cases_part "$exe" "$res" format/ format "$work/format"
+          if [ "$way" = classfiles ]; then cases_part "$exe" "$res" format/ format "$work/format"
+          else cases_part "$exe" "$res" format/ format "$work/format"; format_refs "$exe" "$work/format" "$work/format-ref.tsv"; refs+=(--ref "$work/format-ref.tsv"); fi
         else
           for x in hello t2 plain49 jsr; do cases_part "$exe" "$res" "bytecode/program/$x" bytecode-program "$x"; done
           cases_part "$exe" "$res" bytecode/verifier/ bytecode-verifier
-          cases_part "$exe" "$res" bytecode/mutant/ bytecode-mutants
+          if [ "$way" = classfiles ]; then cases_part "$exe" "$res" bytecode/mutant/ bytecode-mutants
+          else mutant_refs "$exe" "$work/mutant-refs.tsv"; cases_part "$exe" "$res" bytecode/mutant/ bytecode-mutants "$work/mutant-refs.tsv"; fi
         fi ;;
       java) check_java "$list" "$jobs" "$work/java.tsv"; cat "$work/java.tsv" >> "$res" ;;
       jls) [ "$way" = b2j ] || fail "the corpus jls is b2j's (its class files' run is its reference)"
@@ -406,7 +435,7 @@ check() {
       *) fail "no corpus $c" ;;
     esac
   done
-  [ -z "$save" ] || { mkdir -p "$save"; cp "$res" "$save/results.tsv"; [ ${#refs[@]} = 0 ] || cp "$work/jls-ref.tsv" "$save/"; }
+  [ -z "$save" ] || { mkdir -p "$save"; cp "$res" "$save/results.tsv"; [ ${#refs[@]} = 0 ] || cp "$work"/*-ref.tsv "$save/"; }
   if [ "$way" = classfiles ]; then arbace_tool test/jvm/eval.ae $record --corpora "$corpora" "$res"
   else arbace_tool test/jvm/eval_b2j.ae $record --corpora "$corpora" ${refs[@]+"${refs[@]}"} "$res"; fi
 }
