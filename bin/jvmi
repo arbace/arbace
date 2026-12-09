@@ -73,6 +73,8 @@ timeout=${JVMI_TIMEOUT:-20}
 # JVS22 (c) (the user's ruling of 2026-12-09): the class files interpreted get twice java-check's limits (test_limit's
 # scale; JVMI_TMO_SCALE), what still times out the budget class :interpreted-speed (JVS22 (a))
 tmo_scale=${JVMI_TMO_SCALE:-2}
+# the eval way (JV8, doc/jvm/B2J.md): classfiles (arbace.jvm.run, the loader) or b2j (bin/b2j run, the lifted forms); check --way
+way=${JVMI_WAY:-classfiles}
 fail() { echo "jvmi: $*" >&2; exit 1; }
 
 # bin/java-check's own judges and the helpers they use, taken from it (one judgment for both levels)
@@ -174,6 +176,8 @@ run_java() {
   local tname; tname=$(awk -F'\t' '$1 == "test" { print $2; exit }' "$p/plan.tsv")
   tmo=$(test_limit "$tname")
   local lcmd=(limited); test_wall "$tname" && lcmd=(limited_cpu unlimited)
+  # the way (JV8): the class files on the executable's loader, or b2j's lifted forms (bin/b2j run, B2J_EXE the executable)
+  local wcmd=("$exe" -m arbace.jvm.run); [ "${way:-classfiles}" != b2j ] || wcmd=(env B2J_EXE="$exe" "$root/bin/b2j" run)
   mapfile -t tprops <<< "$(jtreg_props "$work/no-jdk" "$tbase" "$tname" "$cls")"
   while [ -z "$res" ] && IFS=$'\t' read -r -a x; do
     [ "${x[0]}" = run ] || continue
@@ -186,11 +190,13 @@ run_java() {
       n=$((n + 1))
       rm -rf "$w" "$tmp"; mkdir -p "$w" "$tmp"
       st=0; (cd "$w" && export TMPDIR="$tmp" ARBACE_PATH="$root:$cls" JAVA_TOOL_OPTIONS="-Darbace.spec.skip-macros=true" \
-               && "${lcmd[@]}" "$lim" "$exe" -m arbace.jvm.run -cp "$cls" \
+               && "${lcmd[@]}" "$lim" "${wcmd[@]}" -cp "$cls" \
                -Dtest.src="$dir" -Dtest.classes="$cls" "${tprops[@]}" -Djava.io.tmpdir="$tmp" ${props[@]+"${props[@]}"} "${x[8]}" "${x[@]:9}" \
                < /dev/null > "$p/out$i" 2> "$p/err$i") || st=$?
       if [ "$st" = 126 ] && grep -q '^jvmi: load-failed: ' "$p/err$i"; then
         res="load-failed	$(grep -m1 '^jvmi: load-failed: ' "$p/err$i" | sed 's/^jvmi: load-failed: //' | tr '\t' ' ' | cut -c1-400)"
+      elif [ "${way:-classfiles}" = b2j ] && grep -q "^b2j: refused " "$p/err$i"; then
+        res="refused	$(grep -m1 "^b2j: refused " "$p/err$i" | sed "s/^b2j: refused //" | tr "\t" " " | cut -c1-400)"
       else
         sed -i 's/^jvmi: uncaught: /java-check: uncaught: /' "$p/err$i"
         case $vk in
@@ -214,7 +220,7 @@ run_java() {
     while IFS=$'\t' read -r -a c; do
       case ${c[0]} in control|control-own|control-golden) ;; *) continue ;; esac
       case $res0 in
-        load-failed*|timeout*) cres=$res0 ;;
+        load-failed*|timeout*|refused*) cres=$res0 ;;
         *) case ${c[0]} in
              control-own) cres=$(judge_own "$st0" "$p/err.c" fail) ;;
              control-golden) cres=$(judge_golden "$st0" "$p/out.c" "$p/err.c" "$root/${c[2]}") ;;
@@ -236,7 +242,7 @@ check_java() { # LIST JOBS OUT
   if [ -n "$texe" ]; then tplatform=$(REPR_JAVA_EXE=$texe "$root/bin/repr-java" platform-dir 2>/dev/null) || texe=; fi
   export -f run_java judge judge_own judge_golden diag_first_diff jtreg_props test_limit test_wall plan_bad first_line root_cause \
     mask_hashes mask_dirs src_of tool_test limited limited_cpu attempt_limits program_tmo
-  export root work corp jdktest rexe texe tplatform timeout tmo_scale tool_re ARBACE_MEM_GIB
+  export root work corp jdktest rexe texe tplatform timeout tmo_scale tool_re ARBACE_MEM_GIB way
   [ -d "$work/plan/run" ] || plan_java "$list"
   mkdir -p "$work/no-jdk"
   if [ -n "$list" ]; then java_ids "$list"; else cat "$work/plan/run.list"; fi |
@@ -270,10 +276,13 @@ check_frozen() { # EXE RES: each namespace of the frozen jar loaded from its cla
   unzip -Z1 "$jar" > "$work/frozen.list"
   # the cases are the jar's namespaces: an __init whose source (the jar keeps it beside) is a file another namespace loads,
   # (in-ns 'OWNER) and no ns form (arbace.core's core_print, arbace.pprint's parts), runs inside its owner's load
-  local units=0 f
+  local units=0 f src
   : > "$work/frozen.ns"
   for f in $(sed -n 's|__init\.class$||p' "$work/frozen.list"); do
-    if unzip -p "$jar" "$f.clj" 2>/dev/null | grep -q "^(in-ns '" && ! unzip -p "$jar" "$f.clj" | grep -q '^(ns'; then units=$((units + 1))
+    # the source read whole first: grep -q closing the pipe early made unzip die of SIGPIPE, under pipefail a
+    # false test, and a file of another namespace counted as one (arbace.pprint.cl-format, by the race)
+    src=$(unzip -p "$jar" "$f.clj" 2>/dev/null || :)
+    if grep -q "^(in-ns '" <<< "$src" && ! grep -q '^(ns' <<< "$src"; then units=$((units + 1))
     else printf '%s\n' "$f" | tr / . | tr _ - >> "$work/frozen.ns"; fi
   done
   echo "jvmi: frozen: $(wc -l < "$work/frozen.ns") namespaces of the jar's $(grep -c '__init\.class$' "$work/frozen.list") __init classes, $units files loaded by their namespace" >&2
