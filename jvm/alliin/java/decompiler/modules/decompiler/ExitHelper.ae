@@ -1,0 +1,569 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/ExitHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.code FullInstructionSequence Instruction JumpInstruction)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler.exps ConstExprent
+                                             ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              CatchAllStatement
+                                              DoStatement
+                                              DoStatement$Type
+                                              IfStatement
+                                              RootStatement
+                                              SequenceStatement
+                                              Statement
+                                              Statement$EdgeDirection
+                                              SwitchStatement
+                                              SynchronizedStatement)
+        '(decompiler.struct.gen MethodDescriptor)
+        '(java.util Arrays BitSet Collections HashSet List Set))
+
+(defclass ^:public ^:final ExitHelper
+  (method ^:public ^:static condenseExits ^boolean [^RootStatement root]
+    (let [changed (ExitHelper/integrateExits root)]
+      (when (> changed 0)
+        (ExitHelper/cleanUpUnreachableBlocks root)
+        (SequenceHelper/condenseSequences root))
+      (> changed 0)))
+
+  (method ^:private ^:static completesInto ^boolean [^Statement stat ^Statement next]
+    (let [range (.getStartEndRange stat)
+          after (.getStartEndRange next)]
+      (if (or (or (nil? range) (nil? after)) (< (.-start after) (.-end range)))
+          false
+          (do
+            (for-each [^StatEdge edge (.getSuccessorEdges stat 1)]
+              (when (identical? (.getDestination edge) next) (return true)))
+            false))))
+
+  (method ^:private ^:static cleanUpUnreachableBlocks ^void [^Statement stat]
+    (let [^:mutable ^boolean found false]
+      (loop []
+        (set! found false)
+        (loop [^int i 0]
+          (when (< i (.size (.getStats stat)))
+            (let [st (cast Statement (.get (.getStats stat) i))]
+              (ExitHelper/cleanUpUnreachableBlocks st)
+              (if (and (instance? SequenceStatement st) (> (.size (.getStats st)) 1))
+                  (let [last (cast Statement (.getLast (.getStats st)))
+                        secondlast (cast Statement
+                                         (.get (.getStats st)
+                                               (unchecked-subtract-int (.size (.getStats st)) 2)))]
+                    (if (and (not (.hasBasicSuccEdge secondlast))
+                             (or (not (instance? SynchronizedStatement secondlast))
+                                 (not (ExitHelper/completesInto secondlast last))))
+                        (let [^{:tag (Set Statement)} set (.getNeighboursSet
+                                                            last
+                                                            1073741824
+                                                            Statement$EdgeDirection/BACKWARD)]
+                          (.remove set secondlast)
+                          (if (.isEmpty set)
+                              (do
+                                (.clear (.getExprents last))
+                                (.removeWithKey (.getStats st) (Integer/valueOf (.-id last)))
+                                (for-each [^StatEdge succEdge (.getAllSuccessorEdges last)]
+                                  (.remove succEdge))
+                                (for-each [^StatEdge predEdge (.getAllPredecessorEdges last)]
+                                  (.remove predEdge))
+                                (set! found true))
+                              (recur (unchecked-inc-int i))))
+                        (recur (unchecked-inc-int i))))
+                  (recur (unchecked-inc-int i))))))
+        (when found (recur)))))
+
+  (method ^:private ^:static integrateExits ^int [^Statement stat]
+    (let [^:mutable ^int ret 0]
+      (when (nil? (.getExprents stat))
+        (while true
+          (let [^:mutable ^int changed 0]
+            (for-each [^Statement st (.getStats stat)]
+              (set! changed (ExitHelper/integrateExits st))
+              (when-not (<= changed 0) (set! ret 1) (break)))
+            (when (== changed 0)
+              (when-instance [^IfStatement ifst stat]
+                (when (nil? (.getIfstat ifst))
+                  (when (ExitHelper/unwinds ifst)
+                    (let [ifedge (.getIfEdge ifst)
+                          ^:mutable dest (ExitHelper/isExitEdge ifedge)
+                          ^:mutable ^StatEdge ifBreakEdge nil]
+                      (when (nil? dest)
+                        (if (.hasSuccessor ifst 4)
+                            (do
+                              (set! ifBreakEdge
+                                    (cast StatEdge (.get (.getSuccessorEdges ifst 4) 0)))
+                              (set! dest (ExitHelper/findIfBreakEdge ifst ifBreakEdge)))
+                            (when-not (.isEmpty (.getSuccessorEdges ifst 1))
+                              (let [adjacentStat (.getDestination
+                                                   (cast
+                                                     StatEdge
+                                                     (.get (.getSuccessorEdges ifst 1) 0)))]
+                                (when (.hasSuccessor adjacentStat 4)
+                                  (set!
+                                    ifBreakEdge
+                                    (cast StatEdge (.get (.getSuccessorEdges adjacentStat 4) 0)))
+                                  (set! dest (ExitHelper/findIfBreakEdge ifst ifBreakEdge)))))))
+                      (when (and (and (some? dest) (not (ExitHelper/fallsOffTheEnd dest)))
+                                 (not (ExitHelper/endsTheMethod dest)))
+                        (let [newBlock (BasicBlockStatement/create)]
+                          (.setExprents newBlock (DecHelper/copyExprentList (.getExprents dest)))
+                          (let [oldexitedge (.getFirstSuccessor dest)]
+                            (when (some? ifBreakEdge)
+                              (let [ifstInSeqence (instance? SequenceStatement (.getParent ifst))]
+                                (when (and ifstInSeqence
+                                           (some? (.getExprents (.getSource ifBreakEdge))))
+                                  (.addAll (.getExprents newBlock)
+                                           0
+                                           (DecHelper/copyExprentList
+                                             (.getExprents (.getSource ifBreakEdge)))))
+                                (let [^:mutable ^SwitchStatement switchStat nil]
+                                  (if-instance [^SwitchStatement s (.getParent ifst)]
+                                    (set! switchStat s)
+                                    (when ifstInSeqence
+                                      (when-instance [^SwitchStatement s (.getParent
+                                                                           (.getParent ifst))]
+                                        (set! switchStat s))))
+                                  (when (some? switchStat)
+                                    (when-instance [^FunctionExprent funcExpr (.getCondition
+                                                                                (.getHeadexprent
+                                                                                  ifst))]
+                                      (when (.equals
+                                              (.getFuncType funcExpr)
+                                              FunctionExprent$FunctionType/BOOL_NOT)
+                                        (.setCondition
+                                          (.getHeadexprent ifst)
+                                          (cast Exprent (.get (.getLstOperands funcExpr) 0)))
+                                        (when (some? (.getDefaultEdge switchStat))
+                                          (let [defaultCase (.getDestination
+                                                              (.getFirstSuccessor
+                                                                (.getDestination
+                                                                  (.getDefaultEdge switchStat))))]
+                                            (when (.equals (.getDestination ifedge) defaultCase)
+                                              (if ifstInSeqence
+                                                  (do
+                                                    (.changeSource
+                                                      (cast
+                                                        StatEdge
+                                                        (.get (.getSuccessorEdges ifst 1) 0))
+                                                      (.getParent ifst))
+                                                    (.replaceWithEmpty (.getSource ifBreakEdge))
+                                                    (.replaceWithEmpty
+                                                      (.getDestination ifBreakEdge)))
+                                                  (.removeSuccessor ifst ifBreakEdge))
+                                              (.addSuccessor
+                                                ifst
+                                                (StatEdge. 4 ifst defaultCase (.-closure ifedge))))))))))))
+                            (let [newedge (StatEdge. 1 (.getFirst ifst) newBlock)]
+                              (.removeSuccessor (.getFirst ifst) ifedge)
+                              (.addSuccessor (.getFirst ifst) newedge)
+                              (.setIfEdge ifst newedge)
+                              (.setIfstat ifst newBlock)
+                              (.addWithKey (.getStats ifst)
+                                           newBlock
+                                           (Integer/valueOf (.-id newBlock)))
+                              (.setParent newBlock ifst)
+                              (let [newexitedge (StatEdge. 4 newBlock (.getDestination oldexitedge))]
+                                (.addSuccessor newBlock newexitedge)
+                                (.addLabeledEdge (.-closure oldexitedge) newexitedge)
+                                (set! ret 1))))))))))
+              (break)))))
+      (when (and (and (== (.size (.getAllSuccessorEdges stat)) 1)
+                      (== (.getType (cast StatEdge (.get (.getAllSuccessorEdges stat) 0))) 4))
+                 (.isEmpty (.getLabelEdges stat)))
+        (let [parent (.getParent stat)]
+          (when (and (identical? stat (.getFirst parent))
+                     (or (instance? IfStatement parent) (instance? SwitchStatement parent)))
+            (return ret))
+          (let [destedge (cast StatEdge (.get (.getAllSuccessorEdges stat) 0))
+                dest (ExitHelper/isExitEdge destedge)]
+            (when (or (or (or (nil? dest) (ExitHelper/fallsOffTheEnd dest))
+                          (ExitHelper/jumpsToTheExit stat))
+                      (ExitHelper/endsTheMethod dest))
+              (return ret))
+            (let [^:mutable anchor stat
+                  ^:mutable holder parent]
+              (when (ExitHelper/leavesSynchronized stat)
+                (set! anchor parent)
+                (set! holder (.getParent parent)))
+              (.removeSuccessor stat destedge)
+              (let [bstat (BasicBlockStatement/create)]
+                (.setExprents bstat (DecHelper/copyExprentList (.getExprents dest)))
+                (let [oldexitedge (cast StatEdge (.get (.getAllSuccessorEdges dest) 0))
+                      newexitedge (StatEdge. 4 bstat (.getDestination oldexitedge))]
+                  (.addSuccessor bstat newexitedge)
+                  (.addLabeledEdge (.-closure oldexitedge) newexitedge)
+                  (let [block (SequenceStatement. (Arrays/asList (new Statement/1 [anchor bstat])))]
+                    (.setAllParent block)
+                    (.replaceStatement holder anchor block)
+                    (for-each [^StatEdge prededge (.getPredecessorEdges block 8)]
+                      (.removePredecessor block prededge)
+                      (.changeEdgeNode (.getSource prededge)
+                                       Statement$EdgeDirection/FORWARD
+                                       prededge
+                                       anchor)
+                      (.addPredecessor anchor prededge)
+                      (.addLabeledEdge anchor prededge))
+                    (.addSuccessor anchor (StatEdge. 1 anchor bstat))
+                    (for-each [^StatEdge edge (.getAllPredecessorEdges dest)]
+                      (when (and (and (not (.-explicit edge))
+                                      (.containsStatementStrict stat (.getSource edge)))
+                                 (MergeHelper/isDirectPath (.getParent (.getSource edge)) bstat))
+                        (.removePredecessor dest edge)
+                        (.changeEdgeNode (.getSource edge)
+                                         Statement$EdgeDirection/FORWARD
+                                         edge
+                                         bstat)
+                        (.addPredecessor bstat edge)
+                        (when-not (.containsStatementStrict stat (.-closure edge))
+                          (.addLabeledEdge stat edge))))
+                    (set! ret 2))))))))
+      ret))
+
+  (method ^:private ^:static endsTheMethod ^boolean [^Statement dest]
+    (let [^{:tag (List Exprent)} data (.getExprents dest)
+          seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (or (or (or (nil? data) (not (== (.size data) 1))) (nil? seq)) (< (.length seq) 2))
+          false
+          (let [end (unchecked-subtract-int (.length seq) 1)
+                opcode (.-opcode (.getInstr seq end))]
+            (if (and (or (< opcode 172) (> opcode 176)) (not (== opcode 191)))
+                false
+                (let [expr (cast Exprent (.get data 0))]
+                  (if (or (nil? (.-bytecode expr)) (.isEmpty (.-bytecode expr)))
+                      false
+                      (let [^{:tag (Set Integer)} covered (^:diamond HashSet.)]
+                        (loop [^int offset (.nextSetBit (.-bytecode expr) 0)]
+                          (when (>= offset 0)
+                            (let [index (cast Integer
+                                              (.get (.offsetToIndex seq) (Integer/valueOf offset)))]
+                              (when (nil? index) (return false))
+                              (.add covered index)
+                              (recur (.nextSetBit (.-bytecode expr) (unchecked-add-int offset 1))))))
+                        (if (not (.contains covered (Integer/valueOf end)))
+                            false
+                            (do
+                              (loop [^int index (.intValue (cast Integer (Collections/min covered)))]
+                                (if (<= index end)
+                                    (if (not (.contains covered (Integer/valueOf index)))
+                                        (return false)
+                                        (recur (unchecked-inc-int index)))
+                                    nil))
+                              true))))))))))
+
+  (method ^:private ^:static fallsOffTheEnd ^boolean [^Statement dest]
+    (let [^{:tag (List Exprent)} data (.getExprents dest)
+          seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (or (or (or (nil? data) (not (== (.size data) 1))) (nil? seq)) (< (.length seq) 2))
+          false
+          (let [end (unchecked-subtract-int (.length seq) 1)
+                last (.-opcode (.getInstr seq end))]
+            (if (or (< last 172) (> last 177))
+                false
+                (let [expr (cast Exprent (.get data 0))]
+                  (if (or (nil? (.-bytecode expr)) (.isEmpty (.-bytecode expr)))
+                      false
+                      (do
+                        (loop [^int offset (.nextSetBit (.-bytecode expr) 0)]
+                          (when (>= offset 0)
+                            (let [index (cast Integer
+                                              (.get (.offsetToIndex seq) (Integer/valueOf offset)))]
+                              (if (or (nil? index)
+                                      (and (and (not (== index end))
+                                                (not (== (ExitHelper/chaseJump seq index) end)))
+                                           (not (ExitHelper/pushesFinalValue seq index end))))
+                                  (return false)
+                                  (recur (.nextSetBit
+                                           (.-bytecode expr)
+                                           (unchecked-add-int offset 1)))))))
+                        true))))))))
+
+  (method ^:private ^:static pushesFinalValue ^boolean [^FullInstructionSequence seq ^int index
+                                                        ^int end]
+    (if (or (< index 0) (>= index end))
+        false
+        (do
+          (loop [^int i index]
+            (if (< i end)
+                (if (not (== (.-group (.getInstr seq i)) 1))
+                    (return false)
+                    (recur (unchecked-inc-int i)))
+                nil))
+          (loop [^int i 0]
+            (when (< i (.length seq))
+              (if-instance [^JumpInstruction jump (.getInstr seq i)]
+                (if (> (.-destination jump) index)
+                    (if (< (.-destination jump) end) (return false) (recur (unchecked-inc-int i)))
+                    (recur (unchecked-inc-int i)))
+                (recur (unchecked-inc-int i)))))
+          true)))
+
+  (method ^:private ^:static leavesSynchronized ^boolean [^Statement stat]
+    (let [parent (.getParent stat)
+          seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (or (or (or (nil? seq) (not (instance? SynchronizedStatement parent)))
+                  (identical? stat (.getFirst parent)))
+              (nil? (.getParent parent)))
+          false
+          (let [offsets (BitSet.)]
+            (.getOffset stat offsets)
+            (let [^:mutable ^Integer index nil]
+              (loop [^int offset (unchecked-subtract-int (.length offsets) 1)]
+                (when (and (>= offset 0) (nil? index))
+                  (set! index (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset))))
+                  (recur (.previousSetBit offsets (unchecked-subtract-int offset 1)))))
+              (if (or (nil? index) (>= (unchecked-add-int index 3) (.length seq)))
+                  false
+                  (let [load (.getInstr seq (unchecked-add-int index 1))]
+                    (if (or (not (== (.-opcode (.getInstr seq (unchecked-add-int index 2))) 195))
+                            (and (not (== (.-opcode load) 25))
+                                 (or (< (.-opcode load) 42) (> (.-opcode load) 45))))
+                        false
+                        (let [next (.getInstr seq (unchecked-add-int index 3))]
+                          (or (== (.-opcode next) 167) (== (.-opcode next) 200)))))))))))
+
+  (method ^:private ^:static jumpsToTheExit ^boolean [^Statement stat]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (nil? seq)
+          false
+          (let [offsets (BitSet.)]
+            (.getOffset stat offsets)
+            (let [^:mutable ^Integer index nil]
+              (loop [^int offset (unchecked-subtract-int (.length offsets) 1)]
+                (when (and (>= offset 0) (nil? index))
+                  (set! index (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset))))
+                  (recur (.previousSetBit offsets (unchecked-subtract-int offset 1)))))
+              (if (or (nil? index) (>= (unchecked-add-int index 1) (.length seq)))
+                  false
+                  (let [next (.getInstr seq (unchecked-add-int index 1))]
+                    (or (== (.-opcode next) 167) (== (.-opcode next) 200)))))))))
+
+  (method ^:private ^:static chaseJump ^int [^FullInstructionSequence seq ^:mutable ^int index]
+    (loop [^int step 0]
+      (when (< step (.length seq))
+        (let [instr (.getInstr seq index)]
+          (if-instance [^JumpInstruction jump instr]
+            (if (and (not (== (.-opcode instr) 167)) (not (== (.-opcode instr) 200)))
+                (return index)
+                (do (set! index (.-destination jump)) (recur (unchecked-inc-int step))))
+            (return index)))))
+    index)
+
+  (method ^:private ^:static isExitEdge ^Statement [^StatEdge edge]
+    (let [dest (.getDestination edge)]
+      (when (and (and (and (and (== (.getType edge) 4) (instance? BasicBlockStatement dest))
+                           (.-explicit edge))
+                      (or (.-labeled edge) (ExitHelper/isOnlyEdge edge)))
+                 (.-canInline edge))
+        (loop [parent (.-closure edge)]
+          (when (some? parent)
+            (if-instance [^SwitchStatement sw parent]
+              (if (.isPhantom sw) (return nil) (recur (.getParent parent)))
+              (recur (.getParent parent)))))
+        (let [^{:tag (List Exprent)} data (.getExprents dest)]
+          (when (and (and (some? data) (== (.size data) 1)) (instance? ExitExprent (.get data 0)))
+            (return dest))))
+      nil))
+
+  (method ^:private ^:static findIfBreakEdge ^Statement [^IfStatement ifst ^StatEdge edge]
+    (when (some? edge)
+      (let [dest (.getDestination edge)]
+        (when (and (some? (.getExprents (.getBasichead ifst)))
+                   (.isEmpty (.getExprents (.getBasichead ifst))))
+          (when (and (and (and (== (.getType edge) 4) (instance? BasicBlockStatement dest))
+                          (.-explicit edge))
+                     (.-canInline edge))
+            (when (or (or (.-labeled edge) (ExitHelper/isOnlyEdge edge))
+                      (and (and (.equals (.getParent ifst) (.-closure edge))
+                                (.hasAnySuccessor (.getParent ifst)))
+                           (.equals (.getDestination edge)
+                                    (.getDestination (.getFirstSuccessor (.getParent ifst))))))
+              (loop [parent (.-closure edge)]
+                (when (some? parent)
+                  (if-instance [^SwitchStatement sw parent]
+                    (if (.isPhantom sw) (return nil) (recur (.getParent parent)))
+                    (recur (.getParent parent)))))
+              (let [^{:tag (List Exprent)} data (.getExprents dest)]
+                (when (and (and (some? data) (== (.size data) 1))
+                           (instance? ExitExprent (.get data 0)))
+                  dest))))))))
+
+  (method ^:private ^:static isOnlyEdge ^boolean [^StatEdge edge]
+    (let [stat (.getDestination edge)]
+      (for-each [^StatEdge ed (.getAllPredecessorEdges stat)]
+        (when-not (identical? ed edge)
+          (when-not (== (.getType ed) 1) (return false))
+          (let [source (.getSource ed)]
+            (if (instance? BasicBlockStatement source)
+                (return false)
+                (if-instance [^IfStatement sourceIf source]
+                  (if (== (.-iftype sourceIf) 0)
+                      (return false)
+                      (when-instance [^DoStatement sourceDo source]
+                        (when-not (identical? (.getLooptype sourceDo) DoStatement$Type/INFINITE)
+                          (return false))))
+                  (when-instance [^DoStatement sourceDo source]
+                    (when-not (identical? (.getLooptype sourceDo) DoStatement$Type/INFINITE)
+                      (return false))))))))
+      true))
+
+  (method ^:private ^:static unwinds ^boolean [^Statement stat]
+    (loop [current stat]
+      (if (some? current)
+          (if (or (instance? CatchAllStatement current) (instance? SynchronizedStatement current))
+              (return true)
+              (recur (.getParent current)))
+          nil))
+    false)
+
+  (method ^:private ^:static jumpsOnly ^boolean [^RootStatement root ^ExitExprent ex]
+    (let [^FullInstructionSequence seq (when (some? (.-mt root))
+                                         (.getInstructionSequence (.-mt root)))]
+      (if (or (or (nil? seq) (nil? (.-bytecode ex))) (.isEmpty (.-bytecode ex)))
+          false
+          (do
+            (loop [^int offset (.nextSetBit (.-bytecode ex) 0)]
+              (when (>= offset 0)
+                (let [index (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset)))]
+                  (when (nil? index) (return false))
+                  (let [instr (.getInstr seq index)]
+                    (if (or (and (not (== (.-opcode instr) 167)) (not (== (.-opcode instr) 200)))
+                            (not (== (ExitHelper/chaseJump seq index)
+                                     (unchecked-subtract-int (.length seq) 1))))
+                        (return false)
+                        (recur (.nextSetBit (.-bytecode ex) (unchecked-add-int offset 1))))))))
+            true))))
+
+  (method ^:public ^:static removeRedundantReturns ^boolean [^RootStatement root
+                                                             ^boolean initializer]
+    (let [^:mutable res false
+          dummyExit (.getDummyExit root)
+          ^:mutable ^int last -1]
+      (for-each [^StatEdge edge (.getAllPredecessorEdges dummyExit)]
+        (let [ex (ExitHelper/voidReturn (.getSource edge))]
+          (when (and (some? ex) (some? (.-bytecode ex)))
+            (set! last (Math/max last (unchecked-subtract-int (.length (.-bytecode ex)) 1))))))
+      (let [synthesized (ExitHelper/endsWithReturn root)]
+        (for-each [^StatEdge edge (.getAllPredecessorEdges dummyExit)]
+          (let [source (.getSource edge)
+                ex (ExitHelper/voidReturn source)
+                jumped (and (and (some? ex) (not (ExitHelper/unwinds source)))
+                            (ExitHelper/jumpsOnly root ex))]
+            (when (and (and (and (or (or (not (.-explicit edge)) jumped)
+                                     (and (and (ExitHelper/fallsOutOfSwitch edge) synthesized)
+                                          (not (ExitHelper/fallenInto root edge))))
+                                 (some? ex))
+                            (not (ExitHelper/writtenTrailingReturn root ex)))
+                       (or (or (or (or initializer jumped) (nil? (.-bytecode ex))) (< last 0))
+                           (and synthesized (.get (.-bytecode ex) last))))
+              (let [^{:tag (List Exprent)} lstExpr (.getExprents source)]
+                (.addBytecodeOffsets dummyExit (.-bytecode ex))
+                (.remove lstExpr (unchecked-subtract-int (.size lstExpr) 1))
+                (set! res true)))))
+        res)))
+
+  (method ^:private ^:static fallsOutOfSwitch ^boolean [^StatEdge edge]
+    (and (and (and (== (.getType edge) 4)
+                   (or (instance? SwitchStatement (.-closure edge))
+                       (and (instance? DoStatement (.-closure edge))
+                            (ExitHelper/closesMethod (.-closure edge)))))
+              (.containsStatement (.-closure edge) (.getSource edge)))
+         (ExitHelper/bindsWithoutLabel edge)))
+
+  (method ^:private ^:static bindsWithoutLabel ^boolean [^StatEdge edge]
+    (loop [parent (.getParent (.getSource edge))]
+      (if (and (some? parent) (not (identical? parent (.-closure edge))))
+          (if (or (instance? DoStatement parent) (instance? SwitchStatement parent))
+              (return false)
+              (recur (.getParent parent)))
+          nil))
+    true)
+
+  (method ^:public ^:static closesMethod ^boolean [^Statement stat]
+    (let [^:mutable child stat]
+      (loop [parent (.getParent stat)]
+        (when (some? parent)
+          (when (instance? RootStatement parent) (return (identical? (.getFirst parent) child)))
+          (when (or (not (instance? SequenceStatement parent))
+                    (not (identical? (.getLast (.getStats parent)) child)))
+            (return false))
+          (set! child parent)
+          (recur (.getParent parent))))
+      false))
+
+  (method ^:private ^:static fallenInto ^boolean [^RootStatement root ^StatEdge edge]
+    (let [seq (.getInstructionSequence (.-mt root))]
+      (if (or (nil? seq) (< (.length seq) 2))
+          false
+          (let [prev (.getInstr seq (unchecked-subtract-int (.length seq) 2))]
+            (if (instance? DoStatement (.-closure edge))
+                (ExitHelper/completesNormally prev)
+                (and (and (and (and (instance? JumpInstruction prev) (not (== (.-opcode prev) 167)))
+                               (not (== (.-opcode prev) 200)))
+                          (not (== (.-opcode prev) 168)))
+                     (not (== (.-opcode prev) 201))))))))
+
+  (method ^:private ^:static completesNormally ^boolean [^Instruction instr]
+    (let [op (.-opcode instr)]
+      (and (and (and (and (and (and (and (and (and
+                                                (and
+                                                  (and (not (== op 167)) (not (== op 169)))
+                                                  (not (== op 170)))
+                                                (not (== op 171)))
+                                              (not (== op 172)))
+                                         (not (== op 173)))
+                                    (not (== op 174)))
+                               (not (== op 175)))
+                          (not (== op 176)))
+                     (not (== op 177)))
+                (not (== op 191)))
+           (not (== op 200)))))
+
+  (method ^:private ^:static writtenTrailingReturn ^boolean [^RootStatement root ^ExitExprent ex]
+    (let [seq (.getInstructionSequence (.-mt root))]
+      (if (or (or (nil? seq) (< (.length seq) 2)) (nil? (.-bytecode ex)))
+          false
+          (let [prev (.getInstr seq (unchecked-subtract-int (.length seq) 2))]
+            (and (and (== (.-opcode (.getInstr seq (unchecked-subtract-int (.length seq) 1))) 177)
+                      (== (.-opcode prev) 177))
+                 (.get (.-bytecode ex) (.-startOffset prev)))))))
+
+  (method ^:private ^:static endsWithReturn ^boolean [^RootStatement root]
+    (let [seq (.getInstructionSequence (.-mt root))]
+      (and (and (some? seq) (not (.isEmpty seq)))
+           (== (.-opcode (.getInstr seq (unchecked-subtract-int (.length seq) 1))) 177))))
+
+  (method ^:private ^:static voidReturn ^ExitExprent [^Statement stat]
+    (let [^{:tag (List Exprent)} lstExpr (.getExprents stat)]
+      (when (and (some? lstExpr) (not (.isEmpty lstExpr)))
+        (let [expr (cast Exprent (.get lstExpr (unchecked-subtract-int (.size lstExpr) 1)))]
+          (when-instance [^ExitExprent ex expr]
+            (when (identical? (.getExitType ex) ExitExprent$Type/RETURN)
+              (when (nil? (.getValue ex)) (return ex))))))
+      nil))
+
+  (method ^:public ^:static adjustReturnType ^boolean [^RootStatement root ^MethodDescriptor desc]
+    (let [^:mutable res false]
+      (for-each [^StatEdge retEdge (.getAllPredecessorEdges (.getDummyExit root))]
+        (let [ret (.getSource retEdge)
+              ^{:tag (List Exprent)} exprents (.getExprents ret)]
+          (when (and (some? exprents) (not (.isEmpty exprents)))
+            (let [expr (cast Exprent (.get exprents (unchecked-subtract-int (.size exprents) 1)))]
+              (when-instance [^ExitExprent ex expr]
+                (for-each [^Exprent exprent (.getAllExprents ex true)]
+                  (when (instance? ConstExprent exprent)
+                    (.adjustConstType (cast ConstExprent exprent) (.-ret desc))
+                    (set! res true))))))))
+      res)))

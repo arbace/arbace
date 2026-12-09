@@ -1,0 +1,238 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/SwitchExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.exps)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler StatEdge)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement Statement SwitchStatement)
+        '(decompiler.struct StructField)
+        '(decompiler.struct.gen VarType)
+        '(decompiler.util TextBuffer)
+        '(java.util BitSet HashSet List Objects Set)
+        '(java.util.function Function Predicate))
+
+(defclass ^:public SwitchExprent
+  :extends Exprent
+
+  (field ^:private ^:final ^SwitchStatement backing)
+
+  (field ^:private ^VarType type)
+
+  (field ^:private ^:final ^boolean fallthrough)
+
+  (field ^:private ^:final ^boolean standalone)
+
+  (constructor ^:public [this ^SwitchStatement backing ^VarType type ^boolean fallthrough
+                         ^boolean standalone]
+    (super. Exprent$Type/SWITCH)
+    (set! (.-backing this) backing)
+    (set! (.-type this) type)
+    (set! (.-fallthrough this) fallthrough)
+    (set! (.-standalone this) standalone))
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (when-not (.isPhantom (.-backing this))
+      (throw (IllegalStateException. "Switch expression backing statement isn't phantom!")))
+    (let [buf (TextBuffer.)
+          switchType (.getExprType (.getHeadexprent (.-backing this)))
+          isExhaustive (.isExhaustive this)]
+      (.appendLineSeparator
+        (.append (.append buf (.toJava (.getHeadexprent (.-backing this)) indent)) " {"))
+      (loop [^int i 0]
+        (when (< i (.size (.getCaseStatements (.-backing this))))
+          (let [stat (cast Statement (.get (.getCaseStatements (.-backing this)) i))
+                ^{:tag (List StatEdge)} edges (cast List (.get (.getCaseEdges (.-backing this)) i))
+                ^{:tag (List Exprent)} values (cast List (.get (.getCaseValues (.-backing this)) i))
+                ^Exprent guard (when (> (.size (.getCaseGuards (.-backing this))) i)
+                                 (cast Exprent (.get (.getCaseGuards (.-backing this)) i)))]
+            (if (.synthesizedMatchException (.-backing this) stat edges)
+                (recur (unchecked-inc-int i))
+                (let [^:mutable hasDefault false]
+                  (for-each [^StatEdge edge edges]
+                    (when (identical? edge (.getDefaultEdge (.-backing this)))
+                      (when (or (not isExhaustive) (not (SwitchExprent/isSyntheticThrowEdge edge)))
+                        (set! hasDefault true))
+                      (break)))
+                  (let [^:mutable hasEdge false]
+                    (loop [^int j 0]
+                      (when (< j (.size edges))
+                        (let [^:mutable ^Exprent value (if (and
+                                                             (identical?
+                                                               (.get edges j)
+                                                               (.getDefaultEdge (.-backing this)))
+                                                             (<= (.size values) j))
+                                                           ^Exprent (ConstExprent.
+                                                                      VarType/VARTYPE_NULL
+                                                                      nil
+                                                                      nil)
+                                                           (cast Exprent (.get values j)))]
+                          (if (and (some? value)
+                                   (or (not hasDefault)
+                                       (identical? (.getExprType value) VarType/VARTYPE_NULL)))
+                              (do
+                                (if hasEdge
+                                    (.append buf ", ")
+                                    (.append (.appendIndent buf (unchecked-add-int indent 1))
+                                             "case "))
+                                (when (and (and (and
+                                                  (instance? ConstExprent value)
+                                                  (not (.-standalone this)))
+                                                (not
+                                                  (Objects/equals
+                                                    (.getExprType value)
+                                                    VarType/VARTYPE_NULL)))
+                                           (VarType/isPrimitiveOrBoxed switchType))
+                                  (set! value (.copy value))
+                                  (.setConstType (cast ConstExprent value) switchType))
+                                (cond
+                                  (and (instance? FieldExprent value)
+                                       (.isStatic (cast FieldExprent value)))
+                                    (let [field (cast FieldExprent value)]
+                                      (.appendField
+                                        buf
+                                        (.getName field)
+                                        false
+                                        (.getClassname field)
+                                        (.getName field)
+                                        (.getDescriptor field)))
+                                  (and (instance? FunctionExprent value)
+                                       (identical?
+                                         (.getFuncType (cast FunctionExprent value))
+                                         FunctionExprent$FunctionType/INSTANCEOF))
+                                    (let [pattern (cast
+                                                    Pattern
+                                                    (.get
+                                                      (.getAllExprents value)
+                                                      Exprent/SIDE_EFFECTS_FREE))]
+                                      (for-each [^VarExprent var (.getPatternVars pattern)]
+                                        (.setWritingPattern var))
+                                      (.append buf
+                                               (.toJava
+                                                 (cast Exprent (.get (.getAllExprents value) 2))
+                                                 indent)))
+                                  :else (.append buf (.toJava value indent)))
+                                (set! hasEdge true)
+                                (recur (unchecked-inc-int j)))
+                              (recur (unchecked-inc-int j))))))
+                    (when (some? guard) (.append (.append buf " when ") (.toJava guard)))
+                    (when hasDefault
+                      (if hasEdge
+                          (.append buf ", default")
+                          (do
+                            (when (and (instance? BasicBlockStatement stat)
+                                       (SwitchExprent/isEmptyDefault
+                                         (cast BasicBlockStatement stat)
+                                         (.-backing this)))
+                              (continue (unchecked-inc-int i)))
+                            (.append (.appendIndent buf (unchecked-add-int indent 1)) "default")))
+                      (set! hasEdge true))
+                    (if hasEdge
+                        (do
+                          (.append buf " -> ")
+                          (let [^:mutable simple (instance? BasicBlockStatement stat)]
+                            (when (and (some? (.getExprents stat))
+                                       (not (== (.size (.getExprents stat)) 1)))
+                              (set! simple false))
+                            (if simple
+                                (let [exprent (cast Exprent (.get (.getExprents stat) 0))]
+                                  (if (instance? YieldExprent exprent)
+                                      (let [content (.getContent (cast YieldExprent exprent))]
+                                        (when (and
+                                                (and
+                                                  (instance? ConstExprent content)
+                                                  (not
+                                                    (Objects/equals
+                                                      (.getExprType content)
+                                                      VarType/VARTYPE_NULL)))
+                                                (VarType/isPrimitiveOrBoxed (.-type this)))
+                                          (.setConstType (cast ConstExprent content) (.-type this)))
+                                        (.append
+                                          buf
+                                          (.append
+                                            (.toJava content (unchecked-add-int indent 1))
+                                            ";")))
+                                      (if-instance [^ExitExprent exit exprent]
+                                        (do
+                                          (when-not (identical?
+                                                      (.getExitType exit)
+                                                      ExitExprent$Type/THROW)
+                                            (throw
+                                              (IllegalStateException.
+                                                "Can't have return in switch expression")))
+                                          (.append
+                                            buf
+                                            (.append
+                                              (.toJava exit (unchecked-add-int indent 1))
+                                              ";")))
+                                        (.append
+                                          buf
+                                          (.append
+                                            (.toJava exprent (unchecked-add-int indent 1))
+                                            ";")))))
+                                (do
+                                  (.append buf "{")
+                                  (.appendLineSeparator buf)
+                                  (let [statBuf (.toJava stat (unchecked-add-int indent 2))]
+                                    (.append buf statBuf)
+                                    (.append (.appendIndent buf (unchecked-add-int indent 1)) "}"))))
+                            (.appendLineSeparator buf)
+                            (recur (unchecked-inc-int i))))
+                        (recur (unchecked-inc-int i)))))))))
+      (.append (.appendIndent buf indent) "}")
+      buf))
+
+  (method ^:private ^:static isEmptyDefault ^boolean [^BasicBlockStatement block
+                                                      ^SwitchStatement head]
+    (if (not (.isEmpty (.getExprents block)))
+        false
+        (let [^{:tag (List StatEdge)} edges (.getSuccessorEdgeView block 4)] (== (.size edges) 1))))
+
+  (method ^:private isExhaustive ^boolean [this]
+    (let [^{:tag (Set FieldExprent)} enumValuesSeen (^:diamond HashSet.)]
+      (for-each [^{:tag (List Exprent)} caseValue (.getCaseValues (.-backing this))]
+        (for-each [^Exprent exprent caseValue]
+          (when (and (instance? FieldExprent exprent) (.isStatic (cast FieldExprent exprent)))
+            (.add enumValuesSeen (cast FieldExprent exprent)))))
+      (let [enumTargetClass (.getClass (DecompilerContext/getStructContext)
+                                       (.-value (.getExprType (.getHeadexprent (.-backing this)))))]
+        (and (and (some? enumTargetClass) (.hasModifier enumTargetClass 16384))
+             (.allMatch (.map (.filter (.stream (.getFields enumTargetClass))
+                                       (lambda Predicate ^boolean [^StructField x]
+                                         (.hasModifier x 16384)))
+                              (method-ref Function ^String [StructField] StructField/.getName))
+                        (lambda Predicate ^boolean [^String fieldName]
+                          (.anyMatch (.stream enumValuesSeen)
+                                     (lambda Predicate ^boolean [^FieldExprent found]
+                                       (.equals (.getName found) fieldName)))))))))
+
+  (method ^:private ^:static isSyntheticThrowEdge ^boolean [^StatEdge edge]
+    (let [target (.getDestination edge)
+          ^{:tag (List Exprent)} targetExprs (.getExprents target)]
+      (if (and (some? targetExprs) (== (.size targetExprs) 1))
+          (let [targetExpr (cast Exprent (.get targetExprs 0))]
+            (and (and (instance? ExitExprent targetExpr)
+                      (identical? (.getExitType (cast ExitExprent targetExpr))
+                                  ExitExprent$Type/THROW))
+                 (or (.equals (.-value (.getExprType (.getValue (cast ExitExprent targetExpr))))
+                              "java/lang/IncompatibleClassChangeError")
+                     (.equals (.-value (.getExprType (.getValue (cast ExitExprent targetExpr))))
+                              "java/lang/MatchException"))))
+          false)))
+
+  (method ^:public setType ^void [this ^VarType type]
+    (set! (.-type this) type))
+
+  (method ^:public getPrecedence ^int [this] 1)
+
+  (method ^:public getExprType ^VarType [this] (.-type this))
+
+  (method ^:public copy ^Exprent [this]
+    (SwitchExprent. (.-backing this) (.-type this) (.-fallthrough this) (.-standalone this)))
+
+  (method ^:public getBacking ^SwitchStatement [this] (.-backing this))
+
+  (method ^:protected getAllExprents ^{:tag (List Exprent)} [this ^{:tag (List Exprent)} list]
+    list)
+
+  (method ^:public getBytecodeRange ^void [this ^BitSet values]
+    (.measureBytecode this values)))

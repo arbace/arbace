@@ -1,0 +1,1680 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/NewExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.exps)
+
+(import '(decompiler.main ClassWriter
+                          ClassesProcessor$ClassNode
+                          ClassesProcessor$ClassNode$Type
+                          DecompilerContext)
+        '(decompiler.main.extern IAlliinLogger$Severity)
+        '(decompiler.main.rels MethodWrapper)
+        '(decompiler.modules.decompiler DecHelper ExprProcessor ExprProcessor$NullCastType StatEdge)
+        '(decompiler.modules.decompiler.sforms SFormsConstructor VarMapHolder)
+        '(decompiler.modules.decompiler.stats Statement)
+        '(decompiler.modules.decompiler.vars CheckTypesResult VarVersionPair)
+        '(decompiler.struct StructClass StructField StructMethod)
+        '(decompiler.struct.attr StructGeneralAttribute)
+        '(decompiler.struct.consts PrimitiveConstant)
+        '(decompiler.struct.gen CodeType MethodDescriptor VarType)
+        '(decompiler.struct.gen.generics GenericMethodDescriptor GenericType)
+        '(decompiler.util InterpreterUtil TextBuffer)
+        '(decompiler.util.collections ListStack)
+        '(java.util ArrayList Arrays BitSet Collections HashMap LinkedList List Map)
+        '(java.util.function Consumer))
+
+(defclass ^:public NewExprent
+  :extends Exprent
+
+  (field ^:private ^InvocationExprent constructor)
+
+  (field ^:private ^:final ^VarType newType)
+
+  (field ^:private ^:final ^{:tag (List Exprent)} lstDims)
+
+  (field ^:private ^{:tag (List Exprent)} lstArrayElements (^:diamond ArrayList.))
+
+  (field ^:private ^boolean directArrayInit)
+
+  (field ^:private ^boolean qualifierNullChecked)
+
+  (field ^:private ^boolean isVarArgParam)
+
+  (field ^:private ^boolean anonymous)
+
+  (field ^:private ^boolean rawTarget false)
+
+  (field ^:private ^boolean lambda)
+
+  (field ^:private ^boolean returnUpcast)
+
+  (field ^:private ^boolean methodReference false)
+
+  (field ^:private ^boolean enumConst)
+
+  (field ^:private ^{:tag (List VarType)} genericArgs (^:diamond ArrayList.))
+
+  (field ^:private ^VarType inferredLambdaType nil)
+
+  (constructor ^:public [this ^VarType newType ^{:tag (ListStack Exprent)} stack ^int arrayDim
+                         ^BitSet bytecodeOffsets]
+    (this. newType (NewExprent/getDimensions arrayDim stack) bytecodeOffsets))
+
+  (constructor ^:public [this ^VarType newType ^{:tag (List Exprent)} lstDims
+                         ^BitSet bytecodeOffsets]
+    (super. Exprent$Type/NEW)
+    (set! (.-newType this) newType)
+    (set! (.-lstDims this) lstDims)
+    (set! (.-anonymous this) false)
+    (set! (.-lambda this) false)
+    (when (and (identical? (.-type newType) CodeType/OBJECT) (== (.-arrayDim newType) 0))
+      (let [node (cast ClassesProcessor$ClassNode
+                       (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                             (.-value newType)))]
+        (when (and (some? node)
+                   (or (identical? (.-type node) ClassesProcessor$ClassNode$Type/ANONYMOUS)
+                       (identical? (.-type node) ClassesProcessor$ClassNode$Type/LAMBDA)))
+          (set! (.-anonymous this) true)
+          (when (identical? (.-type node) ClassesProcessor$ClassNode$Type/LAMBDA)
+            (set! (.-lambda this) true)
+            (set! (.-methodReference this) (.-is_method_reference (.-lambdaInformation node)))))))
+    (.addBytecodeOffsets this bytecodeOffsets))
+
+  (method ^:private ^:static getDimensions ^{:tag (List Exprent)} [^int arrayDim
+                                                                   ^{:tag (ListStack Exprent)} stack]
+    (let [^{:tag (List Exprent)} lstDims (^:diamond ArrayList.)]
+      (loop [^int i 0]
+        (when (< i arrayDim)
+          (.add lstDims 0 (cast Exprent (.pop stack)))
+          (recur (unchecked-inc-int i))))
+      lstDims))
+
+  (method ^:public getExprType ^VarType [this]
+    (if (.-anonymous this)
+        (.-anonymousClassType
+          (cast ClassesProcessor$ClassNode
+                (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                      (.-value (.-newType this)))))
+        (.-newType this)))
+
+  (method ^:public getInferredExprType ^VarType [this ^VarType upperBound]
+    (.clear (.-genericArgs this))
+    (when (and (not (.-lambda this)) (identical? (.-type (.-newType this)) CodeType/OBJECT))
+      (let [node (.getClass (DecompilerContext/getStructContext) (.-value (.-newType this)))]
+        (if (or (nil? node) (nil? (.getSignature node)))
+            (when (and (and (> (.-arrayDim (.-newType this)) 0)
+                            (not (.isEmpty (.-lstArrayElements this))))
+                       (.equals (.-value (.-newType this)) (.-value VarType/VARTYPE_OBJECT)))
+              (let [first (.getInferredExprType (cast Exprent (.get (.-lstArrayElements this) 0))
+                                                nil)]
+                (when (identical? (.-type first) CodeType/GENVAR)
+                  (let [^:mutable matches true]
+                    (loop [^int i 1]
+                      (when (< i (.size (.-lstArrayElements this)))
+                        (let [type (.getInferredExprType
+                                     (cast Exprent (.get (.-lstArrayElements this) i))
+                                     nil)]
+                          (if (not (.equals type first))
+                              (set! matches false)
+                              (recur (unchecked-inc-int i))))))
+                    (when matches (return (.resizeArrayDim first (.-arrayDim (.-newType this)))))))))
+            (do
+              (when (.-anonymous this)
+                (if (and (.equals VarType/VARTYPE_OBJECT (.-superclass (.getSignature node)))
+                         (not (.isEmpty (.-superinterfaces (.getSignature node)))))
+                    (return (cast VarType (.get (.-superinterfaces (.getSignature node)) 0)))
+                    (return (.-superclass (.getSignature node)))))
+              (when (and (== (.-arrayDim (.-newType this)) 0)
+                         (not (.isEmpty (.-fparameters (.getSignature node)))))
+                (let [sig (.getSignature node)]
+                  (when (some? (.-constructor this))
+                    (let [ret (.getInferredExprType (.-constructor this) upperBound)]
+                      (return (if (not (identical? (.-type ret) CodeType/VOID))
+                                  ret
+                                  (.getExprType this)))))
+                  (let [^{:tag (Map VarType VarType)} genericsMap (^:diamond HashMap.)]
+                    (.gatherGenerics this upperBound (.-genericType sig) genericsMap)
+                    (.getGenericArgs this (.-fparameters sig) genericsMap (.-genericArgs this))
+                    (let [_new (.remap (.-genericType sig) genericsMap)]
+                      (when-not (identical? (.-genericType sig) _new) (return _new))))))))))
+    (when (.-lambda this)
+      (let [node (cast ClassesProcessor$ClassNode
+                       (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                             (.-value (.-newType this))))]
+        (when (some? node)
+          (let [classType (.-anonymousClassType node)
+                cls (.getClass (DecompilerContext/getStructContext) (.-value classType))
+                desc (MethodDescriptor/parseDescriptor
+                       (.-method_descriptor (.-lambdaInformation node)))
+                methodCls (.getClass (DecompilerContext/getStructContext)
+                                     (.-content_class_name (.-lambdaInformation node)))]
+            (if (or (or (nil? cls) (nil? (.getSignature cls))) (nil? methodCls))
+                (set! (.-inferredLambdaType this) classType)
+                (let [refMethod (.getLambdaMethod this cls)
+                      method (.getMethod methodCls
+                                         (.-content_method_name (.-lambdaInformation node))
+                                         (.-content_method_descriptor (.-lambdaInformation node)))]
+                  (when (and (and (some? method) (some? refMethod))
+                             (some? (.getSignature refMethod)))
+                    (let [ret (.-genericType (.getSignature cls))
+                          ^{:tag (HashMap VarType VarType)} genericsMap (^:diamond HashMap.)
+                          ^{:tag (Map VarType (List VarType))} named (.getNamedGenerics this)]
+                      (.gatherGenerics this upperBound ret genericsMap)
+                      (let [^{:tag (HashMap VarType VarType)} instanceMap (^:diamond HashMap.)]
+                        (when (and (.isMethodReference this) (some? (.getSignature methodCls)))
+                          (let [first (cast VarType (.get (.getArguments ret) 0))]
+                            (if (nil? (.getInstance (.-constructor this)))
+                                (when (some? (.getSignature method))
+                                  (let [^int shift (if (and
+                                                         (and
+                                                           (not
+                                                             (.-is_content_method_static
+                                                               (.-lambdaInformation node)))
+                                                           (not
+                                                             (.equals (.getName method) "<init>")))
+                                                         (==
+                                                           (.size
+                                                             (.-parameterTypes
+                                                               (.getSignature refMethod)))
+                                                           (unchecked-add-int
+                                                             (.size
+                                                               (.-parameterTypes
+                                                                 (.getSignature method)))
+                                                             1)))
+                                                       1
+                                                       0)]
+                                    (loop [^int i 0]
+                                      (when (< i (.size (.-parameterTypes (.getSignature method))))
+                                        (let [mtype (cast
+                                                      VarType
+                                                      (.get
+                                                        (.-parameterTypes (.getSignature method))
+                                                        i))
+                                              rtype (cast
+                                                      VarType
+                                                      (.get
+                                                        (.-parameterTypes (.getSignature refMethod))
+                                                        (unchecked-add-int i shift)))]
+                                          (if (and
+                                                (and
+                                                  (identical? (.-type mtype) CodeType/GENVAR)
+                                                  (identical? (.-type rtype) CodeType/GENVAR))
+                                                (.containsKey genericsMap rtype))
+                                              (let [^:mutable mapped (cast
+                                                                       VarType
+                                                                       (.get genericsMap rtype))]
+                                                (when (== shift 1)
+                                                  (when-instance [^GenericType genMapped mapped]
+                                                    (when-not (== (.getWildcard genMapped) 4)
+                                                      (set!
+                                                        mapped
+                                                        (GenericType/withWildcard mapped 4)))))
+                                                (.put instanceMap mtype mapped)
+                                                (recur (unchecked-inc-int i)))
+                                              (recur (unchecked-inc-int i))))))
+                                    (when (and (== shift 1) (not (.isEmpty instanceMap)))
+                                      (let [receiver (cast
+                                                       VarType
+                                                       (.get
+                                                         (.-parameterTypes
+                                                           (.getSignature refMethod))
+                                                         0))
+                                            current (cast VarType (.get genericsMap receiver))]
+                                        (when (and
+                                                (identical? (.-type receiver) CodeType/GENVAR)
+                                                (or
+                                                  (nil? current)
+                                                  (and
+                                                    (.isGeneric current)
+                                                    (.hasUnknownGenericType
+                                                      (cast GenericType current)
+                                                      (.keySet named)))))
+                                          (.put genericsMap
+                                                receiver
+                                                (.remap
+                                                  (.-genericType (.getSignature methodCls))
+                                                  instanceMap)))))))
+                                (let [instanceType (.getInferredExprType
+                                                     (.getInstance (.-constructor this))
+                                                     nil)]
+                                  (when (.isGeneric instanceType)
+                                    (.mapGenVarsTo
+                                      (.-genericType (.getSignature methodCls))
+                                      (cast GenericType instanceType)
+                                      instanceMap))))))
+                        (let [^{:tag (List VarType)} types (if (some? (.getSignature method))
+                                                               (.-parameterTypes
+                                                                 (.getSignature method))
+                                                               (Arrays/asList (.-params desc)))]
+                          (loop [^int i 0]
+                            (when (< i (.size types))
+                              (let [^{:tag (List VarType)} parameterTypes (.-parameterTypes
+                                                                            (.getSignature
+                                                                              refMethod))]
+                                (if (and (and (< i (.size parameterTypes))
+                                              (identical?
+                                                (.-type (cast VarType (.get parameterTypes i)))
+                                                CodeType/GENVAR))
+                                         (not (.containsKey genericsMap (.get parameterTypes i))))
+                                    (let [^:mutable realType (cast VarType (.get types i))
+                                          typeCls (.getClass
+                                                    (DecompilerContext/getStructContext)
+                                                    (.-value realType))]
+                                      (when (and
+                                              (and (some? typeCls) (some? (.getSignature typeCls)))
+                                              (not
+                                                (.equals
+                                                  realType
+                                                  (.-genericType (.getSignature typeCls)))))
+                                        (set! realType
+                                              (.resizeArrayDim
+                                                (.-genericType (.getSignature typeCls))
+                                                (.-arrayDim realType))))
+                                      (.put genericsMap
+                                            (cast VarType (.get parameterTypes i))
+                                            realType)
+                                      (recur (unchecked-inc-int i)))
+                                    (recur (unchecked-inc-int i))))))
+                          (when (identical? (.-type (.-returnType (.getSignature refMethod)))
+                                            CodeType/GENVAR)
+                            (let [key (.-returnType (.getSignature refMethod))]
+                              (cond
+                                (.equals (.getName method) "<init>")
+                                  (if (nil? (.getSignature methodCls))
+                                      (.put genericsMap
+                                            key
+                                            (GenericType/parse
+                                              (java-str "L" (.-qualifiedName methodCls) ";")))
+                                      (.put genericsMap
+                                            key
+                                            (.-genericType (.getSignature methodCls))))
+                                (or (some? (.getSignature method))
+                                    (not (.equals (.-ret desc) VarType/VARTYPE_OBJECT)))
+                                  (let [current (cast VarType (.get genericsMap key))
+                                        ^:mutable ^VarType returnType (if (some?
+                                                                            (.getSignature method))
+                                                                          (.remap
+                                                                            (.-returnType
+                                                                              (.getSignature method))
+                                                                            instanceMap)
+                                                                          (.-ret desc))
+                                        ^StructClass retCls (when (some? returnType)
+                                                              (.getClass
+                                                                (DecompilerContext/getStructContext)
+                                                                (.-value returnType)))]
+                                    (when (and (and
+                                                 (and
+                                                   (not (.isMethodReference this))
+                                                   (some? retCls))
+                                                 (some? (.getSignature retCls)))
+                                               (not
+                                                 (.equalsExact
+                                                   (.-genericType (.getSignature retCls))
+                                                   returnType)))
+                                      (let [^VarType retUB (if (and
+                                                                 (some? current)
+                                                                 (.equals current returnType))
+                                                               current
+                                                               returnType)
+                                            realType (NewExprent/getLambdaReturnType
+                                                       node
+                                                       refMethod
+                                                       retUB
+                                                       genericsMap)]
+                                        (when (some? realType) (set! returnType realType))))
+                                    (let [scopedVariable (and
+                                                           (and
+                                                             (some? current)
+                                                             (identical?
+                                                               (.-type current)
+                                                               CodeType/GENVAR))
+                                                           (.containsKey
+                                                             named
+                                                             (.resizeArrayDim current 0)))
+                                          add (or
+                                                (or (nil? current) (nil? returnType))
+                                                (and
+                                                  (or
+                                                    (.isGeneric returnType)
+                                                    (not
+                                                      (.equals returnType (.get genericsMap key))))
+                                                  (not scopedVariable)))]
+                                      (when add
+                                        (let [prior (cast VarType (.get genericsMap key))
+                                              ^:mutable addToMap true]
+                                          (when (and
+                                                  (and
+                                                    (and
+                                                      (and (some? returnType) (some? prior))
+                                                      (.isGeneric prior))
+                                                    (not
+                                                      (.isTypeUnfinished (cast GenericType prior))))
+                                                  (.instanceOf
+                                                    (DecompilerContext/getStructContext)
+                                                    (.-value returnType)
+                                                    (.-value prior)))
+                                            (set! addToMap false))
+                                          (when addToMap (.put genericsMap key returnType)))))))))
+                          (.forEach (.getAllGenericVars ret)
+                                    (arbace.core/lambda
+                                      Consumer
+                                      ^void [^GenericType from]
+                                      (.putIfAbsent genericsMap from GenericType/DUMMY_VAR)))
+                          (when-not (.isEmpty genericsMap)
+                            (let [_new (.remap ret genericsMap)]
+                              (when-not (identical? _new ret)
+                                (when (or (not (.isGeneric _new))
+                                          (not (.hasUnknownGenericType
+                                                 (cast GenericType _new)
+                                                 (.keySet named))))
+                                  (set! (.-inferredLambdaType this) _new))
+                                (return _new))))))))))))))
+    (.getExprType this))
+
+  (method ^:public checkExprTypeBounds ^CheckTypesResult [this]
+    (let [result (CheckTypesResult.)]
+      (if (== (.-arrayDim (.-newType this)) 0)
+          (when (some? (.-constructor this)) (return (.checkExprTypeBounds (.-constructor this))))
+          (do
+            (for-each [^Exprent dim (.-lstDims this)]
+              (.addExprLowerBound result dim VarType/VARTYPE_BYTECHAR)
+              (.addExprUpperBound result dim VarType/VARTYPE_INT))
+            (when (== (.-arrayDim (.-newType this)) 1)
+              (let [leftType (.decreaseArrayDim (.-newType this))]
+                (for-each [^Exprent element (.-lstArrayElements this)]
+                  (.addExprLowerBound result
+                                      element
+                                      (VarType/findFamilyBottom (.-typeFamily leftType)))
+                  (.addExprUpperBound result element leftType))))))
+      result))
+
+  (method ^:public getAllExprents ^{:tag (List Exprent)} [this ^{:tag (List Exprent)} lst]
+    (if (== (.-arrayDim (.-newType this)) 0)
+        (when (some? (.-constructor this))
+          (let [constructor (.getInstance (.-constructor this))]
+            (when (some? constructor) (.add lst constructor))
+            (.addAll lst (.getLstParameters (.-constructor this)))))
+        (do (.addAll lst (.-lstDims this)) (.addAll lst (.-lstArrayElements this))))
+    lst)
+
+  (method ^:public copy ^Exprent [this]
+    (let [^{:tag (List Exprent)} lst (^:diamond ArrayList.)]
+      (for-each [^Exprent expr (.-lstDims this)] (.add lst (.copy expr)))
+      (let [ret (NewExprent. (.-newType this) lst (.-bytecode this))]
+        (.setConstructor
+          ret
+          ^InvocationExprent (when (some? (.-constructor this))
+                               (cast InvocationExprent (.copy (.-constructor this)))))
+        (.setLstArrayElements ret (DecHelper/copyExprentList (.-lstArrayElements this)))
+        (.setDirectArrayInit ret (.-directArrayInit this))
+        (.setAnonymous ret (.-anonymous this))
+        (.setEnumConst ret (.-enumConst this))
+        (.setQualifierNullChecked ret (.-qualifierNullChecked this))
+        ret)))
+
+  (method ^:public getPrecedence ^int [this] 1)
+
+  (method ^:private writesAnonymousDiamond ^boolean [this ^StructClass cl ^VarType superinterface]
+    (and (not (.-rawTarget this)) (NewExprent/hasAnonymousDiamondEvidence cl superinterface)))
+
+  (method ^:public getAnonymousDiamondTarget ^VarType [this]
+    (when-not (or (or (not (.-anonymous this)) (.-lambda this)) (.-enumConst this))
+      (let [child (cast ClassesProcessor$ClassNode
+                        (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                              (.-value (.-newType this))))]
+        (when-not (or (nil? child) (nil? (.getWrapper child)))
+          (let [descriptor (.getSignature (.getClassStruct (.getWrapper child)))]
+            (when-not (or (nil? descriptor) (not (== (.size (.-superinterfaces descriptor)) 1)))
+              (let [superinterface (cast VarType (.get (.-superinterfaces descriptor) 0))]
+                (when (NewExprent/hasAnonymousDiamondEvidence (.-classStruct child) superinterface)
+                  superinterface))))))))
+
+  (method ^:private ^:static hasAnonymousDiamondEvidence ^boolean [^StructClass cl
+                                                                   ^VarType superinterface]
+    (if-instance [^GenericType iface superinterface]
+      (if (.isEmpty (.getArguments iface))
+          false
+          (let [^:mutable captures false]
+            (for-each [^StructField fd (.getFields cl)]
+              (when (.startsWith (.getName fd) "val$") (set! captures true) (break)))
+            (if (not captures)
+                false
+                (do
+                  (for-each [^StructMethod mt (.getMethods cl)]
+                    (when (and
+                            (.equals (.getName mt) "<init>")
+                            (some? (.getAttribute mt StructGeneralAttribute/ATTRIBUTE_SIGNATURE)))
+                      (return false)))
+                  true))))
+      false))
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (let [buf (TextBuffer.)]
+      (cond
+        (.-anonymous this)
+          (let [child (cast ClassesProcessor$ClassNode
+                            (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                  (.-value (.-newType this))))
+                selfReference (identical? (DecompilerContext/getContextProperty
+                                            DecompilerContext/CURRENT_CLASS_NODE)
+                                          child)
+                ^:mutable ^int superQualifier -1]
+            (when (and (not (.-enumConst this))
+                       (or (not (.-lambda this))
+                           (DecompilerContext/getOption "lambda-to-anonymous-class")))
+              (let [^:mutable ^TextBuffer enclosing nil]
+                (when (and (not (.-lambda this)) (some? (.-constructor this)))
+                  (set! superQualifier (NewExprent/superQualifierIndex child (.-constructor this)))
+                  (if (>= superQualifier 0)
+                      (set! enclosing
+                            (NewExprent/qualifierToJava
+                              (cast Exprent
+                                    (.get (.getLstParameters (.-constructor this)) superQualifier))
+                              indent))
+                      (set! enclosing
+                            (NewExprent/getQualifiedNewInstance
+                              (.-value (.-anonymousClassType child))
+                              (.getLstParameters (.-constructor this))
+                              indent
+                              (.-qualifierNullChecked this))))
+                  (when (some? enclosing) (.append (.append buf enclosing) \.)))
+                (.append buf "new ")
+                (if selfReference
+                    (.append buf "<anonymous constructor>")
+                    (let [^:mutable typename (ExprProcessor/getCastTypeName
+                                               (.-anonymousClassType child))]
+                      (when (some? enclosing)
+                        (let [anonymousNode (cast
+                                              ClassesProcessor$ClassNode
+                                              (.get
+                                                (.getMapRootClasses
+                                                  (DecompilerContext/getClassProcessor))
+                                                (.-value (.-anonymousClassType child))))]
+                          (if (nil? anonymousNode)
+                              (set! typename
+                                    (.substring typename
+                                                (unchecked-add-int (.lastIndexOf typename 46) 1)))
+                              (set! typename (.-simpleName anonymousNode)))))
+                      (let [^:mutable appendType true]
+                        (when (some? (.getWrapper child))
+                          (let [descriptor (.getSignature (.getClassStruct (.getWrapper child)))]
+                            (when (some? descriptor)
+                              (if (.isEmpty (.-superinterfaces descriptor))
+                                  (.appendCastTypeName buf (.-superclass descriptor))
+                                  (do
+                                    (when (and (> (.size (.-superinterfaces descriptor)) 1)
+                                               (not (.-lambda this)))
+                                      (.writeMessage
+                                        (DecompilerContext/getLogger)
+                                        (java-str
+                                          "Inconsistent anonymous class signature: "
+                                          (.-qualifiedName (.-classStruct child)))
+                                        IAlliinLogger$Severity/WARN))
+                                    (let [superinterface (cast
+                                                           VarType
+                                                           (.get (.-superinterfaces descriptor) 0))]
+                                      (if (.writesAnonymousDiamond
+                                            this
+                                            (.-classStruct child)
+                                            superinterface)
+                                          (let [raw (cast GenericType superinterface)]
+                                            (.appendCastTypeName
+                                              buf
+                                              (GenericType.
+                                                (.-type raw)
+                                                (.-arrayDim raw)
+                                                (.-value raw)
+                                                (.getParent raw)
+                                                (Collections/emptyList)
+                                                (.getWildcard raw)))
+                                            (.append buf "<>"))
+                                          (.appendCastTypeName buf superinterface)))))
+                              (set! appendType false))))
+                        (when appendType
+                          (.appendCastTypeName buf typename (.-anonymousClassType child))))))))
+            (if (or (.-lambda this) (nil? (.-constructor this)))
+                (do (.appendParameters this buf (.-genericArgs this)) (.append buf \())
+                (do
+                  (.appendParameters this buf (.getGenericArgs (.-constructor this)))
+                  (.append (.append buf \()
+                           (.appendParamList (.-constructor this) indent superQualifier))))
+            (.append buf \))
+            (when (and (.-enumConst this) (== (.length buf) 2)) (.setLength buf 0))
+            (if (.-lambda this)
+                (do
+                  (when-not (DecompilerContext/getOption "lambda-to-anonymous-class")
+                    (.setLength buf 0))
+                  (.setLambdaGenericTypes this)
+                  (let [^Exprent methodObject (when (some? (.-constructor this))
+                                                (.getInstance (.-constructor this)))]
+                    (.classLambdaToJava (ClassWriter.)
+                                        child
+                                        buf
+                                        methodObject
+                                        indent
+                                        ^List (when (some? (.-constructor this))
+                                                (.getLstParameters (.-constructor this))))))
+                (when-not selfReference (.writeClass (ClassWriter.) child buf indent))))
+        (.-directArrayInit this)
+          (let [leftType (.decreaseArrayDim (.-newType this))]
+            (.append buf \{)
+            (when-not (.isEmpty (.-lstArrayElements this))
+              (.pushNewlineGroup buf indent 2)
+              (.appendPossibleNewline buf)
+              (.pushNewlineGroup buf indent 0))
+            (loop [^int i 0]
+              (when (< i (.size (.-lstArrayElements this)))
+                (when (> i 0) (.appendPossibleNewline (.append buf ",") " "))
+                (ExprProcessor/getCastedExprent (cast Exprent (.get (.-lstArrayElements this) i))
+                                                leftType
+                                                buf
+                                                indent
+                                                false)
+                (recur (unchecked-inc-int i))))
+            (when-not (.isEmpty (.-lstArrayElements this))
+              (.popNewlineGroup buf)
+              (.appendPossibleNewline buf "" true)
+              (.popNewlineGroup buf))
+            (.append buf \}))
+        (== (.-arrayDim (.-newType this)) 0)
+          (do
+            (when-not (.-enumConst this)
+              (let [^:mutable ^TextBuffer enclosing nil]
+                (when (some? (.-constructor this))
+                  (set! enclosing
+                        (NewExprent/getQualifiedNewInstance
+                          (.-value (.-newType this))
+                          (.getLstParameters (.-constructor this))
+                          indent
+                          (.-qualifierNullChecked this)))
+                  (when (some? enclosing) (.append (.append buf enclosing) \.)))
+                (.append buf "new ")
+                (let [^:mutable typename (ExprProcessor/getTypeName (.-newType this) true false)]
+                  (if (nil? enclosing)
+                      (when (.isInheritedInnerGeneric this)
+                        (let [args (.indexOf typename 60)
+                              dot (.lastIndexOf typename
+                                                46
+                                                (if (< args 0)
+                                                    (unchecked-subtract-int (.length typename) 1)
+                                                    args))]
+                          (when (>= dot 0)
+                            (set! typename (.substring typename (unchecked-add-int dot 1))))))
+                      (let [newNode (cast ClassesProcessor$ClassNode
+                                          (.get (.getMapRootClasses
+                                                  (DecompilerContext/getClassProcessor))
+                                                (.-value (.-newType this))))]
+                        (if (nil? newNode)
+                            (set! typename
+                                  (.substring typename
+                                              (unchecked-add-int (.lastIndexOf typename 46) 1)))
+                            (set! typename (.-simpleName newNode)))))
+                  (.appendTypeName buf typename (.-newType this)))))
+            (when (some? (.-constructor this))
+              (let [^int start (if (.-enumConst this) 2 0)]
+                (when (or (not (.-enumConst this))
+                          (< start (.size (.getLstParameters (.-constructor this)))))
+                  (.appendParameters this buf (.getGenericArgs (.-constructor this)))
+                  (.append (.append (.append buf \() (.appendParamList (.-constructor this) indent))
+                           \))))))
+        (.-isVarArgParam this)
+          (let [leftType (.decreaseArrayDim (.-newType this))]
+            (loop [^int i 0]
+              (when (< i (.size (.-lstArrayElements this)))
+                (when (> i 0) (.appendPossibleNewline (.append buf ",") " "))
+                (let [element (cast Exprent (.get (.-lstArrayElements this) i))]
+                  (when (instance? NewExprent element)
+                    (.setDirectArrayInit (cast NewExprent element) false))
+                  (ExprProcessor/getCastedExprent
+                    element
+                    leftType
+                    buf
+                    indent
+                    ExprProcessor$NullCastType/DONT_CAST
+                    false
+                    true
+                    false)
+                  (recur (unchecked-inc-int i)))))
+            (when (== (.size (.-lstArrayElements this)) 1)
+              (let [elementType (.getExprType (cast Exprent (.get (.-lstArrayElements this) 0)))]
+                (when (and (and (identical? (.-type elementType) CodeType/OBJECT)
+                                (.equals (.-value elementType) "java/lang/Object"))
+                           (>= (.-arrayDim elementType) 1))
+                  (.prepend buf "(Object)")
+                  (.addClassToken buf 1 6 "java/lang/Object")))))
+        :else
+          (do
+            (.appendTypeName (.append buf "new ")
+                             (ExprProcessor/getTypeName (.-newType this) true false)
+                             (.-newType this))
+            (if (.isEmpty (.-lstArrayElements this))
+                (loop [^int i 0]
+                  (when (< i (.-arrayDim (.-newType this)))
+                    (.append buf \[)
+                    (when (< i (.size (.-lstDims this)))
+                      (when (identical? (.-type (cast Exprent (.get (.-lstDims this) i)))
+                                        Exprent$Type/CONST)
+                        (.adjustConstType (cast ConstExprent (.get (.-lstDims this) i))
+                                          VarType/VARTYPE_INT))
+                      (.append buf (.toJava (cast Exprent (.get (.-lstDims this) i)) indent)))
+                    (.append buf \])
+                    (recur (unchecked-inc-int i))))
+                (do
+                  (loop [^int i 0]
+                    (when (< i (.-arrayDim (.-newType this)))
+                      (.append buf "[]")
+                      (recur (unchecked-inc-int i))))
+                  (let [leftType (.decreaseArrayDim (.-newType this))]
+                    (.append buf \{)
+                    (.pushNewlineGroup buf indent 1)
+                    (.appendPossibleNewline buf)
+                    (.pushNewlineGroup buf indent 0)
+                    (loop [^int i 0]
+                      (when (< i (.size (.-lstArrayElements this)))
+                        (when (> i 0) (.appendPossibleNewline (.append buf ",") " "))
+                        (ExprProcessor/getCastedExprent
+                          (cast Exprent (.get (.-lstArrayElements this) i))
+                          leftType
+                          buf
+                          indent
+                          false)
+                        (recur (unchecked-inc-int i))))
+                    (.popNewlineGroup buf)
+                    (.appendPossibleNewline buf "" true)
+                    (.append buf \})
+                    (.popNewlineGroup buf))))))
+      buf))
+
+  (method ^:public ^:static probablySyntheticParameter ^boolean [^String className]
+    (let [node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (DecompilerContext/getClassProcessor)) className))]
+      (and (some? node) (identical? (.-type node) ClassesProcessor$ClassNode$Type/ANONYMOUS))))
+
+  (method ^:private isInheritedInnerGeneric ^boolean [this]
+    (if (== (.-arrayDim (.-newType this)) 0)
+        (let [node (cast ClassesProcessor$ClassNode
+                         (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                               (.-value (.-newType this))))]
+          (cond
+            (or (or (or (nil? node)
+                        (not (identical? (.-type node) ClassesProcessor$ClassNode$Type/MEMBER)))
+                    (not (== (bit-and-int (.-access node) 8) 0)))
+                (nil? (.-parent node)))
+              false
+            (NewExprent/hasTypeParameters (.-classStruct (.-parent node)))
+              (do
+                (loop [current (cast ClassesProcessor$ClassNode
+                                     (DecompilerContext/getContextProperty
+                                       DecompilerContext/CURRENT_CLASS_NODE))]
+                  (if (some? current)
+                      (if (.equals (.-qualifiedName (.-classStruct current))
+                                   (.-qualifiedName (.-classStruct (.-parent node))))
+                          (return true)
+                          (recur (.-parent current)))
+                      nil))
+                false)
+            :else false))
+        false))
+
+  (method ^:private ^:static hasTypeParameters ^boolean [^StructClass cl]
+    (and (and (some? cl) (some? (.getSignature cl)))
+         (not (.isEmpty (.-fparameters (.getSignature cl))))))
+
+  (method ^:private ^:static isImplicitEnclosing ^boolean [^ClassesProcessor$ClassNode node
+                                                           ^ClassesProcessor$ClassNode current
+                                                           ^String thisClassname]
+    (and (some? (.-parent node))
+         (NewExprent/isImplicitEnclosing (.-qualifiedName (.-classStruct (.-parent node)))
+                                         current
+                                         thisClassname)))
+
+  (method ^:private ^:static isImplicitEnclosing ^boolean [^String enclosingName
+                                                           ^ClassesProcessor$ClassNode current
+                                                           ^String thisClassname]
+    (if (or (nil? thisClassname)
+            (and (not (.equals enclosingName thisClassname))
+                 (not
+                   (.instanceOf (DecompilerContext/getStructContext) thisClassname enclosingName))))
+        false
+        (do
+          (loop [nd current]
+            (when (some? nd)
+              (when (.equals (.-qualifiedName (.-classStruct nd)) thisClassname) (return true))
+              (if (not (== (bit-and-int (.-access nd) 8) 0)) (return false) (recur (.-parent nd)))))
+          false)))
+
+  (method ^:public setQualifierNullChecked ^void [this ^boolean qualifierNullChecked]
+    (set! (.-qualifierNullChecked this) qualifierNullChecked))
+
+  (method ^:public ^:static superQualifierIndex ^int [^ClassesProcessor$ClassNode child
+                                                      ^InvocationExprent constructor]
+    (if (or (or (not (identical? (.-type child) ClassesProcessor$ClassNode$Type/ANONYMOUS))
+                (nil? (.-superInvocation child)))
+            (not (identical? (.getFunctype constructor) InvocationExprent$Type/INIT)))
+        -1
+        (let [^{:tag (List Exprent)} superParams (.getLstParameters (.-superInvocation child))]
+          (if (not (.isEmpty superParams))
+              (if-instance [^VarExprent qualifier (.get superParams 0)]
+                (let [superNode (cast ClassesProcessor$ClassNode
+                                      (.get (.getMapRootClasses
+                                              (DecompilerContext/getClassProcessor))
+                                            (.getClassname (.-superInvocation child))))]
+                  (if (or (or (or (nil? superNode)
+                                  (not (identical?
+                                         (.-type superNode)
+                                         ClassesProcessor$ClassNode$Type/MEMBER)))
+                              (not (== (bit-and-int (.-access superNode) 8) 0)))
+                          (nil? (.-parent superNode)))
+                      -1
+                      (let [outer (aget (.-params (.getDescriptor (.-superInvocation child))) 0)]
+                        (if (and (and (identical? (.-type outer) CodeType/OBJECT)
+                                      (== (.-arrayDim outer) 0))
+                                 (.equals (.-value outer)
+                                          (.-qualifiedName (.-classStruct (.-parent superNode)))))
+                            (let [md (MethodDescriptor/parseDescriptor
+                                       (.getStringDescriptor constructor))
+                                  ^:mutable ^int slot 1]
+                              (loop [^int i 0]
+                                (when (and (< i (alength (.-params md)))
+                                           (< i (.size (.getLstParameters constructor))))
+                                  (when (== slot (.getIndex qualifier))
+                                    (return (if (and
+                                                  (.equals (aget (.-params md) i) outer)
+                                                  (NewExprent/writesQualifier
+                                                    superNode
+                                                    (cast
+                                                      Exprent
+                                                      (.get (.getLstParameters constructor) i))))
+                                                i
+                                                -1)))
+                                  (set! slot
+                                        (unchecked-add-int
+                                          slot
+                                          (.-stackSize (aget (.-params md) i))))
+                                  (recur (unchecked-inc-int i))))
+                              -1)
+                            -1))))
+                -1)
+              -1))))
+
+  (method ^:private ^:static writesQualifier ^boolean [^ClassesProcessor$ClassNode node
+                                                       ^Exprent enclosing]
+    (if-instance [^VarExprent varEnclosing enclosing]
+      (let [current (cast ClassesProcessor$ClassNode
+                          (DecompilerContext/getContextProperty
+                            DecompilerContext/CURRENT_CLASS_NODE))
+            this_classname (cast String
+                                 (.get (.getThisVars (.getProcessor varEnclosing))
+                                       (VarVersionPair. varEnclosing)))]
+        (and (not (.equals (.-qualifiedName (.-classStruct current)) this_classname))
+             (not (NewExprent/isImplicitEnclosing node current this_classname))))
+      true))
+
+  (method ^:private ^:static qualifierToJava ^TextBuffer [^Exprent enclosing ^int indent]
+    (let [res (.toJava enclosing indent)]
+      (when (and (> (.getPrecedence enclosing) 0) (not (instance? NewExprent enclosing)))
+        (.encloseWithParens res))
+      res))
+
+  (method ^:public ^:static getQualifiedNewInstance ^TextBuffer [^String classname
+                                                                 ^{:tag (List Exprent)} lstParams
+                                                                 ^int indent]
+    (NewExprent/getQualifiedNewInstance classname lstParams indent false))
+
+  (method ^:public ^:static getQualifiedNewInstance ^TextBuffer [^String classname
+                                                                 ^{:tag (List Exprent)} lstParams
+                                                                 ^int indent ^boolean forced]
+    (let [node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (DecompilerContext/getClassProcessor)) classname))]
+      (if (nil? node)
+          (NewExprent/getQualifiedLibraryNewInstance classname lstParams indent forced)
+          (do
+            (when (and (and (and (not (identical?
+                                        (.-type node)
+                                        ClassesProcessor$ClassNode$Type/ROOT))
+                                 (not (identical?
+                                        (.-type node)
+                                        ClassesProcessor$ClassNode$Type/LOCAL)))
+                            (== (bit-and-int (.-access node) 8) 0))
+                       (not (.isEmpty lstParams)))
+              (let [enclosing (cast Exprent (.get lstParams 0))
+                    ^:mutable isQualifiedNew false]
+                (if-instance [^VarExprent varEnclosing enclosing]
+                  (let [current (cast ClassesProcessor$ClassNode
+                                      (DecompilerContext/getContextProperty
+                                        DecompilerContext/CURRENT_CLASS_NODE))
+                        this_classname (cast String
+                                             (.get
+                                               (.getThisVars (.getProcessor varEnclosing))
+                                               (VarVersionPair. varEnclosing)))]
+                    (when (and (not (.equals (.-qualifiedName (.-classStruct current))
+                                             this_classname))
+                               (or forced
+                                   (not
+                                     (NewExprent/isImplicitEnclosing node current this_classname))))
+                      (set! isQualifiedNew true)))
+                  (set! isQualifiedNew true))
+                (when isQualifiedNew (return (NewExprent/qualifierToJava enclosing indent)))))
+            nil))))
+
+  (method ^:private ^:static getQualifiedLibraryNewInstance ^TextBuffer [^String classname
+                                                                         ^{:tag (List Exprent)} lstParams
+                                                                         ^int indent ^boolean forced]
+    (when-not (or (.isEmpty lstParams) (nil? (ExprUtil/getInnerEnclosingName classname)))
+      (when (or forced (NewExprent/writesLibraryQualifier classname lstParams))
+        (NewExprent/qualifierToJava (cast Exprent (.get lstParams 0)) indent))))
+
+  (method ^:public ^:static writesLibraryQualifier ^boolean [^String classname
+                                                             ^{:tag (List Exprent)} lstParams]
+    (if (.isEmpty lstParams)
+        false
+        (let [enclosingName (ExprUtil/getInnerEnclosingName classname)]
+          (if (nil? enclosingName)
+              false
+              (if-instance [^VarExprent varEnclosing (.get lstParams 0)]
+                (let [current (cast ClassesProcessor$ClassNode
+                                    (DecompilerContext/getContextProperty
+                                      DecompilerContext/CURRENT_CLASS_NODE))
+                      this_classname (cast String
+                                           (.get
+                                             (.getThisVars (.getProcessor varEnclosing))
+                                             (VarVersionPair. varEnclosing)))]
+                  (not (NewExprent/isImplicitEnclosing enclosingName current this_classname)))
+                true)))))
+
+  (method ^:private ^:static getLambdaReturnType ^VarType [^ClassesProcessor$ClassNode node
+                                                           ^StructMethod desc ^VarType upperBound
+                                                           ^{:tag (Map VarType VarType)} genericsMap]
+    (let [wrapper (.getWrapper node)
+          ^{:tag (Map String VarType)} inferredLambdaTypes (cast
+                                                             Map
+                                                             (.get Exprent/inferredLambdaTypes))]
+      (when (some? wrapper)
+        (let [mt (.getMethodWrapper wrapper
+                                    (.-content_method_name (.-lambdaInformation node))
+                                    (.-content_method_descriptor (.-lambdaInformation node)))]
+          (when (and (some? mt) (some? (.-root mt)))
+            (let [^{:tag (List String)} paramNames (^:diamond ArrayList.)
+                  md_content (MethodDescriptor/parseDescriptor
+                               (.-content_method_descriptor (.-lambdaInformation node)))
+                  md_lambda (MethodDescriptor/parseDescriptor
+                              (.-method_descriptor (.-lambdaInformation node)))
+                  ^:mutable ^int index (if (.-is_content_method_static (.-lambdaInformation node))
+                                           0
+                                           1)
+                  start_index (unchecked-subtract-int
+                                (alength (.-params md_content))
+                                (alength (.-params md_lambda)))
+                  ^:mutable ^int j 0]
+              (loop [^int i 0]
+                (when (< i (alength (.-params md_content)))
+                  (when (>= i start_index)
+                    (let [vpp (VarVersionPair. index 0)
+                          curType (.getVarType (.-varproc mt) vpp)
+                          infType (.remap (cast VarType
+                                                (.get
+                                                  (.-parameterTypes (.getSignature desc))
+                                                  (let [old-1 j]
+                                                    (set! j (unchecked-inc-int j))
+                                                    old-1)))
+                                          genericsMap)]
+                      (when (and (and (some? infType) (not (.equals infType VarType/VARTYPE_VOID)))
+                                 (or (not (.equals curType infType))
+                                     (and (.isGeneric infType)
+                                          (not (.equalsExact (cast GenericType infType) curType)))))
+                        (let [varName (.getVarName (.-varproc mt) vpp)]
+                          (.add paramNames varName)
+                          (.put inferredLambdaTypes varName infType)))))
+                  (set! index
+                        (unchecked-add-int index (.-stackSize (aget (.-params md_content) i))))
+                  (recur (unchecked-inc-int i))))
+              (let [dummyExit (.getDummyExit (.-root mt))]
+                (for-each [^StatEdge edge (.getAllPredecessorEdges dummyExit)]
+                  (let [source (.getSource edge)
+                        ^{:tag (List Exprent)} lstExpr (.getExprents source)]
+                    (when (and (some? lstExpr) (not (.isEmpty lstExpr)))
+                      (let [expr (cast Exprent
+                                       (.get lstExpr (unchecked-subtract-int (.size lstExpr) 1)))]
+                        (when-instance [^ExitExprent ex expr]
+                          (when (identical? (.getExitType ex) ExitExprent$Type/RETURN)
+                            (let [realRetType (.getInferredExprType (.getValue ex) upperBound)]
+                              (when (.isGeneric realRetType)
+                                (.forEach paramNames
+                                          (method-ref
+                                            Consumer
+                                            [String]
+                                            inferredLambdaTypes
+                                            Map/.remove))
+                                (return realRetType)))))))))
+                (.forEach paramNames (method-ref Consumer [String] inferredLambdaTypes Map/.remove)))))))
+      nil))
+
+  (method ^:private ^:static functionType ^VarType [^VarType type]
+    (if-instance [^GenericType gen type]
+      (if (or (== (.getWildcard gen) 1) (== (.getWildcard gen) 2))
+          ^VarType (GenericType. (.-type gen)
+                                 (.-arrayDim gen)
+                                 (.-value gen)
+                                 (.getParent gen)
+                                 (.getArguments gen)
+                                 4)
+          type)
+      type))
+
+  (method ^:private setLambdaGenericTypes ^void [this]
+    (when (some? (.-inferredLambdaType this))
+      (let [node (cast ClassesProcessor$ClassNode
+                       (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                             (.-value (.-newType this))))
+            ^:mutable cls (.getClass (DecompilerContext/getStructContext)
+                                     (.-value (.-inferredLambdaType this)))]
+        (when (and (some? node) (some? cls))
+          (let [desc (.getLambdaMethod this cls)
+                wrapper (.getWrapper node)
+                ^MethodWrapper methodWrapper (when (some? wrapper)
+                                               (.getMethodWrapper
+                                                 wrapper
+                                                 (.-content_method_name (.-lambdaInformation node))
+                                                 (.-content_method_descriptor
+                                                   (.-lambdaInformation node))))]
+            (when (and (and (and (some? desc) (some? (.getSignature desc))) (some? methodWrapper))
+                       (some? (.-root methodWrapper)))
+              (when-not (.equals (.getClassQualifiedName desc)
+                                 (.-value (.-inferredLambdaType this)))
+                (let [candidate (.getClass (DecompilerContext/getStructContext)
+                                           (.getClassQualifiedName desc))]
+                  (when (some? (.getSignature candidate))
+                    (set! cls candidate)
+                    (set! (.-inferredLambdaType this)
+                          (GenericType/getGenericSuperType
+                            (.-inferredLambdaType this)
+                            (.-genericType (.getSignature candidate)))))))
+              (let [^{:tag (Map VarType VarType)} tempMap (^:diamond HashMap.)]
+                (when (.isGeneric (.-inferredLambdaType this))
+                  (let [var10001 (cast GenericType (.-inferredLambdaType this))]
+                    (.mapGenVarsTo (.-genericType (.getSignature cls)) var10001 tempMap)))
+                (let [md_content (MethodDescriptor/parseDescriptor
+                                   (.-content_method_descriptor (.-lambdaInformation node)))
+                      md_lambda (MethodDescriptor/parseDescriptor
+                                  (.-method_descriptor (.-lambdaInformation node)))
+                      ^:mutable ^int index (if (.-is_content_method_static
+                                                 (.-lambdaInformation node))
+                                               0
+                                               1)
+                      start_index (unchecked-subtract-int
+                                    (alength (.-params md_content))
+                                    (alength (.-params md_lambda)))
+                      ^:mutable ^int j 0]
+                  (loop [^int i 0]
+                    (when (< i (alength (.-params md_content)))
+                      (when (>= i start_index)
+                        (let [vpp (VarVersionPair. index 0)
+                              curType (.getVarType (.-varproc methodWrapper) vpp)
+                              infType (NewExprent/functionType
+                                        (.remap (cast
+                                                  VarType
+                                                  (.get
+                                                    (.-parameterTypes (.getSignature desc))
+                                                    (let [old-2 j]
+                                                      (set! j (unchecked-inc-int j))
+                                                      old-2)))
+                                                tempMap))]
+                          (when (and
+                                  (and (and (some? infType)
+                                            (not (.equals infType VarType/VARTYPE_VOID)))
+                                       (some? curType))
+                                  (or (not (.equals curType infType))
+                                      (and (.isGeneric infType)
+                                           (not (.equalsExact (cast GenericType infType) curType)))))
+                            (.setVarType (.-varproc methodWrapper) vpp infType)
+                            (let [paramName (.getVarName (.-varproc methodWrapper) vpp)]
+                              (loop [^{:tag (LinkedList ClassesProcessor$ClassNode)} nested
+                                       (^:diamond LinkedList. (.-nested node))]
+                                (when-not (.isEmpty nested)
+                                  (let [childNode (cast
+                                                    ClassesProcessor$ClassNode
+                                                    (.removeFirst nested))]
+                                    (.addAll nested (.-nested childNode))
+                                    (if (and (identical?
+                                               (.-type childNode)
+                                               ClassesProcessor$ClassNode$Type/LAMBDA)
+                                             (not
+                                               (.-is_method_reference
+                                                 (.-lambdaInformation childNode))))
+                                        (let [enclosedMethod (.getMethodWrapper
+                                                               wrapper
+                                                               (.-content_method_name
+                                                                 (.-lambdaInformation childNode))
+                                                               (.-content_method_descriptor
+                                                                 (.-lambdaInformation childNode)))]
+                                          (if (and
+                                                (some? enclosedMethod)
+                                                (.equals
+                                                  paramName
+                                                  (.getVarName (.-varproc enclosedMethod) vpp)))
+                                              (do
+                                                (.setVarType (.-varproc enclosedMethod) vpp infType)
+                                                (recur nested))
+                                              (recur nested)))
+                                        (recur nested)))))))))
+                      (set! index
+                            (unchecked-add-int index (.-stackSize (aget (.-params md_content) i))))
+                      (recur (unchecked-inc-int i))))
+                  (let [curType (.-ret md_content)]
+                    (when (and (and (and (.-returnUpcast this)
+                                         (identical? (.-type curType) CodeType/OBJECT))
+                                    (== (.-arrayDim curType) 0))
+                               (not (.equals curType VarType/VARTYPE_OBJECT)))
+                      (let [^{:tag (List ExitExprent)} returns (^:diamond ArrayList.)
+                            ^:mutable pinned false]
+                        (for-each [^StatEdge edge (.getAllPredecessorEdges
+                                                    (.getDummyExit (.-root methodWrapper)))]
+                          (let [^{:tag (List Exprent)} lstExpr (.getExprents (.getSource edge))]
+                            (when (and (some? lstExpr) (not (.isEmpty lstExpr)))
+                              (when-instance [^ExitExprent ex (.get
+                                                                lstExpr
+                                                                (unchecked-subtract-int
+                                                                  (.size lstExpr)
+                                                                  1))]
+                                (when (identical? (.getExitType ex) ExitExprent$Type/RETURN)
+                                  (.add returns ex)
+                                  (let [^VarType retValueType (when (some? (.getValue ex))
+                                                                (.getInferredExprType
+                                                                  (.getValue ex)
+                                                                  nil))]
+                                    (when (and (and
+                                                 (and
+                                                   (some? retValueType)
+                                                   (identical?
+                                                     (.-type retValueType)
+                                                     CodeType/OBJECT))
+                                                 (== (.-arrayDim retValueType) 0))
+                                               (.equals (.-value retValueType) (.-value curType)))
+                                      (set! pinned true))))))))
+                        (when-not pinned
+                          (for-each [^ExitExprent ex returns] (.setUpcast ex curType)))
+                        (when-not (.-is_method_reference (.-lambdaInformation node))
+                          (for-each [^ExitExprent ex returns]
+                            (when-instance [^InvocationExprent returned (.getValue ex)]
+                              (.setInferredLambdaReturn returned))))))
+                    (let [infType (NewExprent/functionType
+                                    (.remap (.-returnType (.getSignature desc)) tempMap))]
+                      (when (and (and (some? infType) (not (.equals infType VarType/VARTYPE_VOID)))
+                                 (or (not (.equals curType infType))
+                                     (and (.isGeneric infType)
+                                          (not (.equalsExact (cast GenericType infType) curType)))))
+                        (let [genDesc (GenericMethodDescriptor.
+                                        (Collections/emptyList)
+                                        (Collections/emptyList)
+                                        (Collections/emptyList)
+                                        infType
+                                        (Collections/emptyList))
+                              dummyExit (.getDummyExit (.-root methodWrapper))]
+                          (for-each [^StatEdge edge (.getAllPredecessorEdges dummyExit)]
+                            (let [source (.getSource edge)
+                                  ^{:tag (List Exprent)} lstExpr (.getExprents source)]
+                              (when (and (some? lstExpr) (not (.isEmpty lstExpr)))
+                                (let [expr (cast
+                                             Exprent
+                                             (.get
+                                               lstExpr
+                                               (unchecked-subtract-int (.size lstExpr) 1)))]
+                                  (when-instance [^ExitExprent ex expr]
+                                    (when (identical? (.getExitType ex) ExitExprent$Type/RETURN)
+                                      (set! (.-genericInfo (.getMethodDescriptor ex)) genDesc)
+                                      (break)))))))))))))))))))
+
+  (method ^:public doesClassHaveMethodsNamedSame ^boolean [this]
+    (when (and (.-lambda this) (.-methodReference this))
+      (let [node (cast ClassesProcessor$ClassNode
+                       (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                             (.-value (.-newType this))))]
+        (when (some? node)
+          (let [name (.-content_method_name (.-lambdaInformation node))
+                contentClass (cast ClassesProcessor$ClassNode
+                                   (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                         (.-content_class_name (.-lambdaInformation node))))]
+            (when (nil? contentClass) (return false))
+            (let [^:mutable foundOne false]
+              (for-each [^StructMethod method (.getMethods (.-classStruct contentClass))]
+                (when (.equals (.getName method) name)
+                  (when foundOne (return true))
+                  (set! foundOne true))))))))
+    false)
+
+  (method ^:public replaceExprent ^void [this ^Exprent oldExpr ^Exprent newExpr]
+    (when (identical? oldExpr (.-constructor this))
+      (set! (.-constructor this) (cast InvocationExprent newExpr)))
+    (when (some? (.-constructor this)) (.replaceExprent (.-constructor this) oldExpr newExpr))
+    (loop [^int i 0]
+      (if (< i (.size (.-lstDims this)))
+          (if (identical? oldExpr (.get (.-lstDims this) i))
+              (do (.set (.-lstDims this) i newExpr) (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i)))
+          nil))
+    (loop [^int i 0]
+      (if (< i (.size (.-lstArrayElements this)))
+          (if (identical? oldExpr (.get (.-lstArrayElements this) i))
+              (do (.set (.-lstArrayElements this) i newExpr) (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i)))
+          nil)))
+
+  (method ^:public equals ^boolean [this o]
+    (if (identical? o this)
+        true
+        (if-instance [^NewExprent ne o]
+          (and (and (and (and (InterpreterUtil/equalObjects (.-newType this) (.getNewType ne))
+                              (InterpreterUtil/equalLists (.-lstDims this) (.getLstDims ne)))
+                         (InterpreterUtil/equalObjects (.-constructor this) (.getConstructor ne)))
+                    (= (.-directArrayInit this) (.-directArrayInit ne)))
+               (InterpreterUtil/equalLists (.-lstArrayElements this) (.getLstArrayElements ne)))
+          false)))
+
+  (method ^:public getBytecodeRange ^void [this ^BitSet values]
+    (NewExprent/measureBytecode values (.-lstArrayElements this))
+    (NewExprent/measureBytecode values (.-lstDims this))
+    (NewExprent/measureBytecode values (.-constructor this))
+    (.measureBytecode this values))
+
+  (method ^:public getConstructor ^InvocationExprent [this]
+    (.-constructor this))
+
+  (method ^:public setConstructor ^void [this ^InvocationExprent constructor]
+    (set! (.-constructor this) constructor))
+
+  (method ^:public getLstDims ^{:tag (List Exprent)} [this]
+    (.-lstDims this))
+
+  (method ^:public getNewType ^VarType [this] (.-newType this))
+
+  (method ^:public getLstArrayElements ^{:tag (List Exprent)} [this]
+    (.-lstArrayElements this))
+
+  (method ^:public setLstArrayElements ^void [this ^{:tag (List Exprent)} lstArrayElements]
+    (set! (.-lstArrayElements this) lstArrayElements))
+
+  (method ^:public setDirectArrayInit ^void [this ^boolean directArrayInit]
+    (set! (.-directArrayInit this) directArrayInit))
+
+  (method ^:public isDirectArrayInit ^boolean [this]
+    (.-directArrayInit this))
+
+  (method ^:public setVarArgParam ^void [this ^boolean isVarArgParam]
+    (set! (.-isVarArgParam this) isVarArgParam))
+
+  (method ^:public isVarArgParam ^boolean [this] (.-isVarArgParam this))
+
+  (method ^:public isLambda ^boolean [this] (.-lambda this))
+
+  (method ^:public isAnonymous ^boolean [this] (.-anonymous this))
+
+  (method ^:public setAnonymous ^void [this ^boolean anonymous]
+    (set! (.-anonymous this) anonymous))
+
+  (method ^:public setRawTarget ^void [this ^boolean rawTarget]
+    (set! (.-rawTarget this) rawTarget))
+
+  (method ^:public isEnumConst ^boolean [this] (.-enumConst this))
+
+  (method ^:public setEnumConst ^void [this ^boolean enumConst]
+    (set! (.-enumConst this) enumConst))
+
+  (method ^:public isMethodReference ^boolean [this]
+    (.-methodReference this))
+
+  (method ^:public returnsUndenotable ^boolean [this]
+    (if (or (not (.-lambda this)) (nil? (.-constructor this)))
+        false
+        (let [node (cast ClassesProcessor$ClassNode
+                         (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                               (.-value (.-newType this))))]
+          (if (or (or (nil? node) (nil? (.-lambdaInformation node)))
+                  (.-is_method_reference (.-lambdaInformation node)))
+              false
+              (let [declared (.-ret (MethodDescriptor/parseDescriptor
+                                      (.-content_method_descriptor (.-lambdaInformation node))))]
+                (if (or (not (identical? (.-type declared) CodeType/OBJECT))
+                        (not (== (.-arrayDim declared) 0)))
+                    false
+                    (let [wrapper (.getWrapper node)
+                          ^MethodWrapper methodWrapper (when (some? wrapper)
+                                                         (.getMethodWrapper
+                                                           wrapper
+                                                           (.-content_method_name
+                                                             (.-lambdaInformation node))
+                                                           (.-content_method_descriptor
+                                                             (.-lambdaInformation node))))]
+                      (if (or (nil? methodWrapper) (nil? (.-root methodWrapper)))
+                          false
+                          (do
+                            (for-each [^StatEdge edge (.getAllPredecessorEdges
+                                                        (.getDummyExit (.-root methodWrapper)))]
+                              (let [^{:tag (List Exprent)} lstExpr (.getExprents (.getSource edge))]
+                                (when (and (some? lstExpr) (not (.isEmpty lstExpr)))
+                                  (when-instance [^ExitExprent ex (.get
+                                                                    lstExpr
+                                                                    (unchecked-subtract-int
+                                                                      (.size lstExpr)
+                                                                      1))]
+                                    (when (identical? (.getExitType ex) ExitExprent$Type/RETURN)
+                                      (when-instance [^NewExprent returned (.getValue ex)]
+                                        (when (.isAnonymous returned)
+                                          (when-not (.equals
+                                                      (.-value declared)
+                                                      (.-value (.getNewType returned)))
+                                            (return true)))))))))
+                            false)))))))))
+
+  (method ^:public returnWidened ^boolean [this]
+    (if (or (or (or (not (.-lambda this)) (nil? (.-constructor this)))
+                (nil? (.getBootstrapArguments (.-constructor this))))
+            (< (.size (.getBootstrapArguments (.-constructor this))) 3))
+        false
+        (let [node (cast ClassesProcessor$ClassNode
+                         (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                               (.-value (.-newType this))))]
+          (if (or (nil? node) (nil? (.-lambdaInformation node)))
+              false
+              (if-instance [^PrimitiveConstant instantiated (.get
+                                                              (.getBootstrapArguments
+                                                                (.-constructor this))
+                                                              2)]
+                (let [var5 (.-ret (MethodDescriptor/parseDescriptor (.getString instantiated)))
+                      ^VarType body (if (.equals
+                                          (.-content_method_name (.-lambdaInformation node))
+                                          "<init>")
+                                        (VarType.
+                                          CodeType/OBJECT
+                                          0
+                                          (.-content_class_name (.-lambdaInformation node)))
+                                        (.-ret (MethodDescriptor/parseDescriptor
+                                                 (.-content_method_descriptor
+                                                   (.-lambdaInformation node)))))]
+                  (and (and (and (and (and (identical? (.-type var5) CodeType/OBJECT)
+                                           (identical? (.-type body) CodeType/OBJECT))
+                                      (== (.-arrayDim var5) 0))
+                                 (== (.-arrayDim body) 0))
+                            (not (.equals (.-value var5) (.-value body))))
+                       (.instanceOf (DecompilerContext/getStructContext)
+                                    (.-value body)
+                                    (.-value var5))))
+                false)))))
+
+  (method ^:public getInstantiatedLambdaType ^VarType [this]
+    (when-not (or (or (or (not (.-lambda this)) (nil? (.-constructor this)))
+                      (nil? (.getBootstrapArguments (.-constructor this))))
+                  (< (.size (.getBootstrapArguments (.-constructor this))) 3))
+      (let [node (cast ClassesProcessor$ClassNode
+                       (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                             (.-value (.-newType this))))]
+        (when-not (or (nil? node) (nil? (.-anonymousClassType node)))
+          (let [cls (.getClass (DecompilerContext/getStructContext)
+                               (.-value (.-anonymousClassType node)))]
+            (when-not (or (or (nil? cls) (nil? (.getSignature cls)))
+                          (.isEmpty (.-fparameters (.getSignature cls))))
+              (let [sam (.getLambdaMethod this cls)]
+                (when-not (or (or (nil? sam) (nil? (.getSignature sam)))
+                              (not (.equals (.-qualifiedName cls) (.getClassQualifiedName sam))))
+                  (when-instance [^PrimitiveConstant instantiated (.get
+                                                                    (.getBootstrapArguments
+                                                                      (.-constructor this))
+                                                                    2)]
+                    (let [var12 (MethodDescriptor/parseDescriptor (.getString instantiated))
+                          ^{:tag (List VarType)} declared (.-parameterTypes (.getSignature sam))]
+                      (when-not (not (== (.size declared) (alength (.-params var12))))
+                        (let [^{:tag (Map VarType VarType)} map (^:diamond HashMap.)]
+                          (loop [^int i 0]
+                            (when (< i (alength (.-params var12)))
+                              (NewExprent/bindLambdaTypeVar
+                                (cast VarType (.get declared i))
+                                (aget (.-params var12) i)
+                                map
+                                true)
+                              (recur (unchecked-inc-int i))))
+                          (NewExprent/bindLambdaTypeVar
+                            (.-returnType (.getSignature sam))
+                            (.-ret var12)
+                            map
+                            (.isMethodReference this))
+                          (let [^{:tag (List VarType)} args (^:diamond ArrayList.)]
+                            (for-each [^String fparam (.-fparameters (.getSignature cls))]
+                              (let [bound (cast VarType
+                                                (.get
+                                                  map
+                                                  (GenericType/parse (java-str "T" fparam ";"))))]
+                                (when (nil? bound) (return nil))
+                                (.add args bound)))
+                            (GenericType. CodeType/OBJECT 0 (.-qualifiedName cls) nil args 4))))))))))))))
+
+  (method ^:public getRefusedMethodReferenceCast ^VarType [this ^VarType target]
+    (when-not (or (or (not (.-lambda this)) (nil? (.-constructor this)))
+                  (not (.isMethodReference this)))
+      (when-instance [^GenericType genTarget target]
+        (when-not (not (identical? (.-type target) CodeType/OBJECT))
+          (when-not (not (== (.-arrayDim target) 0))
+            (when-not (not (== (.getWildcard genTarget) 4))
+              (when-not (.isEmpty (.getArguments genTarget))
+                (let [cls (.getClass (DecompilerContext/getStructContext) (.-value target))]
+                  (when-not (or (or (nil? cls) (nil? (.getSignature cls)))
+                                (not (== (.size (.-fparameters (.getSignature cls)))
+                                         (.size (.getArguments genTarget)))))
+                    (let [sam (.getLambdaMethod this cls)]
+                      (when-not (or (or (or (nil? sam) (nil? (.getSignature sam)))
+                                        (not (.equals
+                                               (.-qualifiedName cls)
+                                               (.getClassQualifiedName sam))))
+                                    (not (.isEmpty (.-typeParameters (.getSignature sam)))))
+                        (let [declaredReturn (.-returnType (.getSignature sam))]
+                          (when-instance [^GenericType genDeclared declaredReturn]
+                            (when-not (.isEmpty (.getArguments genDeclared))
+                              (let [^{:tag (Map VarType VarType)} targetMap (^:diamond HashMap.)]
+                                (loop [^int i 0]
+                                  (when (< i (.size (.-fparameters (.getSignature cls))))
+                                    (let [argument (cast VarType (.get (.getArguments genTarget) i))]
+                                      (when (nil? argument) (return nil))
+                                      (.put targetMap
+                                            (GenericType/parse
+                                              (java-str
+                                                "T"
+                                                (cast
+                                                  String
+                                                  (.get (.-fparameters (.getSignature cls)) i))
+                                                ";"))
+                                            (NewExprent/functionType argument))
+                                      (recur (unchecked-inc-int i)))))
+                                (let [wanted (.remap declaredReturn targetMap)
+                                      referenced (.referencedReturnType this)]
+                                  (when-not (or (nil? referenced)
+                                                (not
+                                                  (NewExprent/refusedReferenceReturn
+                                                    wanted
+                                                    referenced)))
+                                    (let [^{:tag (Map VarType VarType)} bound (^:diamond HashMap.)]
+                                      (NewExprent/bindReferenceTypeVar
+                                        declaredReturn
+                                        referenced
+                                        bound)
+                                      (let [^{:tag (List VarType)} arguments (^:diamond ArrayList.)]
+                                        (for-each [^String fparameter (.-fparameters
+                                                                        (.getSignature cls))]
+                                          (let [binding (cast
+                                                          VarType
+                                                          (.get
+                                                            bound
+                                                            (GenericType/parse
+                                                              (java-str "T" fparameter ";"))))]
+                                            (when (or
+                                                    (nil? binding)
+                                                    (not (NewExprent/closedReferenceType binding)))
+                                              (return nil))
+                                            (.add arguments binding)))
+                                        (GenericType.
+                                          CodeType/OBJECT
+                                          0
+                                          (.-qualifiedName cls)
+                                          nil
+                                          arguments
+                                          4))))))))))))))))))))
+
+  (method ^:private referencedReturnType ^VarType [this]
+    (let [node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                           (.-value (.-newType this))))]
+      (when-not (or (or (nil? node) (nil? (.-lambdaInformation node)))
+                    (.equals (.-content_method_name (.-lambdaInformation node)) "<init>"))
+        (let [methodCls (.getClass (DecompilerContext/getStructContext)
+                                   (.-content_class_name (.-lambdaInformation node)))]
+          (when-not (or (nil? methodCls) (nil? (.getSignature methodCls)))
+            (let [method (.getMethodRecursive methodCls
+                                              (.-content_method_name (.-lambdaInformation node))
+                                              (.-content_method_descriptor
+                                                (.-lambdaInformation node)))]
+              (when-not (or (or (or (nil? method) (nil? (.getSignature method)))
+                                (not (.isEmpty (.-typeParameters (.getSignature method)))))
+                            (not (.equals (.-qualifiedName methodCls)
+                                          (.getClassQualifiedName method))))
+                (let [instance (.getInstance (.-constructor this))]
+                  (when (some? instance)
+                    (let [instanceType (.getInferredExprType instance nil)]
+                      (when-instance [^GenericType genInstance instanceType]
+                        (when-not (not (identical? (.-type instanceType) CodeType/OBJECT))
+                          (when-not (not (== (.-arrayDim instanceType) 0))
+                            (when-not (not (== (.getWildcard genInstance) 4))
+                              (when-not (.isEmpty (.getArguments genInstance))
+                                (let [^VarType view (if (.equals
+                                                          (.-qualifiedName methodCls)
+                                                          (.-value instanceType))
+                                                        instanceType
+                                                        (GenericType/getGenericSuperType
+                                                          instanceType
+                                                          (.-genericType (.getSignature methodCls))))]
+                                  (when-instance [^GenericType genView view]
+                                    (when-not (not
+                                                (.equals (.-qualifiedName methodCls) (.-value view)))
+                                      (when-not (not (== (.getWildcard genView) 4))
+                                        (when-not (not
+                                                    (==
+                                                      (.size (.getArguments genView))
+                                                      (.size
+                                                        (.-fparameters (.getSignature methodCls)))))
+                                          (loop [^int i 0]
+                                            (when (< i (.size (.getArguments genView)))
+                                              (let [argument (cast
+                                                               VarType
+                                                               (.get (.getArguments genView) i))]
+                                                (if (or
+                                                      (nil? argument)
+                                                      (and
+                                                        (and
+                                                          (identical?
+                                                            (.-type argument)
+                                                            CodeType/GENVAR)
+                                                          (== (.-arrayDim argument) 0))
+                                                        (.equals
+                                                          (cast
+                                                            String
+                                                            (.get
+                                                              (.-fparameters
+                                                                (.getSignature methodCls))
+                                                              i))
+                                                          (.-value argument))))
+                                                    (return nil)
+                                                    (recur (unchecked-inc-int i))))))
+                                          (let [^{:tag (Map VarType VarType)} instanceMap
+                                                  (^:diamond HashMap.)]
+                                            (.mapGenVarsTo
+                                              (.-genericType (.getSignature methodCls))
+                                              genView
+                                              instanceMap)
+                                            (.remap
+                                              (.-returnType (.getSignature method))
+                                              instanceMap))))))))))))))))))))))
+
+  (method ^:private ^:static refusedReferenceReturn ^boolean [^VarType wanted ^VarType referenced]
+    (if-instance [^GenericType genWanted wanted]
+      (if-instance [^GenericType genReferenced referenced]
+        (cond
+          (or (or (or (not (identical? (.-type wanted) CodeType/OBJECT))
+                      (not (identical? (.-type referenced) CodeType/OBJECT)))
+                  (not (== (.-arrayDim wanted) (.-arrayDim referenced))))
+              (not (.equals (.-value wanted) (.-value referenced))))
+            false
+          (or (or
+                (or (not (== (.getWildcard genWanted) 4)) (not (== (.getWildcard genReferenced) 4)))
+                (not (== (.size (.getArguments genWanted)) (.size (.getArguments genReferenced)))))
+              (.isEmpty (.getArguments genWanted)))
+            false
+          :else
+            (let [^:mutable refused false]
+              (loop [^int i 0]
+                (when (< i (.size (.getArguments genWanted)))
+                  (let [a (cast VarType (.get (.getArguments genWanted) i))
+                        b (cast VarType (.get (.getArguments genReferenced) i))]
+                    (when (or (or (or (nil? a) (nil? b)) (not (NewExprent/closedReferenceType a)))
+                              (not (NewExprent/closedReferenceType b)))
+                      (return false))
+                    (if (or (or (not (.equals a b)) (not (= (.isGeneric a) (.isGeneric b))))
+                            (and (.isGeneric a) (not (.equalsExact (cast GenericType a) b))))
+                        (do (set! refused true) (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i))))))
+              refused))
+        false)
+      false))
+
+  (method ^:private ^:static closedReferenceType ^boolean [^VarType type]
+    (if (not (identical? (.-type type) CodeType/OBJECT))
+        false
+        (do
+          (when-instance [^GenericType gen type]
+            (when-not (== (.getWildcard gen) 4) (return false))
+            (for-each [^VarType nested (.getArguments gen)]
+              (when (or (nil? nested) (not (NewExprent/closedReferenceType nested))) (return false))))
+          true)))
+
+  (method ^:private ^:static bindReferenceTypeVar ^void [^VarType declared ^VarType actual
+                                                         ^{:tag (Map VarType VarType)} map]
+    (when (and (some? declared) (some? actual))
+      (if (and (and (identical? (.-type declared) CodeType/GENVAR)
+                    (== (.-arrayDim declared) (.-arrayDim actual)))
+               (not (.containsKey map declared)))
+          (.put map declared actual)
+          (when-instance [^GenericType genDeclared declared]
+            (when-instance [^GenericType genActual actual]
+              (when (.equals (.-value declared) (.-value actual))
+                (when (== (.size (.getArguments genDeclared)) (.size (.getArguments genActual)))
+                  (loop [^int i 0]
+                    (when (< i (.size (.getArguments genDeclared)))
+                      (NewExprent/bindReferenceTypeVar
+                        (cast VarType (.get (.getArguments genDeclared) i))
+                        (cast VarType (.get (.getArguments genActual) i))
+                        map)
+                      (recur (unchecked-inc-int i)))))))))))
+
+  (method ^:public getRawLambdaCast ^VarType [this ^VarType paramType]
+    (when-not (or (or (or (not (.-lambda this)) (nil? (.-constructor this)))
+                      (nil? (.getBootstrapArguments (.-constructor this))))
+                  (< (.size (.getBootstrapArguments (.-constructor this))) 3))
+      (if (or (or (nil? paramType) (not (== (.-arrayDim paramType) 0)))
+              (not (identical? (.-type paramType) CodeType/OBJECT)))
+          (return nil)
+          (when-instance [^GenericType generic paramType]
+            (when-not (.isEmpty (.getArguments generic)) (return nil))))
+      (let [cls (.getClass (DecompilerContext/getStructContext) (.-value paramType))]
+        (when-not (or (or (nil? cls) (nil? (.getSignature cls)))
+                      (.isEmpty (.-fparameters (.getSignature cls))))
+          (let [sam (.getLambdaMethod this cls)]
+            (when-not (or (or (nil? sam) (nil? (.getSignature sam)))
+                          (not (.equals (.-qualifiedName cls) (.getClassQualifiedName sam))))
+              (when-instance [^PrimitiveConstant instantiated (.get
+                                                                (.getBootstrapArguments
+                                                                  (.-constructor this))
+                                                                2)]
+                (when-not (.equals (.getString instantiated) (.getDescriptor sam))
+                  (let [actual (MethodDescriptor/parseDescriptor (.getString instantiated))
+                        ^{:tag (List VarType)} declared (.-parameterTypes (.getSignature sam))]
+                    (when-not (not (== (.size declared) (alength (.-params actual))))
+                      (let [^{:tag (Map VarType VarType)} map (^:diamond HashMap.)]
+                        (loop [^int i 0]
+                          (when (< i (alength (.-params actual)))
+                            (NewExprent/bindRawLambdaTypeVar
+                              (cast VarType (.get declared i))
+                              (aget (.-params actual) i)
+                              map)
+                            (recur (unchecked-inc-int i))))
+                        (NewExprent/bindRawLambdaTypeVar
+                          (.-returnType (.getSignature sam))
+                          (.-ret actual)
+                          map)
+                        (let [^{:tag (List VarType)} args (^:diamond ArrayList.)]
+                          (for-each [^String fparam (.-fparameters (.getSignature cls))]
+                            (let [bound (cast VarType
+                                              (.get
+                                                map
+                                                (GenericType/parse (java-str "T" fparam ";"))))]
+                              (when (nil? bound) (return nil))
+                              (.add args bound)))
+                          (GenericType. CodeType/OBJECT 0 (.-qualifiedName cls) nil args 4)))))))))))))
+
+  (method ^:private ^:static bindRawLambdaTypeVar ^void [^VarType declared ^VarType actual
+                                                         ^{:tag (Map VarType VarType)} map]
+    (when (and (and (and (and (and (some? declared) (identical? (.-type declared) CodeType/GENVAR))
+                              (== (.-arrayDim declared) 0))
+                         (some? actual))
+                    (or (> (.-arrayDim actual) 0) (identical? (.-type actual) CodeType/OBJECT)))
+               (not (.containsKey map declared)))
+      (.put map declared actual)))
+
+  (method ^:private ^:static bindLambdaTypeVar ^void [^VarType declared ^VarType actual
+                                                      ^{:tag (Map VarType VarType)} map
+                                                      ^boolean wildcards]
+    (when (and (and (and (and (and (some? declared) (identical? (.-type declared) CodeType/GENVAR))
+                              (== (.-arrayDim declared) 0))
+                         (some? actual))
+                    (identical? (.-type actual) CodeType/OBJECT))
+               (not (.containsKey map declared)))
+      (let [cls (.getClass (DecompilerContext/getStructContext) (.-value actual))]
+        (cond
+          (> (.-arrayDim actual) 0)
+            (when (and (not (.equals (.-value VarType/VARTYPE_OBJECT) (.-value actual)))
+                       (or (or (nil? cls) (nil? (.getSignature cls)))
+                           (.isEmpty (.-fparameters (.getSignature cls)))))
+              (.put map declared actual))
+          (or (or (nil? cls) (nil? (.getSignature cls)))
+              (.isEmpty (.-fparameters (.getSignature cls))))
+            (.put map declared actual)
+          (and wildcards (== (.size (.-fparameters (.getSignature cls))) 1))
+            (let [^{:tag (List VarType)} unbounded (^:diamond ArrayList.)]
+              (.add unbounded nil)
+              (.put map declared (GenericType. CodeType/OBJECT 0 (.-value actual) nil unbounded 4)))))))
+
+  (method ^:public isEmptyArray ^boolean [this]
+    (if (== (.size (.-lstDims this)) 1)
+        (if-instance [^ConstExprent dim (.get (.-lstDims this) 0)]
+          (.equals (Integer/valueOf 0) (.getValue dim))
+          false)
+        false))
+
+  (method ^:public setReturnUpcast ^void [this]
+    (set! (.-returnUpcast this) true))
+
+  (method ^:public getLambdaMethod ^StructMethod [this ^StructClass cls]
+    (let [method (.getMethod cls (.getLambdaMethodKey this))]
+      (if (some? method)
+          method
+          (let [node (cast ClassesProcessor$ClassNode
+                           (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                 (.-value (.-newType this))))]
+            (when-not (or (nil? node) (nil? (.-constructor this)))
+              (let [descriptor (.getString
+                                 (cast PrimitiveConstant
+                                       (.get (.getBootstrapArguments (.-constructor this)) 0)))]
+                (.getMethodRecursive cls (.-method_name (.-lambdaInformation node)) descriptor)))))))
+
+  (method ^:public getLambdaMethodKey ^String [this]
+    (let [node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                           (.-value (.-newType this))))]
+      (if (or (nil? node) (nil? (.-constructor this)))
+          ""
+          (let [descriptor (.getString
+                             (cast PrimitiveConstant
+                                   (.get (.getBootstrapArguments (.-constructor this)) 0)))]
+            (InterpreterUtil/makeUniqueKey (.-method_name (.-lambdaInformation node)) descriptor)))))
+
+  (method ^:public getLambdaContentMethodKey ^String [this]
+    (let [node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                           (.-value (.-newType this))))]
+      (if (and (some? node) (some? (.-constructor this)))
+          (InterpreterUtil/makeUniqueKey (.-content_method_name (.-lambdaInformation node))
+                                         (.-content_method_descriptor (.-lambdaInformation node)))
+          "")))
+
+  (method ^:public setInvocationInstance ^void [this]
+    (when (some? (.-constructor this)) (.setInvocationInstance (.-constructor this))))
+
+  (method ^:public processSforms ^void [this ^SFormsConstructor sFormsConstructor
+                                        ^VarMapHolder varMaps ^Statement stat ^boolean calcLiveVars]
+    (.processSforms super sFormsConstructor varMaps stat calcLiveVars)
+    (when (and (.-trackFieldVars sFormsConstructor)
+               (identical? (.-type (.getNewType this)) CodeType/OBJECT))
+      (.removeAllFields (.getNormal varMaps)))))

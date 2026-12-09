@@ -1,0 +1,1744 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/rels/NestedClassProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main.rels)
+
+(import '(decompiler.main ClassesProcessor$ClassNode
+                          ClassesProcessor$ClassNode$Type
+                          DecompilerContext)
+        '(decompiler.main.collectors VarNamesCollector)
+        '(decompiler.main.extern IAlliinLogger$Severity)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ConstExprent
+                                             ExitExprent
+                                             Exprent
+                                             FieldExprent
+                                             InvocationExprent
+                                             InvocationExprent$Type
+                                             NewExprent
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectEdge
+                                             DirectEdgeType
+                                             DirectGraph
+                                             DirectGraph$ExprentIterator
+                                             DirectNode)
+        '(decompiler.modules.decompiler.stats DoStatement Statement)
+        '(decompiler.modules.decompiler.vars VarProcessor VarTypeProcessor$FinalType VarVersionPair)
+        '(decompiler.struct StructClass StructField StructMethod)
+        '(decompiler.struct.attr StructEnclosingMethodAttribute
+                                 StructGeneralAttribute
+                                 StructLocalVariableTableAttribute$LocalVariable
+                                 StructMethodParametersAttribute
+                                 StructMethodParametersAttribute$Entry
+                                 StructNestHostAttribute)
+        '(decompiler.struct.consts LinkConstant PooledConstant PrimitiveConstant)
+        '(decompiler.struct.gen CodeType MethodDescriptor VarType)
+        '(decompiler.struct.gen.generics GenericType)
+        '(decompiler.util DotExporter InterpreterUtil Pair)
+        '(java.util ArrayList
+                    Collection
+                    Collections
+                    EnumSet
+                    HashMap
+                    HashSet
+                    LinkedList
+                    List
+                    Map
+                    Map$Entry
+                    Set)
+        '(java.util.function Function))
+
+(defclass ^:public NestedClassProcessor
+  (method ^:public processClass ^void [this ^ClassesProcessor$ClassNode root
+                                       ^ClassesProcessor$ClassNode node]
+    (when (and (identical? (.-type node) ClassesProcessor$ClassNode$Type/LAMBDA)
+               (not (.-is_method_reference (.-lambdaInformation node))))
+      (let [node_content (cast ClassesProcessor$ClassNode
+                               (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                     (.-qualifiedName (.-classStruct node))))]
+        (when (and (some? node_content) (some? (.getWrapper node_content)))
+          (.add (.getHiddenMembers (.getWrapper node_content))
+                (.-content_method_key (.-lambdaInformation node))))))
+    (when-not (.isEmpty (.-nested node))
+      (let [^{:tag (Set ClassesProcessor$ClassNode)} doubleNested (^:diamond HashSet.)]
+        (for-each [^ClassesProcessor$ClassNode nested (.-nested node)]
+          (.addAll doubleNested (.getAllNested nested)))
+        (.removeAll (.-nested node) doubleNested)
+        (when-not (identical? (.-type node) ClassesProcessor$ClassNode$Type/LAMBDA)
+          (NestedClassProcessor/computeLocalVarsAndDefinitions node)
+          (NestedClassProcessor/renameCapturedLocals node)
+          (NestedClassProcessor/checkNotFoundClasses root node))
+        (let [^:mutable ^int nameless 0
+              ^:mutable ^int synthetics 0]
+          (for-each [^ClassesProcessor$ClassNode child (.-nested node)]
+            (let [cl (.-classStruct child)]
+              (when (and (or (identical? (.-type child) ClassesProcessor$ClassNode$Type/LOCAL)
+                             (identical? (.-type child) ClassesProcessor$ClassNode$Type/MEMBER))
+                         (nil? (.-simpleName child)))
+                (if (and (== (bit-and-int (.-access child) 4096) 0) (not (.isSynthetic cl)))
+                    (let [message (java-str "Nameless local or member class "
+                                            (.-qualifiedName cl)
+                                            "!")]
+                      (.writeMessage (DecompilerContext/getLogger)
+                                     message
+                                     IAlliinLogger$Severity/WARN)
+                      (set!
+                        (.-simpleName child)
+                        (java-str "NamelessClass_" (set! nameless (unchecked-inc-int nameless)))))
+                    (set! (.-simpleName child)
+                          (java-str "SyntheticClass_"
+                                    (set! synthetics (unchecked-inc-int synthetics))))))))
+          (let [^{:tag (List ClassesProcessor$ClassNode)} deferred (^:diamond ArrayList.)]
+            (for-each [^ClassesProcessor$ClassNode child (.-nested node)]
+              (cond
+                (identical? (.-type child) ClassesProcessor$ClassNode$Type/LAMBDA)
+                  (NestedClassProcessor/setLambdaVars node child)
+                (or (not (identical? (.-type child) ClassesProcessor$ClassNode$Type/MEMBER))
+                    (== (bit-and-int (.-access child) 8) 0))
+                  (if (NestedClassProcessor/enclosedByDeeperLambda node child)
+                      (.add deferred child)
+                      (do
+                        (NestedClassProcessor/insertLocalVars node child)
+                        (when (and (identical? (.-type child) ClassesProcessor$ClassNode$Type/LOCAL)
+                                   (some? (.-enclosingMethod child)))
+                          (let [enclosingMethodWrapper (cast
+                                                         MethodWrapper
+                                                         (.getWithKey
+                                                           (.getMethods (.getWrapper node))
+                                                           (.-enclosingMethod child)))]
+                            (when (some? enclosingMethodWrapper)
+                              (NestedClassProcessor/setLocalClassDefinition
+                                enclosingMethodWrapper
+                                child))))))))
+            (for-each [^ClassesProcessor$ClassNode child (^:diamond ArrayList. (.-nested node))]
+              (when-not (.contains deferred child) (.processClass this root child)))
+            (for-each [^ClassesProcessor$ClassNode child deferred]
+              (NestedClassProcessor/insertLocalVars node child)
+              (when (and (identical? (.-type child) ClassesProcessor$ClassNode$Type/LOCAL)
+                         (some? (.-enclosingMethod child)))
+                (let [enclosingMethodWrapper (cast
+                                               MethodWrapper
+                                               (.getWithKey
+                                                 (.getMethods (.getWrapper node))
+                                                 (.-enclosingMethod child)))]
+                  (when (some? enclosingMethodWrapper)
+                    (NestedClassProcessor/setLocalClassDefinition enclosingMethodWrapper child))))
+              (.processClass this root child)))))))
+
+  (method ^:private ^:static enclosedByDeeperLambda ^boolean [^ClassesProcessor$ClassNode node
+                                                              ^ClassesProcessor$ClassNode child]
+    (if (nil? (.-enclosingMethod child))
+        false
+        (do
+          (for-each [^ClassesProcessor$ClassNode sibling (.-nested node)]
+            (when (and (and (identical? (.-type sibling) ClassesProcessor$ClassNode$Type/LAMBDA)
+                            (not (.-is_method_reference (.-lambdaInformation sibling))))
+                       (.equals (.-enclosingMethod child)
+                                (.-content_method_key (.-lambdaInformation sibling))))
+              (return false)))
+          (some? (NestedClassProcessor/findLambdaNode
+                   node
+                   (.-qualifiedName (.-classStruct node))
+                   (.-enclosingMethod child))))))
+
+  (method ^:private ^:static setLambdaVars ^void [^ClassesProcessor$ClassNode parent
+                                                  ^ClassesProcessor$ClassNode child]
+    (when-not (.-is_method_reference (.-lambdaInformation child))
+      (let [method (cast MethodWrapper
+                         (.getWithKey (.getMethods (.getWrapper parent))
+                                      (.-content_method_key (.-lambdaInformation child))))
+            varProc (.-varproc method)]
+        (if (.-nestedProcessed varProc)
+            (.writeMessage (DecompilerContext/getLogger)
+                           (java-str (.-qualifiedName (.-classStruct parent))
+                                     "."
+                                     method
+                                     " processed twice")
+                           IAlliinLogger$Severity/WARN)
+            (let [enclosingMethod (cast MethodWrapper
+                                        (.getWithKey
+                                          (.getMethods (.getWrapper parent))
+                                          (.-enclosingMethod child)))]
+              (when (and (nil? (.-decompileError enclosingMethod)) (nil? (.-decompileError method)))
+                (let [md_lambda (MethodDescriptor/parseDescriptor
+                                  (.-method_descriptor (.-lambdaInformation child)))
+                      md_content (MethodDescriptor/parseDescriptor
+                                   (.-content_method_descriptor (.-lambdaInformation child)))
+                      vars_count (unchecked-subtract-int
+                                   (alength (.-params md_content))
+                                   (alength (.-params md_lambda)))
+                      is_static_lambda_content (.-is_content_method_static
+                                                 (.-lambdaInformation child))
+                      parent_class_name (.-qualifiedName (.getClassStruct (.getWrapper parent)))
+                      lambda_class_name (.-simpleName child)
+                      lambda_class_type (VarType. lambda_class_name true)]
+                  (when (and (not is_static_lambda_content)
+                             (DecompilerContext/getOption "lambda-to-anonymous-class"))
+                    (.put (.getThisVars varProc) (VarVersionPair. 0 0) parent_class_name)
+                    (.setVarName varProc
+                                 (VarVersionPair. 0 0)
+                                 (java-str (.-simpleName parent) ".this")))
+                  (let [enclosingVarProc (.-varproc enclosingMethod)
+                        ^{:tag (Set String)} usedBefore (^:diamond HashSet.
+                                                          (.getUsedNames
+                                                            (.getVarNamesCollector enclosingVarProc)))]
+                    (.addAll usedBefore (.getVarNames enclosingVarProc))
+                    (.addAll usedBefore (.clashingNames enclosingVarProc))
+                    (for-each [^VarVersionPair thisVar (.keySet (.getThisVars enclosingVarProc))]
+                      (.remove usedBefore (.getVarName enclosingVarProc thisVar)))
+                    (let [enclosingCollector (VarNamesCollector. usedBefore)
+                          ^{:tag (Map VarVersionPair VarVersionPair)} originalVersions
+                            (^:diamond HashMap.)
+                          ^{:tag (Map VarVersionPair String)} mapNewNames (^:diamond HashMap.)
+                          ^{:tag (Map VarVersionPair StructLocalVariableTableAttribute$LocalVariable)} lvts
+                            (^:diamond HashMap.)]
+                      (for-each [^VarVersionPair local (.getUsedVarVersions varProc)]
+                        (let [^:mutable ^String name nil
+                              lvt (.getVarLVT varProc local)]
+                          (when (some? lvt) (set! name (.getName lvt)))
+                          (when (nil? name) (set! name (.getVarName varProc local)))
+                          (when (and (.contains usedBefore name) (not (.equals "this" name)))
+                            (set! name (.getFreeName enclosingCollector name))
+                            (.put mapNewNames local name)
+                            (when (some? lvt) (.put lvts local (.rename lvt name))))))
+                      (when (some? (.getOrBuildGraph enclosingMethod))
+                        (.iterateExprents
+                          (.getOrBuildGraph enclosingMethod)
+                          (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                            (let [^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+                              (.add lst exprent)
+                              (for-each [^Exprent expr lst]
+                                (when-instance [^NewExprent new_expr expr]
+                                  (when (.isLambda new_expr)
+                                    (when (.equals lambda_class_type (.getNewType new_expr))
+                                      (let [inv_dynamic (.getConstructor new_expr)
+                                            ^int param_index (if is_static_lambda_content 0 1)
+                                            ^:mutable ^int varIndex (if is_static_lambda_content
+                                                                        0
+                                                                        1)
+                                            ^:mutable ^int i 0]
+                                        (while (< i (alength (.-params md_content)))
+                                          (let [varVersion (VarVersionPair. varIndex 0)]
+                                            (if (< i vars_count)
+                                                (let [param (cast
+                                                              Exprent
+                                                              (.get
+                                                                (.getLstParameters inv_dynamic)
+                                                                (unchecked-add-int param_index i)))]
+                                                  (when (instance? VarExprent param)
+                                                    (let [paramVersion (VarVersionPair.
+                                                                         (cast VarExprent param))]
+                                                      (.put
+                                                        originalVersions
+                                                        varVersion
+                                                        paramVersion)
+                                                      (when-not (.hasLVT enclosingVarProc)
+                                                        (let [captured
+                                                                (NestedClassProcessor/capturedThroughLambda
+                                                                  parent
+                                                                  (.-content_method_key
+                                                                    (.-lambdaInformation child))
+                                                                  varVersion)]
+                                                          (when (some? captured)
+                                                            (.setVarName
+                                                              enclosingVarProc
+                                                              paramVersion
+                                                              captured))))
+                                                      (.put
+                                                        mapNewNames
+                                                        varVersion
+                                                        (.getVarName enclosingVarProc paramVersion))
+                                                      (.put
+                                                        lvts
+                                                        varVersion
+                                                        (.getLVT (cast VarExprent param)))
+                                                      (let [capturedType (.getInferredExprType
+                                                                           (cast VarExprent param)
+                                                                           nil)]
+                                                        (when (and
+                                                                (and
+                                                                  (some? capturedType)
+                                                                  (.isGeneric capturedType))
+                                                                (nil?
+                                                                  (.getLVT (cast VarExprent param))))
+                                                          (.setVarType
+                                                            varProc
+                                                            varVersion
+                                                            capturedType))
+                                                        (when (identical?
+                                                                (.getVarFinal
+                                                                  enclosingVarProc
+                                                                  paramVersion)
+                                                                VarTypeProcessor$FinalType/NON_FINAL)
+                                                          nil)))))
+                                                (when-not (.containsKey mapNewNames varVersion)
+                                                  (.put
+                                                    mapNewNames
+                                                    varVersion
+                                                    (.getFreeName
+                                                      enclosingCollector
+                                                      (.getVarName varProc varVersion)))))
+                                            (set!
+                                              varIndex
+                                              (unchecked-add-int
+                                                varIndex
+                                                (.-stackSize (aget (.-params md_content) i)))))
+                                          (set! i (unchecked-inc-int i))))))))
+                              0)))
+                        (let [^{:tag (Set String)} setNewOuterNames (^:diamond HashSet.
+                                                                      (.values mapNewNames))]
+                          (.removeAll setNewOuterNames (.-setOuterVarNames method))
+                          (.addAll (.-setOuterVarNames method) setNewOuterNames)
+                          (.addNames (.getVarNamesCollector varProc)
+                                     (.getUsedNames enclosingCollector))
+                          (for-each [^{:tag (Map$Entry VarVersionPair String)} entry (.entrySet
+                                                                                       mapNewNames)]
+                            (let [pair (cast VarVersionPair (.getKey entry))
+                                  lvt (cast StructLocalVariableTableAttribute$LocalVariable
+                                            (.get lvts pair))
+                                  original (cast VarVersionPair (.get originalVersions pair))]
+                              (.setInheritedName varProc pair (cast String (.getValue entry)))
+                              (when (some? lvt) (.setVarLVT varProc pair lvt))
+                              (when (some? original)
+                                (.setVarSource varProc pair (.-enclosingMethod child) original))))
+                          (.iterateExprentsDeep
+                            (.getOrBuildGraph method)
+                            (lambda DirectGraph$ExprentIterator ^int [^Exprent exp]
+                              (when-instance [^VarExprent var exp]
+                                (let [lv (cast StructLocalVariableTableAttribute$LocalVariable
+                                               (.get lvts (.getVarVersionPair var)))]
+                                  (if (nil? lv)
+                                      (when (.containsKey mapNewNames (.getVarVersionPair var))
+                                        (.setLVT var nil))
+                                      (.setLVT var lv))))
+                              0))
+                          (set! (.-nestedProcessed varProc) true))))))))))))
+
+  (method ^:private ^:static checkNotFoundClasses ^void [^ClassesProcessor$ClassNode root
+                                                         ^ClassesProcessor$ClassNode node]
+    (for-each [^ClassesProcessor$ClassNode child (^:diamond ArrayList. (.-nested node))]
+      (when (and (and (not (.isSynthetic (.-classStruct child)))
+                      (or (identical? (.-type child) ClassesProcessor$ClassNode$Type/LOCAL)
+                          (identical? (.-type child) ClassesProcessor$ClassNode$Type/ANONYMOUS)))
+                 (nil? (.-enclosingMethod child)))
+        (let [^{:tag (Set String)} setEnclosing (.-enclosingClasses child)]
+          (when-not (.isEmpty setEnclosing)
+            (let [attr (cast StructEnclosingMethodAttribute
+                             (.getAttribute (.-classStruct child)
+                                            StructGeneralAttribute/ATTRIBUTE_ENCLOSING_METHOD))]
+              (when (and (and (and (some? attr) (some? (.getMethodName attr)))
+                              (.equals (.-qualifiedName (.-classStruct node)) (.getClassName attr)))
+                         (some? (.getMethod (.-classStruct node)
+                                            (.getMethodName attr)
+                                            (.getMethodDescriptor attr))))
+                (set! (.-enclosingMethod child)
+                      (InterpreterUtil/makeUniqueKey
+                        (.getMethodName attr)
+                        (.getMethodDescriptor attr)))
+                (continue))))
+          (.remove (.-nested node) child)
+          (set! (.-parent child) nil)
+          (.remove setEnclosing (.-qualifiedName (.-classStruct node)))
+          (let [hasEnclosing (and (not (.isEmpty setEnclosing))
+                                  (NestedClassProcessor/insertNestedClass root child))]
+            (when-not hasEnclosing
+              (cond
+                (identical? (.-type child) ClassesProcessor$ClassNode$Type/ANONYMOUS)
+                  (let [message (java-str "Unreferenced anonymous class "
+                                          (.-qualifiedName (.-classStruct child))
+                                          "!")]
+                    (.writeMessage (DecompilerContext/getLogger)
+                                   message
+                                   IAlliinLogger$Severity/WARN))
+                (identical? (.-type child) ClassesProcessor$ClassNode$Type/LOCAL)
+                  (let [message (java-str "Unreferenced local class "
+                                          (.-qualifiedName (.-classStruct child))
+                                          "!")]
+                    (.writeMessage (DecompilerContext/getLogger)
+                                   message
+                                   IAlliinLogger$Severity/WARN)))))))))
+
+  (method ^:private ^:static insertNestedClass ^boolean [^ClassesProcessor$ClassNode root
+                                                         ^ClassesProcessor$ClassNode child]
+    (let [^{:tag (Set String)} setEnclosing (.-enclosingClasses child)
+          ^{:tag (LinkedList ClassesProcessor$ClassNode)} stack (^:diamond LinkedList.)]
+      (.add stack root)
+      (while (not (.isEmpty stack))
+        (let [node (cast ClassesProcessor$ClassNode (.removeFirst stack))]
+          (when (.contains setEnclosing (.-qualifiedName (.-classStruct node)))
+            (.add (.-nested node) child)
+            (set! (.-parent child) node)
+            (Collections/sort (.-nested node))
+            (return true))
+          (.addAll stack (.-nested node))))
+      false))
+
+  (method ^:private ^:static findLambdaNode ^ClassesProcessor$ClassNode [^ClassesProcessor$ClassNode node
+                                                                         ^String className
+                                                                         ^String methodKey]
+    (for-each [^ClassesProcessor$ClassNode child (.-nested node)]
+      (when (and (and (and (identical? (.-type child) ClassesProcessor$ClassNode$Type/LAMBDA)
+                           (not (.-is_method_reference (.-lambdaInformation child))))
+                      (.equals className (.-content_class_name (.-lambdaInformation child))))
+                 (.equals methodKey (.-content_method_key (.-lambdaInformation child))))
+        (return child))
+      (let [found (NestedClassProcessor/findLambdaNode child className methodKey)]
+        (when (some? found) (return found))))
+    nil)
+
+  (method ^:private ^:static findCaptureSite ^{:tag (List Exprent)} [^MethodWrapper method
+                                                                     ^String lambdaClassName]
+    (let [^{:tag (List (List Exprent))} sites (^:diamond ArrayList.)]
+      (.iterateExprents (.getOrBuildGraph method)
+                        (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                          (let [^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+                            (.add lst exprent)
+                            (for-each [^Exprent expr lst]
+                              (when-instance [^NewExprent newExpr expr]
+                                (when (some? (.getConstructor newExpr))
+                                  (when (.equals lambdaClassName (.-value (.getNewType newExpr)))
+                                    (.add sites (.getLstParameters (.getConstructor newExpr)))))))
+                            0)))
+      (when (== (.size sites) 1) (cast List (.get sites 0)))))
+
+  (method ^:private ^:static mapCaptureSlots ^{:tag (Map Integer VarVersionPair)} [^ClassesProcessor$ClassNode lambdaNode
+                                                                                   ^{:tag (List Exprent)} args]
+    (when (some? args)
+      (let [content (MethodDescriptor/parseDescriptor
+                      (.-content_method_descriptor (.-lambdaInformation lambdaNode)))
+            ^int base (if (.-is_content_method_static (.-lambdaInformation lambdaNode)) 0 1)
+            captured (unchecked-subtract-int (alength (.-params content))
+                                             (alength
+                                               (.-params
+                                                 (MethodDescriptor/parseDescriptor
+                                                   (.-method_descriptor
+                                                     (.-lambdaInformation lambdaNode))))))]
+        (when (and (> captured 0) (== (.size args) (unchecked-add-int base captured)))
+          (let [^{:tag (Map Integer VarVersionPair)} captures (^:diamond HashMap.)
+                ^:mutable index base]
+            (loop [^int i 0]
+              (when (< i captured)
+                (when-instance [^VarExprent var (.get args (unchecked-add-int base i))]
+                  (.put captures (Integer/valueOf index) (VarVersionPair. var)))
+                (set! index (unchecked-add-int index (.-stackSize (aget (.-params content) i))))
+                (recur (unchecked-inc-int i))))
+            captures)))))
+
+  (method ^:private ^:static composeCaptures ^{:tag (Map Integer VarVersionPair)} [^{:tag (Map Integer VarVersionPair)} inner
+                                                                                   ^{:tag (Map Integer VarVersionPair)} outer]
+    (let [^{:tag (Map Integer VarVersionPair)} composed (^:diamond HashMap.)]
+      (for-each [^{:tag (Map$Entry Integer VarVersionPair)} entry (.entrySet inner)]
+        (let [pair (cast VarVersionPair
+                         (.get outer
+                               (Integer/valueOf (.-var (cast VarVersionPair (.getValue entry))))))]
+          (when (some? pair) (.put composed (cast Integer (.getKey entry)) pair))))
+      composed))
+
+  (method ^:private ^:static mapLambdaCaptures ^{:tag (Pair String (Map Integer VarVersionPair))} [^ClassesProcessor$ClassNode node
+                                                                                                   ^ClassesProcessor$ClassNode lambdaNode]
+    (let [^:mutable ^{:tag (Map Integer VarVersionPair)} captures nil
+          ^{:tag (Set String)} visited (^:diamond HashSet.)
+          ^:mutable current lambdaNode]
+      (while (.add visited (.-simpleName current))
+        (when (nil? (.-enclosingMethod current)) (return nil))
+        (let [enclosing (cast MethodWrapper
+                              (.getWithKey (.getMethods (.getWrapper node))
+                                           (.-enclosingMethod current)))]
+          (when (or (nil? enclosing) (nil? (.-root enclosing))) (return nil))
+          (let [^{:tag (Map Integer VarVersionPair)} step (NestedClassProcessor/mapCaptureSlots
+                                                            current
+                                                            (NestedClassProcessor/findCaptureSite
+                                                              enclosing
+                                                              (.-simpleName current)))]
+            (when (nil? step) (return nil))
+            (set! captures
+                  (if (nil? captures) step (NestedClassProcessor/composeCaptures captures step)))
+            (let [outer (NestedClassProcessor/findLambdaNode
+                          node
+                          (.-qualifiedName (.-classStruct node))
+                          (.-enclosingMethod current))]
+              (when (nil? outer) (return (Pair/of (.-enclosingMethod current) captures)))
+              (set! current outer)))))
+      nil))
+
+  (method ^:private ^:static scanConstructorCalls ^void [^ClassesProcessor$ClassNode node
+                                                         ^MethodWrapper method
+                                                         ^ClassesProcessor$ClassNode owner
+                                                         ^{:tag (Map String (Map String (List VarFieldPair)))} mapVarMasks
+                                                         ^{:tag (Map String (Map String (List VarFieldPair)))} mapVarFieldPairs
+                                                         ^{:tag (Map String (Map String String/2))} deferred]
+    (when (some? (.-root method))
+      (let [methodKey (InterpreterUtil/makeUniqueKey
+                        (.getName (.-methodStruct method))
+                        (.getDescriptor (.-methodStruct method)))
+            ^ClassesProcessor$ClassNode lambdaNode (when (and
+                                                           (nil? owner)
+                                                           (.isSynthetic (.-methodStruct method)))
+                                                     (NestedClassProcessor/findLambdaNode
+                                                       node
+                                                       (.-qualifiedName (.-classStruct node))
+                                                       methodKey))
+            ^{:tag (Pair String (Map Integer VarVersionPair))} captures (when (some? lambdaNode)
+                                                                          (NestedClassProcessor/mapLambdaCaptures
+                                                                            node
+                                                                            lambdaNode))]
+        (DotExporter/toDotFile (.getOrBuildGraph method) (.-methodStruct method) "computeLocalVars")
+        (.iterateExprents
+          (.getOrBuildGraph method)
+          (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+            (let [^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+              (.add lst exprent)
+              (for-each [^Exprent expr lst]
+                (when (instance? NewExprent expr)
+                  (let [constructor (.getConstructor (cast NewExprent expr))]
+                    (when (and (some? constructor)
+                               (.containsKey mapVarMasks (.getClassname constructor)))
+                      (let [refClassName (.getClassname constructor)
+                            nestedClassNode (.getClassNode node refClassName)]
+                        (when (and (and (some? nestedClassNode)
+                                        (not (identical?
+                                               (.-type nestedClassNode)
+                                               ClassesProcessor$ClassNode$Type/MEMBER)))
+                                   (not (identical? nestedClassNode owner)))
+                          (let [^{:tag (List VarFieldPair)} maskx (cast
+                                                                    List
+                                                                    (.get
+                                                                      (cast
+                                                                        Map
+                                                                        (.get
+                                                                          mapVarMasks
+                                                                          refClassName))
+                                                                      (.getStringDescriptor
+                                                                        constructor)))]
+                            (when (some? maskx)
+                              (let [throughLambda (and
+                                                    (some? captures)
+                                                    (.equals
+                                                      (cast String (.-a captures))
+                                                      (.-enclosingMethod nestedClassNode)))]
+                                (when (or (or (or (nil? lambdaNode) throughLambda)
+                                              (nil? (.-enclosingMethod nestedClassNode)))
+                                          (.equals methodKey (.-enclosingMethod nestedClassNode)))
+                                  (.computeIfAbsent
+                                    mapVarFieldPairs
+                                    refClassName
+                                    (lambda Function ^Map [^String k] (^:diamond HashMap.)))
+                                  (let [^{:tag (List VarFieldPair)} lstTemp (^:diamond ArrayList.)
+                                        refs (new String/2 (.size maskx))
+                                        ^:mutable unresolved false]
+                                    (loop [^int ixx 0]
+                                      (when (< ixx (.size maskx))
+                                        (let [param (cast
+                                                      Exprent
+                                                      (.get (.getLstParameters constructor) ixx))
+                                              ^:mutable ^VarFieldPair pairx nil]
+                                          (when (some? (.get maskx ixx))
+                                            (cond
+                                              (and (nil? owner) (instance? VarExprent param))
+                                                (let [^VarVersionPair varPair (if throughLambda
+                                                                                  (cast
+                                                                                    VarVersionPair
+                                                                                    (.get
+                                                                                      (cast
+                                                                                        Map
+                                                                                        (.-b
+                                                                                          captures))
+                                                                                      (Integer/valueOf
+                                                                                        (.getIndex
+                                                                                          (cast
+                                                                                            VarExprent
+                                                                                            param)))))
+                                                                                  (VarVersionPair.
+                                                                                    (cast
+                                                                                      VarExprent
+                                                                                      param)))]
+                                                  (if (nil? varPair)
+                                                      (set! unresolved true)
+                                                      (set!
+                                                        pairx
+                                                        (VarFieldPair.
+                                                          (.-fieldKey
+                                                            (cast VarFieldPair (.get maskx ixx)))
+                                                          varPair
+                                                          (.-assigned
+                                                            (cast VarFieldPair (.get maskx ixx)))))))
+                                              (some? owner)
+                                                (when-instance [^FieldExprent field param]
+                                                  (when (.equals
+                                                          (.-qualifiedName (.-classStruct owner))
+                                                          (.getClassname field))
+                                                    (aset
+                                                      refs
+                                                      ixx
+                                                      (new
+                                                        String/1
+                                                        [(.-qualifiedName (.-classStruct owner))
+                                                         (InterpreterUtil/makeUniqueKey
+                                                           (.getName field)
+                                                           (.-descriptorString
+                                                             (.getDescriptor field)))]))))))
+                                          (.add lstTemp pairx)
+                                          (recur (unchecked-inc-int ixx)))))
+                                    (when-not unresolved
+                                      (if (nil? owner)
+                                          (let [^:mutable ^{:tag (List VarFieldPair)} pairMask (cast
+                                                                                                 List
+                                                                                                 (.get
+                                                                                                   (cast
+                                                                                                     Map
+                                                                                                     (.get
+                                                                                                       mapVarFieldPairs
+                                                                                                       refClassName))
+                                                                                                   (.getStringDescriptor
+                                                                                                     constructor)))]
+                                            (if (nil? pairMask)
+                                                (set! pairMask lstTemp)
+                                                (loop [^int ix 0]
+                                                  (if (< ix (.size pairMask))
+                                                      (if (not
+                                                            (InterpreterUtil/equalObjects
+                                                              (.get pairMask ix)
+                                                              (.get lstTemp ix)))
+                                                          (do
+                                                            (.set pairMask ix nil)
+                                                            (recur (unchecked-inc-int ix)))
+                                                          (recur (unchecked-inc-int ix)))
+                                                      nil)))
+                                            (.put
+                                              (cast Map (.get mapVarFieldPairs refClassName))
+                                              (.getStringDescriptor constructor)
+                                              pairMask))
+                                          (.putIfAbsent
+                                            (cast Map (.get mapVarFieldPairs refClassName))
+                                            (.getStringDescriptor constructor)
+                                            lstTemp))
+                                      (let [^{:tag (Map String String/2)} perDesc (cast
+                                                                                    Map
+                                                                                    (.computeIfAbsent
+                                                                                      deferred
+                                                                                      refClassName
+                                                                                      (lambda Function ^Map [^String k]
+                                                                                        (^:diamond HashMap.))))]
+                                        (when (nil?
+                                                (.get perDesc (.getStringDescriptor constructor)))
+                                          (.put perDesc (.getStringDescriptor constructor) refs))
+                                        (when (and
+                                                (nil? owner)
+                                                (or
+                                                  (nil? (.-enclosingMethod nestedClassNode))
+                                                  (nil?
+                                                    (.getWithKey
+                                                      (.getMethods (.getWrapper node))
+                                                      (.-enclosingMethod nestedClassNode)))))
+                                          (set! (.-enclosingMethod nestedClassNode)
+                                                (InterpreterUtil/makeUniqueKey
+                                                  (.getName (.-methodStruct method))
+                                                  (.getDescriptor (.-methodStruct method))))))))))))))))))
+              0))))))
+
+  (method ^:private ^:static renameCapturedLocals ^void [^ClassesProcessor$ClassNode node]
+    (for-each [^ClassesProcessor$ClassNode child (.getAllNested node)]
+      (when-not (identical? (.-type child) ClassesProcessor$ClassNode$Type/MEMBER)
+        (let [enclosing (NestedClassProcessor/findEnclosingMethod child)]
+          (for-each [^{:tag (Map$Entry String VarVersionPair)} entry (.entrySet
+                                                                       (.-mapFieldsToVars child))]
+            (let [captured (NestedClassProcessor/capturedName
+                             enclosing
+                             (cast String (.getKey entry)))]
+              (when (some? captured)
+                (.setVarName (.-varproc enclosing) (cast VarVersionPair (.getValue entry)) captured))))))))
+
+  (method ^:private ^:static capturedName ^String [^MethodWrapper enclosing ^String fieldKey]
+    (when-not (or (or (nil? enclosing) (nil? (.-varproc enclosing)))
+                  (.hasLVT (.-varproc enclosing)))
+      (let [space (.indexOf fieldKey 32)
+            ^String name (if (< space 0) fieldKey (.substring fieldKey 0 space))]
+        (when (and (> (.length name) 4) (.startsWith name "val$")) (.substring name 4)))))
+
+  (method ^:private ^:static capturedThroughLambda ^String [^ClassesProcessor$ClassNode parent
+                                                            ^String contentMethodKey
+                                                            ^VarVersionPair varVersion]
+    (when (some? contentMethodKey)
+      (for-each [^ClassesProcessor$ClassNode child (.getAllNested parent)]
+        (when (and (not (identical? (.-type child) ClassesProcessor$ClassNode$Type/MEMBER))
+                   (.equals contentMethodKey (.-enclosingMethod child)))
+          (for-each [^{:tag (Map$Entry String VarVersionPair)} entry (.entrySet
+                                                                       (.-mapFieldsToVars child))]
+            (when (.equals varVersion (.getValue entry))
+              (let [key (cast String (.getKey entry))
+                    space (.indexOf key 32)
+                    ^String name (if (< space 0) key (.substring key 0 space))]
+                (when (and (> (.length name) 4) (.startsWith name "val$"))
+                  (return (.substring name 4))))))))
+      nil))
+
+  (method ^:private ^:static lookupResolvedField ^VarVersionPair [^{:tag (Map String (Map String (List VarFieldPair)))} mapVarFieldPairs
+                                                                  ^String className ^String fieldKey]
+    (let [^{:tag (Map String (List VarFieldPair))} byDescriptor (cast
+                                                                  Map
+                                                                  (.get mapVarFieldPairs className))]
+      (when (some? byDescriptor)
+        (for-each [^{:tag (List VarFieldPair)} pairs (.values byDescriptor)]
+          (for-each [^VarFieldPair pair pairs]
+            (when (and (and (and (some? pair) (.equals fieldKey (.-fieldKey pair)))
+                            (some? (.-varPair pair)))
+                       (>= (.-var (.-varPair pair)) 0))
+              (return (.-varPair pair))))))
+      nil))
+
+  (method ^:private ^:static sameEnclosingMethod ^boolean [^ClassesProcessor$ClassNode node
+                                                           ^String first ^String second]
+    (let [firstNode (.getClassNode node first)
+          secondNode (.getClassNode node second)]
+      (and (and (and (some? firstNode) (some? secondNode)) (some? (.-enclosingMethod firstNode)))
+           (.equals (.-enclosingMethod firstNode) (.-enclosingMethod secondNode)))))
+
+  (method ^:private ^:static resolveDeferred ^void [^ClassesProcessor$ClassNode node
+                                                    ^{:tag (Map String (Map String (List VarFieldPair)))} mapVarMasks
+                                                    ^{:tag (Map String (Map String (List VarFieldPair)))} mapVarFieldPairs
+                                                    ^{:tag (Map String (Map String String/2))} deferred]
+    (let [^:mutable changed true]
+      (while changed
+        (set! changed false)
+        (for-each [^{:tag (Map$Entry String (Map String String/2))} byClass (.entrySet deferred)]
+          (for-each [^{:tag (Map$Entry String String/2)} byDescriptor (.entrySet
+                                                                        (cast
+                                                                          Map
+                                                                          (.getValue byClass)))]
+            (let [^{:tag (List VarFieldPair)} pairs (cast
+                                                      List
+                                                      (.get
+                                                        (cast
+                                                          Map
+                                                          (.get mapVarFieldPairs (.getKey byClass)))
+                                                        (.getKey byDescriptor)))
+                  ^{:tag (List VarFieldPair)} masks (cast
+                                                      List
+                                                      (.get
+                                                        (cast
+                                                          Map
+                                                          (.get mapVarMasks (.getKey byClass)))
+                                                        (.getKey byDescriptor)))
+                  refs (cast String/2 (.getValue byDescriptor))]
+              (when (and (and (some? pairs) (some? masks)) (== (.size pairs) (.size masks)))
+                (let [^{:tag (Map Integer VarVersionPair)} found (^:diamond HashMap.)
+                      ^:mutable complete true]
+                  (loop [^int i 0]
+                    (if (< i (.size masks))
+                        (if (and (some? (.get masks i)) (nil? (.get pairs i)))
+                            (let [^:mutable ^VarVersionPair resolved nil]
+                              (when (and (and (< i (alength refs)) (some? (aget refs i)))
+                                         (NestedClassProcessor/sameEnclosingMethod
+                                           node
+                                           (cast String (.getKey byClass))
+                                           (aget refs i 0)))
+                                (set! resolved
+                                      (NestedClassProcessor/lookupResolvedField
+                                        mapVarFieldPairs
+                                        (aget refs i 0)
+                                        (aget refs i 1))))
+                              (if (nil? resolved)
+                                  (set! complete false)
+                                  (do
+                                    (.put found (Integer/valueOf i) resolved)
+                                    (recur (unchecked-inc-int i)))))
+                            (recur (unchecked-inc-int i)))
+                        nil))
+                  (when (and complete (not (.isEmpty found)))
+                    (for-each [^{:tag (Map$Entry Integer VarVersionPair)} entry (.entrySet found)]
+                      (let [i (.intValue (cast Integer (.getKey entry)))]
+                        (.set pairs
+                              i
+                              (VarFieldPair. (.-fieldKey (cast VarFieldPair (.get masks i)))
+                                             (cast VarVersionPair (.getValue entry))
+                                             (.-assigned (cast VarFieldPair (.get masks i)))))))
+                    (set! changed true))))))))))
+
+  (method ^:private ^:static computeLocalVarsAndDefinitions ^void [^ClassesProcessor$ClassNode node]
+    (let [^{:tag (Map String (Map String (List VarFieldPair)))} mapVarMasks (^:diamond HashMap.)
+          ^{:tag (Set ClassesProcessor$ClassNode$Type)} clTypes (EnumSet/noneOf
+                                                                  ClassesProcessor$ClassNode$Type)]
+      (for-each [^ClassesProcessor$ClassNode nd (.-nested node)]
+        (when (and (and (and (and (not (identical?
+                                         (.-type nd)
+                                         ClassesProcessor$ClassNode$Type/LAMBDA))
+                                  (not (.isSynthetic (.-classStruct nd))))
+                             (== (bit-and-int (.-access nd) 8) 0))
+                        (== (bit-and-int (.-access nd) 512) 0))
+                   (nil? (.getRecordComponents (.-classStruct nd))))
+          (.add clTypes (.-type nd))
+          (let [^{:tag (Map String (List VarFieldPair))} mask (NestedClassProcessor/getMaskLocalVars
+                                                                (.getWrapper nd))]
+            (if (.isEmpty mask)
+                (let [message (java-str "Nested class "
+                                        (.-qualifiedName (.-classStruct nd))
+                                        " has no constructor!")]
+                  (.writeMessage (DecompilerContext/getLogger) message IAlliinLogger$Severity/WARN))
+                (.put mapVarMasks (.-qualifiedName (.-classStruct nd)) mask)))))
+      (let [^{:tag (Map String (Map String (List VarFieldPair)))} mapVarFieldPairs
+              (^:diamond HashMap.)
+            ^{:tag (Map String (Map String String/2))} deferred (^:diamond HashMap.)]
+        (when-not (.equals clTypes (EnumSet/of ClassesProcessor$ClassNode$Type/MEMBER))
+          (for-each [^MethodWrapper method (.getMethods (.getWrapper node))]
+            (NestedClassProcessor/scanConstructorCalls
+              node
+              method
+              nil
+              mapVarMasks
+              mapVarFieldPairs
+              deferred))
+          (for-each [^ClassesProcessor$ClassNode nd (.-nested node)]
+            (when (and (some? (.getWrapper nd))
+                       (not (identical? (.-type nd) ClassesProcessor$ClassNode$Type/LAMBDA)))
+              (for-each [^MethodWrapper method (.getMethods (.getWrapper nd))]
+                (NestedClassProcessor/scanConstructorCalls
+                  node
+                  method
+                  nd
+                  mapVarMasks
+                  mapVarFieldPairs
+                  deferred))))
+          (NestedClassProcessor/resolveDeferred node mapVarMasks mapVarFieldPairs deferred))
+        (for-each [^{:tag (Map$Entry String (Map String (List VarFieldPair)))} enclosing (.entrySet
+                                                                                           mapVarMasks)]
+          (let [nestedNode (.getClassNode node (cast String (.getKey enclosing)))
+                ^:mutable ^{:tag (List VarFieldPair)} interPairMask nil
+                ^:mutable ^String interPairDescriptor nil]
+            (when (.containsKey mapVarFieldPairs (.getKey enclosing))
+              (for-each [^{:tag (Map$Entry String (List VarFieldPair))} mask (.entrySet
+                                                                               (cast
+                                                                                 Map
+                                                                                 (.get
+                                                                                   mapVarFieldPairs
+                                                                                   (.getKey
+                                                                                     enclosing))))]
+                (if (nil? interPairMask)
+                    (do
+                      (set! interPairMask (^:diamond ArrayList. (cast Collection (.getValue mask))))
+                      (set! interPairDescriptor (cast String (.getKey mask))))
+                    (NestedClassProcessor/mergeListSignatures
+                      interPairMask
+                      (cast List (.getValue mask))
+                      false
+                      interPairDescriptor
+                      (cast String (.getKey mask))))))
+            (let [^:mutable ^{:tag (List VarFieldPair)} interMask nil
+                  ^:mutable ^String interDescriptor nil]
+              (for-each [^{:tag (Map$Entry String (List VarFieldPair))} mask (.entrySet
+                                                                               (cast
+                                                                                 Map
+                                                                                 (.getValue
+                                                                                   enclosing)))]
+                (if (nil? interMask)
+                    (do
+                      (set! interMask (^:diamond ArrayList. (cast Collection (.getValue mask))))
+                      (set! interDescriptor (cast String (.getKey mask))))
+                    (NestedClassProcessor/mergeListSignatures
+                      interMask
+                      (cast List (.getValue mask))
+                      false
+                      interDescriptor
+                      (cast String (.getKey mask)))))
+              (when (nil? interPairMask)
+                (set! interPairDescriptor interDescriptor)
+                (set! interPairMask
+                      (if (some? interMask)
+                          ^List (^:diamond ArrayList. interMask)
+                          ^List (^:diamond ArrayList.)))
+                (let [^:mutable found false]
+                  (loop [^int i 0]
+                    (if (< i (.size interPairMask))
+                        (if (some? (.get interPairMask i))
+                            (do
+                              (when found (.set interPairMask i nil))
+                              (set! found true)
+                              (recur (unchecked-inc-int i)))
+                            (recur (unchecked-inc-int i)))
+                        nil))))
+              (NestedClassProcessor/mergeListSignatures
+                interPairMask
+                interMask
+                true
+                interPairDescriptor
+                interDescriptor)
+              (for-each [^VarFieldPair pair interPairMask]
+                (when (and (and (some? pair) (not (.isEmpty (.-fieldKey pair)))) (.-assigned pair))
+                  (.put (.-mapFieldsToVars nestedNode) (.-fieldKey pair) (.-varPair pair))))
+              (for-each [^{:tag (Map$Entry String (List VarFieldPair))} entry (.entrySet
+                                                                                (cast
+                                                                                  Map
+                                                                                  (.getValue
+                                                                                    enclosing)))]
+                (NestedClassProcessor/mergeListSignatures
+                  (cast List (.getValue entry))
+                  interPairMask
+                  false
+                  (cast String (.getKey entry))
+                  interPairDescriptor)
+                (let [^{:tag (List VarVersionPair)} mask (^:diamond ArrayList.
+                                                           (.size (cast List (.getValue entry))))]
+                  (for-each [^VarFieldPair pair (cast List (.getValue entry))]
+                    (.add mask
+                          ^VarVersionPair (when (and
+                                                  (some? pair)
+                                                  (not (.isEmpty (.-fieldKey pair))))
+                                            (.-varPair pair))))
+                  (NestedClassProcessor/maskUnwritableOuterInstance
+                    (cast String (.getKey entry))
+                    mask)
+                  (set! (.-synthParameters
+                          (.getMethodWrapper (.getWrapper nestedNode)
+                                             "<init>"
+                                             (cast String (.getKey entry))))
+                        mask)))))))))
+
+  (method ^:private ^:static maskUnwritableOuterInstance ^void [^String descriptor
+                                                                ^{:tag (List VarVersionPair)} mask]
+    (when (and (not (.isEmpty mask)) (nil? (.get mask 0)))
+      (let [md (MethodDescriptor/parseDescriptor descriptor)]
+        (when (and (and (== (alength (.-params md)) (.size mask))
+                        (identical? (.-type (aget (.-params md) 0)) CodeType/OBJECT))
+                   (== (.-arrayDim (aget (.-params md) 0)) 0))
+          (let [outer (cast ClassesProcessor$ClassNode
+                            (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                  (.-value (aget (.-params md) 0))))]
+            (when (and (and (some? outer)
+                            (identical? (.-type outer) ClassesProcessor$ClassNode$Type/ANONYMOUS))
+                       (nil? (.-simpleName outer)))
+              (.set mask 0 (VarVersionPair. -1 0))))))))
+
+  (method ^:private ^:static capturedType ^VarType [^VarProcessor varproc ^VarVersionPair pair]
+    (let [type (.getVarType varproc pair)]
+      (when (and (and (and (and (some? type) (>= (.-var pair) 0)) (== (.-version pair) 0))
+                      (identical? (.-type type) CodeType/OBJECT))
+                 (not (.isGeneric type)))
+        (let [generic (.getGenericParamType varproc (.-var pair) type)]
+          (when (some? generic) (return generic))))
+      type))
+
+  (method ^:private ^:static foldsToConstant ^boolean [^MethodWrapper method ^VarVersionPair pair]
+    (let [type (.getVarType (.-varproc method) pair)]
+      (if (or (or (nil? type) (> (.-arrayDim type) 0))
+              (and (identical? (.-type type) CodeType/OBJECT)
+                   (not (.equals "java/lang/String" (.-value type)))))
+          false
+          (let [graph (.getOrBuildGraph method)]
+            (if (nil? graph)
+                false
+                (let [seen (new boolean/1 2)]
+                  (.iterateExprents graph
+                                    (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                      (let [^{:tag (List Exprent)} lst (.getAllExprents
+                                                                         exprent
+                                                                         true)]
+                                        (.add lst exprent)
+                                        (for-each [^Exprent expr lst]
+                                          (when-instance [^AssignmentExprent assign expr]
+                                            (when-instance [^VarExprent left (.getLeft assign)]
+                                              (when (== (.getIndex left) (.-var pair))
+                                                (aset seen 0 true)
+                                                (when-not (instance?
+                                                            ConstExprent
+                                                            (.getRight assign))
+                                                  (aset seen 1 true))))))
+                                        0)))
+                  (and (aget seen 0) (not (aget seen 1)))))))))
+
+  (method ^:private ^:static findEnclosingMethod ^MethodWrapper [^ClassesProcessor$ClassNode child]
+    (when (some? (.-enclosingMethod child))
+      (when (some? (.-parent child))
+        (let [fromParent (cast MethodWrapper
+                               (.getWithKey (.getMethods (.getWrapper (.-parent child)))
+                                            (.-enclosingMethod child)))]
+          (when (some? fromParent) (return fromParent))))
+      (for-each [^String enclosingClassName (.-enclosingClasses child)]
+        (let [enclosingClass (cast ClassesProcessor$ClassNode
+                                   (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                         enclosingClassName))]
+          (when (some? enclosingClass)
+            (let [fromEnclosing (cast MethodWrapper
+                                      (.getWithKey
+                                        (.getMethods (.getWrapper enclosingClass))
+                                        (.-enclosingMethod child)))]
+              (when (some? fromEnclosing) (return fromEnclosing))))))
+      (when-not (identical? (.-type child) ClassesProcessor$ClassNode$Type/MEMBER)
+        (.writeMessage (DecompilerContext/getLogger)
+                       (java-str "Couldn't find enclosing method \""
+                                 (.-enclosingMethod child)
+                                 "\" of "
+                                 (.-qualifiedName (.-classStruct child))
+                                 " in "
+                                 (.-enclosingClasses child))
+                       IAlliinLogger$Severity/WARN))
+      nil))
+
+  (method ^:private ^:static insertLocalVars ^void [^ClassesProcessor$ClassNode parent
+                                                    ^:final ^ClassesProcessor$ClassNode child]
+    (let [enclosingMethod (NestedClassProcessor/findEnclosingMethod child)]
+      (for-each [^MethodWrapper method (.getMethods (.getWrapper child))]
+        (when (some? (.-root method))
+          (let [^{:tag (Map VarVersionPair String)} mapNewNames (^:diamond HashMap.)
+                ^{:tag (Map VarVersionPair VarType)} mapNewTypes (^:diamond HashMap.)
+                ^{:tag (Map VarVersionPair StructLocalVariableTableAttribute$LocalVariable)} mapNewLVTs
+                  (^:diamond HashMap.)
+                ^{:tag (Map VarVersionPair (Pair String VarVersionPair))} mapNewSources
+                  (^:diamond HashMap.)]
+            (when (some? enclosingMethod)
+              (.addParentContext (.getVariableNamer (.-methodStruct method))
+                                 (.getVariableNamer (.-methodStruct enclosingMethod))))
+            (let [^:final ^{:tag (Map Integer VarVersionPair)} mapParamsToNewVars
+                    (^:diamond HashMap.)]
+              (when (some? (.-synthParameters method))
+                (let [^:mutable ^int index 0
+                      ^:mutable ^int varIndex 1
+                      md (MethodDescriptor/parseDescriptor (.getDescriptor (.-methodStruct method)))]
+                  (for-each [^VarVersionPair pair (.-synthParameters method)]
+                    (when (some? pair)
+                      (let [newVar (VarVersionPair.
+                                     (.getCounterAndIncrement (.-counter method) 2)
+                                     0)]
+                        (.put mapParamsToNewVars (Integer/valueOf varIndex) newVar)
+                        (let [^:mutable ^String varName nil
+                              ^:mutable ^VarType varType nil
+                              ^:mutable ^StructLocalVariableTableAttribute$LocalVariable varLVT nil]
+                          (when-not (identical? (.-type child)
+                                                ClassesProcessor$ClassNode$Type/MEMBER)
+                            (set! varName (.getVarName (.-varproc enclosingMethod) pair))
+                            (set! varType
+                                  (NestedClassProcessor/capturedType
+                                    (.-varproc enclosingMethod)
+                                    pair))
+                            (set! varLVT (.getVarLVT (.-varproc enclosingMethod) pair))
+                            (when-not (NestedClassProcessor/foldsToConstant enclosingMethod pair)
+                              (.setVarFinal (.-varproc enclosingMethod)
+                                            pair
+                                            VarTypeProcessor$FinalType/EXPLICIT_FINAL)))
+                          (when (or (or (== (.-var pair) -1) (.equals "this" varName))
+                                    (and (some? varLVT) (.equals "this" (.getName varLVT))))
+                            (if (nil? (.-simpleName parent))
+                                (set! varName "<VAR_NAMELESS_ENCLOSURE>")
+                                (set! varName (java-str (.-simpleName parent) ".this")))
+                            (when (some? varLVT) (set! varLVT (.rename varLVT varName)))
+                            (.put (.getThisVars (.-varproc method))
+                                  newVar
+                                  (.-qualifiedName (.-classStruct parent))))
+                          (.put mapNewNames newVar varName)
+                          (.put mapNewTypes newVar varType)
+                          (.put mapNewLVTs newVar varLVT))))
+                    (set! varIndex
+                          (unchecked-add-int varIndex (.-stackSize (aget (.-params md) index))))
+                    (set! index (unchecked-inc-int index)))))
+              (let [^:final ^{:tag (Map String VarVersionPair)} mapFieldsToNewVars
+                      (^:diamond HashMap.)]
+                (loop [classNode child]
+                  (when (some? classNode)
+                    (for-each [^{:tag (Map$Entry String VarVersionPair)} entry (.entrySet
+                                                                                 (.-mapFieldsToVars
+                                                                                   classNode))]
+                      (let [newVar (VarVersionPair.
+                                     (.getCounterAndIncrement (.-counter method) 2)
+                                     0)]
+                        (.put mapFieldsToNewVars
+                              (InterpreterUtil/makeUniqueKey
+                                (.-qualifiedName (.-classStruct classNode))
+                                (cast String (.getKey entry)))
+                              newVar)
+                        (let [^:mutable ^String varName nil
+                              ^:mutable ^VarType varType nil
+                              ^:mutable ^StructLocalVariableTableAttribute$LocalVariable varLVT nil]
+                          (when-not (identical? (.-type classNode)
+                                                ClassesProcessor$ClassNode$Type/MEMBER)
+                            (let [enclosing_method (NestedClassProcessor/findEnclosingMethod
+                                                     classNode)]
+                              (set! varName
+                                    (.getVarName
+                                      (.-varproc enclosing_method)
+                                      (cast VarVersionPair (.getValue entry))))
+                              (set! varType
+                                    (NestedClassProcessor/capturedType
+                                      (.-varproc enclosing_method)
+                                      (cast VarVersionPair (.getValue entry))))
+                              (.put mapNewSources
+                                    newVar
+                                    (Pair/of (.-enclosingMethod classNode)
+                                             (cast VarVersionPair (.getValue entry))))
+                              (set! varLVT
+                                    (.getVarLVT (.-varproc enclosing_method)
+                                                (cast VarVersionPair (.getValue entry))))
+                              (when-not (NestedClassProcessor/foldsToConstant
+                                          enclosing_method
+                                          (cast VarVersionPair (.getValue entry)))
+                                (.setVarFinal (.-varproc enclosing_method)
+                                              (cast VarVersionPair (.getValue entry))
+                                              VarTypeProcessor$FinalType/EXPLICIT_FINAL))))
+                          (when (or (or (== (.-var (cast VarVersionPair (.getValue entry))) -1)
+                                        (.equals "this" varName))
+                                    (and (some? varLVT) (.equals "this" (.getName varLVT))))
+                            (if (nil? (.-simpleName (.-parent classNode)))
+                                (set! varName "<VAR_NAMELESS_ENCLOSURE>")
+                                (set! varName
+                                      (java-str (.-simpleName (.-parent classNode)) ".this")))
+                            (when (some? varLVT) (set! varLVT (.rename varLVT varName)))
+                            (.put (.getThisVars (.-varproc method))
+                                  newVar
+                                  (.-qualifiedName (.-classStruct (.-parent classNode)))))
+                          (.put mapNewNames newVar varName)
+                          (.put mapNewTypes newVar varType)
+                          (.put mapNewLVTs newVar varLVT)
+                          (when (identical? classNode child)
+                            (let [fd (cast StructField
+                                           (.getWithKey
+                                             (.getFields (.-classStruct child))
+                                             (cast String (.getKey entry))))]
+                              (when (some? fd)
+                                (.add (.getHiddenMembers (.getWrapper child))
+                                      (InterpreterUtil/makeUniqueKey
+                                        (.getName fd)
+                                        (.getDescriptor fd)))))))))
+                    (recur (.-parent classNode))))
+                (let [^{:tag (Set String)} setNewOuterNames (^:diamond HashSet.
+                                                              (.values mapNewNames))]
+                  (.removeAll setNewOuterNames (.-setOuterVarNames method))
+                  (.refreshVarNames (.-varproc method) (VarNamesCollector. setNewOuterNames))
+                  (.addAll (.-setOuterVarNames method) setNewOuterNames)
+                  (for-each [^{:tag (Map$Entry VarVersionPair String)} entry (.entrySet mapNewNames)]
+                    (let [pair (cast VarVersionPair (.getKey entry))
+                          type (cast VarType (.get mapNewTypes pair))
+                          lvt (cast StructLocalVariableTableAttribute$LocalVariable
+                                    (.get mapNewLVTs pair))]
+                      (.setInheritedName (.-varproc method) pair (cast String (.getValue entry)))
+                      (when (some? type) (.setVarType (.-varproc method) pair type))
+                      (when (some? lvt) (.setVarLVT (.-varproc method) pair lvt))
+                      (let [^{:tag (Pair String VarVersionPair)} source (cast
+                                                                          Pair
+                                                                          (.get mapNewSources pair))]
+                        (when (and (some? source) (some? (.-a source)))
+                          (.setVarSource (.-varproc method)
+                                         pair
+                                         (cast String (.-a source))
+                                         (cast VarVersionPair (.-b source)))))))
+                  (NestedClassProcessor/iterateExprents
+                    (.getOrBuildGraph method)
+                    (anon ExprentIteratorWithReplace []
+                      (method ^:public processExprent ^Exprent [this ^Exprent exprent]
+                        (when-instance [^AssignmentExprent assignExpr exprent]
+                          (when (instance? FieldExprent (.getLeft assignExpr))
+                            (let [fExpr (cast FieldExprent (.getLeft assignExpr))
+                                  qName (.-qualifiedName (.-classStruct child))]
+                              (when (and (.equals (.getClassname fExpr) qName)
+                                         (.containsKey
+                                           mapFieldsToNewVars
+                                           (InterpreterUtil/makeUniqueKey
+                                             qName
+                                             (.getName fExpr)
+                                             (.-descriptorString (.getDescriptor fExpr)))))
+                                (return nil)))))
+                        (cond
+                          (and (identical? (.-type child) ClassesProcessor$ClassNode$Type/ANONYMOUS)
+                               (.equals "<init>" (.getName (.-methodStruct method))))
+                            (if-instance [^InvocationExprent invokeExpr exprent]
+                              (cond
+                                (identical? (.getFunctype invokeExpr) InvocationExprent$Type/INIT)
+                                  (do (set! (.-superInvocation child) invokeExpr) nil)
+                                (.equals "<init>" (.getName (.-methodStruct method)))
+                                  (if-instance [^InvocationExprent inv exprent]
+                                    (if (.isStatic inv)
+                                        (if (.equals (.getClassname inv) "java/util/Objects")
+                                            (if (.equals (.getName inv) "requireNonNull")
+                                                (if (.equals
+                                                      (.getStringDescriptor inv)
+                                                      "(Ljava/lang/Object;)Ljava/lang/Object;")
+                                                    (if-instance [^VarExprent varExp (.get
+                                                                                       (.getLstParameters
+                                                                                         inv)
+                                                                                       0)]
+                                                      (when-not (.containsKey
+                                                                  mapParamsToNewVars
+                                                                  (Integer/valueOf
+                                                                    (.getIndex varExp)))
+                                                        (let [ret (.replaceExprent this exprent)]
+                                                          (if (nil? ret) exprent ret)))
+                                                      (let [ret (.replaceExprent this exprent)]
+                                                        (if (nil? ret) exprent ret)))
+                                                    (let [ret (.replaceExprent this exprent)]
+                                                      (if (nil? ret) exprent ret)))
+                                                (let [ret (.replaceExprent this exprent)]
+                                                  (if (nil? ret) exprent ret)))
+                                            (let [ret (.replaceExprent this exprent)]
+                                              (if (nil? ret) exprent ret)))
+                                        (let [ret (.replaceExprent this exprent)]
+                                          (if (nil? ret) exprent ret)))
+                                    (let [ret (.replaceExprent this exprent)]
+                                      (if (nil? ret) exprent ret)))
+                                :else
+                                  (let [ret (.replaceExprent this exprent)]
+                                    (if (nil? ret) exprent ret)))
+                              (if (.equals "<init>" (.getName (.-methodStruct method)))
+                                  (if-instance [^InvocationExprent inv exprent]
+                                    (if (.isStatic inv)
+                                        (if (.equals (.getClassname inv) "java/util/Objects")
+                                            (if (.equals (.getName inv) "requireNonNull")
+                                                (if (.equals
+                                                      (.getStringDescriptor inv)
+                                                      "(Ljava/lang/Object;)Ljava/lang/Object;")
+                                                    (if-instance [^VarExprent varExp (.get
+                                                                                       (.getLstParameters
+                                                                                         inv)
+                                                                                       0)]
+                                                      (when-not (.containsKey
+                                                                  mapParamsToNewVars
+                                                                  (Integer/valueOf
+                                                                    (.getIndex varExp)))
+                                                        (let [ret (.replaceExprent this exprent)]
+                                                          (if (nil? ret) exprent ret)))
+                                                      (let [ret (.replaceExprent this exprent)]
+                                                        (if (nil? ret) exprent ret)))
+                                                    (let [ret (.replaceExprent this exprent)]
+                                                      (if (nil? ret) exprent ret)))
+                                                (let [ret (.replaceExprent this exprent)]
+                                                  (if (nil? ret) exprent ret)))
+                                            (let [ret (.replaceExprent this exprent)]
+                                              (if (nil? ret) exprent ret)))
+                                        (let [ret (.replaceExprent this exprent)]
+                                          (if (nil? ret) exprent ret)))
+                                    (let [ret (.replaceExprent this exprent)]
+                                      (if (nil? ret) exprent ret)))
+                                  (let [ret (.replaceExprent this exprent)]
+                                    (if (nil? ret) exprent ret))))
+                          (.equals "<init>" (.getName (.-methodStruct method)))
+                            (if-instance [^InvocationExprent inv exprent]
+                              (if (.isStatic inv)
+                                  (if (.equals (.getClassname inv) "java/util/Objects")
+                                      (if (.equals (.getName inv) "requireNonNull")
+                                          (if (.equals
+                                                (.getStringDescriptor inv)
+                                                "(Ljava/lang/Object;)Ljava/lang/Object;")
+                                              (if-instance [^VarExprent varExp (.get
+                                                                                 (.getLstParameters
+                                                                                   inv)
+                                                                                 0)]
+                                                (when-not (.containsKey
+                                                            mapParamsToNewVars
+                                                            (Integer/valueOf (.getIndex varExp)))
+                                                  (let [ret (.replaceExprent this exprent)]
+                                                    (if (nil? ret) exprent ret)))
+                                                (let [ret (.replaceExprent this exprent)]
+                                                  (if (nil? ret) exprent ret)))
+                                              (let [ret (.replaceExprent this exprent)]
+                                                (if (nil? ret) exprent ret)))
+                                          (let [ret (.replaceExprent this exprent)]
+                                            (if (nil? ret) exprent ret)))
+                                      (let [ret (.replaceExprent this exprent)]
+                                        (if (nil? ret) exprent ret)))
+                                  (let [ret (.replaceExprent this exprent)]
+                                    (if (nil? ret) exprent ret)))
+                              (let [ret (.replaceExprent this exprent)] (if (nil? ret) exprent ret)))
+                          :else
+                            (let [ret (.replaceExprent this exprent)] (if (nil? ret) exprent ret))))
+
+                      (method ^:private replaceExprent ^Exprent [this ^Exprent exprent]
+                        (if (instance? VarExprent exprent)
+                            (let [varIndex (.getIndex (cast VarExprent exprent))]
+                              (when (.containsKey mapParamsToNewVars (Integer/valueOf varIndex))
+                                (let [newVar (cast
+                                               VarVersionPair
+                                               (.get mapParamsToNewVars (Integer/valueOf varIndex)))]
+                                  (.add (.getExternalVars (.-varproc method)) newVar)
+                                  (let [ret (VarExprent.
+                                              (.-var newVar)
+                                              (.getVarType (.-varproc method) newVar)
+                                              (.-varproc method)
+                                              (.-bytecode exprent))
+                                        lvt (.getVarLVT (.-varproc method) newVar)]
+                                    (when (some? lvt) (.setLVT ret lvt))
+                                    (return ret)))))
+                            (when-instance [^FieldExprent fExpr exprent]
+                              (let [key (InterpreterUtil/makeUniqueKey
+                                          (.getClassname fExpr)
+                                          (.getName fExpr)
+                                          (.-descriptorString (.getDescriptor fExpr)))]
+                                (when (.containsKey mapFieldsToNewVars key)
+                                  (let [newVar (cast VarVersionPair (.get mapFieldsToNewVars key))]
+                                    (.add (.getExternalVars (.-varproc method)) newVar)
+                                    (let [ret (VarExprent.
+                                                (.-var newVar)
+                                                (.getVarType (.-varproc method) newVar)
+                                                (.-varproc method)
+                                                (.-bytecode exprent))
+                                          lvt (.getVarLVT (.-varproc method) newVar)]
+                                      (when (some? lvt) (.setLVT ret lvt))
+                                      (return ret)))))))
+                        (let [^:mutable replaced true]
+                          (while replaced
+                            (set! replaced false)
+                            (for-each [^Exprent expr (.getAllExprents exprent)]
+                              (let [retExpr (.replaceExprent this expr)]
+                                (when (some? retExpr)
+                                  (.replaceExprent exprent expr retExpr)
+                                  (set! replaced true)
+                                  (break)))))
+                          nil))))))))))))
+
+  (method ^:private ^:static getMaskLocalVars ^{:tag (Map String (List VarFieldPair))} [^ClassWrapper wrapper]
+    (let [^{:tag (Map String (List VarFieldPair))} mapMasks (^:diamond HashMap.)
+          cl (.getClassStruct wrapper)]
+      (loop [^int p 0]
+        (when (< p 2)
+          (let [^:mutable found false]
+            (for-each [^StructMethod mt (.getMethods cl)]
+              (when (.equals "<init>" (.getName mt))
+                (let [md (MethodDescriptor/parseDescriptor (.getDescriptor mt))
+                      method (.getMethodWrapper wrapper "<init>" (.getDescriptor mt))
+                      graph (.getOrBuildGraph method)]
+                  (when (some? graph)
+                    (let [^{:tag (List VarFieldPair)} fields (^:diamond ArrayList.
+                                                               (alength (.-params md)))
+                          ^:mutable ^int varIndex 1]
+                      (loop [^int i 0]
+                        (when (< i (alength (.-params md)))
+                          (let [^{:tag (Pair String Boolean)} keyField
+                                  (NestedClassProcessor/getEnclosingVarField
+                                    cl
+                                    method
+                                    graph
+                                    varIndex
+                                    i
+                                    (or (== p 1) (== (.size (.getMethods cl)) 1)))]
+                            (when (and (some? keyField)
+                                       (not (.isEmpty (cast String (.-a keyField)))))
+                              (set! found true))
+                            (.add fields
+                                  ^VarFieldPair (when (some? keyField)
+                                                  (VarFieldPair.
+                                                    (cast String (.-a keyField))
+                                                    (VarVersionPair. -1 0)
+                                                    (.booleanValue (cast Boolean (.-b keyField))))))
+                            (set! varIndex
+                                  (unchecked-add-int varIndex (.-stackSize (aget (.-params md) i))))
+                            (recur (unchecked-inc-int i)))))
+                      (.put mapMasks (.getDescriptor mt) fields))))))
+            (if found (return mapMasks) (recur (unchecked-inc-int p))))))
+      mapMasks))
+
+  (method ^:private ^:static getEnclosingVarField ^{:tag (Pair String Boolean)} [^StructClass cl
+                                                                                 ^MethodWrapper method
+                                                                                 ^DirectGraph graph
+                                                                                 ^int index
+                                                                                 ^int outerIdx
+                                                                                 ^boolean useHeuristic]
+    (let [^:mutable field ""
+          ^:mutable assigned false
+          var (VarVersionPair. index 0)]
+      (when-not (identical? (.getVarFinal (.-varproc method) var)
+                            VarTypeProcessor$FinalType/NON_FINAL)
+        (let [noSynthFlag (DecompilerContext/getOption "synthetic-not-set")
+              firstNode (.-first graph)]
+          (when-not (.hasPredecessors firstNode DirectEdgeType/REGULAR)
+            (for-each [^Exprent exprent (.-exprents firstNode)]
+              (when-instance [^AssignmentExprent assignExpr exprent]
+                (when (instance? VarExprent (.getRight assignExpr))
+                  (when (== (.getIndex (cast VarExprent (.getRight assignExpr))) index)
+                    (when (instance? FieldExprent (.getLeft assignExpr))
+                      (let [left (cast FieldExprent (.getLeft assignExpr))
+                            fd (.getField cl
+                                          (.getName left)
+                                          (.-descriptorString (.getDescriptor left)))]
+                        (when (and (and (some? fd)
+                                        (.equals (.-qualifiedName cl) (.getClassname left)))
+                                   (or (.isSynthetic fd)
+                                       (and noSynthFlag
+                                            (NestedClassProcessor/possiblySyntheticField fd))))
+                          (set! field
+                                (InterpreterUtil/makeUniqueKey
+                                  (.getName left)
+                                  (.-descriptorString (.getDescriptor left))))
+                          (set! assigned true)
+                          (break)))))))))
+          (when (and (and (.equals "" field) (>= (.-major (.getVersion cl)) 21))
+                     (.hasAttribute (.-methodStruct method)
+                                    StructGeneralAttribute/ATTRIBUTE_METHOD_PARAMETERS))
+            (let [attr (cast StructMethodParametersAttribute
+                             (.getAttribute (.-methodStruct method)
+                                            StructGeneralAttribute/ATTRIBUTE_METHOD_PARAMETERS))
+                  ^{:tag (List StructMethodParametersAttribute$Entry)} entries (.getEntries attr)]
+              (when (and (< outerIdx (.size entries))
+                         (not (== (bit-and-int (.-myAccessFlags
+                                                 (cast
+                                                   StructMethodParametersAttribute$Entry
+                                                   (.get entries outerIdx)))
+                                               36864)
+                                  0)))
+                (let [name (.getVarName (.-varproc method) var)
+                      type (.getVarType (.-varproc method) var)]
+                  (set! field (InterpreterUtil/makeUniqueKey name (.toString type)))
+                  (set! assigned false)))))
+          (when (and (and (and (.equals "" field) (>= (.-major (.getVersion cl)) 21)) (== index 1))
+                     (.hasAttribute cl StructGeneralAttribute/ATTRIBUTE_NEST_HOST))
+            (let [host (cast StructNestHostAttribute
+                             (.getAttribute cl StructGeneralAttribute/ATTRIBUTE_NEST_HOST))
+                  hostName (.getHostClass host (.getPool cl))
+                  name (.getVarName (.-varproc method) var)
+                  type (.getVarType (.-varproc method) var)]
+              (if (and (.equals hostName (.-value type)) useHeuristic)
+                  (do
+                    (set! field (InterpreterUtil/makeUniqueKey name (.toString type)))
+                    (set! assigned false))
+                  (let [nd (cast ClassesProcessor$ClassNode
+                                 (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                       (.-qualifiedName cl)))]
+                    (when (and (some? nd)
+                               (identical? (.-type nd) ClassesProcessor$ClassNode$Type/ANONYMOUS))
+                      (for-each [^String clazz (.-enclosingClasses nd)]
+                        (when (.equals clazz (.-value type))
+                          (set! field (InterpreterUtil/makeUniqueKey name (.toString type)))
+                          (set! assigned false)
+                          (break))))))))
+          (Pair/of field (Boolean/valueOf assigned))))))
+
+  (method ^:private ^:static possiblySyntheticField ^boolean [^StructField fd]
+    (and (and (.contains (.getName fd) "$") (.hasModifier fd 16)) (.hasModifier fd 2)))
+
+  (method ^:private ^:static mergeListSignatures ^void [^{:tag (List VarFieldPair)} first
+                                                        ^{:tag (List VarFieldPair)} second
+                                                        ^boolean both ^String firstDescriptor
+                                                        ^String secondDescriptor]
+    (let [^:mutable ^int i 1]
+      (while (and (> (.size first) i) (> (.size second) i))
+        (NestedClassProcessor/mergePosition first
+                                            (unchecked-subtract-int (.size first) i)
+                                            second
+                                            (unchecked-subtract-int (.size second) i)
+                                            both)
+        (set! i (unchecked-inc-int i)))
+      (let [shorterAligned (and (not (== (.size first) (.size second)))
+                                (NestedClassProcessor/sameParameterType
+                                  firstDescriptor
+                                  (unchecked-subtract-int (.size first) i)
+                                  secondDescriptor
+                                  (unchecked-subtract-int (.size second) i)))]
+        (when shorterAligned
+          (NestedClassProcessor/mergePosition first
+                                              (unchecked-subtract-int (.size first) i)
+                                              second
+                                              (unchecked-subtract-int (.size second) i)
+                                              both)
+          (set! i (unchecked-inc-int i)))
+        (loop [^int j 1]
+          (when (<= j (unchecked-subtract-int (.size first) i))
+            (.set first j nil)
+            (recur (unchecked-inc-int j))))
+        (when both
+          (loop [^int j 1]
+            (when (<= j (unchecked-subtract-int (.size second) i))
+              (.set second j nil)
+              (recur (unchecked-inc-int j)))))
+        (when-not shorterAligned
+          (cond
+            (.isEmpty first) (when (and (not (.isEmpty second)) both) (.set second 0 nil))
+            (.isEmpty second) (.set first 0 nil)
+            :else (NestedClassProcessor/mergePosition first 0 second 0 both))))))
+
+  (method ^:private ^:static mergePosition ^void [^{:tag (List VarFieldPair)} first ^int firstIndex
+                                                  ^{:tag (List VarFieldPair)} second
+                                                  ^int secondIndex ^boolean both]
+    (let [fObj (cast VarFieldPair (.get first firstIndex))
+          sObj (cast VarFieldPair (.get second secondIndex))]
+      (if (NestedClassProcessor/isEqual both fObj sObj)
+          (when (some? fObj)
+            (if (== (.-var (.-varPair fObj)) -1)
+                (set! (.-varPair fObj) (.-varPair sObj))
+                (set! (.-varPair sObj) (.-varPair fObj))))
+          (do (.set first firstIndex nil) (when both (.set second secondIndex nil))))))
+
+  (method ^:private ^:static sameParameterType ^boolean [^String firstDescriptor ^int firstIndex
+                                                         ^String secondDescriptor ^int secondIndex]
+    (if (or (or (or (nil? firstDescriptor) (nil? secondDescriptor)) (< firstIndex 0))
+            (< secondIndex 0))
+        false
+        (let [firstParams (.-params (MethodDescriptor/parseDescriptor firstDescriptor))
+              secondParams (.-params (MethodDescriptor/parseDescriptor secondDescriptor))]
+          (and (and (< firstIndex (alength firstParams)) (< secondIndex (alength secondParams)))
+               (.equals (aget firstParams firstIndex) (aget secondParams secondIndex))))))
+
+  (method ^:private ^:static isEqual ^boolean [^boolean both ^VarFieldPair fObj ^VarFieldPair sObj]
+    (let [^:mutable ^boolean eq false]
+      (if (or (nil? fObj) (nil? sObj))
+          (set! eq (identical? fObj sObj))
+          (do
+            (set! eq true)
+            (cond
+              (or (not (.-assigned fObj)) (== (.length (.-fieldKey fObj)) 0))
+                (do
+                  (set! (.-fieldKey fObj) (.-fieldKey sObj))
+                  (set! (.-assigned fObj) (.-assigned sObj)))
+              (and (.-assigned sObj) (not (== (.length (.-fieldKey sObj)) 0)))
+                (set! eq (.equals (.-fieldKey fObj) (.-fieldKey sObj)))
+              :else
+                (when both
+                  (set! (.-fieldKey sObj) (.-fieldKey fObj))
+                  (set! (.-assigned sObj) (.-assigned fObj))))))
+      eq))
+
+  (method ^:private ^:static setLocalClassDefinition ^void [^MethodWrapper method
+                                                            ^ClassesProcessor$ClassNode node]
+    (let [root (.-root method)]
+      (if (nil? root)
+          (do
+            (.addComment
+              method
+              "$AL: Couldn't set local class definition as local class statement was null")
+            (set! (.-addErrorComment method) true))
+          (let [^{:tag (Set Statement)} setStats (^:diamond HashSet.)
+                classType (VarType. (.-qualifiedName (.-classStruct node)) true)
+                ^:mutable statement (NestedClassProcessor/getDefStatement root classType setStats)]
+            (when (nil? statement) (set! statement (.getFirst root)))
+            (let [first (NestedClassProcessor/findFirstBlock statement setStats)
+                  ^:mutable ^{:tag (List Exprent)} lst (cond
+                                                         (nil? first) (.getVarDefinitions statement)
+                                                         (nil? (.getExprents first))
+                                                           (.getVarDefinitions first)
+                                                         :else (.getExprents first))]
+              (let [^:mutable ^int addIndex 0]
+                (for-each [^Exprent expr lst]
+                  (when (NestedClassProcessor/searchForClass expr classType) (break))
+                  (set! addIndex (unchecked-inc-int addIndex)))
+                (when (== addIndex (.size lst))
+                  (loop [^int i 0]
+                    (if (< i (.size lst))
+                        (if (instance? ExitExprent (.get lst i))
+                            (set! addIndex i)
+                            (recur (unchecked-inc-int i)))
+                        nil)))
+                (when (and (some? first) (some? (.getExprents first)))
+                  (loop [scope first]
+                    (when (some? scope)
+                      (let [declared (NestedClassProcessor/indexOfDeclaration
+                                       (.getVarDefinitions scope)
+                                       classType)]
+                        (when (>= declared 0)
+                          (set! lst (.getVarDefinitions scope))
+                          (set! addIndex declared))
+                        (when-not (identical? scope statement) (recur (.getParent scope)))))))
+                (let [var (VarExprent. (.getCounterAndIncrement (.-counter method) 2)
+                                       classType
+                                       (.-varproc method))]
+                  (.setDefinition var true)
+                  (.setClassDef var true)
+                  (.add lst addIndex var))))))))
+
+  (method ^:private ^:static indexOfDeclaration ^int [^{:tag (List Exprent)} lst ^VarType classType]
+    (loop [^int i 0]
+      (when (< i (.size lst))
+        (if-instance [^VarExprent decl (.get lst i)]
+          (if (.isDefinition decl)
+              (if (not (.isClassDef decl))
+                  (if (.equals classType (.getVarType decl))
+                      (return i)
+                      (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i)))
+          (recur (unchecked-inc-int i)))))
+    -1)
+
+  (method ^:private ^:static findFirstBlock ^Statement [^Statement stat
+                                                        ^{:tag (Set Statement)} setStats]
+    (let [^{:tag (LinkedList Statement)} stack (^:diamond LinkedList.)]
+      (.add stack stat)
+      (while (not (.isEmpty stack))
+        (let [st (cast Statement (^[int] LinkedList/.remove stack 0))]
+          (when (or (.isEmpty stack) (.contains setStats st))
+            (when (or (and (.isLabeled st) (not (.isEmpty stack))) (some? (.getExprents st)))
+              (return st))
+            (.clear stack)
+            (switch (.-type st)
+              SEQUENCE (.addAll stack 0 (.getStats st))
+              (IF ROOT SWITCH SYNCHRONIZED) (.add stack (.getFirst st))
+              (return st)))))
+      nil))
+
+  (method ^:private ^:static getDefStatement ^Statement [^Statement stat ^VarType classType
+                                                         ^{:tag (Set (? super Statement))} setStats]
+    (let [^:mutable ^{:tag (List Exprent)} lst (^:diamond ArrayList.)
+          ^:mutable ^Statement retStat nil]
+      (if (nil? (.getExprents stat))
+          (let [^:mutable ^int counter 0]
+            (for-each [^Statement st (.getStats stat)]
+              (let [stTemp (NestedClassProcessor/getDefStatement st classType setStats)]
+                (when (some? stTemp)
+                  (when (== counter 1) (set! retStat stat) (break))
+                  (set! retStat stTemp)
+                  (set! counter (unchecked-inc-int counter)))
+                (when-instance [^DoStatement dost st]
+                  (.addAll lst (.getInitExprentList dost))
+                  (.addAll lst (.getConditionExprentList dost)))))
+            (.addAll lst (.getStatExprents stat)))
+          (set! lst (.getExprents stat)))
+      (when-not (identical? retStat stat)
+        (for-each [^Exprent exprent lst]
+          (when (and (some? exprent) (NestedClassProcessor/searchForClass exprent classType))
+            (set! retStat stat)
+            (break))))
+      (when (some? retStat) (.add setStats stat))
+      retStat))
+
+  (method ^:private ^:static lambdaContentClass ^String [^NewExprent expr]
+    (let [node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                           (.-value (.getNewType expr))))]
+      (when (and (some? node) (some? (.-lambdaInformation node)))
+        (.-content_class_name (.-lambdaInformation node)))))
+
+  (method ^:private ^:static searchForClass ^boolean [^Exprent exprent ^VarType classType]
+    (let [^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+      (.add lst exprent)
+      (let [classname (.-value classType)]
+        (for-each [^Exprent expr lst]
+          (let [^:mutable res false]
+            (switch (.-type expr)
+              CONST
+                (let [constExpr (cast ConstExprent expr)]
+                  (set! res
+                        (or (and (.equals VarType/VARTYPE_CLASS (.getConstType constExpr))
+                                 (.equals classname (.getValue constExpr)))
+                            (.equals classType (.getConstType constExpr)))))
+              FIELD (set! res (.equals classname (.getClassname (cast FieldExprent expr))))
+              INVOCATION
+                (set! res
+                      (NestedClassProcessor/containsType (cast InvocationExprent expr) classType))
+              NEW
+                (let [newExpr (cast NewExprent expr)
+                      newType (.getNewType newExpr)]
+                  (if (.isLambda newExpr)
+                      (set! res
+                            (or (not (.isMethodReference newExpr))
+                                (.equals classname
+                                         (NestedClassProcessor/lambdaContentClass newExpr))))
+                      (set! res
+                            (or (or (and (identical? (.-type newType) CodeType/OBJECT)
+                                         (.equals classname (.-value newType)))
+                                    (NestedClassProcessor/containsType
+                                      (.getConstructor newExpr)
+                                      classType))
+                                (NestedClassProcessor/bodyNamesClass newType classname)))))
+              VAR
+                (let [varExpr (cast VarExprent expr)]
+                  (when (.isDefinition varExpr)
+                    (set! res
+                          (NestedClassProcessor/containsType
+                            (.getInferredExprType varExpr nil)
+                            classType)))
+                  (when (and (not res) (.isClassDef varExpr))
+                    (set! res (NestedClassProcessor/bodyNamesClass (.getVarType varExpr) classname)))))
+            (when res (return true))))
+        false)))
+
+  (method ^:private ^:static containsType ^boolean [^InvocationExprent haystack ^VarType needle]
+    (cond
+      (nil? haystack) false
+      (.equals (.-value needle) (.getClassname haystack)) true
+      :else
+        (let [^{:tag (List PooledConstant)} bootstrapArgs (.getBootstrapArguments haystack)]
+          (if (nil? bootstrapArgs)
+              false
+              (do
+                (for-each [^PooledConstant bootstrapArg bootstrapArgs]
+                  (when (and (instance? LinkConstant bootstrapArg)
+                             (.equals (.-value needle)
+                                      (.-classname (cast LinkConstant bootstrapArg))))
+                    (return true)))
+                false)))))
+
+  (method ^:private ^:static bodyNamesClass ^boolean [^VarType type ^String classname]
+    (if (or (or (nil? type) (not (identical? (.-type type) CodeType/OBJECT)))
+            (> (.-arrayDim type) 0))
+        false
+        (let [node (cast ClassesProcessor$ClassNode
+                         (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                               (.-value type)))]
+          (cond
+            (nil? node) false
+            (and (not (identical? (.-type node) ClassesProcessor$ClassNode$Type/ANONYMOUS))
+                 (not (identical? (.-type node) ClassesProcessor$ClassNode$Type/LOCAL)))
+              false
+            :else (NestedClassProcessor/namesClass node classname (^:diamond HashSet.))))))
+
+  (method ^:private ^:static namesClass ^boolean [^ClassesProcessor$ClassNode node ^String classname
+                                                  ^{:tag (Set (? super String))} visited]
+    (if (or (.equals (.-qualifiedName (.-classStruct node)) classname)
+            (not (.add visited (.-qualifiedName (.-classStruct node)))))
+        false
+        (let [pool (.getPool (.-classStruct node))]
+          (when (some? pool)
+            (for-each [^PooledConstant constant (.getPool pool)]
+              (when-instance [^PrimitiveConstant primitive constant]
+                (when (== (.-type primitive) 7)
+                  (when (.equals classname (.getString primitive)) (return true))))))
+          (for-each [^ClassesProcessor$ClassNode child (.-nested node)]
+            (when (NestedClassProcessor/namesClass child classname visited) (return true)))
+          false)))
+
+  (method ^:private ^:static containsType ^boolean [^VarType haystack ^VarType needle]
+    (cond
+      (or (nil? haystack) (nil? needle)) false
+      (or (.equals needle haystack)
+          (and (> (.-arrayDim haystack) 0) (.equals (.-value haystack) (.-value needle))))
+        true
+      :else
+        (do
+          (when (.isGeneric haystack)
+            (for-each [^VarType arg (.getArguments (cast GenericType haystack))]
+              (when (NestedClassProcessor/containsType arg needle) (return true))))
+          false)))
+
+  (method ^:private ^:static iterateExprents ^void [^DirectGraph graph
+                                                    ^ExprentIteratorWithReplace iter]
+    (let [^{:tag (LinkedList DirectNode)} stack (^:diamond LinkedList.)]
+      (.add stack (.-first graph))
+      (let [^{:tag (HashSet DirectNode)} setVisited (^:diamond HashSet.)]
+        (while (not (.isEmpty stack))
+          (let [node (cast DirectNode (.removeFirst stack))]
+            (when-not (.contains setVisited node)
+              (.add setVisited node)
+              (let [^:mutable ^int i 0]
+                (while (< i (.size (.-exprents node)))
+                  (let [res (.processExprent iter (cast Exprent (.get (.-exprents node) i)))]
+                    (if (nil? res)
+                        (do (.remove (.-exprents node) i) (set! i (unchecked-dec-int i)))
+                        (when-not (identical? res (.get (.-exprents node) i))
+                          (.set (.-exprents node) i res))))
+                  (set! i (unchecked-inc-int i))))
+              (for-each [^DirectEdge suc (.getSuccessors node DirectEdgeType/REGULAR)]
+                (.add stack (.getDestination suc)))))))))
+
+  (defclass ^:private ^:interface ExprentIteratorWithReplace
+    (method processExprent ^Exprent [this ^Exprent var1]))
+
+  (defclass ^:private ^:static VarFieldPair
+    (field ^:public ^String fieldKey)
+
+    (field ^:public ^VarVersionPair varPair)
+
+    (field ^:public ^boolean assigned)
+
+    (constructor [this ^String field ^VarVersionPair varPair ^boolean assigned]
+      (set! (.-fieldKey this) field)
+      (set! (.-varPair this) varPair)
+      (set! (.-assigned this) assigned))
+
+    (method ^:public equals ^boolean [this o]
+      (if (identical? o this)
+          true
+          (if-instance [^VarFieldPair pair o]
+            (and (and (.equals (.-fieldKey this) (.-fieldKey pair))
+                      (.equals (.-varPair this) (.-varPair pair)))
+                 (= (.-assigned this) (.-assigned pair)))
+            false)))
+
+    (method ^:public hashCode ^int [this]
+      (unchecked-add-int
+        (unchecked-add-int (.hashCode (.-fieldKey this)) (.hashCode (.-varPair this)))
+        (Boolean/hashCode (.-assigned this))))
+
+    (method ^:public toString ^String [this]
+      (java-str (.-varPair this)
+                (if (.-assigned this) " assigned to " " stored in variable ")
+                (.-fieldKey this)))))

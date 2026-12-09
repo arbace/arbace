@@ -1,0 +1,273 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/vars/VarTypeProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.vars)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler ValidationHelper)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ConstExprent
+                                             Exprent
+                                             FunctionExprent
+                                             SwitchExprent
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectGraph DirectGraph$ExprentIterator)
+        '(decompiler.modules.decompiler.stats CatchAllStatement
+                                              CatchStatement
+                                              RootStatement
+                                              Statement)
+        '(decompiler.struct StructClass StructMethod)
+        '(decompiler.struct.gen CodeType MethodDescriptor TypeFamily VarType)
+        '(java.util HashMap LinkedList List Map)
+        '(java.util.function Predicate))
+
+(defclass ^:public VarTypeProcessor
+  (field ^:private ^:final ^StructMethod method)
+
+  (field ^:private ^:final ^MethodDescriptor methodDescriptor)
+
+  (field ^:private ^:final ^{:tag (Map VarVersionPair VarType)} lowerBounds (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map VarVersionPair VarType)} upperBounds (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map VarVersionPair FinalType)} mapFinalVars (^:diamond HashMap.))
+
+  (constructor ^:public [this ^StructMethod mt ^MethodDescriptor md]
+    (set! (.-method this) mt)
+    (set! (.-methodDescriptor this) md))
+
+  (method ^:public calculateVarTypes ^void [this ^RootStatement root ^DirectGraph graph]
+    (.setInitVars this root)
+    (VarTypeProcessor/resetExprentTypes graph)
+    (while (not (.processVarTypes this graph)))
+    (for-each [^VarVersionPair p (.keySet (.-lowerBounds this))]
+      (let [lower (cast VarType (.get (.-lowerBounds this) p))
+            upper (cast VarType (.get (.-upperBounds this) p))]
+        (when (and (and (some? upper) (not (identical? (.-typeFamily lower) TypeFamily/OBJECT)))
+                   (.higherInLatticeThan lower upper))
+          (ValidationHelper/validateTrue false
+                                         (java-str
+                                           "lower bound "
+                                           lower
+                                           " > upper bound "
+                                           upper
+                                           " for var "
+                                           p)))))
+    (ValidationHelper/validateVars graph
+                                   root
+                                   (lambda Predicate ^boolean [^VarExprent var]
+                                     (not (identical? (.getVarType var) VarType/VARTYPE_UNKNOWN)))
+                                   "Var type not set!"))
+
+  (method ^:private setInitVars ^void [this ^RootStatement root]
+    (let [thisVar (not (.hasModifier (.-method this) 8))
+          md (.-methodDescriptor this)]
+      (when thisVar
+        (let [cl (cast StructClass
+                       (DecompilerContext/getContextProperty DecompilerContext/CURRENT_CLASS))]
+          (ValidationHelper/assertTrue (some? cl) "Current class name should not be null")
+          (let [clType (VarType. CodeType/OBJECT 0 (.-qualifiedName cl))]
+            (.put (.-lowerBounds this) (VarVersionPair. 0 1) clType)
+            (.put (.-upperBounds this) (VarVersionPair. 0 1) clType))))
+      (let [^:mutable ^int varIndex 0]
+        (loop [^int i 0]
+          (when (< i (alength (.-params md)))
+            (.put (.-lowerBounds this)
+                  (VarVersionPair. (unchecked-add-int varIndex (if thisVar 1 0)) 1)
+                  (aget (.-params md) i))
+            (.put (.-upperBounds this)
+                  (VarVersionPair. (unchecked-add-int varIndex (if thisVar 1 0)) 1)
+                  (aget (.-params md) i))
+            (set! varIndex (unchecked-add-int varIndex (.-stackSize (aget (.-params md) i))))
+            (recur (unchecked-inc-int i))))
+        (let [^{:tag (LinkedList Statement)} stack (^:diamond LinkedList.)]
+          (.add stack root)
+          (while (not (.isEmpty stack))
+            (let [stat (cast Statement (.removeFirst stack))
+                  ^{:tag (List VarExprent)} vars (.getImplicitlyDefinedVars stat)]
+              (when (some? vars)
+                (for-each [^VarExprent var vars]
+                  (.put (.-lowerBounds this) (VarVersionPair. (.getIndex var) 1) (.getVarType var))
+                  (when (or (instance? CatchStatement stat) (instance? CatchAllStatement stat))
+                    (.put (.-upperBounds this)
+                          (VarVersionPair. (.getIndex var) 1)
+                          (.getVarType var)))))
+              (.addAll stack (.getStats stat))))))))
+
+  (method ^:private ^:static resetExprentTypes ^void [^DirectGraph graph]
+    (.iterateExprents graph
+                      (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                        (let [^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+                          (.add lst exprent)
+                          (for-each [^Exprent expr lst]
+                            (if-instance [^VarExprent ve expr]
+                              (.setVarType ve VarType/VARTYPE_UNKNOWN)
+                              (when-instance [^ConstExprent constExpr expr]
+                                (when (identical?
+                                        (.-typeFamily (.getConstType constExpr))
+                                        TypeFamily/INTEGER)
+                                  (when (some? (.getValue constExpr))
+                                    (.setConstType
+                                      constExpr
+                                      (.getConstType
+                                        (ConstExprent.
+                                          (.getIntValue constExpr)
+                                          (.isBoolPermitted constExpr)
+                                          nil))))))))
+                          0))))
+
+  (method ^:private processVarTypes ^boolean [this ^DirectGraph graph]
+    (.iterateExprents graph
+                      (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                        (if (.checkTypeExprent this exprent) 0 1))))
+
+  (method ^:private checkTypeExprent ^boolean [this ^Exprent exprent]
+    (for-each [^Exprent expr (.getAllExprents exprent true)]
+      (when-not (.checkTypeExpr this expr) (return false)))
+    (.checkTypeExpr this exprent))
+
+  (method ^:private checkTypeExpr ^boolean [this ^Exprent exprent]
+    (when-instance [^ConstExprent constExpr exprent]
+      (let [family (.-typeFamily (.getConstType constExpr))]
+        (when (.intOrBool family)
+          (let [pair (VarVersionPair. (.-id constExpr) -1)]
+            (when-not (.containsKey (.-lowerBounds this) pair)
+              (.put (.-lowerBounds this) pair (.getConstType constExpr)))))))
+    (let [result (.checkExprTypeBounds exprent)
+          ^:mutable res true]
+      (when (some? result)
+        (for-each [^CheckTypesResult$ExprentTypePair entry (.getUpperBounds result)]
+          (.changeExprentType this (.-exprent entry) (.-type entry) Bound/UPPER))
+        (for-each [^CheckTypesResult$ExprentTypePair entry (.getLowerBounds result)]
+          (set! res
+                (let [a-1 res
+                      b-2 (.changeExprentType this (.-exprent entry) (.-type entry) Bound/LOWER)]
+                  (and a-1 b-2)))))
+      res))
+
+  (method ^:private changeExprentType ^boolean [this ^Exprent exprent ^:mutable ^VarType newType
+                                                ^Bound bound]
+    (ValidationHelper/assertTrue (some? newType) "Null type passed to CheckTypesResult!")
+    (switch (.-type exprent)
+      CONST
+        (let [constExpr (cast ConstExprent exprent)
+              constType (.getConstType constExpr)]
+          (if (and (.intOrBool (.-typeFamily newType)) (.intOrBool (.-typeFamily constType)))
+              (do
+                (when (identical? (.-typeFamily newType) TypeFamily/INTEGER)
+                  (let [minInteger (.getConstType
+                                     (ConstExprent. (cast Integer (.getValue constExpr)) false nil))]
+                    (when (.higherInLatticeThan minInteger newType) (set! newType minInteger))))
+                (.changeVarExprentType this
+                                       exprent
+                                       newType
+                                       bound
+                                       (VarVersionPair. (.-id exprent) -1)))
+              true))
+      VAR
+        (.changeVarExprentType this
+                               exprent
+                               newType
+                               bound
+                               (VarVersionPair. (cast VarExprent exprent)))
+      ASSIGNMENT
+        (.changeExprentType this (.getRight (cast AssignmentExprent exprent)) newType bound)
+      FUNCTION (.changeFunctionExprentType this newType bound (cast FunctionExprent exprent))
+      SWITCH
+        (let [sw (cast SwitchExprent exprent)]
+          (if (and (identical? (.-typeFamily newType) TypeFamily/INTEGER)
+                   (.higherInLatticeThan newType (.getExprType sw)))
+              (do (.setType sw newType) false)
+              true))
+      true))
+
+  (method ^:private changeVarExprentType ^boolean [this ^Exprent exprent ^VarType newType
+                                                   ^Bound bound ^VarVersionPair pair]
+    (if (identical? bound Bound/LOWER)
+        (let [currentMinType (cast VarType (.get (.-lowerBounds this) pair))
+              ^:mutable ^VarType newMinType nil]
+          (if (or (nil? currentMinType)
+                  (.isGreater (.-typeFamily newType) (.-typeFamily currentMinType)))
+              (set! newMinType newType)
+              (do
+                (when (.isLesser (.-typeFamily newType) (.-typeFamily currentMinType))
+                  (return true))
+                (set! newMinType (VarType/join currentMinType newType))))
+          (ValidationHelper/assertTrue (some? newMinType)
+                                       "Trying to raise the minimum type of disjoint variables!")
+          (.put (.-lowerBounds this) pair newMinType)
+          (when (instance? ConstExprent exprent)
+            (.setConstType (cast ConstExprent exprent) newMinType))
+          (when (and (some? currentMinType)
+                     (or (.isGreater (.-typeFamily newMinType) (.-typeFamily currentMinType))
+                         (.higherInLatticeThan newMinType currentMinType)))
+            (return false)))
+        (let [currentMaxType (cast VarType (.get (.-upperBounds this) pair))
+              ^VarType newMaxType (cond
+                                    (or (nil? currentMaxType)
+                                        (.isLesser
+                                          (.-typeFamily newType)
+                                          (.-typeFamily currentMaxType)))
+                                      newType
+                                    (.isGreater (.-typeFamily newType)
+                                                (.-typeFamily currentMaxType))
+                                      newType
+                                    :else (VarType/meet currentMaxType newType))]
+          (ValidationHelper/assertTrue (some? newMaxType)
+                                       "Trying to lower the maximum type of disjoint variables!")
+          (.put (.-upperBounds this) pair newMaxType)))
+    true)
+
+  (method ^:private changeFunctionExprentType ^boolean [this ^VarType newType ^Bound bound
+                                                        ^FunctionExprent func]
+    (let [^:mutable ^int offset 0]
+      (switch (.getFuncType func)
+        TERNARY
+          (do
+            (set! offset (unchecked-inc-int offset))
+            (let [a-3 (.changeExprentType this
+                                          (cast Exprent (.get (.getLstOperands func) offset))
+                                          newType
+                                          bound)
+                  b-4 (.changeExprentType this
+                                          (cast Exprent
+                                                (.get
+                                                  (.getLstOperands func)
+                                                  (unchecked-add-int offset 1)))
+                                          newType
+                                          bound)]
+              (and a-3 b-4)))
+        (AND OR XOR)
+          (let [a-5 (.changeExprentType this
+                                        (cast Exprent (.get (.getLstOperands func) offset))
+                                        newType
+                                        bound)
+                b-6 (.changeExprentType this
+                                        (cast Exprent
+                                              (.get
+                                                (.getLstOperands func)
+                                                (unchecked-add-int offset 1)))
+                                        newType
+                                        bound)]
+            (and a-5 b-6))
+        true)))
+
+  (method ^:public getUpperBounds ^{:tag (Map VarVersionPair VarType)} [this]
+    (.-upperBounds this))
+
+  (method ^:public getLowerBounds ^{:tag (Map VarVersionPair VarType)} [this]
+    (.-lowerBounds this))
+
+  (method ^:public getMapFinalVars ^{:tag (Map VarVersionPair FinalType)} [this]
+    (.-mapFinalVars this))
+
+  (method ^:public setVarType ^void [this ^VarVersionPair pair ^VarType type]
+    (.put (.-lowerBounds this) pair type))
+
+  (method ^:public getVarType ^VarType [this ^VarVersionPair pair]
+    (cast VarType (.get (.-lowerBounds this) pair)))
+
+  (defclass ^:private ^:enum Bound
+    (constants LOWER UPPER))
+
+  (defclass ^:public ^:enum FinalType
+    (constants NON_FINAL EXPLICIT_FINAL FINAL)))

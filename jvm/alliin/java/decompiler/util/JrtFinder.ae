@@ -1,0 +1,125 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/util/JrtFinder.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.util)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.main.extern IAlliinLogger$Severity IContextSource IContextSource$Entries)
+        '(decompiler.struct StructClass StructContext)
+        '(decompiler.struct.attr StructGeneralAttribute StructModuleAttribute)
+        '(java.io File IOException InputStream)
+        '(java.lang.module ModuleDescriptor)
+        '(java.net URI)
+        '(java.nio.file FileSystem FileSystems FileVisitOption Files Path)
+        '(java.util ArrayList Collections List Map)
+        '(java.util.function Function)
+        '(java.util.stream Collectors Stream))
+
+(defclass ^:public JrtFinder
+  (field ^:public ^:static ^:final ^String CURRENT "current")
+
+  (method ^:public ^:static addRuntime ^void [^StructContext ctx]
+    (try
+      (.addSpace ctx (JavaRuntimeContextSource. nil) false)
+      (catch IOException ex
+        (.writeMessage (DecompilerContext/getLogger)
+                       "Failed to open current java runtime for inspection"
+                       ex))))
+
+  (method ^:public ^:static addRuntime ^void [^StructContext ctx ^File javaHome]
+    (if (.isFile (File. javaHome "lib/jrt-fs.jar"))
+        (try
+          (.addSpace ctx (JavaRuntimeContextSource. javaHome) false)
+          (catch IOException ex
+            (.writeMessage (DecompilerContext/getLogger)
+                           (java-str "Failed to open java runtime at " javaHome)
+                           ex)))
+        (do
+          (when (.exists javaHome)
+            (let [^:mutable anyAdded false
+                  ^{:tag (List File)} jrt (^:diamond ArrayList.)]
+              (Collections/addAll jrt (.listFiles (File. javaHome "jre/lib")))
+              (Collections/addAll jrt (.listFiles (File. javaHome "lib")))
+              (for-each [^File lib jrt]
+                (when (and (.isFile lib) (.endsWith (.getName lib) ".jar"))
+                  (.addSpace ctx lib false)
+                  (set! anyAdded true)))
+              (when anyAdded (return))))
+          (.writeMessage (DecompilerContext/getLogger)
+                         (java-str "Unable to detect a java runtime at " javaHome)
+                         IAlliinLogger$Severity/ERROR))))
+
+  (defclass ^:static ^:final JavaRuntimeContextSource
+    :implements [IContextSource AutoCloseable]
+
+    (field ^:private ^:final ^String identifier)
+
+    (field ^:private ^:final ^FileSystem jrtFileSystem)
+
+    (constructor :throws [IOException] ^:public [this ^File javaHome]
+      (let [url (URI/create "jrt:/")]
+        (if (nil? javaHome)
+            (do
+              (set! (.-identifier this) JrtFinder/CURRENT)
+              (set! (.-jrtFileSystem this) (FileSystems/newFileSystem url (Map/of))))
+            (do
+              (set! (.-identifier this) (.getAbsolutePath javaHome))
+              (set!
+                (.-jrtFileSystem this)
+                (FileSystems/newFileSystem url (Map/of "java.home" (.getAbsolutePath javaHome))))))))
+
+    (method ^:public getName ^String [this]
+      (java-str "Java runtime " (.-identifier this)))
+
+    (method ^:public getEntries ^IContextSource$Entries [this]
+      (let [^{:tag (List IContextSource)} children (^:diamond ArrayList.)]
+        (try
+          (for-each [^Path module (cast List
+                                        (.collect
+                                          (Files/list (.getPath (.-jrtFileSystem this) "modules"))
+                                          (Collectors/toList)))]
+            (let [^:mutable ^ModuleDescriptor descriptor nil]
+              (try
+                (with-resources [^:final is (Files/newInputStream
+                                              (.resolve module "module-info.class"))]
+                  (let [clazz (StructClass/create (DataInputFullStream. (.readAllBytes is)) false)
+                        moduleAttr (cast StructModuleAttribute
+                                         (.getAttribute
+                                           clazz
+                                           StructGeneralAttribute/ATTRIBUTE_MODULE))]
+                    (if (some? moduleAttr) (set! descriptor (.asDescriptor moduleAttr)) (continue))))
+                (catch IOException ex (continue)))
+              (.add children (JavaRuntimeModuleContextSource. descriptor module))))
+          (IContextSource$Entries. (List/of) (List/of) (List/of) children)
+          (catch IOException ex
+            (.writeMessage (DecompilerContext/getLogger)
+                           (java-str "Failed to read modules from runtime " (.-identifier this))
+                           ex)
+            IContextSource$Entries/EMPTY))))
+
+    (method ^:public getInputStream :throws [IOException] ^InputStream [this ^String resource]
+      nil)
+
+    (method ^:public close :throws [IOException] ^void [this]
+      (.close (.-jrtFileSystem this))))
+
+  (defclass ^:static ^:final JavaRuntimeModuleContextSource
+    :extends ModuleBasedContextSource
+
+    (field ^:private ^Path module)
+
+    (constructor [this ^ModuleDescriptor descriptor ^Path moduleRoot]
+      (super. descriptor)
+      (set! (.-module this) moduleRoot))
+
+    (method ^:public getInputStream :throws [IOException] ^InputStream [this ^String resource]
+      (Files/newInputStream (.resolve (.-module this) resource)))
+
+    (method ^:protected entryNames :throws [IOException] ^{:tag (Stream String)} [this]
+      (with-resources [^:final ^{:tag (Stream Path)} dir (Files/walk
+                                                           (.-module this)
+                                                           (new FileVisitOption/1 []))]
+        (.stream (cast List
+                       (.collect (.map dir
+                                       (lambda Function ^String [^Path it]
+                                         (.toString (.relativize (.-module this) it))))
+                                 (Collectors/toList))))))))

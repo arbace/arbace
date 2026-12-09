@@ -1,0 +1,473 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/code/DeadCodeHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.code)
+
+(import '(decompiler.code FullInstructionSequence Instruction JumpInstruction SwitchInstruction)
+        '(decompiler.code.cfg BasicBlock ControlFlowGraph ExceptionRangeCFG)
+        '(decompiler.main DecompilerContext)
+        '(java.util ArrayDeque ArrayList Deque HashSet LinkedList List Set))
+
+(defclass ^:public ^:final DeadCodeHelper
+  (method ^:public ^:static removeDeadBlocks ^void [^ControlFlowGraph graph]
+    (let [^{:tag (Deque BasicBlock)} stack (^:diamond ArrayDeque.)
+          ^{:tag (HashSet BasicBlock)} setStacked (^:diamond HashSet.)]
+      (.add stack (.getFirst graph))
+      (.add setStacked (.getFirst graph))
+      (while (not (.isEmpty stack))
+        (let [block (cast BasicBlock (.removeFirst stack))
+              ^{:tag (List BasicBlock)} lstSuccs (^:diamond ArrayList. (.getSuccs block))]
+          (.addAll lstSuccs (.getSuccExceptions block))
+          (for-each [^BasicBlock succ lstSuccs]
+            (when-not (.contains setStacked succ) (.add stack succ) (.add setStacked succ)))))
+      (let [^{:tag (HashSet BasicBlock)} setAllBlocks (^:diamond HashSet. (.getBlocks graph))]
+        (.removeAll setAllBlocks setStacked)
+        (for-each [^BasicBlock block setAllBlocks] (.removeBlock graph block)))))
+
+  (method ^:public ^:static removeEmptyBlocks ^void [^ControlFlowGraph graph]
+    (let [^{:tag (List BasicBlock)} blocks (.getBlocks graph)
+          ^:mutable ^boolean cont false]
+      (loop []
+        (set! cont false)
+        (loop [^int i (unchecked-subtract-int (.size blocks) 1)]
+          (when (>= i 0)
+            (let [block (cast BasicBlock (.get blocks i))]
+              (if (DeadCodeHelper/removeEmptyBlock graph block false)
+                  (set! cont true)
+                  (recur (unchecked-dec-int i))))))
+        (when cont (recur)))))
+
+  (method ^:private ^:static removeEmptyBlock ^boolean [^ControlFlowGraph graph ^BasicBlock block
+                                                        ^boolean merging]
+    (let [^:mutable deletedRanges false]
+      (when (.isEmpty (.getSeq block))
+        (when (> (.size (.getSuccs block)) 1)
+          (when (> (.size (.getPreds block)) 1)
+            (throw (RuntimeException.
+                     "ERROR: empty block with multiple predecessors and successors found")))
+          (when-not merging
+            (throw (RuntimeException. "ERROR: empty block with multiple successors found"))))
+        (let [^{:tag (HashSet BasicBlock)} setExits (^:diamond HashSet.
+                                                      (.getPreds (.getLast graph)))]
+          (when (and (.isEmpty (.getPredExceptions block))
+                     (or (not (.contains setExits block)) (== (.size (.getPreds block)) 1)))
+            (when (.contains setExits block)
+              (let [pred (cast BasicBlock (.get (.getPreds block) 0))]
+                (when (or (not (== (.size (.getSuccs pred)) 1))
+                          (and (not (.isEmpty (.getSeq pred)))
+                               (== (.-group (.getLastInstr (.getSeq pred))) 3)))
+                  (return false))))
+            (let [^{:tag (HashSet BasicBlock)} setPreds (^:diamond HashSet. (.getPreds block))
+                  ^{:tag (HashSet BasicBlock)} setSuccs (^:diamond HashSet. (.getSuccs block))
+                  ^:mutable ^{:tag (HashSet BasicBlock)} setCommonExceptionHandlers nil]
+              (loop [^int i 0]
+                (when (< i 2)
+                  (for-each [^BasicBlock pred (if (== i 0) setPreds setSuccs)]
+                    (if (nil? setCommonExceptionHandlers)
+                        (set! setCommonExceptionHandlers
+                              (^:diamond HashSet. (.getSuccExceptions pred)))
+                        (.retainAll setCommonExceptionHandlers (.getSuccExceptions pred))))
+                  (recur (unchecked-inc-int i))))
+              (when (and (some? setCommonExceptionHandlers)
+                         (not (.isEmpty setCommonExceptionHandlers)))
+                (for-each [^BasicBlock handler setCommonExceptionHandlers]
+                  (when-not (.contains (.getSuccExceptions block) handler) (return false))))
+              (let [^{:tag (List ExceptionRangeCFG)} lstRanges (.getExceptions graph)]
+                (loop [^int i (unchecked-subtract-int (.size lstRanges) 1)]
+                  (when (>= i 0)
+                    (let [range (cast ExceptionRangeCFG (.get lstRanges i))
+                          ^{:tag (List BasicBlock)} lst (.getProtectedRange range)]
+                      (if (and (== (.size lst) 1) (identical? (.get lst 0) block))
+                          (do
+                            (when-not (DecompilerContext/getOption "remove-empty-try-catch")
+                              (return false))
+                            (.removeSuccessorException block (.getHandler range))
+                            (.remove lstRanges i)
+                            (set! deletedRanges true)
+                            (recur (unchecked-dec-int i)))
+                          (recur (unchecked-dec-int i))))))
+                (if merging
+                    (let [pred (cast BasicBlock (.get (.getPreds block) 0))]
+                      (.removeSuccessor pred block)
+                      (for-each [^BasicBlock succ (^:diamond ArrayList. (.getSuccs block))]
+                        (.removeSuccessor block succ)
+                        (.addSuccessor pred succ)))
+                    (for-each [^BasicBlock pred setPreds]
+                      (for-each [^BasicBlock succ setSuccs] (.replaceSuccessor pred block succ))))
+                (let [^{:tag (Set BasicBlock)} setFinallyExits (.getFinallyExits graph)]
+                  (when (.contains setFinallyExits block)
+                    (.remove setFinallyExits block)
+                    (.add setFinallyExits (cast BasicBlock (.next (.iterator setPreds)))))
+                  (when (identical? (.getFirst graph) block)
+                    (when-not (== (.size setSuccs) 1)
+                      (throw (RuntimeException. "multiple or no entry blocks!")))
+                    (.setFirst graph (cast BasicBlock (.next (.iterator setSuccs)))))
+                  (.removeBlock graph block)
+                  (when deletedRanges (DeadCodeHelper/removeDeadBlocks graph))))))))
+      deletedRanges))
+
+  (method ^:public ^:static isDominator ^boolean [^ControlFlowGraph graph ^BasicBlock block
+                                                  ^BasicBlock dom]
+    (let [^{:tag (HashSet BasicBlock)} marked (^:diamond HashSet.)]
+      (if (identical? block dom)
+          true
+          (let [^{:tag (LinkedList BasicBlock)} lstNodes (^:diamond LinkedList.)]
+            (.add lstNodes block)
+            (while (not (.isEmpty lstNodes))
+              (let [node (cast BasicBlock (^[int] LinkedList/.remove lstNodes 0))]
+                (when-not (.contains marked node)
+                  (.add marked node)
+                  (when (identical? node (.getFirst graph)) (return false))
+                  (loop [^int i 0]
+                    (when (< i (.size (.getPreds node)))
+                      (let [pred (cast BasicBlock (.get (.getPreds node) i))]
+                        (if (and (not (identical? pred dom)) (not (.contains marked pred)))
+                            (do (.add lstNodes pred) (recur (unchecked-inc-int i)))
+                            (recur (unchecked-inc-int i))))))
+                  (loop [^int i 0]
+                    (when (< i (.size (.getPredExceptions node)))
+                      (let [pred (cast BasicBlock (.get (.getPredExceptions node) i))]
+                        (if (and (not (identical? pred dom)) (not (.contains marked pred)))
+                            (do (.add lstNodes pred) (recur (unchecked-inc-int i)))
+                            (recur (unchecked-inc-int i)))))))))
+            true))))
+
+  (method ^:public ^:static removeGotos ^void [^ControlFlowGraph graph]
+    (let [^{:tag (Set BasicBlock)} ignored (DeadCodeHelper/findCircularJumps graph)]
+      (for-each [^BasicBlock block (.getBlocks graph)]
+        (let [instr (.getLastInstruction block)]
+          (when (and (and (some? instr) (== (.-opcode instr) 167)) (not (.contains ignored block)))
+            (.removeLast (.getSeq block)))))
+      (DeadCodeHelper/removeEmptyBlocks graph)))
+
+  (method ^:private ^:static findCircularJumps ^{:tag (Set BasicBlock)} [^ControlFlowGraph graph]
+    (let [^{:tag (Set BasicBlock)} ret (^:diamond HashSet.)
+          ^{:tag (Set BasicBlock)} blocks (^:diamond HashSet.)]
+      (for-each [^BasicBlock block (.getBlocks graph)]
+        (when-not (.contains ret block)
+          (.add blocks block)
+          (let [^:mutable check block]
+            (while true
+              (let [instr (.getLastInstruction check)]
+                (when (or (or (nil? instr) (not (== (.-opcode instr) 167)))
+                          (not (== (.size (.getSuccs check)) 1)))
+                  (break))
+                (set! check (cast BasicBlock (.get (.getSuccs check) 0)))
+                (when (.contains blocks check) (.addAll ret blocks) (break))
+                (.add blocks check)))
+            (.clear blocks))))
+      ret))
+
+  (method ^:public ^:static connectDummyExitBlock ^void [^ControlFlowGraph graph]
+    (let [exit (.getLast graph)]
+      (for-each [^BasicBlock block (^:diamond HashSet. (.getPreds exit))]
+        (.removePredecessor exit block)
+        (.addSuccessor block exit))))
+
+  (method ^:public ^:static extendSynchronizedRangeToMonitorexit ^void [^ControlFlowGraph graph]
+    (let [^:mutable ^boolean range_extended false]
+      (loop []
+        (set! range_extended false)
+        (for-each [^ExceptionRangeCFG range (.getExceptions graph)]
+          (let [^{:tag (Set BasicBlock)} setPreds (^:diamond HashSet.)]
+            (for-each [^BasicBlock block (.getProtectedRange range)]
+              (.addAll setPreds (.getPreds block)))
+            (for-each [^BasicBlock basicBlock (.getProtectedRange range)]
+              (.remove setPreds basicBlock))
+            (when (== (.size setPreds) 1)
+              (let [predBlock (cast BasicBlock (.next (.iterator setPreds)))
+                    predSeq (.getSeq predBlock)]
+                (when (and (not (.isEmpty predSeq)) (== (.-opcode (.getLastInstr predSeq)) 194))
+                  (let [^:mutable monitorexit_in_range false
+                        ^{:tag (Set BasicBlock)} setProtectedBlocks (^:diamond HashSet.
+                                                                      (.getProtectedRange range))]
+                    (.add setProtectedBlocks (.getHandler range))
+                    (for-each [^BasicBlock block setProtectedBlocks]
+                      (let [blockSeq (.getSeq block)]
+                        (loop [^int i 0]
+                          (if (< i (.length blockSeq))
+                              (if (== (.-opcode (.getInstr blockSeq i)) 195)
+                                  (set! monitorexit_in_range true)
+                                  (recur (unchecked-inc-int i)))
+                              nil))
+                        (when monitorexit_in_range (break))))
+                    (when-not monitorexit_in_range
+                      (let [^{:tag (Set BasicBlock)} setSuccs (^:diamond HashSet.)]
+                        (for-each [^BasicBlock block (.getProtectedRange range)]
+                          (.addAll setSuccs (.getSuccs block)))
+                        (for-each [^BasicBlock basicBlock (.getProtectedRange range)]
+                          (.remove setSuccs basicBlock))
+                        (when (== (.size setSuccs) 1)
+                          (let [succBlock (cast BasicBlock (.next (.iterator setSuccs)))
+                                succSeq (.getSeq succBlock)
+                                ^:mutable ^int succ_monitorexit_index -1]
+                            (loop [^int i 0]
+                              (if (< i (.length succSeq))
+                                  (if (== (.-opcode (.getInstr succSeq i)) 195)
+                                      (set! succ_monitorexit_index i)
+                                      (recur (unchecked-inc-int i)))
+                                  nil))
+                            (when (>= succ_monitorexit_index 0)
+                              (let [handlerBlock (.getHandler range)]
+                                (when (== (.size (.getSuccs handlerBlock)) 1)
+                                  (let [succHandler (cast
+                                                      BasicBlock
+                                                      (.get (.getSuccs handlerBlock) 0))
+                                        succHandlerSeq (.getSeq succHandler)]
+                                    (when (and (not (.isEmpty succHandlerSeq))
+                                               (== (.-opcode (.getLastInstr succHandlerSeq)) 191))
+                                      (let [^:mutable ^int handler_monitorexit_index -1]
+                                        (loop [^int i 0]
+                                          (if (< i (.length succHandlerSeq))
+                                              (if (== (.-opcode (.getInstr succHandlerSeq i)) 195)
+                                                  (set! handler_monitorexit_index i)
+                                                  (recur (unchecked-inc-int i)))
+                                              nil))
+                                        (when (>= handler_monitorexit_index 0)
+                                          (let [rangeExitBlock (cast
+                                                                 BasicBlock
+                                                                 (.get (.getPreds succBlock) 0))]
+                                            (loop [^int j 0]
+                                              (when (<
+                                                      j
+                                                      (.size (.getSuccExceptions rangeExitBlock)))
+                                                (let [hd (cast
+                                                           BasicBlock
+                                                           (.get
+                                                             (.getSuccExceptions rangeExitBlock)
+                                                             j))]
+                                                  (.addSuccessorException succBlock hd)
+                                                  (let [rng (.getExceptionRange
+                                                              graph
+                                                              hd
+                                                              rangeExitBlock)]
+                                                    (.add (.getProtectedRange rng) succBlock)
+                                                    (recur (unchecked-inc-int j))))))
+                                            (let [handlerSeq (.getSeq handlerBlock)]
+                                              (loop [^int counter 0]
+                                                (when (< counter handler_monitorexit_index)
+                                                  (.addInstruction
+                                                    handlerSeq
+                                                    (.getInstr succHandlerSeq 0))
+                                                  (.removeInstruction succHandlerSeq 0)
+                                                  (recur (unchecked-inc-int counter))))
+                                              (set! range_extended true)
+                                              (.addComment
+                                                graph
+                                                "$AL: Extended synchronized range to monitorexit")
+                                              (break))))))))))))))))))))
+        (when range_extended (recur)))
+      (for-each [^ExceptionRangeCFG range (.getExceptions graph)]
+        (let [^{:tag (Set BasicBlock)} predecessors (^:diamond HashSet.)
+              ^:mutable exceptionsOk true]
+          (for-each [^BasicBlock block (.getProtectedRange range)]
+            (when (> (.size (.getSuccExceptions block)) 1) (set! exceptionsOk false) (break)))
+          (when exceptionsOk
+            (for-each [^BasicBlock block (.getProtectedRange range)]
+              (.addAll predecessors (.getPreds block)))
+            (for-each [^BasicBlock block (.getProtectedRange range)] (.remove predecessors block))
+            (when (== (.size predecessors) 1)
+              (let [pred (cast BasicBlock (.next (.iterator predecessors)))]
+                (when (and (not (.isEmpty (.getSeq pred)))
+                           (== (.-opcode (.getLastInstr (.getSeq pred))) 194))
+                  (let [^{:tag (Set BasicBlock)} successors (^:diamond HashSet.)]
+                    (for-each [^BasicBlock block (.getProtectedRange range)]
+                      (.addAll successors (.getSuccs block)))
+                    (for-each [^BasicBlock block (.getProtectedRange range)]
+                      (.remove successors block))
+                    (for-each [^BasicBlock successor successors]
+                      (when (and (and (not (.isEmpty (.getSeq successor)))
+                                      (== (.-opcode (.getLastInstr (.getSeq successor))) 195))
+                                 (not (.contains (.getProtectedRange range) successor)))
+                        (.add (.getProtectedRange range) successor)
+                        (.addSuccessorException successor (.getHandler range)))))))))))))
+
+  (method ^:private ^:static precedesHandler ^boolean [^BasicBlock block ^BasicBlock handler]
+    (or (or (.isEmpty (.getSeq block)) (.isEmpty (.getSeq handler)))
+        (< (.getStartInstruction block) (.getStartInstruction handler))))
+
+  (method ^:public ^:static incorporateValueReturns ^void [^ControlFlowGraph graph]
+    (for-each [^BasicBlock block (.getBlocks graph)]
+      (let [seq (.getSeq block)
+            len (.length seq)]
+        (when (and (> len 0) (< len 3))
+          (let [^:mutable ok false]
+            (when (and (>= (.-opcode (.getLastInstr seq)) 172)
+                       (<= (.-opcode (.getLastInstr seq)) 177))
+              (if (== len 1)
+                  (set! ok true)
+                  (when-not (== (.-opcode (.getLastInstr seq)) 177)
+                    (switch (.-opcode (.getInstr seq 0))
+                      (1 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25) (set! ok true)
+                      (2 3 4 5 6 7 8) nil))))
+            (when ok
+              (when-not (.isEmpty (.getPreds block))
+                (let [^{:tag (HashSet BasicBlock)} setPredHandlersUnion (^:diamond HashSet.)
+                      ^{:tag (HashSet BasicBlock)} setPredHandlersIntersection (^:diamond HashSet.)
+                      ^:mutable firstpred true]
+                  (for-each [^BasicBlock pred (.getPreds block)]
+                    (if firstpred
+                        (do
+                          (.addAll setPredHandlersIntersection (.getSuccExceptions pred))
+                          (set! firstpred false))
+                        (.retainAll setPredHandlersIntersection (.getSuccExceptions pred)))
+                    (.addAll setPredHandlersUnion (.getSuccExceptions pred)))
+                  (for-each [^BasicBlock basicBlock (.getSuccExceptions block)]
+                    (.remove setPredHandlersIntersection basicBlock))
+                  (let [predecessor (cast BasicBlock (.get (.getPreds block) 0))]
+                    (for-each [^BasicBlock handler setPredHandlersIntersection]
+                      (when (DeadCodeHelper/precedesHandler block handler)
+                        (let [range (.getExceptionRange graph handler predecessor)]
+                          (.add (.getProtectedRange range) block)
+                          (.addSuccessorException block handler))))
+                    (let [^{:tag (HashSet BasicBlock)} setRangesToBeRemoved (^:diamond HashSet.
+                                                                              (.getSuccExceptions
+                                                                                block))]
+                      (.removeAll setRangesToBeRemoved setPredHandlersUnion)
+                      (for-each [^BasicBlock handler setRangesToBeRemoved]
+                        (let [range (.getExceptionRange graph handler block)]
+                          (when (> (.size (.getProtectedRange range)) 1)
+                            (.remove (.getProtectedRange range) block)
+                            (.removeSuccessorException block handler))))))))
+              (when (and (== (.size (.getPreds block)) 1) (.isEmpty (.getPredExceptions block)))
+                (let [bpred (cast BasicBlock (.get (.getPreds block) 0))]
+                  (when (== (.size (.getSuccs bpred)) 1)
+                    (for-each [^BasicBlock succ (.getSuccExceptions bpred)]
+                      (when (and (not (.contains (.getSuccExceptions block) succ))
+                                 (DeadCodeHelper/precedesHandler block succ))
+                        (let [range (.getExceptionRange graph succ bpred)]
+                          (.add (.getProtectedRange range) block)
+                          (.addSuccessorException block succ))))
+                    (for-each [^BasicBlock succ (^:diamond HashSet. (.getSuccExceptions block))]
+                      (when-not (.contains (.getSuccExceptions bpred) succ)
+                        (let [range (.getExceptionRange graph succ block)]
+                          (when (> (.size (.getProtectedRange range)) 1)
+                            (.remove (.getProtectedRange range) block)
+                            (.removeSuccessorException block succ))))))))))))))
+
+  (method ^:public ^:static mergeBasicBlocks ^void [^ControlFlowGraph graph]
+    (let [^:mutable ^boolean merged false
+          ^:mutable ^int originBlocksCount 0]
+      (loop []
+        (set! merged false)
+        (set! originBlocksCount (.size (.getBlocks graph)))
+        (for-each [^BasicBlock block (.getBlocks graph)]
+          (let [seq (.getSeq block)]
+            (when (== (.size (.getSuccs block)) 1)
+              (let [next (cast BasicBlock (.get (.getSuccs block) 0))]
+                (when (and (and (and (and (not (identical? next (.getLast graph)))
+                                          (or (.isEmpty seq)
+                                              (not (== (.-group (.getLastInstr seq)) 3))))
+                                     (== (.size (.getPreds next)) 1))
+                                (.isEmpty (.getPredExceptions next)))
+                           (not (identical? next (.getFirst graph))))
+                  (let [^:mutable sameRanges true]
+                    (for-each [^ExceptionRangeCFG range (.getExceptions graph)]
+                      (when-not (= (.contains (.getProtectedRange range) block)
+                                   (.contains (.getProtectedRange range) next))
+                        (set! sameRanges false)
+                        (break)))
+                    (when (and sameRanges (not (DeadCodeHelper/crossesBackEdge block next)))
+                      (.addSequence seq (.getSeq next))
+                      (.addAll (.getInstrOldOffsets block) (.getInstrOldOffsets next))
+                      (.clear (.getSeq next))
+                      (DeadCodeHelper/removeEmptyBlock graph next true)
+                      (set! merged true)
+                      (break))))))))
+        (when (and merged (not (== (.size (.getBlocks graph)) originBlocksCount))) (recur)))))
+
+  (method ^:private ^:static crossesBackEdge ^boolean [^BasicBlock block ^BasicBlock next]
+    (when (== (.length (.getSeq next)) 1)
+      (let [opcode (.-opcode (.getInstr (.getSeq next) 0))]
+        (when (or (and (>= opcode 172) (<= opcode 177)) (== opcode 191)) (return false))))
+    (let [^{:tag (List Integer)} from (.getInstrOldOffsets block)
+          ^{:tag (List Integer)} to (.getInstrOldOffsets next)]
+      (if (or (.isEmpty from) (.isEmpty to))
+          false
+          (let [^:mutable head Integer/MAX_VALUE
+                ^:mutable ^int last -1]
+            (for-each [^int offset from]
+              (set! head (Math/min head offset))
+              (set! last (Math/max last offset)))
+            (let [^:mutable start Integer/MAX_VALUE]
+              (for-each [^int offset to] (set! start (Math/min start offset)))
+              (or (or (DeadCodeHelper/crossesBackEdge head last start)
+                      (DeadCodeHelper/jumpsToNext last start))
+                  (DeadCodeHelper/jumpsPastCase head last start)))))))
+
+  (method ^:public ^:static crossesBackEdge ^boolean [^int head ^int last ^int start]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (or (or (or (nil? seq) (< head 0)) (< last 0)) (<= start last))
+          false
+          (do
+            (loop [^int i 0]
+              (when (< i (.length seq))
+                (let [instr (.getInstr seq i)]
+                  (if (== (unchecked-add-int (.-startOffset instr) (.-length instr)) start)
+                      (return (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+                                  (if-instance [^JumpInstruction jump instr]
+                                    (<= (.-startOffset (.getInstr seq (.-destination jump))) head)
+                                    false)
+                                  false))
+                      (recur (unchecked-inc-int i))))))
+            false))))
+
+  (method ^:public ^:static jumpsPastCase ^boolean [^int head ^int last ^int start]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (or (or (nil? seq) (< last 0)) (<= start last))
+          false
+          (let [entry (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf start)))]
+            (if (or (nil? entry) (not (DeadCodeHelper/startsWithEmptyStack (.getInstr seq entry))))
+                false
+                (do
+                  (loop [^int i 0]
+                    (when (< i (.length seq))
+                      (if-instance [^SwitchInstruction sw (.getInstr seq i)]
+                        (let [^:mutable owns false
+                              ^:mutable over false]
+                          (for-each [^int index (DeadCodeHelper/destinations sw)]
+                            (when (and (>= index 0) (< index (.length seq)))
+                              (let [at (.-startOffset (.getInstr seq index))]
+                                (when (== at head) (set! owns true))
+                                (when (and (> at last) (< at start)) (set! over true)))))
+                          (if (and owns over) (return true) (recur (unchecked-inc-int i))))
+                        (recur (unchecked-inc-int i)))))
+                  false))))))
+
+  (method ^:public ^:static startsWithEmptyStack ^boolean [^Instruction instr]
+    (let [opcode (.-opcode instr)]
+      (or (or (or (or (or (or (and (<= opcode 45) (or (< opcode 46) (> opcode 53))) (== opcode 132))
+                          (== opcode 167))
+                      (== opcode 168))
+                  (== opcode 177))
+              (== opcode 178))
+          (== opcode 187))))
+
+  (method ^:private ^:static destinations ^int/1 [^SwitchInstruction sw]
+    (let [targets (.getDestinations sw)
+          all (new int/1 (unchecked-add-int (alength targets) 1))]
+      (System/arraycopy targets 0 all 0 (alength targets))
+      (aset all (alength targets) (.getDefaultDestination sw))
+      all))
+
+  (method ^:public ^:static jumpsToNext ^boolean [^int last ^int start]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (or (or (nil? seq) (< last 0)) (<= start last))
+          false
+          (do
+            (loop [^int i 0]
+              (when (< i (.length seq))
+                (let [instr (.getInstr seq i)]
+                  (if (== (unchecked-add-int (.-startOffset instr) (.-length instr)) start)
+                      (return (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+                                  (if-instance [^JumpInstruction jump instr]
+                                    (== (.-startOffset (.getInstr seq (.-destination jump))) start)
+                                    false)
+                                  false))
+                      (recur (unchecked-inc-int i))))))
+            false)))))

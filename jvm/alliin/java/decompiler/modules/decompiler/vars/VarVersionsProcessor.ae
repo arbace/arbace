@@ -1,0 +1,328 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/vars/VarVersionsProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.vars)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler.exps ArrayExprent
+                                             AssignmentExprent
+                                             ConstExprent
+                                             ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             FieldExprent
+                                             InvocationExprent
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectGraph
+                                             DirectGraph$ExprentIterator
+                                             FlattenStatementsHelper)
+        '(decompiler.modules.decompiler.sforms SSAConstructorSparseEx)
+        '(decompiler.modules.decompiler.stats RootStatement)
+        '(decompiler.struct StructMethod)
+        '(decompiler.struct.gen CodeType MethodDescriptor TypeFamily VarType)
+        '(decompiler.util.collections FastSparseSetFactory$FastSparseSet)
+        '(java.util ArrayList
+                    Collection
+                    Collections
+                    Comparator
+                    HashMap
+                    HashSet
+                    List
+                    Map
+                    Map$Entry
+                    Set)
+        '(java.util.function Function))
+
+(defclass ^:public VarVersionsProcessor
+  (field ^:private ^:final ^StructMethod method)
+
+  (field ^:private ^{:tag (Map Integer VarVersionPair)} mapOriginalVarIndices
+    (Collections/emptyMap))
+
+  (field ^:private ^:final ^VarTypeProcessor typeProcessor)
+
+  (constructor ^:public [this ^StructMethod mt ^MethodDescriptor md]
+    (set! (.-method this) mt)
+    (set! (.-typeProcessor this) (VarTypeProcessor. mt md)))
+
+  (method ^:public setVarVersions ^void [this ^RootStatement root
+                                         ^VarVersionsProcessor previousVersionsProcessor]
+    (let [ssa (SSAConstructorSparseEx.)]
+      (.splitVariables ssa root (.-method this))
+      (let [flattenHelper (FlattenStatementsHelper.)
+            graph (.buildDirectGraph flattenHelper root)]
+        (VarVersionsProcessor/mergePhiVersions ssa graph)
+        (.calculateVarTypes (.-typeProcessor this) root graph)
+        (VarVersionsProcessor/narrowDeclaredTypes (.-typeProcessor this) graph)
+        (VarVersionsProcessor/eliminateNonJavaTypes (.-typeProcessor this))
+        (.setNewVarIndices this (.-typeProcessor this) graph previousVersionsProcessor))))
+
+  (method ^:private ^:static mergePhiVersions ^void [^SSAConstructorSparseEx ssa ^DirectGraph graph]
+    (let [^{:tag (List (Set VarVersionPair))} lst (^:diamond ArrayList.)]
+      (for-each [^{:tag (Map$Entry VarVersionPair (FastSparseSetFactory$FastSparseSet Integer))} ent
+                   (.entrySet (.getPhi ssa))]
+        (let [^{:tag (Set VarVersionPair)} set (^:diamond HashSet.)]
+          (.add set (cast VarVersionPair (.getKey ent)))
+          (for-each [^int version (cast FastSparseSetFactory$FastSparseSet (.getValue ent))]
+            (.add set (VarVersionPair. (.-var (cast VarVersionPair (.getKey ent))) version)))
+          (loop [^int i (unchecked-subtract-int (.size lst) 1)]
+            (when (>= i 0)
+              (let [^{:tag (Set VarVersionPair)} tset (cast Set (.get lst i))
+                    ^{:tag (Set VarVersionPair)} intersection (^:diamond HashSet. set)]
+                (.retainAll intersection tset)
+                (if (not (.isEmpty intersection))
+                    (do (.addAll set tset) (.remove lst i) (recur (unchecked-dec-int i)))
+                    (recur (unchecked-dec-int i))))))
+          (.add lst set)))
+      (let [^{:tag (Map VarVersionPair Integer)} phiVersions (^:diamond HashMap.)]
+        (for-each [^{:tag (Set VarVersionPair)} set lst]
+          (let [^:mutable min Integer/MAX_VALUE]
+            (for-each [^VarVersionPair paar set]
+              (when (< (.-version paar) min) (set! min (.-version paar))))
+            (for-each [^VarVersionPair paar set]
+              (.put phiVersions
+                    (VarVersionPair. (.-var paar) (.-version paar))
+                    (Integer/valueOf min)))))
+        (VarVersionsProcessor/updateVersions graph phiVersions))))
+
+  (method ^:private ^:static updateVersions ^void [^DirectGraph graph
+                                                   ^{:tag (Map VarVersionPair Integer)} versions]
+    (.iterateExprents graph
+                      (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                        (let [^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+                          (.add lst exprent)
+                          (for-each [^Exprent expr lst]
+                            (when-instance [^VarExprent var expr]
+                              (let [version (cast Integer (.get versions (VarVersionPair. var)))]
+                                (when (some? version) (.setVersion var version)))))
+                          0))))
+
+  (method ^:private ^:static narrowDeclaredTypes ^void [^VarTypeProcessor typeProcessor
+                                                        ^DirectGraph graph]
+    (let [^{:tag (Map VarVersionPair VarType)} mapExprentMinTypes (.getLowerBounds typeProcessor)
+          ^{:tag (Map VarVersionPair VarType)} narrow (^:diamond HashMap.)]
+      (.iterateExprents graph
+                        (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                          (let [^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+                            (.add lst exprent)
+                            (for-each [^Exprent expr lst]
+                              (if-instance [^InvocationExprent inv expr]
+                                (let [md (.getDescriptor inv)
+                                      ^{:tag (List Exprent)} params (.getLstParameters inv)]
+                                  (loop [^int i 0]
+                                    (when (and (< i (.size params)) (< i (alength (.-params md))))
+                                      (VarVersionsProcessor/collectNarrow
+                                        narrow
+                                        (cast Exprent (.get params i))
+                                        (aget (.-params md) i))
+                                      (recur (unchecked-inc-int i)))))
+                                (if-instance [^AssignmentExprent assign expr]
+                                  (let [left (.getLeft assign)]
+                                    (when (or (instance? FieldExprent left)
+                                              (instance? ArrayExprent left))
+                                      (VarVersionsProcessor/collectNarrow
+                                        narrow
+                                        (.getRight assign)
+                                        (.getExprType left))))
+                                  (when-instance [^ExitExprent exit expr]
+                                    (when (identical? (.getExitType exit) ExitExprent$Type/RETURN)
+                                      (VarVersionsProcessor/collectNarrow
+                                        narrow
+                                        (.getValue exit)
+                                        (.getRetType exit)))))))
+                            0)))
+      (for-each [^{:tag (Map$Entry VarVersionPair VarType)} en (.entrySet narrow)]
+        (let [type (cast VarType (.get mapExprentMinTypes (.getKey en)))]
+          (when (and (and (and (some? type) (identical? (.-typeFamily type) TypeFamily/INTEGER))
+                          (== (.-arrayDim type) 0))
+                     (.higherInLatticeThan type (cast VarType (.getValue en))))
+            (.put mapExprentMinTypes
+                  (cast VarVersionPair (.getKey en))
+                  (cast VarType (.getValue en))))))))
+
+  (method ^:private ^:static collectNarrow ^void [^{:tag (Map VarVersionPair VarType)} narrow
+                                                  ^Exprent value ^VarType type]
+    (when-instance [^VarExprent var value]
+      (when (some? type)
+        (when (identical? (.-typeFamily type) TypeFamily/INTEGER)
+          (when (== (.-arrayDim type) 0)
+            (let [key (VarVersionPair. var)
+                  old (cast VarType (.get narrow key))
+                  ^VarType met (if (nil? old) type (VarType/meet old type))]
+              (when (some? met) (.put narrow key met))))))))
+
+  (method ^:private ^:static eliminateNonJavaTypes ^void [^VarTypeProcessor typeProcessor]
+    (let [^{:tag (Map VarVersionPair VarType)} mapExprentMaxTypes (.getUpperBounds typeProcessor)
+          ^{:tag (Map VarVersionPair VarType)} mapExprentMinTypes (.getLowerBounds typeProcessor)]
+      (for-each [^VarVersionPair paar (^:diamond ArrayList. (.keySet mapExprentMinTypes))]
+        (let [^:mutable type (cast VarType (.get mapExprentMinTypes paar))
+              maxType (cast VarType (.get mapExprentMaxTypes paar))]
+          (cond
+            (or (identical? (.-type type) CodeType/BYTECHAR)
+                (identical? (.-type type) CodeType/SHORTCHAR))
+              (do
+                (if (and (some? maxType) (identical? (.-type maxType) CodeType/CHAR))
+                    (set! type VarType/VARTYPE_CHAR)
+                    (set! type
+                          (if (identical? (.-type type) CodeType/BYTECHAR)
+                              VarType/VARTYPE_BYTE
+                              VarType/VARTYPE_SHORT)))
+                (.put mapExprentMinTypes paar type))
+            (identical? (.-type type) CodeType/NULL)
+              (.put mapExprentMinTypes paar VarType/VARTYPE_OBJECT))))))
+
+  (method ^:private ^:static simpleMerge ^void [^VarTypeProcessor typeProcessor ^DirectGraph graph
+                                                ^StructMethod mt]
+    (let [^{:tag (Map VarVersionPair VarType)} mapExprentMaxTypes (.getUpperBounds typeProcessor)
+          ^{:tag (Map VarVersionPair VarType)} mapExprentMinTypes (.getLowerBounds typeProcessor)
+          ^{:tag (Map Integer (Set Integer))} mapVarVersions (^:diamond HashMap.)]
+      (for-each [^VarVersionPair pair (.keySet mapExprentMinTypes)]
+        (when (>= (.-version pair) 0)
+          (.add (cast Set
+                      (.computeIfAbsent mapVarVersions
+                                        (Integer/valueOf (.-var pair))
+                                        (lambda Function ^Set [^Integer k] (^:diamond HashSet.))))
+                (Integer/valueOf (.-version pair)))))
+      (let [is_method_static (.hasModifier mt 8)
+            ^{:tag (Map VarVersionPair Integer)} mapMergedVersions (^:diamond HashMap.)]
+        (for-each [^{:tag (Map$Entry Integer (Set Integer))} ent (.entrySet mapVarVersions)]
+          (when (> (.size (cast Set (.getValue ent))) 1)
+            (let [^{:tag (List Integer)} lstVersions (^:diamond ArrayList.
+                                                       (cast Collection (.getValue ent)))]
+              (Collections/sort lstVersions)
+              (loop [^int i 0]
+                (when (< i (.size lstVersions))
+                  (let [firstPair (VarVersionPair.
+                                    (.intValue (cast Integer (.getKey ent)))
+                                    (.intValue (cast Integer (.get lstVersions i))))
+                        ^:mutable firstType (cast VarType (.get mapExprentMinTypes firstPair))]
+                    (if (or (or (not (== (.-var firstPair) 0)) (not (== (.-version firstPair) 1)))
+                            is_method_static)
+                        (do
+                          (let [^:mutable j (unchecked-add-int i 1)]
+                            (while (< j (.size lstVersions))
+                              (let [secondPair (VarVersionPair.
+                                                 (.intValue (cast Integer (.getKey ent)))
+                                                 (.intValue (cast Integer (.get lstVersions j))))
+                                    secondType (cast VarType (.get mapExprentMinTypes secondPair))]
+                                (when (or (or (.equals firstType secondType)
+                                              (and
+                                                (.equals firstType VarType/VARTYPE_NULL)
+                                                (identical? (.-type secondType) CodeType/OBJECT)))
+                                          (and (.equals secondType VarType/VARTYPE_NULL)
+                                               (identical? (.-type firstType) CodeType/OBJECT)))
+                                  (let [firstMaxType (cast
+                                                       VarType
+                                                       (.get mapExprentMaxTypes firstPair))
+                                        secondMaxType (cast
+                                                        VarType
+                                                        (.get mapExprentMaxTypes secondPair))
+                                        ^VarType type (cond
+                                                        (nil? firstMaxType) secondMaxType
+                                                        (nil? secondMaxType) firstMaxType
+                                                        :else
+                                                          (VarType/meet firstMaxType secondMaxType))]
+                                    (.put mapExprentMaxTypes firstPair type)
+                                    (.put mapMergedVersions
+                                          secondPair
+                                          (Integer/valueOf (.-version firstPair)))
+                                    (.remove mapExprentMaxTypes secondPair)
+                                    (.remove mapExprentMinTypes secondPair)
+                                    (when (.equals firstType VarType/VARTYPE_NULL)
+                                      (.put mapExprentMinTypes firstPair secondType)
+                                      (set! firstType secondType))
+                                    (.put (.getMapFinalVars typeProcessor)
+                                          firstPair
+                                          VarTypeProcessor$FinalType/NON_FINAL)
+                                    (.remove lstVersions j)
+                                    (set! j (unchecked-dec-int j)))))
+                              (set! j (unchecked-inc-int j))))
+                          (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i)))))))))
+        (when-not (.isEmpty mapMergedVersions)
+          (VarVersionsProcessor/updateVersions graph mapMergedVersions)))))
+
+  (method ^:private setNewVarIndices ^void [this ^VarTypeProcessor typeProcessor ^DirectGraph graph
+                                            ^VarVersionsProcessor previousVersionsProcessor]
+    (let [^{:tag (Map VarVersionPair VarType)} mapExprentMaxTypes (.getUpperBounds typeProcessor)
+          ^{:tag (Map VarVersionPair VarType)} mapExprentMinTypes (.getLowerBounds typeProcessor)
+          ^{:tag (Map VarVersionPair VarTypeProcessor$FinalType)} mapFinalVars (.getMapFinalVars
+                                                                                 typeProcessor)
+          counters (DecompilerContext/getCounterContainer)
+          ^{:tag (Map VarVersionPair Integer)} mapVarPaar (^:diamond HashMap.)
+          ^{:tag (Map Integer VarVersionPair)} mapOriginalVarIndices (^:diamond HashMap.)]
+      (.putAll mapOriginalVarIndices (.-mapOriginalVarIndices this))
+      (let [^{:tag (List VarVersionPair)} vvps (^:diamond ArrayList. (.keySet mapExprentMinTypes))]
+        (Collections/sort vvps
+                          (lambda Comparator ^int [^VarVersionPair o1 ^VarVersionPair o2]
+                            (if (not (== (.-var o1) (.-var o2)))
+                                (unchecked-subtract-int (.-var o1) (.-var o2))
+                                (unchecked-subtract-int (.-version o1) (.-version o2)))))
+        (for-each [^VarVersionPair pair vvps]
+          (when (>= (.-version pair) 0)
+            (let [^int newIndex (if (== (.-version pair) 1)
+                                    (.-var pair)
+                                    (.getCounterAndIncrement counters 2))
+                  newVar (VarVersionPair. newIndex 0)]
+              (.put mapExprentMinTypes newVar (cast VarType (.get mapExprentMinTypes pair)))
+              (.put mapExprentMaxTypes newVar (cast VarType (.get mapExprentMaxTypes pair)))
+              (when (.containsKey mapFinalVars pair)
+                (.put mapFinalVars
+                      newVar
+                      (cast VarTypeProcessor$FinalType (.remove mapFinalVars pair))))
+              (.put mapVarPaar pair (Integer/valueOf newIndex))
+              (.put mapOriginalVarIndices (Integer/valueOf newIndex) pair))))
+        (.iterateExprents graph
+                          (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                            (let [^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+                              (.add lst exprent)
+                              (for-each [^Exprent expr lst]
+                                (if-instance [^VarExprent newVarx expr]
+                                  (let [newVarIndex (cast
+                                                      Integer
+                                                      (.get mapVarPaar (VarVersionPair. newVarx)))]
+                                    (when (some? newVarIndex)
+                                      (.setIndex newVarx newVarIndex)
+                                      (.setVersion newVarx 0)))
+                                  (when (instance? ConstExprent expr)
+                                    (let [maxType (cast
+                                                    VarType
+                                                    (.get
+                                                      mapExprentMaxTypes
+                                                      (VarVersionPair. (.-id expr) -1)))]
+                                      (when (some? maxType)
+                                        (.setConstType (cast ConstExprent expr) maxType))))))
+                              0)))
+        (if (nil? previousVersionsProcessor)
+            (set! (.-mapOriginalVarIndices this) mapOriginalVarIndices)
+            (let [^{:tag (Map Integer VarVersionPair)} oldIndices (.getMapOriginalVarIndices
+                                                                    previousVersionsProcessor)]
+              (set! (.-mapOriginalVarIndices this)
+                    (^:diamond HashMap. (.size mapOriginalVarIndices)))
+              (for-each [^{:tag (Map$Entry Integer VarVersionPair)} entry (.entrySet
+                                                                            mapOriginalVarIndices)]
+                (let [^:mutable value (cast VarVersionPair (.getValue entry))
+                      oldValue (cast VarVersionPair
+                                     (.get oldIndices (Integer/valueOf (.-var value))))]
+                  (set! value (if (some? oldValue) oldValue value))
+                  (.put (.-mapOriginalVarIndices this) (cast Integer (.getKey entry)) value))))))))
+
+  (method ^:public getVarType ^VarType [this ^VarVersionPair pair]
+    (.getVarType (.-typeProcessor this) pair))
+
+  (method ^:public setVarType ^void [this ^VarVersionPair pair ^VarType type]
+    (.setVarType (.-typeProcessor this) pair type))
+
+  (method ^:public getVarFinal ^VarTypeProcessor$FinalType [this ^VarVersionPair pair]
+    (let [fin (cast VarTypeProcessor$FinalType
+                    (.get (.getMapFinalVars (.-typeProcessor this)) pair))]
+      (if (nil? fin) VarTypeProcessor$FinalType/FINAL fin)))
+
+  (method ^:public setVarFinal ^void [this ^VarVersionPair pair
+                                      ^VarTypeProcessor$FinalType finalType]
+    (.put (.getMapFinalVars (.-typeProcessor this)) pair finalType))
+
+  (method ^:public getMapOriginalVarIndices ^{:tag (Map Integer VarVersionPair)} [this]
+    (.-mapOriginalVarIndices this))
+
+  (method ^:public getTypeProcessor ^VarTypeProcessor [this]
+    (.-typeProcessor this)))

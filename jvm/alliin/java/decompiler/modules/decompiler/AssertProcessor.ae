@@ -1,0 +1,720 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/AssertProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.code FullInstructionSequence)
+        '(decompiler.main ClassesProcessor$ClassNode
+                          ClassesProcessor$ClassNode$Type
+                          DecompilerContext)
+        '(decompiler.main.rels ClassWrapper)
+        '(decompiler.modules.decompiler.exps AssertExprent
+                                             AssignmentExprent
+                                             ConstExprent
+                                             ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             FieldExprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             InvocationExprent
+                                             NewExprent
+                                             SwitchExprent
+                                             YieldExprent)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              IfStatement
+                                              RootStatement
+                                              SequenceStatement
+                                              Statement
+                                              SwitchStatement)
+        '(decompiler.struct.gen CodeType VarType)
+        '(decompiler.util InterpreterUtil)
+        '(java.util ArrayList Arrays BitSet List))
+
+(defclass ^:public ^:final AssertProcessor
+  (field ^:private ^:static ^:final ^VarType CLASS_ASSERTION_ERROR
+    (VarType. CodeType/OBJECT 0 "java/lang/AssertionError"))
+
+  (method ^:public ^:static buildAssertions ^boolean [^RootStatement root]
+    (if (not (DecompilerContext/getOption "decompile-assert"))
+        false
+        (let [wrapper (AssertProcessor/getHoldingClass)
+              prop (.getMethodProperties wrapper "<clinit>" "()V")]
+          (when (and (some? prop) (some? (.-assertField prop)))
+            (let [key (InterpreterUtil/makeUniqueKey
+                        (.getName (.-assertField prop))
+                        (.getDescriptor (.-assertField prop)))
+                  ^:mutable res false]
+              (when (.equals (.getName (.-mt root)) "<clinit>")
+                (set! res
+                      (let [a-1 res
+                            b-2 (AssertProcessor/cleanInterfaceStaticInitializer
+                                  root
+                                  (.-qualifiedName (.getClassStruct wrapper))
+                                  key)]
+                        (or a-1 b-2))))
+              (set! res
+                    (let [a-3 res
+                          b-4 (AssertProcessor/replaceAssertions
+                                root
+                                (.-qualifiedName (.getClassStruct wrapper))
+                                key)]
+                      (or a-3 b-4)))
+              (when res (SequenceHelper/condenseSequences root) (return true))))
+          false)))
+
+  (method ^:public ^:static getHoldingClass ^ClassWrapper []
+    (let [wrapper (cast ClassWrapper
+                        (DecompilerContext/getContextProperty
+                          DecompilerContext/CURRENT_CLASS_WRAPPER))]
+      (when (.hasModifier (.getClassStruct wrapper) 512)
+        (let [^:mutable node (cast ClassesProcessor$ClassNode
+                                   (DecompilerContext/getContextProperty
+                                     DecompilerContext/CURRENT_CLASS_NODE))]
+          (while (not (identical? (.-type node) ClassesProcessor$ClassNode$Type/ROOT))
+            (set! node (.-parent node)))
+          (for-each [^ClassesProcessor$ClassNode nd (.-nested node)]
+            (when (and (some? (.getWrapper nd)) (.isSynthetic (.getClassStruct (.getWrapper nd))))
+              (let [props (.getMethodProperties (.getWrapper nd) "<clinit>" "()V")]
+                (when (and (some? props) (some? (.-assertField props))) (return (.getWrapper nd))))))))
+      wrapper))
+
+  (method ^:private ^:static cleanInterfaceStaticInitializer ^boolean [^Statement stat
+                                                                       ^String className ^String key]
+    (let [^:mutable res false]
+      (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
+        (set! res
+              (let [a-5 res
+                    b-6 (AssertProcessor/cleanInterfaceStaticInitializer st className key)]
+                (or a-5 b-6))))
+      (when-instance [^IfStatement ifSt stat]
+        (when (nil? (.getIfstat ifSt))
+          (when-instance [^FunctionExprent func (.getCondition (.getHeadexprent ifSt))]
+            (when (identical? (.getFuncType func) FunctionExprent$FunctionType/NE)
+              (when-instance [^FieldExprent field (.get (.getLstOperands func) 0)]
+                (when (.equals className (.getClassname field))
+                  (when (.equals key
+                                 (InterpreterUtil/makeUniqueKey
+                                   (.getName field)
+                                   (.-descriptorString (.getDescriptor field))))
+                    (when-instance [^ConstExprent con (.get (.getLstOperands func) 1)]
+                      (when (some? (.getValue con))
+                        (when (== (.getIntValue con) 0) (.replaceWithEmpty stat) (set! res true)))))))))))
+      res))
+
+  (method ^:private ^:static replaceAssertions ^boolean [^Statement statement ^String classname
+                                                         ^String key]
+    (let [^:mutable res false]
+      (for-each [^Statement st (^:diamond ArrayList. (.getStats statement))]
+        (set! res
+              (let [a-7 res b-8 (AssertProcessor/replaceAssertions st classname key)] (or a-7 b-8))))
+      (let [^:mutable replaced true]
+        (while replaced
+          (set! replaced false)
+          (for-each [^Statement st (^:diamond ArrayList. (.getStats statement))]
+            (when (and (and (instance? IfStatement st) (some? (.getParent st)))
+                       (AssertProcessor/replaceAssertion
+                         statement
+                         (cast IfStatement st)
+                         classname
+                         key))
+              (set! replaced true)
+              (break)))
+          (set! res ^:eager (or res replaced))))
+      res))
+
+  (method ^:private ^:static replaceAssertion ^boolean [^:mutable ^Statement parent
+                                                        ^IfStatement stat ^String classname
+                                                        ^String key]
+    (let [^:mutable throwInIf true
+          ^:mutable ifstat (.getIfstat stat)
+          ^:mutable throwOutsideIf false]
+      (when (and (nil? ifstat) (== (.getType (.getIfEdge stat)) 4))
+        (set! ifstat (.getDestination (.getIfEdge stat)))
+        (set! throwOutsideIf true))
+      (let [^:mutable throwError (AssertProcessor/isAssertionError ifstat)
+            ^:mutable ^IfStatement nested nil]
+        (if (and (nil? throwError)
+                 (AssertProcessor/replaceSwitchAssertion parent stat classname key))
+            true
+            (do
+              (when (nil? throwError)
+                (set! nested (AssertProcessor/nestedAssertIf stat classname key))
+                (when (some? nested)
+                  (set! throwError (AssertProcessor/isAssertionError (.getIfstat nested)))
+                  (set! ifstat (.getIfstat nested))))
+              (let [^:mutable throwAfterIf false]
+                (when (nil? throwError)
+                  (let [elsestat (.getElsestat stat)]
+                    (set! throwError (AssertProcessor/isAssertionError elsestat))
+                    (if (some? throwError)
+                        (do
+                          (set! throwInIf false)
+                          (set! throwOutsideIf false)
+                          (set! ifstat elsestat))
+                        (let [following (AssertProcessor/followingThrow parent stat)]
+                          (set! throwError (AssertProcessor/isAssertionError following))
+                          (when (nil? throwError) (return false))
+                          (set! throwInIf false)
+                          (set! throwOutsideIf true)
+                          (set! throwAfterIf true)
+                          (set! ifstat following)))))
+                (let [^StatEdge contEdge (when (and
+                                                 (and throwAfterIf (nil? (.getIfstat stat)))
+                                                 (== (.getType (.getIfEdge stat)) 8))
+                                           (.getIfEdge stat))
+                      ^:mutable headcond (.copy (.getCondition (.getHeadexprent stat)))]
+                  (when (some? nested)
+                    (set! headcond
+                          (FunctionExprent. FunctionExprent$FunctionType/BOOLEAN_AND
+                                            (Arrays/asList
+                                              (new
+                                                Exprent/1
+                                                [headcond
+                                                 (.copy (.getCondition (.getHeadexprent nested)))]))
+                                            nil)))
+                  (let [res (AssertProcessor/getAssertionExprent
+                              stat
+                              headcond
+                              classname
+                              key
+                              throwInIf)]
+                    (if (not (.-valid res))
+                        false
+                        (let [^{:tag (List Exprent)} lstParams (^:diamond ArrayList.)
+                              ^:mutable ^Exprent ascond nil
+                              ^:mutable ^Exprent retcond nil]
+                          (when (some? (.-exprent res))
+                            (if (.-negate res)
+                                (let [negated (FunctionExprent.
+                                                FunctionExprent$FunctionType/BOOL_NOT
+                                                (.-exprent res)
+                                                (.-bytecode throwError))
+                                      simplified (SecondaryFunctionsHelper/propagateBoolNot negated)]
+                                  (set! ascond (if (nil? simplified) ^Exprent negated simplified)))
+                                (set! ascond (.-exprent res)))
+                            (set! retcond ascond))
+                          (let [^Exprent condition (if (nil? retcond) ascond retcond)
+                                ^Exprent ternary (when (some? condition)
+                                                   (AssertProcessor/asTernary stat condition))
+                                ^Exprent asserted (if (nil? ternary) condition ternary)]
+                            (when (some? asserted)
+                              (AssertProcessor/restoreElseTernaries stat asserted)
+                              (AssertProcessor/restoreAndTernaries stat asserted))
+                            (.add lstParams asserted)
+                            (when-not (.isEmpty (.getLstParameters throwError))
+                              (.add lstParams
+                                    (cast Exprent (.get (.getLstParameters throwError) 0))))
+                            (let [asexpr (AssertExprent. lstParams)
+                                  assertRange (BitSet.)]
+                              (.getBytecodeRange (.getHeadexprent stat) assertRange)
+                              (when (some? nested)
+                                (.getBytecodeRange (.getHeadexprent nested) assertRange))
+                              (.getOffset ifstat assertRange)
+                              (.addBytecodeOffsets asexpr assertRange)
+                              (let [^:mutable ^Statement newstat (BasicBlockStatement/create)
+                                    block newstat
+                                    ^{:tag (List Exprent)} exprs (^:diamond ArrayList.)]
+                                (.add exprs asexpr)
+                                (.setExprents newstat exprs)
+                                (let [first (.getFirst stat)]
+                                  (when (or (or (== (.-iftype stat) 1) throwAfterIf)
+                                            (and
+                                              (and
+                                                (not (.-assignment res))
+                                                (some? (.getExprents first)))
+                                              (not (.isEmpty (.getExprents first)))))
+                                    (.removeSuccessor first (.getIfEdge stat))
+                                    (.removeSuccessor first (.getElseEdge stat))
+                                    (let [^{:tag (List Statement)} lstStatements
+                                            (^:diamond ArrayList.)]
+                                      (when (and
+                                              (some? (.getExprents first))
+                                              (not (.isEmpty (.getExprents first))))
+                                        (.add lstStatements first))
+                                      (.add lstStatements newstat)
+                                      (let [^Statement branch (if throwInIf
+                                                                  (.getElsestat stat)
+                                                                  (.getIfstat stat))]
+                                        (when (and
+                                                (or (== (.-iftype stat) 1) throwAfterIf)
+                                                (some? branch))
+                                          (.add lstStatements branch))
+                                        (let [sequence (SequenceStatement. lstStatements)]
+                                          (.setAllParent sequence)
+                                          (loop [^int i 0]
+                                            (when (<
+                                                    i
+                                                    (unchecked-subtract-int
+                                                      (.size (.getStats sequence))
+                                                      1))
+                                              (.addSuccessor
+                                                (cast Statement (.get (.getStats sequence) i))
+                                                (StatEdge.
+                                                  1
+                                                  (cast Statement (.get (.getStats sequence) i))
+                                                  (cast
+                                                    Statement
+                                                    (.get
+                                                      (.getStats sequence)
+                                                      (unchecked-add-int i 1)))))
+                                              (recur (unchecked-inc-int i))))
+                                          (when (and
+                                                  (or (== (.-iftype stat) 1) (not throwInIf))
+                                                  (some? branch))
+                                            (let [^{:tag (List StatEdge)} lstSuccs
+                                                    (.getAllSuccessorEdges branch)]
+                                              (when-not (.isEmpty lstSuccs)
+                                                (let [endedge (cast StatEdge (.get lstSuccs 0))]
+                                                  (when (identical? (.-closure endedge) stat)
+                                                    (.addLabeledEdge sequence endedge))))))
+                                          (set! newstat sequence)))))
+                                  (for-each [^StatEdge edge (.getAllSuccessorEdges ifstat)]
+                                    (.remove edge))
+                                  (when (some? nested)
+                                    (for-each [^StatEdge edge (.getAllSuccessorEdges nested)]
+                                      (.remove edge)))
+                                  (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+                                    (when (== (.getType edge) 4) (.changeSource edge block)))
+                                  (.addAll (.getVarDefinitions newstat) (.getVarDefinitions stat))
+                                  (if (.-assignment res)
+                                      (do
+                                        (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+                                          (.remove edge))
+                                        (.setParent stat nil)
+                                        (.replaceWith parent newstat))
+                                      (.replaceStatement parent stat newstat))
+                                  (when throwOutsideIf
+                                    (let [empty (.replaceWithEmpty ifstat)]
+                                      (when (some? contEdge)
+                                        (.setSource contEdge empty)
+                                        (.addSuccessor empty contEdge))))
+                                  (when (.-replaceParent res)
+                                    (when-not (.isEmpty
+                                                (.getExprents (.getBasichead (.getParent parent))))
+                                      (let [pParent (.getParent parent)]
+                                        (set!
+                                          parent
+                                          (SequenceStatement.
+                                            (List/of (.getBasichead (.getParent parent)) parent)))
+                                        (.setParent parent pParent)))
+                                    (.replaceWith (.getParent parent) parent))
+                                  true))))))))))))))
+
+  (method ^:private ^:static replaceSwitchAssertion ^boolean [^Statement parent ^IfStatement stat
+                                                              ^String classname ^String key]
+    (if (or (not (== (.-iftype stat) 0)) (some? (.getElsestat stat)))
+        false
+        (if-instance [^SwitchStatement sw (.getIfstat stat)]
+          (cond
+            (.isPhantom sw) false
+            (.isPattern sw) false
+            :else
+              (let [res (AssertProcessor/getAssertionExprent
+                          stat
+                          (.copy (.getCondition (.getHeadexprent stat)))
+                          classname
+                          key
+                          true)]
+                (if (or (or (or (not (.-valid res)) (some? (.-exprent res))) (.-assignment res))
+                        (.-replaceParent res))
+                    false
+                    (let [^{:tag (List Statement)} cases (.getCaseStatements sw)]
+                      (if (< (.size cases) 2)
+                          false
+                          (let [^:mutable ^int failing -1]
+                            (loop [^int i 0]
+                              (when (< i (.size cases))
+                                (let [arm (cast Statement (.get cases i))
+                                      error (AssertProcessor/isAssertionError arm)]
+                                  (cond
+                                    (some? error)
+                                      (do
+                                        (when (or
+                                                (>= failing 0)
+                                                (not (.isEmpty (.getLstParameters error))))
+                                          (return false))
+                                        (set! failing i)
+                                        (recur (unchecked-inc-int i)))
+                                    (or (nil? (.getExprents arm))
+                                        (not (.isEmpty (.getExprents arm))))
+                                      (return false)
+                                    :else (recur (unchecked-inc-int i))))))
+                            (if (or (< failing 0)
+                                    (not (.contains
+                                           (cast List (.get (.getCaseValues sw) failing))
+                                           nil)))
+                                false
+                                (let [assertRange (BitSet.)]
+                                  (.getBytecodeRange (.getHeadexprent stat) assertRange)
+                                  (.getOffset sw assertRange)
+                                  (loop [^int i 0]
+                                    (when (< i (.size cases))
+                                      (let [^{:tag (List Exprent)} exprents (.getExprents
+                                                                              (cast
+                                                                                Statement
+                                                                                (.get cases i)))
+                                            armRange (BitSet.)]
+                                        (.getOffset (cast Statement (.get cases i)) armRange)
+                                        (let [value (ConstExprent.
+                                                      VarType/VARTYPE_BOOLEAN
+                                                      (Integer/valueOf (if (== i failing) 0 1))
+                                                      nil)]
+                                          (.clear exprents)
+                                          (.add exprents
+                                                (YieldExprent. value VarType/VARTYPE_BOOLEAN))
+                                          (.addBytecodeOffsets
+                                            (cast Exprent (.get exprents 0))
+                                            armRange)
+                                          (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                                      (.getAllSuccessorEdges
+                                                                        (cast
+                                                                          Statement
+                                                                          (.get cases i))))]
+                                            (.remove edge))
+                                          (recur (unchecked-inc-int i))))))
+                                  (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                              (.getAllSuccessorEdges sw))]
+                                    (.remove edge))
+                                  (.setPhantom sw true)
+                                  (let [asexpr (AssertExprent.
+                                                 (^:diamond ArrayList.
+                                                   (Arrays/asList
+                                                     (new
+                                                       SwitchExprent/1
+                                                       [(SwitchExprent.
+                                                          sw
+                                                          VarType/VARTYPE_BOOLEAN
+                                                          false
+                                                          false)]))))]
+                                    (.addBytecodeOffsets asexpr assertRange)
+                                    (let [block (BasicBlockStatement/create)]
+                                      (.add (.getExprents block) asexpr)
+                                      (let [first (.getFirst stat)]
+                                        (.removeSuccessor first (.getIfEdge stat))
+                                        (.removeSuccessor first (.getElseEdge stat))
+                                        (let [^{:tag (List Statement)} lstStatements
+                                                (^:diamond ArrayList.)]
+                                          (when (and
+                                                  (some? (.getExprents first))
+                                                  (not (.isEmpty (.getExprents first))))
+                                            (.add lstStatements first))
+                                          (.add lstStatements sw)
+                                          (.add lstStatements block)
+                                          (let [sequence (SequenceStatement. lstStatements)]
+                                            (.setAllParent sequence)
+                                            (loop [^int i 0]
+                                              (when (<
+                                                      i
+                                                      (unchecked-subtract-int
+                                                        (.size (.getStats sequence))
+                                                        1))
+                                                (.addSuccessor
+                                                  (cast Statement (.get (.getStats sequence) i))
+                                                  (StatEdge.
+                                                    1
+                                                    (cast Statement (.get (.getStats sequence) i))
+                                                    (cast
+                                                      Statement
+                                                      (.get
+                                                        (.getStats sequence)
+                                                        (unchecked-add-int i 1)))))
+                                                (recur (unchecked-inc-int i))))
+                                            (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+                                              (when (== (.getType edge) 4)
+                                                (.changeSource edge block)))
+                                            (.addAll
+                                              (.getVarDefinitions sequence)
+                                              (.getVarDefinitions stat))
+                                            (.replaceStatement parent stat sequence)
+                                            true)))))))))))))
+          false)))
+
+  (method ^:private ^:static nestedAssertIf ^IfStatement [^IfStatement stat ^String classname
+                                                          ^String key]
+    (when (and (== (.-iftype stat) 0) (nil? (.getElsestat stat)))
+      (when-instance [^IfStatement child (.getIfstat stat)]
+        (when-not (or (or (or (or (not (== (.-iftype child) 0)) (some? (.getElsestat child)))
+                              (nil? (.getIfstat child)))
+                          (nil? (.getExprents (.getFirst child))))
+                      (not (.isEmpty (.getExprents (.getFirst child)))))
+          (when-not (or (or (nil? (AssertProcessor/isAssertionError (.getIfstat child)))
+                            (not (AssertProcessor/holdsAssertField
+                                   (.getCondition (.getHeadexprent stat))
+                                   classname
+                                   key)))
+                        (AssertProcessor/holdsAssertField
+                          (.getCondition (.getHeadexprent child))
+                          classname
+                          key))
+            (let [^{:tag (List StatEdge)} succs (.getAllSuccessorEdges stat)
+                  ^{:tag (List StatEdge)} childSuccs (.getAllSuccessorEdges child)]
+              (when (and (and (== (.size succs) 1) (== (.size childSuccs) 1))
+                         (identical? (.getDestination (cast StatEdge (.get succs 0)))
+                                     (.getDestination (cast StatEdge (.get childSuccs 0)))))
+                child)))))))
+
+  (method ^:private ^:static holdsAssertField ^boolean [^Exprent condition ^String classname
+                                                        ^String key]
+    (for-each [^Exprent ex (.getAllExprents condition true true)]
+      (when (AssertProcessor/isAssertionFieldRef ex classname key) (return true)))
+    false)
+
+  (method ^:private ^:static followingThrow ^Statement [^Statement parent ^IfStatement stat]
+    (when-not (or (not (== (.-iftype stat) 0))
+                  (and (nil? (.getIfstat stat)) (not (== (.getType (.getIfEdge stat)) 8))))
+      (let [index (.indexOf (.getStats parent) stat)]
+        (when-not (or (< index 0) (>= (unchecked-add-int index 1) (.size (.getStats parent))))
+          (let [next (cast Statement (.get (.getStats parent) (unchecked-add-int index 1)))]
+            (for-each [^StatEdge edge (.getAllPredecessorEdges next)]
+              (when-not (identical? (.getSource edge) stat) (return nil)))
+            next)))))
+
+  (method ^:private ^:static isAssertionError ^InvocationExprent [^Statement stat]
+    (when-not (or (or (nil? stat) (nil? (.getExprents stat)))
+                  (not (== (.size (.getExprents stat)) 1)))
+      (let [expr (cast Exprent (.get (.getExprents stat) 0))]
+        (when-instance [^ExitExprent exexpr expr]
+          (when (identical? (.getExitType exexpr) ExitExprent$Type/THROW)
+            (when (instance? NewExprent (.getValue exexpr))
+              (let [nexpr (cast NewExprent (.getValue exexpr))]
+                (when (and (.equals CLASS_ASSERTION_ERROR (.getNewType nexpr))
+                           (some? (.getConstructor nexpr)))
+                  (return (.getConstructor nexpr)))))))
+        nil)))
+
+  (method ^:private ^:static asTernary ^Exprent [^Statement stat ^Exprent condition]
+    (when-instance [^FunctionExprent function condition]
+      (when-not (not (identical? (.getFuncType function) FunctionExprent$FunctionType/BOOLEAN_OR))
+        (when-not (not (== (.size (.getLstOperands function)) 2))
+          (let [first (cast Exprent (.get (.getLstOperands function) 0))
+                last (cast Exprent (.get (.getLstOperands function) 1))]
+            (cond
+              (AssertProcessor/followedByGoto stat last)
+                (let [negated (FunctionExprent. FunctionExprent$FunctionType/BOOL_NOT
+                                                first
+                                                (.-bytecode first))
+                      simplified (SecondaryFunctionsHelper/propagateBoolNot negated)
+                      yes (ConstExprent. VarType/VARTYPE_BOOLEAN (Integer/valueOf 1) nil)]
+                  (FunctionExprent. FunctionExprent$FunctionType/TERNARY
+                                    (Arrays/asList
+                                      (new Exprent/1
+                                           [^Exprent (if (nil? simplified)
+                                                         ^Exprent negated
+                                                         simplified)
+                                            last
+                                            yes]))
+                                    (.-bytecode condition)))
+              (AssertProcessor/followedByGoto stat first)
+                (let [yes (ConstExprent. VarType/VARTYPE_BOOLEAN (Integer/valueOf 1) nil)]
+                  (FunctionExprent. FunctionExprent$FunctionType/TERNARY
+                                    (Arrays/asList (new Exprent/1 [first yes last]))
+                                    (.-bytecode condition)))))))))
+
+  (method ^:private ^:static followedByGoto ^boolean [^Statement stat ^Exprent last]
+    (let [root (.getTopParent stat)
+          ^FullInstructionSequence seq (when (some? root) (.getInstructionSequence (.-mt root)))]
+      (if (nil? seq)
+          false
+          (let [^:mutable offsets (.-bytecode last)]
+            (when (or (nil? offsets) (.isEmpty offsets))
+              (set! offsets (BitSet.))
+              (.getBytecodeRange last offsets))
+            (if (.isEmpty offsets)
+                false
+                (let [^:mutable ^Integer index nil]
+                  (loop [^int offset (unchecked-subtract-int (.length offsets) 1)]
+                    (when (and (nil? index) (>= offset 0))
+                      (set! index
+                            (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset))))
+                      (recur (unchecked-dec-int offset))))
+                  (if (or (or (nil? index) (not (== (.-group (.getInstr seq index)) 2)))
+                          (>= (unchecked-add-int index 1) (.length seq)))
+                      false
+                      (let [next (.getInstr seq (unchecked-add-int index 1))]
+                        (or (== (.-opcode next) 167) (== (.-opcode next) 200))))))))))
+
+  (method ^:private ^:static restoreAndTernaries ^void [^Statement stat ^Exprent condition]
+    (when-instance [^FunctionExprent function condition]
+      (when (identical? (.getFuncType function) FunctionExprent$FunctionType/BOOLEAN_AND)
+        (let [^{:tag (List Exprent)} operands (.getLstOperands function)]
+          (loop [^int i 0]
+            (when (< i (.size operands))
+              (let [ternary (AssertProcessor/asTernary stat (cast Exprent (.get operands i)))]
+                (if (nil? ternary)
+                    (do
+                      (AssertProcessor/restoreAndTernaries stat (cast Exprent (.get operands i)))
+                      (recur (unchecked-inc-int i)))
+                    (do (.set operands i ternary) (recur (unchecked-inc-int i)))))))))))
+
+  (method ^:private ^:static restoreElseTernaries ^void [^Statement stat ^Exprent condition]
+    (let [^:mutable current condition
+          ^:mutable ^FunctionExprent function nil]
+      (while (instance? FunctionExprent current)
+        (set! function (cast FunctionExprent current))
+        (if (and (identical? (.getFuncType function) FunctionExprent$FunctionType/TERNARY)
+                 (== (.size (.getLstOperands function)) 3))
+            (let [^{:tag (List Exprent)} operands (.getLstOperands function)
+                  ^:mutable alt (cast Exprent (.get operands 2))]
+              (when-instance [^FunctionExprent conjunction alt]
+                (when (identical? (.getFuncType conjunction)
+                                  FunctionExprent$FunctionType/BOOLEAN_AND)
+                  (when (== (.size (.getLstOperands conjunction)) 2)
+                    (when (AssertProcessor/followedByGoto
+                            stat
+                            (cast Exprent (.get (.getLstOperands conjunction) 1)))
+                      (let [no (ConstExprent. VarType/VARTYPE_BOOLEAN (Integer/valueOf 0) nil)]
+                        (set! alt
+                              (FunctionExprent. FunctionExprent$FunctionType/TERNARY
+                                                (Arrays/asList
+                                                  (new
+                                                    Exprent/1
+                                                    [(cast
+                                                       Exprent
+                                                       (.get (.getLstOperands conjunction) 0))
+                                                     (cast
+                                                       Exprent
+                                                       (.get (.getLstOperands conjunction) 1))
+                                                     no]))
+                                                (.-bytecode conjunction)))
+                        (.set operands 2 alt))))))
+              (set! current alt))
+            (break)))))
+
+  (method ^:private ^:static getAssertionExprent ^AssertResult [^Statement stat
+                                                                ^:mutable ^Exprent exprent
+                                                                ^String classname ^String key
+                                                                ^boolean throwInIf]
+    (when-instance [^FunctionExprent fexpr exprent]
+      (cond
+        throwInIf
+          (when (identical? (.getFuncType fexpr) FunctionExprent$FunctionType/BOOL_NOT)
+            (when-instance [^FunctionExprent func (.get (.getLstOperands fexpr) 0)]
+              (when (identical? (.getFuncType func) FunctionExprent$FunctionType/BOOL_NOT)
+                (when-instance [^FunctionExprent f (.get (.getLstOperands func) 0)]
+                  (set! exprent f)))))
+        (identical? (.getFuncType fexpr) FunctionExprent$FunctionType/BOOL_NOT)
+          (set! exprent (cast Exprent (.get (.getLstOperands fexpr) 0))))
+      (let [var11 (cast FunctionExprent exprent)]
+        (when (and (not throwInIf)
+                   (identical? (.getFuncType var11) FunctionExprent$FunctionType/BOOLEAN_OR))
+          (loop [^int i 0]
+            (if (< i 2)
+                (if (AssertProcessor/isAssertionFieldRef
+                      (cast Exprent (.get (.getLstOperands var11) i))
+                      classname
+                      key)
+                    (let [res (AssertResult.
+                                (cast Exprent
+                                      (.get (.getLstOperands var11) (unchecked-subtract-int 1 i)))
+                                true)]
+                      (set! (.-negate res) false)
+                      (return res))
+                    (recur (unchecked-inc-int i)))
+                nil)))
+        (if (identical? (.getFuncType var11) FunctionExprent$FunctionType/BOOLEAN_AND)
+            (do
+              (loop [^int i 0]
+                (when (< i 2)
+                  (let [param (cast Exprent (.get (.getLstOperands var11) i))]
+                    (if (AssertProcessor/isAssertionField param classname key)
+                        (return (AssertResult.
+                                  (cast Exprent
+                                        (.get (.getLstOperands var11) (unchecked-subtract-int 1 i)))
+                                  true))
+                        (recur (unchecked-inc-int i))))))
+              (loop [^int i 0]
+                (when (< i 2)
+                  (let [param (cast Exprent (.get (.getLstOperands var11) i))
+                        res (AssertProcessor/getAssertionExprent stat param classname key throwInIf)]
+                    (if (.-valid res)
+                        (do
+                          (when-not (identical? param (.-exprent res))
+                            (.set (.getLstOperands var11) i (.-exprent res)))
+                          (return (AssertResult. var11 true)))
+                        (recur (unchecked-inc-int i)))))))
+            (do
+              (when (AssertProcessor/isAssertionField var11 classname key)
+                (return (AssertResult. nil true)))
+              (when (identical? (.getFuncType var11) FunctionExprent$FunctionType/EQ)
+                (let [parent (AssertProcessor/parentSkippingSequences stat)]
+                  (when (instance? IfStatement parent)
+                    (cond
+                      (.isEmpty (.getExprents (.getBasichead stat)))
+                        (when (AssertProcessor/isAssertionField
+                                (.getCondition (.getHeadexprent (cast IfStatement parent)))
+                                classname
+                                key)
+                          (let [res (AssertResult. var11 true)]
+                            (set! (.-replaceParent res) true)
+                            (return res)))
+                      (== (.size (.getExprents (.getBasichead stat))) 1)
+                        (when-instance [^AssignmentExprent assign (.get
+                                                                    (.getExprents
+                                                                      (.getBasichead stat))
+                                                                    0)]
+                          (let [right (.getRight assign)]
+                            (when (.equals (cast Exprent (.get (.getLstOperands var11) 0)) right)
+                              (when-instance [^ConstExprent con (.get (.getLstOperands var11) 1)]
+                                (when (some? (.getValue con))
+                                  (when (== (.getIntValue con) 0)
+                                    (let [res (AssertResult. assign true)]
+                                      (set! (.-negate res) false)
+                                      (set! (.-assignment res) true)
+                                      (return res))))))))))))))))
+    (AssertResult. exprent false))
+
+  (method ^:private ^:static parentSkippingSequences ^Statement [^:mutable ^Statement stat]
+    (set! stat (.getParent stat))
+    (while (instance? SequenceStatement stat) (set! stat (.getParent stat)))
+    stat)
+
+  (method ^:private ^:static isAssertionFieldRef ^boolean [^Exprent exprent ^String classname
+                                                           ^String key]
+    (if-instance [^FieldExprent fd exprent]
+      (if (.equals classname (.getClassname fd))
+          (.equals key
+                   (InterpreterUtil/makeUniqueKey
+                     (.getName fd)
+                     (.-descriptorString (.getDescriptor fd))))
+          false)
+      false))
+
+  (method ^:private ^:static isAssertionField ^boolean [^Exprent exprent ^String classname
+                                                        ^String key]
+    (when-instance [^:mutable ^FunctionExprent fparam exprent]
+      (when (identical? (.getFuncType fparam) FunctionExprent$FunctionType/BOOL_NOT)
+        (when-instance [^FunctionExprent func (.get (.getLstOperands fparam) 0)]
+          (when (identical? (.getFuncType func) FunctionExprent$FunctionType/BOOL_NOT)
+            (when-instance [^FunctionExprent f (.get (.getLstOperands func) 0)] (set! fparam f)))))
+      (when (and (identical? (.getFuncType fparam) FunctionExprent$FunctionType/BOOL_NOT)
+                 (AssertProcessor/isAssertionFieldRef
+                   (cast Exprent (.get (.getLstOperands fparam) 0))
+                   classname
+                   key))
+        (return true))
+      (when (identical? (.getFuncType fparam) FunctionExprent$FunctionType/EQ)
+        (when-instance [^FieldExprent fdparam (.get (.getLstOperands fparam) 0)]
+          (when-instance [^ConstExprent con (.get (.getLstOperands fparam) 1)]
+            (when (some? (.getValue con))
+              (when (== (.getIntValue con) 0)
+                (return (and (.equals classname (.getClassname fdparam))
+                             (.equals key
+                                      (InterpreterUtil/makeUniqueKey
+                                        (.getName fdparam)
+                                        (.-descriptorString (.getDescriptor fdparam))))))))))))
+    false)
+
+  (defclass ^:private ^:static AssertResult
+    (field ^:private ^:final ^Exprent exprent)
+
+    (field ^:private ^:final ^boolean valid)
+
+    (field ^:private ^boolean replaceParent)
+
+    (field ^:private ^boolean negate true)
+
+    (field ^:private ^boolean assignment false)
+
+    (constructor ^:private [this ^Exprent exprent ^boolean valid]
+      (set! (.-exprent this) exprent)
+      (set! (.-valid this) valid))))

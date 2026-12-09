@@ -1,0 +1,93 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/decompose/DominatorEngine.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.decompose)
+
+(import '(decompiler.modules.decompiler StatEdge)
+        '(decompiler.modules.decompiler.stats Statement)
+        '(decompiler.util.collections VBStyleCollection)
+        '(java.util Deque HashSet LinkedList List Set))
+
+(defclass ^:public DominatorEngine
+  (field ^:private ^:final ^Statement statement)
+
+  (field ^:private ^:final ^{:tag (VBStyleCollection Integer Integer)} colOrderedIDoms
+    (^:diamond VBStyleCollection.))
+
+  (constructor ^:public [this ^Statement statement]
+    (set! (.-statement this) statement))
+
+  (method ^:public initialize ^void [this] (.calcIDoms this))
+
+  (method ^:private orderStatements ^void [this]
+    (for-each [^Statement stat (.getReversePostOrderList (.-statement this))]
+      (.addWithKey (.-colOrderedIDoms this) nil (Integer/valueOf (.-id stat)))))
+
+  (method ^:private ^:static getCommonIDom ^Integer [^:mutable ^Integer key1 ^:mutable ^Integer key2
+                                                     ^{:tag (VBStyleCollection Integer Integer)} orderedIDoms]
+    (cond
+      (nil? key1) key2
+      (nil? key2) key1
+      :else
+        (let [^:mutable index1 (.getIndexByKey orderedIDoms key1)
+              ^:mutable index2 (.getIndexByKey orderedIDoms key2)]
+          (while (not (== index1 index2))
+            (if (> index1 index2)
+                (do
+                  (set! key1 (cast Integer (.getWithKey orderedIDoms key1)))
+                  (set! index1 (.getIndexByKey orderedIDoms key1)))
+                (do
+                  (set! key2 (cast Integer (.getWithKey orderedIDoms key2)))
+                  (set! index2 (.getIndexByKey orderedIDoms key2)))))
+          key1)))
+
+  (method ^:private calcIDoms ^void [this]
+    (.orderStatements this)
+    (.putWithKey (.-colOrderedIDoms this)
+                 (Integer/valueOf (.-id (.getFirst (.-statement this))))
+                 (Integer/valueOf (.-id (.getFirst (.-statement this)))))
+    (let [^{:tag (List Integer)} lstIds (.subList
+                                          (.getLstKeys (.-colOrderedIDoms this))
+                                          1
+                                          (.size (.getLstKeys (.-colOrderedIDoms this))))
+          ^:mutable ^boolean changed false]
+      (loop []
+        (set! changed false)
+        (for-each [^int id lstIds]
+          (let [stat (cast Statement
+                           (.getWithKey (.getStats (.-statement this)) (Integer/valueOf id)))
+                ^:mutable ^Integer idom nil]
+            (for-each [^StatEdge edge (.getAllPredecessorEdges stat)]
+              (when (some? (.getWithKey (.-colOrderedIDoms this)
+                                        (Integer/valueOf (.-id (.getSource edge)))))
+                (set! idom
+                      (DominatorEngine/getCommonIDom
+                        idom
+                        (Integer/valueOf (.-id (.getSource edge)))
+                        (.-colOrderedIDoms this)))))
+            (let [oldidom (cast Integer
+                                (.putWithKey (.-colOrderedIDoms this) idom (Integer/valueOf id)))]
+              (when-not (.equals idom oldidom) (set! changed true)))))
+        (when changed (recur)))))
+
+  (method ^:public getOrderedIDoms ^{:tag (VBStyleCollection Integer Integer)} [this]
+    (.-colOrderedIDoms this))
+
+  (method ^:public isDominator ^boolean [this ^:mutable ^Integer node ^Integer dom]
+    (while (not (.equals node dom))
+      (let [idom (cast Integer (.getWithKey (.-colOrderedIDoms this) node))]
+        (when (.equals idom node) (return false))
+        (set! node idom)))
+    true)
+
+  (method ^:public allDomsFor ^{:tag (Set Integer)} [this ^Integer start]
+    (let [^{:tag (Set Integer)} ret (^:diamond HashSet.)
+          ^{:tag (Deque Integer)} stack (^:diamond LinkedList.)]
+      (.add stack start)
+      (while (not (.isEmpty stack))
+        (let [id (cast Integer (.removeFirst stack))]
+          (when-not (.contains ret id)
+            (.add ret id)
+            (for-each [^Integer key (.getLstKeys (.-colOrderedIDoms this))]
+              (let [ndid (cast Integer (.getWithKey (.-colOrderedIDoms this) key))]
+                (when (.equals ndid id) (.add stack key)))))))
+      ret)))

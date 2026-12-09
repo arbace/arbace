@@ -1,0 +1,203 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/Alliin.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main)
+
+(import '(decompiler.api.plugin Plugin)
+        '(decompiler.main.decompiler OptionParser)
+        '(decompiler.main.extern IAlliinLogger
+                                 IAlliinLogger$Severity
+                                 IAlliinPreferences
+                                 IBytecodeProvider
+                                 IContextSource
+                                 IIdentifierRenamer
+                                 IResultSaver
+                                 TextTokenVisitor
+                                 TextTokenVisitor$Factory)
+        '(decompiler.main.plugins PluginContext)
+        '(decompiler.modules.renamer ConverterHelper IdentifierConverter PoolInterceptor)
+        '(decompiler.struct IDecompiledData StructClass StructContext)
+        '(decompiler.util ClasspathScanner JrtFinder TextBuffer)
+        '(decompiler.util.token TextTokenDumpVisitor)
+        '(java.io File IOException)
+        '(java.util ArrayList HashMap List Locale Map Map$Entry))
+
+(defclass ^:public Alliin
+  :implements [IDecompiledData]
+
+  (field ^:private ^:final ^StructContext structContext)
+
+  (field ^:private ^:final ^ClassesProcessor classProcessor)
+
+  (field ^:private ^:final ^IIdentifierRenamer helper)
+
+  (field ^:private ^:final ^IdentifierConverter converter)
+
+  (constructor ^:public [this ^IResultSaver saver ^{:tag (Map String Object)} customProperties
+                         ^IAlliinLogger logger]
+    (this. nil saver customProperties logger))
+
+  (constructor ^:public ^{Deprecated true} [this ^IBytecodeProvider provider ^IResultSaver saver
+                                            ^{:tag (Map String Object)} customProperties
+                                            ^IAlliinLogger logger]
+    (let [^{:tag (Map String Object)} properties (^:diamond HashMap. IAlliinPreferences/DEFAULTS)]
+      (when (some? customProperties)
+        (for-each [^{:tag (Map$Entry String Object)} entry (.entrySet customProperties)]
+          (if (== (.length (cast String (.getKey entry))) 3)
+              (OptionParser/parseShort
+                (java-str "-" (cast String (.getKey entry)) "=" (.getValue entry))
+                properties)
+              (.put properties (cast String (.getKey entry)) (.getValue entry)))))
+      (let [level (cast String (.get properties "log-level"))]
+        (when (some? level)
+          (try
+            (.setSeverity logger
+                          (IAlliinLogger$Severity/valueOf (.toUpperCase level Locale/ENGLISH)))
+            (catch IllegalArgumentException var16)))
+        (set! (.-structContext this) (StructContext. provider saver this))
+        (set! (.-classProcessor this) (ClassesProcessor. (.-structContext this)))
+        (let [^:mutable ^PoolInterceptor interceptor nil]
+          (if (.equals "1" (.get properties "rename-members"))
+              (do
+                (set! (.-helper this)
+                      (Alliin/loadHelper (cast String (.get properties "user-renamer-class"))
+                                         logger))
+                (set! interceptor (PoolInterceptor.))
+                (set! (.-converter this)
+                      (IdentifierConverter. (.-structContext this) (.-helper this) interceptor)))
+              (do (set! (.-helper this) nil) (set! (.-converter this) nil)))
+          (let [context (DecompilerContext. properties
+                                            logger
+                                            (.-structContext this)
+                                            (.-classProcessor this)
+                                            interceptor)]
+            (DecompilerContext/setCurrentContext context)
+            (let [plugins (.getPluginContext (.-structContext this))
+                  pluginCount (.findPlugins plugins)]
+              (.writeMessage logger
+                             (java-str "Loaded " pluginCount " plugins")
+                             IAlliinLogger$Severity/INFO)
+              (.initialize plugins)
+              (let [^:mutable renamer (.getVariableRenamer plugins)]
+                (when (nil? renamer) (set! renamer (IdentityRenamerFactory.)))
+                (set! (.-renamerFactory context) renamer)
+                (let [vendor (System/getProperty "java.vendor" "missing vendor")
+                      javaVersion (System/getProperty "java.version" "missing java version")
+                      jvmVersion (System/getProperty "java.vm.version" "missing jvm version")]
+                  (.writeMessage logger
+                                 (String/format "JVM info: %s - %s - %s"
+                                                (new Object/1 [vendor javaVersion jvmVersion]))
+                                 IAlliinLogger$Severity/INFO)
+                  (if (DecompilerContext/getOption "include-classpath")
+                      (ClasspathScanner/addAllClasspath (.-structContext this))
+                      (when-not (.isEmpty (.toString
+                                            (DecompilerContext/getProperty "include-runtime")))
+                        (let [javaRuntime (.toString
+                                            (DecompilerContext/getProperty "include-runtime"))]
+                          (if (or (.equalsIgnoreCase javaRuntime "current")
+                                  (.equalsIgnoreCase javaRuntime "1"))
+                              (JrtFinder/addRuntime (.-structContext this))
+                              (when-not (.equalsIgnoreCase javaRuntime "0")
+                                (JrtFinder/addRuntime (.-structContext this) (File. javaRuntime)))))))))))))))
+
+  (method ^:private ^:static loadHelper ^IIdentifierRenamer [^String className ^IAlliinLogger logger]
+    (when (some? className)
+      (try
+        (let [^{:tag (Class ?)} renamerClass (.loadClass (.getClassLoader Alliin) className)]
+          (return (cast IIdentifierRenamer (.newInstance (.getDeclaredConstructor renamerClass)))))
+        (catch Exception e
+          (.writeMessage logger
+                         (java-str "Cannot load renamer '" className "'")
+                         IAlliinLogger$Severity/WARN
+                         e))))
+    (ConverterHelper.))
+
+  (method ^:public addSource ^void [this ^IContextSource source]
+    (.addSpace (.-structContext this) source true))
+
+  (method ^:public addSource ^void [this ^File source]
+    (.addSpace (.-structContext this) source true))
+
+  (method ^:public addLibrary ^void [this ^IContextSource library]
+    (.addSpace (.-structContext this) library false))
+
+  (method ^:public addLibrary ^void [this ^File library]
+    (.addSpace (.-structContext this) library false))
+
+  (method ^:public decompileContext ^void [this]
+    (for-each [^Plugin plugin (.getPlugins (.getPluginContext (.-structContext this)))]
+      (.beforeDecompile plugin))
+    (when (some? (.-converter this)) (.rename (.-converter this)))
+    (.loadClasses (.-classProcessor this) (.-helper this))
+    (.saveContext (.-structContext this)))
+
+  (method ^:public addWhitelist ^void [this ^String prefix]
+    (.addWhitelist (.-classProcessor this) prefix))
+
+  (method ^:public clearContext ^void [this]
+    (.clear (.-structContext this))
+    (DecompilerContext/setCurrentContext nil))
+
+  (method ^:public getClassEntryName ^String [this ^StructClass cl ^String entryName]
+    (let [spec (.getLanguageSpec (PluginContext/getCurrentContext) cl)
+          ^String extension (if (nil? spec) "java" (.-extension spec))
+          node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (.-classProcessor this)) (.-qualifiedName cl)))]
+      (when-not (or (nil? node)
+                    (not (identical? (.-type node) ClassesProcessor$ClassNode$Type/ROOT)))
+        (cond
+          (and (some? spec) (some? (.-namer spec))) (.entryName (.-namer spec) cl entryName)
+          (nil? (.-converter this))
+            (let [clazzIdx (.lastIndexOf entryName ".class")]
+              (if (== clazzIdx -1)
+                  (java-str entryName "." extension)
+                  (java-str (.substring entryName 0 clazzIdx) "." extension)))
+          :else
+            (let [simpleClassName (.substring (.-qualifiedName cl)
+                                              (unchecked-add-int
+                                                (.lastIndexOf (.-qualifiedName cl) 47)
+                                                1))]
+              (java-str (.substring entryName 0 (unchecked-add-int (.lastIndexOf entryName 47) 1))
+                        simpleClassName
+                        "."
+                        extension))))))
+
+  (method ^:public processWithoutOutput ^boolean [this ^StructClass cl]
+    (let [spec (.getLanguageSpec (PluginContext/getCurrentContext) cl)]
+      (if (or (nil? spec) (nil? (.-namer spec)))
+          false
+          (let [node (cast ClassesProcessor$ClassNode
+                           (.get (.getMapRootClasses (.-classProcessor this)) (.-qualifiedName cl)))]
+            (and (some? node) (identical? (.-type node) ClassesProcessor$ClassNode$Type/ROOT))))))
+
+  (method ^:public processClass :throws [IOException] ^void [this ^StructClass cl]
+    (.processClass (.-classProcessor this) cl))
+
+  (method ^:public getClassContent ^String [this ^StructClass cl]
+    (let [buffer (TextBuffer. 16384)]
+      (try
+        (.append buffer (.toString (DecompilerContext/getProperty "banner")))
+        (.writeClass (.-classProcessor this) cl buffer)
+        (if (DecompilerContext/getOption "dump-text-tokens")
+            (.visitTokens
+              buffer
+              (TextTokenVisitor/createVisitor
+                (lambda TextTokenVisitor$Factory ^TextTokenVisitor [^TextTokenVisitor next]
+                  (TextTokenDumpVisitor. next buffer))))
+            (.visitTokens buffer (TextTokenVisitor/createVisitor)))
+        (let [res (.convertToStringAndAllowDataDiscard buffer)]
+          (if (nil? res) (java-str "$ AL: Unable to decompile class " (.-qualifiedName cl)) res))
+        (catch OutOfMemoryError oom (throw oom))
+        (catch Throwable t
+          (.writeMessage (DecompilerContext/getLogger)
+                         (java-str "Class " (.-qualifiedName cl) " couldn't be fully decompiled.")
+                         t)
+          (when (DecompilerContext/getOption "dump-exception-on-error")
+            (let [^{:tag (List String)} lines (^:diamond ArrayList.)]
+              (.add lines "/*")
+              (.add lines "$AL: Unable to decompile class")
+              (.addAll lines (ClassWriter/getErrorComment))
+              (ClassWriter/collectErrorLines t lines)
+              (.add lines "*/")
+              (String/join (DecompilerContext/getNewLineSeparator) lines)))))))
+
+  (static-initializer (Init/init)))

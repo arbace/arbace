@@ -1,0 +1,707 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/ClassesProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main)
+
+(import '(decompiler.api.java ClassPassLocation)
+        '(decompiler.api.plugin LanguageSpec StatementWriter)
+        '(decompiler.code CodeConstants Instruction)
+        '(decompiler.main.collectors BytecodeMappingTracer ImportCollector)
+        '(decompiler.main.decompiler CancelationManager$CanceledException)
+        '(decompiler.main.extern IAlliinLogger$Severity IIdentifierRenamer IIdentifierRenamer$Type)
+        '(decompiler.main.plugins PluginContext)
+        '(decompiler.main.rels ClassWrapper LambdaProcessor NestedClassProcessor NestedMemberAccess)
+        '(decompiler.modules.decompiler.exps InvocationExprent)
+        '(decompiler.modules.decompiler.vars VarVersionPair)
+        '(decompiler.struct StructClass StructContext StructField StructMethod)
+        '(decompiler.struct.attr StructEnclosingMethodAttribute
+                                 StructGeneralAttribute
+                                 StructInnerClassesAttribute
+                                 StructInnerClassesAttribute$Entry
+                                 StructLineNumberTableAttribute)
+        '(decompiler.struct.gen VarType)
+        '(decompiler.util InterpreterUtil Pair TextBuffer)
+        '(java.io IOException)
+        '(java.util ArrayList
+                    Collection
+                    Collections
+                    HashMap
+                    HashSet
+                    LinkedHashSet
+                    LinkedList
+                    List
+                    Map
+                    Map$Entry
+                    Set)
+        '(java.util.concurrent ConcurrentHashMap)
+        '(java.util.function BiConsumer Consumer Function Predicate)
+        '(java.util.regex Matcher Pattern))
+
+(defclass ^:public ClassesProcessor
+  :implements [CodeConstants]
+
+  (field ^:public ^:static ^:final ^int AVERAGE_CLASS_SIZE 16384)
+
+  (field ^:private ^:final ^StructContext context)
+
+  (field ^:private ^:final ^{:tag (Map String ClassNode)} mapRootClasses
+    (^:diamond ConcurrentHashMap.))
+
+  (field ^:private ^:final ^{:tag (Set String)} whitelist (^:diamond HashSet.))
+
+  (constructor ^:public [this ^StructContext context]
+    (set! (.-context this) context))
+
+  (method ^:public addWhitelist ^void [this ^String prefix]
+    (.add (.-whitelist this) prefix))
+
+  (method ^:public isWhitelisted ^boolean [this ^String cls]
+    (if (.isEmpty (.-whitelist this))
+        true
+        (do
+          (for-each [^String prefix (.-whitelist this)]
+            (when (.startsWith cls prefix) (return true)))
+          false)))
+
+  (method ^:public loadClasses ^void [this ^IIdentifierRenamer renamer]
+    (let [^{:tag (Map String Inner)} mapInnerClasses (^:diamond HashMap.)
+          ^{:tag (Map String (Set String))} mapNestedClassReferences (^:diamond HashMap.)
+          ^{:tag (Map String (Set String))} mapEnclosingClassReferences (^:diamond HashMap.)
+          ^{:tag (Map String String)} mapNewSimpleNames (^:diamond HashMap.)
+          bDecompileInner (DecompilerContext/getOption "decompile-inner")
+          verifyAnonymousClasses (DecompilerContext/getOption "verify-anonymous-classes")
+          ^:mutable ^Matcher excludedMatcher nil
+          excludedRegex (.toString (DecompilerContext/getProperty "excluded-classes"))]
+      (when-not (.isEmpty excludedRegex)
+        (set! excludedMatcher (.matcher (Pattern/compile excludedRegex) "")))
+      (let [^:mutable ^Matcher includedMatcher nil
+            includedRegex (.toString (DecompilerContext/getProperty "included-classes"))]
+        (when-not (.isEmpty includedRegex)
+          (set! includedMatcher (.matcher (Pattern/compile includedRegex) "")))
+        (let [^{:tag (List StructClass)} ownClasses (.getOwnClasses (.-context this))
+              ^{:tag (List StructClass)} classes (^:diamond ArrayList.)
+              ^{:tag (Set String)} names (^:diamond LinkedHashSet.)]
+          (for-each [^StructClass cl ownClasses]
+            (if (.add names (.-qualifiedName cl))
+                (.add classes cl)
+                (.writeMessage (DecompilerContext/getLogger)
+                               (java-str "Skipping processing already existing class: "
+                                         (.-qualifiedName cl))
+                               IAlliinLogger$Severity/ERROR)))
+          (for-each [^StructClass cl classes]
+            (when (and (and (or (nil? excludedMatcher)
+                                (not (.matches (.reset excludedMatcher (.-qualifiedName cl)))))
+                            (or (nil? includedMatcher)
+                                (.matches (.reset includedMatcher (.-qualifiedName cl)))))
+                       (not (.containsKey (.-mapRootClasses this) (.-qualifiedName cl))))
+              (when bDecompileInner
+                (let [inner (cast StructInnerClassesAttribute
+                                  (.getAttribute cl StructGeneralAttribute/ATTRIBUTE_INNER_CLASSES))]
+                  (when (some? inner)
+                    (for-each [^StructInnerClassesAttribute$Entry entry (.getEntries inner)]
+                      (let [innerName (.-innerName entry)
+                            ^:mutable simpleName (.-simpleName entry)
+                            savedName (cast String (.get mapNewSimpleNames innerName))]
+                        (if (nil? savedName)
+                            (when (and (and (some? simpleName) (some? renamer))
+                                       (.toBeRenamed
+                                         renamer
+                                         IIdentifierRenamer$Type/ELEMENT_CLASS
+                                         simpleName
+                                         nil
+                                         nil))
+                              (set! simpleName (.getNextClassName renamer innerName simpleName))
+                              (.put mapNewSimpleNames innerName simpleName))
+                            (set! simpleName savedName))
+                        (let [rec (Inner.)]
+                          (set! (.-simpleName rec) simpleName)
+                          (set! (.-type rec)
+                                (cond
+                                  (== (.-simpleNameIdx entry) 0)
+                                    ClassesProcessor$ClassNode$Type/ANONYMOUS
+                                  (== (.-outerNameIdx entry) 0)
+                                    ClassesProcessor$ClassNode$Type/LOCAL
+                                  :else ClassesProcessor$ClassNode$Type/MEMBER))
+                          (set! (.-accessFlags rec) (.-accessFlags entry))
+                          (set! (.-source rec) (.-qualifiedName cl))
+                          (if (nil? (.-enclosingName entry))
+                              (let [in (.getClass (.-context this) (.-innerName entry))]
+                                (when (some? in)
+                                  (let [attr (cast
+                                               StructEnclosingMethodAttribute
+                                               (.getAttribute
+                                                 in
+                                                 StructGeneralAttribute/ATTRIBUTE_ENCLOSING_METHOD))]
+                                    (when (some? attr)
+                                      (set! (.-enclosingName rec) (.getClassName attr))))))
+                              (set! (.-enclosingName rec) (.-enclosingName entry)))
+                          (cond
+                            (nil? (.-innerName entry))
+                              (set! (.-type rec) ClassesProcessor$ClassNode$Type/MEMBER)
+                            (nil? (.-simpleName entry))
+                              (set! (.-type rec) ClassesProcessor$ClassNode$Type/ANONYMOUS)
+                            :else
+                              (let [in (.getClass (.-context this) (.-innerName entry))]
+                                (if (nil? in)
+                                    (set! (.-type rec) ClassesProcessor$ClassNode$Type/MEMBER)
+                                    (let [attr (cast
+                                                 StructEnclosingMethodAttribute
+                                                 (.getAttribute
+                                                   in
+                                                   StructGeneralAttribute/ATTRIBUTE_ENCLOSING_METHOD))]
+                                      (if (or (nil? attr) (nil? (.getMethodName attr)))
+                                          (set! (.-type rec) ClassesProcessor$ClassNode$Type/MEMBER)
+                                          (set! (.-type rec) ClassesProcessor$ClassNode$Type/LOCAL))))))
+                          (let [^String enclClassName (if (not (== (.-outerNameIdx entry) 0))
+                                                          (.-enclosingName entry)
+                                                          (.-qualifiedName cl))]
+                            (when (and (and (some? enclClassName)
+                                            (not (.equals innerName enclClassName)))
+                                       (or (or (not
+                                                 (DecompilerContext/getOption
+                                                   "validate-inner-classes-names"))
+                                               (not
+                                                 (identical?
+                                                   (.-type rec)
+                                                   ClassesProcessor$ClassNode$Type/MEMBER)))
+                                           (.equals
+                                             innerName
+                                             (java-str enclClassName "$" (.-simpleName entry)))))
+                              (let [enclosingClass (.getClass (.-context this) enclClassName)]
+                                (when (and (some? enclosingClass) (.isOwn enclosingClass))
+                                  (let [existingRec (cast Inner (.get mapInnerClasses innerName))]
+                                    (if (nil? existingRec)
+                                        (.put mapInnerClasses innerName rec)
+                                        (when-not (Inner/equal existingRec rec)
+                                          (let [^int oldPriority (if (.equals
+                                                                       (.-source existingRec)
+                                                                       innerName)
+                                                                     1
+                                                                     ^:parens (if (.equals
+                                                                                    (.-source
+                                                                                      existingRec)
+                                                                                    enclClassName)
+                                                                                  2
+                                                                                  3))
+                                                ^int newPriority (if (.equals
+                                                                       (.-source rec)
+                                                                       innerName)
+                                                                     1
+                                                                     ^:parens (if (.equals
+                                                                                    (.-source rec)
+                                                                                    enclClassName)
+                                                                                  2
+                                                                                  3))]
+                                            (when (DecompilerContext/getOption
+                                                    "warn-inconsistent-inner-attributes")
+                                              (let [message (java-str
+                                                              "Inconsistent inner class entries for "
+                                                              innerName
+                                                              "!")]
+                                                (.writeMessage
+                                                  (DecompilerContext/getLogger)
+                                                  message
+                                                  IAlliinLogger$Severity/WARN)
+                                                (.writeMessage
+                                                  (DecompilerContext/getLogger)
+                                                  (java-str
+                                                    "  "
+                                                    (.-source existingRec)
+                                                    ": "
+                                                    existingRec)
+                                                  IAlliinLogger$Severity/WARN)
+                                                (.writeMessage
+                                                  (DecompilerContext/getLogger)
+                                                  (java-str "  " (.-source rec) ": " rec)
+                                                  IAlliinLogger$Severity/WARN)
+                                                (when (< newPriority oldPriority)
+                                                  (.writeMessage
+                                                    (DecompilerContext/getLogger)
+                                                    (java-str
+                                                      "Changing mapping to "
+                                                      innerName
+                                                      " -> "
+                                                      rec)
+                                                    IAlliinLogger$Severity/WARN))))
+                                            (when (< newPriority oldPriority)
+                                              (.put mapInnerClasses innerName rec)))))
+                                    (.add (cast Set
+                                                (.computeIfAbsent
+                                                  mapNestedClassReferences
+                                                  enclClassName
+                                                  (lambda Function ^Set [^String k]
+                                                    (^:diamond HashSet.))))
+                                          innerName)
+                                    (.add (cast Set
+                                                (.computeIfAbsent
+                                                  mapEnclosingClassReferences
+                                                  innerName
+                                                  (lambda Function ^Set [^String k]
+                                                    (^:diamond HashSet.))))
+                                          enclClassName))))))))))))
+              (when (.isWhitelisted this (.-qualifiedName cl))
+                (let [node (ClassNode. ClassesProcessor$ClassNode$Type/ROOT cl)]
+                  (set! (.-access node) (.getAccessFlags cl))
+                  (.put (.-mapRootClasses this) (.-qualifiedName cl) node)))))
+          (when bDecompileInner
+            (for-each [^{:tag (Map$Entry String ClassNode)} ent (.entrySet (.-mapRootClasses this))]
+              (when-not (.containsKey mapInnerClasses (.getKey ent))
+                (let [^{:tag (Set String)} setVisited (^:diamond HashSet.)
+                      ^{:tag (LinkedList String)} stack (^:diamond LinkedList.)]
+                  (.add stack (cast String (.getKey ent)))
+                  (.add setVisited (cast String (.getKey ent)))
+                  (while (not (.isEmpty stack))
+                    (let [superClass (cast String (.removeFirst stack))
+                          superNode (cast ClassNode (.get (.-mapRootClasses this) superClass))
+                          ^{:tag (Set String)} setNestedClasses (cast
+                                                                  Set
+                                                                  (.get
+                                                                    mapNestedClassReferences
+                                                                    superClass))]
+                      (when (some? setNestedClasses)
+                        (let [scl (.-classStruct superNode)
+                              inner (cast StructInnerClassesAttribute
+                                          (.getAttribute
+                                            scl
+                                            StructGeneralAttribute/ATTRIBUTE_INNER_CLASSES))]
+                          (when (or (nil? inner) (.isEmpty (.getEntries inner)))
+                            (.writeMessage (DecompilerContext/getLogger)
+                                           (java-str superClass " does not contain inner classes!")
+                                           IAlliinLogger$Severity/WARN)
+                            (continue))
+                          (for-each [^StructInnerClassesAttribute$Entry entry (.getEntries inner)]
+                            (let [nestedClass (.-innerName entry)]
+                              (when (.contains setNestedClasses nestedClass)
+                                (let [rec (cast Inner (.get mapInnerClasses nestedClass))]
+                                  (when (and (.equals (.-qualifiedName scl) (.-enclosingName rec))
+                                             (.add setVisited nestedClass))
+                                    (let [nestedNode (cast
+                                                       ClassNode
+                                                       (.get (.-mapRootClasses this) nestedClass))]
+                                      (if (nil? nestedNode)
+                                          (.writeMessage
+                                            (DecompilerContext/getLogger)
+                                            (java-str "Nested class " nestedClass " missing!")
+                                            IAlliinLogger$Severity/WARN)
+                                          (do
+                                            (set! (.-simpleName nestedNode) (.-simpleName rec))
+                                            (set! (.-type nestedNode) (.-type rec))
+                                            (when (identical?
+                                                    (.-type nestedNode)
+                                                    ClassesProcessor$ClassNode$Type/ANONYMOUS)
+                                              (set! (.-enclosingMethod nestedNode) nil))
+                                            (set! (.-access nestedNode) (.-accessFlags rec))
+                                            (when (and
+                                                    (and
+                                                      verifyAnonymousClasses
+                                                      (identical?
+                                                        (.-type nestedNode)
+                                                        ClassesProcessor$ClassNode$Type/ANONYMOUS))
+                                                    (not
+                                                      (ClassesProcessor/isAnonymous
+                                                        (.-classStruct nestedNode)
+                                                        scl)))
+                                              (set!
+                                                (.-type nestedNode)
+                                                ClassesProcessor$ClassNode$Type/LOCAL))
+                                            (cond
+                                              (identical?
+                                                (.-type nestedNode)
+                                                ClassesProcessor$ClassNode$Type/ANONYMOUS)
+                                                (let [cl (.-classStruct nestedNode)]
+                                                  (set!
+                                                    (.-access nestedNode)
+                                                    (bit-and-int (.-access nestedNode) -9))
+                                                  (let [interfaces (.getInterfaces cl)]
+                                                    (if (> (alength interfaces) 0)
+                                                        (set!
+                                                          (.-anonymousClassType nestedNode)
+                                                          (VarType. (.getInterface cl 0) true))
+                                                        (set!
+                                                          (.-anonymousClassType nestedNode)
+                                                          (VarType.
+                                                            (.getString (.-superClass cl))
+                                                            true)))))
+                                              (identical?
+                                                (.-type nestedNode)
+                                                ClassesProcessor$ClassNode$Type/LOCAL)
+                                                (let [^:mutable ^int allowedFlags 1040]
+                                                  (when (.hasLocalEnumsAndInterfaces
+                                                          (.getVersion scl))
+                                                    (set!
+                                                      allowedFlags
+                                                      (bit-or-int allowedFlags 16896))
+                                                    (when-not (==
+                                                                (bit-and-int
+                                                                  (.-access nestedNode)
+                                                                  CodeConstants/ACC_ENUM)
+                                                                0)
+                                                      (set!
+                                                        allowedFlags
+                                                        (bit-or-int allowedFlags 8))))
+                                                  (set!
+                                                    (.-access nestedNode)
+                                                    (bit-and-int (.-access nestedNode) allowedFlags))))
+                                            (.add (.-nested superNode) nestedNode)
+                                            (set! (.-parent nestedNode) superNode)
+                                            (.addAll
+                                              (.-enclosingClasses nestedNode)
+                                              (cast
+                                                Collection
+                                                (.get mapEnclosingClassReferences nestedClass)))
+                                            (.add stack nestedClass)))))))))))
+                      (Collections/sort (.-nested superNode))))))))))))
+
+  (method ^:private ^:static isAnonymous ^boolean [^StructClass cl ^StructClass enclosingCl]
+    (let [interfaces (.getInterfaces cl)]
+      (cond
+        (> (alength interfaces) 0)
+          (let [hasNonTrivialSuperClass (and (some? (.-superClass cl))
+                                             (not
+                                               (.equals
+                                                 VarType/VARTYPE_OBJECT
+                                                 (VarType. (.getString (.-superClass cl)) true))))]
+            (when (or hasNonTrivialSuperClass (> (alength interfaces) 1))
+              (let [message (java-str "Inconsistent anonymous class definition: '"
+                                      (.-qualifiedName cl)
+                                      "'. Multiple interfaces and/or super class defined.")]
+                (.writeMessage (DecompilerContext/getLogger) message IAlliinLogger$Severity/WARN)
+                (return false))))
+        (nil? (.-superClass cl))
+          (let [message (java-str "Inconsistent anonymous class definition: '"
+                                  (.-qualifiedName cl)
+                                  "'. Neither interface nor super class defined.")]
+            (.writeMessage (DecompilerContext/getLogger) message IAlliinLogger$Severity/WARN)
+            (return false)))
+      (let [pool (.getPool enclosingCl)
+            ^:mutable ^int refCounter 0
+            ^:mutable refNotNew false
+            attribute (cast StructEnclosingMethodAttribute
+                            (.getAttribute cl StructGeneralAttribute/ATTRIBUTE_ENCLOSING_METHOD))
+            ^String enclosingMethod (when (some? attribute) (.getMethodName attribute))]
+        (for-each [^StructMethod mt (.getMethods enclosingCl)]
+          (when (or (nil? enclosingMethod) (.equals enclosingMethod (.getName mt)))
+            (try
+              (.expandData mt enclosingCl)
+              (let [seq (.getInstructionSequence mt)]
+                (when (some? seq)
+                  (for-each [^Instruction instr seq]
+                    (switch (.-opcode instr)
+                      (178 179)
+                        (when (.equals (.-qualifiedName cl)
+                                       (.-classname (.getLinkConstant pool (.operand instr 0))))
+                          (set! refCounter (unchecked-inc-int refCounter))
+                          (set! refNotNew true))
+                      (187 189 197)
+                        (when (.equals (.-qualifiedName cl)
+                                       (.getString (.getPrimitiveConstant pool (.operand instr 0))))
+                          (set! refCounter (unchecked-inc-int refCounter)))
+                      (192 193)
+                        (when (.equals (.-qualifiedName cl)
+                                       (.getString (.getPrimitiveConstant pool (.operand instr 0))))
+                          (set! refCounter (unchecked-inc-int refCounter))
+                          (set! refNotNew true))
+                      nil)))
+                (.releaseResources mt))
+              (catch IOException ex
+                (let [message (java-str
+                                "Could not read method while checking anonymous class definition: '"
+                                (.-qualifiedName enclosingCl)
+                                "', '"
+                                (InterpreterUtil/makeUniqueKey (.getName mt) (.getDescriptor mt))
+                                "'")]
+                  (.writeMessage (DecompilerContext/getLogger) message IAlliinLogger$Severity/WARN)
+                  (return false))))
+            (when (or (> refCounter 1) refNotNew)
+              (let [message (java-str "Inconsistent references to the class '"
+                                      (.-qualifiedName cl)
+                                      "' which is supposed to be anonymous")]
+                (.writeMessage (DecompilerContext/getLogger) message IAlliinLogger$Severity/WARN)
+                (return false)))))
+        true)))
+
+  (method ^:public processClass :throws [IOException] ^void [this ^StructClass cl]
+    (let [root (cast ClassNode (.get (.-mapRootClasses this) (.-qualifiedName cl)))]
+      (when (identical? (.-type root) ClassesProcessor$ClassNode$Type/ROOT)
+        (let [packageInfo (and (.isSynthetic cl) (.equals "package-info" (.-simpleName root)))
+              moduleInfo (and (.hasModifier cl 32768)
+                              (.hasAttribute cl StructGeneralAttribute/ATTRIBUTE_MODULE))]
+          (.startProcessingClass (DecompilerContext/getLogger) (.-qualifiedName cl))
+          (let [importCollector (ImportCollector. root)]
+            (DecompilerContext/startClass importCollector)
+            (try
+              (when (and (not packageInfo) (not moduleInfo))
+                (.runClassPasses
+                  (.getPluginContext (.-structContext (DecompilerContext/getCurrentContext)))
+                  ClassPassLocation/BEFORE_PROCESSING
+                  root)
+                (.processClass (LambdaProcessor.) root)
+                (ClassesProcessor/addClassNameToImport root importCollector)
+                (let [spec (.getLanguageSpec (PluginContext/getCurrentContext) cl)]
+                  (ClassesProcessor/initWrappers root spec)
+                  (if (nil? spec)
+                      (do
+                        (.processClass (NestedClassProcessor.) root root)
+                        (.propagateMemberAccess (NestedMemberAccess.) root))
+                      (.run (.-rootProcessor spec) root))
+                  (.runClassPasses
+                    (.getPluginContext (.-structContext (DecompilerContext/getCurrentContext)))
+                    ClassPassLocation/AFTER_PROCESSING
+                    root)))
+              (catch CancelationManager$CanceledException e (throw e))
+              (catch Exception e (throw (RuntimeException. e)))
+              (finally (.endProcessingClass (DecompilerContext/getLogger)))))))))
+
+  (method ^:public writeClass :throws [IOException] ^void [this ^StructClass cl ^TextBuffer buffer]
+    (let [root (cast ClassNode (.get (.-mapRootClasses this) (.-qualifiedName cl)))]
+      (when (identical? (.-type root) ClassesProcessor$ClassNode$Type/ROOT)
+        (let [packageInfo (and (.isSynthetic cl) (.equals "package-info" (.-simpleName root)))
+              moduleInfo (and (.hasModifier cl 32768)
+                              (.hasAttribute cl StructGeneralAttribute/ATTRIBUTE_MODULE))]
+          (.startReadingClass (DecompilerContext/getLogger) (.-qualifiedName cl))
+          (try
+            (cond
+              packageInfo
+                (do
+                  (ClassWriter/packageInfoToJava cl buffer)
+                  (.writeImports (DecompilerContext/getImportCollector) buffer false))
+              moduleInfo
+                (let [moduleBuffer (TextBuffer. 16384)]
+                  (ClassWriter/moduleInfoToJava cl moduleBuffer)
+                  (.writeImports (DecompilerContext/getImportCollector) buffer true)
+                  (.append buffer moduleBuffer))
+              :else
+                (let [spec (.getLanguageSpec (PluginContext/getCurrentContext) cl)
+                      classBuffer (TextBuffer. 16384)
+                      ^StatementWriter writer (if (some? spec)
+                                                  (.-writer spec)
+                                                  ^StatementWriter (ClassWriter.))]
+                  (.runClassPasses
+                    (.getPluginContext (.-structContext (DecompilerContext/getCurrentContext)))
+                    ClassPassLocation/BEFORE_WRITING
+                    root)
+                  (.writeClass writer root classBuffer 0)
+                  (.reformat classBuffer)
+                  (.forEach
+                    (.getTracers classBuffer)
+                    (lambda BiConsumer ^void [^Pair classAndMethod ^BytecodeMappingTracer tracer]
+                      (let [clazz (.getClass (DecompilerContext/getStructContext)
+                                             (cast String (.-a classAndMethod)))]
+                        (when (some? clazz)
+                          (let [method (.getMethod clazz (cast String (.-b classAndMethod)))]
+                            (when (some? method)
+                              (let [lineNumberTable (cast
+                                                      StructLineNumberTableAttribute
+                                                      (.getAttribute
+                                                        method
+                                                        StructGeneralAttribute/ATTRIBUTE_LINE_NUMBER_TABLE))]
+                                (.setLineNumberTable tracer lineNumberTable)
+                                (.addTracer (DecompilerContext/getBytecodeSourceMapper)
+                                            (cast String (.-a classAndMethod))
+                                            (cast String (.-b classAndMethod))
+                                            tracer))))))))
+                  (.writeClassHeader writer cl buffer (DecompilerContext/getImportCollector))
+                  (let [offsetLines (.countLines buffer)]
+                    (.append buffer classBuffer)
+                    (when (DecompilerContext/getOption "bytecode-source-mapping")
+                      (let [mapper (DecompilerContext/getBytecodeSourceMapper)]
+                        (.addTotalOffset mapper offsetLines)
+                        (when (DecompilerContext/getOption "__dump_original_lines__")
+                          (.dumpOriginalLineNumbers buffer (.getOriginalLinesMapping mapper)))
+                        (when (DecompilerContext/getOption "__unit_test_mode__")
+                          (.appendLineSeparator buffer)
+                          (.dumpMapping mapper buffer true)))))))
+            (catch CancelationManager$CanceledException e (throw e))
+            (finally
+              (ClassesProcessor/destroyWrappers root)
+              (.endReadingClass (DecompilerContext/getLogger))))))))
+
+  (method ^:private ^:static initWrappers ^void [^ClassNode node ^LanguageSpec spec]
+    (when-not (identical? (.-type node) ClassesProcessor$ClassNode$Type/LAMBDA)
+      (let [^{:tag (List ClassNode)} nestedCopy (^:diamond ArrayList. (.-nested node))]
+        (for-each [^ClassNode nd (.-nested node)]
+          (when (ClassesProcessor/shouldInitEarly nd)
+            (ClassesProcessor/initWrappers nd spec)
+            (.remove nestedCopy nd)))
+        (let [wrapper (ClassWrapper. node)]
+          (.init wrapper spec)
+          (set! (.-wrapper node) wrapper)
+          (for-each [^ClassNode nd nestedCopy] (ClassesProcessor/initWrappers nd spec))))))
+
+  (method ^:private ^:static shouldInitEarly ^boolean [^ClassNode node]
+    (if (and (and (.hasModifier (.-classStruct node) 4096)
+                  (== (.size (.getMethods (.-classStruct node))) 1))
+             (.equals (.getName (cast StructMethod (.get (.getMethods (.-classStruct node)) 0)))
+                      "<clinit>"))
+        (.allMatch (.stream (.getFields (.-classStruct node)))
+                   (lambda Predicate ^boolean [^StructField stField]
+                     (and (or (.equals (.getDescriptor stField) "[I")
+                              (.equals (.getDescriptor stField) "Z"))
+                          (.hasModifier stField 4120))))
+        false))
+
+  (method ^:private ^:static addClassNameToImport ^void [^ClassNode node ^ImportCollector imp]
+    (when (and (some? (.-simpleName node)) (> (.length (.-simpleName node)) 0))
+      (.getShortName imp
+                     ^String (if (identical? (.-type node) ClassesProcessor$ClassNode$Type/ROOT)
+                                 (.-qualifiedName (.-classStruct node))
+                                 (.-simpleName node))
+                     false))
+    (for-each [^ClassNode nd (.-nested node)] (ClassesProcessor/addClassNameToImport nd imp)))
+
+  (method ^:private ^:static destroyWrappers ^void [^ClassNode node]
+    (set! (.-wrapper node) nil)
+    (.releaseResources (.-classStruct node))
+    (.forEach (.getMethods (.-classStruct node))
+              (lambda Consumer ^void [^StructMethod m] (.clearVariableNamer m))))
+
+  (method ^:public getMapRootClasses ^{:tag (Map String ClassNode)} [this]
+    (.-mapRootClasses this))
+
+  (defclass ^:public ^:static ClassNode
+    :implements [(Comparable ClassNode)]
+
+    (field ^:public ^Type type)
+
+    (field ^:public ^int access)
+
+    (field ^:public ^String simpleName)
+
+    (field ^:public ^:final ^StructClass classStruct)
+
+    (field ^:private ^ClassWrapper wrapper)
+
+    (field ^:public ^String enclosingMethod)
+
+    (field ^:public ^InvocationExprent superInvocation)
+
+    (field ^:public ^:final ^{:tag (Map String VarVersionPair)} mapFieldsToVars
+      (^:diamond HashMap.))
+
+    (field ^:public ^VarType anonymousClassType)
+
+    (field ^:public ^:final ^{:tag (List ClassNode)} nested (^:diamond ArrayList.))
+
+    (field ^:public ^:final ^{:tag (Set String)} enclosingClasses (^:diamond HashSet.))
+
+    (field ^:public ^ClassNode parent)
+
+    (field ^:public ^LambdaInformation lambdaInformation)
+
+    (constructor ^:public [this ^String content_class_name ^String content_method_name
+                           ^String content_method_descriptor ^int content_method_invocation_type
+                           ^String lambda_class_name ^String lambda_method_name
+                           ^String lambda_method_descriptor ^StructClass classStruct]
+      (set! (.-type this) Type/LAMBDA)
+      (set! (.-classStruct this) classStruct)
+      (set! (.-lambdaInformation this) (LambdaInformation.))
+      (set! (.-method_name (.-lambdaInformation this)) lambda_method_name)
+      (set! (.-method_descriptor (.-lambdaInformation this)) lambda_method_descriptor)
+      (set! (.-content_class_name (.-lambdaInformation this)) content_class_name)
+      (set! (.-content_method_name (.-lambdaInformation this)) content_method_name)
+      (set! (.-content_method_descriptor (.-lambdaInformation this)) content_method_descriptor)
+      (set! (.-content_method_invocation_type (.-lambdaInformation this))
+            content_method_invocation_type)
+      (set!
+        (.-content_method_key (.-lambdaInformation this))
+        (InterpreterUtil/makeUniqueKey (.-content_method_name (.-lambdaInformation this))
+                                       (.-content_method_descriptor (.-lambdaInformation this))))
+      (set! (.-anonymousClassType this) (VarType. lambda_class_name true))
+      (let [^:mutable is_method_reference (not (.equals
+                                                 (.-qualifiedName classStruct)
+                                                 content_class_name))]
+        (when-not is_method_reference
+          (let [mt (.getMethod classStruct content_method_name content_method_descriptor)]
+            (set! is_method_reference (not (.isSynthetic mt)))))
+        (set! (.-is_method_reference (.-lambdaInformation this)) is_method_reference)
+        (set! (.-is_content_method_static (.-lambdaInformation this))
+              (== (.-content_method_invocation_type (.-lambdaInformation this)) 6))))
+
+    (constructor ^:public [this ^Type type ^StructClass classStruct]
+      (set! (.-type this) type)
+      (set! (.-classStruct this) classStruct)
+      (set! (.-simpleName this)
+            (.substring (.-qualifiedName classStruct)
+                        (unchecked-add-int (.lastIndexOf (.-qualifiedName classStruct) 47) 1)))
+      (let [enclosingMethodAttr (cast StructEnclosingMethodAttribute
+                                      (.getAttribute
+                                        classStruct
+                                        StructGeneralAttribute/ATTRIBUTE_ENCLOSING_METHOD))]
+        (when (some? enclosingMethodAttr)
+          (let [name (.getMethodName enclosingMethodAttr)
+                desc (.getMethodDescriptor enclosingMethodAttr)]
+            (when (and (some? name) (some? desc))
+              (set! (.-enclosingMethod this) (InterpreterUtil/makeUniqueKey name desc)))))))
+
+    (method ^:public hasModifier ^boolean [this ^int modifier]
+      (== (bit-and-int (.-access this) modifier) modifier))
+
+    (method ^:public getClassNode ^ClassNode [this ^String qualifiedName]
+      (for-each [^ClassNode node (.-nested this)]
+        (when (.equals qualifiedName (.-qualifiedName (.-classStruct node))) (return node)))
+      nil)
+
+    (method ^:public getWrapper ^ClassWrapper [this]
+      (let [^:mutable node this]
+        (while (identical? (.-type node) Type/LAMBDA) (set! node (.-parent node)))
+        (.-wrapper node)))
+
+    (method ^:public getAllNested ^{:tag (Set ClassNode)} [this]
+      (let [^{:tag (Set ClassNode)} nested (^:diamond LinkedHashSet. (.-nested this))]
+        (for-each [^ClassNode child (.-nested this)] (.addAll nested (.getAllNested child)))
+        nested))
+
+    (method ^:public compareTo ^int [this ^ClassNode o]
+      (.compareTo (.-qualifiedName (.-classStruct this)) (.-qualifiedName (.-classStruct o))))
+
+    (method ^:public toString ^String [this]
+      (java-str (.-type this) " class " (.-qualifiedName (.-classStruct this))))
+
+    (defclass ^:public ^:static LambdaInformation
+      (field ^:public ^String method_name)
+
+      (field ^:public ^String method_descriptor)
+
+      (field ^:public ^String content_class_name)
+
+      (field ^:public ^String content_method_name)
+
+      (field ^:public ^String content_method_descriptor)
+
+      (field ^:public ^int content_method_invocation_type)
+
+      (field ^:public ^String content_method_key)
+
+      (field ^:public ^boolean is_method_reference)
+
+      (field ^:public ^boolean is_content_method_static))
+
+    (defclass ^:public ^:enum Type
+      (constants ROOT MEMBER ANONYMOUS LOCAL LAMBDA)))
+
+  (defclass ^:private ^:static Inner
+    (field ^:private ^String simpleName)
+
+    (field ^:private ^ClassesProcessor$ClassNode$Type type)
+
+    (field ^:private ^int accessFlags)
+
+    (field ^:private ^String source)
+
+    (field ^:private ^String enclosingName)
+
+    (method ^:private ^:static equal ^boolean [^Inner o1 ^Inner o2]
+      (and (and (and (identical? (.-type o1) (.-type o2))
+                     (== (.-accessFlags o1) (.-accessFlags o2)))
+                (InterpreterUtil/equalObjects (.-simpleName o1) (.-simpleName o2)))
+           (InterpreterUtil/equalObjects (.-enclosingName o1) (.-enclosingName o2))))
+
+    (method ^:public toString ^String [this]
+      (java-str (.-simpleName this)
+                " "
+                (ClassWriter/getModifiers (.-accessFlags this))
+                " "
+                (.getType this)
+                " of "
+                (.-enclosingName this)))
+
+    (method ^:private getType ^String [this] (String/valueOf (.-type this)))))

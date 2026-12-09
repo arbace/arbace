@@ -1,0 +1,511 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/stats/DoStatement.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.stats)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.main.rels MethodWrapper)
+        '(decompiler.modules.decompiler ExprProcessor ExprProcessor$NullCastType StatEdge)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             Exprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             Pattern
+                                             VarExprent)
+        '(decompiler.struct.gen CodeType VarType)
+        '(decompiler.struct.gen.generics GenericClassDescriptor GenericType)
+        '(decompiler.util TextBuffer)
+        '(java.util ArrayList HashSet List))
+
+(defclass ^:public DoStatement
+  :extends Statement
+
+  (field ^:private ^Type looptype)
+
+  (field ^:private ^:final ^{:tag (List Exprent)} initExprent (^:diamond ArrayList.))
+
+  (field ^:private ^:final ^{:tag (List Exprent)} scopedDeclarations (^:diamond ArrayList.))
+
+  (field ^:private ^boolean hoistedDeclarations)
+
+  (field ^:private ^:final ^{:tag (List Exprent)} pendingScoped (^:diamond ArrayList.))
+
+  (field ^:private ^int pendingInitPosition)
+
+  (field ^:private ^int initPosition)
+
+  (field ^:private ^:final ^{:tag (List Exprent)} conditionExprent (^:diamond ArrayList.))
+
+  (field ^:private ^:final ^{:tag (List Exprent)} incExprent (^:diamond ArrayList.))
+
+  (field ^:private ^boolean elementCast)
+
+  (field ^:private ^int backEdgeOffset -1)
+
+  (field ^:private ^boolean straightBackEdge)
+
+  (field ^:private ^boolean pinnedExit)
+
+  (field ^:private ^boolean pinnedBreakExit)
+
+  (constructor ^:protected [this]
+    (super. Statement$StatementType/DO)
+    (set! (.-looptype this) Type/INFINITE)
+    (.add (.-initExprent this) nil)
+    (.add (.-conditionExprent this) nil)
+    (.add (.-incExprent this) nil))
+
+  (constructor ^:protected [this ^Statement head]
+    (this.)
+    (set! (.-first this) head)
+    (.addWithKey (.-stats this) (.-first this) (Integer/valueOf (.-id (.-first this)))))
+
+  (method ^:public ^:static wrapAsLoop ^DoStatement [^Statement head]
+    (DoStatement. head))
+
+  (method ^:public ^:static isHead ^Statement [^Statement head]
+    (when (and (identical? (.getLastBasicType head) Statement$LastBasicType/GENERAL)
+               (not (.isMonitorEnter head)))
+      (let [^:mutable ^StatEdge edge nil
+            ^{:tag (List StatEdge)} lstSuccs (.getSuccessorEdges head Statement/STATEDGE_DIRECT_ALL)]
+        (when-not (.isEmpty lstSuccs) (set! edge (cast StatEdge (.get lstSuccs 0))))
+        (when (and (and (some? edge) (== (.getType edge) 1))
+                   (identical? (.getDestination edge) head))
+          (return (DoStatement. head)))
+        (when (and (and (not (instance? DoStatement head))
+                        (or (nil? edge) (not (== (.getType edge) 1))))
+                   (.contains (.getContinueSet head) (.getBasichead head)))
+          (return (DoStatement. head)))))
+    nil)
+
+  (method ^:public buildContinueSet ^{:tag (HashSet Statement)} [this]
+    (.buildContinueSet super)
+    (.remove (.-continueSet this) (.getBasichead (.-first this)))
+    (.-continueSet this))
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (let [buf (TextBuffer.)]
+      (.append buf (ExprProcessor/listToJava (.-varDefinitions this) indent))
+      (let [hoisted (and (and (identical? (.-looptype this) Type/INFINITE)
+                              (.-hoistedDeclarations this))
+                         (not (.isEmpty (.-scopedDeclarations this))))]
+        (when hoisted
+          (.appendIndent buf indent)
+          (.appendScopedDeclarations this buf indent)
+          (.appendLineSeparator (.append buf ";")))
+        (when (.isLabeled this)
+          (.appendLineSeparator
+            (.append (.append (.append (.appendIndent buf indent) "label") (.-id this)) ":")))
+        (switch (.-looptype this)
+          INFINITE
+            (do
+              (if (or (.isEmpty (.-scopedDeclarations this)) hoisted)
+                  (.appendLineSeparator (.append (.appendIndent buf indent) "while (true) {"))
+                  (do
+                    (.append (.appendIndent buf indent) "for (")
+                    (.appendScopedDeclarations this buf indent)
+                    (.appendLineSeparator (.append buf ";;) {"))))
+              (.append buf
+                       (ExprProcessor/jmpWrapper (.-first this) (unchecked-add-int indent 1) false))
+              (.appendLineSeparator (.append (.appendIndent buf indent) "}")))
+          DO_WHILE
+            (do
+              (.appendLineSeparator (.append (.appendIndent buf indent) "do {"))
+              (.append buf
+                       (ExprProcessor/jmpWrapper (.-first this) (unchecked-add-int indent 1) false))
+              (.append (.appendIndent buf indent) "} while (")
+              (.pushNewlineGroup buf indent 1)
+              (.appendPossibleNewline buf)
+              (.append buf (.toJava (cast Exprent (.get (.-conditionExprent this) 0)) indent))
+              (.appendPossibleNewline buf "" true)
+              (.popNewlineGroup buf)
+              (.appendLineSeparator (.append buf ");")))
+          WHILE
+            (do
+              (if (.isEmpty (.-scopedDeclarations this))
+                  (.append (.appendIndent buf indent) "while (")
+                  (do
+                    (.append (.appendIndent buf indent) "for (")
+                    (.appendScopedDeclarations this buf indent)
+                    (.append buf "; ")))
+              (.pushNewlineGroup buf indent 1)
+              (.appendPossibleNewline buf)
+              (.append buf (.toJava (cast Exprent (.get (.-conditionExprent this) 0)) indent))
+              (.appendPossibleNewline buf "" true)
+              (.popNewlineGroup buf)
+              (.appendLineSeparator
+                (.append buf ^String (if (.isEmpty (.-scopedDeclarations this)) ") {" ";) {")))
+              (.append buf
+                       (ExprProcessor/jmpWrapper (.-first this) (unchecked-add-int indent 1) false))
+              (.appendLineSeparator (.append (.appendIndent buf indent) "}")))
+          FOR
+            (do
+              (.appendIndent buf indent)
+              (.pushNewlineGroup buf indent 1)
+              (.append buf "for (")
+              (if (.isEmpty (.-scopedDeclarations this))
+                  (when (some? (.get (.-initExprent this) 0))
+                    (.append buf (.toJava (cast Exprent (.get (.-initExprent this) 0)) indent)))
+                  (let [^{:tag (List Exprent)} declarations (^:diamond ArrayList.
+                                                              (.-scopedDeclarations this))]
+                    (when (some? (.get (.-initExprent this) 0))
+                      (.add declarations
+                            (.-initPosition this)
+                            (cast Exprent (.get (.-initExprent this) 0))))
+                    (DoStatement/appendDeclarations buf indent declarations)))
+              (.appendPossibleNewline (.append buf ";") " ")
+              (when (some? (.get (.-conditionExprent this) 0))
+                (.append buf (.toJava (cast Exprent (.get (.-conditionExprent this) 0)) indent)))
+              (.appendPossibleNewline (.append buf ";") " ")
+              (loop [^int i 0]
+                (when (< i (.size (.-incExprent this)))
+                  (when (> i 0) (.append buf ", "))
+                  (.append buf (.toJava (cast Exprent (.get (.-incExprent this) i)) indent))
+                  (recur (unchecked-inc-int i))))
+              (.appendPossibleNewline buf "" true)
+              (.popNewlineGroup buf)
+              (.appendLineSeparator (.append buf ") {"))
+              (.append buf
+                       (ExprProcessor/jmpWrapper (.-first this) (unchecked-add-int indent 1) false))
+              (.appendLineSeparator (.append (.appendIndent buf indent) "}")))
+          FOR_EACH
+            (do
+              (DoStatement/inferForEachVarType (cast Exprent (.get (.-initExprent this) 0))
+                                               (cast Exprent (.get (.-incExprent this) 0))
+                                               (.-elementCast this))
+              (.append (.append (.appendIndent buf indent) "for (")
+                       (.toJava (cast Exprent (.get (.-initExprent this) 0)) indent))
+              (.getInferredExprType (cast Exprent (.get (.-incExprent this) 0)) nil)
+              (.appendLineSeparator
+                (.append (.append (.append buf " : ")
+                                  (DoStatement/forEachIterable
+                                    (cast Exprent (.get (.-initExprent this) 0))
+                                    (cast Exprent (.get (.-incExprent this) 0))
+                                    indent))
+                         ") {"))
+              (.append buf
+                       (ExprProcessor/jmpWrapper (.-first this) (unchecked-add-int indent 1) true))
+              (.appendLineSeparator (.append (.appendIndent buf indent) "}"))))
+        buf)))
+
+  (method ^:private ^:static forEachIterable ^TextBuffer [^Exprent init ^Exprent iterable
+                                                          ^int indent]
+    (let [^VarType declared (when (some? init) (.getInferredExprType init nil))
+          iterated (.getInferredExprType iterable nil)]
+      (when (and (and (and (and (some? declared) (some? iterated)) (== (.-arrayDim iterated) 0))
+                      (.isGeneric iterated))
+                 (not (DoStatement/elementFits iterated declared)))
+        (let [target (DoStatement/iterableOf (cast GenericType iterated) declared)]
+          (when (some? target)
+            (let [casted (TextBuffer.)]
+              (ExprProcessor/getCastedExprent iterable
+                                              target
+                                              casted
+                                              indent
+                                              ExprProcessor$NullCastType/DONT_CAST_AT_ALL
+                                              true
+                                              false
+                                              false)
+              (return casted)))))
+      (if (and (and (some? declared) (some? iterated))
+               (DoStatement/rawIterableCast iterable iterated declared))
+          (let [^{:tag (List VarType)} arguments (^:diamond ArrayList.)]
+            (.add arguments declared)
+            (let [casted (TextBuffer.)]
+              (ExprProcessor/getCastedExprent iterable
+                                              (GenericType.
+                                                (.-type iterated)
+                                                0
+                                                (.-value iterated)
+                                                nil
+                                                arguments
+                                                4)
+                                              casted
+                                              indent
+                                              ExprProcessor$NullCastType/DONT_CAST_AT_ALL
+                                              true
+                                              false
+                                              false)
+              casted))
+          (.toJava iterable indent))))
+
+  (method ^:private ^:static rawIterableCast ^boolean [^Exprent iterable ^VarType iterated
+                                                       ^VarType declared]
+    (arbace.core/cond
+      (or (or (.isGeneric iterated) (not (== (.-arrayDim iterated) 0)))
+          (not (identical? (.-type iterated) CodeType/OBJECT)))
+      false
+      (or (or (not (== (.-arrayDim declared) 0))
+              (not (identical? (.-type declared) CodeType/OBJECT)))
+          (.equals "java/lang/Object" (.-value declared)))
+      false
+      :else
+      (if-instance [^FunctionExprent cast iterable]
+        (if (not (identical? (.getFuncType cast) FunctionExprent$FunctionType/CAST))
+            false
+            (let [cls (.getClass (DecompilerContext/getStructContext) (.-value iterated))
+                  ^GenericClassDescriptor signature (when (some? cls) (.getSignature cls))]
+              (and (some? signature) (== (.size (.-fparameters signature)) 1))))
+        false)))
+
+  (method ^:private ^:static elementFits ^boolean [^VarType iterated ^VarType declared]
+    (let [^{:tag (List VarType)} arguments (.getArguments (cast GenericType iterated))]
+      (if (not (== (.size arguments) 1))
+          true
+          (let [element (cast VarType (.get arguments 0))]
+            (arbace.core/cond (nil? element)
+                              (let [bound (DoStatement/wildcardBound iterated)]
+                                (and (and (and (== (.-arrayDim bound) (.-arrayDim declared))
+                                               (identical? (.-type bound) CodeType/OBJECT))
+                                          (identical? (.-type declared) CodeType/OBJECT))
+                                     (.instanceOf
+                                       (DecompilerContext/getStructContext)
+                                       (.-value bound)
+                                       (.-value declared))))
+                              (or (or (not (== (.-arrayDim element) (.-arrayDim declared)))
+                                      (not (identical? (.-type element) CodeType/OBJECT)))
+                                  (not (identical? (.-type declared) CodeType/OBJECT)))
+                              true
+                              :else
+                              (if-instance [^GenericType generic element]
+                                (if (not (== (.getWildcard generic) 4))
+                                    (or (.equals "java/lang/Object" (.-value declared))
+                                        (and (== (.getWildcard generic) 1)
+                                             (.instanceOf
+                                               (DecompilerContext/getStructContext)
+                                               (.-value element)
+                                               (.-value declared))))
+                                    (.instanceOf
+                                      (DecompilerContext/getStructContext)
+                                      (.-value element)
+                                      (.-value declared)))
+                                (.instanceOf (DecompilerContext/getStructContext)
+                                             (.-value element)
+                                             (.-value declared))))))))
+
+  (method ^:private ^:static wildcardBound ^VarType [^VarType iterated]
+    (let [cls (.getClass (DecompilerContext/getStructContext) (.-value iterated))
+          ^GenericClassDescriptor signature (when (some? cls) (.getSignature cls))]
+      (if (or (or (nil? signature) (not (== (.size (.-fparameters signature)) 1)))
+              (not (== (.size (.-fbounds signature)) 1)))
+          VarType/VARTYPE_OBJECT
+          (let [^{:tag (List VarType)} bounds (cast List (.get (.-fbounds signature) 0))]
+            (if (or (.isEmpty bounds) (nil? (.get bounds 0)))
+                VarType/VARTYPE_OBJECT
+                (cast VarType (.get bounds 0)))))))
+
+  (method ^:private ^:static iterableOf ^VarType [^GenericType iterated ^VarType declared]
+    (let [^{:tag (List VarType)} arguments (^:diamond ArrayList.)]
+      (.add arguments declared)
+      (GenericType. (.-type iterated)
+                    (.-arrayDim iterated)
+                    (.-value iterated)
+                    (.getParent iterated)
+                    arguments
+                    4)))
+
+  (method ^:private ^:static inferForEachVarType ^void [^Exprent init ^Exprent iterable
+                                                        ^boolean elementCast]
+    (when-instance [^VarExprent var init]
+      (when-not (not (.isDefinition var))
+        (when-not (some? (.getLVT var))
+          (let [method (cast MethodWrapper
+                             (DecompilerContext/getContextProperty
+                               DecompilerContext/CURRENT_METHOD_WRAPPER))]
+            (when-not (or (nil? method) (some? (.getLocalVariableAttr (.-methodStruct method))))
+              (let [declared (.getDefinitionVarType var)]
+                (when-not (or (or (or (nil? declared) (not (== (.-arrayDim declared) 0)))
+                                  (not (identical? (.-type declared) CodeType/OBJECT)))
+                              (.isGeneric declared))
+                  (let [iterated (.getInferredExprType iterable nil)]
+                    (when-not (or (nil? iterated) (not (.isGeneric iterated)))
+                      (let [^:mutable ^VarType element nil]
+                        (if (== (.-arrayDim iterated) 1)
+                            (set! element (.decreaseArrayDim iterated))
+                            (do
+                              (when-not (== (.-arrayDim iterated) 0) (return))
+                              (let [^{:tag (List VarType)} args (.getArguments
+                                                                  (cast GenericType iterated))]
+                                (when (or (not (== (.size args) 1)) (nil? (.get args 0))) (return))
+                                (set! element (cast VarType (.get args 0))))))
+                        (when-instance [^GenericType generic element]
+                          (when-not (== (.getWildcard generic) 4)
+                            (set! element
+                                  (GenericType. (.-type generic)
+                                                (.-arrayDim generic)
+                                                (.-value generic)
+                                                (.getParent generic)
+                                                (.getArguments generic)
+                                                4))))
+                        (let [objectDeclared (.equals "java/lang/Object" (.-value declared))]
+                          (if (and (and objectDeclared elementCast)
+                                   (or (identical? (.-type element) CodeType/OBJECT)
+                                       (identical? (.-type element) CodeType/GENVAR)))
+                              (.setInferredDefinitionType var element)
+                              (when (and (and (and
+                                                (and
+                                                  (not objectDeclared)
+                                                  (identical? (.-type element) CodeType/OBJECT))
+                                                (.isGeneric element))
+                                              (== (.-arrayDim element) 0))
+                                         (.equals (.-value element) (.-value declared)))
+                                (.setInferredDefinitionType var element)
+                                (when (some? (.getProcessor var))
+                                  (.setVarType (.getProcessor var) (.getVarVersionPair var) element)
+                                  (.setDefinitionType (.getProcessor var) (.getIndex var) element))))))))))))))))
+
+  (method ^:private appendScopedDeclarations ^void [this ^TextBuffer buf ^int indent]
+    (DoStatement/appendDeclarations buf indent (.-scopedDeclarations this)))
+
+  (method ^:public setInitPosition ^void [this ^int initPosition]
+    (set! (.-initPosition this) initPosition))
+
+  (method ^:private ^:static appendDeclarations ^void [^TextBuffer buf ^int indent
+                                                       ^{:tag (List Exprent)} declarations]
+    (loop [^int i 0]
+      (when (< i (.size declarations))
+        (let [declaration (cast Exprent (.get declarations i))]
+          (if (== i 0)
+              (do (.append buf (.toJava declaration indent)) (recur (unchecked-inc-int i)))
+              (if-instance [^AssignmentExprent assignment declaration]
+                (if-instance [^VarExprent var (.getLeft assignment)]
+                  (do
+                    (.setDefinition var false)
+                    (.append (.append buf ", ") (.toJava assignment indent))
+                    (.setDefinition var true)
+                    (recur (unchecked-inc-int i)))
+                  (if-instance [^VarExprent var declaration]
+                    (do (.append (.append buf ", ") (.getName var)) (recur (unchecked-inc-int i)))
+                    (recur (unchecked-inc-int i))))
+                (if-instance [^VarExprent var declaration]
+                  (do (.append (.append buf ", ") (.getName var)) (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))))))))
+
+  (method ^:public setHoistedDeclarations ^void [this]
+    (set! (.-hoistedDeclarations this) true))
+
+  (method ^:public getScopedDeclarations ^{:tag (List Exprent)} [this]
+    (.-scopedDeclarations this))
+
+  (method ^:public getPendingScoped ^{:tag (List Exprent)} [this]
+    (.-pendingScoped this))
+
+  (method ^:public getPendingInitPosition ^int [this]
+    (.-pendingInitPosition this))
+
+  (method ^:public setPendingInitPosition ^void [this ^int pendingInitPosition]
+    (set! (.-pendingInitPosition this) pendingInitPosition))
+
+  (method ^:public getStatExprents ^{:tag (List Exprent)} [this]
+    (let [^{:tag (List Exprent)} lst (^:diamond ArrayList. (.-scopedDeclarations this))]
+      (switch (.-looptype this)
+        FOR
+          (do
+            (when (some? (.getInitExprent this)) (.add lst (.getInitExprent this)))
+            (when (some? (.getConditionExprent this)) (.add lst (.getConditionExprent this))))
+        WHILE (when (some? (.getConditionExprent this)) (.add lst (.getConditionExprent this)))
+        FOR_EACH (do (.add lst (.getInitExprent this)) (.add lst (.getIncExprent this))))
+      (switch (.-looptype this)
+        DO_WHILE (.add lst (.getConditionExprent this))
+        FOR (.addAll lst (.-incExprent this)))
+      lst))
+
+  (method ^:public replaceExprent ^void [this ^Exprent oldexpr ^Exprent newexpr]
+    (loop [^int i 0]
+      (if (< i (.size (.-scopedDeclarations this)))
+          (if (identical? (.get (.-scopedDeclarations this) i) oldexpr)
+              (do (.set (.-scopedDeclarations this) i newexpr) (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i)))
+          nil))
+    (when (identical? (.get (.-initExprent this) 0) oldexpr) (.set (.-initExprent this) 0 newexpr))
+    (when (identical? (.get (.-conditionExprent this) 0) oldexpr)
+      (.set (.-conditionExprent this) 0 newexpr))
+    (loop [^int i 0]
+      (if (< i (.size (.-incExprent this)))
+          (if (identical? (.get (.-incExprent this) i) oldexpr)
+              (do (.set (.-incExprent this) i newexpr) (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i)))
+          nil)))
+
+  (method ^:public getImplicitlyDefinedVars ^{:tag (List VarExprent)} [this]
+    (let [^{:tag (List VarExprent)} vars (^:diamond ArrayList.)]
+      (if (identical? (.-looptype this) Type/FOR_EACH)
+          (do (DoStatement/getPatterns (.getIncExprent this) vars) vars)
+          (when (some? (.getConditionExprent this))
+            (DoStatement/getPatterns (.getConditionExprent this) vars)
+            vars))))
+
+  (method ^:private ^:static getPatterns ^void [^Exprent cond ^{:tag (List VarExprent)} vars]
+    (for-each [^Exprent condition (.getAllExprents cond true true)]
+      (when-instance [^FunctionExprent func condition]
+        (when (identical? (.getFuncType func) FunctionExprent$FunctionType/INSTANCEOF)
+          (when (> (.size (.getLstOperands func)) 2)
+            (.addAll vars (.getPatternVars (cast Pattern (.get (.getLstOperands func) 2)))))))))
+
+  (method ^:public hasBasicSuccEdge ^boolean [this]
+    (not (identical? (.-looptype this) Type/INFINITE)))
+
+  (method ^:public getSimpleCopy ^Statement [this] (DoStatement.))
+
+  (method ^:public getInitExprentList ^{:tag (List Exprent)} [this]
+    (.-initExprent this))
+
+  (method ^:public getConditionExprentList ^{:tag (List Exprent)} [this]
+    (.-conditionExprent this))
+
+  (method ^:public getIncExprentList ^{:tag (List Exprent)} [this]
+    (.-incExprent this))
+
+  (method ^:public getConditionExprent ^Exprent [this]
+    (cast Exprent (.get (.-conditionExprent this) 0)))
+
+  (method ^:public setConditionExprent ^void [this ^Exprent conditionExprent]
+    (.set (.-conditionExprent this) 0 conditionExprent))
+
+  (method ^:public getIncExprent ^Exprent [this]
+    (when-not (.isEmpty (.-incExprent this)) (cast Exprent (.get (.-incExprent this) 0))))
+
+  (method ^:public setIncExprent ^void [this ^Exprent incExprent]
+    (.set (.-incExprent this) 0 incExprent))
+
+  (method ^:public setIncExprents ^void [this ^{:tag (List Exprent)} incExprents]
+    (.clear (.-incExprent this))
+    (.addAll (.-incExprent this) incExprents))
+
+  (method ^:public getInitExprent ^Exprent [this]
+    (cast Exprent (.get (.-initExprent this) 0)))
+
+  (method ^:public setInitExprent ^void [this ^Exprent initExprent]
+    (.set (.-initExprent this) 0 initExprent))
+
+  (method ^:public getLooptype ^Type [this] (.-looptype this))
+
+  (method ^:public setLooptype ^void [this ^Type looptype]
+    (set! (.-looptype this) looptype))
+
+  (method ^:public setElementCast ^void [this ^boolean elementCast]
+    (set! (.-elementCast this) elementCast))
+
+  (method ^:public getBackEdgeOffset ^int [this] (.-backEdgeOffset this))
+
+  (method ^:public isStraightBackEdge ^boolean [this]
+    (.-straightBackEdge this))
+
+  (method ^:public isPinnedExit ^boolean [this] (.-pinnedExit this))
+
+  (method ^:public setPinnedExit ^void [this ^boolean pinnedExit]
+    (set! (.-pinnedExit this) pinnedExit))
+
+  (method ^:public isPinnedBreakExit ^boolean [this]
+    (.-pinnedBreakExit this))
+
+  (method ^:public setPinnedBreakExit ^void [this ^boolean pinnedBreakExit]
+    (set! (.-pinnedBreakExit this) pinnedBreakExit))
+
+  (method ^:public setStraightBackEdge ^void [this ^boolean straightBackEdge]
+    (set! (.-straightBackEdge this) straightBackEdge))
+
+  (method ^:public setBackEdgeOffset ^void [this ^int backEdgeOffset]
+    (set! (.-backEdgeOffset this) backEdgeOffset))
+
+  (defclass ^:public ^:enum Type
+    (constants INFINITE DO_WHILE WHILE FOR FOR_EACH)))

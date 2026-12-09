@@ -1,0 +1,284 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/IntersectionCastProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ConstExprent
+                                             ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             InvocationExprent
+                                             VarExprent)
+        '(decompiler.modules.decompiler.stats RootStatement Statement)
+        '(decompiler.struct.gen CodeType TypeFamily VarType)
+        '(decompiler.struct.gen.generics GenericMethodDescriptor)
+        '(decompiler.util Pair)
+        '(java.util ArrayList Collection HashSet List Set)
+        '(java.util.function Predicate)
+        '(java.util.stream Collectors))
+
+(defclass ^:public IntersectionCastProcessor
+  (method ^:public ^:static makeIntersectionCasts ^boolean [^RootStatement root]
+    (IntersectionCastProcessor/makeIntersectionCastsRec root root))
+
+  (method ^:private ^:static makeIntersectionCastsRec ^boolean [^Statement stat ^RootStatement root]
+    (let [^:mutable result false]
+      (for-each [^Statement st (.getStats stat)]
+        (set! result
+              (let [a-1 result
+                    b-2 (IntersectionCastProcessor/makeIntersectionCastsRec st root)]
+                (or a-1 b-2))))
+      (if (nil? (.getExprents stat))
+          (for-each [^Exprent e (.getStatExprents stat)]
+            (set! result
+                  (let [a-3 result
+                        b-4 (IntersectionCastProcessor/makeIntersectionCasts e root)]
+                    (or a-3 b-4))))
+          (for-each [^Exprent e (.getExprents stat)]
+            (set! result
+                  (let [a-5 result
+                        b-6 (IntersectionCastProcessor/makeIntersectionCasts e root)]
+                    (or a-5 b-6)))))
+      result))
+
+  (method ^:private ^:static makeIntersectionCasts ^boolean [^Exprent exp ^RootStatement root]
+    (if-instance [^InvocationExprent inv exp]
+      (when (IntersectionCastProcessor/handleInvocation inv root) (return true))
+      (do
+        (when-instance [^AssignmentExprent assignment exp]
+          (when (IntersectionCastProcessor/handleAssignment assignment root) (return true)))
+        (when-instance [^ExitExprent exit exp]
+          (when (IntersectionCastProcessor/handleExit exit) (return true)))))
+    (let [^:mutable result false]
+      (for-each [^Exprent sub (.getAllExprents exp)]
+        (set! result
+              (let [a-7 result
+                    b-8 (IntersectionCastProcessor/makeIntersectionCasts sub root)]
+                (or a-7 b-8))))
+      result))
+
+  (method ^:private ^:static handleInvocation ^boolean [^InvocationExprent exp ^RootStatement root]
+    (let [^{:tag (List Exprent)} lstParameters (.getLstParameters exp)
+          ^:mutable result false]
+      (loop [^int i 0]
+        (when (< i (.size lstParameters))
+          (let [parameter (cast Exprent (.get lstParameters i))]
+            (if-instance [^FunctionExprent cast parameter]
+              (if (IntersectionCastProcessor/isValidCast cast)
+                  (let [^{:tag (Pair (List Exprent) Exprent)} casts
+                          (IntersectionCastProcessor/getCasts cast)
+                        ^{:tag (List Exprent)} types (arbace.core/cast List (.-a casts))
+                        inner (arbace.core/cast Exprent (.-b casts))
+                        ^{:tag (List VarType)} bounds (.toList
+                                                        (.filter
+                                                          (.stream
+                                                            (IntersectionCastProcessor/getBounds
+                                                              exp
+                                                              i))
+                                                          (lambda Predicate ^boolean [^VarType bound]
+                                                            (not
+                                                              (.anyMatch
+                                                                (.stream types)
+                                                                (lambda Predicate ^boolean [^Exprent constant]
+                                                                  (.instanceOf
+                                                                    (DecompilerContext/getStructContext)
+                                                                    (.-value
+                                                                      (.getExprType constant))
+                                                                    (.-value bound))))))))]
+                    (when (and (not (.isEmpty bounds))
+                               (.allMatch (.stream bounds)
+                                          (lambda Predicate ^boolean [^VarType bound]
+                                            (.instanceOf
+                                              (DecompilerContext/getStructContext)
+                                              (.-value (.getExprType inner))
+                                              (.-value bound)))))
+                      (.add types (ConstExprent. (.getExprType inner) nil nil)))
+                    (set! result
+                          (let [a-9 result
+                                b-10 (IntersectionCastProcessor/replaceCasts cast types inner)]
+                            (or a-9 b-10)))
+                    (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i))))))
+      result))
+
+  (method ^:private ^:static handleExit ^boolean [^ExitExprent exp]
+    (if (identical? (.getExitType exp) ExitExprent$Type/RETURN)
+        (if-instance [^FunctionExprent cast (.getValue exp)]
+          (if (IntersectionCastProcessor/isValidCast cast)
+              (let [^{:tag (Pair (List Exprent) Exprent)} casts (IntersectionCastProcessor/getCasts
+                                                                  cast)]
+                (IntersectionCastProcessor/replaceCasts
+                  cast
+                  (arbace.core/cast List (.-a casts))
+                  (arbace.core/cast Exprent (.-b casts))))
+              false)
+          false)
+        false))
+
+  (method ^:private ^:static handleAssignment ^boolean [^AssignmentExprent exp ^RootStatement root]
+    (when-instance [^VarExprent varExp (.getLeft exp)]
+      (when-instance [^FunctionExprent cast (.getRight exp)]
+        (when (IntersectionCastProcessor/isValidCast cast)
+          (let [^{:tag (Pair (List Exprent) Exprent)} casts (IntersectionCastProcessor/getCasts
+                                                              cast)
+                ^{:tag (List Exprent)} types (arbace.core/cast List (.-a casts))
+                inner (arbace.core/cast Exprent (.-b casts))
+                ^{:tag (List VariablePosition)} references (IntersectionCastProcessor/findReferences
+                                                             varExp
+                                                             root)
+                ^:mutable ^{:tag (Set VarType)} bounds (^:diamond HashSet.)]
+            (for-each [^VariablePosition position references]
+              (.addAll bounds
+                       ^Collection (switch (.-position position)
+                                     METHOD_PARAMETER
+                                       (IntersectionCastProcessor/getBounds
+                                         (arbace.core/cast InvocationExprent (.-exp position))
+                                         (.-index position))
+                                     CASTED
+                                       (let [func (arbace.core/cast
+                                                    FunctionExprent
+                                                    (.-exp position))]
+                                         (if (== (.size (.getLstOperands func)) 2)
+                                             ^Collection (List/of
+                                                           (.getExprType
+                                                             (arbace.core/cast
+                                                               Exprent
+                                                               (.get (.getLstOperands func) 1))))
+                                             ^Collection (List/of)))
+                                     (throw (MatchException. nil nil)))))
+            (set! bounds
+                  (arbace.core/cast Set
+                                    (.collect (.filter
+                                                (.stream bounds)
+                                                (lambda Predicate ^boolean [^VarType bound]
+                                                  (not
+                                                    (.anyMatch
+                                                      (.stream types)
+                                                      (lambda Predicate ^boolean [^Exprent constant]
+                                                        (.instanceOf
+                                                          (DecompilerContext/getStructContext)
+                                                          (.-value (.getExprType constant))
+                                                          (.-value bound)))))))
+                                              (Collectors/toSet))))
+            (when (and (not (.isEmpty bounds))
+                       (.anyMatch (.stream bounds)
+                                  (lambda Predicate ^boolean [^VarType bound]
+                                    (.instanceOf
+                                      (DecompilerContext/getStructContext)
+                                      (.-value (.getExprType inner))
+                                      (.-value bound)))))
+              (.add types (ConstExprent. (.getExprType inner) nil nil)))
+            (when (IntersectionCastProcessor/replaceCasts cast types inner)
+              (.setIntersectionType varExp true)
+              (return true))))))
+    false)
+
+  (method ^:private ^:static getBounds ^{:tag (List VarType)} [^InvocationExprent exp ^int parameter]
+    (let [method (.getDesc exp)
+          ^GenericMethodDescriptor gmd (when (some? method) (.getSignature method))
+          ^int start (if (and (and (some? gmd)
+                                   (.hasModifier
+                                     (.getClass (DecompilerContext/getStructContext)
+                                                (.getClassQualifiedName method))
+                                     16384))
+                              (.equals (.getName method) "<init>"))
+                         2
+                         0)]
+      (when (some? gmd)
+        (let [index (unchecked-subtract-int parameter start)
+              type (cast VarType (.get (.-parameterTypes gmd) index))]
+          (when (identical? (.-type type) CodeType/GENVAR)
+            (let [typeParameterIndex (.indexOf (.-typeParameters gmd) (.-value type))]
+              (when-not (== typeParameterIndex -1)
+                (return (cast List (.get (.-typeParameterBounds gmd) typeParameterIndex))))))))
+      (List/of)))
+
+  (method ^:private ^:static findReferences ^{:tag (List VariablePosition)} [^VarExprent varExp
+                                                                             ^RootStatement root]
+    (let [^{:tag (List VariablePosition)} list (^:diamond ArrayList.)]
+      (IntersectionCastProcessor/findReferencesRec varExp root root list)
+      list))
+
+  (method ^:private ^:static findReferencesRec ^void [^VarExprent varExp ^Statement stat
+                                                      ^RootStatement root
+                                                      ^{:tag (List VariablePosition)} list]
+    (for-each [^Statement s (.getStats stat)]
+      (IntersectionCastProcessor/findReferencesRec varExp s root list))
+    (if (nil? (.getExprents stat))
+        (for-each [^Exprent e (.getStatExprents stat)]
+          (IntersectionCastProcessor/findReferences varExp e root list))
+        (for-each [^Exprent e (.getExprents stat)]
+          (IntersectionCastProcessor/findReferences varExp e root list))))
+
+  (method ^:private ^:static findReferences ^void [^VarExprent varExp ^Exprent exp
+                                                   ^RootStatement root
+                                                   ^{:tag (List VariablePosition)} list]
+    (if-instance [^InvocationExprent inv exp]
+      (IntersectionCastProcessor/findReferences varExp inv list)
+      (when-instance [^FunctionExprent func exp]
+        (when (identical? (.getFuncType func) FunctionExprent$FunctionType/CAST)
+          (when-instance [^VarExprent otherVar (.get (.getLstOperands func) 0)]
+            (when (.equals (.getVarVersionPair varExp) (.getVarVersionPair otherVar))
+              (.add list (VariablePosition. VariablePositionEnum/CASTED exp -1)))))))
+    (for-each [^Exprent sub (.getAllExprents exp)]
+      (IntersectionCastProcessor/findReferences varExp sub root list)))
+
+  (method ^:private ^:static findReferences ^void [^VarExprent varExp ^InvocationExprent inv
+                                                   ^{:tag (List VariablePosition)} list]
+    (let [^{:tag (List Exprent)} lstParameters (.getLstParameters inv)]
+      (loop [^int i 0]
+        (when (< i (.size lstParameters))
+          (let [parameter (cast Exprent (.get lstParameters i))]
+            (if-instance [^VarExprent otherVar parameter]
+              (if (.equals (.getVarVersionPair varExp) (.getVarVersionPair otherVar))
+                  (do
+                    (.add list (VariablePosition. VariablePositionEnum/METHOD_PARAMETER inv i))
+                    (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i))))))))
+
+  (method ^:private ^:static getCasts ^{:tag (Pair (List Exprent) Exprent)} [^Exprent exp]
+    (let [^{:tag (List Exprent)} types (^:diamond ArrayList.)
+          ^:mutable inner exp]
+      (while (instance? FunctionExprent inner)
+        (let [cast (cast FunctionExprent inner)]
+          (when-not (IntersectionCastProcessor/isValidCast cast) (break))
+          (.add types (arbace.core/cast Exprent (.get (.getLstOperands cast) 1)))
+          (set! inner (arbace.core/cast Exprent (.get (.getLstOperands cast) 0)))))
+      (Pair/of types inner)))
+
+  (method ^:private ^:static isValidCast ^boolean [^FunctionExprent cast]
+    (if (and (identical? (.getFuncType cast) FunctionExprent$FunctionType/CAST)
+             (== (.size (.getLstOperands cast)) 2))
+        (let [type (.getExprType (arbace.core/cast Exprent (.get (.getLstOperands cast) 1)))]
+          (and (identical? (.-typeFamily type) TypeFamily/OBJECT) (== (.-arrayDim type) 0)))
+        false))
+
+  (method ^:private ^:static replaceCasts ^boolean [^FunctionExprent cast
+                                                    ^{:tag (List Exprent)} types ^Exprent inner]
+    (if (> (.size types) 1)
+        (let [^:mutable ^Exprent nonInterface nil]
+          (for-each [^Exprent type types]
+            (let [clazz (.getClass (DecompilerContext/getStructContext)
+                                   (.-value (.getExprType type)))]
+              (when (and (some? clazz) (not (.hasModifier clazz 512)))
+                (when (some? nonInterface) (return false))
+                (set! nonInterface type))))
+          (when (some? nonInterface)
+            (.remove types (.indexOf types nonInterface))
+            (.add types 0 nonInterface))
+          (.clear (.getLstOperands cast))
+          (.add (.getLstOperands cast) inner)
+          (.addAll (.getLstOperands cast) types)
+          true)
+        false))
+
+  (defclass ^:private ^:record VariablePosition [^VariablePositionEnum position ^Exprent exp
+                                                 ^int index])
+
+  (defclass ^:private ^:enum VariablePositionEnum
+    (constants METHOD_PARAMETER CASTED)))

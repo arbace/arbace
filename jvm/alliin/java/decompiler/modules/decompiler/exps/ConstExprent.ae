@@ -1,0 +1,933 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/ConstExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.exps)
+
+(import '(decompiler.main ClassesProcessor$ClassNode DecompilerContext)
+        '(decompiler.modules.decompiler ExprProcessor ValidationHelper)
+        '(decompiler.struct StructClass)
+        '(decompiler.struct.consts PooledConstant PrimitiveConstant)
+        '(decompiler.struct.gen CodeType FieldDescriptor TypeFamily VarType)
+        '(decompiler.struct.gen.generics GenericType)
+        '(decompiler.struct.match IMatchable$MatchProperties
+                                  MatchEngine
+                                  MatchNode
+                                  MatchNode$RuleValue)
+        '(decompiler.util InterpreterUtil TextBuffer TextUtil)
+        '(java.util BitSet Collections HashMap HashSet List Map Set)
+        '(java.util.function BiConsumer BiFunction Consumer Function))
+
+(defclass ^:public ConstExprent
+  :extends Exprent
+
+  (field ^:private ^:static ^:final ^{:tag (Map Integer String)} CHAR_ESCAPES (^:diamond HashMap.))
+
+  (field ^:private ^:static ^:final ^{:tag (Map Double (Function BitSet TextBuffer))} UNINLINED_DOUBLES
+    (^:diamond HashMap.))
+
+  (field ^:private ^:static ^:final ^{:tag (Map Float (Function BitSet TextBuffer))} UNINLINED_FLOATS
+    (^:diamond HashMap.))
+
+  (field ^:private ^:static ^:final ^{:tag (Set Object)} NO_PAREN_VALUES (^:diamond HashSet.))
+
+  (field ^:private ^:static ^:final ^{:tag (Set String)} UNINLINED_CLASSES
+    (Set/of "java/lang/Integer"
+            "java/lang/Long"
+            "java/lang/Float"
+            "java/lang/Double"
+            "java/lang/Math"))
+
+  (field ^:private ^VarType constType)
+
+  (field ^:private ^:final value)
+
+  (field ^:private ^:final ^boolean boolPermitted)
+
+  (field ^:private ^boolean wasCondy false)
+
+  (field ^:private ^boolean keepLiterals false)
+
+  (field ^:private ^String namedOwner)
+
+  (field ^:private ^String namedField)
+
+  (field ^:private ^String namedDescriptor)
+
+  (field ^:private ^String namedSuffix)
+
+  (field ^:private ^boolean namedUnqualified false)
+
+  (field ^:private ^boolean namedStatic false)
+
+  (field ^:private ^String namedLocal)
+
+  (field ^:private ^int namedOffset 0)
+
+  (field ^:private ^{:tag (List String)} namedBits)
+
+  (field ^:private ^{:tag (List String)} namedBitDescriptors)
+
+  (constructor ^:public [this ^int val ^boolean boolPermitted ^BitSet bytecodeOffsets]
+    (this. (ConstExprent/guessType val boolPermitted)
+           (Integer/valueOf val)
+           boolPermitted
+           bytecodeOffsets))
+
+  (constructor ^:public [this ^VarType constType value ^BitSet bytecodeOffsets]
+    (this. constType value false bytecodeOffsets))
+
+  (constructor ^:public [this ^VarType constType value ^BitSet bytecodeOffsets ^boolean wasCondy]
+    (this. constType value false bytecodeOffsets)
+    (set! (.-wasCondy this) wasCondy))
+
+  (constructor ^:protected [this ^VarType constType value ^boolean boolPermitted
+                            ^BitSet bytecodeOffsets]
+    (super. Exprent$Type/CONST)
+    (set! (.-constType this) constType)
+    (set! (.-value this) value)
+    (set! (.-boolPermitted this) boolPermitted)
+    (.addBytecodeOffsets this bytecodeOffsets)
+    (ValidationHelper/assertTrue (not (identical? constType VarType/VARTYPE_VOID))
+                                 "Must not make const type with type void")
+    (when (and (.equals constType VarType/VARTYPE_CLASS) (some? value))
+      (let [stringVal (.toString value)
+            ^{:tag (List VarType)} args (Collections/singletonList
+                                          (VarType. stringVal (not (.startsWith stringVal "["))))]
+        (set! (.-constType this)
+              (GenericType. (.-type constType)
+                            (.-arrayDim constType)
+                            (.-value constType)
+                            nil
+                            args
+                            4)))))
+
+  (method ^:private ^:static guessType ^VarType [^int val ^boolean boolPermitted]
+    (cond
+      (and boolPermitted (or (== val 0) (== val 1))) VarType/VARTYPE_BOOLEAN
+      (or (> 0 val) (> val 127))
+        (if (or (> -128 val) (> val 127))
+            (if (or (> 0 val) (> val 32767))
+                (if (or (> -32768 val) (> val 32767))
+                    (if (and (<= 0 val) (<= val 65535)) VarType/VARTYPE_CHAR VarType/VARTYPE_INT)
+                    VarType/VARTYPE_SHORT)
+                VarType/VARTYPE_SHORTCHAR)
+            VarType/VARTYPE_BYTE)
+      :else VarType/VARTYPE_BYTECHAR))
+
+  (method ^:public isNamedConstant ^boolean [this]
+    (some? (.-namedOwner this)))
+
+  (method ^:public getNamedOwner ^String [this] (.-namedOwner this))
+
+  (method ^:public setNamedConstant ^void [this ^String owner ^String name ^String descriptor]
+    (set! (.-namedOwner this) owner)
+    (set! (.-namedField this) name)
+    (set! (.-namedDescriptor this) descriptor))
+
+  (method ^:public setNamedBits ^void [this ^{:tag (List String)} names
+                                       ^{:tag (List String)} descriptors]
+    (set! (.-namedBits this) names)
+    (set! (.-namedBitDescriptors this) descriptors))
+
+  (method ^:public setNamedUnqualified ^void [this ^String suffix]
+    (set! (.-namedUnqualified this) true)
+    (set! (.-namedSuffix this) (when-not (.isEmpty suffix) suffix)))
+
+  (method ^:public setNamedStatic ^void [this]
+    (set! (.-namedUnqualified this) true)
+    (set! (.-namedStatic this) true))
+
+  (method ^:public setNamedLocal ^void [this ^String name]
+    (set! (.-namedLocal this) name))
+
+  (method ^:public setNamedOffset ^void [this ^int offset]
+    (set! (.-namedOffset this) offset))
+
+  (method ^:public avoidSelfReference ^void [this ^String className]
+    (set! (.-keepLiterals this) (.contains UNINLINED_CLASSES className)))
+
+  (method ^:public setKeepLiterals ^void [this]
+    (set! (.-keepLiterals this) true))
+
+  (method ^:public isNamedUnqualified ^boolean [this]
+    (.-namedUnqualified this))
+
+  (method ^:public clearNamedConstant ^void [this]
+    (set! (.-namedOwner this) nil)
+    (set! (.-namedField this) nil)
+    (set! (.-namedDescriptor this) nil)
+    (set! (.-namedSuffix this) nil)
+    (set! (.-namedBits this) nil)
+    (set! (.-namedBitDescriptors this) nil))
+
+  (method ^:private ^:static gcd ^double [^double a ^double b]
+    (if (== b 0.0) a (ConstExprent/gcd b (unchecked-remainder a b))))
+
+  (method ^:public copy ^Exprent [this]
+    (let [copy (ConstExprent. (.-constType this) (.-value this) (.-bytecode this) (.-wasCondy this))]
+      (set! (.-namedOwner copy) (.-namedOwner this))
+      (set! (.-namedField copy) (.-namedField this))
+      (set! (.-namedDescriptor copy) (.-namedDescriptor this))
+      (set! (.-namedSuffix copy) (.-namedSuffix this))
+      (set! (.-namedUnqualified copy) (.-namedUnqualified this))
+      (set! (.-namedStatic copy) (.-namedStatic this))
+      (set! (.-namedLocal copy) (.-namedLocal this))
+      (set! (.-namedOffset copy) (.-namedOffset this))
+      (set! (.-namedBits copy) (.-namedBits this))
+      (set! (.-namedBitDescriptors copy) (.-namedBitDescriptors this))
+      (set! (.-keepLiterals copy) (.-keepLiterals this))
+      copy))
+
+  (method ^:public getExprType ^VarType [this] (.-constType this))
+
+  (method ^:public getExprentUse ^int [this] 3)
+
+  (method ^:public getAllExprents ^{:tag (List Exprent)} [this ^{:tag (List Exprent)} list]
+    list)
+
+  (method ^:private ^:static namesOwner ^boolean [^String owner]
+    (let [node (cast ClassesProcessor$ClassNode
+                     (DecompilerContext/getContextProperty DecompilerContext/CURRENT_CLASS_NODE))
+          ^StructClass cl (if (nil? node)
+                              (cast StructClass
+                                    (DecompilerContext/getContextProperty
+                                      DecompilerContext/CURRENT_CLASS))
+                              (.-classStruct node))]
+      (if (nil? cl)
+          true
+          (do
+            (for-each [^PooledConstant constant (.getPool (.getPool cl))]
+              (when-instance [^PrimitiveConstant primitive constant]
+                (when (== (.-type primitive) 7)
+                  (when-not (.-isArray primitive)
+                    (when (.equals owner (.getString primitive)) (return true))))))
+            false))))
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (let [literal (or (.-keepLiterals this) (DecompilerContext/getOption "keep-literals"))
+          ascii (DecompilerContext/getOption "ascii-strings")
+          buf (TextBuffer.)]
+      (.addBytecodeMapping buf (.-bytecode this))
+      (when (.-wasCondy this) (.append buf "/* $AL: constant dynamic */ "))
+      (cond
+        (and (not (identical? (.-type (.-constType this)) CodeType/NULL)) (nil? (.-value this)))
+          (.appendCastTypeName buf
+                               (ExprProcessor/getRawCastTypeName (.-constType this))
+                               (.-constType this))
+        (some? (.-namedLocal this)) (.append buf (.-namedLocal this))
+        (some? (.-namedOwner this))
+          (let [named (FieldExprent. (.-namedField this)
+                                     (.-namedOwner this)
+                                     true
+                                     nil
+                                     (FieldDescriptor/parseDescriptor (.-namedDescriptor this))
+                                     (.-bytecode this))
+                ^:mutable unqualified (.-namedUnqualified this)]
+            (when (.-namedStatic this)
+              (set! unqualified
+                    (.addStaticImport (DecompilerContext/getImportCollector)
+                                      (.-namedOwner this)
+                                      (.-namedField this))))
+            (when unqualified (.forceUnqualified named))
+            (.append buf (.toJava named 0))
+            (when (some? (.-namedBits this))
+              (loop [^int i 0]
+                (when (< i (.size (.-namedBits this)))
+                  (let [part (FieldExprent. (cast String (.get (.-namedBits this) i))
+                                            (.-namedOwner this)
+                                            true
+                                            nil
+                                            (FieldDescriptor/parseDescriptor
+                                              (cast String (.get (.-namedBitDescriptors this) i)))
+                                            (.-bytecode this))
+                        ^:mutable bare (.-namedUnqualified this)]
+                    (when (.-namedStatic this)
+                      (set! bare
+                            (.addStaticImport (DecompilerContext/getImportCollector)
+                                              (.-namedOwner this)
+                                              (cast String (.get (.-namedBits this) i)))))
+                    (when bare (.forceUnqualified part))
+                    (.append buf " | ")
+                    (.append buf (.toJava part 0))
+                    (recur (unchecked-inc-int i))))))
+            (when-not (== (.-namedOffset this) 0)
+              (.append buf " - ")
+              (.append buf (Integer/toString (.-namedOffset this))))
+            (when (some? (.-namedSuffix this))
+              (.append buf " + ")
+              (.append buf
+                       (.toJava (ConstExprent. VarType/VARTYPE_STRING (.-namedSuffix this) nil)
+                                indent)))
+            buf)
+        :else
+          (let [unboxed (cast VarType
+                              (.getOrDefault VarType/UNBOXING_TYPES
+                                             (.-constType this)
+                                             (.-constType this)))]
+            (switch (.-type unboxed)
+              BOOLEAN (.append buf (Boolean/toString (not (== (cast Integer (.-value this)) 0))))
+              CHAR
+                (let [val (cast Integer (.-value this))
+                      ^:mutable ret (cast String (.get CHAR_ESCAPES val))]
+                  (when (nil? ret)
+                    (let [c (unchecked-char (.intValue val))]
+                      (if (or (ConstExprent/isPrintableAscii c)
+                              (and (not ascii) (TextUtil/isPrintableUnicode c)))
+                          (set! ret (String/valueOf c))
+                          (set! ret (TextUtil/charToUnicodeLiteral c)))))
+                  (.enclose (.append buf ret) "'" "'"))
+              (BYTECHAR SHORTCHAR BYTE SHORT INT)
+                (let [^int intVal (cast Integer (.-value this))]
+                  (when (and (not literal) (ConstExprent/namesOwner "java/lang/Integer"))
+                    (when (== intVal Integer/MAX_VALUE)
+                      (return (.append buf
+                                       (.toJava (FieldExprent.
+                                                  "MAX_VALUE"
+                                                  "java/lang/Integer"
+                                                  true
+                                                  nil
+                                                  FieldDescriptor/INTEGER_DESCRIPTOR
+                                                  (.-bytecode this))
+                                                0))))
+                    (when (== intVal Integer/MIN_VALUE)
+                      (return (.append buf
+                                       (.toJava (FieldExprent.
+                                                  "MIN_VALUE"
+                                                  "java/lang/Integer"
+                                                  true
+                                                  nil
+                                                  FieldDescriptor/INTEGER_DESCRIPTOR
+                                                  (.-bytecode this))
+                                                0)))))
+                  (.append buf (.toString (.-value this))))
+              LONG
+                (let [^long longVal (cast Long (.-value this))]
+                  (when (and (not literal) (ConstExprent/namesOwner "java/lang/Long"))
+                    (when (== longVal Long/MAX_VALUE)
+                      (return (.append buf
+                                       (.toJava (FieldExprent.
+                                                  "MAX_VALUE"
+                                                  "java/lang/Long"
+                                                  true
+                                                  nil
+                                                  FieldDescriptor/LONG_DESCRIPTOR
+                                                  (.-bytecode this))
+                                                0))))
+                    (when (== longVal Long/MIN_VALUE)
+                      (return (.append buf
+                                       (.toJava (FieldExprent.
+                                                  "MIN_VALUE"
+                                                  "java/lang/Long"
+                                                  true
+                                                  nil
+                                                  FieldDescriptor/LONG_DESCRIPTOR
+                                                  (.-bytecode this))
+                                                0)))))
+                  (.append (.append buf (.toString (.-value this))) \L))
+              FLOAT
+                (let [^float floatVal (cast Float (.-value this))]
+                  (if (or literal (not (ConstExprent/namesOwner "java/lang/Float")))
+                      (do
+                        (when (Float/isNaN floatVal) (return (.append buf "0.0F / 0.0F")))
+                        (when (== floatVal Float/POSITIVE_INFINITY)
+                          (return (.append buf "1.0F / 0.0F")))
+                        (when (== floatVal Float/NEGATIVE_INFINITY)
+                          (return (.append buf "-1.0F / 0.0F"))))
+                      (do
+                        (when (Float/isNaN floatVal)
+                          (return (.append buf
+                                           (.toJava
+                                             (FieldExprent.
+                                               "NaN"
+                                               "java/lang/Float"
+                                               true
+                                               nil
+                                               FieldDescriptor/FLOAT_DESCRIPTOR
+                                               (.-bytecode this))
+                                             0))))
+                        (when (.containsKey UNINLINED_FLOATS (Float/valueOf floatVal))
+                          (return (.append buf
+                                           (cast
+                                             TextBuffer
+                                             (.apply
+                                               (cast
+                                                 Function
+                                                 (.get UNINLINED_FLOATS (Float/valueOf floatVal)))
+                                               (.-bytecode this))))))))
+                  (.append (.append buf (ConstExprent/trimFloat (Float/toString floatVal) floatVal))
+                           \F))
+              DOUBLE
+                (let [^double doubleVal (cast Double (.-value this))]
+                  (if (or literal (not (ConstExprent/namesOwner "java/lang/Double")))
+                      (do
+                        (when (Double/isNaN doubleVal) (return (.append buf "0.0 / 0.0")))
+                        (when (== doubleVal Double/POSITIVE_INFINITY)
+                          (return (.append buf "1.0 / 0.0")))
+                        (when (== doubleVal Double/NEGATIVE_INFINITY)
+                          (return (.append buf "-1.0 / 0.0"))))
+                      (do
+                        (when (Double/isNaN doubleVal)
+                          (return (.append buf
+                                           (.toJava
+                                             (FieldExprent.
+                                               "NaN"
+                                               "java/lang/Double"
+                                               true
+                                               nil
+                                               FieldDescriptor/DOUBLE_DESCRIPTOR
+                                               (.-bytecode this))
+                                             0))))
+                        (when (.containsKey UNINLINED_DOUBLES (Double/valueOf doubleVal))
+                          (return (.append
+                                    buf
+                                    (cast TextBuffer
+                                          (.apply
+                                            (cast
+                                              Function
+                                              (.get UNINLINED_DOUBLES (Double/valueOf doubleVal)))
+                                            (.-bytecode this))))))))
+                  (.append buf (ConstExprent/trimDouble (Double/toString doubleVal) doubleVal)))
+              NULL (.append buf "null")
+              OBJECT
+                (cond
+                  (.equals (.-constType this) VarType/VARTYPE_STRING)
+                    (.enclose (.append buf
+                                       (ConstExprent/convertStringToJava
+                                         (.toString (.-value this))
+                                         ascii))
+                              "\""
+                              "\"")
+                  (.equals (.-constType this) VarType/VARTYPE_CLASS)
+                    (let [stringVal (.toString (.-value this))
+                          type (VarType. stringVal (not (.startsWith stringVal "[")))]
+                      (.append (.appendCastTypeName
+                                 buf
+                                 (ExprProcessor/getRawCastTypeName type)
+                                 type)
+                               ".class"))
+                  (.equals (.-constType this) VarType/VARTYPE_METHODTYPE)
+                    (do
+                      (when (DecompilerContext/getOption "decompiler-comments")
+                        (.append buf "/* $AL: MethodType constant */ "))
+                      (.getShortName (DecompilerContext/getImportCollector)
+                                     (.replaceAll (.-value (.-constType this)) "/" "."))
+                      (.append buf
+                               (java-str "MethodType.fromMethodDescriptorString(\""
+                                         (.-value this)
+                                         "\", null)"))
+                      buf)
+                  :else
+                    (do
+                      (.convertToStringAndAllowDataDiscard buf)
+                      (throw (RuntimeException.
+                               (java-str "invalid constant type: "
+                                         (.-constType this)
+                                         " with value "
+                                         (.-value this))))))
+              (do
+                (.convertToStringAndAllowDataDiscard buf)
+                (throw (RuntimeException.
+                         (java-str "invalid constant type: "
+                                   (.-constType this)
+                                   " with value "
+                                   (.-value this))))))))))
+
+  (method ^:public getPrecedence ^int [this]
+    (cond
+      (or (or (nil? (.-value this)) (.-keepLiterals this))
+          (DecompilerContext/getOption "keep-literals"))
+        (.getPrecedence super)
+      (some? (.-namedOwner this))
+        (cond
+          (some? (.-namedBits this)) 9
+          (and (nil? (.-namedSuffix this)) (== (.-namedOffset this) 0)) 0
+          :else 3)
+      :else
+        (let [unboxed (cast VarType
+                            (.getOrDefault VarType/UNBOXING_TYPES
+                                           (.-constType this)
+                                           (.-constType this)))]
+          (switch (.-type unboxed)
+            FLOAT
+              (let [^float floatVal (cast Float (.-value this))]
+                (when (and (and (.containsKey UNINLINED_FLOATS (Float/valueOf floatVal))
+                                (not (.contains NO_PAREN_VALUES (Float/valueOf floatVal))))
+                           (< (.countChars (cast
+                                             TextBuffer
+                                             (.apply
+                                               (cast
+                                                 Function
+                                                 (.get UNINLINED_FLOATS (Float/valueOf floatVal)))
+                                               (.-bytecode this)))
+                                           \()
+                              2))
+                  (return 4)))
+            DOUBLE
+              (let [^double doubleVal (cast Double (.-value this))]
+                (when (and (and (.containsKey UNINLINED_DOUBLES (Double/valueOf doubleVal))
+                                (not (.contains NO_PAREN_VALUES (Double/valueOf doubleVal))))
+                           (< (.countChars
+                                (cast TextBuffer
+                                      (.apply (cast
+                                                Function
+                                                (.get UNINLINED_DOUBLES (Double/valueOf doubleVal)))
+                                              (.-bytecode this)))
+                                \()
+                              2))
+                  (return 4))))
+          (.getPrecedence super))))
+
+  (method ^:private ^:static getPiDouble ^TextBuffer [^BitSet bytecode]
+    (ConstExprent/getDouble bytecode "PI" "java/lang/Math"))
+
+  (method ^:private ^:static getDouble ^TextBuffer [^BitSet bytecode ^String name ^String className]
+    (.toJava (FieldExprent. name className true nil FieldDescriptor/DOUBLE_DESCRIPTOR bytecode) 0))
+
+  (method ^:private ^:static getFloat ^TextBuffer [^BitSet bytecode ^String name ^String className]
+    (.toJava (FieldExprent. name className true nil FieldDescriptor/FLOAT_DESCRIPTOR bytecode) 0))
+
+  (method ^:private ^:static trimFloat ^String [^:mutable ^String value ^float start]
+    (if (<= (.length value) 3)
+        value
+        (let [^:mutable exp ""
+              eIdx (.indexOf value 69)]
+          (when-not (== eIdx -1)
+            (set! exp (.substring value eIdx))
+            (set! value (.substring value 0 eIdx)))
+          (let [^:mutable temp value
+                dotIdx (.indexOf value 46)]
+            (loop []
+              (set! value temp)
+              (set! temp (.substring value 0 (unchecked-subtract-int (.length value) 1)))
+              (when (and (and (not (.isEmpty temp)) (not (.equals "-" temp)))
+                         (== (Float/parseFloat (java-str temp exp)) start))
+                (recur)))
+            (if (and (not (== dotIdx -1)) (== (.indexOf value 46) -1))
+                (set! value (java-str value ".0"))
+                (when-not (== dotIdx -1)
+                  (let [integer (.substring value 0 dotIdx)
+                        decimal (.substring value (unchecked-add-int dotIdx 1))
+                        ^:mutable rounded (java-str
+                                            (unchecked-add-int (Integer/parseInt integer) 1)
+                                            ".0"
+                                            exp)]
+                    (when (== (Float/parseFloat rounded) start) (return rounded))
+                    (let [^:mutable decimalVal 1]
+                      (loop [^int i 0]
+                        (when (< i (unchecked-subtract-int (.length decimal) 1))
+                          (set! decimalVal
+                                (unchecked-add
+                                  (unchecked-subtract
+                                    (unchecked-add
+                                      (unchecked-multiply (unchecked-subtract decimalVal 1) 10)
+                                      (.charAt decimal i))
+                                    48)
+                                  1))
+                          (set! rounded (java-str integer "." decimalVal exp))
+                          (if (== (Float/parseFloat rounded) start)
+                              (return rounded)
+                              (recur (unchecked-inc-int i)))))))))
+            (java-str value exp)))))
+
+  (method ^:private ^:static trimDouble ^String [^:mutable ^String value ^double start]
+    (if (<= (.length value) 3)
+        value
+        (let [^:mutable exp ""
+              eIdx (.indexOf value 69)]
+          (when-not (== eIdx -1)
+            (set! exp (.substring value eIdx))
+            (set! value (.substring value 0 eIdx)))
+          (let [^:mutable temp value
+                dotIdx (.indexOf value 46)]
+            (loop []
+              (set! value temp)
+              (set! temp (.substring value 0 (unchecked-subtract-int (.length value) 1)))
+              (when (and (and (not (.isEmpty temp)) (not (.equals "-" temp)))
+                         (== (Double/parseDouble temp) start))
+                (recur)))
+            (if (and (not (== dotIdx -1)) (== (.indexOf value 46) -1))
+                (set! value (java-str value ".0"))
+                (when-not (== dotIdx -1)
+                  (let [integer (.substring value 0 dotIdx)
+                        decimal (.substring value (unchecked-add-int dotIdx 1))
+                        ^:mutable rounded (java-str
+                                            (unchecked-add (Long/parseLong integer) 1)
+                                            ".0"
+                                            exp)]
+                    (when (== (Double/parseDouble rounded) start) (return rounded))
+                    (let [^:mutable decimalVal 1]
+                      (loop [^int i 0]
+                        (when (< i (unchecked-subtract-int (.length decimal) 1))
+                          (set! decimalVal
+                                (unchecked-add
+                                  (unchecked-subtract
+                                    (unchecked-add
+                                      (unchecked-multiply (unchecked-subtract decimalVal 1) 10)
+                                      (.charAt decimal i))
+                                    48)
+                                  1))
+                          (set! rounded (java-str integer "." decimalVal exp))
+                          (if (== (Double/parseDouble rounded) start)
+                              (return rounded)
+                              (recur (unchecked-inc-int i)))))))))
+            (java-str value exp)))))
+
+  (method ^:public isNull ^boolean [this]
+    (identical? CodeType/NULL (.-type (.-constType this))))
+
+  (method ^:public ^:static convertStringToJava ^String [^String value ^boolean ascii]
+    (let [arr (.toCharArray value)
+          buffer (StringBuilder. (alength arr))]
+      (for-each [^char c arr]
+        (switch c
+          \backspace (.append buffer "\\b")
+          \tab (.append buffer "\\t")
+          \newline (.append buffer "\\n")
+          \formfeed (.append buffer "\\f")
+          \return (.append buffer "\\r")
+          \" (.append buffer "\\\"")
+          \\ (.append buffer "\\\\")
+          (if (or (ConstExprent/isPrintableAscii c)
+                  (and (not ascii) (TextUtil/isPrintableUnicode c)))
+              (.append buffer c)
+              (.append buffer (TextUtil/charToUnicodeLiteral c)))))
+      (.toString buffer)))
+
+  (method ^:public equals ^boolean [this o]
+    (if (identical? o this)
+        true
+        (if-instance [^ConstExprent cn o]
+          (and (InterpreterUtil/equalObjects (.-constType this) (.getConstType cn))
+               (InterpreterUtil/equalObjects (.-value this) (.getValue cn)))
+          false)))
+
+  (method ^:public hashCode ^int [this]
+    (let [^int result (if (some? (.-constType this)) (.hashCode (.-constType this)) 0)]
+      (unchecked-add-int (unchecked-multiply-int 31 result)
+                         (if (some? (.-value this)) (.hashCode (.-value this)) 0))))
+
+  (method ^:public hasBooleanValue ^boolean [this]
+    (switch (.-type (.-constType this))
+      (BOOLEAN CHAR BYTECHAR SHORTCHAR BYTE SHORT INT)
+        (let [^int value (cast Integer (.-value this))]
+          (or (== value 0) (and (DecompilerContext/getOption "boolean-as-int") (== value 1))))
+      false))
+
+  (method ^:public hasValueOne ^boolean [this]
+    (switch (.-type (.-constType this))
+      (BOOLEAN CHAR BYTECHAR SHORTCHAR BYTE SHORT INT)
+        (== (.intValue (cast Number (.-value this))) 1)
+      LONG (== (cast Long (.-value this)) 1)
+      FLOAT (== (cast Float (.-value this)) (float 1.0))
+      DOUBLE (== (cast Double (.-value this)) 1.0)
+      false))
+
+  (method ^:public ^:static getZeroConstant ^ConstExprent [^CodeType type]
+    (switch type
+      INT (ConstExprent. VarType/VARTYPE_INT (Integer/valueOf 0) nil)
+      LONG (ConstExprent. VarType/VARTYPE_LONG (Long/valueOf 0) nil)
+      FLOAT (ConstExprent. VarType/VARTYPE_FLOAT (Float/valueOf (float 0.0)) nil)
+      DOUBLE (ConstExprent. VarType/VARTYPE_DOUBLE (Double/valueOf 0.0) nil)
+      (throw (RuntimeException. (java-str "Invalid argument: " type)))))
+
+  (method ^:public getConstType ^VarType [this] (.-constType this))
+
+  (method ^:public setConstType ^void [this ^VarType constType]
+    (set! (.-constType this) constType))
+
+  (method ^:public adjustConstType ^void [this ^VarType expectedType]
+    (cond
+      (and (or (.equals expectedType VarType/VARTYPE_CHAR)
+               (.equals expectedType VarType/VARTYPE_CHARACTER))
+           (or (.equals (.-constType this) VarType/VARTYPE_BYTECHAR)
+               (.equals (.-constType this) VarType/VARTYPE_SHORTCHAR)))
+        (let [intValue (.getIntValue this)]
+          (when (or (ConstExprent/isPrintableAscii intValue)
+                    (.containsKey CHAR_ESCAPES (Integer/valueOf intValue)))
+            (.setConstType this VarType/VARTYPE_CHAR)))
+      (and (or (.equals expectedType VarType/VARTYPE_INT)
+               (.equals expectedType VarType/VARTYPE_INTEGER))
+           (identical? (.-typeFamily (.-constType this)) TypeFamily/INTEGER))
+        (.setConstType this VarType/VARTYPE_INT)))
+
+  (method ^:private ^:static isPrintableAscii ^boolean [^int c]
+    (and (>= c 32) (< c 127)))
+
+  (method ^:public getValue [this] (.-value this))
+
+  (method ^:public getIntValue ^int [this] (cast Integer (.-value this)))
+
+  (method ^:public isBoolPermitted ^boolean [this] (.-boolPermitted this))
+
+  (method ^:public getBytecodeRange ^void [this ^BitSet values]
+    (.measureBytecode this values))
+
+  (method ^:public setWasCondy ^ConstExprent [this ^boolean wasCondy]
+    (set! (.-wasCondy this) wasCondy)
+    this)
+
+  (method ^:public toString ^String [this]
+    (with-resources [^:final v (.lock (DecompilerContext/getImportCollector))]
+      (java-str "const(" (.convertToStringAndAllowDataDiscard (.toJava this 0)) ")")))
+
+  (method ^:public match ^boolean [this ^MatchNode matchNode ^MatchEngine engine]
+    (if (not (.match super matchNode engine))
+        false
+        (.iterateRules matchNode
+                       (lambda BiFunction ^Boolean [^IMatchable$MatchProperties key
+                                                    ^MatchNode$RuleValue value]
+                         (Boolean/valueOf
+                           (if (identical? key IMatchable$MatchProperties/EXPRENT_CONSTTYPE)
+                               (.equals (.-value value) (.-constType this))
+                               ^:parens (if (not
+                                              (identical?
+                                                key
+                                                IMatchable$MatchProperties/EXPRENT_CONSTVALUE))
+                                            true
+                                            (or (not (.isVariable value))
+                                                (.checkAndSetVariableValue
+                                                  engine
+                                                  (.toString (.-value value))
+                                                  (.-value this))))))))))
+
+  (static-initializer
+    (.put CHAR_ESCAPES (Integer/valueOf 8) "\\b")
+    (.put CHAR_ESCAPES (Integer/valueOf 9) "\\t")
+    (.put CHAR_ESCAPES (Integer/valueOf 10) "\\n")
+    (.put CHAR_ESCAPES (Integer/valueOf 12) "\\f")
+    (.put CHAR_ESCAPES (Integer/valueOf 13) "\\r")
+    (.put CHAR_ESCAPES (Integer/valueOf 39) "\\'")
+    (.put CHAR_ESCAPES (Integer/valueOf 92) "\\\\")
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf Math/E)
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (ConstExprent/getDouble bytecode "E" "java/lang/Math")))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf (unchecked-negate Math/E))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getDouble bytecode "E" "java/lang/Math") "-")))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf Math/PI)
+          (method-ref Function ^TextBuffer [BitSet] ConstExprent/getPiDouble))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf (unchecked-negate Math/PI))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getPiDouble bytecode) "-")))
+    (.addAll NO_PAREN_VALUES (.keySet UNINLINED_DOUBLES))
+    (.forEach (.keySet UNINLINED_DOUBLES)
+              (lambda Consumer ^void [^Double d]
+                (.add NO_PAREN_VALUES (Float/valueOf (.floatValue d)))))
+    (loop [^int i 2]
+      (when (<= i 20)
+        (let [finalI i]
+          (.put UNINLINED_DOUBLES
+                (Double/valueOf (unchecked-divide Math/PI i))
+                (lambda Function ^TextBuffer [^BitSet bytecode]
+                  (.append (ConstExprent/getPiDouble bytecode) (java-str " / " finalI))))
+          (.put UNINLINED_DOUBLES
+                (Double/valueOf (unchecked-divide (unchecked-negate Math/PI) i))
+                (lambda Function ^TextBuffer [^BitSet bytecode]
+                  (.prepend (.append (ConstExprent/getPiDouble bytecode) (java-str " / " finalI))
+                            "-")))
+          (recur (unchecked-inc-int i)))))
+    (loop [^int i 2]
+      (when (<= i 20)
+        (let [finalI i]
+          (.put UNINLINED_DOUBLES
+                (Double/valueOf (unchecked-multiply Math/PI i))
+                (lambda Function ^TextBuffer [^BitSet bytecode]
+                  (.append (ConstExprent/getPiDouble bytecode) (java-str " * " finalI))))
+          (.put UNINLINED_DOUBLES
+                (Double/valueOf (unchecked-multiply (unchecked-negate Math/PI) i))
+                (lambda Function ^TextBuffer [^BitSet bytecode]
+                  (.prepend (.append (ConstExprent/getPiDouble bytecode) (java-str " * " finalI))
+                            "-")))
+          (recur (unchecked-inc-int i)))))
+    (loop [numerator 2.0]
+      (when (< numerator 13.0)
+        (loop [denominator 2.0]
+          (when (< denominator 13.0)
+            (let [gcd (ConstExprent/gcd numerator denominator)]
+              (if (== gcd 1.0)
+                  (let [finalNumerator numerator
+                        finalDenominator denominator]
+                    (.put UNINLINED_DOUBLES
+                          (Double/valueOf
+                            (unchecked-multiply Math/PI (unchecked-divide numerator denominator)))
+                          (lambda Function ^TextBuffer [^BitSet bytecode]
+                            (.append (ConstExprent/getPiDouble bytecode)
+                                     (java-str " * " finalNumerator " / " finalDenominator))))
+                    (.put UNINLINED_DOUBLES
+                          (Double/valueOf
+                            (unchecked-multiply (unchecked-negate Math/PI)
+                                                (unchecked-divide numerator denominator)))
+                          (lambda Function ^TextBuffer [^BitSet bytecode]
+                            (.prepend (.append (ConstExprent/getPiDouble bytecode)
+                                               (java-str
+                                                 " * "
+                                                 finalNumerator
+                                                 " / "
+                                                 finalDenominator))
+                                      "-")))
+                    (if (not (== (unchecked-divide-float
+                                   (unchecked-multiply-float
+                                     (unchecked-float Math/PI)
+                                     (unchecked-float numerator))
+                                   (unchecked-float denominator))
+                                 (unchecked-float
+                                   (unchecked-divide
+                                     (unchecked-multiply Math/PI numerator)
+                                     denominator))))
+                        (do
+                          (.put UNINLINED_FLOATS
+                                (Float/valueOf
+                                  (unchecked-multiply-float
+                                    (unchecked-float Math/PI)
+                                    (unchecked-divide-float
+                                      (unchecked-float numerator)
+                                      (unchecked-float denominator))))
+                                (lambda Function ^TextBuffer [^BitSet bytecode]
+                                  (.prepend (.append
+                                              (ConstExprent/getPiDouble bytecode)
+                                              (java-str
+                                                " * "
+                                                finalNumerator
+                                                "F / "
+                                                finalDenominator
+                                                "F"))
+                                            "(float) ")))
+                          (.put UNINLINED_FLOATS
+                                (Float/valueOf
+                                  (unchecked-multiply-float
+                                    (unchecked-float (unchecked-negate Math/PI))
+                                    (unchecked-divide-float
+                                      (unchecked-float numerator)
+                                      (unchecked-float denominator))))
+                                (lambda Function ^TextBuffer [^BitSet bytecode]
+                                  (.prepend (.append
+                                              (ConstExprent/getPiDouble bytecode)
+                                              (java-str
+                                                " * "
+                                                finalNumerator
+                                                "F / "
+                                                finalDenominator
+                                                "F"))
+                                            "(float) -")))
+                          (recur (unchecked-inc denominator)))
+                        (recur (unchecked-inc denominator))))
+                  (recur (unchecked-inc denominator))))))
+        (recur (unchecked-inc numerator))))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf (unchecked-divide 180.0 Math/PI))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getPiDouble bytecode) "180.0 / ")))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf (unchecked-divide (unchecked-negate 180.0) Math/PI))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getPiDouble bytecode) "-180.0 / ")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf (unchecked-float (unchecked-divide 180.0 Math/PI)))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getPiDouble bytecode) "180.0F / ")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf (unchecked-float (unchecked-divide (unchecked-negate 180.0) Math/PI)))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getPiDouble bytecode) "-180.0F / ")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf (unchecked-divide-float (float 180.0) (unchecked-float Math/PI)))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getPiDouble bytecode) "180.0F / (float)")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf
+            (unchecked-divide-float (unchecked-negate-float (float 180.0))
+                                    (unchecked-float Math/PI)))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getPiDouble bytecode) "-180.0F / (float)")))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf (unchecked-divide Math/PI 180.0))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.append (ConstExprent/getPiDouble bytecode) " / 180.0")))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf (unchecked-divide (unchecked-negate Math/PI) 180.0))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (.append (ConstExprent/getPiDouble bytecode) " / 180.0") "-")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf (unchecked-float (unchecked-divide Math/PI 180.0)))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (.append (ConstExprent/getPiDouble bytecode) " / 180.0") "(float) ")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf (unchecked-float (unchecked-divide (unchecked-negate Math/PI) 180.0)))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (.prepend (.append (ConstExprent/getPiDouble bytecode) " / 180.0") "-")
+                      "(float) ")))
+    (.forEach UNINLINED_DOUBLES
+              (lambda BiConsumer ^void [^Double key ^Function valueFunction]
+                (.put UNINLINED_FLOATS
+                      (Float/valueOf (.floatValue key))
+                      (lambda Function ^TextBuffer [^BitSet bytecode]
+                        (let [doubleValue (cast TextBuffer (.apply valueFunction bytecode))]
+                          (when (> (.count doubleValue " " 0) 0) (.encloseWithParens doubleValue))
+                          (.prepend doubleValue "(float) "))))))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf Double/POSITIVE_INFINITY)
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (ConstExprent/getDouble bytecode "POSITIVE_INFINITY" "java/lang/Double")))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf Double/NEGATIVE_INFINITY)
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (ConstExprent/getDouble bytecode "NEGATIVE_INFINITY" "java/lang/Double")))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf Double/MAX_VALUE)
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (ConstExprent/getDouble bytecode "MAX_VALUE" "java/lang/Double")))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf Double/MIN_NORMAL)
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (ConstExprent/getDouble bytecode "MIN_NORMAL" "java/lang/Double")))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf Double/MIN_VALUE)
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (ConstExprent/getDouble bytecode "MIN_VALUE" "java/lang/Double")))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf (unchecked-negate Double/MAX_VALUE))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getDouble bytecode "MAX_VALUE" "java/lang/Double") "-")))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf (unchecked-negate Double/MIN_NORMAL))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getDouble bytecode "MIN_NORMAL" "java/lang/Double") "-")))
+    (.put UNINLINED_DOUBLES
+          (Double/valueOf (unchecked-negate Double/MIN_VALUE))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getDouble bytecode "MIN_VALUE" "java/lang/Double") "-")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf Float/POSITIVE_INFINITY)
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (ConstExprent/getFloat bytecode "POSITIVE_INFINITY" "java/lang/Float")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf Float/NEGATIVE_INFINITY)
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (ConstExprent/getFloat bytecode "NEGATIVE_INFINITY" "java/lang/Float")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf Float/MAX_VALUE)
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (ConstExprent/getFloat bytecode "MAX_VALUE" "java/lang/Float")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf Float/MIN_NORMAL)
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (ConstExprent/getFloat bytecode "MIN_NORMAL" "java/lang/Float")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf Float/MIN_VALUE)
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (ConstExprent/getFloat bytecode "MIN_VALUE" "java/lang/Float")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf (unchecked-negate-float Float/MAX_VALUE))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getFloat bytecode "MAX_VALUE" "java/lang/Float") "-")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf (unchecked-negate-float Float/MIN_NORMAL))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getFloat bytecode "MIN_NORMAL" "java/lang/Float") "-")))
+    (.put UNINLINED_FLOATS
+          (Float/valueOf (unchecked-negate-float Float/MIN_VALUE))
+          (lambda Function ^TextBuffer [^BitSet bytecode]
+            (.prepend (ConstExprent/getFloat bytecode "MIN_VALUE" "java/lang/Float") "-")))))

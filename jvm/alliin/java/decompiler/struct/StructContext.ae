@@ -1,0 +1,395 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/struct/StructContext.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.struct)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.main.extern IAlliinLogger$Severity
+                                 IBytecodeProvider
+                                 IContextSource
+                                 IResultSaver)
+        '(decompiler.main.plugins PluginContext)
+        '(decompiler.struct.attr StructGeneralAttribute
+                                 StructInnerClassesAttribute
+                                 StructInnerClassesAttribute$Entry)
+        '(decompiler.struct.gen VarType)
+        '(decompiler.struct.gen.generics GenericMain)
+        '(decompiler.util DataInputFullStream)
+        '(java.io File IOException UncheckedIOException)
+        '(java.nio ByteBuffer ByteOrder)
+        '(java.nio.file Files OpenOption)
+        '(java.util ArrayList HashMap List Map Objects)
+        '(java.util.concurrent ConcurrentHashMap)
+        '(java.util.function Function Predicate)
+        '(java.util.stream Stream))
+
+(defclass ^:public StructContext
+  (field ^:private ^:static ^:volatile ^StructClass SENTINEL_CLASS)
+
+  (field ^:private ^:final ^IBytecodeProvider legacyProvider)
+
+  (field ^:private ^:final ^IResultSaver saver)
+
+  (field ^:private ^:final ^IDecompiledData decompiledData)
+
+  (field ^:private ^:final ^{:tag (List ContextUnit)} units (^:diamond ArrayList.))
+
+  (field ^:private ^:final ^{:tag (List ContextUnit)} lazyUnits (^:diamond ArrayList.))
+
+  (field ^:private ^:final ^{:tag (Map String StructClass)} classes (^:diamond ConcurrentHashMap.))
+
+  (field ^:private ^:final ^{:tag (Map String String)} badlyPlacedClasses
+    (^:diamond ConcurrentHashMap.))
+
+  (field ^:private ^:final ^{:tag (Map String ContextUnit)} unitsByClassName
+    (^:diamond ConcurrentHashMap.))
+
+  (field ^:private ^:final ^{:tag (Map String (List String))} abstractNames (^:diamond HashMap.))
+
+  (field ^:private ^:final ^PluginContext pluginContext (PluginContext.))
+
+  (field ^:private ^{:tag (Map String (List StructClass))} subclasses)
+
+  (field ^:private ^int subclassesSize -1)
+
+  (method ^:static getSentinel ^StructClass []
+    (when (nil? SENTINEL_CLASS)
+      (locking StructContext
+        (when (nil? SENTINEL_CLASS)
+          (try
+            (with-resources [^:final stream (.getResourceAsStream
+                                              StructContext
+                                              "StructContext.class")]
+              (let [data (.readAllBytes stream)]
+                (set! SENTINEL_CLASS (StructClass/create (DataInputFullStream. data) false))))
+            (catch IOException ex (throw (UncheckedIOException. ex)))))))
+    SENTINEL_CLASS)
+
+  (constructor ^:public [this ^IBytecodeProvider legacyProvider ^IResultSaver saver
+                         ^IDecompiledData decompiledData]
+    (set! (.-legacyProvider this) legacyProvider)
+    (set! (.-saver this) saver)
+    (set! (.-decompiledData this) decompiledData))
+
+  (constructor ^:public [this ^IResultSaver saver ^IDecompiledData decompiledData]
+    (set! (.-legacyProvider this) nil)
+    (set! (.-saver this) saver)
+    (set! (.-decompiledData this) decompiledData))
+
+  (method ^:public getClass ^StructClass [this ^String name]
+    (when (some? name)
+      (let [ret (cast
+                  StructClass
+                  (.computeIfAbsent (.-classes this)
+                                    name
+                                    (lambda Function ^StructClass [^String key]
+                                      (let [unitForClass (cast
+                                                           ContextUnit
+                                                           (.get (.-unitsByClassName this) key))]
+                                        (when (some? unitForClass)
+                                          (let [clazz (.tryLoadClass this unitForClass key)]
+                                            (when (some? clazz) (return clazz))))
+                                        (for-each [^ContextUnit unit (.-lazyUnits this)]
+                                          (let [clazz (.tryLoadClass this unit key)]
+                                            (when (some? clazz) (return clazz))))
+                                        (StructContext/getSentinel)))))]
+        (when-not (identical? ret (StructContext/getSentinel))
+          (let [correctedName (cast String (.remove (.-badlyPlacedClasses this) name))]
+            (when (some? correctedName)
+              (.put (.-classes this) correctedName ret)
+              (.remove (.-classes this) name))
+            ret)))))
+
+  (method ^:private tryLoadClass ^StructClass [this ^ContextUnit unitForClass ^String key]
+    (try
+      (.writeMessage (DecompilerContext/getLogger)
+                     (java-str "Loading Class: " key " from " (.getName unitForClass))
+                     IAlliinLogger$Severity/INFO)
+      (let [clazz (.tryLoadClass unitForClass key)]
+        (when (some? clazz)
+          (when-not (.equals key (.-qualifiedName clazz))
+            (.put (.-unitsByClassName this) (.-qualifiedName clazz) unitForClass)
+            (.put (.-badlyPlacedClasses this) key (.-qualifiedName clazz)))
+          clazz))
+      (catch IOException ex
+        (.writeMessage (DecompilerContext/getLogger)
+                       (java-str "Failed to read class " key " from " (.getName unitForClass))
+                       IAlliinLogger$Severity/ERROR
+                       ex)
+        nil)))
+
+  (method ^:public hasClass ^boolean [this ^String name]
+    (if (.containsKey (.-unitsByClassName this) name)
+        true
+        (do
+          (for-each [^ContextUnit unit (.-lazyUnits this)]
+            (try
+              (when (.hasClass unit name) (return true))
+              (catch IOException ex
+                (.writeMessage (DecompilerContext/getLogger)
+                               (java-str "Failed to check if class "
+                                         name
+                                         " exists in "
+                                         (.getName unit))
+                               IAlliinLogger$Severity/ERROR
+                               ex))))
+          false)))
+
+  (method ^:public getOwnClasses ^{:tag (List StructClass)} [this]
+    (.toList (.filter (.map
+                        (.flatMap (.filter (.stream (.-units this))
+                                           (method-ref Predicate [ContextUnit] ContextUnit/.isOwn))
+                                  (lambda Function ^Stream [^ContextUnit unit]
+                                    (.stream (.getClassNames unit))))
+                        (method-ref Function ^StructClass [String] this StructContext/.getClass))
+                      (method-ref Predicate [StructClass] Objects/nonNull))))
+
+  (method ^:public getSubclasses ^{:tag (List StructClass)} [this ^String name]
+    (when (or (nil? (.-subclasses this))
+              (not (== (.-subclassesSize this) (.size (.-classes this)))))
+      (let [^{:tag (Map String (List StructClass))} map (^:diamond HashMap.)]
+        (for-each [^StructClass cl (.values (.-classes this))]
+          (when (and (some? cl) (some? (.-superClass cl)))
+            (.add (cast List
+                        (.computeIfAbsent map
+                                          (.getString (.-superClass cl))
+                                          (lambda Function ^List [^String key]
+                                            (^:diamond ArrayList.))))
+                  cl)))
+        (set! (.-subclassesSize this) (.size (.-classes this)))
+        (set! (.-subclasses this) map)))
+    (let [^{:tag (List StructClass)} result (cast List (.get (.-subclasses this) name))]
+      (if (nil? result) (List/of) result)))
+
+  (method ^:public reloadContext :throws [IOException] ^void [this]
+    (.clear (.-classes this))
+    (.clear (.-unitsByClassName this))
+    (.clear (.-abstractNames this))
+    (let [^{:tag (List ContextUnit)} units (List/copyOf (.-units this))]
+      (.clear (.-units this))
+      (.clear (.-lazyUnits this))
+      (for-each [^ContextUnit unit units]
+        (when (.isRoot unit)
+          (.clear unit)
+          (.add (.-units this) unit)
+          (when (.isLazy unit) (.add (.-lazyUnits this) unit))
+          (.initUnit this unit)))))
+
+  (method ^:public saveContext ^void [this]
+    (for-each [^ContextUnit unit (.-units this)]
+      (when (.isOwn unit)
+        (try
+          (.save unit (method-ref Function ^StructClass [String] this StructContext/.getClass))
+          (catch IOException ex
+            (.writeMessage (DecompilerContext/getLogger)
+                           (java-str "Failed to save data for context unit" (.getName unit))
+                           IAlliinLogger$Severity/ERROR
+                           ex))))))
+
+  (method ^:private ^:static isJarFile ^boolean [^File file]
+    (if (not (.isFile file))
+        false
+        (let [name (.getName file)]
+          (cond
+            (or (.endsWith name ".jar") (.endsWith name ".zip")) true
+            (.endsWith name ".class") false
+            :else
+              (do
+                (try
+                  (with-resources [^:final channel (Files/newByteChannel
+                                                     (.toPath file)
+                                                     (new OpenOption/1 []))]
+                    (let [size (.size channel)]
+                      (when (< size 22) (return false))
+                      (let [bufferSize (unchecked-int (Math/min (bit-and size -4) 1024))]
+                        (.position channel (unchecked-subtract size bufferSize))
+                        (let [buffer (.order (ByteBuffer/allocate bufferSize)
+                                             ByteOrder/LITTLE_ENDIAN)
+                              ^:mutable ^int read 0]
+                          (while (< read bufferSize)
+                            (set! read (unchecked-add-int read (.read channel buffer))))
+                          (.flip buffer)
+                          (loop [^int pos (unchecked-subtract-int (.limit buffer) 22)]
+                            (if (>= pos 0)
+                                (if (== (.getInt buffer pos) 101010256)
+                                    (return true)
+                                    (recur (unchecked-dec-int pos)))
+                                nil))))))
+                  (catch IOException e
+                    (.writeMessage (DecompilerContext/getLogger)
+                                   (java-str "Could not determine if " file " contains a JAR file")
+                                   IAlliinLogger$Severity/WARN
+                                   e)))
+                false)))))
+
+  (method ^:public addSpace ^void [this ^File file ^boolean isOwn]
+    (cond
+      (.isDirectory file)
+        (.addSpace this (DirectoryContextSource. (.-legacyProvider this) file) isOwn)
+      (StructContext/isJarFile file)
+        (try
+          (.addSpace this (JarContextSource. (.-legacyProvider this) file) isOwn)
+          (catch IOException ex
+            (let [message (java-str "Invalid archive " file)]
+              (.writeMessage (DecompilerContext/getLogger) message IAlliinLogger$Severity/ERROR ex)
+              (throw (UncheckedIOException. message ex)))))
+      :else
+        (try
+          (.addSpace this (SingleFileContextSource. (.-legacyProvider this) file) isOwn)
+          (catch IOException ex
+            (let [message (java-str "Invalid file " file)]
+              (.writeMessage (DecompilerContext/getLogger) message IAlliinLogger$Severity/ERROR ex)
+              (throw (UncheckedIOException. message ex)))))))
+
+  (method ^:public addSpace ^void [this ^IContextSource source ^boolean isOwn]
+    (.addSpace this source isOwn true))
+
+  (method ^:private addSpace ^void [this ^IContextSource source ^boolean isOwn ^boolean isRoot]
+    (let [unit (ContextUnit. source isOwn isRoot (.-saver this) (.-decompiledData this))]
+      (.add (.-units this) unit)
+      (when (.isLazy unit) (.add (.-lazyUnits this) unit))
+      (.initUnit this unit)))
+
+  (method ^:public getPluginContext ^PluginContext [this]
+    (.-pluginContext this))
+
+  (method ^:private initUnit ^void [this ^ContextUnit unit]
+    (.writeMessage (DecompilerContext/getLogger)
+                   (java-str "Scanning classes from " (.getName unit))
+                   IAlliinLogger$Severity/INFO)
+    (let [isOwn (.isOwn unit)]
+      (for-each [^String clazz (.getClassNames unit)]
+        (let [existing (cast ContextUnit (.putIfAbsent (.-unitsByClassName this) clazz unit))]
+          (when (or (nil? existing)
+                    (and (and isOwn (not (.isOwn existing)))
+                         (.replace (.-unitsByClassName this) clazz existing unit)))
+            (.writeMessage (DecompilerContext/getLogger)
+                           (java-str "    " clazz)
+                           IAlliinLogger$Severity/TRACE)
+            (when isOwn (.getClass this clazz)))))
+      (for-each [^IContextSource child (.getChildContexts unit)] (.addSpace this child isOwn false))))
+
+  (method ^:public instanceOf ^boolean [this ^String valclass ^String refclass]
+    (cond
+      (or (nil? refclass) (nil? valclass)) false
+      (.equals valclass refclass) true
+      :else
+        (let [cl (.getClass this valclass)]
+          (cond
+            (and (or (nil? cl) (nil? (.-superClass cl))) (.equals refclass "java/lang/Object")) true
+            (nil? cl) false
+            (and (some? (.-superClass cl))
+                 (.instanceOf this (.getString (.-superClass cl)) refclass))
+              true
+            :else
+              (do
+                (for-each [^int iface (.getInterfaces cl)]
+                  (when (.instanceOf this
+                                     (.getString (.getPrimitiveConstant (.getPool cl) iface))
+                                     refclass)
+                    (return true)))
+                false)))))
+
+  (method ^:public findCommonAncestor ^StructClass [this ^String classA ^String classB]
+    (let [a (.getClass this classA)
+          b (.getClass this classB)]
+      (when-not (or (nil? a) (nil? b))
+        (if (.instanceOf this classB classA)
+            a
+            (do
+              (when (some? (.-superClass a))
+                (let [cl (.findCommonAncestor this (.getString (.-superClass a)) classB)]
+                  (when (and (some? cl) (not (.equals (.-qualifiedName cl) "java/lang/Object")))
+                    (return cl))))
+              (for-each [^int iface (.getInterfaces a)]
+                (let [cl (.findCommonAncestor this
+                                              (.getString
+                                                (.getPrimitiveConstant (.getPool a) iface))
+                                              classB)]
+                  (when (and (some? cl) (not (.equals (.-qualifiedName cl) "java/lang/Object")))
+                    (return cl))))
+              nil)))))
+
+  (method ^:public loadAbstractMetadata ^void [this ^String string]
+    (for-each [^String line (.split string "\n")]
+      (let [pts (.split line " ")]
+        (when (>= (alength pts) 4)
+          (let [desc (GenericMain/parseMethodSignature (aget pts 2))
+                ^{:tag (List String)} params (^:diamond ArrayList.)]
+            (loop [^int x 0]
+              (when (< x (unchecked-subtract-int (alength pts) 3))
+                (loop [^int y 0]
+                  (when (< y (.-stackSize (cast VarType (.get (.-parameterTypes desc) x))))
+                    (.add params (aget pts (unchecked-add-int x 3)))
+                    (recur (unchecked-inc-int y))))
+                (recur (unchecked-inc-int x))))
+            (.put (.-abstractNames this)
+                  (java-str (aget pts 0) " " (aget pts 1) " " (aget pts 2))
+                  params))))))
+
+  (method ^:public renameAbstractParameter ^String [this ^String className ^String methodName
+                                                    ^String descriptor ^int index ^String _default]
+    (let [^{:tag (List String)} params (cast List
+                                             (.get
+                                               (.-abstractNames this)
+                                               (java-str className " " methodName " " descriptor)))]
+      (if (and (some? params) (< index (.size params))) (cast String (.get params index)) _default)))
+
+  (method ^:public clear ^void [this]
+    (.close (.-pluginContext this))
+    (try
+      (.close (.-saver this))
+      (catch IOException ex
+        (.writeMessage (DecompilerContext/getLogger)
+                       "Failed to close out result saver"
+                       IAlliinLogger$Severity/ERROR
+                       ex)))
+    (for-each [^ContextUnit unit (.-units this)]
+      (try
+        (.close unit)
+        (catch Exception ex
+          (.writeMessage (DecompilerContext/getLogger)
+                         (java-str "Failed to close context unit " (.getName unit))
+                         IAlliinLogger$Severity/ERROR
+                         ex))))
+    (.clear (.-units this))
+    (.clear (.-unitsByClassName this))
+    (.clear (.-classes this)))
+
+  (method ^:public buildJavaName ^String [this ^String qualifiedName]
+    (if (< (.indexOf qualifiedName 36) 0)
+        (.replace qualifiedName \/ \.)
+        (let [res (StringBuilder.)
+              ^:mutable name qualifiedName]
+          (loop [^int split (.nestingSplit this name)]
+            (when (>= split 0)
+              (^[int char] StringBuilder/.insert
+                (.insert res 0 (.substring name (unchecked-add-int split 1)))
+                0
+                \.)
+              (set! name (.substring name 0 split))
+              (recur (.nestingSplit this name))))
+          (.toString (.insert res 0 (.replace name \/ \.))))))
+
+  (method ^:private nestingSplit ^int [this ^String name]
+    (let [last (.lastIndexOf name 36)]
+      (if (<= last (.lastIndexOf name 47))
+          -1
+          (let [cl (.getClass this name)]
+            (if (nil? cl)
+                last
+                (let [attr (cast StructInnerClassesAttribute
+                                 (.getAttribute cl StructGeneralAttribute/ATTRIBUTE_INNER_CLASSES))]
+                  (if (nil? attr)
+                      -1
+                      (do
+                        (for-each [^StructInnerClassesAttribute$Entry entry (.getEntries attr)]
+                          (when (.equals name (.-innerName entry))
+                            (let [outer (.-enclosingName entry)]
+                              (return (if (and (some? outer)
+                                               (.startsWith name (java-str outer "$")))
+                                          (.length outer)
+                                          last)))))
+                        -1))))))))
+
+  (method ^:public getUnits ^{:tag (List ContextUnit)} [this]
+    (.-units this)))

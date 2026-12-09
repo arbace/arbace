@@ -1,0 +1,372 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/FieldExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.exps)
+
+(import '(decompiler.main ClassWriter ClassesProcessor$ClassNode DecompilerContext)
+        '(decompiler.main.rels MethodWrapper)
+        '(decompiler.modules.decompiler ExprProcessor ExprProcessor$NullCastType)
+        '(decompiler.modules.decompiler.sforms SFormsConstructor VarMapHolder)
+        '(decompiler.modules.decompiler.stats Statement)
+        '(decompiler.modules.decompiler.vars VarProcessor VarVersionPair)
+        '(decompiler.struct StructField)
+        '(decompiler.struct.consts LinkConstant)
+        '(decompiler.struct.gen CodeType FieldDescriptor VarType)
+        '(decompiler.struct.gen.generics GenericType)
+        '(decompiler.struct.match IMatchable$MatchProperties MatchEngine MatchNode)
+        '(decompiler.util InterpreterUtil TextBuffer TextUtil)
+        '(java.util BitSet Collections HashMap List Map Map$Entry)
+        '(java.util.function Predicate))
+
+(defclass ^:public FieldExprent
+  :extends Exprent
+
+  (field ^:private ^:final ^String name)
+
+  (field ^:private ^:final ^String classname)
+
+  (field ^:private ^:final ^boolean isStatic)
+
+  (field ^:private ^Exprent instance)
+
+  (field ^:private ^:final ^FieldDescriptor descriptor)
+
+  (field ^:private ^boolean capturedType false)
+
+  (field ^:private ^boolean forceQualified false)
+
+  (field ^:private ^boolean forceUnqualified false)
+
+  (field ^:private ^boolean isQualifier false)
+
+  (field ^:private ^boolean wasCondy false)
+
+  (constructor ^:public [this ^LinkConstant cn ^Exprent instance ^BitSet bytecodeOffsets]
+    (this. (.-elementname cn)
+           (.-classname cn)
+           (nil? instance)
+           instance
+           (FieldDescriptor/parseDescriptor (.-descriptor cn))
+           bytecodeOffsets))
+
+  (constructor ^:public [this ^String name ^String classname ^boolean isStatic ^Exprent instance
+                         ^FieldDescriptor descriptor ^BitSet bytecodeOffsets]
+    (this. name classname isStatic instance descriptor bytecodeOffsets false false))
+
+  (constructor ^:public [this ^String name ^String classname ^boolean isStatic ^Exprent instance
+                         ^FieldDescriptor descriptor ^BitSet bytecodeOffsets ^boolean forceQualified
+                         ^boolean wasCondy]
+    (super. Exprent$Type/FIELD)
+    (set! (.-name this) name)
+    (set! (.-classname this) classname)
+    (set! (.-isStatic this) isStatic)
+    (set! (.-instance this) instance)
+    (set! (.-descriptor this) descriptor)
+    (set! (.-forceQualified this) forceQualified)
+    (set! (.-wasCondy this) wasCondy)
+    (.addBytecodeOffsets this bytecodeOffsets))
+
+  (method ^:public getExprType ^VarType [this]
+    (.-type (.-descriptor this)))
+
+  (method ^:private needsDeclaringClassCast ^boolean [this]
+    (if (or (nil? (.-instance this)) (.-isStatic this))
+        false
+        (let [instType (.getInferredExprType (.-instance this) nil)]
+          (if (or (or (or (or (nil? instType) (not (identical? (.-type instType) CodeType/OBJECT)))
+                          (not (== (.-arrayDim instType) 0)))
+                      (.equals (.-classname this) (.-value instType)))
+                  (not (.instanceOf (DecompilerContext/getStructContext)
+                                    (.-value instType)
+                                    (.-classname this))))
+              false
+              (let [cls (.getClass (DecompilerContext/getStructContext) (.-classname this))
+                    ^StructField field (when (some? cls)
+                                         (.getField
+                                           cls
+                                           (.-name this)
+                                           (.-descriptorString (.-descriptor this))))]
+                (if (or (nil? field) (not (== (bit-and-int (.getAccessFlags field) 5) 0)))
+                    false
+                    (or (not (== (bit-and-int (.getAccessFlags field) 2) 0))
+                        (not (.equals (FieldExprent/packageOf (.-value instType))
+                                      (FieldExprent/packageOf (.-classname this)))))))))))
+
+  (method ^:private ^:static packageOf ^String [^String qualifiedName]
+    (let [index (.lastIndexOf qualifiedName 47)]
+      (if (< index 0) "" (.substring qualifiedName 0 index))))
+
+  (method ^:private ^:static isEnclosingInstance ^boolean [^VarProcessor processor ^VarExprent var]
+    (let [mt (.getMethod processor)]
+      (if (or (nil? mt) (.hasModifier mt 8))
+          false
+          (let [original (.getVarOriginalIndex processor (.getIndex var))]
+            (and (some? original) (== original 0))))))
+
+  (method ^:private ^:static hasRawInstance ^boolean [^Exprent instance ^VarType instType]
+    (if-instance [^ArrayExprent element instance]
+      (let [array (.getArray element)
+            arrayType (.getInferredExprType array nil)]
+        (and (and (some? arrayType) (> (.-arrayDim arrayType) 0))
+             (FieldExprent/hasRawInstance array (.resizeArrayDim arrayType 0))))
+      (cond
+        (and (not (instance? VarExprent instance)) (not (instance? FieldExprent instance))) false
+        (or (or (or (nil? instType) (not (identical? (.-type instType) CodeType/OBJECT)))
+                (> (.-arrayDim instType) 0))
+            (.isGeneric instType))
+          false
+        :else
+          (let [method (cast MethodWrapper
+                             (DecompilerContext/getContextProperty
+                               DecompilerContext/CURRENT_METHOD_WRAPPER))]
+            (when-instance [^VarExprent var instance]
+              (when (and (some? method) (.hasModifier (.-methodStruct method) 4096)) (return false))
+              (let [^VarProcessor processor (cond
+                                              (some? (.getProcessor var)) (.getProcessor var)
+                                              (some? method) (.-varproc method)
+                                              :else
+                                                (cast
+                                                  VarProcessor
+                                                  (DecompilerContext/getContextProperty
+                                                    DecompilerContext/CURRENT_VAR_PROCESSOR)))]
+                (when (and (some? processor)
+                           (or (.containsKey (.getThisVars processor) (.getVarVersionPair var))
+                               (FieldExprent/isEnclosingInstance processor var)))
+                  (return false))))
+            (let [instCls (.getClass (DecompilerContext/getStructContext) (.-value instType))]
+              (and (and (some? instCls) (some? (.getSignature instCls)))
+                   (not (.isEmpty (.-fparameters (.getSignature instCls))))))))))
+
+  (method ^:public getInferredExprType ^VarType [this ^VarType upperBound]
+    (let [^:mutable cl (.getClass (DecompilerContext/getStructContext) (.-classname this))
+          ^{:tag (Map String (Map VarType VarType))} types (if (nil? cl)
+                                                               (Collections/emptyMap)
+                                                               (.getAllGenerics cl))
+          ^:mutable ^StructField ft nil]
+      (while (some? cl)
+        (set! ft (.getField cl (.-name this) (.-descriptorString (.-descriptor this))))
+        (when (some? ft) (break))
+        (set! cl
+              (when (some? (.-superClass cl))
+                (.getClass (DecompilerContext/getStructContext)
+                           (cast String (.-value (.-superClass cl)))))))
+      (when (some? ft)
+        (let [signature (.getSignature ft)]
+          (when (some? signature)
+            (let [fieldNode (cast ClassesProcessor$ClassNode
+                                  (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                        (.-qualifiedName cl)))]
+              (if (nil? fieldNode)
+                  (.verifyType signature (.getSignature cl) (.-type (.-descriptor this)))
+                  (.verifyType signature
+                               (ClassWriter/buildGenericsChecker fieldNode)
+                               (.-type (.-descriptor this))))
+              (let [^:mutable ret (.remap (.-type signature)
+                                          (cast Map
+                                                (.getOrDefault
+                                                  types
+                                                  (.-qualifiedName cl)
+                                                  (Collections/emptyMap))))]
+                (when (and (some? (.-instance this)) (some? (.getSignature cl)))
+                  (let [instType (.getInferredExprType (.-instance this) nil)]
+                    (when (FieldExprent/hasRawInstance (.-instance this) instType)
+                      (return (.-type (.-descriptor this))))
+                    (when (and (.isGeneric instType)
+                               (not (identical? (.-type instType) CodeType/GENVAR)))
+                      (let [ginstance (cast GenericType instType)]
+                        (set! cl
+                              (.getClass (DecompilerContext/getStructContext) (.-value instType)))
+                        (when (and (some? cl) (some? (.getSignature cl)))
+                          (let [^{:tag (Map VarType VarType)} tempMap (^:diamond HashMap.)]
+                            (.mapGenVarsTo (.-genericType (.getSignature cl)) ginstance tempMap)
+                            (let [declaredType ret]
+                              (set! (.-capturedType this)
+                                    (and (.isGeneric declaredType)
+                                         (.anyMatch
+                                           (.stream (.entrySet tempMap))
+                                           (lambda Predicate ^boolean [^Map$Entry entry]
+                                             (if (nil? (.getValue entry))
+                                                 (FieldExprent/nestedVariable
+                                                   (cast GenericType declaredType)
+                                                   (cast VarType (.getKey entry)))
+                                                 (if-instance [^GenericType wild (.getValue entry)]
+                                                   (if (not (== (.getWildcard wild) 4))
+                                                       (FieldExprent/nestedVariable
+                                                         (cast GenericType declaredType)
+                                                         (cast VarType (.getKey entry)))
+                                                       false)
+                                                   false))))))
+                              (let [_new (.remap ret tempMap)]
+                                (if (nil? _new)
+                                    (set! ret (.-type (.-descriptor this)))
+                                    (set! ret _new))))))))))
+                (return ret))))))
+      (.-type (.-descriptor this))))
+
+  (method ^:private ^:static nestedVariable ^boolean [^GenericType type ^VarType var]
+    (for-each [^VarType argument (.getArguments type)]
+      (when-instance [^GenericType genArgument argument]
+        (when (or (not (identical? (.-type genArgument) CodeType/GENVAR))
+                  (not (== (.getWildcard genArgument) 4)))
+          (when (.contains (.getAllGenericVars genArgument) var) (return true)))))
+    false)
+
+  (method ^:public hasCapturedType ^boolean [this] (.-capturedType this))
+
+  (method ^:public getExprentUse ^int [this]
+    (if (nil? (.-instance this)) 1 (bit-and-int (.getExprentUse (.-instance this)) 1)))
+
+  (method ^:public getAllExprents ^{:tag (List Exprent)} [this ^{:tag (List Exprent)} lst]
+    (when (some? (.-instance this)) (.add lst (.-instance this)))
+    lst)
+
+  (method ^:public copy ^Exprent [this]
+    (FieldExprent. (.-name this)
+                   (.-classname this)
+                   (.-isStatic this)
+                   ^Exprent (when (some? (.-instance this)) (.copy (.-instance this)))
+                   (.-descriptor this)
+                   (.-bytecode this)
+                   (.-forceQualified this)
+                   (.-wasCondy this)))
+
+  (method ^:private isAmbiguous ^boolean [this]
+    (let [method (cast MethodWrapper
+                       (DecompilerContext/getContextProperty
+                         DecompilerContext/CURRENT_METHOD_WRAPPER))]
+      (when (some? method)
+        (let [attr (.getLocalVariableAttr (.-methodStruct method))]
+          (when (some? attr) (return (.containsName attr (.-name this))))))
+      false))
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (let [buf (TextBuffer.)]
+      (when (.-wasCondy this) (.append buf "/* $AL: constant dynamic */ "))
+      (if (.-isStatic this)
+          (do
+            (when (and (.equals (.-name this) "TYPE")
+                       (.containsKey ExprUtil/PRIMITIVE_TYPES (.-classname this)))
+              (.append buf (cast String (.get ExprUtil/PRIMITIVE_TYPES (.-classname this))))
+              (.append buf ".class")
+              (return buf))
+            (when (.useQualifiedStatic this)
+              (.appendAllClasses buf
+                                 (.getShortNameInClassContext
+                                   (DecompilerContext/getImportCollector)
+                                   (ExprProcessor/buildJavaClassName (.-classname this)))
+                                 (.-classname this))
+              (.append buf ".")))
+          (let [^:mutable ^String super_qualifier nil]
+            (when-instance [^VarExprent instVar (.-instance this)]
+              (let [pair (VarVersionPair. instVar)
+                    currentMethod (cast MethodWrapper
+                                        (DecompilerContext/getContextProperty
+                                          DecompilerContext/CURRENT_METHOD_WRAPPER))
+                    current (cast ClassesProcessor$ClassNode
+                                  (DecompilerContext/getContextProperty
+                                    DecompilerContext/CURRENT_CLASS_NODE))]
+                (when (and (some? currentMethod)
+                           (or (nil? current)
+                               (not (.equals (.-classname this)
+                                             (.-qualifiedName (.-classStruct current))))))
+                  (let [this_classname (cast String
+                                             (.get (.getThisVars (.-varproc currentMethod)) pair))]
+                    (when (and (some? this_classname)
+                               (not (.equals (.-classname this) this_classname)))
+                      (set! super_qualifier this_classname))))))
+            (if (nil? super_qualifier)
+                (do
+                  (when-not (.-isQualifier this) (.pushNewlineGroup buf indent 1))
+                  (when (some? (.-instance this)) (.setIsQualifier (.-instance this)))
+                  (let [buff (TextBuffer.)
+                        casted (ExprProcessor/getCastedExprent
+                                 (.-instance this)
+                                 (VarType. CodeType/OBJECT 0 (.-classname this))
+                                 buff
+                                 indent
+                                 ExprProcessor$NullCastType/CAST
+                                 (.needsDeclaringClassCast this)
+                                 false
+                                 false)]
+                    (when (or casted (> (.getPrecedence (.-instance this)) (.getPrecedence this)))
+                      (.encloseWithParens buff))
+                    (.append buf buff)
+                    (when (and (some? (.-instance this))
+                               (.allowNewlineAfterQualifier (.-instance this)))
+                      (.appendPossibleNewline buf))
+                    (when-not (.-isQualifier this) (.popNewlineGroup buf))))
+                (TextUtil/writeQualifiedSuper buf super_qualifier))
+            (if (.contentEquals buf "<VAR_NAMELESS_ENCLOSURE>")
+                (.setLength buf 0)
+                (.append buf "."))))
+      (.addBytecodeMapping buf (.-bytecode this))
+      (.appendField buf (.-name this) false (.-classname this) (.-name this) (.-descriptor this))
+      buf))
+
+  (method ^:private useQualifiedStatic ^boolean [this]
+    (let [node (cast ClassesProcessor$ClassNode
+                     (DecompilerContext/getContextProperty DecompilerContext/CURRENT_CLASS_NODE))]
+      (if (and (.-forceUnqualified this) (not (.isAmbiguous this)))
+          false
+          (or (or (or (nil? node)
+                      (not (.equals (.-classname this) (.-qualifiedName (.-classStruct node)))))
+                  (.isAmbiguous this))
+              (.-forceQualified this)))))
+
+  (method ^:public replaceExprent ^void [this ^Exprent oldExpr ^Exprent newExpr]
+    (when (identical? oldExpr (.-instance this)) (set! (.-instance this) newExpr)))
+
+  (method ^:public equals ^boolean [this o]
+    (if (identical? o this)
+        true
+        (if-instance [^FieldExprent ft o]
+          (and (and (and (and (InterpreterUtil/equalObjects (.-name this) (.getName ft))
+                              (InterpreterUtil/equalObjects (.-classname this) (.getClassname ft)))
+                         (= (.-isStatic this) (.isStatic ft)))
+                    (InterpreterUtil/equalObjects (.-instance this) (.getInstance ft)))
+               (InterpreterUtil/equalObjects (.-descriptor this) (.getDescriptor ft)))
+          false)))
+
+  (method ^:public getClassname ^String [this] (.-classname this))
+
+  (method ^:public getDescriptor ^FieldDescriptor [this]
+    (.-descriptor this))
+
+  (method ^:public getInstance ^Exprent [this] (.-instance this))
+
+  (method ^:public isStatic ^boolean [this] (.-isStatic this))
+
+  (method ^:public getName ^String [this] (.-name this))
+
+  (method ^:public forceQualified ^void [this ^boolean value]
+    (set! (.-forceQualified this) value))
+
+  (method ^:public forceUnqualified ^void [this]
+    (set! (.-forceUnqualified this) true))
+
+  (method ^:public getBytecodeRange ^void [this ^BitSet values]
+    (FieldExprent/measureBytecode values (.-instance this))
+    (.measureBytecode this values))
+
+  (method ^:public setIsQualifier ^void [this]
+    (set! (.-isQualifier this) true))
+
+  (method ^:public allowNewlineAfterQualifier ^boolean [this]
+    (if (and (.-isStatic this) (not (.useQualifiedStatic this)))
+        false
+        (.allowNewlineAfterQualifier super)))
+
+  (method ^:public processSforms ^void [this ^SFormsConstructor sFormsConstructor
+                                        ^VarMapHolder varMaps ^Statement stat ^boolean calcLiveVars]
+    (when (some? (.-instance this))
+      (.processSforms (.-instance this) sFormsConstructor varMaps stat calcLiveVars))
+    (.fieldRead sFormsConstructor this (.getNormal varMaps)))
+
+  (method ^:public match ^boolean [this ^MatchNode matchNode ^MatchEngine engine]
+    (if (.match super matchNode engine)
+        (let [rule (.getRawRule matchNode IMatchable$MatchProperties/EXPRENT_NAME)]
+          (cond
+            (nil? rule) true
+            (.isVariable rule)
+              (.checkAndSetVariableValue engine (cast String (.-value rule)) (.-name this))
+            :else (.equals (.-value rule) (.-name this))))
+        false)))
