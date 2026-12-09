@@ -520,6 +520,86 @@ format-test, ops-test-p, roundtrip and the self-test ran before `print-section` 
 mapped the verifier's option (07:39); both are inert without `--mlir-very-unsafe-disable-verifier-on-parsing`, which only
 print-check's one file passes, and print-check and both judges ran again after them.
 
+## P6 (the coordinator's message of 2026-12-09, after P5's acceptance; on mlir2-P-print f4e8d4d25)
+
+Three items: L9's `:textual-print` rows, the printer's gaps the bytecode judge found; print-check's five refused files; the two
+flags of unregistered dialects, left apart until E1i lands.
+
+### L9's `:textual-print`: the standalone print
+
+The bytecode writer writes an attribute or type of a dialect with no encoding of its own as its print (BytecodeWriter.cpp:890:
+`Attribute::print`, `Type::print`, each with an AsmState of its own: no alias, DistinctState from 0). L's writer printed the
+forms (`arbace.repr.mlir.print`'s `attr-str`, `type-str`), which keep the text's spellings where MLIR's attribute does not; L9
+classed the 30 rows (ten cases, three versions each) `:textual-print`, deferred to the printer.
+
+`asmprinter/standalone-text KIND X` is that print: the attribute or type as MLIR holds it (`norm-attr`, `norm-type`: an integer
+parameter written without a type an i64 IntegerAttr, an APFloat printed as APFloat prints it, a dense literal of one value its
+splat) printed by mlir-opt's printer (the canonical print's hook with no alias table, its DistinctState fresh). It prints
+`#llvm.loop_interleave<count = 1 : i64>`, `#gpu.select_object<1 : i64>`, DLTI's `index = 64 : i64`,
+`#complex.number<:f64 1.000000e+00, 0.000000e+00>`, and the nested LLVM types P5 fixed (`!llvm.func<!llvm.ppc_fp128 ()>`,
+`struct<(!ptr.ptr<...>)>` unprefixed), each as the oracle's record has it. Its knobs (`ap/*broken*`): `:standalone-raw` (the
+forms printed as read), `:dense-splat` (a dense literal of one value kept whole, `norm-dense` and `dense-text`: L9's `:no-splats`
+control), `:distinct-ids` (the forms' distinct ids: L9's `:text-distinct-ids` control).
+
+ops-test-p holds seven standalone cases, each against mlir-opt's print in the oracle's record (the case named), and a control
+each (`:standalone-broken`, controls-ops-p.edn: the case printed with the rule broken must differ): `:standalone-raw` for the five
+attributes, `:llvm-nested-types` for the two LLVM function types.
+
+The writer is L's (`bytecode_write.ae`'s `textual-entry`, on mlir2-L-bytecode, not on the base): its `:asm` becomes
+`(ap/standalone-text kind form)` under L's two knobs mapped (`:text-distinct-ids` to `:distinct-ids`, `:no-splats` to
+`:dense-splat`), the `:dids` still from the forms' print. Tried on scratch merges, not for merge (the patch for L in P's
+worktree, `.tmp/p/p6/l-writer.patch`): on L's 55f5fb304, L's full judge, plain: 29 of the 30 rows pass; the 30th,
+bc-v0/Target/LLVMIR/ptr.mlir#0, fails for another cause (`ptr.ptr_add`'s attributes lost at version 0, L's `:props-below-v5`);
+no row that passed in L's record moves; 18 rows move `:rejected` to `:not-read` (Dialect/LLVMIR/tbaa-invalid.mlir#2 and
+IR/invalid-file-metadata.mlir#6-#10, three versions each): the base's, P5's stock registry and E1g, not the print. Then on L's
+477aa4012 (L9 committed, 60981d63b merged) with P6's head, the ten cases: the same 29 pass, the 30th's write now equal (its read
+alone fails, at version 0), and all 43 of L's controls and checks behave (`:no-splats` through `:dense-splat`).
+
+### print-check's refused files
+
+mlir-rewrite/simple.mlir passes: `arbace.repr.mlir.rewrite` ports mlir-rewrite (mlir/tools/mlir-rewrite/mlir-rewrite.cpp:
+RewritePad, getOpRange, simpleRename, markRanges, its options), print-check's suite runs it (`:tools`, a ToolSubst). Its parts:
+AsmParserState's operation definitions from the reader's positions (the op's name at `:mlir/at`; its last token's end, new, at
+`:mlir/end`: generic.ae's and asm.ae's op metadata, Parser.cpp:1338-1340's `getLastToken().getEndLoc()`; its result groups'
+names at theirs), in the order the parser finalizes them (an op after its regions' ops); llvm::RewriteBuffer's offsets
+(RewriteBuffer.cpp:84-107, RewriteBuffer.h:100-115, DeltaTree.cpp's getDeltaAt, read from the pinned tarball: they are not in the
+extraction); Regex::sub over the FileCheck crop's port of llvm::Regex (Regex.cpp:137-226). Its control, `:broken-rewrite-op-range`
+(controls-print.edn): an op's range from its name, its result groups not taken (getOpRange, :38-47), so RANGE's
+`<%{{.*}} = ["test.concat"]` fails.
+
+The other four stay refused, each classed by its root cause with the pin's lines (test/mlir/divergences-print.edn):
+`:irdl-dynamic` (Dialect/IRDL/test-cmath.mlir: MlirOptMain.cpp:109-112 and 390-419, IRDLLoading.cpp:691 and after,
+IRDLVerifiers.cpp: the dynamic dialects with their verifiers, a port of about a thousand lines, deferred), `:pass-pipeline`
+(Pass/run-reproducer.mlir: MlirOptMain.cpp:141-143, 517-522, 590, 84-86 and 367, PassCrashRecovery.cpp:492 and 518, then CSE.cpp
+and Canonicalizer.cpp: the pass manager and two passes), `:tool-cli` (mlir-opt/commandline.mlir: MlirOptMain.cpp:145-148,
+736-741, 752-753, 707, and llvm::cl's whole hidden help) and `:other-tools`, now mlir-transform-opt alone
+(Examples/transform-opt/external-decl.mlir: mlir-transform-opt.cpp:72-74, 298-308, 314-318, 325, 330, TransformOps.cpp:2012-2020
+and 3048: the transform interpreter and its library linking). The last three are n/a by the user's D633-13 (a).
+
+### The two flags
+
+Left apart (the coordinator's call): E1i has not landed; the unification is proposed to the coordinator, with the diag rows it
+would move, once it has.
+
+### P6's measure
+
+On mlir2-P-print, through the guard, times from `date -u` (2026-12-09):
+
+| check | result | UTC |
+|---|---|---|
+| ops-test-p, the standalone cases first (on f4e8d4d25) | 7 cases equal to the oracle's prints, 7 controls differ as they must, 0 failing | before 07:52:41 (71db526dc's commit) |
+| L's full bytecode judge on a scratch merge of L's 55f5fb304 | above: bc-default 5,380 pass / 4 fail (5,370 / 14 recorded), bc-v5 5,380 / 4, bc-v0 5,306 / 78 (5,297 / 87); no passing row lost | 07:55:39-08:01:30 |
+| print-check `--record` (before the merge) | 180 of 184 pass, 4 refused; one row moved (mlir-rewrite/simple.mlir `:refused` to `:pass`); 26 of 26 controls hold | 08:04:58-08:06:04 |
+| after mlir2-1208 60981d63b merged (8decb0135): print-check, plain | 180 pass, 4 refused (`:irdl-dynamic`, `:other-tools`, `:pass-pipeline`, `:tool-cli`), equal to its record; 26 of 26 controls hold | 08:06:57-08:08:04 |
+| ops-test-p | 119 ok, 0 failing | 08:08:04-08:08:10 |
+| format-test | 218 ok | 08:08:10-08:08:15 |
+| attrs | the run equals the record (26,560 symbols); the controls hold | 08:08:15-08:08:39 |
+| roundtrip | exit 0, no row moves: core tier 8,808 pass, 533 expects-errors, 2 empty-entry-block; core-conversion 782 of 785; samples 10 of 10 | 08:08:39-08:11:10 |
+| oracle judge, plain | 5,714 pass, 189 fail, 1,620 expected-error, equal to its record byte for byte; ok | 08:11:10-08:12:07 |
+| oracle judge `--canonical`, plain | 5,899 pass, 4 fail, 1,620 expected-error, equal to its record; ok | 08:12:07-08:13:16 |
+| `oracle selftest` (SELF-TEST) | generic 7,523 pass; canonical 7,499 pass, 24 expected-error (518 both reject, all at the same line and column); the bytecode part ok; no FAIL | 08:13:16-08:17:46 |
+| L's judge, `--only` the ten cases, on L's 477aa4012 with P6's head and the patch | 29 rows pass, the 30th fails at its read alone; 43 controls and checks behave | 08:18:00-08:19:04 |
+
 ## Decisions
 
 - DECISION 633-P1 (a): a location the C++ takes from the source position (`getEncodedSourceLoc`: `parseOptionalLoc` without a
@@ -604,3 +684,9 @@ OpaqueAttr's, bound by the diag check; P5's `g/*allow-unregistered*`, bound by t
 at the cost of moving the diag check's record (E1's); `null-operands` models the parser's dropped placeholder and the verifier's
 null-operand failure only, not the verifier at large under `--mlir-very-unsafe-disable-verifier-on-parsing`. L may take
 `arbace.mlir.lit.tools`' cmp and llvm-strings for its bytecode check's own two.
+
+After P6: print-check 180 of 184 (mlir-rewrite ported); its 4 non-passes classed by root cause with the pin's lines, of which
+`:irdl-dynamic` alone is work owed (IRDL's dynamic dialects with their verifiers, about a thousand lines of the pin), the other
+three n/a by the user's call. L9's `:textual-print` waits on L's writer taking `asmprinter/standalone-text` (the patch in "P6").
+The two flags of unregistered dialects stay apart until E1i lands; then P proposes their unification to the coordinator with
+the diag rows it would move.

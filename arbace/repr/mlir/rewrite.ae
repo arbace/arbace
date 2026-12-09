@@ -1,0 +1,226 @@
+(ns arbace.repr.mlir.rewrite
+  "mlir-rewrite (mlir/tools/mlir-rewrite/mlir-rewrite.cpp at llvmorg-23.1.5; queue 633, P6: print-check's
+  mlir-rewrite/simple.mlir): the input parsed as RewritePad::init parses it (:147-188: registerAllDialects, the stock
+  registry, asm/*stock*; unregistered dialects allowed, :181; verified after the parse, :178), AsmParserState's operation
+  definitions (AsmParser/AsmParserState.cpp:248-269, finalizeOperationDefinition, called by Parser.cpp's parseOperation,
+  :1338-1340 and :1355-1357, after the op's last token: getLastToken().getEndLoc(); AsmParserState.h:58-59, the name's
+  range and the scope from its start to that end) taken from the reader's positions: an op's name at its :mlir/at, its
+  last token's end at its :mlir/end, its result groups' names at theirs; then the text rewritten through
+  llvm::RewriteBuffer (llvm/lib/Support/RewriteBuffer.cpp:84-107, llvm/include/llvm/ADT/RewriteBuffer.h:100-115 and
+  llvm/lib/Support/DeltaTree.cpp:402-445, getDeltaAt, read from the pinned tarball): --simple-rename (simpleRename,
+  :296-311: each op named --simple-rename-op-name, in Block::walk's post-order, its source range's first match of
+  --simple-rename-match replaced by --simple-rename-replace, llvm::Regex::sub, Regex.cpp:137-226) and --mark-ranges
+  (markRanges, :320-345: `<` and `>` around each op's range (getOpRange, :38-47: from its first result group's name or its
+  name to its last token's end), its name in `[` `]` when generic (isGeneric, :194-196) else `![` `]!`, the op definitions
+  in AsmParserState's order (finalized: an op after the ops of its regions), then each line that is a comment in `{` `}`,
+  getSingleLineComments :106-120). Its *broken* rule (asmprinter/*broken*, print-check's controls): :rewrite-op-range (an
+  op's range from its name, the result groups not taken)."
+  (:require [arbace.string :as str]
+            [arbace.repr.mlir.generic :as g]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.asmprinter :as ap]
+            [arbace.repr.mlir.dialects]
+            [arbace.filecheck.regex :as rx])
+  (:import [java.util ArrayList]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm::RewriteBuffer: the buffer, and DeltaTree's deltas by file index (2 * offset for an insertion, 2 * offset + 1 for a
+;; replacement or removal); getDeltaAt sums the deltas at indices before the one asked
+
+(defn- rewrite-buffer [^String text] {:buf (StringBuilder. text) :deltas (ArrayList.)})
+
+(defn- delta-at ^long [rb ^long idx]
+  (reduce (fn [^long acc [^long k ^long d]] (if (< k idx) (+ acc d) acc)) 0 (:deltas rb)))
+
+(defn- mapped-offset
+  "getMappedOffset: an offset of the original text in the buffer, after the text inserted at it when after? is true."
+  ^long [rb ^long orig after?]
+  (+ orig (delta-at rb (+ (* 2 orig) (if after? 1 0)))))
+
+(defn- insert-text!
+  "InsertText (InsertAfter true: after the text inserted at that offset before)."
+  [rb ^long orig ^String s after?]
+  (when-not (zero? (.length s))
+    (let [real (mapped-offset rb orig after?)]
+      (.insert ^StringBuilder (:buf rb) (int real) s)
+      (.add ^ArrayList (:deltas rb) [(* 2 orig) (long (.length s))]))))
+
+(defn- replace-text!
+  "ReplaceText: the original text's [orig, orig + len) replaced by s."
+  [rb ^long orig ^long len ^String s]
+  (let [real (mapped-offset rb orig true)]
+    (.replace ^StringBuilder (:buf rb) (int real) (int (+ real len)) s)
+    (when-not (= len (long (.length s)))
+      (.add ^ArrayList (:deltas rb) [(inc (* 2 orig)) (- (long (.length s)) len)]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm::Regex::sub
+
+(defn regex-sub
+  "Regex::sub(Repl, String) of an extended regex (Regex.cpp:137-226): the first match replaced by repl, whose `\\N` and
+  `\\g<N>` are back-references, `\\t` and `\\n` a tab and a newline, any other escaped character itself; no match (or a
+  pattern that does not compile), the string. A reference past the groups, or a trailing backslash, adds nothing (sub's
+  Error, which mlir-rewrite does not ask)."
+  ^String [^String pattern ^String repl ^String s]
+  (let [^longs m (rx/match (rx/regex pattern 0) s 0 (.length s))]
+    (if-not m
+      s
+      (let [sb (StringBuilder. ^String (subs s 0 (aget m 0)))
+            groups (quot (alength m) 2)
+            group (fn [^long i] (let [so (aget m (* 2 i)) eo (aget m (inc (* 2 i)))] (if (neg? so) "" (subs s so eo))))
+            ref! (fn [^String digits] (let [n (try (Long/parseLong digits) (catch Exception _ -1))]
+                                        (when (and (>= n 0) (< n groups)) (.append sb ^String (group n)))))]
+        (loop [^String r repl]
+          (when-not (zero? (.length r))
+            (let [i (.indexOf r "\\")]
+              (if (neg? i)
+                (.append sb r)
+                (let [_ (.append sb (subs r 0 i))
+                      r (subs r (inc i))]
+                  (when-not (zero? (.length r))
+                    (let [c (.charAt r 0)
+                          e (.indexOf r ">")]
+                      (cond
+                        (and (= c \g) (>= (.length r) 4) (= \< (.charAt r 1)) (pos? e)
+                             (re-matches #"[0-9]+" (subs r 2 e)))
+                        (do (ref! (subs r 2 e)) (recur (subs r (inc e))))
+                        (= c \t) (do (.append sb \tab) (recur (subs r 1)))
+                        (= c \n) (do (.append sb \newline) (recur (subs r 1)))
+                        (Character/isDigit c)
+                        (let [d (re-find #"^[0-9]+" r)] (ref! d) (recur (subs r (count d))))
+                        :else (do (.append sb c) (recur (subs r 1)))))))))))
+        (.append sb ^String (subs s (aget m 1)))
+        (.toString sb)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; AsmParserState's operation definitions
+
+(defn- op-form? [x] (and (seq? x) (= 'op (first x))))
+
+(defn- name-end
+  "The end of the op's name token at `at` (Lexer.cpp: lexString, :420-470, a string to its closing quote, `\\` escaping
+  the next character; lexBareIdentifierOrKeyword, :235-239, [0-9a-zA-Z_.$]*)."
+  ^long [^String text ^long at]
+  (let [n (long (.length text))]
+    (if (= \" (.charAt text at))
+      (loop [i (inc at)]
+        (cond (>= i n) n
+              (= \" (.charAt text i)) (inc i)
+              (= \\ (.charAt text i)) (recur (+ i 2))
+              :else (recur (inc i))))
+      (loop [i (inc at)]
+        (if (and (< i n) (let [c (.charAt text i)] (or (Character/isLetterOrDigit c) (#{\_ \$ \.} c)))) (recur (inc i)) i)))))
+
+(defn op-defs
+  "The ops of the forms in AsmParserState's order (each finalized after its regions' ops), each {:op FORM :start :end
+  :name-start :name-end :generic?} (getOpRange's start: the earliest of its name and its result groups' names)."
+  [forms ^String text]
+  (let [out (ArrayList.)
+        walk (fn walk [op]
+               (doseq [r (:regions (apply hash-map (drop 4 op))) blk (rest r) o (drop 3 blk) :when (op-form? o)] (walk o))
+               (let [m (meta op) at (:mlir/at m) end (:mlir/end m)]
+                 (when-not (and at end) (throw (ex-info (str "mlir-rewrite: an op without its positions: " (pr-str (nth op 2))) {})))
+                 (let [rs (if (contains? ap/*broken* :rewrite-op-range) [] (keep #(:mlir/at (meta %)) (nth op 1)))]
+                   (.add out {:op op :start (reduce min (long at) rs) :end (long end) :name-start (long at)
+                              :name-end (name-end text at) :generic? (= \" (.charAt text (int at)))}))))]
+    (doseq [f forms :when (op-form? f)] (walk f))
+    (vec out)))
+
+(defn- comment-lines
+  "getSingleLineComments: each line (llvm::line_iterator: blank lines skipped, `\\n` or `\\r\\n` ending one) whose text
+  without leading whitespace starts with `//`, as [start end]."
+  [^String text]
+  (let [n (long (.length text))]
+    (loop [i 0 out []]
+      (if (>= i n)
+        out
+        (let [nl (.indexOf text "\n" i)
+              e (if (neg? nl) n nl)
+              e' (if (and (> e i) (= \return (.charAt text (dec e)))) (dec e) e)
+              s (loop [j i] (if (and (< j e') (#{\space \tab \u000b \formfeed \return} (.charAt text j))) (recur (inc j)) j))]
+          (recur (if (neg? nl) n (inc nl))
+                 (if (.startsWith text "//" s) (conj out [s e']) out)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the rewriters
+
+(defn simple-rename
+  "simpleRename: the text with each op named `op-name` (getName, the registered or unregistered name) rewritten."
+  ^String [forms ^String text op-name match replace]
+  (let [rb (rewrite-buffer text)]
+    (doseq [{:keys [op start end]} (op-defs forms text)
+            :when (= (str op-name) (str (nth op 2)))]
+      (replace-text! rb start (- (long end) (long start)) (regex-sub (str match) (str replace) (subs text start end))))
+    (str (:buf rb))))
+
+(defn mark-ranges
+  "markRanges: the ranges and names marked, then the comment lines."
+  ^String [forms ^String text]
+  (let [rb (rewrite-buffer text)]
+    (doseq [{:keys [start end name-start name-end generic?]} (op-defs forms text)]
+      (insert-text! rb start "<" true)
+      (insert-text! rb end ">" true)
+      (insert-text! rb name-start (if generic? "[" "![") true)
+      (insert-text! rb name-end (if generic? "]" "]!") true))
+    (doseq [[s e] (comment-lines text)]
+      (insert-text! rb s "{" true)
+      (insert-text! rb e "}" true))
+    (str (:buf rb))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the tool
+
+(defn- parse-args
+  "llvm::cl over mlir-rewrite's options (main, :351-366; the rewriters' and simple-rename's, :277-294): {:rewriter
+  :op-name :match :replace :input :output} or {:refused OPTION}."
+  [args]
+  (loop [as (seq args) o {:input "-" :output "-"}]
+    (if-let [^String a (first as)]
+      (let [[k v] (if (and (.startsWith a "-") (pos? (.indexOf a "="))) [(subs a 0 (.indexOf a "=")) (subs a (inc (.indexOf a "=")))] [a nil])
+            k (if (.startsWith ^String k "--") (subs k 1) k)
+            valued {"-simple-rename-op-name" :op-name "-simple-rename-match" :match "-simple-rename-replace" :replace "-o" :output}]
+        (cond
+          (#{"-simple-rename" "-mark-ranges"} k)
+          (if v (assoc o :refused a) (recur (next as) (assoc o :rewriter (keyword (subs k 1)))))
+          (valued k) (if v
+                       (recur (next as) (assoc o (valued k) v))
+                       (if (next as) (recur (nnext as) (assoc o (valued k) (second as))) (assoc o :refused a)))
+          (or (= a "-") (not (.startsWith a "-"))) (recur (next as) (assoc o :input a))
+          :else (assoc o :refused a)))
+      o)))
+
+(defn mlir-rewrite
+  "The tool arbace.mlir.lit runs as mlir-rewrite (its contract: (f ctx args) -> {:exit :stdout :stderr}, ARGS with the
+  name first): `No rewriter selected!` and exit 1 without one; the input parsed (a parse error on stderr as the
+  diagnostic engine prints it, exit 1), then rewritten. An option it does not map refuses (no verdict)."
+  [ctx args]
+  (let [o (parse-args (rest args))
+        refuse (requiring-resolve 'arbace.mlir.lit.shell/refuse)
+        abs (requiring-resolve 'arbace.mlir.lit.shell/abs-path)
+        read-file (requiring-resolve 'arbace.mlir.lit.shell/read-file)
+        write-file (requiring-resolve 'arbace.mlir.lit.shell/write-file!)
+        latin1 (fn [^bytes b] (String. b "ISO-8859-1"))
+        bytes-of (fn [^String s] (.getBytes s "ISO-8859-1"))]
+    (when (:refused o) (refuse (str "mlir-rewrite's option " (:refused o))))
+    (if-not (:rewriter o)
+      {:exit 1 :stdout (byte-array 0) :stderr (bytes-of "No rewriter selected!\n")}
+      (let [input (:input o)
+            text (latin1 (if (= input "-") (or (:stdin ctx) (byte-array 0)) (read-file (abs (:cwd ctx) input))))
+            name (if (= input "-") "<stdin>" input)
+            rd (try {:forms (binding [asm/*stock* true g/*allow-unregistered* true] (first (g/parse-section text)))}
+                    (catch arbace.lang.ExceptionInfo e
+                      (let [d (ex-data e)]
+                        (cond (:mlir/custom d) {:error (str name ":" (:line (:mlir/custom d)) ":1: error: custom syntax not read: "
+                                                            (pr-str (:mlir/custom d)))}
+                              (:mlir/error d) {:error (str name ":" (:line d) ":" (:col d) ": error: " (:mlir/error d))}
+                              :else (throw e)))))]
+        (if-let [e (:error rd)]
+          {:exit 1 :stdout (byte-array 0) :stderr (bytes-of (str e "\n"))}
+          (let [out (bytes-of (case (:rewriter o)
+                                :simple-rename (simple-rename (:forms rd) text (or (:op-name o) "") (or (:match o) "") (or (:replace o) ""))
+                                :mark-ranges (mark-ranges (:forms rd) text)))]
+            (if (not= "-" (:output o))
+              (do (write-file (abs (:cwd ctx) (:output o)) out false) {:exit 0 :stdout (byte-array 0) :stderr (byte-array 0)})
+              {:exit 0 :stdout out :stderr (byte-array 0)})))))))

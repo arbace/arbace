@@ -39,8 +39,9 @@
   the use lists' head-first order); queue 633, P5 (the oracle judges' controls of :kind :broken, and print-check's): :generic-alias-order
   (a generic print's aliases collected in print order, not DummyAliasOperationPrinter's), :arg-attrs-visited (printRegionArgument's
   attributes aliased), :alias-uniquing (an alias key's integers as held), :segment-sizes (no zero operandSegmentSizes),
-  :int-elements and :dense-typed (dense literals as written), :null-operands (IR with a null operand printed as read). Empty but
-  in the controls."
+  :int-elements and :dense-typed (dense literals as written), :null-operands (IR with a null operand printed as read); queue 633,
+  P6 (standalone-text, the bytecode writer's textual fallback): :standalone-raw (the forms printed as read), :dense-splat (a dense
+  literal of one value kept whole, norm-dense and dense-text), :distinct-ids (the forms' distinct ids, not DistinctState's). Empty but in the controls."
   #{})
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -257,7 +258,7 @@
         (let [lit (norm-element lit et)
               xs (elements lit)]
           ;; DenseIntOrFPElementsAttrStorage::getKey: every element equal is a splat
-          (list h (if (and (vector? lit) (seq xs) (apply = xs)) (first xs) lit) t))))))
+          (list h (if (and (vector? lit) (seq xs) (apply = xs) (not (contains? *broken* :dense-splat))) (first xs) lit) t))))))
 
 (defn- norm-dense-typed
   "A type-first dense literal of a builtin element type, `dense<tensor<2xi32> : [1 : i32, 2 : i32]>`, is the
@@ -1153,7 +1154,7 @@
                        (vector? lit) (let [xs (mapv #(literal-element % et) (elements lit))] (when (every? some? xs) xs))
                        :else (when-let [x (literal-element lit et)] [x]))]
         (when elts
-          (let [splat? (or scalar? (= 1 (count elts)) (and (seq elts) (apply = (map :bits elts))))
+          (let [splat? (or scalar? (= 1 (count elts)) (and (seq elts) (apply = (map :bits elts)) (not (contains? *broken* :dense-splat))))
                 body (cond
                        ;; OpPrintingFlags::shouldElideElementsAttr (-mlir-elide-elementsattrs-if-larger): printElidedElementsAttr
                        (and elide (not splat?) (< (long elide) (long n))) :elided
@@ -1312,9 +1313,34 @@
                       (or (sparse-text x pr/type-str) (print x))
                       (and (seq? x) (= 'distinct (first x)))
                       (let [^HashMap ids (.get ps :distinct) id (second x)
-                            n (or (.get ids id) (let [n (.size ids)] (.put ids id n) n))]
+                            n (if (contains? *broken* :distinct-ids) id (or (.get ids id) (let [n (.size ids)] (.put ids id n) n)))]
                         (str "distinct[" n "]<" (when (and (> (count x) 2) (not= 'unit (nth x 2))) (pr/attr-str (nth x 2))) ">"))
                       :else (print x))))))))
+
+(defn standalone-text
+  "Attribute::print and Type::print of `x` (`kind` :attr or :type; AsmPrinter.cpp at llvmorg-23.1.5: an AsmState of its own,
+  so no alias, and DistinctState numbering the distinct attributes of this one print from 0): the attribute or type as MLIR
+  holds it (norm-attr, norm-type: an integer parameter written without a type is an i64 IntegerAttr, an APFloat printed as
+  APFloat prints it, a dense literal of one value its splat) printed by mlir-opt's printer (the print hook without aliases).
+  For the bytecode writer's textual fallback, which writes an attribute or type of a dialect without an encoding of its own as
+  its print (BytecodeWriter.cpp:890; queue 633, P6: L9's :textual-print). *broken*'s :standalone-raw prints the forms as read
+  (arbace.repr.mlir.print's attr-str and type-str, which keep the text's spellings); :dense-splat keeps a dense literal of one
+  value whole (norm-dense, L9's :no-splats); :distinct-ids prints the forms' distinct ids (the print hook, L9's
+  :text-distinct-ids)."
+  ^String [kind x]
+  (if (contains? *broken* :standalone-raw)
+    (if (= kind :type) (pr/type-str x) (pr/attr-str x))
+    (let [ps (HashMap.)]
+      (.put ps :aliases (HashMap.))
+      (.put ps :comments (IdentityHashMap.))
+      (.put ps :printed-types (HashSet.))
+      (.put ps :distinct (HashMap.))
+      (.put ps :elide nil)
+      (.put ps :resources (java.util.LinkedHashSet.))
+      (binding [pr/*print-hook* (print-hook ps)
+                af/*built-print* built-expr-printer
+                pr/*mlir-opt* true]
+        (if (= kind :type) (pr/type-str (norm-type x)) (pr/attr-str (norm-attr x)))))))
 
 (defn- items-text ^String [items]
   (let [sb (StringBuilder.)]
