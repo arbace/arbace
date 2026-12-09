@@ -6,21 +6,24 @@
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.generic :as g]
+            [arbace.mlir.diag.check :as chk]
             [arbace.mlir.verify :as v]))
 
 (def U {:allow-unregistered true})
 
-(defn- as-custom
-  "The forms with the op `nm` as a custom parser reads it (its form :custom, its regions' entry blocks unnamed with named
-  arguments): for a custom op whose port the reader lacks (test.isolated_region's C++ parser)."
-  [nm forms]
+(defn- shadowed
+  "The forms of test.isolated_region's custom text with its region's argument named as the operand it passes, at the operand's
+  place (the reader names it apart, `%arg0`, as MLIR's printer would): forms whose names shadow, for the verifier's table of
+  the name-shadowing parsers (queue 633, P9: the generic form of such a text no longer reads, its region no isolated scope)."
+  [forms]
   (let [fix (fn fix [x]
-              (cond (and (seq? x) (= 'op (first x)) (= nm (str (nth x 2))))
-                    (let [[hd & kvs] (split-at 4 x)
-                          kv (apply hash-map (first kvs))
-                          rs (mapv (fn [r] (apply list 'region (map-indexed (fn [i [_ bn args & ops]] (apply list 'block (when (pos? i) bn) args (map fix ops))) (rest r))))
-                                   (:regions kv))]
-                      (with-meta (apply list (concat hd (mapcat identity (assoc kv :regions rs)))) (assoc (meta x) :mlir/form :custom)))
+              (cond (and (seq? x) (= 'op (first x)) (= "test.isolated_region" (str (nth x 2))))
+                    (let [a (first (nth x 3))
+                          sub (fn sub [y] (cond (= y '%arg0) a
+                                                (seq? y) (with-meta (apply list (map sub y)) (meta y))
+                                                (vector? y) (with-meta (mapv sub y) (meta y))
+                                                :else y))]
+                      (with-meta (apply list (concat (take 4 x) (map sub (drop 4 x)))) (meta x)))
                     (seq? x) (with-meta (apply list (map fix x)) (meta x))
                     (vector? x) (with-meta (mapv fix x) (meta x))
                     :else x))]
@@ -72,7 +75,7 @@
    {:name "successors-in-non-terminator"
     :text "func.func @f() {\n  \"arith.constant\"() [^bb1] {value = 0 : i32} : () -> i32\n^bb1:\n  return\n}\n"
     ;; the reader's since D3 (parseGenericOperation's, at the `[`); the verifier's own check stays for forms made elsewhere
-    :want [[:exception "2:22: successors in non-terminator"]]}
+    :want [[:error 2 22 "successors in non-terminator"]]}
    {:name "terminator-not-last"
     :text "func.func @f() {\n  return\n  return\n}\n"
     :want [[:error 2 3 "'func.return' op must be the last operation in the parent block"]]}
@@ -139,8 +142,10 @@
     :text "func.func @f(%v : vector<16xf32>, %i : i16, %k : i32, %a : f64) {\n  %0 = x86.avx512.mask.rndscale %v, %k, %v, %i, %k : vector<16xf32>\n  %1 = arith.addi %a, %a : f64\n  return\n}\n"
     :want [[:error 3 8 "'arith.addi' op operand #0 must be signless-non-zero-bitwidth-integer-like, but got 'f64'" :after-refusal]]
     :want-refusals [:out-of-tier]}
-   {:name "name-shadowing" :opts U :prep (partial as-custom "test.isolated_region")
-    :text "func.func @f() {\n  %0 = \"test.d\"() : () -> index\n  \"test.isolated_region\"(%0) ({\n  ^bb0(%0: index):\n    \"foo.c\"(%0) : (index) -> ()\n  }) : (index) -> ()\n  return\n}\n"
+   ;; test.isolated_region's custom form (TestOpDefs.cpp:131, ported: ops/test_syntax.ae), its forms made to shadow: its generic
+   ;; form's region is no isolated name scope, `redefinition of SSA value '%0'` at the read (queue 633, P9)
+   {:name "name-shadowing" :opts U :prep shadowed
+    :text "func.func @f() {\n  %0 = \"test.d\"() : () -> index\n  test.isolated_region %0 {\n    \"foo.c\"(%0) : (index) -> ()\n  }\n  return\n}\n"
     :want []}
    {:name "elementwise"
     :text "func.func @f(%a: tensor<10xf32>, %b: vector<10xf32>) {\n  %0, %1 = \"test.elementwise_mappable\"(%a) : (tensor<10xf32>) -> (f32, tensor<10xf32>)\n  %2 = \"test.elementwise_mappable\"(%a, %b) : (tensor<10xf32>, vector<10xf32>) -> tensor<10xf32>\n  return\n}\n"
@@ -258,13 +263,21 @@
 
 (defn- run-case
   "A case's diagnostics [severity line col message] (:after-refusal appended when marked), and its refusals' classes when
-  the case names them (:want-refusals)."
+  the case names them (:want-refusals). A text the reader rejects is read as the diag check reads it (chk/section-diags: the
+  reader's error with its notes and the errors after it, or the parse-time failure of K's ODS half before it): queue 633,
+  P9, the reader resolves the SSA names and the blocks as Parser.cpp does."
   [{:keys [text opts want-refusals prep]}]
-  (let [[forms] (g/parse-section text)
-        forms (if prep (prep forms) forms)
-        r (v/verify-forms (v/context "t.mlir" text 0 text forms (or opts {})) forms)
-        ds (mapv (fn [d] (cond-> [(:severity d) (:line d) (:col d) (:message d)] (:after-refusal d) (conj :after-refusal))) (:diags r))]
-    (if want-refusals [ds (mapv :refused (:refusals r))] ds)))
+  (let [read (try (first (g/parse-section text))
+                  (catch arbace.lang.ExceptionInfo e (if (:mlir/error (ex-data e)) ::rejected (throw e))))
+        row (fn [d] (cond-> [(:severity d) (:line d) (:col d) (:message d)] (:after-refusal d) (conj :after-refusal)))]
+    (if (= ::rejected read)
+      (let [r (chk/section-diags "t.mlir" text 0 (count text) (or opts {}) true)
+            ds (mapv row (:emitted r))]
+        (if want-refusals [ds (mapv :refused (:refusals r))] ds))
+      (let [forms (if prep (prep read) read)
+            r (v/verify-forms (v/context "t.mlir" text 0 text forms (or opts {})) forms)
+            ds (mapv row (:diags r))]
+        (if want-refusals [ds (mapv :refused (:refusals r))] ds)))))
 
 (defn results []
   (concat
@@ -310,4 +323,4 @@
     ["verify control-shadow"
      (let [c (first (filter #(= "name-shadowing" (:name %)) cases))
            got (with-redefs [arbace.mlir.verify/name-shadowing-parsers {}] (run-case c))]
-       (if (= got [[:error 4 8 "region entry argument '%0' is already in use"] [:note 2 3 "previously referenced here"]]) [] ["passed: " (pr-str got)]))]]))
+       (if (= got [[:error 3 24 "region entry argument '%0' is already in use"] [:note 2 3 "previously referenced here"]]) [] ["passed: " (pr-str got)]))]]))

@@ -4,7 +4,8 @@
   transformations, AMDGPU, MLProgram, SparseTensor, Shape, Async, SPIR-V), each read and judged by the read level's judges
   (arbace.repr.mlir/check-section: mode :full byte for byte, the .ae, the generic print read again, the canonical print read
   again), the forms of the generic text mlir-opt -mlir-print-op-generic prints where given; the parsers' own diagnostics against
-  MLIR's messages (the pinned tests' expected-error lines where they come from one); and the negative controls of
+  MLIR's messages (the pinned tests' expected-error lines where they come from one); the reader's SSA name scopes (queue 633,
+  P9: names-cases, judged on their expected-* lines); and the negative controls of
   test/mlir/controls-ops-p.edn, each of which must fail. The texts are the pinned sources' (mlir/test at llvmorg-23.1.5, by
   file) or P's own."
   (:require [arbace.repr.mlir :as m]
@@ -14,6 +15,7 @@
             [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.irdl :as irdl]
+            [arbace.repr.mlir.names :as names]
             [arbace.mlir.diag :as d]
             [arbace.repr.mlir.dialects]))
 
@@ -307,6 +309,137 @@
                                       "%0 = tosa.clamp %arg0 {min_val = 0.0 : f32, max_val = 1.0 : f32, nan_mode = SOMETIMES} : (tensor<4xf32>) -> tensor<4xf32>")
     "invalid nan_mode value: SOMETIMES"]])
 
+;; queue 633, P9: the reader's SSA name scopes (arbace.repr.mlir.names): [label TEXT], a section whose expected-* lines are MLIR's
+;; diagnostics for it (none: it reads), judged as mlir-opt -verify-diagnostics judges (arbace.mlir.diag/judge-section) on the
+;; reader's error, its notes and the errors after it (names-judge); the pinned ones from IR/invalid.mlir and IR/parser.mlir by
+;; line, the others P's own
+(def names-cases
+  [;; IR/invalid.mlir:234
+   ["names: undeclared" (lines "func.func @undef() {"
+                               "  %x = \"xxx\"(%y) : (i32)->i32   // expected-error {{use of undeclared SSA value name}}"
+                               "  return"
+                               "}")]
+   ;; finalize's errors, one at each forward reference left, sorted by place (Parser.cpp:916-925)
+   ["names: undeclared, two" (lines "func.func @f() {"
+                                    "  \"xxx\"(%b) : (i32) -> ()   // expected-error {{use of undeclared SSA value name}}"
+                                    "  \"xxx\"(%a) : (i32) -> ()   // expected-error {{use of undeclared SSA value name}}"
+                                    "  return"
+                                    "}")]
+   ;; IR/invalid.mlir:250: a region's definitions end with it (popSSANameScope)
+   ["names: name scope" (lines "func.func @name_scope_failure() {"
+                               "  affine.for %i = 1 to 10 {"
+                               "  }"
+                               "  \"xxx\"(%i) : (index)->()   // expected-error {{use of undeclared SSA value name}}"
+                               "  return"
+                               "}")]
+   ;; IR/invalid.mlir:137
+   ["names: redefinition" (lines "func.func @redef() {"
+                                 "^bb42:"
+                                 "  %x = \"xxx\"(){index = 0} : ()->i32 // expected-note {{previously defined here}}"
+                                 "  %x = \"xxx\"(){index = 0} : ()->i32 // expected-error {{redefinition of SSA value '%x'}}"
+                                 "  return"
+                                 "}")]
+   ;; IR/invalid.mlir:159
+   ["names: redefinition of a block argument" (lines "func.func @argError() {"
+                                                     "^bb1(%a: i64):  // expected-note {{previously defined here}}"
+                                                     "  cf.br ^bb2"
+                                                     "^bb2(%a: i64):  // expected-error{{redefinition of SSA value '%a'}}"
+                                                     "  return"
+                                                     "}")]
+   ;; IR/invalid.mlir:192
+   ["names: type of a prior use" (lines "func.func @condbr_notbool() {"
+                                        "^bb0:"
+                                        "  %a = \"foo\"() : () -> i32 // expected-note {{prior use here}}"
+                                        "  cf.cond_br %a, ^bb0, ^bb0 // expected-error {{use of value '%a' expects different type than prior uses: 'i1' vs 'i32'}}"
+                                        "}")]
+   ;; IR/invalid.mlir:590
+   ["names: type of a definition" (lines "func.func @forward_reference_type_check() -> (i8) {"
+                                         "  cf.br ^bb2"
+                                         ""
+                                         "^bb1:"
+                                         "  // expected-note @+1 {{previously used here with type 'i8'}}"
+                                         "  return %1 : i8"
+                                         ""
+                                         "^bb2:"
+                                         "  // expected-error @+1 {{definition of SSA value '%1#0' has type 'f32'}}"
+                                         "  %1 = \"bar\"() : () -> (f32)"
+                                         "  cf.br ^bb1"
+                                         "}")]
+   ;; resolveSSAUse's result number past a definition's results (Parser.cpp:1150-1155; no test at the pin)
+   ["names: result number" (lines "func.func @f() {"
+                                  "  %0 = \"xxx\"() : () -> i32"
+                                  "  \"xxx\"(%0#1) : (i32) -> ()   // expected-error {{reference to invalid result number}}"
+                                  "  return"
+                                  "}")]
+   ;; IR/invalid.mlir:241
+   ["names: entry argument in use" (lines "func.func @duplicate_induction_var() {"
+                                          "  affine.for %i = 1 to 10 {   // expected-note {{previously referenced here}}"
+                                          "    affine.for %i = 1 to 10 { // expected-error {{region entry argument '%i' is already in use}}"
+                                          "    }"
+                                          "  }"
+                                          "  return"
+                                          "}")]
+   ;; IR/invalid.mlir:5
+   ["names: undefined block" (lines "func.func @bad_branch() {"
+                                    "^bb12:"
+                                    "  cf.br ^missing  // expected-error {{reference to an undefined block}}"
+                                    "}")]
+   ;; IR/invalid.mlir:12
+   ["names: block redefinition" (lines "func.func @block_redef() {"
+                                       "^bb42:"
+                                       "  return"
+                                       "^bb42:        // expected-error {{redefinition of block '^bb42'}}"
+                                       "  return"
+                                       "}")]
+   ;; IR/parser.mlir:1191: an isolated region's names (TestOpDefs.cpp:131's parseRegion with enableNameShadowing)
+   ["names: isolated region" (lines "func.func @op_with_passthrough_region_args() {"
+                                    "  %0 = arith.constant 10 : index"
+                                    "  test.isolated_region %0 {"
+                                    "    \"foo.consumer\"(%0) : (index) -> ()"
+                                    "  }"
+                                    "  %result:2 = \"foo.op\"() : () -> (index, index)"
+                                    "  test.isolated_region %result#1 {"
+                                    "    \"foo.consumer\"(%result#1) : (index) -> ()"
+                                    "  }"
+                                    "  return"
+                                    "}")]
+   ;; forward references of values and blocks, a type through an alias
+   ["names: forward references" (lines "!t = i32"
+                                       "func.func @f() {"
+                                       "  cf.br ^bb2"
+                                       "^bb1:"
+                                       "  \"xxx\"(%1, %2#1) : (i32, !t) -> ()"
+                                       "  return"
+                                       "^bb2:"
+                                       "  %1 = \"xxx\"() : () -> !t"
+                                       "  %2:2 = \"xxx\"() : () -> (i32, i32)"
+                                       "  cf.br ^bb1"
+                                       "}")]
+   ;; sibling regions define the same names
+   ["names: sibling regions" (lines "func.func @f() {"
+                                    "  affine.for %i = 1 to 10 {"
+                                    "    %x = \"xxx\"(%i) : (index) -> i32"
+                                    "  }"
+                                    "  affine.for %i = 1 to 10 {"
+                                    "    %x = \"xxx\"(%i) : (index) -> f32"
+                                    "  }"
+                                    "  return"
+                                    "}")]])
+
+(defn- names-judge
+  "A names case read (unregistered ops allowed, as the pinned tests' RUN lines allow them), its reader error with its notes
+  and the errors after it judged against its expected-* lines as mlir-opt -verify-diagnostics judges them: [agree? emitted]."
+  [^String text]
+  (let [em (try (g/parse-section text) []
+                (catch arbace.lang.ExceptionInfo e
+                  (let [x (ex-data e)]
+                    (if-not (:mlir/error x)
+                      (throw e)
+                      (-> [(d/error-at text (or (:at x) 0) (:mlir/error x))]
+                          (into (for [[p msg] (:mlir/notes x)] (d/error-at text p msg :note)))
+                          (into (for [[p msg] (:mlir/more x)] (d/error-at text p msg))))))))]
+    [(boolean (:ok (d/judge-section "names.mlir" text 0 (count text) em))) em]))
+
 ;; queue 633, P6: asmprinter/standalone-text (Attribute::print, Type::print: the bytecode writer's textual fallback, L9's
 ;; :textual-print) against mlir-opt's print of the same attribute or type in the oracle's record (Homebrew's 23.1.7, the
 ;; user's run; test/mlir/oracle-pin.edn), the case named: [label KIND TEXT EXPECTED CASE]
@@ -393,7 +526,7 @@
     [(count secs) fails]))
 
 (defn- case-of [l] (or (first (filter #(= l (first %)) section-cases)) (first (filter #(= l (first %)) error-cases))
-                       (first (filter #(= l (first %)) standalone-cases))))
+                       (first (filter #(= l (first %)) standalone-cases)) (first (filter #(= l (first %)) names-cases))))
 
 (defn- control-run
   "A negative control (test/mlir/controls-ops-p.edn), by the cases' labels. Mode :forms: the subject's forms against the
@@ -434,6 +567,10 @@
                         (if (= :pass (first (binding [asm/*broken* #{(:rule c)}]
                                               (try (m/check-section st) (catch Exception e [:threw (.getMessage e)])))))
                           :same :differs))
+      ;; queue 633, P9: a names case judged with arbace.repr.mlir.names' RULE broken (names/*broken*) must not agree with its
+      ;; expected-* lines
+      :names-broken (let [[_ st] (case-of subject)]
+                      (if (first (binding [names/*broken* #{(:rule c)}] (names-judge st))) :same :differs))
       :irdl-loc-broken (let [c' (first (filter #(= subject (first %)) irdl-loc-cases))]
                          (if (= (nth c' 3) (binding [irdl/*broken* #{(:rule c)}] (irdl-loc-of *mlir-test* c'))) :same :differs))
       :irdl-broken (let [[f irf] (first (filter #(= subject (first %)) irdl-cases))
@@ -467,6 +604,9 @@
     (doseq [[label _ _ want src :as c] standalone-cases]
       (let [got (try (standalone-of c) (catch Exception e (str "threw: " (.getMessage e))))]
         (ok (str label " = mlir-opt's, " src) (= want got) (str "got " (pr-str got) "\n     want " (pr-str want)))))
+    (doseq [[label text] names-cases]
+      (let [[agree em] (try (names-judge text) (catch Exception e [false (str "threw: " (.getMessage e))]))]
+        (ok (str label ", as -verify-diagnostics judges") agree (str "emitted " (pr-str em)))))
     (doseq [[f irf] irdl-cases]
       (let [[n fails] (try (irdl-judge mlir-test-dir f irf) (catch Exception e [0 [(str "threw: " (.getMessage e))]]))]
         (ok (str "irdl: " f " --irdl-file=" irf ", " (- n (count fails)) " of " n " sections as -verify-diagnostics judges")

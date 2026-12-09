@@ -1,0 +1,264 @@
+(ns arbace.repr.mlir.names
+  "repr/mlir's SSA name scopes (queue 633, P9): a port at llvmorg-23.1.5 of mlir/lib/AsmParser/Parser.cpp's OperationParser
+  value and block tables, run by the reader as it parses (arbace.repr.mlir.generic, arbace.repr.mlir.asm), so that their
+  errors come in the parse's order and stop it there, as Parser::emitError's failure does:
+
+  - pushSSANameScope and popSSANameScope (Parser.cpp:982-1022), the isolated name scopes (isolatedNameScopes: the top
+    level's, OperationParser's constructor :888, and a region a custom parser parses with enableNameShadowing), a region's
+    definitions dropped at its end, its blocks referenced and never defined `reference to an undefined block` (sorted);
+  - addDefinition (:1026-1068): `redefinition of SSA value '%x'` (note `previously defined here`), a forward reference
+    replaced, `definition of SSA value '%x#N' has type T` (note `previously used here with type U`);
+  - resolveSSAUse (:1120-1163): a known value's type checked, `use of value '%x' expects different type than prior uses: T
+    vs U` (note `prior use here`), `reference to invalid result number`, else a forward reference's placeholder;
+  - getBlockNamed (:2464-2478) and parseBlock's definition (:2416-2440): `redefinition of block '^bb'`;
+  - parseRegionBody's entry arguments (:2335-2362): `region entry argument '%x' is already in use` (note `previously
+    referenced here`);
+  - finalize (:914-930): the placeholders left, `use of undeclared SSA value name` at each, sorted.
+
+  A Type streamed into a diagnostic is quoted (DiagnosticArgument::print). Types compare as MLIR's uniqued types do: their
+  aliases followed and the spellings MLIR uniques to one object made one (unique-form, as arbace.mlir.verify's canon, track
+  M's, which makes the same resolution over the forms after the read); a type a port does not know (nil) compares equal to
+  any. The state lives in the parser state (arbace.repr.mlir.lex/ssa-scopes), made with the top level's scope when the
+  reader first asks for it.
+
+  *broken*: the negative controls' knob (test/mlir/controls-ops-p.edn's :names-broken), a set of rules each of which must
+  make its case fail: :undeclared (finalize's check skipped), :redefinition (a definition replaces a definition), :types
+  (no type compared), :result-number (no result number checked), :undefined-blocks (a region's blocks referenced and never
+  defined let pass), :block-redefinition (a block defined twice let pass), :entry-args (no entry argument checked), :notes (no note attached), :scopes (a region's definitions kept past its end, the isolated scope none)."
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.print :as pr])
+  (:import [java.util ArrayList HashMap HashSet IdentityHashMap]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *broken* "The negative controls' knob (see the namespace's doc): empty but in the controls." #{})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; types as MLIR uniques them
+
+(defn- resolve-alias [st x]
+  (loop [x x n 0]
+    (if (and (seq? x) (< n 64))
+      (case (first x)
+        type-alias (if-let [v (.get (l/type-alias-values st) (second x))] (recur v (inc n)) x)
+        attr-alias (if-let [v (.get (l/attr-alias-values st) (second x))] (recur v (inc n)) x)
+        x)
+      x)))
+
+(defn- unique-form
+  ";; The spellings MLIR's uniquing makes one object (arbace.mlir.verify's, track M's): a StridedLayoutAttr's offset 0 written
+  or not (AttributeParser.cpp, parseStridedLayoutAttr); a memref's memory space 0 dropped (BuiltinTypes.cpp:634,
+  skipDefaultMemorySpace), an integer memory space's type i64 written or not, its identity affine map layout dropped
+  (BuiltinTypes.cpp:656, MemRefType::get)."
+  [x]
+  (cond
+    (and (= 'strided (first x)) (= 3 (count x)) (= 0 (nth x 2))) (list 'strided (second x))
+    (and (= 'memref (first x)) (> (count x) 3))
+    (let [[_ dims elt & more] x
+          rank (if (vector? dims) (count dims) -1)
+          identity? (fn [a] (and (seq? a) (= 'affine-map (first a)) (= rank (second a)) (= 0 (nth a 2 nil))
+                                 (= (nth a 3 nil) (mapv #(symbol (str "d" %)) (range rank)))))
+          int0? (fn [a] (and (seq? a) (= 'int (first a)) (= 0 (second a))))
+          more (keep (fn [a] (cond (identity? a) nil
+                                   (int0? a) nil
+                                   (and (seq? a) (= 'int (first a)) (= 2 (count a))) (list 'int (second a) 'i64)
+                                   :else a))
+                     more)]
+      (apply list 'memref dims elt more))
+    :else x))
+
+(defn canon
+  "A type (or attribute) form with every alias of the parser state `st` replaced by its value, throughout, and the spellings
+  MLIR uniques to one object made one."
+  [st x]
+  (let [x (resolve-alias st x)]
+    (cond (seq? x) (unique-form (apply list (map #(canon st %) x)))
+          (vector? x) (mapv #(canon st %) x)
+          (map? x) (into {} (map (fn [[k v]] [k (canon st v)])) x)
+          :else x)))
+
+(defn- type-text ^String [t] (try (pr/type-str t) (catch Exception _ (pr-str t))))
+
+(defn- same-type?
+  "Whether the types `a` and `b` are one MLIR type: the same form, else the same once their aliases are followed and MLIR's
+  uniqued spellings made one, else the same canonical print; a type a port does not know (nil) is any type."
+  [st a b]
+  (or (contains? *broken* :types) (nil? a) (nil? b) (= a b)
+      (let [ca (canon st a) cb (canon st b)] (or (= ca cb) (= (type-text ca) (type-text cb))))))
+
+(defn- type-arg
+  "A Type streamed into a diagnostic: quoted (Diagnostics.cpp, DiagnosticArgument::print), aliases followed."
+  ^String [st t]
+  (str "'" (type-text (canon st t)) "'"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the scopes: [isolated-scopes block-scopes block-forward-refs placeholders]; an isolated scope [values definitions-per-scope]
+
+(defn- isos ^ArrayList [^objects s] (aget s 0))
+(defn- block-scopes ^ArrayList [^objects s] (aget s 1))
+(defn- block-fwds ^ArrayList [^objects s] (aget s 2))
+(defn- placeholders ^IdentityHashMap [^objects s] (aget s 3))
+(defn- top [^ArrayList a] (.get a (dec (.size a))))
+(defn- pop-last! [^ArrayList a] (.remove a (int (dec (.size a)))))
+
+(defn- top-iso ^objects [^objects s] (top (isos s)))
+
+(defn- push* [^objects s isolated]
+  (.add (block-scopes s) (HashMap.))
+  (.add (block-fwds s) (HashMap.))
+  (when isolated (.add (isos s) (object-array [(HashMap.) (ArrayList.)])))
+  (.add ^ArrayList (aget (top-iso s) 1) (HashSet.)))
+
+(defn- scopes
+  "The parser state's scopes, made with the top level's isolated scope (OperationParser's constructor) when first asked."
+  ^objects [st]
+  (or (l/ssa-scopes st)
+      (let [s (object-array [(ArrayList.) (ArrayList.) (ArrayList.) (IdentityHashMap.)])]
+        (push* s true)
+        (l/set-ssa-scopes! st s)
+        s)))
+
+(defn- fail-all!
+  "The errors `msg` at each of `locs` (sorted, as MLIR sorts them by place): the first thrown, the rest after it."
+  [st msg locs]
+  (let [[a & more] (sort locs)]
+    (try (l/fail! st msg (long a))
+         (catch arbace.lang.ExceptionInfo e
+           (throw (reduce (fn [e p] (l/more-errors st e (long p) msg)) e more))))))
+
+(defn- err!
+  "The error `msg` at `p` with its notes [[AT MSG] ...] (Diagnostic::attachNote)."
+  [st msg p notes]
+  (l/fail! st msg (long p) (when-not (contains? *broken* :notes) notes)))
+
+(defn push-scope!
+  "OperationParser::pushSSANameScope: a region's scope (`isolated`: a new isolated name scope)."
+  [st isolated]
+  (push* (scopes st) (and isolated (not (contains? *broken* :scopes)))))
+
+(defn pop-scope!
+  "OperationParser::popSSANameScope: the scope's blocks referenced and never defined are errors; its definitions dropped."
+  [st]
+  (let [s (scopes st)
+        ^HashMap f (pop-last! (block-fwds s))]
+    (when (and (not (.isEmpty f)) (not (contains? *broken* :undefined-blocks)))
+      (fail-all! st "reference to an undefined block" (vals f)))
+    (let [iso (top-iso s) ^ArrayList defs (aget iso 1)]
+      (if (= 1 (.size defs))
+        (pop-last! (isos s))
+        (let [^HashSet d (pop-last! defs) ^HashMap vs (aget iso 0)]
+          (when-not (contains? *broken* :scopes) (doseq [n d] (.remove vs n))))))
+    (pop-last! (block-scopes s))
+    nil))
+
+(defn finalize!
+  "OperationParser::finalize's checks of the names: the forward references never defined (`use of undeclared SSA value
+  name`, sorted), then the top level's scope popped."
+  [st]
+  (let [s (scopes st) ph (placeholders s)]
+    (when (and (not (.isEmpty ph)) (not (contains? *broken* :undeclared)))
+      (fail-all! st "use of undeclared SSA value name" (vals ph)))
+    (pop-scope! st)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values
+
+(defn- entries ^ArrayList [st ^String n]
+  (let [^HashMap vs (aget (top-iso (scopes st)) 0)]
+    (or (.get vs n) (let [e (ArrayList.)] (.put vs n e) e))))
+
+(defn- ensure-size! [^ArrayList e ^long n] (while (< (.size e) n) (.add e nil)))
+(defn- entry ^objects [^ArrayList e ^long k] (when (< k (.size e)) (.get e (int k))))
+
+(defn ssa-parts
+  "A use's symbol `%x#2` as [\"%x\" 2]; `%x` as [\"%x\" 0]."
+  [u]
+  (let [n (name u) i (.indexOf n "#")]
+    (if (neg? i) [n 0] [(subs n 0 i) (Long/parseLong (subs n (inc i)))])))
+
+(defn- at-of ^long [x ^long default] (if-let [p (:mlir/at (meta x))] (long p) default))
+
+(defn define!
+  "OperationParser::addDefinition: the value `n`#`k` of type `t` defined at `p`."
+  [st ^String n ^long k t ^long p]
+  (let [s (scopes st) e (entries st n)]
+    (ensure-size! e (inc k))
+    (when-let [ex (entry e k)]
+      (if-not (.containsKey (placeholders s) ex)
+        (when-not (contains? *broken* :redefinition)
+          (err! st (str "redefinition of SSA value '" n "'") p [[(long (aget ex 1)) "previously defined here"]]))
+        (do (when-not (same-type? st (aget ex 0) t)
+              (err! st (str "definition of SSA value '" n "#" k "' has type " (type-arg st t)) p
+                       [[(long (aget ex 1)) (str "previously used here with type " (type-arg st (aget ex 0)))]]))
+            (.remove (placeholders s) ex))))
+    (.set e (int k) (object-array [t (Long/valueOf p)]))
+    (let [^ArrayList defs (aget (top-iso s) 1)] (.add ^HashSet (top defs) n))
+    nil))
+
+(defn use!
+  "OperationParser::resolveSSAUse of the use `u` (a symbol `%x` or `%x#N` with its place) with the type `t`."
+  [st u t]
+  (let [[n k] (ssa-parts u)
+        k (long k)
+        p (at-of u (l/tstart st))
+        e (entries st n)]
+    (if-let [ex (entry e k)]
+      (when-not (same-type? st t (aget ex 0))
+        (err! st (str "use of value '" n "' expects different type than prior uses: " (type-arg st t) " vs " (type-arg st (aget ex 0)))
+                 p [[(long (aget ex 1)) "prior use here"]]))
+      (do (ensure-size! e (inc k))
+          (when-let [e0 (entry e 0)]
+            (when (and (not (.containsKey (placeholders (scopes st)) e0)) (not (contains? *broken* :result-number)))
+              (l/fail! st "reference to invalid result number" p)))
+          (let [ph (object-array [t (Long/valueOf p)])]
+            (.set e (int k) ph)
+            (.put (placeholders (scopes st)) ph (Long/valueOf p)))))
+    nil))
+
+(defn define-results!
+  "parseOperation's definitions of the op's result groups `results` (`%x`, `%x:N`, with their places) with the types `ts`
+  (nil: unknown), in order."
+  [st results ts]
+  (loop [[r & more] results i 0]
+    (when r
+      (let [x (name r) j (.indexOf x ":")
+            [n c] (if (neg? j) [x 1] [(subs x 0 j) (Long/parseLong (subs x (inc j)))])
+            p (at-of r (l/tstart st))]
+        (dotimes [m c] (define! st n m (nth ts (+ i m) nil) p))
+        (recur more (+ i (long c)))))))
+
+(defn define-entry-args!
+  "parseRegionBody's named entry arguments [[%a T] or [%a T L] ...] (their places on the symbols), after the region's scope
+  is pushed: an argument whose name the scope has seen is `region entry argument '%x' is already in use`."
+  [st args]
+  (doseq [[a t] args]
+    (let [[n k] (ssa-parts a) p (at-of a (l/tstart st))]
+      (when-not (contains? *broken* :entry-args)
+        (when-let [ex (entry (entries st n) k)]
+          (err! st (str "region entry argument '" n "' is already in use") p [[(long (aget ex 1)) "previously referenced here"]])))
+      (define! st n k t p))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; blocks
+
+(defn block-use!
+  "OperationParser::getBlockNamed: the block `^name` (its spelling without the caret) referenced at `p`, a forward reference
+  until it is defined."
+  [st ^String n ^long p]
+  (let [s (scopes st) ^HashMap bs (top (block-scopes s))]
+    (when-not (.containsKey bs n)
+      (.put bs n (Long/valueOf p))
+      (.put ^HashMap (top (block-fwds s)) n (Long/valueOf p))))
+  nil)
+
+(defn block-def!
+  "parseBlock's definition of the block `^name` labeled at `p`: its forward reference's, else a new one; one defined before
+  is `redefinition of block '^name'`."
+  [st ^String n ^long p]
+  (let [s (scopes st) ^HashMap bs (top (block-scopes s))]
+    (if (.containsKey bs n)
+      (when-not (or (.containsKey ^HashMap (top (block-fwds s)) n) (contains? *broken* :block-redefinition))
+        (l/fail! st (str "redefinition of block '^" n "'") p))
+      (.put bs n (Long/valueOf p)))
+    (.remove ^HashMap (top (block-fwds s)) n))
+  nil)
