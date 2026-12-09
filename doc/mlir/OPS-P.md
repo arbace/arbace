@@ -600,6 +600,102 @@ On mlir2-P-print, through the guard, times from `date -u` (2026-12-09):
 | `oracle selftest` (SELF-TEST) | generic 7,523 pass; canonical 7,499 pass, 24 expected-error (518 both reject, all at the same line and column); the bytecode part ok; no FAIL | 08:13:16-08:17:46 |
 | L's judge, `--only` the ten cases, on L's 477aa4012 with P6's head and the patch | 29 rows pass, the 30th fails at its read alone; 43 controls and checks behave | 08:18:00-08:19:04 |
 
+## P7 (the coordinator's message of 2026-12-09, after P6's acceptance; on mlir2-P-print d058c7d5f)
+
+Three items: the one unregistered-dialect flag, proposed with the diag rows it would move; the print cell's 19 deferred rows,
+listed by class and owner, P's taken; the review of L's add-locs move when L posts it.
+
+### The one flag
+
+MLIR has one flag, `MLIRContext::allowsUnregisteredDialects`, read by parseGenericOperation (AsmParser/Parser.cpp:1541-1553: an
+op neither registered nor of a registered dialect, refused at the token after its name), OpaqueAttr::verify
+(BuiltinAttributes.cpp:440), OpaqueType::verify (BuiltinTypes.cpp:321) and the bytecode reader (BytecodeReader.cpp:2048). The
+reader had two: P5's `g/*allow-unregistered*` (the generic op) and builtin's `b/*allow-unregistered-dialect*` (the opaque checks).
+Since P7 builtin's is the one: generic's is gone, its check reads builtin's; the oracle's judges bind it from the case's flags
+(`arbace/mlir/oracle_canonical.ae`), mlir-rewrite binds it true, the diag check as before, and print-check's mlir-opt from
+`-allow-unregistered-dialect`. L's bytecode reader keeps its `:allow-unregistered` option and M's verifier its opts' flag: each
+is given the flag by its caller, as MLIR's reader takes the context's.
+
+It moves no diag row: the diag check (`--verify expects valid`, plain, held to its record) at d058c7d5f and with the one flag gave
+both expects 1,947 pass / 119 fail / 3 refused / 654 left and valid 4,707 / 0, the same classes, the controls failing as they
+must; `rows.edn` the same but one row's detail (IR/invalid-unregistered.mlir#0's stage `:resolve` to `:read`: the refusal now
+the read's, as mlir-opt's is), not a field of the record. So it was built (2c60357d6). In both oracle text judges two rows
+improve, IR/invalid-unregistered.mlir#1 and #2, `:expected-error` to `:pass` ("both reject" at mlir-opt's 4:31: the judge's
+print now refuses an opaque attribute or type without the case's flag, as OpaqueAttr::verify and OpaqueType::verify do); both
+records re-recorded with that justification (96a56f7df). asm-test: D3's error cases gain parseGenericOperation's refusal without
+the flag, at 1:26, with its control (the same text read with the flag: no error).
+
+### The print cell's 19 deferred
+
+Listed by `reap.main`'s own `judge-cell` over mlir2-row 321789d57's `cells.edn` and records (print 17,153 / 99 / 19, 537 n/a, as
+the row reads), posted on the board (2026-12-09T08:44:20Z):
+
+| source | class (file) | owner | rows |
+|---|---|---|---|
+| read-results | `:tier-2-op` (divergences-read.edn) | E1 (E1j) | 2: Conversion/ControlFlowToSCF/invalid.mlir#0 (spirv.mlir.loop), unknown-cf-op.mlir#0 (spirv.Variable) |
+| print-results | `:irdl-dynamic` (divergences-print.edn) | P | 1: Dialect/IRDL/test-cmath.mlir (mlir-opt's `--irdl-file`) |
+| bytecode-results | `:pass-not-simulated` (divergences-bytecode.edn) | L | 16: `-test-bytecode-roundtrip` 12, `-pass-pipeline` 2 (bytecode-lazy-loading.mlir:1-2), `-canonicalize` 2 (i1_roundtrip.mlir:2-3) |
+
+D's and M's: none. E1j has since read its two (the board, 2026-12-09T08:51:56Z).
+
+### mlir-opt's `--irdl-file`
+
+`arbace.repr.mlir.irdl` (`arbace/repr/mlir/irdl.ae`) ports, at llvmorg-23.1.5: MlirOptMain.cpp:390-417's loadIRDLDialects (the
+file read, then the dialects loaded before the input is read, :667-669); IRDLLoading.cpp's loadDialects (checkCorrectAnyOf over
+the module, its error at the module op; the types' and attributes' verifiers, getAttrOrTypeVerifier and irdlAttrOrTypeVerifier;
+the ops' createVerifier with getSegmentSizes, irdlOpVerifier and irdlRegionVerifier, one ConstraintVerifier for both, both run);
+IRDLVerifiers.cpp's ConstraintVerifier (a variable assigned once, then compared) and its constraints (is, base by reference or by
+name, the dynamic parametric types and attributes, any, any_of without emitting then its own message, all_of stopping at its first
+failure, the region constraint with its `see the operation` note); IRDLOps.cpp's getVerifiers and IRDLSymbols.cpp's
+lookupSymbolNearDialect; ExtensibleDialect.cpp's DynamicDialect::parseType and parseAttribute (the keyword, `expected dynamic
+type` for a name the dialect does not define, typeOrAttrParser's parameters, the definition's verifier through getChecked at the
+symbol data's start).
+
+The reader's side: builtin's `*dynamic-dialects*` (nil but while mlir-opt runs with `--irdl-file`) holds the loaded dialects; a
+dynamic dialect counts as registered (its symbols parsed by its definitions, not kept opaque; its generic ops read without
+`-allow-unregistered-dialect`; its resources' dialect known). A dynamic type or attribute is held as the opaque form of
+DynamicType::print's text (the name, then typeOrAttrPrinter's `<...>` of the parameters each printed as Attribute::print prints
+it, asmprinter's `standalone-text`), its parameters in the form's metadata, so every printer prints it as MLIR does. The
+verifier's side: after the read, `verify-ops` walks the module (pre-order, the first failing op) and runs a defined op's IRDL
+verifier, or Verifier.cpp:399-402's error for an op its dynamic dialect does not define. The builtin types' and attributes'
+abstract names (`builtin.integer`, `builtin.f32`, `builtin.dense_typed_elements`, ...) are BuiltinTypes.td's and
+BuiltinAttributes.td's mnemonics. Kept as the pin has them: getBases' `hasAny = false; hasAny &= ...` (an any_of's arguments
+never count as `irdl.any`), the `is` bases never gathered, DynParametricAttrConstraint's `NAME.DIALECT` in its message, the
+`expected type, got attribute '` message without its closing quote, the count message's parameters and constraints in that order.
+
+Checks: print-check's Dialect/IRDL/test-cmath.mlir passes (its RUN line's two mlir-opt runs, the second reading the first's
+print; FileCheck's lines), with the control `:broken-irdl-unloaded` (asmprinter's `:irdl-unloaded`: the option taken, the file not
+loaded, so the cmath ops are refused). ops-test-p adds the pin's four `--irdl-file -verify-diagnostics` tests
+(Dialect/IRDL/test-type.mlir, testd.mlir, cyclic-types.mlir, variadics.mlir: 89 sections, outside the corpus's tiers), each
+section read and verified with its IRDL file loaded and judged against its expected-* lines by arbace.mlir.diag: 89 of 89, with
+three controls (irdl's `:irdl-no-verify` on testd.mlir and variadics.mlir, test-type.mlir with cyclic-types.irdl.mlir loaded),
+each failing as it must. `:irdl-dynamic` is closed. The tests' FileCheck lines on the output of the passing sections are not
+judged there (print-check's mlir-opt has no `-verify-diagnostics`). An op's diagnostics are at its name's token, never its first
+result's (Parser.cpp:1529 parseGenericOperation's srcLocation, :2085 and :2181 parseCustomOperation's opLoc; L's finding on
+add-locs, 2026-12-08T18:34:50Z); `-verify-diagnostics` checks lines only, so ops-test-p's `irdl loc` case checks the column
+(`%0 = "testd.eq"() : () -> i64` at 2:8), with the control `irdl-loc-results-eq` (irdl's `:loc-results`, the first result's
+place, 2:3: it must differ and does).
+
+### P7's measure
+
+On mlir2-P-print, through the guard, times from `date -u` (2026-12-09):
+
+| check | result | UTC |
+|---|---|---|
+| diag check, `--verify expects valid`, plain, at d058c7d5f and with the one flag | both expects 1,947 pass / 119 fail / 3 refused / 654 left, valid 4,707 / 0, equal to the record; controls as they must | before 08:42 (the board's 08:44:20Z) |
+| both oracle text judges with the one flag, `--record` then plain (96a56f7df) | 5,982 pass, 0 fail, 1,541 expected-error each; two rows `:expected-error` to `:pass` (IR/invalid-unregistered.mlir#1, #2) | before 08:53:45Z (the board) |
+| print-check `--record` with `--irdl-file` (815017321) | 181 of 184 pass, 3 refused (`:other-tools`, `:pass-pipeline`, `:tool-cli`); one row moved (Dialect/IRDL/test-cmath.mlir `:refused` to `:pass`); 27 of 27 controls hold | 09:06:31-09:07:40 |
+| after mlir2-1208 392fa9a8a merged (7fe5bc11b): print-check, plain | 181 pass, 3 refused, equal to its record; 27 of 27 controls hold | 09:08:30-09:09:41 |
+| ops-test-p | 0 failing; the four IRDL tests 89 of 89 sections, three controls differ as they must | 09:09:41-09:10:02 |
+| format-test | 218 ok | 09:10:02-09:10:08 |
+| asm-test | ok | 09:10:08-09:10:13 |
+| attrs | the run equals the record; the controls hold | 09:10:13-09:10:37 |
+| roundtrip | exit 0: core tier 8,807 pass, 534 expects-errors, 2 empty-entry-block; core-conversion 782 of 785; samples 10 of 10 | 09:10:37-09:13:15 |
+| oracle judge, plain | 5,983 pass, 0 fail, 1,540 expected-error, equal to its record; ok | 09:13:15-09:14:23 |
+| oracle judge `--canonical`, plain | 5,983 pass, 0 fail, 1,540 expected-error, equal to its record; ok | 09:14:23-09:15:47 |
+| `oracle selftest` (SELF-TEST) | generic 7,523 pass; canonical ok; the bytecode part ok (bc-default 206 pass, 10 rejected); no FAIL | 09:15:47-09:21:44 |
+| the op's location at its name (irdl's op-loc): ops-test-p, print-check | 0 failing (the `irdl loc` case and its control); print-check 181 of 184 equal to its record, 27 controls | 09:22:27-09:24:07 |
+
 ## Decisions
 
 - DECISION 633-P1 (a): a location the C++ takes from the source position (`getEncodedSourceLoc`: `parseOptionalLoc` without a
@@ -690,3 +786,6 @@ After P6: print-check 180 of 184 (mlir-rewrite ported); its 4 non-passes classed
 three n/a by the user's call. L9's `:textual-print` waits on L's writer taking `asmprinter/standalone-text` (the patch in "P6").
 The two flags of unregistered dialects stay apart until E1i lands; then P proposes their unification to the coordinator with
 the diag rows it would move.
+
+After P7: print-check 181 of 184 (`--irdl-file`, IRDL's dialects ported); its 3 non-passes are n/a by the user's D633-13 (a). The
+reader has one unregistered-dialect flag, builtin's, as MLIR has one.
