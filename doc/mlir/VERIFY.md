@@ -505,6 +505,29 @@ The core tier's records do not move (the proofs below). The cases and their cont
 smt.check, a public declaration, an opaque body, a float and an XeGPU encoding that do differ, conditional's `cond` region
 without its argument, an op the transform dialect does not register, an smt.eq of no input).
 
+### Tier 2: `--irdl-file` (queue 633, P11), on mlir2-P-print at 159724ad8
+
+The diag check read no RUN line's `--irdl-file`, so the five tier-2 files whose runs name one (`grep -l 'RUN:.*irdl-file'` over
+the tier's 1,461 files: Dialect/IRDL/cyclic-types.mlir, test-cmath.mlir, test-type.mlir, testd.mlir and variadics.mlir; none of
+the core tier's 1,136) failed all their 59 sections at the read, `!"testd"<...>` a type of an unregistered dialect. Now:
+`run-options` takes `:irdl-file` (`--irdl-file=F` or `--irdl-file F`, one dash or two, the first run that names one);
+`file-options` loads its dialects once per file before any section is read, as MlirOptMain.cpp:667-668's loadIRDLDialects
+(lit's `%S` the file's directory; arbace.repr.mlir.irdl/load-text, the read level's loader since P7; a file that does not load
+throws); `section-diags` binds them as b/*dynamic-dialects* for the read and the verifier. In arbace.mlir.verify a dynamic
+dialect is registered, and its defined ops are registered ops (DynamicOpDefinition, IRDLLoading.cpp:421-425) with no trait, whose
+verifyInvariants is IRDL's verifier (irdlOpVerifier then irdlRegionVerifier, :384-392; irdl's `verify-op-form`), each error at
+its place with its notes; an op the dynamic dialect does not define keeps Verifier.cpp's `unregistered operation ... does not
+allow unknown operations`. Without b/*dynamic-dialects* bound (every core-tier section, every other level) none of it acts.
+
+Measured on those 59 sections alone (`.tmp/p/p11/diag.sh LIST ROWS`, `arbace_tool -m arbace.mlir.diag.check LIST ROWS LIST test/mlir
+yes "" partial ""` through the guard, 2026-12-09T14:56:23Z, 1 s) against D-format5's rows of the same sections
+(m2-df's `.tmp/df5/diag-rows-t2-final.edn`): 59 from `:fail` to `:pass`, 58 expects (6 at the read, their first error matched at
+its line; 52 at the verification, all matched) and test-cmath.mlir's valid one. The other tier-2 sections are out of its reach
+(no `--irdl-file`), not rerun. `bin/repr-mlir diag test`: 112 of 112, with its new cases: the option's two spellings, and
+testd.mlir's `@failedEqConstraint` passing with its dialects loaded, its two negative controls failing as they must (the file's
+dialects not loaded: the read's `operation being parsed with an unregistered dialect`; irdl's `:irdl-no-verify`: the expected
+`expected 'i32' but got 'i64'` not produced). The core tier's diag check was not rerun: no core-tier file names `--irdl-file`.
+
 ## Decisions
 
 **DECISION 633-M1 (the verify hook is opt-in).** `arbace.mlir.verify` sets `asm/verify-hook` only when `(v/install-verify-hook!)`

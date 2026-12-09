@@ -165,7 +165,15 @@
 (defn registered-dialect?
   "A dialect mlir-opt registers (MLIRContext::getOrLoadDialect succeeds): the reader's registry, asm/dialect-registered? (the ODS
   table's dialects, builtin, and those registered outside the table: test_dyn, test_irdl_to_cpp; queue 633 M, tier 2)."
-  [^String d] (asm/dialect-registered? d))
+  [^String d] (or (asm/dialect-registered? d)
+                  ;; queue 633, P11: a dynamic dialect of the run (mlir-opt's --irdl-file, MlirOptMain.cpp:667-668), loaded
+                  (contains? b/*dynamic-dialects* d)))
+
+(defn- irdl-def
+  "The definition of a dynamic dialect's op (queue 633, P11: --irdl-file's, arbace.repr.mlir.irdl), nil without one: a
+  registered op (DynamicOpDefinition, IRDLLoading.cpp:421-425) with no trait, its verifyFn IRDL's verifier."
+  [^String n]
+  (when b/*dynamic-dialects* ((requiring-resolve 'arbace.repr.mlir.irdl/op-def-of) n)))
 
 (def ^:private dynamic-ops
   "The test dialect's ops defined at run time (test/lib/Dialect/Test/TestDialect.cpp:239-303, DynamicOpDefinition::get):
@@ -198,7 +206,7 @@
   "An op mlir-opt registers: the ODS table's, the test dialects' dynamic ones, and the reader's ops outside the table (their
   traits and verifiers not known here: none judged)."
   [^String n]
-  (or (some? (asm/op-def n)) (contains? dynamic-ops n) (contains? @ops-outside-the-table n)))
+  (or (some? (asm/op-def n)) (contains? dynamic-ops n) (contains? @ops-outside-the-table n) (some? (irdl-def n))))
 
 (def ^:private T "::mlir::OpTrait::")
 
@@ -1356,6 +1364,18 @@
          (cond (= "builtin.module" n) (verify-module V o)
                (:tmp x) true
                (dynamic-ops n) (verify-dynamic V o (:verify (dynamic-ops n)))
+               ;; queue 633, P11: a dynamic dialect's op, its verifyFn IRDL's (irdlOpVerifier, irdlRegionVerifier): its
+               ;; errors at their places, each note after its error
+               (irdl-def n)
+               (let [c (:c V)
+                     ds ((requiring-resolve 'arbace.repr.mlir.irdl/verify-op-form) (:form x))]
+                 (if (empty? ds)
+                   true
+                   (loop [[d & more] ds]
+                     (if (nil? d) false
+                         (let [notes (take-while #(= :note (:severity %)) more)]
+                           (apply emit! c (pos-loc c (:pos d)) (:message d) (map (fn [n] [(pos-loc c (:pos n)) (:message n)]) notes))
+                           (recur (drop (count notes) more)))))))
                :else (if-let [f (:verify (.get ^java.util.Map asm/op-registry n))] (run-port V o f) true)))))
 
 (defn- verify-implicit-terminator [V o trait]
