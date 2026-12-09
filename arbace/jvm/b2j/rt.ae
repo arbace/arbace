@@ -1,0 +1,52 @@
+;; b2j's run-time support (doc/jvm/B2J.md, "invokedynamic"): the call sites whose bootstrap's semantics are not one Java form,
+;; as Java forms, so that the lifted classes need nothing but the Java subset and this class. Their rules are the loader's
+;; (arbace.lang.BytecodeCode's switchIndex: SwitchBootstraps.typeSwitch and enumSwitch). A crop's namespace
+;; (arbace_crop_paths), evaluated from the checkout.
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns arbace.jvm.b2j.rt)
+
+(defclass ^:public ^:final arbace.jvm.b2j.Rt
+  (constructor ^:private [this])
+
+  ;; SwitchBootstraps.typeSwitch: the first label from restart that o matches (a Class o is an instance of, a String equal to
+  ;; o, an Integer equal to a Character's, Byte's, Short's or Integer's value, else equals), -1 for null, the labels' count
+  ;; when none
+  (method ^:public ^:static typeSwitch ^int [o ^int restart ^Object/1 labels]
+    (.index (Rt.) o restart labels false))
+
+  ;; SwitchBootstraps.enumSwitch: a String label the constant's name
+  (method ^:public ^:static enumSwitch ^int [o ^int restart ^Object/1 labels]
+    (.index (Rt.) o restart labels true))
+
+  ;; a primitive type pattern's label (JEP 455's exactness, as SwitchBootstraps tests it): the boxed selector's own type,
+  ;; or a widening that loses nothing (the integral ones, and int, short, byte and char to double)
+  (method ^:private ^:static exact ^boolean [^Class l o]
+    (let [t (cond (instance? Integer o) Integer/TYPE (instance? Long o) Long/TYPE (instance? Short o) Short/TYPE
+                  (instance? Byte o) Byte/TYPE (instance? Character o) Character/TYPE (instance? Float o) Float/TYPE
+                  (instance? Double o) Double/TYPE (instance? Boolean o) Boolean/TYPE :else nil)]
+      (cond (nil? t) false
+            (identical? t l) true
+            (identical? l Long/TYPE) (or (identical? t Integer/TYPE) (identical? t Short/TYPE) (identical? t Byte/TYPE) (identical? t Character/TYPE))
+            (identical? l Integer/TYPE) (or (identical? t Short/TYPE) (identical? t Byte/TYPE) (identical? t Character/TYPE))
+            (identical? l Double/TYPE) (or (identical? t Integer/TYPE) (identical? t Short/TYPE) (identical? t Byte/TYPE) (identical? t Character/TYPE) (identical? t Float/TYPE))
+            (identical? l Short/TYPE) (identical? t Byte/TYPE)
+            :else false)))
+
+  (method ^:private index ^int [this o ^int restart ^Object/1 labels ^boolean enum]
+    (when (nil? o) (return -1))
+    (loop [^int i restart]
+      (if (< i (alength labels))
+          (let [l (aget labels i)]
+            (if (cond
+                  (instance? Class l) (if (.isPrimitive (cast Class l)) (Rt/exact (cast Class l) o) (.isInstance (cast Class l) o))
+                  (instance? String l) (if enum (.equals (.name (cast Enum o)) l) (.equals l o))
+                  (instance? Integer l) (cond (instance? Character o) (== (.intValue (cast Integer l)) (unchecked-int (.charValue (cast Character o))))
+                                              (instance? Number o) (and (not (instance? Long o)) (not (instance? Float o))
+                                                                        (not (instance? Double o))
+                                                                        (== (.intValue (cast Integer l)) (.intValue (cast Number o))))
+                                              :else false)
+                  :else (.equals l o))
+                i
+                (recur (unchecked-inc-int i))))
+          (alength labels)))))
