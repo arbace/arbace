@@ -404,3 +404,15 @@ written ahead and brought to the user. Context, measured today: main's history h
 2026-10-06 to 10-08) and the old jar seed `seed/arbace-seed.jar` (7.5 MB, 2026-10-08 to 10-12). Whether the history is rewritten to
 drop them (filter-repo: every commit's and tag's SHA changes, the journals' citations with them) is not decided: until the user
 rules, the move takes the seed out of the tree going forward only.
+
+## 2026-12-09: the great-great milestone sketched (the user): arbace-2026 and a fresh arbace
+
+The user: "Rewriting history is not necessary." And the milestone's sketch: the GitHub repo arbace/arbace renamed arbace-2026 (its
+whole history kept there), then a fresh arbace repo made from a shallow copy of arbace-2026; in it several side parts trimmed (the box,
+the UI experiments: projects of their own later); the fresh repo only for developing the essentials of the Arbace common
+representation with the crops as interfaces (doc/CORE-SURVEY.md). Discussed with the host (its points: the root commit verifiable as
+arbace-2026's final tag's tree; the seeds out of git first; the tools that read history from git tags fetched from arbace-2026 by pin;
+the box's entanglement with the core, `tamago/goroot` in goi's table and `gate_key`; doc/ and CLAUDE.md trimmed; a freeze point for
+the in-flight branches; the proof a clean run in a fresh clone). The user agreed and asked for a survey; ruled: "We should not worry
+about the side effects of the GitHub rename" and "The entangled box is to be discussed fairly later". The survey,
+doc/GREAT-GREAT-SURVEY.md (proposals GGS1...), is being written on the branch `ggm-survey-1209`.
