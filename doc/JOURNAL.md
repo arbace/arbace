@@ -198,3 +198,64 @@ Asked as decidables (the user: "Ask the decidables"):
   uncommitted record files, `test/rust/records/rust-front-rsi.{tsv,sha256}`. Rust is at 100/100/100 without them. Their patch
   (318 lines) and the text of its `.tmp` (2,386 files) are in `.tmp/keep/rust-host-1203c/`; the branch stays on mac at
   `a499435f1`; the worktree and the local branch are removed (2.8 GB). The disk: 81 GB free.
+
+## 2026-12-08: kernel-demo K1 on Arbace's side: repr/c's GNU gaps, extended asm as forms, the kernel's TUs printed back
+
+- **The task** (the main session's brief, K1 of the kernel demo; doc/KERNEL-DEMO-SURVEY.md §8 on `kernel-demo-survey-1207`
+  `5813d4821`, KDS12 (a) decided by the user 2026-12-07): repr/c reads every C translation unit of the minimal Linux 7.3.8 kernel
+  (539, gcc's `-E` output with the kernel's own flags from Kbuild's `.cmd` files) into forms and prints them back, and the kernel
+  built from the printed C boots as the reference. Branch `kernel-k1-1207` from mac/n3-1206 `24aeb29ac`; the subject pinned by K0
+  (`/root/kernel-demo`, `pin/linux.edn`), its tree and builds in the store (`.tmp/kernel-demo`), nothing of the kernel committed.
+- **repr/c, general GNU C, each with a fixture of `test/c/c23/`** (gnu_*.c, their mode from dg-options, which
+  bin/lib/repr-c/c23check
+  now passes to gcc in place of -std=c23; `ref-syntax-gcc15.tsv` re-recorded, 68 files; corpora.edn's c23 count 68):
+  `__typeof_unqual__`/`__typeof_unqual` keywords in every mode (gcc's RID_TYPEOF_UNQUAL, D_CONLY); `__auto_type` among
+  qualifiers and storage classes (c_parser_declspecs' RID_AUTO_TYPE; `:c/auto-quals`, the checker qualifying the initializer's
+  type); extended asm as SPEC §7.9's form (CS76 (b) in effect, by KDS12 (a)), ci's builder and checker reading it; an empty member
+  declaration (`struct { void *lock; ; }`, DEFINE_LOCK_GUARD_0) no member, was `int int;`; an enum's trailing attributes
+  (`enum e { A } __attribute__((__packed__));`) printed, were dropped; line markers printed as `# N "file"` (gcc's
+  -fpreprocessed names the object's FILE symbol from such a first line only: libcpp's read_original_filename); `bin/repr-c
+  reprint`; `__auto_type` as a for's declaration (`for (__auto_type p = ...)`, the kernel's scoped user access, was refused);
+  a plain character constant's value under `-funsigned-char` (`'\377'` 255, as gcc; it was -1 whatever the options: n_tty.c's
+  `c == '\377'` on a u8 printed `c == -1`, its object's PARMRK doubling folded away, the one object found differing in code).
+  Found by the kernel: the empty member, the enum's attributes, the marker's spelling (lib/string.c, init/calibrate.c,
+  and the object's FILE symbol).
+- **Speed:** place-directives! scanned a list's items for each directive: a `.i` file's thousands of line markers among thousands
+  of top-level items made convert quadratic (lib/cmdline.c, 415 KB: 28.6 s of 33; init/calibrate.c, 900 KB: 96 s). Fixed by a
+  binary search over the list's ordered main-file items (main-index, by owner; a Long index, as the loop's: an Integer key missed
+  the printer's HashMap and dropped pp_elifdef.c's last #endif, caught by c-c23). On stage 0 a changed namespace is evaluated
+  whole (about twice the compiled time), so the kernel run used an overlay (the demo's `bin/lib/k1_overlay.py`): the base's
+  repr/c (stage 0's compiled copy) as the source path and only the top-level forms the branch changed evaluated over it, the
+  same code (the printed C's digests equal to the branch's own runs on the TUs run both ways).
+- **C's checks:** the corpora's round trips equal or known as before but two classes of the evaluated host (stage 0 evaluates a
+  changed namespace from the checkout): torture-compile's limits-externdecl.c (and, under the host's load, gcc-c23's
+  c23-binary-constants-1.c: 153 s on the base's compiled repr/c, 157 s with the branch's forms) past the evaluated read's 120 s
+  budget (`eval-limits`), and torture-compile's limits-{pointer,exprparen,declparen,structnest}.c a stack overflow in the tree
+  check, which the base's compiled parse on stage 0 shares (their recorded passes are a compiled host's); c-dg-essential 92 of 92,
+  c-check-essential and c-aot-essential pass (compcert/fft.c past its time under load, passing alone), `bin/ci repl-session` and
+  c2j-check (27 sources) pass
+- **The kernel:** 539 of 539 vmlinux units (gcc `-E` with each unit's Kbuild command) read, printed in `:full` byte for byte, and
+  their `:lines` print compiled by the unit's own command and objtool step to the reference's object byte for byte; the 539
+  printed objects linked by Kbuild's own steps (3 recompiled, none a printed object): vmlinux, bzImage and System.map equal to the
+  reference's; booted twice by the reference VMM: 128 of 129 lines byte for byte, the 129th the kvm-clock sched offset (KDS6's
+  timing class), `bin/judge-boot` passing; the controls (a constant changed in lib/bcd.c's print, bcd's print compiled as
+  lib/ctype.o) each giving another object. The demo's driver and records on `/root/kernel-demo`'s branch `k1-print-proof`
+  (`b148736`), not merged. About 80-180 s a unit on stage 0 with a run-time overlay of the branch's changed forms, one unit at a
+  time under the heavy lock (8 GiB): about 14 hours
+- **Alternatives considered:** reading with the port's own preprocessor (KDS12 (b), later); level 1 (the `:lines` print read
+  again) at scale: it doubles the time and the objects' equality is the stronger judge of the `:lines` print, so it did not run
+  (`--reread` on
+  demand); a compiled host for the branch (`bin/arbace-go --build`,
+  about 30 GiB) was not run beside the essential gate's 33 GiB build: proposed (KDS20).
+- **Refused:** a detached rerun of torture-compile's limits-externdecl.c alone at a larger read budget (120 and 900 s) under the
+  heavy lock (12 GiB) was refused by the session's safety check and not run; the file stays in its `eval-limits` class here. The
+  kernel's units were read across the branch's states (each row its own run, the record naming the last commit), the char
+  signedness given to the read only since n_tty.c's rerun: a unit read before prints a `'\2xx'` constant signed, its object equal
+  all the same.
+- **Proposals:** KDS20 a compiled host for K1-scale reads (stage 0 evaluates the branch's changed repr/c; a re-seed or the gate's
+  build makes the reads about twice as fast); KDS21 header units or a parse cache across units (each unit reads the same ~2 MB of
+  headers again: the lever for K2's budget, CS30 (a)); KDS22 ci's checker over the kernel's units (K1 read and printed, did not
+  check); KDS23 stage 0's stack for deep nesting (torture-compile's limits-* overflow the compiled parse too); KDS24 the
+  boot-level mutant (a printed unit's constant changed must change the transcript), beside the object-level controls
+
+(This entry was written on `kernel-k1-1207` against the journal before the reset; moved here unchanged at its merge into next, 2026-12-09, as the agenda planned.)
