@@ -91,6 +91,15 @@ lacks CLAUDE.md "the live parts wait in"
 lacks CLAUDE.md "The fragments of later batches (haskell,"
 has CLAUDE.md "\`gate-run.bash\`, \`cover.bash\` and since JO1 \`jdk26u.bash\`"
 has CLAUDE.md "\`arbace_embedded_resources\` (si's \`scheme/psyntax/psyntax.pp.ae\`)"
+# GG1, GG2 (doc/GREAT-GREAT-SURVEY.md): the seed out of git, the old history by pin
+has CLAUDE.md "since JO1 \`jdk26u.bash\`, keyed with the pin \`jdk/javac/platform.sha256\`, and since GG2 \`arbace2026.bash\`"
+has CLAUDE.md "the main checkout's cache \`.tmp/seeds/SHA256.tar.xz\`"
+has CLAUDE.md "\`ARBACE_SEED_OFFLINE=1\` never fetches"
+has CLAUDE.md "(a kept stage 0 never downloads)"
+has CLAUDE.md "\`bin/arbace-2026 fetch|check|show|worktree|ancestors\`"
+has CLAUDE.md "\`test/gate/ancestors-arbace-2026.txt\`"
+lacks CLAUDE.md "- \`seed/arbace-seed-go.tar.xz\` is the seed of the bootstrap"
+lacks CLAUDE.md "\`bin/seed --check\` checks the hash;"
 
 # the negative control (queue 421): each wrong claim below, put into a copy of CLAUDE.md, must fail this test
 if [ -z "${CLAUDE_MD_CONTROL:-}" ]; then
@@ -111,6 +120,7 @@ s/`wasm-essential`, `llvm-essential`,/`wasm-check-essential`, `llvm-essential`,/
 s/ si-ecraven-aot, / /
 s/sixteen rows, 64 cells since/fifteen rows, 60 cells since/
 s/each of the sixteen crops'/each of the fifteen crops'/
+s/since GG2 `arbace2026.bash`, its pins/its pins/
 CONTROLS
   rm -f "$ctl" "$ctl.log"
 fi

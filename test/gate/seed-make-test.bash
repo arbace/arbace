@@ -35,7 +35,7 @@ mkdir -p "$g3/work-$h/mod/cmd/arbace" "$g3/j2g/prog" "$g3/$h"
 echo 'module arbace' > "$g3/work-$h/mod/go.mod"; echo 'package main' > "$g3/work-$h/mod/cmd/arbace/main.go"
 echo arbace.core > "$g3/j2g/prog/namespaces.txt"; printf '#!/bin/sh\n' > "$g3/$h/arbace"; chmod +x "$g3/$h/arbace"
 version=$(cd "$P" && bash -c ". bin/lib/version.bash; arbace_version '$P'")
-make() { (cd "$P" && ARBACE_SEED_GO_BUILD=$g3 bin/seed --make "$@") > "$T/make.log" 2>&1; }
+make() { (cd "$P" && ARBACE_SEED_CACHE=$T/cache ARBACE_SEED_GO_BUILD=$g3 bin/seed --make "$@") > "$T/make.log" 2>&1; }
 vouch() { printf '{:holds true :g3-sha256 "%s" :version %s}\n' "$(sha256sum < "$g3/$h/arbace" | cut -c1-64)" "${1:-$version}" > "$g3/fixpoint.edn"; }
 
 # finding 1: the describe at 12, ARBACE_VERSION honoured only for this commit, clean, this runtime
@@ -59,7 +59,7 @@ git -C "$P" checkout -q doc/n.md
 
 # finding 2: a G3 the fixpoint did not vouch for
 rm -f "$g3/fixpoint.edn"
-make && bad "--make packed an unvouched G3 into the committed seed" || { [ -f "$P/seed/arbace-seed-go.tar.xz" ] && bad "an archive written" || ok "an unvouched G3 refused for the committed seed"; }
+make && bad "--make packed an unvouched G3 into the committed seed" || { ls "$T"/cache/*.tar.xz > "$T/ls" 2>&1 && bad "an archive written" || { [ ! -e "$P/seed/arbace-seed-go.tar.xz.sha256" ] && ok "an unvouched G3 refused for the committed seed (nothing cached or pinned)" || bad "a pin written"; }; }
 make "$P/.tmp/out/a.tar.xz" && grep -q 'warning:.*fixpoint.edn' "$T/make.log" && ok "an unvouched G3 packed into another archive, with a warning" || bad "another archive: $(tail -2 "$T/make.log")"
 vouch "${version/:dirty false/:dirty false }"
 make && bad "a fixpoint.edn of another version accepted" || ok "a fixpoint.edn of another version refused"
@@ -80,9 +80,15 @@ rm "$P/doc/extra.md"; echo more >> "$P/doc/n.md"
 make && bad "--make on a modified file outside the runtime" || { grep -q 'not clean' "$T/make.log" && ok "a modified file outside the runtime refused as not clean" || bad "refused for another reason: $(tail -2 "$T/make.log")"; }
 git -C "$P" checkout -q doc/n.md
 
-# a vouched G3 of a clean checkout: packed into the committed seed
-make && [ -s "$P/seed/arbace-seed-go.tar.xz" ] && ok "a vouched G3 packed into the committed seed" || bad "a vouched G3: $(tail -3 "$T/make.log")"
-grep -qF ":version $version" <<< "$(xz -dc "$P/seed/arbace-seed-go.tar.xz" | tar -xOf - arbace-seed-go/SEED.edn)" && ok "SEED.edn records the version" || bad "SEED.edn's version"
+# a vouched G3 of a clean checkout: the seed to pin (GG1): packed into the cache by its SHA-256, pinned, its places written, the
+# publishing printed and not run
+sha=
+make && sha=$(cut -d' ' -f1 "$P/seed/arbace-seed-go.tar.xz.sha256") && [ -s "$T/cache/$sha.tar.xz" ] && [ "$(sha256sum < "$T/cache/$sha.tar.xz" | cut -c1-64)" = "$sha" ] \
+  && ok "a vouched G3 packed into the cache and pinned" || bad "a vouched G3: $(tail -3 "$T/make.log")"
+grep -q "^mirror mac seeds arbace-seed-go/$sha.tar.xz$" "$P/seed/arbace-seed-go.tar.xz.url" && grep -q "/seed-${sha:0:8}/arbace-seed-go.tar.xz$" "$P/seed/arbace-seed-go.tar.xz.url" \
+  && ok "the places file names the new seed" || bad "the places file: $(cat "$P/seed/arbace-seed-go.tar.xz.url")"
+grep -q "^gh release create seed-${sha:0:8} " "$T/make.log" && grep -q '^bin/seed --mirror --push' "$T/make.log" && ok "the publishing commands printed" || bad "no publishing commands: $(tail -5 "$T/make.log")"
+grep -qF ":version $version" <<< "$(xz -dc "$T/cache/$sha.tar.xz" | tar -xOf - arbace-seed-go/SEED.edn)" && ok "SEED.edn records the version" || bad "SEED.edn's version"
 git -C "$P" checkout -q seed; git -C "$P" clean -qfd seed
 
 # finding 5: a setgid .tmp gives the same tar

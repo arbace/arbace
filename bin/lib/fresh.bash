@@ -53,7 +53,7 @@ arbace_fresh() {
   c=$(sed -E 's/.*:commit "([0-9a-f]{40})".*/\1/' <<< "$v")
   d=$(sed -E 's/.*:dirty (true|false).*/\1/' <<< "$v")
   desc=$(sed -E 's/^\{:describe "([^"]*)".*/\1/' <<< "$v")
-  case $(git -C "$root" describe --tags --always --dirty 2>"$discard") in *-dirty) wd=true ;; esac
+  case $(git -C "$root" describe --tags --match 'arbace-*' --always --dirty 2>"$discard") in *-dirty) wd=true ;; esac
   if [ "$c" != "$want" ]; then
     arbace_stale "$who" "$f" "built from $desc (${c:0:12}), not from the commit ${want:0:12}" "$cmd"
   elif [ "$d" = true ] && [ "$wd" = false ]; then

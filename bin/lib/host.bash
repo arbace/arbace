@@ -26,9 +26,14 @@ arbace_host_exe() {
   local a seed want have exe
   a=$(arbace_host_arch)
   exe=$root/target/seed/$a/arbace
-  seed=${ARBACE_SEED_GO:-seed/arbace-seed-go.tar.xz} # bin/seed's variable and default
-  case $seed in /*) ;; *) seed=$root/$seed ;; esac
-  want=$([ -f "$seed.sha256" ] && cut -d' ' -f1 "$seed.sha256")
+  # the seed's pin, as bin/seed's seed_go_pin_file (GG1: the archive is out of git, fetched by bin/seed --build when it builds):
+  # ARBACE_SEED_PIN, else ARBACE_SEED_GO's .sha256 beside it when it has one, else seed/arbace-seed-go.tar.xz.sha256
+  local pin=$root/seed/arbace-seed-go.tar.xz.sha256
+  seed=${ARBACE_SEED_GO:-}
+  [ -n "$seed" ] && case $seed in /*) ;; *) seed=$root/$seed ;; esac
+  [ -n "$seed" ] && [ -f "$seed.sha256" ] && pin=$seed.sha256
+  [ -n "${ARBACE_SEED_PIN:-}" ] && case $ARBACE_SEED_PIN in /*) pin=$ARBACE_SEED_PIN ;; *) pin=$root/$ARBACE_SEED_PIN ;; esac
+  want=$([ -f "$pin" ] && grep -v '^#' "$pin" | awk 'NF {print $1; exit}')
   have=$([ -f "$root/target/seed/seed.sha256" ] && cat "$root/target/seed/seed.sha256")
   # GTS82 (a), review 001's fixes: in a linked worktree (git's common dir another checkout's .git) the
   # stage 0 is the one bin/seed --kept accepts (the gate's identity: the whole pins line), its own, else the
@@ -40,7 +45,7 @@ arbace_host_exe() {
      && common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>"$root/.tmp/host-git.err") \
      && [ "$(basename "$common")" = .git ] && main=$(dirname "$common") \
      && [ "$(cd "$main" && pwd -P)" != "$(cd "$root" && pwd -P)" ]; then
-    sv=(env ARBACE_SEED_GO="$seed") log=$root/.tmp/host-seed.$BASHPID.log
+    sv=(env ${seed:+ARBACE_SEED_GO="$seed"}) log=$root/.tmp/host-seed.$BASHPID.log
     if "${sv[@]}" "$root/bin/seed" --kept "$root/target/seed" --arch "$a" > "$log" 2>&1; then
       rm -f "$log"; echo "$exe"; return
     fi

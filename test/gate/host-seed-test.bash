@@ -1,5 +1,5 @@
 #!/bin/bash
-# bin/lib/host.bash reads the seed through ARBACE_SEED_GO, as bin/seed does (GTS120).
+# bin/lib/host.bash reads the seed through ARBACE_SEED_GO, as bin/seed does (GTS120), and by its pin alone (GG1).
 # Usage: test/gate/host-seed-test.bash
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -22,5 +22,10 @@ echo abc > "$r/target/seed/seed.sha256"; : > "$r/alt.tar.xz"; echo "abc  alt.tar
 # without the caller's ARBACE_HOST_EXE (the gate's steps have one): the case is the seed's choice
 got=$(env -u ARBACE_HOST_EXE root=$r ARBACE_SEED_GO=alt.tar.xz bash -c ". '$r/bin/lib/host.bash'; arbace_host_exe" 2>&1)
 [ "$got" = "$r/target/seed/$a/arbace" ] && ok "host.bash: ARBACE_SEED_GO names the seed" || bad "host.bash gave: $got"
+# 11. GG1 (doc/GREAT-GREAT-SURVEY.md §2.2): no archive in the tree, the pin alone names the seed; a stage 0 of it is taken,
+# nothing built or fetched
+mkdir -p "$r/seed"; echo "abc  arbace-seed-go.tar.xz" > "$r/seed/arbace-seed-go.tar.xz.sha256"
+got=$(env -u ARBACE_HOST_EXE -u ARBACE_SEED_GO root=$r bash -c ". '$r/bin/lib/host.bash'; arbace_host_exe" 2>&1)
+[ "$got" = "$r/target/seed/$a/arbace" ] && ok "host.bash: the pin alone names the seed (no archive in the tree)" || bad "host.bash with the pin alone gave: $got"
 
 exit $fail

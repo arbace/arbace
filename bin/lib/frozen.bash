@@ -14,7 +14,11 @@
 #                  set; else the jar of the tag FROZEN_TAG (or ARBACE_ORACLE_TAG,
 #                  default arbace-for-java-26-v4), built once from the tag (the tag's own
 #                  bin/build-arbace in a temporary git worktree, a few minutes) into
-#                  .tmp/oracle-frozen/TAG.jar. Either way the jar is checked against its pinned
+#                  .tmp/oracle-frozen/TAG.jar, or the main checkout's (a worktree's or a clone's: the
+#                  jar is pinned, so any copy that matches serves; GG2, doc/GREAT-GREAT-SURVEY.md H3);
+#                  the worktree of arbace-2026's history by pin (bin/lib/arbace2026.bash) for a
+#                  pinned tag, a clone with no old tag building it too; another tag this repository's.
+#                  Either way the jar is checked against its pinned
 #                  SHA-256 (its file name's line of test/oracle/frozen-jar.sha256, sha256sum's
 #                  format, one line per tag, as bin/gate --pins checks FROZEN_JAR) and a mismatch
 #                  fails, as does a name with no pin line; FROZEN_ALLOW_UNPINNED=1 only warns,
@@ -79,19 +83,30 @@ frozen_jar() {
     echo "$j"; return
   fi
   local tag=${FROZEN_TAG:-${ARBACE_ORACLE_TAG:-arbace-for-java-26-v4}} dir=$root/.tmp/oracle-frozen wt st
-  local jar=$dir/$tag.jar
+  local jar=$dir/$tag.jar main
   mkdir -p "$dir"
+  # GG2 (H3): the main checkout's jar, pinned, when this checkout has none (a worktree's, the fresh clone's)
+  . "$root/bin/lib/arbace2026.bash"
+  main=$(arbace2026_main)/.tmp/oracle-frozen/$tag.jar
+  if [ ! -f "$jar" ] && [ -f "$main" ] && [ "$main" != "$jar" ] && frozen_pin "$main" 2> "$dir/discard"; then echo "$main"; return; fi
   (
     flock 9
     if [ ! -f "$jar" ]; then
       wt=$dir/wt
       git -C "$root" worktree remove --force "$wt" 2> "$dir/discard"; rm -rf "$wt"
-      git -C "$root" worktree add --detach "$wt" "$tag" > "$dir/discard" 2>&1 || { echo "frozen_jar: no worktree of $tag" >&2; exit 1; }
+      # GG2 (GGS10 (a)): a pinned tag from arbace-2026's history by pin; another from this repository
+      if arbace2026_pin "$tag" > "$dir/discard"; then
+        arbace2026_worktree "$tag" "$wt" 2> "$dir/discard" || { echo "frozen_jar: no worktree of $tag ($(tail -1 "$dir/discard"))" >&2; exit 1; }
+        wt_remove() { arbace2026_worktree_remove "$wt"; }
+      else
+        git -C "$root" worktree add --detach "$wt" "$tag" > "$dir/discard" 2>&1 || { echo "frozen_jar: no worktree of $tag" >&2; exit 1; }
+        wt_remove() { git -C "$root" worktree remove --force "$wt"; }
+      fi
       find "$wt/clojure" -name '*.class' -exec touch {} +
       echo "frozen_jar: building the frozen jar of $tag (log $dir/$tag.log)" >&2
       "$wt/bin/build-arbace" > "$dir/$tag.log" 2>&1; st=$?
       [ $st = 0 ] && cp "$wt/target/arbace.jar" "$jar.new" && mv "$jar.new" "$jar"
-      git -C "$root" worktree remove --force "$wt"
+      wt_remove
       [ $st = 0 ] || { echo "frozen_jar: the build of $tag failed, see $dir/$tag.log" >&2; exit 1; }
     fi
   ) 9> "$dir/.lock" || return 1

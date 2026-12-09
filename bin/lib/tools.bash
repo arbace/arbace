@@ -25,7 +25,9 @@
 #                   embedded in the executable, from the checkout
 #   frozen_clojure  prints the directory holding the frozen reference tree clojure/ (upstream
 #                   Clojure and ASM sources with their javac classes), extracted once from the
-#                   freeze tag arbace-for-java-26-v1 into .tmp/frozen/: repr/java's
+#                   freeze tag arbace-for-java-26-v1 into .tmp/frozen/ (since GG2, doc/GREAT-GREAT-SURVEY.md
+#                   §3.2, GGS10 (a): the tag's commit from arbace-2026's history by pin, bin/lib/arbace2026.bash's
+#                   store, fetched when absent, its tree id checked, so a clone with no old tag reads it): repr/java's
 #                   regression corpus, the Java forms tests' javac classes, the reference runs
 #                   of Clojure's suite. Re-extracted when the tag
 #                   moves or when the extracted clojure/ is not the tree pinned by
@@ -63,19 +65,22 @@ frozen_clojure() {
   local tag=arbace-for-java-26-v1 dir=$root/.tmp/frozen rev tmp want pin=$root/test/frozen-clojure.sha256
   want=$(sed -n 's/^\([0-9a-f]\{64\}\)  clojure$/\1/p' "$pin" 2>&1) || want=
   if [ -z "$want" ]; then echo "no digest of clojure/ pinned in $pin" >&2; return 1; fi
-  if ! rev=$(git -C "$root" rev-parse -q --verify "refs/tags/$tag^{commit}"); then
-    echo "the frozen clojure/ comes from the tag $tag, which this repository lacks:" \
-         "git fetch origin tag $tag" >&2
+  # GG2 (GGS10 (a)): the tag's commit from arbace-2026's history by pin (bin/lib/arbace2026.bash), not this repository's tags
+  . "$root/bin/lib/arbace2026.bash"
+  mkdir -p "$root/.tmp"
+  if ! rev=$(arbace2026_fetch "$tag" 2>"$root/.tmp/frozen-fetch.err"); then
+    echo "the frozen clojure/ comes from arbace-2026's $tag, which no place serves:" \
+         "$(tail -1 "$root/.tmp/frozen-fetch.err") (bin/arbace-2026 fetch $tag)" >&2
     return 1
   fi
-  mkdir -p "$root/.tmp"
+  local store; store=$(arbace2026_store)
   # one extraction at a time: concurrent checks (bin/gate) share .tmp/frozen
   exec 8> "$root/.tmp/frozen.lock"
   flock 8
   if [ "$([ -f "$dir/.rev" ] && cat "$dir/.rev")" != "$rev" ] || [ ! -d "$dir/clojure" ] ||
      [ "$(tree_digest "$dir/clojure")" != "$want" ]; then
     tmp=$(mktemp -d "$root/.tmp/frozen.XXXXXX") || { flock -u 8; return 1; }
-    if ! git -C "$root" archive --format=tar "$rev" clojure | tar -x -C "$tmp"; then
+    if ! git -C "$store" archive --format=tar "$rev" clojure | tar -x -C "$tmp"; then
       echo "could not extract clojure/ from $tag" >&2
       rm -rf "$tmp"
       flock -u 8

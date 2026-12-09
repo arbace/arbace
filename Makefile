@@ -10,9 +10,9 @@
 SHELL := /bin/bash
 CLOJURE_TESTS_GO ?= target/arbace-go/amd64/arbace-tests
 
-.PHONY: help seed-check stage0 seed-verify reseed build build-tests build-java smoke repl fixpoint goi-table goi-table-size \
+.PHONY: help seed-check seed-fetch seed-published seed-publish-commands seed-mirror stage0 seed-verify reseed build build-tests build-java smoke repl fixpoint goi-table goi-table-size \
   box box-smoke box-oracle box-suite box-goi box-tools box-rebuild box-convert mac-bundle mac-bundle-convert arm64-vm-check arm64-vm-goi \
-  program programs-check programs-essential gate gate-full gate-full-parallel night night-plan gate-weekly-plan gate-plan gate-costs gate-why gate-audit gate-prune gate-prune-worktrees gate-queue corpus-dedup cover-build gate-clean gate-full-clean gate-full-clean-only gate-clean-plan gate-pins gate-full-concurrent gate-full-clean-lanes gate-lanes-plan gate-mem-check gate-subsets gate-subsets-check gate-demos java-check-judge provenance-check reap crops-score records-check markers-check hooks suite oracle diffcheck generated-check gate-tests verify jdk-verify jrt-derive-check edge-verify javac-verify javac-edge-verify javac-classes javac-modules javac-platform-build fixtures-verify tamago-verify java-project-test javac-gensrc javac-platform-gensrc javac-descriptors jdk26u-fetch jdk26u-check java-project-fetch jrt-deflate jrt-rbprops jrt-files-check \
+  program programs-check programs-essential gate gate-full gate-full-parallel night night-plan gate-weekly-plan gate-plan gate-costs gate-why gate-audit gate-prune gate-prune-worktrees gate-queue corpus-dedup cover-build gate-clean gate-full-clean gate-full-clean-only gate-clean-plan gate-pins gate-full-concurrent gate-full-clean-lanes gate-lanes-plan gate-mem-check gate-subsets gate-subsets-check gate-demos java-check-judge provenance-check reap crops-score records-check markers-check hooks suite oracle diffcheck generated-check gate-tests verify jdk-verify jrt-derive-check edge-verify javac-verify javac-edge-verify javac-classes javac-modules javac-platform-build fixtures-verify tamago-verify java-project-test javac-gensrc javac-platform-gensrc javac-descriptors jdk26u-fetch jdk26u-check arbace-2026-fetch arbace-2026-check java-project-fetch jrt-deflate jrt-rbprops jrt-files-check \
   toolchain-verify box-vendor-verify x509roots-verify repr-go-roundtrip repr-go-roundtrip-text repr-go-native-check \
   repr-java-check repr-java-suite-jvm repr-java-roundtrip repr-java-text repr-java-jdk repr-java-parse-check repr-java-front-check repr-java-attr-check repr-java-nojavac-check repr-java-closure-check repr-java-platform-pack repr-java-platform-check repr-clojure-check repr-clojure-roundtrip repr-haskell-roundtrip repr-haskell-iface repr-haskell-text repr-haskell-layout repr-haskell-test repr-rust-roundtrip repr-rust-iface repr-rust-text repr-rust-pretty repr-rust-behaviour repr-rust-code repr-rust-all repr-rust-test repr-cpp-host-record repr-cpp-host-check repr-cpp-pins-check repr-cpp-target-gen repr-cpp-target-verify repr-cpp-target-oracle repr-cpp-record-dumps repr-cpp-verify-dumps repr-cpp-cxxdump-build repr-cpp-cxxdump-test repr-cpp-spec-check repr-cpp-c2j-check repr-scheme-c2j-check repr-ocaml-c2j-check repr-cpp-pp-check repr-cpp-ppref-build repr-cpp-ppref-fidelity repr-cpp-pp-record repr-cpp-cxxdump-check repr-cpp-roundtrip repr-cpp-roundtrip-corpus repr-cpp-pp-essential repr-cpp-roundtrip-essential repr-cpp-pp-record-results repr-llvm-roundtrip cppi-lower-check cppi-lower-corpus cppi-lower-essential cpp-essential cppi-runtime-build cppi-testsuite cppi-selftest cppi-run cppi-runtime-ci cppi-record-ref cppi-check cppi-check-aot cppi-route-compare cppi-divergences cppi-divergences-aot repr-c-host-record repr-c-host-check repr-c-ccdump repr-c-check repr-c-record repr-c-parse-check repr-c-read repr-c-print repr-c-roundtrip repr-c-corpus-dedup repr-c-record-gcc repr-c-c23 ci-diagnose ci-run ci-check ci-check-aot ci-dg ci-dg-essential ci-judge-test ci-c2j-check ci-cinterp-check ci-aot-translate ci-repl-session ci-divergences ci-musl ci-runtime ci-cirun-build ci-annot ci-annotations ci-annotations-record ci-record-ref ci-synth ci-synth-check goi-annotations goi-test goi-check goi-check-aot goi-check-aot-essential goi-check-nethttp goi-check-nethttp-arbace goi-divergences goi-divergences-aot java-check java-check-compiled java-check-analyze java-check-compiled-essential java-check-print java-check-nread java-check-diagnostics java-check-essential java-check-ref alpine-check alpine-test clean \
   java-check-oracle java-check-rejudge java-check-stale java-verdicts java-golden ci-musl-lock-test \
@@ -45,13 +45,21 @@ help: ## list the targets
 	  /^[a-z0-9-]+:.*## / {printf "  %-22s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 ## The bootstrap: the seed (seed/, bin/seed)
-seed-check: ## the seed has its pinned hash (bin/seed --check)
+seed-check: ## the seed's pin and places checked, the archive when it is in the cache (bin/seed --check; GG1, doc/GREAT-GREAT-SURVEY.md)
 	bin/seed --check
+seed-fetch: ## the seed by its pin into the main checkout's .tmp/seeds (the cache, the Mac's mirror, GitHub's release), checked (bin/seed --fetch)
+	bin/seed --fetch
+seed-published: ## every place of the seed holds it: the mirror's seeds branch the pinned bytes, a release URL answering (bin/seed --published)
+	bin/seed --published
+seed-publish-commands: ## the commands that publish the pinned seed (a GitHub release, the mirror's seeds branch), printed, none run (bin/seed --publish-commands)
+	bin/seed --publish-commands
+seed-mirror: ## the pinned seed committed on the mirror's orphan branch seeds and pushed to the Mac's repository (bin/seed --mirror --push)
+	bin/seed --mirror --push
 stage0: ## stage 0 built from the seed by Go's toolchain alone (bin/seed --build)
 	bin/seed --build
 seed-verify: ## the seed printed again from its commit; stage 0 = G1 = G2 = G3 (bin/seed --verify)
 	bin/seed --verify
-reseed: ## the fixpoint, then the seed packed from its G3 (rare; commit the result)
+reseed: ## the fixpoint, then the seed packed from its G3 into the cache and pinned; prints its publishing (rare; commit the pin)
 	bin/arbace-go --fixpoint
 	ARBACE_SEED_GO_BUILD=target/arbace-go/fixpoint/g3 bin/seed --make
 
@@ -84,6 +92,12 @@ jdk26u-fetch: ## jdk26u's tree at the pinned commit fetched shallow into the mai
 
 jdk26u-check: ## the tree the tools read (/root/jdk26u at the pin, else the fetched one) held to the pin's commit and tree id (bin/jdk26u check)
 	bin/jdk26u check
+
+arbace-2026-fetch: ## arbace-2026's pinned commits (the frozen tags, the seed's commit) fetched shallow into the main checkout's .tmp/arbace-2026.git, checked by their tree ids (bin/arbace-2026 fetch; GG2, doc/GREAT-GREAT-SURVEY.md)
+	bin/arbace-2026 fetch
+
+arbace-2026-check: ## arbace-2026's store held to the pins' commits and tree ids (bin/arbace-2026 check)
+	bin/arbace-2026 check
 
 java-project-fetch: ## the pinned Maven artifacts of Arbace's own Java fixtures (JUnit, hamcrest-core) into the main checkout's .tmp/maven, checked by size and SHA-256 (bin/java-project fetch; FROM=DIR copies from a local repository)
 	bin/java-project fetch $(if $(FROM),--from $(FROM),)

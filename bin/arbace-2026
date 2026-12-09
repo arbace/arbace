@@ -1,0 +1,135 @@
+#!/bin/bash
+# arbace-2026's history by pin (GG2, doc/GREAT-GREAT-SURVEY.md §3.2; GGS10 (a), the user 2026-12-09): the commits of the old
+# history that the tools read (the frozen tree clojure/ at arbace-for-java-26-v1, the frozen jar's tag arbace-for-java-26-v4, the
+# commit the seed was printed from), fetched shallow by their ids into the main checkout's .tmp/arbace-2026.git
+# (bin/lib/arbace2026.bash's arbace2026_store) and checked by their tree ids, as bin/jdk26u fetches jdk26u (JO1). Until the
+# rename "arbace-2026" is today's repository: the same pins are served by this checkout, the Mac's bare repository or GitHub
+# (bin/lib/arbace2026.bash's ARBACE2026_PLACES), before and after the cut.
+#
+# Usage: bin/arbace-2026 fetch [REF...]    each pinned REF (default all) in the store: fetched when absent (git fetch --depth 1
+#                                          of the commit from the first place that has it), its tree id checked; a 40-digit
+#                                          commit not pinned is fetched too, said unpinned
+#        bin/arbace-2026 check [REF...]    each pinned REF (default all) present in the store with the pin's tree id; nothing
+#                                          fetched (exit 1 on one absent or wrong); lists what the store holds
+#        bin/arbace-2026 show REV:PATH     an old file for a person (git show in the store; REV fetched first: a pinned name or
+#                                          commit, or a 40-digit commit), as `git show REV:PATH` read it before the cut
+#        bin/arbace-2026 path              the store's directory
+#        bin/arbace-2026 worktree REF DIR  a detached worktree of REF's commit in DIR (fetched first); --remove DIR removes it
+#        bin/arbace-2026 ancestors [--write]
+#                                          the store of passes' rotation runs (ARBACE_GATE_STORE, default the main checkout's
+#                                          .tmp/gate-pass/_rotation/*.runs) whose commits are ancestors of HEAD, one a line: with
+#                                          --write into test/gate/ancestors-arbace-2026.txt (GGS12 (a); at the final tag, GG3,
+#                                          before the cut: after it HEAD has no old ancestor to list)
+#        bin/arbace-2026 test              the fake-history test: a fabricated repository fetched by pin, a wrong tree id and an
+#                                          unknown name refused, ARBACE2026_OFFLINE, the worktree, show; no network
+# Environment: ARBACE2026_STORE (default the main checkout's .tmp/arbace-2026.git), ARBACE2026_REPO (the only place, a path or a
+#   URL), ARBACE2026_OFFLINE=1 (no URL place tried).
+# Exit status: 0 on success.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/arbace2026.bash"
+
+die() { echo "arbace-2026: $*" >&2; exit 1; }
+names() { arbace2026_pins | awk '{print $1}'; }
+
+check() {
+  local st=0 r n c t s
+  s=$(arbace2026_store)
+  for r in "$@"; do
+    read -r n c t < <(arbace2026_pin "$r") || { echo "arbace-2026: $r is not pinned"; st=1; continue; }
+    if arbace2026_has "$c" "$t"; then echo "arbace-2026: $n $c, tree $t: in the store, the pin's"
+    elif arbace2026_has "$c"; then echo "arbace-2026: FAILED: $n $c in the store with the tree $(git -C "$s" rev-parse "$c^{tree}"), the pin's $t"; st=1
+    else echo "arbace-2026: FAILED: $n $c not in the store $s (bin/arbace-2026 fetch $n)"; st=1; fi
+  done
+  return $st
+}
+
+ancestors() {
+  local store=${ARBACE_GATE_STORE:-$(arbace2026_main)/.tmp/gate-pass} f out c q
+  q=$(arbace2026_q)
+  out=$(arbace2026_ancestors_file)
+  [ -d "$store/_rotation" ] || die "no rotation runs in $store/_rotation"
+  cat "$store"/_rotation/*.runs 2>"$q/anc.err" | awk -F'\t' 'NF >= 6 && $6 ~ /^[0-9a-f]+$/ {print $6}' | LC_ALL=C sort -u > "$q/anc.all"
+  : > "$q/anc.list"
+  while read -r c; do
+    git -C "$root" merge-base --is-ancestor "$c" HEAD 2>"$q/anc.err" && git -C "$root" rev-parse "$c^{commit}" >> "$q/anc.list"
+  done < "$q/anc.all"
+  LC_ALL=C sort -u -o "$q/anc.list" "$q/anc.list"
+  if [ "${1:-}" = --write ]; then
+    { echo "# GGS12 (a) (doc/GREAT-GREAT-SURVEY.md §3.1 H9, the user 2026-12-09): the commits of arbace-2026 whose rotation runs in the"
+      echo "# store of passes count toward the rotation's record after the cut, as ancestors of HEAD (git rev-list HEAD has none"
+      echo "# there); written by bin/arbace-2026 ancestors --write at $(git -C "$root" rev-parse --short=12 HEAD), again at the final tag (GG3)."
+      echo "# bin/lib/gate-run.bash's plan_inputs and bin/gate's rotation_check add these lines (but #) to git rev-list HEAD."
+      cat "$q/anc.list"; } > "$out.new" && mv "$out.new" "$out"
+    echo "arbace-2026: $(wc -l < "$q/anc.list") of $(wc -l < "$q/anc.all") rotation-run commits are ancestors of HEAD: $out"
+  else cat "$q/anc.list"; fi
+}
+
+selftest() {
+  local t st=0 r c tr c2
+  t=$(mktemp -d "$TMPDIR/arbace-2026-test.XXXXXX")
+  ok() { echo "arbace-2026 test: ok: $1"; }
+  bad() { echo "arbace-2026 test: FAILED: $1"; st=1; }
+  mkdir -p "$t/repo/clojure" && echo '(ns x)' > "$t/repo/clojure/x.clj"
+  git -C "$t/repo" init -q && git -C "$t/repo" add -A \
+    && GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_AUTHOR_DATE="2026-01-01T00:00:00Z" GIT_COMMITTER_DATE="2026-01-01T00:00:00Z" \
+       git -C "$t/repo" commit -q -m old \
+    && echo '(ns y)' > "$t/repo/clojure/y.clj" && git -C "$t/repo" add -A \
+    && GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_AUTHOR_DATE="2026-01-02T00:00:00Z" GIT_COMMITTER_DATE="2026-01-02T00:00:00Z" \
+       git -C "$t/repo" commit -q -m new || { echo "arbace-2026 test: cannot make the fake repository" >&2; rm -rf "$t"; return 1; }
+  c=$(git -C "$t/repo" rev-parse HEAD~1); tr=$(git -C "$t/repo" rev-parse 'HEAD~1^{tree}'); c2=$(git -C "$t/repo" rev-parse HEAD)
+  # the pins replaced in a copy of the library (its functions read arbace2026_pins)
+  mkdir -p "$t/root/bin/lib"
+  cp "$root/bin/arbace-2026" "$t/root/bin/" && cp "$root/bin/lib/tmpdir.bash" "$t/root/bin/lib/"
+  awk -v c="$c" -v tr="$tr" '/^arbace-for-java-26-v1 /{print "fake-v1 " c " " tr; print "fake-wrong " c " " sprintf("%040d", 0); next} NF == 3 && length($2) == 40 && $2 ~ /^[0-9a-f]+$/ {next} {print}' \
+    "$root/bin/lib/arbace2026.bash" > "$t/root/bin/lib/arbace2026.bash"
+  run() { env ARBACE2026_STORE="$t/store.git" TMPDIR="$t/tmp" "$@"; }
+  mkdir -p "$t/tmp"
+  run ARBACE2026_REPO="$t/none" "$t/root/bin/arbace-2026" fetch fake-v1 > "$t/o" 2>&1 && bad "a fetch from no place passed" || { grep -q 'in no place' "$t/o" && ok "no place: refused, naming the places" || bad "no place: $(cat "$t/o")"; }
+  run ARBACE2026_REPO="$t/repo" "$t/root/bin/arbace-2026" check fake-v1 > "$t/o" 2>&1 && bad "check of an empty store passed" || ok "check of an empty store fails (nothing fetched)"
+  run ARBACE2026_REPO="$t/repo" "$t/root/bin/arbace-2026" fetch fake-v1 > "$t/o" 2>&1 && ok "fetch by pin from a local repository" || bad "fetch ($(tail -2 "$t/o"))"
+  [ -f "$t/store.git/shallow" ] && ok "the store is shallow" || bad "the store is not shallow"
+  run "$t/root/bin/arbace-2026" check fake-v1 > "$t/o" 2>&1 && ok "check after the fetch" || bad "check ($(cat "$t/o"))"
+  r=$(run "$t/root/bin/arbace-2026" show "fake-v1:clojure/x.clj" 2>&1); [ "$r" = '(ns x)' ] && ok "show NAME:PATH" || bad "show ($r)"
+  r=$(run "$t/root/bin/arbace-2026" show "${c:0:9}:clojure/x.clj" 2>&1); [ "$r" = '(ns x)' ] && ok "show by an abbreviated pinned commit" || bad "show abbreviated ($r)"
+  run "$t/root/bin/arbace-2026" show "${c:0:9}:clojure/y.clj" > "$t/o" 2>&1 && bad "show of a file the old commit lacks" || ok "show of a file the commit lacks fails"
+  # the wrong tree id: the same commit pinned under another tree is refused, in the store and at a fetch into an empty one
+  run "$t/root/bin/arbace-2026" check fake-wrong > "$t/o" 2>&1 && bad "a wrong tree id passed check" || ok "a wrong tree id refused by check"
+  run ARBACE2026_STORE="$t/store2.git" ARBACE2026_REPO="$t/repo" "$t/root/bin/arbace-2026" fetch fake-wrong > "$t/o" 2>&1 && bad "a wrong tree id fetched" || { grep -q 'refused' "$t/o" && ok "a wrong tree id refused at the fetch" || bad "wrong tree: $(cat "$t/o")"; }
+  run "$t/root/bin/arbace-2026" fetch no-such-ref > "$t/o" 2>&1 && bad "an unknown name fetched" || ok "an unknown name refused"
+  # an unpinned commit by its 40 digits: fetched, said unpinned
+  run ARBACE2026_REPO="$t/repo" "$t/root/bin/arbace-2026" fetch "$c2" > "$t/o" 2>&1 && grep -q unpinned "$t/o" && ok "an unpinned commit fetched, said unpinned" || bad "unpinned ($(cat "$t/o"))"
+  # ARBACE2026_OFFLINE: a URL place is not tried
+  run ARBACE2026_STORE="$t/store3.git" ARBACE2026_OFFLINE=1 ARBACE2026_REPO="https://example.invalid/x.git" "$t/root/bin/arbace-2026" fetch fake-v1 > "$t/o" 2>&1 \
+    && bad "an offline fetch passed" || { grep -q 'ARBACE2026_OFFLINE=1' "$t/o" && ok "ARBACE2026_OFFLINE=1: no URL tried" || bad "offline ($(cat "$t/o"))"; }
+  # the worktree
+  run "$t/root/bin/arbace-2026" worktree fake-v1 "$t/wt" > "$t/o" 2>&1 && [ -f "$t/wt/clojure/x.clj" ] && [ ! -e "$t/wt/clojure/y.clj" ] && ok "a worktree of the pinned commit" || bad "worktree ($(cat "$t/o"))"
+  run "$t/root/bin/arbace-2026" worktree --remove "$t/wt" > "$t/o" 2>&1 && [ ! -e "$t/wt" ] && ok "the worktree removed" || bad "worktree --remove ($(cat "$t/o"))"
+  rm -rf "$t"
+  [ $st = 0 ] && echo "arbace-2026 test: ok" || echo "arbace-2026 test: FAILED"
+  return $st
+}
+
+verb=${1:-}; [ $# -gt 0 ] && shift
+case $verb in
+  fetch)
+    [ $# -gt 0 ] || set -- $(names)
+    st=0
+    for r in "$@"; do c=$(arbace2026_fetch "$r") || { st=1; continue; }; echo "arbace-2026: $r: $c in $(arbace2026_store)"; done
+    exit $st ;;
+  check) [ $# -gt 0 ] || set -- $(names); check "$@" ;;
+  show)
+    spec=${1:-}; rev=${spec%%:*}; path=${spec#*:}
+    [ -n "$rev" ] && [ "$rev" != "$spec" ] || die "usage: bin/arbace-2026 show REV:PATH"
+    c=$(arbace2026_fetch "$rev") || exit 1
+    git -C "$(arbace2026_store)" show "$c:$path" ;;
+  path) arbace2026_store ;;
+  worktree)
+    if [ "${1:-}" = --remove ]; then [ -n "${2:-}" ] || die "usage: bin/arbace-2026 worktree --remove DIR"; arbace2026_worktree_remove "$2"; exit 0; fi
+    [ $# = 2 ] || die "usage: bin/arbace-2026 worktree REF DIR"
+    arbace2026_worktree "$1" "$2" && echo "arbace-2026: $1 checked out in $2" ;;
+  ancestors) ancestors "$@" ;;
+  test) selftest ;;
+  *) sed -n '/^# Usage/,/^# Exit/p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

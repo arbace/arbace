@@ -3,14 +3,26 @@
 # bin/arbace-go --build compiles, packed into one deterministic archive pinned by its SHA-256.
 # Sourced by bin/seed, with $root set to the repository root. Defines:
 #
-#   seed_go_make ARCHIVE    pack the last bin/arbace-go --build of this checkout (its host
+#   seed_go_make ARCHIVE [committed]
+#                           pack the last bin/arbace-go --build of this checkout (its host
 #                           architecture's work module, the patched runtime of bin/jrt overlay,
-#                           j2g's list of namespaces, the version map) into ARCHIVE
+#                           j2g's list of namespaces, the version map) into ARCHIVE; committed: the
+#                           seed to pin (bin/seed --make with no ARCHIVE), a G3 the fixpoint vouched for
 #   seed_go_build ARCHIVE OUT ARCH...
 #                           stage 0: unpack ARCHIVE into OUT/src and build OUT/<arch>/arbace with
 #                           Go's toolchain ($ARBACE_GOROOT, the version the seed names), as
 #                           bin/arbace-go --build links its executables
 #   seed_go_tar DIR         the deterministic tar of DIR's arbace-seed-go/ on standard output
+#   seed_go_pin_file        the seed's pin (one sha256sum line): $ARBACE_SEED_PIN, else ARBACE_SEED_GO's .sha256 beside it
+#                           when that is set and has one, else seed/arbace-seed-go.tar.xz.sha256
+#   seed_go_url_file        where the seed is fetched from: $ARBACE_SEED_URLS, else seed/arbace-seed-go.tar.xz.url
+#   seed_go_cache           the seeds fetched by pin: $ARBACE_SEED_CACHE, else the main checkout's .tmp/seeds (SHA256.tar.xz),
+#                           shared by its worktrees and its clean runs' clones (as jdk26u's tree is)
+#   seed_go_archive [--fetch]
+#                           the seed's archive (GG1, doc/GREAT-GREAT-SURVEY.md, GGS3-GGS9): $ARBACE_SEED_GO when set, else
+#                           the cache's SHA256.tar.xz of the pin; with --fetch, when the cache lacks it and ARBACE_SEED_OFFLINE
+#                           is not 1, fetched from the .url file's places in order (a mirror line, the Mac's bare repository's
+#                           orphan branch seeds; a URL line, a GitHub release asset), only bytes of the pinned SHA-256 kept
 #
 # The archive (SA2): a POSIX tar, its members sorted by name, mtime 0, owner and group 0,
 # modes 0644 and 0755, no atime or ctime, compressed by xz -9e with one thread (one block).
@@ -35,12 +47,142 @@ seed_go_format=1
 # the Go toolchain: TamaGo's Go distribution, the one bin/arbace-go builds with (ARBACE_GOROOT)
 seed_go_goroot() { echo "${ARBACE_GOROOT:-/root/tamago-go}"; }
 
-# seed_go_pins ARCHIVE ARCHS: the identity of a stage 0 built from ARCHIVE for ARCHS (A[,B]), the line
-# bin/seed --build writes into DIR/pins and keeps DIR by (GT3, GTS12 (a), GTS53 (a)): the seed's SHA-256 (its
-# .sha256), seed/goroot.sha256's, the digest of the scripts that build it (bin/seed, this file), the
-# toolchain's root, the architectures
+# seed_go_pins PIN ARCHS: the identity of a stage 0 built from the seed PIN pins (its .sha256 file) for ARCHS (A[,B]), the line
+# bin/seed --build writes into DIR/pins and keeps DIR by (GT3, GTS12 (a), GTS53 (a)): the seed's SHA-256, seed/goroot.sha256's,
+# the digest of the scripts that build it (bin/seed, this file), the toolchain's root, the architectures. No archive is read:
+# a kept stage 0 needs none (GG1, GGS6 (a))
 seed_go_pins() {
-  echo "$(cut -d' ' -f1 "$1.sha256") $(sha256sum < "$root/seed/goroot.sha256" | cut -c1-64) $(cat "$root/bin/seed" "$root/bin/lib/seed-go.bash" | sha256sum | cut -c1-64) $(seed_go_goroot) $2"
+  echo "$(seed_go_want "$1") $(sha256sum < "$root/seed/goroot.sha256" | cut -c1-64) $(cat "$root/bin/seed" "$root/bin/lib/seed-go.bash" | sha256sum | cut -c1-64) $(seed_go_goroot) $2"
+}
+
+# ---- GG1 (doc/GREAT-GREAT-SURVEY.md §2.2; GGS3-GGS9 (a), the user 2026-12-09): the seed out of git, by its pin. Git keeps the pin
+# (seed/arbace-seed-go.tar.xz.sha256, one sha256sum line) and the places to fetch it from (seed/arbace-seed-go.tar.xz.url); the
+# bytes are a release asset of GitHub (one release a seed, tag seed-ID, ID the first 8 digits of its SHA-256, asset
+# arbace-seed-go.tar.xz), mirrored on the Mac's bare repository's orphan branch seeds (as bin/oracle-records mirrors the oracle
+# packs), and cached by SHA-256 in the main checkout's .tmp/seeds.
+seed_go_q() { local q=${TMPDIR:-$root/.tmp/tmp}; [ -d "$q" ] || mkdir -p "$q"; echo "$q"; }
+
+# seed_go_main: the main checkout (a worktree's or the clean run's clone's stripped; else git's common directory's)
+seed_go_main() {
+  local r=$root common
+  case $r in
+    */.tmp/worktrees/*|*/.tmp/gate-clean/*) echo "${r%%/.tmp/*}" ;;
+    *) common=$(cd "$r" && git rev-parse --path-format=absolute --git-common-dir 2>"$(seed_go_q)/seed-main.err")          && [ -d "$common" ] && [ "$(basename "$common")" = .git ] && r=$(dirname "$common")
+       echo "$r" ;;
+  esac
+}
+seed_go_cache() { echo "${ARBACE_SEED_CACHE:-$(seed_go_main)/.tmp/seeds}"; }
+seed_go_abs() { case $1 in /*) echo "$1" ;; *) echo "$root/$1" ;; esac; }
+seed_go_pin_file() {
+  if [ -n "${ARBACE_SEED_PIN:-}" ]; then seed_go_abs "$ARBACE_SEED_PIN"; return; fi
+  if [ -n "${ARBACE_SEED_GO:-}" ] && [ -f "$(seed_go_abs "$ARBACE_SEED_GO").sha256" ]; then echo "$(seed_go_abs "$ARBACE_SEED_GO").sha256"; return; fi
+  echo "$root/seed/arbace-seed-go.tar.xz.sha256"
+}
+seed_go_url_file() { seed_go_abs "${ARBACE_SEED_URLS:-seed/arbace-seed-go.tar.xz.url}"; }
+
+# seed_go_want PIN: the pin's SHA-256 (its first line not a comment: "<64 hex>  NAME"); status 1 and why on another form
+seed_go_want() {
+  local l
+  [ -f "$1" ] || { echo "bin/seed: no seed pin $1" >&2; return 1; }
+  l=$(grep -v '^#' "$1" | awk 'NF {print; exit}')
+  printf '%s\n' "$l" | grep -qx '[0-9a-f]\{64\}  [^ ]*' || { echo "bin/seed: $1 is not one sha256sum line (<SHA-256>  <name>): ${l:-empty}" >&2; return 1; }
+  echo "${l%% *}"
+}
+
+# seed_go_places URLFILE: the places' lines, comments and blanks left out
+seed_go_places() { grep -v '^ *#' "$1" | awk 'NF'; }
+
+# seed_go_url_check URLFILE SHA: the .url file's form, each line a place of the seed SHA: "mirror REMOTE BRANCH PATH", PATH naming
+# the SHA, or a URL (https, http, file) naming the SHA or its release's tag seed-ID; prints each problem, status 1 on one
+seed_go_url_check() {
+  local f=$1 sha=$2 st=0 n=0 l
+  [ -f "$f" ] || { echo "bin/seed: no places file $f"; return 1; }
+  while IFS= read -r l; do
+    n=$((n + 1))
+    set -- $l
+    case $1 in
+      mirror) [ $# = 4 ] || { echo "bin/seed: $f: a mirror line is 'mirror REMOTE BRANCH PATH': $l"; st=1; continue; }
+              case $4 in *"$sha"*) ;; *) echo "bin/seed: $f: the mirror's $4 is not the seed $sha's"; st=1 ;; esac ;;
+      https://*|http://*|file://*)
+              [ $# = 1 ] || { echo "bin/seed: $f: a URL line is the URL alone: $l"; st=1; continue; }
+              case $1 in *"$sha"*|*"/seed-${sha:0:8}/"*) ;; *) echo "bin/seed: $f: $1 names neither the seed $sha nor its release seed-${sha:0:8}"; st=1 ;; esac ;;
+      *) echo "bin/seed: $f: not a place (mirror REMOTE BRANCH PATH, or a URL): $l"; st=1 ;;
+    esac
+  done < <(seed_go_places "$f")
+  [ $n -gt 0 ] || { echo "bin/seed: $f lists no place"; st=1; }
+  return $st
+}
+
+# seed_go_mirror_url REMOTE: the mirror's repository, ARBACE_SEED_MIRROR when set, else REMOTE as a path or URL, else the main
+# checkout's remote of that name (mac: the Mac's bare repository); status 1 for none
+seed_go_mirror_url() {
+  if [ -n "${ARBACE_SEED_MIRROR:-}" ]; then echo "$ARBACE_SEED_MIRROR"; return 0; fi
+  case $1 in */*|*:*) echo "$1" ;; *) git -C "$(seed_go_main)" remote get-url "$1" 2>"$(seed_go_q)/seed-mirror.err" ;; esac
+}
+
+# seed_go_mirror_repo: the cache's mirror repository (a bare repository, its branch the place's), made when missing
+seed_go_mirror_repo() {
+  local m; m=$(seed_go_cache)/mirror.git
+  [ -d "$m" ] || { mkdir -p "$(dirname "$m")" && git init -q --bare "$m"; } || return 1
+  echo "$m"
+}
+
+# seed_go_mirror_get REMOTE BRANCH PATH OUT: the mirror's branch fetched into the cache's mirror repository, PATH's bytes into OUT
+seed_go_mirror_get() {
+  local url m q; q=$(seed_go_q)
+  url=$(seed_go_mirror_url "$1") || { echo "no remote $1 in $(seed_go_main) (ARBACE_SEED_MIRROR names one)"; return 1; }
+  m=$(seed_go_mirror_repo) || { echo "no mirror repository"; return 1; }
+  GIT_TERMINAL_PROMPT=0 git -C "$m" fetch -q --no-tags "$url" "+refs/heads/$2:refs/heads/$2" 2>"$q/seed-mirror.err" \
+    || { echo "$url: no branch $2 ($(tail -1 "$q/seed-mirror.err"))"; return 1; }
+  git -C "$m" cat-file blob "$2:$3" > "$4" 2>"$q/seed-mirror.err" || { echo "$url's $2 has no $3"; return 1; }
+}
+
+seed_go_archive() {
+  local fetch= pin want cache f
+  [ "${1:-}" = --fetch ] && fetch=1
+  if [ -n "${ARBACE_SEED_GO:-}" ]; then
+    f=$(seed_go_abs "$ARBACE_SEED_GO")
+    [ -f "$f" ] || { echo "bin/seed: no Go-source seed $f (ARBACE_SEED_GO)" >&2; return 1; }
+    echo "$f"; return 0
+  fi
+  pin=$(seed_go_pin_file); want=$(seed_go_want "$pin") || return 1
+  cache=$(seed_go_cache); f=$cache/$want.tar.xz
+  [ -f "$f" ] && { echo "$f"; return 0; }
+  if [ -z "$fetch" ]; then
+    echo "bin/seed: the seed $want is not in the cache $f (bin/seed --fetch fetches it by its pin)" >&2; return 1
+  fi
+  local urls first; urls=$(seed_go_url_file)
+  first=$(seed_go_places "$urls" 2>"$(seed_go_q)/seed-urls.err" | grep -m1 '://')
+  if [ "${ARBACE_SEED_OFFLINE:-}" = 1 ]; then
+    echo "bin/seed: the seed $want is not in the cache $f, and ARBACE_SEED_OFFLINE=1 fetches nothing (its places: $urls; ${first:-no URL})" >&2
+    return 1
+  fi
+  mkdir -p "$cache" || return 1
+  (
+    flock 7
+    [ -f "$f" ] && exit 0
+    local l p why= got
+    p=$f.part.$BASHPID
+    while IFS= read -r l; do
+      set -- $l
+      rm -f "$p"
+      case $1 in
+        mirror) got=$(seed_go_mirror_get "$2" "$3" "$4" "$p") || { why="$why; mirror $2 $3: $got"; continue; } ;;
+        *) curl -fsSL --retry 2 --connect-timeout 30 -o "$p" "$1" 2>"$(seed_go_q)/seed-curl.err" \
+             || { why="$why; $1: $(tail -1 "$(seed_go_q)/seed-curl.err")"; continue; } ;;
+      esac
+      got=$(sha256sum < "$p" | cut -c1-64)
+      if [ "$got" = "$want" ]; then
+        mv -f "$p" "$f" || exit 1
+        echo "bin/seed: the seed $want fetched from $l into $f" >&2; exit 0
+      fi
+      rm -f "$p"; why="$why; $l: SHA-256 $got, not the pin's: discarded"
+      echo "bin/seed: $l: SHA-256 $got, not the pin's: discarded" >&2
+    done < <(seed_go_places "$urls")
+    echo "bin/seed: the seed $want is in none of its places ($urls)${why:+: ${why#; }}" >&2
+    exit 1
+  ) 7> "$cache/.lock" || return 1
+  echo "$f"
 }
 
 # the toolchain's pin (SA4): seed/goroot.sha256 names Go's version and the SHA-256 of GOROOT's
@@ -109,7 +251,7 @@ seed_go_tar() {
 }
 
 seed_go_make() {
-  local archive=$1 host dir mod ovl rt nss version goversion goroothash t files bytes printedby
+  local archive=$1 committed=${2:-} host dir mod ovl rt nss version goversion goroothash t files bytes printedby
   host=$(seed_go_host_arch)
   # the build packed: the last bin/arbace-go --build, or ARBACE_SEED_GO_BUILD (the Go-hosted
   # fixpoint's G3, target/arbace-go/fixpoint/g3: bin/arbace-go --fixpoint, S3), whose file
@@ -139,14 +281,15 @@ seed_go_make() {
   fi
   # the fixpoint's word for G3 (queue 037, finding 2, CS256 (a)): bin/arbace-go --fixpoint writes fixpoint.edn into
   # g3 only when G2 = G3; a seed to commit (ARCHIVE the committed seed's path) must be such a G3, built at this
-  # checkout's version, its executable the one the fixpoint hashed; another ARCHIVE packs any build, with a warning
+  # checkout's version, its executable the one the fixpoint hashed (COMMITTED: the seed bin/seed --make caches and pins, GG1);
+  # another ARCHIVE packs any build, with a warning
   local vouch=$dir/fixpoint.edn why=
   if [ ! -f "$vouch" ]; then why="$dir has no fixpoint.edn (not a G3 of a fixpoint that held: bin/arbace-go --fixpoint)"
   elif ! grep -qF ":version $version}" "$vouch"; then why="$vouch is of another version: $(sed -n 's/.*:version //p' "$vouch"), this checkout's $version"
   elif ! grep -qF ":g3-sha256 \"$(sha256sum < "$dir/$host/arbace" | cut -c1-64)\"" "$vouch"; then why="$dir/$host/arbace is not the executable $vouch names"
   fi
   if [ -n "$why" ]; then
-    if [ "$(cd "$(dirname "$archive")" 2>&1 && pwd -P)/$(basename "$archive")" = "$(cd "$root" && pwd -P)/seed/arbace-seed-go.tar.xz" ]; then
+    if [ -n "$committed" ]; then
       echo "bin/seed: --make: refused for the committed seed: $why" >&2; return 1
     fi
     echo "bin/seed: warning: $why; packed into $archive anyway (not the committed seed)" >&2
@@ -255,4 +398,47 @@ seed_go_build() {
     echo "bin/seed: $out/$a/arbace ($(stat -c %s "$out/$a/arbace") bytes; SHA-256 $(sha256sum "$out/$a/arbace" | cut -d' ' -f1))" >&2
   done
   echo "   stage 0 in $(( $(date +%s) - t0 )) s" >&2
+}
+
+# seed_go_url_write SHA FILE: FILE's places made the seed SHA's: each line of FILE's (when it has one) with its seed's SHA-256 and
+# release tag replaced by SHA's, else the default places (the Mac's mirror, the release of arbace/arbace, of arbace-2026)
+seed_go_url_write() {
+  local sha=$1 f=$2 old
+  if [ -f "$f" ] && old=$(seed_go_places "$f" | grep -o '[0-9a-f]\{64\}' | head -1) && [ -n "$old" ]; then
+    sed -e "s/$old/$sha/g" -e "s|/seed-${old:0:8}/|/seed-${sha:0:8}/|g" "$f" > "$f.new" && mv "$f.new" "$f"; return
+  fi
+  cat > "$f" <<EOT
+# The seed's places (bin/seed --fetch; GG1, doc/GREAT-GREAT-SURVEY.md §2.2, GGS4 (a), GGS5 (a)), tried in order after
+# ARBACE_SEED_GO and the main checkout's cache .tmp/seeds/ (SHA256.tar.xz); the pin is seed/arbace-seed-go.tar.xz.sha256 beside
+# this file, and only bytes of its SHA-256 are kept: a place is a hint, never the trust. A line is "mirror REMOTE BRANCH PATH" (the
+# main checkout's remote, its orphan branch, the file on it; ARBACE_SEED_MIRROR names another repository) or a URL (curl).
+# ARBACE_SEED_OFFLINE=1 fetches from none. bin/seed --make writes the lines of a new seed; bin/seed --published checks them.
+mirror mac seeds arbace-seed-go/$sha.tar.xz
+https://github.com/arbace/arbace/releases/download/seed-${sha:0:8}/arbace-seed-go.tar.xz
+https://github.com/arbace/arbace-2026/releases/download/seed-${sha:0:8}/arbace-seed-go.tar.xz
+EOT
+}
+
+# seed_go_publish_commands SHA ARCHIVE: the commands that publish the seed SHA (GGS9 (a)): printed, never run by a script (a write
+# to GitHub is the user's: each upload asked of the user first): the release seed-ID of the first GitHub URL line's repository
+# with its one asset arbace-seed-go.tar.xz, the Mac's mirror, then the check
+seed_go_publish_commands() {
+  local sha=$1 archive=$2 id=${1:0:8} urls repo edn printed desc pinned target rel q
+  q=$(seed_go_q); urls=$(seed_go_url_file)
+  repo=$(seed_go_places "$urls" 2>"$q/seed-pub.err" | sed -n 's|^https://github.com/\([^/]*/[^/]*\)/releases/download/.*|\1|p' | head -1)
+  edn=$q/seed-pub.$$.edn
+  xz -dc "$archive" | tar -xOf - "$seed_go_top/SEED.edn" > "$edn" 2>"$q/seed-pub.err"
+  printed=$(sed -n 's/.*:commit "\([0-9a-f]*\)".*/\1/p' "$edn" | head -1)
+  desc=$(sed -n 's/.*:describe "\([^"]*\)".*/\1/p' "$edn" | head -1)
+  rm -f "$edn"
+  # the commit that pinned it: the first that wrote this SHA-256 into the pin (none yet right after --make)
+  pinned=$(git -C "$root" log --format=%H -S"$sha" -- seed/arbace-seed-go.tar.xz.sha256 2>"$q/seed-pub.err" | tail -1)
+  target=${pinned:-$printed}
+  rel=$(seed_go_main)/.tmp/seed-release/seed-$id
+  echo "# the seed $sha: publish it (GGS9 (a): by hand, on the user's word; no script runs these)"
+  echo "mkdir -p $rel && ln -f $archive $rel/arbace-seed-go.tar.xz"
+  echo "gh release create seed-$id $rel/arbace-seed-go.tar.xz --repo ${repo:-arbace/arbace} --target $target --title 'seed $id' \\"
+  echo "  --notes 'Arbace'\"'\"'s Go-source seed (bin/seed): arbace-seed-go.tar.xz, SHA-256 $sha (seed/arbace-seed-go.tar.xz.sha256). Printed from $printed ($desc, SEED.edn'\"'\"'s :version); pinned by ${pinned:-the commit that pins it}.'"
+  echo "bin/seed --mirror --push   # the Mac's bare repository's orphan branch seeds (never origin)"
+  echo "bin/seed --published       # every mirror line holds it, a release URL answers"
 }
