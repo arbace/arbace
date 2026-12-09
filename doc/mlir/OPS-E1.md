@@ -1138,6 +1138,34 @@ transform.smt.constrain_params 3, smt.check 1, spirv.Tosa.AvgPoolND 1, ...), at 
 
 Posted on the board 2026-12-09T09:42:37Z (two lines, "E1k (1)"). The ports (E1k (3)) follow, most sections first.
 
+**The split** (the coordinator, after the measurement): E1's, in order, (1) the alias bug (61, and P's spirv.GlobalVariable),
+(2) the custom C++ ops (292), (3) the test extension's ops (25) and the test dialect's C++ attribute and type parsers (2), (4)
+`#gpu.loop_dim_map`'s bare affine maps (17); D's the `custom<NAME>` directives (110) with the format engine's 100; the Wasm 52 and
+the example tools' 14 held for the user. Tier 2 enters no cell: nothing recorded for it but this table, updated as ports land.
+
+**(1) The alias bug.** MLIR's `parseType` returns the aliased type (`!memrefA` is only a spelling); these parsers checked the
+spelling: `vector.transfer_read` and `vector.transfer_write` (VectorOps.cpp: TransferReadOp::parse, TransferWriteOp::parse:
+`requires memref or ranked tensor type`, `requires vector type`, the permutation map, the padding's and the mask's types),
+`memref.global`'s `custom<GlobalMemrefOpTypeAndInitialValue>` (MemRefOps.cpp: parseGlobalMemrefOpTypeAndInitialValue, its
+message and the initial value's tensor type), and E1j's `spirv.Variable`, `spirv.Load` and `spirv.Store` (MemoryOps.cpp:
+VariableOp::parse, the pointer's parts; LoadOp and StoreOp: PointerType::get of the aliased type, the storage class in the
+printers); P's `spirv.GlobalVariable` (SPIRVOps.cpp: GlobalVariableOp::parse) held the same bug, fixed by P8 with spirv.ae's
+`seen` (mlir2-1208 82b481d8b, merged here first). Each now sees through the alias (DECISION 633-E1-9, as vector.outerproduct's
+port has since E1b: `c/resolve-type-alias`, in spirv.ae P's `seen` over it), the forms keeping the spelling (operands, results,
+attributes), so `:full` prints the text back. Cases: six sections (the transfers through aliases and their spelled-out twin,
+memref.global in Integration/GPU/CUDA/sm90's spelling, spirv.Variable, spirv.Load and spirv.Store, spirv.GlobalVariable in
+Target/SPIRV/physical-storage-buffer's spelling) and three error cases (each check still refusing a wrong aliased type, in the
+aliased type's words); nine controls (each printer or the directive muted, the alias's forms against the spelled-out twin's, one
+check's message against another's).
+Measured on tier 2's 63 sections the bug held: 60 pass, the two that expect errors still rejected (by the same message, now about
+the aliased type), Target/SPIRV/physical-storage-buffer.mlir#0 at its next op (spirv.EntryPoint, (2)); the verifier on them: 62 of
+62 pass. The core tier re-proved after mlir2-1208 `82b481d8b` (P8) was merged (`be1999f71`), 10:18:57Z-10:38:00Z, through the
+guard, one process at a time: ops-test 1,728 ok (328 controls), 0 failing (run again after the Load and Store case); the round trip 9,343 sections, 8,807 pass, 2
+empty-entry-block, 534 expects-errors (core-conversion 785: 784 pass, 1 printer-elides; samples 10 of 10; 12 controls hold);
+print-check 184 files, 181 pass, 3 refused (27 controls hold; P8's gain); diag `--verify expects valid`: expects 2,723, 2,263
+pass, 2 fail, 458 left, valid 4,707 of 4,707; the oracle record (llvm 23.1.7, SHA-256 `13995614...`, unchanged pin) judged
+generic and canonical: 7,523 sections, 5,983 pass, 1,540 expected-error each. Nothing worse.
+
 ## 23.1.7 against the pin
 
 None found. The VM's LLVM 23.1.7 (`/usr/lib/llvm23`) has no MLIR (no `mlir-opt`, no headers, no library), so no oracle run was

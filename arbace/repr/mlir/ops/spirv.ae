@@ -720,10 +720,13 @@
     ;; Parse result pointer type
     (a/parse-colon p)
     (let [loc (a/get-current-location p)
-          t (a/parse-type p)]
-      (when-not (spirv-type? t "ptr") (c/emit-error! p loc "expected spirv.ptr type"))
+          t (a/parse-type p)
+          ;; parseType returns the aliased type: the check and the pointer's parts see through a `!name` (the result keeps
+          ;; the spelling; DECISION 633-E1-9, E1k: P's `seen`)
+          rt (seen p t)]
+      (when-not (spirv-type? rt "ptr") (c/emit-error! p loc "expected spirv.ptr type"))
       (a/add-type! state t)
-      (let [[pointee storage-class] (ptr-parts t)]
+      (let [[pointee storage-class] (ptr-parts rt)]
         ;; Resolve the initializer operand
         (when init-info (a/resolve-operand p init-info (a/parse-type-text p pointee) state))
         (a/add-attribute! state "storage_class" (spirv-enum-attr p "storage_class" storage-class))))))
@@ -750,13 +753,14 @@
     (b/add-attrs! state (a/parse-optional-attr-dict p))
     (a/parse-colon p)
     (let [element-type (a/parse-type p)]
-      (a/resolve-operand p ptr-info (pointer-type p element-type storage-class) state)
+      ;; PointerType::get of the aliased type (DECISION 633-E1-9, E1k; the result keeps the spelling)
+      (a/resolve-operand p ptr-info (pointer-type p (seen p element-type) storage-class) state)
       (a/add-type! state element-type))))
 
 (defn- print-load
   ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: LoadOp::print
   [q op]
-  (let [[_ sc] (ptr-parts (first (a/op-operand-types op)))]
+  (let [[_ sc] (ptr-parts (seen q (first (a/op-operand-types op))))]
     (a/print-string q (str " \"" sc "\" "))
     (a/print-operand q (first (a/op-operands op)))
     (let [elided (print-memory-access-attribute q op [])]
@@ -774,14 +778,15 @@
     (parse-memory-access-attributes p state)
     (a/parse-colon p)
     (let [element-type (a/parse-type p)]
-      (a/resolve-operands p operand-info [(pointer-type p element-type storage-class) element-type] loc state))))
+      ;; PointerType::get of the aliased type (DECISION 633-E1-9, E1k; the value keeps the spelling)
+      (a/resolve-operands p operand-info [(pointer-type p (seen p element-type) storage-class) element-type] loc state))))
 
 (defn- print-store
   ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: StoreOp::print (the attributes' dictionary after the type)
   [q op]
   (let [[ptr value] (a/op-operands op)
         [ptr-type value-type] (a/op-operand-types op)
-        [_ sc] (ptr-parts ptr-type)]
+        [_ sc] (ptr-parts (seen q ptr-type))]
     (a/print-string q (str " \"" sc "\" "))
     (a/print-operand q ptr)
     (a/print-string q ", ")
