@@ -645,6 +645,24 @@ rows; a third came up in `diag test`.
   state read: `asm/register-op!`'s registrations happen at load, before the threads; the caches on the path are concurrent
   or locked but asmprinter's `ods-names-cache`, a plain HashMap whose race loses a result name, not an attribute).
 
+### M7-fix2 (queue 633 M): P9's name scopes and preds' case texts, on `mlir2-1208` 6cf7f359d
+
+v42's `preds test` stopped at `text-value` (`a case's text does not read: %even, %odd = "vector.deinterleave"(%arg0) ...
+use of undeclared SSA value name`), judging 626 of 1,351 leaves, and its `preds cases` ran 49 minutes (7.5 on 72f1f7f85).
+One cause: an op case's text is the op alone, printed generic (`value-text`), so its operands are defined nowhere, and P9's
+reader now refuses such a text, as mlir-opt does. `preds test` threw on the first; `preds cases`' `holds?` caught the throw
+for every op candidate it tried, so no op case held, every owner's search ran to its cap, and each candidate paid for an
+exception's stack trace. A case is a value judged alone, outside any op (doc/mlir/PREDS.md), so the texts stay fragments,
+and the records keep their texts; they are read as P's tooling reads fragments: `read-case-text` binds
+`arbace.repr.mlir.names/*broken*` to `names/knobs` (`*case-read-knobs*`), as format-test's and asm-test's harnesses do. A
+text that still does not read is a value (`text-value`'s `not-read`), not an exception: no candidate in `cases`, `:fail` in
+`test`. Its control `case-texts-scoped` (test/mlir/controls-preds.edn) reads the cases with the scopes on and must fail.
+
+`preds cases` now takes 8.0 minutes. Five leaves change values, none from this change: their first pool value came from
+sections that expect P9's errors and that the reader now rejects as MLIR does (`Dialect/SPIRV/IR/arithmetic-ops.mlir#32`,
+`Dialect/ArmSVE/invalid.mlir#1` and `#4`: `use of value ... expects different type than prior uses`), so the next section's
+value is taken (`#33`/`#34`, `#2`/`#5`). Their verdicts in `preds test` are the record's.
+
 ## Decisions
 
 **DECISION 633-M1 (the verify hook is opt-in).** `arbace.mlir.verify` sets `asm/verify-hook` only when `(v/install-verify-hook!)`

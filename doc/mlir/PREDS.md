@@ -240,7 +240,12 @@ come from:
   - a translated op-level leaf negated (arith's getI1SameShape);
   - a hand entry negated (vector.interleave's);
   - `isa<MemRefType>`'s cases judged on `isa<VectorType>`'s expression;
-  - `isSignlessInteger(64)`'s cases judged on `isSignlessInteger(32)`'s expression.
+  - `isSignlessInteger(64)`'s cases judged on `isSignlessInteger(32)`'s expression;
+  - the cases' texts read with P9's SSA name scopes on (`case-texts-scoped`, queue 633 M7-fix2): an op case's text is the
+    op alone, generic, its operands defined nowhere, so the read refuses it. The cases are read with the scopes off
+    (`read-case-text`, `names/*broken*` bound to `*case-read-knobs*`, `names/knobs`), as format-test's and asm-test's
+    harnesses read their fragments; a text that still does not read judges `:fail` in `preds test` and is no candidate in
+    `preds cases`, without an exception.
 
   The unperturbed cases must pass.
 

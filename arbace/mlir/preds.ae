@@ -19,6 +19,7 @@
   (:require [arbace.string :as str]
             [arbace.walk :refer [postwalk-replace]]
             [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.names :as names]
             [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.affine-simplify :as as]
             [arbace.repr.mlir.print :as p]
@@ -2347,18 +2348,39 @@
        :region (list 'op [] 'preds.value [] :regions [x] :type (list 'fn [] []))
        :op x)])))
 
+(def ^:dynamic *case-read-knobs*
+  "The name rules off when a case's text is read (read-case-text): every one, arbace.repr.mlir.names/knobs; the :cases control
+  `case-texts-scoped` (test/mlir/controls-preds.edn) binds it to none, P9's scopes on, which must fail the op cases."
+  names/knobs)
+
+(defn read-case-text
+  "A case's text read by the reader: {:forms ...} or {:error ...}, never a throw. Read with the SSA name scopes off
+  (arbace.repr.mlir.names/*broken* bound to its knobs, *case-read-knobs*, as format-test's and asm-test's harnesses read their fragments, queue
+  633 M7-fix2): a case is a value judged alone, and an op's text (value-text: the op printed generic, alone) names operands
+  its text does not define, as a region harvested from a section may name its section's values; P9's scopes (mlir-opt's
+  `use of undeclared SSA value name`) are the read level's, not the cases'."
+  [^String text]
+  (binding [names/*broken* *case-read-knobs*]
+    (try (m/read-section (str text "\n"))
+         (catch Exception e {:error {:msg (str "throws: " (.getMessage e))}}))))
+
 (defn text-value
-  "value-text's inverse: the value a case's text holds, read by the reader."
-  [k ^String text]
-  (let [r (m/read-section (str text "\n"))
+  "value-text's inverse: the value a case's text holds, read by the reader (read-case-text). Throws when it does not read;
+  `not-read` given, returns it instead (the search's path, find-cases' holds?: no exception for flow per candidate)."
+  ([k text] (text-value k text ::throw))
+  ([k ^String text not-read]
+  (let [r (read-case-text text)
         f (first (:forms r))]
-    (when-not f (throw (ex-info (str "arbace.mlir.preds: a case's text does not read: " text " " (pr-str r)) {})))
+    (if-not f
+      (if (= ::throw not-read)
+        (throw (ex-info (str "arbace.mlir.preds: a case's text does not read: " text " " (pr-str r)) {}))
+        not-read)
     (let [o (p/op-opts f)]
       (case k
         :type (first (nth (:type o) 2))
         :attr (:v (:attrs o))
         :region (first (:regions o))
-        :op f))))
+        :op f))))))
 
 (defn prop-interface-value
   "A property's interface value from the attribute that stores it (the property's convertFromAttribute), by its interface
@@ -2620,8 +2642,9 @@
              ;; ...> named an alias its text does not define)
              text-kind (case kind (:none :prop) :attr kind)
              holds? (fn [text r op]
-                      (try (= r (eval-case form b (text-value text-kind text) (when op (ops op))))
-                           (catch Exception _ false)))
+                      (let [v (text-value text-kind text ::not-read)]
+                        (and (not= ::not-read v)
+                             (try (= r (eval-case form b v (when op (ops op)))) (catch Exception _ false)))))
              pick (fn [cands]
                     (loop [cs cands pos nil neg nil]
                       (if (or (empty? cs) (and pos neg)) [pos neg]
@@ -2749,8 +2772,9 @@
          (let [k [(:pred c) (into (sorted-map) (:vars c))]
                form (get exprs k)
                b (leaf-binding (:vars c) form)
-               val-of (fn [v] (when v (text-value (case (:kind c) (:none :prop) :attr (:kind c)) (:text v))))
-               ev (fn [v] (when v (eval-case form b (val-of v) (when (:op v) (ops (:op v))))))
+               val-of (fn [v] (when v (text-value (case (:kind c) (:none :prop) :attr (:kind c)) (:text v) ::not-read)))
+               ;; a text that does not read judges :fail (queue 633 M7-fix2: it threw before, ending the run)
+               ev (fn [v] (when v (let [x (val-of v)] (if (= ::not-read x) ::not-read (eval-case form b x (when (:op v) (ops (:op v))))))))
                rp (ev (:pos c)) rn (ev (:neg c))
                j (fn [r want] (cond (nil? r) :none (= r want) :pass :else :fail))]
            {:pred (:pred c) :vars (:vars c)
@@ -2857,7 +2881,8 @@
                           (:expr-of perturb) (assoc exprs (k (:for perturb)) (get exprs (k (:expr-of perturb))))
                           :else exprs)
                 target (or (:negate perturb) (:for perturb))
-                js2 (judge-cases (if target (filter #(= target (:pred %)) cases) cases) ex2 ops)
+                js2 (binding [*case-read-knobs* (if (:scoped-read perturb) #{} *case-read-knobs*)]
+                      (judge-cases (if target (filter #(= target (:pred %)) cases) cases) ex2 ops))
                 got (if (every? #(and (not= :fail (:pos %)) (not= :fail (:neg %))) js2) :pass :fails)]
             (if (= got expect)
               (println (str "repr-mlir preds test: control " id ": " (name got) ", as it must"))
