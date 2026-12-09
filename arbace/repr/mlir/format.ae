@@ -446,6 +446,31 @@
                nil)
     :else nil))
 
+;; queue 633, D-format4: llvm::dyn_cast<CppT>(type) for a CppT that is no TypeDef's class nor a builtin base class above: an
+;; interface. arbace.mlir.preds' class-test (its isa<CLS> over mlir/ods.edn's interfaces and definitions and the external
+;; models of OpenMPDialect.cpp:324-326, OpenACC.cpp:502-508, BufferizationDialect.cpp:80-87) evaluated on the type; nil (no
+;; check) for a class it refuses. arbace.mlir.preds requires arbace.repr.mlir, which requires this namespace: resolved when
+;; first asked.
+(def ^:dynamic *interface-isa*
+  "false: the typed parse checks no type interface (format-test's :no-interface-isa control)."
+  true)
+
+(def ^:private interface-tests (java.util.concurrent.ConcurrentHashMap.))
+(def ^:private preds-ctx (delay ((attrs/loaded-resolve 'arbace.mlir.preds/ods-context) (asm/ods))))
+
+(defn- interface-isa
+  "isa<CLS>(t) by arbace.mlir.preds/class-test: true, false, or nil when the class is none it knows."
+  [t ^String cls]
+  (let [c (strip-colons cls)
+        e (or (.get ^java.util.concurrent.ConcurrentHashMap interface-tests c)
+              (let [x (try (first ((attrs/loaded-resolve 'arbace.mlir.preds/class-test) @preds-ctx c 'self))
+                           (catch Exception _ ::none))]
+                (.put ^java.util.concurrent.ConcurrentHashMap interface-tests c x)
+                x))]
+    (when-not (= ::none e)
+      (try (boolean ((attrs/loaded-resolve 'arbace.mlir.preds/eval-expr) e {'self t}))
+           (catch Exception _ nil)))))
+
 (defn- type-isa
   "llvm::dyn_cast<CppT>(type) succeeds, as far as the forms tell (the generated parse's typed parseType and
   parseCustomTypeWithFallback, OpImplementation.h:1300-1360): true, false, or nil when they do not (an unported dialect's
@@ -467,6 +492,16 @@
       (= c "mlir::ShapedType") (when bn (contains? #{"builtin.vector" "builtin.tensor" "builtin.unranked_tensor" "builtin.memref"
                                                     "builtin.unranked_memref"} bn))
       (= c "mlir::FloatType") (when bn (and (symbol? t) (not (contains? #{"builtin.integer" "builtin.index" "builtin.none" "builtin.token"} bn))))
+      ;; queue 633, D-format4: a type interface (a TypeInterface's cppType, OpFormatGen.cpp:1680-1686's typeParserCode with
+      ;; the operand's getCppType; dyn_cast<Interface> succeeds when the type's class implements it, by a trait of its
+      ;; TypeDef or by a model attachInterface attaches): the test arbace.mlir.preds' class-test writes for isa<CLS>, the
+      ;; one M's verifier evaluates (Dialect/OpenACC/invalid.mlir#68, Dialect/OpenMP/invalid.mlir#91)
+      ;; A dialect type the table does not define (an extension's, Examples/transform/Ch3's !transform.my.call_op_interface,
+      ;; which its own tool registers) or one the reader kept opaque: whether its class implements the interface is unknown,
+      ;; so no check.
+      (and *interface-isa*
+           (or bn (and (= 'dialect-type (first t)) (get (:by-mnemonic @tables) [:type (second t) (nth t 2)]))))
+      (interface-isa t cpp)
       :else nil)))
 
 (defn- builtin-attr-class
@@ -607,6 +642,16 @@
     (str "!pdl.range<" (nth t 2) ">")))
 
 (defn- type-of-text [^String s] (asm/parse-type-text (l/state "") s))
+
+(defn- pdl-range-type?
+  "isa<pdl::RangeType>: `!pdl.range<T>` (PDLTypes.td's PDL_Range, mnemonic `range`), structured or as the reader keeps it,
+  `(opaque-type \"pdl\" \"range<T>\")` (the data's leading identifier its mnemonic)."
+  [t]
+  (and (seq? t) (= "pdl" (second t))
+       (case (first t)
+         dialect-type (= "range" (nth t 2))
+         opaque-type (= "range" (re-find #"^[A-Za-z_][A-Za-z0-9_$.]*" (str (nth t 2))))
+         false)))
 
 (defn build-type
   "The type a constraint's builderCall builds (OpFormatGen's buildable types), or nil when the engine cannot evaluate it."
@@ -819,6 +864,13 @@
         (or (wrap-dialect-type (dialect-type-param self "emitc" "lvalue" 0) "!emitc.ptr<") ::unknown)
         (= s "emitc::LValueType::get(cast<emitc::PointerType>($_self).getPointee())")
         (or (wrap-dialect-type (dialect-type-param self "emitc" "ptr" 0) "!emitc.lvalue<") ::unknown)
+        ;; queue 633, D-format4: PDLInterpOps.td:949-951's pdl_interp.get_value_type, the file-static
+        ;; getGetValueTypeOpValueType of mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp:238-242: `!pdl.value`, or
+        ;; `!pdl.range<value>` when the result type isa<pdl::RangeType> (an isa, no cast: any other type gives `!pdl.value`)
+        (= s "getGetValueTypeOpValueType($_self)")
+        (if (or (seq? self) (symbol? self))
+          (type-of-text (if (pdl-range-type? self) "!pdl.range<value>" "!pdl.value"))
+          ::unknown)
         :else ::unknown))))
 
 (defn- attr-type
@@ -1569,7 +1621,12 @@
                   loc (if (:all-operands fmt) (env-get env [:loc "allOperands"]) (asm/get-name-loc p))]
               (asm/resolve-operands p operands (vec (env-list env [:types "allOperand"])) loc state))
             (:all-operands fmt)
-            (let [ts (vec (mapcat (fn [[i o]] (as-types (resolve-type p env (nth (:operand-res fmt) i) (:name o)))) (map-indexed vector ops)))]
+            ;; OpFormatGen.cpp:1824-1847: one operand's resolver is passed as it is (`resultTypes[0]`, one Type: the overload
+            ;; that gives it to every operand, OpImplementation.h:1671-1682; queue 633, D-format4: mlir-tblgen/op-format.mlir's
+            ;; test.format_infer_variadic_type_from_non_variadic), several are each an ArrayRef concatenated
+            (let [ts (if (= 1 (count ops))
+                       (resolve-type p env (first (:operand-res fmt)) (:name (first ops)))
+                       (vec (mapcat (fn [[i o]] (as-types (resolve-type p env (nth (:operand-res fmt) i) (:name o)))) (map-indexed vector ops))))]
               (asm/resolve-operands p (vec (env-list env "allOperands")) ts (env-get env [:loc "allOperands"]) state))
             :else
             (doseq [[i o] (map-indexed vector ops)]

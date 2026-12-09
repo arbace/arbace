@@ -53,24 +53,72 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the plan
 
+(defn- runner-line [l]
+  (let [stages (mapv #(runs/unwrap (:words %)) (runs/commands (:text l)))
+        ri (first (keep-indexed (fn [i s] (when (mliri/runner-tools (:tool s)) i)) stages))]
+    (when ri [stages ri])))
+
 (defn plan-runs
-  "TEXT's mlir-runner runs: [{:id :line :args (the runner's arguments, the input left out) :passes (the mlir-opt stages' option
-  names) :not :stderr :filecheck :fc-not}], with mliri's plan of the same lines (arbace.mlir.mliri/plan-runs) for the judging."
+  "TEXT's mlir-runner runs: [{:id :line :args (the runner's arguments, the input left out) :input (the input as the line names
+  it, %s or %t) :cp (the `cp` RUN lines' [from to] between the previous run and it: simple.mlir#13's copy of the test file to %t,
+  its input and its FileCheck's check file) :ls (the files the `ls` RUN lines after it and before the next run name: simple.mlir's
+  object files) :passes
+  (the mlir-opt stages' option names) :not :stderr :filecheck :fc-not}], with mliri's plan of the same lines
+  (arbace.mlir.mliri/plan-runs) for the judging."
   [^String f ^String text]
   (let [scr (runs/script text)
-        mplan (into {} (map (juxt :line identity) (mliri/plan-runs text)))]
+        mplan (into {} (map (juxt :line identity) (mliri/plan-runs text)))
+        lines (runs/run-lines (:script scr))]
     (vec
-     (for [l (runs/run-lines (:script scr))
-           :let [cmds (runs/commands (:text l))
-                 stages (mapv #(runs/unwrap (:words %)) cmds)
-                 ri (first (keep-indexed (fn [i s] (when (mliri/runner-tools (:tool s)) i)) stages))]
+     (for [[i l] (map-indexed vector lines)
+           :let [[stages ri] (runner-line l)]
            :when ri
            :let [rs (nth stages ri)
-                 mp (mplan (:line l))]]
+                 mp (mplan (:line l))
+                 after (take-while #(nil? (runner-line %)) (drop (inc i) lines))
+                 before (reverse (take-while #(nil? (runner-line %)) (reverse (take i lines))))
+                 cp (vec (for [a before
+                               c (runs/commands (:text a))
+                               :let [u (runs/unwrap (:words c))]
+                               :when (and (= "cp" (:tool u)) (= 2 (count (:args u))))]
+                           (:args u)))
+                 ls (vec (for [a after
+                               c (runs/commands (:text a))
+                               :let [u (runs/unwrap (:words c))]
+                               :when (= "ls" (:tool u))
+                               w (:args u)]
+                           w))]]
        (merge (select-keys mp [:not :stderr :filecheck :fc-not :passes])
               {:id (str f "#" (:line l)) :line (:line l)
                :args (vec (remove #{"%s" "%t"} (:args rs)))
-               :pre (mapv :tool (subvec stages 0 ri))})))))
+               :input (first (filter #{"%s" "%t"} (:args rs)))
+               :pre (mapv :tool (subvec stages 0 ri))}
+              (when (seq cp) {:cp cp})
+              (when (seq ls) {:ls ls}))))))
+
+(defn tmp-base
+  "lit's %t for the run ID in WORK: a directory of the run's own (no other run's object file can answer its `ls`), the test file's
+  name and `.tmp`, as lit's tmpBase ends."
+  ^String [^String work ^String id]
+  (str work "/t/" (slug id) "/" (.getName (File. ^String (first (str/split id #"#")))) ".tmp"))
+
+(defn subst
+  "S with lit's %s (the test file SRC-PATH) and %t (TMP) substituted."
+  ^String [^String s ^String src-path ^String tmp]
+  (-> s (str/replace "%s" src-path) (str/replace "%t" tmp)))
+
+(defn- copy!
+  "X's `cp` lines run for the test file SRC-PATH with %t TMP (lit's shell: the file copied)."
+  [x ^String src-path ^String tmp]
+  (doseq [[a b] (:cp x)]
+    (let [t (File. (subst b src-path tmp))]
+      (.mkdirs (.getParentFile t))
+      (spit t (slurp (subst a src-path tmp))))))
+
+(defn- with-tmp
+  "X with %t substituted in its FileCheck arguments (judge-run substitutes %s)."
+  [x ^String tmp]
+  (cond-> x (:filecheck x) (update :filecheck (fn [fc] (mapv #(str/replace % "%t" tmp) fc)))))
 
 (defn- module-llvm?
   "Whether every op of TEXT's module is the llvm dialect's."
@@ -107,7 +155,7 @@
                 (m/spit-latin1 (str d "/run.c") (:c r))
                 (spit (str d "/utils.c") ((get mutate :utils identity) (:utils rt)))
                 (spit (str d "/jit.c") ((get mutate :jit identity) (:jit rt)))
-                (.append tsv (str id "\t" d "\n"))
+                (.append tsv (str id "\t" d (when (:object r) (str "\t" (:object r))) "\n"))
                 nil))))
 
 (defn prepare
@@ -130,15 +178,25 @@
         by-id (into {} (for [p plans x (:runs p)] [(:id x) [p x]]))]
     ;; the llvmi path
     (doseq [p plans :when (and (= :llvmi (:path p)) (not (:unsupported p))) x (:runs p)]
-      (let [res (runner/prepare (:text p) (:abs p) (:args x) (str work "/llvmi/" (slug (:id x)) ".ll"))]
+      (let [t (tmp-base work (:id x))
+            _ (.mkdirs (.getParentFile (File. t)))
+            _ (copy! x (:abs p) t)
+            res (runner/prepare (:text p) (:abs p) (mapv #(subst % (:abs p) t) (:args x)) (str work "/llvmi/" (slug (:id x)) ".ll")
+                                (when (:input x) (subst (:input x) (:abs p) t)))]
         (when-let [why (write-run! work (:id x) res rt tsv)] (swap! refused assoc (:id x) why))))
     ;; its controls: a broken rule of the runner's, or a runtime unit's C mutated
-    (doseq [c controls :when (#{:broken :c-mutate} (:kind c))
+    (doseq [c controls :when (#{:broken :c-mutate :no-dump} (:kind c))
             :let [[p x] (by-id (:subject c))]
             :when (and p (= :llvmi (:path p)))]
       (let [cid (str "control:" (name (:id c)))
+            t (tmp-base work cid)
+            _ (.mkdirs (.getParentFile (File. t)))
+            _ (copy! x (:abs p) t)
             res (binding [runner/*broken* (if (= :broken (:kind c)) #{(:rule c)} #{})]
-                  (runner/prepare (:text p) (:abs p) (:args x) (str work "/llvmi/" (slug cid) ".ll")))
+                  (runner/prepare (:text p) (:abs p) (mapv #(subst % (:abs p) t) (:args x)) (str work "/llvmi/" (slug cid) ".ll")
+                                  (when (:input x) (subst (:input x) (:abs p) t))))
+            ;; :no-dump: the run as it is, the object's dump muted (no object written), its `ls` still asked
+            res (if (= :no-dump (:kind c)) (dissoc res :object) res)
             mutate (when (= :c-mutate (:kind c))
                      {(:unit c) (fn [^String t] (let [i (.indexOf t ^String (:from c))]
                                                   (if (neg? i) t (str (subs t 0 i) (:to c) (subs t (+ i (count (:from c))))))))})]
@@ -173,6 +231,22 @@
 (defn- base-of [^String work p ^String id]
   (if (= :llvmi (:path p)) (str work "/out/" (slug id)) (str work "/mliri/out/" (slug id))))
 
+(defn- with-object
+  "A run's verdict VERDICT ([RESULT REASON], from its output) with what -dump-object-file adds (633-D26 (a)): the program compiled
+  from the dumped object (Go's: the run's C translated by cf2g, the package archive built by TamaGo's go, linked and run;
+  BASE.aot.*) judged as the run is, then the `ls` RUN lines after it (X's :ls, lit's %s and %t substituted): each file must exist,
+  as lit's `ls` requires."
+  [verdict ^String work x ^String abs ^String id ^String base]
+  (if (not= :pass (first verdict))
+    verdict
+    (let [ao (outputs (str base ".aot"))
+          av (when ao (mliri/judge-run x abs (:out ao) (:err ao) (:code ao)))
+          missing (first (for [w (:ls x) :let [f (subst w abs (tmp-base work id))] :when (not (exists? f))] f))]
+      (cond
+        (and av (not= :pass (first av))) [(first av) (unwork work (str "compiled from the object: " (second av)))]
+        missing [:fail (unwork work (str "exit 2: ls: cannot access '" missing "': No such file or directory"))]
+        :else verdict))))
+
 (defn judge-one
   "A run X of the file plan P: [RESULT REASON]."
   [^String work p x refused mliri-files]
@@ -184,8 +258,9 @@
       [:unread (str (:reason (mliri-files (:file p))))]
       :else
       (if-let [o (outputs (base-of work p id))]
-        (let [[res why] (mliri/judge-run x (:abs p) (:out o) (:err o) (:code o))]
-          [res (unwork work why)])
+        (let [x (with-tmp x (tmp-base work id))
+              [res why] (mliri/judge-run x (:abs p) (:out o) (:err o) (:code o))]
+          (with-object [res (unwork work why)] work x (:abs p) id (base-of work p id)))
         [:fail "no run"]))))
 
 (defn- class-of
@@ -220,12 +295,14 @@
                      o (when p (outputs (base-of work p (:subject c))))
                      v (when (and o op) (judge op ox o))]
                  {:ok? (and (some? v) (not= :pass v) (= :pass (second row))) :got v})
-      (:broken :c-mutate :break)
-      (let [base (if (= :mliri (:path p))
-                   (str work "/mliri/out/" (slug (str "control:" (name (:id c)))))
-                   (str work "/out/" (slug (str "control:" (name (:id c))))))
+      (:broken :c-mutate :break :math-off :no-dump)
+      (let [cid (str "control:" (name (:id c)))
+            base (if (= :mliri (:path p))
+                   (str work "/mliri/out/" (slug cid))
+                   (str work "/out/" (slug cid)))
             o (outputs base)
-            v (when o (judge p x o))]
+            xt (with-tmp x (tmp-base work cid))
+            v (when o (first (with-object [(judge p xt o) ""] work xt (:abs p) cid base)))]
         {:ok? (and (some? v) (not= :pass v) (= :pass (second row))) :got (or v "no run")})
       {:ok? false :got (str "unknown kind " (:kind c))})))
 

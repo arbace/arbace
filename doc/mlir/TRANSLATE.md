@@ -129,7 +129,8 @@ failures.
 A section's verdict is judged against its own lines. The file's verdict is lit's. openmp-llvm.mlir#81-84 split one test's
 CHECK lines across five chunks, with `// -----` inside comments, so their section verdicts are the `:design` class
 `:cross-section-checks`. attribute-tbaa.mlir#1 joins it in Q2: its CHECK-DAG names `[[I64T]]`, which only section 0's lines
-define; the file passes under lit.
+define; the file passes under lit. (Revised by Q8: a section whose own lines fail takes lit's verdict, its file's CHECK lines
+over the whole output, and the class is gone: "Q8's fourth step".)
 
 The check reads FileCheck's `{LITERAL}` modifier (`CHECK{LITERAL}:`) as a directive (Q2: llvmir-le-specific.mlir).
 
@@ -1489,6 +1490,378 @@ Both broken subjects were translated by hand under `*broken* #{:omp}`. FileCheck
 - `:llvm-constructs` no longer names functions in a non-zero program address space; it names the global ctors' refusal.
   `:openmp-stages` no longer names SPIR-V's runtime calls. Both classes are empty in this run.
 
+## Q8's first step: the three `2>&1` files (as built, 2026-12-09)
+
+Queue 633, track Q8, branch `mlir2-Q-translate`, on 0378934f5 (Q7's fourth step). The coordinator's item 1: the three files
+whose RUN line pipes mlir-translate's stderr with its stdout into FileCheck, judged as that RUN line judges them.
+omptarget-nowait-llvm and omptarget-nowait (`mlir-translate -mlir-to-llvmir %s 2>&1 | FileCheck %s`) and
+omptargetdata-nowait-llvm (the same with `-split-input-file`) are in the level now, their 5 sections and 3 files passing.
+
+### What each piece does
+
+- **`2>&1` in the level** (`test/mlir/translate_check.ae`). `translate-runs` takes a RUN line whose mlir-translate stage
+  carries exactly `2>&1` (arbace.mlir.corpus.runs gives it as `[["[\">&\" 2]" "1"]]`) and nothing else redirected, and marks it
+  `:merge`. The section's FileCheck then reads the chunk's stderr, then its stdout, as lit's shell merges them
+  (`arbace/mlir/lit/shell.ae`'s `merged?`, `cat-bytes err out`). The stderr is what `arbace.mlir.llvm.tool` prints for that
+  chunk: `chunk-stderr`, factored out of the tool's loop, prints the translation's warnings with their ops and the chunk's
+  error. The buffer is named `within split at PATH:LINE offset ` with `-split-input-file` (LINE the section's first line,
+  `corpus-tier.tsv`'s third column, now kept by `tier-sections`), else PATH, lit's `%s`. The file's near misses of the split
+  marker (`near-miss-stderr`) go before section 0's. None of the three files prints a diagnostic, and none of their CHECK
+  lines reads stderr. The file level already merged `2>&1` (lit's own shell): the three files' rows are new.
+- **The named struct types' order** (`arbace/mlir/llvm/writer.ae`'s `find-struct-types`, a port of TypeFinder::run,
+  llvm/lib/IR/TypeFinder.cpp:34-213). printTypeIdentities prints the struct types TypePrinting::incorporateTypes keeps
+  (AsmWriter.cpp:613-637): those the module uses, in the order the finder meets them (the globals' value types and
+  initializers, the aliases', the ifuncs' value types; each function's type, attributes and operands; each instruction's type,
+  its operands that are not instructions, a GEP's source type, an alloca's type, a call's type attributes, its metadata but
+  !dbg, its debug records' values; the named metadata), the numbered ones first. Before, the writer printed every struct type
+  created, in creation order, used or not. Measured on Q7's last whole run against the host's `llvm-as | llvm-dis` (23.1.7):
+  103 of 706 outputs' type blocks differed (order, and unused types such as `%struct.kmp_task_ompbuilder_t`); now 711 of 711
+  are equal. omptarget-nowait-llvm checks `%struct.kmp_task_ompbuilder_t` after `%struct.task_with_privates`, as the finder
+  meets them. An unnamed identified struct (`ir/anonymous-struct!`) whose number the finder would give otherwise is refused.
+  The broken rule `:type-order` prints the old creation order with the unused types.
+- **The sizes buffer's alignment** (emitOffloadingArrays, OMPIRBuilder.cpp:10578-10589). When some map sizes are constant and
+  some are not, `.offload_sizes` is an alloca aligned to the data layout's ABI alignment of i64
+  (getABIIntegerTypeAlignment(64)), and the memcpy from the constant global takes that alignment as its source's and the index
+  width of address space 0 as its size's type. The port aligned both to 8. Under the default data layout, i64's ABI alignment
+  is 4, which omptarget-nowait checks (`alloca [5 x i64], align 4`).
+- **A nowait target data construct** (createTargetData's TaskBodyCB and its emitTargetTask, OMPIRBuilder.cpp:8613-8641).
+  The standalone enter, exit and update with nowait call `__tgt_target_data_{begin,end,update}_nowait_mapper` with four more
+  arguments (`i32 0, ptr null, i32 0, ptr null`, the dependences), then emit `omp_offload.cont`. They do it in a target task:
+  emitTargetTask (Q5's port, `emit-target-task!`) with the device id, the ident, no dependences and the runtime arguments. Its
+  offloading arrays that are not constants (here `.offload_baseptrs` and `.offload_ptrs`) become the task's privates and the
+  outlined body's parameters. Without nowait the mapper is called at once, as before. It was refused before.
+
+### The controls
+
+| Positive (subject) | Break point | Foreign CHECK lines |
+|---|---|---|
+| omptarget-nowait-llvm#0 | `:type-order`: the creation order, the unused types kept | omptarget-nowait#0's, on omptarget-nowait-llvm#0 |
+| omptargetdata-nowait-llvm#0 | `:omp`: the nowait mapper called without its four dependence arguments | omptargetdata-nowait-llvm#1's, on #0 |
+
+Both broken subjects were translated by hand (`.tmp/q8/broken.sh`). FileCheck stops at
+`%struct.kmp_task_ompbuilder_t = type { ptr, ptr, i32, ptr, ptr }` (it comes before `%struct.task_with_privates` in creation
+order) and at the CHECK-SAME `ptr @{{.*}}, ptr @{{.*}}, ptr @{{.*}}, ptr null, i32 0, ptr null, i32 0, ptr null)` (the call
+has nine arguments).
+
+### Measured (2026-12-09T11:36Z, mlir2-Q-translate's tree on f8166d1bc)
+
+- Sections 712: 695 pass, 10 unchecked, 1 refused (rocdl#0), 6 fail (`:cross-section-checks`). Files 288: 286 pass,
+  2 refused. Unclassed: 0. The whole run, saved, took 78.8 s under the guard. `--record --judge` recorded it, ran the controls
+  and exited 0; all 149 controls hold (6 new).
+- Against Q7's last whole run (6ef16483e), two runs. The first, with the type order alone (f8166d1bc): the same rows, and
+  exactly the 103 outputs whose type blocks differed changed, only in their type blocks. The second, with the rest: 8 new rows
+  (the 5 sections and 3 files, all pass), 9 outputs changed, each only in the `.offload_sizes` buffer's alignment and its
+  memcpy's source alignment (8 to 4; omptarget-data-use-dev-ordering, omptarget-host-ref-semantics,
+  omptarget-mapper-combined-entry, three record-type mapping files on the host, omptarget-nullary-record-ptr-member-map,
+  omptarget-overlapping-record-member-map, omptarget-record-type-with-ptr-member-host); the run made 711 outputs.
+- The host's `llvm-as` (23.1.7) accepts all 711 outputs without a warning, and each output's type block equals
+  `llvm-as | llvm-dis`'s. The host's FileCheck (23.1.7), by hand on every one of the 695 passing sections, passes all 695.
+
+## Q8's second step: omp.iterator's affinities and dependences (as built, 2026-12-09)
+
+Queue 633, track Q8, branch `mlir2-Q-translate`, on Q8's first step. The coordinator's item 2: the iterated affinities
+(omp.task's `affinity` with an omp.iterator) and the iterated dependences (omp.task's and omp.target's `depend` with one), refused
+before ("omp.task's iterated dependences (O4b)", "a target region's iterated depend clause").
+
+### What each piece does
+
+- **IteratorInfo** (OpenMPToLLVMIRTranslation.cpp:2600-2667, `iterator-info`). For each dimension of the omp.iterator, its
+  lower bound, upper bound and step as i64 (lookUpAsI64: another integer width sign-extended or truncated), and its trip count
+  `(ub - lb) / step + 1` (sub, sdiv, add; the upper bound inclusive, the step assumed positive, `loop_inclusive` not read, as the
+  pin). The total is the product of the trip counts from 1 (`mul i64 1, %trips` when not constant). All at the builder,
+  constants folded.
+- **The iterator loop** (createIteratorLoop, OMPIRBuilder.cpp:12362-12410, `ompb/create-iterator-loop!`). The builder's block is
+  split at its point without a branch (`omp.it.cont`; at the block's end, before its terminator). A loop skeleton `omp_NAME`
+  (createLoopSkeleton) goes before it, entered from the block (redirectTo). The body's branch is erased, the body generated, then
+  ended by a branch to the latch, and the after block by a branch to `omp.it.cont`. The builder ends at its start.
+- **The body** (fillIteratorLoop and convertIteratorRegion, 2782-2859, `fill-iterator-loop!`). From the last dimension: `idx =
+  tmp urem trip`, `tmp = tmp udiv trip`, `omp.it.phys_iv = lb + idx * step`, mapped to the region's block argument. Then the
+  region's block is converted (omp.affinity_entry and omp.yield translate to nothing), the entry stored for the linear
+  induction variable and the omp.yield, and the region's mapping forgotten.
+- **The affinities** (buildAffinityData, 2862-2980, `build-affinity-data!`). The affinity_vars' list as before, then one list per
+  iterator of its total trip count, filled by its loop `omp_iterator` (storeAffinityEntry at the linear induction variable). A
+  list is allocated at the allocation point when its count is a constant or an argument, else at the builder (the dynamic trip
+  count's alloca after its computation). Each count is truncated to i32 and the total is their sum from 0. With more than one
+  list, one more list of the total is allocated, and each is copied into it at its offset (memcpy of count times the info's
+  allocation size, align 1). That list and the total go to createTask.
+- **The dependences** (buildDependData, 2983-3064, `build-depend-data!`). Without an iterated dependence, the locators as before.
+  Else one heap array of kmp_dep_info: its count is the locators' number plus each iterator's total, all computed first, then
+  `.dep.arr.addr = malloc(%mallocsize)` (IRBuilder::CreateMalloc with the array size: the count times sizeof, `mallocsize`).
+  The locators' entries go at 0.. (emitTaskDependency, an in-bounds GEP by an i64 index). Then each iterator's loop
+  `omp_dep_iterator` stores its yielded address at `offset + iv` with its kind (`depend_iterated_kinds`), the offset advanced
+  by its total. DependenciesInfo's DepArray is the array, and NumDeps the count truncated to i32. createTask and emitTargetTask
+  use them in place of emitTaskDependencies (`task-dep-array!`), and the array is freed (`tail call void @free`) after the task
+  (convertOmpTaskOp, 3370-3371) or the target construct (8848-8849).
+
+### The test, outside the level
+
+openmp-iterator.mlir is the only test with omp.iterator here. Its RUN lines are `split-file %s %t`, then `mlir-translate
+--mlir-to-llvmir %t/host.mlir | FileCheck %s --check-prefix=CHECK` and the same of `%t/target.mlir` with TARGET. The level takes
+only runs of `%s`, so the file is outside it (DECISION 633-Q8-1 asks whether to take split-file inputs into the level; two other
+files of that shape, openmp-target-generic-spmd and openmp-target-spmd, would enter failing). Checked by hand:
+
+- arbace.mlir.lit's run of the file (`judge-file`, with split-file and `arbace.mlir.llvm.tool` as mlir-translate): pass.
+- The host's FileCheck (23.1.7), `-enable-var-scope`, on both outputs with their prefixes: pass. The host's `llvm-as` accepts both.
+- The break point `:omp` (an iterated dependence stored at the linear induction variable, the offset not added) makes FileCheck
+  stop at `CHECK: %[[IDX:.*]] = add i64 0, %[[IV]]`. The host part's output against the TARGET lines stops at
+  `TARGET-LABEL: define void @omp_target_depend_iterator`.
+
+### Measured (2026-12-09T11:47Z, mlir2-Q-translate's tree on Q8's first step)
+
+- The level: the same 712 sections and 288 files as the first step, the same rows; all 711 outputs byte for byte the same.
+  `--record --judge` exited 0, 0 unclassed, 149 of 149 controls hold. llvm-as 711 of 711, FileCheck by hand 695 of 695.
+
+## Q8's third step: rocdl.mlir (as built, 2026-12-09)
+
+Queue 633, track Q8, branch `mlir2-Q-translate`, on Q8's second step. The coordinator's item 3: rocdl.mlir#0, the level's last
+refusal of another dialect (`the dialect attribute rocdl.kernel`). nvvm/barrier.mlir stays as it is: its other tool is mlir-opt
+(`:other-tools`).
+
+### What was ported
+
+`arbace.mlir.llvm.rocdl` (`arbace/mlir/llvm/rocdl.ae`), the ROCDL dialect's namespace beside nvvm's, listed in
+`dialect-namespaces`:
+
+- **amendOperation** (ROCDLToLLVMIRTranslation.cpp:49-245). On an llvm.func: `rocdl.kernel` gives the AMDGPU_KERNEL calling
+  convention and, unless the function has them already, `"amdgpu-flat-work-group-size"="1,256"` and `"uniform-work-group-size"`;
+  `rocdl.max_flat_work_group_size` `"1,N"`; `rocdl.waves_per_eu` `"amdgpu-waves-per-eu"`; `rocdl.flat_work_group_size` its
+  string; `rocdl.uniform_work_group_size` adds or removes `"uniform-work-group-size"`; `rocdl.unsafe_fp_atomics`
+  `"amdgpu-unsafe-fp-atomics"`; `rocdl.reqd_work_group_size` the `!reqd_work_group_size` node of its three i32 and the flat work
+  group size `P,P` of their uint64 product, with the two mismatch errors against the flat and max attributes. Each with its
+  emitOpError: on another op than llvm.func, or a value of the wrong kind. On any op: `rocdl.last_use`,
+  `rocdl.no_remote_memory`, `rocdl.no_fine_grained_memory` and `rocdl.ignore_denormal_mode` set an empty node of their kind
+  (`!amdgpu.last.use`, ...) on every instruction the op's conversion inserted.
+- **The builders of their own** (ROCDLOps.td). ROCDL_SpecialIdRegisterOp's (the base builder, then setRangeRetAttrCode's
+  `range` return attribute) and ROCDL_BarrierOp's (a workgroup release fence, `llvm.amdgcn.s.barrier`, a workgroup acquire fence).
+  The rest of the 391 rocdl ops of the file have the base builder, converted from `mlir/llvm-intrinsics.edn` as before.
+- **IntrinsicIntegerAttrInterface's immargs** (ModuleTranslation.cpp:985-994). An immarg whose attribute has the interface is
+  passed as its getIntegerAttr: the enum's value at its storage's width (LLVMInterfaces.td's default). `intrinsic-integer-attrs`
+  holds all twelve of ROCDLAttrs.td's ROCDL_IntrinsicIntegerEnumAttr with their widths (`wmma_c_modifier` i16, the rest i32)
+  and their cases (ROCDLEnums.td), a bit enum's cases or'ed, a group as its bits' union. The module flags' value reads the
+  same table (its i32 as before).
+
+Shared code, for faithfulness to ModuleTranslation's order:
+
+- `function-amendments` now starts from the function's own attributes (the intrinsic's, convertFunctionAttributes', the
+  passthrough and convertOneFunction's): convertDialectAttributes runs last (ModuleTranslation.cpp:1684, 2098), so
+  `hasFnAttribute` sees them. An amendment may remove attributes (`:remove-fn-attrs`, removeFnAttr) and set function metadata
+  (`:md`, setMetadata: a kind's node replaced, else added). Each dialect's `amend-function` gets the attributes so far as a
+  fourth argument.
+- `amend-operation!` passes the op's inserted instructions to the dialects' `amend-op!` (convertDialectAttributes'
+  `instructions`); nvvm's, omp's and ptr's take and ignore them.
+
+### Checked
+
+- rocdl.mlir#0 passes: the level's FileCheck, the host's FileCheck 23.1.7 by hand, llvm-as, our lit's run of the file.
+- rocdl-invalid.mlir, outside the level (`-verify-diagnostics`, which our lit refuses): its two sections by hand give the
+  expected errors' texts, `'llvm.func' op rocdl.flat_work_group_size must match rocdl.reqd_work_group_size` and the max one, at
+  `<unknown>:0` (a translation's error does not carry its op's location yet, as for every other one).
+- The control triple: `:rocdl-passes`, `:wrong-rocdl-kernel` (rule `:rocdl`: rocdl.kernel without `"uniform-work-group-size"`;
+  the CHECK-DAG of the kernels' attribute groups stop it), `:foreign-rocdl` (rocdl-module-flags.mlir#0's CHECK lines).
+- `:dialect-builders` takes `the ROCDL operation ...` (a rocdl op with a builder of its own not ported) as it takes NVVM's.
+
+### Measured (2026-12-09T11:57Z, mlir2-Q-translate's tree on Q8's second step)
+
+- The level: 712 sections, 696 pass, 10 unchecked, 6 fail (`:cross-section-checks`), 0 refused; 288 files, 287 pass, 1 refused
+  (nvvm/barrier.mlir, `:other-tools`). The rows that moved: rocdl.mlir#0 and its file, refused to pass. The other 711 outputs
+  are byte for byte the previous run's; rocdl.mlir#0's is new.
+- `--record --judge` exited 0, 0 unclassed, 152 of 152 controls hold. llvm-as 712 of 712, FileCheck by hand 696 of 696, every
+  type block equal to llvm-dis's (712).
+
+## Q8's fourth step: CHECK lines across sections, judged over the whole output (as built, 2026-12-09)
+
+Queue 633, track Q8, branch `mlir2-Q-translate`, on Q8's third step. The coordinator's item 4: the six `:cross-section-checks`
+rows (attribute-tbaa#1, openmp-llvm#81-#85), judged as lit plus FileCheck judge them. This revises DECISION 633-Q2 for the
+sections whose own CHECK lines cannot pass alone.
+
+### The rule
+
+`mlir.translate-check/judge-sections` judges a file's sections one by one, as before (`judge-section`: the section's own CHECK
+lines over its own output). When FileCheck fails a section that way, the section takes lit's verdict
+(`whole-output-verdict`): the whole file's CHECK lines over the file's whole output. That is FileCheck's stage of the RUN line,
+as lit runs it:
+
+- the output is what `mlir-translate -split-input-file` prints, each chunk's output joined by a newline
+  (`arbace.mlir.llvm.tool/mlir-translate`, splitAndProcessBuffer's);
+- the RUN line's FileCheck options apply, with lit.cfg.py's `FILECHECK_OPTS` (`-enable-var-scope --allow-unused-prefixes=false`);
+- every checked run must pass.
+
+A pass keeps the section's own failure as its reason (`its file's CHECK lines over the whole output; alone: ...`). A failure is
+the whole output's first error. No whole-output verdict is taken when lit's would differ, so the section keeps its own:
+- a section refused, or one with an error (the RUN line fails before FileCheck);
+- a `2>&1` run (stderr in the pipe);
+- a file without `-split-input-file`, or whose sections are not its chunks.
+
+A section that passes alone is not judged again. The controls judge their subject the same way (`judge-one`): the file's other
+sections are translated only when the subject fails alone.
+
+The class `:cross-section-checks` is gone: none of its rows is a non-pass now. A cross-section failure would show as an
+unclassed row.
+
+### Checked
+
+- The six rows: fail → pass. The other 706 sections' rows and all 288 files' rows are unchanged. The 712 outputs are byte for
+  byte the previous run's.
+- By hand, the host's FileCheck 23.1.7 with lit's `FILECHECK_OPTS`: the whole file's CHECK lines over the chunks' outputs joined
+  by a newline pass for openmp-llvm.mlir (116 chunks) and attribute-tbaa.mlir (2 chunks). Alone, the six still fail
+  (`hand.sh`: 702 pass, 6 fail, as expected).
+- The control triple:
+  - `:cross-section-passes` on openmp-llvm#85, positive.
+  - `:wrong-depend-kinds`, the new rule `:depend-kinds`: a depend clause's mutexinoutset and inoutset kinds exchanged
+    (`arbace.mlir.llvm.omp/depend-kinds`). The fourth chunk's `store i8 4` line, read only over the whole output, stops it.
+  - `:foreign-cross-section`, against attribute-tbaa#1's lines.
+
+### Measured (2026-12-09T12:01Z, mlir2-Q-translate's tree on Q8's third step)
+
+- The level: 712 sections, 702 pass, 10 unchecked (`:no-check-lines`), none failing or refused. 288 files, 287 pass, 1 refused
+  (nvvm/barrier.mlir, `:other-tools`).
+- `--record --judge` exited 0, with 0 unclassed and 155 of 155 controls holding. Every type block equals llvm-dis's (712).
+
+## Q8's fifth item: the ten unchecked rows (a report, 2026-12-09)
+
+The coordinator's item 5: what would check the ten `:unchecked` rows (class `:no-check-lines`). Nothing was invented and
+nothing recorded; each row's file passes under lit.
+
+**Four files whose RUN line has no FileCheck** (`// RUN: mlir-translate -mlir-to-llvmir %s` alone): omptarget-debug-147063,
+omptarget-debug-map-link-loc, omptarget-debug-nowait, omptarget-debug-record-pos. Lit checks only that mlir-translate exits 0,
+and mlir-translate's own end, `llvm::verifyModule` in translateModuleToLLVMIR, is part of that. Here, the file rows (exit 0) and
+the host's llvm-as on the four outputs (the verifier, debug info included) are that check. The files give no reason. The name
+147063 reads as an issue number, so they look like crash regressions with debug info (the git history of the pin is not in the
+tarball). omptarget-debug-record-pos.mlir has three CHECK lines (`CHECK-LABEL: user_code.entry`, a `load ptr`, the
+`#dbg_declare` after it) that no RUN line reads. By hand, the host's FileCheck passes them on our output. That is information
+only: running them would add a pipe the authors did not write.
+
+**Six sections with no CHECK line**, all in files whose CHECK lines run over the whole output:
+- openmp-allocate-directive#0, openmp-simd-linear#0 and openmp-wsloop-linear#0: the header before the file's first `// -----`
+  (comments and the RUN line). Each is an empty module.
+- openmp-llvm#115: the empty chunk after the file's last `// -----`.
+- openmp-llvm#109: a module holding only `omp.requires = #omp<clause_requires reverse_offload|unified_shared_memory>`. Its
+  output is an empty module: the requires flags reach the IR only through offloading entries, and there are none here.
+- llvmir#18: `llvm.mlir.global internal constant @taker_of_address` initialised by `llvm.mlir.addressof @address_taken`.
+
+For all six, lit's checks are the chunk's translation succeeding (pipefail) and its output being part of the whole output that
+the file's CHECK lines read (a CHECK-NOT or CHECK-NEXT of a neighbouring section could see it). The file rows hold both, and the
+outputs pass llvm-as. The files say nothing more about why these sections are unchecked. For four, the reason is where the split
+markers fall. llvmir#18 and openmp-llvm#109 check only that the translation succeeds.
+
+## DECISION 633-Q8-1 (a): split-file's inputs in the level (as built, 2026-12-09)
+
+The coordinator's ruling on DECISION 633-Q8-1 was (a): a gap is work owed, never by design. Done on mlir2-Q-translate after the
+merge of mlir2-1208 074c22a0f.
+
+### What changed
+
+- `translate-runs` takes a RUN line `mlir-translate ... %t/NAME` that comes after a RUN line `split-file %s %t`. The run is
+  marked `:part NAME` (a `2>&1` run on a part is left out: none exists).
+- `judge-section` writes the test's parts with the ported tool, `arbace.mlir.lit.tools/tool-split-file`, under the work
+  directory. It translates each part once. Each run is judged on its own part's translation: a refused part gives that run's
+  `:refused`, an erroring one `:error`, and the other runs keep their FileCheck verdicts (fail over error over refused over
+  pass, as before).
+- The section is the whole file (corpus-tier's one window), so its CHECK lines are the file's under each run's prefix.
+- The outputs are kept as `FILE.N.PART.ll`.
+- The foreign-checks control translates a split-file subject's first part.
+
+### Rows
+
+Three files enter the level, with one section each:
+- openmp-iterator.mlir passes, as its section and as its file.
+- openmp-target-generic-spmd.mlir and openmp-target-spmd.mlir fail, as their sections and as their files, on the host part's
+  `HOST: %[[TRIPCOUNT:.*]] = zext i32 %omp_loop.tripcount to i64`.
+
+Those two are in the new deferred class `:split-file-target-spmd`, named for what each lacks:
+- on the host, the host_eval loop trip count's name;
+- on the device, CodeExtractor's outputs (generic-spmd) and a host_eval value as a kernel input (spmd).
+
+### Checked (2026-12-09T12:33Z)
+
+- The level: 715 sections, 703 pass, 10 unchecked, 2 fail (`:split-file-target-spmd`). 291 files, 288 pass, 2 fail, 1 refused
+  (`:other-tools`).
+- The 712 outputs that were already in the level are byte for byte the merge's re-proof run's. Four outputs are new.
+- `--record --judge` exited 0, with 0 unclassed and 158 of 158 controls holding.
+- openmp-iterator's two outputs pass the host's FileCheck with lit's `FILECHECK_OPTS` (CHECK on host, TARGET on target), and
+  the host part is byte for byte the hand translation of Q8's second step. llvm-as accepts all four new outputs.
+- The control triple:
+  - `:split-file-passes`, positive.
+  - `:wrong-iterator-offset`, rule `:omp`: the second step's break point stops the host part at `add i64 0, %[[IV]]`.
+  - `:foreign-split-file`: the host part against openmp-llvm#85's lines.
+- `.tmp/q7/hand.sh` reads `FILE.N.ll` alone, so the new rows were checked by hand as above.
+
+### 633-Q8-1 (a), port 1: the host's loop trip count (2026-12-09T12:40Z)
+
+initTargetRuntimeAttrs' host_eval trip count (OpenMPToLLVMIRTranslation.cpp:8466) calls `calculateCanonicalLoopTripCount`
+without a name, so it gets the header's default `"loop"` (OMPIRBuilder.h:913) and the value is `omp_loop.tripcount`. The port
+passed `""` (`omp_.tripcount`). The new broken rule `:host-trip-count` restores the old name.
+
+- Both target SPMD tests' host parts now pass HOST, checked by hand with the host's FileCheck (lit's `FILECHECK_OPTS`) and
+  llvm-as. Their section and file rows go from fail (the host's FileCheck) to refused (the device's refusals, which the fail had
+  covered). They stay in `:split-file-target-spmd`, whose host half is done.
+- Four outputs changed, by the name alone (each old output with `omp_.tripcount` renamed equals the new one): the two host parts,
+  openmp-teams-clauses-trunc-ext#0 and openmp-nested-task-target-parallel#0 (their rows still pass). The other 712 are byte for
+  byte the same.
+- `--record --judge` exited 0, with 0 unclassed and 158 of 158 controls holding.
+- This port's control waits for the device ports. No section of the level that passes reads the name, and the two subjects are
+  refused on their device parts until then. By hand, `:host-trip-count` stops openmp-target-spmd's host part at
+  `HOST: %[[TRIPCOUNT:.*]] = zext i32 %omp_loop.tripcount to i64`.
+
+### 633-Q8-1 (a), port 2: the device side (2026-12-09T12:55Z)
+
+**openmp-target-generic-spmd: CodeExtractor's outputs, ported.** On a generic kernel, createParallel's device path gives a
+non-pointer input a `__kmpc_alloc_shared` at its outer allocation point and frees it at the outer deallocation blocks. Here
+those are distribute's: `distribute.alloca` (inside the distribute region) and `distribute.exit` (after it). When finalize
+extracts the distribute region, the allocation is defined inside it and used after it, which is a CodeExtractor output.
+`extract!` used to refuse that. It now follows CodeExtractor.cpp (AggregateArgs, no output excluded):
+- the outputs are the region's instructions used outside it, in block and instruction order;
+- each output gets a slot of the aggregate after the inputs;
+- in the new function, `gep_NAME` and a store follow each output's definition (a phi stores at its block's first insertion
+  point, an invoke at its normal destination's), with no debug location;
+- after the call in codeRepl come `gep_reload_NAME` and the load `NAME.reload`;
+- every use of an output left in the old function takes its reload.
+
+createParallel's own outputs are still refused: the pin asserts there are none.
+
+Results:
+- generic-spmd's device part passes DEVICE, and llvm-as accepts it.
+- The section and file rows go from refused to pass, and leave `:split-file-target-spmd`.
+- One output is new (the device part), byte for byte the hand translation. The other 716 are byte for byte unchanged.
+- `--record --judge` exited 0, with 0 unclassed and 162 of 162 controls holding. The new controls:
+  - `:generic-spmd-passes`, positive.
+  - `:wrong-host-trip-count`, rule `:host-trip-count`: port 1's control, stopped at the host part's zext line.
+  - `:no-outputs`, rule `:outputs`, expects `:refused`. No CHECK line reads the aggregate's output slots, so the break shows
+    only as the refusal. `run-controls` now takes a broken control's `:expect`.
+  - `:foreign-generic-spmd`: the host part against openmp-llvm#85's lines.
+
+**openmp-target-spmd: a host_eval value as a kernel input on the device, still refused.** On the device, the kernel's inputs
+are the host_eval values that are not constants: `%x`, an i32 argument of @main, three times. For such an input,
+createDeviceArgumentAccessor finds no map, so it keeps its defaults (ByRef, alignment 0, no block argument;
+OpenMPToLLVMIRTranslation.cpp:8029-8059):
+- an alloca of the i64 kernel argument;
+- a store of the argument;
+- a load of the alloca's own type, a `ptr addrspace(5)`, as the copy.
+
+createOutlinedFunction's ReplaceValue then puts that copy into the loop's i32 uses of `%x` (`icmp slt i32 %loadgep_, 0`).
+Ported as written, this passes DEVICE, whose lines only read the kernel's globals. llvm-as rejects the module, and
+mlir-translate's own `verifyModule` would reject it too. Some step of the pin's path is therefore not yet understood, so the
+refusal stays rather than a row passing on a module the verifier rejects. The attempt is kept outside the tree. The rows stay
+refused in `:split-file-target-spmd`, owed.
+
+**The coordinator's lead, checked (2026-12-09, time-boxed; DECISION (b), owed).** The lead: does the pin's convertOmpTarget,
+on the device, leave the host_eval operands out of the kernel's inputs? If it did, `%x` would have no accessor and the ptr
+load would never arise. It does not hold. What I read in the pin:
+- OpenMPToLLVMIRTranslation.cpp:8765-8776, the one place kernelInput gets the host_eval operands, is not guarded by
+  isTargetDevice. For each pair of host_eval block argument and operand it maps the argument to the operand's LLVM value
+  (`mapValue(arg, lookupValue(var))`) and pushes every non-constant value. On the device that is @main's `%x`, three times.
+- Only `initTargetRuntimeAttrs` (8761) is host-only.
+- `initTargetDefaultAttrs` (8288-8300) skips extractHostEvalClauses on the device, but only for num_teams, thread_limit and
+  num_threads. It touches neither the inputs nor the loop bounds.
+- `extractHostEvalClauses` (8150) is the only other reader of getHostEvalVars.
+- No code replaces the host_eval block arguments inside the region on the device. The loop nest looks its bounds up through
+  that same mapping (5050-5054).
+- At the accessor's call site (8742-8749), the device branch calls createDeviceArgumentAccessor for every input.
+- One more fact: `mlir/lib/Dialect/OpenMP/Transforms/HostOpFiltering.cpp:208` asserts "unexpected host_eval in target device
+  module". So the pipeline never hands the device a target with host_eval, and this test's device.mlir is an input outside
+  it. What the pin does with that input is still the path described above, and where the verifier's objection goes away is
+  still not found.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom
@@ -1517,9 +1890,10 @@ Both broken subjects were translated by hand under `*broken* #{:omp}`. FileCheck
      ("Q7's third step: mlir-translate's warnings"), then O4b's rest, threadprivate, SPIR-V's runtime calls and the program
      address space ("Q7's fourth step: the omp refusals left"). Q6 ported allocate_dir, cancellation and the declare_target
      globals on the device, then O6 and fixupDebugInfoPostExtraction ("Q6's second group: O6's loop transformations, and
-     debug info in outlined regions"). Outside the level: the iterated affinities and dependences (omp.iterator), a nowait
-     target data construct (emitTargetTask, omptargetdata-nowait-llvm), the cases the port refuses rather than guess.
-   - rocdl.mlir's builders (1).
+     debug info in outlined regions"). Q8 took the nowait target data construct (emitTargetTask, "Q8's first step"). Q8 ported the
+     iterated affinities and dependences (omp.iterator, "Q8's second step"; its test outside the level, DECISION 633-Q8-1).
+     Outside the level: the cases the port refuses rather than guess.
+   - Nothing of rocdl in the level: Q8 ported ROCDL's amendOperation and its custom builders ("Q8's third step: rocdl.mlir").
 2. What `:llvm-constructs` would hold: the intrinsic ops with a builder of their own beyond the ported ones, the folding of
    vectors and floats, the global ctors and dtors in a non-zero program address space.
 3. The import direction (`--import-llvm`) is track R's.

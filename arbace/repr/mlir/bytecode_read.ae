@@ -227,8 +227,16 @@
   leaves the entry's reader where it stopped, where parseCustomEntry resets it), :vector-element (VectorType's element type
   not checked); L9: :shared-distincts (own-distincts off), :stock-props (an unregistered op's properties read by its ODS
   layout, as if registered); L11: :props-init-with-attrs-only (a registered op's native properties given their initial
-  storage only when an attribute dictionary was written, the L9 reader)."
+  storage only when an attribute dictionary was written, the L9 reader), :lazy-threshold (kLazyLoading taken as 1: version 1's
+  isolated regions read as sections and lazily loaded), :lazy-eager (lazy loading asked and not done: every region read in
+  place)."
   #{})
+
+(defn lazy-from
+  "Encoding.h's kLazyLoading (2): from it an isolated op's regions are a section of their own (BytecodeWriter.cpp's
+  writeRegions, BytecodeReader.cpp:2500); 1 under the control's :lazy-threshold."
+  ^long []
+  (if (contains? *broken* :lazy-threshold) 1 io/k-lazy-loading))
 
 (def ^:private resolving (Object.))
 
@@ -780,18 +788,38 @@
                               d (apply dissoc attrs inh)]
                           [d (when (seq p) {:props p :native true})])
                         [attrs props])
+        lazy (cg c :lazy)
         regions (when (pos? (long nregions))
-                  (let [[rr pushed] (if (and isolated (>= (long (cg c :version)) io/k-lazy-loading))
+                  (let [section? (and isolated (>= (long (cg c :version)) (lazy-from)))
+                        [rr pushed] (if section?
                                       (let [[id s e] (io/section! r)]
                                         (when-not (= id io/sec-ir) (io/fail! "expected IR section for region"))
                                         [(io/reader (cg c :b) s e) true])
                                       [r false])]
-                    (when isolated (.add ^java.util.ArrayList scopes {:values (java.util.ArrayList.) :next (java.util.ArrayList.)}))
-                    (let [rs (vec (repeatedly nregions #(parse-region c scopes rr)))]
-                      (when isolated (.remove ^java.util.ArrayList scopes (dec (.size ^java.util.ArrayList scopes))))
-                      rs)))]
-    {:name (:full on) :registered (:registered on) :loc loc :attrs attrs :props props
-     :results results :operands opnds :succ succ :regions regions :uselist ul}))
+                    (if (and section? lazy)
+                      ;; BytecodeReader.cpp:2510-2519 (L11): lazy loading, the pass's callback returning false: the op is left
+                      ;; to materialize, its regions' section kept for materialize (:1660-1672), which reads them in a value
+                      ;; scope of their own (valueScopes.emplace_back)
+                      (let [cell (java.util.concurrent.atomic.AtomicReference.)]
+                        (.add ^java.util.ArrayList (:ops lazy) cell)
+                        (.put ^java.util.Map (:thunks lazy) cell
+                              (fn [] (let [sc (doto (java.util.ArrayList.) (.add {:values (java.util.ArrayList.) :next (java.util.ArrayList.)}))]
+                                       (vec (repeatedly nregions #(parse-region c sc rr))))))
+                        {::lazy cell})
+                      (do (when isolated (.add ^java.util.ArrayList scopes {:values (java.util.ArrayList.) :next (java.util.ArrayList.)}))
+                          (let [rs (vec (repeatedly nregions #(parse-region c scopes rr)))]
+                            (when isolated (.remove ^java.util.ArrayList scopes (dec (.size ^java.util.ArrayList scopes))))
+                            rs)))))]
+    (cond-> {:name (:full on) :registered (:registered on) :loc loc :attrs attrs :props props
+             :results results :operands opnds :succ succ :regions (when-not (map? regions) regions) :uselist ul}
+      (map? regions) (assoc :lazy (::lazy regions) :nregions nregions))))
+
+(defn- regions-of
+  "An op's regions as read so far: a lazily loaded op's, once materialized, else as many empty regions as it has (L11)."
+  [op]
+  (if-let [^java.util.concurrent.atomic.AtomicReference cell (:lazy op)]
+    (or (.get cell) (vec (repeat (long (:nregions op)) {:blocks []})))
+    (:regions op)))
 
 (defn- block-header [c scopes r has-values]
   (let [[nops has-args] (io/varint-flag! r)
@@ -864,7 +892,7 @@
                 (.put names (first rs) (str "%" n))
                 (doseq [[i v] (map-indexed vector rs)] (.put names v (str "%" n "#" i)))))))))
     (let [after [(aget nv 0) (aget na 0)]]
-      (doseq [blk (:blocks region) op (:ops blk) rg (:regions op)]
+      (doseq [blk (:blocks region) op (:ops blk) rg (regions-of op)]
         (number-region rg after names bnames)))))
 
 (declare op-form)
@@ -882,19 +910,23 @@
           (:blocks region))))
 
 (defn- op-form [op ^java.util.Map names bnames blocks]
-  (let [rs (:results op)
-        res (cond (empty? rs) []
-                  (= 1 (count rs)) [(value-name names (first rs))]
-                  :else [(symbol (str (first (str/split (.get names (first rs)) #"#")) ":" (count rs)))])
-        props (:props (:props op))]
-    (apply list 'op res (g/name-form (:name op)) (mapv #(value-name names %) (:operands op))
+  (let [rv (:results op)
+        res (cond (empty? rv) []
+                  (= 1 (count rv)) [(value-name names (first rv))]
+                  :else [(symbol (str (first (str/split (.get names (first rv)) #"#")) ":" (count rv)))])
+        props (:props (:props op))
+        rs (regions-of op)]
+    (with-meta
+     (apply list 'op res (g/name-form (:name op)) (mapv #(value-name names %) (:operands op))
            (concat
             (when (:succ op) [:succ (mapv #(.get ^java.util.Map bnames (nth blocks %)) (:succ op))])
             (when (some? props) [:props props])
-            (when (:regions op) [:regions (mapv #(region-form % names bnames) (:regions op))])
+            (when rs [:regions (mapv #(region-form % names bnames) rs)])
             (when (seq (:attrs op)) [:attrs (:attrs op)])
-            [:type (list 'fn (mapv #(aget ^objects (target %) 2) (:operands op)) (mapv #(aget ^objects % 2) rs))
-             :loc (:loc op)]))))
+            [:type (list 'fn (mapv #(aget ^objects (target %) 2) (:operands op)) (mapv #(aget ^objects % 2) (:results op)))
+             :loc (:loc op)]))
+     ;; L11: a lazily loaded op's cell, by which the lazy-loading pass finds the op it materializes
+     (when (:lazy op) {::lazy (:lazy op)}))))
 
 ;; distinct attributes numbered in the print's order (DistinctState::getId)
 
@@ -913,8 +945,9 @@
                               (let [head (take 4 x) o (apply hash-map (drop 4 x))
                                     o2 (reduce (fn [m k] (if (contains? m k) (assoc m k (walk (get m k))) m))
                                                o [:props :regions :attrs :type :loc])]
-                                (apply list (concat head (mapcat (fn [k] (when (contains? o2 k) [k (get o2 k)]))
-                                                                 [:succ :props :regions :attrs :type :loc]))))
+                                (with-meta (apply list (concat head (mapcat (fn [k] (when (contains? o2 k) [k (get o2 k)]))
+                                                                            [:succ :props :regions :attrs :type :loc])))
+                                  (meta x)))
                               (with-meta (apply list (map walk x)) (meta x))))
                  :else x))]
     (mapv walk forms)))
@@ -944,6 +977,10 @@
     (cs! c :fwds (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.))) (cs! c :ranges (java.util.HashMap.))
     (try
       (let [r (header! c)
+            ;; L11: lazy loading asked (BytecodeReader's lazyLoad, the -test-lazy-loading pass's), off below kLazyLoading
+            ;; (BytecodeReader.cpp:2034-2035)
+            _ (when (and (:lazy opts) (not (contains? *broken* :lazy-eager)) (>= (long (cg c :version)) (lazy-from)))
+                (cs! c :lazy {:ops (java.util.ArrayList.) :thunks (java.util.HashMap.)}))
             secs (object-array io/num-sections)]
         (while (not (io/empty-r? r))
           (let [[id s e] (io/section! r)]
@@ -968,21 +1005,23 @@
                                                                (let [x (f {:name (:name op) :props (:props (:props op))})]
                                                                  (assoc op :props {:props (:props x) :native true}))
                                                                op)]
-                                                      (assoc op :regions (when (:regions op) (mapv walk-region (:regions op))))))
+                                                      (if (:lazy op) op (assoc op :regions (when (:regions op) (mapv walk-region (:regions op)))))))
                                       (walk-region [rg] (assoc rg :blocks (mapv (fn [b] (assoc b :ops (mapv walk-op (:ops b)))) (:blocks rg))))]
                                 (swap! upgraded #(mapv walk-op %)))))
               ops @upgraded
-              names (java.util.IdentityHashMap.) bnames (java.util.IdentityHashMap.)
-              top {:blocks [{:args [] :ops ops}]}
-              _ (number-region top [0 0] names bnames)
-              forms (number-distincts (mapv #(op-form % names bnames [nil]) ops))
               res (cg c :resources)
-              forms (if (seq res) (conj forms (list 'file-metadata res)) forms)
+              render (fn []
+                       (let [names (java.util.IdentityHashMap.) bnames (java.util.IdentityHashMap.)
+                             top {:blocks [{:args [] :ops ops}]}
+                             _ (number-region top [0 0] names bnames)
+                             forms (number-distincts (mapv #(op-form % names bnames [nil]) ops))]
+                         (if (seq res) (conj forms (list 'file-metadata res)) forms)))
+              forms (render)
               ul-index (let [out (java.util.TreeMap.) n (long-array 2)]
                          ;; keyed by the pre-order walk: the n-th operation, the m-th block
                          (letfn [(walk-op [op] (when (:uselist op) (.put out [:op (aget n 0)] (into (sorted-map) (:uselist op))))
                                    (aset n 0 (inc (aget n 0)))
-                                   (doseq [rg (:regions op)] (walk-region rg)))
+                                   (doseq [rg (regions-of op)] (walk-region rg)))
                                  (walk-region [rg] (doseq [b (:blocks rg)]
                                                      (when (:uselist b) (.put out [:block (aget n 1)] (into (sorted-map) (:uselist b))))
                                                      (aset n 1 (inc (aget n 1)))
@@ -997,13 +1036,29 @@
               dvs (into (sorted-map) (map (fn [{:keys [name version]}]
                                             [name (bb/hex-string (java.util.Arrays/copyOfRange bs (int (first version)) (int (second version))))])
                                           (filter :version (cg c :dialects))))]
+          (cond->
           {:forms forms
            :layer (cond-> {:version (cg c :version) :producer (cg c :producer)}
                     (seq dvs) (assoc :dialect-versions dvs)
                     (seq registered) (assoc :registered registered)
                     (seq ul-index) (assoc :uselists ul-index)
                     (seq ranges) (assoc :ranges ranges))
-           :versions versions}))
+           :versions versions}
+            ;; L11: what the lazy-loading pass drives (BytecodeReader's getNumOpsToMaterialize and materialize,
+            ;; BytecodeReader.cpp:1611-1628, :1660-1672): the ops left to materialize in the order the reader met them (the
+            ;; callback's), each a cell; :render the forms as now read
+            (cg c :lazy)
+            (assoc :lazy {:ops (:ops (cg c :lazy)) :render render
+                          :remaining (fn [] (.size ^java.util.Map (:thunks (cg c :lazy))))
+                          :materialize! (fn [^java.util.concurrent.atomic.AtomicReference cell]
+                                          (let [t (.remove ^java.util.Map (:thunks (cg c :lazy)) cell)]
+                                            (when-not t (throw (ex-info "materialize called on non-materializable op" {})))
+                                            (try (.set cell (t))
+                                                 (catch arbace.lang.ExceptionInfo e
+                                                   (let [d (ex-data e)]
+                                                     (if (and (:bc/error d) (cg c :producer))
+                                                       (throw (ex-info (.getMessage e) (assoc d :bc/note (str "in bytecode version " (cg c :version) " produced by: " (cg c :producer)))))
+                                                       (throw e)))))))}))))
       (catch arbace.lang.ExceptionInfo e
         (let [d (ex-data e)]
           (if (and (:bc/error d) (cg c :producer))
