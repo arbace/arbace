@@ -319,19 +319,21 @@
 (defn- last-fini-cancellable? [dk]
   (let [s (:fini-stack (state))] (boolean (and (seq s) (:cancellable (peek s)) (= dk (:dk (peek s)))))))
 
+(declare emit-cancellation-check! icmp!)
+
 (defn create-barrier!
   "createBarrier(Loc, Kind, ForceSimpleCall, CheckCancelFlag): the ident of the kind's barrier flags, the thread id, then
-  __kmpc_barrier (or, in a cancellable parallel region, __kmpc_cancel_barrier, its cancellation check refused)."
+  __kmpc_barrier (or, in a cancellable parallel region, __kmpc_cancel_barrier, its result checked with CheckCancelFlag)."
   [kind force-simple? check-cancel?]
   (let [flags (ident-flag (case kind :for "BARRIER_IMPL_FOR" :sections "BARRIER_IMPL_SECTIONS" :single "BARRIER_IMPL_SINGLE"
                                 :barrier "BARRIER_EXPL" "BARRIER_IMPL"))
         src (srcloc!)
         a (ident! src flags 0)
         b (thread-id! (ident! src 0 0))
-        cancel? (and (not force-simple?) (last-fini-cancellable? :parallel))]
-    (when (and cancel? check-cancel?) (orefuse "a cancellation barrier's check (emitCancelationCheckImpl)"))
-    ;; the control's broken rule :omp: every barrier a cancellation barrier
-    (runtime-call! (if (or cancel? (ir/*broken* :omp)) "__kmpc_cancel_barrier" "__kmpc_barrier") [a b] nil)
+        cancel? (and (not force-simple?) (last-fini-cancellable? :parallel))
+        ;; the control's broken rule :omp: every barrier a cancellation barrier
+        r (runtime-call! (if (or cancel? (ir/*broken* :omp)) "__kmpc_cancel_barrier" "__kmpc_barrier") [a b] nil)]
+    (when (and cancel? check-cancel?) (emit-cancellation-check! r :parallel))
     (cfg/ip)))
 
 (defn create-flush! "createFlush: __kmpc_flush(ident)." []
@@ -368,6 +370,98 @@
                   b))]
         (reset! (:fini-bb fi) b)
         b)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Cancellation (createCancel, createCancellationPoint, emitCancelationCheckImpl)
+
+(defn- block-name ^String [b] (or (l/value-name l/*fn* (:id b)) ""))
+
+(defn emit-cancellation-check!
+  "emitCancelationCheckImpl(CancelFlag, CanceledDirective): the continuation a new block NAME.cont at the function's end when the
+  builder is at its block's end, else SplitBlock's NAME.split at the point (the split's branch erased); a block NAME.cncl at the
+  function's end; `icmp eq` of the flag and 0 branching to the continuation or the cancellation block, which branches to the
+  finalization stack's top's block (getFiniBB); the builder at the continuation's start."
+  [flag dk]
+  (when-not (last-fini-cancellable? dk) (fail "Unexpected cancellation!"))
+  (let [fnrec l/*fn*
+        bb l/*insert*
+        nm (block-name bb)
+        cont (if (nil? l/*insert-before*)
+               (cfg/create-block! fnrec (str nm ".cont") nil)
+               (let [nb (cfg/split-block! fnrec bb l/*insert-before* (str nm ".split"))]
+                 (cfg/erase! bb (cfg/term-id bb))
+                 (cfg/set-ip-end! bb)
+                 nb))
+        cncl (cfg/create-block! fnrec (str nm ".cncl") nil)
+        cmp (icmp! "eq" flag (ir/c-int (:t flag) 0) nil)]
+    ;; the :omp broken rule's cancellation case: the check's arms swapped (a cancelled construct goes on)
+    (if (ir/*broken* :omp) (cfg/emit-condbr! cmp cncl cont) (cfg/emit-condbr! cmp cont cncl))
+    (let [fb (fini-bb! (peek (:fini-stack (state))))]
+      (cfg/set-ip-end! cncl)
+      (cfg/emit-br! fb true))
+    (cfg/restore-ip! [cont (cfg/first-id cont)])))
+
+(defn- cancel-kind [dk]
+  (ir/c-int 'i32 (or (some (fn [[k v]] (when (= k (name dk)) v)) (:cancel-kinds @the-table))
+                     (fail (str "Unknown cancel kind! " dk)))))
+
+(defn- unreachable-here!
+  "IRBuilder::CreateUnreachable at the builder's point and location: the builder before it."
+  []
+  (let [ui (l/emit! {:t 'void :void? true :form (fn [_] '(unreachable))})]
+    (set! l/*insert-before* (:id ui))
+    ui))
+
+(defn- erase-unreachable!
+  "SetInsertPoint(UI->getParent()) and UI->eraseFromParent(): the builder at the end of the block holding `ui`, `ui` erased."
+  [ui]
+  (let [b (cfg/block-containing l/*fn* (:id ui))]
+    (cfg/set-ip-end! b)
+    (cfg/erase! b (:id ui))
+    (cfg/ip)))
+
+(defn create-cancellation-point!
+  "createCancellationPoint(Loc, CanceledDirective): an unreachable as the point's terminator, __kmpc_cancellationpoint(ident,
+  thread id, kind) checked (emitCancelationCheckImpl), the unreachable erased; the builder at its block's end."
+  [dk]
+  (let [ui (unreachable-here!)
+        ident (ident! (srcloc!) 0 0)
+        r (runtime-call! "__kmpc_cancellationpoint" [ident (thread-id! ident) (cancel-kind dk)] nil)]
+    (emit-cancellation-check! r dk)
+    (erase-unreachable! ui)))
+
+(defn create-cancel!
+  "createCancel(Loc, IfCondition, CanceledDirective): an unreachable as the point's terminator; with a condition,
+  SplitBlockAndInsertIfThenElse at it (the tail and the then and else blocks unnamed, the then and else blocks before the tail,
+  their branches and the condition's branch at the unreachable's location) and a cancellation point in the else block; in the
+  then block __kmpc_cancel(ident, thread id, kind) checked (emitCancelationCheckImpl); the unreachable erased, the builder at the
+  end of its block."
+  [if-cond dk]
+  (let [ui (unreachable-here!)
+        uloc l/*cur-loc*
+        then-ti
+        (if-not if-cond
+          ui
+          (let [fnrec l/*fn*
+                head l/*insert*
+                tail (cfg/split-block! fnrec head (:id ui) "")
+                mk (fn [] (let [b (cfg/create-block! fnrec "" tail)]
+                            (binding [l/*cur-loc* uloc] (cfg/with-ip [b nil] (cfg/emit-br! tail true)))
+                            b))
+                tb (mk)
+                eb (mk)]
+            ;; ReplaceInstWithInst: the split's branch replaced by the conditional branch (its location kept)
+            (cfg/erase! head (cfg/term-id head))
+            (binding [l/*cur-loc* uloc] (cfg/with-ip [head nil] (cfg/emit-condbr! if-cond tb eb)))
+            ;; SetInsertPoint(ElseTI): the cancellation point before the else block's branch
+            (cfg/restore-ip! [eb (cfg/term-id eb)])
+            (create-cancellation-point! dk)
+            (cfg/terminator tb)))]
+    (cfg/restore-ip! [(cfg/block-containing l/*fn* (:id then-ti)) (:id then-ti)])
+    (let [ident (ident! (srcloc!) 0 0)
+          r (runtime-call! "__kmpc_cancel" [ident (thread-id! ident) (cancel-kind dk)] nil)]
+      (emit-cancellation-check! r dk))
+    (erase-unreachable! ui)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Values: what a function's instructions use
@@ -1560,12 +1654,26 @@
 
 (defn- merge-fini-bb!
   "FinalizationInfo::mergeFiniBB(Builder, Other): without a finalization block yet, `other` becomes it and the finalization
-  callback runs at its first non-phi instruction (a block made before, by a cancellation, refused)."
+  callback runs at its first non-phi instruction; else (a cancellation made one) its instructions but its terminator are
+  spliced before `other`'s first non-phi, its uses made `other`'s (replaceAllUsesWith: the branches to it, its successors'
+  phis) and it is erased."
   [fi other]
-  (when @(:fini-bb fi) (orefuse "merging a cancellation's finalization block (mergeFiniBB's splice)"))
-  (reset! (:fini-bb fi) other)
-  (cfg/restore-ip! [other (cfg/first-non-phi-id other)])
-  ((:fini fi) (cfg/ip)))
+  (if-let [fb @(:fini-bb fi)]
+    (let [fnrec l/*fn*
+          t (cfg/terminator fb)
+          at (cfg/first-non-phi-id other)]
+      (doseq [r (vec (:insts fb)) :when (not (identical? (:id r) (:id t)))]
+        (cfg/move-inst! fb (:id r) other at))
+      (doseq [s (cfg/distinct-blocks (cfg/successors fb))] (cfg/phi-incoming-replace! s fb other))
+      (when t (cfg/erase! fb (:id t)))
+      (doseq [b (:blocks @fnrec), r (vec (:insts b))
+              :when (and (cfg/terminator? r) (some #(cfg/same? fb %) (:succs (cfg/inst-info r))))]
+        (cfg/replace-uses-in! b (:id r) fb other))
+      (cfg/remove-block! fnrec fb)
+      (reset! (:fini-bb fi) other))
+    (do (reset! (:fini-bb fi) other)
+        (cfg/restore-ip! [other (cfg/first-non-phi-id other)])
+        ((:fini fi) (cfg/ip)))))
 
 (defn- common-directive-entry!
   "emitCommonDirectiveEntry: when conditional with an entry call, `icmp ne` of the call and 0, a block omp_region.body after the

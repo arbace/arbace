@@ -48,6 +48,7 @@
                  :thread_limit_vars]
    "omp.target_data" [:device :if_expr :map_vars :map_iterated :use_device_addr_vars :use_device_ptr_vars]
    "omp.declare_mapper.info" [:map_vars :map_iterated]
+   "omp.cancel" [:if_expr]
    "omp.target_enter_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
    "omp.target_exit_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
    "omp.target_update" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]})
@@ -138,6 +139,37 @@
   [f]
   (some #(and (seq? %) (= 'op (first %)) (#{"omp.cancel" "omp.cancellation_point"} (l/op-name %)))
         (tree-seq coll? seq (l/op-regions f))))
+
+(defn- push-cancel-fini!
+  "pushCancelFinalizationCB: a finalization of the directive `dk` (cancellable when the op holds an omp.cancel or
+  omp.cancellation_point) whose callback ends the block a cancellation branched to with a branch to that block itself, a
+  placeholder kept in the atom returned (popCancelFinalizationCB sets its successor)."
+  [f dk]
+  (let [terms (atom [])]
+    (ompb/push-fini! (fn [[b _ :as ip]]
+                       (cfg/with-guard
+                         (cfg/restore-ip! ip)
+                         (swap! terms conj (:id (cfg/emit-br! b true)))))
+                     dk (construct-cancellable? f))
+    terms))
+
+(defn- pop-cancel-fini!
+  "popCancelFinalizationCB: the finalization popped; each placeholder branch's successor set to the single predecessor of the
+  block of the point after the construct (the construct's finalization block)."
+  [terms after-ip]
+  (ompb/pop-fini!)
+  (when (seq @terms)
+    (let [ab (first (cfg/resolve-ip after-ip))
+          ps (vec (:preds ab))
+          fini (if (= 1 (count ps)) (first ps) (fail "a cancelled construct's continuation without a single predecessor"))]
+      (doseq [id @terms]
+        (let [b (cfg/block-containing l/*fn* id)
+              old (first (:succs (cfg/inst-info (cfg/record-of b id))))]
+          (cfg/replace-uses-in! b id old fini))))))
+
+(def ^:private cancel-directive
+  "convertCancellationConstructType: the clause's construct as the OpenMP directive."
+  {"parallel" :parallel "loop" :for "sections" :sections "taskgroup" :taskgroup})
 
 (def ^:dynamic *omp-parents*
   "The omp ops being converted around the current one, the outermost first (Operation::getParentOp's chain, as far as
@@ -663,7 +695,6 @@
   [f]
   (let [s (segs f)
         _ (check-wsloop! f s)
-        _ (when (construct-cancellable? f) (ompb/orefuse "a cancellable worksharing loop (O4)"))
         region (first (l/op-regions f))
         ;; getWrappedLoop: the loop nest inside the nested wrappers
         loop-op (loop [o (first (l/mlir-block-ops (first (l/region-blocks region))))]
@@ -692,7 +723,7 @@
         mod (some-> (l/attr f :schedule_mod) l/enum-str)
         simd? (l/flag? f :schedule_simd)
         needs-barrier? (not (l/flag? f :nowait))
-        _ (ompb/push-fini! (fn [_] nil) :for false)
+        terms (push-cancel-fini! f :for)
         dl l/*cur-loc*
         lp (linear-processor! f s nil)
         [cont _] (convert-omp-op-regions! region "omp.wsloop.region" false true)
@@ -704,13 +735,13 @@
       (split-linear-fini! lp (:exit cli)))
     (cfg/restore-ip! [cont (cfg/first-id cont)])
     (when lp (rewrite-in-place! lp (ompb/cli-body cli) (:latch cli)))
-    (ompb/apply-workshare-loop! dl cli alloca-ip needs-barrier? kind chunk simd? (= mod "monotonic") (= mod "nonmonotonic") ordered?
-                                (if dist :distribute-for :for) has-dist? dist-chunk)
-    (when lp
-      (let [old (cfg/ip)]
-        (finalize-linear-vars! lp (or (ompb/last-iter) (fail "`lastiter` in CanonicalLoopInfo is nullptr")))
-        (cfg/restore-ip! old)))
-    (ompb/pop-fini!)
+    (let [wsloop-ip (ompb/apply-workshare-loop! dl cli alloca-ip needs-barrier? kind chunk simd? (= mod "monotonic")
+                                                (= mod "nonmonotonic") ordered? (if dist :distribute-for :for) has-dist? dist-chunk)]
+      (when lp
+        (let [old (cfg/ip)]
+          (finalize-linear-vars! lp (or (ompb/last-iter) (fail "`lastiter` in CanonicalLoopInfo is nullptr")))
+          (cfg/restore-ip! old)))
+      (pop-cancel-fini! terms wsloop-ip))
     (when task-mod? (task-reduction-modifier-fini! true))
     (create-reductions-and-cleanup! ri alloca-ip (l/flag? f :nowait))
     (cleanup-private-vars! info)))
@@ -1170,11 +1201,11 @@
                                    (cfg/restore-ip! [l/*insert* (cfg/term-id l/*insert*)])
                                    (ompb/create-free! sptr)))))))
               one (fn [k] (when-let [v (first (get s k))] (l/value-of v)))
-              _ (ompb/push-fini! (fn [_] (ompb/orefuse "a task's cancellation")) :taskgroup (construct-cancellable? f))
+              terms (push-cancel-fini! f :taskgroup)
               after (ompb/create-task! {:alloca-ip alloca-ip :body-gen body-gen :tied? (not (l/flag? f :untied))
                                         :final (one :final) :if-cond (one :if_expr) :deps (depend-data f (:depend_vars s))
                                         :mergeable? (l/flag? f :mergeable) :event (one :event_handle) :priority (one :priority)})]
-          (ompb/pop-fini!)
+          (pop-cancel-fini! terms after)
           (cfg/restore-ip! after))))))
 
 (def ^:private pure-ops
@@ -1345,13 +1376,13 @@
               [grainsize sched] (cond (one :grainsize) [(one :grainsize) 1]
                                       (one :num_tasks) [(one :num_tasks) 2]
                                       :else [nil 0])
-              _ (ompb/push-fini! (fn [_] (ompb/orefuse "a taskloop's cancellation")) :taskgroup (construct-cancellable? f))
+              terms (push-cancel-fini! f :taskgroup)
               after (ompb/create-taskloop! {:alloca-ip alloca-ip :body-gen body-gen :loop-info (fn [] @*loop-info*)
                                             :lb lb :ub ub :step step :untied? (l/flag? f :untied) :if-cond (one :if_expr)
                                             :grainsize grainsize :nogroup? (or (l/flag? f :nogroup) (boolean implicit-tg?))
                                             :sched sched :final (one :final) :mergeable? (l/flag? f :mergeable)
                                             :priority (one :priority) :collapse collapse :dup-cb (when sptr dup-cb) :ctx-ptr sptr})]
-          (ompb/pop-fini!)
+          (pop-cancel-fini! terms after)
           (cfg/restore-ip! after)
           (when implicit-tg?
             (let [ident (ompb/ident-here!)
@@ -2479,6 +2510,12 @@
       (binding [*omp-parents* (conj *omp-parents* nm)]
        (case nm
         "omp.barrier" (cfg/restore-ip! (ompb/create-barrier! :barrier false true))
+        ;; convertOmpCancel and convertOmpCancellationPoint
+        "omp.cancel" (let [dk (cancel-directive (l/enum-str (l/attr f :cancel_directive)))
+                           c (first (:if_expr (segs f)))]
+                       (cfg/restore-ip! (ompb/create-cancel! (when c (l/value-of c)) dk)))
+        "omp.cancellation_point" (cfg/restore-ip! (ompb/create-cancellation-point!
+                                                    (cancel-directive (l/enum-str (l/attr f :cancel_directive)))))
         "omp.taskyield" (ompb/create-taskyield!)
         ;; the list is ignored (__kmpc_flush takes none)
         "omp.flush" (ompb/create-flush!)
