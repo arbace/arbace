@@ -15,6 +15,7 @@
   their defaults (0, null, no slice) absent; a slice `(dialect-attr \"sparse_tensor\" \"slice\" {:offset :size :stride})`,
   `?` the dynamic value (kDynamic)."
   (:require [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.builtin-checked :as ck]
             [arbace.repr.mlir.affine :as affine]
             [arbace.repr.mlir.affine-simplify :as as]
             [arbace.repr.mlir.lex :as l]
@@ -371,6 +372,42 @@
 
 (a/register-def! "sparse_tensor" :attr "encoding" {:parse parse-encoding :print encoding-text})
 (a/register-def! "sparse_tensor" :attr "slice" {:parse parse-slice :print slice-text})
+
+;; D-verify (queue 633): SparseTensorEncodingAttr::verifyEncoding (SparseTensorDialect.cpp:922-968), the tensor type's
+;; VerifiableTensorEncoding check (arbace.repr.mlir.builtin-checked/check-tensor-encoding!); verify (:796-920) already ran
+;; at the attribute's own parse (getChecked), so it holds here
+(defn- typed-type "TypedAttr::getType of explicitVal/implicitVal's forms." [x]
+  (cond (or (true? x) (false? x)) 'i1
+        (and (seq? x) (#{'int 'float} (first x))) (if (= 3 (count x)) (nth x 2) (if (= 'int (first x)) 'i64 'f64))
+        (and (seq? x) (= 'dialect-attr (first x)) (= ["complex" "number"] [(nth x 1) (nth x 2)])) (nth x 4 nil)
+        :else ::unknown))
+
+(defn- non-zero-float? "APFloat::isNonZero of a float form's literal (hexadecimal: its bits)." [v]
+  (let [s (str v)]
+    (if (re-find #"^0x" s)
+      (not (zero? (bit-and (Long/parseUnsignedLong (subs s 2) 16) 0x7fffffffffffffff)))
+      (not (zero? (Double/parseDouble s))))))
+
+(defn- non-zero? "The implicit value's check (:956-965): a non-zero float, integer or complex number." [x]
+  (cond (and (seq? x) (= 'float (first x))) (non-zero-float? (second x))
+        (and (seq? x) (= 'int (first x))) (not= 0 (biginteger (second x)))
+        (and (seq? x) (= 'dialect-attr (first x)) (= "complex" (nth x 1)))
+        (let [{:keys [real imag]} (nth x 3)] (or (non-zero? imag) (non-zero? real)))
+        :else false))
+
+(ck/register-tensor-encoding-verifier!
+ "sparse_tensor" "encoding"
+ (fn [dims elt {:keys [lvlTypes dimToLvl explicitVal implicitVal]}]
+   (let [dim-rank (if (sequential? dims) (count dims) 0)
+         enc-rank (if dimToLvl (long (nth dimToLvl 1)) (count lvlTypes))
+         exp-t (some-> explicitVal typed-type) imp-t (some-> implicitVal typed-type)]
+     (cond (zero? dim-rank) "expected non-scalar sparse tensor"
+           (not= enc-rank dim-rank) (str "dimension-rank mismatch between encoding and tensor shape: " enc-rank " != " dim-rank)
+           (and explicitVal (not= ::unknown exp-t) (not= exp-t elt))
+           (str "explicit value type mismatch between encoding and tensor element type: '" (a/type-text exp-t) "' != '" (a/type-text elt) "'")
+           (and implicitVal (not= ::unknown imp-t) (not= imp-t elt))
+           (str "implicit value type mismatch between encoding and tensor element type: '" (a/type-text imp-t) "' != '" (a/type-text elt) "'")
+           (and implicitVal (non-zero? implicitVal)) "implicit value must be zero"))))
 
 ;; custom<LevelRange>($loLvl, $hiLvl) of IterSpaceType and IteratorType: `LO` when HI is LO + 1, else `LO to HI`
 (a/register-directive!
