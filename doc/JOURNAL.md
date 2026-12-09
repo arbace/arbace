@@ -390,3 +390,17 @@ Also from the Mac: L11 showed none of the bytecode oracle record's 1,458 `:not-r
 run texts Arbace's reader rejects with mlir-opt's own error, 2 "not one operation" under -no-implicit-module), now classed `:rejected`
 (n/a under 633-D21 (a)); with `:not-read` at 0 the record joins the print cell beside the two text oracle records, as 633-D21 (a)
 allows.
+
+## 2026-12-09: the seeds move out of git to release assets (the user's decision)
+
+The user: "moving the seeds out to release assets is inevitable, so take it as decided to be done before the great-great milestone"
+(asked 2026-11-29, "decide later" then). Decided: the seed `seed/arbace-seed-go.tar.xz` leaves the tree; each seed is published
+as a GitHub release asset of arbace/arbace, git keeping its pin (`seed/arbace-seed-go.tar.xz.sha256`) and where to fetch it, `bin/seed`
+fetching by pin and checking it (`--check`, `--build`, `--verify` and `--make` adapted; a fetched seed cached in the main checkout's
+`.tmp/`, a row of `test/gate/caches.edn`; the gate's `seed` step and the clean run's fresh clone fetching it). To be done before the
+great-great milestone; its design (asset naming, one release per seed or one release holding all, the offline case, the history)
+written ahead and brought to the user. Context, measured today: main's history holds 34 seed versions, 478 MB of the local pack's
+1,017 MiB; the other binaries in history are the original reference tree's compiled `clojure/**/*.class` (about 810 files, 9 MB,
+2026-10-06 to 10-08) and the old jar seed `seed/arbace-seed.jar` (7.5 MB, 2026-10-08 to 10-12). Whether the history is rewritten to
+drop them (filter-repo: every commit's and tag's SHA changes, the journals' citations with them) is not decided: until the user
+rules, the move takes the seed out of the tree going forward only.
