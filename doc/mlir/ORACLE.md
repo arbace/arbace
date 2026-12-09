@@ -376,8 +376,8 @@ among them); the 2,033 rejected are the 2,022 cases that expect errors, the 10 t
 `IR/invalid-locations.mlir#14`, whose undefined location alias our writer refuses when it locates the forms. The bundle v2's
 results from the user's machine should be of the same order: about 10 MB packed, 500 MB unpacked while run.sh runs.
 
-**The user's record, judged** (L9, 2026-12-08, recorded again 2026-12-09 on mlir2-1208 60981d63b merged; doc/mlir/BYTECODE.md §16). The record is Homebrew's mlir-opt 23.1.7 on Darwin arm64,
-the bundle v2, 7,523 cases, pinned at a734cb112 (test/mlir/oracle-pin.edn; the pack `mlir-oracle-results-llvm-23.1.7` on
+**The user's record, judged** (L9, 2026-12-08, recorded again 2026-12-09 on mlir2-1208 60981d63b merged, held byte for byte on
+3280daa76 merged; doc/mlir/BYTECODE.md §16). The record is Homebrew's mlir-opt 23.1.7 on Darwin arm64, the bundle v2, 7,523 cases, pinned at a734cb112 (test/mlir/oracle-pin.edn; the pack `mlir-oracle-results-llvm-23.1.7` on
 oracle-packs, 633-G1). `oracle judge --bytecode --record` wrote `test/mlir/oracle-bytecode-results.edn`, 22,569 rows:
 
 | run | pass | fail (classed) | rejected | not read |
@@ -404,5 +404,7 @@ on 2 at `b5` and `bd`, with 1 unread. Every control and check holds on the recor
 them.
 
 **What is left (bytecode).** The deferred classes: `:textual-print` is P's printer's (posted on the board), and
-`:inherent-attr-of-another-kind` needs each ODS constraint's storage class as data. A record of a later mlir-opt is judged by the
+`:inherent-attr-of-another-kind` is the ops' creation that E1i's `arbace.mlir.held-ir` now models (`created-forms`). L10, after
+L9: the bytecode judge takes held-ir's stages in place of its own memoized-maps model (and so the creation's drop), each with its
+control, and the location rules (the op's name, linalg's built regions) move into `asmprinter/add-locs`, P's, once P6 lands. A record of a later mlir-opt is judged by the
 same verbs. A difference the 23.1.5 -> 23.1.7 diff of mlir/ explains goes into `:version-23.1.7`, and only then.
