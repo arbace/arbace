@@ -124,8 +124,8 @@ Prior art:
   `test/arbace-go-aot-results.edn` (classes `test/clojure/divergences-aot.edn`), the two levels'
   disagreements listed (`bin/gate --full`'s `suite-aot`).
 - `bin/reap` (and `make reap`; REAP1, doc/FULL-SUPPORT-SURVEY.md, RPS3, RPS13): the REAP matrix,
-  read, eval, AOT and print for Clojure, Java, Go, C, C++, Scheme, OCaml, Python, LLVM IR, Rust, Haskell, x86-64 assembly, arm64 assembly, RISC-V assembly and WebAssembly (fifteen rows, 60 cells since the RISC-V line, `asm-rv-1207`,
-  2026-12-08, doc/asm/RISCV64-SURVEY.md; fourteen rows, 56 cells since WA2,
+  read, eval, AOT and print for Clojure, Java, Go, C, C++, Scheme, OCaml, Python, LLVM IR, Rust, Haskell, x86-64 assembly, arm64 assembly, RISC-V assembly, WebAssembly and MLIR (sixteen rows, 64 cells since ML11, 2026-12-09, doc/mlir/ROW.md;
+  fifteen rows, 60 cells since the RISC-V line, `asm-rv-1207`, 2026-12-08, doc/asm/RISCV64-SURVEY.md; fourteen rows, 56 cells since WA2,
   2026-11-13, doc/wasm/WASM-SURVEY.md; thirteen rows, 52 cells since AX10, 2026-11-10; ten rows, 40 cells since merge plan
   batch 2, 2026-11-07, llvm-90's and rust-row's rows; eight rows, 32 cells since batch 1, the rows' branches merged: four rows, 16 cells since C8, doc/C23-SURVEY.md §10; C++'s since CX10,
   doc/cpp/CPP-SURVEY.md, "As built: CX10 (write-ahead)", "As built: cppi-check": C++'s read the token check's `test/repr/cpp/pp-check-known.edn` with its results
@@ -160,8 +160,17 @@ Prior art:
   records night writes them.
   The assembly rows since AX10 (doc/asm/AMD64-SURVEY.md, "As built: AX10"): read and print `bin/repr-asm`'s round trips, eval and AOT x86i's and a64i's
   runs (`test/asm/*-results-{amd64,arm64}.edn`, classes `test/asm/divergences*.edn`), judged by the tests' own verdicts.
+  MLIR's row since ML11 (doc/mlir/ROW.md, write-ahead; doc/mlir/MLIR-SURVEY.md; landed 2026-12-09): read `bin/repr-mlir roundtrip` and
+  `diag check --verify` (`test/mlir/{read,diag}-results.edn`, the lexical level beside), eval `bin/repr-mlir eval` (mliri) with eval's
+  synthetic corpus (`bin/repr-mlir synth eval`) and the runner's programs (`bin/repr-mlir runner check`, read through `bin/repr-mlir
+  reap-rows`' `test/mlir/runner-reap.edn`), AOT `eval --aot` (m2g), print the round trip's print side, `print-check` and the bytecode
+  level (the user's oracle record of llvm 23.1.7 beside the print cell, its `:expected-error` rows n/a, 633-D19 (a)), classes
+  `test/mlir/divergences*.edn`, judged by the tests' own verdicts; no MLIR tool. Its gate steps are `test/gate/crops/mlir.edn`'s: the
+  crops tier's `mlir-essential`; nightly `mlir-units`, `mlir-roundtrip`, `mlir-print-check`, `mlir-bytecode`, `mliri-check`,
+  `mliri-aot` (rotated, `test/mlir/subsets.edn`), `mlir-translate`, `mlir-filecheck`; weekly `mlir-diag`, `mlir-read`,
+  `mlir-bytecode-weekly`, `mlir-tables`, `mliri-synth-aot`.
   `bin/clojure-tests --divergences [RESULTS]` judges a suite run per test against the Clojure classes.
-- `bin/crops-score` (and `make crops-score`; doc/CROPS-SCORE.md): each of the fifteen crops' completeness (the REAP cells'
+- `bin/crops-score` (and `make crops-score`; doc/CROPS-SCORE.md): each of the sixteen crops' completeness (the REAP cells'
   pass / (pass + by design + deferred + pending) from a tree's `test/reap/matrix.edn`), maturity (a checklist measured on the
   tree: cells recorded, none unclassed, negative controls, gate steps, a REAP row, records without a host path) and
   independence (per stage, read, eval, AOT, print and judge, the reviewed facts of `test/crops/independence.edn`
@@ -321,9 +330,9 @@ Prior art:
     `bin/lib/version.bash`'s `arbace_crop_paths` (the namespaces no executable embeds: repr/haskell, repr/rust, repr/ocaml, rsi's
     `arbace/rust`, llvmi's `arbace/llvm`, repr/asm, `arbace/asm/`, repr/wasm, `arbace/wasm/`, and C++'s oracle check tools
     `arbace/repr/cpp/{ncheck,tcheck}.ae` and `arbace/repr/llvm/{mutate,expect}.ae`, W-P4 (a); the Go forms `go/arbace/{oicapi,expat,
-    pyexpat,hs,x86i,emu,rv64i,a64i,wai,cix86}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
+    pyexpat,hs,x86i,emu,mliri,rv64i,a64i,wai,cix86}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
     out of `arbace_runtime_key` alone by `arbace_runtime_not`), OCaml's
-    `jdk/ocaml/`, the crops' script libraries `bin/lib/{oi,repr-cpp,cppi,rsi,hsi,si,pyi,repr-haskell,repr-rust,repr-ocaml,repr-scheme,repr-python,repr-llvm,crops,rv64i,rv64i-torture,repr-wasm,wai}`), is left out by `gate_key`,
+    `jdk/ocaml/`, the crops' script libraries `bin/lib/{oi,repr-cpp,cppi,rsi,hsi,si,pyi,repr-haskell,repr-rust,repr-ocaml,repr-scheme,repr-python,repr-llvm,crops,repr-mlir,mliri,rv64i,rv64i-torture,repr-wasm,wai}`), is left out by `gate_key`,
     `gate_rest_key`, `arbace_runtime_key`, `arbace_embedded_sources`, `arbace_javac_key` and `arbace_javac_rest_key`, and the audit's
     hosts take it (`test/gate/audit.ae`'s `crop-rules`; `test/gate/gate-key-crops-test.bash`): a crop's commit under it moves none of
     the keys.
@@ -693,7 +702,7 @@ Prior art:
   paths"; no run, no failure, no pass; a step that runs wakes a deferred one it needs; `--rerun` and `GATE_CROP_DEFER=0` defer
   nothing; `--nightly`, `--weekly`, `--full` and the clean run key them as before), the crops' small subsets one step a crop's chain
   where their keys agree (`asm-amd64-essential`, `asm-arm64-essential`, `a64i-essential`, `wasm-essential`, `llvm-essential`,
-  `cpp-essential`, `si-essential`, `oi-essential`, `rust-read-essential`; a merged step's `:controls` a vector, one entry a check;
+  `cpp-essential`, `si-essential`, `oi-essential`, `rust-read-essential`, `mlir-essential`; a merged step's `:controls` a vector, one entry a check;
   `gate.crops check`: a new crop's essential check in the tier). Since the cover (GDS21-GDS26 (a), the user 2026-11-17; on next since the 11-20 audit;
   doc/GATE-DIET-SURVEY.md, "The cover and unit keys", "As built: the 11-20 audit") a full-tier check's `:subsumes [STEP ...]` (unkeyed) names
   checks of a lower tier it checks every case of (the essential goi-check, goi-aot-essential, suite-aot-essential, programs, java-compiled,
