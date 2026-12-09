@@ -274,13 +274,25 @@
             (.put ^java.util.concurrent.ConcurrentHashMap storage-tests st r)
             r)))))
 
+(defn- opaque-in?
+  "Whether the form holds an opaque dialect type or attribute (a body the reader keeps as text: its class and element type
+  unknown here)."
+  [x]
+  (cond (seq? x) (or (contains? '#{opaque-type opaque-attr} (first x)) (some opaque-in? x))
+        (vector? x) (some opaque-in? x)
+        (map? x) (some opaque-in? (vals x))
+        :else false))
+
 (defn stored?
-  "Whether the attribute value `v` survives setInherentAttr for the constraint `c`: true, false, or ::unknown."
+  "Whether the attribute value `v` survives setInherentAttr for the constraint `c`: true, false, or ::unknown (also a value
+  the test fails that holds an opaque dialect type, whose class the test cannot tell: SPIR-V's `kernel = [3, 3]` on
+  `!spirv.arm.tensor<2xi32>`, a DenseIntElementsAttr to MLIR, queue 633 M, tier 2)."
   [c v]
   (let [t (storage-test (:storage-type c))]
     (cond (= ::any t) true
           (= ::unknown t) ::unknown
-          :else (try (true? (pr/eval-expr t {'self v})) (catch Exception _ false)))))
+          :else (let [r (try (true? (pr/eval-expr t {'self v})) (catch Exception _ false))]
+                  (if (and (not r) (opaque-in? v)) ::unknown r)))))
 
 (defn- with-storage
   "The op form with the inherent attributes setInherentAttr drops removed: a custom op's properties (its format's own
@@ -295,13 +307,14 @@
         m (when k (get o k))]
     (if-not (map? m)
       op
-      (let [drop (set (for [a (:attributes ods-op)
-                            :let [c (constraint (:constraint a)) v (attr-get m (:name a))]
-                            :when (and (attr-has? m (:name a)) (false? (stored? c v)))]
-                        (:name a)))]
-        (if (empty? drop)
+      ;; (the set is not called `drop`: the clauses below call clojure's drop; queue 633 M, tier 2)
+      (let [dropped (set (for [a (:attributes ods-op)
+                               :let [c (constraint (:constraint a)) v (attr-get m (:name a))]
+                               :when (and (attr-has? m (:name a)) (false? (stored? c v)))]
+                           (:name a)))]
+        (if (empty? dropped)
           op
-          (let [m2 (with-meta (into {} (remove (fn [[x _]] (drop (if (keyword? x) (name x) (str x)))) m)) (meta m))
+          (let [m2 (with-meta (into {} (remove (fn [[x _]] (dropped (if (keyword? x) (name x) (str x)))) m)) (meta m))
                 kvs (mapcat (fn [[kk vv]] [kk (if (= kk k) m2 vv)]) (partition 2 (drop 4 op)))]
             (with-meta (apply list (concat (take 4 op) kvs)) (meta op))))))))
 
