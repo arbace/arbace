@@ -788,7 +788,7 @@ so (`; why: `): Homebrew's stock mlir-opt does not register these ops. The summa
 `:stock-reason` check and its control (another rejection, IR/invalid.mlir#3's parser error, must not claim it) are in
 test/mlir/controls-oracle-bytecode.edn.
 
-## 16. L9 (queue 633, 2026-12-08 and 2026-12-09, worktree m2-l at mlir2-1208 d59b4c229, then 9b3c69451, merged): the user's record judged
+## 16. L9 (queue 633, 2026-12-08 and 2026-12-09, worktree m2-l at mlir2-1208 d59b4c229, then 9b3c69451, then 063184d1c, merged): the user's record judged
 
 **The record.** It is the user's run of the bundle v2: Homebrew's mlir-opt 23.1.7 on Darwin arm64, 7,523 cases, pinned at a734cb112
 (test/mlir/oracle-pin.edn; since 633-G1 the pack `mlir-oracle-results-llvm-23.1.7` on oracle-packs). It is read in place. Each case's
@@ -971,3 +971,13 @@ at a time):
 | `bin/repr-mlir oracle selftest --full` | exit 0, 944.65 s, peak 2,590,524 KiB; `bc-default` 5,058 pass, 2 fail, 1,978 rejected (51 VCIX's), 485 not read, all classed |
 | `bin/repr-mlir oracle pack`, twice | equal bytes, unchanged by L9: v2 `f17ae3276b4ea44e0a331960be1eae40d1e8ebcfa7a4d4e144ad401e00d6cb33` (1,174,020 bytes), v1 `c1faa335ed97ba4b4a99eca90236a490deca67301bec3951573980f03c91c68a` (1,172,840 bytes) |
 | `make check-makefile` | exit 0 |
+
+**Proofs of the merges and the last step** (2026-12-09; every process under the guard, `GOMEMLIMIT=2500MiB`, one at a time):
+
+| tree | check | result |
+|---|---|---|
+| 60981d63b merged (477aa4012) | `oracle judge --bytecode` | 9 rows reported against the record (P5's three cases), the classes updated, `--record`: exit 0, 230.49 s, peak 2,595,336 KiB |
+| 3280daa76 merged (2f0c70c49) | `oracle judge --bytecode` | exit 0, held byte for byte, 361.84 s, peak 2,601,748 KiB |
+| 3280daa76 merged | `bytecode check`, `core-tier`, `oracle selftest --full` | exit 0, 1,615.46 s together, peak 2,600,912 KiB; as before |
+| b255e4f84 merged, P's patch (c6f8a65c0) | `oracle judge --bytecode --record`, then plain, `bytecode check`, `core-tier`, `bytecode roundtrip`, `oracle selftest` | exit 0, 1,248.25 s together, peak 2,612,408 KiB; the record 5,380 / 5,380 / 5,306 pass, 0 unclassed, 47 outcomes as they must at each judge; run 81 of 84, text 32 of 33 and 1 rejected, 74 of 74, the core tier 6,610 of 6,619 as recorded (436 outcomes as they must); `mlirbc` 6 of 34; the self-test's 118 outcomes as they must |
+| 063184d1c merged (9ee8af978) | `oracle judge --bytecode` | exit 0, held byte for byte, 376.34 s, peak 2,599,364 KiB, 47 outcomes as they must; the merge changes no file the bytecode level reads |
