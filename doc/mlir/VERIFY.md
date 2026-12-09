@@ -815,6 +815,15 @@ it); installing the verify hook for the whole round trip, which prints every inv
 leaving the nil forms to P (the printers are right to assume verified IR: the verifier is what tells those sections apart, as
 `:canonical-invalid`'s class says).
 
+## 23.1.7 against the pin
+
+None found. The oracle host's LLVM 23.1.7 (`/usr/lib/llvm23/bin`) has no MLIR tool (no `mlir-opt`), so nothing of ML6 was run
+against 23.1.7; every message and rule here is the pin's source (llvmorg-23.1.5), and the expected diagnostics are the pin's
+tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`, `lib/IR/SymbolTable.cpp` and
+`lib/AsmParser/Parser.cpp` are what the 23.1.x point releases would have to change for a case to appear. Tier 2's (633-M26)
+the same: none found, every rule read from the pin (SMTOps.cpp, SMTOps.td, WasmSSAOps.td, SMTExtensionOps.td,
+IRDLToCpp.cpp, XeGPUDialect.cpp, AsmPrinter.cpp, Parser.cpp).
+
 ## D-verify: tier 2's C++ verifiers (as built)
 
 Queue 633's track D-verify (branch `mlir2-D-verify`, on D-format5's 0ed8026a3 over `mlir2-1208` 9c206776e) ported the C++
@@ -900,15 +909,6 @@ expects valid` expects 2,265 pass, 0 fail, 458 left, valid 4,707 of 4,707, the o
 `--canonical` 5,983 pass, 1,540 expected-error, controls as they must; gate_key 7ba746101d6c14baf188.
 
 23.1.7 against the pin: none found; every rule read from the pin's sources named above.
-
-## 23.1.7 against the pin
-
-None found. The oracle host's LLVM 23.1.7 (`/usr/lib/llvm23/bin`) has no MLIR tool (no `mlir-opt`), so nothing of ML6 was run
-against 23.1.7; every message and rule here is the pin's source (llvmorg-23.1.5), and the expected diagnostics are the pin's
-tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`, `lib/IR/SymbolTable.cpp` and
-`lib/AsmParser/Parser.cpp` are what the 23.1.x point releases would have to change for a case to appear. Tier 2's (633-M26)
-the same: none found, every rule read from the pin (SMTOps.cpp, SMTOps.td, WasmSSAOps.td, SMTExtensionOps.td,
-IRDLToCpp.cpp, XeGPUDialect.cpp, AsmPrinter.cpp, Parser.cpp). D-verify's (queue 633) the same: none found, every rule read from the pin's sources its section names.
 
 ## What is left
 
