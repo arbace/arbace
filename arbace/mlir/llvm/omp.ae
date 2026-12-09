@@ -270,10 +270,12 @@
   around the op (else the op itself when it is one) of the generic kernel type, with no omp.parallel between it and the op
   (an omp.parallel around the target does not count); with no omp.target, a declare target function not device_type(host)
   and no omp.parallel around the op. The ops around are the omp ops being converted (*omp-parent-ops*; the function's ops
-  have no other parent op with a region)."
+  have no other parent op with a region): those before the op in it (a distribute asks it of its teams), else all but the
+  current one."
   [f]
   (let [nm (l/op-name f)
-        parents (vec (butlast *omp-parent-ops*))
+        k (last (keep-indexed (fn [i o] (when (identical? o f) i)) *omp-parent-ops*))
+        parents (if k (subvec (vec *omp-parent-ops*) 0 k) (vec (butlast *omp-parent-ops*)))
         ti (last (keep-indexed (fn [i o] (when (= "omp.target" (l/op-name o)) i)) parents))
         pi (last (keep-indexed (fn [i o] (when (= "omp.parallel" (l/op-name o)) i)) parents))]
     (cond
@@ -406,6 +408,8 @@
     (doseq [d decls] (when-not (= 6 (count (l/op-regions d))) (fail "omp.declare_reduction's regions")))
     {:args (subvec args start (+ start (count vars)))
      :vars vars
+     :op f
+     :shared? (op-in-shared-device-context? f)
      :decls decls
      :byref (if (seq byref) byref (vec (repeat (count vars) false)))
      :priv (atom (vec (repeat (count vars) nil)))
@@ -417,15 +421,16 @@
 (defn- note-var! [ri i v] (swap! (:map ri) (fn [m] (let [k (nth (:vars ri) i)] (if (contains? m k) m (assoc m k v))))))
 
 (defn- reduction-alloca!
-  "The private copy of a reduction: CreateAlloca of its type, then CreatePointerBitCastOrAddrSpaceCast to ptr."
-  [t]
-  (when (not= (ompb/alloca-as) 0) (ompb/orefuse "a reduction variable's addrspacecast (the alloca address space not 0)"))
-  (ompb/alloca! t nil))
+  "allocReductionVars' private copy of a reduction: in a shared device context (opInSharedDeviceContext of the reduction's op)
+  createOMPAllocShared of its type, else CreateAlloca of its type cast to ptr (CreatePointerBitCastOrAddrSpaceCast, unnamed)."
+  [ri t]
+  (if (:shared? ri) (ompb/alloc-shared! t) (ompb/ptr-cast! (ompb/alloca! t nil) 'ptr nil)))
 
 (defn- alloc-reduction-vars!
   "allocReductionVars: at the alloca block's terminator, each reduction's private copy: by value an alloca of its type (the
-  block argument); by reference with an alloc region, the region inlined (omp.reduction.alloc), an alloca of the type to hold
-  what it yields (stored later: the deferred stores), the block argument what it yields; by reference without one, nothing yet."
+  block argument; reduction-alloca!); by reference with an alloc region, the region inlined (omp.reduction.alloc), a copy of the
+  type to hold what it yields cast to ptr (stored later: the deferred stores), the block argument the cast; by reference without
+  one, nothing yet."
   [ri [ab _]]
   (cfg/with-guard
     (cfg/restore-ip! [ab (cfg/term-id ab)])
@@ -435,14 +440,13 @@
           (let [ys (with-isolated-values (inline-convert-regions! (region-n d 0) "omp.reduction.alloc"))
                 _ (when-not (= 1 (count ys)) (fail "expected one allocation to be yielded"))
                 _ (cfg/restore-ip! [ab (cfg/term-id ab)])
-                var (reduction-alloca! (decl-type d))
-                y (first ys)
-                _ (when-not (= 'ptr (:t y)) (ompb/orefuse "an alloc region's yield in another address space (an addrspacecast)"))]
+                var (reduction-alloca! ri (decl-type d))
+                y (ompb/ptr-cast! (first ys) 'ptr nil)]
             (swap! (:deferred ri) conj [y var])
             (swap! (:priv ri) assoc i var)
             (l/map-value! (nth (:args ri) i) y)
             (note-var! ri i y)))
-        (let [var (reduction-alloca! (decl-type d))]
+        (let [var (reduction-alloca! ri (decl-type d))]
           (l/map-value! (nth (:args ri) i) var)
           (swap! (:priv ri) assoc i var)
           (note-var! ri i var))))))
@@ -460,7 +464,8 @@
 
 (defn- init-reduction-vars!
   "initReductionVars: a block omp.reduction.init split off at the builder; the by-reference copies without an alloc region
-  allocated at the latest alloca block's terminator; at the init block the deferred stores, then each init region inlined
+  allocated at the latest alloca block's terminator (createOMPAllocShared in a shared device context, else a plain alloca); at
+  the init block the deferred stores, then each init region inlined
   (omp.reduction.neutral) and what it yields stored: by value into the private copy, by reference (no alloc region) into the
   new alloca, which becomes the private variable (the block argument the yield)."
   [ri ab]
@@ -468,7 +473,8 @@
     (let [init-b (cfg/split-bb! l/*fn* true "omp.reduction.init")
           _ (cfg/restore-ip! [ab (cfg/term-id ab)])
           byref-vars (vec (for [[i d] (map-indexed vector (:decls ri))]
-                            (when (and (nth (:byref ri) i) (not (has-region? d 0))) (reduction-alloca! (decl-type d)))))]
+                            (when (and (nth (:byref ri) i) (not (has-region? d 0)))
+                              (if (:shared? ri) (ompb/alloc-shared! (decl-type d)) (ompb/alloca! (decl-type d) nil)))))]
       (set-ip-possibly-empty! init-b)
       (doseq [[v a] @(:deferred ri)] (ompb/store! v a))
       (doseq [[i d] (map-indexed vector (:decls ri))]
@@ -500,15 +506,42 @@
         (l/map-value! y b)
         (inline-convert-regions! region block-name)))))
 
+(defn- data-ptr-ptr-gen
+  "makeRefDataPtrGen: by reference with a data_ptr_ptr region, a generator of the by-ref value (fn [v] the region inlined at the
+  builder, omp.data_ptr_ptr.body, its argument v: its one yield); else nil."
+  [d byref?]
+  (when (and byref? (has-region? d 5))
+    (fn [v]
+      (with-isolated-values
+        (let [region (region-n d 5)
+              [[x]] (l/mlir-block-args (first (l/region-blocks region)))]
+          (l/map-value! x v)
+          (let [ys (inline-convert-regions! region "omp.data_ptr_ptr.body")]
+            (when-not (= 1 (count ys)) (fail "getSingleElement: the data_ptr_ptr region's yield"))
+            (first ys)))))))
+
+(defn- first-alloca-type
+  "collectReductionInfo's allocated type: the element type of the alloc region's first llvm.alloca (Region::walk's post-order),
+  nil when none."
+  [region]
+  (letfn [(walk [r] (some (fn [o] (or (some walk (l/op-regions o))
+                                      (when (= "llvm.alloca" (l/op-name o)) (l/ltype (l/attr o :elem_type)))))
+                          (for [b (l/region-blocks r), o (l/mlir-block-ops b)] o)))]
+    (walk region)))
+
 (defn- reduction-infos
   "collectReductionInfo: each reduction's element type (the decl's type), variable, private copy, combiner (makeReductionGen:
-  omp.reduction.nonatomic.body, its one yield) and atomic generator (makeAtomicReductionGen: omp.reduction.atomic.body, none
-  yielded; nil without an atomic region)."
+  omp.reduction.nonatomic.body, its one yield), atomic generator (makeAtomicReductionGen: omp.reduction.atomic.body, none
+  yielded; nil without an atomic region), data pointer generator (makeRefDataPtrGen), allocated type (the alloc region's first
+  alloca's) and by-ref element type (byref_element_type)."
   [ri]
   (vec (for [[i d] (map-indexed vector (:decls ri))]
          (let [gen (region-gen d 2 "omp.reduction.nonatomic.body")
                agen (region-gen d 3 "omp.reduction.atomic.body")]
            {:et (decl-type d)
+            :dpp-gen (data-ptr-ptr-gen d (nth (:byref ri) i))
+            :byref-alloc-type (first-alloca-type (region-n d 0))
+            :byref-elem-type (when-let [t (l/attr d :byref_element_type)] (l/ltype t))
             :var (l/value-of (nth (:vars ri) i))
             :priv (nth @(:priv ri) i)
             :gen (fn [ip a b] (let [ys (gen ip a b)]
@@ -531,7 +564,8 @@
 
 (defn- create-reductions-and-cleanup!
   "createReductionsAndCleanup: an unreachable at the builder as createReductions' point, then (not teams) the barrier of a
-  worksharing loop at its continuation (a location of no debug location), the unreachable erased, the cleanup regions inlined."
+  worksharing loop at its continuation (a location of no debug location), the unreachable erased, the cleanup regions inlined;
+  in a shared device context each private copy freed (createOMPFreeShared of the decl's type)."
   ([ri alloca-ip nowait?] (create-reductions-and-cleanup! ri alloca-ip nowait? false))
   ([ri alloca-ip nowait? teams?]
    (when (seq (:vars ri))
@@ -539,7 +573,7 @@
            tmp (cfg/emit-unreachable!)
            tb l/*insert*]
        (cfg/restore-ip! [tb (:id tmp)])
-       (let [cont-ip (ompb/create-reductions! alloca-ip infos (:byref ri) nowait?)]
+       (let [cont-ip (ompb/create-reductions! alloca-ip infos (:byref ri) nowait? teams?)]
          (if teams?
            (do (cfg/erase! (cfg/block-containing l/*fn* (:id tmp)) (:id tmp))
                (cfg/restore-ip! cont-ip))
@@ -548,7 +582,9 @@
                (let [after (ompb/create-barrier! :for false true)]
                  (cfg/erase! (cfg/block-containing l/*fn* (:id tmp)) (:id tmp))
                  (cfg/restore-ip! after)))))
-       (reduction-cleanup! ri)))))
+       (reduction-cleanup! ri)
+       (when (:shared? ri)
+         (doseq [[v d] (map vector @(:priv ri) (:decls ri))] (ompb/free-shared! v (decl-type d))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; The constructs
@@ -603,7 +639,7 @@
                            (when task-mod? (task-reduction-modifier-fini! false))
                            (let [tmp (cfg/emit-unreachable!)]
                              (cfg/restore-ip! [cont (:id tmp)])
-                             (let [after (ompb/create-reductions! alloca-ip infos (:byref ri) false)]
+                             (let [after (ompb/create-reductions! alloca-ip infos (:byref ri) false false)]
                                (cfg/erase! (cfg/block-containing l/*fn* (:id tmp)) (:id tmp))
                                (cfg/restore-ip! after))))))))
         fini (fn [code-ip]
@@ -1488,10 +1524,31 @@
         [alloca-ip dealloc] (find-alloc-insert-points!)]
     (cfg/restore-ip! (ompb/create-taskgroup! alloca-ip dealloc body-gen))))
 
+(declare uses-in)
+
+(defn- distribute-capturing-teams-reduction
+  "getDistributeCapturingTeamsReduction: the teams region's one omp.distribute (nil with none or more than one) when every use of
+  the teams' reduction block arguments is inside it; their debug uses (llvm.intr.dbg_declare and dbg_value), which the pin
+  erases then, refused."
+  [teams]
+  (let [region (first (l/op-regions teams))
+        ds (filter #(= "omp.distribute" (l/op-name %)) (region-ops region))]
+    (when (= 1 (count ds))
+      (let [d (first ds)
+            s (segs teams)
+            start (count (:private_vars s))
+            args (subvec (region-entry-args region) start (+ start (count (:reduction_vars s))))
+            uses (mapcat #(uses-in % region) args)
+            dbg? (fn [o] (#{"llvm.intr.dbg_declare" "llvm.intr.dbg_value"} (l/op-name o)))]
+        (when (every? (fn [[o parents]] (or (dbg? o) (some #(identical? d %) parents))) uses)
+          (when (some (fn [[o _]] (dbg? o)) uses)
+            (ompb/orefuse "a teams reduction's debug uses (getDistributeCapturingTeamsReduction erases them)"))
+          d)))))
+
 (defn- convert-teams!
-  "convertOmpTeams: the reductions allocated and initialized before createTeams (a reduction a distribute captures refused with
-  distribute, O4), the body converting the region as omp.teams.region under an alloca frame, num_teams' bounds, thread_limit
-  and if; then createReductionsAndCleanup without the barrier."
+  "convertOmpTeams: unless a distribute captures them (getDistributeCapturingTeamsReduction), the reductions allocated and
+  initialized before createTeams; the body converting the region as omp.teams.region under an alloca frame, num_teams' bounds,
+  thread_limit and if; then createReductionsAndCleanup without the barrier."
   [f]
   (let [s (segs f)
         _ (check-allocate! f s)
@@ -1500,12 +1557,12 @@
         _ (when (> (count (:thread_limit_vars s)) 1) (todo! f "thread_limit with multi-dimensional values"))
         _ (when (seq (:dyn_groupprivate_size s)) (todo! f "dyn_groupprivate"))
         region (first (l/op-regions f))
-        _ (when (and (seq (:reduction_vars s)) (some #(= "omp.distribute" (l/op-name %)) (region-ops region)))
-            (ompb/orefuse "a teams reduction a distribute may capture (getDistributeCapturingTeamsReduction, O4)"))
-        ri (reduction-info f (:reduction_vars s) (count (:private_vars s)))
         [alloca-ip _] (find-alloc-insert-points!)
-        _ (alloc-reduction-vars! ri alloca-ip)
-        _ (init-reduction-vars! ri (first alloca-ip))
+        teams-red? (not (distribute-capturing-teams-reduction f))
+        ri (reduction-info f (if teams-red? (:reduction_vars s) []) (count (:private_vars s)))
+        _ (when teams-red?
+            (alloc-reduction-vars! ri alloca-ip)
+            (init-reduction-vars! ri (first alloca-ip)))
         body-gen (fn [t-alloca-ip code-ip t-dealloc]
                    (binding [*alloc-stack* (conj *alloc-stack* {:ip t-alloca-ip :dealloc t-dealloc})]
                      (cfg/restore-ip! code-ip)
@@ -1515,13 +1572,14 @@
                                    :num-teams-upper (one :num_teams_upper_vars) :thread-limit (one :thread_limit_vars)
                                    :if-expr (one :if_expr)})]
     (cfg/restore-ip! after)
-    (create-reductions-and-cleanup! ri alloca-ip false true)))
+    (when teams-red? (create-reductions-and-cleanup! ri alloca-ip false true))))
 
 (defn- convert-distribute!
   "convertOmpDistribute on the host: createDistribute with the body (an alloca frame, the private variables allocated,
   initialized and copied, the region converted as omp.distribute.region, then, unless a wsloop is the nested wrapper,
   applyWorkshareLoop as a distribute's static loop: the dist_schedule ordered, no barrier; the private variables cleaned up).
-  A teams reduction it captures was refused with the teams."
+  A reduction of the teams around it that it captures (getDistributeCapturingTeamsReduction) allocated and initialized before,
+  with the teams' clause, and created after (createReductionsAndCleanup of the teams, without the barrier)."
   [f]
   (let [s (segs f)
         _ (check-allocate! f s)
@@ -1546,8 +1604,16 @@
                            (ompb/apply-workshare-loop! dl cli d-alloca-ip false (if has-dist? "distribute" "static") chunk false
                                                        false false has-dist? :distribute has-dist? chunk)))
                        (cleanup-private-vars! info))))
+        teams (last (filter #(= "omp.teams" (l/op-name %)) (butlast *omp-parent-ops*)))
+        tri (when (and teams (identical? f (distribute-capturing-teams-reduction teams)))
+              (let [ts (segs teams)] (reduction-info teams (:reduction_vars ts) (count (:private_vars ts)))))
+        _ (when (seq (:vars tri))
+            (let [[aip _] (find-alloc-insert-points!)]
+              (alloc-reduction-vars! tri aip)
+              (init-reduction-vars! tri (first aip))))
         [alloca-ip dealloc] (find-alloc-insert-points!)]
-    (cfg/restore-ip! (ompb/create-distribute! alloca-ip dealloc body-gen))))
+    (cfg/restore-ip! (ompb/create-distribute! alloca-ip dealloc body-gen))
+    (when (seq (:vars tri)) (create-reductions-and-cleanup! tri alloca-ip false true))))
 
 (defn- convert-simd!
   "convertOmpSimd: the private variables allocated, the reductions allocated, the private variables initialized, the reductions
@@ -2307,6 +2373,16 @@
       fused-loc (some find-file-loc (second loc))
       nil)))
 
+(defn- reduction-data-size
+  "getReductionDataSize: with reductions, the MLIR data layout's size of a literal struct of the decls' types (a by-ref one's
+  byref_element_type), else 0."
+  [op]
+  (let [syms (let [a (l/resolve-alias (l/attr op :reduction_syms))] (if (sequential? a) a []))]
+    (if (empty? (:reduction_vars (segs op)))
+      0
+      (l/mlir-type-size (apply list 'struct (for [sy syms :let [d (lookup-symbol "omp.declare_reduction" (sym-name sy))]]
+                                              (if-let [t (l/attr d :byref_element_type)] (l/ltype t) (decl-type d))))))))
+
 (defn- captured-op-of-kind
   "castOrGetParentOfType<KIND>(capturedOp, immediateParent) as the op inside the target (`path`): the captured op, else its
   (immediate) parent of the kind; nil when none."
@@ -2321,8 +2397,8 @@
   "initTargetDefaultAttrs on the target device: the teams' and the parallel's clauses read inside the region; min and max teams
   (the teams' constant upper bound, 0 and 0 without one; 1 and 1 under an immediate parallel or simd; else -1); the max threads
   the least of the target's and the teams' thread_limit and the parallel's num_threads (setMaxValueFromClause: a non-constant
-  or negative value 0), 1 under an immediate simd; the reduction data size on a GPU (a teams reduction refused); the exec mode
-  of kernel_type."
+  or negative value 0), 1 under an immediate simd; the reduction data size on a GPU (getReductionDataSize of the teams); the exec
+  mode of kernel_type."
   [f s path]
   (let [teams (captured-op-of-kind path "omp.teams" false)
         par (captured-op-of-kind path "omp.parallel" false)
@@ -2344,11 +2420,10 @@
         comb (let [c target-tl
                    c (if (or (neg? c) (and (>= teams-tl 0) (< teams-tl c))) teams-tl c)]
                (if (or (neg? c) (and (>= max-thr 0) (< max-thr c))) max-thr c))]
-    (when (and (ompb/gpu?) teams (seq (:reduction_vars ts)))
-      (ompb/orefuse "a teams reduction on a GPU (getReductionDataSize and createReductionsGPU, OMPIRBuilder.cpp:3173-4960)"))
     {:exec-flags (case (enum-value (l/attr f :kernel_type)) "bare" 0 "generic" 1 "spmd" 2 "spmd_no_loop" 6
                    (fail "the target's kernel_type"))
-     :min-teams min-teams :max-teams [max-teams] :min-threads 1 :max-threads [comb] :reduction-data-size 0}))
+     :min-teams min-teams :max-teams [max-teams] :min-threads 1 :max-threads [comb]
+     :reduction-data-size (if (and (ompb/gpu?) teams) (reduction-data-size teams) 0)}))
 
 (def ^:private call-ops "CallOpInterface's ops of the ported dialects." #{"llvm.call" "llvm.invoke"})
 
@@ -2738,6 +2813,54 @@
         (doseq [i (range (inc nb) (count after))] (map-omp-loop! (nth gens i) (nth after i)))))
     (doseq [a (:applyees s)] (invalidate-omp-loop! a))))
 
+(defn- shared-mem-allocation-size!
+  "getAllocationSize of an omp.alloc_shared_mem or omp.free_shared_mem: the element type's store size aligned to mem_alignment
+  (else its ABI alignment), an i64 constant, times the array size cast to i64 (unsigned)."
+  [f]
+  (let [t (l/ltype (l/attr f :mem_elem_type))
+        al (if-let [a (l/attr f :mem_alignment)] (long (l/int-value a)) (long (ir/abi-align t)))
+        size (* al (quot (+ (ir/store-size t) (dec al)) al))]
+    (ompb/bin! 'mul (ir/c-int 'i64 size) (ompb/int-cast! (l/value-of (first (l/op-operands f))) 'i64 false) nil [])))
+
+(defn- convert-alloc-shared-mem!
+  "convertAllocSharedMemOp: createOMPAllocShared(builder, size), the op's result."
+  [f]
+  (l/map-value! (first (l/op-results f)) (ompb/alloc-shared-size! (shared-mem-allocation-size! f))))
+
+(defn- convert-free-shared-mem!
+  "convertFreeSharedMemOp: createOMPFreeShared(builder, heapref, size)."
+  [f]
+  (let [size (shared-mem-allocation-size! f)]
+    (ompb/free-shared-size! (l/value-of (second (l/op-operands f))) size)))
+
+(defn- convert-groupprivate!
+  "convertOmpGroupprivate: the global the symbol names (an llvm.mlir.global, else the error), allocated by device_type (any when
+  absent: both; host: on the host; nohost: on the device). Allocated on the device, a new internal global of its type and name
+  (renamed when taken), poison, in the shared address space (3 on AMDGCN and NVPTX, another target the error); otherwise the
+  original global. The host's allocation, which only warns (emitWarning) and uses the original, is refused: the tool prints no
+  warnings."
+  [f]
+  (let [device? (ompb/target-device?)
+        dt (or (some-> (l/attr f :device_type) l/enum-str) "any")
+        alloc? (case dt "host" (not device?) "nohost" device? true)
+        nm (sym-name (l/attr f :sym_name))
+        _ (when-not (some #(and (= "llvm.mlir.global" (l/op-name %)) (= nm (l/attr % :sym_name))) (:ops @l/*m*))
+            (fail (str "expected symbol '" nm "' to reference an LLVM global variable")))
+        gv (l/lookup-global nm)
+        g (some #(when (= nm (:name %)) %) (:globals @l/*m*))]
+    (l/map-value! (first (l/op-results f))
+                  (cond
+                    (and alloc? device?)
+                    (let [^String tr (or (:triple @l/*m*) "")
+                          arch (first (.split tr "-"))]
+                      (when-not (#{"amdgcn" "nvptx" "nvptx64"} arch)
+                        (fail (str "groupprivate is not supported for target: " tr)))
+                      ;; the control's broken rule :omp: the shared global in address space 0
+                      (ompb/add-named-global! nm {:t (:t g) :linkage :internal :constant false :init (ir/c-poison (:t g))
+                                                  :as (if (ir/*broken* :omp) 0 3)}))
+                    alloc? (ompb/orefuse "groupprivate on the host (convertOmpGroupprivate's emitWarning: the tool prints no warnings)")
+                    :else gv))))
+
 (defn convert-op!
   "OpenMPDialectLLVMIRTranslationInterface::convertOperation: barrier, taskyield, flush, taskwait and parallel (stage O2), the
   ops that translate to nothing; the rest not ported (O3-O6). At the module's level (no insertion point) only the latter."
@@ -2815,6 +2938,9 @@
         "omp.sections" (convert-sections! f)
         ("omp.target_data" "omp.target_enter_data" "omp.target_exit_data" "omp.target_update") (convert-target-data! f)
         "omp.target" (convert-target! f)
+        "omp.alloc_shared_mem" (convert-alloc-shared-mem! f)
+        "omp.free_shared_mem" (convert-free-shared-mem! f)
+        "omp.groupprivate" (convert-groupprivate! f)
         (refuse (str "the operation " nm)))))))
 
 (defn- bool-attr
@@ -2903,7 +3029,8 @@
   "The ops whose translation on the target device is ported (inside an omp.target or a declare target function); the rest refused
   (O5)."
   #{"omp.target" "omp.parallel" "omp.wsloop" "omp.loop_nest" "omp.teams" "omp.distribute" "omp.simd" "omp.atomic.read"
-    "omp.atomic.write" "omp.atomic.update" "omp.atomic.capture" "omp.atomic.compare"})
+    "omp.atomic.write" "omp.atomic.update" "omp.atomic.capture" "omp.atomic.compare" "omp.alloc_shared_mem" "omp.free_shared_mem"
+    "omp.groupprivate"})
 
 (defn amend-function
   "amendOperation of a function's attribute: convertDeclareTargetAttr on the device (the module's omp.is_target_device): a host

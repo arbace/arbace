@@ -2529,6 +2529,19 @@ covers what.
   OffloadEntriesInfoManager::registerTargetRegionEntryInfo on the device), `llvm/lib/Transforms/Utils/CodeExtractor.cpp`
   (ArgsInZeroAddressSpace's argument struct, isAlignmentPreservedForAddrCast), `llvm/lib/IR/Value.cpp`
   (stripPointerCasts' walk) and `llvm/lib/IR/LLVMContext.cpp` (getMDKindID's registration order); no code copied.
+- The Q7 second step's parts of `arbace/mlir/llvm/{ompb,omp}.ae`, `arbace/mlir/llvm.ae`'s `mlir-type-size` and
+  `arbace/mlir/llvm/writer.ae`'s quoted names (the reductions of a kernel on a GPU, shared memory and groupprivate on the
+  device; MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q7's second step: the GPU reductions, shared memory and groupprivate on
+  the device"; queue 633, track Q7): ports of the LLVM Project's C++ from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (createReductionsGPU and its helpers, getGPUThreadID to createReductionsGPU,
+  getGridValue, finalize's EmitLLVMUsedMetaInfo, createOMPAllocShared and createOMPFreeShared of a size),
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (allocReductionVars' and initReductionVars' shared and
+  cast copies, collectReductionInfo's by-ref fields, createReductionsAndCleanup's free, getDistributeCapturingTeamsReduction,
+  convertOmpTeams' and convertOmpDistribute's teams reductions, getReductionDataSize, getTypeByteSize, getAllocationSize,
+  convertAllocSharedMemOp, convertFreeSharedMemOp, convertOmpGroupprivate), `mlir/lib/Interfaces/DataLayoutInterfaces.cpp` and
+  `mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp` (the default sizes and alignments of integers, floats, pointers, arrays and
+  structs) and `llvm/lib/IR/AsmWriter.cpp` (printLLVMNameWithoutPrefix's quotes); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
