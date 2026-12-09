@@ -614,6 +614,37 @@ B2/clean 1,045 to 1,048, B2/clean-with-refusals 3 to 0, the refusals B/out-of-ti
 B/unbound 1 (Target/LLVMIR/arm-sve.mlir#0's svbool intrinsics), the refusing dialects async, nvgpu, ptr, shape, spirv, tosa
 and x86 gone (arm_sve 1 and bufferization 1 left).
 
+### M7-fix (queue 633 M): the closing tier-2 measure's findings, on `mlir2-1208` 6cf7f359d
+
+The coordinator's closing measure on the final batch (6cf7f359d, `.tmp/t2final/` of the integration worktree) raised two
+rows; a third came up in `diag test`.
+
+- Seven valid sections failing, `Integration/Dialect/Vector/CPU/X86/AMX/{mulf-full,mulf,muli-ext,muli-full,muli,
+  tilezero-block,tilezero}.mlir#0`: `'x86.amx.tile_load' op result #0 must be tile of ... values, but got
+  'vector<2x4xbf16>'` (tile_zero's for the last two). The verdict is MLIR's own: the tests write the AMX tiles as vectors,
+  where the pin's X86.td:746 and :861 require `!x86.amx.tile` (AnyAMXTile, a ShapedContainerType over isa<AMXTileType>), so
+  mlir-opt rejects each file; lit marks the directory unsupported unless MLIR_RUN_X86_AMX_TESTS. Item 5 put x86 in the
+  predicate table: the op's constraint, refused out of tier before (a refusal taken as a pass), is evaluated now. Not a
+  translator bug (amx.tile's shaped-parts is not involved: the value is a builtin vector). The eval level holds the same
+  seven files in its n/a class `:pin-rejects` (633-N11 (d)); the diag level gains the class `:pin-rejects` (n/a, its ids the
+  seven sections), and `diag test` the case `m7-amx-tile-as-vector` (ODS's message) with its control `m7-amx-tile-control`
+  (the op on `!x86.amx.tile<2x4xbf16>`: no diagnostic).
+- `diag test` failed 2 of 155 on 6cf7f359d: `tier2-type-opaque-control` and `tier2-type-float-control`. P9 moved the
+  resolution's `use of value '%x' expects different type than prior uses` into the reader (arbace/repr/mlir/names.ae), which
+  printed the types by the canonical form's text (`!spirv.array<1 x vector<2 x i32>>` as written, Quant's scale `2.0`),
+  where MLIR prints them by Type::print (`vector<2xi32>`, `2.000000e+00`); the verifier printed them so before (M6, M7). The
+  reader's type-arg prints by arbace.mlir.verify's diag-type-str now, loaded on that error's path alone (633-M1): 155 of
+  155. The round trip, verify-ods check and the core diag check do not move with it (each run at 6cf7f359d with and without
+  it: the same rows).
+- `Dialect/OpenMP/invalid.mlir#237`'s round trip, `fail` with `internal: repr/mlir print: not an attribute form: nil` in the
+  measure, is `error` (the verifier's `expected as many depend values as depend variables`, as every track's measure gave)
+  in every run here at 6cf7f359d on the measure's list and environment: three whole runs of its 10,979 sections at four
+  threads, the file's 359 sections at one and four threads, and 120 cold-start repetitions of #236-#237 at four threads. Not
+  reproduced, so not fixed: the failing row's 6 ms (the passing `error` rows 32-51 ms) suggests the verifier did not flag the
+  op in that run and its custom printer met the missing `depend_kinds`; what made the verifier miss it is open (the shared
+  state read: `asm/register-op!`'s registrations happen at load, before the threads; the caches on the path are concurrent
+  or locked but asmprinter's `ods-names-cache`, a plain HashMap whose race loses a result name, not an attribute).
+
 ## Decisions
 
 **DECISION 633-M1 (the verify hook is opt-in).** `arbace.mlir.verify` sets `asm/verify-hook` only when `(v/install-verify-hook!)`
