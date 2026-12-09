@@ -1531,14 +1531,15 @@
 
 (defn- internal-variable!
   "getOrCreateInternalVariable(Ty, Name): the builder's cached global, else a new global of the module, common (internal on
-  wasm32), zero initialized, in the globals' address space (0 on AMDGPU), aligned to the larger of the type's ABI alignment and
+  wasm32), initialized to Constant::getNullValue (a pointer's null), in the globals' address space (0 on AMDGPU), aligned to the larger of the type's ABI alignment and
   the pointer's."
   [t nm]
   (or (get-in (state) [:internal nm])
       (let [as (if (str/starts-with? (arch) "amdgcn") 0 (dl-as :globals-as))
             _ (when (pos? as) (orefuse "an internal variable in another address space"))
             v (l/add-global! {:name nm :t t :as as :linkage (if (= "wasm32" (arch)) :internal :common) :constant false
-                              :init (ir/c-zero t) :align (max (long (ir/abi-align t)) (long (ir/abi-align (ptr-of as))))})]
+                              :init (if (ir/ptr-type? t) (ir/c-null t) (ir/c-zero t))
+                              :align (max (long (ir/abi-align t)) (long (ir/abi-align (ptr-of as))))})]
         (swap-state! assoc-in [:internal nm] v)
         v)))
 
@@ -3095,26 +3096,30 @@
 
 (declare register-target-global-variable!)
 
-(defn- addr-of-declare-target-var!
-  "getAddrOfDeclareTargetVar on the host: for a link variable (a to or enter one under unified shared memory) the reference
-  pointer NAME[_FILEID]_decl_tgt_ref_ptr (the file's ID for a variable not externally visible), made when new by
-  getOrCreateInternalVariable of the pointer's type, weak, its initializer the variable, and registered; else nil."
+(defn addr-of-declare-target-var!
+  "getAddrOfDeclareTargetVar: for a link variable (a to or enter one under unified shared memory) the reference pointer
+  NAME[_FILEID]_decl_tgt_ref_ptr (the file's ID for a variable not externally visible), made when new by
+  getOrCreateInternalVariable of the pointer's type, weak, its initializer the variable on the host (on the target device
+  none: the internal variable's null), and registered; else nil."
   [{:keys [capture external? entry-info mangled ptr-t] :as o}]
   (when (or (= capture :link) (and (#{:to :enter} capture) (requires-usm?)))
     (let [pname (str mangled (when-not external? (str "_" (hex32 (:file entry-info)))) "_decl_tgt_ref_ptr")]
       (or (l/lookup-global pname)
           (let [p (internal-variable! ptr-t pname)]
-            (update-global-rec! pname #(assoc % :linkage :weak :init (ir/c-global ptr-t mangled)))
+            (update-global-rec! pname #(cond-> (assoc % :linkage :weak)
+                                         (not (target-device?)) (assoc :init (ir/c-global ptr-t mangled))))
             (register-target-global-variable! (assoc o :addr p))
             p)))))
 
 (defn register-target-global-variable!
   "registerTargetGlobalVariable on the host (with the module's target triple, for device_type(any)): a to or enter variable
   (no unified shared memory) registered by its name with its size and linkage (flags To); else its reference pointer's
-  (getAddrOfDeclareTargetVar) by the pointer's name, the pointer's size, weak (flags Link for link, else To)."
+  (getAddrOfDeclareTargetVar) by the pointer's name, the pointer's size, weak (flags Link for link, else To). On the target
+  device nothing: every path ends in hasDeviceGlobalVarEntryInfo or registerDeviceGlobalVarEntryInfo, which on the device
+  return at once for a name the host's offload metadata did not name, and that metadata (omp.host_ir_filepath,
+  loadOffloadInfoMetadata) is refused."
   [{:keys [capture device declaration? mangled triple? addr] :as o}]
-  (when (target-device?) (orefuse "registerTargetGlobalVariable on the target device"))
-  (when (and (= device :any) triple?)
+  (when (and (= device :any) triple? (not (target-device?)))
     (if (and (#{:to :enter} capture) (not (requires-usm?)))
       (let [g (or (global-rec mangled) (fail (str "no global " mangled)))
             size (if declaration? 0 (quot (+ (long (ir/size-in-bits (:t g))) 7) 8))]
@@ -3186,6 +3191,27 @@
   (doseq [b (:blocks @nf), r (vec (:insts b)) :when (not (:record r))]
     (when (some #(same-const? % g) (:operands (cfg/inst-info r)))
       (cfg/replace-uses-in! b (:id r) g a))))
+
+(defn handle-declare-target-map-var!
+  "handleDeclareTargetMapVar on the target device, after createTarget: for each declare target map of `entries` ({:orig the
+  mapped variable, :ref its reference pointer when the variable is reached through it: a link variable, or a to or enter one
+  under unified shared memory}) the constant expressions of the outlined function `nf` using a constant variable made
+  instructions (convertUsersOfConstantsToInstructions), then with a reference pointer each instruction of `nf` using the
+  variable, once per use (its users() list), given a load of the pointer moved before it at the instruction's debug location,
+  replaceUsesOfWith putting the first in the variable's place (a later one finds none left). Without one the variable
+  replaces itself."
+  [nf entries]
+  (binding [l/*fn* nf]
+    (doseq [{:keys [orig ref]} entries]
+      (when (ir/constant? orig) (expand-constant-users! nf orig))
+      (when ref
+        (doseq [b (vec (:blocks @nf)), r (vec (:insts b)) :when (not (:record r))
+                :let [n (count (filter #(same-const? % orig) (:operands (cfg/inst-info r))))] :when (pos? n)]
+          ;; the control's broken rule :omp: the reference pointer itself in the variable's place, no load
+          (let [ld (if (ir/*broken* :omp)
+                     ref
+                     (first (cfg/with-ip [b (:id r)] (vec (repeatedly n #(load! (:t ref) ref nil))))))]
+            (cfg/replace-uses-in! b (:id r) orig ld)))))))
 
 (defn set-subprogram!
   "Function::setSubprogram: the function's subprogram, its !dbg attachment."
