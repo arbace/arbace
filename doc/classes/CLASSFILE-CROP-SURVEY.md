@@ -1047,7 +1047,7 @@ subset, 59 over the 369: weak where nearly everything passes both ways, a strong
 verdict) JV6's.
 
 **The loader batch (JVS8)**, every commit `arbace/lang` or `go/arbace/jrt` or `jdk/`, moving `gate_key` (mac/next's
-`7ba746101d6c...` to `49ae3566195c...`). None built or run (above); each made against the failure it fixes:
+`7ba746101d6c...` to `49ae3566195c...`; with the rulings' JVS24 and JVS27 below, `a3ebf456a8dc...`). None built or run (above); each made against the failure it fixes:
 
 - `41e9c3fdd` the shadow stack's top back at the catching frame (a handler's frame given back to the pool made a cycle: t2, t03208,
   out of memory);
@@ -1093,6 +1093,41 @@ differential's second way. Both want the whole java corpus recorded at eval firs
 - **JVS27 `:gc-reachability`** (t04389: a local's slot keeps the loop's last object). (a) the interpreter clears a slot the verifier's
   liveness shows dead at a safepoint (a loader change for a batch); (b) by design (HotSpot's liveness is a compiler's, not the
   JVMS's). **Recommended (b)**: the JVMS does not require it, and (a) costs every frame.
+
+**The user's rulings (2026-12-09, asked by the coordinator), and what they made.**
+
+- **JVS21 (a)**: the frozen corpus as built, each namespace loaded into the running executable.
+- **JVS22 (c) then (a)**: `bin/jvmi`'s runs at twice java-check's limits (`193f1b79f`: `test_limit`'s scale, `JVMI_TMO_SCALE`, default
+  2; ExhaustingTests' 1,255 s becomes 2,510 s); what still times out is `:interpreted-speed`, now `:kind :budget`.
+- **JVS23**: ruled after the batch's build; `:frozen-core` and `:frozen-shadowed` stay deferred until then, and whatever of the frozen
+  corpus still fails on the build goes back to the user.
+- **JVS24 (a)**, in the batch: `dfa006ebc` jrt's `ClassLoader.getSystemClassLoader` honors `java.system.class.loader` as jdk26u's
+  `initSystemClassLoader` does (the named class's public `(ClassLoader)` constructor, the application loader its parent, made once;
+  `IllegalStateException` for a call while it is made), and `ClassLoader()` takes it as its parent; `b112d0339` `arbace.jvm.run` sets
+  `java.class.path` and the property for a java run and takes the system loader as the run's (`Loader(ClassLoader)` reads the class
+  path; `Loader.getResource` the parent's, else the class path's). On an executable before the batch the property is ignored and the
+  run keeps a Loader of its own (checked on mac/next's: 38 of 40 essential tests pass, the 2 the batch's). The frozen corpus keeps its
+  own loader. `:system-class-path` (t03295) `:pending`.
+- **JVS25 (a)**: `three-ways` passes on two ways until JV5's `bin/javad`.
+- **JVS26 (a)**: `c0cfd446e`. `bin/jvmi night whole [--record]` (`make jvmi-night-whole`): `make java` and every test run on
+  `JVMI_EXE` under `bin/heavy-lock` (`HEAVY_MEM_GIB=18`, 6 jobs of `ARBACE_MEM_GIB=3`), judged by `test/jvm/eval.ae`, `--record`
+  writing the java entry; once, at night, on the batch's build. Then `bin/jvmi night rotate [K]` (`make jvmi-night`) each night: the
+  subset of `test/jvm/subsets.edn` and slice K of the rest (gate.plan's `slice-of`; default the day's), judged `--partial` (the run's
+  ids against the record, no count of cases). The subsets by the gate's one rule (`test/jvm/subsets.ae` over `gate.subsets`, GD2),
+  per part of java-check's interp level: the controls' subjects, the ids the classes name, the ever-failed (`failed-ever.tsv`'s
+  `jvmi-java.PART`), one per `:match` class of the record's java non-passes and the essential list, each area filled to a fifth by
+  SHA-256 (`bin/jvmi subsets [--check]`): 828 of 3,326 tests, a night's list about 1,195 (some 5.5 hours at the whole run's pace).
+  Rerun `bin/jvmi subsets` after the whole run's record (its non-passes' representatives join K). Written, not run.
+- **JVS27 (a)**, in the batch: `c68f1be7f` the verifier's liveness (`BytecodeVerifier.deadSlots`: a backward fixpoint over the
+  reference locals, a load a use and any store a definition, handlers' live sets joined; none for a method with jsr/ret or no
+  invocation), computed once per method and kept with its code (`BytecodeCode.dead`), clears each invocation's dead reference locals
+  and the operand stack above its top before the call. Checked on a renamed copy through the forms' interpreter: t04389's slot 4 dead
+  at `System.gc` and live at `writeObject`; 401 methods of 60 java tests and 4,142 of the frozen jar with no liveness error.
+  `:gc-reachability` (t04389) `:pending`.
+
+With them the batch moves `gate_key` to `a3ebf456a8dc...` (`a3ebf456a8dccbcb3e5e5048ea7d794a520de4327e59f250eec4296b4a1ef7e3`). Still
+unbuilt: the batch joins the next key window, where `bin/jrt-convert verify`, the gate build, the re-record (`bin/jvmi check --record`)
+and the night's whole run are the coordinator's.
 
 **Estimate.** JV4 took about 1.5 days of a planned 4-8 without its build; its batch's build and re-record are a day of queue. JV6
 5-10, JV7 3-6, JV8 6-12, JV9 2-3 days, unchanged: the builds pace them (each loader batch two Go-hosted builds, about 3.5 hours at
