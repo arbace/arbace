@@ -142,3 +142,9 @@ See "Log" at the end, newest last.
   `.tmp/rust-front/core/modules.txt`, copied from rust-threads-1207, names that worktree's paths. The validation ran on the empty
   attributes on both sides (equal); for the timing both files are made afresh here, evaluated then compiled and compared
   (`.tmp/val/attrs.sh`, HEAVY_MEM_GIB=8; the kit's earlier files kept in `.tmp/val/kit-before/`).
+- 11:47-12:30 UTC: `.tmp/val/attrs.sh`: core/modules.txt and core-attrs.edn made afresh, evaluated (2,000 s, 2.6 GiB) then compiled
+  (589 s, 2.3 GiB): modules.txt equal (380 modules, this worktree's paths), core-attrs.edn equal (10,598 functions' attributes,
+  764,730 bytes, byte for byte rust-threads-1207's kit copy too) and its key equal; modules.txt.err differs by the evaluator's
+  warnings alone (`recur arg for primitive local`, `Reflection warning`: the compiled front prints none). A second equality.
+- 12:31 UTC: the timing queued (`HEAVY_MEM_GIB=40 heavy-lock .tmp/p1c/measure-comp.sh`; .tmp/p1c/run.out, threads.time), behind a
+  gate build, javac's tool build and two repr-java jobs.
