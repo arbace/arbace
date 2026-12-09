@@ -1234,17 +1234,47 @@
         gtid (ompb/thread-id! ident)]
     (ompb/runtime-call! "__kmpc_task_reduction_modifier_fini" [ident gtid (ir/c-int 'i32 (if ws? 1 0))] nil)))
 
+(defn- build-affinity-data!
+  "buildAffinityData of omp.task's affinity_vars (the iterated ones refused, O4b): a list of their count of kmp_task_affinity_info
+  ({intptr, intptr, i32}, getKmpTaskAffinityInfoTy) allocated at the allocation point (omp.affinity_list, the count an i64
+  constant), each entry (omp.affinity.entry) filled at the builder (fillAffinityLocators, storeAffinityEntry: the address as
+  intptr, the length zero-extended, the flags 0); {:count (the i32 constant) :info (the list as a pointer of address space 0)},
+  nil without affinity."
+  [s]
+  (when-let [vs (seq (:affinity_vars s))]
+    (let [it (symbol (str "i" (ir/size-in-bits 'ptr)))
+          aty (list 'struct it it 'i32)
+          n (count vs)
+          cnt (ir/c-int 'i64 n)
+          lst (cfg/with-guard
+                (cfg/restore-ip! (first (find-alloc-insert-points!)))
+                (let [as (ompb/alloca-as) al (ir/pref-align aty)]
+                  (l/emit! {:t (ompb/ptr-of as) :name "omp.affinity_list" :alloca {:t aty :align al}
+                            :form (fn [w] (apply list 'alloca aty :count (l/tv w cnt) :align al (when (pos? as) [:addrspace as])))})))]
+      (doseq [[i v] (map-indexed vector vs)]
+        (let [x (.get ^java.util.HashMap l/*vals* v)
+              e (when (= :mlir-op (:k x)) (:op x))
+              _ (when-not (and e (= "omp.affinity_entry" (l/op-name e))) (fail "an affinity item not defined by omp.affinity_entry"))
+              [a len] (map l/value-of (l/op-operands e))
+              entry (l/emit! {:t (:t lst) :name "omp.affinity.entry"
+                              :form (fn [w] (list 'getelementptr :inbounds aty (l/tv w lst) (l/tv w (ir/c-int 'i64 i))))})
+              a (l/cast! 'ptrtoint a it)
+              len (ompb/int-cast! len it false)]
+          (ompb/store! a (ompb/struct-gep-ib! aty entry 0 nil))
+          (ompb/store! len (ompb/struct-gep-ib! aty entry 1 nil))
+          (ompb/store! (ir/c-int 'i32 0) (ompb/struct-gep-ib! aty entry 2 nil))))
+      {:count (ir/c-int 'i32 n) :info (l/cast! 'addrspacecast lst 'ptr)})))
+
 (defn- convert-task!
   "convertOmpTaskOp: the private variables that read their mold allocated in a heap context struct (omp.task.context_ptr),
   initialized in omp.private.init and copied in omp.private.copy before omp.task.start; createTask with the body (the other
   private variables allocated and initialized in the task's alloca block, the context's fields mapped, the region converted
-  as omp.task.region, the private variables cleaned up, the context freed), the dependences, final, if, mergeable, untied,
-  detach and priority."
+  as omp.task.region, the private variables cleaned up, the context freed), the dependences, the affinity list (built after the
+  copies), final, if, mergeable, untied, detach and priority."
   [f]
   (let [s (segs f)
         _ (check-allocate! f s)
         _ (when (some true? (bool-array (l/attr f :in_reduction_byref))) (todo! f "in_reduction with byref modifier"))
-        _ (when (seq (:affinity_vars s)) (ompb/orefuse "omp.task's affinity clause (__kmpc_omp_reg_task_with_affinity, O4b)"))
         _ (when (or (seq (:iterated s)) (seq (:depend_iterated s))) (ompb/orefuse "omp.task's iterated dependences (O4b)"))
         fnrec l/*fn*
         region (first (l/op-regions f))
@@ -1281,8 +1311,9 @@
               (ompb/load! (:t v) g nil))))
         (set-ip-possibly-empty! copy-b)
         (copy-first-private-vars! (assoc info :llvm (atom geps)) (l/flag? f :private_needs_barrier))
-        (cfg/set-ip-end! start)
-        (let [body-gen (fn [t-alloca-ip code-ip t-dealloc]
+        (let [affinity (build-affinity-data! s)
+              _ (cfg/set-ip-end! start)
+              body-gen (fn [t-alloca-ip code-ip t-dealloc]
                          (binding [*alloc-stack* (conj *alloc-stack* {:ip t-alloca-ip :dealloc t-dealloc})]
                            (cfg/restore-ip! code-ip)
                            (let [llvm (atom (vec (repeat n nil)))]
@@ -1322,7 +1353,8 @@
               terms (push-cancel-fini! f :taskgroup)
               after (ompb/create-task! {:alloca-ip alloca-ip :body-gen body-gen :tied? (not (l/flag? f :untied))
                                         :final (one :final) :if-cond (one :if_expr) :deps (depend-data f (:depend_vars s))
-                                        :mergeable? (l/flag? f :mergeable) :event (one :event_handle) :priority (one :priority)})]
+                                        :mergeable? (l/flag? f :mergeable) :event (one :event_handle) :priority (one :priority)
+                                        :affinity affinity})]
           (pop-cancel-fini! terms after)
           (cfg/restore-ip! after))))))
 
@@ -2889,8 +2921,9 @@
   (let [nm (l/op-name f)]
     (ompb/ensure!)
     (cond
-      ;; the map ops translate to nothing; their results are noted for their owners (map-def)
-      (#{"omp.map.info" "omp.map.bounds"} nm) (doseq [r (l/op-results f)] (l/map-value! r {:k :mlir-op :op f}))
+      ;; the map ops and omp.affinity_entry translate to nothing; their results are noted for their owners (map-def,
+      ;; build-affinity-data!)
+      (#{"omp.map.info" "omp.map.bounds" "omp.affinity_entry"} nm) (doseq [r (l/op-results f)] (l/map-value! r {:k :mlir-op :op f}))
       (no-op-ops nm) nil
       (nil? l/*insert*) (refuse (str "the top-level operation " nm))
       ;; convertOperation's check on the target device

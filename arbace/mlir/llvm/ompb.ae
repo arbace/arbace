@@ -2833,10 +2833,11 @@
 
 (defn- task-post-outline!
   "createTask's post-outline callback: before the extractor's call, the thread id, the flags (tied, final, mergeable or a false
-  if, detach, priority), __kmpc_omp_task_alloc, the detach event, the shareds copied, the priority stored, the dependences, the
+  if, detach, priority), __kmpc_omp_task_alloc, the affinity's registration (__kmpc_omp_reg_task_with_affinity), the detach
+  event, the shareds copied, the priority stored, the dependences, the
   if's blocks (__kmpc_omp_wait_deps, begin_if0, the outlined function called, complete_if0), __kmpc_omp_task(_with_deps); the
   call erased, the shareds loaded in the task's entry, the modeling instructions erased."
-  [{:keys [outer-fn ident tied? final if-cond deps mergeable? event priority task-alloca to-be-deleted]} nf {:keys [call call-block]}]
+  [{:keys [outer-fn ident tied? final if-cond deps mergeable? event priority affinity task-alloca to-be-deleted]} nf {:keys [call call-block]}]
   (let [call-args (vec (butlast (:operands (cfg/inst-info (cfg/record-of call-block (:id call))))))
         shareds? (> (count call-args) 1)]
   (binding [l/*fn* outer-fn]
@@ -2857,6 +2858,8 @@
           shareds-size (ir/c-int 'i64 (if sarg (ir/alloc-size (:t (:alloca sarg-rec))) 0))
           fname (:name @nf)
           td (runtime-call! "__kmpc_omp_task_alloc" [ident tid flags task-size shareds-size (ir/c-global 'ptr fname)] nil)]
+      (when affinity
+        (runtime-call! "__kmpc_omp_reg_task_with_affinity" [ident tid td (:count affinity) (:info affinity)] nil))
       (when event
         (let [ev (runtime-call! "__kmpc_task_allow_completion_event" [ident tid td] nil)
               _ (when-not (= 'ptr (:t event)) (orefuse "a detach event handle in another address space (an addrspacecast)"))
@@ -2908,7 +2911,7 @@
   them), the body by `body-gen` (alloca point, code point, the exit block), the thread id's modeling value global.tid (an alloca
   and its load at the alloca point, its use in task.alloca) excluded from the shareds, the region registered for finalize()
   with the post-outline callback. The point at task.exit's start."
-  [{:keys [alloca-ip body-gen tied? final if-cond deps mergeable? event priority]}]
+  [{:keys [alloca-ip body-gen tied? final if-cond deps mergeable? event priority affinity]}]
   (when (target-device?) (orefuse "createTask on the target device"))
   (let [outer-fn l/*fn*
         ident (ident! (srcloc!) 0 0)
@@ -2925,7 +2928,7 @@
         use (bin! 'add val (ir/c-int 'i32 10) nil [])
         oi {:outer-fn outer-fn :outer-alloc-bb (first alloca-ip) :entry talloca :exit exit :exclude [val]
             :ident ident :tied? tied? :final final :if-cond if-cond :deps deps :mergeable? mergeable? :event event
-            :priority priority :task-alloca talloca :to-be-deleted [addr val use]}]
+            :priority priority :affinity affinity :task-alloca talloca :to-be-deleted [addr val use]}]
     (add-outline! (assoc oi :post-outline (fn [nf x] (task-post-outline! oi nf x))))
     (cfg/restore-ip! [exit (cfg/first-id exit)])
     (cfg/ip)))
