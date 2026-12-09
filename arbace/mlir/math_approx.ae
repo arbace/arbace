@@ -1,0 +1,693 @@
+(ns arbace.mlir.math-approx
+  "MLIR's polynomial approximations of the math dialect (mlir/lib/Dialect/Math/Transforms/PolynomialApproximation.cpp at
+  llvmorg-23.1.5; queue 633, D-math), as the test pass -test-math-polynomial-approximation runs them
+  (mlir/test/lib/Dialect/Math/TestPolynomialApproximation.cpp: populateMathPolynomialApproximationPatterns with
+  enable-avx2 false by default, applyPatternsGreedily with the default config): ReuseF32Expansion first, then the
+  approximations, each pattern ported line for line, building the same operations in the same order with the same
+  constants, bit for bit. The C++ constants' conversions are kept: a `float` literal rounded once from its decimal (or
+  hexadecimal) text, a `double` literal rounded to double then to float (f32Cst's parameter is a float), a `long double`
+  one (LN2_VALUE, LOG2E_VALUE, TWO_OVER_PI, PI_OVER_2) checked to round alike through x87's 80 bits, binary128 and double
+  (else refused: the host decides), floatCst's float widened to its element type (getFloatAttr(Type, double)). Where C++
+  leaves the order of a call's arguments to the compiler, clang's left to right is taken (the pin's builds are clang's).
+
+  Also the shared builders of the math passes (arbace.mlir.math-expand uses them)."
+  (:require [arbace.mlir.greedy :as g]
+            [arbace.mlir.fold :as fo]
+            [arbace.repr.mlir.apfloat :as ap])
+  (:import [java.math BigInteger]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *broken*
+  "Negative controls: :mute-erf (ErfPolynomialApproximation never matches), :f32-expansion-last (the approximations
+  added before ReuseF32Expansion)."
+  #{})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; C's constants
+
+(defn- strip-f ^String [^String s] (if (or (.endsWith s "f") (.endsWith s "F") (.endsWith s "L")) (subs s 0 (dec (count s))) s))
+
+(defn- hex-float-bits
+  "A C hexadecimal floating literal (`-0x1.a4a000p-12`) rounded to the semantics of `t`."
+  ^BigInteger [t ^String text]
+  (let [[_ sign ip fp ex] (re-matches #"([-+]?)0[xX]([0-9a-fA-F]*)\.?([0-9a-fA-F]*)[pP]([-+]?[0-9]+)" text)
+        m (BigInteger. (str ip fp "0") 16)
+        e (- (Long/parseLong (if (.startsWith ^String ex "+") (subs ex 1) ex)) (* 4 (inc (count fp))))
+        neg (= sign "-")]
+    (if (zero? (.signum m))
+      (fo/fzero t neg)
+      (if (neg? e)
+        (ap/round-rational (ap/sem-of t) neg m (.shiftLeft BigInteger/ONE (int (- e))))
+        (ap/round-rational (ap/sem-of t) neg (.shiftLeft m (int e)) BigInteger/ONE)))))
+
+(defn- literal-bits
+  "The bits of a C literal's text in the semantics of `t` (decimal or hexadecimal), correctly rounded."
+  ^BigInteger [t ^String text]
+  (if (re-find #"0[xX]" text) (hex-float-bits t text) (ap/decimal-bits (ap/sem-of t) text)))
+
+(defn- conv ^BigInteger [from to bits] (if (= from to) bits (ap/convert-bits (ap/sem-of from) (ap/sem-of to) bits)))
+
+(defn- refuse-ld [s] (g/unported! (str "the long double literal " s " rounds to float differently on the hosts")))
+
+(defn c-float
+  "A C literal (or integer) as the `float` it is converted to: `1.5f` once from its text, `1.5` through double, `1.5L`
+  through long double (x87, binary128 and double agreeing), an integer exactly; :inf INFINITY."
+  ^BigInteger [x]
+  (cond
+    (= :inf x) (fo/finf 'f32 false)
+    (integer? x) (literal-bits 'f32 (str x))
+    :else
+    (let [^String s x]
+      (cond (re-find #"[fF]$" s) (literal-bits 'f32 (strip-f s))
+            (re-find #"L$" s) (let [t (strip-f s)
+                                    rs (map (fn [w] (conv w 'f32 (literal-bits w t))) '[f80 f128 f64])]
+                                (when-not (apply = rs) (refuse-ld s))
+                                (first rs))
+            :else (conv 'f64 'f32 (literal-bits 'f64 s))))))
+
+(def ^:private pi-d
+  "llvm::numbers::pi as a double (MathExtras.h)."
+  (literal-bits 'f64 "3.141592653589793238462643383279502884"))
+
+(defn- pi-over ^BigInteger [^long k] (conv 'f64 'f32 (fo/fdiv 'f64 pi-d (literal-bits 'f64 (str k)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; types and builders
+
+(defn T [v] (g/value-type v))
+(defn et [v] (fo/elem-type (T v)))
+(defn vshape "vectorShape: a vector type's shape (with its scalable dims as the type writes them), else nil." [t]
+  (when (and (seq? t) (= 'vector (first t))) (second t)))
+(defn btype "broadcast(Type, shape)." [t shape] (if shape (list 'vector shape t) t))
+
+(defn mk [b ^String nm opnds t & kv] (apply g/create1! b nm opnds t kv))
+(defn cst "arith::ConstantOp::create(attr)." [b a t] (mk b "arith.constant" [] t :props {:value a}))
+(defn bcast "broadcast(builder, value, shape)." [b v shape] (if shape (mk b "vector.broadcast" [v] (btype (T v) shape)) v))
+
+(defn f32-cst "f32Cst(builder, x): x converted to float as C does (c-float)." [b x] (cst b (fo/attr 'f32 (c-float x)) 'f32))
+(defn float-cst "floatCst(builder, float value, elementType): getFloatAttr(elementType, (double)value)." [b x t]
+  (cst b (fo/attr t (conv 'f32 t (c-float x))) t))
+(defn i32-cst [b ^long n] (cst b (fo/attr 'i32 (fo/mask (BigInteger/valueOf n) 32)) 'i32))
+(defn bool-cst [b v] (cst b (boolean v) 'i1))
+(defn f32-from-bits "f32FromBits: an i32 constant bitcast." [b ^long bits]
+  (mk b "arith.bitcast" [(i32-cst b (.intValue (Long/valueOf bits)))] 'f32))
+
+(defn addf [b x y] (mk b "arith.addf" [x y] (T x)))
+(defn subf [b x y] (mk b "arith.subf" [x y] (T x)))
+(defn mulf [b x y] (mk b "arith.mulf" [x y] (T x)))
+(defn divf [b x y] (mk b "arith.divf" [x y] (T x)))
+(defn negf [b x] (mk b "arith.negf" [x] (T x)))
+(defn fma [b x y z] (mk b "math.fma" [x y z] (T x)))
+(defn unary [b ^String nm x] (mk b nm [x] (T x)))
+(defn copysign [b x y] (mk b "math.copysign" [x y] (T x)))
+(defn cmpf [b ^long p x y] (mk b "arith.cmpf" [x y] (fo/with-elem (T x) 'i1) :props {:predicate (list 'int p 'i64)}))
+(defn cmpi [b ^long p x y] (mk b "arith.cmpi" [x y] (fo/with-elem (T x) 'i1) :props {:predicate (list 'int p 'i64)}))
+(defn select [b c x y] (mk b "arith.select" [c x y] (T x)))
+(defn ibin [b ^String nm x y] (mk b nm [x y] (T x)))
+(defn castop [b ^String nm t x] (mk b nm [x] t))
+
+(def OEQ 1) (def OGT 2) (def OGE 3) (def OLT 4) (def UEQ 8) (def UGT 9) (def UGE 10) (def ULT 11) (def ULE 12)
+
+(defn- vmin "min(builder, value, bound)." [b v bound] (select b (cmpf b ULT v bound) v bound))
+(defn- vmax "max(builder, value, bound)." [b v bound] (select b (cmpf b UGT v bound) v bound))
+(defn- clamp [b v lo hi] (vmax b (vmin b v hi) lo))
+
+(defn- frexp
+  "frexp(builder, arg, isPositive): [normalized fraction, exponent]."
+  [b arg positive?]
+  (let [shape (vshape (T arg)) bc #(bcast b % shape)
+        i32v (btype 'i32 shape) f32v (btype 'f32 shape)
+        cst126f (f32-cst b "126.0f") cst-half (f32-cst b "0.5f")
+        cst-inv-mant-mask (f32-from-bits b (bit-and (bit-not 0x7f800000) 0xffffffff))
+        i32-half (castop b "arith.bitcast" 'i32 cst-half)
+        i32-inv-mant-mask (castop b "arith.bitcast" 'i32 cst-inv-mant-mask)
+        i32-arg (castop b "arith.bitcast" i32v arg)
+        tmp0 (ibin b "arith.andi" i32-arg (bc i32-inv-mant-mask))
+        tmp1 (ibin b "arith.ori" tmp0 (bc i32-half))
+        normalized (castop b "arith.bitcast" f32v tmp1)
+        arg0 (if positive? arg (unary b "math.absf" arg))
+        x (castop b "arith.bitcast" i32v arg0)
+        biased-bits (ibin b "arith.shrui" x (bc (i32-cst b 23)))
+        biased (castop b "arith.sitofp" f32v biased-bits)
+        exponent (subf b biased (bc cst126f))]
+    [normalized exponent]))
+
+(defn- exp2-i32 [b arg]
+  (let [shape (vshape (T arg)) bc #(bcast b % shape)
+        f32v (btype 'f32 shape)
+        loc (bc (i32-cst b 23)) bias (bc (i32-cst b 127))
+        biased (ibin b "arith.addi" arg bias)
+        v (ibin b "arith.shli" biased loc)]
+    (castop b "arith.bitcast" f32v v)))
+
+(defn- polynomial
+  "makePolynomialCalculation(builder, coeffs, x)."
+  [b coeffs x]
+  (let [n (count coeffs)]
+    (cond (zero? n) (bcast b (float-cst b "0.0f" (et x)) (vshape (T x)))
+          (= 1 n) (first coeffs)
+          :else (reduce (fn [res i] (fma b x res (nth coeffs i)))
+                        (fma b x (nth coeffs (dec n)) (nth coeffs (- n 2)))
+                        (range (- n 3) -1 -1)))))
+
+(defn- f32? [v] (= 'f32 (et v)))
+
+(defn insert-casts
+  "insertCasts<T>: an op of f16 or bf16 (every operand and result of one type) computed in f32 between extf and truncf."
+  [b op]
+  (let [orig (first (g/result-types op))
+        e (fo/elem-type orig)]
+    (cond
+      (some #(not= orig %) (rest (g/result-types op))) false
+      (some #(not= orig (T %)) (g/operands op)) false
+      (or (= 'f32 e) (> (fo/width e) 32)) false
+      :else
+      (let [nt (cond (fo/shaped? orig) (fo/with-elem orig 'f32) (fo/float-type? orig) 'f32 :else nil)]
+        (if-not nt
+          false
+          (let [opnds (mapv #(castop b "arith.extf" nt %) (vec (g/operands op)))
+                r (mk b (g/op-name op) opnds nt :props (g/props op) :attrs (g/attrs op))
+                t (castop b "arith.truncf" orig r)]
+            (g/replace-op! b op [t])
+            true))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the approximations
+
+(defn- atan-approx [b op]
+  (let [operand (g/operand op 0)]
+    (if-not (f32? operand)
+      false
+      (let [shape (vshape (T operand)) bc #(bcast b % shape)
+            abs (unary b "math.absf" operand)
+            one (bcast b (f32-cst b "1.0") shape)
+            two-thirds (bcast b (f32-cst b "0.66") shape)
+            cmp2 (cmpf b OGT abs two-thirds)
+            addone (addf b abs one) subone (subf b abs one)
+            xnum (select b cmp2 subone abs) xden (select b cmp2 addone one)
+            tan3pio8 (bc (f32-cst b "2.41421356237309504880"))
+            cmp1 (cmpf b OGT abs tan3pio8)
+            xnum (select b cmp1 one xnum) xden (select b cmp1 abs xden)
+            x (divf b xnum xden) xx (mulf b x x)
+            [p0 p1 p2 p3 p4] (mapv #(bc (f32-cst b %)) ["-8.750608600031904122785e-01" "-1.615753718733365076637e+01"
+                                                        "-7.500855792314704667340e+01" "-1.228866684490136173410e+02"
+                                                        "-6.485021904942025371773e+01"])
+            [q0 q1 q2 q3 q4] (mapv #(bc (f32-cst b %)) ["+2.485846490142306297962e+01" "+1.650270098316988542046e+02"
+                                                        "+4.328810604912902668951e+02" "+4.853903996359136964868e+02"
+                                                        "+1.945506571482613964425e+02"])
+            n (reduce #(fma b xx %1 %2) p0 [p1 p2 p3 p4])
+            n (mulf b n xx)
+            d (reduce #(fma b xx %1 %2) q0 [q1 q2 q3 q4])
+            ans0 (divf b n d)
+            ans0 (fma b ans0 x x)
+            mpi4 (bc (cst b (fo/attr 'f32 (pi-over 4)) 'f32))
+            ans2 (addf b mpi4 ans0)
+            ans (select b cmp2 ans2 ans0)
+            mpi2 (bc (cst b (fo/attr 'f32 (pi-over 2)) 'f32))
+            ans1 (subf b mpi2 ans0)
+            ans (select b cmp1 ans1 ans)]
+        (g/replace-op! b op [(copysign b ans operand)])
+        true))))
+
+(defn- atan2-approx [b op]
+  (let [y (g/operand op 0) x (g/operand op 1)]
+    (if-not (f32? x)
+      false
+      (let [shape (vshape (T (g/result op 0)))
+            div (divf b y x)
+            atan (unary b "math.atan" div)
+            zero (bcast b (f32-cst b "0.0f") shape)
+            pi (bcast b (f32-cst b "3.14159265359f") shape)
+            add-pi (addf b atan pi) sub-pi (subf b atan pi)
+            atan-gt (cmpf b OGT atan zero)
+            flipped (select b atan-gt sub-pi add-pi)
+            x-gt (cmpf b OGT x zero)
+            result (select b x-gt atan flipped)
+            x-zero (cmpf b OEQ x zero)
+            y-gt (cmpf b OGT y zero)
+            half-pi? (ibin b "arith.andi" x-zero y-gt)
+            half-pi (bcast b (f32-cst b "1.57079632679f") shape)
+            result (select b half-pi? half-pi result)
+            y-lt (cmpf b OLT y zero)
+            neg-half-pi? (ibin b "arith.andi" x-zero y-lt)
+            neg-half-pi (bcast b (f32-cst b "-1.57079632679f") shape)
+            result (select b neg-half-pi? neg-half-pi result)
+            y-zero (cmpf b OEQ y zero)
+            nan? (ibin b "arith.andi" x-zero y-zero)
+            cst-nan (bcast b (f32-from-bits b 0x7fc00000) shape)
+            result (select b nan? cst-nan result)]
+        (g/replace-op! b op [result])
+        true))))
+
+(defn- tanh-approx [b op]
+  (let [operand (g/operand op 0)]
+    (if-not (f32? operand)
+      false
+      (let [shape (vshape (T operand)) bc #(bcast b % shape) c #(bc (f32-cst b %))
+            minus-clamp (c "-7.99881172180175781f") plus-clamp (c "7.99881172180175781f")
+            x (clamp b operand minus-clamp plus-clamp)
+            tiny (c "0.0004f")
+            tiny-mask (cmpf b OLT (unary b "math.absf" operand) tiny)
+            [a1 a3 a5 a7 a9 a11 a13] (mapv c ["4.89352455891786e-03f" "6.37261928875436e-04f" "1.48572235717979e-05f"
+                                              "5.12229709037114e-08f" "-8.60467152213735e-11f" "2.00018790482477e-13f"
+                                              "-2.76076847742355e-16f"])
+            [b0 b2 b4 b6] (mapv c ["4.89352518554385e-03f" "2.26843463243900e-03f" "1.18534705686654e-04f"
+                                   "1.19825839466702e-06f"])
+            x2 (mulf b x x)
+            p (fma b x2 a13 a11)
+            p (reduce #(fma b x2 %1 %2) p [a9 a7 a5 a3 a1])
+            p (mulf b x p)
+            q (fma b x2 b6 b4)
+            q (reduce #(fma b x2 %1 %2) q [b2 b0])
+            res (select b tiny-mask x (divf b p q))]
+        (g/replace-op! b op [res])
+        true))))
+
+(def ^:private LN2 "0.693147180559945309417232121458176568075500134360255254120680009493393621L")
+(def ^:private LOG2E "1.442695040888963407359924681001892137426645954152985934135449406931109219L")
+
+(defn- log-approx
+  "LogApproximationBase::logMatchAndRewrite."
+  [base2?]
+  (fn [b op]
+    (let [operand (g/operand op 0)]
+      (if-not (f32? operand)
+        false
+        (let [shape (vshape (T operand)) bc #(bcast b % shape) c #(bc (f32-cst b %))
+              cst-zero (c "0.0f") cst-one (c "1.0f") cst-neg-half (c "-0.5f")
+              cst-min-norm-pos (bc (f32-from-bits b 0x00800000))
+              cst-minus-inf (bc (f32-from-bits b 0xff800000))
+              cst-pos-inf (bc (f32-from-bits b 0x7f800000))
+              cst-nan (bc (f32-from-bits b 0x7fc00000))
+              sqrthf (c "0.707106781186547524f")
+              [p0 p1 p2 p3 p4 p5 p6 p7 p8] (mapv c ["7.0376836292E-2f" "-1.1514610310E-1f" "1.1676998740E-1f"
+                                                    "-1.2420140846E-1f" "+1.4249322787E-1f" "-1.6668057665E-1f"
+                                                    "+2.0000714765E-1f" "-2.4999993993E-1f" "+3.3333331174E-1f"])
+              x (vmax b operand cst-min-norm-pos)
+              [x e] (frexp b x true)
+              mask (cmpf b OLT x sqrthf)
+              tmp (select b mask x cst-zero)
+              x (subf b x cst-one)
+              e (subf b e (select b mask cst-one cst-zero))
+              x (addf b x tmp)
+              x2 (mulf b x x) x3 (mulf b x2 x)
+              y0 (fma b p0 x p1) y1 (fma b p3 x p4) y2 (fma b p6 x p7)
+              y0 (fma b y0 x p2) y1 (fma b y1 x p5) y2 (fma b y2 x p8)
+              y0 (fma b y0 x3 y1) y0 (fma b y0 x3 y2)
+              y0 (mulf b y0 x3)
+              y0 (fma b cst-neg-half x2 y0)
+              x (addf b x y0)
+              x (if base2?
+                  (fma b x (c LOG2E) e)
+                  (fma b e (c LN2) x))
+              invalid (cmpf b ULT operand cst-zero)
+              zero-mask (cmpf b OEQ operand cst-zero)
+              pos-inf-mask (cmpf b OEQ operand cst-pos-inf)
+              r (select b zero-mask cst-minus-inf (select b invalid cst-nan (select b pos-inf-mask cst-pos-inf x)))]
+          (g/replace-op! b op [r])
+          true)))))
+
+(defn- log1p-approx [b op]
+  (let [x (g/operand op 0)]
+    (if-not (f32? x)
+      false
+      (let [shape (vshape (T x))
+            cst-one (bcast b (f32-cst b "1.0f") shape)
+            u (addf b x cst-one)
+            u-small (cmpf b OEQ u cst-one)
+            log-u (unary b "math.log" u)
+            u-inf (cmpf b OEQ u log-u)
+            log-large (mulf b x (divf b log-u (subf b u cst-one)))
+            r (select b (ibin b "arith.ori" u-small u-inf) x log-large)]
+        (g/replace-op! b op [r])
+        true))))
+
+(defn- f16-or-f32? [v] (#{'f32 'f16} (et v)))
+
+(defn- asin-approx [b op]
+  (let [operand (g/operand op 0) e (et operand)]
+    (if-not (f16-or-f32? operand)
+      false
+      (let [shape (vshape (T operand)) fc #(bcast b (float-cst b % e) shape)
+            abso (unary b "math.absf" operand)
+            aa (mulf b operand operand)
+            opp (unary b "math.sqrt" (subf b (fc "1.0") aa))
+            gt (cmpf b OGT aa (fc "0.5"))
+            x (select b gt opp abso)
+            s (mulf b x x) q (mulf b s s)
+            r (fc "5.5579749017470502e-2")
+            t (fc "-6.2027913464120114e-2")
+            r (fma b r q (fc "5.4224464349245036e-2"))
+            t (fma b t q (fc "-1.1326992890324464e-2"))
+            r (fma b r q (fc "1.5268872539397656e-2"))
+            t (fma b t q (fc "1.0493798473372081e-2"))
+            r (fma b r q (fc "1.4106045900607047e-2"))
+            t (fma b t q (fc "1.7339776384962050e-2"))
+            r (fma b r q (fc "2.2372961589651054e-2"))
+            t (fma b t q (fc "3.0381912707941005e-2"))
+            r (fma b r q (fc "4.4642857881094775e-2"))
+            t (fma b t q (fc "7.4999999991367292e-2"))
+            r (fma b r s t)
+            r (fma b r s (fc "1.6666666666670193e-1"))
+            t (mulf b x s)
+            r (fma b r t x)
+            rsub (subf b (fc "1.57079632679") r)
+            r (select b gt rsub r)
+            r (copysign b r operand)]
+        (g/replace-op! b op [r])
+        true))))
+
+(defn- acos-approx [b op]
+  (let [operand (g/operand op 0) e (et operand)]
+    (if-not (f16-or-f32? operand)
+      false
+      (let [shape (vshape (T operand)) fc #(bcast b (float-cst b % e) shape)
+            neg-operand (negf b operand)
+            zero (fc "0.0") half (fc "0.5") neg-one (fc "-1.0")
+            sel-r (cmpf b OGT operand zero)
+            r (select b sel-r neg-operand operand)
+            chk (fc "-0.5625")
+            first-pred (cmpf b OGT r chk)
+            true-val (let [a (fc "9.3282184640716537e-1") c (fc "1.6839188885261840e+0")]
+                       (fma b a c (unary b "math.asin" r)))
+            false-val (unary b "math.sqrt" (fma b half r half))
+            false-val (unary b "math.asin" false-val)
+            false-val (mulf b (fc "2.0") false-val)
+            r (select b first-pred true-val false-val)
+            gt-neg-one (cmpf b OGE operand neg-one)
+            lt-zero (cmpf b OLT operand zero)
+            between (ibin b "arith.andi" gt-neg-one lt-zero)
+            true-val (let [a (fc "1.8656436928143307e+0") c (fc "1.6839188885261840e+0")]
+                       (fma b a c (negf b r)))
+            final (select b between true-val r)]
+        (g/replace-op! b op [final])
+        true))))
+
+(def ^:private erf-pp
+  [["+0.00000000000000000e+00f" "+1.12837916222975858e+00f" "-5.23018562988006470e-01f" "+2.09741709609267072e-01f" "+2.58146801602987875e-02f"]
+   ["+0.00000000000000000e+00f" "+1.12750687816789140e+00f" "-3.64721408487825775e-01f" "+1.18407396425136952e-01f" "+3.70645533056476558e-02f"]
+   ["-3.30093071049483172e-03f" "+3.51961938357697011e-03f" "-1.41373622814988039e-03f" "+2.53447094961941348e-04f" "-1.71048029455037401e-05f"]])
+
+(def ^:private erf-qq
+  [["+1.000000000000000000e+00f" "-4.635138185962547255e-01f" "+5.192301327279782447e-01f" "-1.318089722204810087e-01f" "+7.397964654672315005e-02f"]
+   ["+1.00000000000000000e+00f" "-3.27607011824493086e-01f" "+4.48369090658821977e-01f" "-8.83462621207857930e-02f" "+5.72442770283176093e-02f"]
+   ["+1.00000000000000000e+00f" "-2.06069165953913769e+00f" "+1.62705939945477759e+00f" "-5.83389859211130017e-01f" "+8.21908939856640930e-02f"]])
+
+(defn- erf-approx [b op]
+  (let [operand (g/operand op 0) e (et operand)]
+    (if (or (not (f16-or-f32? operand)) (contains? *broken* :mute-erf))
+      false
+      (let [shape (vshape (T operand)) fc #(bcast b (float-cst b % e) shape)
+            zero (fc 0) one (fc 1)
+            pp (mapv #(mapv fc %) erf-pp)
+            qq (mapv #(mapv fc %) erf-qq)
+            offsets (mapv fc ["0.0f" "0.0f" "1.0f"])
+            bounds (mapv fc ["0.8f" "2.0f" "3.75f"])
+            neg? (cmpf b OLT operand zero)
+            neg-arg (negf b operand)
+            x (select b neg? neg-arg operand)
+            [p q offset]
+            (reduce (fn [[p q offset] j]
+                      (let [lt (cmpf b OLT x (bounds j))
+                            [p q] (reduce (fn [[p q] i]
+                                            (let [pi (select b lt (p i) ((pp (inc j)) i))
+                                                  qi (select b lt (q i) ((qq (inc j)) i))]
+                                              [(assoc p i pi) (assoc q i qi)]))
+                                          [p q] (range 5))]
+                        [p q (select b lt offset (offsets (inc j)))]))
+                    [(pp 0) (qq 0) (offsets 0)] (range 2))
+            last-lt (cmpf b ULT x (bounds 2))
+            p-poly (polynomial b p x)
+            q-poly (polynomial b q x)
+            rational (divf b p-poly q-poly)
+            formula (addf b offset rational)
+            formula (select b last-lt formula one)
+            neg-formula (negf b formula)
+            res (select b neg? neg-formula formula)]
+        (g/replace-op! b op [res])
+        true))))
+
+(defn- erfc-approx [b op]
+  (let [x (g/operand op 0) e (et x)]
+    (if-not (= 'f32 e)
+      false
+      (let [shape (vshape (T x)) bc #(bcast b % shape) fc #(bc (float-cst b % e))
+            true-value (bc (bool-cst b true))
+            zero (fc "0.0f") one (fc "1.0f") onehalf (fc "0.5f") neg4 (fc "-4.0f") neg2 (fc "-2.0f") pos2 (fc "2.0f")
+            pos-inf (fc :inf) clamp-val (fc "10.0546875f")
+            a (unary b "math.absf" x)
+            p (addf b a pos2)
+            r (divf b one p)
+            q (fma b neg4 r one)
+            t (fma b (addf b q one) neg2 a)
+            e2 (fma b (negf b a) q t)
+            q (fma b r e2 q)
+            p (fc "-0x1.a4a000p-12f")
+            c1 (fc "-0x1.42a260p-10f")
+            p (fma b p q c1)
+            p (reduce (fn [p lit] (let [c (fc lit)] (fma b p q c)))
+                      p ["0x1.585714p-10f" "0x1.1adcc4p-07f" "-0x1.081b82p-07f" "-0x1.bc0b6ap-05f" "0x1.4ffc46p-03f"
+                         "-0x1.540840p-03f" "-0x1.7bf616p-04f" "0x1.1ba03ap-02f"])
+            d (fma b pos2 a one)
+            r (divf b one d)
+            q (fma b p r r)
+            negfa (negf b a)
+            fmaqah (fma b q negfa onehalf)
+            psubq (subf b p q)
+            e2 (fma b fmaqah pos2 psubq)
+            r (fma b e2 r q)
+            s (mulf b a a)
+            e2 (unary b "math.exp" (negf b s))
+            t (fma b (negf b a) a s)
+            r (fma b r e2 (mulf b (mulf b r e2) t))
+            not-lt-inf (ibin b "arith.xori" (cmpf b OLT a pos-inf) true-value)
+            r (select b not-lt-inf (addf b x x) r)
+            gt-clamp (cmpf b OGT a clamp-val)
+            r (select b gt-clamp zero r)
+            negative (cmpf b OLT x zero)
+            r (select b negative (subf b pos2 r) r)]
+        (g/replace-op! b op [r])
+        true))))
+
+(defn- clamp-with-normals
+  "clampWithNormals(builder, shape, value, lowerBound, upperBound) (float bounds)."
+  [b shape v lo hi]
+  (let [sel (fn [p v bound] (select b (cmpf b p v bound) v bound))
+        v (sel UGE v (bcast b (f32-cst b lo) shape))
+        v (sel ULE v (bcast b (f32-cst b hi) shape))]
+    v))
+
+(defn- exp-approx [b op]
+  (let [shape (vshape (T (g/operand op 0)))]
+    (if-not (= 'f32 (fo/elem-type (T (g/result op 0))))
+      false
+      (let [c #(bcast b (f32-cst b %) shape)
+            cst-half (c "0.5f") cst-one (c "1.0f") log2ef (c "1.44269504088896341f")
+            c1 (c "-0.693359375f") c2 (c "2.12194440e-4f")
+            [p0 p1 p2 p3 p4 p5] (mapv c ["1.9875691500E-4f" "1.3981999507E-3f" "8.3334519073E-3f" "4.1665795894E-2f"
+                                         "1.6666665459E-1f" "5.0000001201E-1f"])
+            x (g/operand op 0)
+            x (clamp-with-normals b shape x "-87.8f" "88.8f")
+            n (unary b "math.floor" (fma b x log2ef cst-half))
+            n (clamp-with-normals b shape n "-127.0f" "127.0f")
+            x (fma b c1 n x)
+            x (fma b c2 n x)
+            z (fma b x p0 p1)
+            z (reduce #(fma b %1 x %2) z [p2 p3 p4 p5])
+            z (fma b z (mulf b x x) x)
+            z (addf b cst-one z)
+            n-i32 (castop b "arith.fptosi" (btype 'i32 shape) n)
+            pow2 (exp2-i32 b n-i32)
+            ret (mulf b z pow2)]
+        (g/replace-op! b op [ret])
+        true))))
+
+(defn- expm1-approx [b op]
+  (let [x (g/operand op 0)]
+    (if-not (f32? x)
+      false
+      (let [shape (vshape (T x))
+            cst-one (bcast b (f32-cst b "1.0f") shape)
+            cst-neg-one (bcast b (f32-cst b "-1.0f") shape)
+            u (unary b "math.exp" x)
+            u-eq-one-or-nan (cmpf b UEQ u cst-one)
+            u-minus-one (subf b u cst-one)
+            u-minus-one-eq-neg-one (cmpf b OEQ u-minus-one cst-neg-one)
+            log-u (unary b "math.log" u)
+            inf? (cmpf b OEQ log-u u)
+            expm1 (mulf b u-minus-one (divf b x log-u))
+            expm1 (select b inf? u expm1)
+            r (select b u-eq-one-or-nan x (select b u-minus-one-eq-neg-one cst-neg-one expm1))]
+        (g/replace-op! b op [r])
+        true))))
+
+(def ^:private TWO-OVER-PI "0.6366197723675813430755350534900574481378385829618257949906693762L")
+(def ^:private PI-OVER-2 "1.5707963267948966192313216916397514420985846996875529104874722961L")
+
+(defn- sin-cos-approx
+  "SinAndCosApproximation<isSine, OpTy>."
+  [sine?]
+  (fn [b op]
+    (let [x (g/operand op 0)]
+      (if-not (f32? x)
+        false
+        (let [shape (vshape (T x)) bc #(bcast b % shape) c #(bc (f32-cst b %))
+              i32v (btype 'i32 shape)
+              modulo4 (fn [a] (ibin b "arith.andi" a (bc (i32-cst b 3))))
+              eq (fn [a v] (cmpi b 0 a v))
+              two-over-pi (c TWO-OVER-PI) pi-over-two (c PI-OVER-2)
+              k (unary b "math.floor" (mulf b x two-over-pi))
+              y (subf b x (mulf b k pi-over-two))
+              cst-one (c "1.0") cst-neg-one (c "-1.0")
+              [sc2 sc4 sc6 sc8 sc10] (mapv c ["-0.16666667163372039794921875f" "8.333347737789154052734375e-3f"
+                                              "-1.9842604524455964565277099609375e-4f"
+                                              "2.760012648650445044040679931640625e-6f"
+                                              "-2.50293279435709337121807038784027099609375e-8f"])
+              [cc2 cc4 cc6 cc8 cc10] (mapv c ["-0.5f" "4.166664183139801025390625e-2f"
+                                              "-1.388833043165504932403564453125e-3f"
+                                              "2.47562347794882953166961669921875e-5f"
+                                              "-2.59630184018533327616751194000244140625e-7f"])
+              k-mod4 (modulo4 (castop b "arith.fptosi" i32v k))
+              kr0 (eq k-mod4 (bc (i32-cst b 0))) kr1 (eq k-mod4 (bc (i32-cst b 1)))
+              kr2 (eq k-mod4 (bc (i32-cst b 2))) kr3 (eq k-mod4 (bc (i32-cst b 3)))
+              sinuse-cos (if sine? (ibin b "arith.ori" kr1 kr3) (ibin b "arith.ori" kr0 kr2))
+              negative-range (if sine? (cmpi b 4 k-mod4 (bc (i32-cst b 1))) (ibin b "arith.ori" kr1 kr2))
+              y2 (mulf b y y)
+              base (select b sinuse-cos cst-one y)
+              c2 (select b sinuse-cos cc2 sc2) c4 (select b sinuse-cos cc4 sc4) c6 (select b sinuse-cos cc6 sc6)
+              c8 (select b sinuse-cos cc8 sc8) c10 (select b sinuse-cos cc10 sc10)
+              v1 (fma b y2 c10 c8) v2 (fma b y2 v1 c6) v3 (fma b y2 v2 c4) v4 (fma b y2 v3 c2)
+              v5 (fma b y2 v4 cst-one)
+              v6 (mulf b base v5)
+              r (select b negative-range (mulf b cst-neg-one v6) v6)]
+          (g/replace-op! b op [r])
+          true)))))
+
+(defn- cbrt-approx [b op]
+  (let [operand (g/operand op 0)]
+    (if-not (f32? operand)
+      false
+      (let [shape (vshape (T operand))
+            float-ty (btype 'f32 shape) int-ty (btype 'i32 shape)
+            bconst (fn [a t] (bcast b (cst b a t) shape))
+            int-two (bconst (fo/attr 'i32 (BigInteger/valueOf 2)) 'i32)
+            int-four (bconst (fo/attr 'i32 (BigInteger/valueOf 4)) 'i32)
+            int-eight (bconst (fo/attr 'i32 (BigInteger/valueOf 8)) 'i32)
+            int-magic (bconst (fo/attr 'i32 (BigInteger/valueOf 0x2a5137a0)) 'i32)
+            fp-third (bconst (fo/attr 'f32 (c-float "0.33333333f")) 'f32)
+            fp-two (bconst (fo/attr 'f32 (c-float "2.0f")) 'f32)
+            fp-zero (bconst (fo/attr 'f32 (c-float "0.0f")) 'f32)
+            abs-value (unary b "math.absf" operand)
+            iv (castop b "arith.bitcast" int-ty abs-value)
+            d4 (ibin b "arith.shrsi" iv int-two)
+            d16 (ibin b "arith.shrsi" iv int-four)
+            iv (ibin b "arith.addi" d4 d16)
+            d16 (ibin b "arith.shrsi" iv int-four)
+            iv (ibin b "arith.addi" iv d16)
+            d256 (ibin b "arith.shrsi" iv int-eight)
+            iv (ibin b "arith.addi" iv d256)
+            iv (ibin b "arith.addi" iv int-magic)
+            fv (castop b "arith.bitcast" float-ty iv)
+            step (fn [fv]
+                   (let [sq (mulf b fv fv) m2 (mulf b fv fp-two) ds (divf b abs-value sq)
+                         fv (addf b m2 ds)]
+                     (mulf b fv fp-third)))
+            fv (step (step fv))
+            is-zero (cmpf b OEQ abs-value fp-zero)
+            fv (select b is-zero fp-zero fv)
+            fv (copysign b fv operand)]
+        (g/replace-op! b op [fv])
+        true))))
+
+(defn- delinearize [^long i strides] (first (reduce (fn [[acc r] s] [(conj acc (quot r s)) (rem r s)]) [[] i] strides)))
+
+(defn- multidim
+  "handleMultidimensionalVectors(builder, operands, vectorWidth, compute)."
+  [b operands ^long width compute]
+  (let [it (T (first operands)) in-shape (vec (second it))]
+    (if (= in-shape [width])
+      (compute operands)
+      (let [inner (peek in-shape) expansion (quot inner width)
+            expanded (if (> expansion 1) (conj (vec (butlast in-shape)) expansion width) in-shape)
+            ops (if (> expansion 1)
+                  (mapv #(castop b "vector.shape_cast" (list 'vector expanded (et %)) %) operands)
+                  (vec operands))
+            dims (vec (butlast expanded))
+            max-index (reduce * 1 dims)
+            strides (vec (reverse (reductions * 1 (reverse (rest dims)))))
+            results (mapv (fn [i]
+                            (let [pos (delinearize i strides)
+                                  ex (mapv #(mk b "vector.extract" [%] (list 'vector [width] (et %))
+                                                :props {:static_position (list 'array 'i64 pos)})
+                                           ops)]
+                              (compute ex)))
+                          (range max-index))
+            ret (et (first results))
+            rt (list 'vector expanded ret)
+            result (cst b (fo/dense-attr rt [BigInteger/ZERO]) rt)
+            result (reduce (fn [acc i] (mk b "vector.insert" [(results i) acc] rt
+                                           :props {:static_position (list 'array 'i64 (delinearize i strides))}))
+                           result (range max-index))]
+        (castop b "vector.shape_cast" (list 'vector in-shape ret) result)))))
+
+(defn- rsqrt-approx [b op]
+  (let [x (g/operand op 0) shape (vshape (T x))]
+    (if (or (not (f32? x)) (empty? shape) (not (integer? (peek (vec shape)))) (not (zero? (rem (long (peek (vec shape))) 8))))
+      false
+      (let [bc #(bcast b % shape)
+            cst-pos-inf (bc (f32-from-bits b 0x7f800000))
+            cst-one-point-five (bc (f32-cst b "1.5f"))
+            cst-neg-half (bc (f32-cst b "-0.5f"))
+            cst-min-norm-pos (bc (f32-from-bits b 0x00800000))
+            neg-half (mulf b x cst-neg-half)
+            lt-min (cmpf b OLT x cst-min-norm-pos)
+            inf-mask (cmpf b OEQ x cst-pos-inf)
+            not-normal-finite (ibin b "arith.ori" lt-min inf-mask)
+            y-approx (multidim b (vec (g/operands op)) 8 (fn [ops] (mk b "x86.avx.rsqrt" ops (T (first ops)))))
+            inner (mulf b neg-half y-approx)
+            f (fma b y-approx inner cst-one-point-five)
+            y-newton (mulf b y-approx f)
+            res (select b not-normal-finite y-approx y-newton)]
+        (g/replace-op! b op [res])
+        true))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the pattern sets
+
+(def ^:private f32-expansion-order
+  "populateMathF32ExpansionPatterns' order (the predicate filters it)."
+  ["math.acos" "math.acosh" "math.asin" "math.asinh" "math.atan" "math.atan2" "math.atanh" "math.cbrt" "math.cos" "math.cosh"
+   "math.erf" "math.erfc" "math.exp" "math.exp2" "math.expm1" "math.log" "math.log10" "math.log1p" "math.log2" "math.powf"
+   "math.rsqrt" "math.sin" "math.sinh" "math.sqrt" "math.tan" "math.tanh"])
+
+(def ^:private approximations
+  "populateMathPolynomialApproximationPatterns(patterns, predicate)'s order."
+  [["math.acos" "AcosPolynomialApproximation" acos-approx] ["math.asin" "AsinPolynomialApproximation" asin-approx]
+   ["math.atan" "AtanApproximation" atan-approx] ["math.atan2" "Atan2Approximation" atan2-approx]
+   ["math.cbrt" "CbrtApproximation" cbrt-approx] ["math.cos" "SinAndCosApproximation<false>" (sin-cos-approx false)]
+   ["math.erf" "ErfPolynomialApproximation" erf-approx] ["math.erfc" "ErfcPolynomialApproximation" erfc-approx]
+   ["math.exp" "ExpApproximation" exp-approx] ["math.expm1" "ExpM1Approximation" expm1-approx]
+   ["math.log" "LogApproximation" (log-approx false)] ["math.log2" "Log2Approximation" (log-approx true)]
+   ["math.log1p" "Log1pApproximation" log1p-approx] ["math.rsqrt" "RsqrtApproximation" rsqrt-approx]
+   ["math.sin" "SinAndCosApproximation<true>" (sin-cos-approx true)] ["math.tanh" "TanhApproximation" tanh-approx]])
+
+(def ^:private default-names
+  #{"math.atan" "math.atan2" "math.tanh" "math.log" "math.log2" "math.log1p" "math.erf" "math.erfc" "math.exp"
+    "math.expm1" "math.cbrt" "math.sin" "math.cos"})
+
+(defn patterns
+  "populateMathPolynomialApproximationPatterns(patterns, options) (PolynomialApproximation.cpp:1840-1880)."
+  [{:keys [enable-avx2]}]
+  (let [f32 (fn [pred] (for [n f32-expansion-order :when (pred n)]
+                         {:root n :name (str "ReuseF32Expansion<" n ">") :rewrite insert-casts}))
+        apx (fn [pred] (for [[n nm f] approximations :when (pred n)] {:root n :name nm :rewrite f}))
+        sets [(f32 default-names) (apx (conj default-names "math.asin" "math.acos"))]
+        sets (if (contains? *broken* :f32-expansion-last) (reverse sets) sets)
+        avx (when enable-avx2 [(f32 #{"math.rsqrt"}) (apx #{"math.rsqrt"})])]
+    (vec (apply concat (concat sets avx)))))
+
+(defn run
+  "The test pass on the section's forms: the root's regions rewritten greedily."
+  [forms opts]
+  (g/on-forms forms (fn [root] (g/apply-patterns-greedily! root (fo/config (patterns opts))))))
