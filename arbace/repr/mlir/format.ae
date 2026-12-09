@@ -310,16 +310,24 @@
 
 (defn- first-seen [^java.util.HashSet s ^long n] (first (filter #(.contains s %) (range n))))
 
+(defn- code-text
+  "A transformer's text as tablegen-strings gives a code block's: its lines trimmed and joined (a one-line string trimmed)."
+  ^String [^String s]
+  (apply str (map #(.trim ^String %) (.split s "\n"))))
+
 (defn- type-resolvers
-  ";; OpFormatParser::verify's trait loop: name -> resolver ({:var|:attr ... :tf TRANSFORMER})."
+  ";; OpFormatParser::verify's trait loop: name -> resolver ({:var|:attr ... :tf TRANSFORMER}). A trait of the three families
+  is known by the fields mlir/ods.edn gives it as isSubClassOf finds them (AllTypesMatch's :values, TypesMatchWith's :lhs :rhs
+  :transformer, ShapedTypeMatchesElementCountAndTypes's :shaped :elements; queue 633, D: a subclass such as ArmSME's
+  HasMatchingMaskTypeConstraint or SPIR-V's PointeeTypeMatchTrait was missed when read from the def's name)."
   [fs]
   (let [def (fget fs :def) m (HashMap.)
         ops (:operands def) rs (:results def)]
     (doseq [t (:traits def)]
       (let [d (trait-def t)]
         (cond
-          (.startsWith d "AllTypesMatch<")
-          (let [vs (tablegen-strings d)]
+          (:values t)
+          (let [vs (:values t)]
             (doseq [[i v] (map-indexed vector vs)]
               (when-let [arg (find-seen-arg fs v)]
                 (doseq [[j w] (map-indexed vector vs) :when (not= i j)] (.put m w arg)))))
@@ -334,12 +342,10 @@
               (doseq [[i o] (map-indexed vector ops) :when (not (.contains ^java.util.HashSet so i))] (.put m (:name o) res))
               (when incl
                 (doseq [[i r] (map-indexed vector rs) :when (not (.contains ^java.util.HashSet sr i))] (.put m (:name r) res)))))
-          (or (.startsWith d "TypesMatchWith<") (.startsWith d "OptionalTypesMatchWith<") (.startsWith d "RangedTypesMatchWith<"))
-          (let [[_ lhs rhs tf] (tablegen-strings d)]
-            (when-let [arg (find-seen-arg fs lhs)] (.put m rhs (assoc arg :tf tf))))
-          (.startsWith d "ShapedTypeMatchesElementCountAndTypes<")
-          (let [[shaped elements] (tablegen-strings d)]
-            (when-let [arg (find-seen-arg fs shaped)] (.put m elements (assoc arg :tf :shaped-elements))))
+          (:lhs t)
+          (when-let [arg (find-seen-arg fs (:lhs t))] (.put m (:rhs t) (assoc arg :tf (code-text (str (:transformer t))))))
+          (:shaped t)
+          (when-let [arg (find-seen-arg fs (:shaped t))] (.put m (:elements t) (assoc arg :tf :shaped-elements)))
           :else nil)))
     m))
 
@@ -659,11 +665,50 @@
       (let [v (asm/type-alias-value p (second t))] (if v (recur v (inc n)) t))
       t)))
 
+(def ^:private ^:dynamic *tf-parser*
+  "The op's parser while a transformer runs (apply-transformer), for a type a dialect type's text holds (its aliases)."
+  nil)
+
 (defn- apply-transformer
   "A TypesMatchWith transformer applied to `self` (a type, or a vector of types when its variable is variadic), the type
   aliases looked through; ::unknown when the engine does not know the C++."
   [p tf self]
-  (apply-transformer* tf (if (vector? self) (mapv #(resolve-alias p %) self) (resolve-alias p self))))
+  (binding [*tf-parser* p]
+    (apply-transformer* tf (if (vector? self) (mapv #(resolve-alias p %) self) (resolve-alias p self)))))
+
+(defn- vector-parts "A vector type's [dims elt] (a scalable dimension `[n]`), nil for another type." [t]
+  (when (and (seq? t) (= 'vector (first t)) (vector? (second t))) [(second t) (nth t 2)]))
+
+(defn- dim-size "VectorType::getDimSize: a dimension's size, a scalable one's base size." [d] (if (vector? d) (first d) d))
+
+(defn- dialect-type-param
+  "The text of a dialect type's parameter, as its printer writes `!DIALECT.MNEMONIC<P, ...>`: the `n`th parameter at the top
+  level (commas inside <>, (), [] and {} kept), read as a type in the op's context; nil when `t` is not that type or the text
+  does not read."
+  [t ^String dialect ^String mnemonic n]
+  (let [s (pr/type-str t) pre (str "!" dialect "." mnemonic "<")]
+    (when (and (.startsWith s pre) (.endsWith s ">"))
+      (let [body (subs s (count pre) (dec (count s)))
+            parts (loop [i 0 depth 0 start 0 out []]
+                    (if (= i (count body))
+                      (conj out (.trim (subs body start)))
+                      (let [ch (.charAt body i)]
+                        (cond (contains? #{\< \( \[ \{} ch) (recur (inc i) (inc depth) start out)
+                              (contains? #{\> \) \] \}} ch) (recur (inc i) (dec depth) start out)
+                              (and (= ch \,) (zero? depth)) (recur (inc i) depth (inc i) (conj out (.trim (subs body start i))))
+                              :else (recur (inc i) depth start out)))))]
+        (when (< n (count parts))
+          (try (if *tf-parser* (asm/parse-type-text *tf-parser* (nth parts n)) (type-of-text (nth parts n)))
+               (catch arbace.lang.ExceptionInfo _ nil)))))))
+
+(defn- wrap-dialect-type
+  "`!DIALECT.MNEMONIC<T>` for the type `t`, `pre` its text up to `<`, read in the op's context (a dialect type's get of one
+  type parameter); nil when `t` is nil or the text does not read."
+  [t ^String pre]
+  (when t
+    (let [txt (str pre (pr/type-str t) ">")]
+      (try (if *tf-parser* (asm/parse-type-text *tf-parser* txt) (type-of-text txt))
+           (catch arbace.lang.ExceptionInfo _ nil)))))
 
 (defn- smt-func-parts
   "SMTFuncType's [domainTypes rangeType] (`!smt.func<(D, ...) R>`: SMTTypes.td's format, `(` $domainTypes `)` ` `
@@ -744,6 +789,36 @@
         (= s "VectorType::get({cast<VectorType>($_self).getShape()[0]}, IntegerType::get($_self.getContext(), 1))")
         (let [d (when (and (seq? self) (= 'vector (first self))) (first (second self)))]
           (if (integer? d) (list 'vector [d] 'i1) ::unknown))
+        ;; queue 633, D (tier 2): the transformers of TypesMatchWith's subclasses, reached once the engine knows a trait by its
+        ;; fields. ArmSMEOps.td's HasMatchingMaskTypeConstraint: VectorType::cloneWith(std::nullopt, i1), the shape and its
+        ;; scalable dimensions kept
+        (= s "cast<VectorType>($_self).cloneWith({}, IntegerType::get($_ctxt, 1))")
+        (if-let [[dims] (vector-parts self)] (list 'vector dims 'i1) ::unknown)
+        ;; ArmSMEOps.td's OuterProductResultTileTypeConstraint: VectorType::get({size, size}, element, {true, true}), size the
+        ;; base size of the operand's first dimension
+        (= s "[&]{  auto vectorType = cast<VectorType>($_self);  int64_t size = vectorType.getDimSize(0);  return VectorType::get(    { size, size }, vectorType.getElementType(), { true, true });}()")
+        (if-let [[dims elt] (vector-parts self)]
+          (if (seq dims) (let [n (dim-size (first dims))] (list 'vector [[n] [n]] elt)) ::unknown)
+          ::unknown)
+        ;; ArmSVE.td's SvboolTypeConstraint: VectorType::Builder::setDim(rank - 1, 16), the dimension's scalability kept
+        (= s "VectorType(VectorType::Builder(cast<VectorType>($_self)).setDim(cast<VectorType>($_self).getRank() - 1, 16))")
+        (if-let [[dims elt] (vector-parts self)]
+          (if (seq dims)
+            (let [l (peek dims)] (list 'vector (conj (pop dims) (if (vector? l) [16] 16)) elt))
+            ::unknown)
+          ::unknown)
+        ;; SPIRVAtomicOps.td's PointeeTypeMatchTrait: spirv::PointerType::getPointeeType, `!spirv.ptr<T, SC>`'s T
+        (= s "cast<PointerType>($_self).getPointeeType()") (or (dialect-type-param self "spirv" "ptr" 0) ::unknown)
+        ;; SPIRVImageOps.td's spirv.Image: SampledImageType::getImageType, `!spirv.sampled_image<IMAGE>`'s IMAGE
+        (= s "cast<spirv::SampledImageType>($_self).getImageType()") (or (dialect-type-param self "spirv" "sampled_image" 0) ::unknown)
+        ;; EmitC.td's emitc.load: LValueType::getValueType, `!emitc.lvalue<T>`'s T
+        (= s "cast<LValueType>($_self).getValueType()") (or (dialect-type-param self "emitc" "lvalue" 0) ::unknown)
+        ;; EmitC.td's emitc.address_of and emitc.dereference: `!emitc.ptr<T>` of the lvalue's T, `!emitc.lvalue<T>` of the
+        ;; pointer's pointee T
+        (= s "emitc::PointerType::get(cast<emitc::LValueType>($_self).getValueType())")
+        (or (wrap-dialect-type (dialect-type-param self "emitc" "lvalue" 0) "!emitc.ptr<") ::unknown)
+        (= s "emitc::LValueType::get(cast<emitc::PointerType>($_self).getPointee())")
+        (or (wrap-dialect-type (dialect-type-param self "emitc" "ptr" 0) "!emitc.lvalue<") ::unknown)
         :else ::unknown))))
 
 (defn- attr-type

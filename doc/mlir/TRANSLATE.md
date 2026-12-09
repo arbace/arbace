@@ -1153,15 +1153,354 @@ One step's three, as Q4's: 3 new, all 128 controls of the check hold.
 - **Others: 4.** These are the teams reduction a distribute may capture on the host 1, omp.threadprivate 1,
   omp.groupprivate on the host 1, and the program address space 4 (openmp-target-default-as) 1.
 
+## Q7's second step: the GPU reductions, shared memory and groupprivate on the device (as built, 2026-12-09)
+
+Queue 633, track Q7, branch `mlir2-Q-translate`, on mlir2-1208 063184d1c (392fa9a8a with next 60510e7a9) merged at f3604e291.
+It ports the reductions of a kernel on a GPU, the 10 sections of `:gpu-reductions`, which is gone, then omp.alloc_shared_mem,
+omp.free_shared_mem and omp.groupprivate on the device. Everything is ported at the pin:
+- `OMPIRBuilder.cpp`: createReductionsGPU and its helpers, 3102-4891: getGPUThreadID, getGPUWarpSize, getNVPTXWarpID and
+  getNVPTXLaneID, castValueToType, createRuntimeShuffleFunction, shuffleAndStore, emitReductionListCopy,
+  emitInterWarpCopyFunction, emitShuffleAndReduceFunction, generateReductionDescriptor and createReductionDescriptorCopy,
+  emitListToGlobalCopyFunction, emitGlobalToListCopyFunction, emitGlobalToListReduceFunction, createReductionFunction and
+  createReductionsGPU itself (emitListToGlobalReduceFunction, 4050, is not called at the pin); getGridValue (181) for the
+  warp size; finalize's EmitLLVMUsedMetaInfo (the transfer medium in a second `llvm.compiler.used`);
+- `OpenMPToLLVMIRTranslation.cpp`: allocReductionVars' and initReductionVars' shared-memory and cast private copies,
+  collectReductionInfo's data pointer generator (`omp.data_ptr_ptr.body`), allocated type and by-ref element type,
+  createReductionsAndCleanup's createOMPFreeShared, getDistributeCapturingTeamsReduction (2339) with convertOmpTeams' and
+  convertOmpDistribute's halves, getReductionDataSize (8250) with getTypeByteSize;
+- `mlir/lib/Interfaces/DataLayoutInterfaces.cpp` and `LLVMTypes.cpp`: the sizes and ABI alignments of integers, floats,
+  pointers, arrays and literal structs under a module's `dlti.dl_spec` (`arbace.mlir.llvm/mlir-type-size`);
+- `AsmWriter.cpp`: printLLVMNameWithoutPrefix's quotes for a name with a `$`;
+- `OpenMPToLLVMIRTranslation.cpp` again: getAllocationSize (9203), convertAllocSharedMemOp, convertFreeSharedMemOp and
+  convertOmpGroupprivate (9270, 9431, 9443); `OMPIRBuilder.cpp`: createOMPAllocShared and createOMPFreeShared of a size (8084,
+  8105).
+
+### The files
+
+| File | Lines (Q7's first step) | What changed |
+|---|---|---|
+| `arbace/mlir/llvm/ompb.ae` | 5,059 (4,448) | createReductionsGPU and its helpers; createReductions split into the host's and the GPU's; finalize's `llvm.compiler.used`; the device's argument struct freed at the region's exit; the shared allocations of a size |
+| `arbace/mlir/llvm/omp.ae` | 3,114 (2,987) | the shared and cast reduction variables, the by-ref fields, createOMPFreeShared after the cleanup, the distribute's capture of a teams reduction, getReductionDataSize; opInSharedDeviceContext of an op that is not the innermost; alloc_shared_mem, free_shared_mem and groupprivate |
+| `arbace/mlir/llvm.ae` | 2,583 (2,533) | `mlir-type-size`, MLIR's DataLayout queries |
+| `arbace/mlir/llvm/writer.ae` | 473 (446) | `$` names quoted |
+
+### The curve
+
+The omp files, 358 sections. No step lost a section that passed before.
+
+| Commit | Step | omp sections passing |
+|---|---|---|
+| e6b3ae377 | Q7's first step | 321 |
+| a411a4501 | the GPU reductions: the 10 of `:gpu-reductions`, openmp-teams-distribute-reduction on the host | 332 |
+| 8fb2c9491 | alloc_shared_mem, free_shared_mem and groupprivate on the device: omptarget-device-shared-mem, omptarget-groupprivate, openmp-llvm#113 | 335 |
+
+### What it does
+
+- **The dispatch.** createReductions hands a GPU's reductions to createReductionsGPU (`create-reductions-gpu!`) and the host's
+  to the port Q4 made (`create-reductions-host!`). A function with debug info is still refused there: the reduction
+  function's debug locations are not ported.
+- **The private copies.** In a shared device context (opInSharedDeviceContext of the reduction's op: for a teams reduction
+  that a distribute captures, the teams op, asked with only its own parents) a by-value copy is `__kmpc_alloc_shared`, freed
+  after the cleanup by `__kmpc_free_shared` of the decl's type. Otherwise it is an alloca cast to `ptr`, unnamed. An alloc
+  region's yield is cast likewise (castPhi), and that cast is what the deferred store and the block argument get. A by-ref copy
+  without an alloc region is `__kmpc_alloc_shared` or a plain alloca, not cast.
+- **createReductionsGPU.** The finalize block (`reduce.finalize`), the reduction function
+  (`NAME_omp$reduction$reduction_func`, its allocas hoisted), the `.omp.reduction.red_list`, the shuffle-and-reduce and
+  inter-warp copy functions. A parallel's or loop's reduction calls `__kmpc_nvptx_parallel_reduce_nowait_v2`. A teams
+  reduction builds `struct._globalized_locals_ty`, the list-to-global copy, global-to-list copy and global-to-list reduce
+  functions, the per-thread scratch and list, and calls `__kmpc_gpu_xteam_reduce_nowait`. Its result compared with 1 leads to
+  `.omp.reduction.then`, where the combiners run on `red.value.I` and `red.private.valueI`. The warp size is 64 on AMDGPU
+  when the function's target features hold `+wavefrontsize64`, else 32. The transfer medium,
+  `__openmp_nvptx_data_transfer_temporary_storage`, is a weak `[N x i32]` in address space 3.
+- **The distribute's capture.** A teams reduction whose block arguments are used only inside the teams' one omp.distribute is
+  allocated, initialized and created by that distribute, around createDistribute, with the teams' clause. A debug use of
+  those arguments, which the pin erases then, is refused.
+- **getReductionDataSize.** The kernel environment's last field: the MLIR data layout's size of a literal struct of the decls'
+  types (the by-ref element type when set), when the captured op is or is inside a teams with reductions on a GPU.
+  omptarget-multi-reduction's 24 and the array descriptor's 16 come from it.
+- **alloc_shared_mem and free_shared_mem.** getAllocationSize: the element type's store size aligned to `align` (else its ABI
+  alignment), an i64 constant, times the array size zero-extended to i64. Then `__kmpc_alloc_shared` of it (its return aligned
+  8), or `__kmpc_free_shared` of the pointer and it.
+- **groupprivate.** The symbol must name an llvm.mlir.global. device_type (any when absent) decides the allocation: any on
+  both sides, host on the host, nohost on the device. Allocated on the device, it is a new internal global of the global's
+  type and name, renamed as LLVM renames (`global_any.1`), poison, in address space 3 (AMDGCN's LOCAL_ADDRESS, NVPTX's
+  ADDRESS_SPACE_SHARED; another target is the pin's error). Otherwise the op is the original global. On the host the pin's
+  allocation only warns (emitWarning) and uses the original. The tool prints no warnings, so that case is refused
+  (openmp-llvm#114).
+
+### Three finds
+
+- **OuterDeallocBBs is always empty at the pin.** createParallel, createTaskloop, createTask and createDistribute fill it with
+  `OI->OuterDeallocBBs.reserve(N); copy(OuterDeallocBlocks, OI->OuterDeallocBBs.end());` (OMPIRBuilder.cpp:1942-1943,
+  2352-2353, 2705-2706, 11776-11777). `llvm::copy` is `std::copy` to the iterator it is given. Writing past `end()` into the
+  reserved space leaves the size 0. So DeviceSharedMemOutlineInfo always gives the extractor `{ExitBB}`, and
+  `__kmpc_free_shared` of the argument struct lands in the region's exit block right after the call. The port had freed it at
+  the outer deallocation blocks, and that is what made omptarget-device-shared-memory's distribute look like a region with
+  outputs. Four outputs moved their free (omptarget-parallel-llvm, openmp-private-allloca-hoisting, the two atomic control
+  options); their CHECK lines take either place. The `.reloaded` values still use the parameter, which is not empty.
+- **`$` in a name is quoted.** repr/llvm's printer, like LLVM's grammar, takes `$` in a plain name. AsmWriter quotes any name
+  with a character outside letters, digits, `-`, `.` and `_`. omptarget-multi-block-reduction and allocatable_gpu_reduction
+  check `@"{{.*}}$reduction$reduction_func"`. The writer quotes those names in an item's text, outside quoted strings
+  (`asm-quote-names`); repr/llvm is unchanged.
+- **The second `llvm.compiler.used`.** A kernel's exec mode already made one, so finalize's appending global for the transfer
+  medium is named `llvm.compiler.used.1`, as LLVM's symbol table names it.
+
+### The controls
+
+Two steps' three: 6 new, all 134 controls of the check hold.
+
+| Step | Positive (subject) | `:omp`'s break point | Foreign CHECK lines |
+|---|---|---|---|
+| the GPU reductions | omptarget-multi-reduction#0 | createReductionsGPU's runtime result compared with 0, not 1 (on omptarget-teams-distribute-reduction#0) | omptarget-multi-reduction#0's, on omptarget-teams-reduction#0 |
+| shared memory and groupprivate | omptarget-device-shared-mem#0 | convertOmpGroupprivate's shared global in address space 0, not 3 (on omptarget-groupprivate#0) | openmp-llvm#113's, on omptarget-groupprivate#0 |
+
+Both broken subjects were also translated by hand under `*broken* #{:omp}`. The host's FileCheck stops at the intended lines,
+`icmp eq i32 %[[MASTER]], 1` and `@[[SHARED_ANY:global_any.*]] = internal addrspace(3) global i32 poison`. The foreign pair
+stops at openmp-llvm#113's first line, `@any = internal global i32 undef`.
+
+### Measured (2026-12-09T10:10Z, mlir2-Q-translate 8fb2c9491: f3604e291 with the two steps)
+
+**Sections: 707.**
+
+| Result | Count |
+|---|---|
+| pass | 681 |
+| fail | 6, all `:cross-section-checks` as before |
+| unchecked | 10, all `:no-check-lines` as before |
+| refused | 10: omp 9, rocdl 1 |
+
+**Files: 285.** 277 pass, 8 refused.
+
+**The proofs.**
+- Unclassed: 0. The whole run at 8fb2c9491, saved, took 59.7 s under the guard. `--record --judge` recorded it, ran the
+  controls on the tree, exited 0, and all 134 controls hold.
+- The GPU reductions' step, against Q7's first step's whole run: 21 rows differ. 11 sections and 10 files went from refused
+  to pass: the 10 of `:gpu-reductions` and openmp-teams-distribute-reduction on the host. None is worse. Of the 683 outputs
+  both runs produced, 679 are byte for byte the same. The other 4 differ only in where the argument struct's
+  `__kmpc_free_shared` stands (the first find above). That run was made before the broken control's hook was added, which
+  changes nothing unless `*broken*` holds `:omp`: a run of the omp files after it was byte for byte the same.
+- The second part, against the GPU reductions' whole run: 6 rows differ. 3 sections and 2 files went from refused to pass
+  (omptarget-device-shared-mem, omptarget-groupprivate, openmp-llvm#113), and openmp-llvm#114 is refused for its warning
+  rather than as an operation not ported. None is worse. All 694 outputs of that run are byte for byte the same.
+- The omp files alone, with the final code: 335 of 358 pass (321 before Q7's second step).
+- The host's `llvm-as` (23.1.7) accepts all 697 outputs without a warning.
+- The host's FileCheck (23.1.7) was run by hand on every one of the 681 passing sections, with the first RUN line's
+  prefixes and unused prefixes allowed, as the judge does, and passes all 681. omptarget-teams-distribute-reduction-array-
+  descriptor's two outputs were also checked together against the whole file with lit's FILECHECK_OPTS (`--allow-unused-
+  prefixes=false`), and pass.
+
+**What omp still refuses (9 sections).**
+- **A SPIR-V module's runtime calls: 1** (omptarget-runtimecc).
+- **O4b's rest: 5.** These are a simd loop's if clause 2, its aligned variables 1, task affinity 1 and a taskloop's
+  collapse 1.
+- **Others: 3.** These are omp.threadprivate 1, groupprivate on the host (its warning) 1, and the program address space 4
+  (openmp-target-default-as) 1.
+
+## Q7's third step: mlir-translate's warnings (as built, 2026-12-09)
+
+Queue 633, track Q7, branch `mlir2-Q-translate`, 76e96561b on 4af1ad63a. The coordinator's correction: where the pin warns
+and goes on translating, the port does too, prints the warning as mlir-translate prints it, and the section is judged on its
+CHECK lines. A tool that prints no warnings is a gap, not a reason to refuse. Groupprivate on the host (openmp-llvm#114) was
+the one refusal of that kind; the other warnings of the export path were not refused but silent, and print now too.
+
+### The pieces
+
+- **The channel.** `arbace.mlir.llvm/*diagnostics*` holds a chunk's diagnostics in the order emitted, and `emit-warning!` is
+  Operation::emitWarning (Operation.cpp:276): a warning at the op's location, `op-loc`. `translate-chunk` binds it and
+  returns them as `:diags`, with the chunk's forms.
+- **The handler.** `arbace.mlir.llvm.tool` prints them as MlirTranslateMain's SourceMgrDiagnosticHandler does
+  (Diagnostics.cpp:445-586). The chunk is a buffer of its own. With `-split-input-file` it is named
+  `within split at FILE:LINE offset `, LINE the chunk's first line in the file (ToolUtilities.cpp:84-87), and its locations
+  are the chunk's lines. Without, it is the input's name. The location shown is findInstanceOf<FileLineColLoc>, the first file
+  location of the location's walk in pre-order. When its buffer is known (the chunk's, or another file read as AddIncludeFile
+  reads it), SourceMgr::PrintMessage writes `NAME:LINE:COL: warning: MSG`, the source line and the caret, through
+  `arbace.filecheck.sm`. Else it writes `NAME:LINE:COL: warning: MSG` alone. With no file location it writes `<unknown>:0:`
+  and the location. A call site's callers follow as `called from` notes, at most 10.
+- **The op.** printOpOnDiagnostic is on (no `-verify-diagnostics`), so the warning carries the note `see current operation: `
+  at the op's own location. A note at the location just shown gets no source line. The op is printed as Diagnostic::appendOp
+  prints a warning's: Operation::print with useLocalScope and elideLargeElementsAttrs (16), in the custom form, without
+  locations, a newline before it when it takes several lines. useLocalScope numbers from the nearest IsolatedFromAbove
+  ancestor, the op included (AsmPrinter.cpp's findParent), so an op in a function is numbered as in its function
+  (`op-diag-text`: the chunk's forms with their aliases resolved, the op found by its name and position, repr/mlir's
+  `rename` on the ancestor, its printer on the op).
+- **The near misses.** splitAndProcessBuffer's warning, `near miss with file split marker`, at the original buffer, before
+  any chunk. The port split the same way but printed nothing.
+- **A reader's error** is printed at its own location with its source line. It was always printed at 1:1:
+  `translate-chunk` read the line and column from the message, not the exception's data.
+
+### The warnings of the export path
+
+The pin's export path warns in four places. Each now warns and goes on.
+
+| Where | The pin | The port before |
+|---|---|---|
+| convertOmpGroupprivate (OpenMPToLLVMIRTranslation.cpp:9500-9504) | allocated on the host: `groupprivate directive is currently ignored on the host, using original global`, the original global | refused (openmp-llvm#114) |
+| checkHint (362-365, for the five atomics, 512-515) | a hint other than 0: `hint clause discarded` | silent |
+| setTBAAMetadata (ModuleTranslation.cpp:2261-2265) | more than one tag: `TBAA access tags were not translated, because LLVM IR only supports a single tag per instruction`, no attachment | silent |
+| translateConstantOp (PtrToLLVMIRTranslation.cpp:327-339) | an APInt wider than the pointer: `Truncating address value to fit pointer size`, then truncated | refused when the value did not fit, silent otherwise |
+
+The pointer's APInt has the width the parser gives it (Parser.cpp:324-357, StringRef.cpp:502-590): 4 bits a significant digit
+in its radix (16 after `0x`, else 10), 64 for zero, one bit more when the top bit is set, negated afterwards when the value is
+negative. The forms keep the value, not its spelling, so the port computes both radixes. It refuses only when they disagree on
+the value or the warning, as for 10^16 to 2^63 - 1 on a 64-bit pointer, which warns when written in decimal and not in hex.
+A negative address, refused before, is now zero-extended from that width, as the pin does.
+
+Run by hand (`bin/repr-mlir translate`, `.tmp/q8/w1` and `.tmp/q8/w2`): openmp-llvm#114 prints, for device_type(any) and
+(host), but not (nohost),
+
+```
+.../ol114.mlir:8:8: warning: groupprivate directive is currently ignored on the host, using original global
+  %2 = omp.groupprivate @any1 device_type(any) : !llvm.ptr
+       ^
+.../ol114.mlir:8:8: note: see current operation: %1 = omp.groupprivate @any1 device_type (any) : !llvm.ptr
+```
+
+A split file with one site of each warning printed the near miss at the original buffer, then each warning at its chunk's
+`within split at FILE:LINE offset :L:C`. omp.atomic.update's note took several lines, after a newline, its region's block
+argument numbered on from its function's (`^bb0(%arg3: i32):`).
+
+### The controls
+
+| Positive (subject) | `:omp`'s break point | Foreign CHECK lines |
+|---|---|---|
+| openmp-llvm#114 | convertOmpGroupprivate on the host given a new global (as on the device, address space 0), not the original | openmp-llvm#113's, on openmp-llvm#114 |
+
+The broken subject was translated by hand under `*broken* #{:omp}`: the stores go to `@any1.1` and `@host1.2`, and FileCheck
+stops at `store i32 1, ptr @any1, align 4`. The foreign pair stops at openmp-llvm#113's first line,
+`@any = internal global i32 undef`.
+
+### Measured (2026-12-09T10:34Z, mlir2-Q-translate 76e96561b's tree)
+
+- Sections 707: 682 pass, 10 unchecked, 9 refused (omp 8, rocdl 1), 6 fail (`:cross-section-checks`). Files 285: 277 pass,
+  8 refused. Unclassed: 0. The whole run, saved, took 127.7 s under the guard; `--record --judge` recorded it, ran the
+  controls on the tree and exited 0; all 137 controls hold.
+- Against the second step's whole run: one row differs, openmp-llvm#114, refused to pass. All 697 outputs of that run are byte
+  for byte the same; the run made 698.
+- The host's `llvm-as` (23.1.7) accepts all 698 outputs without a warning. The host's FileCheck (23.1.7), by hand on every one
+  of the 682 passing sections with the first RUN line's prefixes and unused prefixes allowed, passes all 682.
+
+### Seen on the way, outside the level
+
+Three files of Target/LLVMIR check mlir-translate's stderr with their output (`2>&1 | FileCheck`): omptarget-nowait-llvm,
+omptarget-nowait and omptargetdata-nowait-llvm. The level leaves them out (a RUN line with a redirection). Run by hand, none
+prints a diagnostic, so stderr is no obstacle now. The first two fail on the order of the named struct types
+(`%struct.kmp_task_ompbuilder_t` is checked after `%struct.task_with_privates`), and the third is refused (a nowait target
+data construct, emitTargetTask). Taking them into the level is left to the coordinator.
+
+## Q7's fourth step: the omp refusals left (as built, 2026-12-09)
+
+Queue 633, track Q7, branch `mlir2-Q-translate`, 6ef16483e on f3f24b343 (mlir2-1208 8faf00ae2 merged). The coordinator's list,
+in its order: O4b's five (simd's if clause twice, simd's aligned variables, task affinity, taskloop collapse), then
+threadprivate, the program address space 4 (openmp-target-default-as) and SPIR-V's runtime calls. All eight sections pass
+now. The level refuses one section, rocdl.mlir#0 (`:other-dialects`).
+
+### What each piece does
+
+- **simd's aligned variables** (convertOmpSimd, OpenMPToLLVMIRTranslation.cpp:4899-4925; applySimd, OMPIRBuilder.cpp:7289-7330).
+  For each aligned variable whose alignment is a power of 2 (APInt::isPowerOf2 of the I64Attr, its 64 bits unsigned), an
+  unnamed `load ptr` of the variable is placed at the end of the block the builder was in, before the region is converted.
+  applySimd then puts `call void @llvm.assume(i1 true) [ "align"(ptr %load, i64 N) ]` right after each load, in the
+  MapVector's order (CreateAlignmentAssumption: the operand bundle, the alignment as given, i64). Another alignment (257 in
+  openmp-simd-aligned) gives neither load nor assumption.
+- **simd's if clause** (createIfVersion, OMPIRBuilder.cpp:7184-7259, and the rest of applySimd). The loop's blocks are taken
+  as LoopInfo had them before the versioning, in Loop::getBlocks' order (`loop-rpo`: the header, then the reverse post-order
+  of a walk from it). The body is split before its first non-phi by `br i1 %if, label %simd.if.then, label %simd.if.else`.
+  The rest of the body goes into simd.if.then (spliceBB, its successors' phis retargeted). simd.if.else is made before the
+  exit. The then block and the loop's blocks, less the preheader, latch, header, condition and body, are cloned before the
+  exit (CloneBasicBlock: each block named as its original and made unique, then its instructions in order; the then block's
+  clone renamed simd.if.else, hence simd.if.then4 and simd.if.else5 in openmp-composite-simd-if). Their uses are remapped,
+  and simd.if.else branches to the first clone at the split's location. The latch is split before its start as
+  simd.pre_latch (splitBasicBlockBefore: each predecessor's branch in the latch's use order, its phis). The access group goes
+  on the original blocks and the then block only, not on the clones. The loop's metadata is llvm.loop.parallel_accesses
+  alone: no vectorize.enable and no width. A block with debug records or phis among the clones is refused.
+  One find on the way: taken after the split, the order put the then block's clone after the region's, and llvm-as said
+  `Instruction does not dominate all uses`. LoopInfo's order is the one from before.
+- **task affinity** (buildAffinityData, storeAffinityEntry and fillAffinityLocators, OpenMPToLLVMIRTranslation.cpp:2744-2985;
+  createTask's registration, OMPIRBuilder.cpp:2797-2802). The list `omp.affinity_list` is an alloca of
+  kmp_task_affinity_info, `{intptr, intptr, i32}`, with an i64 count, at the allocation point (the count is a constant). After
+  the firstprivate copies, each entry `omp.affinity.entry` (an in-bounds GEP by its index) gets the address as intptr, the
+  length zero-extended and the flags 0. The count is folded to `i32 N`, and the list is cast to address space 0 when it is in
+  another. `__kmpc_omp_reg_task_with_affinity(ident, gtid, task, count, list)` follows __kmpc_omp_task_alloc. omp.affinity_entry
+  translates to nothing; its results are noted for the task. The iterated affinities (omp.iterator) stay refused.
+- **taskloop collapse** (computeTaskloopBounds, OpenMPToLLVMIRTranslation.cpp:3451-3560; createTaskloop's collapsed iv,
+  OMPIRBuilder.cpp:2587-2610). With collapse_num_loops > 1, lb and step are 1. ub is the product of the collapsed loops' trip
+  counts, each `|(lb < ub ? ub - (lb - 1) : lb - (ub - 1))|` divided by the step and rounded up by its remainder, all at the
+  builder. The builder is IRBuilder<TargetFolder>: the constants fold, abs included (ConstantFoldIntrinsic). But
+  CreateBinaryIntrinsic declares `llvm.abs.i32` before folding, so the output keeps an unused declaration, as the pin's does.
+  In the task, `iv + (lb - 1)` is computed at the collapsed body's first insertion point, and the iv's urem and udiv users take
+  it. The trip count is the uncollapsed case's. openmp-taskloop-collapse's six functions pass, with ub 50, 200, 55, 20, 28 and
+  30.
+- **threadprivate** (convertOmpThreadprivate, OpenMPToLLVMIRTranslation.cpp:6002-6036; createCachedThreadPrivate,
+  OMPIRBuilder.cpp:8208-8226). The symbol's address must be an llvm.mlir.addressof, through one llvm.addrspacecast; otherwise
+  the error is `Addressing symbol not found`. The global's store size is taken. Then the ident, the thread id, the cache
+  `NAME.cache` (getOrCreateInternalVariable: common, `ptr null`, align 8) and `__kmpc_threadprivate_cached(ident, gtid, @NAME,
+  i64 SIZE, @NAME.cache)`, under an InsertPointGuard. The result is the call.
+- **SPIR-V's runtime calls** (ModuleTranslation.cpp:2456-2459's setRuntimeCC; OMPIRBuilder.cpp:762, 846, 3443, 3704, 4405,
+  8487; OMPGridValues.h's SPIRVGridValues). On a SPIR-V triple (Triple::isSPIRV), `runtime-cc` is spir_func, and it goes on
+  three things. First, every runtime declaration made. Second, the calls createRuntimeFunctionCall makes (`runtime-call!`).
+  Third, the reduction, shuffle-and-reduce and inter-warp copy functions. The pin's other runtime calls are a plain
+  IRBuilder::CreateCall and keep C (`runtime-call-plain!`): OMPIRBuilder's taskloop (__kmpc_taskgroup, __kmpc_omp_task_alloc,
+  __kmpc_taskloop, __kmpc_end_taskgroup), __kmpc_aligned_alloc, __kmpc_alloc_shared, __kmpc_free_shared and
+  __kmpc_get_shared_variables, and MLIR's task reduction calls (__kmpc_taskred_init, __kmpc_taskred_modifier_init,
+  __kmpc_task_reduction_modifier_fini, __kmpc_task_reduction_get_th_data twice) and the taskloop's taskgroup pair. Every site
+  was checked against the pin. The kernel takes spir_kernel. SPIRVGridValues gives a warp of 64 and a default work group of
+  256. As on NVPTX, the kernel's thread bounds are `nvvm.maxntid` (writeThreadBoundsForKernel's else).
+- **The program address space** (Function::Create; AsmWriter's printFunction and maybePrintCallAddrSpace). Every function's
+  constant is in the data layout's program address space: `fn-ptr-type` and `fn-global`, for the module's functions, the
+  intrinsics, getOrInsertFunction, add-function! and the OpenMP builder's 33 sites. The runtime table's `:fnptr` parameters
+  were already of that type. The writer prints `addrspace(N)` after a function's signature when the program address space is
+  not 0, and the calls already printed theirs. createTargetInit casts the launch environment, the kernel's last argument, to
+  KernelLaunchEnvironmentPtr when it is not one (OMPIRBuilder.cpp:8338-8346): `addrspacecast ptr %1 to ptr addrspace(4)`.
+  The global ctors and dtors in a non-zero program address space are refused (appendToGlobalArray's entry type).
+
+openmp-target-default-as's kernel, as translated:
+
+```
+define weak_odr protected spir_kernel void @__omp_offloading_..._omp_target_region__l16(ptr %0, ptr %1) addrspace(4) #0 {
+entry:
+  %2 = alloca ptr, align 8
+  %3 = addrspacecast ptr %2 to ptr addrspace(4)
+  store ptr %0, ptr addrspace(4) %3, align 8
+  %4 = addrspacecast ptr %1 to ptr addrspace(4)
+  %5 = call spir_func addrspace(4) i32 @__kmpc_target_init(ptr addrspace(4) addrspacecast (ptr @..._kernel_environment to ptr addrspace(4)), ptr addrspace(4) %4)
+```
+
+### The controls
+
+| Positive (subject) | `:omp`'s break point | Foreign CHECK lines |
+|---|---|---|
+| openmp-composite-simd-if#0 | createIfVersion's arms swapped (the vectorizable version run when the clause is false) | openmp-llvm#31's, on openmp-composite-simd-if#0 |
+| omptarget-runtimecc#0 | createRuntimeFunctionCall's calls in C on a SPIR-V module | openmp-target-default-as#0's, on omptarget-runtimecc#0 |
+
+Both broken subjects were translated by hand under `*broken* #{:omp}`. FileCheck stops at
+`omp.loop_nest.region: ; preds = %[[SIMD_IF_THEN]]` (the branch reads `br i1 %5, label %simd.if.else, label
+%simd.if.then`) and at `call spir_func i32 @__kmpc_target_init` (the call is `call i32`, its declaration still spir_func).
+
+### Measured (2026-12-09T11:11Z, mlir2-Q-translate 6ef16483e's tree)
+
+- Sections 707: 690 pass, 10 unchecked, 1 refused (rocdl#0), 6 fail (`:cross-section-checks`). Files 285: 283 pass, 2 refused
+  (rocdl.mlir and nvvm/barrier.mlir's other tool). Unclassed: 0. The whole run, saved, took 102.8 s under the guard.
+  `--record --judge` recorded it, ran the controls and exited 0; all 143 controls hold.
+- Against the third step's whole run on the merged tree: 14 rows differ, the eight sections and their six files, every one
+  refused to pass. All 698 outputs of that run are byte for byte the same; the run made 706. A first run, before the
+  controls' break points and the alignment's unsigned test, made the same rows and the same 706 outputs.
+- The host's `llvm-as` (23.1.7) accepts all 706 outputs without a warning. The host's FileCheck (23.1.7), by hand on every one
+  of the 690 passing sections with the first RUN line's prefixes and unused prefixes allowed, passes all 690.
+- `:llvm-constructs` no longer names functions in a non-zero program address space; it names the global ctors' refusal.
+  `:openmp-stages` no longer names SPIR-V's runtime calls. Both classes are empty in this run.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom
   kinds come after them: in their registration order when the module registers them (`register-md-kind!`, Q7's AMDGPU
   atomics), else in the order of the instruction's list. No test met a difference.
+- A translation's error carries no op yet. The tool prints it at an unknown location, `<unknown>:0: error: MSG`, where the
+  pin prints it at the op, with the op in the generic form. No section of the level ends in one.
 - No verifier runs on the produced module. MLIR's own verifier errors come from `arbace.mlir.verify` (track M), not here.
-- The data layout's effects reach sizes, alignments, index widths and the folds. A program address space other than 0 is
-  refused. The alloca and global address spaces (`A`, `G`) only matter to the OpenMP translation. Q4 refuses an OpenMP value
-  that would need an addrspacecast, except task_reduction's and in_reduction's originals, which it casts as MLIR does. Q5
+- The data layout's effects reach sizes, alignments, index widths and the folds. A program address space other than 0 puts
+  the functions there (Q7's fourth step); the global ctors and dtors there are refused. The alloca and global address spaces (`A`, `G`) only matter to the OpenMP translation. Q4 refuses an OpenMP value
+  that would need an addrspacecast, except task_reduction's and in_reduction's originals, which it casts as MLIR does (Q7
+  casts a reduction's private copy and an alloc region's yield to `ptr` as allocReductionVars does). Q5
   casts as the pin does: the kernel's arguments (alloca to program address space), the idents, the source location strings,
   the kernel environments and `llvm.compiler.used`'s values (globals to the default target address space). Q6 casts a private
   variable's alloca to the program's address space as allocatePrivateVars does. A declare target variable in another address
@@ -1172,15 +1511,17 @@ One step's three, as Q4's: 3 new, all 128 controls of the check hold.
 1. The other dialects' `LLVMTranslationDialectInterface`s. Q3 ported NVVM, VCIX, GPU (target-independent), ROCDL's module flags,
    Ptr and OpenMP's O1. Q4 ported OpenMP's O2-O4 and O3b's collapse and static chunked schedule. Q5 ported O5's host side,
    the kernel on the device and acc. Still left:
-   - the GPU reductions (`:gpu-reductions`, 10, OMPIRBuilder.cpp:3173-4960), then groupprivate, alloc_shared_mem and
-     SPIR-V's runtime calls on the device (4). Q7 ported the device's parallel, teams, wsloop, distribute, simd and atomics:
-     see "Q7: the kernels' regions on the device";
-   - O4b's rest (5), threadprivate and groupprivate (2). Q6 ported allocate_dir, cancellation and the declare_target
-     globals on the device, then O6 and fixupDebugInfoPostExtraction. See "Q6's second group: O6's loop transformations,
-     and debug info in outlined regions", "What omp still refuses".
+   - Nothing of omp in the level. Q7 ported the device's parallel, teams, wsloop, distribute, simd and atomics, then the GPU
+     reductions, alloc_shared_mem, free_shared_mem and groupprivate ("Q7: the kernels' regions on the device", "Q7's second
+     step: the GPU reductions, shared memory and groupprivate on the device"), groupprivate on the host with its warning
+     ("Q7's third step: mlir-translate's warnings"), then O4b's rest, threadprivate, SPIR-V's runtime calls and the program
+     address space ("Q7's fourth step: the omp refusals left"). Q6 ported allocate_dir, cancellation and the declare_target
+     globals on the device, then O6 and fixupDebugInfoPostExtraction ("Q6's second group: O6's loop transformations, and
+     debug info in outlined regions"). Outside the level: the iterated affinities and dependences (omp.iterator), a nowait
+     target data construct (emitTargetTask, omptargetdata-nowait-llvm), the cases the port refuses rather than guess.
    - rocdl.mlir's builders (1).
 2. What `:llvm-constructs` would hold: the intrinsic ops with a builder of their own beyond the ported ones, the folding of
-   vectors and floats, functions in a non-zero program address space.
+   vectors and floats, the global ctors and dtors in a non-zero program address space.
 3. The import direction (`--import-llvm`) is track R's.
 
 ## The OpenMP translation: a plan (survey only, Q2 item 5)

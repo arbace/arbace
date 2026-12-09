@@ -708,6 +708,77 @@ On mlir2-P-print, through the guard, times from `date -u` (2026-12-09):
 | `oracle selftest` (SELF-TEST) | generic 7,523 pass; canonical ok; the bytecode part ok (bc-default 206 pass, 10 rejected); no FAIL | 09:15:47-09:21:44 |
 | the op's location at its name (irdl's op-loc): ops-test-p, print-check | 0 failing (the `irdl loc` case and its control); print-check 181 of 184 equal to its record, 27 controls | 09:22:27-09:24:07 |
 
+## P8 (the coordinator's message of 2026-12-09, after P7; on mlir2-P-print 13d8732b4)
+
+Tier 2's printer share of E1k's measure (doc/mlir/OPS-E1.md, "E1k: tier 2 measured", on mlir2-E1-ops; its rows in m2-e1's
+`.tmp/e1/e1k/rows-base.tsv`, read in place): 21 fails, 17 of mode `:full`'s layer (spirv.module with an empty body 16,
+irdl.dialect 1) and 4 canonical prints of valid sections; and spirv.GlobalVariable's alias. Tier 2 enters no cell: nothing is
+recorded for it, and the core tier must not get worse. The 21 rows (and the alias's) were rerun by the round trip alone
+(`arbace_tool -m arbace.repr.mlir check LIST ROWS --level roundtrip`, LIST in E1k's format, scratch in `.tmp/p/p8/`).
+
+### `:full`'s layer: an empty body
+
+The reader keeps a region read as `{}` in the op's item when the op's form holds that empty region (asm.ae's
+parse-custom-operation, D2); the printer prints `{` then the blocks then `}`, a block with no label and no ops printing nothing.
+Two parsers broke the pairing by putting a block of their own in the empty region:
+
+- spirv.module (`ModuleOp::parse`, SPIRVOps.cpp:1661-1663: "Make sure we have at least one block", `body->push_back(new Block())`): the
+  port made the block with build's new-block, which names it `^bb0`, so the printer printed a label the text does not have (an
+  item printed more than read per empty body, 3 for 2 in `module.mlir#1`; `Target/SPIRV/module.mlir#1`-`#4`, `mlir-translate.mlir#0`-`#3`, the ModuleCombiner's
+  `basic.mlir#1`-`#3`, SPIRVToLLVM's two, `structure-ops.mlir#64`, `abi-interface.mlir#2`, `graph-debug-info-negative.mlir#0`: 16).
+  Now `b/ensure-block`, the unnamed entry block build's other users add (`if (region->empty()) createBlock`).
+- irdl.dialect and irdl.operation (IRDL.cpp:58-68, parseSingleBlockRegion: an empty region gets `new Block()`; its printer,
+  70-74, prints no region when the first block is empty): the reader saw a region that is not the one it read, so `{` and `}`
+  stayed two items, and the printer printed none (`Dialect/IRDL/invalid_names.irdl.mlir#0`, 60 spans read, 56 items printed).
+  The new `asm/from-empty-region` marks the region a parser makes from one read as `{}` (metadata, equality unchanged), and the
+  merge takes it as it takes the empty region itself.
+
+Both are read-side and print nothing new: a form that has no such region is untouched.
+
+### spirv's types written through aliases
+
+E1's DECISION 633-E1-9: a C++ parser's parseType returns the aliased type, the forms keep `(type-alias "n")`, and the decisions
+see through it. spirv.ae's P part now decides through one helper, `seen` (`c/resolve-type-alias`): GlobalVariableOp::parse's
+`expected spirv.ptr type` (`Target/SPIRV/physical-storage-buffer.mlir#0`, `!set_0_ptr = !spirv.ptr<...>`: it now reads up to
+`spirv.EntryPoint` at 52:3, E1's custom C++), ConstantOp::parse's TensorType and arm.tensor tests and ConstantOp::print's
+`isa<ArrayType, StructType>` (else a struct constant written `: !s` prints without its type and does not read back),
+CompositeExtractOp's getElementType walk and its messages (the type a diagnostic streams is the aliased one). E1 found the
+GlobalVariable line at the same time (board 09:50:10Z); E1's E1j ops in the same file (spirv.Variable, Load, Store: `ptr-parts`
+on a written type) are E1's to fix, told on the board.
+
+### The four canonical prints: MLIR's own
+
+Each of the four is MLIR's printer printing text MLIR's parser does not take back, the port printing as the pin does:
+
+| section | the print | why it does not read back |
+|---|---|---|
+| `Dialect/WasmSSA/custom_parser/if.mlir#0` | `} "else "{` | printElseRegion (WasmSSAOps.cpp:36-42) prints `printKeywordOrString("else ")`, quoted for its space (AsmPrinter.cpp:2369); parseElseRegion (28-34) reads the string `else `, not `else`, skips the region and then expects `>` (6:12). The file's CHECK lines expect `} "else "{` and `}> ^bb1`, and print-check passes the file: the port prints MLIR's text. |
+| `Dialect/OpenACC/acc-compute-lowering-loop-device-type.mlir#0` | `acc.loop gang vector([#acc.device_type<nvidia>]) control(...)` | printDeviceTypeOperandsWithKeywordOnly (OpenACC.cpp:2745-2762) prints keyword-only device types with no operands as `([..])`; parseDeviceTypeOperandsWithKeywordOnly (2683-2742) wants a comma after `]` and at least one operand (8:52, `expected ','`). The section writes the attribute in the dictionary (`vector = [#acc.device_type<nvidia>]`). |
+| `Analysis/DataFlow/test-dead-code-analysis.mlir#0` | `scf.if %cond { } else { } {tag = "test_if"}` | IfOp::print (SCF.cpp:2073-2096) prints its regions without terminators when the if has no results, and OperationPrinter::print(Block *) (AsmPrinter.cpp:3902-3906) drops the yield with its discardable attributes (`scf.yield {then}`); the read builds the implicit yield without them: other forms, as `:printer-elides`'s case. |
+| `Dialect/OpenMP/canonicalize.mlir#9` | `omp.target kernel_type(generic) { ... llvm.store %c1, %arg0 ...` | printBlockArgRegion (OpenMPDialect.cpp:1539-1567) prints the region with printEntryBlockArgs false; the interface's verify (OpenMPOpsInterfaces.td:164-171) accepts at least the clauses' count of arguments, so the section's `^bb0(%arg0: !llvm.ptr)` is valid and its argument is left out. MLIR's parser then refuses `%arg0` (Parser.cpp:926, `use of undeclared SSA value name`; omp.target is IsolatedFromAbove, OpenMPOps.td:1621). The reader reads it to a block without the argument: it does not check SSA names' scopes (the reader's, not the printer's; bytecode.ae's reader notes the same rule). |
+
+No port changes; for tier 2's entry, if the user takes it, they would be by-design classes: `:printer-elides` for the dead-code
+section (an attribute the printer leaves out), and a new one, MLIR's printer printing text its parser rejects, for the other three
+(the OpenMP one only once the reader rejects undeclared names; until then "other forms").
+
+### P8's measure
+
+On mlir2-P-print, through the guard, one process at a time, times from `date -u` (2026-12-09):
+
+| check | result | UTC |
+|---|---|---|
+| the 21 rows and the alias's, round trip alone, at 13d8732b4 with the two `:full` fixes | 17 of the `:full` rows pass; the 4 canonical rows as above | 09:47:02-09:47:08 |
+| the same 22 at 6dd668a13 | 17 pass; the 4 canonical rows; `Target/SPIRV/physical-storage-buffer.mlir#0` `custom` (spirv.EntryPoint at 52:3, E1's) | 09:54:05-09:54:12 |
+| ops-test-p (6dd668a13) | 0 failing: 8 new section cases, 2 new error cases, 8 new controls differ as they must (`:section-broken` with `:full-from-empty` 2, `:spirv-module-bb0` 2, `:spirv-alias-unresolved` 3; an `:error` control) | 09:53:27-09:53:51 |
+| print-check | 181 of 184 pass, 3 refused, equal to its record; 27 of 27 controls hold | 09:54:39-09:56:27 |
+| format-test, asm-test | ok, ok | 09:56:27-09:56:45 |
+| attrs | the run equals the record; the controls hold | 09:56:45-09:57:22 |
+| roundtrip | exit 0: core tier 8,807 pass, 534 expects-errors, 2 empty-entry-block (P7's); core-conversion 784 of 785 (P7's 782 plus E1j's two, merged at f36e9df4e); samples 10 of 10 | 09:57:22-10:01:15 |
+| oracle judge, plain | 5,983 pass, 0 fail, 1,540 expected-error, equal to its record; ok | 10:01:15-10:02:34 |
+| oracle judge `--canonical`, plain | 5,983 pass, 0 fail, 1,540 expected-error, equal to its record; ok | 10:02:34-10:03:58 |
+
+Nothing recorded (tier 2 has no records; the core tier's are unchanged).
+
 ## Decisions
 
 - DECISION 633-P1 (a): a location the C++ takes from the source position (`getEncodedSourceLoc`: `parseOptionalLoc` without a
@@ -801,3 +872,8 @@ the diag rows it would move.
 
 After P7: print-check 181 of 184 (`--irdl-file`, IRDL's dialects ported); its 3 non-passes are n/a by the user's D633-13 (a). The
 reader has one unregistered-dialect flag, builtin's, as MLIR has one.
+
+After P8: tier 2's printer share is done: the 17 `:full` rows pass; the 4 canonical rows are MLIR's own prints, by design if
+tier 2 enters the row (doc "P8"); spirv's P-owned parsers see through type aliases. Open, others': the reader's SSA scope check
+(`use of undeclared SSA value name`, which `Dialect/OpenMP/canonicalize.mlir#9` would need to be rejected as MLIR rejects it), and
+the same alias look-through in E1j's spirv.Variable, Load and Store.

@@ -1,0 +1,312 @@
+(ns arbace.repr.mlir.ops.tier2
+  "Tier 2's C++ custom syntax beyond SPIR-V (queue 633, E1k; doc/mlir/OPS-E1.md, \"E1k\"): hand ports at llvmorg-23.1.5 of
+  mlir/lib/Dialect/EmitC/IR/EmitC.cpp's ExpressionOp, ForOp, FuncOp, IfOp, IncludeOp and DoOp parse and print,
+  mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp's FuncOp, mlir/lib/Dialect/Shape/IR/Shape.cpp's FunctionLibraryOp and FuncOp, and
+  mlir/test/lib/Dialect/Test/TestOpDefs.cpp's TestWithBoundsRegionOp and ConversionFuncOp, over the custom-syntax API of
+  arbace.repr.mlir.asm (doc/mlir/ASM-API.md); the function-like ops over function_interface_impl's port
+  (arbace.repr.mlir.ops.funclike); and the test dialect's C++ attribute and type syntax CompoundAAttr::parse/print
+  (mlir/test/lib/Dialect/Test/TestAttributes.cpp:37-61) and CompoundAType::parse/print (TestTypes.cpp:152-178), with
+  arbace.repr.mlir.attrs's register-def!. Loading it registers them. Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.attrs :as at]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.funclike :as fl]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- region-of "The op's only region (its first)." [op] (first (a/op-regions op)))
+
+(defn- implicit-emitc-yield [] '(op [] emitc.yield [] :type (fn [] [])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the region arguments that shadow operands (parseRegion with enableNameShadowing), as test.isolated_region's port names
+;; them (arbace.repr.mlir.ops.test-syntax): each renamed apart in the forms, so that the generic print, which shadows
+;; nothing, reads back; the printer gives them the operands' names again, the canonical printer through
+;; :shadow-region-args (SSANameState::shadowRegionArgs)
+
+(defn- rename-uses
+  "The ops `ops` (a block's) with every use of a value of `m` (operand -> its new name) replaced, at any depth."
+  [ops m]
+  (letfn [(op* [o]
+            (if-not (and (seq? o) (= 'op (first o)))
+              o
+              (let [opnds (mapv (fn [v] (get m v v)) (nth o 3))
+                    tail (loop [xs (drop 4 o) out []]
+                           (if (empty? xs)
+                             out
+                             (let [[k v & more] xs]
+                               (recur more (conj out k (if (= k :regions) (mapv region* v) v))))))]
+                (with-meta (apply list 'op (nth o 1) (nth o 2) opnds tail) (meta o)))))
+          (region* [r] (with-meta (apply list 'region (map block* (rest r))) (meta r)))
+          (block* [[h n args & os]] (apply list h n args (map op* os)))]
+    (map op* ops)))
+
+(defn- rename-entry-args
+  "The region `r` with its entry block's arguments renamed by `m` (old name -> new name) and their uses in the block."
+  [r m]
+  (if (empty? m)
+    r
+    (let [[h blk & more] r
+          [bh bn args & ops] blk
+          args (mapv (fn [[v & rest-of]] (apply vector (get m v v) rest-of)) args)]
+      (with-meta (apply list h (apply list bh bn args (rename-uses ops m)) more) (meta r)))))
+
+(defn- shadow-apart
+  "The region `r` read with the operands `operands` as its entry arguments (enableNameShadowing): each argument a fresh
+  `%argN` (build's namer)."
+  [p r operands]
+  (let [g (b/namer p)]
+    (rename-entry-args r (into {} (map (fn [v] [v (b/fresh-arg! g)])) operands))))
+
+(defn- shadow-back
+  "The region `r` with its entry block's first arguments named as `operands` again (the printer's shadowRegionArgs)."
+  [r operands]
+  (let [args (nth (second r) 2)]
+    (rename-entry-args r (into {} (keep (fn [[[a] v]] (when (not= a v) [a v]))) (map vector args operands)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; emitc.expression (EmitC.cpp:487 ExpressionOp::parse, :533 ExpressionOp::print)
+
+(defn- expression-parse
+  [p state]
+  (let [operands (a/parse-operand-list p)]
+    (when (a/parse-optional-keyword p "noinline")
+      (a/add-attribute! state "do_not_inline" (b/unit-attr)))
+    (when-not (l/is? p :colon) (a/emit-error p "expected ':'"))
+    (let [t (a/parse-colon-type p)
+          ft (c/resolve-type-alias p t)]
+      (when-not (c/fn-type? ft) (a/emit-error p "expected function type"))
+      (a/resolve-operands p operands (vec (c/fn-inputs ft)) (a/get-current-location p) state)
+      (when-not (= 1 (count (c/fn-results ft))) (a/emit-error p "expected single return type"))
+      (a/add-types! state (vec (c/fn-results ft)))
+      (let [shadowing (= (count (distinct operands)) (count operands))
+            args (if shadowing (mapv (fn [v t] {:ssa v :type t}) operands (c/fn-inputs ft)) [])
+            before (a/get-current-location p)
+            r (a/parse-region p args shadowing)]
+        (when (and (not shadowing) (< (count (nth (second r) 2 [])) (count operands)))
+          (a/emit-error p before "with recurring operands expected block arguments"))
+        (a/add-region! state (if shadowing (shadow-apart p r operands) r))))))
+
+(defn- unique-operands? [op] (let [vs (a/op-operands op)] (= (count (distinct vs)) (count vs))))
+
+(defn- expression-print
+  [q op]
+  (let [operands (a/op-operands op)
+        unique (unique-operands? op)]
+    (a/print-string q " ")
+    (a/print-operands q operands)
+    (a/print-string q " : ")
+    (a/print-functional-type q op)
+    (a/print-string q " ")
+    ;; p.shadowRegionArgs(getRegion(), getDefs()) when the operands are unique, the entry block's arguments not printed
+    (a/print-region q (if unique (shadow-back (region-of op) operands) (region-of op)) (not unique))))
+
+(defn- expression-shadow [op] (when (unique-operands? op) [[0 (a/op-operands op)]]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; emitc.for (EmitC.cpp:653 ForOp::parse, :698 ForOp::print)
+
+(defn- for-parse
+  [p state]
+  (let [iv (a/parse-operand p)
+        _ (a/parse-equal p)
+        lb (a/parse-operand p)
+        _ (a/parse-keyword p "to")
+        ub (a/parse-operand p)
+        _ (a/parse-keyword p "step")
+        step (a/parse-operand p)
+        ;; Parse optional type, else assume Index.
+        t (if (a/parse-optional-colon p) (a/parse-type p) 'index)]
+    (a/resolve-operand p lb t state)
+    (a/resolve-operand p ub t state)
+    (a/resolve-operand p step t state)
+    (a/add-region! state (b/ensure-terminator (a/parse-region p [{:ssa iv :type t}]) (implicit-emitc-yield)))
+    (b/add-attrs! state (a/parse-optional-attr-dict p))))
+
+(defn- for-print
+  [q op]
+  (let [r (region-of op)
+        [iv t] (first (nth (second r) 2))
+        [lb ub step] (a/op-operands op)]
+    (a/print-string q " ")
+    (a/print-operand q iv)
+    (a/print-string q " = ")
+    (a/print-operand q lb)
+    (a/print-string q " to ")
+    (a/print-operand q ub)
+    (a/print-string q " step ")
+    (a/print-operand q step)
+    (a/print-string q " ")
+    (when-not (= 'index (c/resolve-type-alias q t))
+      (a/print-string q " : ") (a/print-type q t) (a/print-string q " "))
+    (a/print-region q r false false)
+    (a/print-optional-attr-dict q (a/op-attrs op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; emitc.if (EmitC.cpp:920 IfOp::parse, :950 IfOp::print)
+
+(defn- if-parse
+  [p state]
+  (let [cnd (a/parse-operand p)]
+    (a/resolve-operand p cnd 'i1 state)
+    (let [then (b/ensure-terminator (a/parse-region p []) (implicit-emitc-yield))
+          else (if (a/parse-optional-keyword p "else")
+                 (b/ensure-terminator (a/parse-region p []) (implicit-emitc-yield))
+                 (list 'region))]
+      (a/add-region! state then)
+      (a/add-region! state else))
+    (b/add-attrs! state (a/parse-optional-attr-dict p))))
+
+(defn- if-print
+  [q op]
+  (let [[then else] (a/op-regions op)]
+    (a/print-string q " ")
+    (a/print-operand q (first (a/op-operands op)))
+    (a/print-string q " ")
+    (a/print-region q then false false)
+    (when-not (b/region-empty? else)
+      (a/print-string q " else ")
+      (a/print-region q else false false))
+    (a/print-optional-attr-dict q (a/op-attrs op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; emitc.include (EmitC.cpp:1044 IncludeOp::parse, :1033 IncludeOp::print)
+
+(defn- include-parse
+  [p state]
+  (let [standard (a/parse-optional-less p)]
+    ;; parseOptionalAttribute(StringAttr&): an attribute only when a string token starts it
+    (when-not (l/is? p :string) (a/emit-error p (a/get-name-loc p) "expected string attribute"))
+    (a/add-attribute! state "include" (a/parse-attribute p))
+    (when (and standard (not (a/parse-optional-greater p)))
+      (a/emit-error p (a/get-name-loc p) "expected trailing '>' for standard include"))
+    (when standard (a/add-attribute! state "is_standard_include" (b/unit-attr)))))
+
+(defn- include-print
+  [q op]
+  (let [standard (some? (c/get-attr op "is_standard_include"))
+        inc (c/get-attr op "include")]
+    (a/print-string q " ")
+    (when standard (a/print-string q "<"))
+    ;; p << "\"" << getInclude() << "\"": the string as it is, not escaped
+    (a/print-string q (str "\"" (if (and (seq? inc) (= 'str (first inc))) (second inc) inc) "\""))
+    (when standard (a/print-string q ">"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; emitc.do (EmitC.cpp:1807 DoOp::parse, :1755 DoOp::print)
+
+(defn- do-parse
+  [p state]
+  (let [body (a/parse-region p [])
+        _ (a/parse-keyword p "while")
+        cnd (a/parse-region p [])]
+    ;; `if (bodyRegion->empty()) bodyRegion->emplaceBlock()`: an unnamed entry block, the printer printing `{` and `}` around it
+    (a/add-region! state (b/ensure-block body))
+    (a/add-region! state cnd)
+    (b/add-attrs! state (a/parse-optional-attr-dict-with-keyword p))))
+
+(defn- do-print
+  [q op]
+  (let [[body cnd] (a/op-regions op)]
+    (a/print-string q " ")
+    (a/print-region q body false)
+    (a/print-string q " while ")
+    (a/print-region q cnd)
+    (a/print-optional-attr-dict-with-keyword q (a/op-attrs op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; shape.function_library (Shape.cpp:1235 FunctionLibraryOp::parse, :1261 FunctionLibraryOp::print)
+
+(defn- function-library-parse
+  [p state]
+  (a/add-attribute! state "sym_name" (a/parse-symbol-name p))
+  (b/add-attrs! state (a/parse-optional-attr-dict-with-keyword p))
+  (a/add-region! state (a/parse-region p []))
+  (a/parse-keyword p "mapping")
+  (let [loc (a/get-current-location p)
+        m (a/parse-attribute p 'none)]
+    (when-not (map? (c/resolve-attr-alias p m)) (a/emit-error p loc "invalid kind of attribute specified"))
+    (a/add-attribute! state "mapping" m)))
+
+(defn- function-library-print
+  [q op]
+  (a/print-string q " ")
+  (a/print-symbol-name q (c/get-attr op "sym_name"))
+  (a/print-optional-attr-dict-with-keyword q (a/op-attrs op) ["sym_name" "mapping"])
+  (a/print-string q " ")
+  (a/print-region q (region-of op) false false)
+  (a/print-string q " mapping ")
+  (a/print-attribute-without-type q (c/get-attr op "mapping")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; test.with_bounds_region (TestOpDefs.cpp:940 TestWithBoundsRegionOp::parse, :955 ::print)
+
+(defn- with-bounds-region-parse
+  [p state]
+  (b/add-attrs! state (a/parse-optional-attr-dict p))
+  ;; Parse the input argument
+  (let [arg (a/parse-argument p true false)]
+    ;; Parse the body region, and reuse the operand info as the argument info.
+    (a/add-region! state (a/parse-region p [arg] false))))
+
+(defn- with-bounds-region-print
+  [q op]
+  (let [r (region-of op)]
+    (a/print-optional-attr-dict q (a/op-attrs op))
+    (a/print-string q " ")
+    (a/print-region-argument q (first (nth (second r) 2)) [] false)
+    (a/print-string q " ")
+    (a/print-region q r false)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; registration; the function-like ops: parseFunctionOp and printFunctionOp with FunctionType's builder, as
+;; ml_program.func's (PDLInterp.cpp:215 FuncOp::parse, :227 ::print; EmitC.cpp:808 FuncOp::parse, :820 ::print;
+;; TestOpDefs.cpp:1015 ConversionFuncOp::parse, :1028 ::print; Shape.cpp:1315 FuncOp::parse, :1327 ::print)
+
+(doseq [nm ["pdl_interp.func" "emitc.func" "test.conversion_func_op" "shape.func"]]
+  (a/register-op! nm {:parse fl/parse-funclike :print fl/print-funclike}))
+
+(a/register-op! "emitc.expression" {:parse expression-parse :print expression-print :shadow-region-args expression-shadow
+                                    ;; ExpressionOp::getDefaultDialect (EmitC.td:620-622)
+                                    :default-dialect "emitc"})
+(a/register-op! "emitc.for" {:parse for-parse :print for-print})
+(a/register-op! "emitc.if" {:parse if-parse :print if-print})
+(a/register-op! "emitc.include" {:parse include-parse :print include-print})
+(a/register-op! "emitc.do" {:parse do-parse :print do-print})
+(a/register-op! "shape.function_library" {:parse function-library-parse :print function-library-print})
+(a/register-op! "test.with_bounds_region" {:parse with-bounds-region-parse :print with-bounds-region-print})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the test dialect's CompoundAAttr (`#test.cmpnd_a<1, !test.smpla, [5, 6]>`) and CompoundAType (`!test.cmpnd_a<...>`): one body
+;; (TestAttributes.cpp:37-61 CompoundAAttr::parse, ::print; TestTypes.cpp:152-178 CompoundAType::parse, ::print)
+
+(defn- parse-compound-a
+  [p kind]
+  (at/parse-punct p :less)
+  (let [width (at/parse-integer p "int")
+        _ (at/parse-punct p :comma)
+        one-type (at/parse-type p)
+        _ (at/parse-punct p :comma)
+        _ (at/parse-punct p :lsquare)
+        ;; while (!*parser.parseOptionalInteger(i)) { push; if (parser.parseOptionalComma()) break; }: an integer, then a
+        ;; comma or the end (no integer: the C++ dereferences an empty optional, which is not defined; taken as the end)
+        ints (loop [out []]
+               (if-let [i (at/parse-optional-integer p "int")]
+                 (let [out (conj out i)] (if (at/parse-optional-punct p :comma) (recur out) out))
+                 out))]
+    (at/parse-punct p :rsquare)
+    (at/parse-punct p :greater)
+    (list (if (= kind :attr) 'dialect-attr 'dialect-type) "test" "cmpnd_a"
+          {:widthOfSomething width :oneType one-type :arrayOfInts ints})))
+
+(defn- compound-a-text
+  ;; printer << "<" << getWidthOfSomething() << ", " << getOneType() << ", ["; interleaveComma(getArrayOfInts()); "]>"
+  ^String [form]
+  (let [m (nth form 3)]
+    (str "<" (:widthOfSomething m) ", " (at/type-text (:oneType m)) ", [" (str/join ", " (map str (:arrayOfInts m))) "]>")))
+
+(at/register-def! "test" :attr "cmpnd_a" {:parse (fn [p _] (parse-compound-a p :attr)) :print compound-a-text})
+(at/register-def! "test" :type "cmpnd_a" {:parse (fn [p _] (parse-compound-a p :type)) :print compound-a-text})

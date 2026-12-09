@@ -103,10 +103,15 @@ section holds (FallbackAsmResourceMap: a blob, a bool, an escaped string), with 
 
 ### Locations (`-mlir-print-debuginfo`)
 
-The parser's locations: an op written without `loc(...)` at its first token (its first result, else its name:
-`OperationParser::parseOperation`), a block argument at its name, the implicit module at `0:0`, each
-`"BUFFER":LINE:COL`; printed as `loc(...)` after the op, aliased `#locN` and deferred as AliasState does; a location
-nested in another (a fused location's, a name's child) printed by its alias. `-mlir-print-local-scope` prints them inline.
+The parser's locations: an op written without `loc(...)` at its name's token (`parseGenericOperation`'s `srcLocation`,
+`parseCustomOperation`'s `opLoc`: mlir/lib/AsmParser/Parser.cpp:1529, 2085, 2181; its first result's token, `parseOperation`'s
+`loc` at :1263, places only its errors; queue 633, L10), a block argument at its name, a built op or argument at its parent's,
+but for linalg's built regions (LinalgOps.cpp): a named op's arguments and ops at the unknown location (`fillStructuredOpRegion`,
+:151, :161), linalg.transpose's and linalg.broadcast's arguments at their operands' locations (`buildIdentityRegion`,
+`buildGenericRegion` :1116-1134), linalg.map's and linalg.reduce's short-form arguments at the unknown location
+(`addBodyWithPayloadOp`, :1546-1580), the implicit module at `0:0`, each `"BUFFER":LINE:COL`; printed as `loc(...)` after the
+op, aliased `#locN` and deferred as AliasState does; a location nested in another (a fused location's, a name's child) printed
+by its alias. `-mlir-print-local-scope` prints them inline.
 
 ## The hooks in D's and F's files
 

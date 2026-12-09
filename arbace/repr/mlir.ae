@@ -163,14 +163,33 @@
          op " (dialect " d ") at line " (+ base (dec (long line))) ":" col
          (when detail (str ": " detail)))))
 
+(defn- verifier-rejection
+  "A section that expects errors and whose read cannot finish because a custom printer cannot print its IR (mode :full's
+  layer prints each op written custom; MLIR's printers assume verified IR, AsmPrinter's verifyOpAndAdjustFlags): the first
+  error of track M's verifier (arbace.mlir.verify) when it gives exactly the section's expected diagnostics (arbace.mlir.diag,
+  -verify-diagnostics over the section's text), as mlir-opt's verifier rejects it; else nil. check-section's row is then an
+  :error, the section rejected as one the reader rejects (queue 633 M, tier 2's nil forms; doc/mlir/VERIFY.md, 633-M26)."
+  [^String s]
+  (try
+    (let [[forms] (g/parse-section s)
+          r ((requiring-resolve 'arbace.mlir.verify/verify-section) s forms)
+          j ((requiring-resolve 'arbace.mlir.diag/verify-buffer) "section" s (:diags r))]
+      (when (and (:ok j) (pos? (long (:expected j))))
+        (first (filter #(= :error (:severity %)) (:diags r)))))
+    (catch Exception _ nil)))
+
 (defn check-section
   "A section's round trip at the read level: [RESULT REASON stats] with RESULT :pass, :custom (an operation in a custom
   form: the reason names it, its dialect and its line in the section), :error (the reader rejects it: its message, and
   whether the section expects errors) or :fail (a judge failed: which)."
   ([^String s] (check-section s false 1))
   ([^String s expects ^long base]
-  (let [r (read-section s)]
+  (let [r (try (read-section s)
+               (catch Exception e (if-let [v (when expects (verifier-rejection s))] {:verifier-rejects v} (throw e))))]
     (cond
+      (:verifier-rejects r) (let [{:keys [line col message]} (:verifier-rejects r)]
+                              [:error (str "verify error at line " (+ base (dec (long line))) ":" col ": " message
+                                           " (the section expects errors)")])
       (:custom r) [:custom (custom-reason (:custom r) base)]
       (:error r) (let [{:keys [line col msg]} (:error r)]
                    [:error (str "read error at line " (+ base (dec (long line))) ":" col ": " msg
