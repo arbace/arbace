@@ -2172,6 +2172,28 @@ covers what.
   verification), `attrs.ae` and `attrs/llvm.ae` (`mlir/lib/Dialect/LLVMIR/IR/LLVMAttrs.cpp`'s `TBAANodeAttr::classof`), `generic.ae`
   (`mlir/lib/AsmParser/Parser.cpp`'s dialect resources and `Token.cpp`'s `getHexStringValue`), `ops/function.ae`
   (`mlir/include/mlir/Interfaces/FunctionInterfaces.h`'s `verifyTrait`) and `ops/linalg.ae` (`convertScalarToDtype`'s warning), the same way.
+- `arbace/repr/mlir/ops/verify_nvvm.ae`, `verify_xevm.ae`, `verify_transform.ae` and `verify_dialects.ae`
+  (`arbace.repr.mlir.ops.verify-nvvm`, `.verify-xevm`, `.verify-transform`, `.verify-dialects`: queue 633 track M4's hand ports,
+  doc/mlir/VERIFY.md, ML6) and `test/mlir/ops-e1e/nvvm.edn`, `xevm.edn`, `transform.edn`, `dialect-attrs.edn` (M5): ports of the `verify()` of
+  `mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp` (with `NVVMTargetAttr::verify`, `verifyTarget` and
+  `NVVMDialect::verifyOperationAttribute`), `XeVMDialect.cpp`, `ROCDLDialect.cpp`'s and
+  `mlir/lib/Dialect/Bufferization/IR/BufferizationDialect.cpp`'s `verifyOperationAttribute` (with
+  `mlir/lib/Interfaces/SideEffectInterfaces.cpp`'s `hasEffect` and the effect decorators' names of
+  `mlir/include/mlir/Interfaces/SideEffectInterfaces.td`; called at `mlir/lib/IR/Verifier.cpp`'s verifyOnEntrance by M4's
+  lines in `arbace/mlir/verify.ae`, since M5 through E1g's registry in `asm.ae`, which also take
+  `mlir/test/lib/Dialect/TestDyn/TestDynDialect.cpp`'s op verifier),
+  `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`'s `GPUModuleOp::verify`, `mlir/lib/Dialect/Linalg/TransformOps/LinalgMatchOps.cpp`,
+  `LinalgTransformOps.cpp` (InterchangeOp, PadOp, MultiTileSizesOp, PackGreedilyOp) and
+  `mlir/lib/Dialect/Transform/Interfaces/MatchInterfaces.cpp`, and the tables they read, `mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td`
+  (the WMMA shapes, `NVVMRequiresSM`); M4's additions to `arbace/mlir/preds.ae`, `mlir/preds-hand.edn` and
+  `arbace/mlir/verify_ods.ae` port the external models of `mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp` and
+  `mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp`, `VectorType::scaleElementBitwidth` (`mlir/lib/IR/BuiltinTypes.cpp`),
+  `mlir/lib/TableGen/CodeGenHelpers.cpp`'s successor message, `VectorType::allDimsScalable` (`mlir/include/mlir/IR/BuiltinTypes.td`),
+  setPropertiesFromAttr's properties (`mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp`, `mlir/lib/IR/ODSSupport.cpp`,
+  `mlir/lib/AsmParser/Parser.cpp`) and quote the predicates of `mlir/include/mlir/Dialect/ArmNeon/ArmNeon.td`,
+  `mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOps.td` and `mlir/test/lib/Dialect/Test/TestOps.td`; the messages are the LLVM Project's
+  text and the cases' sections the pinned `mlir/test`'s, all from `llvm-project-23.1.5.src.tar.xz`, under the Apache License 2.0
+  with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/repr/mlir/ops/scf.ae`, `affine.ae`, `linalg.ae` and `build.ae` (`arbace.repr.mlir.ops.scf`, `.affine`, `.linalg`,
   `.build`: MLIR's custom syntax, queue 633 track E2, ML4, doc/mlir/OPS-E2.md), the SSA-id mode of `arbace/repr/mlir/affine.ae`,
   `test/mlir/ops_e2.ae`, `test/mlir/controls-ops-e2.edn`, `test/mlir/linalg_named.ae` and the generated
@@ -2466,6 +2488,19 @@ covers what.
   emitCancelationCheckImpl, FinalizationInfo::mergeFiniBB, createOMPAlloc, createOMPAlignedAlloc, createOMPFree,
   getAddrOfDeclareTargetVar, registerTargetGlobalVariable and OffloadEntriesInfoManager::registerDeviceGlobalVarEntryInfo on
   the device) and `llvm/include/llvm/IR/IRBuilder.h` (CreateCast's value of the destination type); no code copied.
+- The Q6 second group's parts of `arbace/mlir/llvm/{ompb,omp,debug,cfg}.ae` and `arbace/mlir/llvm.ae`'s label records (O6's loop
+  transformations, debug info in outlined regions; MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q6's second group: O6's loop
+  transformations, and debug info in outlined regions"; queue 633, track Q6): ports of the LLVM Project's C++ from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (convertOmpCanonicalLoopOp, applyTile, applyFuse,
+  applyUnrollHeuristic, applyUnrollPartial, mapOmpLoop, lookupOMPLoop, invalidateOmpLoop), `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp`
+  (tileLoops, fuseLoops, unrollLoopHeuristic, unrollLoopPartial, restoreIPandDebugLoc, finalize's adoptDbgRecords),
+  `llvm/lib/Transforms/Utils/CodeExtractor.cpp` (fixupDebugInfoPostExtraction, applyFirstDebugLoc,
+  eraseDebugIntrinsicsWithNonLocalRefs, emitReplacerCall's location), `llvm/lib/IR/DIBuilder.cpp` (createFunction,
+  createSubroutineType, createAutoVariable, insertDeclare, insertDbgValueIntrinsic, finalizeSubprogram),
+  `llvm/lib/IR/DebugInfoMetadata.cpp` (DILocalScope::cloneScopeForSubprogram, cloneAndReplaceParentScope),
+  `llvm/lib/IR/DebugLoc.cpp` (replaceInlinedAtSubprogram), `llvm/lib/IR/DebugInfo.cpp` (updateLoopMetadataDebugLocations) and
+  `llvm/lib/IR/BasicBlock.cpp` (splitBasicBlockBefore); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
@@ -2576,6 +2611,13 @@ covers what.
   pin (setArmVectorLength's length check and message), and `arbace/repr/mlir/apfloat.ae`'s `convert-nan` (N3) follows
   `llvm/lib/Support/APFloat.cpp`'s IEEEFloat::convert, makeQuiet and isSignaling; no code copied. Under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below).
+- `go/arbace/mliri/ops_x86.ae` (x86's AVX and AVX-512 ops, doc/mlir/MLIRI.md §14; queue 633, N11) follows, at the same pin,
+  `mlir/include/mlir/Dialect/X86/X86.td` and `mlir/lib/Dialect/X86/IR/X86Dialect.cpp` (the ops and their intrinsics' operands),
+  `clang/lib/Headers/avxintrin.h`'s `_mm256_dp_ps`, `clang/lib/Headers/avx512vp2intersectintrin.h` and
+  `clang/lib/AST/ExprConstant.cpp`'s evaluation of the compress builtins; `go/arbace/mliri/ops_mem.ae`'s memref.view and
+  `value.ae`'s byte views follow `mlir/lib/Conversion/MemRefToLLVM/MemRefToLLVM.cpp`'s ViewOpLowering; `interp.go`'s lli result
+  and `arbace/mlir/mliri.ae`'s lli runs follow `llvm/tools/lli/lli.cpp` (the entry run as main, its result the exit status); no
+  code copied. Under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
 - `arbace/mlir/diag.ae`, `arbace/mlir/verify.ae` and `arbace/mlir/diag/check.ae` (`arbace.mlir.diag`, `arbace.mlir.verify`,
   `arbace.mlir.diag.check`, MLIR's crop, ML6, doc/mlir/VERIFY.md; queue 633, track M): ports of parts of the LLVM Project from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), function for function, each citing its

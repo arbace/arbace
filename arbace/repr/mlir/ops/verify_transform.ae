@@ -1,0 +1,193 @@
+(ns arbace.repr.mlir.ops.verify-transform
+  "The transform dialect's hand verifiers the widened table reaches (queue 633, track M4; doc/mlir/VERIFY.md, M4): ports at
+  llvmorg-23.1.5 of mlir/lib/Dialect/Linalg/TransformOps/LinalgMatchOps.cpp (every verify(): MatchStructuredOp, the body, dim,
+  input, init and result predicates, and StructuredOpPredicateOpTrait's verifyStructuredOpPredicateOpTrait, a trait every
+  structured predicate carries, run after the ODS invariants and before the op's verify as Op::verifyInvariants orders its
+  traits), mlir/lib/Dialect/Transform/Interfaces/MatchInterfaces.cpp's verifyTransformMatchDimsOp, and of
+  LinalgTransformOps.cpp's InterchangeOp, PadOp, MultiTileSizesOp and PackGreedilyOp verify(). A type implements
+  TransformHandleTypeInterface when K's table says so (mlir/preds.edn: any_op, normalized_op, op, test_dialect_op); an op
+  implements MatchOpInterface when its ODS traits name it. Loading it registers the ports (verify-util/port!)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private match-cpp "mlir/lib/Dialect/Linalg/TransformOps/LinalgMatchOps.cpp: ")
+(def ^:private linalg-cpp "mlir/lib/Dialect/Linalg/TransformOps/LinalgTransformOps.cpp: ")
+
+(defn- err [op & parts] (c/op-error op (apply str parts)))
+(defn- flag? [op ^String nm] (let [v (c/get-attr op nm)] (or (true? v) (= 'unit v))))
+(defn- present? [op ^String nm] (some? (c/get-attr op nm)))
+(defn- i64s [a] (or (c/array-values a) (when (vector? a) (mapv c/int-value a)) []))
+(defn- quoted-name [^String nm] (str "\"" nm "\""))
+
+(defn- handle-type?
+  ;; isa<TransformHandleTypeInterface> (mlir/preds.edn's translation)
+  [t]
+  (and (seq? t) (= 'dialect-type (first t)) (= "transform" (second t))
+       (contains? #{"any_op" "normalized_op" "op" "test_dialect_op"} (nth t 2 nil))))
+
+(defn- match-op-interface? [o]
+  (boolean (some #(= "MatchOpInterface" (:def %)) (:traits (asm/op-def (asm/op-name o))))))
+
+(defn- body-block [o] (second (first (asm/op-regions o))))
+(defn- block-ops [blk] (drop 3 blk))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; LinalgMatchOps.cpp
+
+(defn- verify-match-structured
+  ;; MatchStructuredOp::verify
+  [op]
+  (when-let [blk (body-block op)]
+    (let [args (nth blk 2)]
+      (cond (not= 1 (count args)) (err op "expected one body argument")
+            (not (handle-type? (second (first args)))) (err op "expected body argument to implement TransformHandleTypeInterface")
+            :else
+            (when-let [bad (first (remove match-op-interface? (butlast (block-ops blk))))]
+              {:message (err op "expects nested operations to implement MatchOpInterface")
+               :notes [[(vu/form-of bad) "offending operation"]]})))))
+
+(defn- verify-structured-predicate
+  ;; verifyStructuredOpPredicateOpTrait (StructuredOpPredicateOpTrait::verifyTrait, getOperandHandle)
+  [op]
+  (let [parent (vu/parent-op op)]
+    (when (vu/known?)
+      (if-not (and parent (= "transform.match.structured" (asm/op-name parent)))
+        (err op "expects parent op to be 'transform.match.structured'")
+        (let [blk (body-block parent) arg (first (vu/block-args blk))
+              v (nth (first (get (vu/operand-groups op) "operand_handle")) 2 nil)]
+          (when (and arg v (not= (first arg) (first v)))
+            (err op "expected predicate to apply to the surrounding structured op")))))))
+
+(defn- verify-match-dims
+  ;; transform::verifyTransformMatchDimsOp (llvm::unique: adjacent repeats)
+  [op raw inverted all]
+  (cond (and all inverted) (err op "cannot request both 'all' and 'inverted' values in the list")
+        (and all (seq raw)) (err op "cannot both request 'all' and specific values in the list")
+        (and (not all) (empty? raw)) (err op "must request specific values in the list if 'all' is not specified")
+        (some (fn [[a b]] (= a b)) (partition 2 1 raw)) (err op "expected the listed values to be unique")))
+
+(defn- verify-structured-body
+  ;; MatchStructuredBodyOp::verify
+  [op]
+  (let [n (+ (if (present? op "reduction_position") 1 0) (if (flag? op "passthrough") 1 0) (if (flag? op "elementwise") 1 0)
+             (if (present? op "contraction") 1 0))
+        ct (c/get-attr op "contraction")]
+    (cond (> n 1) (err op "only one of {\"reduction_position\", \"passthrough\", \"elementwise\", \"contraction\"} is allowed")
+          (and (vector? ct) (not= 2 (count ct))) (err op "expects \"contraction\" to contain two elements"))))
+
+(defn- verify-structured-dim
+  ;; MatchStructuredDimOp::verify
+  [op]
+  (if (and (flag? op "parallel") (flag? op "reduction"))
+    (err op "cannot request the same dimension to be both parallel and reduction")
+    (verify-match-dims op (i64s (c/get-attr op "raw_dim_list")) (flag? op "is_inverted") (flag? op "is_all"))))
+
+(defn- verify-structured-operand
+  ;; verifyStructuredOperandOp, then verifyTransformMatchDimsOp (MatchStructuredInputOp, MatchStructuredInitOp::verify)
+  [op]
+  (let [raw (i64s (c/get-attr op "raw_position_list"))]
+    (cond (and (flag? op "permutation") (flag? op "projected_permutation"))
+          (err op (quoted-name "permutation") " and " (quoted-name "projected_permutation") " are mutually exclusive")
+          (and (> (count raw) 1) (seq (asm/op-result-types op)))
+          (err op "cannot bind multiple inputs/inits to the same value")
+          :else (verify-match-dims op raw (flag? op "is_inverted") (flag? op "is_all")))))
+
+(defn- verify-structured-result
+  ;; MatchStructuredResultOp::verify
+  [op]
+  (let [any (flag? op "any") single (flag? op "single")]
+    (cond (not= (or any single) (handle-type? (first (asm/op-result-types op))))
+          (err op "expects either the any/single keyword or the type value handle result type")
+          (and any single) (err op "'any' and 'single' are mutually exclusive"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; LinalgTransformOps.cpp
+
+(defn- permutation-of-seq? [xs] (= (sort xs) (range (count xs))))
+
+(defn- verify-interchange
+  ;; InterchangeOp::verify (the ArrayRef<int64_t> streamed: ", " between)
+  [op]
+  (let [p (i64s (c/get-attr op "iterator_interchange"))]
+    (when-not (permutation-of-seq? p)
+      (err op "expects iterator_interchange to be a permutation, found " (apply str (interpose ", " p))))))
+
+(defn- verify-pad
+  ;; PadOp::verify (getMixedPadToMultipleOf: as many as static_pad_to_multiple_of)
+  [op]
+  (let [nofold (c/get-attr op "nofold_flags") dims (c/get-attr op "padding_dimensions")
+        mult (c/get-attr op "static_pad_to_multiple_of") copy-back (c/get-attr op "copy_back_op")]
+    (or (when (some #(not (contains? #{0 1} %)) (i64s nofold))
+          (err op "expects nofold_flags to contain booleans (0/1), found " (asm/attribute-text nofold)))
+        (when (some neg? (i64s dims))
+          (err op "expects padding_dimensions to contain positive integers, found " (asm/attribute-text dims)))
+        (when (and (seq (i64s mult)) (not= (count (i64s mult)) (count (i64s dims))))
+          (err op "expects as many multiples as padding_dimensions"))
+        (some (fn [t] (when-not (permutation-of-seq? (i64s t))
+                        (err op "expects transpose_paddings to be a permutation, found " (asm/attribute-text t))))
+              (c/get-attr op "transpose_paddings"))
+        (when (and (string? copy-back)
+                   (not (contains? #{"bufferization.materialize_in_destination" "linalg.copy" "none"} copy-back)))
+          (err op "invalid copy_back_op")))))
+
+(defn- verify-multitile-sizes
+  ;; MultiTileSizesOp::verify (low_size, high_size, split_point)
+  [op]
+  (let [[a b s] (map c/type-text (asm/op-result-types op))]
+    (when (or (not= a b) (not= a s)) (err op "expects all results type to be the same"))))
+
+(def ^:private dynamic Long/MIN_VALUE)
+
+(defn- verify-pack-greedily
+  ;; PackGreedilyOp::verify (getMixedMatmulPackedSizes: a dynamic entry the next matmul_packed_sizes operand,
+  ;; getConstantIntValue of its defining constant)
+  [op]
+  (let [order (i64s (c/get-attr op "matmul_inner_dims_order"))
+        nmo (i64s (c/get-attr op "matmul_padded_sizes_next_multiple_of"))
+        static (i64s (c/get-attr op "static_matmul_packed_sizes"))
+        dyn (map #(nth % 2 nil) (get (vu/operand-groups op) "matmul_packed_sizes"))
+        const-of (fn [v] (let [d (vu/defining-op v)]
+                           (when (and d (contains? #{"arith.constant" "llvm.mlir.constant"} (asm/op-name d)))
+                             (some-> (c/get-attr d "value") c/int-value long))))
+        mixed (loop [ss static ds dyn out []]
+                (if-let [[s & ss] (seq ss)]
+                  (if (= dynamic s)
+                    (recur ss (rest ds) (conj out (if-let [v (first ds)] (or (const-of v) ::unknown) ::no-forms)))
+                    (recur ss ds (conj out s)))
+                  out))]
+    (cond (not (and (every? #(< -1 % (count order)) order) (apply distinct? -1 order)))
+          (err op (quoted-name "matmul_inner_dims_order") " is not a valid permutation")
+          (seq nmo)
+          (when-not (some #{::no-forms} mixed)
+            (when (some (fn [[s n]] (and (not= 0 n) (not= 0 s))) (map vector mixed nmo))
+              (err op "at most one of the packed_size and the padded_sizes_next_multiple_of can be nonzero for the matmul strategy"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; registration
+
+(defn- reg [nm f cpp] (vu/port! nm {:verify f :cpp cpp :by "M4"}))
+
+(def ^:private trait-cpp (str match-cpp "transform::detail::verifyStructuredOpPredicateOpTrait"))
+(def ^:private dims-cpp "mlir/lib/Dialect/Transform/Interfaces/MatchInterfaces.cpp: transform::verifyTransformMatchDimsOp")
+
+(reg "transform.match.structured" verify-match-structured [(str match-cpp "MatchStructuredOp::verify")])
+(doseq [[nm f cls] [["transform.match.structured.body" verify-structured-body "MatchStructuredBodyOp"]
+                    ["transform.match.structured.dim" verify-structured-dim "MatchStructuredDimOp"]
+                    ["transform.match.structured.input" verify-structured-operand "MatchStructuredInputOp"]
+                    ["transform.match.structured.init" verify-structured-operand "MatchStructuredInitOp"]
+                    ["transform.match.structured.result" verify-structured-result "MatchStructuredResultOp"]
+                    ["transform.match.structured.classify_contraction_dims" nil nil]
+                    ["transform.match.structured.classify_convolution_dims" nil nil]
+                    ["transform.match.structured.num_inits" nil nil]
+                    ["transform.match.structured.num_inputs" nil nil]
+                    ["transform.match.structured.rank" nil nil]]]
+  (reg nm (if f (fn [op] (or (verify-structured-predicate op) (f op))) verify-structured-predicate)
+       (cond-> [trait-cpp] cls (conj (str match-cpp cls "::verify"))
+               (contains? #{"MatchStructuredDimOp" "MatchStructuredInputOp" "MatchStructuredInitOp"} cls) (conj dims-cpp))))
+(reg "transform.structured.interchange" verify-interchange [(str linalg-cpp "InterchangeOp::verify")])
+(reg "transform.structured.pad" verify-pad [(str linalg-cpp "PadOp::verify")])
+(reg "transform.structured.multitile_sizes" verify-multitile-sizes [(str linalg-cpp "MultiTileSizesOp::verify")])
+(reg "transform.structured.pack_greedily" verify-pack-greedily [(str linalg-cpp "PackGreedilyOp::verify")])

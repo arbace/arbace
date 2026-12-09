@@ -76,3 +76,28 @@
 ^bb1:
   "preds.op"() : () -> ()
 }) : () -> ()
+
+// -----
+
+// Queue 633 M4's dialects (acc, arm_sme, omp, shard): their types and enum attributes, which the tier's sections do not
+// hold (spellings of the dialects' assembly formats; acc's par_dim and par_dims the reader does not read: left).
+"preds.m4"() {t = [!acc.data_bounds_ty, !acc.declare_token, !acc.private_type<memref<f32>>],
+  ha = #acc<defaultvalue none>, hb = #acc.combined_constructs<kernels_loop>, hc = #acc.device_type<none>,
+  hf = #acc.gang_arg_type<Num>, hg = #acc.reduction_operator<add>, ia = #arm_sme.kind<add>, ib = #arm_sme.layout<horizontal>,
+  ic = #arm_sme.type_size<byte>, ja = #omp<access_group_modifier(cgroup)>, jb = #omp<bindkind thread>,
+  jc = #omp<grainsizetype strict>, jd = #omp<numtaskstype strict>, je = #omp<fallback_modifier(abort)>,
+  jf = #omp<order_mod reproducible>, ka = #shard<partial sum>} : () -> ()
+
+// -----
+
+// Queue 633 M4: arm_sme ops for the hand leaves op-candidates does not reach (its cap spends on the attributes before the
+// one-off types; it writes the optional operands all present or all absent): an outer product whose result is a tile
+// (OuterProductResultTileTypeConstraint's positive, ArmSMEOps.td:694-702), one with lhsMask and no rhsMask (the masks'
+// presence, :714), a tile_load with padding and no mask (:327-330). Generic text; they need not verify.
+"preds.m4_ops"() ({
+^bb0(%a: vector<[4]xf32>, %k: vector<[4]xi1>, %m: memref<?x?xf32>, %i: index, %p: f32):
+  %0 = "arm_sme.outerproduct"(%a, %a) <{kind = #arm_sme.kind<add>, operandSegmentSizes = array<i32: 1, 1, 0, 0, 0>}> : (vector<[4]xf32>, vector<[4]xf32>) -> vector<[4]x[4]xf32>
+  %1 = "arm_sme.outerproduct"(%a, %a, %k) <{kind = #arm_sme.kind<add>, operandSegmentSizes = array<i32: 1, 1, 1, 0, 0>}> : (vector<[4]xf32>, vector<[4]xf32>, vector<[4]xi1>) -> vector<[4]x[4]xf32>
+  %2 = "arm_sme.tile_load"(%m, %i, %i, %p) <{layout = #arm_sme.layout<horizontal>, operandSegmentSizes = array<i32: 1, 2, 1, 0>}> : (memref<?x?xf32>, index, index, f32) -> vector<[4]x[4]xf32>
+  "preds.op"() : () -> ()
+}) : () -> ()

@@ -48,15 +48,19 @@
   (if (.startsWith f "@") (subs f 1) (str src "/" f)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; a file's runs: the RUN lines that pipe mlir-runner into FileCheck
+;; a file's runs: the RUN lines that pipe mlir-runner into FileCheck (or, since queue 633's N11, mlir-translate --mlir-to-llvmir
+;; into lli: the X86 tests')
 
-(def runner-tools #{"mlir-runner" "mlir-cpu-runner"})
+(def runner-tools #{"mlir-runner" "mlir-cpu-runner" "lli"})
 
 (def runner-substitutions
   "lit's substitutions that name the runner, as the pin's mlir/test/Integration/lit.local.cfg makes them:
   configure_aarch64_mcr_cmd's %mcr_aarch64_cmd is `mlir-runner` unless the build runs AArch64's tests under an emulator
   (ARM_EMULATOR_EXECUTABLE, then the emulator before it): mliri runs the program, so the runner alone (queue 633, N3)."
-  [["%mcr_aarch64_cmd" "mlir-runner"]])
+  [["%mcr_aarch64_cmd" "mlir-runner"]
+   ;; Vector/CPU/X86's and its AMX's lit.local.cfg: %lli is `lli`, under Intel SDE when the build names it (`sde -tgl -- lli`,
+   ;; `sde -spr -- lli`); mliri runs the program, so lli alone (queue 633, N11)
+   ["%lli" "lli"]])
 
 (defn- substitute-runner ^String [^String line]
   (reduce (fn [^String l [k v]] (.replace l ^String k ^String v)) line runner-substitutions))
@@ -76,7 +80,9 @@
 (def runner-value-options
   "mlir-runner's options (JitRunner.cpp's cl::opts and the ExecutionEngine's) that take their value as the next word when written
   without `=`."
-  #{"e" "entry-point-result" "shared-libs" "march" "mcpu" "mattr" "object-filename" "dump-object-file"})
+  #{"e" "entry-point-result" "shared-libs" "march" "mcpu" "mattr" "object-filename" "dump-object-file"
+    ;; lli's (llvm/tools/lli/lli.cpp: --entry-function, --dlopen)
+    "entry-function" "dlopen"})
 
 (defn runner-options
   "mlir-runner's ARGS as {name value}: `-x v`, `-x=v`, `--x=v`; a flag's value true."
@@ -125,10 +131,18 @@
                                 (rseq (subvec lines 0 k))))]
     (vec
      (for [[k [l stages]] (map-indexed vector lines)
-           :let [ri (first (keep-indexed (fn [i s] (when (runner-tools (:tool s)) i)) stages))]
+           :let [ri (first (keep-indexed (fn [i s] (when (and (runner-tools (:tool s))
+                                                               ;; lli runs LLVM IR: mlir-translate --mlir-to-llvmir's
+                                                               (or (not= "lli" (:tool s))
+                                                                   (let [t (get stages (dec i))]
+                                                                     (and t (= "mlir-translate" (:tool t))
+                                                                          (some #(= "mlir-to-llvmir" (:name %)) (runs/options (:args t)))))))
+                                                      i))
+                                      stages))]
            :when ri
            :let [runner (nth stages ri)
                  ropts (runner-options (:args runner))
+                 lli? (= "lli" (:tool runner))
                  opt (fn [n d] (let [v (get ropts n)] (if (string? v) v d)))
                  before (subvec stages 0 ri)
                  popts (let [o (opt-options before)]
@@ -137,8 +151,10 @@
                  after (subvec stages (inc ri))
                  fcs (first (filter #(= "FileCheck" (:tool %)) after))]]
        {:line (:line l)
-        :entry (opt "e" "main")
-        :result (opt "entry-point-result" "f32")
+        ;; lli: its --entry-function (default main), its result the exit status (lli.cpp; the driver's
+        ;; --entry-point-result lli)
+        :entry (if lli? (opt "entry-function" "main") (opt "e" "main"))
+        :result (if lli? "lli" (opt "entry-point-result" "f32"))
         :not (:not runner)
         :stderr (boolean (stderr-merged? (:cmd runner)))
         :filecheck (when fcs (:args fcs))
@@ -644,8 +660,13 @@
         cres (vec
               (for [c controls
                     :let [[x r] (by-id (:subject c))]]
-                (if-not (or (#{:semantics-mutate :floats-mutate :floats-nan-rule :yaml-echo-mutate} (:kind c)) (and x (= :read (:read x))))
+                (cond
+                  (not (or (#{:semantics-mutate :floats-mutate :floats-nan-rule :yaml-echo-mutate} (:kind c)) (and x (= :read (:read x)))))
                   [(:id c) :left "its subject is not in this run"]
+                  ;; a swap-check's other run too (an --only list may hold its subject alone)
+                  (and (= :swap-check (:kind c)) (not (by-id (:other c))))
+                  [(:id c) :left "its other run is not in this run"]
+                  :else
                   (case (:kind c)
                     :positive (let [[o e cd] (outs (:subject c))
                                     v (first (judge-run r (src-path src (:file x)) o e cd))]

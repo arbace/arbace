@@ -447,11 +447,30 @@
                                 :else (recur (rest xs) (inc idx))))))]
               (if (= :stop (first r)) (second r) (recur (inc i) (long (second r)))))))))))
 
+(defn- blocks-after
+  "The labels of the blocks after the op's block in its region, found in the section's forms (asm/*verify-forms*, the op
+  by identity), or nil when they are not there (a successor predicate that asks is then refused)."
+  [form]
+  (when-let [forms asm/*verify-forms*]
+    (let [found (volatile! nil)]
+      ((fn walk [ops]
+         (doseq [o ops :while (nil? @found) :when (and (seq? o) (= 'op (first o)))]
+           (doseq [r (asm/op-regions o) :while (nil? @found)]
+             (let [blks (vec (rest r))]
+               (dotimes [i (count blks)]
+                 (when (and (nil? @found) (some #(identical? form %) (drop 3 (nth blks i))))
+                   (vreset! found (mapv second (subvec blks (inc i))))))
+               (when (nil? @found) (walk (for [b blks x (drop 3 b)] x)))))))
+       forms)
+      @found)))
+
 (defn- check-successors
-  "genSuccessorVerifier: each successor of a group with a predicate."
-  [op ods-op o]
+  "genSuccessorVerifier: each successor of a group with a predicate (CodeGenHelpers.cpp:241-250's message). `form` the op
+  as the section holds it: a predicate's `($_op).getBlock()` is its block there (queue 633 M4)."
+  [op ods-op o form]
   (let [succs (vec (:succ o))
-        specs (:successors ods-op)]
+        specs (:successors ods-op)
+        view (delay {:name (op-name op) :blocks-after (blocks-after form)})]
     (loop [i 0 index 0]
       (if (= i (count specs))
         nil
@@ -462,9 +481,9 @@
                   r (loop [xs ss idx index]
                       (if (empty? xs)
                         [:next idx]
-                        (let [ok (evaluate op ods-op :successor (:name s) c {'self (first xs)})]
+                        (let [ok (evaluate op ods-op :successor (:name s) c {'self (first xs) 'op @view})]
                           (cond (map? ok) [:stop ok]
-                                (false? ok) [:stop (error-at op (str "successor #" idx " ('" (:name s) ")' failed to verify constraint: " (:summary c)))]
+                                (false? ok) [:stop (error-at op (str "successor #" idx " ('" (:name s) "') failed to verify constraint: " (:summary c)))]
                                 :else (recur (rest xs) (inc idx))))))]
               (if (= :stop (first r)) (second r) (recur (inc i) (long (second r)))))))))))
 
@@ -482,7 +501,8 @@
   ([op] (verify-op op nil))
   ([op aliases]
    (when-let [ods-op (asm/op-def (op-name op))]
-     (let [[op r] (with-aliases op aliases)]
+     (let [form op
+           [op r] (with-aliases op aliases)]
        (or r
            (let [op (with-storage op ods-op)
                  o (opts op)
@@ -502,7 +522,7 @@
                    (when (some #(= :pred (:kind %)) (:traits ods-op))
                      (check-pred-traits op ods-op (op-view ods-op op o ins outs gs)))
                    (check-regions op ods-op o)
-                   (check-successors op ods-op o)))))))))
+                   (check-successors op ods-op o form)))))))))
 
 (defn verify-trait
   "The structural trait `def` of the op (\"AttrSizedOperandSegments\", \"AttrSizedResultSegments\"): verifyValueSizeAttr
@@ -609,6 +629,26 @@
                              (sort-by :name (:attributes ods-op)))]
                  (if (and ad (:severity f)) (assoc f :at ad) f)))))))))
 
+(def ^:private default-conversions
+  "mlir/lib/IR/ODSSupport.cpp's convertFromAttribute by the property's storage type, for a property whose
+  convertFromAttribute is the default `convertFromAttribute($_storage, $_attr, $_diag)` (mlir/include/mlir/IR/
+  Properties.td:72-74, IntArrayProp's :583-585): the attribute class it takes and its error. int64_t, int32_t, int8_t
+  (ODSSupport.cpp:22-63) an IntegerAttr (a BoolAttr is one), uint8_t (:65-76) too, std::string a StringAttr (:82-89), bool a
+  BoolAttr (:95-102), a SmallVector of int64_t or int32_t a DenseI64ArrayAttr or DenseI32ArrayAttr (:142-170)."
+  {"int64_t" ["mlir::IntegerAttr" "expected IntegerAttr"] "int32_t" ["mlir::IntegerAttr" "expected IntegerAttr"]
+   "int8_t" ["mlir::IntegerAttr" "expected IntegerAttr"] "uint8_t" ["mlir::IntegerAttr" "expected IntegerAttr"]
+   "std::string" ["mlir::StringAttr" "expected StringAttr"] "bool" ["mlir::BoolAttr" "expected BoolAttr"]
+   "::llvm::SmallVector<int64_t>" ["mlir::DenseI64ArrayAttr" "expected DenseI64ArrayAttr"]
+   "::llvm::SmallVector<int32_t>" ["mlir::DenseI32ArrayAttr" "expected DenseI32ArrayAttr"]})
+
+(defn- property-conversion-error
+  "A written property's conversion error (the message after `for `NAME`: `), nil when it converts or its conversion is
+  not one of default-conversions (not judged)."
+  [c v]
+  (when (= "return convertFromAttribute($_storage, $_attr, $_diag);" (str/trim (str (:convert-from-attribute c))))
+    (when-let [[cls msg] (default-conversions (str/trim (str (:storage-type c))))]
+      (when (false? (try (pr/cpp-isa? v cls) (catch Exception _ nil))) msg))))
+
 (defn verify-properties-conversion
   "The parse-time setPropertiesFromAttr of an op written with `<{...}>` (OpDefinitionsGen.cpp's genPropertiesSupport,
   called by Parser.cpp's parseGenericOperation, and parseCustomOperation's once the op is made: here a linalg structured
@@ -628,6 +668,7 @@
          (let [[op r] (with-aliases op aliases)]
            (or r
                (let [m (:props (opts op))]
+                 (or
                  (some (fn [a]
                          (when (attr-has? m (:name a))
                            (let [c (constraint (:constraint a)) v (attr-get m (:name a)) ok (stored? c v)]
@@ -638,7 +679,16 @@
                                                               " for op " (op-name op) ": Invalid attribute `" (:name a)
                                                               "` in property conversion: " (p/attr-str (canonical-floats v)))}
                                    :else nil))))
-                       (sort-by :name (:attributes ods-op)))))))))))
+                       (sort-by :name (:attributes ods-op)))
+                 ;; then the properties in their order (OpDefinitionsGen.cpp:1360-1371, :1460-1497): each written one
+                 ;; through its convertFromAttribute, `for `NAME`: ` and its error (queue 633 M4, IR/invalid-properties.mlir)
+                 (some (fn [pspec]
+                         (when (attr-has? m (:name pspec))
+                           (when-let [msg (property-conversion-error (constraint (:constraint pspec)) (attr-get m (:name pspec)))]
+                             {:severity :error :at (at op)
+                              :message (str "invalid properties " (p/attr-str (canonical-floats (sorted-dict m)))
+                                            " for op " (op-name op) ": for `" (:name pspec) "`: " msg)})))
+                       (:properties ods-op)))))))))))
 
 (defn verify-format-types
   "genParserTypeResolution's check of a custom op read by its declarative format (OpFormatGen.cpp:1700): the variables
