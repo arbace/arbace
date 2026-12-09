@@ -1098,8 +1098,45 @@ private helpers by var); generalizing P's `function_control` helpers into the bi
 track's file: the new `symbolize-bit-enum` and `stringify-bit-enum` stand beside them).
 
 **Left.** None of the read cell's deferred rows is E1's: the 120 were the verifier's, M's, and M5's record closed them (0 left on
-the merged tree). Of
-SPIR-V's C++ syntax, what no row of the matrix holds.
+the merged tree). Of SPIR-V's C++ syntax, what no row of the matrix holds.
+
+## E1k: tier 2 measured (2026-12-09)
+
+The coordinator's E1k brief: tier 2 (MLS3 (a): "the core tier for all four cells, then tier 2, read and print for every dialect,
+after the row"), measured first, the matrix unchanged (no `cells.edn`, matrix, scores or crops edit, no corpus counted in a cell;
+whether tier 2 enters the row is the user's call). Measured at `009a7723f` (mlir2-1208 `6f4fa081e`, next merged at `063184d1c`,
+with E1j), through the guard, one process at a time; nothing recorded.
+
+**The corpus.** `test/mlir/corpora.edn`'s `:mlir-test-all` (tier 2, listed and not owed): `bin/repr-mlir corpus list mlir-test-all
+--sections` (21,103 sections, the survey's 2,937 files), less the files of `test/mlir/corpus-tier.tsv` and
+`test/mlir/corpus-conversion.tsv` (the core tier's and the core conversions', measured by the read cell): 1,731 files, 10,975
+sections, among them Integration's and mlir-runner's files (their eval corpora read here as text). The round trip's list
+(ID FILE START END EXPECTS, as `bin/lib/repr-mlir/read.bash`'s `read_list` writes the core tier's, EXPECTS `y` when the section
+has an expected-* line) and the diag check's (ID FILE START END KIND CORPUS, as `bin/lib/repr-mlir/diag.bash` writes it: kinds
+pass, parse-print and execution, or an expected-* line; 8,671) made from it by awk; then `arbace_tool -m arbace.repr.mlir check
+LIST ROWS --level roundtrip --threads 4` (09:25:17Z-09:27:17Z, 2.1 GB peak) and `arbace_tool -m arbace.mlir.diag.check LIST ROWS
+LIST test/mlir yes "" partial ""` (`--verify`, 09:29:50Z-09:41:36Z, 2.0 GB peak; its "not recorded" problems and the core tier's
+controls' absence expected: a measurement).
+
+**Read and print** (the round trip: `:full` printed back byte for byte, the `.ae` read back, the generic print read again, the
+canonical print read again): 9,904 pass, 354 n/a (the reader rejects a section that expects errors), 717 not passing:
+
+| kind | sections | what | owner |
+|---|---|---|---|
+| custom C++ parser not ported | 292 | 29 ops: spirv 192 (SpecConstant 64, mlir.selection 38, EntryPoint 32, CompositeInsert 15, 15 more 43), pdl_interp.func 49, emitc 45 (func 24, expression 9, do 7, include, if, for), shape.function_library 4, test 2 | E1 |
+| `custom<NAME>` directive not registered | 110 | spirv 58 (ImageOperands 52, SwitchOpCases 6), transform 23, emitc 22, pdl 7 | E1 (C++ pairs) unless D |
+| format engine | 100 | a type with no resolver 95 (arm_sme 63, spirv atomics 20, arm_sve 12), a TypesMatchWith transformer 5 | D |
+| no parser, no ODS record | 25 | transform.test.* (the test extension) | H or E1 |
+| read error, valid section | 144 | E1's alias bug 61 (vector.transfer_read/write, memref.global), spirv.GlobalVariable 1; not MLIR 52 (Target/Wasm); `#gpu.loop_dim_map`'s bare affine maps 17; example tools' dialects 14 (toy, transform.my) | E1; corpus; attribute syntax; by design |
+| fail | 46 | `:full` layer 17 (spirv.module with an empty body 16, irdl.dialect 1), canonical print in a valid section 4, canonical print of a section expecting errors 18, a nil form printed 5, the test dialect's C++ attribute and type parsers 2 | P; M and P; E1 |
+
+**The verifier** over tier 2: expects 4,178 (927 pass, 736 fail, 1,107 refused by the ODS half, 187 custom, 1,221 left),
+valid 4,493 (4,277 pass, 82 fail: E1's alias bug 59, the verifier's false positives 16 (tosa.cond_if 4, wasmssa.import_global 3,
+transform.smt.constrain_params 3, smt.check 1, spirv.Tosa.AvgPoolND 1, ...), at resolution 7; 134 custom); by
+`divergences-diag.edn`'s classes: not-ported 602, ods-refused 1,107, op-verifier 79, reader-diverges 111, ods-invariants 4
+(M's and K's), custom-not-ported 321 (the read refusals again), left-to-passes 1,221 (n/a).
+
+Posted on the board 2026-12-09T09:42:37Z (two lines, "E1k (1)"). The ports (E1k (3)) follow, most sections first.
 
 ## 23.1.7 against the pin
 
