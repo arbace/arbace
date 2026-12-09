@@ -555,6 +555,56 @@ has no `META-INF/services` resource; jrt's registry is the build's); `test/progr
 of the new and changed classes, 0 refused; j2g's analysis of the five programs (`bin/java-check --analyze-only`), 0
 refused. The interpreted and compiled runs need an executable of this world (`bin/arbace-go --gate-build`): pending.
 
+## As built: JB2, java.time.chrono's non-ISO calendars (branch `jb2-1207`, 2026-12-07)
+
+The plan to complete java.base (the user's decision of 2026-12-07: API complete first, then behaviour), its
+milestone JB2. (Not the amendment JB2 of 2026-10-10 above, `TreeMap`'s variants: the plan's milestones reuse the
+letters.) The twelve public types of `java.time.chrono` the Go build lacked are in: `HijrahChronology`,
+`HijrahDate`, `HijrahEra`, `JapaneseChronology`, `JapaneseDate`, `JapaneseEra`, `MinguoChronology`,
+`MinguoDate`, `MinguoEra`, `ThaiBuddhistChronology`, `ThaiBuddhistDate`, `ThaiBuddhistEra`.
+
+- **The closure**: `test/jrt/jrt_sources.ae`'s `time-sources` names the twelve files (jdk26u at baf63fb,
+  `src/java.base/share/classes/java/time/chrono/`); `sun.util.calendar.LocalGregorianCalendar` (the Japanese
+  eras, `CalendarSystem.forName("japanese")`) was in since queue 543, with `JapaneseImperialCalendar` and
+  `BuddhistCalendar`.
+- **The registry**: the variant `overlay/jdk/variants/AbstractChronology.ae` (ISO alone, no `ServiceLoader`) is
+  gone: jdk26u's `initCache` registers the four built-in chronologies, then a program's providers through jrt's
+  closed-world `ServiceLoader` (the overlay, J2G-SPEC §4.1, "Roots from a program's metadata"), then ISO;
+  `Chronology.of` and `getAvailableChronologies` keep their `ServiceLoader` lookups, `ofLocale` the `ca` extension.
+- **The Hijrah configuration**: `bin/jrt-convert`'s data step copies
+  `java/time/chrono/hijrah-config-Hijrah-umalqura_islamic-umalqura.properties` into `jdk/data` as the JDK build
+  copies the resource; `HijrahChronology` reads it by `getResourceAsStream` (j2g's `Class.getResourceAsStream`
+  over the embedded data). Its `CONF_PATH` (`${java.home}/conf/chronology`, a deployment's extra Hijrah variants)
+  is jdk26u's: on the Go build there is none.
+- **The calendar data**: the era and month names, the localized patterns and the calendars' display names come
+  from the CLDR bundles through jrt's `CalendarDataUtility` (its `japanese.`, `roc.`, `buddhist.` and `islamic.`
+  keys were transcribed already). `text-locales` gains `th` and `ar-SA` (the Thai Buddhist and Hijrah calendars'
+  locales: `FormatData_th`, `TimeZoneNames_th`, `CurrencyNames_th`, `LocaleNames_th`, `CollationData_th`,
+  `FormatData_ar_SA`, `LocaleNames_ar_SA`); ja's and zh-Hant's bundles were in. This widens CDR1's list (the user's
+  of 2026-11-05) by two locales: the main session's to keep or revert.
+- **The conversion**: `bin/jrt-convert update` (javac's tool `javac-9ca3867c019561db2d88`, `REPR_JAVA_STALE_OK=1`;
+  4285 s under the heavy lock at 14 GiB): 4042 Java files, 0 failed, 0 javac errors, 7921 javac classes; against
+  the committed forms 19 added (the twelve classes and the seven locale bundles), 6 changed (`java/time/chrono.ae`,
+  the locale packages, `LocaleDataIndex`, and `jdk/internal/access.ae`, whose load order the last commit's
+  `predict` left unsorted), 0 removed; 134 data files (+1). The provenance's reader hash is the checkout's again.
+  `update` runs every step `verify` runs and wrote `jdk/` from that run, so `verify` gives the committed tree.
+- **j2g**: `bin/j2g --analyze-only --jdk jdk/forms` (the gate executable `5a068f151ea3` as the tools' host, two
+  jobs): 4042 files, 7823 classes, 0 analysis failures, no refused method.
+- **The proof**: a new corpus of `bin/java-check`, `:jb` (`test/java/jb/`, `:root :checkout`; Arbace's own
+  programs of java.base's API, each judged by the JDK's recorded stdout, no golden file), its first five programs
+  recorded on jdk26u's JDK (`--record-ref --only test/java/jb/`: t08759-t08763, all pass on the JDK):
+  `JapaneseChrono` (ISO round trips at every era boundary from Meiji 6 to Reiwa, fields and ranges, plus/minus/
+  until, periods, the errors of dates outside an era or before Meiji 6), `HijrahChrono` (Umm al-Qura: ISO round
+  trips, month lengths, the range limits AH 1300-1600 and their errors), `MinguoThaiChrono` (both eras either
+  side of year 1), `ChronoLookup` (`Chronology.of` by id and calendar type, `ofLocale`, `getAvailableChronologies`,
+  `ChronoLocalDate.from`, each chronology's dates of the others) and `ChronoFormat` (`DateTimeFormatter`'s
+  localized styles, era names in three styles, patterns and parsing back, in ja_JP_JP, th_TH, ar_SA, zh_TW and
+  en_US; non-ASCII printed as `\uXXXX` escapes so that stdout's encoding does not matter).
+- **jtreg**: jdk26u's tests of these calendars are TestNG or JUnit (`test/jdk/java/time`'s tck and test trees,
+  `java/util/Calendar/JapaneseLenientEraTest`): JB6's. The conformance corpus's plain java/time tests are four,
+  all `:jdk :skip`; the java/util/Calendar ones that touch the Japanese calendar (`Bug6448234`, `BuilderTest`,
+  `ZoneOffsets`, `CalendarTypeTest`, `JavatimeTest`) are the regression set.
+
 ## Decisions for the user
 
 - Whether `doc/go/java-base-coverage.edn` is regenerated in the freeze's checklist (it needs
