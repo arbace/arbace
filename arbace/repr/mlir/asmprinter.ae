@@ -36,7 +36,11 @@
   elements as bare texts, printed quoted; test/mlir/controls-bytecode.edn's :printer-broken), :bytecode-input (mlir-opt
   reads a .mlirbc input as text); queue 633, P3: :bytecode-producer (-emit-bytecode-producer ignored: the writer's default
   producer, which cmp -s and llvm-strings must see), :use-order (-mlir-print-value-users' uses in the text's order, not
-  the use lists' head-first order). Empty but in the controls."
+  the use lists' head-first order); queue 633, P5 (the oracle judges' controls of :kind :broken, and print-check's): :generic-alias-order
+  (a generic print's aliases collected in print order, not DummyAliasOperationPrinter's), :arg-attrs-visited (printRegionArgument's
+  attributes aliased), :alias-uniquing (an alias key's integers as held), :segment-sizes (no zero operandSegmentSizes),
+  :int-elements and :dense-typed (dense literals as written), :null-operands (IR with a null operand printed as read). Empty but
+  in the controls."
   #{})
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1427,6 +1431,8 @@
 (defn- latin1 ^String [^bytes b] (String. b StandardCharsets/ISO_8859_1))
 (defn- ->latin1 ^bytes [^String s] (.getBytes s StandardCharsets/ISO_8859_1))
 
+(declare unverified)
+
 (defn print-section
   "One buffer's processing (MlirOptMain.cpp's processBuffer and performActions without a pass): {:out TEXT} or {:error
   {:line :col :msg}} (the section's line and column)."
@@ -1446,7 +1452,8 @@
             implicit? (and top (not (some #(identical? top %) forms)))]
         (if (nil? top)
           {:error {:line 1 :col 1 :msg "source must contain a single top-level operation, found: more"}}
-          (let [top (norm-op (if (:debuginfo? opts) (add-locs top buffer text implicit?) (strip-locs top)))]
+          (let [[top opts] (unverified top opts)
+                top (norm-op (if (:debuginfo? opts) (add-locs top buffer text implicit?) (strip-locs top)))]
             {:out (str (print-top top opts) "\n")}))))))
 
 (defn- null-operands
@@ -1497,6 +1504,14 @@
         top' (walk top ())]
     [top' @found]))
 
+(defn- unverified
+  "[top opts] as the printer takes them under -mlir-very-unsafe-disable-verifier-on-parsing (opts' :verifier-off?): a null
+  operand (null-operands) fails the verifier (\"null operand found\", Verifier.cpp:290-292), so the whole print is generic
+  (verifyOpAndAdjustFlags, AsmPrinter.cpp:2094-2120); the verifier's other failures are not run here (queue 633, P5)."
+  [top opts]
+  (let [[top nulls?] (if (and (:verifier-off? opts) (not (contains? *broken* :null-operands))) (null-operands top) [top false])]
+    [top (if nulls? (assoc opts :generic? true) opts)]))
+
 (defn print-forms
   "A section's forms as read (the text reader's or the bytecode reader's) printed as print-section prints its text's,
   without locations: the aliases resolved, the implicit module made, print-top with `opts`, a file-metadata's resources
@@ -1506,11 +1521,7 @@
         opts (if-let [md (first (filter #(and (seq? %) (= 'file-metadata (first %))) forms))] (assoc opts :file-metadata md) opts)
         top (module-of forms (not (:no-implicit-module? opts)))]
     (when (nil? top) (throw (ex-info "source must contain a single top-level operation, found: more" {})))
-    (let [;; -mlir-very-unsafe-disable-verifier-on-parsing: a null operand (null-operands) fails the verifier ("null operand
-          ;; found", Verifier.cpp:290-292), so the whole print is generic (verifyOpAndAdjustFlags, AsmPrinter.cpp:2094-2120);
-          ;; the verifier's other failures are not run here (queue 633, P5)
-          [top nulls?] (if (and (:verifier-off? opts) (not (contains? *broken* :null-operands))) (null-operands top) [top false])
-          opts (if nulls? (assoc opts :generic? true) opts)]
+    (let [[top opts] (unverified top opts)]
       (str (print-top (norm-op (if (:debuginfo? opts) top (strip-locs top))) opts) "\n"))))
 
 (defn- bc-write-opts
@@ -1555,7 +1566,9 @@
    "-mlir-print-value-users" :value-users? "--mlir-print-value-users" :value-users?
    ;; P2 (queue 633): the bytecode writer's (L's arbace.repr.mlir.bytecode/write-bc)
    "-emit-bytecode" :emit-bytecode "--emit-bytecode" :emit-bytecode
-   "-elide-resource-data-from-bytecode" :elide-resource-data "--elide-resource-data-from-bytecode" :elide-resource-data})
+   "-elide-resource-data-from-bytecode" :elide-resource-data "--elide-resource-data-from-bytecode" :elide-resource-data
+   ;; queue 633, P5: the parser's verifier off (print-forms' null-operands, the generic fallback)
+   "-mlir-very-unsafe-disable-verifier-on-parsing" :verifier-off? "--mlir-very-unsafe-disable-verifier-on-parsing" :verifier-off?})
 
 (defn- unquote-arg ^String [^String v] (if (and (> (count v) 1) (.startsWith v "\"") (.endsWith v "\"")) (subs v 1 (dec (count v))) v))
 
