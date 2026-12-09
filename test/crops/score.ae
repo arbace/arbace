@@ -519,6 +519,28 @@
             (seq missing) (str file " covers " (- (count ids) (count missing)) " of " (count ids) " of the cell's tests (none for "
                                (first missing) (when (next missing) ", ...") ")" (when why (str " (" why ")")) ": held at 0.5")))))
 
+;; ---- D625-2 (a) (the user, 2026-12-08; queue 625's finding 6): a class's :decided names a decision of the user's, not a bare
+;; "the user": a citation (the user with a date, \"the user, 2026-11-22\", \"the user 2026-12-07\", \"the user's decision of
+;; 2026-11-22\"), and no pending wording (\"a decision for the user\", \"the user's to confirm\", \"awaiting\", \"proposed\", \"a
+;; proposal\") that no citation of the user's after it settles: a proposal settled later is cited, after it, by the decision
+;; that settled it
+
+(def ^:private user-citation #"the user[^;.]{0,40}?\d{4}-\d\d-\d\d")
+(def ^:private pending-wording #"(?i)\bfor the user\b|\bto confirm\b|\bawaiting\b|\bproposed\b|\ba proposal\b|\bpending the user")
+
+(defn decided-problems
+  "D625-2 (a): the problems of class C's :decided (WHERE names the class): none when it cites a decision of the user's with its
+  date and holds no pending wording."
+  [where c]
+  (let [d (str (:decided c))]
+    (concat
+     (when-not (re-find user-citation d) [(str where ": :decided names no decision of the user")])
+     ;; (a pending word with a citation of the user's after it is a proposal the cited decision settled: kept as its history)
+     (let [m (re-matcher pending-wording d)
+           last-w (loop [w nil] (if (.find m) (recur [(.group m) (.end m)]) w))]
+       (when (and last-w (not (re-find user-citation (subs d (second last-w)))))
+         [(str where ": :decided holds pending wording (" (pr-str (first last-w)) ") that no decision of the user's after it settles")])))))
+
 ;; ---- OC222 (a) (the user, 2026-11-10): a class of :kind :na is ocamltest's own skip on the pinned configuration
 
 (defn na-class-problems
@@ -538,7 +560,7 @@
             (concat
              (when-not r [(str where ": its :rule " (:rule c) " is not among crops.edn's :na-rules :rules of the crop")])
              (when (:keyed r) [(str where ": its :rule " (:rule c) " is keyed (:keyed true): the class needs its :na-key and :record")])
-             (when-not (re-find #"the user" (str (:decided c))) [(str where ": :decided names no decision of the user")])
+             (decided-problems where c)
              (when (some c [:ids :id-match :tests :programs]) [(str where ": a :rule class names cases (:ids, :id-match, :tests or :programs)")])
              (when r
                (if (seq (:match c))
@@ -549,7 +571,7 @@
           ;; (the same decisions: in a crop with :rules, an :na class without a :rule is one the user decided case by case
           ;; before, its :decided naming the decision)
           (and rules (not (contains? c :reasons)) (not (contains? c :skips)))
-          (when-not (re-find #"the user" (str (:decided c))) [(str where ": :decided names no decision of the user")])
+          (decided-problems where c)
           ;; the user's n/a decisions (queue 528's list, 2026-11-22: 528-1, 528-2, 528-9, 528-10, 528-11, 528-14, 528-15): a class
           ;; with :reasons {PROGRAM REASON}, a written reason per case (the judge cases' rule of 2026-11-20), covering :programs
           ;; exactly, and a :decided naming the user's decision; no :skips (those are OC222 (a)'s)
@@ -559,7 +581,7 @@
              (when-not (map? rs) [(str where ": :reasons is not a map {PROGRAM REASON}")])
              (when (empty? progs) [(str where " lists no :programs")])
              (when skips [(str where " has both :reasons and :skips")])
-             (when-not (re-find #"the user" (str (:decided c))) [(str where ": :decided names no decision of the user")])
+             (decided-problems where c)
              (when (map? rs)
                (concat
                 (for [p progs :when (not (contains? rs p))] (str where ": " p " has no reason"))
@@ -586,7 +608,10 @@
 ;;   :native-no-link     R3: the same producer's native build (bin/rv64i-torture native's record) does not link either, and leaves
 ;;                       undefined every symbol the AOT row names
 ;;   :native-same-status R4: the producer's program run natively exits with the status rv64i's run did, and the triage
-;;                       (torture-run-triage.edn) puts the row in this class with a written reason
+;;                       (torture-run-triage.edn) puts the row in this class with a written reason; and (D625-1 (a), the user
+;;                       2026-12-08) a row of a pack whose producer's release (gcc16's 16) the native record's header names for
+;;                       no producer records its native producer per row, the triage's fifth field {:native-producer P}: P one
+;;                       of the header's producers, of the pack's producer (gcc16's \"gcc\"), its nearest native release
 ;;   :ub                 R5: an entry {:kind :undefined} for the program in :ub-files (C's selfref-out.edn by its corpus id,
 ;;                       torture-execute/ID.c; the crop's own torture-ub.edn by ID)
 ;;   :dg-skip            R2: the program's own dg-skip-if, recorded in its pack's manifest, names an option of :dg-skip-options and
@@ -616,6 +641,18 @@
                           [(contains? tags (first ts)) (rest ts)]))]
       (boolean (first (ev toks))))))
 
+(defn native-producer-ok?
+  "D625-1 (a) (the user, 2026-12-08): R4's \"same producer\" for row ID, TR its triage row, HDR the native record's header (its
+  \";;\" lines): a pack named FAMILY RELEASE- (gcc16-torture-O2) whose RELEASE no version of HDR starts with (gcc 16.2 is not
+  packaged natively; the header's gcc is 15.2.0) needs TR's fifth field {:native-producer P}, P a producer HDR names and of the
+  pack's FAMILY; a pack whose release HDR names (clang23's 23.1.7), or with no release in its name, needs none."
+  [id tr hdr]
+  (let [[_ fam rel] (re-find #"^([a-z]+)(\d+)-" (str (torture-pack id)))
+        np (:native-producer (let [x (nth tr 4 nil)] (when (map? x) x)))]
+    (cond (nil? rel) true
+          (re-find (re-pattern (str "(?<![0-9.])" rel "\\.[0-9]+\\.[0-9]+")) (str hdr)) true
+          :else (boolean (and (string? np) (str/includes? (str hdr) np) (str/starts-with? np fam))))))
+
 (defn na-key-holds?
   "Whether key K holds for record row R ([ID :fail CLASS REASON]) of class C, D the key data: {:native {ID ROW} :triage {ID ROW}
   :ub #{CORPUS-ID ...} :skips {PACK {ID [TEXT ...]}}}."
@@ -626,7 +663,8 @@
                             have (set (map str/trim (str/split (str syms) #",")))]
                         (boolean (and (= :no-link st) (seq want) (every? have want))))
       :native-same-status (let [[_ st] (get-in d [:native id]) [_ ex tc why] (get-in d [:triage id]) e (row-exit reason)]
-                            (boolean (and (integer? st) e (= st e) (= ex e) (= tc cls) (not (str/blank? (str why))))))
+                            (boolean (and (integer? st) e (= st e) (= ex e) (= tc cls) (not (str/blank? (str why)))
+                                          (native-producer-ok? id (get-in d [:triage id]) (:producers d)))))
       :ub (boolean (contains? (:ub d) (torture-id id)))
       :go-build-excludes (let [e (when (str/starts-with? (str reason) "//go:build ") (subs (str reason) 11))]
                            (boolean (and e (seq (:tags c)) (not (go-build-value e (set (:tags c)))))))
@@ -642,6 +680,7 @@
                     (str/replace (subs k (count "torture-execute/")) #"\.c$" "")))
         own (for [f (:ub-files c) :when (not= f "test/c/selfref-out.edn") [k v] (edn t f) :when (= :undefined (:kind v))] k)]
     {:native (rows (:native c)) :triage (rows (:triage c))
+     :producers (when (:native c) (str/join "\n" (filter #(str/starts-with? % ";;") (str/split-lines (str (text t (:native c)))))))
      :ub (set (concat (when (some #{"test/c/selfref-out.edn"} (:ub-files c)) selfref) own))
      :skips (into {} (for [f (when (:manifests c) (:manifests c))
                            :let [m (edn t f)] :when m]
@@ -665,7 +704,7 @@
         d (na-key-data t c)
         holds? (fn [r d] (some #(na-key-holds? % r c d) ks))]
     (concat
-     (when-not (re-find #"the user" (str (:decided c))) [(str where ": :decided names no decision of the user")])
+     (decided-problems where c)
      (for [k ks :when (not (known k))] (str where ": the key " k " is none of the crop's keyed rules " (sort known)))
      (when-not (and rec (has? t rec)) [(str where ": its :record " (pr-str rec) " is not there")])
      (for [r rows :when (not (holds? r d))] (str where ": " (first r) ": no key holds (" (str/join ", " (map name ks)) ")"))
@@ -686,6 +725,27 @@
     (str file ": class " (:id c) " (:na by key): its :record " (pr-str (:record c)) " is no counted source's :file that this file"
          " classes (" (if-let [r (seq (sort (get recs file)))] (str/join ", " r) "none") "): its key would check rows the matrix does not count")))
 
+(defn budget-class-problems
+  "D625-2 (a) (the user, 2026-12-08): the problems of class C of FILE (:budget): its :decided a decision of the user's; D625-3 (a)
+  (the user, 2026-12-08): a class whose :match takes a run's timeout names its :programs, each with its measured :seconds (RISC-V's
+  budget.edn's form, RVS110 (a)), and each in its :budget file (the runner's limits) when it names one, so that a hang of another
+  program is in no class (before, WebAssembly's :go-speed took every \"timeout: \" row out of the denominator)."
+  [t file c]
+  (let [where (str file ": class " (:id c) " (:budget)") ps (:programs c) secs (:seconds c)]
+    (concat
+     (decided-problems where c)
+     (when (and (some #(re-find #"timeout" (str %)) (:match c)) (empty? ps))
+       [(str where ": its :match takes every timeout: name its :programs, each with its measured :seconds (D625-3 (a))")])
+     (when (seq ps)
+       (concat
+        (for [p ps :when (not (and (number? (get secs p)) (pos? (get secs p))))] (str where ": " p " has no measured :seconds"))
+        (for [p (keys secs) :when (not (some #{p} ps))] (str where ": " p " is in :seconds, not in :programs"))
+        (when-let [b (:budget c)]
+          (let [m (when (has? t b) (edn t b))]
+            (if-not (map? m)
+              [(str where ": its :budget " b " is not there")]
+              (for [p ps :when (not (some #(or (= p %) (str/ends-with? p (str "/" %))) (keys m)))] (str where ": " p " has no limit in " b))))))))))
+
 (defn- na-problems
   "OC222 (a): the problems of every :na class in the crop's cells' classes, for a crop with crops.edn's :na-rules."
   [t config crop]
@@ -701,13 +761,18 @@
                              s (:sources c) :when (and (string? (:file s)) (not= :beside (:role s)))
                              x [(or (:classes s) (:classes c))] f (if (sequential? x) x [x]) :when (string? f)]
                          [f (:file s)]))]
-      (doall (for [f files :when (has? t f) c (edn t f) :when (and (map? c) (= :na (or (:kind c) (:status c))))
+      (doall (for [f files :when (has? t f) c (edn t f) :when (and (map? c) (#{:na :budget} (or (:kind c) (:status c))))
                    ;; one dispatch, both rule checks kept beside each other: a class with an :na-key (RVS104-RVS106 (a), keyed on
                    ;; a record row by row) by na-keyed-problems, every other :na class (a :rule's, RVS103/RVS104 (a); the user's
                    ;; earlier decisions; OC222's skips) by na-class-problems
-                   p (if (contains? c :na-key)
+                   p (cond
+                       ;; D625-2 (a): a :budget class (outside the denominator as :na is) by the user's decision
+                       (= :budget (or (:kind c) (:status c)))
+                       (budget-class-problems t f c)
+                       (contains? c :na-key)
                        (concat (when-let [x (keyed-record-problem f c recs)] [x])
                                (na-keyed-problems t f c (get-in config [:na-rules crop :rules])))
+                       :else
                        (na-class-problems f c (when-let [cf (:config c)] (when (has? t cf) (edn t cf)))
                                           (get-in config [:na-rules crop :rules])))]
                p)))))
@@ -1298,13 +1363,65 @@
                      "a list of cases" ["names cases" (na-class-problems "e.edn" (rv :ids ["mc-riscv/a:1"]) nil rv-rules)]
                      "no decision of the user" [":decided names no decision" (na-class-problems "e.edn" (rv :decided "RV3") nil rv-rules)]
                      "an unkeyed class with no decision" [":decided names no decision" (na-class-problems "e.edn" {:id :x :kind :na :decided "RV5"} nil rv-rules)]}
+        ;; D625-2 (a) (the user, 2026-12-08): :decided cites a decision of the user's with its date, no pending wording that no
+        ;; later citation settles; the controls are the texts queue 625 found (x86-64's :ambiguous, Python's :forkserver-preload,
+        ;; WebAssembly's :go-speed) and the bare "the user" the old check took
+        dec-good ["the user, 2026-11-23 (proposal C): n/a" "the user's 535-3 (a), 2026-11-23 (queue 545)"
+                  "HE5; n/a since the user's decision of 2026-11-22 (doc/JOURNAL.md)" "RVS106 (a), the user 2026-12-07"
+                  "queue 220's report (proposed; CPython's own failure); the user, 2026-11-23 (proposal I)"]
+        dec-controls {"a decision for the user" ["pending wording" "AX3 (AXS34); left the _REV forms (471): a decision for the user, 2026-11-22"]
+                      "the user's to confirm" ["pending wording" "queue 535 (proposed n/a; the user's to confirm)"]
+                      "awaiting the user" ["pending wording" "the user, 2026-12-01 (D1 (a)); D2 awaiting the user's answer"]
+                      "a proposal" ["names no decision" "WA5 (a proposal: WAS35)"]
+                      "a bare \"the user\"" ["names no decision" "the user's"]}
+        dec-bad (concat (for [d dec-good :let [v (decided-problems "x.edn" {:decided d})] :when (seq v)] (str "D625-2: a cited decision refused: " (first v)))
+                        (for [[k [why d]] dec-controls :let [v (decided-problems "x.edn" {:decided d})]
+                              :when (not (some #(str/includes? % why) v))]
+                          (str "D625-2 control passed (" k "): " (pr-str d) (when (seq v) (str " refused, not for \"" why "\": " (first v)))))
+                        (when (empty? (budget-class-problems nil "w.edn" {:id :go-speed :kind :budget :decided "WA5 (a proposal: WAS35)"}))
+                          ["D625-2 control passed: a :budget class naming a proposal"])
+                        ;; D625-3 (a): a :budget class taking timeouts lists its programs with their measured seconds; the controls,
+                        ;; every timeout taken (finding 8) and a program without its seconds
+                        (let [bc {:id :go-speed :kind :budget :decided "D625-3 (a), the user 2026-12-08" :match [#"^timeout: "]
+                                  :programs ["go/a.go"] :seconds {"go/a.go" 400.5}}
+                              good (budget-class-problems nil "w.edn" bc)
+                              ctl1 (budget-class-problems nil "w.edn" (dissoc bc :programs :seconds))
+                              ctl2 (budget-class-problems nil "w.edn" (assoc bc :programs ["go/a.go" "go/b.go"]))]
+                          (concat (when (seq good) [(str "D625-3: a listed :budget class refused: " (first good))])
+                                  (when-not (some #(str/includes? % "takes every timeout") ctl1) ["D625-3 control passed: a :budget class taking every timeout"])
+                                  (when-not (some #(str/includes? % "has no measured :seconds") ctl2) ["D625-3 control passed: a program without its measured seconds"]))))
+        ;; (D625-2 (a), queue 625's finding 4: na-keyed-problems as a whole, on the tree's own class :gcc-version: its :decided check
+        ;; and its control checks, which a mutant could remove with every other test passing)
+        nk-t {:ref nil}
+        nk-c (first (filter #(= :gcc-version (:id %)) (edn nk-t "test/asm/rv64i/torture-run-divergences.edn")))
+        nk-rules {:native-same-status {:keyed true}}
+        nk (fn [c] (vec (na-keyed-problems nk-t "f.edn" c nk-rules)))
+        nk-held (first (filter #(and (vector? %) (= :gcc-version (nth % 2 nil))) (edn-forms nk-t "test/asm/rv64i/torture-run-results.edn")))
+        nk-bad (if (nil? nk-c)
+                 ["D625-2: test/asm/rv64i/torture-run-divergences.edn has no class :gcc-version for na-keyed-problems' tests"]
+                 (concat (when (seq (nk nk-c)) [(str "D625-2: na-keyed-problems refused the tree's :gcc-version: " (first (nk nk-c)))])
+                         (for [[k why c] [["no decision of the user" ":decided names no decision" (assoc nk-c :decided "RVS106 (a)")]
+                                          ["no negative control" "no negative control" (assoc nk-c :controls [])]
+                                          ["a control the key takes" "is taken" (assoc nk-c :controls [{:row nk-held}])]]
+                               :when (not (some #(str/includes? % why) (nk c)))]
+                           (str "D625-2 control passed (na-keyed-problems, " k ")"))))
         ;; the keyed rules (RVS104-RVS106 (a), R2-R5, and RV9+'s R2 on $GOROOT/test): per key a made-up row that must be refused,
         ;; beside the same row with the data that makes it hold (the refusal not vacuous)
         kc {:dg-skip-levels ["O2"] :dg-skip-options ["-O2"] :tags ["linux" "riscv64" "gc"]}
         ;; (queue 625: the O0 pack's program states the same skip, so that the :dg-skip control below is refused by its level alone)
-        kd {:native {"p/a" ["p/a" :no-link "foo"] "p/b" ["p/b" 1] "p/f" ["p/f" 1] "p/g" ["p/g" 1] "p/h" ["p/h" 1]}
+        kd {:native {"p/a" ["p/a" :no-link "foo"] "p/b" ["p/b" 1] "p/f" ["p/f" 1] "p/g" ["p/g" 1] "p/h" ["p/h" 1]
+                     "gcc16-torture-O2/k" ["gcc16-torture-O2/k" 1] "gcc16-torture-O2/l" ["gcc16-torture-O2/l" 1]
+                     "gcc16-torture-O2/m" ["gcc16-torture-O2/m" 1] "gcc16-torture-O2/n" ["gcc16-torture-O2/n" 1]
+                     "clang23-torture-O2/o" ["clang23-torture-O2/o" 1]}
             :triage {"p/b" ["p/b" 1 :gcc-only "the reason"] "p/f" ["p/f" 2 :gcc-only "the reason"] "p/g" ["p/g" 1 :gcc-version "the reason"]
-                     "p/h" ["p/h" 1 :gcc-only " "]}
+                     "p/h" ["p/h" 1 :gcc-only " "]
+                     ;; (D625-1 (a): gcc16's packs, built natively by gcc 15.2.0, each row its native producer)
+                     "gcc16-torture-O2/k" ["gcc16-torture-O2/k" 1 :gcc-version "the reason" {:native-producer "gcc (Alpine 15.2.0) 15.2.0"}]
+                     "gcc16-torture-O2/l" ["gcc16-torture-O2/l" 1 :gcc-version "the reason"]
+                     "gcc16-torture-O2/m" ["gcc16-torture-O2/m" 1 :gcc-version "the reason" {:native-producer "Alpine clang version 23.1.7"}]
+                     "gcc16-torture-O2/n" ["gcc16-torture-O2/n" 1 :gcc-version "the reason" {:native-producer "gcc (Alpine 16.2.0) 16.2.0"}]
+                     "clang23-torture-O2/o" ["clang23-torture-O2/o" 1 :gcc-only "the reason"]}
+            :producers ";; ... Producers: Alpine clang version 23.1.7; gcc (Alpine 15.2.0) 15.2.0 (for gcc16);\n;; musl 1.2.6 (static)." 
             :ub #{"c"}
             :skips {"gcc16-torture-O2" {"d" ["{ dg-skip-if \"\" { *-*-* } { \"-O2\" } }"]}
                     "gcc16-torture-O0" {"d" ["{ dg-skip-if \"\" { *-*-* } { \"-O2\" } }"]}}}
@@ -1317,7 +1434,14 @@
         ;; (queue 625: R4's other three conditions, each the only one a row fails: the triage's exit status, its class, its reason)
         keyed-more {"R4: the triage's exit not the run's" [:native-same-status ["p/f" :fail :gcc-only "exit 1"]]
                     "R4: the triage's class not the row's" [:native-same-status ["p/g" :fail :gcc-only "exit 1"]]
-                    "R4: the triage's reason blank" [:native-same-status ["p/h" :fail :gcc-only "exit 1"]]}
+                    "R4: the triage's reason blank" [:native-same-status ["p/h" :fail :gcc-only "exit 1"]]
+                    ;; (D625-1 (a): a gcc16 row with no native producer, with another producer's, with one the header does not name)
+                    "R4: a gcc16 row without its native producer" [:native-same-status ["gcc16-torture-O2/l" :fail :gcc-version "exit 1"]]
+                    "R4: a gcc16 row's native producer not gcc" [:native-same-status ["gcc16-torture-O2/m" :fail :gcc-version "exit 1"]]
+                    "R4: a gcc16 row's native producer not the header's" [:native-same-status ["gcc16-torture-O2/n" :fail :gcc-version "exit 1"]]}
+        ;; (D625-1 (a): the holding rows beside those controls, a gcc16 row with its native producer and a clang23 row with none)
+        keyed-good {"R4: a gcc16 row with gcc 15.2's native producer" [:native-same-status ["gcc16-torture-O2/k" :fail :gcc-version "exit 1"]]
+                    "R4: a clang23 row, its release the header's" [:native-same-status ["clang23-torture-O2/o" :fail :gcc-only "exit 1"]]}
         ;; (queue 625: a keyed class's :record a counted record its file classes; the control, a run class naming the AOT record)
         kr-recs {"r.edn" #{"run.edn"} "a.edn" #{"aot.edn"}}
         kr-good (keyed-record-problem "r.edn" {:id :gcc-only :na-key :native-same-status :record "run.edn"} kr-recs)
@@ -1326,7 +1450,8 @@
                                (when-not kr-ctl ["keyed :record control passed: a class whose :record its file does not class"])
                                (for [[k [good _]] keyed :when (not (na-key-holds? k good kc kd))] (str "keyed " k ": its holding row refused"))
                                (for [[k [_ bad]] keyed :when (na-key-holds? k bad kc kd)] (str "keyed " k " control passed: a made-up row taken"))
-                               (for [[n [k bad]] keyed-more :when (na-key-holds? k bad kc kd)] (str "keyed " k " control passed (" n "): a made-up row taken")))
+                               (for [[n [k bad]] keyed-more :when (na-key-holds? k bad kc kd)] (str "keyed " k " control passed (" n "): a made-up row taken"))
+                               (for [[n [k good]] keyed-good :when (not (na-key-holds? k good kc kd))] (str "keyed " k " (" n "): its holding row refused")))
         cell (fn [p d f na] {:checked true :pass p :design d :deferred f :pending 0 :na na})
         compl (fn [m] (format "%.1f" (* 100.0 (:score (completeness :ocaml m)))))
         before {[:ocaml :read] (cell 3082 80 0 0) [:ocaml :eval] (cell 477 195 4 0) [:ocaml :aot] (cell 419 191 66 0) [:ocaml :print] (cell 3080 0 2 0)}
@@ -1437,6 +1562,8 @@
      (for [[k [why v]] rv-controls :when (not (some #(str/includes? % why) v))]
        (str "RVS103 control passed: " k (when (seq v) (str " (refused, but not for \"" why "\": " (first v) ")"))))
      keyed-problems
+     dec-bad
+     nk-bad
      (when-not (= cpp-c {:self 60 :recorded 22}) [(str "CP333 (b): 60 of 82 programs own counted " (pr-str cpp-c))])
      (when-not (= rt-pack {:self 0 :recorded 198}) [(str "CP333 (b) control (every unit the pack's) passed: counted " (pr-str rt-pack))])
      (when-not (= "0.683" (cpp-stage rt-pack)) [(str "CP333 (b): 60 of 82 own on the pack's runtime gives " (cpp-stage rt-pack) ", the plan 0.683")])
@@ -1568,7 +1695,7 @@
     (when (some #{"--self-test"} args)
       (let [fails (self-test)]
         (doseq [x fails] (println (str "   FAIL " x)))
-        (println (str "crops-score: self-test (RFP53 (a), OC222 (a), HF10-P29 (a), CP333 (b), CP401 (a), JOP7 (a), JCS50 (b), JOP13 (a), 345-1 (a), 378, c-cpp-golden, 497-3 (a), 502-2 (a), RVS103 (a) and RVS104 (a), the counting decisions of 2026-11-22): " (if (empty? fails) "every test passes, every control fails as it must" (str (count fails) " failures"))))
+        (println (str "crops-score: self-test (RFP53 (a), OC222 (a), HF10-P29 (a), CP333 (b), CP401 (a), JOP7 (a), JCS50 (b), JOP13 (a), 345-1 (a), 378, c-cpp-golden, 497-3 (a), 502-2 (a), RVS103 (a) and RVS104 (a), D625-1 (a), D625-2 (a), D625-3 (a), the counting decisions of 2026-11-22): " (if (empty? fails) "every test passes, every control fails as it must" (str (count fails) " failures"))))
         (shutdown-agents)
         (System/exit (if (empty? fails) 0 1))))
     (let [o (parse-args args)
@@ -1590,7 +1717,7 @@
               (throw (ex-info "crops-score: --record records the checkout's scores of every crop (no --ref, --newest, --input, --crop)" {})))
           judged (when (:judge o) (concat (map #(str "test/reap/matrix.edn: " %) (judge-check))
                                           (map #(str "self-test: " %) (self-test))))
-          na (for [s scores p (:na-problems s)] (str "OC222 (a): " p))
+          na (for [s scores p (:na-problems s)] (str "n/a rules (OC222 (a), D625-2 (a)): " p))
           diffs (when (and own? (not (:record o))) (record-diffs scores))
           problems (concat judged na (when (:strict o) refuted) diffs)]
       (when (and (:record o) (empty? judged) (empty? na) (or (not (:strict o)) (empty? refuted)))

@@ -42,7 +42,12 @@ Direction:
   milestone on main (tag `arbace-reaps-4-crops-v1`, 2026-11-07): the matrix's 16 of 16 cells checked, none
   failing, every non-pass in a recorded class (doc/FULL-SUPPORT-SURVEY.md, "REAP v3's divergences"), on the seed that
   embeds C (`d5548e72`, verified 2026-11-05) and an audited clean run of the four crops over GT8's compressed corpora
-  within its budget (doc/GATE-SURVEY.md, GT8), recorded in `test/gate/clean-arbace-reaps-4-crops-v1.edn`. Parked (the user,
+  within its budget (doc/GATE-SURVEY.md, GT8), recorded in `test/gate/clean-arbace-reaps-4-crops-v1.edn`. Then REAP for
+  fifteen crops, a milestone on main (tag `arbace-reaps-15-crops-v1`, 2026-12-08): the matrix's 60 of 60 cells at 100%
+  completeness, none failing, none by design, deferred or pending, the n/a and budget classes outside the denominator on the
+  user's rulings (doc/FULL-SUPPORT-SURVEY.md, "REAP v4's divergences"), every crop at 100 completeness, maturity and independence
+  (`bin/crops-score`, `test/crops/scores.edn`); no re-seed and no clean run, by the user's decision (2026-12-07): one essential
+  gate. Parked (the user,
   2026-10-26): the box, the macOS UI, the iOS app (repr/haskell and repr/rust parked then too, unparked by the user
   2026-11-03: crops in progress again, as OCaml, Scheme and C++; Python surveyed). Now: doc/AGENDA.md.
 - Long term: Arbace is a standalone ecosystem, not binary compatible with Java. Java stays
@@ -119,7 +124,8 @@ Prior art:
   `test/arbace-go-aot-results.edn` (classes `test/clojure/divergences-aot.edn`), the two levels'
   disagreements listed (`bin/gate --full`'s `suite-aot`).
 - `bin/reap` (and `make reap`; REAP1, doc/FULL-SUPPORT-SURVEY.md, RPS3, RPS13): the REAP matrix,
-  read, eval, AOT and print for Clojure, Java, Go, C, C++, Scheme, OCaml, Python, LLVM IR, Rust, Haskell, x86-64 assembly, arm64 assembly and WebAssembly (fourteen rows, 56 cells since WA2,
+  read, eval, AOT and print for Clojure, Java, Go, C, C++, Scheme, OCaml, Python, LLVM IR, Rust, Haskell, x86-64 assembly, arm64 assembly, RISC-V assembly and WebAssembly (fifteen rows, 60 cells since the RISC-V line, `asm-rv-1207`,
+  2026-12-08, doc/asm/RISCV64-SURVEY.md; fourteen rows, 56 cells since WA2,
   2026-11-13, doc/wasm/WASM-SURVEY.md; thirteen rows, 52 cells since AX10, 2026-11-10; ten rows, 40 cells since merge plan
   batch 2, 2026-11-07, llvm-90's and rust-row's rows; eight rows, 32 cells since batch 1, the rows' branches merged: four rows, 16 cells since C8, doc/C23-SURVEY.md §10; C++'s since CX10,
   doc/cpp/CPP-SURVEY.md, "As built: CX10 (write-ahead)", "As built: cppi-check": C++'s read the token check's `test/repr/cpp/pp-check-known.edn` with its results
@@ -155,7 +161,7 @@ Prior art:
   The assembly rows since AX10 (doc/asm/AMD64-SURVEY.md, "As built: AX10"): read and print `bin/repr-asm`'s round trips, eval and AOT x86i's and a64i's
   runs (`test/asm/*-results-{amd64,arm64}.edn`, classes `test/asm/divergences*.edn`), judged by the tests' own verdicts.
   `bin/clojure-tests --divergences [RESULTS]` judges a suite run per test against the Clojure classes.
-- `bin/crops-score` (and `make crops-score`; doc/CROPS-SCORE.md): each of the fourteen crops' completeness (the REAP cells'
+- `bin/crops-score` (and `make crops-score`; doc/CROPS-SCORE.md): each of the fifteen crops' completeness (the REAP cells'
   pass / (pass + by design + deferred + pending) from a tree's `test/reap/matrix.edn`), maturity (a checklist measured on the
   tree: cells recorded, none unclassed, negative controls, gate steps, a REAP row, records without a host path) and
   independence (per stage, read, eval, AOT, print and judge, the reviewed facts of `test/crops/independence.edn`
@@ -171,6 +177,14 @@ Prior art:
   read by repr/c's preprocessor and tools/ccdump); the default (`ARBACE_C_TARGET=gcc`: gcc's recorded `test/c/host/` and the
   host's headers, the oracle tier's). C's checks judge each test by its own verdict (the user, 2026-11-07; `test/c/selfref.ae`,
   `bin/ci selfref`; `ARBACE_C_JUDGE=gcc`: gcc's runs and records, by hand); no C step runs gcc.
+- `jvm/alliin/`: alliin's decompiler (github.com/arbace/alliin at `6b82f937`, a Vineflower 1.12.0 derivative, inferred:
+  `.class` to `.java` and to `.clj` at a self-decompilation fixpoint; doc/classes/CLASSFILE-CROP-SURVEY.md, JVS4 (a)), harvested
+  2026-12-08 before the user retires /root/alliin and /root/jdk26slim: its 281 sources byte for byte as a deterministic tar.xz
+  pinned by `alliin-decompiler-6b82f937.sha256`, and `provenance.edn` (the commit, every artifact's digest, every path of alliin's
+  tree accounted for); its Java forms are JV5's, to come. `doc/jvm/alliin/`: alliin's own record as of that commit, unchanged (its
+  CLAUDE.md as `ALLIIN-CLAUDE.md`, RULES, NOTES, DEAD-ENDS, DIALECT, the censuses, the harness as a tar.xz): alliin's text, not
+  Arbace's rules. `test/jvm/alliin/`: its ambiguity probes, repros, corpora and recorded results as data. Out of every key (no
+  key's roots hold them). The recompiler (javac) and Cloiure (Clojure) are not vendored; their deviations are recorded there.
 - `LICENSE.md` holds all licenses: their full texts and which files each covers. Licenses are
   stated nowhere else, apart from the notices source files came with, which stay. Extend it when
   vendoring from a new source.
@@ -307,9 +321,9 @@ Prior art:
     `bin/lib/version.bash`'s `arbace_crop_paths` (the namespaces no executable embeds: repr/haskell, repr/rust, repr/ocaml, rsi's
     `arbace/rust`, llvmi's `arbace/llvm`, repr/asm, `arbace/asm/`, repr/wasm, `arbace/wasm/`, and C++'s oracle check tools
     `arbace/repr/cpp/{ncheck,tcheck}.ae` and `arbace/repr/llvm/{mutate,expect}.ae`, W-P4 (a); the Go forms `go/arbace/{oicapi,expat,
-    pyexpat,hs,x86i,emu,a64i,wai,cix86}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
+    pyexpat,hs,x86i,emu,rv64i,a64i,wai,cix86}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
     out of `arbace_runtime_key` alone by `arbace_runtime_not`), OCaml's
-    `jdk/ocaml/`, the crops' script libraries `bin/lib/{oi,repr-cpp,cppi,rsi,hsi,si,pyi,repr-haskell,repr-rust,repr-ocaml,repr-scheme,repr-python,repr-llvm,crops,repr-wasm,wai}`), is left out by `gate_key`,
+    `jdk/ocaml/`, the crops' script libraries `bin/lib/{oi,repr-cpp,cppi,rsi,hsi,si,pyi,repr-haskell,repr-rust,repr-ocaml,repr-scheme,repr-python,repr-llvm,crops,rv64i,rv64i-torture,repr-wasm,wai}`), is left out by `gate_key`,
     `gate_rest_key`, `arbace_runtime_key`, `arbace_embedded_sources`, `arbace_javac_key` and `arbace_javac_rest_key`, and the audit's
     hosts take it (`test/gate/audit.ae`'s `crop-rules`; `test/gate/gate-key-crops-test.bash`): a crop's commit under it moves none of
     the keys.
@@ -652,8 +666,8 @@ Prior art:
   javac's world, `jdk/platform/`, OCaml's `jdk/ocaml/` and the provenance files, `x509roots/`, the fixtures' forms,
   `bin/lib` (less the repr checks', C's `ci/`, `arbace_crop_paths`' libraries, `gate-run.bash`, `cover.bash` and since JO1 `jdk26u.bash`, keyed with the pin `jdk/javac/platform.sha256`; queue 111: no build
   reads them), since GT7 `tamago/goroot` and `tools/godump` (goi's table), the build's scripts, the
-  seed's and Go's pins, Go's `VERSION` and `ARBACE_HOST_EXE`'s bytes when set; seconds when unchanged, else two Go-hosted builds, about 8 minutes: the
-  test build reuses the executable's compiled namespaces), then
+  seed's and Go's pins, Go's `VERSION` and `ARBACE_HOST_EXE`'s bytes when set; seconds when unchanged, else two Go-hosted builds, about 3 to 4 hours (13,179 s at
+  `be3d7933`, 2026-12-08, the test build 4,696 s of it): the test build reuses the executable's compiled namespaces), then
   concurrently the smoke test, the per-form differential check (`bin/diffcheck`, Futamura F2, since
   2026-10-17 in the essential gate: the oracle's forms evaluated against compiled by c2j, the Java
   forms interpreted against translated by j2g, against `test/diffcheck/known.edn`; about 5
@@ -729,7 +743,7 @@ Prior art:
   seven nights, the subset every night), on the
   night that starts on Saturday `bin/gate --weekly` (since GD3 `--full` with the `:phase :weekly` steps and parts: the jdk corpora
   of repr/java's front and nojavac checks, cpp-roundtrip's libstdcxx-testsuite-every-40, rsi-aot's samples, javac-platform-rebuild, javac-ctsym-rebuild,
-  rsi-check, si-ecraven-aot, haskell-target-probe, llvmi-aot, ocaml-ppx-expect, the fixpoint and programs-full, these two also
+  rsi-check, si-ecraven-aot, haskell-target-probe, llvmi-aot, ocaml-ppx-expect, RISC-V's rv64i-goroot and rv64i-torture (RV9+), the fixpoint and programs-full, these two also
   on a night whose changes touch their `:also-changed` files; the parked `:clean-only` parts the clean run's alone); since GD3
   every key holds the epoch `test/gate/epoch` in place of the runner's and planner's text, and an audited step's arbace/ files are
   its load closure, `test/gate/loads.edn` (`bin/gate --loads-update`); `gate-tests`
@@ -760,13 +774,13 @@ Prior art:
   repo, path and commit/tag for anything studied or vendored. Never edit or delete past entries.
   Correct them with a new entry. Write it so the progress could be recreated from it. At each
   freeze, and after the milestones `arbace-inside-itself-v1`, `arbace-interprets-go1.27.1-v1`,
-  `arbace-reaps-3-crops-v1`, `arbace-reaps-3-crops-v2` and `arbace-reaps-4-crops-v1`,
+  `arbace-reaps-3-crops-v1`, `arbace-reaps-3-crops-v2`, `arbace-reaps-4-crops-v1` and `arbace-reaps-15-crops-v1`,
   main's journal started over, by the user's decision: the history up to 2026-10-08 is on
   `arbace-for-java-26`, from then to 2026-10-11 on `arbace-for-golang`, from then to 2026-10-15 at
   the tag `arbace-inside-itself-v1`, from then to 2026-10-20 at the tag
   `arbace-interprets-go1.27.1-v1`, from then to 2026-10-27 at the tag `arbace-reaps-3-crops-v1`, from then to
-  2026-11-01 at the tag `arbace-reaps-3-crops-v2`, from then to 2026-11-07 at the tag `arbace-reaps-4-crops-v1`, and
-  all of it in git.
+  2026-11-01 at the tag `arbace-reaps-3-crops-v2`, from then to 2026-11-07 at the tag `arbace-reaps-4-crops-v1`, from
+  then to 2026-12-08 at the tag `arbace-reaps-15-crops-v1`, and all of it in git.
 - When vendoring code from prior art, record its origin (repo, path, revision) in the journal and
   next to the vendored code (for `arbace/`, which holds only `.ae` files: `doc/ARBACE.md`), and
   its license in `LICENSE.md`.

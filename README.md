@@ -116,6 +116,21 @@ ARBACE_BOX_NET=loopback $B                             # with a network: loopbac
 ARBACE_BOX_ARCHES=amd64,arm64 bin/arbace-go --build --box && bin/box-arm64-vm check
 ```
 
+## Fifteen crops: read, eval, AOT and print
+
+The tag `arbace-reaps-15-crops-v1` (2026-12-08, on main) marks REAP for fifteen crops: Clojure, Java 26 (jdk26u
+`baf63fbe`), Go 1.27.1, C (C23, against gcc 15.2's testsuites, with musl 1.2.6), C++ (C++23, against g++ 15.2's
+testsuite), Scheme (R6RS and R7RS, against Chez 10.3.0 and Chibi 0.12.0), OCaml 5.5.0, Python (CPython 3.14.10's
+Lib/test), LLVM IR (llvm-project 23.1.5), Rust 1.99.1, Haskell (GHC 9.14.1's boot libraries), x86-64, arm64 and RISC-V
+assembly (LLVM 23.1.5's tables) and WebAssembly (the spec's testsuite at `92a3d806`). Each language is read into Arbace's
+forms, evaluated at the REPL, compiled ahead of time into the static executable and printed back to its source, judged
+against the language's own references recorded as data: no host toolchain runs at check time (the oracle tier runs
+them, by hand). `bin/reap` prints the matrix: its 60 cells all at 100% completeness, none failing, none by design,
+deferred or pending, the cases a level cannot apply to n/a on the user's rulings
+([doc/FULL-SUPPORT-SURVEY.md](doc/FULL-SUPPORT-SURVEY.md), "REAP v4's divergences"); `bin/crops-score` puts every crop at
+100% completeness, maturity and independence ([doc/CROPS-SCORE.md](doc/CROPS-SCORE.md)). No re-seed and no clean run, by
+the user's decision: the seed is `c8aea390` (2026-11-30), and the tag stands on the essential gate.
+
 ## Four crops: read, eval, AOT and print
 
 The tag `arbace-reaps-4-crops-v1` (2026-11-07, on main) marks REAP for a fourth crop, C (C23, ISO/IEC 9899:2024,
@@ -217,8 +232,8 @@ seed was printed from (the seed's `SEED.edn`).
 - [doc/AGENDA.md](doc/AGENDA.md): where the work stands and what comes next
 - [doc/go/FREEZE.md](https://github.com/arbace/arbace/blob/arbace-for-golang/doc/go/FREEZE.md)
   (on `arbace-for-golang`): Arbace for Golang: build, run, verify, the frozen branch
-- [doc/JOURNAL.md](doc/JOURNAL.md): every decision and action, append-only (since 2026-11-07;
-  the earlier history at the tags `arbace-reaps-4-crops-v1`, `arbace-reaps-3-crops-v2`, `arbace-reaps-3-crops-v1`, `arbace-interprets-go1.27.1-v1` and
+- [doc/JOURNAL.md](doc/JOURNAL.md): every decision and action, append-only (since 2026-12-08;
+  the earlier history at the tags `arbace-reaps-15-crops-v1`, `arbace-reaps-4-crops-v1`, `arbace-reaps-3-crops-v2`, `arbace-reaps-3-crops-v1`, `arbace-interprets-go1.27.1-v1` and
   `arbace-inside-itself-v1` and on the frozen branches)
 - [doc/classes/SPEC.md](doc/classes/SPEC.md): the Java forms
 - [doc/go/B1-PLAN.md](doc/go/B1-PLAN.md): the Go executable's plan; [doc/go/J2G-SPEC.md](doc/go/J2G-SPEC.md),

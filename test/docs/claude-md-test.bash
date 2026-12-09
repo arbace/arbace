@@ -109,8 +109,8 @@ s/`jdk\/provenance.edn`, `jdk\/platform\/`, /`jdk\/provenance.edn`, /
 s/claude-md,$/claude-md, gate-tests,/
 s/`wasm-essential`, `llvm-essential`,/`wasm-check-essential`, `llvm-essential`,/
 s/ si-ecraven-aot, / /
-s/fourteen rows, 56 cells since/thirteen rows, 52 cells since/
-s/each of the fourteen crops'/each of the thirteen crops'/
+s/fifteen rows, 60 cells since/fourteen rows, 56 cells since/
+s/each of the fifteen crops'/each of the fourteen crops'/
 CONTROLS
   rm -f "$ctl" "$ctl.log"
 fi
