@@ -19,6 +19,11 @@
 (defn- spirv-type? "The type's text names the SPIR-V type `!spirv.MNEMONIC<`." [t ^String mnemonic]
   (.startsWith (tt t) (str "!spirv." mnemonic "<")))
 (defn- int-of [x] (when (and (seq? x) (= 'int (first x))) (second x)))
+(defn- seen
+  "The type `t` as the C++ holds it after parseType: through the section's aliases (DECISION 633-E1-9; queue 633, P8), `p` a
+  parser or a printer. asm's *broken* :spirv-alias-unresolved: as written (the unit controls)."
+  [p t]
+  (if (contains? a/*broken* :spirv-alias-unresolved) t (c/resolve-type-alias p t)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the composite types (SPIRVTypes.cpp: CompositeType::classof, getElementType, getNumElements,
@@ -110,11 +115,12 @@
                                                             (a/attribute-text x) "'"))))
                            indices)]
       (reduce (fn [t ^long index]
-                (if-let [{:keys [element count]} (composite p t)]
+                ;; parseType returns the aliased type (DECISION 633-E1-9; queue 633, P8)
+                (if-let [{:keys [element count]} (composite p (seen p t))]
                   (do (when (and count (or (neg? index) (>= index (long count))))
-                        (err (str "index " index " out of bounds for '" (tt t) "'")))
+                        (err (str "index " index " out of bounds for '" (tt (seen p t)) "'")))
                       (element index))
-                  (err (str "cannot extract from non-composite type '" (tt t) "' with index " index))))
+                  (err (str "cannot extract from non-composite type '" (tt (seen p t)) "' with index " index))))
               t index-vals))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -130,18 +136,20 @@
   [p state]
   (let [value (a/parse-attribute p)
         _ (a/add-attribute! state "value" value)
+        ;; the decisions see a type written through an alias as the aliased type (DECISION 633-E1-9; queue 633, P8)
         t0 (typed-attr-type value)
-        t1 (if (or (= 'none t0) (tensor-type? t0)) (do (a/parse-colon p) (a/parse-type p)) t0)
-        t2 (if (and (spirv-type? t1 "arm.tensor") (a/parse-optional-colon p)) (a/parse-type p) t1)]
+        t1 (if (or (= 'none t0) (tensor-type? (seen p t0))) (do (a/parse-colon p) (a/parse-type p)) t0)
+        t2 (if (and (spirv-type? (seen p t1) "arm.tensor") (a/parse-optional-colon p)) (a/parse-type p) t1)]
     (a/add-type! state t2)))
 
 (defn- print-constant
   ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::ConstantOp::print
   [q op]
-  (let [t (first (a/op-result-types op))]
+  (let [t (first (a/op-result-types op))
+        rt (seen q t)]
     (a/print-string q " ")
     (a/print-attribute q (a/op-attr op "value"))
-    (when (or (spirv-type? t "array") (spirv-type? t "struct"))
+    (when (or (spirv-type? rt "array") (spirv-type? rt "struct"))
       (a/print-string q " : ")
       (a/print-type q t))))
 
@@ -408,7 +416,9 @@
   (a/parse-colon p)
   (let [loc (a/get-current-location p)
         t (a/parse-type p)]
-    (when-not (spirv-type? t "ptr") (c/emit-error! p loc "expected spirv.ptr type"))
+    ;; `!alias` read as its type (parseType; DECISION 633-E1-9; queue 633, P8: Target/SPIRV/physical-storage-buffer.mlir)
+    (when-not (spirv-type? (seen p t) "ptr")
+      (c/emit-error! p loc "expected spirv.ptr type"))
     (a/add-attribute! state "type" t)))
 
 (defn- print-global-variable
@@ -447,8 +457,10 @@
       (a/add-attribute! state "vce_triple" vce-triple)))
   (b/add-attrs! state (a/parse-optional-attr-dict-with-keyword p))
   (let [body (a/parse-region p [])]
-    ;; Make sure we have at least one block.
-    (a/add-region! state (if (c/region-empty? body) (list 'region (b/new-block [])) body))))
+    ;; Make sure we have at least one block (`body->push_back(new Block())`: an unnamed entry block, so that `{` `}` with
+    ;; nothing between prints back as written; queue 633, P8)
+    (a/add-region! state (if (contains? a/*broken* :spirv-module-bb0) (if (c/region-empty? body) (list 'region (b/new-block [])) body)
+                             (b/ensure-block body)))))
 
 (defn- enum-text "An EnumAttr's case from its form." ^String [x ^String mnemonic]
   (or (b/enum-case x "spirv" mnemonic) (a/attribute-text x)))
