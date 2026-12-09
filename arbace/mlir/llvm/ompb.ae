@@ -165,6 +165,26 @@
     (l/emit! {:t (ptr-of as) :name nm :alloca {:t t :align al}
               :form (fn [_] (apply list 'alloca t :align al (when (pos? as) [:addrspace as])))})))
 
+(defn alloca-in!
+  "IRBuilder::CreateAlloca(Ty, AddrSpace): unnamed, in the address space, at the type's preferred alignment."
+  [t as]
+  (let [al (ir/pref-align t)]
+    (l/emit! {:t (ptr-of as) :name nil :alloca {:t t :align al}
+              :form (fn [_] (apply list 'alloca t :align al (when (pos? (long as)) [:addrspace as])))})))
+
+(defn alloc-shared!
+  "createOMPAllocShared(Loc, VarType): __kmpc_alloc_shared of the type's allocation size (IRBuilder::CreateCall), its return
+  aligned as i64 prefers."
+  [t]
+  (let [[callee fty] (runtime-function! "__kmpc_alloc_shared")]
+    (l/call-value! callee fty [(ir/c-int 'i64 (ir/alloc-size t))] {:ret-attrs [(list :align (ir/pref-align 'i64))]})))
+
+(defn free-shared!
+  "createOMPFreeShared(Loc, Addr, VarType): __kmpc_free_shared of the address and the type's allocation size."
+  [p t]
+  (let [[callee fty] (runtime-function! "__kmpc_free_shared")]
+    (l/call-value! callee fty [p (ir/c-int 'i64 (ir/alloc-size t))] {})))
+
 (defn load! "IRBuilder::CreateLoad(Ty, Ptr, Name): the type's ABI alignment." [t p nm]
   (l/emit! {:t t :name nm :form (fn [w] (list 'load t (l/tv w p) :align (ir/abi-align t)))}))
 
@@ -209,16 +229,24 @@
     (swap! l/*m* update :globals conj (merge {:kind :global :as (dl-as :globals-as) :unnamed true :name nm} g))
     (ir/c-global (ptr-of (dl-as :globals-as)) nm)))
 
+(defn- to-target-as
+  "A pointer constant in the default target address space: an addrspacecast of one in another (ConstantExpr::getPointerCast,
+  getPointerBitCastOrAddrSpaceCast)."
+  [c]
+  (let [t (ptr-of (default-target-as))]
+    (if (= (:t c) t) c (ir/fold-cast 'addrspacecast c t))))
+
 (defn srcloc-str!
-  "getOrCreateSrcLocStr(LocStr): the cached constant, else a constant global of the module with that initializer, else
-  IRBuilder::CreateGlobalString's private unnamed_addr constant (align 1); [constant size]."
+  "getOrCreateSrcLocStr(LocStr): the cached constant, else a constant global of the module with that initializer (cast to
+  Int8Ptr), else IRBuilder::CreateGlobalString's private unnamed_addr constant (align 1) in the globals' address space;
+  [constant size]."
   [^String s]
   (ensure!)
   (let [size (utf8-count s)]
     (if-let [c (get-in (state) [:srclocs s])]
       [c size]
       (let [init (string-init s)
-            c (or (some (fn [g] (when (and (:constant g) (= init (:init g))) (ir/c-global (ptr-of (:as g)) (:name g))))
+            c (or (some (fn [g] (when (and (:constant g) (= init (:init g))) (to-target-as (ir/c-global (ptr-of (:as g)) (:name g)))))
                         (:globals @l/*m*))
                   (add-unnamed-global! {:t (:t init) :linkage :private :unnamed-addr :unnamed_addr :constant true
                                         :align (ir/pref-align 'i8) :init init}))]
@@ -269,11 +297,14 @@
     (or (get-in (state) [:idents k])
         (let [st (rt-type [:struct "struct.ident_t"])
               i32 #(ir/c-int 'i32 %)
+              ;; the string's pointer cast to the struct's Int8Ptr (the default target address space) when it is another
+              src (to-target-as src)
               init (ir/c-struct st [(i32 0) (i32 flags) (i32 reserve2) (i32 size) src])
               c (or (last (keep (fn [g] (when (and (= st (:t g)) (= init (:init g))) (ir/c-global (ptr-of (:as g)) (:name g))))
                                 (:globals @l/*m*)))
                     (add-unnamed-global! {:t st :linkage :private :unnamed-addr :unnamed_addr :constant true :align 8 :init init}))
-              c (if (= (:t c) (ptr-of (default-target-as))) c (orefuse "an ident_t global in another address space (an addrspacecast)"))]
+              ;; getPointerBitCastOrAddrSpaceCast(Ident, IdentPtr)
+              c (to-target-as c)]
           (swap-state! assoc-in [:idents k] c)
           c))))
 
@@ -2655,9 +2686,12 @@
   (unique-function-name! nm))
 
 (defn- add-named-global!
-  "new GlobalVariable(M, ...) named `nm` (renamed when taken): its pointer."
+  "new GlobalVariable(M, ...) named `nm` (renamed when taken), in the data layout's globals address space unless `g` names
+  one (Globals.cpp's constructor): its pointer."
   [nm g]
-  (l/add-global! (assoc g :name (unique-global-name! nm))))
+  (let [as (long (get g :as (dl-as :globals-as)))
+        v (l/add-global! (assoc g :name (unique-global-name! nm) :as as))]
+    (ir/c-global (ptr-of as) (:name v))))
 
 (defn- const-gep0?
   "A pointer CreateConstInBoundsGEP2_32(Ty, P, 0, 0) folds to: a global's (its first element at offset 0)."
@@ -3080,7 +3114,16 @@
               ;; insertDbgRecordBefore(RequiredBB->back()): after the records the last instruction already has
               i (loop [i (dec (.size is))] (if (and (>= i 0) (:record (.get is i))) (recur (dec i)) i))]
           (when (neg? i) (fail "a debug record moved into a block without instructions"))
-          (.add is (int i) rec))))))
+          (.add is (int i) rec)))
+      ;; on the device the implicit dyn_ptr's variable, declared before the entry block's terminator
+      (when (target-device?)
+        (let [sp (:sp @nf)
+              n (count (:args @nf))
+              var (dbg/dyn-ptr-variable sp n)
+              rec (assoc (l/dbg-variable-record 'dbg_declare (peek (:args @nf)) var {:md :expr :ops []} (dbg/location 0 0 sp nil))
+                         :record true :void? true :id (Object.))
+              ^java.util.ArrayList is (:insts entry)]
+          (.add is (int (cfg/index-of entry (cfg/term-id entry))) rec))))))
 
 (defn- add-fn-attr!
   "Function::addFnAttr: an enum attribute (a keyword) or a string one ([key value]) replacing the one of its key."
@@ -3141,7 +3184,9 @@
   "emitUsed(Name, List): a new appending global of the list's pointers (named NAME, renamed when taken), section llvm.metadata."
   [nm vals]
   (when (seq vals)
-    (let [at (list 'array (count vals) 'ptr)]
+    ;; each value getPointerBitCastOrAddrSpaceCast to Builder.getPtrTy() (address space 0)
+    (let [at (list 'array (count vals) 'ptr)
+          vals (map #(if (= 'ptr (:t %)) % (ir/fold-cast 'addrspacecast % 'ptr)) vals)]
       (add-named-global! nm {:t at :linkage :appending :constant false :section "llvm.metadata" :init (ir/c-array at vals)}))))
 
 (defn- create-target-init!
@@ -3164,12 +3209,12 @@
         _ (when (pos? mt) (write-thread-bounds! nf min-threads mt))
         _ (runtime-function! "__kmpc_target_init")
         kname (:name @nf)
-        _ (when-not (= (dl-as :globals-as) (default-target-as))
-            (orefuse "a kernel environment in another address space than the runtime's pointers (an addrspacecast)"))
         denv-t (rt-type [:struct "struct.DynamicEnvironmentTy"])
         denv (add-named-global! (str kname "_dynamic_environment")
                                 {:t denv-t :linkage :weak_odr :visibility :protected :constant false
                                  :init (ir/c-struct denv-t [(ir/c-int 'i16 0)]) :as (dl-as :globals-as)})
+        ;; the environments as DynamicEnvironmentPtr and KernelEnvironmentPtr: addrspacecasts from the globals' address space
+        denv (to-target-as denv)
         conf-t (rt-type [:struct "struct.ConfigurationEnvironmentTy"])
         kenv-t (rt-type [:struct "struct.KernelEnvironmentTy"])
         conf (ir/c-struct conf-t [(i8 (if (#{2 6} mode) 0 1)) (i8 1) (i8 mode) (i32 min-threads) (i32 mt) (i32 min-teams)
@@ -3177,6 +3222,7 @@
         kenv (add-named-global! (str kname "_kernel_environment")
                                 {:t kenv-t :linkage :weak_odr :visibility :protected :constant true
                                  :init (ir/c-struct kenv-t [conf ident denv]) :as (dl-as :globals-as)})
+        kenv (to-target-as kenv)
         entry l/*insert*
         call (runtime-call! "__kmpc_target_init" [kenv (peek (:args @nf))] nil)
         c (icmp! "eq" call (ir/c-int 'i32 -1) "exec_user_code")
@@ -3185,7 +3231,8 @@
     (cfg/set-ip-end! we)
     (cfg/emit-ret-void!)
     (cfg/set-ip-end! entry)
-    (cfg/emit-condbr! c uce we)
+    ;; the :omp broken rule's device case: the branch's arms swapped (the workers run the user code)
+    (if (ir/*broken* :omp) (cfg/emit-condbr! c we uce) (cfg/emit-condbr! c uce we))
     (cfg/set-ip-end! uce)))
 
 (defn- create-target-deinit!
@@ -3250,7 +3297,7 @@
                              :else (doseq [[b id] (vec (cfg/users nf v))] (cfg/replace-uses-in! b id v a))))
                 copies (vec (for [[v a] (map vector inputs (butlast args))]
                               (let [c (if arg-accessor
-                                        (let [[c ip] (arg-accessor a v a-ip (cfg/ip) [exit (cfg/first-id exit)])]
+                                        (let [[c ip] (arg-accessor a v a-ip (cfg/ip) [[exit (cfg/first-id exit)]])]
                                           (cfg/restore-ip! ip)
                                           c)
                                         a)]
