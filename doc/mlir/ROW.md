@@ -41,7 +41,7 @@ The main session's two conditions, kept:
 | `test/mlir/divergences-{read,diag,print,runner}.edn` (D7, branch `mlir2-D-asm`, merged here) | the user's rulings in six classes' `:decided`: `:expects-errors` (read, D's) and `:left-to-passes` (diag, M's: its `:kind` and `:decided` lines only) `:kind :na` by D633-11 (a); print's `:other-tools`, `:pass-pipeline`, `:tool-cli` and the runner's `:asserts`, `:na` already, by D633-13 (a) (§5) |
 | S2's AOT level (`test/reap/cells.edn`, `test/crops/crops.edn`, `test/gate/crops/mlir.edn`) | the AOT cell's second source `bin/repr-mlir synth eval --aot` (`test/mlir/synth-aot-results.edn`, S2's), its control rule (`controls-synth-aot.edn`'s `:foreign`), the weekly step `mliri-synth-aot` (DECISION 633-D18) |
 | `test/mlir/divergences-bytecode-rejected.edn` | the print cell's class for 633-L17's `:rejected` bytecode rows, after L's classes (DECISION 633-D16) |
-| P4's oracle records beside the print cell (`test/reap/cells.edn`), `test/mlir/divergences-oracle-expected.edn` | `oracle-results.edn` and `oracle-canonical-results.edn` (pinned by `oracle-pin.edn`) as `:role :beside` sources: shown, not counted (DECISION 633-D17 (b)); D's class for their 1,621 `:expected-error` rows each, after the judges' classes (DECISION 633-D19) |
+| P4's oracle records beside the print cell (`test/reap/cells.edn`), `test/mlir/divergences-oracle-expected.edn` | `oracle-results.edn` and `oracle-canonical-results.edn` (pinned by `oracle-pin.edn`) as `:role :beside` sources: shown, not counted (DECISION 633-D17 (b)); D's class for their `:expected-error` rows (1,543 each since E1i), after the judges' classes, n/a by the user's ruling 633-D19 (a) of 2026-12-09 |
 | `test/reap/matrix.edn`, `test/crops/scores.edn` | MLIR's cells and scores recorded (§6) |
 
 ## 2. The cells (write-ahead)
@@ -106,8 +106,8 @@ E1f's builtin attribute and type verifiers thrown by the reader) and 654 `:left-
 | print | the round trip's print side | 9,600 sections pass, 538 not |
 | print | `bin/repr-mlir print-check` | 179 files pass, 5 not (178 and 6 before P5) |
 | print | `bin/repr-mlir bytecode roundtrip, check` | 7,374 checks pass, 112 not, 8 of them `:rejected` (7,336 and 115 before L7) |
-| print | `bin/repr-mlir oracle judge --canonical` (beside) | shown, not counted: 5,899 cases pass, 1,624 not (4 in the judge's classes, 1,620 `:expected-error`) |
-| print | `bin/repr-mlir oracle judge` (beside) | shown, not counted: 5,714 cases pass, 1,809 not (189 in the judge's classes, 1,620 `:expected-error`) |
+| print | `bin/repr-mlir oracle judge --canonical` (beside) | shown, not counted: 5,980 cases pass, 1,543 not, all `:expected-error`, n/a (633-D19 (a)), since E1i (5,899 and 1,624 at P5) |
+| print | `bin/repr-mlir oracle judge` (beside) | shown, not counted: 5,980 cases pass, 1,543 not, all `:expected-error`, n/a, since E1i (5,714 and 1,809 at P5) |
 
 The whole matrix as `bin/reap` printed it (`.tmp/row/r1-reap.log` in the worktree): Clojure, Java, Go, C, C++, Scheme, OCaml, Python,
 LLVM, Rust, Haskell, the three assembly rows and WebAssembly as recorded, then MLIR's row above (sixteen rows, 64 cells).
@@ -125,7 +125,8 @@ either: synth passes 566 of 566 at eval and AOT, and N8's `:pin-print` is retire
 Every class of the row's classes files at the merged head (8a4c9aaa3; cdb8790bd before), with the kind the matrix gives it (`:kind-map {:by-design
 :design :mliri-bug :deferred}` in eval and AOT, `{:by-design :design}` in read and print; `:design`, `:deferred`, `:na` and `:budget`
 directly). None is pending (`:decided :pending`); every class of the kind `:na` cites the user's ruling with its date (D625-2 (a)):
-"D633-11 (a), the user, 2026-12-08" or "D633-13 (a), the user, 2026-12-08" (§5).
+"D633-11 (a), the user, 2026-12-08" or "D633-13 (a), the user, 2026-12-08" (§5), and beside the print cell "633-D19 (a), the
+user, 2026-12-09".
 
 | file | cell | by design | deferred | n/a |
 |---|---|---|---|---|
@@ -143,7 +144,7 @@ directly). None is pending (`:decided :pending`); every class of the kind `:na` 
 | out of the matrix: `divergences-import.edn` | (D12) | `:cross-section-checks` (`:design`) | `:debug-info`, `:intrinsics`, `:datalayout-parse` | `:asserts`, `:no-checks` |
 | out of the matrix: `divergences-filecheck.edn` | | `:python-tool`, `:unmapped-tool-by-design` | | |
 | beside the print cell, not counted (DECISION 633-D17 (b)): `divergences-oracle.edn`, `divergences-oracle-canonical.edn` (P's, the by-hand oracle) | print (beside) | `:oracle-timeout` | `:verifier-memoized-maps` (generic), `:default-dialect-foreach` (canonical), `:reader-undeclared-value`, `:inherent-attr-kind`, `:oracle-rejects`, `:reader-rejects`, `:printer-fails` | (`:version-23.1.7`: `:kind :version`, the oracle's own, no row) |
-| `divergences-oracle-expected.edn` (the row's, DECISION 633-D19) | print (beside) | `:expected-error` | | |
+| `divergences-oracle-expected.edn` (the row's, DECISION 633-D19) | print (beside) | | | `:expected-error` (633-D19 (a), the user, 2026-12-09; `:by-design` until then) |
 | out of the matrix: `divergences-oracle-bytecode.edn` (by hand; L's record not in the tree yet) | | `:oracle-timeout`, `:props-below-v5` | | (`:version-23.1.7`) |
 
 ## 3. The crop and its independence (write-ahead)
@@ -422,21 +423,25 @@ of the print cell in `test/reap/cells.edn`, after its counted ones, each with it
 Mac as the host, a record no gate step makes again. The bytecode oracle's record is not in the tree yet; it goes beside the
 bytecode source the same way when L commits it.
 
-**DECISION 633-D19 (the oracle records' `:expected-error` rows).** The judges (`arbace.mlir.oracle`, `oracle-canonical`) give
-no verdict on `:pass`, `:not-read` and `:expected-error` rows and classify none of them. `bin/reap`'s `:results` reader needs a
-class for every row that is not `:pass`, so the 1,621 `:expected-error` rows of each record (sections with expected-error
-directives that the user's mlir-opt rejects, as they expect; 1,620 since P5) are classed in D's file, `:by-design`, as 633-D16 classes
-bytecode's `:rejected-by-both`. The records have no `:not-read` row, at P4 or at P5; such a row would need a class there too. These sections are
-the read level's `:expects-errors`, which D633-11 (a) ruled n/a. Whether the ruling reaches them is the user's call. Either way
-nothing changes, because the sources are not counted. If the coordinator prefers it, track P can take the class into its own
-files (as it asked of L for 633-D16).
+**DECISION 633-D19 (the oracle records' `:expected-error` rows), decided (a) by the user, 2026-12-09.** The judges
+(`arbace.mlir.oracle`, `oracle-canonical`) give no verdict on `:pass`, `:not-read` and `:expected-error` rows, and they classify
+none of them. `bin/reap`'s `:results` reader needs a class for every row that is not `:pass`, so the `:expected-error` rows are
+classed in D's file, `test/mlir/divergences-oracle-expected.edn`. These are sections with expected-error directives that the
+user's mlir-opt rejects, as they expect: 1,621 per record at P4, 1,620 at P5, 1,543 at E1i (3280daa76).
+- The class was `:by-design` at first, as 633-D16 classes bytecode's `:rejected-by-both`.
+- These sections are the read level's `:expects-errors`, which D633-11 (a) ruled n/a.
+- The user's ruling, 633-D19 (a) (2026-12-09, relayed by the main session, recorded in next's journal), extends D633-11 (a) to
+  them. The class is now `:kind :na`, citing "633-D19 (a), the user, 2026-12-09" as D625-2 (a) asks.
+- Nothing counted moves: the sources are beside the print cell, not counted.
+- The records have no `:not-read` row at P4, P5 or E1i; such a row would need a class there too.
 
 **The oracle judges' record gap (the coordinator, 2026-12-08).** Before P5, the plain `bin/repr-mlir oracle judge` and `oracle
 judge --canonical` did not compare their output with their records. As a result, six of E1g's rows (the sections E1g rejects at
 the read) passed against stale records. Both records were made again at ce2a145dd (generic 5,331 pass, 571 fail, 1,621
 expected-error; canonical 5,823 / 79 / 1,621). P5 (mlir2-P-print's head f4e8d4d25, in `mlir2-1208` since 60981d63b and merged
 here) makes the plain runs hold their record byte for byte, with a control. Its records are generic 5,714 pass, 189 fail,
-1,620 expected-error and canonical 5,899 / 4 / 1,620. D's `:expected-error` class covers them as before.
+1,620 expected-error and canonical 5,899 / 4 / 1,620. Since E1i (3280daa76) both judges have 0 fail: 5,980 pass and 1,543
+expected-error each. D's `:expected-error` class, n/a since 633-D19 (a), covers them.
 
 ## 6. Scores (write-ahead)
 
@@ -463,8 +468,8 @@ here) makes the plain runs hold their record byte for byte, with a control. Its 
     by design come from the round trip, the bytecode level (8 of them 633-L17's `:rejected` rows, DECISION 633-D16) and
     print-check (none since P5 closed `:unverified-ir`). Its 537 n/a are the round trip's 533 `:expects-errors` and its own
     four (D633-13 (a)).
-  - **Not counted:** the oracle's two records, beside the print cell (DECISION 633-D17 (b)): canonical 5,899 of 7,523 pass, generic
-    5,714.
+  - **Not counted:** the oracle's two records, beside the print cell (DECISION 633-D17 (b)). Since E1i, canonical and generic each
+    pass 5,980 of 7,523, and the other 1,543 are n/a (633-D19 (a)). At P5 the figures were canonical 5,899 and generic 5,714.
 - **Maturity 91.7%**: five items at 100% (the four cells recorded, every non-pass in a class, 10 of 10 check families with negative
   controls, the REAP row, records without a host path) and the gate steps at 50%: they are in the GT9 fragment only, not spliced
   (the item reaches 100% once the landing splices them, §7).
@@ -578,7 +583,7 @@ In order, after the milestone gate, on main with `mlir2-row` merged (through `ml
    - `test/docs/claude-md-test.bash`'s two count controls move with the text: `s/sixteen rows, 64 cells since/fifteen rows, 60
      cells since/` and `s/each of the sixteen crops'/each of the fifteen crops'/` in place of the fourteen/thirteen lines.
 8. **AGENDA and JOURNAL** (not edited here): AGENDA's MLIR line "ML11 the row: landed (doc/mlir/ROW.md), the budget measuring"; a
-   JOURNAL entry naming this branch's commits, the decisions taken (633-D9, D10, D12, D14, D15, D16, D18, D19), the recommendation 633-D17 (the
+   JOURNAL entry naming this branch's commits, the decisions taken (633-D9, D10, D12, D14, D15, D16, D18, D19 with the user's (a)), the recommendation 633-D17 (the
    oracle's records; wired as (b) at 9b3c69451, the coordinator's word), the user's rulings (D633-11 (a), D633-13 (a), 2026-12-08), the measured
    table (§4.1) and the landing's re-records.
 
@@ -605,6 +610,17 @@ acc1a0752, M3 and E1f, merged into `mlir2-D-asm` and D7's classes committed ther
   (--record to keep them)": `diag-results.edn` at acc1a0752 was behind its code by 112 sections; 92848aa8b's records commit (the
   same code) re-recorded it to exactly this run (expects 1,933 / 133 / 3, valid 4,707 / 0), so the measurement stands for
   92848aa8b.
+
+**633-D19 (a) and E1i (2026-12-09)**, at the merge of `mlir2-1208`'s 3280daa76. That head carries E1i, under which both text
+judges have 0 fail, and the beside records changed. Logs are in `.tmp/row/n10*`.
+- `divergences-oracle-expected.edn`'s class is now `:kind :na`, citing "633-D19 (a), the user, 2026-12-09". crops-score's
+  D625-2 (a) pattern finds the citation.
+- MLIR's matrix cells and scores line were re-recorded. The row line did not move: 16,254 / 5 / 122 (1,187 n/a), 1,214 / 7 / 16
+  (2 n/a), 1,185 / 3 / 16, 17,153 / 99 / 19 (537 n/a), and 0.9878 / 0.9913 / 0.9167 / 1.0000.
+- Only the two beside lines in `test/reap/matrix.edn` changed: from 5,899 / 1,624 (canonical) and 5,714 / 1,809 (generic) to
+  5,980 / 1,543 each, every non-pass `:expected-error` (n/a).
+- `bin/reap` reports 10 problems and `crops-score --judge --strict` 2, all Java's. crops-mlir reports 0, and records and markers
+  are ok.
 
 **The refresh on 60981d63b (2026-12-09), at 8a4c9aaa3** (mlir2-1208's 60981d63b merged: Q5, P5 f4e8d4d25, N9, N10 on
 9b3c69451). Logs are in `.tmp/row/n9*`; every run went through the guard, one process at a time.
