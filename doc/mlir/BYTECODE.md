@@ -1043,3 +1043,72 @@ P's replacement for doc/mlir/ASMPRINTER.md's Locations paragraph moved with the 
 
 The comment in add-locs came after these runs. The controls were run again on it: 49 hold.
 
+
+## 18. L11 (queue 633, 2026-12-09, worktree m2-l at mlir2-1208 8faf00ae2 merged, 00b9d81d3): the record's not-read rows and the by-design classes
+
+**The 486 `:not-read` rows a run (1,458).**
+- None is our bytecode reader's, and none is a split or multi-input case.
+- Each is a text that mlir-opt rejects too: its `g` run exits non-zero, and the manifest says it expects errors.
+  - 484 a run: our text reader rejects it with mlir-opt's error.
+  - 2 a run: not one operation under --no-implicit-module.
+- The text judges count every one as a `:pass`, "both reject".
+
+The judge looked at our text reader before mlir-opt's run. It now checks mlir-opt's rejection first. The row is `:rejected`, and
+its reason adds `; ours too: ...`: our reader's rejection for 1,452 rows, "not one operation" for 6. `:not-read` is 0 in the
+record. No port was owed.
+
+By file, a run: IR/invalid-builtin-attributes.mlir 93, IR/invalid.mlir 49, IR/invalid-affinemap.mlir 34,
+IR/invalid-builtin-types.mlir 34, Dialect/LLVMIR/invalid.mlir 32, Dialect/Vector/invalid.mlir 32, Dialect/Linalg/invalid.mlir 26,
+Dialect/LLVMIR/types-invalid.mlir 24, Dialect/Affine/invalid.mlir 17, Dialect/Func/invalid.mlir 16, the rest fewer.
+
+By area: IR 260, Dialect/LLVMIR 71, Linalg 36, Vector 32, Affine 19, Func 16, MemRef 14, Arith 12, Target/LLVMIR 8, SCF 6,
+Tensor 5, ControlFlow 4, Builtin 2, Bufferization 1.
+
+The control `:row` takes a section's text check to a result: `_check/row-both-reject` and `_control/row-reader-alone`, on
+Dialect/Affine/invalid.mlir#39 `bd`.
+
+**The by-design classes on mlir-opt's own read.** A read that differs or fails names mlir-opt's read-back of the same bytes beside
+it (`their-read`, the runs `rd`, `r5`, `r0`):
+- `:prints`: our generic print of what we read equals the run's output byte for byte;
+- `:fails`: both fail with the same error.
+
+A read whose IR differs is verified as BytecodeReader.cpp:2445 verifies it (track M's `first-failure`, the stock registry). Each
+by-design class's `:match` requires the evidence. The controls are `_check/their-read-prints`, `_control/their-read-prints-other`,
+`_control/their-read-unchecked`, `_check/their-read-fails` and `_control/their-read-fails-other`.
+
+What the evidence found:
+- **`:props-below-v5`, 73 rows, all `:prints`.**
+  - Below v5 only the attribute dictionary is written (BytecodeWriter.cpp:1019-1040), and mlir-opt's r0 shows the same loss.
+  - 16 of these rows were ours: llvm.add, sub, mul, shl and trunc's `overflowFlags`, and llvm.getelementptr's `noWrapFlags`.
+    These native EnumProps are written with no attribute dictionary. mlir-opt creates them with their storage's initial value
+    (r0 prints `<{overflowFlags = 0 : i32}>`). Our reader gave the initial storage only when a dictionary was written.
+  - Fixed in bytecode_read.ae's ir-op. The control is `:props-init-with-attrs-only`, with `_check/their-read-native-init` and
+    `_control/their-read-native-init-dropped` on Target/LLVMIR/nsw_nuw.mlir#0 `b0`.
+- **Target/LLVMIR/ptr.mlir#0 `bc-v0` is ours** and leaves the class.
+  - mlir-opt's r0 fails the verifier after the parse: `'ptr.load' op expected syncscope to be null for non-atomic access`
+    (PtrDialect.cpp:147-165, verifyAtomicMemOp).
+  - Our verifier has no port of it, so the row is in the deferred `:verifier-after-read-unported`, owner E1.
+- **`:distinct-across-textual-entries`, 6 rows, all `:prints`.** Still by design. Each textual entry is parsed with a fresh
+  parser state, so a fresh distinctAttributes map (AttributeParser.cpp:1364-1369; BytecodeReader.cpp:1566-1568).
+- **`:unreadable-by-both`, 3 rows**, IR/print-unsafe-null-operand.mlir#0.
+  - Our writer refuses, which is the pin's contract: IRNumbering.h:186-188 asserts `value not numbered`.
+  - Homebrew's release build compiles the assert out, writes bytes anyway, and its own reader then fails (`invalid value index: 0`).
+  - The text row (bytecode.ae), the oracle rows and the class's `:why` now say this once. No write-0 rule was added.
+
+**D's review.** `:test-dialect-1.12`'s `:why` was corrected:
+- writeVersion takes the writer config's target (TestDialectInterfaces.cpp:105-109), and TestVersionedOpA omits `modifier` below
+  2.0 (TestOpDefs.cpp:1612-1627);
+- only writeAttribute (:74-83) and with_versioned_properties (TestOpDefs.cpp:1659-1664) always write 2.0's encoding;
+- it stays by design because mlir-opt's command line names no dialect version (MlirOptMain.cpp:88-110).
+
+**The self-test's stub** used to print the case's synthetic text for every read-back. That gave the by-design rows no evidence. It
+now prints our reader's read of its own bytes, generic, as their-read prints ours. A control whose subject our writer refuses runs
+on the user's record alone.
+
+**Proofs** (every process under the guard, `GOMEMLIMIT=2500MiB`, one at a time; `.tmp/l11/p1.sh`, then `.tmp/l11/p2.sh`):
+
+| check | result |
+|---|---|
+| `bin/repr-mlir oracle judge --bytecode --record`, then plain (2026-12-09T11:07:46Z to 11:24:33Z) | exit 0, held: `bc-default` 5,381 pass / 3 fail / 2,139 rejected, `bc-v5` the same, `bc-v0` 5,307 / 77 / 2,139; 0 not read; 73 `:props-below-v5`, 6 `:distinct-across-textual-entries`, 3 `:unreadable-by-both`, 1 `:verifier-after-read-unported`; 0 unclassed; every control and check as it must |
+| `bin/repr-mlir bytecode check --record runs samples bytecode-tests` | exit 0; the record unchanged: runs 81 of 84 (the 3 `:pass-not-simulated`), samples 32 of 33 and 1 rejected, bytecode-tests 74 of 74 |
+| `bin/repr-mlir oracle selftest` (the first run, in p1, failed 11 problems: the stub gave the by-design rows no evidence; then the stub fixed, p2, 2026-12-09T11:28:28Z to 11:36:07Z) | exit 0, 458.56 s, peak 2,585,980 KiB; the bytecode part ok, the controls whose subject the stub has no bytes for skipped, the text and canonical parts ok |

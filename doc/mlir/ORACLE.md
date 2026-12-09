@@ -305,13 +305,20 @@ bytecode run of the record; rows `bc-default/ID`, `bc-v5/ID`, `bc-v0/ID`:
   native property below 5);
 - **again**: our writer of what our reader read (its layer: version, producer, use-list orders) to mlir-opt's bytes again.
 
-`:pass` when the three hold, else `:fail` with the failing ones (`write: ...; read: ...; again: ...`); `:not-read` (our text
-reader does not read the case) and `:rejected` (mlir-opt rejects the text: no bytecode; G's level judges it) are no verdict; a `b`
-run that fails is `:pass` when our writer refuses too (`both refuse`). MLIR's own round trip, each `r` print against the `g` print
+`:pass` when the three hold, else `:fail` with the failing ones (`write: ...; read: ...; again: ...`); `:rejected` (mlir-opt rejects
+the text: no bytecode; G's level judges it; since L11 checked first, with `; ours too: ...` when our text reader rejects it as well)
+and `:not-read` (our text reader does not read a case mlir-opt reads) are no verdict; a `b` run that fails is `:pass` when our
+writer refuses too (`both refuse`). Since L11 a read that differs or fails names mlir-opt's own read of the same bytes beside it
+(`their-read`: the read-back run `rd`, `r5` or `r0`, `mlir-opt FLAGS --mlir-print-op-generic`): `, as mlir-opt's own read of the
+bytes prints them (rX)` when our generic print of what we read equals that run's output byte for byte, `... fails (rX)` when both
+fail with the same error (ours the reader's, or the verifier's after the read, track M's `first-failure`, as BytecodeReader.cpp:2445
+verifies). A by-design class requires that evidence in its `:match`. MLIR's own round trip, each `r` print against the `g` print
 text for text, is counted beside (no row). Classes `test/mlir/divergences-oracle-bytecode.edn`, matched on "ID REASON" so that a
-class can name a version: `:oracle-timeout`, `:props-below-v5` (by design, the `lost at version 0` reasons alone),
+class can name a version: `:oracle-timeout`, `:props-below-v5` (by design, the `lost at version 0` reasons with mlir-opt's own
+read beside, since L11),
 `:version-23.1.7` (empty), and since L9, from the user's record, `:distinct-across-textual-entries` and `:unreadable-by-both` (by
-design); the deferred `:textual-print` (P's printer) closed by P6 at L9's last step, `:inherent-attr-of-another-kind` by held-ir at L10. L6's deferred `:use-list-orders`, 633-L5's
+design, since L11 on the same evidence), the deferred `:verifier-after-read-unported` (L11: mlir-opt's read fails the verifier
+after the parse, ours has no port of that verifier yet; owner E1); the deferred `:textual-print` (P's printer) closed by P6 at L9's last step, `:inherent-attr-of-another-kind` by held-ir at L10. L6's deferred `:use-list-orders`, 633-L5's
 consequence, was dropped at L7: the orders are modelled (633-L16), and a difference is a row to look at. Controls `test/mlir/controls-oracle-bytecode.edn`, on Arbace's samples: `:flip-byte` (one byte of mlir-opt's
 file changed: the middle, in the producer string, the last), `:foreign-write` (a section's forms written against another's bytes,
 and the default version's against version 0's of the same section), `:foreign-read` (another section's bytes read against a
@@ -335,7 +342,10 @@ alone. It refuses `--record`.
 every line, the record's `kind: selftest`): the manifest's first 200 cases and Arbace's 16 samples (`--full`: all 7,523).
 `oracle-bytecode prep` writes the stub's data: for each case our reader reads, synthetic text prints made as G's synthetic part
 makes them (`synthetic-rename`, `wrap-module`) and our writer's bytes at each version with the producer MLIR23.1.7 (under the
-stock registry); the stub `mlir-opt` prints them, and a read-back prints the case's synthetic generic print. A case that expects
+stock registry); the stub `mlir-opt` prints them, and a read-back prints our reader's read of those bytes, generic, as their-read
+prints ours (L11: `cNNNNN.bX.back.*`; else the case's synthetic generic print), so the self-test's by-design rows carry their
+evidence by construction (no verifier after the stub's read). A control or check whose subject our writer refuses
+(print-unsafe-null-operand#0) runs on the user's record alone, as one whose subject expects errors. A case that expects
 errors (the manifest's `expects-errors`) the stub rejects, exit 1, as mlir-opt rejects those its parser or verifier reports: our
 text reader does not verify, so it reads invalid IR that mlir-opt never writes (the second `--full` self-test, which accepted
 them, failed 27 such cases at two or three versions each: a value's uses of different types, a hex float out of range, a symbol
@@ -387,14 +397,18 @@ oracle-packs, 633-G1). `oracle judge --bytecode --record` wrote `test/mlir/oracl
 
 | run | pass | fail (classed) | rejected | not read |
 |---|---|---|---|---|
-| `bc-default` | 5,381 | 3 | 1,653 | 486 |
-| `bc-v5` | 5,381 | 3 | 1,653 | 486 |
-| `bc-v0` | 5,307 | 77 | 1,653 | 486 |
+| `bc-default` | 5,381 | 3 | 2,139 | 0 |
+| `bc-v5` | 5,381 | 3 | 2,139 | 0 |
+| `bc-v0` | 5,307 | 77 | 2,139 | 0 |
 
-The 83 failing rows by class:
-- `:props-below-v5`: 74.
+(Before L11: 1,653 rejected and 486 not read a run. The 486 were texts mlir-opt rejects too, judged before its rejection was
+looked at: 484 our text reader's same rejection, 2 not one operation under --no-implicit-module; doc/mlir/BYTECODE.md §18.)
+
+The 83 failing rows by class (L11, each by-design row with mlir-opt's own read of the same bytes beside it):
+- `:props-below-v5`: 73.
 - `:distinct-across-textual-entries`: 6 (two cases).
 - `:unreadable-by-both`: 3.
+- `:verifier-after-read-unported` (deferred, E1): 1, Target/LLVMIR/ptr.mlir#0 `bc-v0`.
 - None unclassed, and none in `:version-23.1.7`.
 
 The first record's `:textual-print` class (30 rows, ten cases: the textual fallback's print of a dialect attribute or type) is
@@ -411,6 +425,8 @@ registry does not load, in a case without --allow-unregistered-dialect. MLIR's o
 on 2 at `b5` and `bd`, with 1 unread. Every control and check holds on the record: 49 (L10's inherent-drop pair among them), the two whose subject expects errors among
 them, the VCIX pair and the textual fallback's two pairs (`:textual-raw`, P6's `:standalone-raw`) among them.
 
-**What is left (bytecode).** No deferred class: L10 closed `:inherent-attr-of-another-kind` (held-ir's `created-forms`, its 3
-rows pass). The failing rows are by design (`:props-below-v5`, `:distinct-across-textual-entries`, `:unreadable-by-both`). A
+**What is left (bytecode).** L10 closed `:inherent-attr-of-another-kind` (held-ir's `created-forms`, its 3 rows pass). L11 opened
+`:verifier-after-read-unported` (1 row, E1's port of PtrDialect.cpp:147-165's verifyAtomicMemOp). The other failing rows are by
+design (`:props-below-v5`, `:distinct-across-textual-entries`, `:unreadable-by-both`), each on mlir-opt's own read of the same
+bytes; the user's rulings 633-D20 (a) and 633-D21 (a) make them and the `:rejected` rows `:na` (D's change to the classes). A
 record of a later mlir-opt is judged by the same verbs. A difference the 23.1.5 -> 23.1.7 diff of mlir/ explains goes into `:version-23.1.7`, and only then.
