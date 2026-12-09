@@ -3591,11 +3591,14 @@
                                                     :init (ir/c-array st (map (fn [s r] (if r (ir/c-int 'i64 0) s)) sizes runtime))})]
                           (if-not (some true? runtime)
                             (do (cfg/restore-ip-and-debug-loc! code-ip) g)
-                            (let [buf (l/emit! {:t (ptr-of (alloca-as)) :name ".offload_sizes" :alloca {:t st :align 8}
-                                                :form (fn [_] (list 'alloca st :align 8))})]
+                            ;; the buffer aligned as the data layout's ABI i64 (getABIIntegerTypeAlignment(64)), the memcpy's size
+                            ;; of address space 0's index width (OMPIRBuilder.cpp:10578-10589)
+                            (let [al (ir/int-align 64 true)
+                                  buf (l/emit! {:t (ptr-of (alloca-as)) :name ".offload_sizes" :alloca {:t st :align al}
+                                                :form (fn [_] (list 'alloca st :align al))})]
                               (cfg/restore-ip-and-debug-loc! code-ip)
-                              (l/call-intrinsic! "memcpy" 'void [buf g (ir/c-int 'i64 (ir/alloc-size st)) (ir/c-int 'i1 0)]
-                                                 :arg-attrs [[(list :align (ir/pref-align 'ptr))] [(list :align 8)]])
+                              (l/call-intrinsic! "memcpy" 'void [buf g (ir/c-int (ir/index-type 'ptr) (ir/alloc-size st)) (ir/c-int 'i1 0)]
+                                                 :arg-attrs [[(list :align (ir/pref-align (ptr-of (alloca-as))))] [(list :align al)]])
                               (cfg/restore-ip-and-debug-loc! code-ip)
                               buf))))
             mt-name (platform-name ["offload_maptypes"])
@@ -3686,11 +3689,13 @@
       (emit-block! cb "omp_if.end" true)
       fnrec)))
 
+(declare emit-target-task!)
+
 (defn create-target-data!
   "createTargetData on the host: with a body (target_data) the begin call (__tgt_target_data_begin_mapper, the arrays from
   `gen-map-info`), the device pointers' slots filled, the body's Priv generation, the else arm's DupNoPriv one, the NoPriv
   one, then the end call (__tgt_target_data_end_mapper, the end map types); standalone (enter, exit, update) the runtime
-  function `mapper-fn` alone (nowait: refused, emitTargetTask). The `if` clause by emitIfClause. The point after it."
+  function `mapper-fn` alone, with nowait in a target task (emitTargetTask). The `if` clause by emitIfClause. The point after it."
   [{:keys [alloca-ip device-id if-cond info gen-map-info custom-mapper mapper-fn body-gen]}]
   (when (target-device?) (orefuse "createTargetData on the target device"))
   (let [;; the LocationDescription's debug location and function; its string and ident made when first needed (SrcLocInfo
@@ -3707,8 +3712,22 @@
                      (let [rt (emit-offloading-arrays-argument! info false)
                            a (args rt)]
                        (if-not body-gen
-                         (do (when (:has-nowait @info) (orefuse "a nowait target data construct (emitTargetTask)"))
-                             (runtime-call! mapper-fn a nil))
+                         ;; TaskBodyCB (OMPIRBuilder.cpp:8613-8633): the mapper call, with nowait its four null dependence
+                         ;; arguments and omp_offload.cont after it; with nowait inside a target task (emitTargetTask, no
+                         ;; dependences), else at once
+                         (let [nowait? (boolean (:has-nowait @info))
+                               task-body (fn [_ _ _]
+                                           ;; the control's broken rule :omp: the nowait mapper called without its four
+                                           ;; dependence arguments
+                                           (runtime-call! mapper-fn (cond-> a (and nowait? (not (ir/*broken* :omp)))
+                                                                      (into [(ir/c-int 'i32 0) (ir/c-null 'ptr)
+                                                                             (ir/c-int 'i32 0) (ir/c-null 'ptr)]))
+                                                          nil)
+                                           (when nowait? (emit-block! (l/new-block) "omp_offload.cont" true)))]
+                           (if nowait?
+                             (emit-target-task! {:task-body task-body :device-id device-id :rtloc (ident) :alloca-ip alloca-ip
+                                                 :deps [] :rt rt :nowait? true :n (:n @info)})
+                             (task-body nil nil nil)))
                          (do (runtime-call! "__tgt_target_data_begin_mapper" a nil)
                              (doseq [[_ [bp slot]] (:dev-ptr-info @info) :when (and slot (:alloca (:inst slot)))]
                                (store! (load! 'ptr bp nil) slot))

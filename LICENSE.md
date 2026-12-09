@@ -2569,6 +2569,14 @@ covers what.
   names), `llvm/lib/IR/BasicBlock.cpp` (splitBasicBlockBefore), `llvm/include/llvm/Support/GenericLoopInfoImpl.h` (the
   loop's block order) and `llvm/lib/IR/AsmWriter.cpp` (printFunction's and maybePrintCallAddrSpace's address space); no code
   copied.
+- The Q8 first step's parts of `arbace/mlir/llvm/writer.ae` (`find-struct-types`, the type block), `arbace/mlir/llvm/ompb.ae`
+  (the sizes buffer's alignment, a nowait target data construct's target task) and `arbace/mlir/llvm/tool.ae`
+  (`chunk-stderr`, `near-miss-stderr`) (the three `2>&1` files; MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q8's first step: the
+  three `2>&1` files"; queue 633, track Q8): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of
+  `test/mlir/corpora.edn`), function for function: `llvm/lib/IR/TypeFinder.cpp` (run, incorporateType, incorporateValue,
+  incorporateMDNode, incorporateAttributes), `llvm/lib/IR/AsmWriter.cpp` (TypePrinting::incorporateTypes),
+  `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (emitOffloadingArrays' sizes buffer, createTargetData's TaskBodyCB and its
+  emitTargetTask) and `mlir/lib/Support/ToolUtilities.cpp` (splitAndProcessBuffer's buffers and near misses); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from

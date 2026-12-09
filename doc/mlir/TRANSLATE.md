@@ -1489,6 +1489,73 @@ Both broken subjects were translated by hand under `*broken* #{:omp}`. FileCheck
 - `:llvm-constructs` no longer names functions in a non-zero program address space; it names the global ctors' refusal.
   `:openmp-stages` no longer names SPIR-V's runtime calls. Both classes are empty in this run.
 
+## Q8's first step: the three `2>&1` files (as built, 2026-12-09)
+
+Queue 633, track Q8, branch `mlir2-Q-translate`, on 0378934f5 (Q7's fourth step). The coordinator's item 1: the three files
+whose RUN line pipes mlir-translate's stderr with its stdout into FileCheck, judged as that RUN line judges them.
+omptarget-nowait-llvm and omptarget-nowait (`mlir-translate -mlir-to-llvmir %s 2>&1 | FileCheck %s`) and
+omptargetdata-nowait-llvm (the same with `-split-input-file`) are in the level now, their 5 sections and 3 files passing.
+
+### What each piece does
+
+- **`2>&1` in the level** (`test/mlir/translate_check.ae`). `translate-runs` takes a RUN line whose mlir-translate stage
+  carries exactly `2>&1` (arbace.mlir.corpus.runs gives it as `[["[\">&\" 2]" "1"]]`) and nothing else redirected, and marks it
+  `:merge`. The section's FileCheck then reads the chunk's stderr, then its stdout, as lit's shell merges them
+  (`arbace/mlir/lit/shell.ae`'s `merged?`, `cat-bytes err out`). The stderr is what `arbace.mlir.llvm.tool` prints for that
+  chunk: `chunk-stderr`, factored out of the tool's loop, prints the translation's warnings with their ops and the chunk's
+  error. The buffer is named `within split at PATH:LINE offset ` with `-split-input-file` (LINE the section's first line,
+  `corpus-tier.tsv`'s third column, now kept by `tier-sections`), else PATH, lit's `%s`. The file's near misses of the split
+  marker (`near-miss-stderr`) go before section 0's. None of the three files prints a diagnostic, and none of their CHECK
+  lines reads stderr. The file level already merged `2>&1` (lit's own shell): the three files' rows are new.
+- **The named struct types' order** (`arbace/mlir/llvm/writer.ae`'s `find-struct-types`, a port of TypeFinder::run,
+  llvm/lib/IR/TypeFinder.cpp:34-213). printTypeIdentities prints the struct types TypePrinting::incorporateTypes keeps
+  (AsmWriter.cpp:613-637): those the module uses, in the order the finder meets them (the globals' value types and
+  initializers, the aliases', the ifuncs' value types; each function's type, attributes and operands; each instruction's type,
+  its operands that are not instructions, a GEP's source type, an alloca's type, a call's type attributes, its metadata but
+  !dbg, its debug records' values; the named metadata), the numbered ones first. Before, the writer printed every struct type
+  created, in creation order, used or not. Measured on Q7's last whole run against the host's `llvm-as | llvm-dis` (23.1.7):
+  103 of 706 outputs' type blocks differed (order, and unused types such as `%struct.kmp_task_ompbuilder_t`); now 711 of 711
+  are equal. omptarget-nowait-llvm checks `%struct.kmp_task_ompbuilder_t` after `%struct.task_with_privates`, as the finder
+  meets them. An unnamed identified struct (`ir/anonymous-struct!`) whose number the finder would give otherwise is refused.
+  The broken rule `:type-order` prints the old creation order with the unused types.
+- **The sizes buffer's alignment** (emitOffloadingArrays, OMPIRBuilder.cpp:10578-10589). When some map sizes are constant and
+  some are not, `.offload_sizes` is an alloca aligned to the data layout's ABI alignment of i64
+  (getABIIntegerTypeAlignment(64)), and the memcpy from the constant global takes that alignment as its source's and the index
+  width of address space 0 as its size's type. The port aligned both to 8. Under the default data layout, i64's ABI alignment
+  is 4, which omptarget-nowait checks (`alloca [5 x i64], align 4`).
+- **A nowait target data construct** (createTargetData's TaskBodyCB and its emitTargetTask, OMPIRBuilder.cpp:8613-8641).
+  The standalone enter, exit and update with nowait call `__tgt_target_data_{begin,end,update}_nowait_mapper` with four more
+  arguments (`i32 0, ptr null, i32 0, ptr null`, the dependences), then emit `omp_offload.cont`. They do it in a target task:
+  emitTargetTask (Q5's port, `emit-target-task!`) with the device id, the ident, no dependences and the runtime arguments. Its
+  offloading arrays that are not constants (here `.offload_baseptrs` and `.offload_ptrs`) become the task's privates and the
+  outlined body's parameters. Without nowait the mapper is called at once, as before. It was refused before.
+
+### The controls
+
+| Positive (subject) | Break point | Foreign CHECK lines |
+|---|---|---|
+| omptarget-nowait-llvm#0 | `:type-order`: the creation order, the unused types kept | omptarget-nowait#0's, on omptarget-nowait-llvm#0 |
+| omptargetdata-nowait-llvm#0 | `:omp`: the nowait mapper called without its four dependence arguments | omptargetdata-nowait-llvm#1's, on #0 |
+
+Both broken subjects were translated by hand (`.tmp/q8/broken.sh`). FileCheck stops at
+`%struct.kmp_task_ompbuilder_t = type { ptr, ptr, i32, ptr, ptr }` (it comes before `%struct.task_with_privates` in creation
+order) and at the CHECK-SAME `ptr @{{.*}}, ptr @{{.*}}, ptr @{{.*}}, ptr null, i32 0, ptr null, i32 0, ptr null)` (the call
+has nine arguments).
+
+### Measured (2026-12-09T11:36Z, mlir2-Q-translate's tree on f8166d1bc)
+
+- Sections 712: 695 pass, 10 unchecked, 1 refused (rocdl#0), 6 fail (`:cross-section-checks`). Files 288: 286 pass,
+  2 refused. Unclassed: 0. The whole run, saved, took 78.8 s under the guard. `--record --judge` recorded it, ran the controls
+  and exited 0; all 149 controls hold (6 new).
+- Against Q7's last whole run (6ef16483e), two runs. The first, with the type order alone (f8166d1bc): the same rows, and
+  exactly the 103 outputs whose type blocks differed changed, only in their type blocks. The second, with the rest: 8 new rows
+  (the 5 sections and 3 files, all pass), 9 outputs changed, each only in the `.offload_sizes` buffer's alignment and its
+  memcpy's source alignment (8 to 4; omptarget-data-use-dev-ordering, omptarget-host-ref-semantics,
+  omptarget-mapper-combined-entry, three record-type mapping files on the host, omptarget-nullary-record-ptr-member-map,
+  omptarget-overlapping-record-member-map, omptarget-record-type-with-ptr-member-host); the run made 711 outputs.
+- The host's `llvm-as` (23.1.7) accepts all 711 outputs without a warning, and each output's type block equals
+  `llvm-as | llvm-dis`'s. The host's FileCheck (23.1.7), by hand on every one of the 695 passing sections, passes all 695.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom
@@ -1517,8 +1584,8 @@ Both broken subjects were translated by hand under `*broken* #{:omp}`. FileCheck
      ("Q7's third step: mlir-translate's warnings"), then O4b's rest, threadprivate, SPIR-V's runtime calls and the program
      address space ("Q7's fourth step: the omp refusals left"). Q6 ported allocate_dir, cancellation and the declare_target
      globals on the device, then O6 and fixupDebugInfoPostExtraction ("Q6's second group: O6's loop transformations, and
-     debug info in outlined regions"). Outside the level: the iterated affinities and dependences (omp.iterator), a nowait
-     target data construct (emitTargetTask, omptargetdata-nowait-llvm), the cases the port refuses rather than guess.
+     debug info in outlined regions"). Q8 took the nowait target data construct (emitTargetTask, "Q8's first step"). Outside the level:
+     the iterated affinities and dependences (omp.iterator), the cases the port refuses rather than guess.
    - rocdl.mlir's builders (1).
 2. What `:llvm-constructs` would hold: the intrinsic ops with a builder of their own beyond the ported ones, the folding of
    vectors and floats, the global ctors and dtors in a non-zero program address space.

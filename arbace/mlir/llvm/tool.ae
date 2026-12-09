@@ -205,6 +205,34 @@
     (emit-diagnostic! h {:loc loc :msg msg :severity severity
                          :notes (when op [[loc (str "see current operation: " (op-diag-text forms op))]])})))
 
+(defn near-miss-stderr
+  "splitAndProcessBuffer's near misses of the split `sp` (arbace.mlir.corpus.split's) of the input `text` named `nm`: the
+  warnings `near miss with file split marker` at the original buffer, printed on errs() before any chunk; \"\" without."
+  ^String [^String text ^String nm sp read-other]
+  (if (seq (:near-misses sp))
+    (let [h (handler nm text read-other)]
+      (doseq [off (:near-misses sp)]
+        (sm/print-message (:os h) (:smgr h) (+ (.-base ^arbace.filecheck.sm.Buf (.get ^HashMap (:bufs h) nm)) (long off))
+                          :warning "near miss with file split marker"))
+      (sm/os-str (:os h)))
+    ""))
+
+(defn chunk-stderr
+  "What the driver prints on stderr for one chunk: `r` its translate-chunk result, `part` its text, `cname` its buffer's name
+  (`within split at FILE:LINE offset ` with -split-input-file, else the input's name): the translation's diagnostics, each with
+  its op, then the chunk's error. {:err TEXT}, or {:refused WHAT} when the port refuses the chunk or a diagnostic's op."
+  [r ^String part ^String cname read-other]
+  (if (:refused r)
+    {:refused (str "mlir-translate: " (:refused r))}
+    (let [h (handler cname part read-other)
+          refused (try (print-diags! h (:forms r) (:diags r)) nil
+                       (catch Exception e (str "mlir-translate: a diagnostic's op not printed: " (or (ex-message e) (str e)))))]
+      (if refused
+        {:refused refused}
+        (do (when-let [e (:error r)]
+              (emit-at! h (if (:line e) (list 'file-loc "" (:line e) (:col e)) 'unknown-loc) (:msg e) :error true))
+            {:err (sm/os-str (:os h))})))))
+
 (defn mlir-translate
   "The tool: (f ctx args) -> {:exit :stdout :stderr}, ARGS with the name first. With -split-input-file each chunk is a buffer
   named `within split at FILE:LINE offset ` (ToolUtilities.cpp:84-87), its locations the chunk's; a near miss of the marker
@@ -230,23 +258,14 @@
           out (StringBuilder.) err (StringBuilder.)
           failed (atom false)]
       ;; splitAndProcessBuffer's near misses, on errs() before any chunk
-      (when (seq (:near-misses sp))
-        (let [h (handler nm text read-other)]
-          (doseq [off (:near-misses sp)]
-            (sm/print-message (:os h) (:smgr h) (+ (.-base ^arbace.filecheck.sm.Buf (.get ^HashMap (:bufs h) nm)) (long off))
-                              :warning "near miss with file split marker"))
-          (.append err (sm/os-str (:os h)))))
+      (when sp (.append err (near-miss-stderr text nm sp read-other)))
       (doseq [[i [part cname]] (map-indexed vector parts)]
         (when (pos? i) (.append out "\n"))
         (let [r (translate-chunk part)
-              h (handler cname part read-other)]
-          (when (:refused r) (refuse (str "mlir-translate: " (:refused r))))
-          (try (print-diags! h (:forms r) (:diags r))
-               (catch Exception e (refuse (str "mlir-translate: a diagnostic's op not printed: " (or (ex-message e) (str e))))))
-          (when-let [e (:error r)]
-            (reset! failed true)
-            (emit-at! h (if (:line e) (list 'file-loc "" (:line e) (:col e)) 'unknown-loc) (:msg e) :error true))
-          (.append err (sm/os-str (:os h)))
+              e (chunk-stderr r part cname read-other)]
+          (when (:refused e) (refuse (:refused e)))
+          (when (:error r) (reset! failed true))
+          (.append err ^String (:err e))
           (when-not (:error r) (.append out ^String (:out r)))))
       (let [o (->latin1 (.toString out))]
         (if (and output (not= output "-"))
