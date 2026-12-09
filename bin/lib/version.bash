@@ -37,8 +37,11 @@ arbace_crop_paths=(
   arbace/rust.ae 'arbace/rust/*' 'arbace/llvm/*'
   # repr/asm, the assembly crops' bridge (doc/asm/SPEC.md; AX1)
   arbace/repr/asm.ae 'arbace/repr/asm/*'
-  # the assembler of the assembly crops: TableGen, amd64's table generator, matcher, encoder and check (AX2)
+  # the assembler of the assembly crops: amd64's table generator, matcher, encoder and check (AX2)
   'arbace/asm/*'
+  # the shared TableGen (arbace.tablegen, MLS6 (a), queue 633; arbace/asm/tablegen.ae before): the assembly crops' tables and
+  # MLIR's (ODS, the intrinsics, bytecode's td tables, the directives), crop-only while only the crops require it
+  arbace/tablegen.ae
   # riscv64's second decoder, Go's riscv64asm as Go forms (RV4's Go side, RVS8 (a), RVS20 (a)): built only into the light driver
   # rvgo (bin/repr-asm --arch riscv64 rvgo light); no key hashes asm/, listed as the crop's own Go forms
   'asm/riscv64/go/*'

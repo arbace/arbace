@@ -721,7 +721,7 @@ refusal (the reject level judged by the fragment), the per-line record kept unti
 lines. Built on the light lane (stage 0, at most 1.5 GiB, no lock, nothing fetched: the tarball is the one AX2 extracts X86's `.td`
 from); llvm-tblgen run by hand once, as the oracle.
 
-- **Arbace's TableGen reads AArch64.td** (`arbace/asm/tablegen.ae`, additive): `!switch`, `!match` and `!sort`, which AArch64's files
+- **Arbace's TableGen reads AArch64.td** (`arbace/tablegen.ae`, additive): `!switch`, `!match` and `!sort`, which AArch64's files
   and Target.td's SubtargetFeature use and X86's did not. AArch64.td's 67,124 records load in about 36 s at 1.4 GiB; amd64's table is
   unchanged (`bin/repr-asm table check`, byte for byte).
 - **The table** (`asm/arm64/table.edn`, generated, committed; `arbace.asm.arm64.gen`; `bin/repr-asm --arch arm64 table gen|check`,

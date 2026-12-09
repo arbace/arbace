@@ -1975,7 +1975,8 @@ covers what.
   below). The testsuite's scripts (https://github.com/WebAssembly/testsuite, the corpus of WA2 on, extracted into `.tmp/`, never
   committed) are under the same licence. The rest is Arbace's own, under the Eclipse Public License 1.0. `test/wasm/go/hello/`
   is Arbace's own; the Go-built corpus's other programs are read in place from `$GOROOT/test` (Go's BSD 3-Clause License).
-- `arbace/asm/` (`arbace.asm.tablegen`, `arbace.asm.amd64.*`: the assembler of the assembly crops, AX2, doc/asm/AMD64.md):
+- `arbace/tablegen.ae` and `arbace/asm/` (`arbace.tablegen`, `arbace/asm/tablegen.ae` until MLS6 (a), shared by the assembly and
+  MLIR crops since; `arbace.asm.amd64.*`: the assembler of the assembly crops, AX2, doc/asm/AMD64.md):
   the TableGen reader and evaluator follows LLVM's `llvm/lib/TableGen/TGLexer.cpp`, `TGParser.cpp`, `Record.cpp` and
   `llvm/docs/TableGen/ProgRef.rst`, the table's generator `llvm/utils/TableGen/AsmMatcherEmitter.cpp` and
   `utils/TableGen/Common/CodeGenInstruction.cpp` (`FlattenAsmStringVariants`) and `CodeGenRegisters.cpp` (`TopoOrderRC`), the matcher
@@ -2051,7 +2052,7 @@ covers what.
   `llvm-project-23.1.5.src.tar.xz`'s `llvm/lib/Target/RISCV/*.td` with `llvm/include/llvm/{Target,CodeGen,IR,TableGen}/*.td` (read by
   Arbace's TableGen, extracted into `.tmp/`, never committed), is a work derived from them, under the Apache License 2.0 with the
   LLVM Exceptions (section "LLVM (clang)" below); the generator reads `Inst` as `llvm/utils/TableGen/CodeEmitterGen.cpp` does, and
-  the additions to `arbace/asm/tablegen.ae` (`let append` and `let prepend`, `!range`'s step, an identifier resolved where it is
+  the additions to `arbace/tablegen.ae` (`let append` and `let prepend`, `!range`'s step, an identifier resolved where it is
   written) follow `llvm/lib/TableGen/TGParser.cpp` and `llvm/docs/TableGen/ProgRef.rst` of the same tarball; no code is copied.
   `test/asm/table_oracle_riscv64.ae` reads llvm-tblgen's own output by hand (the oracle tier), never committed.
 - RV3 (doc/asm/RISCV64-SURVEY.md, "As built: RV3"; RVS9 (a)): `arbace/repr/asm/riscv64/enc.ae` (the matcher, the near-miss report,
@@ -2324,7 +2325,7 @@ covers what.
   lists the YAML's op names. `test/mlir/linalg_yaml_oracle.py` (by hand only) reads the pinned
   `mlir/python/mlir/dialects/linalg/opdsl/ops/core_named_ops.py` and `lang/dsl.py`'s naming rule, and is Arbace's own.
 - `arbace/mlir/ods.ae` (`arbace.mlir.ods`, MLIR's crop, ML2, doc/mlir/ODS.md) and the faithful evaluator of
-  `arbace/asm/tablegen.ae` (`read-td`, `dump-json`): ports of the LLVM Project's TableGen and of MLIR's TableGen library from
+  `arbace/tablegen.ae` (`read-td`, `dump-json`): ports of the LLVM Project's TableGen and of MLIR's TableGen library from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`): `llvm/lib/TableGen/TGLexer.cpp`,
   `TGParser.cpp`, `Record.cpp` (the Inits, their resolution and folding, the records' instantiation) and `JSONBackend.cpp` (the
   `--dump-json` output) by `tablegen.ae`; `mlir/lib/TableGen/Operator.cpp` (`populateOpStructure`: arguments, results, regions,

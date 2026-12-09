@@ -1,4 +1,4 @@
-# bin/repr-mlir ods: ML2, the ODS table mlir/ods.edn (doc/mlir/ODS.md), arbace.mlir.ods on arbace.asm.tablegen's faithful
+# bin/repr-mlir ods: ML2, the ODS table mlir/ods.edn (doc/mlir/ODS.md), arbace.mlir.ods on arbace.tablegen's faithful
 # evaluator (llvm-tblgen's records, field for field), on the tools' host. Sourced by bin/repr-mlir with the arguments after
 # `ods` (it needs bin/repr-mlir's root, main, mlir_dir and bin/lib/tools.bash):
 #
@@ -13,7 +13,7 @@
 #                               with one file's source edited (one record's format) must differ
 #   ods oracle [--record]       by hand only: every file read alone by llvm-tblgen --dump-json ($LLVM_TBLGEN, default
 #                               /usr/lib/llvm23/bin/llvm-tblgen; 23.1.7 on the hosts, the pin is 23.1.5) and by
-#                               Arbace's TableGen (arbace.asm.tablegen's dump-json), the two compared record for record
+#                               Arbace's TableGen (arbace.tablegen's dump-json), the two compared record for record
 #                               and field for field (test/mlir/ods_oracle.py): per file `equal`, `both-fail`, or the
 #                               first differing record and field; against test/mlir/ods-oracle-results.edn (--record
 #                               writes it); then its controls (:check :oracle): a JSON with one field changed must be

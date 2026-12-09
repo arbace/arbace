@@ -445,7 +445,7 @@ comes from memory or from a page that did not load.
 - **For Arbace**: the closest prior art to the user's direction. One generic shape for every level, dialects for semantics,
   regions that keep structure (a loop stays a loop until a pass flattens it, which is what an idiomatic printer needs), a
   table of op definitions from which the verifier, the evaluator's dispatch and the printer are generated (Arbace already
-  evaluates TableGen, `arbace/asm/tablegen.ae`, and the MLIR crop's ML2 builds `mlir/ods.edn` from MLIR's `.td` files: 317 of 343
+  evaluates TableGen, `arbace/tablegen.ae`, and the MLIR crop's ML2 builds `mlir/ods.edn` from MLIR's `.td` files: 317 of 343
   files equal to llvm-tblgen's dump, `mac/mlir-1208` 62ba42c30), partial conversion for mixed programs, and locations for
   provenance. The MLIR crop's forms (`doc/mlir/MLIR-SURVEY.md` §4.2: `(op [%0] arith.addi [%a %b] ...)`, regions and blocks as
   forms) are already a sketch of such a kernel written as Clojure data.
