@@ -248,9 +248,113 @@
 
 (defn- own? [owner] (= owner (mget :class)))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; resolution (doc/jvm/B2J.md, "Members the world lacks"): the JVM resolves a member at the instruction (JVMS 5.4.3), the Java
+;; forms' analyzer when the class is defined; a site whose member neither the classes lifted with it (*peers*) nor the world
+;; has is lifted to the JVM's linkage error, thrown where the instruction runs
+
+(def ^:dynamic *peers*
+  "{internal-name symbolic-class} of the classes lifted together (arbace.jvm.b2j/lift-closure's), nil for none."
+  nil)
+
+(defn- java-type ^String [^String d]
+  (case (.charAt d 0)
+    \I "int" \J "long" \F "float" \D "double" \Z "boolean" \B "byte" \C "char" \S "short" \V "void"
+    \[ (str (java-type (subs d 1)) "[]")
+    (str/replace (subs d 1 (dec (count d))) "/" ".")))
+
+(defn- class-desc ^String [^Class c]
+  (cond (.isArray c) (str/replace (.getName c) "." "/")
+        (.isPrimitive c) (case (.getName c) "int" "I" "long" "J" "float" "F" "double" "D" "boolean" "Z" "byte" "B" "char" "C"
+                           "short" "S" "void" "V")
+        :else (str "L" (str/replace (.getName c) "." "/") ";")))
+
+(defn- world-class
+  "The world's class of internal name n, :none when it has none, nil when n is a peer."
+  [^String n]
+  (when-not (contains? *peers* n)
+    (try (Class/forName (str/replace n "/" ".")) (catch Throwable _ :none))))
+
+(defn- sym-items [c head] (some #(when (and (seq? %) (= head (first %))) (rest %)) (drop 2 c)))
+
+(defn- params-of [^java.lang.reflect.Executable m] (mapv class-desc (.getParameterTypes m)))
+
+(defn- world-method? [^Class c ^String name ps]
+  (let [ok (fn [ms] (some #(and (= name (.getName ^java.lang.reflect.Method %)) (= ps (params-of %))) ms))]
+    (boolean
+      (or (ok (try (.getMethods c) (catch Throwable _ nil)))
+          (loop [^Class x c]
+            (when x (or (ok (try (.getDeclaredMethods x) (catch Throwable _ nil))) (recur (.getSuperclass x)))))
+          (when (.isInterface c) (ok (.getMethods Object)))))))
+
+(defn- has-member?
+  "Whether owner (internal name) or a class above it has method (desc a method descriptor) or field name: true when
+  unknowable (a class neither lifted nor the world's: its own failure comes first)."
+  [kind ^String owner ^String name ^String desc]
+  (let [ps (when (#{:method :ctor} kind) (first (t/method-desc desc)))
+        seen (java.util.HashSet.)]
+    (letfn [(in [^String n]
+              (cond
+                (or (nil? n) (not (.add seen n))) false
+                (str/starts-with? n "[") true
+                :else
+                (let [w (world-class n)]
+                  (cond
+                    (= :none w) true
+                    (class? w)
+                    (case kind
+                      :method (world-method? w name ps)
+                      :ctor (boolean (some #(= ps (params-of %)) (.getDeclaredConstructors ^Class w)))
+                      :field (boolean (or (try (.getField ^Class w name) (catch Throwable _ nil))
+                                          (loop [^Class x w]
+                                            (when x (or (try (.getDeclaredField x name) (catch Throwable _ nil))
+                                                        (recur (.getSuperclass x))))))))
+                    :else
+                    (let [c (get *peers* n)
+                          {:keys [super interfaces]} (second c)]
+                      (case kind
+                        :ctor (boolean (some (fn [[_ m]] (and (= "<init>" (:name m)) (= desc (:desc m)))) (sym-items c 'methods)))
+                        :method (or (boolean (some (fn [[_ m]] (and (= name (:name m)) (= ps (first (t/method-desc (:desc m))))))
+                                                   (sym-items c 'methods)))
+                                    (in super) (boolean (some in interfaces))
+                                    (and (nil? super) false))
+                        :field (or (boolean (some (fn [[_ f]] (= name (:name f))) (sym-items c 'fields)))
+                                   (boolean (some in interfaces)) (in super))))))))]
+      (try (in owner) (catch Throwable _ true)))))
+
+(defn- link-error
+  "The lifted site of a member the world lacks: the JVM's error thrown where the instruction runs, the result a zero of its
+  kind (never reached)."
+  [sim ^String err ^String msg ^String ret]
+  (let [sim (emit sim (list 'arbace.jvm.b2j.Rt/link err msg))]
+    (if (= ret "V")
+      sim
+      (let [k (t/desc-kind ret)] (push-val sim k (t/vzero (t/vkind k)))))))
+
+(defn- method-missing [op owner name desc]
+  (cond
+    (= name "<init>") (when-not (has-member? :ctor owner name desc)
+                        (str "'void " (java-type (str "L" owner ";")) ".<init>(" (str/join ", " (map java-type (first (t/method-desc desc)))) ")'"))
+    (has-member? :method owner name desc) nil
+    :else (let [[ps ret] (t/method-desc desc)]
+            (str "'" (java-type ret) " " (java-type (str "L" owner ";")) "." name "(" (str/join ", " (map java-type ps)) ")'"))))
+
 (defn- invoke [sim op [h owner name desc]]
   (let [[params ret] (t/method-desc desc)
-        [args sim] (call-args sim params)]
+        [args sim] (call-args sim params)
+        missing (when-not (or (str/starts-with? owner "[") (and (= name "<init>") (= :UT (:k (peek (:stack sim))))))
+                  (method-missing op owner name desc))]
+    (if missing
+      (let [[r sim] (if (= op (quote invokestatic)) [nil sim] (pop1 sim))
+            k (:k r)
+            ;; a constructor's object: its copies an initialized null, never used (the error is thrown first)
+            sim (if (and (vector? k) (= :U (first k)))
+                  (let [nk [:A (t/internal->desc owner)]]
+                    (-> sim
+                        (update :stack (fn [s] (mapv #(if (= k (:k %)) {:k nk :e nil} %) s)))
+                        (update :locals (fn [ls] (mapv #(if (= k %) nk %) ls)))))
+                  sim)]
+        (link-error sim "NoSuchMethodError" missing ret))
     (case op
       invokestatic (push-result sim (list* (with-tags (member-sym owner name) params) args) ret)
       (invokevirtual invokeinterface)
@@ -304,10 +408,14 @@
           (push-result sim (list* (symbol (str "." (t/member-name name))) (symbol (str (t/class-sym owner)) "super") args) ret)
 
           :else
-          (push-result sim (list* (with-tags (symbol (str "." (t/member-name name))) params) (quote super) args) ret))))))
+          (push-result sim (list* (with-tags (symbol (str "." (t/member-name name))) params) (quote super) args) ret)))))))
 
 (defn- field-op [sim op [_ owner name desc]]
   (let [k (t/desc-kind desc)]
+    (if-not (has-member? :field owner name desc)
+      (let [msg (str "Class " (java-type (str "L" owner ";")) " does not have member field '" (java-type desc) " " name "'")
+            sim (case op getstatic sim putstatic (second (pop1 sim)) getfield (second (pop1 sim)) putfield (second (pop1 (second (pop1 sim)))))]
+        (link-error sim "NoSuchFieldError" msg (if (#{(quote getstatic) (quote getfield)} op) desc "V")))
     (case op
       getstatic (push-val sim k (result-expr (member-sym owner name) desc))
       putstatic (let [[x sim] (pop1 sim)] (emit sim (list 'set! (member-sym owner name) (store-expr x desc))))
@@ -318,7 +426,7 @@
                      target (cond (= :UT (:k o)) 'this
                                   (t/uninit? (:k o)) (refuse :uninit "putfield on an object before its constructor")
                                   :else (cast-ref o (t/internal->desc owner)))]
-                 (emit sim (list 'set! (list (symbol (str ".-" (t/member-name name))) target) (store-expr x desc)))))))
+                 (emit sim (list 'set! (list (symbol (str ".-" (t/member-name name))) target) (store-expr x desc))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; one instruction
@@ -804,7 +912,7 @@
                []]
       :throw [(emit sim (list 'throw (list 'cast 'Throwable (:e term)))) []])))
 
-(defn- realize
+(defn realize
   "Form x with every lazy sequence in it realized (its parts computed while the method's context is bound), metadata kept."
   [x]
   (cond (seq? x) (with-meta (apply list (map realize x)) (meta x))
