@@ -1,641 +1,41 @@
 (ns arbace.repr.mlir.canonicalize
-  "mlir-opt's -canonicalize (lib/Transforms/Canonicalizer.cpp at llvmorg-23.1.5; queue 633, L11, the bytecode check's
-  Bytecode/i1_roundtrip.mlir RUN lines 2 and 3) on a section's forms, the pass with its default options: the patterns of the
-  loaded dialects and of their registered operations (Canonicalizer::initialize, :62-75), applied by the greedy driver to
-  each region of the root operation (applyPatternsGreedily, GreedyPatternRewriteDriver.h:234-248) as
-  RegionPatternRewriteDriver::simplify does (GreedyPatternRewriteDriver.cpp:842-931): at most 10 iterations; each starts with
-  an empty worklist and a fresh OperationFolder, the region's operations walked in pre-order, a constant handed to the
-  folder's insertKnownConstant (FoldUtils.cpp:113-171: uniqued by dialect, value and type per insertion region, hoisted to
-  its entry block's front, a duplicate replaced and erased) and every other operation pushed; the worklist reversed; then
-  eraseUnreachableBlocks, processWorklist (:443-640: a trivially dead operation erased, SideEffectInterfaces.cpp:35-110 and
-  :312-318; else folded unless ConstantLike, the fold's attributes materialized by the operation's dialect before it and the
-  operation replaced; else its patterns), and simplifyRegions at the Normal level (RegionUtils.cpp:1214-1229: unreachable
-  blocks, runRegionDCE :280-512); again while anything changed. The rewriter's notifications drive the worklist as the
-  driver's listener does (:641-770: addToWorklist with the ancestors up to the scope, addOperandsToWorklist, an erased op
-  taken off), and the use lists keep MLIR's order (a new use at the head), which orders replaceAllUsesWith's notifications.
+  "mlir-opt's -canonicalize (lib/Transforms/Canonicalizer.cpp at llvmorg-23.1.5; queue 633, L12, the bytecode check's
+  Bytecode/i1_roundtrip.mlir RUN lines 2 and 3) on a section's forms: the pass with its default options (Passes.td's
+  CanonicalizerPass: top-down true, region-simplify normal, max-iterations 10, max-num-rewrites -1, cse-between-iterations
+  false, no filter-dialects), applyPatternsGreedily on the module (runOnOperation, :86-91) by the shared greedy driver
+  (arbace.mlir.greedy, D-math's, GreedyPatternRewriteDriver.cpp) with the folds and materializeConstant of arbace.mlir.fold
+  (arith.constant's ArithOps.cpp:274, arith.extui's :1617-1630 among them; ArithDialect.cpp:65-72's materializeConstant).
 
-  Ported hooks (the rest refused, never guessed): the folders of arith.constant (ArithOps.cpp:274) and arith.extui
-  (ArithOps.cpp:1617-1630, CommonFolders.h's constFoldCastOp :353-407), the arith dialect's materializeConstant
-  (ArithDialect.cpp:65-72, ConstantOp::materialize and isBuildableWith, ArithOps.cpp:253-272); no canonicalization pattern:
-  an operation whose ODS has a canonicalizer (hasCanonicalizer, hasCanonicalizeMethod), a folder or a folding trait
-  (IsCommutative, IsInvolution, IsIdempotent) not ported, a dialect with patterns of its own, a hand-written
-  getEffects, a region of more than one block (the successors' BranchOpInterface) or a forward reference (the parser's
-  placeholder order) is refused: {::unported reason}. At the pin no canonicalization pattern of the arith, func or builtin
-  dialects has extui, constant, return, func or module as its root (ArithCanonicalization.td, ArithOps.cpp, FuncOps.cpp)."
-  (:require [arbace.repr.mlir.asm :as asm]
-            [arbace.repr.mlir.bytecode-builtin :as bb]
-            [arbace.repr.mlir.bytecode-io :as io]
+  The patterns (Canonicalizer::initialize, :48-79: every loaded dialect's getCanonicalizationPatterns and every registered
+  op's): none ported. An op that has some (ODS hasCanonicalizer or hasCanonicalizeMethod) is refused when the driver would
+  try its patterns (its fold failed), and so is a loaded dialect with patterns of its own (hasCanonicalizer); at the pin no
+  pattern of the arith, func or builtin dialects is rooted at extui, constant, return, func or module, and none of the three
+  has dialect-level patterns. Refused, {::unported reason}: those, and what the driver and the folds refuse (an unported
+  folder by name, regions of more than one block, successors, forward references, a hand-written getEffects)."
+  (:require [arbace.mlir.greedy :as g]
+            [arbace.mlir.fold :as fold]
+            [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.bytecode-write :as bw]
-            [arbace.string :as str])
-  (:import [java.util ArrayList HashMap IdentityHashMap]))
+            [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
 
 (def ^:dynamic *broken*
-  "The negative controls' switches (test/mlir/controls-bytecode.edn): :no-fold (the folders not run), :no-dce (simplifyRegions'
-  runRegionDCE skipped), :no-reverse (the first worklist not reversed)."
+  "The negative controls' switch (test/mlir/controls-bytecode.edn): :no-fold (the folders not run: the driver's :no-fold)."
   #{})
 
 (defn- unported! [^String why] (throw (ex-info (str "-canonicalize: " why) {::unported why})))
 
-;; ---------------------------------------------------------------------------------------------------------------
-;; the IR: ops, blocks, regions and values, mutable, with parents and use lists
-
-(defn- getm [^HashMap m k] (.get m k))
-(defn- putm! [^HashMap m k v] (.put m k v) m)
-
-(defn- new-value ^HashMap [t owner ^long idx]
-  (doto (HashMap.) (.put :type t) (.put :owner owner) (.put :index idx) (.put :uses (ArrayList.))))
-
-(defn- uses ^ArrayList [v] (getm v :uses))
-(defn- op? [x] (and (instance? HashMap x) (= :op (getm x :kind))))
-(defn- defining-op [v] (let [o (getm v :owner)] (when (op? o) o)))
-(defn- results ^ArrayList [op] (getm op :results))
-(defn- operands ^ArrayList [op] (getm op :operands))
-(defn- regions ^ArrayList [op] (getm op :regions))
-(defn- block-ops ^ArrayList [blk] (getm blk :ops))
-(defn- region-blocks ^ArrayList [rg] (getm rg :blocks))
-(defn- op-name ^String [op] (getm op :name))
-(defn- parent-block [op] (getm op :block))
-(defn- parent-region [op] (some-> (parent-block op) (getm :region)))
-(defn- parent-op [op] (some-> (parent-region op) (getm :op)))
-
-(defn- add-use!
-  "IROperand's constructor and set: the use at the head of the value's list (IRObjectWithUseList::insertIntoCurrent)."
-  [v op ^long i]
-  (.add (uses v) 0 [op i]))
-
-(defn- drop-use! [v op ^long i]
-  (let [^ArrayList us (uses v)
-        k (first (keep-indexed (fn [k [o j]] (when (and (identical? o op) (= i (long j))) k)) us))]
-    (when k (.remove us (int k)))))
-
-(defn- set-operand!
-  "OpOperand::set: the use moved from its value's list to the head of the new value's."
-  [op ^long i v]
-  (let [old (.get (operands op) (int i))]
-    (drop-use! old op i)
-    (.set (operands op) (int i) v)
-    (add-use! v op i)))
-
-(defn- users [v] (map first (uses v)))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; the forms to the IR and back
-
-(defn- kvs [f] (apply hash-map (drop 4 f)))
-
-(defn- result-names [rs ^long n]
-  (let [groups (mapv (fn [r] (let [x (name r) i (.indexOf x ":")]
-                               (if (neg? i) [x 1] [(subs x 0 i) (Long/parseLong (subs x (inc i)))])))
-                     rs)]
-    (if (empty? groups)
-      (vec (repeat n nil))
-      (vec (mapcat (fn [[nm k]] (map #(str nm "#" %) (range k))) groups)))))
-
-(defn- use-name ^String [sym] (let [x (name sym)] (if (neg? (.indexOf x "#")) (str x "#0") x)))
-
-(defn- lookup [scope ^String n]
-  (loop [s scope] (when s (or (.get ^HashMap (:names s) n) (recur (:parent s))))))
-
-(declare build-region)
-
-(defn- build-op
-  "An op form into the IR, its operands resolved through the scopes (a name not yet defined is a forward reference: refused)."
-  [f scope blk]
-  (let [[_ rs nm opnds] f
-        o (kvs f)
-        _ (when-not (and (seq? (:type o)) (= 'fn (first (:type o))))
-            (unported! (str "an operation's type that is not a function type: " (pr-str (:type o)))))
-        [_ _ outs] (:type o)
-        op (doto (HashMap.) (.put :kind :op) (.put :name (str nm)) (.put :name-form nm) (.put :block blk)
-             (.put :succ (:succ o)) (.put :props (:props o)) (.put :attrs (:attrs o)) (.put :loc (:loc o))
-             (.put :has-props (contains? o :props)) (.put :has-attrs (contains? o :attrs)))
-        _ (when (:succ o) (unported! (str nm "'s successors (BranchOpInterface)")))
-        vs (mapv (fn [s] (or (lookup scope (use-name s))
-                             (unported! (str "the use of " s " before its definition (the parser's placeholder: the use list's order)"))))
-                 opnds)
-        res (ArrayList. ^java.util.Collection (map-indexed (fn [i t] (new-value t op i)) outs))]
-    (.put op :operands (ArrayList. ^java.util.Collection vs))
-    (doseq [[i v] (map-indexed vector vs)] (add-use! v op i))
-    (.put op :results res)
-    (doseq [[n v] (map vector (result-names rs (count outs)) res)] (when n (.put ^HashMap (:names scope) n v)))
-    (.put op :regions (ArrayList. ^java.util.Collection (mapv #(build-region % scope op) (:regions o))))
-    op))
-
-(defn- build-region [r scope op]
-  (let [blocks (vec (rest r))
-        _ (when (> (count blocks) 1) (unported! (str "a region of " (count blocks) " blocks (eraseUnreachableBlocks' and runRegionDCE's successors)")))
-        sc {:names (HashMap.) :parent scope}
-        region (doto (HashMap.) (.put :kind :region) (.put :op op))]
-    (.put region :blocks
-          (ArrayList. ^java.util.Collection
-                      (mapv (fn [bl]
-                              (let [[_ label args & ops] bl
-                                    blk (doto (HashMap.) (.put :kind :block) (.put :region region) (.put :label label))
-                                    avs (mapv (fn [i [n t lc]]
-                                                (let [v (new-value t blk i)]
-                                                  (.put v :loc lc) (.put v :has-loc (some? lc))
-                                                  (.put ^HashMap (:names sc) (use-name n) v)
-                                                  v))
-                                              (range) args)]
-                                (.put blk :args (ArrayList. ^java.util.Collection avs))
-                                (.put blk :ops (ArrayList.))
-                                (doseq [f ops] (.add (block-ops blk) (build-op f sc blk)))
-                                blk))
-                            blocks)))
-    region))
-
-(defn- to-forms
-  "The IR back into forms, every value named afresh (%vN, a group of N results %vN:K): the printer numbers them again."
-  [root]
-  (let [names (IdentityHashMap.) n (long-array 1)
-        fresh (fn [] (let [k (aget n 0)] (aset n 0 (inc k)) (str "%v" k)))]
-    (letfn [(nm [v] (symbol (.get names v)))
-            (op-form [op]
-              (let [rs (results op)
-                    res (cond (empty? rs) []
-                              (= 1 (count rs)) (let [s (fresh)] (.put names (first rs) s) [(symbol s)])
-                              :else (let [s (fresh)]
-                                      (doseq [[i v] (map-indexed vector rs)] (.put names v (str s "#" i)))
-                                      [(symbol (str s ":" (count rs)))]))
-                    opnds (mapv nm (operands op))
-                    regs (mapv region-form (regions op))]
-                (apply list 'op res (getm op :name-form) opnds
-                       (concat
-                        (when (getm op :has-props) [:props (getm op :props)])
-                        (when (seq regs) [:regions regs])
-                        (when (getm op :has-attrs) [:attrs (getm op :attrs)])
-                        [:type (list 'fn (mapv #(getm % :type) (operands op)) (mapv #(getm % :type) rs))]
-                        (when (some? (getm op :loc)) [:loc (getm op :loc)])))))
-            (region-form [rg]
-              (apply list 'region
-                     (map (fn [blk]
-                            (let [args (mapv (fn [a] (let [s (fresh)] (.put names a s)
-                                                          (if (getm a :has-loc) [(symbol s) (getm a :type) (getm a :loc)] [(symbol s) (getm a :type)])))
-                                             (getm blk :args))]
-                              (apply list 'block (getm blk :label) args
-                                     (map op-form (block-ops blk)))))
-                          (region-blocks rg))))]
-      (op-form root))))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; what ODS says of an op (the registered ones: the stock registry's table)
-
-(def ^:private T "::mlir::OpTrait::")
-
-(defn- ods [op] (asm/op-def (op-name op)))
-(defn- registered? [op] (some? (ods op)))
-(defn- trait? [op ^String full] (boolean (some #(= full (str (:name %))) (:traits (ods op)))))
-(defn- flag? [op k] (boolean (some #{k} (:flags (ods op)))))
-
-(defn- dialect-of ^String [^String n] (let [i (.indexOf n ".")] (when (pos? i) (subs n 0 i))))
-
-(defn- might-have? [op ^String full] (or (not (registered? op)) (trait? op full)))
-(defn- constant-like? [op] (trait? op (str T "ConstantLike")))
-(defn- terminator-might? [op] (might-have? op (str T "IsTerminator")))
-(defn- isolated-might? [op] (might-have? op (str T "IsIsolatedFromAbove")))
-(defn- symbol-op? [op] (trait? op "::mlir::SymbolOpInterface::Trait"))
-
-(def ^:private fold-traits
-  "The traits with a foldTrait (OpDefinition.h:1160-1220): IsCommutative, IsInvolution, IsIdempotent; none ported."
-  (mapv #(str T %) ["IsCommutative" "IsInvolution" "IsIdempotent"]))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; side effects (SideEffectInterfaces.cpp)
-
-(defn- effect-kind [^String s]
-  (cond (.startsWith s "MemRead") :read (.startsWith s "MemWrite") :write (.startsWith s "MemAlloc") :alloc
-        (.startsWith s "MemFree") :free :else (unported! (str "the effect " s))))
-
-(defn- effects
-  "MemoryEffectOpInterface::getEffects as ODS generates it (the op's MemoryEffects<[...]> trait, its operands' and results'
-  decorators), nil when the op has no such interface; a hand-written getEffects is refused."
-  [op]
-  (when (registered? op)
-    (let [e (ods op)
-          ts (filter #(= "::mlir::MemoryEffectOpInterface::Trait" (str (:name %))) (:traits e))
-          deco? (some #(seq (:decorators %)) (concat (:operands e) (:results e)))]
-      (when (or (seq ts) deco?)
-        (when (some :declare-methods ts) (unported! (str (op-name op) "'s getEffects (hand-written)")))
-        (when (some #(:kind %) (filter #(seq (:decorators %)) (concat (:operands e) (:results e))))
-          (unported! (str (op-name op) "'s effects on a variadic or optional operand or result")))
-        (concat
-         (for [t ts :let [d (str (:def t))]
-               s (cond (= d "NoMemoryEffect") []
-                       :else (let [[_ inner] (re-matches #"MemoryEffects<\[(.*)\]>" d)]
-                               (when-not inner (unported! (str (op-name op) "'s effects trait " d)))
-                               (re-seq #"Mem(?:Read|Write|Alloc|Free)" inner)))]
-           {:effect (effect-kind s) :value nil})
-         (for [[i o] (map-indexed vector (:operands e)) s (:decorators o)]
-           {:effect (effect-kind s) :value (.get (operands op) (int i))})
-         (for [[i r] (map-indexed vector (:results e)) s (:decorators r)]
-           {:effect (effect-kind s) :value (.get (results op) (int i))}))))))
-
-(defn- would-be-trivially-dead-impl?
-  "wouldOpBeTriviallyDeadImpl (SideEffectInterfaces.cpp:43-110)."
-  [root]
-  (loop [stack [[root]]]
-    (if (empty? stack)
-      true
-      (let [frame (peek stack)]
-        (if (empty? frame)
-          (recur (pop stack))
-          (let [op (first frame) stack (conj (pop stack) (rest frame))
-                rec (trait? op (str T "HasRecursiveMemoryEffects"))
-                stack (if rec
-                        (into stack (for [rg (regions op) blk (region-blocks rg)] (seq (block-ops blk))))
-                        stack)
-                stack (vec (remove nil? stack))
-                ef (effects op)]
-            (cond
-              (some? ef) (let [allocs (vec (keep #(when (and (= :alloc (:effect %)) (:value %) (identical? op (defining-op (:value %)))) (:value %)) ef))]
-                           (if (every? (fn [x] (or (some #(identical? % (:value x)) allocs) (= :read (:effect x)))) ef)
-                             (recur stack)
-                             false))
-              rec (recur stack)
-              :else false)))))))
-
-(defn- would-be-trivially-dead? [op]
-  (cond (terminator-might? op) false
-        (symbol-op? op) false
-        :else (would-be-trivially-dead-impl? op)))
-
-(defn- use-empty? [op] (every? #(.isEmpty (uses %)) (results op)))
-(defn- trivially-dead? [op] (and (use-empty? op) (would-be-trivially-dead? op)))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; attributes: their values and identity
-
-(defn- int-attr?
-  "An IntegerAttr form (BoolAttr's true and false among them; no type is i64): [value type] or nil."
-  [a]
-  (cond (true? a) [java.math.BigInteger/ONE 'i1]
-        (false? a) [java.math.BigInteger/ZERO 'i1]
-        (and (seq? a) (= 'int (first a)) (<= 2 (count a) 3) (io/int-type? (nth a 2 'i64)))
-        (let [x (second a) t (nth a 2 'i64)]
-          [(.and ^java.math.BigInteger (if (string? x)
-                                         (let [neg (.startsWith ^String x "-") s (if neg (subs x 1) x)
-                                               v (if (.startsWith ^String s "0x") (java.math.BigInteger. ^String (subs s 2) 16) (java.math.BigInteger. ^String s))]
-                                           (if neg (.negate v) v))
-                                         (io/->big x))
-                 (io/mask (io/int-type-width t)))
-           t])
-        :else nil))
-
-(defn- dense-int?
-  "A DenseIntElementsAttr form of a ranked shaped type of integers: {:type :elems [BigInteger ...] :splat} or nil."
-  [a]
-  (when (and (seq? a) (= 'dense (first a)) (= 3 (count a)))
-    (let [[_ lit t] a]
-      (when (and (io/shaped? t) (io/shape t) (io/int-type? (io/element-type t)))
-        (let [et (io/element-type t) sb (bb/storage-bytes et)
-              raw (bb/literal-raw lit t) n (quot (alength raw) (max 1 sb))]
-          {:type t :splat (and (pos? (alength raw)) (= (alength raw) sb))
-           :elems (mapv (fn [i] (let [be (byte-array (inc sb))]
-                                  (dotimes [k sb] (aset be (- sb k) (aget raw (+ (* (long i) sb) k))))
-                                  (java.math.BigInteger. be)))
-                        (range n))})))))
-
-(defn- attr-type
-  "TypedAttr::getType of an attribute form, nil when it has none."
-  [a]
-  (cond (boolean? a) 'i1
-        (and (seq? a) (contains? '#{int float str} (first a)) (= 3 (count a))) (nth a 2)
-        (and (seq? a) (= 'int (first a)) (= 2 (count a))) 'i64
-        (and (seq? a) (= 'float (first a)) (= 2 (count a))) 'f64
-        (and (seq? a) (contains? '#{dense dense-resource} (first a))) (nth a 2)
-        (and (seq? a) (= 'sparse (first a))) (nth a 3)
-        (and (seq? a) (= 'dense-typed (first a))) (second a)
-        :else nil))
-
-(defn- same-type? [a b] (= (bw/type-e a) (bw/type-e b)))
-(defn- attr-key [a] (bw/attr-e a))
-
-(defn- dense-form
-  "DenseElementsAttr::get of the type `t` and its elements (BigIntegers of the element width), as the bytecode reader's
-  forms hold it (one element when all are equal, its literal by bytecode-builtin's dense-literal)."
-  [t elems]
-  (let [et (io/element-type t) sb (bb/storage-bytes et)
-        out (java.io.ByteArrayOutputStream.)]
-    (doseq [^java.math.BigInteger e elems]
-      (dotimes [k sb] (.write out (int (.longValue (.and (.shiftRight e (int (* 8 k))) (java.math.BigInteger/valueOf 255)))))))
-    (let [raw (bb/canonical-raw (.toByteArray out) t)]
-      (list 'dense (bb/dense-literal raw t true) t))))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; folding (Operation::fold, Operation.cpp; the ops' folders)
-
-(defn- prop-or-attr [op k]
-  (let [p (getm op :props) a (getm op :attrs)]
-    (cond (and (map? p) (contains? p k)) (get p k)
-          (and (map? a) (contains? a k)) (get a k)
-          :else nil)))
-
-(defn- fold-constant
-  "arith::ConstantOp::fold (ArithOps.cpp:274): its value."
-  [op _] [(prop-or-attr op :value)])
-
-(defn- fold-extui
-  "arith::ExtUIOp::fold (ArithOps.cpp:1617-1630): an extui of an extui takes the inner one's operand in place; else
-  constFoldCastOp<IntegerAttr, IntegerAttr> (CommonFolders.h:353-407) zero-extending to the result's element width."
-  [op [a]]
-  (let [in (.get (operands op) 0) d (defining-op in)]
-    (if (and d (= "arith.extui" (op-name d)))
-      (do (set-operand! op 0 (.get (operands d) 0)) :in-place)
-      (let [rt (getm (.get (results op) 0) :type)
-            zext (fn [^java.math.BigInteger v] v)]
-        (cond
-          (nil? a) nil
-          (int-attr? a) [(list 'int (io/print-int (zext (first (int-attr? a))) (io/int-type-width rt) true) rt)]
-          (dense-int? a) (let [{:keys [splat elems]} (dense-int? a)]
-                           (cond (and splat (not (and (io/shaped? rt) (some? (io/shape rt)) (every? number? (io/shape rt))))) nil
-                                 :else [(dense-form rt (mapv zext elems))]))
-          (and (seq? a) (contains? '#{dense-resource sparse dense-typed opaque-attr} (first a)))
-          (unported! (str "arith.extui's fold of " (first a) " (ElementsAttr's try_value_begin)"))
-          :else nil)))))
-
-(def ^:private folders {"arith.constant" fold-constant "arith.extui" fold-extui})
-
-(defn- constant-value
-  "matchPattern(op, m_Constant()) (Matchers.h's constant_op_binder): a ConstantLike op's fold, its attribute."
-  [op]
-  (when (constant-like? op)
-    (let [f (or (folders (op-name op)) (unported! (str "the folder of the constant " (op-name op))))
-          r (f op [])]
-      (when (vector? r) (first r)))))
-
-(defn- operand-constants [op]
-  (mapv (fn [v] (when-let [d (defining-op v)] (constant-value d))) (operands op)))
-
-(defn- fold!
-  "Operation::fold (Operation.cpp: the op's foldHook, then its dialect's DialectFoldInterface, which only the test dialect
-  has): nil when it fails, :in-place, or the results (attributes or values)."
-  [op]
-  (cond
-    (contains? *broken* :no-fold) nil
-    (not (registered? op)) (when (= "test" (dialect-of (op-name op))) (unported! "the test dialect's DialectFoldInterface"))
-    :else
-    (let [f (folders (op-name op))]
-      (when (some #(trait? op %) fold-traits) (unported! (str (op-name op) "'s folding traits")))
-      (cond f (f op (operand-constants op))
-            (flag? op :has-folder) (unported! (str "the folder of " (op-name op)))
-            :else nil))))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; the driver
-
-(defn- new-driver [scope]
-  {:scope scope :list (ArrayList.) :map (IdentityHashMap.) :n (long-array 1)})
-
-(defn- wl-push! [d op]
-  (let [^IdentityHashMap m (:map d) ^ArrayList l (:list d)]
-    (when-not (.containsKey m op) (.put m op (.size l)) (.add l op))))
-(defn- wl-empty? [d] (not-any? some? (:list d)))
-(defn- wl-pop! [d]
-  (let [^ArrayList l (:list d)]
-    (while (nil? (.get l (dec (.size l)))) (.remove l (int (dec (.size l)))))
-    (let [op (.remove l (int (dec (.size l))))]
-      (.remove ^IdentityHashMap (:map d) op)
-      (while (and (pos? (.size l)) (nil? (.get l (dec (.size l))))) (.remove l (int (dec (.size l)))))
-      op)))
-(defn- wl-remove! [d op]
-  (when-let [i (.remove ^IdentityHashMap (:map d) op)] (.set ^ArrayList (:list d) (int i) nil)))
-(defn- wl-clear! [d] (.clear ^ArrayList (:list d)) (.clear ^IdentityHashMap (:map d)))
-(defn- wl-reverse! [d]
-  (let [^ArrayList l (:list d)]
-    (java.util.Collections/reverse l)
-    (dotimes [i (.size l)] (when-let [op (.get l i)] (.put ^IdentityHashMap (:map d) op i)))))
-
-(defn- add-to-worklist!
-  "GreedyPatternRewriteDriver::addToWorklist: the op and its ancestors pushed, innermost first, when it is inside the scope."
-  [d op]
-  (loop [o op ancestors []]
-    (let [ancestors (conj ancestors o) rg (parent-region o)]
-      (cond (identical? rg (:scope d)) (doseq [a ancestors] (wl-push! d a))
-            (nil? rg) nil
-            :else (when-let [p (getm rg :op)] (recur p ancestors))))))
-
-(defn- add-operands-to-worklist!
-  "addOperandsToWorklist (:715-740): an operand's defining op when the op is its one other user at most."
-  [d op]
-  (doseq [v (operands op)]
-    (when-let [def (defining-op v)]
-      (let [others (reduce (fn [acc u] (if (some #(identical? % u) acc) acc (conj acc u))) [] (remove #(identical? % op) (users v)))]
-        (when-not (> (count others) 1) (add-to-worklist! d def))))))
-
-(defn- detach!
-  "Operation::erase: its operands' uses dropped, the op out of its block."
-  [op]
-  (doseq [[i v] (map-indexed vector (operands op))] (drop-use! v op i))
-  (let [^ArrayList ops (block-ops (parent-block op))
-        k (first (keep-indexed (fn [k o] (when (identical? o op) k)) ops))]
-    (.remove ops (int k)))
-  (.put ^HashMap op :erased true))
-
-(defn- erase-op!
-  "RewriterBase::eraseOp with a listener (PatternMatch.cpp:155-235): the regions' ops erased first, post-order (the regions
-  in reverse, each block's ops in reverse), each op's erasure notified (notifyOperationErased: its operands pushed, the op
-  taken off the worklist), then removed."
-  [d op]
-  (doseq [rg (reverse (regions op)) blk (region-blocks rg) o (reverse (vec (block-ops blk)))]
-    (erase-op! d o))
-  (doseq [rg (regions op)] (.clear (region-blocks rg)))
-  (add-operands-to-worklist! d op)
-  (wl-remove! d op)
-  (detach! op))
-
-(defn- replace-all-uses!
-  "RewriterBase::replaceAllUsesWith (PatternMatch.h:652-657): each use, in its list's order, set to the new value in a
-  modification of its owner (notifyOperationModified: the owner pushed)."
-  [d from to]
-  (doseq [[o i] (vec (uses from))]
-    (set-operand! o i to)
-    (add-to-worklist! d o)))
-
-(defn- replace-op! [d op vals]
-  (doseq [[r v] (map vector (vec (results op)) vals)] (replace-all-uses! d r v))
-  (erase-op! d op))
-
-(defn- insert-before!
-  "An op created at the insertion point before `at` (OpBuilder::create, notifyOperationInserted: pushed)."
-  [d op at]
-  (let [blk (parent-block at) ^ArrayList ops (block-ops blk)
-        k (first (keep-indexed (fn [k o] (when (identical? o at) k)) ops))]
-    (.put ^HashMap op :block blk)
-    (.add ops (int k) op)
-    (add-to-worklist! d op)))
-
-(defn- materialize-constant
-  "The dialect's materializeConstant: arith's (ArithDialect.cpp:65-72: ub::PoisonAttr a ub.poison, else
-  ConstantOp::materialize: an arith.constant when isBuildableWith, ArithOps.cpp:253-272), nil when it cannot."
-  [^String dialect a t loc]
-  (when-not (= "arith" dialect) (unported! (str "the " dialect " dialect's materializeConstant")))
-  (let [at (attr-type a)
-        int-et (let [et (if (io/shaped? t) (io/element-type t) t)] (when (io/int-type? et) et))]
-    (when (and at (same-type? at t)
-               (or (nil? int-et) (not (re-matches #"(si|ui).*" (name int-et))))
-               (or (int-attr? a) (and (seq? a) (contains? '#{float dense dense-resource sparse dense-typed} (first a)))))
-      (let [op (doto (HashMap.) (.put :kind :op) (.put :name "arith.constant") (.put :name-form 'arith.constant)
-                 (.put :operands (ArrayList.)) (.put :regions (ArrayList.)) (.put :props {:value a}) (.put :has-props true)
-                 (.put :attrs nil) (.put :has-attrs false) (.put :loc loc))]
-        (.put op :results (doto (ArrayList.) (.add (new-value t op 0))))
-        op))))
-
-(defn- patterns!
-  "The op's canonicalization patterns (PatternApplicator::matchAndRewrite): none ported; an op that has some is refused."
-  [op]
-  (when (and (registered? op) (or (flag? op :has-canonicalizer) (flag? op :has-canonicalize-method)))
-    (unported! (str "the canonicalization patterns of " (op-name op))))
-  false)
-
-(defn- process-worklist!
-  "GreedyPatternRewriteDriver::processWorklist (:443-640) with the Canonicalizer's config: folding on, no rewrite limit."
-  [d]
-  (loop [changed false]
-    (if (wl-empty? d)
-      changed
-      (let [op (wl-pop! d)]
-        (if (trivially-dead? op)
-          (do (erase-op! d op) (recur true))
-          (let [fr (when-not (constant-like? op) (fold! op))]
-            (cond
-              (= :in-place fr) (do (add-to-worklist! d op) (recur true))
-              (vector? fr)
-              (let [made (ArrayList.)
-                    ok (loop [[[x r] & more] (map vector fr (results op)) reps []]
-                         (cond
-                           (nil? r) reps
-                           (instance? HashMap x) (recur more (conj reps x))
-                           :else (if-let [c (materialize-constant (dialect-of (op-name op)) x (getm r :type) (getm op :loc))]
-                                   (do (insert-before! d c op) (.add made c) (recur more (conj reps (first (results c)))))
-                                   (do (doseq [c made] (erase-op! d c)) nil))))]
-                (if ok
-                  (do (replace-op! d op ok) (recur true))
-                  (recur (or (patterns! op) changed))))
-              :else (recur (or (patterns! op) changed)))))))))
-
-;; OperationFolder (FoldUtils.cpp), one per iteration
-
-(defn- insertion-region
-  "getInsertionRegion (FoldUtils.cpp:24-42): the closest region whose parent op is (or may be) isolated from above or is
-  top-level (no block)."
-  [blk]
-  (loop [b blk]
-    (let [rg (getm b :region) p (getm rg :op)]
-      (cond (or (isolated-might? p) (nil? (parent-block p))) rg
-            (= "test" (dialect-of (op-name p))) (unported! "the test dialect's shouldMaterializeInto")
-            :else (recur (parent-block p))))))
-
-(defn- move-to-front! [op blk]
-  (let [^ArrayList from (block-ops (parent-block op))
-        k (first (keep-indexed (fn [k o] (when (identical? o op) k)) from))]
-    (.remove from (int k))
-    (.add (block-ops blk) 0 op)
-    (.put ^HashMap op :block blk)))
-
-(defn- prev-op [op]
-  (let [^ArrayList ops (block-ops (parent-block op))
-        k (long (first (keep-indexed (fn [k o] (when (identical? o op) k)) ops)))]
-    (when (pos? k) (.get ops (int (dec k))))))
-
-(defn- insert-known-constant!
-  "OperationFolder::insertKnownConstant (FoldUtils.cpp:113-171); true when `op` is kept (inserted or already the folder's),
-  false when an equal constant replaced it."
-  [d folder op value]
-  (let [^IdentityHashMap owned (:owned folder) blk (parent-block op)
-        front? (fn [b] (identical? op (first (block-ops b))))]
-    (if (.containsKey owned op)
-      (do (when (and (not (front? blk)) (not (.containsKey owned (prev-op op))))
-            (move-to-front! op blk) (.put ^HashMap op :loc 'unknown-loc))
-          true)
-      (let [rg (insertion-region blk)
-            ^HashMap scope (or (.get ^IdentityHashMap (:scopes folder) rg)
-                               (let [m (HashMap.)] (.put ^IdentityHashMap (:scopes folder) rg m) m))
-            k [(dialect-of (op-name op)) (attr-key value) (bw/type-e (getm (first (results op)) :type))]
-            existing (.get scope k)]
-        (if existing
-          (do (replace-op! d op (results existing))
-              (.put ^HashMap existing :loc 'unknown-loc)
-              false)
-          (let [ib (first (region-blocks rg))]
-            (cond (not (identical? blk ib)) (do (move-to-front! op ib) (.put ^HashMap op :loc 'unknown-loc))
-                  (and (not (front? ib)) (not (.containsKey owned (prev-op op)))) (move-to-front! op ib))
-            (.put scope k op)
-            (.put owned op true)
-            true))))))
-
-(defn- walk-pre!
-  "Region::walk<WalkOrder::PreOrder> with early increment: `f` returns :skip to leave an op's regions."
-  [rg f]
-  (doseq [blk (vec (region-blocks rg))]
-    (loop [op (first (block-ops blk))]
-      (when op
-        (let [^ArrayList ops (block-ops blk)
-              k (long (first (keep-indexed (fn [k o] (when (identical? o op) k)) ops)))
-              nxt (when (< (inc k) (.size ops)) (.get ops (int (inc k))))]
-          (when-not (= :skip (f op))
-            (doseq [r (vec (regions op))] (walk-pre! r f)))
-          (recur nxt))))))
-
-;; runRegionDCE (RegionUtils.cpp:280-512), every region one block
-
-(defn- propagate-liveness! [^IdentityHashMap live changed rg]
-  (doseq [blk (region-blocks rg) op (reverse (vec (block-ops blk)))]
-    (doseq [r (regions op)] (propagate-liveness! live changed r))
-    (cond
-      (trait? op (str T "IsTerminator")) (when-not (.containsKey live op) (.put live op true) (aset ^booleans changed 0 true))
-      (.containsKey live op) nil
-      (not (would-be-trivially-dead? op)) (do (.put live op true) (aset ^booleans changed 0 true))
-      :else (doseq [v (results op)]
-              (when (some #(.containsKey live %) (users v))
-                (when-not (.containsKey live op) (.put live op true) (aset ^booleans changed 0 true)))))))
-
-(defn- delete-deadness! [d live rg]
-  (let [erased (boolean-array 1)]
-    (doseq [blk (region-blocks rg) op (reverse (vec (block-ops blk)))]
-      (if-not (.containsKey ^IdentityHashMap live op)
-        (do (aset erased 0 true) (erase-op! d op))
-        (doseq [r (regions op)] (when (delete-deadness! d live r) (aset erased 0 true)))))
-    (aget erased 0)))
-
-(defn- run-region-dce! [d rg]
-  (let [live (IdentityHashMap.)]
-    (loop [] (let [ch (boolean-array 1)] (propagate-liveness! live ch rg) (when (aget ch 0) (recur))))
-    (delete-deadness! d live rg)))
-
-(defn- simplify-regions!
-  "simplifyRegions at the Normal level (RegionUtils.cpp:1214-1229): eraseUnreachableBlocks (one block a region: none) and
-  runRegionDCE."
-  [d rg]
-  (if (contains? *broken* :no-dce) false (run-region-dce! d rg)))
-
-(defn- simplify!
-  "RegionPatternRewriteDriver::simplify (:842-931) on `rg`: true when it converged."
-  [rg]
-  (let [d (new-driver rg)]
-    (loop [iteration 1]
-      (if (> iteration 10)
-        false
-        (do
-          (wl-clear! d)
-          (let [folder {:scopes (IdentityHashMap.) :owned (IdentityHashMap.)}]
-            (walk-pre! rg (fn [op]
-                            (let [v (constant-value op)]
-                              (if (or (nil? v) (insert-known-constant! d folder op v))
-                                (do (add-to-worklist! d op) :advance)
-                                :skip))))
-            (when-not (contains? *broken* :no-reverse) (wl-reverse! d))
-            (let [c (process-worklist! d)
-                  c (or (simplify-regions! d rg) c)]
-              (if c (recur (inc iteration)) true))))))))
+(def config
+  "CanonicalizerPass's default options as the GreedyRewriteConfig they set (Canonicalizer.cpp:41-46, Passes.td)."
+  {:top-down? true :region-simplification :normal :max-iterations 10 :max-rewrites -1 :fold? true :cse-constants? true})
 
 (defn- loaded-dialects
   "The dialects whose ops the IR holds, and their dependent dialects (the ones loaded with them)."
   [root]
   (let [ds (java.util.TreeSet.)]
-    (letfn [(walk [op] (when-let [x (dialect-of (op-name op))] (.add ds x))
-              (doseq [rg (regions op) blk (region-blocks rg) o (block-ops blk)] (walk o)))]
+    (letfn [(walk [op] (when-let [x (g/dialect-of (g/op-name op))] (.add ds x))
+              (doseq [rg (g/regions op) blk (g/region-blocks rg) o (g/block-ops blk)] (walk o)))]
       (walk root))
     (loop [todo (vec ds)]
       (when (seq todo)
@@ -649,15 +49,32 @@
           (recur (into (pop todo) (filter #(.add ds %) deps))))))
     (vec ds)))
 
+(def ^:private refused-patterns
+  "PatternApplicator::matchAndRewrite on an op whose fold failed: its canonicalization patterns, none ported; an op that has
+  some refused, else no pattern applies."
+  {:root nil :benefit 1 :name "canonicalization patterns (refused)"
+   :rewrite (fn [_ op]
+              (let [d (asm/op-def (g/op-name op))]
+                (when (and d (some #{:has-canonicalizer :has-canonicalize-method} (:flags d)))
+                  (unported! (str "the canonicalization patterns of " (g/op-name op))))
+                false))})
+
 (defn canonicalize
   "The section's forms after -canonicalize: the aliases resolved, the root operation (the implicit module made as mlir-opt
-  makes it) simplified, the other top-level forms kept. Throws ex-info {::unported reason} where a hook is not ported."
+  makes it) simplified (g/on-forms). Throws ex-info {::unported reason} where a hook is not ported."
   [forms]
-  (let [fs (bw/resolve-aliases forms)
-        root-f (bw/root-form fs)
-        root (build-op root-f {:names (HashMap.) :parent nil} nil)]
-    (doseq [x (loaded-dialects root)]
-      (when (some #{:has-canonicalizer} (:flags (get (:dialect-index (asm/ods)) x)))
-        (unported! (str "the " x " dialect's canonicalization patterns"))))
-    (doseq [rg (vec (regions root))] (simplify! rg))
-    (into [(to-forms root)] (remove #(and (seq? %) (= 'op (first %))) fs))))
+  (try
+    (binding [g/*broken* (cond-> g/*broken* (contains? *broken* :no-fold) (conj :no-fold))]
+      (into (g/on-forms forms
+                  (fn [root]
+                    (doseq [x (loaded-dialects root)]
+                      (when (some #{:has-canonicalizer} (:flags (get (:dialect-index (asm/ods)) x)))
+                        (unported! (str "the " x " dialect's canonicalization patterns"))))
+                    (g/apply-patterns-greedily! root (merge config {:patterns [refused-patterns]
+                                                                    :fold fold/folder :materialize fold/materialize}))))
+            ;; the other top-level forms (file metadata) kept
+            (remove #(and (seq? %) (= (quote op) (first %))) (bw/resolve-aliases forms))))
+    (catch arbace.lang.ExceptionInfo e
+      (if-let [why (:arbace.mlir.greedy/unported (ex-data e))]
+        (unported! why)
+        (throw e)))))
