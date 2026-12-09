@@ -84,7 +84,9 @@ Q4; D6 measured at fd6ba1011, d651f058f merged) with this branch's changes (64 o
 
 | | read | eval | AOT | print |
 |---|---|---|---|---|
-| MLIR | 16,540 / 0 / 0 (1,028 n/a, not in the denominator) | 1,228 / 0 / 0 (12 n/a, not in the denominator) | 1,195 / 0 / 0 (10 n/a, not in the denominator) | 17,131 / 0 / 0 (677 n/a, not in the denominator) |
+| MLIR | 16,541 / 0 / 0 (1,027 n/a, not in the denominator) | 1,228 / 0 / 0 (12 n/a, not in the denominator) | 1,195 / 0 / 0 (10 n/a, not in the denominator) | 17,132 / 0 / 0 (676 n/a, not in the denominator) |
+
+At r10 (mlir2-1208's ce2339b62, the final batch, merged at 4644f3ea5; the figures in the row above): read and print each gain one pass and lose one n/a against r9 (16,540 / 1,028 and 17,131 / 677). IR/invalid.mlir#7, which 633-D27 (a) (the user, 2026-12-09) put in `:empty-entry-block`, passes since M7's item 4 (DECISION 633-M27: an op the verifier rejects is printed generic, as AsmPrinter.cpp's verifyOpAndAdjustFlags does): its print carries the entry block's header and reads back, so the row no longer fails and needs no n/a. This is no new decision; the id left the class (`test/mlir/divergences-read.edn`) and `read-results.edn` records the pass. The r9 figures, and what follows, are the earlier heads'.
 
 At 0e3f040c9 (the row with mlir2-1208's 6f199686f merged: the 4th batch, N13/N14, L12, Q8-1, P9) and the row's 633-D27 (a) (the user, 2026-12-09): the figures above. P9 moved 33 read pass rows: 30 `:expects-errors`, 2 `:rejected-by-mlir` (n/a, 633-D25 (a), the user, 2026-12-09) and IR/invalid.mlir#7, now `:empty-entry-block`, n/a by 633-D27 (a). Eval and AOT hold no by-design or deferred row; print's `:pass-not-simulated` is closed (L12). The earlier head's row, 96f2a8105: read 16,573 / 0 / 0 (995 n/a), eval 1,223 / 4 / 1 (12 n/a), AOT 1,194 / 0 / 1 (10 n/a), print 17,161 / 0 / 3 (644 n/a). The paragraphs and tables below describe the heads before, unless a row says otherwise.
 
@@ -102,7 +104,7 @@ D633-13 (a)).
 
 | cell | source | passes, non-passes |
 |---|---|---|
-| read | `bin/repr-mlir roundtrip` | 9,568 sections pass, 570 not (`:expects-errors` 564, `:empty-entry-block` 3, `:rejected-by-mlir` 2, `:printer-elides` 1; 9,601 and 537 before P9, 9,599 and 539 before E1j, 9,600 and 538 before M5, 9,606 and 532 at cdb8790bd, 9,678 and 460 at fd6ba1011) |
+| read | `bin/repr-mlir roundtrip` | 9,569 sections pass, 569 not (`:expects-errors` 564, `:empty-entry-block` 2, 9,568 and 570 before r10, `:rejected-by-mlir` 2, `:printer-elides` 1; 9,601 and 537 before P9, 9,599 and 539 before E1j, 9,600 and 538 before M5, 9,606 and 532 at cdb8790bd, 9,678 and 460 at fd6ba1011) |
 | read | `bin/repr-mlir diag check --verify` | 6,972 sections pass, 458 not, all classed n/a (6,970 and 460 before M6; 6,654 and 776 before M5, 6,640 and 790 at cdb8790bd, 6,446 and 984 at fd6ba1011) |
 | read | the lexical level (beside) | shown, not counted: 9,342 sections pass, 11 not (`:expects-errors`) |
 | eval | `bin/repr-mlir eval` | 629 runs pass, 10 not (628 and 11 before N13, 625 and 14 before E1k and the rsqrt recorder, 624 and 15 before N12, 619 and 19 before N11, 601 and 35 at N7, 589 and 44 before) |
@@ -111,7 +113,7 @@ D633-13 (a)).
 | eval | mliri's parser held to the reader (beside) | shown, not counted |
 | AOT | `bin/repr-mlir eval --aot` | 629 runs pass, 10 not (628 and 11 before N13, 625 and 14 before E1k and the rsqrt recorder, 624 and 15 before N12, 619 and 19 before N11, 601 and 35 at N7, 589 and 44 before) |
 | AOT | `bin/repr-mlir synth eval --aot` | 566 programs pass, 0 not (560 and 6, all "as eval", at S2) |
-| print | the round trip's print side | 9,568 sections pass, 570 not (9,601 and 537 before P9, 9,599 and 539 before E1j, 9,600 and 538 before M5) |
+| print | the round trip's print side | 9,569 sections pass, 569 not (9,568 and 570 before r10, 9,601 and 537 before P9, 9,599 and 539 before E1j, 9,600 and 538 before M5) |
 | print | `bin/repr-mlir print-check` | 181 files pass, 3 not (180 and 4 before P7, 179 and 5 before P6, 178 and 6 before P5) |
 | print | `bin/repr-mlir oracle judge --bytecode` (beside) | shown, not counted: 16,069 rows pass, 6,500 not, all in the classes of `divergences-oracle-bytecode.edn` and `divergences-oracle-expected.edn`: `:rejected` 6,417 (n/a, 633-D21 (a), the user, 2026-12-09), `:props-below-v5` 73, `:distinct-across-textual-entries` 6, `:unreadable-by-both` 3, `:verifier-after-read-unported` 1 |
 | print | `bin/repr-mlir bytecode roundtrip, check` | 7,382 checks pass, 104 not (7,379 and 107 before L12), all n/a (633-D20 (a) (1), (2), (3)), 8 of them `:rejected` (7,374 and 112 before L9, 7,336 and 115 before L7) |
@@ -142,8 +144,8 @@ classes no such row).
 
 | file | cell | by design | deferred | n/a |
 |---|---|---|---|---|
-| `divergences-read.edn` | read, print | (none since 633-D20 (a)) | `:custom-syntax`, `:custom-cpp`, `:format-engine`, `:custom-directive`, `:canonical-invalid`, `:tier-2-op` (closed by E1j: none of these holds a row) | `:expects-errors` (D633-11 (a)); `:empty-entry-block`, `:printer-elides` (633-D20 (a) (3), by design until then; `:empty-entry-block` also IR/invalid.mlir#7, 633-D27 (a), the user, 2026-12-09); `:rejected-by-mlir` (P9's, 633-D25 (a), the user, 2026-12-09) |
-| `divergences-diag.edn` | read | (none: `:verifier-self-test` holds no row since M6 and is out of the matrix's record) | `:custom-not-ported`, `:ods-refused`, `:reader-diverges`, `:ods-invariants`, `:op-verifier`, `:not-ported`: no row since M5 (`:not-ported` 79, `:op-verifier` 37, `:ods-refused` 3 and `:reader-diverges` 1 at 8a4c9aaa3), kept as M's | `:left-to-passes` (D633-11 (a)) |
+| `divergences-read.edn` | read, print | (none since 633-D20 (a)) | `:custom-syntax`, `:custom-cpp`, `:format-engine`, `:custom-directive`, `:canonical-invalid`, `:tier-2-op` (closed by E1j: none of these holds a row) | `:expects-errors` (D633-11 (a)); `:empty-entry-block`, `:printer-elides` (633-D20 (a) (3), by design until then; IR/invalid.mlir#7 was in `:empty-entry-block` at r9, 633-D27 (a), the user, 2026-12-09, and left it at r10: it passes since M7's item 4, 633-M27); `:rejected-by-mlir` (P9's, 633-D25 (a), the user, 2026-12-09) |
+| `divergences-diag.edn` | read | (none: `:verifier-self-test` holds no row since M6 and is out of the matrix's record) | `:custom-not-ported`, `:ods-refused`, `:reader-diverges`, `:ods-invariants`, `:op-verifier`, `:not-ported`: no row since M5 (`:not-ported` 79, `:op-verifier` 37, `:ods-refused` 3 and `:reader-diverges` 1 at 8a4c9aaa3), kept as M's | `:left-to-passes` (D633-11 (a)); `:pin-rejects` (M7-fix's: the seven Integration X86/AMX files, eval's class at the diag level, 633-N11 (d), the user, 2026-12-09; tier-2 ids only, no core row) |
 | `divergences-eval.edn` | eval, AOT | `:vl-below-svl` (N11's, emptied by N12: VL 512 bits) | `:unread-custom`, `:unread-error`, `:target-intrinsics` (no row since 633-D22 (a)) | `:pin-rejects` (N11's, n/a since N12: 633-N11 (d), the user, 2026-12-09, extending 633-D19 (a)); `:pipeline-representation`, `:transform-not-preserving`, `:undefined-contents` (633-D20 (a) (4), by design until then) |
 | `divergences-synth.edn` | eval, AOT | `:pin-contradiction` (S2's, no row) | `:mliri-bug` (kind `:mliri-bug`, mapped), `:unread` | |
 | `divergences-synth-aot.edn` | AOT | (none: the AOT rows take eval's classes) | | |
@@ -492,7 +494,7 @@ but diag's `:verifier-self-test`, a judge gap that M6 closed.
 
 ## 6. Scores (write-ahead)
 
-`bin/crops-score --crop mlir` on `mlir2-row-3` at 0e3f040c9 plus 633-D27 (a) (r9, 2026-12-09: 1.0000 completeness and 1.0000 of what is meant, every cell with 0 by design, 0 deferred, 0 pending: read 16,540, eval 1,228, AOT 1,195, print 17,131 pass; the table below is that head's). Before, at 96f2a8105 (r8, 2026-12-09: 1208's 074c22a0f merged, with the rulings 633-D20 (a), D21 (a), D23 (a), D24 (a), the user, 2026-12-09: 0.9987 and 0.9995, the table below being the next re-record's). Before, with `mlir2-1208`'s fa86498d6 merged (5065e8e7b: P7 and N12, after 64fe35cc6's Q7
+r10 (2026-12-09, mlir2-1208's ce2339b62 merged, IR/invalid.mlir#7 recorded as a pass): 1.0000 completeness and 1.0000 of what is meant, read 16,541, eval 1,228, AOT 1,195, print 17,132 pass, none by design, deferred or pending; maturity and independence 1.0000. Earlier: `bin/crops-score --crop mlir` on `mlir2-row-3` at 0e3f040c9 plus 633-D27 (a) (r9, 2026-12-09: 1.0000 completeness and 1.0000 of what is meant, every cell with 0 by design, 0 deferred, 0 pending: read 16,540, eval 1,228, AOT 1,195, print 17,131 pass; the table below is that head's). Before, at 96f2a8105 (r8, 2026-12-09: 1208's 074c22a0f merged, with the rulings 633-D20 (a), D21 (a), D23 (a), D24 (a), the user, 2026-12-09: 0.9987 and 0.9995, the table below being the next re-record's). Before, with `mlir2-1208`'s fa86498d6 merged (5065e8e7b: P7 and N12, after 64fe35cc6's Q7
 first step, E1j and L9):
 
 | crop | completeness | (without by design) | maturity | independence |
@@ -503,7 +505,7 @@ first step, E1j and L9):
 91.7% / 100.0%. At 8a4c9aaa3, before M5: 98.8% / 99.1%; at cdb8790bd, S2's step: 97.8% / 98.2%; at fd6ba1011, before the
 rulings: 94.2% / 96.8% / 91.7% / 100.0%.)
 
-- **Completeness 100.0%** at r9 (every cell 100.0%, nothing by design or deferred; the text from here is the heads before). **Before: 99.9%**, the mean of read 100.0%, eval 99.6%, AOT 99.9% and print 100.0% (at 96f2a8105; the figures below are the earlier head's unless the text says 96f2a8105). Without by design it is 100.0% (100.0%, 99.9%, 99.9%, 100.0%; before: 99.8%: 100.0%,
+- **Completeness 100.0%** at r10 and at r9 (every cell 100.0%, nothing by design or deferred; the text from here is the heads before). **Before: 99.9%**, the mean of read 100.0%, eval 99.6%, AOT 99.9% and print 100.0% (at 96f2a8105; the figures below are the earlier head's unless the text says 96f2a8105). Without by design it is 100.0% (100.0%, 99.9%, 99.9%, 100.0%; before: 99.8%: 100.0%,
   99.7%, 99.7%, 99.98%).
   - What keeps it short of 100 is the classed non-passes; every one is in a class.
   - **At 96f2a8105:** read 16,573 / 0 / 0 (995 n/a); eval 1,223 / 4 / 1 (12 n/a: by design `:math-approximation`, `:math-expansion` and `:object-file` 2, deferred `:target-intrinsics` (rsqrt)); AOT 1,194 / 0 / 1 (10 n/a); print 17,161 / 0 / 3 (644 n/a; deferred `:pass-not-simulated` 3). The by-design classes of the counted cells' files are n/a since 633-D20 (a) (the user, 2026-12-09); the earlier head's text follows.
@@ -929,3 +931,11 @@ scratch, not committed):
   `Integration/Dialect/Vector/CPU/X86/rsqrt.mlir` is out of the classed list, it passes since N13); `bin/gate-subsets crops` wrote it
   again, 95 classed-and-always files in the aot subset, and `--check` then exits 0.
 - gate_key (`bin/arbace-go --gate-key`): 7ba746101d6c14baf18889d12de501405920da966399d31cacf3aff7fddbfc90, unchanged.
+
+All on the VM, 2026-12-09 (17:50Z to 18:10Z), through queue 633's guard, one process at a time, at 4644f3ea5 (`mlir2-row-3`: the r9 head 47d624e6d, main's x86i record, with mlir2-1208's ce2339b62 merged: D-verify, P10/P11, L13, M7 with M7-fix and M7-fix2), the logs in the worktree's `.tmp/row/` (r10, scratch, not committed):
+
+- `bin/repr-mlir roundtrip` found one recorded non-pass passing: IR/invalid.mlir#7, in `:empty-entry-block` since 633-D27 (a) (the user, 2026-12-09). Cause: M7's item 4 (DECISION 633-M27) prints an op the verifier rejects generic, as AsmPrinter.cpp's verifyOpAndAdjustFlags does, so the print has the entry block's header and reads back. `roundtrip --record` (`r10c-record.log`) wrote `test/mlir/read-results.edn` (that one row `:fail` to `:pass`), a plain run is byte for byte (`r10c-roundtrip2.log`: core-tier 9,343 sections, 8,776 pass, 2 empty-entry-block, 564 expects-errors, 1 rejected-by-mlir). The id left `:empty-entry-block` in `test/mlir/divergences-read.edn`, the class's `:decided` saying so.
+- The matrix (`r10d-p-matrix.log`): read 16,541 / 0 / 0 (1,027 n/a), eval 1,228 / 0 / 0 (12 n/a), AOT 1,195 / 0 / 0 (10 n/a), print 17,132 / 0 / 0 (676 n/a). Scores (`r10d-p-scores.log`): 1.0000, 1.0000, maturity 1.0, independence 1.0. A first matrix run before the record changed nothing.
+- `bin/repr-mlir check --census` (`r10e-census.log`): ok, `test/mlir/custom-census.edn` did not move; `lex-results.edn` identical to the judge's own record.
+- `bin/reap`, `bin/crops-score --judge --strict`, `bin/records-check`, `bin/crops-score --crop mlir`, `bin/markers-check`, `test/gate/gate-key-crops-test.bash` (`r10f.status`), `bin/gate-subsets crops --check`, `bash test/gate/crops-test.bash` and `bin/gate --costs`: all rc 0 (`--check` needed no rewrite).
+- gate_key: 7ba746101d6c14baf18889d12de501405920da966399d31cacf3aff7fddbfc90, unchanged.
