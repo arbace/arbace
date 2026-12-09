@@ -2,8 +2,9 @@
   "bin/repr-mlir translate check: ML9's translation (arbace.mlir.llvm) judged by test/Target/LLVMIR's own CHECK lines (queue 633,
   track Q; doc/mlir/TRANSLATE.md). The files are those of Target/LLVMIR whose RUN lines run `mlir-translate -mlir-to-llvmir` on the
   test itself and pipe it into FileCheck (with or without -split-input-file; with `2>&1`, stderr then stdout into FileCheck, as
-  lit merges them, the section's stderr what the tool prints for its chunk); every other RUN line (mlir-opt first, the
-  diagnostics' -verify-diagnostics, split-file's inputs, the import direction) is outside this level.
+  lit merges them, the section's stderr what the tool prints for its chunk; since Q8 also on `%t/NAME` after a RUN line
+  `split-file %s %t`, split-file's part NAME of the test, each run judged on its own part's translation); every other RUN line
+  (mlir-opt first, the diagnostics' -verify-diagnostics, the import direction) is outside this level.
 
   Two verdicts are recorded in test/mlir/translate-results.edn (`--record` writes it; a plain run compares):
   - a section's (FILE#N, test/mlir/corpus-tier.tsv's windows): the section read (arbace.repr.mlir), translated (arbace.mlir.llvm)
@@ -51,23 +52,53 @@
   "`2>&1` as arbace.mlir.corpus.runs/commands gives it: stderr onto stdout, lit's merge into the pipe."
   [["[\">&\" 2]" "1"]])
 
+(defn- split-file-run?
+  "A RUN line `split-file %s %t` alone: the test's parts written under %t (llvm/utils/split-file)."
+  [cmds]
+  (and (= 1 (count cmds))
+       (let [a (runs/unwrap (:words (first cmds)))]
+         (and (= "split-file" (:tool a)) (zero? (:not a)) (= ["%s" "%t"] (vec (:args a))) (empty? (:redirs (first cmds)))))))
+
 (defn translate-runs
-  "A file's RUN lines of this level: [{:line :split :merge :filecheck [OPTS...] or nil}] (FileCheck's options without the check
-  file; :merge for `mlir-translate ... 2>&1 | FileCheck`, the only redirection taken: FileCheck reads stderr, then stdout)."
+  "A file's RUN lines of this level: [{:line :split :merge :part :filecheck [OPTS...] or nil}] (FileCheck's options without the
+  check file; :merge for `mlir-translate ... 2>&1 | FileCheck`, the only redirection taken: FileCheck reads stderr, then stdout;
+  :part NAME for mlir-translate's input `%t/NAME` after a RUN line `split-file %s %t`: split-file's part NAME of the test)."
   [^String text]
-  (vec (for [r (runs/run-lines (:script (runs/script text)))
-             :let [cmds (runs/commands (:text r))
-                   stages (mapv #(runs/unwrap (:words %)) cmds)
-                   [a b & more] stages]
-             :when (and a (= "mlir-translate" (:tool a)) (zero? (:not a)) (empty? more)
-                        (every? #(or (nil? (:sep %)) (= "|" (:sep %))) cmds)
-                        (every? #(empty? (:redirs %)) (rest cmds))
-                        (#{[] merge-redirs} (:redirs (first cmds))))
-             :let [p (tool/parse-args (:args a))]
-             :when (and (not (:refused p)) (= "%s" (:input p)) (nil? (:output p)))
-             :when (or (nil? b) (and (= "FileCheck" (:tool b)) (zero? (:not b)) (= "%s" (check-file-arg (:args b)))))]
-         {:line (:line r) :split (:split p) :merge (= merge-redirs (:redirs (first cmds)))
-          :filecheck (when b (let [as (:args b) i (.indexOf ^java.util.List as "%s")] (vec (concat (subvec as 0 i) (subvec as (inc i))))))})))
+  (let [rls (runs/run-lines (:script (runs/script text)))
+        split-at (first (keep #(when (split-file-run? (runs/commands (:text %))) (:line %)) rls))]
+    (vec (for [r rls
+               :let [cmds (runs/commands (:text r))
+                     stages (mapv #(runs/unwrap (:words %)) cmds)
+                     [a b & more] stages]
+               :when (and a (= "mlir-translate" (:tool a)) (zero? (:not a)) (empty? more)
+                          (every? #(or (nil? (:sep %)) (= "|" (:sep %))) cmds)
+                          (every? #(empty? (:redirs %)) (rest cmds))
+                          (#{[] merge-redirs} (:redirs (first cmds))))
+               :let [p (tool/parse-args (:args a))
+                     in (:input p)
+                     part (when (and split-at (< (long split-at) (long (:line r))) (string? in) (.startsWith ^String in "%t/"))
+                            (subs in 3))]
+               :when (and (not (:refused p)) (or (= "%s" in) part) (nil? (:output p)))
+               :when (not (and part (= merge-redirs (:redirs (first cmds)))))
+               :when (or (nil? b) (and (= "FileCheck" (:tool b)) (zero? (:not b)) (= "%s" (check-file-arg (:args b)))))]
+           (cond-> {:line (:line r) :split (:split p) :merge (= merge-redirs (:redirs (first cmds)))
+                    :filecheck (when b (let [as (:args b) i (.indexOf ^java.util.List as "%s")] (vec (concat (subvec as 0 i) (subvec as (inc i))))))}
+             part (assoc :part part))))))
+
+(declare ->str)
+
+(defn- split-file-parts
+  "split-file's parts of TEXT (arbace.mlir.lit.tools' port of llvm/utils/split-file, run on a copy under WORK): {NAME TEXT}."
+  [^String f ^String text ^String work]
+  (let [dir (str work "/split-file/" f)
+        in (str dir ".in")]
+    (rm-rf! (File. dir))
+    (.mkdirs (.getParentFile (File. in)))
+    (with-open [o (java.io.FileOutputStream. in)] (.write o (.getBytes text StandardCharsets/ISO_8859_1)))
+    (let [r ((requiring-resolve 'arbace.mlir.lit.tools/tool-split-file) {:cwd work} ["split-file" in dir])]
+      (when-not (zero? (long (:exit r))) (throw (ex-info (str "split-file: " (->str (:stderr r))) {})))
+      (into {} (for [^File g (file-seq (File. dir)) :when (.isFile g)]
+                 [(subs (.getPath g) (inc (count dir))) (m/slurp-latin1 (.getPath g))])))))
 
 (defn- prefixes
   "FileCheck's check prefixes of OPTS (CHECK by default)."
@@ -152,11 +183,19 @@
   (let [id (str f "#" n)
         part (subs text start end)
         t0 (System/nanoTime)
-        r (try (tool/translate-chunk part)
-               (catch Throwable e {:refused (str "an exception: " (or (ex-message e) (str e)))}))
+        tr (fn [^String t] (try (tool/translate-chunk t)
+                                (catch Throwable e {:refused (str "an exception: " (or (ex-message e) (str e)))})))
+        ;; split-file's parts, each translated once (the runs whose input is %t/NAME); the section's own text otherwise
+        parts (when (some :part runs) (split-file-parts f text work))
+        by-part (into {} (for [nm (distinct (keep :part runs))]
+                           [nm (if-let [t (get parts nm)] (tr t) {:refused (str "split-file has no part " nm)})]))
+        ;; with every run on a part, each run's own translation decides its verdict (a part refused, another judged)
+        r (if (every? :part runs) {:out ""} (tr part))
+        run-r (fn [rn] (if (:part rn) (by-part (:part rn)) r))
         ms (quot (- (System/nanoTime) t0) 1000000)]
-    (when (and *keep-outputs* (:out r))
-      (let [o (File. (str *keep-outputs* "/" f "." n ".ll"))] (.mkdirs (.getParentFile o)) (spit o (:out r))))
+    (when *keep-outputs*
+      (doseq [[k o] (if (seq by-part) (for [[nm x] by-part] [(str "." nm) (:out x)]) [["" (:out r)]]) :when o]
+        (let [o' (File. (str *keep-outputs* "/" f "." n k ".ll"))] (.mkdirs (.getParentFile o')) (spit o' o))))
     (with-meta
      (cond
       (:refused r) [id :refused (str (:refused r)) ms]
@@ -167,7 +206,11 @@
                            :let [opts (:filecheck rn) ps (prefixes opts)]]
                        (if-not (has-checks? part ps)
                          [:unchecked (str "no " (str/join "/" ps) " line in the section")]
-                         (let [path (str work "/sections/" f "." n "." k ".mlir")
+                         (cond
+                          (:refused (run-r rn)) [:refused (str (:refused (run-r rn)))]
+                          (:error (run-r rn)) [:error (str (:msg (:error (run-r rn))))]
+                          :else
+                          (let [path (str work "/sections/" f "." n "." k ".mlir")
                                _ (.mkdirs (.getParentFile (File. path)))
                                _ (spit path (blank-outside text start end))
                                ;; lit's merge of `2>&1` into the pipe: stderr first, then stdout (arbace.mlir.lit.shell's merged?)
@@ -175,15 +218,16 @@
                            (if (:refused err)
                              [:refused (:refused err)]
                              (let [res (fc/run (vec (concat [path] opts ["--allow-unused-prefixes"]))
-                                               {:stdin (.getBytes (str (:err err) (:out r)) StandardCharsets/ISO_8859_1)
+                                               {:stdin (.getBytes (str (:err err) (:out (run-r rn))) StandardCharsets/ISO_8859_1)
                                                 :env {"FILECHECK_OPTS" "-enable-var-scope"} :cwd work})]
                                (if (zero? (long (:exit res)))
                                  [:pass ""]
-                                 [:fail (str "FileCheck: " (first-error-line (->str (:stderr res)) path))]))))))
+                                 [:fail (str "FileCheck: " (first-error-line (->str (:stderr res)) path))])))))))
             vs (vec verdicts)]
         (cond
           (empty? vs) [id :unchecked "no FileCheck in the RUN line" ms]
           (some #(= :fail (first %)) vs) (into [id] (conj (first (filter #(= :fail (first %)) vs)) ms))
+          (some #(= :error (first %)) vs) (into [id] (conj (first (filter #(= :error (first %)) vs)) ms))
           (some #(= :refused (first %)) vs) (into [id] (conj (first (filter #(= :refused (first %)) vs)) ms))
           (some #(= :pass (first %)) vs) [id :pass "" ms]
           :else (into [id] (conj (first vs) ms)))))
@@ -325,7 +369,11 @@
                          :foreign-checks
                          (let [[of os ors] (sec (:other c))
                                otext (m/slurp-latin1 (str src-root "/" of))
-                               out (:out (tool/translate-chunk (subs text (second s) (nth s 2))))
+                               ;; a split-file test's first part (its first run's input), else the section's text
+                               src (if-let [pn (:part (first (filter :part rs)))]
+                                     (get (split-file-parts f text work) pn)
+                                     (subs text (second s) (nth s 2)))
+                               out (when src (:out (tool/translate-chunk src)))
                                path (str work "/controls/" (name (:id c)) ".mlir")
                                opts (:filecheck (first (filter :filecheck ors)))]
                            (.mkdirs (.getParentFile (File. path)))
