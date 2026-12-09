@@ -84,9 +84,11 @@ Q4; D6 measured at fd6ba1011, d651f058f merged) with this branch's changes (64 o
 
 | | read | eval | AOT | print |
 |---|---|---|---|---|
-| MLIR | 16,569 / 5 / 2 (992 n/a, not in the denominator) | 1,214 / 7 / 16 (2 n/a, not in the denominator) | 1,185 / 3 / 16 | 17,152 / 99 / 19 (538 n/a, not in the denominator) |
+| MLIR | 16,569 / 5 / 2 (992 n/a, not in the denominator) | 1,219 / 15 / 4 (2 n/a, not in the denominator) | 1,190 / 11 / 4 | 17,153 / 99 / 19 (537 n/a, not in the denominator) |
 
-At 8a4c9aaa3, before M5: read 16,254 / 5 / 122 (1,187 n/a), print 17,153 / 99 / 19 (537 n/a), eval and AOT as now. At cdb8790bd (S2's step): read 16,246 / 5 / 136 (1,181 n/a), eval 1,190 / 7 / 38 (2 n/a), AOT 1,161 / 3 / 38, print 17,158 / 100 /
+That is the row since `mlir2-row-3` (next's 60510e7a9, where the row landed, with `mlir2-1208`'s 063184d1c: P6, Q6b, N11 and the
+oracle re-record after M5). At e6f44a606, the head that landed: eval 1,214 / 7 / 16 (2 n/a), AOT 1,185 / 3 / 16, print 17,152 / 99 /
+19 (538 n/a), read as now. At 8a4c9aaa3, before M5: read 16,254 / 5 / 122 (1,187 n/a), print 17,153 / 99 / 19 (537 n/a), eval and AOT as now. At cdb8790bd (S2's step): read 16,246 / 5 / 136 (1,181 n/a), eval 1,190 / 7 / 38 (2 n/a), AOT 1,161 / 3 / 38, print 17,158 / 100 /
 19 (531 n/a). At fd6ba1011, before the rulings, the M3 and E1f records and N7: read 16,124 / 1,137 / 307, eval 1,072 / 7 / 46, AOT 589 / 3 / 41,
 print 17,192 / 555 / 22 (4 n/a). The n/a
 counts are D633-11 (a)'s: read's 534 `:expects-errors` (533 before M5, whose NVVM target attribute verifier rejects
@@ -451,7 +453,12 @@ expected-error each. D's `:expected-error` class, n/a since 633-D19 (a), covers 
 
 | crop | completeness | (without by design) | maturity | independence |
 |---|---|---|---|---|
-| MLIR | 99.0% | 99.3% | 91.7% | 100.0% |
+| MLIR | 99.1% | 99.8% | 100.0% | 100.0% |
+
+(On `mlir2-row-3`, 063184d1c merged: read 99.96%, eval 98.5%, AOT 98.8%, print 99.3%; without by design 99.99%, 99.7%, 99.7%, 99.9%.
+N11's `:pin-rejects` 7 and `:vl-below-svl` 1 are by design until N12. The row as landed, e6f44a606, read:)
+
+| MLIR (e6f44a606) | 99.0% | 99.3% | 91.7% | 100.0% |
 
 (At 8a4c9aaa3, before M5: 98.8% / 99.1%; at cdb8790bd, S2's step: 97.8% / 98.2%; at fd6ba1011, before the rulings: 94.2% / 96.8% /
 91.7% / 100.0%.)
@@ -473,9 +480,9 @@ expected-error each. D's `:expected-error` class, n/a since 633-D19 (a), covers 
     four (D633-13 (a)); 537 before M5.
   - **Not counted:** the oracle's two records, beside the print cell (DECISION 633-D17 (b)). Since E1i, canonical and generic each
     pass 5,980 of 7,523, and the other 1,543 are n/a (633-D19 (a)). At P5 the figures were canonical 5,899 and generic 5,714.
-- **Maturity 91.7%**: five items at 100% (the four cells recorded, every non-pass in a class, 10 of 10 check families with negative
-  controls, the REAP row, records without a host path) and the gate steps at 50%: they are in the GT9 fragment only, not spliced
-  (the item reaches 100% once the landing splices them, §7).
+- **Maturity 100%** since the landing on next (60510e7a9), where the steps are gated: six items at 100% (the four cells recorded,
+  every non-pass in a class, 10 of 10 check families with negative controls, the gate steps, the REAP row, records without a host
+  path). At e6f44a606 it was 91.7%: the gate steps were in the GT9 fragment only, not spliced, at 50%.
 - **Independence 100%**: the five stages each 1, the facts reviewed (§3), cross-checked with the fragment's steps' hosts (`:stage0`,
   `:go`: no toolchain host), 0 refuted, 0 unverified.
 
@@ -613,6 +620,26 @@ acc1a0752, M3 and E1f, merged into `mlir2-D-asm` and D7's classes committed ther
   (--record to keep them)": `diag-results.edn` at acc1a0752 was behind its code by 112 sections; 92848aa8b's records commit (the
   same code) re-recorded it to exactly this run (expects 1,933 / 133 / 3, valid 4,707 / 0), so the measurement stands for
   92848aa8b.
+
+**`mlir2-row-3` (2026-12-09)**, created from next's 60510e7a9 (the row landed: bd8258eb7 and `mlir2-row-2` e6f44a606), with
+`mlir2-1208`'s 063184d1c merged as a fast-forward (next merged into it, then P6, Q6b, N11 and the oracle re-record after M5). Logs
+are in `.tmp/row/r3*`.
+- `bin/reap` on the merge, before the re-record:
+  - eval 1,214 / 7 / 16 -> 1,219 / 15 / 4 (2 n/a) and AOT 1,185 / 3 / 16 -> 1,190 / 11 / 4. eval and eval --aot pass 624 runs
+    and not 15. N11 adds `:pin-rejects` 7 and `:vl-below-svl` 1, by design until N12; `:target-intrinsics` goes from 16 to 4.
+  - print 17,152 / 99 / 19 (538 n/a) -> 17,153 / 99 / 19 (537 n/a): P6's print-check passes 180 of 184, and its `:other-tools`
+    holds 1.
+  - read did not move.
+  - The beside oracle records: 5,981 pass and 1,542 n/a each.
+- `bin/gate-subsets crops --check` found `test/mlir/subsets.edn` stale, because the record has 296 files now. `bin/gate-subsets
+  crops` wrote it again: 104 of 296 (always 47, classed 15, essential 86). The other crops' subsets files, which also differ on
+  next, were put back.
+- MLIR's matrix cells and scores line were re-recorded: 0.9912 / 0.9980 / 1.0000 / 1.0000.
+- `bin/reap`: 64 of 64 cells, 0 problems. `crops-score --judge --strict`: 0 problems. crops-mlir: 0 problems. records, markers and
+  `gate-key-crops-test` are ok.
+- No change is outside MLIR's crop paths but `LICENSE.md`, `doc/` and `test/`, none of them in `gate_key` (`bin/arbace-go`'s
+  `gate_key` hashes the embedded sources, `go overlay jdk x509roots bin/lib test/java-fixtures tamago/goroot tools/godump`, less
+  the crops' paths). next's gate_key does not move.
 
 **M5 (2026-12-09)**, at d6f12a67a: the merge of `mlir2-1208`'s 7d8081b9b, which carries M5 and the coordinator's read-results
 re-record, in which `nvvm-target-invalid.mlir#1` is rejected at the read, expecting errors. Logs are in `.tmp/row/n12*`.
