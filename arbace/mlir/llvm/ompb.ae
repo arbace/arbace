@@ -136,7 +136,7 @@
   (let [e (or (get @by-name nm) (fail (str "the OpenMP runtime function " nm)))
         fty (fn-type e)]
     (if (some #(= nm (:name @%)) (:functions @l/*m*))
-      [(or (l/lookup-global nm) (ir/c-global 'ptr nm)) fty]
+      [(or (l/lookup-global nm) (l/fn-global nm)) fty]
       (do
         (when (l/lookup-global nm) (orefuse (str "the OpenMP runtime function " nm ", a global variable's name")))
         (let [params (mapv rt-type (:params e))
@@ -151,7 +151,7 @@
                          [["!callback" (l/md-tuple [(l/md-tuple [(l/md-const (ir/c-int 'i64 2)) (l/md-const (ir/c-int 'i64 -1))
                                                                  (l/md-const (ir/c-int 'i64 -1)) (l/md-const (ir/c-int 'i1 1))])])]]
                          [])}
-              v (ir/c-global 'ptr nm)]
+              v (l/fn-global nm)]
           (swap! l/*m* (fn [m] (-> m (update :functions conj (atom rec)) (assoc-in [:by-name nm] v))))
           [v fty])))))
 
@@ -887,7 +887,7 @@
                     :args args :blocks [] :personality (:personality @old)})]
       (when (:varargs @old) (orefuse "an OpenMP region of a variadic function"))
       ;; Function::Create appends the function; the arguments named after their inputs
-      (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name fname] (ir/c-global 'ptr fname)))))
+      (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name fname] (l/fn-global fname)))))
       (doseq [[a v] (map vector args scalars)]
         (when-let [n (l/value-name old (:id v))] (l/set-name! nf (:id a) n)))
       ;; emitFunctionBody
@@ -956,7 +956,7 @@
                          (doseq [[i v] (map-indexed vector structs)]
                            (let [g (struct-gep! stype sarg i (str "gep_" (or (l/value-name old (:id v)) "")))]
                              (store! v g)))
-                         (let [callee (ir/c-global 'ptr fname)
+                         (let [callee (l/fn-global fname)
                                fty (list 'fn 'void params)
                                ;; the call at the root's branch's location, else (fixupDebugInfoPostExtraction) line 0 of the old
                                ;; subprogram, when the old function has one
@@ -1058,7 +1058,7 @@
     (l/set-name! outer-fn (:id call-block) "omp_parallel")
     (binding [l/*fn* outer-fn]
       (cfg/with-ip [call-block (:id call)]
-        (let [args (cond-> [ident (ir/c-int 'i32 n-captured) (ir/c-global 'ptr (:name @nf))]
+        (let [args (cond-> [ident (ir/c-int 'i32 n-captured) (l/fn-global (:name @nf))]
                      if-cond (conj (let [w (long (ir/int-width (:t if-cond)))]
                                      (cond (= w 32) if-cond (< w 32) (l/cast! 'sext if-cond 'i32) :else (l/cast! 'trunc if-cond 'i32))))
                      true (into call-args)
@@ -1126,7 +1126,7 @@
         args [{:k :local :t 'i16 :id (Object.)} {:k :local :t 'i32 :id (Object.)}]
         w (atom {:kind :function :name nm :ret 'void :params ['i16 'i32] :varargs false :linkage :internal
                  :fn-attrs [] :param-attrs [(ir/attr-sort [:noundef :zeroext]) [:noundef]] :ret-attrs [] :args args :blocks []})]
-    (swap! l/*m* (fn [m] (-> m (update :functions conj w) (assoc-in [:by-name nm] (ir/c-global 'ptr nm)))))
+    (swap! l/*m* (fn [m] (-> m (update :functions conj w) (assoc-in [:by-name nm] (l/fn-global nm)))))
     (let [entry (cfg/create-block! w "entry" nil)]
       (binding [l/*fn* w l/*insert* entry l/*insert-before* nil]
         (let [addr (named-cast! 'addrspacecast (alloca! 'i32 "addr") 'ptr "addr.ascast")
@@ -1142,7 +1142,7 @@
                            g (l/emit! {:t 'ptr :name nil
                                        :form (fn [w] (list 'getelementptr :inbounds 'ptr (l/tv w p) (l/tv w (ir/c-int 'i64 0))))})]
                        (load! 'ptr g "structArg")))]
-            (l/call-value! (ir/c-global 'ptr (:name @nf)) (list 'fn 'void (:params @nf)) (cond-> [addr zero] sa (conj sa)) {})
+            (l/call-value! (l/fn-global (:name @nf)) (list 'fn 'void (:params @nf)) (cond-> [addr zero] sa (conj sa)) {})
             (cfg/emit-ret-void!)))))
     w))
 
@@ -1173,10 +1173,10 @@
           (let [c (if if-cond (int-cast! if-cond 'i32 true) (ir/c-int 'i32 1))
                 nt (if num-threads (int-cast! num-threads 'i32 false) (ir/c-int 'i32 -1))
                 wrapper (if (generic-kernel? outer-fn)
-                          (ir/c-global 'ptr (:name @(create-target-parallel-wrapper! nf)))
+                          (l/fn-global (:name @(create-target-parallel-wrapper! nf)))
                           (ir/c-null 'ptr))]
             (runtime-call! "__kmpc_parallel_60"
-                           [ident thread-id c nt (ir/c-int 'i32 -1) (ir/c-global 'ptr (:name @nf)) wrapper args
+                           [ident thread-id c nt (ir/c-int 'i32 -1) (l/fn-global (:name @nf)) wrapper args
                             (ir/c-int 'i64 n-captured) (ir/c-int 'i32 0)]
                            nil)))))
     ;; the local thread id's slot initialized from the outlined function's first argument
@@ -1980,7 +1980,7 @@
                   :distribute-for "__kmpc_distribute_for_static_loop_")
                 sfx)
         _ (runtime-function! nm)
-        args [ident (ir/c-global 'ptr (:name @nf)) arg tc]]
+        args [ident (l/fn-global (:name @nf)) arg tc]]
     (if (= loop-type :distribute)
       (do (cfg/restore-ip! [b (cfg/term-id b)])
           (runtime-call! nm (conj args (ir/c-int t 0) (ir/c-int 'i8 0)) nil))
@@ -2150,7 +2150,7 @@
         nf (atom {:kind :function :name nm :ret 'void :params params :varargs false :linkage :internal
                   :fn-attrs [] :param-attrs [[] []] :ret-attrs [] :args (vec (for [t params] {:k :local :t t :id (Object.)}))
                   :blocks [] :branches (java.util.IdentityHashMap.)})]
-    (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name nm] (ir/c-global 'ptr nm)))))
+    (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name nm] (l/fn-global nm)))))
     nf))
 
 (defn- populate-reduction-func!
@@ -2205,7 +2205,7 @@
         lock (critical-lock! ".reduction")
         ;; the control's broken rule :omp: nowait exchanged
         reduce (runtime-call! (if (not= (boolean nowait?) (boolean (ir/*broken* :omp))) "__kmpc_reduce_nowait" "__kmpc_reduce")
-                              [ident tid (ir/c-int 'i32 n) size red-array (ir/c-global 'ptr (:name @rfn)) lock] "reduce")
+                              [ident tid (ir/c-int 'i32 n) size red-array (l/fn-global (:name @rfn)) lock] "reduce")
         nonatomic (cfg/create-block! fnrec "reduce.switch.nonatomic" nil)
         atomic (cfg/create-block! fnrec "reduce.switch.atomic" nil)]
     (cfg/emit-switch! reduce cont [[(ir/c-int 'i32 1) nonatomic] [(ir/c-int 'i32 2) atomic]])
@@ -2881,7 +2881,7 @@
           sarg-rec (when sarg (cfg/record-of (cfg/block-containing outer-fn (:id sarg)) (:id sarg)))
           shareds-size (ir/c-int 'i64 (if sarg (ir/alloc-size (:t (:alloca sarg-rec))) 0))
           fname (:name @nf)
-          td (runtime-call! "__kmpc_omp_task_alloc" [ident tid flags task-size shareds-size (ir/c-global 'ptr fname)] nil)]
+          td (runtime-call! "__kmpc_omp_task_alloc" [ident tid flags task-size shareds-size (l/fn-global fname)] nil)]
       (when affinity
         (runtime-call! "__kmpc_omp_reg_task_with_affinity" [ident tid td (:count affinity) (:info affinity)] nil))
       (when event
@@ -2910,7 +2910,7 @@
               (runtime-call! "__kmpc_omp_wait_deps" [ident tid n-deps dep-arr (ir/c-int 'i32 0) (ir/c-null 'ptr)] nil))
             (runtime-call! "__kmpc_omp_task_begin_if0" [ident tid td] nil)
             (binding [l/*cur-loc* nil]
-              (l/call-value! (ir/c-global 'ptr fname) (list 'fn 'void (:params @nf)) (if shareds? [tid td] [tid]) {}))
+              (l/call-value! (l/fn-global fname) (list 'fn 'void (:params @nf)) (if shareds? [tid td] [tid]) {}))
             (runtime-call! "__kmpc_omp_task_complete_if0" [ident tid td] nil)
             (cfg/restore-ip! then-ip)))
         (if dep-arr
@@ -2989,7 +2989,7 @@
       (cfg/with-ip [(cfg/block-containing outer-fn (:id call)) (:id call)]
         (runtime-call! "__kmpc_fork_teams"
                        ;; the control's broken rule :omp: the shared arguments counted with the thread ids' one
-                       (cond-> [ident (ir/c-int 'i32 (- (count call-args) (if (ir/*broken* :omp) 1 2))) (ir/c-global 'ptr (:name @nf))]
+                       (cond-> [ident (ir/c-int 'i32 (- (count call-args) (if (ir/*broken* :omp) 1 2))) (l/fn-global (:name @nf))]
                          shared? (conj (nth call-args 2)))
                        nil)))
     (doseq [v (reverse (conj to-be-deleted call))]
@@ -3232,7 +3232,7 @@
         nf (atom {:kind :function :name nm :ret 'void :params params :varargs false :linkage :internal
                   :fn-attrs (vec fn-attrs) :param-attrs (vec (repeat (count params) [])) :ret-attrs []
                   :args (vec (for [t params] {:k :local :t t :id (Object.)})) :blocks [] :branches (java.util.IdentityHashMap.)})]
-    (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name nm] (ir/c-global 'ptr nm)))))
+    (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name nm] (l/fn-global nm)))))
     (doseq [[a n] (map vector (:args @nf) arg-names)] (l/set-name! nf (:id a) n))
     (cfg/create-block! nf "entry" nil)
     nf))
@@ -3311,7 +3311,7 @@
               after (dup-cb [entry (cfg/first-id entry)] (cfg/ip) dptr sptr)]
           (cfg/restore-ip! after)
           (cfg/emit-ret-void!)))
-      (ir/c-global 'ptr (:name @nf)))))
+      (l/fn-global (:name @nf)))))
 
 (defn- taskloop-post-outline!
   "createTaskloop's post-outline callback: at the extractor's call block's start the bounds cast to i64 (lb64, ub64, step64);
@@ -3345,7 +3345,7 @@
                 sarg-rec (cfg/record-of (cfg/block-containing outer-fn (:id sarg)) (:id sarg))
                 _ (when-not (alloca-info sarg-rec) (fail "createTaskloop: the argument struct not an alloca"))
                 shareds-size (ir/c-int 'i64 (ir/alloc-size (:t (:alloca sarg-rec))))
-                td (runtime-call-plain! "__kmpc_omp_task_alloc" [ident tid flags task-size shareds-size (ir/c-global 'ptr (:name @nf))] nil)
+                td (runtime-call-plain! "__kmpc_omp_task_alloc" [ident tid flags task-size shareds-size (l/fn-global (:name @nf))] nil)
                 al (pointer-alignment outer-fn (inst-index outer-fn) td)
                 ts (load! 'ptr td nil)
                 _ (l/call-intrinsic! "memcpy" 'void [ts sarg shareds-size (ir/c-int 'i1 0)]
@@ -4063,7 +4063,12 @@
         entry l/*insert*
         ;; the kernel environment's exec mode, as getTargetKernelExecMode reads it back
         _ (swap! nf assoc :omp-exec-mode mode)
-        call (runtime-call! "__kmpc_target_init" [kenv (peek (:args @nf))] nil)
+        ;; the launch environment, the kernel's last argument, cast to KernelLaunchEnvironmentPtr when it is not one
+        ;; (CreateAddrSpaceCast)
+        lenv (let [a (peek (:args @nf))
+                   pt (second (:params (some #(when (= "__kmpc_target_init" (:name @%)) @%) (:functions @l/*m*))))]
+               (if (= (:t a) pt) a (l/cast! 'addrspacecast a pt)))
+        call (runtime-call! "__kmpc_target_init" [kenv lenv] nil)
         c (icmp! "eq" call (ir/c-int 'i32 -1) "exec_user_code")
         uce (cfg/create-block! nf "user_code.entry" (cfg/next-block nf entry))
         we (cfg/create-block! nf "worker.exit" nil)]
@@ -4108,7 +4113,7 @@
                   :fn-attrs (string-fn-attrs parent #{"target-cpu" "target-features"})
                   :param-attrs (vec (repeat (count params) [])) :ret-attrs [] :args args :blocks []
                   :branches (java.util.IdentityHashMap.)})]
-    (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name nm] (ir/c-global 'ptr nm)))))
+    (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name nm] (l/fn-global nm)))))
     (when device?
       (emit-used! "llvm.compiler.used" [(emit-kernel-execution-mode! nm (:exec-flags default-attrs))]))
     (let [entry (cfg/create-block! nf "entry" nil)]
@@ -4242,7 +4247,7 @@
                (register-target-region! entry-info (:name @nf) (:name g) 0)
                g))
         fallback! (fn []
-                    (l/call-value! (ir/c-global 'ptr (:name @nf)) (list 'fn 'void (:params @nf))
+                    (l/call-value! (l/fn-global (:name @nf)) (list 'fn 'void (:params @nf))
                                    (conj (vec inputs) (ir/c-null 'ptr)) {}))
         info (new-target-data-info false true)
         ;; RequiresOuterTargetTask
@@ -4420,14 +4425,14 @@
         sarg-rec (when sarg (cfg/record-of (cfg/block-containing outer-fn (:id sarg)) (:id sarg)))
         struct-t (when sarg (or (:t (:alloca sarg-rec)) (fail "the shareds' argument is not an alloca")))
         struct-size (when struct-t (ir/alloc-size struct-t))
-        pf (emit-target-task-proxy-fn! (ir/c-global 'ptr (:name @nf)) (:params @nf) privates-t twp task-t n struct-t struct-size)]
+        pf (emit-target-task-proxy-fn! (l/fn-global (:name @nf)) (:params @nf) privates-t twp task-t n struct-t struct-size)]
     (binding [l/*fn* outer-fn]
       (cfg/restore-ip! [call-block (:id call)])
       (let [ident (ident! (srcloc!) 0 0)
             tid (thread-id! ident)
             task-size (ir/c-int 'i64 (quot (+ (long (ir/size-in-bits twp)) 7) 8))
             shareds-size (ir/c-int 'i64 (if struct-size struct-size 0))
-            pfv (ir/c-global 'ptr (:name @pf))
+            pfv (l/fn-global (:name @pf))
             td (if needs-target-task?
                  (runtime-call! "__kmpc_omp_target_task_alloc" [ident tid (ir/c-int 'i32 0) task-size shareds-size pfv device-id] nil)
                  (runtime-call! "__kmpc_omp_task_alloc" [ident tid (ir/c-int 'i32 0) task-size shareds-size pfv] nil))]
@@ -4604,7 +4609,7 @@
               (emit-block! done "omp.done" true)
               (cfg/emit-ret-void!))))))
     (cfg/restore-ip! saved)
-    (ir/c-global 'ptr (:name @nf))))
+    (l/fn-global (:name @nf))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Reductions on a GPU (createReductionsGPU and its helpers, OMPIRBuilder.cpp:3102-4891)
@@ -4843,7 +4848,7 @@
 (defn- call-reduce-fn!
   "createRuntimeFunctionCall(ReduceFn, {a, b}) with the nounwind function attribute."
   [rfn a b]
-  (l/call-value! (ir/c-global 'ptr (:name @rfn)) '(fn void [ptr ptr]) [a b] {:fn-attrs [:nounwind]}))
+  (l/call-value! (l/fn-global (:name @rfn)) '(fn void [ptr ptr]) [a b] {:fn-attrs [:nounwind]}))
 
 (defn- emit-shuffle-and-reduce-fn!
   "emitShuffleAndReduceFunction: _omp_reduction_shuffle_and_reduce_func(ptr, i16, i16, i16) (noundef, the i16s signext): its
@@ -5134,8 +5139,8 @@
               (store! (ptr-cast! pv pty nil) ep)))
         sar (emit-shuffle-and-reduce-fn! infos rfn fattrs byref)
         wc (emit-inter-warp-copy-fn! infos fattrs byref)
-        sar-v (ir/c-global 'ptr (:name @sar))
-        wc-v (ir/c-global 'ptr (:name @wc))
+        sar-v (l/fn-global (:name @sar))
+        wc-v (l/fn-global (:name @wc))
         rl (ptr-cast! rl-cast pty nil)
         types (vec (for [[i ri] (map-indexed vector infos)] (if (nth byref i) (byref-elem-type ri) (:et ri))))
         data-size (ir/c-int 'i64 (* (long (reduce max 0 (map ir/store-size types))) n))
@@ -5162,11 +5167,11 @@
                       (store! entry slot)))
                 s-cb (ptr-cast! scratch 'ptr nil)
                 rl-cb (ptr-cast! rl 'ptr nil)
-                copy! (fn [f] (l/call-value! (ir/c-global 'ptr (:name @f)) '(fn void [ptr i32 ptr]) [s-cb (ir/c-int 'i32 0) rl-cb] {}))
+                copy! (fn [f] (l/call-value! (l/fn-global (:name @f)) '(fn void [ptr i32 ptr]) [s-cb (ir/c-int 'i32 0) rl-cb] {}))
                 _ (copy! ltgc)
                 r (runtime-call! "__kmpc_gpu_xteam_reduce_nowait"
-                                 [ident rt-rl sar-v wc-v (ir/c-global 'ptr (:name @ltgc)) (ir/c-global 'ptr (:name @gtlc))
-                                  (ir/c-global 'ptr (:name @gtlr))] nil)]
+                                 [ident rt-rl sar-v wc-v (l/fn-global (:name @ltgc)) (l/fn-global (:name @gtlc))
+                                  (l/fn-global (:name @gtlr))] nil)]
             [r #(copy! gtlc)]))
         exit-b (l/new-block)
         then-b (l/new-block)]

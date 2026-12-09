@@ -179,6 +179,13 @@
 
 (defn- gv-ptr [as] (if (zero? (long as)) 'ptr (list 'ptr as)))
 
+(defn fn-ptr-type
+  "A function's pointer type: Function::Create puts every function in the data layout's program address space."
+  []
+  (gv-ptr (long (:program-as ir/*dl* 0))))
+
+(defn fn-global "A function's constant pointer by name (fn-ptr-type)." [nm] (ir/c-global (fn-ptr-type) nm))
+
 (defn lookup-global
   "A global value (function, variable, alias, ifunc) by name, as a constant pointer."
   [nm]
@@ -1239,7 +1246,7 @@
             rec {:kind :function :name fname :ret ret :params params :varargs var? :linkage :external
                  :fn-attrs (:fn as) :param-attrs (:params as) :ret-attrs (:ret as)
                  :args (vec (for [t params] {:k :local :t t :id (Object.)}))}
-            v (ir/c-global 'ptr fname)]
+            v (fn-global fname)]
         (swap! *m* (fn [m] (-> m (update :functions conj (atom rec)) (assoc-in [:by-name fname] v))))
         v))))
 
@@ -1303,7 +1310,7 @@
     :else (let [rec {:kind :function :name fname :ret ret :params (vec params) :varargs false :linkage :external
                      :fn-attrs [] :param-attrs [] :ret-attrs []
                      :args (vec (for [t params] {:k :local :t t :id (Object.)}))}
-                v (ir/c-global 'ptr fname)]
+                v (fn-global fname)]
             (swap! *m* (fn [m] (-> m (update :functions conj (atom rec)) (assoc-in [:by-name fname] v))))
             v)))
 
@@ -1345,7 +1352,7 @@
         rec (merge {:kind :function :name fname :ret 'void :params [] :varargs false :linkage linkage
                     :fn-attrs [] :param-attrs [] :ret-attrs [] :args [] :blocks [blk]}
                    opts)
-        v (ir/c-global 'ptr fname)]
+        v (fn-global fname)]
     (swap! *m* (fn [m] (-> m (update :functions conj (atom rec)) (assoc-in [:by-name fname] v))))
     [v blk]))
 
@@ -2362,8 +2369,7 @@
       (if-let [am (when (dialect-namespaces d) (dialect-fn d "amend-module!"))]
         (am (name k) (get mattrs k) mattrs)
         (refuse (str "the dialect attribute " (name k))))))
-  ;; Function::Create puts every function in the data layout's program address space
-  (when-not (zero? (long (:program-as ir/*dl*))) (refuse (str "functions in the program address space " (:program-as ir/*dl*))))
+  ;; Function::Create puts every function in the data layout's program address space: fn-ptr-type, the writer's addrspace(N)
   nil)
 
 (defn- module-named-md!
@@ -2487,7 +2493,7 @@
                                                                                :var {:vt (:t g) :extern-weak (= :extern_weak (:linkage g))})]))
                                    (into {} (for [a aliases*] [(:name a) (ir/c-global (gv-ptr (:as a)) (:name a))]))
                                    (into {} (for [i ifuncs] [(:name i) (ir/c-global (gv-ptr (:as i)) (:name i))]))
-                                   (into {} (for [f fns] [(:name @f) (ir/c-global 'ptr (:name @f))]))))
+                                   (into {} (for [f fns] [(:name @f) (fn-global (:name @f))]))))
             ;; createIdentMetadata, createCommandlineMetadata, createDependentLibrariesMetadata
             (module-named-md! mattrs)
             ;; the globals' initializers
@@ -2508,6 +2514,8 @@
             ;; llvm.mlir.global_ctors and global_dtors: appendToGlobalCtors/Dtors (ModuleUtils.cpp's appendToGlobalArray), each
             ;; entry erasing the array's global and appending a new one with the entry added; an empty list a zero array
             (doseq [o body :let [n (op-name o)] :when (#{"llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n)]
+              (when-not (= 'ptr (fn-ptr-type))
+                (refuse (str n " in the program address space " (:program-as ir/*dl*) " (appendToGlobalArray's entry type)")))
               (let [ctor? (= n "llvm.mlir.global_ctors")
                     gname (if ctor? "llvm.global_ctors" "llvm.global_dtors")
                     syms (resolve-alias (attr o (if ctor? :ctors :dtors)))
