@@ -133,8 +133,9 @@ of either is unregistered, `registered-dialect?` (a dialect resource section, an
 unknown`, Parser.cpp:2844-2850: IR/invalid-file-metadata.mlir#8-#10 both reject at 6:5), and the case's
 `-allow-unregistered-dialect` is the reader's: without it a generic op of a dialect mlir-opt does not register is refused at the
 token after its name, as Parser.cpp:1541-1553 refuses it (`operation being parsed with an unregistered dialect. If this is
-intended, please use -allow-unregistered-dialect with the MLIR tool used`; `arbace.repr.mlir.generic/*allow-unregistered*`, bound
-by `our-print` from the case's flags). The 17 VCIX sections (Target/LLVMIR/vcix-rv32.mlir, written for mlir-translate) and
+intended, please use -allow-unregistered-dialect with the MLIR tool used`; since P7 `arbace.repr.mlir.builtin/*allow-unregistered-dialect*`,
+the reader's one flag as MLIRContext has one, which also makes OpaqueAttr::verify and OpaqueType::verify refuse an unregistered
+dialect's symbol; P5's `arbace.repr.mlir.generic/*allow-unregistered*` before, bound by `our-print` from the case's flags). The 17 VCIX sections (Target/LLVMIR/vcix-rv32.mlir, written for mlir-translate) and
 IR/invalid-unregistered.mlir#0 now pass in both judges as both rejecting, at mlir-opt's line and column.
 
 **The IR mlir-opt holds** (queue 633, E1i; doc/mlir/OPS-E1.md, "E1i", DECISION 633-E1-34): both judges print, not the reader's

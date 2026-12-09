@@ -14,6 +14,7 @@
   (:require [arbace.string :as str]
             [arbace.repr.mlir :as m]
             [arbace.repr.mlir.generic :as g]
+            [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.print :as pr]
             [arbace.repr.mlir.affine :as af]
@@ -41,9 +42,10 @@
   attributes aliased), :alias-uniquing (an alias key's integers as held), :segment-sizes (no zero operandSegmentSizes),
   :int-elements and :dense-typed (dense literals as written), :null-operands (IR with a null operand printed as read); queue 633,
   P6 (standalone-text, the bytecode writer's textual fallback): :standalone-raw (the forms printed as read), :dense-splat (a dense
-  literal of one value kept whole, norm-dense and dense-text), :distinct-ids (the forms' distinct ids, not DistinctState's);
-  queue 633, L10 (add-locs, the bytecode judge's controls): :first-result-loc (an op at its first result's token, not its
-  name's), :no-built-locs (linalg's built regions at their parent's location). Empty but in the controls."
+  literal of one value kept whole, norm-dense and dense-text), :distinct-ids (the forms' distinct ids, not DistinctState's); P7
+  (mlir-opt's --irdl-file): :irdl-unloaded (the option taken, its file not loaded); queue 633, L10 (add-locs, the bytecode
+  judge's controls): :first-result-loc (an op at its first result's token, not its name's), :no-built-locs (linalg's built
+  regions at their parent's location). Empty but in the controls."
   #{})
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1523,9 +1525,12 @@
             implicit? (and top (not (some #(identical? top %) forms)))]
         (if (nil? top)
           {:error {:line 1 :col 1 :msg "source must contain a single top-level operation, found: more"}}
-          (let [[top opts] (unverified top opts)
-                top (norm-op (if (:debuginfo? opts) (add-locs top buffer text implicit?) (strip-locs top)))]
-            {:out (str (print-top top opts) "\n")}))))))
+          ;; queue 633, P7: the verifier's part for the ops of the dynamic dialects (--irdl-file, arbace.repr.mlir.irdl)
+          (if-let [[d] (when b/*dynamic-dialects* ((requiring-resolve 'arbace.repr.mlir.irdl/verify-ops) [top]))]
+            (let [[line col] (line-col text (:pos d))] {:error {:line line :col col :msg (:message d)}})
+            (let [[top opts] (unverified top opts)
+                  top (norm-op (if (:debuginfo? opts) (add-locs top buffer text implicit?) (strip-locs top)))]
+              {:out (str (print-top top opts) "\n")})))))))
 
 (defn- null-operands
   "-mlir-very-unsafe-disable-verifier-on-parsing's IR (queue 633, P5): an operand that names no value of the regions around
@@ -1660,6 +1665,9 @@
           (recur (next as) (assoc opts :bc-version (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
           (re-matches #"--?emit-bytecode-producer=.*" a)
           (recur (next as) (assoc opts :bc-producer (unquote-arg (subs a (inc (.indexOf a "="))))) input output)
+          ;; queue 633, P7: MlirOptMain.cpp:109-112's irdl-file (cl::opt: `=VALUE` or the next argument)
+          (re-matches #"--?irdl-file=.*" a) (recur (next as) (assoc opts :irdl-file (subs a (inc (.indexOf a "=")))) input output)
+          (and (#{"-irdl-file" "--irdl-file"} a) (next as)) (recur (nnext as) (assoc opts :irdl-file (second as)) input output)
           (re-matches #"--?mlir-elide-elementsattrs-if-larger=[0-9]+" a)
           (recur (next as) (assoc opts :elide-elements (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
           (= a "-o") (recur (nnext as) opts input (second as))
@@ -1678,6 +1686,17 @@
         read-file (requiring-resolve 'arbace.mlir.lit.shell/read-file)
         write-file (requiring-resolve 'arbace.mlir.lit.shell/write-file!)]
     (when refused (refuse (str "mlir-opt's option " refused)))
+    ;; queue 633, P7: --irdl-file's dialects loaded before the input is read (MlirOptMain.cpp:667-668, loadIRDLDialects;
+    ;; arbace.repr.mlir.irdl), a failure mlir-opt's (its diagnostic in the IRDL file, exit 1); the context's
+    ;; allowUnregisteredDialects from -allow-unregistered-dialect (:669), the reader's one flag
+    (let [irdl (when (and (:irdl-file opts) (not (contains? *broken* :irdl-unloaded)))
+                 ((requiring-resolve 'arbace.repr.mlir.irdl/load-text) (latin1 (read-file (abs (:cwd ctx) (:irdl-file opts))))))]
+     (if-let [e (:error irdl)]
+      (let [^String t (latin1 (read-file (abs (:cwd ctx) (:irdl-file opts))))
+            [line col] (line-col t (long (or (:at e) 0)))]
+        {:exit 1 :stdout (byte-array 0) :stderr (->latin1 (str (:irdl-file opts) ":" line ":" col ": error: " (:msg e) "\n"))})
+     (binding [b/*dynamic-dialects* (:dialects irdl)
+               b/*allow-unregistered-dialect* (boolean (:allow opts))]
     (let [^bytes in (if (= input "-") (or (:stdin ctx) (byte-array 0)) (read-file (abs (:cwd ctx) input)))
           text (latin1 in)
           name (if (= input "-") "<stdin>" input)
@@ -1721,4 +1740,4 @@
         (if (and output (not= output "-"))
           (do (write-file (abs (:cwd ctx) output) o false)
               {:exit (if @failed 1 0) :stdout (byte-array 0) :stderr (->latin1 (.toString err))})
-          {:exit (if @failed 1 0) :stdout o :stderr (->latin1 (.toString err))})))))
+          {:exit (if @failed 1 0) :stdout o :stderr (->latin1 (.toString err))}))))))))

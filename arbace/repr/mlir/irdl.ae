@@ -1,0 +1,555 @@
+(ns arbace.repr.mlir.irdl
+  "mlir-opt's --irdl-file (queue 633, P7): the dialects an IRDL file defines, loaded and checked as MLIR loads and checks
+  them, at llvmorg-23.1.5:
+
+  - mlir/lib/Tools/mlir-opt/MlirOptMain.cpp:390-417, loadIRDLDialects: the file read, then irdl::loadDialects;
+  - mlir/lib/Dialect/IRDL/IRDLLoading.cpp: loadDialects (the any_of check, the dialects, the types' and attributes'
+    verifiers, the operations' verifiers: createVerifier, irdlOpVerifier, irdlRegionVerifier, getSegmentSizes);
+  - mlir/lib/Dialect/IRDL/IR/IRDLOps.cpp: each constraint op's getVerifier, and IRDLSymbols.cpp's lookupSymbolNearDialect;
+  - mlir/lib/Dialect/IRDL/IRDLVerifiers.cpp: ConstraintVerifier and the constraints (is, base, parametric, any, any_of,
+    all_of, the region constraint);
+  - mlir/lib/IR/ExtensibleDialect.cpp: a dynamic dialect's types and attributes, typeOrAttrParser and typeOrAttrPrinter,
+    DynamicDialect::parseType and parseAttribute.
+
+  The registry `load-dialects` gives is what arbace.repr.mlir.builtin/*dynamic-dialects* holds while a run reads: a dynamic
+  dialect counts as registered (its generic ops read without -allow-unregistered-dialect, its symbols are parsed by
+  parse-symbol, not kept opaque), and `verify-ops` is the verifier's part for the ops of those dialects (the IRDL
+  verifier of a defined op, Verifier.cpp's rule for an op the dialect does not define). A dynamic type or attribute is
+  held as the opaque form of its print (DynamicType::print: the name, then typeOrAttrPrinter's parameters, each printed
+  as Attribute::print prints it), so that the printers print it as MLIR does."
+  (:require [arbace.string :as str]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.generic :as g]
+            [arbace.repr.mlir.asmprinter :as ap]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *broken*
+  "The negative controls' knob (queue 633, P7): :irdl-no-verify, no dynamic type, attribute or op is verified (their
+  constraints taken as holding); :loc-results, an op with results located at its first result (not its name's token)."
+  #{})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; forms
+
+(defn- op-form? [x] (and (seq? x) (= 'op (first x))))
+(defn- op-name ^String [o] (str (nth o 2)))
+(defn- op-opts [o] (apply hash-map (drop 4 o)))
+(defn- inherent [o] (let [m (op-opts o)] (merge (:attrs m) (:props m))))
+(defn- op-regions [o] (:regions (op-opts o)))
+(defn- block-ops [blk] (filter op-form? (drop 3 blk)))
+(defn- body-ops [o] (when-let [r (first (op-regions o))] (mapcat block-ops (rest r))))
+(defn- result-name [o] (first (nth o 1)))
+
+(defn- walk-post
+  "Operation::walk's default order (post-order): `f` on each op of `ops` and their nested ops, the nested first."
+  [ops f]
+  (doseq [o ops]
+    (doseq [r (op-regions o) blk (rest r)] (walk-post (block-ops blk) f))
+    (f o)))
+
+(defn- a-str
+  "An attribute in a diagnostic (Diagnostic << Attribute: Attribute::print, no alias)."
+  ^String [a]
+  (ap/standalone-text :attr a))
+
+(defn- same-attr? [a b] (= (ap/norm-attr a) (ap/norm-attr b)))
+
+(defn- op-loc
+  "An op's location: its name's token, never its results' (AsmParser/Parser.cpp:1529 parseGenericOperation's srcLocation,
+  :2085 and :2181 parseCustomOperation's opLoc), the reader's :mlir/at."
+  ^long [o]
+  (let [at (long (or (:mlir/at (meta o)) 0))]
+    (if (contains? *broken* :loc-results) (reduce min at (keep #(:mlir/at (meta %)) (nth o 1))) at)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; dynamic symbols and the abstract names of types and attributes
+
+(defn- dyn-def
+  "The dynamic type or attribute definition of an opaque form whose dialect is dynamic (its data's name), or nil."
+  [form]
+  (when-let [reg b/*dynamic-dialects*]
+    (let [[h d data] form]
+      (when-let [dd (get reg d)]
+        (let [^String data data i (.indexOf data "<") nm (if (neg? i) data (subs data 0 i))]
+          (get (if (= h 'opaque-type) (:types dd) (:attrs dd)) nm))))))
+
+(def ^:private type-heads '#{complex tuple vector tensor memref fn type-alias opaque-type dialect-type})
+
+(defn type-form?
+  "Whether the attribute form `a` is a TypeAttr (a type in an attribute's place)."
+  [a]
+  (or (and (symbol? a) (not= a 'unit)) (and (seq? a) (contains? type-heads (first a)))))
+
+(defn type-name
+  "Type::getAbstractType().getName() of the type form `t`: builtin's `builtin.MNEMONIC` (BuiltinTypes.td), a dialect
+  type's `DIALECT.MNEMONIC`, a dynamic type's `DIALECT.NAME`."
+  ^String [t]
+  (if (symbol? t)
+    (let [n (name t)]
+      (cond (re-matches #"[su]?i[0-9]+" n) "builtin.integer"
+            :else (str "builtin." n)))
+    (case (first t)
+      complex "builtin.complex"
+      tuple "builtin.tuple"
+      vector "builtin.vector"
+      tensor (if (= '* (second t)) "builtin.unranked_tensor" "builtin.tensor")
+      memref (if (= '* (second t)) "builtin.unranked_memref" "builtin.memref")
+      fn "builtin.function"
+      opaque-type (if-let [d (dyn-def t)] (str (second t) "." (:name d)) "builtin.opaque")
+      dialect-type (str (second t) "." (nth t 2))
+      (str (first t)))))
+
+(defn attr-name
+  "Attribute::getAbstractAttribute().getName() of the attribute form `a` (BuiltinAttributes.td's mnemonics)."
+  ^String [a]
+  (cond (string? a) "builtin.string"
+        (or (true? a) (false? a)) "builtin.integer"
+        (= a 'unit) "builtin.unit"
+        (type-form? a) "builtin.type"
+        (vector? a) "builtin.array"
+        (map? a) "builtin.dictionary"
+        :else
+        (case (first a)
+          int "builtin.integer"
+          float "builtin.float"
+          str "builtin.string"
+          dense (if (string? (second a)) "builtin.dense_string_elements" "builtin.dense_typed_elements")
+          dense-typed "builtin.dense_typed_elements"
+          dense-resource "builtin.dense_resource_elements"
+          sparse "builtin.sparse_elements"
+          array "builtin.dense_array"
+          affine-map "builtin.affine_map"
+          affine-set "builtin.integer_set"
+          strided "builtin.strided_layout"
+          distinct "builtin.distinct"
+          sym "builtin.symbol_ref"
+          opaque-attr (if-let [d (dyn-def a)] (str (second a) "." (:name d)) "builtin.opaque")
+          dialect-attr (str (second a) "." (nth a 2))
+          (str "builtin." (first a)))))
+
+(def ^:private builtin-types
+  "BuiltinTypes.td's mnemonics at llvmorg-23.1.5 (AbstractType::lookup of `builtin.NAME`)."
+  #{"complex" "f8E5M2" "f8E4M3" "f8E4M3FN" "f8E5M2FNUZ" "f8E4M3FNUZ" "f8E4M3B11FNUZ" "f8E3M4" "f4E2M1FN" "f6E2M3FN"
+    "f6E3M2FN" "f8E8M0FNU" "bf16" "f16" "tf32" "f32" "f64" "f80" "f128" "function" "graph" "index" "integer" "memref"
+    "none" "opaque" "tensor" "token" "tuple" "unranked_memref" "unranked_tensor" "vector"})
+
+(def ^:private builtin-attrs
+  "BuiltinAttributes.td's and BuiltinLocationAttributes.td's mnemonics at llvmorg-23.1.5."
+  #{"affine_map" "array" "dense_array" "dense_typed_elements" "dense_string_elements" "dense_resource_elements"
+    "dictionary" "float" "integer" "integer_set" "opaque" "sparse_elements" "strided_layout" "string" "symbol_ref"
+    "type" "unit" "distinct"})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the constraints (IRDLVerifiers.cpp)
+
+(defn- f* [f cs] (apply f (map first cs)))
+
+(defn- all-ok?
+  "`f` over the colls' elements in step, one call at a time (no chunked seq), stopping at the first falsey: MLIR's
+  `if (failed(...)) return failure();` loops."
+  [f & colls]
+  (loop [cs (mapv seq colls)]
+    (cond (some nil? cs) true
+          (f* f cs) (recur (mapv next cs))
+          :else false)))
+
+(defn- verifier-ctx
+  "A ConstraintVerifier over the constraints `cs`: each variable's assigned attribute, none yet."
+  [cs]
+  {:cs cs :assigned (object-array (count cs))})
+
+(declare verify-var parse-data-params)
+
+(defn- check
+  "Constraint::verify of the constraint `c` over `attr`; `emit` (fn [msg] -> false) or nil. true when it holds."
+  [ctx emit attr c]
+  (let [fail (fn [msg] (if emit (emit msg) false))]
+    (case (:kind c)
+      :any true
+      :is (or (same-attr? attr (:expected c))
+              (fail (str "expected '" (a-str (:expected c)) "' but got '" (a-str attr) "'")))
+      :base-attr (or (= (attr-name attr) (:name c))
+                     (fail (str "expected base attribute '" (:name c) "' but got '" (attr-name attr) "'")))
+      :base-type (if-not (type-form? attr)
+                   (fail (str "expected type, got attribute '" (a-str attr)))
+                   (or (= (type-name attr) (:name c))
+                       (fail (str "expected base type '" (:name c) "' but got '" (type-name attr) "'"))))
+      (:dyn-attr :dyn-type)
+      (let [type? (= :dyn-type (:kind c))
+            d (:dialect c) n (:name c)]
+        (cond
+          (and type? (not (type-form? attr))) (fail (str "expected type, got attribute '" (a-str attr)))
+          (not (and (seq? attr) (= (if type? 'opaque-type 'opaque-attr) (first attr)) (= d (second attr))
+                    (= n (:name (dyn-def attr)))))
+          ;; DynParametricAttrConstraint names the attribute NAME.DIALECT, DynParametricTypeConstraint DIALECT.NAME
+          (fail (if type?
+                  (str "expected base type '" d "." n "' but got '" (a-str attr) "'")
+                  (str "expected base attribute '" n "." d "' but got '" (a-str attr) "'")))
+          :else
+          (let [params (or (::params (meta attr)) (second (parse-data-params attr)))]
+            (if (not= (count params) (count (:args c)))
+              (fail (str "attribute '" d "." n "' expects " (count params) " parameters but got " (count (:args c))))
+              (all-ok? (fn [p i] (verify-var ctx emit p i)) params (:args c))))))
+      :any-of (or (boolean (some #(verify-var ctx nil attr %) (:args c)))
+                  (fail (str "'" (a-str attr) "' does not satisfy the constraint")))
+      :all-of (all-ok? #(verify-var ctx emit attr %) (:args c)))))
+
+(defn- verify-var
+  "ConstraintVerifier::verify (IRDLVerifiers.cpp:22-43): the variable `v` already assigned must be the same attribute,
+  else its constraint holds and assigns it."
+  [ctx emit attr ^long v]
+  (let [^objects as (:assigned ctx)]
+    (if-let [x (aget as v)]
+      (or (same-attr? attr x)
+          (if emit (emit (str "expected '" (a-str x) "' but got '" (a-str attr) "'")) false))
+      (let [ok (check ctx emit attr (nth (:cs ctx) v))]
+        (when ok (aset as v attr))
+        (boolean ok)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; dynamic types and attributes (ExtensibleDialect.cpp)
+
+(defn- type-or-attr-params
+  "typeOrAttrParser (ExtensibleDialect.cpp:25-45): `(<>)?` or `<attr (, attr)*>`."
+  [st]
+  (if (or (not (l/consume-if! st :less)) (l/consume-if! st :greater))
+    []
+    (loop [ps [(b/parse-attr st)]]
+      (if (l/consume-if! st :greater)
+        ps
+        (do (l/expect! st :comma "expected ','")
+            (recur (conj ps (b/parse-attr st))))))))
+
+(defn- params-text
+  "typeOrAttrPrinter (ExtensibleDialect.cpp:47-53): `<` the parameters printed `, `-separated `>`, nothing for none."
+  ^String [params]
+  (if (empty? params) "" (str "<" (str/join ", " (map a-str params)) ">")))
+
+(defn- parse-data-params
+  "The name and parameters of a dynamic symbol's opaque form, its data read again ([name params])."
+  [form]
+  (let [^String data (nth form 2)
+        st (l/state data)
+        nm (l/spelling st)]
+    (l/consume! st)
+    [nm (type-or-attr-params st)]))
+
+(defn- verify-params
+  "irdlAttrOrTypeVerifier (IRDLLoading.cpp:26-41) of a type or attribute definition over `params`: nil, or the first
+  message emitted."
+  [def params]
+  (when-not (contains? *broken* :irdl-no-verify)
+    (let [msgs (atom [])
+          emit (fn [m] (swap! msgs conj m) false)]
+      (if (not= (count params) (count (:params def)))
+        (str "expected " (count (:params def)) " type arguments, but had " (count params))
+        (let [ctx (verifier-ctx (:cs def))]
+          (when-not (all-ok? #(verify-var ctx emit %1 %2) params (:params def))
+            (first @msgs)))))))
+
+(defn parse-symbol
+  "DynamicDialect::parseType / parseAttribute (ExtensibleDialect.cpp:544-589) for the dynamic dialect `dd`, the lexer at
+  the symbol's data (`data-start`): the keyword, its definition (else `expected dynamic type`), typeOrAttrParser's
+  parameters, the definition's verifier through getChecked at the parser's name loc (the data's start). The form: the
+  opaque form of DynamicType::print's text, the parameters in its metadata."
+  [dd st what ^String dialect ^long data-start _t]
+  (let [loc (l/tstart st)]
+    (when-not (l/keyword-like? st) (l/fail! st "expected valid keyword" loc))
+    (let [tag (l/spelling st)
+          _ (l/consume! st)
+          def (get (if (= what :type) (:types dd) (:attrs dd)) tag)]
+      (when-not def (l/fail! st (if (= what :type) "expected dynamic type" "expected dynamic attribute") loc))
+      (let [params (type-or-attr-params st)]
+        (when-let [msg (verify-params def params)] (l/fail! st msg data-start))
+        (with-meta (list (if (= what :type) 'opaque-type 'opaque-attr) dialect (str tag (params-text params)))
+          {::params params})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; loading (IRDLLoading.cpp's loadDialects, IRDLOps.cpp's getVerifier)
+
+(def ^:private constraint-ops #{"irdl.is" "irdl.base" "irdl.parametric" "irdl.any" "irdl.any_of" "irdl.all_of"})
+
+(defn- load-fail! [o msg] (throw (ex-info msg {::error {:at (op-loc o) :msg msg}})))
+
+(defn- module-ops
+  "The IRDL file's top-level ops: an explicit builtin.module's body, else the forms (the parser's implicit module)."
+  [forms]
+  (let [ops (filter op-form? forms)]
+    (if (and (= 1 (count ops)) (= "builtin.module" (op-name (first ops)))) (body-ops (first ops)) ops)))
+
+(defn- lookup-near-dialect
+  "lookupSymbolNearDialect (IRDLSymbols.cpp): the symbol reference `(sym A B ...)` from the module holding the dialects."
+  [top sref]
+  (when (and (seq? sref) (= 'sym (first sref)))
+    (loop [ops top [n & more] (rest sref)]
+      (when-let [o (first (filter #(= n (:sym_name (inherent %))) ops))]
+        (if (seq more) (recur (body-ops o) more) o)))))
+
+(defn- def-kind [o] (case (op-name o) "irdl.type" :type "irdl.attribute" :attr nil))
+
+(defn- constraint-of
+  "VerifyConstraintInterface::getVerifier of the constraint op `o` (IRDLOps.cpp), its arguments' variables by `idx`."
+  [top o idx dialect-of]
+  (let [p (inherent o)
+        args (fn [] (vec (keep idx (nth o 3))))]
+    (case (op-name o)
+      "irdl.is" {:kind :is :expected (:expected p)}
+      "irdl.any" {:kind :any}
+      "irdl.any_of" {:kind :any-of :args (args)}
+      "irdl.all_of" {:kind :all-of :args (args)}
+      "irdl.parametric"
+      (let [d (lookup-near-dialect top (:base_type p))]
+        (case (some-> d def-kind)
+          :type {:kind :dyn-type :dialect (dialect-of d) :name (:sym_name (inherent d)) :args (args)}
+          :attr {:kind :dyn-attr :dialect (dialect-of d) :name (:sym_name (inherent d)) :args (args)}
+          (load-fail! o (str (ap/standalone-text :attr (:base_type p)) " does not refer to any existing symbol"))))
+      "irdl.base"
+      (if-let [r (:base_ref p)]
+        (let [d (lookup-near-dialect top r)
+              n (str (dialect-of d) "." (:sym_name (inherent d)))]
+          (if (= :type (def-kind d)) {:kind :base-type :name n} {:kind :base-attr :name n}))
+        (let [^String bn (:base_name p)
+              type? (.startsWith bn "!")
+              nm (subs bn 1)
+              dot (.indexOf nm ".")
+              [d m] (if (neg? dot) [nm ""] [(subs nm 0 dot) (subs nm (inc dot))])
+              known (if (= d "builtin")
+                      (contains? (if type? builtin-types builtin-attrs) m)
+                      (if-let [h @b/registered-dialect-hook] (boolean (h d)) true))]
+          (when-not known
+            (load-fail! o (str "no registered " (if type? "type" "attribute") " with name " bn)))
+          {:kind (if type? :base-type :base-attr) :name nm})))))
+
+(defn- constraints
+  "The constraints of a definition's body (createVerifier, getAttrOrTypeVerifier): the constraint ops' results in order,
+  each its constraint; [constraints idx] where idx maps a result's name to its variable."
+  [top o dialect-of]
+  (let [cops (filter #(contains? constraint-ops (op-name %)) (body-ops o))
+        idx (into {} (map-indexed (fn [i c] [(result-name c) i]) cops))]
+    [(mapv #(constraint-of top % idx dialect-of) cops) idx]))
+
+(defn- variadicities [p]
+  (let [v (:variadicity p)]
+    (if (and (seq? v) (= 'dialect-attr (first v)))
+      (mapv #(keyword (:value (nth % 3))) (:value (nth v 3)))
+      [])))
+
+(defn- op-def
+  "createVerifier (IRDLLoading.cpp:154-262) of an irdl.operation: its constraints, its region constraints (the
+  irdl.region ops in order), its operands', results' and attributes' variables and variadicities."
+  [top o dialect-of]
+  (let [[cs idx] (constraints top o dialect-of)
+        body (body-ops o)
+        child (fn [n] (first (filter #(= n (op-name %)) body)))
+        vars (fn [c] (if c (vec (keep idx (nth c 3))) []))
+        rops (filter #(= "irdl.region" (op-name %)) body)
+        rcs (mapv (fn [r] (let [p (inherent r)]
+                            {:args (when (contains? p :constrainedArguments) (vec (keep idx (nth r 3))))
+                             :blocks (when-let [n (:numberOfBlocks p)] (long (second n)))}))
+                  rops)
+        operands (child "irdl.operands") results (child "irdl.results") attrs (child "irdl.attributes")]
+    {:dialect (dialect-of o) :name (:sym_name (inherent o)) :cs cs :rcs rcs
+     :operands (vars operands) :operand-var (if operands (variadicities (inherent operands)) [])
+     :results (vars results) :result-var (if results (variadicities (inherent results)) [])
+     :attributes (if attrs (mapv vector (:attributeValueNames (inherent attrs)) (vars attrs)) [])}))
+
+(defn- any-of-bases
+  "getBases (IRDLLoading.cpp:448-510): [any? param-ids param-defs] of a constraint op (as MLIR's, an any_of's `hasAny` is
+  false whatever its arguments: `hasAny &= ...` from false)."
+  [top defs o]
+  (case (op-name o)
+    "irdl.any_of" [false #{} #{}]
+    "irdl.all_of" (any-of-bases top defs (get defs (first (nth o 3))))
+    "irdl.parametric" [false #{} #{(lookup-near-dialect top (:base_type (inherent o)))}]
+    "irdl.is" [false #{} #{}]
+    "irdl.base" (let [p (inherent o)]
+                  (if-let [r (:base_ref p)]
+                    [false #{} #{(lookup-near-dialect top r)}]
+                    [false #{(:base_name p)} #{}]))
+    "irdl.any" [true #{} #{}]
+    [false #{} #{}]))
+
+(defn- correct-any-of?
+  "checkCorrectAnyOf (IRDLLoading.cpp:513-549): no argument is irdl.any, no two give the same base (as MLIR's, the `is`
+  bases are never gathered)."
+  [top defs o]
+  (loop [args (seq (nth o 3)) ids #{} dops #{}]
+    (if-not args
+      true
+      (let [[any? pids pdops] (any-of-bases top defs (get defs (first args)))]
+        (cond any? false
+              (some ids pids) false
+              (some dops pdops) false
+              :else (recur (next args) (into ids pids) (into dops pdops)))))))
+
+(defn load-dialects
+  "irdl::loadDialects (IRDLLoading.cpp:684-752) over the forms of an IRDL file: {:registry {DIALECT {:types {NAME def}
+  :attrs {NAME def} :ops {NAME def}}}}, or {:error {:at OFFSET :msg MSG}} (the file's offset of the op the error is
+  emitted at)."
+  [forms]
+  (try
+    (let [top (module-ops forms)
+          dialect-ops (filter #(= "irdl.dialect" (op-name %)) top)
+          dialect-name (into {} (for [d dialect-ops o (body-ops d)] [o (:sym_name (inherent d))]))
+          dialect-of (fn [o] (get dialect-name o))
+          ;; the any_of check over the whole module, post-order; its error at the module op
+          bad (atom nil)]
+      (doseq [d dialect-ops o (body-ops d)]
+        (let [defs (into {} (map (fn [c] [(result-name c) c]) (body-ops o)))]
+          (walk-post (body-ops o) (fn [x] (when (and (nil? @bad) (= "irdl.any_of" (op-name x)) (not (correct-any-of? top defs x)))
+                                            (reset! bad x))))))
+      (when @bad
+        (let [m (first (filter op-form? forms))]
+          (throw (ex-info "any_of" {::error {:at (if (= "builtin.module" (some-> m op-name)) (op-loc m) 0)
+                                             :msg "any_of constraints are not in the correct form"}}))))
+      (let [reg (atom (into {} (for [d dialect-ops] [(:sym_name (inherent d)) {:types {} :attrs {} :ops {}}])))]
+        (doseq [k [:type :attr]
+                d dialect-ops o (body-ops d) :when (= k (def-kind o))]
+          (let [[cs idx] (constraints top o dialect-of)
+                params (when-let [p (first (filter #(= "irdl.parameters" (op-name %)) (body-ops o)))] (vec (keep idx (nth p 3))))]
+            (swap! reg assoc-in [(dialect-of o) (if (= k :type) :types :attrs) (:sym_name (inherent o))]
+                   {:kind k :dialect (dialect-of o) :name (:sym_name (inherent o)) :cs cs :params (or params [])})))
+        (doseq [d dialect-ops o (body-ops d) :when (= "irdl.operation" (op-name o))]
+          (swap! reg assoc-in [(dialect-of o) :ops (str (dialect-of o) "." (:sym_name (inherent o)))] (op-def top o dialect-of)))
+        {:registry @reg}))
+    (catch arbace.lang.ExceptionInfo e
+      (if-let [x (::error (ex-data e))] {:error x} (throw e)))))
+
+(defn registry-hooks
+  "The registry as builtin's *dynamic-dialects* holds it: each dialect with its parse-symbol."
+  [reg]
+  (into {} (for [[d dd] reg] [d (assoc dd :parse (partial parse-symbol dd))])))
+
+(defn load-text
+  "loadIRDLDialects (MlirOptMain.cpp:390-417): the IRDL file's text read (the reader's errors are the parse's) and its
+  dialects loaded: {:dialects HOOKS} or {:error {:at :msg}}."
+  [^String text]
+  (let [rd (try {:forms (first (g/parse-section text))}
+                (catch arbace.lang.ExceptionInfo e
+                  (let [d (ex-data e)]
+                    (if (:mlir/error d) {:error {:at (:at d) :msg (:mlir/error d)}} (throw e)))))]
+    (if (:error rd)
+      rd
+      (let [r (load-dialects (:forms rd))]
+        (if (:error r) r {:dialects (registry-hooks (:registry r))})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the ops' verifier (IRDLLoading.cpp's irdlOpVerifier and irdlRegionVerifier, Verifier.cpp's unknown ops)
+
+(defn- segment-sizes
+  "getSegmentSizes (IRDLLoading.cpp:44-139): the segments' sizes, or the error's message. `attrs` the op's attributes."
+  [o elem attr-name n vars attrs]
+  (let [non-single (count (remove #{:single} vars))]
+    (cond
+      (> non-single 1)
+      (let [a (get attrs (keyword attr-name))]
+        (cond
+          (nil? a) {:msg (str "'" attr-name "' attribute is expected but not provided")}
+          (not (and (seq? a) (= 'array (first a)) (= 'i32 (second a))))
+          {:msg (str "'" attr-name "' attribute is expected to be a dense i32 array")}
+          (not= (count (nth a 2)) (count vars))
+          {:msg (str "'" attr-name "' attribute for specifying " elem " segments must have " (count vars) " elements, but got "
+                     (count (nth a 2)))}
+          :else
+          (let [sizes (mapv long (nth a 2))]
+            (or (first (keep-indexed
+                         (fn [i s]
+                           (let [v (nth vars i)]
+                             (cond (neg? (long s)) {:msg (str "'" attr-name "' attribute for specifying " elem " segments must have non-negative values")}
+                                   (and (= v :single) (not= 1 s)) {:msg (str "element " i " in '" attr-name "' attribute must be equal to 1")}
+                                   (and (= v :optional) (> (long s) 1)) {:msg (str "element " i " in '" attr-name "' attribute must be equal to 0 or 1")})))
+                         sizes))
+                (if (not= (reduce + sizes) n)
+                  {:msg (str "sum of elements in '" attr-name "' attribute must be equal to the number of " elem "s")}
+                  {:sizes sizes})))))
+      (zero? non-single)
+      (if (not= n (count vars))
+        {:msg (str "op expects exactly " (count vars) " " elem "s, but got " n)}
+        {:sizes (vec (repeat (count vars) 1))})
+      :else
+      (let [k (- (long n) (count vars) -1)]
+        (cond (neg? k) {:msg (str "op expects at least " (dec (count vars)) " " elem "s, but got " n)}
+              (and (> k 1) (some #{:optional} vars)) {:msg (str "op expects at most " (count vars) " " elem "s, but got " n)}
+              :else {:sizes (mapv #(if (= :single %) 1 k) vars)})))))
+
+(defn- types-of [o]
+  (let [t (:type (op-opts o))]
+    (if (and (seq? t) (= 'fn (first t))) [(vec (second t)) (vec (nth t 2))] [[] []])))
+
+(defn- verify-op
+  "The IRDL verifier of the op `o` (createVerifier's lambda: irdlOpVerifier, then irdlRegionVerifier, one
+  ConstraintVerifier for both): the diagnostics it emits, [{:severity :pos :message}], each error at the op (a region's
+  at its first argument's place, a note at the op)."
+  [o def]
+  (let [out (atom [])
+        at (op-loc o)
+        nm (op-name o)
+        attrs (merge (:props (op-opts o)) (:attrs (op-opts o)))
+        err (fn [pos msg] (swap! out conj {:severity :error :pos pos :message msg}) false)
+        emit-op (fn [msg] (err at msg))
+        ctx (verifier-ctx (:cs def))
+        [ins outs] (types-of o)
+        opv (fn []
+              (let [os (segment-sizes o "operand" "operandSegmentSizes" (count ins) (:operand-var def) attrs)]
+                (if (:msg os) (emit-op (:msg os))
+                    (let [rs (segment-sizes o "result" "resultSegmentSizes" (count outs) (:result-var def) attrs)]
+                      (if (:msg rs) (emit-op (:msg rs))
+                          (and
+                            (all-ok? (fn [[n v]]
+                                              (if-let [a (get attrs (keyword n))]
+                                                (verify-var ctx emit-op a v)
+                                                (emit-op (str "'" nm "' op attribute \"" n "\" is expected but not provided"))))
+                                            (:attributes def))
+                            (all-ok? (fn [t v] (verify-var ctx emit-op t v))
+                                               ins (mapcat (fn [v s] (repeat s v)) (:operands def) (:sizes os)))
+                            (all-ok? (fn [t v] (verify-var ctx emit-op t v))
+                                               outs (mapcat (fn [v s] (repeat s v)) (:results def) (:sizes rs)))))))))
+        regv (fn []
+               (let [rs (op-regions o)]
+                 (if (not= (count rs) (count (:rcs def)))
+                   (emit-op (str "'" nm "' op unexpected number of regions: expected " (count (:rcs def)) " but got " (count rs)))
+                   (all-ok?
+                             (fn [k [r c]]
+                               (let [blocks (rest r)
+                                     args (if (seq blocks) (nth (first blocks) 2) [])
+                                     ;; RegionConstraint's emitError: at `loc`, a note `see the operation` at the op when elsewhere
+                                     emit-at (fn [pos] (fn [msg] (swap! out conj {:severity :error :pos pos :message msg})
+                                                         (when (not= pos at) (swap! out conj {:severity :note :pos at :message "see the operation"}))
+                                                         false))]
+                                 (cond
+                                   (and (:blocks c) (not= (:blocks c) (count blocks)))
+                                   ((emit-at at) (str "expected region " k " to have " (:blocks c) " block(s) but got " (count blocks)))
+                                   (and (:args c) (not= (count (:args c)) (count args)))
+                                   ((emit-at (if (seq args) (or (:mlir/at (meta (first (first args)))) at) at))
+                                    (str "expected region " k " to have " (count (:args c)) " arguments but got " (count args)))
+                                   (:args c)
+                                   (all-ok? (fn [a v] (verify-var ctx (emit-at (or (:mlir/at (meta (first a))) at)) (second a) v))
+                                            args (:args c))
+                                   :else true)))
+                             (range) (map vector rs (:rcs def))))))]
+    (when-not (contains? *broken* :irdl-no-verify)
+      (opv)
+      (regv))
+    @out))
+
+(defn verify-ops
+  "The verifier's part for the ops of the dynamic dialects (OperationVerifier's walk, pre-order, stopping at the first op
+  that fails): a defined op's IRDL verifier, Verifier.cpp:399-402's error for an op its dynamic dialect does not define.
+  The first failing op's diagnostics, or nil."
+  [forms]
+  (when-let [reg b/*dynamic-dialects*]
+    (let [walk (fn walk [ops]
+                 (some (fn [o]
+                         (let [nm (op-name o)
+                               dot (.indexOf nm ".")
+                               d (if (neg? dot) nm (subs nm 0 dot))
+                               ds (when-let [dd (get reg d)]
+                                    (if-let [def (get (:ops dd) nm)]
+                                      (seq (verify-op o def))
+                                      [{:severity :error :pos (op-loc o)
+                                        :message (str "unregistered operation '" nm "' found in dialect ('" d "') that does not allow unknown operations")}]))]
+                           (or ds (some (fn [r] (some (fn [blk] (walk (block-ops blk))) (rest r))) (op-regions o)))))
+                       ops))]
+      (walk (filter op-form? forms)))))
