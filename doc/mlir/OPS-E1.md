@@ -1077,6 +1077,15 @@ parse-level `expected-error` among the sections that use the five ops is MLIR's 
   08:50:41Z).
 - The read cell, by reap.main's `judge-cell` over the row's `cells.edn` with this tree's records: 16,256 / 5 / 120 (1,187 n/a),
   the 120 M's; with M5's diag record in place, 16,572 / 5 / 0 (991 n/a).
+- On the merged tree (mlir2-1208 `7d8081b9b`, M5 and Q6 in, merged at `257bbc3c6`; then `a95a772e3`, P6, Q6b and the oracle
+  judges' re-record after M5, merged at `d43aa9c69`; both clean), again one process at a time (09:07:00Z-09:21:00Z):
+  `roundtrip` plain ok (core-conversion 784 of 785, core tier 8,807 pass, 2 `:empty-entry-block`, 534 `:expects-errors`:
+  M5's `Dialect/LLVMIR/nvvm-target-invalid.mlir#1` now rejected at the read, as its record says; samples 10 of 10; the two
+  rows `:pass`); `ops-test` 0 failing; `print-check` 180 of 184 (P6's), 26 controls; `diag check --verify expects valid` ok at
+  M5's record, expects 2,263 pass, 2 fail (`:verifier-self-test`), 0 refused, 458 left, valid 4,707 / 0; both oracle judges
+  ok at their re-record, 5,981 pass, 0 fail, 1,542 expected-error each. The read cell, by `judge-cell` over the row's
+  `cells.edn` (mlir2-row `bd8258eb7`, the same file at D's `e6f44a606`) with `d43aa9c69`'s records: 16,571 / 5 / 0 (992
+  n/a), D's 16,569 / 5 / 2 at `7d8081b9b` with the two rows passing.
 
 **DECISION 633-E1-36 (SPIR-V's ops the two rows need, in SPIR-V's file).** D5 left the two rows `:deferred` as tier 2's (MLS3
 (a)); the coordinator's E1j brief gives custom ops' rows to E1, so the two are taken. Ported: the five ops the two sections
@@ -1088,7 +1097,8 @@ beside the helpers it calls (`parse-enum-keyword-attr`, `parse-variable-decorati
 private helpers by var); generalizing P's `function_control` helpers into the bit-enum ones (P's lines changed in a parallel
 track's file: the new `symbolize-bit-enum` and `stringify-bit-enum` stand beside them).
 
-**Left.** None of the read cell's deferred rows is E1's: the 120 are the verifier's, M's, and M5's record closes them. Of
+**Left.** None of the read cell's deferred rows is E1's: the 120 were the verifier's, M's, and M5's record closed them (0 left on
+the merged tree). Of
 SPIR-V's C++ syntax, what no row of the matrix holds.
 
 ## 23.1.7 against the pin
