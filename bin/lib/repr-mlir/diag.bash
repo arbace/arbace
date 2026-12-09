@@ -9,11 +9,13 @@
 #                                default), those with an expected-* line; valid, those of kinds pass, parse-print and execution with
 #                                none. Each read as the read level reads it (the dialects' ports loaded), its reader error and
 #                                (--verify) arbace.mlir.verify's diagnostics judged by arbace.mlir.diag against its own expected-*
-#                                lines, as mlir-opt -verify-diagnostics would (a valid section: no diagnostic); rows against
+#                                lines, as mlir-opt -verify-diagnostics would (a valid section: no diagnostic; a section with
+#                                check lines of a file whose run is `not mlir-opt ... -verify-diagnostics 2>&1 | FileCheck`:
+#                                the handler failing and FileCheck passing its check lines over the handler's output); rows against
 #                                test/mlir/diag-results.edn (--record rewrites the run corpora's rows), every non-pass in a class of
 #                                test/mlir/divergences-diag.edn, the negative controls of test/mlir/controls-diag.edn (one section's
 #                                expected diagnostics judged against another's emitted ones, a terminator removed, a use moved before
-#                                its definition) failing as they must, their subjects passing. --only LIST: the sections LIST names (ID a
+#                                its definition, a handler's message broken) failing as they must, their subjects passing. --only LIST: the sections LIST names (ID a
 #                                line), judged on what ran (the controls run too). --no-ods: without track K's ODS half
 #                                (arbace.mlir.verify-ods: the parse-time checks and OpInvariants' constraints), a measurement:
 #                                the record not compared, --record refused. WORK .tmp/repr-mlir/diag

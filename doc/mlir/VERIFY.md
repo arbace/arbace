@@ -108,7 +108,9 @@ The API (for D's canonical text, E2's printer and K's ODS half):
   structural verifier's (`v/structural-message?`) and that does not pass fails the check unless its class is marked
   `:structural true` (none since D3: `:structural-in-reader` held the three the reader owed until then). The reader's error is emitted with its notes: Parser.cpp's
   `Available dialects: ...` after `Dialect `d' not found for custom op`, and a reader's own `:mlir/notes` (`[[AT MSG] ...]`, AT a
-  section offset).
+  section offset). A section with check lines in a file whose run checks the handler's own output (`not mlir-opt ...
+  -verify-diagnostics ... 2>&1 | FileCheck ARGS`) is judged as that run judges it: the handler fails (`not`) and FileCheck
+  passes the section's check lines over what the handler printed for it (DECISION 633-M25).
 
 ## Measured (2026-12-08, on the tools' host through the guard, 4 threads; rows in `test/mlir/diag-results.edn`)
 
@@ -424,6 +426,85 @@ and E1's control `llvm-mute-func-nvvm` on the registry (633-M24): `diag check --
 byte for byte, `ops-test` 0 failing (1,678 checks, the 311 controls as they must, `dialect-attrs` and `llvm-mute-func-nvvm`
 among them), the roundtrip moving Dialect/LLVMIR/nvvm-target-invalid.mlir#1 alone.
 
+### At M6 (queue 633): the handler's own output, on `mlir2-1208` 64fe35cc6
+
+The two `:verifier-self-test` sections, IR/diagnostic-handler-verify-regex.mlir#0 and #1, are MLIR's test of
+`-verify-diagnostics` itself: their `-re` directives are malformed on purpose, and the file's run, `not mlir-opt
+-allow-unregistered-dialect %s -split-input-file -verify-diagnostics 2>&1 | FileCheck %s`, checks the handler's errors with
+FileCheck. The handler's messages were ported since ML6 (computeRegex's `found start of regex with no end '}}'` and `invalid
+regex: ` with llvm::Regex's error text through arbace.filecheck.regex, printed through SourceMgr::PrintMessage's port with
+the directive's range; `expected K "TEXT" was not produced`, `unexpected K: MSG`), and `diag test` judged the whole file by its
+CHECK lines; the check judged its sections by their expected-* lines alone, so they failed by design. M6 judges such a section
+as its run does (633-M25): the handler must fail, and FileCheck, the section's check lines as the check file, must pass over
+what the handler printed for the section. Recorded on `mlir2-M-verify` at 64fe35cc6 (09:47:20Z-09:57:18Z, 586 s):
+
+| | before (64fe35cc6's record) | M6 |
+|---|---|---|
+| expects: pass / fail / refused / custom / left | 2,263 / 2 / 0 / 0 / 458 | 2,265 / 0 / 0 / 0 / 458 |
+| valid: pass / fail | 4,707 / 0 | 4,707 / 0 |
+| classes | 458 left-to-passes, 2 verifier-self-test | 458 left-to-passes |
+
+The record differs from 64fe35cc6's in those two rows alone (`:fail` to `:pass`); the class `:verifier-self-test` is removed,
+empty. Two controls (`test/mlir/controls-diag.edn`, kind `:broken`): `handler-no-end-message` prints computeRegex's first
+message without its `'}}'` and `handler-regex-error-text` the second without llvm::Regex's text (arbace.mlir.diag's
+`*broken*`); each section then fails at its own CHECK line (`IR/diagnostic-handler-verify-regex.mlir:3:11` and `:8:11: error:
+CHECK: expected string not found in input`). The third section, #2, has no check line and is judged by its expected-* line as
+before (it passes). The core tier's other files whose run pipes the verifier's stderr into FileCheck are not such runs:
+IR/diagnostic-handler-metadata.mlir has no `not` (its CHECK lines check the printed IR; `:left`), and
+Dialect/Linalg/named-ops-fail.mlir's sections have no expected-* line (in neither corpus). `diag test` 90 of 90 (the new
+`handler-run`: the run found, a run without `not` not taken, the prefixes of `--check-prefix`/`--check-prefixes`, a section's
+check lines and its check text), `ops-test` 0 failing (1,710 ok, the controls as they must), `bin/filecheck self-check` ok
+(the port's `:files`, FILECHECK.md's DECISION 7).
+
+### Tier 2 (queue 633 M, after M6): its false positives, its resolution failures, its nil forms, on `mlir2-1208` 64fe35cc6
+
+E1k measured tier 2 (doc/mlir/OPS-E1.md, "E1k"; `mlir2-E1-ops`): `test/mlir/corpora.edn`'s `:mlir-test-all` less the core
+tier's and the core conversions' files, 1,731 files, 10,975 sections; the diag check's list of them, 8,671 (kinds pass,
+parse-print and execution, or an expected-* line), and the round trip's, 10,975, in m2-e1's `.tmp/e1/e1k/`. The coordinator
+gave M (2026-12-09T09:44:01Z) the verifier's 16 false positives on valid sections, the 7 that fail at resolution and the 5
+nil forms the reader lets through. Tier 2 enters no cell: nothing of it is recorded, the measure is this section's alone
+(E1k's method: `arbace_tool -m arbace.mlir.diag.check LIST ROWS LIST test/mlir yes "" partial ""` and `-m arbace.repr.mlir
+check LIST ROWS --level roundtrip --threads 4`, through the guard, one at a time; its "not recorded" lines and the core
+tier's controls' absence expected). Measured on `mlir2-M-verify` at 2343721cd (M6) with the changes of 633-M26: the diag
+check 10:21:12Z-10:33:48Z (752 s, 2.07 GiB peak), the round trip 10:34:34Z-10:36:14Z (100 s, 2.28 GiB peak).
+
+| tier 2 | E1k (009a7723f) | M |
+|---|---|---|
+| diag, valid: pass / fail / custom | 4,277 / 82 / 134 | 4,297 / 62 / 134 |
+| diag, expects: pass / fail / refused / custom / left | 927 / 736 / 1,107 / 187 / 1,221 | 930 / 716 / 1,083 / 187 / 1,262 |
+| round trip: pass / custom / error (n/a 354 of them, then 359) / fail | 9,904 / 527 / 498 / 46 | 9,904 / 527 / 503 / 41 |
+
+The valid sections that still fail, 62, are none the verifier's: E1's alias bug 60 (vector.transfer_read and transfer_write
+59, memref.global's `!shmemlhs` 1: the reader's error, E1 fixing it), `Dialect/IRDL/test-cmath.mlir#0` (its run loads cmath
+with `--irdl-file`: the reader's, P7's on `mlir2-1208` fa86498d6, not merged here) and `Dialect/Shape/remove-shape-constraints.mlir#0`
+(its RUN lines read the file as `<%s`, which the corpus's run reading does not take for the file, so the file is one section
+where mlir-opt splits it: `redefinition of symbol named 'f'` across two of its chunks; `Dialect/Shape/bufferize.mlir` the
+same; the corpus's, not the verifier's). The 20 valid sections that pass now: tosa.cond_if 4 (controlflow #1, #2, inlining
+#0, tosa-convert-integer-type-to-signless #10: `SingleBlockImplicitTerminator<"YieldOp">` in namespace `mlir::tosa`),
+transform.smt.constrain_params 3 and smt.check 1 (the same, `smt::YieldOp` from ` mlir::transform::smt ` and `mlir::smt`),
+wasmssa.import_global 3 (WasmSSA's getVisibility), spirv.Tosa.AvgPool2D 1 (K's storage test on a value over an opaque type),
+transform.test_transform_op 1 (the transform test extension's C++ op, registered), the resolutions 7 (SPIR-V's
+`array<1 x vector<2 x i32>>` 2, Quant's scale `1.0` 2, XeGPU's encoding of defaults 1, test_irdl_to_cpp registered 2). Of
+the expects sections, 41 more are `:left` (17 failed, 24 refused before: they read and verify, their diagnostics a pass's or
+a translation's: the transform interpreter's 8, the transform SMT extension's 8, Tosa's validation 15, SMTLIB's export 10,
+which the false terminator, registration and resolution errors had failed or refused), 3 more pass (SMT/core-errors #11,
+#12 and #41: EqOp's and DistinctOp's verify, `ops/verify_smt.ae`), 2 are refused where they failed (SPIR-V's matrix-ops #9,
+#10: the false resolution error gone, the ODS half's refusal of spirv.MatrixTimesMatrix shows), and 8 still fail with another
+reason, the false error gone and the C++ verifier that gives the expected one not ported (SMT's solver and check 5, the
+transform test extension's region checks 2, ConstrainParamsOp::verify 1, which MLIR runs before the region trait). No row
+moves the other way (nothing that passed fails or is refused). The round trip's five nil forms
+(`Dialect/OpenMP/invalid.mlir#226`, `#228`, `#230`, `#237`, `Dialect/SMT/core-errors.mlir#11`), each an expects section whose
+`:full` layer's custom print cannot print its IR (a depend clause without its kinds, an smt.eq of no input), are now the
+verifier's rejection, `verify error at line L:C: MSG (the section expects errors)`, n/a as a reader's rejection is
+(`:expects-errors`); no other round trip row moves. Two `unclassed` lines of the measure are not M's: remove-shape-
+constraints #0 above, and `Dialect/Transform/ops-invalid.mlir#79` (transform.include's `failure_propagation_mode`, the same
+row as E1k's).
+
+The core tier's records do not move (the proofs below). The cases and their controls: `diag test`'s verify cases
+`tier2-*` (`test/mlir/verify_unit.ae`): each fix's valid case and a control the check still fails (a wrong terminator under
+smt.check, a public declaration, an opaque body, a float and an XeGPU encoding that do differ, conditional's `cond` region
+without its argument, an op the transform dialect does not register, an smt.eq of no input).
+
 ## Decisions
 
 **DECISION 633-M1 (the verify hook is opt-in).** `arbace.mlir.verify` sets `asm/verify-hook` only when `(v/install-verify-hook!)`
@@ -688,12 +769,60 @@ of it, and E1's control `llvm-mute-func-nvvm` takes NVVM's hook off the registry
 with both, muting either left the other catching its subject (the coordinator's call, 2026-12-09). Alternative considered:
 keeping M's registry beside E1g's (two walks asking two lists, the roundtrip's canonical print blind to M's hooks).
 
+**DECISION 633-M25 (a section of a run that checks the handler's own output).** A file whose run is `not mlir-opt ...
+-verify-diagnostics ... 2>&1 | FileCheck ARGS` tests the handler: lit's verdict is the run's failure and FileCheck's pass over
+its stderr. Its sections with check lines (ARGS' prefixes, CHECK by default) are judged so, section by section as the check
+judges every split file: `judge-section`'s status must be false and FileCheck (arbace.filecheck, the RUN line's ARGS with `%s`
+the file) must pass over `judge-section`'s output, the check file being the file's text with the lines before the section
+empty and nothing after it (its lines keep their numbers, as mlir-opt's chunks keep theirs; arbace.filecheck's `:files`); a
+section without check lines keeps its expected-* judgment. A failure's reason is `STAGE: FileCheck: FIRST LINE` (the path
+under mlir/test) or `STAGE: the handler passed: its run is under `not``. Alternatives considered: keeping the class by design
+(the handler's messages were ported, so the check could give what mlir-opt gives); judging the whole file once (the rows are
+sections; #2's own directive judges it); matching the handler's message against the CHECK text by hand (FileCheck's own
+semantics, its prefixes and directives, would be re-implemented).
+
+**DECISION 633-M26 (tier 2's false positives, its resolution failures and its nil forms).** Tier 2 enters no cell (the
+coordinator, 2026-12-09T09:44:01Z), so nothing of it is recorded; each fix is judged on E1k's lists and must leave the core
+tier's records as they are. (a) A trait's C++ class names its op through the op's dialect's cppNamespace split into its
+parts, a leading `::` and blanks dropped (SMT's `mlir::smt`, Tosa's `mlir::tosa`, the transform SMT extension's
+` mlir::transform::smt `: one namespace to C++), so `SingleBlockImplicitTerminator<"smt::YieldOp">` and `<"YieldOp">` find
+smt.yield and tosa.yield as C++'s qualified lookup does from the op's namespace. (b) WasmSSA's ops override
+SymbolOpInterface's getVisibility (WasmSSAOps.td): the four imports are Nested, the four definitions Public when `exported`
+is set, else Nested; the declaration rule reads that visibility. (c) One registry: the verifier's registered dialects and
+ops are the reader's (asm/dialect-registered?, asm's ops-outside-the-table: test_irdl_to_cpp, test_dyn, the transform test
+extension's C++ ops), and test_irdl_to_cpp's four ops carry what mlir-irdl-to-cpp generates for them (IRDLToCpp.cpp:269-283's
+traits, :354-429's region constraints). (d) The parser's `expects different type than prior uses` compares uniqued types
+(TypeUniquer): two spellings of one type are one type. The reader's forms keep the spelling (the faithful forms, and the
+diagnostics print them as written); resolve-use! compares a type key: an opaque dialect body without the blanks its
+dialect's lexer skips (one kept between two word characters, none around a dimension list's `x`: SPIR-V's
+`array<1 x vector<2 x i32>>` is `array<1 x vector<2xi32>>`), a float of f64 or f32 by the value it denotes (Quant's scale
+`1.0` is `1.000000e+00`), XeGPU's tensor_desc without an encoding of defaults alone (BlockTensorDescAttr::hasDefaultsOnly:
+TensorDescType::parse gives that encoding when none is written). (e) K's storage test (`verify_ods.ae`'s stored?) cannot tell
+the class of a value over an opaque dialect type (SPIR-V's `kernel = [3, 3]` on `!spirv.arm.tensor<2xi32>`, a
+DenseIntElementsAttr to MLIR): such a value that fails the test is ::unknown, kept, as an unknown storage class is; and
+with-storage's local set no longer shadows `drop`, which its rebuild of the form calls (the set called with two arguments
+returned the op, doubling the form's head: harmless to the options read from it, wrong all the same). (f) A section that
+expects errors and whose read cannot finish (mode `:full`'s layer prints every op written custom, and MLIR's custom printers
+assume verified IR: AsmPrinter's verifyOpAndAdjustFlags) is the verifier's to judge: when arbace.mlir.verify gives exactly the
+section's expected diagnostics (arbace.mlir.diag over the section's text), the round trip's row is the verifier's rejection,
+`verify error at line L:C: MSG (the section expects errors)`, an `:error` as the reader's rejection is (class
+`:expects-errors`, n/a), else the read's internal error stands. SMT's EqOp::verify and DistinctOp::verify (SMTOps.cpp:123-150)
+are ported for it (`ops/verify_smt.ae`, M's). Alternatives considered: canonicalizing the reader's forms (unfaithful to the
+text: the forms stay as written, 633-M5's rule for the diagnostics' spellings); a type-equality table per dialect (the key
+covers the three spellings tier 2 holds; a dialect parser whose normal form differs otherwise waits for a section that shows
+it); installing the verify hook for the whole round trip, which prints every invalid section's canonical layer generic
+(verifyOpAndAdjustFlags, `:canonical-invalid`'s deferral: it moves the read record, D's, and is left to D and the coordinator);
+leaving the nil forms to P (the printers are right to assume verified IR: the verifier is what tells those sections apart, as
+`:canonical-invalid`'s class says).
+
 ## 23.1.7 against the pin
 
 None found. The oracle host's LLVM 23.1.7 (`/usr/lib/llvm23/bin`) has no MLIR tool (no `mlir-opt`), so nothing of ML6 was run
 against 23.1.7; every message and rule here is the pin's source (llvmorg-23.1.5), and the expected diagnostics are the pin's
 tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`, `lib/IR/SymbolTable.cpp` and
-`lib/AsmParser/Parser.cpp` are what the 23.1.x point releases would have to change for a case to appear.
+`lib/AsmParser/Parser.cpp` are what the 23.1.x point releases would have to change for a case to appear. Tier 2's (633-M26)
+the same: none found, every rule read from the pin (SMTOps.cpp, SMTOps.td, WasmSSAOps.td, SMTExtensionOps.td,
+IRDLToCpp.cpp, XeGPUDialect.cpp, AsmPrinter.cpp, Parser.cpp).
 
 ## What is left
 
@@ -711,7 +840,7 @@ tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`,
   row that moves at M5. E1's control `mute-match-dims`, which M4's port of verifyStructuredOpPredicateOpTrait made `:same`, has
   its subject nested in transform.match.structured since M4 (the coordinator's call).
 - No `:not-ported` and no `:reader-diverges` section at M5 (M3's 132, M4's 18: E1f's, F's and E1g's ports with M4's and
-  M5's); the expects sections that fail are the two `:verifier-self-test` (the -verify-diagnostics handler's own errors).
+  M5's); no expects section fails since M6 (the two `:verifier-self-test` judged by their run's FileCheck, 633-M25).
 - The ports' messages emitted at another op (E1e's API returns the message alone: `Dialect/Func/invalid.mlir#2`, `#3`, `#25`,
   `#26`, `IR/diagnostic-handler-verify-regex.mlir#2`; the check side takes E1f's maps since M3, 633-M15), InferTypeOpInterface's `failed to infer returned types`
   (`Dialect/Vector/invalid.mlir#24`, `#25`), SymbolUserAttrInterface's symbol uses.
@@ -724,3 +853,11 @@ tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`,
   NAME: ...`, the reader's properties with their defaults where MLIR prints the dictionary as written (633-M23).
 - The custom ops the reader has no port of (none `:custom` at M5); a pass or translation section's diagnostics (458 `:left`
   at M5, ML7).
+- Tier 2 (633-M26, nothing recorded): no false positive of the verifier on its valid sections; the ODS table's reach to its
+  dialects (1,083 sections refused by the ODS half, the coordinator's (4), as M3 and M4 did for the core's); its C++ verifiers
+  not ported (SMT's solver and check, ConstrainParamsOp's, the transform test extension's region checks: 8 sections that
+  fail with their false error gone); an invalid section's canonical layer printed generic when the verifier rejects it
+  (verifyOpAndAdjustFlags; `:canonical-invalid`, D's and the coordinator's, as it moves the read record); the opaque bodies'
+  and floats' spellings in a resolution message (MLIR prints the type it holds: `2 x vector<2xi32>`, `1.000000e+00`; the
+  forms print as written). Not M's: E1's alias bug (60 valid sections), the corpus's `<%s` runs (remove-shape-constraints,
+  Shape/bufferize: one section where mlir-opt splits), test-cmath's `--irdl-file` (P7, on fa86498d6).

@@ -93,7 +93,12 @@
                              #(= (transformer-of [nil tf self]) want)))
       :without-port (let [k (or (:cases c) :canonical) cs (case-of k (:subject c))]
                       (without-registration (:op c) (:directive c)
-                                            #(if (= k :verify) (= (nth cs 2) (verification (nth cs 1))) (canonical-passes? cs))))
+                                            #(case k
+                                               :verify (= (nth cs 2) (verification (nth cs 1)))
+                                               ;; queue 633, D (tier 2): a :generic case, its custom text's forms against its
+                                               ;; generic text's
+                                               :generic (let [f (forms-of (nth cs 1))] (and (some? f) (= f (forms-of (nth cs 2)))))
+                                               (canonical-passes? cs))))
       ;; queue 633, D4: the types without a TypeDef, the transformers, the inherent attributes' place, the anonymous enums
       :without-handwritten (let [t (canon (:subject c)) op (op-of t)]
                              (clear-op! op)
@@ -138,13 +143,25 @@
                  (try (with-redefs-fn {#'arbace.repr.mlir.format/should-emit-space-before (fn [_ _] ans)}
                         #(= (canonical t) t))
                       (finally (clear-op! op))))
+      ;; a trait by its :name, or a PredTrait by its :def (queue 633, D: TypesMatchWith's subclasses have no name)
       :strip-trait (let [t (text-of (:subject c)) op (op-of t)
                          orig asm/op-def
-                         d (update (orig op) :traits (fn [ts] (vec (remove #(= (:trait c) (:name %)) ts))))]
+                         d (update (orig op) :traits (fn [ts] (vec (remove #(or (= (:trait c) (:name %)) (= (:trait c) (:def %))) ts))))]
                      (clear-op! op)
                      (try (with-redefs-fn {#'arbace.repr.mlir.asm/op-def (fn [n] (if (= n op) d (orig n)))}
                             #(passes? t))
                           (finally (clear-op! op))))
+      ;; queue 633, D (tier 2): the op's PredTraits without the fields OpFormatParser::verify reads (AllTypesMatch's values,
+      ;; TypesMatchWith's lhs, rhs and transformer, ShapedTypeMatchesElementCountAndTypes' shaped and elements): no resolver
+      ;; by a trait's name is left
+      :no-trait-fields (let [t (text-of (:subject c)) op (op-of t)
+                             orig asm/op-def
+                             d (update (orig op) :traits
+                                       (fn [ts] (mapv #(if (= :pred (:kind %)) (dissoc % :values :lhs :rhs :transformer :shaped :elements) %) ts)))]
+                         (clear-op! op)
+                         (try (with-redefs-fn {#'arbace.repr.mlir.asm/op-def (fn [n] (if (= n op) d (orig n)))}
+                                #(passes? t))
+                              (finally (clear-op! op))))
       :no-elision (with-redefs-fn {#'arbace.repr.mlir.format/drop-elided-defaults identity} #(passes? (text-of (:subject c))))
       :error-vs (let [err (fn [id] (first (filter #(= id (first %)) (:errors cases))))
                       got (:msg (:error (m/read-section (second (err (:subject c))))))]
@@ -192,7 +209,8 @@
             v (m/check-section text)
             c (when (:forms r) (asm/canonical-text (:forms r) (or (:ops (:layer r)) "")))]
         (ok (str "canonical: " id " (" src ")")
-            (and (= :pass (first v)) (= "c" (str (:ops (:layer r)))) (= want c))
+            ;; every op custom: one, or an op with regions and the ops in them (queue 633, D, tier 2: emitc.switch's cases)
+            (and (= :pass (first v)) (re-matches #"c+" (str (:ops (:layer r)))) (= want c))
             (str "judge " (pr-str v) ", flags " (pr-str (:ops (:layer r))) ", canonical " (pr-str c)))))
     (doseq [[id cu ge src] (:generic cases)]
       (let [a (forms-of cu) b (forms-of ge)]

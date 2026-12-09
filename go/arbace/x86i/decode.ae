@@ -102,10 +102,11 @@
     ^{:line 102 :tag int} cc
     ^{:line 103 :tag uint16} id
     ^{:line 104 :tag int} vex ; 0 none, 2 the two-byte VEX prefix (C5), 3 the three-byte one (C4)
-    ^{:line 105 :tag (array 3 byte)} vx ; the VEX prefix's bytes
+    ^{:line 105 :tag (array 4 byte)} vx ; the VEX prefix's bytes (EVEX's four: 62 P0 P1 P2, evex.go)
     ^{:line 106 :tag int} vvvv ; VEX.vvvv, inverted (an operand's register)
     ^{:line 107 :tag int} sibIdx ; the SIB's index field with REX.X, 4 included (VSIB's vector index)
-    ^{:line 108 :tag bool} sawRegImm)) ; an imm8 that names a register (its high nibble) was read
+    ^{:line 108 :tag bool} sawRegImm ; an imm8 that names a register (its high nibble) was read
+    ^{:tag bool} nfAPX)) ; an EVEX map 2 BMI instruction with APX's NF (evex.go): unsupported
 
 
 (go/const
@@ -242,7 +243,11 @@
               (set! (.-vex d) 3)
               (set! (.-rex d) (bit-or 0x40 (<< (bit-and (>> (aget (.-vx d) 2) 7) 1) 3) (<< (bit-and (>> (bit-not (aget (.-vx d) 1)) 7) 1) 2) (<< (bit-and (>> (bit-not (aget (.-vx d) 1)) 6) 1) 1) (bit-and (>> (bit-not (aget (.-vx d) 1)) 5) 1)))))))
 
-      (case [(== last 0x62) (== last 0xd5)]
+      (case [(== last 0x62)] ; EVEX (queue 633, N13: evex.go)
+        (when [r (.readEVEX d)] (!= r DecOK)
+          (return r)))
+
+      (case [(== last 0xd5)] ; REX2 (APX): unsupported
         (when [(values _ ok) (.peek d)] (not ok)
           (return DecInvalid))
 
@@ -280,6 +285,9 @@
 
 
 ^{:go/end 336} (go/method readOpcode ^int [^{:tag (* decoder)} d]
+  (when (== (.-vex d) vexEVEX)
+    (return (.evexOpcode d)))
+
   (when (!= (.-vex d) 0)
     (let [m 1]
       (when (== (.-vex d) 3)
@@ -481,6 +489,9 @@
 
 
 ^{:go/end 587} (go/method getID ^bool [^{:tag (* decoder)} d]
+  (when (== (.-vex d) vexEVEX)
+    (return (.evexGetID d)))
+
   (let [m 0
       ^{:line 485} pp ^{:go/end 494} (fn [^byte v]
         (switch (bit-and v 3)
@@ -601,6 +612,9 @@
 
 
 ^{:go/end 686} (go/method readOperands ^int [^{:tag (* decoder)} d ^{:tag (slice spec)} sp]
+  (when (== (.-vex d) vexEVEX)
+    (return (.evexReadOperands d sp (.-id d))))
+
   (let [need false] ; a VEX.vvvv other than 1111b that no operand reads: invalid
     (switch (.-vex d)
       (case [3]
@@ -719,9 +733,11 @@
     (case [tyXMM]
       (return (lit Opnd :K OXMM :Size 16 :Reg (conv uint8 i)) (+ "XMM" (strconv/Itoa i))))
     (case [tyYMM]
-      (return (lit Opnd :K OOther :Size 32 :Reg (conv uint8 i)) (+ "YMM" (strconv/Itoa i))))
+      (return (lit Opnd :K OVec :Size 32 :Reg (conv uint8 i)) (+ "YMM" (strconv/Itoa i))))
+    (case [tyZMM]
+      (return (lit Opnd :K OVec :Size 64 :Reg (conv uint8 i)) (+ "ZMM" (strconv/Itoa i))))
     (case [tyVK]
-      (return (lit Opnd :K OOther :Size 8 :Reg (conv uint8 (bit-and i 0xf))) (+ "K" (strconv/Itoa (bit-and i 0xf)))))
+      (return (lit Opnd :K OKReg :Size 8 :Reg (conv uint8 (bit-and i 0xf))) (+ "K" (strconv/Itoa (bit-and i 0xf)))))
     (case [tyTMM]
       (return (lit Opnd :K OOther :Size 0 :Reg (conv uint8 i)) (+ "TMM" (strconv/Itoa i))))
     (case [tyMM64]
@@ -794,6 +810,9 @@
 
 
 ^{:go/end 903} (go/method translate "translate builds the operands and the MCInst's text parts.\n" ^bool [^{:tag (* decoder)} d ^{:tag (* Inst)} in ^{:tag (slice spec)} sp ^bool wantMI]
+  (when (== (.-vex d) vexEVEX)
+    (return (.evexTranslate d in sp wantMI)))
+
   ^{:go/breaks [[4 902]]} (let [immIx 0
       ^{:line 798 :tag (func [^int k] [(slice Opnd) (slice string) bool])} one (zero (func [^int k] [(slice Opnd) (slice string) bool]))]
     (set! one ^{:go/end 891} (fn [^int k] :results [(slice Opnd) (slice string) bool]
@@ -911,7 +930,13 @@
     (when [r (.readOpcode d)] (!= r DecOK)
       (return (addr (lit Inst :Len (conv uint8 (max (.-cur d) 1)))) r))
 
-    (when (or (.getID d) (== (.-id d) 0))
+    (when (.getID d)
+      (return (addr (lit Inst :Len (conv uint8 (max (.-cur d) 1)))) DecInvalid))
+
+    (when (.-nfAPX d)
+      (return (addr (lit Inst :Len (conv uint8 (max (.-cur d) 1)))) DecUnsupported))
+
+    (when (== (.-id d) 0)
       (return (addr (lit Inst :Len (conv uint8 (max (.-cur d) 1)))) DecInvalid))
 
     (let [id (.-id d)
