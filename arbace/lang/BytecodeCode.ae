@@ -66,7 +66,9 @@
 
 ;; a resolved invokedynamic call site or dynamic constant: kind 0 a lambda (its class: k), 1 string concatenation
 ;; (recipe, constants), 2 ObjectMethods' toString, 3 hashCode, 4 equals (fields: the getters' field references,
-;; names), 5 SwitchBootstraps.typeSwitch, 6 enumSwitch (labels), 7 a constant (value)
+;; names), 5 SwitchBootstraps.typeSwitch, 6 enumSwitch (labels), 7 a constant (value); the frozen Arbace compiler's sites
+;; (arbace-for-java-26-v4's arbace.lang, JV4: its class files run on the executable's runtime): 8 KeywordInvokeSite's keyword
+;; lookup (value: the keyword), 9 ReflectorCallSite's reflective call (member, owner, site: its kind); ret the site's return
 (defclass ^:public ^:final BytecodeIndy
   (field ^:public ^int kind)
   (field ^:public ^Compiler$CF$Klass k)
@@ -79,6 +81,10 @@
   (field ^:public ^char/1 ptypes)
   (field ^:public ^int slots)
   (field ^:public value)
+  (field ^:public ^char ret)
+  (field ^:public ^String member)
+  (field ^:public ^String owner)
+  (field ^:public ^int site)
   (constructor ^:public [this]))
 
 ;; a lambda's method (LambdaMetafactory): the implementation method's handle, the captured values' count, the
@@ -1113,7 +1119,23 @@
         1 (BytecodeCode/pushObj a \L (BytecodeCode/concat (.-recipe d) (.-consts d) vs pt))
         (2 3 4) (BytecodeCode/pushObj a (switch (.-kind d) 2 \L 3 \I \Z) (BytecodeCode/objectMethod d vs))
         (5 6) (BytecodeCode/pushObj a \I (Integer/valueOf (BytecodeCode/switchIndex d (aget vs 0) (.intValue (cast Integer (aget vs 1))))))
+        8 (BytecodeCode/pushObj a (.-ret d) (RT/get (aget vs 0) (.-value d)))
+        9 (BytecodeCode/pushObj a (.-ret d) (BytecodeCode/reflectorSite d vs))
         (BytecodeCode/pushObj a \L (.-value d)))))
+
+  ;; the frozen compiler's ReflectorCallSite: its fallback's path, Reflector's (the site's caches are the JVM's speed alone)
+  (method ^:private ^:static reflectorSite [^BytecodeIndy d ^Object/1 vs]
+    (let [name (.-member d)
+          owner (.-owner d)]
+      (switch (.-site d)
+        0 (let [args (java.util.Arrays/copyOfRange vs 1 (alength vs))]
+            (if (nil? owner)
+                (Reflector/invokeInstanceMethod (aget vs 0) name args)
+                (Reflector/invokeInstanceMethodOfClass (aget vs 0) owner name args)))
+        1 (Reflector/invokeNoArgInstanceMember (aget vs 0) name false)
+        2 (Reflector/invokeNoArgInstanceMember (aget vs 0) name true)
+        3 (Reflector/invokeStaticMethod (RT/classForName owner) name vs)
+        (Reflector/invokeConstructor (RT/classForName owner) vs))))
 
   ;; a bootstrap method's static argument i of entry e (a constant, a Class, a MethodType's descriptor, a method
   ;; handle's pool index as an int[] {kind, index})
@@ -1148,6 +1170,7 @@
           (recur (unchecked-inc-int j))))
       (set! (.-ptypes d) pt)
       (set! (.-slots d) n)
+      (set! (.-ret d) (Bytecode/tc (Bytecode/ret desc)))
       (cond
         (or (.equals bsm "java/lang/invoke/LambdaMetafactory.metafactory")
             (.equals bsm "java/lang/invoke/LambdaMetafactory.altMetafactory"))
@@ -1194,6 +1217,20 @@
                 (aset ls (unchecked-dec-int j) (.bsmArg this (aget e j)))
                 (recur (unchecked-inc-int j))))
             (set! (.-labels d) ls)
+            d)
+        ;; the frozen Arbace compiler's sites (kinds 8 and 9)
+        (.equals bsm "arbace/lang/KeywordInvokeSite.bootstrap")
+          (do (set! (.-kind d) 8)
+              (set! (.-value d) (if (== (alength e) 2)
+                                    (RT/keyword nil (cast String (.bsmArg this (aget e 1))))
+                                    (RT/keyword (cast String (.bsmArg this (aget e 1))) (cast String (.bsmArg this (aget e 2))))))
+              d)
+        (.equals bsm "arbace/lang/ReflectorCallSite.bootstrap")
+          (let [cn (cast String (.bsmArg this (aget e 2)))]
+            (set! (.-kind d) 9)
+            (set! (.-member d) (cast String (.bsmArg this (aget e 1))))
+            (set! (.-owner d) (if (.isEmpty cn) nil cn))
+            (set! (.-site d) (.intValue (cast Integer (.bsmArg this (aget e 3)))))
             d)
         :else (throw (Bytecode/error 10 (java-str "bootstrap method " (.replace bsm \/ \.)
                                                   " is not in the Go build (doc/classes/BYTECODE-SURVEY.md §4)"))))))
