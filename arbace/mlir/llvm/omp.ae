@@ -1626,7 +1626,8 @@
 (defn- convert-simd!
   "convertOmpSimd: the private variables allocated, the reductions allocated, the private variables initialized, the reductions
   initialized, the linear variables (LinearClauseProcessor), the region converted as omp.simd.region (its loop nest a canonical loop), applySimd
-  (simdlen, safelen, order(concurrent); aligned and if refused, O4b); each reduction combined in place into its variable
+  (simdlen, safelen, order(concurrent), the aligned variables' loads at the source block's end, the if clause); each reduction
+  combined in place into its variable
   (red.value.N, red.private.value.N), the cleanup regions."
   [f]
   (let [s (segs f)
@@ -1642,6 +1643,14 @@
         simdlen (some-> (l/attr f :simdlen) l/int-value)
         safelen (some-> (l/attr f :safelen) l/int-value)
         concurrent? (= "concurrent" (some-> (l/attr f :order) l/enum-str))
+        ;; the aligned variables of a power-of-2 alignment: each loaded at the source block's end (its pointer type)
+        src l/*insert*
+        aligned (vec (keep (fn [[v a]]
+                             (let [n (biginteger (l/int-value a))
+                                   p (l/value-of v)]
+                               (when (and (pos? (.signum n)) (= 1 (.bitCount n)))
+                                 [(cfg/with-guard (cfg/set-ip-end! src) (ompb/load! (:t p) p nil)) n])))
+                           (map vector (:aligned_vars s) (or (l/resolve-alias (l/attr f :alignments)) []))))
         region (first (l/op-regions f))
         [cont _] (convert-omp-op-regions! region "omp.simd.region" false true)
         cli (or @*loop-info* (fail "the loop nest's CanonicalLoopInfo"))]
@@ -1650,7 +1659,7 @@
       (update-linear-vars! lp (ompb/cli-body cli) (ompb/cli-indvar cli)))
     (cfg/restore-ip! [cont (cfg/first-id cont)])
     (when lp (rewrite-in-place! lp (ompb/cli-body cli) (:latch cli)))
-    (ompb/apply-simd! cli (:aligned_vars s) (first (:if_expr s)) concurrent? simdlen safelen)
+    (ompb/apply-simd! cli aligned (some-> (first (:if_expr s)) l/value-of) concurrent? simdlen safelen)
     (when lp (emit-linear-stores! lp))
     (doseq [[i d] (map-indexed vector (:decls ri))]
       (let [byref? (nth (:byref ri) i)
