@@ -1,0 +1,276 @@
+(ns arbace.repr.mlir.ops.verify-acc
+  "OpenACC's verifiers (queue 633, track D-format5; doc/mlir/FORMAT.md, \"D-format5: tier 2's canonical prints\"): hand ports
+  at llvmorg-23.1.5 of mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp's LoopOp::verify (:3525-3738), UpdateOp::verify (:5045-5068),
+  WaitOp::verify (:5185-5194), ExitDataOp::verify (:4262-4283) and EnterDataOp::verify (:4353-4380), line by line, in the
+  C++'s order and with its messages, with the helpers they call (hasDeviceTypeValues and hasDeviceType :628-644, findSegment
+  :657-666, checkWaitAndAsyncConflict :724-747, checkPrivateOperands :2041-2056, verifyDeviceTypeCountMatch :2071-2080,
+  verifyDeviceTypeAndSegmentCountMatch :2082-2108, getValueInDeviceTypeSegment :2155-2163, hasDuplicateDeviceTypes
+  :3494-3505, checkDeviceTypes :3509-3523, LoopOp's hasVector/getVectorValue/hasWorker/getWorkerValue/getCollapseValue/
+  getGangValue/hasGang :3778-3867). AsmPrinter's verifyOpAndAdjustFlags prints an op that fails them generic
+  (asm/verify-failure), so their canonical print is MLIR's. A check the forms cannot answer (an operand's defining op without
+  the section's forms) is skipped, never guessed. Loading it registers the ports (verify-util/port!). Apache-2.0 WITH
+  LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private cpp "mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: ")
+
+;; mlir/include/mlir/Dialect/OpenACC/OpenACCOps.td:397-409: DeviceType's cases in their order (0 .. getMaxEnumValForDeviceType)
+(def ^:private device-types ["none" "star" "default" "host" "multicore" "nvidia" "radeon"])
+
+(defn- dt "DeviceTypeAttr::getValue: the case's string, nil for another attribute (the dyn_cast fails)." [x]
+  (b/enum-case x "acc" "device_type"))
+
+(defn- attr-vec "An optional ArrayAttr's elements (nil when absent)." [op ^String nm]
+  (let [x (c/get-attr op nm)] (when (vector? x) x)))
+
+(defn- has-device-type-values?
+  ;; OpenACC.cpp:628-630: hasDeviceTypeValues
+  [xs] (boolean (and xs (pos? (count xs)))))
+
+(defn- has-device-type?
+  ;; OpenACC.cpp:632-644: hasDeviceType
+  [xs ^String d] (and (has-device-type-values? xs) (boolean (some #(= d (dt %)) xs))))
+
+(defn- find-segment
+  ;; OpenACC.cpp:657-666: findSegment (the index of the first device type equal to `d`)
+  [xs ^String d] (first (keep-indexed (fn [i x] (when (= d (dt x)) i)) xs)))
+
+(defn- group-values "An ODS operand group's values ([] without the section's forms: the values are nil)." [op ^String nm]
+  (vu/var-values op nm))
+
+(defn- group-size "An ODS operand group's size." ^long [op ^String nm] (count (get (vu/operand-groups op) nm)))
+
+(defn- value-in-device-type-segment
+  ;; OpenACC.cpp:2155-2163: getValueInDeviceTypeSegment: the value (here: its position, so that it is known without the
+  ;; section's forms) at the device type's segment, nil when none
+  [xs ^long n ^String d]
+  (when xs (when-let [pos (find-segment xs d)] (when (< (long pos) n) pos))))
+
+(defn- verify-device-type-count-match
+  ;; OpenACC.cpp:2071-2080: verifyDeviceTypeCountMatch
+  [op ^long n device-types-attr ^String keyword]
+  (when (and (pos? n) (or (nil? device-types-attr) (not= (count device-types-attr) n)))
+    (c/op-error op (str keyword " operands count must match " keyword " device_type count"))))
+
+(defn- verify-device-type-and-segment-count-match
+  ;; OpenACC.cpp:2082-2108: verifyDeviceTypeAndSegmentCountMatch (maxInSegment 0: the callers here pass none)
+  [op ^long n segments device-types-attr ^String keyword]
+  (let [segs (when segments (map long (c/array-values segments)))
+        in-segs (reduce + 0 segs)]
+    (cond (or (not= in-segs n) (and (nil? device-types-attr) (pos? n)))
+          (c/op-error op (str keyword " operand count does not match count in segments"))
+          (and device-types-attr (not= (count device-types-attr) (count segs)))
+          (c/op-error op (str keyword " segment count does not match device_type count")))))
+
+(defn- check-device-types
+  ;; OpenACC.cpp:3509-3523: checkDeviceTypes: the first duplicate's case, `none` for an element not a DeviceTypeAttr
+  [xs]
+  (when xs
+    (loop [[x & more] xs seen #{}]
+      (when (some? x)
+        (let [d (dt x)]
+          (cond (nil? d) "none"
+                (contains? seen d) d
+                :else (recur more (conj seen d))))))))
+
+(defn- duplicate-error [op d ^String what]
+  (c/op-error op (str "duplicate device_type `" d "` found in " what " attribute")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; checkWaitAndAsyncConflict, checkPrivateOperands
+
+(defn- check-wait-and-async-conflict
+  ;; OpenACC.cpp:724-747: checkWaitAndAsyncConflict<Op> (emitError: the message alone), each device type in the enum's order
+  [op]
+  (some (fn [d]
+          (cond (and (has-device-type? (attr-vec op "asyncOperandsDeviceType") d) (has-device-type? (attr-vec op "asyncOnly") d))
+                "asyncOnly attribute cannot appear with asyncOperand"
+                (and (has-device-type? (attr-vec op "waitOperandsDeviceType") d) (has-device-type? (attr-vec op "waitOnly") d))
+                "wait attribute cannot appear with waitOperands"))
+        device-types))
+
+(defn- defining-op-name "The name of the operand value's defining op; ::unknown without the section's forms." [v]
+  (if (and (vu/known?) v) (some-> (vu/defining-op v) asm/op-name) ::unknown))
+
+(defn- check-private-operands
+  ;; OpenACC.cpp:2041-2056: checkPrivateOperands<OpT, RecipeOpT>
+  [op ^String nm ^String op-t ^String operand-name]
+  (when (vu/known?)
+    (loop [[v & more] (group-values op nm) seen #{}]
+      (when v
+        (cond (not= op-t (defining-op-name v)) (c/op-error op (str "expected " operand-name " as defining op"))
+              (contains? seen (first v)) (c/op-error op (str operand-name " operand appears more than once"))
+              :else (recur more (conj seen (first v))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; acc.loop
+
+(defn- gang-value?
+  ;; OpenACC.cpp:3838-3861: LoopOp::getGangValue(gangArgType, deviceType) != nullptr
+  [op ^String arg-type ^String d]
+  (let [n (group-size op "gangOperands")]
+    (when (pos? n)
+      (when-let [dts (attr-vec op "gangOperandsDeviceType")]
+        (when-let [pos (find-segment dts d)]
+          (let [segs (vec (map long (c/array-values (c/get-attr op "gangOperandsSegments"))))
+                before (reduce + 0 (subvec segs 0 pos))
+                arg-types (attr-vec op "gangOperandsArgType")]
+            (some (fn [i] (= arg-type (b/enum-case (nth arg-types i nil) "acc" "gang_arg_type")))
+                  (range before (min n (+ before (long (nth segs pos 0))))))))))))
+
+(defn- loop-like? "isa<LoopLikeOpInterface>." [o]
+  (asm/op-has-trait? (asm/op-name o) "::mlir::LoopLikeOpInterface::Trait"))
+
+(defn- nested-ops [o] (for [r (asm/op-regions o) blk (rest r) x (drop 3 blk)] x))
+
+(defn- verify-container-like
+  ;; OpenACC.cpp:3696-3735: a container-like acc.loop holds collapseCount nested loop-like ops (Region::walk<PreOrder>
+  ;; interrupted at the first sibling or once enough are found); without the section's forms the parents are unknown: skipped
+  [op ^long collapse-count]
+  (when (vu/known?)
+    (let [expected (volatile! op) left (volatile! collapse-count) sibling (volatile! false)
+          walk (fn walk [o]
+                 ;; true: interrupt
+                 (or (when (loop-like? o)
+                       (if (not (identical? (vu/form-of (first (filter loop-like? (vu/ancestors-of o)))) (vu/form-of @expected)))
+                         (do (vreset! sibling true) true)
+                         (do (vswap! left dec) (vreset! expected o) false)))
+                     (zero? (long @left))
+                     (some walk (nested-ops o))))]
+      (some walk (nested-ops op))
+      (cond @sibling "found sibling loops inside container-like acc.loop"
+            (not (zero? (long @left))) "failed to find enough loop-like operations inside container-like acc.loop"))))
+
+(defn- verify-loop
+  ;; OpenACC.cpp:3525-3738: LoopOp::verify (emitError: the message alone; emitOpError: prefixed)
+  [op]
+  (let [ub (group-size op "upperbound") lb (group-size op "lowerbound") step (group-size op "step")
+        incl (c/get-attr op "inclusiveUpperbound")
+        collapse (attr-vec op "collapse") collapse-dt (attr-vec op "collapseDeviceType")
+        ngang (group-size op "gangOperands") gang-arg-types (attr-vec op "gangOperandsArgType")
+        gang (attr-vec op "gang") worker (attr-vec op "worker") vector (attr-vec op "vector")
+        auto (attr-vec op "auto_") independent (attr-vec op "independent") seq (attr-vec op "seq")
+        combined (c/get-attr op "combined")]
+    (or
+     (when (not= ub step) "number of upperbounds expected to be the same as number of steps")
+     (when (not= ub lb) "number of upperbounds expected to be the same as number of lowerbounds")
+     (when (and (pos? ub) incl (not= ub (count (c/array-values incl))))
+       "inclusiveUpperbound size is expected to be the same as upperbound size")
+     ;; Check collapse
+     (when (and collapse (not collapse-dt))
+       (c/op-error op "collapse device_type attr must be define when collapse attr is present"))
+     (when (and collapse collapse-dt (not= (count collapse) (count collapse-dt)))
+       (c/op-error op "collapse attribute count must match collapse device_type count"))
+     (when-let [d (check-device-types collapse-dt)] (duplicate-error op d "collapseDeviceType"))
+     ;; Check gang
+     (when (pos? ngang)
+       (cond (nil? gang-arg-types)
+             (c/op-error op "gangOperandsArgType attribute must be defined when gang operands are present")
+             (not= ngang (count gang-arg-types))
+             (c/op-error op "gangOperandsArgType attribute count must match gangOperands count")))
+     (when gang (when-let [d (check-device-types gang)] (duplicate-error op d "gang")))
+     (verify-device-type-and-segment-count-match op ngang (c/get-attr op "gangOperandsSegments")
+                                                 (attr-vec op "gangOperandsDeviceType") "gang")
+     ;; Check worker
+     (when-let [d (check-device-types worker)] (duplicate-error op d "worker"))
+     (when-let [d (check-device-types (attr-vec op "workerNumOperandsDeviceType"))]
+       (duplicate-error op d "workerNumOperandsDeviceType"))
+     (verify-device-type-count-match op (group-size op "workerNumOperands") (attr-vec op "workerNumOperandsDeviceType") "worker")
+     ;; Check vector
+     (when-let [d (check-device-types vector)] (duplicate-error op d "vector"))
+     (when-let [d (check-device-types (attr-vec op "vectorOperandsDeviceType"))]
+       (duplicate-error op d "vectorOperandsDeviceType"))
+     (verify-device-type-count-match op (group-size op "vectorOperands") (attr-vec op "vectorOperandsDeviceType") "vector")
+     (verify-device-type-and-segment-count-match op (group-size op "tileOperands") (c/get-attr op "tileOperandsSegments")
+                                                 (attr-vec op "tileOperandsDeviceType") "tile")
+     ;; auto, independent and seq attribute are mutually exclusive (hasDuplicateDeviceTypes over one set)
+     (let [ds (keep dt (concat auto independent seq))]
+       (when (not= (count ds) (count (distinct ds)))
+         "only one of auto, independent, seq can be present at the same time"))
+     ;; at least one of auto, independent, or seq for the device-independent default clauses
+     (when-not (some #(= "none" (dt %)) (concat seq independent auto))
+       "at least one of auto, independent, seq must be present")
+     ;; Gang, worker and vector are incompatible with seq.
+     (when seq
+       (some (fn [x]
+               (let [d (dt x)
+                     n-vec (group-size op "vectorOperands") n-wrk (group-size op "workerNumOperands")]
+                 (when (or (has-device-type? vector d)
+                           (value-in-device-type-segment (attr-vec op "vectorOperandsDeviceType") n-vec d)
+                           (has-device-type? worker d)
+                           (value-in-device-type-segment (attr-vec op "workerNumOperandsDeviceType") n-wrk d)
+                           (has-device-type? gang d)
+                           (gang-value? op "Num" d) (gang-value? op "Dim" d) (gang-value? op "Static" d))
+                   "gang, worker or vector cannot appear with seq")))
+             seq))
+     (check-private-operands op "privateOperands" "acc.private" "private")
+     (check-private-operands op "firstprivateOperands" "acc.firstprivate" "firstprivate")
+     (check-private-operands op "reductionOperands" "acc.reduction" "reduction")
+     (when (and (some? combined)
+                (not (#{"parallel_loop" "kernels_loop" "serial_loop"} (b/enum-case combined "acc" "combined_constructs"))))
+       "unexpected combined constructs attribute")
+     ;; Check non-empty body().
+     (when (c/region-empty? (first (asm/op-regions op))) "expected non-empty body.")
+     (let [container-like (zero? lb)]
+       (if (some? (c/get-attr op "unstructured"))
+         (when-not container-like "unstructured acc.loop must not have induction variables")
+         (when container-like
+           ;; getCollapseValue (:3818-3832): the none device type's entry, else 1; then the largest entry
+           (let [base (or (when-let [pos (and collapse (find-segment collapse-dt "none"))] (c/int-value (nth collapse pos nil))) 1)
+                 cnt (reduce max (long base) (map #(long (c/int-value %)) collapse))]
+             (verify-container-like op cnt))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; acc.update, acc.wait, acc.enter_data, acc.exit_data
+
+(defn- verify-data-operands-defined-by
+  "Each dataClauseOperands' defining op named in `names`, else `msg` (emitError); skipped without the section's forms."
+  [op names ^String msg]
+  (when (vu/known?)
+    (when (some #(not (contains? names (defining-op-name %))) (group-values op "dataClauseOperands")) msg)))
+
+(defn- verify-update
+  ;; OpenACC.cpp:5045-5068: UpdateOp::verify
+  [op]
+  (or (when (zero? (group-size op "dataClauseOperands")) "at least one value must be present in dataOperands")
+      (verify-device-type-count-match op (group-size op "asyncOperands") (attr-vec op "asyncOperandsDeviceType") "async")
+      (verify-device-type-and-segment-count-match op (group-size op "waitOperands") (c/get-attr op "waitOperandsSegments")
+                                                  (attr-vec op "waitOperandsDeviceType") "wait")
+      (check-wait-and-async-conflict op)
+      (verify-data-operands-defined-by op #{"acc.update_device" "acc.update_host" "acc.getdeviceptr"}
+                                       "expect data entry/exit operation or acc.getdeviceptr as defining op")))
+
+(defn- verify-wait
+  ;; OpenACC.cpp:5185-5194: WaitOp::verify
+  [op]
+  (cond (and (pos? (group-size op "asyncOperand")) (some? (c/get-attr op "async")))
+        "async attribute cannot appear with asyncOperand"
+        (and (pos? (group-size op "waitDevnum")) (zero? (group-size op "waitOperands")))
+        "wait_devnum cannot appear without waitOperands"))
+
+(defn- verify-data-exit-or-enter
+  ;; OpenACC.cpp:4262-4283 (ExitDataOp::verify) and :4353-4380 (EnterDataOp::verify)
+  [op ^String what]
+  (cond (zero? (group-size op "dataClauseOperands"))
+        (str "at least one operand must be present in dataOperands on the " what " data operation")
+        (and (pos? (group-size op "asyncOperand")) (some? (c/get-attr op "async")))
+        "async attribute cannot appear with asyncOperand"
+        (and (pos? (group-size op "waitOperands")) (some? (c/get-attr op "wait")))
+        "wait attribute cannot appear with waitOperands"
+        (and (pos? (group-size op "waitDevnum")) (zero? (group-size op "waitOperands")))
+        "wait_devnum cannot appear without waitOperands"
+        (= "enter" what)
+        (verify-data-operands-defined-by op #{"acc.attach" "acc.create" "acc.copyin"} "expect data entry operation as defining op")))
+
+(defn- reg [nm f lines] (vu/port! nm {:verify f :cpp [(str cpp lines)] :by "D-format5"}))
+
+(reg "acc.loop" verify-loop "LoopOp::verify (:3525-3738)")
+(reg "acc.update" verify-update "UpdateOp::verify (:5045-5068)")
+(reg "acc.wait" verify-wait "WaitOp::verify (:5185-5194)")
+(reg "acc.exit_data" #(verify-data-exit-or-enter % "exit") "ExitDataOp::verify (:4262-4283)")
+(reg "acc.enter_data" #(verify-data-exit-or-enter % "enter") "EnterDataOp::verify (:4353-4380)")
