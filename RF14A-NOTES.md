@@ -129,3 +129,16 @@ See "Log" at the end, newest last.
 - The timing's script `.tmp/p1c/measure-comp.sh` (rust-threads-1207's .tmp/p1/measure.sh with RF_EXE=compiled, RF11_GOMEMLIMIT
   40960MiB, RF11_PROCS 8, its own RF11_WORK and probe state), to run as `HEAVY_MEM_GIB=40 heavy-lock .tmp/p1c/measure-comp.sh`
   after the validation.
+- 11:19-11:42 UTC: the compiled validation runs (RF_EXE=compiled; admitted after javac's tool build): panics 178 s (eval 418),
+  intrinsics 1,008 s (eval 1,535), unwind 207 s (eval 358); user CPU 246 / 1,544 / 259 s (eval 593 / 2,238 / 468); peaks 7.9 /
+  10.7 / 8.0 GiB (eval 8.6 / 11.4 / 8.6). `.tmp/val/cmp.sh`: every file of the work dirs equal (21, 22, 22: the IR `SAMPLE.ours.ll`,
+  the record, build-run.log, the captures, std-iface.edn, std-names.edn, front.tsv, mono.log, upstream-defs.txt) but the expected:
+  `std-crates-native.log` (the line `rust-front: RF_EXE: the front compiled, ...`), `batch.log` (the probe state's name: its key
+  holds `setting RF_EXE=compiled`, by design, above) and panics' `core-attrs.log` (the first run regenerated the kit's
+  core-attrs.edn, the later found it current). The kept probe states (`.tmp/val/*.state/SAMPLE.KEY.edn`) equal with the key replaced;
+  their inputs differ by that setting alone. **Equal: no fix needed.**
+- Found on the way, the kit's, not RF14a's: core-attrs.edn was regenerated (its key moved: arbace/rust/front/mono.ae changed through
+  the merges since 1967be4e8) to `{}` ("0 functions' attributes", every file "not a module file"), because the kit's
+  `.tmp/rust-front/core/modules.txt`, copied from rust-threads-1207, names that worktree's paths. The validation ran on the empty
+  attributes on both sides (equal); for the timing both files are made afresh here, evaluated then compiled and compared
+  (`.tmp/val/attrs.sh`, HEAVY_MEM_GIB=8; the kit's earlier files kept in `.tmp/val/kit-before/`).
