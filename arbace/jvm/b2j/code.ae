@@ -1,0 +1,940 @@
+;; b2j's method bodies (doc/jvm/B2J.md, "The method body"): a method's bytecode lifted to Java forms that state its control
+;; flow explicitly, with no structuring heuristics (doc/classes/CLASSFILE-CROP-SURVEY.md §8.2): the basic blocks numbered, the
+;; body a loop over a switch on the block number, every local a typed variable per slot and kind, every operand stack slot a
+;; typed variable per depth and kind, the exceptions caught around the dispatch and sent to the handler the exception table
+;; names for the current block. The kinds come from an abstract interpretation of the instructions (JVMS 4.10.2.2's, reduced to
+;; the kinds: a reference is held as an Object and cast at each use to the type the use's descriptor states).
+;;
+;; A crop's namespace (arbace_crop_paths), evaluated from the checkout.
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns arbace.jvm.b2j.code
+  (:require [arbace.string :as str]
+            [arbace.jvm.b2j.types :as t :refer [refuse]]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; instructions
+
+(def ^:private short-ops
+  (into {} (for [[base k] '[[iload :i] [lload :l] [fload :f] [dload :d] [aload :a]
+                            [istore :i] [lstore :l] [fstore :f] [dstore :d] [astore :a]]
+                 n (range 4)]
+             [(symbol (str base "_" n)) [base n]])))
+
+(def ^:private const-ops
+  '{iconst_m1 [:I -1] iconst_0 [:I 0] iconst_1 [:I 1] iconst_2 [:I 2] iconst_3 [:I 3] iconst_4 [:I 4] iconst_5 [:I 5]
+    lconst_0 [:J 0] lconst_1 [:J 1]
+    fconst_0 [:F (float 0.0)] fconst_1 [:F (float 1.0)] fconst_2 [:F (float 2.0)]
+    dconst_0 [:D 0.0] dconst_1 [:D 1.0]})
+
+(defn normalize
+  "The instruction list of a symbolic Code (labels and [mnemonic operand ...]) as {:insns [{:op :args :i}] :labels {L i}},
+  the short forms and widths folded (iload_1 as iload 1, ldc_w as ldc, goto_w as goto, wide's instruction as itself)."
+  [items]
+  (loop [xs items i 0 out (transient []) labels (transient {})]
+    (if-let [x (first xs)]
+      (if (symbol? x)
+        (recur (next xs) i out (assoc! labels x i))
+        (let [[op & args] x
+              [op args] (cond (= op 'wide) [(first args) (vec (rest args))]
+                              (short-ops op) (let [[b n] (short-ops op)] [b [n]])
+                              ('#{ldc_w ldc2_w} op) ['ldc (vec args)]
+                              (= op 'goto_w) ['goto (vec args)]
+                              (= op 'jsr_w) ['jsr (vec args)]
+                              :else [op (vec args)])]
+          (recur (next xs) (inc i) (conj! out {:op op :args args :i i}) labels)))
+      {:insns (persistent! out) :labels (persistent! labels)})))
+
+(def ^:private cond-ops '#{ifeq ifne iflt ifge ifgt ifle if_icmpeq if_icmpne if_icmplt if_icmpge if_icmpgt if_icmple
+                           if_acmpeq if_acmpne ifnull ifnonnull})
+(def ^:private end-ops '#{goto jsr ret tableswitch lookupswitch ireturn lreturn freturn dreturn areturn return athrow})
+
+(defn- targets
+  "The instruction indices insn may branch to (lab: label to index)."
+  [{:keys [op args]} lab]
+  (cond (cond-ops op) [(lab (first args))]
+        ('#{goto jsr} op) [(lab (first args))]
+        (= op 'tableswitch) (into [(lab (first args))] (map lab (nth args 3)))
+        (= op 'lookupswitch) (into [(lab (first args))] (map (comp lab second) (second args)))
+        :else []))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the method's context while it is lifted
+
+(def ^:dynamic *m*
+  "An atom: {:class own internal name :vars {sym vkind} :temps n :news {insn class} :ctor-calls #{insn} :bsms [...]
+  :ret-locals locals :this? bool :emit? bool}."
+  nil)
+
+(defn- mget [k] (get @*m* k))
+
+(defn- var! [s vk] (swap! *m* update :vars assoc s vk) s)
+(defn lvar [n vk] (var! (symbol (str "l" n "_" (name vk))) vk))
+(defn svar [d vk] (var! (symbol (str "s" d "_" (name vk))) vk))
+(defn tvar [vk] (let [n (:temps (swap! *m* update :temps (fnil inc 0)))] (var! (symbol (str "t" n "_" (name vk))) vk)))
+
+(defn- refs? [e s] (cond (symbol? e) (= e s) (seq? e) (boolean (some #(refs? % s) e)) (vector? e) (boolean (some #(refs? % s) e)) :else false))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the simulation: {:locals [kind ...] :stack [{:k kind :e expr} ...] :code [stmt ...] :term {...}}
+
+(defn- emit [sim stmt] (update sim :code conj stmt))
+
+(defn- protect
+  "Before variable v is written: the stack entries whose expressions read it kept in fresh temporaries."
+  [sim v]
+  (reduce (fn [sim i]
+            (let [{:keys [k e]} (get-in sim [:stack i])]
+              (if (and e (refs? e v) (not (t/uninit? k)))
+                (let [tv (tvar (t/vkind k))]
+                  (-> sim (emit (list 'set! tv e)) (assoc-in [:stack i :e] tv)))
+                sim)))
+          sim (range (count (:stack sim)))))
+
+(defn- push [sim k e] (update sim :stack conj {:k k :e e}))
+
+(defn- push-val
+  "The value of expression e (of kind k) computed now into the stack variable of its depth, and pushed."
+  [sim k e]
+  (let [v (svar (count (:stack sim)) (t/vkind k))]
+    (-> (protect sim v) (emit (list 'set! v e)) (push k v))))
+
+(defn- pop1 [sim]
+  (let [s (:stack sim)]
+    (when (empty? s) (refuse :stack "pop of an empty stack"))
+    [(peek s) (assoc sim :stack (pop s))]))
+
+(defn- popn [sim n] (loop [sim sim n n out ()] (if (zero? n) [(vec out) sim] (let [[x sim] (pop1 sim)] (recur sim (dec n) (cons x out))))))
+
+(defn- cat2? [entry] (t/wide? (:k entry)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values at their uses
+
+(def object-desc "Ljava/lang/Object;")
+
+(defn cast-ref
+  "Entry x's expression as a reference of descriptor d: cast unless its static type is d, null or d is Object."
+  [{:keys [k e]} ^String d]
+  (when (t/uninit? k) (refuse :uninit "an uninitialized object used as a value"))
+  (if (or (= d object-desc) (nil? e)
+          (and (string? e) (= d "Ljava/lang/String;"))
+          (and (= e (quote this)) (= d (t/internal->desc (mget :class)))))
+    e
+    (list (quote cast) (t/desc-sym d) e)))
+
+(defn arg-expr
+  "Entry x as an argument of descriptor d (the JVM passes an int for boolean, byte, char and short)."
+  [x ^String d]
+  (let [e (:e x)]
+    (case (.charAt d 0)
+      \Z (list 'not (list '== 0 e))
+      \B (list 'unchecked-byte e)
+      \C (list 'unchecked-char e)
+      \S (list 'unchecked-short e)
+      (\I \J \F \D) e
+      (cast-ref x d))))
+
+(defn store-expr
+  "Entry x stored into a field or an array element of descriptor d (putfield's and bastore's narrowing: a boolean its low bit)."
+  [x ^String d]
+  (let [e (:e x)]
+    (case (.charAt d 0)
+      \Z (list '== 1 (list 'bit-and-int e 1))
+      (arg-expr x d))))
+
+(defn result-expr
+  "A call's or a field's value of descriptor d as the value of its kind (a boolean as an int)."
+  [e ^String d]
+  (if (= \Z (.charAt d 0)) (list 'if e 1 0) e))
+
+(defn- float-lit [^String bits]
+  (let [b (unchecked-int (Long/parseLong bits 16)) f (Float/intBitsToFloat b)]
+    (cond (Float/isNaN f) (if (= b 0x7fc00000) 'Float/NaN (list 'Float/intBitsToFloat (list 'unchecked-int (long b))))
+          (= f Float/POSITIVE_INFINITY) 'Float/POSITIVE_INFINITY
+          (= f Float/NEGATIVE_INFINITY) 'Float/NEGATIVE_INFINITY
+          :else (list 'float (double f)))))
+
+(defn- double-lit [^String bits]
+  (let [b (.longValue (BigInteger. bits 16)) d (Double/longBitsToDouble b)]
+    (cond (Double/isNaN d) (if (= b 0x7ff8000000000000) 'Double/NaN (list 'Double/longBitsToDouble b))
+          (= d Double/POSITIVE_INFINITY) 'Double/POSITIVE_INFINITY
+          (= d Double/NEGATIVE_INFINITY) 'Double/NEGATIVE_INFINITY
+          :else d)))
+
+(def ^:private arith
+  '{iadd [:I unchecked-add-int] isub [:I unchecked-subtract-int] imul [:I unchecked-multiply-int]
+    idiv [:I unchecked-divide-int] irem [:I unchecked-remainder-int]
+    ishl [:I bit-shift-left-int] ishr [:I bit-shift-right-int] iushr [:I unsigned-bit-shift-right-int]
+    iand [:I bit-and-int] ior [:I bit-or-int] ixor [:I bit-xor-int]
+    ladd [:J unchecked-add] lsub [:J unchecked-subtract] lmul [:J unchecked-multiply] ldiv [:J unchecked-divide]
+    lrem [:J unchecked-remainder] lshl [:J bit-shift-left] lshr [:J bit-shift-right] lushr [:J unsigned-bit-shift-right]
+    land [:J bit-and] lor [:J bit-or] lxor [:J bit-xor]
+    fadd [:F unchecked-add-float] fsub [:F unchecked-subtract-float] fmul [:F unchecked-multiply-float]
+    fdiv [:F unchecked-divide-float] frem [:F unchecked-remainder-float]
+    dadd [:D unchecked-add] dsub [:D unchecked-subtract] dmul [:D unchecked-multiply] ddiv [:D unchecked-divide]
+    drem [:D unchecked-remainder]})
+
+(def ^:private unary
+  '{ineg [:I unchecked-negate-int] lneg [:J unchecked-negate] fneg [:F unchecked-negate-float] dneg [:D unchecked-negate]
+    i2l [:J unchecked-long] i2f [:F unchecked-float] i2d [:D unchecked-double] l2i [:I unchecked-int] l2f [:F unchecked-float]
+    l2d [:D unchecked-double] f2i [:I unchecked-int] f2l [:J unchecked-long] f2d [:D unchecked-double] d2i [:I unchecked-int]
+    d2l [:J unchecked-long] d2f [:F unchecked-float] i2b [:I unchecked-byte] i2c [:I unchecked-char] i2s [:I unchecked-short]})
+
+(def ^:private newarray-types {4 "[Z" 5 "[C" 6 "[F" 7 "[D" 8 "[B" 9 "[S" 10 "[I" 11 "[J"})
+
+(def ^:private aload-ops '{iaload ["[I" :I] laload ["[J" :J] faload ["[F" :F] daload ["[D" :D] aaload ["[Ljava/lang/Object;" nil]
+                           caload ["[C" :I] saload ["[S" :I]})
+(def ^:private astore-ops '{iastore "[I" lastore "[J" fastore "[F" dastore "[D" aastore "[Ljava/lang/Object;"
+                            castore "[C" sastore "[S"})
+
+(defn- arr [x ^String d] (list (quote cast) (t/desc-sym d) (:e x)))
+
+(defn- static-desc [x] (when (t/ref? (:k x)) (let [d (second (:k x))] (when (string? d) d))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; locals
+
+(defn- set-local-kind [locals n k]
+  (let [locals (assoc locals n k)
+        locals (if (and (pos? n) (t/wide? (get locals (dec n)))) (assoc locals (dec n) :top) locals)]
+    (if (t/wide? k) (assoc locals (inc n) :top) locals)))
+
+(defn- load-local [sim n vk]
+  (let [k (get-in sim [:locals n])]
+    (when (nil? k) (refuse :locals "local " n " beyond max_locals"))
+    (case vk
+      :i (push sim :I (lvar n :i))
+      :l (push sim :J (lvar n :j))
+      :f (push sim :F (lvar n :f))
+      :d (push sim :D (lvar n :d))
+      :a (cond (t/uninit? k) (push sim k nil)
+               (= k :R) (push sim :R (lvar n :r))
+               (and (zero? n) (mget :this?)) (push sim [:A (t/internal->desc (mget :class))] 'this)
+               :else (push sim (if (t/ref? k) k [:A nil]) (lvar n :a))))))
+
+(defn- store-local [sim n vk]
+  (let [[x sim] (pop1 sim)
+        k (:k x)]
+    (when (>= n (count (:locals sim))) (refuse :locals "local " n " beyond max_locals"))
+    (cond
+      (t/uninit? k) (assoc sim :locals (set-local-kind (:locals sim) n k))
+      :else
+      (let [k (cond (= vk :a) (if (= k :R) :R k) (= vk :l) :J (= vk :i) :I (= vk :f) :F :else :D)
+            v (lvar n (t/vkind k))
+            sim (protect sim v)
+            sim (if (= (:e x) v) sim (emit sim (list 'set! v (:e x))))]
+        (assoc sim :locals (set-local-kind (:locals sim) n k))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; members
+
+(defn member-sym [^String owner ^String name] (symbol (str (t/class-sym owner)) (t/member-name name)))
+
+(defn tags [params] (mapv t/desc-sym params))
+
+(defn- with-tags [s params] (with-meta s {:param-tags (tags params)}))
+
+(defn- call-args [sim params]
+  (let [[xs sim] (popn sim (count params))]
+    [(mapv arg-expr xs params) sim]))
+
+(defn- push-result [sim call ^String ret]
+  (if (= ret "V")
+    (emit sim call)
+    (push-val sim (t/desc-kind ret) (result-expr call ret))))
+
+(declare lift-indy lift-condy condy-expr)
+
+(defn- own? [owner] (= owner (mget :class)))
+
+(defn- invoke [sim op [h owner name desc]]
+  (let [[params ret] (t/method-desc desc)
+        [args sim] (call-args sim params)]
+    (case op
+      invokestatic (push-result sim (list* (with-tags (member-sym owner name) params) args) ret)
+      (invokevirtual invokeinterface)
+      (let [[r sim] (pop1 sim)]
+        (when (t/uninit? (:k r)) (refuse :uninit "a call on an uninitialized object"))
+        (if (str/starts-with? owner "[")
+          (push-result sim (list* (symbol (str "." (t/member-name name))) (arr r owner) args) ret)
+          (let [sig-poly (and (= owner "java/lang/invoke/MethodHandle") (#{"invoke" "invokeExact"} name))
+                head (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name name))) params)
+                call (list* head (cast-ref r (t/internal->desc owner)) args)
+                call (if sig-poly (with-meta call {:tag (t/desc-sym ret)}) call)]
+            (push-result sim call ret))))
+      invokespecial
+      (let [[r sim] (pop1 sim)
+            k (:k r)]
+        (cond
+          (and (= name "<init>") (vector? k) (= :U (first k)))
+          (let [cls ((mget :news) (second k))
+                _ (when (not= cls owner) (refuse :uninit "new " cls " initialized by " owner "'s constructor"))
+                v (tvar :a)
+                nk [:A (t/internal->desc owner)]
+                sim (emit sim (list 'set! v (list* (with-tags (symbol (str (t/class-sym owner) ".")) params) args)))
+                sim (update sim :stack (fn [s] (mapv #(if (= k (:k %)) {:k nk :e v} %) s)))]
+            (reduce (fn [sim n]
+                      (if (= k (get-in sim [:locals n]))
+                        (-> sim (emit (list 'set! (lvar n :a) v)) (assoc-in [:locals n] nk))
+                        sim))
+                    sim (range (count (:locals sim)))))
+
+          (and (= name "<init>") (= k :UT))
+          (let [kind (cond (own? owner) 'this. (= owner (mget :super)) 'super.
+                           :else (refuse :ctor "this's constructor call names " owner))
+                nk [:A (t/internal->desc (mget :class))]]
+            (swap! *m* update :ctor-calls (fnil conj #{}) (mget :insn))
+            (-> sim
+                (assoc :ctor-call (list* (with-tags kind params) args))
+                (update :stack (fn [s] (mapv #(if (= :UT (:k %)) {:k nk :e 'this} %) s)))
+                (update :locals (fn [ls] (mapv #(if (= :UT %) nk %) ls)))))
+
+          (= name "<init>") (refuse :uninit "a constructor called on an initialized object")
+
+          (not= (:e r) 'this) (refuse :invokespecial "invokespecial on another receiver than this")
+
+          (own? owner)
+          (push-result sim (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name name))) params) 'this args) ret)
+
+          (= h :imethod)
+          (push-result sim (list* (symbol (str "." (t/member-name name))) (symbol (str (t/class-sym owner)) "super") args) ret)
+
+          :else
+          (push-result sim (list* (with-tags (symbol (str "." (t/member-name name))) params) (quote super) args) ret))))))
+
+(defn- field-op [sim op [_ owner name desc]]
+  (let [k (t/desc-kind desc)]
+    (case op
+      getstatic (push-val sim k (result-expr (member-sym owner name) desc))
+      putstatic (let [[x sim] (pop1 sim)] (emit sim (list 'set! (member-sym owner name) (store-expr x desc))))
+      getfield (let [[o sim] (pop1 sim)]
+                 (when (t/uninit? (:k o)) (refuse :uninit "getfield of an uninitialized object"))
+                 (push-val sim k (result-expr (list (symbol (str ".-" (t/member-name name))) (cast-ref o (t/internal->desc owner))) desc)))
+      putfield (let [[x sim] (pop1 sim) [o sim] (pop1 sim)
+                     target (cond (= :UT (:k o)) 'this
+                                  (t/uninit? (:k o)) (refuse :uninit "putfield on an object before its constructor")
+                                  :else (cast-ref o (t/internal->desc owner)))]
+                 (emit sim (list 'set! (list (symbol (str ".-" (t/member-name name))) target) (store-expr x desc)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; one instruction
+
+(defn- binop [sim op]
+  (let [[k f] (arith op)
+        [b sim] (pop1 sim) [a sim] (pop1 sim)]
+    (push-val sim k (list f (:e a) (:e b)))))
+
+(defn exec
+  "Simulates instruction insn on sim (lab: label to instruction index)."
+  [sim {:keys [op args i] :as insn} lab]
+  (swap! *m* assoc :insn i)
+  (cond
+    (const-ops op) (let [[k v] (const-ops op)] (push sim k v))
+    (arith op) (binop sim op)
+    (unary op) (let [[k f] (unary op) [a sim] (pop1 sim)] (push-val sim k (list f (:e a))))
+    (aload-ops op)
+    (let [[d k] (aload-ops op) [ix sim] (pop1 sim) [a sim] (pop1 sim)
+          k (or k (let [sd (static-desc a)] [:A (when (and sd (str/starts-with? sd "[")) (t/elem-desc sd))]))
+          ad (if (= op 'aaload) (or (when-let [sd (static-desc a)] (when (str/starts-with? sd "[L") sd)) d) d)]
+      (push-val sim k (list 'aget (arr a ad) (:e ix))))
+    (astore-ops op)
+    (let [d (astore-ops op) [x sim] (pop1 sim) [ix sim] (pop1 sim) [a sim] (pop1 sim)]
+      (emit sim (list 'aset (arr a d) (:e ix) (if (= op 'aastore) (:e x) (store-expr x (subs d 1))))))
+    :else
+    (case op
+      nop sim
+      aconst_null (push sim [:A :null] nil)
+      (bipush sipush) (push sim :I (long (first args)))
+      ldc (let [[h a :as e] (first args)]
+            (case h
+              :int (push sim :I (long a))
+              :long (push sim :J (long a))
+              :float (push sim :F (float-lit a))
+              :double (push sim :D (double-lit a))
+              :string (push sim [:A "Ljava/lang/String;"] a)
+              :class (push sim [:A "Ljava/lang/Class;"] (t/class-sym a))
+              :mtype (push-val sim [:A "Ljava/lang/invoke/MethodType;"]
+                               (list 'java.lang.invoke.MethodType/fromMethodDescriptorString a
+                                     (list '.getClassLoader (t/class-sym (mget :class)))))
+              :dynamic (lift-condy sim e)
+              (refuse :ldc "ldc of " (pr-str h))))
+      (iload lload fload dload aload) (load-local sim (first args) (keyword (subs (name op) 0 1)))
+      (istore lstore fstore dstore astore) (store-local sim (first args) (keyword (subs (name op) 0 1)))
+      iinc (let [[n c] args v (lvar n :i) sim (protect sim v)]
+             (-> sim (emit (list 'set! v (list 'unchecked-add-int v (long c))))
+                 (assoc :locals (set-local-kind (:locals sim) n :I))))
+      baload (let [[ix sim] (pop1 sim) [a sim] (pop1 sim) i (:e ix)]
+               (push-val sim :I
+                         (case (static-desc a)
+                           "[Z" (list 'if (list 'aget (arr a "[Z") i) 1 0)
+                           "[B" (list 'aget (arr a "[B") i)
+                           (list 'if (list 'instance? 'boolean/1 (:e a))
+                                 (list 'if (list 'aget (list 'cast 'boolean/1 (:e a)) i) 1 0)
+                                 (list 'aget (list 'cast 'byte/1 (:e a)) i)))))
+      bastore (let [[x sim] (pop1 sim) [ix sim] (pop1 sim) [a sim] (pop1 sim) i (:e ix)]
+                (emit sim (case (static-desc a)
+                            "[Z" (list 'aset (arr a "[Z") i (store-expr x "Z"))
+                            "[B" (list 'aset (arr a "[B") i (store-expr x "B"))
+                            (list 'if (list 'instance? 'boolean/1 (:e a))
+                                  (list 'aset (list 'cast 'boolean/1 (:e a)) i (store-expr x "Z"))
+                                  (list 'aset (list 'cast 'byte/1 (:e a)) i (store-expr x "B"))))))
+      arraylength (let [[a sim] (pop1 sim) sd (static-desc a)]
+                    (push-val sim :I (if (and sd (str/starts-with? sd "["))
+                                       (list 'alength (arr a sd))
+                                       (list 'java.lang.reflect.Array/getLength (:e a)))))
+      pop (second (pop1 sim))
+      pop2 (let [[a sim] (pop1 sim)] (if (cat2? a) sim (second (pop1 sim))))
+      dup (let [[a sim] (pop1 sim)] (-> sim (update :stack conj a a)))
+      dup_x1 (let [[a sim] (pop1 sim) [b sim] (pop1 sim)] (update sim :stack conj a b a))
+      dup_x2 (let [[a sim] (pop1 sim) [b sim] (pop1 sim)]
+               (if (cat2? b)
+                 (update sim :stack conj a b a)
+                 (let [[c sim] (pop1 sim)] (update sim :stack conj a c b a))))
+      dup2 (let [[a sim] (pop1 sim)]
+             (if (cat2? a)
+               (update sim :stack conj a a)
+               (let [[b sim] (pop1 sim)] (update sim :stack conj b a b a))))
+      dup2_x1 (let [[a sim] (pop1 sim)]
+                (if (cat2? a)
+                  (let [[b sim] (pop1 sim)] (update sim :stack conj a b a))
+                  (let [[b sim] (pop1 sim) [c sim] (pop1 sim)] (update sim :stack conj b a c b a))))
+      dup2_x2 (let [[a sim] (pop1 sim)]
+                (if (cat2? a)
+                  (let [[b sim] (pop1 sim)]
+                    (if (cat2? b)
+                      (update sim :stack conj a b a)
+                      (let [[c sim] (pop1 sim)] (update sim :stack conj a c b a))))
+                  (let [[b sim] (pop1 sim) [c sim] (pop1 sim)]
+                    (if (cat2? c)
+                      (update sim :stack conj b a c b a)
+                      (let [[d sim] (pop1 sim)] (update sim :stack conj b a d c b a))))))
+      swap (let [[a sim] (pop1 sim) [b sim] (pop1 sim)] (update sim :stack conj a b))
+      lcmp (let [[b sim] (pop1 sim) [a sim] (pop1 sim)] (push-val sim :I (list 'Long/compare (:e a) (:e b))))
+      (fcmpl dcmpl) (let [[b sim] (pop1 sim) [a sim] (pop1 sim) x (:e a) y (:e b)]
+                      (push-val sim :I (list 'if (list '> x y) 1 (list 'if (list '== x y) 0 -1))))
+      (fcmpg dcmpg) (let [[b sim] (pop1 sim) [a sim] (pop1 sim) x (:e a) y (:e b)]
+                      (push-val sim :I (list 'if (list '< x y) -1 (list 'if (list '== x y) 0 1))))
+      (ifeq ifne iflt ifge ifgt ifle)
+      (let [[a sim] (pop1 sim)
+            f ('{ifeq == ifne != iflt < ifge >= ifgt > ifle <=} op)
+            c (if (= f '!=) (list 'not (list '== (:e a) 0)) (list f (:e a) 0))]
+        (assoc sim :term {:kind :if :cond c :target (lab (first args))}))
+      (if_icmpeq if_icmpne if_icmplt if_icmpge if_icmpgt if_icmple)
+      (let [[b sim] (pop1 sim) [a sim] (pop1 sim)
+            f ('{if_icmpeq == if_icmpne != if_icmplt < if_icmpge >= if_icmpgt > if_icmple <=} op)
+            c (if (= f '!=) (list 'not (list '== (:e a) (:e b))) (list f (:e a) (:e b)))]
+        (assoc sim :term {:kind :if :cond c :target (lab (first args))}))
+      (if_acmpeq if_acmpne)
+      (let [[b sim] (pop1 sim) [a sim] (pop1 sim)
+            _ (when (or (t/uninit? (:k a)) (t/uninit? (:k b))) (refuse :uninit "a comparison of uninitialized objects"))
+            c (list 'identical? (:e a) (:e b))]
+        (assoc sim :term {:kind :if :cond (if (= op 'if_acmpne) (list 'not c) c) :target (lab (first args))}))
+      (ifnull ifnonnull)
+      (let [[a sim] (pop1 sim)
+            _ (when (t/uninit? (:k a)) (refuse :uninit "a null test of an uninitialized object"))]
+        (assoc sim :term {:kind :if :cond (list (if (= op 'ifnull) 'nil? 'some?) (:e a)) :target (lab (first args))}))
+      goto (assoc sim :term {:kind :goto :target (lab (first args))})
+      jsr (assoc sim :term {:kind :jsr :target (lab (first args))})
+      ret (assoc sim :term {:kind :ret :e (lvar (first args) :r) :locals (:locals sim)})
+      tableswitch (let [[x sim] (pop1 sim) [d lo hi ts] args]
+                    (assoc sim :term {:kind :switch :key (:e x) :default (lab d)
+                                      :cases (mapv (fn [i l] [(long i) (lab l)]) (range lo (inc hi)) ts)}))
+      lookupswitch (let [[x sim] (pop1 sim) [d pairs] args]
+                     (assoc sim :term {:kind :switch :key (:e x) :default (lab d)
+                                       :cases (mapv (fn [[m l]] [(long m) (lab l)]) pairs)}))
+      (ireturn lreturn freturn dreturn areturn) (let [[x sim] (pop1 sim)] (assoc sim :term {:kind :return :x x}))
+      return (assoc sim :term {:kind :return})
+      athrow (let [[x sim] (pop1 sim)]
+               (when (t/uninit? (:k x)) (refuse :uninit "athrow of an uninitialized object"))
+               (assoc sim :term {:kind :throw :e (:e x)}))
+      (getstatic putstatic getfield putfield) (field-op sim op (first args))
+      (invokevirtual invokespecial invokestatic invokeinterface) (invoke sim op (first args))
+      invokedynamic (lift-indy sim (first args))
+      new (do (swap! *m* update :news assoc i (first args)) (push sim [:U i] nil))
+      newarray (let [[n sim] (pop1 sim) d (or (newarray-types (first args)) (refuse :newarray "atype " (first args)))]
+                 (push-val sim [:A d] (list 'new (t/desc-sym d) (:e n))))
+      anewarray (let [[n sim] (pop1 sim) d (str "[" (t/internal->desc (first args)))]
+                  (push-val sim [:A d] (list 'new (t/desc-sym d) (:e n))))
+      multianewarray (let [[c dims] args [ns sim] (popn sim dims)]
+                       (push-val sim [:A c] (list* 'new (t/desc-sym c) (map :e ns))))
+      checkcast (let [[x sim] (pop1 sim) d (t/internal->desc (first args))]
+                  (when (t/uninit? (:k x)) (refuse :uninit "checkcast of an uninitialized object"))
+                  (if (or (= (static-desc x) d) (= (second (:k x)) :null))
+                    (update sim :stack conj x)
+                    (push-val sim [:A d] (list 'cast (t/desc-sym d) (:e x)))))
+      instanceof (let [[x sim] (pop1 sim)]
+                   (push-val sim :I (list 'if (list 'instance? (t/class-sym (first args)) (:e x)) 1 0)))
+      monitorenter (let [[x sim] (pop1 sim)] (emit sim (list 'arbace.lang.BytecodeCode/monitorEnter (:e x))))
+      monitorexit (let [[x sim] (pop1 sim)] (emit sim (list 'arbace.lang.BytecodeCode/monitorExit (:e x))))
+      (refuse :opcode "the instruction " op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; invokedynamic and dynamic constants, by the bootstraps the loader resolves (arbace.lang.BytecodeCode's resolveIndy, ldcOther)
+
+(defn- bsm-of [bsm-index]
+  (or (get (mget :bsms) bsm-index) (refuse :indy "no bootstrap method " bsm-index)))
+
+(defn- bsm-name [[[_ _ [_ owner name]]]] (str owner "." name))
+
+(defn- const-string
+  "A bootstrap argument's String.valueOf, for StringConcatFactory's constants."
+  [[h a]]
+  (case h
+    :string a
+    :int (str (long a))
+    :long (str (long a))
+    :float (String/valueOf (Float/intBitsToFloat (unchecked-int (Long/parseLong a 16))))
+    :double (String/valueOf (Double/longBitsToDouble (.longValue (BigInteger. ^String a 16))))
+    (refuse :indy "a string concatenation constant " (pr-str h))))
+
+(def ^:private boxes {"Z" "java/lang/Boolean" "B" "java/lang/Byte" "C" "java/lang/Character" "S" "java/lang/Short"
+                      "I" "java/lang/Integer" "J" "java/lang/Long" "F" "java/lang/Float" "D" "java/lang/Double"})
+(def ^:private prim-names {"Z" "boolean" "B" "byte" "C" "char" "S" "short" "I" "int" "J" "long" "F" "float" "D" "double"})
+(def ^:private unbox-of (into {} (for [[p b] boxes] [(str "L" b ";") p])))
+
+(defn conv
+  "Expression e of descriptor from converted to descriptor to, as LambdaMetafactory adapts (JLS 5.3's conversions, boxing
+  and unboxing, a reference cast)."
+  [e ^String from ^String to]
+  (let [pf (prim-names from) pt (prim-names to)]
+    (cond
+      (= from to) e
+      (= to "V") e
+      (and pf pt) (if (= to "Z") e (list (symbol (str "unchecked-" pt)) e))
+      pf (let [b (list (symbol (str (t/class-sym (boxes from))) "valueOf") e)]
+           (if (= to object-desc) b (list 'cast (t/desc-sym to) b)))
+      pt (let [src (or (unbox-of from) (when (#{"Z" "C"} to) (str "L" (boxes to) ";")))
+               bx (if src (unbox-of src) to)
+               v (if src
+                   (list (symbol (str "." (prim-names bx) "Value")) (list 'cast (t/desc-sym src) e))
+                   (list (symbol (str "." pt "Value")) (list 'cast 'java.lang.Number e)))]
+           (conv v (or (when src (unbox-of src)) to) to))
+      (= to object-desc) e
+      :else (list 'cast (t/desc-sym to) e))))
+
+(defn- lambda-form
+  "LambdaMetafactory's (and altMetafactory's) call site: a let of the captured values around a lambda whose body calls the
+  implementation method."
+  [name desc args caps alt?]
+  (let [[cap-ds fi-d] (t/method-desc desc)
+        [[_ sam-desc] [_ kind [mk owner mname mdesc]] [_ inst-desc] & more] args
+        [flags markers] (if alt?
+                          (let [fl (long (second (first more))) more (rest more)
+                                [mc more] (if (pos? (bit-and fl 2)) [(long (second (first more))) (rest more)] [0 more])]
+                            [fl (mapv (comp t/class-sym second) (take mc more))])
+                          [0 []])
+        fi (t/class-sym (t/desc->internal fi-d))
+        fi (if (or (seq markers) (pos? (bit-and flags 1)))
+             (apply list '& fi (concat markers (when (pos? (bit-and flags 1)) ['java.io.Serializable])))
+             fi)
+        [ips iret] (t/method-desc inst-desc)
+        [mps mret] (t/method-desc mdesc)
+        cs (mapv #(symbol (str "c" %)) (range (count cap-ds)))
+        ps (mapv #(symbol (str "p" %)) (range (count ips)))
+        actuals (concat (map vector cs cap-ds) (map vector ps ips))
+        recv? (#{5 7 9} (long kind))
+        [recv actuals] (if recv? [(first actuals) (rest actuals)] [nil actuals])
+        _ (when (not= (count actuals) (count mps)) (refuse :indy "a lambda's arity " name " " desc " " mdesc))
+        cargs (map (fn [[s d] pd] (conv s d pd)) actuals mps)
+        call (case (long kind)
+               6 (list* (with-tags (member-sym owner mname) mps) cargs)
+               (5 9) (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name mname))) mps)
+                            (conv (first recv) (second recv) (t/internal->desc owner)) cargs)
+               7 (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name mname))) mps)
+                        (conv (first recv) (second recv) (t/internal->desc owner)) cargs)
+               8 (list* (with-tags (symbol (str (t/class-sym owner) ".")) mps) cargs)
+               (refuse :indy "a lambda's implementation of kind " kind))
+        call-ret (if (= (long kind) 8) (t/internal->desc owner) mret)
+        body (if (= iret "V") call (conv call call-ret iret))
+        lam (list 'lambda fi (with-meta (vec (map (fn [p d] (with-meta p {:tag (t/desc-sym d)})) ps ips)) {:tag (t/desc-sym iret)})
+                  body)]
+    [(vec (mapcat (fn [c d x] [(with-meta c {:tag (t/desc-sym d)}) (arg-expr x d)]) cs cap-ds caps)) lam]))
+
+(defn- object-method
+  "ObjectMethods.bootstrap's toString, hashCode or equals (java/lang/runtime/ObjectMethods.java's rules, as the loader's
+  objectMethod): the record class's components by their getters."
+  [name xs [[_ rc] [_ names] & getters]]
+  (let [rc (t/class-sym rc)
+        fields (mapv (fn [[_ _ [_ owner fname fdesc]]] [owner fname fdesc]) getters)
+        names (if (= "" names) [] (str/split names #";"))
+        o (list 'cast rc (:e (first xs)))
+        read (fn [o [owner fname]] (list (symbol (str ".-" (t/member-name fname))) o))]
+    (case name
+      "toString" (list* 'java-str (list '.getSimpleName rc) "["
+                        (concat (apply concat (interpose [", "] (map (fn [n f] [(str n "=") (read o f)]) names fields)))
+                                ["]"]))
+      "hashCode" (reduce (fn [acc [_ _ d :as f]]
+                           (let [v (read o f)
+                                 h (if (prim-names d)
+                                     (list '.hashCode (list (symbol (str (t/class-sym (boxes d))) "valueOf") v))
+                                     (list 'java.util.Objects/hashCode v))]
+                             (list 'unchecked-add-int (list 'unchecked-multiply-int acc 31) h)))
+                         0 fields)
+      "equals" (let [x (:e (second xs))]
+                 (list 'if
+                       (list* 'and (list 'some? x) (list 'identical? (list '.getClass x) (list '.getClass (:e (first xs))))
+                              (map (fn [[_ _ d :as f]]
+                                     (let [a (read o f) b (read (list 'cast rc x) f)]
+                                       (case d
+                                         "F" (list '== 0 (list 'Float/compare a b))
+                                         "D" (list '== 0 (list 'Double/compare a b))
+                                         (if (prim-names d) (list '== a b) (list 'java.util.Objects/equals a b)))))
+                                   fields))
+                       1 0)))))
+
+(defn- label-expr [[h a :as e]]
+  (case h
+    :class (t/class-sym a)
+    :string a
+    :int (list (quote Integer/valueOf) (list (quote unchecked-int) (long a)))
+    :dynamic (condy-expr e)
+    (refuse :indy "a switch label " (pr-str e))))
+
+(defn lift-indy [sim [_ bsm-index name desc]]
+  (let [[[_ _ [_ bowner bname]] bargs :as b] (bsm-of bsm-index)
+        bsm (str bowner "." bname)
+        [params ret] (t/method-desc desc)
+        [xs sim] (popn sim (count params))]
+    (case bsm
+      "java/lang/invoke/StringConcatFactory.makeConcatWithConstants"
+      (let [recipe (let [[h r] (first bargs)] (when-not (= h :string) (refuse :indy "a recipe " (pr-str h))) r)
+            consts (rest bargs)
+            parts (loop [i 0 ai 0 ci 0 sb (StringBuilder.) out []]
+                    (if (< i (count recipe))
+                      (let [c (.charAt ^String recipe (int i))]
+                        (cond
+                          (= c (char 1)) (recur (inc i) (inc ai) ci (StringBuilder.)
+                                                (cond-> out (pos? (.length sb)) (conj (str sb))
+                                                        true (conj (arg-expr (nth xs ai) (nth params ai)))))
+                          (= c (char 2)) (recur (inc i) ai (inc ci) (.append sb ^String (const-string (nth consts ci))) out)
+                          :else (recur (inc i) ai ci (.append sb c) out)))
+                      (cond-> out (pos? (.length sb)) (conj (str sb)))))]
+        (push-val sim [:A "Ljava/lang/String;"] (if (empty? parts) "" (list* 'java-str parts))))
+      "java/lang/invoke/StringConcatFactory.makeConcat"
+      (push-val sim [:A "Ljava/lang/String;"] (list* 'java-str "" (map arg-expr xs params)))
+      ("java/lang/invoke/LambdaMetafactory.metafactory" "java/lang/invoke/LambdaMetafactory.altMetafactory")
+      (let [[binds lam] (lambda-form name desc bargs xs (= bname "altMetafactory"))]
+        (push-val sim [:A ret] (if (seq binds) (list 'let binds lam) lam)))
+      "java/lang/runtime/ObjectMethods.bootstrap"
+      (push-result sim (object-method name xs bargs) (if (= name "toString") ret (if (= name "hashCode") "I" "I")))
+      ("java/lang/runtime/SwitchBootstraps.typeSwitch" "java/lang/runtime/SwitchBootstraps.enumSwitch")
+      (push-val sim :I (list (symbol "arbace.jvm.b2j.Rt" (if (= bname "typeSwitch") "typeSwitch" "enumSwitch"))
+                             (:e (first xs)) (:e (second xs))
+                             (list 'new 'Object/1 (mapv label-expr bargs))))
+      "arbace/lang/KeywordInvokeSite.bootstrap"
+      (let [[[_ a] [_ b]] bargs
+            kw (if b (list (quote arbace.lang.RT/keyword) a b) (list (quote arbace.lang.RT/keyword) nil a))]
+        (push-result sim (conv (list (quote arbace.lang.RT/get) (arg-expr (first xs) (first params)) kw) object-desc ret) ret))
+      "arbace/lang/ReflectorCallSite.bootstrap"
+      (let [[[_ member] [_ owner] [_ site]] bargs
+            owner (when-not (= "" owner) owner)
+            boxed (map (fn [x d] (conv (:e x) d object-desc)) xs params)
+            arr (fn [vs] (list (quote new) (quote Object/1) (vec vs)))
+            call (case (long site)
+                   0 (if owner
+                       (list (quote arbace.lang.Reflector/invokeInstanceMethodOfClass) (first boxed) owner member (arr (rest boxed)))
+                       (list (quote arbace.lang.Reflector/invokeInstanceMethod) (first boxed) member (arr (rest boxed))))
+                   1 (list (quote arbace.lang.Reflector/invokeNoArgInstanceMember) (first boxed) member false)
+                   2 (list (quote arbace.lang.Reflector/invokeNoArgInstanceMember) (first boxed) member true)
+                   3 (list (quote arbace.lang.Reflector/invokeStaticMethod) (list (quote arbace.lang.RT/classForName) owner) member (arr boxed))
+                   (list (quote arbace.lang.Reflector/invokeConstructor) (list (quote arbace.lang.RT/classForName) owner) (arr boxed)))]
+        (push-result sim (conv call object-desc ret) ret))
+      (refuse :indy "the bootstrap method " bsm))))
+
+(defn condy-expr
+  "A dynamic constant's value as an expression (ConstantBootstraps' bootstraps the loader resolves, its ldcOther's)."
+  [[_ bsm-index name desc]]
+  (let [[[_ _ [_ bowner bname]] bargs] (bsm-of bsm-index)
+        bsm (str bowner "." bname)]
+    (case bsm
+      "java/lang/invoke/ConstantBootstraps.nullConstant" nil
+      "java/lang/invoke/ConstantBootstraps.primitiveClass" (member-sym (get boxes name "java/lang/Void") "TYPE")
+      "java/lang/invoke/ConstantBootstraps.enumConstant" (member-sym (t/desc->internal desc) name)
+      "java/lang/invoke/ConstantBootstraps.getStaticFinal"
+      (member-sym (if (seq bargs) (second (first bargs)) (t/desc->internal desc)) name)
+      (refuse :condy "the bootstrap method " bsm))))
+
+(defn lift-condy [sim [_ _ _ desc :as c]]
+  (let [e (condy-expr c)]
+    (if (nil? e) (push sim [:A :null] nil) (push-val sim (t/desc-kind desc) (result-expr e desc)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; blocks
+
+(defn- leaders
+  "The instruction indices that start a block: the first, every branch target, every instruction after a jump, a return,
+  a throw or a constructor call, every handler and every handler range's start and end (so that each block lies wholly
+  inside or outside each range: the block number names the handlers of the instruction that raised)."
+  [insns lab handlers ctor?]
+  (let [n (count insns)
+        s (java.util.TreeSet.)]
+    (.add s (long 0))
+    (doseq [{:keys [op args i] :as insn} insns]
+      (doseq [x (targets insn lab)] (.add s (long x)))
+      (when (or (cond-ops op) (end-ops op)
+                (and ctor? (= op 'invokespecial) (= "<init>" (nth (first args) 2))))
+        (.add s (long (inc i)))))
+    (doseq [[a b h] handlers] (.add s (long (lab a))) (.add s (long (lab b))) (.add s (long (lab h))))
+    (vec (filter #(< (long %) n) s))))
+
+(defn- join-locals [a b] (mapv t/join-kind a b))
+
+(defn- join-state [a b]
+  (cond (nil? a) b
+        (nil? b) a
+        :else (do (when (not= (count (:stack a)) (count (:stack b)))
+                    (refuse :stack-height "two paths reach a block with stacks of " (count (:stack a)) " and " (count (:stack b))))
+                  {:locals (join-locals (:locals a) (:locals b))
+                   :stack (mapv (fn [x y] (let [k (t/join-kind x y)]
+                                            (when (= k :top) (refuse :stack-kinds "two paths reach a block with " (pr-str x) " and " (pr-str y)))
+                                            k))
+                                (:stack a) (:stack b))})))
+
+(defn- entry-sim [{:keys [locals stack]}]
+  {:locals locals
+   :stack (vec (map-indexed (fn [d k] {:k k :e (when-not (t/uninit? k) (svar d (t/vkind k)))}) stack))
+   :code []})
+
+(defn- spill
+  "The block's stack left in the variables of its depths (a parallel assignment: what another assignment reads first kept
+  in temporaries). [sim' kinds]."
+  [sim]
+  (let [moves (keep-indexed (fn [d {:keys [k e]}]
+                              (when-not (t/uninit? k)
+                                (let [v (svar d (t/vkind k))] (when (not= e v) [d v e]))))
+                            (:stack sim))
+        targets (set (map second moves))
+        [sim moves] (reduce (fn [[sim out] [d v e]]
+                              (if (some #(refs? e %) targets)
+                                (let [tv (tvar (t/vkind (get-in sim [:stack d :k])))]
+                                  [(emit sim (list 'set! tv e)) (conj out [d v tv])])
+                                [sim (conj out [d v e])]))
+                            [sim []] moves)
+        sim (reduce (fn [sim [d v e]] (-> (emit sim (list 'set! v e)) (assoc-in [:stack d :e] v))) sim moves)]
+    [sim (mapv :k (:stack sim))]))
+
+(defn- safe
+  "Expression e evaluated into a temporary of kind vk when it reads a variable the spill of sim writes."
+  [sim e vk]
+  (let [targets (set (keep-indexed (fn [d {:keys [k]}] (when-not (t/uninit? k) (svar d (t/vkind k)))) (:stack sim)))]
+    (if (some #(refs? e %) targets)
+      (let [tv (tvar vk)] [(emit sim (list 'set! tv e)) tv])
+      [sim e])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the method
+
+(defn- initial-locals [static? ctor? own ^String desc ^long max-locals]
+  (let [[ps] (t/method-desc desc)
+        ks (concat (when-not static? [(if ctor? :UT [:A (t/internal->desc own)])])
+                   (mapcat (fn [d] (let [k (t/desc-kind d)] (if (t/wide? k) [k :top] [k]))) ps))]
+    (when (> (count ks) max-locals) (refuse :locals "the parameters need more than max_locals"))
+    (vec (concat ks (repeat (- max-locals (count ks)) :top)))))
+
+(defn- return-expr [x ^String rd]
+  (let [e (:e x)]
+    (case (.charAt rd 0)
+      \Z (list '== 1 (list 'bit-and-int e 1))
+      \B (list 'unchecked-byte e)
+      \C (list 'unchecked-char e)
+      \S (list 'unchecked-short e)
+      (\I \J \F \D) e
+      (cast-ref x rd))))
+
+(defn- finish
+  "The end of block b's simulation: [code successors] (successors [[block state] ...])."
+  [sim b {:keys [block-of n start-of rd clinit? ret-of]}]
+  (let [term (:term sim)
+        goto (fn [sim target]
+               (let [[sim ks] (spill sim)]
+                 [(emit sim (list 'set! 'pc (long target))) [[target {:locals (:locals sim) :stack ks}]]]))]
+    (case (:kind term)
+      nil (let [nx (:next sim)]
+            (when (>= nx n) (refuse :falls-off "the code falls off its end"))
+            (goto sim (block-of nx)))
+      :goto (goto sim (block-of (:target term)))
+      :if (let [[sim c] (safe sim (:cond term) :z)
+                [sim ks] (spill sim)
+                st {:locals (:locals sim) :stack ks}
+                tb (block-of (:target term))
+                nb (block-of (:next sim))]
+            (when (>= (:next sim) n) (refuse :falls-off "a branch falls off the code's end"))
+            [(emit sim (list 'if c (list 'set! 'pc (long tb)) (list 'set! 'pc (long nb)))) [[tb st] [nb st]]])
+      :switch (let [[sim key] (safe sim (:key term) :i)
+                    [sim ks] (spill sim)
+                    st {:locals (:locals sim) :stack ks}
+                    groups (reduce (fn [m [v l]] (update m (block-of l) (fnil conj []) v)) (sorted-map) (:cases term))
+                    db (block-of (:default term))
+                    sw (concat ['switch key]
+                               (mapcat (fn [[bk vs]] [(if (next vs) (apply list vs) (first vs)) (long bk)]) groups)
+                               [(long db)])]
+                [(emit sim (list 'set! 'pc (apply list sw)))
+                 (map (fn [bk] [bk st]) (distinct (cons db (keys groups))))])
+      :jsr (let [rb (block-of (:next sim))
+                 [sim ks] (spill sim)
+                 st {:locals (:locals sim) :stack ks}
+                 tb (block-of (:target term))
+                 sim2 (push sim :R (long rb))
+                 [sim2 ks2] (spill sim2)]
+             (when (>= (:next sim) n) (refuse :falls-off "a jsr at the code's end"))
+             (swap! *m* update :jsr-returns (fnil conj #{}) rb)
+             [(emit sim2 (list 'set! 'pc (long tb)))
+              [[tb {:locals (:locals sim2) :stack ks2}]
+               [rb (update st :locals #(if-let [rl (mget :ret-locals)] (join-locals % rl) %))]]])
+      :ret (let [[sim _] (spill sim)]
+             (swap! *m* update :ret-locals #(if % (join-locals % (:locals term)) (:locals term)))
+             [(emit sim (list 'set! 'pc (:e term))) []])
+      :return [(emit sim (cond (:x term) (list 'return (return-expr (:x term) rd))
+                               clinit? '(break :b2j)
+                               :else '(return)))
+               []]
+      :throw [(emit sim (list 'throw (list 'cast 'Throwable (:e term)))) []])))
+
+(defn lift-body
+  "The Java forms of a method's body: {:body FORM :params [sym ...]} (params the parameters' names after the receiver)
+  for method {:access :name :desc} of class own (super its superclass) with symbolic Code code (arbace.repr.jvm.symbolic),
+  bsms the class's BootstrapMethods. Throws b2j's refusal (arbace.jvm.b2j.types/refusal) for what b2j does not lift."
+  [{:keys [access desc] mname :name} [_ {:keys [max-locals]} [_ & items] [_ & handlers]] {:keys [own super bsms]}]
+  (let [static? (pos? (bit-and (long access) 0x0008))
+        ctor? (= mname "<init>")
+        clinit? (= mname "<clinit>")
+        [ps rd] (t/method-desc desc)
+        {:keys [insns labels]} (normalize items)
+        n (count insns)
+        lab (fn [l] (or (labels l) (if (= l :end) n (refuse :labels "no label " l))))
+        hs (mapv (fn [[a b h c]] {:from (lab a) :to (lab b) :handler (lab h) :type c}) handlers)
+        starts (leaders insns lab handlers ctor?)
+        nb (count starts)
+        block-of (let [a (int-array (inc n))]
+                   (doseq [[bi s] (map-indexed vector starts)]
+                     (let [e (if (< (inc bi) nb) (nth starts (inc bi)) n)]
+                       (doseq [i (range s e)] (aset a (int i) (int bi)))))
+                   (aset a (int n) (int nb))
+                   (fn [i] (aget a (int i))))
+        end-of (fn [bi] (if (< (inc bi) nb) (nth starts (inc bi)) n))
+        stores0? (some #(and (= 0 (first (:args %))) ('#{astore istore lstore fstore dstore iinc} (:op %))) insns)
+        ctx {:block-of block-of :n n :rd rd :clinit? clinit?}
+        m (atom {:class own :super super :bsms bsms :news {} :this? (and (not static?) (not stores0?))})
+        handlers-of (fn [i] (filter #(and (<= (:from %) i) (< i (:to %))) hs))
+        simulate (fn [bi st on-insn]
+                   (loop [sim (assoc (entry-sim st) :next (nth starts bi)) i (nth starts bi)]
+                     (if (and (< i (end-of bi)) (nil? (:term sim)))
+                       (do (on-insn i sim)
+                           (recur (assoc (exec sim (nth insns i) lab) :next (inc i)) (inc i)))
+                       sim)))]
+    (when (zero? n) (refuse :empty "a Code attribute without instructions"))
+    (binding [*m* m]
+      (let [;; the kinds at each block's entry (a worklist to the fixpoint)
+            entries (object-array nb)
+            hentry (fn [h st] (let [bi (block-of (:handler h))
+                                    hs {:locals (:locals st) :stack [[:A (t/internal->desc (or (:type h) "java/lang/Throwable"))]]}
+                                    old (aget entries bi) nw (join-state old hs)]
+                                (when (not= old nw) (aset entries bi nw) bi)))
+            _ (aset entries 0 {:locals (initial-locals static? ctor? own desc max-locals) :stack []})
+            _ (loop [work (sorted-set 0) rounds 0]
+                (when (> rounds 200000) (refuse :dataflow "no fixpoint"))
+                (when-let [bi (first work)]
+                  (let [work (disj work bi)
+                        changed (atom #{})
+                        sim (simulate bi (aget entries bi)
+                                      (fn [i sim] (doseq [h (handlers-of i)]
+                                                    (when-let [hb (hentry h sim)] (swap! changed conj hb)))))
+                        rl (mget :ret-locals)
+                        [_ succs] (finish sim bi ctx)]
+                    (doseq [[sb st] succs]
+                      (let [old (aget entries sb) nw (join-state old st)]
+                        (when (not= old nw) (aset entries sb nw) (swap! changed conj sb))))
+                    (when (not= rl (mget :ret-locals)) (swap! changed into (mget :jsr-returns)))
+                    (recur (into work @changed) (inc rounds)))))
+            ;; the code
+            _ (swap! m assoc :vars {} :temps 0)
+            gen (into {} (for [bi (range nb) :let [st (aget entries bi)] :when st]
+                           (let [sim (simulate bi st (fn [_ _]))
+                                 call (:ctor-call sim)
+                                 pre (count (:code sim))
+                                 [sim succs] (finish sim bi ctx)]
+                             [bi {:code (:code sim) :pre pre :call call :succs (mapv first succs)}])))
+            calls (mget :ctor-calls)
+            _ (when (and ctor? (not= own "java/lang/Object") (not= 1 (count calls)))
+                (refuse :ctor (if (empty? calls) "no constructor call of this" "more than one constructor call of this")))
+            call-block (when (and ctor? (seq calls)) (block-of (first calls)))
+            reach (fn [from stop]
+                    (loop [seen #{} todo [from]]
+                      (if-let [b (peek todo)]
+                        (if (seen b) (recur seen (pop todo))
+                            (recur (conj seen b) (into (pop todo) (when-not (= b stop) (:succs (gen b))))))
+                        seen)))
+            prologue (if call-block (reach 0 call-block) #{})
+            after (when call-block (block-of (inc (first calls))))
+            _ (when call-block
+                (when (some prologue (disj (reach after -1) call-block))
+                  (refuse :ctor "a block before this's constructor call is reached after it"))
+                (when (and (some (fn [h] (some #(prologue (block-of %)) (range (:from h) (:to h)))) hs))
+                  (refuse :ctor "an exception handler covers the code before this's constructor call")))
+            main (sort (remove prologue (keys gen)))
+            arm (fn [bi] (let [c (:code (gen bi))] (if (= 1 (count c)) (first c) (list* 'do c))))
+            dispatch (fn [bis] (concat ['switch 'pc] (mapcat (fn [bi] [(long bi) (arm bi)]) bis)
+                                       ['(throw (InternalError. "b2j: no block"))]))
+            ;; the handlers by the blocks they cover
+            hgroups (reduce (fn [acc bi]
+                              (let [hl (vec (handlers-of (nth starts bi)))]
+                                (if (seq hl) (update acc hl (fnil conj []) bi) acc)))
+                            (array-map) main)
+            catch-arm (fn [hl] (reduce (fn [else h]
+                                         (let [go (list 'do (list 'set! (svar 0 :a) 'b2j$ex)
+                                                        (list 'set! 'pc (long (block-of (:handler h)))))]
+                                           (if (:type h) (list 'if (list 'instance? (t/class-sym (:type h)) 'b2j$ex) go else) go)))
+                                       '(throw b2j$ex) (reverse hl)))
+            loop-form (fn [bis]
+                        (let [sw (apply list (dispatch bis))]
+                          (if (seq hgroups)
+                            (list 'loop []
+                                  (list 'try (list 'loop [] sw '(recur))
+                                        (list 'catch 'Throwable 'b2j$ex
+                                              (apply list (concat ['switch 'pc]
+                                                                  (mapcat (fn [[hl bis]] [(if (next bis) (apply list (map long bis)) (long (first bis)))
+                                                                                         (catch-arm hl)])
+                                                                          hgroups)
+                                                                  ['(throw b2j$ex)]))))
+                                  '(recur))
+                            (list 'loop [] sw '(recur)))))
+            straight? (and (= 1 (count main)) (empty? hgroups) (empty? (:succs (gen (first main)))))
+            main-form (if straight? (:code (gen (first main))) [(loop-form main)])
+            body (if call-block
+                   (let [{:keys [code pre call]} (gen call-block)
+                         [before after-code] (split-at pre code)]
+                     (concat (if (= prologue #{call-block})
+                               before
+                               [(list 'label :b2jp
+                                      (list 'loop []
+                                            (apply list (concat ['switch 'pc]
+                                                                (mapcat (fn [bi] [(long bi) (if (= bi call-block)
+                                                                                              (list* 'do (concat before ['(break :b2jp)]))
+                                                                                              (arm bi))])
+                                                                        (sort prologue))
+                                                                ['(throw (InternalError. "b2j: no block"))]))
+                                            '(recur)))])
+                             [call]
+                             (when (contains? (mget :vars) (quote l0_a)) [(list (quote set!) (quote l0_a) (quote this))])
+                             after-code
+                             main-form))
+                   main-form)
+            body (if clinit? [(apply list 'label :b2j body)] body)
+            ;; the variables: the parameters' locals from the parameters, the rest their zero
+            pnames (loop [ps ps slot (if static? 0 1) out []]
+                     (if-let [d (first ps)]
+                       (recur (rest ps) (+ slot (if (#{"J" "D"} d) 2 1)) (conj out [slot d (symbol (str "a" slot))]))
+                       out))
+            vars (mget :vars)
+            pinit (into {} (for [[slot d a] pnames
+                                 :let [vk (t/vkind (t/desc-kind d)) v (symbol (str "l" slot "_" (name vk)))]
+                                 :when (contains? vars v)]
+                             [v (if (= d "Z") (list 'if a 1 0) a)]))
+            pinit (if (and (not static?) (contains? vars (quote l0_a))) (assoc pinit (quote l0_a) (if ctor? nil (quote this))) pinit)
+            binding (fn [v vk init] [(with-meta v {:mutable true :tag (t/vtag vk)}) init])
+            binds (vec (concat (binding 'pc :i (long (if (and call-block (= prologue #{call-block})) (or (first main) 0) 0)))
+                               (mapcat (fn [[v vk]] (binding v vk (get pinit v (t/vzero vk))))
+                                       (sort-by (comp str key) vars))))]
+        {:body (list* 'let binds body)
+         :params (mapv #(with-meta (nth % 2) {:tag (t/desc-sym (second %))}) pnames)}))))

@@ -1,0 +1,237 @@
+;; b2j, the JVM class-file crop's lifter (doc/jvm/B2J.md; doc/classes/CLASSFILE-CROP-SURVEY.md §8.2, JV8): class files as
+;; Java forms, each method's bytecode with its control flow explicit (arbace.jvm.b2j.code), each class one Java form
+;; (arbace.jvm.b2j.klass), a class path's classes defined in the Java forms' interpreter (arbace.classes.interp) and its main
+;; run as `java -cp CP MAIN ARG...` runs it (the rules of arbace.jvm.run, bin/jvmi's). A crop's namespace (arbace_crop_paths),
+;; evaluated from the checkout on the executable under test.
+;;
+;;   EXE -m arbace.jvm.b2j lift [-o DIR] PATH...          the forms of class files, directories or jars, one .ae a class
+;;   EXE -m arbace.jvm.b2j run [--child-first] [-cp CP] [-DNAME=VALUE]... MAIN [ARG...]
+;;   EXE -m arbace.jvm.b2j run [-cp CP] --init NS [PRE...]
+;;
+;; A class b2j refuses (a refusal's kind, doc/jvm/B2J.md "Refusals") that the run needs: stderr's one line
+;; "b2j: refused KIND CLASS[.METHOD]: WHY", status 3.
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns arbace.jvm.b2j
+  (:require [arbace.string :as str]
+            [arbace.repr.jvm.full :as full]
+            [arbace.repr.jvm.symbolic :as sym]
+            [arbace.classes.interp :as interp]
+            [arbace.jvm.b2j.types :as t]
+            [arbace.jvm.b2j.code :as code]
+            [arbace.jvm.b2j.klass :as klass]
+            [arbace.jvm.b2j.rt]
+            [arbace.jvm.run :as run])
+  (:import (java.io File)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; one class
+
+(defn- refusal-of [e cls]
+  (if-let [r (t/refusal e)]
+    {:refused (:kind r) :class cls :method (:method r) :why (:why r)}
+    {:refused :internal :class cls :method (:method (ex-data e))
+     :why (str (.getName (class e)) (when-let [m (.getMessage ^Throwable e)] (str ": " (str/replace m #"\s*\n\s*" " "))))}))
+
+(defn lift-symbolic
+  "Symbolic class c (arbace.repr.jvm.symbolic/lift's) as {:form defclass-form :info {...}}, or {:refused KIND :class C
+  :method M :why S}."
+  [c]
+  (let [cls (:this (second c))]
+    (try (klass/lift-class c)
+         (catch Throwable e (refusal-of e cls)))))
+
+(defn lift-class
+  "Class file bytes b as its Java form (a defclass, its member classes not nested: assemble nests them), or {:refused KIND
+  :class C :method M :why S}."
+  [^bytes b]
+  (let [c (try (sym/lift (full/decode b)) (catch Throwable e e))]
+    (if (instance? Throwable c)
+      {:refused :format :class nil :method nil :why (str (.getMessage ^Throwable c))}
+      (let [r (lift-symbolic c)] (if (:refused r) r (:form r))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; class paths
+
+(defn- entries [cp] (if (string? cp) (remove str/blank? (str/split cp #":")) cp))
+
+(defn path-bytes
+  "A reader of class path cp's class files: (f internal-name) the bytes of NAME.class, nil when absent."
+  [cp]
+  (let [l (run/loader (entries cp))]
+    (fn [^String n] (.find l (str n ".class")))))
+
+(defn path-classes
+  "The internal names of every class file of class path cp (directories walked, jars listed)."
+  [cp]
+  (vec (mapcat (fn [^String e]
+                 (let [f (File. e)]
+                   (if (.isDirectory f)
+                     (let [base (.length (.getPath f))]
+                       (for [^File x (file-seq f) :let [p (.getPath x)] :when (str/ends-with? p ".class")]
+                         (let [rel (subs p (inc base))] (subs rel 0 (- (count rel) 6)))))
+                     (with-open [z (java.util.zip.ZipFile. f)]
+                       (vec (for [^java.util.zip.ZipEntry ze (enumeration-seq (.entries z))
+                                  :let [n (.getName ze)]
+                                  :when (and (str/ends-with? n ".class") (not (str/starts-with? n "META-INF/")))]
+                              (subs n 0 (- (count n) 6))))))))
+               (entries cp))))
+
+(defn- names-in
+  "The class names symbolic form x mentions: its strings, as internal names, as descriptors' class names and dotted."
+  [x]
+  (let [out (java.util.HashSet.)]
+    (letfn [(add [^String s]
+              (.add out s)
+              (when (str/index-of s ".") (.add out (str/replace s "." "/")))
+              (doseq [[_ n] (re-seq #"L([^;()\[]+);" s)] (.add out n)))
+            (walk [x] (cond (string? x) (add x)
+                            (or (seq? x) (vector? x)) (doseq [y x] (walk y))
+                            (map? x) (doseq [y (vals x)] (walk y))))]
+      (walk x))
+    out))
+
+(defn lift-closure
+  "The classes of class path reader find (path-bytes's) that roots need, lifted: {internal-name {:form :info} or
+  {:refused ...}} over the closure of the names each mentions."
+  [find roots]
+  (loop [todo (vec roots) out {}]
+    (if-let [n (peek todo)]
+      (let [todo (pop todo)]
+        (if (contains? out n)
+          (recur todo out)
+          (if-let [b (find n)]
+            (let [c (try (sym/lift (full/decode b)) (catch Throwable e e))]
+              (if (instance? Throwable c)
+                (recur todo (assoc out n {:refused :format :class n :why (str (.getMessage ^Throwable c))}))
+                (let [r (lift-symbolic c)
+                      more (remove #(contains? out %) (names-in c))]
+                  (recur (into todo (filter find more)) (assoc out n r)))))
+            (recur todo out))))
+      out)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; defining
+
+(defonce ^:private counter (atom 0))
+
+(defn define-lifted
+  "Defines lifted classes (lift-closure's, no refusal among them) in the Java forms' interpreter as one compilation:
+  {internal-name Class}."
+  [lifted]
+  (let [forms (klass/assemble lifted)
+        forms (map (fn [f] (if (str/index-of (str (second f)) ".") f
+                               (concat (take 2 f) [:package ""] (drop 2 f))))
+                   forms)
+        ns (create-ns (symbol (str "arbace.jvm.b2j.run" (swap! counter inc))))]
+    (binding [*ns* ns]
+      (refer (quote arbace.core))
+      (interp/define! ns (map rest forms) nil))
+    (let [reg @interp/registry
+          host (interp/host)
+          classes (into {} (for [n (keys lifted) :let [k (get reg n)] :when k] [n (.-cls ^arbace.lang.Compiler$CF$Klass k)]))]
+      ;; enum classes (javac's shape lifted as a class of Enum): Class.isEnum and Enum.valueOf's constants
+      (doseq [[n {:keys [info]}] lifted
+              :when (:enum? info)
+              :let [^arbace.lang.Compiler$CF$Klass k (get reg n)]
+              :when k
+              :let [vm (.declared k (str "values()[L" n ";"))]
+              :when vm]
+        (.setEnum host k vm))
+      ;; nested classes: their enclosing class and simple name the InnerClasses attribute's ("" an anonymous class's)
+      (doseq [[n {:keys [info]}] lifted
+              :when (and (:nested? info) (:outer info))
+              :let [k (get reg n) oc (classes (:outer info))]
+              :when (and k oc)]
+        (.outer host k oc (str (:simple info))))
+      classes)))
+
+(defn- refusal-line [{:keys [refused class method why]}]
+  (str "b2j: refused " (name refused) " " (str/replace (str class) "/" ".") (when method (str "." method)) ": " why))
+
+(defn define-path
+  "Lifts the classes of class path cp that roots (internal or dotted names) need and defines them: {:classes {internal-name
+  Class} :refused [refusal ...]} (nothing defined when a class is refused)."
+  [cp roots]
+  (let [lifted (lift-closure (path-bytes cp) (map #(str/replace % "." "/") roots))
+        refused (keep (fn [[_ r]] (when (:refused r) r)) lifted)]
+    (if (seq refused)
+      {:refused (vec refused) :classes {}}
+      {:classes (define-lifted lifted) :refused []})))
+
+(defn invoke-static
+  "Calls lifted class cls's (a Class, or a name define-path defined) static method name with args (its parameter types
+  args' classes unless given as :types): the result."
+  [cls ^String name args & {:keys [types]}]
+  (let [^Class c (if (class? cls) cls (Class/forName (str/replace (str cls) "/" ".")))
+        types (or types (map class args))
+        m (.getDeclaredMethod c name (into-array Class types))]
+    (.setAccessible m true)
+    (.invoke m nil (object-array args))))
+
+(defn run-main
+  "Defines what MAIN needs of class path cp and runs MAIN's main with args under jtreg's rules (arbace.jvm.run/run-main's):
+  exits the process with the run's status, 3 when a class it needs is refused (its line on stderr)."
+  [cp ^String main args]
+  (let [{:keys [refused]} (try (define-path cp [main])
+                               (catch Throwable e
+                                 {:refused [(refusal-of e main)]}))]
+    (when (seq refused)
+      (doseq [r (take 1 refused)] (.println System/err (refusal-line r)))
+      (.flush System/err)
+      (System/exit 3))
+    (run/run-main (ClassLoader/getSystemClassLoader) main args)))
+
+(defn init-ns
+  "The frozen jar's namespaces, as arbace.jvm.run/init-ns: NS's __init class (and PRE's first) lifted from cp, defined
+  and initialized."
+  [cp ns-name pre]
+  (let [cn #(str (str/replace (munge %) "." "/") "__init")
+        {:keys [refused]} (define-path cp (map cn (concat pre [ns-name])))]
+    (when (seq refused)
+      (.println System/err (refusal-line (first refused)))
+      (System/exit 3))
+    (run/init-ns (ClassLoader/getSystemClassLoader) ns-name pre)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the command
+
+(defn- lift-main [args]
+  (let [[out args] (if (= "-o" (first args)) [(second args) (drop 2 args)] [nil args])
+        n (atom 0) bad (atom 0)]
+    (doseq [p args
+            n* (if (str/ends-with? p ".class") [nil] (path-classes p))
+            :let [b (if n*
+                      ((path-bytes p) n*)
+                      (java.nio.file.Files/readAllBytes (.toPath (File. ^String p))))
+                  r (lift-class b)]]
+      (swap! n inc)
+      (if (map? r)
+        (do (swap! bad inc) (.println System/err (refusal-line r)))
+        (if out
+          (let [f (File. ^String out (str (or n* (:this (second (sym/lift (full/decode b))))) ".ae"))]
+            (.mkdirs (.getParentFile f))
+            (spit f (with-out-str (binding [*print-meta* true] (prn r)))))
+          (binding [*print-meta* true] (prn r)))))
+    (.println System/err (str "b2j: lifted " (- @n @bad) " of " @n " classes, " @bad " refused"))
+    (.flush System/err)
+    (System/exit (if (pos? @bad) 3 0))))
+
+(defn -main [& argv]
+  (let [[verb & argv] argv]
+    (case verb
+      "lift" (lift-main argv)
+      "run"
+      (let [[child argv] (if (= "--child-first" (first argv)) [true (rest argv)] [false argv])
+            [cp argv] (if (= "-cp" (first argv)) [(second argv) (drop 2 argv)] ["." argv])
+            [props [main & args]] (split-with #(str/starts-with? % "-D") argv)]
+        (doseq [p props :let [[_ k v] (re-matches #"-D([^=]+)=(.*)" p)] :when k]
+          (System/setProperty k v))
+        (System/setProperty "java.class.path" cp)
+        (cond
+          (nil? main) (do (.println System/err "usage: b2j run [--child-first] [-cp CP] [-DNAME=VALUE]... MAIN [ARG...] | --init NS [PRE...]")
+                          (System/exit 2))
+          (= main "--init") (init-ns cp (first args) (rest args))
+          :else (run-main cp main args)))
+      (do (.println System/err "usage: b2j lift [-o DIR] PATH... | run [-cp CP] MAIN [ARG...]")
+          (System/exit 2)))))

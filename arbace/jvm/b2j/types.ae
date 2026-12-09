@@ -1,0 +1,117 @@
+;; b2j's descriptors, names and verification kinds (doc/jvm/B2J.md): the class file's names and descriptors as Java forms'
+;; type symbols, and the kinds the lifter keeps a value by. A crop's namespace (arbace_crop_paths), evaluated from the
+;; checkout.
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns arbace.jvm.b2j.types
+  (:require [arbace.string :as str]))
+
+(defn refuse
+  "Throws b2j's refusal: kind a keyword, why a string (doc/jvm/B2J.md, \"Refusals\")."
+  [kind & why]
+  (throw (ex-info (str "b2j: refused " (name kind) ": " (apply str why)) {:b2j/refused kind :why (apply str why)})))
+
+(defn refusal [e] (when (instance? arbace.lang.ExceptionInfo e) (when-let [k (:b2j/refused (ex-data e))] (assoc (ex-data e) :kind k))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; descriptors
+
+(defn field-type-end
+  "The index after the field type that starts at i in descriptor d."
+  ^long [^String d ^long i]
+  (case (.charAt d (int i))
+    \[ (recur d (inc i))
+    \L (let [j (.indexOf d ";" (int i))] (when (neg? j) (refuse :descriptor "unterminated " d)) (inc j))
+    (\Z \B \C \S \I \J \F \D \V) (inc i)
+    (refuse :descriptor "bad descriptor " d)))
+
+(defn method-desc
+  "[[PARAM ...] RET] of method descriptor d."
+  [^String d]
+  (when-not (str/starts-with? d "(") (refuse :descriptor "bad method descriptor " d))
+  (loop [i 1 ps []]
+    (if (= \) (.charAt d (int i)))
+      [ps (subs d (inc i))]
+      (let [j (field-type-end d i)] (recur j (conj ps (subs d i j)))))))
+
+(declare desc-sym)
+
+(defn class-sym
+  "The Java forms' symbol of an internal class name: a/b/C$D as a.b.C$D (an array's descriptor as its type)."
+  [^String n]
+  (if (str/starts-with? n "[") (desc-sym n) (symbol (str/replace n "/" "."))))
+
+(defn desc-sym
+  "The Java forms' type symbol of field descriptor d: int, java.lang.String, int/1, java.lang.String/2."
+  [^String d]
+  (case (.charAt d 0)
+    \Z 'boolean \B 'byte \C 'char \S 'short \I 'int \J 'long \F 'float \D 'double \V 'void
+    \L (class-sym (subs d 1 (dec (count d))))
+    \[ (let [n (count (take-while #(= \[ %) d)) e (subs d n)]
+         (symbol (str (desc-sym e)) (str n)))
+    (refuse :descriptor "bad descriptor " d)))
+
+(defn internal->desc [^String n] (if (str/starts-with? n "[") n (str "L" n ";")))
+
+(defn desc->internal [^String d] (if (str/starts-with? d "L") (subs d 1 (dec (count d))) d))
+
+(defn elem-desc [^String d] (when (and d (str/starts-with? d "[")) (subs d 1)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; kinds: a value's kind decides the variable that holds it
+;;   :I :J :F :D             int (boolean, byte, char and short too), long, float, double
+;;   [:A DESC]              a reference, DESC its static type when known (a descriptor), :null, or nil (unknown)
+;;   [:U I]                 the uninitialized object of the new at instruction I
+;;   :UT                    the uninitialized this of a constructor
+;;   :R                     a return address (jsr's): the block to return to, an int
+;;   :top                   unusable
+
+(defn desc-kind [^String d]
+  (case (.charAt d 0)
+    (\Z \B \C \S \I) :I
+    \J :J \F :F \D :D
+    (\L \[) [:A d]
+    (refuse :descriptor "bad descriptor " d)))
+
+(defn ref? [k] (and (vector? k) (= :A (first k))))
+(defn uninit? [k] (or (= k :UT) (and (vector? k) (= :U (first k)))))
+(defn wide? [k] (or (= k :J) (= k :D)))
+
+(defn vkind
+  "The variable kind of kind k: :i :j :f :d :a :r."
+  [k]
+  (cond (= k :I) :i (= k :J) :j (= k :F) :f (= k :D) :d (= k :R) :r (ref? k) :a
+        :else (refuse :kinds "no variable for " (pr-str k))))
+
+(def vtag '{:i int :j long :f float :d double :a Object :r int :z boolean})
+
+(defn vzero [vk] (case vk (:i :r) 0 :j 0 :f '(float 0.0) :d 0.0 :a nil :z false))
+
+(defn join-kind
+  "The kind of a value that is a on one path and b on another."
+  [a b]
+  (cond (= a b) a
+        (and (ref? a) (ref? b))
+        (let [x (second a) y (second b)]
+          [:A (cond (= x :null) y (= y :null) x :else nil)])
+        :else :top))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; names
+
+(def reserved
+  "Java's keywords and the names the forms give a meaning: a field or method so named in the class file is renamed
+  NAME$b2j, its declaration and every reference alike (doc/jvm/B2J.md, \"Names\")."
+  #{"this" "super" "const" "default" "goto" "abstract" "assert" "boolean" "break" "byte" "case" "catch" "char" "class"
+    "continue" "do" "double" "else" "enum" "extends" "final" "finally" "float" "for" "if" "implements" "import"
+    "instanceof" "int" "interface" "long" "native" "new" "package" "private" "protected" "public" "return" "short"
+    "static" "strictfp" "switch" "synchronized" "throw" "throws" "transient" "try" "void" "volatile" "while" "true"
+    "false" "null" "nil" "_"})
+
+(defn member-name
+  "A member's name in the forms: a reserved name NAME$b2j; a method named lambda$... b2j$lambda$... (the forms' own lambdas
+  take javac's names lambda$METHOD$N, which a lifted class's own lambda methods would collide with)."
+  ^String [^String n]
+  (cond (reserved n) (str n "$b2j")
+        (str/starts-with? n "lambda$") (str "b2j$" n)
+        :else n))
