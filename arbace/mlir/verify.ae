@@ -168,8 +168,10 @@
 
 (def ^:private dynamic-ops
   "The test dialect's ops defined at run time (test/lib/Dialect/Test/TestDialect.cpp:239-303, DynamicOpDefinition::get):
-  registered, with no ODS record; their traits (DynamicOpTraits) and their verifyFn (their regionVerifyFn all succeed)."
-  {"test.dynamic_generic" {:traits []}
+  registered, with no ODS record; their traits (DynamicOpTraits) and their verifyFn (their regionVerifyFn all succeed). The
+  dynamic dialect test_dyn's one op too (test/lib/Dialect/TestDyn/TestDynDialect.cpp:21-33, queue 633 M4)."
+  {"test_dyn.one_result" {:traits [] :verify :one-result-no-operands-no-regions}
+   "test.dynamic_generic" {:traits []}
    "test.dynamic_terminator" {:traits [{:kind :native :name "::mlir::OpTrait::IsTerminator"}]}
    "test.dynamic_noterminator" {:traits [{:kind :native :name "::mlir::OpTrait::NoTerminator"}]}
    "test.dynamic_one_operand_two_results" {:traits [] :verify :one-operand-two-results}
@@ -1172,6 +1174,9 @@
 ;; E1f's port results as maps (the board, 2026-12-08T14:56:09Z and 15:12:15Z; queue 633 M3 agreed): run-port takes them, so
 ;; asm's switch is on wherever this namespace is loaded
 (when-let [v (asm-var 'port-results-at)] (reset! @v true))
+;; E1g's :remarks (the board, 2026-12-08T18:12:11Z; queue 633 M5): run-port emits a result map's remarks, so a map of remarks
+;; alone reaches it as a success
+(when-let [v (asm-var 'port-remarks-at)] (reset! @v true))
 
 (defn- form-op
   "The op of the IR whose form is `form` (identical?), else nil."
@@ -1182,21 +1187,26 @@
   "A port's verify (f form) -> nil, a message (an error at the op), or E1f's map {:message MSG :at FORM :notes [[FORM-or-nil
   MSG] ...] :more [MSG ...]} (the board, 2026-12-08T15:12:15Z): the error at the op whose form is :at (identical?; absent or
   not an op of the IR: the op itself, e.g. FuncOp::verifyRegions' returnOp->emitOpError), its notes at their ops' places (nil:
-  the error's), then :more's errors at the op. A port's exception counts as no message (counted)."
+  the error's), then :more's errors at the op. E1g's :remarks [[FORM-or-nil MSG] ...] (the board, 2026-12-08T17:24:43Z) come
+  first, emitRemark at their ops' places (nil: the op's); a map with remarks and no :message is a success. A port's exception
+  counts as no message (counted)."
   [V o f]
   (let [ir (:ir V) c (:c V)
         r (try (f (:form (op ir o)))
                (catch Exception e (.add ^ArrayList (:port-errors V) [(op-name* ir o) (.getMessage e)]) nil))
         loc-of (fn [form dflt] (if-let [o2 (when form (form-op ir form))] (op-loc c ir o2) dflt))]
     (cond (nil? r) true
-          (map? r) (do (apply emit! c (loc-of (:at r) (op-loc c ir o)) (:message r)
-                              (for [[nf nm] (:notes r)] [(loc-of nf nil) nm]))
-                       (doseq [m (:more r)] (emit! c (op-loc c ir o) m))
-                       false)
+          (map? r) (do (doseq [[rf rm] (:remarks r)] (.add ^ArrayList (:diags c) (diag c :remark (loc-of rf (op-loc c ir o)) rm)))
+                       (if (nil? (:message r))
+                         true
+                         (do (apply emit! c (loc-of (:at r) (op-loc c ir o)) (:message r)
+                                    (for [[nf nm] (:notes r)] [(loc-of nf nil) nm]))
+                             (doseq [m (:more r)] (emit! c (op-loc c ir o) m))
+                             false)))
           :else (emit! c (op-loc c ir o) r))))
 
 (defn- verify-dynamic
-  "A dynamic op's verifyFn (TestDialect.cpp:266-300)."
+  "A dynamic op's verifyFn (TestDialect.cpp:266-300; TestDynDialect.cpp:23-29)."
   [V o kind]
   (let [x (op (:ir V) o) no (count (:operands x)) nr (count (:results x))]
     (case kind
@@ -1205,6 +1215,9 @@
                                      :else true)
       :no-operands-no-results (if (and (zero? no) (zero? nr)) true
                                   (emit-error! V o "operation should have no operands and no results"))
+      ;; TestDynDialect.cpp:23-29: op->emitError
+      :one-result-no-operands-no-regions (if (and (zero? no) (= 1 nr) (empty? (:regions x))) true
+                                             (emit-error! V o "expected a single result, no operands and no regions"))
       true)))
 
 (defn- verify-invariants!
@@ -1344,9 +1357,20 @@
                                        (map-indexed vector (:args (blk ir (first bs))))))))
                  (:regions (op ir o))))))
 
+(def ^:private verify-op-attributes
+  "asm/verify-op-attributes (E1g): the dialects' verifyOperationAttribute over the op's discardable attributes, each
+  dialect's from asm/register-op-attribute-verifier!'s registry (NVVM's, ROCDL's and Bufferization's M's, verify_dialects.ae;
+  LLVM's and the test dialect's E1's, verify_test.ae); nil when asm has none."
+  (some-> (asm-var 'verify-op-attributes) deref))
+
 (defn- on-entrance-op! [V o]
   (let [ir (:ir V) x (op ir o)]
-    (and (if (registered? ir o) (verify-invariants! V o) true)
+    (and ;; Verifier.cpp's verifyOnEntrance: each discardable attribute's dialect, verifyOperationAttribute, before the
+         ;; op's invariants (queue 633, M4; on E1g's registry since M5)
+         (if (and verify-op-attributes (not (:tmp x)))
+           (run-port V o verify-op-attributes)
+           true)
+         (if (registered? ir o) (verify-invariants! V o) true)
          (verify-token-values! V o)
          (every? (fn [r]
                    (let [bs (region-blocks ir r)]
