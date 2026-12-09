@@ -1376,3 +1376,16 @@ before.
   regenerated (`reap-rows --check`: 0 unclassified, 2 of 2 controls).
 - eval: no file of `mliri-files.txt` runs a math pass, so its rows cannot move (`bin/repr-mlir eval` below).
 
+### 16.2 Left (owed work, not by design)
+
+The coordinator's answers of 2026-12-09: refusing by name is right, folding silently or wrongly never; what is refused is owed.
+- math's folders whose values are libm's (MathOps.cpp: `constFoldUnaryOp` over `std::` functions, absf, ceil, copysign, cos, sin,
+  erf, exp, exp2, expm1, floor, log, log1p, log2, log10, round, roundeven, rsqrt, sqrt, tan, tanh, trunc, atan, atan2, cbrt, fma,
+  ctlz, cttz, ctpop, ipowi and the rest): refused when all their operands are constants (`arbace.mlir.fold`'s refusal names the op).
+  Each needs the host libm's value as the C++ computes it (`std::exp` on double or float), as mliri's `go/arbace/libm` ports give it.
+- `math.powf` beyond exact results (`std::pow`'s rounded value): refused when the result is not exact.
+- Any other op with a folder that is not ported is refused by name, for L12's `-canonicalize` to extend.
+- `enable-avx2` at the run: lifted once N's rsqrt port (VRSQRTPS on x86i, mlir2-N-mliri 11ec6dad9) is in `mlir2-1208` (the
+  coordinator's word); X86/math-polynomial-approx-avx2.mlir#1 then runs its pass.
+- The IR level runs in the nightly gate step `mlir-units` (`test/gate/crops/mlir.edn`, controls `test/mlir/math-passes.edn`).
+
