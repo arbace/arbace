@@ -237,7 +237,7 @@ Integration programs, through N's functions: `synth.bash` sources `bin/lib/repr-
 (`mliri_build`), checks m2g's case table (`m2g_check`), keeps the printed module in `.tmp/mliri/aot-synth/mod` (by `mliri_key`), and
 for each of mliri's prepare's runs (the program's generic print, its RUN line's options): the interpreter's run (`run --step-clock`,
 its op counts in `MLIRI_AOT_STATS`), the module's AOT program (`aot_prog`: m2g's Go file built with the driver by TamaGo's go, kept
-by the module's text in `.tmp/mliri/aot-synth/progs/`) and its run (`aot_run`). `arbace.mlir.synth/judge-aot` judges each AOT run by
+by the module's text in `.tmp/mliri/aot-synth/progs/`; since N8 eval's cache, since N10 the worktrees' shared `MAIN/.tmp/mliri-aot`, doc/mlir/MLIRI.md §13) and its run (`aot_run`). `arbace.mlir.synth/judge-aot` judges each AOT run by
 the program's CHECK lines and beside the interpreter's run with mliri's `aot-verdict`: `:pass` when its CHECK lines pass, every
 region ran compiled and its status, stdout and count of each op name are the interpreter's (N7); `:fail "as eval: ..."` when both
 levels fail alike (classed by eval's class, `as-eval/CLASS`); `:fail "m2g: ..."` when they differ or the run is not compiled (the

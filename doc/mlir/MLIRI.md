@@ -684,7 +684,7 @@ and refuses to build from a stale table.
 **The programs and the cache** (DECISION 633-N6 (c)). `bin/repr-mlir eval --aot` (`bin/repr-mlir aot`, `bin/lib/repr-mlir/aot.bash`)
 prepares the files as eval does (`arbace.mlir.mliri prepare`, the same list, plan and runs), then for each run builds its module's
 program unless cached and runs it beside the interpreter's run (the brief's one program per run, read as each run on a program of
-its own module's). A program is kept in `.tmp/mliri/aot/progs/KEY`, KEY the SHA-256 of
+its own module's). A program is kept in `.tmp/mliri/aot/progs/KEY` (since N10 the worktrees' shared `MAIN/.tmp/mliri-aot/KEY/PK`, §13), KEY the SHA-256 of
 mliri's key (`mliri_key`: the forms' digest of `go/arbace/mliri`, `go/arbace/libm` and the driver, with Go's `VERSION`), the
 module's text and m2g's options (the controls'), so a file's RUN lines, which run one module, share one program, and any change
 to mliri or the module builds again; the build module (`.tmp/mliri/aot/mod`, the printed one) is kept by mliri's key. Each build
@@ -989,7 +989,7 @@ sourced) is the one cache `aot_prog` builds into and finds by its key (mliri's k
 the entry point; each program holds its key and its owner (the `aot_dir`'s name: `aot`, `aot-synth`), and `aot_prune`, run after
 a whole run, removes a program it did not use that another mliri made (another key) or that its own entry point owns, never the
 other's at this key nor one being built. S2's side: synth.bash's prune loop (over its own `aot_dir/progs`) replaced by
-`aot_prune`.
+`aot_prune`. (Since N10, §13, the cache is the worktrees' shared one, no owner kept, `aot_prune` only in the clean run's own.)
 Rejected: a cache an entry point (S2's first shape): the same key and build in two places, and a whole run of one could not
 see the other's programs; one prune for both by "used by this run" (a whole eval run would remove every synthetic program).
 
@@ -1119,3 +1119,57 @@ AOT digests the same), no op on its own exec, 18 controls ok; the rows that chan
 On `mlir2-1208` 9b3c69451 merged (c3bedce7c, 2026-12-09), each exit 0 on the records: `eval` 07:26:13Z to 07:27:06Z, `eval --aot`
 07:27:06Z to 07:28:20Z (625 runs, 619 pass at both levels), `synth eval` 07:28:20Z to 07:30:05Z and `synth eval --aot` 07:30:05Z
 to 07:32:13Z (566 of 566 at both).
+
+## 13. N10: the AOT programs' cache shared by the worktrees
+
+**DECISION 633-N10 (a): one cache of AOT programs for every worktree, `MAIN/.tmp/mliri-aot/KEY/PK/`** (the coordinator's,
+2026-12-09, on N9's proposal). Before, each worktree kept its own `.tmp/mliri/aot/progs` (5.2 GB in this one and in mlir2, 2.6 GB in
+m2-row), the same programs built again in each. Now `bin/lib/repr-mlir/aot.bash` keeps them at the main checkout's
+`.tmp/mliri-aot` (found as `bin/lib/ci/musl`'s `shared_dir` finds the main checkout: the root less `/.tmp/worktrees/...`;
+`MLIRI_AOT_SHARED` another), not under `.tmp/shared` (whose row's `[:age 30]` removes files one by one: an entry cut in half,
+queue 485's failure); the clean run's clone keeps its own, `.tmp/mliri/aot/progs`. Every entry point that sources aot.bash uses it:
+`eval --aot` and `synth eval --aot` (whose module copy and work stay its own, `.tmp/mliri/aot-synth`).
+
+- **The key.** KEY is `aot_key_full`: mliri's key (its Go forms, libm's, the driver's, Go's VERSION), `aot_prog`'s recipe (its
+  text as `declare -f` prints it: the m2g and go build lines, comments left out) and `go env GOARCH`; PK, under it, as before (the
+  module's text, m2g's options). `go build` takes `-buildvcs=false` beside `-trimpath`: before, every build ran `git status` over
+  the building worktree and stamped the program (`vcs.revision`, `vcs.modified`), so two worktrees' programs of one key differed in
+  their bytes; now a key's program is the same bytes wherever it is built (proved below). The recipe's change made every program
+  new once: the one cold rebuild, accepted.
+- **Publishing.** A program is built under its entry's lock (`KEY/PK.lock`, flock: a second builder waits, then finds it) into a
+  directory of the builder's (`PK.new.PID`) and published by one rename (`mv -T`); should the rename find a published entry (a
+  builder outside the lock), the loser drops its copy and takes the winner's. A run never removes a published program. An entry
+  without its program (a cut entry: a hand's or a prune's; a killed build leaves only its `PK.new.PID`) is a miss: built again and
+  put in its place under the lock. A failed build stays the worktree's (`work/failed/PK`). A hit touches the entry: its mtime is the
+  prune's clock.
+- **The prune.** A run holds the cache's `.lock` shared from its start (`aot_begin`) to its end; `aot_prune` no longer touches the
+  shared cache (it removed another worktree's programs: those of another key, and those of runs this one did not have, every
+  worktree's eval being owner `aot`); test/gate/caches.edn's row prunes it, `[:size 8 :lru] :entries 2 :lock ".lock" :free-gib 25
+  :min-gib 6`: KEY/PK whole, the least recently used first, never while a run holds the lock (the prune's exclusive `flock -n`
+  fails and it leaves the cache alone). `.tmp/mliri` itself (the driver, its print, the module copies and work directories) has a
+  row of its own, `:keep` (remade by key).
+- **What would break without it**, had two worktrees shared the old directory: the same `PK.new` for both builders (one's `rm -rf`
+  deleting the other's build in progress: a spurious "not built"); `rm -rf "$p"; mv "$p.new" "$p"` removing a program the other
+  had published and was about to run (its row "m2g: no AOT run"), or, if it reappeared in between, `mv` nesting one inside the
+  other; `aot_prune` deleting the other's programs mid-run; each binary stamped with its builder's commit.
+
+Proofs (test/mlir/aot-cache-test.bash, on a private cache under TMPDIR, never the main checkout's; each case an `eval --aot
+--only` run judged against the record's rows): 1 a cold run builds and passes; 2 a warm run builds nothing; 3 **the control**: an
+entry whose `prog` is removed is a miss, built again, and the run passes; 4 a leftover `PK.new.PID` and an entry holding only its
+key are no failure; 5 **the negative control**: a cached program replaced by a wrong one makes the run fail (the judge sees what the
+cache gives); 6 a run holds `.lock` shared (an exclusive `flock -n` fails while it runs, succeeds after): 07:39:53Z to 07:41:57Z,
+all ok. With a second worktree of the same commit (`.tmp/n/wt2`, `git worktree add --detach`): `--same`, each building the list's
+programs into a cache of its own: the same KEY, every program the same bytes (`cmp`, 3 of 3), 07:42:22Z to 07:43:00Z; `--race`,
+both at once on one empty cache, 07:43:00Z to 07:43:18Z, and `--race --all`, eval's whole list in both at once, 07:43:33Z to
+07:45:48Z: both runs pass against the record, no build fails, each of the 297 programs built once (166 by one, 131 by the other: the
+other waited on the entry's lock and found it), no builder's directory left.
+
+Then on the shared cache itself (`/root/arbace-mac/.tmp/mliri-aot`, created by the first run; HEAD ed20be58a, the key
+`b5f6af00...`): `eval --aot` cold 07:45:55Z to 07:47:45Z, 297 programs built, none failed, 625 runs, 619 pass, 6 fail, as recorded
+(the record compared, exit 0); `synth eval --aot` cold 07:47:45Z to 07:52:38Z, 570 programs built, 566 of 566 pass; warm, `eval
+--aot` 07:52:38Z to 07:54:11Z and `synth eval --aot` 07:54:11Z to 07:56:07Z, 0 built (704 and 570 cached), the same verdicts. The
+cold builds were quick (0.11 s and 0.31 s mean) because Go's build cache was warm from the race's identical builds; the cold
+build from an empty Go cache stays §9.1's and §11.1's. The cache then held 867 entries, 5.2 GiB, no `PK.new.PID` and no cut
+entry left. test/gate/caches-test.bash: the plain test all ok (18); `--coverage` now covers `.tmp/mliri` and `.tmp/mliri-aot`,
+and still fails on the other names it lists, none of them this file's (the MLIR rows D adds, and rv64i's `guest-goroot`, `rv64i`,
+`rv64i-torture`).
