@@ -1,0 +1,73 @@
+(ns arbace.repr.mlir.tools
+  "The registry of the tool a section's RUN line names (queue 633, L13; doc/mlir/ODS.md, \"L13: the examples' own dialects (as
+  built)\"). mlir-opt registers neither mlir/examples' dialects nor their transform extensions: the example's own tool does
+  (toyc-chN loads its chapter's toy dialect alone, examples/toy/ChN/toyc.cpp; transform-opt-chN registers mlir-opt's dialects and
+  extensions and its chapter's MyExtension, examples/transform/ChN/transform-opt/transform-opt.cpp). A section of a file whose
+  first RUN line runs such a tool is read under that tool's registry, arbace.repr.mlir.asm/*tool*: its chapter's table
+  (mlir/ods-examples/NAME.edn, arbace.mlir.ods-examples) before mlir/ods.edn, its dialects (fewer than mlir-opt's for toyc), its
+  C++ syntax ported (arbace.repr.mlir.ops.toy), *stock* for transform-opt-chN (mlir-opt's dialects without mlir/test/lib). Any
+  other tool: mlir-opt's registry, as before. The tools and tables: mlir/ods-examples/tools.edn."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.toy :as toy]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- examples-dir
+  "mlir/ods-examples: REPR_MLIR_ODS_EXAMPLES, else beside the ODS table (REPR_MLIR_ODS), else under the checkout or ARBACE_PATH."
+  ^String []
+  (or (System/getenv "REPR_MLIR_ODS_EXAMPLES")
+      (when-let [o (System/getenv "REPR_MLIR_ODS")]
+        (let [d (java.io.File. (.getParentFile (java.io.File. ^String o)) "ods-examples")] (when (.isDirectory d) (.getPath d))))
+      (let [f (java.io.File. "mlir/ods-examples")] (when (.isDirectory f) (.getPath f)))
+      (some (fn [^String d] (let [f (java.io.File. d "mlir/ods-examples")] (when (.isDirectory f) (.getPath f))))
+            (.split (or (System/getenv "ARBACE_PATH") "") ":"))
+      "mlir/ods-examples"))
+
+(defn- read-edn [^String path] (binding [*read-eval* false] (read-string (slurp path))))
+
+(def ^:private tools-data (delay (read-edn (str (examples-dir) "/tools.edn"))))
+
+(defn known-tools "The tools whose registries are modelled, by name." [] (set (keys (:tools @tools-data))))
+
+(defn run-tool
+  "The tool of a file's first RUN line as lit runs it (its first word after `RUN:`, `not` skipped), or nil."
+  [^String file-text]
+  (when-let [[_ cmd] (re-find #"(?m)RUN:\s*(.*)$" file-text)]
+    (let [ws (remove str/blank? (str/split (str/trim cmd) #"\s+"))
+          ws (if (= "not" (first ws)) (rest ws) ws)]
+      (first ws))))
+
+(defn- build
+  "The registry of the tool `nm` for asm/*tool*: its chapter's table indexed, its dialects, its ports."
+  [^String nm]
+  (when-let [spec (get (:tools @tools-data) nm)]
+    (let [t (read-edn (str (examples-dir) "/" (:table spec) ".edn"))
+          regs (toy/registrations (or (:ports spec) #{}))]
+      {:name nm
+       :table (:table spec)
+       :stock (boolean (:stock spec))
+       :dialects (:dialects spec)
+       :op-index (into {} (map (juxt :name identity)) (:ops t))
+       :constraint-index (into {} (map (juxt :key identity)) (:constraints t))
+       :by-mnemonic (into {} (for [e (:attrs-types t) :when (and (:dialect e) (:mnemonic e))] [[(:dialect e) (:kind e) (:mnemonic e)] e]))
+       :ops (:ops regs)
+       :dialect-hooks (:dialect-hooks regs)})))
+
+(def ^:private registries (java.util.concurrent.ConcurrentHashMap.))
+
+(defn registry "The registry of the tool `nm` (built once), or nil for a tool not modelled (mlir-opt's)." [nm]
+  (when (and nm (contains? (known-tools) nm))
+    (or (.get ^java.util.concurrent.ConcurrentHashMap registries nm)
+        (let [r (build nm)] (.putIfAbsent ^java.util.concurrent.ConcurrentHashMap registries nm r) r))))
+
+(defn call-with-tool
+  "(f) under the registry of the tool `nm` (asm/*tool*, and asm/*stock* for a tool with mlir-opt's dialects without
+  mlir/test/lib); under the caller's registry when `nm` is nil or not modelled."
+  [nm f]
+  (if-let [r (registry nm)]
+    (binding [asm/*tool* r asm/*stock* (or (:stock r) asm/*stock*)] (f))
+    (f)))
+
+(defn call-with-file-tool "(f) under the registry of the tool `file-text`'s first RUN line runs." [^String file-text f]
+  (call-with-tool (run-tool file-text) f))

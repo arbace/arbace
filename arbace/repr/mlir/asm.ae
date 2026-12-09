@@ -127,6 +127,26 @@
   library, as the RUN lines run it."
   false)
 
+(def ^:dynamic *tool*
+  "The registry of the example tool a section's RUN line names, when it is not mlir-opt's (queue 633, L13; arbace.repr.mlir.tools
+  binds it, doc/mlir/ODS.md \"L13: the examples' own dialects (as built)\"): nil, mlir-opt's (the table, *stock*); else
+  {:name TOOL :dialects #{D ...} (the dialects the tool loads, when fewer than mlir-opt's; nil: mlir-opt's) :op-index {NAME def}
+  :constraint-index {KEY c} :by-mnemonic {[D KIND MNEMONIC] def} (the chapter's table, mlir/ods-examples/, looked up before
+  mlir/ods.edn) :ops {NAME registration} (its C++ syntax ported) :dialect-hooks {D {:parse-type ...}} (its dialect's)}."
+  nil)
+
+(defn- tool-unregistered?
+  "*tool* loads fewer dialects than mlir-opt and not the dialect of the op `nm` (toyc's MLIRContext: toy and builtin)."
+  [^String nm]
+  (when-let [ds (:dialects *tool*)]
+    (let [i (.indexOf nm ".")] (not (contains? ds (if (neg? i) nm (subs nm 0 i)))))))
+
+(defn def-key
+  "A def's key in the format engine's caches: its op name, or under *tool* [TOOL NAME] for an op of the tool's own table (two
+  chapters' toy.print are different defs)."
+  [def]
+  (let [n (:name def)] (if (some-> *tool* :op-index (get n)) [(:name *tool*) n] n)))
+
 (def ^:dynamic *broken*
   "The oracle judges' negative controls' knob for the printers below the asmprinter (queue 633, P5; test/mlir/controls-oracle.edn,
   controls-oracle-canonical.edn, :kind :broken): a set of the rules to break, each of which must make its case fail:
@@ -163,20 +183,31 @@
 
 (defn dialect-registered?
   "The dialect `d` is registered in the registry the reader models: *stock*, mlir-opt's (stock-dialects); else the pin's
-  tools' with the test library (the table's dialects, builtin, and those registered outside the table)."
+  tools' with the test library (the table's dialects, builtin, and those registered outside the table); under a *tool* that
+  loads fewer, its dialects (queue 633, L13)."
   [^String d]
-  (if *stock* (contains? stock-dialects d) (or (= d "builtin") (contains? (:dialect-index @ods-table) d) (= d "test_dyn") (= d "test_irdl_to_cpp"))))
+  (if-let [ds (:dialects *tool*)]
+    (contains? ds d)
+    (if *stock* (contains? stock-dialects d) (or (= d "builtin") (contains? (:dialect-index @ods-table) d) (= d "test_dyn") (= d "test_irdl_to_cpp")))))
 
-(defn op-def "The ODS entry of the op `name` (its full name), or nil (*stock*: nil for an op mlir-opt does not register)." [name]
-  (let [e (get (:op-index (ods)) name)]
-    (when-not (and *stock* e (stock-unregistered-op? name e)) e)))
+(defn op-def
+  "The ODS entry of the op `name` (its full name), or nil (*stock*: nil for an op mlir-opt does not register; *tool*: its own
+  table's entry first, nil for an op of a dialect it does not load)."
+  [name]
+  (or (some-> *tool* :op-index (get name))
+      (let [e (get (:op-index (ods)) name)]
+        (when-not (or (and *stock* e (stock-unregistered-op? name e)) (tool-unregistered? name)) e))))
 
 (defn op-entry
-  "The op `name`'s registration (register-op!'s map), or nil (*stock*: nil for an op mlir-opt does not register)."
+  "The op `name`'s registration (register-op!'s map), or nil (*stock*: nil for an op mlir-opt does not register; *tool*: its
+  own ports first, nil for an op of a dialect it does not load)."
   [^String name]
-  (when-not (and *stock* (stock-unregistered-op? name (get (:op-index (ods)) name))) (.get op-registry name)))
+  (or (some-> *tool* :ops (get name))
+      (when-not (or (and *stock* (stock-unregistered-op? name (get (:op-index (ods)) name))) (tool-unregistered? name))
+        (.get op-registry name))))
 
-(defn constraint "The ODS constraint `key`." [key] (get (:constraint-index (ods)) key))
+(defn constraint "The ODS constraint `key` (*tool*: its own table's first)." [key]
+  (or (some-> *tool* :constraint-index (get key)) (get (:constraint-index (ods)) key)))
 
 (defn op-has-trait?
   "The op `name` has the trait `trait` (its C++ name, `::mlir::OpTrait::IsTerminator`, or its def name)."
@@ -972,6 +1003,10 @@
         d (if (neg? i) nm (subs nm 0 i))
         tried (when (not= spelled nm) (str " (tried '" nm "' as well)"))]
     (cond
+      ;; *tool* loading fewer dialects than mlir-opt (toyc: toy and builtin; queue 633, L13): its dialects alone
+      (:dialects *tool*) (if (contains? (:dialects *tool*) d)
+                           (l/fail! p (str "custom op '" spelled "' is unknown" tried) loc)
+                           (l/fail! p (str "Dialect `" d "' not found for custom op '" spelled "' " tried) loc))
       ;; *stock*: none of these is registered (mlir/test/lib's, DECISION 633-P10)
       (and (not *stock*)
            (or (contains? #{"test.dialect_custom_printer" "test.dialect_custom_format_fallback" "test.dialect_custom_printer.with.dot"} nm)
@@ -1058,7 +1093,7 @@
   section or an opaque symbol of the test dialect is refused as the oracle's mlir-opt refuses it (Parser.cpp:2844-2850,
   `dialect 'test' is unknown`; queue 633, P5, the coordinator's finding on IR/invalid-file-metadata.mlir#8-#10)."
   [^String d]
-  (if *stock*
+  (if (or *stock* (:dialects *tool*))   ;; *tool*: its dialects (queue 633, L13)
     (dialect-registered? d)
     (or (= d "builtin") (contains? (:dialect-index (ods)) d) (contains? dialects-outside-the-table d))))
 
@@ -1073,7 +1108,7 @@
   (the opaque form) when nothing is registered for the dialect or the mnemonic."
   [p what ^String dialect ^long data-start type]
   (try
-    (let [d (.get dialect-registry dialect)]
+    (let [d (or (get (:dialect-hooks *tool*) dialect) (.get dialect-registry dialect))]   ;; *tool*: its dialect's hooks first (L13)
       (if-let [f (if (= what :attr) (:parse-attribute d) (:parse-type d))]
         (if (= what :attr) (f p type) (f p))
         (let [^ConcurrentHashMap reg (if (= what :attr) attr-def-registry type-def-registry)]
