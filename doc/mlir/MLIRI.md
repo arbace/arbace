@@ -585,6 +585,11 @@ scalarized custom reduction into a dense output of rank above 0 starts every out
 only the points its outer loops visit (over a compressed level, the stored ones): no run at the pin has one (its dense
 reduction outputs are scalars).
 
+Since N11 (§14): the X86 runs (lli's) are planned; x86's dot, mask.compress and vp2intersect and
+memref.view's bytes are mliri's; load-store-128-bit-tile.mlir#8 is `:vl-below-svl` and AMX's seven `:pin-rejects`, by design;
+`:target-intrinsics` keeps rsqrt (a CPU's approximation) and the three inline-asm runs (repr/asm's assembler at prepare, then
+AVX and AVX-512 in x86i: 633-N11 (f)). The next burst starts from those, GPU's CPU paths, then §7.3's later rows.
+
 ### SparseTensor: the survey (N4) and the plan (done in N5, §4)
 
 Measured on N4's driver: `Integration/Dialect/SparseTensor/CPU`, 104 files, all read by repr/mlir, 380 runs (each file's RUN
@@ -1173,3 +1178,78 @@ build from an empty Go cache stays §9.1's and §11.1's. The cache then held 867
 entry left. test/gate/caches-test.bash: the plain test all ok (18); `--coverage` now covers `.tmp/mliri` and `.tmp/mliri-aot`,
 and still fails on the other names it lists, none of them this file's (the MLIR rows D adds, and rv64i's `guest-goroot`, `rv64i`,
 `rv64i-torture`).
+
+## 14. N11: the X86 runs, x86's AVX-512 ops, memref.view's bytes
+
+N4 put 38 rows in `:target-intrinsics` (§4, "The target families"); N7 and N8 took ArmSME's out but one. N11 (the coordinator's,
+2026-12-09) takes the rest: what each X86 run needs, ported where bounded, and load-store-128-bit-tile.mlir#8. The pin's sources
+cited are llvm-project 23.1.5's (`mlir/`, `llvm/tools/lli/`, `clang/lib/Headers/`, `clang/lib/AST/ExprConstant.cpp`).
+
+**DECISION 633-N11 (a): the lli runs are mliri's.** Vector/CPU/X86's runs are `mlir-opt ... | mlir-translate --mlir-to-llvmir |
+%lli --entry-function=F ...` (`%lli` lli, or Intel SDE's `sde -tgl -- lli` and `sde -spr -- lli`: the directory's and AMX's
+lit.local.cfg). Prepare takes the lli stage as a runner when the stage before it is `mlir-translate --mlir-to-llvmir`
+(`arbace/mlir/mliri.ae`: `runner-tools` holds `lli`, `%lli` a substitution, `entry-function` and `dlopen` value options); mliri
+runs the module mlir-opt gives, at the program's own level as every eval run (MLS11 (a)): translate and lli are the pin's way of
+running that program on the CPU. The entry is `-entry-function`'s (lli.cpp:184-187, `main` by default) and its result is not
+printed but the exit status: lli's default JIT is ORC (lli.cpp:109-111), which runs the entry as `int main(int, char **)` by
+`orc::runAsMain` and returns its result (:1171-1184); the driver's `--entry-point-result lli` (a void entry's status 0). Rejected:
+the run on llvmi over Arbace's translation (ML9's `runner`): the same program a level lower, which N11 does not need.
+
+**DECISION 633-N11 (b): x86's AVX and AVX-512 ops, each the semantics of the intrinsic the pin lowers it to**
+(`go/arbace/mliri/ops_x86.ae`):
+- `x86.avx.intr.dot` (X86.td's DotOp, :447-484): `llvm.x86.avx.dp.ps.256` with mask 0xff (X86Dialect.cpp's
+  `DotOp::getIntrinsicOperands`, :84-95), VDPPS: in each 128-bit half the four products, the first two and the last two summed,
+  then the two sums added, each step rounded to f32 (avxintrin.h's `_mm256_dp_ps`, :1420-1460), the result in every lane of the
+  half.
+- `x86.avx512.mask.compress` (MaskCompressOp, :47-96): the active elements of `a` in order, then the pass-through's elements at
+  the positions left: `src`, else `constant_src`, else zeros (X86Dialect.cpp :63-82; clang's constant evaluator of the compress
+  builtins, ExprConstant.cpp :13319-13357).
+- `x86.avx512.vp2intersect` (Vp2IntersectOp, :207-258): k1's bit i set when a's element i equals one of b's, k2's bit j when b's
+  element j equals one of a's (avx512vp2intersectintrin.h :34-48).
+dot.mlir, mask-compress.mlir, vp2intersect-i32.mlir and sparse-dot-product.mlir pass at both levels.
+
+**DECISION 633-N11 (c): memref.view's bytes.** `memref.view` (MemRefOps.td's ViewOp, :2445-2520) as MemRefToLLVM.cpp's
+ViewOpLowering (:1809-1919) lowers it: the source's aligned pointer moved by the byte shift, offset 0, row-major strides over
+the sizes given. A 1-byte element type is a plain view of the source's slots; a wider one (2, 4, 8 or 16 bytes) a `ByteView`
+over the source buffer (`value.go`): an element's bytes read and written little-endian (x86-64's and AArch64's), by
+`memref.load`, `memref.store`, `vector.load` and `vector.store`; an i128 element two words of the vector, low first (mliri's
+integers are at most 64 bits: i128 lives only in such a copy). An op that takes one slot an element over a byte view fails
+(`checkedAt`), as does a view of a view or of another element kind. mliri's own test `test/mlir/mliri-own/view.mlir` (i32,
+i16 with a dynamic size, i8, f32 stored, i64, i128 copied; its CHECK lines by hand, little-endian).
+
+**DECISION 633-N11 (d): `:pin-rejects`** (by design): Vector/CPU/X86/AMX's seven tests write their tiles as vectors
+(`x86.amx.tile_load %arg0[%0, %0] : memref<2x4xbf16> into vector<2x4xbf16>`), where the pin's X86.td takes `!x86.amx.tile`:
+`AnyAMXTile` and the rest are `AMXTileOf`, a `ShapedContainerType` over `IsAMXTilePred` (`isa<AMXTileType>`, :739-758), and
+tile_load's format parses `qualified(type($res))` as an AMXTileType (:881-882). mlir-opt rejects each file before anything runs;
+the pin's own dialect tests write `!x86.amx.tile<16x64xi8>` (test/Dialect/X86/AMX/). lit runs them only with
+`MLIR_RUN_X86_AMX_TESTS`. Porting AMX's semantics would make mliri pass seven tests the pin rejects. Rejected: `:target-intrinsics`
+(deferred), the class N4 gave them before their runs were planned: nothing is deferred, the pin decides.
+
+**DECISION 633-N11 (e): `:vl-below-svl`** (by design), load-store-128-bit-tile.mlir#8; it supersedes 633-N8 (c). With
+memref.view's bytes the run's only obstacle is the vector lengths: `test_load_store_zaq0` is not streaming
+(TestLowerToArmSME.cpp:75-77, `StreamingLocally` with `ifRequiredByOps`), sizes two 128-bit tiles by vector.vscale (VL / 128) and
+views their bytes as `memref<?x?xi128>`; `vector_copy_i128`, streaming, copies a `vector<[1]x[1]xi128>` tile, SVL / 128 on a side.
+At mliri's defaults, VL 128 (633-N9 (b)) and SVL 256 (633-N8 (b)), a 2 x 2 tile from 1 x 1 views: out of bounds, undefined
+behaviour at the pin, where mliri stops. By hand (2026-12-09, 08:33:08Z to 08:33:09Z, the driver of the committed forms, its
+output judged by FileCheck 23.1.5 against the test): VL 128 fails, VL 256, 512 and 1024 (`--vscale 2`, `4`, `8`) pass; and with
+`--svl-bits`, VL 256 at SVL 512 and VL 512 at SVL 1024 fail, VL 512 at SVL 512 passes: inside its buffers exactly when VL >= SVL.
+The defaults stay (633-N9 (b)); the row is classed by its cause.
+
+**DECISION 633-N11 (f): what `:target-intrinsics` keeps, and what each needs** (deferred, 4 runs):
+- rsqrt.mlir#1: `x86.avx.rsqrt`, `llvm.x86.avx.rsqrt.ps.256` (X86.td:427-441), VRSQRTPS, whose result is the CPU's
+  approximation (xmmintrin.h:308-325, "approximate"); the test's comment says Intel's and AMD's differ and its CHECK takes both,
+  each value just below the true one (1.99... for 0.25): the correctly rounded 1/sqrt fails it, and no pinned source gives either
+  CPU's values. Needs: a CPU's table from a source that can be pinned.
+- test-inline-asm.mlir#1 (`xor` in AT&T syntax), test-inline-asm-vector.mlir#1 (`vaddps`, `vblendps`, Intel syntax) and
+  inline-asm-vector-avx512.mlir#1 (`vmovdqu32`): `llvm.inline_asm`'s x86 assembly, which needs an assembler and an x86 CPU with
+  AVX and AVX-512. x86i (`go/arbace/x86i`, the asm crop's) runs the scalar `xor` but no VEX or EVEX form; repr/asm's assembler is on
+  the Arbace side (a side table at prepare, as the runtime verification's). The first is bounded by that bridge alone; the other
+  two need AVX and AVX-512 in x86i, the asm crop's work. inline-asm-vector-avx512 also needs `llvm.mlir.global`'s array form
+  (`global_type`, `value`), which mliri's globals (memref.global's `type`) do not read yet.
+
+**The controls** (each must come out ok). eval's, `:break` (the op made to fail its run): `break-x86-dot` (dot.mlir#1),
+`break-x86-mask-compress` (mask-compress.mlir#1), `break-x86-vp2intersect` (vp2intersect-i32.mlir#1), `break-memref-view`
+(view.mlir#12); run again at AOT. m2g's, `:m2g-mutate` (the op's case mutated, compiled, must fail): `m2g-mutate-x86-dot-halves`
+(`h += 4` made `h += 8`: the second half not summed), `m2g-mutate-x86-compress-pass` (`pass[i]` made `pass[0]`),
+`m2g-mutate-x86-vp2intersect-k2` (k2 never set), `m2g-mutate-view-wide` (vector.store's i128 words swapped). A swap-check control
+whose other run is not in an `--only` list is now left, not an error (it stopped the judge on N11's targeted list).
