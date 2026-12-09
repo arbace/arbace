@@ -180,7 +180,7 @@ S's corpus after the merge of mlir2-1208 at 546ba85e5 (N6's m2g, M2, D5; 2026-12
 ## The classes
 
 `test/mlir/divergences-synth.edn` (goi's format). At the record (`mlir2-N-mliri`, N8's mliri and N9's generator, on `mlir2-1208`
-bd207af75 merged, the coordinator's local head at the record; 9b3c69451, posted after, to be merged):
+bd207af75 merged, the coordinator's local head at the record; the same records on 9b3c69451 merged, c3bedce7c):
 
 - `:mliri-bug` (0 rows). The three bugs S2 reported (`:mliri-bug`'s 6 rows at S2's record, found by S2's families and f8E8M0FNU),
   each settled:

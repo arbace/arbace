@@ -1116,3 +1116,6 @@ programs; `synth eval --record` 19:40:57Z to 19:42:23Z, **566 of 566**, 25 contr
 AOT digests the same), no op on its own exec, 18 controls ok; the rows that changed: the four f8E8M0FNU programs, both levels.
 `bin/repr-mlir eval` 19:44:19Z to 19:45:13Z, `eval --aot` 19:45:13Z to 19:46:28Z and `eval --aot --essential` 19:46:28Z to
 19:47:36Z, each exit 0 on the records (625 runs, 619 pass, at both levels; 161 essential, 158 pass, 3 as eval).
+On `mlir2-1208` 9b3c69451 merged (c3bedce7c, 2026-12-09), each exit 0 on the records: `eval` 07:26:13Z to 07:27:06Z, `eval --aot`
+07:27:06Z to 07:28:20Z (625 runs, 619 pass at both levels), `synth eval` 07:28:20Z to 07:30:05Z and `synth eval --aot` 07:30:05Z
+to 07:32:13Z (566 of 566 at both).
