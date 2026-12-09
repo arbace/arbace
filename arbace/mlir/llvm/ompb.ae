@@ -204,7 +204,7 @@
 (defn struct-gep!
   "GetElementPtrInst::Create(StructTy, Ptr, {i32 0, i32 k}, Name): not inbounds."
   [st p k nm]
-  (l/emit! {:t 'ptr :name nm
+  (l/emit! {:t (:t p) :name nm
             :form (fn [w] (list 'getelementptr st (l/tv w p) ['i32 ((:v w) (ir/c-int 'i32 0))] ['i32 ((:v w) (ir/c-int 'i32 k))]))}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -788,7 +788,7 @@
         (when (and (= :local (:k x)) (.containsKey ids (:id x)))
           (cfg/take-inst! b (:id r)))))))
 
-(declare insert-cast-after! free-shared-at! gpu? named-cast! gep2-64!)
+(declare insert-cast-after! free-shared-at! gpu? named-cast! gep2-64! erase-modeling! int-cast-named!)
 
 (defn- extract!
   "CodeExtractor::extractCodeRegion (AggregateArgs, the allocation block `alloc-bb`, the suffix .omp_par) of the outline's
@@ -1399,6 +1399,20 @@
   [fnrec old target dl]
   (doseq [p (vec (cfg/distinct-blocks (vec (:preds old))))] (redirect-to! fnrec p target dl)))
 
+(defn- delete-dead-blocks!
+  "DeleteDeadBlocks: the blocks erased (a surviving successor's phis would lose them, refused; a value of theirs used
+  elsewhere, poisoned there, refused)."
+  [fnrec bbs]
+  (let [dead (cfg/distinct-blocks bbs)
+        dead? (fn [b] (some #(cfg/same? b %) dead))]
+    (doseq [bb dead]
+      (doseq [sb (cfg/successors bb) :when (and (not (dead? sb)) (some :phi (:insts sb)))]
+        (orefuse "a dead loop control block's successor with phis (DeleteDeadBlocks' removePredecessor)"))
+      (doseq [r (:insts bb) :when (not (:record r))]
+        (when (some (fn [[ub _]] (not (dead? ub))) (cfg/users fnrec (rec-value r)))
+          (orefuse "a dead loop control block's value used elsewhere (DeleteDeadBlocks' poison)"))))
+    (doseq [bb dead] (erase-block! fnrec bb))))
+
 (defn- remove-unused-blocks!
   "removeUnusedBlocksFromParent: of the blocks, those a branch from outside them (or from one kept) reaches kept, to a fixpoint;
   the others deleted (DeleteDeadBlocks: a surviving successor's phis would lose them, refused; values used outside them
@@ -1416,15 +1430,7 @@
             (.add kept (:id bb))
             (reset! changed true)))
         (when @changed (recur))))
-    (let [dead (cfg/distinct-blocks (remove #(.contains kept (:id %)) bbs))
-          dead? (fn [b] (some #(cfg/same? b %) dead))]
-      (doseq [bb dead]
-        (doseq [sb (cfg/successors bb) :when (and (not (dead? sb)) (some :phi (:insts sb)))]
-          (orefuse "a dead loop control block's successor with phis (DeleteDeadBlocks' removePredecessor)"))
-        (doseq [r (:insts bb) :when (not (:record r))]
-          (when (some (fn [[ub _]] (not (dead? ub))) (cfg/users fnrec (rec-value r)))
-            (orefuse "a dead loop control block's value used elsewhere (DeleteDeadBlocks' poison)"))))
-      (doseq [bb dead] (erase-block! fnrec bb)))))
+    (delete-dead-blocks! fnrec (remove #(.contains kept (:id %)) bbs))))
 
 (defn collapse-loops!
   "collapseLoops(DL, Loops, {}): the trip counts multiplied (nuw) at the outermost's preheader, a skeleton omp_collapsed after
@@ -1899,11 +1905,93 @@
       (create-barrier! :for false false))
     [dafter (cfg/first-non-phi-id dafter)]))
 
+(defn- target-loop-workshare-call!
+  "createTargetLoopWorkshareCall: before the block's terminator __kmpc_{for,distribute,distribute_for}_static_loop_{4u,8u}
+  (the trip count's width) with the ident, the loop body function, its argument and the trip count; a distribute's then 0 and
+  i8 0; else omp_get_num_threads() zero-extended or truncated (num.threads.cast) and 0, then a distribute-for's 0 and i8
+  no-loop, a for's i8 0."
+  [loop-type b ident arg tc nf no-loop?]
+  (let [t (:t tc)
+        w (ir/int-width t)
+        sfx (case (long w) 32 "4u" 64 "8u" (fail "Unknown OpenMP loop iterator bitwidth"))
+        nm (str (case loop-type :for "__kmpc_for_static_loop_" :distribute "__kmpc_distribute_static_loop_"
+                  :distribute-for "__kmpc_distribute_for_static_loop_")
+                sfx)
+        _ (runtime-function! nm)
+        args [ident (ir/c-global 'ptr (:name @nf)) arg tc]]
+    (if (= loop-type :distribute)
+      (do (cfg/restore-ip! [b (cfg/term-id b)])
+          (runtime-call! nm (conj args (ir/c-int t 0) (ir/c-int 'i8 0)) nil))
+      (do (runtime-function! "omp_get_num_threads")
+          (cfg/restore-ip! [b (cfg/term-id b)])
+          (let [n (runtime-call! "omp_get_num_threads" [] nil)
+                nc (int-cast-named! n t false "num.threads.cast")]
+            (runtime-call! nm (-> (conj args nc (ir/c-int t 0))
+                                  (into (if (= loop-type :distribute-for)
+                                          [(ir/c-int t 0) (ir/c-int 'i8 (if no-loop? 1 0))]
+                                          [(ir/c-int 'i8 0)])))
+                           nil))))))
+
+(defn- workshare-loop-target-callback!
+  "workshareLoopTargetCallback: the loop body's setup (the struct's stores and the call to the body function, the extractor's
+  replacing block) spliced before the preheader's terminator, the preheader branching to the loop's exit instead (at its old
+  branch's location), the loop's blocks from the header deleted; the call erased (its shareds argument kept, else a null
+  pointer) for the device runtime's loop call (createTargetLoopWorkshareCall) in the preheader; the modeling counter erased."
+  [{:keys [cli ident to-be-deleted loop-type no-loop? outer-fn]} nf {:keys [call]}]
+  (let [fnrec (:fn cli)
+        pre (cli-preheader cli)
+        tc (cli-trip-count cli)
+        body (cli-body cli)
+        moved (vec (remove cfg/terminator? (:insts body)))
+        moved (subvec moved 0 (- (count moved) (count (take-while :record (rseq moved)))))]
+    (binding [l/*fn* fnrec l/*insert* nil l/*insert-before* nil l/*cur-loc* nil]
+      (doseq [r moved] (cfg/move-inst! body (:id r) pre (cfg/term-id pre)))
+      (let [loc (cfg/dbg-loc (cfg/terminator pre))]
+        (cfg/erase! pre (cfg/term-id pre))
+        (binding [l/*insert* pre l/*insert-before* nil l/*cur-loc* loc] (cfg/emit-br! (:exit cli) true)))
+      (delete-dead-blocks! fnrec (collect-blocks (:header cli) (:exit cli)))
+      (let [c (or (cfg/record-of pre (:id call)) (fail "Expected outlined function call to be located in loop preheader"))
+            args (vec (butlast (:operands (cfg/inst-info c))))
+            arg (if (> (count args) 1) (nth args 1) (ir/c-null 'ptr))]
+        (cfg/erase! pre (:id c))
+        (target-loop-workshare-call! loop-type pre ident arg tc nf no-loop?)))
+    (erase-modeling! fnrec nf to-be-deleted)))
+
+(defn- apply-workshare-loop-target!
+  "applyWorkshareLoopTarget: the ident of the loop type's flags (WORK_LOOP, WORK_DISTRIBUTE or both); the loop's body to its
+  latch outlined (the latch split before its start, omp.prelatch, the region's exit); at the preheader's start a new counter (an
+  unnamed alloca of the induction variable's type and its load) taking the induction variable's place in the region and
+  excluded from the shareds; the region registered for finalize() with workshareLoopTargetCallback. The point after the loop."
+  [dl cli alloca-ip loop-type no-loop?]
+  (let [ident (ident! (srcloc-dl! dl nil) (case loop-type
+                                             :for (ident-flag "WORK_LOOP")
+                                             :distribute (ident-flag "WORK_DISTRIBUTE")
+                                             :distribute-for (bit-or (ident-flag "WORK_DISTRIBUTE") (ident-flag "WORK_LOOP")))
+                      0)
+        fnrec (:fn cli)
+        body (cli-body cli)
+        prelatch (split-block-before! fnrec (:latch cli) "omp.prelatch")
+        pre (cli-preheader cli)
+        iv (cli-indvar cli)
+        [cnt ld] (binding [l/*fn* fnrec]
+                   (cfg/with-ip [pre (cfg/first-id pre)]
+                     (let [a (alloca! (:t iv) nil)] [a (load! (:t iv) a nil)])))
+        blocks (collect-blocks body prelatch)
+        bs (block-set blocks)]
+    (doseq [[b id] (vec (cfg/users fnrec iv)) :when (in-set? bs b)]
+      (cfg/replace-uses-in! b id iv ld))
+    (let [oi {:outer-fn fnrec :outer-alloc-bb (first alloca-ip) :entry body :exit prelatch :exclude [ld]
+              :cli cli :ident ident :to-be-deleted [ld cnt] :loop-type loop-type :no-loop? no-loop?}]
+      (add-outline! (assoc oi :post-outline (fn [nf x] (workshare-loop-target-callback! oi nf x)))))
+    (cli-after-ip cli)))
+
 (defn apply-workshare-loop!
-  "applyWorkshareLoop on the host: the effective schedule's static, static chunked or dynamic scheme; the loop type :for,
-  :distribute or :distribute-for, the distribute's dist_schedule and its chunk. The point after the loop."
-  [dl cli alloca-ip needs-barrier? kind chunk simd? monotonic? nonmonotonic? ordered? & [loop-type has-dist-schedule? dist-chunk]]
-  (when (target-device?) (orefuse "a worksharing loop on the target device (O5)"))
+  "applyWorkshareLoop: on the target device applyWorkshareLoopTarget (`no-loop?` the SPMD no-loop kernel's); on the host the
+  effective schedule's static, static chunked or dynamic scheme; the loop type :for, :distribute or :distribute-for, the
+  distribute's dist_schedule and its chunk. The point after the loop."
+  [dl cli alloca-ip needs-barrier? kind chunk simd? monotonic? nonmonotonic? ordered? & [loop-type has-dist-schedule? dist-chunk no-loop?]]
+  (if (target-device?)
+    (apply-workshare-loop-target! dl cli alloca-ip (or loop-type :for) no-loop?)
   (let [st (schedule-type kind (some? chunk) simd? monotonic? nonmonotonic? ordered? (some? dist-chunk))
         is-ordered? (= (bit-and st (long (sched :ordered))) (long (sched :ordered)))
         base (bit-and st 31)
@@ -1918,7 +2006,7 @@
               :else (apply-static! dl cli alloca-ip needs-barrier? loop-type has-dist-schedule?))
         (#{(sched :static-chunked) (sched :distribute-chunked)} base)
         (if (and is-ordered? (not has-dist-schedule?)) (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk) (chunked!))
-        :else (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk)))))
+        :else (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; createDistribute (O4)

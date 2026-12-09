@@ -263,7 +263,7 @@
 
 (declare alloca-uses-require-shared-mem? enum-value)
 
-(declare func-declare-target-device-type host-device-op? device-ported)
+(declare func-declare-target-device-type host-device-op? device-ported captured-path)
 
 (defn- op-in-shared-device-context?
   "omp::opInSharedDeviceContext (OpenMP/Utils/Utils.cpp): on the target device, not an omp.parallel; the nearest omp.target
@@ -788,8 +788,13 @@
       (split-linear-fini! lp (:exit cli)))
     (cfg/restore-ip! [cont (cfg/first-id cont)])
     (when lp (rewrite-in-place! lp (ompb/cli-body cli) (:latch cli)))
-    (let [wsloop-ip (ompb/apply-workshare-loop! dl cli alloca-ip needs-barrier? kind chunk simd? (= mod "monotonic")
-                                                (= mod "nonmonotonic") ordered? (if dist :distribute-for :for) has-dist? dist-chunk)]
+    (let [;; the no-loop kernel: the wsloop's loop the captured op of an spmd_no_loop omp.target around it
+          target (last (filter #(= "omp.target" (l/op-name %)) (butlast *omp-parent-ops*)))
+          no-loop? (boolean (and target (= "spmd_no_loop" (enum-value (l/attr target :kernel_type)))
+                                 (identical? loop-op (peek (captured-path target)))))
+          wsloop-ip (ompb/apply-workshare-loop! dl cli alloca-ip needs-barrier? kind chunk simd? (= mod "monotonic")
+                                                (= mod "nonmonotonic") ordered? (if dist :distribute-for :for) has-dist? dist-chunk
+                                                no-loop?)]
       (when lp
         (let [old (cfg/ip)]
           (finalize-linear-vars! lp (or (ompb/last-iter) (fail "`lastiter` in CanonicalLoopInfo is nullptr")))
@@ -2881,7 +2886,7 @@
 (def ^:private device-ported
   "The ops whose translation on the target device is ported (inside an omp.target or a declare target function); the rest refused
   (O5)."
-  #{"omp.target" "omp.parallel"})
+  #{"omp.target" "omp.parallel" "omp.wsloop" "omp.loop_nest"})
 
 (defn amend-function
   "amendOperation of a function's attribute: convertDeclareTargetAttr on the device (the module's omp.is_target_device): a host
