@@ -110,3 +110,11 @@ See "Log" at the end, newest last.
   branch's arbace_runtime_key): program_base's choice is that build, no base build. But the disk had 24 GB free (< 35): the watcher
   queued nothing (.tmp/queue-after-gate.out). Waiting for the coordinator's go-ahead; to queue by hand then:
   `cd /root/arbace/.tmp/worktrees/rf14a-compiled-front && export TMPDIR=$PWD/.tmp/tmp ARBACE_GOCACHE_TRIM_DRY=1 HEAVY_MEM_GIB=24 && unset ARBACE_HOST_EXE ARBACE_HEAVY_CMD && setsid nohup /usr/bin/time -v /root/arbace/bin/heavy-lock bin/rust-front exe-build > .tmp/exe-build.out 2> .tmp/exe-build.time < /dev/null &`
+- 2026-12-09 08:58 UTC: the coordinator's go-ahead (the disk 81 GB free; the user removed 321c57ec0931's build). Merged main
+  (bb3b4b54e, the journal reset after the milestone `arbace-reaps-15-crops-v1`) into the branch (695383568; doc/JOURNAL.md: main's
+  new journal kept, the branch had no entry of its own). Checks (ARBACE_HOST_EXE unset): `bin/arbace-go --gate-key` =
+  be3d7933e0b62a1d2e18..., main's; arbace_aot_key d2b9e199d930... = `.tmp/gate-exe/be3d7933e0b62a1d2e18/amd64/aot.key`;
+  arbace_runtime_key 1f8fd557855f... = its aot.runtime and its executable's :runtime. The branch's diff against main: RF14A-NOTES.md,
+  arbace/rust/front/build.ae, bin/lib/repr-rust/compiled.bash, bin/rust-front (all `arbace_crop_paths`' or outside every key).
+- 09:02 UTC: phase 2 started (the command above, HEAVY_MEM_GIB=24); program_base took the gate's build (no base build). 09:02: the
+  evaluated validation runs started beside it (`HEAVY_MEM_GIB=18 heavy-lock .tmp/val/eval-all.sh`).
