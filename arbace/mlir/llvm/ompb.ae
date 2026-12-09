@@ -1226,6 +1226,170 @@
       res)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; The loop transformations (tileLoops, fuseLoops, unrollLoopHeuristic, unrollLoopPartial; O6)
+
+(defn- control-blocks
+  "CanonicalLoopInfo::collectControlBlocks: the preheader, header, condition, latch, exit and after blocks."
+  [c]
+  [(cli-preheader c) (:header c) (:cond c) (:latch c) (:exit c) (cli-after c)])
+
+(defn- replace-all-uses!
+  "Value::replaceAllUsesWith in the function: each instruction using `old` given `new`."
+  [fnrec old new]
+  (doseq [[b id] (vec (cfg/users fnrec old))] (cfg/replace-uses-in! b id old new)))
+
+(defn- move-block-before!
+  "BasicBlock::moveBefore: the block put before `before` in the function's list, its name kept."
+  [fnrec b before]
+  (swap! fnrec update :blocks
+         (fn [bs] (let [bs (vec (remove #(cfg/same? b %) bs))
+                        k (or (first (keep-indexed #(when (cfg/same? before %2) %1) bs)) (fail "moveBefore: a block not in its function"))]
+                    (into (conj (subvec bs 0 k) b) (subvec bs k))))))
+
+(defn- split-block-before!
+  "BasicBlock::splitBasicBlockBefore(begin, Name): a new block named `nm` before `b`, each predecessor's terminator branching to
+  it (replaceSuccessorWith; b's phis' incoming predecessor made the new block), and its branch to b at the stable debug
+  location of b's first instruction. The new block."
+  [fnrec b nm]
+  (let [nb (cfg/create-block! fnrec nm b)
+        loc (cfg/dbg-loc (first (remove :record (:insts b))))]
+    (doseq [p (vec (cfg/distinct-blocks (vec (:preds b))))]
+      (cfg/replace-uses-in! p (cfg/term-id p) b nb)
+      (cfg/phi-incoming-replace! b p nb))
+    (binding [l/*fn* fnrec l/*insert* nb l/*insert-before* nil l/*cur-loc* loc] (cfg/emit-br! b true))
+    nb))
+
+(defn tile-loops!
+  "tileLoops(DL, Loops, TileSizes): at the outermost's preheader each loop's floor trip count (udiv, urem, icmp ne, zext, add nuw
+  omp_floorI.tripcount); the floor loops omp_floorI, then in the innermost floor's body each tile's trip count (the epilogue's
+  remainder, else the size), the tile loops omp_tileI, each skeleton before the innermost body and its outro before the latch
+  around it; the code between the loops sunk into the nest, the original body appended, its latch's predecessors sent to the
+  innermost tile's latch; at the innermost tile's body each original induction variable replaced by size * floor + tile (nuw);
+  the old control blocks no longer used erased. The floor loops, then the tile loops."
+  [loops sizes dl]
+  (let [n (count loops)
+        outer (first loops) inner (peek loops)
+        fnrec (:fn outer)
+        inner-enter (cli-body inner)
+        inner-latch (:latch inner)
+        old-control (vec (mapcat control-blocks loops))
+        orig-tcs (mapv cli-trip-count loops)
+        orig-ivs (mapv cli-indvar loops)
+        between (mapv (fn [i] [(cli-body (nth loops i)) (:header (nth loops (inc i)))]) (range (dec n)))
+        floors (binding [l/*fn* fnrec l/*cur-loc* dl]
+                 (cfg/with-ip (cli-preheader-ip outer)
+                   (mapv (fn [i]
+                           (let [ts (nth sizes i) tc (nth orig-tcs i) t (:t tc)
+                                 complete (bin! 'udiv tc ts nil [])
+                                 rem (bin! 'urem tc ts nil [])
+                                 ovf (l/cast! 'zext (icmp! "ne" rem (ir/c-int t 0) nil) t)
+                                 ;; the control's broken rule :omp: the floor trip count's add without nuw
+                                 cnt (bin! 'add complete ovf (str "omp_floor" i ".tripcount") (if (ir/*broken* :omp) [] [:nuw]))]
+                             {:complete complete :count cnt :rem rem}))
+                         (range n))))
+        state (atom {:enter (cli-preheader outer) :continue (cli-after outer) :outro (:exit inner)})
+        embed! (fn [tc nm]
+                 (let [{:keys [enter continue outro]} @state
+                       c (loop-skeleton! fnrec tc inner-enter outro nm dl)]
+                   (redirect-to! fnrec enter (cli-preheader c) dl)
+                   (redirect-to! fnrec (cli-after c) continue dl)
+                   (reset! state {:enter (cli-body c) :continue (:latch c) :outro (:latch c)})
+                   c))
+        floor-loops (mapv (fn [i] (embed! (:count (floors i)) (str "floor" i))) (range n))
+        tile-counts (let [enter (:enter @state)]
+                      (binding [l/*fn* fnrec]
+                        (cfg/with-ip [enter (cfg/term-id enter)]
+                          (mapv (fn [i]
+                                  (let [epi (icmp! "eq" (cli-indvar (floor-loops i)) (:complete (floors i)) nil)]
+                                    (select! epi (:rem (floors i)) (nth sizes i) nil)))
+                                (range n)))))
+        tile-loops (mapv (fn [i] (embed! (tile-counts i) (str "tile" i))) (range n))
+        {:keys [enter continue]} @state]
+    ;; the code between the loops' headers sunk into the body, then the original body
+    (let [body-enter (atom enter) body-entered (atom nil)]
+      (doseq [[eb xb] between]
+        (if @body-enter (redirect-to! fnrec @body-enter eb dl) (redirect-all-predecessors-to! fnrec @body-entered eb dl))
+        (reset! body-enter nil)
+        (reset! body-entered xb))
+      (if @body-enter
+        (redirect-to! fnrec @body-enter inner-enter dl)
+        (redirect-all-predecessors-to! fnrec @body-entered inner-enter dl)))
+    (redirect-all-predecessors-to! fnrec inner-latch continue dl)
+    (binding [l/*fn* fnrec]
+      (cfg/with-ip (cli-body-ip (peek tile-loops))
+        (doseq [i (range n)]
+          (let [scale (bin! 'mul (nth sizes i) (cli-indvar (floor-loops i)) nil [:nuw])
+                shift (bin! 'add scale (cli-indvar (tile-loops i)) nil [:nuw])]
+            (replace-all-uses! fnrec (nth orig-ivs i) shift)))))
+    (remove-unused-blocks! fnrec old-control)
+    (into floor-loops tile-loops)))
+
+(defn fuse-loops!
+  "fuseLoops(DL, Loops): a block omp.fuse.comp.tc before the first loop's header computing the largest trip count (icmp sgt,
+  select .omp.fuse.tc), a skeleton fused before the first body and the last latch; the preheaders and after blocks moved before
+  the trip count block and chained to it, the fused loop between it and the last after block; a block omp.fused.inner.cond
+  before each body branching on fused iv < its trip count (icmp slt) to the body or the next condition (the last to the fused
+  latch), each latch's predecessors sent there and each induction variable replaced by the fused one; the fused latch's
+  single predecessor omp.fused.pre_latch split off; the old control blocks no longer used erased. The fused loop."
+  [loops dl]
+  (let [n (count loops)
+        first-l (first loops) last-l (peek loops)
+        fnrec (:fn first-l)
+        old-control (vec (mapcat control-blocks loops))
+        orig-tcs (mapv cli-trip-count loops)
+        orig-ivs (mapv cli-indvar loops)
+        pres (mapv cli-preheader loops) afters (mapv cli-after loops) bodies (mapv cli-body loops) latches (mapv :latch loops)
+        tcb (cfg/create-block! fnrec "omp.fuse.comp.tc" (:header first-l))
+        ftc (binding [l/*fn* fnrec l/*insert* tcb l/*insert-before* nil l/*cur-loc* dl]
+              (reduce (fn [acc tc] (select! (icmp! "sgt" acc tc nil) acc tc ".omp.fuse.tc")) (first orig-tcs) (rest orig-tcs)))
+        fused (loop-skeleton! fnrec ftc (first bodies) (peek latches) "fused" dl)]
+    (doseq [i (range (dec n))]
+      (move-block-before! fnrec (pres i) tcb)
+      (move-block-before! fnrec (afters i) tcb))
+    (move-block-before! fnrec (peek pres) tcb)
+    (doseq [i (range (dec n))]
+      (redirect-to! fnrec (pres i) (afters i) dl)
+      (redirect-to! fnrec (afters i) (pres (inc i)) dl))
+    (redirect-to! fnrec (peek pres) tcb dl)
+    (redirect-to! fnrec tcb (cli-preheader fused) dl)
+    (redirect-to! fnrec (cli-after fused) (peek afters) dl)
+    (let [fiv (cli-indvar fused)
+          conds (mapv (fn [i]
+                        (let [cb (cfg/create-block! fnrec "omp.fused.inner.cond" (bodies i))]
+                          ;; the control's broken rule :omp: the inner conditions' comparison sle
+                          [cb (binding [l/*fn* fnrec l/*insert* cb l/*insert-before* nil l/*cur-loc* dl]
+                                (icmp! (if (ir/*broken* :omp) "sle" "slt") fiv (orig-tcs i) nil))]))
+                      (range n))
+          condbr! (fn [[cb cv] t e] (binding [l/*fn* fnrec l/*insert* cb l/*insert-before* nil l/*cur-loc* dl] (cfg/emit-condbr! cv t e)))]
+      (redirect-to! fnrec (cli-body fused) (first (conds 0)) dl)
+      (doseq [i (range (dec n))]
+        (condbr! (conds i) (bodies i) (first (conds (inc i))))
+        (redirect-all-predecessors-to! fnrec (latches i) (first (conds (inc i))) dl)
+        (replace-all-uses! fnrec (orig-ivs i) fiv))
+      (condbr! (peek conds) (peek bodies) (:latch fused))
+      (redirect-all-predecessors-to! fnrec (peek latches) (:latch fused) dl)
+      (replace-all-uses! fnrec (peek orig-ivs) fiv))
+    (split-block-before! fnrec (:latch fused) "omp.fused.pre_latch")
+    (remove-unused-blocks! fnrec old-control)
+    fused))
+
+(declare add-loop-metadata!)
+
+(defn unroll-loop-heuristic!
+  "unrollLoopHeuristic: llvm.loop.unroll.enable on the loop."
+  [cli]
+  (add-loop-metadata! cli [(l/md-tuple [(l/md-string "llvm.loop.unroll.enable")])]))
+
+(defn unroll-loop-partial!
+  "unrollLoopPartial without an unrolled loop asked for: the metadata for LoopUnrollPass, llvm.loop.unroll.enable and with a factor
+  of 1 or more llvm.loop.unroll.count (i32)."
+  [cli factor]
+  (add-loop-metadata! cli (cond-> [(l/md-tuple [(l/md-string "llvm.loop.unroll.enable")])]
+                            ;; the control's broken rule :omp: the count left out
+                            (and (>= (long factor) 1) (not (ir/*broken* :omp)))
+                            (conj (l/md-tuple [(l/md-string "llvm.loop.unroll.count") (l/md-const (ir/c-int 'i32 factor))])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; Worksharing loops (applyWorkshareLoop, applyStaticWorkshareLoop, applyDynamicWorkshareLoop)
 
 (def ^:private sched
