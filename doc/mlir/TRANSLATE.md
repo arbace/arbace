@@ -1296,11 +1296,104 @@ stops at openmp-llvm#113's first line, `@any = internal global i32 undef`.
 - **Others: 3.** These are omp.threadprivate 1, groupprivate on the host (its warning) 1, and the program address space 4
   (openmp-target-default-as) 1.
 
+## Q7's third step: mlir-translate's warnings (as built, 2026-12-09)
+
+Queue 633, track Q7, branch `mlir2-Q-translate`, 76e96561b on 4af1ad63a. The coordinator's correction: where the pin warns
+and goes on translating, the port does too, prints the warning as mlir-translate prints it, and the section is judged on its
+CHECK lines. A tool that prints no warnings is a gap, not a reason to refuse. Groupprivate on the host (openmp-llvm#114) was
+the one refusal of that kind; the other warnings of the export path were not refused but silent, and print now too.
+
+### The pieces
+
+- **The channel.** `arbace.mlir.llvm/*diagnostics*` holds a chunk's diagnostics in the order emitted, and `emit-warning!` is
+  Operation::emitWarning (Operation.cpp:276): a warning at the op's location, `op-loc`. `translate-chunk` binds it and
+  returns them as `:diags`, with the chunk's forms.
+- **The handler.** `arbace.mlir.llvm.tool` prints them as MlirTranslateMain's SourceMgrDiagnosticHandler does
+  (Diagnostics.cpp:445-586). The chunk is a buffer of its own. With `-split-input-file` it is named
+  `within split at FILE:LINE offset `, LINE the chunk's first line in the file (ToolUtilities.cpp:84-87), and its locations
+  are the chunk's lines. Without, it is the input's name. The location shown is findInstanceOf<FileLineColLoc>, the first file
+  location of the location's walk in pre-order. When its buffer is known (the chunk's, or another file read as AddIncludeFile
+  reads it), SourceMgr::PrintMessage writes `NAME:LINE:COL: warning: MSG`, the source line and the caret, through
+  `arbace.filecheck.sm`. Else it writes `NAME:LINE:COL: warning: MSG` alone. With no file location it writes `<unknown>:0:`
+  and the location. A call site's callers follow as `called from` notes, at most 10.
+- **The op.** printOpOnDiagnostic is on (no `-verify-diagnostics`), so the warning carries the note `see current operation: `
+  at the op's own location. A note at the location just shown gets no source line. The op is printed as Diagnostic::appendOp
+  prints a warning's: Operation::print with useLocalScope and elideLargeElementsAttrs (16), in the custom form, without
+  locations, a newline before it when it takes several lines. useLocalScope numbers from the nearest IsolatedFromAbove
+  ancestor, the op included (AsmPrinter.cpp's findParent), so an op in a function is numbered as in its function
+  (`op-diag-text`: the chunk's forms with their aliases resolved, the op found by its name and position, repr/mlir's
+  `rename` on the ancestor, its printer on the op).
+- **The near misses.** splitAndProcessBuffer's warning, `near miss with file split marker`, at the original buffer, before
+  any chunk. The port split the same way but printed nothing.
+- **A reader's error** is printed at its own location with its source line. It was always printed at 1:1:
+  `translate-chunk` read the line and column from the message, not the exception's data.
+
+### The warnings of the export path
+
+The pin's export path warns in four places. Each now warns and goes on.
+
+| Where | The pin | The port before |
+|---|---|---|
+| convertOmpGroupprivate (OpenMPToLLVMIRTranslation.cpp:9500-9504) | allocated on the host: `groupprivate directive is currently ignored on the host, using original global`, the original global | refused (openmp-llvm#114) |
+| checkHint (362-365, for the five atomics, 512-515) | a hint other than 0: `hint clause discarded` | silent |
+| setTBAAMetadata (ModuleTranslation.cpp:2261-2265) | more than one tag: `TBAA access tags were not translated, because LLVM IR only supports a single tag per instruction`, no attachment | silent |
+| translateConstantOp (PtrToLLVMIRTranslation.cpp:327-339) | an APInt wider than the pointer: `Truncating address value to fit pointer size`, then truncated | refused when the value did not fit, silent otherwise |
+
+The pointer's APInt has the width the parser gives it (Parser.cpp:324-357, StringRef.cpp:502-590): 4 bits a significant digit
+in its radix (16 after `0x`, else 10), 64 for zero, one bit more when the top bit is set, negated afterwards when the value is
+negative. The forms keep the value, not its spelling, so the port computes both radixes. It refuses only when they disagree on
+the value or the warning, as for 10^16 to 2^63 - 1 on a 64-bit pointer, which warns when written in decimal and not in hex.
+A negative address, refused before, is now zero-extended from that width, as the pin does.
+
+Run by hand (`bin/repr-mlir translate`, `.tmp/q8/w1` and `.tmp/q8/w2`): openmp-llvm#114 prints, for device_type(any) and
+(host), but not (nohost),
+
+```
+.../ol114.mlir:8:8: warning: groupprivate directive is currently ignored on the host, using original global
+  %2 = omp.groupprivate @any1 device_type(any) : !llvm.ptr
+       ^
+.../ol114.mlir:8:8: note: see current operation: %1 = omp.groupprivate @any1 device_type (any) : !llvm.ptr
+```
+
+A split file with one site of each warning printed the near miss at the original buffer, then each warning at its chunk's
+`within split at FILE:LINE offset :L:C`. omp.atomic.update's note took several lines, after a newline, its region's block
+argument numbered on from its function's (`^bb0(%arg3: i32):`).
+
+### The controls
+
+| Positive (subject) | `:omp`'s break point | Foreign CHECK lines |
+|---|---|---|
+| openmp-llvm#114 | convertOmpGroupprivate on the host given a new global (as on the device, address space 0), not the original | openmp-llvm#113's, on openmp-llvm#114 |
+
+The broken subject was translated by hand under `*broken* #{:omp}`: the stores go to `@any1.1` and `@host1.2`, and FileCheck
+stops at `store i32 1, ptr @any1, align 4`. The foreign pair stops at openmp-llvm#113's first line,
+`@any = internal global i32 undef`.
+
+### Measured (2026-12-09T10:34Z, mlir2-Q-translate 76e96561b's tree)
+
+- Sections 707: 682 pass, 10 unchecked, 9 refused (omp 8, rocdl 1), 6 fail (`:cross-section-checks`). Files 285: 277 pass,
+  8 refused. Unclassed: 0. The whole run, saved, took 127.7 s under the guard; `--record --judge` recorded it, ran the
+  controls on the tree and exited 0; all 137 controls hold.
+- Against the second step's whole run: one row differs, openmp-llvm#114, refused to pass. All 697 outputs of that run are byte
+  for byte the same; the run made 698.
+- The host's `llvm-as` (23.1.7) accepts all 698 outputs without a warning. The host's FileCheck (23.1.7), by hand on every one
+  of the 682 passing sections with the first RUN line's prefixes and unused prefixes allowed, passes all 682.
+
+### Seen on the way, outside the level
+
+Three files of Target/LLVMIR check mlir-translate's stderr with their output (`2>&1 | FileCheck`): omptarget-nowait-llvm,
+omptarget-nowait and omptargetdata-nowait-llvm. The level leaves them out (a RUN line with a redirection). Run by hand, none
+prints a diagnostic, so stderr is no obstacle now. The first two fail on the order of the named struct types
+(`%struct.kmp_task_ompbuilder_t` is checked after `%struct.task_with_privates`), and the third is refused (a nowait target
+data construct, emitTargetTask). Taking them into the level is left to the coordinator.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom
   kinds come after them: in their registration order when the module registers them (`register-md-kind!`, Q7's AMDGPU
   atomics), else in the order of the instruction's list. No test met a difference.
+- A translation's error carries no op yet. The tool prints it at an unknown location, `<unknown>:0: error: MSG`, where the
+  pin prints it at the op, with the op in the generic form. No section of the level ends in one.
 - No verifier runs on the produced module. MLIR's own verifier errors come from `arbace.mlir.verify` (track M), not here.
 - The data layout's effects reach sizes, alignments, index widths and the folds. A program address space other than 0 is
   refused. The alloca and global address spaces (`A`, `G`) only matter to the OpenMP translation. Q4 refuses an OpenMP value
@@ -1319,7 +1412,8 @@ stops at openmp-llvm#113's first line, `@any = internal global i32 undef`.
    - SPIR-V's runtime calls on the device (1). Q7 ported the device's parallel, teams, wsloop, distribute, simd and atomics,
      then the GPU reductions, alloc_shared_mem, free_shared_mem and groupprivate: see "Q7: the kernels' regions on the device"
      and "Q7's second step: the GPU reductions, shared memory and groupprivate on the device";
-   - O4b's rest (5), threadprivate (1) and groupprivate on the host (1, its warning: the tool prints no warnings). Q6 ported allocate_dir, cancellation and the declare_target
+   - O4b's rest (5), threadprivate (1) and the program address space 4 (1). Q7's third step translates groupprivate on the
+     host with its warning (see "Q7's third step: mlir-translate's warnings"). Q6 ported allocate_dir, cancellation and the declare_target
      globals on the device, then O6 and fixupDebugInfoPostExtraction. See "Q6's second group: O6's loop transformations,
      and debug info in outlined regions", "What omp still refuses".
    - rocdl.mlir's builders (1).
