@@ -2104,15 +2104,22 @@ WRAP
       # x86-print: a program whose output follows cpuid (`# cpu: cpuid`) run by this CPU under ptrace, its cpuid answered with x86i's
       # model as the lockstep answers it (x86i cpu): this CPU cannot fault cpuid
       cpuw=; grep -qE '^#[[:space:]]*cpu:[[:space:]]*cpuid[[:space:]]*$' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" && cpuw="$x86i_exe cpu"
-      st=0; (cd "$work" && timeout "${REPR_ASM_RUN_TIMEOUT:-10}" ${runner:-} $cpuw "./$n" > "$n.out" 2> "$n.err") || st=$?
-      echo "$st" > "$work/$n.status"
+      # queue 633, N13: a program whose header says `# cpu: none` (AVX-512: this CPU has none) is not run by the CPU nor in
+      # lockstep; its stated verdict alone judges x86i's run (test/asm/x86i_judge.ae's cpu-none)
+      nocpu=; grep -qE '^#[[:space:]]*cpu:[[:space:]]*none[[:space:]]*$' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" && nocpu=1
+      if [ -z "$nocpu" ]; then
+        st=0; (cd "$work" && timeout "${REPR_ASM_RUN_TIMEOUT:-10}" ${runner:-} $cpuw "./$n" > "$n.out" 2> "$n.err") || st=$?
+        echo "$st" > "$work/$n.status"
+      fi
       st=0; (cd "$work" && GOMAXPROCS=1 timeout 60 "$x86i_exe" run --coverage "$n.cov" "./$n" > "$n.x86i.out" 2> "$n.x86i.err") || st=$?
       echo "$st" > "$work/$n.x86i.status"
       "$x86i_exe" decode-text "$work/$n" > "$work/$n.dec"
-      (cd "$work" && GOMAXPROCS=1 timeout 60 "$x86i_exe" trace --mode sys "./$n" > "$n.trace" 2>&1) || true
-      # the step mode (AX5.3): every instruction compared; a program's header may bound it (`# step-limit: N`, the rest in sys mode)
-      lim=$(sed -n 's/^#[[:space:]]*step-limit:[[:space:]]*\([0-9]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" | head -1)
-      (cd "$work" && X86I_STEP_LIMIT=${lim:-0} GOMAXPROCS=1 timeout "${REPR_ASM_STEP_TIMEOUT:-600}" "$x86i_exe" trace --mode step "./$n" > "$n.step" 2>&1) || true
+      if [ -z "$nocpu" ]; then
+        (cd "$work" && GOMAXPROCS=1 timeout 60 "$x86i_exe" trace --mode sys "./$n" > "$n.trace" 2>&1) || true
+        # the step mode (AX5.3): every instruction compared; a program's header may bound it (`# step-limit: N`, the rest in sys mode)
+        lim=$(sed -n 's/^#[[:space:]]*step-limit:[[:space:]]*\([0-9]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" | head -1)
+        (cd "$work" && X86I_STEP_LIMIT=${lim:-0} GOMAXPROCS=1 timeout "${REPR_ASM_STEP_TIMEOUT:-600}" "$x86i_exe" trace --mode step "./$n" > "$n.step" 2>&1) || true
+      fi
       while read -r cid kind subj ref; do
         case $cid in ''|'#'*) continue ;; esac
         [ "$subj" = "$n" ] || continue
