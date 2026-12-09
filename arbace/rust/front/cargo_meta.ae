@@ -209,9 +209,26 @@
             :is-std false
             :deps (mapv :index (:dependencies u))}))))
 
+(defn std-closure
+  "queue 600h (slice 33): the crates of a program's graph in the library build described by D: std's library unit and the
+  library units its :deps reach (a build script's unit neither counted nor followed), by target name, sorted. The build's
+  other crates (test, getopts, proc_macro, rustc_literal_escaper, rustc_std_workspace_std, sysroot) are no program's upstream
+  crates: mono/program-upstream-crates"
+  [d]
+  (let [us (vec (:units d))
+        lib? (fn [u] (and (= :build (:mode u)) (= :lib (first (:target-kind u)))))
+        start (first (keep-indexed (fn [i u] (when (and (lib? u) (= "std" (:target-name u))) i)) us))]
+    (loop [todo (if start [start] []) seen #{}]
+      (if-let [i (peek todo)]
+        (if (contains? seen i)
+          (recur (pop todo) seen)
+          (recur (into (pop todo) (filter #(lib? (nth us % nil)) (:deps (nth us i)))) (conj seen i)))
+        (vec (sort (distinct (map #(:target-name (nth us %)) seen))))))))
+
 (defn crates-file
   "The crates' identities as mono reads them (load-crates: :cfg-version, :triple, :crates {name {:stable-crate-id HEX}}),
-  computed from the description D, its text"
+  computed from the description D, its text; queue 600h (slice 33): and :std-closure, the crates of a program's graph
+  (std-closure)"
   [d]
   (str ";; std's crates' identities computed by Arbace (C6-2 (b): arbace.rust.front.cargo-meta, Cargo's metadata hash over\n"
        ";; test/rust/front/std-build-units.edn, then StableCrateId::new), as mono reads them. Read with the Clojure reader.\n"
@@ -219,7 +236,7 @@
        (str/join "\n          " (for [n (let [ids (crate-ids d)] (concat ["core" "alloc" "std"] (remove #{"core" "alloc" "std"} (keys ids))))
                                        :let [{:keys [stable-crate-id metadata]} (get (crate-ids d) n)]]
                                    (str (pr-str n) " {:stable-crate-id " (pr-str stable-crate-id) " :metadata " (pr-str metadata) "}")))
-       "}}\n"))
+       "}\n :std-closure " (pr-str (std-closure d)) "}\n"))
 
 (defn -main [cmd & args]
   (case cmd

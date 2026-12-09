@@ -811,13 +811,15 @@ covers what.
   `arrangeTimeout` of `overlay/jdk/variants/CompletableFuture.ae`, `doInvokeAny` of
   `overlay/jdk/java.base/jdk/internal/jrt/ForkJoinPools.java`, and the default methods of
   `Future` in `go/arbace/jrt/executor.ae` (`Future_ResultNow__O`, `Future_ExceptionNow__Throwable`,
-  `Future_State__Future_State`) follow the code of https://github.com/openjdk/jdk26u at `baf63fb`
+  `Future_State__Future_State`), and `ForkJoinPool`'s `InvokeAllUninterruptibly` and `SubmitWithTimeout`'s timeout
+  action in `go/arbace/jrt/forkjoin.ae` (JBS55 (a), doc/go/JAVA-BASE-SURVEY.md, "As built: JB5") follow the code of
+  https://github.com/openjdk/jdk26u at `baf63fb`
   (`src/java.base/share/classes/java/util/concurrent/ThreadPerTaskExecutor.java`,
-  `Executors.java`, `CompletableFuture.java`, `AbstractExecutorService.java`, `Future.java`):
+  `Executors.java`, `CompletableFuture.java`, `AbstractExecutorService.java`, `Future.java`, `ForkJoinPool.java`):
   Copyright (c) Oracle and/or
   its affiliates, under the GNU General Public License version 2 with the Classpath Exception
   (text below); recorded as ports to be safe, by the rule of B7. `Executors.java`,
-  `CompletableFuture.java`, `AbstractExecutorService.java` and `Future.java` also carry the notice
+  `CompletableFuture.java`, `AbstractExecutorService.java`, `Future.java` and `ForkJoinPool.java` also carry the notice
   of their original version: "Written by Doug Lea with assistance from members of JCP JSR-166
   Expert Group and released to the public domain, as explained at
   http://creativecommons.org/publicdomain/zero/1.0/". The rest of the concurrency
@@ -1128,6 +1130,15 @@ covers what.
   records and `go/arbace/jrt/classdata.ae`'s natives are Arbace's own, under the Eclipse Public License 1.0. F13's
   overlays `LockInfo.java`, `MonitorInfo.java`, `MemoryUsage.java`, `javax/management/ObjectName.java` and
   `openmbean/CompositeData.java` are removed (jdk26u's in their place).
+- JB5's own members (queue 622, doc/go/JAVA-BASE-SURVEY.md, "As built: JB5's own"; recorded by the rule of B7):
+  `overlay/jdk/java.base/java/net/URLClassLoader.java`'s `findClass`, `getAndVerifyPackage`, `defineClass(String, URL)`,
+  `definePackage(String, Manifest, URL)`, `isSealed` and `getPermissions`, and `go/arbace/jrt/reflect.ae`'s
+  `InvocationHandler_InvokeDefault_O_Method_O1__O` and `findProxyInterface` follow the code of
+  https://github.com/openjdk/jdk26u at `baf63fb` (`src/java.base/share/classes/java/net/URLClassLoader.java`,
+  `java/lang/reflect/InvocationHandler.java`, `java/lang/reflect/Proxy.java`'s `findProxyInterfaceOrElseThrow`): Copyright
+  (c) Oracle and/or its affiliates, under the GNU General Public License version 2 with the Classpath Exception (text
+  below); the rest of those files, `arbace/j2g/dyn.ae`'s `dynDefaultMethod` and the tests are Arbace's own.
+  (`ResourceBundle.java`'s new parts are covered with it above, by its header.)
 - java.lang.invoke (F15, doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F15 (java.lang.invoke)"; recorded by the rule of
   B7): the derived overlays `overlay/jdk/java.base/java/lang/invoke/{MethodType,MethodTypeForm,LambdaMetafactory}.java` and
   `sun/invoke/util/VerifyAccess.java` are jdk26u's files of the same paths (https://github.com/openjdk/jdk26u at `baf63fb`,
@@ -2480,6 +2491,19 @@ covers what.
   emitCancelationCheckImpl, FinalizationInfo::mergeFiniBB, createOMPAlloc, createOMPAlignedAlloc, createOMPFree,
   getAddrOfDeclareTargetVar, registerTargetGlobalVariable and OffloadEntriesInfoManager::registerDeviceGlobalVarEntryInfo on
   the device) and `llvm/include/llvm/IR/IRBuilder.h` (CreateCast's value of the destination type); no code copied.
+- The Q6 second group's parts of `arbace/mlir/llvm/{ompb,omp,debug,cfg}.ae` and `arbace/mlir/llvm.ae`'s label records (O6's loop
+  transformations, debug info in outlined regions; MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q6's second group: O6's loop
+  transformations, and debug info in outlined regions"; queue 633, track Q6): ports of the LLVM Project's C++ from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (convertOmpCanonicalLoopOp, applyTile, applyFuse,
+  applyUnrollHeuristic, applyUnrollPartial, mapOmpLoop, lookupOMPLoop, invalidateOmpLoop), `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp`
+  (tileLoops, fuseLoops, unrollLoopHeuristic, unrollLoopPartial, restoreIPandDebugLoc, finalize's adoptDbgRecords),
+  `llvm/lib/Transforms/Utils/CodeExtractor.cpp` (fixupDebugInfoPostExtraction, applyFirstDebugLoc,
+  eraseDebugIntrinsicsWithNonLocalRefs, emitReplacerCall's location), `llvm/lib/IR/DIBuilder.cpp` (createFunction,
+  createSubroutineType, createAutoVariable, insertDeclare, insertDbgValueIntrinsic, finalizeSubprogram),
+  `llvm/lib/IR/DebugInfoMetadata.cpp` (DILocalScope::cloneScopeForSubprogram, cloneAndReplaceParentScope),
+  `llvm/lib/IR/DebugLoc.cpp` (replaceInlinedAtSubprogram), `llvm/lib/IR/DebugInfo.cpp` (updateLoopMetadataDebugLocations) and
+  `llvm/lib/IR/BasicBlock.cpp` (splitBasicBlockBefore); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
@@ -2590,6 +2614,13 @@ covers what.
   pin (setArmVectorLength's length check and message), and `arbace/repr/mlir/apfloat.ae`'s `convert-nan` (N3) follows
   `llvm/lib/Support/APFloat.cpp`'s IEEEFloat::convert, makeQuiet and isSignaling; no code copied. Under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below).
+- `go/arbace/mliri/ops_x86.ae` (x86's AVX and AVX-512 ops, doc/mlir/MLIRI.md §14; queue 633, N11) follows, at the same pin,
+  `mlir/include/mlir/Dialect/X86/X86.td` and `mlir/lib/Dialect/X86/IR/X86Dialect.cpp` (the ops and their intrinsics' operands),
+  `clang/lib/Headers/avxintrin.h`'s `_mm256_dp_ps`, `clang/lib/Headers/avx512vp2intersectintrin.h` and
+  `clang/lib/AST/ExprConstant.cpp`'s evaluation of the compress builtins; `go/arbace/mliri/ops_mem.ae`'s memref.view and
+  `value.ae`'s byte views follow `mlir/lib/Conversion/MemRefToLLVM/MemRefToLLVM.cpp`'s ViewOpLowering; `interp.go`'s lli result
+  and `arbace/mlir/mliri.ae`'s lli runs follow `llvm/tools/lli/lli.cpp` (the entry run as main, its result the exit status); no
+  code copied. Under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
 - `arbace/mlir/diag.ae`, `arbace/mlir/verify.ae` and `arbace/mlir/diag/check.ae` (`arbace.mlir.diag`, `arbace.mlir.verify`,
   `arbace.mlir.diag.check`, MLIR's crop, ML6, doc/mlir/VERIFY.md; queue 633, track M): ports of parts of the LLVM Project from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), function for function, each citing its
@@ -2832,6 +2863,18 @@ covers what.
   `junit-4.13.2-jdk18.patch`, of JUnit 4.13.2 (`junit:junit:4.13.2`'s sources jar, https://github.com/junit-team/junit4
   at `r4.13.2`), under the Eclipse Public License 1.0 (text below). The artifacts themselves are fetched by pin
   (`test/java/project/maven-pins.edn`) into `.tmp/maven`, never committed.
+- `jvm/alliin/` (the archive `alliin-decompiler-6b82f937.tar.xz`, its `.sha256` and `provenance.edn`): alliin's decompiler,
+  `src/alliin.decompiler` of alliin (https://github.com/arbace/alliin, private) at `6b82f937bb728f197f90b6e16c66774d126f4c80`,
+  byte for byte, a reduced derivative of Vineflower (https://github.com/Vineflower/vineflower; its revision inferred as 1.12.0,
+  `jvm/alliin/provenance.edn`), itself a descendant of Quiltflower and of JetBrains' Fernflower: under the Apache License 2.0
+  with the JetBrains and Vineflower attribution (section "alliin's decompiler (Vineflower, Fernflower): Apache License 2.0"
+  below). Its Java forms, when made (JV5), are under the same. `doc/jvm/alliin/`, `test/jvm/alliin/corpus/`, `repros/` and the
+  data of `test/jvm/alliin/` derived from alliin (`ambiguity.edn`, `corpus.edn`, `results.edn`): alliin's text, its
+  harness (`alliin-harness-6b82f937.tar.xz`) and its records as of that commit, alliin's own work under its licence, the
+  Apache License 2.0 (`doc/jvm/alliin/ALLIIN-LICENSE`, its first half); `doc/jvm/alliin/README.md` is Arbace's. That text also
+  describes alliin's recompiler (javac, GPLv2 with the Classpath Exception) and Cloiure (Clojure, EPL 1.0, with ASM), whose
+  code is not vendored: `ALLIIN-LICENSE`'s claim that its Apache licence "covers the decompiler and the recompiler" does not
+  hold for the recompiler, which is jdk26u's javac, and is not Arbace's statement.
 
 ## Arbace, Clojure, spec.alpha and core.specs.alpha: Eclipse Public License 1.0
 
@@ -3321,6 +3364,42 @@ is given in full in the section "Murmur3 (Guava): Apache License 2.0" above. Cov
 from `interpreter/binary/decode.ml` and `interpreter/text/lexer.mll`), the decoder's and the text reader's rules and messages
 after the reference interpreter (`arbace/repr/wasm/binary.ae`, `lex.ae`, `text.ae`), and the testsuite's scripts as test data
 (read from `.tmp/`, not distributed; any later committed copy of an essential subset is under this license).
+
+## alliin's decompiler (Vineflower, Fernflower): Apache License 2.0
+
+alliin's `LICENSE` at `6b82f937` is the Apache License, Version 2.0, January 2004, whose text is given in full in the section
+"Murmur3 (Guava): Apache License 2.0" above, followed by its attribution. Its lines 207-230, verbatim:
+
+```
+alliin is a reduced, restructured derivative of Vineflower, itself a
+descendant of Quiltflower and of JetBrains' Fernflower. The upstream names
+have been retired from the sources -- the entry point is `Alliin`, not
+`Fernflower` -- but the attribution below is not, and the license requires it
+to stand however the classes are spelled.
+
+    Copyright 2000-2021 JetBrains s.r.o.
+    Copyright the Vineflower contributors
+
+Licensed under the Apache License, Version 2.0, reproduced above.
+
+The sources under src/ carry no per-file notice, and cannot: they are this
+decompiler's own output at a fixpoint, and a decompiler does not reproduce
+comments. Every source file here was emitted by the program the same sources
+build. Apache-2.0 section 4(c) provides for exactly that case, and this half of
+this file is where the attribution the sources cannot carry is kept.
+
+The 181 files that carried
+
+    // Copyright 2000-2021 JetBrains s.r.o. Use of this source code is governed
+    // by the Apache 2.0 license that can be found in the LICENSE file.
+
+before the tree was replaced by converged decompiler output are in this
+repository's history, at commit 8a6f8da.
+```
+
+alliin's commit `8a6f8da` is `8a6f8dad39b090226b1c4ce0b1802caec89e9b81` (2026-08-16, "Baseline: stripped-down vineflower decompiler
+sources"). The file's further sections (Cloiure's Clojure, ASM and Guava parts) cover code Arbace does not vendor; the whole file is
+kept as `doc/jvm/alliin/ALLIIN-LICENSE`.
 
 ## Mozilla NSS's root certificates: Mozilla Public License 2.0
 

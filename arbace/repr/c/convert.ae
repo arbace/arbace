@@ -540,7 +540,9 @@
                 bytes (mapcat #(if (vector? %) (utf8-bytes (second %)) [(bit-and (long %) 0xff)]) us)
                 bytes (vec bytes)]
             (if (= 1 (count bytes))
-              (let [b (long (first bytes))] (if (< b 0x80) (char b) (- b 256)))
+              ;; Arbace (kernel-demo K1): a byte above 0x7f is the plain char's value, signed unless -funsigned-char (the kernel's:
+              ;; n_tty's `c == '\\377'` is 255 there, gcc's cpp_interpret_charconst with unsigned_char)
+              (let [b (long (first bytes))] (if (or (< b 0x80) (and *cx* (:unsigned-char *cx*))) (if (< b 0x80) (char b) b) (- b 256)))
               (let [v (reduce (fn [acc b] (bit-and (bit-or (bit-shift-left (long acc) 8) (long b)) 0xffffffff)) 0 bytes)]
                 (if (>= v 0x80000000) (- v 0x100000000) v))))
       ("L" "u" "U" "u8")
@@ -1026,7 +1028,12 @@
            (let [sd (g l :StructDeclaration)]
              (case (cs sd)
                :StructDeclarationAssert [((resolve 'arbace.repr.c.convert/static-assert-form) (g sd :StaticAssertDeclaration))]
+               ;; kernel-demo K1: GNU's empty member declaration, a lone `;` among the members (the kernel's DEFINE_LOCK_GUARD_0
+               ;; expands to `struct { void *lock; ; }`): no member, as gcc's tree has none (the :lines print drops the `;`, :full
+               ;; keeps it); it was read as an implicit int, printed `int;`, which gcc refuses
                :StructDeclarationDecl
+               (if (and (nil? (g sd :SpecifierQualifierList)) (nil? (g sd :StructDeclaratorList)) (nil? (g sd :AttributeSpecifierList)))
+                 []
                (let [{type :type sm :meta} (specifiers (g sd :SpecifierQualifierList))
                      decls (chain (g sd :StructDeclaratorList) :StructDeclaratorList)
                      after (attrs (g sd :AttributeSpecifierList))
@@ -1055,7 +1062,7 @@
                  (cond
                    (empty? decls) [(addm type (cond-> {} (seq sm) (assoc :c/spec sm) (seq after) (assoc :c/after-attrs after)))]
                    group [(apply list 'c/group type forms)]
-                   :else forms)))))
+                   :else forms))))))
          (chain sdl :StructDeclarationList))))
 
 (defn struct-form
@@ -1427,6 +1434,17 @@
 
 (defn- typedef-fn? [t] (and (symbol? t) (fn-type? (get @(cx :typedefs) t))))
 
+(defn- auto-typed
+  "kernel-demo K1: a declared name whose type is gcc's __auto_type among qualifiers (`const __auto_type x = ...`, the specifiers'
+  TypeSpecifierAutoType, the base type the symbol __auto_type): the name as the plain `__auto_type x = ...`'s, :c/auto-type, its
+  type left to the initializer, the qualifiers in their order as :c/auto-quals; any other name as it is."
+  [x]
+  (loop [t (:tag (meta x)) qs []]
+    (cond
+      (= t '__auto_type) (addm (vary-meta x dissoc :tag) (cond-> {:c/auto-type true} (seq qs) (assoc :c/auto-quals qs)))
+      (and (seq? t) (= 2 (count t)) ('#{const volatile restrict atomic} (first t))) (recur (second t) (conj qs (first t)))
+      :else x)))
+
 (defn- decl-form
   "One declarator's form: c/typedef, c/declare, c/var."
   [spec nt t m init asm]
@@ -1445,7 +1463,7 @@
       (typedef-fn? t)
       (L 'c/declare (let [x (name-with nt t m)] (if asm (addm x {:c/asm-label asm}) x)))
       :else
-      (let [x (name-with nt t m)
+      (let [x (auto-typed (name-with nt t m))
             x (if asm (addm x {:c/asm-label asm}) x)]
         (if (= init ::none) (L 'c/var x) (L 'c/var x init))))))
 
@@ -1495,11 +1513,52 @@
               (do (.append b ^String (:text gr)) (recur (inc (long j)) true))
               (do (.append b (utf8-decode (.-src t))) (recur (inc i) any)))))))))
 
-(defn- asm-form
-  "(c/asm TEXT) of an Asm node, its print's text (asm-recovered) as :c/asm-text when an invocation made a part of it."
+(defn- asm-through
+  "The expression node `n` stands for: down through the nodes with one child and no token of their own (an assignment
+  expression that is a conditional, ..., a postfix expression)."
   [n]
-  (let [ts (node-tokens n) f (list 'c/asm (tokens-text ts)) r (asm-recovered ts)]
-    (if (and r (not= r (second f))) (with-meta f {:c/asm-text r}) f)))
+  (loop [n n]
+    (let [cs (children n)]
+      (if (and (= 1 (count cs)) (instance? HashMap (first cs))) (recur (first cs)) n))))
+
+(defn- asm-operand
+  "One operand of an extended asm's outputs or inputs (SPEC §7.9): [constraint expr], or [[name] constraint expr] for a
+  symbolic name. cc reads `\"=r\" (x)` as a call of the constraint's string literal: its callee and its one argument."
+  [ael]
+  (let [ae (asm-through (g ael :AssignmentExpression))
+        args (when (= (cs ae) :PostfixExpressionCall) (chain (g ae :ArgumentExpressionList) :ArgumentExpressionList))
+        callee (when args (g ae :PostfixExpression))]
+    (when-not (and callee (= 1 (count args)) (#{:PrimaryExpressionString :PrimaryExpressionLString} (cs (asm-through callee))))
+      (refuse :asm "an asm operand that is not \"constraint\" (expression)" ael))
+    (let [c (expr callee) e (expr (g (first args) :AssignmentExpression))]
+      (if-let [ix (g ael :AsmIndex)]
+        (V [(V [(sym (tsrc (g (asm-through (g ix :ExpressionList)) :Token)))]) c e])
+        (V [c e])))))
+
+(defn- asm-form
+  "An Asm node's form (SPEC §7.9, kernel-demo K1): (c/asm \"template\") for a basic asm; an extended one's sections by key, each
+  present one written (empty or not) as the statement has it: :outputs and :inputs [operand ...] (asm-operand), :clobbers
+  [\"string\" ...], :goto [:label ...]; the qualifiers volatile, inline and goto the form's :volatile, :inline, :goto. The
+  spellings (asm, __asm__, __volatile__ ...) are :full's."
+  [n]
+  (let [quals (set (map #(case (cs (g % :AsmQualifier)) :AsmQualifierVolatile :volatile :AsmQualifierInline :inline :AsmQualifierGoto :goto)
+                        (chain (g n :AsmQualifierList) :AsmQualifierList)))
+        t (g n :Token3)
+        tmpl (string-literal (or (.get ^java.util.Map (cx :pieces) t) [(tsrc t)]))
+        secs (chain (g n :AsmArgList) :AsmArgList)
+        items (fn [sec] (chain (g sec :AsmExpressionList) :AsmExpressionList))
+        kvs (mapcat (fn [k sec]
+                      [k (case k
+                           (:outputs :inputs) (V (mapv asm-operand (items sec)))
+                           :clobbers (V (mapv #(expr (g % :AssignmentExpression)) (items sec)))
+                           :goto (V (mapv (fn [l]
+                                            (let [x (asm-through (g l :AssignmentExpression))]
+                                              (when-not (= (cs x) :PrimaryExpressionIdent) (refuse :asm "an asm goto label that is not a name" l))
+                                              (keyword (tsrc (g x :Token)))))
+                                          (items sec))))])
+                    [:outputs :inputs :clobbers :goto] secs)]
+    (when (> (count secs) 4) (refuse :asm "an asm statement with more than four sections" n))
+    (addm (Lv (list* 'c/asm tmpl kvs)) (zipmap quals (repeat true)))))
 
 (defn- underspec-idls
   "c-tails (*soft-errors*, the dg check's read): the init declarators of the declaration `d` (specifiers' meta `sm`) that gcc keeps
@@ -2029,7 +2088,12 @@
   [d]
   (let [toks (:tokens d)
         verb (verb-of d)
-        text (str "#" (line-text (rest toks)))]
+        ;; kernel-demo K1: a line marker (`# 0 "file.c"`, gcc -E's output) keeps cpp's spelling, `#` then a space: gcc's
+        ;; -fpreprocessed takes the main file's name from a first line `# NUM "name"` only so spelled (libcpp's
+        ;; read_original_filename, the number's PREV_WHITE), the object's FILE symbol else the print's own name
+        text (if (let [^Tok t2 (second toks)] (and t2 (re-matches #"[0-9]+" (.-src t2))))
+               (str "# " (line-text (rest toks)))
+               (str "#" (line-text (rest toks))))]
     (case verb
       "define" (if (> (count toks) 2) (define-form toks) (list 'c/directive text))
       "undef" (if (> (count toks) 2) (list 'c/undef (sym (.-src ^Tok (nth toks 2)))) (list 'c/directive text))
@@ -2044,6 +2108,50 @@
       (list 'c/directive text))))
 
 (def ^:private cond-verbs #{"if" "ifdef" "ifndef" "elif" "elifdef" "elifndef" "else" "endif"})
+
+(def ^:private main-index-key (Object.))
+
+(defn- main-index
+  "kernel-demo K1: a list's main-file items as three arrays, their indices, first offsets and ends, when those extents are in
+  order and do not overlap (then a directive's place is a binary search), else nil (place-directives! scans the list). Cached
+  by the list's owner (the lists of one owner are built afresh for each directive, equal), checked by the list's length: a .i
+  file's thousands of line markers each placed among the same thousands of top-level items made the placing quadratic."
+  [owner items]
+  (let [^IdentityHashMap li (cx :list-items)
+        ;; the cache in the list-items table under a key of its own (no change to convert's context)
+        ^IdentityHashMap c (or (.get li main-index-key) (let [m (IdentityHashMap.)] (.put li main-index-key m) m))
+        hit (.get c owner)]
+    (if (and hit (= (first hit) (count items)))
+      (second hit)
+      (let [n (count items)
+            ix (java.util.ArrayList.)
+            r (loop [i 0 prev-end Long/MIN_VALUE]
+                (if (>= i n)
+                  true
+                  (let [it (nth items i)]
+                    (if (has-main? it)
+                      (let [lo (min-po it) hi (max-end it)]
+                        (if (and (>= lo prev-end) (<= lo hi))
+                          (do (.add ix i) (recur (inc i) hi))
+                          false))
+                      (recur (inc i) prev-end)))))
+            v (when r
+                (let [k (.size ix) is (long-array k) los (long-array k) his (long-array k)]
+                  (dotimes [j k]
+                    (let [i (long (.get ix j)) it (nth items i)]
+                      (aset is j i) (aset los j (min-po it)) (aset his j (max-end it))))
+                  [is los his]))]
+        (when-not hit (.put c owner [n v]))
+        v))))
+
+(defn- main-after
+  "kernel-demo K1: the position in main-index's arrays of the first main item whose first offset is beyond `off`."
+  ^long [^longs los ^long off]
+  (loop [a 0 b (alength los)]
+    (if (< a b)
+      (let [m (quot (+ a b) 2)]
+        (if (> (aget los m) off) (recur a m) (recur (inc m) b)))
+      a)))
 
 (defn- place-directives!
   "Places the main file's active directives (those the preprocessor executed: the layer's offsets, and
@@ -2111,15 +2219,21 @@
         place! (fn [owner items d & [list-owner]]
                  ;; items: the list's nodes; d placed before the first item starting after it
                  (let [off (:off d)
-                       idx (loop [i 0]
-                             (cond
-                               (>= i (count items)) i
-                               (not (has-main? (nth items i))) (recur (inc i))
-                               (> (min-po (nth items i)) off) i
-                               :else (recur (inc i))))
-                       ok (or (zero? idx)
-                              (let [prev (last (filter has-main? (take idx items)))]
-                                (or (nil? prev) (< (max-end prev) off))))
+                       mi (main-index owner items)
+                       [idx ok] (if-let [[^longs is ^longs los ^longs his] mi]
+                                  ;; kernel-demo K1: the same answer by binary search over the ordered main items
+                                  (let [j (main-after los off)]
+                                    [(if (< j (alength is)) (aget is j) (long (count items)))
+                                     (or (zero? j) (< (aget his (dec j)) (long off)))])
+                                  (let [idx (loop [i 0]
+                                              (cond
+                                                (>= i (count items)) i
+                                                (not (has-main? (nth items i))) (recur (inc i))
+                                                (> (min-po (nth items i)) off) i
+                                                :else (recur (inc i))))]
+                                    [idx (or (zero? idx)
+                                             (let [prev (last (filter has-main? (take idx items)))]
+                                               (or (nil? prev) (< (max-end prev) off))))]))
                        ;; an #embed whose output begins the next item (its prefix's or if_empty's tokens on the directive's
                        ;; line: embed-17.c's `if_empty (int a = 42;)`) is that item's text: the item is printed, not the
                        ;; directive too, which the print's read would expand again
@@ -2167,7 +2281,11 @@
             (place-in [owner items ds]
               (doseq [d ds]
                 (let [off (:off d)
-                      inside (first (filter #(and (has-main? %) (<= (min-po %) off) (< off (max-end %))) items))]
+                      inside (if-let [[^longs is ^longs los ^longs his] (main-index owner items)]
+                               ;; kernel-demo K1: the only main item that can hold `off` is the last beginning at or before it
+                               (let [j (dec (main-after los off))]
+                                 (when (and (>= j 0) (< (long off) (aget his j))) (nth items (aget is j))))
+                               (first (filter #(and (has-main? %) (<= (min-po %) off) (< off (max-end %))) items)))]
                   (if inside
                     (let [subs (nested inside)
                           sub (first (filter (fn [[o _ ext]] (let [e (or ext o)] (and (has-main? e) (<= (min-po e) off) (< off (max-end e))))) subs))]
@@ -2528,7 +2646,7 @@
       (when (and (not *include-inside*) (not arbace.repr.c.pp/*reentry*)
                  (some #(and (= (:directive %) "enter") (= (:path %) main-name)) (:layer r)))
         (refuse :self-include "the main file includes itself: its tokens are the main file's twice"))
-      (binding [*cx* {:ranges ranges :main-file main-file :main-name main-name :main-bytes main-bytes :std std
+      (binding [*cx* {:ranges ranges :main-file main-file :main-name main-name :main-bytes main-bytes :std std :unsigned-char (boolean (:unsigned-char opts))
                       :pieces parse/strlit-pieces :piece-toks parse/strlit-toks
                       :fn-macros (macro-table (:layer r) main-name) :typedefs (atom {}) :claimed (HashSet.)
                       ;; queue 371: the main file's extents of the invocations whose arguments hold a directive line (compute-groups!)

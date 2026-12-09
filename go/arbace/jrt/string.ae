@@ -630,6 +630,161 @@ toLowerCase.\n"
 (go/method CompareToIgnoreCase_String__I ^int32 [^{:tag (* String)} t ^{:tag (* String)} s]
   (compareCI (.-value t) (.-value (NN s))))
 
+;; JB5: String.compareToFoldCase and equalsFoldCase (jdk26u's FoldCaseComparator over StringLatin1's and StringUTF16's
+;; compareToFC): the comparison here, the folding (the translated jdk.internal.lang.CaseFolding.fold) passed in by j2g's
+;; support functions J2g_StringCompareToFoldCase and J2g_StringEqualsFoldCase. jdk26u's strings are compact: a string
+;; of chars <= 0xFF is LATIN1, whose comparison with another LATIN1 one is Latin-1's own (toLowerCase, ß's "ss"), so
+;; the coders are told apart as the JDK's are (their results differ, µ's fold being μ)
+
+(go/func latin1Coder "latin1Coder is whether v's chars are all <= 0xFF: jdk26u's coder LATIN1 (compact strings).\n"
+  ^bool [^{:tag (slice uint16)} v]
+  (range [_ c v]
+    (when (> c 0xff)
+      (return false)))
+  true)
+
+(go/func latin1EqualsIgnoreCase "latin1EqualsIgnoreCase is CharacterDataLatin1.equalsIgnoreCase of two Latin-1 chars.\n"
+  ^bool [^int32 b1 ^int32 b2]
+  (when (== b1 b2)
+    (return true))
+  (let [upper (bit-and b1 0xdf)]
+    (when (< upper 0x41)
+      (return false))
+    (and (or (<= upper 0x5a) (and (>= upper 0xc0) (<= upper 0xde) (!= upper 0xd7)))
+         (== upper (bit-and b2 0xdf)))))
+
+(go/func latin1Lower "latin1Lower is Character.toLowerCase of a Latin-1 char.\n" ^int32 [^int32 c]
+  (when (or (and (>= c 0x41) (<= c 0x5a)) (and (>= c 0xc0) (<= c 0xde) (!= c 0xd7)))
+    (return (+ c 0x20)))
+  c)
+
+(go/func foldSingle "foldSingle is CaseFolding.isSingleCodePoint: a fold of one code point.\n" ^bool [^int64 f]
+  (== (>> f 48) 0))
+
+(go/func charCountOf "charCountOf is Character.charCount.\n" ^int [^int32 cp]
+  (when (>= cp 0x10000)
+    (return 2))
+  1)
+
+(go/func FoldCaseCompare
+  "FoldCaseCompare is jdk26u's String.UNICODE_CASEFOLD_ORDER.compare of a and b's chars, fold CaseFolding.fold: both
+LATIN1 StringLatin1.compareToFC, both UTF16 StringUTF16.compareToFC, else compareToFC_UTF16 (compareToFC_Latin1 its
+negation).\n"
+  ^int32 [^{:tag (slice uint16)} a ^{:tag (slice uint16)} b ^{:tag (func [int32] [int64])} fold]
+  (let [la (latin1Coder a)
+        lb (latin1Coder b)]
+    (cond
+      (and la lb) (return (fcLatin1 a b))
+      (and (not la) (not lb)) (return (fcUTF16 a b fold))
+      la (return (fcLatin1UTF16 a b fold)))
+    (- (fcLatin1UTF16 b a fold))))
+
+(go/func fcLatin1 "fcLatin1 is StringLatin1.compareToFC.\n" ^int32 [^{:tag (slice uint16)} v ^{:tag (slice uint16)} o]
+  (let [n (len v) on (len o) lim (min n on)]
+    (for [k 0] (< k lim) (inc! k)
+      (let [c1 (conv int32 (aget v k)) c2 (conv int32 (aget o k))]
+        (when (not (latin1EqualsIgnoreCase c1 c2))
+          (when (or (== c1 0xdf) (== c2 0xdf))
+            (return (fc0Latin1 v k n o k on)))
+          (return (- (latin1Lower c1) (latin1Lower c2))))))
+    (conv int32 (- n on))))
+
+(go/func fc0Latin1 "fc0Latin1 is StringLatin1.compareToFC0: ß as \"ss\".\n"
+  ^int32 [^{:tag (slice uint16)} v ^int off ^int last ^{:tag (slice uint16)} o ^int ooff ^int olast]
+  (let [k1 off k2 ooff lo1 false lo2 false]
+    (while (and (or (< k1 last) lo1) (or (< k2 olast) lo2))
+      (let [c1 (conv int32 0x73) c2 (conv int32 0x73)]
+        (if lo1
+          (set! lo1 false)
+          (do (set! c1 (conv int32 (aget v k1)))
+              (inc! k1)
+              (when (== c1 0xdf)
+                (set! c1 0x73)
+                (set! lo1 true))))
+        (if lo2
+          (set! lo2 false)
+          (do (set! c2 (conv int32 (aget o k2)))
+              (inc! k2)
+              (when (== c2 0xdf)
+                (set! c2 0x73)
+                (set! lo2 true))))
+        (when (not (latin1EqualsIgnoreCase c1 c2))
+          (return (- (latin1Lower c1) (latin1Lower c2))))))
+    (when (or (< k1 last) lo1)
+      (return 1))
+    (when (or (< k2 olast) lo2)
+      (return -1))
+    0))
+
+(go/func fcUTF16 "fcUTF16 is StringUTF16.compareToFC.\n"
+  ^int32 [^{:tag (slice uint16)} v ^{:tag (slice uint16)} o ^{:tag (func [int32] [int64])} fold]
+  (let [tlast (len v) olast (len o) lim (min tlast olast) k 0]
+    (while (< k lim)
+      (let [cp1 (codePointAt v k tlast) cp2 (codePointAt o k olast)]
+        (when (!= cp1 cp2)
+          (let [cf1 (fold cp1) cf2 (fold cp2)]
+            (when (!= cf1 cf2)
+              (when (or (not (foldSingle cf1)) (not (foldSingle cf2)))
+                (return (fcUTF16Rest v k tlast o k olast fold)))
+              (return (- (conv int32 cf1) (conv int32 cf2))))))
+        (set! k (+ k (charCountOf cp1)))))
+    (conv int32 (- tlast olast))))
+
+(go/func foldNext
+  "foldNext is one step of compareToFC0's side: the pending second unit of a fold f (when not 0), else the code point at
+k (Latin-1's char when latin1) folded; the char, the pending units and k after.\n"
+  [^{:tag (slice uint16)} v ^int k ^int last ^int32 f ^bool latin1 ^{:tag (func [int32] [int64])} fold]
+  :results [^int32 c ^int32 rest ^int nk]
+  (when (!= f 0)
+    (return (bit-and f 0xffff) (conv int32 (>> (conv uint32 f) 16)) k))
+  (let [cp (conv int32 0)]
+    (if latin1
+      (do (set! cp (conv int32 (aget v k)))
+          (inc! k))
+      (do (set! cp (codePointAt v k last))
+          (set! k (+ k (charCountOf cp)))))
+    (let [x (fold cp)]
+      (when (foldSingle x)
+        (return (conv int32 (bit-and x 0xfffff)) 0 k))
+      (return (conv int32 (bit-and x 0xffff)) (conv int32 (>> x 16)) k))))
+
+(go/func fcUTF16Rest "fcUTF16Rest is StringUTF16.compareToFC0.\n"
+  ^int32 [^{:tag (slice uint16)} v ^int off ^int last ^{:tag (slice uint16)} o ^int ooff ^int olast
+          ^{:tag (func [int32] [int64])} fold]
+  (fcRest v off last false o ooff olast fold))
+
+(go/func fcRest "fcRest is compareToFC0 over folds, v's chars Latin-1's when latin1 (StringLatin1.compareToFC0_UTF16).\n"
+  ^int32 [^{:tag (slice uint16)} v ^int off ^int last ^bool latin1 ^{:tag (slice uint16)} o ^int ooff ^int olast
+          ^{:tag (func [int32] [int64])} fold]
+  (let [f1 (conv int32 0) f2 (conv int32 0) k1 off k2 ooff]
+    (while (and (or (< k1 last) (!= f1 0)) (or (< k2 olast) (!= f2 0)))
+      (let [(values c1 r1 n1) (foldNext v k1 last f1 latin1 fold)
+            (values c2 r2 n2) (foldNext o k2 olast f2 false fold)]
+        (set! f1 r1)
+        (set! k1 n1)
+        (set! f2 r2)
+        (set! k2 n2)
+        (when (!= c1 c2)
+          (return (- c1 c2)))))
+    (when (or (< k1 last) (!= f1 0))
+      (return 1))
+    (when (or (< k2 olast) (!= f2 0))
+      (return -1))
+    0))
+
+(go/func fcLatin1UTF16 "fcLatin1UTF16 is StringLatin1.compareToFC_UTF16: v LATIN1, o UTF16.\n"
+  ^int32 [^{:tag (slice uint16)} v ^{:tag (slice uint16)} o ^{:tag (func [int32] [int64])} fold]
+  (let [last (len v) olast (len o) lim (min last olast)]
+    (for [k 0] (< k lim) (inc! k)
+      (let [cp1 (conv int32 (aget v k)) cp2 (codePointAt o k olast)]
+        (when (!= cp1 cp2)
+          (let [cf1 (fold cp1) cf2 (fold cp2)]
+            (when (!= cf1 cf2)
+              (when (or (not (foldSingle cf1)) (not (foldSingle cf2)))
+                (return (fcRest v k last true o k olast fold)))
+              (return (conv int32 (- cf1 cf2))))))))
+    (conv int32 (- last olast))))
+
 (go/func regionMatchesCI
   "regionMatchesCI: whether two regions of equal length match ignoring case (compareCI's
 comparison, which is zero exactly when they match).\n"

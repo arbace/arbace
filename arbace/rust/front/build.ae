@@ -142,18 +142,96 @@
 (def ^:dynamic *closure-tys* {})
 (def ^:dynamic *closure-kinds* {})   ; a closure type's text -> its kind   ; a closure type's text -> its upvars' types (the root's closure_analyze)
 
-(defn closure-upvar-tys
-  "A closure type's upvars' types: a library closure's from its data (queue 464), a local one's by its text (*closure-tys*)"
+(declare ^:dynamic *edition* typeck-root root-analysis)
+
+(def ^:private other-closures-cache
+  "queue 600i: [DEFS {TEXT INFO}], other-closure-upvars' answers for the crate whose definitions' atom is DEFS (collect's
+  *defs*, one crate kept: another crate's starts it over); an answer is the text's over every root that holds it (batch H, 1)"
+  (atom nil))
+(def ^:dynamic ^:private *other-closure-roots* #{})
+
+(defn closure-defs-at
+  "queue 600i (the host's review batch H, 1 and 2): the closure definitions whose declaration span (typeck's closure-decl-span:
+  past the parentheses and outer attributes its node's span may hold, the four numbers a closure type's text
+  `{closure@FILE:L1:C1: L2:C2}` prints) is TEXT's. Several for a macro_rules closure: rustc prints it at the macro body's span,
+  one text for every invocation"
+  [text]
+  (when-let [[_ a b c d] (re-find #":(\d+):(\d+): (\d+):(\d+)\}$" (str text))]
+    (let [want (mapv parse-long [a b c d])]
+      (filterv (fn [x] (and (= "Closure" (:kind x))
+                            (= want (some->> (try (#'tc/closure-decl-span (:node x)) (catch Throwable _ nil)) (take 4) (mapv long)))))
+               (c/defs)))))
+
+(defn- other-closure-upvars
+  "queue 600i: the upvars' types of T, a local closure of another typeck root revealed through an opaque type (`[:closure TEXT
+  SIG ARGS]`, its definer's identity arguments at the use: passes' close-definer-closures), from that root's closure_analyze, as
+  rustc's post-analysis typing env reveals it to ElaborateDrops: HashMap::insert's `equivalent`, equivalent_key's closure, whose
+  one upvar is `&K`, needs no drop. The upvars at ARGS; without ARGS only when no upvar names the root's parameters outside a
+  reference (whose Copy and drop do not depend on them). The closure is found by its declaration span (closure-defs-at), and
+  answered only when exactly one closure of every root holding such a definition has TEXT (the host's review batch H, 1: a
+  macro_rules closure's one text in two functions, `mk!(*k)` capturing `&D` and `mk!(k)` capturing `D`, gave the first one's
+  upvars to both and removed a drop rustc keeps). nil when the text is not this crate's root file's, when the closure is not
+  found, when two closures hold the text, when a root's analysis fails (each root's caught apart) or that root is being
+  analyzed already"
   [t]
-  (if (c/lib-closure? t) (vec (rest (nth t 4))) (get *closure-tys* (second t))))
+  (let [text (second t)]
+    (when (and c/*defs* (string? text)
+               (or (nil? tc/*root-file*) (str/starts-with? text (str "{closure@" tc/*root-file* ":"))))
+      (let [defs c/*defs*
+            [cd cm] @other-closures-cache
+            info (if (and (identical? cd defs) (contains? cm text))
+                   (get cm text)
+                   (let [roots (distinct (map typeck-root (closure-defs-at text)))
+                         ;; each root's closures of the text: their infos, or :blocked (being analyzed), or :failed
+                         found (mapv (fn [root]
+                                       (if (contains? *other-closure-roots* (:id root))
+                                         :blocked
+                                         ;; (the root's analysis as its own build makes it: no other body's closures bound)
+                                         (try (binding [*other-closure-roots* (conj *other-closure-roots* (:id root)) *closure-tys* {}]
+                                                (let [cs (vec (for [[_ ci] (:closures (root-analysis root *edition*))
+                                                                    :when (and (vector? (:ty ci)) (= :closure (first (:ty ci))) (= text (second (:ty ci))))]
+                                                                ci))]
+                                                  (when (seq cs)
+                                                    (let [ids (mapv tc/erase-ty (c/identity-args (c/generics-of (:id root))))]
+                                                      (mapv (fn [ci] {:upvars (mapv :ty (:captures ci)) :ids ids}) cs)))))
+                                              (catch Throwable _ :failed))))
+                                     roots)
+                         hits (into [] (comp (remove keyword?) cat) found)
+                         v (when (and (not-any? keyword? found) (= 1 (count hits))) (first hits))]
+                     (when-not (some #{:blocked} found)
+                       (swap! other-closures-cache (fn [[cd cm]] (if (identical? cd defs) [cd (assoc cm text v)] [defs {text v}]))))
+                     v))]
+        (when info
+          (let [args (nth t 3 nil)
+                m (when (and (vector? args) (= (count args) (count (:ids info))))
+                    (into {} (for [[p a] (map vector (:ids info) args) :when (and (vector? p) (#{:param :re-early :cparam} (first p)))]
+                               [[(first p) (second p)] a])))
+                params? (fn [x] (some #(and (vector? %) (#{:param :cparam} (first %))) (tree-seq coll? seq x)))]
+            (cond (seq m) (mapv (fn sub [x] (cond (and (vector? x) (contains? m [(first x) (second x)])) (get m [(first x) (second x)])
+                                                  (vector? x) (mapv sub x)
+                                                  (map? x) (into {} (for [[a b] x] [a (sub b)]))
+                                                  :else x))
+                                (:upvars info))
+                  (every? #(or (= :ref (first %)) (not (params? %))) (:upvars info)) (:upvars info)
+                  :else nil)))))))
+
+(defn closure-upvar-tys
+  "A closure type's upvars' types: a library closure's from its data (queue 464), a local one's by its text (*closure-tys*);
+  queue 600i: another typeck root's, revealed through an opaque type, from that root's analysis (other-closure-upvars)"
+  [t]
+  (cond (c/lib-closure? t) (vec (rest (nth t 4)))
+        (contains? *closure-tys* (second t)) (get *closure-tys* (second t))
+        :else (other-closure-upvars t)))
 
 (defn unknown-closure?
   "queue 600e (the host's review batch F, 7): T a local closure whose upvars are unknown here, its text absent from *closure-tys*
   (bound per body from the root's closure analysis, in a run also from the facts): a closure of another body revealed through an
   opaque type. Neither Copy nor free of drop until its upvars are known: no copy of a closure that owns a String, and its drop
-  kept for ElaborateDrops and the glue to judge, as an unknown std ADT's (needs-drop?, *needs-drop-unknown*)"
+  kept for ElaborateDrops and the glue to judge, as an unknown std ADT's (needs-drop?, *needs-drop-unknown*); queue 600i: known
+  when that body's analysis gives them (other-closure-upvars)"
   [t]
-  (and (= :closure (first t)) (nil? (tc/coroutine-sig t)) (not (c/lib-closure? t)) (not (contains? *closure-tys* (second t)))))
+  (and (= :closure (first t)) (nil? (tc/coroutine-sig t)) (not (c/lib-closure? t)) (not (contains? *closure-tys* (second t)))
+       (nil? (other-closure-upvars t))))
 
 (def ^:dynamic *needs-drop-unknown*
   "C1 (the drop glue's second bug): when bound, an atom collecting what needs-drop? assumed needs drop without knowing (a std ADT
@@ -167,7 +245,10 @@
     :closure (and (nil? (tc/coroutine-sig t)) (not (unknown-closure? t)) (every? copy? (closure-upvar-tys t)))
     (:tuple) (every? copy? (second t))
     :array (copy? (second t))
-    (tc/copy-type? t)))
+    ;; (queue 600e, 600e-85: an ADT's Copy impl whose clauses name a closure (MaybeDangling<C>'s derived `P: Copy`, Option<C>'s)
+    ;; holds by the closure's upvars, as rustc's builtin candidate, not by typeck's assumption: a closure owning a Sender is no
+    ;; Copy, and spawn_unchecked::{closure#1}'s glue drops its MaybeDangling<C> field)
+    (binding [tc/*closure-copy* copy?] (tc/copy-type? t))))
 
 (defn- adt-def [t] (when (= :adt (first t)) (second t)))
 
@@ -471,7 +552,7 @@
 (defn- r-of [e] (get *res* (:hir-id e)))
 (defn- ty-of [e] (or (:ty (r-of e)) (unsupported "an expression without a type" (:kind e))))
 
-(declare mirror-expr mirror-block mirror-block* lower-pattern)
+(declare mirror-expr mirror-block mirror-block* lower-pattern closure-callee-adjs)
 (def ^:dynamic *as-cast-src* nil)   ; RF13b: [hir-id span] of a cast's operand (apply_adjustment's is_from_as_cast)
 
 
@@ -822,7 +903,10 @@
                         tt [:tuple (mapv adj-ty (:args e))]
                         fty [:fndef (str k "::" m) [self-ty tt]]]
                     (mk e :call ty :fun {:k :zst-literal :ty fty :span (:span e) :tsi (:hir-id e)}
-                        :args [(mirror-expr f) {:k :tuple :ty tt :fields (mapv mirror-expr (:args e)) :span (:span e) :tsi (:hir-id e)}]
+                        :args [(if (= :closure (first (:fn-call (r-of e))))
+                                 (mirror-expr f (closure-callee-adjs f self-ty (get *closure-kinds* (second self-ty) :fn)))
+                                 (mirror-expr f))
+                               {:k :tuple :ty tt :fields (mapv mirror-expr (:args e)) :span (:span e) :tsi (:hir-id e)}]
                         :from-hir true :fn-span (:span e)))
                   (mk e :call ty :fun (mirror-expr f) :args (mapv mirror-expr (:args e)) :from-hir true :fn-span (:span e)))))
       :method (let [[def args] (or (:callee (r-of e)) (unsupported (str "a method call without its callee: " (:ident (:seg e)))))
@@ -919,12 +1003,31 @@
 
 (defn- lint-attrs? [e] (some #(re-find #"^(allow|warn|deny|forbid|expect)\b" (str (:unparsed %))) (:attrs e)))
 
-(defn mirror-expr [e]
+(defn mirror-expr
+  ([e] (mirror-expr e (:adj (r-of e))))
+  ([e adjs]
   (binding [*lint-root* (if (lint-attrs? e) (:hir-id e) *lint-root*)]
     (let [x (mirror-unadjusted e)
-          x (reduce (partial apply-adjustment e) x (:adj (r-of e)))]
+          x (reduce (partial apply-adjustment e) x adjs)]
       {:k :scope :region [(:hir-id e) :node] :hir-id (:hir-id e) :value x :ty (:ty x) :span (:span e) :tsi (:hir-id e)
-       :lint *lint-root*})))
+       :lint *lint-root*}))))
+
+(defn- closure-callee-adjs
+  "queue 600e, 600e-86 (the host's review batch I, 1): a closure call's callee F's adjustments as the closure's kind KIND (build's
+  closure_analyze's, which names the callee: call, call_mut, call_once) needs: typeck's when they agree (its trailing autoref of
+  the closure type SELF-TY shared for Fn, mutable for FnMut, none for FnOnce), else that autoref made so, as rustc's deferred
+  call resolution adjusts the callee once the closure's kind is known: never `call_once(&closure)`"
+  [f self-ty kind]
+  (let [adjs (vec (:adj (r-of f)))
+        [k t] (peek adjs)
+        pt (when (vector? t) (nth t 3 nil))
+        own (and (= "Borrow" k) (= :ref (first t)) (vector? pt) (= :closure (first pt)) (= (second self-ty) (second pt)))
+        base (if own (pop adjs) adjs)
+        want (case kind :fn false :fn-mut true nil)]
+    (cond (and (nil? want) (not own)) adjs
+          (and (some? want) own (= want (boolean (nth t 2)))) adjs
+          (nil? want) base
+          :else (conj base ["Borrow" [:ref [:re-erased] want self-ty]]))))
 
 (defn mirror-block [b]
   (binding [*names* *names*] (mirror-block* b)))
@@ -3453,13 +3556,21 @@
             kind (or (:closure-kind (r-of cl)) kind)]
         (swap! *closure-info* assoc (:hir-id cl)
                {:kind kind :captures captures :fake-reads @fakes :upvars ups :upvar-names (mapv #(get-in modes [% 2]) ups)
-                :ty (:ty (r-of cl))})))))
+                :ty (:ty (r-of cl))})
+        ;; (queue 600e, 600e-86, the host's review batch I, 1: its upvars known from here on, to the closures analyzed after it, as
+        ;; rustc's InferBorrowKindVisitor has a nested or earlier closure's upvar tuple when a later one's ExprUseVisitor asks
+        ;; type_is_copy_modulo_regions: `let w3 = w` of a W<C> moves or copies by C's upvars, not by other-closure-upvars'
+        ;; second analysis of the root)
+        (let [t (:ty (r-of cl))]
+          (when (and (vector? t) (= :closure (first t)) (nil? (tc/coroutine-sig t)))
+            (set! *closure-tys* (assoc *closure-tys* (second t) (mapv :ty captures)))))))))
 
 (defn closure-analyze
   "closure_analyze over a typeck root's body (its HIR: the parameters and the body expression) with its results RES:
   {closure-hir-id {:kind :fn|:fn-mut|:fn-once :captures [{:var :name :base-ty :proj :cap :mut}] :fake-reads [[place cause]]}}"
   [params body res edition]
-  (binding [*res* res *edition* edition *upvars-mentioned* (atom {}) *closure-info* (atom {})]
+  ;; (queue 600e, 600e-86: *closure-tys* rebound here, each analyzed closure's upvars added to it, analyze-closure!)
+  (binding [*res* res *edition* edition *upvars-mentioned* (atom {}) *closure-info* (atom {}) *closure-tys* *closure-tys*]
     (let [var-tys (java.util.HashMap.) modes (java.util.HashMap.)
           f (fn [y] (when (and (= :binding (:kind y)) (:name y) (not= :expr (:node y)))
                       (let [r (r-of y)] (.put var-tys (binding-key y) (:ty r)) (.put modes (binding-key y) [(first (:mode r)) (second (:mode r)) (str (:name y)) (:span y)]))))]
@@ -3845,6 +3956,12 @@
         (binding [*edition* (or (:edition opts) 2024) *res* res *self-var* nil *names* {}
                   *body-def* (:id d)   ; (RF13e: its own inline consts named under the fn's path)
                   *closure-info* closures *upvars* #{} *captures* []
+                  ;; queue 600j (s32, threads): its closures' upvars and kinds known, as a const item's and a body's
+                  ;; (thread_local!'s `const { |init| .. }` in LOCAL's initializer: since 0df10992d a closure absent from
+                  ;; *closure-tys* needs drop, and its drop left in the inline const failed LOCAL's evaluation, so the
+                  ;; program's promoted `&LOCAL` and the bodies holding it were the record's)
+                  *closure-tys* (if (seq closures) (into {} (for [[_ ci] closures :when (= :closure (first (:ty ci)))] [(second (:ty ci)) (mapv :ty (:captures ci))])) *closure-tys*)
+                  *closure-kinds* (if (seq closures) (into {} (for [[_ ci] closures :when (= :closure (first (:ty ci)))] [(second (:ty ci)) (:kind ci)])) *closure-kinds*)
                   *tree* (binding [*rt* (atom {:parent {} :var {} :cx {:parent nil :var-parent nil}})]
                            (enter-scope! [(:hir-id x) :call-site])
                            (enter-scope! [(:hir-id x) :arguments])

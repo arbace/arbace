@@ -50,6 +50,16 @@ public final class TypeAnnotationData {
         return bytes0(f.getDeclaringClass(), "F " + f.getName());
     }
 
+    /**
+     * RecordComponent's typeAnnotations (HotSpot's JVM_GetRecordComponents): the type annotations of the record's
+     * private field of the component's name, which javac gives the same type annotations as the component (JLS
+     * 8.10.3: a type annotation of a component is propagated to its field, accessor and canonical constructor's
+     * parameter where applicable; both with the target type FIELD); the closed world records the field's (queue 622).
+     */
+    public static byte[] rawRecordComponentTypeAnnotations(java.lang.reflect.RecordComponent rc) {
+        return bytes0(rc.getDeclaringRecord(), "F " + rc.getName());
+    }
+
     /** JavaLangAccess.getConstantPool: the recorded entries of c's pool. */
     public static ConstantPool constantPool(Class<?> c) {
         return new ConstantPool(pool0(c));
