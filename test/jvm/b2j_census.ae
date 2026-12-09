@@ -1,0 +1,761 @@
+;; b2j's census (queue 634, JV8's light part; doc/classes/CLASSFILE-CROP-SURVEY.md §8.2, doc/jvm/B2J-CENSUS.md): which bytecode
+;; features the corpora b2j must lift contain, counted over repr/jvm's :full and symbolic forms (doc/jvm/SPEC.md). Analysis only:
+;; nothing here lifts, runs or judges a class. A script on the tools' host, deterministic (each corpus's files in sorted order,
+;; every map sorted), run as
+;;
+;;   EXE test/jvm/b2j_census.ae OUT ID=PATH ...    PATH a directory (its .class files, recursively) or a jar; OUT the census, EDN
+;;   EXE test/jvm/b2j_census.ae --part OUT ID=PATH FROM TO
+;;                                                 one corpus's files FROM (inclusive) to TO (exclusive) by sorted name, the raw
+;;                                                 accumulators (a process per chunk keeps a big jar under the memory cap)
+;;   EXE test/jvm/b2j_census.ae --merge OUT ID=PART,PART... ...
+;;                                                 the census from the parts, each corpus's parts in order
+;;
+;; The type inference is the verifier's by categories (int, long, float, double, reference, null, uninitialized by its `new`,
+;; uninitialized this, return address), every method's own: no StackMapTable is trusted, and where frames exist the inferred
+;; stack depth at each frame is checked against the frame's (:frame-depth-mismatches, expected 0). Frames give the reference
+;; types where a method has them.
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.b2j-census
+  (:require [arbace.repr.jvm :as jvm]
+            [arbace.repr.jvm.full :as full]
+            [arbace.repr.jvm.ops :as ops]
+            [arbace.repr.jvm.symbolic :as sym]
+            [arbace.string :as str]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the corpora's files
+
+(defn- class-files
+  "[name bytes-thunk] for PATH's class files, sorted by name: a jar's entries, or a directory's files (recursively)."
+  [^String path]
+  (if (str/ends-with? path ".jar")
+    (let [z (java.util.zip.ZipFile. path)
+          names (sort (filter #(str/ends-with? % ".class") (map #(.getName ^java.util.zip.ZipEntry %) (enumeration-seq (.entries z)))))]
+      (map (fn [n] [n (fn [] (with-open [in (.getInputStream z (.getEntry z ^String n))] (.readAllBytes in)))]) names))
+    (let [root (.getPath (java.io.File. path))
+          fs (sort (keep (fn [^java.io.File f]
+                           (let [p (.getPath f)]
+                             (when (and (.isFile f) (str/ends-with? p ".class")) (subs p (inc (count root))))))
+                         (file-seq (java.io.File. path))))]
+      (map (fn [n] [n (fn [] (jvm/slurp-bytes (str root "/" n)))]) fs))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; descriptors and words (a long or a double is two words, its second :J2 or :D2)
+
+(defn- type-words [^String d ^long i]
+  "[words end] of the field type at i."
+  (case (.charAt d i)
+    (\Z \B \C \S \I) [[:I] (inc i)]
+    \J [[:J :J2] (inc i)]
+    \F [[:F] (inc i)]
+    \D [[:D :D2] (inc i)]
+    \V [[] (inc i)]
+    \L [[:A] (inc (.indexOf d ";" (int i)))]
+    \[ (let [j (loop [j i] (if (= \[ (.charAt d j)) (recur (inc j)) j))]
+         [[:A] (if (= \L (.charAt d j)) (inc (.indexOf d ";" (int j))) (inc j))])))
+
+(defn- desc-words
+  "[arg-words ret-words] of a method descriptor."
+  [^String d]
+  (loop [i 1 args []]
+    (if (= \) (.charAt d i))
+      [args (first (type-words d (inc i)))]
+      (let [[w j] (type-words d i)] (recur j (into args w))))))
+
+(defn- field-words [^String d] (first (type-words d 0)))
+
+(defn- entry-words [e]
+  (if (string? e)
+    [:A]
+    (case (first e)
+      :int [:I] :float [:F] :long [:J :J2] :double [:D :D2]
+      (:string :class :mtype :mh) [:A]
+      :dynamic (field-words (nth e 3))
+      [:A])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; one method's code
+
+(def ^:private branch1 '#{ifeq ifne iflt ifge ifgt ifle ifnull ifnonnull})
+(def ^:private branch2 '#{if_icmpeq if_icmpne if_icmplt if_icmpge if_icmpgt if_icmple if_acmpeq if_acmpne})
+(def ^:private gotos '#{goto goto_w})
+(def ^:private jsrs '#{jsr jsr_w})
+(def ^:private returns '#{ireturn lreturn freturn dreturn areturn return})
+(def ^:private switches '#{tableswitch lookupswitch})
+
+(defn- targets
+  "The branch targets of a :full instruction."
+  [[pc nm & xs]]
+  (case (second (ops/by-name nm))
+    (:br2 :br4) [(+ (long pc) (long (first xs)))]
+    :tableswitch (into [(+ (long pc) (long (first xs)))] (map #(+ (long pc) (long %))) (nth xs 3))
+    :lookupswitch (into [(+ (long pc) (long (first xs)))] (map (fn [[_ o]] (+ (long pc) (long o)))) (second xs))
+    []))
+
+(defn- falls-through? [nm]
+  (not (or (gotos nm) (returns nm) (switches nm) ('#{athrow ret} nm))))
+
+(defn- ends-block? [nm]
+  (or (branch1 nm) (branch2 nm) (gotos nm) (jsrs nm) (returns nm) (switches nm) ('#{athrow ret} nm)))
+
+(def ^:private load-type '{iload :I lload :J fload :F dload :D aload :A})
+(def ^:private store-type '{istore :I lstore :J fstore :F dstore :D astore :A})
+
+(defn- short-form
+  "[base index] of xload_n / xstore_n, or nil."
+  [nm]
+  (let [s (name nm) i (.indexOf s "_")]
+    (when (and (pos? i) (= (inc i) (dec (count s))) (Character/isDigit (.charAt s (dec (count s))))
+               (#{"iload" "lload" "fload" "dload" "aload" "istore" "lstore" "fstore" "dstore" "astore"} (subs s 0 i)))
+      [(symbol (subs s 0 i)) (- (long (.charAt s (dec (count s)))) 48)])))
+
+(defn- pop-n [st ^long n] (subvec st 0 (- (count st) n)))
+(defn- words-of [t] (case t :J [:J :J2] :D [:D :D2] [t]))
+
+(defn- set-local [locals ^long i w]
+  (let [locals (if (< i (count locals)) locals (into locals (repeat (- (inc i) (count locals)) nil)))
+        locals (assoc locals i w)
+        ;; a store over a long's or double's second word invalidates the first
+        locals (if (and (pos? i) (#{:J :D} (locals (dec i)))) (assoc locals (dec i) nil) locals)]
+    locals))
+
+(defn- store-local [locals ^long i t v]
+  (if (#{:J :D} t)
+    (-> locals (set-local i t) (set-local (inc i) (if (= t :J) :J2 :D2)))
+    (set-local locals i v)))
+
+(defn- arith [^String s]
+  "The type an arithmetic or conversion mnemonic produces, and the words it pops, or nil."
+  (let [t (case (.charAt s 0) \i :I \l :J \f :F \d :D nil)
+        size {:I 1 :J 2 :F 1 :D 2}]
+    (when t
+      (let [op (subs s 1)]
+        (cond
+          (#{"add" "sub" "mul" "div" "rem" "and" "or" "xor"} op) [t (* 2 (long (size t)))]
+          (= op "neg") [t (size t)]
+          (#{"shl" "shr" "ushr"} op) [t (inc (long (size t)))]
+          (and (= 3 (count s)) (= \2 (.charAt s 1)))
+          (let [to (case (.charAt s 2) \i :I \l :J \f :F \d :D \b :I \c :I \s :I)] [to (size t)])
+          :else nil)))))
+
+(defn- replace-init [ws v]
+  (mapv #(if (= % v) :A %) ws))
+
+(defn- step
+  "The state after one instruction: {:stack words :locals words}. ins is the symbolic instruction (references resolved), fi
+  the :full one (its pc and raw operands)."
+  [{:keys [stack locals] :as s} [nm & ops :as ins] [pc fnm & fxs]]
+  (let [push (fn [st ws] (into st ws))
+        top (fn [n] (subvec stack (- (count stack) (long n))))
+        [nm ops] (if (= nm 'wide) [(first ops) (rest ops)] [nm ops])
+        sf (short-form nm)
+        [nm idx] (if sf sf [nm (first ops)])]
+    (cond
+      (load-type nm) (let [t (load-type nm)]
+                       (if (= t :A)
+                         (assoc s :stack (conj stack (or (get locals idx) :A)))
+                         (assoc s :stack (push stack (words-of t)))))
+      (store-type nm) (let [t (store-type nm) n (if (#{:J :D} t) 2 1)]
+                        {:stack (pop-n stack n) :locals (store-local locals idx t (peek stack))})
+      :else
+      (case nm
+        nop s
+        aconst_null (assoc s :stack (conj stack :N))
+        (iconst_m1 iconst_0 iconst_1 iconst_2 iconst_3 iconst_4 iconst_5 bipush sipush) (assoc s :stack (conj stack :I))
+        (lconst_0 lconst_1) (assoc s :stack (push stack [:J :J2]))
+        (fconst_0 fconst_1 fconst_2) (assoc s :stack (conj stack :F))
+        (dconst_0 dconst_1) (assoc s :stack (push stack [:D :D2]))
+        (ldc ldc_w ldc2_w) (assoc s :stack (push stack (entry-words (first ops))))
+        (iaload baload caload saload) (assoc s :stack (conj (pop-n stack 2) :I))
+        laload (assoc s :stack (push (pop-n stack 2) [:J :J2]))
+        faload (assoc s :stack (conj (pop-n stack 2) :F))
+        daload (assoc s :stack (push (pop-n stack 2) [:D :D2]))
+        aaload (assoc s :stack (conj (pop-n stack 2) :A))
+        (iastore fastore aastore bastore castore sastore) (assoc s :stack (pop-n stack 3))
+        (lastore dastore) (assoc s :stack (pop-n stack 4))
+        pop (assoc s :stack (pop-n stack 1))
+        pop2 (assoc s :stack (pop-n stack 2))
+        dup (let [[a] (top 1)] (assoc s :stack (conj stack a)))
+        dup_x1 (let [[b a] (top 2)] (assoc s :stack (push (pop-n stack 2) [a b a])))
+        dup_x2 (let [[c b a] (top 3)] (assoc s :stack (push (pop-n stack 3) [a c b a])))
+        dup2 (let [[b a] (top 2)] (assoc s :stack (push stack [b a])))
+        dup2_x1 (let [[c b a] (top 3)] (assoc s :stack (push (pop-n stack 3) [b a c b a])))
+        dup2_x2 (let [[d c b a] (top 4)] (assoc s :stack (push (pop-n stack 4) [b a d c b a])))
+        swap (let [[b a] (top 2)] (assoc s :stack (push (pop-n stack 2) [a b])))
+        iinc (assoc s :locals (store-local locals idx :I :I))
+        (lcmp dcmpl dcmpg) (assoc s :stack (conj (pop-n stack 4) :I))
+        (fcmpl fcmpg) (assoc s :stack (conj (pop-n stack 2) :I))
+        (ifeq ifne iflt ifge ifgt ifle ifnull ifnonnull tableswitch lookupswitch) (assoc s :stack (pop-n stack 1))
+        (if_icmpeq if_icmpne if_icmplt if_icmpge if_icmpgt if_icmple if_acmpeq if_acmpne) (assoc s :stack (pop-n stack 2))
+        (goto goto_w ret) s
+        (jsr jsr_w) (assoc s :stack (conj stack :R))
+        (ireturn freturn areturn) (assoc s :stack (pop-n stack 1))
+        (lreturn dreturn) (assoc s :stack (pop-n stack 2))
+        return s
+        getstatic (assoc s :stack (push stack (field-words (nth (first ops) 3))))
+        putstatic (assoc s :stack (pop-n stack (count (field-words (nth (first ops) 3)))))
+        getfield (assoc s :stack (push (pop-n stack 1) (field-words (nth (first ops) 3))))
+        putfield (assoc s :stack (pop-n stack (inc (count (field-words (nth (first ops) 3))))))
+        (invokevirtual invokespecial invokestatic invokeinterface)
+        (let [[_ _ mname d] (first ops)
+              [as r] (desc-words d)
+              nargs (count as)
+              st (pop-n stack nargs)
+              recv (when-not (= nm 'invokestatic) (peek st))
+              st (if (= nm 'invokestatic) st (pop-n st 1))]
+          (if (and (= nm 'invokespecial) (= mname "<init>") (or (= recv :T) (vector? recv)))
+            {:stack (push (replace-init st recv) r) :locals (replace-init locals recv)}
+            (assoc s :stack (push st r))))
+        invokedynamic (let [[as r] (desc-words (nth (first ops) 3))]
+                        (assoc s :stack (push (pop-n stack (count as)) r)))
+        new (assoc s :stack (conj stack [:U pc]))
+        (newarray anewarray) (assoc s :stack (conj (pop-n stack 1) :A))
+        arraylength (assoc s :stack (conj (pop-n stack 1) :I))
+        athrow (assoc s :stack (pop-n stack 1))
+        checkcast (assoc s :stack (conj (pop-n stack 1) (if (= :N (peek stack)) :N :A)))
+        instanceof (assoc s :stack (conj (pop-n stack 1) :I))
+        (monitorenter monitorexit) (assoc s :stack (pop-n stack 1))
+        multianewarray (assoc s :stack (conj (pop-n stack (second ops)) :A))
+        (if-let [[t n] (arith (name nm))]
+          (assoc s :stack (push (pop-n stack n) (words-of t)))
+          (throw (ex-info (str "b2j census: no stack effect for " nm) {})))))))
+
+(defn- merge-word [a b]
+  (cond (= a b) a
+        (and (#{:A :N} a) (#{:A :N} b)) :A
+        :else nil))
+
+(defn- merge-state
+  "[merged changed? depth-mismatch?]"
+  [a b]
+  (if (nil? a)
+    [b true false]
+    (let [sa (:stack a) sb (:stack b)
+          mismatch (not= (count sa) (count sb))
+          st (if mismatch sa (mapv merge-word sa sb))
+          la (:locals a) lb (:locals b)
+          n (max (count la) (count lb))
+          lo (mapv #(merge-word (get la %) (get lb %)) (range n))
+          m {:stack st :locals lo}]
+      [m (not= m a) mismatch])))
+
+(defn- initial-locals [this-name static? ctor? ^String desc ^long max-locals]
+  (let [[as] (desc-words desc)
+        ws (into (if static? [] [(if ctor? :T :A)]) as)]
+    (into ws (repeat (max 0 (- max-locals (count ws))) nil))))
+
+(defn- vt-words [vt] (case vt (:long) [:J :J2] (:double) [:D :D2] [vt]))
+
+(defn- word-name [w]
+  (cond (vector? w) "uninit" (nil? w) "top"
+        :else (case w :I "int" :J "long" :F "float" :D "double" :A "ref" :N "null" :T "uninit-this" :R "retaddr" (name w))))
+
+(defn- vt-name [vt]
+  (if (vector? vt)
+    (case (first vt) :object (let [n (second vt)] (if (str/starts-with? n "[") "array" "ref")) :uninit "uninit" (pr-str vt))
+    (name vt)))
+
+(def ^:private sigpoly-vh
+  #{"get" "set" "getVolatile" "setVolatile" "getOpaque" "setOpaque" "getAcquire" "setRelease" "compareAndSet"
+    "compareAndExchange" "compareAndExchangeAcquire" "compareAndExchangeRelease" "weakCompareAndSetPlain" "weakCompareAndSet"
+    "weakCompareAndSetAcquire" "weakCompareAndSetRelease" "getAndSet" "getAndSetAcquire" "getAndSetRelease" "getAndAdd"
+    "getAndAddAcquire" "getAndAddRelease" "getAndBitwiseOr" "getAndBitwiseOrAcquire" "getAndBitwiseOrRelease"
+    "getAndBitwiseAnd" "getAndBitwiseAndAcquire" "getAndBitwiseAndRelease" "getAndBitwiseXor" "getAndBitwiseXorAcquire"
+    "getAndBitwiseXorRelease"})
+
+(defn- sigpoly [[nm e]]
+  (when (and (#{'invokevirtual} nm) (vector? e) (= :method (first e)))
+    (let [[_ c n] e]
+      (cond (and (= c "java/lang/invoke/MethodHandle") (#{"invokeExact" "invoke"} n)) (str "MethodHandle." n)
+            (and (= c "java/lang/invoke/VarHandle") (sigpoly-vh n)) (str "VarHandle." n)
+            :else nil))))
+
+(defn- code-of [m] (some #(when (and (seq? %) (= 'Code (first %))) %) m))
+(defn- attr-of [attrs h] (some #(when (and (seq? %) (= h (first %))) %) attrs))
+
+(defn method-census
+  "The census of one method's code: fm its :full form, sm its symbolic form, bsms the class's bootstrap methods' names."
+  [fm sm this-name bsms]
+  (let [[_ {:keys [access name desc]}] sm
+        [_ _ {:keys [max-stack max-locals]} [_ & finsns] [_ & fhandlers] [_ & fattrs]] (code-of fm)
+        [_ _ [_ & sitems] [_ & shandlers] [_ & sattrs]] (code-of sm)
+        sinsns (vec (filter vector? sitems))
+        finsns (vec finsns)
+        n (count finsns)
+        len (if (pos? n) (+ (long (first (peek finsns))) (ops/insn-length (peek finsns))) 0)
+        pcs (mapv first finsns)
+        index (into {} (map-indexed (fn [i pc] [pc i])) pcs)
+        hpcs (set (map #(nth % 2) fhandlers))
+        ;; leaders by control flow and handlers' entries; the ranges' bounds are not leaders
+        edges (vec (for [[i fi] (map-indexed vector finsns) t (concat (targets fi) (when (jsrs (second fi)) [])) ] [i t]))
+        tgt-set (set (map second edges))
+        after (for [[i [_ nm]] (map-indexed vector finsns) :when (and (ends-block? nm) (< (inc i) n))] (pcs (inc i)))
+        leaders (into (sorted-set) (concat [0] tgt-set after hpcs (for [[i [_ nm]] (map-indexed vector finsns)
+                                                                      :when (and (jsrs nm) (< (inc i) n))] (pcs (inc i)))))
+        leaders (into (sorted-set) (filter #(< (long %) (long len))) leaders)
+        blocks (count leaders)
+        ;; predecessors: fall-through and branch edges
+        preds (let [m (java.util.HashMap.)]
+                (doseq [[_ t] edges] (.put m t (inc (long (or (.get m t) 0)))))
+                (doseq [[i [_ nm]] (map-indexed vector finsns)
+                        :when (and (< (inc i) n) (leaders (pcs (inc i))) (falls-through? nm))]
+                  (let [t (pcs (inc i))] (.put m t (inc (long (or (.get m t) 0))))))
+                m)
+        ;; the frames
+        smt (attr-of fattrs 'StackMapTable)
+        frames (when smt
+                 (let [fpcs (sym/frame-pcs (drop 2 smt))
+                       sfs (rest (attr-of sattrs 'StackMapTable))]
+                   (map (fn [pc [_ l st]] [pc l st]) fpcs sfs)))
+        ctor? (= name "<init>")
+        static? (pos? (bit-and (long access) 0x0008))
+        init {:stack [] :locals (initial-locals this-name static? ctor? desc max-locals)}
+        ;; the inference: states at leaders
+        states (java.util.HashMap.)
+        mismatch (volatile! 0)
+        handlers (mapv (fn [[s e h]] [s e h]) fhandlers)
+        hstate (java.util.HashMap.)
+        _ (.put states 0 init)
+        _ (loop [work (sorted-set 0)]
+            (when-let [l (first work)]
+              (let [work (disj work l)
+                    work (volatile! work)
+                    prop (fn [t st]
+                           (let [[m ch mm] (merge-state (.get states t) st)]
+                             (when mm (vswap! mismatch inc))
+                             (when ch (.put states t m) (vswap! work conj t))))]
+                (loop [i (long (index l)) s (.get states l)]
+                  (let [fi (finsns i) pc (first fi) nm (second fi)]
+                    (doseq [[hs he hp] handlers :when (and (<= (long hs) (long pc)) (< (long pc) (long he)))]
+                      (prop hp {:stack [:A] :locals (:locals s)}))
+                    (let [s2 (step s (sinsns i) fi)]
+                      (doseq [[hs he hp] handlers :when (and (<= (long hs) (long pc)) (< (long pc) (long he)))]
+                        (prop hp {:stack [:A] :locals (:locals s2)}))
+                      (doseq [t (targets fi)] (prop t s2))
+                      (when (jsrs nm) (when (< (inc i) n) (prop (pcs (inc i)) (update s2 :stack pop-n 1))))
+                      (when (and (falls-through? nm) (< (inc i) n))
+                        (let [nx (pcs (inc i))]
+                          (if (leaders nx) (when-not (jsrs nm) (prop nx s2)) (recur (inc i) s2)))))))
+                (recur @work))))
+        st-at (fn [pc] (.get states pc))
+        ;; the stack at branch targets and merges (handlers' entries apart)
+        stack-points (for [l leaders :when (and (not (hpcs l)) (or (tgt-set l) (>= (long (or (.get preds l) 0)) 2)))
+                           :let [s (st-at l)] :when s] [l s])
+        nonempty (filter #(seq (:stack (second %))) stack-points)
+        frame-at (into {} (map (fn [[pc l st]] [pc [l st]])) frames)
+        stack-types (frequencies (for [[l s] nonempty
+                                       w (if-let [[_ fst] (frame-at l)] (map vt-name fst) (map word-name (remove #{:J2 :D2} (:stack s))))]
+                                   w))
+        max-depth (reduce max 0 (map #(count (remove #{:J2 :D2} (:stack (second %)))) nonempty))
+        ;; uninitialized values at block boundaries
+        uninit-at (for [l leaders :let [s (st-at l)] :when (and s (pos? (long l)))
+                        :when (some vector? (concat (:stack s) (:locals s)))] l)
+        prologue (when ctor? (for [l leaders :let [s (st-at l)] :when (and s (pos? (long l)) (some #{:T} (concat (:stack s) (:locals s))))] l))
+        ;; frames against the inference
+        fmis (count (for [[pc _ fst] frames :let [s (st-at pc)]
+                          :when (and s (not= (count (:stack s)) (count (mapcat vt-words fst))))] pc))
+        ;; monitors
+        menters (keep-indexed (fn [i [_ nm]] (when (= nm 'monitorenter) i)) finsns)
+        mexits (count (filter #(= 'monitorexit (second %)) finsns))
+        catchall (filter #(zero? (long (nth % 3))) fhandlers)
+        self-cover (some (fn [[s e h]] (and (<= (long s) (long h)) (< (long h) (long e)))) catchall)
+        ;; javac: a catch-all range from the instruction after monitorenter, its handler covered by a catch-all of its own;
+        ;; :try-finally: a catch-all range from within the 3 instructions after it (Clojure's locking: `aconst_null pop` first),
+        ;; no self-covering handler; :enter-inside-catch-all: monitorenter inside a catch-all range; else :unstructured
+        after-enter (fn [i k] (and (< (+ (long i) (long k)) n)
+                                   (some #(= (first %) (pcs (+ (long i) (long k)))) catchall)))
+        monitor (when (seq menters)
+                  (cond
+                    (and self-cover (every? #(after-enter % 1) menters)) :javac
+                    (every? (fn [i] (some #(after-enter i %) [1 2 3])) menters) :try-finally
+                    (every? (fn [i] (some (fn [[s e]] (and (<= (long s) (long (pcs i))) (< (long (pcs i)) (long e)))) catchall)) menters)
+                    :enter-inside-catch-all
+                    :else :unstructured))
+        ;; exception tables
+        ranges (mapv (fn [[s e]] [s e]) fhandlers)
+        inside (count (filter (fn [[s e]] (or (not (leaders s)) (and (< (long e) (long len)) (not (leaders e))))) ranges))
+        starts-inside (count (filter (fn [[s]] (not (leaders s))) ranges))
+        ends-inside (count (filter (fn [[_ e]] (and (< (long e) (long len)) (not (leaders e)))) ranges))
+        pairs (for [[i a] (map-indexed vector (distinct ranges)) b (drop (inc i) (distinct ranges))] [a b])
+        nested (some (fn [[[s1 e1] [s2 e2]]] (or (and (<= (long s1) (long s2)) (<= (long e2) (long e1)))
+                                                 (and (<= (long s2) (long s1)) (<= (long e1) (long e2))))) pairs)
+        overlap (some (fn [[[s1 e1] [s2 e2]]] (and (< (long s1) (long e2)) (< (long s2) (long e1))
+                                                   (not (or (and (<= (long s1) (long s2)) (<= (long e2) (long e1)))
+                                                            (and (<= (long s2) (long s1)) (<= (long e1) (long e2))))))) pairs)
+        ;; indy, condy, signature polymorphism
+        indys (for [[nm e] sinsns :when (= nm 'invokedynamic)] (bsms (second e)))
+        condys (for [[nm e] sinsns :when (and ('#{ldc ldc_w ldc2_w} nm) (vector? e) (= :dynamic (first e)))] (bsms (second e)))
+        sp (keep sigpoly sinsns)
+        ;; locals: categories stored per slot (the parameters' too)
+        cats (let [m (java.util.HashMap.)
+                   add (fn [i t] (.put m i (conj (or (.get m i) #{}) t)))]
+               (doseq [[i w] (map-indexed vector (:locals init)) :when (and w (not (#{:J2 :D2} w)))] (add i (if (= w :T) :A w)))
+               (doseq [[nm & ops] sinsns
+                       :let [[nm ops] (if (= nm 'wide) [(first ops) (rest ops)] [nm ops])
+                             sf (short-form nm) [b idx] (if sf sf [nm (first ops)])]
+                       :when (or (store-type b) (= b 'iinc))]
+                 (add idx (if (= b 'iinc) :I (store-type b))))
+               m)
+        cat-reuse (count (filter #(> (count %) 1) (vals cats)))
+        ftypes (let [m (java.util.HashMap.)]
+                 (doseq [[_ l] frames [i vt] (map-indexed vector l) :when (not (#{:top :null} vt))]
+                   (.put m i (conj (or (.get m i) #{}) vt)))
+                 m)
+        ftype-reuse (count (filter #(> (count %) 1) (vals ftypes)))]
+    {:code-length len :blocks blocks :max-locals max-locals :max-stack max-stack
+     :needs-inference (and (nil? smt) (or (> blocks 1) (seq fhandlers)))
+     :no-smt-straight (and (nil? smt) (= blocks 1) (empty? fhandlers))
+     :jsr (count (filter #(jsrs (second %)) finsns)) :ret (count (filter #(= 'ret (second %)) finsns))
+     :stack-points (count stack-points) :nonempty-points (count nonempty) :max-depth max-depth :stack-types stack-types
+     :uninit-boundaries (count uninit-at) :prologue-branches (count prologue)
+     :frame-mismatch fmis :merge-mismatch @mismatch
+     :monitor monitor :monitorenter (count menters) :monitorexit mexits
+     :handlers (count fhandlers) :catch-all (count catchall) :self-cover (boolean self-cover)
+     :inside-block inside :starts-inside starts-inside :ends-inside ends-inside :nested (boolean nested) :overlap (boolean overlap)
+     :indy indys :condy condys :sigpoly sp
+     :cat-reuse cat-reuse :frame-type-reuse ftype-reuse
+     :name (str this-name "." name desc)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; one class
+
+(def known-indy
+  "The bootstraps the loader resolves at invokedynamic (arbace/lang/BytecodeCode.ae's resolveIndy)."
+  #{"java/lang/invoke/LambdaMetafactory.metafactory" "java/lang/invoke/LambdaMetafactory.altMetafactory"
+    "java/lang/invoke/StringConcatFactory.makeConcatWithConstants" "java/lang/invoke/StringConcatFactory.makeConcat"
+    "java/lang/runtime/ObjectMethods.bootstrap" "java/lang/runtime/SwitchBootstraps.typeSwitch"
+    "java/lang/runtime/SwitchBootstraps.enumSwitch" "arbace/lang/KeywordInvokeSite.bootstrap"
+    "arbace/lang/ReflectorCallSite.bootstrap"})
+
+(def known-condy
+  "The bootstraps the loader resolves at a dynamic constant (BytecodeCode.ae's ldcOther)."
+  #{"java/lang/invoke/ConstantBootstraps.nullConstant" "java/lang/invoke/ConstantBootstraps.primitiveClass"
+    "java/lang/invoke/ConstantBootstraps.enumConstant" "java/lang/invoke/ConstantBootstraps.getStaticFinal"})
+
+(def ^:private keywords
+  #{"abstract" "assert" "boolean" "break" "byte" "case" "catch" "char" "class" "const" "continue" "default" "do" "double" "else"
+    "enum" "extends" "final" "finally" "float" "for" "goto" "if" "implements" "import" "instanceof" "int" "interface" "long"
+    "native" "new" "package" "private" "protected" "public" "return" "short" "static" "strictfp" "super" "switch"
+    "synchronized" "this" "throw" "throws" "transient" "try" "void" "volatile" "while" "true" "false" "null" "_"})
+
+(defn java-identifier? [s]
+  (and (string? s) (pos? (count s)) (not (keywords s))
+       (Character/isJavaIdentifierStart (int (.charAt ^String s 0)))
+       (every? #(Character/isJavaIdentifierPart (int %)) (rest s))))
+
+(defn- class-name-legal? [^String n]
+  (every? java-identifier? (str/split n #"/")))
+
+(defn producer
+  "The frozen jar's producer of a class, by what its file states: Arbace's Clojure compiler writes a SourceFile of a .clj, .cljc
+  or .ae source (with a SourceDebugExtension) and its namespaces' NS__init classes; the Java forms emitter writes no SourceFile.
+  Among the compiler's: :clojure-fn (a fn: super AFunction, RestFn or AFn), :clojure-init (NS__init), :clojure-other (deftypes,
+  records, reify, protocol interfaces, gen-class). Other corpora: :javac."
+  [corpus-jar? cls]
+  (if-not corpus-jar?
+    :javac
+    (let [[_ {:keys [this super]}] cls
+          attrs (rest (some #(when (and (seq? %) (= 'attrs (first %))) %) (drop 2 cls)))
+          sf (second (attr-of attrs 'SourceFile))
+          sde (attr-of attrs 'SourceDebugExtension)
+          clj-src (and (string? sf) (re-find #"\.(clj|cljc|ae)$" sf))]
+      (cond
+        (str/ends-with? this "__init") :clojure-init
+        (or clj-src sde) (if (#{"arbace/lang/AFunction" "arbace/lang/RestFn" "arbace/lang/AFn"} super) :clojure-fn :clojure-other)
+        :else :java-forms))))
+
+(defn- bsm-names
+  "The class's bootstrap methods' names by index: CLASS.NAME of each handle's member."
+  [attrs]
+  (let [bm (rest (attr-of attrs 'BootstrapMethods))]
+    (into {} (map-indexed (fn [i [[_ _ [_ c n]]]] [i (str c "." n)])) bm)))
+
+(defn- condy-args
+  "The dynamic constants among the bootstrap methods' arguments, by their bootstraps' names."
+  [attrs bsms]
+  (for [[_ args] (rest (attr-of attrs 'BootstrapMethods)) a args :when (and (vector? a) (= :dynamic (first a)))]
+    (bsms (second a))))
+
+(defn class-census [corpus-jar? ^bytes b]
+  (let [ff (full/decode b)
+        sf (sym/lift ff)
+        [_ {:keys [major minor this access]}] sf
+        sections (drop 2 sf)
+        sec (fn [h] (rest (some #(when (and (seq? %) (= h (first %))) %) sections)))
+        attrs (sec 'attrs)
+        bsms (bsm-names attrs)
+        fms (rest (nth ff 5))
+        sms (sec 'methods)
+        fields (sec 'fields)
+        ms (map (fn [fm sm]
+                  (let [[_ {:keys [access name desc]}] sm]
+                    {:access access :name name :desc desc
+                     :code (when (code-of sm) (method-census fm sm this bsms))}))
+                fms sms)]
+    {:producer (producer true sf)
+     :name this
+     :version (if (zero? (long minor)) (str major) (str major "." minor))
+     :methods ms
+     :fields (map #(:name (second %)) fields)
+     :condy-args (condy-args attrs bsms)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; accumulating
+
+(defn- inc-in [m k & [n]] (update m k (fnil + 0) (or n 1)))
+(defn- add-freq [m fs] (reduce-kv (fn [m k v] (inc-in m k v)) m fs))
+
+(def ^:private example-keys
+  #{:needs-inference :methods-with-jsr :constructors-prologue-branches :methods-uninit-across-blocks :methods-sigpoly
+    :methods-nested-ranges :methods-overlapping-ranges :monitors-unstructured :monitors-enter-inside-catch-all
+    :monitors-try-finally :methods-category-reuse})
+
+(defn- add-class [acc {:keys [name version methods fields condy-args]}]
+  (let [codes (keep :code methods)
+        acc (-> acc
+                (inc-in :classes)
+                (update :versions inc-in version)
+                (inc-in :methods (count methods))
+                (inc-in :methods-with-code (count codes))
+                (inc-in :native (count (filter #(pos? (bit-and (long (:access %)) 0x0100)) methods)))
+                (inc-in :abstract (count (filter #(pos? (bit-and (long (:access %)) 0x0400)) methods)))
+                (update :condy-bsm add-freq (frequencies condy-args)))
+        bad-class (when-not (or (class-name-legal? name) (#{"module-info" "package-info"} (last (str/split name #"/")))
+                                (str/ends-with? name "/package-info"))
+                    name)
+        bad-methods (for [m methods :when (not (or (#{"<init>" "<clinit>"} (:name m)) (java-identifier? (:name m))))]
+                      (str name "." (:name m)))
+        bad-fields (for [f fields :when (not (java-identifier? f))] (str name "." f))
+        acc (cond-> acc
+              bad-class (-> (inc-in :illegal-class-names) (update :illegal-class-examples (fnil conj []) bad-class))
+              true (-> (inc-in :illegal-method-names (count bad-methods))
+                       (update :illegal-method-examples (fnil into []) bad-methods)
+                       (inc-in :illegal-field-names (count bad-fields))
+                       (update :illegal-field-examples (fnil into []) bad-fields)))]
+    (reduce
+     (fn [acc c]
+       (let [flag (fn [acc k pred] (if pred (cond-> (inc-in acc k) (example-keys k) (update-in [:examples k] (fnil conj []) (:name c))) acc))]
+         (-> acc
+             (update :code-length (fnil conj []) (:code-length c))
+             (update :blocks (fnil conj []) (:blocks c))
+             (update :max-locals (fnil conj []) (:max-locals c))
+             (update :handler-counts (fnil conj []) (:handlers c))
+             (flag :needs-inference (:needs-inference c))
+             (flag :no-frames-straight-line (:no-smt-straight c))
+             (flag :methods-with-jsr (pos? (long (:jsr c))))
+             (inc-in :jsr (:jsr c))
+             (inc-in :ret (:ret c))
+             (inc-in :stack-points (:stack-points c))
+             (inc-in :nonempty-stack-points (:nonempty-points c))
+             (flag :methods-nonempty-stack (pos? (long (:nonempty-points c))))
+             (update :max-stack-depth-at-points (fnil max 0) (:max-depth c))
+             (update :nonempty-stack-types add-freq (:stack-types c))
+             (flag :methods-uninit-across-blocks (pos? (long (:uninit-boundaries c))))
+             (inc-in :uninit-block-entries (:uninit-boundaries c))
+             (flag :constructors (str/includes? (:name c) ".<init>("))
+             (flag :constructors-prologue-branches (pos? (long (:prologue-branches c))))
+             (inc-in :frame-depth-mismatches (:frame-mismatch c))
+             (inc-in :merge-depth-mismatches (:merge-mismatch c))
+             (update :monitors (fn [m] (if (:monitor c) (inc-in (or m {}) (:monitor c)) m)))
+             (flag (keyword (str "monitors-" (subs (str (or (:monitor c) :none)) 1))) (and (:monitor c) (not= :javac (:monitor c))))
+             (inc-in :monitorenter (:monitorenter c))
+             (inc-in :monitorexit (:monitorexit c))
+             (flag :methods-with-handlers (pos? (long (:handlers c))))
+             (inc-in :handler-entries (:handlers c))
+             (inc-in :catch-all-entries (:catch-all c))
+             (flag :methods-self-covering-catch-all (:self-cover c))
+             (inc-in :ranges-inside-block (:inside-block c))
+             (inc-in :range-starts-inside (:starts-inside c))
+             (inc-in :range-ends-inside (:ends-inside c))
+             (flag :methods-ranges-inside-block (pos? (long (:inside-block c))))
+             (flag :methods-nested-ranges (:nested c))
+             (flag :methods-overlapping-ranges (:overlap c))
+             (update :indy-bsm add-freq (frequencies (:indy c)))
+             (update :condy-bsm add-freq (frequencies (:condy c)))
+             (update :sigpoly add-freq (frequencies (:sigpoly c)))
+             (flag :methods-sigpoly (seq (:sigpoly c)))
+             (flag :methods-category-reuse (pos? (long (:cat-reuse c))))
+             (inc-in :slots-category-reuse (:cat-reuse c))
+             (flag :methods-frame-type-reuse (pos? (long (:frame-type-reuse c))))
+             (update :largest (fn [l] (->> (conj (or l [])
+                                                 [(:blocks c) (:code-length c) (:name c) (:max-locals c) (:max-stack c) (:handlers c)
+                                                  (:nonempty-points c)])
+                                           (sort-by (fn [[bl len nm]] [(- (long bl)) (- (long len)) nm]))
+                                           (take 20) vec))))))
+     acc codes)))
+
+(defn census-part
+  "The raw accumulators of a corpus's files [from, to) by sorted name: {producer acc}, and the files that failed."
+  [id path from to]
+  (let [jar? (str/ends-with? path ".jar")
+        files (class-files path)
+        files (cond->> files to (take to) true (drop (or from 0)))]
+    (reduce (fn [{:keys [groups failed] :as r} [nm thunk]]
+              (let [c (try (class-census jar? (thunk)) (catch Throwable e {:error (str (.getName (class e)) ": " (.getMessage e))}))]
+                (if (:error c)
+                  (update r :failed conj [nm (:error c)])
+                  (let [c (if jar? c (assoc c :producer :javac))]
+                    (update-in r [:groups (:producer c)] #(add-class (or % {}) c))))))
+            {:id id :groups {} :failed []}
+            files)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; summing and reporting
+
+(defn- merge-acc [a b]
+  (merge-with (fn [x y]
+                (cond (number? x) (+ (long x) (long y))
+                      (map? x) (merge-with (fn [p q] (if (vector? p) (into p q) (+ (long p) (long q)))) x y)
+                      (vector? x) (into x y)
+                      :else y))
+              a b))
+
+(defn- fix-max [parts k] (reduce max 0 (keep k parts)))
+
+(defn- sum-accs [accs]
+  (let [m (reduce merge-acc {} accs)]
+    (assoc m
+           :max-stack-depth-at-points (fix-max accs :max-stack-depth-at-points)
+           :largest (->> (mapcat :largest accs) (sort-by (fn [[bl len nm]] [(- (long bl)) (- (long len)) nm])) (take 20) vec))))
+
+(defn- pct [sorted p]
+  (if (empty? sorted) 0 (nth sorted (min (dec (count sorted)) (long (Math/floor (* (double p) (count sorted))))))))
+
+(defn- dist [xs]
+  (let [s (vec (sort xs))]
+    {:n (count s) :p50 (pct s 0.5) :p90 (pct s 0.9) :p99 (pct s 0.99) :max (if (seq s) (peek s) 0)
+     :total (reduce + 0 s) :over-100 (count (filter #(> (long %) 100) s)) :over-1000 (count (filter #(> (long %) 1000) s))}))
+
+(defn- sorted-freq [m] (into (sorted-map) m))
+
+(defn- top-freq [m k]
+  (vec (take k (sort-by (fn [[n c]] [(- (long c)) n]) m))))
+
+(defn- report-group [a]
+  (let [indy (or (:indy-bsm a) {})
+        condy (or (:condy-bsm a) {})]
+    (into (sorted-map)
+          {:classes (or (:classes a) 0)
+           :versions (sorted-freq (:versions a))
+           :methods (or (:methods a) 0)
+           :methods-with-code (or (:methods-with-code a) 0)
+           :native (or (:native a) 0)
+           :abstract (or (:abstract a) 0)
+           :needs-inference (or (:needs-inference a) 0)
+           :no-frames-straight-line (or (:no-frames-straight-line a) 0)
+           :jsr (or (:jsr a) 0) :ret (or (:ret a) 0) :methods-with-jsr (or (:methods-with-jsr a) 0)
+           :stack-at-targets-and-merges (sorted-map :points (or (:stack-points a) 0)
+                                                    :nonempty-points (or (:nonempty-stack-points a) 0)
+                                                    :methods (or (:methods-nonempty-stack a) 0)
+                                                    :max-depth (or (:max-stack-depth-at-points a) 0)
+                                                    :types (top-freq (:nonempty-stack-types a) 12))
+           :uninit-across-blocks (sorted-map :methods (or (:methods-uninit-across-blocks a) 0)
+                                             :block-entries (or (:uninit-block-entries a) 0))
+           :constructors (sorted-map :with-code (or (:constructors a) 0)
+                                     :prologue-branches (or (:constructors-prologue-branches a) 0))
+           :inference-checks (sorted-map :frame-depth-mismatches (or (:frame-depth-mismatches a) 0)
+                                         :merge-depth-mismatches (or (:merge-depth-mismatches a) 0))
+           :monitors (sorted-map :methods (sorted-freq (:monitors a)) :monitorenter (or (:monitorenter a) 0)
+                                 :monitorexit (or (:monitorexit a) 0))
+           :exception-tables (sorted-map :methods (or (:methods-with-handlers a) 0)
+                                         :entries (or (:handler-entries a) 0)
+                                         :entries-per-method (dist (filter pos? (:handler-counts a)))
+                                         :catch-all (or (:catch-all-entries a) 0)
+                                         :methods-self-covering-catch-all (or (:methods-self-covering-catch-all a) 0)
+                                         :ranges-inside-block (or (:ranges-inside-block a) 0)
+                                         :range-starts-inside-block (or (:range-starts-inside a) 0)
+                                         :range-ends-inside-block (or (:range-ends-inside a) 0)
+                                         :methods-ranges-inside-block (or (:methods-ranges-inside-block a) 0)
+                                         :methods-nested (or (:methods-nested-ranges a) 0)
+                                         :methods-overlapping (or (:methods-overlapping-ranges a) 0))
+           :invokedynamic (sorted-map :sites (reduce + 0 (vals indy))
+                                      :known (sorted-freq (filter #(known-indy (key %)) indy))
+                                      :unknown (sorted-freq (remove #(known-indy (key %)) indy)))
+           :condy (sorted-map :sites (reduce + 0 (vals condy))
+                              :known (sorted-freq (filter #(known-condy (key %)) condy))
+                              :unknown (sorted-freq (remove #(known-condy (key %)) condy)))
+           :signature-polymorphic (sorted-map :calls (sorted-freq (:sigpoly a)) :methods (or (:methods-sigpoly a) 0))
+           :illegal-names (sorted-map :classes (or (:illegal-class-names a) 0)
+                                      :methods (or (:illegal-method-names a) 0)
+                                      :fields (or (:illegal-field-names a) 0)
+                                      :examples (vec (take 12 (sort (distinct (concat (:illegal-class-examples a)
+                                                                                      (:illegal-method-examples a)
+                                                                                      (:illegal-field-examples a)))))))
+           :code-length (dist (:code-length a))
+           :blocks (dist (:blocks a))
+           :max-locals (dist (:max-locals a))
+           :locals-reuse (sorted-map :methods-category-reuse (or (:methods-category-reuse a) 0)
+                                     :slots-category-reuse (or (:slots-category-reuse a) 0)
+                                     :methods-frame-type-reuse (or (:methods-frame-type-reuse a) 0))
+           :examples (into (sorted-map) (for [[k v] (:examples a)] [k (vec (take 6 (sort v)))]))
+           :largest (mapv (fn [[bl len nm ml ms h ne]]
+                            (sorted-map :method nm :blocks bl :code-length len :max-locals ml :max-stack ms :handlers h
+                                        :nonempty-stack-points ne))
+                          (take 5 (:largest a)))})))
+
+(defn report [parts]
+  (let [by-id (reduce (fn [m p] (update m (:id p) (fnil conj []) p)) (array-map) parts)
+        ids (distinct (map :id parts))]
+    {:census "b2j (test/jvm/b2j_census.ae; doc/jvm/B2J-CENSUS.md)"
+     :corpora
+     (vec (for [id ids :let [ps (by-id id)
+                             prods (sort (distinct (mapcat (comp keys :groups) ps)))
+                             groups (into (sorted-map) (for [p prods] [p (sum-accs (keep #(get-in % [:groups p]) ps))]))
+                             all (sum-accs (vals groups))]]
+            (sorted-map :id id
+                        :failed (vec (mapcat :failed ps))
+                        :all (report-group all)
+                        :by-producer (if (next prods) (into (sorted-map) (for [[p g] groups] [p (report-group g)])) {}))))
+     :largest (->> (for [id ids :let [ps (by-id id)] p ps [_ g] (:groups p) l (:largest g)] [id l])
+                   (sort-by (fn [[id [bl len nm]]] [(- (long bl)) (- (long len)) nm]))
+                   (take 20)
+                   (mapv (fn [[id [bl len nm ml ms h ne]]]
+                           (sorted-map :corpus id :method nm :blocks bl :code-length len :max-locals ml :max-stack ms
+                                       :handlers h :nonempty-stack-points ne :blocks-x-slots (* (long bl) (+ (long ml) (long ms)))))))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the text
+
+(defn- emit [^StringBuilder sb x ^long indent]
+  (let [pad (apply str (repeat indent " "))
+        flat (pr-str x)]
+    (cond
+      (or (<= (+ indent (count flat)) 128) (and (map? x) (not-any? coll? (vals x)))) (.append sb flat)
+      (map? x) (do (.append sb "{")
+                   (doseq [[i [k v]] (map-indexed vector x)]
+                     (when (pos? i) (.append sb "\n") (.append sb pad) (.append sb " "))
+                     (.append sb (pr-str k)) (.append sb " ")
+                     (emit sb v (+ indent 2 (count (pr-str k)))))
+                   (.append sb "}"))
+      (vector? x) (do (.append sb "[")
+                      (doseq [[i v] (map-indexed vector x)]
+                        (when (pos? i) (.append sb "\n") (.append sb pad) (.append sb " "))
+                        (emit sb v (inc indent)))
+                      (.append sb "]"))
+      :else (.append sb flat))))
+
+(defn write-edn [^String out x header]
+  (let [sb (StringBuilder.)]
+    (.append sb header)
+    (emit sb x 0)
+    (.append sb "\n")
+    (spit out (str sb))))
+
+(defn- corpus-arg [^String a] (let [i (.indexOf a "=")] [(keyword (subs a 0 i)) (subs a (inc i))]))
+
+(def ^:private header
+  ";; b2j's census (test/jvm/b2j_census.ae; doc/jvm/B2J-CENSUS.md): the bytecode features of the corpora b2j lifts, counted by the
+;; script over repr/jvm's forms. Written by the script; not to be edited by hand.\n")
+
+(let [[a & more] *command-line-args*]
+  (case a
+    "--part" (let [[out c from to] more [id path] (corpus-arg c)
+                   p (census-part id path (Long/parseLong from) (Long/parseLong to))]
+               (spit out (pr-str p)))
+    "--merge" (let [[out & cs] more
+                    parts (for [c cs :let [[id ps] (corpus-arg c)] f (str/split ps #",")] (assoc (read-string (slurp f)) :id id))]
+                (write-edn out (report parts) header))
+    (let [out a
+          parts (for [c more :let [[id path] (corpus-arg c)]] (census-part id path nil nil))]
+      (write-edn out (report parts) header))))
