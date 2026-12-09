@@ -9,9 +9,11 @@
 ;; entry is the record's (a recorded pass that fails, a new non-pass, a non-pass that passes now: each a failure, named), every
 ;; non-pass is in a class of test/jvm/divergences-b2j.edn (goi's format, test/jvm/eval.ae's lookup: the first class whose :tests names
 ;; the case or whose :match finds "RESULT REASON"; :corpora limits it), or does not pass by the class files either with the same result
+;; and reason (masked as recorded)
 ;; (the eval's own class: :as-classfiles, test/jvm/divergences-eval.edn's), and every negative control failed as it must: the java
 ;; corpus's (test/java/controls.edn's subjects' b2j runs judged against another test's verdict, rows c00001...), jls's (each program's
-;; b2j stdout against the next program's golden file, rows control/jls/NAME), the bytecode, format and frozen corpora's as test/jvm/eval.ae
+;; b2j stdout against the next program's golden file, rows control/jls/NAME), the bytecode and format corpora's (control/ID: a
+;; case's lifted run against another program's result, test/jvm/eval_b2j_cases.ae), the frozen corpus's as test/jvm/eval.ae
 ;; makes them, and the verdicts' own (each case's b2j result against the next case's eval verdict, which must disagree somewhere). On
 ;; the tools' host:
 ;;
@@ -57,7 +59,8 @@
 
 (defn- class-of [classes corpus ev-v [id r why]]
   (or ((ev 'class-of) (remove #(= :as-forms (:id %)) classes) corpus [id r why])
-      (when (and ev-v (= r (first ev-v))) as-classfiles)))
+      ;; the same result for the same reason (masked as recorded): a failure both ways share, not one that only looks alike
+      (when (and ev-v (= r (first ev-v)) (= ((ev 'stable) why) (second ev-v))) as-classfiles)))
 
 (defn- write-records [f m]
   (spit f (str ";; b2j's eval cases (bin/jvmi check --way b2j --record; doc/classes/CLASSFILE-CROP-SURVEY.md §8.2, JV8): per corpus, its\n"
@@ -145,21 +148,6 @@
     (fail "control passed:" id "(a case's b2j run judged against another case's verdict passes: the judge passes what differs)"))
   (when (seq ctl)
     (println "b2j eval: the judges' negative controls:" (count ctl) "," (count (remove #(= "pass" (nth % 2)) ctl)) "failing as they must"))
-  (let [fmt (for [[id c r why] rows :when (and (= c "format") (= r "pass"))]
-              [(second (str/split id #"/")) (second (re-find #"^stated (\S+)" (str why)))])
-        mut (for [[id _ _ why] rows :when (str/starts-with? id "bytecode/mutant/")]
-              (rest (re-find #"seen (\S+), HotSpot's (\S+)" (str why))))]
-    (when (seq fmt)
-      (let [vs (vec (distinct (map second fmt)))
-            other (fn [v] (first (remove #{v} (concat (drop (inc (.indexOf ^java.util.List vs v)) vs) vs))))
-            judged (for [[_ v] fmt :let [o (other v)] :when o] (= v o))]
-        (println "b2j eval: format's negative controls:" (count judged) "," (count (remove true? judged)) "failing as they must")
-        (when (some true? judged) (fail "format's controls: one passed"))))
-    (when (seq mut)
-      (let [seen (map first mut) next-w (rest (concat (map second mut) [(second (first mut))]))
-            differ (count (remove true? (map = seen next-w)))]
-        (println "b2j eval: bytecode's negative control: the" (count mut) "mutants' verdicts against the next mutant's HotSpot verdict," differ "failing")
-        (when (zero? differ) (fail "bytecode's control: every verdict equals the next mutant's")))))
   (when record?
     (let [m (merge rec (into {} (for [c corpora :when (contains? by c)] [(keyword c) (entry (by c))])))]
       (write-records records-file m)
