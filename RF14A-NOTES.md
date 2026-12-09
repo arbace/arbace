@@ -118,3 +118,14 @@ See "Log" at the end, newest last.
   arbace/rust/front/build.ae, bin/lib/repr-rust/compiled.bash, bin/rust-front (all `arbace_crop_paths`' or outside every key).
 - 09:02 UTC: phase 2 started (the command above, HEAVY_MEM_GIB=24); program_base took the gate's build (no base build). 09:02: the
   evaluated validation runs started beside it (`HEAVY_MEM_GIB=18 heavy-lock .tmp/val/eval-all.sh`).
+- 10:06 UTC: phase 2 done. `bin/rust-front exe-build`: exit 0, 1 h 4 m 20 s wall (admitted at once), 86,340 s user + 1,711 s system
+  CPU, peak RSS 25.7 GiB (26,958,976 kB; HEAVY_MEM_GIB=24 under-declared: 28 next time). The base the gate's build at
+  be3d7933 (no base build); the program's c2j 195 s (56 sources, 12,641 classes, 0 failed), j2g 2,180 s, build-go 428 s. The
+  executable `/root/arbace/.tmp/rust-front-exe/3036f334cec8a2456c7297be/rust-front` (1,523,814,560 bytes; the key file beside it;
+  the log `3036f334cec8a2456c7297be.build.log`).
+- The evaluated validation runs (stage 0, 09:02-09:41): panics 418 s (8.6 GiB peak), intrinsics 1,535 s (11.4 GiB), unwind 358 s
+  (8.6 GiB); each `1 of 1 programs from Arbace's MIR`. 10:07: the compiled ones queued (`HEAVY_MEM_GIB=18 heavy-lock
+  .tmp/val/comp-all.sh`, run.sh comp SAMPLE), waiting for memory behind the other slots' jobs.
+- The timing's script `.tmp/p1c/measure-comp.sh` (rust-threads-1207's .tmp/p1/measure.sh with RF_EXE=compiled, RF11_GOMEMLIMIT
+  40960MiB, RF11_PROCS 8, its own RF11_WORK and probe state), to run as `HEAVY_MEM_GIB=40 heavy-lock .tmp/p1c/measure-comp.sh`
+  after the validation.
