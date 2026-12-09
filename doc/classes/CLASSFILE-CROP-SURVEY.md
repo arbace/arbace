@@ -1027,9 +1027,10 @@ class file) and `:world-gap` three times (`ModuleLayer.boot`: arbace.inspector, 
 
 **The whole java corpus, measured, not recorded.** Its first 369 tests by id (jdk/java/io 235, jdk/java/lang 134) ran before the
 batch (at 2 jobs the corpus would take some 40 hours: jdk/java/lang's exhaustive tests run minutes each, interpreted): 314 pass, 55
-not; of those, 41 are fixed by the batch (serialization's "no valid constructor" 30, the array names, the frames, `invokeExact`, the
-loader's lock) and 14 classed: `:world-gap` 9, `:declared-classes` 3, `:world-override` 1, `:gc-reachability` 1, and 2 `:as-forms`
-(failing from their forms with the same result). Two were stopped by hand (t04620, t04656). JVS26 below.
+not; of those, 37 are expected fixed by the batch (serialization: 22 "no valid constructor" and 12 whose own checks fail on it,
+an array name, the frames twice, `invokeExact`, the loader's lock: traced to their causes, not run on the batch), 16 classed
+(`:world-gap` 9, `:declared-classes` 3, `:world-override` 1, `:gc-reachability` 1, and 2 `:as-forms`: failing from their forms with
+the same result) and 2 stopped by hand (t04620, t04656). JVS26 below.
 
 **The negative controls.** Java's (test/java/controls.edn's three, c00001, c00003, c00004: each subject's run judged against another
 test's verdict) fail as they must; the frozen corpus's (`control/frozen/arbace.string`: the namespace loaded parent-first, its 21 fns
