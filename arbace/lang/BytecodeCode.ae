@@ -46,7 +46,7 @@
 ;; a resolved method reference: kind 0 an interpreted method without dispatch (m), 1 a virtual call (key; m the
 ;; resolved interpreted method or nil, rm the world's), 2 a static method of the world (rm), 3 a super call of a
 ;; method of a superclass of the world (c, key), 4 a constructor of the world (rc: of a new object; on an object of an
-;; interpreted subclass, the host's superCtor of c)
+;; interpreted subclass, the host's superCtor of c), 5 MethodHandle's signature polymorphic invokeExact or invoke
 (defclass ^:public ^:final BytecodeMethodRef
   (field ^:public ^int kind)
   (field ^:public ^Compiler$CF$Meth m)
@@ -868,6 +868,13 @@
       (let [wc (if (some? k) (.worldSuper k) c)
             wc (if (nil? wc) Object wc)
             pcs (new Class/1 (alength ps))]
+        ;; MethodHandle's signature polymorphic invokeExact and invoke (JVMS 2.9.3): any descriptor, called with its
+        ;; arguments by invokeWithArguments (kind 5; JV4: java/lang/StackWalker/GetCallerClassTest)
+        (when (and (not init) (identical? wc java.lang.invoke.MethodHandle)
+                   (or (.equals name "invokeExact") (.equals name "invoke")))
+          (set! (.-kind mr) 5)
+          (set! (.-c mr) wc)
+          (return mr))
         (loop [^int j 0]
           (when (< j (alength ps))
             (aset pcs j (Bytecode/descClass (.-loader bc) (aget ps j)))
@@ -999,6 +1006,7 @@
             (let [vs (BytecodeCode/boxArgs mr s r first)
                   res (switch (.-kind mr)
                         3 (BytecodeCode/superCall o (.-c mr) mr vs)
+                        5 (.invokeWithArguments (cast java.lang.invoke.MethodHandle o) vs)
                         (let [rm (.-rm mr)]
                           (when (nil? rm)
                             ;; the nearest superclass of the world's implementation, else (none: a default method of a world
