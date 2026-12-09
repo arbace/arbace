@@ -2113,7 +2113,17 @@ covers what.
   `mlir/test/lib/Dialect/Test/TestDialect.cpp` (`getDynamicCustomParserPrinterOp`), `mlir/test/lib/Dialect/Test/TestFormatUtils.cpp`
   (`parseUsingPropertyInCustom`, `parseIntProperty`, `parseSumProperty` and their printers),
   `mlir/test/lib/Interfaces/TilingInterface/TestTilingInterfaceTransformOps.cpp` (`TestFuseConsumerOp::verify`) and
-  `mlir/lib/Interfaces/TilingInterface.cpp` (`verifyInnerTileAlignments`), from the same pin, under the same licence.
+  `mlir/lib/Interfaces/TilingInterface.cpp` (`verifyInnerTileAlignments`), from the same pin, under the same licence. Since queue
+  633's D (tier 2) also `arbace/repr/mlir/ops/directives3.ae` (`arbace.repr.mlir.ops.directives3`): hand ports of the custom
+  directives of `mlir/lib/Dialect/SPIRV/IR/SPIRVOpDefinition.cpp` (`parseImageOperands`, `printImageOperands`,
+  `parseSwitchOpCases`, `printSwitchOpCases`) and `SPIRVParsingUtils.h` (`parseEnumStrAttr`),
+  `mlir/lib/Dialect/Transform/IR/TransformOps.cpp` (`parseApplyRegisteredPassOptions`, `printApplyRegisteredPassOptions`),
+  `mlir/lib/Dialect/Transform/TuneExtension/TuneExtensionOps.cpp` (`parseAlternativesOpSelectedRegion` and its printer),
+  `mlir/lib/Dialect/EmitC/IR/EmitC.cpp` (`parseEmitCGlobalOpTypeAndInitialValue`, `parseEmitCFieldOpTypeAndInitialValue`,
+  `parseSwitchCases` and their printers), `mlir/lib/Dialect/PDL/IR/PDL.cpp` (`parseRangeType`, `parseResultsValueType` and their
+  printers) and `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp` (`parseRangeType`, `printRangeType`); `format.ae`'s transformers of
+  the TypesMatchWith subclasses of `mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOps.td`, `ArmSVE/IR/ArmSVE.td`,
+  `SPIRV/IR/SPIRVAtomicOps.td`, `SPIRV/IR/SPIRVImageOps.td` and `EmitC/IR/EmitC.td`; from the same pin, under the same licence.
 - `arbace/repr/mlir.ae` and `arbace/repr/mlir/` (`arbace.repr.mlir`, `.lex`, `.affine`, `.builtin`, `.generic`, `.print`, `.full`: repr/mlir's
   reader and printer, doc/mlir/SPEC.md, ML3), `test/mlir/read_judge.ae` and `test/mlir/read-samples.mlir`: `lex.ae` follows
   `mlir/lib/AsmParser/Lexer.cpp`, `Token.cpp` and `TokenKinds.def` (the tokens, keywords, string escapes, `{-#`/`#-}`) and
