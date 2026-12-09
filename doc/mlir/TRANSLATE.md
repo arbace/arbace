@@ -1605,7 +1605,7 @@ files of that shape, openmp-target-generic-spmd and openmp-target-spmd, would en
   stop at `CHECK: %[[IDX:.*]] = add i64 0, %[[IV]]`. The host part's output against the TARGET lines stops at
   `TARGET-LABEL: define void @omp_target_depend_iterator`.
 
-### Measured (2026-12-09T11:52Z, mlir2-Q-translate's tree on Q8's first step)
+### Measured (2026-12-09T11:47Z, mlir2-Q-translate's tree on Q8's first step)
 
 - The level: the same 712 sections and 288 files as the first step, the same rows; all 711 outputs byte for byte the same.
   `--record --judge` exited 0, 0 unclassed, 149 of 149 controls hold. llvm-as 711 of 711, FileCheck by hand 695 of 695.
