@@ -1,0 +1,265 @@
+(ns arbace.repr.mlir.ops.verify-gpu
+  "The GPU dialect's verifiers beyond D-format5's gpu.subgroup_reduce (queue 633, track D-verify; doc/mlir/VERIFY.md,
+  \"D-verify: tier 2's C++ verifiers\"): hand ports at llvmorg-23.1.5 of mlir/lib/Dialect/GPU/IR/GPUDialect.cpp's
+  verifyKnownLaunchSizeAttr and GPUDialect::verifyOperationAttribute (:407-437, on E1g's registry), AllReduceOp::verifyRegions
+  (:559-591), LaunchFuncOp::verify (:1335-1358) and verifySymbolUses (:1360-1441), ReturnOp::verify (:1968-1987), RotateOp::verify (:1513-1522),
+  BarrierOp::verify (:1528-1535), MemcpyOp::verify (:2084-2095), SubgroupMmaLoadMatrixOp::verify (:2143-2158),
+  SubgroupMmaStoreMatrixOp::verify (:2164-2179), SubgroupMmaComputeOp::verify (:2185-2206), AllocOp::verify (:2295-2311,
+  with mlir/lib/Dialect/Utils/VerificationUtils.cpp's verifyDynamicDimensionCount), DynamicSharedMemoryOp::verify
+  (:2425-2441) and SubgroupBroadcastOp::verify (:2653-2667), line by line, in the C++'s order and with its messages.
+  MMAMatrixType::verifyInvariants (:218-233) runs in the type's parse (arbace.repr.mlir.attrs.gpu, getChecked). A check the
+  forms cannot answer (no section's forms for a symbol, a layout whose strides are unknown) is skipped, never guessed.
+  Loading it registers the ports (verify-util/port!). Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-tier2]
+            [arbace.repr.mlir.ops.verify-vector]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private cpp "mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: ")
+
+(def ^:private verify-reduce-op-and-type @#'arbace.repr.mlir.ops.verify-tier2/verify-reduce-op-and-type)
+(def ^:private last-dim-unit-stride? @#'arbace.repr.mlir.ops.verify-vector/last-dim-unit-stride?)
+
+(defn- quoted "A Type streamed into a Diagnostic: quoted." ^String [t] (str "'" (c/type-text t) "'"))
+(defn- group [op ^String nm] (get (vu/operand-groups op) nm))
+(defn- region0 [op] (first (asm/op-regions op)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; GPUDialect::verifyOperationAttribute
+
+(defn- verify-known-launch-size-attr
+  ;; GPUDialect.cpp:407-417: verifyKnownLaunchSizeAttr
+  [op ^String nm v]
+  (cond (not (and (seq? v) (= 'array (first v)) (= 'i32 (second v)))) (c/op-error op (str nm " must be a dense i32 array"))
+        (not= 3 (count (c/array-values v))) (c/op-error op (str nm " must contain exactly 3 elements"))))
+
+(asm/register-op-attribute-verifier!
+ "gpu"
+ ;; GPUDialect.cpp:419-437: GPUDialect::verifyOperationAttribute
+ (fn [op ^String nm _]
+   (vu/with-aliases-resolved
+    (fn [o]
+      (let [v (c/get-attr o nm)]
+        (cond (#{"gpu.known_block_size" "gpu.known_grid_size" "gpu.known_cluster_size"} nm) (verify-known-launch-size-attr o nm v)
+              (or (not= 'unit v) (not= "gpu.container_module" nm)) nil
+              (not= "builtin.module" (asm/op-name o))
+              "expected 'gpu.container_module' attribute to be attached to 'builtin.module'")))
+    op)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; gpu.all_reduce
+
+(defn- verify-all-reduce-regions
+  ;; GPUDialect.cpp:559-591: AllReduceOp::verifyRegions (emitError: the message alone)
+  [op]
+  (let [r (region0 op) t (first (asm/op-result-types op))
+        op-name (b/enum-case (c/get-attr op "op") "gpu" "all_reduce_op")]
+    (if (not= (c/region-empty? r) (some? (c/get-attr op "op")))
+      "expected either an op attribute or a non-empty body"
+      (if-not (c/region-empty? r)
+        (let [args (c/entry-block-args r)]
+          (cond (not= 2 (count args)) "expected two region arguments"
+                (some #(not= t (second %)) args) "incorrect region argument type"
+                :else
+                (let [yields (keep (fn [blk] (let [x (last (drop 3 blk))] (when (and x (= "gpu.yield" (asm/op-name x))) x))) (rest r))]
+                  (or (some (fn [y] (cond (not= 1 (count (nth y 3))) "expected one gpu.yield operand"
+                                          (not= t (first (asm/op-operand-types y))) "incorrect gpu.yield type"))
+                            yields)
+                      (when (empty? yields) "expected gpu.yield op in region")))))
+        (when (and op-name (not (verify-reduce-op-and-type op-name t)))
+          (str "`" op-name "` reduction operation is not compatible with type " (quoted t)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; gpu.launch_func
+
+(defn- module-of "getParentOfType<ModuleOp>: the nearest builtin.module, ::implicit for the parse's top-level module." [op]
+  (or (vu/parent-of-type op "builtin.module") ::implicit))
+
+(defn- verify-launch-func
+  ;; GPUDialect.cpp:1335-1358: LaunchFuncOp::verify (without the section's forms the module is unknown: its checks skipped)
+  [op]
+  (or (when (vu/known?)
+        (let [m (module-of op)]
+          (when-not (and (not= ::implicit m) (= 'unit (c/get-attr m "gpu.container_module")))
+            (c/op-error op "expected the closest surrounding module to have the 'gpu.container_module' attribute"))))
+      (when (pos? (count (group op "clusterSizeX")))
+        (let [x (second (first (group op "clusterSizeX")))]
+          (when (or (not= x (second (first (group op "clusterSizeY")))) (not= x (second (first (group op "clusterSizeZ")))))
+            (c/op-error op "expects types of the cluster dimensions must be the same"))))
+      (when (and (pos? (count (group op "asyncDependencies"))) (pos? (count (group op "asyncObject"))))
+        (c/op-error op "cannot have both async dependencies and an explicit async object"))))
+
+(defn- symbol-table? [o] (asm/op-has-trait? (asm/op-name o) "::mlir::OpTrait::SymbolTable"))
+
+(defn- table-ops "The ops of a symbol table op's body." [t] (for [r (asm/op-regions t) blk (rest r) o (drop 3 blk)] o))
+
+(defn- lookup-in "The op named `n` among a symbol table's ops." [ops ^String n]
+  (some #(when (= n (c/get-attr % "sym_name")) %) ops))
+
+(defn- launch-func-symbol-uses
+  ;; GPUDialect.cpp:1360-1441: LaunchFuncOp::verifySymbolUses
+  [op]
+  (when (vu/known?)
+    (let [nearest (fn [o] (or (first (filter symbol-table? (cons o (vu/ancestors-of o)))) ::implicit))
+          t0 (nearest op)
+          table (if (and (not= ::implicit t0) (= "gpu.module" (asm/op-name t0)))
+                  (let [p (vu/parent-op t0)] (if p (nearest p) ::implicit))
+                  t0)
+          p (vu/parent-op op)
+          pp (when p (or (vu/parent-op p) ::implicit))
+          k (c/get-attr op "kernel")]
+      (when (and p (if (= ::implicit table) (= ::implicit pp) (identical? (vu/form-of pp) (vu/form-of table)))
+                 (seq? k) (= 'sym (first k)))
+        (let [container-name (second k) leaf (last k)
+              ops (if (= ::implicit table) (vu/symbol-table-ops p) (table-ops table))
+              container (lookup-in ops container-name)]
+          (cond
+            (nil? container) (c/op-error op (str "kernel container '" container-name "' is undefined"))
+            (= "gpu.binary" (asm/op-name container)) nil
+            (not= "gpu.module" (asm/op-name container)) (c/op-error op (str "kernel module '" container-name "' is undefined"))
+            :else
+            (let [f (lookup-in (table-ops container) leaf)
+                  ktext (c/attribute-text k)]
+              (cond
+                (nil? f) (c/op-error op (str "kernel function '" ktext "' is undefined"))
+                (not (c/fn-type? (c/get-attr f "function_type")))
+                {:message (c/op-error op (str "referenced kernel '" ktext "' is not a function"))
+                 :notes [[f "see the kernel definition here"]]}
+                (not (if (= "gpu.func" (asm/op-name f))
+                       (or (some? (c/get-attr f "kernel")) (some? (c/get-attr f "gpu.kernel")))
+                       (= 'unit (c/get-attr f "gpu.kernel"))))
+                (c/op-error op "kernel function is missing the 'gpu.kernel' attribute")
+                (not= "gpu.func" (asm/op-name f)) nil
+                :else
+                (let [ins (vec (c/fn-inputs (c/get-attr f "function_type")))
+                      actual (group op "kernelOperands")]
+                  (if (not= (count ins) (count actual))
+                    (c/op-error op (str "got " (count actual) " kernel operands but expected " (count ins)))
+                    (some (fn [i] (when (not= (second (nth actual i)) (nth ins i))
+                                    (c/op-error op (str "type of function argument " i " does not match"))))
+                          (range (count ins)))))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; rotate, barrier, memcpy, the MMA ops, alloc, dynamic_shared_memory, subgroup_broadcast
+
+(defn- verify-rotate
+  ;; GPUDialect.cpp:1513-1522: RotateOp::verify (uint32_t)
+  [op]
+  (let [u #(bit-and 0xffffffff (long (or (some-> (c/get-attr op %) c/int-value) 0)))
+        offset (u "offset") width (u "width")]
+    (when (>= offset width) (c/op-error op (str "offset must be in the range [0, " width ")")))))
+
+(defn- verify-barrier
+  ;; GPUDialect.cpp:1528-1535: BarrierOp::verify (scope's default Workgroup)
+  [op]
+  (let [scope (or (b/enum-case (c/get-attr op "scope") "gpu" "barrier_scope") "workgroup")]
+    (when (and (pos? (count (group op "named_barrier"))) (not= "workgroup" scope))
+      (c/op-error op "named barriers require workgroup scope"))))
+
+(defn- verify-memcpy
+  ;; GPUDialect.cpp:2084-2095: MemcpyOp::verify
+  [op]
+  (let [s (second (first (group op "src"))) d (second (first (group op "dst")))]
+    (when (and s d)
+      (cond (not= (vu/element-type-or-self s) (vu/element-type-or-self d)) (c/op-error op "arguments have incompatible element type")
+            (not (vu/verify-compatible-shape? s d)) (c/op-error op "arguments have incompatible shape")))))
+
+(defn- mma-operand [t] (when (and (seq? t) (= 'dialect-type (first t)) (= "mma_matrix" (nth t 2 nil))) (:operand (nth t 3))))
+(defn- mma-shape [t] (:shape (nth t 3)))
+
+(defn- verify-mma-load
+  ;; GPUDialect.cpp:2143-2158: SubgroupMmaLoadMatrixOp::verify
+  [op]
+  (let [src (first (asm/op-operand-types op)) operand (mma-operand (first (asm/op-result-types op)))]
+    (cond (not (last-dim-unit-stride? src)) "expected source memref most minor dim must have unit stride"
+          (and operand (not (#{"AOp" "BOp" "COp"} operand))) "only AOp, BOp and COp can be loaded")))
+
+(defn- verify-mma-store
+  ;; GPUDialect.cpp:2164-2179: SubgroupMmaStoreMatrixOp::verify
+  [op]
+  (let [[src dst] (asm/op-operand-types op)]
+    (cond (not (last-dim-unit-stride? dst)) "expected destination memref most minor dim must have unit stride"
+          (not= "COp" (mma-operand src)) "expected the operand matrix being stored to have 'COp' operand type")))
+
+(defn- verify-mma-compute
+  ;; GPUDialect.cpp:2185-2206: SubgroupMmaComputeOp::verify
+  [op]
+  (let [[a b cc] (take 3 (asm/op-operand-types op))]
+    (if (or (not= "AOp" (mma-operand a)) (not= "BOp" (mma-operand b)) (not= "COp" (mma-operand cc)))
+      "operands must be in the order AOp, BOp, COp"
+      (let [as (mma-shape a) bs (mma-shape b) cs (mma-shape cc)]
+        (when (or (not= (nth as 1) (nth bs 0)) (not= (nth as 0) (nth cs 0)) (not= (nth bs 1) (nth cs 1)))
+          "operand shapes do not satisfy matmul constraints")))))
+
+(defn- memref-layout "The written layout of a memref (an affine map or a strided layout), nil for the identity." [t]
+  (first (filter #(and (seq? %) (#{'affine-map 'strided} (first %))) (drop 3 t))))
+
+(defn- verify-alloc
+  ;; GPUDialect.cpp:2295-2311: AllocOp::verify, with VerificationUtils.cpp's verifyDynamicDimensionCount
+  [op]
+  (let [t (first (asm/op-result-types op))
+        expected (count (filter vu/dynamic? (c/shape t))) actual (count (group op "dynamicSizes"))]
+    (if (not= expected actual)
+      (c/op-error op (str "incorrect number of dynamic sizes, has " actual ", expected " expected))
+      (let [l (memref-layout t)
+            ;; getLayout().isIdentity() (an affine map that is the identity, or no layout); a strided layout's map has no symbol
+            ;; unless it is dynamic: its symbols are its dynamic offset and strides
+            nsym (cond (nil? l) 0
+                       (= 'affine-map (first l)) (let [[_ nd ns xs] l]
+                                                   (if (and (zero? (long ns)) (= xs (mapv #(symbol (str "d" %)) (range nd)))) 0 ns))
+                       :else (count (filter #(= '? %) (cons (nth l 2 0) (second l)))))]
+        (when (not= (long nsym) (count (group op "symbolOperands")))
+          (c/op-error op "symbol operand count does not equal memref symbol count"))))))
+
+(defn- verify-dynamic-shared-memory
+  ;; GPUDialect.cpp:2425-2441: DynamicSharedMemoryOp::verify (GPUDialect::hasWorkgroupMemoryAddressSpace :239-252)
+  [op]
+  (let [t (first (asm/op-result-types op))
+        space (first (remove #(and (seq? %) (#{'affine-map 'strided} (first %))) (drop 3 t)))]
+    ;; getParentWithTrait<SymbolTable>: the parse's module at least (mlir-opt's implicit module): never null here
+    (cond (not= "workgroup" (b/enum-case space "gpu" "address_space"))
+          (c/op-error op "address space must be address_space<workgroup>")
+          (vu/static-shape? t)
+          (c/op-error op "result memref type must be memref<?xi8, #gpu.address_space<workgroup>>"))))
+
+(defn- verify-subgroup-broadcast
+  ;; GPUDialect.cpp:2653-2667: SubgroupBroadcastOp::verify
+  [op]
+  (let [k (b/enum-case (c/get-attr op "broadcast_type") "gpu" "broadcast")
+        lane? (pos? (count (group op "lane")))]
+    (case k
+      "first_active_lane" (when lane? (c/op-error op "lane can only be specified for `specific_lane` broadcast"))
+      "specific_lane" (when-not lane? (c/op-error op "lane must be specified for `specific_lane` broadcast"))
+      nil)))
+
+(defn- verify-return
+  ;; GPUDialect.cpp:1968-1987: ReturnOp::verify (its parent gpu.func; skipped without the section's forms)
+  [op]
+  (when-let [f (vu/parent-of-type op "gpu.func")]
+    (let [t (c/get-attr f "function_type") outs (when (c/fn-type? t) (vec (c/fn-results t))) ts (vec (asm/op-operand-types op))]
+      (when outs
+        (if (not= (count outs) (count ts))
+          {:message (c/op-error op (str "expected " (count outs) " result operands")) :notes [[f "return type declared here"]]}
+          (some (fn [i] (when (not= (nth outs i) (nth ts i))
+                          (c/op-error op (str "unexpected type `" (c/type-text (nth ts i)) "' for operand #" i))))
+                (range (count outs))))))))
+
+(defn- reg [nm k f lines] (vu/port! nm {k f :cpp [(str cpp lines)] :by "D-verify"}))
+
+(reg "gpu.all_reduce" :verify-regions verify-all-reduce-regions "AllReduceOp::verifyRegions (:559-591)")
+(reg "gpu.launch_func" :verify verify-launch-func "LaunchFuncOp::verify (:1335-1358)")
+(reg "gpu.launch_func" :verify-symbol-uses launch-func-symbol-uses "LaunchFuncOp::verifySymbolUses (:1360-1441)")
+(reg "gpu.return" :verify verify-return "ReturnOp::verify (:1968-1987)")
+(reg "gpu.rotate" :verify verify-rotate "RotateOp::verify (:1513-1522)")
+(reg "gpu.barrier" :verify verify-barrier "BarrierOp::verify (:1528-1535)")
+(reg "gpu.memcpy" :verify verify-memcpy "MemcpyOp::verify (:2084-2095)")
+(reg "gpu.subgroup_mma_load_matrix" :verify verify-mma-load "SubgroupMmaLoadMatrixOp::verify (:2143-2158)")
+(reg "gpu.subgroup_mma_store_matrix" :verify verify-mma-store "SubgroupMmaStoreMatrixOp::verify (:2164-2179)")
+(reg "gpu.subgroup_mma_compute" :verify verify-mma-compute "SubgroupMmaComputeOp::verify (:2185-2206)")
+(reg "gpu.alloc" :verify verify-alloc "AllocOp::verify (:2295-2311)")
+(reg "gpu.dynamic_shared_memory" :verify verify-dynamic-shared-memory "DynamicSharedMemoryOp::verify (:2425-2441)")
+(reg "gpu.subgroup_broadcast" :verify verify-subgroup-broadcast "SubgroupBroadcastOp::verify (:2653-2667)")
