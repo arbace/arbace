@@ -6,8 +6,9 @@
   LLVM-exception.
 
   (run argv opts): argv without the program's name; opts {:stdin String-or-bytes, :env {\"FILECHECK_OPTS\" ...},
-  :cwd path, :argv0 name}, :argv0 the program name the messages quote (default \"FileCheck\"). Returns {:exit :stdout
-  :stderr}; never exits. Files are bytes: a String :stdin is taken as UTF-8, and :stdout and :stderr are decoded as
+  :cwd path, :argv0 name, :files {name String-or-bytes}}, :argv0 the program name the messages quote (default \"FileCheck\"),
+  :files the files the run opens from memory instead of the disk, by the name argv gives (a judge's check text: the
+  section of a split test, arbace.mlir.diag.check). Returns {:exit :stdout :stderr}; never exits. Files are bytes: a String :stdin is taken as UTF-8, and :stdout and :stderr are decoded as
   UTF-8 (run-bytes keeps them as byte strings, one char per byte)."
   (:require [arbace.filecheck.core :as core]
             [arbace.filecheck.sm :as sm :refer [w with-color]]
@@ -303,11 +304,19 @@
 (defn- l1 ^String [^String s] (when s (String. (.getBytes s StandardCharsets/UTF_8) StandardCharsets/ISO_8859_1)))
 (defn- bytes-of ^bytes [x] (if (string? x) (.getBytes ^String x StandardCharsets/UTF_8) (or x (byte-array 0))))
 
+(def ^:private ^:dynamic *files*
+  "run's :files, their names and texts as byte strings (one char per byte)."
+  {})
+
 (defn- read-file-or-stdin
-  "MemoryBuffer::getFileOrSTDIN: [name text] or [nil error-message]."
+  "MemoryBuffer::getFileOrSTDIN: [name text] or [nil error-message]; a name of *files* opened from memory."
   [^String name cwd stdin]
-  (if (= name "-")
+  (cond
+    (= name "-")
     (let [s @stdin] (vreset! stdin "") ["<stdin>" s])
+    (contains? *files* name)
+    [name (get *files* name)]
+    :else
     (let [f (let [f (java.io.File. (utf8 name))] (if (or (.isAbsolute f) (nil? cwd)) f (java.io.File. (str cwd) (utf8 name))))]
       (cond
         (not (.exists f)) [nil "No such file or directory"]
@@ -390,7 +399,8 @@
   (let [errs (sm/ostream true) outs (sm/ostream true)
         stdin (volatile! (latin1 (bytes-of (:stdin opts))))
         code (try
-               (main* (l1 (or (:argv0 opts) "FileCheck")) (mapv l1 argv) (l1 (get (:env opts) "FILECHECK_OPTS")) (:cwd opts) stdin errs outs)
+               (binding [*files* (into {} (map (fn [[k v]] [(l1 k) (latin1 (bytes-of v))])) (:files opts))]
+               (main* (l1 (or (:argv0 opts) "FileCheck")) (mapv l1 argv) (l1 (get (:env opts) "FILECHECK_OPTS")) (:cwd opts) stdin errs outs))
                (catch arbace.lang.ExceptionInfo e
                  (let [d (ex-data e)]
                    (cond

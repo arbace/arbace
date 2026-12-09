@@ -2215,6 +2215,12 @@ covers what.
   `mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOps.td` and `mlir/test/lib/Dialect/Test/TestOps.td`; the messages are the LLVM Project's
   text and the cases' sections the pinned `mlir/test`'s, all from `llvm-project-23.1.5.src.tar.xz`, under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
+  Since queue 633 M's tier 2 (doc/mlir/VERIFY.md, 633-M26) also `arbace/repr/mlir/ops/verify_smt.ae` (`arbace.repr.mlir.ops.verify-smt`:
+  the `verify()` of EqOp and DistinctOp, `mlir/lib/Dialect/SMT/IR/SMTOps.cpp`), its lines in `arbace/mlir/verify.ae` (the getVisibility
+  overrides of `mlir/include/mlir/Dialect/WasmSSA/IR/WasmSSAOps.td`, the traits and region constraints
+  `mlir/lib/Target/IRDLToCpp/IRDLToCpp.cpp` generates, `BlockTensorDescAttr::hasDefaultsOnly` of
+  `mlir/lib/Dialect/XeGPU/IR/XeGPUDialect.cpp`) and in `arbace/repr/mlir.ae` (`mlir/lib/IR/AsmPrinter.cpp`'s verifyOpAndAdjustFlags
+  rule), and the messages of `test/mlir/verify_unit.ae`'s tier-2 cases: the same source and license; written by hand.
 - `arbace/repr/mlir/ops/scf.ae`, `affine.ae`, `linalg.ae` and `build.ae` (`arbace.repr.mlir.ops.scf`, `.affine`, `.linalg`,
   `.build`: MLIR's custom syntax, queue 633 track E2, ML4, doc/mlir/OPS-E2.md), the SSA-id mode of `arbace/repr/mlir/affine.ae`,
   `test/mlir/ops_e2.ae`, `test/mlir/controls-ops-e2.edn`, `test/mlir/linalg_named.ae` and the generated

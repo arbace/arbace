@@ -9,6 +9,7 @@
   (test/mlir/verify_unit.ae). The negative controls (one case's expected diagnostics judged against another's emitted ones)
   must fail."
   (:require [arbace.mlir.diag :as d]
+            [arbace.mlir.diag.check :as dc]
             [arbace.filecheck :as fc]
             [arbace.repr.mlir :as m]))
 
@@ -160,6 +161,26 @@
           (not (and (:ok rb) (= 1 (:expected rb)))) (conj (str "second: " (pr-str rb)))
           (:ok (jb [])) (conj "control: the second with nothing emitted passes")))]]))
 
+(defn- handler-run-checks
+  "arbace.mlir.diag.check's runs that check the -verify-diagnostics handler's own output (queue 633 M6): `not mlir-opt ...
+  -verify-diagnostics 2>&1 | FileCheck ARGS` found (a run without `not` is not one), its prefixes, a section's check lines, and
+  a section's check text with its lines kept at their numbers."
+  []
+  (let [t1 "// RUN: not mlir-opt %s -split-input-file -verify-diagnostics 2>&1 | FileCheck %s\n"
+        t2 "// RUN: mlir-opt %s -verify-diagnostics -o - 2>&1 | FileCheck %s\n"
+        t3 (str "// RUN: not mlir-opt %s \\\n// RUN:   -verify-diagnostics 2>&1 | FileCheck %s --check-prefix=X --check-prefixes Y,Z\n"
+                "// X-NEXT: a\n")
+        a3 (dc/handler-filecheck t3)]
+    [["handler-run"
+      (cond-> []
+        (not= ["%s"] (dc/handler-filecheck t1)) (conj (str "t1: " (pr-str (dc/handler-filecheck t1))))
+        (dc/handler-filecheck t2) (conj "t2: a run without `not` taken")
+        (not= ["X" "Y" "Z"] (dc/check-prefixes a3)) (conj (str "t3's prefixes: " (pr-str (dc/check-prefixes a3))))
+        (not= ["CHECK"] (dc/check-prefixes ["%s"])) (conj "the default prefix is not CHECK")
+        (not (dc/check-lines? t3 0 (count t3) ["X"])) (conj "t3: X-NEXT: not seen")
+        (dc/check-lines? t3 0 (count t3) ["CHECK"]) (conj "t3: a CHECK line seen")
+        (not= "\n\nc\nd" (dc/section-check-text "a\nb\nc\nd" 4 7)) (conj "the check text's lines moved"))]]))
+
 (defn- own-test
   "One of MLIR's tests of the verifier: the file read, the diagnostics its run emits given by hand (none: the parse of each
   section before the error is not the point), the output checked by the file's own CHECK lines."
@@ -179,6 +200,7 @@
 (defn main []
   (let [results (concat (map check-case cases)
                         (section-checks)
+                        (handler-run-checks)
                         [(own-test "IR/diagnostic-handler-verify-regex.mlir"
                                    ;; the third section: func.return's verifier (ported elsewhere), its diagnostic given here
                                    [{:severity :error :line 15 :col 3
