@@ -49,6 +49,8 @@
    "omp.target_data" [:device :if_expr :map_vars :map_iterated :use_device_addr_vars :use_device_ptr_vars]
    "omp.declare_mapper.info" [:map_vars :map_iterated]
    "omp.cancel" [:if_expr]
+   "omp.allocate_dir" [:varList :allocator]
+   "omp.allocate_free" [:varList :allocator]
    "omp.target_enter_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
    "omp.target_exit_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
    "omp.target_update" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]})
@@ -2494,6 +2496,84 @@
   #{"omp.yield" "omp.terminator" "omp.declare_mapper" "omp.declare_mapper.info" "omp.declare_reduction" "omp.critical.declare"
     "omp.map.info" "omp.map.bounds" "omp.private" "omp.affinity_entry" "omp.iterator" "omp.new_cli" "omp.declare_simd"})
 
+(defn- defining-op
+  "Value::getDefiningOp: the op of the converted function whose results hold the MLIR value (nil for a block argument)."
+  [v]
+  (some (fn [o] (when (some #(= v %) (l/op-results o)) o)) (region-ops (first (l/op-regions (func-op))))))
+
+(defn- alloc-type-to-inspect
+  "convertAllocateDirOp's type: a pointer's global's type when the pointer is a global's address (getBaseValueForTypeLookup
+  through addrspacecasts, getGlobalOpFromValue: an llvm.mlir.addressof of an llvm.mlir.global, through one addrspacecast),
+  else the variable's type."
+  [v t]
+  (if-not (ir/ptr-type? t)
+    t
+    (let [cast-src (fn [v] (let [d (defining-op v)] (when (and d (= "llvm.addrspacecast" (l/op-name d))) (first (l/op-operands d)))))
+          base (loop [v v] (if-let [s (cast-src v)] (recur s) v))
+          d (defining-op base)
+          d (if (and d (= "llvm.addrspacecast" (l/op-name d))) (defining-op (first (l/op-operands d))) d)
+          g (when (and d (= "llvm.mlir.addressof" (l/op-name d)))
+              (let [nm (l/attr d :global_name) nm (if (seq? nm) (second nm) nm)]
+                (some #(when (= (str nm) (str (l/attr % :sym_name))) %) (:ops @l/*m*))))]
+      (if (and g (= "llvm.mlir.global" (l/op-name g))) (l/ltype (l/attr g :global_type)) t))))
+
+(defn- allocate-allocator
+  "The allocator of omp.allocate_dir and omp.allocate_free as a pointer: an integer by inttoptr, a pointer cast to ptr
+  (CreatePointerBitCastOrAddrSpaceCast), null without one."
+  [s]
+  (if-let [a (first (:allocator s))]
+    (let [lv (l/value-of a)]
+      (cond (ir/int-width (:t lv)) (l/cast! 'inttoptr lv 'ptr)
+            (ir/ptr-type? (:t lv)) (l/cast! 'addrspacecast lv 'ptr)
+            :else lv))
+    (ir/c-null 'ptr)))
+
+(defn- convert-allocate-dir!
+  "convertAllocateDirOp: per variable the size of its type (a global's for its address; an array's element count times its
+  element's size, else the store size) rounded up to the alignment (the align clause, else the type's ABI alignment) by an
+  nuw add, a udiv and an nuw mul, then __kmpc_aligned_alloc (with the clause) or __kmpc_alloc (createOMPAlignedAlloc,
+  createOMPAlloc) named .void.addr after the platform's separator; each call recorded for its variable."
+  [f]
+  (let [s (segs f)
+        align (some-> (l/attr f :align) l/int-value long)
+        allocator (allocate-allocator s)
+        i64 #(ir/c-int 'i64 %)]
+    (doseq [v (:varList s)]
+      (let [t (alloc-type-to-inspect v (:t (l/value-of v)))
+            size (if (ir/array-type? t)
+                   (loop [cnt (i64 1) t t]
+                     (if (ir/array-type? t)
+                       (recur (ompb/bin! 'mul cnt (i64 (ir/elem-count t)) nil []) (ir/elem-type t))
+                       (ompb/bin! 'mul cnt (i64 (quot (long (ir/size-in-bits t)) 8)) nil [])))
+                   (i64 (ir/store-size t)))
+            a (long (or align (ir/abi-align t)))
+            size (ompb/bin! 'add size (i64 (dec a)) nil [:nuw])
+            size (ompb/bin! 'udiv size (i64 a) nil [])
+            size (ompb/bin! 'mul size (i64 a) nil [:nuw])
+            nm (ompb/platform-name [".void.addr"])
+            call (cfg/with-guard
+                   (let [ident (ompb/ident-here!)
+                         tid (ompb/thread-id! ident)]
+                     (if align
+                       (ompb/runtime-call! "__kmpc_aligned_alloc" [tid (i64 align) size allocator] nm)
+                       (ompb/runtime-call! "__kmpc_alloc" [tid size allocator] nm))))]
+        (swap! l/*m* assoc-in [:omp-allocated [(:name @l/*fn*) v]] call)))))
+
+(defn- convert-allocate-free!
+  "convertAllocateFreeOp: __kmpc_free(thread id, the variable's allocation, the allocator) per variable in reverse
+  (createOMPFree)."
+  [f]
+  (let [s (segs f)
+        allocator (allocate-allocator s)]
+    ;; the :omp broken rule's allocate case: the variables freed in their allocation order
+    (doseq [v (if (ir/*broken* :omp) (:varList s) (reverse (:varList s)))]
+      (let [p (or (get-in @l/*m* [:omp-allocated [(:name @l/*fn*) v]])
+                  (fail "omp.allocate_free: no allocation recorded"))]
+        (cfg/with-guard
+          (let [ident (ompb/ident-here!)
+                tid (ompb/thread-id! ident)]
+            (ompb/runtime-call! "__kmpc_free" [tid p allocator] "")))))))
+
 (defn convert-op!
   "OpenMPDialectLLVMIRTranslationInterface::convertOperation: barrier, taskyield, flush, taskwait and parallel (stage O2), the
   ops that translate to nothing; the rest not ported (O3-O6). At the module's level (no insertion point) only the latter."
@@ -2510,6 +2590,8 @@
       (binding [*omp-parents* (conj *omp-parents* nm)]
        (case nm
         "omp.barrier" (cfg/restore-ip! (ompb/create-barrier! :barrier false true))
+        "omp.allocate_dir" (convert-allocate-dir! f)
+        "omp.allocate_free" (convert-allocate-free! f)
         ;; convertOmpCancel and convertOmpCancellationPoint
         "omp.cancel" (let [dk (cancel-directive (l/enum-str (l/attr f :cancel_directive)))
                            c (first (:if_expr (segs f)))]
