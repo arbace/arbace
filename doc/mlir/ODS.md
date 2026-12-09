@@ -562,10 +562,20 @@ The verifiers (633-L13-1):
   - That test is unsupported upstream unless the examples are built (`test/Examples/lit.local.cfg`).
   - The port keeps the C++: the row's verdict is MLIR's own (DECISION 633-L13-3).
 
-Known gap: `arbace.mlir.verify-ods`' type constraints are `mlir/preds.edn`'s translations, made over `mlir/ods.edn` alone.
-Under `transform-opt-ch3` the ODS check of `transform.structured.match ... -> !transform.my.call_op_interface` reports "result
-#0 must be TransformHandleTypeInterface instance", where MLIR accepts. No tier-2 row is affected (Ch3's `ops.mlir` and
-`sequence.mlir` have no diag row). See DECISION 633-L13-4.
+`arbace.mlir.verify-ods`' class tests (633-L13-4):
+
+- Its type constraints are `mlir/preds.edn`'s translations, made over `mlir/ods.edn` alone. An interface's class test lists
+  the implementers `mlir/ods.edn` has.
+- Under a tool, `use-expr` and the storage types' test build their own tests:
+  - `arbace.mlir.preds/retranslate-leaves` translates the table's translator leaves again over the tool's `:merged` table,
+    as `build-table` translates them. Hand leaves and refused ones stay as the table has them.
+  - The context is the one `format.ae`'s `interface-isa` uses. The context, the index and each use's expression are kept in
+    the tool's `:memo`.
+- Without a tool, mlir-opt's code runs unchanged: the check of `*tool*` comes first.
+- So `transform.structured.match ... -> !transform.my.call_op_interface` verifies under `transform-opt-ch3`, as MLIR's
+  generated verifier's `llvm::isa<TransformHandleTypeInterface>` accepts it. Over `mlir/ods.edn` alone, it reported "result
+  #0 must be TransformHandleTypeInterface instance".
+
 
 ### Its check
 
@@ -576,16 +586,19 @@ Under `transform-opt-ch3` the ODS check of `transform.structured.match ... -> !t
   - Ch3's type read where `TransformHandleTypeInterface` is required;
   - three canonical prints of the ports;
   - eight of MLIR's messages, each at MLIR's line and column;
-  - five verifications of Ch4's op, its four messages at the op's name, and one that verifies.
-- Its negative controls must not pass. There are fifteen:
+  - five verifications of Ch4's op, its four messages at the op's name, and one that verifies;
+  - Ch3's type as `transform.structured.match`'s result, verified clean (633-L13-4).
+- Its negative controls must not pass. There are sixteen:
   - Six read a file under another tool's registry: Ch7's `struct-opt.mlir` under `toyc-ch6` ("custom op 'toy.struct_constant'
     is unknown") and under mlir-opt ("Dialect `toy' not found"), and transform Ch2's, Ch3's and Ch4's files under another
     chapter or under mlir-opt.
-  - Nine take one port away:
+  - Ten take one port away:
     - the struct type hook, `toy.func`, `toy.mul` and `toy.constant`;
     - Ch3's type definition;
     - Ch3's definition for the format check, so its message case fails;
     - the interface tests made over `mlir/ods.edn` alone, so the `apply_cse` case fails;
+    - verify-ods' class tests made over `mlir/ods.edn` alone, so the `structured.match` case fails with "must be
+      TransformHandleTypeInterface instance";
     - Ch4's verifier, twice, so its pairing and non-match cases fail.
 
 ### Measures (2026-12-09)
@@ -634,3 +647,32 @@ Under `transform-opt-ch3` the ODS check of `transform.structured.match ... -> !t
   - `diag test`: 108 of 108;
   - `roundtrip`: core tier 8,807 pass, 2 empty-entry-block, 534 expects-errors; conversion 784 of 785; samples 10 of 10;
   - `diag check --verify expects valid`: expects 2,265 pass, 0 fail, 458 left; valid 4,707 of 4,707.
+
+### MLIR's own rejection: `Examples/transform/Ch4/multiple.mlir#0` (DECISION 633-L13-3 (a))
+
+- Tier 2 is measured, not recorded, so this row has no class file. It is noted here instead, as one of MLIR's own
+  mismatches.
+- The pin's `HasOperandSatisfyingOp::verify` (`mlir/examples/transform/Ch4/lib/MyExtension.cpp:169-190`) requires
+  `getNumOperands() == getNumResults() - 1` of the terminator (`:177-181`).
+- It then walks `llvm::enumerate(terminator operand types, result types)` (`:182-190`), which pairs operand #i with result
+  #i. Operand #0 (`!transform.any_op`, the matched producer) meets result #0 (`!transform.param<i32>`, the position).
+- `multiple.mlir:107`'s matcher yields one handle for the results `(!transform.param<i32>, !transform.any_op)`, so MLIR
+  rejects its own test. With the length check above, the ranges differ in length: an assertions build stops on
+  `enumerate`'s assertion, and a release build reports "expects terminator operand #0 and result #1 to implement the same
+  transform interface" at `:107:21`.
+- `STLExtras.h` is not in the local pin, so its `zip_enumerator` and length assertion are read from memory. Both readings
+  reject the test.
+- The port stays faithful, because MLIR's ports do (decision (a)). Pairing operand #i with result #(i+1), as the message
+  says, was not chosen: it would not be MLIR's verifier.
+
+### 633-L13-4's measures (2026-12-09, after mlir2-1208 `6f199686f` merged)
+
+- `bin/repr-mlir verify-ods check` was run twice at the merge `25396a764` (without 633-L13-4) and twice with 633-L13-4,
+  alternating (15:01-15:08Z).
+  - All four runs give the results of the record (`6f199686f`'s `test/mlir/verify-ods-results.edn`) byte for byte, with no
+    false positive.
+  - Wall time: 95.35 and 93.97 s at the merge, 95.20 and 92.47 s with 633-L13-4. The means are 94.66 s and 93.84 s (-0.9%).
+  - Without a tool, mlir-opt's code is what runs.
+- `bin/repr-mlir tools-test`: 49 ok, rc 0, with the new verification and its control. The control fails with "'transform.structured.match' op result #0
+  must be TransformHandleTypeInterface instance, but got '!transform.my.call_op_interface'".
+  - With `verify_ods.ae` at the merge, the new case fails: the check catches the gap.

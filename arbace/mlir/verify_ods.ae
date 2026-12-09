@@ -56,10 +56,35 @@
 (defn- constraint [k] (asm/constraint k))
 (def ^:private core-dialect? (set pr/table-dialects))
 
+;; Under a tool (asm/*tool*, queue 633, L13; doc/mlir/ODS.md) the table's translator leaves are translated again over
+;; mlir/ods.edn with the chapter's definitions (the tool's :merged table, arbace.mlir.preds/retranslate-leaves), so a core
+;; interface's class test takes the chapter's implementers (transform-opt-ch3's !transform.my.call_op_interface, a
+;; TransformHandleTypeInterface), as the generated verifier's llvm::isa does; the context is format.ae's, both kept in the
+;; tool's :memo
+(defn- tool-ctx [t]
+  (let [^java.util.concurrent.ConcurrentHashMap memo (:memo t)]
+    (or (.get memo :arbace.repr.mlir.format/preds-ctx)
+        (let [x (pr/ods-context @(:merged t))] (.put memo :arbace.repr.mlir.format/preds-ctx x) x))))
+
+(defn- tool-use-expr [t ods-op role nm c]
+  (let [^java.util.concurrent.ConcurrentHashMap memo (:memo t)
+        k [::use (:name ods-op) role nm (if (= :trait role) (:def c) (:key c))]]
+    (or (.get memo k)
+        (let [ctx (tool-ctx t)
+              idx (or (.get memo ::preds-index)
+                      (let [x (pr/retranslate-leaves ctx @preds-index)] (.put memo ::preds-index x) x))
+              u {:role role :owner (:name ods-op) :name nm :dialect (:dialect ods-op) :trait (when (= :trait role) c)}
+              env (pr/use-env (when (not= :trait role) c) u ods-op constraint)
+              r (try (pr/use-expr ctx idx (:predicate c) env (:name ods-op))
+                     (catch Exception e {:refused :translate :why (str (.getMessage e))}))]
+          (.put memo k r)
+          r))))
+
 (defn use-expr
   "The Arbace predicate of one use of a constraint (`role` :operand, :result, :attribute, :property, :region, :successor or
   :trait; `c` the constraint, or the trait entry), composed from the table: {:arbace F} or a refusal {:refused :why}."
   [ods-op role nm c]
+  (if-let [t asm/*tool*] (tool-use-expr t ods-op role nm c)
   (let [k [(:name ods-op) role nm (if (= :trait role) (:def c) (:key c))]]
     (or (.get ^java.util.concurrent.ConcurrentHashMap expr-cache k)
         (let [u {:role role :owner (:name ods-op) :name nm :dialect (:dialect ods-op) :trait (when (= :trait role) c)}
@@ -68,7 +93,7 @@
               r (try (pr/use-expr @ods-ctx @preds-index tree env (:name ods-op))
                      (catch Exception e {:refused :translate :why (str (.getMessage e))}))]
           (.put ^java.util.concurrent.ConcurrentHashMap expr-cache k r)
-          r))))
+          r)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; The op form
@@ -261,6 +286,15 @@
 
 (defonce ^:private storage-tests (java.util.concurrent.ConcurrentHashMap.))
 
+;; under a tool its class test over the tool's context, as tool-use-expr's (queue 633, L13)
+(defn- tool-storage-test [t ^String st]
+  (let [^java.util.concurrent.ConcurrentHashMap memo (:memo t)
+        k [::storage st]]
+    (or (.get memo k)
+        (let [r (try (first (pr/class-test (tool-ctx t) st 'self)) (catch Exception _ ::unknown))]
+          (.put memo k r)
+          r))))
+
 (defn- storage-test
   "The Arbace test of `isa<STORAGE>(self)` for a constraint's storage type, or ::any (Attribute, or none given), or
   ::unknown (a class the table's class-test does not know)."
@@ -269,10 +303,11 @@
         st (if (.startsWith st "::") (subs st 2) st)]
     (if (or (= "" st) (= "mlir::Attribute" st))
       ::any
+      (if-let [t asm/*tool*] (tool-storage-test t st)
       (or (.get ^java.util.concurrent.ConcurrentHashMap storage-tests st)
           (let [r (try (first (pr/class-test @ods-ctx st 'self)) (catch Exception _ ::unknown))]
             (.put ^java.util.concurrent.ConcurrentHashMap storage-tests st r)
-            r)))))
+            r))))))
 
 (defn- opaque-in?
   "Whether the form holds an opaque dialect type or attribute (a body the reader keeps as text: its class and element type
