@@ -868,15 +868,36 @@ pass to a non-pass, each MLIR's own error at its place:
   `Dialect/SCF/invalid.mlir#38`, `#64`; `Dialect/Tensor/invalid.mlir#51`; `Dialect/Vector/invalid.mlir#58`, `#210`, `#231`, `#233`,
   `#234`; `IR/invalid-builtin-types.mlir#21`; `IR/invalid-ops.mlir#6`, `#12`; `IR/invalid.mlir#0`, `#17`, `#18`, `#20`, `#23`, `#27`,
   `#28`, `#29`, `#30`, `#42`, `#64`, `#70`; `IR/token-type.mlir#11`; `IR/traits.mlir#73`.
-- `IR/invalid.mlir#7`, pass -> fail, class `:canonical-invalid`: MLIR's printer leaves out the entry block's header
-  (OperationPrinter::printRegion), so the canonical print's `cf.br ^bb0` names a block the print does not define; the reader
-  rejects it (`reference to an undefined block`, popSSANameScope, Parser.cpp:992-1022), as `mlir-opt | mlir-opt` does.
+- `IR/invalid.mlir#7`, pass -> fail, class `:canonical-invalid`: MLIR's printer leaves out the entry block's header, so the
+  canonical print's branch back to the entry block names a block the print does not define (the evidence below).
 - `samples/read-samples.mlir#9`, pass -> error, class `:rejected-by-mlir`: `%a` and `%b` are undeclared (finalize, Parser.cpp:914-930),
   as mlir-opt rejects it in the user's oracle record.
 - `IR/print-unsafe-null-operand.mlir#0`, pass -> fail, class `:rejected-by-mlir`: under its RUN line's
   `-mlir-very-unsafe-disable-verifier-on-parsing` the op holds a null operand (addDefinition replaces the forward reference before the
   op exists, Parser.cpp:1052-1056), which MLIR prints as `<<NULL VALUE>>`; the generic print resolves the operands after the regions
   (Parser.cpp:1519), where the region's `%c` is out of scope: an undeclared use, in mlir-opt as in the reader.
+
+`IR/invalid.mlir#7`'s evidence. The section, `mlir/test/IR/invalid.mlir:60-66` at the pin, is `func.func
+@block_first_has_predecessor` whose body is `^bb42: cf.br ^bb43` then `^bb43: cf.br ^bb42`: its entry block has a label and a
+predecessor. MLIR's parser reads it (parseBlock takes a label on the region's first block, `mlir/lib/AsmParser/Parser.cpp:2404-2412`);
+the error the section expects, `entry block of region may not have predecessors` at 3:1, is the verifier's, after the parse (the user's
+records `test/mlir/oracle-results.edn` and `oracle-canonical-results.edn`: `:expected-error` at 3:1). Printed, func.func's body goes
+through `printRegion(body, /*printEntryBlockArgs=*/false, /*printBlockTerminators=*/true)`
+(`mlir/lib/Interfaces/FunctionImplementation.cpp:195-200`), and OperationPrinter::printRegion
+(`mlir/lib/IR/AsmPrinter.cpp:3946-3974`) prints the entry block's header only when `shouldAlwaysPrintBlockHeader`, `(printEmptyBlock &&
+entryBlock->empty()) || (printEntryBlockArgs && entryBlock->getNumArguments() != 0)` (:3966-3968), false here (the entry block holds
+`cf.br`, and printEntryBlockArgs is false), so `print(entryBlock, false, ...)` (:3969; the label is printed only under printBlockArgs,
+:3849-3865) drops `^bb42:` while the second block's `cf.br` still names the entry block (SSANameState numbers every block of the region,
+:1667-1683: `^bb0` for the entry block). The print, read again, leaves that name a forward reference no block defines:
+popSSANameScope's `reference to an undefined block` (`mlir/lib/AsmParser/Parser.cpp:992-1008`, the error at :1008). Ours prints the same
+structure: `func.func @block_first_has_predecessor() {` / `  cf.br ^bb43` / `^bb43:` / `  cf.br ^bb42` / `}`, the entry block's
+header left out by the port of the same rule, and the reader stops at 4:9, `reference to an undefined block`. The texts differ only in
+the block names and the comment: our forms keep the source's names (`^bb43`, `^bb42`) where SSANameState renumbers (`^bb1`, `^bb0`)
+and print(Block *) adds `// pred: ^bb0` (:3873-3875); mlir-opt's print, `  cf.br ^bb1` / `^bb1:  // pred: ^bb0` / `  cf.br ^bb0`,
+read again by `mlir-opt` fails at the same place, line 4 column 9 (`^bb0` in `  cf.br ^bb0`), with the same message. That `mlir-opt |
+mlir-opt` result is derived from the pin's source: no mlir-opt here, and mlir-opt prints this IR only with its parse-time verifier off
+(`-mlir-very-unsafe-disable-verifier-on-parsing`), since the verifier rejects it. The cause is `:empty-entry-block`'s, printRegion's
+elided entry header; the row stays in `:canonical-invalid` until the coordinator's proposal to main (2026-12-09) is decided.
 
 `:rejected-by-mlir` (test/mlir/divergences-read.edn) is n/a by the user's ruling 633-D25 (a) (2026-12-09), as the bytecode level's
 `:rejected-by-both`, which holds the same two sections.
@@ -885,8 +906,8 @@ Each of the 30 rows' first error is MLIR's at its place: the diag check (with K'
 the read stage, its first error matched at its line with its text, every expected diagnostic emitted (Vector#234 at the resolve
 stage: the 'dest' constraint first, below). One row's reason is not MLIR's first error: `Dialect/Vector/invalid.mlir#234`'s round trip
 reads without K's parse-time hook (the read level has none: DECISION 633-M10 keeps K's checks outside the reader), so its reason is
-the use's error (2090:28) where mlir-opt's first is the 'dest' constraint (2090:3); n/a either way, and the decision is the coordinator's
-(below, "What is left").
+the use's error (2090:28) where mlir-opt's first is the 'dest' constraint (2090:3); n/a either way. The coordinator decided (2026-12-09) to leave the read level without K's hook: the round trip's
+reason for this row stays the use's error, the diag check's and the oracle judges' (which read with the hook) mlir-opt's 'dest'.
 
 `test/mlir/oracle-bytecode-results.edn` (L's record, announced): 99 `:rejected` rows (33 sections at bc-default, bc-v0 and bc-v5)
 change their reason alone, their status and mlir-opt's part unchanged: 87 name the same place and message as before with "our reader
@@ -1056,9 +1077,9 @@ the same alias look-through in E1j's spirv.Variable, Load and Store.
 
 After P9: the reader resolves the SSA names as OperationParser does (doc "P9"), 30 expects sections now rejected by the reader with
 MLIR's own error and 3 more rows non-passes by MLIR's own rules, `:rejected-by-mlir` n/a by the user's 633-D25 (a). Open, the
-coordinator's: `IR/invalid.mlir#7` sits in `:canonical-invalid` (deferred) though its cause is MLIR's printer, printRegion's elided
-entry header (the same as `:empty-entry-block`'s, n/a by 633-D20 (a) (3)), so it could join a by-design or n/a class; the round trip's
-read has no K parse-time hook (633-M10), so `Dialect/Vector/invalid.mlir#234`'s round-trip reason is the use's error where mlir-opt's
-first is the 'dest' constraint (n/a either way; installing the hook in the read level would also move Arith#36, LLVMIR#124,
-Vector#161 and #162 to `:expects-errors`). Others': D's format engine for tier 2's 4 sections above; L's record for
+user's: `IR/invalid.mlir#7` sits in `:canonical-invalid` (deferred) though its cause is MLIR's printer, printRegion's elided entry
+header (the same as `:empty-entry-block`'s, n/a by 633-D20 (a) (3)); the coordinator proposes it to main as n/a with that class's
+reason (2026-12-09; the evidence in "What moved"). Decided by the coordinator (2026-12-09): the read level stays without K's
+parse-time hook, so `Dialect/Vector/invalid.mlir#234`'s round-trip reason stays the use's error where mlir-opt's first is the 'dest'
+constraint (n/a either way); the unit harnesses' names off accepted, a binding scoped to each harness's `main`, never a default. Others': D's format engine for tier 2's 4 sections above; L's record for
 `IR/print-unsafe-null-operand.mlir#0`'s core-tier bytecode reason (L11's wording).
