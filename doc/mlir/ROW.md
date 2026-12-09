@@ -137,7 +137,7 @@ user, 2026-12-09".
 | `divergences-eval.edn` | eval, AOT | `:pipeline-representation`, `:transform-not-preserving`, `:undefined-contents` | `:unread-custom`, `:unread-error`, `:target-intrinsics` | |
 | `divergences-synth.edn` | eval, AOT | `:pin-contradiction` (S2's, no row) | `:mliri-bug` (kind `:mliri-bug`, mapped), `:unread` | |
 | `divergences-synth-aot.edn` | AOT | (none: the AOT rows take eval's classes) | | |
-| `divergences-runner.edn` | eval | `:object-file`, `:math-approximation`, `:math-expansion` | `:mliri-op`, `:mliri-runtime-function` | `:asserts` (D633-13 (a)) |
+| `divergences-runner.edn` | eval | `:math-approximation`, `:math-expansion` (`:object-file` closed by 633-D26 (a)) | `:mliri-op`, `:mliri-runtime-function` | `:asserts` (D633-13 (a)) |
 | `divergences-bytecode-rejected.edn` (the row's, DECISION 633-D16) | print | `:rejected-by-both` | | |
 | `divergences-eval-aot.edn` | AOT | (none: the AOT rows take eval's classes) | | |
 | `divergences-print.edn` | print | (none: `:unverified-ir` closed by P5) | `:bytecode`, `:custom-cpp`, `:custom-directive`, `:format-refusal`, `:op-unknown`, `:dialect-attr-type`, `:defaults`, `:irdl-dynamic`, `:options`, `:byte-tools` | `:pass-pipeline`, `:tool-cli`, `:other-tools` (D633-13 (a)) |
