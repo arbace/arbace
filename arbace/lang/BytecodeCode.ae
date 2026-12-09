@@ -105,6 +105,10 @@
   (field ^:public ^:final ^Object/1 sites)
   ;; a lambda's method (no code)
   (field ^:public ^BytecodeLambda lambda)
+  ;; the verifier's liveness (JVS27 (a)): by pc, each invocation's dead local slots, made at the first run (dead nil
+  ;; when none is dead or the method has a subroutine)
+  (field ^Object/1 dead)
+  (field ^boolean liveDone)
 
   (constructor ^:public [this ^BytecodeClass bc ^BytecodeMember mm ^Compiler$CF$Meth meth]
     (set! (.-bc this) bc)
@@ -181,6 +185,9 @@
     )
 
   (method ^:private interp [this ^Compiler$CF$Frame f]
+    (when (not liveDone)
+      (set! dead (BytecodeVerifier/deadSlots bc mm))
+      (set! liveDone true))
     (let [a (BytecodeAct. (unchecked-add-int (.-maxStack mm) 2))
           ;; queue 613: the thread's pooled frames in use on entry, given back to it at a handler
           mark (.-cur (.-thr f))]
@@ -522,10 +529,12 @@
             ;; invocations
             (182 183 184 185)
               (do (set! (.-sp a) sp)
+                  (BytecodeCode/clearDead dead pc lr r sp)
                   (.invoke this f a (.methodRef this pc op) op)
                   (set! sp (.-sp a))
                   (set! pc (unchecked-add-int pc (if (== op 185) 5 3))))
             186 (do (set! (.-sp a) sp)
+                    (BytecodeCode/clearDead dead pc lr r sp)
                     (.indy this f a pc)
                     (set! sp (.-sp a))
                     (set! pc (unchecked-add-int pc 5)))
@@ -616,6 +625,23 @@
             (throw (Bytecode/error 4 (java-str "Bad instruction " op " at " pc))))))))
 
   ;; dup and its kin, swap (JVMS 6.5) on the stack's slots, sp the depth before
+  ;; JVS27 (a): before an invocation at pc, the references of the locals dead there (the verifier's liveness, dead) and of
+  ;; the operand stack's slots above its top let go (java/io/Serializable/clearHandleTable: the loop's last string)
+  (method ^:private ^:static clearDead ^void [^Object/1 dead ^int pc ^Object/1 lr ^Object/1 r ^int sp]
+    (when (some? dead)
+      (let [d (aget dead pc)]
+        (when (some? d)
+          (let [ds (cast int/1 d)]
+            (loop [^int i 0]
+              (when (< i (alength ds))
+                (let [sl (aget ds i)]
+                  (when (< sl (alength lr)) (aset lr sl nil)))
+                (recur (unchecked-inc-int i))))))))
+    (loop [^int i sp]
+      (when (< i (alength r))
+        (aset r i nil)
+        (recur (unchecked-inc-int i)))))
+
   (method ^:private ^:static shuffle ^void [^int op ^long/1 s ^Object/1 r ^int sp]
     (switch op
       89 (BytecodeCode/mv s r (unchecked-dec-int sp) sp)
