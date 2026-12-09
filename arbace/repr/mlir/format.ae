@@ -395,7 +395,7 @@
 (defn compile-format
   "The op's format compiled ({:elements ...}), or {:error MSG} when the engine cannot read it; cached by op name."
   [def]
-  (let [k (:name def)]
+  (let [k (asm/def-key def)]   ;; under asm/*tool*, its own op's def apart (queue 633, L13)
     (or (.get compiled k)
         (let [r (try (let [fs (new-fstate def (lex-format (:assembly-format def)))
                            els (loop [els []] (if (= :eof (tkind fs)) els (recur (conj els (parse-element fs :top)))))]
@@ -428,7 +428,14 @@
        :builtin-by-name builtin-by-name})))
 
 (defn- class-entry "The AttrDef or TypeDef of the C++ class `c` (with its namespace), or nil." [^String c]
-  (get (:classes @tables) (strip-colons c)))
+  (if-let [t asm/*tool*]   ;; L13: a tool's first
+    (let [c (strip-colons c)] (or (get (:fmt-classes t) c) (get (:classes @tables) c)))
+    (get (:classes @tables) (strip-colons c))))
+
+(defn- by-mnemonic
+  "A dialect symbol's definition by [KIND DIALECT MNEMONIC]: the tables', a tool's first (queue 633, L13: the chapter's own, as
+  Examples/transform/Ch3's !transform.my.call_op_interface under transform-opt-ch3)."
+  [k] (if-let [t asm/*tool*] (or (get (:fmt-by-mnemonic t) k) (get (:by-mnemonic @tables) k)) (get (:by-mnemonic @tables) k)))
 
 (defn- builtin-type-name
   "The name of a builtin type form's TypeDef (BuiltinTypes.td: `builtin.vector`, `builtin.f32`, ...), or nil."
@@ -459,13 +466,21 @@
 (def ^:private preds-ctx (delay ((attrs/loaded-resolve 'arbace.mlir.preds/ods-context) (asm/ods))))
 
 (defn- interface-isa
-  "isa<CLS>(t) by arbace.mlir.preds/class-test: true, false, or nil when the class is none it knows."
+  "isa<CLS>(t) by arbace.mlir.preds/class-test: true, false, or nil when the class is none it knows. Under a tool
+  (asm/*tool*, queue 633, L13) the test is made over mlir/ods.edn with the chapter's definitions (its :merged table), kept in
+  the tool's :memo."
   [t ^String cls]
   (let [c (strip-colons cls)
-        e (or (.get ^java.util.concurrent.ConcurrentHashMap interface-tests c)
-              (let [x (try (first ((attrs/loaded-resolve 'arbace.mlir.preds/class-test) @preds-ctx c 'self))
+        tool asm/*tool*
+        ^java.util.concurrent.ConcurrentHashMap tests (if tool (:memo tool) interface-tests)
+        e (or (.get tests c)
+              (let [ctx (if tool
+                          (or (.get tests ::preds-ctx)
+                              (let [x ((attrs/loaded-resolve 'arbace.mlir.preds/ods-context) @(:merged tool))] (.put tests ::preds-ctx x) x))
+                          @preds-ctx)
+                    x (try (first ((attrs/loaded-resolve 'arbace.mlir.preds/class-test) ctx c 'self))
                            (catch Exception _ ::none))]
-                (.put ^java.util.concurrent.ConcurrentHashMap interface-tests c x)
+                (.put tests c x)
                 x))]
     (when-not (= ::none e)
       (try (boolean ((attrs/loaded-resolve 'arbace.mlir.preds/eval-expr) e {'self t}))
@@ -485,7 +500,7 @@
       (not (or bn dialect?)) nil
       ce (cond bn (= bn (:name ce))
                (= "builtin" (:dialect ce)) false
-               (= 'dialect-type (first t)) (when-let [fe (get (:by-mnemonic @tables) [:type (second t) (nth t 2)])] (= fe ce))
+               (= 'dialect-type (first t)) (when-let [fe (by-mnemonic [:type (second t) (nth t 2)])] (= fe ce))
                :else nil)
       (= c "mlir::TensorType") (when bn (contains? #{"builtin.tensor" "builtin.unranked_tensor"} bn))
       (= c "mlir::BaseMemRefType") (when bn (contains? #{"builtin.memref" "builtin.unranked_memref"} bn))
@@ -500,7 +515,7 @@
       ;; which its own tool registers) or one the reader kept opaque: whether its class implements the interface is unknown,
       ;; so no check.
       (and *interface-isa*
-           (or bn (and (= 'dialect-type (first t)) (get (:by-mnemonic @tables) [:type (second t) (nth t 2)]))))
+           (or bn (and (= 'dialect-type (first t)) (by-mnemonic [:type (second t) (nth t 2)]))))
       (interface-isa t cpp)
       :else nil)))
 
@@ -550,7 +565,7 @@
       (not (or bc dialect?)) nil
       (and ce (not= "builtin" (:dialect ce)))
       (cond bc false
-            (= 'dialect-attr (first a)) (when-let [fe (get (:by-mnemonic @tables) [:attr (second a) (nth a 2)])] (= fe ce))
+            (= 'dialect-attr (first a)) (when-let [fe (by-mnemonic [:attr (second a) (nth a 2)])] (= fe ce))
             :else nil)
       dialect? (when (or (.startsWith c "mlir::Dense") (contains? #{"mlir::IntegerAttr" "mlir::FloatAttr" "mlir::StringAttr"
                                                                       "mlir::ArrayAttr" "mlir::DictionaryAttr" "mlir::UnitAttr"
@@ -1690,7 +1705,7 @@
       (mapv gen (:elements fmt)))))
 
 (defonce ^:private ^ConcurrentHashMap plans (ConcurrentHashMap.))
-(defn- printer-plan [fmt def] (or (.get plans (:name def)) (let [x (gen-printer fmt)] (.put plans (:name def) x) x)))
+(defn- printer-plan [fmt def] (let [k (asm/def-key def)] (or (.get plans k) (let [x (gen-printer fmt)] (.put plans k x) x))))   ;; L13: asm/def-key
 
 ;; the op's parts by ODS group
 
