@@ -14,6 +14,7 @@
             [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.asmprinter :as ap]
+            [arbace.mlir.held-ir :as hi]
             [arbace.repr.mlir.dialects]))
 
 (set! *warn-on-reflection* true)
@@ -81,7 +82,9 @@
   with the oracle's registry, Homebrew's (asm/*stock*: no mlir/test/lib; DECISION 633-P10), unless `stock?` is false (the
   controls' :full-registry: the pin's registry with its test library). The case's -allow-unregistered-dialect is the
   reader's (g/*allow-unregistered*: without it a generic op of a dialect mlir-opt does not register is refused, as the
-  parser refuses it; queue 633, P5)."
+  parser refuses it; queue 633, P5). What is printed is the IR mlir-opt holds after its parse and verifier (queue 633, E1i:
+  arbace.mlir.held-ir/held): the parse's resolution may reject the section, the ops' creation drops an inherent attribute of
+  another kind, the verifier's side effects add what it memoizes."
   ([^String text flags] (our-print text flags false true))
   ([^String text flags generic?] (our-print text flags generic? true))
   ([^String text flags generic? stock?]
@@ -94,14 +97,16 @@
                           (:mlir/error d) {:error {:line (:line d) :col (:col d) :msg (:mlir/error d)}}
                           :else {:printer (str "reader: " (or (ex-message e) (str e)))})))
                 (catch Throwable e {:printer (str "reader: " (or (ex-message e) (str e)))}))]
-    (if (:forms rd)
-      (try {:out (ap/print-forms (:forms rd) (cond-> (opts-of flags) generic? (assoc :generic? true)))}
+    (if-let [h (when (:forms rd) (hi/held text (:forms rd) flags generic?))]
+      (if (:error h)
+        h
+      (try {:out (ap/print-forms (:forms h) (cond-> (opts-of flags) generic? (assoc :generic? true)))}
            (catch Throwable e
              (let [m (or (ex-message e) (str e))]
                ;; MlirOptMain's own rejection (parseSourceFileForTool with -no-implicit-module and several top-level ops)
                (if (.startsWith ^String m "source must contain a single top-level operation")
                  {:error {:line 1 :col 1 :msg m}}
-                 {:printer m}))))
+                 {:printer m})))))
       rd)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -297,10 +302,12 @@
               (cond (not= :pass (first (byid subject))) (do (println (str "FAIL: control " id ": " subject " does not pass unbroken (" (first (byid subject)) ")")) (swap! ctrl-fails inc))
                     (= rr :fail) (println (str "control " id ": fails as it must (" (trunc why) ")"))
                     :else (do (println (str "FAIL: control " id ": " (name rr) " with " (pr-str (:rules ctrl)) " broken")) (swap! ctrl-fails inc))))
-            (not (:out (ours cs))) (println (str "control " id ": left (" subject " not printed in this run: " (first (byid subject)) ")"))
+            (and (not= kd :model-off) (not (:out (ours cs)))) (println (str "control " id ": left (" subject " not printed in this run: " (first (byid subject)) ")"))
             :else
-            (let [p (if (= kd :full-registry)
-                      (:out (our-print (r/slurp-latin1 (str bundle "/" (:case cs))) (:flags cs) false false))
+            (let [p (case kd
+                      :full-registry (:out (our-print (r/slurp-latin1 (str bundle "/" (:case cs))) (:flags cs) false false))
+                      ;; queue 633, E1i: a model of the IR mlir-opt holds turned off (arbace.mlir.held-ir)
+                      :model-off (:out (hi/call-with-off (:model ctrl) #(our-print (r/slurp-latin1 (str bundle "/" (:case cs))) (:flags cs))))
                       (:out (ours cs)))
                   p (if (= kd :token) (change-token p token-kind (long (or token 0))) p)
                   res (result-of resdir (:case cr))
