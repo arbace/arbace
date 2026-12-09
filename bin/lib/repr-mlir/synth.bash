@@ -92,7 +92,7 @@ synth_aot() {
     rm -rf "$aot_dir/mod"; mkdir -p "$aot_dir"; cp -r "$mliri_dir/print/mod" "$aot_dir/mod"; echo "$aot_key" > "$aot_dir/mod.key"
   fi
   rm -f "$aot_dir/mod/mliri/zz_m2g.go"
-  rm -rf "$aot_work"; mkdir -p "$aot_work/gen" "$aot_work/out" "$aot_work/aot" "$aot_dir/progs"
+  rm -rf "$aot_work"; mkdir -p "$aot_work/gen" "$aot_work/out" "$aot_work/aot" "$aot_progs"
   : > "$aot_work/builds.tsv"; : > "$aot_work/progs.used"
   if [ -n "$only" ]; then
     full=
@@ -141,12 +141,9 @@ synth_aot() {
               $3 == "cached" {c++} $3 == "too-large" {t++}
               END {printf "synth eval --aot: %d programs built (%d failed), %d cached, %d too large; build wall %.1f s in all, %.2f s mean, %.2f s max; peak RSS %d MiB\n",
                    n, f, c, t, s / 1000, (n ? s / n / 1000 : 0), mx / 1000, r / 1024}' "$aot_work/builds.tsv"
-  if [ -n "$full" ]; then
-    for p in "$aot_dir/progs/"*; do
-      [ -d "$p" ] || continue
-      grep -qx "${p##*/}" "$aot_work/progs.used" || rm -rf "$p"
-    done
-  fi
+  # the programs are aot.bash's shared cache's ($aot_progs, eval's beside them; N8, DECISION 633-N8 (f)): a whole run prunes
+  # the ones it did not use that it made itself (owner aot-synth) or that another mliri made
+  [ -z "$full" ] || aot_prune
   local mode=compare
   [ -z "$record" ] || mode=record
   [ -n "$full" ] || mode=partial

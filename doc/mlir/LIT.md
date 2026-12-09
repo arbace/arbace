@@ -56,7 +56,22 @@ copied) and `lit-self`'s 65, and judges:
 4. lit's unit cases;
 5. the negative controls (`controls-filecheck.edn`): a subject run against another test's check file, or with a planted wrong
    expectation, must not pass; two positive checks must; a lit-self test compared with a reference claiming another status must be
-   reported different.
+   reported different; a lit-self test whose reason names its own output's file must hold the host path as run and not as recorded;
+6. no row holds a host path (below).
+
+### No host path in a record
+
+DECISION 633-E1-33 (queue 633, E1h). A row's REASON is lit's message, and lit names the test's files by their host paths:
+`lit-self/missing-input-file.txt`'s exception, `[Errno 2] No such file or directory: 'PATH'`, held the recording checkout's work
+directory (`.../worktrees/mlir-fc/.tmp/lit-filecheck/...`). The record now writes each reason with the suite's roots as the
+reference spells them, `@SRC@` and `@OUT@` (`norm-text`, the function the RUN lines' comparison with real lit already used):
+`'@OUT@/lit-self/Output/missing-input-file.txt.tmp.does-not-exist'`. A run whose rows (with `--record --only`, every row it would
+write) hold the pin tree, the work directory or the checkout (`arbace.mlir.mliri/host-leak`, eval's check, resolved when called:
+mliri is not this namespace's dependency) fails, and `--record` writes nothing; the control `path-leak-missing-input` requires that
+check to see the path in the subject's reason as run and not in its row. Proof: `--record` on the shared tree and on a private
+extraction (`REPR_MLIR_SRC` under the worktree's `.tmp/`, `bin/repr-mlir corpus src`), the records byte for byte equal, and so for
+`bin/filecheck bench`'s (doc/mlir/FILECHECK.md, "The measure"). Rejected: eval's `@MLIR_TEST@` here (the directory is lit's
+output, not MLIR's tests: the reference's `@OUT@` names it); dropping the reason's path (lit's message is the row's evidence).
 
 Exit 0 when all hold. A1 owns the final numbers: the recorded rows are written once `arbace.filecheck` is merged
 (`make filecheck-self-check-record`); the placeholder `filecheck-results.edn` is empty until then.

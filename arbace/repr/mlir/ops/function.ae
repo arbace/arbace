@@ -231,6 +231,17 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the verifier (FunctionOpInterface's trait)
 
+(defonce ^:private region-attr-verifiers (java.util.concurrent.ConcurrentHashMap.))
+
+(defn register-region-attr-verifier!
+  "DIALECT's verifyRegionArgAttribute (KIND :arg) or verifyRegionResultAttribute (KIND :result): (f op region-index index
+  attr-name value) -> nil or a port's result (queue 633, E1g); f nil removes it."
+  [^String dialect kind f]
+  (if f (.put ^java.util.Map region-attr-verifiers [dialect kind] f) (.remove ^java.util.Map region-attr-verifiers [dialect kind])))
+
+(defn region-attr-verifier "The verifier register-region-attr-verifier! gave DIALECT and KIND, nil when none." [^String dialect kind]
+  (.get ^java.util.Map region-attr-verifiers [dialect kind]))
+
 (defn verify-attr-dicts
   ;; the half of function_interface_impl::verifyTrait over one attribute array (arguments or results); public since queue
   ;; 633's E1d (gpu.func's verifier: verifyTrait with GPUFuncOp's verifyType and verifyBody)
@@ -241,14 +252,19 @@
       (c/op-error op (str "expects " what " attribute array to have the same number of elements as the number of function "
                           plural ", got " (count all) ", but expected " n))
       :else
-      (some (fn [a]
-              (cond
-                (not (map? a))
+      (some (fn [[i a]]
+              (if-not (map? a)
                 (c/op-error op (str "expects " what " attribute dictionary to be a DictionaryAttr, but got `" (c/attribute-text a) "`"))
-                ;; dialect->verifyRegionArgAttribute / verifyRegionResultAttribute: the dialects' checks, not ported
-                (some #(not (.contains ^String (c/attr-name %) ".")) (keys a))
-                (c/op-error op (str plural " may only have dialect attributes"))))
-            all))))
+                ;; each attribute of the dictionary (sorted by name): a dialect attribute, then its dialect's
+                ;; verifyRegionArgAttribute / verifyRegionResultAttribute (register-region-attr-verifier!, E1g; regionIndex 0)
+                (some (fn [[k v]]
+                        (let [nm ^String (c/attr-name k) dot (.indexOf nm ".")]
+                          (if (neg? dot)
+                            (c/op-error op (str plural " may only have dialect attributes"))
+                            (when-let [f (.get ^java.util.Map region-attr-verifiers [(subs nm 0 dot) (if (= "argument" what) :arg :result)])]
+                              (f op 0 i nm v)))))
+                      (sort-by #(c/attr-name (key %)) a))))
+            (map-indexed vector all)))))
 
 (defn verify-function-trait
   ;; mlir/include/mlir/Interfaces/FunctionInterfaces.h: function_interface_impl::verifyTrait, with

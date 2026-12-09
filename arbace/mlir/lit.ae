@@ -170,7 +170,20 @@
 (defn- self-root [] (str (root) "/test/mlir"))
 (defn- controls-file [] (str (root) "/test/mlir/controls-filecheck.edn"))
 
-(defn- row [r] [(:id r) (:result r) (:reason r)])
+(defn- row
+  "A result as the record keeps it, [TEST RESULT REASON], REASON with the suite's roots written @SRC@ and @OUT@ (norm-text, the
+  reference's spelling): lit's messages name the test's files by their host paths (an exception's 'No such file or directory:
+  PATH'), and no record holds a host path (queue 633, E1h)."
+  [r src-root exec-root]
+  (let [reason (:reason r)]
+    [(:id r) (:result r) (if (string? reason) (norm-text reason src-root exec-root) reason)]))
+
+(defn- host-leak
+  "The first host path TEXT holds, or nil: one of the ROOTS' (each as given and canonical) or the tools' working directory, by
+  arbace.mlir.mliri/host-leak (resolved when called: mliri is not this namespace's dependency)."
+  [^String text roots]
+  (let [leak (requiring-resolve 'arbace.mlir.mliri/host-leak)]
+    (some #(leak text (str %)) roots)))
 
 (defn compare-reference
   "Each result against lit's own (test/mlir/lit-ref-filecheck.edn, the VM's real lit by hand): [status-diffs text-diffs]: the ids whose
@@ -220,6 +233,15 @@
                                        (spit f (str/replace-first text from to))
                                        (run-test suite src-root ex subject {:s-path (str f) :script-path (str f)}))))
                          :positive (run-test suite src-root ex subject {})
+                         ;; the leak check itself (queue 633, E1h): a lit-self test whose reason names a file of its own
+                         ;; output by its host path; the reason as run must hold it and the row as recorded must not
+                         :path-leak
+                         (let [r (run-test suite (self-root) ex subject {})
+                               roots [(self-root) ex (.getCanonicalPath (File. ^String (root)))]
+                               raw (host-leak (str (:reason r)) roots)
+                               kept (host-leak (pr-str (row r (self-root) ex)) roots)]
+                           {:result (if (and raw (nil? kept)) :detected :undetected)
+                            :reason (str "as run: " (or raw "no host path") "; as recorded: " (or kept "none"))})
                          ;; the reference comparison itself: a lit-self test judged against a reference that claims another status
                          ;; (:claim) must show a difference, else the comparison cannot fail
                          :wrong-reference
@@ -230,7 +252,7 @@
             :ok? (case (if (:expect c) :expect (:kind c))
                    :expect (= (:expect c) (:result r))
                    :positive (= :pass (:result r))
-                   :wrong-reference (= :detected (:result r))
+                   (:wrong-reference :path-leak) (= :detected (:result r))
                    (not (#{:pass :invalid :xpass :flaky-pass} (:result r))))}))))
 
 (defn run-units
@@ -303,7 +325,12 @@
         results-self (run-suite suite (self-root) self-exec-root self-ids)
         results (vec (concat results-fc results-self))
         secs (/ (- (System/currentTimeMillis) t0) 1000.0)
-        rows (mapv row results)
+        rows (into (mapv #(row % src-root exec-root) results-fc) (mapv #(row % (self-root) self-exec-root) results-self))
+        ;; the rows a --record writes: this run's, with --only the record's others beside them
+        all-rows (when (:record o)
+                   (let [old (if (:only o) (into {} (map (juxt first identity) (cfg/read-edn-file (results-file)))) {})]
+                     (vals (merge old (into {} (map (juxt first identity) rows))))))
+        leak (host-leak (pr-str (or all-rows rows)) [pin work (.getCanonicalPath (File. ^String (root)))])
         counts (frequencies (map :result results))
         ref (cfg/read-edn-file (ref-file))
         [sd1 td1] (compare-reference results-fc ref src-root exec-root)
@@ -338,16 +365,17 @@
                (count (filter #(and (not= :positive (:kind %)) (:ok? %)) controls)) "; positive checks passing:"
                (count (filter #(and (= :positive (:kind %)) (:ok? %)) controls)))
       (doseq [c bad-controls] (println "  CONTROL NOT AS EXPECTED" (pr-str c))))
-    (when (:record o)
-      (let [old (if (:only o) (into {} (map (juxt first identity) (cfg/read-edn-file (results-file)))) {})
-            all-rows (vals (merge old (into {} (map (juxt first identity) rows))))]
+    (when leak (println " a row holds a host path (nothing recorded):" leak))
+    (when (and (:record o) (not leak))
+      (do
         (spit (results-file)
               (str ";; arbace.mlir.lit's results on llvm/test/FileCheck at the pin llvmorg-23.1.5 (bin/filecheck self-check --record; doc/mlir/LIT.md):\n"
                    ";; [TEST RESULT REASON], RESULT :pass, :fail, :refused (a tool or option outside lit.tools' table: no verdict of its own),\n"
-                   ";; :unresolved, :unsupported, :xfail, :xpass. Read with the Clojure reader.\n[\n"
+                   ";; :unresolved, :unsupported, :xfail, :xpass; REASON with the suite's roots written @SRC@ and @OUT@ (no host path, queue 633,\n"
+                   ";; E1h). Read with the Clojure reader.\n[\n"
                    (str/join (for [r (sort-by first all-rows)] (str (pr-str (vec r)) "\n"))) "]\n"))
         (println " recorded" (count all-rows) "rows in" (results-file))))
-    (let [fail? (or (seq unclassed) (seq unit-bad) (seq regressions) (seq text-diffs) (seq bad-controls)
+    (let [fail? (or (seq unclassed) (seq unit-bad) (seq regressions) (seq text-diffs) (seq bad-controls) leak
                     (and host? (seq status-diffs)))]
       (println (if fail? "self-check: FAIL" "self-check: ok"))
       (if fail? 1 0))))

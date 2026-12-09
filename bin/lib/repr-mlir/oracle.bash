@@ -10,13 +10,14 @@
 #                                SHA256SUMS (every run its env.txt's `runs:` names, v1's g c when none), unpacked into
 #                                .tmp/mlir-oracle/results/ and pinned (sha256, version) in test/mlir/oracle-pin.edn; --self-test: into
 #                                .tmp/mlir-oracle/selftest/ (oracle_selftest_root), pin beside it, never the oracle's
-#   oracle judge [--record] [--self-test]   the record alone (no mlir-opt): each section our reader reads, its generic print against
-#                                mlir-opt's, modulo SSA names and the implicit module; rows against test/mlir/oracle-results.edn,
-#                                classes test/mlir/divergences-oracle.edn, controls test/mlir/controls-oracle.edn
+#   oracle judge [--record] [--self-test]   the record alone (no mlir-opt): each section our reader reads, ML7's generic print
+#                                (as mlir-opt FLAGS --mlir-print-op-generic) against mlir-opt's, byte for byte (P4, DECISION 633-P9);
+#                                rows against test/mlir/oracle-results.edn, classes test/mlir/divergences-oracle.edn, controls
+#                                test/mlir/controls-oracle.edn
 #   oracle judge --canonical [--record] [--self-test]   (P3, bin/lib/repr-mlir/oracle-canonical.bash) the canonical prints, mode c:
 #                                ML7's print of each case against mlir-opt's, byte for byte; test/mlir/oracle-canonical-results.edn
 #   oracle selftest [--full]     the whole chain without a Mac: run.sh under busybox sh with a stub mlir-opt (--limit 200, or all
-#                                with --full), then synthetic results of our own print (renamed), ingested and judged, controls.
+#                                with --full), then synthetic results of ML7's own prints, ingested and judged, controls.
 #                                LABELLED a self-test everywhere: it is not an oracle record
 #   oracle judge --bytecode [--record] [--self-test]   (L6, bin/lib/repr-mlir/oracle-bytecode.bash) the bundle v2's bytecode runs:
 #                                our writer's bytes against mlir-opt's, our reader of mlir-opt's bytes to the text's forms; rows
@@ -165,8 +166,8 @@ STUB
   # (L6) the bytecode part: the bundle v2's run.sh with a stub that emits our own writer's bytes, ingested, judged --bytecode
   . "$root/bin/lib/repr-mlir/oracle-bytecode.bash"; oracle_selftest_bytecode ${full:+--full} || return 1
   # 2. synthetic results from our own print, ingested and judged
-  mkdir -p "$st/synpack/mlir-oracle-results"; oracle_tool selftest "$oracle_stage" "$st/synpack/mlir-oracle-results" 2>&1 || return 1
-  oracle_canonical_selftest_outputs "$st/synpack/mlir-oracle-results" 2>&1 || return 1 # P3: mode c, our canonical print
+  #    (P4: ML7's generic and canonical prints, modes g and c, arbace.mlir.oracle-canonical's selftest)
+  mkdir -p "$st/synpack/mlir-oracle-results"; oracle_canonical_selftest_outputs "$st/synpack/mlir-oracle-results" 2>&1 || return 1
   ms=$(oracle_sha "$oracle_stage/manifest.tsv")
   n=$(($(wc -l < "$oracle_stage/manifest.tsv") - 1))
   { echo "kind: selftest"; echo "mlir-opt-version: SELFTEST (synthetic, not an mlir-opt)"; echo "bundle-manifest-sha256: $ms"
