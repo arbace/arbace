@@ -2577,6 +2577,13 @@ covers what.
   incorporateMDNode, incorporateAttributes), `llvm/lib/IR/AsmWriter.cpp` (TypePrinting::incorporateTypes),
   `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (emitOffloadingArrays' sizes buffer, createTargetData's TaskBodyCB and its
   emitTargetTask) and `mlir/lib/Support/ToolUtilities.cpp` (splitAndProcessBuffer's buffers and near misses); no code copied.
+- `arbace/mlir/llvm/rocdl.ae` and the Q8 third step's parts of `arbace/mlir/llvm.ae` (the ROCDL dialect's translation; MLIR's
+  crop, ML9, doc/mlir/TRANSLATE.md, "Q8's third step: rocdl.mlir"; queue 633, track Q8): ports of the LLVM Project's C++ and
+  TableGen from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`):
+  `mlir/lib/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.cpp` (amendOperation), `mlir/include/mlir/Dialect/LLVMIR/ROCDLOps.td`
+  (ROCDL_SpecialIdRegisterOp's and ROCDL_BarrierOp's llvmBuilders), `ROCDLAttrs.td` and `ROCDLEnums.td` (the intrinsic integer
+  enums' cases, as data), `LLVMInterfaces.td` (IntrinsicIntegerAttrInterface's getIntegerAttr) and
+  `mlir/lib/Target/LLVMIR/ModuleTranslation.cpp` (createIntrinsicCall's immargs, convertDialectAttributes' order); no code copied.
 - The Q8 second step's parts of `arbace/mlir/llvm/{ompb,omp}.ae` (omp.iterator's affinities and dependences; MLIR's crop, ML9,
   doc/mlir/TRANSLATE.md, "Q8's second step: omp.iterator's affinities and dependences"; queue 633, track Q8): ports of the LLVM
   Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:

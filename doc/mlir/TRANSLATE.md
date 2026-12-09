@@ -1610,6 +1610,63 @@ files of that shape, openmp-target-generic-spmd and openmp-target-spmd, would en
 - The level: the same 712 sections and 288 files as the first step, the same rows; all 711 outputs byte for byte the same.
   `--record --judge` exited 0, 0 unclassed, 149 of 149 controls hold. llvm-as 711 of 711, FileCheck by hand 695 of 695.
 
+## Q8's third step: rocdl.mlir (as built, 2026-12-09)
+
+Queue 633, track Q8, branch `mlir2-Q-translate`, on Q8's second step. The coordinator's item 3: rocdl.mlir#0, the level's last
+refusal of another dialect (`the dialect attribute rocdl.kernel`). nvvm/barrier.mlir stays as it is: its other tool is mlir-opt
+(`:other-tools`).
+
+### What was ported
+
+`arbace.mlir.llvm.rocdl` (`arbace/mlir/llvm/rocdl.ae`), the ROCDL dialect's namespace beside nvvm's, listed in
+`dialect-namespaces`:
+
+- **amendOperation** (ROCDLToLLVMIRTranslation.cpp:49-245). On an llvm.func: `rocdl.kernel` gives the AMDGPU_KERNEL calling
+  convention and, unless the function has them already, `"amdgpu-flat-work-group-size"="1,256"` and `"uniform-work-group-size"`;
+  `rocdl.max_flat_work_group_size` `"1,N"`; `rocdl.waves_per_eu` `"amdgpu-waves-per-eu"`; `rocdl.flat_work_group_size` its
+  string; `rocdl.uniform_work_group_size` adds or removes `"uniform-work-group-size"`; `rocdl.unsafe_fp_atomics`
+  `"amdgpu-unsafe-fp-atomics"`; `rocdl.reqd_work_group_size` the `!reqd_work_group_size` node of its three i32 and the flat work
+  group size `P,P` of their uint64 product, with the two mismatch errors against the flat and max attributes. Each with its
+  emitOpError: on another op than llvm.func, or a value of the wrong kind. On any op: `rocdl.last_use`,
+  `rocdl.no_remote_memory`, `rocdl.no_fine_grained_memory` and `rocdl.ignore_denormal_mode` set an empty node of their kind
+  (`!amdgpu.last.use`, ...) on every instruction the op's conversion inserted.
+- **The builders of their own** (ROCDLOps.td). ROCDL_SpecialIdRegisterOp's (the base builder, then setRangeRetAttrCode's
+  `range` return attribute) and ROCDL_BarrierOp's (a workgroup release fence, `llvm.amdgcn.s.barrier`, a workgroup acquire fence).
+  The rest of the 391 rocdl ops of the file have the base builder, converted from `mlir/llvm-intrinsics.edn` as before.
+- **IntrinsicIntegerAttrInterface's immargs** (ModuleTranslation.cpp:985-994). An immarg whose attribute has the interface is
+  passed as its getIntegerAttr: the enum's value at its storage's width (LLVMInterfaces.td's default). `intrinsic-integer-attrs`
+  holds all twelve of ROCDLAttrs.td's ROCDL_IntrinsicIntegerEnumAttr with their widths (`wmma_c_modifier` i16, the rest i32)
+  and their cases (ROCDLEnums.td), a bit enum's cases or'ed, a group as its bits' union. The module flags' value reads the
+  same table (its i32 as before).
+
+Shared code, for faithfulness to ModuleTranslation's order:
+
+- `function-amendments` now starts from the function's own attributes (the intrinsic's, convertFunctionAttributes', the
+  passthrough and convertOneFunction's): convertDialectAttributes runs last (ModuleTranslation.cpp:1684, 2098), so
+  `hasFnAttribute` sees them. An amendment may remove attributes (`:remove-fn-attrs`, removeFnAttr) and set function metadata
+  (`:md`, setMetadata: a kind's node replaced, else added). Each dialect's `amend-function` gets the attributes so far as a
+  fourth argument.
+- `amend-operation!` passes the op's inserted instructions to the dialects' `amend-op!` (convertDialectAttributes'
+  `instructions`); nvvm's, omp's and ptr's take and ignore them.
+
+### Checked
+
+- rocdl.mlir#0 passes: the level's FileCheck, the host's FileCheck 23.1.7 by hand, llvm-as, our lit's run of the file.
+- rocdl-invalid.mlir, outside the level (`-verify-diagnostics`, which our lit refuses): its two sections by hand give the
+  expected errors' texts, `'llvm.func' op rocdl.flat_work_group_size must match rocdl.reqd_work_group_size` and the max one, at
+  `<unknown>:0` (a translation's error does not carry its op's location yet, as for every other one).
+- The control triple: `:rocdl-passes`, `:wrong-rocdl-kernel` (rule `:rocdl`: rocdl.kernel without `"uniform-work-group-size"`;
+  the CHECK-DAG of the kernels' attribute groups stop it), `:foreign-rocdl` (rocdl-module-flags.mlir#0's CHECK lines).
+- `:dialect-builders` takes `the ROCDL operation ...` (a rocdl op with a builder of its own not ported) as it takes NVVM's.
+
+### Measured (2026-12-09T11:57Z, mlir2-Q-translate's tree on Q8's second step)
+
+- The level: 712 sections, 696 pass, 10 unchecked, 6 fail (`:cross-section-checks`), 0 refused; 288 files, 287 pass, 1 refused
+  (nvvm/barrier.mlir, `:other-tools`). The rows that moved: rocdl.mlir#0 and its file, refused to pass. The other 711 outputs
+  are byte for byte the previous run's; rocdl.mlir#0's is new.
+- `--record --judge` exited 0, 0 unclassed, 152 of 152 controls hold. llvm-as 712 of 712, FileCheck by hand 696 of 696, every
+  type block equal to llvm-dis's (712).
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom
@@ -1641,7 +1698,7 @@ files of that shape, openmp-target-generic-spmd and openmp-target-spmd, would en
      debug info in outlined regions"). Q8 took the nowait target data construct (emitTargetTask, "Q8's first step"). Q8 ported the
      iterated affinities and dependences (omp.iterator, "Q8's second step"; its test outside the level, DECISION 633-Q8-1).
      Outside the level: the cases the port refuses rather than guess.
-   - rocdl.mlir's builders (1).
+   - Nothing of rocdl in the level: Q8 ported ROCDL's amendOperation and its custom builders ("Q8's third step: rocdl.mlir").
 2. What `:llvm-constructs` would hold: the intrinsic ops with a builder of their own beyond the ported ones, the folding of
    vectors and floats, the global ctors and dtors in a non-zero program address space.
 3. The import direction (`--import-llvm`) is track R's.
