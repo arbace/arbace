@@ -553,3 +553,23 @@ accepts what the C++ accepts for the valid sections; an invalid use of that type
     chapter or under mlir-opt.
   - Five read a file with one port taken away: the struct type hook, `toy.func`, `toy.mul` and `toy.constant`, and Ch3's type
     definition.
+
+### Measures (2026-12-09)
+
+- Tier 2's round trip was measured whole on `9c206776e`, before L13, and on L13's head, with the same list: 10,975 sections.
+  - Before: 10,494 pass, 453 error, 28 fail.
+  - After: 10,516 pass, 431 error, 28 fail.
+  - The 22 rows that moved are all `error → pass`: Toy Ch2-Ch7's 16 and transform Ch2-Ch4's 6. No other row changed, in result,
+    reason or stats.
+- `Examples/transform-opt/syntax-error.mlir#0` is mlir-opt's (its RUN line). Its diag row is `:pass`: MLIR's message, at the
+  expected line.
+- The diag judge (`arbace.mlir.diag.check`) does not bind the tool, so its tier-2 rows are unchanged (8,671 rows, the same
+  verdicts). Under mlir-opt, `Examples/transform/Ch2/invalid.mlir#0` and `Ch4/multiple.mlir#0` stay `:fail`.
+- The core checks on L13's head all pass:
+  - `ops-test`, `format-test`, `asm-test` and `tools-test`;
+  - `ods check`, with `mlir/ods.edn` byte for byte;
+  - `ods-examples check`;
+  - `roundtrip`: core-tier 9,343 sections (8,807 pass, 2 empty-entry-block, 534 expects-errors), conversion 784 of 785, samples
+    10 of 10;
+  - `print-check`: 181 pass, 3 refused;
+  - `diag check --verify expects valid`: expects 2,265 pass, 0 fail, 458 left; valid 4,707 of 4,707.
