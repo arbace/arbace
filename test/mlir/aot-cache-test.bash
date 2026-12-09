@@ -4,9 +4,10 @@
 # of a small list, judged against test/mlir/eval-aot-results.edn's rows as every partial run is.
 #
 # Usage: test/mlir/aot-cache-test.bash               the cases 1-6 in this checkout
-#        test/mlir/aot-cache-test.bash --race WT     7: this checkout and the worktree WT (the same commit's sources: the same
-#                                                    key) run eval --aot at once on one empty private cache: both pass, no build
-#                                                    fails, no program is built twice (each PK built once, its lock held)
+#        test/mlir/aot-cache-test.bash --race WT [--all]   7: this checkout and the worktree WT (the same commit's sources: the
+#                                                    same key) run eval --aot at once on one empty private cache: both pass, no
+#                                                    build fails, no program is built twice (each PK built once, its lock held);
+#                                                    --all: eval's whole list (test/mlir/mliri-files.txt), not the small one
 #        test/mlir/aot-cache-test.bash --same WT     8: this checkout and WT build the list's programs each into a private cache
 #                                                    of its own: the same keys, and every program the same bytes (cmp)
 #
@@ -39,6 +40,7 @@ case ${1:-} in
     wt=${2:?a worktree}
     [ -x "$wt/bin/repr-mlir" ] || { echo "aot-cache-test: $wt is not a checkout" >&2; exit 2; }
     rm -rf "$T"; mklist
+    [ "${3:-}" != --all ] || grep -v '^#' "$here/test/mlir/mliri-files.txt" | sed '/^$/d' > "$list"
     if [ "$1" = --race ]; then
       c=$T/race
       run "$here" "$c" "$T/race-a.log" & pa=$!

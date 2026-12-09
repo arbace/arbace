@@ -6,7 +6,7 @@
 #       each module of the eval programs (test/mlir/mliri-files.txt's, LIST's, or test/mlir/eval-aot-essential.txt's) compiled to Go
 #       by m2g (mliridriver m2g: a file of package mliri, its regions' blocks, branches and steps written, every other op its case
 #       from the table go/arbace/mliri/m2gcases.ae with its slots made constants) and built with the driver by TamaGo's go into its
-#       AOT program (its runs share it), cached by the module's text and mliri's key in .tmp/mliri/aot/progs; each run run by the
+#       AOT program (its runs share it), cached by the module's text and mliri's key in the worktrees' shared MAIN/.tmp/mliri-aot (N10); each run run by the
 #       program and by the interpreter (eval's driver), the AOT run judged by the test's CHECK lines, required compiled (every region
 #       run compiled: MLIRI_AOT_STATS) and equal to eval's (the same verdict, the same stdout digest, the same count of each op
 #       name executed, N7: both runs write their MLIRI_AOT_STATS; both runs on the driver's step clock, --step-clock: rtclock and
