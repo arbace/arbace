@@ -53,23 +53,40 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; our print
 
+(def ^:dynamic *broken*
+  "The judge's own knob for the controls of :kind :broken (queue 633, P5): :allow-unregistered reads every case as with
+  -allow-unregistered-dialect (a generic op of a dialect mlir-opt does not register read and printed, as before P5)."
+  #{})
+
+(defn with-broken
+  "(f) with the rules `rules` broken: the asmprinter's (ap/*broken*), the printers' below it (asm/*broken*) and the judge's
+  own (*broken*); the controls of :kind :broken (queue 633, P5), each of which must make its case fail."
+  [rules f]
+  (let [rs (set rules)] (binding [ap/*broken* rs asm/*broken* rs *broken* rs] (f))))
+
 (defn opts-of
-  "print-forms's options from the case's parse flags (doc/mlir/ORACLE.md, 'The parse flags'): no-implicit-module is the
-  only one that changes the print; allow-unregistered-dialect and the verifier's are the reader's and mlir-opt's, not the
-  printer's."
+  "print-forms's options from the case's parse flags (doc/mlir/ORACLE.md, 'The parse flags'): no-implicit-module, and
+  since P5 the verifier's (mlir-very-unsafe-disable-verifier-on-parsing: IR that fails to verify is printed generically);
+  allow-unregistered-dialect is the reader's (our-print)."
   [flags]
-  (cond-> {} (contains? flags "no-implicit-module") (assoc :no-implicit-module? true)))
+  (cond-> {}
+    (contains? flags "no-implicit-module") (assoc :no-implicit-module? true)
+    ;; the parser's verifier off: IR that fails to verify reaches the printer (queue 633, P5: asmprinter's null-operands)
+    (contains? flags "mlir-very-unsafe-disable-verifier-on-parsing") (assoc :verifier-off? true)))
 
 (defn our-print
   "A case's text printed as mlir-opt prints it (MlirOptMain.cpp's performActions with no pass), canonically or, `generic?`,
   as `--mlir-print-op-generic` (P4, DECISION 633-P9): {:out TEXT}, or {:custom OP} (an operation in a custom form no port
   reads: no verdict), {:error {:line :col :msg}} (our reader rejects), {:printer MSG} (our printer throws). Read and printed
   with the oracle's registry, Homebrew's (asm/*stock*: no mlir/test/lib; DECISION 633-P10), unless `stock?` is false (the
-  controls' :full-registry: the pin's registry with its test library)."
+  controls' :full-registry: the pin's registry with its test library). The case's -allow-unregistered-dialect is the
+  reader's (g/*allow-unregistered*: without it a generic op of a dialect mlir-opt does not register is refused, as the
+  parser refuses it; queue 633, P5)."
   ([^String text flags] (our-print text flags false true))
   ([^String text flags generic?] (our-print text flags generic? true))
   ([^String text flags generic? stock?]
-  (binding [asm/*stock* (boolean stock?)]
+  (binding [asm/*stock* (boolean stock?)
+            g/*allow-unregistered* (or (contains? (set flags) "allow-unregistered-dialect") (contains? *broken* :allow-unregistered))]
   (let [rd (try {:forms (first (g/parse-section text))}
                 (catch arbace.lang.ExceptionInfo e
                   (let [d (ex-data e)]
@@ -161,9 +178,60 @@
         (str (subs s 0 a) t2 (subs s b))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the judge
+;; the record: the plain run's rows against it, byte for byte (queue 633, P5, the coordinator's finding: before it a plain
+;; run compared only the recorded :pass rows, and six rows that went from :expected-error to :pass kept a stale record "ok")
 
 (defn- q [s] (pr-str (str s)))
+
+(defn record-text
+  "The record --record writes: `head` (its comment lines), then the rows [id result reason] sorted by id, one a line."
+  ^String [^String head rows]
+  (str head "[\n" (apply str (map (fn [[i r w]] (str "[" (q i) " " r " " (q w) "]\n")) (sort-by first rows))) "]\n"))
+
+(defn record-difference
+  "nil when the run's record text `ours` is the recorded text `recorded` byte for byte, else the first line that differs,
+  by its number and both texts (as verify-ods and preds check their records)."
+  [^String ours ^String recorded]
+  (when-not (= ours recorded)
+    (let [a (vec (str/split-lines ours)) b (vec (str/split-lines recorded))
+          i (long (or (first (filter #(not= (get a %) (get b %)) (range (max (count a) (count b))))) (count a)))]
+      (str "line " (inc i) ": the run's " (pr-str (trunc (str (get a i "<none>")))) " | the record's "
+           (pr-str (trunc (str (get b i "<none>"))))))))
+
+(defn mutate-row
+  "The record text `text` with the row of `id` changed (the comparison's negative control): :result, its result swapped
+  (:pass to :fail, any other to :pass); :reason, a character added to its reason. nil when the record has no such row."
+  [^String text ^String id what]
+  (let [prefix (str "[" (q id) " ")
+        lines (vec (str/split-lines text))
+        i (first (filter #(.startsWith ^String (nth lines %) prefix) (range (count lines))))]
+    (when i
+      (let [line ^String (nth lines i)
+            [_ r w] (re-matches #"(:[a-z-]+) (\".*\")\]" (subs line (count prefix)))]
+        (when r
+          (let [line' (case what
+                        :result (str prefix (if (= r ":pass") ":fail" ":pass") " " w "]")
+                        :reason (str prefix r " " (subs w 0 (dec (count w))) "x\"]"))]
+            (str (str/join "\n" (assoc lines i line')) "\n")))))))
+
+(defn check-record!
+  "The plain run's record check: `ours` (record-text of the run's rows) against the record at `out`, byte for byte; then the
+  controls of :kind :record in `ctrls` ({:id :row ID :change :result|:reason}): our text with that row changed must differ
+  from ours under the same comparison. Each problem conj'ed onto the atom `problems`."
+  [^String ours ^String out ctrls problems ^String hint]
+  (if-let [old (slurp-opt out)]
+    (when-let [d (record-difference ours old)]
+      (swap! problems conj (str "the rows are not the record's (" out "), " d "; " hint)))
+    (swap! problems conj (str "no record " out " (" hint ")")))
+  (doseq [c ctrls :when (= :record (:kind c))]
+    (let [m (mutate-row ours (:row c) (:change c))
+          d (when m (record-difference ours m))]
+      (cond (nil? m) (swap! problems conj (str "control " (:id c) ": no row " (:row c) " to change"))
+            d (println (str "control " (:id c) ": fails as it must (" d ")"))
+            :else (swap! problems conj (str "control " (:id c) ": the changed record compared the same"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
 
 (defn- header [self-test? version]
   (str ";; repr/mlir's oracle level, canonical mode (bin/repr-mlir oracle judge --canonical; doc/mlir/ORACLE.md, doc/mlir/OPS-P.md; queue 633\n"
@@ -217,10 +285,18 @@
           mc (into {} (map (fn [c] [(:id c) c]) m))
           ctrl-fails (atom 0)
           ctrls (read-string (slurp controls-path))]
-      (doseq [{:keys [id subject reference token-kind token] :as ctrl} ctrls]
+      (doseq [{:keys [id subject reference token-kind token] :as ctrl} ctrls :when (not= :record (:kind ctrl))]
         (let [kd (:kind ctrl) cs (mc subject) cr (mc (or reference subject))]
           (cond
             (or (nil? cs) (nil? cr)) (do (println (str "FAIL: control " id ": a case not in the bundle")) (swap! ctrl-fails inc))
+            ;; :broken (P5): SUBJECT judged with RULES broken against its own record, by judge-case: must fail; its check is
+            ;; the subject's own row, which must pass
+            (= kd :broken)
+            (let [o (with-broken (:rules ctrl) #(our-print (r/slurp-latin1 (str bundle "/" (:case cs))) (:flags cs)))
+                  [rr why] (judge-case o (:expects cs) (result-of resdir (:case cs)))]
+              (cond (not= :pass (first (byid subject))) (do (println (str "FAIL: control " id ": " subject " does not pass unbroken (" (first (byid subject)) ")")) (swap! ctrl-fails inc))
+                    (= rr :fail) (println (str "control " id ": fails as it must (" (trunc why) ")"))
+                    :else (do (println (str "FAIL: control " id ": " (name rr) " with " (pr-str (:rules ctrl)) " broken")) (swap! ctrl-fails inc))))
             (not (:out (ours cs))) (println (str "control " id ": left (" subject " not printed in this run: " (first (byid subject)) ")"))
             :else
             (let [p (if (= kd :full-registry)
@@ -239,14 +315,14 @@
                                         (map #(str "a reason names the run's path: " (first %)) (filter #(re-find #"/cases/c\d+\.mlir" (str (nth % 2))) rows))
                                         (when (pos? @ctrl-fails) [(str @ctrl-fails " controls did not behave")]))))]
         (when record?
-          (spit out (str (header self-test? version) "[\n" (apply str (map (fn [[i r w]] (str "[" (q i) " " r " " (q w) "]\n")) (sort-by first rows))) "]\n"))
+          (spit out (record-text (header self-test? version) rows))
           (println (str label ": recorded " (count rows) " rows into " out)))
         (when-not record?
-          (if-let [old (slurp-opt out)]
-            (let [oldm (into {} (map (fn [[i rr]] [i rr]) (read-string (str/replace old #"(?m)^;;.*$" ""))))]
-              (doseq [[i rr] (sort-by first oldm) :when (and (= rr :pass) (not= :pass (first (byid i))))] (swap! problems conj (str "was :pass, now " (first (byid i)) ": " i)))
-              (doseq [[i] rows :when (not (contains? oldm i))] (swap! problems conj (str "not recorded: " i))))
-            (swap! problems conj (str "no record " out " (judge --canonical --record first)"))))
+          ;; the rows are the record's, byte for byte (queue 633, P5), and the comparison's controls
+          (let [old (slurp-opt out)
+                oldm (when old (into {} (map (fn [[i rr]] [i rr]) (read-string (str/replace old #"(?m)^;;.*$" "")))))]
+            (doseq [[i rr] (sort-by first oldm) :when (and (= rr :pass) (not= :pass (first (byid i))))] (swap! problems conj (str "was :pass, now " (first (byid i)) ": " i)))
+            (check-record! (record-text (header self-test? version) rows) out ctrls problems "judge --canonical --record records the run")))
         (doseq [p (take 40 @problems)] (println (str "FAIL: " p)))
         (if (empty? @problems)
           (println (str label ": ok"))
