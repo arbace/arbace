@@ -1121,14 +1121,14 @@ controls' absence expected: a measurement).
 **Read and print** (the round trip: `:full` printed back byte for byte, the `.ae` read back, the generic print read again, the
 canonical print read again): 9,904 pass, 354 n/a (the reader rejects a section that expects errors), 717 not passing:
 
-| kind | sections | what | owner |
-|---|---|---|---|
-| custom C++ parser not ported | 292 | 29 ops: spirv 192 (SpecConstant 64, mlir.selection 38, EntryPoint 32, CompositeInsert 15, 15 more 43), pdl_interp.func 49, emitc 45 (func 24, expression 9, do 7, include, if, for), shape.function_library 4, test 2 | E1 |
-| `custom<NAME>` directive not registered | 110 | spirv 58 (ImageOperands 52, SwitchOpCases 6), transform 23, emitc 22, pdl 7 | E1 (C++ pairs) unless D |
-| format engine | 100 | a type with no resolver 95 (arm_sme 63, spirv atomics 20, arm_sve 12), a TypesMatchWith transformer 5 | D |
-| no parser, no ODS record | 25 | transform.test.* (the test extension) | H or E1 |
-| read error, valid section | 144 | E1's alias bug 61 (vector.transfer_read/write, memref.global), spirv.GlobalVariable 1; not MLIR 52 (Target/Wasm); `#gpu.loop_dim_map`'s bare affine maps 17; example tools' dialects 14 (toy, transform.my) | E1; corpus; attribute syntax; by design |
-| fail | 46 | `:full` layer 17 (spirv.module with an empty body 16, irdl.dialect 1), canonical print in a valid section 4, canonical print of a section expecting errors 18, a nil form printed 5, the test dialect's C++ attribute and type parsers 2 | P; M and P; E1 |
+| kind | sections | what | owner | at b198ac3bd (below) |
+|---|---|---|---|---|
+| custom C++ parser not ported | 292 | 29 ops: spirv 192 (SpecConstant 64, mlir.selection 38, EntryPoint 32, CompositeInsert 15, 15 more 43), pdl_interp.func 49, emitc 45 (func 24, expression 9, do 7, include, if, for), shape.function_library 4, test 2 | E1 | 262 pass; 13 at their expected errors (sections that expect errors, now read up to MLIR's message); 6 fail, MLIR's own unreadable prints (the table below); 11 custom: Rewrite/pdl-bytecode.mlir's `pdl_interp.get_value_type`, behind `pdl_interp.func` before (its TypesMatchWith transformer getGetValueTypeOpValueType, D's) |
+| `custom<NAME>` directive not registered | 110 | spirv 58 (ImageOperands 52, SwitchOpCases 6), transform 23, emitc 22, pdl 7 | E1 (C++ pairs) unless D | 97 pass, 13 at their expected errors (D's directives3, merged) |
+| format engine | 100 | a type with no resolver 95 (arm_sme 63, spirv atomics 20, arm_sve 12), a TypesMatchWith transformer 5 | D | 100 pass (D's, merged) |
+| no parser, no ODS record | 25 | transform.test.* (the test extension) | H or E1 | 25 custom here; in the ODS table on mlir2-D-format3 629dc04e7 (D's, decision (a): 25 of 25 pass there) |
+| read error, valid section | 144 | E1's alias bug 61 (vector.transfer_read/write, memref.global), spirv.GlobalVariable 1; not MLIR 52 (Target/Wasm); `#gpu.loop_dim_map`'s bare affine maps 17; example tools' dialects 14 (toy, transform.my) | E1; corpus; attribute syntax; by design | 78 pass (the alias bug's 61 with spirv.GlobalVariable's, loop_dim_map's 17); 66 held for the user (Target/Wasm 52, Examples' Toy 10 and transform 4) |
+| fail | 46 | `:full` layer 17 (spirv.module with an empty body 16, irdl.dialect 1), canonical print in a valid section 4, canonical print of a section expecting errors 18, a nil form printed 5, the test dialect's C++ attribute and type parsers 2 | P; M and P; E1 | 18 pass (P8's 17, the test dialect's typedefs 1); 27 fail (P's and M's: canonical prints 22, nil forms 5); 1 custom: mlir-tblgen/op-format.mlir#0, past CompoundAAttr, at the test dialect's `custom<CustomDirectiveOperands>` (D's) |
 
 **The verifier** over tier 2: expects 4,178 (927 pass, 736 fail, 1,107 refused by the ODS half, 187 custom, 1,221 left),
 valid 4,493 (4,277 pass, 82 fail: E1's alias bug 59, the verifier's false positives 16 (tosa.cond_if 4, wasmssa.import_global 3,
@@ -1176,7 +1176,7 @@ CompositeInsertOp, EntryPointOp, ExecutionModeOp, ExecutionModeIdOp, INTELSubgro
 SpecConstantCompositeOp, EXTSpecConstantCompositeReplicateOp and SpecConstantOperationOp (its inline generic op); ExecutionModel
 and ExecutionMode from the ODS table's enums, SelectionControl from SPIRVBase.td:3984-3986. Every type a parser inspects is seen
 through an alias (P's `seen`, DECISION 633-E1-9). Cases: nine sections, eleven error cases (the pinned structure-ops.mlir's where
-it has them), three canonical cases (below); 18 controls (each printer muted, one parser's message against another's, each
+it has them), three canonical cases (below); 19 controls (15 printers muted, one parser's message against another's, each
 canonical case's run against another's expectations: the ops-test's new mode `:canonical`).
 
 Measured on tier 2's 2,117 SPIR-V sections (the round trip, 10:41:55Z-10:42:09Z) and 1,149 (the verifier, 10:42:09Z-10:43:23Z), against
@@ -1193,7 +1193,47 @@ DECISION 633-P8):
 |---|---|---|---|
 | `spirv.INTEL.SubgroupBlockWrite` | `spirv.INTEL.SubgroupBlockWrite %ptr, %value : i32` | INTELSubgroupBlockWriteOp::print (SPIRVOps.cpp:1502-1505) prints no storage class; ::parse (1478-1500) reads it first with parseEnumStrAttr (`expected attribute value` at the pointer). The pinned CHECK lines (Dialect/SPIRV/IR/group-ops.mlir:119, :127) expect the print as it is | `Dialect/SPIRV/IR/group-ops.mlir#12`, `#13`, `Target/SPIRV/subgroup-block-intel.mlir#0` |
 | `spirv.CopyMemory` with one memory access | `spirv.CopyMemory  "Function" %a,  "Function" %b ["Volatile"],  ["Volatile"] : f32` | printSourceMemoryAccessAttribute (MemoryOps.cpp:106-132) prints `, ` always and falls back to the target's `memory_access` and `alignment` when the op has no `source_memory_access`; CopyMemoryOp::parse (481-520) reads the second list as `source_memory_access`, so the print reads back to an op with both. The CHECK line (Dialect/SPIRV/IR/memory-ops.mlir:686) matches it through `%{{.*}}` | `Target/SPIRV/memory-ops.mlir#5` |
-| `emitc.expression ... noinline` | `emitc.expression %a, %b : (i32, i32) -> i32 {` | ExpressionOp::parse (EmitC.cpp:487-531) sets `do_not_inline` on `noinline` (491-493); ExpressionOp::print (533-546) prints neither the keyword nor an attribute dictionary, so the print reads back without it | (tier2.ae, below) |
+| `emitc.expression ... noinline` | `emitc.expression %a, %b : (i32, i32) -> i32 {` | ExpressionOp::parse (EmitC.cpp:487-531) sets `do_not_inline` on `noinline` (491-493); ExpressionOp::print (533-546) prints neither the keyword nor an attribute dictionary, so the print reads back without it | `Dialect/EmitC/ops.mlir#0`, `Target/Cpp/expressions.mlir#0` ((2)-(4), below) |
+
+**(2) The other C++ ops, (3) the test dialect's C++ attribute and type, (4) `#gpu.loop_dim_map`'s maps.** A new namespace,
+`arbace/repr/mlir/ops/tier2.ae`, required by `dialects.ae` after D's `ops.directives3` (one line, announced on the board):
+EmitC.cpp's ExpressionOp (:487 parse, :533 print: the operands shadowed in the region when they are unique, the entry block's
+arguments written when they recur, `noinline` as `do_not_inline`; its default dialect emitc, EmitC.td:620-622), ForOp (:653,
+:699), FuncOp (:808, :820), IfOp (:920, :950), IncludeOp (:1044, :1033) and DoOp (:1807, :1755: an empty body gets an unnamed
+block, `emplaceBlock`); PDLInterp.cpp's FuncOp (:215, :227); Shape.cpp's FunctionLibraryOp (:1235, :1261) and FuncOp (:1315,
+:1327, the library's functions); TestOpDefs.cpp's TestWithBoundsRegionOp (:940, :955) and ConversionFuncOp (:1015, :1028); the
+function-like ones over E1's port of function_interface_impl (`ops/funclike.ae`). (3): TestAttributes.cpp's CompoundAAttr
+(:37-61) and TestTypes.cpp's CompoundAType (:152-178), `#test.cmpnd_a<1, !test.smpla, [5, 6]>`, through attrs' `register-def!`
+(the list's loop `while (!*parser.parseOptionalInteger(i))` dereferences an empty optional when no integer follows, which C++
+leaves undefined: taken as the list's end); the test extension's 25 ops go into the ODS table (D's, the coordinator's decision
+(a)). (4): attrs.ae's `:affine-map` field (F's file; the coordinator's approval, announced on the board) as
+`FieldParser<AffineMap>` (DialectImplementation.h:196-203: `parseAffineMap`, the bare map) and printed bare (`$_printer <<
+$_self`); before it read an attribute, `affine_map<...>`, which MLIR does not take there. Only `#gpu.loop_dim_map`'s `map` and
+`bound` reach the case: of `mlir/ods.edn`'s three defs with an `AffineMap` parameter, builtin's `affine_map` is read by builtin's
+parser and `sparse_tensor.encoding` by its own C++ parser (`attrs/sparse_tensor.ae`). Cases: fourteen sections (the pinned
+tests' spellings, by file), seven error cases (the parsers' messages, and loop_dim_map's map written as an attribute), one
+canonical case (below); 18 controls (each printer muted; the new mode `:mute-def`, a dialect def's printer printing `<>`, for
+CompoundA's two and loop_dim_map; one parser's message against another's; the canonical case against SubgroupBlockWrite's).
+
+Measured on tier 2 whole (E1k's two lists, 10,975 sections and 8,671) at `b198ac3bd`, after mlir2-1208 `2e53b863d` was merged
+(`624252945`: D's tier-2 format engine and `ops/directives3.ae`, L10; `dialects.ae`'s two new lines both kept, D's first): the
+round trip 10:55:22Z-10:56:47Z (2.2 GB peak), the verifier 10:56:47Z-11:09:22Z (2.1 GB peak), through the guard, nothing
+recorded. The round trip: 10,459 pass (9,904 at E1k's measurement), 37 custom (527), 446 error (498), 33 fail (46); by the
+measurement's kinds, the table's last column. The verifier: valid 4,459 pass (4,277), 22 fail (82), 12 custom (134); expects 964
+pass (927), 740 fail (736), 1,229 refused by the ODS half (1,107), 8 custom (187), 1,237 left (1,221). No section that passed
+passes no longer, at either level. The four expects sections that fail now (custom before), `Dialect/EmitC/invalid_ops.mlir#48`,
+`#50`, `#65`, `#84`, are read now and expect C++ verifiers not ported (emitc.return's, emitc.func's, emitc.global's and
+emitc.field's `verify`: the class op-verifier). One port fixed on the way: emitc.do's empty body (`Target/Cpp/do.mlir#0`'s
+`emitc_do_with_empty_body`, `:full` printing an item more than it read) is DoOp::parse's `emplaceBlock`, an unnamed block
+(`b/ensure-block`, as spirv.module's since P8), not `asm/from-empty-region`, whose `{}` merge is for a printer that prints no
+region.
+
+The core tier re-proved at `b198ac3bd` (`.tmp/e1/e1k/proofs-t2.sh`, 10:55:07Z-11:30:39Z, through the guard, one process at a
+time): ops-test 1,810 ok (365 controls), 0 failing; the round trip 9,343 sections, 8,807 pass, 2 empty-entry-block, 534
+expects-errors (core-conversion 785: 784 pass, 1 printer-elides; samples 10 of 10; its controls hold); print-check 184 files,
+181 pass, 3 refused, OK; diag `--verify expects valid`: expects 2,723, 2,263 pass, 2 fail, 458 left, valid 4,707 of 4,707 (its
+controls hold); the oracle record (Homebrew LLVM 23.1.7, SHA-256 `1399561447c0...`, unchanged) judged generic and canonical:
+7,523 sections, 5,983 pass, 1,540 expected-error each. The same numbers as at the alias fix: nothing worse.
 
 ## 23.1.7 against the pin
 
@@ -1216,3 +1256,8 @@ mlir-linalg-ods-yaml-gen.cpp, LinalgInterfaces.cpp, LLVMOps.td, TransformOps.td)
 23.1.7 agrees with the pin on every row that moved. E1j the same: none found; every port read from the pinned sources
 (ControlFlowOps.cpp, MemoryOps.cpp, SPIRVParsingUtils.h, SPIRVDialect.cpp, SPIRVBase.td); the pinned cases' messages are the
 SPIR-V tests' `expected-error` texts, E1's own the C++'s `emitError` texts.
+E1k the same: none found; every port read from the pinned sources (SPIRVOps.cpp, ControlFlowOps.cpp, MemoryOps.cpp,
+SPIRVBase.td, EmitC.cpp, EmitC.td, PDLInterp.cpp, Shape.cpp, TestOpDefs.cpp, TestAttributes.cpp, TestTypes.cpp,
+DialectImplementation.h, AffineParser.cpp); the pinned cases' messages are the tests' `expected-error` texts, E1's own the
+C++'s `emitError` and `emitOpError` texts; the three unreadable prints (the table in (2)) are the pin's printers, and the pinned CHECK
+lines that cover two of them (group-ops.mlir:119, :127; memory-ops.mlir:686) expect them as they are.
