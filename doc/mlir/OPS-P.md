@@ -676,6 +676,18 @@ add-locs, 2026-12-08T18:34:50Z); `-verify-diagnostics` checks lines only, so ops
 (`%0 = "testd.eq"() : () -> i64` at 2:8), with the control `irdl-loc-results-eq` (irdl's `:loc-results`, the first result's
 place, 2:3: it must differ and does).
 
+### L10's add-locs, reviewed
+
+L moves the parser's location rules into asmprinter's add-locs (L10, announced 2026-12-09T09:30:33Z, the diff posted at
+09:41:55Z): an op at its name's token, and linalg's built regions as LinalgOps.cpp builds them. P's review (the board, P7 (3)):
+OK to commit. Each rule matches the pin: Parser.cpp:1263 (parseOperation's `loc`, errors only), :1529, :2085 and :2181;
+fillStructuredOpRegion :151 and :161, buildGenericRegion :1116-1134, TransposeOp::parse :2067-2069 and BroadcastOp's
+(buildIdentityRegion over the operands), addBodyWithPayloadOp :1546-1580. The diff tells a parser-built region by its arguments
+having no position, and our reader supports that test: written arguments carry `:mlir/at` (generic.ae's ssa-use), built ones
+and built ops none (linalg.ae, build.ae). One minor point, not blocking: the values' locations are one flat map in walk order, so an
+operand defined in a block listed later would take a stale same-named value's location. ASMPRINTER.md's Locations paragraph goes
+with L's commit (the text given to L).
+
 ### P7's measure
 
 On mlir2-P-print, through the guard, times from `date -u` (2026-12-09):
