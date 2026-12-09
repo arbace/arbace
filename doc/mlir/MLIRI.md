@@ -1163,3 +1163,13 @@ programs into a cache of its own: the same KEY, every program the same bytes (`c
 both at once on one empty cache, 07:43:00Z to 07:43:18Z, and `--race --all`, eval's whole list in both at once, 07:43:33Z to
 07:45:48Z: both runs pass against the record, no build fails, each of the 297 programs built once (166 by one, 131 by the other: the
 other waited on the entry's lock and found it), no builder's directory left.
+
+Then on the shared cache itself (`/root/arbace-mac/.tmp/mliri-aot`, created by the first run; HEAD ed20be58a, the key
+`b5f6af00...`): `eval --aot` cold 07:45:55Z to 07:47:45Z, 297 programs built, none failed, 625 runs, 619 pass, 6 fail, as recorded
+(the record compared, exit 0); `synth eval --aot` cold 07:47:45Z to 07:52:38Z, 570 programs built, 566 of 566 pass; warm, `eval
+--aot` 07:52:38Z to 07:54:11Z and `synth eval --aot` 07:54:11Z to 07:56:07Z, 0 built (704 and 570 cached), the same verdicts. The
+cold builds were quick (0.11 s and 0.31 s mean) because Go's build cache was warm from the race's identical builds; the cold
+build from an empty Go cache stays §9.1's and §11.1's. The cache then held 867 entries, 5.2 GiB, no `PK.new.PID` and no cut
+entry left. test/gate/caches-test.bash: the plain test all ok (18); `--coverage` now covers `.tmp/mliri` and `.tmp/mliri-aot`,
+and still fails on the other names it lists, none of them this file's (the MLIR rows D adds, and rv64i's `guest-goroot`, `rv64i`,
+`rv64i-torture`).
