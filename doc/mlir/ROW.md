@@ -84,10 +84,11 @@ Q4; D6 measured at fd6ba1011, d651f058f merged) with this branch's changes (64 o
 
 | | read | eval | AOT | print |
 |---|---|---|---|---|
-| MLIR | 16,571 / 5 / 0 (992 n/a, not in the denominator) | 1,219 / 15 / 4 (2 n/a, not in the denominator) | 1,190 / 11 / 4 | 17,160 / 107 / 4 (537 n/a, not in the denominator) |
+| MLIR | 16,571 / 5 / 0 (992 n/a, not in the denominator) | 1,220 / 7 / 4 (9 n/a, not in the denominator) | 1,191 / 3 / 4 (7 n/a, not in the denominator) | 17,161 / 107 / 3 (537 n/a, not in the denominator) |
 
 That is the row on `mlir2-row-3` (next's 60510e7a9, where the row landed, then `mlir2-1208`'s 063184d1c: P6, Q6b, N11 and the
-oracle re-record after M5; then 64fe35cc6: Q7's first step, E1j and L9). With 063184d1c alone: read 16,569 / 5 / 2 (992 n/a),
+oracle re-record after M5; then 64fe35cc6: Q7's first step, E1j and L9; then fa86498d6: P7 and N12). With 64fe35cc6 and not
+fa86498d6: eval 1,219 / 15 / 4 (2 n/a), AOT 1,190 / 11 / 4, print 17,160 / 107 / 4 (537 n/a), read as now. With 063184d1c alone: read 16,569 / 5 / 2 (992 n/a),
 print 17,153 / 99 / 19 (537 n/a), eval and AOT as now. At e6f44a606, the head that landed: eval 1,214 / 7 / 16 (2 n/a), AOT 1,185 / 3 / 16, print 17,152 / 99 /
 19 (538 n/a), read as now. At 8a4c9aaa3, before M5: read 16,254 / 5 / 122 (1,187 n/a), print 17,153 / 99 / 19 (537 n/a), eval and AOT as now. At cdb8790bd (S2's step): read 16,246 / 5 / 136 (1,181 n/a), eval 1,190 / 7 / 38 (2 n/a), AOT 1,161 / 3 / 38, print 17,158 / 100 /
 19 (531 n/a). At fd6ba1011, before the rulings, the M3 and E1f records and N7: read 16,124 / 1,137 / 307, eval 1,072 / 7 / 46, AOT 589 / 3 / 41,
@@ -102,17 +103,17 @@ D633-13 (a)).
 | read | `bin/repr-mlir roundtrip` | 9,601 sections pass, 537 not (9,599 and 539 before E1j, 9,600 and 538 before M5, 9,606 and 532 at cdb8790bd, 9,678 and 460 at fd6ba1011) |
 | read | `bin/repr-mlir diag check --verify` | 6,970 sections pass, 460 not, all classed n/a or by design (6,654 and 776 before M5, 6,640 and 790 at cdb8790bd, 6,446 and 984 at fd6ba1011) |
 | read | the lexical level (beside) | shown, not counted |
-| eval | `bin/repr-mlir eval` | 624 runs pass, 15 not (619 and 19 before N11, 601 and 35 at N7, 589 and 44 before) |
+| eval | `bin/repr-mlir eval` | 625 runs pass, 14 not (624 and 15 before N12, 619 and 19 before N11, 601 and 35 at N7, 589 and 44 before) |
 | eval | `bin/repr-mlir synth eval` | 566 programs pass, 0 not (since N9; 560 and 6 at S2's 566 programs, 459 of 459 at N7) |
 | eval | `bin/repr-mlir runner check` (through `reap-rows`) | 29 runs pass, 6 not (27 and 8 before R's re-record) |
 | eval | mliri's parser held to the reader (beside) | shown, not counted |
-| AOT | `bin/repr-mlir eval --aot` | 624 runs pass, 15 not (619 and 19 before N11, 601 and 35 at N7, 589 and 44 before) |
+| AOT | `bin/repr-mlir eval --aot` | 625 runs pass, 14 not (624 and 15 before N12, 619 and 19 before N11, 601 and 35 at N7, 589 and 44 before) |
 | AOT | `bin/repr-mlir synth eval --aot` | 566 programs pass, 0 not (560 and 6, all "as eval", at S2) |
 | print | the round trip's print side | 9,601 sections pass, 537 not (9,599 and 539 before E1j, 9,600 and 538 before M5) |
-| print | `bin/repr-mlir print-check` | 180 files pass, 4 not (179 and 5 before P6, 178 and 6 before P5) |
+| print | `bin/repr-mlir print-check` | 181 files pass, 3 not (180 and 4 before P7, 179 and 5 before P6, 178 and 6 before P5) |
 | print | `bin/repr-mlir bytecode roundtrip, check` | 7,379 checks pass, 107 not, 8 of them `:rejected` (7,374 and 112 before L9, 7,336 and 115 before L7) |
-| print | `bin/repr-mlir oracle judge --canonical` (beside) | shown, not counted: 5,981 cases pass, 1,542 not, all `:expected-error`, n/a (633-D19 (a)); 5,980 and 1,543 at E1i, 5,899 and 1,624 at P5 |
-| print | `bin/repr-mlir oracle judge` (beside) | shown, not counted: 5,981 cases pass, 1,542 not, all `:expected-error`, n/a; 5,980 and 1,543 at E1i, 5,714 and 1,809 at P5 |
+| print | `bin/repr-mlir oracle judge --canonical` (beside) | shown, not counted: 5,983 cases pass, 1,540 not, all `:expected-error`, n/a (633-D19 (a)); 5,981 and 1,542 before P7, 5,980 and 1,543 at E1i, 5,899 and 1,624 at P5 |
+| print | `bin/repr-mlir oracle judge` (beside) | shown, not counted: 5,983 cases pass, 1,540 not, all `:expected-error`, n/a; 5,981 and 1,542 before P7, 5,980 and 1,543 at E1i, 5,714 and 1,809 at P5 |
 
 The whole matrix as `bin/reap` printed it (`.tmp/row/r1-reap.log` in the worktree): Clojure, Java, Go, C, C++, Scheme, OCaml, Python,
 LLVM, Rust, Haskell, the three assembly rows and WebAssembly as recorded, then MLIR's row above (sixteen rows, 64 cells).
@@ -137,12 +138,12 @@ user, 2026-12-09".
 |---|---|---|---|---|
 | `divergences-read.edn` | read, print | `:empty-entry-block`, `:printer-elides` | `:custom-syntax`, `:custom-cpp`, `:format-engine`, `:custom-directive`, `:canonical-invalid`, `:tier-2-op` (closed by E1j: none of these holds a row) | `:expects-errors` (D633-11 (a)) |
 | `divergences-diag.edn` | read | `:verifier-self-test` | `:custom-not-ported`, `:ods-refused`, `:reader-diverges`, `:ods-invariants`, `:op-verifier`, `:not-ported`: no row since M5 (`:not-ported` 79, `:op-verifier` 37, `:ods-refused` 3 and `:reader-diverges` 1 at 8a4c9aaa3), kept as M's | `:left-to-passes` (D633-11 (a)) |
-| `divergences-eval.edn` | eval, AOT | `:pipeline-representation`, `:transform-not-preserving`, `:undefined-contents` | `:unread-custom`, `:unread-error`, `:target-intrinsics` | |
+| `divergences-eval.edn` | eval, AOT | `:pipeline-representation`, `:transform-not-preserving`, `:undefined-contents`, `:vl-below-svl` (N11's, emptied by N12: VL 512 bits) | `:unread-custom`, `:unread-error`, `:target-intrinsics` | `:pin-rejects` (N11's, n/a since N12: 633-N11 (d), the user, 2026-12-09, extending 633-D19 (a)) |
 | `divergences-synth.edn` | eval, AOT | `:pin-contradiction` (S2's, no row) | `:mliri-bug` (kind `:mliri-bug`, mapped), `:unread` | |
 | `divergences-synth-aot.edn` | AOT | (none: the AOT rows take eval's classes) | | |
 | `divergences-runner.edn` | eval | `:object-file`, `:math-approximation`, `:math-expansion` | `:mliri-op`, `:mliri-runtime-function` | `:asserts` (D633-13 (a)) |
 | `divergences-eval-aot.edn` | AOT | (none: the AOT rows take eval's classes) | | |
-| `divergences-print.edn` | print | (none: `:unverified-ir` closed by P5) | `:bytecode`, `:custom-cpp`, `:custom-directive`, `:format-refusal`, `:op-unknown`, `:dialect-attr-type`, `:defaults`, `:irdl-dynamic`, `:options`, `:byte-tools` | `:pass-pipeline`, `:tool-cli`, `:other-tools` (D633-13 (a)) |
+| `divergences-print.edn` | print | (none: `:unverified-ir` closed by P5) | `:bytecode`, `:custom-cpp`, `:custom-directive`, `:format-refusal`, `:op-unknown`, `:dialect-attr-type`, `:defaults`, `:irdl-dynamic` (closed by P7: no row), `:options`, `:byte-tools` | `:pass-pipeline`, `:tool-cli`, `:other-tools` (D633-13 (a)) |
 | `divergences-bytecode.edn` | print | `:invalid-bytecode`, `:test-dialect-1.12`, `:unregistered-props-below-v5`, `:native-props-below-v5`, `:rejected-by-both` (since L9, from the row's file, DECISION 633-D16), `:distinct-across-textual-entries` (L9) | `:pass-not-simulated`, `:custom-encoding`, `:native-properties`, `:test-dialect-interfaces`, `:run-input-not-read` (L9 closed `:textual-print` and the rest) | |
 | out of the matrix: `divergences-translate.edn` | (D12) | `:other-tools`, `:cross-section-checks` (`:design`) | `:reader`, `:other-dialects`, `:llvm-constructs`, `:dialect-builders` | `:no-check-lines` |
 | out of the matrix: `divergences-import.edn` | (D12) | `:cross-section-checks` (`:design`) | `:debug-info`, `:intrinsics`, `:datalayout-parse` | `:asserts`, `:no-checks` |
@@ -451,34 +452,38 @@ expected-error each. D's `:expected-error` class, n/a since 633-D19 (a), covers 
 
 ## 6. Scores (write-ahead)
 
-`bin/crops-score --crop mlir` on `mlir2-row-3` with `mlir2-1208`'s 64fe35cc6 merged (adea35ab9: Q7's first step, E1j, L9):
+`bin/crops-score --crop mlir` on `mlir2-row-3` with `mlir2-1208`'s fa86498d6 merged (5065e8e7b: P7 and N12, after 64fe35cc6's Q7
+first step, E1j and L9):
 
 | crop | completeness | (without by design) | maturity | independence |
 |---|---|---|---|---|
-| MLIR | 99.1% | 99.8% | 100.0% | 100.0% |
+| MLIR | 99.5% | 99.8% | 100.0% | 100.0% |
 
-(0.9914 and 0.9983. Before L9 and E1j, with 063184d1c merged: 0.9912 and 0.9980. The row as landed, e6f44a606: 99.0% / 99.3% /
+(0.9946 and 0.9983. Before P7 and N12, with 64fe35cc6 merged: 0.9914 and 0.9983. Before L9 and E1j, with 063184d1c merged: 0.9912 and 0.9980. The row as landed, e6f44a606: 99.0% / 99.3% /
 91.7% / 100.0%. At 8a4c9aaa3, before M5: 98.8% / 99.1%; at cdb8790bd, S2's step: 97.8% / 98.2%; at fd6ba1011, before the
 rulings: 94.2% / 96.8% / 91.7% / 100.0%.)
 
-- **Completeness 99.1%**, the mean of read 99.97%, eval 98.5%, AOT 98.8% and print 99.4%. Without by design it is 99.8% (100.0%,
+- **Completeness 99.5%**, the mean of read 99.97%, eval 99.1%, AOT 99.4% and print 99.4%. Without by design it is 99.8% (100.0%,
   99.7%, 99.7%, 99.98%).
   - What keeps it short of 100 is the classed non-passes; every one is in a class.
   - **Read:** its 992 n/a are outside the denominator: 534 sections MLIR rejects on purpose and 458 whose diagnostics are a pass's
     (D633-11 (a), the user, 2026-12-08). Its 5 by design are `:empty-entry-block` 2, `:printer-elides` 1 and diag's
     `:verifier-self-test` 2. It has nothing deferred since E1j closed `:tier-2-op`. Since M5, diag's deferred classes hold no row
     (at 8a4c9aaa3: `:not-ported` 79, `:op-verifier` 37, `:ods-refused` 3 and `:reader-diverges` 1).
-  - **Eval:** its 15 by design are N11's `:pin-rejects` 7 and `:vl-below-svl` 1, by design until N12, and eval's own three plus
-    the runner's four. Its 4 deferred are `:target-intrinsics`, x86's VRSQRTPS approximation and inline assembly: 16 before N11,
-    32 before N8. The synthetic corpus has none since N9, and the runner has none since R's re-record. AOT's 11 and 4 are the
-    same runs, "as eval".
-  - **Print:** 17,160 pass. Its 4 deferred are the bytecode level's `:pass-not-simulated` 3 (-canonicalize and
-    -test-lazy-loading's materialization) and print-check's `:irdl-dynamic` 1; 19 before L9 and E1j. Its 107 by design come from
+  - **Eval:** its 7 by design are eval's own three and the runner's four. Its 9 n/a are N11's `:pin-rejects` 7 (n/a since N12,
+    633-N11 (d)) and the runner's `:asserts` 2 (D633-13 (a)). N12's VL of 512 bits emptied `:vl-below-svl` (1 before N12, when
+    the 15 by design held it and `:pin-rejects`). Its 4 deferred are `:target-intrinsics`, x86's VRSQRTPS approximation and inline
+    assembly: 16 before N11, 32 before N8. The synthetic corpus has none since N9, and the runner has none since R's re-record.
+    AOT's 3, 4 and 7 n/a are the same runs, "as eval".
+  - **Print:** 17,161 pass. Its 3 deferred are the bytecode level's `:pass-not-simulated` 3 (-canonicalize and
+    -test-lazy-loading's materialization); 4 before P7 closed print-check's `:irdl-dynamic` (test-cmath.mlir passes, print-check
+    181 of 184), 19 before L9 and E1j. Its 107 by design come from
     the round trip (3), and from the bytecode level: `:native-props-below-v5` 55, `:invalid-bytecode` 25, `:rejected-by-both` 8 (in
     L's file since L9, DECISION 633-D16), L9's `:distinct-across-textual-entries` 8, `:unregistered-props-below-v5` 5 and
     `:test-dialect-1.12` 3. Its 537 n/a are the round trip's 534 `:expects-errors` and print-check's three (D633-13 (a)).
   - **Not counted:** the oracle's two text records, beside the print cell (DECISION 633-D17 (b)): canonical and generic each pass
-    5,981 of 7,523, the other 1,542 n/a (633-D19 (a)). L9's bytecode oracle record (`test/mlir/oracle-bytecode-results.edn`,
+    5,983 of 7,523, the other 1,540 n/a (633-D19 (a)); 5,981 and 1,542 before P7's re-record (IR/invalid-unregistered.mlir#1
+    and #2 now pass). L9's bytecode oracle record (`test/mlir/oracle-bytecode-results.edn`,
     22,569 rows) is not wired; §5, D17.
 - **Maturity 100%** since the landing on next (60510e7a9), where the steps are gated: six items at 100% (the four cells recorded,
   every non-pass in a class, 10 of 10 check families with negative controls, the gate steps, the REAP row, records without a host
@@ -620,6 +625,25 @@ acc1a0752, M3 and E1f, merged into `mlir2-D-asm` and D7's classes committed ther
   (--record to keep them)": `diag-results.edn` at acc1a0752 was behind its code by 112 sections; 92848aa8b's records commit (the
   same code) re-recorded it to exactly this run (expects 1,933 / 133 / 3, valid 4,707 / 0), so the measurement stands for
   92848aa8b.
+
+**P7 and N12 (2026-12-09)**, at 5065e8e7b on `mlir2-row-3`. That is `mlir2-1208`'s fa86498d6 merged onto 938a2f49a, to which next
+was fast-forwarded. Logs are in `.tmp/row/r5*`.
+- `bin/reap` before the re-record, the moves expected:
+  - eval 1,219 / 15 / 4 (2 n/a) -> 1,220 / 7 / 4 (9 n/a) and AOT 1,190 / 11 / 4 -> 1,191 / 3 / 4 (7 n/a). eval and eval --aot
+    pass 625 runs and not 14. N12 runs at VL 512 bits (633-N9 (b)): `:vl-below-svl` is emptied (load-store-128-bit-tile.mlir
+    passes), and `:pin-rejects` 7 is `:na`, its `:decided` citing 633-N11 (d).
+  - print 17,160 / 107 / 4 -> 17,161 / 107 / 3 (537 n/a): P7's test-cmath.mlir passes (print-check 181 of 184) and
+    `:irdl-dynamic` is closed.
+  - read did not move.
+  - The beside oracle records: 5,983 pass and 1,540 n/a each (P7's re-record).
+- MLIR's matrix cells and scores line were re-recorded: 0.9946 / 0.9983 / 1.0000 / 1.0000.
+- `bin/gate-subsets crops --check` found `test/mlir/subsets.edn` stale, because `:vl-below-svl`'s file left the classed set.
+  `bin/gate-subsets crops` wrote it again: 103 of 296 (always 47, classed 14, essential 86). The other crops' subsets files were
+  put back; after it only llvm's, c's and scheme's differ, as on next.
+- `bin/reap`: 64 of 64 cells, 0 problems. `crops-score --judge --strict`: 0 problems. crops-mlir: 0 problems. records, markers and
+  `gate-key-crops-test` are ok.
+- gate_key: `env -u ARBACE_HOST_EXE bin/arbace-go --gate-key` gives 7ba746101d6c14baf18889d12de501405920da966399d31cacf3aff7fddbfc90,
+  as at 938a2f49a: unchanged. The changes outside the crop paths are `LICENSE.md` and test/ and doc/ files.
 
 **L9, E1j and Q7's first step (2026-12-09)**, at adea35ab9 on `mlir2-row-3`. That is `mlir2-1208`'s 64fe35cc6 merged onto
 eaf523183, to which next was fast-forwarded. Logs are in `.tmp/row/r4*`.
