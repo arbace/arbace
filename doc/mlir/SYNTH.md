@@ -50,13 +50,14 @@ crop's paths (`bin/lib/version.bash`'s `arbace_crop_paths`: `arbace/mlir/*`, `bi
   floats).
 - Printing (`float-print`): C's `%g` at precision 6 written exactly (`fmt-g`: the decimal rounded half to even, as glibc and musl
   write an exact tie), `-0`, `inf`, `-inf`, `nan`, `-nan`; `{{-?}}nan` and `{{-?}}0` where the definition leaves the sign open
-  (DECISION 633-S2).
+  (DECISION 633-S2); f8E8M0FNU's NaN `inf`, as the pin prints it (`arbace.mlir.synth.e8m0`'s `print-e8`, DECISION 633-N9 (a)).
 - Literals (`float-lit`): a short exact decimal when there is one, else the bit pattern in hex
   (`Parser::parseFloatFromIntegerLiteral`), so that no literal is rounded by the reader.
 
 A generated case is a value the definition fixes. The values were never taken from mliri's output; mliri agreed on 456 of 459
-programs at S's record, its three disagreements its bugs, on 548 of 566 at S2's, its 18 disagreements six bugs, and on 560 of 566
-after N7 fixed two of them (below).
+programs at S's record, its three disagreements its bugs, on 548 of 566 at S2's, its 18 disagreements six bugs, on 560 of 566
+after N7 fixed two of them, and on all 566 since N8 fixed two more and N9 made the generator print f8E8M0FNU's NaN as the pin's
+runtime does, the third S2 reported not a bug of mliri's (below).
 
 ## The print formats (at the pin)
 
@@ -85,7 +86,7 @@ MLS11 (a)). Counts at the record: programs, CHECK lines, printed values (vector 
 | --- | ---: | ---: | ---: | ---: | ---: |
 | arith-int | 166 | 3,212 | 22,156 | 166 | 166 |
 | arith-float | 71 | 654 | 12,377 | 71 | 71 |
-| arith-smallfloat | 126 | 1,174 | 22,184 | 122 | 122 |
+| arith-smallfloat | 126 | 1,174 | 22,184 | 126 | 126 |
 | math | 46 | 171 | 2,469 | 46 | 46 |
 | index | 32 | 346 | 3,560 | 32 | 32 |
 | complex | 12 | 302 | 4,000 | 12 | 12 |
@@ -93,9 +94,9 @@ MLS11 (a)). Counts at the record: programs, CHECK lines, printed values (vector 
 | memref-scf | 2 | 75 | 75 | 2 | 2 |
 | scf | 59 | 333 | 2,346 | 59 | 59 |
 | arith-casts | 18 | 611 | 13,693 | 18 | 18 |
-| vector-shape | 10 | 323 | 4,284 | 9 | 9 |
-| memref-views | 5 | 401 | 401 | 4 | 4 |
-| total | 566 | 7,978 | 88,272 | 560 | 560 |
+| vector-shape | 10 | 323 | 4,284 | 10 | 10 |
+| memref-views | 5 | 401 | 401 | 5 | 5 |
+| total | 566 | 7,978 | 88,272 | 566 | 566 |
 
 At S's record: 459 programs (arith-smallfloat 120, index 23, the four S2 families absent), 6,286 CHECK lines, 64,529 values, 456
 passing; at S2's first record, before N7's fixes, 548 of 566 at both levels (index 22, complex 10). Values count a CHECK line's
@@ -125,7 +126,8 @@ S's corpus after the merge of mlir2-1208 at 546ba85e5 (N6's m2g, M2, D5; 2026-12
   NaN-only type and the largest finite value in a FiniteOnly one (APFloat.cpp:1490-1513, `handleOverflow`); a NaN-only type's negf
   of a NaN `{{-?}}nan`. Since S2 f8E8M0FNU too (`arbace.mlir.synth.e8m0`, DECISION 633-S10; 6 programs): extf to f32 of all 256
   bit patterns, truncf from f32 (ties up, below 2^-127 and the zeros 2^-127, the overflows and +inf a NaN), mulf, divf, addf of
-  twelve values against each, cmpf's sixteen predicates.
+  twelve values against each, cmpf's sixteen predicates; a NaN result printed `inf`, as the pin's runtime prints f8E8M0FNU's NaN
+  (DECISION 633-N9 (a)).
 - **math** (MathOps.td:154-1183; MathToLLVM.cpp:119-164; MathToFuncs.cpp:157-181, 384-411): absf, copysign (a NaN's sign kept,
   set), floor, ceil, trunc, round, roundeven, sqrt (correctly rounded) on f16, bf16, f32, f64 (32); fpowi on f16, f32, f64 by i32
   powers as `__mlir_math_fpowi` computes them, the cases whose every step is exact (3); ipowi on i8, i16, i32, i64 as
@@ -177,25 +179,29 @@ S's corpus after the merge of mlir2-1208 at 546ba85e5 (N6's m2g, M2, D5; 2026-12
 
 ## The classes
 
-`test/mlir/divergences-synth.edn` (goi's format). At the record (`mlir2-1208` 408e09002 merged, N7's mliri):
+`test/mlir/divergences-synth.edn` (goi's format). At the record (`mlir2-N-mliri`, N8's mliri and N9's generator, on `mlir2-1208`
+bd207af75 merged, the coordinator's local head at the record; the same records on 9b3c69451 merged, c3bedce7c):
 
-- `:mliri-bug` (6 rows, three bugs, found by S2's families and f8E8M0FNU), each with its evidence in `:bugs`:
-  - **vector.print of f8E8M0FNU** (S2: `arith-smallfloat/{truncf-f32,mulf,divf,addf}-f8E8M0FNU.mlir`): apfloat.go's `toF64Bits`
-    (go/arbace/mliri/apfloat.ae:179-208, APFloat::convertToDouble's bits) shifts a NaN's significand left by 53 - precision into the
-    double's fraction; f8E8M0FNU's precision 1 (APFloat.cpp:88-97, its NaN the exponent's all-ones pattern) puts it at bit 52,
-    outside the fraction's mask, so the double is +inf. APFloat keeps a NaN a NaN (APFloat.cpp:2531-2560) and printApFloat's `%lg`
-    prints `nan` (APFloatWrappers.cpp:83-90). Expected `truncf: ( 5.87747e-39, 5.87747e-39, nan, nan, 1, 2, ... )`, mliri `...,
-    inf, inf, ...`; every NaN lane differs (truncf's 4 of 27, and the overflows and NaN operands of mulf, divf and addf), nothing
-    else: the convert to f32 is right (extf-f8E8M0FNU-f32.mlir passes).
-  - **vector.to_elements** (S2: `vector-shape/elements.mlir`): mliri has no vector.to_elements (VectorOps.td:778-827); the pin
+- `:mliri-bug` (0 rows). The three bugs S2 reported (`:mliri-bug`'s 6 rows at S2's record, found by S2's families and f8E8M0FNU),
+  each settled:
+  - **vector.to_elements** (S2: `vector-shape/elements.mlir`): mliri had no vector.to_elements (VectorOps.td:778-827); the pin
     lowers it (ConvertVectorToLLVM.cpp:1994-2024, an n-D one unrolled first, ConvertVectorToLLVMPass.cpp:92-93), and
-    arith-to-apfloat's scalarization makes it (ArithAndMathToAPFloat/Utils.cpp:43-52). mliri stops at the first: `exit 1: mliri:
-    unsupported operation 'vector.to_elements'`, 1 of the program's 10 lines printed.
-  - **memref.expand_shape of a rank-0 memref** (S2: `memref-views/collapse-expand.mlir`): mliri gives the expanded memref
+    arith-to-apfloat's scalarization makes it (ArithAndMathToAPFloat/Utils.cpp:43-52). mliri stopped at the first (`exit 1: mliri:
+    unsupported operation 'vector.to_elements'`, 1 of the program's 10 lines printed). N8 registered it (`mlir2-N-mliri`
+    5edc18ef0, doc/mlir/MLIRI.md §11): the row passes.
+  - **memref.expand_shape of a rank-0 memref** (S2: `memref-views/collapse-expand.mlir`): mliri gave the expanded memref
     `memref<1x1x1xi32>` the strides `[0, 0, 0]`; the pin's lowering gives every size and stride 1
     (ExpandStridedMetadata.cpp:521-525, the pass -test-lower-to-llvm runs before the memref lowering, TestLowerToLLVM.cpp:68-69;
-    composed by the canonicalizer with the collapse of the 1x1 memref, ReshapeOpsUtils.h:366-420, each stride is 1 too). 1 of the
-    program's 116 lines differs.
+    composed by the canonicalizer with the collapse of the 1x1 memref, ReshapeOpsUtils.h:366-420, each stride is 1 too). N8 gave
+    it the pin's (5edc18ef0): the row passes.
+  - **vector.print of f8E8M0FNU's NaN** (S2: `arith-smallfloat/{truncf-f32,mulf,divf,addf}-f8E8M0FNU.mlir`): not mliri's bug.
+    S2 expected `nan` (APFloat keeps a NaN a NaN) and mliri printed `inf`; the pin prints `inf` too: printApFloat prints
+    `APFloat(sem, bits).convertToDouble()` with `%lg` (APFloatWrappers.cpp:83-90); initFromIEEEAPInt gives a format without
+    trailing significand bits the significand 1, its NaN too (APFloat.cpp:3720-3830); convert to IEEEdouble shifts it left by
+    53 - 1 = 52 and keeps it a NaN, unquieted (2450-2560; isSignaling false for a NaN-only type, 4392-4402); convertIEEEFloatToAPInt
+    clears the integer bit, leaving the exponent all ones over a zero fraction, +inf's bits (3443-3500). N8 classed the four rows
+    `:pin-print` (`:by-design`); N9 made the generator print that lane as the pin does (DECISION 633-N9 (a), below), the rows pass
+    and the class is gone.
 - `:pin-contradiction` (0 rows, by design; DECISION 633-S5 (a), the user's, 2026-12-08): the pin's lowering against its op's
   definition, the cases not generated, each with its evidence in `:contradictions`: remf on the small floats
   (ArithToAPFloat.cpp:528, IEEE remainder, against ArithOps.td:1337 and its folder ArithOps.cpp:1474-1483, fmod). A class that holds
@@ -341,9 +347,10 @@ by printU64); VectorOps.td at the pin holds no splat op (a scalar's broadcast an
 12711) convert toward zero; the pin's lowering of the small floats (ArithToAPFloat.cpp:166-297) calls
 `_mlir_apfloat_convert_to_int`, which converts with `NearestTiesToEven` (APFloatWrappers.cpp:107-122, "TODO: Custom rounding modes
 are not supported yet"): 1.5 gives 2 by the lowering and 1 by the definition (2.5 gives 2 by both). Options: (a) only integral
-inputs, which both convert alike (recommended; as built); (b) the definition's toward zero, mliri classed when it follows the
-lowering; (c) the lowering's nearest even, which contradicts the op's definition. The question goes to the coordinator with
-633-S5's (the pin's lowering disagrees with its op definition). sitofp and uitofp agree (both round to nearest even).
+inputs, which both convert alike; (b) the definition's toward zero, mliri classed when it follows the lowering; (c) the lowering's
+nearest even, which contradicts the op's definition. Decided: (a), the user's ruling, 2026-12-08 (relayed by the main session);
+as built. The same shape as 633-S5 (a): the pin's lowering disagrees with its op definition, and the cases where they differ are
+not generated. sitofp and uitofp agree (both round to nearest even).
 
 **DECISION 633-S10 (a): f8E8M0FNU is generated where APFloat settles it: non-negative values, no subtraction.** S7 deferred it. At
 the pin it is APFloat's semFloat8E8M0FNU (APFloat.cpp:88-97: precision 1, exponents -127 to 127, 8 bits, NaN-only, the NaN the
@@ -359,9 +366,16 @@ result may be negative or zero). Left for a later burst: the integer conversions
 types; for f8E8M0FNU their non-negative integral cases are settled, an integer zero's conversion not read here). Options: (a) as
 built (recommended); (b) deferred, as S7; (c) every op, negatives with a run's behaviour, which is not a definition.
 
+**DECISION 633-N9 (a): f8E8M0FNU's NaN is expected as the pin prints it, `inf`.** S2 expected `nan` from the definitions (a NaN
+result of truncf, mulf, divf, addf: +inf and an overflow a NaN in a NaN-only type, 2561-2565, 1490-1513) and found mliri printing
+`inf` in those lanes. The value is the definitions' NaN, but vector.print reaches it through printApFloat, and the pin's
+convertToDouble of f8E8M0FNU's NaN is +inf's bits (APFloat.cpp:3720-3830, 2450-2560, 4392-4402, 3443-3500; APFloatWrappers.cpp:83-90:
+the reading under "The classes"), so the pin's runner prints `inf`, as mliri does. Read in the pin's sources (llvm/lib/Support/APFloat.cpp,
+mlir/lib/ExecutionEngine/APFloatWrappers.cpp at llvmorg-23.1.5), not taken from a run. Options: (a) the generator prints a NaN
+result of f8E8M0FNU `inf` (`arbace.mlir.synth.e8m0`'s `print-e8`, the evidence a rule line of each program, `print-rule-nan`; as
+built, the coordinator's, 2026-12-08, track N, N9); (b) `nan` kept and the rows classed `:pin-print` (`:by-design`; N8's interim);
+(c) the NaN lanes left out, as 633-S5 (a) leaves a contradiction out (the lanes are settled at the pin: nothing to leave out).
+
 ## What is left
 
-- mliri's three bugs S2 found (f8E8M0FNU's NaN print, vector.to_elements, a rank-0 expand_shape's strides), forwarded to track N:
-  their rows leave `:mliri-bug` when they pass (`synth eval --record`, then `synth eval --aot --record`).
-- DECISION 633-S9's question (the pin's lowering against its op definition, as 633-S5's, decided (a): its contradiction would
-  join `:pin-contradiction`); f8E8M0FNU's integer conversions (633-S10); libm's functions from a pinned libm (633-S3 (b)).
+- f8E8M0FNU's integer conversions (633-S10); libm's functions from a pinned libm (633-S3 (b)).

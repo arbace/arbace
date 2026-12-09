@@ -552,7 +552,7 @@ operand is a memref): the rule for such ops above came from it.
   `llvm.fmuladd` on a host with FMA). `vector.fma` and `math.fma` are fused (rounded once) for every type since N3, as an
   aarch64 or x86-64-with-FMA host runs `llvm.intr.fmuladd` and `llvm.intr.fma`; a host without FMA unfuses `fmuladd`.
 - `vector.vscale` is 1 unless the program calls `setArmVLBits` (§4); a program whose output depends on the vector length
-  prints SVE's minimum's. In SME's streaming mode (since N8, §11) it is the SVL's, 2 (256 bits, the emulator's default, 633-N8
+  prints SVE's minimum's (the pin leaves the length to the hardware or the emulator; no verdict depends on it, 633-N9 (b), §12). In SME's streaming mode (since N8, §11) it is the SVL's, 2 (256 bits, the emulator's default, 633-N8
   (b)) unless the program calls `setArmSVLBits`. A scalable value made before `setArmVLBits` keeps its lanes (SVE leaves it undefined).
 - The complex ops' math functions are the C library's (libm's ports), as `-convert-math-to-libm` makes them: a pipeline whose
   `-convert-math-to-llvm` runs first gives `math.expm1` as exp(x) - 1 and `math.log1p` as log(1 + x), less accurate near 0
@@ -947,7 +947,8 @@ reinterprets an i8 buffer as `memref<?x?xi128>` (mliri's buffers hold one slot a
 bits), and its caller `test_load_store_zaq0`, not streaming (no tile op), sizes the 128-bit tiles by vector.vscale, VL's, before
 `vector_copy_i128` (streaming) loads a tile of SVL's size from them: at VL 128 and SVL 256 a 2 x 2 tile from a 1 x 1 view, out of
 bounds. On Linux's defaults (VL 512, SVL 256: `sve_default_vector_length` 64 bytes) it reads inside. Left: an emulation of
-memory's bytes, and VL's default (N3's 128 against the emulator's 512, a decision of its own).
+memory's bytes, and VL's default (N3's 128 against the emulator's 512, a decision of its own: 633-N9 (b), §12, the default
+unsettled by the pin, and at VL 512 the run still fails on memref.view's bytes).
 
 **The sparse ops at AOT** (DECISION 633-N8 (d)). The four ops a sparsifier kernel's body runs by their regions,
 `sparse_tensor.unary`, `binary`, `reduce` and `select` (Merger's kUnary, kBinary, kReduce, kSelect), were spEval's own rules
@@ -1075,3 +1076,46 @@ cache (owner `aot-synth`), 959.9 s in all, mean 1.68 s, at most 9.80 s, peak RSS
 `as-eval/pin-print`, ops in compiled regions 54,595, **none running its own exec** (vector.to_elements' 5 compiled), 18 controls
 ok; the rows that changed: elements.mlir and collapse-expand.mlir, both levels. Neither synth record holds a host path. The shared
 cache after both entry points' whole runs: 867 programs (297 eval's, 570 synth's), 5.2 GB.
+
+## 12. N9: f8E8M0FNU's NaN as the pin prints it, and VL's default
+
+**The synthetic corpus's f8E8M0FNU NaN lanes** (DECISION 633-N9 (a); the coordinator's, 2026-12-08, accepting 633-N8 (g)'s
+reading: the pin prints `inf`, mliri is right, and the generator's expectation is what was wrong). S's generator
+(`arbace.mlir.synth.e8m0`, S2's, given to track N for this) prints a NaN result of f8E8M0FNU as the pin's runtime prints it,
+`inf` (`print-e8`), and each of its four programs (truncf-f32-, mulf-, divf- and addf-f8E8M0FNU) states the evidence in a rule
+line (`print-rule-nan`: APFloatWrappers.cpp:83-90; APFloat.cpp:3720-3830, 2450-2560, 4392-4402, 3443-3500). `synth gen` rewrote
+those four files alone (their CHECK lines' NaN lanes, `nan` and the overflows' `{{-?}}nan`, now `inf`; a rule line more); the
+class `:pin-print` N8 made for them is gone, `:mliri-bug` stays empty; doc/mlir/SYNTH.md records it (its numbers, "The
+classes", the decision). Rejected: keeping `nan` with the rows classed by design (N8's interim): the generator's CHECK lines
+would hold a value the pin never prints; leaving the lanes out: they are settled at the pin.
+
+**VL's default** (DECISION 633-N9 (b)). The pin does not fix the SVE vector length a run starts with: `%mcr_aarch64_cmd` is
+`mlir-runner` or the build's emulator with the build's options (mlir/test/Integration/lit.local.cfg's configure_aarch64_mcr_cmd;
+`ARM_EMULATOR_EXECUTABLE`, `ARM_EMULATOR_OPTIONS`, lit.site.cfg.py.in:66-75; docs/Dialects/ArmSME.md names only the first), and
+its tests are written for any length: Linalg/CPU/ArmSVE/fill-1d.mlir:23-28 ("There are at least 4 f32 elements in every SVE
+vector. For implementations with wider vectors, you should see more elements being printed", four CHECK lines),
+pack-scalable-inner-tile.mlir:8-11 and 43-46 (`qemu-aarch64 -cpu max,sve-max-vq=[1-16]` named as one way to choose it; the test
+sets 256 bits itself), contraction.mlir:76 and 112 (a sum divided by vscale). The readings: (1) SVE's architectural minimum,
+128 bits (N3's, 633-N3 (a)): the length every test is written to pass at; (2) the emulator's default: QEMU's user mode with
+`-cpu max` starts at its `sve-default-vector-length`, which mimics Linux's `/proc/sys/abi/sve_default_vector_length`, 64 bytes
+(512 bits); that is known, not read at a pin here (no QEMU or kernel source on this host, no network), and the buildbot's
+options are not at the pin. Measured, so that the choice is seen not to matter: `bin/repr-mlir eval` with the driver started at
+VL 256 and at VL 512 (`.tmp/n/vlwrap.sh`, `mliridriver run --vscale 2|4`, 19:22:04Z to 19:23:58Z, and with the outputs kept
+19:24:39Z to 19:26:44Z): 625 runs, 619 pass, every row the record's (the six failures the same: load-store-128-bit-tile.mlir#8
+still on memref.view's bytes at VL 512 and SVL 256), the beside and floats checks and the controls as at 128. Six runs print
+differently at 256 and 512 and pass at each: fill-1d.mlir#1, pack-unpack-mmt4d.mlir#8, arrays-of-scalable-vectors.mlir#1,
+contraction.mlir #11 and #14, scalable-interleave.mlir#1 (the Async microbenchmarks' five print their timings, which differ run
+to run). Decided: the default stays 128 bits, reading (1), and the question is recorded unsettled by the pin with both
+readings; `--vscale N` runs another. An AOT record's digests would change with it (the six runs' stdout), its verdicts not.
+Rejected: 512 bits as the emulator's default: a build option, not the pin's, and known only from outside it.
+
+N9's results, on `mlir2-1208` bd207af75 merged (dae8f9a28; the coordinator's local head, 9b3c69451 posted after, its additions
+lit's and FileCheck's records, none of eval's or synth's inputs): `synth gen --check` 19:40:48Z to 19:40:57Z, byte for byte, 566
+programs; `synth eval --record` 19:40:57Z to 19:42:23Z, **566 of 566**, 25 controls ok; `synth eval --aot --record` 19:42:27Z to
+19:44:12Z, **566 of 566**, every module cached (the four programs' module text unchanged: only their CHECK lines changed, their
+AOT digests the same), no op on its own exec, 18 controls ok; the rows that changed: the four f8E8M0FNU programs, both levels.
+`bin/repr-mlir eval` 19:44:19Z to 19:45:13Z, `eval --aot` 19:45:13Z to 19:46:28Z and `eval --aot --essential` 19:46:28Z to
+19:47:36Z, each exit 0 on the records (625 runs, 619 pass, at both levels; 161 essential, 158 pass, 3 as eval).
+On `mlir2-1208` 9b3c69451 merged (c3bedce7c, 2026-12-09), each exit 0 on the records: `eval` 07:26:13Z to 07:27:06Z, `eval --aot`
+07:27:06Z to 07:28:20Z (625 runs, 619 pass at both levels), `synth eval` 07:28:20Z to 07:30:05Z and `synth eval --aot` 07:30:05Z
+to 07:32:13Z (566 of 566 at both).
