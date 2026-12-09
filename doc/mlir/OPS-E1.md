@@ -996,6 +996,8 @@ it passes either way, by P5's `<<NULL VALUE>>`).
   print-unsafe-null-operand passes); `ops-test` 1,428 checks, 0 failing; `diag check --verify expects valid` (487 s, peak
   2.59 GB) expects 1,947 pass, 119 fail, 3 refused, 654 left, valid 4,707 pass, 0 fail; `roundtrip` (128 s) core tier 8,808 pass,
   533 expects-errors, 2 empty-entry-block, conversion 782 of 785, samples 10 of 10, ok: no row moves.
+- `mlir2-1208` `60981d63b` (Q5, P5, N10) merged at `d119b6a83` (08:06:36Z-08:13:11Z): both judges plain hold their records byte
+  for byte (38 and 35 controls as they must); print-check 179 of 184, OK; ops-test 1,428, 0 failing; roundtrip ok, no row moves.
 
 **DECISION 633-E1-34 (the IR mlir-opt holds, a stage between the read and the print).** What mlir-opt prints is the IR after
 its parse and verifier, so the judges print that, made by the ports that model each stage, in MLIR's order. Options: (a) a stage
