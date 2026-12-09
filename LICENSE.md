@@ -2447,6 +2447,17 @@ covers what.
   createTargetInit, createTargetDeinit, FixupDebugInfoForOutlinedFunction, registerTargetGlobalVariable,
   createOffloadEntriesAndInfoMetadata, emitUserDefinedMapper, emitUsed) and `llvm/lib/Frontend/Offloading/Utility.cpp`
   (emitOffloadingEntry); no code copied.
+- The Q6 parts of `arbace/mlir/llvm/{ompb,omp}.ae` and `arbace/mlir/llvm.ae`'s casts (cancellation, the allocate directive,
+  declare target on the device; MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q6: cancellation, allocate_dir, and declare target on
+  the device"; queue 633, track Q6): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of
+  `test/mlir/corpora.edn`), function for function: `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp`
+  (convertOmpCancel, convertOmpCancellationPoint, pushCancelFinalizationCB, popCancelFinalizationCB, convertAllocateDirOp,
+  convertAllocateFreeOp, convertDeclareTargetAttr's device branch, getRefPtrIfDeclareTarget, getDeclareTargetRefPtrSuffix,
+  handleDeclareTargetMapVar, allocatePrivateVars, cleanupPrivateVars), `mlir/lib/Dialect/OpenMP/Utils/Utils.cpp`
+  (opInSharedDeviceContext), `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (createCancel, createCancellationPoint,
+  emitCancelationCheckImpl, FinalizationInfo::mergeFiniBB, createOMPAlloc, createOMPAlignedAlloc, createOMPFree,
+  getAddrOfDeclareTargetVar, registerTargetGlobalVariable and OffloadEntriesInfoManager::registerDeviceGlobalVarEntryInfo on
+  the device) and `llvm/include/llvm/IR/IRBuilder.h` (CreateCast's value of the destination type); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from

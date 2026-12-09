@@ -253,8 +253,14 @@
 
 (defn- call-result-types [ft] (let [[r] (ty/fn-parts ft)] (if (= r ty/void) [] [r])))
 
-(defn- call-props [ft callee]
-  (cond-> {}
+(defn- call-props
+  "llvm.call's properties as CallOp::build sets them (LLVMDialect.cpp:1029-1055 at llvmorg-23.1.5, the build
+  ModuleImport.cpp:2469 calls): its callee, var_callee_type, and operandSegmentSizes, the ODS builder's [callee_operands,
+  op_bundle_operands] (AttrSizedOperandSegments, LLVMOps.td's CallOp; OpDefinitionsGen sets it in every builder), here
+  [the operands, 0] (no op bundles: op_bundle_operands {}). The printer's properties default it to zeros otherwise
+  (OpDefinitionsGen.cpp:527-545, queue 633 P5), so the call printed no operand (queue 633, coordinator)."
+  [ft callee n]
+  (cond-> {:operandSegmentSizes (list 'array 'i32 [n 0])}
     callee (assoc :callee (list 'sym callee))
     (nth (ty/fn-parts ft) 2) (assoc :var_callee_type ft)))
 
@@ -371,7 +377,7 @@
                        (into [(b/result (b/create! "llvm.mlir.addressof" [] [ty/ptr] :props {:global_name (list 'sym (:name info))}))] operands)
                        operands)
             callee-sym (when-not incompatible? (when (#{:function :ifunc} (:kind info)) (:name info)))
-            op (b/create! "llvm.call" operands (call-result-types ft) :props (call-props ft callee-sym))
+            op (b/create! "llvm.call" operands (call-result-types ft) :props (call-props ft callee-sym (count operands)))
             site (at/fn-attr-set (or (:attrs o) []))]
         (set-fastmath! op (fp-type? (second ft-llvm)) (set (:fmf o)))
         (at/convert-call-attributes! op site
@@ -403,7 +409,7 @@
                    operands)
         callee-sym (when-not incompatible? (when (#{:function :ifunc} (:kind info)) (:name info)))
         op (b/create! "llvm.invoke" operands (call-result-types ft)
-                      :props (call-props ft callee-sym)
+                      :props (call-props ft callee-sym (count operands))
                       :succ [[direct []] [(lookup-block unwind) unwind-args]])]
     (b/set-prop! op :CConv (cconv (:cconv o)))
     (when-not incompatible? (set-call-arg-attrs! op args (:ret-attrs o) #{}))
