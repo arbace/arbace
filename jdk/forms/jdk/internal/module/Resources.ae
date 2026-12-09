@@ -1,0 +1,71 @@
+;; Converted from jdk26u src/java.base/share/classes/jdk/internal/module/Resources.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'jdk.internal.module)
+
+(import '(java.io File IOException)
+        '(java.nio.file FileSystem Files InvalidPathException LinkOption NoSuchFileException Path)
+        '(java.nio.file.attribute BasicFileAttributes))
+
+(defclass ^:public ^:final Resources
+  (constructor ^:private [this])
+
+  (method ^:public ^:static canEncapsulate ^boolean [^String name]
+    (let [len (.length name)]
+      (if (and (> len 6) (.endsWith name ".class"))
+          false
+          (Checks/isPackageName (Resources/toPackageName name)))))
+
+  (method ^:public ^:static toPackageName ^String [^String name]
+    (let [index (.lastIndexOf name \/)]
+      (if (or (== index -1) (== index (unchecked-subtract-int (.length name) 1)))
+          ""
+          (.replace (.substring name 0 index) \/ \.))))
+
+  (method ^:public ^:static toResourceName ^String [^Path dir ^Path file]
+    (let [^:mutable s (.replace (.toString (.relativize dir file)) File/separatorChar \/)]
+      (when (and (not (.isEmpty s)) (Files/isDirectory file)) (set! s (java-str s "/")))
+      s))
+
+  (method ^:public ^:static toFilePath :throws [IOException] ^Path [^Path dir ^:mutable ^String name]
+    (let [expectDirectory (.endsWith name "/")]
+      (when expectDirectory
+        (set! name (.substring name 0 (unchecked-subtract-int (.length name) 1))))
+      (let [path (Resources/toSafeFilePath (.getFileSystem dir) name)]
+        (when (some? path)
+          (let [file (.resolve dir path)]
+            (try
+              (let [^:mutable ^BasicFileAttributes attrs nil]
+                (set! attrs (Files/readAttributes file BasicFileAttributes (new LinkOption/1 [])))
+                (when (or (.isDirectory attrs)
+                          (and (not (.isDirectory attrs)) (not expectDirectory)))
+                  (return file)))
+              (catch NoSuchFileException ignore))))
+        nil)))
+
+  (method ^:private ^:static toSafeFilePath ^Path [^FileSystem fs ^String name]
+    (let [^:mutable ^int next 0
+          ^:mutable ^int off 0]
+      (while (not (== (set! next (.indexOf name \/ off)) -1))
+        (let [len (unchecked-subtract-int next off)]
+          (when-not (Resources/mayTranslate name off len) (return nil))
+          (set! off (unchecked-add-int next 1))))
+      (let [rem (unchecked-subtract-int (.length name) off)]
+        (when-not (not (Resources/mayTranslate name off rem))
+          (let [^:mutable ^String pathString nil]
+            (if (== File/separatorChar \/)
+                (set! pathString name)
+                (do
+                  (when (.contains name File/separator) (return nil))
+                  (set! pathString (.replace name \/ File/separatorChar))))
+            (let [^:mutable ^Path path nil]
+              (try (set! path (.getPath fs pathString)) (catch InvalidPathException e (return nil)))
+              (when (nil? (.getRoot path)) path)))))))
+
+  (method ^:private ^:static mayTranslate ^boolean [^String name ^int off ^int len]
+    (when (<= len 2)
+      (when (== len 0) (return false))
+      (let [starsWithDot (== (.charAt name off) \.)]
+        (when (and (== len 1) starsWithDot) (return false))
+        (when (and (and (== len 2) starsWithDot) (== (.charAt name (unchecked-add-int off 1)) \.))
+          (return false))))
+    true))
