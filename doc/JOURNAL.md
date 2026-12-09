@@ -183,3 +183,18 @@ agenda, the handoff, the memory, committed files and the live worktrees' scripts
   (`jb0-data-1207`, `jb1-1207`, `jb2-1207`, `jb3-1207`, `620-jb4-varhandle`, `628-jb6-part1`), `repin-1207`, `j2g-classlit-1206`,
   `kernel-demo-survey-1207`, `kernel-k1-1207`, `rf14a-compiled-front`, `asm-ensure-1208`, `rust-host-1203c`, and the user's
   archive `oc-compiled-records-1206`. origin is untouched (main and the frozen branches).
+
+## 2026-12-09: the user's rulings 633-D19 (a) and on `rust-host-1203c`
+
+Asked as decidables (the user: "Ask the decidables"):
+
+- **633-D19 (a), n/a** (MLIR's row, doc/mlir/ROW.md §5 on mac/mlir2-1208): the oracle records' `:expected-error` rows (sections
+  that expect errors, which mlir-opt rejects, so the judges give no verdict; 1,543 a judge on mlir2-1208 3280daa76, about 1,600 when
+  asked) are n/a, extending D633-11 (a): the same sections as read's `:expects-errors`, ruled n/a. Outside the denominator. The
+  alternatives were `:by-design` in a classes file of the row's (track D's interim, as built) or in track P's class files. Sent to
+  the Mac, who replaces D's interim class.
+- **`rust-host-1203c`: archived and removed** (the recommended option; the others: merge its H7 into next, or leave it). The
+  worktree (2026-12-03, queue 600 H7: Rust's UI pin widened to every 10th run-pass program, two commits not on main) also held two
+  uncommitted record files, `test/rust/records/rust-front-rsi.{tsv,sha256}`. Rust is at 100/100/100 without them. Their patch
+  (318 lines) and the text of its `.tmp` (2,386 files) are in `.tmp/keep/rust-host-1203c/`; the branch stays on mac at
+  `a499435f1`; the worktree and the local branch are removed (2.8 GB). The disk: 81 GB free.
