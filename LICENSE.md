@@ -2174,12 +2174,14 @@ covers what.
   (`mlir/include/mlir/Interfaces/FunctionInterfaces.h`'s `verifyTrait`) and `ops/linalg.ae` (`convertScalarToDtype`'s warning), the same way.
 - `arbace/repr/mlir/ops/verify_nvvm.ae`, `verify_xevm.ae`, `verify_transform.ae` and `verify_dialects.ae`
   (`arbace.repr.mlir.ops.verify-nvvm`, `.verify-xevm`, `.verify-transform`, `.verify-dialects`: queue 633 track M4's hand ports,
-  doc/mlir/VERIFY.md, ML6) and `test/mlir/ops-e1e/nvvm.edn`, `xevm.edn`, `transform.edn`: ports of the `verify()` of
+  doc/mlir/VERIFY.md, ML6) and `test/mlir/ops-e1e/nvvm.edn`, `xevm.edn`, `transform.edn`, `dialect-attrs.edn` (M5): ports of the `verify()` of
   `mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp` (with `NVVMTargetAttr::verify`, `verifyTarget` and
   `NVVMDialect::verifyOperationAttribute`), `XeVMDialect.cpp`, `ROCDLDialect.cpp`'s and
   `mlir/lib/Dialect/Bufferization/IR/BufferizationDialect.cpp`'s `verifyOperationAttribute` (with
-  `mlir/lib/Interfaces/SideEffectInterfaces.cpp`'s `hasEffect`; called at `mlir/lib/IR/Verifier.cpp`'s verifyOnEntrance by M4's
-  lines in `arbace/mlir/verify.ae`, which also take `mlir/test/lib/Dialect/TestDyn/TestDynDialect.cpp`'s op verifier),
+  `mlir/lib/Interfaces/SideEffectInterfaces.cpp`'s `hasEffect` and the effect decorators' names of
+  `mlir/include/mlir/Interfaces/SideEffectInterfaces.td`; called at `mlir/lib/IR/Verifier.cpp`'s verifyOnEntrance by M4's
+  lines in `arbace/mlir/verify.ae`, since M5 through E1g's registry in `asm.ae`, which also take
+  `mlir/test/lib/Dialect/TestDyn/TestDynDialect.cpp`'s op verifier),
   `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`'s `GPUModuleOp::verify`, `mlir/lib/Dialect/Linalg/TransformOps/LinalgMatchOps.cpp`,
   `LinalgTransformOps.cpp` (InterchangeOp, PadOp, MultiTileSizesOp, PackGreedilyOp) and
   `mlir/lib/Dialect/Transform/Interfaces/MatchInterfaces.cpp`, and the tables they read, `mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td`

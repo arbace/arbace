@@ -377,6 +377,47 @@ five invalid-properties sections), 1,866 none, 523 unread (nvvm-target-invalid.m
 NVVMTargetAttr::verify's message, as mlir-opt's parse does); the controls fail as they must. `preds cases` and `preds test`
 re-recorded (PREDS.md §9).
 
+### At M5 (queue 633): the dialect hooks on E1g's registry, E1's three calls, on `mlir2-1208` 9b3c69451
+
+M5 moves NVVM's, ROCDL's and Bufferization's verifyOperationAttribute onto E1g's registry and makes E1's three calls
+(633-M24). Recorded on `mlir2-M-verify` at the merge of 9b3c69451 (`89154bcb9`, M5's commits after it; 449 s, 2.48 GiB);
+before: 9b3c69451's own record (mlir2-1208 with E1g, without M4):
+
+| | before (9b3c69451's record) | M4 and M5 |
+|---|---|---|
+| expects: pass / fail / refused / custom / left | 1,947 / 119 / 3 / 0 / 654 | 2,263 / 2 / 0 / 0 / 458 |
+| valid: pass / fail | 4,707 / 0 | 4,707 / 0 (7 with an ODS refusal: ops outside the table) |
+| classes | 654 left-to-passes, 79 not-ported, 37 op-verifier, 3 ods-refused, 2 verifier-self-test, 1 reader-diverges | 458 left-to-passes, 2 verifier-self-test |
+
+The moves (316 to pass, none from pass): 196 `:left`, the 79 `:not-ported`, the 37 `:op-verifier` and the 3 `:ods-refused`
+are M4's (above) with E1g's ports beside them (E1g's merge had taken tbaa, the reader's resources, the test dialect's
+attribute hook, RegionBranchOpInterface's type checks, the traits and MemRef/invalid.mlir#16 from M4's 18); M5's own: IR/test-verification-order.mlir#1-#3 (the test
+dialect's remarks through `port-remarks-at`), Dialect/LLVMIR/invalid.mlir#116 (LLVM's data layout hook through
+`asm/verify-op-attributes` in M's verifier) and Dialect/Linalg/invalid.mlir#181, the one `:reader-diverges` (the linalg
+builder's warning at an unknown place, `asm/*reader-warnings*`); IR/test-verifiers-op.mlir#0 and test-verification-order.mlir#0
+still pass (their remarks are not a valid section's failure). Left: the two `:verifier-self-test` sections
+(IR/diagnostic-handler-verify-regex.mlir#0, #1: the -verify-diagnostics handler's own errors) and the 458 `:left`, ML7's.
+Valid has no failure: 0 false positives over 4,707 sections. The unit cases 89 of 89, the controls failing as they must.
+
+The three hooks have a group of their own, `test/mlir/ops-e1e/dialect-attrs.edn` (ops-test): the ten pinned sections whose
+expected error is one of theirs (Dialect/LLVMIR/nvvm.mlir#1 and rocdl.mlir#21, the kernel attribute off llvm.func;
+Dialect/Bufferization/invalid.mlir#5 and #17; Target/LLVMIR/nvvmir-invalid.mlir#0-#5), two valid ones that use the
+attributes as they must (Target/LLVMIR/nvvmir.mlir#1; dealloc-memoryeffect-interface.mlir#6, `bufferization.manual_deallocation`
+on allocating and freeing ops), each judged whole by asm/verify-failure, and seven controls: each dialect's hook taken off
+the registry (E1g's `:mute-op-attr`) on a section only it catches, and three cross judgments; 19 of 19. Its valid case found a
+false positive of M4's Bufferization hook: `alloc-or-free-effect?` matched `MemAlloc`/`MemFree` and not `MemAllocAt`/`MemFreeAt`
+(SideEffectInterfaces.td:57, 67; memref.dealloc's operand is `MemFreeAt<0, FullEffect>`), so `manual_deallocation` on
+memref.dealloc failed; fixed. No row of the diag record moves with the fix (the 388 sections that touch the three hooks'
+attributes run again, `--only`, verdicts the record's); the full run above is before it.
+
+The other checks at M5: `verify-ods check` against 9b3c69451's record moves by M4's sections alone (A 316 match, 0 refused;
+B 5,483 clean, 11 with refusals; B2 1,045, 3; C 11 matched, 1,860 none, 0 none with refusals, 1 unexpected, 529 unread:
+C's one more unread Dialect/LLVMIR/nvvm-target-invalid.mlir#1, its five more matched IR/invalid-properties.mlir#1-#5; 0 false
+positives, the seven controls failing; 96 s, 1.69 GiB), re-recorded; `preds check`, `preds cases` and `preds test` the
+records' byte for byte, not re-recorded. The roundtrip (`bin/repr-mlir roundtrip`): one row moves,
+Dialect/LLVMIR/nvvm-target-invalid.mlir#1, core tier `:pass` to `:expects-errors` (NVVMTargetAttr::verify at the read,
+M4), the coordinator's to re-record in `read-results.edn`; core tier 8,807 pass, 2 empty-entry-block, 534 expects-errors.
+
 ## Decisions
 
 **DECISION 633-M1 (the verify hook is opt-in).** `arbace.mlir.verify` sets `asm/verify-hook` only when `(v/install-verify-hook!)`
@@ -565,7 +606,7 @@ blocksareclusters) and ROCDL's (`rocdl.kernel`, a StringAttr, quoted): Dialect/L
 one registry in D's asm.ae for both walks (the board, 17:24:43Z; agreed 17:31:59Z): when it lands, the two ports move onto it
 and this namespace's registry goes; LLVMDialect's and the test dialect's are E1's. asm/verify-failure (ops-test) does not run
 these hooks: the unit cases `dialect-attribute-*` test them. Alternative considered: a check in E1e's llvm.func port (it sees
-llvm.func only, and the error is about the other ops).
+llvm.func only, and the error is about the other ops). Since M5 the ports are on E1g's registry (633-M24).
 
 **DECISION 633-M20 (633-M7's deferral lifts for shfl.sync and pmevent).** The six nvvm.shfl.sync sections
 (Dialect/LLVMIR/invalid.mlir#86-#88, Target/LLVMIR/nvvm/shfl-sync-invalid.mlir#1-#3) and pm_event_invalid.mlir#0-#2 reached
@@ -622,6 +663,22 @@ the tests' expected text is the part after it; the written dictionary is D's `:m
 one op (TestDynDialect.cpp:21-33) among the verifier's dynamic ops, `expected a single result, no operands and no regions`
 by op->emitError. Alternative considered: leaving the two rows to E1 (their checks live in M's files: E1 would edit them).
 
+**DECISION 633-M24 (the dialect hooks on E1g's registry; E1's three calls).** E1g's asm.ae holds the one registry of the
+dialects' verifyOperationAttribute (`asm/register-op-attribute-verifier!`, `asm/verify-op-attributes`: the op's discardable
+attributes, the inherent ones left out as Operation::getDiscardableAttrDictionary leaves them, by name), which
+`asm/verify-result` walks before each op's `:verify`. M5 registers NVVM's, ROCDL's and Bufferization's there (`verify_dialects.ae`,
+each on the op's copy with the section's aliases applied, as E1g's LLVM and test hooks are) and removes M's own registry;
+`on-entrance-op!` calls `asm/verify-op-attributes` (through `run-port`), so both walks ask the same hooks: M's verifier and
+asm/verify-failure, which prints a section whose op fails them in generic form (verifyOpAndAdjustFlags runs verifyOnEntrance
+too). A dialect counts as loaded when it registers a hook (mlir-opt registers the ODS table's dialects; 633-M19's
+`registered-dialect?` gave the same answer). E1's three calls (the board, 2026-12-08T18:12:11Z, measured on a scratch copy of
+M's files): `port-remarks-at` set where `port-results-at` is (a result map of remarks alone a success, `run-port` emitting
+them since M4); `asm/verify-op-attributes` in `on-entrance-op!`; the check binds `asm/*reader-warnings*` around the read and
+emits the warnings first (a nil location unknown, `expected-warning @unknown`; Linalg/invalid.mlir#181), and judges a valid
+section whose RUN lines do not verify diagnostics on its errors alone (mlir-opt prints remarks and warnings and exits 0:
+IR/test-verifiers-op.mlir#0). Alternative considered: keeping M's registry beside E1g's (two walks asking two lists, the
+roundtrip's canonical print blind to M's hooks).
+
 ## 23.1.7 against the pin
 
 None found. The oracle host's LLVM 23.1.7 (`/usr/lib/llvm23/bin`) has no MLIR tool (no `mlir-opt`), so nothing of ML6 was run
@@ -638,29 +695,23 @@ tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`,
 - The C++ verifiers of the widened table that no section of the tier reaches (LinalgTransformOps.cpp's other verifiers,
   NVVM's ops without an invalid test) and those of the dialects M4 added (omp's are E1e's `omp_verify.ae`; acc's, shard's,
   arm_sme's, arm_neon's not ported); memref.transpose's (MemRef/invalid.mlir#16, still 633-M7's deferral); the dialects'
-  verifyOperationAttribute beyond NVVM's, ROCDL's and Bufferization's (LLVM's data layout, the test dialect's: E1's,
-  LLVMIR/invalid.mlir#116, invalid-func-op.mlir#8, #9), and the move of the three onto E1g's registry in asm.ae when it is
-  merged (633-M19, 633-M23).
-- E1's control `mute-match-dims` (test/mlir/controls-ops-e1.edn): its subject's dims stand outside a
-  transform.match.structured, which M4's port of verifyStructuredOpPredicateOpTrait rejects as mlir-opt does, so the section
-  prints generic and the muted directive no longer shows (the board, M4); its subject is E1's to nest.
-- Dialect/LLVMIR/nvvm-target-invalid.mlir#1: NVVMTargetAttr::verify at the parse (getChecked) makes its read fail with the
-  section's expected error, as mlir-opt's; `read-results.edn` (not M's to re-record) holds its old `:pass`, so the roundtrip
-  reports it until that row is re-recorded (the board, M4).
-- The 18 `:not-ported` at M4 (M3's 132; the builtin attributes' and types' verifiers, E1f's and F's, pass since their
-  merges): the type and attribute traits (`IR/traits.mlir#76`, `#78`), RegionBranchOpInterface's type checks
-  (`IR/test-branch-types-compatible.mlir#1`, `#3`, `#4`), the reader's resources (`IR/invalid-file-metadata.mlir#6`-`#10`),
-  the verifier's remarks (`IR/test-verification-order.mlir#1`-`#3`), tbaa (`Dialect/LLVMIR/tbaa-invalid.mlir#2`), most E1g's.
+  verifyOperationAttribute beyond the five on E1g's registry (NVVM, ROCDL and Bufferization M's, LLVM and test E1g's:
+  633-M24).
+- The read level's rows M's ports move (`read-results.edn`, the coordinator's to re-record at M's merges: the board, M4 and
+  M5): Dialect/LLVMIR/nvvm-target-invalid.mlir#1 (NVVMTargetAttr::verify at the parse, getChecked, as mlir-opt's), the one
+  row that moves at M5. E1's control `mute-match-dims`, which M4's port of verifyStructuredOpPredicateOpTrait made `:same`, has
+  its subject nested in transform.match.structured since M4 (the coordinator's call).
+- No `:not-ported` and no `:reader-diverges` section at M5 (M3's 132, M4's 18: E1f's, F's and E1g's ports with M4's and
+  M5's); the expects sections that fail are the two `:verifier-self-test` (the -verify-diagnostics handler's own errors).
 - The ports' messages emitted at another op (E1e's API returns the message alone: `Dialect/Func/invalid.mlir#2`, `#3`, `#25`,
   `#26`, `IR/diagnostic-handler-verify-regex.mlir#2`; the check side takes E1f's maps since M3, 633-M15), InferTypeOpInterface's `failed to infer returned types`
   (`Dialect/Vector/invalid.mlir#24`, `#25`), SymbolUserAttrInterface's symbol uses.
 - 633-M12 against D4's `verify-inherent-attrs` (board, 13:08:38Z: "take :at from the result as it is"): the two agree on a
   declarative op's dictionary and on a structured op's attribute read after its dictionary; for an attribute written in a
   structured op's first dictionary MLIR reports at attrsLoc (LinalgOps.cpp:326), where 633-M12 puts it and K's puts the op.
-- The reader's divergences (3 `:reader-diverges`, the Linalg port's second diagnostic): `Dialect/Linalg/elementwise/invalid.mlir#4`,
-  `#5` (`custom op 'linalg.elementwise' unable to parse elemwise op` after the region's error: `:mlir/more`) and
-  `Dialect/Linalg/invalid.mlir#181` (the warning at an unknown place before `Cannot build binary Linalg operation`).
+- The reader's divergences: none at M5 (M3's three pass: `Dialect/Linalg/elementwise/invalid.mlir#4`, `#5` by D3's
+  `:mlir/more`, `Dialect/Linalg/invalid.mlir#181` by E1g's reader warnings, 633-M24).
 - The asm result names in `block with no terminator, has OP` (DECISION 633-M5); the DICT of `invalid properties DICT for op
   NAME: ...`, the reader's properties with their defaults where MLIR prints the dictionary as written (633-M23).
-- The custom ops the reader has no port of (none `:custom` at M4); a pass or translation section's diagnostics (458 `:left`
-  at M4, ML7).
+- The custom ops the reader has no port of (none `:custom` at M5); a pass or translation section's diagnostics (458 `:left`
+  at M5, ML7).

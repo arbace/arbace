@@ -244,7 +244,10 @@ NVVMTargetAttr's verifier (M4's `verify_nvvm.ae`, registered with the attribute 
 the read, MLIR's error there. C's five more matched are IR/invalid-properties.mlir#1-#5: the properties' convertFromAttribute
 (`verify-properties-conversion`, after the attributes', in declaration order; DECISION 633-M23 of doc/mlir/VERIFY.md). N
 unchanged (7 agree, 64 clean, 1 unread), other 8 none. The seven controls fail. Re-recorded at the merge of mlir2-1208
-c80d119b1 (`4a7194a5a`; 99 s, 1.69 GiB): the same counts.
+c80d119b1 (`4a7194a5a`; 99 s, 1.69 GiB): the same counts. Re-recorded at M5, on mlir2-1208 9b3c69451's merge (96 s, 1.69 GiB):
+C 11 matched, 1,860 none, 1 unexpected, 529 unread, the rest as above; against 9b3c69451's own record (A 310 match, 6 refused;
+C 1,826 none, 40 none with refusals, 528 unread: six sections from none to unread with mlir2-1208's merges since 92848aa8b)
+the moves are M4's alone, and M5's dialect hooks on E1g's registry move none.
 
 ## 4. Decisions
 
