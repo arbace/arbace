@@ -180,6 +180,10 @@
   opIsInSingleThread looks)."
   [])
 
+(def ^:dynamic *omp-parent-ops*
+  "*omp-parents*' ops: the omp ops being converted around the current one and the op itself (forms), the outermost first."
+  [])
+
 (defn- in-single-thread?
   "opIsInSingleThread: an omp.single or omp.critical around the op before any omp.parallel."
   []
@@ -259,18 +263,30 @@
 
 (declare alloca-uses-require-shared-mem? enum-value)
 
+(declare func-declare-target-device-type host-device-op? device-ported)
+
 (defn- op-in-shared-device-context?
-  "omp::opInSharedDeviceContext (OpenMP/Utils/Utils.cpp): on the target device, not an omp.parallel; an omp.target (the op
-  itself, none around it) of the generic kernel type. Inside a kernel every other op is refused (O5), so the rest (an op inside
-  a generic omp.target with no omp.parallel between, or in a declare target function not device_type(host)) is not reached."
+  "omp::opInSharedDeviceContext (OpenMP/Utils/Utils.cpp): on the target device, not an omp.parallel; the nearest omp.target
+  around the op (else the op itself when it is one) of the generic kernel type, with no omp.parallel between it and the op
+  (an omp.parallel around the target does not count); with no omp.target, a declare target function not device_type(host)
+  and no omp.parallel around the op. The ops around are the omp ops being converted (*omp-parent-ops*; the function's ops
+  have no other parent op with a region)."
   [f]
-  (let [nm (l/op-name f)]
+  (let [nm (l/op-name f)
+        parents (vec (butlast *omp-parent-ops*))
+        ti (last (keep-indexed (fn [i o] (when (= "omp.target" (l/op-name o)) i)) parents))
+        pi (last (keep-indexed (fn [i o] (when (= "omp.parallel" (l/op-name o)) i)) parents))]
     (cond
       (= "omp.parallel" nm) false
       (not (ompb/target-device?)) false
-      (and (= "omp.target" nm) (not (some #{"omp.target" "omp.parallel"} (butlast *omp-parents*))))
-      (= "generic" (enum-value (l/attr f :kernel_type)))
-      :else (ompb/orefuse (str "opInSharedDeviceContext of " nm " on the target device (O6)")))))
+      ;; getParentOfType<ParallelOp>: no target, or the target a proper ancestor of the parallel
+      (and pi (or (nil? ti) (> (long pi) (long ti)))) false
+      :else
+      (let [target (if ti (nth parents ti) (when (= "omp.target" nm) f))]
+        (if target
+          (= "generic" (enum-value (l/attr target :kernel_type)))
+          (let [dt (func-declare-target-device-type)]
+            (boolean (and dt (not= "host" dt)))))))))
 
 (defn- private-needs-shared-mem?
   "allocatePrivateVars' and cleanupPrivateVars' test: the op in a shared device context and the private clause's block argument
@@ -2230,7 +2246,8 @@
   "Operation::getParentOfType<LLVM::LLVMFuncOp>: the llvm.func being converted."
   []
   (let [nm (:name @l/*fn*)]
-    (or (some (fn [o] (when (and (= "llvm.func" (l/op-name o)) (= nm (l/attr o :sym_name))) o)) (:ops @l/*m*))
+    (or l/*func-op*
+        (some (fn [o] (when (and (= "llvm.func" (l/op-name o)) (= nm (l/attr o :sym_name))) o)) (:ops @l/*m*))
         (fail (str "the llvm.func " nm " not found")))))
 
 (defn- const-integer
@@ -2711,9 +2728,13 @@
       (#{"omp.map.info" "omp.map.bounds"} nm) (doseq [r (l/op-results f)] (l/map-value! r {:k :mlir-op :op f}))
       (no-op-ops nm) nil
       (nil? l/*insert*) (refuse (str "the top-level operation " nm))
-      (and (ompb/target-device?) (not= nm "omp.target")) (ompb/orefuse (str "the operation " nm " on the target device (O5)"))
+      ;; convertOperation's check on the target device
+      (and (ompb/target-device?) (not (#{"omp.target" "omp.map.info" "omp.terminator" "omp.yield"} nm))
+           (binding [*omp-parent-ops* (conj *omp-parent-ops* f)] (host-device-op?)))
+      (fail (str "'" nm "' op unsupported host op found in device"))
+      (and (ompb/target-device?) (not (device-ported nm))) (ompb/orefuse (str "the operation " nm " on the target device (O5)"))
       :else
-      (binding [*omp-parents* (conj *omp-parents* nm)]
+      (binding [*omp-parents* (conj *omp-parents* nm) *omp-parent-ops* (conj *omp-parent-ops* f)]
        (case nm
         "omp.barrier" (cfg/restore-ip! (ompb/create-barrier! :barrier false true))
         "omp.allocate_dir" (convert-allocate-dir! f)
@@ -2840,6 +2861,27 @@
                            (when-not (and (vector? ts) (every? string? (map l/resolve-alias ts))) (fail "omp.target_triples"))
                            (configure! :target-triples (mapv l/resolve-alias ts)))
     nil))
+
+(defn- func-declare-target-device-type
+  "DeclareTargetInterface of the converted function (getParentOfType<LLVMFuncOp>): its omp.declare_target's device_type, nil
+  when it is not declare target."
+  []
+  (when-let [v (some-> (l/attr (func-op) :omp.declare_target) l/resolve-alias)]
+    (l/enum-str (:device_type (params-of v "omp.declare_target" "declaretarget")))))
+
+(defn- host-device-op?
+  "isHostDeviceOp: an op in no omp.target (no reverse offloading) of a function not declare target, or declare target for the
+  host only."
+  []
+  (if (some #(= "omp.target" (l/op-name %)) (butlast *omp-parent-ops*))
+    false
+    (let [dt (func-declare-target-device-type)]
+      (not (and dt (not= "host" dt))))))
+
+(def ^:private device-ported
+  "The ops whose translation on the target device is ported (inside an omp.target or a declare target function); the rest refused
+  (O5)."
+  #{"omp.target" "omp.parallel"})
 
 (defn amend-function
   "amendOperation of a function's attribute: convertDeclareTargetAttr on the device (the module's omp.is_target_device): a host

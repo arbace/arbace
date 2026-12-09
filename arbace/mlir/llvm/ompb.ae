@@ -174,10 +174,12 @@
 
 (defn alloc-shared!
   "createOMPAllocShared(Loc, VarType): __kmpc_alloc_shared of the type's allocation size (IRBuilder::CreateCall), its return
-  aligned as i64 prefers."
-  [t]
-  (let [[callee fty] (runtime-function! "__kmpc_alloc_shared")]
-    (l/call-value! callee fty [(ir/c-int 'i64 (ir/alloc-size t))] {:ret-attrs [(list :align (ir/pref-align 'i64))]})))
+  aligned as i64 prefers, named `nm`."
+  ([t] (alloc-shared! t nil))
+  ([t nm]
+   (let [[callee fty] (runtime-function! "__kmpc_alloc_shared")]
+     (l/call-value! callee fty [(ir/c-int 'i64 (ir/alloc-size t))]
+                    (cond-> {:ret-attrs [(list :align (ir/pref-align 'i64))]} nm (assoc :name nm))))))
 
 (defn free-shared!
   "createOMPFreeShared(Loc, Addr, VarType): __kmpc_free_shared of the address and the type's allocation size."
@@ -600,7 +602,12 @@
                     callee (last (:operands (cfg/inst-info r)))
                     fr (when (= :global (:k callee)) (first (filter #(= (:name callee) (:name @%)) (:functions @l/*m*))))]
                 (or (align-of ret-attrs) (when fr (align-of (:ret-attrs @fr))) 1))
-              (= 'load (:head (cfg/inst-info r))) (if (some #(= "!align" (first %)) (:md r)) (orefuse "a load's !align") 1)
+              ;; a load's !align (its constant)
+              (= 'load (:head (cfg/inst-info r)))
+              (if-let [[_ md] (some #(when (= "!align" (first %)) %) (:md r))]
+                (let [c (:v (first (:ops md)))]
+                  (if (and (= :tuple (:md md)) (= :int (:k c))) (long (:n c)) (orefuse "a load's !align")))
+                1)
               :else 1))))
 
 (def ^:private dropped-fn-attrs
@@ -781,6 +788,8 @@
         (when (and (= :local (:k x)) (.containsKey ids (:id x)))
           (cfg/take-inst! b (:id r)))))))
 
+(declare insert-cast-after! free-shared-at! gpu? named-cast! gep2-64!)
+
 (defn- extract!
   "CodeExtractor::extractCodeRegion (AggregateArgs, the allocation block `alloc-bb`, the suffix .omp_par) of the outline's
   blocks: the new function and the replacing call. Inputs not excluded go through a struct of the allocation block; the
@@ -818,7 +827,9 @@
           ;; ReplIP: the first block after the header not in the region
           repl-ip (loop [b header] (when b (if (in-set? bs b) (recur (cfg/next-block old b)) b)))
           fname (unique-function-name! (str (:name @old) "." ".omp_par"))
-          params (cond-> (mapv :t scalars) stype (conj (ptr-of (alloca-as))))
+          ;; ArgsInZeroAddressSpace on the target device: the shareds' pointer in address space 0
+          zero-as? (target-device?)
+          params (cond-> (mapv :t scalars) stype (conj (ptr-of (if zero-as? 0 (alloca-as)))))
           args (vec (for [t params] {:k :local :t t :id (Object.)}))
           nf (atom {:kind :function :name fname :ret 'void :params params :varargs false :linkage :internal
                     :fn-attrs (inherited-fn-attrs old) :param-attrs (vec (repeat (count params) [])) :ret-attrs []
@@ -875,12 +886,19 @@
         (let [alloc-bb (:outer-alloc-bb oi)
               repl (cfg/create-block! old "codeRepl" repl-ip)
               call (binding [l/*fn* old l/*cur-loc* nil]
-                     (let [sarg (when stype
-                                  (cfg/with-ip [alloc-bb (cfg/first-non-phi-id alloc-bb)]
-                                    (binding [l/*cur-loc* nil]
-                                      (l/emit! {:t (ptr-of (alloca-as)) :name "structArg" :alloca {:t stype :align (ir/pref-align stype)}
-                                                :form (let [as (alloca-as) al (ir/pref-align stype)]
-                                                        (fn [_] (apply list 'alloca stype :align al (when (pos? as) [:addrspace as]))))}))))]
+                     (let [;; allocateVar: DeviceSharedMemCodeExtractor's __kmpc_alloc_shared, else an alloca (cast to address
+                           ;; space 0 after it, structArg.ascast, for ArgsInZeroAddressSpace when the allocas' is another)
+                           [sarg sparam] (when stype
+                                           (cfg/with-ip [alloc-bb (cfg/first-non-phi-id alloc-bb)]
+                                             (binding [l/*cur-loc* nil]
+                                               (if (:device-shared-mem oi)
+                                                 (let [c (alloc-shared! stype "structArg")] [c c])
+                                                 (let [a (l/emit! {:t (ptr-of (alloca-as)) :name "structArg" :alloca {:t stype :align (ir/pref-align stype)}
+                                                                   :form (let [as (alloca-as) al (ir/pref-align stype)]
+                                                                           (fn [_] (apply list 'alloca stype :align al (when (pos? as) [:addrspace as]))))})]
+                                                   [a (if (and zero-as? (not (zero? (long (alloca-as)))))
+                                                        (insert-cast-after! alloc-bb a "structArg.ascast")
+                                                        a)])))))]
                        (binding [l/*insert* repl l/*insert-before* nil]
                          (doseq [[i v] (map-indexed vector structs)]
                            (let [g (struct-gep! stype sarg i (str "gep_" (or (l/value-name old (:id v)) "")))]
@@ -891,7 +909,7 @@
                                ;; subprogram, when the old function has one
                                c (binding [l/*cur-loc* (when-let [sp (:sp @old)]
                                                          (or (cfg/dbg-loc (cfg/terminator root)) (dbg/location 0 0 sp nil)))]
-                                   (l/call-value! callee fty (cond-> (vec scalars) sarg (conj sarg)) {}))]
+                                   (l/call-value! callee fty (cond-> (vec scalars) sarg (conj sparam)) {}))]
                            (case (count exits)
                              0 (if (some #{:noreturn} (:fn-attrs @nf))
                                  (cfg/emit-unreachable!)
@@ -899,6 +917,11 @@
                                    (l/emit! {:t 'void :void? true :form (fn [_] '(ret void))})
                                    (orefuse "an OpenMP region without exits in a function returning a value")))
                              1 (cfg/emit-br! (first exits) false))
+                           ;; deallocVars: DeviceSharedMemCodeExtractor's __kmpc_free_shared of the struct at each deallocation
+                           ;; block's first insertion point (the outer ones, else the exit block)
+                           (when (and sarg (:device-shared-mem oi))
+                             (doseq [db (or (seq (:dealloc-blocks oi)) [(:exit oi)])]
+                               (free-shared-at! [db (cfg/first-non-phi-id db)] sarg stype)))
                            c))))]
           ;; insertReplacerCall: the branches to the header from outside the region go to codeRepl
           (doseq [b (:blocks @old) :let [t (cfg/terminator b)] :when t]
@@ -990,21 +1013,136 @@
         (l/set-name! fr (:id v) "")
         (cfg/erase! b (:id v))))))
 
+(defn- add-attr "addParamAttr/addFnAttr: the attribute added unless it is there." [as a]
+  (if (some #(= a %) as) (vec as) (ir/attr-sort (conj (vec as) a))))
+
+(defn- insert-cast-after!
+  "new AddrSpaceCastInst(V, ptr, Name) inserted after V's instruction in block `b` (insertAfter: no debug location)."
+  [b v nm]
+  (binding [l/*insert* b l/*insert-before* (cfg/next-id b (:id v)) l/*cur-loc* nil]
+    (l/emit! {:t 'ptr :name nm :form (fn [w] (list 'addrspacecast (:t v) ((:v w) v) 'ptr))})))
+
+(defn alloc-shared-at!
+  "createOMPAllocShared(Loc, VarType, Name) at an insertion point (a LocationDescription of no debug location, guarded)."
+  [ip t nm]
+  (cfg/with-ip ip (binding [l/*cur-loc* nil] (alloc-shared! t nm))))
+
+(defn free-shared-at!
+  "createOMPFreeShared(Loc, Addr, VarType) at an insertion point (no debug location, guarded)."
+  [ip p t]
+  (cfg/with-ip ip (binding [l/*cur-loc* nil] (free-shared! p t))))
+
+(defn- generic-kernel?
+  "isGenericKernel: getTargetKernelExecMode's mode has the generic bit, or the function is no kernel (no __kmpc_target_init
+  call in its entry block; the kernel environment's mode is the one createTargetInit wrote, kept on the function)."
+  [fnrec]
+  (let [init? (some (fn [r] (and (not (:record r))
+                                 (let [info (cfg/inst-info r)]
+                                   (and (= 'call (:head info)) (= "__kmpc_target_init" (:name (last (:operands info))))))))
+                    (:insts (first (:blocks @fnrec))))]
+    (or (not init?) (pos? (bit-and (long (or (:omp-exec-mode @fnrec) 1)) 1)))))
+
+(defn- erase-modeling!
+  "The modeling instructions erased, in order, from the outer function or the outlined one (their names freed)."
+  [outer-fn nf vs]
+  (doseq [v vs]
+    (let [[fr b] (or (some (fn [fr] (some (fn [b] (when (cfg/index-of b (:id v)) [fr b])) (:blocks @fr))) [outer-fn nf])
+                     (fail "an OpenMP modeling instruction not found"))]
+      (l/set-name! fr (:id v) "")
+      (cfg/erase! b (:id v)))))
+
+(defn- create-target-parallel-wrapper!
+  "createTargetParallelWrapper: OUTLINED.wrapper, an internal void (i16 noundef zeroext, i32 noundef) appended to the module, its
+  entry (the builder's debug location kept: SetInsertPoint(BB)) the allocas addr and zero (and global_args with a shareds
+  argument) cast to address space 0 when they are not, the thread id and 0 stored, __kmpc_get_shared_variables of global_args
+  (CreateCall), its first pointer loaded as structArg, the outlined function called, a return."
+  [nf]
+  (let [n (count (:params @nf))
+        _ (when-not (#{2 3} n) (fail "expected a 2-3 argument parallel outlined function"))
+        use-struct? (= n 3)
+        nm (unique-function-name! (str (:name @nf) ".wrapper"))
+        args [{:k :local :t 'i16 :id (Object.)} {:k :local :t 'i32 :id (Object.)}]
+        w (atom {:kind :function :name nm :ret 'void :params ['i16 'i32] :varargs false :linkage :internal
+                 :fn-attrs [] :param-attrs [(ir/attr-sort [:noundef :zeroext]) [:noundef]] :ret-attrs [] :args args :blocks []})]
+    (swap! l/*m* (fn [m] (-> m (update :functions conj w) (assoc-in [:by-name nm] (ir/c-global 'ptr nm)))))
+    (let [entry (cfg/create-block! w "entry" nil)]
+      (binding [l/*fn* w l/*insert* entry l/*insert-before* nil]
+        (let [addr (named-cast! 'addrspacecast (alloca! 'i32 "addr") 'ptr "addr.ascast")
+              zero (named-cast! 'addrspacecast (alloca! 'i32 "zero") 'ptr "zero.ascast")
+              gargs (when use-struct? (named-cast! 'addrspacecast (alloca! 'ptr "global_args") 'ptr "global_args.ascast"))]
+          (store! (second args) addr)
+          (store! (ir/c-int 'i32 0) zero)
+          (when use-struct?
+            (let [[callee fty] (runtime-function! "__kmpc_get_shared_variables")]
+              (l/call-value! callee fty [gargs] {})))
+          (let [sa (when use-struct?
+                     (let [p (load! 'ptr gargs nil)
+                           g (l/emit! {:t 'ptr :name nil
+                                       :form (fn [w] (list 'getelementptr :inbounds 'ptr (l/tv w p) (l/tv w (ir/c-int 'i64 0))))})]
+                       (load! 'ptr g "structArg")))]
+            (l/call-value! (ir/c-global 'ptr (:name @nf)) (list 'fn 'void (:params @nf)) (cond-> [addr zero] sa (conj sa)) {})
+            (cfg/emit-ret-void!)))))
+    w))
+
+(defn- target-parallel-callback!
+  "targetParallelCallback: the outlined function's first two parameters noalias noundef, nounwind; the call's block named
+  omp_parallel; at the outer alloca block's first insertion point an alloca [N x ptr] of the captured values (cast to address
+  space 0 when it is not), each captured value stored into it before the call; the if condition sign-extended or truncated to
+  i32 (else 1), num_threads zero-extended or truncated (else -1); for a generic kernel the wrapper (createTargetParallelWrapper),
+  else null; __kmpc_parallel_60(ident, thread id, condition, threads, -1, the function, the wrapper, the arguments, N, 0); the
+  thread id stored into its local slot; the call and the modeling instructions erased."
+  [{:keys [outer-fn outer-alloc-bb ident if-cond num-threads thread-id priv-tid priv-tid-addr to-be-deleted]} nf {:keys [call call-block]}]
+  (let [n-captured (- (count (:params @nf)) 2)]
+    (when (neg? n-captured) (fail "Expected at least tid and bounded tid as arguments"))
+    (swap! nf (fn [f] (-> f (update :param-attrs (fn [ps] (-> (vec ps)
+                                                              (update 0 #(-> % (add-attr :noalias) (add-attr :noundef)))
+                                                              (update 1 #(-> % (add-attr :noalias) (add-attr :noundef))))))
+                          (update :fn-attrs #(add-attr % :nounwind)))))
+    (l/set-name! outer-fn (:id call-block) "omp_parallel")
+    (binding [l/*fn* outer-fn]
+      (cfg/with-ip [call-block (:id call)]
+        (let [call-args (vec (drop 2 (butlast (:operands (cfg/inst-info (cfg/record-of call-block (:id call)))))))
+              at (list 'array n-captured 'ptr)
+              args (cfg/with-ip [outer-alloc-bb (cfg/first-non-phi-id outer-alloc-bb)]
+                     (let [a (alloca-in! at (alloca-as))]
+                       (if (zero? (long (alloca-as))) a (l/cast! 'addrspacecast a 'ptr))))]
+          (doseq [[i v] (map-indexed vector call-args)]
+            (store! v (gep2-64! at args 0 i nil)))
+          (let [c (if if-cond (int-cast! if-cond 'i32 true) (ir/c-int 'i32 1))
+                nt (if num-threads (int-cast! num-threads 'i32 false) (ir/c-int 'i32 -1))
+                wrapper (if (generic-kernel? outer-fn)
+                          (ir/c-global 'ptr (:name @(create-target-parallel-wrapper! nf)))
+                          (ir/c-null 'ptr))]
+            (runtime-call! "__kmpc_parallel_60"
+                           [ident thread-id c nt (ir/c-int 'i32 -1) (ir/c-global 'ptr (:name @nf)) wrapper args
+                            (ir/c-int 'i64 n-captured) (ir/c-int 'i32 0)]
+                           nil)))))
+    ;; the local thread id's slot initialized from the outlined function's first argument
+    (binding [l/*fn* nf]
+      (cfg/with-ip [(cfg/block-containing nf (:id priv-tid)) (:id priv-tid)]
+        (store! (load! 'i32 (first (:args @nf)) nil) priv-tid-addr)))
+    (cfg/erase! call-block (:id call))
+    (erase-modeling! outer-fn nf to-be-deleted)))
+
 (defn create-parallel!
   "createParallel(Loc, OuterAllocIP, OuterDeallocBlocks, BodyGenCB, PrivCB, FiniCB, IfCondition, NumThreads, ProcBind,
-  IsCancellable) on the host: the ident (and the thread id for num_threads or proc_bind), __kmpc_push_num_threads and
-  __kmpc_push_proc_bind, the modeling allocas tid.addr and zero.addr, the blocks omp.par.entry, omp.par.region,
+  IsCancellable): the ident (and the thread id for num_threads, proc_bind or the target device), on the host
+  __kmpc_push_num_threads, __kmpc_push_proc_bind, the modeling allocas tid.addr and zero.addr (on the target device cast to
+  address space 0 when the allocas' is another, tid.addr.ascast and zero.addr.ascast), the blocks omp.par.entry, omp.par.region,
   omp.par.pre_finalize and omp.par.exit, the body by `body-gen` (alloca point, code point, exit block), the inputs privatized
-  (a non-pointer stored to a .reloaded slot and loaded back in the region; the thread id call replaced by the local one; the
-  rest through `priv`), the finalization block, the region registered for finalize(). The insertion point after the construct."
+  (a non-pointer stored to a .reloaded slot, __kmpc_alloc_shared freed at the deallocation blocks in a generic kernel's device
+  shared memory, and loaded back in the region; the thread id call replaced by the local one; the rest through `priv`), the
+  finalization block, the region registered for finalize() (DeviceSharedMemOutlineInfo in a generic kernel: the shareds'
+  struct in device shared memory), its callback the host's or targetParallelCallback. The insertion point after the
+  construct."
   [{:keys [outer-alloc-ip dealloc-blocks body-gen priv fini if-cond num-threads proc-bind cancellable?]}]
-  (when (target-device?) (orefuse "createParallel on the target device (targetParallelCallback)"))
   (let [outer-fn l/*fn*
+        device? (target-device?)
         src (srcloc!)
         ident (ident! src 0 0)
         proc-bind (or proc-bind "default")
-        tid (when (or num-threads (not= proc-bind "default")) (thread-id! ident))]
-    (when num-threads
+        tid (when (or num-threads device? (not= proc-bind "default")) (thread-id! ident))]
+    (when (and num-threads (not device?))
       (runtime-call! "__kmpc_push_num_threads" [ident tid (int-cast! num-threads 'i32 false)] nil))
     (when (not= proc-bind "default")
       (runtime-call! "__kmpc_push_proc_bind" [ident tid (ir/c-int 'i32 (proc-bind-kind proc-bind))] nil))
@@ -1012,8 +1150,11 @@
           outer-alloca-block (first outer-alloc-ip)
           ;; the modeling allocas at the start of the alloca block (restoreIP, not guarded)
           _ (cfg/restore-ip! [outer-alloca-block (cfg/first-id outer-alloca-block)])
-          tid-addr (alloca! 'i32 "tid.addr")
-          zero-addr (alloca! 'i32 "zero.addr")
+          tid-alloca (alloca! 'i32 "tid.addr")
+          zero-alloca (alloca! 'i32 "zero.addr")
+          cast? (and device? (not (zero? (long (alloca-as)))))
+          tid-addr (if cast? (insert-cast-after! outer-alloca-block tid-alloca "tid.addr.ascast") tid-alloca)
+          zero-addr (if cast? (insert-cast-after! outer-alloca-block zero-alloca "zero.addr.ascast") zero-alloca)
           ;; the artificial insertion point and the region's blocks
           ui (binding [l/*insert* insert-bb l/*insert-before* nil] (cfg/emit-unreachable!))
           entry-bb insert-bb
@@ -1035,12 +1176,14 @@
           priv-tid (load! 'i32 priv-tid-addr "tid")
           tid-addr-use (load! 'i32 tid-addr "tid.addr.use")
           zero-addr-use (load! 'i32 zero-addr "zero.addr.use")
-          to-be-deleted [tid-addr zero-addr tid-addr-use zero-addr-use]]
+          to-be-deleted (into (if cast? [tid-addr zero-addr] []) [tid-alloca zero-alloca tid-addr-use zero-addr-use])]
       ;; the body
       (body-gen inner-alloca-ip [preg-body (cfg/first-id preg-body)] preg-exit)
-      (let [oi {:outer-fn outer-fn :outer-alloc-bb outer-alloca-block :entry preg-entry :exit preg-exit
-                :fixup-allocas true :exclude [tid-addr zero-addr]
-                :ident ident :if-cond if-cond :priv-tid priv-tid :priv-tid-addr priv-tid-addr :to-be-deleted to-be-deleted}
+      (let [shared? (and device? (generic-kernel? outer-fn))
+            oi {:outer-fn outer-fn :outer-alloc-bb outer-alloca-block :entry preg-entry :exit preg-exit
+                :fixup-allocas true :exclude [tid-addr zero-addr] :device-shared-mem shared? :dealloc-blocks dealloc-blocks
+                :ident ident :if-cond if-cond :num-threads num-threads :thread-id tid
+                :priv-tid priv-tid :priv-tid-addr priv-tid-addr :to-be-deleted to-be-deleted}
             blocks (collect-blocks preg-entry preg-exit)
             _ (check-extractable! outer-fn blocks)
             inputs (remove ident-global? (find-inputs outer-fn blocks true))
@@ -1053,7 +1196,12 @@
                           v
                           (cfg/with-guard
                             (cfg/restore-ip! outer-ip)
-                            (let [p (alloca! (:t v) (str (or (l/value-name outer-fn (:id v)) "") ".reloaded"))]
+                            (let [nm (str (or (l/value-name outer-fn (:id v)) "") ".reloaded")
+                                  p (if shared?
+                                      (let [p (alloc-shared-at! outer-ip (:t v) nm)]
+                                        (doseq [db dealloc-blocks] (free-shared-at! [db (cfg/first-non-phi-id db)] p (:t v)))
+                                        p)
+                                      (alloca! (:t v) nm))]
                               (cfg/restore-ip! [insert-bb (cfg/term-id insert-bb)])
                               (store! v p)
                               (cfg/restore-ip! @inner-ip)
@@ -1076,7 +1224,7 @@
           (cfg/with-ip [preg-prefini prefini-ti]
             (cfg/emit-br! fini-b true)
             (cfg/erase! preg-prefini (cfg/term-id preg-prefini))))
-        (add-outline! (assoc oi :post-outline (fn [nf x] (host-parallel-callback! oi nf x))))
+        (add-outline! (assoc oi :post-outline (fn [nf x] (if device? (target-parallel-callback! oi nf x) (host-parallel-callback! oi nf x)))))
         (let [ui-b (cfg/block-containing outer-fn (:id ui))]
           (cfg/erase! ui-b (:id ui))
           [ui-b nil])))))
@@ -1868,6 +2016,7 @@
   unreachable). `infos` [{:et :var :priv :gen :atomic-gen}], the generators (fn [ip lhs rhs] value) and (fn [ip et lhs rhs]).
   The point at the end of reduce.finalize."
   [alloca-ip infos byref nowait?]
+  (when (gpu?) (orefuse "a reduction on a GPU (createReductionsGPU, OMPIRBuilder.cpp:3173-4960)"))
   (when (:sp @l/*fn*) (orefuse "reductions in a function with debug info (the builder's debug locations in the reduction function)"))
   (let [fnrec l/*fn*
         [ib at] (cfg/ip)
@@ -3624,6 +3773,8 @@
                                  :init (ir/c-struct kenv-t [conf ident denv]) :as (dl-as :globals-as)})
         kenv (to-target-as kenv)
         entry l/*insert*
+        ;; the kernel environment's exec mode, as getTargetKernelExecMode reads it back
+        _ (swap! nf assoc :omp-exec-mode mode)
         call (runtime-call! "__kmpc_target_init" [kenv (peek (:args @nf))] nil)
         c (icmp! "eq" call (ir/c-int 'i32 -1) "exec_user_code")
         uce (cfg/create-block! nf "user_code.entry" (cfg/next-block nf entry))
