@@ -208,7 +208,9 @@ their tests are rejected or read as they fall, and not judged.
   files as scripts; a positive file passes when it reads and round trips; a `negative: {phase: parse}` file passes when it is rejected
   with its `type`. A `_FIXTURE.js` (a module a test imports, or a script one loads) and QuickJS's and Arbace's own files are read in
   either goal: the first that reads (a fixture's module, then script; the others' script, then module, as QuickJS's `JS_DetectModule`
-  takes a file with `import` or `export` as a module) must round trip, and one that reads in neither fails unless known. A file whose
+  takes a file with `import` or `export` as a module) must round trip, and one that reads in neither fails unless known. Arbace's own
+  cases (`test/js/own/*.js`, the corpus `arbace-own`'s kind `case`) carry test262's front matter and are planned as its tests are (a
+  `using` declaration in a block inside a case clause read, one directly in the clause rejected: queue 662). A file whose
   `features` names an excluded feature (§6) is classed `out-of-scope`, not run. The known divergences, each with its reason, are
   `test/js/read-known.edn`; the counts by corpus and verdict are recorded in `test/js/read-results.edn` (`--record`, from a passing
   run), which a later run must give again.
@@ -315,7 +317,10 @@ expected.", `1109` "Expression expected.", `1128` "Declaration or statement expe
 with its arguments filled in. The codes the front end may give are those typescript-go's parser and scanner raise
 (`test/js/ts-parser-codes.edn`: each code with its message and where it is raised). A unit is judged by its case's baseline
 (`tests/baselines/reference/CASE.errors.txt` and its variants): rejected when the baseline holds an error of a parser code on that unit,
-read otherwise; the code is checked, the line and column where typescript-go's parser stops at the first error.
+read otherwise; the code is checked, the line and column where typescript-go's parser stops at the first error. A text that parses is
+then held to its comment pragmas as typescript-go's finishSourceFile processes them after the parse (processPragmasIntoFields): a
+`/// <reference .../>` among the comments before the first token with no `path`, `types` or `lib` (and no `no-default-lib="true"`)
+rejects it with 1084, a `types` reference whose `resolution-mode` is neither `require` nor `import` with 1453 (queue 662).
 
 `test/js/ts-parser-codes.edn` is made from typescript-go's sources by `jsi ts-codes` (each code's message, kind `:parse` or not, and
 its sites); a code of kind `:parse` in a baseline makes the unit's expectation a rejection with one of the unit's parse codes. JS2 stops at
@@ -344,8 +349,14 @@ strippers give equal forms on every TypeScript unit, and the stripped forms prin
 forms (in the Module goal when they hold an import, an export or `import.meta`, else the Script goal). A declaration file is not
 stripped. The shapes, those tsc emits for its ESNext target where it lowers:
 
-- An assertion's removal parenthesizes an object, function or class expression it leaves at an expression's head
-  (`<any>{}` → `({})`); a parenthesized assertion leaves the parentheses it had.
+- An assertion's removal (`<T>`, `as`, `satisfies`, `!`, an instantiation's type arguments) parenthesizes the object, function or
+  class expression at the head of what it leaves, walked to as TypeScript's getLeftmostExpression walks (a member's object, a
+  call's callee, a tag, a binary, logical or assignment expression's left, a conditional's test, a postfix update's operand, a
+  sequence's first), and a `let` an index follows there: `<any>{}` → `({})`, `<unknown>{foo() {}}.foo();` → `({foo() {}}).foo();`,
+  `<any>function () {}();` → `(function () {})();`, `() => <any>{}.a` → `() => ({}).a`, `<any>let[0];` → `(let)[0];`, which
+  would otherwise read as a block, a declaration or a block body (queue 662); a parenthesized assertion leaves the parentheses it
+  had. The parentheses are the strip's, a `ParenthesizedExpression` in its forms, not the printer's: the stripped forms print to a
+  text JS1's reader reads back to the same forms (§9.6), and the page's app `test/js/web/heads` holds each shape (§10.5).
 - `enum E { A = 1, B, C = "c" }` → `var E; ((E) => { E[E["A"] = 1] = "A"; E[E["B"] = 2] = "B"; E["C"] = "c"; })(E || (E = {}));`:
   a member's value folded when it is an integer (a safe integer, not -0) of literals, earlier members (`A`, `E.A`, `E["A"]`) and the
   arithmetic, bitwise and shift operators with JavaScript's semantics, else its initializer kept with earlier members' names as
