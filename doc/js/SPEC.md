@@ -345,8 +345,14 @@ strippers give equal forms on every TypeScript unit, and the stripped forms prin
 forms (in the Module goal when they hold an import, an export or `import.meta`, else the Script goal). A declaration file is not
 stripped. The shapes, those tsc emits for its ESNext target where it lowers:
 
-- An assertion's removal parenthesizes an object, function or class expression it leaves at an expression's head
-  (`<any>{}` → `({})`); a parenthesized assertion leaves the parentheses it had.
+- An assertion's removal (`<T>`, `as`, `satisfies`, `!`, an instantiation's type arguments) parenthesizes the object, function or
+  class expression at the head of what it leaves, walked to as TypeScript's getLeftmostExpression walks (a member's object, a
+  call's callee, a tag, a binary, logical or assignment expression's left, a conditional's test, a postfix update's operand, a
+  sequence's first), and a `let` an index follows there: `<any>{}` → `({})`, `<unknown>{foo() {}}.foo();` → `({foo() {}}).foo();`,
+  `<any>function () {}();` → `(function () {})();`, `() => <any>{}.a` → `() => ({}).a`, `<any>let[0];` → `(let)[0];`, which
+  would otherwise read as a block, a declaration or a block body (queue 662); a parenthesized assertion leaves the parentheses it
+  had. The parentheses are the strip's, a `ParenthesizedExpression` in its forms, not the printer's: the stripped forms print to a
+  text JS1's reader reads back to the same forms (§9.6), and the page's app `test/js/web/heads` holds each shape (§10.5).
 - `enum E { A = 1, B, C = "c" }` → `var E; ((E) => { E[E["A"] = 1] = "A"; E[E["B"] = 2] = "B"; E["C"] = "c"; })(E || (E = {}));`:
   a member's value folded when it is an integer (a safe integer, not -0) of literals, earlier members (`A`, `E.A`, `E["A"]`) and the
   arithmetic, bitwise and shift operators with JavaScript's semantics, else its initializer kept with earlier members' names as
