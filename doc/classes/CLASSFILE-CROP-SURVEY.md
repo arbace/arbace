@@ -1123,3 +1123,62 @@ again:
 classes, their manifest the JVM javac's), decompiles them `-g` (the 281 sources byte for byte) and compiles that again (every class
 file equal). The converter's gap comes first (the print cannot hold its file): fixed in repr/java, `bin/javad vendor convert` remakes the forms
 and `forms.edn` (about 7 MB in place of 52), and the build is tried again.
+
+## As built: JV5's gaps (2026-12-09, branch `jv5-gaps-1209`)
+
+On branch `jv5-gaps-1209` from `mac/window-1210` `1b5ffdcb5` with `mac/jv5-1209` merged. The three gaps above that block JV5's
+build, each in its own commits.
+
+**A. The converter's repeated else branch** (`arbace/repr/java/convert.ae`, `print.ae`; doc/classes/SPEC.md §5.8, "An else
+branch emitted once"; the javac key: the reader is compiled into javac's tool). An if statement whose condition has patterns and
+whose else branch would add more than 20,000 characters of Java text (the branch's text, its own repetitions counted, times its
+copies less one; the source positions, the same for javac's trees and the native parser's) emits it once after a label the then
+branch leaves: `(label :once-N TEST ELSE)`, TEST cond-form's tests with `(do)` at the else's places and the then branch as `(do THEN
+(break :once-N))`; the printer unfolds the label back into the source's `&&`. Only the else (the printer folds `&&` chains, not
+`||`).
+
+- *The rule's ripple, measured before choosing it*: emitting every repeated non-leaf else once would change 89 if statements in 65
+  files (jdk/ 10, javac's world 6, jdk26u's other sources 19, its tests 26, the repository's Java 4): every committed corpus would be
+  read again. The bound keeps them as they are: the largest repeated else in jdk26u's sources and tests (5,485 files with a
+  pattern `instanceof`) and the repository's Java (160 files) is 2,208 characters (jdk.compiler's `Gen.java`), and the largest
+  repetition of both branches with the condition (what a printed if could carry in its else) 2,368: a ninth of the bound. In
+  alliin six if statements switch (`AssignmentExprent` 5, `InvocationExprent` 1). `bin/repr-java check`: only the new sample
+  changed.
+- *The sample* `test/repr/java/java/sample/OnceElse.java`: seven nested pattern tests in a method that returns a value and in a
+  loop's body (the then branches fall to the loop's next turn), two labels each. `bin/repr-java roundtrip --corpus samples --text`:
+  forms 30 and ae 30 pass, OnceElse at every level (its class files javac's byte for byte), recorded in
+  `test/repr/java/roundtrip/samples{,-text}.edn`; `front-check --corpus samples`: the native trees' forms equal javac's.
+- *alliin's forms* (`bin/javad vendor convert`, javac's tool `0c58be88`, `REPR_JAVA_STALE_OK=1`, the converter from the checkout):
+  52 MB to 7.4 MB, `AssignmentExprent.ae` 45,222,146 bytes to 506,059, `InvocationExprent.ae` to 325,907, the other 313 files
+  unchanged; `vendor verify` byte for byte. Printed back (`bin/repr-java print jvm/alliin/java`) `AssignmentExprent.java` compiles
+  with the other vendored sources (javac on Arbace, rc 0).
+- *Limits found.* (1) The printed alliin is not javac's classes byte for byte: 41 of `AssignmentExprent`'s 119 methods differ at
+  `-g:none`, the five once labels all in one of them, the rest the printer's known classes (`?:` as if and return, a pattern test's
+  shape), and 74 javac errors in 20 other printed files (erased generic casts, `(List) m.get(k)` iterated as `VarType`): the
+  printer on alliin is its own work, not JV5's. (2) The bound is measured on the text, so a file whose printed text re-shapes a
+  repeated branch can cross it when read again: `AssignmentExprent`'s `if (source instanceof InvocationExprent captured && ... ||
+  source instanceof FieldExprent capturedField && ...)` (its else 11,610 characters in the source) is printed as `if (A && b) T
+  else if (C && d) T else E` (the printer does not fold `||`), whose outer else, the second test with the copy of T, measures
+  34,219: read again it takes a once label, so alliin's forms round trip differs there (not a check of any gate step; every
+  committed corpus is below a ninth of the bound in either shape). The fix is the printer's: fold a test tree whose leaves are
+  one then and one else back into `||` and `&&`.
+
+**C: ForkJoinPool's worker factory** (alliin's `ContextUnit` makes its pool with
+`new ForkJoinPool(n, factory, null, false)`, its factory naming the threads). jrt's own pool (`go/arbace/jrt/forkjoin.ae`) takes
+the four-argument constructor (an `IllegalArgumentException` for a parallelism under 1, an `NPE` for a null factory) and keeps
+the factory, the handler and the mode (`getFactory`, `getUncaughtExceptionHandler`, `getAsyncMode` answer them);
+`ForkJoinPool.ForkJoinWorkerThreadFactory` is jrt's interface and `DefaultForkJoinWorkerThreadFactory` its class, with the static
+`defaultForkJoinWorkerThreadFactory`. A worker is the factory's thread when the pool's factory is not the default: its target the
+task's runnable, its pool the pool, started (`startWorker` by way of `newWorker`); the default factory, or a factory that returns
+null, gives jrt's own daemon thread with the pool's handler, as before (the JDK would leave the task queued for a later try; jrt
+runs it). A factory's exception reaches the caller of `execute`/`submit`, the slot given back. `ForkJoinWorkerThread` is a
+stand-in (`go/arbace/jrt/standin_forkjoin.ae`: its pool, `getPool`; the class j2g translates from the variant
+`overlay/jdk/variants/ForkJoinWorkerThread.ae` replaces it in a program: the constructor names the thread by the pool's
+`nextWorkerThreadName`, takes its handler, a daemon; `run` is `onStart`, Thread's `run`, `onTermination`; no work queue, pool
+index 0) and in `arbace/j2g/model.ae`'s class-supers, so that a world holding it without a subclass still has its interface
+(`bin/j2g --tests --slice 'java/util/concurrent/ForkJoinWorkerThread.*'`: rc 0, `ForkJoinWorkerThread_I` present, no
+`J2g_Missing`). The manifest (`test/jrt/manifest.ae`'s two entries, `bin/jrt manifest --api`: no edge member jrt does not define).
+`TestForkJoinFactory` (`bin/jrt test --arch amd64 --package jrt -run 'TestForkJoin|TestJB5Pool'`): the factory's worker
+(`custom-1`, a `ForkJoinWorkerThread`, in the pool), a null from the factory (jrt's worker), a throwing factory (the exception at
+`execute`, the pool terminating), a null factory, the default factory's threads (daemons named `ForkJoinPool-`). Left: the
+ten-argument constructor (JBS6's), and B, `java.lang.module` in the runtime's and javac's worlds, after window-1210's JB3.

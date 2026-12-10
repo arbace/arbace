@@ -2,14 +2,45 @@
 ;; "Concurrency"): read by j2g only. Its static initializer takes Unsafe offsets of the Thread's
 ;; thread-local maps, which are jrt's Go maps (no field Unsafe names): without the variant the
 ;; class fails to initialize, and with it the static hasKnownQueuedWork that
-;; LinkedTransferQueue's and SynchronousQueue's waits call. jrt's fork-join workers are not
-;; ForkJoinWorkerThreads, so hasKnownQueuedWork answers false as the JDK does for another
-;; thread, and resetThreadLocals resets nothing. Copyright (c) the Arbace authors; Eclipse
+;; LinkedTransferQueue's and SynchronousQueue's waits call. resetThreadLocals resets nothing.
+;; Since JV5 (doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV5") the workers a pool's own factory
+;; makes are ForkJoinWorkerThreads (go/arbace/jrt/forkjoin.ae: the factory constructor, startWorker), and
+;; jrt's pool keeps no work queue (J2G-SPEC §8.4): the constructor takes the pool's name and handler
+;; through its public members and nextWorkerThreadName (no WorkQueue, config or ueh), run runs the task
+;; jrt gives the thread as its target (Thread.run) between onStart and onTermination, an exception of
+;; theirs uncaught as jdk26u's deregisterWorker rethrows it, the pool index and the queued task count
+;; are 0 and hasKnownQueuedWork is false (no queue). The constructor's and run's shape are jdk26u's
+;; (baf63fb; Copyright (c) Oracle and/or its affiliates, GPL 2 with the Classpath Exception, and Doug
+;; Lea's public domain dedication; LICENSE.md). The rest: Copyright (c) the Arbace authors; Eclipse
 ;; Public License 1.0.
 (in-ns 'java.util.concurrent)
 
 (j2g/variant ForkJoinWorkerThread
   (j2g/cut (field ^:private ^:static ^:final ^long THREADLOCALS))
   (j2g/cut (field ^:private ^:static ^:final ^long INHERITABLETHREADLOCALS))
+  (j2g/cut (field ^:final ^ForkJoinPool$WorkQueue workQueue))
+  (constructor [this ^ThreadGroup group ^ForkJoinPool pool ^boolean useSystemClassLoader
+                ^boolean clearThreadLocals]
+    (super. group nil (.nextWorkerThreadName pool) 0 (not clearThreadLocals))
+    (let [handler (.getUncaughtExceptionHandler (set! (.-pool this) pool))]
+      (.setDaemon super true)
+      (when (some? handler) (.setUncaughtExceptionHandler super handler))
+      (when (and useSystemClassLoader (not clearThreadLocals))
+        (.setContextClassLoader super (ClassLoader/getSystemClassLoader)))))
+  (method ^:public getPoolIndex ^int [this] 0)
+  (method ^:public getQueuedTaskCount ^int [this] 0)
+  (method ^:public run ^void [this]
+    (let [^:mutable ^Throwable exception nil]
+      (when (some? pool)
+        (try
+          (.onStart this)
+          (.run super)
+          (catch Throwable ex (set! exception ex))
+          (finally
+            (try
+              (.onTermination this exception)
+              (catch Throwable ex (when (nil? exception) (set! exception ex)))
+              (finally (when (some? exception) (throw exception)))))))))
+  (method ^:static hasKnownQueuedWork ^boolean [] false)
   (method ^:final resetThreadLocals ^void [this]
     (.onThreadLocalReset this)))
