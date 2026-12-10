@@ -922,7 +922,7 @@ taken, nothing was fetched or installed. The keys were computed on uncommitted e
 |---|---|---|
 | node, bun, deno, esbuild, tsc, qjs, chromium | **all absent** (none installed; the hosts were trimmed 2026-12-10) | `command -v node bun deno esbuild tsc qjs chromium` |
 | Alpine's index (no network; refreshed 2026-12-10 14:31 UTC) | `nodejs-26.13.1-r1`, `nodejs-current-26.15.0-r0`, `npm-12.2.3-r0`, `deno-2.9.8-r0`, `esbuild-0.27.1-r8` (depends on musl alone), `typescript-6.0.3-r0` (depends on nodejs), `quickjs-0.20260604-r0`, `quickjs-ng-0.18.0-r2` (with `quickjs-ng-libs`), `chromium-158.0.8127.107-r0` with `chromium-swiftshader` and `chromium-headless-shell`, `mesa-vulkan-swrast-26.3.2-r0`, `vulkan-tools-1.4.360-r0`; no `bun`, no `acorn` | `apk search --no-network -e NAME` |
-| nodejs's libraries (aarch64's index) | `ada-libs`, `brotli-libs`, `c-ares`, `libcrypto3`, `libssl3`, `libffi`, `hdrhistogram-c`, `icu-libs` (with `icu-data`), `llhttp`, `nghttp2-libs`, `simdjson`, `simdutf`, `sqlite-libs`, `zstd-libs`, `zlib`, `libstdc++`, `libgcc`: a pin of about 17 apks, as LLVM's nine | the index's `D:` and `p:` lines (`tar -xzOf APKINDEX.*.tar.gz APKINDEX`) |
+| nodejs's libraries (aarch64's index) | `ada-libs`, `brotli-libs`, `c-ares`, `libcrypto3`, `libssl3`, `libffi`, `hdrhistogram-c`, `icu-libs` (with `icu-data`), `llhttp`, `nghttp2-libs`, `simdjson`, `simdutf`, `sqlite-libs`, `zstd-libs`, `zlib`, `libstdc++`, `libgcc`: 18 library apks besides `nodejs`, fewer where the system's own copies serve (CPython's pin takes its apk alone and the system's libraries) | the index's `D:` and `p:` lines (`tar -xzOf APKINDEX.*.tar.gz APKINDEX`) |
 | Go's Unicode and weak references | TamaGo's go1.27.1 (pinned by `seed/goroot.sha256`): `unicode` `Version = "17.0.0"`; `src/weak` (`weak.Pointer`) and `runtime.AddCleanup` present (§6.2's **to verify**, verified) | `grep '^const Version' src/unicode/tables.go`; `ls src/weak`; `grep '^func AddCleanup' src/runtime/mcleanup.go` |
 | QuickJS 2025-09-13 | on the C crop's pin `:ccorpus2-v1.6.0`, in the Mac's module cache (the main checkout's `.tmp/q409/gomod`, `modernc.org/ccorpus2@v1.6.0/assets/github.com/bellard/quickjs/`): `VERSION` 2025-09-13, `tests/` 13 files (4,864 lines), 21 `.js` files in all, `quickjs.c` 56,029 lines | `cat VERSION`; `wc -l tests/*.js`; `find . -name '*.js' \| wc -l` |
 | memory, disk | 62 GiB, 61 available; `/` 125 GB, 49 GB free (60% used); this VM's rule: every process under 3 GiB | `free -g`; `df -h /` |
@@ -1154,7 +1154,7 @@ without it (2). Two cautions for that commit (JS0's): the spellings must be exac
   second reader at check time; (c) no syntax-error level at JS2: the accepted files read and printed, the rest classed until (a).
   *Recommended: (a)*: own verdicts, one fetch, no vendoring.
 - **JSS34 The oracle tier's pins** (replaces JSS23 (a)'s "`:node` now (installed)"; §20.2). (a) every JS oracle pinned, never
-  installed: `:node` the `nodejs` apk with its libraries (about 17 apks, `bin/lib/crops/apk-pin.bash`), TypeScript's parser by the
+  installed: `:node` the `nodejs` apk with its libraries (up to 18 library apks, `bin/lib/crops/apk-pin.bash`), TypeScript's parser by the
   `typescript` apk on it, acorn's npm tarball by SHA-256 (no apk), `:esbuild` the `esbuild` apk, `:bun` Bun's musl release binary
   by SHA-256, `:browser` Chromium's apks, each fetched when first wanted and run only in `bin/gate --oracle`; (b) no JS oracle
   until JS12. *Recommended: (a)*, the rule every crop now follows; nothing fetched before the user's word.
