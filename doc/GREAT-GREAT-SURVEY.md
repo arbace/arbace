@@ -585,7 +585,7 @@ set -euo pipefail
 TAG=${TAG:-arbace-2026-final}
 MAIN=$(git rev-parse --show-toplevel)
 R=$MAIN/.tmp/worktrees/gg3-rehearsal
-rm -rf "$R"; mkdir -p "$R"
+chmod -R u+w "$R" 2>/dev/null || true; rm -rf "$R"; mkdir -p "$R"    # (step 6 keeps the clean run's clone: GATE_CLEAN_KEEP)
 C=$(git ls-remote "$MAC_URL" "refs/tags/$TAG^{}" | cut -f1); [ -n "$C" ]          # the tag's commit, on mac
 
 # 1. the source: the tag's commit alone (--depth 1: no old object), no tag, no alternates (--no-local: git's transport copies
@@ -621,24 +621,47 @@ for o in "" --oracle; do
   fi
 done
 grep -q "^pins: arbace-2026's arbace-for-java-26-v4" "$R/pins--oracle.txt" || { echo "gg3-rehearsal: FAILED: H3's tag"; exit 1; }
-# 5. H3, H4, H5 by hand: the jar's worktree from the store; the seed's printed-from commit; the seed's units at that commit
+# 5. H3, H4, H5 by hand: the jar's worktree from the store; the seed's printed-from commit; the seed's units at that commit.
+#    The commit is read from its pin at run time: bin/lib/arbace2026.bash's "seed-D-printed COMMIT TREE", D the first 8 digits
+#    of seed/arbace-seed-go.tar.xz.sha256 (a re-seed adds its own line). Not git log -- seed/: this clone has one commit, the tag's
 bin/arbace-2026 worktree arbace-for-java-26-v4 "$R/v4"
 bin/arbace-2026 worktree --remove "$R/v4"
-bin/seed --verify --where
-bin/gate-unit-keys seed-units a53c2f839eca58263412ef03ca7b0b3c1412aa23 --out "$R/seed-units"
+SD=$(cut -c1-8 seed/arbace-seed-go.tar.xz.sha256)
+SEEDREV=$(. bin/lib/arbace2026.bash && arbace2026_pins | awk -v n="seed-$SD-printed" '$1 == n {print $2}')
+printf '%s\n' "$SEEDREV" | grep -qx '[0-9a-f]\{40\}' \
+  || { echo "gg3-rehearsal: FAILED: no pin seed-$SD-printed in bin/lib/arbace2026.bash (got '$SEEDREV')"; exit 1; }
+bin/seed --verify --where | tee "$R/seed-where.txt"
+grep -q " is $SEEDREV, its tree " "$R/seed-where.txt" \
+  || { echo "gg3-rehearsal: FAILED: H4: the seed's SEED.edn does not name the pinned $SEEDREV"; exit 1; }
+bin/gate-unit-keys seed-units "$SEEDREV" --out "$R/seed-units"
 
 # 6. H1 and H6: the clean run of the readers' steps from the source, audited, with javac's tool and the executables built fresh.
 #    --only needs a record to merge into: an empty one, untracked, under a tag of its own. The rotation's check runs, and an
 #    incomplete record is let through (GATE_CLEAN_ROTATION=0): H9 is GG5's, its list written at the tag. Nothing is published
+#    The clone is kept (GATE_CLEAN_KEEP=1), for step 7: bin/gate-tests writes each test's output into the clone's
+#    TMPDIR, not into the step's log; its status is read after step 7's H6 check, which names a missing fixture
 printf '{:tag "gg3-rehearsal" :runs [] :steps []}\n' > test/gate/clean-gg3-rehearsal.edn
-env GATE_CLEAN_PUBLISH=0 GATE_CLEAN_ROTATION=0 \
+ST=0
+env GATE_CLEAN_PUBLISH=0 GATE_CLEAN_ROTATION=0 GATE_CLEAN_KEEP=1 \
   bin/gate --full --clean --tag gg3-rehearsal --from "$R/src.git" \
-    --only repr-java,repr-java-roundtrip.baseline,repr-java-parse.baseline,repr-java-attr.baseline,repr-java-nojavac.baseline,javac-verify,repr-clojure,gate-tests
+    --only repr-java,repr-java-roundtrip.baseline,repr-java-parse.baseline,repr-java-attr.baseline,repr-java-nojavac.baseline,javac-verify,repr-clojure,gate-tests \
+  || ST=$?
 
-# 7. what was read of the old history: the store holds the pins this rehearsal fetched, and no case of H6 was skipped
+# 7. what was read of the old history: the store holds the pins this rehearsal fetched, and H6's cases 6 and 14 ran on their
+#    fixtures. A missing fixture is heavy-lock-test's "FAIL 6: no fixture ..." (or "FAIL 14: ..."), in the test's own log,
+#    TMPDIR/gate-tests.heavy-lock-test.bash.log (the clean run's TMPDIR, the clone's .tmp/tmp), which the step's log,
+#    gate/gate-tests.log, repeats only on a failure. The pass lines are required too, so a case that ran nothing cannot pass
+L=.tmp/gate-clean/$C.logs/gate
+HL=.tmp/gate-clean/$C/.tmp/tmp/gate-tests.heavy-lock-test.bash.log
+if grep -a -h '^FAIL \(6\|14\)[a-d]*:' "$HL" "$L/gate-tests.log" 2>/dev/null; then echo "gg3-rehearsal: FAILED: H6 (above)"; exit 1; fi
+[ "$ST" = 0 ] || { echo "gg3-rehearsal: FAILED: step 6, bin/gate --clean exited $ST (its logs: $L)"; exit 1; }
 bin/arbace-2026 check
-if grep -l 'not in this clone' .tmp/gate-clean/"$C".logs*/gate/*.log; then echo "gg3-rehearsal: FAILED: H6 skipped"; exit 1; fi
-echo "gg3-rehearsal: passed at $C"
+grep -q '^gate-tests: heavy-lock-test.bash passed' "$L/gate-tests.log" \
+  || { echo "gg3-rehearsal: FAILED: H6: no pass of heavy-lock-test.bash in $L/gate-tests.log"; exit 1; }
+for c in 6a 6b 6c 6d 14; do
+  grep -q "^ok   $c: " "$HL" || { echo "gg3-rehearsal: FAILED: H6: no 'ok   $c:' line in $HL"; exit 1; }
+done
+echo "gg3-rehearsal: passed at $C (the clean run's clone kept: .tmp/gate-clean/$C; removed by the next rehearsal)"
 ```
 
 The steps of step 6, from `test/gate/steps.edn`'s commands at queue 654's head; queue 654's scratch planner (`bin/gate --full
@@ -677,8 +700,12 @@ What failing looks like:
 - **H3.** `pins: FAILED: arbace-2026's arbace-for-java-26-v4`, or `bin/arbace-2026 worktree` refuses.
 - **H4.** `--verify --where` prints "no worktree of a53c2f839..., here or in arbace-2026's history".
 - **H5.** `seed-units: ...: neither here nor in arbace-2026's history`.
-- **H6.** `gate-tests` fails on "6: no fixture ..." or "14: ...". A skip ("not in this clone's history") is the silent loss that
-  step 7 catches.
+- **H6.** `gate-tests` fails, and step 7 prints heavy-lock-test's `FAIL 6: no fixture test/gate/fixtures/heavy-lock-903b053e4 ...`
+  (or `FAIL 14: no fixture ...-f9374cfdf ...`) from the test's own log, `.tmp/gate-clean/C/.tmp/tmp/gate-tests.heavy-lock-test.bash.log`
+  (GGS11's fixtures made a missing old version a failure; the skip line, "not in this clone", is gone). On a pass step 7 still
+  requires the `ok   6a:` to `ok   6d:` and `ok   14:` lines there, so a case that ran nothing fails the rehearsal.
+- **H5's commit.** Step 5 prints "no pin seed-D-printed" when `bin/lib/arbace2026.bash` has no line for the seed's digest (a
+  re-seed that did not add its pin), and H4 fails when `--verify --where` names another commit than the pin.
 - **Any step.** The audit's `UNDECLARED`: a read of the checkout outside the step's declared inputs.
 
 A step that fails names its log, `.tmp/gate-clean/C.logs/gate/STEP.log`. A fix is a commit on main. GG3's tag then moves to the fix
