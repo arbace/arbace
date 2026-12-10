@@ -1,0 +1,129 @@
+(ns arbace.js.check
+  "jsi's checks, judged by their cases' own verdicts (doc/js/SPEC.md §11.7; JS4). JS4.1 holds the selfcheck's judge:
+
+    selfcheck WORK CONTROLS RECORD MODE CASES...
+            each case of the CASES files (test/js/jsi/values.txt, realm.txt: `ID STATEMENT ... => EXPECTED`, the EXPECTED
+            written from ECMA-262) judged by jsi's outcome for it (WORK/out.tsv, GROUP:ID<TAB>OUTCOME, GROUP the file's
+            base name): :pass when the outcome is the EXPECTED, else :fail with both; the negative controls of CONTROLS
+            (`ID SUBJECT MODE [ARG...]`: `expect TEXT`, the subject's outcome judged against another EXPECTED, must fail;
+            `share INTRINSIC`, the subject's outcome from the run whose realms share that intrinsic, WORK/share.tsv's
+            INTRINSIC<TAB>GROUP:ID<TAB>OUTCOME, judged against its EXPECTED, must fail; `self`, a `_check/` line, the
+            subject's own judgment, must pass); the rows [ID RESULT REASON] sorted by ID into WORK/results.edn, and with
+            MODE record into RECORD (from a run whose every case and control holds), else held to RECORD: a difference
+            fails.
+
+  No engine: the cases' verdicts are their own, jsi's outcomes the only run."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+(defn- lines-of [path] (remove #(or (= "" (str/trim %)) (.startsWith ^String (str/trim %) "#")) (str/split-lines (slurp-text path))))
+
+(defn- base-name ^String [^String path]
+  (let [n (.getName (java.io.File. path))] (if (.endsWith n ".txt") (subs n 0 (- (count n) 4)) n)))
+
+(defn cases
+  "the cases of a file: [GROUP:ID EXPECTED] in the file's order (EXPECTED the text after the line's last ` => `)"
+  [path]
+  (let [group (base-name path)]
+    (for [^String l (map str/trim (lines-of path))]
+      (let [sp (.indexOf l " ") arrow (.lastIndexOf l " => ")]
+        (when (or (< sp 0) (< arrow sp))
+          (throw (ex-info (str "arbace.js.check: a case without ID or ` => `: " l) {})))
+        [(str group ":" (subs l 0 sp)) (str/trim (subs l (+ arrow 4)))]))))
+
+(defn- outcomes
+  "jsi's outcomes: a map GROUP:ID -> OUTCOME of the lines ID<TAB>OUTCOME"
+  [path]
+  (if (.exists (java.io.File. ^String path))
+    (into {} (for [^String l (str/split-lines (slurp-text path)) :when (not= "" l)]
+               (let [i (.indexOf l "\t")] [(subs l 0 i) (subs l (inc i))])))
+    {}))
+
+(defn judge-case
+  "a case's row: its outcome against what is expected of it"
+  [id expected outcome]
+  (cond (nil? outcome) [id :fail "no outcome"]
+        (= outcome expected) [id :pass ""]
+        :else [id :fail (str "got " outcome ", expected " expected)]))
+
+(defn- share-outcomes
+  "the shared-intrinsic runs' outcomes: INTRINSIC -> GROUP:ID -> OUTCOME"
+  [path]
+  (if (.exists (java.io.File. ^String path))
+    (reduce (fn [m ^String l]
+              (let [[k id o] (vec (.split l "\t" 3))] (assoc-in m [k id] o)))
+            {} (remove #(= "" %) (str/split-lines (slurp-text path))))
+    {}))
+
+(defn controls
+  "the controls' rows [ID HELD? REASON]: a `_control/` line must judge :fail, a `_check/` line :pass"
+  [controls-path expected outs shares]
+  (for [^String l (lines-of controls-path)]
+    (let [[id subject mode & more] (vec (.split (str/trim l) " +"))
+          want (if (.startsWith ^String id "_check/") :pass :fail)
+          [_ verdict reason]
+          (case mode
+            "self" (judge-case subject (expected subject) (outs subject))
+            "expect" (let [i (.indexOf l " expect ")] (judge-case subject (str/trim (subs l (+ i 8))) (outs subject)))
+            "share" (judge-case subject (expected subject) (get-in shares [(first more) subject]))
+            [id :fail (str "unknown control mode " mode)])]
+      [id (and (contains? expected subject) (= verdict want))
+       (str subject " " mode " judged " (name verdict) (when (seq reason) (str ": " reason)) ", must " (name want))])))
+
+(defn- record-text [rows case-files]
+  (str ";; jsi selfcheck (doc/js/SPEC.md §11.7.3, §11.8's JS4.1): rt's values, conversions, object protocol and realm, a row a case\n"
+       ";; of the files below, each judged by its own EXPECTED, written from ECMA-262 (no engine ran); the negative controls are\n"
+       ";; test/js/controls-selfcheck.txt's. Written by `bin/jsi selfcheck --record`. Read with the Clojure reader.\n"
+       ";; (verdict own)\n"
+       ";; (cases " (apply str (interpose " " case-files)) ")\n"
+       "[\n" (apply str (for [r rows] (str (pr-str r) "\n"))) "]\n"))
+
+(defn selfcheck [work controls-path record-path mode & case-files]
+  (let [cs (mapcat cases case-files)
+        dup (for [[id n] (frequencies (map first cs)) :when (> n 1)] id)
+        _ (when (seq dup) (throw (ex-info (str "arbace.js.check: duplicate case IDs " (vec dup)) {})))
+        expected (into {} cs)
+        outs (outcomes (str work "/out.tsv"))
+        rows (vec (sort-by first (for [[id e] cs] (judge-case id e (outs id)))))
+        stray (remove expected (keys outs))
+        ctl (vec (controls controls-path expected outs (share-outcomes (str work "/share.tsv"))))
+        bad (remove #(= :pass (second %)) rows)
+        ctl-bad (remove second ctl)
+        nctl (count (filter #(.startsWith ^String (first %) "_control/") ctl))
+        ok (and (empty? bad) (empty? stray) (empty? ctl-bad) (pos? nctl))
+        summary {:cases (count rows) :pass (count (filter #(= :pass (second %)) rows)) :fail (count bad)
+                 :controls (count ctl) :controls-held (count (filter second ctl))}]
+    (spit-text (str work "/results.edn") (record-text rows case-files))
+    (doseq [r (take 40 bad)] (println (str "jsi selfcheck: FAIL " (first r) ": " (nth r 2))))
+    (doseq [id stray] (println (str "jsi selfcheck: an outcome of no case: " id)))
+    (doseq [[id held reason] ctl] (println (str "jsi selfcheck: " (if held "held" "BROKEN") " " id ": " reason)))
+    (println (str "jsi selfcheck: " (pr-str summary)))
+    (cond (= mode "record")
+          (if ok
+            (do (spit-text record-path (record-text rows case-files))
+                (println (str "jsi selfcheck: recorded " record-path)))
+            (do (println "jsi selfcheck: not recorded: the check fails") (System/exit 1)))
+          (not ok) (System/exit 1)
+          (not (.exists (java.io.File. ^String record-path)))
+          (do (println (str "jsi selfcheck: no record " record-path " (--record writes it)")) (System/exit 1))
+          :else
+          (let [want (read-string (slurp-text record-path))]
+            (when (not= want rows)
+              (let [w (into {} (map (juxt first identity) want)) g (into {} (map (juxt first identity) rows))]
+                (doseq [id (sort (distinct (concat (keys w) (keys g)))) :when (not= (w id) (g id))]
+                  (println (str "jsi selfcheck: differs from the record: " (pr-str (w id)) " now " (pr-str (g id))))))
+              (System/exit 1))))
+    (System/exit 0)))
+
+(defn -main [verb & args]
+  (case verb
+    "selfcheck" (apply selfcheck args)
+    (do (println (str "arbace.js.check: unknown verb " verb)) (System/exit 2))))
