@@ -1,0 +1,157 @@
+;; b2j's classes (doc/jvm/B2J.md, "The class"): a class file's symbolic form (arbace.repr.jvm.symbolic) as one Java form,
+;; its flags, superclass, interfaces, fields with their constant values, methods (each body lifted by arbace.jvm.b2j.code),
+;; record components; and the nests: the classes of one nest as one top-level defclass whose member classes are its
+;; nestmates (the Java forms' private access is the nest's, by the top-level class), every member class static (its outer
+;; instance an explicit field, as the class file has it). A crop's namespace (arbace_crop_paths), evaluated from the checkout.
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns arbace.jvm.b2j.klass
+  (:require [arbace.string :as str]
+            [arbace.jvm.b2j.types :as t :refer [refuse]]
+            [arbace.jvm.b2j.code :as code]))
+
+(defn- attr [items head] (some #(when (and (seq? %) (= head (first %))) (rest %)) items))
+
+(defn- has? [access bit] (pos? (bit-and (long access) (long bit))))
+
+(defn- flag-meta [access bits]
+  (into {} (for [[bit k] bits :when (has? access bit)] [k true])))
+
+(def ^:private field-bits [[0x0001 :public] [0x0002 :private] [0x0004 :protected] [0x0008 :static] [0x0010 :final]
+                           [0x0040 :volatile] [0x0080 :transient] [0x1000 :synthetic]])
+(def ^:private method-bits [[0x0001 :public] [0x0002 :private] [0x0004 :protected] [0x0008 :static] [0x0010 :final]
+                            [0x0020 :synchronized] [0x0040 :bridge] [0x0100 :native] [0x0400 :abstract]])
+
+(defn- const-value [[h a] ^String d]
+  (case h
+    :int (case d "Z" (not (zero? (long a))) "C" (char (long a)) "B" (list 'byte (long a)) "S" (list 'short (long a)) (long a))
+    :long (long a)
+    :float (let [f (Float/intBitsToFloat (unchecked-int (Long/parseLong a 16)))]
+             (if (or (Float/isNaN f) (Float/isInfinite f)) nil (list 'float (double f))))
+    :double (let [x (Double/longBitsToDouble (.longValue (BigInteger. ^String a 16)))]
+              (if (or (Double/isNaN x) (Double/isInfinite x)) nil x))
+    :string a
+    nil))
+
+(defn- lift-field [{:keys [access name desc]} attrs]
+  (let [cv (when (has? access 0x0008) (first (attr attrs 'ConstantValue)))
+        init (when cv (const-value cv desc))
+        sym (with-meta (symbol (t/member-name name)) (assoc (flag-meta access field-bits) :tag (t/desc-sym desc)))]
+    (if (some? init) (list 'field sym init) (list 'field sym))))
+
+(defn- present
+  "Class names ns but those the world lacks (types/*absent?*): a throws clause names none, and HotSpot's
+  getPermittedSubclasses leaves out a class it cannot load."
+  [ns]
+  (remove #(and t/*absent?* (t/*absent?* %)) ns))
+
+(defn- throws [attrs] (when-let [ex (seq (present (attr attrs 'Exceptions)))] [:throws (mapv t/class-sym ex)]))
+
+(def ^:dynamic *decl-only*
+  "True while lifting a class as a declaration only (a sibling of a compilation, arbace.classes.interp's SPEC §9.2 rule): its
+  methods without bodies, no static initializer."
+  false)
+
+(defn- lift-method
+  "A method's Java form, or {:refused ...} merged into the class's refusals (the method then refused as a whole: b2j lifts
+  a class only when it lifts every method)."
+  [{:keys [access name desc] :as m} items ctx]
+  (let [code (when-not *decl-only* (some #(when (and (seq? %) (= 'Code (first %))) %) items))
+        [ps rd] (t/method-desc desc)
+        static? (has? access 0x0008)
+        varargs? (has? access 0x0080)
+        meta (flag-meta access method-bits)
+        {:keys [body params]}
+        (cond
+          code (try (code/lift-body m code ctx)
+                     (catch Throwable e
+                       (let [d (ex-data e)]
+                         (throw (ex-info (str (.getMessage e)) (assoc (if (:b2j/refused d) d {:b2j/refused :internal :why (str (.getName (class e)) ": " (.getMessage e))})
+                                                                       :method (str name desc)) e)))))
+          :else {:params (vec (map-indexed (fn [i d] (with-meta (symbol (str "a" i)) {:tag (t/desc-sym d)})) ps))})
+        params (if (and varargs? (seq params)) (vec (concat (butlast params) ['& (last params)])) params)
+        params (if static? params (into ['this] params))
+        opts (throws items)]
+    (case name
+      "<init>" (concat ['constructor] opts [(with-meta params meta)] (when body [body]))
+      "<clinit>" (when body (list 'static-initializer body))
+      (concat ['method (with-meta (symbol (t/member-name name)) meta)] opts
+              [(with-meta params {:tag (t/desc-sym rd)})]
+              (when body [body])))))
+
+(def ^:private class-bits [[0x0001 :public] [0x0010 :final] [0x0400 :abstract] [0x1000 :synthetic]])
+
+(defn class-info
+  "What the nest assembly needs of a symbolic class: {:name :outer :simple :inner-access :host :members}."
+  [[_ {:keys [this access]} _ _ [_ & attrs]]]
+  (let [ic (some (fn [[i o n a]] (when (= i this) [o n a])) (attr attrs 'InnerClasses))
+        em (attr attrs 'EnclosingMethod)]
+    {:name this
+     :access access
+     :outer (or (first ic) (first em))
+     :simple (when ic (or (second ic) ""))
+     :inner-access (when ic (nth ic 2))
+     :nested? (boolean ic)
+     :host (first (attr attrs 'NestHost))}))
+
+(defn lift-class
+  "The Java form of symbolic class c (arbace.repr.jvm.symbolic/lift's), its own name as defclass's (the nest assembly
+  renames member classes). Throws b2j's refusal for what b2j does not lift."
+  [[_ {:keys [this super interfaces access major]} [_ & fields] [_ & methods] [_ & attrs] :as c]]
+  (when (has? access 0x8000) (refuse :module "a module-info class"))
+  (let [iface? (has? access 0x0200)
+        annotation? (has? access 0x2000)
+        enum? (and (has? access 0x4000) (= super "java/lang/Enum"))
+        record (attr attrs 'Record)
+        record? (and record (= super "java/lang/Record"))
+        ctx {:own this :super super :bsms (vec (attr attrs (quote BootstrapMethods))) :major major
+             :iface? iface?}
+        info (class-info c)
+        ia (or (:inner-access info) access)
+        meta (cond-> (flag-meta access class-bits)
+               (:nested? info) (-> (dissoc :public) (merge (flag-meta ia [[0x0001 :public] [0x0002 :private] [0x0004 :protected]]))
+                                   (assoc :static true))
+               iface? (-> (dissoc :abstract) (assoc :interface true))
+               annotation? (-> (dissoc :interface) (assoc :annotation true))
+               record? (-> (assoc :record true) (dissoc :final)))
+        ;; a record's components are its fields' (the Record attribute); its fields stay written
+        comps (when record? (mapv (fn [[_ {:keys [name desc]}]] (with-meta (symbol (t/member-name name)) {:tag (t/desc-sym desc)}))
+                                  record))
+        opts (concat (cond
+                       iface? (when (seq interfaces) [:extends (mapv t/class-sym interfaces)])
+                       :else (concat (when-not (or record? (= super "java/lang/Object") (nil? super))
+                                       [:extends (t/class-sym super)])
+                                     (when (seq interfaces) [:implements (mapv t/class-sym interfaces)])))
+                     (when-let [ps (seq (present (attr attrs 'PermittedSubclasses)))] [:permits (mapv t/class-sym ps)]))
+        helpers (atom {})
+        members (binding [code/*super-helpers* helpers]
+                  (doall (concat (map (fn [[_ f & fattrs]] (lift-field f fattrs)) fields)
+                                 (keep (fn [[_ m & items]] (lift-method m items ctx)) methods))))
+        members (concat members (map :form (sort-by :name (vals @helpers))))]
+    {:info (assoc info :enum? enum?)
+     :form (concat ['defclass (with-meta (t/class-sym this) meta)]
+                   (when record? [comps])
+                   opts
+                   members)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; nests
+
+(defn- set-name [form sym] (concat [(first form) (with-meta sym (meta (second form)))] (drop 2 form)))
+
+(defn assemble
+  "The top-level Java forms of lifted classes (lift-class's results by internal name): each class whose outer class is
+  among them a member class of it, named by its binary name's suffix. A class named outside the binary name's rule, or
+  whose nest host is not its outermost lifted class, keeps its own top-level form (its private access to nestmates then
+  fails as a refusal of the forms' analysis). [forms {name {:outer :simple}}]."
+  [lifted]
+  (let [parent (fn [{:keys [name outer]}]
+                 (when (and outer (contains? lifted outer) (str/starts-with? name (str outer "$"))
+                            (< (inc (count outer)) (count name)))
+                   outer))
+        kids (group-by #(parent (:info (lifted %))) (sort (keys lifted)))
+        build (fn build [n]
+                (let [{:keys [form info]} (lifted n)
+                      form (if-let [o (parent info)] (set-name form (symbol (subs n (inc (count o))))) form)]
+                  (concat form (map build (get kids n)))))]
+    (mapv build (get kids nil))))

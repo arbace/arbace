@@ -1,75 +1,160 @@
-;; jvmi's b2j corpus (doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV4"): b2j's fixtures (test/jvm/fixtures/b2j/, JV8's,
-;; test/jvm/fixtures_b2j.ae makes them into DIR/NAME/CLASS.class), the bytecode shapes javac never emits, each run by the
-;; executable's loader (arbace.jvm.run) and judged against what the JVMS states: expected.edn's plain expectation, never its
-;; :loader-differs (the loader's departures are cases that fail, classed: the facts the loader is held to); a fixture marked
-;; :unspecified judged by its expectation (the loader's run the JVMS allows); one rejected on purpose (:rejects) passes when its
-;; message holds the text. The judge is fixtures_b2j.ae's (judge), taken here as it is (that file runs a command when loaded).
-;; Rows ID CORPUS RESULT REASON (ID b2j/NAME, CORPUS b2j), test/jvm/eval.ae's; the negative controls control/b2j/A: fixture A's
-;; run judged against the next fixture's JVMS expectation where the two differ, each must fail.
+;; b2j's eval cases judged (bin/jvmi check --way b2j, judge-b2j; doc/classes/CLASSFILE-CROP-SURVEY.md §8.2, JV8): each case run from
+;; b2j's lifted forms (bin/b2j run, the Java forms' interpreter) and judged by the same judges as the class files' way (jtreg's status,
+;; the golden files, the stated outputs, the JVMS's verdicts: bin/jvmi's run_java, test/jvm/eval_cases.ae's), its rows ID CORPUS RESULT
+;; REASON (RESULT pass, differ, fail, refused, load-failed, timeout, unbuilt, error; refused: b2j's own refusal, "KIND CLASS[.METHOD]:
+;; WHY" from bin/b2j's "b2j: refused" line), then against the eval verdict of the same case: the class files' (test/jvm/check-eval.edn:
+;; a case passes there unless its :non-pass names it; --ref FILE...: the class files' rows of a run, which replace the record's verdict
+;; for the ids they hold, as for the corpus jls, which check-eval.edn does not record). The record test/jvm/check-b2j.edn, in
+;; check-eval.edn's format (an entry per corpus, its :non-pass b2j's), with :refused, the cases b2j refused. A corpus run passes when its
+;; entry is the record's (a recorded pass that fails, a new non-pass, a non-pass that passes now: each a failure, named), every
+;; non-pass is in a class of test/jvm/divergences-b2j.edn (goi's format, test/jvm/eval.ae's lookup: the first class whose :tests names
+;; the case or whose :match finds "RESULT REASON"; :corpora limits it), or does not pass by the class files either with the same result
+;; and reason (masked as recorded)
+;; (the eval's own class: :as-classfiles, test/jvm/divergences-eval.edn's), and every negative control failed as it must: the java
+;; corpus's (test/java/controls.edn's subjects' b2j runs judged against another test's verdict, rows c00001...), jls's (each program's
+;; b2j stdout against the next program's golden file, rows control/jls/NAME), the bytecode and format corpora's (control/ID: a
+;; case's lifted run against another program's result, test/jvm/eval_b2j_cases.ae), the frozen corpus's as test/jvm/eval.ae
+;; makes them, and the verdicts' own (each case's b2j result against the next case's eval verdict, which must disagree somewhere). On
+;; the tools' host:
 ;;
-;;   EXE test/jvm/eval_b2j.ae DIR      the rows on stdout (JVMI_EXE the executable under test, else this one; 3 at once)
+;;   EXE test/jvm/eval_b2j.ae [--record] [--partial] [--corpora C,...] [--ref FILE]... [--share FILE]... RESULTS...
 ;;
+;; Rows of the corpus note (a case with no reference: the class files' run did not survive) and the ids of --share (the
+;; executable's share: cases its class files' way runs otherwise than the record, an environment's or an older runtime's) are
+;; counted and kept out of the judgment and the record.
+;;
+;; test/jvm/eval.ae's definitions are taken from it (its last form, the command, left out): one judgment for both ways.
 ;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
 (ns jvm.eval-b2j
   (:require [arbace.string :as str]))
 
-(def ^:private src-dir "test/jvm/fixtures/b2j")
+(defn- load-eval []
+  (let [rdr (java.io.PushbackReader. (java.io.StringReader. (slurp "test/jvm/eval.ae")))
+        forms (take-while #(not= % ::eof) (repeatedly #(read rdr false ::eof)))]
+    (binding [*ns* *ns*]
+      (doseq [f forms :when (not (and (seq? f) (= 'let (first f))))] (eval f)))
+    (in-ns 'jvm.eval-b2j)))
 
-(defn- first-line [^String s]
-  (let [l (first (str/split-lines s))] (when-not (str/blank? l) l)))
+(load-eval)
 
-(defn- exe ^String []
-  (or (System/getenv "JVMI_EXE") (.getCanonicalPath (java.io.File. "/proc/self/exe"))))
+(defn- ev [s] @(ns-resolve 'jvm.eval s))
 
-;; fixtures_b2j.ae's run-one: the loader's run of fixture nm's main from DIR/nm
-(defn- run-one [dir nm main]
-  (let [d (str dir "/" nm)
-        o (java.io.File. (str d ".stdout"))
-        e (java.io.File. (str d ".stderr"))
-        pb (ProcessBuilder. ^java.util.List [(exe) "-m" "arbace.jvm.run" "-cp" d (str main)])
-        env (.environment pb)]
-    (when-not (.get env "ARBACE_PATH") (.put env "ARBACE_PATH" (System/getProperty "user.dir")))
-    (.redirectOutput pb o)
-    (.redirectError pb e)
-    (.redirectInput pb (java.io.File. "/dev/null"))
-    (let [p (.start pb)
-          done (.waitFor p 120 java.util.concurrent.TimeUnit/SECONDS)
-          _ (when-not done (.destroyForcibly p) (.waitFor p))
-          err (slurp e)]
-      (cond-> {:status (if done (.exitValue p) :timeout) :stdout (slurp o)}
-        (first-line err) (assoc :stderr-first-line (first-line err))))))
+(def records-file "test/jvm/check-b2j.edn")
+(def classes-file "test/jvm/divergences-b2j.edn")
 
-;; fixtures_b2j.ae's judge: nil when the run is the expected one, else why not
-(defn- judge [exp run]
-  (cond
-    (nil? exp) "no expected run"
-    (not= (:status exp) (:status run)) (str "status " (:status run) ", expected " (:status exp))
-    (not= (:stdout exp) (:stdout run)) (str "stdout " (pr-str (:stdout run)) ", expected " (pr-str (:stdout exp)))
-    (not= (:stderr-first-line exp) (:stderr-first-line run))
-    (str "stderr " (pr-str (:stderr-first-line run)) ", expected " (pr-str (:stderr-first-line exp)))
-    (and (= 126 (:status run)) (not (:rejects exp))) "rejected by the loader, not marked :rejects"
-    (and (:rejects exp) (not (str/includes? (str (:stderr-first-line run)) (:rejects exp))))
-    (str "not rejected with " (pr-str (:rejects exp)))))
+(def as-classfiles
+  {:id :as-classfiles :kind :eval
+   :title "not passing from its class files either, with the same result: the eval level's class (test/jvm/divergences-eval.edn)"})
 
-(defn- one-line [s] (let [t (str/replace (str s) #"[\t\n]" " ")] (if (> (count t) 400) (subs t 0 400) t)))
+(defn- tsv-rows [f] ((ev 'tsv-rows) f))
 
-(let [[dir] *command-line-args*
-      exp (read-string (slurp (str src-dir "/expected.edn")))
-      names (vec (sort (map str (keys exp))))
-      q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection names)
-      out (java.util.concurrent.ConcurrentHashMap.)
-      work (fn [] (loop [] (when-let [nm (.poll q)]
-                             (.put out nm (run-one dir nm (get-in exp [(symbol nm) :main])))
-                             (recur))))
-      fs (doall (repeatedly 3 #(future (work))))]
-  (doseq [f fs] @f)
-  (let [runs (into (sorted-map) out)
-        jvms (fn [nm] (dissoc (get exp (symbol nm)) :loader-differs))
-        ks [:status :stdout :stderr-first-line]]
-    (doseq [[nm r] runs :let [why (judge (jvms nm) r)]]
-      (println (str "b2j/" nm "\tb2j\t" (if why "fail" "pass") "\t" (one-line why))))
-    (doseq [[a b] (map vector (keys runs) (rest (keys runs)))
-            :when (not= (select-keys (jvms a) ks) (select-keys (jvms b) ks))
-            :let [why (judge (jvms b) (runs a))]]
-      (println (str "control/b2j/" a "\tb2j\t" (if why "fail" "pass") "\t" (one-line (str "against " b "'s expectation: " why))))))
-  (shutdown-agents))
+(defn- entry [rows]
+  (assoc ((ev 'entry) rows) :refused (count (filter #(= "refused" (nth % 2)) rows))))
+
+;; the eval verdict of a case: [RESULT REASON], nil when it passes
+(defn- verdict-of [ref rec corpus id]
+  (if (contains? ref id)
+    (ref id)
+    (get (into {} (for [[i r why] (:non-pass (get rec (keyword corpus)))] [i [r why]])) id)))
+
+(defn- class-of [classes corpus ev-v [id r why]]
+  (or ((ev 'class-of) (remove #(= :as-forms (:id %)) classes) corpus [id r why])
+      ;; the same result for the same reason (masked as recorded): a failure both ways share, not one that only looks alike;
+      ;; a frozen row's " (after the jar's NS...)" names the namespaces its run loaded from the jar first, the route, not the
+      ;; reason: b2j's lazy loader finds them without the retry, so it is left out of the comparison
+      (let [route #(some-> % (str/replace #" \(after the jar's [^)]*\)$" ""))]
+        (when (and ev-v (= r (first ev-v)) (= (route ((ev 'stable) why)) (route (second ev-v)))) as-classfiles))))
+
+(defn- write-records [f m]
+  (spit f (str ";; b2j's eval cases (bin/jvmi check --way b2j --record; doc/classes/CLASSFILE-CROP-SURVEY.md §8.2, JV8): per corpus, its\n"
+               ";; cases, those passing from b2j's lifted forms, the score (bytecode-check's 900 mutants 0.5 a case, the rest 1), the SHA-256\n"
+               ";; of the passing ids (sorted, a line each), the format cases passing with another message than HotSpot's, the cases b2j\n"
+               ";; refused, and every non-pass with its reason (test/jvm/check-eval.edn's format). Written by bin/jvmi check --way b2j --record;\n"
+               ";; read by test/jvm/eval_b2j.ae. Read with the Clojure reader.\n"
+               ";; Run with JDK=" (or (System/getenv "JDK") "(unset)") " (the jtreg tests' tree of the java corpus).\n{"
+               (str/join "\n " (for [[k v] (sort-by key m)]
+                                 (str k " {:cases " (:cases v) " :pass " (:pass v) " :score " (:score v) " :passes " (pr-str (:passes v))
+                                      " :message-differ " (:message-differ v) " :refused " (:refused v)
+                                      " :non-pass [" (str/join "\n   " (map pr-str (:non-pass v))) "]}")))
+               "}\n")))
+
+(let [args *command-line-args*
+      opt (fn [o] (for [[a b] (partition 2 1 args) :when (= a o)] b))
+      record? (some #{"--record"} args)
+      partial? (some #{"--partial"} args)
+      corpora (when-let [c (first (opt "--corpora"))] (set (str/split c #",")))
+      refs (opt "--ref")
+      ;; --share FILE (ID first on a line): the executable's share, cases that differ from the record on the class files' way on
+      ;; this executable (bin/jvmi check --way classfiles against check-eval.edn), kept out of b2j's judgment and record, counted
+      share (set (for [f (opt "--share") l (str/split-lines (slurp f)) :when (and (seq l) (not (str/starts-with? l "#")))]
+                   (first (str/split l #"\t"))))
+      files (loop [[a & more] args out []]
+              (cond (nil? a) out
+                    (#{"--corpora" "--ref" "--share"} a) (recur (rest more) out)
+                    (#{"--record" "--partial"} a) (recur more out)
+                    :else (recur more (conj out a))))
+      ref (into {} (for [f refs [id _ r why] (tsv-rows f) :when (not (re-find #"^(c\d{5}|control/)" id))]
+                     [id (when (not= r "pass") [(keyword r) ((ev 'stable) why)])]))
+      rows (mapcat tsv-rows files)
+      [notes rows] ((juxt filter remove) #(= "note" (second %)) rows)
+      [shared rows] ((juxt filter remove) #(contains? share (first %)) rows)
+      [ctl rows] ((juxt filter remove) #((ev 'control?) (first %)) rows)
+      by (group-by second rows)
+      corpora (or corpora (set (keys by)))
+      rec-eval (read-string (slurp "test/jvm/check-eval.edn"))
+      rec (if (.exists (java.io.File. ^String records-file)) (read-string (slurp records-file)) {})
+      classes (read-string (slurp classes-file))
+      bad (atom 0)
+      fail (fn [& xs] (swap! bad inc) (apply println "FAIL" xs))]
+  (doseq [c (sort corpora)
+          :let [k (keyword c) rs (get by c []) e (entry rs) old (get rec k)
+                vs (into {} (for [[id] rs] [id (verdict-of ref rec-eval c id)]))
+                np (:non-pass e)]]
+    (println (format "b2j eval: %-9s %5d cases, %5d pass, score %.3f, %d refused%s; %d not passing" c (:cases e) (:pass e)
+                     (double (:score e)) (:refused e)
+                     (if (pos? (:message-differ e)) (str " (" (:message-differ e) " passing with another message than HotSpot's)") "")
+                     (count np)))
+    ;; against the eval verdicts: both pass; b2j alone; the class files alone; neither
+    (let [pass (set (for [[id _ r] rs :when (= r "pass")] id))
+          evp (set (for [[id v] vs :when (nil? v)] id))]
+      (println (format "  against the class files' verdicts: both pass %d, b2j alone %d, the class files alone %d, neither %d"
+                       (count (filter evp pass)) (count (remove evp pass)) (count (remove pass evp))
+                       (count (remove #(or (pass %) (evp %)) (keys vs))))))
+    (let [kinds (frequencies (for [n np :let [cl (class-of classes c (vs (first n)) n)]] (if cl [(:kind cl) (:id cl)] [:unclassed nil])))]
+      (doseq [[[kind id] n] (sort-by (comp str key) kinds)]
+        (println (format "  %-10s %-34s %5d" (name kind) (if id (name id) "-") n))))
+    (doseq [n np :when (nil? (class-of classes c (vs (first n)) n))]
+      (fail "not in a class of" classes-file ":" (pr-str n) "| the class files':" (pr-str (vs (first n)))))
+    (when (and (not record?) old)
+      (let [was (into {} (map (fn [[id r why]] [id [r why]]) (:non-pass old)))
+            now (into {} (map (fn [[id r why]] [id [r why]]) np))]
+        (doseq [[id [r why]] (sort now) :when (not= (get was id) [r why])]
+          (fail c id "now" (name r) why (if-let [[r0] (get was id)] (str "(recorded " (name r0) ")") "(recorded a pass)")))
+        (doseq [[id [r]] (sort was) :when (and (not (contains? now id)) (some #(= id (first %)) rs))]
+          (fail c id "passes now (recorded" (str (name r) "): --record")))
+        (when (and (not partial?) (not= (:cases old) (:cases e))) (fail c "cases" (:cases e) "recorded" (:cases old)))))
+    (when (and (not record?) (nil? old)) (fail c "no record in" records-file "(bin/jvmi check --way b2j --record)"))
+    ;; the verdicts' negative control: each case's b2j result against the next case's eval verdict
+    (let [ids (vec (sort (keys vs)))
+          res (into {} (for [[id _ r] rs] [id (when (not= r "pass") (keyword r))]))
+          differ (count (for [[i id] (map-indexed vector ids) :let [nxt (ids (mod (inc i) (count ids)))]
+                              :when (not= (res id) (first (vs nxt)))] 1))]
+      (when (> (count ids) 1)
+        (println (format "  negative control: each case's b2j result against the next case's eval verdict, %d disagreeing" differ))
+        (when (and (zero? differ) (not= (count (set (map first (vals vs)))) 1))
+          (fail c "the verdicts' control: no disagreement (the comparison cannot tell)")))))
+  (when (seq notes)
+    (println "b2j eval: kept out of the record:" (count notes) "cases without a reference (the class files' run did not survive: the eval's own case)"))
+  (when (seq shared)
+    (println "b2j eval: the executable's share, kept out:" (count shared) "cases (--share):" (str/join " " (sort (map first shared)))))
+  ;; the negative controls of the judges (rows c00001..., control/...): each must fail
+  (doseq [[id _ r] ctl :when (= r "pass")]
+    (fail "control passed:" id "(a case's b2j run judged against another case's verdict passes: the judge passes what differs)"))
+  (when (seq ctl)
+    (println "b2j eval: the judges' negative controls:" (count ctl) "," (count (remove #(= "pass" (nth % 2)) ctl)) "failing as they must"))
+  (when record?
+    (let [m (merge rec (into {} (for [c corpora :when (contains? by c)] [(keyword c) (entry (by c))])))]
+      (write-records records-file m)
+      (println "b2j eval: recorded" (str/join ", " (sort (filter #(contains? by %) corpora))) "into" records-file)))
+  (println (if (zero? @bad) "b2j eval: passed" (str "b2j eval: " @bad " failing")))
+  (System/exit (if (zero? @bad) 0 1)))

@@ -1,0 +1,204 @@
+;; b2j's bytecode and format cases (bin/jvmi check --way b2j; doc/classes/CLASSFILE-CROP-SURVEY.md §8.2, JV8): the cases of
+;; test/jvm/eval_cases.ae run from b2j's lifted forms (arbace.jvm.b2j's lift-closure, define-lifted and invoke-static, doc/jvm/B2J.md
+;; §1) on the executable under test, judged by the same stated results. A row a case, tab-separated: ID CORPUS RESULT REASON,
+;; RESULT pass, differ (another result than the stated one), fail (an error where none is stated), refused (b2j's refusal, "KIND
+;; CLASS[.METHOD]: WHY").
+;;
+;;   EXE test/jvm/eval_b2j_cases.ae bytecode-program ID   bin/bytecode-check's program ID lifted and its entry run, against the
+;;                                                        stated output (test/bytecode/expected.edn)
+;;   EXE test/jvm/eval_b2j_cases.ae bytecode-verifier     the 7 verifier cases: a class stated ok lifted and defined; a class
+;;                                                        stated VerifyError refused by b2j (its malformed-code kinds) or its
+;;                                                        definition's VerifyError, else differ: b2j lifted what the verifier refuses
+;;   EXE test/jvm/eval_b2j_cases.ae bytecode-mutant-ids  the mutants that verify (HotSpot's recorded verdict ok): SET I a line
+;;   EXE test/jvm/eval_b2j_cases.ae bytecode-mutant-classfile SET I
+;;                                                        the program SET run with mutant I in its base's place from the class files
+;;                                                        by the loader (bytecode.check's define and link): its outcome, printed
+;;   EXE test/jvm/eval_b2j_cases.ae bytecode-mutants REF  each verifying mutant's program run lifted, against REF's outcome of the
+;;                                                        class files (bin/jvmi's mutant_refs: ID ran OUTCOME, or ID died WHY,
+;;                                                        then a row of the corpus note, kept out of the record; 0.5 a case)
+;;   EXE test/jvm/eval_b2j_cases.ae format DIR [NAMES]  the format corpus's runnable cases (NAMES: a file of those to run, a name a line;
+;;                                                        bin/jvmi runs them in parts: each definition stays in the interpreter): each JVMS-stated ok mutant of
+;;                                                        DIR/manifest.tsv (test/jvm/eval_format.ae's) whose base is a class of a
+;;                                                        bytecode-check program, that program run with the mutant in the base's
+;;                                                        place, lifted, against its stated output (rows format-run/NAME)
+;;   EXE test/jvm/eval_b2j_cases.ae format-ids DIR | format-classfile DIR NAME
+;;                                                        their names; one's run from the class files by the loader, its row (the
+;;                                                        eval verdict, test/jvm/eval_b2j.ae --ref; bin/jvmi's format_refs)
+;;
+;; test/bytecode/check.ae's definitions are taken from it (its last form, the command, left out), as test/jvm/eval_cases.ae does.
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.eval-b2j-cases
+  (:require [arbace.string :as str]
+            [arbace.jvm.b2j :as b2j]
+            [arbace.repr.jvm.mutants :as mu]))
+
+(defn- load-bytecode-check []
+  (let [rdr (java.io.PushbackReader. (java.io.StringReader. (slurp "test/bytecode/check.ae")))
+        forms (take-while #(not= % ::eof) (repeatedly #(read rdr false ::eof)))]
+    (binding [*ns* *ns*]
+      (doseq [f forms :when (not (and (seq? f) (= 'let (first f))))] (eval f)))
+    (in-ns 'jvm.eval-b2j-cases)))
+
+(load-bytecode-check)
+
+(defn- bc [s] @(ns-resolve 'bytecode.check s))
+
+(defn- clean [s] (let [s (str/replace (str s) #"[\t\n\r]+" " ")] (if (> (count s) 300) (subs s 0 300) s)))
+
+(defn- row [id corpus result reason] (println (str id "\t" corpus "\t" result "\t" (clean reason))) (flush))
+
+(def ^:private dir "test/bytecode/classes")
+
+(defn- file-bytes ^bytes [n] ((bc 'class-file) n))
+
+;; the 24 class files by their file names
+(def ^:private files
+  (delay (into {} (for [^String f (sort (.list (java.io.File. ^String dir))) :when (str/ends-with? f ".class")]
+                    [(subs f 0 (- (count f) 6)) (file-bytes (subs f 0 (- (count f) 6)))]))))
+
+(defn- refusal-text [{:keys [refused class method why]}]
+  (str (name refused) " " (str/replace (str class) "/" ".") (when method (str "." method)) ": " why))
+
+(defn- outcome
+  "A program's entry's result as bytecode.check's run-program gives it: its String, or \"error: \" and the Throwable."
+  [f]
+  (try (str (f)) (catch java.lang.reflect.InvocationTargetException e (str "error: " (.getCause e)))
+       (catch Throwable e (str "error: " e))))
+
+;; b2j's verification, as its run does it (arbace.jvm.b2j's Loader: each class verified by the executable's own loader before it is
+;; lifted, doc/jvm/B2J.md, a5f71cc4d): the classes (internal name -> bytes) written into a class path of their own and each root
+;; verified through a b2j Loader over it; the loader's LinkageError (VerifyError, ClassFormatError) thrown, else nil
+(def ^:private scratch (atom 0))
+(defn- verify-classes! [by-name roots]
+  (let [d (java.io.File. (System/getProperty "java.io.tmpdir") (str "b2j-cases-" (.pid (java.lang.ProcessHandle/current)) "-" (swap! scratch inc)))]
+    (doseq [[n ^bytes b] by-name :let [f (java.io.File. d (str n ".class"))]]
+      (.mkdirs (.getParentFile f))
+      (java.nio.file.Files/write (.toPath f) b (into-array java.nio.file.OpenOption [])))
+    (let [l (b2j/loader (str d))]
+      (doseq [n roots] (@#'b2j/verify! l n)))))
+
+;; run-lifted: the program's classes (FILE -> bytes, every bytecode-check file available to the closure) lifted, defined and its
+;; entry called; [:refused TEXT] or [:ran STRING]
+(defn- run-lifted [bytes-of {:keys [classes entry]}]
+  (let [by-name (into {} (for [[_ b] bytes-of] [(mu/this-name b) b]))
+        roots (map #(mu/this-name (bytes-of %)) classes)
+        verr (try (verify-classes! by-name roots) nil (catch LinkageError e e))
+        lifted (when-not verr (b2j/lift-closure by-name roots))
+        refused (keep (fn [[_ r]] (when (:refused r) r)) lifted)]
+    (cond
+      verr [:ran (str "error: " verr)]
+      (seq refused) [:refused (refusal-text (first refused))]
+      :else
+      (let [[cn mn ps args] entry]
+        [:ran (outcome #(let [cs (b2j/define-lifted lifted)]
+                          (b2j/invoke-static (cs (str/replace cn "." "/")) mn args :types ps)))]))))
+
+;; run-classfiles: the same program from its class files by the loader (bytecode.check's run-program with the bytes given)
+(defn- run-classfiles [bytes-of {:keys [classes entry]}]
+  (outcome #(let [l ((bc 'loader))
+                  cs (into {} (for [n classes :let [c ((bc 'define) l (bytes-of n))]] [(.getName ^Class c) c]))]
+              (doseq [[_ c] cs] ((bc 'link) c))
+              (let [[cn mn ps args] entry
+                    m (.getDeclaredMethod ^Class (cs cn) mn (into-array Class ps))]
+                (.setAccessible m true)
+                (.invoke m nil (object-array args))))))
+
+(defn- judged [id corpus [k v] want]
+  (case k
+    :refused (row id corpus "refused" v)
+    :ran (row id corpus (if (= v want) "pass" (if (str/starts-with? v "error: ") "fail" "differ"))
+              (if (= v want) "" (str "got " (pr-str v) ", stated " (pr-str want))))))
+
+;; a case's negative control: its lifted run judged by the same judge against another case's stated result (another program's
+;; output, another mutant set's reference), a row control/ID that must fail (test/jvm/eval_b2j.ae)
+(defn- control [id corpus [k v] other]
+  (row (str "control/" id) corpus (if (and (= k :ran) (= v other)) "pass" "fail")
+       (if (= k :ran) (str "got " (pr-str v) ", another case's " (pr-str other)) (str "refused " v))))
+
+(defn- next-program [id] (let [ids (mapv :id (bc 'programs)) i (.indexOf ^java.util.List ids id)] (ids (mod (inc i) (count ids)))))
+
+(defn- read-file ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+
+;; the format corpus's runnable cases: DIR/manifest.tsv's JVMS-stated ok mutants whose base is a class of a bytecode-check
+;; program, but constant-value-ok's (a field's ConstantValue changed: the program's output too, the JVMS states its loading
+;; only): [NAME BASE PROGRAM]
+(defn- format-runnable [dir]
+  (let [owner (into {} (for [p (bc 'programs) c (:classes p)] [c p]))]
+    (for [l (str/split-lines (slurp (str dir "/manifest.tsv"))) :when (seq l)
+          :let [[nm _ stated] (str/split l #"\t" -1)
+                base (subs nm (inc (.indexOf ^String nm "/")))
+                p (owner base)]
+          :when (and p (= stated "ok") (not (str/starts-with? nm "constant-value-ok/")))]
+      [nm base p])))
+
+(def ^:private malformed #{:locals :stack :descriptor :labels :opcode :newarray :ldc :empty :dataflow :stack-height
+                           :stack-kinds :falls-off :uninit})
+
+(let [[mode arg ref] *command-line-args*
+      expected (delay (read-string (slurp "test/bytecode/expected.edn")))
+      program (fn [id] (first (filter #(= id (:id %)) (bc 'programs))))]
+  (case mode
+    "bytecode-program"
+    (let [p (program arg) r (run-lifted @files p) id (str "bytecode/program/" arg)]
+      (judged id "bytecode" r (get-in @expected [:programs arg]))
+      (control id "bytecode" r (get-in @expected [:programs (next-program arg)])))
+    "bytecode-verifier"
+    (doseq [[f deps want] (bc 'verifier-cases)
+            :let [id (str "bytecode/verifier/" f)
+                  by-name (into {} (for [n (cons f deps) :let [b (@files n)]] [(mu/this-name b) b]))
+                  verr (try (verify-classes! by-name [(mu/this-name (@files f))]) nil (catch LinkageError e e))
+                  lifted (when-not verr (b2j/lift-closure by-name [(mu/this-name (@files f))]))
+                  r (first (keep (fn [[_ r]] (when (:refused r) r)) lifted))
+                  defined (or verr (when-not r (try (b2j/define-lifted lifted) nil (catch Throwable e e))))]]
+      (cond
+        (= want "ok") (cond r (row id "bytecode" "refused" (refusal-text r))
+                            defined (row id "bytecode" "fail" (str "defining the lifted class: " defined))
+                            :else (row id "bytecode" "pass" ""))
+        (and r (malformed (:refused r))) (row id "bytecode" "pass" (str "refused " (name (:refused r))))
+        r (row id "bytecode" "refused" (refusal-text r))
+        (and defined (re-find #"VerifyError" (str defined))) (row id "bytecode" "pass" (str defined))
+        :else (row id "bytecode" "differ" (str "lifted and defined, the verifier states " want))))
+    ;; the mutants that verify: their ids (SET I a line), each one's class-file run in a process of its own (bin/jvmi: a run
+    ;; the loader does not survive, the cap's out of memory, ends its process alone), then b2j's runs against those references
+    "bytecode-mutant-ids"
+    (doseq [{:keys [id n]} (bc 'mutant-sets)
+            :let [want (get-in @expected [:mutants id])]
+            i (range n) :when (= "ok" (nth want i))]
+      (println id i))
+    "bytecode-mutant-classfile"
+    (let [{:keys [base n seed]} (first (filter #(= arg (:id %)) (bc 'mutant-sets)))
+          m (nth ((bc 'mutants) (@files base) n seed) (Integer/parseInt ref))]
+      (println (pr-str (run-classfiles (assoc @files base m) (program arg)))))
+    "bytecode-mutants"
+    (let [refs (into {} (for [l (str/split-lines (slurp arg)) :when (seq l) :let [[id st out] (str/split l #"\t" -1)]] [id [st out]]))]
+      (doseq [{:keys [id base n seed]} (bc 'mutant-sets)
+              :let [p (program id)
+                    want (get-in @expected [:mutants id])]
+              [i m] (map-indexed vector ((bc 'mutants) (@files base) n seed))
+              :when (= "ok" (nth want i))
+              :let [mid (format "bytecode/mutant/%s/m%04d" id i)
+                    [st out] (refs mid)]]
+        (if (= st "ran")
+          (let [r (run-lifted (assoc @files base m) p)
+                ;; the control: against the first reference of another set (another program)
+                other (first (for [[k [s o]] (sort refs) :when (and (= s "ran") (not (str/starts-with? k (str "bytecode/mutant/" id "/"))))] (read-string o)))]
+            (judged mid "bytecode" r (read-string out))
+            (when other (control mid "bytecode" r other)))
+          (row mid "note" "no-reference" (str "the class files' run " (or out "was not made") ": kept out of the record (the eval's own case)")))))
+    ;; the format corpus's runnable cases: b2j's runs here, judged by the stated output; the class files' (the reference rows,
+    ;; test/jvm/eval_b2j.ae --ref) one a process (format-ids, format-classfile: bin/jvmi's format_refs), as the mutants' are
+    "format-ids" (doseq [[nm] (format-runnable arg)] (println nm))
+    "format-classfile"
+    (let [[[nm base p]] (filter #(= ref (first %)) (format-runnable arg))
+          want (get-in @expected [:programs (:id p)])
+          cf (run-classfiles (assoc @files base (read-file (str arg "/" nm ".class"))) p)]
+      (println (str "format-run/" nm "\tformat\t" (if (= cf want) "pass\t" (str (if (str/starts-with? cf "error: ") "fail" "differ") "\tgot " (clean (pr-str cf)) ", stated " (clean (pr-str want)))))))
+    "format"
+    (doseq [[nm base p] (let [only (when ref (set (str/split-lines (slurp ref))))]
+                          (filter #(or (nil? only) (only (first %))) (format-runnable arg)))
+            :let [r (run-lifted (assoc @files base (read-file (str arg "/" nm ".class"))) p) id (str "format-run/" nm)]]
+      (judged id "format" r (get-in @expected [:programs (:id p)]))
+      (control id "format" r (get-in @expected [:programs (next-program (:id p))])))
+    (do (println "usage: EXE test/jvm/eval_b2j_cases.ae bytecode-program ID | bytecode-verifier | bytecode-mutant-ids | bytecode-mutant-classfile SET I | bytecode-mutants REF | format-ids DIR | format-classfile DIR NAME | format DIR")
+        (System/exit 2))))
+(System/exit 0)
