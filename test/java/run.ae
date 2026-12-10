@@ -70,16 +70,22 @@
        (for [l forms :when (= 'load (head l)) :let [p (str (second l))]]
          (if (str/starts-with? p "/") (File. root (str (subs p 1) ".ae")) (File. (.getParentFile f) (str p ".ae"))))])))
 
+(defn- import-list
+  "The packages forms `xs` import (the first segments of import specs' names), in import order."
+  [xs]
+  (distinct
+   (for [x xs :when (= 'import (head x))
+         spec (rest x)
+         :let [s (if (and (seq? spec) (= 'quote (first spec))) (second spec) spec)
+               p (cond (sequential? s) (str (first s))
+                       (symbol? s) (let [t (str s) i (.lastIndexOf t ".")] (when (pos? i) (subs t 0 i))))]
+         :when p]
+     p)))
+
 (defn- imports-of
   "The packages a package's class files import (the first segments of import specs' names)."
   [class-forms]
-  (set (for [x class-forms :when (= 'import (head x))
-             spec (rest x)
-             :let [s (if (and (seq? spec) (= 'quote (first spec))) (second spec) spec)
-                   p (cond (sequential? s) (str (first s))
-                           (symbol? s) (let [t (str s) i (.lastIndexOf t ".")] (when (pos? i) (subs t 0 i))))]
-             :when p]
-         p)))
+  (set (import-list class-forms)))
 
 (defn- order
   "Packages in dependency order: one that another imports before it; ties by name."
@@ -93,6 +99,120 @@
         (let [ready (filter #(every? (set done) (deps %)) left)
               nxt (or (first ready) (first left))]
           (recur (conj done nxt) (remove #{nxt} left)))))))
+
+(defn- library-roots
+  "ARBACE_PATH's directories but ROOT: where a library's forms are (JB6's frameworks, bin/java-check's fw_path)."
+  [^File root]
+  (let [r (.getCanonicalPath root)]
+    (for [e (str/split (or (System/getenv "ARBACE_PATH") "") #":")
+          :when (seq e)
+          :let [d (File. ^String e)]
+          :when (and (.isDirectory d) (not= r (.getCanonicalPath d)))]
+      d)))
+
+(defn- library
+  "Package p's namespace file in the first of directories `ds` that has one (its first form (ns p)): [ns-forms
+  class-files dir], else nil."
+  [ds p]
+  (some (fn [^File d]
+          (let [f (File. d (str (str/replace p "." "/") ".ae"))]
+            (when (.isFile f)
+              (let [forms (read-all f)]
+                (when (and (= 'ns (head (first forms))) (= (str (second (first forms))) p))
+                  [forms
+                   (for [l forms :when (= 'load (head l)) :let [s (str (second l))]]
+                     (if (str/starts-with? s "/") (File. d (str (subs s 1) ".ae")) (File. (.getParentFile f) (str s ".ae"))))
+                   d])))))
+        ds))
+
+(defn- qualified-packages
+  "The packages forms `xs` name classes of by qualified names (a.b.C, a.b.C/m, a.b.C$D; :extends
+  org.junit.platform.commons.util.PreconditionViolationException), metadata included, in order: candidates, kept
+  when a library holds them."
+  [xs]
+  (let [out (volatile! [])
+        pkg (fn [^String s]
+              (let [i (.lastIndexOf s ".")]
+                (when (and (pos? i) (< (inc i) (count s)) (Character/isUpperCase (.charAt s (inc i))) (Character/isLowerCase (.charAt s 0)))
+                  (vswap! out conj (subs s 0 i)))))]
+    (letfn [(walk [x]
+              (when (instance? arbace.lang.IMeta x) (when-let [m (meta x)] (walk m)))
+              (cond (symbol? x) (do (pkg (or (namespace x) (name x))))
+                    (map? x) (doseq [[k v] x] (walk k) (walk v))
+                    (coll? x) (run! walk x)))]
+      (run! walk xs))
+    (distinct @out)))
+
+(defn- libraries
+  "The packages the test imports (or names by qualified names) that are not ROOT's but found on ARBACE_PATH (JB6,
+  DECISION 642-1 (a)), and the packages those name, transitively, each after the packages it names (a cycle broken
+  where it closes), in import order (ROOT's files by path, each file's imports, then its qualified names, in order):
+  [package ns-forms class-files dir]. The interpreter enters a class of a package not loaded as a declaration alone
+  (SPEC §9.2, 3), so a library's classes are defined before the test's (load-libraries!)."
+  [^File root pkgs]
+  (let [ds (library-roots root)
+        own (set (map (comp str first) pkgs))
+        seen (volatile! #{})
+        out (volatile! [])
+        names (fn [xs] (distinct (concat (import-list xs) (qualified-packages xs))))]
+    (letfn [(visit [p]
+              (when-not (or (own p) (@seen p))
+                (vswap! seen conj p)
+                (when-let [[nsf cfs d] (library ds p)]
+                  (run! visit (names (mapcat read-all cfs)))
+                  (vswap! out conj [p nsf cfs d]))))]
+      (when (seq ds)
+        (doseq [^File f (sort-by #(.getPath ^File %) (file-seq root))
+                :when (and (.isFile f) (str/ends-with? (.getName f) ".ae"))
+                p (names (read-all f))]
+          (visit p)))
+      @out)))
+
+(defn- pending-class
+  "The class a definition failed on because it is not defined yet, its internal name, else nil: one entered but not
+  defined (arbace.classes.interp/pending!: a superclass of another package, which a package cycle can order after its
+  subclass), or one the definition needs that is not loaded (interp's \"Class not found: \", a superinterface's
+  method's parameter type: TestNG's IResultListener over ITestListener's ITestResult); load-libraries! loads it only
+  when a library's file declares it."
+  [^Throwable e]
+  (some #(or (get (ex-data %) :arbace.classes.interp/pending)
+             (when-let [[_ n] (re-find #"^Class not found: ([\w.$]+)$" (str (.getMessage ^Throwable %)))]
+               (str/replace n "." "/")))
+        (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e)))))
+
+(defn- load-libraries!
+  "Defines the libraries' classes (libraries'), package by package, each package's class files in its namespace
+  file's order, as `load` loads them; a file whose definition needs a class not defined yet (pending-class: a
+  superclass, TestNG's and JUnit's packages naming each other's) has that class's file loaded first, then is loaded
+  again. Each file once."
+  [libs]
+  (let [files (into {} (for [[p _ cfs d] libs ^File f cfs] [(.getCanonicalPath f) [p d f]]))
+        by-class (fn [internal]
+                   ;; a/b/C$D: the file a/b/C.ae of a library
+                   (let [top (first (str/split internal #"\$"))]
+                     (some (fn [[_ d ^File f :as x]] (when (= (.getCanonicalPath f) (.getCanonicalPath (File. ^File d (str top ".ae")))) x))
+                           (vals files))))
+        done (volatile! #{})
+        busy (volatile! #{})]
+    (letfn [(load1 [[p ^File d ^File f]]
+              (let [k (.getCanonicalPath f)]
+                (when-not (@done k)
+                  (when (@busy k) (throw (ex-info (str "java-check: a superclass cycle at " f) {})))
+                  (vswap! busy conj k)
+                  (loop [n 0]
+                    (let [rel (let [c (.getCanonicalPath f)] (subs c (count (.getCanonicalPath d)) (- (count c) 3)))
+                          r (try (binding [*ns* (create-ns (symbol p))] (load rel)) nil
+                                 (catch Throwable e
+                                   (let [c (pending-class e) x (when c (by-class c))]
+                                     (if (and x (< n 16)) (do (load1 x) ::again) (throw e)))))]
+                      (when (= r ::again) (recur (inc n)))))
+                  (vswap! busy disj k)
+                  (vswap! done conj k))))]
+      (doseq [[p nsf cfs d] libs]
+        (binding [*ns* *ns*]
+          (doseq [x nsf :when (not= 'load (head x))] (eval x)))
+        (doseq [f cfs] (load1 (get files (.getCanonicalPath ^File f))))
+        (dosync (commute @#'arbace.core/*loaded-libs* conj (symbol p)))))))
 
 (defn- require! [pkgs]
   (doseq [[n] (order pkgs)] (require n)))
@@ -154,10 +274,10 @@
     (doseq [p props :let [[_ k v] (re-matches #"-D([^=]+)=(.*)" p)] :when k]
       (System/setProperty k v))
     (when-not
-      (try (case mode
-             "none" nil
-             "files" (require! (packages (File. ^String root)))
-             (define! (packages (File. ^String root))))
+      (try (when-not (= "none" mode)
+             (let [r (File. ^String root) pkgs (packages r)]
+               (load-libraries! (libraries r pkgs))
+               (if (= "files" mode) (require! pkgs) (define! pkgs))))
            true
            (catch Throwable e
              (.println System/err (str "java-check: load-failed: " (one-line (cause e))))
