@@ -1,0 +1,146 @@
+;; Converted from junit-platform-engine-1.13.4-sources.jar!org/junit/platform/engine/UniqueIdFormat.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.engine)
+
+(import '(java.io Serializable UnsupportedEncodingException)
+        '(java.net URLDecoder URLEncoder)
+        '(java.nio.charset StandardCharsets)
+        '(java.util Arrays HashMap List)
+        '(java.util.function Function Supplier)
+        '(java.util.regex Pattern)
+        '(java.util.stream Collectors)
+        '(org.junit.platform.commons JUnitException)
+        '(org.junit.platform.commons.util Preconditions))
+
+(defclass UniqueIdFormat
+  :implements [Serializable]
+
+  (field ^:private ^:static ^:final ^long serialVersionUID 1)
+
+  (field ^:private ^:static ^:final ^UniqueIdFormat defaultFormat (UniqueIdFormat. \[ \: \] \/))
+
+  (method ^:static getDefault ^UniqueIdFormat [] defaultFormat)
+
+  (method ^:private ^:static quote ^String [^char c]
+    (Pattern/quote (String/valueOf c)))
+
+  (method ^:private ^:static encode ^String [^char c]
+    (try
+      (URLEncoder/encode (String/valueOf c) (.name StandardCharsets/UTF_8))
+      (catch UnsupportedEncodingException e (throw (AssertionError. "UTF-8 should be supported" e)))))
+
+  (field ^:private ^:final ^char openSegment)
+
+  (field ^:private ^:final ^char closeSegment)
+
+  (field ^:private ^:final ^char segmentDelimiter)
+
+  (field ^:private ^:final ^char typeValueSeparator)
+
+  (field ^:private ^:final ^Pattern segmentPattern)
+
+  (field ^:private ^:final ^{:tag (HashMap Character String)} encodedCharacterMap
+    (^:diamond HashMap.))
+
+  (constructor [this ^char openSegment ^char typeValueSeparator ^char closeSegment
+                ^char segmentDelimiter]
+    (set! (.-openSegment this) openSegment)
+    (set! (.-typeValueSeparator this) typeValueSeparator)
+    (set! (.-closeSegment this) closeSegment)
+    (set! (.-segmentDelimiter this) segmentDelimiter)
+    (set! (.-segmentPattern this)
+          (Pattern/compile
+            (String/format "%s(.+)%s(.+)%s"
+                           (new Object/1
+                                [(UniqueIdFormat/quote openSegment)
+                                 (UniqueIdFormat/quote typeValueSeparator)
+                                 (UniqueIdFormat/quote closeSegment)]))
+            Pattern/DOTALL))
+    (.computeIfAbsent encodedCharacterMap
+                      \%
+                      (method-ref Function ^String [Character] UniqueIdFormat/encode))
+    (.computeIfAbsent encodedCharacterMap
+                      \+
+                      (method-ref Function ^String [Character] UniqueIdFormat/encode))
+    (.computeIfAbsent encodedCharacterMap
+                      openSegment
+                      (method-ref Function ^String [Character] UniqueIdFormat/encode))
+    (.computeIfAbsent encodedCharacterMap
+                      typeValueSeparator
+                      (method-ref Function ^String [Character] UniqueIdFormat/encode))
+    (.computeIfAbsent encodedCharacterMap
+                      closeSegment
+                      (method-ref Function ^String [Character] UniqueIdFormat/encode))
+    (.computeIfAbsent encodedCharacterMap
+                      segmentDelimiter
+                      (method-ref Function ^String [Character] UniqueIdFormat/encode)))
+
+  (method parse :throws [JUnitException] ^UniqueId [this ^String source]
+    (let [parts (.split source (String/valueOf (.-segmentDelimiter this)))
+          ^{:tag (List UniqueId$Segment)} segments (cast
+                                                     List
+                                                     (.collect
+                                                       (.map
+                                                         (Arrays/stream parts)
+                                                         (method-ref
+                                                           Function
+                                                           ^UniqueId$Segment [String]
+                                                           this
+                                                           UniqueIdFormat/.createSegment))
+                                                       (Collectors/toList)))]
+      (UniqueId. this segments)))
+
+  (method ^:private createSegment :throws [JUnitException] ^UniqueId$Segment [this
+                                                                              ^String segmentString]
+    (let [segmentMatcher (.matcher (.-segmentPattern this) segmentString)]
+      (when-not (.matches segmentMatcher)
+        (throw (JUnitException.
+                 (String/format "'%s' is not a well-formed UniqueId segment"
+                                (new Object/1 [segmentString])))))
+      (let [type (UniqueIdFormat/decode (.checkAllowed this (.group segmentMatcher 1)))
+            value (UniqueIdFormat/decode (.checkAllowed this (.group segmentMatcher 2)))]
+        (UniqueId$Segment. type value))))
+
+  (method ^:private checkAllowed ^String [this ^String typeOrValue]
+    (.checkDoesNotContain this typeOrValue (.-segmentDelimiter this))
+    (.checkDoesNotContain this typeOrValue (.-typeValueSeparator this))
+    (.checkDoesNotContain this typeOrValue (.-openSegment this))
+    (.checkDoesNotContain this typeOrValue (.-closeSegment this))
+    typeOrValue)
+
+  (method ^:private checkDoesNotContain ^void [this ^String typeOrValue ^char forbiddenCharacter]
+    (Preconditions/condition (< (.indexOf typeOrValue forbiddenCharacter) 0)
+                             (lambda Supplier ^String []
+                               (String/format "type or value '%s' must not contain '%s'"
+                                              (new Object/1 [typeOrValue forbiddenCharacter])))))
+
+  (method format ^String [this ^UniqueId uniqueId]
+    (cast String
+          (.collect (.map (.stream (.getSegments uniqueId))
+                          (method-ref Function
+                                      ^String [UniqueId$Segment]
+                                      this
+                                      UniqueIdFormat/.describe))
+                    (Collectors/joining (String/valueOf (.-segmentDelimiter this))))))
+
+  (method ^:private describe ^String [this ^UniqueId$Segment segment]
+    (let [body (java-str (.encode this (.getType segment))
+                         typeValueSeparator
+                         (.encode this (.getValue segment)))]
+      (java-str openSegment body closeSegment)))
+
+  (method ^:private encode ^String [this ^String s]
+    (let [builder (StringBuilder. (.length s))]
+      (loop [^int i 0]
+        (when (< i (.length s))
+          (let [c (.charAt s i)
+                value (cast String (.get encodedCharacterMap c))]
+            (if (nil? value)
+                (do (.append builder c) (recur (unchecked-inc-int i)))
+                (do (.append builder value) (recur (unchecked-inc-int i)))))))
+      (.toString builder)))
+
+  (method ^:private ^:static decode ^String [^String s]
+    (try
+      (URLDecoder/decode s (.name StandardCharsets/UTF_8))
+      (catch UnsupportedEncodingException e (throw (JUnitException. "UTF-8 should be supported" e))))))

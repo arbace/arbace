@@ -1,0 +1,253 @@
+;; Converted from junit-platform-engine-1.13.4-sources.jar!org/junit/platform/engine/support/hierarchical/ForkJoinPoolHierarchicalTestExecutorService.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.engine.support.hierarchical)
+
+(import '(java.lang.reflect Constructor)
+        '(java.util ArrayDeque ArrayList Deque LinkedList List Optional)
+        '(java.util.concurrent CompletableFuture
+                               ForkJoinPool
+                               ForkJoinPool$ForkJoinWorkerThreadFactory
+                               ForkJoinTask
+                               ForkJoinWorkerThread
+                               Future
+                               TimeUnit)
+        '(java.util.function Function Predicate Supplier)
+        '(org.apiguardian.api API API$Status)
+        '(org.junit.platform.commons JUnitException)
+        '(org.junit.platform.commons.function Try)
+        '(org.junit.platform.commons.logging LoggerFactory)
+        '(org.junit.platform.commons.util ExceptionUtils)
+        '(org.junit.platform.engine ConfigurationParameters))
+
+(defclass ^:public ^{API {:status API$Status/STABLE :since "1.10"}} ForkJoinPoolHierarchicalTestExecutorService
+  :implements [HierarchicalTestExecutorService]
+
+  (field ^:final ^ForkJoinPool forkJoinPool)
+
+  (field ^:private ^:final ^TaskEventListener taskEventListener)
+
+  (field ^:private ^:final ^int parallelism)
+
+  (field ^:private ^:final ^{:tag (ThreadLocal ThreadLock)} threadLocks
+    (ThreadLocal/withInitial (method-ref Supplier ^ThreadLock [] ThreadLock/new)))
+
+  (constructor ^:public [this ^ConfigurationParameters configurationParameters]
+    (this.
+      (ForkJoinPoolHierarchicalTestExecutorService/createConfiguration configurationParameters)))
+
+  (constructor ^:public ^{API {:status API$Status/STABLE :since "1.10"}} [this
+                                                                          ^ParallelExecutionConfiguration configuration]
+    (this. configuration TaskEventListener/NOOP))
+
+  (constructor [this ^ParallelExecutionConfiguration configuration
+                ^TaskEventListener taskEventListener]
+    (set! forkJoinPool (.createForkJoinPool this configuration))
+    (set! (.-taskEventListener this) taskEventListener)
+    (set! parallelism (.getParallelism forkJoinPool))
+    (.config (LoggerFactory/getLogger (.getClass this))
+             (lambda Supplier ^String []
+               (java-str "Using ForkJoinPool with parallelism of " parallelism))))
+
+  (method ^:private ^:static createConfiguration ^ParallelExecutionConfiguration [^ConfigurationParameters configurationParameters]
+    (let [strategy (DefaultParallelExecutionConfigurationStrategy/getStrategy
+                     configurationParameters)]
+      (.createConfiguration strategy configurationParameters)))
+
+  (method ^:private createForkJoinPool ^ForkJoinPool [this
+                                                      ^ParallelExecutionConfiguration configuration]
+    (let [^ForkJoinPool$ForkJoinWorkerThreadFactory threadFactory (WorkerThreadFactory.)
+          ^{:tag (Callable ForkJoinPool)} constructorInvocation (cast
+                                                                  Callable
+                                                                  (.orElse
+                                                                    (.map
+                                                                      (ForkJoinPoolHierarchicalTestExecutorService/sinceJava9Constructor)
+                                                                      (ForkJoinPoolHierarchicalTestExecutorService/sinceJava9ConstructorInvocation
+                                                                        configuration
+                                                                        threadFactory))
+                                                                    (ForkJoinPoolHierarchicalTestExecutorService/sinceJava7ConstructorInvocation
+                                                                      configuration
+                                                                      threadFactory)))]
+      (cast ForkJoinPool
+            (.getOrThrow (Try/call constructorInvocation)
+                         (lambda Function ^JUnitException [^Exception cause]
+                           (JUnitException. "Failed to create ForkJoinPool" cause))))))
+
+  (method ^:private ^:static sinceJava9Constructor ^{:tag (Optional (Constructor ForkJoinPool))} []
+    (.toOptional (Try/call (lambda Callable ^Constructor []
+                             (.getDeclaredConstructor
+                               ForkJoinPool
+                               Integer/TYPE
+                               ForkJoinPool$ForkJoinWorkerThreadFactory
+                               Thread$UncaughtExceptionHandler
+                               Boolean/TYPE
+                               Integer/TYPE
+                               Integer/TYPE
+                               Integer/TYPE
+                               Predicate
+                               Long/TYPE
+                               TimeUnit)))))
+
+  (method ^:private ^:static sinceJava9ConstructorInvocation ^{:tag (Function (Constructor ForkJoinPool) (Callable ForkJoinPool))} [^ParallelExecutionConfiguration configuration
+                                                                                                                                    ^ForkJoinPool$ForkJoinWorkerThreadFactory threadFactory]
+    (lambda Function ^Callable [^Constructor constructor]
+      (lambda Callable ^ForkJoinPool []
+        (cast ForkJoinPool
+              (.newInstance constructor
+                            (.getParallelism configuration)
+                            threadFactory
+                            nil
+                            false
+                            (.getCorePoolSize configuration)
+                            (.getMaxPoolSize configuration)
+                            (.getMinimumRunnable configuration)
+                            (.getSaturatePredicate configuration)
+                            (.getKeepAliveSeconds configuration)
+                            TimeUnit/SECONDS)))))
+
+  (method ^:private ^:static sinceJava7ConstructorInvocation ^{:tag (Callable ForkJoinPool)} [^ParallelExecutionConfiguration configuration
+                                                                                              ^ForkJoinPool$ForkJoinWorkerThreadFactory threadFactory]
+    (lambda Callable ^ForkJoinPool []
+      (ForkJoinPool. (.getParallelism configuration) threadFactory nil false)))
+
+  (method ^:public submit ^{:tag (Future Void)} [this
+                                                 ^HierarchicalTestExecutorService$TestTask testTask]
+    (let [exclusiveTask (ExclusiveTask. testTask)]
+      (cond
+        (not (.isAlreadyRunningInForkJoinPool this)) (.submit forkJoinPool exclusiveTask)
+        (and (identical? (.getExecutionMode testTask) Node$ExecutionMode/CONCURRENT)
+             (< (ForkJoinTask/getSurplusQueuedTaskCount) parallelism))
+          (.fork exclusiveTask)
+        :else (do (.execSync exclusiveTask) (CompletableFuture/completedFuture nil)))))
+
+  (method ^:private isAlreadyRunningInForkJoinPool ^boolean [this]
+    (identical? (ForkJoinTask/getPool) forkJoinPool))
+
+  (method ^:public invokeAll ^void [this
+                                    ^{:tag (List (? extends HierarchicalTestExecutorService$TestTask))} tasks]
+    (if (== (.size tasks) 1)
+        (.execSync (ExclusiveTask. (cast HierarchicalTestExecutorService$TestTask (.get tasks 0))))
+        (let [^{:tag (Deque ExclusiveTask)} isolatedTasks (^:diamond LinkedList.)
+              ^{:tag (Deque ExclusiveTask)} sameThreadTasks (^:diamond LinkedList.)
+              ^{:tag (Deque ExclusiveTask)} concurrentTasksInReverseOrder (^:diamond LinkedList.)]
+          (.forkConcurrentTasks this
+                                tasks
+                                isolatedTasks
+                                sameThreadTasks
+                                concurrentTasksInReverseOrder)
+          (.executeSync this sameThreadTasks)
+          (.joinConcurrentTasksInReverseOrderToEnableWorkStealing
+            this
+            concurrentTasksInReverseOrder)
+          (.executeSync this isolatedTasks))))
+
+  (method ^:private forkConcurrentTasks ^void [this
+                                               ^{:tag (List (? extends HierarchicalTestExecutorService$TestTask))} tasks
+                                               ^{:tag (Deque ExclusiveTask)} isolatedTasks
+                                               ^{:tag (Deque ExclusiveTask)} sameThreadTasks
+                                               ^{:tag (Deque ExclusiveTask)} concurrentTasksInReverseOrder]
+    (for-each [^HierarchicalTestExecutorService$TestTask testTask tasks]
+      (let [exclusiveTask (ExclusiveTask. testTask)]
+        (cond
+          (ForkJoinPoolHierarchicalTestExecutorService/requiresGlobalReadWriteLock testTask)
+            (.add isolatedTasks exclusiveTask)
+          (identical? (.getExecutionMode testTask) Node$ExecutionMode/SAME_THREAD)
+            (.add sameThreadTasks exclusiveTask)
+          :else (do (.fork exclusiveTask) (.addFirst concurrentTasksInReverseOrder exclusiveTask))))))
+
+  (method ^:private ^:static requiresGlobalReadWriteLock ^boolean [^HierarchicalTestExecutorService$TestTask testTask]
+    (.contains (.getResources (.getResourceLock testTask)) ExclusiveResource/GLOBAL_READ_WRITE))
+
+  (method ^:private executeSync ^void [this ^{:tag (Deque ExclusiveTask)} tasks]
+    (for-each [^ExclusiveTask task tasks] (.execSync task)))
+
+  (method ^:private joinConcurrentTasksInReverseOrderToEnableWorkStealing ^void [this
+                                                                                 ^{:tag (Deque ExclusiveTask)} concurrentTasksInReverseOrder]
+    (for-each [^ExclusiveTask forkedTask concurrentTasksInReverseOrder]
+      (.join forkedTask)
+      (.resubmitDeferredTasks this)))
+
+  (method ^:private resubmitDeferredTasks ^void [this]
+    (let [^{:tag (List ExclusiveTask)} deferredTasks (.-deferredTasks
+                                                       (cast ThreadLock (.get threadLocks)))]
+      (for-each [^ExclusiveTask deferredTask deferredTasks]
+        (when-not (.isDone deferredTask) (.fork deferredTask)))
+      (.clear deferredTasks)))
+
+  (method ^:public close ^void [this] (.shutdownNow forkJoinPool))
+
+  (defclass ExclusiveTask
+    :extends (ForkJoinTask Void)
+
+    (field ^:private ^:final ^HierarchicalTestExecutorService$TestTask testTask)
+
+    (constructor [this ^HierarchicalTestExecutorService$TestTask testTask]
+      (set! (.-testTask this) testTask))
+
+    (method ^:public ^:final getRawResult ^Void [this] nil)
+
+    (method ^:protected ^:final setRawResult ^void [this ^Void mustBeNull])
+
+    (method execSync ^void [this]
+      (let [completed (.exec this)]
+        (when-not completed
+          (throw (IllegalStateException.
+                   (java-str "Task was deferred but should have been executed synchronously: "
+                             testTask))))))
+
+    (method ^:public exec ^boolean [this]
+      (let [resourceLock (.getResourceLock testTask)
+            threadLock (cast ThreadLock (.get threadLocks))]
+        (if (not (.areAllHeldLocksCompatibleWith threadLock resourceLock))
+            (do (.addDeferredTask threadLock this) (.deferred taskEventListener testTask) false)
+            (try
+              (with-resources [^:final lock (.acquire resourceLock)
+                               ^:final nested (.withNesting threadLock lock)]
+                (.execute testTask)
+                true)
+              (catch InterruptedException e (throw (ExceptionUtils/throwAsUncheckedException e)))))))
+
+    (method ^:public toString ^String [this]
+      (java-str "ExclusiveTask [" testTask "]")))
+
+  (defclass ^:static WorkerThreadFactory
+    :implements [ForkJoinPool$ForkJoinWorkerThreadFactory]
+
+    (field ^:private ^:final ^ClassLoader contextClassLoader
+      (.getContextClassLoader (Thread/currentThread)))
+
+    (method ^:public newThread ^ForkJoinWorkerThread [this ^ForkJoinPool pool]
+      (WorkerThread. pool contextClassLoader)))
+
+  (defclass ^:static WorkerThread
+    :extends ForkJoinWorkerThread
+
+    (constructor [this ^ForkJoinPool pool ^ClassLoader contextClassLoader]
+      (super. pool)
+      (.setContextClassLoader this contextClassLoader)))
+
+  (defclass ^:static ThreadLock
+    (field ^:private ^:final ^{:tag (Deque ResourceLock)} locks (^:diamond ArrayDeque. 2))
+
+    (field ^:private ^:final ^{:tag (List ExclusiveTask)} deferredTasks (^:diamond ArrayList.))
+
+    (method addDeferredTask ^void [this ^ExclusiveTask task]
+      (.add deferredTasks task))
+
+    (method withNesting ^NestedResourceLock [this ^ResourceLock lock]
+      (.push locks lock)
+      (method-ref NestedResourceLock locks Deque/.pop))
+
+    (method areAllHeldLocksCompatibleWith ^boolean [this ^ResourceLock lock]
+      (.allMatch (.stream locks)
+                 (lambda Predicate ^boolean [^ResourceLock l] (.isCompatible l lock))))
+
+    (defclass ^:interface NestedResourceLock
+      :extends [AutoCloseable]
+
+      (method close ^void [this])))
+
+  (defclass ^:interface TaskEventListener
+    (field ^TaskEventListener NOOP
+      (lambda TaskEventListener ^void [^HierarchicalTestExecutorService$TestTask __]))
+
+    (method deferred ^void [this ^HierarchicalTestExecutorService$TestTask testTask])))

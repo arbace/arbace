@@ -1,0 +1,197 @@
+;; Converted from junit-jupiter-engine-5.13.4-sources.jar!org/junit/jupiter/engine/descriptor/MethodBasedTestDescriptor.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.engine.descriptor)
+
+(import '(java.lang.reflect Method)
+        '(java.util ArrayList Collections LinkedHashSet List Optional Set)
+        '(java.util.function BiFunction Consumer Function Predicate Supplier)
+        '(org.apiguardian.api API API$Status)
+        '(org.junit.jupiter.api.extension TestWatcher)
+        '(org.junit.jupiter.api.parallel ResourceLockTarget
+                                         ResourceLocksProvider
+                                         ResourceLocksProvider$Lock)
+        '(org.junit.jupiter.engine.config JupiterConfiguration)
+        '(org.junit.jupiter.engine.execution JupiterEngineExecutionContext)
+        '(org.junit.platform.commons JUnitException)
+        '(org.junit.platform.commons.logging Logger LoggerFactory)
+        '(org.junit.platform.commons.util ClassUtils
+                                          CollectionUtils
+                                          Preconditions
+                                          ReflectionUtils
+                                          UnrecoverableExceptions)
+        '(org.junit.platform.engine DiscoveryIssue TestDescriptor TestSource TestTag UniqueId)
+        '(org.junit.platform.engine.support.descriptor MethodSource)
+        '(org.junit.platform.engine.support.discovery DiscoveryIssueReporter)
+        '(org.junit.platform.engine.support.hierarchical Node$ExecutionMode Node$SkipResult))
+
+(defclass ^:public ^:abstract ^{API {:status API$Status/INTERNAL :since "5.0"}} MethodBasedTestDescriptor
+  :extends JupiterTestDescriptor
+  :implements [ResourceLockAware TestClassAware Validatable]
+
+  (field ^:private ^:static ^:final ^Logger logger
+    (LoggerFactory/getLogger MethodBasedTestDescriptor))
+
+  (field ^:private ^:final ^MethodInfo methodInfo)
+
+  (constructor [this ^UniqueId uniqueId ^{:tag (Class ?)} testClass ^Method testMethod
+                ^{:tag (Supplier (List (Class ?)))} enclosingInstanceTypes
+                ^JupiterConfiguration configuration]
+    (this. uniqueId
+           (DisplayNameUtils/determineDisplayNameForMethod
+             enclosingInstanceTypes
+             testClass
+             testMethod
+             configuration)
+           testClass
+           testMethod
+           configuration))
+
+  (constructor [this ^UniqueId uniqueId ^String displayName ^{:tag (Class ?)} testClass
+                ^Method testMethod ^JupiterConfiguration configuration]
+    (super. uniqueId displayName (MethodSource/from testClass testMethod) configuration)
+    (set! (.-methodInfo this) (MethodInfo. testClass testMethod)))
+
+  (method ^:public ^:final getTestMethod ^Method [this]
+    (.-testMethod (.-methodInfo this)))
+
+  (method ^:public ^:final getTags ^{:tag (Set TestTag)} [this]
+    (let [^{:tag (Set TestTag)} allTags (^:diamond LinkedHashSet. (.-tags (.-methodInfo this)))]
+      (.ifPresent (.getParent this)
+                  (lambda Consumer ^void [^TestDescriptor parentDescriptor]
+                    (.addAll allTags (.getTags parentDescriptor))))
+      allTags))
+
+  (method ^:public getLegacyReportingName ^String [this]
+    (String/format "%s(%s)"
+                   (new Object/1
+                        [(.getName (.getTestMethod this))
+                         (ClassUtils/nullSafeToString
+                           (method-ref Function ^String [Class] Class/.getSimpleName)
+                           (.getParameterTypes (.getTestMethod this)))])))
+
+  (method ^:public ^:final getTestClass ^{:tag (Class ?)} [this]
+    (.-testClass (.-methodInfo this)))
+
+  (method ^:public getEnclosingTestClasses ^{:tag (List (Class ?))} [this]
+    (cast List
+          (.orElseGet (.map (.map (.filter (.getParent this)
+                                           (method-ref
+                                             Predicate
+                                             [TestDescriptor]
+                                             TestClassAware
+                                             Class/.isInstance))
+                                  (method-ref Function
+                                              ^TestClassAware [TestDescriptor]
+                                              TestClassAware
+                                              Class/.cast))
+                            (method-ref Function
+                                        ^List [TestClassAware]
+                                        TestClassAware/.getEnclosingTestClasses))
+                      (method-ref Supplier ^List [] Collections/emptyList))))
+
+  (method ^:public validate ^void [this ^DiscoveryIssueReporter reporter]
+    (Validatable/reportAndClear (.-discoveryIssues (.-methodInfo this)) reporter)
+    (DisplayNameUtils/validateAnnotation (.getTestMethod this)
+                                         (lambda Supplier ^String []
+                                           (String/format
+                                             "method '%s'"
+                                             (new
+                                               Object/1
+                                               [(.toGenericString (.getTestMethod this))])))
+                                         (lambda Supplier ^TestSource []
+                                           (MethodSource/from (.getTestMethod this)))
+                                         reporter))
+
+  (method ^:public getExclusiveResourceCollector ^ExclusiveResourceCollector [this]
+    (let [collector (ExclusiveResourceCollector/from (.getTestMethod this))]
+      (when (.isPresent (.findAny (.getStaticResourcesFor collector ResourceLockTarget/CHILDREN)))
+        (let [message (java-str
+                        "'ResourceLockTarget.CHILDREN' is not supported for methods. Invalid method: "
+                        (.getTestMethod this))]
+          (throw (JUnitException. message))))
+      collector))
+
+  (method ^:public getResourceLocksProviderEvaluator ^{:tag (Function ResourceLocksProvider (Set ResourceLocksProvider$Lock))} [this]
+    (ResourceLockAware/enclosingInstanceTypesDependentResourceLocksProviderEvaluator
+      (method-ref Supplier ^List [] this MethodBasedTestDescriptor/.getEnclosingTestClasses)
+      (lambda BiFunction ^Set [^ResourceLocksProvider provider ^List enclosingInstanceTypes]
+        (.provideForMethod provider
+                           enclosingInstanceTypes
+                           (.getTestClass this)
+                           (.getTestMethod this)))))
+
+  (method ^:protected getExplicitExecutionMode ^{:tag (Optional Node$ExecutionMode)} [this]
+    (.getExecutionModeFromAnnotation this (.getTestMethod this)))
+
+  (method ^:public nodeSkipped ^void [this ^JupiterEngineExecutionContext context
+                                      ^TestDescriptor descriptor ^Node$SkipResult result]
+    (when (some? context)
+      (.invokeTestWatchers this
+                           context
+                           false
+                           (lambda Consumer ^void [^TestWatcher watcher]
+                             (.testDisabled watcher
+                                            (.getExtensionContext context)
+                                            (.getReason result))))))
+
+  (method ^:protected invokeTestWatchers ^void [this ^JupiterEngineExecutionContext context
+                                                ^boolean reverseOrder
+                                                ^{:tag (Consumer TestWatcher)} callback]
+    (let [^{:tag (List TestWatcher)} watchers (.getExtensions
+                                                (.getExtensionRegistry context)
+                                                TestWatcher)
+          ^{:tag (Consumer TestWatcher)} action (lambda Consumer ^void [^TestWatcher watcher]
+                                                  (try
+                                                    (.accept callback watcher)
+                                                    (catch Throwable throwable
+                                                      (UnrecoverableExceptions/rethrowIfUnrecoverable
+                                                        throwable)
+                                                      (let [extensionContext (.getExtensionContext
+                                                                               context)]
+                                                        (.warn
+                                                          logger
+                                                          throwable
+                                                          (lambda Supplier ^String []
+                                                            (String/format
+                                                              "Failed to invoke TestWatcher [%s] for method [%s] with display name [%s]"
+                                                              (new
+                                                                Object/1
+                                                                [(.getName (.getClass watcher))
+                                                                 (ReflectionUtils/getFullyQualifiedMethodName
+                                                                   (.getRequiredTestClass
+                                                                     extensionContext)
+                                                                   (.getRequiredTestMethod
+                                                                     extensionContext))
+                                                                 (.getDisplayName this)]))))))))]
+      (if reverseOrder
+          (CollectionUtils/forEachInReverseOrder watchers action)
+          (.forEach watchers action))))
+
+  (defclass ^:private ^:static MethodInfo
+    (field ^:private ^:final ^{:tag (List DiscoveryIssue)} discoveryIssues (^:diamond ArrayList.))
+
+    (field ^:private ^:final ^{:tag (Class ?)} testClass)
+
+    (field ^:private ^:final ^Method testMethod)
+
+    (field ^:private ^:final ^{:tag (Set TestTag)} tags)
+
+    (constructor [this ^{:tag (Class ?)} testClass ^Method testMethod]
+      (set! (.-testClass this)
+            (cast Class (Preconditions/notNull testClass "Class must not be null")))
+      (set! (.-testMethod this) testMethod)
+      (set! (.-tags this)
+            (JupiterTestDescriptor/getTags testMethod
+                                           (lambda Supplier ^String []
+                                             (String/format
+                                               "method '%s'"
+                                               (new Object/1 [(.toGenericString testMethod)])))
+                                           (lambda Supplier ^TestSource []
+                                             (MethodSource/from
+                                               (.getDeclaringClass testMethod)
+                                               testMethod))
+                                           (method-ref
+                                             Consumer
+                                             [DiscoveryIssue]
+                                             discoveryIssues
+                                             List/.add))))))

@@ -1,0 +1,212 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/FactoryMethod.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.lang.reflect Modifier)
+        '(java.util Arrays Collection HashSet Iterator List Map Set)
+        '(java.util.function Function)
+        '(java.util.stream Collectors)
+        '(org.testng DataProviderHolder
+                     IDataProviderInterceptor
+                     IDataProviderListener
+                     IInstanceInfo
+                     IObjectFactory
+                     IObjectFactory2
+                     ITestContext
+                     ITestMethodFinder
+                     ITestNGListener
+                     ITestNGMethod
+                     ITestObjectFactory
+                     TestNGException)
+        '(org.testng.annotations IFactoryAnnotation IListenersAnnotation)
+        '(org.testng.collections Lists Maps)
+        '(org.testng.internal.annotations IAnnotationFinder)
+        '(org.testng.xml XmlTest))
+
+(defclass ^:public FactoryMethod
+  :extends BaseTestMethod
+
+  (field ^:private ^:final ^IFactoryAnnotation factoryAnnotation)
+
+  (field ^:private ^:final m_instance)
+
+  (field ^:private ^:final ^ITestContext m_testContext)
+
+  (field ^:private ^:final ^ITestObjectFactory objectFactory)
+
+  (field ^:private ^String m_factoryCreationFailedMessage nil)
+
+  (field ^:private ^:final ^DataProviderHolder holder)
+
+  (method ^:public getFactoryCreationFailedMessage ^String [this]
+    m_factoryCreationFailedMessage)
+
+  (method ^:private init ^void [this instance ^IAnnotationFinder annotationFinder
+                                ^ConstructorOrMethod com]
+    (let [annotation (cast IListenersAnnotation
+                           (.findAnnotation annotationFinder
+                                            (.getDeclaringClass com)
+                                            IListenersAnnotation))]
+      (when (some? annotation)
+        (let [^{:tag (array (Class (? extends ITestNGListener)))} listeners (.getValue annotation)]
+          (for-each [^{:tag (Class (? extends ITestNGListener))} listener listeners]
+            (let [^:mutable obj instance]
+              (when (nil? obj) (set! obj (InstanceCreator/newInstanceOrNull listener)))
+              (when (some? obj)
+                (when (.isAssignableFrom IDataProviderListener (.getClass obj))
+                  (.addListener holder (cast IDataProviderListener obj)))
+                (when (.isAssignableFrom IDataProviderInterceptor (.getClass obj))
+                  (.addInterceptor holder (cast IDataProviderInterceptor obj))))))))))
+
+  (constructor [this ^ConstructorOrMethod com ^:mutable instance ^IAnnotationFinder annotationFinder
+                ^ITestContext testContext ^ITestObjectFactory objectFactory
+                ^DataProviderHolder holder]
+    (super. (.getName com) com annotationFinder instance)
+    (set! (.-holder this) holder)
+    (.init this instance annotationFinder com)
+    (Utils/checkInstanceOrStatic instance (.getMethod com))
+    (Utils/checkReturnType (.getMethod com) Object/1 IInstanceInfo/1)
+    (let [^{:tag (Class ?)} declaringClass (.getDeclaringClass com)]
+      (when (and (some? instance) (not (.isAssignableFrom declaringClass (.getClass instance))))
+        (when (instance? IParameterInfo instance)
+          (set! instance (.getInstance (cast IParameterInfo instance))))
+        (let [^{:tag (Class ?)} cls (.getClass instance)
+              msg (java-str
+                    "Found a default constructor and also a Factory method when working with "
+                    (.getName declaringClass)
+                    ". Root cause: Mismatch between instance/method classes:["
+                    (.getName cls)
+                    "] ["
+                    (.getName declaringClass)
+                    "]")]
+          (throw (TestNGException. msg))))
+      (when (and (and (nil? instance) (some? (.getMethod com)))
+                 (not (Modifier/isStatic (.getModifiers (.getMethod com)))))
+        (throw (TestNGException.
+                 (java-str "An inner factory method MUST be static. But '"
+                           (.getName (.getMethod com))
+                           "' from '"
+                           (.getName declaringClass)
+                           "' is not."))))
+      (when (and (some? (.getMethod com))
+                 (not (Modifier/isPublic (.getModifiers (.getMethod com)))))
+        (try
+          (.setAccessible (.getMethod com) true)
+          (catch SecurityException e
+            (throw (TestNGException. (java-str (.getName (.getMethod com)) " must be public") e)))))
+      (set! factoryAnnotation
+            (cast IFactoryAnnotation (.findAnnotation annotationFinder com IFactoryAnnotation)))
+      (set! m_instance instance)
+      (set! m_testContext testContext)
+      (let [tc (NoOpTestClass.)]
+        (.setTestClass tc declaringClass)
+        (set! (.-m_testClass this) tc)
+        (set! (.-objectFactory this) objectFactory)
+        (set! (.-m_groups this)
+              (FactoryMethod/getAllGroups declaringClass
+                                          (.getCurrentXmlTest testContext)
+                                          annotationFinder)))))
+
+  (method ^:private ^:static getAllGroups ^String/1 [^{:tag (Class ?)} declaringClass
+                                                     ^XmlTest xmlTest
+                                                     ^IAnnotationFinder annotationFinder]
+    (let [^ITestMethodFinder testMethodFinder (TestNGMethodFinder. (RunInfo.) annotationFinder)
+          testMethods (.getTestMethods testMethodFinder declaringClass xmlTest)
+          ^{:tag (Set String)} groups (^:diamond HashSet.)]
+      (for-each [^ITestNGMethod method testMethods]
+        (.addAll groups (Arrays/asList (.getGroups method))))
+      (cast String/1 (.toArray groups (new String/1 0)))))
+
+  (method ^:public invoke ^IParameterInfo/1 [this]
+    (let [^{:tag (List IParameterInfo)} result (Lists/newArrayList)
+          ^{:tag (Map String String)} allParameterNames (Maps/newHashMap)
+          methodParameters (Parameters$MethodParameters.
+                             (.getAllParameters (.getCurrentXmlTest m_testContext))
+                             (.findMethodParameters this (.getCurrentXmlTest m_testContext))
+                             nil
+                             nil
+                             m_testContext
+                             nil)
+          ^{:tag (Iterator Object/1)} parameterIterator (.-parameters
+                                                          (Parameters/handleParameters
+                                                            this
+                                                            allParameterNames
+                                                            m_instance
+                                                            methodParameters
+                                                            (.getSuite
+                                                              (.getCurrentXmlTest m_testContext))
+                                                            (.-m_annotationFinder this)
+                                                            nil
+                                                            (.-holder this)
+                                                            "@Factory"))]
+      (try
+        (let [^{:tag (List Integer)} indices (.getIndices factoryAnnotation)
+              ^:mutable ^int position 0]
+          (while (.hasNext parameterIterator)
+            (let [parameters (cast Object/1 (.next parameterIterator))]
+              (when (some? parameters)
+                (let [com (.getConstructorOrMethod this)]
+                  (if (some? (.getMethod com))
+                      (let [^:mutable testInstances (cast
+                                                      Object/1
+                                                      (.invoke
+                                                        (.getMethod com)
+                                                        m_instance
+                                                        parameters))]
+                        (when (nil? testInstances) (set! testInstances (new Object/1 [])))
+                        (when (== (alength testInstances) 0)
+                          (set!
+                            (.-m_factoryCreationFailedMessage this)
+                            (String/format
+                              "The Factory method %s.%s() should have produced at-least one instance."
+                              (new Object/1 [(.getName (.getDeclaringClass com)) (.getName com)]))))
+                        (if (or (nil? indices) (.isEmpty indices))
+                            (.addAll result
+                                     (cast Collection
+                                           (.collect
+                                             (.map
+                                               (Arrays/stream testInstances)
+                                               (lambda Function ^ParameterInfo [instance]
+                                                 (ParameterInfo. instance parameters)))
+                                             (Collectors/toList))))
+                            (for-each [^Integer index indices]
+                              (let [i (unchecked-subtract-int index position)]
+                                (when (and (>= i 0) (< i (alength testInstances)))
+                                  (.add result (ParameterInfo. (aget testInstances i) parameters))))))
+                        (set! position (unchecked-add-int position (alength testInstances))))
+                      (do
+                        (when (or (or (nil? indices) (.isEmpty indices))
+                                  (.contains indices position))
+                          (let [^:mutable ^Object instance nil]
+                            (cond
+                              (instance? IObjectFactory objectFactory)
+                                (set! instance
+                                      (.newInstance
+                                        (cast IObjectFactory objectFactory)
+                                        (.getConstructor com)
+                                        parameters))
+                              (instance? IObjectFactory2 objectFactory)
+                                (set! instance
+                                      (.newInstance
+                                        (cast IObjectFactory2 objectFactory)
+                                        (.getDeclaringClass com)))
+                              :else
+                                (throw (IllegalStateException.
+                                         (java-str
+                                           "Unsupported ITestObjectFactory "
+                                           (.getClass objectFactory)))))
+                            (.add result (ParameterInfo. instance parameters))))
+                        (set! position (unchecked-inc-int position)))))))))
+        (catch Throwable t
+          (let [com (.getConstructorOrMethod this)]
+            (throw (TestNGException.
+                     (java-str "The factory method "
+                               (.getDeclaringClass com)
+                               "."
+                               (.getName com)
+                               "() threw an exception")
+                     t)))))
+      (cast IParameterInfo/1 (.toArray result (new IParameterInfo/1 0)))))
+
+  (method ^:public clone ^ITestNGMethod [this]
+    (throw (IllegalStateException. "clone is not supported for FactoryMethod"))))

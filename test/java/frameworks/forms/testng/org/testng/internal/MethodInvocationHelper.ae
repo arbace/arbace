@@ -1,0 +1,322 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/MethodInvocationHelper.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.lang.reflect Constructor InvocationTargetException Method Modifier ParameterizedType)
+        '(java.util ArrayList Collection Iterator List)
+        '(java.util.concurrent ExecutionException Future TimeUnit)
+        '(org.testng IConfigurable
+                     IConfigureCallBack
+                     IHookCallBack
+                     IHookable
+                     ITestContext
+                     ITestNGMethod
+                     ITestResult
+                     TestNGException)
+        '(org.testng.internal.annotations IAnnotationFinder)
+        '(org.testng.internal.collections ArrayIterator
+                                          OneToTwoDimArrayIterator
+                                          OneToTwoDimIterator
+                                          Pair)
+        '(org.testng.internal.thread ThreadExecutionException ThreadTimeoutException ThreadUtil)
+        '(org.testng.xml XmlSuite$ParallelMode))
+
+(defclass ^:public MethodInvocationHelper
+  (method ^:protected ^:static invokeMethodNoCheckedException [^Method thisMethod instance
+                                                               ^{:tag (List Object)} parameters]
+    (try
+      (MethodInvocationHelper/invokeMethod thisMethod instance parameters)
+      (catch [InvocationTargetException IllegalAccessException] e
+        (throw (RuntimeException. (.getCause e))))))
+
+  (method ^:protected ^:static invokeMethodConsideringTimeout :throws [Throwable] ^void [^ITestNGMethod tm
+                                                                                         ^ConstructorOrMethod method
+                                                                                         targetInstance
+                                                                                         ^Object/1 params
+                                                                                         ^ITestResult testResult]
+    (if (<= (MethodHelper/calculateTimeOut tm) 0)
+        (MethodInvocationHelper/invokeMethod (.getMethod method) targetInstance params)
+        (do
+          (MethodInvocationHelper/invokeWithTimeout tm targetInstance params testResult)
+          (when-not (.isSuccess testResult)
+            (let [ex (.getThrowable testResult)]
+              (.setStatus testResult ITestResult/FAILURE)
+              (.setThrowable testResult ^Throwable (if (nil? (.getCause ex)) ex (.getCause ex)))
+              (throw (.getThrowable testResult)))))))
+
+  (method ^:protected ^:static invokeMethod :throws [InvocationTargetException
+                                                     IllegalAccessException] [^Method thisMethod
+                                                                              instance
+                                                                              ^{:tag (List Object)} parameters]
+    (MethodInvocationHelper/invokeMethod thisMethod instance (.toArray parameters (new Object/1 0))))
+
+  (method ^:protected ^:static invokeMethod :throws [InvocationTargetException
+                                                     IllegalAccessException] [^:mutable ^Method thisMethod
+                                                                              instance
+                                                                              ^Object/1 parameters]
+    (Utils/checkInstanceOrStatic instance thisMethod)
+    (when (and (some? instance)
+               (not (.isAssignableFrom (.getDeclaringClass thisMethod) (.getClass instance))))
+      (let [isStatic (Modifier/isStatic (.getModifiers thisMethod))]
+        (when-not isStatic
+          (let [^:mutable ^{:tag (Class ?)} clazz (.getClass instance)]
+            (try
+              (set! thisMethod
+                    (.getMethod clazz (.getName thisMethod) (.getParameterTypes thisMethod)))
+              (catch Exception e
+                (let [^:mutable found false]
+                  (while (some? clazz)
+                    (try
+                      (set! thisMethod
+                            (.getDeclaredMethod clazz
+                                                (.getName thisMethod)
+                                                (.getParameterTypes thisMethod)))
+                      (set! found true)
+                      (break)
+                      (catch Exception e2))
+                    (set! clazz (.getSuperclass clazz)))
+                  (when-not found
+                    (when (.equals (.getDeclaringClass thisMethod) (.getClass instance))
+                      (throw (RuntimeException.
+                               (java-str "Can't invoke method "
+                                         thisMethod
+                                         ", probably due to classloader mismatch"))))
+                    (throw (RuntimeException.
+                             (java-str "Can't invoke method "
+                                       thisMethod
+                                       " on this instance of "
+                                       (.getClass instance)
+                                       " due to class mismatch")))))))))))
+    (when (or (not (Modifier/isPublic (.getModifiers thisMethod))) (not (.isAccessible thisMethod)))
+      (try
+        (.setAccessible thisMethod true)
+        (catch SecurityException e
+          (throw (TestNGException. (java-str (.getName thisMethod) " must be public") e)))))
+    (MethodInvocationHelper/cleanInterruptStatus)
+    (.invoke thisMethod instance parameters))
+
+  (method ^:protected ^:static invokeDataProvider ^{:tag (Iterator Object/1)} [instance
+                                                                               ^Method dataProvider
+                                                                               ^ITestNGMethod method
+                                                                               ^ITestContext testContext
+                                                                               fedInstance
+                                                                               ^IAnnotationFinder annotationFinder]
+    (let [^{:tag (List Object)} parameters (MethodInvocationHelper/getParameters
+                                             dataProvider
+                                             method
+                                             testContext
+                                             fedInstance
+                                             annotationFinder)
+          result (MethodInvocationHelper/invokeMethodNoCheckedException
+                   dataProvider
+                   instance
+                   parameters)]
+      (when (nil? result)
+        (throw (TestNGException. (java-str "Data Provider " dataProvider " returned a null value"))))
+      (cond
+        (instance? Object/2 result) (ArrayIterator. (cast Object/2 result))
+        (instance? Object/1 result) (OneToTwoDimArrayIterator. (cast Object/1 result))
+        (instance? Iterator result)
+          (let [returnType (.getGenericReturnType dataProvider)]
+            (if (instance? ParameterizedType returnType)
+                (let [contentType (cast ParameterizedType returnType)
+                      ^{:tag (Class ?)} type (cast
+                                               Class
+                                               (aget (.getActualTypeArguments contentType) 0))]
+                  (if (.isArray type)
+                      (cast Iterator result)
+                      (OneToTwoDimIterator. (cast Iterator result))))
+                (cast Iterator result)))
+        :else
+          (throw
+            (TestNGException.
+              (java-str
+                "Data Provider "
+                dataProvider
+                " must return either Object[][] or Object[] or Iterator<Object[]> or Iterator<Object>, not "
+                (.getReturnType dataProvider)))))))
+
+  (method ^:private ^:static getParameters ^{:tag (List Object)} [^Method dataProvider
+                                                                  ^ITestNGMethod method
+                                                                  ^ITestContext testContext
+                                                                  fedInstance
+                                                                  ^IAnnotationFinder annotationFinder]
+    (let [^{:tag (List Object)} parameters (^:diamond ArrayList.)
+          ^{:tag (Collection (Pair Integer (Class ?)))} unresolved (^:diamond ArrayList.)
+          com (.getConstructorOrMethod method)
+          ^:mutable ^int i 0]
+      (for-each [^{:tag (Class ?)} cls (.getParameterTypes dataProvider)]
+        (cond
+          (.equals cls Method) (.add parameters (.getMethod com))
+          (.equals cls Constructor) (.add parameters (.getConstructor com))
+          (.equals cls ConstructorOrMethod) (.add parameters com)
+          (.equals cls ITestNGMethod) (.add parameters method)
+          (.equals cls ITestContext) (.add parameters testContext)
+          (.equals cls Class) (.add parameters (.getDeclaringClass com))
+          :else
+            (let [isTestInstance (.hasTestInstance annotationFinder dataProvider i)]
+              (if isTestInstance
+                  (.add parameters fedInstance)
+                  (.add unresolved (^:diamond Pair. i cls)))))
+        (set! i (unchecked-inc-int i)))
+      (when-not (.isEmpty unresolved)
+        (let [sb (StringBuilder.)]
+          (.append (.append (.append sb "Some DataProvider ") dataProvider)
+                   " parameters unresolved: ")
+          (for-each [^{:tag (Pair Integer (Class ?))} pair unresolved]
+            (.append (.append (.append (.append (.append sb " at ") (.first pair)) " type ")
+                              (.second pair))
+                     "\n"))
+          (throw (TestNGException. (.toString sb)))))
+      parameters))
+
+  (method ^:protected ^:static invokeHookable :throws [Throwable] ^void [^:final testInstance
+                                                                         ^:final ^Object/1 parameters
+                                                                         ^:final ^IHookable hookable
+                                                                         ^:final ^Method thisMethod
+                                                                         ^:final ^ITestResult testResult]
+    (let [^:final error (new Throwable/1 1)
+          ^IHookCallBack callback (anon IHookCallBack []
+                                    (method ^:public runTestMethod ^void [this ^ITestResult tr]
+                                      (try
+                                        (MethodInvocationHelper/invokeMethod
+                                          thisMethod
+                                          testInstance
+                                          parameters)
+                                        (aset error 0 nil)
+                                        (.setThrowable tr nil)
+                                        (catch Throwable t (aset error 0 t) (.setThrowable tr t))))
+
+                                    (method ^:public getParameters ^Object/1 [this] parameters))]
+      (.run hookable callback testResult)
+      (when (some? (aget error 0)) (throw (aget error 0)))))
+
+  (method ^:protected ^:static invokeWithTimeout :throws [InterruptedException
+                                                          ThreadExecutionException] ^void [^ITestNGMethod tm
+                                                                                           instance
+                                                                                           ^Object/1 parameterValues
+                                                                                           ^ITestResult testResult]
+    (MethodInvocationHelper/invokeWithTimeout tm instance parameterValues testResult nil))
+
+  (method ^:protected ^:static invokeWithTimeout :throws [InterruptedException
+                                                          ThreadExecutionException] ^void [^ITestNGMethod tm
+                                                                                           instance
+                                                                                           ^Object/1 parameterValues
+                                                                                           ^ITestResult testResult
+                                                                                           ^IHookable hookable]
+    (if (and (ThreadUtil/isTestNGThread)
+             (not (identical? (.getParallel (.getCurrentXmlTest (.getTestContext testResult)))
+                              XmlSuite$ParallelMode/TESTS)))
+        (MethodInvocationHelper/invokeWithTimeoutWithNoExecutor
+          tm
+          instance
+          parameterValues
+          testResult
+          hookable)
+        (MethodInvocationHelper/invokeWithTimeoutWithNewExecutor
+          tm
+          instance
+          parameterValues
+          testResult
+          hookable)))
+
+  (method ^:private ^:static cleanInterruptStatus ^void []
+    (when (.isInterrupted (Thread/currentThread)) (Thread/interrupted)))
+
+  (method ^:private ^:static invokeWithTimeoutWithNoExecutor ^void [^ITestNGMethod tm instance
+                                                                    ^Object/1 parameterValues
+                                                                    ^ITestResult testResult
+                                                                    ^IHookable hookable]
+    (let [imr (InvokeMethodRunnable. tm instance parameterValues hookable testResult)
+          startTime (System/currentTimeMillis)
+          realTimeOut (MethodHelper/calculateTimeOut tm)
+          ^:mutable notTimedout true]
+      (try
+        (let [currentThread (Thread/currentThread)]
+          (.start (Thread. (lambda Runnable ^void []
+                             (try
+                               (.sleep TimeUnit/MILLISECONDS realTimeOut)
+                               (catch InterruptedException e (.interrupt (Thread/currentThread))))
+                             (.interrupt currentThread))))
+          (.run imr)
+          (set! notTimedout (<= (System/currentTimeMillis) (unchecked-add startTime realTimeOut)))
+          (if notTimedout
+              (.setStatus testResult ITestResult/SUCCESS)
+              (let [exception (ThreadTimeoutException.
+                                (java-str "Method "
+                                          (.getQualifiedName tm)
+                                          "() didn't finish within the time-out "
+                                          realTimeOut))]
+                (.setThrowable testResult exception)
+                (.setStatus testResult ITestResult/FAILURE))))
+        (catch Exception ex
+          (if notTimedout
+              (let [^:mutable e (.getCause ex)]
+                (when (instance? InvokeMethodRunnable$TestNGRuntimeException e)
+                  (set! e (.getCause e)))
+                (.setThrowable testResult e))
+              (let [exception (ThreadTimeoutException.
+                                (java-str "Method "
+                                          (.getQualifiedName tm)
+                                          "() didn't finish within the time-out "
+                                          realTimeOut))]
+                (.setThrowable testResult exception)))
+          (.setStatus testResult ITestResult/FAILURE)))))
+
+  (method ^:private ^:static invokeWithTimeoutWithNewExecutor :throws [InterruptedException
+                                                                       ThreadExecutionException] ^void [^ITestNGMethod tm
+                                                                                                        instance
+                                                                                                        ^Object/1 parameterValues
+                                                                                                        ^ITestResult testResult
+                                                                                                        ^IHookable hookable]
+    (let [exec (ThreadUtil/createExecutor 1 (.getMethodName tm))
+          imr (InvokeMethodRunnable. tm instance parameterValues hookable testResult)
+          ^{:tag (Future Void)} future (.submit exec imr)]
+      (.shutdown exec)
+      (let [realTimeOut (MethodHelper/calculateTimeOut tm)
+            finished (.awaitTermination exec realTimeOut TimeUnit/MILLISECONDS)]
+        (if (not finished)
+            (do
+              (.shutdownNow exec)
+              (let [exception (ThreadTimeoutException.
+                                (java-str "Method "
+                                          (.getQualifiedName tm)
+                                          "() didn't finish within the time-out "
+                                          realTimeOut))]
+                (.setThrowable testResult exception)
+                (.setStatus testResult ITestResult/FAILURE)))
+            (do
+              (Utils/log (java-str "Invoker " (.hashCode (Thread/currentThread)))
+                         3
+                         (java-str "Method "
+                                   (.getMethodName tm)
+                                   " completed within the time-out "
+                                   (.getTimeOut tm)))
+              (try
+                (.get future)
+                (catch ExecutionException e (throw (ThreadExecutionException. (.getCause e)))))
+              (.setStatus testResult ITestResult/SUCCESS))))))
+
+  (method ^:protected ^:static invokeConfigurable :throws [Throwable] ^void [^:final instance
+                                                                             ^:final ^Object/1 parameters
+                                                                             ^:final ^IConfigurable configurableInstance
+                                                                             ^:final ^Method thisMethod
+                                                                             ^:final ^ITestResult testResult]
+    (let [^:final error (new Throwable/1 1)
+          ^IConfigureCallBack callback (anon IConfigureCallBack []
+                                         (method ^:public runConfigurationMethod ^void [this
+                                                                                        ^ITestResult tr]
+                                           (try
+                                             (MethodInvocationHelper/invokeMethod
+                                               thisMethod
+                                               instance
+                                               parameters)
+                                             (aset error 0 nil)
+                                             (.setThrowable tr nil)
+                                             (catch Throwable t
+                                               (aset error 0 t)
+                                               (.setThrowable tr t))))
+
+                                         (method ^:public getParameters ^Object/1 [this] parameters))]
+      (.run configurableInstance callback testResult)
+      (when (some? (aget error 0)) (throw (aget error 0))))))

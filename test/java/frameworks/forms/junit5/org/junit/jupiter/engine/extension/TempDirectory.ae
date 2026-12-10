@@ -1,0 +1,583 @@
+;; Converted from junit-jupiter-engine-5.13.4-sources.jar!org/junit/jupiter/engine/extension/TempDirectory.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.engine.extension)
+
+(import '(java.io File IOException)
+        '(java.lang.reflect AnnotatedElement Constructor Executable Field Parameter)
+        '(java.nio.file DirectoryNotEmptyException
+                        FileSystems
+                        FileVisitResult
+                        Files
+                        LinkOption
+                        NoSuchFileException
+                        Path
+                        Paths
+                        SimpleFileVisitor)
+        '(java.nio.file.attribute BasicFileAttributes DosFileAttributeView)
+        '(java.util Collections HashSet Optional Set SortedMap TreeMap)
+        '(java.util.function Consumer Function Predicate Supplier)
+        '(java.util.stream Collectors)
+        '(org.junit.jupiter.api.extension AnnotatedElementContext
+                                          BeforeAllCallback
+                                          BeforeEachCallback
+                                          ExtensionConfigurationException
+                                          ExtensionContext
+                                          ExtensionContext$Namespace
+                                          ExtensionContext$Store
+                                          ExtensionContext$Store$CloseableResource
+                                          ParameterContext
+                                          ParameterResolver
+                                          TestInstantiationAwareExtension$ExtensionContextScope)
+        '(org.junit.jupiter.api.io CleanupMode TempDir TempDirFactory)
+        '(org.junit.jupiter.engine.config EnumConfigurationParameterConverter JupiterConfiguration)
+        '(org.junit.platform.commons JUnitException PreconditionViolationException)
+        '(org.junit.platform.commons.logging Logger LoggerFactory)
+        '(org.junit.platform.commons.support AnnotationSupport ModifierSupport ReflectionSupport)
+        '(org.junit.platform.commons.util ClassUtils
+                                          ExceptionUtils
+                                          Preconditions
+                                          ReflectionUtils
+                                          ToStringBuilder))
+
+(defclass TempDirectory
+  :implements [BeforeAllCallback BeforeEachCallback ParameterResolver]
+
+  (field ^:static ^:final ^ExtensionContext$Namespace NAMESPACE
+    (ExtensionContext$Namespace/create TempDirectory))
+
+  (field ^:static ^:final ^String FILE_OPERATIONS_KEY "file.operations")
+
+  (field ^:private ^:static ^:final ^String KEY "temp.dir")
+
+  (field ^:private ^:static ^:final ^String FAILURE_TRACKER "failure.tracker")
+
+  (field ^:private ^:static ^:final ^String CHILD_FAILED "child.failed")
+
+  (field ^:private ^:final ^JupiterConfiguration configuration)
+
+  (constructor ^:public [this ^JupiterConfiguration configuration]
+    (set! (.-configuration this) configuration))
+
+  (method ^:public getTestInstantiationExtensionContextScope ^TestInstantiationAwareExtension$ExtensionContextScope [this
+                                                                                                                     ^ExtensionContext rootContext]
+    TestInstantiationAwareExtension$ExtensionContextScope/TEST_METHOD)
+
+  (method ^:public beforeAll ^void [this ^ExtensionContext context]
+    (TempDirectory/installFailureTracker context)
+    (.injectStaticFields this context (.getRequiredTestClass context)))
+
+  (method ^:public beforeEach ^void [this ^ExtensionContext context]
+    (TempDirectory/installFailureTracker context)
+    (.forEach (.getAllInstances (.getRequiredTestInstances context))
+              (lambda Consumer ^void [instance] (.injectInstanceFields this context instance))))
+
+  (method ^:private ^:static installFailureTracker ^void [^ExtensionContext context]
+    (.ifPresent (.filter (.getParent context)
+                         (lambda Predicate ^boolean [^ExtensionContext parentContext]
+                           (not (.equals (.getRoot context) parentContext))))
+                (lambda Consumer ^void [^ExtensionContext parentContext]
+                  (TempDirectory/installFailureTracker context parentContext))))
+
+  (method ^:private ^:static installFailureTracker ^void [^ExtensionContext context
+                                                          ^ExtensionContext parentContext]
+    (.put (.getStore context NAMESPACE) FAILURE_TRACKER (FailureTracker. context parentContext)))
+
+  (method ^:private injectStaticFields ^void [this ^ExtensionContext context
+                                              ^{:tag (Class ?)} testClass]
+    (.injectFields this
+                   context
+                   nil
+                   testClass
+                   (method-ref Predicate [Field] ModifierSupport/isStatic)))
+
+  (method ^:private injectInstanceFields ^void [this ^ExtensionContext context instance]
+    (when-not (ReflectionUtils/isRecordObject instance)
+      (.injectFields this
+                     context
+                     instance
+                     (.getClass instance)
+                     (method-ref Predicate [Field] ModifierSupport/isNotStatic))))
+
+  (method ^:private injectFields ^void [this ^ExtensionContext context testInstance
+                                        ^{:tag (Class ?)} testClass
+                                        ^{:tag (Predicate Field)} predicate]
+    (let [scope (.getScope this context)]
+      (.forEach (AnnotationSupport/findAnnotatedFields testClass TempDir predicate)
+                (lambda Consumer ^void [^Field field]
+                  (TempDirectory/assertNonFinalField field)
+                  (TempDirectory/assertSupportedType "field" (.getType field))
+                  (try
+                    (let [cleanupMode (.determineCleanupModeForField this field)
+                          factory (.determineTempDirFactoryForField this field scope)]
+                      (.set (ReflectionSupport/makeAccessible field)
+                            testInstance
+                            (TempDirectory/getPathOrFile
+                              (.getType field)
+                              (FieldContext. field)
+                              factory
+                              cleanupMode
+                              scope
+                              context)))
+                    (catch Throwable t (throw (ExceptionUtils/throwAsUncheckedException t))))))))
+
+  (method ^:public supportsParameter ^boolean [this ^ParameterContext parameterContext
+                                               ^ExtensionContext extensionContext]
+    (.isAnnotated parameterContext TempDir))
+
+  (method ^:public resolveParameter [this ^ParameterContext parameterContext
+                                     ^ExtensionContext extensionContext]
+    (let [^{:tag (Class ?)} parameterType (.getType (.getParameter parameterContext))]
+      (TempDirectory/assertSupportedType "parameter" parameterType)
+      (let [cleanupMode (.determineCleanupModeForParameter this parameterContext)
+            scope (.getScope this extensionContext)
+            factory (.determineTempDirFactoryForParameter this parameterContext scope)]
+        (TempDirectory/getPathOrFile parameterType
+                                     parameterContext
+                                     factory
+                                     cleanupMode
+                                     scope
+                                     extensionContext))))
+
+  (method ^:private determineCleanupModeForField ^CleanupMode [this ^Field field]
+    (let [tempDir (cast TempDir
+                        (.orElseThrow (AnnotationSupport/findAnnotation field TempDir)
+                                      (lambda Supplier ^JUnitException []
+                                        (JUnitException.
+                                          (java-str
+                                            "Field "
+                                            field
+                                            " must be annotated with @TempDir")))))]
+      (.determineCleanupMode this tempDir)))
+
+  (method ^:private determineCleanupModeForParameter ^CleanupMode [this
+                                                                   ^ParameterContext parameterContext]
+    (let [tempDir (cast TempDir
+                        (.orElseThrow (.findAnnotation parameterContext TempDir)
+                                      (lambda Supplier ^JUnitException []
+                                        (JUnitException.
+                                          (java-str
+                                            "Parameter "
+                                            (.getParameter parameterContext)
+                                            " must be annotated with @TempDir")))))]
+      (.determineCleanupMode this tempDir)))
+
+  (method ^:private determineCleanupMode ^CleanupMode [this ^TempDir tempDir]
+    (let [cleanupMode (.cleanup tempDir)]
+      (if (identical? cleanupMode CleanupMode/DEFAULT)
+          (.getDefaultTempDirCleanupMode (.-configuration this))
+          cleanupMode)))
+
+  (method ^:private getScope ^Scope [this ^ExtensionContext context]
+    (cast Scope
+          (.getOrComputeIfAbsent (.getStore (.getRoot context) NAMESPACE)
+                                 Scope
+                                 (lambda Function ^Scope [^Class __]
+                                   (cast Scope
+                                         (.get (^:diamond EnumConfigurationParameterConverter.
+                                                 Scope
+                                                 "@TempDir scope")
+                                               TempDir/SCOPE_PROPERTY_NAME
+                                               (method-ref
+                                                 Function
+                                                 ^Optional [String]
+                                                 context
+                                                 ExtensionContext/.getConfigurationParameter)
+                                               Scope/PER_DECLARATION)))
+                                 Scope)))
+
+  (method ^:private determineTempDirFactoryForField ^TempDirFactory [this ^Field field ^Scope scope]
+    (let [tempDir (cast TempDir
+                        (.orElseThrow (AnnotationSupport/findAnnotation field TempDir)
+                                      (lambda Supplier ^JUnitException []
+                                        (JUnitException.
+                                          (java-str
+                                            "Field "
+                                            field
+                                            " must be annotated with @TempDir")))))]
+      (.determineTempDirFactory this tempDir scope)))
+
+  (method ^:private determineTempDirFactoryForParameter ^TempDirFactory [this
+                                                                         ^ParameterContext parameterContext
+                                                                         ^Scope scope]
+    (let [tempDir (cast TempDir
+                        (.orElseThrow (.findAnnotation parameterContext TempDir)
+                                      (lambda Supplier ^JUnitException []
+                                        (JUnitException.
+                                          (java-str
+                                            "Parameter "
+                                            (.getParameter parameterContext)
+                                            " must be annotated with @TempDir")))))]
+      (.determineTempDirFactory this tempDir scope)))
+
+  (method ^:private determineTempDirFactory ^TempDirFactory [this ^TempDir tempDir ^Scope scope]
+    (let [^{:tag (Class (? extends TempDirFactory))} factory (.factory tempDir)]
+      (when (and (not (identical? factory TempDirFactory)) (identical? scope Scope/PER_CONTEXT))
+        (throw (ExtensionConfigurationException.
+                 (java-str (java-str (java-str "Custom @TempDir factory is not supported with "
+                                               TempDir/SCOPE_PROPERTY_NAME)
+                                     "=")
+                           (.toLowerCase (.name Scope/PER_CONTEXT))
+                           ". Use "
+                           TempDir/DEFAULT_FACTORY_PROPERTY_NAME
+                           " instead."))))
+      (if (identical? factory TempDirFactory)
+          (cast TempDirFactory (.get (.getDefaultTempDirFactorySupplier (.-configuration this))))
+          (cast TempDirFactory (ReflectionSupport/newInstance factory)))))
+
+  (method ^:private ^:static assertNonFinalField ^void [^Field field]
+    (when (ModifierSupport/isFinal field)
+      (throw (ExtensionConfigurationException.
+               (java-str "@TempDir field [" field "] must not be declared as final.")))))
+
+  (method ^:private ^:static assertSupportedType ^void [^String target ^{:tag (Class ?)} type]
+    (when (and (not (identical? type Path)) (not (identical? type File)))
+      (throw (ExtensionConfigurationException.
+               (java-str "Can only resolve @TempDir "
+                         target
+                         " of type "
+                         (.getName Path)
+                         " or "
+                         (.getName File)
+                         " but was: "
+                         (.getName type))))))
+
+  (method ^:private ^:static getPathOrFile [^{:tag (Class ?)} elementType
+                                            ^AnnotatedElementContext elementContext
+                                            ^TempDirFactory factory ^CleanupMode cleanupMode
+                                            ^Scope scope ^ExtensionContext extensionContext]
+    (let [^ExtensionContext$Namespace namespace (if (identical? scope Scope/PER_DECLARATION)
+                                                    (.append NAMESPACE elementContext)
+                                                    NAMESPACE)
+          path (.get (cast CloseablePath
+                           (.getOrComputeIfAbsent
+                             (.getStore extensionContext namespace)
+                             KEY
+                             (lambda Function ^CloseablePath [^String __]
+                               (TempDirectory/createTempDir
+                                 factory
+                                 cleanupMode
+                                 elementType
+                                 elementContext
+                                 extensionContext))
+                             CloseablePath)))]
+      (if (identical? elementType Path) ^Object path ^Object (.toFile path))))
+
+  (method ^:static createTempDir ^CloseablePath [^TempDirFactory factory ^CleanupMode cleanupMode
+                                                 ^{:tag (Class ?)} elementType
+                                                 ^AnnotatedElementContext elementContext
+                                                 ^ExtensionContext extensionContext]
+    (try
+      (CloseablePath. factory cleanupMode elementType elementContext extensionContext)
+      (catch Exception ex
+        (throw (ExtensionConfigurationException. "Failed to create default temp directory" ex)))))
+
+  (method ^:private ^:static selfOrChildFailed ^boolean [^ExtensionContext context]
+    (or (.isPresent (.getExecutionException context))
+        (.booleanValue
+          (cast Boolean
+                (.getOrDefault (TempDirectory/getContextSpecificStore context)
+                               CHILD_FAILED
+                               Boolean
+                               false)))))
+
+  (method ^:private ^:static getContextSpecificStore ^ExtensionContext$Store [^ExtensionContext context]
+    (.getStore context (.append NAMESPACE context)))
+
+  (defclass ^:static CloseablePath
+    :implements [ExtensionContext$Store$CloseableResource AutoCloseable]
+
+    (field ^:private ^:static ^:final ^Logger LOGGER (LoggerFactory/getLogger CloseablePath))
+
+    (field ^:private ^:final ^Path dir)
+
+    (field ^:private ^:final ^TempDirFactory factory)
+
+    (field ^:private ^:final ^CleanupMode cleanupMode)
+
+    (field ^:private ^:final ^AnnotatedElement annotatedElement)
+
+    (field ^:private ^:final ^ExtensionContext extensionContext)
+
+    (constructor :throws [Exception] ^:private [this ^TempDirFactory factory
+                                                ^CleanupMode cleanupMode
+                                                ^{:tag (Class ?)} elementType
+                                                ^AnnotatedElementContext elementContext
+                                                ^ExtensionContext extensionContext]
+      (set! (.-dir this) (.createTempDirectory factory elementContext extensionContext))
+      (set! (.-factory this) factory)
+      (set! (.-cleanupMode this) cleanupMode)
+      (set! (.-annotatedElement this) (.getAnnotatedElement elementContext))
+      (set! (.-extensionContext this) extensionContext)
+      (when (or (nil? (.-dir this)) (not (Files/isDirectory (.-dir this))))
+        (.close this)
+        (throw (PreconditionViolationException. "temp directory must be a directory")))
+      (when (and (identical? elementType File)
+                 (not (.equals (.getFileSystem (.-dir this)) (FileSystems/getDefault))))
+        (.close this)
+        (throw (PreconditionViolationException.
+                 (java-str "temp directory with non-default file system cannot be injected into "
+                           (.getName File)
+                           " target")))))
+
+    (method get ^Path [this] (.-dir this))
+
+    (method ^:public close :throws [IOException] ^void [this]
+      (try
+        (if (or (identical? (.-cleanupMode this) CleanupMode/NEVER)
+                (and (identical? (.-cleanupMode this) CleanupMode/ON_SUCCESS)
+                     (TempDirectory/selfOrChildFailed (.-extensionContext this))))
+            (.info LOGGER
+                   (lambda Supplier ^String []
+                     (String/format "Skipping cleanup of temp dir %s for %s due to CleanupMode.%s."
+                                    (new Object/1
+                                         [(.-dir this)
+                                          (CloseablePath/descriptionFor (.-annotatedElement this))
+                                          (.name (.-cleanupMode this))]))))
+            (let [fileOperations (cast FileOperations
+                                       (.getOrDefault
+                                         (.getStore (.-extensionContext this) NAMESPACE)
+                                         FILE_OPERATIONS_KEY
+                                         FileOperations
+                                         FileOperations/DEFAULT))
+                  loggingFileOperations (lambda FileOperations ^void [^Path file]
+                                          (.trace
+                                            LOGGER
+                                            (lambda Supplier ^String []
+                                              (java-str "Attempting to delete " file)))
+                                          (try
+                                            (.delete fileOperations file)
+                                            (.trace
+                                              LOGGER
+                                              (lambda Supplier ^String []
+                                                (java-str "Successfully deleted " file)))
+                                            (catch IOException e
+                                              (.trace
+                                                LOGGER
+                                                e
+                                                (lambda Supplier ^String []
+                                                  (java-str "Failed to delete " file)))
+                                              (throw e))))]
+              (.trace LOGGER
+                      (lambda Supplier ^String [] (java-str "Cleaning up temp dir " (.-dir this))))
+              (let [^{:tag (SortedMap Path IOException)} failures (.deleteAllFilesAndDirectories
+                                                                    this
+                                                                    loggingFileOperations)]
+                (when-not (.isEmpty failures)
+                  (throw (.createIOExceptionWithAttachedFailures this failures))))))
+        (finally (.close (.-factory this)))))
+
+    (method ^:private ^:static descriptionFor ^String [^AnnotatedElement annotatedElement]
+      (cond
+        (instance? Field annotatedElement)
+          (let [field (cast Field annotatedElement)]
+            (java-str "field " (.getSimpleName (.getDeclaringClass field)) "." (.getName field)))
+        (instance? Parameter annotatedElement)
+          (let [parameter (cast Parameter annotatedElement)
+                executable (.getDeclaringExecutable parameter)]
+            (java-str "parameter '"
+                      (.getName parameter)
+                      "' in "
+                      (CloseablePath/descriptionFor executable)))
+        :else
+          (throw (IllegalStateException.
+                   (java-str "Unsupported AnnotatedElement type for @TempDir: " annotatedElement)))))
+
+    (method ^:private ^:static descriptionFor ^String [^Executable executable]
+      (let [isConstructor (instance? Constructor executable)
+            ^String type (if isConstructor "constructor" "method")
+            ^String name (if isConstructor
+                             (.getSimpleName (.getDeclaringClass executable))
+                             (.getName executable))]
+        (String/format "%s %s(%s)"
+                       (new Object/1
+                            [type
+                             name
+                             (ClassUtils/nullSafeToString
+                               (method-ref Function ^String [Class] Class/.getSimpleName)
+                               (.getParameterTypes executable))]))))
+
+    (method ^:private deleteAllFilesAndDirectories :throws [IOException] ^{:tag (SortedMap Path IOException)} [this
+                                                                                                               ^FileOperations fileOperations]
+      (let [rootDir (.-dir this)]
+        (if (or (nil? rootDir) (Files/notExists rootDir))
+            (Collections/emptySortedMap)
+            (let [^{:tag (SortedMap Path IOException)} failures (^:diamond TreeMap.)
+                  ^{:tag (Set Path)} retriedPaths (^:diamond HashSet.)
+                  rootRealPath (.toRealPath rootDir)]
+              (CloseablePath/tryToResetPermissions rootDir)
+              (Files/walkFileTree
+                rootDir
+                (anon (SimpleFileVisitor Path) []
+                  (method ^:public preVisitDirectory :throws [IOException] ^FileVisitResult [this
+                                                                                             ^Path dir
+                                                                                             ^BasicFileAttributes attrs]
+                    (.trace LOGGER
+                            (lambda Supplier ^String [] (java-str "preVisitDirectory: " dir)))
+                    (if (.isLinkWithTargetOutsideTempDir this dir)
+                        (do
+                          (.warnAboutLinkWithTargetOutsideTempDir this "link" dir)
+                          (.delete this dir)
+                          FileVisitResult/SKIP_SUBTREE)
+                        (do
+                          (when-not (.equals dir rootDir) (CloseablePath/tryToResetPermissions dir))
+                          FileVisitResult/CONTINUE)))
+
+                  (method ^:public visitFileFailed ^FileVisitResult [this ^Path file
+                                                                     ^IOException exc]
+                    (.trace LOGGER
+                            exc
+                            (lambda Supplier ^String [] (java-str "visitFileFailed: " file)))
+                    (if (and (instance? NoSuchFileException exc)
+                             (not (Files/exists file LinkOption/NOFOLLOW_LINKS)))
+                        FileVisitResult/CONTINUE
+                        (do
+                          (.resetPermissionsAndTryToDeleteAgain this file exc)
+                          FileVisitResult/CONTINUE)))
+
+                  (method ^:public visitFile :throws [IOException] ^FileVisitResult [this ^Path file
+                                                                                     ^BasicFileAttributes attributes]
+                    (.trace LOGGER (lambda Supplier ^String [] (java-str "visitFile: " file)))
+                    (when (and (Files/isSymbolicLink file)
+                               (.isLinkWithTargetOutsideTempDir this file))
+                      (.warnAboutLinkWithTargetOutsideTempDir this "symbolic link" file))
+                    (.delete this file)
+                    FileVisitResult/CONTINUE)
+
+                  (method ^:public postVisitDirectory ^FileVisitResult [this ^Path dir
+                                                                        ^IOException exc]
+                    (.trace LOGGER
+                            exc
+                            (lambda Supplier ^String [] (java-str "postVisitDirectory: " dir)))
+                    (.delete this dir)
+                    FileVisitResult/CONTINUE)
+
+                  (method ^:private isLinkWithTargetOutsideTempDir ^boolean [this ^Path path]
+                    (try
+                      (not (.startsWith (.toRealPath path) rootRealPath))
+                      (catch IOException e
+                        (.trace LOGGER
+                                e
+                                (lambda Supplier ^String []
+                                  (java-str "Failed to determine real path for "
+                                            path
+                                            "; assuming it is not a link")))
+                        false)))
+
+                  (method ^:private warnAboutLinkWithTargetOutsideTempDir :throws [IOException] ^void [this
+                                                                                                       ^String linkType
+                                                                                                       ^Path file]
+                    (let [realPath (.toRealPath file)]
+                      (.warn
+                        LOGGER
+                        (lambda Supplier ^String []
+                          (String/format
+                            "Deleting %s from location inside of temp dir (%s) to location outside of temp dir (%s) but not the target file/directory"
+                            (new Object/1 [linkType file realPath]))))))
+
+                  (method ^:private delete ^void [this ^Path path]
+                    (try
+                      (.delete fileOperations path)
+                      (catch NoSuchFileException ignore)
+                      (catch DirectoryNotEmptyException exception (.put failures path exception))
+                      (catch IOException exception
+                        (.resetPermissionsAndTryToDeleteAgain this path exception))))
+
+                  (method ^:private resetPermissionsAndTryToDeleteAgain ^void [this ^Path path
+                                                                               ^IOException exception]
+                    (let [notYetRetried (.add retriedPaths path)]
+                      (if notYetRetried
+                          (try
+                            (CloseablePath/tryToResetPermissions path)
+                            (if (Files/isDirectory path)
+                                (Files/walkFileTree path this)
+                                (.delete fileOperations path))
+                            (catch Exception suppressed
+                              (.addSuppressed exception suppressed)
+                              (.put failures path exception)))
+                          (.put failures path exception))))))
+              failures))))
+
+    (method ^:private ^:static tryToResetPermissions ^void [^Path path]
+      (let [^:mutable ^File file nil]
+        (try (set! file (.toFile path)) (catch UnsupportedOperationException ignore (return)))
+        (.setReadable file true)
+        (.setWritable file true)
+        (when (Files/isDirectory path) (.setExecutable file true))
+        (let [dos (cast DosFileAttributeView (Files/getFileAttributeView path DosFileAttributeView))]
+          (when (some? dos) (try (.setReadOnly dos false) (catch IOException ignore))))))
+
+    (method ^:private createIOExceptionWithAttachedFailures ^IOException [this
+                                                                          ^{:tag (SortedMap Path IOException)} failures]
+      (let [emptyPath (Paths/get "" (new String/1 []))
+            joinedPaths (cast String
+                              (.collect (.map (.map
+                                                (.map
+                                                  (.stream (.keySet failures))
+                                                  (method-ref
+                                                    Function
+                                                    ^Path [Path]
+                                                    this
+                                                    CloseablePath/.tryToDeleteOnExit))
+                                                (method-ref
+                                                  Function
+                                                  ^Path [Path]
+                                                  this
+                                                  CloseablePath/.relativizeSafely))
+                                              (lambda Function ^String [^Path path]
+                                                (if (.equals emptyPath path)
+                                                    "<root>"
+                                                    (.toString path))))
+                                        (Collectors/joining ", ")))
+            exception (IOException.
+                        (java-str
+                          "Failed to delete temp directory "
+                          (.toAbsolutePath (.-dir this))
+                          ". The following paths could not be deleted (see suppressed exceptions for details): "
+                          joinedPaths))]
+        (.forEach (.values failures)
+                  (method-ref Consumer [IOException] exception IOException/.addSuppressed))
+        exception))
+
+    (method ^:private tryToDeleteOnExit ^Path [this ^Path path]
+      (try (.deleteOnExit (.toFile path)) (catch UnsupportedOperationException ignore))
+      path)
+
+    (method ^:private relativizeSafely ^Path [this ^Path path]
+      (try (.relativize (.-dir this) path) (catch IllegalArgumentException e path))))
+
+  (defclass ^:enum Scope
+    (constants PER_CONTEXT PER_DECLARATION))
+
+  (defclass ^:interface FileOperations
+    (field ^FileOperations DEFAULT (method-ref FileOperations Files/delete))
+
+    (method delete :throws [IOException] ^void [this ^Path path]))
+
+  (defclass ^:private ^:static FieldContext
+    :implements [AnnotatedElementContext]
+
+    (field ^:private ^:final ^Field field)
+
+    (constructor ^:private [this ^Field field]
+      (set! (.-field this) (cast Field (Preconditions/notNull field "field must not be null"))))
+
+    (method ^:public getAnnotatedElement ^AnnotatedElement [this]
+      (.-field this))
+
+    (method ^:public toString ^String [this]
+      (.toString (.append (ToStringBuilder. this) "field" (.-field this)))))
+
+  (defclass ^:private ^:static FailureTracker
+    :implements [ExtensionContext$Store$CloseableResource AutoCloseable]
+
+    (field ^:private ^:final ^ExtensionContext context)
+
+    (field ^:private ^:final ^ExtensionContext parentContext)
+
+    (constructor ^:private [this ^ExtensionContext context ^ExtensionContext parentContext]
+      (set! (.-context this) context)
+      (set! (.-parentContext this) parentContext))
+
+    (method ^:public close ^void [this]
+      (when (TempDirectory/selfOrChildFailed context)
+        (.put (TempDirectory/getContextSpecificStore parentContext) CHILD_FAILED true)))))

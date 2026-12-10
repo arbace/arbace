@@ -1,0 +1,97 @@
+;; Converted from junit-platform-commons-1.13.4-sources.jar!org/junit/platform/commons/support/conversion/FallbackStringToObjectConverter.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.commons.support.conversion)
+
+(import '(java.lang.reflect Constructor Executable Method)
+        '(java.util List)
+        '(java.util.concurrent ConcurrentHashMap)
+        '(java.util.function Function Predicate)
+        '(org.junit.platform.commons.support HierarchyTraversalMode
+                                             ModifierSupport
+                                             ReflectionSupport)
+        '(org.junit.platform.commons.util Preconditions ReflectionUtils))
+
+(defclass FallbackStringToObjectConverter
+  :implements [StringToObjectConverter]
+
+  (field ^:private ^:static ^:final ^{:tag (Function String Object)} NULL_EXECUTABLE
+    (lambda Function [^String source] source))
+
+  (field ^:private ^:static ^:final ^{:tag (ConcurrentHashMap (Class ?) (Function String Object))} factoryExecutableCache
+    (^:diamond ConcurrentHashMap. 64))
+
+  (method ^:public canConvertTo ^boolean [this ^{:tag (Class ?)} targetType]
+    (not (identical? (FallbackStringToObjectConverter/findFactoryExecutable targetType)
+                     NULL_EXECUTABLE)))
+
+  (method ^:public convert :throws [Exception] [this ^String source ^{:tag (Class ?)} targetType]
+    (let [^{:tag (Function String Object)} executable
+            (FallbackStringToObjectConverter/findFactoryExecutable targetType)]
+      (Preconditions/condition
+        (not (identical? executable NULL_EXECUTABLE))
+        "Illegal state: convert() must not be called if canConvert() returned false")
+      (.apply executable source)))
+
+  (method ^:private ^:static findFactoryExecutable ^{:tag (Function String Object)} [^{:tag (Class ?)} targetType]
+    (cast Function
+          (.computeIfAbsent factoryExecutableCache
+                            targetType
+                            (lambda Function ^Function [^Class type]
+                              (let [factoryMethod (FallbackStringToObjectConverter/findFactoryMethod
+                                                    type)]
+                                (if (some? factoryMethod)
+                                    (lambda Function [^String source]
+                                      (ReflectionSupport/invokeMethod factoryMethod nil source))
+                                    (let [^{:tag (Constructor ?)} constructor
+                                            (FallbackStringToObjectConverter/findFactoryConstructor
+                                              type)]
+                                      (if (some? constructor)
+                                          (lambda Function [^String source]
+                                            (ReflectionUtils/newInstance
+                                              constructor
+                                              (new Object/1 [source])))
+                                          NULL_EXECUTABLE))))))))
+
+  (method ^:private ^:static findFactoryMethod ^Method [^{:tag (Class ?)} targetType]
+    (let [^{:tag (List Method)} factoryMethods (ReflectionSupport/findMethods
+                                                 targetType
+                                                 (IsFactoryMethod. targetType)
+                                                 HierarchyTraversalMode/BOTTOM_UP)]
+      (when (== (.size factoryMethods) 1) (cast Method (.get factoryMethods 0)))))
+
+  (method ^:private ^:static findFactoryConstructor ^{:tag (Constructor ?)} [^{:tag (Class ?)} targetType]
+    (let [^{:tag (List (Constructor ?))} constructors (ReflectionUtils/findConstructors
+                                                        targetType
+                                                        (IsFactoryConstructor. targetType))]
+      (when (== (.size constructors) 1) (cast Constructor (.get constructors 0)))))
+
+  (defclass ^:static IsFactoryMethod
+    :implements [(Predicate Method)]
+
+    (field ^:private ^:final ^{:tag (Class ?)} targetType)
+
+    (constructor [this ^{:tag (Class ?)} targetType]
+      (set! (.-targetType this) targetType))
+
+    (method ^:public test ^boolean [this ^Method method]
+      (cond
+        (not (.equals (.getReturnType method) (.-targetType this))) false
+        (ModifierSupport/isNotStatic method) false
+        :else (FallbackStringToObjectConverter/isNotPrivateAndAcceptsSingleStringArgument method))))
+
+  (defclass ^:static IsFactoryConstructor
+    :implements [(Predicate (Constructor ?))]
+
+    (field ^:private ^:final ^{:tag (Class ?)} targetType)
+
+    (constructor [this ^{:tag (Class ?)} targetType]
+      (set! (.-targetType this) targetType))
+
+    (method ^:public test ^boolean [this ^{:tag (Constructor ?)} constructor]
+      (if (not (.equals (.getDeclaringClass constructor) (.-targetType this)))
+          false
+          (FallbackStringToObjectConverter/isNotPrivateAndAcceptsSingleStringArgument constructor))))
+
+  (method ^:private ^:static isNotPrivateAndAcceptsSingleStringArgument ^boolean [^Executable executable]
+    (and (and (ModifierSupport/isNotPrivate executable) (== (.getParameterCount executable) 1))
+         (identical? (aget (.getParameterTypes executable) 0) String))))

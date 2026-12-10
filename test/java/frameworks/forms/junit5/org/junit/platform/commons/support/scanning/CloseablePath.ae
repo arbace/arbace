@@ -1,0 +1,121 @@
+;; Converted from junit-platform-commons-1.13.4-sources.jar!org/junit/platform/commons/support/scanning/CloseablePath.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.commons.support.scanning)
+
+(import '(java.io Closeable IOException UncheckedIOException)
+        '(java.net URI URISyntaxException)
+        '(java.nio.file FileSystem FileSystems Path Paths)
+        '(java.util Collections)
+        '(java.util.concurrent ConcurrentHashMap ConcurrentMap)
+        '(java.util.concurrent.atomic AtomicBoolean AtomicInteger)
+        '(java.util.function BiFunction Function))
+
+(defclass ^:final CloseablePath
+  :implements [Closeable]
+
+  (field ^:private ^:static ^:final ^String FILE_URI_SCHEME "file")
+
+  (field ^:static ^:final ^String JAR_URI_SCHEME "jar")
+
+  (field ^:private ^:static ^:final ^String JAR_FILE_EXTENSION ".jar")
+
+  (field ^:private ^:static ^:final ^String JAR_URI_SEPARATOR "!/")
+
+  (field ^:private ^:static ^:final ^Closeable NULL_CLOSEABLE (lambda Closeable ^void []))
+
+  (field ^:private ^:static ^:final ^{:tag (ConcurrentMap URI ManagedFileSystem)} MANAGED_FILE_SYSTEMS
+    (^:diamond ConcurrentHashMap.))
+
+  (field ^:private ^:final ^AtomicBoolean closed (AtomicBoolean.))
+
+  (field ^:private ^:final ^Path path)
+
+  (field ^:private ^:final ^Closeable delegate)
+
+  (method ^:static create :throws [URISyntaxException] ^CloseablePath [^URI uri]
+    (CloseablePath/create uri
+                          (lambda FileSystemProvider ^FileSystem [^URI it]
+                            (FileSystems/newFileSystem it (Collections/emptyMap)))))
+
+  (method ^:static create :throws [URISyntaxException] ^CloseablePath [^URI uri
+                                                                       ^FileSystemProvider fileSystemProvider]
+    (cond
+      (.equals JAR_URI_SCHEME (.getScheme uri))
+        (let [uriString (.toString uri)
+              lastJarUriSeparator (.lastIndexOf uriString JAR_URI_SEPARATOR)
+              jarUri (.substring uriString 0 lastJarUriSeparator)
+              jarEntry (.substring uriString (unchecked-add-int lastJarUriSeparator 1))]
+          (CloseablePath/createForJarFileSystem (URI. jarUri)
+                                                (lambda Function ^Path [^FileSystem fileSystem]
+                                                  (.getPath fileSystem jarEntry))
+                                                fileSystemProvider))
+      (and (.equals FILE_URI_SCHEME (.getScheme uri)) (.endsWith (.getPath uri) JAR_FILE_EXTENSION))
+        (CloseablePath/createForJarFileSystem (URI. (java-str (java-str JAR_URI_SCHEME \:) uri))
+                                              (lambda Function ^Path [^FileSystem fileSystem]
+                                                (cast
+                                                  Path
+                                                  (.next
+                                                    (.iterator (.getRootDirectories fileSystem)))))
+                                              fileSystemProvider)
+      :else (CloseablePath. (Paths/get uri) NULL_CLOSEABLE)))
+
+  (method ^:private ^:static createForJarFileSystem ^CloseablePath [^URI jarUri
+                                                                    ^{:tag (Function FileSystem Path)} pathProvider
+                                                                    ^FileSystemProvider fileSystemProvider]
+    (let [managedFileSystem (cast
+                              ManagedFileSystem
+                              (.compute
+                                MANAGED_FILE_SYSTEMS
+                                jarUri
+                                (lambda BiFunction ^ManagedFileSystem [^URI __
+                                                                       ^ManagedFileSystem oldValue]
+                                  (if (nil? oldValue)
+                                      (ManagedFileSystem. jarUri fileSystemProvider)
+                                      (.retain oldValue)))))
+          path (cast Path (.apply pathProvider (.-fileSystem managedFileSystem)))]
+      (CloseablePath. path
+                      (lambda Closeable ^void []
+                        (.compute MANAGED_FILE_SYSTEMS
+                                  jarUri
+                                  (lambda BiFunction ^ManagedFileSystem [^URI __
+                                                                         ^ManagedFileSystem ___]
+                                    (.release managedFileSystem)))))))
+
+  (constructor ^:private [this ^Path path ^Closeable delegate]
+    (set! (.-path this) path)
+    (set! (.-delegate this) delegate))
+
+  (method ^:public getPath ^Path [this] path)
+
+  (method ^:public close :throws [IOException] ^void [this]
+    (when (.compareAndSet closed false true) (.close delegate)))
+
+  (defclass ^:private ^:static ManagedFileSystem
+    (field ^:private ^:final ^AtomicInteger referenceCount (AtomicInteger. 1))
+
+    (field ^:private ^:final ^FileSystem fileSystem)
+
+    (field ^:private ^:final ^URI jarUri)
+
+    (constructor [this ^URI jarUri ^FileSystemProvider fileSystemProvider]
+      (set! (.-jarUri this) jarUri)
+      (try
+        (set! fileSystem (.newFileSystem fileSystemProvider jarUri))
+        (catch IOException e
+          (throw (UncheckedIOException. (java-str "Failed to create file system for " jarUri) e)))))
+
+    (method ^:private retain ^ManagedFileSystem [this]
+      (.incrementAndGet referenceCount)
+      this)
+
+    (method ^:private release ^ManagedFileSystem [this]
+      (if (== (.decrementAndGet referenceCount) 0) (do (.close this) nil) this))
+
+    (method ^:private close ^void [this]
+      (try
+        (.close fileSystem)
+        (catch IOException e
+          (throw (UncheckedIOException. (java-str "Failed to close file system for " jarUri) e))))))
+
+  (defclass ^:interface FileSystemProvider
+    (method newFileSystem :throws [IOException] ^FileSystem [this ^URI uri])))

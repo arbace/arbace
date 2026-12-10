@@ -1,0 +1,222 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/TestMethodWorker.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.util Collections HashMap List Map Set)
+        '(java.util.function Function)
+        '(javax.annotation Nonnull)
+        '(org.testng ClassMethodMap
+                     IClassListener
+                     IMethodInstance
+                     ITestClass
+                     ITestContext
+                     ITestNGMethod
+                     ITestResult)
+        '(org.testng.collections Lists Sets)
+        '(org.testng.thread IWorker))
+
+(defclasses
+  (defclass ^:public TestMethodWorker
+    :implements [(IWorker ITestNGMethod)]
+
+    (field ^:private ^{:tag (List IMethodInstance)} m_methodInstances)
+
+    (field ^:private ^:final ^{:tag (Map String String)} m_parameters)
+
+    (field ^:private ^{:tag (List ITestResult)} m_testResults (Lists/newArrayList))
+
+    (field ^:private ^:final ^ConfigurationGroupMethods m_groupMethods)
+
+    (field ^:private ^:final ^ClassMethodMap m_classMethodMap)
+
+    (field ^:private ^:final ^ITestContext m_testContext)
+
+    (field ^:private ^:final ^{:tag (List IClassListener)} m_listeners)
+
+    (field ^:private ^long currentThreadId)
+
+    (field ^:private ^long threadIdToRunOn -1)
+
+    (field ^:private ^boolean completed true)
+
+    (field ^:private ^:final ^ITestInvoker m_testInvoker)
+
+    (field ^:private ^:final ^IConfigInvoker m_configInvoker)
+
+    (constructor ^:public [this ^ITestInvoker testInvoker ^IConfigInvoker configInvoker
+                           ^{:tag (List IMethodInstance)} testMethods
+                           ^{:tag (Map String String)} parameters
+                           ^ConfigurationGroupMethods groupMethods ^ClassMethodMap classMethodMap
+                           ^ITestContext testContext ^{:tag (List IClassListener)} listeners]
+      (set! (.-m_testInvoker this) testInvoker)
+      (set! (.-m_configInvoker this) configInvoker)
+      (set! m_methodInstances testMethods)
+      (set! m_parameters parameters)
+      (set! m_groupMethods groupMethods)
+      (set! m_classMethodMap classMethodMap)
+      (set! m_testContext testContext)
+      (set! m_listeners listeners))
+
+    (method ^:public getTimeOut ^long [this]
+      (let [^:mutable result 0]
+        (for-each [^IMethodInstance mi m_methodInstances]
+          (let [tm (.getMethod mi)]
+            (when (> (.getTimeOut tm) result) (set! result (.getTimeOut tm)))))
+        result))
+
+    (method ^:public toString ^String [this]
+      (let [result (StringBuilder.
+                     (java-str "[Worker thread:"
+                               (.getId (Thread/currentThread))
+                               " priority:"
+                               (.getPriority this)
+                               " "))]
+        (for-each [^IMethodInstance m m_methodInstances]
+          (.append (.append result (.getMethod m)) " "))
+        (.append result "]")
+        (.toString result)))
+
+    (method ^:public run ^void [this]
+      (set! (.-currentThreadId this) (.getId (Thread/currentThread)))
+      (if (and (and (RuntimeBehavior/enforceThreadAffinity) (.doesTaskHavePreRequistes this))
+               (not (== currentThreadId threadIdToRunOn)))
+          (set! completed false)
+          (for-each [^IMethodInstance testMthdInst m_methodInstances]
+            (let [testMethod (.getMethod testMthdInst)]
+              (when (.canInvokeBeforeClassMethods this)
+                (locking (.getInstance testMethod)
+                  (.invokeBeforeClassMethods this (.getTestClass testMethod) testMthdInst)))
+              (try
+                (.invokeTestMethods this testMethod (.getInstance testMthdInst))
+                (finally (.invokeAfterClassMethods this (.getTestClass testMethod) testMthdInst)))))))
+
+    (method ^:private doesTaskHavePreRequistes ^boolean [this]
+      (not (== threadIdToRunOn -1)))
+
+    (method ^:protected invokeTestMethods ^void [this ^ITestNGMethod tm instance]
+      (let [^{:tag (List ITestResult)} testResults (.invokeTestMethods
+                                                     m_testInvoker
+                                                     tm
+                                                     m_groupMethods
+                                                     instance
+                                                     m_testContext)]
+        (when (some? testResults) (.addAll m_testResults testResults))))
+
+    (method ^:private canInvokeBeforeClassMethods ^boolean [this]
+      (some? m_classMethodMap))
+
+    (method ^:protected invokeBeforeClassMethods ^void [this ^ITestClass testClass
+                                                        ^IMethodInstance mi]
+      (let [^{:tag (Map ITestClass (Set Object))} invokedBeforeClassMethods
+              (.getInvokedBeforeClassMethods m_classMethodMap)
+            ^{:tag (Set Object)} instances (cast
+                                             Set
+                                             (.computeIfAbsent
+                                               invokedBeforeClassMethods
+                                               testClass
+                                               (lambda Function ^Set [^ITestClass key]
+                                                 (Sets/newHashSet))))
+            instance (.getInstance mi)]
+        (when-not (.contains instances instance)
+          (.add instances instance)
+          (for-each [^IClassListener listener m_listeners] (.onBeforeClass listener testClass))
+          (let [attributes (.build (.usingInstance
+                                     (.usingParameters
+                                       (.forSuite
+                                         (.usingConfigMethodsAs
+                                           (.forTestClass
+                                             (ConfigMethodArguments$Builder.)
+                                             testClass)
+                                           (.getBeforeClassMethods testClass))
+                                         (.getXmlSuite (.getSuite m_testContext)))
+                                       m_parameters)
+                                     instance))]
+            (.invokeConfigurations m_configInvoker attributes)))))
+
+    (method ^:protected invokeAfterClassMethods ^void [this ^ITestClass testClass
+                                                       ^IMethodInstance mi]
+      (when (some? m_classMethodMap)
+        (let [^{:tag (List Object)} invokeInstances (Lists/newArrayList)
+              tm (.getMethod mi)
+              removalSuccessful (.removeAndCheckIfLast m_classMethodMap tm (.getInstance mi))]
+          (when-not (not removalSuccessful)
+            (let [^{:tag (Map ITestClass (Set Object))} invokedAfterClassMethods
+                    (.getInvokedAfterClassMethods m_classMethodMap)
+                  ^{:tag (Set Object)} instances (cast
+                                                   Set
+                                                   (.computeIfAbsent
+                                                     invokedAfterClassMethods
+                                                     testClass
+                                                     (lambda Function ^Set [^ITestClass key]
+                                                       (Sets/newHashSet))))
+                  inst (.getInstance mi)]
+              (when-not (.contains instances inst) (.add invokeInstances inst))
+              (for-each [^IClassListener listener m_listeners] (.onAfterClass listener testClass))
+              (for-each [invokeInstance invokeInstances]
+                (let [attributes (.build (.usingInstance
+                                           (.usingParameters
+                                             (.forSuite
+                                               (.usingConfigMethodsAs
+                                                 (.forTestClass
+                                                   (ConfigMethodArguments$Builder.)
+                                                   testClass)
+                                                 (.getAfterClassMethods testClass))
+                                               (.getXmlSuite (.getSuite m_testContext)))
+                                             m_parameters)
+                                           invokeInstance))]
+                  (.invokeConfigurations m_configInvoker attributes))))))))
+
+    (method ^:protected indexOf ^int [this ^ITestNGMethod tm ^ITestNGMethod/1 allTestMethods]
+      (loop [^int i 0]
+        (if (< i (alength allTestMethods))
+            (if (identical? (aget allTestMethods i) tm) (return i) (recur (unchecked-inc-int i)))
+            nil))
+      -1)
+
+    (method ^:public getTestResults ^{:tag (List ITestResult)} [this]
+      m_testResults)
+
+    (method ^:public getTasks ^{:tag (List ITestNGMethod)} [this]
+      (let [^{:tag (List ITestNGMethod)} result (Lists/newArrayList)]
+        (for-each [^IMethodInstance m m_methodInstances] (.add result (.getMethod m)))
+        result))
+
+    (method ^:public compareTo ^int [this ^{Nonnull true} ^{:tag (IWorker ITestNGMethod)} other]
+      (if (.isEmpty m_methodInstances)
+          0
+          (let [^{:tag (List ITestNGMethod)} otherTasks (.getTasks other)]
+            (if (.isEmpty otherTasks)
+                0
+                (TestMethodComparator/compareStatic
+                  (.getMethod (cast IMethodInstance (.get m_methodInstances 0)))
+                  (cast ITestNGMethod (.get otherTasks 0)))))))
+
+    (method ^:public getPriority ^int [this]
+      (if (> (.size m_methodInstances) 0)
+          (.getPriority (.getMethod (cast IMethodInstance (.get m_methodInstances 0))))
+          0))
+
+    (method ^:public getCurrentThreadId ^long [this] currentThreadId)
+
+    (method ^:public setThreadIdToRunOn ^void [this ^long threadIdToRunOn]
+      (set! (.-threadIdToRunOn this) threadIdToRunOn))
+
+    (method ^:public completed ^boolean [this] (.-completed this)))
+
+  (defclass SingleTestMethodWorker
+    :extends TestMethodWorker
+
+    (field ^:private ^:static ^:final ^ConfigurationGroupMethods EMPTY_GROUP_METHODS
+      (ConfigurationGroupMethods. (new ITestNGMethod/1 0) (^:diamond HashMap.) (^:diamond HashMap.)))
+
+    (constructor ^:public [this ^TestInvoker testInvoker ^ConfigInvoker configInvoker
+                           ^IMethodInstance testMethod ^{:tag (Map String String)} parameters
+                           ^ITestContext testContext ^{:tag (List IClassListener)} listeners]
+      (super. testInvoker
+              configInvoker
+              (Collections/singletonList testMethod)
+              parameters
+              EMPTY_GROUP_METHODS
+              nil
+              testContext
+              listeners))))

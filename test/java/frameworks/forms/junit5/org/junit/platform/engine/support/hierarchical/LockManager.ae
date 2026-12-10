@@ -1,0 +1,91 @@
+;; Converted from junit-platform-engine-1.13.4-sources.jar!org/junit/platform/engine/support/hierarchical/LockManager.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.engine.support.hierarchical)
+
+(import '(java.util Collection Collections LinkedHashMap List Map)
+        '(java.util.concurrent ConcurrentHashMap)
+        '(java.util.concurrent.locks Lock ReadWriteLock ReentrantReadWriteLock)
+        '(java.util.function Function Supplier)
+        '(java.util.stream Collectors)
+        '(org.junit.platform.commons.util CollectionUtils))
+
+(defclass LockManager
+  (field ^:private ^:final ^{:tag (Map String ReadWriteLock)} locksByKey
+    (^:diamond ConcurrentHashMap.))
+
+  (field ^:private ^:final ^SingleLock globalReadLock)
+
+  (field ^:private ^:final ^SingleLock globalReadWriteLock)
+
+  (constructor ^:public [this]
+    (set! globalReadLock
+          (SingleLock. ExclusiveResource/GLOBAL_READ (.toLock this ExclusiveResource/GLOBAL_READ)))
+    (set! globalReadWriteLock
+          (SingleLock. ExclusiveResource/GLOBAL_READ_WRITE
+                       (.toLock this ExclusiveResource/GLOBAL_READ_WRITE))))
+
+  (method getLockForResources ^ResourceLock [this ^{:tag (Collection ExclusiveResource)} resources]
+    (.toResourceLock this (.toDistinctSortedResources this resources)))
+
+  (method getLockForResource ^ResourceLock [this ^ExclusiveResource resource]
+    (.toResourceLock this (Collections/singletonList resource)))
+
+  (method ^:private toDistinctSortedResources ^{:tag (List ExclusiveResource)} [this
+                                                                                ^{:tag (Collection ExclusiveResource)} resources]
+    (cond
+      (.isEmpty resources) (Collections/emptyList)
+      (== (.size resources) 1)
+        (Collections/singletonList
+          (cast ExclusiveResource (CollectionUtils/getOnlyElement resources)))
+      :else
+        (let [^{:tag (Map String (List ExclusiveResource))} resourcesByKey (cast
+                                                                             Map
+                                                                             (.collect
+                                                                               (.distinct
+                                                                                 (.sorted
+                                                                                   (.stream
+                                                                                     resources)
+                                                                                   ExclusiveResource/COMPARATOR))
+                                                                               (Collectors/groupingBy
+                                                                                 (method-ref
+                                                                                   Function
+                                                                                   ^String [ExclusiveResource]
+                                                                                   ExclusiveResource/.getKey)
+                                                                                 (method-ref
+                                                                                   Supplier
+                                                                                   ^LinkedHashMap []
+                                                                                   LinkedHashMap/new)
+                                                                                 (Collectors/toList))))]
+          (cast List
+                (.collect (.map (.stream (.values resourcesByKey))
+                                (lambda Function ^ExclusiveResource [^List resourcesWithSameKey]
+                                  (cast ExclusiveResource (.get resourcesWithSameKey 0))))
+                          (CollectionUtils/toUnmodifiableList))))))
+
+  (method ^:private toResourceLock ^ResourceLock [this ^{:tag (List ExclusiveResource)} resources]
+    (switch (.size resources)
+      0 NopLock/INSTANCE
+      1 (.toSingleLock this (cast ExclusiveResource (CollectionUtils/getOnlyElement resources)))
+      (CompositeLock. resources (.toLocks this resources))))
+
+  (method ^:private toSingleLock ^SingleLock [this ^ExclusiveResource resource]
+    (cond
+      (.equals ExclusiveResource/GLOBAL_READ resource) globalReadLock
+      (.equals ExclusiveResource/GLOBAL_READ_WRITE resource) globalReadWriteLock
+      :else (SingleLock. resource (.toLock this resource))))
+
+  (method ^:private toLocks ^{:tag (List Lock)} [this ^{:tag (List ExclusiveResource)} resources]
+    (cast List
+          (.collect (.map (.stream resources)
+                          (method-ref Function ^Lock [ExclusiveResource] this LockManager/.toLock))
+                    (CollectionUtils/toUnmodifiableList))))
+
+  (method ^:private toLock ^Lock [this ^ExclusiveResource resource]
+    (let [lock (cast ReadWriteLock
+                     (.computeIfAbsent (.-locksByKey this)
+                                       (.getKey resource)
+                                       (lambda Function ^ReadWriteLock [^String key]
+                                         (ReentrantReadWriteLock.))))]
+      (if (identical? (.getLockMode resource) ExclusiveResource$LockMode/READ)
+          (.readLock lock)
+          (.writeLock lock)))))

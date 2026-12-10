@@ -1,0 +1,493 @@
+;; Converted from junit-jupiter-engine-5.13.4-sources.jar!org/junit/jupiter/engine/discovery/ClassSelectorResolver.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.engine.discovery)
+
+(import '(java.lang.reflect Method)
+        '(java.util ArrayList Collections LinkedHashSet List Optional Set)
+        '(java.util.function BiFunction Function Predicate Supplier)
+        '(java.util.stream Collectors Stream)
+        '(org.junit.jupiter.api.extension ClassTemplateInvocationContext)
+        '(org.junit.jupiter.engine.config JupiterConfiguration)
+        '(org.junit.jupiter.engine.descriptor ClassBasedTestDescriptor
+                                              ClassTemplateInvocationTestDescriptor
+                                              ClassTemplateTestDescriptor
+                                              ClassTestDescriptor
+                                              Filterable
+                                              NestedClassTestDescriptor
+                                              TestClassAware)
+        '(org.junit.jupiter.engine.discovery.predicates
+           TestClassPredicates
+           TestClassPredicates$NestedClassInvalidityReason)
+        '(org.junit.platform.commons.support HierarchyTraversalMode ReflectionSupport)
+        '(org.junit.platform.commons.util FunctionUtils
+                                          ReflectionUtils
+                                          ReflectionUtils$CycleErrorHandling)
+        '(org.junit.platform.engine DiscoveryIssue
+                                    DiscoveryIssue$Severity
+                                    DiscoverySelector
+                                    TestDescriptor
+                                    TestSource
+                                    UniqueId
+                                    UniqueId$Segment)
+        '(org.junit.platform.engine.discovery ClassSelector
+                                              DiscoverySelectors
+                                              IterationSelector
+                                              NestedClassSelector
+                                              UniqueIdSelector)
+        '(org.junit.platform.engine.support.descriptor ClassSource)
+        '(org.junit.platform.engine.support.discovery
+           DiscoveryIssueReporter
+           SelectorResolver
+           SelectorResolver$Context
+           SelectorResolver$Match
+           SelectorResolver$Resolution))
+
+(defclass ClassSelectorResolver
+  :implements [SelectorResolver]
+
+  (field ^:private ^:final ^{:tag (Predicate String)} classNameFilter)
+
+  (field ^:private ^:final ^JupiterConfiguration configuration)
+
+  (field ^:private ^:final ^TestClassPredicates predicates)
+
+  (field ^:private ^:final ^DiscoveryIssueReporter issueReporter)
+
+  (constructor [this ^{:tag (Predicate String)} classNameFilter ^JupiterConfiguration configuration
+                ^DiscoveryIssueReporter issueReporter]
+    (set! (.-classNameFilter this) classNameFilter)
+    (set! (.-configuration this) configuration)
+    (set! (.-predicates this) (TestClassPredicates. issueReporter))
+    (set! (.-issueReporter this) issueReporter))
+
+  (method ^:public resolve ^SelectorResolver$Resolution [this ^ClassSelector selector
+                                                         ^SelectorResolver$Context context]
+    (let [^{:tag (Class ?)} testClass (.getJavaClass selector)]
+      (if (.test (.-isAnnotatedWithNested (.-predicates this)) testClass)
+          (let [invalidityReason (.validateNestedTestClass (.-predicates this) testClass)]
+            (cond
+              (nil? invalidityReason)
+                (.toResolution this
+                               (.addToParent context
+                                             (lambda Supplier ^DiscoverySelector []
+                                               (DiscoverySelectors/selectClass
+                                                 (.getEnclosingClass testClass)))
+                                             (lambda Function ^Optional [^TestDescriptor parent]
+                                               (Optional/of
+                                                 (.newMemberClassTestDescriptor
+                                                   this
+                                                   parent
+                                                   testClass)))))
+              (identical? invalidityReason
+                          TestClassPredicates$NestedClassInvalidityReason/NOT_INNER)
+                (.resolveStandaloneTestClass this context testClass)
+              :else (SelectorResolver$Resolution/unresolved)))
+          (.resolveStandaloneTestClass this context testClass))))
+
+  (method ^:private resolveStandaloneTestClass ^SelectorResolver$Resolution [this
+                                                                             ^SelectorResolver$Context context
+                                                                             ^{:tag (Class ?)} testClass]
+    (if (.isAcceptedStandaloneTestClass this testClass)
+        (.toResolution
+          this
+          (.addToParent context
+                        (lambda Function ^Optional [^TestDescriptor parent]
+                          (Optional/of (.newStandaloneClassTestDescriptor this parent testClass)))))
+        (SelectorResolver$Resolution/unresolved)))
+
+  (method ^:private isAcceptedStandaloneTestClass ^boolean [this ^{:tag (Class ?)} testClass]
+    (and (and (.test (.-classNameFilter this) (.getName testClass))
+              (.looksLikeIntendedTestClass (.-predicates this) testClass))
+         (.isValidStandaloneTestClass (.-predicates this) testClass)))
+
+  (method ^:public resolve ^SelectorResolver$Resolution [this ^NestedClassSelector selector
+                                                         ^SelectorResolver$Context context]
+    (let [^{:tag (Class ?)} nestedClass (.getNestedClass selector)]
+      (cond
+        (.test (.-isAnnotatedWithNested (.-predicates this)) nestedClass)
+          (when (.isValidNestedTestClass (.-predicates this) nestedClass)
+            (return
+              (.toResolution this
+                             (.addToParent context
+                                           (lambda Supplier ^DiscoverySelector []
+                                             (.selectClass this (.getEnclosingClasses selector)))
+                                           (lambda Function ^Optional [^TestDescriptor parent]
+                                             (Optional/of
+                                               (.newMemberClassTestDescriptor
+                                                 this
+                                                 parent
+                                                 nestedClass)))))))
+        (and (and (ReflectionUtils/isInnerClass nestedClass)
+                  (ReflectionUtils/isNotAbstract nestedClass))
+             (.looksLikeIntendedTestClass predicates nestedClass))
+          (let [message (String/format
+                          "Inner class '%s' looks like it was intended to be a test class but will not be executed. It must be static or annotated with @Nested."
+                          (new Object/1 [(.getName nestedClass)]))]
+            (.reportIssue issueReporter
+                          (.source (DiscoveryIssue/builder DiscoveryIssue$Severity/WARNING message)
+                                   (ClassSource/from nestedClass)))))
+      (SelectorResolver$Resolution/unresolved)))
+
+  (method ^:public resolve ^SelectorResolver$Resolution [this ^UniqueIdSelector selector
+                                                         ^SelectorResolver$Context context]
+    (let [uniqueId (.getUniqueId selector)
+          lastSegment (.getLastSegment uniqueId)]
+      (cond
+        (.equals ClassTestDescriptor/SEGMENT_TYPE (.getType lastSegment))
+          (.resolveStandaloneClassUniqueId this
+                                           context
+                                           lastSegment
+                                           (lambda Predicate ^boolean [^Class __] true)
+                                           (method-ref
+                                             BiFunction
+                                             ^ClassBasedTestDescriptor [TestDescriptor Class]
+                                             this
+                                             ClassSelectorResolver/.newClassTestDescriptor))
+        (.equals ClassTemplateTestDescriptor/STANDALONE_CLASS_SEGMENT_TYPE (.getType lastSegment))
+          (.resolveStandaloneClassUniqueId this
+                                           context
+                                           lastSegment
+                                           (.-isAnnotatedWithClassTemplate (.-predicates this))
+                                           (method-ref
+                                             BiFunction
+                                             ^ClassBasedTestDescriptor [TestDescriptor Class]
+                                             this
+                                             ClassSelectorResolver/.newClassTemplateTestDescriptor))
+        (.equals NestedClassTestDescriptor/SEGMENT_TYPE (.getType lastSegment))
+          (.resolveNestedClassUniqueId this
+                                       context
+                                       uniqueId
+                                       (lambda Predicate ^boolean [^Class __] true)
+                                       (method-ref
+                                         BiFunction
+                                         ^ClassBasedTestDescriptor [TestDescriptor Class]
+                                         this
+                                         ClassSelectorResolver/.newNestedClassTestDescriptor))
+        (.equals ClassTemplateTestDescriptor/NESTED_CLASS_SEGMENT_TYPE (.getType lastSegment))
+          (.resolveNestedClassUniqueId
+            this
+            context
+            uniqueId
+            (.-isAnnotatedWithClassTemplate (.-predicates this))
+            (method-ref BiFunction
+                        ^ClassBasedTestDescriptor [TestDescriptor Class]
+                        this
+                        ClassSelectorResolver/.newNestedClassTemplateTestDescriptor))
+        (.equals ClassTemplateInvocationTestDescriptor/SEGMENT_TYPE (.getType lastSegment))
+          (let [^{:tag (Optional ClassTemplateInvocationTestDescriptor)} testDescriptor
+                  (.addToParent context
+                                (lambda Supplier ^DiscoverySelector []
+                                  (DiscoverySelectors/selectUniqueId (.removeLastSegment uniqueId)))
+                                (lambda Function ^Optional [^TestDescriptor parent]
+                                  (let [index (Integer/parseInt
+                                                (.substring (.getValue lastSegment) 1))]
+                                    (Optional/of
+                                      (.newDummyClassTemplateInvocationTestDescriptor
+                                        this
+                                        parent
+                                        index)))))]
+            (cast SelectorResolver$Resolution
+                  (.orElse (.map (.toInvocationMatch this testDescriptor)
+                                 (method-ref Function
+                                             ^SelectorResolver$Resolution [SelectorResolver$Match]
+                                             SelectorResolver$Resolution/match))
+                           (SelectorResolver$Resolution/unresolved))))
+        :else (SelectorResolver$Resolution/unresolved))))
+
+  (method ^:public resolve ^SelectorResolver$Resolution [this ^IterationSelector selector
+                                                         ^SelectorResolver$Context context]
+    (let [parentSelector (.getParentSelector selector)]
+      (cond
+        (and (instance? ClassSelector parentSelector)
+             (.test (.-isAnnotatedWithClassTemplate (.-predicates this))
+                    (.getJavaClass (cast ClassSelector parentSelector))))
+          (.resolveIterations this selector context)
+        (and (instance? NestedClassSelector parentSelector)
+             (.test (.-isAnnotatedWithClassTemplate (.-predicates this))
+                    (.getNestedClass (cast NestedClassSelector parentSelector))))
+          (.resolveIterations this selector context)
+        :else (SelectorResolver$Resolution/unresolved))))
+
+  (method ^:private resolveIterations ^SelectorResolver$Resolution [this ^IterationSelector selector
+                                                                    ^SelectorResolver$Context context]
+    (let [parentSelector (.getParentSelector selector)
+          ^{:tag (Set SelectorResolver$Match)} matches (cast
+                                                         Set
+                                                         (.collect
+                                                           (.map
+                                                             (.filter
+                                                               (.map
+                                                                 (.map
+                                                                   (.stream
+                                                                     (.getIterationIndices selector))
+                                                                   (lambda Function ^Optional [^Integer index]
+                                                                     (.addToParent
+                                                                       context
+                                                                       (lambda Supplier ^DiscoverySelector []
+                                                                         parentSelector)
+                                                                       (lambda Function ^Optional [^TestDescriptor parent]
+                                                                         (Optional/of
+                                                                           (.newDummyClassTemplateInvocationTestDescriptor
+                                                                             this
+                                                                             parent
+                                                                             (unchecked-add-int
+                                                                               index
+                                                                               1)))))))
+                                                                 (method-ref
+                                                                   Function
+                                                                   ^Optional [Optional]
+                                                                   this
+                                                                   ClassSelectorResolver/.toInvocationMatch))
+                                                               (method-ref
+                                                                 Predicate
+                                                                 [Optional]
+                                                                 Optional/.isPresent))
+                                                             (method-ref
+                                                               Function
+                                                               ^SelectorResolver$Match [Optional]
+                                                               Optional/.get))
+                                                           (Collectors/toSet)))]
+      (if (.isEmpty matches)
+          (SelectorResolver$Resolution/unresolved)
+          (SelectorResolver$Resolution/matches matches))))
+
+  (method ^:private resolveStandaloneClassUniqueId ^SelectorResolver$Resolution [this
+                                                                                 ^SelectorResolver$Context context
+                                                                                 ^UniqueId$Segment lastSegment
+                                                                                 ^{:tag (Predicate (? super (Class ?)))} condition
+                                                                                 ^{:tag (BiFunction TestDescriptor (Class ?) ClassBasedTestDescriptor)} factory]
+    (let [className (.getValue lastSegment)]
+      (cast SelectorResolver$Resolution
+            (.orElse (.map (.filter (.filter (.toOptional
+                                               (ReflectionSupport/tryToLoadClass className))
+                                             (method-ref
+                                               Predicate
+                                               [Class]
+                                               (.-predicates this)
+                                               TestClassPredicates/.isValidStandaloneTestClass))
+                                    condition)
+                           (lambda Function ^SelectorResolver$Resolution [^Class testClass]
+                             (.toResolution this
+                                            (.addToParent
+                                              context
+                                              (lambda Function ^Optional [^TestDescriptor parent]
+                                                (Optional/of
+                                                  (cast
+                                                    ClassBasedTestDescriptor
+                                                    (.apply factory parent testClass))))))))
+                     (SelectorResolver$Resolution/unresolved)))))
+
+  (method ^:private resolveNestedClassUniqueId ^SelectorResolver$Resolution [this
+                                                                             ^SelectorResolver$Context context
+                                                                             ^UniqueId uniqueId
+                                                                             ^{:tag (Predicate (? super (Class ?)))} condition
+                                                                             ^{:tag (BiFunction TestDescriptor (Class ?) ClassBasedTestDescriptor)} factory]
+    (let [simpleClassName (.getValue (.getLastSegment uniqueId))]
+      (.toResolution
+        this
+        (.addToParent context
+                      (lambda Supplier ^DiscoverySelector []
+                        (DiscoverySelectors/selectUniqueId (.removeLastSegment uniqueId)))
+                      (lambda Function ^Optional [^TestDescriptor parent]
+                        (let [^{:tag (Class ?)} parentTestClass (.getTestClass
+                                                                  (cast TestClassAware parent))]
+                          (.map
+                            (.filter (.findFirst
+                                       (.stream (ReflectionSupport/findNestedClasses
+                                                  parentTestClass
+                                                  (.and
+                                                    (.-isAnnotatedWithNestedAndValid
+                                                      (.-predicates this))
+                                                    (FunctionUtils/where
+                                                      (method-ref
+                                                        Function
+                                                        ^String [Class]
+                                                        Class/.getSimpleName)
+                                                      (Predicate/isEqual simpleClassName))))))
+                                     condition)
+                            (lambda Function ^ClassBasedTestDescriptor [^Class testClass]
+                              (cast ClassBasedTestDescriptor (.apply factory parent testClass))))))))))
+
+  (method ^:private newDummyClassTemplateInvocationTestDescriptor ^ClassTemplateInvocationTestDescriptor [this
+                                                                                                          ^TestDescriptor parent
+                                                                                                          ^int index]
+    (let [uniqueId (.append (.getUniqueId parent)
+                            ClassTemplateInvocationTestDescriptor/SEGMENT_TYPE
+                            (java-str "#" index))]
+      (ClassTemplateInvocationTestDescriptor. uniqueId
+                                              (cast ClassTemplateTestDescriptor parent)
+                                              DummyClassTemplateInvocationContext/INSTANCE
+                                              index
+                                              (cast TestSource (.orElse (.getSource parent) nil))
+                                              configuration)))
+
+  (method ^:private newStandaloneClassTestDescriptor ^ClassBasedTestDescriptor [this
+                                                                                ^TestDescriptor parent
+                                                                                ^{:tag (Class ?)} testClass]
+    (if (.test (.-isAnnotatedWithClassTemplate (.-predicates this)) testClass)
+        ^ClassBasedTestDescriptor (.newClassTemplateTestDescriptor this parent testClass)
+        ^ClassBasedTestDescriptor (.newClassTestDescriptor this parent testClass)))
+
+  (method ^:private newClassTemplateTestDescriptor ^ClassTemplateTestDescriptor [this
+                                                                                 ^TestDescriptor parent
+                                                                                 ^{:tag (Class ?)} testClass]
+    (.newClassTemplateTestDescriptor this
+                                     parent
+                                     ClassTemplateTestDescriptor/STANDALONE_CLASS_SEGMENT_TYPE
+                                     (.newClassTestDescriptor this parent testClass)))
+
+  (method ^:private newClassTestDescriptor ^ClassTestDescriptor [this ^TestDescriptor parent
+                                                                 ^{:tag (Class ?)} testClass]
+    (ClassTestDescriptor.
+      (.append (.getUniqueId parent) ClassTestDescriptor/SEGMENT_TYPE (.getName testClass))
+      testClass
+      configuration))
+
+  (method ^:private newMemberClassTestDescriptor ^ClassBasedTestDescriptor [this
+                                                                            ^TestDescriptor parent
+                                                                            ^{:tag (Class ?)} testClass]
+    (if (.test (.-isAnnotatedWithClassTemplate (.-predicates this)) testClass)
+        ^ClassBasedTestDescriptor (.newNestedClassTemplateTestDescriptor this parent testClass)
+        ^ClassBasedTestDescriptor (.newNestedClassTestDescriptor this parent testClass)))
+
+  (method ^:private newNestedClassTemplateTestDescriptor ^ClassTemplateTestDescriptor [this
+                                                                                       ^TestDescriptor parent
+                                                                                       ^{:tag (Class ?)} testClass]
+    (.newClassTemplateTestDescriptor this
+                                     parent
+                                     ClassTemplateTestDescriptor/NESTED_CLASS_SEGMENT_TYPE
+                                     (.newNestedClassTestDescriptor this parent testClass)))
+
+  (method ^:private newNestedClassTestDescriptor ^NestedClassTestDescriptor [this
+                                                                             ^TestDescriptor parent
+                                                                             ^{:tag (Class ?)} testClass]
+    (let [uniqueId (.append (.getUniqueId parent)
+                            NestedClassTestDescriptor/SEGMENT_TYPE
+                            (.getSimpleName testClass))]
+      (NestedClassTestDescriptor. uniqueId
+                                  testClass
+                                  (lambda Supplier ^List []
+                                    (NestedClassTestDescriptor/getEnclosingTestClasses parent))
+                                  configuration)))
+
+  (method ^:private newClassTemplateTestDescriptor ^ClassTemplateTestDescriptor [this
+                                                                                 ^TestDescriptor parent
+                                                                                 ^String segmentType
+                                                                                 ^ClassBasedTestDescriptor delegate]
+    (.setParent delegate parent)
+    (let [segmentValue (.getValue (.getLastSegment (.getUniqueId delegate)))
+          uniqueId (.append (.getUniqueId parent) segmentType segmentValue)]
+      (ClassTemplateTestDescriptor. uniqueId delegate)))
+
+  (method ^:private toInvocationMatch ^{:tag (Optional SelectorResolver$Match)} [this
+                                                                                 ^{:tag (Optional ClassTemplateInvocationTestDescriptor)} testDescriptor]
+    (.map testDescriptor
+          (lambda Function ^SelectorResolver$Match [^ClassTemplateInvocationTestDescriptor it]
+            (SelectorResolver$Match/exact it
+                                          (.expansionCallback
+                                            this
+                                            it
+                                            (lambda Supplier ^List []
+                                              (cast
+                                                List
+                                                (.orElse
+                                                  (.map
+                                                    (.getParent it)
+                                                    (lambda Function ^List [^TestDescriptor parent]
+                                                      (ClassSelectorResolver/getTestClasses
+                                                        (cast TestClassAware parent))))
+                                                  (Collections/emptyList)))))))))
+
+  (method ^:private toResolution ^SelectorResolver$Resolution [this
+                                                               ^{:tag (Optional (? extends ClassBasedTestDescriptor))} testDescriptor]
+    (cast SelectorResolver$Resolution
+          (.orElse (.map
+                     testDescriptor
+                     (lambda Function ^SelectorResolver$Resolution [^ClassBasedTestDescriptor it]
+                       (SelectorResolver$Resolution/match
+                         (SelectorResolver$Match/exact it (.expansionCallback this it)))))
+                   (SelectorResolver$Resolution/unresolved))))
+
+  (method ^:private expansionCallback ^{:tag (Supplier (Set (? extends DiscoverySelector)))} [this
+                                                                                              ^ClassBasedTestDescriptor testDescriptor]
+    (.expansionCallback this
+                        testDescriptor
+                        (lambda Supplier ^List []
+                          (ClassSelectorResolver/getTestClasses testDescriptor))))
+
+  (method ^:private ^:static getTestClasses ^{:tag (List (Class ?))} [^TestClassAware testDescriptor]
+    (let [^{:tag (List (Class ?))} testClasses (^:diamond ArrayList.
+                                                 (.getEnclosingTestClasses testDescriptor))]
+      (.add testClasses (.getTestClass testDescriptor))
+      testClasses))
+
+  (method ^:private expansionCallback ^{:tag (Supplier (Set (? extends DiscoverySelector)))} [this
+                                                                                              ^TestDescriptor testDescriptor
+                                                                                              ^{:tag (Supplier (List (Class ?)))} testClassesSupplier]
+    (lambda Supplier ^Set []
+      (when (instance? Filterable testDescriptor)
+        (let [filterable (cast Filterable testDescriptor)]
+          (.allowAll (.getDynamicDescendantFilter filterable))))
+      (let [^{:tag (List (Class ?))} testClasses (cast List (.get testClassesSupplier))
+            ^{:tag (Class ?)} testClass (cast Class
+                                              (.get
+                                                testClasses
+                                                (unchecked-subtract-int (.size testClasses) 1)))
+            ^{:tag (Stream DiscoverySelector)} methods (.map
+                                                         (.stream
+                                                           (ReflectionSupport/findMethods
+                                                             testClass
+                                                             (.-isTestOrTestFactoryOrTestTemplateMethod
+                                                               (.-predicates this))
+                                                             HierarchyTraversalMode/TOP_DOWN))
+                                                         (lambda Function ^DiscoverySelector [^Method method]
+                                                           (.selectMethod this testClasses method)))
+            ^{:tag (Stream (Class ?))} annotatedNestedClasses (ReflectionUtils/streamNestedClasses
+                                                                testClass
+                                                                (.-isAnnotatedWithNested
+                                                                  (.-predicates this)))
+            ^{:tag (Stream (Class ?))} notAnnotatedInnerClasses (ReflectionUtils/streamNestedClasses
+                                                                  testClass
+                                                                  (.and
+                                                                    (.negate
+                                                                      (.-isAnnotatedWithNested
+                                                                        (.-predicates this)))
+                                                                    (method-ref
+                                                                      Predicate
+                                                                      [Class]
+                                                                      ReflectionUtils/isInnerClass))
+                                                                  ReflectionUtils$CycleErrorHandling/ABORT_VISIT)
+            ^{:tag (Stream NestedClassSelector)} nestedClasses (.map
+                                                                 (Stream/concat
+                                                                   annotatedNestedClasses
+                                                                   notAnnotatedInnerClasses)
+                                                                 (lambda Function ^NestedClassSelector [^Class nestedClass]
+                                                                   (DiscoverySelectors/selectNestedClass
+                                                                     testClasses
+                                                                     nestedClass)))]
+        (cast Set
+              (.collect (Stream/concat methods nestedClasses)
+                        (Collectors/toCollection (method-ref Supplier ^Set [] LinkedHashSet/new)))))))
+
+  (method ^:private selectClass ^DiscoverySelector [this ^{:tag (List (Class ?))} classes]
+    (if (== (.size classes) 1)
+        (DiscoverySelectors/selectClass (cast Class (.get classes 0)))
+        (let [lastIndex (unchecked-subtract-int (.size classes) 1)]
+          (DiscoverySelectors/selectNestedClass (.subList classes 0 lastIndex)
+                                                (cast Class (.get classes lastIndex))))))
+
+  (method ^:private selectMethod ^DiscoverySelector [this ^{:tag (List (Class ?))} classes
+                                                     ^Method method]
+    (if (== (.size classes) 1)
+        (DiscoverySelectors/selectMethod (cast Class (.get classes 0)) method)
+        (let [lastIndex (unchecked-subtract-int (.size classes) 1)]
+          (DiscoverySelectors/selectNestedMethod
+            (.subList classes 0 lastIndex)
+            (cast Class (.get classes lastIndex))
+            method))))
+
+  (defclass ^:static DummyClassTemplateInvocationContext
+    :implements [ClassTemplateInvocationContext]
+
+    (field ^:private ^:static ^:final ^DummyClassTemplateInvocationContext INSTANCE
+      (DummyClassTemplateInvocationContext.))))
