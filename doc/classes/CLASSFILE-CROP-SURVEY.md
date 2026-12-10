@@ -1134,7 +1134,7 @@ receiver checkcast's host takes is one); `191ae16ed` jsr and ret under type chec
 Returning with a monitor held stays as built (fixture monitor-held, `:unspecified`): JVMS 2.11.10 makes structured locking
 optional; HotSpot's IllegalMonitorStateException at the return would need each frame's count of monitors entered, kept on every
 monitorenter and monitorexit and checked at every return and unwind: not cheap enough for this batch, a note. The record's
-corpus `b2j` (`test/jvm/eval_b2j.ae`): each fixture judged by expected.edn's JVMS expectation, never its `:loader-differs`,
+corpus `b2j` (`test/jvm/eval_fixtures_b2j.ae`): each fixture judged by expected.edn's JVMS expectation, never its `:loader-differs`,
 with negative controls (18); 20 of 24 pass on mac/next's executable, the 4 the batch's (`:batch-unbuilt`).
 
 With them the batch moves `gate_key` to `a3ebf456a8dc...` (`a3ebf456a8dccbcb3e5e5048ea7d794a520de4327e59f250eec4296b4a1ef7e3`), and with the JVMS facts to `e1b2f8d66f4e...` (`e1b2f8d66f4e887be05508de4f130a0f348c045847fa1df18af7a63c44ee001b`). Still
