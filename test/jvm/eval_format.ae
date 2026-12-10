@@ -1,0 +1,44 @@
+;; jvmi's format cases made (bin/jvmi check --corpus format; doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV4"): the JVMS-stated
+;; mutants of bin/bytecode-check's 24 class files (arbace.repr.jvm.mutants, JV3's 1,342), written as DIR/CLASS/BASE.class, with
+;; DIR/manifest.tsv a line each: NAME (CLASS/BASE), the name a loader asks for (this_class's of the base, binary form), the
+;; verdict the JVMS states, the checks its class names (comma-separated, - none), and the checker's verdict and message
+;; (arbace.repr.jvm.checks at :load: HotSpot's message, character for character on all 1,114 refused mutants, test/jvm/checks-oracle.edn);
+;; DIR/classpath the bases by their class names (this_class's), the class path their superclasses and interfaces load from.
+;; The loader is then judged by test/jvm/eval_cases.ae on the executable: each mutant defined under that name, its verdict
+;; against the JVMS's (the case), its message against HotSpot's (a sub-level). On the tools' host:
+;;
+;;   EXE test/jvm/eval_format.ae DIR
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.eval-format
+  (:require [arbace.repr.jvm.checks :as c]
+            [arbace.repr.jvm.mutants :as mu]
+            [arbace.string :as str]))
+
+(def classes-dir "test/bytecode/classes")
+
+(defn- read-bytes ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+
+(defn- clean [s] (str/replace (str s) #"[\t\n\r]" " "))
+
+(let [[dir] *command-line-args*
+      bases (vec (for [n (sort (.list (java.io.File. ^String classes-dir))) :when (str/ends-with? n ".class")]
+                   [(subs n 0 (- (count n) 6)) (read-bytes (str classes-dir "/" n))]))
+      names (into {} (for [[n b] bases] [n (mu/this-name b)]))
+      rows (for [[nm ^bytes b cls] (mu/mutants bases)
+                 :let [base (subs nm (inc (.indexOf ^String nm "/")))
+                       asked (names base)
+                       v (c/check b :load asked)
+                       k (mu/by-class cls)
+                       f (java.io.File. (str dir "/" nm ".class"))]]
+             (do (.mkdirs (.getParentFile f))
+                 (java.nio.file.Files/write (.toPath f) b (into-array java.nio.file.OpenOption []))
+                 (str/join "\t" [nm (.replace ^String asked "/" ".") (:verdict k)
+                                 (if (seq (:checks k)) (str/join "," (map name (sort (:checks k)))) "-")
+                                 (:verdict v) (clean (or (:message v) ""))])))]
+  (spit (str dir "/manifest.tsv") (apply str (map #(str % "\n") rows)))
+  ;; the bases by their class names (AA.class is A/A's): the class path a mutant's superclass and interfaces load from
+  (doseq [[n b] bases :let [f (java.io.File. (str dir "/classpath/" (names n) ".class"))]]
+    (.mkdirs (.getParentFile f))
+    (java.nio.file.Files/write (.toPath f) ^bytes b (into-array java.nio.file.OpenOption [])))
+  (println "jvmi: format cases:" (count rows) "mutants in" dir))

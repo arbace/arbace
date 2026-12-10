@@ -1,0 +1,381 @@
+#!/bin/bash
+# jvmi, the JVM .class crop's eval (doc/classes/CLASSFILE-CROP-SURVEY.md §7, JV4, "As built: JV4"): class files run by the
+# executable's own loader, arbace.lang.Bytecode (defined from their bytes through jrt's ClassLoader.defineClass, linked and
+# verified, interpreted: JVS8 (a)), never by a JVM. The runner is arbace.jvm.run (a crop's namespace, evaluated from the
+# checkout on the executable under test: ARBACE_PATH); the judges are each case's own verdict (jtreg's status, the reviewed
+# golden files, a stated output, the verdict the JVMS states) wherever there is one, as bin/java-check's interp level judges
+# the same tests from their Java forms (its judge, judge_own and judge_golden, taken from bin/java-check itself, so the two
+# levels are judged alike). No JVM runs in a check.
+#
+#   bin/jvmi run [-cp CP] [-DNAME=VALUE]... MAIN [ARG...]
+#                         MAIN's main run from the class files of CP (directories and jars, ':'-separated; default .), as
+#                         `java -cp CP MAIN ARG...` runs it
+#   bin/jvmi make java [--list FILE] [--jobs N]
+#                         the corpus java-check: each run test of Java's conformance check (test/java/ref-jdk26.edn's, the
+#                         tests test/java/check-interp.edn records, or FILE's ids) planned by java.check (test/java/check.ae's
+#                         plan: its source set, javac options, main actions and verdict), its sources put in a package of
+#                         their own (package tNNNNN;) and compiled by javac on Arbace (bin/repr-java javac: -nowarn
+#                         -XDsuppressNotes -implicit:none and the test's options, as the JDK's reference runs were compiled,
+#                         record_runs') into .tmp/jvmi/corpora/java/ID, kept by key (the sources, the options, the tool's
+#                         key: ID.key); javac's refusal kept as ID.fail. N processes (default 6)
+#   bin/jvmi check [--corpus C,...] [--list FILE] [--jobs N] [--record] [--save DIR]
+#                         the eval cases (default every corpus): bytecode (bin/bytecode-check's 4 programs and 7 verifier
+#                         cases against their stated results, its 900 mutants by HotSpot's recorded verdicts: 0.5 a case),
+#                         format (the JVMS-stated mutants of arbace.repr.jvm.mutants, 1,342, each defined by the loader and
+#                         judged by the verdict the JVMS states: the loader's own JVMS 4.8 checks; its message against
+#                         HotSpot's, a sub-level reported), java (the corpus java-check's tests, each main action run by
+#                         arbace.jvm.run from the class files and judged by the test's verdict, test/java/verdicts.edn's),
+#                         frozen (the frozen v4 jar's namespaces, test/jvm/corpora.edn's frozen-jar by its pin: each loaded
+#                         from its class files in a process of its own, arbace.jvm.run --child-first --init NS, the jar's
+#                         classes before the executable's but java.* and the runtime's arbace.lang.*, judged by its own
+#                         verdict: its __init's initializer returns and its fns are the class files'; a namespace it requires
+#                         that the executable lacks loaded from the jar first; the jar's files another namespace loads, its
+#                         (in-ns 'OWNER) sources, not cases), b2j (JV8's fixtures, test/jvm/fixtures/b2j/: the shapes javac
+#                         never emits, assembled by fixtures_b2j.ae, run, judged by what expected.edn states the JVMS gives,
+#                         never its :loader-differs: test/jvm/eval_b2j.ae); results in WORK/results.tsv (ID CORPUS RESULT REASON),
+#                         judged by test/jvm/eval.ae against test/jvm/check-eval.edn (--record rewrites the run's corpora's
+#                         rows), every non-pass in a class of test/jvm/divergences-eval.edn, the negative controls failing
+#   bin/jvmi judge RESULTS...
+#                         the judgment alone, of saved results
+#   bin/jvmi subsets [--check]
+#                         the java corpus's nightly subsets (JVS26 (a)), test/jvm/subsets.edn, made by the gate's rule
+#                         (test/jvm/subsets.ae over gate.subsets); --check: compared, exit 1 when it differs
+#   bin/jvmi night whole [--record] | night rotate [K]
+#                         the night's runs of the java corpus (JVS26 (a), the user's ruling of 2026-12-09), on the executable
+#                         under test (JVMI_EXE: the batch's build) under the host's heavy lock (bin/heavy-lock, HEAVY_MEM_GIB
+#                         18: 6 jobs of 3 GiB): whole, once, the corpus made (make java) and every test run, judged against
+#                         the record (--record writes the java corpus's entry: the run that records it); rotate, every night
+#                         after, the subset and slice K of the rest (default the day's: days since the epoch mod 7), judged
+#                         against the record on the tests it ran (eval.ae --partial). Results in WORK/night-*/
+#   bin/jvmi three-ways [RESULTS] [--decompiled DIR]
+#                         the differential (§7.2): each java test's verdict from its class files (RESULTS, default the last
+#                         check's WORK/java.tsv)
+#                         against its Java forms' (Java's interp level, test/java/check-interp.edn) and, given JV5's
+#                         decompiled sources' run results (DIR/results.tsv), the decompiled Java's; the disagreements listed
+#                         and each in a class of test/jvm/divergences-three-ways.edn
+#
+# The executable: JVMI_EXE, else the gate's build at the checkout's key (ARBACE_GATE_EXES/KEY20/amd64/arbace), else
+# target/arbace-go/amd64/arbace. Tests naming javac's API run on javac's tool executable (REPR_JAVA_EXE), as java-check's
+# interp level runs them (F6). Each run under bin/lib/limit.bash's limits (java-check's, test/java/timeouts.txt, twice them:
+# JVS22 (c), JVMI_TMO_SCALE) and a memory cap
+# (ARBACE_MEM_GIB, default 6 here: N jobs hold up to N times it, so a check of the java corpus runs under bin/heavy-lock with
+# HEAVY_MEM_GIB its sum when that passes 8). WORK .tmp/jvmi (JVMI_WORK); the compiled corpus .tmp/jvmi/corpora (JVMI_CORPORA).
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/limit.bash"
+cd "$root"
+work=${JVMI_WORK:-$root/.tmp/jvmi}
+corp=${JVMI_CORPORA:-$root/.tmp/jvmi/corpora}
+export ARBACE_MEM_GIB=${ARBACE_MEM_GIB:-6}
+jdk=${JDK:-/root/jdk26u}
+jdktest=$jdk/test
+timeout=${JVMI_TIMEOUT:-20}
+# JVS22 (c) (the user's ruling of 2026-12-09): the class files interpreted get twice java-check's limits (test_limit's
+# scale; JVMI_TMO_SCALE), what still times out the budget class :interpreted-speed (JVS22 (a))
+tmo_scale=${JVMI_TMO_SCALE:-2}
+fail() { echo "jvmi: $*" >&2; exit 1; }
+
+# bin/java-check's own judges and the helpers they use, taken from it (one judgment for both levels)
+jc_fns() {
+  awk -v names="judge judge_own judge_golden diag_first_diff jtreg_props test_limit test_wall plan_bad first_line root_cause mask_hashes mask_dirs src_of tool_test" '
+    BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    infn { print; if ($0 ~ /^}/) infn = 0; next }
+    match($0, /^[a-z_]+\(\) \{/) { f = substr($0, 1, index($0, "(") - 1)
+      if (f in want) { print; if ($0 !~ /\{[ \t]*$/) next; infn = 1 } }
+    /^(tool_re|cf_re)=/ { print }' "$root/bin/java-check"
+}
+eval "$(jc_fns)"
+
+run_exe() {
+  local g
+  [ -n "${JVMI_EXE:-}" ] && { echo "$JVMI_EXE"; return 0; }
+  g=$(. "$root/bin/lib/gate-cache.bash" && arbace_gate_cache "$root" 2>/dev/null) || g=
+  if [ -n "$g" ] && [ -x "$g/amd64/arbace" ]; then echo "$g/amd64/arbace"; return 0; fi
+  [ -x "$root/target/arbace-go/amd64/arbace" ] && { echo "$root/target/arbace-go/amd64/arbace"; return 0; }
+  fail "no executable (JVMI_EXE, the gate's build at the checkout's key, or bin/arbace-go --build)"
+}
+tool_exe() {
+  . "$root/bin/lib/host.bash"
+  local e=${REPR_JAVA_EXE:-$root/target/arbace-go/$(arbace_host_arch)/arbace-javac}
+  [ -x "$e" ] && echo "$e"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# the java corpus
+
+java_ids() { # the tests of the corpus: FILE's ids, else check-interp.edn's
+  if [ -n "${1:-}" ]; then grep -v '^#' "$1" | awk '{print $1}' | grep .
+  else sed -n 's/^ \["\(t[0-9]*\)" .*/\1/p' "$root/test/java/check-interp.edn"; fi
+}
+
+plan_java() { # LIST-FILE: WORK/plan/run/ID/plan.tsv for its ids
+  local ids=$work/plan/ids.txt
+  rm -rf "$work/plan"; mkdir -p "$work/plan"
+  java_ids "${1:-}" > "$ids"
+  arbace_tool -p "$root/test" -m java.check plan "$root/test/java/ref-jdk26.edn" "$work/plan" --list "$ids" >&2
+}
+
+# compile_one ID: the test's class files into $corp/java/ID (by key)
+compile_one() {
+  local id=$1 p=$work/plan/run/$1 d dir k rel dst pre key out=$corp/java/$1 st=0 opts=() files=()
+  [ -f "$p/plan.tsv" ] || { echo "jvmi make: $id: no plan" >&2; return 0; }
+  dir=$(awk -F'\t' '$1=="dir"{print $2}' "$p/plan.tsv")
+  [ "$(awk -F'\t' '$1=="root"{print $2}' "$p/plan.tsv")" = checkout ] && d=$root/$dir || d=$jdktest/$dir
+  rm -rf "$p/src"; mkdir -p "$p/src"
+  while IFS=$'\t' read -r k rel dst pre; do
+    case $k in
+      javac) opts+=("$rel") ;;
+      file) mkdir -p "$(dirname "$p/src/$dst")"; { printf '%s' "$pre"; cat "$(src_of "$d" "$rel")"; } > "$p/src/$dst"; files+=("$dst") ;;
+    esac
+  done < "$p/plan.tsv"
+  key=$( { echo "-nowarn -XDsuppressNotes -implicit:none"; printf '%s\n' ${opts[@]+"${opts[@]}"}; cat "$javac_key";
+           (cd "$p/src" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum); } | sha256sum | cut -c1-64)
+  if [ -f "$out.key" ] && [ "$(cat "$out.key")" = "$key" ]; then return 0; fi
+  rm -rf "$out" "$out.fail" "$out.key"; mkdir -p "$out"
+  (cd "$p/src" && "$root/bin/repr-java" javac -nowarn -XDsuppressNotes -implicit:none -d "$out" ${opts[@]+"${opts[@]}"} "${files[@]}") > "$p/javac.log" 2>&1 || st=$?
+  if [ "$st" != 0 ]; then
+    grep -m1 -E 'error|release|Exception' "$p/javac.log" | tr '\t' ' ' | cut -c1-300 > "$out.fail"
+    [ -s "$out.fail" ] || echo "status $st" > "$out.fail"
+  fi
+  echo "$key" > "$out.key"
+}
+
+make_java() {
+  local list="" jobs=6 tool
+  while [ $# -gt 0 ]; do case $1 in --list) list=$2; shift 2 ;; --jobs) jobs=$2; shift 2 ;; *) fail "make java: $1?" ;; esac; done
+  tool=$(tool_exe) || fail "no javac tool executable (REPR_JAVA_EXE)"
+  [ -f "$tool.key" ] || fail "no key beside $tool"
+  export REPR_JAVA_EXE=$tool javac_key=$tool.key
+  git -C "$jdk" rev-parse HEAD | grep -qf - "$root/jdk/javac/platform.sha256" || fail "$jdk is not at the platform's pin"
+  plan_java "$list"
+  export -f compile_one src_of; export root work corp jdktest
+  local t0=$SECONDS
+  xargs -a "$work/plan/run.list" -P "$jobs" -I{} bash -c 'compile_one "$1"' _ {}
+  echo "jvmi make java: $(wc -l < "$work/plan/run.list") tests, $(ls "$corp/java"/*.fail 2>/dev/null | wc -l) javac refused, $((SECONDS - t0)) s; $corp/java"
+}
+
+# run_java ID: the test's main actions from its class files, judged as java-check's interp level judges them: ID java RESULT REASON
+run_java() {
+  local id=$1 p=$work/plan/run/$1 cls=$corp/java/$1 dir d exe=$rexe res="" i st w tmp lim n tmo vk gold pl nrun=0 why st0="" res0=""
+  local -a x props=() pa=() tprops=()
+  if why=$(plan_bad "$p"); then printf '%s\tjava\terror\t%s\n' "$id" "$why"; return 0; fi
+  [ -f "$cls.key" ] || { printf '%s\tjava\terror\tnot made (bin/jvmi make java)\n' "$id"; return 0; }
+  [ ! -f "$cls.fail" ] || { printf '%s\tjava\tunbuilt\tjavac on Arbace: %s\n' "$id" "$(cat "$cls.fail")"; return 0; }
+  dir=$(awk -F'\t' '$1=="dir"{print $2}' "$p/plan.tsv")
+  local tbase=$jdktest
+  if [ "$(awk -F'\t' '$1=="root"{print $2}' "$p/plan.tsv")" = checkout ]; then d=$root/$dir tbase=$root; else d=$jdktest/$dir; fi
+  dir=$d
+  # F6: a tool test on javac's tool, its system compiler against the platform
+  local props0=()
+  if [ -n "${texe:-}" ] && tool_test; then exe=$texe props0=(-Djdk.internal.jrt.javac.platform="$tplatform"); fi
+  vk=$(awk -F'\t' '$1 == "verdict" { print $2; exit }' "$p/plan.tsv")
+  gold=$(awk -F'\t' '$1 == "golden" { print $2; exit }' "$p/plan.tsv")
+  w=$work/w/$id tmp=$work/tmp/$id
+  local tname; tname=$(awk -F'\t' '$1 == "test" { print $2; exit }' "$p/plan.tsv")
+  tmo=$(test_limit "$tname")
+  local lcmd=(limited); test_wall "$tname" && lcmd=(limited_cpu unlimited)
+  mapfile -t tprops <<< "$(jtreg_props "$work/no-jdk" "$tbase" "$tname" "$cls")"
+  while [ -z "$res" ] && IFS=$'\t' read -r -a x; do
+    [ "${x[0]}" = run ] || continue
+    i=${x[1]} nrun=$((nrun + 1))
+    props=(${props0[@]+"${props0[@]}"})
+    pl=$(awk -F'\t' -v i="$i" '$1 == "props" && $2 == i' "$p/plan.tsv")
+    [ -z "$pl" ] || { IFS=$'\t' read -r -a pa <<< "$pl"; props+=("${pa[@]:2}"); }
+    n=0
+    for lim in $(attempt_limits "$tmo" "${JVMI_ONCE:-}"); do
+      n=$((n + 1))
+      rm -rf "$w" "$tmp"; mkdir -p "$w" "$tmp"
+      st=0; (cd "$w" && export TMPDIR="$tmp" ARBACE_PATH="$root:$cls" JAVA_TOOL_OPTIONS="-Darbace.spec.skip-macros=true" \
+               && "${lcmd[@]}" "$lim" "$exe" -m arbace.jvm.run -cp "$cls" \
+               -Dtest.src="$dir" -Dtest.classes="$cls" "${tprops[@]}" -Djava.io.tmpdir="$tmp" ${props[@]+"${props[@]}"} "${x[8]}" "${x[@]:9}" \
+               < /dev/null > "$p/out$i" 2> "$p/err$i") || st=$?
+      if [ "$st" = 126 ] && grep -q '^jvmi: load-failed: ' "$p/err$i"; then
+        res="load-failed	$(grep -m1 '^jvmi: load-failed: ' "$p/err$i" | sed 's/^jvmi: load-failed: //' | tr '\t' ' ' | cut -c1-400)"
+      else
+        sed -i 's/^jvmi: uncaught: /java-check: uncaught: /' "$p/err$i"
+        case $vk in
+          status) res=$(judge_own "$st" "$p/err$i") ;;
+          golden) res=$(judge_golden "$st" "$p/out$i" "$p/err$i" "$root/$gold") ;;
+          *) res=$(judge "$([ "$st" = 97 ] && echo 0 || echo "$st")" "$p/out$i" "$p/err$i") ;;
+        esac
+      fi
+      case $res in timeout*) ;; *) break ;; esac
+    done
+    case $res in timeout*) res="timeout	$tmo s, then $((tmo * 2)) s" ;; esac
+    [ "$nrun" != 1 ] || { st0=$st res0=$res; cp "$p/out$i" "$p/out.c" 2>/dev/null || :; cp "$p/err$i" "$p/err.c" 2>/dev/null || :; }
+    [ -n "$res" ] && [ "$i" != 0 ] && res="${res%%	*}	action $i: ${res#*	}"
+  done < "$p/plan.tsv"
+  [ -n "$res" ] || [ "$nrun" != 0 ] || res="error	no run line"
+  # the negative controls whose subject this test is (test/java/controls.edn, java.check/plan's control lines): its first
+  # action's run judged again by the same judge against another test's verdict (control: its status and stdout; control-own:
+  # jtreg's verdict inverted; control-golden: another program's golden file), under the control's id: each must fail
+  if [ -n "${st0:-}" ]; then
+    local -a c; local cres
+    while IFS=$'\t' read -r -a c; do
+      case ${c[0]} in control|control-own|control-golden) ;; *) continue ;; esac
+      case $res0 in
+        load-failed*|timeout*) cres=$res0 ;;
+        *) case ${c[0]} in
+             control-own) cres=$(judge_own "$st0" "$p/err.c" fail) ;;
+             control-golden) cres=$(judge_golden "$st0" "$p/out.c" "$p/err.c" "$root/${c[2]}") ;;
+             *) cres=$(x=(run 0 "${c[@]:2:6}"); judge "$st0" "$p/out.c" "$p/err.c") ;;
+           esac ;;
+      esac
+      printf '%s\tjava\t%s\n' "${c[1]}" "${cres:-pass	}" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" -e "s|$cls|CLASSES|g" -e "s|$root|.|g" -e "s|$jdktest/||g" | tr -d '\r' | head -1
+    done < "$p/plan.tsv"
+  fi
+  printf '%s\tjava\t%s\n' "$id" "${res:-pass	}" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" -e "s|$cls|CLASSES|g" -e "s|$root|.|g" -e "s|$jdktest/||g" | tr -d '\r' | head -1
+  rm -rf "$w" "$tmp"
+}
+
+check_java() { # LIST JOBS OUT
+  local list=$1 jobs=$2 out=$3 tool
+  rexe=$(run_exe)
+  texe=$(tool_exe) || texe=
+  tplatform=
+  if [ -n "$texe" ]; then tplatform=$(REPR_JAVA_EXE=$texe "$root/bin/repr-java" platform-dir 2>/dev/null) || texe=; fi
+  export -f run_java judge judge_own judge_golden diag_first_diff jtreg_props test_limit test_wall plan_bad first_line root_cause \
+    mask_hashes mask_dirs src_of tool_test limited limited_cpu attempt_limits program_tmo
+  export root work corp jdktest rexe texe tplatform timeout tmo_scale tool_re ARBACE_MEM_GIB
+  [ -d "$work/plan/run" ] || plan_java "$list"
+  mkdir -p "$work/no-jdk"
+  if [ -n "$list" ]; then java_ids "$list"; else cat "$work/plan/run.list"; fi |
+    xargs -P "$jobs" -I{} bash -c 'run_java "$1"' _ {} > "$out"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+
+# cases_part EXE RES ID MODE ARG...: test/jvm/eval_cases.ae MODE ARG... in a process of its own (bin/lib/limit.bash's memory
+# cap, a CPU limit of 600 s), its rows into RES; a process that ends without one (killed, out of memory) a row ID fail
+cases_part() {
+  local exe=$1 res=$2 id=$3 st=0 out; shift 3
+  out=$work/part.out
+  (export ARBACE_PATH=$root; cd "$root" && limited 120 "$exe" test/jvm/eval_cases.ae "$@") > "$out" 2> "$work/part.err" || st=$?
+  if [ -s "$out" ]; then cat "$out" >> "$res"
+  else printf '%s\t%s\tfail\tstatus %s: %s\n' "$id" "${id%%/*}" "$st" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/part.err" | tr '\t' ' ' | cut -c1-200)" >> "$res"; fi
+}
+
+frozen_jar() { # the frozen v4 jar (test/jvm/corpora.edn's :frozen-jar), the checkout's .tmp/oracle-frozen, else the main checkout's
+  local main f; main=$(git -C "$root" worktree list --porcelain | awk 'NR==1{print $2}')
+  for f in "$root/.tmp/oracle-frozen/arbace-for-java-26-v4.jar" "$main/.tmp/oracle-frozen/arbace-for-java-26-v4.jar"; do
+    [ -f "$f" ] && { echo "$f"; return 0; }; done
+  fail "the frozen jar is not on this host (bin/lib/frozen.bash's frozen_jar makes it, the oracle tier's)"
+}
+
+check_frozen() { # EXE RES: each namespace of the frozen jar loaded from its class files in a process of its own, its own verdict
+  local exe=$1 res=$2 jar ns line st sum
+  jar=$(frozen_jar)
+  sum=$(sha256sum "$jar" | cut -c1-64)
+  grep -q "$sum" "$root/test/oracle/frozen-jar.sha256" || fail "$jar is not the pinned frozen jar"
+  unzip -Z1 "$jar" > "$work/frozen.list"
+  # the cases are the jar's namespaces: an __init whose source (the jar keeps it beside) is a file another namespace loads,
+  # (in-ns 'OWNER) and no ns form (arbace.core's core_print, arbace.pprint's parts), runs inside its owner's load
+  local units=0 f
+  : > "$work/frozen.ns"
+  for f in $(sed -n 's|__init\.class$||p' "$work/frozen.list"); do
+    if unzip -p "$jar" "$f.clj" 2>/dev/null | grep -q "^(in-ns '" && ! unzip -p "$jar" "$f.clj" | grep -q '^(ns'; then units=$((units + 1))
+    else printf '%s\n' "$f" | tr / . | tr _ - >> "$work/frozen.ns"; fi
+  done
+  echo "jvmi: frozen: $(wc -l < "$work/frozen.ns") namespaces of the jar's $(grep -c '__init\.class$' "$work/frozen.list") __init classes, $units files loaded by their namespace" >&2
+  for ns in $(sort "$work/frozen.ns"); do
+    local pre=() miss n=0
+    while :; do
+      st=0; line=$(cd "$root" && export ARBACE_PATH=$root && limited 300 "$exe" -m arbace.jvm.run --child-first -cp "$jar" --init "$ns" "${pre[@]}" 2> "$work/frozen.err") || st=$?
+      line=$(printf '%s\n' "$line" | grep -m1 '^jvmi: init ' || true)
+      # a namespace it requires that the executable does not hold, the jar does: loaded from the jar first, and run again
+      miss=$(printf '%s' "$line" | sed -n 's|.*Could not locate \([^ ,]*\)__init\.class,.*|\1|p')
+      n=$((n + 1))
+      [ -n "$miss" ] && [ $n -le 12 ] && grep -qx "${miss}__init.class" "$work/frozen.list" || break
+      pre=("$(printf '%s' "$miss" | tr / . | tr _ -)" "${pre[@]}")
+    done
+    [ ${#pre[@]} -eq 0 ] || line="$line (after the jar's ${pre[*]})"
+    case $line in
+      *": failed: "*) printf 'frozen/%s\tfrozen\tfail\t%s\n' "$ns" "$(printf '%s' "${line#*: failed: }" | tr '\t' ' ' | cut -c1-300)" ;;
+      "") printf 'frozen/%s\tfrozen\tfail\tstatus %s: %s\n' "$ns" "$st" "$(grep -m1 -E 'out of memory|Exception|Error|fatal|timed out' "$work/frozen.err" | tr '\t' ' ' | cut -c1-200)" ;;
+      *) if [ "$st" = 0 ]; then printf 'frozen/%s\tfrozen\tpass\t%s\n' "$ns" "${line#jvmi: init $ns: }"
+         else printf 'frozen/%s\tfrozen\tfail\t%s\n' "$ns" "${line#jvmi: init $ns: } (no fn from the class files)"; fi ;;
+    esac >> "$res"
+  done
+  # the negative control: a namespace the executable holds too (arbace.string) loaded parent-first, its classes the
+  # executable's, not the jar's: its fns are none of the class files', a verdict that must fail
+  st=0; line=$(cd "$root" && export ARBACE_PATH=$root && limited 300 "$exe" -m arbace.jvm.run -cp "$jar" --init arbace.string 2> "$work/frozen.err") || st=$?
+  line=$(printf '%s\n' "$line" | grep -m1 '^jvmi: init ' || true)
+  if [ "$st" = 0 ] && [ -n "$line" ]; then r=pass; else r=fail; fi
+  printf 'control/frozen/arbace.string\tfrozen\t%s\tstatus %s: %s\n' "$r" "$st" "$(printf '%s' "${line:-none}" | tr '\t' ' ' | cut -c1-200)" >> "$res"
+}
+
+check() {
+  local corpora="bytecode,format,java,frozen,b2j" list="" jobs=6 record="" save="" c res
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --corpus) corpora=$2; shift 2 ;; --list) list=$2; shift 2 ;; --jobs) jobs=$2; shift 2 ;;
+      --record) record=--record; shift ;; --save) save=$2; shift 2 ;; *) fail "check: $1?" ;;
+    esac
+  done
+  mkdir -p "$work"; res=$work/results.tsv; : > "$res"
+  local exe; exe=$(run_exe)
+  echo "== jvmi check: $corpora on $exe" >&2
+  for c in ${corpora//,/ }; do
+    case $c in
+      bytecode|format)
+        [ -d test/bytecode/classes ] || "$root/bin/repr-jvm" corpus make bytecode-check
+        if [ "$c" = format ]; then
+          rm -rf "$work/format"; arbace_tool test/jvm/eval_format.ae "$work/format" > /dev/null
+          cases_part "$exe" "$res" format/ format "$work/format"
+        else
+          for x in hello t2 plain49 jsr; do cases_part "$exe" "$res" "bytecode/program/$x" bytecode-program "$x"; done
+          cases_part "$exe" "$res" bytecode/verifier/ bytecode-verifier
+          cases_part "$exe" "$res" bytecode/mutant/ bytecode-mutants
+        fi ;;
+      java) check_java "$list" "$jobs" "$work/java.tsv"; cat "$work/java.tsv" >> "$res" ;;
+      frozen) check_frozen "$exe" "$res" ;;
+      # b2j's fixtures (JV8's, test/jvm/fixtures/b2j/): assembled, run by the loader, judged by what the JVMS states
+      b2j) rm -rf "$work/b2j"; arbace_tool test/jvm/fixtures_b2j.ae make "$work/b2j" > /dev/null
+           (export ARBACE_PATH=$root JVMI_EXE=$exe; cd "$root" && "$exe" test/jvm/eval_b2j.ae "$work/b2j") >> "$res" ;;
+      *) fail "no corpus $c" ;;
+    esac
+  done
+  [ -z "$save" ] || { mkdir -p "$save"; cp "$res" "$save/results.tsv"; }
+  arbace_tool test/jvm/eval.ae $record --corpora "$corpora" "$res"
+}
+
+# night whole [--record] | night rotate [K]: the java corpus's night runs under the heavy lock (JVS26 (a))
+night() {
+  local mode=${1:-} rec="" k list out
+  case $mode in
+    whole) [ "${2:-}" = --record ] && rec=--record
+           out=$work/night-whole; mkdir -p "$out"; list="" ;;
+    rotate) k=${2:-$(( $(date -u +%s) / 86400 % 7 ))}
+            out=$work/night-$k; mkdir -p "$out"; list=$out/list.txt
+            arbace_tool -p "$root/test" test/jvm/subsets.ae night "$k" > "$list" || fail "night: no list"
+            echo "jvmi night: rotate slice $k, $(wc -l < "$list") tests" >&2 ;;
+    *) fail "night whole [--record] | night rotate [K]" ;;
+  esac
+  [ -z "${ARBACE_HEAVY_HELD:-}" ] || fail "night: the heavy lock is held already (run it alone)"
+  export HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-18} ARBACE_MEM_GIB=${JVMI_NIGHT_MEM_GIB:-3}
+  local exe; exe=$(run_exe)
+  echo "jvmi night: $mode on $exe, 6 jobs, under the heavy lock (HEAVY_MEM_GIB $HEAVY_MEM_GIB)" >&2
+  rm -f "$out/results.tsv"
+  "$root/bin/heavy-lock" bash -c '
+    set -e
+    "$1"/bin/jvmi make java ${2:+--list "$2"} --jobs 6
+    "$1"/bin/jvmi run-java "$2" 6 "$3/results.tsv"' _ "$root" "$list" "$out" || fail "night: the run failed ($out)"
+  [ -s "$out/results.tsv" ] || fail "night: no results in $out"
+  if [ "$mode" = whole ]; then arbace_tool test/jvm/eval.ae $rec --corpora java "$out/results.tsv"
+  else arbace_tool test/jvm/eval.ae --partial --corpora java "$out/results.tsv"; fi
+}
+
+case ${1:-} in
+  subsets) shift; if [ "${1:-}" = --check ]; then arbace_tool -p "$root/test" test/jvm/subsets.ae check
+           else arbace_tool -p "$root/test" test/jvm/subsets.ae write; fi ;;
+  night) shift; night "$@" ;;
+  run) shift; exe=$(run_exe); ARBACE_PATH=$root exec "$exe" -m arbace.jvm.run "$@" ;;
+  make) shift; case ${1:-} in java) shift; make_java "$@" ;; *) fail "make java" ;; esac ;;
+  check) shift; check "$@" ;;
+  judge) shift; arbace_tool test/jvm/eval.ae "$@" ;;
+  run-java) shift; check_java "${1:-}" "${2:-6}" "${3:-/dev/stdout}" ;;
+  three-ways) shift; r=$work/java.tsv; case ${1:-} in ""|--*) ;; *) r=$1; shift ;; esac; arbace_tool test/jvm/three_ways.ae "$r" "$@" ;;
+  *) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
