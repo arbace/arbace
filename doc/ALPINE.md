@@ -17,11 +17,11 @@ cloud-utils-growpart, curl, e2fsprogs, file, ghc, git, linux-headers, make,
 openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67:
 
 ```sh
-apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison chez-scheme \
-  chibi-scheme chrony cloud-init coreutils cpio cups-dev curl dhcpcd diffutils doas dosfstools \
-  e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev gcc-cross-embedded \
-  gdb ghc github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 linux-virt mkinitfs mosh \
-  mount newlib nvme-cli openssh openssh-client-default openssh-server-pam perf pigz procps py3-pip \
+apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison chibi-scheme \
+  chrony cloud-init coreutils cpio cups-dev curl dhcpcd diffutils doas dosfstools e2fsprogs-extra \
+  elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev gcc-cross-embedded gdb ghc \
+  github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 linux-virt mkinitfs mosh mount \
+  newlib nvme-cli openssh openssh-client-default openssh-server-pam perf pigz procps py3-pip \
   qemu-aarch64 qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep \
   util-linux-misc vim wabt wasmtime wget zip
 ```
@@ -77,7 +77,10 @@ their pin, extracted, below; eleven packages with `scudo-malloc`, about 480 MB):
 system LLVM 23 installed. Then `apk del ca-certificates` (the user, 2026-12-10: Mozilla's roots as separate files, their hashed
 directory and `update-ca-certificates`, none of which Arbace reads; HTTPS takes `ca-certificates-bundle`'s one file,
 `/etc/ssl/certs/ca-certificates.crt` and `/etc/ssl/cert.pem`, which curl, git and apk depend on: curl and git over HTTPS checked
-after the removal): the line above holds 67 (world 91 entries, the 612 installed).
+after the removal): 67 (world 91 entries, 612 installed). Then `apk del chez-scheme && apk add lz4-libs` (the user, 2026-12-10:
+the pinned Chez 10.3.0 is Arbace's only Chez, the system's 10.4.1 ran nothing; the tree's libraries stay, `lz4-libs` named so it does
+not hang on rsync and ugrep alone, as `libssh2` is for the pinned rustc): the line above holds 66 (world 91 entries, the 611
+installed; `lz4-libs` in world, implied by rsync, so not in the line).
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
@@ -165,10 +168,10 @@ apk add bash coreutils findutils grep sed diffutils tar xz unzip python3 git cur
 Since 2026-12-10 the line names neither `openjdk25-jdk` nor `go`: the boot JDK is added only to rebuild jdk26u, and TamaGo's Go
 bootstraps its own rebuild (the table above).
 
-The crops' checks, until their branches merge, add (`clang` no longer, since the pin of 2026-12-10, below):
+The crops' checks, until their branches merge, add (`clang` and `chez-scheme` no longer, since the pins of 2026-12-10, below):
 
 ```sh
-apk add chez-scheme chibi-scheme
+apk add chibi-scheme
 ```
 
 Two oracles are not the installed packages since queue 637 (the user's (b) on report 635, 2026-12-10: Alpine's edge moved to
@@ -178,8 +181,9 @@ pinned (`tools/pydump/python-apks.sha256`, `tools/schemedump/chez-apks.sha256`, 
 `.tmp/pinned-apks` (`bin/repr-python oracle fetch`, `bin/repr-scheme chez fetch`, `bin/repr-ocaml ocaml fetch`: dl-cdn, then mirror.latigo.net, which keeps the
 files edge drops, each by its SHA-256) and extracted, never installed, into `.tmp/python-3.14.10/root` and `.tmp/chez-10.3.0/root` (and OCaml's into `.tmp/ocaml-5.5.0/root`),
 as the pinned rustc is into `.tmp/rust-1.99.1/root`. The trees use the host's other libraries (Python's extension modules: OpenSSL,
-SQLite, libffi, expat and the rest; Chez: liblz4, ncursesw, zlib), so `python3` and `chez-scheme` stay in the lines above for their
-dependencies and the scripts' helpers, at any version.
+SQLite, libffi, expat and the rest; Chez: liblz4, ncursesw, zlib), so `python3` stays in the lines above for its dependencies and the
+scripts' helpers, at any version; `chez-scheme` went on 2026-12-10 (the user), its tree's libraries kept by other packages and
+`lz4-libs` named.
 OCaml's tree needs only the host's `gcc` and `as` (`ocamlopt` links through them); no OCaml package is installed since the user ran
 `apk del ocaml5-compiler-libs ocaml5` on both hosts (2026-12-10; `ocaml5-runtime` went with them, 5.5.2-r0), and `apk add patch` (GNU patch,
 `bin/javad`'s, implied by alpine-sdk, named so it stays): this host's line held 73 then (world 98 entries, the 632 installed), the Mac VM's 66.
