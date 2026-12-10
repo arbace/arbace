@@ -1,0 +1,736 @@
+(ns arbace.repr.js.strip
+  "The strip over the forms (JS2, doc/js/SPEC.md §9.5): a TypeScript program's forms made JavaScript's, as Bun and esbuild strip
+  types (JSS6 (a)). It mirrors jsi's (`go/arbace/js`'s Strip) form for form: the two are held equal on every TypeScript unit of
+  the corpus (bin/repr-js check typescript). The types, the type-only declarations, imports and exports, the modifiers and the
+  assertions removed; enums, namespaces, parameter properties and legacy decorators lowered as tsc and esbuild emit them;
+  class fields with define semantics. `strip` returns the forms, or throws ex-info {:strip-error MESSAGE} for what it does not
+  lower."
+  (:require [arbace.repr.js :as js]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; forms: (js/TYPE PART... :KEY VALUE...)
+
+(defn- ty ^String [f] (when (seq? f) (name (first f))))
+
+(defn- split
+  "a form's positional parts and its keyword pairs; a Literal's and a Program's keywords among their parts"
+  [f]
+  (let [t (ty f)
+        xs (vec (rest f))]
+    (case t
+      "Literal" [xs []]
+      "Program" (let [[k l & more] xs] [[k l] (vec (partition 2 more))])
+      (let [i (or (first (keep-indexed (fn [i x] (when (keyword? x) i)) xs)) (count xs))]
+        [(subvec xs 0 i) (vec (partition 2 (subvec xs i)))]))))
+
+(defn- ps [f] (first (split f)))
+(defn- p [f i] (get (ps f) i))
+(defn- kv [f k] (some (fn [[k2 v]] (when (= k k2) v)) (second (split f))))
+(defn- form [t parts kvs] (apply list (symbol "js" t) (concat parts (mapcat identity kvs))))
+
+(def ^:private ts-keys
+  #{:typeParameters :returnType :typeAnnotation :typeArguments :superTypeArguments :implements :extends :heritage :decorators
+    :accessibility :declare :abstract :readonly :override :definite :const :in :out :asserts :postfix :isExport :jsdocDot
+    :assert :importKind :exportKind :modifiers :asi})
+
+(def ^:private optional-dumped #{"CallExpression" "NewExpression" "MemberExpression"})
+
+(defn- clear-kvs [t kvs]
+  (vec (remove (fn [[k _]] (or (ts-keys k)
+                               (and (= k :optional) (not (optional-dumped t)))
+                               (and (= t "Identifier") (#{:static :async :computed} k))
+                               (and (= t "PropertyDefinition") (= k :async))))
+               kvs)))
+
+(defn- clear "a form without the fields TypeScript adds" [f]
+  (if (= "Literal" (ty f)) f (let [[a b] (split f)] (form (ty f) a (clear-kvs (ty f) b)))))
+
+(defn- with-parts [f parts] (let [[_ b] (split f)] (form (ty f) parts (clear-kvs (ty f) b))))
+
+(defn- fail [^String msg] (throw (ex-info msg {:strip-error msg})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; synthesized forms
+
+(defn- sid [n] (list 'js/Identifier n))
+(defn- sexpr [e] (list 'js/ExpressionStatement e))
+(defn- sparen [e] (list 'js/ParenthesizedExpression e))
+(defn- sassign [a b] (list 'js/AssignmentExpression "=" a b))
+(defn- smember [o pr] (list 'js/MemberExpression o pr))
+(defn- scomputed [o pr] (list 'js/MemberExpression o pr :computed true))
+(defn- scall [c args] (list 'js/CallExpression c (vec args)))
+(defn- sexport [d] (list 'js/ExportNamedDeclaration d [] nil))
+(defn- sobject [] (list 'js/ObjectExpression []))
+(defn- svar [kind id init]
+  (list 'js/VariableDeclaration kind [(if init (list 'js/VariableDeclarator id init) (list 'js/VariableDeclarator id))]))
+
+(defn- quote-js
+  "s as a double-quoted string literal's text, escaping the quote, the backslash and the control characters"
+  ^String [^String s]
+  (let [sb (StringBuilder. "\"")
+        hex "0123456789abcdef"]
+    (loop [i 0]
+      (when (< i (.length s))
+        (let [c (.codePointAt s i)]
+          (cond (or (= c 34) (= c 92)) (.append sb (str "\\" (char c)))
+                (= c 10) (.append sb "\\n")
+                (= c 13) (.append sb "\\r")
+                (or (< c 32) (= c 0x2028) (= c 0x2029))
+                (.append sb (str "\\u" (nth hex (bit-and (bit-shift-right c 12) 15)) (nth hex (bit-and (bit-shift-right c 8) 15))
+                                 (nth hex (bit-and (bit-shift-right c 4) 15)) (nth hex (bit-and c 15))))
+                :else (.appendCodePoint sb (int c)))
+          (recur (+ i (Character/charCount (int c)))))))
+    (str (.append sb "\""))))
+
+(defn- sstr [s] (list 'js/Literal s :raw (quote-js s)))
+
+(defn- snum
+  "a non-negative integer's literal, a negative one's negation"
+  [v]
+  (if (neg? v)
+    (list 'js/UnaryExpression "-" (snum (- v)))
+    (list 'js/Literal (double v) :raw (str (long v)))))
+
+(defn- ident-name? [s] (boolean (and (string? s) (re-matches #"[A-Za-z_$][A-Za-z0-9_$]*" s))))
+
+(defn- member-ref [o nm] (if (ident-name? nm) (smember o (sid nm)) (scomputed o (sstr nm))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; declarations
+
+(def ^:dynamic ^:private *nsp* nil)     ; the namespace being stripped: {:id IDENTIFIER :exports #{NAME}}
+(def ^:dynamic ^:private *types* nil)  ; an atom: the top-level names that name only types
+
+(defn- declared? [f] (boolean (or (kv f :declare) (some #{"declare"} (kv f :modifiers)))))
+(defn- type-only? [f] (or (= "type" (kv f :importKind)) (= "type" (kv f :exportKind))))
+
+(defn- pattern-names [f]
+  (case (ty f)
+    "Identifier" [(p f 0)]
+    ("ObjectPattern" "ArrayPattern") (vec (mapcat pattern-names (p f 0)))
+    "Property" (pattern-names (p f 2))
+    ("AssignmentPattern" "RestElement" "TSParameterProperty") (pattern-names (p f 0))
+    []))
+
+(defn- import-local [sp] (if (= "ImportSpecifier" (ty sp)) (p sp 1) (p sp 0)))
+
+(defn- top-type-names [l]
+  (doseq [st l]
+    (let [d (if (and (= "ExportNamedDeclaration" (ty st)) (p st 0)) (p st 0) st)]
+      (case (ty d)
+        ("TSInterfaceDeclaration" "TSTypeAliasDeclaration" "TSDeclareFunction") (swap! *types* conj (p (p d 0) 0))
+        ("ClassDeclaration" "TSEnumDeclaration")
+        (when (and (declared? d) (= "Identifier" (ty (p d 0)))) (swap! *types* conj (p (p d 0) 0)))
+        "TSModuleDeclaration"
+        (when (and (declared? d) (= "Identifier" (ty (p d 1)))) (swap! *types* conj (p (p d 1) 0)))
+        "VariableDeclaration"
+        (when (declared? d) (doseq [v (p d 1) nm (pattern-names (p v 0))] (swap! *types* conj nm)))
+        "TSImportEqualsDeclaration" (when (type-only? d) (swap! *types* conj (p (p d 0) 0)))
+        "ImportDeclaration"
+        (doseq [sp (p d 0)] (when (or (type-only? d) (type-only? sp)) (swap! *types* conj (p (import-local sp) 0))))
+        nil))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; statements, expressions
+
+(declare node stmt decl class-decl class-parts enum-decl namespace-decl declares-name? ident-names rename-ident)
+
+(defn- stmts [l top]
+  (let [scope (atom #{})]
+    (vec (mapcat #(stmt % top scope) l))))
+
+(defn- single [f]
+  (let [r (stmt f false (atom #{}))]
+    (case (count r)
+      0 (list 'js/EmptyStatement)
+      1 (first r)
+      (list 'js/BlockStatement (vec r)))))
+
+(defn- exported [st nm mode]
+  (case mode
+    :top [(sexport st)]
+    :ns [st (sexpr (sassign (smember (:id *nsp*) (sid nm)) (sid nm)))]
+    [st]))
+
+(defn- entity [f]
+  (if (= "TSQualifiedName" (ty f)) (smember (entity (p f 0)) (clear (p f 1))) (clear f)))
+
+(defn- import-equals [f mode]
+  (let [[id r] (ps f)
+        ref (if (= "TSExternalModuleReference" (ty r)) (scall (sid "require") [(node (p r 0))]) (entity r))
+        id (clear id)]
+    (case mode
+      :ns [(sexpr (sassign (smember (:id *nsp*) (sid (p id 0))) ref))]
+      :top [(sexport (svar "const" id ref))]
+      [(svar "const" id ref)])))
+
+(defn- stmt [f top scope]
+  (let [t (ty f)]
+    (case t
+      ("TSInterfaceDeclaration" "TSTypeAliasDeclaration" "TSDeclareFunction" "TSNamespaceExportDeclaration") []
+      "ExportNamedDeclaration"
+      (let [[d specs src] (ps f)]
+        (cond (type-only? f) []
+              d (decl d (if *nsp* :ns :top) scope)
+              :else (do (when *nsp* (fail "export specifiers in a namespace"))
+                        (let [keep (mapv node (remove type-only? specs))]
+                          (if (and (seq specs) (empty? keep)) [] [(with-parts f [nil keep (node src)])])))))
+      "ExportDefaultDeclaration"
+      (let [d (p f 0)]
+        (case (ty d)
+          ("TSInterfaceDeclaration" "TSDeclareFunction" "TSTypeAliasDeclaration") []
+          "ClassDeclaration" (class-decl d :none scope f)
+          [(with-parts f [(node d)])]))
+      "ExportAllDeclaration" (if (type-only? f) [] [(node f)])
+      "ImportDeclaration"
+      (if (type-only? f)
+        []
+        (let [[specs src] (ps f)
+              keep (mapv node (remove type-only? specs))]
+          (if (and (seq specs) (empty? keep)) [] [(with-parts f [keep (node src)])])))
+      "TSImportEqualsDeclaration"
+      (cond (type-only? f) []
+            (or *nsp* (kv f :isExport) (not top))
+            (import-equals f (if (kv f :isExport) (if *nsp* :ns :top) :none))
+            :else [(with-parts f [(p f 0) (node (p f 1))])])
+      "TSExportAssignment"
+      (do (when-not top (fail "export = in a namespace"))
+          [(with-parts f [(node (p f 0))])])
+      (decl f :none scope))))
+
+(defn- decl [f mode scope]
+  (case (ty f)
+    ("TSInterfaceDeclaration" "TSTypeAliasDeclaration" "TSDeclareFunction") []
+    "VariableDeclaration"
+    (if (declared? f)
+      []
+      (let [n (node f)]
+        (case mode
+          :top [(sexport n)]
+          :ns (vec (for [d (p n 1)
+                         :let [_ (when-not (= "Identifier" (ty (p d 0))) (fail "a destructuring export in a namespace"))]
+                         :when (> (count (ps d)) 1)]
+                     (sexpr (sassign (smember (:id *nsp*) (sid (p (p d 0) 0))) (p d 1)))))
+          [n])))
+    "ClassDeclaration" (if (declared? f) [] (class-decl f mode scope nil))
+    "FunctionDeclaration" (let [n (node f) nm (p (p n 0) 0)] (swap! scope conj nm) (exported n nm mode))
+    "TSEnumDeclaration" (if (declared? f) [] (enum-decl f mode scope))
+    "TSModuleDeclaration"
+    (if (or (declared? f) (= "global" (p f 0)) (not (#{"Identifier" "TSQualifiedName"} (ty (p f 1)))))
+      []
+      (namespace-decl f mode scope))
+    "TSImportEqualsDeclaration" (import-equals f mode)
+    (do (when-not (= mode :none) (fail (str "an export of " (ty f))))
+        [(node f)])))
+
+(defn- nodes [l] (when l (mapv node l)))
+
+(defn- unwrap [inner]
+  (let [i (node inner)]
+    (if (#{"ObjectExpression" "FunctionExpression" "ClassExpression"} (ty i)) (sparen i) i)))
+
+(defn- bare [f]
+  (case (ty f)
+    ("TSAsExpression" "TSSatisfiesExpression" "TSNonNullExpression" "TSInstantiationExpression") (bare (p f 0))
+    "TSTypeAssertion" (bare (p f 1))
+    (node f)))
+
+(defn- params [l]
+  (mapv node (if (and (seq l) (= "Identifier" (ty (first l))) (= "this" (p (first l) 0))) (rest l) l)))
+
+(defn- body-stmts [b] (binding [*nsp* nil] (with-parts b [(stmts (p b 0) false)])))
+
+(defn- prologue
+  "a body's leading string-literal statements marked as the directives JavaScript reads them as: a declaration removed before
+  them, or a namespace's block become a function's body, leaves them first"
+  [l]
+  (let [directive? #(and (= "ExpressionStatement" (ty %)) (= "Literal" (ty (p % 0))) (string? (second (p % 0))))
+        [pre post] (split-with directive? l)]
+    (vec (concat (for [st pre
+                       :let [lit (p st 0)
+                             ^String raw (second (drop-while #(not= :raw %) (rest lit)))]]
+                   (form "ExpressionStatement" [lit] [[:directive (subs raw 1 (dec (.length raw)))]]))
+                 post))))
+
+(defn- fn-body [b] (let [b (body-stmts b)] (with-parts b [(prologue (p b 0))])))
+
+(defn- use-strict? [l]
+  (boolean (some (fn [st] (#{"\"use strict\"" "'use strict'"} (second (drop-while #(not= :raw %) (rest (p st 0))))))
+                 (take-while #(some? (kv % :directive)) l))))
+
+(defn- strict-check
+  "a function's stripped form, refused when a 'use strict' directive heads a body whose parameters are not simple"
+  [f]
+  (let [[ps b] (if (= "ArrowFunctionExpression" (ty f)) [(p f 0) (p f 1)] [(p f 1) (p f 2)])]
+    (when (and (= "BlockStatement" (ty b)) (use-strict? (p b 0)) (not (every? #(= "Identifier" (ty %)) ps)))
+      (fail "a 'use strict' directive in a function whose parameters are not simple (an early error since ES2016)"))
+    f))
+
+(defn- has-private? [f] (boolean (some #(and (seq? %) (= "PrivateIdentifier" (ty %))) (tree-seq coll? seq f))))
+
+(defn- param-decorated? [fn-form] (some #(seq (kv % :decorators)) (p fn-form 1)))
+
+(defn- walk-part [x] (cond (seq? x) (node x) (vector? x) (mapv #(when % (node %)) x) :else x))
+
+(defn- node [f]
+  (when f
+    (let [t (ty f) pp (ps f)]
+      (case t
+        "Literal" f
+        ("TSAsExpression" "TSSatisfiesExpression" "TSNonNullExpression" "TSInstantiationExpression") (unwrap (pp 0))
+        "TSTypeAssertion" (unwrap (pp 1))
+        "TSParameterProperty" (node (pp 0))
+        "ParenthesizedExpression" (with-parts f [(bare (pp 0))])
+        ("TSEmptyBodyFunctionExpression" "AccessorProperty" "TSEnumDeclaration" "TSModuleDeclaration" "TSInterfaceDeclaration"
+         "TSTypeAliasDeclaration" "TSDeclareFunction" "TSImportEqualsDeclaration" "TSExportAssignment"
+         "TSNamespaceExportDeclaration" "Decorator" "TSAbstractMethodDefinition" "TSAbstractPropertyDefinition"
+         "TSAbstractAccessorProperty" "TSIndexSignature")
+        (fail (str t " where the strip does not lower it"))
+        ("FunctionDeclaration" "FunctionExpression")
+        (let [[id ls b] pp]
+          (strict-check (with-parts f [(node id) (params ls) (if (= "BlockStatement" (ty b)) (fn-body b) (node b))])))
+        "ArrowFunctionExpression"
+        (let [[ls b] pp]
+          (strict-check (with-parts f [(params ls) (if (= "BlockStatement" (ty b)) (fn-body b) (node b))])))
+        "ClassExpression"
+        (do (when (seq (kv f :decorators)) (fail "decorators on a class expression"))
+            (doseq [m (p (pp 2) 0)]
+              (when (or (seq (kv m :decorators))
+                        (and (#{"MethodDefinition" "Property"} (ty m)) (= "FunctionExpression" (ty (p m 2))) (param-decorated? (p m 2)))
+                        (and (= "PropertyDefinition" (ty m)) (= "FunctionExpression" (ty (p m 1))) (param-decorated? (p m 1))))
+                (fail "decorators in a class expression")))
+            (class-parts f))
+        "ClassDeclaration"
+        (do (when (seq (kv f :decorators)) (fail "decorators on a class in a single statement's place"))
+            (class-parts f))
+        ("BlockStatement" "StaticBlock") (body-stmts f)
+        "CallExpression"
+        (if (= "Import" (ty (pp 0)))
+          (let [args (pp 1)]
+            (when (or (empty? args) (> (count args) 2) (some #(= "SpreadElement" (ty %)) args))
+              (fail "an import call whose arguments an ImportExpression cannot hold"))
+            (apply list 'js/ImportExpression (mapv node args)))
+          (with-parts f (mapv walk-part pp)))
+        "SwitchCase" (with-parts f [(node (pp 0)) (stmts (pp 1) false)])
+        "IfStatement" (with-parts f (if (> (count pp) 2) [(node (pp 0)) (single (pp 1)) (single (pp 2))] [(node (pp 0)) (single (pp 1))]))
+        "ForStatement" (with-parts f [(node (pp 0)) (node (pp 1)) (node (pp 2)) (single (pp 3))])
+        ("ForInStatement" "ForOfStatement") (with-parts f [(node (pp 0)) (node (pp 1)) (single (pp 2))])
+        ("WhileStatement" "LabeledStatement" "WithStatement") (with-parts f [(node (pp 0)) (single (pp 1))])
+        "DoWhileStatement" (with-parts f [(single (pp 0)) (node (pp 1))])
+        (with-parts f (mapv walk-part pp))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; classes
+
+(defn- member-value [m] (case (ty m) ("MethodDefinition" "TSAbstractMethodDefinition") (p m 2) ("PropertyDefinition" "AccessorProperty" "TSAbstractPropertyDefinition" "TSAbstractAccessorProperty") (p m 1) nil))
+(defn- member-key [m] (case (ty m) ("MethodDefinition" "TSAbstractMethodDefinition") (p m 1) (p m 0)))
+
+(defn- ctor-assigns
+  "a constructor's parameter properties: the fields to declare and the method with its assignments"
+  [m]
+  (let [fnf (p m 2)
+        names (for [q (p fnf 1) :when (= "TSParameterProperty" (ty q))]
+                (let [id (p q 0)
+                      id (if (= "AssignmentPattern" (ty id)) (p id 0) id)]
+                  (when-not (= "Identifier" (ty id)) (fail "a parameter property's pattern"))
+                  (p id 0)))]
+    (if (empty? names)
+      [[] m]
+      (let [b (p fnf 2)
+            _ (when-not b (fail "a constructor without a body"))
+            l (p b 0)
+            directive? #(and (= "ExpressionStatement" (ty %)) (some? (kv % :directive)))
+            at0 (count (take-while directive? l))
+            sup (first (keep-indexed (fn [i st] (when (and (= "ExpressionStatement" (ty st)) (= "CallExpression" (ty (p st 0)))
+                                                             (= "Super" (ty (p (p st 0) 0))))
+                                                    (inc i)))
+                                     l))
+            at (or sup at0)
+            assigns (for [nm names] (sexpr (sassign (smember (list 'js/ThisExpression) (sid nm)) (sid nm))))
+            b2 (form "BlockStatement" [(vec (concat (take at l) assigns (drop at l)))] (second (split b)))
+            f2 (form (ty fnf) (assoc (ps fnf) 2 b2) (second (split fnf)))]
+        [(vec (for [nm names] (list 'js/PropertyDefinition (sid nm) nil)))
+         (form (ty m) (assoc (ps m) 2 f2) (second (split m)))]))))
+
+(defn- class-parts
+  "a class with its members, its heritage and its parameter properties stripped (fields with define semantics, the
+  constructor's assignments after its super call)"
+  [f]
+  (let [[id sup body] (ps f)
+        id (node id)
+        sup (node sup)
+        [fields members]
+        (reduce (fn [[fields members] m]
+                  (case (ty m)
+                    ("TSIndexSignature" "TSAbstractMethodDefinition" "TSAbstractPropertyDefinition" "TSAbstractAccessorProperty")
+                    [fields members]
+                    "AccessorProperty" (fail "an auto-accessor (accessor), which JS1 does not read")
+                    "PropertyDefinition" (if (declared? m) [fields members] [fields (conj members m)])
+                    "MethodDefinition"
+                    (cond (= "TSEmptyBodyFunctionExpression" (ty (p m 2))) [fields members]
+                          (= "constructor" (p m 0)) (let [[fs m2] (ctor-assigns m)] [(into fields fs) (conj members m2)])
+                          :else [fields (conj members m)])
+                    [fields (conj members m)]))
+                [[] []] (p body 0))
+        body2 (form "ClassBody" [(vec (concat fields (map node members)))] (clear-kvs "ClassBody" (second (split body))))]
+    (with-parts f [id sup body2])))
+
+(defn- class-decl
+  "a class declaration stripped, its legacy decorators lowered (tsc's experimentalDecorators: __decorate and __param, tslib's
+  helpers, expected in scope); def the export default statement that holds it"
+  [f mode scope def]
+  (when (some has-private? (concat (kv f :decorators)
+                                   (mapcat (fn [m] (concat (kv m :decorators)
+                                                           (let [v (member-value m)]
+                                                             (when (= "FunctionExpression" (ty v)) (mapcat #(kv % :decorators) (p v 1))))))
+                                           (p (p f 2) 0))))
+    (fail "a decorator that names a private member, which __decorate's call after the class cannot reach"))
+  (let [class-decos (kv f :decorators)
+        members (p (p f 2) 0)
+        info (for [m members
+                   :when (not (and (= "MethodDefinition" (ty m)) (= "TSEmptyBodyFunctionExpression" (ty (p m 2)))))]
+               (let [v (member-value m)
+                     prms (when (= "FunctionExpression" (ty v)) (mapv #(kv % :decorators) (p v 1)))]
+                 {:m m :decos (kv m :decorators) :params prms :any (boolean (some seq prms))
+                  :ctor (and (= "MethodDefinition" (ty m)) (= "constructor" (p m 0)))}))
+        ctor-params (some #(when (and (:ctor %) (:any %)) (:params %)) info)
+        mds (filter #(and (not (:ctor %)) (or (seq (:decos %)) (:any %))) info)
+        c (class-parts f)
+        decorated (boolean (or (seq class-decos) ctor-params))
+        nm-id (p c 0)
+        deco-list (fn [ds prms]
+                    (list 'js/ArrayExpression
+                          (vec (concat (for [d ds] (node (p d 0)))
+                                       (for [[i pd] (map-indexed vector prms) d pd]
+                                         (scall (sid "__param") [(snum i) (node (p d 0))]))))))]
+    (if (nil? nm-id)
+      (do (when (or decorated (seq mds)) (fail "decorators on an anonymous class"))
+          (if def [(with-parts def [c])] [c]))
+      (let [nm (p nm-id 0)
+            after (vec (for [{:keys [m decos params]} mds]
+                         (let [_ (when (= "StaticBlock" (ty m)) (fail "decorators on a static block"))
+                               target (if (kv m :static) nm-id (smember nm-id (sid "prototype")))
+                               k (member-key m)
+                               key (cond (kv m :computed) (node k)
+                                         (= "Identifier" (ty k)) (sstr (p k 0))
+                                         (= "Literal" (ty k)) k
+                                         :else (fail "a decorated private member"))
+                               desc (if (= "PropertyDefinition" (ty m)) (list 'js/UnaryExpression "void" (snum 0)) (list 'js/Literal nil))]
+                           (sexpr (scall (sid "__decorate") [(deco-list decos params) target key desc])))))
+            ns-assign #(sexpr (sassign (smember (:id *nsp*) (sid nm)) nm-id))]
+        (swap! scope conj nm)
+        (if decorated
+          (let [ce (form "ClassExpression" [nm-id (p c 1) (p c 2)] [])
+                let-decl (svar "let" nm-id ce)
+                after (conj after (sexpr (sassign nm-id (scall (sid "__decorate") [(deco-list class-decos ctor-params) nm-id]))))]
+            (cond def (vec (concat [let-decl] after [(list 'js/ExportDefaultDeclaration nm-id)]))
+                  (= mode :top) (vec (concat [(sexport let-decl)] after))
+                  (= mode :ns) (vec (concat [let-decl] after [(ns-assign)]))
+                  :else (vec (concat [let-decl] after))))
+          (cond def (vec (concat [(with-parts def [c])] after))
+                (= mode :ns) (vec (concat [c] after [(ns-assign)]))
+                (= mode :top) (vec (concat [(sexport c)] after))
+                :else (vec (concat [c] after))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; enums and namespaces
+
+(defn- iife-arg [id mode]
+  (if (= mode :ns)
+    (let [m (smember (:id *nsp*) (sid (p id 0)))]
+      (sassign id (list 'js/LogicalExpression "||" m (sparen (sassign m (sobject))))))
+    (list 'js/LogicalExpression "||" id (sparen (sassign id (sobject))))))
+
+(defn- iife
+  "`var N;` when the scope has no N yet, then ((P) => {body})(N || (N = {})), P the object's name in the body (N, or a fresh
+  one when the body declares N)"
+  [id param body mode scope]
+  (let [nm (p id 0)
+        decl (when-not (contains? @scope nm)
+               (swap! scope conj nm)
+               (let [v (svar "var" id nil)] (if (= mode :top) (sexport v) v)))
+        fnf (list 'js/ArrowFunctionExpression [param] (list 'js/BlockStatement (prologue body)))]
+    (vec (concat (when decl [decl]) [(sexpr (scall (sparen fnf) [(iife-arg id mode)]))]))))
+
+(def ^:private max-safe 9007199254740991.0)
+
+(defn- known [v]
+  (let [v (double v)
+        tr (if (neg? v) (Math/ceil v) (Math/floor v))]
+    (if (or (Double/isNaN v) (not= v tr) (> (Math/abs v) max-safe) (and (zero? v) (= "-0.0" (str v))))
+      [:unknown]
+      [:num v])))
+
+(defn- i32 [v] (unchecked-int (long v)))
+
+(defn- enum-eval [e id vals]
+  (case (ty e)
+    "Literal" (let [v (p e 0)] (cond (number? v) (known v) (string? v) [:str] :else [:unknown]))
+    "TemplateLiteral" (if (empty? (p e 1)) [:str] [:unknown])
+    "ParenthesizedExpression" (enum-eval (p e 0) id vals)
+    "Identifier" (get vals (p e 0) [:unknown])
+    "MemberExpression"
+    (let [[o pr] (ps e)]
+      (if (and (= "Identifier" (ty o)) (= (p o 0) (p id 0)))
+        (cond (and (not (kv e :computed)) (= "Identifier" (ty pr))) (get vals (p pr 0) [:unknown])
+              (and (kv e :computed) (= "Literal" (ty pr)) (string? (p pr 0))) (get vals (p pr 0) [:unknown])
+              :else [:unknown])
+        [:unknown]))
+    "UnaryExpression"
+    (let [[op x] (ps e)
+          [k a] (enum-eval x id vals)]
+      (if (not= k :num)
+        [:unknown]
+        (case op
+          "+" [:num a]
+          "-" (known (- a))
+          "~" (known (double (bit-not (i32 a))))
+          [:unknown])))
+    "BinaryExpression"
+    (let [[op l r] (ps e)
+          [ka x] (enum-eval l id vals)
+          [kb y] (enum-eval r id vals)]
+      (cond (and (= op "+") (or (= ka :str) (= kb :str))) [:str]
+            (not (and (= ka :num) (= kb :num))) [:unknown]
+            :else
+            (let [x (double x) y (double y) sh (bit-and (i32 y) 31)]
+              (case op
+                "+" (known (+ x y))
+                "-" (known (- x y))
+                "*" (known (* x y))
+                "/" (if (zero? y) [:unknown] (known (/ x y)))
+                "%" (if (zero? y) [:unknown] (let [q (rem (long x) (long y))] (if (and (zero? q) (neg? x)) [:unknown] (known (double q)))))
+                "**" (known (Math/pow x y))
+                "|" (known (double (bit-or (i32 x) (i32 y))))
+                "&" (known (double (bit-and (i32 x) (i32 y))))
+                "^" (known (double (bit-xor (i32 x) (i32 y))))
+                "<<" (known (double (unchecked-int (bit-shift-left (long (i32 x)) sh))))
+                ">>" (known (double (bit-shift-right (long (i32 x)) sh)))
+                ">>>" (known (double (unsigned-bit-shift-right (bit-and (long (i32 x)) 0xffffffff) sh)))
+                [:unknown]))))
+    [:unknown]))
+
+(defn- rewrite-refs
+  "references to names (an enum's members, a namespace's exported variables) as members of o"
+  [f names o]
+  (when f
+    (let [t (ty f) pp (ps f) rw #(rewrite-refs % names o)
+          walk (fn [x] (cond (seq? x) (rw x) (vector? x) (mapv rw x) :else x))
+          keep-kvs (fn [parts] (form t parts (second (split f))))]
+      (case t
+        "Identifier" (if (names (pp 0)) (smember o (sid (pp 0))) f)
+        "MemberExpression" (keep-kvs [(rw (pp 0)) (if (kv f :computed) (rw (pp 1)) (pp 1))])
+        "Property"
+        (let [kvs (second (split f))
+              kvs (if (and (kv f :shorthand) (= "Identifier" (ty (pp 2))) (names (p (pp 2) 0)))
+                    (vec (remove #(= :shorthand (first %)) kvs))
+                    kvs)]
+          (form t [(pp 0) (if (kv f :computed) (rw (pp 1)) (pp 1)) (rw (pp 2))] kvs))
+        "MethodDefinition" (keep-kvs [(pp 0) (if (kv f :computed) (rw (pp 1)) (pp 1)) (rw (pp 2))])
+        "PropertyDefinition" (keep-kvs [(if (kv f :computed) (rw (pp 0)) (pp 0)) (rw (pp 1))])
+        "VariableDeclarator" (keep-kvs (if (> (count pp) 1) [(pp 0) (rw (pp 1))] pp))
+        ("FunctionDeclaration" "FunctionExpression") (keep-kvs [(pp 0) (pp 1) (rw (pp 2))])
+        "ArrowFunctionExpression" (keep-kvs [(pp 0) (rw (pp 1))])
+        ("ClassDeclaration" "ClassExpression") (keep-kvs [(pp 0) (rw (pp 1)) (rw (pp 2))])
+        ("CatchClause" "LabeledStatement") (keep-kvs [(pp 0) (rw (pp 1))])
+        ("BreakStatement" "ContinueStatement" "MetaProperty" "ImportDeclaration" "ExportAllDeclaration" "Literal") f
+        "ExportSpecifier" (keep-kvs [(rw (pp 0)) (pp 1)])
+        (keep-kvs (mapv walk pp))))))
+
+(defn- enum-decl [f mode scope]
+  (let [[id body] (ps f)
+        id (clear id)
+        members (p body 0)
+        member-name (fn [m] (let [k (p m 0)]
+                              (cond (= "Identifier" (ty k)) (p k 0)
+                                    (and (= "Literal" (ty k)) (string? (p k 0))) (p k 0)
+                                    :else (fail "an enum member's computed name"))))
+        names (set (map member-name members))
+        out (loop [ms members vals {} prev [:num -1.0] prev-name "" acc []]
+              (if-let [m (first ms)]
+                (let [nm (member-name m)
+                      key #(if (= "Literal" (ty (p m 0))) (p m 0) (sstr nm))
+                      init0 (p m 1)
+                      [v init]
+                      (cond init0 (let [v (enum-eval init0 id vals)]
+                                    [v (if (= :num (first v)) (snum (second v)) (rewrite-refs (node init0) names id))])
+                            (= :num (first prev)) (let [v (known (+ (second prev) 1))]
+                                                    [v (if (= :num (first v))
+                                                         (snum (second v))
+                                                         (list 'js/BinaryExpression "+" (member-ref id prev-name) (snum 1)))])
+                            (= :unknown (first prev)) [[:unknown] (list 'js/BinaryExpression "+" (member-ref id prev-name) (snum 1))]
+                            :else [[:unknown] (list 'js/UnaryExpression "void" (snum 0))])
+                      st (if (= :str (first v))
+                           (sexpr (sassign (scomputed id (key)) init))
+                           (sexpr (sassign (scomputed id (sassign (scomputed id (key)) init)) (key))))]
+                  (recur (rest ms) (assoc vals nm v) v nm (conj acc st)))
+                acc))]
+    (iife id id out mode scope)))
+
+(defn- namespace-decl [f mode scope]
+  (let [[kind id body] (ps f)
+        [id body] (if (= "TSQualifiedName" (ty id))
+                    [(p id 0) (list 'js/TSModuleBlock [(sexport (list 'js/TSModuleDeclaration kind (p id 1) body))])]
+                    [id body])]
+    (if (= "TSQualifiedName" (ty id))
+      (namespace-decl (list 'js/TSModuleDeclaration kind id body) mode scope)
+      (let [id (clear id)]
+        (if (nil? body)
+          []
+          (let [;; a body that declares the namespace's own name gets the object under a fresh name, as tsc does (N_1): a
+                ;; placeholder no identifier can spell while the body is stripped, renamed after
+                param (if (declares-name? (p body 0) (p id 0)) (sid (str (p id 0) " ")) id)
+                exports (set (for [st (p body 0)
+                                   :when (and (= "ExportNamedDeclaration" (ty st)) (= "VariableDeclaration" (ty (p st 0)))
+                                              (not (declared? (p st 0))))
+                                   d (p (p st 0) 1)
+                                   nm (pattern-names (p d 0))]
+                               nm))
+                b (binding [*nsp* {:id param :exports exports}] (stmts (p body 0) false))]
+            (if (empty? b)
+              (do (when (and (not= mode :ns) (nil? *nsp*)) (swap! *types* conj (p id 0)))
+                  [])
+              (let [b (if (seq exports) (mapv #(rewrite-refs % exports param) b) b)]
+                (if (= param id)
+                  (iife id id b mode scope)
+                  (let [names (set (ident-names b))
+                        fresh (first (remove names (map #(str (p id 0) "_" %) (iterate inc 1))))
+                        from (p param 0)
+                        b (mapv #(rename-ident % from fresh) b)]
+                    (iife id (sid fresh) b mode scope)))))))))))
+
+(defn- declares-name?
+  "whether a namespace's statements declare name at their top level (a class, function, enum, namespace, variable or import
+  alias the strip keeps)"
+  [l nm]
+  (boolean
+   (some (fn [st]
+           (let [d (if (and (= "ExportNamedDeclaration" (ty st)) (p st 0)) (p st 0) st)]
+             (when-not (declared? d)
+               (case (ty d)
+                 ("ClassDeclaration" "FunctionDeclaration" "TSEnumDeclaration")
+                 (and (= "Identifier" (ty (p d 0))) (= nm (p (p d 0) 0)))
+                 "TSModuleDeclaration"
+                 (let [r (loop [r (p d 1)] (if (= "TSQualifiedName" (ty r)) (recur (p r 0)) r))]
+                   (and (= "Identifier" (ty r)) (= nm (p r 0))))
+                 "VariableDeclaration" (some #(some #{nm} (pattern-names (p % 0))) (p d 1))
+                 "TSImportEqualsDeclaration" (and (not (type-only? d)) (= nm (p (p d 0) 0)))
+                 false))))
+         l)))
+
+(defn- ident-names [b] (for [x (tree-seq coll? seq b) :when (and (seq? x) (= "Identifier" (ty x)))] (p x 0)))
+
+(defn- rename-ident [f from to]
+  (cond (and (seq? f) (= "Identifier" (ty f)) (= from (p f 0))) (apply list (first f) to (drop 2 f))
+        (seq? f) (apply list (map #(rename-ident % from to) f))
+        (vector? f) (mapv #(rename-ident % from to) f)
+        :else f))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the program's imports and exports
+
+(defn- value-names [l]
+  (set (for [st l
+             :let [d (if (and (#{"ExportNamedDeclaration" "ExportDefaultDeclaration"} (ty st)) (p st 0)) (p st 0) st)]
+             nm (case (ty d)
+                  "VariableDeclaration" (mapcat #(pattern-names (p % 0)) (p d 1))
+                  ("FunctionDeclaration" "ClassDeclaration") (when (p d 0) [(p (p d 0) 0)])
+                  "ImportDeclaration" (map #(p (import-local %) 0) (p d 0))
+                  "TSImportEqualsDeclaration" [(p (p d 0) 0)]
+                  nil)]
+         nm)))
+
+(defn- elide-exports [l]
+  (let [values (value-names l)
+        type-only (fn [f] (and (= "Identifier" (ty f)) (contains? @*types* (p f 0)) (not (values (p f 0)))))]
+    (vec (keep (fn [st]
+                 (case (ty st)
+                   "ExportNamedDeclaration"
+                   (let [[d specs src] (ps st)]
+                     (if (and (nil? d) (nil? src) (seq specs))
+                       (let [keep (vec (remove #(type-only (p % 0)) specs))]
+                         (when (seq keep) (form (ty st) [d keep src] (second (split st)))))
+                       st))
+                   "ExportDefaultDeclaration" (when-not (type-only (p st 0)) st)
+                   "TSExportAssignment" (when-not (type-only (p st 0))
+                                          (sexpr (sassign (smember (sid "module") (sid "exports")) (p st 0))))
+                   st))
+               l))))
+
+(defn- uses
+  "the names the program references (every identifier but a property's, a label's and an import's own)"
+  [f u]
+  (when (seq? f)
+    (let [pp (ps f)
+          walk (fn [x] (cond (seq? x) (uses x u) (vector? x) (doseq [y x] (uses y u))))]
+      (case (ty f)
+        "Identifier" (swap! u conj (pp 0))
+        ("ImportDeclaration" "BreakStatement" "ContinueStatement" "MetaProperty" "ImportAttribute" "ExportAllDeclaration" "Literal") nil
+        "TSImportEqualsDeclaration" (walk (pp 1))
+        "MemberExpression" (do (walk (pp 0)) (when (kv f :computed) (walk (pp 1))))
+        ("Property" "MethodDefinition") (do (when (kv f :computed) (walk (pp 1))) (walk (pp 2)))
+        "PropertyDefinition" (do (when (kv f :computed) (walk (pp 0))) (walk (pp 1)))
+        "LabeledStatement" (walk (pp 1))
+        "ExportSpecifier" (walk (pp 0))
+        (doseq [x pp] (walk x))))))
+
+(defn- elide-imports
+  "the imports the program does not use dropped (by name), and those whose name a value of the file declares too (only a
+  type's can: tsc rejects the clash otherwise); an import alias left a const"
+  [l]
+  (let [u (atom #{})
+        values (value-names (remove #(#{"ImportDeclaration" "TSImportEqualsDeclaration"} (ty %)) l))]
+    (doseq [st l] (uses st u))
+    (vec (keep (fn [st]
+                 (case (ty st)
+                   "ImportDeclaration"
+                   (let [[specs src] (ps st)]
+                     (if (seq specs)
+                       (let [keep (vec (filter #(let [nm (p (import-local %) 0)] (and (contains? @u nm) (not (values nm)))) specs))]
+                         (when (seq keep) (form (ty st) [keep src] (second (split st)))))
+                       st))
+                   "TSImportEqualsDeclaration"
+                   (let [[id r] (ps st)]
+                     (when (and (contains? @u (p id 0)) (not (values (p id 0))))
+                       (svar "const" id (if (= "TSExternalModuleReference" (ty r)) (scall (sid "require") [(p r 0)]) (entity r)))))
+                   st))
+               l))))
+
+(defn- module-syntax? [l]
+  (boolean (some #(#{"ImportDeclaration" "ExportNamedDeclaration" "ExportDefaultDeclaration" "ExportAllDeclaration"} (ty %)) l)))
+
+(defn module?
+  "whether stripped forms are a module's (an import or an export at the top level, or import.meta anywhere: typescript-go's
+  isFileProbablyExternalModule): the goal JavaScript reads them in"
+  [prog]
+  (or (module-syntax? (second (rest prog)))
+      (boolean (some #(and (seq? %) (= "MetaProperty" (ty %)) (= "import" (p (p % 0) 0))) (tree-seq coll? seq prog)))))
+
+(defn strip
+  "a TypeScript program's forms (jsi dump --ts --lines) stripped to JavaScript's, as jsi strip strips them; a module whose
+  imports and exports were all types stays a module, as tsc emits it (`export {};`)"
+  [prog]
+  (binding [*types* (atom #{}) *nsp* nil]
+    (let [[[kind l] kvs] (split prog)
+          esm (module-syntax? l)]
+      (top-type-names l)
+      (let [l (stmts l true)
+            l (elide-exports l)
+            l (prologue (elide-imports l))
+            l (if (and esm (not (module-syntax? l))) (conj l (list 'js/ExportNamedDeclaration nil [] nil)) l)]
+        (form "Program" [kind l] kvs)))))
+
+(defn -main
+  "strip TSDUMP: the stripped forms' :lines print (JavaScript) on stdout, or the error; forms TSDUMP: the stripped forms"
+  [verb & args]
+  (case verb
+    "forms" (let [f (js/read-dump (js/slurp-text (first args)))]
+              (println (if (js/error? f) (pr-str f) (try (js/canonical (strip f))
+                                                         (catch arbace.lang.ExceptionInfo e (pr-str (list 'js/error 'StripError (.getMessage e))))))))
+    "strip" (let [f (js/read-dump (js/slurp-text (first args)))]
+              (if (js/error? f)
+                (do (println (pr-str f)) (System/exit 1))
+                (print (js/lines-text (strip f)))))
+    (do (println (str "arbace.repr.js.strip: unknown verb " verb)) (System/exit 2))))

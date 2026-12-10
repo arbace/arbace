@@ -33,25 +33,32 @@ check_run() {
   export GOMEMLIMIT=${REPR_JS_GOMEMLIMIT:-1200MiB}
   t0=$(date -u +%s)
   jsi_build; exe=$(jsi_exe)
-  rm -rf "$work"; mkdir -p "$work/dump" "$work/lines" "$work/relines" "$work/a" "$work/b" "$work/shards"
+  rm -rf "$work"; mkdir -p "$work/dump" "$work/lines" "$work/relines" "$work/a" "$work/b" "$work/shards" \
+    "$work/strip" "$work/stripped" "$work/restrip" "$work/s" "$work/sb"
   (cd "$root" && arbace_tool -m arbace.repr.js.check plan "$work" "$root/test/js/features.edn" "$@")
   # shards: round-robin over the cases (the files of a directory are alike in size)
   awk -F'\t' -v n="$jobs" -v w="$work/shards" '{ print > (w "/s" (NR % n)) }' "$work/cases.tsv"
   for s in "$work"/shards/s*; do
     awk -F'\t' -v w="$work" '{ printf "%s\t%s\t%s/dump/%s.dump\n", $4, $5, w, $1 }' "$s" > "$s.dumps"
+    # TypeScript's units (not .d.ts) stripped by jsi too (§9.5), against the mirror in pass a
+    awk -F'\t' -v w="$work" '$4 == "ts" { printf "ts\t%s\t%s/strip/%s.dump\n", $5, w, $1 }' "$s" > "$s.strips"
   done
-  for s in "$work"/shards/s*[0-9]; do "$exe" dump --batch "$s.dumps" & done; wait
+  for s in "$work"/shards/s*[0-9]; do
+    { "$exe" dump --batch "$s.dumps"; [ ! -s "$s.strips" ] || "$exe" strip --batch "$s.strips"; } &
+  done; wait
   for s in "$work"/shards/s*[0-9]; do (cd "$root" && arbace_tool -m arbace.repr.js.check a "$s" "$work") & done; wait
   for s in "$work"/shards/s*[0-9]; do
     n=$(basename "$s")
     awk -F'\t' 'NR == FNR { g[$1] = $4; next } $2 == "printed" { printf "%s\t%s/lines/%s.js\t%s/relines/%s.dump\tlines\n", g[$1], w, $1, w, $1 }' \
       w="$work" "$s" "$work/a/$n.tsv" > "$s.relines"
+    awk -F'\t' '$2 == "stripped" { printf "%s\t%s/stripped/%s.js\t%s/restrip/%s.dump\tlines\n", $5, w, $1, w, $1 }' \
+      w="$work" "$work/s/$n.tsv" >> "$s.relines"
     "$exe" dump --batch "$s.relines" &
   done; wait
   for s in "$work"/shards/s*[0-9]; do (cd "$root" && arbace_tool -m arbace.repr.js.check b "$s" "$work") & done; wait
   local rc=0
   (cd "$root" && arbace_tool -m arbace.repr.js.check judge "$work" "$known_path" "$record_path" "$record") || rc=$?
-  [ -n "$keep" ] || rm -rf "$work/dump" "$work/lines" "$work/relines"
+  [ -n "$keep" ] || rm -rf "$work/dump" "$work/lines" "$work/relines" "$work/strip" "$work/stripped" "$work/restrip"
   echo "repr-js check: wall $(( $(date -u +%s) - t0 )) s ($work)"
   return $rc
 }

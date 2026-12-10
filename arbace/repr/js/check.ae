@@ -15,6 +15,7 @@
 
   Judged by test262's metadata and the round trip alone: no JavaScript engine and no other tool at check time."
   (:require [arbace.repr.js :as js]
+            [arbace.repr.js.strip :as strip]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -115,6 +116,7 @@
   (let [oos (features-scope features)
         cases (java.util.ArrayList.)
         classed (StringBuilder.)
+        ts-errors (StringBuilder.)
         add (fn [corpus path goal file expect group] (.add cases [corpus path goal file expect group]))]
     (doseq [^String spec specs
             :when (.startsWith spec "typescript=")]
@@ -126,12 +128,14 @@
         (doseq [us (partition-by first rows)]
           (let [case-path (ffirst us)
                 names (map #(nth % 2) us)
-                exp (ts-expected (idx (baseline-key (base-name case-path))) names codes)]
+                exp (ts-expected (idx (baseline-key (base-name case-path))) names codes)
+                all-errors (ts-expected (idx (baseline-key (base-name case-path))) names (constantly true))]
             (doseq [[_ i nm kind file] us
                     :let [path (str case-path "|" nm)]]
               (if-let [why (ts-out-of-scope kind)]
                 (.append classed (row corpus path "out-of-scope" why))
                 (let [cs (exp nm)]
+                  (when-let [es (seq (all-errors nm))] (.append ts-errors (row path (apply str (interpose "," es)))))
                   (add corpus path kind file (if (seq cs) (str "TS" (apply str (interpose "," cs))) "ok") ""))))))))
     (doseq [^String spec specs
             :when (not (.startsWith spec "typescript="))]
@@ -165,9 +169,13 @@
                           ["control" "control.js" "script" f]))]
       (add "control" (str "mutated:" p) g f "control-mutated" "")
       (add "control" (str "negative:" p) g f (if (#{"ts" "dts"} g) "TS1005" "SyntaxError") ""))
+    ;; with TypeScript's cases a third: a unit's strip against a perturbed mirror
+    (when-let [[c p g f] (first (filter #(and (= "ok" (nth % 4)) (= "ts" (nth % 2))) cases))]
+      (add "control" (str "strip:" p) g f "control-strip" ""))
     (js/spit-text (str work "/cases.tsv")
                   (apply str (map-indexed (fn [i [c p g f e gr]] (row i c p g f e gr)) cases)))
     (js/spit-text (str work "/classed.tsv") (str classed))
+    (js/spit-text (str work "/ts-errors.tsv") (str ts-errors))
     (println (str "repr-js check: " (count cases) " cases planned"))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -181,16 +189,46 @@
         c (.charAt s (int i))]
     (str (subs s 0 i) (if (= c \x) \y \x) (subs s (min n (inc i))))))
 
+(defn- strip-case
+  "a TypeScript case's strip (§9.5): jsi's (WORK/strip/ID.dump) against the mirror's, arbace.repr.js.strip, on the read forms
+  f: [STATUS DETAIL DIGEST GOAL], STATUS stripped (the two equal, their :lines print in WORK/stripped/ID.js, DIGEST the
+  canonical text's, GOAL the one JavaScript reads it in: module with an import or an export, else script), strip-error (both refuse it, DETAIL the message), differ or crash; a control's mirror perturbed (an empty statement
+  appended to the program)"
+  [work id f control?]
+  (try
+    (let [g (js/read-dump (js/slurp-text (str work "/strip/" id ".dump")))
+          m (try (let [m (strip/strip f)]
+                   (if control?
+                     (let [[k l & more] (rest m)] (apply list (first m) k (conj l (list 'js/EmptyStatement)) more))
+                     m))
+                 (catch arbace.lang.ExceptionInfo e (list 'js/error 'StripError (.getMessage e))))]
+      (cond (and (js/error? g) (js/error? m))
+            (if (= (take 3 g) (take 3 m)) ["strip-error" (nth g 2) ""] ["differ" (str "jsi: " (nth g 2) "; mirror: " (nth m 2)) ""])
+            (js/error? g) ["differ" (str "jsi: " (nth g 2) "; the mirror strips it") ""]
+            (js/error? m) ["differ" (str "mirror: " (nth m 2) "; jsi strips it") ""]
+            :else (let [cg (js/canonical g)]
+                    (if (= cg (js/canonical m))
+                      (let [goal (if (strip/module? g) "module" "script")]
+                        (js/spit-text (str work "/stripped/" id ".js") (js/lines-text g))
+                        ;; the forms JavaScript's read must give: the program's goal the one it reads in
+                        ["stripped" "" (sha256 (js/canonical (apply list (first g) (keyword goal) (drop 2 g)))) goal])
+                      ["differ" "jsi's strip and the mirror's give other forms" ""]))))
+    (catch Throwable e ["crash" (str (.getName (class e)) ": " (.getMessage e)) ""])))
+
 (defn pass-a
   "SHARD's cases (lines of cases.tsv): WORK/a/SHARD.tsv, ID STATUS DETAIL DIGEST; STATUS rejected (DETAIL the constructor
   and the message), weave, full, ae, crash (each a failure of that check) or printed (the :lines print in WORK/lines/ID.js,
-  DIGEST the canonical text's)"
+  DIGEST the canonical text's); the TypeScript cases' strips in WORK/s/SHARD.tsv, ID STATUS DETAIL DIGEST (strip-case)"
   [shard work]
-  (let [sb (StringBuilder.)]
+  (let [sb (StringBuilder.)
+        ss (StringBuilder.)]
     (doseq [l (lines-of shard)]
-      (let [[id _ _ _ file expect] (tsv l)
+      (let [[id _ _ goal file expect] (tsv l)
             r (try
                 (let [f (js/read-dump (js/slurp-text (str work "/dump/" id ".dump")))]
+                  (when (and (= goal "ts") (not (js/error? f)))
+                    (let [[s d g gl] (strip-case work id f (= expect "control-strip"))]
+                      (.append ss (row id s (.replace ^String d "\n" " ") g (or gl "")))))
                   (if (js/error? f)
                     ["rejected" (str (second f) (when-let [c (js/opt f :code)] (str " TS" c)) ": " (nth f 2)) ""]
                     (let [text (js/slurp-text file)
@@ -201,7 +239,8 @@
                             ["printed" "" (sha256 (js/canonical f))])))))
                 (catch Throwable e ["crash" (str (.getName (class e)) ": " (.getMessage e)) ""]))]
         (.append sb (row id (r 0) (.replace ^String (r 1) "\n" " ") (r 2)))))
-    (js/spit-text (str work "/a/" (.getName (java.io.File. ^String shard)) ".tsv") (str sb))))
+    (js/spit-text (str work "/a/" (.getName (java.io.File. ^String shard)) ".tsv") (str sb))
+    (js/spit-text (str work "/s/" (.getName (java.io.File. ^String shard)) ".tsv") (str ss))))
 
 (defn pass-b
   "A's results of SHARD: WORK/b/SHARD.tsv, ID STATUS DETAIL; STATUS pass, or reread (the :lines print rejected) or lines (it
@@ -219,7 +258,22 @@
                             :else ["pass" ""]))
                     (catch Throwable e ["crash" (str (.getName (class e)) ": " (.getMessage e))]))]
             (.append sb (row id (r 0) (r 1)))))))
-    (js/spit-text (str work "/b/" nm ".tsv") (str sb))))
+    (js/spit-text (str work "/b/" nm ".tsv") (str sb))
+    ;; the stripped prints read again by JS1's reader (the module goal): the stripped forms again
+    (let [sb (StringBuilder.)
+          f (java.io.File. (str work "/s/" nm ".tsv"))]
+      (when (.exists f)
+        (doseq [l (lines-of (.getPath f))]
+          (let [[id status _ digest] (tsv l)]
+            (when (= status "stripped")
+              (let [r (try
+                        (let [f (js/read-dump (js/slurp-text (str work "/restrip/" id ".dump")))]
+                          (cond (js/error? f) ["reread" (str (second f) ": " (nth f 2))]
+                                (not= digest (sha256 (js/canonical f))) ["lines" "the stripped print reads to other forms"]
+                                :else ["pass" ""]))
+                        (catch Throwable e ["crash" (str (.getName (class e)) ": " (.getMessage e))]))]
+                (.append sb (row id (r 0) (r 1))))))))
+      (js/spit-text (str work "/sb/" nm ".tsv") (str sb)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; judge
@@ -257,13 +311,22 @@
   (let [cases (map tsv (lines-of (str work "/cases.tsv")))
         a (read-results (str work "/a"))
         b (read-results (str work "/b"))
-        known (if (.exists (java.io.File. ^String known-path)) (:known (read-string (js/slurp-text known-path))) {})
+        s (read-results (str work "/s"))
+        sb (read-results (str work "/sb"))
+        ;; a TypeScript case's strip: pass, strip-error (both strippers refuse it), or a failure (differ, reread, lines, crash)
+        strip-out (fn [id] (when-let [[st d] (s id)]
+                             (if (= st "stripped") (let [[st2 d2] (sb id)] [(or st2 "missing") (or d2 "")]) [st d])))
+        kf (if (.exists (java.io.File. ^String known-path)) (read-string (js/slurp-text known-path)) {})
+        known (or (:known kf) {})
+        ;; the strip's known divergences: a stripped print JavaScript rejects where tsc reports nothing, by CORPUS:PATH
+        strip-known (or (:strip-known kf) {})
         outs (into {} (for [[id c p g _ e gr] cases] [id (outcome (a id) (b id))]))
         verdict (fn [[id c p g _ e gr]]
                   (let [[k x y] (outs id)]
                     (case e
                       "ok" (if (= k :read) :pass :fail)
                       "control-mutated" (if (= k :read) :control-passed :control-held)
+                      "control-strip" (if (= "differ" (first (strip-out id))) :control-held :control-passed)
                       "either" :either
                       (if (= k :rejected)
                         (if (expected-rejection? e x) (if (= c "control") :control-passed :pass) :fail)
@@ -285,6 +348,21 @@
                                    (str (name k) (when x (str " " x)) (when y (str ": " y))))
                      "rejected in every goal")])
         all (concat rows erows)
+        ;; a stripped print JavaScript's reader rejects (an early error) is classed invalid-js when tsc reports an error on the
+        ;; unit too (its baselines: TypeScript's checker holds such a program invalid), else it fails
+        ts-errors (let [f (str work "/ts-errors.tsv")]
+                    (if (.exists (java.io.File. f)) (into {} (map (comp vec tsv) (lines-of f))) {}))
+        srows (for [[id c p g _ e] cases
+                    :when (not= c "control")
+                    :let [o (strip-out id)]
+                    :when o]
+                (cond (and (= "reread" (first o)) (ts-errors p))
+                      [c p g "invalid-js" (str (second o) " (tsc: TS" (ts-errors p) ")")]
+                      (and (= "reread" (first o)) (strip-known (str c ":" p)))
+                      [c p g "known" (str (second o) " (" (strip-known (str c ":" p)) ")")]
+                      :else [c p g (first o) (second o)]))
+        sbad (remove #(#{"pass" "strip-error" "invalid-js" "known"} (nth % 3)) srows)
+        strip-stale (remove (set (for [r srows :when (= "known" (nth r 3))] (str (first r) ":" (second r)))) (keys strip-known))
         known? (fn [[c p g v]] (contains? known (str c ":" p)))
         bad (remove #(or (#{"pass" "control-held"} (nth % 3)) (known? %)) all)
         known-hit (filter #(and (not (#{"pass" "control-held"} (nth % 3))) (known? %)) all)
@@ -298,15 +376,21 @@
                  :controls (count-by controls #(nth % 3))
                  :known (count known-hit)
                  :classed (count-by classed #(nth % 2))
-                 :failing (count bad)}]
+                 :failing (+ (count bad) (count sbad))}
+        summary (if (seq srows) (assoc summary :strip (count-by srows #(nth % 3))) summary)]
     (js/spit-text (str work "/results.tsv") (apply str (map #(apply row %) all)))
+    (js/spit-text (str work "/strip.tsv") (apply str (map #(apply row %) srows)))
+    (doseq [r (take 40 sbad)] (println (str "repr-js check: STRIP FAIL " (apply str (interpose " " r)))))
     (js/spit-text (str work "/summary.edn") (with-out-str (prn summary)))
     (doseq [r (take 40 bad)] (println (str "repr-js check: FAIL " (apply str (interpose " " r)))))
     (when (> (count bad) 40) (println (str "repr-js check: ... and " (- (count bad) 40) " more (" work "/results.tsv)")))
     (doseq [k known-stale] (println (str "repr-js check: known but passing or not run: " k)))
+    (doseq [k strip-stale] (println (str "repr-js check: strip known but passing or not run: " k)))
     (println (str "repr-js check: " (pr-str summary)))
-    (let [rec {:by-corpus (:by-corpus summary) :classed (:classed summary) :known (:known summary)}
-          ok (and (empty? bad) (every? #(= "control-held" (nth % 3)) controls) (= 2 (count controls)))]
+    (let [rec (cond-> {:by-corpus (:by-corpus summary) :classed (:classed summary) :known (:known summary)}
+                (:strip summary) (assoc :strip (:strip summary)))
+          ok (and (empty? bad) (empty? sbad) (every? #(= "control-held" (nth % 3)) controls)
+                  (= (count controls) (count (filter #(= "control" (second %)) cases))) (>= (count controls) 2))]
       (cond (= record "record")
             (if ok
               (do (js/spit-text record-path (str ";; bin/repr-js check --record (doc/js/SPEC.md §8): the round trip's counts by corpus and verdict\n"

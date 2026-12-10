@@ -238,7 +238,11 @@ unit's goal is its extension's: `.ts`, `.mts`, `.cts` TypeScript (`Options{TS}`)
 (`Options{TS, DTS}`: an ambient context throughout, read and printed only, never stripped), `.js` and its kin JavaScript as
 TypeScript's parser reads it (its JSDoc-free syntax with the errors `checkJSSyntax` gives, 8xxx); `.json`, `.tsx`, `.jsx` and other
 extensions are out of scope (`.tsx` and `.jsx` parked with JSX, JSS1). Every TypeScript unit is read with the Module goal's lexical
-grammar (no HTML-like comments), as typescript-go's scanner reads it.
+grammar (no HTML-like comments), as typescript-go's scanner reads it. A unit that is an external module (an import or an export at its
+top level; typescript-go's `isFileProbablyExternalModule` but `import.meta`) and spells `await` is read again with its top level in the
+await context, as typescript-go's `reparseTopLevelAwait` does (it reparses only the statements holding an `await` identifier; the whole
+unit gives the same trees), `await` still a binding identifier there (`var await`, `import await`: the checker's TS1262, not the
+parser's); a declaration file is not.
 
 ### 9.2 The nodes
 
@@ -310,12 +314,68 @@ with its arguments filled in. The codes the front end may give are those typescr
 (`tests/baselines/reference/CASE.errors.txt` and its variants): rejected when the baseline holds an error of a parser code on that unit,
 read otherwise; the code is checked, the line and column where typescript-go's parser stops at the first error.
 
+`test/js/ts-parser-codes.edn` is made from typescript-go's sources by `jsi ts-codes` (each code's message, kind `:parse` or not, and
+its sites); a code of kind `:parse` in a baseline makes the unit's expectation a rejection with one of the unit's parse codes. JS2 stops at
+its first error where typescript-go recovers and goes on, so a unit may be rejected with another of typescript-go's codes than the
+baseline's, or accepted where the baseline's code is a recovery's or a grammar check typescript-go's parser makes outside its grammar:
+`test/js/ts-known.edn`'s `:known` holds each such unit by `typescript:CASE|UNIT` with its reason, in the classes accept-grammar (the
+baseline's code a check or recovery JS2's grammar does not make), accept-regex (only regular expressions' errors, which typescript-go's
+scanner checks against the target), reject-othercode (rejected with another parse code), reject-es (an ECMAScript check JS2 keeps),
+reject-stricter (rejected where the baseline has no parse error: JS2's grammar stricter than typescript-go's parser, the error the
+checker's) and manual (a unit outside the program; an option's error). `bin/repr-js check typescript` holds every unit to its
+expectation or its known entry, a known entry that passes or does not run reported, and the counts to `test/js/ts-results.edn`.
+
 ### 9.5 Stripping
 
-`arbace.repr.js.strip` (and its Go twin in `go/arbace/js`) turns a TypeScript Program's forms into JavaScript's, as Bun (esbuild) does
-(JSS6 (a)): types, type-only imports and exports, interfaces, type aliases, `declare`d declarations, overloads, `abstract` members,
-non-null assertions, `as`, `satisfies` and type assertions removed; enums (numeric with their reverse mapping, string, `const enum` as
-esbuild under isolatedModules), namespaces with values, parameter properties and legacy decorators lowered; class fields with
-useDefineForClassFields' define semantics. The two strippers give equal forms on every TypeScript unit, and the stripped forms print as
-JavaScript JS1's reader reads back to the same forms.
+`arbace.repr.js.strip` (and its Go twin in `go/arbace/js`, `Strip`; `jsi strip FILE`, `bin/repr-js strip`) turns a TypeScript Program's
+forms into JavaScript's, as Bun (esbuild) does (JSS6 (a)): types, type-only imports and exports, interfaces, type aliases, `declare`d
+declarations, overloads, `abstract` members, index signatures, `this` parameters, non-null assertions, `as`, `satisfies`, instantiation
+expressions and type assertions removed; enums (numeric with their reverse mapping, string, `const enum` as esbuild under
+isolatedModules), namespaces with values, parameter properties and legacy decorators lowered; class fields with useDefineForClassFields'
+define semantics. Every TypeScript field of a kept node goes (§9.2's keywords, `:asi`, `:optional` but optional chaining's). The two
+strippers give equal forms on every TypeScript unit, and the stripped forms print as JavaScript JS1's reader reads back to the same
+forms (in the Module goal when they hold an import, an export or `import.meta`, else the Script goal). A declaration file is not
+stripped. The shapes, those tsc emits for its ESNext target where it lowers:
+
+- An assertion's removal parenthesizes an object, function or class expression it leaves at an expression's head
+  (`<any>{}` → `({})`); a parenthesized assertion leaves the parentheses it had.
+- `enum E { A = 1, B, C = "c" }` → `var E; ((E) => { E[E["A"] = 1] = "A"; E[E["B"] = 2] = "B"; E["C"] = "c"; })(E || (E = {}));`:
+  a member's value folded when it is an integer (a safe integer, not -0) of literals, earlier members (`A`, `E.A`, `E["A"]`) and the
+  arithmetic, bitwise and shift operators with JavaScript's semantics, else its initializer kept with earlier members' names as
+  `E.A`; a member without one the previous plus one (`E.P + 1` after an unfolded one, `void 0` after a string).
+- `namespace N { export let a = 1; ... }` → `var N; ((N) => { N.a = 1; ... })(N || (N = {}));`: an exported variable's references
+  `N.a`, an exported function's or class's `N.f = f;` after it, a nested one's argument `N.B || (N.B = {})`, `A.B.C` nested
+  namespaces; a namespace with no values is removed (a type's name). When the body declares the namespace's own name (`namespace m1 {
+  export class m1 {} }`) the object is the first of `m1_1`, `m1_2`, ... no identifier of the stripped body spells, as tsc names it.
+- A leading string-literal statement left first in a body (a removed declaration before it; a namespace's block become a function's
+  body) is a directive, as JavaScript reads it.
+- `constructor(private x, public y = 1)` → fields `x; y;` first in the class body and `this.x = x; this.y = y;` after the body's
+  directives, or after its first `super(...)` statement.
+- Legacy decorators (`experimentalDecorators`): `__decorate([d, __param(0, p)], C.prototype, "m", null)` after the class for a
+  member (`void 0` the descriptor of a field, `C` the target of a static member), and a decorated class (or a constructor's decorated
+  parameter) `let C = class C {...}; ...; C = __decorate([d], C);`. tslib's `__decorate` and `__param` are expected in scope.
+- `import x = require("m")` → `const x = require("m")`; `import x = N.y` → `const x = N.y`, inside a namespace `N.x = ...` when
+  exported; `export = x` → `module.exports = x`; `import<T>("m")` (a call of `import` with type arguments) → `import("m")`.
+- Unused imports are elided by name (no type information: a name used only in a type is unused once the types go), and an import whose
+  name a value of the file declares too (only a type's can be, or tsc rejects the clash); a module whose imports and exports were all
+  types gets tsc's `export {};`.
+
+Its divergences, by design: names are not resolved, so a shadowing local is rewritten with a namespace's exported variable or an
+enum's member, and an import used only by a shadowed name stays; `assert` import attributes print as `with`. What it does not lower is
+a `(js/error StripError "message")`, the same from both strippers: auto-accessors (`accessor`, which JS1 does not read), decorators on
+class expressions, anonymous classes, private or computed-private members and static blocks, a decorator naming a private member,
+parameter properties with patterns, destructuring or specifier exports and `export =` in a namespace, an enum member's computed name, a
+`'use strict'` directive in a function whose parameters are not simple (ES2016's early error; tsc lowers the parameters), an import
+call with other arguments than an ImportExpression holds, and an export of what cannot be exported.
+
+### 9.6 The check
+
+`bin/repr-js check typescript` reads every unit in its goal (jsi's dumps), round trips it in both modes, holds its verdict to §9.4's
+expectation, and strips each `.ts` unit that reads (`jsi strip --batch`): jsi's strip against the mirror's, form for form (a refusal
+the same StripError), the stripped forms printed in mode `:lines` and read again by JS1's reader to the same forms. A stripped print
+JavaScript rejects is classed `invalid-js` when tsc reports an error on the unit (its baselines: the program is invalid TypeScript, an
+ECMAScript early error JS2 leaves to the checker), else it fails unless `test/js/ts-known.edn`'s `:strip-known` holds it. Three
+negative controls must fail: a unit's `:full` print against a mutated original, a unit that reads presented as rejected with TS1005,
+and a unit's strip against a perturbed mirror (an empty statement appended). The counts, the strip's among them, are
+`test/js/ts-results.edn`'s.
 
