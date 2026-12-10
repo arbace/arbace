@@ -1092,6 +1092,24 @@ written from ECMA-262, all passing, in `test/js/check-selfcheck.edn`; ten contro
 cases judged against a changed expected value, three realm cases run with an intrinsic shared between their realms, `jsi selfcheck
 --share`, each failing; four `_check/` lines passing). The seven keys unchanged.
 
+**As built: JS4.5d's core, ahead** (queue 663, 2026-12-10). `go/arbace/js/rt/proxy.ae` holds the Proxy exotic object (§10.5) over
+§11.5.2's protocol: `*Proxy`, `*CallableProxy` and `*ConstructorProxy`, ProxyCreate choosing the type from the target, so a proxy is Go's
+`Callable` and `Constructor` as its target is; every internal method ValidateNonRevokedProxy, then GetMethod on the handler at each call,
+the trap with §10.5's arguments and the invariant checks in §10.5's order; no ordinary storage (OrdinarySetPrototypeOf's loop stops at a
+proxy, §10.1.2.1); `CreateListFromArrayLike` (§7.3.20); IsArray's and GetFunctionRealm's proxy steps (`ProxyIsArray`,
+`ProxyFunctionRealm`, which rt's `IsArray` and `GetFunctionRealm` call); `ProxyCreateUnchecked`, a proxy that skips its invariant checks,
+for the negative controls alone. `go/arbace/js/rt/reflect.ae` holds Reflect's thirteen functions (§28.1) as Go `BuiltinFunc`s, the
+Proxy constructor and `Proxy.revocable` with its revoker (§28.2), and `InstallProxyReflect(ag, realm)`, which NewRealm calls: %Proxy%
+(length 2, no `prototype`, `revocable`) and %Reflect% (the thirteen in §28.1's order, `@@toStringTag` "Reflect") in the realm's
+intrinsics and on its global object, the skeleton 27 intrinsics. Found by it and fixed: CompletePropertyDescriptor's accessor branch
+(§6.2.6.6) filled [[Get]] and [[Set]] without marking them present. The check: `test/js/jsi/proxy.txt`, 420 cases, each EXPECTED written
+from ECMA-262 (each trap's arguments, every invariant violation, the order each method asks its target logged through a forwarding proxy,
+revocation, a proxy of a proxy, [[Call]] and [[Construct]], QuickJS's `test_for_in_proxy`'s protocol part, Reflect on ordinary objects,
+arrays and proxies; the notation's ops in `go/arbace/jsi/selfcheckproxy.ae`), 962 cases passing in `test/js/check-selfcheck.edn`;
+fourteen more controls, all held (three changed expectations and four proxies with their invariant checks skipped, each judged against
+its checked twin's TypeError, failing; seven `_check/` lines passing). Left to JS4.5d's slice: test262's `built-ins/Proxy` (307 files)
+and `built-ins/Reflect` (153) on the machine, in the eval record. The seven keys unchanged.
+
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
 recorded as `:skip` rows of JS5 and JS6 (§11.7.4): modules, async, generators' runs, private names, the JS5 built-ins, BigInt's
