@@ -803,6 +803,18 @@ interfaces made at run time).\n"
                           (lit jrt/MethodInfo :Name (.String name) :Params ps :Return ret
                                :Modifiers (bit-or jrt/AccPublic jrt/AccAbstract)
                                :Invoke (fn ^any [^any this ^{:tag (slice any)} args]
+                                         ;; java-new4-1210 (t08395): Method.invoke dispatches virtually (JLS
+                                         ;; 15.12.4.4, Method.invoke's contract): an object of the world that
+                                         ;; implements this interface (jrt's annotation object of an interpreted
+                                         ;; annotation type, F14, whose class annotationClass lists the elements)
+                                         ;; is not a dynObject; its class's own public method of the same name and
+                                         ;; parameters is called, as the interpreter's direct call does
+                                         ;; (Rt/receiverMethod)
+                                         (let [(values _ dyn) (assert dynObject this)]
+                                           (when (and (not dyn) (!= this nil))
+                                             (let [w (dynReceiverMethod (jrt/GetClass this) c (.String name) ps)]
+                                               (when (!= w nil)
+                                                 (return ((.-Invoke w) this args))))))
                                          (let [d (dynOf this)
                                                impl (aget (.-ByKey (.DynClassOf d)) key)]
                                            (when (== impl nil)
@@ -869,6 +881,22 @@ arguments, boxed.\n"
    (list 'go/func (symbol (native-name "setField" "(Ljava/lang/Object;ILjava/lang/Object;)V"))
          [(tag 'o 'any) (tag 'i 'int32) (tag 'v 'any)]
          '(aset (arbace.core/deref (.DynFields (dynOf o))) i v))
+   '(go/func dynReceiverMethod
+      "dynReceiverMethod: the public method name(ps) of class rc's own member table with an invoker, rc not iface
+(the class of an object of the world implementing the interface iface made at run time), or nil.\n"
+      ^{:tag (* jrt/MethodInfo)} [^{:tag (* jrt/Class)} rc ^{:tag (* jrt/Class)} iface ^string name ^{:tag (slice (* jrt/Class))} ps]
+      (when (or (== rc nil) (== rc iface)) (return nil))
+      (let [info (.Info rc)]
+        (jrt/EnsureMembers info)
+        (range [i _ (.-Methods info)]
+          (let [m (addr (aget (.-Methods info) i))]
+            (when (and (== (.-Name m) name) (!= (.-Invoke m) nil) (== (len (.-Params m)) (len ps))
+                       (!= (bit-and (.-Modifiers m) jrt/AccPublic) 0))
+              (let [same true]
+                (range [j p ps]
+                  (when (!= (aget (.-Params m) j) p) (set! same false)))
+                (when same (return m)))))))
+      nil)
    '(go/func dynOf ^dynObject [^any o]
       (let [(values d ok) (assert dynObject o)]
         (when (not ok)
