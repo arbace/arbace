@@ -359,8 +359,14 @@ translation each, small beside the world. So:
   a class file of such a name would be written twice, which the run refuses. The program root's
   copies are copied from `gen/`. The output is the whole run's byte for byte: the merge's order is
   the same, a file's text depends on its forms and the renames of its own classes' literals alone.
-- **GOMEMLIMIT** is `J2G_GOMEMLIMIT`, else 20 GiB, an inherited `GOMEMLIMIT` only when lower, capped by
-  the gate's admission (`bin/gate-policy mem`).
+- **GOMEMLIMIT** is `J2G_GOMEMLIMIT`, else 36 GiB (20 GiB until 2026-12-10, the user's ruling on queue 657's runs,
+  doc/go/J2G-CACHE-SURVEY.md §8.4: the shipped program's pass 1,353 s at 20 GiB, 570 s at 30, 376 s at 36, the same
+  bytes, the peak about 1 GiB over the limit), capped by the gate's admission (`bin/gate-policy mem`), then by the
+  job's declaration less 5 GiB, never under the smaller of 20 GiB and the declaration (the gate's `GATE_STEP_MEM_GIB`,
+  else `bin/heavy-lock`'s `HEAVY_MEM_GIB`, its default 24, when j2g runs under the lock or takes it itself: the peak
+  under the declaration, far under the lock's cgroup at 125% of it), then an inherited `GOMEMLIMIT` only when lower;
+  a lock j2g takes itself with no declaration declares the limit plus 5 GiB. The gate's `go-build` and `javac-tool`
+  declare 41 and 44 GiB, so their j2g runs at 36; a step declared 24 GiB keeps 20, one of 33 runs at 28.
 - Not cut: the world. Measured on javac's world (2026-11-20): 16.73 GiB in use after a forced collection at
   the end of the load under a 16 GiB limit (18.44 GiB under 20 GiB, so about 1.7 GiB of slack), the load 604 s
   against 140 s; so 20 GiB stays the limit for javac's tool too, and the streamed run peaks near 21 GiB resident

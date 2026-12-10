@@ -14,12 +14,16 @@
 # from the checkout's sources), a source of theirs in the checkout that differs from the
 # embedded copy loaded from the checkout instead, evaluated (RT.toolSource); the Java forms'
 # analysis (arbace.classes.*) is the executable's own. GOGC is
-# 400 unless set (j2g allocates much and keeps little of it), GOMEMLIMIT 20GiB (12GiB until S6's
-# compiled namespaces; the JVM's heap
-# was 12 GB): J2G_GOMEMLIMIT, else 20GiB, an inherited GOMEMLIMIT only when lower, capped by the gate's
-# admission (bin/gate-policy mem). An inherited one no longer raises it (2026-11-20, J2G-SPEC §4.1, "The run
-# in bounded memory": javac's tool's j2g under a build's GOMEMLIMIT=40GiB grew to 40.8 GB, its live data
-# 18.4 GiB, GOGC 400 letting the heap reach the limit).
+# 400 unless set (j2g allocates much and keeps little of it), GOMEMLIMIT 36GiB (the user, 2026-12-10, on queue
+# 657's runs: the program pass 3.6 times faster than at 20GiB, three quarters of its CPU in the collector there, the
+# same bytes; 20GiB until then, 12GiB until S6's compiled namespaces; the JVM's heap was 12 GB): J2G_GOMEMLIMIT, else
+# 36GiB capped by the gate's admission (bin/gate-policy mem), then by the job's declaration less 5 GiB (never under the
+# smaller of 20GiB and the declaration: the peak stays under the declaration, the cgroup's memory.max 125% of it) when
+# there is one (the gate's GATE_STEP_MEM_GIB, else bin/heavy-lock's HEAVY_MEM_GIB, its default 24, when j2g runs
+# under that lock or takes it itself), then an inherited GOMEMLIMIT only when lower. A lock j2g takes itself with no
+# HEAVY_MEM_GIB declares the limit plus 5 GiB, at least 24. An inherited one no longer raises it (2026-11-20, J2G-SPEC
+# §4.1, "The run in bounded memory": javac's tool's j2g under a build's GOMEMLIMIT=40GiB grew to 40.8 GB, its live
+# data 18.4 GiB, GOGC 400 letting the heap reach the limit).
 # J2G_STREAM, J2G_WINDOW: the run in bounded memory (J2G-SPEC §4.1): a --program run of 10,000 classes or
 # more (J2G_STREAM unset; 1 any run, 0 none, the whole run as before) translates its classes J2G_WINDOW at a
 # time (2048) and writes each file once its classes are merged, its forms dropped: the same output.
@@ -71,7 +75,7 @@ if [ -n "${J2G_LOCK:-}" ]; then exec 8> "$J2G_LOCK"; flock 8; fi
 # the host's big-job lock around j2g alone when the gate asks for it (GTS31 (b), bin/lib/heavy.bash:
 # ARBACE_HEAVY_CMD set, ARBACE_HEAVY_HELD not)
 . "$root/bin/lib/heavy.bash"
-memlimit=20GiB
+memlimit=36GiB
 # --analyze-only is light: no heavy lock around it either
 for a in "$@"; do [ "$a" = --analyze-only ] && { memlimit=1800MiB; export ARBACE_HEAVY_HELD=${ARBACE_HEAVY_HELD:-1}; }; done
 # a Go memory size (40GiB, 1800MiB, bytes) in MiB, or -1
@@ -81,10 +85,28 @@ if [ -n "${J2G_GOMEMLIMIT:-}" ]; then
   memlimit=$J2G_GOMEMLIMIT
 else
   memlimit=$("$root/bin/gate-policy" mem "$memlimit")
+  # the job's declaration: the gate's admission, else the big-job lock's when j2g runs under it (ARBACE_HEAVY_SLOT,
+  # bin/heavy-lock's) or takes it itself with HEAVY_MEM_GIB set; the limit at most the declaration less 5 GiB, never
+  # under the smaller of 20 GiB and the declaration (657: the peak 1 to 4 GiB over the limit)
+  decl=
+  if [ -n "${GATE_STEP_MEM_GIB:-}" ]; then decl=$GATE_STEP_MEM_GIB
+  elif [ -n "${ARBACE_HEAVY_SLOT:-}" ]; then decl=${HEAVY_MEM_GIB:-24}
+  elif [ -n "${ARBACE_HEAVY_CMD:-}" ] && [ -z "${ARBACE_HEAVY_HELD:-}" ] && [ -n "${HEAVY_MEM_GIB:-}" ]; then decl=$HEAVY_MEM_GIB
+  fi
+  if [[ $decl =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    memlimit=$(awk -v m="$(mib "$memlimit")" -v d="$decl" -v l="$memlimit" 'BEGIN { c = (d - 5) * 1024; f = (d < 20 ? d : 20) * 1024
+      if (c < f) c = f; if (m >= 0 && m > c) print int(c) "MiB"; else print l }')
+  fi
   # an inherited GOMEMLIMIT (a build's, for its other tools) only when lower than j2g's own
   if [ -n "${GOMEMLIMIT:-}" ] && awk -v a="$(mib "$GOMEMLIMIT")" -v b="$(mib "$memlimit")" 'BEGIN { exit !(a >= 0 && a < b) }'; then
     memlimit=$GOMEMLIMIT
   fi
+fi
+# a lock j2g takes itself with no declaration: the limit plus 5 GiB, at least heavy-lock's default 24, so that the
+# lock's cgroup (125% of it) holds the run
+if [ -n "${ARBACE_HEAVY_CMD:-}" ] && [ -z "${ARBACE_HEAVY_HELD:-}" ] && [ -z "${HEAVY_MEM_GIB:-}" ]; then
+  HEAVY_MEM_GIB=$(awk -v m="$(mib "$memlimit")" 'BEGIN { g = int((m + 1023) / 1024) + 5; print (g < 24 ? 24 : g) }')
+  export HEAVY_MEM_GIB
 fi
 init=()
 for n in ${J2G_SOURCES:-}; do
