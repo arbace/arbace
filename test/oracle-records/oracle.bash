@@ -197,26 +197,28 @@ oracle_rustc_id() {  # GT9's :host-ids :rustc recipe (test/gate/crops/llvm-rust.
 oracle_cxx_id() {  # bin/lib/gate-run.bash's gate_cxx_id (the :cxx host, CX10; GT9's :host-ids :cxx): g++'s and clang++'s --version lines, the digests of
   # their drivers, cc1plus and clang's binary through their links, and of the headers C++'s checks read (test/cpp/host/headers.sha256's); none without either
   local g c p
-  g=$(command -v g++) && c=$(command -v clang++) || { echo none; return; }
-  g=$(readlink -f "$g"); c=$(readlink -f "$c"); p=$(readlink -f "$(g++ -print-prog-name=cc1plus 2>"$TMPDIR/oracle-cxx.err")" 2>"$TMPDIR/oracle-cxx.err")
+  # queue 639: the clang++ at its pin (ARBACE_CLANGXX, bin/lib/repr-llvm/llvm-pin.bash), its binary's bytes under ARBACE_LLVM_ROOT (the tree; empty for the host's)
+  g=$(command -v g++) && command -v "${ARBACE_CLANGXX:-clang++}" > "$TMPDIR/oracle-cxx.err" || { echo none; return; }
+  g=$(readlink -f "$g"); c=${ARBACE_LLVM_ROOT:-}/usr/lib/llvm23/bin/clang++; p=$(readlink -f "$(g++ -print-prog-name=cc1plus 2>"$TMPDIR/oracle-cxx.err")" 2>"$TMPDIR/oracle-cxx.err")
   { g++ --version 2>"$TMPDIR/oracle-cxx.err" | head -1
-    clang++ --version 2>"$TMPDIR/oracle-cxx.err" | head -1
+    "${ARBACE_CLANGXX:-clang++}" --version 2>"$TMPDIR/oracle-cxx.err" | head -1
     sha256sum < "$g" | cut -c1-64
     if [ -f "$p" ]; then sha256sum < "$p" | cut -c1-64; else echo "no cc1plus"; fi
-    sha256sum < "$c" | cut -c1-64
+    if [ -f "$c" ]; then sha256sum < "$c" | cut -c1-64; else echo "missing $c"; fi
     awk '{print $2}' "$root/test/cpp/host/headers.sha256" 2>"$TMPDIR/oracle-cxx.err" | while read -r h; do
       if [ -f "$h" ]; then sha256sum "$h"; else echo "missing $h"; fi; done; } | sha256sum | cut -c1-64
 }
 oracle_llvm_id() {  # GT9's :host-ids :llvm recipe (gt9-verbs: test/gate/steps.edn): llvm-as's --version lines, the digests of llvm-as, opt, lli and FileCheck of
-  # ${REPR_LLVM_BIN:-/usr/lib/llvm23/bin} and of ../lib/libLLVM.so.*; none without llvm-as
-  local b=${REPR_LLVM_BIN:-/usr/lib/llvm23/bin} f p m
+  # ${ARBACE_LLVM_ROOT:-}/usr/lib/llvm23/bin (queue 639: the pinned tree's real binaries; empty for the host's) and of ../lib/libLLVM.so.*; none without llvm-as at
+  # ${REPR_LLVM_BIN:-/usr/lib/llvm23/bin} (the pinned tree's wrappers, else the host's, bin/lib/repr-llvm/llvm-pin.bash)
+  local b=${REPR_LLVM_BIN:-/usr/lib/llvm23/bin} r=${ARBACE_LLVM_ROOT:-}/usr/lib/llvm23 f p m
   [ -x "$b/llvm-as" ] || { echo none; return; }
   { "$b/llvm-as" --version 2>"$TMPDIR/oracle-llvm.err"
     for f in llvm-as opt lli FileCheck; do
-      if [ -f "$b/$f" ]; then sha256sum < "$(readlink -f "$b/$f")" | cut -c1-64; else echo "missing $b/$f"; fi; done
+      if [ -f "$r/bin/$f" ]; then sha256sum < "$(readlink -f "$r/bin/$f")" | cut -c1-64; else echo "missing $r/bin/$f"; fi; done
     m=0
-    for p in "$b"/../lib/libLLVM.so.*; do [ -f "$p" ] && { sha256sum < "$(readlink -f "$p")" | cut -c1-64; m=1; }; done
-    [ $m = 1 ] || echo "missing $b/../lib/libLLVM.so.*"; } | sha256sum | cut -c1-64
+    for p in "$r"/lib/libLLVM.so.*; do [ -f "$p" ] && { sha256sum < "$(readlink -f "$p")" | cut -c1-64; m=1; }; done
+    [ $m = 1 ] || echo "missing $r/lib/libLLVM.so.*"; } | sha256sum | cut -c1-64
 }
 oracle_ocaml_id() {  # bin/lib/gate-run.bash's gate_ocaml_id (:ocaml, O8; GT9's :host-ids :ocaml is the same recipe): ocamlc's and ocamlopt's version lines, the
   # SHA-256 of their executables through their links, of compiler-libs' ocamlcommon (.cmxa, .a, .cma) and of the installed stdlib's archives
@@ -232,7 +234,7 @@ oracle_ocaml_id() {  # bin/lib/gate-run.bash's gate_ocaml_id (:ocaml, O8; GT9's 
 }
 oracle_host_version() {  # TOOL: its version line
   case $1 in
-    cxx) { g++ --version 2>"$TMPDIR/oracle-cxx.err" | head -1; clang++ --version 2>"$TMPDIR/oracle-cxx.err" | head -1; } | tr '\n' ';' | sed 's/;$//' ;;
+    cxx) { g++ --version 2>"$TMPDIR/oracle-cxx.err" | head -1; "${ARBACE_CLANGXX:-clang++}" --version 2>"$TMPDIR/oracle-cxx.err" | head -1; } | tr '\n' ';' | sed 's/;$//' ;;
     llvm) "${REPR_LLVM_BIN:-/usr/lib/llvm23/bin}/llvm-as" --version 2>"$TMPDIR/oracle-llvm.err" | sed -n 2p | sed 's/^ *//' ;;
     gcc) gcc --version 2>"$TMPDIR/oracle-gcc.err" | head -1 ;;
     chez) "${CHEZ:-chez}" --version 2>&1 | head -1 ;;

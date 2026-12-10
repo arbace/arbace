@@ -3177,3 +3177,15 @@ small-tails paragraph):
 
 The five classes, left with no row, are removed from test/llvm/divergences-eval.edn (AOT shares them). A negative control added
 (test/llvm/controls.edn: the environment module's run against the va_list module's CHECK line).
+
+## As built: LLVM 23.1.5 at its pin (2026-12-10; branch `llvm-pin-1210`, from mac/next `b63b705fd`; queue 639, the user)
+
+The host's llvm23, clang23 and lld23 moved to 23.1.6 (2026-11-23) and 23.1.7 (2026-12-05, `apk upgrade`), while this crop's tarball, corpora and
+records name llvm-project 23.1.5: `bin/repr-llvm pins check` said "NOT held" and `bin/repr-cpp host check` found clang's predefined macros
+different for 16 -std modes. Following queue 637's CPython and Chez, the nine apks of 23.1.5-r0 (llvm23, llvm23-libs, llvm23-linker-tools,
+llvm23-test-utils, clang23, clang23-libs, clang23-headers, lld23, lld23-libs; x86_64 and aarch64, tools/llvm/llvm-apks.sha256, fetched from
+mirror.latigo.net, `apk verify` OK) are extracted into the main checkout's `.tmp/llvm-23.1.5/root` (bin/lib/repr-llvm/llvm-pin.bash,
+`bin/repr-llvm llvm fetch|take|which`), never installed, a wrapper a command putting the tree's libraries on LD_LIBRARY_PATH (the binaries'
+RUNPATH is the system's /usr/lib/llvm23/lib) and clang's configuration directory on the tree's. This crop reads: LLVM IR's tools (llvm-as, opt, lli, FileCheck, clang: REPR_LLVM_BIN, REPR_LLVM_AS, REPR_LLVM_OPT, clang first on PATH; the host :llvm), `bin/repr-llvm pins check`'s packages. The host's packages are
+free to follow edge or to go; the alternatives (patchelf on the binaries: not installed and it changes their bytes, so the identity; a
+chroot or a copy of the 23.1.5 files over /usr/lib/llvm23: apk's) were left.

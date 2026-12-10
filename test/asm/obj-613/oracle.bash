@@ -9,7 +9,8 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 co=${ARBACE_CHECKOUT:-$(cd "$here/../../.." && pwd)}
 export TMPDIR=${TMPDIR:-$co/.tmp/tmp}; mkdir -p "$TMPDIR"
-L=${REPR_ASM_LLVM:-/usr/lib/llvm23/bin}; d=$co/.tmp/repr-asm/obj-613; mkdir -p "$d"; bad=0
+root=$co; . "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_path # queue 639: LLVM 23.1.5 at its pin
+L=${REPR_ASM_LLVM:-${REPR_LLVM_BIN:-/usr/lib/llvm23/bin}}; d=$co/.tmp/repr-asm/obj-613; mkdir -p "$d"; bad=0
 root=$co; . "$co/bin/lib/tools.bash"
 probe() { # FILE TRIPLE MATTR
   local f=$1 t=$2 m=$3 b; b=$d/$(basename "$f" .s).$t.${m//[,+]/_}

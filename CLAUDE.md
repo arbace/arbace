@@ -392,6 +392,11 @@ Prior art:
     Since queue 637 Chez 10.3.0 is at its pin, never installed: `tools/schemedump/chez-apks.sha256`'s apk extracted into the main
     checkout's `.tmp/chez-10.3.0/root` (`bin/repr-scheme chez fetch|take|which`, `bin/lib/repr-scheme/chez-pin.bash`), the `CHEZ`
     the scripts run and the host `:chez` names, its boot files the tree's; a chez of another version that host absent.
+    Since queue 639 (the user, 2026-12-10) LLVM, Clang and lld 23.1.5 are at their pin too, never installed: `tools/llvm/llvm-apks.sha256`'s
+    nine apks extracted into the main checkout's `.tmp/llvm-23.1.5/root` with a wrapper a command (`bin/repr-llvm llvm fetch|take|which`,
+    `bin/lib/repr-llvm/llvm-pin.bash`; the tree's libraries by `LD_LIBRARY_PATH`, clang's configuration directory the tree's), the
+    `REPR_LLVM_BIN`, `REPR_ASM_MC`, `REPR_ASM_TBLGEN`, `ARBACE_CLANGXX` and `ARBACE_LLD` the scripts run and the hosts `:llvm`, `:cxx`
+    and `:llvm-mc` name, `clang`, `clang++` and `ld.lld` first on the scripts' PATH; the host's llvm23, clang23 and lld23 follow edge.
     OCaml's since O8: repr/ocaml against the host's OCaml 5.5.0 (the host `:ocaml`: ocamlc, ocamlopt, compiler-libs,
     the oracle `tools/ocdump` built live) and oi's light driver (`go/arbace/oi` built alone by TamaGo's go) against ocamlc's and
     ocamlopt's recorded runs, the corpora fetched by pin into the checkout's `.tmp/repr-ocaml`; `--corpus ID` (`bin/repr-ocaml
