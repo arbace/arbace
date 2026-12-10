@@ -17,14 +17,14 @@ cloud-utils-growpart, curl, e2fsprogs, file, ghc, git, linux-headers, make,
 openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67:
 
 ```sh
-apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison bubblewrap \
-  cabal cargo chez-scheme chibi-scheme chrony clang cloud-init coreutils cpio cups-dev dhcpcd \
-  diffutils doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex \
-  fontconfig-dev gcc-cross-embedded gdb github-cli grep grub-efi happy hdparm htop hyperfine \
-  icu-data-en ifupdown-ng joker linux-virt lld23 llvm23 llvm23-test-utils mkinitfs mosh \
-  mount newlib nodejs nvme-cli ocaml5-compiler-libs openssh openssh-client-default openssh-server-pam \
-  perf pigz procps proot py3-pip qemu-aarch64 qemu-guest-agent qemu-system-aarch64 reptyr rlwrap rsync \
-  sed strace tmux tree ugrep util-linux-misc vim wabt wasmtime wget zellij zip
+apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison chez-scheme \
+  chibi-scheme chrony clang cloud-init coreutils cpio cups-dev curl dhcpcd diffutils doas \
+  dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev \
+  gcc-cross-embedded gdb ghc github-cli grep grub-efi htop hyperfine icu-data-en ifupdown-ng \
+  libssh2 linux-virt lld23 llvm23 llvm23-test-utils mkinitfs mosh mount newlib nodejs nvme-cli \
+  ocaml5-compiler-libs openssh openssh-client-default openssh-server-pam perf pigz procps py3-pip \
+  qemu-aarch64 qemu-guest-agent qemu-system-aarch64 reptyr rlwrap rsync sed strace tmux tree ugrep \
+  util-linux-misc vim wabt wasmtime wget zip
 ```
 
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
@@ -59,6 +59,14 @@ build-base busybox busybox-mdev-openrc fakeroot openssl shadow xz xz-dev`: nothi
 no longer pinned (`apk add lld23`: 23.1.5-r0 to 23.1.7-r0, the version of llvm23 beside it and of the Mac's; edge no longer offers
 23.1.5 for either architecture, and no check runs `ld.lld`, below). The line above still holds 81; `check` confirms it (world 109
 entries, the closure with `install_if` the 647 installed).
+
+Then the user removed what nothing of Arbace's runs (`apk add libssh2 && apk del cargo rust cabal alex happy joker proot bubblewrap
+zellij hdparm`, 11 packages with talloc, about 360 MB): Alpine's `rust` and `cargo` (1.100.1, not the pin: repr/rust, rsi and the
+kernel demo run the pinned 1.99.1 extracted into `.tmp/rust-1.99.1/root`, whose `cargo` links `libssh2`, named so it stays), `cabal`
+(it brought `ghc`, which the oracle tier's four Haskell steps run and the line now names), `alex` and `happy` (repr/haskell's tables
+are made natively), `joker` (prior art, read, not run), `proot` (`bin/alpine-package`'s, on `arbace-for-java-26` alone), and
+`bubblewrap`, `zellij` and `hdparm`, the user's. The line above holds 75: it loses those nine and gains `ghc`, `curl` (implied before
+by cargo) and `libssh2`; `check` confirms it (world 100 entries, the closure with `install_if` the 636 installed).
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
@@ -116,8 +124,8 @@ scripts and has not yet been tried on a fresh host.
 | Building jdk26u (headless; its build tree the oracle tier's reference and the recorders' input, JO3-JO4) | `alpine-sdk autoconf zip alsa-lib-dev cups-dev fontconfig-dev` |
 | repr/c's oracle (`bin/repr-c host record` and `check --tokens --record` run `gcc -E`, `gcc -print-file-name=include`: gcc 15.2's answers recorded under `test/c/host` and `test/repr/c/pp-gcc.sha256`) | `gcc` (comes with `alpine-sdk`) |
 | Bootstrapping TamaGo's Go from source | none installed since 2026-12-10: TamaGo's own Go bootstraps a rebuild (`GOROOT_BOOTSTRAP=/root/tamago-go`); Alpine's `go` was used for nothing else |
-| repr/haskell's helper `tools/hsdump` and its checks (`bin/repr-haskell`, since 2026-10-17): GHC's parser through its `ghc` library, CPP through GHC's driver; the interface level (`roundtrip --iface`, since R2): `ghc --make`, `ghc --show-iface`, `hsc2hs`; R6 (2026-10-18): `hsc2hs` run by the helper, GHC's `unlit` through its driver | `ghc` (9.14.1, pinned by `tools/hsdump/GHC_VERSION` and checked; on this host by `cabal`; its CPP and `hsc2hs` run `cc` from `gcc`, a dependency of `ghc`; `hsc2hs` and `unlit` ship in `ghc`) |
-| repr/rust's helper `tools/rsdump` and its checks (`bin/repr-rust`, since 2026-10-17): rustc's parser through its `rustc_private` crates (the helper is built against `rustc-dev`'s metadata and links the host's `librustc_driver`), std's sources as the corpus | `rust` (1.99.1, pinned by `tools/rsdump/RUSTC_VERSION` and checked; on this host by `cargo`); `rustc-dev` and `rust-src` of the same build are fetched by `apk fetch` into `.tmp/repr-rust/apks/`, pinned by `tools/rsdump/apks.sha256`, and only extracted there, never installed; the behaviour level (RR5, 2026-10-18) links the UI suite's programs with `cc` from `gcc` (a dependency of `rust`), builds compiletest's C helper `rust_test_helpers.c` with it, and builds std by `cargo`'s `-Zbuild-std` (offline, `rust-src`'s vendored crates); `rustc-1.99.1-src.tar.xz` is downloaded into `.tmp/repr-rust/src/`, pinned by its SHA-256 in `test/rust/corpus-rustc-1.99.1-ui.edn` |
+| repr/haskell's helper `tools/hsdump` and its checks (`bin/repr-haskell`, since 2026-10-17): GHC's parser through its `ghc` library, CPP through GHC's driver; the interface level (`roundtrip --iface`, since R2): `ghc --make`, `ghc --show-iface`, `hsc2hs`; R6 (2026-10-18): `hsc2hs` run by the helper, GHC's `unlit` through its driver | `ghc` (9.14.1, pinned by `tools/hsdump/GHC_VERSION` and checked; named by itself since 2026-12-10, `cabal` removed; the oracle tier's alone; its CPP and `hsc2hs` run `cc` from `gcc`, a dependency of `ghc`; `hsc2hs` and `unlit` ship in `ghc`) |
+| repr/rust's helper `tools/rsdump` and its checks (`bin/repr-rust`, since 2026-10-17): rustc's parser through its `rustc_private` crates (the helper is built against `rustc-dev`'s metadata and links the host's `librustc_driver`), std's sources as the corpus | none installed since 2026-12-10: Alpine's rust 1.99.1-r0 with its cargo, pinned by `tools/rsdump/RUSTC_VERSION` and `tools/rsdump/rustc-apks.sha256`, extracted into `.tmp/rust-1.99.1/root` (`bin/lib/repr-rust/rustc-pin.bash`, RIND11 (a)), with the host's `libssh2` (its cargo's) and the other libraries it links; `rustc-dev` and `rust-src` of the same build are fetched by `apk fetch` into `.tmp/repr-rust/apks/`, pinned by `tools/rsdump/apks.sha256`, and only extracted there, never installed; the behaviour level (RR5, 2026-10-18) links the UI suite's programs with `cc` from `gcc` (a dependency of `rust`), builds compiletest's C helper `rust_test_helpers.c` with it, and builds std by `cargo`'s `-Zbuild-std` (offline, `rust-src`'s vendored crates); `rustc-1.99.1-src.tar.xz` is downloaded into `.tmp/repr-rust/src/`, pinned by its SHA-256 in `test/rust/corpus-rustc-1.99.1-ui.edn` |
 | repr/ocaml's helper `tools/ocdump` and its checks (`bin/repr-ocaml`, O1, 2026-10-30): OCaml's own parser, typer and Lambda through `compiler-libs` (`ocamlopt -I +compiler-libs ocamlcommon.cmxa`; no ocamlfind, no dune, no opam) | `ocaml5-compiler-libs` (5.5.0-r0, installed by the user 2026-10-30, 70 MiB; pinned with the compiler by `tools/ocdump/OCAML_VERSION` and `test/ocaml/corpora.edn`'s `:host`, checked by `bin/repr-ocaml corpus check`; it depends on `ocaml5` and `ocaml5-runtime`, so the line names it alone); the corpus, OCaml's release tarball `ocaml-5.5.0.tar.xz`, is downloaded into `.tmp/repr-ocaml/src/` and pinned by its SHA-256 |
 
 Since 2026-10-16 nothing Arbace builds needs a C toolchain: go-whim's tests and their C guests
