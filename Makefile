@@ -1732,3 +1732,9 @@ js-corpus-list: ## the corpora's files as TSVs in .tmp/repr-js/lists with counts
 	bin/repr-js corpus list $(ID)
 js-corpus-test: ## the fetch and check on a fabricated repository, the front matter's reader on fabricated files, and their negative controls; no network (bin/repr-js corpus test)
 	bin/repr-js corpus test
+
+.PHONY: js-build js-check
+js-build: ## jsi, the JavaScript front end's driver, built from its Go forms by TamaGo's go alone into .tmp/repr-js/jsi (bin/repr-js build)
+	bin/repr-js build
+js-check: ## the read level and round trip over test262, QuickJS and Arbace's own JavaScript, judged by test262's metadata and the round trip, against test/js/read-results.edn; CORPUS=NAME one (bin/repr-js check)
+	bin/repr-js check $(CORPUS)
