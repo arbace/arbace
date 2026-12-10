@@ -1144,3 +1144,42 @@ and the night's whole run are the coordinator's.
 **Estimate.** JV4 took about 1.5 days of a planned 4-8 without its build; its batch's build and re-record are a day of queue. JV6
 5-10, JV7 3-6, JV8 6-12, JV9 2-3 days, unchanged: the builds pace them (each loader batch two Go-hosted builds, about 3.5 hours at
 the queue's head).
+
+## As built: JV9's light part (write-ahead, 2026-12-10)
+
+Queue 639, on branch `jvm-row-1210` from `27cf7ca91` (next `59b8567e2` with `jv4-1209` and `jv8-b2j` merged). Light: stage 0, the
+records as they are, no run of a corpus, no record written. Nothing touches `test/reap/cells.edn`, `test/crops/crops.edn` or the
+goal's numbers (JVS2 (a)); `gate_key` stays `e1b2f8d66f4e...`, the base's.
+
+- **The reader**, `test/reap/main.ae`'s `:jvm-records`: a record by corpus (`{CORPUS {:files|:cases N :pass N ... :non-pass [[ID
+  RESULT REASON] ...]}}`) or by section (`:sections`, the format checks' `{:own {...} :recorded {...} :non-pass [[NAME VERDICT CHECK
+  STATED] ...]}`); `:pass-keys` (the corpora's format checks `[:ok :modules]`, the recorded mutants' `:agree`); each non-pass judged
+  as its check's judge judges it, the class given with the entry (`:class-judged`): the source's classes with `:corpora` (eval.ae's
+  lookup), then `:as-forms` (eval.ae's: a java case failing with its Java forms' result takes Java's interp class), then `:as-record`
+  (eval_b2j.ae's `:as-classfiles`, the AOT routes' "as eval": a case failing with another record's result and reason takes that
+  record's class); a part whose cases are not its passes and non-passes, or whose cases are not `:same-counts`' part's, a problem.
+  Case by case against eval.ae's and eval_b2j.ae's own `class-of` over the records: eval 114 of 114 the same class; b2j's 6 the same,
+  its 4 `:as-classfiles` resolved to the eval class they stand for, and one that neither can class from the records alone (below).
+- **The classes files**, goi's format: `test/jvm/divergences.edn` (eval), `-aot.edn`, `-print.edn` (new, empty: each cell's sources
+  take their own judge's classes, `divergences-eval.edn`, `divergences-b2j.edn`, `divergences-read.edn`, `-symbolic.edn`,
+  `-checks.edn`, `-classfile.edn`, so that bin/reap and a check never class a case apart); `divergences-read.edn` stated in goi's
+  format, `test/jvm/judge.ae` and `levels.ae` reading it beside repr/jvm's older shape (which bin/reap reads too, given a `:kind`).
+- **The row**, `test/jvm/row/cells.edn` (read: roundtrip, symbolic, checks --corpora, checks, classfile-check beside; eval:
+  `check-eval.edn` with `:as-forms`; AOT: JV7's and JV8's records with `:until`, `check-b2j.edn` beside; print: the round trip's and
+  the symbolic layer's print sides), `crops.edn` (the crop, its controls' rules, its `:na-rules` entry), `independence.edn` (the five
+  stages; the judge case-weighted, 223,912 own and 1,800 on HotSpot's record, 0.996); `test/jvm/row.ae splice-cells|splice-crops|
+  splice-independence` writes a table's copy with them, checked to be the table plus the row: the JV9 commit's mechanics.
+- **The AOT records' shape, proposed for JV7** (and JV8's `aot-b2j --record`): `test/jvm/check-aot.edn` and `check-aot-b2j.edn` in
+  `check-eval.edn`'s format, a corpus an entry, `{:cases :pass :score :passes :message-differ :refused :non-pass [[ID RESULT REASON]
+  ...]}`, the corpora eval's (`:same-counts check-eval.edn`: a corpus both hold has the same cases), RESULT eval's plus `unbuilt` (j2g
+  or go refused the program) and `refused` (the decompiler or b2j), a reason prefixed by its route when the route fails before the run
+  (`javad: `, `javac: not the same code `, `b2j: `, `j2g: `, `go: `); a failure with eval's result and reason takes eval's class.
+  Proved on a fabricated record (eval's own as the AOT record): every non-pass "as eval"; one reason changed, in no class.
+- **The fragment** `test/gate/crops/jvm.edn`, not spliced: `jvm-essential` (unit and the frozen jar's round trip: no javac, 2.5 GiB),
+  `bytecode-check` a step, nightly `jvm-roundtrip`, `jvm-symbolic`, `jvm-checks`, `jvmi-check`, `jvmi-java` (rotated, inner heavy),
+  `jvmi-b2j`; weekly `jvm-classfile`, `jvmi-java-whole`, and NO RECORD YET `jvmi-aot-b2j`, `javad-build`, `jvm-source`, `jvm-aot`.
+  `gate.crops check` on a scratch splice (`:jvm` in `:new-crops`, half a share, `:crops 13`): 0 problems. Not measured: each
+  `:mem-gib` from the figures above or an estimate, marked.
+- **Scored apart** (`bin/crops-score --ref` on a scratch commit of the three spliced tables, the row's cells by `--input`):
+  completeness 74.0% (read 100, eval 95.9 with the batch's 108 pending, AOT 0: no check yet, print 100), maturity 82.7% (91.1% with
+  the fragment spliced), independence 99.9%.
