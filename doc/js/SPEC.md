@@ -538,8 +538,8 @@ with the machine (§11.5); *a case* is one op's staged definition (§11.6); *a r
 5. **A case** is a top-level Go function `op_NAME` in rt of a fixed shape: the interpreter's node calls it now, the emitter (JS9)
    inlines it by mliri's m2g-cases method (doc/mlir/MLIRI.md §9); a check over its Go forms holds every case to the shape (§11.6).
 6. **The checks** are own verdicts: jsi runs and reports each run's outcome, `arbace.js.check` judges it against the test's own
-   metadata; records `test/js/check-eval.edn` and `test/js/check-lower.edn`, a row a run; classes and negative controls as the other
-   crops' (§11.7).
+   metadata; records `test/js/check-eval.edn`, a row a run, and `test/js/check-lower.edn`, a census (§11.7.3); classes and
+   negative controls as the other crops' (§11.7).
 7. **Scope moved into JS4**: Proxy and Reflect (QuickJS's `test_loop` needs a Proxy, §11.7.2), proper tail calls (34 files of
    `language/`), Annex B's `language/` and its built-ins of the core's directories (987 files: sloppy mode's own semantics). Everything
    else JS5's or JS6's stays there, recorded as pending rows in JS4's record (§11.7.4).
@@ -1103,7 +1103,11 @@ them, so lower lowers both (§11.2.3); `test_closure`'s `test_with` (151) and it
   `:js5` and `:js6` (kind `:pending`, matching `^JS5: ` and `^JS6: `, the later milestones' rows, run or planned), `:js4-later`
   (kind `:pending`, matching `^JS4\.[0-9]`: a JS4 slice not yet built, **empty at JS4's exit**), and design classes as they are met,
   each with its reason and where it was decided (an implementation-defined result, ECMA-262's clause named).
-- `test/js/check-lower.edn`: the lower level's rows (§11.7.5), the same shape.
+- `test/js/check-lower.edn`: the lower level's record (§11.7.5), a census, not a row a unit (queue 663, after JS4.2a: 57,601 rows
+  all `:pass` were 5.5 MB): `:units`, `:results`, `:digest` (the sha256 of every unit's `ID<TAB>RESULT` line sorted by ID, which
+  any unit added, gone or changed moves), `:dirs` (`[DIR UNITS PASSES]` by the ID's kind and its path's first three parts, where a
+  moved digest lands) and `:non-pass` (every row not `:pass`, `[ID RESULT REASON]`); the run's rows stay in its work directory. About
+  7 KB.
 - `test/js/controls-eval.txt`, `test/js/controls-lower.txt`: the negative controls (§11.7.6), wai's format (`ID SUBJECT MODE
   [OTHER]`, `_control/` lines that must fail, `_check/` lines that must pass).
 - `test/js/dialect.edn` (the table, §11.2.5), `test/js/inventory.edn` (§11.2.5);
@@ -1140,7 +1144,7 @@ planned from its metadata, never run, so JS5 turns it into a run in place.
 
 `bin/jsi lower-check`: every JS4-scope file (and the harness files and QuickJS's three) lowered by jsi in each mode it runs in,
 printed, read by `arbace.js.dialect`, verified, printed again equal to jsi's print; `jsi dialect` equal to `test/js/dialect.edn`; the
-inventory complete; `arbace.js.cases`' shape check. One row a lowered unit in `test/js/check-lower.edn`. Its controls: a print with one
+inventory complete; `arbace.js.cases`' shape check. Its census in `test/js/check-lower.edn` (§11.7.3). Its controls: a print with one
 operand dropped from an op must fail the verifier; a print with an op renamed to one the table lacks must fail; the two prints judged
 against a perturbed one must fail; the inventory with an op left out must fail; a case with an extra parameter must fail the shape
 check.

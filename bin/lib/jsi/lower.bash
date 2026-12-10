@@ -8,7 +8,7 @@
 #                                         every unit of the lower level (below) lowered by jsi, its print read by
 #                                         arbace.js.dialect on stage 0, verified against test/js/dialect.edn and printed again
 #                                         equal; `jsi dialect` equal to test/js/dialect.edn; test/js/inventory.edn complete; the
-#                                         negative controls of test/js/controls-lower.txt; the rows against
+#                                         negative controls of test/js/controls-lower.txt; the run's census against
 #                                         test/js/check-lower.edn (a row not :pass in a class of test/js/divergences-lower.edn
 #                                         when that file exists); --record writes the record from a run whose rows all pass or
 #                                         are classed
@@ -131,7 +131,7 @@ jsi_lower_check() {
     else echo "jsi lower-check: not recorded (the run does not hold)" >&2; fi
   elif [ -f "$root/test/js/check-lower.edn" ]; then
     cmp -s "$work/check-lower.edn" "$root/test/js/check-lower.edn" ||
-      fails+=("the rows differ from test/js/check-lower.edn: $(diff "$root/test/js/check-lower.edn" "$work/check-lower.edn" | grep -c '^[<>]') lines")
+      fails+=("the census differs from test/js/check-lower.edn ($(diff "$root/test/js/check-lower.edn" "$work/check-lower.edn" | grep -c '^[<>]') lines; the run's rows: $work/rows.tsv)")
   else fails+=("no test/js/check-lower.edn (--record)"); fi
   # the summary: rows by result, lower's time (the units' sum) and peak memory (the largest shard's jsi)
   local ns peak bytes
@@ -160,20 +160,34 @@ jsi_lower_classify() {
     { c = ""; for (k in m) if ($3 ~ m[k]) { c = k; break }; print $1 "\t" $2 "\t" $3 "\t" c }' "$classes" -
 }
 
-# jsi_lower_record_text ROWS: the record's text (§11.7.3's shape: [ID RESULT REASON] a row, sorted by ID)
+# jsi_lower_record_text ROWS: the record's text, a census (queue 663, after JS4.2a: one row a unit was 5.5 MB, every row :pass):
+# the units and their results, the digest of every unit's verdict (sha256 of the rows' ID<TAB>RESULT lines, sorted by ID: any unit
+# added, gone or changed moves it), the units and passes by directory (the ID's kind and its path's first three parts:
+# test262:test/language/expressions; where a moved digest lands), and every row not :pass as [ID RESULT REASON]. The run's rows
+# are in the work directory (rows.tsv).
 jsi_lower_record_text() {
+  local rows=$1
   cat <<EOF
-;; The lower level's record (doc/js/SPEC.md §11.7.5; JS4.2a): a row a unit, each lowered by jsi, its print read by
-;; arbace.js.dialect on stage 0, verified against test/js/dialect.edn and printed again equal byte for byte (bin/jsi lower-check
-;; --record). ID test262:PATH (a sloppy run, or a flagged file's only run; a module file's as a module), test262-strict:PATH (a
-;; both-mode file's strict run), quickjs:tests/FILE; :pass, else :fail with the reason. Read by bin/jsi's judgment.
+;; The lower level's record (doc/js/SPEC.md §11.7.5; JS4.2a): each unit lowered by jsi, its print read by arbace.js.dialect on
+;; stage 0, verified against test/js/dialect.edn and printed again equal byte for byte (bin/jsi lower-check --record). A census:
+;; :units and :results, :digest the sha256 of every unit's "ID<TAB>RESULT" line sorted by ID (ID test262:PATH, a sloppy run or a
+;; flagged file's only run, a module file's as a module; test262-strict:PATH, a both-mode file's strict run; quickjs:tests/FILE;
+;; the harness test262:harness/FILE), :dirs [DIR UNITS PASSES] by the ID's kind and its path's first three parts, :non-pass
+;; every row not :pass as [ID RESULT REASON]. The run's rows in its work directory (rows.tsv). Read by bin/jsi's judgment.
 ;; (verdict own)
 ;; (directories test/language test/built-ins/{$(echo $jsi_lower_core | tr ' ' ',')} test/annexB/language test/annexB/built-ins/{Array,Function,Object,String,escape,unescape} harness quickjs/tests)
 ;; Read with the Clojure reader.
-[
 EOF
-  awk -F'\t' '{ r = $3; gsub(/\\/, "\\\\", r); gsub(/"/, "\\\"", r); printf "[\"%s\" :%s \"%s\"]\n", $1, $2, r }' "$1"
-  echo "]"
+  printf '{:units %d\n :results {%s}\n :digest "%s"\n :dirs [\n' "$(wc -l < "$rows")" \
+    "$(awk -F'\t' '{ c[$2]++ } END { for (k in c) print ":" k " " c[k] }' "$rows" | LC_ALL=C sort | paste -sd' ')" \
+    "$(cut -f1,2 "$rows" | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
+  awk -F'\t' '{ id = $1; p = index(id, ":"); n = split(substr(id, p + 1), a, "/"); k = substr(id, 1, p)
+                m = (n - 1 < 3) ? n - 1 : 3; for (i = 1; i <= m; i++) k = k (i > 1 ? "/" : "") a[i]
+                u[k]++; if ($2 == "pass") s[k]++ }
+              END { for (k in u) printf "  [\"%s\" %d %d]\n", k, u[k], s[k] + 0 }' "$rows" | LC_ALL=C sort
+  printf ' ]\n :non-pass [\n'
+  awk -F'\t' '$2 != "pass" { r = $3; gsub(/\\/, "\\\\", r); gsub(/"/, "\\\"", r); printf "  [\"%s\" :%s \"%s\"]\n", $1, $2, r }' "$rows"
+  printf ' ]}\n'
 }
 
 jsi_lower_main() {
