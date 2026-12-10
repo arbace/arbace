@@ -397,6 +397,11 @@ Prior art:
     `bin/lib/repr-llvm/llvm-pin.bash`; the tree's libraries by `LD_LIBRARY_PATH`, clang's configuration directory the tree's), the
     `REPR_LLVM_BIN`, `REPR_ASM_MC`, `REPR_ASM_TBLGEN`, `ARBACE_CLANGXX` and `ARBACE_LLD` the scripts run and the hosts `:llvm`, `:cxx`
     and `:llvm-mc` name, `clang`, `clang++` and `ld.lld` first on the scripts' PATH; the host's llvm23, clang23 and lld23 follow edge.
+    Since the user's ruling of 2026-12-10 Chibi-Scheme 0.12.0 and the bare-metal RISC-V GCC 16.2.0 with newlib are at their pin too, never installed:
+    `tools/schemedump/chibi-apks.sha256`'s apk extracted into the main checkout's `.tmp/chibi-0.12/root` with a wrapper (`bin/repr-scheme chibi
+    fetch|take|which`, `bin/lib/repr-scheme/chibi-pin.bash`), the `CHIBI` the scripts run and the host `:chibi` names (its identity unchanged);
+    `tools/riscv/gcc-apks.sha256`'s three apks into `.tmp/riscv-none-elf-gcc-16.2.0/root`, relocatable, its `usr/bin` first on `bin/rv64i-torture`'s
+    PATH (`bin/rv64i-torture gcc fetch|take|which`, `bin/lib/rv64i-torture/riscv-gcc-pin.bash`, `ARBACE_RISCV_GCC`); the host's follow edge.
     OCaml's since O8: repr/ocaml against the host's OCaml 5.5.0 (the host `:ocaml`: ocamlc, ocamlopt, compiler-libs,
     the oracle `tools/ocdump` built live) and oi's light driver (`go/arbace/oi` built alone by TamaGo's go) against ocamlc's and
     ocamlopt's recorded runs, the corpora fetched by pin into the checkout's `.tmp/repr-ocaml`; `--corpus ID` (`bin/repr-ocaml
