@@ -189,7 +189,11 @@ Prior art:
   and `__has_` answers made by `test/c/target.ae` from `abi.edn` and `dialect.edn`, `bin/repr-c target gen|verify|oracle`),
   with musl 1.2.6's headers from its tarball, assembled into a sysroot by `bin/lib/repr-c/sysroot.bash` (`ARBACE_C_SYSROOT`,
   read by repr/c's preprocessor and tools/ccdump); the default (`ARBACE_C_TARGET=gcc`: gcc's recorded `test/c/host/` and the
-  host's headers, the oracle tier's). C's checks judge each test by its own verdict (the user, 2026-11-07; `test/c/selfref.ae`,
+  host's headers, the oracle tier's; since the user's ruling of 2026-12-10 gcc and g++ 15.2.0 at their pin, never installed:
+  `tools/gcc/gcc-apks.sha256`'s apks extracted into the main checkout's `.tmp/gcc-15.2.0/root`, `bin/repr-c gcc fetch|take|which`,
+  `bin/lib/repr-c/gcc-pin.bash`, the wrappers' `--sysroot` the tree, first on the C and C++ scripts' PATH and named by `ARBACE_GCC`
+  and `ARBACE_GXX` for the hosts `:gcc` and `:cxx`, the pinned clang's sysroot too; the system gcc builds everything else). C's
+  checks judge each test by its own verdict (the user, 2026-11-07; `test/c/selfref.ae`,
   `bin/ci selfref`; `ARBACE_C_JUDGE=gcc`: gcc's runs and records, by hand); no C step runs gcc.
 - `jvm/alliin/`: alliin's decompiler (github.com/arbace/alliin at `6b82f937`, a Vineflower 1.12.0 derivative, inferred:
   `.class` to `.java` and to `.clj` at a self-decompilation fixpoint; doc/classes/CLASSFILE-CROP-SURVEY.md, JVS4 (a)), harvested
