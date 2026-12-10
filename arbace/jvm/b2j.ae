@@ -674,22 +674,28 @@
 ;; the command
 
 (defn- lift-main [args]
+  ;; a directory's or a jar's classes are lifted together (lift-closure: each knowing the others, code/*peers*, so that a class the
+  ;; path holds is no class the world lacks: its supertypes found, its members linked, as bin/b2j run's loader lifts them; JV8's
+  ;; heavy part, bin/jvmi aot-b2j's lift); a .class file named alone is lifted alone (lift-class)
   (let [[out args] (if (= "-o" (first args)) [(second args) (drop 2 args)] [nil args])
-        n (atom 0) bad (atom 0)]
-    (doseq [p args
-            n* (if (str/ends-with? p ".class") [nil] (path-classes p))
-            :let [b (if n*
-                      ((path-bytes p) n*)
-                      (java.nio.file.Files/readAllBytes (.toPath (File. ^String p))))
-                  r (lift-class b)]]
-      (swap! n inc)
-      (if (map? r)
-        (do (swap! bad inc) (.println System/err (refusal-line r)))
-        (if out
-          (let [f (File. ^String out (str (or n* (:this (second (sym/lift (full/decode b))))) ".ae"))]
-            (.mkdirs (.getParentFile f))
-            (spit f (with-out-str (binding [*print-meta* true] (prn r)))))
-          (binding [*print-meta* true] (prn r)))))
+        n (atom 0) bad (atom 0)
+        one (fn [nm r]
+              (swap! n inc)
+              (if (:refused r)
+                (do (swap! bad inc) (.println System/err (refusal-line r)))
+                (let [form (:form r)]
+                  (if out
+                    (let [f (File. ^String out (str nm ".ae"))]
+                      (.mkdirs (.getParentFile f))
+                      (spit f (with-out-str (binding [*print-meta* true] (prn form)))))
+                    (binding [*print-meta* true] (prn form))))))]
+    (doseq [p args]
+      (if (str/ends-with? p ".class")
+        (let [b (java.nio.file.Files/readAllBytes (.toPath (File. ^String p)))
+              r (lift-class b)]
+          (one (try (:this (second (sym/lift (full/decode b)))) (catch Throwable _ p)) (if (map? r) r {:form r})))
+        (let [lifted (lift-closure (path-bytes p) (path-classes p))]
+          (doseq [nm (sort (keys lifted))] (one nm (lifted nm))))))
     (.println System/err (str "b2j: lifted " (- @n @bad) " of " @n " classes, " @bad " refused"))
     (.flush System/err)
     (System/exit (if (pos? @bad) 3 0))))
