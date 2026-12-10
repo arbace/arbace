@@ -652,12 +652,20 @@
             (when (= r ir)
               (classify (jvm-once [:java-classes (:classes af)] #(classes-of (:classes af))) {:id id :result ir :reason iwhy :level (:level af)})))))
       (when-let [ar (:as-record src)]
-        (let [orec (jvm-once [:record (:file ar)] #(read-edn (:file ar)))
-              orow (first (for [[p _ nps] (jvm-parts ar orec) :when (= p corpus) row nps
-                                :let [x (jvm-row row)] :when (= id (first x))]
-                            x))]
+        ;; the record's own :refs (DECISION 639-3 (a), queue 640: test/jvm/eval_b2j.ae keeps the class files' [RESULT REASON] each
+        ;; :as-classfiles row was judged against) take the place of the other record's row; absent, the other record's row as before
+        (let [kept (get-in src [::refs corpus id])
+              orec (jvm-once [:record (:file ar)] #(read-edn (:file ar)))
+              orow (if kept
+                     [id (keyword (name (first kept))) (str (second kept))]
+                     (first (for [[p _ nps] (jvm-parts ar orec) :when (= p corpus) row nps
+                                  :let [x (jvm-row row)] :when (= id (first x))]
+                              x)))]
           (when (and orow (= r (second orow)) (jvm-same-reason why (nth orow 2)))
-            (jvm-judge ar (jvm-classes (:classes ar)) corpus orow))))))
+            ;; a kept verdict the other record's classes do not class is the judge's own class (:as-record's :class-files,
+            ;; eval_b2j.ae's :as-classfiles)
+            (or (jvm-judge ar (jvm-classes (:classes ar)) corpus orow)
+                (when kept (:class-files ar))))))))
 
 (defmethod read-source :jvm-records [src]
   ;; the JVM crop's records (test/jvm/roundtrip-results.edn, symbolic-results.edn, classfile-results.edn, checks-corpora.edn,
@@ -670,6 +678,7 @@
         classes (jvm-classes (:classes src))
         pk (or (:pass-keys src) [:pass])
         parts (filter #(selected? src (first %)) (jvm-parts src rec))
+        src (assoc src ::refs (into {} (for [[p m] parts :when (map? (:refs m))] [p (:refs m)])))
         total (fn [m] (or (:files m) (:cases m) 0))
         passes (fn [m] (reduce + 0 (keep #(get m %) pk)))
         counted (remove #(= "non-pass" (first %)) parts)
