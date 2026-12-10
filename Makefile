@@ -140,12 +140,15 @@ javad-check: ## JV5's exit against test/jvm/alliin/oracle-jv5.edn: P1's classes 
 repr-jvm-checks-oracle: ## by hand, the oracle tier's: the own mutants on jdk26u's JDK, HotSpot's verdicts and messages against the stated ones and the checker's (bin/repr-jvm checks-oracle; never a check)
 	bin/repr-jvm checks-oracle
 
-.PHONY: javad-source javad-source-essential
+.PHONY: javad-source javad-source-essential javad-source-repros
 javad-source: ## JV6, the source level: alliin's nine modules decompiled by javad on Arbace, compiled again by javac on Arbace with the build's options, judged per class (same code, same class, byte for byte the -g:vars variant's) against test/jvm/source-results.edn with the negative controls (bin/javad source run; REPR_JAVA_EXE; heavy)
 	bin/javad source run nine
 
 javad-source-essential: ## the source level over test/jvm/source-essential.txt's classes (bin/javad source run --only; minutes)
 	bin/javad source run --only test/jvm/source-essential.txt
+
+javad-source-repros: ## the source level's repros of the decompiler's classes, test/jvm/source-repros/ (each with its control): decompiled text byte for byte expected/'s and same code (bin/javad source repros; seconds)
+	bin/javad source repros
 
 jrt-files-check: ## go/arbace/jrt.ae's file lists against go/arbace/jrt's files, with its negative control (bin/jrt files-check --control; seconds)
 	bin/jrt files-check --control

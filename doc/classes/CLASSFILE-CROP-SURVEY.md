@@ -1346,3 +1346,22 @@ the names), so the 5 are unreconciled; the exit criterion should read "every cla
     bin/javad source run --jobs 2 --record all              # the 68 (JAVAD_DECOMPILE_SLICE only if javad's memory forces it)
     bin/javad source run --g vars --rg none nine            # alliin's own measure (both sides -g:none), not recorded
     bin/gate-subsets crops                                  # after the splice: test/jvm/subsets.edn's :subset-source
+
+**As built: the decompiler's two classes fixed (queue 644, 2026-12-10, branch `jv6-concat-1210`, write-ahead).** Both are fixed
+in alliin's sources, as **Arbace's patch series** `jvm/alliin/patches/` (unified diffs against the archive's tree, applied in
+order with no fuzz by `bin/javad` before every read and every build from the sources: `vendor convert` and `verify`, `check
+self`'s round 0, the stand-in; each patch's SHA-256 and the series' digest in `jvm/alliin/forms.edn`'s `:patches`; the forms'
+headers name the patches that change their file). The stand-in is then the patched build, `.tmp/javad/standin-pSERIES16`, named
+by the series' digest, after the unpatched one is held to JV5's oracle as before (`JAVAD_STANDIN_PATCHES=0`: the unpatched;
+`JAVAD_PATCHES_SKIP=NNNN`: without a patch, the negative controls). `0001-append-narrower-overload`
+(`InvocationExprent.appendParamList`): a reference argument is cast to the called method's parameter type when another overload
+of the same arity is applicable to the written arguments by subtyping and more specific than the called one
+(`getAmbiguousParameters`, when no candidate takes the argument's type exactly, flagged only javac's ambiguities);
+`0002-compound-concat-inline` (`SecondaryFunctionsHelper.updateAssignment`, `ConcatenationHelper.inlineBuilderOperands`,
+`compoundRemainder`): a StringBuilder chain of javac's inline shape whose first operand reads the written array element or
+instance field through the duplicated stack values becomes `a[i] += rest`. On the stand-in over the nine (java.base's first slice
+of 500 again at 50, as run A): **9,763 of 9,857 same code**, the 19 now same code (7 byte for byte, 9 same class, 3 same code only: frames),
+no other class's output or row changed (the decompiled sources of the nine differ in the 18 files of the 19 alone: 29 casts and
+one `+=`), the 94 `:no-source` (`Character`'s, the stand-in's heap) as before; `test/jvm/divergences-source.edn` holds no class.
+The patched sources stay alliin's self-decompilation fixpoint (281 of 281 byte for byte on the patched stand-in) and P1's outputs
+stay the oracle's. Their repros, each with a control: `test/jvm/source-repros/` (`bin/javad source repros`).

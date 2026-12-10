@@ -2911,7 +2911,8 @@ covers what.
   `jvm/alliin/provenance.edn`), itself a descendant of Quiltflower and of JetBrains' Fernflower: under the Apache License 2.0
   with the JetBrains and Vineflower attribution (section "alliin's decompiler (Vineflower, Fernflower): Apache License 2.0"
   below). Its Java forms, `jvm/alliin/java/` and `jvm/alliin/module-info.ae` (repr/java's read of that archive's 281 files by
-  `bin/javad vendor convert`, JV5, 2026-12-09; their provenance `jvm/alliin/forms.edn`), are under the same; `jvm/alliin/program.edn`
+  `bin/javad vendor convert`, JV5, 2026-12-09; their provenance `jvm/alliin/forms.edn`), are under the same, as are Arbace's
+  patches to those sources, `jvm/alliin/patches/` (applied before the read, queue 644, 2026-12-10); `jvm/alliin/program.edn`
   and `test/jvm/alliin/oracle-jv5.edn` (its outputs' digests on the JVM) are Arbace's. `doc/jvm/alliin/`, `test/jvm/alliin/corpus/`, `repros/` and the
   data of `test/jvm/alliin/` derived from alliin (`ambiguity.edn`, `corpus.edn`, `results.edn`): alliin's text, its
   harness (`alliin-harness-6b82f937.tar.xz`) and its records as of that commit, alliin's own work under its licence, the

@@ -1,0 +1,64 @@
+alliin 6b82f937's decompiler, Arbace's patch 0001 (test/jvm/divergences-source.edn's :append-charsequence; bin/javad applies the
+series jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+An argument whose static type makes javac choose another overload than the call's: under -XDstringConcat=inline javac appends a
+reference operand other than a String with StringBuilder.append(Object), and a StringBuilder or a javac Name printed without a cast
+in the decompiler's chain of appends makes javac choose append(CharSequence). getAmbiguousParameters casts an argument when a
+candidate takes its type exactly (a CharSequence argument is cast already), but when none does (exacts empty) it consults only
+getSubtypeAmbiguities, which flags an argument when javac would find no most specific candidate (an ambiguity), and the primitive
+widenings: a most specific applicable candidate other than the called method is not seen. So appendParamList also casts, to the
+called method's own parameter type, each reference argument where an overload of the same arity is applicable to the written
+arguments by subtyping (acceptsWrittenArguments) and more specific than the called method (each differing parameter a reference
+subtype of the called one's, none a type variable): javac would choose it, or one more specific still. Null and primitive
+arguments are left to the existing rules.
+
+--- a/decompiler/modules/decompiler/exps/InvocationExprent.java
++++ b/decompiler/modules/decompiler/exps/InvocationExprent.java
+@@ -1625,6 +1625,7 @@
+         List<StructMethod> varargMatches = this.getMatchedDescriptors(true);
+         boolean ambiguousVararg = this.isVarargsAmbiguous(varargMatches);
+         BitSet setAmbiguousParameters = this.getAmbiguousParameters(matches);
++        setAmbiguousParameters.or(this.getNarrowerOverloads(matches));
+         if (this.lstParameters.size() == this.descriptor.params.length && this.isVarArgCall() && !this.lstParameters.isEmpty()) {
+             Exprent lastParam = this.lstParameters.get(this.lstParameters.size() - 1);
+             if (lastParam instanceof NewExprent lastNew && lastParam.getExprType().arrayDim >= 1 && (!ambiguousVararg || lastNew.getLstArrayElements().size() != 1) && !this.spreadBindsElsewhere(lastNew, varargMatches) && !this.spreadReadsAsArray(lastNew) && !this.spreadChangesOverload(lastNew) && (!lastNew.getLstArrayElements().isEmpty() || lastNew.isEmptyArray() && !this.hasShorterOverload())) {
+@@ -2824,6 +2825,39 @@
+         return true;
+     }
+ 
++    private BitSet getNarrowerOverloads(List<StructMethod> matches) {
++        BitSet narrower = new BitSet(this.descriptor.params.length);
++        if (matches.size() < 2 || this.lstParameters.size() != this.descriptor.params.length) {
++            return narrower;
++        }
++
++        for (StructMethod mt : matches) {
++            MethodDescriptor md = mt.methodDescriptor();
++            if (md.params.length == this.descriptor.params.length && this.acceptsWrittenArguments(md)) {
++                BitSet differs = new BitSet(md.params.length);
++                boolean more = true;
++
++                for (int i = 0; i < md.params.length; i++) {
++                    VarType own = this.descriptor.params[i];
++                    VarType other = md.params[i];
++                    if (!own.equals(other)) {
++                        if (own.type == CodeType.OBJECT && other.type == CodeType.OBJECT && own.arrayDim == 0 && other.arrayDim == 0 && writtenType(this.lstParameters.get(i)).type == CodeType.OBJECT && !takesTypeVariable(mt, i) && isAssignable(other, own)) {
++                            differs.set(i);
++                        } else {
++                            more = false;
++                        }
++                    }
++                }
++
++                if (more) {
++                    narrower.or(differs);
++                }
++            }
++        }
++
++        return narrower;
++    }
++
+     private BitSet getSubtypeAmbiguities(List<StructMethod> matches) {
+         BitSet ambiguous = new BitSet(this.descriptor.params.length);
+ 

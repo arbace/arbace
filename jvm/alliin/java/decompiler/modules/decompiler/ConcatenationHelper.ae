@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/ConcatenationHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/ConcatenationHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0002-compound-concat-inline.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
@@ -142,6 +142,63 @@
                       (do (.set lstOperands i rep) (recur (unchecked-inc-int i)))
                       (recur (unchecked-inc-int i))))))
             (ConcatenationHelper/createConcatExprent lstOperands (.-bytecode expr))))))
+
+  (method ^:public ^:static inlineBuilderOperands ^{:tag (List Exprent)} [^Exprent expr]
+    (when-instance [^InvocationExprent iex expr]
+      (when (.equals "toString" (.getName iex))
+        (when (.equals "java/lang/StringBuilder" (.getClassname iex))
+          (when (.isEmpty (.getLstParameters iex))
+            (let [^{:tag (List Exprent)} operands (^:diamond ArrayList.)
+                  ^:mutable exprTmp (.getInstance iex)]
+              (while (ConcatenationHelper/isInlineAppend exprTmp)
+                (let [append (cast InvocationExprent exprTmp)]
+                  (.add operands 0 (cast Exprent (.get (.getLstParameters append) 0)))
+                  (set! exprTmp (.getInstance append))))
+              (when-not (.isEmpty operands)
+                (when-instance [^NewExprent nex exprTmp]
+                  (when (ConcatenationHelper/isNewConcat nex builderType)
+                    (when (== (alength (.-params (.getDescriptor (.getConstructor nex)))) 0)
+                      (return operands))))))))))
+    nil)
+
+  (method ^:public ^:static compoundRemainder ^Exprent [^{:tag (List Exprent)} operands
+                                                        ^BitSet bytecode]
+    (let [^{:tag (List Exprent)} rest (^:diamond ArrayList. (.subList operands 1 (.size operands)))]
+      (when-not (.isEmpty rest)
+        (when-not (and (> (.size rest) 1)
+                       (or (and (instance? ConstExprent (.get rest 0))
+                                (instance? ConstExprent (.get rest 1)))
+                           (and (not (.equals (.getExprType (cast Exprent (.get rest 0)))
+                                              VarType/VARTYPE_STRING))
+                                (not (.equals (.getExprType (cast Exprent (.get rest 1)))
+                                              VarType/VARTYPE_STRING)))))
+          (ConcatenationHelper/createConcatExprent rest bytecode)))))
+
+  (method ^:private ^:static isInlineAppend ^boolean [^Exprent expr]
+    (if-instance [^InvocationExprent append expr]
+      (if (ConcatenationHelper/isAppendConcat append builderType)
+          (ConcatenationHelper/appendedAsJavac append)
+          false)
+      false))
+
+  (method ^:private ^:static appendedAsJavac ^boolean [^InvocationExprent append]
+    (let [param (aget (.-params (.getDescriptor append)) 0)
+          operand (.getExprType (cast Exprent (.get (.getLstParameters append) 0)))]
+      (cond
+        (.equals param VarType/VARTYPE_STRING) (.equals operand VarType/VARTYPE_STRING)
+        (.equals param VarType/VARTYPE_OBJECT)
+          (or (or (or (> (.-arrayDim operand) 0) (identical? (.-type operand) CodeType/NULL))
+                  (identical? (.-type operand) CodeType/GENVAR))
+              (and (identical? (.-type operand) CodeType/OBJECT)
+                   (not (.equals operand VarType/VARTYPE_STRING))))
+        (> (.-arrayDim operand) 0) false
+        (identical? (.-type param) CodeType/INT)
+          (or (or (or (or (identical? (.-type operand) CodeType/INT)
+                          (identical? (.-type operand) CodeType/SHORT))
+                      (identical? (.-type operand) CodeType/BYTE))
+                  (identical? (.-type operand) CodeType/BYTECHAR))
+              (identical? (.-type operand) CodeType/SHORTCHAR))
+        :else (identical? (.-type operand) (.-type param)))))
 
   (method ^:private ^:static createConcatExprent ^Exprent [^{:tag (List Exprent)} lstOperands
                                                            ^BitSet bytecode]

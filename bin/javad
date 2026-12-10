@@ -4,10 +4,14 @@
 # Vineflower 1.12.0 derivative; jvm/alliin/provenance.edn), harvested as jvm/alliin/alliin-decompiler-6b82f937.tar.xz,
 # read by repr/java into Java forms (jvm/alliin/java/), built as an Arbace program (jvm/alliin/program.edn, its
 # :main-class decompiler.main.decompiler.ConsoleDecompiler: bin/arbace-go --build-program jvm/alliin).
+# Arbace's changes to alliin's sources are a patch series, jvm/alliin/patches/NNNN-NAME.patch (queue 644): unified diffs
+# against the archive's tree at src/alliin.decompiler/share/classes, applied in order (patch -p1, no fuzz) before every
+# read and every build from the sources (vendor convert and verify, check self's round 0, the stand-in), each patch's
+# SHA-256 and the series' digest in jvm/alliin/forms.edn's :patches
 #
 #   bin/javad vendor convert [OUT]
 #                       the archive extracted into .tmp/javad/src (every member checked by
-#                       jvm/alliin/alliin-decompiler-6b82f937.sha256), its 281 files read by bin/repr-java read
+#                       jvm/alliin/alliin-decompiler-6b82f937.sha256) and the patch series applied, its 281 files read by bin/repr-java read
 #                       --check in chunks of whole packages (JAVAD_READ_CHUNKS, default 8), each under bin/heavy-lock
 #                       (JAVAD_CHUNK_GIB, default 5; a chunk read before taken again, so a killed run resumes)
 #                       (on javac's tool executable, REPR_JAVA_EXE; the vendoring tools' read,
@@ -61,18 +65,26 @@
 #                       at -g:none). WORK .tmp/javad/source/{javad,standin}-gG[-rgRG]
 #                       JAVAD_DECOMPILE_SLICE=N decompiles N top-level classes a process (not neutral: below);
 #                       --standin (or JAVAD_STANDIN=1; off by default): the decompiler is alliin's built from the harvest
-#                       by jdk26u's javac and run on jdk26u's JVM (its manifest JV5's oracle's), to develop the harness
+#                       by jdk26u's javac and run on jdk26u's JVM (the unpatched build's manifest JV5's oracle's; with the patch
+#                       series the patched build beside it, named by the series' digest), to develop the harness
 #                       before javad on Arbace exists; its records go to WORK's standin-results.edn
 #   bin/javad source universe [MODULE...]
 #                       the source level's ids, MODULE/PATH.class a line (default all 68 modules)
 #   bin/javad source standin
 #                       build the stand-in alone; prints its directory
+#   bin/javad source repros [--standin]
+#                       test/jvm/source-repros/: the decompiler's classes of test/jvm/divergences-source.edn reduced to
+#                       small classes, each with a control: compiled by javac on Arbace with the build's code options
+#                       (-g:vars, -XDstringConcat=inline), decompiled, each file byte for byte expected/'s, compiled again
+#                       and judged same code (test/jvm/source.ae check); JAVAD_PATCHES_SKIP=NNNN,... (the stand-in's) builds
+#                       it without those patches: the negative controls, whose repros must fail
 #
 # Environment: REPR_JAVA_EXE (bin/repr-java's; the source level's javac), JAVAD_EXE (javad on Arbace),
 # JAVAD_THREADS (the decompiler's --thread-count), JAVAD_DECOMPILE_GIB (javad's big-lock declaration, default 16),
 # JAVAD_DECOMPILE_SLICE (top-level classes per decompiler process; default 0, the module in one), JAVAD_DECOMPILE_TIMEOUT
 # (a decompiler process's wall cap in seconds, default 3600), JAVAD_STANDIN_HEAP
-# (default 6g), JAVAD_JUDGE_JOBS (default 4), JAVAD_SOURCE_KEEP=1 (keep the inputs and the
+# (default 6g), JAVAD_STANDIN_PATCHES=0 (the unpatched stand-in), JAVAD_PATCHES_SKIP=NNNN,... (the stand-in without those
+# patches), JAVAD_JUDGE_JOBS (default 4), JAVAD_SOURCE_KEEP=1 (keep the inputs and the
 # decompiled sources), JAVAD_SOURCE_RECORDS (another records file), REPR_JAVA_STALE_OK=1 (a javac tool whose key is not the
 # checkout's, recorded in forms.edn's :host), REPR_JAVA_VENDOR_READ (native or javac).
 set -euo pipefail
@@ -97,20 +109,46 @@ extract() {
     || { echo "javad: the extracted members are not their pins" >&2; return 1; }
 }
 
-# origins SRC: {path "origin"} for repr/java's --origins (each header names alliin's file at the commit)
+# Arbace's patch series over alliin's sources (jvm/alliin/patches/NNNN-NAME.patch, unified diffs against the archive's tree at
+# $prefix, applied in order by patch -p1 with no fuzz): patches lists them (JAVAD_PATCHES_SKIP=NNNN,...: those numbers left
+# out, for the negative controls and the stand-in only), series_digest names the applied series (the SHA-256 of their
+# sha256sum lines; empty for none), extract_patched DIR is extract with the series applied
+patches() {
+  local p n
+  for p in "$root"/jvm/alliin/patches/[0-9][0-9][0-9][0-9]-*.patch; do
+    [ -f "$p" ] || continue
+    n=$(basename "$p"); n=${n%%-*}
+    case ",${JAVAD_PATCHES_SKIP:-}," in *",$n,"*) continue ;; esac
+    echo "$p"
+  done | LC_ALL=C sort
+}
+series_digest() { local ps; ps=$(patches); [ -z "$ps" ] || (cd "$root" && printf '%s\n' "$ps" | sed "s|^$root/||" | xargs -d '\n' sha256sum | sha256sum | cut -c1-64); }
+extract_patched() {
+  local d=$1 p
+  extract "$d" || return 1
+  for p in $(patches); do
+    (cd "$d/$prefix" && patch -p1 -s --batch --fuzz=0 --no-backup-if-mismatch -r - -i "$p") \
+      || { echo "javad: ${p#$root/} does not apply to the archive's tree" >&2; return 1; }
+  done
+}
+
+# origins SRC: {path "origin"} for repr/java's --origins (each header names alliin's file at the commit, and the patches of
+# the series that change it)
 origins() {
+  local ps; ps=$(patches)
   echo "{"
   (cd "$1" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort) | while read -r p; do
-    echo "\"$p\" \"github.com/arbace/alliin $commit src/alliin.decompiler/share/classes/$p (jvm/alliin/alliin-decompiler-$commit.tar.xz)\""
+    w=$(for q in $ps; do grep -qxF "+++ b/$p" "$q" && echo "${q#$root/}"; done | paste -sd' ')
+    echo "\"$p\" \"github.com/arbace/alliin $commit src/alliin.decompiler/share/classes/$p (jvm/alliin/alliin-decompiler-$commit.tar.xz)${w:+ with $w}\""
   done
   echo "}"
 }
 
-# convert OUT LOGDIR: the read into OUT
+# convert OUT LOGDIR: the read into OUT (the archive's tree with the patch series applied)
 convert() {
   local out=$1 logs=$2 src ro n
   src=$work/src/$prefix
-  extract "$work/src"
+  extract_patched "$work/src"
   mkdir -p "$logs"
   origins "$src" > "$logs/origins.edn"
   . "$root/bin/lib/repr-java/host.bash"
@@ -124,7 +162,7 @@ convert() {
   # a chunk read before by the same reader, options and files is taken again (LOGDIR/chunk-I.ok: a run killed by its
   # memory cap resumes at the chunk it was reading)
   local k=${JAVAD_READ_CHUNKS:-8} i m line stamp failed=
-  stamp="$(repr_java_reader_hash) $ro $(sha256sum < "$arch" | cut -c1-64)"
+  stamp="$(repr_java_reader_hash) $ro $(sha256sum < "$arch" | cut -c1-64) series:$(series_digest)"
   (cd "$src" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do echo "$f $(stat -c %s "$f")"; done) \
     | awk -v k="$k" '
         { d = $1; sub(/\/[^\/]*$/, "", d); if (d == $1) d = "."; files[d] = files[d] " " $1; bytes[d] += $2
@@ -179,10 +217,16 @@ provenance() {
   host=$(REPR_JAVA_STALE_OK=${REPR_JAVA_STALE_OK:-} repr_java_host 2>/dev/null || echo "arbace-javac stale")
   forms=$(cd "$root/jvm/alliin" && find java module-info.ae -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-64)
   echo ";; The provenance of jvm/alliin/java/ (bin/javad vendor convert; doc/classes/CLASSFILE-CROP-SURVEY.md, JV5): alliin's"
-  echo ";; decompiler read by repr/java into Java forms. Written by bin/javad vendor convert; verify compares it but its :host line."
+  echo ";; decompiler read by repr/java into Java forms, the archive's tree with Arbace's patch series (:patches, in order) applied."
+  echo ";; Written by bin/javad vendor convert; verify compares it but its :host line."
   echo "{:alliin {:repo \"github.com/arbace/alliin\" :commit \"6b82f937bb728f197f90b6e16c66774d126f4c80\""
   echo "          :archive \"jvm/alliin/alliin-decompiler-$commit.tar.xz\" :sha256 \"$(sha256sum < "$arch" | cut -c1-64)\""
   echo "          :root \"$prefix\" :files $(find "$work/src/$prefix" -name '*.java' | wc -l)}"
+  local ps p; ps=$(patches)
+  if [ -n "$ps" ]; then
+    echo " :patches {:series \"$(series_digest)\""
+    echo "           :files [$(for p in $ps; do printf '\n                   {:file "%s" :sha256 "%s"}' "${p#$root/}" "$(sha256sum < "$p" | cut -c1-64)"; done)]}"
+  fi
   echo " :jdk \"$(repr_java_platform)\""
   echo " :converter {:repr-java \"$(repr_java_reader_hash)\""
   echo "             :read :$(repr_java_vendor_read)"
@@ -231,25 +275,29 @@ check_p1() {
 }
 
 check_self() {
-  local exe plat c=$work/check/self st=0 src want got nd
+  local exe plat c=$work/check/self st=0 src want got nd ser
   exe=$(javad_exe) && plat=$(platform_java_base) || return 1
   rm -rf "$c"; mkdir -p "$c/mods0" "$c/mods1"
-  extract "$c/r0"
+  # the vendored sources: the archive's tree with the patch series applied; with a series the oracle (alliin's JVM run of the
+  # unpatched sources) no longer names them, and the self-decompilation is held to the patched tree itself
+  extract_patched "$c/r0"
+  ser=$(series_digest)
   src=$c/r0/alliin-$commit/src
   echo "== javac on Arbace: the decompiler's sources (round 0)" >&2
   timed "$c/javac0.log" "$root/bin/repr-java" javac -g --module-source-path "$src/*/share/classes" -d "$c/mods0" $(find "$src" -name '*.java' | LC_ALL=C sort) \
     || { tail "$c/javac0.log" >&2; return 1; }
   want=$(oracle_get '(:manifest (:build-no-version r))')
   got=$(manifest "$c/mods0/alliin.decompiler")
-  echo "$([ "$got" = "$want" ] && echo 'ok  ' || echo 'note') round 0's $(find "$c/mods0" -name '*.class' | wc -l) class files ($got), the JVM javac's $want" >&2
+  if [ -n "$ser" ]; then echo "note round 0's $(find "$c/mods0" -name '*.class' | wc -l) class files ($got), of the patched sources (series ${ser:0:16}; the JVM javac's of the unpatched, $want)" >&2
+  else echo "$([ "$got" = "$want" ] && echo 'ok  ' || echo 'note') round 0's $(find "$c/mods0" -name '*.class' | wc -l) class files ($got), the JVM javac's $want" >&2; fi
   echo "== javad on Arbace: the decompiler's class files, -g" >&2
   mkdir -p "$c/r1/src/alliin.decompiler/share/classes"
   timed "$c/self.log" "$exe" --include-runtime= -g -s -e="$plat" "$c/mods0/alliin.decompiler" "$c/r1/src/alliin.decompiler/share/classes" \
     || { tail "$c/self.log" >&2; return 1; }
   nd=$(diff -rq "$src/alliin.decompiler/share/classes" "$c/r1/src/alliin.decompiler/share/classes" | tee "$c/self.diff" | wc -l)
   got=$(manifest "$c/r1/src/alliin.decompiler/share/classes")
-  want=$(oracle_get '(:manifest (first (:runs r)))')
-  if [ "$nd" = 0 ] && [ "$got" = "$want" ]; then echo "ok   self: 281 of 281 sources byte for byte the JVM's (the vendored sources, $want)" >&2
+  if [ -n "$ser" ]; then want=$(manifest "$src/alliin.decompiler/share/classes"); else want=$(oracle_get '(:manifest (first (:runs r)))'); fi
+  if [ "$nd" = 0 ] && [ "$got" = "$want" ]; then echo "ok   self: 281 of 281 sources byte for byte $([ -n "$ser" ] && echo "the patched sources' (series ${ser:0:16}" || echo "the JVM's (the vendored sources"), $want)" >&2
   else echo "FAIL self: $nd files differ from the vendored sources ($c/self.diff)" >&2; st=1; fi
   echo "== javac on Arbace: the decompiled sources (round 1)" >&2
   timed "$c/javac1.log" "$root/bin/repr-java" javac -g --module-source-path "$c/r1/src/*/share/classes" -d "$c/mods1" $(find "$c/r1/src" -name '*.java' | LC_ALL=C sort) \
@@ -377,10 +425,14 @@ variant() {
 
 # the stand-in (--standin or JAVAD_STANDIN=1; off by default): alliin's decompiler built from the harvest by jdk26u's javac and
 # run on jdk26u's JVM, read only, as JV5's oracle was (test/jvm/alliin/oracle-jv5.edn: its :build-no-version manifest is
-# required). For developing the harness alone: its rows are never recorded into test/jvm/source-results.edn
+# required). For developing the harness alone: its rows are never recorded into test/jvm/source-results.edn. The unpatched build
+# (.tmp/javad/standin) is always made and held to the oracle first; with Arbace's patch series (jvm/alliin/patches/) the stand-in is
+# the patched build beside it, .tmp/javad/standin-pSERIES16 (no oracle names it: it is named by the series' digest, its module's
+# manifest kept in its build.txt), as javad is built from the patched sources' forms; JAVAD_STANDIN_PATCHES=0: the unpatched one
 jdk_bin() { echo "${JDK:-/root/jdk26u}/build/linux-x86_64-server-release/images/jdk/bin"; }
+standin_series() { [ "${JAVAD_STANDIN_PATCHES:-1}" = 0 ] || series_digest; }
 standin() {
-  local s=$work/standin want got
+  local s=$work/standin want got ser
   if [ ! -f "$s/ok" ]; then
     rm -rf -- "${s:?}"; extract "$s/src"
     "$(jdk_bin)/javac" -J-Xmx1g -g --module-source-path "$s/src/alliin-$commit/src/*/share/classes" -d "$s/mods" -m alliin.decompiler > "$s/javac.log" 2>&1 \
@@ -388,6 +440,17 @@ standin() {
     want=$(oracle_get '(:manifest (:build-no-version r))'); got=$(manifest "$s/mods/alliin.decompiler")
     [ "$got" = "$want" ] || { echo "javad: the stand-in's build ($got) is not the oracle's ($want)" >&2; return 1; }
     touch "$s/ok"
+  fi
+  ser=$(standin_series)
+  if [ -n "$ser" ]; then
+    s=$work/standin-p${ser:0:16}
+    if [ ! -f "$s/ok" ]; then
+      rm -rf -- "${s:?}"; extract_patched "$s/src" || return 1
+      "$(jdk_bin)/javac" -J-Xmx1g -g --module-source-path "$s/src/alliin-$commit/src/*/share/classes" -d "$s/mods" -m alliin.decompiler > "$s/javac.log" 2>&1 \
+        || { cat "$s/javac.log" >&2; return 1; }
+      { echo "series $ser"; patches | sed "s|^$root/||"; echo "manifest $(manifest "$s/mods/alliin.decompiler")"; } > "$s/build.txt"
+      touch "$s/ok"
+    fi
   fi
   echo "$s"
 }
@@ -416,7 +479,8 @@ decompile() {
     else HEAVY_MEM_GIB=${JAVAD_DECOMPILE_GIB:-16} /usr/bin/time -v "$root/bin/heavy-lock" timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1; fi
   fi
 }
-by_id() { if [ -n "${standin_on:-}" ]; then echo standin; else local e; e=$(javad_exe) || return 1; echo "javad $(sha256sum < "$e" | cut -c1-16)"; fi; }
+# by_id: the decompiler's name in the judgment: javad KEY16, standin (the unpatched stand-in) or standin pSERIES16 (the patched one)
+by_id() { if [ -n "${standin_on:-}" ]; then local s; s=$(standin_series); echo "standin${s:+ p${s:0:16}}"; else local e; e=$(javad_exe) || return 1; echo "javad $(sha256sum < "$e" | cut -c1-16)"; fi; }
 # secs T: time -v's elapsed time in seconds (busybox's "1h 2m 3.45s" or "1m 30.60s", GNU's "1:02:03" or "1:30.60")
 secs() { awk '{ t = 0; if ($0 ~ /[hms]/) { for (i = 1; i <= NF; i++) { v = $i + 0; if ($i ~ /h$/) t += v * 3600; else if ($i ~ /m$/) t += v * 60; else t += v } }
                 else { n = split($0, p, ":"); for (i = 1; i <= n; i++) t = t * 60 + p[i] } printf "%.1f\n", t }' <<< "$1"; }
@@ -544,6 +608,8 @@ source_run() {
     [ ${#ms[@]} -gt 0 ] || { echo "javad source: --only $onlyf names no class of the modules asked" >&2; return 2; }
   fi
   by=$(by_id) || return 1
+  # the stand-in built before the modules run at once
+  [ -z "${standin_on:-}" ] || standin > /dev/null || return 1
   recs=${JAVAD_SOURCE_RECORDS:-$root/test/jvm/source-results.edn}
   if [ -n "${standin_on:-}" ]; then
     recs=${JAVAD_SOURCE_RECORDS:-$srcwork/standin-results.edn}
@@ -577,6 +643,42 @@ source_run() {
      $record ${onlyf:+--only} "${ms[@]}")
 }
 
+# source_repros [--standin]: test/jvm/source-repros/ (the decompiler's classes of test/jvm/divergences-source.edn reduced, each repro
+# with its control): src/'s classes compiled by javac on Arbace (bin/repr-java javac) with the JDK build's code options (-g:vars,
+# -XDstringConcat=inline), decompiled by javad (or the stand-in, JAVAD_STANDIN_HEAP default 2g here) as the source level does, each
+# decompiled file byte for byte expected/'s (the controls' text is the unpatched decompiler's too), compiled again the same way
+# and judged same code against the first compile (test/jvm/source.ae check). Work in .tmp/javad/repros
+source_repros() {
+  local R=$root/test/jvm/source-repros w=$work/repros st=0 nd
+  [ "${1:-}" != --standin ] || standin_on=1
+  [ -z "${JAVAD_STANDIN:-}" ] || standin_on=1
+  local opts=(-g:vars -XDstringConcat=inline -implicit:none -proc:none -encoding utf-8)
+  rm -rf -- "${w:?}"; mkdir -p "$w/c0/classes" "$w/dec" "$w/c1"
+  (cd "$R/src" && find . -name '*.java' | sed "s|^\./|$R/src/|" | LC_ALL=C sort) > "$w/files0"
+  "$root/bin/repr-java" javac "${opts[@]}" -d "$w/c0/classes" "@$w/files0" > "$w/javac0.log" 2>&1 \
+    || { cat "$w/javac0.log" >&2; echo "javad repros: javac failed on the repros" >&2; return 1; }
+  [ -z "${standin_on:-}" ] || standin > /dev/null || return 1
+  echo "== javad source repros ($(by_id)): $(grep -c . "$w/files0") sources" >&2
+  JAVAD_STANDIN_HEAP=${JAVAD_STANDIN_HEAP:-2g} decompile "$w/c0/classes" "$w/dec" "$w/decompile.log" \
+    || { tail -5 "$w/decompile.log" >&2; echo "javad repros: the decompiler failed" >&2; return 1; }
+  nd=$(diff -r "$R/expected" "$w/dec" | tee "$w/text.diff" | grep -c '^diff \|^Only ' || true)
+  if [ "$nd" = 0 ]; then echo "ok   text: $(find "$w/dec" -name '*.java' | wc -l) decompiled files byte for byte expected/'s" >&2
+  else echo "FAIL text: $nd decompiled files differ from expected/'s ($w/text.diff)" >&2; st=1; fi
+  (cd "$w/dec" && find . -name '*.java' | sed "s|^\./|$w/dec/|" | LC_ALL=C sort) > "$w/files1"
+  "$root/bin/repr-java" javac "${opts[@]}" -d "$w/c1" "@$w/files1" > "$w/javac1.log" 2>&1 \
+    || { cat "$w/javac1.log" >&2; echo "FAIL javac refuses the decompiled sources ($w/javac1.log)" >&2; st=1; }
+  (cd "$w/c0/classes" && find . -name '*.class' | sed 's|^\./||' | LC_ALL=C sort) | while read -r c; do
+    printf '%s\t%s\t%s\t%s\t-\t\n' "$c" "$w/c0/classes/$c" "$w/c0/classes/$c" "$([ -f "$w/c1/$c" ] && echo "$w/c1/$c" || echo -)"
+  done > "$w/list"
+  . "$root/bin/lib/tools.bash"
+  (cd "$root" && arbace_tool test/jvm/source.ae check "$w/list" "$w/rows") > "$w/judge.log" 2>&1 \
+    || { tail -5 "$w/judge.log" >&2; echo "javad repros: the judge failed" >&2; return 1; }
+  while IFS=$'\t' read -r c r why _; do
+    if [ "$r" = pass ]; then echo "ok   $c: same code" >&2; else echo "FAIL $c: $r $why" >&2; st=1; fi
+  done < "$w/rows"
+  return $st
+}
+
 # universe [MODULE...]: the class ids of the source level, MODULE/PATH.class a line (module-info.class aside)
 source_universe() {
   local pl m; pl=$(platform_root) || return 1
@@ -587,6 +689,7 @@ cmd=${1:-}; [ $# -gt 0 ] && shift
 case $cmd in
   vendor)
     v=${1:-}; [ $# -gt 0 ] && shift
+    [ -z "${JAVAD_PATCHES_SKIP:-}" ] || { echo "javad: vendor reads the whole patch series (JAVAD_PATCHES_SKIP is the stand-in's)" >&2; exit 2; }
     case $v in
       convert)
         out=${1:-$root/jvm/alliin/java}
@@ -633,6 +736,7 @@ case $cmd in
         while [ $# -gt 0 ]; do case $1 in --g) G=$2; shift 2 ;; --jobs) jobs=$2; shift 2 ;; *) break ;; esac; done
         variant "$G" "$jobs" "${@:-nine}" ;;
       standin) standin ;;
+      repros) source_repros "$@" ;;
       universe) source_universe "$@" ;;
       run) source_run "$@" ;;
       *) usage ;;
