@@ -1,0 +1,261 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/SequenceHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.modules.code DeadCodeHelper)
+        '(decompiler.modules.decompiler.exps ExitExprent Exprent)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              SequenceStatement
+                                              Statement
+                                              Statement$EdgeDirection)
+        '(java.util ArrayList BitSet HashSet List))
+
+(defclass ^:public ^:final SequenceHelper
+  (method ^:public ^:static condenseSequences ^void [^Statement root]
+    (ValidationHelper/validateStatement (.getTopParent root))
+    (SequenceHelper/condenseSequencesRec root)
+    (ValidationHelper/validateStatement (.getTopParent root)))
+
+  (method ^:private ^:static condenseSequencesRec ^void [^:mutable ^Statement stat]
+    (when (instance? SequenceStatement stat)
+      (let [^{:tag (List Statement)} lst (^:diamond ArrayList. (.getStats stat))
+            ^:mutable unfolded false]
+        (let [^:mutable ^int i 0]
+          (while (< i (.size lst))
+            (let [st (cast Statement (.get lst i))]
+              (when (instance? SequenceStatement st)
+                (SequenceHelper/removeEmptyStatements (cast SequenceStatement st))
+                (when (or (== i (unchecked-subtract-int (.size lst) 1))
+                          (SequenceHelper/isSequenceDisbandable
+                            st
+                            (cast Statement (.get lst (unchecked-add-int i 1)))))
+                  (let [first (.getFirst st)]
+                    (for-each [^StatEdge edge (.getAllPredecessorEdges st)]
+                      (.removePredecessor st edge)
+                      (.changeEdgeNode (.getSource edge) Statement$EdgeDirection/FORWARD edge first)
+                      (.addPredecessor first edge))
+                    (let [last (cast Statement (.getLast (.getStats st)))]
+                      (if (and (.isEmpty (.getAllSuccessorEdges last))
+                               (< i (unchecked-subtract-int (.size lst) 1)))
+                          (.addSuccessor last
+                                         (StatEdge.
+                                           1
+                                           last
+                                           (cast Statement (.get lst (unchecked-add-int i 1)))))
+                          (for-each [^StatEdge edge (.getAllSuccessorEdges last)]
+                            (if (== i (unchecked-subtract-int (.size lst) 1))
+                                (when (identical? (.-closure edge) st) (.addLabeledEdge stat edge))
+                                (do
+                                  (.changeEdgeType
+                                    (.getSource edge)
+                                    Statement$EdgeDirection/FORWARD
+                                    edge
+                                    1)
+                                  (when (nil? (.-closure edge))
+                                    (throw (IllegalStateException.
+                                             (java-str
+                                               "Closure is null for edge "
+                                               edge
+                                               " in statement "
+                                               last))))
+                                  (.remove (.getLabelEdges (.-closure edge)) edge)
+                                  (set! (.-closure edge) nil)))))
+                      (for-each [^StatEdge edge (.getAllSuccessorEdges st)]
+                        (if (and (== i (unchecked-subtract-int (.size lst) 1))
+                                 (not (.hasAnySuccessor last)))
+                            (.changeSource edge last)
+                            (.removeSuccessor st edge)))
+                      (for-each [^StatEdge edge (^:diamond HashSet. (.getLabelEdges st))]
+                        (when-not (identical? (.getSource edge) last)
+                          (if (instance? BasicBlockStatement last)
+                              (.addLabeledEdge stat edge)
+                              (.addLabeledEdge last edge))))
+                      (.remove lst i)
+                      (.addAll lst i (.getStats st))
+                      (set! i (unchecked-dec-int i))
+                      (SequenceHelper/clearClosure st st)
+                      (set! unfolded true))))))
+            (set! i (unchecked-inc-int i))))
+        (when unfolded
+          (let [sequence (SequenceStatement. lst)]
+            (.setAllParent sequence)
+            (.replaceStatement (.getParent stat) stat sequence)
+            (set! stat sequence)
+            (ValidationHelper/validateStatement (.getTopParent stat))))))
+    (when (instance? SequenceStatement stat)
+      (SequenceHelper/removeEmptyStatements (cast SequenceStatement stat))
+      (when (== (.size (.getStats stat)) 1)
+        (let [st (.getFirst stat)
+              ^:mutable ok (not (.hasAnySuccessor st))]
+          (when-not ok
+            (let [edge (.getFirstSuccessor st)]
+              (set! ok (not (.hasAnySuccessor stat)))
+              (when-not ok
+                (let [statedge (.getFirstSuccessor stat)]
+                  (set! ok (identical? (.getDestination edge) (.getDestination statedge)))
+                  (when ok (.removeSuccessor st edge))))))
+          (when ok (.replaceStatement (.getParent stat) stat st) (set! stat st)))))
+    (label :label109
+      (while true
+        (for-each [^Statement st (.getStats stat)]
+          (when (and (or (.isEmpty (.getStats st)) (some? (.getExprents st)))
+                     (not (instance? BasicBlockStatement st)))
+            (SequenceHelper/destroyAndFlattenStatement st)
+            (continue :label109)))
+        (loop [^int i 0]
+          (when (< i (.size (.getStats stat)))
+            (SequenceHelper/condenseSequencesRec (cast Statement (.get (.getStats stat) i)))
+            (recur (unchecked-inc-int i))))
+        (break))))
+
+  (method ^:public ^:static clearClosure ^void [^Statement stat ^Statement clear]
+    (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+      (when (identical? (.-closure edge) clear)
+        (.remove (.getLabelEdges (.-closure edge)) edge)
+        (set! (.-closure edge) nil)))
+    (for-each [^Statement st (.getStats stat)] (SequenceHelper/clearClosure st clear)))
+
+  (method ^:private ^:static isSequenceDisbandable ^boolean [^Statement block ^Statement next]
+    (let [last (cast Statement (.getLast (.getStats block)))]
+      (if (and (.hasAnySuccessor last)
+               (not (identical? (.getDestination (.getFirstSuccessor last)) next)))
+          false
+          (do
+            (for-each [^StatEdge edge (.getPredecessorEdges next 4)]
+              (when (and (not (identical? last (.getSource edge)))
+                         (not (.containsStatementStrict last (.getSource edge))))
+                (return false)))
+            true))))
+
+  (method ^:private ^:static removeEmptyStatements ^void [^SequenceStatement sequence]
+    (when (> (.size (.getStats sequence)) 1)
+      (SequenceHelper/mergeFlatStatements sequence)
+      (ValidationHelper/validateStatement (.getTopParent sequence))
+      (let [^:mutable ^boolean found false]
+        (loop []
+          (set! found false)
+          (for-each [^Statement st (.getStats sequence)]
+            (when (and (some? (.getExprents st)) (.isEmpty (.getExprents st)))
+              (if (.hasAnySuccessor st)
+                  (let [sucedge (.getFirstSuccessor st)]
+                    (when-not (== (.getType sucedge) 32)
+                      (.removeSuccessor st sucedge)
+                      (for-each [^StatEdge edge (.getAllPredecessorEdges st)]
+                        (when-not (== (.getType sucedge) 1)
+                          (.changeEdgeType (.getSource edge)
+                                           Statement$EdgeDirection/FORWARD
+                                           edge
+                                           (.getType sucedge)))
+                        (.removePredecessor st edge)
+                        (.changeEdgeNode (.getSource edge)
+                                         Statement$EdgeDirection/FORWARD
+                                         edge
+                                         (.getDestination sucedge))
+                        (.addPredecessor (.getDestination sucedge) edge)
+                        (when (some? (.-closure sucedge))
+                          (.addLabeledEdge (.-closure sucedge) edge)))
+                      (for-each [^StatEdge edge (.getLabelEdges st)]
+                        (when (identical? (.-closure edge) st) (set! (.-closure edge) nil)))
+                      (set! found true)))
+                  (let [^{:tag (List StatEdge)} lstBreaks (.getPredecessorEdges st 4)]
+                    (when (.isEmpty lstBreaks)
+                      (for-each [^StatEdge edge (.getAllPredecessorEdges st)]
+                        (.removeSuccessor (.getSource edge) edge))
+                      (set! found true))))
+              (when found (.removeWithKey (.getStats sequence) (Integer/valueOf (.-id st))) (break))))
+          (when found (recur)))
+        (when-not (.isEmpty (.getStats sequence))
+          (.setFirst sequence (cast Statement (.get (.getStats sequence) 0)))))))
+
+  (method ^:private ^:static mergeFlatStatements ^void [^SequenceStatement sequence]
+    (let [^:mutable ^boolean found false]
+      (loop []
+        (let [^:mutable ^Statement current nil]
+          (set! found false)
+          (loop [^int i (unchecked-subtract-int (.size (.getStats sequence)) 1)]
+            (when (>= i 0)
+              (let [next current]
+                (set! current (cast Statement (.get (.getStats sequence) i)))
+                (if (and (and (and (some? next) (some? (.getExprents current)))
+                              (not (.isEmpty (.getExprents current))))
+                         (not (SequenceHelper/crossesBackEdge current next)))
+                    (if (nil? (.getExprents next))
+                        (let [first (SequenceHelper/getFirstExprentlist next)]
+                          (if (some? first)
+                              (do
+                                (.addAll (.getExprents first) 0 (.getExprents current))
+                                (.clear (.getExprents current))
+                                (set! found true)
+                                (recur (unchecked-dec-int i)))
+                              (recur (unchecked-dec-int i))))
+                        (do
+                          (.addAll (.getExprents next) 0 (.getExprents current))
+                          (.clear (.getExprents current))
+                          (set! found true)
+                          (recur (unchecked-dec-int i))))
+                    (recur (unchecked-dec-int i)))))))
+        (when found (recur)))))
+
+  (method ^:private ^:static crossesBackEdge ^boolean [^Statement current ^Statement next]
+    (let [from (BitSet.)]
+      (.getOffset current from)
+      (let [to (BitSet.)]
+        (.getOffset next to)
+        (if (or (or (.isEmpty from) (.isEmpty to))
+                (and (not (DeadCodeHelper/crossesBackEdge
+                            (.nextSetBit from 0)
+                            (unchecked-subtract-int (.length from) 1)
+                            (.nextSetBit to 0)))
+                     (not (DeadCodeHelper/jumpsToNext
+                            (unchecked-subtract-int (.length from) 1)
+                            (.nextSetBit to 0)))))
+            false
+            (let [^{:tag (List Exprent)} exprents (.getExprents next)]
+              (or (or (or (nil? exprents) (not (== (.size exprents) 1)))
+                      (not (instance? ExitExprent (.get exprents 0))))
+                  (not (SequenceHelper/isCopied next (.nextSetBit to 0)))))))))
+
+  (method ^:private ^:static isCopied ^boolean [^Statement stat ^int offset]
+    (let [^:mutable root stat]
+      (while (some? (.getParent root)) (set! root (.getParent root)))
+      (> (SequenceHelper/countAt root stat offset) 0)))
+
+  (method ^:private ^:static countAt ^int [^Statement stat ^Statement self ^int offset]
+    (let [^:mutable ^int count 0]
+      (when (and (not (identical? stat self)) (some? (.getExprents stat)))
+        (let [own (BitSet.)]
+          (.getOffset stat own)
+          (when (.get own offset) (set! count (unchecked-inc-int count)))))
+      (for-each [^Statement st (.getStats stat)]
+        (set! count (unchecked-add-int count (SequenceHelper/countAt st self offset))))
+      count))
+
+  (method ^:private ^:static getFirstExprentlist ^Statement [^Statement stat]
+    (if (some? (.getExprents stat))
+        stat
+        (switch (.-type stat)
+          (IF SEQUENCE SWITCH SYNCHRONIZED) (SequenceHelper/getFirstExprentlist (.getFirst stat))
+          nil)))
+
+  (method ^:public ^:static destroyAndFlattenStatement ^BasicBlockStatement [^Statement stat]
+    (SequenceHelper/destroyStatementContent stat false)
+    (let [bstat (BasicBlockStatement/create)]
+      (if (nil? (.getExprents stat))
+          (.setExprents bstat (^:diamond ArrayList.))
+          (.setExprents bstat (DecHelper/copyExprentList (.getExprents stat))))
+      (.replaceStatement (.getParent stat) stat bstat)
+      bstat))
+
+  (method ^:public ^:static destroyStatementContent ^void [^Statement stat ^boolean self]
+    (for-each [^Statement st (.getStats stat)] (SequenceHelper/destroyStatementContent st true))
+    (.clear (.getStats stat))
+    (when self
+      (for-each [^StatEdge edge (.getAllSuccessorEdges stat)] (.removeSuccessor stat edge))
+      (for-each [^StatEdge edge (.getAllPredecessorEdges stat)]
+        (.removeSuccessor (.getSource edge) edge))))
+
+  (method ^:public ^:static firstNonSeq ^Statement [^Statement stat]
+    (let [^:mutable first (.getFirst stat)]
+      (if (nil? first)
+          stat
+          (do (while (instance? SequenceStatement first) (set! first (.getFirst first))) first)))))

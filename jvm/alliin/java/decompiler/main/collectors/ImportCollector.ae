@@ -1,0 +1,299 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/collectors/ImportCollector.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main.collectors)
+
+(import '(decompiler.main ClassesProcessor$ClassNode
+                          ClassesProcessor$ClassNode$Type
+                          DecompilerContext)
+        '(decompiler.struct StructClass StructField)
+        '(decompiler.struct.attr StructGeneralAttribute
+                                 StructInnerClassesAttribute
+                                 StructInnerClassesAttribute$Entry)
+        '(decompiler.util TextBuffer)
+        '(java.util Collections HashMap HashSet LinkedList List Map Map$Entry Set TreeSet)
+        '(java.util.function Function Predicate)
+        '(java.util.stream Collectors))
+
+(defclass ^:public ImportCollector
+  (field ^:private ^:static ^:final ^String JAVA_LANG_PACKAGE "java.lang")
+
+  (field ^:protected ^:final ^{:tag (Map String String)} mapSimpleNames (^:diamond HashMap.))
+
+  (field ^:protected ^:final ^{:tag (Set String)} setNotImportedNames (^:diamond HashSet.))
+
+  (field ^:protected ^:final ^{:tag (Set String)} setFieldNames (^:diamond HashSet.))
+
+  (field ^:protected ^:final ^{:tag (Set String)} setStaticImports (^:diamond TreeSet.))
+
+  (field ^:protected ^:final ^{:tag (Map String String)} mapStaticImports (^:diamond HashMap.))
+
+  (field ^:protected ^:final ^{:tag (Map String (Map String String))} mapInnerClassNames
+    (^:diamond HashMap.))
+
+  (field ^:protected ^:final ^String currentPackageSlash)
+
+  (field ^:protected ^:final ^String currentPackagePoint)
+
+  (field ^:protected ^boolean writeLocked false)
+
+  (constructor ^:public [this ^ClassesProcessor$ClassNode root]
+    (let [clName (.-qualifiedName (.-classStruct root))
+          index (.lastIndexOf clName 47)]
+      (if (< index 0)
+          (do (set! (.-currentPackageSlash this) "") (set! (.-currentPackagePoint this) ""))
+          (let [packageName (.substring clName 0 index)]
+            (set! (.-currentPackageSlash this) (java-str packageName "/"))
+            (set! (.-currentPackagePoint this) (.replace packageName \/ \.))))
+      (let [^{:tag (Set StructClass)} processedClasses (^:diamond HashSet.)
+            ctx (DecompilerContext/getStructContext)
+            ^:mutable currentClass (.-classStruct root)]
+        (while (some? currentClass)
+          (.add processedClasses currentClass)
+          (for-each [^StructField f (.getFields currentClass)]
+            (.add (.-setFieldNames this) (.getName f)))
+          (set! currentClass
+                (when (some? (.-superClass currentClass))
+                  (.getClass ctx (.getString (.-superClass currentClass)))))
+          (when (and (some? currentClass) (.contains processedClasses currentClass))
+            (set! currentClass nil)))
+        (.collectConflictingShortNames this root (^:diamond HashMap.)))))
+
+  (constructor ^:public [this ^ImportCollector other]
+    (.putAll (.-mapSimpleNames this) (.-mapSimpleNames other))
+    (.addAll (.-setNotImportedNames this) (.-setNotImportedNames other))
+    (.addAll (.-setFieldNames this) (.-setFieldNames other))
+    (.addAll (.-setStaticImports this) (.-setStaticImports other))
+    (.putAll (.-mapStaticImports this) (.-mapStaticImports other))
+    (.putAll (.-mapInnerClassNames this) (.-mapInnerClassNames other))
+    (set! (.-currentPackageSlash this) (.-currentPackageSlash other))
+    (set! (.-currentPackagePoint this) (.-currentPackagePoint other))
+    (set! (.-writeLocked this) (.-writeLocked other)))
+
+  (method ^:public getShortNameInClassContext ^String [this ^String classToName]
+    (let [shortName (.getShortName this classToName)]
+      (cond
+        (nil? shortName) "<unknownclass>"
+        (.contains (.-setFieldNames this) shortName) classToName
+        :else shortName)))
+
+  (method ^:public declaresField ^boolean [this ^String name]
+    (.contains (.-setFieldNames this) name))
+
+  (method ^:public addStaticImport ^boolean [this ^String owner ^String field]
+    (let [name (.buildJavaName (DecompilerContext/getStructContext) (.replace owner \. \/))
+          claimed (cast String (.get (.-mapStaticImports this) field))]
+      (if (and (some? claimed) (not (.equals claimed name)))
+          false
+          (do
+            (when-not (.-writeLocked this)
+              (.put (.-mapStaticImports this) field name)
+              (.add (.-setStaticImports this) (java-str name "." field)))
+            true))))
+
+  (method ^:public getShortName ^String [this ^String fullName]
+    (.getShortName this fullName true))
+
+  (method ^:public getShortName ^String [this ^:mutable ^String fullName ^boolean imported]
+    (let [^:mutable node (cast ClassesProcessor$ClassNode
+                               (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                     (.replace fullName \. \/)))
+          ^:mutable ^String result nil]
+      (if (and (some? node) (.isOwn (.-classStruct node)))
+          (do
+            (set! result (.-simpleName node))
+            (while (and (and (some? (.-parent node)) (some? (.-simpleName (.-parent node))))
+                        (identical? (.-type node) ClassesProcessor$ClassNode$Type/MEMBER))
+              (set! result (java-str (.-simpleName (.-parent node)) "." result))
+              (set! node (.-parent node)))
+            (when-not (identical? (.-type node) ClassesProcessor$ClassNode$Type/ROOT)
+              (when (and (nil? result)
+                         (identical? (.-type node) ClassesProcessor$ClassNode$Type/ANONYMOUS))
+                (set! result "<unrepresentable>"))
+              (return result))
+            (set! fullName (.-qualifiedName (.-classStruct node)))
+            (set! fullName (.replace fullName \/ \.)))
+          (set! fullName
+                (.buildJavaName (DecompilerContext/getStructContext) (.replace fullName \. \/))))
+      (let [^:mutable shortName fullName
+            ^:mutable packageName ""
+            ^:mutable lastDot (.lastIndexOf fullName 46)]
+        (when (>= lastDot 0)
+          (set! shortName (.substring fullName (unchecked-add-int lastDot 1)))
+          (set! packageName (.substring fullName 0 lastDot)))
+        (let [context (DecompilerContext/getStructContext)
+              ^:mutable existsDefaultClass (or (and
+                                                 (some?
+                                                   (.getClass
+                                                     context
+                                                     (java-str
+                                                       (.-currentPackageSlash this)
+                                                       shortName)))
+                                                 (not
+                                                   (.equals
+                                                     packageName
+                                                     (.-currentPackagePoint this))))
+                                               (and
+                                                 (some? (.getClass context shortName))
+                                                 (not (.isEmpty (.-currentPackagePoint this)))))
+              currCls (cast ClassesProcessor$ClassNode
+                            (DecompilerContext/getContextProperty
+                              DecompilerContext/CURRENT_CLASS_NODE))
+              ^String mapKey (if (nil? currCls) "" (.-qualifiedName (.-classStruct currCls)))
+              ^{:tag (Map String String)} innerClassNames (cast
+                                                            Map
+                                                            (.getOrDefault
+                                                              (.-mapInnerClassNames this)
+                                                              mapKey
+                                                              (^:diamond HashMap.)))]
+          (when (and (and (not existsDefaultClass) (.containsKey innerClassNames shortName))
+                     (not (.equals (cast String (.get innerClassNames shortName)) fullName)))
+            (if (nil? (.getClass context (java-str (.replace packageName \. \/) "$" shortName)))
+                (set! existsDefaultClass true)
+                (do
+                  (set! lastDot (.lastIndexOf fullName "." (unchecked-subtract-int lastDot 1)))
+                  (when (>= lastDot 0)
+                    (set! result (.substring fullName (unchecked-add-int lastDot 1)))
+                    (set! shortName (.substring packageName (unchecked-add-int lastDot 1)))
+                    (set! packageName (.substring packageName 0 lastDot))
+                    (when (and (.containsKey innerClassNames shortName)
+                               (not (.equals (cast String (.get innerClassNames shortName))
+                                             (java-str packageName "." shortName))))
+                      (set! existsDefaultClass true)
+                      (set! result nil))))))
+          (if (or existsDefaultClass
+                  (and (.containsKey (.-mapSimpleNames this) shortName)
+                       (not (.equals packageName (.get (.-mapSimpleNames this) shortName)))))
+              (if (nil? result)
+                  fullName
+                  (java-str (if (not (.isEmpty packageName)) (java-str packageName ".") "") result))
+              (do
+                (when (and (not (.containsKey (.-mapSimpleNames this) shortName))
+                           (not (.-writeLocked this)))
+                  (.put (.-mapSimpleNames this) shortName packageName)
+                  (when (or (not imported)
+                            (not (.isImportableNested
+                                   this
+                                   ^String (if (.isEmpty packageName)
+                                               shortName
+                                               (java-str packageName "." shortName)))))
+                    (.add (.-setNotImportedNames this) shortName)))
+                (if (nil? result) shortName result)))))))
+
+  (method ^:private isImportableNested ^boolean [this ^String fullName]
+    (let [ctx (DecompilerContext/getStructContext)
+          ^:mutable name (.replace fullName \. \/)]
+      (while (nil? (.getClass ctx name))
+        (let [slash (.lastIndexOf name 47)]
+          (when (< slash 0) (return true))
+          (set! name
+                (java-str (.substring name 0 slash)
+                          "$"
+                          (.substring name (unchecked-add-int slash 1))))))
+      (if (< (.indexOf name 36) 0)
+          true
+          (let [slash (.lastIndexOf name 47)]
+            (if (.equals (if (< slash 0) "" (.substring name 0 (unchecked-add-int slash 1)))
+                         (.-currentPackageSlash this))
+                true
+                (do
+                  (loop [outer name]
+                    (when (>= (.indexOf outer 36) 0)
+                      (let [cl (.getClass ctx outer)]
+                        (when (nil? cl) (return true))
+                        (let [attr (cast StructInnerClassesAttribute
+                                         (.getAttribute
+                                           cl
+                                           StructGeneralAttribute/ATTRIBUTE_INNER_CLASSES))]
+                          (when (nil? attr) (return true))
+                          (let [^:mutable found false]
+                            (for-each [^StructInnerClassesAttribute$Entry entry (.getEntries attr)]
+                              (when (.equals outer (.-innerName entry))
+                                (set! found true)
+                                (when (== (bit-and-int (.-accessFlags entry) 1) 0) (return false))
+                                (break)))
+                            (if (not found)
+                                (return true)
+                                (recur (.substring outer 0 (.lastIndexOf outer 36)))))))))
+                  true))))))
+
+  (method ^:public writeImports ^void [this ^TextBuffer buffer ^boolean addSeparator]
+    (when-not (DecompilerContext/getOption "remove-imports")
+      (let [^{:tag (List String)} imports (.packImports this)]
+        (for-each [^String line imports]
+          (.appendLineSeparator (.append (.append (.append buffer "import ") line) \;)))
+        (for-each [^String line (.-setStaticImports this)]
+          (.appendLineSeparator (.append (.append (.append buffer "import static ") line) \;)))
+        (when (and addSeparator
+                   (or (not (.isEmpty imports)) (not (.isEmpty (.-setStaticImports this)))))
+          (.appendLineSeparator buffer)))))
+
+  (method ^:protected packImports ^{:tag (List String)} [this]
+    (cast List
+          (.collect (.map
+                      (.sorted (.filter (.stream (.entrySet (.-mapSimpleNames this)))
+                                        (method-ref
+                                          Predicate
+                                          [Map$Entry]
+                                          this
+                                          ImportCollector/.keepImport))
+                               (.thenComparing (Map$Entry/comparingByValue)
+                                               (Map$Entry/comparingByKey)))
+                      (lambda Function ^String [^Map$Entry ent]
+                        (java-str (cast String (.getValue ent)) "." (cast String (.getKey ent)))))
+                    (Collectors/toList))))
+
+  (method ^:protected keepImport ^boolean [this ^{:tag (Map$Entry String String)} ent]
+    (and (and (and (not (.contains (.-setNotImportedNames this) (.getKey ent)))
+                   (not (.isEmpty (cast String (.getValue ent)))))
+              (not (.equals "java.lang" (.getValue ent))))
+         (not (.equals (cast String (.getValue ent)) (.-currentPackagePoint this)))))
+
+  (method ^:private collectConflictingShortNames ^void [this ^ClassesProcessor$ClassNode root
+                                                        ^{:tag (Map String String)} rootNames]
+    (let [^{:tag (Map String String)} names (^:diamond HashMap. rootNames)]
+      (.getSuperClassInnerClasses this root names)
+      (.put (.-mapInnerClassNames this) (.-qualifiedName (.-classStruct root)) names)
+      (for-each [^ClassesProcessor$ClassNode nested (.-nested root)]
+        (.collectConflictingShortNames this nested names))))
+
+  (method ^:private getSuperClassInnerClasses ^void [this ^ClassesProcessor$ClassNode node
+                                                     ^{:tag (Map String String)} names]
+    (let [ctx (DecompilerContext/getStructContext)
+          ^{:tag (Set StructClass)} processedClasses (^:diamond HashSet.)
+          ^{:tag (LinkedList String)} queue (^:diamond LinkedList.)
+          ^:mutable currentClass (.-classStruct node)]
+      (while (some? currentClass)
+        (.add processedClasses currentClass)
+        (when (some? (.-superClass currentClass))
+          (.add queue (.getString (.-superClass currentClass))))
+        (Collections/addAll queue (.getInterfaceNames currentClass))
+        (let [attribute (cast StructInnerClassesAttribute
+                              (.getAttribute currentClass
+                                             StructGeneralAttribute/ATTRIBUTE_INNER_CLASSES))]
+          (when (some? attribute)
+            (for-each [^StructInnerClassesAttribute$Entry entry (.getEntries attribute)]
+              (when (and (some? (.-enclosingName entry))
+                         (.equals (.-enclosingName entry) (.-qualifiedName currentClass)))
+                (.put names (.-simpleName entry) (.buildJavaName ctx (.-innerName entry))))))
+          (loop []
+            (set! currentClass
+                  (when-not (.isEmpty queue) (.getClass ctx (cast String (.removeFirst queue)))))
+            (when (and (some? currentClass) (.contains processedClasses currentClass))
+              (set! currentClass nil))
+            (when (and (nil? currentClass) (not (.isEmpty queue))) (recur)))))))
+
+  (method ^:private setWriteLocked ^void [this ^boolean writeLocked]
+    (set! (.-writeLocked this) writeLocked))
+
+  (method ^:public lock ^Lock [this] (Lock.))
+
+  (defclass ^:public Lock
+    :implements [AutoCloseable]
+
+    (field ^:private ^:final ^boolean target (.-writeLocked ImportCollector/this))
+
+    (constructor ^:private [this]
+      (.setWriteLocked ImportCollector/this true))
+
+    (method ^:public close ^void [this]
+      (.setWriteLocked ImportCollector/this (.-target this)))))

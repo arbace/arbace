@@ -1,0 +1,2627 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/stats/IfStatement.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.stats)
+
+(import '(decompiler.modules.decompiler DecHelper ExprProcessor IfHelper StatEdge ValidationHelper)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             IfExprent
+                                             Pattern
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectGraph$ExprentIterator)
+        '(decompiler.struct.attr StructLocalVariableTableAttribute
+                                 StructLocalVariableTableAttribute$LocalVariable)
+        '(decompiler.struct.match IMatchable IMatchable$MatchProperties MatchEngine MatchNode)
+        '(decompiler.util StartEndPair StatementIterator TextBuffer TextUtil)
+        '(java.util ArrayList
+                    BitSet
+                    Collection
+                    Collections
+                    HashMap
+                    HashSet
+                    IdentityHashMap
+                    List
+                    Map
+                    Set)
+        '(java.util.function Function Predicate))
+
+(defclass ^:public IfStatement
+  :extends Statement
+
+  (field ^:public ^:static ^:final ^int IFTYPE_IF 0)
+
+  (field ^:public ^:static ^:final ^int IFTYPE_IFELSE 1)
+
+  (field ^:public ^int iftype)
+
+  (field ^:private ^Statement ifstat)
+
+  (field ^:private ^Statement elsestat)
+
+  (field ^:private ^StatEdge ifedge)
+
+  (field ^:private ^StatEdge elseedge)
+
+  (field ^:private ^boolean negated false)
+
+  (field ^:private ^boolean jumpFollows false)
+
+  (field ^:private ^boolean conditionJumpsBack false)
+
+  (field ^:private ^int conditionTarget -1)
+
+  (field ^:private ^boolean emptyThen false)
+
+  (field ^:private ^boolean emptyContinue false)
+
+  (field ^:private ^boolean continueFollows false)
+
+  (field ^:private ^boolean emptyThenContinue false)
+
+  (field ^:private ^boolean exitResumesRange false)
+
+  (field ^:private ^boolean leadsOutOfRange false)
+
+  (field ^:private ^boolean elseResumesRange false)
+
+  (field ^:private ^boolean exitInFallThrough false)
+
+  (field ^:private ^boolean exitLeavesRange false)
+
+  (field ^:private ^boolean sharedJump false)
+
+  (field ^:private ^boolean trailingContinue false)
+
+  (field ^:private ^boolean scopedHead false)
+
+  (field ^:private ^boolean scopedTail false)
+
+  (field ^:private ^boolean breakInsideThen false)
+
+  (field ^:private ^int elseStoreSlot -1)
+
+  (field ^:private ^int emptyThenExit -1)
+
+  (field ^:private ^boolean patternMatched false)
+
+  (field ^:private ^boolean hasPPMM false)
+
+  (field ^:private ^boolean patternElse false)
+
+  (field ^:private ^:final ^{:tag (List Exprent)} headexprent (^:diamond ArrayList. 1))
+
+  (constructor ^:protected [this]
+    (super. Statement$StatementType/IF)
+    (.add (.-headexprent this) nil))
+
+  (constructor ^:protected [this ^Statement head ^:mutable ^int regedges ^Statement postst]
+    (this.)
+    (set! (.-first this) head)
+    (.addWithKey (.-stats this) head (Integer/valueOf (.-id head)))
+    (let [^{:tag (List StatEdge)} lstHeadSuccs (.getSuccessorEdges
+                                                 head
+                                                 Statement/STATEDGE_DIRECT_ALL)]
+      (switch regedges
+        0 (do (set! (.-ifstat this) nil) (set! (.-elsestat this) nil))
+        1
+          (do
+            (set! (.-ifstat this) nil)
+            (set! (.-elsestat this) nil)
+            (let [edgeif (cast StatEdge (.get lstHeadSuccs 1))]
+              (if (== (.getType edgeif) 1)
+                  (do (set! (.-post this) (.getDestination edgeif)) (set! (.-negated this) true))
+                  (set! (.-post this) (.getDestination (cast StatEdge (.get lstHeadSuccs 0)))))))
+        2
+          (do
+            (set! (.-elsestat this) (.getDestination (cast StatEdge (.get lstHeadSuccs 0))))
+            (set! (.-ifstat this) (.getDestination (cast StatEdge (.get lstHeadSuccs 1))))
+            (let [^{:tag (List StatEdge)} lstSucc (.getSuccessorEdges (.-ifstat this) 1)
+                  ^{:tag (List StatEdge)} lstSucc1 (.getSuccessorEdges (.-elsestat this) 1)]
+              (cond
+                (or (> (.size (.getPredecessorEdges (.-ifstat this) 1)) 1) (> (.size lstSucc) 1))
+                  (set! (.-post this) (.-ifstat this))
+                (or (> (.size (.getPredecessorEdges (.-elsestat this) 1)) 1) (> (.size lstSucc1) 1))
+                  (set! (.-post this) (.-elsestat this))
+                (== (.size lstSucc) 0) (set! (.-post this) (.-elsestat this))
+                (== (.size lstSucc1) 0) (set! (.-post this) (.-ifstat this)))
+              (cond
+                (identical? (.-ifstat this) (.-post this))
+                  (do
+                    (if (identical? (.-elsestat this) (.-post this))
+                        (set! (.-ifstat this) nil)
+                        (do (set! (.-ifstat this) (.-elsestat this)) (set! (.-negated this) true)))
+                    (set! (.-elsestat this) nil))
+                (identical? (.-elsestat this) (.-post this)) (set! (.-elsestat this) nil)
+                :else (set! (.-post this) postst))
+              (when (nil? (.-elsestat this)) (set! regedges 1)))))
+      (set! (.-ifedge this) (cast StatEdge (.get lstHeadSuccs (if (.-negated this) 0 1))))
+      (set! (.-elseedge this)
+            (when (== regedges 2) (cast StatEdge (.get lstHeadSuccs (if (.-negated this) 1 0)))))
+      (set! (.-iftype this) (if (== regedges 2) 1 0))
+      (when (== (.-iftype this) 0)
+        (cond
+          (== regedges 0)
+            (let [edge (cast StatEdge (.get lstHeadSuccs 0))]
+              (.removeSuccessor head edge)
+              (.setSource edge this)
+              (.addSuccessor this edge))
+          (== regedges 1)
+            (let [edge (cast StatEdge (.get lstHeadSuccs (if (.-negated this) 1 0)))]
+              (.removeSuccessor head edge))))
+      (when (some? (.-ifstat this))
+        (.addWithKey (.-stats this) (.-ifstat this) (Integer/valueOf (.-id (.-ifstat this)))))
+      (when (some? (.-elsestat this))
+        (.addWithKey (.-stats this) (.-elsestat this) (Integer/valueOf (.-id (.-elsestat this)))))
+      (when (identical? (.-post this) head) (set! (.-post this) this))))
+
+  (method ^:public ^:static isHead ^Statement [^Statement head]
+    (when (and (instance? BasicBlockStatement head)
+               (identical? (.getLastBasicType head) Statement$LastBasicType/IF))
+      (let [regsize (.size (.getSuccessorEdges head 1))
+            ^:mutable ^Statement p nil
+            ^:mutable ok (< regsize 2)]
+        (when-not ok
+          (let [^{:tag (List Statement)} lst (^:diamond ArrayList.)]
+            (when (DecHelper/isChoiceStatement head lst)
+              (set! p (cast Statement (^[int] List/.remove lst 0)))
+              (for-each [^Statement st lst] (when (.isMonitorEnter st) (return nil)))
+              (set! ok (DecHelper/checkStatementExceptions lst)))))
+        (when ok (return (IfStatement. head regsize p)))))
+    nil)
+
+  (method ^:private ^:static jumpHolder ^Statement [^Statement stat]
+    (let [^:mutable last stat]
+      (while (nil? (IfStatement/soleExplicitJump last))
+        (when (or (not (instance? SequenceStatement last)) (.isEmpty (.getStats last)))
+          (return nil))
+        (set! last (cast Statement (.getLast (.getStats last)))))
+      last))
+
+  (method ^:public ^:static soleExplicitJump ^StatEdge [^Statement stat]
+    (let [^{:tag (List StatEdge)} edges (.getSuccessorEdges stat 1073741824)]
+      (when-not (not (== (.size edges) 1))
+        (let [edge (cast StatEdge (.get edges 0))]
+          (when (and (.-explicit edge) (or (== (.getType edge) 4) (== (.getType edge) 8))) edge)))))
+
+  (method ^:private ^:static backEdgeInto ^boolean [^RootStatement root ^int head ^int from]
+    (for-each [^int source (.jumpSources root head)] (when (>= source from) (return true)))
+    false)
+
+  (method ^:private ^:static tailExits ^boolean [^Statement stat]
+    (cond
+      (IfHelper/exitsAlways stat) true
+      (or (or (or (nil? stat) (.hasAnyDirectSuccessor stat)) (.isLabeled stat))
+          (.isEmpty (.getStats stat)))
+        false
+      (instance? SequenceStatement stat)
+        (IfStatement/tailExits (cast Statement (.getLast (.getStats stat))))
+      :else
+        (if-instance [^IfStatement branch stat]
+          (and (and (and (and (== (.-iftype branch) 1) (some? (.getIfstat branch)))
+                         (some? (.getElsestat branch)))
+                    (IfStatement/tailExits (.getIfstat branch)))
+               (IfStatement/tailExits (.getElsestat branch)))
+          (do
+            (when-instance [^CatchAllStatement handler stat]
+              (when (.isFinally handler) (return (IfStatement/tailExits (.getFirst handler)))))
+            (cond
+              (instance? SynchronizedStatement stat) (IfStatement/tailExits (.getFirst stat))
+              (instance? SwitchStatement stat)
+                (let [last (cast Statement (.getLast (.getStats stat)))]
+                  (and (not (identical? last (.getFirst stat))) (IfStatement/tailExits last)))
+              (or (instance? CatchStatement stat) (instance? CatchAllStatement stat))
+                (do
+                  (for-each [^Statement branch (.getStats stat)]
+                    (when-not (IfStatement/tailExits branch) (return false)))
+                  true)
+              :else false)))))
+
+  (method ^:private elseHoldsMethodScope ^boolean [this ^Statement elseBranch]
+    (let [root (.getTopParent this)]
+      (if (or (nil? root) (nil? (.-mt root)))
+          false
+          (let [codeLength (.getCodeLength (.-mt root))]
+            (if (<= codeLength 0)
+                false
+                (let [found (new boolean/1 1)]
+                  (StatementIterator/iterate
+                    elseBranch
+                    (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                      (when-instance [^VarExprent var exprent]
+                        (when (.isDefinition var)
+                          (when (some? (.getLVT var))
+                            (when (== (.getEnd (.getLVT var)) codeLength) (aset found 0 true)))))
+                      0))
+                  (aget found 0)))))))
+
+  (method ^:private pinnedAfter ^boolean [this ^Statement branch]
+    (let [root (.getTopParent this)]
+      (if (nil? root)
+          false
+          (let [offsets (BitSet.)]
+            (.getOffset branch offsets)
+            (if (.isEmpty offsets)
+                false
+                (let [first (.nextSetBit offsets 0)
+                      last (unchecked-subtract-int (.length offsets) 1)
+                      target (.gotoTarget root (unchecked-add-int last 1))]
+                  (if (or (nil? target) (and (>= target first) (<= target last)))
+                      false
+                      (do
+                        (for-each [^int source (.jumpSources root (unchecked-add-int last 1))]
+                          (when (and (>= source first) (<= source last)) (return true)))
+                        false))))))))
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (let [liftedExit (.liftedDeepExit this)]
+      (if (some? liftedExit)
+          (let [holder (.getParent liftedExit)]
+            (if-instance [^IfStatement nested holder]
+              (if (identical? (.getElsestat nested) liftedExit)
+                  (do
+                    (.removeWithKey (.getStats nested) (Integer/valueOf (.-id liftedExit)))
+                    (.setElsestat nested nil)
+                    (set! (.-iftype nested) 0))
+                  (.removeWithKey (.getStats holder) (Integer/valueOf (.-id liftedExit))))
+              (.removeWithKey (.getStats holder) (Integer/valueOf (.-id liftedExit))))
+            (let [whole (.toJava this indent)]
+              (.appendLineSeparator whole)
+              (.append whole (ExprProcessor/jmpWrapper liftedExit indent true))
+              whole))
+          (let [buf (TextBuffer.)]
+            (.append buf (ExprProcessor/listToJava (.-varDefinitions this) indent))
+            (.append buf (.toJava (.-first this) indent))
+            (when (.isLabeled this)
+              (.appendLineSeparator
+                (.append (.append (.append (.appendIndent buf indent) "label") (.-id this)) ":")))
+            (if (and (and (.-emptyThen this) (some? (.-ifstat this)))
+                     (some? (.get (.-headexprent this) 0)))
+                (let [negate (or (nil? (.-elsestat this))
+                                 (IfStatement/leavesMethod (.-ifstat this)))
+                      ^Statement written (if negate (.-ifstat this) (.-elsestat this))
+                      ^:mutable ^Statement trailing (when (some? (.-elsestat this))
+                                                      (if negate (.-elsestat this) (.-ifstat this)))
+                      head (cast IfExprent (.copy (cast Exprent (.get (.-headexprent this) 0))))]
+                  (when negate
+                    (.setCondition
+                      head
+                      (FunctionExprent/negated
+                        (.getCondition (cast IfExprent (.get (.-headexprent this) 0))))))
+                  (let [^StatEdge copied (when (nil? trailing) (.copiedExitEdge this))]
+                    (.appendLineSeparator
+                      (.append (.append (.appendIndent buf indent) (.toJava head indent)) " {"))
+                    (cond
+                      (.rendersTrailing this)
+                        (do
+                          (.appendLineSeparator
+                            (.append (.appendIndent buf (unchecked-add-int indent 1)) "continue;"))
+                          (.appendLineSeparator (.append (.appendIndent buf indent) "}"))
+                          (.appendLineSeparator buf)
+                          (.append buf (ExprProcessor/jmpWrapper written indent true))
+                          (when-not negate (set! trailing nil)))
+                      (some? copied)
+                        (do
+                          (.appendLineSeparator
+                            (.append (.appendIndent buf (unchecked-add-int indent 1))
+                                     (IfStatement/exitSpelling copied)))
+                          (.appendLineSeparator (.append (.appendIndent buf indent) "}"))
+                          (.appendLineSeparator buf)
+                          (.append buf (ExprProcessor/jmpWrapper written indent true)))
+                      :else
+                        (do
+                          (.appendLineSeparator (.append (.appendIndent buf indent) "} else {"))
+                          (.append buf
+                                   (ExprProcessor/jmpWrapper
+                                     written
+                                     (unchecked-add-int indent 1)
+                                     true))
+                          (when (.continuesPastTrailing this written trailing)
+                            (.appendLineSeparator
+                              (.append (.appendIndent buf (unchecked-add-int indent 1)) "continue;")))
+                          (.appendLineSeparator (.append (.appendIndent buf indent) "}"))))
+                    (when (some? trailing)
+                      (.appendLineSeparator buf)
+                      (.append buf (ExprProcessor/jmpWrapper trailing indent true)))
+                    buf))
+                (let [^:mutable condition (cast Exprent (.get (.-headexprent this) 0))
+                      ^:mutable thenBranch (.-ifstat this)
+                      ^:mutable elseBranch (.-elsestat this)]
+                  (when (.canSwapBranches this condition)
+                    (let [flipped (cast IfExprent (.copy condition))]
+                      (.setCondition flipped
+                                     (FunctionExprent/negated
+                                       (.getCondition (cast IfExprent condition))))
+                      (set! condition flipped)
+                      (set! thenBranch (.-elsestat this))
+                      (set! elseBranch (.-ifstat this))))
+                  (let [absorbed (.absorbedExit this thenBranch elseBranch)]
+                    (if (some? absorbed)
+                        (do
+                          (set! (.-explicit (IfStatement/soleExplicitJump
+                                              (IfStatement/jumpHolder thenBranch)))
+                                false)
+                          (.removeWithKey (.getStats (.getParent absorbed))
+                                          (Integer/valueOf (.-id absorbed)))
+                          (.appendLineSeparator
+                            (.append (.append (.appendIndent buf indent) (.toJava condition indent))
+                                     " {"))
+                          (.append buf
+                                   (ExprProcessor/jmpWrapper
+                                     thenBranch
+                                     (unchecked-add-int indent 1)
+                                     true))
+                          (.appendLineSeparator (.append (.appendIndent buf indent) "} else {"))
+                          (.append buf
+                                   (ExprProcessor/jmpWrapper
+                                     absorbed
+                                     (unchecked-add-int indent 1)
+                                     true))
+                          (.appendLineSeparator (.append (.appendIndent buf indent) "}"))
+                          (.appendLineSeparator (.append (.appendIndent buf indent) "continue;"))
+                          buf)
+                        (let [region (.liftedRegion this thenBranch elseBranch)
+                              ^{:tag (List Exprent)} liftedLead (when (nil? region)
+                                                                  (.liftedLead
+                                                                    this
+                                                                    thenBranch
+                                                                    elseBranch))
+                              ^{:tag (List Exprent)} trailingExit (when (and
+                                                                          (nil? region)
+                                                                          (nil? liftedLead))
+                                                                    (.trailingExit
+                                                                      this
+                                                                      thenBranch
+                                                                      elseBranch))]
+                          (when (some? trailingExit)
+                            (let [tail (IfStatement/trailingTail thenBranch)]
+                              (.clear (.subList (.getExprents tail)
+                                                (unchecked-subtract-int
+                                                  (.size (.getExprents tail))
+                                                  (.size trailingExit))
+                                                (.size (.getExprents tail))))
+                              (for-each [^Exprent declaration (IfStatement/hoistedDeclarations
+                                                                (.getExprents tail)
+                                                                (IfStatement/readVariables
+                                                                  trailingExit))]
+                                (.appendLineSeparator
+                                  (.append (.append
+                                             (.appendIndent buf indent)
+                                             (.toJava declaration indent))
+                                           ";")))))
+                          (when (some? liftedLead)
+                            (.clear (.subList (.getExprents (.getBasichead thenBranch))
+                                              0
+                                              (.size liftedLead)))
+                            (for-each [^Exprent declaration (IfStatement/hoistedDeclarations
+                                                              liftedLead
+                                                              (IfStatement/readVariables thenBranch))]
+                              (.appendLineSeparator
+                                (.append (.append
+                                           (.appendIndent buf indent)
+                                           (.toJava declaration indent))
+                                         ";"))))
+                          (let [^Statement liftedRegion (when (and
+                                                                (nil? trailingExit)
+                                                                (nil? liftedLead))
+                                                          region)
+                                ^:mutable ^{:tag (List Exprent)} regionLead nil
+                                ^:mutable ^{:tag (List Statement)} regionStats nil]
+                            (when (some? liftedRegion)
+                              (set! regionLead
+                                    (IfStatement/regionLead
+                                      liftedRegion
+                                      (IfStatement/offsetsOf elseBranch)))
+                              (set! regionStats (IfStatement/liftedRegionStats liftedRegion))
+                              (when-not (.isEmpty regionLead)
+                                (.clear (.subList
+                                          (.getExprents (IfStatement/renderHead liftedRegion))
+                                          0
+                                          (.size regionLead))))
+                              (let [^{:tag (List Exprent)} escaped
+                                      (IfStatement/hoistableRegionDefinitions
+                                        thenBranch
+                                        liftedRegion
+                                        (IfStatement/regionEscapees thenBranch liftedRegion))]
+                                (for-each [^Statement moved regionStats]
+                                  (.removeWithKey
+                                    (.getStats (.getParent liftedRegion))
+                                    (Integer/valueOf (.-id moved))))
+                                (when (some? escaped)
+                                  (for-each [^Exprent definition escaped]
+                                    (if-instance [^VarExprent loose definition]
+                                      (let [promoted (IfStatement/soleRegionStore
+                                                       thenBranch
+                                                       regionStats
+                                                       (.getIndex loose))]
+                                        (if (nil? promoted)
+                                            (.appendLineSeparator
+                                              (.append
+                                                (.append
+                                                  (.appendIndent buf indent)
+                                                  (.toJava loose indent))
+                                                ";"))
+                                            (.setDefinition promoted true))
+                                        (IfStatement/dropDeclaration thenBranch loose))
+                                      (let [target (cast
+                                                     VarExprent
+                                                     (.getLeft (cast AssignmentExprent definition)))
+                                            declaration (cast VarExprent (.copy target))]
+                                        (.setDefinition declaration true)
+                                        (.appendLineSeparator
+                                          (.append
+                                            (.append
+                                              (.appendIndent buf indent)
+                                              (.toJava declaration indent))
+                                            ";"))
+                                        (.setDefinition target false)))))
+                                (let [^{:tag (Set Integer)} read (^:diamond HashSet.)]
+                                  (for-each [^Statement moved regionStats]
+                                    (.addAll read (IfStatement/readVariables moved)))
+                                  (for-each [^Exprent declaration (IfStatement/hoistedDeclarations
+                                                                    regionLead
+                                                                    read)]
+                                    (.appendLineSeparator
+                                      (.append (.append
+                                                 (.appendIndent buf indent)
+                                                 (.toJava declaration indent))
+                                               ";")))
+                                  (let [jump (IfStatement/liftedRegionJump elseBranch)]
+                                    (when (some? jump)
+                                      (set! (.-explicit jump) true)
+                                      (set! (.-labeled jump) false))))))
+                            (if (and (.writesTrailingContinue this thenBranch elseBranch)
+                                     (not (ExprProcessor/endsInInfiniteLoop thenBranch)))
+                                (if (.pinnedElseScope this elseBranch)
+                                    (do
+                                      (.appendLineSeparator
+                                        (.append
+                                          (.append
+                                            (.appendIndent buf indent)
+                                            (.toJava condition indent))
+                                          " {"))
+                                      (.append buf
+                                               (ExprProcessor/jmpWrapper
+                                                 thenBranch
+                                                 (unchecked-add-int indent 1)
+                                                 true))
+                                      (.appendLineSeparator
+                                        (.append (.appendIndent buf indent) "} else {"))
+                                      (.append buf
+                                               (ExprProcessor/jmpWrapper
+                                                 elseBranch
+                                                 (unchecked-add-int indent 1)
+                                                 true))
+                                      (.appendLineSeparator
+                                        (.append (.appendIndent buf indent) "}"))
+                                      (.appendLineSeparator buf)
+                                      (.appendLineSeparator
+                                        (.append (.appendIndent buf indent) "continue;"))
+                                      buf)
+                                    (do
+                                      (.appendLineSeparator
+                                        (.append
+                                          (.append
+                                            (.appendIndent buf indent)
+                                            (.toJava condition indent))
+                                          " {"))
+                                      (.append buf
+                                               (ExprProcessor/jmpWrapper
+                                                 thenBranch
+                                                 (unchecked-add-int indent 1)
+                                                 true))
+                                      (.appendLineSeparator
+                                        (.append
+                                          (.appendIndent buf (unchecked-add-int indent 1))
+                                          "continue;"))
+                                      (.appendLineSeparator
+                                        (.append (.appendIndent buf indent) "}"))
+                                      (.appendLineSeparator buf)
+                                      (.append buf
+                                               (ExprProcessor/jmpWrapper elseBranch indent true))
+                                      buf))
+                                (do
+                                  (when (and (and
+                                               (and
+                                                 (and (nil? trailingExit) (nil? liftedLead))
+                                                 (nil? region))
+                                               (.-sharedJump this))
+                                             (IfStatement/duplicatedJump thenBranch elseBranch))
+                                    (let [tail (ExprProcessor/jmpWrapper
+                                                 elseBranch
+                                                 (unchecked-add-int indent 1)
+                                                 true)
+                                          body (ExprProcessor/jmpWrapper
+                                                 thenBranch
+                                                 (unchecked-add-int indent 1)
+                                                 true)
+                                          cut (.endsWithLength body tail)]
+                                      (when (> cut 0)
+                                        (.setLength
+                                          body
+                                          (unchecked-subtract-int (.length body) cut))
+                                        (IfStatement/trimTrailingBlankLine body)
+                                        (.appendLineSeparator
+                                          (.append
+                                            (.append
+                                              (.appendIndent buf indent)
+                                              (.toJava condition indent))
+                                            " {"))
+                                        (.append buf body)
+                                        (.appendLineSeparator
+                                          (.append (.appendIndent buf indent) "}"))
+                                        (.appendLineSeparator buf)
+                                        (.append
+                                          buf
+                                          (ExprProcessor/jmpWrapper elseBranch indent true))
+                                        (return buf))))
+                                  (cond
+                                    (and (and (and
+                                                (and
+                                                  (and
+                                                    (and
+                                                      (and
+                                                        (and (nil? trailingExit) (nil? liftedLead))
+                                                        (nil? region))
+                                                      (some? thenBranch))
+                                                    (some? elseBranch))
+                                                  (not (.isLabeled this)))
+                                                (IfHelper/exitsAlways thenBranch))
+                                              (not (IfStatement/tailExits elseBranch)))
+                                         (.elseHoldsMethodScope this elseBranch))
+                                      (do
+                                        (.appendLineSeparator
+                                          (.append
+                                            (.append
+                                              (.appendIndent buf indent)
+                                              (.toJava condition indent))
+                                            " {"))
+                                        (.append
+                                          buf
+                                          (ExprProcessor/jmpWrapper
+                                            thenBranch
+                                            (unchecked-add-int indent 1)
+                                            true))
+                                        (.appendLineSeparator
+                                          (.append (.appendIndent buf indent) "}"))
+                                        (.appendLineSeparator buf)
+                                        (.append
+                                          buf
+                                          (ExprProcessor/jmpWrapper elseBranch indent true))
+                                        buf)
+                                    (and (and (and (.-continueFollows this) (nil? thenBranch))
+                                              (.-explicit (.-ifedge this)))
+                                         (== (.getType (.-ifedge this)) 4))
+                                      (let [jump (cast IfExprent (.copy condition))]
+                                        (.setCondition
+                                          jump
+                                          (FunctionExprent/negated
+                                            (.getCondition (cast IfExprent condition))))
+                                        (.appendLineSeparator
+                                          (.append
+                                            (.append
+                                              (.appendIndent buf indent)
+                                              (.toJava jump indent))
+                                            " {"))
+                                        (.appendLineSeparator
+                                          (.append
+                                            (.appendIndent buf (unchecked-add-int indent 1))
+                                            "continue;"))
+                                        (.appendLineSeparator
+                                          (.append (.appendIndent buf indent) "}"))
+                                        (.appendLineSeparator buf)
+                                        (.appendLineSeparator
+                                          (.append (.appendIndent buf indent) "break;"))
+                                        buf)
+                                    (.writesLeadingContinue this)
+                                      (let [jump (cast IfExprent (.copy condition))]
+                                        (.setCondition
+                                          jump
+                                          (FunctionExprent/negated
+                                            (.getCondition (cast IfExprent condition))))
+                                        (.appendLineSeparator
+                                          (.append
+                                            (.append
+                                              (.appendIndent buf indent)
+                                              (.toJava jump indent))
+                                            " {"))
+                                        (.appendLineSeparator
+                                          (.append
+                                            (.appendIndent buf (unchecked-add-int indent 1))
+                                            "continue;"))
+                                        (.appendLineSeparator
+                                          (.append (.appendIndent buf indent) "}"))
+                                        (.appendLineSeparator buf)
+                                        (.append
+                                          buf
+                                          (ExprProcessor/jmpWrapper thenBranch indent true))
+                                        buf)
+                                    (and (and (and
+                                                (and
+                                                  (and (nil? trailingExit) (nil? liftedLead))
+                                                  (nil? region))
+                                                (some? condition))
+                                              (IfStatement/unbracedSwitch thenBranch elseBranch))
+                                         (not (.-trailingContinue this)))
+                                      (do
+                                        (.appendLineSeparator
+                                          (.append
+                                            (.appendIndent buf indent)
+                                            (.toJava condition indent)))
+                                        (.append
+                                          buf
+                                          (ExprProcessor/jmpWrapper
+                                            thenBranch
+                                            (unchecked-add-int indent 1)
+                                            true))
+                                        buf)
+                                    :else
+                                      (do
+                                        (.appendIndent buf indent)
+                                        (if (nil? condition)
+                                            (.append buf "if <null condition>")
+                                            (.append buf (.toJava condition indent)))
+                                        (.appendLineSeparator (.append buf " {"))
+                                        (let [^Statement holder (when (and
+                                                                        (and
+                                                                          (and
+                                                                            (and
+                                                                              (and
+                                                                                (and
+                                                                                  (and
+                                                                                    (nil?
+                                                                                      trailingExit)
+                                                                                    (nil?
+                                                                                      liftedLead))
+                                                                                  (nil? region))
+                                                                                (some? thenBranch))
+                                                                              (some? elseBranch))
+                                                                            (IfHelper/exitsAlways
+                                                                              elseBranch))
+                                                                          (IfHelper/declaresAtLevelPublic
+                                                                            thenBranch))
+                                                                        (.pinnedAfter
+                                                                          this
+                                                                          thenBranch))
+                                                                  (IfStatement/jumpHolder
+                                                                    thenBranch))
+                                              ^StatEdge lifted (when (some? holder)
+                                                                 (IfStatement/soleExplicitJump
+                                                                   holder))]
+                                          (when (some? lifted) (set! (.-explicit lifted) false))
+                                          (cond
+                                            (nil? thenBranch)
+                                              (let [^:mutable semicolon false]
+                                                (if (and
+                                                      (not (.-explicit (.-ifedge this)))
+                                                      (.-emptyContinue this))
+                                                    (.appendLineSeparator
+                                                      (.append
+                                                        (.appendIndent
+                                                          buf
+                                                          (unchecked-add-int indent 1))
+                                                        "continue;"))
+                                                    (when (.-explicit (.-ifedge this))
+                                                      (set! semicolon true)
+                                                      (if (== (.getType (.-ifedge this)) 4)
+                                                          (.append
+                                                            (.appendIndent
+                                                              buf
+                                                              (unchecked-add-int indent 1))
+                                                            "break")
+                                                          (.append
+                                                            (.appendIndent
+                                                              buf
+                                                              (unchecked-add-int indent 1))
+                                                            "continue"))
+                                                      (when (.-labeled (.-ifedge this))
+                                                        (.append
+                                                          (.append buf " label")
+                                                          ^String (if (nil?
+                                                                        (.-closure (.-ifedge this)))
+                                                                      "<unknownclosure>"
+                                                                      (Integer/toString
+                                                                        (.-id
+                                                                          (.-closure
+                                                                            (.-ifedge this)))))))))
+                                                (when semicolon
+                                                  (.appendLineSeparator (.append buf ";"))))
+                                            (some? liftedLead)
+                                              (for-each [^Exprent kept liftedLead]
+                                                (.appendLineSeparator
+                                                  (.append
+                                                    (.append
+                                                      (.appendIndent
+                                                        buf
+                                                        (unchecked-add-int indent 1))
+                                                      (.toJava kept (unchecked-add-int indent 1)))
+                                                    ";")))
+                                            :else
+                                              (.append
+                                                buf
+                                                (ExprProcessor/jmpWrapper
+                                                  thenBranch
+                                                  (unchecked-add-int indent 1)
+                                                  (nil? regionLead))))
+                                          (when (some? lifted) (set! (.-explicit lifted) true))
+                                          (when (some? regionLead)
+                                            (for-each [^Exprent kept regionLead]
+                                              (.appendLineSeparator
+                                                (.append
+                                                  (.append
+                                                    (.appendIndent buf (unchecked-add-int indent 1))
+                                                    (.toJava kept (unchecked-add-int indent 1)))
+                                                  ";"))))
+                                          (when (and
+                                                  (and
+                                                    (and
+                                                      (and
+                                                        (.-trailingContinue this)
+                                                        (nil? elseBranch))
+                                                      (some? thenBranch))
+                                                    (nil? liftedLead))
+                                                  (nil? regionLead))
+                                            (.appendLineSeparator
+                                              (.append
+                                                (.appendIndent buf (unchecked-add-int indent 1))
+                                                "continue;")))
+                                          (when (and
+                                                  (and
+                                                    (and
+                                                      (and (nil? trailingExit) (nil? liftedLead))
+                                                      (nil? region))
+                                                    (nil? regionLead))
+                                                  (.writesBreakInsideThen this thenBranch))
+                                            (.appendLineSeparator
+                                              (.append
+                                                (.appendIndent buf (unchecked-add-int indent 1))
+                                                "break;")))
+                                          (when (and
+                                                  (and
+                                                    (and
+                                                      (and (nil? trailingExit) (nil? liftedLead))
+                                                      (nil? region))
+                                                    (nil? regionLead))
+                                                  (.writesContinueInsideThen
+                                                    this
+                                                    thenBranch
+                                                    elseBranch))
+                                            (.appendLineSeparator
+                                              (.append
+                                                (.appendIndent buf (unchecked-add-int indent 1))
+                                                "continue;")))
+                                          (let [^:mutable elseif false]
+                                            (when (some? elseBranch)
+                                              (when-instance [^SequenceStatement wrapper elseBranch]
+                                                (when-not (.isBareBlock wrapper)
+                                                  (when-not (.isLabeled wrapper)
+                                                    (when (.isEmpty (.-varDefinitions wrapper))
+                                                      (when (== (.size (.getStats wrapper)) 1)
+                                                        (when-instance [^IfStatement inner (.get
+                                                                                             (.getStats
+                                                                                               wrapper)
+                                                                                             0)]
+                                                          (when (.isEmpty
+                                                                  (.getSuccessorEdges
+                                                                    wrapper
+                                                                    1073741824))
+                                                            (set! elseBranch inner))))))))
+                                              (if-instance [^IfStatement elseIf elseBranch]
+                                                (if (not (.rendersTrailing elseIf))
+                                                    (if (not (.writesLeadingContinue elseIf))
+                                                        (if (or
+                                                              (or
+                                                                (nil? thenBranch)
+                                                                (not (.escapesChain elseIf)))
+                                                              (IfHelper/exitsAlways thenBranch))
+                                                            (if (.isEmpty
+                                                                  (.-varDefinitions elseBranch))
+                                                                (if (some?
+                                                                      (.getExprents
+                                                                        (.getFirst elseBranch)))
+                                                                    (if (.isEmpty
+                                                                          (.getExprents
+                                                                            (.getFirst elseBranch)))
+                                                                        (if (not
+                                                                              (.isLabeled
+                                                                                elseBranch))
+                                                                            (if (or
+                                                                                  (.isEmpty
+                                                                                    (.getSuccessorEdges
+                                                                                      elseBranch
+                                                                                      1073741824))
+                                                                                  (not
+                                                                                    (.-explicit
+                                                                                      (cast
+                                                                                        StatEdge
+                                                                                        (.get
+                                                                                          (.getSuccessorEdges
+                                                                                            elseBranch
+                                                                                            1073741824)
+                                                                                          0)))))
+                                                                                (do
+                                                                                  (.append
+                                                                                    (.appendIndent
+                                                                                      buf
+                                                                                      indent)
+                                                                                    "} else ")
+                                                                                  (let [content
+                                                                                          (ExprProcessor/jmpWrapper
+                                                                                            elseBranch
+                                                                                            indent
+                                                                                            false)]
+                                                                                    (.setStart
+                                                                                      content
+                                                                                      (.length
+                                                                                        (TextUtil/getIndentString
+                                                                                          indent)))
+                                                                                    (.append
+                                                                                      buf
+                                                                                      content)
+                                                                                    (set!
+                                                                                      elseif
+                                                                                      true)))
+                                                                                (let [content
+                                                                                        (ExprProcessor/jmpWrapper
+                                                                                          elseBranch
+                                                                                          (unchecked-add-int
+                                                                                            indent
+                                                                                            1)
+                                                                                          false)]
+                                                                                  (when (>
+                                                                                          (.length
+                                                                                            content)
+                                                                                          0)
+                                                                                    (.appendLineSeparator
+                                                                                      (.append
+                                                                                        (.appendIndent
+                                                                                          buf
+                                                                                          indent)
+                                                                                        "} else {"))
+                                                                                    (.append
+                                                                                      buf
+                                                                                      content))))
+                                                                            (let [content
+                                                                                    (ExprProcessor/jmpWrapper
+                                                                                      elseBranch
+                                                                                      (unchecked-add-int
+                                                                                        indent
+                                                                                        1)
+                                                                                      false)]
+                                                                              (when (>
+                                                                                      (.length
+                                                                                        content)
+                                                                                      0)
+                                                                                (.appendLineSeparator
+                                                                                  (.append
+                                                                                    (.appendIndent
+                                                                                      buf
+                                                                                      indent)
+                                                                                    "} else {"))
+                                                                                (.append
+                                                                                  buf
+                                                                                  content))))
+                                                                        (let [content
+                                                                                (ExprProcessor/jmpWrapper
+                                                                                  elseBranch
+                                                                                  (unchecked-add-int
+                                                                                    indent
+                                                                                    1)
+                                                                                  false)]
+                                                                          (when (>
+                                                                                  (.length content)
+                                                                                  0)
+                                                                            (.appendLineSeparator
+                                                                              (.append
+                                                                                (.appendIndent
+                                                                                  buf
+                                                                                  indent)
+                                                                                "} else {"))
+                                                                            (.append buf content))))
+                                                                    (let [content
+                                                                            (ExprProcessor/jmpWrapper
+                                                                              elseBranch
+                                                                              (unchecked-add-int
+                                                                                indent
+                                                                                1)
+                                                                              false)]
+                                                                      (when (> (.length content) 0)
+                                                                        (.appendLineSeparator
+                                                                          (.append
+                                                                            (.appendIndent
+                                                                              buf
+                                                                              indent)
+                                                                            "} else {"))
+                                                                        (.append buf content))))
+                                                                (let [content
+                                                                        (ExprProcessor/jmpWrapper
+                                                                          elseBranch
+                                                                          (unchecked-add-int
+                                                                            indent
+                                                                            1)
+                                                                          false)]
+                                                                  (when (> (.length content) 0)
+                                                                    (.appendLineSeparator
+                                                                      (.append
+                                                                        (.appendIndent buf indent)
+                                                                        "} else {"))
+                                                                    (.append buf content))))
+                                                            (let [content (ExprProcessor/jmpWrapper
+                                                                            elseBranch
+                                                                            (unchecked-add-int
+                                                                              indent
+                                                                              1)
+                                                                            false)]
+                                                              (when (> (.length content) 0)
+                                                                (.appendLineSeparator
+                                                                  (.append
+                                                                    (.appendIndent buf indent)
+                                                                    "} else {"))
+                                                                (.append buf content))))
+                                                        (let [content (ExprProcessor/jmpWrapper
+                                                                        elseBranch
+                                                                        (unchecked-add-int indent 1)
+                                                                        false)]
+                                                          (when (> (.length content) 0)
+                                                            (.appendLineSeparator
+                                                              (.append
+                                                                (.appendIndent buf indent)
+                                                                "} else {"))
+                                                            (.append buf content))))
+                                                    (let [content (ExprProcessor/jmpWrapper
+                                                                    elseBranch
+                                                                    (unchecked-add-int indent 1)
+                                                                    false)]
+                                                      (when (> (.length content) 0)
+                                                        (.appendLineSeparator
+                                                          (.append
+                                                            (.appendIndent buf indent)
+                                                            "} else {"))
+                                                        (.append buf content))))
+                                                (let [content (ExprProcessor/jmpWrapper
+                                                                elseBranch
+                                                                (unchecked-add-int indent 1)
+                                                                false)]
+                                                  (when (> (.length content) 0)
+                                                    (.appendLineSeparator
+                                                      (.append
+                                                        (.appendIndent buf indent)
+                                                        "} else {"))
+                                                    (.append buf content)))))
+                                            (when-not elseif
+                                              (.appendLineSeparator
+                                                (.append (.appendIndent buf indent) "}")))
+                                            (when (some? lifted)
+                                              (.append buf (ExprProcessor/jumpSuffix holder indent)))
+                                            (when (some? trailingExit)
+                                              (.appendLineSeparator buf)
+                                              (for-each [^Exprent moved trailingExit]
+                                                (.appendLineSeparator
+                                                  (.append
+                                                    (.append
+                                                      (.appendIndent buf indent)
+                                                      (.toJava moved indent))
+                                                    ";"))))
+                                            (when (some? liftedLead)
+                                              (.appendLineSeparator buf)
+                                              (.append
+                                                buf
+                                                (ExprProcessor/jmpWrapper thenBranch indent true)))
+                                            (when (some? regionStats)
+                                              (.appendLineSeparator buf)
+                                              (let [^:mutable notempty false]
+                                                (for-each [^Statement moved regionStats]
+                                                  (let [content (ExprProcessor/jmpWrapper
+                                                                  moved
+                                                                  indent
+                                                                  false)]
+                                                    (when (and
+                                                            notempty
+                                                            (not (.containsOnlyWhitespaces content)))
+                                                      (.appendLineSeparator buf))
+                                                    (.append buf content)
+                                                    (set!
+                                                      notempty
+                                                      (not (.containsOnlyWhitespaces content)))))))
+                                            buf))))))))))))))))
+
+  (method ^:private ^:static duplicatedJump ^boolean [^Statement thenBranch ^Statement elseBranch]
+    (cond
+      (or (or (or (or (nil? thenBranch) (nil? elseBranch))
+                  (not (instance? BasicBlockStatement elseBranch)))
+              (.isLabeled elseBranch))
+          (not (.isEmpty (.getLabelEdges elseBranch))))
+        false
+      (or (or (nil? (.getExprents elseBranch)) (not (.isEmpty (.getExprents elseBranch))))
+          (not (.isEmpty (.getVarDefinitions elseBranch))))
+        false
+      :else
+        (let [^{:tag (List StatEdge)} edges (.getAllSuccessorEdges elseBranch)]
+          (if (not (== (.size edges) 1))
+              false
+              (let [edge (cast StatEdge (.get edges 0))]
+                (and (.-explicit edge) (or (== (.getType edge) 4) (== (.getType edge) 8))))))))
+
+  (method ^:private ^:static trimTrailingBlankLine ^void [^TextBuffer body]
+    (let [separator (.appendLineSeparator (TextBuffer.))
+          blank (.appendLineSeparator (.appendLineSeparator (TextBuffer.)))]
+      (when (> (.endsWithLength body blank) 0)
+        (.setLength body (unchecked-subtract-int (.length body) (.length separator))))))
+
+  (method ^:private ^:static leavesMethodOnly ^boolean [^Statement branch]
+    (loop [current branch]
+      (when (some? current)
+        (for-each [^StatEdge edge (.getAllSuccessorEdges current)]
+          (when (or (or (or (not (== (.getType edge) 4))
+                            (not (instance? DummyExitStatement (.getDestination edge))))
+                        (instance? SwitchStatement (.-closure edge)))
+                    (instance? DoStatement (.-closure edge)))
+            (return false)))
+        (recur (when (and (instance? SequenceStatement current)
+                          (not (.isEmpty (.getStats current))))
+                 (cast Statement (.getLast (.getStats current)))))))
+    true)
+
+  (method ^:private readsPatternBinding ^boolean [this ^Exprent moved]
+    (let [^{:tag (Set Integer)} declared (^:diamond HashSet.)]
+      (for-each [^Exprent head (.-headexprent this)]
+        (for-each [^Exprent sub (.getAllExprents head true true)]
+          (when-instance [^VarExprent varx sub]
+            (when (.isDefinition varx) (.add declared (Integer/valueOf (.getIndex varx)))))))
+      (for-each [^Exprent used (.getAllExprents moved true true)]
+        (when-instance [^VarExprent var used]
+          (when (.contains declared (Integer/valueOf (.getIndex var))) (return true))))
+      false))
+
+  (method ^:private ^:static readsBranchLocal ^boolean [^Statement branch ^Exprent exit]
+    (let [^{:tag (Set Integer)} declared (^:diamond HashSet.)]
+      (StatementIterator/iterate branch
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                   (let [^Exprent left (if-instance [^AssignmentExprent assign
+                                                                       exprent]
+                                                         (.getLeft assign)
+                                                         exprent)]
+                                     (when-instance [^VarExprent varx left]
+                                       (when (.isDefinition varx)
+                                         (.add declared (Integer/valueOf (.getIndex varx)))))
+                                     0)))
+      (for-each [^Exprent used (.getAllExprents exit true true)]
+        (when-instance [^VarExprent var used]
+          (when (.contains declared (Integer/valueOf (.getIndex var))) (return true))))
+      false))
+
+  (method ^:public ^:static trailingTail ^Statement [^Statement branch]
+    (let [^:mutable tail branch]
+      (while true
+        (while (and (instance? SequenceStatement tail) (not (.isEmpty (.getStats tail))))
+          (set! tail (cast Statement (.getLast (.getStats tail)))))
+        (when-instance [^IfStatement nested tail]
+          (when (some? (.exitingThenElse nested)) (set! tail (.exitingThenElse nested)) (continue)))
+        (break))
+      tail))
+
+  (method ^:private exitingThenElse ^Statement [this]
+    (when-not (or (or (or (or (or (or (not (== (.-iftype this) 1)) (nil? (.-ifstat this)))
+                                  (nil? (.-elsestat this)))
+                              (.-emptyThen this))
+                          (.isLabeled this))
+                      (not (.isEmpty (.getAllSuccessorEdges this))))
+                  (nil? (.get (.-headexprent this) 0)))
+      (let [swap (.canSwapBranches this (cast Exprent (.get (.-headexprent this) 0)))
+            ^Statement written (if swap (.-elsestat this) (.-ifstat this))
+            ^Statement other (if swap (.-ifstat this) (.-elsestat this))]
+        (when (IfHelper/exitsAlways written) other))))
+
+  (method ^:private trailingExit ^{:tag (List Exprent)} [this ^Statement thenBranch
+                                                         ^Statement elseBranch]
+    (when-not (or (or (or (or (not (== (.-iftype this) 1)) (nil? thenBranch)) (nil? elseBranch))
+                      (.isLabeled this))
+                  (not (.isEmpty (.getAllSuccessorEdges this))))
+      (let [tail (IfStatement/trailingTail thenBranch)]
+        (when-not (or (or (or (nil? (.getExprents tail)) (.isEmpty (.getExprents tail)))
+                          (not (.isEmpty (.getVarDefinitions tail))))
+                      (not (IfStatement/leavesMethodOnly thenBranch)))
+          (let [last (cast Exprent
+                           (.get (.getExprents tail)
+                                 (unchecked-subtract-int (.size (.getExprents tail)) 1)))]
+            (if-instance [^ExitExprent exit last]
+              (if (identical? (.getExitType exit) ExitExprent$Type/RETURN)
+                  (when (some? (.getValue exit))
+                    (when-not (not (IfHelper/exitsAlways elseBranch))
+                      (let [other (BitSet.)]
+                        (.getOffset elseBranch other)
+                        (when-not (.isEmpty other)
+                          (let [^{:tag (List Exprent)} moved (^:diamond ArrayList.)]
+                            (loop [^int i (unchecked-subtract-int (.size (.getExprents tail)) 1)]
+                              (when (>= i 0)
+                                (let [candidate (cast Exprent (.get (.getExprents tail) i))
+                                      own (BitSet.)]
+                                  (.getBytecodeRange candidate own)
+                                  (when-not (or (or
+                                                  (<= (.length own) (.length other))
+                                                  (.readsPatternBinding this candidate))
+                                                (and
+                                                  (IfStatement/readsBranchLocal
+                                                    thenBranch
+                                                    candidate)
+                                                  (not
+                                                    (IfStatement/hoistableLead thenBranch tail i))))
+                                    (.add moved 0 candidate)
+                                    (recur (unchecked-dec-int i))))))
+                            (when-not (.isEmpty moved) moved))))))
+                  (when-not (not (IfHelper/exitsAlways elseBranch))
+                    (let [other (BitSet.)]
+                      (.getOffset elseBranch other)
+                      (when-not (.isEmpty other)
+                        (let [^{:tag (List Exprent)} moved (^:diamond ArrayList.)]
+                          (loop [^int i (unchecked-subtract-int (.size (.getExprents tail)) 1)]
+                            (when (>= i 0)
+                              (let [candidate (cast Exprent (.get (.getExprents tail) i))
+                                    own (BitSet.)]
+                                (.getBytecodeRange candidate own)
+                                (when-not (or
+                                            (or (<= (.length own) (.length other))
+                                                (.readsPatternBinding this candidate))
+                                            (and
+                                              (IfStatement/readsBranchLocal thenBranch candidate)
+                                              (not (IfStatement/hoistableLead thenBranch tail i))))
+                                  (.add moved 0 candidate)
+                                  (recur (unchecked-dec-int i))))))
+                          (when-not (.isEmpty moved) moved))))))
+              (when-not (not (IfHelper/exitsAlways elseBranch))
+                (let [other (BitSet.)]
+                  (.getOffset elseBranch other)
+                  (when-not (.isEmpty other)
+                    (let [^{:tag (List Exprent)} moved (^:diamond ArrayList.)]
+                      (loop [^int i (unchecked-subtract-int (.size (.getExprents tail)) 1)]
+                        (when (>= i 0)
+                          (let [candidate (cast Exprent (.get (.getExprents tail) i))
+                                own (BitSet.)]
+                            (.getBytecodeRange candidate own)
+                            (when-not (or (or (<= (.length own) (.length other))
+                                              (.readsPatternBinding this candidate))
+                                          (and (IfStatement/readsBranchLocal thenBranch candidate)
+                                               (not (IfStatement/hoistableLead thenBranch tail i))))
+                              (.add moved 0 candidate)
+                              (recur (unchecked-dec-int i))))))
+                      (when-not (.isEmpty moved) moved)))))))))))
+
+  (method ^:private liftedLead ^{:tag (List Exprent)} [this ^Statement thenBranch
+                                                       ^Statement elseBranch]
+    (when-not (or (or (or (or (not (== (.-iftype this) 1)) (nil? thenBranch)) (nil? elseBranch))
+                      (.isLabeled this))
+                  (not (.isEmpty (.getAllSuccessorEdges this))))
+      (when-not (not (IfHelper/exitsAlways elseBranch))
+        (let [other (BitSet.)]
+          (.getOffset elseBranch other)
+          (let [elseMiddle (IfStatement/median other)]
+            (when-not (< elseMiddle 0)
+              (let [head (.getBasichead thenBranch)]
+                (when-not (or (or (or (nil? head) (nil? (.getExprents head)))
+                                  (.isEmpty (.getExprents head)))
+                              (not (.isEmpty (.getVarDefinitions head))))
+                  (let [lead (BitSet.)
+                        ^:mutable split (.size (.getExprents head))]
+                    (loop [^int i 0]
+                      (when (< i (.size (.getExprents head)))
+                        (let [candidate (cast Exprent (.get (.getExprents head) i))
+                              own (BitSet.)]
+                          (.getBytecodeRange candidate own)
+                          (let [middle (IfStatement/median own)]
+                            (when (< middle 0) (return nil))
+                            (if (> middle elseMiddle)
+                                (if (== split (.size (.getExprents head)))
+                                    (do (set! split i) (recur (unchecked-inc-int i)))
+                                    (recur (unchecked-inc-int i)))
+                                (do
+                                  (when (< split (.size (.getExprents head))) (return nil))
+                                  (when (and (IfStatement/declaresVariable candidate)
+                                             (not (IfStatement/declaresPlainLocal candidate)))
+                                    (return nil))
+                                  (.or lead own)
+                                  (recur (unchecked-inc-int i))))))))
+                    (when-not (== split 0)
+                      (let [rest (BitSet.)]
+                        (.getOffset thenBranch rest)
+                        (.andNot rest lead)
+                        (when-not (<= (IfStatement/median rest) elseMiddle)
+                          (let [^{:tag (List Exprent)} kept (^:diamond ArrayList.
+                                                              (.subList (.getExprents head) 0 split))]
+                            (when-not (.bindingEscapesLead this thenBranch kept) kept))))))))))))))
+
+  (method ^:private bindingEscapesLead ^boolean [this ^Statement thenBranch
+                                                 ^{:tag (List Exprent)} kept]
+    (let [^{:tag (Set Exprent)} inside (Collections/newSetFromMap (^:diamond IdentityHashMap.))]
+      (for-each [^Exprent stays kept]
+        (.add inside stays)
+        (.addAll inside (.getAllExprents stays true true)))
+      (let [escapes (new boolean/1 1)]
+        (StatementIterator/iterate thenBranch
+                                   (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                     (when (and (not (.contains inside exprent))
+                                                (.readsPatternBinding this exprent))
+                                       (aset escapes 0 true))
+                                     0))
+        (aget escapes 0))))
+
+  (method ^:private liftedRegion ^Statement [this ^Statement thenBranch ^Statement elseBranch]
+    (when-not (or (or (or (or (not (== (.-iftype this) 1)) (nil? thenBranch)) (nil? elseBranch))
+                      (.isLabeled this))
+                  (not (.fallsThroughOnly this)))
+      (when-not (and (not (IfHelper/exitsAlways elseBranch))
+                     (nil? (IfStatement/liftedRegionJump elseBranch)))
+        (let [other (BitSet.)]
+          (.getOffset elseBranch other)
+          (let [region (IfStatement/liftedRegion thenBranch other)]
+            (when (some? region)
+              (let [^{:tag (List Exprent)} lead (IfStatement/regionLead region other)]
+                (when-not (or (nil? lead) (IfStatement/staysEmpty thenBranch region lead))
+                  (when-not (.escapesRegion this thenBranch region lead) region)))))))))
+
+  (method ^:public ^:static liftedRegion ^Statement [^Statement branch ^BitSet other]
+    (let [start (.nextSetBit other 0)
+          middle (IfStatement/median other)]
+      (when-not (or (< start 0) (< middle 0))
+        (when-instance [^SequenceStatement sequence branch]
+          (when-not (.isLabeled sequence)
+            (when-not (.isBareBlock sequence)
+              (when-not (not (.isEmpty (.getVarDefinitions sequence)))
+                (let [^{:tag (List Statement)} children (.getStats sequence)
+                      ^:mutable ^int split 0]
+                  (while (and (< split (.size children))
+                              (< (IfStatement/maxOffset (cast Statement (.get children split)))
+                                 start))
+                    (set! split (unchecked-inc-int split)))
+                  (when-not (>= split (.size children))
+                    (loop [^int i (unchecked-add-int split 1)]
+                      (when (< i (.size children))
+                        (let [max (IfStatement/maxOffset (cast Statement (.get children i)))]
+                          (if (and (>= max 0) (< max start))
+                              (return nil)
+                              (recur (unchecked-inc-int i))))))
+                    (let [chosen (cast Statement (.get children split))]
+                      (when (== split (unchecked-subtract-int (.size children) 1))
+                        (let [deeper (IfStatement/liftedRegion chosen other)]
+                          (when (some? deeper) (return deeper))))
+                      (when (some? (IfStatement/regionLead chosen other)) chosen)))))))))))
+
+  (method ^:public ^:static liftedRegionStats ^{:tag (List Statement)} [^Statement region]
+    (let [^{:tag (List Statement)} moved (^:diamond ArrayList.)
+          ^{:tag (List Statement)} children (.getStats (.getParent region))]
+      (loop [^int i (.indexOf children region)]
+        (when (< i (.size children))
+          (.add moved (cast Statement (.get children i)))
+          (recur (unchecked-inc-int i))))
+      (while (and (> (.size moved) 1)
+                  (< (IfStatement/maxOffset
+                       (cast Statement (.get moved (unchecked-subtract-int (.size moved) 1))))
+                     0))
+        (.remove moved (unchecked-subtract-int (.size moved) 1)))
+      moved))
+
+  (method ^:private ^:static liftedRegionJump ^StatEdge [^Statement elseBranch]
+    (let [^{:tag (List StatEdge)} successors (.getAllSuccessorEdges elseBranch)]
+      (when-not (not (== (.size successors) 1))
+        (let [edge (cast StatEdge (.get successors 0))]
+          (when-not (or (or (or (and (not (== (.getType edge) 4)) (not (== (.getType edge) 8)))
+                                (instance? DummyExitStatement (.getDestination edge)))
+                            (nil? (.-closure edge)))
+                        (not (.containsStatement (.-closure edge) elseBranch)))
+            (loop [current (.getParent elseBranch)]
+              (if (not (identical? current (.-closure edge)))
+                  (if (or (or (nil? current) (instance? DoStatement current))
+                          (and (== (.getType edge) 4) (instance? SwitchStatement current)))
+                      (return nil)
+                      (recur (.getParent current)))
+                  nil))
+            (when (or (and (== (.getType edge) 8) (instance? DoStatement (.-closure edge)))
+                      (and (== (.getType edge) 4)
+                           (or (instance? DoStatement (.-closure edge))
+                               (instance? SwitchStatement (.-closure edge)))))
+              edge))))))
+
+  (method ^:private ^:static staysEmpty ^boolean [^Statement thenBranch ^Statement region
+                                                  ^{:tag (List Exprent)} lead]
+    (if (not (.isEmpty lead))
+        false
+        (do
+          (loop [current region]
+            (if (not (identical? current thenBranch))
+                (if (or (or (nil? (.getParent current)) (.isEmpty (.getStats (.getParent current))))
+                        (not (identical? (.get (.getStats (.getParent current)) 0) current)))
+                    (return false)
+                    (recur (.getParent current)))
+                nil))
+          true)))
+
+  (method ^:private fallsThroughOnly ^boolean [this]
+    (let [^{:tag (List StatEdge)} successors (.getAllSuccessorEdges this)]
+      (or (.isEmpty successors)
+          (and (and (== (.size successors) 1)
+                    (or (== (.getType (cast StatEdge (.get successors 0))) 1)
+                        (== (.getType (cast StatEdge (.get successors 0))) 8)))
+               (not (.-explicit (cast StatEdge (.get successors 0))))))))
+
+  (method ^:private ^:static maxOffset ^int [^Statement stat]
+    (let [range (BitSet.)]
+      (IfStatement/declaredOffsets stat range)
+      (unchecked-subtract-int (.length range) 1)))
+
+  (method ^:private escapesRegion ^boolean [this ^Statement thenBranch ^Statement region
+                                            ^{:tag (List Exprent)} lead]
+    (let [^{:tag (Set Integer)} declared (^:diamond HashSet.)]
+      (StatementIterator/iterate thenBranch
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                   (let [^Exprent left (if-instance [^AssignmentExprent assign
+                                                                       exprent]
+                                                         (.getLeft assign)
+                                                         exprent)]
+                                     (when-instance [^VarExprent varxx left]
+                                       (when (.isDefinition varxx)
+                                         (.add declared (Integer/valueOf (.getIndex varxx)))))
+                                     0)))
+      (for-each [^Statement moved (IfStatement/liftedRegionStats region)]
+        (StatementIterator/iterate moved
+                                   (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                     (let [^Exprent left (if-instance [^AssignmentExprent assign
+                                                                         exprent]
+                                                           (.getLeft assign)
+                                                           exprent)]
+                                       (when-instance [^VarExprent varxx left]
+                                         (when (.isDefinition varxx)
+                                           (.remove declared (Integer/valueOf (.getIndex varxx)))))
+                                       0))))
+      (for-each [^Exprent head (.-headexprent this)]
+        (for-each [^Exprent sub (.getAllExprents head true true)]
+          (when-instance [^VarExprent varx sub]
+            (when (.isDefinition varx) (.add declared (Integer/valueOf (.getIndex varx)))))))
+      (let [head (IfStatement/renderHead region)
+            ^{:tag (List Exprent)} exprents (if (nil? head)
+                                                ^List (^:diamond ArrayList.)
+                                                (.getExprents head))
+            ^{:tag (List Exprent)} saved (^:diamond ArrayList. (.subList exprents 0 (.size lead)))]
+        (.clear (.subList exprents 0 (.size lead)))
+        (let [^{:tag (Set Integer)} read (^:diamond HashSet.)]
+          (for-each [^Statement moved (IfStatement/liftedRegionStats region)]
+            (.addAll read (IfStatement/readVariables moved)))
+          (.addAll exprents 0 saved)
+          (let [^{:tag (Set Integer)} escaping (^:diamond HashSet.)]
+            (for-each [^Integer index declared] (when (.contains read index) (.add escaping index)))
+            (if (.isEmpty escaping)
+                false
+                (nil? (IfStatement/hoistableRegionDefinitions thenBranch region escaping))))))))
+
+  (method ^:public ^:static hoistableRegionDefinitions ^{:tag (List Exprent)} [^Statement thenBranch
+                                                                               ^Statement region
+                                                                               ^{:tag (Set Integer)} escaping]
+    (let [^{:tag (Map Integer (List Exprent))} sites (^:diamond HashMap.)
+          ^{:tag (Set Exprent)} targets (Collections/newSetFromMap (^:diamond IdentityHashMap.))]
+      (StatementIterator/iterate thenBranch
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                   (when-instance [^AssignmentExprent assign exprent]
+                                     (when-instance [^VarExprent target (.getLeft assign)]
+                                       (when (.isDefinition target)
+                                         (when (.contains
+                                                 escaping
+                                                 (Integer/valueOf (.getIndex target)))
+                                           (.add
+                                             (cast
+                                               List
+                                               (.computeIfAbsent
+                                                 sites
+                                                 (Integer/valueOf (.getIndex target))
+                                                 (lambda Function ^List [^Integer k]
+                                                   (^:diamond ArrayList.))))
+                                             exprent)
+                                           (.add targets target)))))
+                                   0))
+      (let [^{:tag (Set Integer)} bare (^:diamond HashSet.)]
+        (StatementIterator/iterate thenBranch
+                                   (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                     (when-instance [^VarExprent loose exprent]
+                                       (when (.isDefinition loose)
+                                         (when (.contains
+                                                 escaping
+                                                 (Integer/valueOf (.getIndex loose)))
+                                           (when-not (.contains targets loose)
+                                             (.add bare (Integer/valueOf (.getIndex loose)))))))
+                                     0))
+        (let [^{:tag (List Exprent)} hoisted (^:diamond ArrayList.)]
+          (for-each [^Integer index escaping]
+            (let [^{:tag (List Exprent)} found (cast List (.get sites index))]
+              (if (and (nil? found) (.contains bare index))
+                  (.add hoisted (IfStatement/bareDeclaration thenBranch index))
+                  (do
+                    (when (or (or (or (nil? found) (not (== (.size found) 1)))
+                                  (.contains bare index))
+                              (not (IfStatement/declaresPlainLocal (cast Exprent (.get found 0)))))
+                      (return nil))
+                    (.add hoisted (cast Exprent (.get found 0)))))))
+          (when-not (.contains hoisted nil) hoisted)))))
+
+  (method ^:private ^:static regionEscapees ^{:tag (Set Integer)} [^Statement thenBranch
+                                                                   ^Statement region]
+    (let [^{:tag (Set Integer)} declared (^:diamond HashSet.)]
+      (StatementIterator/iterate thenBranch
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                   (let [^Exprent left (if-instance [^AssignmentExprent assign
+                                                                       exprent]
+                                                         (.getLeft assign)
+                                                         exprent)]
+                                     (when-instance [^VarExprent varxx left]
+                                       (when (.isDefinition varxx)
+                                         (.add declared (Integer/valueOf (.getIndex varxx)))))
+                                     0)))
+      (let [^{:tag (Set Integer)} read (^:diamond HashSet.)]
+        (for-each [^Statement moved (IfStatement/liftedRegionStats region)]
+          (StatementIterator/iterate
+            moved
+            (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+              (let [^Exprent left (if-instance [^AssignmentExprent assign exprent]
+                                    (.getLeft assign)
+                                    exprent)]
+                (when-instance [^VarExprent varxx left]
+                  (when (.isDefinition varxx)
+                    (.remove declared (Integer/valueOf (.getIndex varxx)))))
+                0)))
+          (.addAll read (IfStatement/readVariables moved)))
+        (.retainAll declared read)
+        declared)))
+
+  (method ^:public ^:static liftedRegionLead ^{:tag (List Exprent)} [^Statement region ^BitSet other]
+    (IfStatement/regionLead region other))
+
+  (method ^:private ^:static regionLead ^{:tag (List Exprent)} [^Statement region ^BitSet other]
+    (let [elseMiddle (IfStatement/median other)
+          elseMax (unchecked-subtract-int (.length other) 1)
+          ^:mutable head (IfStatement/renderHead region)]
+      (when-not (and (some? head) (not (.isEmpty (.getVarDefinitions head))))
+        (when (and (some? head) (or (nil? (.getExprents head)) (.isEmpty (.getExprents head))))
+          (set! head nil))
+        (let [lead (BitSet.)
+              ^:mutable ^int split (if (nil? head) 0 (.size (.getExprents head)))]
+          (loop [^int i 0]
+            (when (and (some? head) (< i (.size (.getExprents head))))
+              (let [candidate (cast Exprent (.get (.getExprents head) i))
+                    own (BitSet.)]
+                (.getBytecodeRange candidate own)
+                (let [middle (IfStatement/median own)]
+                  (cond
+                    (< middle 0)
+                      (do
+                        (if-instance [^VarExprent bare candidate]
+                          (when-not (.isDefinition bare) (return nil))
+                          (return nil))
+                        (if (== split (.size (.getExprents head)))
+                            (do (set! split i) (recur (unchecked-inc-int i)))
+                            (recur (unchecked-inc-int i))))
+                    (or (> middle elseMiddle) (> (unchecked-subtract-int (.length own) 1) elseMax))
+                      (if (== split (.size (.getExprents head)))
+                          (do (set! split i) (recur (unchecked-inc-int i)))
+                          (recur (unchecked-inc-int i)))
+                    :else
+                      (do
+                        (when (or (< split (.size (.getExprents head)))
+                                  (and (and (IfStatement/declaresVariable candidate)
+                                            (not (IfStatement/declaresPlainLocal candidate)))
+                                       (not (IfStatement/isBareDeclaration candidate))))
+                          (return nil))
+                        (.or lead own)
+                        (recur (unchecked-inc-int i))))))))
+          (let [rest (BitSet.)]
+            (for-each [^Statement moved (IfStatement/liftedRegionStats region)]
+              (.getOffset moved rest))
+            (.andNot rest lead)
+            (when (> (IfStatement/median rest) elseMiddle)
+              ^List (^:diamond ArrayList.
+                      ^Collection (if (nil? head)
+                                      ^Collection (List/of)
+                                      ^Collection (.subList (.getExprents head) 0 split)))))))))
+
+  (method ^:public ^:static renderHead ^BasicBlockStatement [^Statement region]
+    (let [^:mutable current region]
+      (while (not (instance? BasicBlockStatement current))
+        (when (or (and (not (instance? SequenceStatement current))
+                       (not (instance? IfStatement current)))
+                  (nil? (.getFirst current)))
+          (return nil))
+        (set! current (.getFirst current)))
+      (cast BasicBlockStatement current)))
+
+  (method ^:private ^:static declaresPlainLocal ^boolean [^Exprent exprent]
+    (if-instance [^AssignmentExprent assignment exprent]
+      (if (some? (.getCondType assignment))
+          false
+          (if-instance [^VarExprent target (.getLeft assignment)]
+            (cond
+              (not (.isDefinition target)) false
+              (not (.isEmpty (.getAllExprents target))) false
+              :else
+                (do
+                  (for-each [^Exprent nested (.getAllExprents (.getRight assignment) true true)]
+                    (when-instance [^VarExprent var nested]
+                      (when (.isDefinition var) (return false))))
+                  true))
+            false))
+      false))
+
+  (method ^:private ^:static hoistableLead ^boolean [^Statement branch ^Statement tail ^int split]
+    (let [^{:tag (Set Integer)} declared (^:diamond HashSet.)]
+      (StatementIterator/iterate branch
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent exprentx]
+                                   (let [^Exprent left (if-instance [^AssignmentExprent assign
+                                                                       exprentx]
+                                                         (.getLeft assign)
+                                                         exprentx)]
+                                     (when-instance [^VarExprent varx left]
+                                       (when (.isDefinition varx)
+                                         (.add declared (Integer/valueOf (.getIndex varx)))))
+                                     0)))
+      (loop [^int i 0]
+        (when (< i split)
+          (let [exprent (cast Exprent (.get (.getExprents tail) i))]
+            (if (IfStatement/declaresPlainLocal exprent)
+                (do
+                  (.remove declared
+                           (Integer/valueOf
+                             (.getIndex (cast VarExprent
+                                              (.getLeft (cast AssignmentExprent exprent))))))
+                  (recur (unchecked-inc-int i)))
+                (recur (unchecked-inc-int i))))))
+      (.isEmpty declared)))
+
+  (method ^:private ^:static readVariables ^{:tag (Set Integer)} [^Statement stat]
+    (let [^{:tag (Set Integer)} read (^:diamond HashSet.)]
+      (StatementIterator/iterate stat
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent exprentx]
+                                   (when-instance [^VarExprent var exprentx]
+                                     (.add read (Integer/valueOf (.getIndex var))))
+                                   0))
+      read))
+
+  (method ^:private ^:static readVariables ^{:tag (Set Integer)} [^{:tag (List Exprent)} exprents]
+    (let [^{:tag (Set Integer)} read (^:diamond HashSet.)]
+      (for-each [^Exprent exprent exprents]
+        (for-each [^Exprent nested (.getAllExprents exprent true true)]
+          (when-instance [^VarExprent var nested] (.add read (Integer/valueOf (.getIndex var))))))
+      read))
+
+  (method ^:private ^:static hoistedDeclarations ^{:tag (List Exprent)} [^{:tag (List Exprent)} lead
+                                                                         ^{:tag (Set Integer)} read]
+    (let [^{:tag (List Exprent)} declarations (^:diamond ArrayList.)]
+      (for-each [^Exprent exprent lead]
+        (when-instance [^AssignmentExprent assignment exprent]
+          (when-instance [^VarExprent target (.getLeft assignment)]
+            (when (.isDefinition target)
+              (when (.contains read (Integer/valueOf (.getIndex target)))
+                (let [declaration (cast VarExprent (.copy target))]
+                  (.setDefinition declaration true)
+                  (.add declarations declaration)
+                  (.setDefinition target false)))))))
+      declarations))
+
+  (method ^:private ^:static declaresVariable ^boolean [^Exprent exprent]
+    (for-each [^Exprent nested (.getAllExprents exprent true true)]
+      (when-instance [^VarExprent var nested] (when (.isDefinition var) (return true))))
+    false)
+
+  (method ^:private ^:static median ^int [^BitSet values]
+    (let [count (.cardinality values)]
+      (if (== count 0)
+          -1
+          (let [^:mutable at (.nextSetBit values 0)]
+            (loop [^int i 0]
+              (when (< i (unchecked-divide-int count 2))
+                (set! at (.nextSetBit values (unchecked-add-int at 1)))
+                (recur (unchecked-inc-int i))))
+            at))))
+
+  (method ^:private pinnedElseScope ^boolean [this ^Statement elseBranch]
+    (let [root (.getTopParent this)]
+      (if (or (nil? root) (nil? elseBranch))
+          false
+          (let [range (BitSet.)]
+            (.getOffset elseBranch range)
+            (if (.isEmpty range)
+                false
+                (let [first (.nextSetBit range 0)
+                      last (unchecked-subtract-int (.length range) 1)]
+                  (for-each [^Exprent exprent (IfStatement/levelDeclarations elseBranch)]
+                    (let [^Exprent left (if-instance [^AssignmentExprent assignment exprent]
+                                          (.getLeft assignment)
+                                          exprent)]
+                      (when-instance [^VarExprent var left]
+                        (when (.isDefinition var)
+                          (when (some? (.getLVT var))
+                            (when (> (.getEnd (.getLVT var)) last)
+                              (when (.headOutlives this first (.getEnd (.getLVT var)))
+                                (for-each [^int source (.jumpSources root (.getEnd (.getLVT var)))]
+                                  (when (and (>= source first) (<= source last)) (return true))))))))))
+                  false))))))
+
+  (method ^:private headOutlives ^boolean [this ^int first ^int end]
+    (for-each [^Exprent exprent (IfStatement/levelDeclarations this)]
+      (let [^Exprent left (if-instance [^AssignmentExprent assignment exprent]
+                            (.getLeft assignment)
+                            exprent)]
+        (when-instance [^VarExprent var left]
+          (when (.isDefinition var)
+            (when (some? (.getLVT var))
+              (when (<= (.getStart (.getLVT var)) first)
+                (when (> (.getEnd (.getLVT var)) end) (return true))))))))
+    false)
+
+  (method ^:private ^:static levelDeclarations ^{:tag (List Exprent)} [^Statement stat]
+    (let [^{:tag (List Exprent)} declared (^:diamond ArrayList. (.getVarDefinitions stat))]
+      (cond
+        (some? (.getExprents stat)) (.addAll declared (.getExprents stat))
+        (instance? SequenceStatement stat)
+          (for-each [^Statement st (.getStats stat)]
+            (.addAll declared (IfStatement/levelDeclarations st)))
+        (or (or (instance? IfStatement stat) (instance? SwitchStatement stat))
+            (instance? SynchronizedStatement stat))
+          (.addAll declared (IfStatement/levelDeclarations (.getFirst stat))))
+      declared))
+
+  (method ^:private writesTrailingContinue ^boolean [this ^Statement thenBranch
+                                                     ^Statement elseBranch]
+    (.writesTrailingContinue this thenBranch elseBranch false))
+
+  (method ^:private writesTrailingContinue ^boolean [this ^Statement thenBranch
+                                                     ^Statement elseBranch ^boolean nested]
+    (if (or (or (or (or (not (== (.-iftype this) 1)) (nil? thenBranch)) (nil? elseBranch))
+                (.isLabeled this))
+            (nil? (.get (.-headexprent this) 0)))
+        false
+        (let [loop (.enclosingLoop this)]
+          (cond
+            (nil? loop) false
+            (and (and (not (IfStatement/continuesLoopAtEnd thenBranch))
+                      (or nested (not (.continuesLaterBranch this thenBranch loop elseBranch))))
+                 (or (or (not (IfStatement/continuesUpdateAtEnd thenBranch))
+                         (.mergesAtLoopEnd this loop))
+                     (not (IfStatement/leavesMethodOnly elseBranch))))
+              false
+            :else
+              (and (and (and (.fallsToLoopEnd this (.getAllSuccessorEdges this) loop)
+                             (.fallsToLoopEnd this (.getAllSuccessorEdges thenBranch) loop))
+                        (or (or (.fallsToLoopEnd this (.getAllSuccessorEdges elseBranch) loop)
+                                (IfStatement/leavesMethod elseBranch))
+                            (IfStatement/jumpsOut elseBranch)))
+                   (IfStatement/fallsThrough thenBranch))))))
+
+  (method ^:private escapesChain ^boolean [this]
+    (let [condition (cast Exprent (.get (.-headexprent this) 0))]
+      (if (nil? condition)
+          false
+          (let [^:mutable thenBranch (.-ifstat this)
+                ^:mutable elseBranch (.-elsestat this)]
+            (when (.canSwapBranches this condition)
+              (set! thenBranch (.-elsestat this))
+              (set! elseBranch (.-ifstat this)))
+            (or (.writesTrailingContinue this thenBranch elseBranch) (.writesLeadingContinue this))))))
+
+  (method ^:private mergesAtLoopEnd ^boolean [this ^Statement loop]
+    (let [^:mutable ^Statement child this]
+      (arbace.core/loop [parent (.getParent this)]
+                        (when (some? parent)
+                          (when (identical? parent loop)
+                            (return (identical? (.getFirst parent) child)))
+                          (if-instance [^IfStatement above parent]
+                            (when (and (not (identical? (.getElsestat above) child))
+                                       (or (not (identical? (.getIfstat above) child))
+                                           (some? (.getElsestat above))))
+                              (return false))
+                            (when (or (or (not (instance? SequenceStatement parent))
+                                          (.isEmpty (.getStats parent)))
+                                      (not (identical? (.getLast (.getStats parent)) child)))
+                              (return false)))
+                          (set! child parent)
+                          (recur (.getParent parent))))
+      false))
+
+  (method ^:private ^:static continuesUpdateAtEnd ^boolean [^Statement stat]
+    (let [^:mutable last stat]
+      (while (and (instance? SequenceStatement last) (not (.isEmpty (.getStats last))))
+        (set! last (cast Statement (.getLast (.getStats last)))))
+      (.isContinuesUpdate last)))
+
+  (method ^:private ^:static continuesLoopAtEnd ^boolean [^Statement stat]
+    (let [tail (IfStatement/sequenceTail stat)]
+      (if (and (and (instance? CatchStatement tail) (> (.size (.getStats tail)) 1))
+               (not (.isContinuesLoop tail)))
+          (do
+            (loop [^int i 1]
+              (if (< i (.size (.getStats tail)))
+                  (if (not (IfHelper/exitsAlways (cast Statement (.get (.getStats tail) i))))
+                      (return false)
+                      (recur (unchecked-inc-int i)))
+                  nil))
+            (.isContinuesLoop (IfStatement/sequenceTail (.getFirst tail))))
+          (.isContinuesLoop tail))))
+
+  (method ^:private continuesLaterBranch ^boolean [this ^Statement stat ^Statement loop
+                                                   ^Statement elseBranch]
+    (if (.mergesAtLoopEnd this loop)
+        false
+        (if-instance [^IfStatement tail (IfStatement/sequenceTail elseBranch)]
+          (if (not (.rendersTrailingContinue tail))
+              false
+              (let [^:mutable last (IfStatement/sequenceTail stat)]
+                (while (not (.isContinuesLoop last))
+                  (if-instance [^IfStatement branch last]
+                    (let [later (IfStatement/laterBranch branch)]
+                      (when (nil? later) (return false))
+                      (set! last (IfStatement/sequenceTail later)))
+                    (return false)))
+                (some? (.getExprents last))))
+          false)))
+
+  (method ^:private ^:static laterBranch ^Statement [^IfStatement branch]
+    (when-not (or (nil? (.getIfstat branch)) (nil? (.getElsestat branch)))
+      (let [taken (BitSet.)]
+        (.getOffset (.getIfstat branch) taken)
+        (let [other (BitSet.)]
+          (.getOffset (.getElsestat branch) other)
+          (when-not (or (.isEmpty taken) (.isEmpty other))
+            (if (> (.length taken) (.length other)) (.getIfstat branch) (.getElsestat branch)))))))
+
+  (method ^:private ^:static sequenceTail ^Statement [^Statement stat]
+    (let [^:mutable last stat]
+      (while (and (instance? SequenceStatement last) (not (.isEmpty (.getStats last))))
+        (set! last (cast Statement (.getLast (.getStats last)))))
+      last))
+
+  (method ^:private ^:static fallsThrough ^boolean [^Statement stat]
+    (let [^:mutable last stat]
+      (while (nil? (.getExprents last))
+        (when (.isEmpty (.getStats last)) (return false))
+        (for-each [^StatEdge edge (.getAllSuccessorEdges last)]
+          (when (.-explicit edge) (return false)))
+        (when-instance [^IfStatement inner last]
+          (when (.rendersContinueFollows inner) (return false))
+          (when (nil? (.getElsestat inner)) (return true)))
+        (when (instance? CatchStatement last)
+          (for-each [^Statement branch (.getStats last)]
+            (when (IfStatement/fallsThrough branch) (return true)))
+          (return false))
+        (set! last
+              (if-instance [^IfStatement branch last]
+                (if (some? (.getElsestat branch))
+                    (.getElsestat branch)
+                    (cast Statement (.getLast (.getStats last))))
+                (cast Statement (.getLast (.getStats last))))))
+      (for-each [^StatEdge edge (.getAllSuccessorEdges last)]
+        (when (.-explicit edge) (return false)))
+      true))
+
+  (method ^:private enclosingLoop ^Statement [this]
+    (let [^:mutable ^Statement child this]
+      (loop [parent (.getParent this)]
+        (when (some? parent)
+          (when (instance? DoStatement parent)
+            (return (when (identical? (.getFirst parent) child) parent)))
+          (if-instance [^IfStatement above parent]
+            (if (or (identical? (.getElsestat above) child) (identical? (.getIfstat above) child))
+                (do (set! child parent) (recur (.getParent parent)))
+                (do
+                  (when (or (or (not (instance? SequenceStatement parent))
+                                (.isEmpty (.getStats parent)))
+                            (not (identical? (.getLast (.getStats parent)) child)))
+                    (return nil))
+                  (set! child parent)
+                  (recur (.getParent parent))))
+            (do
+              (when (or (or (not (instance? SequenceStatement parent))
+                            (.isEmpty (.getStats parent)))
+                        (not (identical? (.getLast (.getStats parent)) child)))
+                (return nil))
+              (set! child parent)
+              (recur (.getParent parent))))))
+      nil))
+
+  (method ^:private writesLeadingContinue ^boolean [this]
+    (if (or (or (or (or (not (== (.-iftype this) 0)) (nil? (.-ifstat this)))
+                    (some? (.-elsestat this)))
+                (.isLabeled this))
+            (not (.-jumpFollows this)))
+        false
+        (let [^:mutable ^Statement loop nil
+              ^:mutable ^Statement child this]
+          (arbace.core/loop [parent (.getParent this)]
+                            (if (and (some? parent) (nil? loop))
+                                (if (instance? DoStatement parent)
+                                    (do
+                                      (when-not (identical? (.getFirst parent) child)
+                                        (return false))
+                                      (set! loop parent)
+                                      (recur (.getParent parent)))
+                                    (if-instance [^IfStatement above parent]
+                                      (cond
+                                        (or (identical? (.getIfstat above) child)
+                                            (identical? (.getElsestat above) child))
+                                          (do (set! child parent) (recur (.getParent parent)))
+                                        (or (instance? CatchStatement parent)
+                                            (instance? CatchAllStatement parent))
+                                          (do (set! child parent) (recur (.getParent parent)))
+                                        :else
+                                          (do
+                                            (when (or
+                                                    (or
+                                                      (not (instance? SequenceStatement parent))
+                                                      (.isEmpty (.getStats parent)))
+                                                    (not
+                                                      (identical?
+                                                        (.getLast (.getStats parent))
+                                                        child)))
+                                              (return false))
+                                            (set! child parent)
+                                            (recur (.getParent parent))))
+                                      (if (or (instance? CatchStatement parent)
+                                              (instance? CatchAllStatement parent))
+                                          (do (set! child parent) (recur (.getParent parent)))
+                                          (do
+                                            (when (or
+                                                    (or
+                                                      (not (instance? SequenceStatement parent))
+                                                      (.isEmpty (.getStats parent)))
+                                                    (not
+                                                      (identical?
+                                                        (.getLast (.getStats parent))
+                                                        child)))
+                                              (return false))
+                                            (set! child parent)
+                                            (recur (.getParent parent))))))
+                                nil))
+          (if (nil? loop)
+              false
+              (and (.fallsToLoopEnd this (.getAllSuccessorEdges this) loop)
+                   (or (or (.fallsToLoopEnd this (.getAllSuccessorEdges (.-ifstat this)) loop)
+                           (IfStatement/leavesMethod (.-ifstat this)))
+                       (IfStatement/jumpsOut (.-ifstat this))))))))
+
+  (method ^:private ^:static jumpsOut ^boolean [^Statement stat]
+    (let [^{:tag (List StatEdge)} edges (.getAllSuccessorEdges stat)]
+      (if (.isEmpty edges)
+          false
+          (do (for-each [^StatEdge edge edges] (when-not (.-explicit edge) (return false))) true))))
+
+  (method ^:private continuesPastTrailing ^boolean [this ^Statement written ^Statement trailing]
+    (and (and (and (and (some? trailing) (some? written))
+                   (.isEmpty (.getAllSuccessorEdges written)))
+              (.isEmpty (.getAllSuccessorEdges this)))
+         (some? (.enclosingLoop this))))
+
+  (method ^:private ^:static leavesMethod ^boolean [^Statement stat]
+    (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+      (when-not (identical? (.-type (.getDestination edge)) Statement$StatementType/DUMMY_EXIT)
+        (return false)))
+    true)
+
+  (method ^:private fallsToLoopEnd ^boolean [this ^{:tag (List StatEdge)} edges ^Statement loop]
+    (for-each [^StatEdge edge edges]
+      (when (or (or (.-explicit edge) (not (== (.getType edge) 8)))
+                (not (identical? (.getDestination edge) loop)))
+        (return false)))
+    true)
+
+  (method ^:public initExprents ^void [this]
+    (let [^:mutable ifexpr (cast IfExprent
+                                 (.remove (.getExprents (.-first this))
+                                          (unchecked-subtract-int
+                                            (.size (.getExprents (.-first this)))
+                                            1)))]
+      (when (.-negated this) (set! ifexpr (cast IfExprent (.copy ifexpr))) (.negateIf ifexpr))
+      (.set (.-headexprent this) 0 ifexpr)))
+
+  (method ^:public getStatExprents ^{:tag (List Exprent)} [this]
+    (^:diamond ArrayList. (.-headexprent this)))
+
+  (method ^:public replaceExprent ^void [this ^Exprent oldexpr ^Exprent newexpr]
+    (when (identical? (.get (.-headexprent this) 0) oldexpr) (.set (.-headexprent this) 0 newexpr)))
+
+  (method ^:public replaceStatement ^void [this ^Statement oldstat ^Statement newstat]
+    (.replaceStatement super oldstat newstat)
+    (when (identical? (.-ifstat this) oldstat) (set! (.-ifstat this) newstat))
+    (when (identical? (.-elsestat this) oldstat) (set! (.-elsestat this) newstat))
+    (let [^{:tag (List StatEdge)} lstSuccs (.getSuccessorEdges (.-first this) 1073741824)]
+      (if (== (.-iftype this) 0)
+          (do (set! (.-ifedge this) (cast StatEdge (.get lstSuccs 0))) (set! (.-elseedge this) nil))
+          (let [edge0 (cast StatEdge (.get lstSuccs 0))
+                edge1 (cast StatEdge (.get lstSuccs 1))]
+            (if (identical? (.getDestination edge0) (.-ifstat this))
+                (do (set! (.-ifedge this) edge0) (set! (.-elseedge this) edge1))
+                (do (set! (.-ifedge this) edge1) (set! (.-elseedge this) edge0)))))))
+
+  (method ^:public hasBasicSuccEdge ^boolean [this]
+    (== (.-iftype this) 0))
+
+  (method ^:public getSimpleCopy ^Statement [this]
+    (let [is (IfStatement.)]
+      (set! (.-iftype is) (.-iftype this))
+      (set! (.-negated is) (.-negated this))
+      (set! (.-jumpFollows is) (.-jumpFollows this))
+      (set! (.-conditionJumpsBack is) (.-conditionJumpsBack this))
+      (set! (.-conditionTarget is) (.-conditionTarget this))
+      (set! (.-emptyThen is) (.-emptyThen this))
+      (set! (.-emptyContinue is) (.-emptyContinue this))
+      (set! (.-continueFollows is) (.-continueFollows this))
+      (set! (.-emptyThenContinue is) (.-emptyThenContinue this))
+      (set! (.-exitResumesRange is) (.-exitResumesRange this))
+      (set! (.-leadsOutOfRange is) (.-leadsOutOfRange this))
+      (set! (.-elseResumesRange is) (.-elseResumesRange this))
+      (set! (.-exitInFallThrough is) (.-exitInFallThrough this))
+      (set! (.-exitLeavesRange is) (.-exitLeavesRange this))
+      (set! (.-sharedJump is) (.-sharedJump this))
+      (set! (.-elseStoreSlot is) (.-elseStoreSlot this))
+      (set! (.-emptyThenExit is) (.-emptyThenExit this))
+      is))
+
+  (method ^:public initSimpleCopy ^void [this]
+    (set! (.-first this) (cast Statement (.get (.-stats this) 0)))
+    (let [^{:tag (List StatEdge)} lstSuccs (.getSuccessorEdges (.-first this) 1073741824)]
+      (set! (.-ifedge this)
+            (cast
+              StatEdge
+              (.get lstSuccs (if (and (not (== (.-iftype this) 0)) (not (.-negated this))) 1 0))))
+      (when (> (.size (.-stats this)) 1)
+        (set! (.-ifstat this) (cast Statement (.get (.-stats this) 1))))
+      (when (== (.-iftype this) 1)
+        (set! (.-elseedge this) (cast StatEdge (.get lstSuccs (if (.-negated this) 1 0))))
+        (set! (.-elsestat this) (cast Statement (.get (.-stats this) 2))))))
+
+  (method ^:public getElsestat ^Statement [this] (.-elsestat this))
+
+  (method ^:public setElsestat ^void [this ^Statement elsestat]
+    (set! (.-elsestat this) elsestat))
+
+  (method ^:public getIfstat ^Statement [this] (.-ifstat this))
+
+  (method ^:public setIfstat ^void [this ^Statement ifstat]
+    (set! (.-ifstat this) ifstat))
+
+  (method ^:public isNegated ^boolean [this] (.-negated this))
+
+  (method ^:public setNegated ^void [this ^boolean negated]
+    (set! (.-negated this) negated))
+
+  (method ^:public isJumpFollows ^boolean [this] (.-jumpFollows this))
+
+  (method ^:public isPatternElse ^boolean [this] (.-patternElse this))
+
+  (method ^:public setPatternElse ^void [this ^boolean patternElse]
+    (set! (.-patternElse this) patternElse))
+
+  (method ^:public isScopedHead ^boolean [this] (.-scopedHead this))
+
+  (method ^:public setScopedHead ^void [this ^boolean scopedHead]
+    (set! (.-scopedHead this) scopedHead))
+
+  (method ^:public isScopedTail ^boolean [this] (.-scopedTail this))
+
+  (method ^:public setScopedTail ^void [this ^boolean scopedTail]
+    (set! (.-scopedTail this) scopedTail))
+
+  (method ^:public setBreakInsideThen ^void [this ^boolean breakInsideThen]
+    (set! (.-breakInsideThen this) breakInsideThen))
+
+  (method ^:private absorbedExit ^Statement [this ^Statement thenBranch ^Statement elseBranch]
+    (when-not (or (or (or (some? elseBranch) (nil? thenBranch)) (.isPatternMatched this))
+                  (some? (IfStatement/soleExplicitJump this)))
+      (let [root (.getTopParent this)
+            parent (.getParent this)]
+        (when-not (or (nil? root) (not (instance? SequenceStatement parent)))
+          (let [index (.indexOf (.getStats parent) this)]
+            (when-not (or (< index 0)
+                          (not (== (unchecked-add-int index 2) (.size (.getStats parent)))))
+              (let [tail (cast Statement (.get (.getStats parent) (unchecked-add-int index 1)))
+                    tailHolder (IfStatement/jumpHolder tail)]
+                (when-not (or (or (.isLabeled tail) (not (.isEmpty (.getLabelEdges tail))))
+                              (and (not (IfHelper/exitsAlways tail))
+                                   (or (nil? tailHolder)
+                                       (nil? (IfStatement/soleExplicitJump tailHolder)))))
+                  (let [holder (IfStatement/jumpHolder thenBranch)
+                        ^StatEdge jump (when (some? holder) (IfStatement/soleExplicitJump holder))]
+                    (when-not (or (or (nil? jump) (not (== (.getType jump) 8))) (.-labeled jump))
+                      (let [offsets (BitSet.)]
+                        (.getOffset thenBranch offsets)
+                        (let [after (BitSet.)]
+                          (.getOffset tail after)
+                          (when-not (or (.isEmpty offsets) (.isEmpty after))
+                            (let [^:mutable ^Integer target nil
+                                  ^:mutable ^int gap -1]
+                              (loop [^int offset (.length offsets)]
+                                (when (and (nil? target) (< offset (.nextSetBit after 0)))
+                                  (set! target (.gotoTarget root offset))
+                                  (if (some? target)
+                                      (do (set! gap offset) (recur (unchecked-inc-int offset)))
+                                      (recur (unchecked-inc-int offset)))))
+                              (when-not (or (or (nil? target) (>= target (.nextSetBit offsets 0)))
+                                            (not
+                                              (IfStatement/backEdgeInto
+                                                root
+                                                target
+                                                (.length offsets))))
+                                (when-not (or (.endsHandler root gap)
+                                              (not
+                                                (IfStatement/scopeEndsAt
+                                                  root
+                                                  gap
+                                                  (.nextSetBit offsets 0))))
+                                  tail))))))))))))))))
+
+  (method ^:public liftsDeepExit ^boolean [this]
+    (some? (.liftedDeepExit this)))
+
+  (method ^:private liftedDeepExit ^Statement [this]
+    (when-not (or (or (or (or (or (.-emptyThen this) (not (== (.-iftype this) 1)))
+                              (nil? (.-ifstat this)))
+                          (nil? (.-elsestat this)))
+                      (.isLabeled this))
+                  (nil? (.get (.-headexprent this) 0)))
+      (when-not (not (.isEmpty (.getAllSuccessorEdges this)))
+        (let [parent (.getParent this)]
+          (when-not (or (or (nil? parent) (.isEmpty (.getStats parent)))
+                        (not (identical? (.getLast (.getStats parent)) this)))
+            (when-not (and (not (instance? SequenceStatement parent))
+                           (not (instance? RootStatement parent)))
+              (let [^:mutable thenBranch (.-ifstat this)
+                    ^:mutable elseBranch (.-elsestat this)]
+                (when (.canSwapBranches this (cast Exprent (.get (.-headexprent this) 0)))
+                  (set! thenBranch (.-elsestat this))
+                  (set! elseBranch (.-ifstat this)))
+                (when-not (or (or (or (or (not (IfHelper/exitsAlways thenBranch))
+                                          (some? (.absorbedExit this thenBranch elseBranch)))
+                                      (some? (.liftedRegion this thenBranch elseBranch)))
+                                  (some? (.liftedLead this thenBranch elseBranch)))
+                              (some? (.trailingExit this thenBranch elseBranch)))
+                  (let [^:mutable cur elseBranch
+                        ^{:tag (List Exprent)} enclosing (^:diamond ArrayList.)
+                        ^{:tag (List Exprent)} pending (^:diamond ArrayList.)]
+                    (IfStatement/collectPendingScoped elseBranch pending)
+                    (while true
+                      (.addAll enclosing (.getVarDefinitions cur))
+                      (if (and (instance? SequenceStatement cur) (not (.isEmpty (.getStats cur))))
+                          (do
+                            (for-each [^Statement child (.getStats cur)]
+                              (when (some? (.getExprents child))
+                                (.addAll enclosing (.getExprents child))))
+                            (set! cur (cast Statement (.getLast (.getStats cur)))))
+                          (do
+                            (when-instance [^IfStatement nested cur]
+                              (when (some? (.getElsestat nested))
+                                (when (some? (.getIfstat nested))
+                                  (when (IfHelper/exitsAlways (.getIfstat nested))
+                                    (when (and (some? (.getFirst nested))
+                                               (some? (.getExprents (.getFirst nested))))
+                                      (.addAll enclosing (.getExprents (.getFirst nested))))
+                                    (set! cur (.getElsestat nested))
+                                    (continue)))))
+                            (break))))
+                    (when-not (or (or (or (or (identical? cur elseBranch)
+                                              (not (instance? BasicBlockStatement cur)))
+                                          (.isLabeled cur))
+                                      (not (.isEmpty (.getLabelEdges cur))))
+                                  (not (IfHelper/exitsAlways cur)))
+                      (let [own (BitSet.)]
+                        (.getOffset cur own)
+                        (when-not (.isEmpty own)
+                          (when (IfStatement/scopeClosesAt enclosing pending (.nextSetBit own 0))
+                            cur)))))))))))))
+
+  (method ^:private ^:static collectPendingScoped ^void [^Statement stat ^{:tag (List Exprent)} out]
+    (when-instance [^DoStatement loop stat] (.addAll out (.getPendingScoped loop)))
+    (for-each [^Statement child (.getStats stat)] (IfStatement/collectPendingScoped child out)))
+
+  (method ^:private ^:static movedIntoLoop ^boolean [^{:tag (List Exprent)} pending
+                                                     ^Exprent declaration]
+    (for-each [^Exprent exprent pending] (when (identical? exprent declaration) (return true)))
+    false)
+
+  (method ^:private ^:static scopeClosesAt ^boolean [^{:tag (List Exprent)} enclosing
+                                                     ^{:tag (List Exprent)} pending ^int end]
+    (for-each [^Exprent exprent enclosing]
+      (when-instance [^AssignmentExprent assignment exprent]
+        (when-instance [^VarExprent var (.getLeft assignment)]
+          (when (.isDefinition var)
+            (when (some? (.getLVT var))
+              (when (== (.getEnd (.getLVT var)) end)
+                (when-not (IfStatement/movedIntoLoop pending exprent) (return true))))))))
+    false)
+
+  (method ^:private ^:static scopeEndsAt ^boolean [^RootStatement root ^int gap ^int from]
+    (let [^StructLocalVariableTableAttribute attr (when (some? (.-mt root))
+                                                    (.getLocalVariableAttr (.-mt root)))]
+      (and (some? attr)
+           (.anyMatch
+             (.getVariables attr)
+             (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable v]
+               (and (>= (.getStart v) from) (== (.getEnd v) gap)))))))
+
+  (method ^:private writesContinueInsideThen ^boolean [this ^Statement thenBranch
+                                                       ^Statement elseBranch]
+    (let [root (.getTopParent this)]
+      (if (or (or (or (nil? root) (nil? thenBranch)) (nil? elseBranch))
+              (IfHelper/exitsAlways thenBranch))
+          false
+          (let [offsets (BitSet.)]
+            (.getOffset thenBranch offsets)
+            (if (.isEmpty offsets)
+                false
+                (let [after (BitSet.)]
+                  (.getOffset elseBranch after)
+                  (if (.isEmpty after)
+                      false
+                      (let [^:mutable ^Integer target nil
+                            ^:mutable ^int gap -1]
+                        (loop [^int offset (.length offsets)]
+                          (when (and (nil? target) (< offset (.nextSetBit after 0)))
+                            (set! target (.gotoTarget root offset))
+                            (if (some? target)
+                                (do (set! gap offset) (recur (unchecked-inc-int offset)))
+                                (recur (unchecked-inc-int offset)))))
+                        (let [^:mutable loop (.getParent this)]
+                          (while (and (some? loop) (not (instance? DoStatement loop)))
+                            (set! loop (.getParent loop)))
+                          (let [body (BitSet.)]
+                            (when (some? loop) (.getOffset loop body))
+                            (if (or (or (or (nil? target) (>= target (.nextSetBit offsets 0)))
+                                        (.isEmpty body))
+                                    (not (IfStatement/backEdgeInto root target (.length offsets))))
+                                false
+                                (let [^:mutable tail thenBranch]
+                                  (while (and (instance? SequenceStatement tail)
+                                              (not (.isEmpty (.getStats tail))))
+                                    (set! tail (cast Statement (.getLast (.getStats tail)))))
+                                  (if (instance? DoStatement tail)
+                                      false
+                                      (let [^{:tag (List StatEdge)} edges (.getAllSuccessorEdges
+                                                                            this)]
+                                        (cond
+                                          (and
+                                            (not (.isEmpty edges))
+                                            (or (or
+                                                  (not (== (.size edges) 1))
+                                                  (.-explicit (cast StatEdge (.get edges 0))))
+                                                (not
+                                                  (== (.getType (cast StatEdge (.get edges 0))) 8))))
+                                            false
+                                          (and (not (IfHelper/exitsAlways elseBranch))
+                                               (not (.endsHandler root gap)))
+                                            false
+                                          :else
+                                            (let [^:mutable ^Statement stat this]
+                                              (while (not (identical? stat loop))
+                                                (let [parent (.getParent stat)]
+                                                  (cond
+                                                    (nil? parent) (return false)
+                                                    (if-instance [^IfStatement branch parent]
+                                                      (and
+                                                        (not (identical? (.getIfstat branch) stat))
+                                                        (not
+                                                          (identical? (.getElsestat branch) stat)))
+                                                      (not
+                                                        (identical?
+                                                          (.getLast (.getStats parent))
+                                                          stat)))
+                                                      (return false))
+                                                  (set! stat parent)))
+                                              true))))))))))))))))
+
+  (method ^:private writesBreakInsideThen ^boolean [this ^Statement thenBranch]
+    (if (or (or (or (not (.-breakInsideThen this)) (nil? thenBranch))
+                (not (identical? thenBranch (.-ifstat this))))
+            (IfHelper/exitsAlways thenBranch))
+        false
+        (let [^:mutable tail thenBranch]
+          (while (and (instance? SequenceStatement tail) (not (.isEmpty (.getStats tail))))
+            (set! tail (cast Statement (.getLast (.getStats tail)))))
+          (if (instance? DoStatement tail)
+              false
+              (let [^{:tag (List StatEdge)} edges (.getAllSuccessorEdges this)]
+                (and (and (and (== (.size edges) 1) (.-explicit (cast StatEdge (.get edges 0))))
+                          (== (.getType (cast StatEdge (.get edges 0))) 4))
+                     (not (.-labeled (cast StatEdge (.get edges 0))))))))))
+
+  (method ^:public setJumpFollows ^void [this ^boolean jumpFollows]
+    (set! (.-jumpFollows this) jumpFollows))
+
+  (method ^:public isConditionJumpsBack ^boolean [this]
+    (.-conditionJumpsBack this))
+
+  (method ^:public setConditionJumpsBack ^void [this ^boolean conditionJumpsBack]
+    (set! (.-conditionJumpsBack this) conditionJumpsBack))
+
+  (method ^:public setConditionTarget ^void [this ^int conditionTarget]
+    (set! (.-conditionTarget this) conditionTarget))
+
+  (method ^:public isEmptyContinue ^boolean [this] (.-emptyContinue this))
+
+  (method ^:public setEmptyContinue ^void [this ^boolean emptyContinue]
+    (set! (.-emptyContinue this) emptyContinue))
+
+  (method ^:private rendersTrailingContinue ^boolean [this]
+    (let [condition (cast Exprent (.get (.-headexprent this) 0))]
+      (if (.canSwapBranches this condition)
+          (.writesTrailingContinue this (.-elsestat this) (.-ifstat this) true)
+          (.writesTrailingContinue this (.-ifstat this) (.-elsestat this) true))))
+
+  (method ^:public rendersContinueFollows ^boolean [this]
+    (and (and (and (and (and (and (.-continueFollows this) (nil? (.-ifstat this)))
+                             (nil? (.-elsestat this)))
+                        (some? (.get (.-headexprent this) 0)))
+                   (some? (.-ifedge this)))
+              (.-explicit (.-ifedge this)))
+         (== (.getType (.-ifedge this)) 4)))
+
+  (method ^:public setContinueFollows ^void [this ^boolean continueFollows]
+    (set! (.-continueFollows this) continueFollows))
+
+  (method ^:private rendersTrailing ^boolean [this]
+    (and (and (and (.-emptyThenContinue this) (some? (.-ifstat this)))
+              (some? (.get (.-headexprent this) 0)))
+         (or (nil? (.-elsestat this)) (some? (.enclosingLoop this)))))
+
+  (method ^:public setEmptyThenContinue ^void [this ^boolean emptyThenContinue]
+    (set! (.-emptyThenContinue this) emptyThenContinue))
+
+  (method ^:public isExitResumesRange ^boolean [this]
+    (.-exitResumesRange this))
+
+  (method ^:public setExitResumesRange ^void [this ^boolean exitResumesRange]
+    (set! (.-exitResumesRange this) exitResumesRange))
+
+  (method ^:public isExitInFallThrough ^boolean [this]
+    (.-exitInFallThrough this))
+
+  (method ^:public setExitInFallThrough ^void [this ^boolean exitInFallThrough]
+    (set! (.-exitInFallThrough this) exitInFallThrough))
+
+  (method ^:public isLeadsOutOfRange ^boolean [this]
+    (.-leadsOutOfRange this))
+
+  (method ^:public setLeadsOutOfRange ^void [this ^boolean leadsOutOfRange]
+    (set! (.-leadsOutOfRange this) leadsOutOfRange))
+
+  (method ^:public isExitLeavesRange ^boolean [this]
+    (.-exitLeavesRange this))
+
+  (method ^:public setExitLeavesRange ^void [this ^boolean exitLeavesRange]
+    (set! (.-exitLeavesRange this) exitLeavesRange))
+
+  (method ^:public isTrailingContinue ^boolean [this]
+    (.-trailingContinue this))
+
+  (method ^:public setTrailingContinue ^void [this ^boolean trailingContinue]
+    (set! (.-trailingContinue this) trailingContinue))
+
+  (method ^:public isSharedJump ^boolean [this] (.-sharedJump this))
+
+  (method ^:public setSharedJump ^void [this ^boolean sharedJump]
+    (set! (.-sharedJump this) sharedJump))
+
+  (method ^:public isEmptyThen ^boolean [this] (.-emptyThen this))
+
+  (method ^:public getElseStoreSlot ^int [this] (.-elseStoreSlot this))
+
+  (method ^:public setElseStoreSlot ^void [this ^int elseStoreSlot]
+    (set! (.-elseStoreSlot this) elseStoreSlot))
+
+  (method ^:public setEmptyThen ^void [this ^boolean emptyThen]
+    (set! (.-emptyThen this) emptyThen))
+
+  (method ^:public getHeadexprentList ^{:tag (List Exprent)} [this]
+    (.-headexprent this))
+
+  (method ^:public getHeadexprent ^IfExprent [this]
+    (cast IfExprent (.get (.-headexprent this) 0)))
+
+  (method ^:public setElseEdge ^void [this ^StatEdge elseedge]
+    (set! (.-elseedge this) elseedge))
+
+  (method ^:public setIfEdge ^void [this ^StatEdge ifedge]
+    (set! (.-ifedge this) ifedge))
+
+  (method ^:public getIfEdge ^StatEdge [this] (.-ifedge this))
+
+  (method ^:public getElseEdge ^StatEdge [this] (.-elseedge this))
+
+  (method ^:private canSwapBranches ^boolean [this ^Exprent condition]
+    (cond
+      (or (or (not (== (.-iftype this) 1)) (nil? (.-ifstat this))) (nil? (.-elsestat this))) false
+      (not (instance? IfExprent condition)) false
+      :else
+        (let [test (.getCondition (cast IfExprent condition))]
+          (cond
+            (nil? test) false
+            (some? (.liftedLead this (.-ifstat this) (.-elsestat this))) false
+            (.-patternMatched this)
+              (let [thenMiddle (IfStatement/medianOffset (.-ifstat this))
+                    elseMiddle (IfStatement/medianOffset (.-elsestat this))]
+                (if (and (and (>= thenMiddle 0) (>= elseMiddle 0)) (not (== thenMiddle elseMiddle)))
+                    (< elseMiddle thenMiddle)
+                    (FunctionExprent/readsBetterNegated test)))
+            (< (IfStatement/medianOffset (.-elsestat this)) 0)
+              (and (and (>= (IfStatement/medianOffset (.-ifstat this)) 0)
+                        (IfStatement/jumpOnly (.-elsestat this)))
+                   (.branchIsTheJumpTarget this))
+            (< (IfStatement/medianOffset (.-ifstat this)) 0) false
+            :else
+              (let [thenStart (IfStatement/branchStart (.-ifstat this) (.-elsestat this))
+                    elseStart (IfStatement/branchStart (.-elsestat this) (.-ifstat this))
+                    condRange (BitSet.)]
+                (.getBytecodeRange (cast Exprent (.get (.-headexprent this) 0)) condRange)
+                (let [condEnd (unchecked-subtract-int (.length condRange) 1)]
+                  (if (and (and (> thenStart condEnd) (> elseStart condEnd))
+                           (not (== thenStart elseStart)))
+                      (< elseStart thenStart)
+                      (let [thenMiddle (IfStatement/medianOffset (.-ifstat this))
+                            elseMiddle (IfStatement/medianOffset (.-elsestat this))]
+                        (if (and (and (> thenMiddle condEnd) (> elseMiddle condEnd))
+                                 (not (== thenMiddle elseMiddle)))
+                            (< elseMiddle thenMiddle)
+                            (FunctionExprent/readsBetterNegated test))))))))))
+
+  (method ^:private branchIsTheJumpTarget ^boolean [this]
+    (if (< (.-conditionTarget this) 0)
+        false
+        (let [thenRange (BitSet.)]
+          (.getOffset (.-ifstat this) thenRange)
+          (and (not (.isEmpty thenRange)) (== (.nextSetBit thenRange 0) (.-conditionTarget this))))))
+
+  (method ^:private ^:static jumpOnly ^boolean [^Statement stat]
+    (and (and (and (instance? BasicBlockStatement stat) (some? (.getExprents stat)))
+              (.isEmpty (.getExprents stat)))
+         (== (.size (.getAllSuccessorEdges stat)) 1)))
+
+  (method ^:private ^:static medianOffset ^int [^Statement stat]
+    (let [range (BitSet.)]
+      (.getOffset stat range)
+      (let [count (.cardinality range)]
+        (if (== count 0)
+            -1
+            (let [^:mutable offset (.nextSetBit range 0)]
+              (loop [^int i (unchecked-divide-int count 2)]
+                (when (> i 0)
+                  (set! offset (.nextSetBit range (unchecked-add-int offset 1)))
+                  (recur (unchecked-dec-int i))))
+              offset)))))
+
+  (method ^:public isPatternMatched ^boolean [this]
+    (.-patternMatched this))
+
+  (method ^:public setPatternMatched ^void [this ^boolean patternMatched]
+    (set! (.-patternMatched this) patternMatched))
+
+  (method ^:public hasPPMM ^boolean [this] (.-hasPPMM this))
+
+  (method ^:public setHasPPMM ^void [this ^boolean hasPPMM]
+    (set! (.-hasPPMM this) hasPPMM))
+
+  (method ^:public getImplicitlyDefinedVars ^{:tag (List VarExprent)} [this]
+    (let [^{:tag (List VarExprent)} vars (^:diamond ArrayList.)
+          ^{:tag (List Exprent)} conditionList (.getAllExprents
+                                                 (.getCondition (.getHeadexprent this))
+                                                 true)]
+      (.add conditionList (.getCondition (.getHeadexprent this)))
+      (for-each [^Exprent condition conditionList]
+        (when-instance [^FunctionExprent func condition]
+          (when (identical? (.getFuncType func) FunctionExprent$FunctionType/INSTANCEOF)
+            (when (> (.size (.getLstOperands func)) 2)
+              (.addAll vars (.getPatternVars (cast Pattern (.get (.getLstOperands func) 2))))))))
+      vars))
+
+  (method ^:public getStartEndRange ^StartEndPair [this]
+    (StartEndPair/join (.getStartEndRange super)
+                       ^StartEndPair (when (some? (.-ifstat this))
+                                       (.getStartEndRange (.-ifstat this)))
+                       ^StartEndPair (when (some? (.-elsestat this))
+                                       (.getStartEndRange (.-elsestat this)))))
+
+  (method ^:public findObject ^IMatchable [this ^MatchNode matchNode ^int index]
+    (let [object (.findObject super matchNode index)]
+      (if (some? object)
+          object
+          (do
+            (when (== (.getType matchNode) 1)
+              (let [position (cast String
+                                   (.getRuleValue
+                                     matchNode
+                                     IMatchable$MatchProperties/EXPRENT_POSITION))]
+                (when (.equals "head" position) (return (.getHeadexprent this)))))
+            nil))))
+
+  (method ^:public match ^boolean [this ^MatchNode matchNode ^MatchEngine engine]
+    (if (not (.match super matchNode engine))
+        false
+        (let [type (cast Integer
+                         (.getRuleValue matchNode IMatchable$MatchProperties/STATEMENT_IFTYPE))]
+          (or (nil? type) (== (.-iftype this) type)))))
+
+  (method ^:public fixIfInvariantEmptyElseBranch ^void [this]
+    (let [elseStat (.getElsestat this)]
+      (when (and (and (and (== (.-iftype this) 1)
+                           (identical? (.-type elseStat) Statement$StatementType/BASIC_BLOCK))
+                      (some? (.getExprents elseStat)))
+                 (.isEmpty (.getExprents elseStat)))
+        (.removeWithKey (.getStats this) (Integer/valueOf (.-id elseStat)))
+        (set! (.-iftype this) 0)
+        (.setElsestat this nil)
+        (.removeSuccessor (.getFirst this) (.getElseEdge this))
+        (.setElseEdge this nil)
+        (if (.isEmpty (.getAllSuccessorEdges this))
+            (let [nextEdge (.getFirstSuccessor elseStat)] (.changeSource nextEdge this))
+            (do
+              (ValidationHelper/validateTrue
+                (identical? (.getDestination (.getFirstSuccessor this))
+                            (.getDestination (.getFirstSuccessor elseStat)))
+                "Expected the empty elseStat of the if statement to have the same destination as the if statement")
+              (.remove (.getFirstSuccessor elseStat)))))))
+
+  (method ^:public fixIfInvariantEmptyIfBranch ^void [this]
+    (let [ifStat (.getIfstat this)]
+      (when (and (and (and (and (== (.-iftype this) 1) (some? ifStat))
+                           (identical? (.-type ifStat) Statement$StatementType/BASIC_BLOCK))
+                      (some? (.getExprents ifStat)))
+                 (.isEmpty (.getExprents ifStat)))
+        (.removeWithKey (.getStats this) (Integer/valueOf (.-id ifStat)))
+        (set! (.-iftype this) 0)
+        (.setIfstat this (.getElsestat this))
+        (.setElsestat this nil)
+        (.removeSuccessor (.getFirst this) (.getIfEdge this))
+        (.setIfEdge this (.getElseEdge this))
+        (.setElseEdge this nil)
+        (if (.isEmpty (.getAllSuccessorEdges this))
+            (let [nextEdge (.getFirstSuccessor ifStat)] (.changeSource nextEdge this))
+            (do
+              (ValidationHelper/validateTrue
+                (identical? (.getDestination (.getFirstSuccessor this))
+                            (.getDestination (.getFirstSuccessor ifStat)))
+                "Expected the empty ifStat of the if statement to have the same destination as the if statement")
+              (.remove (.getFirstSuccessor ifStat))))
+        (.setNegated this (not (.isNegated this)))
+        (.set (.getHeadexprentList this)
+              0
+              (.negateIf (cast IfExprent (.copy (.getHeadexprent this))))))))
+
+  (method ^:private ^:static branchStart ^int [^Statement branch ^Statement other]
+    (let [start (.-start (.getStartEndRange branch))
+          own (BitSet.)]
+      (.getOffset branch own)
+      (let [rest (BitSet.)]
+        (.getOffset other rest)
+        (if (or (.isEmpty own) (.isEmpty rest))
+            start
+            (let [otherFirst (.nextSetBit rest 0)
+                  lead (.previousSetBit own (unchecked-subtract-int otherFirst 1))]
+              (if (or (or (or (< lead 0) (<= (.length own) (.length rest)))
+                          (> (.cardinality (.get own 0 otherFirst)) 3))
+                      (> (unchecked-subtract-int otherFirst lead) 3))
+                  start
+                  (let [cleaned (.nextSetBit own otherFirst)] (if (< cleaned 0) start cleaned))))))))
+
+  (method ^:private ^:static isBareDeclaration ^boolean [^Exprent exprent]
+    (if-instance [^VarExprent bare exprent] (.isDefinition bare) false))
+
+  (method ^:private ^:static offsetsOf ^BitSet [^Statement stat]
+    (let [range (BitSet.)] (when (some? stat) (.getOffset stat range)) range))
+
+  (method ^:private ^:static declaredOffsets ^void [^Statement stat ^BitSet values]
+    (if (nil? (.getExprents stat))
+        (do
+          (for-each [^Statement child (.getStats stat)] (IfStatement/declaredOffsets child values))
+          (for-each [^Exprent exprent (.getStatExprents stat)]
+            (when-not (IfStatement/isBareDeclaration exprent) (.getBytecodeRange exprent values))))
+        (for-each [^Exprent exprent (.getExprents stat)]
+          (when-not (IfStatement/isBareDeclaration exprent) (.getBytecodeRange exprent values)))))
+
+  (method ^:private ^:static bareDeclaration ^VarExprent [^Statement thenBranch ^int index]
+    (let [found (new VarExprent/1 1)]
+      (StatementIterator/iterate thenBranch
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                   (when-instance [^VarExprent loose exprent]
+                                     (when (.isDefinition loose)
+                                       (when (== (.getIndex loose) index) (aset found 0 loose))))
+                                   0))
+      (aget found 0)))
+
+  (method ^:private ^:static dropDeclaration ^boolean [^Statement stat ^VarExprent declaration]
+    (loop [^int i 0]
+      (if (< i (.size (.getVarDefinitions stat)))
+          (if (identical? (.get (.getVarDefinitions stat) i) declaration)
+              (do (.remove (.getVarDefinitions stat) i) (return true))
+              (recur (unchecked-inc-int i)))
+          nil))
+    (if (some? (.getExprents stat))
+        (loop [^int i 0]
+          (if (< i (.size (.getExprents stat)))
+              (if (identical? (.get (.getExprents stat) i) declaration)
+                  (do (.remove (.getExprents stat) i) (return true))
+                  (recur (unchecked-inc-int i)))
+              nil))
+        (for-each [^Statement child (.getStats stat)]
+          (when (IfStatement/dropDeclaration child declaration) (return true))))
+    false)
+
+  (method ^:private ^:static soleRegionStore ^VarExprent [^Statement thenBranch
+                                                          ^{:tag (List Statement)} regionStats
+                                                          ^int index]
+    (let [^{:tag (List Exprent)} outside (^:diamond ArrayList.)
+          ^{:tag (List Exprent)} inside (^:diamond ArrayList.)]
+      (StatementIterator/iterate thenBranch
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                   (when-instance [^AssignmentExprent assign exprent]
+                                     (when-instance [^VarExprent target (.getLeft assign)]
+                                       (when (== (.getIndex target) index) (.add outside target))))
+                                   0))
+      (for-each [^Statement moved regionStats]
+        (StatementIterator/iterate moved
+                                   (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                     (when-instance [^AssignmentExprent assign exprent]
+                                       (when-instance [^VarExprent target (.getLeft assign)]
+                                         (when (== (.getIndex target) index) (.add inside target))))
+                                     0)))
+      (when (and (== (.size inside) 1) (.isEmpty outside)) (cast VarExprent (.get inside 0)))))
+
+  (method ^:public isElseResumesRange ^boolean [this]
+    (.-elseResumesRange this))
+
+  (method ^:public setElseResumesRange ^void [this ^boolean elseResumesRange]
+    (set! (.-elseResumesRange this) elseResumesRange))
+
+  (method ^:private ^:static unbracedSwitch ^boolean [^Statement thenBranch ^Statement elseBranch]
+    (if (some? elseBranch)
+        false
+        (if-instance [^SwitchStatement switchStat thenBranch]
+          (cond
+            (not (.selectorAfterBindings switchStat)) false
+            (.isLabeled thenBranch) false
+            (not (.isEmpty (.getVarDefinitions thenBranch))) false
+            :else
+              (let [^{:tag (List StatEdge)} successors (.getSuccessorEdges thenBranch 1073741824)]
+                (or (.isEmpty successors)
+                    (and (== (.size successors) 1)
+                         (or (not (.-explicit (cast StatEdge (.get successors 0))))
+                             (== (.getType (cast StatEdge (.get successors 0))) 1))))))
+          false)))
+
+  (method ^:public setEmptyThenExit ^void [this ^int emptyThenExit]
+    (set! (.-emptyThenExit this) emptyThenExit))
+
+  (method ^:private copiedExitEdge ^StatEdge [this]
+    (when-not (or (or (< (.-emptyThenExit this) 0) (some? (.-elsestat this)))
+                  (nil? (.-ifstat this)))
+      (for-each [^StatEdge edge (.getAllSuccessorEdges this)] (when (.-explicit edge) (return nil)))
+      (let [^:mutable ^Statement child this]
+        (loop [parent (.getParent this)]
+          (when (some? parent)
+            (when-not (IfStatement/fallsOutOf parent child) (return nil))
+            (let [^{:tag (List StatEdge)} succs (.getSuccessorEdges parent 1073741824)]
+              (when (> (.size succs) 1) (return nil))
+              (when (and (== (.size succs) 1) (.-explicit (cast StatEdge (.get succs 0))))
+                (let [edge (cast StatEdge (.get succs 0))]
+                  (if (or (and (not (== (.getType edge) 4)) (not (== (.getType edge) 8)))
+                          (nil? (.-closure edge)))
+                      (return nil)
+                      (let [offsets (BitSet.)]
+                        (.getOffset (.getDestination edge) offsets)
+                        (return (when (and (not (.isEmpty offsets))
+                                           (== (.nextSetBit offsets 0) (.-emptyThenExit this)))
+                                  edge))))))
+              (set! child parent)
+              (recur (.getParent parent)))))
+        nil)))
+
+  (method ^:private ^:static fallsOutOf ^boolean [^Statement parent ^Statement child]
+    (if (instance? SequenceStatement parent)
+        (identical? (.getLast (.getStats parent)) child)
+        (if-instance [^IfStatement ifst parent]
+          (or (identical? (.getIfstat ifst) child) (identical? (.getElsestat ifst) child))
+          false)))
+
+  (method ^:private ^:static exitSpelling ^String [^StatEdge edge]
+    (let [^String jump (if (== (.getType edge) 4) "break" "continue")]
+      (if (.-labeled edge) (java-str jump " label" (.-id (.-closure edge)) ";") (java-str jump ";")))))

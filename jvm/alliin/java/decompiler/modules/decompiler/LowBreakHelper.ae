@@ -1,0 +1,105 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/LowBreakHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.modules.decompiler.stats DoStatement
+                                              IfStatement
+                                              Statement
+                                              SwitchStatement
+                                              SynchronizedStatement)
+        '(java.util List))
+
+(defclass ^:public LowBreakHelper
+  (method ^:public ^:static lowBreakLabels ^void [^Statement root]
+    (LowBreakHelper/lowBreakLabelsRec root)
+    (LowBreakHelper/liftBreakLabels root))
+
+  (method ^:private ^:static lowBreakLabelsRec ^void [^Statement stat]
+    (let [^:mutable ^boolean found false]
+      (loop []
+        (set! found false)
+        (for-each [^StatEdge edge (.getLabelEdges stat)]
+          (when (== (.getType edge) 4)
+            (let [minclosure (LowBreakHelper/getMinClosure stat (.getSource edge))]
+              (when-not (identical? minclosure stat)
+                (.addLabeledEdge minclosure edge)
+                (set! (.-labeled edge)
+                      (LowBreakHelper/isBreakEdgeLabeled (.getSource edge) minclosure))
+                (set! found true)
+                (break)))))
+        (when found (recur)))
+      (for-each [^Statement st (.getStats stat)] (LowBreakHelper/lowBreakLabelsRec st))))
+
+  (method ^:public ^:static isBreakEdgeLabeled ^boolean [^Statement source ^Statement closure]
+    (if (and (not (instance? DoStatement closure)) (not (instance? SwitchStatement closure)))
+        true
+        (let [parent (.getParent source)]
+          (if (identical? parent closure)
+              false
+              (or (or (LowBreakHelper/isBreakEdgeLabeled parent closure)
+                      (instance? DoStatement parent))
+                  (instance? SwitchStatement parent))))))
+
+  (method ^:public ^:static getMinClosure ^Statement [^:mutable ^Statement closure ^Statement source]
+    (while true
+      (let [^:mutable ^Statement newclosure nil]
+        (switch (.-type closure)
+          SEQUENCE
+            (let [last (cast Statement (.getLast (.getStats closure)))]
+              (when (LowBreakHelper/isOkClosure closure source last) (set! newclosure last)))
+          IF
+            (let [ifclosure (cast IfStatement closure)]
+              (cond
+                (LowBreakHelper/isOkClosure closure source (.getIfstat ifclosure))
+                  (set! newclosure (.getIfstat ifclosure))
+                (LowBreakHelper/isOkClosure closure source (.getElsestat ifclosure))
+                  (set! newclosure (.getElsestat ifclosure))))
+          TRY_CATCH
+            (for-each [^Statement st (.getStats closure)]
+              (when (LowBreakHelper/isOkClosure closure source st) (set! newclosure st) (break)))
+          SYNCHRONIZED
+            (let [body (.getBody (cast SynchronizedStatement closure))]
+              (when (LowBreakHelper/isOkClosure closure source body) (set! newclosure body))))
+        (when (nil? newclosure) (return closure))
+        (set! closure newclosure))))
+
+  (method ^:private ^:static isOkClosure ^boolean [^Statement closure ^Statement source
+                                                   ^Statement stat]
+    (let [^:mutable ok false]
+      (when (and (some? stat) (.containsStatementStrict stat source))
+        (let [^{:tag (List StatEdge)} lst (.getAllSuccessorEdges stat)]
+          (set! ok (.isEmpty lst))
+          (when-not ok
+            (let [edge (cast StatEdge (.get lst 0))]
+              (set! ok (and (identical? (.-closure edge) closure) (== (.getType edge) 4)))))))
+      ok))
+
+  (method ^:private ^:static liftBreakLabels ^void [^Statement stat]
+    (for-each [^Statement st (.getStats stat)] (LowBreakHelper/liftBreakLabels st))
+    (let [^:mutable ^boolean found false]
+      (loop []
+        (set! found false)
+        (for-each [^StatEdge edge (.getLabelEdges stat)]
+          (when (and (and (.-explicit edge) (.-labeled edge)) (== (.getType edge) 4))
+            (let [newclosure (LowBreakHelper/getMaxBreakLift stat edge)]
+              (when (some? newclosure)
+                (.addLabeledEdge newclosure edge)
+                (set! (.-labeled edge)
+                      (LowBreakHelper/isBreakEdgeLabeled (.getSource edge) newclosure))
+                (set! found true)
+                (break)))))
+        (when found (recur)))))
+
+  (method ^:private ^:static getMaxBreakLift ^Statement [^Statement stat ^StatEdge edge]
+    (let [^:mutable ^Statement closure nil
+          ^:mutable newclosure stat]
+      (while (some? (set! newclosure (LowBreakHelper/getNextBreakLift newclosure edge)))
+        (set! closure newclosure))
+      closure))
+
+  (method ^:private ^:static getNextBreakLift ^Statement [^Statement stat ^StatEdge edge]
+    (loop [closure (.getParent stat)]
+      (when (and (some? closure) (not (.containsStatementStrict closure (.getDestination edge))))
+        (let [labeled (LowBreakHelper/isBreakEdgeLabeled (.getSource edge) closure)]
+          (if (or (.isLabeled closure) (not labeled)) (return closure) (recur (.getParent closure))))))
+    nil))

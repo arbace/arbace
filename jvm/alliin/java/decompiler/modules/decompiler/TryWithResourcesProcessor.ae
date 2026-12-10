@@ -1,0 +1,519 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/TryWithResourcesProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             FieldExprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             InvocationExprent
+                                             VarExprent)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              CatchAllStatement
+                                              CatchStatement
+                                              DummyExitStatement
+                                              IfStatement
+                                              SequenceStatement
+                                              Statement)
+        '(decompiler.struct StructField)
+        '(decompiler.struct.gen VarType)
+        '(decompiler.util.collections VBStyleCollection)
+        '(java.util ArrayList BitSet HashMap HashSet LinkedHashSet List Map Map$Entry Set)
+        '(java.util.function Function Predicate)
+        '(java.util.stream Collectors))
+
+(defclass ^:public ^:final TryWithResourcesProcessor
+  (method ^:public ^:static makeTryWithResource ^boolean [^CatchAllStatement finallyStat]
+    (let [handler (.getHandler finallyStat)]
+      (if (not (== (.size (.getStats handler)) Exprent/SIDE_EFFECTS_FREE))
+          false
+          (let [^:mutable toCheck (.getFirst (.getHandler finallyStat))]
+            (if (and (and (instance? IfStatement toCheck)
+                          (some? (.getIfstat (cast IfStatement toCheck))))
+                     (instance? IfStatement (.getIfstat (cast IfStatement toCheck))))
+                (do
+                  (set! toCheck (.getIfstat (cast IfStatement toCheck)))
+                  (if (nil? (.getElsestat (cast IfStatement toCheck)))
+                      false
+                      (let [elseBlock (.getElsestat (cast IfStatement toCheck))
+                            ^:mutable ^VarExprent var nil]
+                        (when (and (some? (.getExprents elseBlock))
+                                   (== (.size (.getExprents elseBlock)) 1))
+                          (let [exp (cast Exprent (.get (.getExprents elseBlock) 0))]
+                            (when (TryWithResourcesProcessor/isCloseable exp)
+                              (set! var
+                                    (cast VarExprent (.getInstance (cast InvocationExprent exp))))
+                              (TryWithResourcesProcessor/recordCloseOwner
+                                (cast InvocationExprent exp)))))
+                        (when (some? var)
+                          (let [^:mutable ^AssignmentExprent ass nil
+                                ^:mutable ^BasicBlockStatement initBlock nil]
+                            (for-each [^StatEdge edge (.getAllPredecessorEdges finallyStat)]
+                              (when (and (.equals (.getDestination edge) finallyStat)
+                                         (instance? BasicBlockStatement (.getSource edge)))
+                                (set! ass
+                                      (TryWithResourcesProcessor/findResourceDef
+                                        var
+                                        (.getSource edge)))
+                                (when (some? ass)
+                                  (set! initBlock (cast BasicBlockStatement (.getSource edge)))
+                                  (break))))
+                            (when (some? ass)
+                              (let [stat (.getParent finallyStat)]
+                                (when-instance [^CatchStatement child (.getFirst finallyStat)]
+                                  (let [resourceDef (cast AssignmentExprent (.copy ass))]
+                                    (when (and (.equals
+                                                 (.getExprType (.getRight ass))
+                                                 VarType/VARTYPE_NULL)
+                                               (some? (.getFirst child)))
+                                      (TryWithResourcesProcessor/fixResourceAssignment
+                                        resourceDef
+                                        (.getFirst child)))
+                                    (when (.equals
+                                            (.getExprType (.getRight resourceDef))
+                                            VarType/VARTYPE_NULL)
+                                      (return false))
+                                    (.remove (.getExprents initBlock) ass)
+                                    (.add (.getResources child) 0 resourceDef)
+                                    (when-not (.isEmpty (.getVarDefinitions finallyStat))
+                                      (.addAll (.getVarDefinitions child)
+                                               0
+                                               (.getVarDefinitions finallyStat)))
+                                    (.replaceStatement stat finallyStat child)
+                                    (SequenceHelper/destroyAndFlattenStatement
+                                      (.getHandler finallyStat))
+                                    (TryWithResourcesProcessor/removeRedundantThrow initBlock child)
+                                    (return true)))))))
+                        false)))
+                false)))))
+
+  (method ^:public ^:static makeTryWithResourceJ11 ^boolean [^CatchStatement tryStatement]
+    (cond
+      (< (.size (.getStats tryStatement)) 2) false
+      (not (.equals (.-value (.getVarType (cast VarExprent (.get (.getVars tryStatement) 0))))
+                    "java/lang/Throwable"))
+        false
+      :else
+        (let [^:mutable inner (cast Statement (.get (.getStats tryStatement) 1))
+              ^:mutable ^VarExprent closeable nil
+              ^:mutable nullable false]
+          (when (instance? SequenceStatement inner)
+            (set! inner (cast Statement (.get (.getStats inner) 0)))
+            (when (instance? CatchStatement inner)
+              (when (.isEmpty (.getStats inner)) (return false))
+              (let [innerTry (cast CatchStatement inner)]
+                (when-not (.equals (.-value (.getVarType
+                                              (cast VarExprent (.get (.getVars innerTry) 0))))
+                                   "java/lang/Throwable")
+                  (return false))
+                (let [inTry (cast Statement (.get (.getStats inner) 0))]
+                  (when (and (instance? BasicBlockStatement inTry)
+                             (not (.isEmpty (.getExprents inTry))))
+                    (let [first (cast Exprent (.get (.getExprents inTry) 0))]
+                      (when (TryWithResourcesProcessor/isCloseable first)
+                        (set! closeable
+                              (cast VarExprent (.getInstance (cast InvocationExprent first))))
+                        (TryWithResourcesProcessor/recordCloseOwner (cast InvocationExprent first))))))))
+            (when (instance? IfStatement inner)
+              (let [ifCase (.getCondition (.getHeadexprent (cast IfStatement inner)))]
+                (when (instance? FunctionExprent ifCase)
+                  (let [func (TryWithResourcesProcessor/unwrapNegations
+                               (cast FunctionExprent ifCase))
+                        check (cast Exprent (.get (.getLstOperands func) 0))]
+                    (when-not (instance? VarExprent check) (return false))
+                    (when (.equals (.getExprType (cast Exprent (.get (.getLstOperands func) 1)))
+                                   VarType/VARTYPE_NULL)
+                      (set! inner (.getIfstat (cast IfStatement inner)))
+                      (when (nil? inner) (return false))
+                      (when (and (instance? CatchStatement inner)
+                                 (not (.isEmpty (.getStats inner))))
+                        (when (.isEmpty (.getStats inner)) (return false))
+                        (let [innerTry (cast CatchStatement inner)]
+                          (when-not (.equals (.-value
+                                               (.getVarType
+                                                 (cast VarExprent (.get (.getVars innerTry) 0))))
+                                             "java/lang/Throwable")
+                            (return false))
+                          (let [inTry (cast Statement (.get (.getStats inner) 0))]
+                            (when (and (instance? BasicBlockStatement inTry)
+                                       (not (.isEmpty (.getExprents inTry))))
+                              (let [first (cast Exprent (.get (.getExprents inTry) 0))]
+                                (when (TryWithResourcesProcessor/isCloseable first)
+                                  (set! closeable
+                                        (cast VarExprent
+                                              (.getInstance (cast InvocationExprent first))))
+                                  (TryWithResourcesProcessor/recordCloseOwner
+                                    (cast InvocationExprent first))
+                                  (set! nullable true)
+                                  (when-not (.equals
+                                              (.getVarVersionPair closeable)
+                                              (.getVarVersionPair (cast VarExprent check)))
+                                    (set! closeable nil))))))))))))))
+          (if (nil? closeable)
+              false
+              (let [^{:tag (Set Statement)} destinations (TryWithResourcesProcessor/findExitpoints
+                                                           tryStatement)]
+                (if (.isEmpty destinations)
+                    false
+                    (let [^:mutable ^Statement check tryStatement
+                          ^:mutable ^{:tag (List StatEdge)} preds (^:diamond ArrayList.)]
+                      (while (and (some? check) (.isEmpty preds))
+                        (set! preds (.getPredecessorEdges check 1))
+                        (set! check (.getParent check)))
+                      (if (.isEmpty preds)
+                          false
+                          (let [edge (cast StatEdge (.get preds 0))]
+                            (if (not (instance? BasicBlockStatement (.getSource edge)))
+                                false
+                                (let [assignment (TryWithResourcesProcessor/findResourceDef
+                                                   closeable
+                                                   (.getSource edge))]
+                                  (if (nil? assignment)
+                                      false
+                                      (do
+                                        (for-each [^Statement destination destinations]
+                                          (when-not (TryWithResourcesProcessor/isValid
+                                                      destination
+                                                      closeable
+                                                      nullable)
+                                            (return false)))
+                                        (for-each [^Statement destination destinations]
+                                          (TryWithResourcesProcessor/removeClose
+                                            destination
+                                            nullable))
+                                        (.remove (.getExprents (.getSource edge)) assignment)
+                                        (.add (.getResources tryStatement) 0 assignment)
+                                        (let [remove (cast
+                                                       Statement
+                                                       (.get (.getStats tryStatement) 1))
+                                              handlerStart (TryWithResourcesProcessor/firstOffset
+                                                             remove)]
+                                          (SequenceHelper/destroyAndFlattenStatement remove)
+                                          (^[int] VBStyleCollection/.remove
+                                            (.getStats tryStatement)
+                                            1)
+                                          (when-instance [^VarExprent declaration (.getLeft
+                                                                                    assignment)]
+                                            (if (nil? (.getLVT declaration))
+                                                (if (instance? VarExprent (.getRight assignment))
+                                                    (when-not (.isVarReferenced
+                                                                declaration
+                                                                tryStatement
+                                                                (new VarExprent/1 []))
+                                                      (.set
+                                                        (.getResources tryStatement)
+                                                        0
+                                                        (.getRight assignment)))
+                                                    (when-instance [^FieldExprent field (.getRight
+                                                                                          assignment)]
+                                                      (when (TryWithResourcesProcessor/isFinalField
+                                                              field)
+                                                        (when-not (.isVarReferenced
+                                                                    declaration
+                                                                    tryStatement
+                                                                    (new VarExprent/1 []))
+                                                          (.set
+                                                            (.getResources tryStatement)
+                                                            0
+                                                            (.getRight assignment))))))
+                                                nil))
+                                          (for-each [^Statement destination
+                                                       (TryWithResourcesProcessor/findExitpoints
+                                                         tryStatement)]
+                                            (let [^:mutable exitStat destination]
+                                              (while (instance? BasicBlockStatement exitStat)
+                                                (let [block (cast BasicBlockStatement exitStat)]
+                                                  (when (or
+                                                          (not (.isEmpty (.getExprents block)))
+                                                          (not
+                                                            (==
+                                                              (.size (.getAllSuccessorEdges block))
+                                                              1)))
+                                                    (break))
+                                                  (set!
+                                                    exitStat
+                                                    (.getDestination
+                                                      (cast
+                                                        StatEdge
+                                                        (.get (.getAllSuccessorEdges block) 0))))))
+                                              (let [returnStart
+                                                      (TryWithResourcesProcessor/firstOffset
+                                                        exitStat)]
+                                                (when (and
+                                                        (and (>= handlerStart 0) (>= returnStart 0))
+                                                        (< returnStart handlerStart))
+                                                  (when-instance [^BasicBlockStatement block
+                                                                    exitStat]
+                                                    (when (== (.size (.getExprents block)) 1)
+                                                      (when-instance [^ExitExprent exit (.get
+                                                                                          (.getExprents
+                                                                                            block)
+                                                                                          0)]
+                                                        (when (identical?
+                                                                (.getExitType exit)
+                                                                ExitExprent$Type/RETURN)
+                                                          (when (==
+                                                                  (.size
+                                                                    (.getPredecessorEdges
+                                                                      destination
+                                                                      4))
+                                                                  1)
+                                                            (when-instance [^BasicBlockStatement setExit
+                                                                              (.getSource
+                                                                                (cast
+                                                                                  StatEdge
+                                                                                  (.get
+                                                                                    (.getPredecessorEdges
+                                                                                      destination
+                                                                                      4)
+                                                                                    0)))]
+                                                              (when-not (.isEmpty
+                                                                          (.getExprents setExit))
+                                                                (when-instance [^AssignmentExprent assign
+                                                                                  (.get
+                                                                                    (.getExprents
+                                                                                      setExit)
+                                                                                    (unchecked-subtract-int
+                                                                                      (.size
+                                                                                        (.getExprents
+                                                                                          setExit))
+                                                                                      1))]
+                                                                  (when-instance [^VarExprent variable
+                                                                                    (.getLeft
+                                                                                      assign)]
+                                                                    (when (.equalsVersions
+                                                                            variable
+                                                                            (.getValue exit))
+                                                                      (when-not (.isVarReferenced
+                                                                                  variable
+                                                                                  (.getTopParent
+                                                                                    tryStatement)
+                                                                                  (new
+                                                                                    VarExprent/1
+                                                                                    [(cast
+                                                                                       VarExprent
+                                                                                       (.getValue
+                                                                                         exit))]))
+                                                                        (.replaceExprent
+                                                                          exit
+                                                                          (.getValue exit)
+                                                                          (.getRight assign))
+                                                                        (.set
+                                                                          (.getExprents setExit)
+                                                                          (unchecked-subtract-int
+                                                                            (.size
+                                                                              (.getExprents setExit))
+                                                                            1)
+                                                                          exit)
+                                                                        (.replaceWithEmpty exitStat))))))))))))))))
+                                          true))))))))))))))
+
+  (method ^:private ^:static firstOffset ^int [^Statement stat]
+    (let [bits (BitSet.)] (.getOffset stat bits) (.nextSetBit bits 0)))
+
+  (method ^:private ^:static isValid ^boolean [^Statement stat ^VarExprent closeable
+                                               ^boolean nullable]
+    (cond
+      nullable
+        (when-instance [^IfStatement ifStat stat]
+          (let [condition (.getCondition (.getHeadexprent ifStat))]
+            (when (instance? FunctionExprent condition)
+              (let [func (TryWithResourcesProcessor/unwrapNegations
+                           (cast FunctionExprent condition))]
+                (when (and (and (and (and (identical?
+                                            (.getFuncType func)
+                                            FunctionExprent$FunctionType/NE)
+                                          (instance? VarExprent (.get (.getLstOperands func) 0)))
+                                     (.equals (.getExprType
+                                                (cast Exprent (.get (.getLstOperands func) 1)))
+                                              VarType/VARTYPE_NULL))
+                                (instance? VarExprent (.get (.getLstOperands func) 0)))
+                           (.equals (.getVarVersionPair
+                                      (cast VarExprent (.get (.getLstOperands func) 0)))
+                                    (.getVarVersionPair closeable)))
+                  (return true))))))
+      (some? (TryWithResourcesProcessor/closingBlock stat))
+        (let [exprent (cast Exprent
+                            (.get (.getExprents (TryWithResourcesProcessor/closingBlock stat)) 0))]
+          (when (instance? InvocationExprent exprent)
+            (let [inst (.getInstance (cast InvocationExprent exprent))]
+              (when (and (and (instance? VarExprent inst) (.equals inst closeable))
+                         (TryWithResourcesProcessor/isCloseable exprent))
+                (return true))))))
+    false)
+
+  (method ^:private ^:static removeClose ^void [^Statement statement ^boolean nullable]
+    (if nullable
+        (let [^{:tag (List StatEdge)} edges (.getAllSuccessorEdges statement)]
+          (if (and (not (.isEmpty edges))
+                   (identical? (.-closure (cast StatEdge (.get edges 0))) (.getParent statement)))
+              (SequenceHelper/destroyAndFlattenStatement statement)
+              (do
+                (for-each [^StatEdge edge (.getAllSuccessorEdges (.getFirst statement))]
+                  (.removePredecessor (.getDestination edge) edge))
+                (for-each [^StatEdge edge (.getAllSuccessorEdges
+                                            (.getIfstat (cast IfStatement statement)))]
+                  (.removePredecessor (.getDestination edge) edge)
+                  (when (some? (.-closure edge)) (.remove (.getLabelEdges (.-closure edge)) edge)))
+                (.replaceWithEmpty statement))))
+        (^[int] List/.remove (.getExprents (TryWithResourcesProcessor/closingBlock statement)) 0)))
+
+  (method ^:private ^:static closingBlock ^Statement [^Statement stat]
+    (let [^Statement block (if (instance? BasicBlockStatement stat)
+                               stat
+                               ^Statement (.getBasichead stat))]
+      (when (and (and (some? block) (some? (.getExprents block)))
+                 (not (.isEmpty (.getExprents block))))
+        block)))
+
+  (method ^:private ^:static findExitpoints ^{:tag (Set Statement)} [^Statement stat]
+    (let [^{:tag (Set StatEdge)} edges (^:diamond LinkedHashSet.)]
+      (TryWithResourcesProcessor/findEdgesLeaving (.getFirst stat) stat edges)
+      (cast Set
+            (.collect (.map (.stream edges)
+                            (method-ref Function ^Statement [StatEdge] StatEdge/.getDestination))
+                      (Collectors/toSet)))))
+
+  (method ^:public ^:static findEdgesLeaving ^void [^Statement curr ^Statement check
+                                                    ^{:tag (Set StatEdge)} edges]
+    (TryWithResourcesProcessor/findEdgesLeaving curr check edges false))
+
+  (method ^:public ^:static findEdgesLeaving ^void [^Statement curr ^Statement check
+                                                    ^{:tag (Set StatEdge)} edges ^boolean allowExit]
+    (TryWithResourcesProcessor/findEdgesLeaving curr check edges allowExit (^:diamond HashMap.)))
+
+  (method ^:private ^:static findEdgesLeaving ^void [^Statement curr ^Statement check
+                                                     ^{:tag (Set StatEdge)} edges ^boolean allowExit
+                                                     ^{:tag (Map Statement (Set Statement))} found]
+    (for-each [^StatEdge edge (.getAllSuccessorEdges curr)]
+      (when (and (and (not (.containsStatement check (.getDestination edge)))
+                      (or allowExit (not (instance? DummyExitStatement (.getDestination edge)))))
+                 (or (.-explicit edge)
+                     (.allMatch (.stream (.entrySet found))
+                                (lambda Predicate ^boolean [^Map$Entry e]
+                                  (or (not (.containsStatement (cast Statement (.getKey e)) curr))
+                                      (not (.contains
+                                             (cast Set (.getValue e))
+                                             (.getDestination edge))))))))
+        (.add edges edge)
+        (.add (cast Set
+                    (.computeIfAbsent
+                      found
+                      curr
+                      (lambda Function ^Set [^Statement statx] (^:diamond HashSet.))))
+              (.getDestination edge))))
+    (for-each [^Statement stat (.getStats curr)]
+      (TryWithResourcesProcessor/findEdgesLeaving stat check edges allowExit found)))
+
+  (method ^:private ^:static unwrapNegations ^FunctionExprent [^:mutable ^FunctionExprent func]
+    (let [^:mutable ^Exprent expr nil]
+      (while (identical? (.getFuncType func) FunctionExprent$FunctionType/BOOL_NOT)
+        (set! expr (cast Exprent (.get (.getLstOperands func) 0)))
+        (if (instance? FunctionExprent expr) (set! func (cast FunctionExprent expr)) (break)))
+      func))
+
+  (method ^:private ^:static isFinalField ^boolean [^FieldExprent field]
+    (let [cls (.getClass (DecompilerContext/getStructContext) (.getClassname field))
+          ^StructField fd (when (some? cls)
+                            (.getField cls
+                                       (.getName field)
+                                       (.-descriptorString (.getDescriptor field))))]
+      (and (some? fd) (.hasModifier fd 16))))
+
+  (method ^:private ^:static findResourceDef ^AssignmentExprent [^VarExprent var
+                                                                 ^Statement prevStatement]
+    (for-each [^Exprent exp (.getExprents prevStatement)]
+      (when-instance [^AssignmentExprent ass exp]
+        (when (instance? VarExprent (.getLeft ass))
+          (let [left (cast VarExprent (.getLeft ass))]
+            (when (.equals (.getVarVersionPair left) (.getVarVersionPair var)) (return ass))))))
+    nil)
+
+  (method ^:private ^:static recordCloseOwner ^void [^InvocationExprent close]
+    (when-instance [^VarExprent var (.getInstance close)]
+      (when (some? (.getProcessor var))
+        (when-not (.hasLVT (.getProcessor var))
+          (let [slot (.getVarOriginalIndex (.getProcessor var) (.getIndex var))]
+            (when (some? slot) (.setCloseOwner (.getProcessor var) slot (.getClassname close))))))))
+
+  (method ^:private ^:static isCloseable ^boolean [^Exprent exp]
+    (if-instance [^InvocationExprent invocExp exp]
+      (if (.equals (.getName invocExp) "close")
+          (if (.equals (.getStringDescriptor invocExp) "()V")
+              (if (some? (.getInstance invocExp))
+                  (if (instance? VarExprent (.getInstance invocExp))
+                      (.instanceOf (DecompilerContext/getStructContext)
+                                   (.getClassname invocExp)
+                                   "java/lang/AutoCloseable")
+                      false)
+                  false)
+              false)
+          false)
+      false))
+
+  (method ^:private ^:static fixResourceAssignment ^void [^AssignmentExprent ass
+                                                          ^Statement statement]
+    (when (some? (.getExprents statement))
+      (for-each [^Exprent exp (.getExprents statement)]
+        (when-instance [^AssignmentExprent toRemove exp]
+          (when (.equals (.getLeft ass) (.getLeft toRemove))
+            (when-not (.equals (.getExprType (.getRight toRemove)) VarType/VARTYPE_NULL)
+              (.setRight ass (.getRight toRemove))
+              (.remove (.getExprents statement) toRemove)
+              (break)))))))
+
+  (method ^:private ^:static removeRedundantThrow ^boolean [^BasicBlockStatement initBlock
+                                                            ^CatchStatement catchStat]
+    (when (> (.size (.getStats catchStat)) 1)
+      (let [^:mutable removed false
+            ^:mutable ^Statement temp nil]
+        (loop [^int i 1]
+          (when (< i (.size (.getStats catchStat)))
+            (set! temp (cast Statement (.get (.getStats catchStat) i)))
+            (if (and (and (and (and (instance? BasicBlockStatement temp)
+                                    (some? (.getExprents temp)))
+                               (>= (.size (.getExprents temp)) 2))
+                          (.equals (.-value (.getVarType
+                                              (cast
+                                                VarExprent
+                                                (.get
+                                                  (.getVars catchStat)
+                                                  (unchecked-subtract-int i 1)))))
+                                   "java/lang/Throwable"))
+                     (instance? ExitExprent
+                                (.get (.getExprents temp)
+                                      (unchecked-subtract-int (.size (.getExprents temp)) 1))))
+                (let [exitExprent (cast ExitExprent
+                                        (.get
+                                          (.getExprents temp)
+                                          (unchecked-subtract-int (.size (.getExprents temp)) 1)))]
+                  (if (and (identical? (.getExitType exitExprent) ExitExprent$Type/THROW)
+                           (.equals (.getValue exitExprent)
+                                    (.get (.getVars catchStat) (unchecked-subtract-int i 1))))
+                      (do
+                        (.remove (.getExctStrings catchStat) (unchecked-subtract-int i 1))
+                        (.remove (.getVars catchStat) (unchecked-subtract-int i 1))
+                        (.remove (.getStats catchStat) i)
+                        (for-each [^StatEdge edge (.getAllSuccessorEdges temp)]
+                          (.removeSuccessor (.getSource edge) edge))
+                        (set! removed true))
+                      (recur (unchecked-inc-int i))))
+                (recur (unchecked-inc-int i)))))
+        (when (and removed
+                   (instance? AssignmentExprent
+                              (.get (.getExprents temp)
+                                    (unchecked-subtract-int (.size (.getExprents temp)) 2))))
+          (let [assignmentExp (cast AssignmentExprent
+                                    (.get (.getExprents temp)
+                                          (unchecked-subtract-int (.size (.getExprents temp)) 2)))]
+            (when (.equals (.-value (.getExprType (.getLeft assignmentExp))) "java/lang/Throwable")
+              (for-each [^Exprent exprent (.getExprents initBlock)]
+                (when-instance [^AssignmentExprent toRemove exprent]
+                  (when (.equals (.getLeft toRemove) (.getLeft assignmentExp))
+                    (.remove (.getExprents initBlock) toRemove)
+                    (return true)))))))))
+    false))

@@ -1,0 +1,250 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/PPandMMHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.code FullInstructionSequence)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ConstExprent
+                                             Exprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectEdge
+                                             DirectEdgeType
+                                             DirectGraph
+                                             DirectGraph$ExprentIterator
+                                             DirectNode
+                                             FlattenStatementsHelper)
+        '(decompiler.modules.decompiler.stats IfStatement RootStatement Statement)
+        '(decompiler.modules.decompiler.vars VarProcessor VarVersionPair)
+        '(java.util Deque HashSet LinkedList List))
+
+(defclass ^:public PPandMMHelper
+  (field ^:private ^boolean exprentReplaced)
+
+  (field ^:private ^VarProcessor varProc)
+
+  (field ^:private ^DirectGraph dgraph)
+
+  (constructor ^:public [this ^VarProcessor varProc]
+    (set! (.-varProc this) varProc))
+
+  (method ^:public findPPandMM ^boolean [this ^RootStatement root]
+    (let [flatthelper (FlattenStatementsHelper.)]
+      (set! (.-dgraph this) (.buildDirectGraph flatthelper root))
+      (let [^{:tag (LinkedList DirectNode)} stack (^:diamond LinkedList.)]
+        (.add stack (.-first (.-dgraph this)))
+        (let [^{:tag (HashSet DirectNode)} setVisited (^:diamond HashSet.)
+              ^:mutable res false]
+          (while (not (.isEmpty stack))
+            (let [node (cast DirectNode (.removeFirst stack))]
+              (when-not (.contains setVisited node)
+                (.add setVisited node)
+                (set! res
+                      (let [a-1 res b-2 (.processExprentList this (.-exprents node))] (or a-1 b-2)))
+                (for-each [^DirectEdge suc (.getSuccessors node DirectEdgeType/REGULAR)]
+                  (.add stack (.getDestination suc))))))
+          res))))
+
+  (method ^:private processExprentList ^boolean [this ^{:tag (List Exprent)} lst]
+    (let [^:mutable result false]
+      (let [^:mutable ^int i 0]
+        (while (< i (.size lst))
+          (let [exprent (cast Exprent (.get lst i))]
+            (set! (.-exprentReplaced this) false)
+            (let [retexpr (.processExprentRecursive this exprent)]
+              (when (some? retexpr)
+                (.set lst i retexpr)
+                (set! result true)
+                (set! i (unchecked-dec-int i)))
+              (set! result (let [a-3 result b-4 (.-exprentReplaced this)] (or a-3 b-4)))))
+          (set! i (unchecked-inc-int i))))
+      result))
+
+  (method ^:private processExprentRecursive ^Exprent [this ^Exprent exprent]
+    (let [^:mutable replaced true]
+      (while replaced
+        (set! replaced false)
+        (for-each [^Exprent expr (.getAllExprents exprent)]
+          (let [retexpr (.processExprentRecursive this expr)]
+            (when (some? retexpr)
+              (.replaceExprent exprent expr retexpr)
+              (.addBytecodeOffsets retexpr (.-bytecode expr))
+              (set! replaced true)
+              (set! (.-exprentReplaced this) true)
+              (break)))))
+      (when-instance [^AssignmentExprent as exprent]
+        (when (instance? FunctionExprent (.getRight as))
+          (let [^:mutable func (cast FunctionExprent (.getRight as))
+                midlayer (.-castType (.getFuncType func))]
+            (when (some? midlayer)
+              (when-not (instance? FunctionExprent (.get (.getLstOperands func) 0)) (return nil))
+              (set! func (cast FunctionExprent (.get (.getLstOperands func) 0))))
+            (when (or (identical? (.getFuncType func) FunctionExprent$FunctionType/ADD)
+                      (identical? (.getFuncType func) FunctionExprent$FunctionType/SUB))
+              (let [^:mutable econd (cast Exprent (.get (.getLstOperands func) 0))
+                    ^:mutable econst (cast Exprent (.get (.getLstOperands func) 1))]
+                (when (and (and (not (instance? ConstExprent econst))
+                                (instance? ConstExprent econd))
+                           (identical? (.getFuncType func) FunctionExprent$FunctionType/ADD))
+                  (set! econd econst)
+                  (set! econst (cast Exprent (.get (.getLstOperands func) 0))))
+                (when (and (instance? ConstExprent econst)
+                           (.hasValueOne (cast ConstExprent econst)))
+                  (let [left (.getLeft as)
+                        condtype (.getExprType left)]
+                    (when (and (and (.exprsEqual this left econd)
+                                    (or (nil? midlayer) (.equals midlayer condtype)))
+                               (SecondaryFunctionsHelper/compiledInPlace as left econd func econst))
+                      (let [^:mutable kept econd
+                            ^:mutable dropped left]
+                        (when-not (.equals left econd)
+                          (when-instance [^VarExprent leftVar left]
+                            (when (.isParameterSlot (.-varProc this) (.getIndex leftVar))
+                              (when-not (.isParameterSlot
+                                          (.-varProc this)
+                                          (.getIndex (cast VarExprent econd)))
+                                (set! kept (.copy left))
+                                (set! dropped econd)))))
+                        (let [ret (FunctionExprent.
+                                    ^FunctionExprent$FunctionType (if (identical?
+                                                                        (.getFuncType func)
+                                                                        FunctionExprent$FunctionType/ADD)
+                                                                      FunctionExprent$FunctionType/PPI
+                                                                      FunctionExprent$FunctionType/MMI)
+                                    kept
+                                    (.-bytecode func))]
+                          (.setImplicitType ret condtype)
+                          (set! (.-exprentReplaced this) true)
+                          (when-not (.equals left econd)
+                            (.updateVersions this
+                                             (.-dgraph this)
+                                             (VarVersionPair. (cast VarExprent dropped))
+                                             (VarVersionPair. (cast VarExprent kept))))
+                          (return ret)))))))))))
+      nil))
+
+  (method ^:private exprsEqual ^boolean [this ^Exprent e1 ^Exprent e2]
+    (cond
+      (identical? e1 e2) true
+      (or (nil? e1) (nil? e2)) false
+      (instance? VarExprent e1) (.varsEqual this e1 e2)
+      :else (.equals e1 e2)))
+
+  (method ^:private varsEqual ^boolean [this ^Exprent e1 ^Exprent e2]
+    (cond
+      (not (instance? VarExprent e1)) false
+      (not (instance? VarExprent e2)) false
+      :else
+        (let [v1 (cast VarExprent e1)
+              v2 (cast VarExprent e2)]
+          (identical? (.getVarOriginalIndex (.-varProc this) (.getIndex v1))
+                      (.getVarOriginalIndex (.-varProc this) (.getIndex v2))))))
+
+  (method ^:private updateVersions ^void [this ^DirectGraph graph ^:final ^VarVersionPair oldVVP
+                                          ^:final ^VarVersionPair newVVP]
+    (.iterateExprents graph
+                      (anon DirectGraph$ExprentIterator []
+                        (method ^:public processExprent ^int [this ^Exprent exprent]
+                          (let [^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+                            (.add lst exprent)
+                            (for-each [^Exprent expr lst]
+                              (when-instance [^VarExprent var expr]
+                                (when (== (.getIndex var) (.-var oldVVP))
+                                  (when (== (.getVersion var) (.-version oldVVP))
+                                    (.setIndex var (.-var newVVP))
+                                    (.setVersion var (.-version newVVP))))))
+                            0)))))
+
+  (method ^:public ^:static inlinePPIandMMIIf ^boolean [^RootStatement stat]
+    (let [res (PPandMMHelper/inlinePPIandMMIIfRec stat)]
+      (when res (SequenceHelper/condenseSequences stat))
+      res))
+
+  (method ^:private ^:static inlinePPIandMMIIfRec ^boolean [^Statement stat]
+    (let [^:mutable res false]
+      (for-each [^Statement st (.getStats stat)]
+        (set! res (let [a-5 res b-6 (PPandMMHelper/inlinePPIandMMIIfRec st)] (or a-5 b-6))))
+      (when (and (some? (.getExprents stat)) (not (.isEmpty (.getExprents stat))))
+        (let [destination (PPandMMHelper/findIfSuccessor stat)]
+          (when (some? destination)
+            (let [expr (cast Exprent
+                             (.get (.getExprents stat)
+                                   (unchecked-subtract-int (.size (.getExprents stat)) 1)))]
+              (when-instance [^FunctionExprent func expr]
+                (when (or (identical? (.getFuncType func) FunctionExprent$FunctionType/PPI)
+                          (identical? (.getFuncType func) FunctionExprent$FunctionType/MMI))
+                  (let [inner (cast Exprent (.get (.getLstOperands func) 0))]
+                    (when (instance? VarExprent inner)
+                      (when-instance [^:mutable ^FunctionExprent ifFunc (.getCondition
+                                                                          (.getHeadexprent
+                                                                            destination))]
+                        (while (identical? (.getFuncType ifFunc)
+                                           FunctionExprent$FunctionType/BOOL_NOT)
+                          (let [innerFunc (cast Exprent (.get (.getLstOperands ifFunc) 0))]
+                            (when-not (instance? FunctionExprent innerFunc) (break))
+                            (set! ifFunc (cast FunctionExprent innerFunc))))
+                        (let [^:mutable found false
+                              ^:mutable ^VarExprent old nil]
+                          (for-each [^Exprent ex (.getAllExprents ifFunc true)]
+                            (if-instance [^VarExprent var ex]
+                              (when (== (.getIndex var) (.getIndex (cast VarExprent inner)))
+                                (when found (return false))
+                                (set! old var)
+                                (set! found true))
+                              (when-instance [^FunctionExprent funcEx ex]
+                                (when (or (identical?
+                                            (.getFuncType funcEx)
+                                            FunctionExprent$FunctionType/BOOLEAN_AND)
+                                          (identical?
+                                            (.getFuncType funcEx)
+                                            FunctionExprent$FunctionType/BOOLEAN_OR))
+                                  (return false)))))
+                          (when (and (and found
+                                          (SimplifyExprentsHelper/steppedAtUsage expr ifFunc old))
+                                     (PPandMMHelper/adjacentToUsage expr old))
+                            (let [^{:tag (Deque Exprent)} stack (^:diamond LinkedList.)]
+                              (.push stack ifFunc)
+                              (while (not (.isEmpty stack))
+                                (let [exprent (cast Exprent (.pop stack))]
+                                  (for-each [^Exprent ex (.getAllExprents exprent)]
+                                    (when (identical? ex old)
+                                      (.replaceExprent exprent old expr)
+                                      (.addBytecodeOffsets expr (.-bytecode old))
+                                      (.clear stack)
+                                      (break))
+                                    (.push stack ex))))
+                              (.remove (.getExprents stat) expr)
+                              (set! res true)
+                              (.setHasPPMM destination true)))))))))))))
+      res))
+
+  (method ^:private ^:static adjacentToUsage ^boolean [^Exprent step ^VarExprent usage]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (or (or (or (or (nil? seq) (nil? (.-bytecode step))) (.isEmpty (.-bytecode step)))
+                  (nil? (.-bytecode usage)))
+              (.isEmpty (.-bytecode usage)))
+          true
+          (let [^:mutable ^Integer stepped nil]
+            (loop [^int offset (unchecked-subtract-int (.length (.-bytecode step)) 1)]
+              (when (and (>= offset 0) (nil? stepped))
+                (set! stepped (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset))))
+                (recur (.previousSetBit (.-bytecode step) (unchecked-subtract-int offset 1)))))
+            (let [^:mutable ^Integer read nil]
+              (loop [^int offset (.nextSetBit (.-bytecode usage) 0)]
+                (when (and (>= offset 0) (nil? read))
+                  (set! read (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset))))
+                  (recur (.nextSetBit (.-bytecode usage) (unchecked-add-int offset 1)))))
+              (if (or (nil? stepped) (nil? read))
+                  true
+                  (let [opcode (.-opcode (.getInstr seq read))]
+                    (and (and (== (unchecked-add-int stepped 1) read) (>= opcode 21))
+                         (<= opcode 45)))))))))
+
+  (method ^:private ^:static findIfSuccessor ^IfStatement [^Statement stat]
+    (when (and (instance? IfStatement (.getParent stat))
+               (identical? (.getFirst (.getParent stat)) stat))
+      (cast IfStatement (.getParent stat)))))

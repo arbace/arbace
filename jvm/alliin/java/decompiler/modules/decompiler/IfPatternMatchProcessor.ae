@@ -1,0 +1,1175 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/IfPatternMatchProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.code FullInstructionSequence JumpInstruction)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ConstExprent
+                                             ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             Exprent$Type
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             InvocationExprent
+                                             NewExprent
+                                             PatternExprent
+                                             PatternExprent$PatternData$RecordPatternData
+                                             VarExprent)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              CatchAllStatement
+                                              CatchStatement
+                                              IfStatement
+                                              RootStatement
+                                              SequenceStatement
+                                              Statement)
+        '(decompiler.modules.decompiler.vars VarVersionPair)
+        '(decompiler.struct StructClass StructRecordComponent)
+        '(decompiler.struct.attr StructLocalVariableTableAttribute
+                                 StructLocalVariableTableAttribute$LocalVariable)
+        '(decompiler.struct.gen CodeType VarType)
+        '(decompiler.struct.gen.generics GenericType)
+        '(java.util ArrayDeque
+                    ArrayList
+                    BitSet
+                    Collection
+                    Deque
+                    HashMap
+                    HashSet
+                    LinkedHashMap
+                    List
+                    Map
+                    Map$Entry
+                    Set)
+        '(java.util.function Consumer Function Predicate))
+
+(defclass ^:public ^:final IfPatternMatchProcessor
+  (method ^:public ^:static matchInstanceof ^boolean [^RootStatement root]
+    (let [res (IfPatternMatchProcessor/matchInstanceofRec root root)]
+      (when res
+        (ValidationHelper/validateStatement root)
+        (SequenceHelper/condenseSequences root)
+        (if (IfHelper/mergeAllIfs root)
+            (IfPatternMatchProcessor/improvePatternTypes root)
+            (SequenceHelper/condenseSequences root)))
+      res))
+
+  (method ^:private ^:static matchInstanceofRec ^boolean [^Statement statement ^RootStatement root]
+    (let [^:mutable res false]
+      (for-each [^Statement stat (.getStats statement)]
+        (when (IfPatternMatchProcessor/matchInstanceofRec stat root) (set! res true)))
+      (when (instance? IfStatement statement)
+        (set! res
+              (let [a-1 res
+                    b-2 (IfPatternMatchProcessor/handleIf (cast IfStatement statement) root)]
+                (or a-1 b-2))))
+      res))
+
+  (method ^:private ^:static handleIf ^boolean [^IfStatement statement ^RootStatement root]
+    (let [condition (.getCondition (.getHeadexprent statement))
+          lastIfTrue (IfPatternMatchProcessor/getLastExprentWhen condition true true)
+          lastIfFalse (IfPatternMatchProcessor/getLastExprentWhen condition false true)
+          ^:mutable updated false
+          ifBranch (.getDestination (.getIfEdge statement))]
+      (when (and (some? lastIfTrue)
+                 (IfPatternMatchProcessor/checkBranch lastIfTrue statement ifBranch nil root))
+        (set! updated true)
+        (.fixIfInvariantEmptyIfBranch statement))
+      (when (and (not updated) (some? lastIfFalse))
+        (if (nil? (.getElseEdge statement))
+            (let [^{:tag (List StatEdge)} allSuc (.getAllSuccessorEdges statement)]
+              (when (and (== (.size allSuc) 1)
+                         (IfPatternMatchProcessor/checkBranch
+                           lastIfFalse
+                           statement
+                           (.getDestination (cast StatEdge (.get allSuc 0)))
+                           ifBranch
+                           root))
+                (set! updated true)))
+            (when (IfPatternMatchProcessor/checkBranch
+                    lastIfFalse
+                    statement
+                    (.getDestination (.getElseEdge statement))
+                    ifBranch
+                    root)
+              (set! updated true)
+              (.fixIfInvariantEmptyElseBranch statement))))
+      updated))
+
+  (method ^:private ^:static isCompilerTemp ^boolean [^VarExprent var ^Exprent binding
+                                                      ^RootStatement root]
+    (arbace.core/cond (some? (.getLVT var))
+                      (>= (.indexOf (.getName (.getLVT var)) 36) 0)
+                      (or (nil? root) (some? (.getLocalVariableAttr (.-mt root))))
+                      true
+                      :else
+                      (if-instance [^VarExprent bound binding]
+                        (> (IfPatternMatchProcessor/temporarySlot var)
+                           (IfPatternMatchProcessor/temporarySlot bound))
+                        false)))
+
+  (method ^:private ^:static temporarySlot ^int [^VarExprent var]
+    (let [^Integer slot (when (some? (.getProcessor var))
+                          (.getVarOriginalIndex (.getProcessor var) (.getIndex var)))]
+      (if (nil? slot) (.getIndex var) (.intValue slot))))
+
+  (method ^:private ^:static scopeOutlivesExit ^boolean [^Exprent binding ^RootStatement root
+                                                         ^Statement branch]
+    (if-instance [^VarExprent var binding]
+      (arbace.core/cond
+        (nil? (.getLVT var))
+        true
+        (nil? root)
+        true
+        :else
+        (let [seq (.getInstructionSequence (.-mt root))]
+          (if (nil? seq)
+              true
+              (let [bits (BitSet.)]
+                (.getOffset branch bits)
+                (if (.isEmpty bits)
+                    true
+                    (let [index (cast Integer
+                                      (.get (.offsetToIndex seq)
+                                            (Integer/valueOf (.nextSetBit bits 0))))]
+                      (if (or (nil? index) (== index 0))
+                          true
+                          (let [guard (.getInstr seq (unchecked-subtract-int index 1))]
+                            (if-instance [^JumpInstruction jump guard]
+                              (arbace.core/cond
+                                (== (.-opcode guard) 167)
+                                true
+                                (== (.-opcode guard) 200)
+                                true
+                                :else
+                                (let [at (cast Integer
+                                               (.get
+                                                 (.offsetToIndex seq)
+                                                 (Integer/valueOf (.getEnd (.getLVT var)))))]
+                                  (if (or (nil? at) (>= (unchecked-add-int at 1) (.length seq)))
+                                      true
+                                      (let [exit (.getInstr seq at)]
+                                        (or
+                                          (or (or
+                                                (< (.getStart (.getLVT var)) (.nextSetBit bits 0))
+                                                (> (.getEnd (.getLVT var)) (.length bits)))
+                                              (and
+                                                (not (== (.-opcode exit) 167))
+                                                (not (== (.-opcode exit) 200))))
+                                          (not (==
+                                                 (.-startOffset
+                                                   (.getInstr seq (unchecked-add-int at 1)))
+                                                 (.-startOffset
+                                                   (.getInstr seq (.-destination jump))))))))))
+                              true)))))))))
+      true))
+
+  (method ^:private ^:static ownsSlot ^boolean [^Exprent binding ^RootStatement root
+                                                ^IfStatement statement ^Statement branch]
+    (if-instance [^VarExprent var binding]
+      (if (nil? (.getLVT var))
+          true
+          (arbace.core/cond
+            (nil? root)
+            true
+            (IfHelper/exitsAlways branch)
+            true
+            :else
+            (let [attr (.getLocalVariableAttr (.-mt root))
+                  range (.getStartEndRange statement)]
+              (if (or (nil? attr) (nil? range))
+                  true
+                  (let [lvt (.getLVT var)]
+                    (if (IfPatternMatchProcessor/slotHeldAbove attr lvt)
+                        false
+                        (.noneMatch
+                          (.matchingVars attr (.-var (.getVersion lvt)))
+                          (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable v]
+                            (and (and (not (.equals (.getName v) (.getName lvt)))
+                                      (>= (.getStart v) (.getEnd lvt)))
+                                 (< (.getStart v) (.-end range)))))))))))
+      true))
+
+  (method ^:private ^:static storedBefore ^boolean [^IfStatement statement ^Exprent binding]
+    (if-instance [^VarExprent var binding]
+      (let [before (.getBasichead statement)]
+        (if (or (nil? before) (nil? (.getExprents before)))
+            false
+            (let [slot (IfPatternMatchProcessor/temporarySlot var)]
+              (for-each [^Exprent expr (.getExprents before)]
+                (when-instance [^AssignmentExprent assign expr]
+                  (when-instance [^VarExprent stored (.getLeft assign)]
+                    (when (== (IfPatternMatchProcessor/temporarySlot stored) slot) (return true)))))
+              false)))
+      false))
+
+  (method ^:private ^:static declaredBefore ^boolean [^IfStatement statement ^Exprent binding
+                                                      ^RootStatement root]
+    (if-instance [^VarExprent var binding]
+      (if (nil? root)
+          false
+          (let [attr (.getLocalVariableAttr (.-mt root))]
+            (if (or (or (nil? attr) (nil? (.-bytecode var))) (.isEmpty (.-bytecode var)))
+                false
+                (let [head (BitSet.)]
+                  (.getBytecodeRange (.getHeadexprent statement) head)
+                  (if (.isEmpty head)
+                      false
+                      (let [condition (.nextSetBit head 0)]
+                        (.anyMatch
+                          (.matchingVars attr
+                                         (IfPatternMatchProcessor/temporarySlot var)
+                                         (.length (.-bytecode var)))
+                          (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable v]
+                            (<= (.getStart v) condition)))))))))
+      false))
+
+  (method ^:private ^:static slotHeldAbove ^boolean [^StructLocalVariableTableAttribute attr
+                                                     ^StructLocalVariableTableAttribute$LocalVariable lvt]
+    (let [slot (.-var (.getVersion lvt))
+          start (.getStart lvt)
+          end (.getEnd lvt)]
+      (.anyMatch (.getVariables attr)
+                 (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable v]
+                   (and (and (> (.-var (.getVersion v)) slot) (< (.getStart v) start))
+                        (> (.getEnd v) end))))))
+
+  (method ^:private ^:static foldedSource ^Exprent [^IfStatement statement ^Exprent source
+                                                    ^Exprent right ^Exprent binding
+                                                    ^RootStatement root]
+    (let [before (.getBasichead statement)]
+      (when (and (some? (.getExprents before)) (not (.isEmpty (.getExprents before))))
+        (let [last (cast Exprent
+                         (.get (.getExprents before)
+                               (unchecked-subtract-int (.size (.getExprents before)) 1)))]
+          (when-instance [^AssignmentExprent assign last]
+            (when-instance [^VarExprent checked source]
+              (when-instance [^VarExprent stored (.getLeft assign)]
+                (let [value (.getRight assign)
+                      ^Exprent consumed (if-instance [^FunctionExprent cast right]
+                                          (if (identical?
+                                                (.getFuncType cast)
+                                                FunctionExprent$FunctionType/CAST)
+                                              (cast Exprent (.get (.getLstOperands cast) 0))
+                                              right)
+                                          right)]
+                  (when (and (and (or (not (instance? FunctionExprent value))
+                                      (not (identical?
+                                             (.getFuncType (cast FunctionExprent value))
+                                             FunctionExprent$FunctionType/CAST)))
+                                  (.equals checked stored))
+                             (IfPatternMatchProcessor/isCompilerTemp stored binding root))
+                    (if-instance [^VarExprent consumedVar consumed]
+                      (when-not (.isVarReferenced
+                                  checked
+                                  root
+                                  (new VarExprent/1 [stored consumedVar]))
+                        (return value))
+                      (return value)))))))))
+      nil))
+
+  (method ^:private ^:static duplicatedSource ^boolean [^Exprent source ^Exprent folded]
+    (and (nil? folded) (not (if-instance [^VarExprent var source] (not (.isStack var)) false))))
+
+  (method ^:private ^:static bindingPrecedes ^boolean [^Exprent assignment ^Statement other]
+    (if (nil? other)
+        true
+        (let [range (BitSet.)]
+          (.getBytecodeRange assignment range)
+          (let [start (.nextSetBit range 0)
+                otherStart (.-start (.getStartEndRange other))]
+            (or (or (< start 0) (< otherStart 0)) (< start otherStart))))))
+
+  (method ^:private ^:static bindingAdjoinsCondition ^boolean [^IfStatement statement
+                                                               ^Exprent assignment]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))
+          head (BitSet.)]
+      (.getBytecodeRange (.getHeadexprent statement) head)
+      (let [range (BitSet.)]
+        (.getBytecodeRange assignment range)
+        (let [start (.nextSetBit range 0)
+              end (.length head)]
+          (if (or (or (or (nil? seq) (< start 0)) (<= end 0)) (<= start end))
+              true
+              (do
+                (loop [^int i 0]
+                  (when (< i (.length seq))
+                    (let [instr (.getInstr seq i)]
+                      (if (and (and (>= (.-startOffset instr) end) (< (.-startOffset instr) start))
+                               (not (instance? JumpInstruction instr)))
+                          (return false)
+                          (recur (unchecked-inc-int i))))))
+                true))))))
+
+  (method ^:private ^:static checkBranch ^boolean [^Exprent exprent ^IfStatement statement
+                                                   ^Statement branch ^Statement other
+                                                   ^RootStatement root]
+    (if (and (instance? FunctionExprent exprent) (== (.size (.getAllPredecessorEdges branch)) 1))
+        (let [iof (cast FunctionExprent exprent)]
+          (if (and (identical? (.getFuncType iof) FunctionExprent$FunctionType/INSTANCEOF)
+                   (== (.size (.getLstOperands iof)) 2))
+              (let [source (cast Exprent (.get (.getLstOperands iof) 0))]
+                (if (== (bit-and-int (.getExprentUse source) 1) 0)
+                    false
+                    (let [target (cast Exprent (.get (.getLstOperands iof) 1))
+                          ^Statement head (.getBasichead branch)]
+                      (if (or (or (nil? (.getExprents head)) (.isEmpty (.getExprents head)))
+                              (IfPatternMatchProcessor/insideTry head branch))
+                          false
+                          (let [first (cast Exprent (.get (.getExprents head) 0))]
+                            (if (not (instance? AssignmentExprent first))
+                                false
+                                (let [^:mutable left (cast Exprent (.get (.getAllExprents first) 0))
+                                      ^:mutable right (cast
+                                                        Exprent
+                                                        (.get (.getAllExprents first) 1))
+                                      binding (cast Exprent (.get (.getAllExprents first) 0))
+                                      folded (IfPatternMatchProcessor/foldedSource
+                                               statement
+                                               source
+                                               right
+                                               binding
+                                               root)
+                                      sourceType (.getInferredExprType
+                                                   (if (nil? folded) source folded)
+                                                   nil)
+                                      ^:mutable result (and
+                                                         (and
+                                                           (and
+                                                             (and
+                                                               (and
+                                                                 (and
+                                                                   (and
+                                                                     (not
+                                                                       (IfPatternMatchProcessor/duplicatedSource
+                                                                         source
+                                                                         folded))
+                                                                     (not
+                                                                       (IfPatternMatchProcessor/storedBefore
+                                                                         statement
+                                                                         left)))
+                                                                   (not
+                                                                     (IfPatternMatchProcessor/declaredBefore
+                                                                       statement
+                                                                       left
+                                                                       root)))
+                                                                 (IfPatternMatchProcessor/bindingPrecedes
+                                                                   first
+                                                                   other))
+                                                               (or
+                                                                 (some? other)
+                                                                 (IfPatternMatchProcessor/bindingAdjoinsCondition
+                                                                   statement
+                                                                   first)))
+                                                             (or
+                                                               (some? other)
+                                                               (IfPatternMatchProcessor/ownsSlot
+                                                                 left
+                                                                 root
+                                                                 statement
+                                                                 branch)))
+                                                           (IfPatternMatchProcessor/scopeOutlivesExit
+                                                             left
+                                                             root
+                                                             branch))
+                                                         (IfPatternMatchProcessor/findPatternMatchingInstanceof
+                                                           left
+                                                           right
+                                                           source
+                                                           sourceType
+                                                           target
+                                                           branch
+                                                           iof
+                                                           head))]
+                                  (when (and (some? (.getExprents head))
+                                             (not (.isEmpty (.getExprents head))))
+                                    (when-instance [^AssignmentExprent assignment (.get
+                                                                                    (.getExprents
+                                                                                      head)
+                                                                                    0)]
+                                      (set! left
+                                            (cast Exprent (.get (.getAllExprents assignment) 0)))
+                                      (set! right
+                                            (cast Exprent (.get (.getAllExprents assignment) 1)))
+                                      (when-not (instance? FunctionExprent right)
+                                        (set!
+                                          result
+                                          (let [a-3 result
+                                                b-4
+                                                  (IfPatternMatchProcessor/identifyIfRecordPatternMatch
+                                                    statement
+                                                    branch
+                                                    iof
+                                                    assignment)]
+                                            (or a-3 b-4))))))
+                                  (when result
+                                    (.setPatternMatched statement true)
+                                    (let [before (.getBasichead statement)]
+                                      (when (and
+                                              (some? (.getExprents before))
+                                              (> (.size (.getExprents before)) 0))
+                                        (let [last (cast
+                                                     Exprent
+                                                     (.get
+                                                       (.getExprents before)
+                                                       (unchecked-subtract-int
+                                                         (.size (.getExprents before))
+                                                         1)))]
+                                          (when-instance [^AssignmentExprent assign last]
+                                            (when-instance [^VarExprent checked source]
+                                              (let [stored (.getLeft assign)
+                                                    method (.getRight assign)]
+                                                (when (and
+                                                        (and
+                                                          (and
+                                                            (or
+                                                              (not
+                                                                (instance? FunctionExprent method))
+                                                              (not
+                                                                (identical?
+                                                                  (.getFuncType
+                                                                    (cast FunctionExprent method))
+                                                                  FunctionExprent$FunctionType/CAST)))
+                                                            (.equals checked stored))
+                                                          (IfPatternMatchProcessor/isCompilerTemp
+                                                            (cast VarExprent stored)
+                                                            binding
+                                                            root))
+                                                        (not
+                                                          (.isVarReferenced
+                                                            checked
+                                                            root
+                                                            (new
+                                                              VarExprent/1
+                                                              [(cast VarExprent stored)]))))
+                                                  (.set (.getLstOperands iof) 0 (.getRight assign))
+                                                  (.remove
+                                                    (.getExprents before)
+                                                    (unchecked-subtract-int
+                                                      (.size (.getExprents before))
+                                                      1))))))))))
+                                  result)))))))
+              false))
+        false))
+
+  (method ^:private ^:static findPatternMatchingInstanceof ^boolean [^Exprent left ^Exprent right
+                                                                     ^Exprent source
+                                                                     ^VarType sourceType
+                                                                     ^Exprent target
+                                                                     ^Statement branch
+                                                                     ^FunctionExprent iof
+                                                                     ^Statement head]
+    (let [^:mutable ^Exprent casted nil]
+      (if-instance [^FunctionExprent function right]
+        (if (identical? (.getFuncType function) FunctionExprent$FunctionType/CAST)
+            (set! casted (cast Exprent (.get (.getLstOperands function) 0)))
+            (if-instance [^VarExprent variable right] (set! casted variable) (return false)))
+        (if-instance [^VarExprent variable right] (set! casted variable) (return false)))
+      (arbace.core/cond
+        (not (.equals source casted))
+        false
+        (and (instance? VarExprent left) (.equals (.getExprType target) (.getExprType left)))
+        (let [^{:tag (List VarVersionPair)} vvs (^:diamond ArrayList.)]
+          (IfPatternMatchProcessor/findVarsInPredecessors vvs branch)
+          (let [var (.getVarVersionPair (cast VarExprent left))]
+            (for-each [^VarVersionPair vv vvs] (when (== (.-var var) (.-var vv)) (return false)))
+            (if (IfPatternMatchProcessor/isVarUsedOutside
+                  (cast VarExprent left)
+                  (IfPatternMatchProcessor/bindingScope branch))
+                false
+                (let [storeType (.getInferredExprType left nil)]
+                  (if (and (and (.isGeneric storeType)
+                                (not (IfPatternMatchProcessor/unboundedArguments
+                                       (cast GenericType storeType))))
+                           (or (or (not (.isGeneric sourceType))
+                                   (not (.instanceOf
+                                          (DecompilerContext/getStructContext)
+                                          (.-value storeType)
+                                          (.-value sourceType))))
+                               (not (IfPatternMatchProcessor/safePattern
+                                      (cast GenericType storeType)
+                                      (cast GenericType sourceType)))))
+                      false
+                      (do
+                        (.add (.getLstOperands iof) 2 left)
+                        (^[int] List/.remove (.getExprents head) 0)
+                        (when (.isGeneric storeType)
+                          (.set (.getLstOperands iof)
+                                1
+                                (ConstExprent. storeType
+                                               nil
+                                               (.-bytecode
+                                                 (cast Exprent (.get (.getLstOperands iof) 1))))))
+                        true))))))
+        :else
+        false)))
+
+  (method ^:public ^:static determinedPatternType ^VarType [^VarType storeType
+                                                            ^GenericType sourceType]
+    (let [cls (.getClass (DecompilerContext/getStructContext) (.-value storeType))]
+      (when-not (or (or (or (nil? cls) (nil? (.getSignature cls)))
+                        (.isEmpty (.-fparameters (.getSignature cls))))
+                    (not (.instanceOf (DecompilerContext/getStructContext)
+                                      (.-value storeType)
+                                      (.-value sourceType))))
+        (let [own (.-genericType (.getSignature cls))
+              ^VarType view (if (.equals (.-value storeType) (.-value sourceType))
+                                ^VarType own
+                                (GenericType/getGenericSuperType own sourceType))]
+          (when-instance [^GenericType genView view]
+            (when-not (not (== (.size (.getArguments genView)) (.size (.getArguments sourceType))))
+              (let [^{:tag (Map VarType VarType)} map (^:diamond HashMap.)]
+                (loop [^int i 0]
+                  (when (< i (.size (.getArguments genView)))
+                    (let [have (cast VarType (.get (.getArguments genView) i))
+                          want (cast VarType (.get (.getArguments sourceType) i))]
+                      (if (or (or (nil? have) (not (identical? (.-type have) CodeType/GENVAR)))
+                              (nil? want))
+                          (return nil)
+                          (when-instance [^GenericType genWant want]
+                            (when-not (== (.getWildcard genWant) 4) (return nil))))
+                      (let [previous (cast VarType (.put map have want))]
+                        (if (and (some? previous)
+                                 (not (.equals (.toString previous) (.toString want))))
+                            (return nil)
+                            (recur (unchecked-inc-int i)))))))
+                (for-each [^String fparam (.-fparameters (.getSignature cls))]
+                  (when-not (.containsKey map (GenericType/parse (java-str "T" fparam ";")))
+                    (return nil)))
+                (let [determined (.remap own map)]
+                  (when-instance [^GenericType genDetermined determined]
+                    (when-not (.contains (.getArguments genDetermined) nil) determined))))))))))
+
+  (method ^:private ^:static safePattern ^boolean [^GenericType storeType ^GenericType sourceType]
+    (let [cls (.getClass (DecompilerContext/getStructContext) (.-value storeType))]
+      (if (or (or (nil? cls) (nil? (.getSignature cls)))
+              (not (== (.size (.-fparameters (.getSignature cls)))
+                       (.size (.getArguments storeType)))))
+          false
+          (let [own (.-genericType (.getSignature cls))
+                ^VarType view (if (.equals (.-value storeType) (.-value sourceType))
+                                  ^VarType own
+                                  (GenericType/getGenericSuperType own sourceType))]
+            (if-instance [^GenericType genView view]
+              (if (not (== (.size (.getArguments genView)) (.size (.getArguments sourceType))))
+                  false
+                  (let [^{:tag (Map String VarType)} determined (^:diamond HashMap.)]
+                    (loop [^int i 0]
+                      (when (< i (.size (.getArguments genView)))
+                        (let [have (cast VarType (.get (.getArguments genView) i))
+                              want (cast VarType (.get (.getArguments sourceType) i))]
+                          (if (and (and (and (some? have)
+                                             (identical? (.-type have) CodeType/GENVAR))
+                                        (== (.-arrayDim have) 0))
+                                   (some? want))
+                              (if-instance [^GenericType genWant want]
+                                (if (not (== (.getWildcard genWant) 4))
+                                    (recur (unchecked-inc-int i))
+                                    (do
+                                      (.put determined (.-value have) want)
+                                      (recur (unchecked-inc-int i))))
+                                (do
+                                  (.put determined (.-value have) want)
+                                  (recur (unchecked-inc-int i))))
+                              (recur (unchecked-inc-int i))))))
+                    (loop [^int i 0]
+                      (when (< i (.size (.getArguments storeType)))
+                        (let [argument (cast VarType (.get (.getArguments storeType) i))]
+                          (if (some? argument)
+                              (do
+                                (when-instance [^GenericType genArgument argument]
+                                  (when (== (.getWildcard genArgument) 3)
+                                    (continue (unchecked-inc-int i))))
+                                (let [fixed (cast
+                                              VarType
+                                              (.get
+                                                determined
+                                                (.get (.-fparameters (.getSignature cls)) i)))]
+                                  (if (or (nil? fixed)
+                                          (not (.equals (.toString fixed) (.toString argument))))
+                                      (return false)
+                                      (recur (unchecked-inc-int i)))))
+                              (recur (unchecked-inc-int i))))))
+                    true))
+              false)))))
+
+  (method ^:private ^:static unboundedArguments ^boolean [^GenericType type]
+    (for-each [^VarType argument (.getArguments type)]
+      (when (and (some? argument)
+                 (or (not (.isGeneric argument))
+                     (not (== (.getWildcard (cast GenericType argument)) 3))))
+        (return false)))
+    true)
+
+  (method ^:private ^:static insideTry ^boolean [^Statement head ^Statement branch]
+    (loop [stat head]
+      (when (and (some? stat) (not (identical? stat branch)))
+        (let [parent (.getParent stat)]
+          (if (and (or (instance? CatchStatement parent) (instance? CatchAllStatement parent))
+                   (identical? (.getFirst parent) stat))
+              (return true)
+              (recur (.getParent stat))))))
+    (and (and (or (instance? CatchStatement branch) (instance? CatchAllStatement branch))
+              (some? (.getFirst branch)))
+         (.containsStatement (.getFirst branch) head)))
+
+  (method ^:private ^:static bindingScope ^Statement [^Statement branch]
+    (let [^:mutable scope branch]
+      (loop [parent (.getParent branch)]
+        (when (some? parent)
+          (when-instance [^IfStatement ifStat parent]
+            (when (and (some? (.getIfstat ifStat)) (.containsStatement (.getIfstat ifStat) branch))
+              (return (.getIfstat ifStat)))
+            (if (and (some? (.getElsestat ifStat))
+                     (.containsStatement (.getElsestat ifStat) branch))
+                (return (.getElsestat ifStat))
+                (return scope)))
+          (when-not (instance? SequenceStatement parent) (return scope))
+          (set! scope parent)
+          (recur (.getParent parent))))
+      scope))
+
+  (method ^:private ^:static isVarUsedOutside ^boolean [^VarExprent var ^Statement branch]
+    (IfPatternMatchProcessor/isVarUsedOutside var (.getTopParent branch) branch))
+
+  (method ^:private ^:static isVarUsedOutside ^boolean [^VarExprent var ^Statement stat
+                                                        ^Statement branch]
+    (if (identical? stat branch)
+        false
+        (do
+          (if (nil? (.getExprents stat))
+              (do
+                (for-each [^Statement st (.getStats stat)]
+                  (when (IfPatternMatchProcessor/isVarUsedOutside var st branch) (return true)))
+                (for-each [^Exprent exprent (.getStatExprents stat)]
+                  (when (IfPatternMatchProcessor/containsVar var exprent) (return true))))
+              (for-each [^Exprent exprent (.getExprents stat)]
+                (when (IfPatternMatchProcessor/containsVar var exprent) (return true))))
+          false)))
+
+  (method ^:private ^:static containsVar ^boolean [^VarExprent var ^Exprent exprent]
+    (let [^{:tag (List Exprent)} lst (.getAllExprents exprent true)]
+      (.add lst exprent)
+      (for-each [^Exprent expr lst]
+        (when (and (instance? VarExprent expr)
+                   (== (.getIndex (cast VarExprent expr)) (.getIndex var)))
+          (return true)))
+      false))
+
+  (method ^:private ^:static findVarsInPredecessors ^void [^{:tag (List VarVersionPair)} vvs
+                                                           ^Statement root]
+    (let [^{:tag (Deque Statement)} stack (^:diamond ArrayDeque.)
+          ^{:tag (Set Statement)} seen (^:diamond HashSet.)]
+      (.add stack root)
+      (while (not (.isEmpty stack))
+        (let [st (cast Statement (.pop stack))]
+          (when (.add seen st)
+            (when (or (instance? IfStatement (.getParent st)) (instance? IfStatement st))
+              (.add stack (.getParent st)))
+            (for-each [^StatEdge pred (.getAllPredecessorEdges st)]
+              (let [stat (.getSource pred)]
+                (.add stack stat)
+                (when (and (not (.containsStatement root stat)) (some? (.getExprents stat)))
+                  (for-each [^Exprent exprent (.getExprents stat)]
+                    (when-instance [^AssignmentExprent assignment exprent]
+                      (when (instance? VarExprent (.getLeft assignment))
+                        (.add vvs (.getVarVersionPair (cast VarExprent (.getLeft assignment)))))))))))))))
+
+  (method ^:private ^:static identifyIfRecordPatternMatch ^boolean [^IfStatement stat
+                                                                    ^Statement branch
+                                                                    ^FunctionExprent instOf
+                                                                    ^AssignmentExprent head]
+    (if (not (.hasRecordPatternMatching (.getBytecodeVersion (.-mt (.getTopParent stat)))))
+        false
+        (let [headRight (.getRight head)]
+          (if (not (.equals (if (> (.size (.getLstOperands instOf)) 2)
+                                (cast Exprent (.get (.getLstOperands instOf) 2))
+                                (cast Exprent (.get (.getLstOperands instOf) 0)))
+                            headRight))
+              false
+              (let [type (.getExprType (cast Exprent (.get (.getLstOperands instOf) 1)))
+                    exprent (IfPatternMatchProcessor/identifyRecordPatternMatch
+                              stat
+                              branch
+                              headRight
+                              type
+                              false)]
+                (if (nil? exprent)
+                    false
+                    (do
+                      (if (> (.size (.getLstOperands instOf)) 2)
+                          (.set (.getLstOperands instOf) 2 exprent)
+                          (.add (.getLstOperands instOf) 2 exprent))
+                      (.setPatternMatched stat true)
+                      true)))))))
+
+  (method ^:public ^:static identifyRecordPatternMatch ^PatternExprent [^Statement parent
+                                                                        ^Statement branch
+                                                                        ^Exprent storeVariable
+                                                                        ^VarType type
+                                                                        ^boolean simulate]
+    (let [cl (.getClass (DecompilerContext/getStructContext) (.-value type))]
+      (when-not (or (or (nil? cl) (nil? (.getRecordComponents cl)))
+                    (.isEmpty (.getRecordComponents cl)))
+        (let [^{:tag (Map BasicBlockStatement (List Exprent))} remove (^:diamond HashMap.)
+              ^{:tag (List Statement)} toDestroy (^:diamond ArrayList.)
+              ^{:tag (List StatEdge)} removeEdge (^:diamond ArrayList.)
+              pattern (IfPatternMatchProcessor/getChildPattern
+                        cl
+                        storeVariable
+                        type
+                        branch
+                        1
+                        toDestroy
+                        remove
+                        removeEdge)]
+          (when (some? pattern)
+            (if simulate
+                (.-exp pattern)
+                (do
+                  (when-not (identical? branch (.-stat pattern))
+                    (.replaceStatement parent branch (.-stat pattern))
+                    (.forEach (.getSuccessorEdges (.-stat pattern) 4)
+                              (lambda Consumer ^void [^StatEdge ex] (.changeClosure ex parent))))
+                  (for-each [^Statement st toDestroy] (.replaceWithEmpty st))
+                  (for-each [^{:tag (Map$Entry BasicBlockStatement (List Exprent))} e (.entrySet
+                                                                                        remove)]
+                    (.removeAll (.getExprents (cast BasicBlockStatement (.getKey e)))
+                                (cast Collection (.getValue e))))
+                  (.forEach removeEdge (method-ref Consumer [StatEdge] StatEdge/.remove))
+                  (.-exp pattern))))))))
+
+  (method ^:private ^:static getChildPattern ^PatternData [^StructClass cl ^Exprent storeVariable
+                                                           ^VarType type ^:mutable ^Statement branch
+                                                           ^:mutable ^int stIdx
+                                                           ^{:tag (List Statement)} toDestroy
+                                                           ^{:tag (Map BasicBlockStatement (List Exprent))} remove
+                                                           ^{:tag (List StatEdge)} removeEdge]
+    (when-not (or (nil? cl) (nil? (.getRecordComponents cl)))
+      (let [original branch]
+        (letclass [(^:record PatternStore [^StructRecordComponent component ^StructClass cl
+                                           ^VarType type ^VarExprent store])]
+          (let [^{:tag (List PatternStore)} patternStores (^:diamond ArrayList.)
+                ^{:tag (List StructRecordComponent)} comp (.getRecordComponents cl)
+                ^{:tag (Map StructRecordComponent Exprent)} vars (^:diamond LinkedHashMap.)
+                ^{:tag (Map StructRecordComponent VarType)} bounds (^:diamond HashMap.)]
+            (for-each [^StructRecordComponent c comp]
+              (when (<= (.size (.getStats branch)) stIdx) (return nil))
+              (let [^:mutable next (cast Statement (.get (.getStats branch) stIdx))]
+                (when-not (instance? CatchStatement next) (return nil))
+                (let [catchSt (cast CatchStatement next)]
+                  (when (or (not (== (.size (.getVars catchSt)) 1))
+                            (not (.equals (.-value
+                                            (.getVarType
+                                              (cast VarExprent (.get (.getVars catchSt) 0))))
+                                          "java/lang/Throwable")))
+                    (return nil))
+                  (let [^:mutable ^VarExprent foundVar nil]
+                    (when (and (== (.size (.getStats catchSt)) 2)
+                               (IfPatternMatchProcessor/isStatementMatchThrow
+                                 (cast Statement (.get (.getStats catchSt) 1))))
+                      (let [inner (cast Statement (.get (.getStats catchSt) 0))]
+                        (when (and (instance? BasicBlockStatement inner)
+                                   (== (.size (.getExprents inner)) 1))
+                          (when-instance [^AssignmentExprent assign (.get (.getExprents inner) 0)]
+                            (when-instance [^VarExprent var (.getLeft assign)]
+                              (when (.isStack var)
+                                (when-instance [^InvocationExprent invok (.getRight assign)]
+                                  (when (.equals (.getClassname invok) (.-value type))
+                                    (when (.equals (.getName invok) (.getName c))
+                                      (set! foundVar var))))))))))
+                    (when (nil? foundVar) (return nil))
+                    (.add toDestroy next)
+                    (when (> (.size (.getStats branch)) (set! stIdx (unchecked-inc-int stIdx)))
+                      (set! next (cast Statement (.get (.getStats branch) stIdx)))
+                      (let [^:mutable ok false
+                            head (.getBasichead next)]
+                        (if (< (.size (.getExprents head)) 2)
+                            (when-instance [^IfStatement ifSt next]
+                              (when (== (.-iftype ifSt) 0)
+                                (let [^:mutable found false
+                                      ^:mutable inverted false]
+                                  (if-instance [^FunctionExprent func (.getCondition
+                                                                        (.getHeadexprent ifSt))]
+                                    (let [^:mutable ^FunctionExprent function nil]
+                                      (arbace.core/cond
+                                        (identical?
+                                          (.getFuncType func)
+                                          FunctionExprent$FunctionType/INSTANCEOF)
+                                        (do (set! found true) (set! function func))
+                                        (identical?
+                                          (.getFuncType func)
+                                          FunctionExprent$FunctionType/BOOL_NOT)
+                                        (when-instance [^FunctionExprent inner (.get
+                                                                                 (.getLstOperands
+                                                                                   func)
+                                                                                 0)]
+                                          (when (identical?
+                                                  (.getFuncType inner)
+                                                  FunctionExprent$FunctionType/INSTANCEOF)
+                                            (set! found true)
+                                            (set! inverted true)
+                                            (set! function inner))))
+                                      (when found
+                                        (when (== (.size (.getExprents (.getBasichead branch))) 1)
+                                          (when-instance [^AssignmentExprent assign (.get
+                                                                                      (.getExprents
+                                                                                        (.getBasichead
+                                                                                          branch))
+                                                                                      0)]
+                                            (when (instance? VarExprent (.getLeft assign))
+                                              (when (instance? VarExprent (.getRight assign))
+                                                (.add toDestroy (.getBasichead branch))))))
+                                        (.put bounds
+                                              c
+                                              (IfPatternMatchProcessor/testedType function))
+                                        (let [^Exprent store (if (>
+                                                                   (.size
+                                                                     (.getLstOperands function))
+                                                                   2)
+                                                                 (cast
+                                                                   Exprent
+                                                                   (.get
+                                                                     (.getLstOperands function)
+                                                                     2))
+                                                                 (IfPatternMatchProcessor/unnamedComponent
+                                                                   function))]
+                                          (if-instance [^VarExprent variable store]
+                                            (do
+                                              (.add
+                                                patternStores
+                                                (PatternStore.
+                                                  c
+                                                  (.getClass
+                                                    (DecompilerContext/getStructContext)
+                                                    (.-value (.getExprType variable)))
+                                                  (.getExprType variable)
+                                                  variable))
+                                              (.put vars c variable)
+                                              (set! ok true))
+                                            (when-instance [^PatternExprent pattern store]
+                                              (.put vars c pattern)
+                                              (set! ok true))))))
+                                    (when-instance [^ConstExprent constExp (.getCondition
+                                                                             (.getHeadexprent ifSt))]
+                                      (when (.hasBooleanValue constExp)
+                                        (let [^:mutable ^BasicBlockStatement stat nil
+                                              ^:mutable ^{:tag (List Exprent)} exprents nil]
+                                          (if (== (cast Integer (.getValue constExp)) 1)
+                                              (do
+                                                (set! stat (.getBasichead (.getIfstat ifSt)))
+                                                (set! exprents (.getExprents stat)))
+                                              (when (<
+                                                      (unchecked-add-int stIdx 1)
+                                                      (.size (.getStats branch)))
+                                                (set!
+                                                  stat
+                                                  (.getBasichead
+                                                    (cast
+                                                      Statement
+                                                      (.get
+                                                        (.getStats branch)
+                                                        (unchecked-add-int stIdx 1)))))
+                                                (set! exprents (.getExprents stat))
+                                                (set! inverted true)))
+                                          (when (and (some? stat) (>= (.size exprents) 1))
+                                            (when-instance [^AssignmentExprent assignment (.get
+                                                                                            exprents
+                                                                                            0)]
+                                              (when-instance [^VarExprent store (.getLeft
+                                                                                  assignment)]
+                                                (when (instance? VarExprent (.getRight assignment))
+                                                  (set! found true)
+                                                  (.put vars c store)
+                                                  (set! ok true)
+                                                  (let [^{:tag (List Exprent)} toRemove (cast
+                                                                                          List
+                                                                                          (.computeIfAbsent
+                                                                                            remove
+                                                                                            stat
+                                                                                            (lambda Function ^List [^BasicBlockStatement block]
+                                                                                              (^:diamond ArrayList.))))]
+                                                    (.add toRemove assignment))))))))))
+                                  (when found
+                                    (.add toDestroy ifSt)
+                                    (if inverted
+                                        (set! stIdx (unchecked-inc-int stIdx))
+                                        (do (set! branch (.getIfstat ifSt)) (set! stIdx 0)))))))
+                            (when-instance [^AssignmentExprent assign (.get (.getExprents head) 0)]
+                              (when-instance [^VarExprent exVar (.getLeft assign)]
+                                (when (.equals (.getRight assign) foundVar)
+                                  (when-instance [^AssignmentExprent realAssign (.get
+                                                                                  (.getExprents
+                                                                                    head)
+                                                                                  1)]
+                                    (when-instance [^VarExprent realVar (.getLeft realAssign)]
+                                      (when (.equals exVar (.getRight realAssign))
+                                        (when-not (.isVarReferenced
+                                                    exVar
+                                                    branch
+                                                    (new
+                                                      VarExprent/1
+                                                      [(cast VarExprent (.getRight realAssign))]))
+                                          (.put vars c realVar)
+                                          (set! ok true)
+                                          (let [^:mutable destroyed false]
+                                            (when (== (.size (.getExprents head)) 3)
+                                              (when-instance [^AssignmentExprent nAssign (.get
+                                                                                           (.getExprents
+                                                                                             head)
+                                                                                           2)]
+                                                (when (.equals (.getRight nAssign) storeVariable)
+                                                  (.add toDestroy head)
+                                                  (set! destroyed true)
+                                                  (.forEach
+                                                    (.getSuccessorEdges head 4)
+                                                    (method-ref
+                                                      Consumer
+                                                      [StatEdge]
+                                                      StatEdge/.remove)))))
+                                            (when-not destroyed
+                                              (let [^{:tag (List Exprent)} toRemove (cast
+                                                                                      List
+                                                                                      (.computeIfAbsent
+                                                                                        remove
+                                                                                        head
+                                                                                        (lambda Function ^List [^BasicBlockStatement block]
+                                                                                          (^:diamond ArrayList.))))]
+                                                (.add toRemove assign)
+                                                (.add toRemove realAssign))))))))))))
+                        (when-not ok (.put vars c foundVar))
+                        (set! stIdx (unchecked-inc-int stIdx))))))))
+            (for-each [^Statement st toDestroy]
+              (arbace.core/cond (instance? CatchStatement st)
+                                (do
+                                  (.forEach (.getSuccessorEdges
+                                              (cast Statement (.get (.getStats st) 0))
+                                              4)
+                                            (method-ref Consumer [StatEdge] removeEdge List/.add))
+                                  (.forEach (.getSuccessorEdges
+                                              (cast Statement (.get (.getStats st) 1))
+                                              4)
+                                            (method-ref Consumer [StatEdge] removeEdge List/.add)))
+                                (instance? IfStatement st)
+                                (.forEach (.getSuccessorEdges st 4)
+                                          (method-ref Consumer [StatEdge] removeEdge List/.add))))
+            (when-not (identical? branch original)
+              (when-instance [^IfStatement ifSt (.getParent branch)]
+                (.forEach (.getSuccessorEdges ifSt 4)
+                          (method-ref Consumer [StatEdge] removeEdge List/.add))
+                (.forEach (.getSuccessorEdges (.getFirst ifSt) 1)
+                          (method-ref Consumer [StatEdge] removeEdge List/.add))))
+            (for-each [^PatternStore patternStore patternStores]
+              (let [^{:tag (List Statement)} tmpToDestroy (^:diamond ArrayList.)
+                    ^{:tag (Map BasicBlockStatement (List Exprent))} tmpRemove (^:diamond HashMap.)
+                    ^{:tag (List StatEdge)} tmpRemoveEdge (^:diamond ArrayList.)
+                    patternData (IfPatternMatchProcessor/getChildPattern
+                                  (.-cl patternStore)
+                                  (.-store patternStore)
+                                  (.-type patternStore)
+                                  branch
+                                  stIdx
+                                  tmpToDestroy
+                                  tmpRemove
+                                  tmpRemoveEdge)]
+                (when (some? patternData)
+                  (.put vars (.-component patternStore) (.-exp patternData))
+                  (set! branch (.-stat patternData))
+                  (set! stIdx (.-index patternData))
+                  (.addAll toDestroy tmpToDestroy)
+                  (.putAll remove tmpRemove)
+                  (.addAll removeEdge tmpRemoveEdge))))
+            (let [pattern (PatternExprent. (PatternExprent/recordData cl)
+                                           type
+                                           (^:diamond ArrayList. (.values vars)))
+                  ^:mutable ^int index 0]
+              (for-each [^StructRecordComponent c (.keySet vars)]
+                (let [bound (cast VarType (.get bounds c))]
+                  (when (some? bound) (.set (.getBoundTypes pattern) index bound))
+                  (set! index (unchecked-inc-int index))))
+              (PatternData. pattern branch stIdx)))))))
+
+  (method ^:private ^:static testedType ^VarType [^FunctionExprent instanceOf]
+    (let [type (cast Exprent (.get (.getLstOperands instanceOf) 1))]
+      (if-instance [^ConstExprent constType type] (.getConstType constType) (.getExprType type))))
+
+  (method ^:private ^:static unnamedComponent ^Exprent [^FunctionExprent instanceOf]
+    (let [binding (VarExprent. (.getCounterAndIncrement (DecompilerContext/getCounterContainer) 2)
+                               (IfPatternMatchProcessor/testedType instanceOf)
+                               (DecompilerContext/getVarProcessor))]
+      (.setUnnamed binding)
+      binding))
+
+  (method ^:public ^:static isStatementMatchThrow ^boolean [^Statement st]
+    (if (and (instance? BasicBlockStatement st) (== (.size (.getExprents st)) 1))
+        (if-instance [^ExitExprent exit (.get (.getExprents st) 0)]
+          (if (identical? (.getExitType exit) ExitExprent$Type/THROW)
+              (if-instance [^NewExprent newEx (.getValue exit)]
+                (.equals (.-value (.getNewType newEx)) "java/lang/MatchException")
+                false)
+              false)
+          false)
+        false))
+
+  (method ^:public ^:static getLastExprentWhen ^Exprent [^Exprent base ^boolean ifTrue
+                                                         ^boolean onlyIfTrue]
+    (switch (.-type base)
+      FUNCTION
+        (let [func (cast FunctionExprent base)]
+          (switch (.getFuncType func)
+            BOOLEAN_AND
+              (when ifTrue
+                (return (IfPatternMatchProcessor/getLastExprentWhen
+                          (cast Exprent (.get (.getLstOperands func) 1))
+                          true
+                          onlyIfTrue)))
+            BOOLEAN_OR
+              (when-not ifTrue
+                (return (IfPatternMatchProcessor/getLastExprentWhen
+                          (cast Exprent (.get (.getLstOperands func) 1))
+                          false
+                          onlyIfTrue)))
+            BOOL_NOT
+              (return (IfPatternMatchProcessor/getLastExprentWhen
+                        (cast Exprent (.get (.getLstOperands func) 0))
+                        (not ifTrue)
+                        onlyIfTrue))
+            EQ
+              (let [rhs (cast Exprent (.get (.getLstOperands func) 1))]
+                (when (identical? (.-type rhs) Exprent$Type/CONST)
+                  (let [constExprent (cast ConstExprent rhs)]
+                    (when (identical? (.getConstType constExprent) VarType/VARTYPE_BOOLEAN)
+                      (if (== (.getIntValue constExprent) 0)
+                          (return (IfPatternMatchProcessor/getLastExprentWhen
+                                    (cast Exprent (.get (.getLstOperands func) 0))
+                                    (not ifTrue)
+                                    onlyIfTrue))
+                          (return (IfPatternMatchProcessor/getLastExprentWhen
+                                    (cast Exprent (.get (.getLstOperands func) 0))
+                                    ifTrue
+                                    onlyIfTrue)))))))
+            NE
+              (let [rhsx (cast Exprent (.get (.getLstOperands func) 1))]
+                (when (identical? (.-type rhsx) Exprent$Type/CONST)
+                  (let [constExprent (cast ConstExprent rhsx)]
+                    (when (identical? (.getConstType constExprent) VarType/VARTYPE_BOOLEAN)
+                      (if (== (.getIntValue constExprent) 0)
+                          (return (IfPatternMatchProcessor/getLastExprentWhen
+                                    (cast Exprent (.get (.getLstOperands func) 0))
+                                    ifTrue
+                                    onlyIfTrue))
+                          (return (IfPatternMatchProcessor/getLastExprentWhen
+                                    (cast Exprent (.get (.getLstOperands func) 0))
+                                    (not ifTrue)
+                                    onlyIfTrue))))))))))
+    (when-not (and onlyIfTrue (not ifTrue)) base))
+
+  (method ^:private ^:static improvePatternTypes ^boolean [^Statement stat]
+    (let [^:mutable res false]
+      (for-each [^Statement st (.getStats stat)]
+        (set! res (let [a-5 res b-6 (IfPatternMatchProcessor/improvePatternTypes st)] (or a-5 b-6))))
+      (when-instance [^IfStatement ifSt stat]
+        (let [cond (.getCondition (.getHeadexprent ifSt))]
+          (when (IfPatternMatchProcessor/improvePatternType
+                  (.getHeadexprent ifSt)
+                  cond
+                  (.getIfstat ifSt))
+            (set! res true))))
+      res))
+
+  (method ^:private ^:static improvePatternType ^boolean [^Exprent parent ^Exprent ex ^Statement st]
+    (let [^:mutable res false]
+      (for-each [^Exprent e (.getAllExprents ex false true)]
+        (when-not (identical? e ex)
+          (set! res
+                (let [a-7 res
+                      b-8 (IfPatternMatchProcessor/improvePatternType ex e st)]
+                  (or a-7 b-8))))
+        (when-instance [^FunctionExprent fn e]
+          (when (identical? (.getFuncType fn) FunctionExprent$FunctionType/BOOLEAN_AND)
+            (let [base (cast Exprent (.get (.getLstOperands fn) 0))]
+              (when-instance [^FunctionExprent baseFn base]
+                (when (identical? (.getFuncType baseFn) FunctionExprent$FunctionType/INSTANCEOF)
+                  (when (> (.size (.getLstOperands baseFn)) 2)
+                    (when-instance [^PatternExprent pattern (.get (.getLstOperands baseFn) 2)]
+                      (when (instance? PatternExprent$PatternData$RecordPatternData
+                                       (.getData pattern))
+                        (let [^{:tag (List VarExprent)} vars (^:diamond ArrayList.)]
+                          (for-each [^Exprent patternEx (.getExprents pattern)]
+                            (if-instance [^VarExprent var patternEx]
+                              (.add vars var)
+                              (.add vars nil)))
+                          (loop [^int j 0]
+                            (when (< j (.size vars))
+                              (let [var (cast VarExprent (.get vars j))]
+                                (if (and (some? var)
+                                         (not (.isVarReferenced var st (new VarExprent/1 []))))
+                                    (do
+                                      (label :label116
+                                        (for-each [^Exprent exp (.getAllExprents parent true true)]
+                                          (for-each [^Exprent inst (.getAllExprents exp)]
+                                            (when-instance [^FunctionExprent instFun inst]
+                                              (when (identical?
+                                                      (.getFuncType instFun)
+                                                      FunctionExprent$FunctionType/BOOLEAN_AND)
+                                                (loop [^int i 0]
+                                                  (when (< i 2)
+                                                    (let [inner (cast
+                                                                  Exprent
+                                                                  (.get (.getLstOperands instFun) i))]
+                                                      (if-instance [^FunctionExprent innerFun inner]
+                                                        (if (identical?
+                                                              (.getFuncType innerFun)
+                                                              FunctionExprent$FunctionType/INSTANCEOF)
+                                                            (if (>
+                                                                  (.size (.getLstOperands innerFun))
+                                                                  2)
+                                                                (if (.equals
+                                                                      (cast
+                                                                        Exprent
+                                                                        (.get
+                                                                          (.getLstOperands innerFun)
+                                                                          0))
+                                                                      var)
+                                                                    (do
+                                                                      (.set
+                                                                        (.getExprents pattern)
+                                                                        j
+                                                                        (cast
+                                                                          Exprent
+                                                                          (.get
+                                                                            (.getLstOperands
+                                                                              innerFun)
+                                                                            2)))
+                                                                      (.set
+                                                                        (.getBoundTypes pattern)
+                                                                        j
+                                                                        (.getExprType
+                                                                          (cast
+                                                                            Exprent
+                                                                            (.get
+                                                                              (.getLstOperands
+                                                                                innerFun)
+                                                                              1))))
+                                                                      (.replaceExprent
+                                                                        exp
+                                                                        inst
+                                                                        (cast
+                                                                          Exprent
+                                                                          (.get
+                                                                            (.getLstOperands
+                                                                              instFun)
+                                                                            (bit-xor-int i 1))))
+                                                                      (break :label116))
+                                                                    (recur (unchecked-inc-int i)))
+                                                                (recur (unchecked-inc-int i)))
+                                                            (recur (unchecked-inc-int i)))
+                                                        (recur (unchecked-inc-int i)))))))))))
+                                      (recur (unchecked-inc-int j)))
+                                    (recur (unchecked-inc-int j))))))))))))))))
+      res))
+
+  (defclass ^:private ^:record PatternData [^PatternExprent exp ^Statement stat ^int index]))

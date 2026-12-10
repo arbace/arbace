@@ -1,0 +1,157 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/deobfuscator/IrreducibleCFGDeobfuscator.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.deobfuscator)
+
+(import '(decompiler.modules.decompiler StatEdge)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement Statement Statement$EdgeDirection)
+        '(java.util HashMap HashSet Set)
+        '(java.util.function ToIntFunction))
+
+(defclass ^:public ^:final IrreducibleCFGDeobfuscator
+  (method ^:public ^:static isStatementIrreducible ^boolean [^Statement statement]
+    (letclass [(Node
+                 (field ^:public ^:final ^Integer id)
+
+                 (field ^:public ^:final ^{:tag (Set Node)} preds (^:diamond HashSet.))
+
+                 (field ^:public ^:final ^{:tag (Set Node)} succs (^:diamond HashSet.))
+
+                 (constructor [this ^Integer id] (set! (.-id this) id)))]
+      (let [^{:tag (HashMap Integer Node)} mapNodes (^:diamond HashMap.)]
+        (for-each [^Statement stat (.getStats statement)]
+          (when-not (.isEmpty (.getSuccessorEdges stat 2)) (return false))
+          (.put mapNodes (Integer/valueOf (.-id stat)) (Node. (Integer/valueOf (.-id stat)))))
+        (for-each [^Statement stat (.getStats statement)]
+          (let [node (cast Node (.get mapNodes (Integer/valueOf (.-id stat))))]
+            (for-each [^Statement succ (.getNeighbours stat 1 Statement$EdgeDirection/FORWARD)]
+              (let [nodeSucc (cast Node (.get mapNodes (Integer/valueOf (.-id succ))))]
+                (.add (.-succs node) nodeSucc)
+                (.add (.-preds nodeSucc) node)))))
+        (while true
+          (let [^:mutable ^int ttype 0
+                ^:mutable ^Node node nil]
+            (for-each [^Node nd (.values mapNodes)]
+              (cond
+                (.contains (.-succs nd) nd) (set! ttype 1)
+                (== (.size (.-preds nd)) 1) (set! ttype 2))
+              (when-not (== ttype 0) (set! node nd) (break)))
+            (when (nil? node) (return (> (.size mapNodes) 1)))
+            (if (== ttype 1)
+                (do (.remove (.-succs node) node) (.remove (.-preds node) node))
+                (let [pred (cast Node (.next (.iterator (.-preds node))))]
+                  (.addAll (.-succs pred) (.-succs node))
+                  (.remove (.-succs pred) node)
+                  (for-each [^Node succ (.-succs node)]
+                    (.remove (.-preds succ) node)
+                    (.add (.-preds succ) pred))
+                  (.remove mapNodes (.-id node)))))))))
+
+  (method ^:private ^:static getCandidateForSplitting ^Statement [^Statement statement]
+    (let [^:mutable ^Statement candidateForSplitting nil
+          ^:mutable sizeCandidateForSplitting Integer/MAX_VALUE
+          ^:mutable succsCandidateForSplitting Integer/MAX_VALUE]
+      (for-each [^Statement stat (.getStats statement)]
+        (let [^{:tag (Set Statement)} setPreds (.getNeighboursSet
+                                                 stat
+                                                 1
+                                                 Statement$EdgeDirection/BACKWARD)]
+          (when (> (.size setPreds) 1)
+            (let [succCount (.size (.getNeighboursSet stat 1 Statement$EdgeDirection/FORWARD))]
+              (when (<= succCount succsCandidateForSplitting)
+                (let [size (unchecked-multiply-int
+                             (IrreducibleCFGDeobfuscator/getStatementSize stat)
+                             (unchecked-subtract-int (.size setPreds) 1))]
+                  (when (or (< succCount succsCandidateForSplitting)
+                            (< size sizeCandidateForSplitting))
+                    (set! candidateForSplitting stat)
+                    (set! sizeCandidateForSplitting size)
+                    (set! succsCandidateForSplitting succCount))))))))
+      candidateForSplitting))
+
+  (method ^:public ^:static splitIrreducibleNode ^boolean [^Statement statement]
+    (let [splitnode (IrreducibleCFGDeobfuscator/getCandidateForSplitting statement)]
+      (if (nil? splitnode)
+          false
+          (let [enteredge (cast StatEdge (.next (.iterator (.getPredecessorEdges splitnode 1))))
+                splitcopy (IrreducibleCFGDeobfuscator/copyStatement
+                            splitnode
+                            nil
+                            (^:diamond HashMap.))]
+            (IrreducibleCFGDeobfuscator/initCopiedStatement splitcopy)
+            (.setParent splitcopy statement)
+            (.addWithKey (.getStats statement) splitcopy (Integer/valueOf (.-id splitcopy)))
+            (for-each [^StatEdge prededge (.getPredecessorEdges
+                                            splitnode
+                                            Statement/STATEDGE_DIRECT_ALL)]
+              (when (or (identical? (.getSource prededge) (.getSource enteredge))
+                        (identical? (.-closure prededge) (.getSource enteredge)))
+                (.removePredecessor splitnode prededge)
+                (.changeEdgeNode (.getSource prededge)
+                                 Statement$EdgeDirection/FORWARD
+                                 prededge
+                                 splitcopy)
+                (.addPredecessor splitcopy prededge)))
+            (for-each [^StatEdge succ (.getSuccessorEdges splitnode 1073741824)]
+              (.addSuccessor splitcopy
+                             (StatEdge. (.getType succ)
+                                        splitcopy
+                                        (.getDestination succ)
+                                        (.-closure succ))))
+            true))))
+
+  (method ^:private ^:static getStatementSize ^int [^Statement statement]
+    (let [^int res (if (instance? BasicBlockStatement statement)
+                       (.length (.getSeq (.getBlock (cast BasicBlockStatement statement))))
+                       (.sum (.mapToInt (.stream (.getStats statement))
+                                        (method-ref
+                                          ToIntFunction
+                                          [Statement]
+                                          IrreducibleCFGDeobfuscator/getStatementSize))))]
+      res))
+
+  (method ^:private ^:static copyStatement ^Statement [^Statement from ^:mutable ^Statement to
+                                                       ^{:tag (HashMap Statement Statement)} mapAltToCopies]
+    (when (nil? to) (set! to (.getSimpleCopy from)) (.put mapAltToCopies from to))
+    (for-each [^Statement st (.getStats from)]
+      (let [stcopy (.getSimpleCopy st)]
+        (.addWithKey (.getStats to) stcopy (Integer/valueOf (.-id stcopy)))
+        (.put mapAltToCopies st stcopy)))
+    (loop [^int i 0]
+      (when (< i (.size (.getStats from)))
+        (let [stold (cast Statement (.get (.getStats from) i))
+              stnew (cast Statement (.get (.getStats to) i))]
+          (for-each [^StatEdge edgeold (.getSuccessorEdges stold 1073741824)]
+            (let [edgenew (StatEdge. (.getType edgeold)
+                                     stnew
+                                     ^Statement (if (.containsKey
+                                                      mapAltToCopies
+                                                      (.getDestination edgeold))
+                                                    (cast
+                                                      Statement
+                                                      (.get
+                                                        mapAltToCopies
+                                                        (.getDestination edgeold)))
+                                                    (.getDestination edgeold))
+                                     ^Statement (if (.containsKey
+                                                      mapAltToCopies
+                                                      (.-closure edgeold))
+                                                    (cast
+                                                      Statement
+                                                      (.get mapAltToCopies (.-closure edgeold)))
+                                                    (.-closure edgeold)))]
+              (.addSuccessor stnew edgenew)))
+          (recur (unchecked-inc-int i)))))
+    (loop [^int i 0]
+      (when (< i (.size (.getStats from)))
+        (let [stold (cast Statement (.get (.getStats from) i))
+              stnew (cast Statement (.get (.getStats to) i))]
+          (IrreducibleCFGDeobfuscator/copyStatement stold stnew mapAltToCopies)
+          (recur (unchecked-inc-int i)))))
+    to)
+
+  (method ^:private ^:static initCopiedStatement ^void [^Statement statement]
+    (.initSimpleCopy statement)
+    (.setCopied statement true)
+    (for-each [^Statement st (.getStats statement)]
+      (.setParent st statement)
+      (IrreducibleCFGDeobfuscator/initCopiedStatement st))))

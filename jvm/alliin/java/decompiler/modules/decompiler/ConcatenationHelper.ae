@@ -1,0 +1,317 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/ConcatenationHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.modules.decompiler.exps ConstExprent
+                                             Exprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             InvocationExprent
+                                             InvocationExprent$InvocationType
+                                             NewExprent)
+        '(decompiler.modules.decompiler.stats RootStatement Statement)
+        '(decompiler.struct.consts PooledConstant PrimitiveConstant)
+        '(decompiler.struct.gen CodeType VarType)
+        '(java.util ArrayList Arrays BitSet List))
+
+(defclass ^:public ^:final ConcatenationHelper
+  (field ^:private ^:static ^:final ^String builderClass "java/lang/StringBuilder")
+
+  (field ^:private ^:static ^:final ^String bufferClass "java/lang/StringBuffer")
+
+  (field ^:private ^:static ^:final ^String stringClass "java/lang/String")
+
+  (field ^:private ^:static ^:final ^VarType builderType
+    (VarType. CodeType/OBJECT 0 "java/lang/StringBuilder"))
+
+  (field ^:private ^:static ^:final ^VarType bufferType
+    (VarType. CodeType/OBJECT 0 "java/lang/StringBuffer"))
+
+  (field ^:private ^:static ^:final ^char TAG_ARG \u0001)
+
+  (field ^:private ^:static ^:final ^String TAG_ARG_S "\u0001")
+
+  (field ^:private ^:static ^:final ^char TAG_CONST \u0002)
+
+  (method ^:public ^:static simplifyStringConcat ^void [^Statement stat]
+    (for-each [^Statement s (.getStats stat)] (ConcatenationHelper/simplifyStringConcat s))
+    (when (some? (.getExprents stat))
+      (loop [^int i 0]
+        (when (< i (.size (.getExprents stat)))
+          (let [ret (ConcatenationHelper/simplifyStringConcat
+                      (.getTopParent stat)
+                      (cast Exprent (.get (.getExprents stat) i)))]
+            (if (some? ret)
+                (do (.set (.getExprents stat) i ret) (recur (unchecked-inc-int i)))
+                (recur (unchecked-inc-int i))))))))
+
+  (method ^:private ^:static simplifyStringConcat ^Exprent [^RootStatement root ^Exprent exprent]
+    (for-each [^Exprent cexp (.getAllExprents exprent)]
+      (let [ret (ConcatenationHelper/simplifyStringConcat root cexp)]
+        (when (some? ret)
+          (.replaceExprent exprent cexp ret)
+          (.addBytecodeOffsets ret (.-bytecode cexp)))))
+    (when (instance? InvocationExprent exprent)
+      (let [ret (ConcatenationHelper/contractStringConcat root exprent)]
+        (when-not (.equals exprent ret) (return ret))))
+    nil)
+
+  (method ^:private ^:static writtenBuilder ^boolean [^RootStatement root]
+    (and (and (some? root) (some? (.-mt root)))
+         (.hasIndyStringConcat (.getBytecodeVersion (.-mt root)))))
+
+  (method ^:public ^:static contractStringConcat ^Exprent [^RootStatement root ^Exprent expr]
+    (let [^:mutable ^Exprent exprTmp nil
+          ^:mutable ^VarType cltype nil]
+      (when-instance [^InvocationExprent iex expr]
+        (cond
+          (and (.equals "toString" (.getName iex)) (not (ConcatenationHelper/writtenBuilder root)))
+            (do
+              (cond
+                (.equals "java/lang/StringBuilder" (.getClassname iex)) (set! cltype builderType)
+                (.equals "java/lang/StringBuffer" (.getClassname iex)) (set! cltype bufferType))
+              (when (some? cltype) (set! exprTmp (.getInstance iex))))
+          (and (identical? (.getInvocationType iex) InvocationExprent$InvocationType/DYNAMIC)
+               (or (.equals "makeConcatWithConstants" (.getName iex))
+                   (.equals "makeConcat" (.getName iex))))
+            (let [^{:tag (List Exprent)} parameters (ConcatenationHelper/extractParameters
+                                                      root
+                                                      (.getBootstrapArguments iex)
+                                                      iex)
+                  ^:mutable addEmptyString true]
+              (loop [^int index 0]
+                (if (and (< index (.size parameters)) (< index 2))
+                    (if (.equals (.getExprType (cast Exprent (.get parameters index)))
+                                 VarType/VARTYPE_STRING)
+                        (set! addEmptyString false)
+                        (recur (unchecked-inc-int index)))
+                    nil))
+              (when (or addEmptyString (== (.size parameters) 1))
+                (let [^int index (if (== (.size parameters) 1) 1 0)]
+                  (.add parameters
+                        index
+                        (ConstExprent. VarType/VARTYPE_STRING "" (.-bytecode expr)))))
+              (when (>= (.size parameters) 2)
+                (return (ConcatenationHelper/createConcatExprent parameters (.-bytecode expr)))))))
+      (if (nil? exprTmp)
+          expr
+          (let [^{:tag (List Exprent)} lstOperands (^:diamond ArrayList.)
+                ^:mutable ^int found 0]
+            (loop []
+              (set! found 0)
+              (switch (.-type exprTmp)
+                INVOCATION
+                  (let [iex (cast InvocationExprent exprTmp)]
+                    (when (ConcatenationHelper/isAppendConcat iex cltype)
+                      (.add lstOperands 0 (cast Exprent (.get (.getLstParameters iex) 0)))
+                      (set! exprTmp (.getInstance iex))
+                      (set! found 1)))
+                NEW
+                  (let [nex (cast NewExprent exprTmp)]
+                    (when (ConcatenationHelper/isNewConcat nex cltype)
+                      (let [params (.-params (.getDescriptor (.getConstructor nex)))]
+                        (when (== (alength params) 1)
+                          (.add lstOperands
+                                0
+                                (cast Exprent (.get (.getLstParameters (.getConstructor nex)) 0))))
+                        (set! found 2)))))
+              (when (== found 0) (return expr))
+              (when-not (== found 2) (recur)))
+            (set! found 0)
+            (loop [^int index 0]
+              (if (and (< index (.size lstOperands)) (< index 2))
+                  (if (.equals (.getExprType (cast Exprent (.get lstOperands index)))
+                               VarType/VARTYPE_STRING)
+                      (do
+                        (set! found (bit-or-int found (unchecked-add-int index 1)))
+                        (recur (unchecked-inc-int index)))
+                      (recur (unchecked-inc-int index)))
+                  nil))
+            (when (== found 0)
+              (.add lstOperands 0 (ConstExprent. VarType/VARTYPE_STRING "" (.-bytecode expr))))
+            (loop [^int i 0]
+              (when (< i (.size lstOperands))
+                (let [rep (ConcatenationHelper/removeStringValueOf
+                            (cast Exprent (.get lstOperands i)))
+                      ^:mutable ok (> i 1)]
+                  (when-not ok
+                    (let [isstr (.equals (.getExprType rep) VarType/VARTYPE_STRING)]
+                      (set! ok (or isstr (not (== found (unchecked-add-int i 1)))))
+                      (when (== i 0) (set! found (bit-and-int found 2)))))
+                  (if ok
+                      (do (.set lstOperands i rep) (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i))))))
+            (ConcatenationHelper/createConcatExprent lstOperands (.-bytecode expr))))))
+
+  (method ^:private ^:static createConcatExprent ^Exprent [^{:tag (List Exprent)} lstOperands
+                                                           ^BitSet bytecode]
+    (let [^:mutable func (cast Exprent (.get lstOperands 0))]
+      (loop [^int i 1]
+        (when (< i (.size lstOperands))
+          (let [oper (cast Exprent (.get lstOperands i))
+                tmp (FunctionExprent. FunctionExprent$FunctionType/STR_CONCAT
+                                      (Arrays/asList (new Exprent/1 [func oper]))
+                                      bytecode)]
+            (.setImplicitType tmp
+                              ^VarType (if (.equals VarType/VARTYPE_STRING (.getExprType func))
+                                           (.getExprType oper)
+                                           (.getExprType func)))
+            (set! func tmp)
+            (recur (unchecked-inc-int i)))))
+      func))
+
+  (method ^:private ^:static extractParameters ^{:tag (List Exprent)} [^RootStatement root
+                                                                       ^{:tag (List PooledConstant)} bootstrapArguments
+                                                                       ^InvocationExprent expr]
+    (let [^{:tag (List Exprent)} parameters (.getLstParameters expr)]
+      (ConcatenationHelper/castWidenedParameters expr parameters)
+      (let [declared (.-params (.getDescriptor expr))]
+        (loop [^int i 0]
+          (when (< i (.size parameters))
+            (let [parameter (cast Exprent (.get parameters i))]
+              (if (or (or (>= i (alength declared))
+                          (not (.equals VarType/VARTYPE_STRING (aget declared i))))
+                      (not (ConcatenationHelper/valueOfPrimitive parameter)))
+                  (do
+                    (.set parameters i (ConcatenationHelper/removeStringValueOf parameter))
+                    (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i))))))
+        (when (some? bootstrapArguments)
+          (let [^:mutable ^String recipe nil]
+            (cond
+              (and (not (.isEmpty bootstrapArguments))
+                   (== (.-type (cast PooledConstant (.get bootstrapArguments 0))) 8))
+                (let [constant (cast PooledConstant (.get bootstrapArguments 0))]
+                  (when (== (.-type constant) 8)
+                    (set! recipe (.getString (cast PrimitiveConstant constant)))))
+              (.isEmpty bootstrapArguments) (set! recipe (.repeat "\u0001" (.size parameters))))
+            (when (some? recipe)
+              (let [^{:tag (List Exprent)} res (^:diamond ArrayList.)
+                    acc (StringBuilder.)
+                    ^:mutable ^int parameterId 0
+                    ^:mutable ^int constantId 1]
+                (loop [^int i 0]
+                  (when (< i (.length recipe))
+                    (let [c (.charAt recipe i)]
+                      (cond
+                        (== c 2)
+                          (do
+                            (if (< constantId (.size bootstrapArguments))
+                                (if-instance [^PrimitiveConstant constant (.get
+                                                                            bootstrapArguments
+                                                                            constantId)]
+                                  (if (== (.-type constant) 8)
+                                      (.append acc (.getString constant))
+                                      (.addComment
+                                        root
+                                        "$AL: Could not fully resugar string concatentation!"))
+                                  (.addComment
+                                    root
+                                    "$AL: Could not fully resugar string concatentation!"))
+                                (.addComment root
+                                             "$AL: Could not fully resugar string concatentation!"))
+                            (set! constantId (unchecked-inc-int constantId))
+                            (recur (unchecked-inc-int i)))
+                        (== c 1)
+                          (do
+                            (when (> (.length acc) 0)
+                              (.add res
+                                    (ConstExprent.
+                                      VarType/VARTYPE_STRING
+                                      (.toString acc)
+                                      (.-bytecode expr)))
+                              (.setLength acc 0))
+                            (if (== c 1)
+                                (if (< parameterId (.size parameters))
+                                    (do
+                                      (.add res (cast Exprent (.get parameters parameterId)))
+                                      (set! parameterId (unchecked-inc-int parameterId))
+                                      (recur (unchecked-inc-int i)))
+                                    (do
+                                      (.addComment
+                                        root
+                                        "$AL: Could not fully resugar string concatentation!")
+                                      (recur (unchecked-inc-int i))))
+                                (recur (unchecked-inc-int i))))
+                        :else (do (.append acc c) (recur (unchecked-inc-int i)))))))
+                (when (> (.length acc) 0)
+                  (.add res
+                        (ConstExprent. VarType/VARTYPE_STRING (.toString acc) (.-bytecode expr))))
+                (return res)))))
+        (^:diamond ArrayList. parameters))))
+
+  (method ^:private ^:static castWidenedParameters ^void [^InvocationExprent expr
+                                                          ^{:tag (List Exprent)} parameters]
+    (let [declared (.-params (.getDescriptor expr))]
+      (when-not (not (== (alength declared) (.size parameters)))
+        (loop [^int i 0]
+          (when (< i (.size parameters))
+            (let [operand (cast Exprent (.get parameters i))]
+              (if (and (not (instance? ConstExprent operand))
+                       (ConcatenationHelper/widensWithoutInstruction
+                         (.getExprType operand)
+                         (aget declared i)))
+                  (do
+                    (.set parameters
+                          i
+                          (FunctionExprent.
+                            FunctionExprent$FunctionType/CAST
+                            (Arrays/asList
+                              (new Exprent/1 [operand (ConstExprent. (aget declared i) nil nil)]))
+                            (.-bytecode operand)))
+                    (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))))))))
+
+  (method ^:private ^:static widensWithoutInstruction ^boolean [^VarType from ^VarType to]
+    (if (and (and (and (some? from) (some? to)) (== (.-arrayDim from) 0)) (== (.-arrayDim to) 0))
+        (switch (.-type from)
+          BYTE (or (identical? (.-type to) CodeType/SHORT) (identical? (.-type to) CodeType/INT))
+          (SHORT CHAR) (identical? (.-type to) CodeType/INT)
+          false)
+        false))
+
+  (method ^:private ^:static isAppendConcat ^boolean [^InvocationExprent expr ^VarType cltype]
+    (when (.equals "append" (.getName expr))
+      (let [md (.getDescriptor expr)]
+        (when (and (.equals (.-ret md) cltype) (== (alength (.-params md)) 1))
+          (let [param (aget (.-params md) 0)]
+            (switch (.-type param)
+              (CHAR BOOLEAN DOUBLE FLOAT INT LONG) (return true)
+              OBJECT
+                (when (or (.equals param VarType/VARTYPE_STRING)
+                          (.equals param VarType/VARTYPE_OBJECT))
+                  (return true)))))))
+    false)
+
+  (method ^:private ^:static isNewConcat ^boolean [^NewExprent expr ^VarType cltype]
+    (if (not (.equals (.getNewType expr) cltype))
+        false
+        (let [params (.-params (.getDescriptor (.getConstructor expr)))]
+          (or (== (alength params) 0)
+              (and (== (alength params) 1) (.equals (aget params 0) VarType/VARTYPE_STRING))))))
+
+  (method ^:private ^:static valueOfPrimitive ^boolean [^Exprent exprent]
+    (if-instance [^InvocationExprent iex exprent]
+      (cond
+        (not (.equals "valueOf" (.getName iex))) false
+        (not (.equals "java/lang/String" (.getClassname iex))) false
+        :else
+          (let [md (.getDescriptor iex)]
+            (and (== (alength (.-params md)) 1)
+                 (not (identical? (.-type (aget (.-params md) 0)) CodeType/OBJECT)))))
+      false))
+
+  (method ^:private ^:static removeStringValueOf ^Exprent [^Exprent exprent]
+    (when-instance [^InvocationExprent iex exprent]
+      (when (.equals "valueOf" (.getName iex))
+        (when (.equals "java/lang/String" (.getClassname iex))
+          (let [md (.getDescriptor iex)]
+            (when (== (alength (.-params md)) 1)
+              (let [param (aget (.-params md) 0)]
+                (switch (.-type param)
+                  (CHAR BOOLEAN DOUBLE FLOAT INT LONG)
+                    (return (cast Exprent (.get (.getLstParameters iex) 0)))
+                  OBJECT
+                    (when (.equals param VarType/VARTYPE_OBJECT)
+                      (return (cast Exprent (.get (.getLstParameters iex) 0)))))))))))
+    exprent))

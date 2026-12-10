@@ -4,7 +4,7 @@
 (in-ns 'go.arbace.jrt)
 
 (go/file "concurrent_test.go"
-  :imports [[math "math"] [bits "math/bits"] [reflect "reflect"] [strings "strings"] [sync "sync"]
+  :imports [[math "math"] [bits "math/bits"] [reflect "reflect"] [strconv "strconv"] [strings "strings"] [sync "sync"]
             [atomic "sync/atomic"] [testing "testing"] [time "time"]])
 
 (go/func parallel "parallel runs f(0) ... f(n-1) in n jrt threads and waits for them.\n"
@@ -889,3 +889,69 @@ caller that has no queue.\n"
     (when (!= (.Load (.-calls b)) 0)
       (.Errorf t "the blocker was asked %d times" (.Load (.-calls b))))
     (.Close__V p)))
+
+(go/type testFactory
+  "testFactory is a ForkJoinWorkerThreadFactory naming its threads custom-N (JV5: alliin's ContextUnit's naming
+scheme), returning null when nothing, panicking when fail.\n"
+  (struct Object ^{:tag atomic/Int32} made ^bool nothing ^bool fail))
+(go/method NewThread_ForkJoinPool__ForkJoinWorkerThread ^ForkJoinWorkerThread_I
+  [^{:tag (* testFactory)} f ^{:tag (* ForkJoinPool)} pool]
+  (when (.-fail f)
+    (panic (IllegalStateException_New_String (Str "no thread"))))
+  (when (.-nothing f)
+    (return nil))
+  (let [w (ForkJoinWorkerThread_New_ForkJoinPool pool)]
+    (.SetName_String__V w (Str (+ "custom-" (strconv/Itoa (conv int (.Add (.-made f) 1))))))
+    w))
+(go/method Is_ForkJoinPool_ForkJoinWorkerThreadFactory [^{:tag (* testFactory)} f])
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* testFactory)} f] Object_class)
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* testFactory)} f] (Object_toString f))
+(go/method Clone__O ^any [^{:tag (* testFactory)} f] nil)
+
+(go/func TestForkJoinFactory [^{:tag (* testing/T)} t]
+  ;; JV5: the factory constructor, getFactory, the handler and the mode, the workers the factory makes
+  (let [f (addr (lit testFactory))
+        h (Thread_GetDefaultUncaughtExceptionHandler__Thread_UncaughtExceptionHandler)
+        p (ForkJoinPool_New_I_ForkJoinPool_ForkJoinWorkerThreadFactory_Thread_UncaughtExceptionHandler_Z 2 f h true)
+        ch (make (chan string) 1)
+        who (fn ^string []
+              (let [cur (CurrentThread)
+                    (values _ ok) (assert ForkJoinWorkerThread_I (.-self cur))]
+                (+ (.String (.GetName__String cur)) " " (strconv/FormatBool ok) " "
+                   (strconv/FormatBool (== (currentPool) p)))))]
+    (when (or (!= (.GetFactory__ForkJoinPool_ForkJoinWorkerThreadFactory p) (conv ForkJoinPool_ForkJoinWorkerThreadFactory f))
+              (not (.GetAsyncMode__Z p)) (!= (.GetUncaughtExceptionHandler__Thread_UncaughtExceptionHandler p) h))
+      (.Error t "getFactory, getAsyncMode, getUncaughtExceptionHandler"))
+    ;; the answer by a channel, not get: get runs a task no worker has claimed yet in the caller
+    (.Execute_Runnable__V p (RunnableOf (fn [] (>! ch (who)))))
+    (let [r (<! ch)]
+      (when (!= r "custom-1 true true")
+        (.Errorf t "a factory's worker: %q" r)))
+    ;; a factory that returns null: jrt's own worker runs the task
+    (set! (.-nothing f) true)
+    (.Execute_Runnable__V p (RunnableOf (fn [] (>! ch (who)))))
+    (let [r (<! ch)]
+      (when (not (strings/HasSuffix r " false true"))
+        (.Errorf t "null from the factory: %q" r)))
+    ;; a factory that throws: the exception relayed to the caller, the pool left with no worker
+    (set! (.-nothing f) false)
+    (set! (.-fail f) true)
+    (when (!= (res (fn ^string [] (.Execute_Runnable__V p (RunnableOf (fn []))) "x")) "!java.lang.IllegalStateException: no thread")
+      (.Error t "a factory's exception"))
+    (.Shutdown__V p)
+    (when (not (.AwaitTermination_J_TimeUnit__Z p 5 TimeUnit_SECONDS))
+      (.Error t "termination after a factory's exception")))
+  (when (!= (res (fn ^string [] (ForkJoinPool_New_I_ForkJoinPool_ForkJoinWorkerThreadFactory_Thread_UncaughtExceptionHandler_Z
+                                  1 nil nil false) "x")) "!java.lang.NullPointerException")
+    (.Error t "a null factory"))
+  ;; the default factory: a pool's getFactory, its threads
+  (let [p (ForkJoinPool_New_I 1)
+        d ForkJoinPool_defaultForkJoinWorkerThreadFactory]
+    (when (or (!= (.GetFactory__ForkJoinPool_ForkJoinWorkerThreadFactory p) d) (.GetAsyncMode__Z p)
+              (!= (.GetUncaughtExceptionHandler__Thread_UncaughtExceptionHandler p) nil)
+              (not (ForkJoinPool_ForkJoinWorkerThreadFactory_InstanceOf d)))
+      (.Error t "the default factory"))
+    (let [w (.NewThread_ForkJoinPool__ForkJoinWorkerThread d p)]
+      (when (or (!= (.GetPool__ForkJoinPool w) p) (not (.IsDaemon__Z w))
+                (not (strings/HasPrefix (.String (.GetName__String w)) "ForkJoinPool-")))
+        (.Errorf t "the default factory's thread: %q" (.String (.GetName__String w)))))))

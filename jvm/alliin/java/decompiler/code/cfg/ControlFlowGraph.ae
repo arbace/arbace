@@ -1,0 +1,601 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/code/cfg/ControlFlowGraph.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.code.cfg)
+
+(import '(decompiler.code CodeConstants
+                          ExceptionHandler
+                          FullInstructionSequence
+                          InstructionSequence
+                          JumpInstruction
+                          SwitchInstruction)
+        '(decompiler.code.interpreter InstructionImpact)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.modules.code DeadCodeHelper)
+        '(decompiler.struct StructClass StructMethod)
+        '(decompiler.struct.consts ConstantPool)
+        '(decompiler.struct.gen CodeType DataPoint VarType)
+        '(decompiler.util.collections ListStack VBStyleCollection)
+        '(java.util ArrayList
+                    HashMap
+                    HashSet
+                    LinkedHashMap
+                    LinkedHashSet
+                    LinkedList
+                    List
+                    Map
+                    Map$Entry
+                    Set)
+        '(java.util.function Predicate))
+
+(defclass ^:public ControlFlowGraph
+  :implements [CodeConstants]
+
+  (field ^:public ^int last_id 0)
+
+  (field ^:private ^{:tag (VBStyleCollection BasicBlock Integer)} blocks)
+
+  (field ^:private ^BasicBlock first)
+
+  (field ^:private ^BasicBlock last)
+
+  (field ^:private ^{:tag (List ExceptionRangeCFG)} exceptions)
+
+  (field ^:private ^{:tag (Map BasicBlock BasicBlock)} subroutines)
+
+  (field ^:private ^:final ^{:tag (Set BasicBlock)} finallyExits (^:diamond HashSet.))
+
+  (field ^:private ^:final ^FullInstructionSequence sequence)
+
+  (field ^:public ^{:tag (Set String)} commentLines nil)
+
+  (field ^:public ^boolean addErrorComment false)
+
+  (constructor ^:public [this ^FullInstructionSequence seq]
+    (set! (.-sequence this) seq)
+    (.buildBlocks this seq))
+
+  (method ^:public removeMarkers ^void [this]
+    (for-each [^BasicBlock block (.-blocks this)] (set! (.-mark block) 0)))
+
+  (method ^:public toString ^String [this]
+    (if (nil? (.-blocks this))
+        "Empty"
+        (let [new_line_separator (DecompilerContext/getNewLineSeparator)
+              buf (StringBuilder.)]
+          (for-each [^BasicBlock block (.-blocks this)]
+            (.append (.append (.append (.append buf "----- Block ") (.-id block)) " -----")
+                     new_line_separator)
+            (.append buf (.toString block))
+            (.append (.append buf "----- Edges -----") new_line_separator)
+            (for-each [^BasicBlock aSuc (.getSuccs block)]
+              (.append (.append (.append buf ">>>>>>>>(regular) Block ") (.-id aSuc))
+                       new_line_separator))
+            (for-each [^BasicBlock handler (.getSuccExceptions block)]
+              (let [range (.getExceptionRange this handler block)]
+                (if (nil? range)
+                    (.append (.append (.append (.append
+                                                 (.append buf ">>>>>>>>(exception) Block ")
+                                                 (.-id handler))
+                                               "\t")
+                                      "ERROR: range not found!")
+                             new_line_separator)
+                    (let [^{:tag (List String)} exceptionTypes (.getExceptionTypes range)]
+                      (if (nil? exceptionTypes)
+                          (.append (.append (.append
+                                              (.append
+                                                (.append buf ">>>>>>>>(exception) Block ")
+                                                (.-id handler))
+                                              "\t")
+                                            "NULL")
+                                   new_line_separator)
+                          (for-each [^String exceptionType exceptionTypes]
+                            (.append (.append (.append
+                                                (.append
+                                                  (.append buf ">>>>>>>>(exception) Block ")
+                                                  (.-id handler))
+                                                "\t")
+                                              exceptionType)
+                                     new_line_separator)))))))
+            (.append (.append buf "----- ----- -----") new_line_separator))
+          (.toString buf))))
+
+  (method ^:public inlineJsr ^void [this ^StructClass cl ^StructMethod mt]
+    (.processJsr this)
+    (.removeJsr this cl mt)
+    (.removeMarkers this)
+    (DeadCodeHelper/removeEmptyBlocks this))
+
+  (method ^:public removeBlock ^void [this ^BasicBlock block]
+    (while (> (.size (.getSuccs block)) 0)
+      (.removeSuccessor block (cast BasicBlock (.get (.getSuccs block) 0))))
+    (while (> (.size (.getSuccExceptions block)) 0)
+      (.removeSuccessorException block (cast BasicBlock (.get (.getSuccExceptions block) 0))))
+    (while (> (.size (.getPreds block)) 0)
+      (.removeSuccessor (cast BasicBlock (.get (.getPreds block) 0)) block))
+    (while (> (.size (.getPredExceptions block)) 0)
+      (.removeSuccessorException (cast BasicBlock (.get (.getPredExceptions block) 0)) block))
+    (.removePredecessor (.-last this) block)
+    (.removeWithKey (.-blocks this) (Integer/valueOf (.-id block)))
+    (loop [^int i (unchecked-subtract-int (.size (.-exceptions this)) 1)]
+      (when (>= i 0)
+        (let [range (cast ExceptionRangeCFG (.get (.-exceptions this) i))]
+          (if (identical? (.getHandler range) block)
+              (do (.remove (.-exceptions this) i) (recur (unchecked-dec-int i)))
+              (let [^{:tag (List BasicBlock)} lstRange (.getProtectedRange range)]
+                (.remove lstRange block)
+                (if (.isEmpty lstRange)
+                    (do (.remove (.-exceptions this) i) (recur (unchecked-dec-int i)))
+                    (recur (unchecked-dec-int i))))))))
+    (.removeIf (.entrySet (.-subroutines this))
+               (lambda Predicate ^boolean [^Map$Entry ent]
+                 (or (identical? (.getKey ent) block) (identical? (.getValue ent) block)))))
+
+  (method ^:public getExceptionRange ^ExceptionRangeCFG [this ^BasicBlock handler ^BasicBlock block]
+    (loop [^int i (unchecked-subtract-int (.size (.-exceptions this)) 1)]
+      (when (>= i 0)
+        (let [range (cast ExceptionRangeCFG (.get (.-exceptions this) i))]
+          (if (and (identical? (.getHandler range) handler)
+                   (.contains (.getProtectedRange range) block))
+              (return range)
+              (recur (unchecked-dec-int i))))))
+    nil)
+
+  (method ^:private buildBlocks ^void [this ^FullInstructionSequence instrseq]
+    (let [states (ControlFlowGraph/findStartInstructions instrseq)
+          ^{:tag (Map Integer BasicBlock)} mapInstrBlocks (.createBasicBlocks this states instrseq)]
+      (.connectBlocks this mapInstrBlocks)
+      (.setExceptionEdges this instrseq mapInstrBlocks)
+      (.setSubroutineEdges this)))
+
+  (method ^:private ^:static findStartInstructions ^short/1 [^FullInstructionSequence seq]
+    (let [len (.length seq)
+          inststates (new short/1 len)]
+      (for-each [^ExceptionHandler handler (.getHandlers (.exceptionTable seq))]
+        (aset inststates (.from handler) 1)
+        (aset inststates (.handler handler) 1)
+        (when (< (.to handler) len) (aset inststates (.to handler) 1)))
+      (loop [^int i 0]
+        (when (< i len)
+          (let [instr (.getInstr seq i)]
+            (switch (.-group instr)
+              2
+                (do
+                  (aset inststates (.-destination (cast JumpInstruction instr)) 1)
+                  (when (< (unchecked-add-int i 1) len) (aset inststates (unchecked-add-int i 1) 1))
+                  (recur (unchecked-inc-int i)))
+              6
+                (do
+                  (when (< (unchecked-add-int i 1) len) (aset inststates (unchecked-add-int i 1) 1))
+                  (recur (unchecked-inc-int i)))
+              3
+                (let [swinstr (cast SwitchInstruction instr)
+                      dests (.getDestinations swinstr)]
+                  (loop [^int j (unchecked-subtract-int (alength dests) 1)]
+                    (when (>= j 0) (aset inststates (aget dests j) 1) (recur (unchecked-dec-int j))))
+                  (aset inststates (.getDefaultDestination swinstr) 1)
+                  (if (< (unchecked-add-int i 1) len)
+                      (do (aset inststates (unchecked-add-int i 1) 1) (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i))))
+              (4 5) (recur (unchecked-inc-int i))
+              (recur (unchecked-inc-int i))))))
+      (aset inststates 0 1)
+      inststates))
+
+  (method ^:private createBasicBlocks ^{:tag (Map Integer BasicBlock)} [this ^short/1 startblock
+                                                                        ^FullInstructionSequence instrSeq]
+    (let [^{:tag (Map Integer BasicBlock)} mapInstrBlocks (^:diamond HashMap.)]
+      (set! (.-blocks this) (^:diamond VBStyleCollection.))
+      (let [^:mutable ^InstructionSequence currseq nil
+            ^:mutable ^{:tag (List Integer)} lstOffs nil
+            len (alength startblock)
+            ^:mutable ^short counter 0
+            ^:mutable ^BasicBlock currentBlock nil]
+        (loop [^int i 0]
+          (when (< i len)
+            (when (== (aget startblock i) 1)
+              (set! counter (unchecked-short (unchecked-inc-int counter)))
+              (set! currentBlock (BasicBlock. counter))
+              (set! currseq (.getSeq currentBlock))
+              (set! lstOffs (.getInstrOldOffsets currentBlock))
+              (.addWithKey (.-blocks this) currentBlock (Integer/valueOf (.-id currentBlock))))
+            (aset startblock i counter)
+            (.put mapInstrBlocks (Integer/valueOf i) currentBlock)
+            (java-assert (and (some? currseq) (some? lstOffs)))
+            (let [instr (.getInstr instrSeq i)]
+              (.addInstruction currseq instr)
+              (.add lstOffs (Integer/valueOf (.-startOffset instr)))
+              (recur (unchecked-inc-int i)))))
+        (set! (.-first this) (cast BasicBlock (.get (.-blocks this) 0)))
+        (set! counter (unchecked-short (unchecked-inc-int counter)))
+        (set! (.-last this) (BasicBlock. counter))
+        (.put mapInstrBlocks (Integer/valueOf len) (.-last this))
+        (set! (.-last_id this) counter)
+        mapInstrBlocks)))
+
+  (method ^:private connectBlocks ^void [this ^{:tag (Map Integer BasicBlock)} mapInstrBlocks]
+    (loop [^int i 0]
+      (when (< i (.size (.-blocks this)))
+        (let [block (cast BasicBlock (.get (.-blocks this) i))
+              instr (.getLastInstruction block)]
+          (switch (.-group instr)
+            (1 4 5)
+              (if (< i (unchecked-subtract-int (.size (.-blocks this)) 1))
+                  (let [nextBlock (cast BasicBlock (.get (.-blocks this) (unchecked-add-int i 1)))]
+                    (.addSuccessor block nextBlock)
+                    (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))
+            2
+              (let [dest (.-destination (cast JumpInstruction instr))]
+                (.addSuccessor block (cast BasicBlock (.get mapInstrBlocks (Integer/valueOf dest))))
+                (if (and (.canFallThrough instr)
+                         (< i (unchecked-subtract-int (.size (.-blocks this)) 1)))
+                    (do
+                      (.addSuccessor block
+                                     (cast BasicBlock
+                                           (.get (.-blocks this) (unchecked-add-int i 1))))
+                      (recur (unchecked-inc-int i)))
+                    (recur (unchecked-inc-int i))))
+            3
+              (let [swInstr (cast SwitchInstruction instr)
+                    defaultDestination (.getDefaultDestination swInstr)]
+                (.addSuccessor block
+                               (cast BasicBlock
+                                     (.get mapInstrBlocks (Integer/valueOf defaultDestination))))
+                (for-each [^int destination (.getDestinations swInstr)]
+                  (.addSuccessor block
+                                 (cast BasicBlock
+                                       (.get mapInstrBlocks (Integer/valueOf destination)))))
+                (recur (unchecked-inc-int i)))
+            6
+              (if (not (== (.-opcode instr) CodeConstants/opc_ret))
+                  (do (.addPredecessor (.-last this) block) (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))
+            (throw (IllegalStateException. "Unknown instruction group")))))))
+
+  (method ^:private setExceptionEdges ^void [this ^FullInstructionSequence instrseq
+                                             ^{:tag (Map Integer BasicBlock)} instrBlocks]
+    (set! (.-exceptions this) (^:diamond ArrayList.))
+    (let [^{:tag (Map String ExceptionRangeCFG)} mapRanges (^:diamond HashMap.)
+          endInstructionBlocks (unchecked-add-int (.size (.-blocks this)) 1)]
+      (for-each [^ExceptionHandler handler (.getHandlers (.exceptionTable instrseq))]
+        (let [from (cast BasicBlock (.get instrBlocks (Integer/valueOf (.from handler))))
+              to (cast BasicBlock (.get instrBlocks (Integer/valueOf (.to handler))))
+              handle (cast BasicBlock (.get instrBlocks (Integer/valueOf (.handler handler))))
+              key (java-str (.-id from) ":" (.-id to) ":" (.-id handle))]
+          (if (.containsKey mapRanges key)
+              (let [range (cast ExceptionRangeCFG (.get mapRanges key))]
+                (.addExceptionType range (.exceptionClass handler)))
+              (let [^{:tag (List BasicBlock)} protectedRange (^:diamond ArrayList.)]
+                (loop [^int j (.-id from)]
+                  (when (< j (.-id to))
+                    (let [block (cast BasicBlock (.getWithKey (.-blocks this) (Integer/valueOf j)))]
+                      (.add protectedRange block)
+                      (.addSuccessorException block handle)
+                      (recur (unchecked-inc-int j)))))
+                (let [range (ExceptionRangeCFG. protectedRange handle (.exceptionClass handler))]
+                  (.put mapRanges key range)
+                  (.add (.-exceptions this) range))))))))
+
+  (method ^:private setSubroutineEdges ^void [this]
+    (let [^{:tag (Map BasicBlock BasicBlock)} subroutines (^:diamond LinkedHashMap.)]
+      (for-each [^BasicBlock block (.-blocks this)]
+        (when (== (.-opcode (.getLastInstr (.getSeq block))) 168)
+          (let [^{:tag (LinkedList BasicBlock)} stack (^:diamond LinkedList.)
+                ^{:tag (LinkedList (LinkedList BasicBlock))} stackJsrStacks (^:diamond LinkedList.)
+                ^{:tag (Set BasicBlock)} setVisited (^:diamond HashSet.)]
+            (.add stack block)
+            (.add stackJsrStacks (^:diamond LinkedList.))
+            (while (not (.isEmpty stack))
+              (let [node (cast BasicBlock (.removeFirst stack))
+                    ^{:tag (LinkedList BasicBlock)} jsrstack (cast
+                                                               LinkedList
+                                                               (.removeFirst stackJsrStacks))]
+                (.add setVisited node)
+                (switch (.-opcode (.getLastInstr (.getSeq node)))
+                  168 (.add jsrstack node)
+                  169
+                    (let [enter (cast BasicBlock (.getLast jsrstack))
+                          exit (cast BasicBlock
+                                     (.getWithKey
+                                       (.-blocks this)
+                                       (Integer/valueOf (unchecked-add-int (.-id enter) 1))))]
+                      (when (nil? exit) (throw (RuntimeException. "ERROR: last instruction jsr")))
+                      (when-not (.isSuccessor node exit) (.addSuccessor node exit))
+                      (.removeLast jsrstack)
+                      (.put subroutines enter exit)))
+                (when-not (.isEmpty jsrstack)
+                  (for-each [^BasicBlock succ (.getSuccs node)]
+                    (when-not (.contains setVisited succ)
+                      (.add stack succ)
+                      (.add stackJsrStacks (^:diamond LinkedList. jsrstack))))))))))
+      (set! (.-subroutines this) subroutines)))
+
+  (method ^:private processJsr ^void [this]
+    (while (not (== (.processJsrRanges this) 0))))
+
+  (method ^:private processJsrRanges ^int [this]
+    (let [^{:tag (List JsrRecord)} lstJsrAll (^:diamond ArrayList.)]
+      (for-each [^{:tag (Map$Entry BasicBlock BasicBlock)} ent (.entrySet (.-subroutines this))]
+        (let [jsr (cast BasicBlock (.getKey ent))
+              ret (cast BasicBlock (.getValue ent))]
+          (.add lstJsrAll (JsrRecord. jsr (.getJsrRange this jsr ret) ret))))
+      (let [^{:tag (List JsrRecord)} lstJsr (^:diamond ArrayList.)]
+        (for-each [^JsrRecord arr lstJsrAll]
+          (let [^:mutable ^int i 0]
+            (while (< i (.size lstJsr))
+              (let [arrJsr (cast JsrRecord (.get lstJsr i))]
+                (when (.contains (.-range arrJsr) (.-jsr arr)) (break)))
+              (set! i (unchecked-inc-int i)))
+            (.add lstJsr i arr)))
+        (loop [^int i 0]
+          (when (< i (.size lstJsr))
+            (let [arr (cast JsrRecord (.get lstJsr i))
+                  ^{:tag (Set BasicBlock)} set (.-range arr)]
+              (loop [^int j (unchecked-add-int i 1)]
+                (when (< j (.size lstJsr))
+                  (let [arr1 (cast JsrRecord (.get lstJsr j))
+                        ^{:tag (Set BasicBlock)} set1 (.-range arr1)]
+                    (if (and (not (.contains set (.-jsr arr1))) (not (.contains set1 (.-jsr arr))))
+                        (let [^{:tag (Set BasicBlock)} setc (^:diamond HashSet. set)]
+                          (.retainAll setc set1)
+                          (if (not (.isEmpty setc))
+                              (do (.splitJsrRange this (.-jsr arr) (.-ret arr) setc) (return 1))
+                              (recur (unchecked-inc-int j))))
+                        (recur (unchecked-inc-int j))))))
+              (recur (unchecked-inc-int i)))))
+        0)))
+
+  (method ^:private getJsrRange ^{:tag (Set BasicBlock)} [this ^BasicBlock jsr ^BasicBlock ret]
+    (let [^{:tag (Set BasicBlock)} blocks (^:diamond HashSet.)
+          ^{:tag (List BasicBlock)} lstNodes (^:diamond LinkedList.)]
+      (.add lstNodes jsr)
+      (let [dom (cast BasicBlock (.get (.getSuccs jsr) 0))]
+        (while (not (.isEmpty lstNodes))
+          (let [node (cast BasicBlock (^[int] List/.remove lstNodes 0))]
+            (loop [^int j 0]
+              (when (< j 2)
+                (let [^:mutable ^{:tag (List BasicBlock)} lst nil]
+                  (if (== j 0)
+                      (do
+                        (when (and (== (.-opcode (.getLastInstruction node)) 169)
+                                   (.contains (.getSuccs node) ret))
+                          (continue (unchecked-inc-int j)))
+                        (set! lst (.getSuccs node)))
+                      (do
+                        (when (identical? node jsr) (continue (unchecked-inc-int j)))
+                        (set! lst (.getSuccExceptions node))))
+                  (label :label75
+                    (loop [^int i (unchecked-subtract-int (.size lst) 1)]
+                      (when (>= i 0)
+                        (let [child (cast BasicBlock (.get lst i))]
+                          (if (not (.contains blocks child))
+                              (do
+                                (when-not (identical? node jsr)
+                                  (loop [^int k 0]
+                                    (if (< k (.size (.getPreds child)))
+                                        (if (not
+                                              (DeadCodeHelper/isDominator
+                                                this
+                                                (cast BasicBlock (.get (.getPreds child) k))
+                                                dom))
+                                            (continue :label75 (unchecked-dec-int i))
+                                            (recur (unchecked-inc-int k)))
+                                        nil))
+                                  (loop [^int k 0]
+                                    (if (< k (.size (.getPredExceptions child)))
+                                        (if (not
+                                              (DeadCodeHelper/isDominator
+                                                this
+                                                (cast
+                                                  BasicBlock
+                                                  (.get (.getPredExceptions child) k))
+                                                dom))
+                                            (continue :label75 (unchecked-dec-int i))
+                                            (recur (unchecked-inc-int k)))
+                                        nil)))
+                                (when-not (identical? child (.-last this)) (.add blocks child))
+                                (.add lstNodes child)
+                                (recur (unchecked-dec-int i)))
+                              (recur (unchecked-dec-int i)))))))
+                  (recur (unchecked-inc-int j)))))))
+        blocks)))
+
+  (method ^:private splitJsrRange ^void [this ^BasicBlock jsr ^BasicBlock ret
+                                         ^{:tag (Set BasicBlock)} common_blocks]
+    (let [^{:tag (List BasicBlock)} lstNodes (^:diamond LinkedList.)
+          ^{:tag (Map Integer BasicBlock)} mapNewNodes (^:diamond HashMap.)]
+      (.add lstNodes jsr)
+      (.put mapNewNodes (Integer/valueOf (.-id jsr)) jsr)
+      (while (not (.isEmpty lstNodes))
+        (let [node (cast BasicBlock (^[int] List/.remove lstNodes 0))]
+          (loop [^int j 0]
+            (when (< j 2)
+              (let [^:mutable ^{:tag (List BasicBlock)} lst nil]
+                (if (== j 0)
+                    (do
+                      (when (and (== (.-opcode (.getLastInstruction node)) 169)
+                                 (.contains (.getSuccs node) ret))
+                        (continue (unchecked-inc-int j)))
+                      (set! lst (.getSuccs node)))
+                    (do
+                      (when (identical? node jsr) (continue (unchecked-inc-int j)))
+                      (set! lst (.getSuccExceptions node))))
+                (loop [^int i (unchecked-subtract-int (.size lst) 1)]
+                  (when (>= i 0)
+                    (let [child (cast BasicBlock (.get lst i))
+                          childid (.-id child)]
+                      (cond
+                        (.containsKey mapNewNodes (Integer/valueOf childid))
+                          (do
+                            (.replaceSuccessor node
+                                               child
+                                               (cast
+                                                 BasicBlock
+                                                 (.get mapNewNodes (Integer/valueOf childid))))
+                            (recur (unchecked-dec-int i)))
+                        (.contains common_blocks child)
+                          (let [copy (.cloneBlock
+                                       child
+                                       (set! (.-last_id this) (unchecked-inc-int (.-last_id this))))]
+                            (if (and (== (.-opcode (.getLastInstruction copy)) 169)
+                                     (.contains (.getSuccs child) ret))
+                                (do (.addSuccessor copy ret) (.removeSuccessor child ret))
+                                (loop [^int k 0]
+                                  (when (< k (.size (.getSuccs child)))
+                                    (.addSuccessor
+                                      copy
+                                      (cast BasicBlock (.get (.getSuccs child) k)))
+                                    (recur (unchecked-inc-int k)))))
+                            (loop [^int k 0]
+                              (when (< k (.size (.getSuccExceptions child)))
+                                (.addSuccessorException
+                                  copy
+                                  (cast BasicBlock (.get (.getSuccExceptions child) k)))
+                                (recur (unchecked-inc-int k))))
+                            (.add lstNodes copy)
+                            (.put mapNewNodes (Integer/valueOf childid) copy)
+                            (when (.contains (.getPreds (.-last this)) child)
+                              (.addPredecessor (.-last this) copy))
+                            (.replaceSuccessor node child copy)
+                            (.addWithKey (.-blocks this) copy (Integer/valueOf (.-id copy)))
+                            (recur (unchecked-dec-int i)))
+                        :else
+                          (do
+                            (.put mapNewNodes (Integer/valueOf childid) child)
+                            (recur (unchecked-dec-int i)))))))
+                (recur (unchecked-inc-int j)))))))
+      (.splitJsrExceptionRanges this common_blocks mapNewNodes)))
+
+  (method ^:private splitJsrExceptionRanges ^void [this ^{:tag (Set BasicBlock)} common_blocks
+                                                   ^{:tag (Map Integer BasicBlock)} mapNewNodes]
+    (loop [^int i (unchecked-subtract-int (.size (.-exceptions this)) 1)]
+      (when (>= i 0)
+        (let [range (cast ExceptionRangeCFG (.get (.-exceptions this) i))
+              ^{:tag (List BasicBlock)} lstRange (.getProtectedRange range)
+              ^{:tag (HashSet BasicBlock)} setBoth (^:diamond HashSet. common_blocks)]
+          (.retainAll setBoth lstRange)
+          (if (> (.size setBoth) 0)
+              (let [^:mutable ^{:tag (List BasicBlock)} lstNewRange nil]
+                (if (== (.size setBoth) (.size lstRange))
+                    (do
+                      (set! lstNewRange (^:diamond ArrayList.))
+                      (let [newRange (ExceptionRangeCFG.
+                                       lstNewRange
+                                       (cast BasicBlock
+                                             (.get
+                                               mapNewNodes
+                                               (Integer/valueOf (.-id (.getHandler range)))))
+                                       (.getExceptionTypes range))]
+                        (.add (.-exceptions this) newRange)))
+                    (set! lstNewRange lstRange))
+                (for-each [^BasicBlock block setBoth]
+                  (.add lstNewRange
+                        (cast BasicBlock (.get mapNewNodes (Integer/valueOf (.-id block))))))
+                (recur (unchecked-dec-int i)))
+              (recur (unchecked-dec-int i)))))))
+
+  (method ^:private removeJsr ^void [this ^StructClass cl ^StructMethod mt]
+    (ControlFlowGraph/removeJsrInstructions (.getPool cl)
+                                            (.-first this)
+                                            (DataPoint/getInitialDataPoint cl mt)))
+
+  (method ^:private ^:static removeJsrInstructions ^void [^ConstantPool pool ^BasicBlock block
+                                                          ^DataPoint data]
+    (let [^{:tag (ListStack VarType)} stack (.getStack data)
+          seq (.getSeq block)]
+      (let [^:mutable ^int i 0]
+        (while (< i (.length seq))
+          (let [instr (.getInstr seq i)
+                ^:mutable ^VarType var nil]
+            (when (or (== (.-opcode instr) 58) (== (.-opcode instr) 87))
+              (set! var (cast VarType (.getByOffset stack -1))))
+            (InstructionImpact/stepTypes data instr pool)
+            (switch (.-opcode instr)
+              (58 87)
+                (when (identical? (.-type var) CodeType/ADDRESS)
+                  (.removeInstruction seq i)
+                  (set! i (unchecked-dec-int i)))
+              (168 169) (do (.removeInstruction seq i) (set! i (unchecked-dec-int i)))))
+          (set! i (unchecked-inc-int i))))
+      (set! (.-mark block) 1)
+      (loop [^int i 0]
+        (when (< i (.size (.getSuccs block)))
+          (let [suc (cast BasicBlock (.get (.getSuccs block) i))]
+            (if (not (== (.-mark suc) 1))
+                (do
+                  (ControlFlowGraph/removeJsrInstructions pool suc (.copy data))
+                  (recur (unchecked-inc-int i)))
+                (recur (unchecked-inc-int i))))))
+      (loop [^int i 0]
+        (when (< i (.size (.getSuccExceptions block)))
+          (let [suc (cast BasicBlock (.get (.getSuccExceptions block) i))]
+            (if (not (== (.-mark suc) 1))
+                (let [point (DataPoint.)]
+                  (.setLocalVariables point (^:diamond ArrayList. (.getLocalVariables data)))
+                  (.push (.getStack point) (VarType. CodeType/OBJECT 0 "java/lang/Object"))
+                  (ControlFlowGraph/removeJsrInstructions pool suc point)
+                  (recur (unchecked-inc-int i)))
+                (recur (unchecked-inc-int i))))))))
+
+  (method ^:public getReversePostOrder ^{:tag (List BasicBlock)} [this]
+    (let [^{:tag (List BasicBlock)} res (^:diamond LinkedList.)]
+      (ControlFlowGraph/addToReversePostOrderListIterative (.-first this) res)
+      res))
+
+  (method ^:private ^:static addToReversePostOrderListIterative ^void [^BasicBlock root
+                                                                       ^{:tag (List (? super BasicBlock))} lst]
+    (let [^{:tag (LinkedList BasicBlock)} stackNode (^:diamond LinkedList.)
+          ^{:tag (LinkedList Integer)} stackIndex (^:diamond LinkedList.)
+          ^{:tag (Set BasicBlock)} setVisited (^:diamond HashSet.)]
+      (.add stackNode root)
+      (.add stackIndex (Integer/valueOf 0))
+      (while (not (.isEmpty stackNode))
+        (let [node (cast BasicBlock (.getLast stackNode))
+              ^:mutable index (.intValue (cast Integer (.removeLast stackIndex)))]
+          (.add setVisited node)
+          (let [^{:tag (List BasicBlock)} lstSuccs (^:diamond ArrayList. (.getSuccs node))]
+            (.addAll lstSuccs (.getSuccExceptions node))
+            (while (< index (.size lstSuccs))
+              (let [succ (cast BasicBlock (.get lstSuccs index))]
+                (when-not (.contains setVisited succ)
+                  (.add stackIndex (Integer/valueOf (unchecked-add-int index 1)))
+                  (.add stackNode succ)
+                  (.add stackIndex (Integer/valueOf 0))
+                  (break))
+                (set! index (unchecked-inc-int index))))
+            (when (== index (.size lstSuccs)) (.add lst 0 node) (.removeLast stackNode)))))))
+
+  (method ^:public getBlocks ^{:tag (VBStyleCollection BasicBlock Integer)} [this]
+    (.-blocks this))
+
+  (method ^:public getFirst ^BasicBlock [this] (.-first this))
+
+  (method ^:public setFirst ^void [this ^BasicBlock first]
+    (set! (.-first this) first))
+
+  (method ^:public getExceptions ^{:tag (List ExceptionRangeCFG)} [this]
+    (.-exceptions this))
+
+  (method ^:public getLast ^BasicBlock [this] (.-last this))
+
+  (method ^:public getFinallyExits ^{:tag (Set BasicBlock)} [this]
+    (.-finallyExits this))
+
+  (method ^:public getSequence ^FullInstructionSequence [this]
+    (.-sequence this))
+
+  (method ^:public addComment ^void [this ^String comment]
+    (when (nil? (.-commentLines this)) (set! (.-commentLines this) (^:diamond LinkedHashSet.)))
+    (.add (.-commentLines this) comment))
+
+  (defclass ^:private ^:static ^:final JsrRecord
+    (field ^:private ^:final ^BasicBlock jsr)
+
+    (field ^:private ^:final ^{:tag (Set BasicBlock)} range)
+
+    (field ^:private ^:final ^BasicBlock ret)
+
+    (constructor ^:private [this ^BasicBlock jsr ^{:tag (Set BasicBlock)} range ^BasicBlock ret]
+      (set! (.-jsr this) jsr)
+      (set! (.-range this) range)
+      (set! (.-ret this) ret))))

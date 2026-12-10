@@ -1,0 +1,94 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/plugins/PluginContext.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main.plugins)
+
+(import '(decompiler.api.java ClassPassLocation JavaPassLocation JavaPassRegistrar)
+        '(decompiler.api.plugin LanguageSpec Plugin PluginOptions$AddDefaults)
+        '(decompiler.api.plugin.pass ClassPass NamedPass PassContext)
+        '(decompiler.main ClassesProcessor$ClassNode DecompilerContext)
+        '(decompiler.main.cloiure CloiurePlugin)
+        '(decompiler.main.decompiler CancelationManager)
+        '(decompiler.main.extern IVariableNamingFactory)
+        '(decompiler.struct StructClass)
+        '(java.util ArrayList Collections HashMap HashSet List Map Set)
+        '(java.util.function Consumer))
+
+(defclass ^:public PluginContext
+  (field ^:private ^:final ^{:tag (List Plugin)} plugins (^:diamond ArrayList.))
+
+  (field ^:private ^boolean initialized false)
+
+  (field ^:private ^{:tag (Map JavaPassLocation (List NamedPass))} passes (^:diamond HashMap.))
+
+  (field ^:private ^{:tag (Map ClassPassLocation (List ClassPass))} classPasses
+    (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map Plugin LanguageSpec)} languageSpecs (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Set String)} ids (^:diamond HashSet.))
+
+  (field ^:private ^:static ^:final ^{:tag (List Plugin)} BUILT_IN (List/of (CloiurePlugin.)))
+
+  (method ^:public ^:static getCurrentContext ^PluginContext []
+    (.getPluginContext (.-structContext (DecompilerContext/getCurrentContext))))
+
+  (method ^:private registerPlugin ^void [this ^Plugin plugin]
+    (.add (.-plugins this) plugin))
+
+  (method ^:public findPlugins ^int [this]
+    (for-each [^Plugin plugin BUILT_IN] (.registerPlugin this plugin))
+    (.size (.-plugins this)))
+
+  (method ^:public initialize ^void [this]
+    (when-not (.-initialized this)
+      (set! (.-initialized this) true)
+      (let [registrar (JavaPassRegistrar.)]
+        (for-each [^Plugin plugin (.-plugins this)]
+          (let [id (.id plugin)]
+            (when-not (.add (.-ids this) id)
+              (throw (IllegalStateException.
+                       (java-str "Duplicate plugin " (.getName (.getClass plugin)) " with id " id))))
+            (.initialize plugin)
+            (.registerJavaPasses plugin registrar)
+            (let [spec (.getLanguageSpec plugin)]
+              (when (some? spec) (.put (.-languageSpecs this) plugin spec))
+              (let [^{:tag (Map String Object)} props (.-properties
+                                                        (DecompilerContext/getCurrentContext))
+                    opt (.getPluginOptions plugin)]
+                (when (some? opt)
+                  (.accept (cast Consumer (.-b (.provideOptions opt)))
+                           (method-ref PluginOptions$AddDefaults props Map/.putIfAbsent)))))))
+        (set! (.-passes this) (.getPasses registrar))
+        (set! (.-classPasses this) (.getClassPasses registrar)))))
+
+  (method ^:public close ^void [this]
+    (for-each [^Plugin plugin (.-plugins this)] (.close plugin)))
+
+  (method ^:public runPasses ^boolean [this ^JavaPassLocation location ^PassContext ctx]
+    (for-each [^NamedPass pass (cast List
+                                     (.getOrDefault
+                                       (.-passes this)
+                                       location
+                                       (Collections/emptyList)))]
+      (CancelationManager/checkCanceled)
+      (when (and (.run pass ctx) (.isLoop location)) (return true)))
+    false)
+
+  (method ^:public runClassPasses ^void [this ^ClassPassLocation location
+                                         ^ClassesProcessor$ClassNode node]
+    (for-each [^ClassPass pass (cast List (.getOrDefault (.-classPasses this) location (List/of)))]
+      (.run pass node)))
+
+  (method ^:public getLanguageSpec ^LanguageSpec [this ^StructClass cl]
+    (for-each [^Plugin plugin (.-plugins this)]
+      (let [spec (cast LanguageSpec (.get (.-languageSpecs this) plugin))]
+        (when (and (some? spec) (.isLanguage (.-chooser spec) cl)) (return spec))))
+    nil)
+
+  (method ^:public getVariableRenamer ^IVariableNamingFactory [this]
+    (for-each [^Plugin plugin (.-plugins this)]
+      (let [factory (.getRenamingFactory plugin)] (when (some? factory) (return factory))))
+    nil)
+
+  (method ^:public getPlugins ^{:tag (List Plugin)} [this]
+    (Collections/unmodifiableList (.-plugins this))))
