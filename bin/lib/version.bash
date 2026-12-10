@@ -87,6 +87,10 @@ arbace_crop_paths=(
   # (ML8) and the scripts' libraries; mlir/ and test/mlir/ are outside every key already
   arbace/repr/mlir.ae 'arbace/repr/mlir/*' 'arbace/mlir/*' arbace/filecheck.ae 'arbace/filecheck/*' go/arbace/mliri.ae 'go/arbace/mliri/*'
   'bin/lib/repr-mlir/*' 'bin/lib/mliri/*'
+  # JavaScript (doc/js/JS-SURVEY.md §13.2, JS0, queue 658): repr/js, the crop's namespaces (arbace.js.*), the reader's and the later
+  # interpreter's Go forms (go/arbace/js, go/arbace/jsi) and the scripts' libraries; js/, test/js/ and doc/js/ are outside every key already
+  arbace/repr/js.ae 'arbace/repr/js/*' arbace/js.ae 'arbace/js/*' go/arbace/js.ae 'go/arbace/js/*' go/arbace/jsi.ae 'go/arbace/jsi/*'
+  'bin/lib/repr-js/*' 'bin/lib/jsi/*'
 )
 # W-P3 (a) (doc/W-WINDOW.md, PYS30 (a)'s reason): the embedded crops' Go forms, which c2j's compilation of the namespaces never
 # depends on (it analyzes the runtime's classes, not their Go natives), stay out of arbace_runtime_key alone

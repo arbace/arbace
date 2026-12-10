@@ -1721,3 +1721,14 @@ mlir-import-intrinsics: ## ML9's import: the intrinsic table mlir/llvm-import-in
 .PHONY: mlir-runner-check
 mlir-runner-check: ## ML9: test/mlir-runner's programs (but eval's async five), a module in the llvm dialect on Arbace's mlir-runner (Q's translation, llvmi's lowering, ci with the runner utilities), any other on mliri, judged by their own CHECK lines against test/mlir/runner-results.edn, the classes and the controls (bin/repr-mlir runner check [--record]; RECORD=1)
 	bin/repr-mlir runner check $(if $(RECORD),--record)
+
+## JavaScript's corpora (JS0, doc/js/JS-SURVEY.md §8; bin/repr-js corpus)
+.PHONY: js-corpus-fetch js-corpus-check js-corpus-list js-corpus-test
+js-corpus-fetch: ## test262, TypeScript's cases and typescript-go fetched by their pins into the main checkout's .tmp/js-corpora, checked and stamped; ID=NAME one (needs the network; bin/repr-js corpus fetch)
+	bin/repr-js corpus fetch $(ID)
+js-corpus-check: ## the three fetched trees' commit and tree ids, QuickJS's module and Arbace's own files verified against their pins (bin/repr-js corpus check); ID=NAME one
+	bin/repr-js corpus check $(ID)
+js-corpus-list: ## the corpora's files as TSVs in .tmp/repr-js/lists with counts (test262's with each test's goals, negative, async, features, flags), ID=NAME one (bin/repr-js corpus list)
+	bin/repr-js corpus list $(ID)
+js-corpus-test: ## the fetch and check on a fabricated repository, the front matter's reader on fabricated files, and their negative controls; no network (bin/repr-js corpus test)
+	bin/repr-js corpus test
