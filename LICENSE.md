@@ -2800,10 +2800,21 @@ covers what.
   `read.bash` and `check.bash`, `test/js/features.edn`, `test/js/read-known.edn` and `test/js/read-results.edn` are Arbace's own:
   written after ECMA-262 (the 2026 edition and the 2027 draft at test262's pin) with acorn's design (github.com/acornjs/acorn,
   MIT License: a recursive descent whose cover grammars are reinterpreted, its scope and destructuring records) as the model; no
-  code copied. `go/arbace/js/unicodeprops.ae` holds the General_Category and Script values and aliases of the Unicode Character
+  code copied, but for the ports of typescript-go the next item names. `go/arbace/js/unicodeprops.ae` holds the General_Category and Script values and aliases of the Unicode Character
   Database 17.0.0's `PropertyValueAliases.txt` as jdk26u carries it (Unicode License V3, section "ICU4J, the Unicode Character
   Database and CLDR (in jdk26u)" below). `test/js/features.edn` names the features, titles and links of test262's `features.txt`
   at its pin (data).
+- JS2's TypeScript (doc/js/SPEC.md §9; queue 658): `go/arbace/js/ts.ae` (the grammar TypeScript adds to ECMAScript, its lookaheads
+  and speculative parses) and the top-level-await reparse in `go/arbace/js/parser.ae` (typescript-go's `reparseTopLevelAwait`)
+  are ports of typescript-go's `internal/parser/parser.go` (github.com/microsoft/typescript-go, tag `typescript/v7.0.2`,
+  `2bd066d87f5b`, test/js/corpora.edn's `:typescript-go`), and `test/js/ts-parser-codes.edn` holds the codes, names and messages
+  of the diagnostics its `internal/parser` and `internal/scanner` raise, from its `internal/diagnostics` table (data, printed by
+  `go/arbace/jsi/tscodes.ae`): under the Apache License 2.0 (section "typescript-go: Apache License 2.0" below). JS2's other files
+  are Arbace's own: `go/arbace/js/dumpts.ae`, whose node names are typescript-estree's (JSS4 (a): the names alone); `go/arbace/jsi/tscase.ae`, which splits
+  a case into its units by the rules of TypeScript's harness (microsoft/TypeScript `src/harness/harnessIO.ts` at the cases' pin,
+  read for its rules); the strips `go/arbace/js/strip.ae` and `arbace/repr/js/strip.ae`, which lower to the JavaScript tsc and
+  esbuild emit (calls to tsc's helper `__decorate`, whose text they do not hold); no code copied. `test/js/ts-known.edn` and
+  `test/js/ts-results.edn` are records.
 - `arbace/mlir/diag.ae`, `arbace/mlir/verify.ae` and `arbace/mlir/diag/check.ae` (`arbace.mlir.diag`, `arbace.mlir.verify`,
   `arbace.mlir.diag.check`, MLIR's crop, ML6, doc/mlir/VERIFY.md; queue 633, track M): ports of parts of the LLVM Project from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), function for function, each citing its
@@ -3535,6 +3546,15 @@ Copyright 2022 The Ebitengine Authors (https://github.com/ebitengine/purego, v0.
 `LICENSE` is the Apache License, Version 2.0, January 2004, whose text is given in full in the
 section "Murmur3 (Guava): Apache License 2.0" above (purego's file also carries the license's
 appendix, "How to apply the Apache License to your work", which states no further terms).
+
+## typescript-go: Apache License 2.0
+
+typescript-go, Microsoft Corporation and its contributors (https://github.com/microsoft/typescript-go, tag
+`typescript/v7.0.2`, `2bd066d87f5bafd315be9f40889d0a60b9e58e0b`; its files carry no copyright line). typescript-go's `LICENSE`
+is the Apache License, Version 2.0, January 2004, whose text is given in full in the section "Murmur3 (Guava): Apache License
+2.0" above. Its `NOTICE.txt` gives the notices of the third parties it incorporates (DefinitelyTyped, the Unicode data, the
+Document Object Model, Web Background Synchronization and WebGL typings, xxh3, go-json-experiment and golang.org/x/sync); none
+of them pertains to `internal/parser`, `internal/scanner` or `internal/diagnostics`, the parts ported or held as data here.
 
 ## The WebAssembly specification's reference interpreter and testsuite: Apache License 2.0
 
