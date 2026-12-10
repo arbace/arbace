@@ -1742,3 +1742,9 @@ js-check-ts: ## JS2: TypeScript's compiler and conformance cases read, round tri
 	bin/repr-js check typescript
 js-strip: ## JS2: a TypeScript file stripped to JavaScript, FILE=PATH, MIRROR=1 arbace.repr.js.strip's (bin/repr-js strip)
 	bin/repr-js strip $(if $(MIRROR),--mirror) $(FILE)
+
+.PHONY: js-page js-check-page
+js-page: ## JS3: the page of the app in DIR=PATH (its page.edn) built by repr/js alone into OUT=PATH (default .tmp/repr-js/page/NAME): its TypeScript stripped, its imports resolved, printed, with index.html and manifest.edn; serve it with bin/wasm serve (bin/js page)
+	bin/js page $(DIR) $(OUT)
+js-check-page: ## JS3: the page build's check over test/js/web/*: two builds equal, no host name or time, expected.sha256, two negative controls, the printed modules read back by JS1, jsi's strips equal to the mirror's; RECORD=1 writes the records (bin/repr-js check page)
+	bin/repr-js check page $(if $(RECORD),--record)
