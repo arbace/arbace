@@ -1210,6 +1210,8 @@
         (5 6) (BytecodeCode/pushObj a \I (Integer/valueOf (BytecodeCode/switchIndex d (aget vs 0) (.intValue (cast Integer (aget vs 1))))))
         8 (BytecodeCode/pushObj a (.-ret d) (RT/get (aget vs 0) (.-value d)))
         9 (BytecodeCode/pushObj a (.-ret d) (BytecodeCode/reflectorSite d vs))
+        ;; a call site of any other bootstrap method (JVMS 5.4.3.6): its CallSite's current target invoked with the arguments
+        10 (BytecodeCode/pushObj a (.-ret d) (.invokeWithArguments (.getTarget (cast java.lang.invoke.CallSite (.-value d))) vs))
         (BytecodeCode/pushObj a \L (.-value d)))))
 
   ;; the frozen compiler's ReflectorCallSite: its fallback's path, Reflector's (the site's caches are the JVM's speed alone)
@@ -1322,8 +1324,52 @@
             (set! (.-owner d) (if (.isEmpty cn) nil cn))
             (set! (.-site d) (.intValue (cast Integer (.bsmArg this (aget e 3)))))
             d)
-        :else (throw (Bytecode/error 10 (java-str "bootstrap method " (.replace bsm \/ \.)
-                                                  " is not in the Go build (doc/classes/BYTECODE-SURVEY.md §4)"))))))
+        ;; any other bootstrap method, the class file's own too (kind 10): invoked as JVMS 5.4.3.6 and jdk26u's
+        ;; BootstrapMethodInvoker invoke it, its CallSite kept
+        :else (do (set! (.-kind d) 10)
+                  (set! (.-value d) (.indyBootstrap this e name desc))
+                  d))))
+
+  ;; the call site of an invokedynamic whose bootstrap method is none of the above (JVMS 5.4.3.6; jdk26u's
+  ;; java/lang/invoke/CallSite.java makeSite and BootstrapMethodInvoker.java): the bootstrap method handle invoked with a
+  ;; Lookup on this class, the name, the call site's MethodType and the static arguments (invokeWithArguments' conversions,
+  ;; a variable arity bootstrap's trailing ones collected); its value must be a CallSite of that type; an Error thrown as it
+  ;; is, anything else in a BootstrapMethodError ("CallSite bootstrap method initialization exception", its cause)
+  (method ^:private indyBootstrap [this ^int/1 e ^String name ^String desc]
+    (let [mt (java.lang.invoke.MethodType/fromMethodDescriptorString desc (.-loader bc))]
+      (try
+        (let [v (.bsmCall this e name mt)]
+          (when (not (instance? java.lang.invoke.CallSite v))
+            (throw (ClassCastException. "CallSite bootstrap method failed to produce an instance of CallSite")))
+          (let [cs (cast java.lang.invoke.CallSite v)]
+            (when (not (.equals (.type cs) mt))
+              (throw (java.lang.invoke.WrongMethodTypeException.
+                       (java-str (String/valueOf (.getTarget cs)) " should be of type " mt))))
+            cs))
+        (catch Throwable t
+          (if (instance? Error t)
+              (throw t)
+              (throw (.initCause (Bytecode/error 10 "CallSite bootstrap method initialization exception") t)))))))
+
+  ;; a bootstrap method's call (JVMS 5.4.3.6): its handle (e's first entry) invoked with a Lookup on this class (full
+  ;; privilege, as MethodHandles.lookup() in its code), the name, the type (a MethodType for a call site, a Class for a dynamic
+  ;; constant) and the static arguments resolved in order (a MethodType a MethodType; a method handle not in the Go build)
+  (method ^:private bsmCall [this ^int/1 e ^String name type]
+    (let [cf (.-cf bc)
+          args (new Object/1 (unchecked-add-int (alength e) 2))]
+      (aset args 0 (jdk.internal.jrt.Invokers/lookup (.-cls bc)))
+      (aset args 1 name)
+      (aset args 2 type)
+      (loop [^int j 1]
+        (when (< j (alength e))
+          (aset args (unchecked-add-int j 2)
+                (switch (.tag cf (aget e j))
+                  16 (java.lang.invoke.MethodType/fromMethodDescriptorString
+                       (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e j))))) (.-loader bc))
+                  15 (throw (Bytecode/error 2 "a method handle as a bootstrap method's static argument is not in the Go build"))
+                  (.bsmArg this (aget e j))))
+          (recur (unchecked-inc-int j))))
+      (.callPoolHandle this (aget e 0) args nil "a bootstrap method")))
 
   ;; a dynamic constant (JVMS 4.4.10: CONSTANT_Dynamic by ConstantBootstraps), a MethodType or a MethodHandle
   (method ^:private ldcOther [this ^int i ^int pc]
@@ -1406,24 +1452,41 @@
       (when (not (== (.tag cf (aget e 1)) 15))
         (let [a (.bsmArg this (aget e 1))]
           (throw (ClassCastException. (java-str "Cannot cast " (if (nil? a) "null" (.getName (.getClass a))) " to java.lang.invoke.MethodHandle")))))
-      (let [mh (aget e 1)
-            kind (aget (.-ia cf) mh)
-            ref (aget (.-ib cf) mh)]
+      (let [kind (aget (.-ia cf) (aget e 1))]
         (when (or (< kind 5) (> kind 9))
           (throw (Bytecode/error 2 (java-str "ConstantBootstraps.invoke of a method handle of kind " kind
-                                             " (a field's) is not in the Go build (queue 641)"))))
+                                             " (a field's) is not in the Go build (queue 641)")))))
+      ;; the static arguments after the handle, in order (a MethodType a MethodType, a method handle not in the Go build)
+      (let [args (new Object/1 (unchecked-dec-int n))]
+        (loop [^int j 2]
+          (when (< j (alength e))
+            (aset args (unchecked-subtract-int j 2)
+                  (switch (.tag cf (aget e j))
+                    16 (java.lang.invoke.MethodType/fromMethodDescriptorString
+                         (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e j))))) (.-loader bc))
+                    15 (throw (Bytecode/error 2 "ConstantBootstraps.invoke of a method handle argument is not in the Go build (queue 641)"))
+                    (.bsmArg this (aget e j))))
+            (recur (unchecked-inc-int j))))
+        (.callPoolHandle this (aget e 1) args desc "ConstantBootstraps.invoke"))))
+
+  ;; a dynamic constant of any other bootstrap method, the class file's own too (JVMS 5.4.3.6; jdk26u's
+  ;; BootstrapMethodInvoker): the bootstrap invoked with a Lookup, the name, the constant's Class and the static arguments,
+  ;; its value converted to the constant's type
+  (method ^:private condyBootstrap [this ^int/1 e ^String name ^String desc]
+    (.condyArg this desc (.bsmCall this e name (.condyClass this desc))))
+
+  ;; the call of the method handle of constant pool entry mh (kinds 5 to 9) with args (JVMS 5.4.3.5: resolved as its kind's
+  ;; instruction resolves its reference), converted to its parameters as invokeWithArguments converts an Object (a variable
+  ;; arity method's trailing ones collected), its value converted to desc's type (nil: as it is); what names the caller in
+  ;; the errors
+  (method ^:private callPoolHandle [this ^int mh ^Object/1 args ^String desc ^String what]
+    (let [cf (.-cf bc)]
+      (let [kind (aget (.-ia cf) mh)
+            ref (aget (.-ib cf) mh)]
+        (when (or (< kind 5) (> kind 9))
+          (throw (Bytecode/error 2 (java-str what " of a method handle of kind " kind
+                                             " (a field's) is not in the Go build"))))
         (let [mr (.resolveMethod this ref (switch kind 5 182 6 184 7 183 8 183 185))
-              ;; the static arguments after the handle, in order (a MethodType a MethodType, a method handle not in the Go build)
-              args (new Object/1 (unchecked-dec-int n))
-              _ (loop [^int j 2]
-                  (when (< j (alength e))
-                    (aset args (unchecked-subtract-int j 2)
-                          (switch (.tag cf (aget e j))
-                            16 (java.lang.invoke.MethodType/fromMethodDescriptorString
-                                 (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e j))))) (.-loader bc))
-                            15 (throw (Bytecode/error 2 "ConstantBootstraps.invoke of a method handle argument is not in the Go build (queue 641)"))
-                            (.bsmArg this (aget e j))))
-                    (recur (unchecked-inc-int j))))
               ps (Bytecode/params (.-desc mr))
               recv (and (not (== kind 6)) (not (== kind 8)))
               ;; the handle's parameter descriptors: the receiver's class first for a virtual, interface or special one
@@ -1469,10 +1532,11 @@
           ;; REF_newInvokeSpecial handle)
           (when (and (or (== kind 6) (== kind 8)) (some? (.-m mr))) (.init (.-k (.-m mr))))
           (let [v (BytecodeCode/callHandle kind mr all)]
-            ;; the value as the constant's type (asType of the handle's return): void a null or a zero
-            (if (.equals hr "V")
-                (if (== (Bytecode/tc desc) \L) nil (.condyArg this desc (Integer/valueOf 0)))
-                (.condyArg this desc v)))))))
+            ;; the value as the constant's type (asType of the handle's return): void a null or a zero; desc nil: as it is
+            (cond
+              (nil? desc) (if (.equals hr "V") nil v)
+              (.equals hr "V") (if (== (Bytecode/tc desc) \L) nil (.condyArg this desc (Integer/valueOf 0)))
+              :else (.condyArg this desc v))))))
 
   ;; value v as descriptor d (MethodHandle.asType's conversion of an Object, strict): a reference cast (ClassCastException), a
   ;; primitive unboxed from a wrapper that widens to it (NullPointerException for null, else ClassCastException), as an
