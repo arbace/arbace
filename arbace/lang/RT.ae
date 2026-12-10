@@ -602,6 +602,12 @@
     ;; of the namespaces a step loads (doc/GATE-SURVEY.md, GT5, GTS4 (c))
     (let [log (System/getenv "ARBACE_LOADED_LOG")]
       (when (some? log) (RT/logLoaded log scriptbase)))
+    ;; a file whose __init class a user class loader bound to Compiler/LOADER defines itself: that class, before any source (the
+    ;; JVM's RT.load takes the class its baseLoader finds before an older source; the executable's embedded sources are its own
+    ;; runtime's, not that loader's program). JV4's frozen corpus: arbace.pprint's (load "pprint/cl_format") and its siblings
+    ;; from the jar's class files, not from the executable's pprint sources (RT/initClassOwn)
+    (when (RT/initClassOwn scriptbase)
+      (return))
     ;; a namespace's .ae, else its .clj, else its .cljc, as the JVM's (VENDOR-NOTES.md, hand
     ;; change 19)
     (let [classfile (java-str scriptbase LOADER_SUFFIX ".class")
@@ -716,6 +722,33 @@
           (let [l (cast ClassLoader o)
                 c (try (Class/forName cn false l) (catch ClassNotFoundException e nil))]
             (if (some? c)
+                (do
+                  (Var/pushThreadBindings
+                    (^[Object/1] RT/mapUniqueKeys CURRENT_NS (.deref CURRENT_NS)
+                                                  WARN_ON_REFLECTION (.deref WARN_ON_REFLECTION)
+                                                  RT/UNCHECKED_MATH (.deref RT/UNCHECKED_MATH)))
+                  (try
+                    (Class/forName cn true l)
+                    true
+                    (finally (Var/popThreadBindings))))
+                false))
+          false)))
+
+  ;; RT.load's first step (JV4's frozen corpus, queue 648's sibling): when Compiler/LOADER is bound to a class loader other than
+  ;; the executable's own (arbace.jvm.run's over the frozen jar, b2j's) and SCRIPTBASE__init is a class that loader defines
+  ;; itself (its getClassLoader the loader: never a world class it delegates to, as the executable's own compiled namespaces'
+  ;; loaders arbace.core__init and the rest, which the application loader finds), that class initialized through it with the
+  ;; bindings the JVM's RT.load pushes; true then, else false. The JVM takes a file's class before its source when the class is
+  ;; the newer (AOT); the executable's embedded source of the same name is its own runtime's, which the loader's program did not
+  ;; ship, so the loader's class comes first. Unbound, the application loader (with-loading-context's in the Go build) or a
+  ;; loader that does not define it: false, and RT.load goes on as before
+  (method ^:public ^:static initClassOwn :throws [ClassNotFoundException] ^boolean [^String scriptbase]
+    (let [o (when (.isBound arbace.lang.Compiler/LOADER) (.deref arbace.lang.Compiler/LOADER))]
+      (if (and (instance? ClassLoader o) (not (identical? o (.getClassLoader arbace.lang.Compiler))))
+          (let [l (cast ClassLoader o)
+                cn (java-str (.replace scriptbase \/ \.) LOADER_SUFFIX)
+                c (try (Class/forName cn false l) (catch ClassNotFoundException e nil))]
+            (if (and (some? c) (identical? (.getClassLoader c) l))
                 (do
                   (Var/pushThreadBindings
                     (^[Object/1] RT/mapUniqueKeys CURRENT_NS (.deref CURRENT_NS)
