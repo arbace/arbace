@@ -16,6 +16,7 @@
 #                     builds the worktree's own as in the main checkout
 #   arbace_host_arch  amd64 or arm64, the host's architecture
 
+. "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 arbace_host_arch() { case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac; }
 
 arbace_host_exe() {

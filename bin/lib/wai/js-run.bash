@@ -14,6 +14,7 @@
 # Rows [js/ID RESULT REASON] against test/wasm/js-results.edn (judge.ae, kind js), classes test/wasm/divergences-js.edn, the
 # negative controls of test/wasm/controls-js.txt. Expects bin/wai's root, main, goroot, wai_exe, light, judge.
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 jsrun_dir=$main/.tmp/wai-go/js
 jsrun_results=$root/test/wasm/js-results.edn
 jsrun_classes=$root/test/wasm/divergences-js.edn

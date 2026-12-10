@@ -5,6 +5,7 @@
 #                           ocamltest header of its own), helper (a header names it, or it sits in a subdirectory a
 #                           header names), interface (an .mli beside a test or helper), infrastructure (lib/, tools/), orphan;
 #                           RESULT actions.awk's: "run<TAB>..." or "class<TAB>header: ..."
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 T_ROOT=$TOP/testsuite
 
 cmd_suite_roles() {

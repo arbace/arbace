@@ -29,6 +29,7 @@
 #                                  .reference, the others named by the section they need (the printed sections still compared:
 #                                  "decls equal"); each equal output judged against another test's reference, which must fail
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 TYPER_DIR=$root/test/ocaml/typer
 TYPER_ORACLE=$TYPER_DIR/oracle
 

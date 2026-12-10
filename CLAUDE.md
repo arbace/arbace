@@ -844,4 +844,6 @@ Prior art:
   records on the frozen jar (`bin/lib/frozen.bash`). Nothing builds or runs a JVM Arbace of the checkout.
 - Put temporary and scratch files in `.tmp/`, which is gitignored. The scripts of `bin/` set `TMPDIR` to `.tmp/tmp`
   when it is unset (`bin/lib/tmpdir.bash`), so Arbace's error reports stay out of /tmp.
+- The libraries of `bin/lib/` refuse a missing `$root`: sourced with `$root` unset, empty, relative, `/` or not the checkout, they print one line naming themselves and load nothing
+  (`bin/lib/root-guard.bash`, queue 638, the user 2026-12-10; `test/gate/root-guard-test.bash`), so set `root` to the checkout's absolute path before sourcing one by hand.
 - Never create or modify anything under `.claude/`.

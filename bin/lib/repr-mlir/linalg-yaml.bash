@@ -22,6 +22,7 @@
 #                                                       against the OpDSL's definitions (test/mlir/linalg_yaml_oracle.py);
 #                                                       its control: a control's edited YAML must show differences
 # Work and outputs in .tmp/repr-mlir/linalg-yaml/.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 ly_cpp=$mlir_dir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp
 ly_yaml=$mlir_dir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml
 ly_lit=$mlir_dir/test/mlir-linalg-ods-gen/test-linalg-ods-yaml-gen.yaml

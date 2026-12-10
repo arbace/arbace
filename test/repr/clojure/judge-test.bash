@@ -20,7 +20,7 @@ expect() { # expect DESC STATUS-WANTED STATUS
 # a fabricated repository holding the tag arbace-for-java-26-v1 with clojure/a{1,2,3}.clj
 frozen_repo() { # DIR
   local r=$1
-  mkdir -p "$r/clojure" "$r/test" "$r/.tmp"
+  mkdir -p "$r/clojure" "$r/test" "$r/.tmp" "$r/bin/lib" # (bin/lib: queue 638, tools.bash loads in a checkout)
   git -C "$r" init -q
   for i in 1 2 3; do echo "(def a$i $i)" > "$r/clojure/a$i.clj"; done
   git -C "$r" add -A >"$scratch/out"

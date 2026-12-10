@@ -16,7 +16,7 @@ bad() { echo "FAIL $*"; fail=1; }
 
 r=$T/tree
 mkdir -p "$r/bin" "$r/seed" "$r/arbace" "$r/go" "$r/overlay" "$r/jdk" "$r/x509roots" "$r/test/java-fixtures" \
-  "$r/tamago/goroot" "$r/tools/godump" "$T/goroot/bin" "$r/.tmp"
+  "$r/tamago/goroot" "$r/tools/godump" "$T/goroot/bin" "$r/.tmp" "$r/.git" # (.git: queue 638, the libraries load in a checkout)
 cp -r "$here/bin/lib" "$r/bin/lib"
 cp "$here/bin/arbace-go" "$r/bin/"
 for f in j2g repr-go build-go jrt seed goi; do : > "$r/bin/$f"; done

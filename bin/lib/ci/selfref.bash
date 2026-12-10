@@ -3,6 +3,7 @@
 #   c_run_ref   prints the reference file the judges read: by default .tmp/ci-selfref/KEY.edn, test/c/ref-gcc15.edn's cases with
 #               a verdict of their own judged by it (test/c/selfref.ae, its exceptions test/c/selfref-exceptions.edn) and the
 #               others by gcc's run; ARBACE_C_JUDGE=gcc: test/c/ref-gcc15.edn itself (the oracle tier's judge)
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 c_run_ref() {
   if [ "${ARBACE_C_JUDGE:-self}" = gcc ]; then echo test/c/ref-gcc15.edn; return 0; fi
   local k out modcache gccroot

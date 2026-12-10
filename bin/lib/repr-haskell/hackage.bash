@@ -7,6 +7,7 @@
 #                          (the gate producers' PKG-own.tar outputs) unpacked into DIR (the second argument), else each one's
 #                          lib-stg --package DEP --ifaces own in .tmp; fails when one is missing. GHC's packs hold none of them, so
 #                          the front end learns their modules' unit (tostg's units-of) and constructors from these
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 hackage_pkg() { grep -q "{:name \"$1\" :version" "$root/test/haskell/hackage.edn"; }
 hackage_dep_stg() {
   local pkg=$1 hd=$2 hdeps d n t out=""

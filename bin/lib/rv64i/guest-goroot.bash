@@ -7,7 +7,8 @@
 #   guest-goroot.bash ROOT ARCH      prints the tree's directory, built first when missing or stale (kept by the Go tree's
 #                                    VERSION and this script's digest in ROOT/.tmp/guest-goroot/ARCH)
 set -euo pipefail
-root=$1 arch=$2
+root=${1-} arch=${2-}
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard guest-goroot.bash || exit 2 # queue 638: ROOT the checkout, absolute
 case $arch in riscv64|arm64) ;; *) echo "guest-goroot: ARCH riscv64 or arm64, not $arch" >&2; exit 2 ;; esac
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
 d=$root/.tmp/guest-goroot/$arch

@@ -15,6 +15,7 @@
 #               standard from the selector (target c++20 -> gnu++20, c++14_down -> gnu++14 ...; default gnu++17, g++'s; coroutines/
 #               gnu++20, as coroutines.exp runs them) or dg-options' -std
 # Needs root (the checkout) and the extracted trees (cppi_extract).
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 cppi_gcc=$root/.tmp/cppi/gcc/gcc-15.2.0
 cppi_ts=$cppi_gcc/libstdc++-v3/testsuite
 cppi_gxxdg=$cppi_gcc/gcc/testsuite/g++.dg

@@ -28,6 +28,7 @@ else
 fi
 # gate-run.bash sources gocache.bash (n-gocache-trim) beside itself, else $root's: the checkout's beside the copy
 cp "$here/bin/lib/gocache.bash" "$T/src/gocache.bash"
+cp "$here/bin/lib/root-guard.bash" "$T/src/root-guard.bash" # queue 638: the libraries' guard, beside them
 sed -n '/^publish_passes() {/,/^}/p' "$T/src/gate" > "$T/src/publish.bash"
 if [ ! -s "$T/src/publish.bash" ]; then
   # before GTS80: clean_launch's publication (a93329c0^'s bin/gate), FROM's store directories into TO by cp -an
@@ -58,7 +59,7 @@ temps() { find "$1" -maxdepth 1 -name '.*' ! -name . -printf '%f ' 2>/dev/null; 
 # its time and memory
 S=$T/run
 setup() {  # setup LOGBYTES: a fresh log of that size for step s1
-  rm -rf "$S/logs"; mkdir -p "$S/logs/plan" "$S/store"
+  rm -rf "$S/logs"; mkdir -p "$S/logs/plan" "$S/store" "$S/bin/lib" "$S/.git" # (bin/lib, .git: queue 638, gate-run.bash loads in a checkout)
   head -c "$1" /dev/zero | tr '\0' 'x' > "$S/logs/s1.log"; echo >> "$S/logs/s1.log"
   echo "host gate 0123456789ab" > "$S/logs/plan/s1.inputs"
   echo 12 > "$S/logs/s1.secs"
@@ -132,7 +133,7 @@ for n in empty cut good absent bad; do mkpass "$F" "$n" "$(hex "$n")" clone; don
 mkdir -p "$G/empty" "$G/cut"; : > "$G/empty/$(hex empty).edn"; : > "$G/empty/$(hex empty).log"
 mkpass "$G" cut "$(hex cut)" store; head -c 60 "$G/cut/$(hex cut).edn" > "$P/c"; mv "$P/c" "$G/cut/$(hex cut).edn"
 mkpass "$G" good "$(hex good)" store
-pubrun() { ( . "$T/src/gate-run.bash"; . "$T/src/publish.bash"; publish_passes "$F" "$G" ) > "$P/out$1" 2>&1; }
+pubrun() { ( root=$S; mkdir -p "$S/bin/lib" "$S/.git"; . "$T/src/gate-run.bash"; . "$T/src/publish.bash"; publish_passes "$F" "$G" ) > "$P/out$1" 2>&1; }
 pubrun 1
 for n in empty cut absent; do
   whole "$G/$n" "$(hex "$n")" && grep -q ':worktree "clone"' "$G/$n/$(hex "$n").edn" \

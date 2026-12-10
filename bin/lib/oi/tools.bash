@@ -7,6 +7,7 @@
 # (@runscript=FILE:NAME): runscript_of ENV, the runners' (bin/oi's oi_one and o2j_alone) way to run it.
 
 # tool_of ENV: the row's tool (@tool=NAME), else nothing
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 tool_of() { local kv; for kv in $1; do case $kv in @tool=*) echo "${kv#@tool=}" ;; esac; done; }
 
 OIOBJ=$OI_DIR/objinfo

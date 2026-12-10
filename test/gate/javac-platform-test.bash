@@ -74,7 +74,8 @@ rm "$o/gensrc/java.logging/Z.java"
 # 6. the pack: deterministic, and repr_java_gensrc_root unpacks it for the own kind
 own_gensrc_pack "$o/gensrc" "$t/p1.tar.xz" && sleep 1 && touch "$o/gensrc/java.base/a/X.java" && own_gensrc_pack "$o/gensrc" "$t/p2.tar.xz"
 cmp -s "$t/p1.tar.xz" "$t/p2.tar.xz" && ok "own_gensrc_pack: the same bytes twice (an mtime apart)" || no "own_gensrc_pack is not deterministic"
-r=$t/root; mkdir -p "$r/jdk/javac"; cp "$t/out/platform.sha256" "$r/jdk/javac/"; cp "$t/p1.tar.xz" "$r/jdk/javac/platform-gensrc.tar.xz"
+r=$t/root; mkdir -p "$r/jdk/javac" "$r/bin/lib" "$r/.git"; # (bin/lib, .git: queue 638, the libraries load in a checkout)
+ cp "$t/out/platform.sha256" "$r/jdk/javac/"; cp "$t/p1.tar.xz" "$r/jdk/javac/platform-gensrc.tar.xz"
 g=$( (root=$r; . "$here/bin/lib/repr-java/platform.bash"; repr_java_gensrc_root) )
 [ -n "$g" ] && cmp -s "$g/java.logging/Y.java" "$o/gensrc/java.logging/Y.java" && ok "repr_java_gensrc_root: the own kind's pack unpacked ($g)" || no "repr_java_gensrc_root: no unpacked pack ('$g')"
 k=$( (root=$r; . "$here/bin/lib/repr-java/platform.bash"; repr_java_platform_kind) )

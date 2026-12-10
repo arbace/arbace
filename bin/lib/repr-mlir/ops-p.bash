@@ -7,5 +7,6 @@
 #                               level's judges (:full byte for byte, the .ae, the generic and the canonical prints read again),
 #                               the generic texts' forms where given, the parsers' diagnostics against MLIR's messages, and the
 #                               negative controls of test/mlir/controls-ops-p.edn (each must fail)
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 cd "$root" || exit 1
 arbace_tool -e "(do (load-file \"$root/test/mlir/ops_p.ae\") nil)" -e "(mlir.ops-p/main \"$mlir_dir/test\")"

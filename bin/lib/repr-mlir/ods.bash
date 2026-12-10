@@ -27,6 +27,7 @@
 #   ods linalg-yaml ...         Linalg's named ops from their YAML (bin/lib/repr-mlir/linalg-yaml.bash)
 #
 # Work, logs and outputs in .tmp/repr-mlir/ods/. At most 4 processes at once, each under GOMEMLIMIT.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 ods_work=$root/.tmp/repr-mlir/ods
 ods_table=$root/mlir/ods.edn
 ods_record=${ODS_RECORD:-$root/test/mlir/ods-oracle-results.edn}

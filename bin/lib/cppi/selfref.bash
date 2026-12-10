@@ -6,6 +6,7 @@
 #                 (NAME.expect, NAME.cpp.expectrc, NAME.expect-stderr beside each, reviewed in test/cpp/selfref-golden.edn; c-cpp-golden)
 #                 and the others (dg-output files, a sample without golden files) by g++'s run;
 #                 CPPI_JUDGE=gxx: test/cpp/ref-gxx15.edn itself (the oracle tier's judge, by hand)
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 cppi_run_ref() {
   if [ "${CPPI_JUDGE:-self}" = gxx ]; then echo test/cpp/ref-gxx15.edn; return 0; fi
   local k out ex

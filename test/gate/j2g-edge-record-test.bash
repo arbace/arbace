@@ -11,8 +11,8 @@ fails=0
 ok() { echo "ok:   $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails + 1)); }
 
-t=$scratch/root; mkdir -p "$t/bin/lib" "$t/jdk" "$scratch/fx"
-cp "$src/bin/j2g-edge" "$t/bin/"; cp "$src/bin/lib/tmpdir.bash" "$src/bin/lib/renamed-env.bash" "$t/bin/lib/"
+t=$scratch/root; mkdir -p "$t/bin/lib" "$t/jdk" "$scratch/fx" "$t/.git" # (.git, root-guard.bash: queue 638, the libraries load in a checkout)
+cp "$src/bin/j2g-edge" "$t/bin/"; cp "$src/bin/lib/tmpdir.bash" "$src/bin/lib/renamed-env.bash" "$src/bin/lib/root-guard.bash" "$t/bin/lib/"
 echo edge > "$t/jdk/edge.edn"
 # the fake frozen JVM: j2g writes its --record-edge file unless FAKE_NOWRITE; the merge needs both inputs
 cat > "$t/bin/lib/frozen.bash" <<'F'

@@ -39,7 +39,7 @@ limited() { if [ -n "${CUT:-}" ] && [ ! -e "$T/cut.done" ]; then : > "$CUT"; : >
 
 # ---- 1. the plans
 root=$T/root work=$T/work jdktest=$T/jdk timeout=20 levels=read,interp
-mkdir -p "$root/test/java" "$work"; : > "$work/empty"; : > "$root/test/java/timeouts.txt"
+mkdir -p "$root/test/java" "$work" "$root/bin/lib" "$root/.git"; : > "$work/empty"; : > "$root/test/java/timeouts.txt"
 runl() { printf 'run\t%s\t0\t-\t0\t0\t-\t0\tMain\n' "$1"; }
 mkplan() { # ID [nore] [noend]: a plan as java.check writes it (an end line last), or without its run lines or end line
   mkdir -p "$work/run/$1"
@@ -119,7 +119,7 @@ check "  and names what it passed over" "$(grep -c 'passed over' "$T/js.err")" 2
 
 # ---- 3. the print cache
 . "$R/bin/lib/gocache.bash"
-root=$T/root2 logs=$T/logs; mkdir -p "$root" "$logs"
+root=$T/root2 logs=$T/logs; mkdir -p "$root" "$logs" "$root/bin/lib" "$root/.git" # (bin/lib, .git: queue 638, the libraries load in a checkout)
 . "$R/bin/lib/gate-cache.bash"; . "$R/bin/lib/gate-run.bash"
 now=$(date +%s)
 mkcache() { # DIR: 6 entries XX/KEY of 3 files of 256 KiB (names, f-a.go, f-b.go), entry i used i hours ago (the entry's mtime,

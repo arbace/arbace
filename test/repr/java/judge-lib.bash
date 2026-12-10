@@ -18,6 +18,7 @@ make_fake_root() {
   mkdir -p "$d/bin/lib" "$d/test/repr/java/expected" "$d/jdk/src"
   cp -r "$root/bin/lib/repr-java" "$d/bin/lib/repr-java"
   cp "$root/bin/lib/jdk26u.bash" "$d/bin/lib/"
+  cp "$root/bin/lib/root-guard.bash" "$d/bin/lib/"; mkdir -p "$d/.git" # queue 638: the libraries load in a checkout
   cp "$root/test/repr/java/"*.bash "$d/test/repr/java/" 2>> "$d/.cp.err"
   cp "$root"/test/repr/java/*-known.edn "$d/test/repr/java/" 2>> "$d/.cp.err"
   for f in "$root"/test/repr/java/*.edn; do cp "$f" "$d/test/repr/java/" 2>> "$d/.cp.err"; done

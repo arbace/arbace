@@ -8,5 +8,6 @@
 #                              diagnostics against MLIR's messages, the registrations' :verify against the C++ verifiers'
 #                              messages, and the negative controls of test/mlir/controls-ops-e1.edn
 #                              (each must fail); a case whose op needs another track's port not loaded is left, and said so
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 cd "$root" || exit 1
 arbace_tool -e "(do (load-file \"$root/test/mlir/ops_e1.ae\") nil)" -e "(mlir.ops-e1/main)"

@@ -36,6 +36,7 @@
 #                   again, a tag re-pointed at another tree fails). Its classes are dated after its sources, so javac does not recompile
 #                   them.
 
+. "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 repr_clojure_sources=(-s arbace.repr.clojure.text -s arbace.repr.clojure.rename -s arbace.repr.clojure.rules -s arbace.repr.clojure)
 
 arbace_tool() {

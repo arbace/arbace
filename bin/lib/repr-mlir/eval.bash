@@ -21,6 +21,7 @@
 #       asmprinter, judged by their FileCheck lines (arbace.filecheck); the negative controls must fail (test/mlir/math_passes_check.ae)
 #
 # The driver (MLIRI_EXE names another): .tmp/mliri/mliridriver, keyed by its Go forms' digest and Go's VERSION.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 set -euo pipefail
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
 mliri_dir=$root/.tmp/mliri

@@ -14,7 +14,7 @@ set -u
 here=$(cd "$(dirname "$0")/../../.." && pwd)
 : "${ARBACE_HOST_EXE:?set ARBACE_HOST_EXE to stage 0 (a tool must not build one here)}"
 cd "$here" || exit 2
-. bin/lib/tmpdir.bash || true
+root=$here; . bin/lib/tmpdir.bash || true # (queue 638: tmpdir.bash refuses a $root that is not the checkout)
 t=$here/.tmp/repr-go-controls-test; rm -rf "$t"; mkdir -p "$t"
 fail=0
 check() { # NAME EXPECTED-STATUS ACTUAL

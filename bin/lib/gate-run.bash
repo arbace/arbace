@@ -45,6 +45,7 @@
 # GATE_OUTS, their digests in its key: known at the plan when the producers are skipped, else computed
 # here once they ran (the decision "after", an early cutoff).
 
+. "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 gate_env() {
   local main
   . "$root/bin/lib/gate-cache.bash" # the main checkout and the executables' directory, shared with the tools run by hand (GTS120)

@@ -13,6 +13,7 @@
 #       (eval's harness: arbace.mlir.mliri's prepare, its driver), judged by the file's own CHECK lines (arbace.filecheck) and
 #       lit's status, against test/mlir/runner-results.edn (--record writes it), every non-pass in a class of
 #       test/mlir/divergences-runner.edn, the controls of test/mlir/controls-runner.edn; work in .tmp/mlir-runner
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 caller=$PWD
 cd "$root" || exit 1
 runner_work=$root/.tmp/mlir-runner

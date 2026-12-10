@@ -7,6 +7,7 @@
 #       (test/mlir/divergences-runner.edn), the shape bin/reap's :asm-rows :class-of :result reads (MLIR's eval cell); run it
 #       after the runner's --record or a change to its classes. --check: the file must equal the regeneration, and the controls
 #       of test/mlir/controls-reap-rows.edn must be caught (test/mlir/reap_rows.ae)
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 cd "$root" || exit 1
 case ${1:-} in
   ""|--check) ARBACE_ROOT=$root arbace_tool -p "$root/test" -m mlir.reap-rows ${1:+"$1"} ;;

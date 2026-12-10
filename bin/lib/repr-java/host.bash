@@ -43,6 +43,7 @@
 #                      the forms' directory holds forms alone; the read's log has its line, "no javac:
 #                      N files, N native, N fallbacks to javac; {reason n}"); nothing for javac's read
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 repr_java_host() {
   local e k
   e=${REPR_JAVA_EXE:-$root/target/arbace-go/$(case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac)/arbace-javac}

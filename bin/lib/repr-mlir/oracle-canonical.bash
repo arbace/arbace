@@ -6,6 +6,7 @@
 #                                case's parse flags) against mlir-opt's canonical print (run.sh's mode c), byte for byte; rows
 #                                against test/mlir/oracle-canonical-results.edn, classes test/mlir/divergences-oracle-canonical.edn,
 #                                controls test/mlir/controls-oracle-canonical.edn
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 oracle_canonical_tool() { arbace_tool -m arbace.mlir.oracle-canonical "$@"; }
 
 oracle_judge_canonical() {

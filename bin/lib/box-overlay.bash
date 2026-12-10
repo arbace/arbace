@@ -10,6 +10,7 @@
 #                         writes the overlay file OUT: the overlay file IN (bin/jrt overlay's, or
 #                         one for another GOROOT) and the patched file replacing
 #                         GOROOT/src/syscall/fs_tamago.go
+. "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 box_fs_file() {
   local d=$root/target/box-fs f
   f=$d/syscall/fs_tamago.go

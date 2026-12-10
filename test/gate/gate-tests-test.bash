@@ -30,8 +30,8 @@ fixed=$(grep -l '^scratch=.*-test[};]' "$src"/test/gate/*-test.bash)
 fixed=$(grep -lE '^(T|W|scratch)=\$(here|root|src)/\.tmp/[A-Za-z0-9_-]+($|;| )|^export TMPDIR=\$(here|root|src)/' "$src"/test/gate/*-test.bash)
 [ -z "$fixed" ] && ok "no test's scratch is a fixed path of the checkout's .tmp, none forces TMPDIR" || bad "a fixed scratch path or a forced TMPDIR in: $fixed"
 # report 055, finding 5: without an executable the tests that need none run, the others are named, status 1 (0: --no-exe)
-r=$scratch/noexe-root; mkdir -p "$r/bin/lib" "$r/d"
-cp "$src/bin/gate-tests" "$r/bin/"; cp "$src/bin/lib/tmpdir.bash" "$src/bin/lib/host.bash" "$r/bin/lib/"
+r=$scratch/noexe-root; mkdir -p "$r/bin/lib" "$r/d" "$r/.git" # (.git, root-guard.bash: queue 638, the libraries load in a checkout)
+cp "$src/bin/gate-tests" "$r/bin/"; cp "$src/bin/lib/tmpdir.bash" "$src/bin/lib/host.bash" "$src/bin/lib/root-guard.bash" "$r/bin/lib/"
 printf '#!/bin/bash\nexit 0\n' > "$r/d/plain-test.bash"; printf '#!/bin/bash\n# needs: exe\nexit 1\n' > "$r/d/exe-test.bash"; chmod +x "$r/d/"*
 out=$(cd "$r" && env -u ARBACE_HOST_EXE bin/gate-tests d 2>&1); st=$?
 if [ "$st" = 1 ] && grep -q "exe-test.bash not run" <<< "$out" && grep -q "plain-test.bash passed" <<< "$out"; then ok "no stage 0: the tests that need it are named, status 1"

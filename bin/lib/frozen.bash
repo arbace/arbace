@@ -48,6 +48,7 @@
 
 # frozen_pin JAR: JAR's SHA-256 against the pin line of its file name; fails on a mismatch and on
 # a name with no pin line (FROZEN_ALLOW_UNPINNED=1: a warning)
+. "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 frozen_pin() {
   local jar=$1 name want got
   name=$(basename "$jar")

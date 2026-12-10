@@ -26,6 +26,7 @@
 #       the check fail)
 #
 # Each Go build under MLIRI_AOT_GOMEMLIMIT (default 1500MiB; one build at a time, -p 1).
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 aot_dir=$mliri_dir/aot
 # The programs' cache (queue 633, N10; doc/mlir/MLIRI.md §13): one for every worktree, the main checkout's .tmp/mliri-aot
 # (MLIRI_AOT_SHARED another; found as bin/lib/ci/musl's shared_dir finds the main checkout), KEY/PK a program, KEY aot_key (mliri's

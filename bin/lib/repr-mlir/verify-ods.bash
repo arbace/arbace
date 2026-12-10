@@ -12,6 +12,7 @@
 #                                 Needs the pinned mlir/test.
 #
 # Work in .tmp/repr-mlir/verify-ods/. One process, under GOMEMLIMIT (about 1.5 GB, 75 s).
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 vods_work=$root/.tmp/repr-mlir/verify-ods
 vods_results=$root/test/mlir/verify-ods-results.edn
 mkdir -p "$vods_work"

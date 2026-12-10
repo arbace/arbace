@@ -21,6 +21,7 @@
 #       made again from the pin's llvm/include/llvm/Frontend/OpenMP/OMPKinds.def and llvm/IR/Attributes.td and compared byte for
 #       byte, with its negative control, a copy with __kmpc_barrier's convergent dropped (--record writes it);
 #       REPR_MLIR_LLVM_INCLUDE names another llvm/include
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 caller=$PWD
 cd "$root" || exit 1
 case ${1:-} in

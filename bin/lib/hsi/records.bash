@@ -24,6 +24,7 @@
 # A third pack (HFS-I1 (a), doc/haskell/FRONTEND-SURVEY.md, "As built: HFS-I1 (a)"): haskell-ifaces-ghc-9.14.1, the boot libraries'
 # interfaces as the helper's iface mode dumps them (M.iface.edn: the closure of the run corpora's imports) and ghc-pkg's reexports
 # (reexports.edn), the native front end's input (bin/hsi check --front native); keyed by the helper's identity.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/bin/lib/repr-haskell/records.bash"
 hsi_libs_pin=$root/test/haskell/records/haskell-stg-libs.sha256
 # HF10-P1 (a): GHC's -O0 STG of ghc-internal, base, ghc-prim and ghc-bignum, the reference of bin/repr-haskell lib-stg

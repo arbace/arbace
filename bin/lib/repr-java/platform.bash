@@ -10,6 +10,7 @@
 #                                with a message when there is none
 #   repr_java_platform_record F  the own kind's recorded input F (jdk/javac/platform-records/F): a file jdk/'s conversion takes
 #                                from the JDK build and Arbace does not make yet (JOP10, proposed), else the build tree's
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 repr_java_platform_kind() {
   if grep -qx '# kind: own' "$root/jdk/javac/platform.sha256" 2>"${TMPDIR:-$root/.tmp/tmp}/repr-java-platform.quiet"; then echo own; else echo build; fi
 }

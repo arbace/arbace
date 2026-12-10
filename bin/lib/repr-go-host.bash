@@ -18,6 +18,7 @@
 #   repr_go_run NS ARG...   the same, as a command of the shell (not replacing it)
 
 # repr_go_host_exe: prints the path of the copy of the Go executable to run (made or refreshed)
+. "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 repr_go_host_exe() {
   local exe dir=$root/.tmp/repr-go-host
   . "$root/bin/lib/host.bash"
