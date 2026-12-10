@@ -471,8 +471,9 @@ relative to the app), and the files are written byte for byte the same; OUT and 
 - the build equals the app's record `expected.sha256` (every file of the page and its SHA-256, as `sha256sum` writes them;
   `--record` writes it);
 - two negative controls, each a copy of the app with one input changed, must change the manifest's digest and fail the record:
-  the first `const NAME = DIGITS;` of the first `.ts` module that has one, its number plus one, and the first digit of the first
-  `.wgsl` file, plus one modulo ten (an app with no such input has that control n/a); a control that passes fails the check;
+  the first `const NAME = DIGITS;` of the first `.ts` module that has one (the slider's const aside), its number plus one, and the
+  first digit of the first `.wgsl` file, plus one modulo ten (an app with no such input has that control n/a); a control that
+  passes fails the check;
 - every printed module (the app's, the variants' and the panel's) is read back by JS1's reader (`jsi dump`, the Module goal) to
   the forms that printed it (compared by the SHA-256 of their canonical text, §8);
 - the app's TypeScript modules are stripped by jsi (`jsi strip --batch`) to the forms the mirror gave them (§9.5).

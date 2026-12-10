@@ -58,14 +58,16 @@ page_judge() {
   head -5 "$out.judge"; return 1
 }
 
-# page_mutate KIND DIR: one control's change in the copy DIR (ts: the first `const NAME = DIGITS` of the first .ts module that
-# has one, its number plus one; wgsl: the first digit of the first .wgsl file, plus one modulo 10); what it changed on stdout
+# page_mutate KIND DIR: one control's change in the copy DIR (ts: the first `const NAME = DIGITS;` of the first .ts module that
+# has one, the slider's const aside, its number plus one; wgsl: the first digit of the first .wgsl file, plus one modulo 10); what it changed on stdout
 page_mutate() {
   local kind=$1 dir=$2 f
   case $kind in
-    ts) for f in $(cd "$dir" && find . -name '*.ts' ! -name '*.d.ts' | LC_ALL=C sort); do
-          if grep -qE '^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;' "$dir/$f"; then
-            awk 'done != 1 && match($0, /^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;/) {
+    ts) # the slider's const (page.edn's :const) is not the control's: its values are the slider's
+        local own; own=$(sed -n 's/.*:const *"\([^"]*\)".*/\1/p' "$dir/page.edn" | head -1)
+        for f in $(cd "$dir" && find . -name '*.ts' ! -name '*.d.ts' | LC_ALL=C sort); do
+          if grep -E '^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;' "$dir/$f" | grep -qvE "const ${own:-^} "; then
+            awk -v own="${own:-^}" 'done != 1 && $0 !~ ("const " own " ") && match($0, /^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;/) {
                    s = substr($0, RSTART, RLENGTH); if (match(s, /[0-9]+;$/)) {
                      n = substr(s, RSTART, RLENGTH - 1); print "ts: " FILENAME ": " substr(s, 1, RSTART - 1) n " -> " n + 1 > "/dev/stderr"
                      sub(/[0-9]+;/, (n + 1) ";") } done = 1 } { print }' "$dir/$f" > "$dir/$f.new" 2> "$dir.what"
