@@ -19,8 +19,9 @@ bin/repr-js check [CORPUS...] [--record] [--jobs N] [--keep] [--work DIR]
                                 units, each .ts/.d.ts read in its goal and round tripped the same way, a case whose baseline has
                                 a parse error (test/js/ts-parser-codes.edn) rejected with one of its codes, the rest classed;
                                 against test/js/ts-results.edn and test/js/ts-known.edn (--record with typescript alone)
-bin/repr-js roundtrip [--module|--strict] [--keep] FILE...
-                                the same round trip of the files (script goal by default), each must pass
+bin/repr-js roundtrip [--module|--strict|--ts|--dts] [--keep] FILE...
+                                the same round trip of the files (script goal by default; --ts TypeScript, stripped and the
+                                strip checked too; --dts a declaration file), each must pass
 USAGE
   exit 2
 }
@@ -74,6 +75,8 @@ check_main() {
       --work) work=$2; shift ;;
       --module) goal=module ;;
       --strict) goal=strict ;;
+      --ts) goal=ts ;;
+      --dts) goal=dts ;;
       -h|--help) check_usage ;;
       -*) echo "repr-js $verb: unknown option $1" >&2; check_usage ;;
       *) corpora+=("$1") ;;

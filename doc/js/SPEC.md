@@ -235,9 +235,10 @@ A TypeScript case is one test file of `tests/cases/compiler` or `tests/cases/con
 units at its `// @filename:` lines; each unit is read alone, to a `js/Program` of its own. The options of the harness (`// @target:`,
 `// @module:` and the rest) are a case's and a unit's data, kept beside the forms in the units listing (`test/js/`'s), not in them. A
 unit's goal is its extension's: `.ts`, `.mts`, `.cts` TypeScript (`Options{TS}`), `.d.ts`, `.d.mts`, `.d.cts` a declaration file
-(`Options{TS, DTS}`: an ambient context throughout, read and printed only, never stripped), `.js` and its kin JavaScript as
-TypeScript's parser reads it (its JSDoc-free syntax with the errors `checkJSSyntax` gives, 8xxx); `.json`, `.tsx`, `.jsx` and other
-extensions are out of scope (`.tsx` and `.jsx` parked with JSX, JSS1). Every TypeScript unit is read with the Module goal's lexical
+(`Options{TS, DTS}`: an ambient context throughout, read and printed only, never stripped), `.js` and its kin TypeScript's
+JavaScript units, out of JS2's check (their verdicts are `checkJSSyntax`'s, 8xxx, the checker's; JS1 reads JavaScript); `.json`,
+`.tsx`, `.jsx` and other extensions are out of scope too (`.tsx` and `.jsx` parked with JSX, JSS1). The check classes them and counts
+them by extension (`out-of-scope`: 1,260 `.js`, 560 `.json`, 454 `.tsx`, 15 `.jsx`, 7 other). Every TypeScript unit is read with the Module goal's lexical
 grammar (no HTML-like comments), as typescript-go's scanner reads it. A unit that is an external module (an import or an export at its
 top level; typescript-go's `isFileProbablyExternalModule` but `import.meta`) and spells `await` is read again with its top level in the
 await context, as typescript-go's `reparseTopLevelAwait` does (it reparses only the statements holding an `await` identifier; the whole
