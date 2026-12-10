@@ -23,7 +23,7 @@ apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat biso
   gcc-cross-embedded gdb ghc github-cli grep grub-efi htop hyperfine icu-data-en ifupdown-ng \
   libssh2 linux-virt lld23 llvm23 llvm23-test-utils mkinitfs mosh mount newlib nodejs nvme-cli \
   ocaml5-compiler-libs openssh openssh-client-default openssh-server-pam perf pigz procps py3-pip \
-  qemu-aarch64 qemu-guest-agent qemu-system-aarch64 reptyr rlwrap rsync sed strace tmux tree ugrep \
+  qemu-aarch64 qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep \
   util-linux-misc vim wabt wasmtime wget zip
 ```
 
@@ -66,7 +66,9 @@ kernel demo run the pinned 1.99.1 extracted into `.tmp/rust-1.99.1/root`, whose 
 (it brought `ghc`, which the oracle tier's four Haskell steps run and the line now names), `alex` and `happy` (repr/haskell's tables
 are made natively), `joker` (prior art, read, not run), `proot` (`bin/alpine-package`'s, on `arbace-for-java-26` alone), and
 `bubblewrap`, `zellij` and `hdparm`, the user's. The line above holds 75: it loses those nine and gains `ghc`, `curl` (implied before
-by cargo) and `libssh2`; `check` confirms it (world 100 entries, the closure with `install_if` the 636 installed).
+by cargo) and `libssh2`; `check` confirms it (world 100 entries, the closure with `install_if` the 636 installed). Then `apk del reptyr`
+(the setup day's, 2026-08-24, nothing of Arbace's; edge builds it for x86_64 alone) and `apk add e2fsprogs shadow tzdata` (named
+already: kept should cloud-init, which implies them, ever go): the line above holds 74 (world 99 entries, the 635 installed).
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
@@ -189,7 +191,7 @@ apk add lld23
 
 The lines are amd64's. On an arm64 host `qemu-aarch64` is not needed (nothing runs amd64 executables
 under emulation, and `bin/arbace-go --fixpoint` runs on amd64 only), and the host's line above loses
-`reptyr`, which edge builds for x86_64 alone (checked 2026-11-01); Arbace's line resolves on both
+`reptyr`, which edge builds for x86_64 alone (checked 2026-11-01; removed from this host 2026-12-10); Arbace's line resolves on both
 architectures.
 
 ## The Mac VM's packages
@@ -209,10 +211,10 @@ apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat biso
 
 63 names are the two lines'. The differences, each accepted:
 
-- this host's alone (12): its cloud provisioning, `cloud-init` (with its 30 datasources and 17 Python libraries), `dhcpcd`,
+- this host's alone (11): its cloud provisioning, `cloud-init` (with its 30 datasources and 17 Python libraries), `dhcpcd`,
   `dosfstools`, `e2fsprogs-extra`, `mount`, `nvme-cli`, `openssh-server-pam` and `qemu-guest-agent`, which the Mac's VM, booted
   directly (`console=hvc0 root=/dev/vda`), does not use; amd64's `qemu-aarch64` and `qemu-system-aarch64` (the arm64 box's emulated
-  checks, `bin/box-arm64-vm`; an arm64 host runs arm64 natively) and `reptyr` (edge builds it for x86_64 alone); `linux-virt`
+  checks, `bin/box-arm64-vm`; an arm64 host runs arm64 natively); `linux-virt`
   unpinned;
 - the Mac's alone (4): `linux-virt=7.3.8-r0` (its direct boot needs the kernel and its modules in step), and `e2fsprogs`, `shadow`
   and `tzdata`, which this host's line leaves out because `e2fsprogs-extra` and `cloud-init` imply them (installed on both).
