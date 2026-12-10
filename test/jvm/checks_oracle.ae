@@ -3,7 +3,10 @@
 ;; the JVMS states (arbace.repr.jvm.mutants) and the checker's messages (arbace.repr.jvm.checks, asked as the base's class).
 ;; HotSpot's verdict counts as a format verdict when it is a ClassFormatError, an UnsupportedClassVersionError or a
 ;; NoClassDefFoundError the base itself does not give (the bases' rows, _base/BASE.class: their own errors are the harness's
-;; loaders' resolution, the same for every mutant of the base); else as ok. A script:
+;; loaders' resolution, the same for every mutant of the base); else as ok (HotSpotFormat loads, -Xverify:all, so a
+;; VerifyError the JVMS states is HotSpot's VerifyError or ok). A verdict of HotSpot's that is not the JVMS's is listed when
+;; its class names it (arbace.repr.jvm.mutants' :hotspot, the ruling on queue 660's C2: the exception table's range, 10
+;; mutants), else unlisted, which fails the comparison. A script:
 ;;
 ;;   EXE test/jvm/checks_oracle.ae DIR HS.TSV [--record OUT]   DIR test/jvm/checks.ae --write's; OUT the summary, a class an entry
 ;;
@@ -13,7 +16,7 @@
             [arbace.repr.jvm.mutants :as mu]
             [arbace.string :as str]))
 
-(def fmt #{"ClassFormatError" "UnsupportedClassVersionError" "NoClassDefFoundError"})
+(def fmt #{"ClassFormatError" "UnsupportedClassVersionError" "NoClassDefFoundError" "VerifyError"})
 
 (let [[dir hs-file & more] *command-line-args*
       out (second (drop-while #(not= % "--record") more))
@@ -22,29 +25,40 @@
       base-v (into {} (for [[f v] rows :when (str/starts-with? f "_base/")] [(subs f 6 (- (count f) 6)) v]))
       res (for [[f hs] rows :when (not (str/starts-with? f "_base/"))
                 :let [[cls base] (str/split (subs f 0 (- (count f) 6)) #"/")
-                      v (c/check (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str dir "/" f)))) :load (names base))
-                      [_ he hm] (re-find #"^([A-Za-z]+): (.*)$" hs)
+                      k (mu/by-class (keyword cls))
+                      v (c/check (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str dir "/" f)))) (mu/level k) (names base))
+                      [_ he hm] (re-find #"^(?:link (?=VerifyError))?([A-Za-z]+): (.*)$" hs)
                       hv (if (and (fmt he) (not= hs (base-v base))) he "ok")
-                      stated (:verdict (mu/by-class (keyword cls)))]]
+                      stated (:verdict k)]]
             {:class (keyword cls) :stated stated :hotspot hv :ours (:verdict v)
+             :listed (and (not= stated hv) (= hv (get-in k [:hotspot :verdict])))
              :msg (when (not= "ok" (:verdict v)) (= hm (:message v))) :name f :hm hm :om (:message v)})
       by (into (sorted-map) (group-by :class res))
       summary (into (sorted-map)
                     (for [[k rs] by]
-                      [k {:cases (count rs) :stated (:stated (first rs))
-                          :hotspot (into (sorted-map) (frequencies (map :hotspot rs)))
-                          :agree (count (filter #(= (:stated %) (:hotspot %)) rs))
-                          :messages-equal (count (filter :msg rs)) :messages (count (remove #(nil? (:msg %)) rs))}]))]
+                      [k (let [listed (count (filter :listed rs))]
+                           (cond-> (array-map :cases (count rs) :stated (:stated (first rs))
+                                              :hotspot (into (sorted-map) (frequencies (map :hotspot rs)))
+                                              :agree (count (filter #(= (:stated %) (:hotspot %)) rs)))
+                             (pos? listed) (assoc :hotspot-differs listed)
+                             true (assoc :messages-equal (count (filter :msg rs)) :messages (count (remove #(nil? (:msg %)) rs)))))]))]
   (doseq [[k s] summary]
     (println (format "  %-28s %-29s HotSpot %-60s agree %4d of %4d, messages equal %4d of %4d" (name k) (:stated s)
                      (pr-str (:hotspot s)) (:agree s) (:cases s) (:messages-equal s) (:messages s))))
-  (doseq [r res :when (not= (:stated r) (:hotspot r))] (println "  verdict differs:" (:name r) (:stated r) "HotSpot" (:hotspot r) (:hm r)))
+  (doseq [r res :when (not= (:stated r) (:hotspot r))]
+    (println (if (:listed r) "  verdict differs (listed, HotSpot's):" "  verdict differs (UNLISTED):") (:name r) (:stated r) "HotSpot" (:hotspot r) (:hm r)))
   (doseq [r res :when (false? (:msg r))] (println "  message differs:" (:name r) "|" (:om r) "|" (:hm r)))
-  (println (format "repr-jvm checks-oracle: %d mutants, %d with HotSpot's verdict the one the JVMS states; %d of %d error messages HotSpot's"
-                   (count res) (count (filter #(= (:stated %) (:hotspot %)) res)) (count (filter :msg res)) (count (remove #(nil? (:msg %)) res))))
+  (println (format "repr-jvm checks-oracle: %d mutants, %d with HotSpot's verdict the one the JVMS states, %d listed where HotSpot's differs, %d unlisted; %d of %d error messages HotSpot's"
+                   (count res) (count (filter #(= (:stated %) (:hotspot %)) res)) (count (filter :listed res))
+                   (count (filter #(and (not= (:stated %) (:hotspot %)) (not (:listed %))) res))
+                   (count (filter :msg res)) (count (remove #(nil? (:msg %)) res))))
   (when out
     (spit out (str ";; repr/jvm's format checks against HotSpot, the oracle tier's record (bin/repr-jvm checks-oracle, by hand; never a\n"
                    ";; check): per class of the own mutants, the verdict the JVMS states, HotSpot's (jdk26u's java -Xverify:all,\n"
-                   ";; test/jvm/HotSpotFormat.java), those agreeing, and the checker's messages equal to HotSpot's. Read with the Clojure reader.\n{"
+                   ";; test/jvm/HotSpotFormat.java), those agreeing, those where HotSpot's verdict differs as the class lists (:hotspot-differs,\n"
+                   ";; arbace.repr.jvm.mutants' :hotspot), and the checker's messages equal to HotSpot's. Read with the Clojure reader.\n{"
                    (str/join "\n " (for [[k v] summary] (str k " " (pr-str v)))) "}\n"))
-    (println "repr-jvm checks-oracle: recorded into" out)))
+    (println "repr-jvm checks-oracle: recorded into" out))
+  (when (some #(and (not= (:stated %) (:hotspot %)) (not (:listed %))) res)
+    (println "repr-jvm checks-oracle: FAIL: a verdict of HotSpot's differs from the JVMS's where no class lists it")
+    (System/exit 1)))

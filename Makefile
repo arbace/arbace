@@ -111,7 +111,7 @@ go-whim-test: ## bin/go-whim's fake-repository test: refusals at a wrong commit,
 java-project-fetch: ## the pinned Maven artifacts of Arbace's own Java fixtures (JUnit, hamcrest-core) into the main checkout's .tmp/maven, checked by size and SHA-256 (bin/java-project fetch; FROM=DIR copies from a local repository)
 	bin/java-project fetch $(if $(FROM),--from $(FROM),)
 
-bytecode-check: ## classes defined from class-file bytes: test/bytecode's programs run, its verifier cases and 900 mutants judged by arbace.lang.Bytecode against the JDK's results, with the negative control (bin/bytecode-check [EXE]; seconds; doc/classes/BYTECODE-SURVEY.md)
+bytecode-check: ## classes defined from class-file bytes: test/bytecode's programs run, its verifier cases and 900 mutants judged by arbace.lang.Bytecode, the programs against the JDK's results, the mutants against the JVMS's stated verdicts (test/jvm/bytecode-jvms-verdicts.edn; HotSpot's beside), with the negative control (bin/bytecode-check [EXE]; seconds; doc/classes/BYTECODE-SURVEY.md)
 	bin/bytecode-check $(EXE)
 
 bytecode-record: ## rewrites test/bytecode/expected.edn: the programs on jdk26u's java and HotSpot's verdicts of the mutants (bin/bytecode-check --record-jdk [EXE])
@@ -142,7 +142,7 @@ repr-jvm-symbolic: ## the symbolic layer (JV2): every class file read into symbo
 repr-jvm-classfile-check: ## repr/jvm's read against java.lang.classfile's model on the tools' host, an N-version check over every corpus, against test/jvm/classfile-results.edn, with its controls (bin/repr-jvm classfile-check)
 	bin/repr-jvm classfile-check $(if $(JOBS),--jobs $(JOBS),)
 
-repr-jvm-checks: ## the JVM .class format checks (JVMS 4.8, HotSpot's texts): the JVMS-stated mutants by their stated verdicts, bytecode-check's 900 by HotSpot's record, the controls, against test/jvm/checks-results.edn (bin/repr-jvm checks; about a minute)
+repr-jvm-checks: ## the JVM .class format checks (JVMS 4.8, HotSpot's texts): the JVMS-stated mutants by their stated verdicts, bytecode-check's 900 by the JVMS's stated verdicts (JVS13 (a)), the controls, against test/jvm/checks-results.edn (bin/repr-jvm checks; about a minute)
 	bin/repr-jvm checks
 
 repr-jvm-checks-corpora: ## every class file of the JVM .class corpora on this host through the format checks, each well-formed, against test/jvm/checks-corpora.edn (bin/repr-jvm checks --corpora)

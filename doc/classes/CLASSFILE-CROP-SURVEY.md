@@ -1842,3 +1842,171 @@ next record, `:frozen-core`'s stated cause, memory, not the one found):
   ["frozen/arbace.xml"]`, first in the file so its `:tests` wins over `:world-gap`'s `:match`, which the same row's text also
   finds); java.xml stays in javac's tool world (java-design-1123), and it is not among the nine jdk26slim modules the crop
   supports (the user, 2026-12-08).
+
+## As built: JVS13 (a), the mutants reviewed against the JVMS (2026-12-10, branch `jvs13-1210`)
+
+The user's ruling of 2026-12-10 on JVS13: (a), review bytecode-check's 900 mutants against the JVMS. On branch `jvs13-1210` from
+`mac/batch-1210` (its head `588674788` merged in: the eval re-record `51457918f`), stage 0 `batch-1210`'s, every run light. Every
+path is the crop's (`test/jvm/`, `arbace/repr/jvm/`, `bin/repr-jvm`, the fragment, this survey): `gate_key` is `983d8410...` before
+and after.
+
+- **The mutants.** `test/bytecode/check.ae`'s seeded generator: 300 of each of Hello (seed 3) and T2 (seed 7, with its 13
+  dependencies), version 70, and Plain49 (seed 11), version 49; 15% set the low byte of a method's max_stack or max_locals (to 0, 1,
+  2 or one more or less), 85% change one byte of its code (a random value or one more). HotSpot's verdicts are a record,
+  `test/bytecode/expected.edn` (`bin/bytecode-check --record-jdk`: jdk26u's `java -Xverify:all`, `test/bytecode/HotSpotVerdicts.java`):
+  772 VerifyError, 90 ok, 38 ClassFormatError. Until now `test/jvm/eval_cases.ae bytecode-mutants` (eval) and `test/jvm/checks.ae`'s
+  `:recorded` (read, the format checker at `:link`) judged them by that record, 0.5 a case, beside since DECISION 647-2 (a).
+- **The method: by class, with spot checks.** Each mutant's verdict is stated from chapter 4 by the rule that decides it, and the
+  mutants are reviewed by class: the change's kind (an opcode's byte, an operand's, max_stack, max_locals, none) times the rule
+  (42 classes, each with its rule and clause). The rule is found by the review's instrument, `test/jvm/bytecode_jvms.ae`: its own
+  class-file reader, and the changed method checked by the JVMS's rules transcribed from its text and Prolog: 4.9.1's static
+  constraints (undefined opcodes, an instruction past the code, `wide`, the switches' bounds and order, constant pool indexes and
+  their kinds, local indexes, `newarray`'s type, `multianewarray`'s dimensions, `invokeinterface`'s and `invokedynamic`'s zero
+  bytes, `jsr` from version 51, `<init>` only by `invokespecial`); for version 50 and later 4.10.1's type checker (4.10.1.5's
+  initial frame, the stack map frames and their offsets, the handlers; 4.10.1.6's code stream, targets and fall-off; 4.10.1.4's
+  assignability and stack size; 4.10.1.7's loads and stores; 4.10.1.9's rule for each instruction), for version 49 4.10.2's type
+  inference (the data-flow analyzer and its merges). The first rule a method fails names the mutant's class; a mutant that breaks
+  several rules has the same verdict by any. Neither HotSpot nor the loader is asked: the class hierarchy the assignability rules
+  need is the bases' class files and the Java SE API's (superclasses and interface flags only, from the tools' host). The
+  instrument keeps every rule on the 18 base methods (`bin/repr-jvm jvms bases`). 79 spot checks by hand: the first and second
+  mutant of each class (the change read from the bytes, the clause applied), and every disagreement with HotSpot against the JVMS's
+  text (SE 26's chapters 4, 5, 6 read for it).
+- **The record.** `test/jvm/bytecode-jvms-verdicts.edn` (Clojure reader): `:review` (the ruling, the clauses, the method, the
+  counts, the 79 spot checks, the 39 disagreements with HotSpot analysed), `:classes` (each class's verdict, rule, clause, kind,
+  cases) and `:mutants` (`[ID VERDICT CLASS WHY]` for each of the 900). `bin/repr-jvm jvms derive` checks every entry against its
+  derivation and every spot check against its entry (`--record` rewrites the entries, the review kept as written), with its
+  negative control `jvms control` (each mutant's derivation against the wrong verdict, the record's entry of the next mutant whose
+  verdict is another: none the same); 7 s and 1 GB.
+- **Counts.** 809 VerifyError, 91 ok, 0 ClassFormatError, 0 left unspecified. By kind: opcode 422 (408 VerifyError, 14 ok),
+  operand 335 (317, 18), max_locals 65 (42, 23), max_stack 54 (42, 12), unchanged 24 (ok). By rule: an operand type wrong 144
+  (4.10.1.9), a constant pool index of the wrong kind or no entry 218, a branch target no instruction or with no frame 61, a local
+  index past max_locals 83, a local's type 45, the stack past max_stack 52 (37 by max_stack, 15 by the opcode), an undefined
+  opcode 52, an instruction past the code 31, a return of the wrong kind 15, `ldc` of an unloadable entry 20, `invokeinterface`'s
+  count 9 and `invokedynamic`'s zero bytes 9, `<init>` not by `invokespecial` 6, `invokespecial`'s class 4, the switches' bounds 4
+  and order 4, a frame not assignable 5, a frame's offset 1, `newarray`'s type 3, `multianewarray`'s dimensions 1, `jsr` in version
+  70 2, the fall-off 1, a merge of stacks of two sizes (4.10.2.2) 1, this and the parameters past max_locals 24 (14 type checking,
+  10 type inference), a frame's locals past max_locals 9, a frame's stack past max_stack 5; valid: a larger bound 35, a changed
+  code that keeps every rule 32, the bytes unchanged 24. The JVMS leaves none unspecified: no allowed sets.
+- **The disagreements with HotSpot: 39 of 900** (861 agree), every one HotSpot departing from the JVMS, listed in the record's
+  `:hotspot-differs`. (1) 38 ClassFormatError where the JVMS states VerifyError: max_locals below this and the parameters (24:
+  HotSpot's class file parser, "Arguments can't fit into locals"), below a stack map frame's locals (9) or max_stack below a frame's
+  stack (5: HotSpot's verifier, "StackMapTable format error: bad type array size", a `class_format_error`). By the JVMS neither is
+  a format check: 4.7.3 states no must for max_locals, 4.7.4 calls such a frame "an error" without naming a class, 4.8 exempts
+  only StackMapTable's length, its checks not reaching a frame, so 5.3.5's ClassFormatError does not apply; the method is not type safe (4.10.1.5
+  `methodInitialStackFrame`'s `expandToLength`, the frames of 4.10.1.4; 4.10.2.2's first frame for version 49), and 4.10.1 and
+  5.4.1 throw a VerifyError at linking. (2) plain49/m0110, a VerifyError where the JVMS states ok: Plain.run's tableswitch at 200,
+  its second padding byte 0 -> 2. 6.5 states that zero to three bytes act as padding, no value and no version condition; HotSpot
+  (verifier.cpp and libverify's check_code.c, `NONZERO_PADDING_BYTES_IN_SWITCH_MAJOR_VERSION` 51) refuses nonzero padding before
+  version 51, the second edition's zeroed bytes kept for old class files. The loader follows HotSpot in both (its
+  `BytecodeFile.ae` and `BytecodeVerifier.ae`, the texts above).
+- **The judges, at weight 1.** eval: `test/jvm/eval_cases.ae bytecode-mutants` reads the record, a row's reason "seen X, stated Y
+  (CLASS)"; `test/jvm/eval.ae` weighs every case 1. read: `test/jvm/checks.ae`'s `:recorded` judges the checker's verdict against
+  the stated one (an error the stated one, else no error where the stated verdict is not a ClassFormatError: the type checking
+  beyond is eval's), HotSpot's verdicts recorded beside per class, not judged. The checker (`arbace/repr/jvm/checks.ae`, a crop
+  path, its header the departures' rule: it follows the JVMS, the loader catches up in a batch) states the JVMS's VerifyError at
+  `:link` for `:code-locals` (moved from the parse to the verifier's checks) and the StackMapTable's `:stackmap-tag`,
+  `:stackmap-frame` and `:stackmap-size`, HotSpot's texts kept. `test/jvm/row/cells.edn` counts the 900: the read cell's checks
+  source takes `:sections [:own :recorded]`, the eval cell's bytecode corpus is whole (no `:split-part`, no beside source).
+  `test/jvm/row/independence.edn`'s judge names JVS13 (a) and the ruling (bytecode-check out of its steps: the loader's regression
+  against the JDK's record, in no cell).
+- **The negative controls.** eval: `_control/bytecode-wrong-verdict` (`test/jvm/controls-eval.edn`, kind `:bytecode-wrong`, in
+  place of `:bytecode-next-hotspot`): each passing mutant's verdict judged against the wrong verdict (the other of ok and
+  VerifyError than the one stated), none may pass: 861 judged, 0 the same; proven by a fabricated run whose stated verdicts are
+  flipped (771 the same: the control and the judge both fail). read: each of the 900 passing with an error judged against the
+  wrong verdict (129, none passing), and hello's verdicts against t2's stated ones; `bin/repr-jvm jvms control` for the record.
+- **The oracle tier.** `jvm-jvms-oracle` (`:phase :oracle`, the fragment's chain `jvm-oracle`, stage 0, no JVM: HotSpot's verdicts
+  are a record): `bin/repr-jvm jvms oracle`, the record against `test/bytecode/expected.edn`, every disagreement one the review
+  lists (else a failure, and a listed one that agrees a failure), with its negative control (each stated verdict against the next
+  other HotSpot verdict: 861 disagreements the review does not list). `jvm-essential` and `jvm-checks` run `jvms derive` and `jvms
+  control`. `gate.crops check` on a scratch splice: the same five problems as before (the `:javad` host, the splice's hand edits).
+- **The bytecode corpus re-judged, no case run.** 51457918f's `test/jvm/check-eval.edn` had the bytecode corpus 911 of 911 at the
+  record's weights (every mutant seen as HotSpot's verdict, its passes digest these 911 ids'); its rows rebuilt from that (each
+  mutant seen as HotSpot's recorded verdict) and judged by the record: 872 of 911, score 0.957. The 39 do not pass: 38 "seen
+  ClassFormatError, stated VerifyError" (`:hotspot-error-class`) and plain49/m0110 "seen VerifyError, stated ok"
+  (`:hotspot-switch-padding`), both `:deferred` in `test/jvm/divergences-eval.edn`: the loader's fix (a VerifyError for the two
+  ClassFormatErrors; no padding check) moves the runtime key, so it waits for a loader batch (JVS8), after which the corpus is 911
+  of 911 again. The format checks: `test/jvm/checks-results.edn` re-recorded, 2,242 of 2,242 (the 1,342 own and the 900, every
+  one agreeing with its stated verdict: the checker's three StackMapTable checks and `:code-locals` now VerifyError);
+  `checks --corpora` over the 8 corpora present unchanged.
+- **Scored apart** (the row spliced into cells, crops and independence on a scratch worktree, the matrix written from the records,
+  `bin/crops-score --ref SCRATCH --crop jvm`): independence 100.0% before (`588674788`) and after (judge 1: the 900 were beside, so
+  no counted case rested on HotSpot; now they count, judged by the JVMS); completeness 75.0% -> 74.6% (read 133,771 -> 134,671
+  pass, all; eval 1,845 pass, 3 deferred -> 2,706 pass, 42 deferred: 99.8% -> 98.5%; AOT no check yet; print 100%); maturity 68.5%
+  both (the tree's own unclassed eval rows, b2j/indy-arbace and frozen/arbace.pprint, and no steps spliced).
+
+### As built: the loader on the JVMS's 39 (2026-12-10, branch `jvs13-loader-1210`, `264c1396c`; unbuilt)
+
+On branch `jvs13-loader-1210` from `mac/jv-deferred-1210` (`b81da1a4c`, the next window's line) with `mac/jvs13-1210` merged
+(`b79eced33`; `test/jvm/divergences-eval.edn`'s classes a union, `:frozen-xml` first), stage 0 the main checkout's (`target/seed/amd64/arbace`, `ARBACE_HOST_EXE`),
+every run light. The loader takes the JVMS's verdict on the 39 of `:hotspot-differs`, HotSpot's message texts kept:
+- `arbace/lang/BytecodeFile.ae`'s Code attribute no longer throws "Arguments can't fit into locals" at parse; `BytecodeVerifier.ae`'s
+  `verifyMethod` throws it as a `VerifyError` at each method's start, before type checking or inference and with no failover
+  (4.10.1.5's `methodInitialStackFrame`, 4.10.2.2's first frame): the checker's order, `:code-locals` first at `:link`.
+- `setLocals` and `decodeMap`'s "StackMapTable format error: bad type array size" are `VerifyError`s (kind 4, not 0). At version 50 such a
+  method now fails over to inference, as HotSpot fails over on its ClassFormatError too (verifier.cpp, `can_failover`).
+- the switches' padding check (`< 51`, "Non zero padding bytes in switch") is gone; nothing else of the switches' decoding changed.
+- **Verification coverage.** Every class the loader defines is verified when it is linked (`Bytecode/link`: `CF$Klass.init`'s `linker`,
+  `BytecodeCode.run` before any method of it runs, b2j's runs, bytecode-check's `link`); no loader, trusted or not, skips it (JVMS 5.4.1:
+  no exemption; HotSpot's default leaves the boot loader's classes unverified, Arbace has no such path). Linking is lazy (5.4 allows it):
+  a class defined and never initialized nor run now gets no error, where the parse's ClassFormatError came at definition; the JVMS
+  states the error only where linking is required, so that is its verdict too.
+- **The judges.** `bin/bytecode-check` (`test/bytecode/check.ae`) judges the mutants by `test/jvm/bytecode-jvms-verdicts.edn`, HotSpot's
+  recorded verdicts printed beside, its control hello's verdicts against t2's stated ones; b2j's mutant runs (`test/jvm/eval_b2j_cases.ae`)
+  take the record's 91 ok mutants (HotSpot's 90 before: plain49/m0110 added, so the bytecode corpus of `check-b2j.edn` has one more case
+  on the build's re-record); `:hotspot-error-class` and `:hotspot-switch-padding` are `:pending`. The step `bytecode-check`'s inputs hold
+  the record through the `:jvm` group's `test/jvm/`.
+- **Proofs without a build.** `bin/j2g --analyze-only`: 4,246 files, 8,969 classes, 0 analysis failures (843 s). `bin/repr-jvm checks`:
+  the table's texts found (`:code-locals` in `BytecodeVerifier.ae`; with the old place, `BytecodeFile.ae`, it is missing: the control),
+  1,342 own and the 900 agreeing, 3,128 controls failing; `jvms derive`, `jvms control`, `jvms oracle` and `unit` pass. bytecode-check's
+  judge on fabricated runs (no loader run): the stated verdicts 0 differ; HotSpot's verdicts as the run 39 differ (12 hello, 16 t2, 11
+  plain49), every one `:hotspot-differs`'s; the control disagrees. `bin/jvmi judge` of JVS13's rebuilt bytecode rows: 872 of 911, the 39
+  `pending` (38 and 1); the same rows with the 39 as stated: 911 pass, "passes now: --record" for the 39, the build's re-record.
+- `gate_key` (`bin/arbace-go --gate-key`, `ARBACE_HOST_EXE` unset) `b9a1a68f...` before, `abef7fc8...` after: `arbace/lang` moves it, as
+  expected; the window's build carries it.
+- **Queue 660's review** (the Mac, an independent read of the SE 26 text: no blocker, the 39 right; `c825d3c48` the citations,
+  methodInitialStackFrame §4.10.1.5) and its findings taken here:
+  - C1: `vtype`'s bad verification type tag and `decodeMap`'s reserved frame type (128-246) are `VerifyError`s too (4.7.4 names no class,
+    4.8 exempts only StackMapTable's length, its checks not reaching a frame, `parseCodeAttribute` wants a well-formed stack map: 4.10.1,
+    5.4.1), HotSpot's texts kept; C2: `scan`'s three exception-table pcs not at an instruction (start_pc, end_pc, handler_pc) are
+    `VerifyError`s (4.10.1.5 handlersAreLegal, 4.10.2.2; not 4.8's, so not 5.3.5's ClassFormatError), HotSpot's texts kept. The checker
+    (`arbace/repr/jvm/checks.ae`) states the same, `:link` VerifyError, for `:stackmap-tag`, `:stackmap-frame` (already so) and
+    `:handler-start`, `:handler-end`, `:handler-pc`; no case of the 2,242 reaches them (`checks-results.edn` re-recorded: no verdict moved).
+    The exception table's range (`:exception-range`) was left a ClassFormatError for a ruling; the ruling (the coordinator, 2026-12-10)
+    made it a VerifyError too, below.
+  - C3: every failure the verifier throws is now a `VerifyError`, so a version 50 class fails over to type inference on each (4.10.1:
+    "If, and only if, a class file's version number equals 50.0, then if the type checking fails, a Java Virtual Machine implementation
+    may choose to attempt to perform verification by type inference", and then "in all cases where verification by type checking
+    fails"); before, the tag, frame-type and exception-table ClassFormatErrors did not fail over. The args check's lack of failover
+    changes no outcome (inference's first frame refuses it too).
+  - The instrument's rule texts (`test/jvm/bytecode_jvms.ae`, patches (a) and (b)): the frame classes on 4.10.1.4, 4.9.1 and 4.9.2 where
+    4.7.4's "greater than the maximum" does not reach (7 of the 14); the Plain49 members' classes on 4.10.2.2 and 4.9.2;
+    args-locals-inference on 4.9.1 and 4.10.2.2's local-index rule; invokespecial-class on validSpecialMethodClassType. `jvms derive
+    --record`: only `:classes`' `:jvms` texts moved, the 900's ids, verdicts, classes and whys unchanged; the `:review` reworded by hand
+    where it said 4.8 "leaves StackMapTable out of format checking". `jvms control` (patch (c)) judges each mutant against its own entry
+    with the other verdict, so a judge blind to the verdict is caught.
+- **The ruling on `:exception-range`** (the coordinator, 2026-12-10, on queue 660's C2): the exception table's range is the
+  verifier's too, so a `VerifyError` at linking. The JVMS checks it in handlersAreLegal (4.10.1.5: Start less than End, End an
+  instruction's offset or code_length; 4.10.2.2 before version 50), not among 4.8's format checks, so 5.3.5's ClassFormatError
+  does not apply (4.10.1, 5.4.1); HotSpot's parser throws a ClassFormatError (classFileParser.cpp, "Illegal exception table range
+  in class file %s"). The check left `BytecodeFile.ae`'s `readCode`, whose parse keeps every check 4.8 makes (lengths, the catch
+  type's constant), and is `BytecodeVerifier.ae`'s `scan`'s first exception-table check, before the three offsets (start_pc before
+  end_pc, end_pc at most code_length, handler_pc within the code: the order HotSpot's text covers), HotSpot's text kept; the
+  handler table is used only by the verifier and by `BytecodeCode.run` after linking, so nothing reads an unchecked entry. The
+  checker states `:exception-range` a `:link` VerifyError (4.7.3, 4.10.1.5 handlersAreLegal), checked in `link-method` before
+  `:handler-start`. The own format corpus's `handler-empty` and `handler-past-end` (10 cases) state VerifyError (`mutants.ae`,
+  `:verdict vfe`), each with `:hotspot`, HotSpot's verdict where it is not the JVMS's; `(level k)` checks a VerifyError class at
+  `:link` (test/jvm/checks.ae's own mutants and controls, eval_format's manifest, checks_oracle), and the format corpus links a
+  mutant whose stated verdict is VerifyError after defining it (`test/jvm/eval_cases.ae`). The oracle tier's comparison
+  (`test/jvm/checks_oracle.ae`) lists the 10 as HotSpot's differences (`:hotspot-differs` in `checks-oracle.edn`) and fails on an
+  unlisted one (control: `:handler-empty`'s listing removed, 5 unlisted, exit 1). `checks-results.edn` re-recorded: only the two
+  classes moved (verdict VerifyError, 5 of 5 each, `{:exception-range 5}`). The eval level: the format corpus run on the gate's
+  latest executables (`983d84106b...`, `81a76a4d...`, both the old loader) gives the 10 as ClassFormatErrors (`differ`), the
+  other 1,332 passing; re-recorded from that run (`check-eval.edn`'s `:format`: 1,332 of 1,342), the 10 in the `:pending` class
+  `:hotspot-exception-range`; on the window's build they pass ("passes now: --record", the rows of a run with the fix).
+  Proofs without a build: `bin/j2g --analyze-only` 4,246 files, 8,969 classes, 0 failures; `bin/repr-jvm checks` (1,342 own and
+  the 900 at 1.0000, 3,128 controls failing; the texts found, `:exception-range` in `BytecodeVerifier.ae`), `checks --corpora`
+  (no record moved), `jvms derive`, `control`, `oracle`, `bases` and `unit` pass; `checks-oracle` on jdk26u's HotSpot: 1,332 of
+  1,342 the JVMS's verdict, 10 listed, 0 unlisted, 1,114 of 1,114 messages HotSpot's. `gate_key` (`ARBACE_HOST_EXE` unset)
+  `974f4c8d...` before, `430dd785...` after (stage 0's `4ffa2d66...`, `155e1e02...`): `arbace/lang` moves it, the window's build
+  carries it. Beside: `test/jvm/eval_cases.ae`'s last form closed the `let` one paren early (its `(System/exit 0)` a form of its
+  own, then a stray paren the script never read), closed in place.
