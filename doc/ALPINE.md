@@ -18,13 +18,12 @@ openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67
 
 ```sh
 apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison ca-certificates \
-  chez-scheme chibi-scheme chrony clang cloud-init coreutils cpio cups-dev curl dhcpcd diffutils \
-  doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev \
+  chez-scheme chibi-scheme chrony cloud-init coreutils cpio cups-dev curl dhcpcd diffutils doas \
+  dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev \
   gcc-cross-embedded gdb ghc github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 \
-  linux-virt lld23 llvm23 llvm23-test-utils mkinitfs mosh mount newlib nvme-cli openssh \
-  openssh-client-default openssh-server-pam perf pigz procps py3-pip qemu-aarch64 qemu-guest-agent \
-  qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep util-linux-misc vim wabt wasmtime \
-  wget zip
+  linux-virt mkinitfs mosh mount newlib nvme-cli openssh openssh-client-default openssh-server-pam \
+  perf pigz procps py3-pip qemu-aarch64 qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed \
+  strace tmux tree ugrep util-linux-misc vim wabt wasmtime wget zip
 ```
 
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
@@ -72,8 +71,10 @@ already: kept should cloud-init, which implies them, ever go): the line above ho
 Then `apk del ocaml5-compiler-libs ocaml5` and `apk add patch` (below): 73 (world 98 entries, 632 installed). Then `apk del nodejs
 icu-data-en` (the user, 2026-12-10, on both hosts: WebAssembly's oracle engine, run by no command, no record made by it; `icu-data-en`
 named only to choose node's ICU data; Bun, should a JS engine be needed, pinned as extracted release builds when a command first needs
-it, the user's deferral; `test/wasm/corpora.edn`'s `:oracle-packages`): the line above holds 72, naming `ca-certificates`, implied
-by nodejs before (world 96 entries, the 624 installed).
+it, the user's deferral; `test/wasm/corpora.edn`'s `:oracle-packages`): 72, naming `ca-certificates`, implied by nodejs before
+(world 96 entries, 624 installed). Then `apk del clang llvm23 llvm23-test-utils lld23` (the user, 2026-12-10: LLVM, Clang and lld at
+their pin, extracted, below; eleven packages with `scudo-malloc`, about 480 MB): the line above holds 68 (world 92 entries, the 613
+installed); the pinned tree compiles, links by its `ld.lld` and runs FileCheck with no system LLVM 23 installed.
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
@@ -161,10 +162,10 @@ apk add bash coreutils findutils grep sed diffutils tar xz unzip python3 git cur
 Since 2026-12-10 the line names neither `openjdk25-jdk` nor `go`: the boot JDK is added only to rebuild jdk26u, and TamaGo's Go
 bootstraps its own rebuild (the table above).
 
-The crops' checks, until their branches merge, add:
+The crops' checks, until their branches merge, add (`clang` no longer, since the pin of 2026-12-10, below):
 
 ```sh
-apk add clang chez-scheme chibi-scheme
+apk add chez-scheme chibi-scheme
 ```
 
 Two oracles are not the installed packages since queue 637 (the user's (b) on report 635, 2026-12-10: Alpine's edge moved to
@@ -204,20 +205,14 @@ brings `libstdc++-dev`, `musl-dev` and the fortify headers, which the pinned cla
 The LLVM IR crop (doc/llvm/LLVM-CROP-SURVEY.md, after the tag) adds LLVM's own tools at clang's version, `llvm-as`,
 `opt -verify`, `llvm-dis`, `lli` and `FileCheck` (installed by the user 2026-11-03, 23.1.4). They live in
 `/usr/lib/llvm23/bin`, not on PATH, and the tools name that directory (since the user's ruling of 2026-12-10 the pinned 23.1.5's, above, when taken), as Java 26 is named: GHC's `llvm15` and `clang16`
-(its `-fllvm` back end's range) and perf's `llvm22-libs` are other versions beside them, not the reference.
-
-```sh
-apk add llvm23 llvm23-test-utils
-```
+(its `-fllvm` back end's range) and perf's `llvm22-libs` are other versions beside them, not the reference. Since 2026-12-10 none
+of llvm23, llvm23-test-utils, clang23 or lld23 is installed (the user): the pinned tree is the only LLVM 23.
 
 The assembly crop's oracle tier adds lld at the same version, `ld.lld` 23.1.7 (`lld23`, installed by the user 2026-11-10 for
 AXS46 at 23.1.5, pinned there until 2026-12-10, when llvm23 had moved to 23.1.7: the linker's byte-level reference, by hand only;
 `/usr/bin/ld.lld`; since the user's ruling of 2026-12-10 the 23.1.5 apks' ld.lld is the reference, above, and the host's lld23 follows edge). No check runs it, and x86i (doc/asm/AMD64.md §10)
-needs nothing from apk: its tracer is pure Go over ptrace.
-
-```sh
-apk add lld23
-```
+needs nothing from apk: its tracer is pure Go over ptrace. The pinned tree's `ld.lld` (with `lld` and its `scudo-malloc`) is the
+only lld 23 since the system's `lld23` was removed (the user, 2026-12-10).
 
 The lines are amd64's. On an arm64 host `qemu-aarch64` is not needed (nothing runs amd64 executables
 under emulation, and `bin/arbace-go --fixpoint` runs on amd64 only), and the host's line above loses
