@@ -333,13 +333,53 @@ mask_dirs() { LC_ALL=C sed -e "s|$1|W|g" -e "s|$2|TMP|g" -e "s|$work|WORK|g" -e 
 src_of() { case $2 in ROOT:*) printf '%s\n' "$root/${2#ROOT:}" ;; *) printf '%s\n' "$1/$2" ;; esac; }
 
 # src_rel DIR ABS: the source set's name of the file ABS (src_of's inverse): ROOT:REL under the checkout's
-# test/java/runner, else ABS relative to DIR (a library's file under jdk26u's test/ a ../ path)
+# test/java/runner (JB6: or test/java/frameworks/runner), else ABS relative to DIR (a library's file under jdk26u's test/ a ../ path)
 src_rel() {
   case $2 in
-    "$root"/test/java/runner/*) printf 'ROOT:%s\n' "${2#"$root"/}" ;;
+    "$root"/test/java/runner/*|"$root"/test/java/frameworks/runner/*) printf 'ROOT:%s\n' "${2#"$root"/}" ;;
     *) realpath -m --relative-to="$1" "$2" ;;
   esac
 }
+
+# JB6 (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JB6 (light)"): with JAVA_CHECK_FRAMEWORKS=vendored a framework
+# action runs org.arbace.jtreg.TestNGMain or JUnitMain (test/java/frameworks/runner) over TestNG and JUnit 5 themselves, the plan's
+# fwlib WORLD lines naming the worlds of test/java/frameworks/frameworks.edn; the JDK's javac and java take the worlds'
+# :run-jars (jtreg's class path, from the pinned store, bin/java-project fetch) as their class path, javac on Arbace too
+# (fw_opts: the plan's javac options gain -cp), the reads the worlds' sources (test/java/frameworks.bash sources, the
+# reader's -sourcepath: fw_read_opts) and the interpreter their committed forms (test/java/frameworks/forms/WORLD on
+# ARBACE_PATH: fw_path). The compiled level does not take them yet (the host's: j2g's program with the worlds' forms).
+fw_store() {
+  local m=$root
+  case $root in */.tmp/worktrees/*|*/.tmp/gate-clean/*) m=${root%%/.tmp/*} ;; esac
+  echo "${JAVA_PROJECT_MAVEN_PINS:-$m/.tmp/maven}"
+}
+fw_worlds() { awk -F'\t' '$1=="fwlib"{print $2}' "$1"; }
+# fw_cp PLAN: the plan's worlds' class path (empty without fwlib lines); a jar absent is an error on stderr
+fw_cp() {
+  local w j s cp=""
+  s=$(fw_store)
+  for w in $(fw_worlds "$1"); do
+    for j in $(awk -v w="{:id \"$w\"" 'index($0, w) {on=1} on && /{:id "/ && !index($0, w) {on=0} on' "$root/test/java/frameworks/frameworks.edn" \
+               | sed -n 's/^ *:run-jars \[\(.*\)\].*/\1/p' | tr -d '"'); do
+      [ -f "$s/$j" ] || echo "java-check: the framework jar $s/$j is absent (bin/java-project fetch)" >&2
+      cp=${cp:+$cp:}$s/$j
+    done
+  done
+  printf '%s' "$cp"
+}
+# fw_opts PLAN: javac's options for the plan's worlds, one a line (-cp JARS), none without
+fw_opts() { local cp; cp=$(fw_cp "$1"); [ -z "$cp" ] || printf -- '-cp\n%s\n' "$cp"; }
+# fw_read_opts PLAN: repr/java read's options for the plan's worlds' sources, one a line
+fw_read_opts() {
+  local w sp=""
+  for w in $(fw_worlds "$1"); do
+    [ -d "$root/.tmp/java-frameworks/src/$w" ] || "$root/test/java/frameworks.bash" sources "$w" >&2 || return 1
+    sp=${sp:+$sp:}$root/.tmp/java-frameworks/src/$w
+  done
+  [ -z "$sp" ] || printf -- '--javac\n-sourcepath\n--javac\n%s\n' "$sp"
+}
+# fw_path PLAN: the plan's worlds' forms, ARBACE_PATH's entries (colon-separated), empty without
+fw_path() { local w p=""; for w in $(fw_worlds "$1"); do p=${p:+$p:}$root/test/java/frameworks/forms/$w; done; printf '%s' "$p"; }
 
 # record_sources ID: the test's source set, javac -verbose -sourcepath DIR's parsed files; JCS330 (a), JCS331
 # (a): with the plan's source roots (srcroot ABS: the test's @library directories, the framework runner's) on
@@ -360,6 +400,7 @@ record_sources() {
                  else for r in ${roots[@]+"${roots[@]}"}; do [ -f "$r/${a//.//}.java" ] && { files+=("$r/${a//.//}.java"); break; }; done; fi ;;
     esac
   done < "$d/plan.tsv"
+  while IFS= read -r k; do [ -n "$k" ] && opts+=("$k"); done <<< "$(fw_opts "$d/plan.tsv")" # JB6: the vendored frameworks' class path
   # JOP13 (a): each file once (the plan names the main file for @compile, @build and @run alike): the JDK's javac
   # takes a file named twice once, javac on Arbace's command line (jdk.internal.jrt.javac.Main) parses it again
   # and fails on a duplicate class; the set is the same either way
@@ -411,6 +452,7 @@ record_runs() {
   [ -s "$d/rename.tsv" ] || return 0
   grep -q '^!' "$d/rename.tsv" && return 0
   while IFS=$'\t' read -r k rel; do [ "$k" = javac ] && opts+=("$rel"); done < "$d/plan.tsv"
+  while IFS= read -r k; do [ -n "$k" ] && opts+=("$k"); done <<< "$(fw_opts "$d/plan.tsv")" # JB6: the vendored frameworks' class path
   local cls_dir=$work/classes/$id jexp=() o
   # JCS136 (a): the test's @modules exports (javac options --add-exports=java.base/PKG=ALL-UNNAMED) for java too
   for o in ${opts[@]+"${opts[@]}"}; do case $o in --add-exports=*) jexp+=("$o") ;; esac; done
@@ -442,7 +484,7 @@ record_runs() {
     if [ -s "$d/props.tsv" ]; then pl=$(awk -F'\t' -v i="$i" '$1 == i' "$d/props.tsv"); [ -z "$pl" ] || { IFS=$'\t' read -r -a jprops <<< "$pl"; jprops=("${jprops[@]:1}"); }; fi
     for k in "" 2; do
       rm -rf "$w" "$tmp"; mkdir -p "$w" "$tmp"
-      st=0; (cd "$w" && TMPDIR=$tmp timeout -k 5 "$(jdk_run_limit "${x[1]}")" java -Xmx2g ${jexp[@]+"${jexp[@]}"} -cp "$cls_dir" -Dtest.src="$dir" -Dtest.classes="$cls_dir" \
+      st=0; (cd "$w" && TMPDIR=$tmp timeout -k 5 "$(jdk_run_limit "${x[1]}")" java -Xmx2g ${jexp[@]+"${jexp[@]}"} -cp "$cls_dir$(fcp=$(fw_cp "$d/plan.tsv"); [ -z "$fcp" ] || printf ":%s" "$fcp")" -Dtest.src="$dir" -Dtest.classes="$cls_dir" \
                "${tprops[@]}" -Djava.io.tmpdir="$tmp" ${jprops[@]+"${jprops[@]}"} "$cls" "${x[@]:3}" < "$work/empty" > "$d/out" 2> "$d/err") || st=$?
       echo $st > "$d/run$i.exit$k"
       # the run's directories masked (JCS70 (a)); a mark when they were in stdout
@@ -1046,6 +1088,7 @@ run_actions() {
       st=0; (cd "$w" && export TMPDIR="$tmp" JAVA_TOOL_OPTIONS="-Darbace.spec.skip-macros=true${JAVA_TOOL_OPTIONS:+ $JAVA_TOOL_OPTIONS}" \
                && { [ -z "$fdir" ] || export ARBACE_PATH=$fdir; } \
                && { [ ! -f "$p/classes.dir" ] || export ARBACE_PATH=${ARBACE_PATH:+$ARBACE_PATH:}$(cat "$p/classes.dir"); } \
+               && { fp=$(fw_path "$p/plan.tsv"); [ -z "$fp" ] || export ARBACE_PATH=${ARBACE_PATH:+$ARBACE_PATH:}$fp; } \
                && { [ -z "${ARBACE_COVER_DIR:-}" ] || export $(cover_env "java-$level" "$id"); } && "${lcmd[@]}" "$lim" ${pin[@]+"${pin[@]}"} "$exe" "$root/test/java/run.ae" --load "$mode" "${fdir:--}" "${x[8]}" \
                -Dtest.src="$dir" -Dtest.classes="$work/classes/$id" "${tprops[@]}" -Djava.io.tmpdir="$tmp" ${props[@]+"${props[@]}"} -- "${x[@]:9}" \
                < "$work/empty" > "$p/out$i" 2> "$p/err$i") || st=$?
@@ -1453,6 +1496,7 @@ check_one() {
   grep -q '^kind	diagnostics' "$p/plan.tsv" && { check_diag "$id"; return; } # the diagnostics level's
   dir=$(test_dir "$p")
   while IFS=$'\t' read -r k rel; do [ "$k" = javac ] && opts+=("$rel"); done < "$p/plan.tsv"
+  while IFS= read -r k; do [ -n "$k" ] && opts+=("$k"); done <<< "$(fw_opts "$p/plan.tsv")" # JB6: the vendored frameworks' class path
   if [ -n "$from_committed" ]; then
     forms=$root/test/java/forms/$id
     echo "$forms" > "$p/forms.dir"
@@ -1470,6 +1514,7 @@ check_one() {
       if [ -z "$from_committed" ]; then
         ro=()
         while IFS= read -r k; do [ -n "$k" ] && ro+=("$k"); done <<< "$(read_opts ${opts[@]+"${opts[@]}"})"
+        while IFS= read -r k; do [ -n "$k" ] && ro+=("$k"); done <<< "$(fw_read_opts "$p/plan.tsv")" # JB6: the frameworks' sources
         key=$( { echo "$reader_key"; printf '%s\n' ${ro[@]+"${ro[@]}"}; (cd "$p/src" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum); } | sha256sum | cut -c1-24)
         forms=$(cache_slot "$formsc" "$key")
         echo "$key" > "$p/forms.key"
@@ -1817,6 +1862,7 @@ print_ro() {
   ro=()
   while IFS=$'\t' read -r k rel; do [ "$k" = javac ] && o+=("$rel"); done < "$1/plan.tsv"
   while IFS= read -r k; do [ -n "$k" ] && ro+=("$k"); done <<< "$(read_opts ${o[@]+"${o[@]}"})"
+  while IFS= read -r k; do [ -n "$k" ] && ro+=("$k"); done <<< "$(fw_read_opts "$1/plan.tsv")" # JB6: the frameworks' sources
 }
 
 # print_read OUT-LINK SRC CACHE FLAG...: repr/java read of SRC (with ro and FLAGs) cached in CACHE/KEY
@@ -1870,6 +1916,7 @@ print_check_one() {
   local id=$1 p=$work/run/$1 pp=$work/run/$1/print k rel opts=() st ro
   [ -f "$pp/print.tsv" ] && grep -q '^pass' "$pp/print.tsv" || return 0
   while IFS=$'\t' read -r k rel; do [ "$k" = javac ] && opts+=("$rel"); done < "$p/plan.tsv"
+  while IFS= read -r k; do [ -n "$k" ] && opts+=("$k"); done <<< "$(fw_opts "$p/plan.tsv")" # JB6: the vendored frameworks' class path
   (cd "$pp/lines" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort) > "$pp/files.txt"
   rm -rf "$pp/c1" "$pp/c2"; mkdir -p "$pp/c2"
   st=0; (cd "$pp/lines" && "$root/bin/repr-java" javac "${classes_opts[@]}" -d "$pp/c2" ${opts[@]+"${opts[@]}"} "@$pp/files.txt") > "$pp/javac.log" 2>&1 || st=$?
