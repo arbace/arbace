@@ -2795,6 +2795,15 @@ covers what.
   `value.ae`'s byte views follow `mlir/lib/Conversion/MemRefToLLVM/MemRefToLLVM.cpp`'s ViewOpLowering; `interp.go`'s lli result
   and `arbace/mlir/mliri.ae`'s lli runs follow `llvm/tools/lli/lli.cpp` (the entry run as main, its result the exit status); no
   code copied. Under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
+- `go/arbace/js.ae`, `go/arbace/js/`, `go/arbace/jsi.ae` and `go/arbace/jsi/` (jsi's JavaScript front end and its driver,
+  doc/js/SPEC.md §7; JS1, queue 658), `arbace/repr/js.ae` and `arbace/repr/js/` (repr/js), `bin/lib/repr-js/build.bash`,
+  `read.bash` and `check.bash`, `test/js/features.edn`, `test/js/read-known.edn` and `test/js/read-results.edn` are Arbace's own:
+  written after ECMA-262 (the 2026 edition and the 2027 draft at test262's pin) with acorn's design (github.com/acornjs/acorn,
+  MIT License: a recursive descent whose cover grammars are reinterpreted, its scope and destructuring records) as the model; no
+  code copied. `go/arbace/js/unicodeprops.ae` holds the General_Category and Script values and aliases of the Unicode Character
+  Database 17.0.0's `PropertyValueAliases.txt` as jdk26u carries it (Unicode License V3, section "ICU4J, the Unicode Character
+  Database and CLDR (in jdk26u)" below). `test/js/features.edn` names the features, titles and links of test262's `features.txt`
+  at its pin (data).
 - `arbace/mlir/diag.ae`, `arbace/mlir/verify.ae` and `arbace/mlir/diag/check.ae` (`arbace.mlir.diag`, `arbace.mlir.verify`,
   `arbace.mlir.diag.check`, MLIR's crop, ML6, doc/mlir/VERIFY.md; queue 633, track M): ports of parts of the LLVM Project from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), function for function, each citing its
