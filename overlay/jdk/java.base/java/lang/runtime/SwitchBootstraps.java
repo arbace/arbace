@@ -10,18 +10,20 @@
  * (a Class: isNotValidPair's refusals, unconditionalExactnessCheck's unconditional match, a primitive class by the
  * wrapper's instanceof or ExactConversionsSupport's exactness test of the target's numeric value, else isInstance; a
  * String or a Long, Float, Double or Boolean: equals; an Integer: the target's int value, a Number's intValue or a
- * Character's char), else labels.length. enumSwitch keeps jdk26u's two paths: with only constant labels, -1 for null
+ * Character's char; an EnumDesc: ResolvedEnumLabels' test, the label resolved by the call site's lookup once, on the
+ * first enum of its class it is tested against, and compared by identity, a label that does not resolve matching
+ * nothing), else labels.length. enumSwitch keeps jdk26u's two paths: with only constant labels, -1 for null
  * before the index check and the constant's name compared at restart 0 (mappedEnumSwitch), the type switch otherwise.
- * The argument checks and their messages are jdk26u's text.
- * Not here: java.lang.Enum.EnumDesc is not in the Go build's world (jrt's Enum is hand-written), so a typeSwitch label
- * of that type cannot be made and is refused as an illegal type (enumSwitch matches a constant by its name, as
- * mappedEnumSwitch and ResolvedEnumLabels do, without EnumDesc); the preview labels (Long, Float, Double, Boolean,
+ * The argument checks and their messages are jdk26u's text. java.lang.Enum.EnumDesc is jrt's overlay
+ * java/lang/Enum$EnumDesc.java since DECISION 641-1 (a) (jrt's Enum is hand-written; until then such a label was refused
+ * as an illegal type). Not here: the preview labels (Long, Float, Double, Boolean,
  * PreviewFeatures.isEnabled()) are refused as on a JVM without --enable-preview: the Go build runs no preview features.
  * jdk26u's text: Copyright (c) 2017, 2025, Oracle and/or its affiliates, GPL 2 with the Classpath Exception
  * (LICENSE.md); the rest Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
 package java.lang.runtime;
 
+import java.lang.Enum.EnumDesc;
 import java.lang.invoke.CallSite;
 import java.lang.invoke.ConstantCallSite;
 import java.lang.invoke.MethodHandle;
@@ -49,6 +51,9 @@ public final class SwitchBootstraps {
     private static final boolean previewEnabled = false;
 
     private static final MethodType MT_TYPE_SWITCH = MethodType.methodType(int.class, Object.class, int.class);
+
+    // ResolvedEnumLabels' mark of a label that did not resolve (jdk26u's SENTINEL)
+    private static final Object SENTINEL = new Object();
 
     /**
      * Bootstrap method for linking an {@code invokedynamic} call site that
@@ -80,7 +85,7 @@ public final class SwitchBootstraps {
             verifyLabel(l, selectorType);
         }
 
-        MethodHandle target = generateTypeSwitch(selectorType, labels.clone(), null);
+        MethodHandle target = generateTypeSwitch(lookup, selectorType, labels.clone(), null);
         target = target.asType(invocationType);
         return new ConstantCallSite(target);
     }
@@ -94,6 +99,7 @@ public final class SwitchBootstraps {
         if (labelClass != Class.class &&
             labelClass != String.class &&
             labelClass != Integer.class &&
+            labelClass != EnumDesc.class &&
 
             ((labelClass != Float.class &&
               labelClass != Long.class &&
@@ -162,7 +168,7 @@ public final class SwitchBootstraps {
         MethodHandle target;
         if (labels.length > 0 && constantsOnly) {
             // jdk26u's mappedEnumSwitch: null first, restart 0 by the constant's name, else the type switch
-            MethodHandle general = generateTypeSwitch(enumClass, labels, enumClass);
+            MethodHandle general = generateTypeSwitch(lookup, enumClass, labels, enumClass);
             Object[] ls = labels;
             target = Invokers.handle(MT_TYPE_SWITCH, a -> {
                 Object value = a[0];
@@ -176,7 +182,7 @@ public final class SwitchBootstraps {
                 return ls.length;
             });
         } else {
-            target = generateTypeSwitch(enumClass, labels, enumClass);
+            target = generateTypeSwitch(lookup, enumClass, labels, enumClass);
         }
         target = target.asType(invocationType);
 
@@ -186,18 +192,51 @@ public final class SwitchBootstraps {
     /**
      * The type switch of labels as a handle (Object, int)int: generateTypeSwitchSkeleton's code, interpreted.
      * enumClass: a String label is an enum constant of it (enumSwitch's labels, jdk26u's EnumDescs), else null.
+     * An EnumDesc label is resolved by lookup, once per call site (resolved: jdk26u's ResolvedEnumLabels' array).
      */
-    private static MethodHandle generateTypeSwitch(Class<?> selectorType, Object[] labels, Class<?> enumClass) {
+    private static MethodHandle generateTypeSwitch(MethodHandles.Lookup lookup, Class<?> selectorType, Object[] labels,
+                                                   Class<?> enumClass) {
+        Object[] resolved = new Object[labels.length];
         return Invokers.handle(MT_TYPE_SWITCH, a -> {
             Object sel = a[0];
             int restart = (Integer) a[1];
             Objects.checkIndex(restart, labels.length + 1);
             if (sel == null) return -1;
             for (int idx = restart; idx < labels.length; idx++) {
-                if (matches(selectorType, labels[idx], sel, enumClass)) return idx;
+                if (labels[idx] instanceof EnumDesc<?> enumLabel
+                        ? enumMatches(lookup, resolved, idx, enumLabel, sel)
+                        : matches(selectorType, labels[idx], sel, enumClass)) return idx;
             }
             return labels.length;
         });
+    }
+
+    /** jdk26u's ResolvedEnumLabels.test: the label's constant, resolved once, the same object as the value. */
+    private static boolean enumMatches(MethodHandles.Lookup lookup, Object[] resolved, int labelIndex,
+                                       EnumDesc<?> label, Object value) {
+        Object result = resolved[labelIndex];
+
+        if (result == null) {
+            try {
+                if (!(value instanceof Enum<?> enumValue)) {
+                    return false;
+                }
+
+                Class<?> clazz = label.constantType().resolveConstantDesc(lookup);
+
+                if (enumValue.getDeclaringClass() != clazz) {
+                    return false;
+                }
+
+                result = label.resolveConstantDesc(lookup);
+            } catch (IllegalArgumentException | ReflectiveOperationException ex) {
+                result = SENTINEL;
+            }
+
+            resolved[labelIndex] = result;
+        }
+
+        return result == value;
     }
 
     private static boolean matches(Class<?> selectorType, Object caseLabel, Object sel, Class<?> enumClass) {
