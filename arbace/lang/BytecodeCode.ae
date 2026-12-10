@@ -85,6 +85,9 @@
   (field ^:public ^String member)
   (field ^:public ^String owner)
   (field ^:public ^int site)
+  ;; a typeSwitch's or enumSwitch's selector type (its invocation type's first parameter): a primitive's class or a wrapper's,
+  ;; else nil (another reference type, its class not loaded): the Class labels' tests of jdk26u's SwitchBootstraps need it
+  (field ^:public ^Class selector)
   (constructor ^:public [this]))
 
 ;; a lambda's method (LambdaMetafactory): the implementation method's handle, the captured values' count, the
@@ -956,6 +959,13 @@
                                                          (BytecodeCode/javaParams desc) "'")))
                       (throw (Bytecode/error 3 (java-str "Expected static method '" (.getName c) "." name "'"))))
                 (== op 183) (do (set! (.-kind mr) 3) (set! (.-c mr) wc) mr)
+                ;; invokevirtual or invokeinterface of an interpreted class's method that neither its classes nor their
+                ;; nearest superclass of the world declare: a virtual call (kind 1, JVMS 5.4.6's selection: the receiver's
+                ;; classes, then the world's superclass by the host's superCall, then a default method of a world interface
+                ;; by the receiver's class's method, receiverCall), not a super call of the world's superclass alone (kind 3),
+                ;; which has no Iterable.forEach to call (JV4: langtools' scope/RemoveSymbolTest, "super call of
+                ;; java.lang.Object.forEach(Ljava/util/function/Consumer;)V is not in the Go build")
+                (and (nil? rm) (some? k)) (do (set! (.-kind mr) 1) mr)
                 (nil? rm)
                   (if (.isAssignableFrom wc (.-cls bc))
                       (do (set! (.-kind mr) 3) (set! (.-c mr) wc) mr)
@@ -1291,6 +1301,7 @@
             (.equals bsm "java/lang/runtime/SwitchBootstraps.enumSwitch"))
           (let [ls (new Object/1 (unchecked-dec-int (alength e)))]
             (set! (.-kind d) (if (.endsWith bsm "typeSwitch") 5 6))
+            (set! (.-selector d) (BytecodeCode/selectorClass (aget ps 0)))
             (loop [^int j 1]
               (when (< j (alength e))
                 (aset ls (unchecked-dec-int j) (.bsmArg this (aget e j)))
@@ -1621,7 +1632,7 @@
         (if (< i (alength ls))
             (let [l (aget ls i)]
               (if (cond
-                    (instance? Class l) (.isInstance (cast Class l) o)
+                    (instance? Class l) (BytecodeCode/classLabel (.-selector d) (cast Class l) o)
                     (instance? String l) (if (== (.-kind d) 6) (.equals (.name (cast Enum o)) l) (.equals l o))
                     (instance? Integer l) (cond (instance? Character o) (== (.intValue (cast Integer l)) (unchecked-int (.charValue (cast Character o))))
                                                 (instance? Number o) (and (not (instance? Long o)) (not (instance? Float o)) (not (instance? Double o))
@@ -1640,6 +1651,135 @@
                   i
                   (recur (unchecked-inc-int i))))
             (alength ls)))))
+
+  ;; a switch's selector type of descriptor p as switchIndex's Class labels need it: a primitive's class, a wrapper's
+  ;; (java/lang/Integer...), else nil (no class loaded for it)
+  (method ^:private ^:static selectorClass ^Class [^String p]
+    (switch (.charAt p 0)
+      (\I \J \F \D \Z \B \C \S) (Bytecode/descClass nil p)
+      \L (switch p
+           "Ljava/lang/Boolean;" Boolean
+           "Ljava/lang/Byte;" Byte
+           "Ljava/lang/Short;" Short
+           "Ljava/lang/Character;" Character
+           "Ljava/lang/Integer;" Integer
+           "Ljava/lang/Long;" Long
+           "Ljava/lang/Float;" Float
+           "Ljava/lang/Double;" Double
+           nil)
+      nil))
+
+  ;; the wrapper class of primitive class p, nil for another class (sun.invoke.util.Wrapper's wrapperType)
+  (method ^:private ^:static wrapperOf ^Class [^Class p]
+    (cond
+      (identical? p Boolean/TYPE) Boolean
+      (identical? p Byte/TYPE) Byte
+      (identical? p Short/TYPE) Short
+      (identical? p Character/TYPE) Character
+      (identical? p Integer/TYPE) Integer
+      (identical? p Long/TYPE) Long
+      (identical? p Float/TYPE) Float
+      (identical? p Double/TYPE) Double
+      :else nil))
+
+  ;; the primitive class of a wrapper class w (w itself when primitive): Wrapper.asPrimitiveType of selectorClass's classes
+  (method ^:private ^:static primOf ^Class [^Class w]
+    (cond
+      (.isPrimitive w) w
+      (identical? w Boolean) Boolean/TYPE
+      (identical? w Byte) Byte/TYPE
+      (identical? w Short) Short/TYPE
+      (identical? w Character) Character/TYPE
+      (identical? w Integer) Integer/TYPE
+      (identical? w Long) Long/TYPE
+      (identical? w Float) Float/TYPE
+      :else Double/TYPE))
+
+  ;; Wrapper's numericClass and superClasses bits of a primitive class (byte 1, char 2, short 4, int 8, long 16, float 32,
+  ;; double 64; boolean and the rest 0)
+  (method ^:private ^:static numericBits ^int [^Class p]
+    (cond (identical? p Byte/TYPE) 1 (identical? p Character/TYPE) 2 (identical? p Short/TYPE) 4 (identical? p Integer/TYPE) 8
+          (identical? p Long/TYPE) 16 (identical? p Float/TYPE) 32 (identical? p Double/TYPE) 64 :else 0))
+  (method ^:private ^:static superBits ^int [^Class p]
+    (cond (identical? p Byte/TYPE) 125 (identical? p Character/TYPE) 122 (identical? p Short/TYPE) 124 (identical? p Integer/TYPE) 120
+          (identical? p Long/TYPE) 112 (identical? p Float/TYPE) 96 (identical? p Double/TYPE) 64 :else 0))
+
+  ;; jdk26u's SwitchBootstraps.unconditionalExactnessCheck (javac's Types.isUnconditionallyExactTypeBased): selector type s
+  ;; (non-nil) matched by target type t whatever the value
+  (method ^:private ^:static unconditional ^boolean [^Class s ^Class t]
+    (or (and (.isPrimitive s) (identical? t (BytecodeCode/wrapperOf s)))
+        (identical? s t)
+        (and (.isPrimitive t) (.isPrimitive s)
+             (not (== 0 (bit-and-int (BytecodeCode/superBits s) (BytecodeCode/numericBits t))))
+             (not (or (and (identical? s Byte/TYPE) (identical? t Character/TYPE))
+                      (and (identical? s Integer/TYPE) (identical? t Float/TYPE))
+                      (and (identical? s Long/TYPE) (or (identical? t Double/TYPE) (identical? t Float/TYPE))))))))
+
+  ;; a Class label cl of a typeSwitch on selector type st (selectorClass's: nil another reference type) against the non-null
+  ;; value o, as jdk26u's SwitchBootstraps.generateTypeSwitchSkeleton tests it (Java 26's primitive patterns: a record pattern's
+  ;; int component matched by int.class, javac's typeSwitch (II)I over ConstantBootstraps.primitiveClass labels; JV4's
+  ;; test/java/jls/Switches, t03218): isNotValidPair's refusals, unconditionalExactnessCheck's match, a primitive label by
+  ;; its wrapper's instanceof (a reference selector) or ExactConversionsSupport's test of the value, else isInstance
+  (method ^:private ^:static classLabel ^boolean [^Class st ^Class cl o]
+    (cond
+      (nil? st) (if (.isPrimitive cl) (.isInstance (BytecodeCode/wrapperOf cl) o) (.isInstance cl o))
+      ;; isNotValidPair
+      (and (identical? st Boolean/TYPE) (not (identical? cl Boolean/TYPE)) (not (identical? cl Boolean))) false
+      (and (.isPrimitive st) (not (identical? st Boolean/TYPE)) (or (identical? cl Boolean/TYPE) (identical? cl Boolean))) false
+      (BytecodeCode/unconditional st cl) true
+      (.isPrimitive cl) (let [from (BytecodeCode/primOf st)]
+                          (or (BytecodeCode/unconditional from cl) (BytecodeCode/exact from cl o)))
+      :else (.isInstance cl o)))
+
+  ;; ExactConversionsSupport's test of value o (a Number, or a Character for an int-like selector) from primitive type from
+  ;; to primitive type to (jdk26u's TypePairs: byte, short and char as int); false for a pair it has no test of
+  (method ^:private ^:static exact ^boolean [^Class from ^Class to o]
+    (cond
+      (identical? from Long/TYPE)
+        (if (instance? Number o)
+            (let [n (.longValue (cast Number o))]
+              (cond
+                (identical? to Byte/TYPE) (java.lang.runtime.ExactConversionsSupport/isLongToByteExact n)
+                (identical? to Short/TYPE) (java.lang.runtime.ExactConversionsSupport/isLongToShortExact n)
+                (identical? to Character/TYPE) (java.lang.runtime.ExactConversionsSupport/isLongToCharExact n)
+                (identical? to Integer/TYPE) (java.lang.runtime.ExactConversionsSupport/isLongToIntExact n)
+                (identical? to Float/TYPE) (java.lang.runtime.ExactConversionsSupport/isLongToFloatExact n)
+                (identical? to Double/TYPE) (java.lang.runtime.ExactConversionsSupport/isLongToDoubleExact n)
+                :else false))
+            false)
+      (identical? from Float/TYPE)
+        (if (instance? Number o)
+            (let [n (.floatValue (cast Number o))]
+              (cond
+                (identical? to Byte/TYPE) (java.lang.runtime.ExactConversionsSupport/isFloatToByteExact n)
+                (identical? to Short/TYPE) (java.lang.runtime.ExactConversionsSupport/isFloatToShortExact n)
+                (identical? to Character/TYPE) (java.lang.runtime.ExactConversionsSupport/isFloatToCharExact n)
+                (identical? to Integer/TYPE) (java.lang.runtime.ExactConversionsSupport/isFloatToIntExact n)
+                (identical? to Long/TYPE) (java.lang.runtime.ExactConversionsSupport/isFloatToLongExact n)
+                :else false))
+            false)
+      (identical? from Double/TYPE)
+        (if (instance? Number o)
+            (let [n (.doubleValue (cast Number o))]
+              (cond
+                (identical? to Byte/TYPE) (java.lang.runtime.ExactConversionsSupport/isDoubleToByteExact n)
+                (identical? to Short/TYPE) (java.lang.runtime.ExactConversionsSupport/isDoubleToShortExact n)
+                (identical? to Character/TYPE) (java.lang.runtime.ExactConversionsSupport/isDoubleToCharExact n)
+                (identical? to Integer/TYPE) (java.lang.runtime.ExactConversionsSupport/isDoubleToIntExact n)
+                (identical? to Long/TYPE) (java.lang.runtime.ExactConversionsSupport/isDoubleToLongExact n)
+                (identical? to Float/TYPE) (java.lang.runtime.ExactConversionsSupport/isDoubleToFloatExact n)
+                :else false))
+            false)
+      :else
+        (if (or (instance? Number o) (instance? Character o))
+            (let [n (if (instance? Number o) (.intValue (cast Number o)) (unchecked-int (.charValue (cast Character o))))]
+              (cond
+                (identical? to Byte/TYPE) (java.lang.runtime.ExactConversionsSupport/isIntToByteExact n)
+                (identical? to Short/TYPE) (java.lang.runtime.ExactConversionsSupport/isIntToShortExact n)
+                (identical? to Character/TYPE) (java.lang.runtime.ExactConversionsSupport/isIntToCharExact n)
+                (identical? to Float/TYPE) (java.lang.runtime.ExactConversionsSupport/isIntToFloatExact n)
+                :else false))
+            false)))
 
   ;; ---------------------------------------------------------------------------------------------
   ;; lambdas (LambdaMetafactory): a class made at run time implementing the functional interface, its method calling
