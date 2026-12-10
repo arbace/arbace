@@ -583,3 +583,25 @@ before; the NaN's sign left unmasked (the interpreter keeps the target's semanti
 and agree on both); doc/mlir/MLIRI.md, "A digest per architecture". Crop paths only, no key moves (gate_key 7ba746101d6c14baf188).
 Proof: on arm64 the row passes and the two entries swapped fail ("1 rows differ", exit 1); on amd64 (the host, 2026-12-10) `bin/repr-mlir
 eval --aot --only` the row: 1 run, 1 pass, no row differs, rc 0.
+
+## 2026-12-10: the oracles' pins after the host's apk upgrade (queues 635, 637; the user's rulings)
+
+The host ran `apk upgrade` on 2026-12-08 and 12-09: python3 3.14.10-r1 to 3.14.11-r0, chez-scheme 10.3.0 to 10.4.1, so `bin/gate
+--pins` (the clean run's first step) failed on Python's and Scheme's oracle pins; a third failure, MLIR's oracle pack
+`mlir-oracle-results-llvm-23.1.7` (7e7fd1d2...), was the host's stale mirror of `oracle-packs` (`bin/oracle-records fetch` took it,
+the failing line already naming that command). The Mac's survey (queue 635) compared (a) re-pinning to the upgraded versions (Python:
+28,281 pack members and 49,278 reference runs re-recorded; Chez: 23 dumps, 15 essential dumps and the hand-made reader records) with
+(b) the pinned versions kept as fetched apks extracted into .tmp, never installed, as rustc is. The user (2026-12-10): "Keep 3.14.10",
+"Keep 10.3.0" (635-1 (b), 635-2 (b)). The host fetched the two apks from mirror.latigo.net (the one copy found that still serves
+both) into the main checkout's `.tmp/pinned-apks/x86_64/`: python3-3.14.10-r1.apk (549ed16b...) and chez-scheme-10.3.0-r2.apk
+(42394086...), each by its SHA-256 and by `apk verify` against Alpine's keys. Queue 637 (the Mac, `pinned-oracles-1210` 4423e8f5f,
+merged into next at 6e20ded55): `bin/repr-python oracle take|which` and `bin/repr-scheme chez take|which` extract them into
+`.tmp/python-3.14.10/root` and `.tmp/chez-10.3.0/root` (the main checkout's for worktrees and clean clones; dl-cdn then latigo
+when the local copy is absent, each by digest), the oracle steps and pin checks run on them (Python with
+`LD_LIBRARY_PATH=<tree>/usr/lib`: the binary has no RUNPATH, so the host's 3.14.11 libpython would load), a second mirror for the
+site-packages corpus (dl-cdn has dropped 5 of its 20 pinned apks); crop paths only, gate_key 7ba746101d6c14baf188 before and after.
+Proof on the host (a scratch worktree at 4423e8f5f): `:python c94aabf8...` and `:chez 1abe097a...`, the identities the records
+hold; `bin/repr-python pins --check` "the oracle, the tarball, the apks and the corpora hold"; `bin/repr-scheme pins check` with
+Chez 10.3.0's pinned tree; `bin/oracle-records verify scheme chez-dumps --sample 8`: 8 entries equal, the crossed pair differing
+(control passed). Left: the wheels' layout re-record needs the site-packages corpus's pinned pip (no pip in the python3 apk);
+638's guard line goes into 637's three new libraries when 638 merges.
