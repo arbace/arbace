@@ -9,9 +9,10 @@
 #      pipefail as bin/java-check is.
 #   B. judge_saved's union of the markers beside its results files into --audited (jc stubbed: its
 #      arguments recorded).
-#   C. test/java/check.ae's audit-held? (its three bindings, run by joker with joker.string for
-#      clojure.string) on fabricated results and classes, and the PRE-TAG step's grep of the printed
-#      "held (an :audited class, ...)" lines (both of check.ae's forms, the literal taken from check.ae).
+#   C. test/java/check.ae's audit-held? (its three bindings, run on stage 0 with arbace.string, as
+#      check.ae requires it; joker until 2026-12-10, when the user removed it) on fabricated results
+#      and classes, and the PRE-TAG step's grep of the printed "held (an :audited class, ...)" lines
+#      (both of check.ae's forms, the literal taken from check.ae).
 #   D. audit-070's answers to 088's findings 1-3 as data: java-judge's :uses, :audit-timeout's keys,
 #      levels-known.edn, check.ae's refusal of --record with --audited (queue 093).
 #   E. check()'s head (its options) run alone: --record refused under a tracer unless --save (queue 093).
@@ -19,8 +20,9 @@
 #   G. java-judge's :summary over a fabricated judgment's log: the held lines kept (queue 093).
 # Usage: bash test/java/audited-marker-test.bash   (AUDITED_TEST_REV=REV: the files at a git revision of
 # this checkout instead of its working tree, e.g. 07194e71 to see it fail before audit-070). Needs
-# bash, awk, strace (A1-A3 skipped without it, or when this shell is traced already), joker (C skipped
-# without it). PASS/FAIL, exit 0/1.
+# bash, awk, strace (A1-A3 skipped without it, or when this shell is traced already), stage 0 (C1-C11
+# skipped without one: ARBACE_HOST_EXE, else this checkout's target/seed/ARCH/arbace, else the main
+# checkout's; never built here). PASS/FAIL, exit 0/1.
 set -u
 src=$(cd "$(dirname "$0")/../.." && pwd)
 rev=${AUDITED_TEST_REV:-}
@@ -133,11 +135,18 @@ lit='held (an :audited class, the run under the audit): '
 nlit=$(grep -cF "$lit" "$t/check.ae")
 if [ "$nlit" = 2 ]; then ok "C0 check.ae prints the held line in two places"; else no "C0 check.ae's held literal $nlit times, not 2"; fi
 awk '/^ *audited \(set / { on = 1 } /^ *problems \(atom/ { exit } on { print }' "$t/check.ae" > "$t/held.body"
-if ! command -v joker > /dev/null; then skip "C1-C11: no joker"
+# stage 0, found as bin/lib/host.bash names it but never built here (the test stays light): ARBACE_HOST_EXE, else
+# this checkout's, else the main checkout's (a linked worktree's git common dir)
+case $(uname -m) in aarch64) arch=arm64 ;; *) arch=amd64 ;; esac
+exe=${ARBACE_HOST_EXE:-}
+[ -n "$exe" ] || exe=$src/target/seed/$arch/arbace
+if [ ! -x "$exe" ] && [ -z "${ARBACE_HOST_EXE:-}" ] && common=$(git -C "$src" rev-parse --path-format=absolute --git-common-dir 2> /dev/null) \
+   && [ "$(basename "$common")" = .git ]; then exe=$(dirname "$common")/target/seed/$arch/arbace; fi
+if [ ! -x "$exe" ]; then skip "C1-C11: no stage 0 ($exe; bin/seed --build makes one)"
 elif ! grep -q 'audit-held? (fn' "$t/held.body"; then no "C: no audit-held? binding in check.ae's report"
 else
-  cat > "$t/held.clj" <<EOF
-(require '[joker.string :as str])
+  cat > "$t/held.ae" <<EOF
+(require '[arbace.string :as str])
 ;; a copy of test/java/check.ae's report bindings audited, compiled-pass, audit-held? (extracted)
 (defn held-fn [aud results classes]
   (let [o (if aud {"--audited" aud} {})
@@ -164,7 +173,7 @@ $(cat "$t/held.body")]
 (check "C10 --audited ',interp,' (blanks dropped): held" true ((held-fn ",interp," rs cls) :interp "t03686" :timeout))
 (check "C11 a timeout of a test with no results at all: not held" false ((held-fn "interp" rs cls) :interp "t07777" :timeout))
 EOF
-  joker "$t/held.clj" > "$t/held.out" 2>&1 || echo "FAIL joker: $(head -3 "$t/held.out")" >> "$t/held.out"
+  "$exe" "$t/held.ae" > "$t/held.out" 2>&1 || echo "FAIL stage 0 ($exe): $(head -3 "$t/held.out")" >> "$t/held.out"
   while IFS= read -r l; do case $l in "ok   "*) ok "${l#ok   }" ;; "FAIL "*) no "${l#FAIL }" ;; *) echo "     $l" ;; esac; done < "$t/held.out"
 fi
 # the PRE-TAG grep (.tmp/tag-v2's claude-md.txt.proposed, report 083) over both printed forms
