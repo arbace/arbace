@@ -45,14 +45,17 @@
 (go/type ForkJoinTask
   "ForkJoinTask is java.util.concurrent.ForkJoinTask's struct: the task's state (fjNew, then
 fjRunning once claimed, fjDone), the exception it completed with, whether it was cancelled,
-and the channel its waiters receive from (made by the first waiter, closed when it is done).\n"
+and the channel its waiters receive from (made by the first waiter, closed when it is done), and its pushes: the runs
+owed to the workers started for it (startWorker), under mu, each taken by the worker (runPushed) or by a joiner that
+claims the task first (complete), so that a task submitted and joined runs once.\n"
   (struct Object
           ^{:tag atomic/Int32} state
           ^Throwable_I exc
           ^bool cancelled
           ^{:tag sync/Mutex} mu
           ^{:tag (chan (struct))} doneCh
-          ^{:tag atomic/Int32 :doc "the task's tag (getForkJoinTaskTag; CompletableFuture's claims)\n"} tag))
+          ^{:tag atomic/Int32 :doc "the task's tag (getForkJoinTaskTag; CompletableFuture's claims)\n"} tag
+          ^int32 pushes))
 
 (go/const
   [^{:tag int32 :val 0} fjNew iota]
@@ -94,11 +97,37 @@ completed explicitly (quietlyComplete, tryComplete).\n"
   ^bool [^{:tag (* ForkJoinTask)} t ^ForkJoinTask_I this]
   (when (not (.CompareAndSwap (.-state t) fjNew fjRunning))
     (return false))
+  (.execClaimed t this)
+  true)
+
+(go/method execClaimed
+  "execClaimed runs the task's exec for a thread entitled to it, keeping its exception, and completes the task when exec
+says so or throws.\n"
+  [^{:tag (* ForkJoinTask)} t ^ForkJoinTask_I this]
   (let [^bool completed false
         exc (runCatching (fn [] (set! completed (.Exec__Z this))))]
     (when (or completed (!= exc nil))
-      (.finish t exc)))
-  true)
+      (.finish t exc))))
+
+(go/method runPushed
+  "runPushed is a worker's run of the task it was started for: nothing when a joiner took the push first (the task
+claimed and run in the joiner, complete), else the push taken and the task run, claimed when new, run again when
+claimed and not done (a task forked again, as runForked: one run a push, as the JDK's queue gives it; before 2026-12-10
+the worker ran it again also when a joiner had claimed and was running it, two runs at once: doc/classes/
+CLASSFILE-CROP-SURVEY.md, \"As built: javad on Arbace runs\").\n"
+  [^{:tag (* ForkJoinTask)} t ^ForkJoinTask_I this]
+  (.Lock (.-mu t))
+  (when (<= (.-pushes t) 0)
+    (.Unlock (.-mu t))
+    (return))
+  (dec! (.-pushes t))
+  (let [st (.Load (.-state t))]
+    (when (== st fjNew)
+      (.Store (.-state t) fjRunning))
+    (.Unlock (.-mu t))
+    (when (== st fjDone)
+      (return))
+    (.execClaimed t this)))
 
 (go/method runForked
   "runForked runs a forked task: as tryRun, and also when the task was run before without
@@ -110,10 +139,7 @@ cumulation, amendment JB4).\n"
     (return))
   (when (!= (.Load (.-state t)) fjRunning)
     (return))
-  (let [^bool completed false
-        exc (runCatching (fn [] (set! completed (.Exec__Z this))))]
-    (when (or completed (!= exc nil))
-      (.finish t exc))))
+  (.execClaimed t this))
 
 (go/method finish "finish completes the task with exc (nil: normally) and releases its waiters;
 it reports false, doing nothing, when the task was done already.\n"
@@ -142,9 +168,16 @@ it reports false, doing nothing, when the task was done already.\n"
     (.Unlock (.-mu t))
     (<! c)))
 
-(go/method complete "complete runs the task if no one has, then waits until it is done.\n"
+(go/method complete "complete runs the task if no one has, then waits until it is done; a task claimed here takes
+a push owed to a worker started for it, which then does not run it (runPushed).\n"
   [^{:tag (* ForkJoinTask)} t ^ForkJoinTask_I this]
-  (.tryRun t this)
+  (.Lock (.-mu t))
+  (let [claimed (.CompareAndSwap (.-state t) fjNew fjRunning)]
+    (when (and claimed (> (.-pushes t) 0))
+      (dec! (.-pushes t)))
+    (.Unlock (.-mu t))
+    (when claimed
+      (.execClaimed t this)))
   (.await t))
 
 (go/method QuietlyComplete__V "QuietlyComplete__V is quietlyComplete: the task done normally,
@@ -896,10 +929,14 @@ exception handler). When the factory throws, done is called and the exception pr
   (let [^bool started false]
     (defer ((fn [] (when (not started) (done)))))
     (let [w (.newWorker p)
+          ft (.Self_ForkJoinTask task)
           r (RunnableOf (fn []
                           (defer (.workerDone p))
                           (defer (done))
-                          (.runForked (.Self_ForkJoinTask task) task)))]
+                          (.runPushed ft task)))]
+      (.Lock (.-mu ft))
+      (inc! (.-pushes ft))
+      (.Unlock (.-mu ft))
       (.Lock (.-mu p))
       (inc! (.-running p))
       (.Unlock (.-mu p))
