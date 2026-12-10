@@ -616,8 +616,56 @@
   [src rec]
   (if-let [secs (:sections src)]
     (concat (for [s secs [k m] (sort-by (comp str key) (get rec s))] [(str (name s) "/" (name k)) m nil])
-            [["non-pass" {} (:non-pass rec)]])
+            ;; :non-pass-match RE (DECISION 647-2 (a), queue 648): the top-level non-passes of the sections taken, by their names
+            ;; (checks-results.edn's :recorded rows SET/mNNNN, its :own rows CLASS/BASE)
+            [["non-pass" {} (if-let [re (:non-pass-match src)]
+                              (vec (filter #(re-find re (str (first %))) (:non-pass rec)))
+                              (:non-pass rec))]])
     (for [[k m] (sort-by (comp str key) rec) :when (map? m)] [(name k) m (:non-pass m)])))
+
+(defn- jvm-split-count
+  "The cases of a :split-part's :count {:file F :path [K ...]}: F's value at the path, a map of vectors (or a vector), its
+  elements counted (test/bytecode/expected.edn's :mutants: each set's HotSpot verdicts, the cases test/jvm/eval_cases.ae's
+  bytecode-mutants enumerates, one a verdict)"
+  [{:keys [file path]}]
+  (let [v (get-in (read-edn file) path)]
+    (cond (map? v) (reduce + 0 (map count (vals v)))
+          (sequential? v) (count v)
+          :else nil)))
+
+(defn- jvm-split
+  "DECISION 647-2 (a) (queue 648): a :split-part {:part P :name N :ids RE :count C} of a record by corpus: part P's cases whose ids
+  RE matches made a part N of their own, beside P's rest (the reader's split, the record unchanged): N's cases C's count
+  (jvm-split-count), its non-passes P's rows RE matches, its passes the cases less them; P keeps the rest. Their :score is
+  left out (the record's is the whole part's). Returns [PARTS PROBLEMS]: a count above the part's cases, or fewer cases than
+  the matching non-passes, is a problem"
+  [src parts pk]
+  (if-let [{p :part nm :name re :ids c :count} (:split-part src)]
+    (let [n (jvm-split-count c)
+          hit (first (filter #(= p (first %)) parts))]
+      (if-not hit
+        [parts []]
+        (let [[_ m rows] hit
+              k (first pk)
+              [in out] ((juxt filter remove) #(re-find re (str (first %))) rows)
+              total (or (:files m) (:cases m) 0)
+              probs (concat (when-not (number? n) [(str (:name src) ": :split-part's count " (pr-str c) " is no count")])
+                            (when (and (number? n) (> n total))
+                              [(str (:name src) ": :split-part " nm ": " n " cases (" (:file c) "), above " p "'s " total)])
+                            (when (and (number? n) (> (count in) n))
+                              [(str (:name src) ": :split-part " nm ": " (count in) " non-passes, above its " n " cases")]))]
+          (if (seq probs)
+            [parts (vec probs)]
+            (let [mp (- n (count in))]
+              [(vec (mapcat (fn [x]
+                              (if (= p (first x))
+                                [[p (-> m (dissoc :score) (assoc :cases (- total n)) (update k #(- (or % 0) mp))) (vec out)]
+                                 ;; (its rows judged as the part's: the classes' :corpora name the record's corpus)
+                                 [nm {:cases n k mp} (vec in) p]]
+                                [x]))
+                            parts))
+               []])))))
+    [parts []]))
 
 (defn- jvm-row
   "A non-pass row as [ID RESULT REASON]: the eval and repr/jvm records' own; the format checks' [NAME VERDICT CHECK STATED] the
@@ -667,6 +715,70 @@
             (or (jvm-judge ar (jvm-classes (:classes ar)) corpus orow)
                 (when kept (:class-files ar))))))))
 
+;; ---- DECISION 647-3 (a) (the user, 2026-12-10; queue 648): one AOT case is one case, whichever route carries it
+
+(defn- sha256-hex ^String [^String s]
+  (.formatHex (java.util.HexFormat/of) (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))))
+
+(defn- list-file-ids
+  "A test list's ids (test/java/essential.txt: ID and its file a line, # comments)"
+  [f]
+  (vec (for [l (str/split-lines (slurp (path f)))
+             :let [t (str/trim l)]
+             :when (and (seq t) (not (str/starts-with? t "#")))]
+         (first (str/split t #"\s+")))))
+
+(defn- jvm-case-list
+  "A source's :case-list {:file F :parts [P ...]}: each part P's cases are F's ids, the record's own proof: P holds as many cases,
+  every non-pass is one of them, and the SHA-256 of the ids less its non-passes (sorted, a line each: test/jvm/eval.ae's :passes)
+  is P's :passes. Returns [{P IDS} PROBLEMS]"
+  [src counted total passes nps]
+  (if-let [{f :file ps :parts} (:case-list src)]
+    (let [ids (list-file-ids f)
+          idset (set ids)]
+      (reduce (fn [[m probs] [p rec]]
+                (if-not (some #{p} ps)
+                  [m probs]
+                  (let [np (set (for [[q _ [id]] nps :when (= q p)] id))
+                        dg (sha256-hex (apply str (map #(str % "\n") (sort (remove np ids)))))
+                        bad (concat (when (not= (total rec) (count ids))
+                                      [(str (:name src) ": " p " holds " (total rec) " cases, " f " " (count ids))])
+                                    (when-let [x (seq (remove idset np))]
+                                      [(str (:name src) ": " p "'s non-passes " (vec (take 5 x)) " are not in " f)])
+                                    (when (and (:passes rec) (not= dg (:passes rec)))
+                                      [(str (:name src) ": " p "'s passes are not " f "'s ids less its non-passes (the :passes digest)")])
+                                    (when-not (:passes rec)
+                                      [(str (:name src) ": " p " has no :passes digest to hold to " f)]))]
+                    [(assoc m p idset) (into probs bad)])))
+              [{} []] counted))
+    [{} []]))
+
+(defn any-of-union
+  "DECISION 647-3 (a): the sources of a cell's :any-of group (the AOT cell's two routes, javad's and b2j's) as one check, each
+  source [PARTS ENTRIES] (PARTS {P {:cases N :pass N :ids SET-or-nil}}, ENTRIES the non-passes with their :part), in the group's
+  order. A part one source holds counts as it is, once. A part several hold: its cases the union of their :ids (each must have
+  them: a :case-list), a case passing when any source holding it passes it; a case none passes one non-pass, the last source's
+  row (the route a refused case goes to). Returns {:pass N :entries [...] :problems [...]}"
+  [srcs]
+  (let [names (distinct (mapcat (comp keys first) srcs))]
+    (reduce
+     (fn [acc p]
+       (let [holders (filter #(contains? (first %) p) srcs)]
+         (if (= 1 (count holders))
+           (let [[ps es] (first holders)]
+             (-> acc (update :pass + (get-in ps [p :pass])) (update :entries into (filter #(= p (:part %)) es))))
+           (if-let [miss (seq (remove #(get-in (first %) [p :ids]) holders))]
+             (update acc :problems conj (str "the :any-of group's part " p ": held by " (count holders) " sources, "
+                                             (count miss) " without its case ids (a :case-list)"))
+             (let [nps (for [[_ es] holders] (into {} (for [e es :when (= p (:part e))] [(:id e) e])))
+                   ids (sort (distinct (mapcat #(get-in (first %) [p :ids]) holders)))
+                   fails (for [id ids
+                               :let [hs (keep-indexed (fn [i [ps]] (when (contains? (get-in ps [p :ids]) id) i)) holders)]
+                               :when (every? #(contains? (nth nps %) id) hs)]
+                           (get (nth nps (last hs)) id))]
+               (-> acc (update :pass + (- (count ids) (count fails))) (update :entries into fails)))))))
+     {:pass 0 :entries [] :problems []} names)))
+
 (defmethod read-source :jvm-records [src]
   ;; the JVM crop's records (test/jvm/roundtrip-results.edn, symbolic-results.edn, classfile-results.edn, checks-corpora.edn,
   ;; checks-results.edn with :sections [:own :recorded], check-eval.edn, check-b2j.edn, and JV7's and JV8's AOT records proposed in
@@ -677,20 +789,27 @@
   (let [rec (read-edn (:file src))
         classes (jvm-classes (:classes src))
         pk (or (:pass-keys src) [:pass])
-        parts (filter #(selected? src (first %)) (jvm-parts src rec))
+        [all split-probs] (jvm-split src (vec (jvm-parts src rec)) pk)
+        parts (filter #(selected? src (first %)) all)
         src (assoc src ::refs (into {} (for [[p m] parts :when (map? (:refs m))] [p (:refs m)])))
         total (fn [m] (or (:files m) (:cases m) 0))
         passes (fn [m] (reduce + 0 (keep #(get m %) pk)))
         counted (remove #(= "non-pass" (first %)) parts)
-        nps (for [[p _ rows] parts row rows] [p (jvm-row row)])
+        nps (for [[p _ rows c] parts row rows] [p (or c p) (jvm-row row)])
         other (when-let [f (:same-counts src)] (read-edn f))
-        sum (fn [k] (reduce + 0 (keep #(get (second %) k) counted)))]
+        sum (fn [k] (reduce + 0 (keep #(get (second %) k) counted)))
+        ;; :case-list (DECISION 647-3 (a), queue 648): the parts' case ids, a list's (the AOT cell's: test/java/essential.txt)
+        [list-ids list-probs] (jvm-case-list src counted total passes nps)]
     {:pass (reduce + 0 (map (comp passes second) counted)) :selected (count counted)
-     :entries (vec (for [[p [id r why :as row]] nps
-                         :let [c (jvm-judge src classes (if (:sections src) nil p) row)]]
-                     (assoc (entry id r why) :class c :class-judged true)))
+     :entries (vec (for [[p jc [id r why :as row]] nps
+                         :let [c (jvm-judge src classes (if (:sections src) nil jc) row)]]
+                     (assoc (entry id r why) :class c :class-judged true :part p)))
+     ;; each counted part's cases and passes, and its case ids when a :case-list gives them (the :any-of rule, judge-cell)
+     :jvm-parts (into {} (for [[p m] counted] [p {:cases (total m) :pass (passes m) :ids (get list-ids p)}]))
      :results-problems
      (vec (concat
+           split-probs
+           list-probs
            (if (:sections src)
              (let [d (- (reduce + 0 (map (comp total second) counted)) (reduce + 0 (map (comp passes second) counted)))]
                (when (not= d (count nps))
@@ -1360,9 +1479,31 @@
 (defn- judge-cell [cell]
   (let [ss (mapv #(judge-source cell %) (:sources cell))
         checks (filter #(and (not= :beside (:role %)) (:present %)) ss)
-        units (concat (remove :count-once checks)
-                      (map count-once (vals (group-by :count-once (filter :count-once checks)))))
-        es (mapcat :entries units)]
+        ;; DECISION 647-3 (a) (queue 648): an :any-of group's sources one check (any-of-union), a case passing by any of them
+        anys (for [g (vals (group-by :any-of (filter :any-of checks)))]
+               (assoc (any-of-union (for [x g] [(:jvm-parts x) (:entries x)])) :group g))
+        units (concat (remove #(or (:count-once %) (:any-of %)) checks)
+                      (map count-once (vals (group-by :count-once (filter :count-once checks))))
+                      anys)
+        es (mapcat :entries units)
+        ;; a route's non-pass another route of its group passes is no non-pass of the cell (DECISION 647-3 (a)): out of the source's
+        ;; entries (its record's :not and classes), counted as :routed, and its "in no class" problem dropped (a refusal of javad's
+        ;; route that b2j's carries needs no class; a case neither passes stays, with its class or its problem)
+        kept (set (for [u anys e (:entries u)] [(:part e) (:id e)]))
+        ss (mapv (fn [x]
+                   (if (and (:any-of x) (:present x) (not= :beside (:role x)))
+                     (let [routed? #(not (kept [(:part %) (:id %)]))
+                           gone (filter routed? (:entries x))
+                           drop (set (for [e gone :when (nil? (:class e))] (str (:name x) ": " (:id e) " in no class of ")))]
+                       (-> x
+                           (assoc :entries (vec (remove routed? (:entries x))) :routed (reduce + 0 (map :n gone)))
+                           (update :problems (fn [ps] (vec (remove (fn [q] (some #(str/starts-with? q %) drop)) ps))))))
+                     x))
+                 ss)
+        ss (if (some (comp seq :problems) anys)
+             (let [pr (vec (mapcat :problems anys)) n (first (keep-indexed (fn [i s] (when (:any-of s) i)) ss))]
+               (update-in ss [n :problems] (fnil into []) pr))
+             ss)]
     (assoc cell :sources ss
                 :checked (boolean (seq checks))
                 :until (some :until (remove :present (:sources cell)))
@@ -1391,7 +1532,8 @@
       (println (str "   " (:name s) (when (= :beside (:role s)) " (beside)") (when (:file s) (str ", " (:file s)))
                     ": " (if (:pass s) (n (:pass s)) "?") " " (:unit s) " pass, "
                     (n (reduce + (map :n es))) " not"
-                    (when (:detail s) (str " (" (:detail s) ")"))))
+                    (when (:detail s) (str " (" (:detail s) ")"))
+                    (when (pos? (or (:routed s) 0)) (str "; " (n (:routed s)) " not passing here that another route of its :any-of group passes (DECISION 647-3 (a))"))))
       (doseq [[c xs] (sort-by (comp str :id key) (dissoc by nil))]
         (println (format "      %5d %s: %s (%s%s)" (long (reduce + (map :n xs))) (name (:id c)) (:title c)
                          ;; (queue 639: a class whose kind the cell does not count, :pending in a cell without a mapping, printed
@@ -1589,7 +1731,8 @@
           true))))
 
 (defn self-test
-  "HF10-P31 (a)'s guard: the own record is read only when whole; the agreement rule (the user, 2026-11-22)."
+  "HF10-P31 (a)'s guard: the own record is read only when whole; the agreement rule (the user, 2026-11-22); the AOT routes' :any-of
+  rule and :case-list (DECISION 647-3 (a), the user 2026-12-10)."
   []
   (let [src {:name "pack" :file "p.edn" :own-file {:file "o.edn" :name "own" :classes ["a.edn" "b.edn"]}}
         st (fn [fl] (hsi-own-state fl))
@@ -1613,9 +1756,35 @@
                (concat
                 (when-not (= 1 (:pass r1)) ["override: a class row the override passes must count as a pass, a pass it fails not"])
                 (when-not (= [["d" :class] ["p" :fail]] (mapv (juxt :id :result) (:entries r1))) ["override: the override's non-pass must replace the source's row"])
-                (when-not (= ["z"] s1) ["override: an id the source does not hold must be a stray"]))))]
+                (when-not (= ["z"] s1) ["override: an id the source does not hold must be a stray"])))
+             ;; DECISION 647-3 (a) (the user, 2026-12-10; queue 648): one AOT case is one case, passing when either route passes it,
+             ;; with its negative controls: a case neither route passes stays a non-pass (the last route's row), a case or a part
+             ;; only one route has counts once, a shared part without case ids is a problem, a list its record does not prove is one
+             (let [e (fn [id p r] {:id id :part p :route r :n 1})
+                   javad [{"java" {:cases 4 :pass 1 :ids #{"a" "b" "c" "d"}}} [(e "b" "java" 1) (e "c" "java" 1) (e "d" "java" 1)]]
+                   b2j [{"java" {:cases 4 :pass 3 :ids #{"a" "b" "c" "e"}} "jls" {:cases 2 :pass 1}} [(e "c" "java" 2) (e "j1" "jls" 2)]]
+                   u (any-of-union [javad b2j])
+                   one (any-of-union [javad])
+                   noids (any-of-union [javad [{"java" {:cases 4 :pass 3}} []]])
+                   lf (java.io.File/createTempFile "reap-list" ".txt")
+                   _ (spit lf "# a list\nt1  x.java\nt2  y.java\nt3  z.java\n")
+                   good (sha256-hex "t1\nt3\n")
+                   ok-src {:name "aot" :case-list {:file (.getPath lf) :parts ["java"]}}
+                   chk (fn [m] (second (jvm-case-list ok-src [["java" m]] :cases :pass [["java" "java" ["t2" :fail "x"]]])))]
+               (try
+                 (concat
+                  (when-not (= 4 (:pass u)) [(str "any-of: a, b and e pass by a route, jls's one: 4 passes, not " (:pass u))])
+                  (when-not (= #{["c" 2] ["d" 1] ["j1" 2]} (set (map (juxt :id :route) (:entries u))))
+                    [(str "any-of: c (neither route) b2j's row, d (javad's alone) javad's, j1 (jls, b2j's alone) once: " (pr-str (map (juxt :id :route) (:entries u))))])
+                  (when (some #(= ["b" 1] ((juxt :id :route) %)) (:entries u)) ["any-of: a case one route passes must not stay a non-pass"])
+                  (when-not (and (= 1 (:pass one)) (= 3 (count (:entries one)))) ["any-of: a group of one route is that route as it is"])
+                  (when (empty? (:problems noids)) ["any-of: a part both routes hold without case ids must be a problem"])
+                  (when (seq (chk {:cases 3 :pass 2 :passes good})) ["case-list: a record whose passes are the list less its non-passes must hold"])
+                  (when (empty? (chk {:cases 3 :pass 2 :passes (sha256-hex "t1\n")})) ["case-list: a :passes digest that is not the list less its non-passes must be a problem"])
+                  (when (empty? (chk {:cases 4 :pass 3 :passes good})) ["case-list: a part of another count than the list must be a problem"]))
+                 (finally (.delete lf)))))]
     (doseq [b bad] (println "reap self-test: FAIL" b))
-    (when (empty? bad) (println "reap self-test: ok (11 cases)"))
+    (when (empty? bad) (println "reap self-test: ok (19 cases)"))
     (empty? bad)))
 
 (defn -main [& args]
