@@ -276,21 +276,22 @@ architectures.
 
 The user's arm64 VM on the Mac (Arbace864, the second host's session; aarch64, the same edge repositories and
 apk-tools 3.0.11) keeps the same packages as this host but for what the two virtualizations and the two architectures make
-different (the user, 2026-12-10: "keep the divergence minimal"). Its line, `bin/alpine-env world` there (56 names; `check`: world 77
-entries, the closure with `install_if` the 439 installed; after the same day's removals of OCaml, node, the system LLVM 23,
-ca-certificates, Chez (with `lz4-libs` named), Chibi and the cross compilers, above; the pinned Chibi and riscv-none-elf-gcc taken
+different (the user, 2026-12-10: "keep the divergence minimal"). Its line, `bin/alpine-env world` there (49 names; `check`: world 70
+entries, the closure with `install_if` the 358 installed; after the same day's removals of OCaml, node, the system LLVM 23,
+ca-certificates, Chez (with `lz4-libs` named), Chibi and the cross compilers, and jdk26u's build dependencies, gdb and perf (81
+packages there), above; the pinned Chibi and riscv-none-elf-gcc taken
 and run there; no Chez there at all: Chez's pin is x86_64's alone, the reference's machine
 ta6le, so the host `:chez` is this host's; each removal made there too; the pinned LLVM tree alone compiles, links and runs
 FileCheck there):
 
 ```sh
-apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison chrony coreutils cpio cups-dev curl \
-  diffutils doas e2fsprogs elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev gdb ghc github-cli grep grub-efi htop \
-  hyperfine ifupdown-ng libssh2 linux-virt=7.3.8-r0 mkinitfs mosh openssh openssh-client-default perf pigz procps py3-pip \
-  rlwrap rsync sed shadow strace tmux tree tzdata ugrep util-linux-misc vim wabt wasmtime wget zip
+apk add alpine-base alpine-sdk atop bash bat bison chrony coreutils cpio curl diffutils doas e2fsprogs elfutils-dev fastfetch \
+  ffmpeg findutils flex ghc github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 linux-virt=7.3.8-r0 mkinitfs mosh \
+  openssh openssh-client-default pigz procps py3-pip rlwrap rsync sed shadow strace tmux tree tzdata ugrep util-linux-misc vim \
+  wabt wasmtime wget zip
 ```
 
-52 names are the two lines'. The differences, each accepted:
+45 names are the two lines'. The differences, each accepted:
 
 - this host's alone (11): its cloud provisioning, `cloud-init` (with its 30 datasources and 17 Python libraries), `dhcpcd`,
   `dosfstools`, `e2fsprogs-extra`, `mount`, `nvme-cli`, `openssh-server-pam` and `qemu-guest-agent`, which the Mac's VM, booted
