@@ -227,9 +227,26 @@
 
 (defn- nodes [l] (when l (mapv node l)))
 
-(defn- unwrap [inner]
-  (let [i (node inner)]
-    (if (#{"ObjectExpression" "FunctionExpression" "ClassExpression"} (ty i)) (sparen i) i)))
+(defn- paren-head
+  "the object, function or class expression at the head of what an assertion's removal leaves parenthesized (and a `let` an index
+  follows), which would otherwise start a statement as a block or a declaration, or an arrow's body as a block: `<any>{}` →
+  `({})`, `<unknown>{foo() {}}.foo()` → `({foo() {}}).foo()`, `<any>function () {}()` → `(function () {})()` (the head as
+  TypeScript's getLeftmostExpression walks to it); jsi's parenHead"
+  [e]
+  (let [pp (ps e)
+        at (fn [i x] (if (identical? x (pp i)) e (with-parts e (assoc pp i x))))]
+    (case (ty e)
+      ("ObjectExpression" "FunctionExpression" "ClassExpression") (sparen e)
+      "MemberExpression" (if (and (kv e :computed) (= "Identifier" (ty (pp 0))) (= "let" (p (pp 0) 0)))
+                           (at 0 (sparen (pp 0)))
+                           (at 0 (paren-head (pp 0))))
+      ("CallExpression" "TaggedTemplateExpression" "ChainExpression" "ConditionalExpression") (at 0 (paren-head (pp 0)))
+      ("BinaryExpression" "LogicalExpression" "AssignmentExpression") (at 1 (paren-head (pp 1)))
+      "UpdateExpression" (if (kv e :prefix) e (at 1 (paren-head (pp 1))))
+      "SequenceExpression" (let [l (pp 0) h (paren-head (first l))] (if (identical? h (first l)) e (at 0 (assoc l 0 h))))
+      e)))
+
+(defn- unwrap [inner] (paren-head (node inner)))
 
 (defn- bare [f]
   (case (ty f)

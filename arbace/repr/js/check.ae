@@ -142,25 +142,30 @@
       (let [[corpus root lst] (vec (.split spec "=" 3))]
         (doseq [l (lines-of lst)]
           (let [[path kind ^String goals phase ntype _ ^String feats] (tsv l)
-                file (str root "/" path)]
+                file (str root "/" path)
+                ;; a test by its metadata: test262's tests, and Arbace's own cases (arbace-own's kind case, front matter alone)
+                test-case (fn []
+                            (let [fm (when (= goals "?") (front-matter (js/slurp-text file)))
+                                  fs (if fm (:features fm) (set (remove #{"" "-"} (str/split (str feats) #","))))
+                                  gs (if fm
+                                       (goals-of-flags (:flags fm))
+                                       (mapv #(case % ("sloppy" "raw") "script" %) (.split goals ",")))
+                                  [ph ty] (if fm [(:phase fm) (:type fm)] [phase ntype])
+                                  out (filter oos fs)]
+                              (if (seq out)
+                                (.append classed (row corpus path "out-of-scope" (apply str (interpose "," (sort out)))))
+                                (doseq [g gs] (add corpus path g file (if (= ph "parse") ty "ok") "")))))]
             (case corpus
               "typescript" nil
               "test262"
               (case kind
                 "harness" (add corpus path "script" file "ok" "")
                 "fixture" (do (add corpus path "module" file "either" path) (add corpus path "script" file "either" path))
-                (let [fm (when (= goals "?") (front-matter (js/slurp-text file)))
-                      fs (if fm (:features fm) (set (remove #{"" "-"} (str/split (str feats) #","))))
-                      gs (if fm
-                           (goals-of-flags (:flags fm))
-                           (mapv #(case % ("sloppy" "raw") "script" %) (.split goals ",")))
-                      [ph ty] (if fm [(:phase fm) (:type fm)] [phase ntype])
-                      out (filter oos fs)]
-                  (if (seq out)
-                    (.append classed (row corpus path "out-of-scope" (apply str (interpose "," (sort out)))))
-                    (doseq [g gs] (add corpus path g file (if (= ph "parse") ty "ok") "")))))
+                (test-case))
               "files" (add corpus path kind path "ok" "")
-              (do (add corpus path "script" file "either" path) (add corpus path "module" file "either" path)))))))
+              (if (and (= corpus "arbace-own") (= kind "case"))
+                (test-case)
+                (do (add corpus path "script" file "either" path) (add corpus path "module" file "either" path))))))))
     ;; the negative controls: a file's :full print compared with a mutated copy of the original; a file that reads,
     ;; presented as a negative test
     (let [[c p g f] (or (first (filter #(= "ok" (nth % 4)) cases))

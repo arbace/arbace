@@ -110,12 +110,13 @@ check_main() {
       fi
       local lists=$root/.tmp/repr-js/lists
       for a in "${corpora[@]}"; do
-        [ "$a" = typescript ] || [ -f "$lists/$a.tsv" ] || (. "$root/bin/lib/repr-js/corpus.bash" list "$a" > /dev/null)
+        # arbace-own listed afresh each run (its own cases are the checkout's, no host: a few files)
+        [ "$a" = typescript ] || { [ "$a" != arbace-own ] && [ -f "$lists/$a.tsv" ]; } || (. "$root/bin/lib/repr-js/corpus.bash" list "$a" > /dev/null)
         case $a in
           test262) specs+=("test262=$(jscorp_root test262)=$lists/test262.tsv") ;;
           quickjs) specs+=("quickjs=$(jscorp_quickjs_root)=$lists/quickjs.tsv") ;;
           arbace-own)
-            # its two files are in two places: the checkout's shim and Go's wasm_exec.js
+            # its files are in two places: the checkout's shim and own cases (test/js/own), and Go's wasm_exec.js
             mkdir -p "$work.lists"
             grep -v '^#' "$lists/arbace-own.tsv" | grep -v '^wasm_exec.js' > "$work.lists/own-repo.tsv"
             grep '^wasm_exec.js' "$lists/arbace-own.tsv" > "$work.lists/own-go.tsv"
