@@ -1230,6 +1230,24 @@ fourteen more controls, all held (three changed expectations and four proxies wi
 its checked twin's TypeError, failing; seven `_check/` lines passing). Left to JS4.5d's slice: test262's `built-ins/Proxy` (307 files)
 and `built-ins/Reflect` (153) on the machine, in the eval record. The seven keys unchanged.
 
+**As built: JS4.5c's Number, Math and globals, ahead** (queue 663, 2026-12-10). `go/arbace/js/rt/lib_number.ae` holds Number
+(§21.1): the constructor (ToNumeric, a BigInt's 𝔽(ℝ) to even; with `new` OrdinaryCreateFromConstructor and [[NumberData]]),
+its value properties and statics, and `%Number.prototype%`'s methods. toExponential, toFixed and toPrecision follow §21.1.3's steps
+on the Number's exact binary value (`math/big`, n = ⌊x·10^k + ½⌋, so a tie picks the larger n: `(2.5).toFixed(0)` is "3",
+`(1.005).toFixed(2)` "1.00"). Number::toString with a radix other than 10 gives the fewest digits whose value rounds to the Number,
+never an exponent (§6.1.6.1.20). `lib_math.ae` holds Math (§21.3) with ES2026's 37 functions, f16round and sumPrecise among them:
+each clause's special values written out where Go's `math` differs (Number::exponentiate's table), the rest Go's; hypot, max and min
+convert every argument first; sumPrecise sums exactly and rounds once over the iterator protocol; random is splitmix64 per agent (a
+weak map, one seed, runs repeat). `lib_global.ae` holds isFinite, isNaN, parseFloat, parseInt (exact, rounded once; step 14's
+permissions not taken), the four URI functions (Encode and Decode with UTF-8's rules) and Annex B's escape and unescape. Its
+`InstallNumberMath(ag, realm)`, which NewRealm calls, puts `%isFinite%`, `%isNaN%`, `%parseFloat%`, `%parseInt%`, the four URI
+functions, `%Number%` and `%Math%` in the realm's intrinsics and on its global object, with escape and unescape: the skeleton's 37
+intrinsics. The check: `test/js/jsi/numbers.txt`, 714 cases, each EXPECTED written from ECMA-262 (exact decimal expansions worked
+out by arithmetic, no engine), its ops in `go/arbace/jsi/selfchecknum.ae`; 1,676 cases passing in `test/js/check-selfcheck.edn`;
+twelve more controls, all held (six cases judged against a wrong rule's value, failing; six `_check/` lines passing). Left to
+JS4.5c's slice: test262's Number, Math and global-function directories on the machine, String, JSON and RegExp objects.
+The seven keys unchanged.
+
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
 recorded as `:skip` rows of JS5 and JS6 (§11.7.4): modules, async, generators' runs, private names, the JS5 built-ins, BigInt's
