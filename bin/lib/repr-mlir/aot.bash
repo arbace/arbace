@@ -268,7 +268,8 @@ aot_eval() {
               END {printf "mliri eval --aot: %d programs built (%d failed), %d cached; build wall %.1f s in all, %.2f s mean, %.2f s max; peak RSS %d MiB\n",
                    n, f, c, s / 1000, (n ? s / n / 1000 : 0), mx / 1000, r / 1024}' "$aot_work/builds.tsv"
   [ -z "$full" ] || aot_prune
-  (cd "$root" && arbace_tool -m arbace.mlir.mliri judge-aot "$aot_work" "$mlir_test" "$aot_results" "$aot_classes" "$eval_classes" \
+  # the architecture the programs were built for: a row whose digest is per architecture is judged by its entry
+  (cd "$root" && MLIRI_AOT_ARCH=$(GOROOT="$goroot" GOTOOLCHAIN=local "$goroot/bin/go" env GOARCH) arbace_tool -m arbace.mlir.mliri judge-aot "$aot_work" "$mlir_test" "$aot_results" "$aot_classes" "$eval_classes" \
      "$eval_controls" "$aot_controls" "$record")
 }
 

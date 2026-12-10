@@ -550,6 +550,62 @@ Recorded together after the masked essential gate on next (the host kept next un
 - window-1210 at 96186e828 (its own journal entry): the window plus next 30ed9abef; gate_key 3ea26cd63c7a3475916e..., javac key 8abb02f3ced136091975; javac's tool at that key (11,919 s, stage 0 the host) and `bin/jrt-convert verify` on it, 3,057 s, 4,100 Java files (3,885 native, 215 by javac's fallback), 4,364 forms and 203 data files byte for byte the committed jdk/ (only provenance's `:host` differs, which verify ignores); the first tool build had stopped on 11 duplicate Go names in jrt (JB3's java.lang.module.Configuration and Resolver against javax.security.auth.login.Configuration and javax.naming.spi.Resolver), the JB3 classes renamed `Module_Configuration`, `Module_Resolver` in `arbace/j2g/names.ae` (the side new to the world renamed), gonames clean, `bin/j2g-unit` 563 / 0; the golden files of jb3's three and jb4's four jls programs (43e063a3e; `golden --verify|--oracle|--control` 0). An agent's shell redirect with TMPDIR unset wrote a scratch copy of the journal to `/j.md` at the filesystem root, against the rules; its `rm` was refused by the safety check and it was left for the user.
 - The masked essential gate on next (JO5: `bwrap --tmpfs /root/jdk26u --tmpfs /usr/lib/jvm`, jdk26u by its pin from `.tmp/jdk26u`; gate_key 7ba746101d6c14baf188, its build 6,764 s) ran 2026-12-09 13:56 to 12-10 02:36 at 30ed9abef (760 min, most of it its heavy steps waiting in the heavy-lock queue behind JV5's 40 GiB build and the javac tools): **FAILED**, 49 steps run, 2 failing, neither from the masking: `scheme-read-essential` (3 s: "fatal: cannot change to '/root/go-whim'": bin/repr-scheme reads the whimsical corpus in place from `../go-whim`, and /root/go-whim no longer exists; how it was removed is to be established) and `mlir-essential` (one row of `test/mlir/eval-aot-results.edn`, Integration/Dialect/Complex/CPU/correctness.mlir#1, passes with another output digest, ae0728ad7b54874b recorded against 863c5ffc9f31626a: the record made on the Mac's arm64, the run on amd64; a cross-architecture float difference to settle). By the gate policy (2026-11-25: a consolidation gate never holds main), main advanced to 30ed9abef and was pushed to GitHub; both faults are the next cycle's. Then next fast-forwarded to `mac/mlir2-row-3` c949e106d (MLIR's final row, with x86i-rec-1209) and merged `rf14a-compiled-front` (8e9e76bd9; RF14A-NOTES.md moved to doc/rust/).
 
+## 2026-12-10: go-whim by its pin (the user retired the checkout)
+
+The user (2026-12-10 morning): "I've retired go-whim together with alliin and a few other checkouts from this host, while the remote
+origin is still there on github untouched." The essential gate's `scheme-read-essential` had failed on the absent `/root/go-whim`
+(12-09's masked gate); Scheme's whimsical, OCaml's whiml and C's crefactor corpora all read it in place, every pin at 80c49bf5
+(`main` of github.com/arbace/go-whim). Since `gowhim-1210` f42b726df (a Sonnet agent; next fast-forwarded to it): go-whim comes in by
+its pin as jdk26u does, `bin/lib/crops/gowhim.bash` (`$GOWHIM`, else `../go-whim` at the pinned commit, else the verified shallow fetch
+in the main checkout's `.tmp/go-whim/COMMIT`; worktrees and clean clones the main checkout's) and `bin/go-whim path|fetch|check|test`
+(the commit and the seven pinned trees, `crefactor/{cc,c23conf,c23conf/testdata,cemit,clisp}`, `whiml`, `whimsical`, held; a fetch
+verified in a `.part` directory before it is kept); the readers `bin/repr-scheme`, `bin/repr-c`, `bin/repr-ocaml`, `bin/lib/repr-c/*`,
+`bin/lib/ci/*` and `bin/gate --pins` use it; OCaml's literal `:root "/root/go-whim"` dropped; a caches row; Makefile targets. The
+library under `bin/lib/crops/` (already in `arbace_crop_paths`), so out of every key: `gate_key` 7ba746101d6c14baf188 at next
+20b6094e1 and at f42b726df. Proof: the fetch from GitHub (3 s) and `check`; `bin/go-whim test` (12, the negative controls a changed
+file, a wrong tree, a wrong commit, a corpora file out of step); `scheme-read-essential`'s command rc 0 (30 s); `bin/repr-ocaml corpus
+check`; `bin/repr-c ccdump-build`. The host chose the fetch by pin over a vendored copy (go-whim is not Arbace's to vendor whole).
+`bin/gate --pins` failed on three things unrelated to go-whim, left for the clean run's preparation: the host's Chez is 10.4.1 against
+the pinned 10.3.0 (its boot files absent), `bin/repr-python pins --check` in a worktree, and MLIR's oracle packs not on this host.
+The agent's last command carried a stray `pkill -f`, refused by the permission system (nothing ran).
+
+## 2026-12-10: mlir-essential's AOT row, a digest per architecture (the Mac)
+
+The masked gate's second failure (12-09): `mliri eval --aot`'s Integration/Dialect/Complex/CPU/correctness.mlir#1 printed another
+digest on amd64 (863c5ffc9f31626a) than the Mac's arm64 record (ae0728ad7b54874b). The Mac's cause (`mac/mliri-fma` 7b787ded9, next
+fast-forwarded to it): not fusion (the program built with every fusion off, `-gcflags=all=-d=fmahash=n`, printed the arm64 digest
+again) but the hardware's default NaN: `complex.pow((0,0), (-1,0))` makes its NaN by an invalid operation, x86's with the sign bit
+set (`-nan`), arm64's without; the amd64 text is the arm64 text with output lines 25 and 26 signed, rebuilt and its digest matched;
+upstream's test ignores the sign for this reason (llvm-project issue 58531). The fix: that row's digest is
+`{:amd64 "863c5ffc9f31626a" :arm64 "ae0728ad7b54874b"}`, judge-aot comparing the entry of the architecture the programs were built
+for (`MLIRI_AOT_ARCH`, `go env GOARCH`, bin/lib/repr-mlir/aot.bash), `--record` setting only that entry, a string digest judged as
+before; the NaN's sign left unmasked (the interpreter keeps the target's semantics; the other rows' NaN signs come from their data
+and agree on both); doc/mlir/MLIRI.md, "A digest per architecture". Crop paths only, no key moves (gate_key 7ba746101d6c14baf188).
+Proof: on arm64 the row passes and the two entries swapped fail ("1 rows differ", exit 1); on amd64 (the host, 2026-12-10) `bin/repr-mlir
+eval --aot --only` the row: 1 run, 1 pass, no row differs, rc 0.
+
+## 2026-12-10: the oracles' pins after the host's apk upgrade (queues 635, 637; the user's rulings)
+
+The host ran `apk upgrade` on 2026-12-08 and 12-09: python3 3.14.10-r1 to 3.14.11-r0, chez-scheme 10.3.0 to 10.4.1, so `bin/gate
+--pins` (the clean run's first step) failed on Python's and Scheme's oracle pins; a third failure, MLIR's oracle pack
+`mlir-oracle-results-llvm-23.1.7` (7e7fd1d2...), was the host's stale mirror of `oracle-packs` (`bin/oracle-records fetch` took it,
+the failing line already naming that command). The Mac's survey (queue 635) compared (a) re-pinning to the upgraded versions (Python:
+28,281 pack members and 49,278 reference runs re-recorded; Chez: 23 dumps, 15 essential dumps and the hand-made reader records) with
+(b) the pinned versions kept as fetched apks extracted into .tmp, never installed, as rustc is. The user (2026-12-10): "Keep 3.14.10",
+"Keep 10.3.0" (635-1 (b), 635-2 (b)). The host fetched the two apks from mirror.latigo.net (the one copy found that still serves
+both) into the main checkout's `.tmp/pinned-apks/x86_64/`: python3-3.14.10-r1.apk (549ed16b...) and chez-scheme-10.3.0-r2.apk
+(42394086...), each by its SHA-256 and by `apk verify` against Alpine's keys. Queue 637 (the Mac, `pinned-oracles-1210` 4423e8f5f,
+merged into next at 6e20ded55): `bin/repr-python oracle take|which` and `bin/repr-scheme chez take|which` extract them into
+`.tmp/python-3.14.10/root` and `.tmp/chez-10.3.0/root` (the main checkout's for worktrees and clean clones; dl-cdn then latigo
+when the local copy is absent, each by digest), the oracle steps and pin checks run on them (Python with
+`LD_LIBRARY_PATH=<tree>/usr/lib`: the binary has no RUNPATH, so the host's 3.14.11 libpython would load), a second mirror for the
+site-packages corpus (dl-cdn has dropped 5 of its 20 pinned apks); crop paths only, gate_key 7ba746101d6c14baf188 before and after.
+Proof on the host (a scratch worktree at 4423e8f5f): `:python c94aabf8...` and `:chez 1abe097a...`, the identities the records
+hold; `bin/repr-python pins --check` "the oracle, the tarball, the apks and the corpora hold"; `bin/repr-scheme pins check` with
+Chez 10.3.0's pinned tree; `bin/oracle-records verify scheme chez-dumps --sample 8`: 8 entries equal, the crossed pair differing
+(control passed). Left: the wheels' layout re-record needs the site-packages corpus's pinned pip (no pip in the python3 apk);
+638's guard line goes into 637's three new libraries when 638 merges.
+
 ## 2026-12-07: JB1, java.base's small gaps: the absent public types in the closed world (branch `jb1-1207`)
 
 The plan to complete java.base (the user's decision of 2026-12-07: the API complete first, then behaviour), its step JB1

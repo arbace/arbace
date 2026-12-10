@@ -176,6 +176,11 @@ Prior art:
   `ref-cpython314-lib-test*.edn`, reader `:results` with `:py-ref`) and pyi's compiled loop, AOT `bin/pyi check --aot`
   (`check-aot-linux-amd64.edn`, reader `:pyi-aot`), print the `:full` round trip; eval and AOT "no check yet" until Python's amd64
   records night writes them.
+  Its oracle, CPython 3.14.10 (`tools/pydump/PYTHON_VERSION`), at its pin since queue 637 (the user's (b) on report 635, 2026-12-10), never
+  installed: `tools/pydump/python-apks.sha256`'s apk extracted into the main checkout's `.tmp/python-3.14.10/root` with the wrapper
+  `bin/python3` (its libpython by `LD_LIBRARY_PATH`; `bin/repr-python oracle fetch|take|which`, `bin/lib/repr-python/python-pin.bash`
+  over `bin/lib/crops/apk-pin.bash`, the apks in the main checkout's `.tmp/pinned-apks`, dl-cdn then mirror.latigo.net), first on the
+  crop's scripts' PATH and named by `ARBACE_PYTHON` for the host `:python`; a python3 of another build that host absent.
   The assembly rows since AX10 (doc/asm/AMD64-SURVEY.md, "As built: AX10"): read and print `bin/repr-asm`'s round trips, eval and AOT x86i's and a64i's
   runs (`test/asm/*-results-{amd64,arm64}.edn`, classes `test/asm/divergences*.edn`), judged by the tests' own verdicts.
   MLIR's row since ML11 (doc/mlir/ROW.md, write-ahead; doc/mlir/MLIR-SURVEY.md; landed 2026-12-09): read `bin/repr-mlir roundtrip` and
@@ -402,6 +407,9 @@ Prior art:
     (`go/arbace/scm` built alone by TamaGo's go, not Arbace's executable) against Chez's and Chibi's recorded runs, the corpora fetched
     by pin into the main checkout's `.tmp/scheme/corpora` (a worktree's and the clean clone's too); `--corpus ID` (`bin/repr-scheme
     check`, `roundtrip`) and `--only LIST` (`bin/si check`, `ecraven`, `mats`) select parts, a partial run judged on what it ran.
+    Since queue 637 Chez 10.3.0 is at its pin, never installed: `tools/schemedump/chez-apks.sha256`'s apk extracted into the main
+    checkout's `.tmp/chez-10.3.0/root` (`bin/repr-scheme chez fetch|take|which`, `bin/lib/repr-scheme/chez-pin.bash`), the `CHEZ`
+    the scripts run and the host `:chez` names, its boot files the tree's; a chez of another version that host absent.
     OCaml's since O8: repr/ocaml against the host's OCaml 5.5.0 (the host `:ocaml`: ocamlc, ocamlopt, compiler-libs,
     the oracle `tools/ocdump` built live) and oi's light driver (`go/arbace/oi` built alone by TamaGo's go) against ocamlc's and
     ocamlopt's recorded runs, the corpora fetched by pin into the checkout's `.tmp/repr-ocaml`; `--corpus ID` (`bin/repr-ocaml
@@ -598,7 +606,11 @@ Prior art:
   TamaGo's Go, Go's module cache: only `bin/gate --full`'s vendoring checks need it). jdk26u's sources and tests by its pin
   (JO1, doc/JDK-OPTIONAL-SURVEY.md): `bin/lib/jdk26u.bash`'s resolver, `$JDK`, else `/root/jdk26u` at the pin, else the tree
   `bin/jdk26u fetch` fetched shallow into the main checkout's `.tmp/jdk26u/COMMIT` and verified by its commit and tree id
-  (`bin/jdk26u check`); the gate exports it as `JDK`. No build
+  (`bin/jdk26u check`); the gate exports it as `JDK`. go-whim's sources (`crefactor/`, `whiml/`, `whimsical/`, which the C, OCaml and Scheme readers
+  read in place) come in by their pin the same way, the checkout at `/root/go-whim` retired from the host (the user, 2026-12-10):
+  `bin/lib/crops/gowhim.bash`'s resolver (`$GOWHIM`, else `../go-whim` at the pin, else the tree `bin/go-whim fetch` fetched shallow into the main
+  checkout's `.tmp/go-whim/COMMIT`, verified by its commit and every pinned tree id; `bin/go-whim path|check|test`; `bin/gate --pins` checks it;
+  in `arbace_crop_paths`' libraries, so out of every key). No build
   uses cgo (`CGO_ENABLED=0` everywhere, 2026-10-16).
 - `Makefile`: a familiar interface for newcomers, nothing more (`make help`): each target runs a
   script of `bin/`, which holds the logic. Keep it in step with `bin/`: when a script's name or

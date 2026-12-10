@@ -1,7 +1,7 @@
 #!/bin/bash
 # repr/python, Python's bridge (doc/python/PYTHON-SURVEY.md, doc/python/SPEC.md): so far (PY1) the spec's checks,
 # the oracle's pin and the corpora's pins. Out of gate_key and the gate (PYS18); nothing here builds Arbace: stage 0
-# only reads data (test/python/*.ae), the oracle (the host's python3, isolated: -I -S -B) runs tools/pydump's scripts,
+# only reads data (test/python/*.ae), the oracle (CPython 3.14.10 at its pin, isolated: -I -S -B) runs tools/pydump's scripts,
 # which read the corpora's files as data and never import them.
 #
 #   bin/repr-python pins --fetch   the CPython 3.14.10 tarball into .tmp/repr-python/src/ (downloaded once, through a
@@ -16,9 +16,17 @@
 #   bin/repr-python pins --count   every corpus's measures (files, lines, digest, tests, rejected files) as
 #                                  tools/pydump/corpus.py gives them now
 #   bin/repr-python pins --check   the pins hold: the oracle (tools/pydump/PYTHON_VERSION: its version, sys.version,
-#                                  the installed apk's name and checksum for the host's architecture), the tarball's
+#                                  the pinned tree's apk, else the installed apk's name and checksum for the host's architecture), the tarball's
 #                                  SHA-256 and SHA-512, pyperformance's SHA-256, the reference files' SHA-256, every fetched apk's SHA-256; and
 #                                  every corpus's measures equal test/python/corpora.edn's (fetches first)
+#   bin/repr-python oracle fetch|take|which
+#                                  queue 637 (the user's (b) on report 635, 2026-12-10): the oracle, CPython 3.14.10, at its pin and
+#                                  never installed: tools/pydump/python-apks.sha256's apk for the host's architecture into the
+#                                  main checkout's .tmp/pinned-apks (fetch: the main checkout only, ARBACE_APK_MIRRORS, dl-cdn then
+#                                  mirror.latigo.net, by its SHA-256), extracted into its .tmp/python-3.14.10/root with the wrapper
+#                                  bin/python3 (its libpython by LD_LIBRARY_PATH; take: a worktree's and the clean clone's too), the
+#                                  python3 the crop's scripts and bin/gate's :python name (which: the oracle, its version and
+#                                  :python's identity; bin/lib/repr-python/python-pin.bash)
 #   bin/repr-python spec-check     doc/python/SPEC.md's checklist against the tarball's Parser/Python.asdl and the
 #                                  oracle's ast module, its worked examples parsed and compiled by the oracle with their
 #                                  heads present (tools/pydump/spec_check.py), and its forms blocks read by Arbace's
@@ -176,8 +184,17 @@ arbace_exe() {
   die "no stage 0 (bin/seed --build, or ARBACE_HOST_EXE)"
 }
 
+# the oracle at its pin (queue 637, bin/lib/repr-python/python-pin.bash): CPython 3.14.10's tree first on PATH when taken (no
+# python3 run here), else the host's python3 when at the pin, decided when a verb first needs it; 3.15's is its own (below)
+. "$root/bin/lib/repr-python/python-pin.bash"
+[ "$PYV" = 3.14 ] && python_pin_path
+# oracle_here: an oracle at the pin to run (3.15: the 3.15.2 oracle on PATH)
+oracle_here() { if [ "$PYV" = 3.14 ]; then python_pin_have; else type -P python3 >/dev/null; fi; }
 # py SCRIPT ARGS...: a script of tools/pydump on the oracle, isolated; python3 looked for here only (queue 213)
-need_python() { type -P python3 >/dev/null || die "no python3 (the oracle, doc/ALPINE.md): ${1:-this verb} runs it"; }
+need_python() {
+  if [ "$PYV" = 3.14 ]; then python_pin_have || die "no CPython 3.14.10 at its pin here ($(python_pin_why)): ${1:-this verb} runs it"; fi
+  type -P python3 >/dev/null || die "no python3 (the oracle, doc/ALPINE.md): ${1:-this verb} runs it"
+}
 python3() { need_python; command python3 "$@"; }
 py() { local s=$1; shift; python3 -I -S -B "$root/tools/pydump/$s" "$@"; }
 # the oracle's records (queue 213): REPR_PYTHON_ORACLE records|live|record, tools/pydump/records.bash
@@ -257,9 +274,29 @@ fetch_tarball() {
   echo "$CPIN: $tb (SHA-256 and SHA-512 ok), extracted into ${top#$root/}"
 }
 
+# fetch_mirrors OUT SRC-NAME SHA URL...: fetch's local sources first (REPR_PYTHON_SRC/SRC-NAME, the main checkout's copy at
+# OUT's path), then each URL in turn until a file of SHA-256 SHA (queue 637, the low of report 635: dl-cdn's edge drops files a
+# pin names, mirror.latigo.net keeps them); status 1 when none serves it, no file left behind
+fetch_mirrors() {
+  local out=$1 name=$2 sha=$3 m u; shift 3; m=$(main_root)
+  mkdir -p "$(dirname "$out")"
+  if [ -n "${REPR_PYTHON_SRC:-}" ] && [ -f "$REPR_PYTHON_SRC/$name" ]; then cp "$REPR_PYTHON_SRC/$name" "$out.part.$$"
+  elif [ "$m" != "$root" ] && [ -f "$m/${out#"$root"/}" ]; then cp "$m/${out#"$root"/}" "$out.part.$$"; fi
+  if [ -f "$out.part.$$" ] && [ "$(sha256 "$out.part.$$")" = "$sha" ]; then mv "$out.part.$$" "$out"; return 0; fi
+  for u in "$@"; do
+    rm -f "$out.part.$$"
+    if curl -fsSL -m 600 -o "$out.part.$$" "$u" 2>"$TMPDIR/repr-python-fetch.err" && [ "$(sha256 "$out.part.$$")" = "$sha" ]; then
+      mv "$out.part.$$" "$out"; return 0
+    fi
+    echo "repr-python: $u: $(if [ -s "$out.part.$$" ]; then echo "SHA-256 $(sha256 "$out.part.$$"), not $sha"; else echo "not served"; fi)" >&2
+  done
+  rm -f "$out.part.$$"; return 1
+}
+
 fetch_apks() {
-  local mirror arch sha rel f dir key
-  mirror=$(pin site-packages mirror)
+  local mirrors arch sha rel f dir key mm urls
+  # test/python/corpora.edn's :mirror, then mirror.latigo.net (queue 637); REPR_PYTHON_MIRRORS names others (Alpine edge bases)
+  mirrors=${REPR_PYTHON_MIRRORS:-$(pin site-packages mirror) https://mirror.latigo.net/alpine/edge}
   for arch in $(arches); do
     dir="$WORK/apks/$arch"; mkdir -p "$dir"
     key=$(grep "  $arch/" "$APKS" | sha256sum | cut -c1-64)
@@ -269,9 +306,11 @@ fetch_apks() {
       f="$dir/$(basename "$rel")"
       if [ ! -f "$f" ] || [ "$(sha256 "$f")" != "$sha" ]; then
         rm -f "$f"
-        # rel is ARCH/REPO/FILE; the mirror's layout is REPO/ARCH/FILE
-        local repo=${rel#*/}; repo=${repo%%/*}
-        fetch "$mirror/$repo/$arch/$(basename "$rel")" "$f" "$arch/$(basename "$rel")"
+        # rel is ARCH/REPO/FILE; a mirror's layout is REPO/ARCH/FILE
+        local repo=${rel#*/}; repo=${repo%%/*}; urls=()
+        for mm in $mirrors; do urls+=("$mm/$repo/$arch/$(basename "$rel")"); done
+        fetch_mirrors "$f" "$arch/$(basename "$rel")" "$sha" "${urls[@]}" \
+          || die "$f: no source serves tools/pydump/apks.sha256's $sha (REPR_PYTHON_MIRRORS: $mirrors; moving the pin is a recorded decision; REPR_PYTHON_SRC names a directory holding the pinned apks)"
       fi
       [ "$(sha256 "$f")" = "$sha" ] || die "$f: SHA-256 differs from tools/pydump/apks.sha256's $sha (moving the pin is a recorded decision; REPR_PYTHON_SRC names a directory holding the pinned apks)"
     done < "$APKS"
@@ -325,7 +364,7 @@ measure() {
     if [ "$excl" != - ]; then IFS=, read -ra ea <<< "$excl"; for e in "${ea[@]}"; do args+=(--exclude "$e"); done; fi
     local c tests=-
     c=$(count_files "$b" "${args[@]}")
-    if type -P python3 >/dev/null; then
+    if oracle_here; then
       if [ "$t" != - ]; then tests=$(cd "$b" && py corpus.py tests "$b" "${args[@]}"); fi
       printf 'corpus\t%s\t%s\t%s\n' "$id" "$(echo "$c" | tr ' ' '\t')" "$tests"
       (cd "$b" && py corpus.py rejected "$b" "${args[@]}") | sed "s/^/rejected\t$id\t/"
@@ -357,9 +396,19 @@ check_oracle() {
   have=$(python3 -I -c 'import sys; print(sys.version)')
   [ "$want" = "$have" ] || { echo "  the oracle's sys.version is '$have', pinned '$want'"; bad=1; }
   arch=$(host_arch)
-  want="$(awk '$1 == "apk" { print $2 }' "$PIN_VERSION") $(awk -v a="$arch" '$1 == "apk-checksum" && $2 == a { print $3 }' "$PIN_VERSION")"
-  inst=$(awk 'BEGIN { RS = ""; FS = "\n" } { p = v = c = ""; for (i = 1; i <= NF; i++) { if ($i ~ /^P:/) p = substr($i, 3); if ($i ~ /^V:/) v = substr($i, 3); if ($i ~ /^C:/) c = substr($i, 3) } if (p == "python3") print "python3-" v, c }' /lib/apk/db/installed 2>/dev/null || true)
-  [ "$want" = "$inst" ] || { echo "  the installed python3 apk is '${inst:-none}', pinned '$want' for $arch"; bad=1; }
+  if [ -n "${ARBACE_PYTHON_ROOT:-}" ]; then
+    # queue 637: the pinned tree (bin/lib/repr-python/python-pin.bash), its apk the one PYTHON_VERSION names, extracted from the
+    # file of tools/pydump/python-apks.sha256's SHA-256 (checked at take; the tree's marker its pin lines' digest)
+    want="$(awk '$1 == "apk" { print $2 }' "$PIN_VERSION").apk"
+    inst=$(apk_pin_lines "$python_pin_file" | awk '{ n = $2; sub(/.*\//, "", n); print n }')
+    [ "$want" = "$inst" ] || { echo "  the pinned tree's apk is '${inst:-none}', tools/pydump/PYTHON_VERSION names '$want' for $arch"; bad=1; }
+    apk_pin_fresh "$python_pin_file" "$(python_pin_home)" || { echo "  the tree $ARBACE_PYTHON_ROOT is not extracted from tools/pydump/python-apks.sha256's apks"; bad=1; }
+    inst="$inst (the tree $ARBACE_PYTHON_ROOT, SHA-256 $(apk_pin_lines "$python_pin_file" | awk '{ print substr($1, 1, 16) }')...)"
+  else
+    want="$(awk '$1 == "apk" { print $2 }' "$PIN_VERSION") $(awk -v a="$arch" '$1 == "apk-checksum" && $2 == a { print $3 }' "$PIN_VERSION")"
+    inst=$(awk 'BEGIN { RS = ""; FS = "\n" } { p = v = c = ""; for (i = 1; i <= NF; i++) { if ($i ~ /^P:/) p = substr($i, 3); if ($i ~ /^V:/) v = substr($i, 3); if ($i ~ /^C:/) c = substr($i, 3) } if (p == "python3") print "python3-" v, c }' /lib/apk/db/installed 2>/dev/null || true)
+    [ "$want" = "$inst" ] || { echo "  the installed python3 apk is '${inst:-none}', pinned '$want' for $arch"; bad=1; }
+  fi
   [ $bad = 0 ] && echo "  oracle: Python $(python3 -I -c 'import platform; print(platform.python_version())'), apk $inst ($arch), as pinned"
   return $bad
 }
@@ -367,9 +416,11 @@ check_oracle() {
 cmd_check() {
   local bad=0 path sha top
   # queue 213 (ORS1 (a), as bin/gate --pins for gcc): without python3 the oracle's pin and the corpora's tests and rejected
-  # files (CPython's ast) are the oracle tier's; the files, lines and digests are checked here
-  if type -P python3 >/dev/null; then check_oracle || bad=1
-  else echo "  oracle: no python3 here: its pin, and the corpora's tests and rejected files, are the oracle tier's (bin/repr-python pins --check where python3 is)"; fi
+  # files (CPython's ast) are the oracle tier's; the files, lines and digests are checked here. Since queue 637 the oracle is the
+  # one at its pin (bin/lib/repr-python/python-pin.bash: the pinned tree, else the host's python3 when at the pin), a python3 of
+  # another build none (the host :python absent, as bin/gate names it)
+  if oracle_here; then check_oracle || bad=1
+  else echo "  oracle: none at its pin here ($(python_pin_why)): its pin, and the corpora's tests and rejected files, are the oracle tier's (bin/repr-python pins --check where it is)"; fi
   cmd_fetch | sed 's/^/  /'
   top=$(TOP)
   while IFS=$'\t' read -r kind path sha; do
@@ -378,7 +429,7 @@ cmd_check() {
   done < <(rows)
   grep -q 'PY_VERSION *"3.14.10"' "$top/Include/patchlevel.h" || { echo "  the tarball's PY_VERSION is not 3.14.10"; bad=1; }
   local want have
-  if type -P python3 >/dev/null; then
+  if oracle_here; then
     want=$(rows | awk -F'\t' '$1 == "corpus" { print $1 "\t" $2 "\t" $6 "\t" $7 "\t" $8 "\t" $9 } $1 == "rejected"' | LC_ALL=C sort)
   else want=$(rows | awk -F'\t' '$1 == "corpus" { print $1 "\t" $2 "\t" $6 "\t" $7 "\t" $8 }' | LC_ALL=C sort); fi
   have=$(measure | LC_ALL=C sort)
@@ -387,7 +438,7 @@ cmd_check() {
     diff <(echo "$want") <(echo "$have") | sed 's/^/    /' || true
     bad=1
   else
-    if type -P python3 >/dev/null; then echo "  corpora: $(echo "$have" | grep -c '^corpus') corpora, their files, lines, digests, tests and rejected files as recorded"
+    if oracle_here; then echo "  corpora: $(echo "$have" | grep -c '^corpus') corpora, their files, lines, digests, tests and rejected files as recorded"
     else echo "  corpora: $(echo "$have" | grep -c '^corpus') corpora, their files, lines and digests as recorded (tests and rejected files: python3's)"; fi
   fi
   # the site-packages of every other fetched architecture: the same .py files (corpora.edn's claim)
@@ -399,7 +450,7 @@ cmd_check() {
     if [ "$got" = "$rec" ]; then echo "  site-packages of $arch: the same files, lines and digest"
     else echo "  site-packages of $arch: $got, recorded $rec"; bad=1; fi
   done
-  if [ $bad = 0 ]; then echo "pins --check: $(type -P python3 >/dev/null && echo "the oracle, ")the tarball, the apks and the corpora hold"; else echo "pins --check: FAILED"; return 1; fi
+  if [ $bad = 0 ]; then echo "pins --check: $(oracle_here && echo "the oracle, ")the tarball, the apks and the corpora hold"; else echo "pins --check: FAILED"; return 1; fi
 }
 
 cmd_spec_check() {
@@ -1171,6 +1222,16 @@ case "${1:-}" in
       --count) cmd_count ;;
       --check) cmd_check ;;
       *) sed -n '2,90p' "$0"; exit 2 ;;
+    esac ;;
+  oracle)
+    case "${2:-}" in
+      fetch) python_pin_fetch ;;
+      take) python_pin_take ;;
+      which) # the oracle bin/gate would name (python_pin_env afresh), its version and :python's identity
+        ( unset ARBACE_PYTHON ARBACE_PYTHON_BIN ARBACE_PYTHON_ROOT; python_pin_env
+          if python_pin_have; then echo "python3: $ARBACE_PYTHON ($("$ARBACE_PYTHON" --version 2>&1 | head -1)), executable $(readlink -f "$(command -v "$ARBACE_PYTHON_BIN")"), :python $(python_pin_id)"
+          else echo "python3: none at the pin ($(python_pin_why))"; exit 1; fi ) ;;
+      *) echo "usage: bin/repr-python oracle fetch|take|which" >&2; exit 2 ;;
     esac ;;
   spec-check) cmd_spec_check ;;
   samples) cmd_samples ;;
