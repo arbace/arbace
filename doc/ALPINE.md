@@ -217,7 +217,7 @@ apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat biso
 - the Mac's alone (4): `linux-virt=7.3.8-r0` (its direct boot needs the kernel and its modules in step), and `e2fsprogs`, `shadow`
   and `tzdata`, which this host's line leaves out because `e2fsprogs-extra` and `cloud-init` imply them (installed on both).
 
-Installed, at the sync (before the removal above), the hosts shared 499 package names at one version each (since it, this host 636, the Mac 499: every one of the Mac's is this host's); this host's other 148 are cloud-init's and the provisioning's
+Installed, at the sync (before the removal above), the hosts shared 499 package names at one version each (since it, this host 636, the Mac 499); this host's other 148 are cloud-init's and the provisioning's
 (119), amd64's (qemu's aarch64 emulation with its libraries, `reptyr`, ffmpeg's `libvpl`: 17) and, until the sync, 12 the Mac then
 installed (`ca-certificates`, in Arbace's line above; `tzdata`; `nodejs` with its 7 libraries, `wabt` and `wasmtime`, the
 oracle tiers'). The sync of 2026-12-10 on the Mac: `apk add ca-certificates tzdata nodejs wabt wasmtime busybox-binsh ifupdown-ng
