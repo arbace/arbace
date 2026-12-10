@@ -1618,3 +1618,37 @@ no other class's output or row changed (the decompiled sources of the nine diffe
 one `+=`), the 94 `:no-source` (`Character`'s, the stand-in's heap) as before; `test/jvm/divergences-source.edn` holds no class.
 The patched sources stay alliin's self-decompilation fixpoint (281 of 281 byte for byte on the patched stand-in) and P1's outputs
 stay the oracle's. Their repros, each with a control: `test/jvm/source-repros/` (`bin/javad source repros`).
+
+## As built: JV7's light part (write-ahead, queue 645, 2026-12-10, branch `jv7-1210`)
+
+The decompiler route's AOT level as a harness, its record's judge and controls, proved light on the VM; the programs are built and
+run on the main host. Every key unmoved (jvm/ and test/jvm/ crop paths; bin/jvmi, bin/javad and the Makefile in no key).
+
+- **The verb**, `bin/jvmi aot [--plan] [--route-only] [--standin] [--only LIST] [--jobs N] [--record]` and `aot --judge RESULTS...`
+  (its header the contract; `make jvmi-aot`, `jvmi-aot-route`). In bin/jvmi, not bin/javad: the eval cases, their plan, the run's
+  judges (run_java) and aot-b2j's shape are there; bin/javad gives the decompile alone (`bin/javad decompile [--standin] IN OUT`, a
+  class path directory decompiled as the source level decompiles a module). Its steps, each failure the case's row with its
+  stage's prefix (the survey's shape, with `repr/java: ` added for the read): 0. the decompiler's input, the case's sources compiled
+  again with `-g` before the test's options (`JVMI_AOT_G=g`, DECISION 645-1 (a)); 1. `javad: `; 2. `javac: refused ...`; 3. `javac:
+  not the same code ...` (test/jvm/source.ae check against the eval's class file, gating by default, `JVMI_AOT_SAME=beside` lists
+  it in `not-same.tsv` and goes on); 4. `repr/java: ` (`read --check --no-javac`, javac's tool the fallback; the native reader's
+  declines kept); 5. a `--build-program` directory per case (`program.edn` `:main-class`, `java/` the forms); 6. java-check's compiled
+  level's shards over the routed (java.check's `shards`, `merge`, `refusals`, `goerrors` over `WORK/aot-dec/run/ID/forms.dir`),
+  `j2g: ` and `go: does not compile: ` rows `unbuilt`; 7. the runs on the shard's program by run_java (`-cp` an empty directory).
+- **The record** `test/jvm/check-aot.edn` (none yet: the host's first run writes it) in check-eval.edn's format with `:refused`,
+  `:unbuilt` and `:refs` (the eval verdicts the `:as-eval` rows were judged against, as check-b2j.edn's). **The judge**
+  `test/jvm/eval_aot.ae` (eval.ae's definitions, eval_b2j.ae's shape): every non-pass in a class of `test/jvm/divergences-aot.edn`
+  or `:as-eval` (eval's result and reason, masked as recorded; the eval verdict itself in a class of divergences-eval.edn); a refused
+  or unbuilt row not as eval names a route's stage. **The controls** `test/jvm/controls-aot.edn`: the run's java controls (rows
+  c00001..., run_java's) all failing; the verdict shift (each non-pass row against another case's eval verdict, none taken as eval).
+- **Proved on the VM** (the stand-in for javad, the JDK's javac for javac on Arbace, repr/java on stage 0): the route over 20 java
+  cases across the areas, 40 s at 2 jobs, each process under 1.0 GB: 17 to their forms with `-g` (13 with the eval's class files:
+  their slots and generic locals lost), 3 stopped by the decompiler (`javac: not the same code` twice, a compound pre-decrement
+  reordered and an empty enum switch dropped, both behaviour-preserving; `javac: refused` once, a local class's captured
+  constructor); the native read 0 declines; java.check's shards over the route's layout (3 of 8); j2g's analysis of the 17 cases'
+  forms with the world 0 failures (102 s, 2.87 GB). The judge on eval's own record as the AOT record (the survey's proof): written,
+  read back, a reason changed failing, the shift control failing as it must and passing (WRONG) when a row takes another case's
+  verdict, a route row without a stage failing, a run's java control passing failing.
+- **The fragment** `test/gate/crops/jvm.edn`'s `jvm-aot` (NO RECORD YET): `bin/jvmi make java --list test/java/essential.txt` then
+  `bin/jvmi aot`, `:heavy :inner`, `:needs [javad-build javac-tool]`, the host `:javad` (to declare at the splice), its controls
+  `test/jvm/controls-aot.edn`; the row's cells and crops name `bin/jvmi aot`. `gate.crops check` on a scratch splice: 0 problems.

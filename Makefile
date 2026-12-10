@@ -181,6 +181,13 @@ jvmi-night-whole: ## the JVM .class crop's whole java corpus, once, on JVMI_EXE 
 jvmi-night: ## the JVM .class crop's nightly rotation: the subset and a seventh of the java corpus under the heavy lock (bin/jvmi night rotate [K]; K=0..6, default the day's)
 	bin/jvmi night rotate $(K)
 
+.PHONY: jvmi-aot jvmi-aot-route
+jvmi-aot: ## JV7, the decompiler route's AOT: each java case decompiled by javad, recompiled to the same code, read by repr/java, translated by j2g in shards of programs, built and run against the eval verdicts, test/jvm/check-aot.edn (bin/jvmi aot; ONLY=LIST; RECORD=1 records; heavy: under bin/heavy-lock)
+	bin/jvmi aot $(if $(ONLY),--only $(ONLY),) $(if $(RECORD),--record,)
+
+jvmi-aot-route: ## the decompiler route's light steps alone, to each case's Java forms and program directory (bin/jvmi aot --route-only; ONLY=LIST; minutes)
+	bin/jvmi aot --route-only $(if $(ONLY),--only $(ONLY),)
+
 .PHONY: javad-source javad-source-essential javad-source-repros
 javad-source: ## JV6, the source level: alliin's nine modules decompiled by javad on Arbace, compiled again by javac on Arbace with the build's options, judged per class (same code, same class, byte for byte the -g:vars variant's) against test/jvm/source-results.edn with the negative controls (bin/javad source run; REPR_JAVA_EXE; heavy)
 	bin/javad source run nine

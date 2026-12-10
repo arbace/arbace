@@ -1,0 +1,179 @@
+;; The decompiler route's AOT cases judged (bin/jvmi aot, aot --judge; doc/classes/CLASSFILE-CROP-SURVEY.md, JV7, "The AOT records'
+;; shape, proposed for JV7", "As built: JV7's light part (write-ahead)"): each eval case's class files decompiled by javad, compiled
+;; again by javac on Arbace and held to the same code, read by repr/java, translated by j2g into a shard's program, built by TamaGo's
+;; go and its main actions run on the program, judged by the eval level's judges (bin/jvmi's run_java: jtreg's status, the golden
+;; files, the stated outputs). Its rows ID CORPUS RESULT REASON (RESULT pass, differ, fail, load-failed, timeout, error, and the
+;; route's two: refused, the route failed before j2g, and unbuilt, j2g or go refused the program), a route's failure with its reason
+;; prefixed by the route's stage: "javad: " (the decompiler), "javac: " (javac on Arbace refused the decompiled source, or "javac: not
+;; the same code " when its class files are not the originals' same code, test/jvm/source.ae), "repr/java: " (the read), "j2g: ",
+;; "go: " (the shard's program: j2g's refusal or Go that does not compile, attributed to the case as java-check's compiled level does).
+;;
+;; Against the eval verdict of the same case (test/jvm/check-eval.edn: a case passes there unless its :non-pass names it). The record
+;; test/jvm/check-aot.edn, in check-eval.edn's format (an entry per corpus) with :refused and :unbuilt (the route's counts) and :refs
+;; (the eval [RESULT REASON] each :as-eval row was judged against, so that test/reap/main.ae's :jvm-records classes it from the records
+;; alone, as test/jvm/eval_b2j.ae's). A corpus run passes when its entry is the record's (a recorded pass that fails, a new non-pass, a
+;; non-pass that passes now: each a failure, named), every non-pass is in a class of test/jvm/divergences-aot.edn (goi's format,
+;; test/jvm/eval.ae's lookup) or fails as its class files do, with eval's result and reason (masked as recorded): :as-eval, the eval
+;; cell's class; a refused or unbuilt row not :as-eval carries a route's prefix; and every negative control failed as it must: the
+;; run's own (test/java/controls.edn's subjects' AOT runs judged against another test's verdict, rows c00001...) and the listed ones
+;; (test/jvm/controls-aot.edn: the java controls together; each non-pass row judged by the :as-eval rule against another case's eval
+;; verdict, which must never be taken as eval). On the tools' host:
+;;
+;;   EXE test/jvm/eval_aot.ae [--record] [--partial] [--corpora C,...] [--records FILE] RESULTS...
+;;
+;; --records FILE: another record (the proofs': a fabricated record written into .tmp, never the committed one). test/jvm/eval.ae's
+;; definitions are taken from it (its last form, the command, left out): one judgment for the three ways.
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.eval-aot
+  (:require [arbace.string :as str]))
+
+(defn- load-eval []
+  (let [rdr (java.io.PushbackReader. (java.io.StringReader. (slurp "test/jvm/eval.ae")))
+        forms (take-while #(not= % ::eof) (repeatedly #(read rdr false ::eof)))]
+    (binding [*ns* *ns*]
+      (doseq [f forms :when (not (and (seq? f) (= 'let (first f))))] (eval f)))
+    (in-ns 'jvm.eval-aot)))
+
+(load-eval)
+
+(defn- ev [s] @(ns-resolve 'jvm.eval s))
+
+(def classes-file "test/jvm/divergences-aot.edn")
+(def eval-classes-file "test/jvm/divergences-eval.edn")
+(def controls-file "test/jvm/controls-aot.edn")
+
+;; the route's stages, a refused or unbuilt reason's prefix
+(def route-prefixes ["javad: " "javac: " "repr/java: " "j2g: " "go: "])
+
+(def as-eval
+  {:id :as-eval :kind :eval
+   :title "not passing from its class files either, with the same result and reason: the eval level's class (test/jvm/divergences-eval.edn)"})
+
+(defn- tsv-rows [f] ((ev 'tsv-rows) f))
+
+(defn- entry [rows]
+  (assoc ((ev 'entry) rows)
+         :refused (count (filter #(= "refused" (nth % 2)) rows))
+         :unbuilt (count (filter #(= "unbuilt" (nth % 2)) rows))))
+
+;; the eval verdict of a case: [RESULT REASON], nil when it passes
+(defn- verdict-of [rec corpus id]
+  (get (into {} (for [[i r why] (:non-pass (get rec (keyword corpus)))] [i [r why]])) id))
+
+(defn- same-as? [ev-v [_ r why]]
+  (boolean (and ev-v (= r (first ev-v)) (= ((ev 'stable) why) (second ev-v)))))
+
+(defn- class-of [classes corpus ev-v [id r why :as n]]
+  (or ((ev 'class-of) (remove #(= :as-forms (:id %)) classes) corpus n)
+      (when (same-as? ev-v n) as-eval)))
+
+(defn- routed? [why] (some #(str/starts-with? (str why) %) route-prefixes))
+
+(defn- write-records [f m]
+  (spit f (str ";; The decompiler route's AOT cases (bin/jvmi aot --record; doc/classes/CLASSFILE-CROP-SURVEY.md, JV7): per corpus, its\n"
+               ";; cases, those passing from the program built from their decompiled sources, the score (every case 1), the SHA-256 of the\n"
+               ";; passing ids (sorted, a line each), the cases the route refused before j2g (javad, javac's same code, repr/java) and those\n"
+               ";; j2g or go did not build, the eval verdicts the :as-eval rows were judged against (:refs), and every non-pass with its reason\n"
+               ";; (test/jvm/check-eval.edn's format). Written by bin/jvmi aot --record; read by test/jvm/eval_aot.ae. Read with the Clojure reader.\n"
+               ";; Run with jdk26u's tree " (or (some-> (System/getenv "JDK") (java.io.File.) (.getName)) "(unset)") " (JDK: the jtreg tests' tree of the java corpus).\n{"
+               (str/join "\n " (for [[k v] (sort-by key m)]
+                                 (str k " {:cases " (:cases v) " :pass " (:pass v) " :score " (:score v) " :passes " (pr-str (:passes v))
+                                      " :message-differ " (:message-differ v) " :refused " (:refused v) " :unbuilt " (:unbuilt v)
+                                      (when (seq (:refs v)) (str " :refs {" (str/join "\n   " (for [[id r] (sort-by key (:refs v))] (str (pr-str id) " " (pr-str r)))) "}"))
+                                      " :non-pass [" (str/join "\n   " (map pr-str (:non-pass v))) "]}")))
+               "}\n")))
+
+;; the listed control _control/aot-verdict-shift: each non-pass row judged by the :as-eval rule against the eval verdict of another
+;; case (the next id, in order, with an eval non-pass), [RESULT REASON]; none may be taken as eval
+(defn- shift-control [rec corpus np]
+  (let [vs (vec (sort-by first (:non-pass (get rec (keyword corpus)))))
+        other (fn [id] (first (concat (filter #(pos? (compare (first %) id)) vs) (filter #(neg? (compare (first %) id)) vs))))
+        judged (for [[id :as n] np :let [o (other id)] :when o] (same-as? [(second o) (nth o 2)] n))]
+    (when (seq judged)
+      [(if (some true? judged) "pass" "fail")
+       (str (count judged) " non-pass rows against another case's eval verdict, " (count (filter true? judged)) " taken as eval")])))
+
+(let [args *command-line-args*
+      opt (fn [o] (for [[a b] (partition 2 1 args) :when (= a o)] b))
+      record? (some #{"--record"} args)
+      partial? (some #{"--partial"} args)
+      corpora (when-let [c (first (opt "--corpora"))] (set (str/split c #",")))
+      records-file (or (first (opt "--records")) "test/jvm/check-aot.edn")
+      files (loop [[a & more] args out []]
+              (cond (nil? a) out
+                    (#{"--corpora" "--records"} a) (recur (rest more) out)
+                    (#{"--record" "--partial"} a) (recur more out)
+                    :else (recur more (conj out a))))
+      rows (mapcat tsv-rows files)
+      [ctl rows] ((juxt filter remove) #((ev 'control?) (first %)) rows)
+      by (group-by second rows)
+      corpora (or corpora (set (keys by)))
+      rec-eval (read-string (slurp "test/jvm/check-eval.edn"))
+      rec (if (.exists (java.io.File. ^String records-file)) (read-string (slurp records-file)) {})
+      classes (read-string (slurp classes-file))
+      eval-classes (read-string (slurp eval-classes-file))
+      bad (atom 0)
+      fail (fn [& xs] (swap! bad inc) (apply println "FAIL" xs))
+      listed (atom [])]
+  (doseq [c (sort corpora)
+          :let [k (keyword c) rs (get by c []) e (entry rs) old (get rec k)
+                vs (into {} (for [[id] rs] [id (verdict-of rec-eval c id)]))
+                np (:non-pass e)]]
+    (println (format "jvmi aot: %-6s %5d cases, %5d pass, score %.3f, %d refused, %d unbuilt; %d not passing" c (:cases e) (:pass e)
+                     (double (:score e)) (:refused e) (:unbuilt e) (count np)))
+    (let [pass (set (for [[id _ r] rs :when (= r "pass")] id))
+          evp (set (for [[id v] vs :when (nil? v)] id))]
+      (println (format "  against the eval verdicts: both pass %d, AOT alone %d, eval alone %d, neither %d"
+                       (count (filter evp pass)) (count (remove evp pass)) (count (remove pass evp))
+                       (count (remove #(or (pass %) (evp %)) (keys vs))))))
+    (let [kinds (frequencies (for [n np :let [cl (class-of classes c (vs (first n)) n)]] (if cl [(:kind cl) (:id cl)] [:unclassed nil])))]
+      (doseq [[[kind id] n] (sort-by (comp str key) kinds)]
+        (println (format "  %-10s %-34s %5d" (name kind) (if id (name id) "-") n))))
+    ;; the route's prefixes: by stage, and a route's failure (not as eval) that names none
+    (let [stages (frequencies (for [[_ r why] np :when (#{:refused :unbuilt} r)]
+                                (or (some #(when (str/starts-with? (str why) %) (str/trim %)) route-prefixes) "(none)")))]
+      (when (seq stages)
+        (println "  the route's failures by stage:" (str/join ", " (for [[s n] (sort stages)] (str s " " n))))))
+    (doseq [[id r why :as n] np :when (and (#{:refused :unbuilt} r) (not (routed? why)) (not (same-as? (vs id) n)))]
+      (fail c id (name r) "names no route's stage (" (str/join ", " (map str/trim route-prefixes)) "):" why))
+    (doseq [n np :when (nil? (class-of classes c (vs (first n)) n))]
+      (fail "not in a class of" classes-file ":" (pr-str n) "| eval's:" (pr-str (vs (first n)))))
+    ;; an :as-eval row's eval class must exist (eval's own judge classes it: test/jvm/eval.ae)
+    (doseq [n np :let [v (vs (first n))] :when (and (nil? ((ev 'class-of) (remove #(= :as-forms (:id %)) classes) c n)) (same-as? v n)
+                                                    (nil? ((ev 'class-of) eval-classes c [(first n) (first v) (second v)])))]
+      (fail c (first n) "is as eval, but eval's verdict is in no class of" eval-classes-file ":" (pr-str v)))
+    (when (and (not record?) old)
+      (let [was (into {} (map (fn [[id r why]] [id [r why]]) (:non-pass old)))
+            now (into {} (map (fn [[id r why]] [id [r why]]) np))]
+        (doseq [[id [r why]] (sort now) :when (not= (get was id) [r why])]
+          (fail c id "now" (name r) why (if-let [[r0] (get was id)] (str "(recorded " (name r0) ")") "(recorded a pass)")))
+        (doseq [[id [r]] (sort was) :when (and (not (contains? now id)) (some #(= id (first %)) rs))]
+          (fail c id "passes now (recorded" (str (name r) "): --record")))
+        (when (and (not partial?) (not= (:cases old) (:cases e))) (fail c "cases" (:cases e) "recorded" (:cases old)))))
+    (when (and (not record?) (nil? old)) (fail c "no record in" records-file "(bin/jvmi aot --record)"))
+    (when-let [row (shift-control rec-eval c np)]
+      (swap! listed conj ["_control/aot-verdict-shift" (first row) (second row)])))
+  ;; the run's own negative controls (rows c00001...: a case's AOT run judged against another test's verdict): each must fail
+  (doseq [[id _ r] ctl :when (= r "pass")]
+    (fail "control passed:" id "(a case's AOT run judged against another case's verdict passes: the judge passes what differs)"))
+  (when (seq ctl)
+    (println "jvmi aot: the run's negative controls:" (str (count ctl) ",") (count (remove #(= "pass" (nth % 2)) ctl)) "failing as they must"))
+  ;; the listed controls (test/jvm/controls-aot.edn)
+  (let [javas (filter #(re-matches #"c\d{5}" (first %)) ctl)
+        lrows (concat @listed
+                      (when (seq javas)
+                        [["_control/java" (if (some #(= "pass" (nth % 2)) javas) "pass" "fail")
+                          (str (count (remove #(= "pass" (nth % 2)) javas)) " of " (count javas)
+                               " java controls failing (test/java/controls.edn's subjects judged against another test's verdict)")]]))]
+    (doseq [m (:failures (jvm.controls/judge-listed controls-file lrows "jvmi aot"))] (fail m)))
+  (when record?
+    (let [refs (fn [c] ;; the :as-eval rows' eval verdicts, [RESULT REASON] by id
+                 (let [rs (by c) vs (into {} (for [[id] rs] [id (verdict-of rec-eval c id)]))]
+                   (into {} (for [n (:non-pass (entry rs)) :let [v (vs (first n))] :when (= as-eval (class-of classes c v n))]
+                              [(first n) [(first v) (second v)]]))))
+          m (merge rec (into {} (for [c corpora :when (contains? by c) :let [rf (refs c)]]
+                                  [(keyword c) (cond-> (entry (by c)) (seq rf) (assoc :refs rf))])))]
+      (write-records records-file m)
+      (println "jvmi aot: recorded" (str/join ", " (sort (filter #(contains? by %) corpora))) "into" records-file)))
+  (println (if (zero? @bad) "jvmi aot: passed" (str "jvmi aot: " @bad " failing")))
+  (System/exit (if (zero? @bad) 0 1)))
