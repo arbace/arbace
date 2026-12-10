@@ -1744,3 +1744,101 @@ the crop's (`arbace/jvm/`, `bin/jvmi`, `test/jvm/`) or the Makefile's: no key mo
   `System$Logger`, queue 562; its closure, DynamicConstantDesc, ConstantDescs and ClassDesc, in the world since F26), with
   SwitchBootstraps' overlay taking EnumDesc labels as jdk26u's ResolvedEnumLabels does; prepared for the next world window
   (`line-world-1210`), not applied: it moves the keys.
+
+## As built: review 659 of the deferred five's bootstraps (2026-12-10, branch `jv-deferred-1210`)
+
+The VM's review of the next section's runtime commits (`reports/659-review-window-runtime.md`, at `b81da1a4c`), its
+findings on b2j/indy-unknown's and b2j/condy-unknown's bootstrap methods and on the frozen namespaces' `init-ns`.
+
+Taken on the same branch, `BytecodeCode` only (BytecodeFile and BytecodeVerifier are jvs13-loader-1210's), each a fixture's
+expectation where the JVMS states one (the class files run on HotSpot of the jdk26u build for the text), each fixture's
+`:loader-differs` stage 0's run until the build:
+
+- **B1, fixed:** kind 10's target was called by `invokeWithArguments`, which collects a variable arity target's trailing
+  array again; now as by `invokeExact` with the `CallSite`'s type (`jdk.internal.jrt.Invokers/invokeExactL`, JVMS 6.5,
+  jdk26u's `CallSite.makeDynamicInvoker`). Fixture `b2j/indy-own` (`String...` and `Object...` targets found by
+  `Lookup.findStatic` on the interpreted class itself, R6's suspicion with them).
+- **B2, fixed:** a failed invokedynamic linkage was not kept: `linkIndy` keeps a `LinkageError` for its site (kind -1, thrown
+  again at every execution, any other throwable not kept), the first of two threads under `Bytecode/LOCK` giving every one its
+  result, as `condyInvoke` does (JVMS 5.4.3). Fixture `b2j/indy-fail` (the throwing bootstrap's site executed twice, its line
+  printed once). Arbace throws the kept error object again; HotSpot a new one of its class and message, without the cause: the
+  fixture prints only the class and message of the second.
+- **R1, fixed:** `indyBootstrap`'s errors are jdk26u's by case (the call's exception and a non-`CallSite` value "bootstrap
+  method initialization exception", the latter's cause `ClassCastException` "Cannot cast X to java.lang.invoke.CallSite"; null
+  and the wrong type "CallSite bootstrap method initialization exception"), `b2j/indy-fail`'s four cases;
+  `runtime/condy/BadBSMUseTest.java:55`'s text.
+- **R2, fixed:** `callPoolHandle` collects a variable arity bootstrap's trailing arguments always, an array or a null among them
+  too, as jdk26u's `Object`-typed calls do (`invokeWithArguments`, `BootstrapMethodInvoker`); condy-invoke's variable arity case
+  passes scalars, its expectation unchanged. `b2j/indy-own`'s `bsmVar` (two static arguments collected).
+- **R3, recorded** (doc/classes/BYTECODE-SURVEY.md §4): the resolution order (the type, the static arguments, then the handle;
+  HotSpot's the handle first), with its two consequences. The descriptor's `MethodType` is now inside the wrap (a
+  `BootstrapMethodError`, kept), not escaping unwrapped.
+- **R4, recorded** (`arbace/jvm/run.ae`'s comment): `init-ns`'s `remove-ns` holds only because the `--init` process exits
+  after the verdict (`Compiler.classForms` looks `arbace.classes.native` up by name); `ARBACE_LOADED_LOG` on the build's
+  `bin/jvmi check --corpus frozen` would show no load after it.
+- **R5, fixed:** JVMS 5.4.3.3 step 3 and 5.4.3.4 step 3 look a method up in the superinterfaces, then fail with
+  `NoSuchMethodError`; 4abf758c3's kind 1 for a method no class declares now asks first whether a world interface above the
+  interpreted class or interface declares it (`worldIfaceDeclares`, through the interpreted superclasses and superinterfaces
+  transitively), else `Bytecode/error 5` (`'void C.nope()'`) at resolution, not an `AbstractMethodError` at the call; the
+  intended cases (Iterable.forEach's override, an interpreted interface over a world interface) keep kind 1. Fixture
+  `b2j/invoke-missing` (an abstract class's `run` through Runnable, then `nope`).
+- **R6, fixed:** the three fixtures above, `:loader-differs` until the build, which runs them by `bin/jvmi check --corpus b2j`.
+  The class's own condy bootstrap is `b2j/indy-own`'s `bsmC` (the constant's name and `Class`); its MutableCallSite's
+  target changed by `main` between two executions of one site.
+- **Nits:** N2 (b2j's `init-ns` docstring) and N4 (BytecodeIndy's kinds comment with kinds 10 and -1, `ldcOther`'s unreachable
+  `:else` an internal error, run.ae's PRE comment) fixed; N1 (`RT.initClassLoaded`, RT.ae) and N3 (`klass`'s callees through
+  vars, harmless while the registry holds no world class) left: outside this branch's files.
+
+## As built: the eval level's deferred five (write-ahead, 2026-12-10, branch `jv-deferred-1210`)
+
+Five non-passes of `test/jvm/check-eval.edn` (window-1210, `51457918f`, on the gate build `81a76a4d`), all `:deferred` then
+(`:frozen-core` and `:frozen-shadowed` n/a since DECISION 647-1 (a); both now pass, their classes left matching nothing until the
+next record, `:frozen-core`'s stated cause, memory, not the one found):
+
+- **b2j/indy-unknown, b2j/condy-unknown**: the loader resolved an invokedynamic or a dynamic constant only by the bootstraps of
+  doc/classes/BYTECODE-SURVEY.md §4 and refused any other with "bootstrap method ... is not in the Go build"; on the JV4 world
+  that refusal is a `BootstrapMethodError`, where the fixtures stated stage 0's `LinkageError`. condy-unknown (and condy-invoke)
+  are `ConstantBootstraps.invoke`, which queue 641 (`aac047963`) resolves: the `81a76a4d` build predates it, the next build
+  passes them by the JVMS expectation (their `:loader-differs` then stale). indy-unknown's expectation was the refusal itself;
+  it now states the JVMS's run (status 0, `from IndyU.bsm`), the refusal its `:loader-differs`. The loader invokes any other
+  bootstrap method, the class file's own too, as JVMS 5.4.3.6 and jdk26u's `BootstrapMethodInvoker` do (`BytecodeCode`'s
+  `indyBootstrap`, `condyBootstrap`, `bsmCall`; `condyCall`'s handle call shared as `callPoolHandle`): a `Lookup` on the class,
+  the name, the `MethodType` or `Class`, the static arguments; the call site's `CallSite` target invoked as by `invokeExact`
+  (review 659's B1, the section above). Proven by `bin/j2g --analyze-only` until a build; the next build's `bin/jvmi check --corpus b2j`
+  runs it.
+- **frozen/arbace.core** (`:frozen-core`): not memory. The jar's `arbace.core` re-binds the roots of the executable's core
+  vars as it loads; the loader asks `arbace.classes.interp/klass` (`Bytecode.klassOf`) of every world class it resolves, and
+  `klass` called `string?` and `deref` through their vars: the jar's interpreted `string?`'s `instanceof` asked `klass`, which
+  called the jar's `string?`, a StackOverflowError in 2.5 s. `klass` now uses `instance?` and `.deref` (inline): the jar's core
+  loads in 3.3 s, 722 public vars, 672 fns, 593 from the class files, on `81a76a4d` with the checkout's `arbace.classes.interp`
+  (RT.toolSource).
+- **frozen/arbace.classes.native** (`:frozen-shadowed`): the executable holds a namespace of that name, rewritten since the
+  freeze, and the jar's ns form aliased `compiler` where the executable's aliases `arbace.classes.interp`. `arbace.jvm.run`'s
+  `init-ns` takes such a namespace out of the registry (`remove-ns`, never `arbace.core`) before loading the jar's, which then
+  loads alone, as on the JVM: 4 public vars, 4 fns, 4 from the class files; only under `--child-first` (the negative control
+  `control/frozen/arbace.string`, the executable's classes first, keeps the executable's namespace and fails as it must). The
+  frozen corpus on `81a76a4d` with both changes: 47 of 50, the control failing; left `arbace.instant` (RT/initClassLoaded,
+  `739e8cf3c`, not in that build), `arbace.pprint` (jv-eval-gaps-1210's) and `arbace.xml`.
+- **frozen/arbace.xml** (`:world-gap`): `arbace.lang.XMLHandler` extends `org.xml.sax.helpers.DefaultHandler`, which the shipped
+  world cuts (doc/go/java-surface.edn `:treatment :cut`, java.xml's SAX API in javac's tool world alone), so j2g makes
+  XMLHandler a cut class whose constructor throws (jrt's `absentMember`, "C's constructor is not in the Go build"); the
+  executable's own `arbace.xml` catches it (VENDOR-NOTES' hand change 30), the jar's does not. Not fixed here: java.xml lives in
+  javac's tool world by the user's decision java-design-1123 (`overlay/jdk/javac/closure.txt`), so shipping it is the user's to
+  rule. For the ruling:
+  - (a) ship java.xml's SAX API in the program's world: a list in `test/jrt/jrt_sources.ae` (`src/java.xml/share/classes/
+    org/xml/sax/`'s `Attributes`, `ContentHandler`, `DTDHandler`, `EntityResolver`, `ErrorHandler`, `InputSource`, `Locator`,
+    `SAXException`, `SAXNotRecognizedException`, `SAXNotSupportedException`, `SAXParseException`, `XMLReader`,
+    `helpers/DefaultHandler`, KIND `share:java.xml`, as `xml-datatype-sources`), `bin/jrt-convert update` (`jdk/sources.txt`,
+    `jdk/forms/org/xml/sax/`, the provenance), their lines out of `overlay/jdk/javac/closure.txt` and `bin/javac-vendor
+    convert` (javac's world holds the shipped world's), `bin/j2g-edge update` after a gate build (the cut classes' entries
+    go), a window's build; the init then passes (XMLHandler's constructor, the jar's proxy of ContentHandler), `parse` still
+    fails at `SAXParserFactory` (the parsers stay in javac's world) in both namespaces, its own case;
+  - (b) n/a: the frozen arbace.xml is Clojure's `clojure.xml`, a library over java.xml, which the shipped world leaves to
+    javac's tool world by design (java-design-1123), as the executable's own arbace.xml records (hand change 30); outside the
+    denominator as `:frozen-core` and `:frozen-shadowed` were ruled (DECISION 647-1 (a));
+  - (c) by design: the same reason, kept in the denominator.
+
+  **Decided (the user, 2026-12-10): (b) n/a.** `test/jvm/divergences-eval.edn`'s class `:frozen-xml` (`:kind :na`, `:tests
+  ["frozen/arbace.xml"]`, first in the file so its `:tests` wins over `:world-gap`'s `:match`, which the same row's text also
+  finds); java.xml stays in javac's tool world (java-design-1123), and it is not among the nine jdk26slim modules the crop
+  supports (the user, 2026-12-08).

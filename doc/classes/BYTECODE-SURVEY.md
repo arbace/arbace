@@ -95,8 +95,27 @@ the `CF$Frame`'s slots by local index. Every instruction of JVMS 6.5 (202 opcode
 - `invokedynamic` and dynamic constants by their bootstrap methods: `LambdaMetafactory.metafactory` and
   `altMetafactory` (a class made at run time implementing the interface, its method calling the implementation method,
   serializable ones too), `StringConcatFactory.makeConcatWithConstants` and `makeConcat`, `ObjectMethods.bootstrap`
-  (records), `SwitchBootstraps.typeSwitch` and `enumSwitch`, and `ConstantBootstraps`' constants; another bootstrap
-  method is `BootstrapMethodError` (no `MethodHandle` call machinery in the Go build: J2G-SPEC §12);
+  (records), `SwitchBootstraps.typeSwitch` and `enumSwitch`, and `ConstantBootstraps`' constants; since
+  jv-deferred-1210 (2026-12-10) any other bootstrap method, the class file's own too, as JVMS 5.4.3.6 and jdk26u's
+  `BootstrapMethodInvoker` invoke it: its handle resolved as its kind's instruction (`resolveMethod`), called with a
+  `Lookup` on the class (`jdk.internal.jrt.Invokers.lookup`), the name, the call site's `MethodType` (a dynamic constant's
+  `Class`) and the static arguments (`invokeWithArguments`' conversions, a variable arity bootstrap's trailing ones
+  collected, an array or a null among them too, as `invokeWithArguments`' `Object`-typed call collects them: review 659's
+  R2); an invokedynamic's value a `CallSite` of the site's type, its target invoked at each execution as by `invokeExact`
+  with the `CallSite`'s type (`jdk.internal.jrt.Invokers.invokeExactL`, JVMS 6.5: a variable arity target's trailing array
+  passed as it is; review 659's B1); the errors jdk26u's: an Error thrown as it is, the call's exception or a value that is
+  not a `CallSite` in a `BootstrapMethodError` "bootstrap method initialization exception" (`BootstrapMethodInvoker`), a
+  null or a `CallSite` of another type in "CallSite bootstrap method initialization exception" (`CallSite.makeSite`; review
+  659's R1); a failed linkage kept for its site, a `LinkageError` thrown again at every later execution, the first of two
+  threads linking at once giving every one its result (JVMS 5.4.3, HotSpot's `save_and_throw_indy_exc`; review 659's B2:
+  Arbace throws the kept error object itself, HotSpot a new error of its class and message, without the cause); a method
+  handle as a static argument, or a field's handle as the bootstrap, is still a `LinkageError` ("not in the Go build").
+  The order of resolution differs from HotSpot's (review 659's R3, recorded): Arbace resolves the call site's `MethodType`
+  (a dynamic constant's `Class`), then the static arguments, then the bootstrap's handle; HotSpot the handle, the name and
+  type, then the arguments (`bootstrapInfo.cpp:88-113`). So a bootstrap handle that fails to resolve, with a dynamic
+  constant among the static arguments, runs that constant's bootstrap where HotSpot never does, and an invokedynamic
+  descriptor naming a missing class fails in a `BootstrapMethodError` whose cause is the class's error, where HotSpot gives
+  `NoClassDefFoundError` itself (both kept for the site);
 - exceptions by the exception table (the first handler whose range holds the pc and whose class the exception is an
   instance of), `athrow`, exceptions of the world caught alike; `monitorenter`/`monitorexit` on the world's monitors
   (`Evaluator.monitorEnter`), a synchronized method's monitor held around its body;
