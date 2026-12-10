@@ -43,6 +43,9 @@ if [ -f "$PYREC_LIB" ]; then
     oracle_host_id() { if [ "$1" = python ]; then pyrec_python_id; else pyrec_host_id_base "$@"; fi; }
     oracle_host_version() { if [ "$1" = python ]; then command python3 --version 2>&1 | head -1; else pyrec_host_version_base "$@"; fi; }
   fi
+  # queue 637: the oracle at its pin (bin/lib/repr-python/python-pin.bash; the tree's executable and libpython when it is the
+  # tree): oracle.bash's oracle_python_id names PATH's python3 and /usr/lib's libpython, the same recipe over the host's files
+  oracle_python_id() { pyrec_python_id; }
 else
   PYREC_MODE=${REPR_PYTHON_ORACLE:-live}
   [ "$PYREC_MODE" = live ] || die "REPR_PYTHON_ORACLE=$PYREC_MODE needs the oracle records' tooling ($PYREC_LIB, oracle-records-c)"
@@ -54,13 +57,10 @@ pyrec_live() { [ "$PYREC_MODE" != records ]; }
 # entry's record, which must differ: ORS7 (a))
 PYREC_VSTATE=$root/.tmp/repr-python/records-verify.$$
 
-pyrec_python_id() {  # the :host-ids :python recipe: the version line, python3's bytes, libpython's
-  local x p m=0
-  x=$(type -P python3) || { echo none; return; }
-  { command python3 --version 2>"$TMPDIR/pyrec-id.err" | head -1
-    sha256sum < "$(readlink -f "$x")" | cut -c1-64
-    for p in /usr/lib/libpython3.*.so.1.0; do [ -f "$p" ] && { sha256sum < "$p" | cut -c1-64; m=1; }; done
-    [ $m = 1 ] || echo "missing /usr/lib/libpython3.*.so.1.0"; } | sha256sum | cut -c1-64
+pyrec_python_id() {  # the :host-ids :python recipe: the version line, python3's bytes, libpython's; since queue 637 of the
+  # oracle at its pin (python_pin_id: the pinned tree's, else the host's python3 when at the pin, else none)
+  declare -F python_pin_id >/dev/null || . "$root/bin/lib/repr-python/python-pin.bash"
+  python_pin_id
 }
 
 pyrec_sha16() { sha256sum < "$1" | cut -c1-16; }

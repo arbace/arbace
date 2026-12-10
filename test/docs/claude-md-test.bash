@@ -91,6 +91,10 @@ lacks CLAUDE.md "the live parts wait in"
 lacks CLAUDE.md "The fragments of later batches (haskell,"
 has CLAUDE.md "\`gate-run.bash\`, \`cover.bash\` and since JO1 \`jdk26u.bash\`"
 has CLAUDE.md "\`arbace_embedded_resources\` (si's \`scheme/psyntax/psyntax.pp.ae\`)"
+# queue 637: the oracles CPython 3.14.10 and Chez 10.3.0 at their pins, extracted from pinned apks, never installed
+has CLAUDE.md "\`.tmp/python-3.14.10/root\` with the wrapper"
+has CLAUDE.md "\`.tmp/chez-10.3.0/root\` (\`bin/repr-scheme chez fetch|take|which\`"
+has doc/ALPINE.md "never installed, into \`.tmp/python-3.14.10/root\` and \`.tmp/chez-10.3.0/root\`"
 
 # the negative control (queue 421): each wrong claim below, put into a copy of CLAUDE.md, must fail this test
 if [ -z "${CLAUDE_MD_CONTROL:-}" ]; then
