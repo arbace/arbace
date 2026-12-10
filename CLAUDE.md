@@ -176,6 +176,11 @@ Prior art:
   `ref-cpython314-lib-test*.edn`, reader `:results` with `:py-ref`) and pyi's compiled loop, AOT `bin/pyi check --aot`
   (`check-aot-linux-amd64.edn`, reader `:pyi-aot`), print the `:full` round trip; eval and AOT "no check yet" until Python's amd64
   records night writes them.
+  Its oracle, CPython 3.14.10 (`tools/pydump/PYTHON_VERSION`), at its pin since queue 637 (the user's (b) on report 635, 2026-12-10), never
+  installed: `tools/pydump/python-apks.sha256`'s apk extracted into the main checkout's `.tmp/python-3.14.10/root` with the wrapper
+  `bin/python3` (its libpython by `LD_LIBRARY_PATH`; `bin/repr-python oracle fetch|take|which`, `bin/lib/repr-python/python-pin.bash`
+  over `bin/lib/crops/apk-pin.bash`, the apks in the main checkout's `.tmp/pinned-apks`, dl-cdn then mirror.latigo.net), first on the
+  crop's scripts' PATH and named by `ARBACE_PYTHON` for the host `:python`; a python3 of another build that host absent.
   The assembly rows since AX10 (doc/asm/AMD64-SURVEY.md, "As built: AX10"): read and print `bin/repr-asm`'s round trips, eval and AOT x86i's and a64i's
   runs (`test/asm/*-results-{amd64,arm64}.edn`, classes `test/asm/divergences*.edn`), judged by the tests' own verdicts.
   MLIR's row since ML11 (doc/mlir/ROW.md, write-ahead; doc/mlir/MLIR-SURVEY.md; landed 2026-12-09): read `bin/repr-mlir roundtrip` and
@@ -202,7 +207,11 @@ Prior art:
   and `__has_` answers made by `test/c/target.ae` from `abi.edn` and `dialect.edn`, `bin/repr-c target gen|verify|oracle`),
   with musl 1.2.6's headers from its tarball, assembled into a sysroot by `bin/lib/repr-c/sysroot.bash` (`ARBACE_C_SYSROOT`,
   read by repr/c's preprocessor and tools/ccdump); the default (`ARBACE_C_TARGET=gcc`: gcc's recorded `test/c/host/` and the
-  host's headers, the oracle tier's). C's checks judge each test by its own verdict (the user, 2026-11-07; `test/c/selfref.ae`,
+  host's headers, the oracle tier's; since the user's ruling of 2026-12-10 gcc and g++ 15.2.0 at their pin, never installed:
+  `tools/gcc/gcc-apks.sha256`'s apks extracted into the main checkout's `.tmp/gcc-15.2.0/root`, `bin/repr-c gcc fetch|take|which`,
+  `bin/lib/repr-c/gcc-pin.bash`, the wrappers' `--sysroot` the tree, first on the C and C++ scripts' PATH and named by `ARBACE_GCC`
+  and `ARBACE_GXX` for the hosts `:gcc` and `:cxx`, the pinned clang's sysroot too; the system gcc builds everything else). C's
+  checks judge each test by its own verdict (the user, 2026-11-07; `test/c/selfref.ae`,
   `bin/ci selfref`; `ARBACE_C_JUDGE=gcc`: gcc's runs and records, by hand); no C step runs gcc.
 - `jvm/alliin/`: alliin's decompiler (github.com/arbace/alliin at `6b82f937`, a Vineflower 1.12.0 derivative, inferred:
   `.class` to `.java` and to `.clj` at a self-decompilation fixpoint; doc/classes/CLASSFILE-CROP-SURVEY.md, JVS4 (a)), harvested
@@ -286,8 +295,11 @@ Prior art:
     `bin/repr-go read`, `print`, `roundtrip`, `check`, `test`; `read` reads natively since GP5 (GPS7; doc/go/GO-PARSER-SURVEY.md): Go's go/parser and the dumper, `go/arbace/repr/go/godump` (generated from go/ast's forms, committed), GP1, compiled since GP7 (go/parser, go/scanner, go/ast, go/token and the dumper listed in goi's table; on an executable whose table does not list them, the tools' host until the re-seed that carries GP7, run by goi from the digest and the checkout), the loader `arbace.repr.go.load` with go list's part in `arbace.box.plan`, GP2, raw forms (the decisions that need types left open, GP3; `read --reader native --raw`), goi's checker in its resolve mode answering them as go/types does, its answers written into the native dumps as go/types' annotations by `arbace.repr.go.annotate`, GP4, converted as the helper's dumps are: no helper and no go command; `read --reader helper` (or `REPR_GO_READER=helper`): the helper `tools/godump`, the oracle; `read` writes `OUT.tsv`, the summary in the helper's format, the vendoring tools' and goi's; `read --reader native --trees`: the native dumps alone; `native-check`: each dump read once, E-tree, the raw forms resolved by the final ones, E-ann, E-forms (the `.ae` text of both readers byte for byte in modes `:lines` and `:full`); `native-check --headers`: the loader's headers alone; `syntax-errors`: syntax errors in gc's words, gc's own parser `cmd/compile/internal/syntax` (its renamed copy `go/arbace/repr/go/internal/syntax`, from `tamago/cmd`'s forms) by the driver `go/arbace/repr/go/gcsyntax`, listed in goi's table since GP7, `arbace.repr.go.syntax`, GP6, also the native read's message for a file go/parser rejects; since GPS41 (c) the driver ports gc's noder's pragma handling, its errors among the parse's, and `--decls` adds the declarations' checks of noder's writer; a listed driver of another `Revision` than the checkout's is replaced by the checkout's, interpreted), on the tools' host
     (`REPR_GO_EXE` names another executable); `arbace.repr.haskell` (`arbace/repr/haskell{.ae,/}`),
     Haskell as Haskell forms and back (spec `doc/haskell/SPEC.md`, notes
-    `doc/haskell/HASKELL-NOTES.md`; helper `tools/hsdump` on the host's GHC, pinned by
-    `tools/hsdump/GHC_VERSION`; `bin/repr-haskell read`, `print`, `roundtrip` (`--iface`: GHC's
+    `doc/haskell/HASKELL-NOTES.md`; helper `tools/hsdump` on GHC 9.14.1, pinned by
+    `tools/hsdump/GHC_VERSION`; since the user's ruling of 2026-12-10 at its pin, never installed: `tools/hsdump/ghc-apks.sha256`'s
+    apk extracted into the main checkout's `.tmp/ghc-9.14.1/root`, the apk's own wrappers re-rooted into `.tmp/ghc-9.14.1/bin`
+    (`bin/repr-haskell ghc fetch|take|which`, `bin/lib/repr-haskell/ghc-pin.bash`), first on `bin/repr-haskell`'s and `bin/hsi`'s
+    PATH and named `ARBACE_GHC` for the host `:ghc`, a ghc of another version that host absent; the two scripts run themselves in a mount namespace where the tree is `/usr/lib/ghc-9.14.1`, the records' paths (`ghc_pin_ns`); `bin/repr-haskell read`, `print`, `roundtrip` (`--iface`: GHC's
     interfaces too; `--text`: mode `:full` printed back to the original text, byte for byte;
     `--layout`: printed by Haskell's layout rule, as a person writes it), `test`; corpus GHC
     9.14.1's boot libraries, `test/haskell/corpus-ghc-9.14.1.edn`; the helper's verbs `cpp`, `errors`, `flags`,
@@ -402,6 +414,19 @@ Prior art:
     (`go/arbace/scm` built alone by TamaGo's go, not Arbace's executable) against Chez's and Chibi's recorded runs, the corpora fetched
     by pin into the main checkout's `.tmp/scheme/corpora` (a worktree's and the clean clone's too); `--corpus ID` (`bin/repr-scheme
     check`, `roundtrip`) and `--only LIST` (`bin/si check`, `ecraven`, `mats`) select parts, a partial run judged on what it ran.
+    Since queue 637 Chez 10.3.0 is at its pin, never installed: `tools/schemedump/chez-apks.sha256`'s apk extracted into the main
+    checkout's `.tmp/chez-10.3.0/root` (`bin/repr-scheme chez fetch|take|which`, `bin/lib/repr-scheme/chez-pin.bash`), the `CHEZ`
+    the scripts run and the host `:chez` names, its boot files the tree's; a chez of another version that host absent.
+    Since the user's ruling of 2026-12-10 LLVM, Clang and lld 23.1.5 are at their pin too, never installed: `tools/llvm/llvm-apks.sha256`'s
+    nine apks extracted into the main checkout's `.tmp/llvm-23.1.5/root` with a wrapper a command (`bin/repr-llvm llvm fetch|take|which`,
+    `bin/lib/repr-llvm/llvm-pin.bash`; the tree's libraries by `LD_LIBRARY_PATH`, clang's configuration directory the tree's), the
+    `REPR_LLVM_BIN`, `REPR_ASM_MC`, `REPR_ASM_TBLGEN`, `ARBACE_CLANGXX` and `ARBACE_LLD` the scripts run and the hosts `:llvm`, `:cxx`
+    and `:llvm-mc` name, `clang`, `clang++` and `ld.lld` first on the scripts' PATH; the host's llvm23, clang23 and lld23 follow edge.
+    Since the user's ruling of 2026-12-10 Chibi-Scheme 0.12.0 and the bare-metal RISC-V GCC 16.2.0 with newlib are at their pin too, never installed:
+    `tools/schemedump/chibi-apks.sha256`'s apk extracted into the main checkout's `.tmp/chibi-0.12/root` with a wrapper (`bin/repr-scheme chibi
+    fetch|take|which`, `bin/lib/repr-scheme/chibi-pin.bash`), the `CHIBI` the scripts run and the host `:chibi` names (its identity unchanged);
+    `tools/riscv/gcc-apks.sha256`'s three apks into `.tmp/riscv-none-elf-gcc-16.2.0/root`, relocatable, its `usr/bin` first on `bin/rv64i-torture`'s
+    PATH (`bin/rv64i-torture gcc fetch|take|which`, `bin/lib/rv64i-torture/riscv-gcc-pin.bash`, `ARBACE_RISCV_GCC`); the host's follow edge.
     OCaml's since O8: repr/ocaml against the host's OCaml 5.5.0 (the host `:ocaml`: ocamlc, ocamlopt, compiler-libs,
     the oracle `tools/ocdump` built live) and oi's light driver (`go/arbace/oi` built alone by TamaGo's go) against ocamlc's and
     ocamlopt's recorded runs, the corpora fetched by pin into the checkout's `.tmp/repr-ocaml`; `--corpus ID` (`bin/repr-ocaml
@@ -598,7 +623,11 @@ Prior art:
   TamaGo's Go, Go's module cache: only `bin/gate --full`'s vendoring checks need it). jdk26u's sources and tests by its pin
   (JO1, doc/JDK-OPTIONAL-SURVEY.md): `bin/lib/jdk26u.bash`'s resolver, `$JDK`, else `/root/jdk26u` at the pin, else the tree
   `bin/jdk26u fetch` fetched shallow into the main checkout's `.tmp/jdk26u/COMMIT` and verified by its commit and tree id
-  (`bin/jdk26u check`); the gate exports it as `JDK`. No build
+  (`bin/jdk26u check`); the gate exports it as `JDK`. go-whim's sources (`crefactor/`, `whiml/`, `whimsical/`, which the C, OCaml and Scheme readers
+  read in place) come in by their pin the same way, the checkout at `/root/go-whim` retired from the host (the user, 2026-12-10):
+  `bin/lib/crops/gowhim.bash`'s resolver (`$GOWHIM`, else `../go-whim` at the pin, else the tree `bin/go-whim fetch` fetched shallow into the main
+  checkout's `.tmp/go-whim/COMMIT`, verified by its commit and every pinned tree id; `bin/go-whim path|check|test`; `bin/gate --pins` checks it;
+  in `arbace_crop_paths`' libraries, so out of every key). No build
   uses cgo (`CGO_ENABLED=0` everywhere, 2026-10-16).
 - `Makefile`: a familiar interface for newcomers, nothing more (`make help`): each target runs a
   script of `bin/`, which holds the logic. Keep it in step with `bin/`: when a script's name or
@@ -685,7 +714,8 @@ Prior art:
   (`bin/provenance-check`) compares the provenance files' reader hash with repr/java's; each step's wall and CPU seconds and peak RSS
   (busybox `time -v`) in `.tmp/gate/NAME.mem`, a 5 s memory sampler's `.tmp/gate/mem.tsv`. The
   steps: the Makefile's scripts (`make check-makefile`), no git conflict marker in a tracked file (`bin/markers-check`, queue 559), the seed's pin and places (its hash when cached; GG1), stage 0 built from
-  it (`bin/seed --build --no-aot`, kept by the seed's and Go's pins and its scripts' digest, GTS53 (a); in a linked worktree
+  it (`bin/seed --build --no-aot`, kept by the seed's and Go's pins and its scripts' digest, GTS53 (a); under the heavy lock
+  at its `:mem-gib` only when it builds, `bin/seed --kept` deciding, queue 655; in a linked worktree
   without a current one of its own the main checkout's when its pins are the worktree's, `bin/seed --kept`, hard-linked into
   the worktree's `target/seed`, `bin/seed --link`, GTS83 (a)), the executable and the test build by stage 0 (`bin/arbace-go
   --gate-build`, cached by key in `ARBACE_GATE_EXES/KEY20` (`KEY20` the first 20 characters of `bin/arbace-go --gate-key`; the one function `bin/lib/gate-cache.bash`'s `arbace_gate_cache` computes it for the gate and for the scripts run by hand; `ARBACE_GATE_CACHE` overrides, and a miss replaces only a directory of its own making, built beside it and swapped in under a lock, so a second run waits and then hits), and keyed by a hash of what they are built from,

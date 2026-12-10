@@ -5650,3 +5650,28 @@ light runtime's (jdk/ocaml), the light runner's host (test/ocaml/o2j/host.ae) or
   scalar value, the interpreter's calls and frames; the collector about a quarter of it even with the watcher, its codec maps' live heap):
   the next gains are the interpreter's own (frames, value-then arrays: o2j's code generation, which this round left unchanged), as are
   ast-invariants' (method frames 23% of its CPU with the watcher).
+
+## As built: the host OCaml at its pin (2026-12-10, branch `ocaml-pin-1210`, from mac/next `944812312`)
+
+The user's ruling after queue 637 (Python and Chez, "the apks pinned by SHA-256, extracted into `.tmp`, never installed"): OCaml 5.5.0 the
+same way. An `apk upgrade` of 2026-11-27 had moved the host's `ocaml5`, `ocaml5-runtime` and `ocaml5-compiler-libs` to 5.5.2, so `bin/repr-ocaml
+ocdump-build` refused ("ocamlopt is 5.5.2 ... pins 5.5.0") and the oracle tier's `ocaml-dumps` and `ocaml-oracle` could not run; the
+crop's other steps are native and never needed OCaml.
+
+- The pin: `tools/ocdump/ocaml-apks.sha256` (the three 5.5.0-r0 apks per architecture, from mirror.latigo.net, dl-cdn having dropped
+  them; `apk verify` OK, aarch64's with `--keys-dir /usr/share/apk/keys/aarch64`), in the store `.tmp/pinned-apks/ARCH/` of
+  `bin/lib/crops/apk-pin.bash`; `bin/lib/repr-ocaml/ocaml-pin.bash`, `bin/repr-ocaml ocaml fetch|take|which`; the tree
+  `.tmp/ocaml-5.5.0/root` and `bin/`, a wrapper for each of its commands that sets `OCAMLLIB` to the tree's `usr/lib/ocaml`.
+- Why wrappers and `OCAMLLIB`: `ocamlc.opt` and `ocamlopt.opt` are native and read their library from `OCAMLLIB` (compiled in as
+  `/usr/lib/ocaml`); a tool built on the tree's compiler-libs (ocdump) finds the standard library the same way, so `bin/repr-ocaml` exports it
+  (without it ocdump read the compiled-in path and failed with "Unbound module Stdlib" once that directory was hidden); `ocamlrun` also
+  reads `/usr/lib/ocaml/ld.conf` when there is one, and the `ocaml` toplevel's `#!/usr/bin/ocamlrun-a104` line is replaced by a run
+  through the tree's `ocamlrun`. `ocamlopt` still calls the host's `gcc` and `as`.
+- Wired: `bin/repr-ocaml` and `bin/oi` put the wrappers first on PATH; `bin/gate` names the host `:ocaml`'s recipe by
+  `ARBACE_OCAMLC`, `ARBACE_OCAMLOPT`, their `_BIN` executables and `ARBACE_OCAML_LIB` (test/gate/steps.edn), the tree's, else the PATH's when both
+  compilers print 5.5.0, else a name no command has (the host absent: no key, no run); `:ocaml`'s identity is the same recipe over the same
+  bytes (`ocaml_pin_id`; `bin/repr-ocaml ocaml which`).
+- Proved: `ocamlcommon.cmxa`'s SHA-256 equals `test/ocaml/corpora.edn`'s `:host` entry; ocdump built, `samples`, `dumps samples`,
+  `roundtrip --reader helper --cmi samples`, `corpus check --host` and `ocamllex-check --host` pass with `/usr/lib/ocaml` and `/usr/bin/ocaml*`
+  hidden by a private mount namespace (the system's OCaml in effect removed), and strace of an ocdump build shows no read under
+  `/usr/lib/ocaml` or `/usr/bin/ocaml*`.

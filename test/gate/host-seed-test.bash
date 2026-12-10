@@ -1,6 +1,9 @@
 #!/bin/bash
 # bin/lib/host.bash reads the seed through ARBACE_SEED_GO, as bin/seed does (GTS120), and by its pin alone (GG1).
 # Usage: test/gate/host-seed-test.bash
+# Also (queue 655): bin/gate's stage0 pre-step under the heavy lock only when it builds (bin/gate's stage0-heavy block run on a
+# fabricated stage 0, kept and not, a fake heavy command that notes itself, a fake build; no real build), its :mem-gib bin/gate's
+# stage0_mem_gib, test/gate/steps.edn's.
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}
@@ -16,6 +19,60 @@ bad() { echo "FAIL $*"; fail=1; }
 mkdir -p "$T/bin/lib"; cp "$here"/bin/lib/*.bash "$T/bin/lib/"
 r=$T
 a=$(root=$T bash -c '. "$root/bin/lib/host.bash"; arbace_host_arch') # the host's architecture, as host.bash names it
+# 12. (queue 655) bin/gate's stage0 pre-step takes the heavy lock only when it builds: bin/gate's block between its
+# "stage0-heavy" markers run in a fake root (bin/seed, its library and a fabricated seed and pin: bin/seed --kept answers),
+# its stage0 command a fake build that notes its environment, GATE_HEAVY_CMD a fake lock that notes itself and HEAVY_MEM_GIB
+s=$TMPDIR/host-seed-test-s0
+rm -rf "$s"; git init -q "$s" || { echo "FAIL git init $s"; exit 1; }
+mkdir -p "$s/bin/lib" "$s/seed"; cp "$here"/bin/lib/*.bash "$s/bin/lib/"; cp "$here/bin/seed" "$s/bin/"
+echo fake-seed > "$s/seed/arbace-seed-go.tar.xz"
+(cd "$s/seed" && sha256sum arbace-seed-go.tar.xz > arbace-seed-go.tar.xz.sha256)
+cp "$here/seed/goroot.sha256" "$s/seed/"
+printf '#!/bin/bash\necho "lock HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-}" >> "%s"\nexec "$@"\n' "$s/lock.log" > "$s/fakelock"; chmod +x "$s/fakelock"
+sed -n '/^# --- stage0-heavy begin/,/^# --- stage0-heavy end/p' "$here/bin/gate" > "$s/block.bash"
+s0run() {  # s0run CASE [VAR=VALUE...]: the block once, its log in $s/CASE.log, the fake build's environment in $s/logs-CASE/stage0.log
+  local c=$1; shift
+  : > "$s/lock.log"
+  ( for v in $(compgen -e); do case $v in GATE_*|HEAVY_*|ARBACE_HEAVY_*|ARBACE_SEED_*) unset "$v" ;; esac; done
+    unset audit_all audit_step step_lane
+    root=$s logs=$s/logs-$c start=$(date +%s) status=0; mkdir -p "$logs"; : > "$logs/mem.tsv"
+    GATE_HEAVY_CMD=$s/fakelock
+    for kv in "$@"; do export "${kv?}"; done
+    . "$here/bin/lib/gate-run.bash"
+    stage0_cmd=(bash -c 'echo "bin/seed: stage 0 kept: fake held=${ARBACE_HEAVY_HELD:-} mem=${GATE_STEP_MEM_GIB:-}"')
+    . "$s/block.bash"
+  ) > "$s/$c.log" 2>&1
+  cp "$s/lock.log" "$s/$c.lock"
+}
+# not kept (no executable): the lock, at 32 GiB, ARBACE_HEAVY_HELD=1 and the admission inside
+s0run build
+if [ "$(cat "$s/build.lock")" = "lock HEAVY_MEM_GIB=32" ] && grep -q 'held=1 mem=32' "$s/logs-build/stage0.log" \
+   && grep -q 'stage0 builds (bin/seed: .*has no .*/arbace): under the heavy lock' "$s/build.log"; then
+  ok "stage0 to build: under GATE_HEAVY_CMD, HEAVY_MEM_GIB 32, ARBACE_HEAVY_HELD=1 inside"
+else bad "stage0 to build: lock [$(cat "$s/build.lock")], $(cat "$s/build.log" "$s/logs-build/stage0.log" 2>&1 | tr '\n' ' ')"; fi
+# kept (the executable, the seed's digest and the pins line bin/seed --kept names): no lock, nothing held
+mkdir -p "$s/target/seed/$a"; printf '#!/bin/bash\n' > "$s/target/seed/$a/arbace"; chmod +x "$s/target/seed/$a/arbace"
+cut -d' ' -f1 "$s/seed/arbace-seed-go.tar.xz.sha256" > "$s/target/seed/seed.sha256"
+"$s/bin/seed" --kept "$s/target/seed" | sed -n 's/.*built from other pins (none; here: \(.*\))$/\1/p' > "$s/target/seed/pins"
+"$s/bin/seed" --kept "$s/target/seed" > "$s/kept.txt" 2>&1 || bad "the fabricated stage 0 is not kept: $(cat "$s/kept.txt")"
+s0run kept
+if [ ! -s "$s/kept.lock" ] && grep -q 'held= mem=$' "$s/logs-kept/stage0.log" && ! grep -q 'stage0 builds' "$s/kept.log"; then
+  ok "stage0 kept: no lock, nothing held"
+else bad "stage0 kept: lock [$(cat "$s/kept.lock")], $(cat "$s/kept.log" "$s/logs-kept/stage0.log" 2>&1 | tr '\n' ' ')"; fi
+# kept, but ARBACE_SEED_FORCE=1 (bin/seed --build builds then): the lock
+s0run force ARBACE_SEED_FORCE=1
+[ "$(cat "$s/force.lock")" = "lock HEAVY_MEM_GIB=32" ] && grep -q 'held=1 mem=32' "$s/logs-force/stage0.log" \
+  && ok "stage0 kept but ARBACE_SEED_FORCE=1: under the lock" || bad "ARBACE_SEED_FORCE=1: lock [$(cat "$s/force.lock")], $(cat "$s/force.log")"
+# to build under GATE_HEAVY_CMD=env (the caller holds the lock; --concurrent's lanes): no lock taken again, held inside
+rm -f "$s/target/seed/$a/arbace"
+s0run held GATE_HEAVY_CMD=env
+grep -q 'held=1 mem=32' "$s/logs-held/stage0.log" && [ ! -s "$s/held.lock" ] \
+  && ok "stage0 to build under GATE_HEAVY_CMD=env: no lock taken, ARBACE_HEAVY_HELD=1" || bad "GATE_HEAVY_CMD=env: lock [$(cat "$s/held.lock")], $(cat "$s/held.log" "$s/logs-held/stage0.log" 2>&1 | tr '\n' ' ')"
+# bin/gate's stage0_mem_gib is test/gate/steps.edn's stage0 :mem-gib (and stage0 is :heavy true there)
+m_gate=$(sed -n 's/^stage0_mem_gib=\([0-9]*\)$/\1/p' "$here/bin/gate")
+m_tab=$(awk '/\{:name stage0 / {f = 1} f && /\{:name / && !/\{:name stage0 / {exit} f' "$here/test/gate/steps.edn" | sed -n 's/.*:heavy true :mem-gib \([0-9]*\).*/\1/p')
+[ -n "$m_gate" ] && [ "$m_gate" = "$m_tab" ] && ok "bin/gate's stage0_mem_gib $m_gate is steps.edn's stage0 :heavy true :mem-gib" \
+  || bad "bin/gate's stage0_mem_gib '${m_gate}', steps.edn's stage0 :mem-gib '${m_tab}'"
 # 10. the host reads bin/seed's variable, ARBACE_SEED_GO (relative to the checkout like bin/seed's)
 mkdir -p "$r/target/seed/$a"; printf '#!/bin/bash\n' > "$r/target/seed/$a/arbace"; chmod +x "$r/target/seed/$a/arbace"
 echo abc > "$r/target/seed/seed.sha256"; : > "$r/alt.tar.xz"; echo "abc  alt.tar.xz" > "$r/alt.tar.xz.sha256"

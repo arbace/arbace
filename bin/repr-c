@@ -14,11 +14,15 @@
 #   bin/repr-c host pack       ORS9 (a): the installed headers packed as c-headers-gcc15 (test/c/records/; bin/lib/repr-c/
 #                              sysroot.bash): gcc's include directory, musl-dev's and fortify-headers' /usr/include and the
 #                              headers test/c/host/headers.sha256 names, by hand on the host with gcc (bin/oracle-records)
+#   bin/repr-c gcc fetch|take|which  gcc 15.2.0 at its pin (the user's ruling of 2026-12-10; bin/lib/repr-c/gcc-pin.bash): the apks of
+#                              tools/gcc/gcc-apks.sha256 fetched into the main checkout's .tmp/pinned-apks (fetch, once, in the
+#                              main checkout), extracted into its .tmp/gcc-15.2.0/root with wrappers (take), or the oracle named
+#                              (which); the verbs that run gcc (host, roundtrip's gcc levels, ...) run the tree's when it is taken
 #   bin/repr-c host verify-pack  the host's headers against the pack (another gcc reported, not failed: ORS6 (a))
 #   bin/repr-c ccdump-build [--upstream]
 #                              build tools/ccdump into .tmp/repr-c/ccdump/ (--upstream: against
 #                              modernc.org/cc/v4 v4.29.7, .tmp/repr-c/ccdump-upstream/): a generated
-#                              go.work using tools/ccdump and $GOWHIM/crefactor (default ../go-whim,
+#                              go.work using tools/ccdump and $GOWHIM/crefactor (go-whim by its pin, bin/go-whim,
 #                              checked at test/c/corpora.edn's commit and tree, no local change), cc's
 #                              package given tools/ccdump/overlay/export.go by -overlay, the
 #                              dependencies from Go's module cache (GOPROXY=off), TamaGo's go, no cgo
@@ -85,22 +89,25 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
+# the user's ruling of 2026-12-10: gcc 15.2.0 at its pin (the tree bin/repr-c gcc take extracts, first on PATH; else the host's)
+. "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_path
 . "$root/bin/lib/tools.bash"
 # the oracles' packs (doc/ORACLE-RECORDS-SURVEY.md, ORS9 (a)): under ARBACE_C_TARGET=gcc the installed headers are the pack
 # c-headers-gcc15 (bin/lib/repr-c/sysroot.bash's c_gcc_sysroot; ARBACE_C_SYSROOT=/ the host's own)
 . "$root/test/oracle-records/oracle.bash"
 
-# gcc's include directory, asked only by the verbs that run gcc (host record, host check, host pack and verify-pack: ORS14 (a))
+# gcc's include directory, asked only by the verbs that run gcc (host record, host check, host pack and verify-pack: ORS14 (a)):
+# the pinned tree's own path (gcc -isystem's), recorded and compared as the host's /usr one (gcc_pin_unroot)
 gcc_include() { echo "${REPR_C_GCC_INCLUDE:-$(gcc -print-file-name=include 2>"$TMPDIR/repr-c-gcc.err" || true)}"; }
 # the target (c/README.md): Arbace's c/target and sysroot by default, gcc's test/c/host under ARBACE_C_TARGET=gcc
 . "$root/bin/lib/repr-c/sysroot.bash"
-case "${1:-}" in host|target|gcc-tests|ccdump-build|corpus-dedup|"") ;; *) c_sysroot || exit 1 ;; esac
+case "${1:-}" in host|target|gcc|gcc-tests|ccdump-build|corpus-dedup|"") ;; *) c_sysroot || exit 1 ;; esac
 EPOCH=1793145600 # 2026-10-28 00:00:00 UTC (CS43 (a))
 host_dir=$root/test/c/host
-gowhim=${GOWHIM:-$(cd "$root/.." && pwd)/go-whim}
+. "$root/bin/lib/crops/gowhim.bash" # go-whim by its pin (bin/go-whim; GOWHIM first)
+gowhim=$(gowhim_dir)
 # the main checkout: a worktree's (.tmp/worktrees/NAME) or the clean run's clone's (.tmp/gate-clean/SHA, also of a worktree), else this one (queue 150)
 cmain=${root%%/.tmp/gate-clean/*}; cmain=${cmain%%/.tmp/worktrees/*}
-case $root in */.tmp/worktrees/*|*/.tmp/gate-clean/*) [ -n "${GOWHIM:-}" ] || gowhim=$(cd "$cmain/.." && pwd)/go-whim ;; esac
 
 gcc_std() { if [ "$1" = c94 ]; then echo iso9899:199409; else echo "$1"; fi; }
 
@@ -184,14 +191,14 @@ host_record() {
     } | sed 's/"\([A-Z][a-z]*\) \([0-9]\) /"\1  \2 /' >> "$host_dir/predefined/$s.h"
   done
   echo | LC_ALL=C gcc -std=c23 -isystem "$gi" -v -E - 2>&1 >"$TMPDIR/repr-c-v.out" \
-    | sed -n '/#include <...> search starts here:/,/End of search list/p' | sed '1d;$d; s/^ //' > "$host_dir/search.txt"
+    | sed -n '/#include <...> search starts here:/,/End of search list/p' | sed '1d;$d; s/^ //' | gcc_pin_unroot > "$host_dir/search.txt"
   # the names the __has_ operators are asked: those the corpora and the headers spell, and those a
   # check's run found missing
   local roots=() r
   roots+=("$(GOFLAGS= /root/tamago-go/bin/go env GOMODCACHE)/modernc.org/ccorpus2@v1.6.0/assets")
   [ -d "$root/.tmp/repr-c/gcc-15.2.0" ] && roots+=("$root/.tmp/repr-c/gcc-15.2.0/gcc/testsuite")
   [ -d "$gowhim/crefactor/c23conf/testdata" ] && roots+=("$gowhim/crefactor/c23conf/testdata")
-  while read -r r; do roots+=("$r"); done < "$host_dir/search.txt"
+  while read -r r; do roots+=("${ARBACE_GCC_ROOT:-}$r"); done < "$host_dir/search.txt"
   { grep -rhoE '__has_(c_attribute|attribute|builtin|feature|extension|cpp_attribute)[[:space:]]*\([[:space:]]*[A-Za-z_][A-Za-z_0-9]*([[:space:]]*::[[:space:]]*[A-Za-z_][A-Za-z_0-9]*)?' \
       --include='*.[ch]' "${roots[@]}" 2>"$TMPDIR/repr-c-grep.err" || true
     cat "$root"/.tmp/repr-c-check/*/missing.tsv 2>"$TMPDIR/repr-c-grep.err" | awk -F'\t' '{print $1 "(" $2}' || true
@@ -207,7 +214,7 @@ host_record() {
 ;; include directory first, CS32 (a)), has.tsv (operator, name, gcc -std=gnu23's answer),
 ;; headers.sha256 (the headers the token check read, bin/repr-c host check). Read with the Clojure reader.
 {:cc "$(gcc --version | head -1)"
- :gcc-include "$gi"
+ :gcc-include "$(printf '%s\n' "$gi" | gcc_pin_unroot)"
  :epoch $EPOCH
  :source-date "$(TZ=UTC date -d @$EPOCH '+%Y-%m-%d %H:%M:%S UTC')"
  :has-std "gnu23"}
@@ -228,7 +235,7 @@ host_check() {
     grep -v '^#define __\(DATE\|TIME\|TIMESTAMP\)__ ' "$f" | cmp -s - "$TMPDIR/repr-c-pre.h" \
       || { echo "host check: $s's predefined macros differ"; bad=1; }
   done
-  [ ! -f "$host_dir/headers.sha256" ] || sha256sum --quiet -c "$host_dir/headers.sha256" || bad=1
+  [ ! -f "$host_dir/headers.sha256" ] || gcc_pin_headers "$host_dir/headers.sha256" | sha256sum --quiet -c - || bad=1
   [ $bad = 0 ] && echo "host check: the recorded answers stand"
   return $bad
 }
@@ -241,13 +248,13 @@ headers_pin=$root/test/c/records/c-headers-gcc15.sha256
 host_pack() {
   local gi; gi=$(gcc_include); local st=$TMPDIR/repr-c-hpack.$$ ids=$TMPDIR/repr-c-hpack.ids f
   [ -d "$gi" ] || { echo "host pack: no gcc include directory ($gi)" >&2; return 1; }
-  [ "$gi" = "$(sed -n 's/^ *:gcc-include "\(.*\)".*/\1/p' "$host_dir/host.edn")" ] || { echo "host pack: gcc's include directory $gi is not test/c/host/host.edn's" >&2; return 1; }
+  [ "$(printf '%s\n' "$gi" | gcc_pin_unroot)" = "$(sed -n 's/^ *:gcc-include "\(.*\)".*/\1/p' "$host_dir/host.edn")" ] || { echo "host pack: gcc's include directory $gi is not test/c/host/host.edn's" >&2; return 1; }
   host_check > "$TMPDIR/repr-c-hpack.check" 2>&1 || { echo "host pack: the host is not test/c/host/'s (bin/repr-c host check):" >&2; head -5 "$TMPDIR/repr-c-hpack.check" >&2; return 1; }
-  { find "$gi" -type f
+  { find "$gi" -type f | gcc_pin_unroot
     apk info -L musl-dev fortify-headers 2>"$TMPDIR/repr-c-apk.err" | grep '^usr/include/' | sed 's#^#/#'
-    awk '{print $2}' "$host_dir/headers.sha256"; } | while read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done | LC_ALL=C sort -u > "$ids.paths"
+    awk '{print $2}' "$host_dir/headers.sha256"; } | while read -r f; do [ -f "${ARBACE_GCC_ROOT:-}$f" ] && printf '%s\n' "$f"; done | LC_ALL=C sort -u > "$ids.paths"
   rm -rf "$st"; mkdir -p "$st/c-headers-gcc15"
-  while read -r f; do mkdir -p "$st/c-headers-gcc15$(dirname "$f")"; cp "$f" "$st/c-headers-gcc15$f"; done < "$ids.paths"
+  while read -r f; do mkdir -p "$st/c-headers-gcc15$(dirname "$f")"; cp "${ARBACE_GCC_ROOT:-}$f" "$st/c-headers-gcc15$f"; done < "$ids.paths"
   awk 'NF' "$host_dir/search.txt" > "$st/c-headers-gcc15/roots.txt"
   { awk '{print $0 "\ttree"}' "$ids.paths"; printf 'roots.txt\ttree\n'; } > "$ids"
   oracle_make "$headers_pin" "$st" "$ids" "bin/repr-c host pack" gcc || return 1
@@ -266,7 +273,7 @@ host_verify_pack() {  # the live tree against the pack (ORS6 (a): another gcc re
   man=$(oracle_manifest "$headers_pin")
   while IFS=$'\t' read -r id _ want _; do
     case $id in '#'*|''|roots.txt) continue ;; esac
-    n=$((n + 1)); got=$(sha256sum < "$id" 2>"$TMPDIR/repr-c-vp.err" | cut -c1-64)
+    n=$((n + 1)); got=$(sha256sum < "${ARBACE_GCC_ROOT:-}$id" 2>"$TMPDIR/repr-c-vp.err" | cut -c1-64)
     [ "$got" = "$want" ] || { d=$((d + 1)); [ $d -le 5 ] && echo "verify: $id: ${got:-missing} here, $want in the pack"; }
   done < "$man"
   [ "$(awk -F'\t' '$1 == "roots.txt" {print $3}' "$man")" = "$(awk 'NF' "$host_dir/search.txt" | sha256sum | cut -c1-64)" ] || { echo "verify: roots.txt is not search.txt's directories"; d=$((d + 1)); }
@@ -283,6 +290,13 @@ case $cmd in
           verify-pack) . "$root/test/oracle-records/oracle.bash"; host_verify_pack ;;
           *) echo "host: record, check, pack or verify-pack" >&2; exit 2 ;;
         esac ;;
+  gcc) case ${1:-} in # the user's ruling of 2026-12-10: gcc 15.2.0's tree at its pin (bin/lib/repr-c/gcc-pin.bash)
+         fetch) gcc_pin_fetch ;;
+         take) gcc_pin_take ;;
+         which) gcc_pin_env; echo "gcc $ARBACE_GCC"; echo "g++ $ARBACE_GXX"; echo "root ${ARBACE_GCC_ROOT:-none: the host gcc}"
+                gcc_pin_have || { echo "gcc pin: $(gcc_pin_why)" >&2; exit 1; } ;;
+         *) echo "repr-c gcc: fetch, take or which" >&2; exit 2 ;;
+       esac ;;
   target) # Arbace's own target description (c/README.md): gen writes c/target's predefined macros and __has_ answers from
           # abi.edn, dialect.edn and probes.tsv; verify checks the committed files are what gen makes; oracle compares them
           # with gcc 15.2's recorded answers (test/c/host/, the oracle tier's, by hand at a tag)

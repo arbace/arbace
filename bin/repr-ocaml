@@ -4,6 +4,12 @@
 # O2 adds the converter and the printer (arbace.repr.ocaml{,.convert,.print,.doc}, evaluated on stage 0 from
 # the checkout, not embedded), read, print and the round trip:
 #
+#   bin/repr-ocaml ocaml fetch|take|which   the user's ruling after queue 637 (2026-12-10): OCaml 5.5.0 at its pin, never installed:
+#                                 tools/ocdump/ocaml-apks.sha256's three apks into the main checkout's .tmp/pinned-apks (fetch: from
+#                                 the mirrors, by SHA-256, the main checkout only) and extracted into its .tmp/ocaml-5.5.0/root (take:
+#                                 the digests checked first); the tree's wrappers are first on PATH here, whatever the system's OCaml
+#                                 (which: the ocamlc and ocamlopt, their versions, the library, :ocaml's identity;
+#                                 bin/lib/repr-ocaml/ocaml-pin.bash)
 #   bin/repr-ocaml ocdump-build   build tools/ocdump/ocdump.ml into .tmp/ocdump/ocdump with the host's ocamlopt
 #                                 against compiler-libs (-I +compiler-libs ocamlcommon.cmxa; no ocamlfind, no
 #                                 dune); rebuilt when the source, the pin or compiler-libs' library change
@@ -129,6 +135,11 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/crops/take.bash"
+. "$root/bin/lib/crops/gowhim.bash" # go-whim by its pin (bin/go-whim; GOWHIM first)
+# the user's ruling after queue 637 (2026-12-10): OCaml 5.5.0 at its pin, the tree `bin/repr-ocaml ocaml take` extracts first on PATH
+# when it is taken (ocamlc, ocamlopt, ocamllex, ocamlrun, ocaml: wrappers setting OCAMLLIB; bin/lib/repr-ocaml/ocaml-pin.bash), else
+# the host's, which the version checks below hold to tools/ocdump/OCAML_VERSION
+. "$root/bin/lib/repr-ocaml/ocaml-pin.bash"; ocaml_pin_path
 # the caller's directory: the generators (ocamllex, ocamlyacc) read and write FILE relative to it, as the host's tools do (their line
 # directives name FILE as given: OC197 (a)'s and OC194 (a)'s runs in a test's directory)
 caller_dir=$PWD
@@ -205,7 +216,7 @@ cmd_ocdump_build() {
   local want have key
   want=$(pin_version); have=$(ocamlopt -version)
   if [ "$want" != "$have" ]; then
-    echo "repr-ocaml: ocamlopt is $have, tools/ocdump/OCAML_VERSION pins $want" >&2; return 1
+    echo "repr-ocaml: ocamlopt is $have, tools/ocdump/OCAML_VERSION pins $want ($(ocaml_pin_why))" >&2; return 1
   fi
   if [ ! -f "$(ocamlopt -where)/compiler-libs/ocamlcommon.cmxa" ]; then
     echo "repr-ocaml: compiler-libs is not installed (apk add ocaml5-compiler-libs, doc/ALPINE.md)" >&2; return 1
@@ -290,7 +301,7 @@ cmd_corpus_count_or_check() {
   while read -r id f ml mli l pin paths; do
     case $pin in
       :ocaml-5.5.0) base=$TOP ;;
-      :go-whim) base=$(edn :pins :go-whim :root) ;;
+      :go-whim) base=$(gowhim_dir) ;;
       :root) base=$root/test/ocaml/samples; paths=. ;;
       :opam-*) base=$root/.tmp/repr-ocaml/opam ;;
       *) echo "unknown pin $pin" >&2; return 1 ;;
@@ -305,7 +316,7 @@ cmd_corpus_count_or_check() {
   done < <(corpus_rows)
   if [ "$mode" = check ]; then
     local sha got_tree gw
-    gw=$(edn :pins :go-whim :root)
+    gw=$(gowhim_dir)
     [ "$(git -C "$gw" rev-parse HEAD)" = "$(edn :pins :go-whim :commit)" ] || { echo "  go-whim's commit moved" >&2; bad=1; }
     [ "$(git -C "$gw" rev-parse HEAD:whiml)" = "$(edn :pins :go-whim :tree)" ] || { echo "  go-whim's whiml tree moved" >&2; bad=1; }
     [ -z "$(git -C "$gw" status --porcelain whiml)" ] || { echo "  go-whim's whiml has local changes" >&2; bad=1; }
@@ -446,7 +457,7 @@ corpus_list() {
     [ "$cid" = "$id" ] || continue
     case $pin in
       :ocaml-5.5.0) base=$TOP ;;
-      :go-whim) base=$(edn :pins :go-whim :root); paths=whiml ;;
+      :go-whim) base=$(gowhim_dir); paths=whiml ;;
       :root) base=$root/test/ocaml/samples; paths=. ;;
       :opam-*) base=$root/.tmp/repr-ocaml/opam ;;
     esac
@@ -1223,6 +1234,16 @@ case "${1:-}" in
   dumps) shift; cmd_dumps "types lambda" "$@" ;;
   check) cmd_roundtrip && cmd_roundtrip --spec ;;
   ocdump-build) cmd_ocdump_build ;;
+  ocaml)
+    case "${2:-}" in
+      fetch) ocaml_pin_fetch ;;
+      take) ocaml_pin_take ;;
+      which) # the OCaml bin/gate would name (ocaml_pin_env afresh), its versions, library and :ocaml's identity
+        ( unset ARBACE_OCAMLC ARBACE_OCAMLOPT ARBACE_OCAMLC_BIN ARBACE_OCAMLOPT_BIN ARBACE_OCAML_LIB; ocaml_pin_env
+          if ocaml_pin_have; then echo "ocaml: $ARBACE_OCAMLC ($("$ARBACE_OCAMLC" -version 2>&1 | head -1)), $ARBACE_OCAMLOPT ($("$ARBACE_OCAMLOPT" -version 2>&1 | head -1)), library $("$ARBACE_OCAMLC" -where), :ocaml $(ocaml_pin_id)"
+          else echo "ocaml: none at the pin ($(ocaml_pin_why))"; exit 1; fi ) ;;
+      *) echo "usage: bin/repr-ocaml ocaml fetch|take|which" >&2; exit 2 ;;
+    esac ;;
   dump) shift
     if reader_opt "$@"; then shift 2; fi
     if [ "$READER" = native ]; then rt_arbace_ns arbace.repr.ocaml.native dump "$@"; else cmd_dump "$@"; fi ;;

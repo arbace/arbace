@@ -723,6 +723,18 @@ levels or a run not compiled is `"m2g: ..."`, classed by `test/mlir/divergences-
 `test/mlir/eval-aot-results.edn` (`[ID RESULT REASON DIGEST]`); `--only LIST` and `--essential` judge their rows against the
 record.
 
+**A digest per architecture** (2026-12-10). A NaN an invalid operation makes is the target's default NaN, its sign the hardware's:
+x86's has the sign bit set and prints `-nan`, arm64's has not and prints `nan`, in mliri's runs as in MLIR's own on each target
+(Complex/CPU/correctness.mlir's complex.pow test checks `nan` alone: "Ignoring the sign of nan as that can't be tested in platform
+agnostic manner", llvm-project issue 58531). Its run #1 printed `nan nan` for complex.pow((0,0), (-1,0)) on arm64 (digest
+`ae0728ad7b54874b`, the record's, made on the Mac VM) and `-nan -nan` on amd64 (`863c5ffc9f31626a`, the essential gate's night of
+2026-12-09 on main's host; the arm64 output with those two lines signed digests to it), the rest equal. Not fusion: the program built
+with every fused multiply-add off (`-gcflags=all=-d=fmahash=n`, 1,755 sites) printed the same on arm64. The hardware's NaN is the
+target's behaviour, which an interpreter of the target's semantics keeps (masking the sign would hide a sign the other NaNs print
+faithfully: sparse_sign's `-nan`), so such a row's DIGEST is a map of each architecture's digest, `{:amd64 D :arm64 D}`, the judge
+comparing the entry of the architecture the programs were built for (`MLIRI_AOT_ARCH`, `go env GOARCH`, set by
+`bin/lib/repr-mlir/aot.bash`) and `--record` setting that entry alone. One row holds one: correctness.mlir#1.
+
 **The subset** (DECISION 633-N6 (d)). The whole set is run by hand (`bin/repr-mlir eval --aot`) and recorded; the essential subset
 `test/mlir/eval-aot-essential.txt` (`--essential`, `make mlir-eval-aot-essential`) is fixed by a rule: every file a control of eval
 or of m2g names (subject or other), then for each family (a file's directory) its files in the list's order until it has at least

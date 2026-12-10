@@ -1072,10 +1072,23 @@
 ;; ran compiled and its verdict and stdout are eval's (the interpreter's run beside it), else :fail with REASON (\"as eval: \" and
 ;; eval's reason when eval's run fails the same way, \"m2g: ...\" when the levels differ or the run is not compiled); DIGEST the
 ;; first 16 hex digits of its stdout's SHA-256, the sources' directory written as @MLIR_TEST@ (queue 633, N8: no host path in a
-;; record, a runtime verification's location among them); OPS the ops the run executed (its steps), COUNTS the first 16 hex digits of the
-;; SHA-256 of its count of each op name (MLIRI_AOT_STATS's `count NAME N` lines; queue 633, N7: the two levels' counts equal for
-;; every run, else :fail); :unread and :no-runs rows as eval's. Read with the Clojure reader.
+;; record, a runtime verification's location among them), or, for a run whose stdout prints a NaN the hardware made, a map of each
+;; architecture's digest {:amd64 D :arm64 D} (a NaN an invalid operation makes is the target's default NaN: x86's has its sign bit
+;; set, printed -nan, arm64's not, printed nan, as MLIR's own runs print them on each target), judged by the entry of the
+;; architecture the programs were built for (MLIRI_AOT_ARCH, go env GOARCH), --record setting that entry alone; OPS the ops the run
+;; executed (its steps), COUNTS the first 16 hex digits of the SHA-256 of its count of each op name (MLIRI_AOT_STATS's `count NAME N`
+;; lines; queue 633, N7: the two levels' counts equal for every run, else :fail); :unread and :no-runs rows as eval's. Read with the
+;; Clojure reader.
 ")
+
+(defn- arch-row
+  "ROW (this run's, its digest a string) as the record keeps it beside OLD (the recorded row of its id): when OLD's digest is a map of
+  the architectures' digests, the map with ARCH's entry set to ROW's digest (the other architectures' kept), else ROW."
+  [row old ^String arch]
+  (let [d (when (and old (> (count old) 3)) (nth old 3))]
+    (if (and (map? d) arch (> (count row) 3) (string? (nth row 3)))
+      (assoc row 3 (into (sorted-map) (assoc d (keyword arch) (nth row 3))))
+      row)))
 
 (defn- digest16 ^String [^String s] (subs (sha256 s) 0 16))
 
@@ -1231,13 +1244,16 @@
     (doseq [r (take 200 unclassed)] (println (str "  UNCLASSED " (pr-str r))))
     (doseq [[id v why] cres] (println (str "  control " id ": " (name v) " (" why ")")))
     (let [cok (every? #(#{:ok :left} (second %)) cres)
+          arch (System/getenv "MLIRI_AOT_ARCH")
+          old (when (.exists (File. ^String results)) (read-string (slurp results)))
+          om (into {} (map (fn [r] [(first r) r]) old))
+          ;; a row whose recorded digest is per architecture: this run's digest as the entry of the architecture it ran on
+          rows (mapv #(arch-row % (om (first %)) arch) rows)
           same (if (= record "record")
                  (do (spit results (rows-text aot-results-header rows))
                      (println (str "mliri eval --aot: recorded " results))
                      true)
-                 (let [old (when (.exists (File. ^String results)) (read-string (slurp results)))
-                       om (into {} (map (fn [r] [(first r) r]) old))
-                       nm (into {} (map (fn [r] [(first r) r]) rows))
+                 (let [nm (into {} (map (fn [r] [(first r) r]) rows))
                        diffs (vec (concat (for [[id v] nm :when (not= v (om id))] (str "  " id ": " (pr-str (om id)) " -> " (pr-str v)))
                                           (when-not (= record "partial")
                                             (for [[id v] om :when (not (contains? nm id))] (str "  " id ": " (pr-str v) " -> (absent)")))))]
