@@ -207,7 +207,9 @@ their tests are rejected or read as they fall, and not judged.
   files as scripts; a positive file passes when it reads and round trips; a `negative: {phase: parse}` file passes when it is rejected
   with its `type`. A `_FIXTURE.js` (a module a test imports, or a script one loads) and QuickJS's and Arbace's own files are read in
   either goal: the first that reads (a fixture's module, then script; the others' script, then module, as QuickJS's `JS_DetectModule`
-  takes a file with `import` or `export` as a module) must round trip, and one that reads in neither fails unless known. A file whose
+  takes a file with `import` or `export` as a module) must round trip, and one that reads in neither fails unless known. Arbace's own
+  cases (`test/js/own/*.js`, the corpus `arbace-own`'s kind `case`) carry test262's front matter and are planned as its tests are (a
+  `using` declaration in a block inside a case clause read, one directly in the clause rejected: queue 662). A file whose
   `features` names an excluded feature (§6) is classed `out-of-scope`, not run. The known divergences, each with its reason, are
   `test/js/read-known.edn`; the counts by corpus and verdict are recorded in `test/js/read-results.edn` (`--record`, from a passing
   run), which a later run must give again.
