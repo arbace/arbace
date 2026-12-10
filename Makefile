@@ -181,7 +181,10 @@ jvmi-night-whole: ## the JVM .class crop's whole java corpus, once, on JVMI_EXE 
 jvmi-night: ## the JVM .class crop's nightly rotation: the subset and a seventh of the java corpus under the heavy lock (bin/jvmi night rotate [K]; K=0..6, default the day's)
 	bin/jvmi night rotate $(K)
 
-.PHONY: jvmi-aot jvmi-aot-route
+.PHONY: jvmi-aot jvmi-aot-route jvmi-aot-b2j
+jvmi-aot-b2j: ## JV8's heavy part, b2j's AOT route: each java case's and jls program's classes lifted by b2j, translated by j2g in shards of programs, built and run against the eval verdicts, test/jvm/check-aot-b2j.edn (bin/jvmi aot-b2j; LIST=FILE; RECORD=1 records; heavy: under bin/heavy-lock)
+	bin/jvmi aot-b2j $(if $(LIST),--list $(LIST),) $(if $(RECORD),--record,)
+
 jvmi-aot: ## JV7, the decompiler route's AOT: each java case decompiled by javad, recompiled to the same code, read by repr/java, translated by j2g in shards of programs, built and run against the eval verdicts, test/jvm/check-aot.edn (bin/jvmi aot; ONLY=LIST; RECORD=1 records; heavy: under bin/heavy-lock)
 	bin/jvmi aot $(if $(ONLY),--only $(ONLY),) $(if $(RECORD),--record,)
 

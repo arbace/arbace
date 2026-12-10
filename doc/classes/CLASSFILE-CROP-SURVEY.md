@@ -1691,3 +1691,56 @@ a lambda's return type `Object` printed as a cast to `String`: t05585; a constan
 variable's array rebuilt as an indexed loop, its slots renumbered: t06122), `javac: refused` one (a static import through a
 package-private superclass qualified by the declaring class: t06391) and `repr/java:` one (the native read's decline on stage 0,
 javac's tool its fallback on the host: t06245). Data for the host's first whole run; none patched here.
+
+## As built: JV8's heavy part, its record, and 641's DECISION 4 (a) (write-ahead, 2026-12-10, branch `jv-rest-1210`)
+
+On branch `jv-rest-1210` from `mac/line-batch-1210`, stage 0 the batch's (`batch-1210`'s, same pins), every run here light. Every path is
+the crop's (`arbace/jvm/`, `bin/jvmi`, `test/jvm/`) or the Makefile's: no key moves.
+
+- **b2j's AOT record** (DECISION 647-3 (a): the AOT cell counts a case passing either route). `bin/jvmi aot-b2j` (JV8's heavy route:
+  each java case's and jls program's classes lifted by `bin/b2j lift`, j2g `--program` in shards with the build's compiled
+  namespaces and `arbace.jvm.b2j.Rt` (its defclass from `arbace/jvm/b2j/rt.ae`), `bin/build-go`, each main run on its program) now
+  writes `test/jvm/check-aot-b2j.edn` with `--record`, in check-eval.edn's format (a map per corpus: `:cases :pass :score :passes`
+  (SHA-256 of the sorted passing ids) `:message-differ :refused :unbuilt :refs :non-pass`), every row not passing that its route
+  did not build or run with its stage's prefix: `b2j: ` (a lift refused or failed), `j2g: ` (j2g refused a class of the case or
+  gave no file), `go: ` (its Go does not compile: the shard's `go build` run again with `-e`, each error blamed on its case by the
+  file's or the type's `J_..._J` stem, the case taken out and the shard built again, up to eight rounds). `--judge [--record]
+  RESULTS...` judges a run's rows alone. The judge is `test/jvm/eval_aot.ae --route b2j` (`--route javad` the default, JV7's):
+  the route's classes `divergences-aot.edn` then `divergences-b2j.edn`, its controls `test/jvm/controls-aot-b2j.edn`; a row that
+  fails with eval's own result and reason takes eval's class (`:as-eval`; a jls verdict from the class files' run of the same
+  build, `--ref jls-ref.tsv`, kept in the record's `:refs` for the reader); a stage's row whose reason names no stage fails.
+- **Controls** (`controls-aot-b2j.edn`, test/jvm's listed format, each must fail with its `:expect-match`): `_control/java`
+  (test/java/controls.edn's subjects against another test's verdict), `_control/jls` (each program's run against the next
+  program's golden file), `_control/aot-verdict-shift` (every non-pass row against another case's eval verdict: none may be taken
+  as eval), and, new for both routes, `_control/aot-route-stage` (every refused or unbuilt row with its prefix taken off: none may
+  still pass as routed). Proven on fabricated runs (`.tmp/fab`, the 428 essential ids and the pack's 21 jls programs): the whole
+  run passes and records; a changed reason, a refused row without its prefix, a control passing, two shifted verdicts and an
+  unbuilt row's prefix taken off each fail the judge (2-3 failures each, the listed control named WRONG where it is the control's
+  case); the javad route's judge and record unchanged on the same rows.
+- **The cell's source**: `test/jvm/row/cells.edn`'s b2j AOT source keeps its `:until` until a record exists: `--record` (without
+  `--records`, or with `--cells FILE`) drops the `:until` of the source whose `:file` is the route's record from the cells files
+  (`test/jvm/row/cells.edn`, `test/reap/cells.edn`), only when the file read again is the same data less that key; JV7's
+  `check-aot.edn` source likewise. Both sources now carry `:as-forms` (the java eval verdict of a case not in check-eval.edn,
+  check-interp.edn's, as the judge's `class-of` takes it) and the b2j one `:as-record`'s `:class-files` (a jls row eval's classes
+  do not class). Proven by `test/jvm/row.ae splice-cells` into a copy of the tree with the fabricated records: `bin/reap` reads
+  the AOT cell as 444 passes (java 425 by both routes, jls 19 by b2j's), its non-passes in their classes, no problem of the row
+  beyond the tree's own (the pending classes' kind, check-b2j.edn's Hello).
+- **Memory**: one shard at a time under `bin/heavy-lock`, `HEAVY_MEM_GIB` by default `J2G_GOMEMLIMIT`'s GiB plus 5 (41 at the
+  batch's 36GiB, queue 657: j2g GC-bound at 20GiB), else 24.
+- **Arrays of more than nine dimensions** (DECISION 641-4 (a)): the forms' `C/N` names 1-9, so b2j types a deeper array as
+  `java.lang.Object` (`arbace.jvm.b2j.types/deep?`) and lowers it through reflection: `anewarray` and `multianewarray`
+  `Rt/newArray` (java.lang.reflect.Array.newInstance of the element class, the loader's class loader, a missing class
+  NoClassDefFoundError), `arraylength` `Array/getLength`, `checkcast` `Rt/check` against `Rt/arrayClass`, `instanceof` its
+  `isInstance`, `ldc` of such a class and a class argument `Rt/arrayClass`; `aaload` and `aastore` already went through
+  `Object/1`. The unit case `test/jvm/b2j/cases/deep.ae` (ten and eleven dimensions, a method naming one, the casts' three
+  outcomes, ArrayStoreException) passes both ways; HEAD's b2j fails it (`Unknown type: java.lang.Object/10`). Not covered: a deep
+  array's `clone()` (a call on an `Object`), and two overloads differing only by deep array types (both `Object`: a collision).
+- **Lifting a directory's classes together**: `bin/b2j lift DIR` lifted each class alone, refusing a class whose supertype was its
+  sibling and linking siblings as absent; it now lifts them with `lift-closure` (the cases' peers), as `check --way b2j` does.
+- **jls/AnalysisGaps** on stage 0 (`bin/jvmi check --way b2j`, its three-program list): `fail status 1 (expected 0): ...
+  NoClassDefFoundError: java/lang/Enum$EnumDesc` (13 of 13 classes lifted), in the new deferred class `:enum-desc-absent`
+  (`divergences-b2j.edn`, replacing the closed `:array-over-nine-dims`), check-b2j.edn's row with it (`:refused` 0). The gap
+  closes with DECISION 641-1 (a): `java.lang.Enum$EnumDesc` as jrt's overlay, a top-level class named by its binary name (as
+  `System$Logger`, queue 562; its closure, DynamicConstantDesc, ConstantDescs and ClassDesc, in the world since F26), with
+  SwitchBootstraps' overlay taking EnumDesc labels as jdk26u's ResolvedEnumLabels does; prepared for the next world window
+  (`line-world-1210`), not applied: it moves the keys.
