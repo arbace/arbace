@@ -319,9 +319,13 @@ read otherwise; the code is checked, the line and column where typescript-go's p
 its sites); a code of kind `:parse` in a baseline makes the unit's expectation a rejection with one of the unit's parse codes. JS2 stops at
 its first error where typescript-go recovers and goes on, so a unit may be rejected with another of typescript-go's codes than the
 baseline's, or accepted where the baseline's code is a recovery's or a grammar check typescript-go's parser makes outside its grammar:
-`test/js/ts-known.edn`'s `:known` holds each such unit by `typescript:CASE|UNIT` with its reason, in the classes accept-grammar (the
-baseline's code a check or recovery JS2's grammar does not make), accept-regex (only regular expressions' errors, which typescript-go's
-scanner checks against the target), reject-othercode (rejected with another parse code), reject-es (an ECMAScript check JS2 keeps),
+`test/js/ts-known.edn`'s `:known` holds each such unit by `typescript:CASE|UNIT` with its reason (the case's own: its baseline's first
+parse error, the typescript-go parser function that takes the construct or JS2's code and position against the baseline's), in the
+classes accept-grammar (the baseline's code is the checker's, a grammar check made after typescript-go's parser has accepted the
+construct), accept-bug (accepted where typescript-go's parser reports the baseline's code: JS2's port is wrong, the parser function
+named), accept-regex (only regular expressions' errors, which typescript-go's scanner checks against the target), reject-othercode
+(rejected with another parse code: same-pos, at a baseline parse error's position, js2-earlier or js2-later, before or after the
+baseline's first), reject-es (an ECMAScript check JS2 keeps),
 reject-stricter (rejected where the baseline has no parse error: JS2's grammar stricter than typescript-go's parser, the error the
 checker's) and manual (a unit outside the program; an option's error). `bin/repr-js check typescript` holds every unit to its
 expectation or its known entry, a known entry that passes or does not run reported, and the counts to `test/js/ts-results.edn`.
