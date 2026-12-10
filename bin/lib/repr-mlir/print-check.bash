@@ -9,6 +9,7 @@
 #       test/mlir/divergences-print.edn, and the negative controls of test/mlir/controls-print.edn (each must fail: a file's
 #       output against another file's CHECK lines, the printer with one of its rules broken); logs of the non-passes in
 #       .tmp/mlir-print-check/logs/
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 cd "$root" || exit 1
 pc_args=""
 for a in "$@"; do pc_args="$pc_args \"${a//\"/\\\"}\""; done

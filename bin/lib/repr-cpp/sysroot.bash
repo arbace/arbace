@@ -12,6 +12,7 @@
 # cpp_copy_list SRC DST LIST: copy each "i<TAB>s" line of LIST (s under SRC to i under DST; one field: the same name), failing on a
 # copy that fails or a line it did not reach, so a staging whose copy was cut short (a killed run: the loop's reader ends at a
 # truncated list as at its end) is never marked done (queue 514, 510's finding 3: a `-full` tree with 5 of 104 headers and its .ok)
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 cpp_copy_list() {
   local src=$1 dst=$2 list=$3 i s n=0 want
   want=$(grep -c . "$list") || want=0

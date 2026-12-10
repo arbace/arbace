@@ -19,6 +19,7 @@
 #                                line), judged on what ran (the controls run too). --no-ods: without track K's ODS half
 #                                (arbace.mlir.verify-ods: the parse-time checks and OpInvariants' constraints), a measurement:
 #                                the record not compared, --record refused. WORK .tmp/repr-mlir/diag
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 diag_verb=${1:-}
 [ $# -gt 0 ] && shift
 export REPR_MLIR_SRC=$src

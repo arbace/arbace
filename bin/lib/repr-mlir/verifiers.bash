@@ -11,6 +11,7 @@
 #       (--corpus core-conversion: the conversions' inputs' sections instead, the list bin/repr-mlir roundtrip makes; queue 633, D5)
 #   bin/repr-mlir verifier-cases FILE... [--load FILE]...
 #       the cases and controls of test/mlir/ops-e1e/GROUP.edn files (ops-test runs them all), after loading the --load files
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 cd "$root" || exit 1
 vf_verb=$1; shift
 case $vf_verb in

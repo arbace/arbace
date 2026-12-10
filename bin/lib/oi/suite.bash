@@ -8,6 +8,7 @@
 #   BASE the directory UNITS (space separated, in link order, the main last) are relative to; a unit
 #   "=FILE" is test/ocaml/opam/FILE of the checkout.
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 S=$root/.tmp/o7
 SUITE_REFS=$root/test/ocaml/ref-suite.edn
 SUITE_OI=$root/test/ocaml/check-suite-oi.edn

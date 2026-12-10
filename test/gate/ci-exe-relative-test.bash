@@ -12,6 +12,7 @@ export TMPDIR=${TMPDIR:-$src/.tmp/tmp}; mkdir -p "$TMPDIR"
 t=$(mktemp -d "$TMPDIR/ci-exe-relative-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/bin/lib/ci" "$t/test/c" "$t/target/x" "$t/go/bin"
 cp "$src/bin/lib/ci/check" "$src/bin/lib/ci/budget.bash" "$t/bin/lib/ci/"; cp "$src/bin/lib/tmpdir.bash" "$t/bin/lib/"
+cp "$src/bin/lib/root-guard.bash" "$t/bin/lib/"; mkdir -p "$t/.git" # queue 638: the libraries load in a checkout (bin/lib/root-guard.bash)
 cat > "$t/bin/lib/tools.bash" <<'S'
 arbace_tool() {
   case "$*" in

@@ -9,6 +9,7 @@
 #                        (test/mlir/controls-ods-examples.edn: a table made with its file edited must differ)
 #
 # One process, under GOMEMLIMIT. mlir/ods.edn and its generator (bin/lib/repr-mlir/ods.bash) are not touched.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 oe_work=$root/.tmp/repr-mlir/ods-examples
 [ -d "$mlir_dir/examples" ] || { echo "repr-mlir ods-examples: no $mlir_dir/examples (the pinned sources, \$REPR_MLIR_SRC)" >&2; exit 2; }
 mkdir -p "$oe_work"

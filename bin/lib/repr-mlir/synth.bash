@@ -20,6 +20,7 @@
 #       test/mlir/controls-synth-aot.edn as they must be; work in .tmp/mliri/aot-synth/work
 #
 # The driver: bin/repr-mlir eval build's (MLIRI_EXE names another).
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 set -euo pipefail
 synth_dir=$root/test/mlir/synth
 synth_results=$root/test/mlir/synth-results.edn

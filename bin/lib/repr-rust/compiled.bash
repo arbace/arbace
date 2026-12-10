@@ -26,6 +26,7 @@
 # is not RT.toolSource's: a compiled executable whose arbace/rust is not the checkout's would run its own, so RF_EXE=compiled
 # refuses an executable whose key is not the checkout's.
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 rf_exe_srckey() {
   { (cd "$root" && find arbace/rust arbace/repr/rust arbace/repr/rust.ae -type f | LC_ALL=C sort | xargs -d '\n' sha256sum)
     sha256sum < "$root/bin/lib/repr-rust/compiled.bash"; } | sha256sum | cut -c1-64

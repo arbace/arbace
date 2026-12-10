@@ -9,6 +9,7 @@
 # own run does not pass is a skip, as goi's. Rows [go/ID RESULT REASON] against test/wasm/go-results.edn, classes
 # test/wasm/divergences-go.edn, the controls of test/wasm/controls-go.txt. Expects bin/wai's root, main, goroot, wai_exe.
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/bin/lib/limit.bash"
 
 gorun_dir=$main/.tmp/wai-go

@@ -23,6 +23,7 @@
 #                      rewriters); --record (DECISION 547-1 (b), the user's) writes test/ocaml/check-ppx-oi.edn from a passing whole
 #                      run: a row for each library run, only when every one passes and its control differs, else records nothing
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 PPX=$OI_DIR/ppx
 PPX_ROWS=$root/test/ocaml/ppx-programs.tsv
 

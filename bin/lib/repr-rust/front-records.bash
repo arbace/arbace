@@ -27,6 +27,7 @@
 # (bin/repr-rust's helper_hash), the flags and (built) the passes dumped; the toolchain's identity is the manifest's header's.
 # A program the step needs whose key the manifest lacks is UNRECORDED, one whose key moved STALE: either fails the check.
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/test/oracle-records/oracle.bash"
 
 rfr_passes='built|SimplifyCfg-initial|PromoteTemps|SimplifyCfg-promote-consts|ImpossibleClauses|CleanupPostBorrowck|RemoveNoopLandingPads|SimplifyCfg-post-analysis|Derefer|AddCallGuards|PostAnalysisNormalize|Subtyper|ElaborateDrops|AbortUnwindingCalls|AddMovesForPackedDrops|EraseDerefTemps|ElaborateBoxDerefs|StateTransform|LowerIntrinsics|RemovePlaceMention|SimplifyCfg-pre-optimizations'

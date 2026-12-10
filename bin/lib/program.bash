@@ -6,6 +6,7 @@
 # refusals). The caller defines $root; the base's functions also use $dir (target/arbace-go),
 # $programs, $discard, since and build, as bin/arbace-go defines them.
 
+. "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/bin/lib/version.bash"
 
 # the linker's flags of the executables' final links (image, pgo_build), set in ldflags by

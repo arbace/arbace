@@ -13,6 +13,7 @@
 #                 ARBACE_GOCACHE_KEEP_MIN (default 90; the gate's 7200, Go's own five days) keeps its meaning as a bound: no entry
 #                 used within that many minutes is removed, even over the cap. Until 2026-11-19 every entry unused for that long
 #                 was removed whatever the disk (it cut the cache from 10.5 to 6.4 GiB on 2026-11-19, the next build cold).
+. "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 gocache_cap_kib() {
   awk -v s="${1:-0}" -v f="${2:-0}" -v c="$3" -v fr="${4:--}" -v mn="${5:-0}" 'BEGIN {
     k = c * 1048576; if (fr != "-" && fr != "") { v = s + f - fr * 1048576; if (v < k) k = v }

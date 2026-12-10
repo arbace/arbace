@@ -16,6 +16,7 @@
 #                               test/mlir/preds-results.edn (--record writes it). Needs no pinned source.
 #
 # Work and outputs in .tmp/repr-mlir/preds/. One process at a time, under GOMEMLIMIT.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 preds_work=$root/.tmp/repr-mlir/preds
 preds_table=$root/mlir/preds.edn
 preds_hand=$root/mlir/preds-hand.edn

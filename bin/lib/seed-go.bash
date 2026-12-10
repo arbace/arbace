@@ -29,6 +29,7 @@
 #                    toolchain's GOROOT: overlay/PKG/F.go is GOROOT/src/PKG/F.go
 #   namespaces.txt   the embedded namespaces the image prepares (j2g's prog/namespaces.txt)
 
+. "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 seed_go_top=arbace-seed-go
 seed_go_format=1
 

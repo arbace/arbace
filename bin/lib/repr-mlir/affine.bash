@@ -11,6 +11,7 @@
 #                              writes it). Needs the pinned mlir/test.
 #
 # Work in .tmp/repr-mlir/affine/. One process, under GOMEMLIMIT.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 affine_work=$root/.tmp/repr-mlir/affine
 affine_results=$root/test/mlir/affine-results.edn
 mkdir -p "$affine_work"

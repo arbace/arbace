@@ -7,6 +7,7 @@
 #   c_sysroot         exports it and, under Arbace's target, ARBACE_C_SYSROOT: the sysroot c_arbace_sysroot assembles, which
 #                     repr/c's preprocessor (arbace.repr.c.pp's sysroot-file) and tools/ccdump (sysroot.go) read a file under
 #                     its roots.txt from, never from the host, each keeping its own name in every output
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 c_target_host() {
   [ -n "${ARBACE_C_HOST:-}" ] && return 0
   case ${ARBACE_C_TARGET:-arbace} in

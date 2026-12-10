@@ -10,7 +10,7 @@ src=${AUDITED_TEST_SRC:-$(cd "$(dirname "$0")/../.." && pwd)}
 mkdir -p "${TMPDIR:-$src/.tmp/tmp}"
 t=$(mktemp -d "${TMPDIR:-$src/.tmp/tmp}/audited-test.XXXXXX") || exit 2
 trap 'rm -rf "$t"' EXIT
-root=$t/root; mkdir -p "$root/test"
+root=$t/root; mkdir -p "$root/test" "$root/.git" # (.git: queue 638, the libraries load in a checkout)
 cp -r "$src/bin" "$root/bin"; cp -r "$src/test/java" "$root/test/java"
 export JAVA_CHECK_WORK=$t/work
 n=0 bad=0

@@ -23,6 +23,7 @@
 #                             guest with the checkout's version but from that program, which may
 #                             be older.
 
+. "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 arbace_stale_used=0
 
 arbace_exe_version() {

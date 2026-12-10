@@ -11,6 +11,7 @@
 #                                               --only LIST: the sections LIST names (ID a line), not judged against the record.
 #                                               WORK .tmp/repr-mlir/attrs: run.tsv (a line a symbol: ID OFFSET SYMBOL VERDICT
 #                                               FORM DETAIL), run.summary.tsv
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 attrs_work=$root/.tmp/repr-mlir/attrs
 attrs_record=0 attrs_only=
 while [ $# -gt 0 ]; do

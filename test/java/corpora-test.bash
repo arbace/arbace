@@ -11,7 +11,7 @@ src=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "${TMPDIR:-$src/.tmp/tmp}"
 t=$(mktemp -d "${TMPDIR:-$src/.tmp/tmp}/java-corpora-test.XXXXXX") || exit 2
 [ -n "${KEEP:-}" ] || trap 'rm -rf "$t"' EXIT
-root=$t/root; mkdir -p "$root/test"
+root=$t/root; mkdir -p "$root/test" "$root/.git" # (.git: queue 638, the libraries load in a checkout)
 # what --judge reads (the gate-tests step declares them): the script and its libraries, java.check, the ref, the records,
 # the classes and the controls
 mkdir -p "$root/bin" "$root/test/java"; cp "$src/bin/java-check" "$root/bin/"; cp -r "$src/bin/lib" "$root/bin/lib"

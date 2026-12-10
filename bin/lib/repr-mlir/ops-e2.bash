@@ -7,5 +7,6 @@
 #                               build against their expected forms, the parsers' diagnostics against MLIR's messages, and the
 #                               negative controls of test/mlir/controls-ops-e2.edn (each must fail); a case that needs another
 #                               track's part not there is left, and said so
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 cd "$root" || exit 1
 arbace_tool -e "(do (load-file \"$root/test/mlir/ops_e2.ae\") nil)" -e "(mlir.ops-e2/main \"$mlir_dir/test\")"

@@ -95,6 +95,11 @@ has CLAUDE.md "\`arbace_embedded_resources\` (si's \`scheme/psyntax/psyntax.pp.a
 has CLAUDE.md "\`.tmp/python-3.14.10/root\` with the wrapper"
 has CLAUDE.md "\`.tmp/chez-10.3.0/root\` (\`bin/repr-scheme chez fetch|take|which\`"
 has doc/ALPINE.md "never installed, into \`.tmp/python-3.14.10/root\` and \`.tmp/chez-10.3.0/root\`"
+# queue 638: the libraries refuse a missing $root, the guard and its test named as they are
+has CLAUDE.md "The libraries of \`bin/lib/\` refuse a missing \`\$root\`"
+has CLAUDE.md "(\`bin/lib/root-guard.bash\`, queue 638"
+has bin/lib/root-guard.bash "arbace_root_guard() {"
+[ -f "$here/test/gate/root-guard-test.bash" ] && echo "ok   test/gate/root-guard-test.bash exists" || { echo "FAIL no test/gate/root-guard-test.bash"; fail=1; }
 
 # the negative control (queue 421): each wrong claim below, put into a copy of CLAUDE.md, must fail this test
 if [ -z "${CLAUDE_MD_CONTROL:-}" ]; then
@@ -115,6 +120,7 @@ s/`wasm-essential`, `llvm-essential`,/`wasm-check-essential`, `llvm-essential`,/
 s/ si-ecraven-aot, / /
 s/sixteen rows, 64 cells since/fifteen rows, 60 cells since/
 s/each of the sixteen crops'/each of the fifteen crops'/
+s/refuse a missing `\$root`/accept any `\$root`/
 CONTROLS
   rm -f "$ctl" "$ctl.log"
 fi

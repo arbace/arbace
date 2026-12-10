@@ -16,6 +16,7 @@
 #                                   (--records: rustc's bodies from the pack rust-core-built, no helper); caches in .tmp/rust-front/core/
 #                                   (index.edn: core's macros and names; native-iface.edn: core's interface from its sources so far)
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 core_lib() {
   local d=$work/core/lib src
   if [ ! -f "$d/.done" ]; then

@@ -19,7 +19,8 @@ bad() { echo "FAIL: $1"; fails=$((fails + 1)); }
 unset ARBACE_VERSION ARBACE_SEED_GO ARBACE_SEED_GO_BUILD ARBACE_HOST_EXE
 P=$T/root
 mkdir -p "$P/bin/lib" "$P/seed" "$P/arbace/lang" "$P/go" "$P/doc" "$T/goroot/src/runtime"
-cp "$src/bin/seed" "$P/bin/"; for f in tmpdir renamed-env seed-go version; do cp "$src/bin/lib/$f.bash" "$P/bin/lib/"; done
+cp "$src/bin/seed" "$P/bin/"; for f in tmpdir renamed-env seed-go version root-guard; do cp "$src/bin/lib/$f.bash" "$P/bin/lib/"; done
+mkdir -p "$P/.git" # queue 638: the libraries load in a checkout (root-guard.bash); git init fills it below
 echo go1.27.1 > "$T/goroot/VERSION"; echo 'package runtime' > "$T/goroot/src/runtime/x.go"
 export ARBACE_GOROOT=$T/goroot
 echo "$(root=$P bash -c ". '$P/bin/lib/seed-go.bash'; seed_go_goroot_hash '$T/goroot'")  go1.27.1" > "$P/seed/goroot.sha256"

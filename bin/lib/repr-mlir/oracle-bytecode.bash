@@ -17,6 +17,7 @@
 #       when the pinned record is unpacked (.tmp/mlir-oracle/results), the real record's path (not --self-test: the pin's check,
 #       the work directory, the rows, the judgment against test/mlir/oracle-bytecode-results.edn) on Arbace's samples, --only
 #       '^samples/' (L9: line 37's `[ -n "$self" ] && ...` had exited this path under set -e; the coordinator's fix).
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 oracle_bc_shards=${ORACLE_BC_SHARDS:-8}
 oracle_bc_tool() { ARBACE_ROOT=$root arbace_tool -m arbace.mlir.oracle-bytecode "$@"; }
 

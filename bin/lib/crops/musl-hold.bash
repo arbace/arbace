@@ -12,6 +12,7 @@
 #     lock under its own parent's shared one would never come)
 #   - each wait at most CI_MUSL_LOCK_WAIT seconds (default 7200), then a failure naming the lock (busybox's flock has no -w: timeout(1)
 #     runs flock on the inherited fd, and the lock, the open file's, stays the shell's when flock exits)
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 ci_musl_hold() {
   local forms=${CI_MUSL_FORMS:-$root/.tmp/ci-musl/forms} wait=${CI_MUSL_LOCK_WAIT:-7200} i
   if [ -n "${CI_MUSL_HELD:-}" ]; then

@@ -15,6 +15,7 @@
 #   rustc_pin_fetch   the missing pinned apks downloaded into rustc_pin_dir (the main checkout only: a worktree never downloads)
 #                     from ARBACE_RUSTC_MIRRORS (Alpine's mirrors; dl-cdn has dropped 1.99.1, the lagging mirrors keep it), then taken
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/bin/lib/crops/take.bash" # crop_main
 rustc_pin_absent=rustc-not-at-the-pin
 rustc_pin_file=$root/tools/rsdump/rustc-apks.sha256

@@ -11,7 +11,7 @@ ok() { echo "ok:   $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails + 1)); }
 
 root=$scratch/root
-mkdir -p "$root/test/oracle" "$root/bin/lib" "$root/jdk" "$root/.tmp/oracle-frozen"
+mkdir -p "$root/test/oracle" "$root/bin/lib" "$root/jdk" "$root/.tmp/oracle-frozen" "$root/.git" # (.git: queue 638, frozen.bash loads in a checkout)
 echo "good jar" > "$scratch/good.jar"
 pin=$(sha256sum "$scratch/good.jar" | cut -d' ' -f1)
 echo "$pin  good.jar" > "$root/test/oracle/frozen-jar.sha256"
@@ -46,7 +46,7 @@ run unpinned-name-fails 1 FROZEN_JAR="$scratch/unpinned.jar"
 # bin/j2g-edge refuses a work directory of tracked files, before any JVM (its --jvm path, the frozen JVM faked; the own
 # path refuses it in the same lines, before the gate build is asked)
 t=$scratch/edge; mkdir -p "$t/bin/lib" "$t/test/oracle" "$t/jdk"
-cp "$src/bin/j2g-edge" "$t/bin/"; cp "$src/bin/lib/tmpdir.bash" "$src/bin/lib/renamed-env.bash" "$t/bin/lib/"
+cp "$src/bin/j2g-edge" "$t/bin/"; cp "$src/bin/lib/tmpdir.bash" "$src/bin/lib/renamed-env.bash" "$src/bin/lib/root-guard.bash" "$t/bin/lib/"
 printf 'frozen_jar() { echo fake-jar; }\nfrozen_java() { echo "frozen_java $*" >> "$FAKE_LOG"; return 1; }\n' > "$t/bin/lib/frozen.bash"
 echo edge > "$t/jdk/edge.edn"
 (cd "$t" && git init -q . && git add -A && git -c user.name=t -c user.email=t@t commit -q -m t) || bad "git init"
@@ -81,6 +81,7 @@ o=$scratch/outer; mkdir -p "$o/jdk" "$o/.tmp/arch/bin/lib"
 echo edge > "$o/jdk/edge.edn"; echo '.tmp/' > "$o/.gitignore"
 (cd "$o" && git init -q . && git add -A && git -c user.name=t -c user.email=t@t commit -q -m t) || bad "git init outer"
 cp "$t/bin/j2g-edge" "$o/.tmp/arch/bin/"; cp "$t/bin/lib/"*.bash "$o/.tmp/arch/bin/lib/"
+: > "$o/.tmp/arch/VERSION" # an archive of the checkout has its VERSION (queue 638: the libraries load in a checkout or its archive)
 out=$(cd "$o/.tmp/arch" && J2G_EDGE_WORK=$o/jdk FAKE_LOG=$scratch/fake.log bin/j2g-edge verify --jvm 2>&1); st=$?
 if [ "$st" = 2 ] && [ "$(cat "$o/jdk/edge.edn")" = edge ] && [ -z "$(cd "$o" && git status --porcelain)" ]; then ok "an archive under another checkout: its tracked files refused"
 else bad "outer checkout: status $st: $out"; fi

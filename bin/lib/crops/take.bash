@@ -10,6 +10,7 @@
 #                        (the user's rule), HOW the command that fetches it once in the main checkout
 # The callers check every pin after, as for a download.
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/bin/lib/gate-cache.bash"
 
 crop_main() {

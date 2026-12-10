@@ -5,6 +5,7 @@
 # copied into the program's run directory. Sourced with root set.
 
 # boot_stdin_name ID: the name (:file) of the program's made input, or nothing (status 0 either way: callers run under set -e)
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 boot_stdin_name() {
   { grep -F " \"$1\" {" "$root/test/haskell/eval/boot.edn" | grep -F ' :stdin "' | sed -n 's/.* :file "\([^"]*\)".*/\1/p'; } || true
 }

@@ -15,6 +15,7 @@
 #       the intrinsic table mlir/llvm-import-intrinsics.edn (arbace.mlir.llvm-import.intrinsics-gen: the dialects' convertible
 #       intrinsics of LLVMIntrinsicOps.td and NVVMOps.td, every intrinsic's Intrinsic::getAttributes of Intrinsics.td) made
 #       afresh by Arbace's TableGen; check: equal to the committed one
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 caller=$PWD
 cd "$root" || exit 1
 case ${1:-} in

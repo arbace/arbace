@@ -2,6 +2,7 @@
 # makes OCaml 5.5.0's ocamldoc on oi, oi_ocamldoc_prog a row of header.awk's ocamldoc mode, ocamldoc_output its output as ocamltest judges it.
 
 # ocamldoc (queue 480, DECISION 478-2 (a)): OCaml 5.5.0's ocamldoc/ (odoc_info_SOURCES then ocamldoc_SOURCES, the Makefile's order) on oi
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 ODOC_UNITS="odoc_config odoc_messages odoc_global odoc_types odoc_misc odoc_text_parser odoc_text_lexer odoc_text odoc_name odoc_parameter odoc_value odoc_type odoc_extension odoc_exception odoc_class odoc_module odoc_print odoc_str odoc_comments_global odoc_parser odoc_lexer odoc_see_lexer odoc_env odoc_merge odoc_sig odoc_ast odoc_search odoc_scan odoc_cross odoc_comments odoc_dep odoc_analyse odoc_info odoc_dag2html odoc_to_text odoc_ocamlhtml odoc_html odoc_man odoc_latex_style odoc_latex odoc_texi odoc_dot odoc_gen odoc_args odoc"
 ODOC=$OI_DIR/ocamldoc
 export ODOC ODOC_UNITS

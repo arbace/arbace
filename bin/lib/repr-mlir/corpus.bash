@@ -1,5 +1,6 @@
 # bin/repr-mlir corpus ...: ML1's verbs (doc/mlir/CORPUS.md), sourced by bin/repr-mlir with its variables (root, main, src,
 # llvm_project, mlir_dir) and the verb's arguments. Not run on its own.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 corpora_edn=$root/test/mlir/corpora.edn
 
 corpus_usage() {

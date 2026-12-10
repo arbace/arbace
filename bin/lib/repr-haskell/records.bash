@@ -14,6 +14,7 @@
 #   hsr_records_unpack MAN DIR KEY WORK  every file of the committed record into WORK/ID, all keys KEY
 #   hsr_records_make MAN DIR WORK FILES KEY CMD   FILES (a file of IDs under WORK) copied into DIR, the manifest written (:ghc's identity)
 #   hsr_records_verify MAN DIR WORK FILES         WORK's files against DIR's, ORS6 (a)'s verdict, and the crossed pair (which must differ)
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/test/oracle-records/oracle.bash"
 
 hsr_helper_hash() { cat "$root"/tools/hsdump/*.hs "$root/tools/hsdump/GHC_VERSION" | sha256sum | cut -c1-64; }

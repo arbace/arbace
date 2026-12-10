@@ -20,6 +20,7 @@
 #                              non-empty: ORIG is the caller's (JRT_WORK_RT), made when missing,
 #                              never removed nor keyed, but checked
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$(dirname "${BASH_SOURCE[0]}")/../jdk26u.bash"
 
 arbace_jdk_originals_key() {

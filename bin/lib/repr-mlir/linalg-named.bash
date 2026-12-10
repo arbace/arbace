@@ -10,6 +10,7 @@
 #                                       and index attributes for arbace.repr.mlir.ops.verify-linalg (test/mlir/linalg_maps.ae;
 #                                       queue 633, E1e)
 #   bin/repr-mlir linalg-named check-maps  the same again, compared byte for byte, then its negative control (a map edited)
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 ln_yaml=$mlir_dir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml
 ln_out=$root/mlir/linalg-named-ops.edn
 [ -f "$ln_yaml" ] || { echo "linalg-named: no $ln_yaml (bin/repr-mlir corpus src first)" >&2; exit 2; }

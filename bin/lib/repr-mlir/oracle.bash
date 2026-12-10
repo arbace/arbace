@@ -24,6 +24,7 @@
 #                                test/mlir/oracle-bytecode-results.edn, classes divergences-oracle-bytecode.edn, controls
 #                                controls-oracle-bytecode.edn; selftest's bytecode part (L6, after its run.sh part): the bundle v2's
 #                                run.sh with a stub that emits our own writer's bytes, ingested, judged --bytecode with its controls
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 oracle_work=$root/.tmp/mlir-oracle
 oracle_stage=$oracle_work/bundle/mlir-oracle
 oracle_bundle=$oracle_work/mlir-oracle-bundle.tar.xz

@@ -16,6 +16,7 @@
 #                     rm, env, arg) under the policy, in its directory; removes the temporary work
 #                     directory it names; the status is go build's
 
+. "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 go_build_policy() {
   go_policy_env=() go_policy_flags=()
   go_build_done

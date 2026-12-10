@@ -14,6 +14,7 @@
 #                              (a local fetch of the one commit); status as haskell_take's
 # The callers check every pin (SHA-256, SHA-512, the tree hash) after, as for a download.
 
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/bin/lib/gate-cache.bash"
 
 haskell_main() {

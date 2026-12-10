@@ -29,6 +29,7 @@
 # Rows against test/mlir/bytecode-results.edn (--record rewrites the run's kinds of rows), every non-pass in a class of
 # test/mlir/divergences-bytecode.edn, the negative controls of test/mlir/controls-bytecode.edn failing and their checks passing.
 # REPR_MLIR_THREADS (default 4): the files or sections judged at once in the one process.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 bc_verb=${1:-}; [ $# -gt 0 ] && shift
 bc_threads=${REPR_MLIR_THREADS:-4}
 export ARBACE_ROOT=$root
