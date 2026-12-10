@@ -1692,6 +1692,50 @@ variable's array rebuilt as an indexed loop, its slots renumbered: t06122), `jav
 package-private superclass qualified by the declaring class: t06391) and `repr/java:` one (the native read's decline on stage 0,
 javac's tool its fallback on the host: t06245). Data for the host's first whole run; none patched here.
 
+## As built: review 659 of the deferred five's bootstraps (2026-12-10, branch `jv-deferred-1210`)
+
+The VM's review of the next section's runtime commits (`reports/659-review-window-runtime.md`, at `b81da1a4c`), its
+findings on b2j/indy-unknown's and b2j/condy-unknown's bootstrap methods and on the frozen namespaces' `init-ns`.
+
+Taken on the same branch, `BytecodeCode` only (BytecodeFile and BytecodeVerifier are jvs13-loader-1210's), each a fixture's
+expectation where the JVMS states one (the class files run on HotSpot of the jdk26u build for the text), each fixture's
+`:loader-differs` stage 0's run until the build:
+
+- **B1, fixed:** kind 10's target was called by `invokeWithArguments`, which collects a variable arity target's trailing
+  array again; now as by `invokeExact` with the `CallSite`'s type (`jdk.internal.jrt.Invokers/invokeExactL`, JVMS 6.5,
+  jdk26u's `CallSite.makeDynamicInvoker`). Fixture `b2j/indy-own` (`String...` and `Object...` targets found by
+  `Lookup.findStatic` on the interpreted class itself, R6's suspicion with them).
+- **B2, fixed:** a failed invokedynamic linkage was not kept: `linkIndy` keeps a `LinkageError` for its site (kind -1, thrown
+  again at every execution, any other throwable not kept), the first of two threads under `Bytecode/LOCK` giving every one its
+  result, as `condyInvoke` does (JVMS 5.4.3). Fixture `b2j/indy-fail` (the throwing bootstrap's site executed twice, its line
+  printed once). Arbace throws the kept error object again; HotSpot a new one of its class and message, without the cause: the
+  fixture prints only the class and message of the second.
+- **R1, fixed:** `indyBootstrap`'s errors are jdk26u's by case (the call's exception and a non-`CallSite` value "bootstrap
+  method initialization exception", the latter's cause `ClassCastException` "Cannot cast X to java.lang.invoke.CallSite"; null
+  and the wrong type "CallSite bootstrap method initialization exception"), `b2j/indy-fail`'s four cases;
+  `runtime/condy/BadBSMUseTest.java:55`'s text.
+- **R2, fixed:** `callPoolHandle` collects a variable arity bootstrap's trailing arguments always, an array or a null among them
+  too, as jdk26u's `Object`-typed calls do (`invokeWithArguments`, `BootstrapMethodInvoker`); condy-invoke's variable arity case
+  passes scalars, its expectation unchanged. `b2j/indy-own`'s `bsmVar` (two static arguments collected).
+- **R3, recorded** (doc/classes/BYTECODE-SURVEY.md §4): the resolution order (the type, the static arguments, then the handle;
+  HotSpot's the handle first), with its two consequences. The descriptor's `MethodType` is now inside the wrap (a
+  `BootstrapMethodError`, kept), not escaping unwrapped.
+- **R4, recorded** (`arbace/jvm/run.ae`'s comment): `init-ns`'s `remove-ns` holds only because the `--init` process exits
+  after the verdict (`Compiler.classForms` looks `arbace.classes.native` up by name); `ARBACE_LOADED_LOG` on the build's
+  `bin/jvmi check --corpus frozen` would show no load after it.
+- **R5, fixed:** JVMS 5.4.3.3 step 3 and 5.4.3.4 step 3 look a method up in the superinterfaces, then fail with
+  `NoSuchMethodError`; 4abf758c3's kind 1 for a method no class declares now asks first whether a world interface above the
+  interpreted class or interface declares it (`worldIfaceDeclares`, through the interpreted superclasses and superinterfaces
+  transitively), else `Bytecode/error 5` (`'void C.nope()'`) at resolution, not an `AbstractMethodError` at the call; the
+  intended cases (Iterable.forEach's override, an interpreted interface over a world interface) keep kind 1. Fixture
+  `b2j/invoke-missing` (an abstract class's `run` through Runnable, then `nope`).
+- **R6, fixed:** the three fixtures above, `:loader-differs` until the build, which runs them by `bin/jvmi check --corpus b2j`.
+  The class's own condy bootstrap is `b2j/indy-own`'s `bsmC` (the constant's name and `Class`); its MutableCallSite's
+  target changed by `main` between two executions of one site.
+- **Nits:** N2 (b2j's `init-ns` docstring) and N4 (BytecodeIndy's kinds comment with kinds 10 and -1, `ldcOther`'s unreachable
+  `:else` an internal error, run.ae's PRE comment) fixed; N1 (`RT.initClassLoaded`, RT.ae) and N3 (`klass`'s callees through
+  vars, harmless while the registry holds no world class) left: outside this branch's files.
+
 ## As built: the eval level's deferred five (write-ahead, 2026-12-10, branch `jv-deferred-1210`)
 
 Five non-passes of `test/jvm/check-eval.edn` (window-1210, `51457918f`, on the gate build `81a76a4d`), all `:deferred` then
@@ -1706,8 +1750,8 @@ next record, `:frozen-core`'s stated cause, memory, not the one found):
   it now states the JVMS's run (status 0, `from IndyU.bsm`), the refusal its `:loader-differs`. The loader invokes any other
   bootstrap method, the class file's own too, as JVMS 5.4.3.6 and jdk26u's `BootstrapMethodInvoker` do (`BytecodeCode`'s
   `indyBootstrap`, `condyBootstrap`, `bsmCall`; `condyCall`'s handle call shared as `callPoolHandle`): a `Lookup` on the class,
-  the name, the `MethodType` or `Class`, the static arguments; the call site's `CallSite` target invoked by jrt's
-  `invokeWithArguments`. Proven by `bin/j2g --analyze-only` until a build; the next build's `bin/jvmi check --corpus b2j`
+  the name, the `MethodType` or `Class`, the static arguments; the call site's `CallSite` target invoked as by `invokeExact`
+  (review 659's B1, the section above). Proven by `bin/j2g --analyze-only` until a build; the next build's `bin/jvmi check --corpus b2j`
   runs it.
 - **frozen/arbace.core** (`:frozen-core`): not memory. The jar's `arbace.core` re-binds the roots of the executable's core
   vars as it loads; the loader asks `arbace.classes.interp/klass` (`Bytecode.klassOf`) of every world class it resolves, and
