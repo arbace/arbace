@@ -681,6 +681,13 @@
                     (.println (RT/errPrintWriter)
                               (java-str "load " scriptfile " "
                                         (quot (- (System/nanoTime) t0) 1000000) " ms")))))))
+        ;; no source: the file's __init class from a user class loader that holds it, as the JVM's RT.load takes a file's
+        ;; class before its source (queue 648, DECISION 647-1 (a): jvmi's frozen corpus, arbace.instant's (load
+        ;; "instant_timestamp"), whose class files the loader of the jar holds). Only where the load would fail, and only with
+        ;; Compiler/LOADER bound to a class loader: arbace.jvm.run's, or loadWithClass's; RT/makeClassLoader is nil in the
+        ;; Go build
+        (RT/initClassLoaded scriptbase)
+          nil
         failIfNotFound
           (throw
             (FileNotFoundException.
@@ -695,6 +702,31 @@
                    (if (.contains scriptbase "_")
                        " Please check that namespaces with dashes use underscores in the Clojure file name."
                        "")])))))))
+
+  ;; RT.load's class step (queue 648): when Compiler/LOADER is bound to a class loader that finds SCRIPTBASE's __init class
+  ;; (the class file RT.load's message names, SCRIPTBASE__init.class), that class initialized through it with the bindings the
+  ;; JVM's RT.load pushes (its static initializer loads the file's forms); true then, else false (no loader bound, or the
+  ;; loader does not find it). Found by the loader's loadClass, as arbace.jvm.run's init-ns finds a namespace's class (a
+  ;; ClassLoader-typed getResource here would not reach a loader's own override); a ClassNotFoundException only from that
+  ;; lookup, never from the initializer's run
+  (method ^:public ^:static initClassLoaded :throws [ClassNotFoundException] ^boolean [^String scriptbase]
+    (let [o (when (.isBound arbace.lang.Compiler/LOADER) (.deref arbace.lang.Compiler/LOADER))
+          cn (java-str (.replace scriptbase \/ \.) LOADER_SUFFIX)]
+      (if (instance? ClassLoader o)
+          (let [l (cast ClassLoader o)
+                c (try (Class/forName cn false l) (catch ClassNotFoundException e nil))]
+            (if (some? c)
+                (do
+                  (Var/pushThreadBindings
+                    (^[Object/1] RT/mapUniqueKeys CURRENT_NS (.deref CURRENT_NS)
+                                                  WARN_ON_REFLECTION (.deref WARN_ON_REFLECTION)
+                                                  RT/UNCHECKED_MATH (.deref RT/UNCHECKED_MATH)))
+                  (try
+                    (Class/forName cn true l)
+                    true
+                    (finally (Var/popThreadBindings))))
+                false))
+          false)))
 
   ;; Arbace (hand change 22): RT.load's last resort when ARBACE_PATH is set,
   ;; arbace.box.host/load-from-path (its entries in order, directories and store entries)
