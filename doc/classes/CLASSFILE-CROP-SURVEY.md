@@ -1744,3 +1744,31 @@ the crop's (`arbace/jvm/`, `bin/jvmi`, `test/jvm/`) or the Makefile's: no key mo
   `System$Logger`, queue 562; its closure, DynamicConstantDesc, ConstantDescs and ClassDesc, in the world since F26), with
   SwitchBootstraps' overlay taking EnumDesc labels as jdk26u's ResolvedEnumLabels does; prepared for the next world window
   (`line-world-1210`), not applied: it moves the keys.
+
+## As built: javad on Arbace runs, patch 0007 (2026-12-10, branch `javad-fix-1210`)
+
+On branch `javad-fix-1210` from `mac/batch-1210` `b993dae14`. The batch's build of javad (`bin/javad build`, series `751a9995`) threw
+a `NullPointerException` in `StructContext.getSentinel` on every input. **The cause**: `StructContext.getClass` caches each name's
+`StructClass` in a `ConcurrentHashMap`, which holds no null, so a name no unit holds is cached as a sentinel `StructClass` compared
+by identity alone (getClass returns null for it). alliin (Vineflower's code) made the sentinel by parsing its own class file,
+`StructContext.class`, read with `Class.getResourceAsStream`; an Arbace program holds no class files, so the stream was nil.
+**The choice: (a), a patch.** `jvm/alliin/patches/0007-sentinel-without-resource.patch` makes the sentinel
+`StructClass.sentinel()` (a package-private factory over the private constructor: no name, no superclass, no interfaces, fields,
+methods or attributes) and drops the read. (b), `StructContext.class` as a program resource, was declined: the class file would be
+javac's output of alliin's own source carried into the program to be parsed for nothing but its identity, a build artefact standing
+in for a constant. The sentinel's content reaches the output nowhere: its only other reader, `getSubclasses` (each cached value by
+its superclass), now skips it (a null superclass), and alliin's sentinel, a `java/lang/Object` subclass there with no bridge method,
+was skipped by `ClassWriter.inheritedBridgeParameters`, getSubclasses' one caller, all the same. The patch is written as the
+decompiler prints it, so the fixpoint holds on the stand-in (the JVM's alliin of the patched sources, series `c202a149`): `bin/javad
+check --standin self` 281 of 281 sources byte for byte the patched tree, 445 of 445 class files of round 1 equal to round 0's; `check
+--standin p1` plain and `-g` byte for byte the record (`3ae17012`, `e1380b6f`): the series 0001-0007 leaves P1's output alliin's.
+
+The rest of the fixes: `bin/javad`'s `origins` (`grep && echo` as a loop's last command ended it with status 1 for a file the last
+patch does not change, which `pipefail` and `set -e` made the script's: `vendor convert` and `verify` stopped at once) is an `if`.
+`check p1` with a series (the record is alliin's JVM run of the unpatched sources and names no patched build): the unpatched stand-in
+is held to the record first, then javad's output tree is held byte for byte, file for file, to the patched stand-in's (the same JVM
+build of the patched sources), the patched reference's distance from the record printed; the negative control is judged against
+the `-g` reference the run holds. `check --standin [p1] [self]` puts the stand-in in javad's place (self: a patch's fixpoint before
+javad is built). `vendor convert` (javac's tool `a6ccf528`, reader `a3ff113d`): 281 files, 0 failed, 268 read natively, 13 again by
+javac; only `StructClass.ae` and `StructContext.ae` changed, the other 313 forms byte for byte the committed ones under the new reader
+hash; forms `3351e359`; `vendor verify` (a fresh read, 8 chunks) byte for byte, `forms.edn` the read's.
