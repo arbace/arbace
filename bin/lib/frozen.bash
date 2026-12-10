@@ -14,7 +14,11 @@
 #                  set; else the jar of the tag FROZEN_TAG (or ARBACE_ORACLE_TAG,
 #                  default arbace-for-java-26-v4), built once from the tag (the tag's own
 #                  bin/build-arbace in a temporary git worktree, a few minutes) into
-#                  .tmp/oracle-frozen/TAG.jar. Either way the jar is checked against its pinned
+#                  .tmp/oracle-frozen/TAG.jar; since queue 656, before the build, fetched by its pin
+#                  from the places test/oracle/frozen-jar.url lists (frozen_fetch: the jar a release
+#                  asset, frozen-jar-ID, and the Mac's mirror's orphan branch frozen-jars; only the
+#                  pin's bytes kept, no JVM; ARBACE_SEED_OFFLINE=1 fetches nothing: the build then).
+#                  Either way the jar is checked against its pinned
 #                  SHA-256 (its file name's line of test/oracle/frozen-jar.sha256, sha256sum's
 #                  format, one line per tag, as bin/gate --pins checks FROZEN_JAR) and a mismatch
 #                  fails, as does a name with no pin line; FROZEN_ALLOW_UNPINNED=1 only warns,
@@ -66,6 +70,55 @@ frozen_pin() {
   fi
 }
 
+# frozen_fetch NAME OUT: the jar NAME fetched by its pin (test/oracle/frozen-jar.sha256's line of NAME) from the places
+# test/oracle/frozen-jar.url lists (ARBACE_FROZEN_JAR_URLS another file), in order, each line that names the pin's SHA-256 or
+# its release tag frozen-jar-ID (ID its first 8 digits): "mirror REMOTE BRANCH PATH" (the checkout's remote, its orphan
+# branch, the file on it, fetched into OUT's directory's mirror.git; ARBACE_FROZEN_JAR_MIRROR names another repository) or a
+# URL (curl). Each place's bytes into OUT.part.PID, renamed to OUT only when their SHA-256 is the pin's, else discarded and
+# the next place tried (bin/seed's places, GG1: a place is a hint, the pin the trust; bin/lib/crops/frozen-jar.bash's rules);
+# never a JDK. Status 1 with the reasons on stderr when no place gives the pin's bytes, when NAME has no pin or no place,
+# and with ARBACE_SEED_OFFLINE=1 (the host's one switch for "no fetch from a place"). The caller holds the directory's lock.
+frozen_fetch() {
+  local name=$1 out=$2 want urls l p got why= q=${TMPDIR:-$root/.tmp/tmp} m url
+  mkdir -p "$q"
+  [ -f "$root/test/oracle/frozen-jar.sha256" ] &&
+    want=$(sed -n "s/^\([0-9a-f]\{64\}\)  $name\$/\1/p" "$root/test/oracle/frozen-jar.sha256" | head -1)
+  [ -n "${want:-}" ] || return 1
+  urls=${ARBACE_FROZEN_JAR_URLS:-$root/test/oracle/frozen-jar.url}
+  [ -f "$urls" ] || return 1
+  if [ "${ARBACE_SEED_OFFLINE:-}" = 1 ]; then
+    echo "frozen_jar: $name: ARBACE_SEED_OFFLINE=1 fetches nothing from its places ($urls)" >&2; return 1
+  fi
+  p=$out.part.$BASHPID
+  while IFS= read -r l; do
+    rm -f "$p"
+    set -- $l
+    case $1 in
+      mirror)
+        url=${ARBACE_FROZEN_JAR_MIRROR:-}
+        [ -n "$url" ] || case $2 in */*|*:*) url=$2 ;; *) url=$(git -C "$root" remote get-url "$2" 2>"$q/frozen-mirror.err") ;; esac
+        [ -n "$url" ] || { why="$why; $l: no remote $2"; continue; }
+        m=$(dirname "$out")/mirror.git
+        [ -d "$m" ] || git init -q --bare "$m" || { why="$why; $l: no mirror repository"; continue; }
+        GIT_TERMINAL_PROMPT=0 git -C "$m" fetch -q --no-tags "$url" "+refs/heads/$3:refs/heads/$3" 2>"$q/frozen-mirror.err" \
+          || { why="$why; $l: $url: no branch $3"; continue; }
+        git -C "$m" cat-file blob "$3:$4" > "$p" 2>"$q/frozen-mirror.err" || { why="$why; $l: no $4"; continue; } ;;
+      *) curl -fsSL --retry 2 --connect-timeout 30 -o "$p" "$1" 2>"$q/frozen-curl.err" \
+           || { why="$why; $l: $(tail -1 "$q/frozen-curl.err")"; continue; } ;;
+    esac
+    got=$(sha256sum < "$p" | cut -c1-64)
+    if [ "$got" = "$want" ]; then
+      mv -f "$p" "$out" || return 1
+      echo "frozen_jar: $name ($want) fetched from $l into $out" >&2; return 0
+    fi
+    rm -f "$p"; why="$why; $l: SHA-256 $got, not the pin's: discarded"
+    echo "frozen_jar: $l: SHA-256 $got, not the pin's: discarded" >&2
+  done < <(grep -v '^ *#' "$urls" | awk 'NF' | grep -F -e "$want" -e "/frozen-jar-${want:0:8}/")
+  rm -f "$p"
+  echo "frozen_jar: $name ($want) is in none of its places ($urls)${why:+: ${why#; }}" >&2
+  return 1
+}
+
 # Java 26 explicitly (bin/lib/java26.bash): ARBACE_FROZEN_JAVA_HOME, else jdk26u's own image, ${JDK:-/root/jdk26u}/build/linux-x86_64-server-release/images/jdk
 . "$(dirname "${BASH_SOURCE[0]}")/java26.bash"
 arbace_use_java26 || exit 1
@@ -83,7 +136,9 @@ frozen_jar() {
   mkdir -p "$dir"
   (
     flock 9
-    if [ ! -f "$jar" ]; then
+    # queue 656: the places first (only the pin's bytes kept), the build from the tag when none gives them
+    if [ ! -f "$jar" ] && frozen_fetch "$tag.jar" "$jar"; then :
+    elif [ ! -f "$jar" ]; then
       wt=$dir/wt
       git -C "$root" worktree remove --force "$wt" 2> "$dir/discard"; rm -rf "$wt"
       git -C "$root" worktree add --detach "$wt" "$tag" > "$dir/discard" 2>&1 || { echo "frozen_jar: no worktree of $tag" >&2; exit 1; }

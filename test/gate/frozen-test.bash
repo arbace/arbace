@@ -43,6 +43,25 @@ run unpinned-refused-in-gate 1 FROZEN_TAG=my-tag FROZEN_ALLOW_UNPINNED=1 GATE_EX
 cp "$scratch/good.jar" "$scratch/unpinned.jar"
 run unpinned-name-fails 1 FROZEN_JAR="$scratch/unpinned.jar"
 
+# queue 656: the places before the build (test/oracle/frozen-jar.url's format, file:// places here): the pinned good.jar fetched
+# (the fabricated root is no git checkout, so a build from the tag fails: status 0 proves the fetch), a changed copy first
+# discarded, offline (ARBACE_SEED_OFFLINE=1) and only changed copies leaving the build (status 1, no jar kept)
+gid=${pin:0:8}; mkdir -p "$scratch/rel/frozen-jar-$gid" "$scratch/bad/frozen-jar-$gid"
+cp "$scratch/good.jar" "$scratch/rel/frozen-jar-$gid/good.jar"; echo "changed jar" > "$scratch/bad/frozen-jar-$gid/good.jar"
+places() { printf '# places\n'; printf '%s\n' "$@"; }
+places "file://$scratch/none/frozen-jar-$gid/good.jar" "file://$scratch/bad/frozen-jar-$gid/good.jar" "file://$scratch/rel/frozen-jar-$gid/good.jar" > "$root/test/oracle/frozen-jar.url"
+rm -f "$root/.tmp/oracle-frozen/good.jar"
+run fetched-from-places 0 FROZEN_TAG=good
+cmp -s "$root/.tmp/oracle-frozen/good.jar" "$scratch/good.jar" && ! ls "$root/.tmp/oracle-frozen" | grep -q '\.part\.' \
+  && ok "fetched: the pin's bytes, no temporary left" || bad "fetched: not the pin's bytes in .tmp/oracle-frozen/good.jar"
+rm -f "$root/.tmp/oracle-frozen/good.jar"
+run offline-builds 1 FROZEN_TAG=good ARBACE_SEED_OFFLINE=1
+[ ! -e "$root/.tmp/oracle-frozen/good.jar" ] && ok "offline: nothing fetched" || bad "offline: a jar was fetched"
+places "file://$scratch/bad/frozen-jar-$gid/good.jar" > "$root/test/oracle/frozen-jar.url"
+run only-changed-builds 1 FROZEN_TAG=good
+[ ! -e "$root/.tmp/oracle-frozen/good.jar" ] && ok "only a changed copy: refused, nothing kept" || bad "only a changed copy: a jar was kept"
+rm -f "$root/test/oracle/frozen-jar.url"
+
 # bin/j2g-edge refuses a work directory of tracked files, before any JVM (its --jvm path, the frozen JVM faked; the own
 # path refuses it in the same lines, before the gate build is asked)
 t=$scratch/edge; mkdir -p "$t/bin/lib" "$t/test/oracle" "$t/jdk"
