@@ -568,3 +568,18 @@ check`; `bin/repr-c ccdump-build`. The host chose the fetch by pin over a vendor
 `bin/gate --pins` failed on three things unrelated to go-whim, left for the clean run's preparation: the host's Chez is 10.4.1 against
 the pinned 10.3.0 (its boot files absent), `bin/repr-python pins --check` in a worktree, and MLIR's oracle packs not on this host.
 The agent's last command carried a stray `pkill -f`, refused by the permission system (nothing ran).
+
+## 2026-12-10: mlir-essential's AOT row, a digest per architecture (the Mac)
+
+The masked gate's second failure (12-09): `mliri eval --aot`'s Integration/Dialect/Complex/CPU/correctness.mlir#1 printed another
+digest on amd64 (863c5ffc9f31626a) than the Mac's arm64 record (ae0728ad7b54874b). The Mac's cause (`mac/mliri-fma` 7b787ded9, next
+fast-forwarded to it): not fusion (the program built with every fusion off, `-gcflags=all=-d=fmahash=n`, printed the arm64 digest
+again) but the hardware's default NaN: `complex.pow((0,0), (-1,0))` makes its NaN by an invalid operation, x86's with the sign bit
+set (`-nan`), arm64's without; the amd64 text is the arm64 text with output lines 25 and 26 signed, rebuilt and its digest matched;
+upstream's test ignores the sign for this reason (llvm-project issue 58531). The fix: that row's digest is
+`{:amd64 "863c5ffc9f31626a" :arm64 "ae0728ad7b54874b"}`, judge-aot comparing the entry of the architecture the programs were built
+for (`MLIRI_AOT_ARCH`, `go env GOARCH`, bin/lib/repr-mlir/aot.bash), `--record` setting only that entry, a string digest judged as
+before; the NaN's sign left unmasked (the interpreter keeps the target's semantics; the other rows' NaN signs come from their data
+and agree on both); doc/mlir/MLIRI.md, "A digest per architecture". Crop paths only, no key moves (gate_key 7ba746101d6c14baf188).
+Proof: on arm64 the row passes and the two entries swapped fail ("1 rows differ", exit 1); on amd64 (the host, 2026-12-10) `bin/repr-mlir
+eval --aot --only` the row: 1 run, 1 pass, no row differs, rc 0.
