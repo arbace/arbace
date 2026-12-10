@@ -3,7 +3,7 @@
 # nothing until called. Modelled on bin/lib/jdk26u.bash and bin/lib/crops/gowhim.bash. The pins are git's own object ids (the
 # commit and HEAD^{tree}), the same in test/js/corpora.edn, which `corpus check` holds them to. Defines:
 #
-#   JSC_NAMES                      the fetched corpora's store names: test262 typescript typescript-go
+#   JSC_NAMES                      the fetched corpora's store names: test262 typescript typescript-baselines typescript-go
 #   JSC_URL, JSC_COMMIT, JSC_TREE  (associative arrays, by store name) the pin; JSC_SPARSE the sparse paths ("" = the whole tree)
 #   jscorp_store                   where the fetched trees are: $ARBACE_JS_CORPORA, else the main checkout's .tmp/js-corpora,
 #                                  shared by its worktrees and its clean runs' clones; the layout STORE/NAME/COMMIT
@@ -22,18 +22,22 @@
 #
 # Out of every key: bin/lib/repr-js/ is the crop's script library (bin/lib/version.bash's arbace_crop_paths).
 
-JSC_NAMES="test262 typescript typescript-go"
+JSC_NAMES="test262 typescript typescript-baselines typescript-go"
 declare -A JSC_URL=([test262]=https://github.com/tc39/test262.git
                     [typescript]=https://github.com/microsoft/TypeScript.git
+                    [typescript-baselines]=https://github.com/microsoft/TypeScript.git
                     [typescript-go]=https://github.com/microsoft/typescript-go.git)
 declare -A JSC_COMMIT=([test262]=3cd87557820ed0ddc5570f4ce0db09b7dc45e8d9
                        [typescript]=4d4f005c8541e0255a9d8791205fdce326e462bc
+                       [typescript-baselines]=4d4f005c8541e0255a9d8791205fdce326e462bc
                        [typescript-go]=2bd066d87f5bafd315be9f40889d0a60b9e58e0b)
 declare -A JSC_TREE=([test262]=0542a9d2c0df2c7324b50328a4945fb9c03e311b
                      [typescript]=52d822feb4a8e997f866296b960402e97b0ed49b
+                     [typescript-baselines]=52d822feb4a8e997f866296b960402e97b0ed49b
                      [typescript-go]=ed2c2c12c401b84bd5888d0b889737495aa93a20)
 declare -A JSC_SPARSE=([test262]=""
                        [typescript]="/tests/cases/ /LICENSE.txt /ThirdPartyNoticeText.txt /README.md"
+                       [typescript-baselines]="/tests/baselines/reference/*.errors.txt /LICENSE.txt /ThirdPartyNoticeText.txt"
                        [typescript-go]="/internal/parser/ /internal/scanner/ /internal/ast/ /internal/core/ /internal/diagnostics/ /LICENSE /NOTICE.txt /README.md /go.mod")
 # QuickJS (the C crop's :ccorpus2-v1.6.0) and Arbace's own files
 JSC_QJS_H1="h1:JODbahvmixwZDoF1kZs/9Rj6aHA2vAPP7HKiNDq//xo="
