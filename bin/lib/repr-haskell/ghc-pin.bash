@@ -67,7 +67,7 @@ ghc_pin_path() {
   local h
   ghc_pin_env
   # GHC's cc (CPP, hsc2hs) is the host's, as where the records were made: a caller's pinned gcc (bin/oracle-records' gcc_pin_path,
-  # the main checkout's .tmp/gcc-V/path, whose wrappers' --sysroot names the gcc tree's headers by its paths) taken off PATH
+  # the main checkout's .tmp/gcc-15.2.0/path, whose wrappers' --sysroot names the gcc tree's headers by its paths) taken off PATH
   PATH=$(printf %s "$PATH" | awk -v RS=: -v ORS= '!/\/\.tmp\/gcc-[0-9][^\/]*\/path\n?$/ {sub(/\n$/, ""); printf "%s%s", s, $0; s = ":"}'); export PATH
   ghc_pin_taken || return 0
   h=$(ghc_pin_home)
