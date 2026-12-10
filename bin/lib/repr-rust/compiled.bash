@@ -1,4 +1,4 @@
-# RF14a (doc/rust/FRONTEND-SURVEY.md, RF14's first step; RF14A-NOTES.md): the Rust front run compiled, opt-in. The front's
+# RF14a (doc/rust/FRONTEND-SURVEY.md, RF14's first step; doc/rust/RF14A-NOTES.md): the Rust front run compiled, opt-in. The front's
 # namespaces (arbace/rust, arbace/repr/rust{.ae,/}: arbace_crop_paths', which no executable embeds, so stage 0 evaluates them from
 # the checkout) are a user's program of bin/arbace-go --build-program (REAP7, doc/go/BUILD.md, "A user's program"): a program
 # directory whose src/ holds a copy of them and the dispatcher rfexe.main, whose -main is arbace.main/main (so that the program
