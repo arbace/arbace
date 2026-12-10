@@ -31,6 +31,7 @@
 (def ^:private operand-names
   {"omp.parallel" [:allocate_vars :allocator_vars :if_expr :num_threads_vars :private_vars :reduction_vars]
    "omp.taskwait" [:depend_vars :depend_iterated]
+   "omp.iterator" [:loop_lower_bounds :loop_upper_bounds :loop_steps]
    "omp.wsloop" [:allocate_vars :allocator_vars :linear_vars :linear_step_vars :private_vars :reduction_vars :schedule_chunk]
    "omp.single" [:allocate_vars :allocator_vars :copyprivate_vars :private_vars]
    "omp.sections" [:allocate_vars :allocator_vars :private_vars :reduction_vars]
@@ -1129,9 +1130,16 @@
             (when-not (= 1 (count ys)) (fail "expected one allocation to be yielded"))
             (first ys)))))))
 
-(def ^:private depend-kinds
+(def ^:private depend-kinds*
   "convertDependKind: the clause's kinds as RTLDependenceKindTy."
   {"taskdependin" 1 "taskdependout" 3 "taskdependinout" 3 "taskdependmutexinoutset" 4 "taskdependinoutset" 8})
+
+(defn- depend-kinds
+  "depend-kinds* of a kind's name; the control's broken rule :depend-kinds exchanges mutexinoutset's and inoutset's."
+  [k]
+  (if (ir/*broken* :depend-kinds)
+    (depend-kinds* ({"taskdependmutexinoutset" "taskdependinoutset" "taskdependinoutset" "taskdependmutexinoutset"} k k))
+    (depend-kinds* k)))
 
 (defn- depend-data
   "buildDependDataLocator: each dependence's kind, its value's type and value."
@@ -1235,36 +1243,167 @@
         gtid (ompb/thread-id! ident)]
     (ompb/runtime-call-plain! "__kmpc_task_reduction_modifier_fini" [ident gtid (ir/c-int 'i32 (if ws? 1 0))] nil)))
 
+(defn- defining-op-of
+  "Value::getDefiningOp<KIND>: the op that defines the MLIR value `v` (noted by convert-op!), of the kind, else a failure."
+  [v kind what]
+  (let [x (.get ^java.util.HashMap l/*vals* v)
+        o (when (= :mlir-op (:k x)) (:op x))]
+    (when-not (and o (= kind (l/op-name o))) (fail (str what " not defined by " kind)))
+    o))
+
+(defn- iterator-info
+  "IteratorInfo (OpenMPToLLVMIRTranslation.cpp:2600-2667) of an omp.iterator: each dimension's lower and upper bounds and step
+  as i64 (lookUpAsI64: an integer of another width sign-extended or truncated), its trip count ((ub - lb) / step + 1, the
+  upper bound inclusive, the step assumed positive) and the product of the trip counts from 1 (`:total`), at the builder."
+  [it]
+  (let [s (segs it)
+        i64 (fn [v] (let [x (l/value-of v)] (ompb/int-cast! x 'i64 true)))
+        dims (count (:loop_lower_bounds s))
+        dim (vec (for [d (range dims)]
+                   (let [lb (i64 (nth (:loop_lower_bounds s) d))
+                         ub (i64 (nth (:loop_upper_bounds s) d))
+                         st (i64 (nth (:loop_steps s) d))
+                         diff (ompb/bin! 'sub ub lb nil [])
+                         dv (ompb/bin! 'sdiv diff st nil [])]
+                     {:lb lb :ub ub :step st :trip (ompb/bin! 'add dv (ir/c-int 'i64 1) nil [])})))]
+    {:dims dim :total (reduce (fn [t d] (ompb/bin! 'mul t (:trip d) nil [])) (ir/c-int 'i64 1) dim)}))
+
+(defn- fill-iterator-loop!
+  "fillIteratorLoop and convertIteratorRegion (OpenMPToLLVMIRTranslation.cpp:2782-2859): createIteratorLoop over the iterator's
+  total trip count, named omp_NAME; in its body each dimension's induction variable from the last (idx = tmp urem trip, tmp =
+  tmp udiv trip, omp.it.phys_iv = lb + idx * step) mapped to the region's block argument, the region's block converted, then
+  `store-entry` called with the linear induction variable and the omp.yield; the region's mapping forgotten. The builder at the
+  loop's continuation."
+  [it info nm store-entry]
+  (let [region (first (l/op-regions it))
+        block (first (l/region-blocks region))
+        bargs (mapv first (l/mlir-block-args block))
+        body-gen (fn [body-ip linear-iv]
+                   (cfg/restore-ip! body-ip)
+                   (with-isolated-values
+                     (loop [d (dec (count (:dims info))) tmp linear-iv]
+                       (when (>= d 0)
+                         (let [{:keys [lb step trip]} (nth (:dims info) d)
+                               idx (ompb/bin! 'urem tmp trip nil [])
+                               tmp (ompb/bin! 'udiv tmp trip nil [])
+                               phys (ompb/bin! 'add lb (ompb/bin! 'mul idx step nil []) "omp.it.phys_iv" [])]
+                           (l/map-value! (nth bargs d) phys)
+                           (recur (dec d) tmp))))
+                     (convert-block-ops! block)
+                     (let [y (last (l/mlir-block-ops block))]
+                       (when-not (and (= "omp.yield" (l/op-name y)) (= 1 (count (l/op-operands y))))
+                         (fail "expect omp.yield in iterator region to have one result"))
+                       (store-entry linear-iv y))))]
+    (cfg/restore-ip! (ompb/create-iterator-loop! (:total info) body-gen nm))))
+
+(defn- store-affinity-entry!
+  "storeAffinityEntry (OpenMPToLLVMIRTranslation.cpp:2744-2764): the list's entry at `index` (omp.affinity.entry, in bounds), the
+  address as intptr, the length zero-extended to intptr and the flags 0 stored into its fields."
+  [aty lst index a len]
+  (let [it (second aty)
+        entry (l/emit! {:t (:t lst) :name "omp.affinity.entry"
+                        :form (fn [w] (list 'getelementptr :inbounds aty (l/tv w lst) (l/tv w index)))})
+        a (l/cast! 'ptrtoint a it)
+        len (ompb/int-cast! len it false)]
+    (ompb/store! a (ompb/struct-gep-ib! aty entry 0 nil))
+    (ompb/store! len (ompb/struct-gep-ib! aty entry 1 nil))
+    (ompb/store! (ir/c-int 'i32 0) (ompb/struct-gep-ib! aty entry 2 nil))))
+
 (defn- build-affinity-data!
-  "buildAffinityData of omp.task's affinity_vars (the iterated ones refused, O4b): a list of their count of kmp_task_affinity_info
-  ({intptr, intptr, i32}, getKmpTaskAffinityInfoTy) allocated at the allocation point (omp.affinity_list, the count an i64
-  constant), each entry (omp.affinity.entry) filled at the builder (fillAffinityLocators, storeAffinityEntry: the address as
-  intptr, the length zero-extended, the flags 0); {:count (the i32 constant) :info (the list as a pointer of address space 0)},
-  nil without affinity."
+  "buildAffinityData (OpenMPToLLVMIRTranslation.cpp:2862-2980) of omp.task's affinity_vars and iterated: lists of
+  kmp_task_affinity_info ({intptr, intptr, i32}, getKmpTaskAffinityInfoTy) allocated (omp.affinity_list: at the allocation point
+  when the count is a constant or an argument, else at the builder): one of the affinity_vars' count filled at the builder
+  (fillAffinityLocators), then one per omp.iterator of its total trip count filled by its loop (fillIteratorLoop,
+  storeAffinityEntry at the linear induction variable); each list's count truncated to i32. The total the sum of the counts
+  from 0; with several lists one more of the total, each copied into it at its offset (memcpy, align 1). {:count (i32) :info
+  (the list as a pointer of address space 0)}, nil without affinity."
   [s]
-  (when-let [vs (seq (:affinity_vars s))]
+  (when (or (seq (:affinity_vars s)) (seq (:iterated s)))
     (let [it (symbol (str "i" (ir/size-in-bits 'ptr)))
           aty (list 'struct it it 'i32)
-          n (count vs)
-          cnt (ir/c-int 'i64 n)
-          lst (cfg/with-guard
-                (cfg/restore-ip! (first (find-alloc-insert-points!)))
-                (let [as (ompb/alloca-as) al (ir/pref-align aty)]
-                  (l/emit! {:t (ompb/ptr-of as) :name "omp.affinity_list" :alloca {:t aty :align al}
-                            :form (fn [w] (apply list 'alloca aty :count (l/tv w cnt) :align al (when (pos? as) [:addrspace as])))})))]
-      (doseq [[i v] (map-indexed vector vs)]
-        (let [x (.get ^java.util.HashMap l/*vals* v)
-              e (when (= :mlir-op (:k x)) (:op x))
-              _ (when-not (and e (= "omp.affinity_entry" (l/op-name e))) (fail "an affinity item not defined by omp.affinity_entry"))
-              [a len] (map l/value-of (l/op-operands e))
-              entry (l/emit! {:t (:t lst) :name "omp.affinity.entry"
-                              :form (fn [w] (list 'getelementptr :inbounds aty (l/tv w lst) (l/tv w (ir/c-int 'i64 i))))})
-              a (l/cast! 'ptrtoint a it)
-              len (ompb/int-cast! len it false)]
-          (ompb/store! a (ompb/struct-gep-ib! aty entry 0 nil))
-          (ompb/store! len (ompb/struct-gep-ib! aty entry 1 nil))
-          (ompb/store! (ir/c-int 'i32 0) (ompb/struct-gep-ib! aty entry 2 nil))))
-      {:count (ir/c-int 'i32 n) :info (l/cast! 'addrspacecast lst 'ptr)})))
+          fnrec l/*fn*
+          alloc-list! (fn [cnt]
+                        (cfg/with-guard
+                          (when (or (ir/constant? cnt) (some #(= (:id cnt) (:id %)) (:args @fnrec)))
+                            (cfg/restore-ip! (first (find-alloc-insert-points!))))
+                          (let [as (ompb/alloca-as) al (ir/pref-align aty)]
+                            (l/emit! {:t (ompb/ptr-of as) :name "omp.affinity_list" :alloca {:t aty :align al}
+                                      :form (fn [w] (apply list 'alloca aty :count (l/tv w cnt) :align al (when (pos? as) [:addrspace as])))}))))
+          affinity (fn [cnt info] {:count (ompb/int-cast! cnt 'i32 false) :info (l/cast! 'addrspacecast info 'ptr)})
+          ads (cond-> []
+                (seq (:affinity_vars s))
+                (conj (let [vs (:affinity_vars s)
+                            cnt (ir/c-int 'i64 (count vs))
+                            lst (alloc-list! cnt)]
+                        (doseq [[i v] (map-indexed vector vs)]
+                          (let [e (defining-op-of v "omp.affinity_entry" "an affinity item")
+                                [a len] (map l/value-of (l/op-operands e))]
+                            (store-affinity-entry! aty lst (ir/c-int 'i64 i) a len)))
+                        (affinity cnt lst))))
+          ads (reduce (fn [ads v]
+                        (let [itop (defining-op-of v "omp.iterator" "an iterated value")
+                              info (iterator-info itop)
+                              lst (alloc-list! (:total info))]
+                          (fill-iterator-loop! itop info "iterator"
+                                               (fn [liv y]
+                                                 (let [e (defining-op-of (first (l/op-operands y)) "omp.affinity_entry" "an iterator's yield")
+                                                       [a len] (map l/value-of (l/op-operands e))]
+                                                   (store-affinity-entry! aty lst liv a len))))
+                          (conj ads (affinity (:total info) lst))))
+                      ads (:iterated s))
+          total (reduce (fn [t ad] (ompb/bin! 'add t (ompb/int-cast! (:count ad) 'i32 false) nil [])) (ir/c-int 'i32 0) ads)
+          info (if (> (count ads) 1)
+                 (let [esize (ir/c-int 'i64 (ir/alloc-size aty))
+                       packed (alloc-list! total)]
+                   (reduce (fn [off ad]
+                             (let [c32 (ompb/int-cast! (:count ad) 'i32 false)
+                                   c64 (ompb/int-cast! c32 'i64 false)
+                                   size (ompb/bin! 'mul c64 esize nil [])
+                                   idx (ompb/int-cast! off it false)
+                                   dst (l/emit! {:t (:t packed)
+                                                 :form (fn [w] (list 'getelementptr :inbounds aty (l/tv w packed) (l/tv w idx)))})
+                                   src (let [as (ir/ptr-as (:t dst))] (l/cast! 'addrspacecast (:info ad) (ompb/ptr-of as)))]
+                               (l/call-intrinsic! "memcpy" 'void [dst src size (ir/c-int 'i1 0)]
+                                                  :arg-attrs [[(list :align 1)] [(list :align 1)]])
+                               (ompb/bin! 'add off c32 nil [])))
+                           (ir/c-int 'i32 0) ads)
+                   packed)
+                 (:info (first ads)))]
+      {:count total :info info})))
+
+(defn- build-depend-data!
+  "buildDependData (OpenMPToLLVMIRTranslation.cpp:2983-3064) of an op's depend clause: without iterated dependences the
+  locators' data (buildDependDataLocator); else one heap array of kmp_dep_info for the locators and every iterator's trips
+  (.dep.arr.addr, malloc of the count of i64 entries: the locators' number plus each omp.iterator's total trip count, computed
+  first), the locators' entries at 0.. (emitTaskDependency), then each iterator's loop (omp_dep_iterator) storing its yielded
+  address at offset + the linear induction variable with its kind, the offset advanced by its trip count; {:dep-array the
+  array :num-deps the count truncated to i32}."
+  [f s]
+  (let [vars (:depend_vars s)]
+    (if (empty? (:depend_iterated s))
+      (depend-data f vars)
+      (let [di (ompb/dep-info-type)
+            n (count vars)
+            infos (mapv (fn [v] [v (iterator-info (defining-op-of v "omp.iterator" "a depend_iterated value"))]) (:depend_iterated s))
+            total (reduce (fn [t [_ info]] (ompb/bin! 'add t (:total info) nil [])) (ir/c-int 'i64 n) infos)
+            arr (ompb/create-malloc! (ompb/size-of di) total ".dep.arr.addr")
+            gep (fn [idx] (l/emit! {:t 'ptr :form (fn [w] (list 'getelementptr :inbounds di (l/tv w arr) (l/tv w idx)))}))
+            kinds (let [a (l/resolve-alias (l/attr f :depend_iterated_kinds))] (if (sequential? a) a []))]
+        (doseq [[i dd] (map-indexed vector (depend-data f vars))]
+          (ompb/emit-task-dependency! (gep (ir/c-int 'i64 i)) dd))
+        (reduce (fn [off [i [v info]]]
+                  (let [k (nth kinds i)
+                        kind (or (depend-kinds (l/enum-str k)) (fail (str "the depend kind " (pr-str k))))]
+                    (fill-iterator-loop! (defining-op-of v "omp.iterator" "a depend_iterated value") info "dep_iterator"
+                                         (fn [liv y]
+                                           (let [a (l/value-of (first (l/op-operands y)))
+                                                 ;; the control's broken rule :omp: the entry at the linear induction
+                                                 ;; variable, the locators' offset not added
+                                                 idx (if (ir/*broken* :omp) liv (ompb/bin! 'add off liv nil []))]
+                                             (ompb/emit-task-dependency! (gep idx) {:kind kind :t (:t a) :v a}))))
+                    (ompb/bin! 'add off (:total info) nil [])))
+                (ir/c-int 'i64 n) (map-indexed vector infos))
+        {:dep-array arr :num-deps (ompb/int-cast! total 'i32 false)}))))
 
 (defn- convert-task!
   "convertOmpTaskOp: the private variables that read their mold allocated in a heap context struct (omp.task.context_ptr),
@@ -1276,7 +1415,6 @@
   (let [s (segs f)
         _ (check-allocate! f s)
         _ (when (some true? (bool-array (l/attr f :in_reduction_byref))) (todo! f "in_reduction with byref modifier"))
-        _ (when (or (seq (:iterated s)) (seq (:depend_iterated s))) (ompb/orefuse "omp.task's iterated dependences (O4b)"))
         fnrec l/*fn*
         region (first (l/op-regions f))
         info (private-vars-info f (:private_vars s) (count (:in_reduction_vars s)))
@@ -1352,12 +1490,15 @@
                                    (ompb/create-free! sptr)))))))
               one (fn [k] (when-let [v (first (get s k))] (l/value-of v)))
               terms (push-cancel-fini! f :taskgroup)
+              deps (build-depend-data! f s)
               after (ompb/create-task! {:alloca-ip alloca-ip :body-gen body-gen :tied? (not (l/flag? f :untied))
-                                        :final (one :final) :if-cond (one :if_expr) :deps (depend-data f (:depend_vars s))
+                                        :final (one :final) :if-cond (one :if_expr) :deps deps
                                         :mergeable? (l/flag? f :mergeable) :event (one :event_handle) :priority (one :priority)
                                         :affinity affinity})]
           (pop-cancel-fini! terms after)
-          (cfg/restore-ip! after))))))
+          (cfg/restore-ip! after)
+          ;; the iterated dependences' heap array freed after the task
+          (when (map? deps) (ompb/create-free! (:dep-array deps))))))))
 
 (defn- abs!
   "IRBuilder<TargetFolder>::CreateBinaryIntrinsic(Intrinsic::abs, v, false): the declaration llvm.abs.iN inserted, an integer
@@ -2626,7 +2767,6 @@
         _ (when (or (seq (:in_reduction_vars s)) (l/attr f :in_reduction_byref) (l/attr f :in_reduction_syms)) (todo! f "in_reduction"))
         _ (when (seq (:map_iterated s)) (todo! f "map/motion clause with iterator modifier"))
         _ (when (> (count (:thread_limit_vars s)) 1) (todo! f "thread_limit with multi-dimensional values"))
-        _ (when (seq (:depend_iterated s)) (ompb/orefuse "a target region's iterated depend clause (buildDependData's malloc)"))
         _ (when (seq (:is_device_ptr_vars s)) (ompb/orefuse "a target region's is_device_ptr clause (O5)"))
         region (first (l/op-regions f))
         args (region-entry-args region)
@@ -2678,8 +2818,11 @@
                        (reduce (fn [acc i]
                                  (let [[lb ub st] (map #(get-in he [% i]) [:lbs :ubs :steps])]
                                    (if (and lb ub st)
+                                     ;; calculateCanonicalLoopTripCount's default Name "loop" (OMPIRBuilder.h:913), as
+                                     ;; OpenMPToLLVMIRTranslation.cpp:8466 calls it: omp_loop.tripcount
                                      (let [tc (ompb/trip-count! (l/value-of lb) (l/value-of ub) (l/value-of st) true
-                                                                (l/flag? loop-op :loop_inclusive) "")]
+                                                                (l/flag? loop-op :loop_inclusive)
+                                                                (if (ir/*broken* :host-trip-count) "" "loop"))]
                                        (if acc (ompb/bin! 'mul acc tc nil [:nuw]) tc))
                                      (reduced nil))))
                                nil (range nloops)))]
@@ -2696,7 +2839,7 @@
         [alloca-ip dealloc] (find-alloc-insert-points!)
         _ (when (and device? (seq (:depend_vars s))) (ompb/orefuse "a target region's depend clause on the target device"))
         outlined (atom nil)
-        deps (depend-data f (:depend_vars s))
+        deps (build-depend-data! f s)
         if-cond (when-let [c (first (:if_expr s))] (l/value-of c))
         dyn (when-let [d (first (:dyn_groupprivate_size s))] (ompb/int-cast! (l/value-of d) 'i32 false))
         fallback ({"abort" 0 "null" 1 "default_mem" 2} (or (enum-value (l/attr f :dyn_groupprivate_fallback)) "default_mem"))
@@ -2749,6 +2892,8 @@
                                                            (fn [arg input a-ip c-ip d-ips]
                                                              (device-arg-accessor f data map-args hda-args region arg input
                                                                                   a-ip c-ip d-ips)))}))
+    ;; the iterated dependences' heap array freed after the construct
+    (when (map? deps) (ompb/create-free! (:dep-array deps)))
     ;; handleDeclareTargetMapVar: on the device the declare target maps' accesses through their reference pointers
     (when device?
       (ompb/handle-declare-target-map-var!
@@ -2982,9 +3127,9 @@
   (let [nm (l/op-name f)]
     (ompb/ensure!)
     (cond
-      ;; the map ops and omp.affinity_entry translate to nothing; their results are noted for their owners (map-def,
-      ;; build-affinity-data!)
-      (#{"omp.map.info" "omp.map.bounds" "omp.affinity_entry"} nm) (doseq [r (l/op-results f)] (l/map-value! r {:k :mlir-op :op f}))
+      ;; the map ops, omp.affinity_entry and omp.iterator translate to nothing; their results are noted for their owners
+      ;; (map-def, build-affinity-data!, build-depend-data!)
+      (#{"omp.map.info" "omp.map.bounds" "omp.affinity_entry" "omp.iterator"} nm) (doseq [r (l/op-results f)] (l/map-value! r {:k :mlir-op :op f}))
       (no-op-ops nm) nil
       (nil? l/*insert*) (refuse (str "the top-level operation " nm))
       ;; convertOperation's check on the target device
@@ -3151,7 +3296,7 @@
 (defn amend-function
   "amendOperation of a function's attribute: convertDeclareTargetAttr on the device (the module's omp.is_target_device): a host
   function erased ({:erase true}), a definition of external linkage and default visibility made hidden; the rest nothing."
-  [nm v f]
+  [nm v f & _]
   (cond
     (#{"omp.is_target_device" "omp.is_gpu" "omp.flags" "omp.version" "omp.requires" "omp.target_triples" "omp.host_ir_filepath"} nm)
     (refuse (str "the dialect attribute " nm " on a function"))
@@ -3220,7 +3365,7 @@
 (defn amend-op!
   "amendOperation of another operation's attribute: the configuration's attributes refused there, the rest nothing (the
   interface's Default)."
-  [_f nm _v]
+  [_f nm _v & _]
   (when (#{"omp.is_target_device" "omp.is_gpu" "omp.flags" "omp.version" "omp.requires" "omp.target_triples" "omp.host_ir_filepath"} nm)
     (refuse (str "the dialect attribute " nm " on an operation"))))
 

@@ -1,0 +1,120 @@
+(ns arbace.mlir.ods-examples
+  "The ODS tables of mlir/examples' own dialects (queue 633, L13; doc/mlir/ODS.md, \"L13: the examples' own dialects (as
+  built)\"): each table of mlir/ods-examples/tools.edn's :tables (a chapter's Ops.td or MyExtension.td) read alone by
+  arbace.asm.tablegen's read-td through arbace.mlir.ods's part and merge, exactly as mlir/ods.edn's files are, into
+  mlir/ods-examples/NAME.edn. One table a chapter (the chapters define the same op names differently). `-main` is bin/repr-mlir
+  ods-examples' verbs: gen, check (byte for byte against the committed tables, the overlap with mlir/ods.edn, the negative
+  controls)."
+  (:require [arbace.mlir.ods :as ods]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+(defn tools-data "mlir/ods-examples/tools.edn read." [^String root]
+  (binding [*read-eval* false] (read-string (slurp-text (str root "/mlir/ods-examples/tools.edn")))))
+
+(defn header ^String [^String name {:keys [file]}]
+  (str "mlir/ods-examples/" name ".edn: the ODS table of mlir/" file " (queue 633, L13; doc/mlir/ODS.md), made by bin/repr-mlir "
+       "ods-examples gen (arbace.mlir.ods-examples on arbace.mlir.ods) from llvm-project 23.1.5's mlir/examples; do not edit"))
+
+(defn- list-line
+  "The part's list line LABEL TAB REL TAB DIRS: the file relative to mlir/, its name relative to its first include directory
+  (its own), the include directories as absolute paths. `src-dir` replaces the file's own directory (a control's edited copy)."
+  ^String [^String mlir-dir {:keys [file include]} src-dir]
+  (let [dirs (map #(str mlir-dir "/" %) include)
+        own (str mlir-dir "/" (subs file 0 (.lastIndexOf ^String file "/")))
+        rel (subs file (inc (.lastIndexOf ^String file "/")))]
+    (str file "\t" rel "\t" (str/join ":" (if src-dir (cons src-dir dirs) dirs)) "\n")))
+
+(defn table-text
+  "The table NAME (spec from :tables) made in WORK: its file read alone (arbace.mlir.ods/parts), the part merged
+  (merge-parts). Throws when the file does not read."
+  ([mlir-dir work name spec] (table-text mlir-dir work name spec nil))
+  ([^String mlir-dir ^String work ^String name spec src-dir]
+   (let [lst (str work "/" name ".list") part (str work "/" name ".part")]
+     (spit-text lst (list-line mlir-dir spec src-dir))
+     (let [log (with-out-str (ods/parts lst part))]
+       (when-not (re-find #" ok\s*$" log) (throw (ex-info (str "ods-examples: " name ": " (str/trim log)) {}))))
+     (ods/merge-parts [part] (header name spec)))))
+
+(defn- keyed
+  "A table's entries by section and key: :ops by [name def], :dialects by name, the others by :key or :def."
+  [t]
+  (into {} (for [sec [:dialects :ops :attrs-types :interfaces :enums :constraints]
+                 e (get t sec)]
+             [[sec (case sec :ops [(:name e) (:def e)] :dialects (:name e) (or (:key e) (:def e)))] e])))
+
+(defn overlap
+  "The entries the example's table shares with mlir/ods.edn by key: [same differing [key ...]]. The reader looks a key up in
+  the tool's table first: a shared key must hold the same entry."
+  [core-text ex-text]
+  (let [c (keyed (read-string core-text)) x (keyed (read-string ex-text))
+        shared (filter #(contains? c %) (keys x))
+        diff (sort (map pr-str (remove #(= (c %) (x %)) shared)))]
+    [(- (count shared) (count diff)) diff]))
+
+(defn- edit-once ^String [^String text ^String from ^String to what]
+  (let [i (.indexOf text from)]
+    (when (or (neg? i) (not= i (.lastIndexOf text from)))
+      (throw (ex-info (str what ": the control's :from is not in it exactly once: " (pr-str from)) {})))
+    (str (subs text 0 i) to (subs text (+ i (count from))))))
+
+(defn gen
+  "Every table into OUT-DIR/NAME.edn; a line each."
+  [^String root ^String mlir-dir ^String work ^String out-dir]
+  (doseq [[name spec] (sort-by key (:tables (tools-data root)))]
+    (let [t0 (System/currentTimeMillis) text (table-text mlir-dir work name spec)]
+      (spit-text (str out-dir "/" name ".edn") text)
+      (println (str "repr-mlir ods-examples: " name " (" (:file spec) ") in " (- (System/currentTimeMillis) t0) " ms: "
+                    (count (:ops (read-string text))) " ops"))
+      (flush))))
+
+(defn check
+  "Every table made into WORK/out and compared byte for byte with mlir/ods-examples/NAME.edn; its overlap with mlir/ods.edn
+  (every shared key the same entry); then the controls of CONTROLS (test/mlir/controls-ods-examples.edn: the table made from
+  its file with :from replaced by :to must differ from the committed one). True when all hold."
+  [^String root ^String mlir-dir ^String work ^String controls]
+  (let [data (tools-data root)
+        core (slurp-text (str root "/mlir/ods.edn"))
+        ok (atom true)
+        bad! (fn [msg] (println msg) (reset! ok false))]
+    (doseq [[name spec] (sort-by key (:tables data))]
+      (let [text (table-text mlir-dir work name spec)
+            committed (str root "/mlir/ods-examples/" name ".edn")
+            _ (spit-text (str work "/out/" name ".edn") text)
+            [same diff] (overlap core text)]
+        (if (and (.exists (java.io.File. committed)) (= text (slurp-text committed)))
+          (println (str "repr-mlir ods-examples: " committed " is the generator's, byte for byte"))
+          (bad! (str "repr-mlir ods-examples: " committed " differs from the generator's (" work "/out/" name ".edn)")))
+        (if (empty? diff)
+          (println (str "repr-mlir ods-examples: " name ": " same " entries shared with mlir/ods.edn, each the same"))
+          (bad! (str "repr-mlir ods-examples: " name ": " (count diff) " shared keys differ from mlir/ods.edn: "
+                     (str/join ", " (take 5 diff)))))
+        (flush)))
+    (doseq [{cname :name table :table from :from to :to} (binding [*read-eval* false] (read-string (slurp-text controls)))]
+      (let [spec (get (:tables data) table)
+            src (str mlir-dir "/" (:file spec))
+            dir (str work "/controls/" cname)
+            _ (spit-text (str dir "/" (subs src (inc (.lastIndexOf src "/")))) (edit-once (slurp-text src) from to (str "control " cname)))
+            text (table-text mlir-dir (str work "/controls") table spec dir)]
+        (if (= text (slurp-text (str root "/mlir/ods-examples/" table ".edn")))
+          (bad! (str "repr-mlir ods-examples: control " cname ": the table " table " made with its file edited is the committed one, NOT a failure"))
+          (println (str "repr-mlir ods-examples: control " cname ": the table " table " made with its file edited differs, as it must")))))
+    @ok))
+
+(defn -main
+  "gen ROOT MLIR-DIR WORK: the tables into mlir/ods-examples; check ROOT MLIR-DIR WORK CONTROLS."
+  [& args]
+  (let [[verb root mlir-dir work controls] args
+        st (case verb
+             "gen" (do (gen root mlir-dir work (str root "/mlir/ods-examples")) 0)
+             "check" (if (check root mlir-dir work controls) 0 1)
+             (do (println "arbace.mlir.ods-examples: unknown verb" verb) 2))]
+    (flush)
+    (System/exit st)))

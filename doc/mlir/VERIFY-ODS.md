@@ -133,7 +133,9 @@ expected one. It agrees on all 255.
   `'arith.addi' op operand #0 must be signless-non-zero-bitwidth-integer-like, but got 'f64'`;
 - `cmpi-no-predicate`: a generic `arith.cmpi` without its predicate (`requires attribute 'predicate'`);
 - `alloc-segments`: `memref.alloc` with `operandSegmentSizes = array<i32: 0, 0>` and one operand (`verifyValueSizeAttr`);
-- `extf-attr`: `arith.extf` with `fastmath = 3 : i32` (the attribute constraint).
+- `extf-attr`: `arith.extf` with `fastmath = 3 : i32` (the attribute constraint);
+- `parse-time-hook-off` (queue 633, P10): Dialect/Vector/invalid.mlir#234 judged with the read's parse-time checks off
+  (`*parse-time?*` false). It must lose its match; its positive half, the run's own verdict, must be `:match`.
 
 The four text controls also check the positive half: the first diagnostic must be their `:expect`.
 
@@ -248,6 +250,28 @@ c80d119b1 (`4a7194a5a`; 99 s, 1.69 GiB): the same counts. Re-recorded at M5, on 
 C 11 matched, 1,860 none, 1 unexpected, 529 unread, the rest as above; against 9b3c69451's own record (A 310 match, 6 refused;
 C 1,826 none, 40 none with refusals, 528 unread: six sections from none to unread with mlir2-1208's merges since 92848aa8b)
 the moves are M4's alone, and M5's dialect hooks on E1g's registry move none.
+
+**The read through K's parse-time hook (queue 633, P10).** Since P9 the reader resolves the SSA names, so a section whose
+first error in mlir-opt is a parse-time ODS check, made on an op before a later name error stops the parse, was read up to that
+name error and left unread here. The check now reads as `diag check` reads (DECISION 633-M10): `read-section` binds
+`chk/*parse-time*` with arbace.mlir.diag.check's hook installed as the reader's `g/op-parsed-hook`, so K's three parse-time checks
+run on each op as the reader makes it, the first failure recorded and never thrown. When the read succeeds, the hook's record is
+not used: `verify-section` makes the same checks in parse order from the forms, as before. When the read fails after a recorded
+failure (a reader error or a custom op later in the section), mlir-opt stopped at that failure: it is the section's one diagnostic
+(phase `:parse`, marked after a refusal when the hook met one first), judged against the directives. The controls' own texts are
+read the same way. Re-recorded on mlir2-P-print at mlir2-1208 6f199686f (2026-12-09; 122 s): five A sections from `:unread` to
+`:match`, each now giving mlir-opt's first error, which its directive expects:
+
+| Section | Was unread at (the reader) | Now matched (K's parse-time check, mlir-opt's first error) |
+|---|---|---|
+| Dialect/Arith/invalid.mlir#36 | `expected operation name in quotes` | `'arith.cmpi'`'s `'lhs' must be signless-non-zero-bitwidth-integer-like` (format types) |
+| Dialect/LLVMIR/invalid.mlir#124 | `custom op 'llvm.metadata' is unknown` | `'llvm.cmpxchg' op attribute 'access_groups' failed to satisfy constraint` (inherent attributes) |
+| Dialect/Vector/invalid.mlir#161 | `custom op 'into' is unknown` | `'vector.maskedstore' op attribute 'alignment' failed to satisfy constraint` |
+| Dialect/Vector/invalid.mlir#162 | `custom op 'into' is unknown` | the same |
+| Dialect/Vector/invalid.mlir#234 | `use of value '%b' expects different type than prior uses` (P9's name error) | `vector.transfer_write`'s `'dest'` type check |
+
+A 320 match (was 315 and 5 unread); nothing else moved; the eight controls fail as they must. The read level's round trip stays
+without the hook (the coordinator, 2026-12-09; doc/mlir/OPS-P.md, "P9").
 
 ## 4. Decisions
 

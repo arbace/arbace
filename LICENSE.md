@@ -2141,11 +2141,39 @@ covers what.
   printers) and `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp` (`parseRangeType`, `printRangeType`); `format.ae`'s transformers of
   the TypesMatchWith subclasses of `mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOps.td`, `ArmSVE/IR/ArmSVE.td`,
   `SPIRV/IR/SPIRVAtomicOps.td`, `SPIRV/IR/SPIRVImageOps.td` and `EmitC/IR/EmitC.td`; from the same pin, under the same licence.
+  Since queue 633's D-format4 `directives3.ae` also ports the test dialect's custom directives of
+  `mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp` (`parseCustomDirectiveOperands` through
+  `printCustomDirectiveOptionalOperandRef`), and `format.ae` the transformer `getGetValueTypeOpValueType` of
+  `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp`; from the same pin, under the same licence.
+  Since queue 633's D-format5 (doc/mlir/FORMAT.md, "D-format5") also `arbace/repr/mlir/ops/verify_acc.ae` (`arbace.repr.mlir.ops.verify-acc`:
+  the `verify()` of LoopOp, UpdateOp, WaitOp, ExitDataOp and EnterDataOp with their helpers, `mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp`,
+  the DeviceType enum's order of `mlir/include/mlir/Dialect/OpenACC/OpenACCOps.td`) and `arbace/repr/mlir/ops/verify_tier2.ae`
+  (`arbace.repr.mlir.ops.verify-tier2`: SubgroupReduceOp::verify and verifyReduceOpAndType of `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`,
+  ConstantOp::verify and verifyConstantType, FuncOp::verifyType and verifyBody of `mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp`,
+  verifyTrait of `mlir/include/mlir/Interfaces/FunctionInterfaces.h`, verifySparseLoopOp of
+  `mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp`), and the messages of `test/mlir/format-cases.edn`'s D-format5 cases;
+  from the same pin, under the same licence; written by hand.
+  Since queue 633's D-verify (doc/mlir/VERIFY.md, "D-verify: tier 2's C++ verifiers (as built)") also, ported by hand from the
+  same pin under the same licence: `arbace/repr/mlir/ops/verify_shard.ae` (`mlir/lib/Dialect/Shard/IR/ShardOps.cpp`,
+  `mlir/include/mlir/Dialect/Shard/IR/ShardOps.h`), `verify_acc.ae`'s D-verify sections (`mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp`,
+  `OpenACCCG.cpp`, `mlir/include/mlir/Dialect/OpenACC/AtomicInterfaces.td`), `verify_gpu.ae` and the mma_matrix type's verifyInvariants
+  in `arbace/repr/mlir/attrs/gpu.ae` (`mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`), `verify_sparse.ae`, the encoding's verifyEncoding in
+  `attrs/sparse_tensor.ae` and the tensor encoding's hook in `builtin_checked.ae` and `builtin.ae`
+  (`mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp`, `mlir/lib/AsmParser/TypeParser.cpp`), `verify_nvgpu.ae`
+  (`mlir/lib/Dialect/NVGPU/IR/NVGPUDialect.cpp`), the quant types' verifyInvariants in `attrs/quant.ae`
+  (`mlir/lib/Dialect/Quant/IR/QuantTypes.cpp`), `verify_dlti.ae` and the entries' verify in `attrs/dlti.ae`
+  (`mlir/lib/Dialect/DLTI/DLTI.cpp`, `mlir/lib/Interfaces/DataLayoutInterfaces.cpp`, `mlir/include/mlir/Interfaces/DataLayoutInterfaces.td`),
+  `verify_ml_program.ae` (`mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp`) and `verify_tier2b.ae`
+  (`mlir/lib/Dialect/Async/IR/Async.cpp`, `mlir/lib/Dialect/PDL/IR/PDL.cpp`, `mlir/lib/Dialect/Shape/IR/Shape.cpp`,
+  `mlir/lib/Dialect/Traits.cpp`, `mlir/lib/Interfaces/DestinationStyleOpInterface.cpp`), and the messages of
+  `test/mlir/format-cases.edn`'s D-verify cases; written by hand.
 - `arbace/repr/mlir.ae` and `arbace/repr/mlir/` (`arbace.repr.mlir`, `.lex`, `.affine`, `.builtin`, `.generic`, `.print`, `.full`: repr/mlir's
   reader and printer, doc/mlir/SPEC.md, ML3), `test/mlir/read_judge.ae` and `test/mlir/read-samples.mlir`: `lex.ae` follows
   `mlir/lib/AsmParser/Lexer.cpp`, `Token.cpp` and `TokenKinds.def` (the tokens, keywords, string escapes, `{-#`/`#-}`) and
   `DialectSymbolParser.cpp`'s `parseDialectSymbolBody`; `generic.ae` `mlir/lib/AsmParser/Parser.cpp` (the generic operation,
   regions, blocks, block arguments, successors, properties, the top level's aliases and file metadata) and `LocationParser.cpp`;
+  since queue 633's P9 `names.ae` (`arbace.repr.mlir.names`) `Parser.cpp`'s OperationParser value and block tables (the SSA name
+  scopes, addDefinition, resolveSSAUse, the blocks' forward references, finalize);
   `builtin.ae` `TypeParser.cpp`, `AttributeParser.cpp` and `DialectSymbolParser.cpp` (the builtin types and attributes, dialect
   symbols kept opaque); `affine.ae` `AffineParser.cpp`; `print.ae` `mlir/lib/IR/AsmPrinter.cpp`'s generic form (`printGenericOp`,
   `printEscapedString`'s escapes, `isDialectSymbolSimpleEnoughForPrettyForm`) and the affine expressions' precedence of
@@ -2238,6 +2266,13 @@ covers what.
   `mlir/lib/Target/IRDLToCpp/IRDLToCpp.cpp` generates, `BlockTensorDescAttr::hasDefaultsOnly` of
   `mlir/lib/Dialect/XeGPU/IR/XeGPUDialect.cpp`) and in `arbace/repr/mlir.ae` (`mlir/lib/IR/AsmPrinter.cpp`'s verifyOpAndAdjustFlags
   rule), and the messages of `test/mlir/verify_unit.ae`'s tier-2 cases: the same source and license; written by hand.
+  Since queue 633 M7 (doc/mlir/VERIFY.md, 633-M27) also `arbace/mlir/spirv_types.ae` (`arbace.mlir.spirv-types`: SPIRVDialect::parseType
+  and printType, `mlir/lib/Dialect/SPIRV/IR/SPIRVDialect.cpp`), `ops/verify_smt.ae`'s SolverOp and CheckOp verifyRegions
+  (`mlir/lib/Dialect/SMT/IR/SMTOps.cpp`) and ConstrainParamsOp::verify (`mlir/lib/Dialect/Transform/SMTExtension/SMTExtensionOps.cpp`),
+  `arbace/mlir/verify.ae`'s verifyPossibleTopLevelTransformOpTrait (`mlir/lib/Dialect/Transform/Interfaces/TransformInterfaces.cpp`) with
+  the transform type interfaces' implementers (`mlir/include/mlir/Dialect/Transform/IR/TransformTypes.td`,
+  `mlir/test/lib/Dialect/Transform/TestTransformDialectExtension.{td,cpp}`, `mlir/lib/Dialect/Transform/PDLExtension/PDLExtension.cpp`),
+  and the messages of `test/mlir/verify_unit.ae`'s M7 cases: the same source and license; written by hand.
 - `arbace/repr/mlir/ops/scf.ae`, `affine.ae`, `linalg.ae` and `build.ae` (`arbace.repr.mlir.ops.scf`, `.affine`, `.linalg`,
   `.build`: MLIR's custom syntax, queue 633 track E2, ML4, doc/mlir/OPS-E2.md), the SSA-id mode of `arbace/repr/mlir/affine.ae`,
   `test/mlir/ops_e2.ae`, `test/mlir/controls-ops-e2.edn`, `test/mlir/linalg_named.ae` and the generated
@@ -2317,6 +2352,21 @@ covers what.
   (`parseControlAttribute`, `LoopOp`, `BranchConditionalOp`), `MemoryOps.cpp` (`VariableOp`, `LoadOp`, `StoreOp`, the memory
   access attributes), `SPIRVDialect.cpp`'s `print(PointerType)` and `SPIRVBase.td`'s StorageClass, LoopControl and MemoryAccess,
   with E1's cases in `test/mlir/ops_e1.ae` and `test/mlir/controls-ops-e1.edn`; the same pin and license, by hand, no code copied.
+- `arbace/repr/mlir/ops/toy.ae` (`arbace.repr.mlir.ops.toy`), `arbace/repr/mlir/ops/my_extension.ae` (`arbace.repr.mlir.ops.my-extension`),
+  `arbace/repr/mlir/tools.ae` (`arbace.repr.mlir.tools`), L13's
+  additions to `arbace/repr/mlir/asm.ae` (`*tool*`, `def-key`: the registry of the tool a section's RUN line names),
+  `arbace/mlir/ods_examples.ae` (`arbace.mlir.ods-examples`), `test/mlir/tools_unit.ae`, `test/mlir/tools-cases.edn` and
+  `test/mlir/controls-ods-examples.edn` (MLIR's crop, queue 633 track L13, doc/mlir/ODS.md, "L13: the examples' own dialects (as
+  built)"): hand ports of the C++ syntax of `mlir/examples/toy/Ch2`-`Ch7/mlir/Dialect.cpp` (`parseBinaryOp`, `printBinaryOp`,
+  `ConstantOp::parse`/`print`, `FuncOp::parse`/`print`, Ch7's `ToyDialect::parseType`/`printType`), `mlir/lib/IR/Dialect.cpp`'s
+  default `Dialect::parseAttribute`/`parseType` (no hook), `mlir/examples/transform/Ch4/lib/MyExtension.cpp`'s
+  `HasOperandSatisfyingOp::verify` and `implementSameTransformInterface`, and of the registries of `mlir/examples/toy/Ch2`-`Ch7/toyc.cpp` and
+  `mlir/examples/transform/Ch2`-`Ch4/transform-opt/transform-opt.cpp`; `mlir/ods-examples/*.edn` are generated by
+  `arbace/asm/tablegen.ae` and `arbace/mlir/ods.ae` from `mlir/examples/toy/Ch2`-`Ch7/include/toy/Ops.td` (and
+  `ShapeInferenceInterface.td`) and `mlir/examples/transform/Ch2`-`Ch4/include/MyExtension.td` (and Ch3's `MyExtensionTypes.td`),
+  their summaries, formats, predicates and C++ snippets the LLVM Project's text; all from `llvm-project-23.1.5.src.tar.xz` (the
+  pin of `test/mlir/corpora.edn`), under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); the code
+  written by hand, no code copied; `mlir/ods-examples/tools.edn` and the test texts are Arbace's own (each case cites its file).
 - `arbace/repr/mlir/bytecode.ae`, `bytecode_io.ae`, `bytecode_td.ae`, `bytecode_builtin.ae`, `bytecode_read.ae`,
   `bytecode_write.ae`, `bytecode_dialects.ae`, `bytecode_llvm.ae` (L2), `bytecode_props.ae` (L3) and `bytecode_quant.ae` (L4), and `apfloat.ae` (shared with the printer's entry above since queue 633's
   L2) (`arbace.repr.mlir.bytecode` and its parts: MLIR's bytecode, ML7, queue 633 track L, doc/mlir/BYTECODE.md),
@@ -2602,6 +2652,35 @@ covers what.
   names), `llvm/lib/IR/BasicBlock.cpp` (splitBasicBlockBefore), `llvm/include/llvm/Support/GenericLoopInfoImpl.h` (the
   loop's block order) and `llvm/lib/IR/AsmWriter.cpp` (printFunction's and maybePrintCallAddrSpace's address space); no code
   copied.
+- The Q8 first step's parts of `arbace/mlir/llvm/writer.ae` (`find-struct-types`, the type block), `arbace/mlir/llvm/ompb.ae`
+  (the sizes buffer's alignment, a nowait target data construct's target task) and `arbace/mlir/llvm/tool.ae`
+  (`chunk-stderr`, `near-miss-stderr`) (the three `2>&1` files; MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q8's first step: the
+  three `2>&1` files"; queue 633, track Q8): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of
+  `test/mlir/corpora.edn`), function for function: `llvm/lib/IR/TypeFinder.cpp` (run, incorporateType, incorporateValue,
+  incorporateMDNode, incorporateAttributes), `llvm/lib/IR/AsmWriter.cpp` (TypePrinting::incorporateTypes),
+  `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (emitOffloadingArrays' sizes buffer, createTargetData's TaskBodyCB and its
+  emitTargetTask) and `mlir/lib/Support/ToolUtilities.cpp` (splitAndProcessBuffer's buffers and near misses); no code copied.
+- `arbace/mlir/llvm/rocdl.ae` and the Q8 third step's parts of `arbace/mlir/llvm.ae` (the ROCDL dialect's translation; MLIR's
+  crop, ML9, doc/mlir/TRANSLATE.md, "Q8's third step: rocdl.mlir"; queue 633, track Q8): ports of the LLVM Project's C++ and
+  TableGen from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`):
+  `mlir/lib/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.cpp` (amendOperation), `mlir/include/mlir/Dialect/LLVMIR/ROCDLOps.td`
+  (ROCDL_SpecialIdRegisterOp's and ROCDL_BarrierOp's llvmBuilders), `ROCDLAttrs.td` and `ROCDLEnums.td` (the intrinsic integer
+  enums' cases, as data), `LLVMInterfaces.td` (IntrinsicIntegerAttrInterface's getIntegerAttr) and
+  `mlir/lib/Target/LLVMIR/ModuleTranslation.cpp` (createIntrinsicCall's immargs, convertDialectAttributes' order); no code copied.
+- The Q8 second step's parts of `arbace/mlir/llvm/{ompb,omp}.ae` (omp.iterator's affinities and dependences; MLIR's crop, ML9,
+  doc/mlir/TRANSLATE.md, "Q8's second step: omp.iterator's affinities and dependences"; queue 633, track Q8): ports of the LLVM
+  Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (IteratorInfo, convertIteratorRegion, fillIteratorLoop,
+  storeAffinityEntry, buildAffinityData, buildDependData, convertOmpTaskOp's and convertOmpTarget's free),
+  `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (createIteratorLoop, createTask's and emitTargetTask's DepArray and NumDeps) and
+  `llvm/lib/IR/IRBuilder.cpp` (CreateMalloc's array size); no code copied.
+- DECISION 633-Q8-1 (a)'s parts of `arbace/mlir/llvm/{ompb,omp}.ae` (the host_eval trip count's name, CodeExtractor's outputs;
+  MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "DECISION 633-Q8-1 (a): split-file's inputs in the level"; queue 633, track Q8): ports
+  of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (initTargetRuntimeAttrs' trip count),
+  `llvm/include/llvm/Frontend/OpenMP/OMPIRBuilder.h` (calculateCanonicalLoopTripCount's default Name) and
+  `llvm/lib/Transforms/Utils/CodeExtractor.cpp` (findInputsOutputs' outputs, constructFunctionDeclaration's aggregate,
+  emitFunctionBody's output stores, emitReplacerCall's reloads, insertReplacerCall's replacement); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
@@ -2705,6 +2784,20 @@ covers what.
   `llvm/lib/Support/APFloat.cpp` (the fltSemantics table, initFromIEEEAPInt, convert, normalize, handleOverflow, makeNaN,
   isDenormal) and `mlir/lib/ExecutionEngine/APFloatWrappers.cpp` (printApFloat's `%lg`); no code copied. Under the Apache License
   2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
+- `arbace/mlir/greedy.ae`, `arbace/mlir/fold.ae`, `arbace/mlir/math_approx.ae` and `arbace/mlir/math_expand.ae` (the shared greedy
+  driver, the folds and the math passes, doc/mlir/MLIRI.md §18; queue 633, D-math, the driver built from track L's port of
+  7b83bcd66): written after the same pin, `greedy.ae` ports `mlir/lib/Transforms/Utils/GreedyPatternRewriteDriver.cpp`,
+  `mlir/lib/Transforms/Utils/FoldUtils.cpp` (OperationFolder's tryToFold, insertKnownConstant), `mlir/lib/Rewrite/PatternApplicator.cpp`,
+  `mlir/lib/Transforms/Utils/RegionUtils.cpp` (simplifyRegions' dead code erasure and block merging), `mlir/lib/IR/Operation.cpp`'s
+  trait folds and `mlir/lib/Interfaces/SideEffectInterfaces.cpp`'s wouldOpBeTriviallyDead; `fold.ae` ports the folders of
+  `mlir/lib/Dialect/Arith/IR/ArithOps.cpp`, `mlir/include/mlir/Dialect/CommonFolders.h`, `mlir/lib/Dialect/Vector/IR/VectorOps.cpp`
+  (broadcast, shape_cast, extract, insert), `mlir/lib/Dialect/Tensor/IR/TensorOps.cpp` (dim, splat) and
+  `mlir/lib/Dialect/Math/IR/MathOps.cpp` (powf), and ArithDialect::materializeConstant; `math_approx.ae` ports
+  `mlir/lib/Dialect/Math/Transforms/PolynomialApproximation.cpp` with `mlir/test/lib/Dialect/Math/TestPolynomialApproximation.cpp`;
+  `math_expand.ae` ports `mlir/lib/Dialect/Math/Transforms/ExpandOps.cpp` and its pass's `ops` option; the polynomials'
+  coefficients are the LLVM Project's (Cephes' and Eigen's, as PolynomialApproximation.cpp credits them); no code copied. Under the
+  Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); `test/mlir/math_passes_check.ae`,
+  `test/mlir/math-passes.edn` and `test/mlir/math-passes/` are Arbace's own.
 - `test/mlir/mliri-own/` (mliri's own tests, doc/mlir/MLIRI.md §4; queue 633, N2) is Arbace's own; mliri's Linalg YAML table
   (`arbace.mlir.mliri/linalg-yaml-table`) is made at each run from the pinned `LinalgNamedStructuredOps.yaml` (Apache License 2.0
   with the LLVM Exceptions), nothing of it committed.

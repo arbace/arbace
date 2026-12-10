@@ -468,6 +468,215 @@ Across all dialects the ops use 112 custom directives. The most used are `Dynami
 `AsyncDependencies` (27), `DeviceTypeOperandsWithKeywordOnly` (26), `Var` and `VarPtrType` (18 each), `RecipeSym` (16)
 and `SemiFunctionType` (12). (Before OpenMP and OpenACC: 3,206 ops, 535 attributes and types, 68 custom directives.)
 
+## L13: the examples' own dialects (as built)
+
+Queue 633, track L13, branch `mlir2-L-examples`. The 22 sections of tier 2 under `Examples/Toy/Ch2`-`Ch7` and
+`Examples/transform/Ch2`-`Ch4` are not mlir-opt's: their RUN lines run the example's own tool (`toyc-chN`,
+`transform-opt-chN`), which registers dialects and ops mlir-opt does not. They now read under that tool's registry.
+
+### The tables
+
+    bin/repr-mlir ods-examples gen      mlir/ods-examples/NAME.edn made afresh, one table a chapter (make mlir-ods-examples-gen)
+    bin/repr-mlir ods-examples check    the same into .tmp/repr-mlir/ods-examples/, byte for byte against mlir/ods-examples/, the
+                                        keys each table shares with mlir/ods.edn equal to mlir/ods.edn's, then the negative
+                                        controls of test/mlir/controls-ods-examples.edn               (make mlir-ods-examples-check)
+
+- `mlir/ods-examples/tools.edn` names each table and the tool that uses it:
+  - `:tables` gives each table's file and its include directories (relative to the pin's `mlir/`).
+  - `:tools` gives each tool's table, dialects, ports and `:stock`, and cites the pin's lines.
+- `arbace.mlir.ods-examples` (`arbace/mlir/ods_examples.ae`) reads each chapter's `.td` alone with `arbace.asm.tablegen`'s
+  `read-td`. It then makes the table as `arbace.mlir.ods` makes `mlir/ods.edn` (`ods/parts`, `ods/merge-parts`).
+- There are nine tables, never one merged table: the chapters redefine the same ops differently.
+  - `toy-ch2`..`toy-ch7`: from `examples/toy/ChN/include/toy/Ops.td`, with `ShapeInferenceInterface.td` from Ch4. They hold
+    9, 9, 10, 10, 10 and 12 ops.
+  - `transform-ch2`..`transform-ch4`: from `examples/transform/ChN/include/MyExtension.td`, with Ch3's `MyExtensionTypes.td`. They
+    hold 1, 2 and 1 ops. Ch3 also defines the type `!transform.my.call_op_interface`.
+- Each table also holds what it includes from `mlir/include` (the builtin and interface definitions).
+  - `check` holds those shared entries equal to `mlir/ods.edn`'s.
+  - `mlir/ods.edn` and its generator's dialect list are unchanged.
+- The two controls each change one table's text and must be found to differ:
+  - Ch7's `PrintOp` format is edited.
+  - Ch3's `my.call_to_op` is renamed.
+
+### The registry of a section's tool
+
+- `arbace.repr.mlir.tools` (`arbace/repr/mlir/tools.ae`) takes the tool from the file's first RUN line, the first word after
+  `RUN:` with `not` skipped (`run-tool`).
+- `call-with-tool` binds `arbace.repr.mlir.asm/*tool*` to that tool's registry, built once. A tool that is not modelled is
+  mlir-opt's: nothing is bound, and the reader is unchanged.
+- The round trip's `check-list` (`arbace/repr/mlir.ae`) binds it for each section.
+- A registry is the chapter's table indexed (`:op-index`, `:constraint-index`, `:by-mnemonic`), the tool's dialects and
+  its ports (`:ops`, `:dialect-hooks`).
+- The reader's lookups consult `*tool*` first. They are `asm.ae`'s `op-def`, `op-entry`, `constraint`, `dialect-registered?`,
+  `registered-dialect?`, `unknown-op!` and `dialect-parse`, and `attrs.ae`'s `def-of` and dialect hooks.
+- The caches keyed by op name, which must not mix chapters, are handled as follows:
+  - `format.ae`'s compiled formats and printer plans are keyed by `asm/def-key`: `[TOOL NAME]` for a tool's own op.
+  - `asmprinter.ae`'s result-name cache is not used under a tool, as under `*stock*`.
+
+The tools' registries, as the pin builds them:
+
+- `toyc-chN` (`examples/toy/ChN/toyc.cpp`): its `MLIRContext` loads the toy dialect alone; the builtin dialect is always loaded.
+  - `func::registerAllExtensions` (Ch5-Ch7) and the inliner interface add no dialect.
+  - So a `func.func` under `toyc-ch7` is "Dialect `func' not found for custom op 'func.func' ", as `toyc` says.
+  - The chapter's table defines the toy ops.
+  - Their C++ syntax is ported in `arbace.repr.mlir.ops.toy` from `examples/toy/ChN/mlir/Dialect.cpp`. Ch7's lines are cited
+    below; Ch2-Ch6 have the same functions at their own lines.
+    - `parseBinaryOp`/`printBinaryOp` (110-154): `toy.add` and `toy.mul`.
+    - `ConstantOp::parse`/`print` (177-194), with `parseAttribute<DenseElementsAttr>`'s "invalid kind of attribute specified".
+    - `FuncOp::parse`/`print` (324-346) over `function_interface_impl`.
+    - Ch7's `ToyDialect::parseType`/`printType` (582-632): `!toy.struct<...>`, read as
+      `(dialect-type "toy" "struct" {:elementTypes [...]})`, with its message for an element that is neither a tensor nor a
+      struct.
+  - Ch2-Ch6 have no type or attribute hook. `mlir/lib/IR/Dialect.cpp:61-79`'s defaults give "dialect 'toy' provides no type
+    parsing hook" at the symbol's name location (`DialectSymbolParser.cpp:43-46`).
+- `transform-opt-chN` (`examples/transform/ChN/transform-opt/transform-opt.cpp`) is `registerAllDialects`,
+  `registerAllExtensions` and `registerMyExtension`.
+  - That is mlir-opt's registry without `mlir/test/lib` (`*stock*`) plus the chapter's extension.
+  - The extension's ops have declarative formats, read by the format engine from the chapter's table.
+  - Ch3's type is found by `TransformDialect::parseType`'s mnemonic lookup (`TransformDialect.cpp:143-157`) through
+    `attrs.ae`'s `def-of`.
+
+The format engine's type-interface check (`format.ae`'s `type-isa`, D-format4's; 633-L13-2) sees the chapter's types under a
+tool:
+
+- `class-entry` and `by-mnemonic` look in the tool's `:fmt-classes` and `:fmt-by-mnemonic` first.
+- `interface-isa`'s tests are `arbace.mlir.preds`' `class-test`, made over the tool's `:merged` table: `mlir/ods.edn` with the
+  chapter's definitions it lacks. They are kept in the tool's `:memo`.
+- So `transform.apply_cse to %h : !transform.my.call_op_interface` reads under `transform-opt-ch3`: Ch3's type declares
+  `TransformHandleTypeInterface`.
+- `transform.param.constant 4 : i64 -> !transform.my.call_op_interface` gives MLIR's "invalid kind of type specified".
+
+The verifiers (633-L13-1):
+
+- The diag judge (`arbace.mlir.diag.check`'s job) reads and verifies each section under its tool, as the round trip does.
+- `arbace.mlir.verify` runs a verifier a tool registers for its own op (its `:ops`).
+- Ch4's `HasOperandSatisfyingOp::verify` (`examples/transform/Ch4/lib/MyExtension.cpp:169-202`, with
+  `implementSameTransformInterface`, `:60-74`) is ported in `arbace.repr.mlir.ops.my-extension`. It is registered for
+  `transform-opt-ch4` alone (`tools.edn`'s `:ports #{:my-extension-ch4}`).
+- Its loop over the terminator's operands and the op's results is `llvm::enumerate` over the two ranges:
+  - `STLExtras.h`'s `zip_enumerator` ends with the first range, so terminator operand #i meets result #i (the position's
+    result, #0, first). The message names result #(i+1).
+  - An assertions build asserts first that the two ranges have the same length.
+  - So the pin rejects `Examples/transform/Ch4/multiple.mlir`'s matcher: it yields one handle for the results
+    `(!transform.param<i32>, !transform.any_op)`. The pin aborts or reports the error, by build.
+  - That test is unsupported upstream unless the examples are built (`test/Examples/lit.local.cfg`).
+  - The port keeps the C++: the row's verdict is MLIR's own (DECISION 633-L13-3).
+
+`arbace.mlir.verify-ods`' class tests (633-L13-4):
+
+- Its type constraints are `mlir/preds.edn`'s translations, made over `mlir/ods.edn` alone. An interface's class test lists
+  the implementers `mlir/ods.edn` has.
+- Under a tool, `use-expr` and the storage types' test build their own tests:
+  - `arbace.mlir.preds/retranslate-leaves` translates the table's translator leaves again over the tool's `:merged` table,
+    as `build-table` translates them. Hand leaves and refused ones stay as the table has them.
+  - The context is the one `format.ae`'s `interface-isa` uses. The context, the index and each use's expression are kept in
+    the tool's `:memo`.
+- Without a tool, mlir-opt's code runs unchanged: the check of `*tool*` comes first.
+- So `transform.structured.match ... -> !transform.my.call_op_interface` verifies under `transform-opt-ch3`, as MLIR's
+  generated verifier's `llvm::isa<TransformHandleTypeInterface>` accepts it. Over `mlir/ods.edn` alone, it reported "result
+  #0 must be TransformHandleTypeInterface instance".
+
+
+### Its check
+
+- `bin/repr-mlir tools-test` (`make mlir-tools-test`; `test/mlir/tools_unit.ae` on `test/mlir/tools-cases.edn`) checks:
+  - the tools detected from seven files;
+  - six files of the examples round-tripped under their own tool;
+  - the struct type and Ch3's type read as forms;
+  - Ch3's type read where `TransformHandleTypeInterface` is required;
+  - three canonical prints of the ports;
+  - eight of MLIR's messages, each at MLIR's line and column;
+  - five verifications of Ch4's op, its four messages at the op's name, and one that verifies;
+  - Ch3's type as `transform.structured.match`'s result, verified clean (633-L13-4).
+- Its negative controls must not pass. There are sixteen:
+  - Six read a file under another tool's registry: Ch7's `struct-opt.mlir` under `toyc-ch6` ("custom op 'toy.struct_constant'
+    is unknown") and under mlir-opt ("Dialect `toy' not found"), and transform Ch2's, Ch3's and Ch4's files under another
+    chapter or under mlir-opt.
+  - Ten take one port away:
+    - the struct type hook, `toy.func`, `toy.mul` and `toy.constant`;
+    - Ch3's type definition;
+    - Ch3's definition for the format check, so its message case fails;
+    - the interface tests made over `mlir/ods.edn` alone, so the `apply_cse` case fails;
+    - verify-ods' class tests made over `mlir/ods.edn` alone, so the `structured.match` case fails with "must be
+      TransformHandleTypeInterface instance";
+    - Ch4's verifier, twice, so its pairing and non-match cases fail.
+
+### Measures (2026-12-09)
+
+- Tier 2's round trip was measured whole on `9c206776e`, before L13, and on L13's head, with the same list: 10,975 sections.
+  - Before: 10,494 pass, 453 error, 28 fail.
+  - After: 10,516 pass, 431 error, 28 fail.
+  - The 22 rows that moved are all `error → pass`: Toy Ch2-Ch7's 16 and transform Ch2-Ch4's 6. No other row changed, in result,
+    reason or stats.
+- `Examples/transform-opt/syntax-error.mlir#0` is mlir-opt's (its RUN line). Its diag row is `:pass`: MLIR's message, at the
+  expected line.
+- At first the diag judge (`arbace.mlir.diag.check`) did not bind the tool, so its tier-2 rows were unchanged (8,671 rows, the
+  same verdicts). Under mlir-opt, `Examples/transform/Ch2/invalid.mlir#0` and `Ch4/multiple.mlir#0` stayed `:fail`. The
+  follow-ups below change that.
+- The core checks on L13's head all pass:
+  - `ops-test`, `format-test`, `asm-test` and `tools-test`;
+  - `ods check`, with `mlir/ods.edn` byte for byte;
+  - `ods-examples check`;
+  - `roundtrip`: core-tier 9,343 sections (8,807 pass, 2 empty-entry-block, 534 expects-errors), conversion 784 of 785, samples
+    10 of 10;
+  - `print-check`: 181 pass, 3 refused;
+  - `diag check --verify expects valid`: expects 2,265 pass, 0 fail, 458 left; valid 4,707 of 4,707.
+
+### Follow-ups' measures (2026-12-09, `185befa38`)
+
+- Tier 2's diag judge, whole (8,671 rows), against `9c206776e`'s rows:
+  - Before: 5,460 pass, 720 fail, 1,286 left, 1,205 refused.
+  - After: 5,460 pass, 719 fail, 1,287 left, 1,205 refused.
+  - Two rows moved, both in `Examples/`:
+    - `Examples/transform/Ch2/invalid.mlir#0`: `:fail` → `:left`. It reads and verifies; its diagnostics are the transform
+      interpreter's.
+    - `Examples/transform/Ch4/multiple.mlir#0`: `:fail` → `:fail`, with MLIR's own verifier's message in place of "custom op
+      ... is unknown" (DECISION 633-L13-3).
+- Tier 2's round trip, whole: 10,516 pass, 431 error, 28 fail, row for row the same as L13's first head. Against `9c206776e`,
+  the same 22 rows moved `error → pass`.
+- The reader's speed (P9's method): the core tier's 9,343 sections by `g/parse-section`, single thread, passes 1-2 of 3 rounds
+  alternating, `9c206776e`'s `arbace/repr/mlir` against the head's.
+  - First, 14:05-14:16Z: base mean 24,490 ms, head 25,256 ms (+3.1%).
+  - The `*tool*` checks were then hoisted: `op-def`, `op-entry`, `constraint`, `def-key`, `def-of`, `class-entry` and
+    `by-mnemonic` read `*tool*` once and run mlir-opt's code unchanged without one.
+  - Again, 14:17-14:28Z: base mean 25,393 ms, head 25,708 ms (+1.2%).
+  - Both runs read the same 8,809 sections and throw the same 534.
+- The core checks on `185befa38`, all rc 0:
+  - `ops-test`, `format-test`, `asm-test` and `tools-test` (47 ok);
+  - `ods-examples check`;
+  - `diag test`: 108 of 108;
+  - `roundtrip`: core tier 8,807 pass, 2 empty-entry-block, 534 expects-errors; conversion 784 of 785; samples 10 of 10;
+  - `diag check --verify expects valid`: expects 2,265 pass, 0 fail, 458 left; valid 4,707 of 4,707.
+
+### MLIR's own rejection: `Examples/transform/Ch4/multiple.mlir#0` (DECISION 633-L13-3 (a))
+
+- Tier 2 is measured, not recorded, so this row has no class file. It is noted here instead, as one of MLIR's own
+  mismatches.
+- The pin's `HasOperandSatisfyingOp::verify` (`mlir/examples/transform/Ch4/lib/MyExtension.cpp:169-190`) requires
+  `getNumOperands() == getNumResults() - 1` of the terminator (`:177-181`).
+- It then walks `llvm::enumerate(terminator operand types, result types)` (`:182-190`), which pairs operand #i with result
+  #i. Operand #0 (`!transform.any_op`, the matched producer) meets result #0 (`!transform.param<i32>`, the position).
+- `multiple.mlir:107`'s matcher yields one handle for the results `(!transform.param<i32>, !transform.any_op)`, so MLIR
+  rejects its own test. With the length check above, the ranges differ in length: an assertions build stops on
+  `enumerate`'s assertion, and a release build reports "expects terminator operand #0 and result #1 to implement the same
+  transform interface" at `:107:21`.
+- `STLExtras.h` is not in the local pin, so its `zip_enumerator` and length assertion are read from memory. Both readings
+  reject the test.
+- The port stays faithful, because MLIR's ports do (decision (a)). Pairing operand #i with result #(i+1), as the message
+  says, was not chosen: it would not be MLIR's verifier.
+
+### 633-L13-4's measures (2026-12-09, after mlir2-1208 `6f199686f` merged)
+
+- `bin/repr-mlir verify-ods check` was run twice at the merge `25396a764` (without 633-L13-4) and twice with 633-L13-4,
+  alternating (15:01-15:08Z).
+  - All four runs give the results of the record (`6f199686f`'s `test/mlir/verify-ods-results.edn`) byte for byte, with no
+    false positive.
+  - Wall time: 95.35 and 93.97 s at the merge, 95.20 and 92.47 s with 633-L13-4. The means are 94.66 s and 93.84 s (-0.9%).
+  - Without a tool, mlir-opt's code is what runs.
+- `bin/repr-mlir tools-test`: 49 ok, rc 0, with the new verification and its control. The control fails with "'transform.structured.match' op result #0
+  must be TransformHandleTypeInterface instance, but got '!transform.my.call_op_interface'".
+  - With `verify_ods.ae` at the merge, the new case fails: the check catches the gap.
+
 ## As built: MLS6 (a) (queue 633, track M)
 
 `arbace/asm/tablegen.ae` (`arbace.asm.tablegen`) moved to `arbace/tablegen.ae` (`arbace.tablegen`), one namespace the assembly

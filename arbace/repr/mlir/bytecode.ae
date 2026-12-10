@@ -26,6 +26,7 @@
             [arbace.repr.mlir.bytecode-builtin :as bb]
             [arbace.repr.mlir.bytecode-read :as br]
             [arbace.repr.mlir.bytecode-write :as bw]
+            [arbace.repr.mlir.canonicalize :as cz]
             [arbace.filecheck :as fc]
             [arbace.mlir.lit.tools :as lt]
             [arbace.string :as str])
@@ -150,7 +151,8 @@
   "The negative controls' switches of the simulated passes (test/mlir/controls-bytecode.edn; L8, 633-L18): :callback-group
   (-test-bytecode-roundtrip's writer callbacks of tests 1 and 7 write their entry in the test dialect's group, not
   builtin's), :no-version (tests 0 and 6 write no test dialect version of their own), :lazy-threshold (-test-lazy-loading
-  takes version 1 as kLazyLoading)."
+  takes version 1 as kLazyLoading: the writer's and the reader's, L11), :lazy-eager (L11: the pass's reader loads everything,
+  lazy loading asked and not done), :lazy-custom (L11: Operation::print in the custom form whatever the top verifies)."
   #{})
 
 (def ^:dynamic *ssa-names*
@@ -523,8 +525,10 @@
     "o" "split-input-file" "elide-resource-data-from-bytecode" "verify-roundtrip" "mlir-print-op-generic"
     ;; L7 (633-L16): the use-list orders' test pass, and -verify-diagnostics over a text that expects none
     "test-verify-uselistorder" "verify-diagnostics"
-    ;; L8 (633-L18): the bytecode callbacks' test pass; -test-lazy-loading's pipeline, below kLazyLoading
-    "test-bytecode-roundtrip" "pass-pipeline"})
+    ;; L8 (633-L18): the bytecode callbacks' test pass; -test-lazy-loading's pipeline (L11: at every version)
+    "test-bytecode-roundtrip" "pass-pipeline"
+    ;; L12: the canonicalizer with its default options (arbace.repr.mlir.canonicalize)
+    "canonicalize"})
 
 (defn- read-input
   "mlir-opt's input: the bytes (a file of the pin, or one the pipeline wrote) or stdin."
@@ -683,33 +687,98 @@
       (throw (ex-info "unsupported" {::unsupported (str "-pass-pipeline " v)})))
     (throw (ex-info "unsupported" {::unsupported (str "-pass-pipeline " v)}))))
 
+(defn- op-at
+  "The op of `top` at `path` ([region block op] ... from the top)."
+  [top path]
+  (reduce (fn [op [ri bi oi]]
+            (let [rg (nth (:regions (apply hash-map (drop 4 op))) ri)]
+              (nth (drop 3 (nth (rest rg) bi)) oi)))
+          top (partition 3 path)))
+
+(defn- path-of
+  "The path of the op whose form carries the reader's lazy cell `cell` (bytecode-read's op-form), nil when none."
+  [top cell]
+  (letfn [(walk [op path]
+            (if (identical? cell (:arbace.repr.mlir.bytecode-read/lazy (meta op)))
+              path
+              (first (keep-indexed
+                      (fn [ri rg]
+                        (first (keep-indexed
+                                (fn [bi blk]
+                                  (first (keep-indexed (fn [oi o] (when (and (seq? o) (= 'op (first o))) (walk o (conj path ri bi oi))))
+                                                       (drop 3 blk))))
+                                (rest rg))))
+                      (:regions (apply hash-map (drop 4 op)))))))]
+    (walk top [])))
+
+(defn- print-in-top
+  "Operation::print of the op at `path` of `top` with mlir-opt's default flags (AsmPrinter.cpp:4205-4219 at llvmorg-23.1.5;
+  this RUN line sets no printing option): an AsmState over its top-level ancestor (findParent, :4172-4186; the pass's `Block
+  block` holds the module, so the top is the module), which verifies it first and prints generic when it fails
+  (verifyOpAndAdjustFlags, :2094-2120: arbace.mlir.verify/first-failure, track M's, under the run's registry); every op has a
+  parent block, so printFullOpWithIndentAndLoc: no alias (initializeAliases is the top-level print's), indented from 0, no
+  location (no -mlir-print-debuginfo), the values and blocks named as the top's SSANameState names them
+  (asmprinter/rename over the top). No newline after."
+  ^String [top path]
+  (let [generic? (and (not (contains? *broken* :lazy-custom))
+                      (boolean ((requiring-resolve 'arbace.mlir.verify/first-failure) [top])))
+        opts {:generic? generic?}
+        top' (#'ap/norm-op (#'ap/strip-locs top))
+        [rtop comments] (ap/rename top' opts)
+        s (binding [asm/*verify-forms* [rtop]]
+            (#'ap/print-top* (op-at rtop path) (assoc opts :local-scope? true) comments nil nil))]
+    (subs s 0 (dec (count s)))))
+
 (defn lazy-loading
-  "The pass -test-lazy-loading on a section's forms (LazyLoadingPass::runOnOperation on the module): the module written at
-  `version` (-1 the default), read back by BytecodeReader with lazyLoad, the number of operations left to materialize
-  printed, then each materialized in turn and printed before and after. Ported as far as a bytecode below version 2
-  (kLazyLoading) takes it: the reader then loads everything (BytecodeReader.cpp:2034), `Has 0 ops to materialize`. From
-  version 2 the module itself (IsolatedFromAbove, its regions an IR section) is left to materialize and the pass prints
-  nested operations with their top-level ancestor's AsmState: refused (:pass-not-simulated). {:events :failed}."
+  "The pass -test-lazy-loading on a section's forms (LazyLoadingPass::runOnOperation on the module, test/lib/IR/
+  TestLazyLoading.cpp:30-96 at llvmorg-23.1.5): the module written at `version` (-1 the writer's default), read back by
+  BytecodeReader with lazyLoad, the callback taking every lazily loadable op in the order the reader meets it (toLoadOps)
+  and leaving it to materialize; `Has N ops to materialize` (getNumOpsToMaterialize); then each op in turn printed before and
+  after its materialization (print-in-top), whose own isolated ops join the list, with the count after each. Below version 2
+  (kLazyLoading) the reader loads everything (BytecodeReader.cpp:2034): `Has 0 ops to materialize`. {:events :failed}."
   [forms ^long version unreg ^String loc]
-  (let [v (if (neg? version) io/k-version version)]
-    (if (>= v (if (contains? *broken* :lazy-threshold) 1 io/k-lazy-loading))
-      (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading at bytecode version " v " (the materialization's prints)")}))
-      (let [w (write-bc forms nil {:version version})]
+  (let [w (write-bc forms nil (if (neg? version) {} {:version version}))]
+    (cond
+      (:refuse w) (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading: the writer refuses: " (:error w))}))
+      (:error w) {:events [[:err (str loc ": error: " (:error w) "\n")]
+                           [:err (str loc ": error: failed to write bytecode at version " version "\n")]]
+                  :failed true}
+      :else
+      (let [back (read-bc (:bytes w) {:allow-unregistered unreg :lazy true})]
         (cond
-          (:refuse w) (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading: the writer refuses: " (:error w))}))
-          (:error w) {:events [[:err (str loc ": error: " (:error w) "\n")]
-                               [:err (str loc ": error: failed to write bytecode at version " version "\n")]]
-                      :failed true}
+          (:refuse back) (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading: the reader refuses: " (:error back))}))
+          ;; the pass emits the error and returns, no failure signalled
+          (:error back) {:events [[:err (str "test-lazy-loading:0:0: error: " (:error back) "\n"
+                                             (when (:note back) (str "test-lazy-loading:0:0: note: " (:note back) "\n")))]
+                                  [:err (str loc ": error: failed to read bytecode\n")]]
+                         :failed false}
           :else
-          (let [back (read-bc (:bytes w) {:allow-unregistered unreg})]
-            (cond
-              (:refuse back) (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading: the reader refuses: " (:error back))}))
-              ;; the pass emits the error and returns, no failure signalled
-              (:error back) {:events [[:err (str "test-lazy-loading:0:0: error: " (:error back) "\n"
-                                                 (when (:note back) (str "test-lazy-loading:0:0: note: " (:note back) "\n")))]
-                                      [:err (str loc ": error: failed to read bytecode\n")]]
-                             :failed false}
-              :else {:events [[:outs "Has 0 ops to materialize\n"]] :failed false})))))))
+          (let [{:keys [ops render remaining materialize!] :as lz} (:lazy back)
+                events (java.util.ArrayList.)
+                out! (fn [^String x] (.add events [:outs x]))
+                n (fn [] (if lz (remaining) 0))
+                top-now (fn [] (first (filter #(and (seq? %) (= 'op (first %))) (render))))
+                print! (fn [cell] (let [top (top-now)
+                                        path (or (path-of top cell)
+                                                 (throw (ex-info "unsupported" {::unsupported "-test-lazy-loading: an op to materialize not found in the forms"})))]
+                                    (out! (print-in-top top path))))]
+            (out! (str "Has " (n) " ops to materialize\n"))
+            (when lz
+              (loop [i 0]
+                (when (< i (.size ^java.util.ArrayList ops))
+                  (let [cell (.get ^java.util.ArrayList ops i)]
+                    (out! "\n\nBefore Materializing...\n\n")
+                    (print! cell)
+                    (out! "\n\nMaterializing...\n\n")
+                    (try (materialize! cell)
+                         (catch arbace.lang.ExceptionInfo e
+                           ;; toLoad->emitError() << "failed to materialize" at the op's location: not modelled
+                           (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading: materialize fails: " (.getMessage e))}))))
+                    (print! cell)
+                    (out! "\n")
+                    (out! (str "Has " (n) " ops to materialize\n"))
+                    (recur (inc i))))))
+            {:events (vec events) :failed false}))))))
 
 (defn bytecode-roundtrip
   "The pass -test-bytecode-roundtrip on a section's forms (TestBytecodeRoundtripPass::runOnOperation on the module): test
@@ -788,6 +857,14 @@
                  (roundtrip-options (arg-of args "test-bytecode-roundtrip")))
             ll (when (some #(re-find #"^--?pass-pipeline" %) args) (lazy-loading-version (arg-of args "pass-pipeline")))
             vd (has-flag? args "verify-diagnostics")
+            ;; L12: -canonicalize, its default options only; beside the test passes, -verify-roundtrip and -emit-bytecode (the
+            ;; use-list orders its rewrites leave) not ported
+            canon (when (some #(re-find #"^--?canonicalize" %) args)
+                    (when-not (has-flag? args "canonicalize")
+                      (throw (ex-info "unsupported" {::unsupported "-canonicalize's options"})))
+                    (when (or uv rt ll (has-flag? args "verify-roundtrip") (has-flag? args "emit-bytecode"))
+                      (throw (ex-info "unsupported" {::unsupported "-canonicalize beside another pass, -verify-roundtrip or -emit-bytecode"})))
+                    true)
             unreg (has-flag? args "allow-unregistered-dialect")
             emit (has-flag? args "emit-bytecode")
             wopts (cond-> {}
@@ -806,6 +883,20 @@
                                        base (count (re-seq #"\n" (subs s 0 a)))]
                                    (if (:forms r) (assoc r :text (subs s a b) :base base) {:diag (text-diag fname r base)})))
                                secs)))
+            ;; L12: -canonicalize (arbace.repr.mlir.canonicalize) on each section read, before the print
+            sections (if canon
+                       (mapv (fn [sec]
+                               (cond
+                                 (:diag sec) sec
+                                 (seq (:uselists (:layer sec)))
+                                 (throw (ex-info "unsupported" {::unsupported "-canonicalize on bytecode with use-list orders (the use lists' order in memory)"}))
+                                 :else (assoc sec :forms (try (cz/canonicalize (:forms sec))
+                                                              (catch arbace.lang.ExceptionInfo e
+                                                                (if-let [why (::cz/unported (ex-data e))]
+                                                                  (throw (ex-info "unsupported" {::unsupported (str "-canonicalize: " why)}))
+                                                                  (throw e)))))))
+                             sections)
+                       sections)
             results (mapv (fn [sec]
                             ;; MlirOptMain.cpp's performActions: the round trip verified after the parse, then the output as
                             ;; without it (L2: it printed nothing before, the RUN lines checked then not reading it)
@@ -1055,11 +1146,22 @@
                                 (not (and (string? v) (= "0x" v))))]
                  (str "the resource " (pr-str k) " is not read back"))))))
 
+(def ^:private name-error
+  "The errors of the reader's SSA name scopes (queue 633, P9: arbace.repr.mlir.names, OperationParser's resolution at the pin):
+  a text that gives one of them, mlir-opt's parser rejects."
+  #"^(use of undeclared SSA value name|redefinition of SSA value|use of value '.*' expects different type than prior uses|definition of SSA value '.*' has type|reference to invalid result number|region entry argument '.*' is already in use|reference to an undefined block|redefinition of block)")
+
 (defn text-row
   "One section's text read, written to bytecode (version `v`), read back: the same normal form (entries) and resources
-  (resources-difference), and written again to the same bytes. nil when the text does not read (the read level's)."
+  (resources-difference), and written again to the same bytes. nil when the text does not read (the read level's), but :rejected when the reader
+  rejects its SSA names (name-error: mlir-opt's parser rejects them too, DECISION 633-L17)."
   [^String id ^String text v]
   (let [r (m/read-section text)]
+    ;; queue 633, P9: the reader resolves the SSA names as OperationParser does (arbace.repr.mlir.names), so a text whose names
+    ;; mlir-opt's parser rejects no longer reads; it is the same :rejected row (DECISION 633-L17), the error the reader's
+    (if-let [{:keys [line col msg]} (when (and (:error r) (re-find name-error (str (:msg (:error r))))) (:error r))]
+      [id :rejected (str "mlir-opt rejects the text: its parser's name resolution (AsmParser/Parser.cpp) at " line ":" col ": " msg
+                         "; ours too: the reader, its port, rejects it alike")]
     (when (:forms r)
       (try
         (let [root (bw/root-form (bw/resolve-aliases (:forms r)))
@@ -1108,7 +1210,7 @@
             (if (:bc/refuse d)
               [id :fail (str "refused: " (.getMessage e))]
               [id :fail (str "error: " (.getMessage e))])))
-        (catch Throwable e [id :fail (str "error: " (.getMessage e))])))))
+        (catch Throwable e [id :fail (str "error: " (.getMessage e))]))))))
 
 (defn file-sections
   "A test file's sections as lit's -split-input-file splits it: [[ID TEXT] ...], ID `FILE#N`."
@@ -1271,6 +1373,7 @@
                                      bw/*broken* (if (:broken c) #{(:broken c)} bw/*broken*)
                                      br/*broken* (if (:broken c) #{(:broken c)} br/*broken*)
                                      *broken* (if (:broken c) #{(:broken c)} *broken*)
+                                     cz/*broken* (if (:broken c) #{(:broken c)} cz/*broken*)
                                      ap/*broken* (if (:printer-broken c) #{(:printer-broken c)} ap/*broken*)
                                      *ssa-names* (if (= :read (:names c)) false *ssa-names*)
                                      ap/*broken* (if (:printer-broken c) #{(:printer-broken c)} ap/*broken*)]

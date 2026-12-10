@@ -1,0 +1,131 @@
+(ns arbace.repr.mlir.ops.toy
+  "The Toy tutorial's own dialect, its C++ syntax (queue 633, L13; doc/mlir/ODS.md, \"L13: the examples' own dialects (as
+  built)\"): hand ports at llvmorg-23.1.5 of mlir/examples/toy/ChN/mlir/Dialect.cpp's parseBinaryOp and printBinaryOp (toy.add,
+  toy.mul), ConstantOp::parse and print, FuncOp::parse and print (over function_interface_impl, arbace.repr.mlir.ops.function),
+  and Ch7's ToyDialect::parseType and printType (`!toy.struct<...>`, the form `(dialect-type \"toy\" \"struct\" {:elementTypes
+  [T ...]})`, StructTypeStorage's member); Ch2-Ch6's ToyDialect has no type hook: mlir/lib/IR/Dialect.cpp's Dialect::parseType
+  and parseAttribute. The code is the same in Ch2-Ch7 (Ch7's lines cited; Ch2/Ch3 :56-253, Ch4-Ch6 :118-365 hold the same
+  functions). Nothing is registered globally: `registrations` gives a chapter's, which arbace.repr.mlir.tools binds as the
+  reader's *tool* when a section's RUN line names that chapter's toyc."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.function :as f]))
+
+(set! *warn-on-reflection* true)
+
+(defn- parse-binary-op
+  ;; mlir/examples/toy/Ch7/mlir/Dialect.cpp:110-135: parseBinaryOp
+  [p state]
+  (let [operands-loc (c/current-location p)
+        operands (vec (asm/parse-operand-list p 2 :none))]
+    (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))
+    (let [type (asm/parse-colon-type p)]
+      ;; If the type is a function type, it contains the input and result types of this operation.
+      (if (c/fn-type? type)
+        (do (asm/resolve-operands p operands (vec (c/fn-inputs type)) operands-loc state)
+            (asm/add-types! state (vec (c/fn-results type))))
+        ;; Otherwise, the parsed type is the type of both operands and results.
+        (do (asm/resolve-operands p operands type state)
+            (asm/add-types! state [type]))))))
+
+(defn- print-binary-op
+  ;; mlir/examples/toy/Ch7/mlir/Dialect.cpp:139-154: printBinaryOp
+  [q op]
+  (asm/print-string q " ") (asm/print-operands q (asm/op-operands op))
+  (asm/print-optional-attr-dict q (c/get-attrs op) [])
+  (asm/print-string q " : ")
+  ;; If all of the types are the same, print the type directly.
+  (let [result-type (first (asm/op-result-types op))]
+    (if (every? #(= % result-type) (asm/op-operand-types op))
+      (asm/print-type q result-type)
+      ;; Otherwise, print a functional type.
+      (asm/print-functional-type q (asm/op-operand-types op) (asm/op-result-types op)))))
+
+(defn- parse-constant
+  ;; mlir/examples/toy/Ch7/mlir/Dialect.cpp:177-186: ConstantOp::parse; parseAttribute(DenseElementsAttr&, "value", attrs) is
+  ;; OpImplementation.h's parseAttribute<AttrType>: the attribute, then its dyn_cast (`invalid kind of attribute specified` at
+  ;; the attribute's location), then added under its name
+  [p state]
+  (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))
+  (let [loc (c/current-location p)
+        value (asm/parse-attribute p)]
+    (when-not (and (seq? value) (= 'dense (first value)))
+      (c/emit-error! p loc "invalid kind of attribute specified"))
+    (asm/add-attribute! state "value" value)
+    ;; result.addTypes(value.getType())
+    (asm/add-types! state [(last value)])))
+
+(defn- print-constant
+  ;; mlir/examples/toy/Ch7/mlir/Dialect.cpp:190-194: ConstantOp::print
+  [q op]
+  (asm/print-string q " ")
+  (asm/print-optional-attr-dict q (c/get-attrs op) ["value"])
+  (asm/print-attribute q (c/get-attr op "value")))
+
+(defn- parse-func
+  ;; mlir/examples/toy/Ch7/mlir/Dialect.cpp:324-338: FuncOp::parse (buildFuncType: builder.getFunctionType(argTypes, results))
+  [p state]
+  (f/parse-function-op p state false "function_type" (fn [arg-types results _variadic] (c/fn-type arg-types results))
+                       "arg_attrs" "res_attrs"))
+
+(defn- print-func
+  ;; mlir/examples/toy/Ch7/mlir/Dialect.cpp:340-346: FuncOp::print
+  [q op]
+  (let [t (c/get-attr op "function_type")]
+    (f/print-function-op q op (c/fn-inputs t) (c/fn-results t) false "function_type" "arg_attrs" "res_attrs")))
+
+(defn- tensor-or-struct?
+  ;; llvm::isa<mlir::TensorType, StructType>(elementType): a ranked or unranked tensor, or toy's struct
+  [t]
+  (or (c/tensor-type? t) (and (seq? t) (= 'dialect-type (first t)) (= "toy" (second t)) (= "struct" (nth t 2)))))
+
+(defn- parse-struct-type
+  ;; mlir/examples/toy/Ch7/mlir/Dialect.cpp:582-620: ToyDialect::parseType
+  [p]
+  ;; Parse a struct type in the following form: struct-type ::= `struct` `<` type (`,` type)* `>`
+  (a/parse-keyword p "struct")
+  (a/parse-punct p :less)
+  (let [element-types (loop [acc []]
+                        (let [type-loc (a/cur p)
+                              element-type (a/parse-type p)]
+                          ;; Check that the type is either a TensorType or another StructType.
+                          (when-not (tensor-or-struct? element-type)
+                            (a/emit-error! p (str "element type for a struct must either be a TensorType or a StructType, got: "
+                                                  (a/type-text element-type))
+                                           type-loc))
+                          (let [acc (conj acc element-type)]
+                            (if (a/parse-optional-punct p :comma) (recur acc) acc))))]
+    ;; Parse: `>`
+    (a/parse-punct p :greater)
+    (list 'dialect-type "toy" "struct" {:elementTypes element-types})))
+
+(defn- print-struct-type
+  ;; mlir/examples/toy/Ch7/mlir/Dialect.cpp:623-632: ToyDialect::printType: `struct<` the element types interleaved with
+  ;; `, ` `>`
+  ^String [t]
+  (str "struct<" (apply str (interpose ", " (map a/type-text (:elementTypes (nth t 3))))) ">"))
+
+(defn- no-type-hook
+  ;; mlir/lib/IR/Dialect.cpp:69-79: Dialect::parseType without allowsUnknownTypes, at getNameLoc (the symbol's data,
+  ;; DialectSymbolParser.cpp:43-46)
+  [p]
+  (a/emit-error! p "dialect 'toy' provides no type parsing hook" (a/cur p)))
+
+(defn- no-attribute-hook
+  ;; mlir/lib/IR/Dialect.cpp:61-66: Dialect::parseAttribute
+  [p _type]
+  (a/emit-error! p "dialect 'toy' provides no attribute parsing hook" (a/cur p)))
+
+(defn registrations
+  "A chapter's registrations for arbace.repr.mlir.asm/*tool*: {:ops {NAME {:parse :print}} :dialect-hooks {\"toy\" {...}}}.
+  `ports` a set: :toy (the ops' syntax of every chapter), :toy-struct (Ch7's StructType)."
+  [ports]
+  (when (contains? ports :toy)
+    {:ops {"toy.add" {:parse parse-binary-op :print print-binary-op}
+           "toy.mul" {:parse parse-binary-op :print print-binary-op}
+           "toy.constant" {:parse parse-constant :print print-constant}
+           "toy.func" {:parse parse-func :print print-func}}
+     :dialect-hooks {"toy" (if (contains? ports :toy-struct)
+                             {:parse-type parse-struct-type :print-type print-struct-type :parse-attribute no-attribute-hook}
+                             {:parse-type no-type-hook :parse-attribute no-attribute-hook})}}))

@@ -1,0 +1,376 @@
+(ns arbace.mlir.math-expand
+  "MLIR's expansions of math operations (mlir/lib/Dialect/Math/Transforms/ExpandOps.cpp at llvmorg-23.1.5; queue 633,
+  D-math), as the pass -math-expand-ops runs them (populateExpansionPatterns filtered by its `ops` option, applyPatternsGreedily
+  with the default config, the pass failing when the driver does not converge): each pattern ported line for line, building
+  the same operations in the same order with the same constants (createFloatConst's double converted to the element type,
+  rmNearestTiesToEven; createIntConst's int64_t truncated to the element type's width; a dynamically shaped tensor's
+  constant a scalar, tensor.dim of each dynamic dimension and tensor.splat)."
+  (:require [arbace.mlir.greedy :as g]
+            [arbace.mlir.fold :as fo]
+            [arbace.mlir.math-approx :as ma :refer [T mk castop]]
+            [arbace.repr.mlir.apfloat :as ap]
+            [arbace.string :as str])
+  (:import [java.math BigInteger]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *broken* "Negative controls: :mute-tanh (convertTanhOp never matches)." #{})
+
+(defn- unranked? [t] (and (seq? t) (= 'tensor (first t)) (= '* (second t))))
+
+(defn- dyn-splat
+  "The dynamic shape's tail of createFloatConst / createIntConst: tensor.dim of each dynamic dimension of `ref`, tensor.splat."
+  [b t scalar ref]
+  (let [sizes (vec (keep-indexed (fn [i d]
+                                   (when-not (integer? d)
+                                     (let [ix (mk b "arith.constant" [] 'index :props {:value (list 'int i 'index)})]
+                                       (mk b "tensor.dim" [ref ix] 'index))))
+                                 (second t)))]
+    (mk b "tensor.splat" (into [scalar] sizes) t)))
+
+(defn- const-of [b t a ref]
+  (let [et (fo/elem-type t)]
+    (if (fo/shaped? t)
+      (if (fo/static-shape? t)
+        (mk b "arith.constant" [] t :props {:value (fo/dense-attr t [(:v (fo/scalar a))])})
+        (dyn-splat b t (mk b "arith.constant" [] et :props {:value a}) ref))
+      (mk b "arith.constant" [] t :props {:value a}))))
+
+(defn- double-bits "A C++ double literal's bits." [x]
+  (cond (= :inf x) (fo/finf 'f64 false) (= :-inf x) (fo/finf 'f64 true)
+        :else (ap/decimal-bits (ap/sem-of 'f64) (str x))))
+
+(defn float-const
+  "createFloatConst(loc, type, double value, b, dynamicShapeRef); `x` a double's text, :inf or :-inf, or {:bits B} in the
+  element type already (APFloat::getZero, getInf)."
+  [b t x & [ref]]
+  (let [et (fo/elem-type t)
+        bits (if (map? x) (:bits x) (let [d (double-bits x)] (if (= 'f64 et) d (ap/convert-bits (ap/sem-of 'f64) (ap/sem-of et) d))))]
+    (const-of b t (fo/attr et bits) ref)))
+
+(defn int-const
+  "createIntConst(loc, type, int64_t value, b, dynamicShapeRef)."
+  [b t ^long v & [ref]]
+  (let [et (fo/elem-type t)]
+    (when-not (fo/int-type? et) (g/unported! (str "createIntConst of the element type " et)))
+    (const-of b t (fo/attr et (fo/mask (BigInteger/valueOf v) (fo/int-width et))) ref)))
+
+(defn- truncated-fp-value
+  "createTruncatedFPValue(operand, b)."
+  [b operand]
+  (let [t (T operand)
+        fixed (castop b "arith.fptosi" (fo/with-elem t 'i64) operand)
+        fp (castop b "arith.sitofp" t fixed)]
+    (ma/copysign b fp operand)))
+
+(defn- sinh-cosh [add?]
+  (fn [b op]
+    (let [operand (g/operand op 0) t (T operand)]
+      (if (unranked? t)
+        false
+        (let [e (ma/unary b "math.exp" operand)
+              neg (ma/negf b operand)
+              nexp (ma/unary b "math.exp" neg)
+              s (if add? (ma/addf b e nexp) (ma/subf b e nexp))
+              half (float-const b t "0.5" operand)
+              res (ma/mulf b s half)]
+          (g/replace-op! b op [res]) true)))))
+
+(defn- tanh-expand [b op]
+  (let [operand (g/operand op 0) t (T operand)]
+    (if (or (unranked? t) (contains? *broken* :mute-tanh))
+      false
+      (let [zero (float-const b t "0.0" operand)
+            one (float-const b t "1.0" operand)
+            neg-two (float-const b t "-2.0" operand)
+            is-neg (ma/cmpf b ma/OLT operand zero)
+            is-neg-f (castop b "arith.uitofp" t is-neg)
+            x2 (ma/mulf b is-neg-f neg-two)
+            sign (ma/addf b x2 one)
+            pos-x (ma/mulf b sign operand)
+            nd (ma/mulf b neg-two pos-x)
+            e (ma/unary b "math.exp" nd)
+            dividend (ma/subf b one e)
+            divisor (ma/addf b one e)
+            pos-res (ma/divf b dividend divisor)
+            r (ma/mulf b sign pos-res)]
+        (g/replace-op! b op [r]) true))))
+
+(defn- tan-expand [b op]
+  (let [operand (g/operand op 0) t (T operand)
+        s (mk b "math.sin" [operand] t) c (mk b "math.cos" [operand] t)
+        d (mk b "arith.divf" [s c] t)]
+    (g/replace-op! b op [d]) true))
+
+(defn- asinh-acosh [one-text]
+  (fn [b op]
+    (let [operand (g/operand op 0) t (T operand)]
+      (if (unranked? t)
+        false
+        (let [one (float-const b t one-text operand)
+              f (ma/fma b operand operand one)
+              sq (ma/unary b "math.sqrt" f)
+              a (ma/addf b operand sq)
+              r (ma/unary b "math.log" a)]
+          (g/replace-op! b op [r]) true)))))
+
+(defn- atanh-expand [b op]
+  (let [operand (g/operand op 0) t (T operand)]
+    (if (unranked? t)
+      false
+      (let [one (float-const b t "1.0" operand)
+            a (ma/addf b operand one)
+            neg (ma/negf b operand)
+            s (ma/addf b neg one)
+            d (ma/divf b a s)
+            l (ma/unary b "math.log" d)
+            half (float-const b t "0.5" operand)
+            r (ma/mulf b l half)]
+        (g/replace-op! b op [r]) true))))
+
+(defn- fma-expand [b op]
+  (let [t (first (g/result-types op))
+        m (mk b "arith.mulf" [(g/operand op 0) (g/operand op 1)] t)
+        a (mk b "arith.addf" [m (g/operand op 2)] t)]
+    (g/replace-op! b op [a]) true))
+
+(defn- fsem [et] (ap/sem-of et))
+(defn- mantissa-width "getFPMantissaWidth() - 1." ^long [et] (dec (long (:prec (fsem et)))))
+(defn- min-exponent ^long [et] (long (:min (fsem et))))
+
+(defn- ceil-expand [b op]
+  (let [operand (g/operand op 0) t (T operand)]
+    (if (unranked? t)
+      false
+      (let [et (fo/elem-type t)
+            bw (fo/width et) mw (mantissa-width et)
+            bias (if (= 'f8E8M0FNU et) (- (min-exponent et)) (- (dec (min-exponent et))))
+            nz-nan (= :negative-zero (:nan (fsem et)))
+            ity (fo/with-elem t (symbol (str "i" bw)))
+            bc (castop b "arith.bitcast" ity operand)
+            cmask (int-const b ity (.longValue (.subtract (.shiftLeft BigInteger/ONE (int (dec bw))) BigInteger/ONE)) operand)
+            ubits (ma/ibin b "arith.andi" bc cmask)
+            cthr (int-const b ity (bit-shift-left (+ bias mw) mw) operand)
+            large (ma/cmpi b 9 ubits cthr)
+            special (if nz-nan
+                      (let [cnz (int-const b ity (.longValue (.shiftLeft BigInteger/ONE (int (dec bw)))) operand)
+                            isnz (ma/cmpi b 0 bc cnz)]
+                        (ma/ibin b "arith.ori" large isnz))
+                      large)
+            fixed (truncated-fp-value b operand)
+            zero (float-const b t "0.00" operand)
+            one (float-const b t "1.00" operand)
+            gt (ma/cmpf b ma/OGT operand fixed)
+            incr (ma/select b gt one zero)
+            a (mk b "arith.addf" [fixed incr] t)
+            r (ma/select b special operand a)]
+        (g/replace-op! b op [r]) true))))
+
+(defn- fpowi-expand [b op]
+  (let [base (g/operand op 0) power (g/operand op 1) bt (T base)
+        to-powf (fn [] (let [c (castop b "arith.sitofp" bt power)
+                             r (mk b "math.powf" [base c] bt)]
+                         (g/replace-op! b op [r]) true))
+        ca (when-let [d (g/defining-op power)] (when (g/constant-like? d) (g/constant-value {:fold fo/folder} d)))
+        v (some-> ca fo/splat-or-scalar)]
+    (if (nil? v)
+      (to-powf)
+      (let [pw (.longValue (fo/signed v (fo/int-width (fo/elem-type (T power)))))
+            et (fo/elem-type bt)
+            one (float-const b bt "1.00")
+            res (float-const b bt "1.00")
+            [res _] (loop [res res base base ap (Math/abs pw)]
+                      (if (pos? ap)
+                        (let [res (if (odd? ap) (mk b "arith.mulf" [base res] bt) res)
+                              base (mk b "arith.mulf" [base base] bt)]
+                          (recur res base (bit-shift-right ap 1)))
+                        [res base]))
+            res (if (neg? pw)
+                  (let [zero (float-const b bt {:bits (fo/fzero et false)})
+                        nzero (float-const b bt {:bits (fo/fzero et true)})
+                        pinf (float-const b bt {:bits (fo/finf et false)})
+                        ninf (float-const b bt {:bits (fo/finf et true)})
+                        zeq (ma/cmpf b ma/OEQ res zero)
+                        nzeq (ma/cmpf b ma/OEQ res nzero)
+                        res (mk b "arith.divf" [one res] bt)
+                        res (ma/select b zeq pinf res)]
+                    (ma/select b nzeq ninf res))
+                  res)]
+        (g/replace-op! b op [res]) true))))
+
+(defn- powf-expand [b op]
+  (let [a (g/operand op 0) bv (g/operand op 1) ta (T a)
+        et (fo/elem-type (T bv))
+        ca (when-let [d (g/defining-op bv)] (when (g/constant-like? d) (g/constant-value {:fold fo/folder} d)))
+        v (some-> ca fo/splat-or-scalar)
+        exactly? (fn [^String x] (and v (= v (ap/to-bits (ap/read-literal x (name et))))))
+        done (fn [r] (g/replace-op! b op [r]) true)]
+    (cond
+      (and v (= :zero (:cat (ap/decode (ap/sem-of et) v)))) (done (float-const b ta "1.0"))
+      (exactly? "1.0") (done a)
+      (exactly? "-1.0") (let [one (float-const b ta "1.0")] (done (ma/divf b one a)))
+      (exactly? "0.5") (done (ma/unary b "math.sqrt" a))
+      (exactly? "-0.5") (done (ma/unary b "math.rsqrt" a))
+      (exactly? "2.0") (done (ma/mulf b a a))
+      (exactly? "-2.0") (let [one (float-const b (T a) "1.0")] (done (ma/divf b one (ma/mulf b a a))))
+      (exactly? "3.0") (done (ma/mulf b (ma/mulf b a a) a))
+      :else (let [la (ma/unary b "math.log" a)
+                  m (ma/mulf b bv la)]
+              (done (ma/unary b "math.exp" m))))))
+
+(def ^:private ln2-text "llvm::numbers::ln2 (MathExtras.h)." "0.693147180559945309417232121458176568")
+
+(defn- exp2-expand [b op]
+  (let [operand (g/operand op 0) t (T operand)]
+    (if (unranked? t)
+      false
+      (let [ln2 (float-const b t ln2-text operand)
+            m (mk b "arith.mulf" [operand ln2] t)
+            e (ma/unary b "math.exp" m)]
+        (g/replace-op! b op [e]) true))))
+
+(defn- round-expand [b op]
+  (let [operand (g/operand op 0) t (T operand)]
+    (if (or (unranked? t) (not= 'f32 (fo/elem-type t)))
+      false
+      (let [i32t (fo/with-elem t 'i32)
+            half (float-const b t "0.5" operand)
+            c23 (int-const b i32t 23 operand)
+            c127 (int-const b i32t 127 operand)
+            exp-mask (int-const b i32t 255 operand)
+            incr (ma/copysign b half operand)
+            a (mk b "arith.addf" [operand incr] t)
+            fixed (truncated-fp-value b a)
+            bc (castop b "arith.bitcast" i32t operand)
+            oexp (ma/ibin b "arith.andi" (ma/ibin b "arith.shrui" bc c23) exp-mask)
+            obexp (ma/ibin b "arith.subi" oexp c127)
+            special (ma/cmpi b 5 obexp c23)
+            r (ma/select b special operand fixed)]
+        (g/replace-op! b op [r]) true))))
+
+(defn- ctlz-expand [b op]
+  (let [operand (g/operand op 0) t (T operand) et (fo/elem-type t)]
+    (cond
+      (unranked? t) false
+      (not (or (and (fo/int-type? et) (not= 'index et)) (fo/float-type? et))) false
+      (> (fo/width et) 64) false
+      :else
+      (let [bw (fo/width et)
+            allbits (if (< bw 64) (.shiftRight (.subtract (.shiftLeft BigInteger/ONE 64) BigInteger/ONE) (int (- 64 bw)))
+                        (.subtract (.shiftLeft BigInteger/ONE 64) BigInteger/ONE))
+            [x cnt] (loop [w bw x operand cnt (int-const b t 0 operand)]
+                      (if (> w 1)
+                        (let [h (quot w 2)
+                              bits (int-const b t h operand)
+                              msk (int-const b t (.longValue (.shiftRight ^BigInteger allbits (int h))) operand)
+                              p (ma/cmpi b 7 x msk)
+                              a (ma/ibin b "arith.addi" cnt bits)
+                              sh (ma/ibin b "arith.shli" x bits)
+                              x (ma/select b p sh x)
+                              cnt (ma/select b p a cnt)]
+                          (recur (quot w 2) x cnt))
+                        [x cnt]))
+            zero (int-const b t 0 operand)
+            p (ma/cmpi b 0 operand zero)
+            bwv (int-const b t bw operand)
+            r (ma/select b p bwv cnt)]
+        (g/replace-op! b op [r]) true))))
+
+(defn- roundeven-expand [b op]
+  (let [operand (g/operand op 0) t (T operand) et (fo/elem-type t) rt (fo/elem-type (first (g/result-types op)))]
+    (cond
+      (unranked? t) false
+      (not (and (fo/float-type? et) (fo/float-type? rt))) false
+      :else
+      (let [bw (fo/width et)
+            ity (fo/with-elem t (symbol (str "i" bw)))
+            mw (mantissa-width et)
+            ew (- bw mw 1)
+            c1f (float-const b t "1.0" operand)
+            c0 (int-const b ity 0 operand)
+            c1 (int-const b ity 1 operand)
+            cn1 (int-const b ity -1 operand)
+            c23 (int-const b ity mw operand)
+            c31 (int-const b ity (dec bw) operand)
+            c127 (int-const b ity (dec (bit-shift-left 1 (dec ew))) operand)
+            c2to22 (int-const b ity (bit-shift-left 1 (dec mw)) operand)
+            c23mask (int-const b ity (dec (bit-shift-left 1 mw)) operand)
+            exp-mask (int-const b ity (dec (bit-shift-left 1 ew)) operand)
+            obc (castop b "arith.bitcast" ity operand)
+            rnd (ma/unary b "math.round" operand)
+            rbc (castop b "arith.bitcast" ity rnd)
+            oexp (ma/ibin b "arith.andi" (ma/ibin b "arith.shrui" obc c23) exp-mask)
+            obexp (ma/ibin b "arith.subi" oexp c127)
+            rexp (ma/ibin b "arith.andi" (ma/ibin b "arith.shrui" rbc c23) exp-mask)
+            rbexp (ma/ibin b "arith.subi" rexp c127)
+            safe-shr (fn [x s] (let [cs (ma/ibin b "arith.maxsi" s c0)
+                                     cs (ma/ibin b "arith.minsi" cs c31)]
+                                 (ma/ibin b "arith.shrui" x cs)))
+            mask-m (fn [m s] (let [sm (safe-shr c23mask s)] (ma/ibin b "arith.andi" m sm)))
+            r-eq0 (ma/cmpi b 0 rbexp c0)
+            r-m1 (ma/ibin b "arith.subi" rbexp c1)
+            r-mm (mask-m rbc r-m1)
+            r-not-even (ma/cmpi b 1 r-mm c0)
+            r-not-even (ma/ibin b "arith.ori" r-not-even r-eq0)
+            o-eqn1 (ma/cmpi b 0 obexp cn1)
+            expected (ma/select b o-eqn1 c0 (safe-shr c2to22 obexp))
+            o-mm (mask-m obc obexp)
+            halfway (ma/cmpi b 0 o-mm expected)
+            o-ge (ma/cmpi b 5 obexp cn1)
+            o-lt (ma/cmpi b 2 obexp c23)
+            halfway (ma/ibin b "arith.andi" halfway o-lt)
+            halfway (ma/ibin b "arith.andi" halfway o-ge)
+            sign (ma/copysign b c1f operand)
+            rs (ma/subf b rnd sign)
+            needs (ma/ibin b "arith.andi" r-not-even halfway)
+            r (ma/select b needs rs rnd)
+            r (ma/copysign b r operand)]
+        (g/replace-op! b op [r]) true))))
+
+(defn- rsqrt-expand [b op]
+  (let [operand (g/operand op 0) t (T operand)]
+    (if (or (unranked? t) (not (fo/float-type? (fo/elem-type t))))
+      false
+      (let [one (float-const b t "1.0" operand)
+            sq (ma/unary b "math.sqrt" operand)]
+        (g/replace-op! b op [(mk b "arith.divf" [one sq] t)]) true))))
+
+(defn- clampf-expand [b op]
+  (let [fm (g/prop op :fastmath) t (first (g/result-types op))
+        props (when fm {:fastmath fm})
+        mn (mk b "arith.minimumf" [(g/operand op 0) (g/operand op 2)] t :props props)
+        mx (mk b "arith.maximumf" [mn (g/operand op 1)] t :props props)]
+    (g/replace-op! b op [mx]) true))
+
+(def ^:private expansions
+  "populateExpansionPatterns' order."
+  [["math.ctlz" "convertCtlzOp" ctlz-expand] ["math.sinh" "convertSinhOp" (sinh-cosh false)]
+   ["math.cosh" "convertCoshOp" (sinh-cosh true)] ["math.tan" "convertTanOp" tan-expand]
+   ["math.tanh" "convertTanhOp" tanh-expand] ["math.asinh" "convertAsinhOp" (asinh-acosh "1.0")]
+   ["math.acosh" "convertAcoshOp" (asinh-acosh "-1.0")] ["math.atanh" "convertAtanhOp" atanh-expand]
+   ["math.fma" "convertFmaFOp" fma-expand] ["math.ceil" "convertCeilOp" ceil-expand]
+   ["math.exp2" "convertExp2fOp" exp2-expand] ["math.powf" "convertPowfOp" powf-expand]
+   ["math.fpowi" "convertFPowIOp" fpowi-expand] ["math.round" "convertRoundOp" round-expand]
+   ["math.roundeven" "convertRoundEvenOp" roundeven-expand] ["math.rsqrt" "convertRsqrtOp" rsqrt-expand]
+   ["math.clampf" "convertClampfOp" clampf-expand]])
+
+(defn patterns
+  "populateExpansionPatterns(patterns, opMnemonics): every expansion when `ops` is empty, else those named (\"math.\" stripped)."
+  [ops]
+  (vec (for [[n nm f] expansions
+             :when (or (empty? ops) (some #{(subs n 5)} ops))]
+         {:root n :name nm :rewrite f})))
+
+(defn parse-ops
+  "The pass option `ops=a,b`'s list (ListOption<std::string>)."
+  [^String s]
+  (if (or (nil? s) (= "" s)) [] (vec (str/split s #","))))
+
+(defn run
+  "MathExpandOpsPass on the section's forms (on the root op, or with `scope` on each such op the root holds); refused
+  (signalPassFailure) when the driver does not converge."
+  [forms ops & [scope]]
+  (g/on-forms forms (fn [root]
+                      (doseq [o (if scope (g/nested-ops root scope) [root])]
+                        (when-not (g/apply-patterns-greedily! o (fo/config (patterns ops)))
+                          (throw (ex-info "math-expand-ops: the greedy driver did not converge" {::pass-failure true})))))))

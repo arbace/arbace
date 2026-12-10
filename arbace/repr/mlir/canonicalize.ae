@@ -1,0 +1,80 @@
+(ns arbace.repr.mlir.canonicalize
+  "mlir-opt's -canonicalize (lib/Transforms/Canonicalizer.cpp at llvmorg-23.1.5; queue 633, L12, the bytecode check's
+  Bytecode/i1_roundtrip.mlir RUN lines 2 and 3) on a section's forms: the pass with its default options (Passes.td's
+  CanonicalizerPass: top-down true, region-simplify normal, max-iterations 10, max-num-rewrites -1, cse-between-iterations
+  false, no filter-dialects), applyPatternsGreedily on the module (runOnOperation, :86-91) by the shared greedy driver
+  (arbace.mlir.greedy, D-math's, GreedyPatternRewriteDriver.cpp) with the folds and materializeConstant of arbace.mlir.fold
+  (arith.constant's ArithOps.cpp:274, arith.extui's :1617-1630 among them; ArithDialect.cpp:65-72's materializeConstant).
+
+  The patterns (Canonicalizer::initialize, :48-79: every loaded dialect's getCanonicalizationPatterns and every registered
+  op's): none ported. An op that has some (ODS hasCanonicalizer or hasCanonicalizeMethod) is refused when the driver would
+  try its patterns (its fold failed), and so is a loaded dialect with patterns of its own (hasCanonicalizer); at the pin no
+  pattern of the arith, func or builtin dialects is rooted at extui, constant, return, func or module, and none of the three
+  has dialect-level patterns. Refused, {::unported reason}: those, and what the driver and the folds refuse (an unported
+  folder by name, regions of more than one block, successors, forward references, a hand-written getEffects)."
+  (:require [arbace.mlir.greedy :as g]
+            [arbace.mlir.fold :as fold]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.bytecode-write :as bw]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *broken*
+  "The negative controls' switch (test/mlir/controls-bytecode.edn): :no-fold (the folders not run: the driver's :no-fold)."
+  #{})
+
+(defn- unported! [^String why] (throw (ex-info (str "-canonicalize: " why) {::unported why})))
+
+(def config
+  "CanonicalizerPass's default options as the GreedyRewriteConfig they set (Canonicalizer.cpp:41-46, Passes.td)."
+  {:top-down? true :region-simplification :normal :max-iterations 10 :max-rewrites -1 :fold? true :cse-constants? true})
+
+(defn- loaded-dialects
+  "The dialects whose ops the IR holds, and their dependent dialects (the ones loaded with them)."
+  [root]
+  (let [ds (java.util.TreeSet.)]
+    (letfn [(walk [op] (when-let [x (g/dialect-of (g/op-name op))] (.add ds x))
+              (doseq [rg (g/regions op) blk (g/region-blocks rg) o (g/block-ops blk)] (walk o)))]
+      (walk root))
+    (loop [todo (vec ds)]
+      (when (seq todo)
+        (let [x (peek todo) e (get (:dialect-index (asm/ods)) x)
+              ;; a dependent dialect's C++ class: its namespace's last part unless mlir, else the class less `Dialect`
+              deps (keep (fn [c] (let [parts (remove empty? (str/split (str c) #"::"))
+                                       cls (last parts) nsp (last (butlast parts))
+                                       n (str/lower-case (if (and nsp (not= "mlir" nsp)) nsp (str/replace cls #"Dialect$" "")))]
+                                   (when (contains? (:dialect-index (asm/ods)) n) n)))
+                         (:dependent-dialects e))]
+          (recur (into (pop todo) (filter #(.add ds %) deps))))))
+    (vec ds)))
+
+(def ^:private refused-patterns
+  "PatternApplicator::matchAndRewrite on an op whose fold failed: its canonicalization patterns, none ported; an op that has
+  some refused, else no pattern applies."
+  {:root nil :benefit 1 :name "canonicalization patterns (refused)"
+   :rewrite (fn [_ op]
+              (let [d (asm/op-def (g/op-name op))]
+                (when (and d (some #{:has-canonicalizer :has-canonicalize-method} (:flags d)))
+                  (unported! (str "the canonicalization patterns of " (g/op-name op))))
+                false))})
+
+(defn canonicalize
+  "The section's forms after -canonicalize: the aliases resolved, the root operation (the implicit module made as mlir-opt
+  makes it) simplified (g/on-forms). Throws ex-info {::unported reason} where a hook is not ported."
+  [forms]
+  (try
+    (binding [g/*broken* (cond-> g/*broken* (contains? *broken* :no-fold) (conj :no-fold))]
+      (into (g/on-forms forms
+                  (fn [root]
+                    (doseq [x (loaded-dialects root)]
+                      (when (some #{:has-canonicalizer} (:flags (get (:dialect-index (asm/ods)) x)))
+                        (unported! (str "the " x " dialect's canonicalization patterns"))))
+                    (g/apply-patterns-greedily! root (merge config {:patterns [refused-patterns]
+                                                                    :fold fold/folder :materialize fold/materialize}))))
+            ;; the other top-level forms (file metadata) kept
+            (remove #(and (seq? %) (= (quote op) (first %))) (bw/resolve-aliases forms))))
+    (catch arbace.lang.ExceptionInfo e
+      (if-let [why (:arbace.mlir.greedy/unported (ex-data e))]
+        (unported! why)
+        (throw e)))))

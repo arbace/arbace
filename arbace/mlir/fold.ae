@@ -1,0 +1,749 @@
+(ns arbace.mlir.fold
+  "The folders and the constant materialization of the operations the math passes build and meet (queue 633, D-math), the
+  greedy driver's :fold and :materialize hooks (arbace.mlir.greedy), ported from llvmorg-23.1.5: ArithOps.cpp's folders
+  (each cited at its line), CommonFolders.h's constFoldBinaryOp, constFoldUnaryOp and constFoldCastOp (scalars, splats and
+  elementwise dense attributes), VectorOps.cpp's BroadcastOp::fold and ShapeCastOp::fold, and the math dialect's folders
+  as far as their operands are not constants (MathOps.cpp: every math folder folds constants only, through the host's libm
+  for the transcendental ones: a math op whose operands are all constants is refused, never computed). The arith, math,
+  vector and tensor dialects' materializeConstant (ArithDialect.cpp:65-72, MathDialect.cpp, VectorOps.cpp, TensorOps.cpp):
+  arith::ConstantOp::materialize, an arith.constant when the attribute is buildable (ArithOps.cpp:253-272).
+
+  Attributes are the forms' (`(int \"0x3F800000\" f32)`, `(float \"1.5\" f32)`, `(int 7 i32)`, `true`, `(dense LIT TYPE)`);
+  the floats' arithmetic is exact (rationals rounded once by arbace.repr.mlir.apfloat, as APFloat rounds to nearest even).
+  Refused ({:arbace.mlir.greedy/unported reason}): a NaN operand of a float arithmetic fold, a rounding mode other than
+  to_nearest_even, a non-splat dense attribute of more than one dimension, any op not listed."
+  (:require [arbace.mlir.greedy :as g]
+            [arbace.repr.mlir.apfloat :as ap])
+  (:import [java.math BigInteger]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *broken* "Negative controls: :no-commutative-swap is the driver's; here :no-broadcast-fold." #{})
+
+(defn- refuse [^String why] (g/unported! why))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; types
+
+(defn shaped? [t] (and (seq? t) (contains? '#{vector tensor} (first t))))
+(defn shape [t] (when (shaped? t) (second t)))
+(defn elem-type [t] (if (shaped? t) (nth t 2) t))
+(defn with-elem [t et] (if (shaped? t) (list (first t) (second t) et) et))
+(defn static-shape? "Every dimension known (a scalable vector's too)." [t] (every? #(or (integer? %) (vector? %)) (shape t)))
+(defn scalable? [t] (boolean (some vector? (shape t))))
+(defn num-elements ^long [t] (reduce * 1 (map #(if (vector? %) (first %) %) (shape t))))
+(defn float-type? [t] (ap/float-type? t))
+(defn int-type? [t] (and (symbol? t) (or (= 'index t) (boolean (re-matches #"[su]?i[0-9]+" (name t))))))
+(defn int-width ^long [t] (if (= 'index t) 64 (Long/parseLong (second (re-matches #"[su]?i([0-9]+)" (name t))))))
+(defn width ^long [t] (if (float-type? t) (ap/width t) (int-width t)))
+
+(defn- big ^BigInteger [x] (if (instance? BigInteger x) x (BigInteger/valueOf (long x))))
+(defn- pow2 ^BigInteger [^long n] (.shiftLeft BigInteger/ONE (int n)))
+(defn mask ^BigInteger [^BigInteger v ^long w] (.and v (.subtract (pow2 w) BigInteger/ONE)))
+(defn signed ^BigInteger [^BigInteger v ^long w] (if (.testBit v (int (dec w))) (.subtract v (pow2 w)) v))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; attributes: scalars {:t type :v BigInteger} (a float's bits, an integer's value masked to its width), dense {:t :es :splat}
+
+(defn- lit-bits
+  "A literal's value as the element type `et` holds it (masked bits)."
+  ^BigInteger [lit et]
+  (cond
+    (true? lit) BigInteger/ONE
+    (false? lit) BigInteger/ZERO
+    (integer? lit) (mask (big lit) (width et))
+    (and (seq? lit) (= 'int (first lit)))
+    (let [x (second lit)]
+      (if (string? x)
+        (let [^String s x neg (.startsWith s "-") s (if neg (subs s 1) s)
+              v (if (.startsWith s "0x") (BigInteger. ^String (subs s 2) 16) (BigInteger. s))]
+          (mask (if neg (.negate v) v) (width et)))
+        (mask (big x) (width et))))
+    (and (seq? lit) (= 'float (first lit)) (float-type? et)) (ap/to-bits (ap/read-literal (second lit) (name et)))
+    :else (refuse (str "the attribute literal " (pr-str lit)))))
+
+(defn scalar
+  "A scalar IntegerAttr or FloatAttr form: {:t :v}, else nil."
+  [a]
+  (cond (boolean? a) {:t 'i1 :v (if a BigInteger/ONE BigInteger/ZERO)}
+        (and (seq? a) (contains? '#{int float} (first a)))
+        (let [t (if (= 3 (count a)) (nth a 2) (if (= 'int (first a)) 'i64 'f64))]
+          {:t t :v (lit-bits (if (= 3 (count a)) (list (first a) (second a)) a) t)})
+        :else nil))
+
+(defn dense
+  "A DenseElementsAttr form: {:t :es [BigInteger ...] :splat bool}, else nil (a nested non-splat literal is refused)."
+  [a]
+  (when (and (seq? a) (= 'dense (first a)) (= 3 (count a)))
+    (let [[_ lit t] a et (elem-type t)]
+      (if (vector? lit)
+        (do (when (some vector? lit) (refuse "a dense attribute of more than one dimension, not a splat"))
+            {:t t :es (mapv #(lit-bits % et) lit) :splat false})
+        {:t t :es [(lit-bits lit et)] :splat true}))))
+
+(defn- elem-lit [et ^BigInteger v]
+  (cond (= 'i1 et) (= 1 (.signum v))
+        (float-type? et) (list 'int (ap/hex-literal v))
+        :else (.longValue (signed v (int-width et)))))
+
+(defn attr
+  "The form of a scalar attribute of type `t` with the value (bits) `v`."
+  [t ^BigInteger v]
+  (cond (= 'i1 t) (= 1 (.signum v))
+        (float-type? t) (list 'int (ap/hex-literal v) t)
+        :else (list 'int (.longValue (signed v (int-width t))) t)))
+
+(defn dense-attr
+  "DenseElementsAttr::get of the shaped type `t` and its elements' values (one for a splat)."
+  [t es]
+  (let [et (elem-type t) n (num-elements t)]
+    (when-not (static-shape? t) (refuse (str "a dense attribute of the dynamic type " (pr-str t))))
+    (if (or (= 1 (count es)) (apply = es))
+      (list 'dense (elem-lit et (first es)) t)
+      (do (when (scalable? t) (refuse "a non-splat dense attribute of a scalable vector"))
+          (when (not= 1 (count (shape t))) (refuse "a non-splat dense attribute of more than one dimension"))
+          (when (not= n (count es)) (refuse "a dense attribute's element count"))
+          (list 'dense (mapv #(elem-lit et %) es) t)))))
+
+(defn splat-or-scalar "The value of a scalar or splat attribute (m_Constant's binders), else nil." [a]
+  (or (:v (scalar a)) (let [d (dense a)] (when (:splat d) (first (:es d))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; APFloat arithmetic, exact then rounded once (rmNearestTiesToEven)
+
+(defn- fdec [t bits] (ap/decode (ap/sem-of t) bits))
+(defn- sign-bit ^BigInteger [t] (pow2 (dec (ap/width t))))
+(defn fzero
+  "APFloat::getZero: a negative zero only where the semantics has one (makeZero: not under the NegativeZero NaN encoding)."
+  ^BigInteger [t neg] (if (and neg (not= :negative-zero (:nan (ap/sem-of t)))) (sign-bit t) BigInteger/ZERO))
+(defn finf ^BigInteger [t neg] (let [b (ap/to-bits (ap/read-literal "inf" (name t)))] (if neg (.or b (sign-bit t)) b)))
+(defn nan? [t bits] (= :nan (:cat (fdec t bits))))
+(defn fneg ^BigInteger [t ^BigInteger bits] (.xor bits (sign-bit t)))
+
+(defn- rat
+  "A finite float's value as [m e]: m * 2^e, m a signed BigInteger."
+  [t bits]
+  (let [d (fdec t bits)]
+    (case (:cat d)
+      :zero [BigInteger/ZERO 0]
+      :normal (let [m (big (:sig d))] [(if (:neg d) (.negate m) m) (- (long (:exp d)) (dec (long (:prec (ap/sem-of t)))))])
+      (refuse "a non-finite float in exact arithmetic"))))
+
+(defn- round-m-e
+  "The float of type `t` nearest m*2^e (m nonzero)."
+  ^BigInteger [t ^BigInteger m ^long e]
+  (let [neg (neg? (.signum m)) a (.abs m)]
+    (if (neg? e)
+      (ap/round-rational (ap/sem-of t) neg a (pow2 (- e)))
+      (ap/round-rational (ap/sem-of t) neg (.shiftLeft a (int e)) BigInteger/ONE))))
+
+(defn- check-rm [op]
+  (when-let [rm (g/prop op :roundingmode)]
+    (when-not (re-find #"to_nearest_even" (pr-str rm)) (refuse (str (g/op-name op) "'s rounding mode " (pr-str rm))))))
+
+(defn fadd
+  "IEEEFloat::add (rmNearestTiesToEven)."
+  ^BigInteger [t a b]
+  (let [da (fdec t a) db (fdec t b)]
+    (cond
+      (or (= :nan (:cat da)) (= :nan (:cat db))) (refuse "a NaN operand of a float fold")
+      (and (= :inf (:cat da)) (= :inf (:cat db))) (if (= (:neg da) (:neg db)) (big a) (refuse "inf - inf in a float fold"))
+      (= :inf (:cat da)) (big a)
+      (= :inf (:cat db)) (big b)
+      (and (= :zero (:cat da)) (= :zero (:cat db))) (fzero t (and (:neg da) (:neg db)))
+      :else (let [[ma ea] (rat t a) [mb eb] (rat t b) e (min (long ea) (long eb))
+                  s (.add (.shiftLeft ^BigInteger ma (int (- (long ea) e))) (.shiftLeft ^BigInteger mb (int (- (long eb) e))))]
+              (if (zero? (.signum s)) (fzero t false) (round-m-e t s e))))))
+
+(defn fmul ^BigInteger [t a b]
+  (let [da (fdec t a) db (fdec t b) neg (not= (boolean (:neg da)) (boolean (:neg db)))]
+    (cond
+      (or (= :nan (:cat da)) (= :nan (:cat db))) (refuse "a NaN operand of a float fold")
+      (or (and (= :inf (:cat da)) (= :zero (:cat db))) (and (= :zero (:cat da)) (= :inf (:cat db)))) (refuse "inf * 0 in a float fold")
+      (or (= :inf (:cat da)) (= :inf (:cat db))) (finf t neg)
+      (or (= :zero (:cat da)) (= :zero (:cat db))) (fzero t neg)
+      :else (let [[ma ea] (rat t a) [mb eb] (rat t b)] (round-m-e t (.multiply ^BigInteger ma ^BigInteger mb) (+ (long ea) (long eb)))))))
+
+(defn fdiv ^BigInteger [t a b]
+  (let [da (fdec t a) db (fdec t b) neg (not= (boolean (:neg da)) (boolean (:neg db)))]
+    (cond
+      (or (= :nan (:cat da)) (= :nan (:cat db))) (refuse "a NaN operand of a float fold")
+      (or (and (= :inf (:cat da)) (= :inf (:cat db))) (and (= :zero (:cat da)) (= :zero (:cat db)))) (refuse "a NaN quotient in a float fold")
+      (= :inf (:cat da)) (finf t neg)
+      (= :inf (:cat db)) (fzero t neg)
+      (= :zero (:cat db)) (finf t neg)
+      (= :zero (:cat da)) (fzero t neg)
+      :else (let [[ma ea] (rat t a) [mb eb] (rat t b) e (- (long ea) (long eb))
+                  n (.abs ^BigInteger ma) d (.abs ^BigInteger mb)]
+              (ap/round-rational (ap/sem-of t) neg (if (pos? e) (.shiftLeft n (int e)) n) (if (neg? e) (.shiftLeft d (int (- e))) d))))))
+
+(defn fcmp
+  "APFloat::compare: :lt :eq :gt or :unordered."
+  [t a b]
+  (let [da (fdec t a) db (fdec t b)
+        key (fn [d bits] (case (:cat d) :inf [(if (:neg d) -1 1) nil] :zero [0 [BigInteger/ZERO 0]] [0 (rat t bits)]))]
+    (if (or (= :nan (:cat da)) (= :nan (:cat db)))
+      :unordered
+      (let [[ia ra] (key da a) [ib rb] (key db b)]
+        (cond (< (long ia) (long ib)) :lt (> (long ia) (long ib)) :gt
+              (not= 0 ia) :eq
+              :else (let [[ma ea] ra [mb eb] rb e (min (long ea) (long eb))
+                          c (.compareTo (.shiftLeft ^BigInteger ma (int (- (long ea) e))) (.shiftLeft ^BigInteger mb (int (- (long eb) e))))]
+                      (cond (neg? c) :lt (pos? c) :gt :else :eq)))))))
+
+(defn apply-cmpf
+  "applyCmpPredicate(CmpFPredicate, APFloat, APFloat) (ArithOps.cpp:2327-2375); predicates by their numbers."
+  [^long p t a b]
+  (let [c (fcmp t a b) u (= c :unordered)]
+    (case p
+      0 false 1 (= c :eq) 2 (= c :gt) 3 (or (= c :gt) (= c :eq)) 4 (= c :lt) 5 (or (= c :lt) (= c :eq))
+      6 (and (not u) (not= c :eq)) 7 (not u) 8 (or u (= c :eq)) 9 (or u (= c :gt)) 10 (or u (= c :gt) (= c :eq))
+      11 (or u (= c :lt)) 12 (or u (= c :lt) (= c :eq)) 13 (not= c :eq) 14 u 15 true)))
+
+(defn apply-cmpi
+  "applyCmpPredicate(CmpIPredicate, APInt, APInt) (ArithOps.cpp:2190-2216)."
+  [^long p ^long w ^BigInteger a ^BigInteger b]
+  (let [s (.compareTo (signed a w) (signed b w)) u (.compareTo a b)]
+    (case p 0 (zero? u) 1 (not (zero? u)) 2 (neg? s) 3 (<= s 0) 4 (pos? s) 5 (>= s 0)
+          6 (neg? u) 7 (<= u 0) 8 (pos? u) 9 (>= u 0))))
+
+(defn int->float
+  "APFloat::convertFromAPInt (rmNearestTiesToEven) of a value of width `w`, signed or not."
+  ^BigInteger [t ^BigInteger v ^long w signed?]
+  (let [x (if signed? (signed v w) v)]
+    (if (zero? (.signum x)) (fzero t false) (round-m-e t x 0))))
+
+(defn float->int
+  "APFloat::convertToInteger(rmTowardZero) into `w` bits: the value, or nil when invalid (NaN, infinite, out of range)."
+  [t bits ^long w signed?]
+  (let [d (fdec t bits)]
+    (case (:cat d)
+      :zero BigInteger/ZERO
+      :normal (let [[m e] (rat t bits) e (long e)
+                    q (if (neg? e) (let [^BigInteger a (.abs ^BigInteger m)] (.shiftRight a (int (- e)))) (.shiftLeft (.abs ^BigInteger m) (int e)))
+                    q (if (neg? (.signum ^BigInteger m)) (.negate ^BigInteger q) q)
+                    lo (if signed? (.negate (pow2 (dec w))) BigInteger/ZERO)
+                    hi (if signed? (.subtract (pow2 (dec w)) BigInteger/ONE) (.subtract (pow2 w) BigInteger/ONE))]
+                (when (and (>= (.compareTo ^BigInteger q lo) 0) (<= (.compareTo ^BigInteger q hi) 0)) (mask q w)))
+      nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; CommonFolders.h
+
+(defn- fold-elems
+  "constFoldBinaryOp / constFoldUnaryOp over attributes `as` (all scalars of one type, or all dense of one type) with `f`
+  from element values to an element value (nil: no fold); `rt` the result's type (the operands' by default)."
+  [as f & [rt]]
+  (when (every? some? as)
+    (let [ss (map scalar as)]
+      (if (every? some? ss)
+        (when (apply = (map :t ss))
+          (when-let [r (apply f (map :v ss))] (attr (or rt (:t (first ss))) r)))
+        (let [ds (map dense as)]
+          (when (and (every? some? ds) (apply = (map :t ds)))
+            (let [t (or rt (:t (first ds)))]
+              (if (every? :splat ds)
+                (when-let [r (apply f (map (comp first :es) ds))] (dense-attr t [r]))
+                (let [n (num-elements t)
+                      cols (map (fn [d] (if (:splat d) (repeat n (first (:es d))) (:es d))) ds)
+                      rs (apply mapv f cols)]
+                  (when (every? some? rs) (dense-attr t rs)))))))))))
+
+(defn- fold-cast
+  "constFoldCastOp (CommonFolders.h:353-407): a scalar or dense operand cast elementwise to the result type `rt`."
+  [a rt f]
+  (when a
+    (if-let [s (scalar a)]
+      (when-let [r (f (:v s))] (attr rt r))
+      (when-let [d (dense a)]
+        (if (:splat d)
+          (when-let [r (f (first (:es d)))] (dense-attr rt [r]))
+          (let [rs (mapv f (:es d))] (when (every? some? rs) (dense-attr rt rs))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the folders: (fn [op operand-attrs]) -> :none | :in-place | [result]
+
+(defn- res-type [op] (g/value-type (g/result op 0)))
+(defn- lhs [op] (g/operand op 0))
+(defn- rhs [op] (g/operand op 1))
+(defn- def-name [v] (some-> (g/defining-op v) g/op-name))
+(defn- pred [op] (long (:v (scalar (g/prop op :predicate)))))
+(defn- one [x] (or x :none))
+(defn- fp? "matchPattern(attr, m_*Float predicate)." [a t f] (when-let [v (splat-or-scalar a)] (f (elem-type t) v)))
+(defn- iv? "m_Zero / m_One / m_ConstantInt predicate." [a f] (when-let [v (splat-or-scalar a)] (f v)))
+(defn- zero-attr "Builder::getZeroAttr." [t] (if (shaped? t) (dense-attr t [BigInteger/ZERO]) (attr t BigInteger/ZERO)))
+(defn- all-ones? [t ^BigInteger v] (= v (mask (.negate BigInteger/ONE) (int-width (elem-type t)))))
+
+(defn- fbin [op cs f]
+  (check-rm op)
+  (let [t (elem-type (res-type op))] (one (some-> (fold-elems cs (fn [a b] (f t a b))) vector))))
+
+(defn- fold-addf
+  "arith::AddFOp::fold (ArithOps.cpp:1224-1236): x + -0 -> x, else constants."
+  [op [a b :as cs]]
+  (if (fp? b (res-type op) (fn [t v] (let [d (fdec t v)] (and (= :zero (:cat d)) (:neg d))))) [(lhs op)] (fbin op cs fadd)))
+
+(defn- fold-subf
+  "arith::SubFOp::fold (ArithOps.cpp:1242-1254): x - +0 -> x."
+  [op [a b :as cs]]
+  (if (fp? b (res-type op) (fn [t v] (let [d (fdec t v)] (and (= :zero (:cat d)) (not (:neg d)))))) [(lhs op)] (fbin op cs (fn [t x y] (fadd t x (fneg t y))))))
+
+(defn- one-bits [t] (ap/to-bits (ap/read-literal "1.0" (name t))))
+
+(defn- fold-mulf
+  "arith::MulFOp::fold (ArithOps.cpp:1421-1440): x * 1 -> x; x * 0 -> 0 with nnan and nsz."
+  [op [a b :as cs]]
+  (let [fm (pr-str (g/prop op :fastmath))]
+    (cond (fp? b (res-type op) (fn [t v] (= v (one-bits t)))) [(lhs op)]
+          (and (or (re-find #"\"fast\"" fm) (and (re-find #"\"nnan\"" fm) (re-find #"\"nsz\"" fm)))
+               (fp? b (res-type op) (fn [t v] (= :zero (:cat (fdec t v))))))
+          [(rhs op)]
+          :else (fbin op cs fmul))))
+
+(defn- fold-divf
+  "arith::DivFOp::fold (ArithOps.cpp:1451-1463): x / 1 -> x."
+  [op [a b :as cs]]
+  (if (fp? b (res-type op) (fn [t v] (= v (one-bits t)))) [(lhs op)] (fbin op cs fdiv)))
+
+(defn- fold-negf
+  "arith::NegFOp::fold (ArithOps.cpp:1190-1196): neg(neg(x)) -> x, else -c."
+  [op [a]]
+  (if (= "arith.negf" (def-name (lhs op)))
+    [(g/operand (g/defining-op (lhs op)) 0)]
+    (let [t (elem-type (res-type op))] (one (some-> (fold-elems [a] (fn [x] (fneg t x))) vector)))))
+
+(defn- fold-minmaxf
+  "arith::MaximumFOp/MinimumFOp/MaxNumFOp/MinNumFOp::fold (ArithOps.cpp:1265-1369): x op x -> x; the identity bound -> x;
+  constants (llvm::maximum, minimum, maxnum, minnum)."
+  [kind]
+  (fn [op [a b :as cs]]
+    (let [t (elem-type (res-type op))]
+      (cond (identical? (lhs op) (rhs op)) [(rhs op)]
+            (fp? b (res-type op) (fn [t v] (case kind :maximum (= v (finf t true)) :minimum (= v (finf t false)) (nan? t v)))) [(lhs op)]
+            :else (one (some-> (fold-elems cs (fn [x y]
+                                                (when (or (nan? t x) (nan? t y)) (refuse "a NaN operand of a float min/max fold"))
+                                                (let [c (fcmp t x y)]
+                                                  (if (= c :eq)
+                                                    (let [nx (= :zero (:cat (fdec t x)))]
+                                                      (if (and nx (not= x y)) (refuse "min/max of zeros of both signs") x))
+                                                    (case kind (:maximum :maxnum) (if (= c :gt) x y) (if (= c :lt) x y))))))
+                               vector))))))
+
+(defn- fold-cmpf
+  "arith::CmpFOp::fold (ArithOps.cpp:2379-2394): two scalar FloatAttrs (a NaN one decides alone)."
+  [op [a b]]
+  (let [sa (when (seq? a) (scalar a)) sb (when (seq? b) (scalar b))
+        t (elem-type (g/value-type (lhs op)))
+        sb (if (and sa (nan? t (:v sa))) sa sb) sa (if (and sb (nan? t (:v sb))) sb sa)]
+    (if (and sa sb) [(apply-cmpf (pred op) t (:v sa) (:v sb))] :none)))
+
+(defn- fold-cmpi
+  "arith::CmpIOp::fold (ArithOps.cpp:2246-2320)."
+  [op [a b]]
+  (let [p (pred op) lt (g/value-type (lhs op)) w (int-width (elem-type lt)) rt (res-type op)]
+    (cond
+      (identical? (lhs op) (rhs op))
+      (let [v (contains? #{0 3 5 7 9} p)]
+        [(if (shaped? rt) (dense-attr rt [(if v BigInteger/ONE BigInteger/ZERO)]) v)])
+      (and (iv? b zero?) (= 1 p) (#{"arith.extsi" "arith.extui"} (def-name (lhs op)))
+           (= 1 (int-width (elem-type (g/value-type (g/operand (g/defining-op (lhs op)) 0))))))
+      [(g/operand (g/defining-op (lhs op)) 0)]
+      (and (iv? b zero?) (= 1 p) (= 1 w)) [(lhs op)]
+      (and (iv? b #(= BigInteger/ONE %)) (= 0 p) (= 1 w)) [(lhs op)]
+      (and a (nil? b))
+      (let [inv {2 4, 4 2, 3 5, 5 3, 6 8, 8 6, 7 9, 9 7, 0 0, 1 1}
+            l (lhs op) r (rhs op)]
+        (g/set-prop! op :predicate (list 'int (inv p) 'i64))
+        (g/set-operand! op 0 r) (g/set-operand! op 1 l)
+        :in-place)
+      (and a b) (one (some-> (fold-elems [a b] (fn [x y] (if (apply-cmpi p w x y) BigInteger/ONE BigInteger/ZERO)) (with-elem lt 'i1)) vector))
+      :else :none)))
+
+(defn- fold-select
+  "arith::SelectOp::fold (ArithOps.cpp:2736-2813)."
+  [op [c x y]]
+  (let [tv (g/operand op 1) fv (g/operand op 2) cv (g/operand op 0) rt (res-type op)]
+    (cond
+      (identical? tv fv) [tv]
+      (iv? c #(= BigInteger/ONE %)) [tv]
+      (iv? c zero?) [fv]
+      (and (= 'i1 rt) (iv? x #(= BigInteger/ONE %)) (iv? y zero?)) [cv]
+      (and (= "arith.cmpi" (def-name cv)) (#{0 1} (pred (g/defining-op cv)))
+           (let [cmp (g/defining-op cv) l (g/operand cmp 0) r (g/operand cmp 1)]
+             (or (and (identical? l tv) (identical? r fv)) (and (identical? r tv) (identical? l fv)))))
+      [(if (= 1 (pred (g/defining-op cv))) tv fv)]
+      (and (dense c) (dense x) (dense y))
+      (let [dc (dense c) dx (dense x) dy (dense y) n (num-elements (:t dc))
+            col (fn [d] (if (:splat d) (repeat n (first (:es d))) (:es d)))]
+        [(dense-attr (:t dx) (mapv (fn [k a b] (if (= 1 (.signum ^BigInteger k)) a b)) (col dc) (col dx) (col dy)))])
+      :else :none)))
+
+(defn- fold-bitcast
+  "arith::BitcastOp::fold (ArithOps.cpp:2149-2177): a dense attribute reinterpreted elementwise, or a scalar's bits."
+  [op [a]]
+  (let [rt (res-type op)]
+    (cond (nil? a) :none
+          (dense a) (let [d (dense a)] [(dense-attr (with-elem (:t d) (elem-type rt)) (:es d))])
+          (shaped? rt) :none
+          (scalar a) [(attr rt (:v (scalar a)))]
+          :else :none)))
+
+(defn- fold-fptoi [signed?]
+  (fn [op [a]]
+    (let [rt (res-type op) ft (elem-type (g/value-type (lhs op))) w (int-width (elem-type rt))]
+      (one (some-> (fold-cast a rt #(float->int ft % w signed?)) vector)))))
+
+(defn- fold-itofp [signed?]
+  (fn [op [a]]
+    (let [rt (res-type op) it (elem-type (g/value-type (lhs op))) ft (elem-type rt)]
+      (one (some-> (fold-cast a rt #(int->float ft % (int-width it) signed?)) vector)))))
+
+(defn- fold-extf
+  "arith::ExtFOp::fold (ArithOps.cpp:1678-1707): ext(trunc(x)) with contract on both -> x; constants converted."
+  [op [a]]
+  (let [rt (res-type op) st (elem-type (g/value-type (lhs op))) dt (elem-type rt)
+        d (g/defining-op (lhs op))
+        contract? (fn [o] (boolean (re-find #"\"(contract|fast)\"" (pr-str (g/prop o :fastmath)))))]
+    (if (and d (= "arith.truncf" (g/op-name d)) (= (g/value-type (g/operand d 0)) rt) (contract? d) (contract? op))
+      [(g/operand d 0)]
+      (one (some-> (fold-cast a rt #(ap/convert-bits (ap/sem-of st) (ap/sem-of dt) %)) vector)))))
+
+(defn- fold-truncf
+  "arith::TruncFOp::fold (ArithOps.cpp:1788-1825)."
+  [op [a]]
+  (check-rm op)
+  (let [rt (res-type op) st (elem-type (g/value-type (lhs op))) dt (elem-type rt)
+        d (g/defining-op (lhs op))]
+    (if (and d (= "arith.extf" (g/op-name d)))
+      (refuse "arith.truncf of arith.extf (isRepresentableBy)")
+      (one (some-> (fold-cast a rt #(ap/convert-bits (ap/sem-of st) (ap/sem-of dt) %)) vector)))))
+
+(defn- fold-extui
+  "arith::ExtUIOp::fold (ArithOps.cpp:1617-1630; L12, -canonicalize): extui(extui(x)) takes x as its operand in place;
+  else constFoldCastOp's APInt::zext to the result's width (the operand's value already masked to its own)."
+  [op [a]]
+  (let [d (g/defining-op (lhs op))]
+    (if (and d (= "arith.extui" (g/op-name d)))
+      (do (g/set-operand! op 0 (g/operand d 0)) :in-place)
+      (one (some-> (fold-cast a (res-type op) identity) vector)))))
+
+(defn- ibin [op cs f]
+  (let [w (int-width (elem-type (res-type op)))] (one (some-> (fold-elems cs (fn [x y] (some-> (f w x y) (mask w)))) vector))))
+
+(defn- fold-addi
+  "arith::AddIOp::fold (ArithOps.cpp:419-437)."
+  [op [a b :as cs]]
+  (let [l (lhs op) r (rhs op)]
+    (cond (iv? b zero?) [l]
+          (and (= "arith.subi" (def-name l)) (identical? r (g/operand (g/defining-op l) 1))) [(g/operand (g/defining-op l) 0)]
+          (and (= "arith.subi" (def-name r)) (identical? l (g/operand (g/defining-op r) 1))) [(g/operand (g/defining-op r) 0)]
+          :else (ibin op cs (fn [_ x y] (.add ^BigInteger x ^BigInteger y))))))
+
+(defn- fold-subi
+  "arith::SubIOp::fold (ArithOps.cpp:587-616)."
+  [op [a b :as cs]]
+  (let [l (lhs op) r (rhs op) t (res-type op)]
+    (cond (and (identical? l r) (or (not (shaped? t)) (static-shape? t))) [(zero-attr t)]
+          (iv? b zero?) [l]
+          (and (= "arith.addi" (def-name l)) (identical? r (g/operand (g/defining-op l) 1))) [(g/operand (g/defining-op l) 0)]
+          (and (= "arith.addi" (def-name l)) (identical? r (g/operand (g/defining-op l) 0))) [(g/operand (g/defining-op l) 1)]
+          (and (= "arith.subi" (def-name r)) (identical? l (g/operand (g/defining-op r) 0))) [(g/operand (g/defining-op r) 1)]
+          :else (ibin op cs (fn [_ x y] (.subtract ^BigInteger x ^BigInteger y))))))
+
+(defn- fold-muli
+  "arith::MulIOp::fold (ArithOps.cpp:629-642)."
+  [op [a b :as cs]]
+  (cond (iv? b zero?) [(rhs op)]
+        (iv? b #(= BigInteger/ONE %)) [(lhs op)]
+        :else (ibin op cs (fn [_ x y] (.multiply ^BigInteger x ^BigInteger y)))))
+
+(declare folder)
+
+(defn- vconst "m_Constant on a value: its ConstantLike defining op's fold." [v]
+  (when-let [d (g/defining-op v)] (when (g/constant-like? d) (g/constant-value {:fold folder} d))))
+
+(defn- xor-all-ones-of?
+  "m_Op<XOrIOp>(m_Val(other), m_ConstantInt(all ones)) on `v`."
+  [v other]
+  (let [d (g/defining-op v)]
+    (when (and d (= "arith.xori" (g/op-name d)) (identical? (g/operand d 0) other))
+      (when-let [c (vconst (g/operand d 1))] (iv? c #(all-ones? (g/value-type v) %))))))
+
+(defn- fold-andi
+  "arith::AndIOp::fold (ArithOps.cpp:1087-1114); foldAndIofAndI refused when it would apply."
+  [op [a b :as cs]]
+  (let [l (lhs op) r (rhs op) t (res-type op)]
+    (cond (iv? b zero?) [r]
+          (iv? b #(all-ones? t %)) [l]
+          (xor-all-ones-of? r l) [(zero-attr t)]
+          (xor-all-ones-of? l r) [(zero-attr t)]
+          (and (= "arith.andi" (def-name l)) (or (identical? r (g/operand (g/defining-op l) 0)) (identical? r (g/operand (g/defining-op l) 1))))
+          (refuse "foldAndIofAndI")
+          (and (= "arith.andi" (def-name r)) (or (identical? l (g/operand (g/defining-op r) 0)) (identical? l (g/operand (g/defining-op r) 1))))
+          (refuse "foldAndIofAndI")
+          :else (ibin op cs (fn [_ x y] (.and ^BigInteger x ^BigInteger y))))))
+
+(defn- fold-ori
+  "arith::OrIOp::fold (ArithOps.cpp:1120-1145)."
+  [op [a b :as cs]]
+  (let [l (lhs op) r (rhs op) t (res-type op)]
+    (cond (iv? b zero?) [l]
+          (iv? b #(all-ones? t %)) [b]
+          (xor-all-ones-of? r l) [(g/operand (g/defining-op r) 1)]
+          (xor-all-ones-of? l r) [(g/operand (g/defining-op l) 1)]
+          :else (ibin op cs (fn [_ x y] (.or ^BigInteger x ^BigInteger y))))))
+
+(defn- fold-xori
+  "arith::XOrIOp::fold (ArithOps.cpp:1151-1178)."
+  [op [a b :as cs]]
+  (let [l (lhs op) r (rhs op) t (res-type op)
+        pl (when (= "arith.xori" (def-name l)) (g/defining-op l))
+        pr (when (= "arith.xori" (def-name r)) (g/defining-op r))]
+    (cond (iv? b zero?) [l]
+          (identical? l r) [(zero-attr t)]
+          (and pl (identical? (g/operand pl 1) r)) [(g/operand pl 0)]
+          (and pl (identical? (g/operand pl 0) r)) [(g/operand pl 1)]
+          (and pr (identical? (g/operand pr 1) l)) [(g/operand pr 0)]
+          (and pr (identical? (g/operand pr 0) l)) [(g/operand pr 1)]
+          :else (ibin op cs (fn [_ x y] (.xor ^BigInteger x ^BigInteger y))))))
+
+(defn- fold-shift
+  "arith::ShLIOp/ShRUIOp/ShRSIOp::fold (ArithOps.cpp:2871-2919): x >> 0 -> x; constants when the shift is in bounds."
+  [kind]
+  (fn [op [a b :as cs]]
+    (if (iv? b zero?)
+      [(lhs op)]
+      (ibin op cs (fn [w ^BigInteger x ^BigInteger y]
+                    (when (< (.compareTo y (big w)) 0)
+                      (case kind :shl (.shiftLeft x (int (.longValue y)))
+                            :shrui (.shiftRight x (int (.longValue y)))
+                            :shrsi (.shiftRight (signed x w) (int (.longValue y))))))))))
+
+(defn- fold-minmaxsi
+  "arith::MaxSIOp/MinSIOp::fold (ArithOps.cpp): x op x -> x; the bound's extreme -> it; the other extreme -> x; constants."
+  [kind]
+  (fn [op [a b :as cs]]
+    (let [t (res-type op) w (int-width (elem-type t))
+          mx (.subtract (pow2 (dec w)) BigInteger/ONE) mn (mask (.negate (pow2 (dec w))) w)]
+      (cond (identical? (lhs op) (rhs op)) [(lhs op)]
+            (iv? b #(= % (if (= kind :max) mx mn))) [(rhs op)]
+            (iv? b #(= % (if (= kind :max) mn mx))) [(lhs op)]
+            :else (ibin op cs (fn [w x y] (let [c (.compareTo (signed x w) (signed y w))]
+                                            (if (= kind :max) (if (>= c 0) x y) (if (<= c 0) x y)))))))))
+
+(defn- rat->float-exact
+  "The float of type `t` equal to num/den exactly, else nil (inexact)."
+  [t ^BigInteger num ^BigInteger den]
+  (let [neg (neg? (.signum num)) n (.abs num)
+        bits (ap/round-rational (ap/sem-of t) neg n den)
+        d (fdec t bits)]
+    (when (= :normal (:cat d))
+      (let [[m e] (rat t bits) e (long e)
+            [rn rd] (if (neg? e) [m (pow2 (- e))] [(.shiftLeft ^BigInteger m (int e)) BigInteger/ONE])]
+        (when (= (.multiply ^BigInteger rn den) (.multiply num ^BigInteger rd)) bits)))))
+
+(defn- pow-exact
+  "pow(a, b) / powf(a, b) (C23 F.10.4.5) where the result is exactly representable: b zero or a one give 1, an integer b
+  (|b| <= 4096) with a finite exact power; nil otherwise (the host's libm decides: refused by the caller)."
+  [t a b]
+  (let [da (fdec t a) db (fdec t b) one (one-bits t)]
+    (cond
+      (= :zero (:cat db)) one
+      (= a one) one
+      (or (#{:nan :inf} (:cat da)) (#{:nan :inf} (:cat db))) nil
+      :else
+      (let [[mb eb] (rat t b) eb (long eb)
+            ib (when (or (>= eb 0) (zero? (.signum (.and (.abs ^BigInteger mb) (.subtract (pow2 (- eb)) BigInteger/ONE)))))
+                 (if (neg? eb) (.shiftRight ^BigInteger mb (int (- eb))) (.shiftLeft ^BigInteger mb (int eb))))]
+        (when (and ib (<= (.bitLength ^BigInteger ib) 12))
+          (let [n (.longValue ^BigInteger ib) k (Math/abs n)]
+            (if (= :zero (:cat da))
+              (when (pos? n) (fzero t (and (:neg da) (odd? k))))
+              (let [[ma ea] (rat t a) ea (long ea)
+                    mp (.pow ^BigInteger ma (int k)) ep (* ea k)
+                    [num den] (if (neg? ep) [mp (pow2 (- ep))] [(.shiftLeft mp (int ep)) BigInteger/ONE])
+                    [num den] (if (neg? n) (if (neg? (.signum ^BigInteger num)) [(.negate ^BigInteger den) (.negate ^BigInteger num)] [den num]) [num den])]
+                (rat->float-exact t num den)))))))))
+
+(defn- fold-powf
+  "math::PowFOp::fold (MathOps.cpp:552-565): constFoldBinaryOpConditional over the host's pow (f64) and powf (f32): here the
+  results C23 F.10.4.5 fixes or that are exactly representable (every libm's then), any other constant pair refused."
+  [op cs]
+  (let [t (elem-type (res-type op))]
+    (cond
+      (not (every? some? cs)) :none
+      (not (#{'f32 'f64} t)) :none
+      :else (or (some-> (fold-elems cs (fn [x y] (or (pow-exact t x y)
+                                                    (refuse (str "math.powf's fold of " (pr-str cs) " (the host's libm)")))))
+                        vector)
+                :none))))
+
+(defn- fold-const-only
+  "A math dialect folder (MathOps.cpp): constants only, through the host's libm or APFloat; refused when they are."
+  [op cs]
+  (if (and (seq cs) (every? some? cs))
+    (refuse (str (g/op-name op) "'s fold of constants (MathOps.cpp)"))
+    :none))
+
+(defn- fold-broadcast
+  "vector::BroadcastOp::fold (VectorOps.cpp:3216-3240): the same type -> the source; a scalar or splat constant -> a splat;
+  foldBroadcastOfShapeCast refused when it could apply."
+  [op [a]]
+  (let [rt (res-type op) st (g/value-type (lhs op))]
+    (cond
+      (= st rt) [(lhs op)]
+      (= "vector.shape_cast" (def-name (lhs op))) (refuse "foldBroadcastOfShapeCast")
+      (contains? *broken* :no-broadcast-fold) :none
+      (nil? a) :none
+      (scalar a) (if (= (elem-type rt) (:t (scalar a))) [(dense-attr rt [(:v (scalar a))])] :none)
+      (:splat (dense a)) [(dense-attr rt [(first (:es (dense a)))])]
+      :else :none)))
+
+(defn- fold-shape-cast
+  "vector::ShapeCastOp::fold (VectorOps.cpp:6814-6854)."
+  [op [a]]
+  (let [rt (res-type op) src (lhs op) d (g/defining-op src)]
+    (cond
+      (= (g/value-type src) rt) [src]
+      (and d (= "vector.shape_cast" (g/op-name d))) (do (g/set-operand! op 0 (g/operand d 0)) :in-place)
+      (and d (= "vector.transpose" (g/op-name d))) (refuse "shape_cast of transpose (isOrderPreserving)")
+      (and d (= "vector.broadcast" (g/op-name d)) (= (g/value-type (g/operand d 0)) rt)) [(g/operand d 0)]
+      (dense a) (let [x (dense a)] [(dense-attr rt (:es x))])
+      :else :none)))
+
+(defn- static-pos [op] (vec (nth (g/prop op :static_position) 2)))
+(defn- set-static-pos! [op pos] (g/set-prop! op :static_position (list 'array 'i64 (vec pos))))
+(defn- vdims "A vector type's dimensions (a scalable one's by its base)." [t] (mapv #(if (vector? %) (first %) %) (shape t)))
+(defn- rank ^long [t] (if (shaped? t) (count (shape t)) 0))
+(defn- dyn-pos? [op] (some #(= % -9223372036854775808) (static-pos op)))
+(defn- poison? [v] (= "ub.poison" (def-name v)))
+
+(defn- fold-extract-from-shape-cast
+  "foldExtractFromShapeCast (VectorOps.cpp:1827-1889)."
+  [op]
+  (let [sc (g/defining-op (lhs op))]
+    (when (and sc (= "vector.shape_cast" (g/op-name sc)))
+      (let [st (g/value-type (g/operand sc 0)) rt (res-type op) dr (rank rt)
+            dim-rev (fn [t n] (nth (vdims t) (- (count (vdims t)) 1 n)))]
+        (when (and (<= dr (rank st))
+                   (every? #(= (dim-rev st %) (dim-rev rt %)) (range dr)))
+          (let [pos (vec (reverse (static-pos op)))
+                strides (reductions * 1 (map #(dim-rev (g/value-type (lhs op)) (+ % dr)) (range (count pos))))
+                position (reduce + (map * pos strides))
+                n (- (rank st) dr)
+                ns (vec (reverse (take n (reductions * 1 (map #(dim-rev st (+ % dr)) (range n))))))
+                np (first (reduce (fn [[acc r] s] [(conj acc (quot r s)) (rem r s)]) [[] position] ns))]
+            (set-static-pos! op np)
+            (g/set-operand! op 0 (g/operand sc 0))
+            :in-place))))))
+
+(defn- fold-extract
+  "vector::ExtractOp::fold (VectorOps.cpp:2177-2214): the folds of no position, of an extract chain and of a shape_cast
+  ported; the others (a poison, a dynamic or poison position, a constant source, an insert or transpose chain, a broadcast,
+  a shuffle, a strided slice, from_elements) refused where they could apply."
+  [op [a]]
+  (let [src (lhs op) d (g/defining-op src) dn (some-> d g/op-name) rt (res-type op)]
+    (cond
+      (and (empty? (static-pos op)) (= (g/value-type src) rt)) [src]
+      (poison? src) (refuse "foldPoisonSrcExtractOp")
+      (or (dyn-pos? op) (some #(= -1 %) (static-pos op))) (refuse "vector.extract with a dynamic or poison position")
+      (some? a) (refuse "foldDenseElementsAttrSrcExtractOp")
+      (= dn "vector.extract")
+      (let [[root gp] (loop [cur op gp (vec (reverse (static-pos op)))]
+                        (let [nx (g/defining-op (g/operand cur 0))]
+                          (if (and nx (= "vector.extract" (g/op-name nx)))
+                            (do (when (dyn-pos? nx) (refuse "an extract chain with a dynamic position"))
+                                (recur nx (into gp (reverse (static-pos nx)))))
+                            [cur gp])))]
+        (g/set-operand! op 0 (g/operand root 0)) (set-static-pos! op (reverse gp)) :in-place)
+      (#{"vector.insert" "vector.transpose" "vector.broadcast" "vector.shuffle" "vector.extract_strided_slice"
+         "vector.insert_strided_slice" "vector.from_elements"} dn)
+      (refuse (str "vector.extract of " dn))
+      (= dn "vector.shape_cast")
+      (let [st (vdims (g/value-type (g/operand d 0))) dt (vdims (res-type d))]
+        (if (and (>= (count dt) (count st)) (= st (subvec dt (- (count dt) (count st)))))
+          (refuse "foldExtractFromBroadcast of a broadcast-like shape_cast")
+          (or (fold-extract-from-shape-cast op) :none)))
+      :else :none)))
+
+(defn- fold-insert
+  "vector::InsertOp::fold (VectorOps.cpp:4000-4027): no position, foldInsertUseChain ported; a dynamic or poison position
+  and two constants refused."
+  [op [a b]]
+  (let [v (g/operand op 0) dst (g/operand op 1) d (g/defining-op dst)]
+    (cond
+      (and (empty? (static-pos op)) (= (g/value-type v) (res-type op))) [v]
+      (or (dyn-pos? op) (some #(= -1 %) (static-pos op))) (refuse "vector.insert with a dynamic or poison position")
+      (and d (= "vector.insert" (g/op-name d)) (= (static-pos d) (static-pos op))) (do (g/set-operand! op 1 (g/operand d 1)) :in-place)
+      (and a b (dense b)) (refuse "foldDenseElementsAttrDestInsertOp")
+      :else :none)))
+
+(defn- fold-constant "arith::ConstantOp::fold (ArithOps.cpp:274)." [op _] [(g/prop op :value)])
+
+(defn- fold-dim
+  "tensor::DimOp::fold (TensorOps.cpp:925-982): a static dimension's size; a dynamic one's only through generate,
+  extract_slice or cast (refused)."
+  [op _]
+  (let [ix (g/operand op 1) d (g/defining-op ix)
+        i (when (and d (= "arith.constant" (g/op-name d))) (.longValue (signed (:v (scalar (g/prop d :value))) 64)))
+        t (g/value-type (g/operand op 0))]
+    (cond (or (nil? i) (not (and (shaped? t) (= 'tensor (first t))))) :none
+          (or (neg? i) (>= i (count (shape t)))) :none
+          (integer? (nth (shape t) i)) [(list 'int (nth (shape t) i) 'index)]
+          (#{"tensor.generate" "tensor.extract_slice" "tensor.cast"} (def-name (g/operand op 0)))
+          (refuse (str "tensor.dim of " (def-name (g/operand op 0))))
+          :else :none)))
+
+(defn- fold-tensor-splat
+  "tensor::SplatOp::fold (TensorOps.cpp:4098-4110): a scalar constant into a static shape."
+  [op [a]]
+  (let [t (res-type op)]
+    (if (and (scalar a) (static-shape? t)) [(dense-attr t [(:v (scalar a))])] :none)))
+
+(def folders
+  {"arith.constant" fold-constant
+   "arith.addf" fold-addf "arith.subf" fold-subf "arith.mulf" fold-mulf "arith.divf" fold-divf "arith.negf" fold-negf
+   "arith.maximumf" (fold-minmaxf :maximum) "arith.minimumf" (fold-minmaxf :minimum)
+   "arith.maxnumf" (fold-minmaxf :maxnum) "arith.minnumf" (fold-minmaxf :minnum)
+   "arith.cmpf" fold-cmpf "arith.cmpi" fold-cmpi "arith.select" fold-select "arith.bitcast" fold-bitcast
+   "arith.fptosi" (fold-fptoi true) "arith.fptoui" (fold-fptoi false)
+   "arith.sitofp" (fold-itofp true) "arith.uitofp" (fold-itofp false)
+   "arith.extf" fold-extf "arith.truncf" fold-truncf "arith.extui" fold-extui
+   "arith.addi" fold-addi "arith.subi" fold-subi "arith.muli" fold-muli
+   "arith.andi" fold-andi "arith.ori" fold-ori "arith.xori" fold-xori
+   "arith.shli" (fold-shift :shl) "arith.shrui" (fold-shift :shrui) "arith.shrsi" (fold-shift :shrsi)
+   "arith.maxsi" (fold-minmaxsi :max) "arith.minsi" (fold-minmaxsi :min)
+   "vector.broadcast" fold-broadcast "vector.shape_cast" fold-shape-cast
+   "math.powf" fold-powf
+   "vector.extract" fold-extract "vector.insert" fold-insert
+   "tensor.dim" fold-dim "tensor.splat" fold-tensor-splat})
+
+(defn folder
+  "The driver's :fold hook: the op's folder, :none when it fails, nil for an op not ported."
+  [op cs]
+  (if-let [f (folders (g/op-name op))]
+    (f op cs)
+    (when (= "math" (g/dialect-of (g/op-name op))) (fold-const-only op cs))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; materializeConstant
+
+(defn- attr-type [a]
+  (cond (boolean? a) 'i1
+        (scalar a) (:t (scalar a))
+        (and (seq? a) (= 'dense (first a))) (nth a 2)
+        :else nil))
+
+(defn materialize
+  "The arith, math, vector and tensor dialects' materializeConstant: arith::ConstantOp::materialize (ArithOps.cpp:253-272:
+  isBuildableWith, the attribute's type the result's, not a signed or unsigned integer), else nil."
+  [^String dialect a t loc]
+  (when-not (contains? #{"arith" "math" "vector" "tensor"} dialect) (refuse (str "the " dialect " dialect's materializeConstant")))
+  (let [at (attr-type a) et (elem-type t)]
+    (when (and at (= at t) (not (and (int-type? et) (re-matches #"[su]i.*" (name et)))))
+      (g/new-op "arith.constant" [] [t] :props {:value a} :loc loc))))
+
+(defn config
+  "The greedy driver's configuration with these hooks: applyPatternsGreedily's defaults, `patterns`."
+  [patterns]
+  {:patterns patterns :fold folder :materialize materialize})

@@ -472,3 +472,30 @@ Not yet (AX5.6): musl's harnesses.- **Queue 633, N13: EVEX and the AVX families*
   the CPU nor in lockstep; its rows are `x86i/NAME`, judged by its stated verdict alone, and `decode/NAME`; an `inject` control on it
   is judged against that verdict. Controls: `inject-avx-avxfp-xmm`, `step-avx-avxmov-xmm`, `inject-avx512-avxfp-xmm`,
   `inject-avx512-avxmov-xmm`. Their rows and the coverage are recorded by `bin/repr-asm x86i-check --record` on an amd64 host.
+
+## 11. Queue 633, 633-D22 (a): the reciprocal square root approximations
+
+The user's ruling 633-D22 (a) (2026-12-09): MLIR's rsqrt.mlir#1 (`x86.avx.rsqrt`, `llvm.x86.avx.rsqrt.ps.256`) is recorded on the
+main host's CPU (AMD EPYC 7763, Zen 3, VRSQRTPS) and ported. The SDM and the APM state only the bound (|relative error| <=
+1.5 * 2^-12); the values are the CPU's. The record, `test/mlir/rsqrt/vrsqrtps-zen3.edn` (main's run of `test/mlir/rsqrt/recorder`,
+641620307; doc/mlir/MLIRI.md §17): a table of 2^12 outputs per exponent parity, the exponent rule over fields 1-254, 33 special
+rows (and 15 again under DAZ and FTZ, the same), and the model swept equal to the CPU over all 2^32 inputs.
+- **The family `rsqrt`** (`x86i/sem_rsqrt.ae`): RSQRTPS and RSQRTSS (legacy SSE, the destination's other lanes and the bits above
+  128 kept, m128 aligned), VRSQRTPS (VEX.128 and VEX.256, the bits above zeroed) and VRSQRTSS (VEX, lanes 1-3 from the first
+  source), register and memory forms; every lane `x86i.Rsqrt32`, the record's model exactly: a positive normal of exponent field
+  e and mantissa m gives the table's entry of parity p = (e - 127) & 1 and of m's top 12 bits with its exponent field moved by
+  -(e - 127 - p) / 2; a NaN quieted, sign and payload kept; the zeros, the infinities, every negative and the denormals (as their
+  zero) the record's rules. No exception and no MXCSR flag (the record's rows, even a signalling NaN's); DAZ and FTZ change nothing
+  (the record's rows under 0x9fc0); a rounding mode other than nearest, which the record does not hold, raises SIGILL
+  (`:unimplemented`, AX8). No EVEX form (VRSQRT14 and VRSQRT28 are other instructions).
+- **The table** (`x86i/rsqrt_table.ae`, generated): `test/mlir/rsqrt/table.ae`'s `go` writes `rsqrt_table.go` from the record (the
+  hex of each parity, the rules as constants; a record of another model refused), converted to forms by repr/go's reader;
+  its `check` holds the committed forms' strings and constants to the record's.
+- **The program** `test/asm/x86i/rsqrt.s` (`# cpu: none`: the record is one CPU's, the lockstep host may be another's): vrsqrtps ymm
+  from a register (rsqrt.mlir#1's inputs) and from memory (the special values), xmm, rsqrtps from a register and aligned memory,
+  rsqrtss, vrsqrtss from a register and from memory, MXCSR after them; each result the record's (its rows, its table with the
+  exponent rule). Controls: `inject-rsqrt-table` (`X86I_INJECT=rsqrt:table`, the table's entry for [1, 1 + 2^-12) with its lowest
+  bit flipped) and `inject-rsqrt-rsqrt-xmm` (the destination's lowest bit). Proven on a scratch arm64 build of the committed forms:
+  rsqrt.s exit 0, decode/ 72 instructions, both injected runs exit 1; by hand, a Go test of `Rsqrt32` against the record's 48 rows
+  and its table at every mantissa of exponent fields 127 and 128 passed. Its rows are recorded by `bin/repr-asm x86i-check --record`
+  on an amd64 host.

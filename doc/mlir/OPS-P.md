@@ -755,7 +755,7 @@ Each of the four is MLIR's printer printing text MLIR's parser does not take bac
 | `Dialect/WasmSSA/custom_parser/if.mlir#0` | `} "else "{` | printElseRegion (WasmSSAOps.cpp:36-42) prints `printKeywordOrString("else ")`, quoted for its space (AsmPrinter.cpp:2369); parseElseRegion (28-34) reads the string `else `, not `else`, skips the region and then expects `>` (6:12). The file's CHECK lines expect `} "else "{` and `}> ^bb1`, and print-check passes the file: the port prints MLIR's text. |
 | `Dialect/OpenACC/acc-compute-lowering-loop-device-type.mlir#0` | `acc.loop gang vector([#acc.device_type<nvidia>]) control(...)` | printDeviceTypeOperandsWithKeywordOnly (OpenACC.cpp:2745-2762) prints keyword-only device types with no operands as `([..])`; parseDeviceTypeOperandsWithKeywordOnly (2683-2742) wants a comma after `]` and at least one operand (8:52, `expected ','`). The section writes the attribute in the dictionary (`vector = [#acc.device_type<nvidia>]`). |
 | `Analysis/DataFlow/test-dead-code-analysis.mlir#0` | `scf.if %cond { } else { } {tag = "test_if"}` | IfOp::print (SCF.cpp:2073-2096) prints its regions without terminators when the if has no results, and OperationPrinter::print(Block *) (AsmPrinter.cpp:3902-3906) drops the yield with its discardable attributes (`scf.yield {then}`); the read builds the implicit yield without them: other forms, as `:printer-elides`'s case. |
-| `Dialect/OpenMP/canonicalize.mlir#9` | `omp.target kernel_type(generic) { ... llvm.store %c1, %arg0 ...` | printBlockArgRegion (OpenMPDialect.cpp:1539-1567) prints the region with printEntryBlockArgs false; the interface's verify (OpenMPOpsInterfaces.td:164-171) accepts at least the clauses' count of arguments, so the section's `^bb0(%arg0: !llvm.ptr)` is valid and its argument is left out. MLIR's parser then refuses `%arg0` (Parser.cpp:926, `use of undeclared SSA value name`; omp.target is IsolatedFromAbove, OpenMPOps.td:1621). The reader reads it to a block without the argument: it does not check SSA names' scopes (the reader's, not the printer's; bytecode.ae's reader notes the same rule). |
+| `Dialect/OpenMP/canonicalize.mlir#9` | `omp.target kernel_type(generic) { ... llvm.store %c1, %arg0 ...` | printBlockArgRegion (OpenMPDialect.cpp:1539-1567) prints the region with printEntryBlockArgs false; the interface's verify (OpenMPOpsInterfaces.td:164-171) accepts at least the clauses' count of arguments, so the section's `^bb0(%arg0: !llvm.ptr)` is valid and its argument is left out. MLIR's parser then refuses `%arg0` (Parser.cpp:926, `use of undeclared SSA value name`): no value of that name is defined (the print names the function's argument `%x`, as the section does), whatever the region's traits (corrected in P9: IsolatedFromAbove makes no name scope; only a parser's enableNameShadowing does, Parser.cpp:2314). Until P9 the reader read it to a block without the argument; since P9 it refuses it as MLIR does (doc "P9"). |
 
 No port changes; for tier 2's entry, if the user takes it, they would be by-design classes: `:printer-elides` for the dead-code
 section (an attribute the printer leaves out), and a new one, MLIR's printer printing text its parser rejects, for the other three
@@ -778,6 +778,203 @@ On mlir2-P-print, through the guard, one process at a time, times from `date -u`
 | oracle judge `--canonical`, plain | 5,983 pass, 0 fail, 1,540 expected-error, equal to its record; ok | 10:02:34-10:03:58 |
 
 Nothing recorded (tier 2 has no records; the core tier's are unchanged).
+
+## P9 (the coordinator's message of 2026-12-09, after P8's acceptance; on mlir2-P-print from 1d10760ab, fast-forwarded to mlir2-1208 8faf00ae2; mlir2-1208 074c22a0f merged at ac32b71a3)
+
+The reader's SSA name scopes, owed work: until P9 the read was syntactic (the uses never looked up, the blocks' forward
+references never checked), and the diag check's verifier (`arbace.mlir.verify`, track M's) made the resolution again over
+the forms after the read. P9 ports OperationParser's value and block tables into the reader, at the pin
+(`mlir/lib/AsmParser/Parser.cpp` at llvmorg-23.1.5), so that their errors come in the parse's order and stop it there.
+
+### `arbace.repr.mlir.names`
+
+| MLIR (Parser.cpp) | the port | hooked in |
+|---|---|---|
+| OperationParser's constructor (:888): the top level's isolated scope | `scopes`, made when the reader first asks (the parser state's slot 14, `l/ssa-scopes`) | |
+| `pushSSANameScope` (:982-990) | `push-scope!` | `g/parse-region-body` after its empty check (`{}` with no entry arguments pushes nothing, :2294), `isolated` from `asm/parse-region`'s `enable-name-shadowing` |
+| `popSSANameScope` (:992-1022): the region's blocks referenced and never defined, `reference to an undefined block` at each, sorted; the region's definitions dropped, or the isolated scope | `pop-scope!` | `g/parse-region-body` at its `}` |
+| `addDefinition` (:1026-1068): `redefinition of SSA value '%x'` + `previously defined here`; a forward reference replaced, `definition of SSA value '%x#N' has type T` + `previously used here with type U` | `define!` | `g/parse-block-args` (after each argument's location, :2540-2547), `define-results!` (parseOperation's result groups once the op is made, :1343-1352, types from the op's `:type`), `define-entry-args!` |
+| `resolveSSAUse` (:1120-1163): `use of value '%x' expects different type than prior uses: T vs U` + `prior use here`; `reference to invalid result number`; a placeholder | `use!` | `g/generic-operation` (after the operand count, :1516-1521), `asm/resolve-operand` (CustomOpAsmParser::resolveOperand, :1800), `ssa-use-and-type-list` (parseOptionalSSAUseAndTypeList, :1208) |
+| `parseRegionBody`'s named entry arguments (:2335-2362): `region entry argument '%x' is already in use` + `previously referenced here` (getReferenceLoc: a placeholder too) | `define-entry-args!` | `g/parse-region-body` |
+| `getBlockNamed` (:2487-2497) | `block-use!` | the generic successors (`parseSuccessor`, :1374), `asm/parse-successor` |
+| `parseBlock`'s definition (:2404-2440): `redefinition of block '^bb'` | `block-def!` | `g/parse-labeled-block` (its HashSet of names gone) |
+| `finalize` (:914-930): `use of undeclared SSA value name` at each placeholder left, sorted; then the top scope popped | `finalize!` | `g/parse-section` at `:eof` |
+
+Several errors MLIR emits at once (the sorted ones) are the first thrown and the rest in its `:mlir/more`. A type in a
+diagnostic is quoted (DiagnosticArgument::print). Types compare as MLIR's uniqued types do: the same form, else the same once
+aliases are followed and the spellings MLIR uniques made one (`unique-form`, as track M's `canon`), else the same canonical
+print; a type a port leaves unknown (nil) is any type.
+
+A value a parser builds (ops/build.ae's fresh names, `b/build-op!`) is a Value in MLIR, never an UnresolvedOperand: only a
+symbol with a place in the text (`:mlir/at`) is resolved (`asm/resolve-operand`).
+
+### A generated parser's resolution comes last
+
+A generated parser resolves its operands at its end, after genParserTypeResolution's check of the types a transformer
+resolves others' from (OpFormatGen.cpp:1701-1727, `'dest' must be fixed-length vector ..., but got ...`), which the reader
+makes as K's parse-time hook on the finished op (`g/op-parsed-hook`, DECISION 633-M10). So the uses of an op the format engine
+parses are kept in its frame (index 6) and resolved after the hook, then the results' count (parseOperation's, after the op):
+`Dialect/Vector/invalid.mlir`'s `@invalid_from_elements_scalable` (`%b: i32` beside `f32`) gives MLIR's type error, not the
+use's. What stays apart: a syntax error in the op's trailing location, or `setPropertiesFromAttribute`'s (K's third check)
+in the same op as a use's error would come first here, the use's in MLIR (no section has both).
+
+### Track M's verifier
+
+`arbace.mlir.verify` keeps its own resolution over the forms (forms that come from elsewhere: bytecode, a parser's prep);
+the reader now throws first, so on text its resolution sees only valid names. `test/mlir/verify_unit.ae` (announced on the
+board): `run-case` renders a reader error as the diag check does, its notes and `:mlir/more` with it, so M's name cases are
+judged on the reader with their wants unchanged; `successors-in-non-terminator`'s want is the same error in the diagnostic
+shape; `name-shadowing` reads test.isolated_region's custom form (its generic form's region is no isolated scope: MLIR says
+`redefinition of SSA value '%0'`), its forms then made to shadow (`shadowed`: the reader names the argument apart, `%arg0`),
+and `control-shadow` keeps M's table's check at the custom text's places (3:24, note 2:3).
+
+### Type comparison: told apart only when surely two
+
+Types compare in three steps: the same form; else the same once the aliases are followed and the spellings MLIR uniques made
+one (`canon`), or the same canonical print; else `may-be-one?`: an opaque body the same but for whitespace, float parameters of
+one value (`1.0`, `1.000000e+00`), a dialect type's parameter one side leaves out (its default, which MLIR's builder fills in),
+an opaque body that names a `!` or `#` with the same mnemonic (an alias or a nested dialect type MLIR uniques and the text does
+not show). A type a port leaves unknown (nil) is any type. So a valid section is never refused for a spelling: tier 2's valid
+sections that needed it were `Dialect/SPIRV/Transforms/canonicalize.mlir#8` and `#9`, `Dialect/Tosa/ops.mlir#0` and
+`availability.mlir#0`, `Dialect/XeGPU/xegpu-vector-linearize.mlir#9` and `Target/SPIRV/constant.mlir#0`.
+
+### The oracle judges
+
+`our-print` (arbace/mlir/oracle_canonical.ae) reads with K's parse-time hook (`with-parse-time`, over
+`chk/install-parse-time-hook!`, a public fn added to arbace/mlir/diag/check.ae, announced on the board 11:01:05Z), so a reader
+error after a K failure is that failure, where mlir-opt stops (DECISION 633-M10); and it binds `names/*broken*` to `names/knobs` under held-ir's `:resolve` model, so the
+control `_control/model-off-resolve` still turns the resolution off.
+
+### Cases and controls
+
+`test/mlir/ops_p.ae`'s 17 `names-cases`, each judged as `mlir-opt -verify-diagnostics` judges its `expected-*` lines: undeclared
+(one, two), redefinition and a block argument's, the notes, the type of a prior use, the type of a definition (a forward
+reference's), an invalid result number, an entry argument in use, an undefined block, a block's redefinition, the name scope
+(a region's, sibling regions'), the isolated region (test.isolated_region), forward references, format types first
+(`Dialect/Vector/invalid.mlir`'s `@invalid_from_elements_scalable`), uniqued spellings, opaque types apart. Their 18 negative
+controls in `test/mlir/controls-ops-p.edn` (`:names-broken`: the knob `names/*broken*`'s rules `:undeclared`, `:redefinition`,
+`:types`, `:spellings`, `:result-number`, `:undefined-blocks`, `:block-redefinition`, `:entry-args`, `:notes`, `:scopes`, and
+asm's `:operands-first`) must each make its case disagree; every case but forward references (a placeholder its definition
+replaces, the positive side of `:types`' controls) has one.
+
+### What moved
+
+`test/mlir/read-results.edn`, the round trip's core tier and samples (re-recorded from a passing whole run, below): 33 rows from
+pass to a non-pass, each MLIR's own error at its place:
+
+- 30 rows pass -> error, class `:expects-errors` (n/a): sections that expect errors, which the reader now rejects with
+  Parser.cpp's own error (the diag check matched each of them already, through track M's resolution after the read):
+  `Dialect/Affine/invalid.mlir#44`; `Dialect/Arith/invalid.mlir#29`, `#46`, `#50`; `Dialect/Bufferization/invalid.mlir#1`;
+  `Dialect/SCF/invalid.mlir#38`, `#64`; `Dialect/Tensor/invalid.mlir#51`; `Dialect/Vector/invalid.mlir#58`, `#210`, `#231`, `#233`,
+  `#234`; `IR/invalid-builtin-types.mlir#21`; `IR/invalid-ops.mlir#6`, `#12`; `IR/invalid.mlir#0`, `#17`, `#18`, `#20`, `#23`, `#27`,
+  `#28`, `#29`, `#30`, `#42`, `#64`, `#70`; `IR/token-type.mlir#11`; `IR/traits.mlir#73`.
+- `IR/invalid.mlir#7`, pass -> fail, class `:canonical-invalid`: MLIR's printer leaves out the entry block's header, so the
+  canonical print's branch back to the entry block names a block the print does not define (the evidence below).
+- `samples/read-samples.mlir#9`, pass -> error, class `:rejected-by-mlir`: `%a` and `%b` are undeclared (finalize, Parser.cpp:914-930),
+  as mlir-opt rejects it in the user's oracle record.
+- `IR/print-unsafe-null-operand.mlir#0`, pass -> fail, class `:rejected-by-mlir`: under its RUN line's
+  `-mlir-very-unsafe-disable-verifier-on-parsing` the op holds a null operand (addDefinition replaces the forward reference before the
+  op exists, Parser.cpp:1052-1056), which MLIR prints as `<<NULL VALUE>>`; the generic print resolves the operands after the regions
+  (Parser.cpp:1519), where the region's `%c` is out of scope: an undeclared use, in mlir-opt as in the reader.
+
+`IR/invalid.mlir#7`'s evidence. The section, `mlir/test/IR/invalid.mlir:60-66` at the pin, is `func.func
+@block_first_has_predecessor` whose body is `^bb42: cf.br ^bb43` then `^bb43: cf.br ^bb42`: its entry block has a label and a
+predecessor. MLIR's parser reads it (parseBlock takes a label on the region's first block, `mlir/lib/AsmParser/Parser.cpp:2404-2412`);
+the error the section expects, `entry block of region may not have predecessors` at 3:1, is the verifier's, after the parse (the user's
+records `test/mlir/oracle-results.edn` and `oracle-canonical-results.edn`: `:expected-error` at 3:1). Printed, func.func's body goes
+through `printRegion(body, /*printEntryBlockArgs=*/false, /*printBlockTerminators=*/true)`
+(`mlir/lib/Interfaces/FunctionImplementation.cpp:195-200`), and OperationPrinter::printRegion
+(`mlir/lib/IR/AsmPrinter.cpp:3946-3974`) prints the entry block's header only when `shouldAlwaysPrintBlockHeader`, `(printEmptyBlock &&
+entryBlock->empty()) || (printEntryBlockArgs && entryBlock->getNumArguments() != 0)` (:3966-3968), false here (the entry block holds
+`cf.br`, and printEntryBlockArgs is false), so `print(entryBlock, false, ...)` (:3969; the label is printed only under printBlockArgs,
+:3849-3865) drops `^bb42:` while the second block's `cf.br` still names the entry block (SSANameState numbers every block of the region,
+:1667-1683: `^bb0` for the entry block). The print, read again, leaves that name a forward reference no block defines:
+popSSANameScope's `reference to an undefined block` (`mlir/lib/AsmParser/Parser.cpp:992-1008`, the error at :1008). Ours prints the same
+structure: `func.func @block_first_has_predecessor() {` / `  cf.br ^bb43` / `^bb43:` / `  cf.br ^bb42` / `}`, the entry block's
+header left out by the port of the same rule, and the reader stops at 4:9, `reference to an undefined block`. The texts differ only in
+the block names and the comment: our forms keep the source's names (`^bb43`, `^bb42`) where SSANameState renumbers (`^bb1`, `^bb0`)
+and print(Block *) adds `// pred: ^bb0` (:3873-3875); mlir-opt's print, `  cf.br ^bb1` / `^bb1:  // pred: ^bb0` / `  cf.br ^bb0`,
+read again by `mlir-opt` fails at the same place, line 4 column 9 (`^bb0` in `  cf.br ^bb0`), with the same message. That `mlir-opt |
+mlir-opt` result is derived from the pin's source: no mlir-opt here, and mlir-opt prints this IR only with its parse-time verifier off
+(`-mlir-very-unsafe-disable-verifier-on-parsing`), since the verifier rejects it. The cause is `:empty-entry-block`'s, printRegion's
+elided entry header; the row stays in `:canonical-invalid` until the coordinator's proposal to main (2026-12-09) is decided.
+
+`:rejected-by-mlir` (test/mlir/divergences-read.edn) is n/a by the user's ruling 633-D25 (a) (2026-12-09), as the bytecode level's
+`:rejected-by-both`, which holds the same two sections.
+
+Each of the 30 rows' first error is MLIR's at its place: the diag check (with K's parse-time hook) passes every one of these sections at
+the read stage, its first error matched at its line with its text, every expected diagnostic emitted (Vector#234 at the resolve
+stage: the 'dest' constraint first, below). One row's reason is not MLIR's first error: `Dialect/Vector/invalid.mlir#234`'s round trip
+reads without K's parse-time hook (the read level has none: DECISION 633-M10 keeps K's checks outside the reader), so its reason is
+the use's error (2090:28) where mlir-opt's first is the 'dest' constraint (2090:3); n/a either way. The coordinator decided (2026-12-09) to leave the read level without K's hook: the round trip's
+reason for this row stays the use's error, the diag check's and the oracle judges' (which read with the hook) mlir-opt's 'dest'.
+
+`test/mlir/oracle-bytecode-results.edn` (L's record, announced): 99 `:rejected` rows (33 sections at bc-default, bc-v0 and bc-v5)
+change their reason alone, their status and mlir-opt's part unchanged: 87 name the same place and message as before with "our reader
+rejects" for "the parse's resolution rejects it" (the reader now rejects the names held-ir resolved after it), 12 (Arith#36, LLVMIR#124,
+Vector#161, #162 at the three runs) now give K's parse-time failure at mlir-opt's own place, as the text judges' rows above. Every one of
+the 99 now names mlir-opt's line and column.
+
+`test/mlir/bytecode-results.edn` (L's record): `samples/read-samples.mlir#9`'s 7 text rows (unversioned, v0 to v5) stay `:rejected`
+(`:rejected-by-both`), their reason now the reader's error at 4:27, mlir-opt's place in the user's record.
+
+`test/mlir/oracle-results.edn` and `oracle-canonical-results.edn`: 4 rows each change their reason alone and stay `:pass`, both
+reject: our error is now K's parse-time failure, at mlir-opt's place, where mlir-opt stopped (DECISION 633-M10), where it was a
+later reader error before: `Dialect/Arith/invalid.mlir#36` (5:10 'lhs' must be ..., was 5:46 expected operation name in quotes),
+`Dialect/LLVMIR/invalid.mlir#124` (6:63, the access_groups constraint, was 9:3 custom op 'llvm.metadata' is unknown),
+`Dialect/Vector/invalid.mlir#161` and `#162` (9:51 and 5:51, the alignment constraint, were 9:115 and 5:115 custom op 'into' is
+unknown).
+
+### The other levels' readers
+
+- The bytecode judge's text read (`arbace/mlir/oracle_bytecode.ae`'s `case-forms`, L's, announced) goes through K's parse-time hook
+  as the text judges' does (`oc/with-parse-time`, a public fn of oracle_canonical.ae that `our-print` uses too): without it
+  `Dialect/Vector/invalid.mlir#234`'s rows gave the use's error (5:28) where mlir-opt stops at the 'dest' constraint (5:3).
+- The bytecode check's `text-row` (`arbace/repr/mlir/bytecode.ae`, L's, announced): a text the reader rejects with one of the name
+  errors above is the `:rejected` row of DECISION 633-L17 (mlir-opt rejects the text; ours too), as the writer's refusal made it
+  before; any other reader error is still no row (the read level's). Without it `samples/read-samples.mlir#9`'s seven text rows
+  (unversioned and at versions 0 to 5) had gone and `_check/row-undeclared-rejected` failed.
+- format-test's and asm-test's harnesses (`test/mlir/format_unit.ae`, D's, and `test/mlir/asm_unit.ae`, announced) run with the name
+  scopes off (`names/*broken*` bound to `names/knobs`): their cases are fragments whose operands nothing defines
+  (`%0 = arith.addi %a, %b : i32`), which MLIR's parser refuses too; they judge the custom syntax, the names cases above the names.
+  No case or control changes.
+
+### P9's measure
+
+The speed: the reader at most 5% slower than 1d10760ab's on the core tier's read (`g/parse-section` alone over its 9,343 sections,
+single thread, one warm-up then 3 passes; passes 1 and 2 kept, pass 0 noisy), 3 rounds alternating base and P9, after the last change to
+the reader: base 27,820, 27,192, 26,043, 25,826, 26,191, 26,918 ms (mean 26,665); P9 26,921, 26,908, 27,275, 26,602, 25,909, 25,525 ms
+(mean 26,523): -0.5%, no hot-path change needed (11:28:31-11:39:54). P9 reads 8,779 sections, base 8,809: the 30 expects sections
+above.
+
+On mlir2-P-print, through the guard, one process at a time, times from `date -u` (2026-12-09); the tree mlir2-1208 074c22a0f merged
+(ac32b71a3) with the edits above:
+
+| check | result | UTC |
+|---|---|---|
+| ops-test-p | 0 failing: 17 names cases, their 18 controls differ as they must | 12:23:33-12:24:03 |
+| diag test | 108 of 108 | 12:24:03-12:24:11 |
+| diag check `--verify expects valid` | expects 2,723: 2,265 pass, 0 fail, 458 left (the reader's error 561 sections, every first error matched); valid 4,707 of 4,707; equal to its record (M's, unchanged); 11 controls fail as they must | 12:24:11-12:37:24 |
+| roundtrip (before the record) | the 33 rows above move, nothing else, 0 unclassed: core-tier 9,343: 8,775 pass, 1 canonical-invalid, 2 empty-entry-block, 564 expects-errors, 1 rejected-by-mlir; core-conversion 784 of 785, 1 printer-elides; samples 9 of 10, 1 rejected-by-mlir | 12:37:24-12:40:54 |
+| format-test, asm-test (the harnesses with the names off) | ok (291), ok (108); before, 88 and 17 failures, all undeclared operands | 12:57:26-12:57:40 |
+| oracle judge, plain (our-print through with-parse-time) | 5,983 pass, 0 fail, 1,540 expected-error, equal to its record; ok | 12:58:47-13:00:14 |
+| oracle judge `--canonical`, plain | 5,983 pass, 0 fail, 1,540 expected-error, equal to its record; ok | 13:00:14-13:01:52 |
+| print-check | 184 files: 181 pass, 3 refused, equal to its record; 27 of 27 controls hold | 12:52:40-12:54:37 |
+| attrs | the run equals the record (26,560 symbols); the controls hold | 12:54:37-12:55:12 |
+| ops-test, ops-test-e2 | 0 failing, 0 failing | 12:55:26-12:55:50 |
+| roundtrip `--record`, then plain | rc 0; then ok, equal to the record | 13:09:47-13:12:55, 13:21:42-13:24:43 |
+| oracle judge `--bytecode --record`, then plain | the 99 reason-only rows above; then ok: bc-default and bc-v5 5,381 pass, 3 fail, 2,139 rejected; bc-v0 5,307 pass, 77 fail, 2,139 rejected; every non-pass classed; its controls hold | 13:12:55-13:18:57, 13:24:43-13:32:05 |
+| bytecode check `--record` (runs, samples, bytecode-tests; then `--version 0` to `5` samples bytecode-tests), then plain (default, v0, v5) | samples#9's 7 rows' reason; then ok: text 32 of 33 pass, 1 rejected by mlir-opt and by ours; bytecode-tests 74 of 74; the runs' 3 `:pass-not-simulated` as recorded; controls hold | 13:18:57-13:21:42, 13:32:05-13:33:55 |
+| bytecode check core-tier, plain | 6,619 rows as recorded but one: `IR/print-unsafe-null-operand.mlir#0`'s reason, L11's new wording of the writer's contract (not P9's: the reader reads it; for L's next record) | 13:33:55-13:37:18 |
+| tier 2's read (E1's 10,975-section list), P9 against the names off on the same tree | 477 throw against 458: 19 newly, all expects sections, no valid one; 15 at MLIR's expected error; 4 not (below) | 12:55:50-12:56:33, 13:37:18-13:37:57 |
+
+Tier 2's 4 sections whose first error is not MLIR's (no record holds tier 2): `Dialect/OpenACC/invalid.mlir#68` and
+`Dialect/OpenMP/invalid.mlir#91` expect `invalid kind of type specified`, the typed parse of a type-interface constraint
+(PointerLikeType) the format engine's check-type-kind! does not make, so the use's error comes first; `Dialect/ArmSVE/invalid.mlir#1`
+and `#4` expect `'result' must be ...` and `'source' must be ...`, genParserTypeResolution's check of a transformer's variable
+(OpFormatGen.cpp:1701-1727), which the reader makes through K's hook for vector.from_elements but not for arm_sve.convert_from_svbool and
+convert_to_svbool's TypesMatchWith transformers, so the use's error comes first (read with K's hook too). Both are the format engine's,
+D's (D-format4 takes the type-interface check).
 
 ## Decisions
 
@@ -877,3 +1074,12 @@ After P8: tier 2's printer share is done: the 17 `:full` rows pass; the 4 canoni
 tier 2 enters the row (doc "P8"); spirv's P-owned parsers see through type aliases. Open, others': the reader's SSA scope check
 (`use of undeclared SSA value name`, which `Dialect/OpenMP/canonicalize.mlir#9` would need to be rejected as MLIR rejects it), and
 the same alias look-through in E1j's spirv.Variable, Load and Store.
+
+After P9: the reader resolves the SSA names as OperationParser does (doc "P9"), 30 expects sections now rejected by the reader with
+MLIR's own error and 3 more rows non-passes by MLIR's own rules, `:rejected-by-mlir` n/a by the user's 633-D25 (a). Open, the
+user's: `IR/invalid.mlir#7` sits in `:canonical-invalid` (deferred) though its cause is MLIR's printer, printRegion's elided entry
+header (the same as `:empty-entry-block`'s, n/a by 633-D20 (a) (3)); the coordinator proposes it to main as n/a with that class's
+reason (2026-12-09; the evidence in "What moved"). Decided by the coordinator (2026-12-09): the read level stays without K's
+parse-time hook, so `Dialect/Vector/invalid.mlir#234`'s round-trip reason stays the use's error where mlir-opt's first is the 'dest'
+constraint (n/a either way); the unit harnesses' names off accepted, a binding scoped to each harness's `main`, never a default. Others': D's format engine for tier 2's 4 sections above; L's record for
+`IR/print-unsafe-null-operand.mlir#0`'s core-tier bytecode reason (L11's wording).
