@@ -6,11 +6,14 @@
 ;;   - the JVMS-stated mutants (arbace.repr.jvm.mutants) checked at :load, asked as their base's class, each judged by its own verdict: the error class the
 ;;     JVMS states and one of the checks its class names (or no error), scored 1;
 ;;   - bin/bytecode-check's 900 mutants (test/bytecode/check.ae's generator, evaluated here without its command) checked at
-;;     :link and judged by HotSpot's recorded verdicts (test/bytecode/expected.edn): a ClassFormatError where HotSpot's is one,
-;;     a VerifyError only where HotSpot's is one, else no error (the type checking beyond is the loader's, eval's); scored 0.5,
-;;     recorded by the class of the change (the byte of an opcode, of an operand, max_stack, max_locals);
+;;     :link and judged by the verdicts the JVMS states (JVS13 (a), the user's ruling of 2026-12-10: the reviewed record
+;;     test/jvm/bytecode-jvms-verdicts.edn): a ClassFormatError where the stated verdict is one (none is), a VerifyError only
+;;     where it is one, else no error (the type checking beyond is the loader's, eval's); scored 1 (0.5 while HotSpot's recorded
+;;     verdicts judged them; those are the oracle tier's since, bin/repr-jvm jvms oracle), recorded by the class of the change
+;;     (the byte of an opcode, of an operand, max_stack, max_locals) with HotSpot's verdicts beside, not judged;
 ;;   - the negative controls, which must fail: each own mutant against the next class's stated verdict, each base against each
-;;     error class's, and hello's 900-set verdicts against t2's record;
+;;     error class's, hello's 900-set verdicts against t2's stated ones, and each of the 900 against the wrong verdict (the other
+;;     of ok and VerifyError than the one stated, where the checker's verdict is an error);
 ;; against test/jvm/checks-results.edn (--record rewrites it), every non-pass in a class of test/jvm/divergences-checks.edn.
 ;; A script:
 ;;
@@ -57,7 +60,7 @@
          {:name nm :class cls :bytes b :v v :pass (own-pass? k v)})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; bytecode-check's 900, by HotSpot's record
+;; bytecode-check's 900, by the JVMS's stated verdicts (JVS13 (a))
 
 (defn- load-bytecode-check
   "test/bytecode/check.ae's definitions, its last form (the command) left out."
@@ -85,25 +88,32 @@
                 (code-ranges b))
           :elsewhere))))
 
-(defn- hotspot-agrees? [hs v]
+(defn- agrees?
+  "The checker's verdict v (format and the verifier's checks before type checking) against a stated verdict: an error the
+  stated one, else no error where the stated verdict is not a ClassFormatError (a VerifyError beyond is the type checking's)."
+  [stated v]
   (case (:verdict v)
-    "ClassFormatError" (= hs "ClassFormatError")
-    "VerifyError" (= hs "VerifyError")
-    (not= hs "ClassFormatError")))
+    "ClassFormatError" (= stated "ClassFormatError")
+    "VerifyError" (= stated "VerifyError")
+    (not= stated "ClassFormatError")))
+
+(def jvms-record "test/jvm/bytecode-jvms-verdicts.edn")
 
 (defn recorded-rows []
   (load-bytecode-check)
   (let [sets @(ns-resolve 'bytecode.check 'mutant-sets)
         gen @(ns-resolve 'bytecode.check 'mutants)
         ranges @(ns-resolve 'bytecode.check 'code-ranges)
-        expected (read-string (slurp "test/bytecode/expected.edn"))]
+        expected (read-string (slurp "test/bytecode/expected.edn"))
+        stated (into {} (for [[id v] (:mutants (read-string (slurp jvms-record)))] [id v]))]
     (vec (for [{:keys [id base n seed]} sets
                :let [b (read-bytes (str classes-dir "/" base ".class"))
                      want (get-in expected [:mutants id])]
                [i m] (map-indexed vector (gen b n seed))
-               :let [v (c/check m :link) hs (nth want i)]]
-           {:name (format "%s/m%04d" id i) :set id :class (change-class ranges b m) :v v :hotspot hs
-            :pass (hotspot-agrees? hs v)}))))
+               :let [v (c/check m :link) nm (format "%s/m%04d" id i)
+                     st (or (stated nm) (throw (ex-info (str "no stated verdict for " nm " in " jvms-record) {})))]]
+           {:name nm :set id :class (change-class ranges b m) :v v :stated st :hotspot (nth want i)
+            :pass (agrees? st v)}))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the records
@@ -119,19 +129,21 @@
    :recorded (into (sorted-map)
                    (for [[cls rs] (group-by :class recorded)]
                      [cls {:cases (count rs) :agree (count (filter :pass rs))
+                           :stated (into (sorted-map) (frequencies (map :stated rs)))
                            :hotspot (into (sorted-map) (frequencies (map :hotspot rs)))
                            :checks (into (sorted-map) (frequencies (map #(or (:check (:v %)) :none) rs)))
                            :results (digest (map vrow (sort-by :name rs)))}]))
    :non-pass (vec (sort (for [r (concat own recorded) :when (not (:pass r))]
-                          [(:name r) (:verdict (:v r)) (or (:check (:v r)) :none) (or (:hotspot r) (:verdict (mu/by-class (:class r))))])))})
+                          [(:name r) (:verdict (:v r)) (or (:check (:v r)) :none) (or (:stated r) (:verdict (mu/by-class (:class r))))])))})
 
 (defn- write-records [e]
   (spit records
         (str ";; repr/jvm's format checks (bin/repr-jvm checks; doc/jvm/SPEC.md §8, test/jvm/checks.ae): per class of the JVMS-stated\n"
              ";; mutants (:own, arbace.repr.jvm.mutants, checked at :load, judged by the verdict the JVMS states: 1 a case) its clause, its\n"
              ";; verdict, its cases, those passing, the checks that fired and the SHA-256 of its rows (NAME VERDICT CHECK MESSAGE, sorted);\n"
-             ";; per class of bin/bytecode-check's 900 mutants (:recorded, checked at :link, judged by HotSpot's recorded verdict,\n"
-             ";; test/bytecode/expected.edn: 0.5 a case) the same with HotSpot's verdicts; every non-pass [NAME VERDICT CHECK STATED].\n"
+             ";; per class of bin/bytecode-check's 900 mutants (:recorded, checked at :link, judged by the verdict the JVMS states,\n"
+             ";; test/jvm/bytecode-jvms-verdicts.edn, JVS13 (a): 1 a case) the same with the stated verdicts and HotSpot's recorded ones\n"
+             ";; (test/bytecode/expected.edn, beside: not judged); every non-pass [NAME VERDICT CHECK STATED].\n"
              ";; Written by bin/repr-jvm checks --record. Read with the Clojure reader.\n"
              "{:own\n {" (str/join "\n  " (for [[k v] (:own e)] (str k " " (pr-str v)))) "}\n"
              " :recorded\n {" (str/join "\n  " (for [[k v] (:recorded e)] (str k " " (pr-str v)))) "}\n"
@@ -178,11 +190,11 @@
                      (count (filter #(= "ok" (:verdict (mu/by-class (:class %)))) own))))
     (doseq [[k v] (:own e)]
       (println (format "  %-28s %-29s %4d of %4d  %s" (name k) (:verdict v) (:pass v) (:cases v) (pr-str (:checks v)))))
-    (println (format "repr-jvm checks: recorded: bytecode-check's %d mutants at :link, %d agreeing with HotSpot's verdicts" n-rec p-rec))
+    (println (format "repr-jvm checks: recorded: bytecode-check's %d mutants at :link, %d agreeing with the JVMS's stated verdicts (%s)" n-rec p-rec jvms-record))
     (doseq [[k v] (:recorded e)]
-      (println (format "  %-12s %4d of %4d  HotSpot %s  checks %s" (name k) (:agree v) (:cases v) (pr-str (:hotspot v)) (pr-str (:checks v)))))
-    (println (format "repr-jvm checks: the judge: %d own (1 a case), %d by HotSpot's record (0.5 a case): %.4f"
-                     n-own n-rec (double (/ (+ n-own (* 0.5 n-rec)) (max 1 (+ n-own n-rec))))))
+      (println (format "  %-12s %4d of %4d  stated %s  checks %s  (HotSpot %s)" (name k) (:agree v) (:cases v) (pr-str (:stated v)) (pr-str (:checks v)) (pr-str (:hotspot v)))))
+    (println (format "repr-jvm checks: the judge: %d own (1 a case), %d by the JVMS's stated verdicts, reviewed (1 a case, JVS13 (a)): 1.0000"
+                     n-own n-rec))
     (doseq [np (:non-pass e) :when (not (classed? cls np))] (fail "unclassed non-pass:" (pr-str np)))
     ;; the listed controls (DECISION 639-2 (a), queue 640): test/jvm/controls-checks.edn's of this check, each with its line
     (let [own-by (into {} (map (juxt :name identity) own))
@@ -215,12 +227,18 @@
           errs (filter #(not= "ok" (:verdict %)) mu/classes)
           c2 (for [[n b] base-files k errs] (own-pass? k (c/check b :load (base-names n))))
           hello (filter #(= "hello" (:set %)) recorded)
-          t2 (vec (map :hotspot (filter #(= "t2" (:set %)) recorded)))
-          c3 (every? true? (map (fn [r hs] (hotspot-agrees? hs (:v r))) hello t2))
-          passed (+ (count (filter true? c1)) (count (filter true? c2)) (if c3 1 0))]
+          t2 (vec (map :stated (filter #(= "t2" (:set %)) recorded)))
+          c3 (every? true? (map (fn [r st] (agrees? st (:v r))) hello t2))
+          ;; JVS13 (a): each of the 900 passing with an error (the checker's VerifyError) judged against the wrong verdict, the
+          ;; other of ok and VerifyError than the one stated (a no-error verdict cannot fail against either: not judged); none may pass
+          wrong {"ok" "VerifyError" "VerifyError" "ok"}
+          c4 (for [r recorded :when (and (:pass r) (not= "ok" (:verdict (:v r))))] (agrees? (wrong (:stated r)) (:v r)))
+          passed (+ (count (filter true? c1)) (count (filter true? c2)) (if c3 1 0) (count (filter true? c4)))
+          n (+ (count c1) (count c2) 1 (count c4))]
       (when (pos? passed) (fail "negative controls passed (their judge cannot fail):" passed))
-      (println (format "repr-jvm checks: negative controls: %d (own mutants against another class's verdict %d, bases against each error class's %d, hello's 900-set verdicts against t2's record 1), %d failing as they must"
-                       (+ (count c1) (count c2) 1) (count c1) (count c2) (- (+ (count c1) (count c2) 1) passed))))
+      (when (empty? c4) (fail "the 900's wrong-verdict control judged none"))
+      (println (format "repr-jvm checks: negative controls: %d (own mutants against another class's verdict %d, bases against each error class's %d, hello's 900-set verdicts against t2's stated ones 1, the 900's errors against the wrong verdict %d), %d failing as they must"
+                       n (count c1) (count c2) (count c4) (- n passed))))
     (if record?
       (do (write-records e) (println "repr-jvm checks: recorded into" records))
       (cond

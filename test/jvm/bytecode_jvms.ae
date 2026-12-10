@@ -938,14 +938,29 @@
                        (count (:mutants rec)) (- (count (:mutants rec)) (count diffs)) (count diffs)))
       (doseq [[[v h cls] n] (sort-by (comp str key) (frequencies (map rest diffs)))] (println (format "  stated %-12s HotSpot %-18s %-36s %4d" v h (name cls) n)))
       (doseq [[id v h] diffs :when (not (listed id))] (fail "a disagreement the review does not list:" id "stated" v "HotSpot" h))
-      (doseq [[id d] listed :when (not (some #(= id (first %)) diffs))] (fail "the review lists" id "as a disagreement; it is none")))
+      (doseq [[id d] listed :when (not (some #(= id (first %)) diffs))] (fail "the review lists" id "as a disagreement; it is none"))
+      ;; its negative control: each mutant's stated verdict against the HotSpot verdict of the next mutant whose verdict is another;
+      ;; the same judge must find disagreements the review does not list
+      (let [ms (:mutants rec)
+            hv (vec (for [[id] ms :let [[set i] (str/split id #"/m")]] (nth (get-in hs [:mutants set]) (Long/parseLong i))))
+            other (fn [k] (first (remove #{(nth hv k)} (concat (drop (inc k) hv) hv))))
+            unlisted (count (for [[k [id v]] (map-indexed vector ms) :let [h (other k)] :when (and (not= v h) (not (listed id)))] 1))]
+        (println (format "bytecode-jvms oracle: negative control: the %d stated verdicts against the next other HotSpot verdict, %d disagreements the review does not list"
+                         (count ms) unlisted))
+        (when (zero? unlisted) (fail "the oracle's negative control passed: its judge cannot fail"))))
     "control"
+    ;; derive's negative control (JVS13 (a)): each mutant's derivation judged by derive's judge (the entry equal to the record's)
+    ;; against the wrong verdict, the record's entry of the next mutant whose verdict is another, its id the mutant's: none may pass
     (let [rec (read-record)
-          vs (mapv second (:mutants rec))
-          nxt (fn [k] (first (remove #{(nth vs k)} (concat (drop (inc k) vs) vs))))
-          same (count (filter (fn [k] (= (nth vs k) (nxt k))) (range (count vs))))]
-      (println (format "bytecode-jvms control: %d stated verdicts each against the next mutant's other verdict, %d the same" (count vs) same))
-      (when (pos? same) (fail "the control passed: a verdict equal to another")))
+          rows (:mutants rec)
+          vs (mapv second rows)
+          wrong (fn [k] (let [o (first (remove #(= (nth vs k) (second %)) (concat (drop (inc k) rows) rows)))]
+                          (assoc o 0 (first (nth rows k)))))
+          js (mapv judge-mutant (mutants))
+          same (count (for [[k j] (map-indexed vector js) :when (= (entry-row j) (wrong k))] 1))]
+      (println (format "bytecode-jvms control: %d mutants' derivations each against the wrong verdict (the next other stated one), %d the same"
+                       (count js) same))
+      (when (pos? same) (fail "the control passed: a derivation equal to the wrong verdict's entry (derive's judge cannot fail)")))
     (do (println "usage: EXE test/jvm/bytecode_jvms.ae bases | show ID... | derive [--record] | oracle | control") (System/exit 2)))
   (println (if (zero? @bad) "bytecode-jvms: pass" (str "bytecode-jvms: " @bad " failing")))
   (System/exit (if (zero? @bad) 0 1)))
