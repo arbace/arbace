@@ -3,10 +3,12 @@
 ;; defined by arbace.lang.Bytecode through a loader of their own, linked (verified) and run, each program's result
 ;; against the JDK's (test/bytecode/expected.edn); and mutants of three of them (one byte of a method's code, or its
 ;; max_stack or max_locals, changed: a deterministic generator here) verified, each verdict (ok, VerifyError,
-;; ClassFormatError) against HotSpot's (-Xverify:all, recorded by bin/bytecode-check --record-jdk with
-;; test/bytecode/HotSpotVerdicts.java). A script, run as
+;; ClassFormatError) against the one the JVMS states (JVS13 (a), the user's ruling of 2026-12-10: the reviewed record
+;; test/jvm/bytecode-jvms-verdicts.edn). HotSpot's verdicts (-Xverify:all, recorded by bin/bytecode-check --record-jdk with
+;; test/bytecode/HotSpotVerdicts.java, expected.edn's :mutants) are kept beside as the oracle's data: the count that differs
+;; from them is printed, not judged (the oracle tier's bin/repr-jvm jvms oracle holds the record to them). A script, run as
 ;;
-;;   EXE test/bytecode/check.ae check            the programs and the mutants against expected.edn
+;;   EXE test/bytecode/check.ae check            the programs against expected.edn, the mutants against the JVMS's record
 ;;   EXE test/bytecode/check.ae mutants DIR      writes the mutants into DIR/NAME/mNNNN.class (for the JDK's record)
 ;;
 ;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
@@ -172,6 +174,15 @@
 
 (defn- class-file ^bytes [n] (read-bytes (str root "/classes/" n ".class")))
 
+(defn- stated-verdicts
+  "The verdicts the JVMS states for set id's mutants, in order: the reviewed record test/jvm/bytecode-jvms-verdicts.edn's
+  :mutants ([ID VERDICT CLASS WHY], ID SET/mNNNN), n of them (JVS13 (a))."
+  [id n]
+  (let [stated (into {} (for [[mid v] (:mutants (read-string (slurp "test/jvm/bytecode-jvms-verdicts.edn")))] [mid v]))]
+    (mapv (fn [i] (let [mid (format "%s/m%04d" id i)]
+                    (or (get stated mid) (throw (ex-info (str "no stated verdict for " mid " in test/jvm/bytecode-jvms-verdicts.edn") {})))))
+          (range n))))
+
 ;; ---------------------------------------------------------------------------------------------
 
 (defn- check []
@@ -190,17 +201,21 @@
     (doseq [{:keys [id base deps n seed]} mutant-sets]
       (let [ds (mapv class-file deps)
             ms (mutants (class-file base) n seed)
-            want (get-in expected [:mutants id])
+            want (stated-verdicts id n)
+            hotspot (get-in expected [:mutants id])
             got (mapv #(verdict ds %) ms)
             diffs (remove nil? (map-indexed (fn [i [g w]] (when (not= g w) [i g w])) (map vector got want)))]
         (report (str "mutants " id " (" (count ms) ", " (count (filter #{"ok"} want)) " valid)")
                 (and (= (count got) (count want)) (empty? diffs))
-                (str (count diffs) " verdicts differ from HotSpot's: " (pr-str (take 10 diffs))))))
-    ;; the negative control: the mutants' verdicts judged against another set's, which must not agree
+                (str (count diffs) " verdicts differ from the JVMS's: " (pr-str (take 10 diffs))))
+        ;; beside, not judged: HotSpot's recorded verdicts (the oracle's data)
+        (println "beside: mutants" id (count (remove true? (map = got hotspot))) "verdicts differ from HotSpot's recorded")))
+    ;; the negative control: the mutants' verdicts judged against another set's stated verdicts, which must not agree
     (let [{:keys [id base deps n seed]} (first mutant-sets)
           got (mapv #(verdict (map class-file deps) %) (mutants (class-file base) n seed))
-          other (get-in expected [:mutants (:id (second mutant-sets))])]
-      (report "control: hello's mutants against t2's verdicts disagree" (not= got other) "they agree"))
+          {oid :id on :n} (second mutant-sets)
+          other (stated-verdicts oid on)]
+      (report "control: hello's mutants against t2's stated verdicts disagree" (not= got other) "they agree"))
     (println (if (zero? @bad) "bytecode check: pass" (str "bytecode check: " @bad " failing")))
     (System/exit (if (zero? @bad) 0 1))))
 

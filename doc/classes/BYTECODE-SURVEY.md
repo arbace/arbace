@@ -57,7 +57,9 @@ does not see it); it is kept by its loader (J2G-SPEC V9 amended).
 `Bytecode$ClassFile` parses the bytes (JVMS 4.1-4.7): the constant pool (all 17 tags), access flags, this, super,
 interfaces, fields, methods, attributes, with the format checks of JVMS 4.8 that raise `ClassFormatError`
 (truncation, extra bytes, constant pool indices and tags, names, descriptors, flags' combinations, duplicate members,
-the attributes' lengths) and `UnsupportedClassVersionError` (major beyond 70, the platform's: Java 26). The attributes
+the attributes' lengths) and `UnsupportedClassVersionError` (major beyond 70, the platform's: Java 26); a Code whose
+max_locals cannot hold this and the parameters is not a format error (JVMS 4.7.3 and 4.8 state no such check): the
+verifier refuses it (§5; JVS13 (a), where HotSpot's parser throws a ClassFormatError, "Arguments can't fit into locals"). The attributes
 read: Code (max_stack, max_locals, code, exception table, StackMapTable, LineNumberTable), Exceptions, ConstantValue,
 InnerClasses, EnclosingMethod, Signature, SourceFile, BootstrapMethods, MethodParameters, RuntimeVisibleAnnotations,
 RuntimeVisibleParameterAnnotations, AnnotationDefault, Record, NestHost, NestMembers, PermittedSubclasses; the rest
@@ -122,6 +124,15 @@ reason text where a test reads it:
   rules, merging frames at join points (references to their first common superclass, interfaces as Object), with
   `jsr`/`ret` subroutines.
 Not ported from HotSpot (a reference only, no code copied): its error message formats beyond the reason's text.
+Where HotSpot goes beyond the JVMS, the verifier follows the JVMS (JVS13 (a), the user's ruling of 2026-12-10; the 39
+mutants of `test/jvm/bytecode-jvms-verdicts.edn`'s `:hotspot-differs`; branch `jvs13-loader-1210`), HotSpot's texts kept:
+- this and the parameters past max_locals: a `VerifyError` at each method's start, before either verifier and with no
+  failover (4.10.1.6's `methodInitialStackFrame`, 4.10.2.2's first frame), "Arguments can't fit into locals in class
+  file NAME" (HotSpot: its parser's ClassFormatError at loading);
+- a StackMapTable frame whose locals pass max_locals or whose stack passes max_stack: a `VerifyError` (4.7.4, 4.10.1;
+  4.8 leaves StackMapTable out of format checking), "StackMapTable format error: bad type array size in method '...'"
+  (HotSpot: a ClassFormatError from its verifier); the frame's bad tag and reserved type stay ClassFormatErrors;
+- the switches' padding bytes are not checked (6.5 gives them no value; HotSpot refuses nonzero ones before version 51).
 
 ## 6. Stages
 
@@ -176,7 +187,8 @@ Not ported from HotSpot (a reference only, no code copied): its error message fo
   the JDK's results; the rows' verifier classes (VerifyStackForExceptionHandlers', VerifyProtectedConstructor's at
   versions 49 and 50, DefaultMethodRegressionTests' I and C); 900 mutants (one byte of a method's code or its
   max_stack or max_locals) of three class files, every verdict HotSpot's (`-Xverify:all`; the record
-  test/bytecode/expected.edn, `--record-jdk`), with a negative control. On the REPL (the Java forms interpreted,
+  test/bytecode/expected.edn, `--record-jdk`), with a negative control. (Since `jvs13-loader-1210` the mutants' verdicts are
+  the JVMS's, `test/jvm/bytecode-jvms-verdicts.edn`, HotSpot's beside: §5.) On the REPL (the Java forms interpreted,
   .tmp/dev's harness) before the build: every result the JDK's; GetSimpleNameTest's twelve classes' simple names
   jdk26u's.
 
