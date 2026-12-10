@@ -1,0 +1,325 @@
+(ns arbace.repr.js.print
+  "repr/js's printer of mode :lines (doc/js/SPEC.md §4.1): JS forms as JavaScript text in a canonical layout, a statement a
+  line, blocks indented by two spaces, comments and the original spacing dropped. The text reads back to the same forms (the
+  positions aside): the forms keep what the parse saw and the layout cannot redo, the spellings (`:raw`), the grouping
+  parentheses (`js/ParenthesizedExpression`) and the semicolons automatic insertion put (`:asi true`, a statement printed
+  without its `;` and ended by a line break). An expression whose operand binds looser than its place allows is wrapped in
+  parentheses (for forms made by hand; a parse's forms never need it).")
+
+(set! *warn-on-reflection* true)
+
+(defn- t [f] (name (first f)))
+
+(defn- opt
+  "the value of keyword k among form f's options, which start after its n positional parts"
+  [f n k]
+  (loop [r (drop (inc n) f)]
+    (cond (empty? r) nil
+          (= (first r) k) (second r)
+          :else (recur (nnext r)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; expressions
+
+(def ^:private bin-prec
+  {"??" 3 "||" 3 "&&" 4 "|" 5 "^" 6 "&" 7 "==" 8 "!=" 8 "===" 8 "!==" 8 "<" 9 ">" 9 "<=" 9 ">=" 9 "instanceof" 9
+   "in" 9 "<<" 10 ">>" 10 ">>>" 10 "+" 11 "-" 11 "*" 12 "/" 12 "%" 12 "**" 13})
+
+(defn- prec
+  "how tightly the expression binds: 0 a sequence, 1 an assignment (arrows, yield), 2 a conditional, 3-13 the binary
+  operators, 14 the unary ones and await, 15 an update (prefix or postfix, `**`'s left operand), 16 a call, member or new,
+  17 a primary"
+  ^long [f]
+  (case (t f)
+    "SequenceExpression" 0
+    ("AssignmentExpression" "ArrowFunctionExpression" "YieldExpression") 1
+    "ConditionalExpression" 2
+    ("BinaryExpression" "LogicalExpression") (bin-prec (second f))
+    ("UnaryExpression" "AwaitExpression") 14
+    "UpdateExpression" 15
+    ("CallExpression" "NewExpression" "MemberExpression" "ChainExpression" "TaggedTemplateExpression" "ImportExpression") 16
+    17))
+
+(declare expr stmt block-body fn-rest class-rest)
+
+(defn- word? [^String op] (Character/isLetter (.charAt op 0)))
+
+(defn- raw-ident [f] (or (opt f 1 :raw) (second f)))
+
+(defn- lit [f]
+  (let [v (second f)]
+    (cond (= v :regex) (str "/" (nth f 2) "/" (nth f 3))
+          (= v :bigint) (opt f 2 :raw)
+          (true? v) "true"
+          (false? v) "false"
+          (nil? v) "null"
+          :else (or (opt f 1 :raw)
+                    (if (string? v) (pr-str v) (let [s (str v)] (if (.endsWith s ".0") (subs s 0 (- (count s) 2)) s)))))))
+
+(defn- sub
+  "f printed where an expression of at least precedence p is allowed"
+  [f ^long p ^String ind]
+  (let [s (expr f ind)]
+    (if (< (prec f) p) (str "(" s ")") s)))
+
+(defn- args [xs ind] (apply str (interpose ", " (map #(sub % 1 ind) xs))))
+
+(defn- prop-key [k computed ind]
+  (if computed (str "[" (sub k 1 ind) "]") (expr k ind)))
+
+(defn- params [ps ind] (str "(" (args ps ind) ")"))
+
+(defn- digits-only? [^String s]
+  (and (pos? (count s)) (every? #(or (Character/isDigit (char %)) (= \_ %)) s)))
+
+(defn- member-object [o ind]
+  (let [s (sub o 16 ind)]
+    (if (and (= (t o) "Literal") (number? (second o)) (digits-only? s)) (str s " ") s)))
+
+(defn- template [f ind]
+  (let [[_ quasis exprs] f]
+    (apply str "`" (concat (interleave (map second quasis)
+                                       (concat (map #(str "${" (expr % ind) "}") exprs) [""]))
+                           ["`"]))))
+
+(defn- property [f ind]
+  (let [[_ kind k v] f
+        computed (opt f 3 :computed)]
+    (cond (opt f 3 :shorthand) (expr v ind)
+          (#{"get" "set"} kind) (str kind " " (prop-key k computed ind) (fn-rest v ind))
+          (opt f 3 :method) (str (when (opt v 3 :async) "async ") (when (opt v 3 :generator) "*")
+                                 (prop-key k computed ind) (fn-rest v ind))
+          :else (str (prop-key k computed ind) ": " (sub v 1 ind)))))
+
+(defn- elems [xs ind]
+  (str (apply str (interpose ", " (map #(if (nil? %) "" (sub % 1 ind)) xs)))
+       (when (and (seq xs) (nil? (last xs))) ",")))
+
+(defn expr
+  "the expression form f as text; ind: the indentation of the statement it is in (for the bodies of its functions)"
+  ^String [f ^String ind]
+  (case (t f)
+    "Identifier" (raw-ident f)
+    "PrivateIdentifier" (str "#" (raw-ident f))
+    "Literal" (lit f)
+    "ThisExpression" "this"
+    "Super" "super"
+    "ParenthesizedExpression" (str "(" (expr (second f) ind) ")")
+    "SequenceExpression" (apply str (interpose ", " (map #(sub % 1 ind) (second f))))
+    "ArrayExpression" (str "[" (elems (second f) ind) "]")
+    "ArrayPattern" (str "[" (elems (second f) ind) "]")
+    ("ObjectExpression" "ObjectPattern")
+    (let [ps (second f)]
+      (if (empty? ps) "{}"
+          (str "{" (apply str (interpose ", " (map #(case (t %) "Property" (property % ind) (expr % ind)) ps))) "}")))
+    "Property" (property f ind)
+    ("SpreadElement" "RestElement") (str "..." (sub (second f) 1 ind))
+    "AssignmentPattern" (str (expr (second f) ind) " = " (sub (nth f 2) 1 ind))
+    "TemplateLiteral" (template f ind)
+    "TaggedTemplateExpression" (str (sub (second f) 16 ind) (template (nth f 2) ind))
+    "MemberExpression"
+    (let [[_ o p] f
+          computed (opt f 2 :computed)
+          optional (opt f 2 :optional)]
+      (str (member-object o ind)
+           (cond (and optional computed) (str "?.[" (expr p ind) "]")
+                 optional (str "?." (expr p ind))
+                 computed (str "[" (expr p ind) "]")
+                 :else (str "." (expr p ind)))))
+    "ChainExpression" (expr (second f) ind)
+    "CallExpression" (str (sub (second f) 16 ind) (when (opt f 2 :optional) "?.") "(" (args (nth f 2) ind) ")")
+    "NewExpression" (str "new " (sub (second f) 16 ind) "(" (args (nth f 2) ind) ")")
+    "MetaProperty" (str (second (second f)) "." (raw-ident (nth f 2)))
+    "ImportExpression" (str "import(" (sub (second f) 1 ind) (when (> (count f) 2) (str ", " (sub (nth f 2) 1 ind))) ")")
+    "UnaryExpression"
+    (let [[_ op a] f
+          s (sub a 14 ind)]
+      (str op (when (or (word? op) (and (#{"+" "-"} op) (.startsWith ^String s ^String op))) " ") s))
+    "UpdateExpression"
+    (let [[_ op a] f]
+      (if (opt f 2 :prefix) (str op (sub a 14 ind)) (str (sub a 16 ind) op)))
+    "AwaitExpression" (str "await " (sub (second f) 14 ind))
+    "YieldExpression"
+    (let [a (when (and (> (count f) 1) (not (keyword? (second f)))) (second f))]
+      (str "yield" (when (some #{:delegate} f) "*") (when a (str " " (sub a 1 ind)))))
+    ("BinaryExpression" "LogicalExpression")
+    (let [[_ op a b] f
+          p (long (bin-prec op))]
+      (if (= op "**")
+        (str (sub a 15 ind) " ** " (sub b p ind))
+        (str (sub a p ind) " " op " " (sub b (inc p) ind))))
+    "AssignmentExpression" (let [[_ op a b] f] (str (sub a 2 ind) " " op " " (sub b 1 ind)))
+    "ConditionalExpression" (let [[_ a b c] f] (str (sub a 3 ind) " ? " (sub b 1 ind) " : " (sub c 1 ind)))
+    "ArrowFunctionExpression"
+    (let [[_ ps body] f]
+      ;; one identifier without parentheses: after a statement that ended by :asi, `(x) => 1` would continue it as a call
+      (str (when (opt f 2 :async) "async ")
+           (if (and (= 1 (count ps)) (= (t (first ps)) "Identifier")) (expr (first ps) ind) (params ps ind)) " => "
+           (if (= (t body) "BlockStatement") (block-body (second body) ind) (sub body 1 ind))))
+    "FunctionExpression"
+    (let [[_ id] f]
+      (str (when (opt f 3 :async) "async ") "function" (when (opt f 3 :generator) "*")
+           (when id (str " " (expr id ind))) (fn-rest f ind)))
+    "ClassExpression" (class-rest f ind)
+    (throw (ex-info (str "repr/js print: not an expression: " (t f)) {:form f}))))
+
+(defn- fn-rest
+  "a function's parameters and body"
+  [f ind]
+  (let [[_ _ ps body] f]
+    (str (params ps ind) " " (block-body (second body) ind))))
+
+(declare stmts)
+
+(defn- block-body
+  "`{`, the statements a line each one level deeper, `}` at ind"
+  [ss ^String ind]
+  (if (empty? ss) "{}" (str "{\n" (stmts ss (str ind "  ")) ind "}")))
+
+(defn- class-element [e ^String ind]
+  (case (t e)
+    "MethodDefinition"
+    (let [[_ kind k v] e
+          computed (opt e 3 :computed)]
+      (str ind (when (opt e 3 :static) "static ")
+           (when (#{"get" "set"} kind) (str kind " "))
+           (when (opt v 3 :async) "async ") (when (opt v 3 :generator) "*")
+           (prop-key k computed ind) (fn-rest v ind) "\n"))
+    "PropertyDefinition"
+    (let [[_ k v] e]
+      (str ind (when (opt e 2 :static) "static ") (prop-key k (opt e 2 :computed) ind)
+           (when v (str " = " (sub v 1 ind))) ";\n"))
+    "StaticBlock" (str ind "static " (block-body (second e) ind) "\n")))
+
+(defn- class-rest [f ^String ind]
+  (let [[_ id sup body] f
+        els (second body)]
+    (str "class" (when id (str " " (expr id ind))) (when sup (str " extends " (sub sup 16 ind)))
+         (if (empty? els) " {}" (str " {\n" (apply str (map #(class-element % (str ind "  ")) els)) ind "}")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; statements
+
+(defn- semi [f n] (if (opt f n :asi) "\n" ";\n"))
+
+(defn- var-decl
+  "a declaration without its `;`"
+  [f ind]
+  (let [[_ kind ds] f]
+    (str kind " " (apply str (interpose ", " (map (fn [[_ id init]] (str (expr id ind) (when (and init (not (keyword? init))) (str " = " (sub init 1 ind))))) ds))))))
+
+(defn- body-stmt
+  "the body of a compound statement after its head: a block on the same line, another statement on the next line
+  one level deeper"
+  [head s ^String ind]
+  (if (= (t s) "BlockStatement")
+    (str ind head " " (block-body (second s) ind) "\n")
+    (str ind head "\n" (stmt s (str ind "  ")))))
+
+(defn- for-left [l ind] (if (= (t l) "VariableDeclaration") (var-decl l ind) (expr l ind)))
+
+(defn- specs-text [specs ind]
+  (apply str (interpose ", " (map (fn [[_ a b]] (if (= a b) (expr a ind) (str (expr a ind) " as " (expr b ind)))) specs))))
+
+(defn- attrs-text [f n ind]
+  (when-let [as (opt f n :attributes)]
+    (str " with {" (apply str (interpose ", " (map (fn [[_ k v]] (str (expr k ind) ": " (expr v ind))) as))) "}")))
+
+(defn- import-text [f ind]
+  (let [[_ specs src] f
+        dflt (filter #(= (t %) "ImportDefaultSpecifier") specs)
+        ns (filter #(= (t %) "ImportNamespaceSpecifier") specs)
+        named (filter #(= (t %) "ImportSpecifier") specs)
+        parts (concat (map #(expr (second %) ind) dflt)
+                      (map #(str "* as " (expr (second %) ind)) ns)
+                      (when (seq named) [(str "{" (specs-text named ind) "}")]))]
+    (str "import " (when (seq parts) (str (apply str (interpose ", " parts)) " from ")) (expr src ind) (attrs-text f 2 ind))))
+
+(defn stmt
+  "the statement form f as text, its lines at indentation ind, ending with a line break"
+  ^String [f ^String ind]
+  (case (t f)
+    "ExpressionStatement" (str ind (expr (second f) ind) (semi f 1))
+    "VariableDeclaration" (str ind (var-decl f ind) (semi f 2))
+    "EmptyStatement" (str ind ";\n")
+    "DebuggerStatement" (str ind "debugger" (semi f 0))
+    "BlockStatement" (str ind (block-body (second f) ind) "\n")
+    "ReturnStatement" (let [a (when-not (keyword? (second f)) (second f))]
+                        (str ind "return" (when a (str " " (expr a ind))) (semi f (if a 1 0))))
+    "ThrowStatement" (str ind "throw " (expr (second f) ind) (semi f 1))
+    ("BreakStatement" "ContinueStatement")
+    (let [a (when-not (keyword? (second f)) (second f))]
+      (str ind (if (= (t f) "BreakStatement") "break" "continue") (when a (str " " (expr a ind))) (semi f (if a 1 0))))
+    "IfStatement"
+    (let [[_ test cons alt] f
+          alt (when-not (keyword? alt) alt)
+          head (body-stmt (str "if (" (expr test ind) ")") cons ind)]
+      (if-not alt
+        head
+        (if (= (t cons) "BlockStatement")
+          (str (subs head 0 (dec (count head))) " else" (if (= (t alt) "IfStatement")
+                                                            (str " " (subs (stmt alt ind) (count ind)))
+                                                            (subs (body-stmt "" alt ind) (count ind))))
+          (str head (if (= (t alt) "IfStatement")
+                      (str ind "else " (subs (stmt alt ind) (count ind)))
+                      (body-stmt "else" alt ind))))))
+    "WhileStatement" (body-stmt (str "while (" (expr (second f) ind) ")") (nth f 2) ind)
+    "WithStatement" (body-stmt (str "with (" (expr (second f) ind) ")") (nth f 2) ind)
+    "DoWhileStatement"
+    (let [[_ body test] f
+          tail (str "while (" (expr test ind) ")" (semi f 2))]
+      (if (= (t body) "BlockStatement")
+        (str ind "do " (block-body (second body) ind) " " tail)
+        (str ind "do\n" (stmt body (str ind "  ")) ind tail)))
+    "ForStatement"
+    (let [[_ init test update body] f]
+      (body-stmt (str "for (" (when init (for-left init ind)) ";" (when test (str " " (expr test ind))) ";"
+                      (when update (str " " (expr update ind))) ")")
+                 body ind))
+    ("ForInStatement" "ForOfStatement")
+    (let [[_ l r body] f
+          of? (= (t f) "ForOfStatement")]
+      (body-stmt (str "for " (when (opt f 3 :await) "await ") "(" (for-left l ind) (if of? " of " " in ")
+                      (if of? (sub r 1 ind) (expr r ind)) ")")
+                 body ind))
+    "LabeledStatement" (let [[_ l s] f] (str ind (expr l ind) ":\n" (stmt s ind)))
+    "SwitchStatement"
+    (let [[_ d cases] f
+          in2 (str ind "  ")]
+      (str ind "switch (" (expr d ind) ") {\n"
+           (apply str (for [[_ test ss] cases]
+                        (str in2 (if test (str "case " (expr test in2) ":") "default:") "\n" (stmts ss (str in2 "  ")))))
+           ind "}\n"))
+    "TryStatement"
+    (let [[_ b h fin] f]
+      (str ind "try " (block-body (second b) ind)
+           (when h (let [[_ p body] h]
+                     (str " catch " (when p (str "(" (expr p ind) ") ")) (block-body (second body) ind))))
+           (when fin (str " finally " (block-body (second fin) ind)))
+           "\n"))
+    "FunctionDeclaration" (str ind (expr (cons 'js/FunctionExpression (rest f)) ind) "\n")
+    "ClassDeclaration" (str ind (class-rest f ind) "\n")
+    "ImportDeclaration" (str ind (import-text f ind) (semi f 2))
+    "ExportNamedDeclaration"
+    (let [[_ decl specs src] f]
+      (if decl
+        (str ind "export " (subs (stmt decl ind) (count ind)))
+        (str ind "export {" (specs-text specs ind) "}" (when src (str " from " (expr src ind))) (attrs-text f 3 ind)
+             (semi f 3))))
+    "ExportDefaultDeclaration"
+    (let [d (second f)]
+      (case (t d)
+        ("FunctionDeclaration" "ClassDeclaration") (str ind "export default " (subs (stmt d ind) (count ind)))
+        (str ind "export default " (sub d 1 ind) (semi f 1))))
+    "ExportAllDeclaration"
+    (let [[_ ex src] f]
+      (str ind "export *" (when ex (str " as " (expr ex ind))) " from " (expr src ind) (attrs-text f 2 ind) (semi f 2)))
+    (throw (ex-info (str "repr/js print: not a statement: " (t f)) {:form f}))))
+
+(defn- stmts [ss ind] (apply str (map #(stmt % ind) ss)))
+
+(defn program
+  "a Program form as text in mode :lines"
+  ^String [f]
+  (let [hb (opt f 2 :hashbang)]
+    (str (when hb (str "#!" hb "\n")) (stmts (nth f 2) ""))))
