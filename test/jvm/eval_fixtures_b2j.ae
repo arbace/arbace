@@ -1,0 +1,75 @@
+;; jvmi's b2j corpus (doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV4"): b2j's fixtures (test/jvm/fixtures/b2j/, JV8's,
+;; test/jvm/fixtures_b2j.ae makes them into DIR/NAME/CLASS.class), the bytecode shapes javac never emits, each run by the
+;; executable's loader (arbace.jvm.run) and judged against what the JVMS states: expected.edn's plain expectation, never its
+;; :loader-differs (the loader's departures are cases that fail, classed: the facts the loader is held to); a fixture marked
+;; :unspecified judged by its expectation (the loader's run the JVMS allows); one rejected on purpose (:rejects) passes when its
+;; message holds the text. The judge is fixtures_b2j.ae's (judge), taken here as it is (that file runs a command when loaded).
+;; Rows ID CORPUS RESULT REASON (ID b2j/NAME, CORPUS b2j), test/jvm/eval.ae's; the negative controls control/b2j/A: fixture A's
+;; run judged against the next fixture's JVMS expectation where the two differ, each must fail.
+;;
+;;   EXE test/jvm/eval_fixtures_b2j.ae DIR      the rows on stdout (JVMI_EXE the executable under test, else this one; 3 at once)
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.eval-b2j
+  (:require [arbace.string :as str]))
+
+(def ^:private src-dir "test/jvm/fixtures/b2j")
+
+(defn- first-line [^String s]
+  (let [l (first (str/split-lines s))] (when-not (str/blank? l) l)))
+
+(defn- exe ^String []
+  (or (System/getenv "JVMI_EXE") (.getCanonicalPath (java.io.File. "/proc/self/exe"))))
+
+;; fixtures_b2j.ae's run-one: the loader's run of fixture nm's main from DIR/nm
+(defn- run-one [dir nm main]
+  (let [d (str dir "/" nm)
+        o (java.io.File. (str d ".stdout"))
+        e (java.io.File. (str d ".stderr"))
+        pb (ProcessBuilder. ^java.util.List [(exe) "-m" "arbace.jvm.run" "-cp" d (str main)])
+        env (.environment pb)]
+    (when-not (.get env "ARBACE_PATH") (.put env "ARBACE_PATH" (System/getProperty "user.dir")))
+    (.redirectOutput pb o)
+    (.redirectError pb e)
+    (.redirectInput pb (java.io.File. "/dev/null"))
+    (let [p (.start pb)
+          done (.waitFor p 120 java.util.concurrent.TimeUnit/SECONDS)
+          _ (when-not done (.destroyForcibly p) (.waitFor p))
+          err (slurp e)]
+      (cond-> {:status (if done (.exitValue p) :timeout) :stdout (slurp o)}
+        (first-line err) (assoc :stderr-first-line (first-line err))))))
+
+;; fixtures_b2j.ae's judge: nil when the run is the expected one, else why not
+(defn- judge [exp run]
+  (cond
+    (nil? exp) "no expected run"
+    (not= (:status exp) (:status run)) (str "status " (:status run) ", expected " (:status exp))
+    (not= (:stdout exp) (:stdout run)) (str "stdout " (pr-str (:stdout run)) ", expected " (pr-str (:stdout exp)))
+    (not= (:stderr-first-line exp) (:stderr-first-line run))
+    (str "stderr " (pr-str (:stderr-first-line run)) ", expected " (pr-str (:stderr-first-line exp)))
+    (and (= 126 (:status run)) (not (:rejects exp))) "rejected by the loader, not marked :rejects"
+    (and (:rejects exp) (not (str/includes? (str (:stderr-first-line run)) (:rejects exp))))
+    (str "not rejected with " (pr-str (:rejects exp)))))
+
+(defn- one-line [s] (let [t (str/replace (str s) #"[\t\n]" " ")] (if (> (count t) 400) (subs t 0 400) t)))
+
+(let [[dir] *command-line-args*
+      exp (read-string (slurp (str src-dir "/expected.edn")))
+      names (vec (sort (map str (keys exp))))
+      q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection names)
+      out (java.util.concurrent.ConcurrentHashMap.)
+      work (fn [] (loop [] (when-let [nm (.poll q)]
+                             (.put out nm (run-one dir nm (get-in exp [(symbol nm) :main])))
+                             (recur))))
+      fs (doall (repeatedly 3 #(future (work))))]
+  (doseq [f fs] @f)
+  (let [runs (into (sorted-map) out)
+        jvms (fn [nm] (dissoc (get exp (symbol nm)) :loader-differs))
+        ks [:status :stdout :stderr-first-line]]
+    (doseq [[nm r] runs :let [why (judge (jvms nm) r)]]
+      (println (str "b2j/" nm "\tb2j\t" (if why "fail" "pass") "\t" (one-line why))))
+    (doseq [[a b] (map vector (keys runs) (rest (keys runs)))
+            :when (not= (select-keys (jvms a) ks) (select-keys (jvms b) ks))
+            :let [why (judge (jvms b) (runs a))]]
+      (println (str "control/b2j/" a "\tb2j\t" (if why "fail" "pass") "\t" (one-line (str "against " b "'s expectation: " why))))))
+  (shutdown-agents))

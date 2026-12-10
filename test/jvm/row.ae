@@ -1,0 +1,83 @@
+;; The JVM .class crop's row spliced into copies of the tables (JV9's light part, queue 639; doc/classes/CLASSFILE-CROP-SURVEY.md §12.3,
+;; §13, "As built: JV9's light part (write-ahead)"): test/jvm/row/'s drafts put where JV9's one commit puts them (JVS2 (a)), so that the
+;; row can be judged (bin/reap) and scored (bin/crops-score --ref) apart before it enters. Each verb reads a table, writes OUT, and
+;; checks that OUT reads, holds the crop's entries and holds every other entry of the table unchanged. On the tools' host:
+;;
+;;   EXE test/jvm/row.ae splice-cells CELLS ROW OUT          test/reap/cells.edn with test/jvm/row/cells.edn's :language, :name, :cells
+;;   EXE test/jvm/row.ae splice-crops CROPS ROW OUT          test/crops/crops.edn with test/jvm/row/crops.edn's :crop and :na-rule
+;;   EXE test/jvm/row.ae splice-independence IND ROW OUT     test/crops/independence.edn with test/jvm/row/independence.edn as :jvm
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.row
+  (:require [arbace.string :as str]))
+
+(defn- rd [f] (read-string (slurp f)))
+
+;; regexps compare by their text (a Pattern equals only itself)
+(defn- norm [x]
+  (cond (instance? java.util.regex.Pattern x) (list 'regex (str x))
+        (map? x) (into {} (for [[k v] x] [(norm k) (norm v)]))
+        (vector? x) (mapv norm x)
+        (seq? x) (doall (map norm x))
+        :else x))
+
+(defn- same? [a b] (= (norm a) (norm b)))
+
+(defn- die [& xs] (apply println "jvm.row:" xs) (System/exit 1))
+
+(defn- insert-at ^String [^String s i ^String x] (str (subs s 0 i) x (subs s i)))
+
+(defn- last-index ^long [^String s ^String x] (.lastIndexOf s x))
+
+(defn- splice-cells [cf rf out]
+  (let [t (slurp cf) row (rd rf) lang (:language row)
+        li (str/index-of t ":languages [") le (str/index-of t "]" li)
+        t (insert-at t le (str " " lang))
+        ni (str/index-of t ":names {") ne (str/index-of t "}" ni)
+        t (insert-at t ne (str "\n         " lang " " (pr-str (:name row))))
+        t (str/trimr t)
+        ;; the text ends with the :cells map's and the table's closing braces
+        _ (when-not (str/ends-with? t "}}") (die cf "does not end with the :cells map's close"))
+        cells (str/join "" (for [[k v] (sort-by (comp str key) (:cells row))]
+                             (str "\n  ;; JV9 (queue 639's draft, test/jvm/row/cells.edn)\n  " (pr-str k) "\n  " (pr-str v))))
+        t (str (insert-at t (- (count t) 2) cells) "\n")
+        old (rd cf) new (read-string t)]
+    (when-not (and (same? (conj (:languages old) lang) (:languages new))
+                   (same? (assoc (:names old) lang (:name row)) (:names new))
+                   (same? (merge (:cells old) (:cells row)) (:cells new))
+                   (same? (dissoc old :languages :names :cells) (dissoc new :languages :names :cells)))
+      (die "the spliced cells.edn is not the table plus the row"))
+    (spit out t)
+    (println "jvm.row: wrote" out "with the row" lang "(" (count (:cells row)) "cells)")))
+
+(defn- splice-crops [cf rf out]
+  (let [t (str/trimr (slurp cf)) row (rd rf) crop (:crop row) id (:id crop)
+        _ (when-not (str/ends-with? t "]}") (die cf "does not end with the :crops vector's close"))
+        t (insert-at t (- (count t) 2) (str "\n  ;; JV9 (queue 639's draft, test/jvm/row/crops.edn)\n  " (pr-str crop)))
+        mark "\n :na-rules\n {"
+        i (str/index-of t mark)
+        _ (when-not i (die cf "has no :na-rules"))
+        t (str (insert-at t (+ i (count mark)) (str id " " (pr-str (:na-rule row)) "\n  ")) "\n")
+        old (rd cf) new (read-string t)]
+    (when-not (and (same? (conj (:crops old) crop) (:crops new))
+                   (same? (assoc (:na-rules old) id (:na-rule row)) (:na-rules new))
+                   (same? (dissoc old :crops :na-rules) (dissoc new :crops :na-rules)))
+      (die "the spliced crops.edn is not the table plus the crop"))
+    (spit out t)
+    (println "jvm.row: wrote" out "with the crop" id)))
+
+(defn- splice-independence [f rf out]
+  (let [t (str/trimr (slurp f)) facts (rd rf)
+        _ (when-not (str/ends-with? t "}") (die f "does not end with a map's close"))
+        t (str (insert-at t (dec (count t)) (str "\n ;; JV9 (queue 639's draft, test/jvm/row/independence.edn)\n :jvm " (pr-str facts))) "\n")
+        old (rd f) new (read-string t)]
+    (when-not (same? (assoc old :jvm facts) new) (die "the spliced independence.edn is not the facts plus :jvm"))
+    (spit out t)
+    (println "jvm.row: wrote" out "with :jvm's facts")))
+
+(let [[verb a b out] *command-line-args*]
+  (case verb
+    "splice-cells" (splice-cells a b out)
+    "splice-crops" (splice-crops a b out)
+    "splice-independence" (splice-independence a b out)
+    (die "usage: test/jvm/row.ae splice-cells|splice-crops|splice-independence TABLE ROW OUT")))

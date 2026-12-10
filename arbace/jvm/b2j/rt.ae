@@ -1,0 +1,129 @@
+;; b2j's run-time support (doc/jvm/B2J.md, "invokedynamic"): the call sites whose bootstrap's semantics are not one Java form,
+;; as Java forms, so that the lifted classes need nothing but the Java subset and this class. Their rules are the loader's
+;; (arbace.lang.BytecodeCode's switchIndex: SwitchBootstraps.typeSwitch and enumSwitch). A crop's namespace
+;; (arbace_crop_paths), evaluated from the checkout.
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns arbace.jvm.b2j.rt
+  (:require [arbace.jvm.run]))
+
+(defclass ^:public ^:final arbace.jvm.b2j.Rt
+  (constructor ^:private [this])
+
+  ;; SwitchBootstraps.typeSwitch: the first label from restart that o matches (a Class o is an instance of, a String equal to
+  ;; o, an Integer equal to a Character's, Byte's, Short's or Integer's value, else equals), -1 for null, the labels' count
+  ;; when none
+  (method ^:public ^:static typeSwitch ^int [o ^int restart ^Object/1 labels]
+    (.index (Rt.) o restart labels false))
+
+  ;; SwitchBootstraps.enumSwitch: a String label the constant's name
+  (method ^:public ^:static enumSwitch ^int [o ^int restart ^Object/1 labels]
+    (.index (Rt.) o restart labels true))
+
+  ;; a primitive type pattern's label (JEP 455's exactness, as SwitchBootstraps tests it): the boxed selector's own type,
+  ;; or a widening that loses nothing (the integral ones, and int, short, byte and char to double)
+  ;; a member the world lacks (doc/jvm/B2J.md, "Members the world lacks"): the JVM's linkage error where the instruction runs
+  (method ^:public ^:static link ^void [^String kind ^String msg]
+    ;; made by the loader's own Bytecode.error, whose errors the executable holds (the interpreted forms cannot construct a
+    ;; class the build left out)
+    (throw (arbace.lang.Bytecode/error (cond (.equals kind "NoSuchMethodError") 5 (.equals kind "NoSuchFieldError") 6
+                                             (.equals kind "IllegalAccessError") 7 :else 1)
+                                       msg)))
+
+  ;; a class of the class path b2j does not lift, named by an instruction: loaded there (b2j's loader then refuses it, its
+  ;; line and status 3), as the JVM loads a class where an instruction first names it
+  (method ^:public ^:static need ^void [^String name]
+    (Class/forName name false (arbace.lang.RT/baseLoader))
+    (throw (arbace.lang.Bytecode/error 1 (.replace name "." "/"))))
+
+  ;; invokeinterface's receiver (JVMS 6.5): one whose class does not implement the interface an IncompatibleClassChangeError
+  (method ^:public ^:static iface [o ^Class c]
+    (when (and (some? o) (not (.isInstance c o)))
+      (throw (IncompatibleClassChangeError. (java-str "Class " (.getName (.getClass o)) " does not implement the requested interface " (.getName c)))))
+    o)
+
+  ;; field name of class c of o, by reflection (ObjectMethods' getters of a record another class's site names)
+  (method ^:public ^:static field [o ^Class c ^String name]
+    (let [f (.getDeclaredField c name)]
+      (.setAccessible f true)
+      (.get f o)))
+
+  (method ^:private ^:static exact ^boolean [^Class l o]
+    (let [t (cond (instance? Integer o) Integer/TYPE (instance? Long o) Long/TYPE (instance? Short o) Short/TYPE
+                  (instance? Byte o) Byte/TYPE (instance? Character o) Character/TYPE (instance? Float o) Float/TYPE
+                  (instance? Double o) Double/TYPE (instance? Boolean o) Boolean/TYPE :else nil)]
+      (cond (nil? t) false
+            (identical? t l) true
+            (identical? l Long/TYPE) (or (identical? t Integer/TYPE) (identical? t Short/TYPE) (identical? t Byte/TYPE) (identical? t Character/TYPE))
+            (identical? l Integer/TYPE) (or (identical? t Short/TYPE) (identical? t Byte/TYPE) (identical? t Character/TYPE))
+            (identical? l Double/TYPE) (or (identical? t Integer/TYPE) (identical? t Short/TYPE) (identical? t Byte/TYPE) (identical? t Character/TYPE) (identical? t Float/TYPE))
+            (identical? l Short/TYPE) (identical? t Byte/TYPE)
+            :else false)))
+
+  (method ^:private index ^int [this o ^int restart ^Object/1 labels ^boolean enum]
+    (when (nil? o) (return -1))
+    (loop [^int i restart]
+      (if (< i (alength labels))
+          (let [l (aget labels i)]
+            (if (cond
+                  (instance? Class l) (if (.isPrimitive (cast Class l)) (Rt/exact (cast Class l) o) (.isInstance (cast Class l) o))
+                  (instance? String l) (if enum (.equals (.name (cast Enum o)) l) (.equals l o))
+                  (instance? Integer l) (cond (instance? Character o) (== (.intValue (cast Integer l)) (unchecked-int (.charValue (cast Character o))))
+                                              (instance? Number o) (and (not (instance? Long o)) (not (instance? Float o))
+                                                                        (not (instance? Double o))
+                                                                        (== (.intValue (cast Integer l)) (.intValue (cast Number o))))
+                                              :else false)
+                  :else (.equals l o))
+                i
+                (recur (unchecked-inc-int i))))
+          (alength labels)))))
+
+;; b2j's class loader (doc/jvm/B2J.md, "Loading"): the class path's classes lifted and defined one nest at a time, on demand, as
+;; the JVM's application class loader defines a class file when it is first resolved (JVMS 5.3): parent first (the world's
+;; classes the executable's own), or with childFirst the class path's first but java.* and arbace.lang.* (arbace.jvm.run's
+;; rule). findClass asks definer (arbace.jvm.b2j's, (definer loader binary-name): the Class, or nil when the class path has
+;; none), which lifts the class's nest, loads its supertypes through this loader and defines the nest.
+(defclass ^:public arbace.jvm.b2j.Loader
+  :extends ClassLoader
+  (field ^:public ^:static ^arbace.lang.IFn definer)
+  (field ^:public ^arbace.jvm.run.Loader finder)
+  (field ^:public ^boolean childFirst)
+  ;; the classes it defined, by binary name (the definer's; the world's findLoadedClass does not know them)
+  (field ^:public ^java.util.concurrent.ConcurrentHashMap defined)
+  (constructor ^:public [this ^ClassLoader parent ^arbace.jvm.run.Loader finder]
+    (super. parent)
+    (set! (.-finder this) finder)
+    (set! (.-defined this) (java.util.concurrent.ConcurrentHashMap.)))
+  ;; the system class loader's (java.system.class.loader names this class): the class path java.class.path's
+  (constructor ^:public [this ^ClassLoader parent]
+    (super. parent)
+    (set! (.-finder this) (arbace.jvm.run.Loader. parent))
+    (set! (.-defined this) (java.util.concurrent.ConcurrentHashMap.)))
+
+  (method ^:protected loadClass ^Class [this ^String name ^boolean resolve]
+    (let [d (cast Class (.get defined name))]
+      (when (some? d) (return d)))
+    (locking this
+      (let [c (.findLoadedClass this name)]
+        (cond
+          (some? c) c
+          (or (not childFirst) (.startsWith name "java.") (.startsWith name "arbace.lang.")) (.loadClass super name resolve)
+          (nil? (.find finder (java-str (.replace name "." "/") ".class"))) (.loadClass super name resolve)
+          :else (.findClass this name)))))
+
+  (method ^:protected findClass ^Class [this ^String name]
+    ;; an array class by its name: its element class by this loader (arbace.jvm.run.Loader's rule)
+    (when (.startsWith name "[")
+      (let [d (loop [^int i 0] (if (== (int (.charAt name i)) (int \[)) (recur (unchecked-inc-int i)) i))
+            e (.substring name d)]
+        (when (and (.startsWith e "L") (.endsWith e ";"))
+          (return (.getClass (java.lang.reflect.Array/newInstance (.loadClass this (.substring e 1 (unchecked-dec-int (.length e))))
+                                                                  (new int/1 d)))))))
+    ;; a name the class path lacks never reaches the definer (whose own code, evaluated, resolves names through this loader)
+    (when (nil? (.find finder (java-str (.replace name "." "/") ".class"))) (throw (ClassNotFoundException. name)))
+    (let [c (.invoke Loader/definer this name)]
+      (when (nil? c) (throw (ClassNotFoundException. name)))
+      (cast Class c)))
+
+  (method ^:public find ^byte/1 [this ^String path] (.find finder path))
+  (method ^:public getResource ^java.net.URL [this ^String name] (.getResource finder name)))

@@ -1134,7 +1134,7 @@ receiver checkcast's host takes is one); `191ae16ed` jsr and ret under type chec
 Returning with a monitor held stays as built (fixture monitor-held, `:unspecified`): JVMS 2.11.10 makes structured locking
 optional; HotSpot's IllegalMonitorStateException at the return would need each frame's count of monitors entered, kept on every
 monitorenter and monitorexit and checked at every return and unwind: not cheap enough for this batch, a note. The record's
-corpus `b2j` (`test/jvm/eval_b2j.ae`): each fixture judged by expected.edn's JVMS expectation, never its `:loader-differs`,
+corpus `b2j` (`test/jvm/eval_fixtures_b2j.ae`): each fixture judged by expected.edn's JVMS expectation, never its `:loader-differs`,
 with negative controls (18); 20 of 24 pass on mac/next's executable, the 4 the batch's (`:batch-unbuilt`).
 
 With them the batch moves `gate_key` to `a3ebf456a8dc...` (`a3ebf456a8dccbcb3e5e5048ea7d794a520de4327e59f250eec4296b4a1ef7e3`), and with the JVMS facts to `e1b2f8d66f4e...` (`e1b2f8d66f4e887be05508de4f130a0f348c045847fa1df18af7a63c44ee001b`). Still
@@ -1342,3 +1342,77 @@ index 0) and in `arbace/j2g/model.ae`'s class-supers, so that a world holding it
 (`custom-1`, a `ForkJoinWorkerThread`, in the pool), a null from the factory (jrt's worker), a throwing factory (the exception at
 `execute`, the pool terminating), a null factory, the default factory's threads (daemons named `ForkJoinPool-`). Left: the
 ten-argument constructor (JBS6's), and B, `java.lang.module` in the runtime's and javac's worlds, after window-1210's JB3.
+
+## As built: JV9's light part (write-ahead, 2026-12-10)
+
+Queue 639, on branch `jvm-row-1210` from `27cf7ca91` (next `59b8567e2` with `jv4-1209` and `jv8-b2j` merged). Light: stage 0, the
+records as they are, no run of a corpus, no record written. Nothing touches `test/reap/cells.edn`, `test/crops/crops.edn` or the
+goal's numbers (JVS2 (a)); `gate_key` stays `e1b2f8d66f4e...`, the base's.
+
+- **The reader**, `test/reap/main.ae`'s `:jvm-records`: a record by corpus (`{CORPUS {:files|:cases N :pass N ... :non-pass [[ID
+  RESULT REASON] ...]}}`) or by section (`:sections`, the format checks' `{:own {...} :recorded {...} :non-pass [[NAME VERDICT CHECK
+  STATED] ...]}`); `:pass-keys` (the corpora's format checks `[:ok :modules]`, the recorded mutants' `:agree`); each non-pass judged
+  as its check's judge judges it, the class given with the entry (`:class-judged`): the source's classes with `:corpora` (eval.ae's
+  lookup), then `:as-forms` (eval.ae's: a java case failing with its Java forms' result takes Java's interp class), then `:as-record`
+  (eval_b2j.ae's `:as-classfiles`, the AOT routes' "as eval": a case failing with another record's result and reason takes that
+  record's class); a part whose cases are not its passes and non-passes, or whose cases are not `:same-counts`' part's, a problem.
+  Case by case against eval.ae's and eval_b2j.ae's own `class-of` over the records: eval 114 of 114 the same class; b2j's 6 the same,
+  its 4 `:as-classfiles` resolved to the eval class they stand for, and one that neither can class from the records alone (below).
+- **The classes files**, goi's format: `test/jvm/divergences.edn` (eval), `-aot.edn`, `-print.edn` (new, empty: each cell's sources
+  take their own judge's classes, `divergences-eval.edn`, `divergences-b2j.edn`, `divergences-read.edn`, `-symbolic.edn`,
+  `-checks.edn`, `-classfile.edn`, so that bin/reap and a check never class a case apart); `divergences-read.edn` stated in goi's
+  format, `test/jvm/judge.ae` and `levels.ae` reading it beside repr/jvm's older shape (which bin/reap reads too, given a `:kind`).
+- **The row**, `test/jvm/row/cells.edn` (read: roundtrip, symbolic, checks --corpora, checks, classfile-check beside; eval:
+  `check-eval.edn` with `:as-forms`; AOT: JV7's and JV8's records with `:until`, `check-b2j.edn` beside; print: the round trip's and
+  the symbolic layer's print sides), `crops.edn` (the crop, its controls' rules, its `:na-rules` entry), `independence.edn` (the five
+  stages; the judge case-weighted, 223,912 own and 1,800 on HotSpot's record, 0.996); `test/jvm/row.ae splice-cells|splice-crops|
+  splice-independence` writes a table's copy with them, checked to be the table plus the row: the JV9 commit's mechanics.
+- **The AOT records' shape, proposed for JV7** (and JV8's `aot-b2j --record`): `test/jvm/check-aot.edn` and `check-aot-b2j.edn` in
+  `check-eval.edn`'s format, a corpus an entry, `{:cases :pass :score :passes :message-differ :refused :non-pass [[ID RESULT REASON]
+  ...]}`, the corpora eval's (`:same-counts check-eval.edn`: a corpus both hold has the same cases), RESULT eval's plus `unbuilt` (j2g
+  or go refused the program) and `refused` (the decompiler or b2j), a reason prefixed by its route when the route fails before the run
+  (`javad: `, `javac: not the same code `, `b2j: `, `j2g: `, `go: `); a failure with eval's result and reason takes eval's class.
+  Proved on a fabricated record (eval's own as the AOT record): every non-pass "as eval"; one reason changed, in no class.
+- **The fragment** `test/gate/crops/jvm.edn`, not spliced: `jvm-essential` (unit and the frozen jar's round trip: no javac, 2.5 GiB),
+  `bytecode-check` a step, nightly `jvm-roundtrip`, `jvm-symbolic`, `jvm-checks`, `jvmi-check`, `jvmi-java` (rotated, inner heavy),
+  `jvmi-b2j`; weekly `jvm-classfile`, `jvmi-java-whole`, and NO RECORD YET `jvmi-aot-b2j`, `javad-build`, `jvm-source`, `jvm-aot`.
+  `gate.crops check` on a scratch splice (`:jvm` in `:new-crops`, half a share, `:crops 13`): 0 problems. Not measured: each
+  `:mem-gib` from the figures above or an estimate, marked.
+- **Scored apart** (`bin/crops-score --ref` on a scratch commit of the three spliced tables, the row's cells by `--input`):
+  completeness 74.0% (read 100, eval 95.9 with the batch's 108 pending, AOT 0: no check yet, print 100), maturity 82.7% (91.1% with
+  the fragment spliced), independence 99.9%.
+
+Queue 640 (2026-12-10, the same branch; the user's (a) on 639's three decisions), light again, every key unmoved:
+
+- **639-1 (a), the essential's pack.** `bin/repr-jvm pack make` makes `test/jvm/packs/essential.tar.xz`: bytecode-check's 24 class
+  files, the samples' (javac-samples-java, -module) and java-jls's, by javac on Arbace (`bin/repr-java javac`, `REPR_JAVA_EXE`; the
+  verifier tests' bytes from `bin/lib/jdk26u.bash`'s tree), each corpus held to `test/jvm/corpora.edn`'s pin or digest (`--accept`
+  takes a corpus whose sources moved since its digest, printing its new `:count` and `:digest`), a deterministic tar.xz (the seed's
+  recipe) with its pin `essential.sha256` and its members `essential.members` (sha256sum's lines, one a class file); `--javac CMD`
+  makes a stand-in's into `.tmp`. `pack check`: the bytes against the pin, every member against its digest, no file beyond them,
+  unpacked into `.tmp/repr-jvm/pack/SHA20`. The readers: the pack's corpora are read from the pack, before the host's made ones
+  (`REPR_JVM_FROM_PACK`, default 1, so that every level reads the bytes its records were made of; 0: the pack only for a corpus
+  absent here); `corpus make bytecode-check|java-jls` take
+  the pack's when pinned (no javac, so bin/jvmi and bin/bytecode-check get theirs); `REPR_JVM_PACK` names another pack, taken as it is
+  ("the named pack's"). The fragment's `jvm-essential` reads it (round trip with the frozen jar, symbolic, the format checks and the
+  checks over the corpora, 2.5 GiB) and a new `jvmi-essential` runs the loader's bytecode corpus on the gate's executable (3 GiB,
+  ESTIMATE). The pack is the main host's to make and commit. The samples' and java-jls's sources moved since JV0's digests (12-02):
+  the samples gained `Binding*`, `Nil*` and `MrefVoid` (12-06), java-jls the six `JB5*` programs (12-07, 12-08), so the host makes it
+  with `--accept` and re-records those corpora (corpora.edn's `:count` and `:digest`, the round trip's, symbolic's and checks
+  --corpora's entries) in the same commit.
+- **639-2 (a), the controls as data.** `test/jvm/controls-{read,symbolic,checks,eval}.edn` in `test/jvm/controls.ae`'s format (as
+  MLIR's lists): each a control's case and the line its family's own judge must give it (`:expect`, or `:expect-match` where a count
+  varies with the run); `_control/` a negative ("fails as it must"), `_check/` a positive ("passes as it must"); one whose subject the
+  run does not hold is left, counted. The read and symbolic lists' subjects and the checks' bases are bytecode-check's files javac
+  does not make (jdk26u's verifier bytes, J's forms), so each line is the same on every host and in the pack. The scripts run them
+  beside the controls each run makes of its lists; judge.ae, levels.ae, checks.ae, checks_corpus.ae and eval.ae judge them.
+  `checks --corpora` has its first controls (639's F8): a corpus file's verdict against another stated verdict, a module descriptor's
+  against ok. `test/jvm/row/crops.edn`'s rules match the lists' data: maturity's controls item 7 of 7 (85.1%, from 82.7%).
+- **639-3 (a), the class-file results kept.** `test/jvm/eval_b2j.ae`'s writer adds `:refs {ID [RESULT REASON]}` to a corpus's entry,
+  the verdict each `:as-classfiles` row was judged against; `:jvm-records` takes them in place of the other record's row, and a kept
+  verdict that record's classes do not class takes `:as-record`'s `:class-files` (eval_b2j.ae's `:as-classfiles`, `:kind :eval`,
+  deferred in the AOT cell): `format-run/constant-value-instance/Hello` classed from the records alone (proved on a copy of the record
+  with its `:refs`; a changed reason in them, in no class). `check-b2j.edn` is not rewritten: JV8's re-record writes `:refs` and
+  drops the host path (the writer's fix, `748f642d1`).
+- **639's F6, F4.** `:interpreted-speed` left `divergences-eval.edn`: no case of the records times out (D625-3 (a)); crops-score's
+  problem is gone. `test/gate/caches.edn` has `.tmp/jvmi`'s row.

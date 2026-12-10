@@ -23,6 +23,24 @@
 #                                                   programs by javac on Arbace with bin/java-check's classes options, into
 #                                                   .tmp/repr-jvm/corpora/java-jls, kept by key (the sources, the options, the
 #                                                   tool's key). javac on Arbace: bin/repr-java javac (REPR_JAVA_EXE)
+#                                                   Both take the essential's pack first (below) when its members are the pin or
+#                                                   the digest: no javac
+#   bin/repr-jvm pack make [--javac CMD] [--out DIR]
+#                                                   the essential's pack (DECISION 639-1 (a), queue 640): bytecode-check's 24, the
+#                                                   samples' 49 (javac-samples-java, -module) and java-jls's 127 class files made
+#                                                   by javac on Arbace (bin/repr-java javac: REPR_JAVA_EXE; jdk26u's bytes from
+#                                                   bin/lib/jdk26u.bash's tree), each corpus held to test/jvm/corpora.edn's pin or
+#                                                   digest, into test/jvm/packs/essential.tar.xz (deterministic), its pin
+#                                                   essential.sha256 and its members essential.members (each class file's
+#                                                   SHA-256); the main host runs it once and commits the three. --javac CMD: another
+#                                                   javac (a stand-in, by hand: its corpora reported, not held), its pack into DIR
+#                                                   (default .tmp/repr-jvm/pack-standin; never under test/)
+#   bin/repr-jvm pack check                         the pack against its pin and its members (no file beyond them), unpacked into
+#                                                   .tmp/repr-jvm/pack/SHA20, each corpus against its pin or digest. The pack's
+#                                                   corpora (javac-samples-*, bytecode-check, java-jls) are read from it by every
+#                                                   verb, before the host's made ones (REPR_JVM_FROM_PACK, default 1; 0: the pack
+#                                                   only for a corpus absent here). REPR_JVM_PACK names another pack (NAME.tar.xz with
+#                                                   NAME.sha256 and NAME.members beside it), taken as it is: "the named pack's"
 #   bin/repr-jvm corpus lists [CORPUS...]           each corpus's list, CORPUS/PATH<tab>SOURCE a line, into .tmp/repr-jvm/lists
 #   bin/repr-jvm roundtrip [--record] [--jobs N] [CORPUS...]
 #                                                   each class file of each corpus (default: every corpus on this host) read into
@@ -110,9 +128,9 @@ where() {
   local d
   case $2 in
     platform) d=$(platform_dir); [ -f "$d/ok" ] && echo "$d/modules" ;;
-    javac-classes) d=$(javac_classes "$3"); [ -d "$d" ] && echo "$d" ;;
+    javac-classes) d=$(javac_classes "$3"); if from_pack && pack_corpus "$1"; then :; elif [ -d "$d" ]; then echo "$d"; else pack_corpus "$1"; fi ;;
     jar) jar_path "$3" ;;
-    made) d=$(made_dir "$1"); [ -d "$d" ] && [ -n "$(ls -A "$d" 2>&1)" ] && echo "$d" ;;
+    made) d=$(made_dir "$1"); if from_pack && pack_corpus "$1"; then :; elif [ -d "$d" ] && [ -n "$(ls -A "$d" 2>&1)" ]; then echo "$d"; else pack_corpus "$1"; fi ;;
     *) return 1 ;;
   esac
 }
@@ -144,10 +162,17 @@ state() {
     javac-classes|made)
       if [ "$4" = - ]; then echo "no digest"
       elif [ "${4#test/}" != "$4" ]; then (cd "$w" && out=$(sha256sum --quiet -c "$root/$4" 2>&1)) && echo "pinned ($4)" || echo "not the pin ($4)"
-      elif [ "$(classes_sha "$w")" = "$4" ]; then echo "the digest"; else echo "not the digest"; fi ;;
+      elif [ "$(classes_sha "$w")" = "$4" ]; then echo "the digest"; else echo "not the digest"; fi | named_pack "$w" ;;
     jar) want=$(sed -n "s/^\([0-9a-f]\{64\}\)  $3\$/\1/p" "$root/$4")
       [ "$(sha256sum < "$w" | cut -c1-64)" = "$want" ] && echo "pinned" || echo "not the pin" ;;
   esac
+}
+
+# named_pack DIR: a state read on stdin, kept; when DIR is a pack named by REPR_JVM_PACK (a stand-in) and the state is not the
+# corpus's pin or digest, "the named pack's (STATE)": taken as it is, the pack checked by its own pin and members
+named_pack() {
+  local s; s=$(cat)
+  case $s in pinned*|"the digest") echo "$s" ;; *) if pack_named && [ "${1#$work/pack/}" != "$1" ]; then echo "the named pack's ($s)"; else echo "$s"; fi ;; esac
 }
 
 count_of() { list "$1" "$2" "$3" | wc -l; }
@@ -171,7 +196,7 @@ corpus_check() {
     [ $# = 0 ] || printf '%s\n' "$@" | grep -qx "$id" || continue
     [ "$kind" = deferred ] && continue
     s=$(state "$id" "$kind" "$arg" "$pin" deep)
-    case $s in pinned*|"the digest") echo "repr-jvm corpus check: $id: $s, $(count_of "$id" "$kind" "$arg") class files" ;;
+    case $s in pinned*|"the digest"|"the named pack's"*) echo "repr-jvm corpus check: $id: $s, $(count_of "$id" "$kind" "$arg") class files" ;;
       absent) echo "repr-jvm corpus check: $id: absent" ;;
       *) echo "repr-jvm corpus check: $id: $s" >&2; st=1 ;; esac
   done < <(corpora_tsv)
@@ -182,6 +207,13 @@ javac_arbace() { "$root/bin/repr-java" javac "$@"; }
 
 make_bytecode() {
   local d=$root/test/bytecode/classes w=$work/make/bytecode-check
+  local p
+  # the essential's pack first (queue 640): its bytecode-check members when they are the pin, no javac
+  if p=$(pack_corpus bytecode-check) && [ "$(pack_corpus_state bytecode-check "$p")" = "pinned (test/jvm/bytecode-classes.sha256)" ]; then
+    rm -rf "$d"; mkdir -p "$d"; cp "$p"/*.class "$d/"
+    echo "repr-jvm corpus make: bytecode-check: $(ls "$d" | wc -l) class files in ${d#$root/}, from the pack $(pack_file | sed "s|^$root/||") (test/jvm/bytecode-classes.sha256's)"
+    return 0
+  fi
   rm -rf "$w"; mkdir -p "$w/classes" "$w/plain"
   javac_arbace -d "$w/classes" test/bytecode/java/Hello.java test/bytecode/java/T2.java > "$w/javac.log" 2>&1 || { cat "$w/javac.log" >&2; fail "javac on Arbace: Hello, T2"; }
   javac_arbace -d "$w/plain" test/bytecode/java/Plain.java >> "$w/javac.log" 2>&1 || { cat "$w/javac.log" >&2; fail "javac on Arbace: Plain"; }
@@ -195,6 +227,13 @@ make_bytecode() {
 jls_opts=(-g:none -nowarn -XDsuppressNotes -proc:none -implicit:none)
 make_jls() {
   local d=$work/corpora/java-jls key f n
+  local p
+  # the essential's pack first (queue 640): its java-jls members when they are the corpus's digest, no javac
+  if p=$(pack_corpus java-jls) && [ "$(pack_corpus_state java-jls "$p")" = "the digest" ]; then
+    rm -rf "$d" "$d.key"; mkdir -p "$d"; cp -r "$p"/. "$d/"; echo "pack $(cut -c1-64 "$(pack_pin)")" > "$d.key"
+    echo "repr-jvm corpus make: java-jls: $(find "$d" -name '*.class' | wc -l) class files from the pack $(pack_file | sed "s|^$root/||"), digest $(classes_sha "$d")"
+    return 0
+  fi
   . "$root/bin/lib/host.bash"
   local exe=${REPR_JAVA_EXE:-$root/target/arbace-go/$(arbace_host_arch)/arbace-javac}
   key=$( { echo "${jls_opts[*]}"; { [ -f "$exe.key" ] && cat "$exe.key"; } || echo "no key: $exe"; (cd "$root" && sha256sum test/java/jls/*.java); } | sha256sum | cut -c1-64)
@@ -206,6 +245,139 @@ make_jls() {
   done
   echo "$key" > "$d.key"
   echo "repr-jvm corpus make: java-jls: $(find "$d" -name '*.class' | wc -l) class files, digest $(classes_sha "$d") (key ${key:0:16})"
+}
+
+
+# ---- the essential's pack (DECISION 639-1 (a), queue 640; doc/classes/CLASSFILE-CROP-SURVEY.md §9.1, "As built: JV9's light part"):
+# the javac-made class files the essential reads, made once by javac on Arbace and committed as a pinned pack, so that no essential
+# step builds javac's tool: test/jvm/packs/essential.tar.xz (a deterministic tar.xz: sorted, POSIX, mtime 0, owner 0, modes 0644 and
+# 0755, xz -9e one thread; the seed's recipe), its pin essential.sha256 ("SHA256  essential.tar.xz") and its members
+# essential.members (sha256sum's lines, "SHA256  CORPUS/PATH", one a class file). REPR_JVM_PACK names another pack (its pin and
+# members beside it, NAME.sha256 and NAME.members): a pack named so is taken as it is (a stand-in's, by another javac), its corpora
+# not held to test/jvm/corpora.edn's digests.
+pack_corpora=(bytecode-check javac-samples-java javac-samples-module java-jls)
+pack_file() { echo "${REPR_JVM_PACK:-$root/test/jvm/packs/essential.tar.xz}"; }
+pack_pin() { local p; p=$(pack_file); echo "${p%.tar.xz}.sha256"; }
+pack_members() { local p; p=$(pack_file); echo "${p%.tar.xz}.members"; }
+pack_named() { [ -n "${REPR_JVM_PACK:-}" ]; }
+# REPR_JVM_FROM_PACK (default 1): the pack's corpora read from the pack, when there is one, even where the host has them made
+# (javac-vendor's classes, test/bytecode/classes), so that every level (the essential, the nightly, the records) reads the committed
+# bytes the records were made of; 0 reads the host's made corpora first, the pack only for one absent here
+from_pack() { [ "${REPR_JVM_FROM_PACK:-1}" = 1 ]; }
+
+# pack_dir: the pack checked (its bytes against its pin, every member against its digest, no file beyond them) and unpacked into
+# .tmp/repr-jvm/pack/SHA20 (kept, marked ok); the directory on stdout, status 1 (a reason on stderr) when absent or not its pin
+pack_dir() {
+  local p pin man sha want d
+  p=$(pack_file); pin=$(pack_pin); man=$(pack_members)
+  [ -f "$p" ] && [ -f "$pin" ] && [ -f "$man" ] || { echo "repr-jvm pack: no pack ${p#$root/} with its pin and members" >&2; return 1; }
+  want=$(awk 'NF && $1 !~ /^#/ {print $1; exit}' "$pin")
+  sha=$(sha256sum < "$p" | cut -c1-64)
+  [ "$sha" = "$want" ] || { echo "repr-jvm pack: ${p#$root/} is $sha, not its pin ${pin#$root/}'s $want" >&2; return 1; }
+  d=$work/pack/${sha:0:20}
+  if [ ! -f "$d/ok" ] || ! cmp -s "$d/ok" "$man"; then
+    rm -rf "$d"; mkdir -p "$d.new"
+    xz -dc "$p" | tar -C "$d.new" -xmf - || { rm -rf "$d.new"; echo "repr-jvm pack: cannot unpack ${p#$root/}" >&2; return 1; }
+    if ! (cd "$d.new" && sha256sum --quiet -c "$man" > "$d.new.check" 2>&1); then
+      echo "repr-jvm pack: a member is not its digest in ${man#$root/}: $(head -3 "$d.new.check" | tr '\n' ' ')" >&2; rm -rf "$d.new" "$d.new.check"; return 1
+    fi
+    if [ "$(cd "$d.new" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)" != "$(awk '!/^#/ {print $2}' "$man" | LC_ALL=C sort)" ]; then
+      echo "repr-jvm pack: ${p#$root/}'s files are not ${man#$root/}'s list" >&2; rm -rf "$d.new" "$d.new.check"; return 1
+    fi
+    rm -f "$d.new.check"; mv "$d.new" "$d"; cp "$man" "$d/ok"
+  fi
+  echo "$d"
+}
+
+# pack_corpus ID: the corpus's directory in the pack, when the pack holds it (else status 1, quietly)
+pack_corpus() {
+  local d
+  printf '%s\n' "${pack_corpora[@]}" | grep -qx "$1" || return 1
+  d=$(pack_dir 2>/dev/null) || return 1
+  [ -d "$d/$1" ] && echo "$d/$1"
+}
+
+pack_check() {
+  local d c n
+  d=$(pack_dir) || return 1
+  for c in "${pack_corpora[@]}"; do
+    n=$(find "$d/$c" -name '*.class' 2>/dev/null | wc -l)
+    echo "repr-jvm pack: $c: $n class files, $(pack_corpus_state "$c" "$d/$c")"
+  done
+  echo "repr-jvm pack: $(pack_file | sed "s|^$root/||"): its pin and its $(grep -vc '^#' "$(pack_members)") members' digests"
+}
+
+# pack_corpus_state ID DIR: the members against test/jvm/corpora.edn's pin or digest
+pack_corpus_state() {
+  local id kind arg pin n
+  read -r id kind arg pin n < <(corpora_tsv | awk -v c="$1" '$1 == c')
+  if [ "${pin#test/}" != "$pin" ]; then
+    (cd "$2" && sha256sum --quiet -c "$root/$pin" > /dev/null 2>&1) && [ "$(ls "$2" | wc -l)" = "$(grep -c . "$root/$pin")" ] \
+      && echo "pinned ($pin)" || echo "not the pin ($pin)"
+  elif [ "$(classes_sha "$2")" = "$pin" ]; then echo "the digest"
+  else echo "not the digest ($(classes_sha "$2"), recorded $pin)"; fi
+}
+
+# pack_make [--javac CMD] [--out DIR]: the pack made. CMD (default javac on Arbace, bin/repr-java javac: REPR_JAVA_EXE) compiles
+# bytecode-check's Hello, T2 and Plain (test/jvm/bytecode.ae makes the rest from jdk26u's bytes and J's forms), the samples
+# (test/repr/java/java and module, bin/javac-vendor classes' options) and java-jls (bin/java-check's classes options, a program a
+# directory). With javac on Arbace each corpus must be its pin or digest; --javac names another javac (a stand-in: its corpora
+# reported, not held to them), whose pack goes to DIR (default .tmp/repr-jvm/pack-standin; never under test/)
+pack_make() {
+  local javac= out= accept= w=$work/make/pack c f n s st
+  while [ $# -gt 0 ]; do
+    case $1 in --javac) javac=$2; shift 2 ;; --out) out=$2; shift 2 ;; --accept) accept=1; shift ;; *) fail "pack make [--javac CMD] [--out DIR] [--accept]" ;; esac
+  done
+  if [ -n "$javac" ]; then
+    out=${out:-$work/pack-standin}; mkdir -p "$out"; out=$(cd "$out" && pwd)
+    case $out/ in "$root"/test/*|"$root"/arbace/*|"$root"/bin/*) fail "a stand-in's pack goes under .tmp, not ${out#$root/}" ;; esac
+  else out=${out:-$root/test/jvm/packs}; mkdir -p "$out"; out=$(cd "$out" && pwd); fi
+  jc() { if [ -n "$javac" ]; then $javac "$@"; else javac_arbace "$@"; fi; }
+  if [ -z "${JDK:-}" ]; then . "$root/bin/lib/jdk26u.bash"; jdk=$(jdk26u_dir); fi
+  [ -d "$jdk/test/hotspot" ] || fail "no jdk26u tree at $jdk (bytecode-check's verifier bytes; bin/jdk26u fetch, or JDK)"
+  cd "$root"
+  rm -rf "$w"; mkdir -p "$w/tree/bytecode-check" "$w/plain" "$w/tree/java-jls"
+  # bytecode-check (make_bytecode's)
+  jc -d "$w/tree/bytecode-check" test/bytecode/java/Hello.java test/bytecode/java/T2.java > "$w/javac.log" 2>&1 || { cat "$w/javac.log" >&2; fail "javac: Hello, T2"; }
+  jc -d "$w/plain" test/bytecode/java/Plain.java >> "$w/javac.log" 2>&1 || { cat "$w/javac.log" >&2; fail "javac: Plain"; }
+  arbace_tool test/jvm/bytecode.ae "$w/tree/bytecode-check" "$w/plain" "$jdk" || fail "test/jvm/bytecode.ae"
+  # the samples (bin/javac-vendor's compile_both, javac on Arbace's side)
+  for c in java module; do
+    mkdir -p "$w/tree/javac-samples-$c"
+    (cd "$root/test/repr/java/$c" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort) > "$w/samples-$c.list"
+    (cd "$root/test/repr/java/$c" && jc -Xmaxerrs 100000 -g:none -nowarn -XDsuppressNotes -proc:none -implicit:none \
+       -d "$w/tree/javac-samples-$c" "@$w/samples-$c.list") >> "$w/javac.log" 2>&1 || { tail -20 "$w/javac.log" >&2; fail "javac: test/repr/java/$c"; }
+  done
+  # java-jls (make_jls's)
+  for f in "$root"/test/java/jls/*.java; do
+    n=$(basename "$f" .java)
+    if ! (cd "$root/test/java/jls" && jc "${jls_opts[@]}" -d "$w/tree/java-jls/$n" "$n.java") >> "$w/javac.log" 2>&1; then
+      # a stand-in's javac may lack Java 26's API (JDK 25's lacks String.UNICODE_CASEFOLD_ORDER): its program left, reported
+      [ -n "$javac" ] || { tail -20 "$w/javac.log" >&2; fail "javac: test/java/jls/$n.java"; }
+      rm -rf "$w/tree/java-jls/$n"; echo "repr-jvm pack make: java-jls/$n left: the stand-in javac refused it"
+    fi
+  done
+  st=0
+  for c in "${pack_corpora[@]}"; do
+    n=$(find "$w/tree/$c" -name '*.class' | wc -l); s=$(pack_corpus_state "$c" "$w/tree/$c")
+    echo "repr-jvm pack make: $c: $n class files, $s"
+    case $s in
+      pinned*|"the digest") ;;
+      "not the digest"*) if [ -n "$accept" ]; then
+                           echo "repr-jvm pack make: --accept: test/jvm/corpora.edn's $c becomes :count $n :digest \"$(classes_sha "$w/tree/$c")\" (its records re-recorded: roundtrip, symbolic, checks --corpora)"
+                         elif [ -z "$javac" ]; then st=1; fi ;;
+      *) [ -n "$javac" ] || st=1 ;;
+    esac
+  done
+  [ $st = 0 ] || fail "a corpus is not its pin or digest (nothing written): javac on Arbace's class files must be the corpora's; --accept takes a corpus whose sources moved since its digest (test/jvm/corpora.edn's :digest and :count then updated by hand, its records re-recorded), never bytecode-check's pin"
+  (cd "$w/tree" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | xargs -d '\n' sha256sum) > "$w/essential.members"
+  [ "$(grep -vc '\.class$' "$w/essential.members")" = 0 ] || fail "a member is not a class file"
+  find "$w/tree" -type d -exec chmod 0755 {} + && find "$w/tree" -type f -exec chmod 0644 {} +
+  (cd "$w/tree" && LC_ALL=C tar --sort=name --format=posix --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime \
+     --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - "${pack_corpora[@]}") | xz -9e -T1 -c > "$w/essential.tar.xz"
+  printf '%s  essential.tar.xz\n' "$(sha256sum < "$w/essential.tar.xz" | cut -c1-64)" > "$w/essential.sha256"
+  cp "$w/essential.tar.xz" "$w/essential.sha256" "$w/essential.members" "$out/"
+  echo "repr-jvm pack make: $(grep -c . "$w/essential.members") members, $(stat -c %s "$w/essential.tar.xz") bytes xz, $(cut -c1-64 "$w/essential.sha256") into ${out#$root/}${javac:+ (stand-in: $javac)}"
 }
 
 # run_level LEVEL [--record] [--jobs N] [CORPUS...]: LEVEL roundtrip (test/jvm/roundtrip.ae, judge.ae), symbolic
@@ -227,7 +399,7 @@ run_level() {
       [ ${#ids[@]} -gt 0 ] && fail "$id is not on this host ($(state "$id" "$kind" "$arg" "$pin"))"
       echo "repr-jvm $level: $id absent, left"; continue
     fi
-    case $(state "$id" "$kind" "$arg" "$pin") in pinned*|"the digest") ;; *) fail "$id is not its pin or digest (bin/repr-jvm corpus check $id)" ;; esac
+    case $(state "$id" "$kind" "$arg" "$pin") in pinned*|"the digest"|"the named pack's"*) ;; *) fail "$id is not its pin or digest (bin/repr-jvm corpus check $id)" ;; esac
     list "$id" "$kind" "$arg" > "$w/$id.list"
     cat "$w/$id.list" >> "$w/all.list"
     head -5 "$w/$id.list" >> "$w/controls.list"
@@ -240,7 +412,7 @@ run_level() {
     [ -s "$i" ] || continue
     arbace_tool $script "$i" "$i.out" > "$i.log" 2>&1 & pids+=($!)
   done
-  arbace_tool $script control "$w/controls.list" "$w/controls.tsv" > "$w/controls.log" 2>&1 & pids+=($!)
+  arbace_tool $script control "$w/controls.list" "$w/controls.tsv" "$w/all.list" > "$w/controls.log" 2>&1 & pids+=($!)
   for i in "${pids[@]}"; do wait "$i" || st=1; done
   [ $st = 0 ] || { tail -5 "$w"/shard.*.log "$w/controls.log" >&2; fail "a shard failed (logs in ${w#$root/})"; }
   cat "$w"/shard.*.out | LC_ALL=C sort > "$w/results.tsv"
@@ -304,9 +476,20 @@ case ${1:-} in
   check) shift; arbace_tool -m arbace.repr.jvm.checks "$@" ;;
   checks) shift
     if [ "${1:-}" = --corpora ]; then shift; checks_corpora "$@"
-    else [ -d test/bytecode/classes ] || make_bytecode; arbace_tool test/jvm/checks.ae "$@"; fi ;;
+    else
+      # the bases: test/bytecode/classes, made (from the pack when it holds them pinned); the pack's in place under
+      # REPR_JVM_FROM_PACK (the default), else a named pack's (a stand-in's) when test/bytecode/classes is absent
+      if { from_pack || { [ ! -d test/bytecode/classes ] && pack_named; }; } && b=$(pack_corpus bytecode-check); then export REPR_JVM_BYTECODE_CLASSES=$b
+      else [ -d test/bytecode/classes ] || make_bytecode; fi
+      arbace_tool test/jvm/checks.ae "$@"; fi ;;
   checks-oracle) shift; checks_oracle "$@" ;;
   unit) arbace_tool test/jvm/unit.ae ;;
+  pack)
+    case ${2:-} in
+      make) shift 2; pack_make "$@" ;;
+      check) pack_check ;;
+      *) fail "pack make [--javac CMD] [--out DIR]|check" ;;
+    esac ;;
   corpus)
     case ${2:-} in
       list) corpus_list ;;

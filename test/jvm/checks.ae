@@ -24,9 +24,12 @@
             [arbace.set :as set]
             [arbace.string :as str]))
 
+(load-file (str (System/getProperty "user.dir") "/test/jvm/controls.ae"))
+
 (def records "test/jvm/checks-results.edn")
 (def classes-file "test/jvm/divergences-checks.edn")
-(def classes-dir "test/bytecode/classes")
+;; REPR_JVM_BYTECODE_CLASSES: another directory of the 24 (bin/repr-jvm checks gives a named pack's, a stand-in's, queue 640)
+(def classes-dir (or (System/getenv "REPR_JVM_BYTECODE_CLASSES") "test/bytecode/classes"))
 
 (defn- read-bytes ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
 
@@ -181,6 +184,27 @@
     (println (format "repr-jvm checks: the judge: %d own (1 a case), %d by HotSpot's record (0.5 a case): %.4f"
                      n-own n-rec (double (/ (+ n-own (* 0.5 n-rec)) (max 1 (+ n-own n-rec))))))
     (doseq [np (:non-pass e) :when (not (classed? cls np))] (fail "unclassed non-pass:" (pr-str np)))
+    ;; the listed controls (DECISION 639-2 (a), queue 640): test/jvm/controls-checks.edn's of this check, each with its line
+    (let [own-by (into {} (map (juxt :name identity) own))
+          bases (into {} base-files)
+          line (fn [subject v k]
+                 (str subject ": " (:verdict v) (when-let [x (:check v)] (str " " (name x))) ", " (name (:class k)) " states " (:verdict k)
+                      (when (seq (:checks k)) (str " " (str/join "," (sort (map name (:checks k))))))))
+          rows (for [x (jvm.controls/read-list "test/jvm/controls-checks.edn")
+                     :let [k (some-> (:class x) mu/by-class) s (:subject x)
+                           v (case (:kind x)
+                               (:base-against-class :base-ok) (when-let [b (bases s)] (c/check b (if (= :base-ok (:kind x)) :link :load) (base-names s)))
+                               (:mutant-against-class :mutant-own) (:v (own-by s))
+                               nil)]
+                     :when v]
+                 (case (:kind x)
+                   :base-ok [(:id x) (if (= "ok" (:verdict v)) "pass" "fail") (str s " at :link: " (:verdict v))]
+                   :mutant-own (let [k (mu/by-class (keyword (first (str/split s #"/"))))]
+                                 [(:id x) (if (own-pass? k v) "pass" "fail") (line s v k)])
+                   [(:id x) (if (own-pass? k v) "pass" "fail") (line s v k)]))]
+      (doseq [m (:failures (jvm.controls/judge-listed "test/jvm/controls-checks.edn" rows "repr-jvm checks"
+                                                      #(#{:base-against-class :base-ok :mutant-against-class :mutant-own} (:kind %))))]
+        (fail m)))
     ;; the negative controls
     (let [ks (mapv :class mu/classes)
           next-class (fn [k] (let [i (.indexOf ^java.util.List ks k)
