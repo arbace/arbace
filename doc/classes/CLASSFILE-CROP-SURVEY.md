@@ -1843,6 +1843,24 @@ next record, `:frozen-core`'s stated cause, memory, not the one found):
   finds); java.xml stays in javac's tool world (java-design-1123), and it is not among the nine jdk26slim modules the crop
   supports (the user, 2026-12-08).
 
+## As built: jv-eval-gaps-1210, RT.load's class step and its recorded deviation (2026-12-10, branch `jv-eval-gaps-1210`)
+
+`916b9a054` gives RT.load a first step, `RT/initClassOwn` (`arbace/lang/RT.ae`): when `Compiler/LOADER` is bound to a class loader
+other than the executable's own and `SCRIPTBASE__init` is a class that loader defines itself, that class is initialized through it
+under the bindings the JVM's RT.load pushes, before any source (frozen/arbace.pprint's seven `(load ...)` files, also
+arbace.instant's `instant_timestamp` and arbace.reflect; `4abf758c3`, `d3220ae13` the branch's other two cases). **The deviation,
+accepted (the user's ruling, 2026-12-10: RT.load's tie):** on the JVM (Clojure's `RT.load` on HotSpot, the frozen tree's
+`clojure/lang/RT.java` lines 424-454) a file's `__init` class and its source are both looked up through `baseLoader()` and the class
+is taken only when it is strictly newer, `lastModified(classURL) > lastModified(cljURL)`: on a tie, or with an older class, the
+source is loaded. Arbace compares no times: the bound loader's own class always comes first, a tie included. The reason: the two
+candidates come from different places, the class from the user loader's program (the frozen jar's class files, b2j's) and the
+source from the executable's embedded runtime, which has no modification time and is not that program's source at all; the JVM's
+rule only ever weighs a class and a source of the same program, and with the jar alone (its classes compiled from its own sources)
+it takes the classes, so taking the loader's class is what the JVM does for every case the corpus holds. Where it could differ,
+a user loader that ships an `__init` class older than a source of the same name on its own class path, the JVM would load that
+source; Arbace loads the class. Unbound, bound to the application loader, or a loader that only delegates the class: RT.load goes
+on as before (embedded source, then `RT/initClassLoaded` where no source is found).
+
 ## As built: JVS13 (a), the mutants reviewed against the JVMS (2026-12-10, branch `jvs13-1210`)
 
 The user's ruling of 2026-12-10 on JVS13: (a), review bytecode-check's 900 mutants against the JVMS. On branch `jvs13-1210` from
