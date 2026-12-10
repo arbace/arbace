@@ -42,6 +42,7 @@ grep -q '^gate_rest_key() {' "$d/fns.bash" && grep -q '^arbace_embedded_sources(
 
 excluded="bin/lib/ci/check bin/lib/oi/suite.bash bin/lib/repr-cpp/roundtrip bin/lib/crops/c2j-check bin/lib/hsi/check bin/lib/si/x bin/lib/pyi/x
 bin/lib/crops/apk-pin.bash bin/lib/repr-python/python-pin.bash bin/lib/repr-scheme/chez-pin.bash bin/lib/repr-llvm/llvm-pin.bash
+bin/lib/repr-scheme/chibi-pin.bash bin/lib/rv64i-torture/riscv-gcc-pin.bash
 go/arbace/hs.ae go/arbace/hs/machine.ae go/arbace/oicapi.ae go/arbace/oicapi/x.ae go/arbace/expat.ae go/arbace/pyexpat/x.ae go/arbace/pysqlite3/x.ae go/arbace/pyssl.ae
 jdk/ocaml/ocaml/rt.ae jdk/ocaml/ocaml/rt/NInt.ae
 arbace/repr/cpp/ncheck.ae arbace/repr/cpp/tcheck.ae arbace/repr/llvm/mutate.ae arbace/repr/llvm/expect.ae arbace/rust.ae arbace/rust/x.ae arbace/llvm/run.ae

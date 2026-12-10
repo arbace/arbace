@@ -188,6 +188,28 @@ OCaml's tree needs only the host's `gcc` and `as` (`ocamlopt` links through them
 `apk del ocaml5-compiler-libs ocaml5` on both hosts (2026-12-10; `ocaml5-runtime` went with them, 5.5.2-r0), and `apk add patch` (GNU patch,
 `bin/javad`'s, implied by alpine-sdk, named so it stays): this host's line held 73 then (world 98 entries, the 632 installed), the Mac VM's 66.
 
+Chibi-Scheme 0.12.0 and the bare-metal RISC-V GCC 16.2.0 with newlib are pinned the same way (the user's ruling of 2026-12-10: every oracle
+toolchain pinned, since `apk upgrade` moves an oracle off the version the records name without a word). `tools/schemedump/chibi-apks.sha256`
+holds chibi-scheme 0.12-r0, `tools/riscv/gcc-apks.sha256` gcc-riscv-none-elf 16.2.0-r0, binutils-riscv-none-elf 2.45.1-r0 and
+newlib-riscv-none-elf 4.6.0.20260123-r0, each for x86_64 and aarch64 (all exist for both; fetched from dl-cdn on 2026-12-10, signatures by
+`apk verify`, aarch64's with `--keys-dir /usr/share/apk/keys/aarch64`; the aarch64 trees are pinned, not extracted or run here), fetched once
+into `.tmp/pinned-apks` (`bin/repr-scheme chibi fetch`, `bin/rv64i-torture gcc fetch`) and extracted, never installed, into
+`.tmp/chibi-0.12/root` and `.tmp/riscv-none-elf-gcc-16.2.0/root` (`take`). Chibi has an absolute RUNPATH (`/usr/lib`) and module path
+(`/usr/share/chibi:/usr/lib/chibi`), so `.tmp/chibi-0.12/bin/chibi-scheme` is a wrapper (`LD_LIBRARY_PATH` the tree's libraries,
+`CHIBI_MODULE_PATH` the tree's modules with `CHIBI_IGNORE_SYSTEM_PATH=1`; `bin/lib/repr-scheme/chibi-pin.bash`); its `CHIBI` is what
+`bin/si`, `bin/repr-scheme` and the gate's host `:chibi` run, `:chibi`'s identity (`fa919cb9...`) unchanged (the real executable's bytes,
+`ARBACE_CHIBI_BIN`). The cross GCC needs no wrapper: it finds cc1, libgcc, binutils' `as` and `ld` and newlib's headers and libraries by the
+driver's own location, so `bin/rv64i-torture` puts the tree's `usr/bin` first on PATH and names `ARBACE_RISCV_GCC` for its gcc16
+(`bin/lib/rv64i-torture/riscv-gcc-pin.bash`). Proofs: `strace` of `bin/si r7rs --chibi` and of a cross compile and link reads nothing from
+`/usr/lib/chibi`, `/usr/share/chibi`, `/usr/riscv-none-elf` or `/usr/lib/gcc/riscv-none-elf`; the same two runs in a private `unshare -m`
+namespace with those, `/usr/bin/chibi-scheme` and `/usr/bin/riscv-none-elf-*` bind-mounted over by empty ones give the same results
+(`make --only-rtlib gcc16` rebuilds `gcc16-rtlib.tar.xz` byte for byte). What stays the system's: chibi's libc (musl), the cross GCC's
+gmp, isl, mpc, mpfr, zlib, libstdc++, libgcc_s and zstd (shared libraries, and `gcc-riscv-none-elf` depends on the `gcc` package). So the
+host's `chibi-scheme`, `gcc-cross-embedded` (a meta package: it names all eleven cross compilers, xtensa, i386, x86_64, arm, msp430, or1k,
+aarch64 and riscv, with their binutils and newlib; Arbace uses only riscv) and `newlib` (empty; names the same) follow `apk upgrade` or go:
+`apk del chibi-scheme gcc-cross-embedded newlib` removes 36 packages, about 1.4 GB (`apk del --simulate` of it, 2026-12-10), and the lists
+above lose `chibi-scheme`, `gcc-cross-embedded` and `newlib` when the user does it.
+
 LLVM, Clang and lld are the third oracle at its pin (the user's ruling of 2026-12-10: the host's llvm23, clang23 and lld23 moved to
 23.1.6 and 23.1.7 by `apk upgrade`, while the crops' tarballs, records and corpora name llvm-project 23.1.5, and `bin/repr-llvm pins
 check` and `bin/repr-cpp host check` failed on the newer ones): the ten apks of 23.1.5-r0 for each architecture (llvm23, llvm23-libs,
