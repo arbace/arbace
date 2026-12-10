@@ -97,6 +97,8 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_path # the user, 2026-12-10: LLVM, Clang and lld 23.1.5 at their pin (the tree bin/repr-llvm llvm take extracts, else the host's when at the pin)
+. "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_path # and g++ 15.2.0 (bin/repr-c gcc take's tree, also clang's sysroot; else the host's): the paths it prints read as the host's by gcc_pin_unroot
 . "$root/test/oracle-records/oracle.bash"
 . "$root/test/oracle-records/cpp.bash"
 
@@ -134,7 +136,7 @@ host_record() {
     for s in $STDS; do
       { LC_ALL=C $cxx -std=$s -dM -E "$e" | LC_ALL=C sort; date_macros $cxx; } > "$host_dir/predefined/$who/$s.h" 2>"$TMPDIR/repr-cpp-err.txt" || { echo "host record: $cxx rejects -std=$s" >&2; rm -f "$host_dir/predefined/$who/$s.h"; }
     done
-    echo | $cxx -std=c++23 -E -v -x c++ - 2>&1 >"$TMPDIR/repr-cpp-v.out" | sed -n '/#include <...> search starts here:/,/End of search list/p' | sed '1d;$d; s/^ //' > "$host_dir/search-$who.txt"
+    echo | $cxx -std=c++23 -E -v -x c++ - 2>&1 >"$TMPDIR/repr-cpp-v.out" | sed -n '/#include <...> search starts here:/,/End of search list/p' | sed '1d;$d; s/^ //' | sed "s|^${ARBACE_LLVM_ROOT:-/nonexistent}/|/|" | gcc_pin_unroot > "$host_dir/search-$who.txt"
   done
   # __has_* answers of both compilers at -std=gnu++23, one line a question: OPERATOR NAME GXX CLANG
   {
@@ -145,7 +147,7 @@ host_record() {
   sizes > "$host_dir/sizes.tsv"
   # libstdc++'s headers (the two compilers' common library), the digests the token check will read
   local inc=/usr/include/c++/15.2.0
-  ( cd / && find usr/include/c++/15.2.0 -type f | LC_ALL=C sort | xargs sha256sum ) | sed 's|  usr/|  /usr/|' > "$host_dir/headers.sha256"
+  ( cd "${ARBACE_GCC_ROOT:-/}" && find usr/include/c++/15.2.0 -type f | LC_ALL=C sort | xargs sha256sum ) | sed 's|  usr/|  /usr/|' > "$host_dir/headers.sha256"
   cat > "$host_dir/host.edn" <<EOF
 ;; The reference's and the oracle's answers repr/cpp's preprocessor reads with (doc/cpp/SPEC.md §10; doc/cpp/CPP-SURVEY.md,
 ;; "As built: CX1"), recorded by bin/repr-cpp host record: predefined/{gxx,clang}/STD.h (CXX -std=STD -dM -E on an empty
@@ -156,8 +158,8 @@ host_record() {
 {:gxx "$(g++ --version | head -1)"
  :clang "$(clang++ --version | head -1)"
  :libstdc++ "$inc"
- :clang-include "$(clang++ -print-resource-dir)/include"
- :gcc-include "$(g++ -print-file-name=include)"
+ :clang-include "$(clang++ -print-resource-dir | sed "s|^${ARBACE_LLVM_ROOT:-/nonexistent}/|/|")/include"
+ :gcc-include "$(g++ -print-file-name=include | gcc_pin_unroot)"
  :epoch $EPOCH
  :source-date "2026-10-28 00:00:00 UTC"
  :stds [$(for s in $STDS; do printf '"%s" ' $s; done)]
@@ -223,10 +225,10 @@ host_check() {
       { LC_ALL=C $cxx -std=$s -dM -E "$e" | LC_ALL=C sort; date_macros $cxx; } > "$tmp"
       cmp -s "$tmp" "$f" || { echo "host check: $who -std=$s predefined macros differ"; bad=1; }
     done
-    echo | $cxx -std=c++23 -E -v -x c++ - 2>&1 >"$TMPDIR/repr-cpp-v.out" | sed -n '/#include <...> search starts here:/,/End of search list/p' | sed '1d;$d; s/^ //' | cmp -s - "$host_dir/search-$who.txt" || { echo "host check: $who's search list differs"; bad=1; }
+    echo | $cxx -std=c++23 -E -v -x c++ - 2>&1 >"$TMPDIR/repr-cpp-v.out" | sed -n '/#include <...> search starts here:/,/End of search list/p' | sed '1d;$d; s/^ //' | sed "s|^${ARBACE_LLVM_ROOT:-/nonexistent}/|/|" | gcc_pin_unroot | cmp -s - "$host_dir/search-$who.txt" || { echo "host check: $who's search list differs"; bad=1; }
   done
   sizes | cmp -s - "$host_dir/sizes.tsv" || { echo "host check: sizes differ"; bad=1; }
-  ( cd / && sha256sum --quiet -c "$host_dir/headers.sha256" ) || bad=1
+  gcc_pin_headers "$host_dir/headers.sha256" | sha256sum --quiet -c - || bad=1
   [ $bad = 0 ] && echo "host check: the recorded answers stand"
   return $bad
 }
@@ -352,12 +354,12 @@ case ${1:-} in
             tree) cpp_target_tree ;;
             answers) d=$(cpp_target_tree) && cat "$d/answers.tsv" ;;
             oracle) d=$(cpp_target_tree) || exit 1
-                    arbace_tool -p "$root/test" -m cpp.target oracle "$d/usr/include/c++/15.2.0" "${3:-/usr/include/c++/15.2.0}"; a=$?
+                    arbace_tool -p "$root/test" -m cpp.target oracle "$d/usr/include/c++/15.2.0" "${3:-${ARBACE_GCC_ROOT:-}/usr/include/c++/15.2.0}"; a=$?
                     g=/usr/lib/gcc/x86_64-alpine-linux-musl/15.2.0/include
-                    arbace_tool -p "$root/test" -m cpp.target oracle "$d$g" "${4:-$g}"; b=$?
+                    arbace_tool -p "$root/test" -m cpp.target oracle "$d$g" "${4:-${ARBACE_GCC_ROOT:-}$g}"; b=$?
                     # P20 (b): clang's resource directory, its TableGen products exempt (cpp/target/clang.edn's :not-made)
                     r=/usr/lib/llvm23/lib/clang/23/include
-                    arbace_tool -p "$root/test" -m cpp.target oracle-resource "$d$r" "${5:-$r}"; c=$?
+                    arbace_tool -p "$root/test" -m cpp.target oracle-resource "$d$r" "${5:-${ARBACE_LLVM_ROOT:-}$r}"; c=$?
                     [ $a = 0 ] && [ $b = 0 ] && [ $c = 0 ] ;;
             gen|verify) arbace_tool -p "$root/test" -m cpp.predef "$2" "$root/cpp/target" ;;
             builtins) # CX12, CP270 (a): clang's identifier table (its builtins and keywords) from the pinned tarball's files

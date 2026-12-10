@@ -93,15 +93,17 @@ gate_env() {
 }
 
 gate_gcc_id() {  # the :gcc host's identity: gcc's --version line, its driver's, cc1's and the C checks' headers' SHA-256; none without gcc
-  local g c
-  g=$(command -v gcc) || { echo none; return; }
-  g=$(readlink -f "$g"); c=$(readlink -f "$(gcc -print-prog-name=cc1 2>"$TMPDIR/gate-gcc.err")" 2>"$TMPDIR/gate-gcc.err")
-  { gcc --version 2>"$TMPDIR/gate-gcc.err" | head -1
+  # the user's ruling of 2026-12-10: the gcc at its pin (bin/gate's gcc_pin_env, bin/lib/repr-c/gcc-pin.bash: ARBACE_GCC the tree's wrapper,
+  # ARBACE_GCC_BIN its driver, the headers by their recorded paths under ARBACE_GCC_ROOT; else the host's), the same bytes and lines
+  local g c x=${ARBACE_GCC:-gcc}
+  g=$(command -v "${ARBACE_GCC_BIN:-gcc}") && command -v "$x" > "$TMPDIR/gate-gcc.which" || { echo none; return; }
+  g=$(readlink -f "$g"); c=$(readlink -f "$("$x" -print-prog-name=cc1 2>"$TMPDIR/gate-gcc.err")" 2>"$TMPDIR/gate-gcc.err")
+  { "$x" --version 2>"$TMPDIR/gate-gcc.err" | head -1
     sha256sum < "$g" | cut -c1-64
     if [ -f "$c" ]; then sha256sum < "$c" | cut -c1-64; else echo "no cc1"; fi
     # the headers C's checks read through it (test/c/host/headers.sha256's paths: gcc's include directory, musl's /usr/include), their bytes now
     awk '{print $2}' "$root/test/c/host/headers.sha256" 2>"$TMPDIR/gate-gcc.err" | while read -r h; do
-      if [ -f "$h" ]; then sha256sum "$h"; else echo "missing $h"; fi; done; } | sha256sum | cut -c1-64
+      if [ -f "${ARBACE_GCC_ROOT:-}$h" ]; then printf '%s  %s\n' "$(sha256sum < "${ARBACE_GCC_ROOT:-}$h" | cut -c1-64)" "$h"; else echo "missing $h"; fi; done; } | sha256sum | cut -c1-64
 }
 plan_inputs() {  # plan_inputs DIR: DIR/files.sha256, DIR/hosts.edn and DIR/ancestors.txt
   local d=$1 jdk rel

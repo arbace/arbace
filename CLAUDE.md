@@ -207,7 +207,11 @@ Prior art:
   and `__has_` answers made by `test/c/target.ae` from `abi.edn` and `dialect.edn`, `bin/repr-c target gen|verify|oracle`),
   with musl 1.2.6's headers from its tarball, assembled into a sysroot by `bin/lib/repr-c/sysroot.bash` (`ARBACE_C_SYSROOT`,
   read by repr/c's preprocessor and tools/ccdump); the default (`ARBACE_C_TARGET=gcc`: gcc's recorded `test/c/host/` and the
-  host's headers, the oracle tier's). C's checks judge each test by its own verdict (the user, 2026-11-07; `test/c/selfref.ae`,
+  host's headers, the oracle tier's; since the user's ruling of 2026-12-10 gcc and g++ 15.2.0 at their pin, never installed:
+  `tools/gcc/gcc-apks.sha256`'s apks extracted into the main checkout's `.tmp/gcc-15.2.0/root`, `bin/repr-c gcc fetch|take|which`,
+  `bin/lib/repr-c/gcc-pin.bash`, the wrappers' `--sysroot` the tree, first on the C and C++ scripts' PATH and named by `ARBACE_GCC`
+  and `ARBACE_GXX` for the hosts `:gcc` and `:cxx`, the pinned clang's sysroot too; the system gcc builds everything else). C's
+  checks judge each test by its own verdict (the user, 2026-11-07; `test/c/selfref.ae`,
   `bin/ci selfref`; `ARBACE_C_JUDGE=gcc`: gcc's runs and records, by hand); no C step runs gcc.
 - `jvm/alliin/`: alliin's decompiler (github.com/arbace/alliin at `6b82f937`, a Vineflower 1.12.0 derivative, inferred:
   `.class` to `.java` and to `.clj` at a self-decompilation fixpoint; doc/classes/CLASSFILE-CROP-SURVEY.md, JVS4 (a)), harvested
@@ -410,6 +414,16 @@ Prior art:
     Since queue 637 Chez 10.3.0 is at its pin, never installed: `tools/schemedump/chez-apks.sha256`'s apk extracted into the main
     checkout's `.tmp/chez-10.3.0/root` (`bin/repr-scheme chez fetch|take|which`, `bin/lib/repr-scheme/chez-pin.bash`), the `CHEZ`
     the scripts run and the host `:chez` names, its boot files the tree's; a chez of another version that host absent.
+    Since the user's ruling of 2026-12-10 LLVM, Clang and lld 23.1.5 are at their pin too, never installed: `tools/llvm/llvm-apks.sha256`'s
+    nine apks extracted into the main checkout's `.tmp/llvm-23.1.5/root` with a wrapper a command (`bin/repr-llvm llvm fetch|take|which`,
+    `bin/lib/repr-llvm/llvm-pin.bash`; the tree's libraries by `LD_LIBRARY_PATH`, clang's configuration directory the tree's), the
+    `REPR_LLVM_BIN`, `REPR_ASM_MC`, `REPR_ASM_TBLGEN`, `ARBACE_CLANGXX` and `ARBACE_LLD` the scripts run and the hosts `:llvm`, `:cxx`
+    and `:llvm-mc` name, `clang`, `clang++` and `ld.lld` first on the scripts' PATH; the host's llvm23, clang23 and lld23 follow edge.
+    Since the user's ruling of 2026-12-10 Chibi-Scheme 0.12.0 and the bare-metal RISC-V GCC 16.2.0 with newlib are at their pin too, never installed:
+    `tools/schemedump/chibi-apks.sha256`'s apk extracted into the main checkout's `.tmp/chibi-0.12/root` with a wrapper (`bin/repr-scheme chibi
+    fetch|take|which`, `bin/lib/repr-scheme/chibi-pin.bash`), the `CHIBI` the scripts run and the host `:chibi` names (its identity unchanged);
+    `tools/riscv/gcc-apks.sha256`'s three apks into `.tmp/riscv-none-elf-gcc-16.2.0/root`, relocatable, its `usr/bin` first on `bin/rv64i-torture`'s
+    PATH (`bin/rv64i-torture gcc fetch|take|which`, `bin/lib/rv64i-torture/riscv-gcc-pin.bash`, `ARBACE_RISCV_GCC`); the host's follow edge.
     OCaml's since O8: repr/ocaml against the host's OCaml 5.5.0 (the host `:ocaml`: ocamlc, ocamlopt, compiler-libs,
     the oracle `tools/ocdump` built live) and oi's light driver (`go/arbace/oi` built alone by TamaGo's go) against ocamlc's and
     ocamlopt's recorded runs, the corpora fetched by pin into the checkout's `.tmp/repr-ocaml`; `--corpus ID` (`bin/repr-ocaml
