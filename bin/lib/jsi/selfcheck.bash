@@ -6,7 +6,7 @@
 
 selfcheck_main() {
   local record=- mode=check work=$root/.tmp/jsi/selfcheck exe name
-  local cases=(test/js/jsi/values.txt test/js/jsi/realm.txt) controls=test/js/controls-selfcheck.txt
+  local cases=(test/js/jsi/values.txt test/js/jsi/realm.txt test/js/jsi/proxy.txt) controls=test/js/controls-selfcheck.txt
   while [ $# -gt 0 ]; do
     case $1 in
       --record) mode=record ;;
