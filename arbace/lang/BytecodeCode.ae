@@ -96,6 +96,13 @@
   (field ^:public ^char ret)
   (constructor ^:public [this]))
 
+;; a dynamic constant ConstantBootstraps.invoke resolved (queue 641): its value, nil too, or the LinkageError its resolution
+;; threw, which every later ldc throws again (JVMS 5.4.3), kept in the class's resolved entries
+(defclass ^:public ^:final BytecodeCondy
+  (field ^:public value)
+  (field ^:public ^Throwable error)
+  (constructor ^:public [this]))
+
 (defclass ^:public ^:final BytecodeCode
   (field ^:public ^:final ^BytecodeClass bc)
   (field ^:public ^:final ^BytecodeMember mm)
@@ -1312,7 +1319,14 @@
     (let [cf (.-cf bc)
           rs (.-resolved bc)
           c (aget rs i)]
+      (when (instance? BytecodeCondy c)
+        (when (some? (.-error (cast BytecodeCondy c))) (throw (.-error (cast BytecodeCondy c))))
+        (return (.-value (cast BytecodeCondy c))))
       (when (some? c) (return c))
+      (when (and (== (.tag cf i) 17)
+                 (.equals (.handleName this (aget (aget (.-bootstraps cf) (aget (.-ia cf) i)) 0))
+                          "java/lang/invoke/ConstantBootstraps.invoke"))
+        (return (.condyInvoke this i)))
       (let [v (switch (.tag cf i)
                 16 (java.lang.invoke.MethodType/fromMethodDescriptorString
                      (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) i)))) (.-loader bc))
@@ -1341,6 +1355,195 @@
                 (throw (Bytecode/error 10 (java-str "constant " i " of tag " (.tag cf i) " is not in the Go build"))))]
         (when (some? v) (aset rs i v))
         v)))
+
+  ;; ---------------------------------------------------------------------------------------------
+  ;; ConstantBootstraps.invoke (queue 641): a dynamic constant whose bootstrap invokes its first static argument, a method
+  ;; handle, with the others (jdk26u's java/lang/invoke/ConstantBootstraps.java: handle.asType(the type's return) then
+  ;; invokeWithArguments; javac's enum labels of a pattern switch, EnumDesc.of(ClassDesc.of(...), name)). Resolved once
+  ;; (JVMS 5.4.3.6): the static arguments in order, the handle's call, its value converted to the constant's type; what the
+  ;; bootstrap throws its error, an Error as it is, anything else in a BootstrapMethodError (java/lang/invoke/
+  ;; BootstrapMethodInvoker.java), a LinkageError thrown again at every later ldc; when two threads resolve it at once the
+  ;; first to finish gives every one its value
+
+  (method ^:private condyInvoke [this ^int i]
+    (let [cf (.-cf bc)
+          rs (.-resolved bc)
+          r (BytecodeCondy.)]
+      (try
+        (set! (.-value r) (.condyCall this (aget (.-bootstraps cf) (aget (.-ia cf) i)) (.natDesc cf (aget (.-ib cf) i))))
+        (catch Throwable t
+          (if (instance? Error t)
+              (set! (.-error r) t)
+              (set! (.-error r) (.initCause (Bytecode/error 10 "bootstrap method initialization exception") t)))))
+      ;; an Error that is no LinkageError (OutOfMemoryError, a handle's AssertionError) is not the constant's: thrown, not kept
+      (when (and (some? (.-error r)) (not (instance? LinkageError (.-error r)))) (throw (.-error r)))
+      (let [d (cast BytecodeCondy (locking Bytecode/LOCK
+                                    (let [c (aget rs i)]
+                                      (if (instance? BytecodeCondy c) c (do (aset rs i r) r)))))]
+        (when (some? (.-error d)) (throw (.-error d)))
+        (.-value d))))
+
+  ;; the bootstrap's call: the handle (static argument 1) resolved as its kind's instruction resolves its reference (JVMS
+  ;; 5.4.3.5), the other static arguments resolved, converted to its parameters as invokeWithArguments converts an Object
+  ;; (a variable arity method's trailing ones collected), the call (callHandle), its value converted to desc's type
+  (method ^:private condyCall [this ^int/1 e ^String desc]
+    (let [cf (.-cf bc)
+          n (unchecked-dec-int (alength e))]
+      (when (< n 1)
+        (throw (java.lang.invoke.WrongMethodTypeException.
+                 "cannot convert MethodHandle(Lookup,String,Class,MethodHandle,Object[])Object to (Lookup,String,Class)Object")))
+      (when (not (== (.tag cf (aget e 1)) 15))
+        (let [a (.bsmArg this (aget e 1))]
+          (throw (ClassCastException. (java-str "Cannot cast " (if (nil? a) "null" (.getName (.getClass a))) " to java.lang.invoke.MethodHandle")))))
+      (let [mh (aget e 1)
+            kind (aget (.-ia cf) mh)
+            ref (aget (.-ib cf) mh)]
+        (when (or (< kind 5) (> kind 9))
+          (throw (Bytecode/error 2 (java-str "ConstantBootstraps.invoke of a method handle of kind " kind
+                                             " (a field's) is not in the Go build (queue 641)"))))
+        (let [mr (.resolveMethod this ref (switch kind 5 182 6 184 7 183 8 183 185))
+              ;; the static arguments after the handle, in order (a MethodType a MethodType, a method handle not in the Go build)
+              args (new Object/1 (unchecked-dec-int n))
+              _ (loop [^int j 2]
+                  (when (< j (alength e))
+                    (aset args (unchecked-subtract-int j 2)
+                          (switch (.tag cf (aget e j))
+                            16 (java.lang.invoke.MethodType/fromMethodDescriptorString
+                                 (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e j))))) (.-loader bc))
+                            15 (throw (Bytecode/error 2 "ConstantBootstraps.invoke of a method handle argument is not in the Go build (queue 641)"))
+                            (.bsmArg this (aget e j))))
+                    (recur (unchecked-inc-int j))))
+              ps (Bytecode/params (.-desc mr))
+              recv (and (not (== kind 6)) (not (== kind 8)))
+              ;; the handle's parameter descriptors: the receiver's class first for a virtual, interface or special one
+              hp (new String/1 (unchecked-add-int (alength ps) (if recv 1 0)))
+              _ (when recv (aset hp 0 (java-str "L" (.replace (.getName (.-c mr)) \. \/) ";")))
+              _ (loop [^int j 0]
+                  (when (< j (alength ps))
+                    (aset hp (unchecked-add-int j (if recv 1 0)) (aget ps j))
+                    (recur (unchecked-inc-int j))))
+              hr (if (== kind 8) (java-str "L" (.replace (.getName (.-c mr)) \. \/) ";") (Bytecode/ret (.-desc mr)))
+              varargs (cond
+                        (some? (.-m mr)) (not (== 0 (bit-and-int (.-flags (.-m mr)) 0x0080)))
+                        (some? (.-rm mr)) (.isVarArgs (.-rm mr))
+                        (some? (.-rc mr)) (.isVarArgs (.-rc mr))
+                        :else false)
+              np (alength hp)
+              na (alength args)
+              lp (if (> np 0) (aget hp (unchecked-dec-int np)) nil)
+              ;; invokeWithArguments' arity: the handle's, or a variable arity one's trailing arguments as its array (the
+              ;; array itself when the count is the handle's and the last argument is one)
+              collect (and varargs (some? lp) (.startsWith lp "[")
+                           (or (not (== na np))
+                               (let [x (aget args (unchecked-dec-int na))]
+                                 (and (some? x) (not (.isInstance (.condyClass this lp) x))))))
+              _ (when (if collect (< na (unchecked-dec-int np)) (not (== na np)))
+                  (throw (java.lang.invoke.WrongMethodTypeException.
+                           (java-str "cannot convert " (BytecodeCode/handleType hp hr) " to " (BytecodeCode/genericType na)))))
+              all (new Object/1 np)]
+          (loop [^int j 0]
+            (when (< j (if collect (unchecked-dec-int np) np))
+              (aset all j (.condyArg this (aget hp j) (aget args j)))
+              (recur (unchecked-inc-int j))))
+          (when collect
+            (let [ed (.substring lp 1)
+                  m (unchecked-subtract-int na (unchecked-dec-int np))
+                  arr (java.lang.reflect.Array/newInstance (.condyClass this ed) m)]
+              (loop [^int j 0]
+                (when (< j m)
+                  (java.lang.reflect.Array/set arr j (.condyArg this ed (aget args (unchecked-add-int (unchecked-dec-int np) j))))
+                  (recur (unchecked-inc-int j))))
+              (aset all (unchecked-dec-int np) arr)))
+          ;; a static method's or a constructor's class initialized first (JVMS 5.5: invoking a REF_invokeStatic or
+          ;; REF_newInvokeSpecial handle)
+          (when (and (or (== kind 6) (== kind 8)) (some? (.-m mr))) (.init (.-k (.-m mr))))
+          (let [v (BytecodeCode/callHandle kind mr all)]
+            ;; the value as the constant's type (asType of the handle's return): void a null or a zero
+            (if (.equals hr "V")
+                (if (== (Bytecode/tc desc) \L) nil (.condyArg this desc (Integer/valueOf 0)))
+                (.condyArg this desc v)))))))
+
+  ;; value v as descriptor d (MethodHandle.asType's conversion of an Object, strict): a reference cast (ClassCastException), a
+  ;; primitive unboxed from a wrapper that widens to it (NullPointerException for null, else ClassCastException), as an
+  ;; object of d's wrapper
+  (method ^:private condyArg [this ^String d v]
+    (let [t (Bytecode/tc d)]
+      (if (== t \L)
+          (let [c (.condyClass this d)]
+            (when (and (some? v) (not (.isInstance c v)))
+              (throw (ClassCastException. (java-str "Cannot cast " (.getName (.getClass v)) " to " (.getName c)))))
+            v)
+          (BytecodeCode/widenTo (.charAt d 0) v))))
+
+  ;; the Class of field descriptor d (any: a primitive, a class, an array), its classes through the class's loader;
+  ;; NoClassDefFoundError when absent (the handle's type resolved, JVMS 5.4.3.5)
+  (method ^:private condyClass ^Class [this ^String d]
+    (switch (.charAt d 0)
+      \S Short/TYPE
+      \C Character/TYPE
+      \[ (let [e (.condyClass this (.substring d 1))]
+           (.getClass (java.lang.reflect.Array/newInstance e 0)))
+      (let [c (Bytecode/descClass (.-loader bc) d)]
+        (when (nil? c) (throw (Bytecode/error 1 (.substring d 1 (unchecked-dec-int (.length d))))))
+        c)))
+
+  (method ^:private ^:static widenTo [^char t v]
+    (when (nil? v) (throw (NullPointerException.)))
+    (let [w (cond (instance? Integer v) \I (instance? Long v) \J (instance? Float v) \F (instance? Double v) \D
+                  (instance? Short v) \S (instance? Byte v) \B (instance? Character v) \C (instance? Boolean v) \Z
+                  :else \L)
+          ;; neither a Number nor a Boolean nor a Character: checkcast's ClassCastException (ValueConversions.
+          ;; primitiveConversion's (Number) x)
+          _ (when (and (== w \L) (not (instance? Number v))) (.intValue (cast Number v)))
+          ok (or (== w t)
+                 (switch w
+                   \B (or (== t \S) (== t \I) (== t \J) (== t \F) (== t \D))
+                   (\S \C) (or (== t \I) (== t \J) (== t \F) (== t \D))
+                   \I (or (== t \J) (== t \F) (== t \D))
+                   \J (or (== t \F) (== t \D))
+                   \F (== t \D)
+                   false))]
+      (when (not ok)
+        (throw (ClassCastException. (java-str "Cannot cast " (.getName (.getClass v)) " to java.lang."
+                                              (switch t \I "Integer" \J "Long" \F "Float" \D "Double" \S "Short" \B "Byte"
+                                                        \C "Character" "Boolean")))))
+      (if (== w t)
+          v
+          (let [x (if (== w \C) (unchecked-long (.charValue (cast Character v))) (.longValue (cast Number v)))]
+            (switch t
+              \S (Short/valueOf (unchecked-short x))
+              \I (Integer/valueOf (unchecked-int x))
+              \J (Long/valueOf x)
+              \F (Float/valueOf (if (== w \C) (unchecked-float x) (.floatValue (cast Number v))))
+              (Double/valueOf (if (== w \C) (unchecked-double x) (.doubleValue (cast Number v)))))))))
+
+  ;; a handle's type as MethodHandle.toString names it ("MethodHandle(int,String)Integer") and invokeWithArguments' generic
+  ;; type of n arguments ("(Object,Object)Object"), for WrongMethodTypeException's message
+  (method ^:private ^:static handleType ^String [^String/1 ps ^String r]
+    (let [sb (StringBuilder. "MethodHandle(")]
+      (loop [^int j 0]
+        (when (< j (alength ps))
+          (when (> j 0) (.append sb ","))
+          (.append sb (BytecodeCode/simpleType (aget ps j)))
+          (recur (unchecked-inc-int j))))
+      (.append sb ")")
+      (.append sb (BytecodeCode/simpleType r))
+      (.toString sb)))
+
+  (method ^:private ^:static simpleType ^String [^String d]
+    (let [n (BytecodeCode/javaType d)
+          i (.lastIndexOf n ".")]
+      (.replace (if (< i 0) n (.substring n (unchecked-inc-int i))) \$ \.)))
+
+  (method ^:private ^:static genericType ^String [^int n]
+    (let [sb (StringBuilder. "(")]
+      (loop [^int j 0]
+        (when (< j n)
+          (when (> j 0) (.append sb ","))
+          (.append sb "Object")
+          (recur (unchecked-inc-int j))))
+      (.append sb ")Object")
+      (.toString sb)))
 
   ;; StringConcatFactory's recipe: \1 an argument, \2 a constant, the rest the text
   (method ^:private ^:static concat ^String [^String recipe ^Object/1 consts ^Object/1 vs ^char/1 pt]
@@ -1424,6 +1627,15 @@
                                                 (instance? Number o) (and (not (instance? Long o)) (not (instance? Float o)) (not (instance? Double o))
                                                                           (== (.intValue (cast Integer l)) (.intValue (cast Number o))))
                                                 :else false)
+                    ;; an enum constant's EnumDesc (javac's pattern switch over a sealed type's enum, a ConstantBootstraps.invoke
+                    ;; condy): jdk26u's SwitchBootstraps.ResolvedEnumLabels, o an Enum of the label's class (by its
+                    ;; descriptor: the world has no Enum$EnumDesc to name) whose constant of the label's name it is
+                    (instance? java.lang.constant.DynamicConstantDesc l)
+                      (let [dl (cast java.lang.constant.DynamicConstantDesc l)]
+                        (and (instance? Enum o)
+                             (.equals (.constantName dl) (.name (cast Enum o)))
+                             (.equals (.descriptorString (.constantType dl))
+                                      (java-str "L" (.replace (.getName (.getDeclaringClass (cast Enum o))) \. \/) ";"))))
                     :else (.equals l o))
                   i
                   (recur (unchecked-inc-int i))))

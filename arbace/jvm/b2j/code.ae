@@ -930,12 +930,114 @@
         (push-result sim (conv call object-desc ret) ret))
       (refuse :indy "the bootstrap method " bsm))))
 
+(declare condy-expr)
+
+(defn- varargs?
+  "Whether method (or constructor) owner.name desc has variable arity: a peer's ACC_VARARGS, the world's isVarArgs."
+  [^String owner ^String name ^String desc]
+  (if-let [c (peer owner)]
+    (boolean (some (fn [[_ m]] (and (= name (:name m)) (= desc (:desc m)) (pos? (bit-and (long (:access m)) 0x0080))))
+                   (sym-items c (quote methods))))
+    (let [w (world-class owner)
+          ps (first (t/method-desc desc))]
+      (boolean
+        (when (class? w)
+          (if (= name "<init>")
+            (some #(and (= ps (params-of %)) (.isVarArgs ^java.lang.reflect.Constructor %)) (.getDeclaredConstructors ^Class w))
+            (some #(and (= name (.getName ^java.lang.reflect.Method %)) (= ps (params-of %)) (.isVarArgs ^java.lang.reflect.Method %))
+                  (concat (try (.getMethods ^Class w) (catch Throwable _ nil))
+                          (try (.getDeclaredMethods ^Class w) (catch Throwable _ nil))))))))))
+
+(defn- invoke-arg
+  "A static argument of ConstantBootstraps.invoke after the handle as the Object the bootstrap is passed."
+  [[h a :as b]]
+  (case h
+    :int (list 'Integer/valueOf (list 'unchecked-int (long a)))
+    :long (list 'Long/valueOf (long a))
+    :float (list 'Float/valueOf (float-lit a))
+    :double (list 'Double/valueOf (double-lit a))
+    :string a
+    :class (if (absent? a) (list 'arbace.jvm.b2j.Rt/fail "NoClassDefFoundError" (ncdfe-name a)) (t/class-sym a))
+    :mtype (list 'java.lang.invoke.MethodType/fromMethodDescriptorString a (list '.getClassLoader (t/class-sym (mget :class))))
+    :dynamic (conv (condy-expr b) (nth b 3) object-desc)
+    (refuse :condy "ConstantBootstraps.invoke's static argument " (pr-str h))))
+
+(defn- simple-type [^String d]
+  (let [n (java-type d) i (.lastIndexOf n ".")] (str/replace (if (neg? i) n (subs n (inc i))) "$" ".")))
+
+(defn- as-param
+  "Object expression e as the handle's parameter of descriptor d (invokeWithArguments' asType: a primitive unboxed from a
+  wrapper that widens to it, a reference checked)."
+  [e ^String d]
+  (if (prim-names d)
+    (conv (list 'arbace.jvm.b2j.Rt/widen e d) object-desc d)
+    (let [ty (t/desc-sym d)]
+      (if (or (= ty 'java.lang.Object) (absent? (t/desc->internal d))) e (list 'cast ty (list 'arbace.jvm.b2j.Rt/check e ty))))))
+
+(defn- invoke-body
+  "ConstantBootstraps.invoke's value as an Object expression: the first static argument, a method handle, called with the
+  others (jdk26u's ConstantBootstraps.invoke: handle.asType(type's return).invokeWithArguments(args)), its value converted to
+  the constant's type desc."
+  [bargs ^String desc]
+  (let [[[hh kind [_ owner mname mdesc]] & sargs] bargs]
+    (cond
+      (nil? hh) (list 'arbace.jvm.b2j.Rt/fail "WrongMethodTypeException"
+                      "cannot convert MethodHandle(Lookup,String,Class,MethodHandle,Object[])Object to (Lookup,String,Class)Object")
+      (not= hh :mh) (list 'arbace.jvm.b2j.Rt/fail "ClassCastException"
+                          (str "Cannot cast " (case hh :string "java.lang.String" :int "java.lang.Integer" :long "java.lang.Long"
+                                                :float "java.lang.Float" :double "java.lang.Double" :class "java.lang.Class"
+                                                :mtype "java.lang.invoke.MethodType" "java.lang.Object")
+                               " to java.lang.invoke.MethodHandle"))
+      (not (<= 5 (long kind) 9)) (refuse :condy "ConstantBootstraps.invoke of a method handle of kind " kind)
+      (absent? owner) (list 'arbace.jvm.b2j.Rt/fail "NoClassDefFoundError" (ncdfe-name owner))
+      :else
+      (let [kind (long kind)
+            [mps mret] (t/method-desc mdesc)
+            recv? (#{5 7 9} kind)
+            hp (vec (if recv? (cons (t/internal->desc owner) mps) mps))
+            hr (if (= kind 8) (t/internal->desc owner) mret)
+            missing (method-missing nil owner mname mdesc)
+            np (count hp) na (count sargs)
+            lp (peek hp)
+            collect? (and (varargs? owner mname mdesc) lp (str/starts-with? lp "[")
+                          (or (not= na np) (not= :dynamic (first (last sargs)))))
+            args (mapv invoke-arg sargs)]
+        (cond
+          missing (list 'arbace.jvm.b2j.Rt/fail "NoSuchMethodError" missing)
+          (if collect? (< na (dec np)) (not= na np))
+          (list 'arbace.jvm.b2j.Rt/fail "WrongMethodTypeException"
+                (str "cannot convert MethodHandle(" (str/join "," (map simple-type hp)) ")" (simple-type hr)
+                     " to (" (str/join "," (repeat na "Object")) ")Object"))
+          :else
+          (let [fixed (if collect? (dec np) np)
+                cargs (mapv as-param (take fixed args) hp)
+                cargs (if collect?
+                        (let [ed (subs lp 1)]
+                          (conj cargs (list 'new (t/desc-sym lp) (mapv #(as-param % ed) (drop fixed args)))))
+                        cargs)
+                call (case kind
+                       6 (list* (with-tags (member-sym owner mname) mps) cargs)
+                       8 (list* (with-tags (symbol (str (t/class-sym owner) ".")) mps) cargs)
+                       (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name mname))) mps) cargs))
+                v (if (= hr "V")
+                    (list 'do call (when (prim-names desc) (list 'arbace.jvm.b2j.Rt/zero desc)))
+                    (conv call hr object-desc))]
+            (if (prim-names desc)
+              (list 'arbace.jvm.b2j.Rt/widen v desc)
+              (let [ty (t/desc-sym desc)]
+                (if (or (= ty 'java.lang.Object) (absent? (t/desc->internal desc))) v (list 'arbace.jvm.b2j.Rt/check v ty))))))))))
+
 (defn condy-expr
   "A dynamic constant's value as an expression (ConstantBootstraps' bootstraps the loader resolves, its ldcOther's)."
   [[_ bsm-index name desc]]
   (let [[[_ _ [_ bowner bname]] bargs] (bsm-of bsm-index)
         bsm (str bowner "." bname)]
     (case bsm
+      "java/lang/invoke/ConstantBootstraps.invoke"
+      (conv (list 'arbace.jvm.b2j.Rt/condy (t/class-sym (mget :class)) (str bsm-index " " name " " desc)
+                  (list 'lambda 'java.util.function.Supplier (with-meta [] {:tag 'java.lang.Object}) (invoke-body bargs desc)))
+            ;; a type the world lacks held as an Object (the constant's resolution throws first)
+            object-desc (if (and (str/starts-with? desc "L") (absent? (t/desc->internal desc))) object-desc desc))
       "java/lang/invoke/ConstantBootstraps.nullConstant" nil
       "java/lang/invoke/ConstantBootstraps.primitiveClass" (member-sym (get boxes name "java/lang/Void") "TYPE")
       "java/lang/invoke/ConstantBootstraps.enumConstant" (member-sym (t/desc->internal desc) name)

@@ -175,6 +175,7 @@ forms; any other bootstrap is refused (`:indy`, `:condy`).
 | `arbace/lang/KeywordInvokeSite.bootstrap` (the frozen jar) | `(RT/get x (RT/keyword ns name))` |
 | `arbace/lang/ReflectorCallSite.bootstrap` (the frozen jar) | `Reflector`'s call of the site's kind, as the loader's reflectorSite |
 | condy `ConstantBootstraps.nullConstant`, `primitiveClass`, `enumConstant`, `getStaticFinal` | `nil`, `Integer/TYPE`, the constant's field, the field |
+| condy `ConstantBootstraps.invoke` (queue 641) | `(Rt/condy C "KEY" (lambda Supplier [] call))`: the handle's method called with the other static arguments as `invokeWithArguments` converts them (`Rt/widen`, `Rt/check`; a variable arity method's trailing ones in an array), its value as the constant's type; resolved once per class and constant, the value or the `LinkageError` kept (JVMS 5.4.3), anything else the bootstrap throws in a `BootstrapMethodError`; a wrong count, a static argument that is no handle, a class or method the world lacks thrown at resolution (`Rt/fail`); a field's handle (kinds 1-4) or a handle among the arguments refused (`:condy`); an `EnumDesc` label matched by `Rt/typeSwitch` (the loader's rule) |
 
 ## 6. Loading
 
@@ -252,7 +253,7 @@ A refusal is `{:refused KIND :class C :method M :why S}`; a class is lifted whol
 | `:module` | a `module-info` class |
 | `:world` | a superclass of the world the Java forms cannot extend, or a superclass or interface in neither the class path nor the world (the eager path; the lazy loader throws the JVM's `NoClassDefFoundError`, §7) |
 | `:verify` | b2j's own dataflow finds what the verifier rejects (the operand stack past max_stack, jsr in a class with frames); the lazy loader's `verify!` throws the JVM's `VerifyError` first |
-| `:indy`, `:condy` | a bootstrap method the loader does not resolve, or a switch label of one (`ConstantBootstraps.invoke`) |
+| `:indy`, `:condy` | a bootstrap method the loader does not resolve, or a switch label of one; `ConstantBootstraps.invoke` of a field's handle or with a handle among its arguments |
 | `:invokespecial` | `invokespecial` of a method on another receiver than `this` that the class neither declares private nor inherits (§4) |
 | `:ctor` | a constructor's prologue the forms cannot hold (§3) |
 | `:uninit` | an uninitialized object used other than by its `<init>`, `putfield` before the call and copies |
@@ -320,7 +321,7 @@ must fail.
 | arith | every arithmetic, logic, shift, compare and conversion opcode of int, long, float, double at the edges |
 | arrays | newarray of each type, anewarray, multianewarray, every load and store, arraylength, the array exceptions |
 | cat2 | dup2, dup2_x1, dup2_x2, pop2, swap over longs and doubles mixed with category-1 values |
-| condy | ConstantBootstraps' nullConstant, primitiveClass, enumConstant, getStaticFinal; ldc of array classes |
+| condy | ConstantBootstraps' nullConstant, primitiveClass, enumConstant, getStaticFinal; ldc of array classes; condy-invoke and condy-unknown: ConstantBootstraps.invoke (queue 641) |
 | ctors | a prologue that branches before `super(...)`, a field stored before it, `this(...)`, a `new` whose arguments branch |
 | exit | `System.exit` with a pending finally |
 | finally | javac 1.5's try shapes, nested handlers, rethrow, return through finally, synchronized blocks entered and left by exceptions |
@@ -332,9 +333,9 @@ must fail.
 | statics | `<clinit>` order, ConstantValue, interfaces' static fields, abstract methods, invokeinterface |
 | uncaught | an exception with a cause escaping main: status 1, the launcher's lines |
 
-The run at the head (stage 0, `B2J_JOBS=3`): 14 of 14 cases pass both ways; 21 of 24 fixtures pass, 1 pending (indy-arbace: its
-expectation predates the loader's `KeywordInvokeSite`), 2 refused, classed (condy-unknown: `ConstantBootstraps.invoke`;
-indy-unknown: its own bootstrap), none fails; 13 of 13 controls fail as they must.
+The run at the head (stage 0, `B2J_JOBS=3`, queue 641): 14 of 14 cases pass both ways; 23 of 25 fixtures pass, 1 pending (indy-arbace:
+its expectation predates the loader's `KeywordInvokeSite`), 1 refused, classed (indy-unknown: its own bootstrap), none fails; 13 of
+13 controls fail as they must.
 
 ## 11. Divergences from the class file's run
 
