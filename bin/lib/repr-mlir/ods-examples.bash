@@ -1,5 +1,5 @@
 # bin/repr-mlir ods-examples: queue 633, L13, the ODS tables of mlir/examples' own dialects (doc/mlir/ODS.md, "L13: the examples'
-# own dialects (as built)"), arbace.mlir.ods-examples on arbace.mlir.ods's part and merge (arbace.asm.tablegen's read-td), on the
+# own dialects (as built)"), arbace.mlir.ods-examples on arbace.mlir.ods's part and merge (arbace.tablegen's read-td), on the
 # tools' host. Sourced by bin/repr-mlir with the arguments after `ods-examples` (it needs bin/repr-mlir's root and mlir_dir):
 #
 #   ods-examples gen     mlir/ods-examples/NAME.edn made afresh, one a table of mlir/ods-examples/tools.edn's :tables (each
