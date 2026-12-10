@@ -1678,3 +1678,16 @@ Proofs on the VM (the stand-in, the JDK's javac for javac on Arbace, repr/java o
 the six repros and their controls, 27 of 27 classes the same code and the text byte for byte `expected/`, and with each patch
 skipped (`JAVAD_PATCHES_SKIP`) only its own repro failing, the controls' text and code unchanged (`bin/javad source repros` now
 compiles a refused file alone so the others are still judged).
+
+JV6's nine on the new series' stand-in (6g heap, slices of 500, java.base's first slice again at 50, as queue 644 ran them): **9,763 of
+9,857 same code**, every one of the 9,857 rows (result, level, causes) identical to queue 644's patched run, the 94 `:no-source`
+(`Character`'s, the heap) as before, the negative controls 48 of 48 failing; the decompiled sources differ from 644's in five files of
+java.base alone, all 0003's (a pre-step folded into its read: `return ++maximumDigits;`, `fragLen = --fragLen - macLen;`, a for's
+update), their classes the same code before and after; 0004-0006 change no file of the nine. A wider light sample, 83 java cases of
+`test/java/essential.txt` across 30 areas (`bin/jvmi aot --route-only --standin`): 73 routed on the series 0001-0002, 76 on 0001-0006;
+the seven left: `javac: not the same code` five (a for's variable declared in its init closing a scope, so javac threads no jump: t03795;
+a lambda's return type `Object` printed as a cast to `String`: t05585; a constant read through an instance folded, javac's
+`aload; pop` lost: t05905; a try-with-resources' assignment printed as a return inside it: t05976; an enhanced for over a type
+variable's array rebuilt as an indexed loop, its slots renumbered: t06122), `javac: refused` one (a static import through a
+package-private superclass qualified by the declaring class: t06391) and `repr/java:` one (the native read's decline on stage 0,
+javac's tool its fallback on the host: t06245). Data for the host's first whole run; none patched here.
