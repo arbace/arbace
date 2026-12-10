@@ -21,7 +21,7 @@ apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat
   cabal cargo chez-scheme chibi-scheme chrony clang cloud-init coreutils cpio cups-dev dhcpcd \
   diffutils doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex \
   fontconfig-dev gcc-cross-embedded gdb github-cli grep grub-efi happy hdparm htop hyperfine \
-  icu-data-en ifupdown-ng joker linux-virt lld23=23.1.5-r0 llvm23 llvm23-test-utils mkinitfs mosh \
+  icu-data-en ifupdown-ng joker linux-virt lld23 llvm23 llvm23-test-utils mkinitfs mosh \
   mount newlib nodejs nvme-cli ocaml5-compiler-libs openssh openssh-client-default openssh-server-pam \
   perf pigz procps proot py3-pip qemu-aarch64 qemu-guest-agent qemu-system-aarch64 reptyr rlwrap rsync \
   sed strace tmux tree ugrep util-linux-misc vim wabt wasmtime wget zellij zip
@@ -52,6 +52,13 @@ the line above holds 81; `check` confirms it (world 99 entries, the closure with
 line is `apk del clojure maven go && apk add rlwrap` (the user, 2026-12-10; its world named no JDK, and rlwrap, implied there by
 clojure alone, is named so the REPL keeps its line editing, doc/go/EXEC-NOTES.md, "Line editing: rlwrap", with libptytty, which it
 needs; ca-certificates goes, HTTPS kept by ca-certificates-bundle).
+
+The same day the user synchronized the two hosts ("keep the divergence minimal", below, "The Mac VM's packages"): this host's
+world names ten packages it had installed as dependencies, as the Mac's world named them (`apk add alpine-conf apk-tools
+build-base busybox busybox-mdev-openrc fakeroot openssl shadow xz xz-dev`: nothing installed, world 109 entries), and lld23 is
+no longer pinned (`apk add lld23`: 23.1.5-r0 to 23.1.7-r0, the version of llvm23 beside it and of the Mac's; edge no longer offers
+23.1.5 for either architecture, and no check runs `ld.lld`, below). The line above still holds 81; `check` confirms it (world 109
+entries, the closure with `install_if` the 647 installed).
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
@@ -163,8 +170,9 @@ The LLVM IR crop (doc/llvm/LLVM-CROP-SURVEY.md, after the tag) adds LLVM's own t
 apk add llvm23 llvm23-test-utils
 ```
 
-The assembly crop's oracle tier adds lld at the same version, `ld.lld` 23.1.5 (`lld23`, installed by the user 2026-11-10 for
-AXS46: the linker's byte-level reference, by hand only; `/usr/bin/ld.lld`). No check runs it, and x86i (doc/asm/AMD64.md §10)
+The assembly crop's oracle tier adds lld at the same version, `ld.lld` 23.1.7 (`lld23`, installed by the user 2026-11-10 for
+AXS46 at 23.1.5, pinned there until 2026-12-10, when llvm23 had moved to 23.1.7: the linker's byte-level reference, by hand only;
+`/usr/bin/ld.lld`). No check runs it, and x86i (doc/asm/AMD64.md §10)
 needs nothing from apk: its tracer is pure Go over ptrace.
 
 ```sh
@@ -175,6 +183,42 @@ The lines are amd64's. On an arm64 host `qemu-aarch64` is not needed (nothing ru
 under emulation, and `bin/arbace-go --fixpoint` runs on amd64 only), and the host's line above loses
 `reptyr`, which edge builds for x86_64 alone (checked 2026-11-01); Arbace's line resolves on both
 architectures.
+
+## The Mac VM's packages
+
+The user's arm64 VM on the Mac (Arbace864, doc/go/BOX-NOTES.md's Hypervisor.framework host; aarch64, the same edge repositories and
+apk-tools 3.0.11) keeps the same packages as this host but for what the two virtualizations and the two architectures make
+different (the user, 2026-12-10: "keep the divergence minimal"). Its line, `bin/alpine-env world` there (73 names; `check`: world 97
+entries, the closure with `install_if` the 510 installed):
+
+```sh
+apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison bubblewrap cabal cargo chez-scheme \
+  chibi-scheme chrony clang coreutils cpio cups-dev diffutils doas e2fsprogs elfutils-dev fastfetch ffmpeg findutils flex \
+  fontconfig-dev gcc-cross-embedded gdb github-cli grep grub-efi happy hdparm htop hyperfine icu-data-en ifupdown-ng joker \
+  linux-virt=7.3.8-r0 lld23 llvm23 llvm23-test-utils mkinitfs mosh newlib nodejs ocaml5-compiler-libs openssh \
+  openssh-client-default perf pigz procps proot py3-pip rlwrap rsync sed shadow strace tmux tree tzdata ugrep util-linux-misc vim \
+  wabt wasmtime wget zellij zip
+```
+
+69 names are the two lines'. The differences, each accepted:
+
+- this host's alone (12): its cloud provisioning, `cloud-init` (with its 30 datasources and 17 Python libraries), `dhcpcd`,
+  `dosfstools`, `e2fsprogs-extra`, `mount`, `nvme-cli`, `openssh-server-pam` and `qemu-guest-agent`, which the Mac's VM, booted
+  directly (`console=hvc0 root=/dev/vda`), does not use; amd64's `qemu-aarch64` and `qemu-system-aarch64` (the arm64 box's emulated
+  checks, `bin/box-arm64-vm`; an arm64 host runs arm64 natively) and `reptyr` (edge builds it for x86_64 alone); `linux-virt`
+  unpinned;
+- the Mac's alone (4): `linux-virt=7.3.8-r0` (its direct boot needs the kernel and its modules in step), and `e2fsprogs`, `shadow`
+  and `tzdata`, which this host's line leaves out because `e2fsprogs-extra` and `cloud-init` imply them (installed on both).
+
+Installed, the hosts share 499 package names at one version each; this host's other 148 are cloud-init's and the provisioning's
+(119), amd64's (qemu's aarch64 emulation with its libraries, `reptyr`, ffmpeg's `libvpl`: 17) and, until the sync, 12 the Mac then
+installed (`ca-certificates`, in Arbace's line above; `tzdata`; `nodejs` with its 7 libraries, `wabt` and `wasmtime`, the
+oracle tiers'). The sync of 2026-12-10 on the Mac: `apk add ca-certificates tzdata nodejs wabt wasmtime busybox-binsh ifupdown-ng
+mkinitfs openssh-client-default`, `apk del gawk binwalk sudo openssl-dev readline-dev xorriso squashfs-tools mtools` (gawk made
+`awk` GNU awk there, where the scripts are written for busybox's; the others were the VM's setup and an earlier CPython build's,
+nothing of the repo's), then `apk add icu-data-en file ghc linux-headers make openssh-sftp-server rust unzip efibootmgr` (names
+only, as this host's world names them). Compare the two by `apk info -v | sort`, `/etc/apk/world` and `bin/alpine-env world` on
+each.
 
 ## What apk does not provide
 
