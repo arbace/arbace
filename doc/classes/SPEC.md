@@ -750,7 +750,10 @@ Methods are never in scope by name. Java's `m(x)` is `(.m this x)` for an instan
 - A mutable local without tag has its initializer's static type, like Java's `var`.
 - **Reference tags** on bindings are Clojure's hints made verifiable: when the initializer's
   static type is assignable to the tag, the tag is the local's type; otherwise the binding is a
-  `checkcast` to it, not an error.
+  `checkcast` to it, not an error. The one exception is the verifier's own (JVMS 4.10.1.2,
+  isJavaAssignable): a tag that is an array of an interface, as many dimensions as the value's
+  array of references, retypes the value with no check, as javac's bytecode passes it
+  (java-new4-1210; the interpreter's typed calls into the world take it as the JVM does).
 - **Locals across `switch` arms.** A Java local declared in one case and used in a later one is
   bound before the `switch`, `^:mutable` with its default value, in a `let` around it, and
   assigned where Java declares it; a switch expression's `let` is the value.
@@ -879,7 +882,12 @@ where Arbace converts exactly as javac does, and are explicit elsewhere.
   | an argument | the erasure of the *instantiated* parameter type | `m.add(l.get(0))` with `List<String>`s: `(.add m (cast String (.get l 0)))` |
   | a value assigned or returned | the erasure of the variable or return type | `String s = list.get(0)` |
 
-  A value used where its erased type suffices (`Object o = list.get(0)`) gets none. `for-each`
+  A value used where its erased type suffices (`Object o = list.get(0)`) gets none. An array
+  argument whose instantiated parameter type erases to its own type but whose callee's declared
+  parameter erases to an array of an interface (`Arrays.compare(a1, a2)` of `T[]`s, `T extends Object
+  & Comparable<? super T>`: `Object[]` for `Comparable[]`) gets no cast either, as javac emits none:
+  the converter writes the declared type as a hint, `(Arrays/compare ^Comparable/1 a1 ^Comparable/1
+  a2)` (java-new4-1210), which the printer leaves out. `for-each`
   is the exception: its typed binding casts as javac does (§5.7).
 - **Conditions.** `if`, `when`, `and`, `or` and `cond` test Clojure truth. On a primitive
   `boolean` that is Java's test. A `Boolean` test is written `(.booleanValue b)`, which also

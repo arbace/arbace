@@ -906,24 +906,33 @@
 ;;; ------------------------------------------------------------------------------------------
 ;;; Calls
 
-(defn- arg-targets
-  "The erased types javac's TransTypes converts the arguments to."
+(defn- arg-targets*
+  "Arg-targets' types, each with whether it is the declared erasure (see arg-targets): [[type declared?] ...]."
   [m mtype n varargs-elem]
   (let [ps (vec (if (and mtype (m/method-type? mtype))
                   (m/mt-params mtype)
                   (erased-params m)))
         poly? (m/sig-poly? m)]
     (cond
-      poly? (repeat n nil)
-      varargs-elem (concat (map erasure (butlast ps)) (repeat (erasure varargs-elem)))
+      poly? (repeat n [nil false])
+      varargs-elem (concat (map #(vector (erasure %) false) (butlast ps)) (repeat [(erasure varargs-elem) false]))
       :else (let [ds (erased-params m)]
               ;; an instantiated parameter whose erasure is not the declared one's subtype (a
-              ;; method's <H extends A & B> taking a caller's H of another bound order): the
-              ;; declared erasure, which TransTypes casts to
+              ;; method's <H extends A & B> taking a caller's H of another bound order; Arrays.compare(T[], T[])
+              ;; of <T extends Comparable<? super T>> taking a caller's T[] of <T extends Object & Comparable<?
+              ;; super T>>, erased Object[]): the declared erasure, which the Java forms' resolution needs; javac's
+              ;; TransTypes converts to the instantiated erasure alone (visitApply's argtypes, tree.meth.type's), so
+              ;; it writes no checkcast there and the JVM's verifier takes the value for the interface (JVMS
+              ;; 4.10.1.2: an interface type, and an array of one, is assignable from any reference of its kind)
               (map (fn [p i]
                      (let [e (erasure p) d (when (< i (count ds)) (nth ds i))]
-                       (if (and d (not (prim? e)) (not (prim? d)) (not (subtype? e d))) d e)))
+                       (if (and d (not (prim? e)) (not (prim? d)) (not (subtype? e d))) [d true] [e false])))
                    ps (range))))))
+
+(defn- arg-targets
+  "The erased types javac's TransTypes converts the arguments to."
+  [m mtype n varargs-elem]
+  (map first (arg-targets* m mtype n varargs-elem)))
 
 (defn- arg-node [x] (res/arg-node (or (:stub-t x) (:t x)) (:vals x)))
 
@@ -932,10 +941,19 @@
   as the Java forms compiler will see them (for its resolution, `arbace.repr.java.resolve`). Packs
   variable arguments into an array unless `loose?`."
   [env m mtype args varargs-elem loose?]
-  (let [targets (arg-targets m mtype (count args) varargs-elem)
-        rs (doall (map (fn [a t]
+  (let [targets* (arg-targets* m mtype (count args) varargs-elem)
+        rs (doall (map (fn [a [t declared?]]
                          (let [x0 (ex env a)
-                               x (coerce-r env x0 t)
+                               ;; java-new4-1210 (t08767, ModuleDescriptor.compare(Set<T>, Set<T>)'s
+                               ;; Arrays.compare(a1, a2) of T[]s, (T[]) s1.toArray() an Object[]): an array
+                               ;; argument for its declared erasure, where javac writes no checkcast (arg-targets*),
+                               ;; is hinted (SPEC §4.3: a hint checks nothing), not cast: a cast to Comparable[]
+                               ;; fails on the Object[] the JVM passes (JLS 5.5's checked conversion; JVMS
+                               ;; checkcast), and reference arrays are one Go type in j2g's output (J2G-SPEC §5.9)
+                               x (if (and declared? t (m/array? t) (not (prim? (:t x0))) (not= :null (:t x0))
+                                          (let [f (:f x0)] (or (and (symbol? f) (not (namespace f))) (seq? f))))
+                                   (assoc x0 :f (hint env (:f x0) t) :t (erasure t))
+                                   (coerce-r env x0 t))
                                ;; a parenthesized int conditional of literals passed for a long,
                                ;; float or double parameter: javac widens the int value (without
                                ;; parentheses the conditional is a poly expression of the
@@ -960,7 +978,7 @@
                                     (or (tr/is? a :CONDEXPR) (tr/is? a :SWITCH_EXPRESSION)))
                              (assoc x :f (hint env (:f x) t) :t (erasure t))
                              x)))
-                       args targets))]
+                       args targets*))]
     (if (and varargs-elem (not loose?))
       (let [nfixed (dec (count (erased-params m)))
             [fixed rest] (split-at nfixed rs)

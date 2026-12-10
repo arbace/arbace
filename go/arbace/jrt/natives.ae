@@ -226,7 +226,10 @@ none; boxed for a reference parameter, which it must be an instance of. java-spe
       (case [\S] (set! v (BoxedShort (conv int16 j))))
       (case [\B] (set! v (conv int8 j)))
       (case [\F] (set! v (conv float32 d)))
-      (default (return (convertArg p a))))
+      (default
+        (when (and (!= a nil) (typedVerifierRef p a))
+          (return a))
+        (return (convertArg p a))))
     (when (== (.-desc p) (conv byte t))
       (return v))
     (when (.IsPrimitive__Z p)
@@ -422,7 +425,25 @@ not 0 for a primitive type only (defPrim): tested without the ClassInfo's kind (
   (let [d (.-desc p)]
     (when (!= d 0)
       (return (== d (conv byte t)))))
-  (and (== t \L) (or (== a nil) (== p Object_class) (.IsInstance_O__Z p a))))
+  (and (== t \L) (or (== a nil) (== p Object_class) (.IsInstance_O__Z p a) (typedVerifierRef p a))))
+
+(go/func typedVerifierRef
+  "typedVerifierRef: whether the JVM's verifier takes reference a (not null) for parameter p where it is no
+instance of p (JVMS 4.10.1.2, isJavaAssignable: an interface type is assignable from any reference, arrays by
+their components): p an array whose innermost component is an interface, a an array of references of as many
+dimensions or more. The interpreter's typed calls take such an argument as the JVM does, the analysis having
+checked it as the verifier would (arbace.classes.analyze's coerce-hint; java-new4-1210, t08767: javac's
+Arrays.compare(a1, a2) of T[]s erased Object[], ModuleDescriptor.compare(Set<T>, Set<T>), with no checkcast);
+Method.invoke's convertArgs keeps its instance check (reflection's contract).\n"
+  ^bool [^{:tag (* Class)} p ^any a]
+  (and (.IsArray__Z p) (typedVerifierArray p (GetClass a))))
+
+(go/func typedVerifierArray
+  "typedVerifierArray: typedVerifierRef's walk of array class p's and class c's components.\n"
+  ^bool [^{:tag (* Class)} p ^{:tag (* Class)} c]
+  (when (not (.IsArray__Z p))
+    (return (and (.IsInterface__Z p) (not (.IsPrimitive__Z c)))))
+  (and (.IsArray__Z c) (typedVerifierArray (.-comp p) (.-comp c))))
 
 (go/func Compiler_Evaluator_InvokeTypedJ0_Method_O__J_native
   "Compiler_Evaluator_InvokeTypedJ0_Method_O__J_native is the interpreter's typed call of m without
@@ -547,7 +568,7 @@ values), else 0. A planned call goes through InvokeTypedFJ0-3 or InvokeTypedFD0-
   "typedRef: a planned typed call's reference argument a for parameter p, checked as convertArg checks
 it (null, Object, or an instance of p; else IllegalArgumentException); a primitive parameter's a is nil.\n"
   [^{:tag (* Class)} p ^any a]
-  (when (and (!= a nil) (== (.-desc p) 0) (!= p Object_class) (not (.IsInstance_O__Z p a)))
+  (when (and (!= a nil) (== (.-desc p) 0) (!= p Object_class) (not (.IsInstance_O__Z p a)) (not (typedVerifierRef p a)))
     (panic (IllegalArgumentException_New_String (Str "argument type mismatch")))))
 
 (go/func typedRecv
