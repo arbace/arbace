@@ -4,7 +4,8 @@ Status: JS0, 2026-12-10, written ahead of JS1 and kept in step with it as built 
 2026-12-10: JSS4 (a) the forms take ESTree's names, JSS5 (a) the parser lives in Go forms and serves read and run-time `eval`,
 JSS7 (a) ES2026 plus what the 2027 draft has at stage 4 at test262's pin). TypeScript (JS2, queue 658): §9, written ahead of JS2's
 grammar and kept in step with it as built. The page build (JS3, queue 662): §10, written ahead of `bin/js page` and kept in step
-with it as built.
+with it as built. jsi's core (JS4, queue 663): §11, written ahead of any of its code (write-ahead) and kept in step by its
+slices (§11.8).
 
 Words: *JS forms* are data the Clojure reader (`read`) reads; *the front end* is `go/arbace/js` (Go forms: the lexer, the parser,
 the early errors, the dump); *the driver* is `go/arbace/jsi` (`jsi dump`); *repr/js* is `arbace.repr.js` (Arbace: the forms' checks,
@@ -491,3 +492,611 @@ relative to the app), and the files are written byte for byte the same; OUT and 
 - the app's TypeScript modules, and the panel's, are stripped by jsi (`jsi strip --batch`) to the forms the mirror gave them
   (§9.5);
 - the last two judges' controls: each judged against a record whose first digest is perturbed must fail.
+
+## 11. jsi's core (JS4)
+
+**Write-ahead** (queue 663's first step, 2026-12-10): the design of JS4, jsi's core (doc/js/JS-SURVEY.md §15's JS4 row), written before
+any of its code, against the user's rulings of 2026-12-10 (JSS29 (c) a core-shaped jsi, its IR a `js` dialect in the kernel's shape and
+jsi's machine its first evaluator; JSS30 (c) each op defined once as a staged definition; JSS31 (a) the lowering in Go forms in jsi
+beside the parser; JSS32 (a) the runtime library against an explicit object protocol, ECMA-262's internal methods as a Go interface)
+and the core's (doc/CORE-SURVEY.md, "Decided": CRS1 (c), CRS2 (b), MLIR's generic shape as Clojure data, borrowed and not MLIR's). Each
+part says what it decides and why; the slices (§11.8) build it, and each keeps this section in step with what it builds. Nothing here
+asks the user: every question this design met was a design choice (§11.10). The home: this file, because the dialect is a form repr/js
+reads and prints, as the JS forms are; the engine's notes as built go to doc/js/JSI.md (§13.1 of the survey) from JS4.2b on.
+
+Words: *the dialect* is the `js` dialect (§11.2); *a unit* is one source text lowered (a Script, an eval's code, a function's body made by
+`Function`; a Module at JS5); *lower* is the IR compiler (§11.3); *the machine* is the frame machine (§11.4); *rt* is the runtime library
+with the machine (§11.5); *a case* is one op's staged definition (§11.6); *a run* is one test file in one mode (§11.7).
+
+### 11.1 The decisions in brief
+
+1. **The dialect** is ops with regions in MLIR's generic shape as Clojure data, spelled as its own (`(js.binary [%2] [%0 %1] :attrs {:op
+   "+"})`), structured (regions, no branches), every SSA value a JavaScript value; functions are `js.func` ops in a unit's symbol table,
+   closures name them; scopes are resolved to slots, cells and captures, the dynamic ones (`with`, sloppy direct `eval`, the global
+   scope) to named records (§11.2).
+2. **Lower** is Go forms in `go/arbace/js/lower`, from the front end's tree (`*js.Node`), run at load and by run-time `eval` and
+   `Function` (§11.3).
+3. **The machine** compiles each op to a Go closure over a heap frame whose registers hold the SSA values (closure compilation, not a
+   tree walk and not a bytecode); abrupt completions are the closures' return values, a throw is the agent's exception register (the
+   channel), suspension (JS5) is a one-shot coroutine (Go's `iter.Pull`, the runtime's `coroswitch`), strict tail calls are a
+   trampoline (§11.4).
+4. **Values** are a Go interface holding `Undefined`, `Null`, `bool`, `float64`, `*String` (UTF-16 with a Latin-1 form and ropes,
+   JSS9), `*Symbol`, `*BigInt` and `Object`, the protocol's interface; ordinary objects keep their properties by shape; realms are
+   values, many per agent (§11.5). **wai's values move at JS7, not JS4**: jsi's are new, after the spec and JSS32; wai keeps its own
+   and its 47 rows untouched until the page world rehosts `gojs` on jsi's realm (§11.5.5).
+5. **A case** is a top-level Go function `op_NAME` in rt of a fixed shape: the interpreter's node calls it now, the emitter (JS9)
+   inlines it by mliri's m2g-cases method (doc/mlir/MLIRI.md §9); a check over its Go forms holds every case to the shape (§11.6).
+6. **The checks** are own verdicts: jsi runs and reports each run's outcome, `arbace.js.check` judges it against the test's own
+   metadata; records `test/js/check-eval.edn` and `test/js/check-lower.edn`, a row a run; classes and negative controls as the other
+   crops' (§11.7).
+7. **Scope moved into JS4**: Proxy and Reflect (QuickJS's `test_loop` needs a Proxy, §11.7.2), proper tail calls (34 files of
+   `language/`), Annex B's `language/` and its built-ins of the core's directories (987 files: sloppy mode's own semantics). Everything
+   else JS5's or JS6's stays there, recorded as pending rows in JS4's record (§11.7.4).
+8. **No key moves**: every new path is under `arbace_crop_paths`' JavaScript lines; no new top-level package or script library (§11.9).
+
+### 11.2 The `js` dialect
+
+#### 11.2.1 The shape
+
+An op is a list: its name, its results, its operands, then its keyed parts, present only when not empty, in this order:
+
+```
+(NAME [RESULT...] [OPERAND...] :attrs {KEY VALUE ...} :loc [START END] :regions [REGION...])
+(region (block LABEL [ARG...] OP ...) ...)
+```
+
+- NAME is a symbol `js.NAME` (a dot, not a slash: `js/Identifier` is a JS form's head, §2; a dialect's op is `js.get`); RESULTs and
+  OPERANDs are SSA values, symbols `%0`, `%1`, ... numbered per function in definition order, so the print is deterministic.
+- Every SSA value is a JavaScript value (§11.5.1): the dialect has one value type and writes none. Internal records (a Reference, an
+  iterator record, a completion) are not values: a Reference is the op chosen for it (`js.get-named`, `js.name-get`, `js.super-get`),
+  an iterator record two values (the iterator and its `next`), a completion the machine's control (§11.4.2).
+- `:attrs` is a map of static facts in Clojure data: keywords, strings (UTF-16 code units, a lone surrogate written `\uXXXX` as in §2's
+  Literal), numbers (a double; `##NaN`, `##Inf`, `##-Inf`; `-0.0`), booleans, vectors and maps. Its keys are printed in the op's
+  declared order (`test/js/dialect.edn`, §11.2.5), not a map's.
+- `:loc` is the op's range in the unit's source, UTF-8 byte offsets as the JS forms' `:pos` (§4), so an op leads back to its form
+  (CRS13 (b)'s provenance) and an error's position is the op's.
+- A region is a list of blocks; a block has a label (`nil` for an unlabeled entry block) and arguments (SSA values the region's owner
+  gives it: a catch's exception, a for-of step's value). The dialect is **structured**: a region has one block, and control leaves it
+  only by its terminator or by an abrupt op (`js.break`, `js.continue`, `js.return`, `js.throw`, or any op that throws). Multi-block
+  regions and successors are the kernel's shape and stay unused in JS4; the lowering into the control dialect (CR7) is where they appear.
+- Visibility is MLIR's: a value defined in a block is visible in the regions nested below it; `js.func` is isolated from above (its body
+  sees only its own values, and the outer bindings through its captures).
+- A region that yields a value ends with `(js.result [] [%v])` (MLIR's `scf.yield`'s role; `js.yield` is JavaScript's `yield`).
+
+**What is an op, what is an attribute**: an op is a step of evaluation (it happens in order, can throw, has an effect or makes a value);
+an attribute is a fact fixed when the unit is lowered: an operator's kind, a slot's index, a dynamic name, a property key known
+statically, a literal, the strictness, a function's kind, whether a TDZ check is needed, a label's id. A property key known statically
+is an attribute of `js.get-named`; a computed key is an operand of `js.get`: two operand signatures are two ops, and an
+attribute never changes what an op's operands are.
+
+#### 11.2.2 The ops (the families; the names are the design's, `test/js/dialect.edn` the truth once JS4.2a lands)
+
+| family | ops |
+|---|---|
+| constants | `js.const` (`:value` a number, a string, a boolean, `:undefined`, `:null`, `{:bigint "DIGITS"}`), `js.regexp` (`:pattern`, `:flags`), `js.template-object` (`:site`, `:cooked`, `:raw`: a tagged template's [[TemplateMap]] entry) |
+| static bindings | `js.get-local`, `js.set-local`, `js.init-local` (`:slot`); `js.new-cell`, `js.copy-cell` (`:slot`: a captured binding's fresh cell, its per-iteration copy), `js.get-cell`, `js.set-cell`, `js.init-cell` (`:slot`); `js.get-captured`, `js.set-captured`, `js.init-captured` (`:index`); each read and assignment with `:tdz true` where the hole check stays (§11.3.3) and assignments with `:const true` (a TypeError) |
+| dynamic bindings | `js.global-declare` (`:vars`, `:functions`, `:lexical`, `:consts`: GlobalDeclarationInstantiation's checks and bindings), `js.global-get`, `js.global-set`, `js.global-typeof`, `js.global-init` (`:name`); `js.scope-record` (a scope whose bindings live in a declarative record: `:names`, region), `js.with` (an object record around a region), `js.name-get`, `js.name-set`, `js.name-typeof`, `js.name-delete`, `js.name-callee` (two results: the callee and its this, a with-object's or undefined), `js.eval-declare` (EvalDeclarationInstantiation) |
+| operators | `js.binary` (`:op` one of ECMA-262's binary operators but the short-circuit ones), `js.unary` (`:op`), `js.to-numeric`, `js.inc`, `js.dec`, `js.typeof`, `js.to-property-key`, `js.to-string` (a template's substitution), `js.require-object-coercible` |
+| short-circuit and choice | `js.and`, `js.or`, `js.coalesce` (the right side a region), `js.cond` (two regions), `js.default` (a region run when its operand is undefined: defaults of parameters and patterns) |
+| properties | `js.get-named`, `js.get`, `js.set-named`, `js.set`, `js.delete-named`, `js.delete` (`:strict`), `js.in`, `js.instanceof`, `js.super-get`, `js.super-set`, `js.optional` (an optional chain's short-circuit: its region runs unless the operand is nullish) |
+| literals | `js.object`, `js.define-field` (CreateDataPropertyOrThrow), `js.define-method` (`:kind` `:method`, `:get` or `:set`, `:enumerable`, `:func`, `:home`), `js.set-prototype` (a literal's `__proto__:`), `js.copy-data-properties` (spread and rest, `:excluded` count), `js.array` (`:holes`), `js.array-append`, `js.array-spread` |
+| iteration | `js.get-iterator` (two results), `js.iterator-step` (two results: done and value), `js.iterator-close`, `js.for-in-keys` (EnumerateObjectProperties' iterator) |
+| control | `js.if`, `js.loop` (`:kind`, `:id`, `:per-iteration`: regions test, body, update), `js.for-in`, `js.for-of` (regions head and body: the binding's step and the iterator's close on an abrupt exit), `js.switch`, `js.label` (`:id`, `:name`, region), `js.break`, `js.continue` (`:target` an enclosing `js.label` or `js.loop` id), `js.block` (a scope: `:holes` slots set to the TDZ's hole, `:fresh` cells made at entry), `js.try` (regions body, catch with its block's argument, finally; an empty region for an absent part), `js.throw`, `js.return`, `js.result`, `js.completion` (`:empty`: a script's or eval's completion value, UpdateEmpty's rules applied by lower), `js.debugger` |
+| functions | `js.func` (a definition, at the unit's top level, its body a region), `js.closure` (`:func`, `:captures`), `js.call` (`:spread`, `:tail`), `js.new`, `js.super-call`, `js.this`, `js.new-target`, `js.arguments` (`:mapped`), `js.rest` (`:from`), `js.eval` (a direct eval: `:strict` and the contexts §11.3.5 names), `js.class` (two results, the constructor and its prototype: `:func`, `:heritage`), `js.class-fields` (`:func`: the instance fields' initializer, ClassFieldDefinition records), `js.import-call` and `js.import-meta` (JS5) |
+| suspension | `js.generator-start` (a generator's or async function's entry: the object made, the first suspension), `js.yield` (`:delegate`: its operand out, its result the value sent in), `js.await` (its operand awaited, its result the value) |
+| later | `js.pending` (`:what`, `:milestone`: a construct whose ops come with a later milestone, private names at JS4; it aborts the run when executed, never when lowered) |
+
+Size, an estimate: about 100 ops; the measured count is `test/js/dialect.edn`'s at JS4.2a.
+
+#### 11.2.3 How the constructs appear
+
+- **A function** is `(js.func [] [] :attrs {...} :loc ... :regions [BODY])` with `:sym` (its name in the unit's table, `"f0"` the unit's
+  own code, then the functions in source order), `:kind` (`:script`, `:eval`, `:normal`, `:arrow`, `:method`, `:get`, `:set`,
+  `:constructor`, `:derived-constructor`, `:class-fields`, `:generator`, `:async`, `:async-generator`, `:async-arrow`), `:parent`,
+  `:name`, `:length`, `:params`, `:strict`, `:this` (`:lexical` for an arrow, else `:strict` or `:sloppy`: OrdinaryCallBindThis' mode),
+  `:arguments` (`nil`, `:mapped` or `:unmapped`), `:slots` (the frame's locals), `:regs` (its SSA values), `:captures` (how many cells
+  its closure holds), `:source` (the range `Function.prototype.toString` returns). The body begins with FunctionDeclarationInstantiation
+  as ops: the parameters bound, `arguments` made, vars set to undefined, functions' closures made, lexical slots set to the hole.
+- **A closure capture** is a cell: a binding some inner function reads lives in a cell held by its declaring frame's slot
+  (`js.new-cell`), and `js.closure`'s `:captures` lists where each of the new closure's cells comes from, `[:cell SLOT]` (the creating
+  frame's) or `[:captured INDEX]` (the creating closure's own); the inner function reads it with `js.get-captured`. `this`,
+  `new.target`, the home object and `arguments` that an arrow (or a direct eval) uses are cells of the enclosing function like any
+  binding.
+- **A block and a scope**: `js.block` with `:holes` (its lexical slots set to the hole) and `:fresh` (its captured lexical bindings'
+  new cells), so a closure made in a loop's body captures that iteration's cell; `js.loop`'s `:per-iteration` copies the loop head's
+  captured `let` bindings (CreatePerIterationEnvironment).
+- **A loop and a label**: `js.loop` has three regions (test, ending with `js.result`; body; update), `js.label` one; each has an `:id`
+  (a number unique in its function) and `js.break` and `js.continue` name the target by it: a label is an attribute, never a value.
+- **try/finally**: `js.try`'s finally region runs on every completion of its body and catch region, then the completion resumes
+  unless the finally region completes abruptly itself (§11.4.2).
+- **A generator's suspension point** is `js.yield` in its `js.func`'s body (`:kind :generator`), after `js.generator-start`; the
+  op's result is the value `next` sends, its possible completions (a `throw` or `return` sent in) are the op's, as a call's are. The
+  machine runs it at JS5 (§11.4.4); JS4 lowers it and aborts the run as pending if it is reached.
+
+```js
+var x = 1;
+function f(a) { let y = a + x; return () => y; }
+```
+```
+(js/ir {:goal :script :strict false :funcs 3})
+(js.func [] [] :attrs {:sym "f0" :kind :script :strict false :slots 0 :regs 2} :loc [0 59]
+  :regions [(region (block nil []
+    (js.global-declare [] [] :attrs {:vars ["x"] :functions ["f"]})
+    (js.closure [%0] [] :attrs {:func "f1"})
+    (js.global-init [] [%0] :attrs {:name "f"})
+    (js.const [%1] [] :attrs {:value 1.0} :loc [8 9])
+    (js.global-set [] [%1] :attrs {:name "x" :strict false} :loc [4 9])))])
+(js.func [] [] :attrs {:sym "f1" :kind :normal :parent "f0" :name "f" :length 1 :params 1 :strict false :this :sloppy
+                       :slots 2 :regs 4} :loc [11 59]
+  :regions [(region (block nil []
+    (js.new-cell [] [] :attrs {:slot 1})
+    (js.get-local [%0] [] :attrs {:slot 0} :loc [35 36])
+    (js.global-get [%1] [] :attrs {:name "x"} :loc [39 40])
+    (js.binary [%2] [%0 %1] :attrs {:op "+"} :loc [35 40])
+    (js.init-cell [] [%2] :attrs {:slot 1} :loc [31 40])
+    (js.closure [%3] [] :attrs {:func "f2" :captures [[:cell 1]]} :loc [49 56])
+    (js.return [] [%3] :loc [42 57])))])
+(js.func [] [] :attrs {:sym "f2" :kind :arrow :parent "f1" :length 0 :params 0 :strict false :this :lexical :slots 0 :regs 1
+                       :captures 1} :loc [49 56]
+  :regions [(region (block nil []
+    (js.get-captured [%0] [] :attrs {:index 0} :loc [55 56])
+    (js.return [] [%0])))])
+```
+
+The arrow's read keeps no `:tdz`: the closure is made after `y`'s initialization in the same straight-line code (§11.3.3).
+
+#### 11.2.4 The printed form and its readers
+
+`jsi lower [--strict] [--module] FILE` prints a unit: a header `(js/ir {:goal G :strict B :funcs N})`, then its `js.func` ops one form
+each, a block's ops a line each, regions indented two spaces. `arbace.js.dialect` (`arbace/js/dialect.ae`) reads it with the Clojure
+reader, **verifies** it against `test/js/dialect.edn` (each op's name known, its operand, result and region counts, its attributes'
+keys and kinds, a region's terminator, every SSA value defined before its use and visible, every `:target` an enclosing `js.label` or
+`js.loop` of the function, every `:func` a symbol of the unit, slots and capture indices in range) and **prints it again** in the same
+layout; the check (§11.7.5) holds the two prints equal byte for byte, as the two strippers are held equal (§9.6). The verifier is
+Arbace's, not jsi's: the machine trusts lower, the check does not.
+
+#### 11.2.5 Its table and its inventory
+
+The ops' signatures are one Go table in `go/arbace/js/ir` (each op's name, operands (a count, or variadic after N), results,
+attributes (key, kind, required or not, in print order), regions (count, each's kind: statement, value or block-argument), traits
+(`:throws`, `:pure`, `:terminator`, `:suspends`, `:scope`)). `jsi dialect` prints it as Clojure data, committed as
+`test/js/dialect.edn` and compared with a fresh print by the lower check (a stale table fails, as `bin/generated-check` holds the
+generated variants). The **inventory** (CRS22 (a), which JSS29 (c) asks from the first day) is `test/js/inventory.edn`: each op of the
+table with its axes (doc/CORE-SURVEY.md §2: evaluation strategy, control, memory, typing, dispatch, modules, numerics, strings,
+concurrency) and its candidate core ops (the managed dialect's property access and calls, the control dialect's prompts for the
+suspension ops, the numerics' defined results), kept in the crop's own directory until CRS22 (a) places inventories
+(`test/core/inventory/`); `arbace.js.dialect`'s `--inventory` check holds it complete against the table, with its negative control (an
+op left out fails).
+
+#### 11.2.6 Borrowed from MLIR, not MLIR's
+
+The parts are MLIR's generic shape's (a dialect-qualified name, results, operands, attributes, regions of blocks with arguments,
+locations, dominance, isolation from above, region terminators), so the kernel (CR1) can take the dialect by a mechanical re-spelling
+when it fixes its data (JSS29 (c)'s mitigation). The spelling is not MLIR forms' (doc/mlir/SPEC.md §5): no `op` head (the name is the
+head), no types (one value type), attributes as plain Clojure data and not MLIR's attribute forms (`(int 1 i8)`), locations as byte
+ranges and not file locations, no successors. No MLIR tool reads or prints it, mliri never runs it, and MLIR's forms are not touched
+(CRS1 (c), CRS2 (b): the kernel borrows the shape, MLIR stays faithful).
+
+### 11.3 The IR compiler (JSS31 (a))
+
+`go/arbace/js/lower` (Go forms, written in Go in a module copy and converted as §7 says) lowers the front end's tree (`*js.Node`, §7's
+`ast.go`) to the dialect's Go structures (`go/arbace/js/ir`: `Unit`, `Func`, `Op`, `Region`, `Block`), which `jsi lower` prints and the
+machine compiles. It runs when a script is loaded and at run time for a direct or indirect `eval` and for `Function`'s
+CreateDynamicFunction, so an AOT program needs no Arbace executable to evaluate code (JSS31 (a)'s reason). A unit's lowering is cached
+in the process by the SHA-256 of its text, goal and strictness (test262's harness files are lowered once a process, §11.7.2). TypeScript
+is stripped first (`Strip`, §9.5) and lowered as the JavaScript it becomes.
+
+#### 11.3.1 Early errors are the parser's
+
+The front end rejects what ECMA-262's early errors reject (§5), so lower assumes a valid tree and has no error of its own but a fault
+(a construct it does not know: an internal error, never a SyntaxError). The errors ECMA-262 raises later are ops' throws:
+GlobalDeclarationInstantiation's and EvalDeclarationInstantiation's conflicts (`js.global-declare`, `js.eval-declare`), Annex B's
+web-compatible assignment target (a ReferenceError when evaluated, §5's last item: `js.throw` of a ReferenceError at the target).
+
+#### 11.3.2 Scopes
+
+Lower runs ECMA-262's static semantics (VarDeclaredNames, LexicallyScopedDeclarations, the instantiations) over each function and
+block, then resolves every identifier to the innermost binding:
+
+- a binding no closure captures and no dynamic scope can reach: a frame **slot** (`js.get-local`);
+- a binding some inner function captures: a **cell** in its declaring frame's slot (`js.new-cell` when its scope is entered,
+  `js.get-cell`), read by the inner function through its closure (**captured**, `js.get-captured`);
+- a binding a **dynamic scope** can reach: a name in a declarative record (`js.scope-record`) or the global scope (`js.global-*`),
+  read by name (`js.name-get`), so that `with` (an object record pushed by `js.with`), a sloppy direct `eval`'s var declarations
+  (EvalDeclarationInstantiation adds them to the enclosing function's record) and a direct `eval`'s reads of any visible binding find
+  it. A function that holds a direct `eval` or a `with` (or encloses one through arrows, which share its scope) keeps every binding
+  visible from that point in records, its own and its enclosing functions' (QuickJS's way: the scope that `eval` can see is made of
+  records, the rest stays in slots).
+- an unresolved identifier: the global scope (`js.global-get`, a ReferenceError when absent; `js.global-typeof` for `typeof`).
+
+#### 11.3.3 TDZ, `this`, `arguments`, hoisting
+
+- **TDZ**: a lexical binding holds the hole until its declaration runs (`js.block`'s `:holes`, `js.new-cell`); a read or assignment
+  keeps `:tdz true` unless lower proves the binding initialized: the use follows the declaration in the same scope's straight-line
+  code (no loop back-edge or `switch` case between), or the use is in a closure made after the declaration in that code. A captured
+  binding read by a function declared before it (hoisted) keeps the check.
+- **`this`** is a frame's (`js.this`) after OrdinaryCallBindThis (the function's `:this` mode: undefined becomes the global object
+  and a primitive its wrapper in sloppy code); an arrow's and a direct eval's `this` is the enclosing function's, captured; a derived
+  constructor's `this` is a cell holding the hole until `super(...)` returns (a ReferenceError before, `js.super-call`'s binding twice
+  a ReferenceError after).
+- **`arguments`**: `js.arguments` at entry when the body uses it (or holds a direct eval) and no parameter or lexical binding of that
+  name shadows it; `:mapped` for a sloppy function with simple parameters, whose parameters are then cells the arguments exotic object
+  aliases (§11.5.4); unmapped otherwise.
+- **Hoisting**: the instantiations as ops at the start of a body (§11.2.3): `var` bindings set to undefined, function declarations'
+  closures made and bound, lexical bindings set to the hole. **Annex B's function in a block** (B.3.2.1 for functions, B.3.2.2 global
+  code, B.3.2.3 eval code): in sloppy code, when no conflict B.3.2 names exists, a `var` binding of the function's name is added to
+  the function (or global, or eval) scope, and at the declaration's place in the block the block's binding is copied into it
+  (`js.get-local` then `js.set-local`, or the record's ops): plain ops, the semantics being lower's.
+- **Completion values** for a script, an eval's code and `Function`'s body none: `js.completion` ops placed by UpdateEmpty's rules, so
+  `eval("1; if (true) {}")` gives 1 (94 files of test262's JS4 scope test completion values, their names `cptn-*`).
+- **Tail position** (ECMA-262's IsInTailPosition, strict code only): `js.call`'s `:tail true`, which the machine honours (§11.4.3).
+
+#### 11.3.4 Classes and literals
+
+Object literals become `js.object` and a `js.define-*` an element in order; classes ClassDefinitionEvaluation's order of steps as ops:
+the heritage, `js.class`, each element's key (computed keys in order) and `js.define-method` on the constructor or its prototype with
+the home object, the instance fields' initializer as a `js.func` of kind `:class-fields` named by `js.class-fields`, static fields and
+static blocks as such functions called once. Private names (JS5's) lower to `js.pending`.
+
+#### 11.3.5 `eval` at run time
+
+A direct eval (`js.eval`, chosen by lower where the callee is the identifier `eval`, parenthesized or not (a Reference, EvaluateCall's test; `(0, eval)(s)` is indirect)) runs,
+when the callee is the realm's %eval%: the front end parses the string with the context's options (strict when the caller is or the
+code says so; `new.target`, `super` property and call, `arguments` and class-field restrictions as the caller's function allows,
+the attributes of `js.eval` saying which), lower lowers it against the caller's records (the reachable bindings are records by
+§11.3.2), and the machine runs it in a new frame whose record chain is the caller's. An indirect eval and `Function` lower against
+the global scope.
+
+### 11.4 The frame machine
+
+#### 11.4.1 Closure compilation over heap frames
+
+The machine compiles each `js.func` once (when its first closure is made, cached on the unit's `Func`) into Go closures: one node per
+op, `func(f *Frame) Ctl`, a block a slice of nodes run in order. An op's node reads its operands from the frame's registers, calls
+its case (§11.6), writes its results into registers, and returns its control. A frame is a heap object: the agent, the function object
+and its captured cells, the registers (`:regs` values), the slots (`:slots`), `this`, `new.target`, the arguments, the record chain,
+the completion value and the return value.
+
+Why closures: the node is exactly the case wrapped (the staged definition's interpreter half, §11.6), with no decode step (a bytecode
+needs one per op) and no `switch` over the tree's kinds (a tree walk pays it per op and re-reads the attributes); the emitter's output
+(JS9) has the same shape with registers as Go locals, so the two halves differ only by the step they make static. The alternatives:
+a register bytecode (goja's family) is the faster interpreter in C, not clearly in Go, and needs its own encoder, decoder and
+disassembler beside the dialect; a tree walk over the dialect is the slower. Why registers rather than passing values between nested
+closures: an SSA value used twice, or across regions, needs a home anyway, and one convention keeps the node builders uniform; fusing
+single-use operands into their user is an optimization the machine may add without changing the dialect.
+
+**The speed it needs** (estimates, to measure at JS4.2b): JS4's test262 scope is 39,996 runs (§11.7.4). Each run makes a realm,
+evaluates its harness files (lowered once a process and cached) and the test (parsed, lowered, run). At an estimated 2-10 ms of CPU a
+run (the parse and the realm dominate; a test's own code is small) the whole scope is about 1.5-7 CPU minutes, under 2 minutes of wall
+at `--jobs 4`; the bound the check is designed to is 60 ms a run on average (10 minutes of wall at `--jobs 4`). Each run has a step
+limit (loop back-edges and calls counted, an abort past it) and each shard a CPU-time limit with a quiet retry (`bin/lib/limit.bash`'s
+way), so a machine's bug that loops costs one row, not the run.
+
+#### 11.4.2 Completions and exceptions as a channel
+
+A node returns a `Ctl`: normal, break (target id), continue (target id), return (the value in the frame), throw. A **throw** is the
+agent's exception register (`ag.exc`, a JavaScript value, and a flag, since `undefined` can be thrown): a case that throws sets it
+and returns, and a node whose op has the `:throws` trait returns `Ctl` throw when it is set; a node whose op cannot throw tests
+nothing. `js.try` runs its body's nodes; on throw it clears the register and runs the catch region with the value as its block's
+argument; its finally region runs after either with the pending `Ctl` saved, which resumes unless the finally region's own `Ctl` is
+abrupt. Loops and labels consume the break and continue that name them. No Go panic and no `recover` in JavaScript-to-JavaScript
+execution, whose throws are frequent in test262 (4,941 of JS4's 21,329 files use `try` or `assert.throws`).
+
+The built-ins (rt) throw the same way (`return ag.Throw(TypeError, "...")`, which sets the register and returns the zero value), and
+ECMA-262's `?` is a test of the register after a call (`v := ToNumber(ag, x); if ag.Abrupt() { return nil }`): the spec's algorithms
+keep their steps. A Go panic of `*Throw` exists only across host boundaries that cannot return a register (wai's `gojs` imports,
+JS7), as wai's `*JSThrow` today. An **abort** (a `js.pending` reached, the step limit, an internal fault, the call depth past its limit
+when the RangeError itself cannot be made) is a Go panic of `*Abort` recovered by the driver at the run's top: no `finally` runs, the
+run's outcome is the abort with its reason. The call depth: a counter on the agent, a RangeError past a limit (implementation-defined,
+set at JS4.2b, so a deep recursion is a RangeError and not Go's stack overflow).
+
+#### 11.4.3 Calls and proper tail calls
+
+`js.call` on a function object enters [[Call]] (§11.5.2): an ordinary function makes its frame and runs its compiled body; a built-in
+calls its Go function. A **tail call** (`:tail true`, strict code) returns `Ctl` tail-call with the callee and arguments in the frame,
+and the [[Call]] loop of the caller's caller reuses its position (a trampoline), so a strict recursion in tail position runs in
+constant Go stack: test262's 34 `tcoHelper.js` files of JS4's scope recurse 100,000 deep (`$MAX_ITERATIONS`). ECMA-262 makes proper
+tail calls part of the language (stage 4, in scope by JSS7 (a)); none of the 34 calls through `Function.prototype.call` or `apply`.
+
+#### 11.4.4 Suspension (JS5) and the job queue
+
+A generator's, async function's or async generator's body runs on a one-shot coroutine (`iter.Pull`'s runtime coroutine, `newcoro` and
+`coroswitch`, present in TamaGo's go1.27.1: `src/iter/iter.go` `Pull`, `src/runtime/coro.go`): `js.yield` and `js.await` switch to the
+resumer with the frame (already on the heap) left as it is, and resume with the sent completion. This is CRS7 (b)'s one-shot delimited
+control as Go gives it, and the lowering into the control dialect (CR7) maps `js.generator-start` to a prompt and `js.yield` to a
+suspension. Rejected: a state machine made by the lowering (regenerator's way), which splits every region around a `yield`, `try` and
+`finally` included, and gives up the structure the dialect keeps; CPS (CRS7 (c)). Whether coroutines work in a `GOOS=js` build is JS8's
+to measure (an estimate: they are the runtime's, not the OS's). **The job queue's hook**: the agent's queue of jobs (HostEnqueuePromiseJob
+and the cleanup of FinalizationRegistry, JS5), drained by the host after a script's evaluation and between macrotasks (JSS12 (a)); JS4
+has the queue and the hooks and no job makes one.
+
+### 11.5 Values and the object protocol (JSS32 (a))
+
+#### 11.5.1 Values
+
+`Value` is a Go interface; its concrete types: `Undefined` and `Null` (empty structs, one value each), `bool`, `float64` (Number; NaN
+canonical, -0 kept), `*String`, `*Symbol` (its description, and its key when registered by `Symbol.for`; the well-known symbols shared
+by every realm of the agent cluster), `*BigInt` (`math/big`; its operations JS5's), and `Object` (§11.5.2). A type switch is the
+dispatch, CRS4 (b)'s messages over native representations, and wai's values have the same Go shape (§11.5.5). A float64 boxed into the
+interface costs an allocation; small integers are kept in a table of boxed values made once (an optimization the slice may measure, not
+a second number type: ECMA-262's Number is one type).
+
+**Strings** (JSS9 (a)): `*String` is UTF-16 code units, stored as bytes (the Latin-1 form) when every unit is below 256, else as
+`[]uint16`; a concatenation past a length makes a rope (left, right, length), flattened when indexed. A lone surrogate is a unit like
+any other; a Go string (UTF-8) appears only at host boundaries, a lone surrogate there U+FFFD. Property keys are **interned**: a
+`*String` key is the one atom of its units (a process-wide table, a mutex when JS5's agents share it), so a shape's lookup compares
+pointers; an array index (a canonical numeric string up to 2^32-2) is a key of its own kind holding the number.
+
+#### 11.5.2 The protocol
+
+```go
+type Object interface {
+    GetPrototypeOf(ag *Agent) Object                    // [[GetPrototypeOf]] (nil: null)
+    SetPrototypeOf(ag *Agent, proto Object) bool        // [[SetPrototypeOf]]
+    IsExtensible(ag *Agent) bool                        // [[IsExtensible]]
+    PreventExtensions(ag *Agent) bool                   // [[PreventExtensions]]
+    GetOwnProperty(ag *Agent, k Key) (Desc, bool)       // [[GetOwnProperty]] (false: undefined)
+    DefineOwnProperty(ag *Agent, k Key, d Desc) bool    // [[DefineOwnProperty]]
+    HasProperty(ag *Agent, k Key) bool                  // [[HasProperty]]
+    Get(ag *Agent, k Key, receiver Value) Value         // [[Get]]
+    Set(ag *Agent, k Key, v Value, receiver Value) bool // [[Set]]
+    Delete(ag *Agent, k Key) bool                       // [[Delete]]
+    OwnPropertyKeys(ag *Agent) []Key                    // [[OwnPropertyKeys]]
+}
+type Callable interface { Object; Call(ag *Agent, this Value, args []Value) Value }                      // [[Call]]
+type Constructor interface { Callable; Construct(ag *Agent, args []Value, newTarget Object) Object }   // [[Construct]]
+```
+
+Every method throws through the register (§11.4.2). The built-ins, the machine's property ops, the hosts (test262's now, the page world
+and the Bun layer later) reach objects only through this interface and ECMA-262's abstract operations written over it (`Get`, `Set`,
+`CreateDataPropertyOrThrow`, `OrdinaryGetPrototypeOf`, ...); the ordinary object's storage is reached only by its own methods and by
+the machine's fast paths for ordinary objects (named in the machine's files, a list the case-shape check prints). So the managed dialect
+can later implement the same interface (JSS32 (a)'s reason), and Proxy is the protocol's own test: every trap is one of its methods.
+
+#### 11.5.3 Ordinary objects
+
+`*Ordinary` holds the prototype, the extensible flag, a class tag for internal slots ([[ErrorData]], [[BooleanData]], ...), a
+**shape** and the property values in a slice, and the **elements** (array indices) in a dense slice while dense, else in a map of
+indices kept sorted for [[OwnPropertyKeys]]. A shape is an immutable node (parent, key, attributes, the value's index) with a table of
+transitions, shared by objects built alike, so property order is creation order for free; an object with many properties or a deleted
+one moves to a dictionary of its own. The order ECMA-262 asks (integer indices ascending, then strings, then symbols, in creation
+order) is the elements' then the shape's. Accessors hold their getter and setter in the value slot. Inline caches keyed by shape at
+property sites are the machine's later optimization (and AOT's, §7); JS4 measures before adding them.
+
+#### 11.5.4 Exotic objects, functions and the realm
+
+- **Exotic objects in JS4**: Array ([[DefineOwnProperty]] of `length` and indices), String (its indices and `length`), the arguments
+  object (mapped: indices aliasing the parameters' cells until deleted or redefined), the bound function, Proxy (every method a trap
+  with its invariants), and the global object (ordinary, the realm's). Integer-indexed typed arrays and module namespaces are JS5's.
+  Each is a Go type embedding `*Ordinary` and overriding the methods ECMA-262 overrides.
+- **Function objects**: an ordinary function (`*Function`: its compiled `Func`, its captured cells, its realm, `this` mode, home object,
+  fields, kind, constructor kind, strictness, source range) and a built-in (`*Builtin`: a Go function `func(ag *Agent, this Value,
+  args []Value, newTarget Object) Value`, its realm, `length` and `name`, made by CreateBuiltinFunction). `%ThrowTypeError%` once a realm.
+- **The realm** is a value: its intrinsics (an array indexed by a Go enumeration of ECMA-262's well-known intrinsics, §6.1.7.4's table, plus the
+  ones the algorithms name), its global object and global environment (the object record and the declarative record of
+  GlobalDeclarationInstantiation), its [[TemplateMap]] and its host's hooks. `NewRealm(ag)` builds every intrinsic eagerly (a fresh
+  realm per run is test262's rule; its cost is measured at JS4.1). An agent holds its current realm, the exception register, the job
+  queue and the call depth; `$262.createRealm` is `NewRealm` on the same agent; every function knows its [[Realm]], so cross-realm
+  `instanceof`, GetFunctionRealm and the prototypes of objects made by another realm's constructors are as ECMA-262 says.
+- **The host's hooks** (an interface the host gives `NewRealm`): HostEnsureCanCompileStrings, HostEnqueuePromiseJob,
+  HostMakeJobCallback, HostCallJobCallback, HostPromiseRejectionTracker, HostEnqueueFinalizationRegistryCleanupJob,
+  HostLoadImportedModule, HostGetImportMetaProperties, HostHasSourceTextAvailable, and the globals the host defines (test262's `print`
+  and `$262`, §11.7.1). JS4 calls the ones its built-ins reach; the others are declared and JS5's.
+
+#### 11.5.5 wai's values: what moving means
+
+wai has, for its headless `gojs` world (doc/wasm/WAI.md §10), 4,585 lines of JavaScript on its side (`go/arbace/wai/`: `js.ae` 365,
+the values; `jsrt.ae` 1,248, a realm and the conversions; `jseval.ae` 1,152, a subset evaluator; `gojs.ae` 911, `gojsnode.ae` 475 and
+`gojspage.ae` 434, the import ABI and the fakes). Its values are the same Go shape as jsi's (a bool, a float64, a string, a symbol, an
+object) but their strings are Go strings (UTF-8, a lone surrogate not representable: against JSS9), their objects a map with a key
+order and no shapes, their functions two Go fields rather than [[Call]] and [[Construct]], and their throws Go panics (`*JSThrow`).
+Its 47 rows (`bin/wai js`, `test/wasm/js-results.edn`) judge it.
+
+**Decided: jsi's values and realm are new, after ECMA-262 and the protocol; wai's move onto them at JS7, not at JS4.** JS4 ports the
+pieces of wai that are ECMA-262's algorithms (Number::toString, StringToNumber, the conversions; Date's day arithmetic waits for JS6)
+into rt over jsi's values, each file saying what it ports from (wai is Arbace's own: no licence entry). wai is not edited by JS4: its
+files, its build, its 47 rows and its keys stay as they are. At JS7 the page world (`go/arbace/js/page`, §13.1 of the survey) takes
+`gojspage`'s fakes as protocol objects, `gojs`'s 24 imports and reference table import `arbace/js/rt` (wai's build then prints
+`go/arbace/js` beside its forms: both crop paths, no key moves), `js.ae`, `jsrt.ae` and `jseval.ae` are deleted (jsi's eval replaces
+the subset, WAS17 (b)'s note), and the 47 rows, unchanged, are that move's judge (the survey's JS7 exit). Rejected: moving wai's
+values into jsi now, which would give jsi Go strings, a map per object and panics for throws, against JSS9 and JSS32, and then rewrite
+them in place; and a shared package now, which jsi would not use. The cost of the choice is two value models from JS4 to JS7, wai's
+small and frozen.
+
+### 11.6 Staged definitions (JSS30 (c))
+
+Each op is **defined once**: its signature in `go/arbace/js/ir`'s table (§11.2.5: data, read by lower, the printer, the verifier, the
+inventory and the machine) and its semantics in one **case**, a top-level Go function of rt's `ops_*.go` files:
+
+```go
+// op_binary is js.binary's case: s its statics (the operator, decided when the node is made), a and b its operands.
+func op_binary(ag *Agent, f *Frame, s *static_binary, a, b Value) Value { ... }
+func make_static_binary(op *ir.Op) static_binary { ... } // the statics, from the op's attributes
+```
+
+The shape every case keeps (F1 (a)'s and F7's discipline, `arbace.c2j.node`'s `defnode`: one text read twice):
+
+- its parameters are the agent, the frame, its statics (a struct made by `make_static_NAME` from the attributes when the node is
+  made: defnode's `(static T form)`), its operands (`Value`), its regions (`Region`, a function the case calls to run one: defnode's
+  `(run ...)`) and nothing else; it returns a `Value` (an op with a result), a `Ctl` (a control op), or both for two-result ops;
+- it reaches only its parameters, its locals, rt's functions and constants: no package variable but through the agent, no closure
+  it keeps, no `recover`;
+- an op whose case can throw has the `:throws` trait.
+
+**The interpreter's half**: the machine's node for an op is its case called with the statics made once and the operands read from
+registers: one line a op in rt's node table (`nodes[ir.Binary] = node2(make_static_binary, op_binary)`, a builder per arity), glue
+the case-shape check holds complete (an op without a node, or a node without its case, fails). **The emitter's half** (JS9, JSS30
+(c)'s "for AOT later"): the case's Go forms, read as data, inlined at each op with the operands replaced by the registers' Go locals,
+the statics lifted as constants and a region's call replaced by its region's emitted code, as mliri's m2g-cases inlines its
+registered closures (doc/mlir/MLIRI.md §9, DECISION 633-N6 (a); there the cases are closures run symbolically, here they are plain
+functions whose shape is checked from the first day, so nothing is refused). **Now**: JS4 builds the interpreter's half only, and
+`arbace.js.cases` (`arbace/js/cases.ae`) reads rt's Go forms (`go/arbace/js/rt/ops_*.ae`) and checks every case's shape against the
+table, so that the emitter can be written at JS9 without touching a case. Structural ops (`js.if`, `js.loop`, `js.try`, `js.label`)
+are cases like the others, their regions parameters: one discipline, no hand-written control in either half.
+
+### 11.7 The checks: own verdicts
+
+No engine runs at check time: no node, no bun, no QuickJS, no browser. jsi runs each run and prints its **outcome** (completed; threw,
+with the value's constructor's name and its message as `ToString` gives it; rejected by the front end, with its constructor; aborted,
+with the abort's reason); `arbace.js.check` (`arbace/js/check.ae`, on stage 0) plans the runs from each test's own metadata and judges
+each outcome against it, so a control can judge one run's outcome against another case's metadata without running again (wai's `vs`
+controls' way).
+
+#### 11.7.1 test262's harness and host
+
+- **The harness**: `harness/assert.js` (184 lines) and `harness/sta.js` (28: `Test262Error`, `$DONOTEVALUATE`) evaluated as scripts in
+  the run's realm before the test, then each of the test's `includes:` in order, unless the test is `raw`; each a Script of its own
+  (one ScriptEvaluation each, in the test's strictness, lowered once a process and cached by digest: `propertyHelper.js`, 575 lines,
+  is included by 2,015 of JS4's files). The test is parsed before any harness file runs, so a parse negative evaluates nothing.
+- **The host** (`go/arbace/jsi`'s test262 host): `print` (writes its argument's ToString to the run's output), and `$262` with
+  `createRealm` (a new realm on the run's agent, its own `$262`), `evalScript` (ParseScript and ScriptEvaluation in that realm; a
+  SyntaxError thrown into the caller), `global`, `gc` (Go's `runtime.GC`; its users are JS5's WeakRef and FinalizationRegistry tests),
+  `IsHTMLDDA` (an object whose `typeof` is `"undefined"`, falsy, `== null`: Annex B's [[IsHTMLDDA]]), `detachArrayBuffer`
+  and `agent` (JS5's: absent), `AbstractModuleSource` (stage 3's source phase imports: absent). In JS4's scope 99 files call
+  `$262.createRealm`, 31 `$262.evalScript`, 24 use `$262.IsHTMLDDA`; none `detachArrayBuffer`, `agent` or `gc` (measured).
+- **Flags**: no flag, two runs (sloppy, then strict: the text unchanged, the strictness the front end's option, §7's `--strict`, so
+  positions stay); `onlyStrict` the strict run only; `noStrict` the sloppy run only; `raw` one sloppy run of the text alone, no
+  harness; `module` and `async` (JS5's) not run; `CanBlockIsFalse`, `CanBlockIsTrue` (JS5's agents) not run.
+- **The judge**: a positive run passes when it completes with nothing uncaught; a `negative:` run passes when it ends as its `phase`
+  and `type` say: `parse`, rejected by the front end with that constructor (the 2,079 parse negatives of JS4's scope, all SyntaxError);
+  `runtime`, an uncaught throw whose constructor's name is `type` (30: Test262Error 12, ReferenceError 11, SyntaxError 4, EvalError 3);
+  `resolution` (modules') none in JS4's scope. Messages are not judged (test262 states none).
+
+#### 11.7.2 QuickJS's tests by their own asserts
+
+`test_language.js` (654 lines, 24 test functions called at its end), `test_closure.js` (221, 7) and `test_loop.js` (402, 18), at the C
+crop's pin (`:ccorpus2-v1.6.0`, QuickJS 2025-09-13, `test/js/corpora.edn`'s `:quickjs`): each is a script that defines its own `assert`
+(throwing an `Error` with "assertion failed: got |...|, expected |...|") and calls its test functions; it passes when it completes with
+nothing uncaught. One row a file; a failure's reason names the test function whose call let the exception out (the top-level call's
+position). What they need, measured in the files: `test_loop`'s `test_for_in_proxy` (line 170) a Proxy with `ownKeys` and
+`getOwnPropertyDescriptor` traps, which moves Proxy into JS4 (§11.1, 7); `test_language`'s `test_regexp_skip` (380) evaluates a regular
+expression literal as a destructuring default, so JS4 makes RegExp objects (`source`, `flags`, `lastIndex`, `toString`; their matcher
+JS6's, a run that reaches it pending); its `test_parse_semicolon` (569) declares a generator and an async function and never calls
+them, so lower lowers both (§11.2.3); `test_closure`'s `test_with` (151) and its arrows' direct evals of `this`, `new.target` and
+`super.f()` (127-144) need JS4.4's records.
+
+#### 11.7.3 The records
+
+- `test/js/check-eval.edn`: one row a run, `[ID RESULT REASON]`, as bin/reap's `:results` reader reads them (header `;; (verdict own)`
+  and `;; (directories ...)`, the directories the record covers), sorted by ID. ID `test262:PATH` (the sloppy run, or a flagged file's
+  only run), `test262-strict:PATH` (a both-mode file's strict run), `quickjs:tests/FILE`; RESULT `:pass`, `:fail` (REASON the
+  outcome against the expectation: `uncaught Test262Error: ...`, `expected SyntaxError at parse, completed`, `aborted: JS5: generators`)
+  or `:skip` (planned and not run, REASON the milestone and the feature: `JS5: async-functions`). Written by `bin/jsi check --record`
+  from a run whose every row is in a class.
+- `test/js/divergences-eval.edn`: the classes, goi's format (`:id`, `:title`, `:kind`, `:why`, `:decided`, `:match` on the REASON):
+  `:js5` and `:js6` (kind `:pending`, matching `^JS5: ` and `^JS6: `, the later milestones' rows, run or planned), `:js4-later`
+  (kind `:pending`, matching `^JS4\.[0-9]`: a JS4 slice not yet built, **empty at JS4's exit**), and design classes as they are met,
+  each with its reason and where it was decided (an implementation-defined result, ECMA-262's clause named).
+- `test/js/check-lower.edn`: the lower level's rows (§11.7.5), the same shape.
+- `test/js/controls-eval.txt`, `test/js/controls-lower.txt`: the negative controls (§11.7.6), wai's format (`ID SUBJECT MODE
+  [OTHER]`, `_control/` lines that must fail, `_check/` lines that must pass).
+- `test/js/dialect.edn` (the table, §11.2.5), `test/js/inventory.edn` (§11.2.5); the slice-1 cases (§11.8).
+
+#### 11.7.4 What JS4's record covers (measured)
+
+At test262's pin, the files of JS4's directories but `_FIXTURE.js` files (`find test/language test/built-ins/DIR test/annexB ...
+-name '*.js' ! -name '*_FIXTURE.js'`), their front matter read for flags, features (multi-line lists too), includes and `negative:`
+(an awk reader, not committed), each file classed by the first that applies: a feature of `test/js/features.edn`'s `:out-of-scope`
+(not recorded, JSS7 (a)); the module goal (the `module` flag, `language/module-code`, `language/import`, `language/export`,
+`dynamic-import`, `import.meta`); async (the `async` flag, the features `async-functions` and `async-iteration`, the `async-*`,
+`for-await-of` and `await` directories); private names (the `class-*-private*` features); generators (the feature, the `generators`
+and `yield` directories); a JS5 built-in's feature (Promise, Map, Set, the weak ones, the buffers and typed arrays, Atomics, BigInt,
+the iterator helpers, explicit resource management, ...); a JS6 feature (RegExp's and Date's); else JS4's own.
+
+| directories | files | not recorded (out of scope) | JS5, `:skip` | JS6, `:skip` | JS4's own (runs) |
+|---|---:|---:|---:|---:|---:|
+| `language/` | 23,979 | 532 | 12,823 (async 5,753, private names 2,881, generators 2,502, modules 1,292, built-ins 395) | 139 | 10,485 (19,333) |
+| the core built-ins (below) | 10,310 | 35 | 299 | 119 | 9,857 (19,484) |
+| `annexB/language`, `annexB/built-ins/{Array,Function,Object,String,escape,unescape}` | 999 | 0 | 6 | 6 | 987 (1,179) |
+| **JS4's directories** | **35,288** | **567** | **13,128** | **264** | **21,329 (39,996)** |
+
+The core built-ins' directories (JS4's own files): Object 3,370, Array 2,909, String 1,134, Function 480, Number 338, Math 312, Proxy
+307, Reflect 153, JSON 139, NativeErrors 94, Symbol 79, Error 57, Boolean 51, AggregateError 25, ArrayIteratorPrototype 18,
+ThrowTypeError 14, eval 9, StringIteratorPrototype 7, and the global functions and values 361 (parseInt 55, decodeURIComponent 56,
+decodeURI 55, parseFloat 54, encodeURI 31, encodeURIComponent 31, global 29, isFinite 15, isNaN 15, undefined 8, Infinity 6, NaN 6).
+JS4's own files by flags: 18,667 both modes, 2,093 `noStrict`, 539 `onlyStrict`, 30 `raw`. The other built-ins' directories
+(Promise, Map, the typed arrays, RegExp, Date, Temporal, ...) are not in JS4's record: their milestones add them. A `:skip` row is
+planned from its metadata, never run, so JS5 turns it into a run in place.
+
+#### 11.7.5 The lower level
+
+`bin/jsi lower-check`: every JS4-scope file (and the harness files and QuickJS's three) lowered by jsi in each mode it runs in,
+printed, read by `arbace.js.dialect`, verified, printed again equal to jsi's print; `jsi dialect` equal to `test/js/dialect.edn`; the
+inventory complete; `arbace.js.cases`' shape check. One row a lowered unit in `test/js/check-lower.edn`. Its controls: a print with one
+operand dropped from an op must fail the verifier; a print with an op renamed to one the table lacks must fail; the two prints judged
+against a perturbed one must fail; the inventory with an op left out must fail; a case with an extra parameter must fail the shape
+check.
+
+#### 11.7.6 The negative controls (GTS81 (a)), each judged by the family's own judge
+
+- a parse-negative run judged as positive (must fail); a positive run judged against a `runtime` TypeError negative's metadata (must
+  fail); a runtime negative judged with another `type` (must fail);
+- a `noStrict` file that uses `with` run strict (must fail: the strictness is applied); a file that includes `propertyHelper.js` run
+  without it (must fail: the includes are loaded);
+- a copy of `test_closure.js` with its first `assert`'s expected value changed (must fail: QuickJS's asserts are live);
+- a run whose realm is shared with the run before it, that run having made a non-configurable global its test then redeclares (must
+  fail: each run's realm is fresh);
+- `_check/` lines: the same subjects judged against their own metadata (must pass).
+
+### 11.8 The slices (in the task's order; estimates in working days)
+
+Each slice is one agent's run: it lands with its check green against its record (rows of slices not done classed `:js4-later`, so
+every row is in a class at every slice's end), its controls failing as they must, this section brought in step, and the seven keys
+unchanged. A failure's reason names the slice that brings what it lacks (a node not built yet aborts with `JS4.N: WHAT`), so the
+`:js4-later` rows say which slice they wait for.
+
+| slice | adds | targets (measured) | its own check and controls | estimate |
+|---|---|---|---|---:|
+| **JS4.1** values and the realm | rt's values (§11.5.1: `*String` and its three forms, the atoms, `*Symbol`, `*BigInt`'s type), the protocol (§11.5.2), `*Ordinary` with shapes and elements, Array's and String's exotic methods, the realm with its intrinsics' skeleton (%Object.prototype%, %Function.prototype%, %ThrowTypeError%, the global object, the error constructors' shells), the conversions (ToNumber, ToString, Number::toString, StringToNumber, ToPropertyKey, SameValue, IsLooselyEqual) | none of test262 yet (no machine) | `jsi selfcheck values|realm` over `test/js/jsi/values.txt` (cases a line, `ID OP ARGS => EXPECTED`, the expected values ECMA-262's algorithms give, written from the spec: own verdicts) and the realm's checks (two realms' intrinsics distinct, the prototype chains, [[OwnPropertyKeys]]' order), judged by `arbace.js.check`; controls: a case with its expected value changed, a realm check against one intrinsic shared | 2-3 |
+| **JS4.2a** the dialect and the IR compiler | `go/arbace/js/ir` (the structures, the table, the printer), `go/arbace/js/lower` (§11.3 whole: scopes, TDZ, closures, hoisting, Annex B's function in a block, classes but private names, generators and async lowered), `jsi lower`, `jsi dialect`, `arbace.js.dialect`, `test/js/dialect.edn`, `test/js/inventory.edn`, `arbace.js.cases` | every file of JS4's scope lowered (21,329, in each mode: 39,996 units, and the harness's and QuickJS's) | §11.7.5's lower level and its controls | 4-6 |
+| **JS4.2b** the frame machine | the closure compiler, frames, registers, the node table, calls ([[Call]], [[Construct]], `new`, super calls), proper tail calls, the step and depth limits, the aborts; the plain test262 host (`print`, the harness and includes as scripts, positive and parse-negative judging), `bin/jsi run|check`, the record | `language/` but the directories of JS4.3 and JS4.4: 9,356 files (classes 2,108 among them: `statements/class` 1,104, `expressions/class` 899, `super` 92, `new.target` 13), each passing or `:js4-later` | the record's first write; controls: parse-negative as positive, the shared realm | 3-5 |
+| **JS4.3** exceptions | `js.try`'s catch and finally, `js.throw`, every throw site of the machine and rt as a realm's error object, the call depth's RangeError, completion values (`js.completion`), the runtime-negative judge | `language/statements/{try,throw}` (201) and every file whose `assert.throws` or `try` waited (4,941 use them); the completion values' 94 `cptn-*` files | controls: a positive run against a runtime negative's metadata, a runtime negative with another `type` | 2-3 |
+| **JS4.4** strict and sloppy | records (`js.scope-record`, `js.with`, `@@unscopables`), direct and indirect eval, EvalDeclarationInstantiation, `Function`'s CreateDynamicFunction (189 files spell a call of `Function(`, a grep), OrdinaryCallBindThis' coercion, the mapped arguments object, Annex B's runtime semantics (function in a block, B.3.2.1-B.3.2.3), strict mode's runtime errors (assignment to an unresolvable or read-only binding, `delete` of a non-configurable property, `caller` and `callee`'s poison) | `language/{eval-code 293, function-code 217, global-code 38, arguments-object 128, directive-prologue 62, identifier-resolution 14}`, `statements/with` 176, `annexB/language` 841, `built-ins/eval` 9: 1,778; QuickJS's `test_closure` | control: a `noStrict` file with `with` run strict | 3-4 |
+| **JS4.5a** core built-ins: objects and functions | Object, Function (but its constructor, JS4.4's), Reflect, Symbol, Boolean, Error, NativeErrors, AggregateError, %ThrowTypeError%; Annex B's `__proto__` and the legacy accessors | 4,323 (+7 of `annexB/built-ins`) | the record; control: propertyHelper's run without its include | 3-5 |
+| **JS4.5b** Array | Array and its iterator, the array exotic's corners (`length` and species) | 2,927 (+1) | the record | 2-3 |
+| **JS4.5c** strings, numbers, Math, JSON, the globals | String (but its RegExp methods, JS6's) and its iterator, Number (with `toFixed`, `toPrecision`, `toExponential` exact, QuickJS's `dtoa.c` as their reference), Math, JSON, `parseInt`, `parseFloat`, the URI functions, `isNaN`, `isFinite`; Annex B's string methods, `escape`, `unescape`; RegExp objects without the matcher | 2,291 (+138); QuickJS's `test_language` | the record; control: `test_closure.js` with an assert inverted | 2-4 |
+| **JS4.5d** Proxy | Proxy's exotic object (every trap and invariant), `Proxy.revocable` | 307; QuickJS's `test_loop` | the record | 1-2 |
+| **JS4.6** test262's host | `$262` (`createRealm`, `evalScript`, `global`, `gc`, `IsHTMLDDA`), `raw`, the whole judge, the record covering §11.7.4's directories, the classes with `:js4-later` empty, every control of §11.7.6, the essential subset (`test/js/essential-eval.txt`, for JS12's gate fragment), the Makefile's `jsi-*` targets, JS5's and JS6's re-estimate | the 99, 31 and 24 files of `$262`'s three, the 30 `raw` files; **JS4's exit**: QuickJS's three pass, every row of the record passes or is in a class, `:js4-later` empty | all of §11.7.6 and §11.7.5 | 2-3 |
+
+**JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
+protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
+recorded as `:skip` rows of JS5 and JS6 (§11.7.4): modules, async, generators' runs, private names, the JS5 built-ins, BigInt's
+operations, RegExp's matcher, Date; not in JS4's record: the other built-ins' directories.
+
+### 11.9 Layout and keys
+
+| path | what | key |
+|---|---|---|
+| `go/arbace/js/ir.ae`, `go/arbace/js/ir/` | package `arbace/js/ir`: the dialect's structures, table, printer | crop path `go/arbace/js/*` |
+| `go/arbace/js/lower.ae`, `go/arbace/js/lower/` | package `arbace/js/lower`: the IR compiler | `go/arbace/js/*` |
+| `go/arbace/js/rt.ae`, `go/arbace/js/rt/` | package `arbace/js/rt`: values, the protocol, objects, the realm, the built-ins (`lib_*`), the machine, the cases (`ops_*`), the node table | `go/arbace/js/*` |
+| `go/arbace/jsi/` | the driver's new verbs (`run`, `lower`, `dialect`, `selfcheck`, the test262 host and its batch) | `go/arbace/jsi/*` |
+| `arbace/js/{check,dialect,cases}.ae` | `arbace.js.check`, `arbace.js.dialect`, `arbace.js.cases` | `arbace/js/*` |
+| `bin/jsi`, `bin/lib/jsi/*.bash` | the command (`build`, `run`, `lower`, `lower-check`, `check`, `selfcheck`) and its libraries | `bin/jsi` outside every key's roots (as `bin/repr-js`, §20.8's state 2), `bin/lib/jsi/*` a crop path |
+| `test/js/...`, `doc/js/...` | the records, the cases, this section, doc/js/JSI.md | outside every key's roots |
+| `Makefile` | `jsi-*` targets (JS4.6) | outside every key's roots; `make check-makefile` checks them |
+
+Three packages, not one: lower and the printer serve tools that run nothing (`jsi lower`), and the machine needs lower at run time
+(`eval`), so `ir` ← `lower` ← `rt` is the acyclic order (`rt` imports both; `lower` imports the front end `arbace/js` and `ir`). The
+machine and the built-ins share one package because ECMA-262's run-time algorithms call each other both ways (a built-in calls the
+machine through [[Call]], the machine throws the realm's errors, `eval` lowers and runs) and Go forbids the import cycle; the protocol's
+boundary inside it is kept by §11.5.2's rule. `bin/lib/repr-js/build.bash`'s `jsi_key` hashes `go/arbace/js` and `go/arbace/jsi`
+whole, so the new packages are in jsi's build key with no edit. The other driver's verbs (`jsi dump`, `strip`, the TypeScript verbs)
+stay as they are.
+
+**The keys**: every new path is under `arbace_crop_paths`' JavaScript lines (`go/arbace/js.ae 'go/arbace/js/*' go/arbace/jsi.ae
+'go/arbace/jsi/*' arbace/js.ae 'arbace/js/*' 'bin/lib/repr-js/*' 'bin/lib/jsi/*'`, JS0's) or outside every key's roots, so no key
+moves (each slice's commit checks the seven keys equal to its base's). **Nothing needs adding** to `arbace_crop_paths` or to CLAUDE.md's
+two lists that `test/docs/claude-md-test.bash` holds equal to it (the crops' Go forms `go/arbace/{...}` and script libraries
+`bin/lib/{...}`, which name `js`, `jsi`, `repr-js` already), on one rule: JS4 adds no top-level `go/arbace/NAME.ae` package and no
+`bin/lib/NAME/` library (the packages above are nested under `go/arbace/js/`, as `go/arbace/clib/`'s are). wai is not edited (§11.5.5).
+CLAUDE.md's prose names jsi only through repr/js today; describing `bin/jsi` there is the main session's when JS4 lands.
+
+### 11.10 Questions for the user
+
+None. The design met these, and decided each (the place it is argued): the home of the section (§11, opening); wai's move at JS7
+(§11.5.5); Proxy and Reflect into JS4 (§11.7.2), since §15's exit requires `test_loop`; proper tail calls in JS4 (§11.4.3, JSS7 (a)'s
+scope); Annex B's `language/` and core built-ins in JS4's record (§11.7.4: sloppy mode's semantics have no other milestone); JS5's and
+JS6's files as planned `:skip` rows rather than unrecorded (§11.7.3: "each case passes or is classed", and JS5 flips them in place);
+the inventory in `test/js/` until CRS22 places inventories (§11.2.5); the dialect's spelling ahead of CR1 (§11.2.6, JSS29 (c)'s
+mitigation, the user's ruling). The survey's §15 row for JS4 ("values (wai's moved)", 15-25 days) is read through §11.5.5 and §11.8.
