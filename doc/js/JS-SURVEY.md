@@ -5,6 +5,11 @@ scoped by the user to two targets. This is a design document only. No code under
 `test/` changed. The only files written are this one, a journal entry and one AGENDA line. Nothing here is adopted: the decisions
 are the user's, as proposals JSS1-JSS28 (§16). The milestones are JS0-JS12 (§15), with five optional ones.
 
+**The user's decisions (2026-12-10; queue 658):** JSS1 (a), JSS2 (a), JSS4 (a), JSS5 (a), JSS6 (a) and JSS7 (a), as recommended;
+JS0-JS2 (read and print) started. JSS3, JSS13 and JSS14 (the engine's route, eval's representation, AOT) are to be revised before
+JS4 against the core's rulings of 2026-12-08 (doc/CORE-SURVEY.md, CRS1 (c), CRS2 (b)): no eval or AOT code until the user rules on
+the revised options. §20, the refresh of 2026-12-10, restates the route (JSS29-JSS32), the facts and the keys, and adds JSS33-JSS35.
+
 The user's scope (2026-12-01, condensed in the brief): "Javascript is a mixed bag: the browser side is a markup mess imho, while it
 is a thriving ecosystem for visually attractive pitches, supporting as a crop may yield funding. The server side is a dangerous
 scaffolding, while the bun framework made this harness possible and indeed being excellent. So maybe the two areas of js i am
@@ -63,7 +68,7 @@ Contents: Summary · 1 What parity means · 2 JavaScript and TypeScript, precise
 forms · 5 Read and print · 6 eval: jsi · 7 AOT · 8 The corpora and the judges · 9 Target 1: the page · 10 Target 2: Bun · 11 What
 the pitch can show, and when · 12 Independence and the oracle tier · 13 Layout, keys, row, gate and budget · 14 The standing goal
 and when the crop enters the scores · 15 Plan (JS0-JS12) · 16 Proposals (JSS1-JSS28) · 17 What to decide first · 18 Risks ·
-19 Sources.
+19 Sources · 20 Refresh, 2026-12-10 (write-ahead).
 
 ## Summary
 
@@ -703,24 +708,32 @@ plumbing and JS12; Opus for JS1's parser and early errors, JS4-JS6, JS9, JS10's 
 
 Each with options, the recommended one named. `JSS` was free on `mac/next` (`git grep -E '\bJSS[0-9]'`: nothing).
 
+**Decided (the user, 2026-12-10; queue 658):** JSS1 (a), JSS2 (a), JSS4 (a), JSS5 (a), JSS6 (a) and JSS7 (a), each as recommended.
+JSS3, JSS13 and JSS14 are to be revised before JS4 against the core's rulings CRS1 (c) and CRS2 (b) (doc/CORE-SURVEY.md, "Decided"):
+§20.3 and §20.4, proposals JSS29-JSS32; no eval or AOT code until the user rules on them. JSS8-JSS12 and JSS15-JSS28 stay open;
+§20.5 says which still hold as written and which changed. New proposals from the refresh: JSS29-JSS35 (§20.10).
+
 - **JSS1 The crop.** (a) one crop `:js` "JavaScript", TypeScript a dialect inside it, the two targets its hosts and corpora; (b) two
   crops, JavaScript and TypeScript (TS's eval and AOT would repeat JS's after stripping); (c) three (core, page, Bun). *Recommended:
-  (a)*.
+  (a)*. **Decided (the user, 2026-12-10): (a).**
 - **JSS2 When it enters `cells.edn` and `crops.edn`.** (a) at JS12, in one commit, scored apart before (MLS2 (a), RVS2 (a)); (b) at
   JS1, eval and AOT 0 until JS9; (c) a `:status :building` outside the goal's mean (a crops-score change). *Recommended: (a)*.
+  **Decided (the user, 2026-12-10): (a).**
 - **JSS3 The engine's route.** (a) Arbace's own, spec-shaped Go forms from wai's value model; (b) goja or Sobek vendored as Go forms
   through repr/go; (c) QuickJS through the C crop as the engine; (d) engine262. *Recommended: (a)* (§6.1); (c) as the optional second
-  engine JS-Q, (d) as reading and JS-E.
+  engine JS-Q, (d) as reading and JS-E. **To be revised before JS4 (the user, 2026-12-10): §20.** (JSS29.)
 - **JSS4 The forms.** (a) ESTree's names, typescript-estree's for TS; (b) the spec's productions; (c) esbuild's or TypeScript's
-  internal trees. *Recommended: (a)*.
+  internal trees. *Recommended: (a)*. **Decided (the user, 2026-12-10): (a).**
 - **JSS5 Where the parser lives.** (a) in jsi (Go forms), `jsi dump` feeding repr/js; (b) esbuild's parser vendored as a second
   reader; (c) a parser in Arbace and another in jsi for `eval`. *Recommended: (a)*: one parser serving read and run-time `eval`, as
-  repr/go's native reader serves goi.
+  repr/go's native reader serves goi. **Decided (the user, 2026-12-10): (a)**: the parser lives in Go forms, one parser serving
+  read and run-time `eval`.
 - **JSS6 TypeScript's meaning.** (a) type stripping with Bun's (esbuild's) lowering of enums, namespaces, parameter properties and
   legacy decorators; no checking; (b) erasable syntax only (Node's default), enums refused; (c) type checking via typescript-go now.
-  *Recommended: (a)*; (c) as JS-T later.
+  *Recommended: (a)*; (c) as JS-T later. **Decided (the user, 2026-12-10): (a).**
 - **JSS7 The language's pin.** (a) ES2026 plus what the 2027 draft has at stage 4 at test262's pin; stage-3 features not recorded;
-  (b) everything test262 has. *Recommended: (a)*.
+  (b) everything test262 has. *Recommended: (a)*. **Decided (the user, 2026-12-10): (a).** At test262's pin Temporal,
+  explicit resource management and the other features of §20.6 are stage 4, so in scope (JSS35).
 - **JSS8 Intl.** (a) ECMA-402 parked, `intl402/` not recorded, the `toLocale*` methods ECMA-262's fallback; (b) in the row. *Recommended:
   (a)*, JS-I optional.
 - **JSS9 Strings.** (a) UTF-16 code units with a Latin-1 compact form and ropes; (b) WTF-8 Go strings with index caches. *Recommended:
@@ -732,9 +745,10 @@ Each with options, the recommended one named. `JSS` was free on `mac/next` (`git
 - **JSS12 The loop and the clock.** (a) a loop per agent, the virtual clock under checks (WAS44 (a)), the real one by hand; (b) the
   real clock always. *Recommended: (a)*.
 - **JSS13 eval's representation.** (a) an IR compiled by jsi's front end, a frame machine with heap frames (PYS7); (b) a tree walker
-  over the forms; (c) a QuickJS-style bytecode. *Recommended: (a)*.
+  over the forms; (c) a QuickJS-style bytecode. *Recommended: (a)*. **To be revised before JS4 (the user, 2026-12-10): §20.**
+  (JSS29, JSS31, JSS32.)
 - **JSS14 AOT.** (a) js2g: the IR to Go forms, built by TamaGo's go; (b) no AOT cell; (c) through Java forms and j2g. *Recommended:
-  (a)*.
+  (a)*. **To be revised before JS4 (the user, 2026-12-10): §20.** (JSS30.)
 - **JSS15 The judges.** (a) own verdicts only at check time (test262's harness, QuickJS's asserts, Bun's `expect`, the demos'
   statements), packs only for the samples that state nothing; (b) node's runs recorded as the reference for everything. *Recommended:
   (a)*.
@@ -832,3 +846,319 @@ Read 2026-12-01 unless noted; nothing fetched into the tree.
   `test/crops/crops.edn`, `go/arbace/clib*`; and `mac/riscv-survey-1201` `ba8b31903`'s doc/asm/RISCV64-SURVEY.md.
 - Sourcegraph's anonymous stream search (`sourcegraph.com/.api/search/stream`, queries over `repo:^github\.com/tc39/test262$` by
   directory): no results, its backends reported unavailable; the per-directory counts of §2.2 are therefore from memory.
+
+## 20. Refresh, 2026-12-10 (write-ahead)
+
+The task (queue 658) calls this section "§17"; §17-§19 exist and the survey never renumbers, so it is §20.
+
+Status: written on the Mac VM on 2026-12-10 (branch `js-1210` from `next` `e4316b396`, which holds this survey's commit
+`363fd8cd6`), at the user's start of the read and print line (JS0-JS2). Write-ahead: each item says whether it is **decided** (the
+user's word, with its date), **proposed** (JSS29-JSS35, §20.10: options, costs, a recommendation; nothing adopted) or **measured
+today** (with its command). The work was reading and light commands: doc/CORE-SURVEY.md, doc/CROPS-SCORE.md, doc/GATE-DIET-SURVEY.md
+("As built: the crops tier"), doc/mlir/ROW.md, doc/classes/CLASSFILE-CROP-SURVEY.md, doc/GREAT-GREAT-SURVEY.md, doc/AGENDA.md and
+doc/JOURNAL.md as of `e4316b396`, `bin/lib/crops/apk-pin.bash` and its eight users, `bin/lib/version.bash`, `bin/lib/javac-key.bash`,
+`bin/arbace-go`'s `gate_key` and `gate_rest_key`, `git show 8853f3255`; the corpora fetched today into the main checkout's
+`.tmp/js-corpora/` (read only); the Mac's apk index (no network). No Arbace executable was run, nothing was built, no lock was
+taken, nothing was fetched or installed. The keys were computed on uncommitted edits of this worktree, then reverted (§20.8).
+
+### 20.1 What changed since 2026-12-01
+
+- **The core: CRS1 (c) and CRS2 (b), decided (the user, 2026-12-08; doc/CORE-SURVEY.md, "Decided").** The core is multi-level:
+  crop forms on top (unchanged: the readers' and printers' data), Go forms at the bottom, between them a kernel of operations with
+  regions in MLIR's generic shape as Clojure data, carrying semantic dialects (flat memory, managed objects, control, numerics,
+  laziness) that crops lower into. The kernel borrows MLIR's shape and is probably not MLIR; MLIR's own forms stay faithful to
+  `doc/mlir/SPEC.md`, never bent toward the core. JavaScript counts as a crop. CRS3-CRS24 stay open as recommendations; among
+  them the ones a JS engine meets: CRS4 (b) values at boundaries as messages over native representations, CRS7 (b) delimited
+  one-shot control as the one control primitive, CRS10 (b) several string representations (UTF-16 among them), CRS11 (a)
+  goroutines and C11-style atomics, CRS17 (c) a core evaluator from staged definitions with each crop's machine kept as its
+  oracle, CRS18 (a) core to Go forms, CRS22 (a) a semantic inventory per crop, and **CRS24: "For JavaScript, (b) [built for the
+  core] if the managed dialect exists when it starts, else (a) [as today's crops] with an inventory from its first day."** The
+  roadmap puts the kernel at CR1, the core's evaluator and compiler for the flat dialect at CR3, the managed and control dialects
+  (with Scheme) at CR7; the refocus on the core comes after the crops and the kernel-demo, at the great milestone (the user's
+  sequence; doc/AGENDA.md's standing priorities: the milestone, then the crops completed, MLIR, class files and JavaScript, the
+  kernel-demo, the great milestone, then the core). Effect here: the engine's route (JSS3), eval's representation (JSS13) and
+  AOT (JSS14) predate the ruling; the user (2026-12-10) asks them revised before JS4 (§20.3, §20.4).
+- **The oracle rule (the user, 2026-12-10): every oracle toolchain pinned as Alpine apks extracted into the main checkout's
+  `.tmp`, never installed.** `bin/lib/crops/apk-pin.bash` (a pin file of `SHA256  ARCH/REPO/FILE` lines; the store
+  `.tmp/pinned-apks/ARCH/`; `apk_pin_take` extracts into `HOME/root` under a lock with a marker; `apk_pin_fetch` downloads only
+  in the main checkout, from dl-cdn then mirror.latigo.net, each file by its SHA-256). Its users: CPython 3.14.10, Chez 10.3.0,
+  Chibi 0.12, LLVM/Clang/lld 23.1.5, GCC 15.2.0, GHC 9.14.1, OCaml 5.5.0 and riscv-none-elf-gcc 16.2.0
+  (`bin/lib/{repr-python/python,repr-scheme/chez,repr-scheme/chibi,repr-llvm/llvm,repr-c/gcc,repr-haskell/ghc,repr-ocaml/ocaml,
+  rv64i-torture/riscv-gcc}-pin.bash`, pins in `tools/*/*-apks.sha256`); then the system copies were removed and both hosts
+  trimmed to the packages a project needs (doc/ALPINE.md; JOURNAL.md 2026-12-10). Effect here: §3.1's "node v26.13.1 on the host"
+  and JSS23 (a)'s "`:node` now (installed)" no longer hold; the JS oracles are pinned the same way (§20.2, JSS34).
+- **The crops tier (doc/GATE-DIET-SURVEY.md, "As built: the crops tier", the user 2026-11-17).** The essential gate is the core;
+  a crop's essential subset carries `:essential-when-changed CROP` and runs only when the crop's own paths (`:crop-paths`) changed
+  since its latest pass, else it is deferred to the night; `gate.crops check` refuses a new crop's essential check without the
+  attribute, without `:mem-gib`, above 3 GiB, or without a negative control (or its waiver). §13.4's `js-essential` takes the
+  attribute and `:crop-paths :js` (JS12's fragment).
+- **CoMaIn's independence by stage (doc/CROPS-SCORE.md).** Five stages (read, eval, AOT, print, judge), each 1, 0.5 or 0; since
+  2026-11-07 a test's own verdict is a judge no toolchain made (1), a mixed stage scores the case-weighted mean, and a pinned input
+  corpus in the crop's own language counts 1 (LLS27 (a)); the tool refutes a stage's claim when a step of it runs on a toolchain
+  host outside the oracle tier. Effect here: test262, TypeScript's cases and QuickJS's tests are inputs at 1; every check-time
+  judge of §8 is an own verdict (JSS15 (a) holds, now with the score's rule behind it); `:node`, `:bun` and `:browser` stay
+  `:phase :oracle` hosts only.
+- **Two newer models of a row entering the scores.** MLIR's row (ML11, doc/mlir/ROW.md, landed on next 2026-12-09) and the class
+  files' (JV9's machinery, doc/classes/CLASSFILE-CROP-SURVEY.md and queue 639-640: `test/jvm/row/{cells,crops,independence}.edn`
+  drafts spliced by `row.ae`, a pinned pack of class files, controls as committed lists). What JS takes from them, from JS1 on:
+  records as `[ID RESULT REASON]` rows read by an existing reader (`:asm-rows`, `:results`), no new reader and no new record field
+  (DECISION 633-D9); the classes in `test/goi/divergences.edn`'s format with their kinds, n/a only by the user's ruling (D625-2
+  (a)); a negative control per check family as a committed list; each step's `:mem-gib` measured and its machine noted; the row's
+  files drafted on the branch and spliced in one commit (JSS2 (a)); the crop's paths out of every key first, in a commit of its
+  own (MLIR's `8853f3255`; §20.8).
+- **The great-great milestone (doc/GREAT-GREAT-SURVEY.md; GGS1-GGS24 (a), the user 2026-12-09).** A fresh repository from the tree
+  of arbace-2026's final tag, trimmed of the box; "for the essentials of the Arbace common representation, with the crops as
+  interfaces". At GG3 (the freeze) a branch lands or is ported after the cut (GGS21 (a): `git rebase --onto ROOT
+  arbace-2026-final BRANCH`, exact because the trees are equal); this survey stays at the trim (its §4.4: "a crop to come").
+  doc/AGENDA.md put JavaScript after the milestone; the user started JS0-JS2 on 2026-12-10 while the Mac was idle (queue 658).
+  Effect here: `js-1210`'s crop-paths commit needs a key window before GG3, or the branch is ported after the cut; everything
+  else on it is key-neutral (§20.8) and ports unchanged.
+
+### 20.2 The facts the refresh relies on, as of the Mac on 2026-12-10
+
+§3.1 was the main host's on 2026-12-01. Restated here as the Mac VM's or today's (measured 2026-12-10, `date -u` 18:19 UTC):
+
+| item | state (Mac, 2026-12-10) | command |
+|---|---|---|
+| node, bun, deno, esbuild, tsc, qjs, chromium | **all absent** (none installed; the hosts were trimmed 2026-12-10) | `command -v node bun deno esbuild tsc qjs chromium` |
+| Alpine's index (no network; refreshed 2026-12-10 14:31 UTC) | `nodejs-26.13.1-r1`, `nodejs-current-26.15.0-r0`, `npm-12.2.3-r0`, `deno-2.9.8-r0`, `esbuild-0.27.1-r8` (depends on musl alone), `typescript-6.0.3-r0` (depends on nodejs), `quickjs-0.20260604-r0`, `quickjs-ng-0.18.0-r2` (with `quickjs-ng-libs`), `chromium-158.0.8127.107-r0` with `chromium-swiftshader` and `chromium-headless-shell`, `mesa-vulkan-swrast-26.3.2-r0`, `vulkan-tools-1.4.360-r0`; no `bun`, no `acorn` | `apk search --no-network -e NAME` |
+| nodejs's libraries (aarch64's index) | `ada-libs`, `brotli-libs`, `c-ares`, `libcrypto3`, `libssl3`, `libffi`, `hdrhistogram-c`, `icu-libs` (with `icu-data`), `llhttp`, `nghttp2-libs`, `simdjson`, `simdutf`, `sqlite-libs`, `zstd-libs`, `zlib`, `libstdc++`, `libgcc`: a pin of about 17 apks, as LLVM's nine | the index's `D:` and `p:` lines (`tar -xzOf APKINDEX.*.tar.gz APKINDEX`) |
+| Go's Unicode and weak references | TamaGo's go1.27.1 (pinned by `seed/goroot.sha256`): `unicode` `Version = "17.0.0"`; `src/weak` (`weak.Pointer`) and `runtime.AddCleanup` present (§6.2's **to verify**, verified) | `grep '^const Version' src/unicode/tables.go`; `ls src/weak`; `grep '^func AddCleanup' src/runtime/mcleanup.go` |
+| QuickJS 2025-09-13 | on the C crop's pin `:ccorpus2-v1.6.0`, in the Mac's module cache (the main checkout's `.tmp/q409/gomod`, `modernc.org/ccorpus2@v1.6.0/assets/github.com/bellard/quickjs/`): `VERSION` 2025-09-13, `tests/` 13 files (4,864 lines), 21 `.js` files in all, `quickjs.c` 56,029 lines | `cat VERSION`; `wc -l tests/*.js`; `find . -name '*.js' \| wc -l` |
+| memory, disk | 62 GiB, 61 available; `/` 125 GB, 49 GB free (60% used); this VM's rule: every process under 3 GiB | `free -g`; `df -h /` |
+
+**The corpora, pinned and fetched today** (shallow; the main checkout's `.tmp/js-corpora/NAME/COMMIT/`, read only; JS0 writes the
+pins into `test/js/corpora.edn`):
+
+| corpus | commit, tree | what (measured) | licence |
+|---|---|---|---|
+| test262 | `3cd87557820e`, tree `0542a9d2c0df` (commit date 2026-12-10) | 54,287 `.js` under `test/`: `built-ins` 23,906, `language` 24,262, `intl402` 3,421, `annexB` 1,086, `staging` 1,495, `harness` 117 (the harness's own tests); `harness/` 44 files; 294 `*_FIXTURE.js`; negatives by phase: parse 4,805, resolution 34, runtime 40; flags (one-line `flags:`): `module` 832, `onlyStrict` 668, `noStrict` 2,535, `raw` 32 | BSD-3-Clause |
+| TypeScript's `tests/cases` | `4d4f005c8541`, tree `52d822feb4a8` (2026-06-29; the commit typescript-go's `_submodules/TypeScript` pins at `typescript/v7.0.2`), sparse to `/tests/cases/` and the licence files | 19,585 files: `compiler` 6,537, `conformance` 5,908, `fourslash` 6,568, `project` 316, `projects` 233, `transpile` 22, `unittests` 1; by extension `.ts` 18,876 (`.d.ts` among them), `.json` 351, `.tsx` 333, `.js` 24. **No `tests/baselines/`** in the sparse tree (JSS33) | Apache-2.0 |
+| typescript-go | tag `typescript/v7.0.2`, `2bd066d87f5b`, tree `ed2c2c12c401`, sparse to `internal/{parser,scanner,ast,core,diagnostics}` and the licence files | JS2's grammar reference, not a corpus: `parser` 9,071 lines of Go (6 files, tests excluded), `scanner` 4,256, `ast` 20,847, `core` 2,669, `diagnostics` 9,423 | Apache-2.0 |
+
+The commands (in each tree): `git log -1 --format='%H %T %cI'`; `find test -name '*.js' | wc -l` and per directory; `grep -rl
+--include='*.js' -E '^\s+phase: parse' test | wc -l` (likewise `resolution`, `runtime`); `grep -rlE --include='*.js'
+'^flags:.*\bmodule\b' test | wc -l` (likewise the other flags; 197 files list `features:` over several lines, so the one-line
+counts are lower bounds); `find tests/cases -type f | wc -l` and per directory.
+
+**What the oracle tier would pin (JSS34, proposed), by the apk-pin rule where Alpine has the tool:** `:node`, the `nodejs` apk
+with its libraries above (a pin file `tools/jsdump/node-apks.sha256`, both architectures' lines, extracted into the main
+checkout's `.tmp/nodejs-26.13.1/root`, run with the tree's libraries by `LD_LIBRARY_PATH` as CPython's pin is; a library
+`bin/lib/repr-js/node-pin.bash`); `:esbuild`, the `esbuild` apk (one binary that depends on musl alone: JSS6 (a)'s reference
+stripper, Bun's transpiler being its port); TypeScript's own parser, the `typescript` apk on that node; `:browser`, Chromium's apks
+(`chromium-headless-shell`, `chromium-swiftshader`, `mesa-vulkan-swrast` and their libraries) only when JS7's browser packs are
+made. Where Alpine has no package, a file by SHA-256, as jdk26u's and go-whim's trees are fetched by pin: acorn's npm tarball (the
+ESTree reference, JSS4 (a)); Bun's release binary for musl (no apk: `apk search --no-network -e bun` gives nothing on the Mac today,
+nor did it on the main host on 2026-12-01). Every fetch needs the user's word and runs in the main checkout.
+
+### 20.3 The route, restated against CRS1 (c) and CRS2 (b) (proposed: JSS29-JSS32)
+
+The question is no longer whose engine (§6.1's answer, Arbace's own after the spec, stands under every option) but **where the
+engine's representation lives**: an IR of jsi's own, or a dialect of the core in the kernel's shape. The core does not exist yet:
+no kernel SPEC (CR1), no core evaluator (CR3), no managed or control dialect (CR7).
+
+| | (a) jsi as surveyed | (b) the core first | (c) a core-shaped jsi | (d) JS on mliri |
+|---|---|---|---|---|
+| what | §6's own IR and frame machine, the core absorbing them later (CR11's way) | JS waits for CR1, CR3 and CR7, then lowers into a JS-level dialect above the managed and control dialects, run by the core's evaluator | the IR is a JS dialect (`js.*` ops with regions, attributes and locations, CRS2 (b)'s shape) with a verifier, printed and read as data; jsi's frame machine its first evaluator; the runtime library behind an object protocol the managed dialect can later implement (JSS32); when CR7 lands the dialect lowers into the managed and control dialects and jsi's machine becomes the core's oracle for JS (CRS17 (c)) | JS lowered into MLIR's standard dialects plus a `js` dialect, evaluated by mliri |
+| JS's own days, eval and AOT (estimates; Temporal not included, JSS35) | 48-82 now (JS4-JS6, JS9 as §15 gives them) | 44-73 after the core's CR1, CR3 and CR7: the dialect and its lowering 8-12, the runtime library 30-50 (most of JS4-JS6 is library, not machine), run-time eval's path 3-5, AOT through the core's compiler 3-6 | 54-93 now: (a)'s, plus the dialect's spec, verifier and data printer 3-5, the inventory (CRS22) 1-2, the object protocol 2-4 | n/a |
+| the later move onto the core | 15-30 (a lowering from jsi's IR into the dialects, written then; CR11's "L each") | none | 8-15 (the `js` ops lowered into the managed and control dialects; the machine as oracle) | n/a |
+| start of eval | at the user's ruling | after the refocus, the great milestone and CR1-CR7 (the CR sizes M, M-L, L: weeks to months; **estimate**: not before mid-2027) | at the user's ruling | at the user's ruling |
+| fit with the rulings | builds one more lowered representation of its own (the core survey's §1.3 counts about ten), the duplication CRS24 warns of; the inventory can still be kept (CRS24 (a)) | CRS24 (b) literally; but JavaScript then cannot be completed before the core, against the priorities (crops completed, then the core) | CRS24 (a) with its inventory, and more: the JS dialect is a draft of the managed world's first dialect from real use, an input to CR7 | **against the ruling**: mliri evaluates MLIR's own dialects; JS's managed values, realms and jobs would be new ops in MLIR's evaluator, bending MLIR toward the core |
+| risk | the core redoes the IR | JS's needs (an object protocol, realms, UTF-16, jobs, agents) reach CR7's design late; months with no JS eval | the JS dialect pre-empts the kernel's SPEC (CR1): mitigated by keeping it a dialect in MLIR's generic shape, re-spelled mechanically when CR1 fixes the kernel's data | |
+
+**Recommended: (c)** (JSS29 (c)), with JSS30 (c), JSS31 (a) and JSS32 (a). It costs about 6-11 days more than (a) now and saves
+about 7-15 at the move, so the totals are close (a: 63-112; c: 62-108). It starts at the user's ruling, keeps JavaScript completable
+before the core, and gives CR7 a managed dialect drafted against a 50,000-file suite.
+
+**What the core must provide, that the survey gave jsi** (under (b) at once; under (c) when the dialect moves onto it):
+
+| need | jsi's design (§6.2) | the core's question | test262's weight at the pin (files: one-line `features:` counts, directories by `find`) |
+|---|---|---|---|
+| **values** | undefined, null, boolean, float64 numbers, BigInt (`math/big`), symbols, objects; strings as UTF-16 code units with a Latin-1 form and ropes (JSS9) | managed values answering messages (CRS4 (b)); UTF-16 as one of the managed dialect's string representations (CRS10 (b)); numerics with one defined result each (CRS9 (b): JavaScript has no undefined behaviour, an operation gives a value or throws) | every test |
+| **objects** | ordered properties with attributes, prototypes, shapes, exotic objects as Go types implementing the internal methods (`[[Get]]`, `[[DefineOwnProperty]]`, ...), Proxy | a crop-supplied object protocol in the managed dialect (dispatch, §2.5 of the core survey), and the compiler's inline caches keyed by shape | `built-ins/Object` 3,411 files; `Proxy` 479, `Reflect` 480 |
+| **realms** | several global environments and intrinsic sets in one agent (`$262.createRealm`, cross-realm `instanceof`, `[[Realm]]` of functions) | N instances of a crop's runtime library in one process: no process-global intrinsics | `cross-realm` 203 |
+| **the job loop and the clock** | one loop per agent: promise jobs, then a macrotask (timers, I/O, a frame); the virtual clock under checks (JSS12) | a scheduler service per agent in the runtime library, the control dialect's resumption of suspended frames | `async` flag 5,624 files; `built-ins/Promise` 732 |
+| **control** | heap frames: generators, async functions and async generators as suspended frames; exceptions as a channel | CRS7 (b)'s one-shot delimited continuations (exactly JS's generators and `await`); tail calls if in scope | `generators` 4,158, `async-functions` 719, `async-iteration` 5,008; `tail-call-optimization` 35 |
+| **scopes** | slots, closure cells, TDZ checks; `with` and sloppy direct `eval` as dynamic environment records | both static slots and environment records as objects in one function's lowering | `language/` throughout; `language/statements/with` 181; `annexB` 1,086 |
+| **the built-ins** | about 1,600 properties (**to verify**) in Go forms over the value model; RegExp (JSS10), Unicode, Date, Temporal (JSS35) | library code calling core operations through CRS5 (b)'s signatures; the same Go forms under JSS32 (a) | `built-ins/` 23,906 files |
+| **agents** | a goroutine per agent, SharedArrayBuffer over shared Go memory, `Atomics` with `sync/atomic`, `Atomics.wait` on a condition, `$262.agent` | CRS11 (a)'s threads and atomics; a SharedArrayBuffer as flat memory shared between managed objects (CRS3 (b)'s explicit boundary) | `Atomics` 386, `SharedArrayBuffer` 467, `Atomics.waitAsync` 101 |
+| **memory** | Go's GC, `weak.Pointer`, `runtime.AddCleanup` (both verified in the pinned tree, §20.2), KeepDuringJob by the job queue | weak references and finalization as managed-dialect operations | `WeakRef` 37, `FinalizationRegistry` 49 |
+| **modules** | Source Text Module Records, cyclic linking, top-level await, import attributes and JSON modules, dynamic `import()`, `import.meta` | linking new units into a running program (§2.6 of the core survey), asynchronous evaluation | `module` flag 832 files; resolution negatives 34 |
+| **run-time `eval`** | the Go front end (JSS5 (a), decided) and the IR compiler at run time, cached by digest; AOT programs link the interpreter | the parser **and the lowering to the dialect** in the program at run time: in Go forms beside the parser (JSS31 (a)), or the core's passes compiled into every JS program (Arbace's executable, key windows: JSS31 (b)) | `language/eval-code` 347 files; `built-ins/Function` 509 |
+
+### 20.4 What of §6 and §7 survives
+
+- **Under every option:** §6.1's comparison (an own engine after the spec; goja, QuickJS and engine262 as references, JS-Q and
+  JS-E optional); §6.2's objects, strings (JSS9), numbers, memory (JSS11), job queue and clock (JSS12), modules, RegExp (JSS10),
+  Unicode and Date, as the runtime library's design; §6.3's order of breadth, with Temporal and explicit resource management
+  added (§20.6); §6.4's hosts (test262's, QuickJS's, the page world, the Bun layer); §7's units (a test262 file a program), the
+  `--build-program` entry with `js/` (JSS21), the AOT judge and its control.
+- **Under (c), changed:** §6.2's "register-or-stack IR" becomes the `js` dialect (functions as regions, structured control kept
+  where the source has it, scope analysis as attributes); the frame machine stays as that dialect's evaluator; §7's js2g becomes
+  the dialect's emitter, both generated from one staged definition per op (JSS30 (c), F1 (a)'s `defnode` method), which is what
+  the core's evaluator and compiler are to be built from (CRS17 (c)).
+- **Under (b), dropped:** §6.2's IR and frame machine and §7's js2g (the core's); JS8's jsi-in-the-page waits for the core's
+  evaluator to build for js/wasm alone.
+
+### 20.5 JSS8-JSS12 and JSS15-JSS28: which still hold
+
+All stay open (the user, 2026-12-10).
+
+| id | as written | what changed |
+|---|---|---|
+| JSS8 Intl | holds | `intl402/` is 3,421 files at the pin, `intl402/Temporal` 2,066 of them: out with ECMA-402 |
+| JSS9 Strings | holds | it is CRS10 (b)'s UTF-16 representation, so it fits the core under every option |
+| JSS10 RegExp | holds | a library in Go forms under every option (JSS32) |
+| JSS11 Memory | holds | §6.2's "to verify" verified: `weak` and `AddCleanup` in TamaGo's go1.27.1 |
+| JSS12 The loop and the clock | holds | under (b) a service the core's runtime gives per agent (§20.3) |
+| JSS15 The judges | holds | strengthened: CROPS-SCORE's own-verdict rule (2026-11-07) scores them 1 |
+| JSS16 Target 1's world | holds | wai's `gojspage` fakes move behind JSS32's protocol, not jsi's representation |
+| JSS17 WGSL | holds | |
+| JSS18 The pitch path | JS3 holds (read, strip, print only) | JS8 holds under JSS29 (a) and (c); under (b) it waits for the core's evaluator |
+| JSS19 The Bun layer | holds | the hosts are written against JSS32's protocol |
+| JSS20 Bun's corpus | holds | not fetched; Bun's tag to pin before JS10 |
+| JSS21 The single executable | holds as an aim | `--build-program`'s `js/` would edit `bin/arbace-go` and `bin/lib/program.bash`, both in `gate_key`: a key window, not only for mixed programs; under (b) it is the core's compiler |
+| JSS22 Layout and keys | holds, refined | exact spellings (§20.8: `go/arbace/js.ae 'go/arbace/js/*'`, not `go/arbace/js*`, which `find -path` would match against a later `go/arbace/json/`); the crop-paths commit itself moves the keys and lands only in a key window (verified, §20.8) |
+| JSS23 The oracle tier's hosts | **changed** | node is installed nowhere (the hosts trimmed 2026-12-10) and every oracle is pinned as extracted apks: JSS34 replaces (a)'s "`:node` now (installed)" |
+| JSS24 The fetches | partly done | test262, TypeScript's cases and typescript-go fetched today by pin (§20.2); TypeScript's error baselines not in the sparse tree (JSS33); the rest per stage as written |
+| JSS25 The budget | holds | the crops tier (§20.1) runs `js-essential` only when the crop's paths change, so a full share costs the essential gate less than when JSS25 was written |
+| JSS26 The second engine | holds | under the core, QuickJS through ci would sit on the flat hub (CR2-CR5): a differential across the two memory worlds |
+| JSS27 The sandbox's defaults | holds | |
+| JSS28 When | overtaken for JS0-JS2 | the user started JS0-JS2 on 2026-12-10 (queue 658), beside the milestone's work; eval and AOT wait for JSS29-JSS32 |
+
+### 20.6 test262 at its pin: what JSS7 (a) puts in scope
+
+`features.txt` at `3cd87557820e` lists under "Standard language features" (stage 4), among others: `Temporal`,
+`explicit-resource-management`, `iterator-sequencing`, `joint-iteration`, `iterator-includes`, `upsert`, `json-parse-with-source`,
+`Math.sumPrecise`, `uint8array-base64`, `RegExp.escape`, `Error.isError`, `Atomics.pause`, `canonical-tz`,
+`tail-call-optimization`. Under "Proposed language features" (stage 3, not recorded by JSS7 (a)): `decorators`, `ShadowRealm`,
+`source-phase-imports`, `import-defer`, `export-defer`, `import-text`, `import-bytes`, `immutable-arraybuffer`, `await-dictionary`,
+`error-stack-accessor`, `Iterator.prototype.join`, `nonextensible-applies-to-private`, `legacy-regexp` and three Intl proposals.
+Measured (`awk` over `features.txt`; one-line `features:` counts): Temporal 6,774 files (4,627 in `built-ins/Temporal`, 2,066 in
+`intl402/Temporal`), explicit resource management 483, `upsert` 72, `iterator-sequencing` 40, `json-parse-with-source` 22,
+`tail-call-optimization` 35; the stage-3 ones: `source-phase-imports` 253, `import-defer` 252, `decorators` 31, `ShadowRealm` 64.
+
+- **For JS1 (read), now:** the grammar at the pin includes `using` and `await using` declarations (explicit resource management)
+  beside import attributes, RegExp modifiers and duplicate named groups; `import defer`, `import source` and decorators are stage
+  3 (their parse tests not recorded, JSS7 (a)). TypeScript's legacy decorators are JS2's (JSS6 (a)).
+- **For JS5-JS6 (eval), later:** Temporal with the ISO 8601 calendar and time zones from Go's tzdata is in scope by JSS7 (a); the
+  survey had it as "**to verify**" (§6.3). An estimate of 10-18 days (Temporal's built-ins are about a fifth of `built-ins/`'s
+  files): JSS35.
+
+### 20.7 JS0-JS2, re-estimated with today's tools
+
+| milestone | §15 | today | why |
+|---|---:|---:|---|
+| JS0 | 1-2 | 1-2 | the three trees are fetched and pinned already (§20.2), QuickJS's resolver is the C crop's (`:ccorpus2-v1.6.0`), and the resolver follows `bin/lib/jdk26u.bash` and `bin/lib/crops/gowhim.bash`; the work left is the spec, the lists and the crop-paths commit |
+| JS1 | 7-12 | 7-11 | the parser and the early errors are the same work (4,805 parse negatives, two goals); the harness is not: repr/python's native reader gives the token and tree checks' shape with seeded mutants and a known file (`arbace.repr.python.lexcheck`, `parsecheck`), repr/mlir's `:full` layer the item-by-item layout kept beside the forms (`arbace.repr.mlir.full`) and `--controls FILE` (`bin/lib/repr-mlir/read.bash`), si's and oi's light drivers the Go forms' build by TamaGo's go alone, and bin/reap's `:asm-rows` and `:results` readers the records' shape (§20.1) |
+| JS2 | 5-9 | 6-10 | the TS grammar after typescript-go's parser (13,327 lines of parser and scanner) and the stripping in Go with its Arbace mirror as before; added: the cases' multi-file `// @filename:` units, 333 `.tsx` files (JSX parked: classed, or JSX read for them, about 1-2 days), and the syntax-error verdicts, whose baselines the sparse pin lacks (JSS33) |
+| **JS0-JS2** | **13-23** | **14-23** | |
+
+### 20.8 The keys (§13.2), verified
+
+**Which keys hash the two files the crop-paths commit edits** (read in `bin/arbace-go` and `bin/lib/{version,javac-key}.bash`):
+
+| key | hashes `bin/lib/version.bash` | hashes `arbace/j2g/embed.ae` | how |
+|---|---|---|---|
+| `gate_key` | yes | yes | its `find` roots include `bin/lib` (version.bash is not excluded), and it hashes `arbace_embedded_sources`' files (all of `arbace/` less repr/java and the crop paths: embed.ae among them) |
+| `gate_rest_key` | yes | no | roots `overlay x509roots bin/lib`; no `arbace/` |
+| `arbace_runtime_key` | no | no | roots `arbace/lang go overlay/jdk jdk`; the crop paths only as exclusions, so a new pattern moves it only when it drops an existing file |
+| `arbace_embedded_sources` | no | lists it | a list of paths, not a hash; its files' contents are hashed by `gate_key` and `arbace_aot_key` |
+| `arbace_javac_key` | yes | yes | roots `arbace go overlay jdk x509roots bin/lib tamago/goroot tools/godump` |
+| `arbace_javac_rest_key` | yes | no | roots `overlay x509roots bin/lib` |
+
+So the commit that adds the JS paths moves `gate_key`, `gate_rest_key`, `arbace_javac_key` and `arbace_javac_rest_key` (and
+`arbace_aot_key` through embed.ae): one gate build and one javac tool build, so it lands only in a key window. Its model, MLIR's
+`8853f3255`, touched four files: `bin/lib/version.bash` (`arbace_crop_paths`), `arbace/j2g/embed.ae` (the excluded namespaces),
+`test/gate/audit.ae` (the hosts' `crop-rules`) and `test/gate/gate-key-crops-test.bash` (a file at each new path, checked absent
+from the keys; it failed on the base's version.bash and passed with the commit). The two `test/gate/` files are outside every
+key's roots.
+
+**Measured**, 2026-12-10, on this worktree at `e4316b396`, each state an uncommitted edit, reverted after with `git checkout --
+bin/lib/version.bash arbace/j2g/embed.ae` and the scratch files removed (`git status --short` empty). The script (in the
+worktree's `.tmp`, not committed), run under `ulimit -v 8388608`, with `ARBACE_HOST_EXE` and `ARBACE_GOROOT` unset as the gate has
+them:
+
+```
+root=$(pwd); export TMPDIR=$root/.tmp/tmp; unset ARBACE_HOST_EXE ARBACE_GOROOT
+. bin/lib/version.bash; . bin/lib/javac-key.bash
+bin/arbace-go --gate-key; bin/arbace-go --gate-rest-key; arbace_runtime_key "$root"
+arbace_embedded_sources "$root" | sha256sum; arbace_javac_key "$root"; arbace_javac_rest_key "$root"; arbace_aot_key "$root"
+```
+
+The edit to `arbace_crop_paths` (after MLIR's lines):
+`go/arbace/js.ae 'go/arbace/js/*' go/arbace/jsi.ae 'go/arbace/jsi/*' arbace/repr/js.ae 'arbace/repr/js/*' arbace/js.ae 'arbace/js/*'
+'bin/lib/repr-js/*' 'bin/lib/jsi/*'`; to embed.ae's excluded: `"arbace/repr/js.ae" "arbace/repr/js/" "arbace/js.ae" "arbace/js/"`.
+The scratch files, one line each: `go/arbace/js.ae`, `go/arbace/js/lex.ae`, `go/arbace/jsi.ae`, `go/arbace/jsi/main.ae`,
+`arbace/repr/js.ae`, `arbace/repr/js/print.ae`, `arbace/js.ae`, `arbace/js/check.ae`, `bin/lib/repr-js/corpora.bash`,
+`bin/lib/jsi/x`; outside the keys' roots: `test/js/corpora.edn`, `doc/js/SPEC.md`, `bin/repr-js`. No tracked file matches any of
+the patterns at the base, nor of the broader globs `go/arbace/js*`, `arbace/js*`, `arbace/repr/js*`, `bin/lib/js*` and
+`bin/lib/repr-js*` (`find arbace go bin/lib -path PATTERN`: 0 for each).
+
+| state | gate_key | gate_rest_key | runtime | embedded (list) | javac | javac_rest | aot |
+|---|---|---|---|---|---|---|---|
+| 0. base `e4316b396` | `7ba746101d6c` | `f22272b255ab` | `1f8fd557855f` | `6bed6cdbf145` | `37873d70d2fa` | `46786a7cdc56` | `b063f31cd940` |
+| 1. base + the scratch files under the new paths (no list) | `78acf0e7b7a3` | `bf2ef56d9a08` | `9cd77fcb16be` | `56eb174cf797` | `6cfb5d131f81` | `fb63cbf01418` | `ee036cb26d18` |
+| 2. base + `test/js/`, `doc/js/`, `bin/repr-js` only | = 0 | = 0 | = 0 | = 0 | = 0 | = 0 | = 0 |
+| 3. version.bash's list edited | `02ead64549ac` | `57508163cd0f` | = 0 | = 0 | `09790e904088` | `46a6e038c8b7` | = 0 |
+| 4. 3 + embed.ae's excluded edited (the commit's tree) | `a7657dc3e9f2` | `57508163cd0f` | = 0 | = 0 | `b64c22d7ddc6` | `46a6e038c8b7` | `56abc2111d8c` |
+| 5. 4 + every scratch file of 1 and 2 | = 4 | = 4 | = 4 | = 4 | = 4 | = 4 | = 4 |
+| 6. reverted | = 0 | = 0 | = 0 | = 0 | = 0 | = 0 | = 0 |
+
+The base's `gate_key` equals the one doc/AGENDA.md records for next at `07c99b139` (`7ba746101d6c14baf188`). **The task's claim
+holds**: the list's edit moves the keys that hash `bin/lib/version.bash` and `arbace/j2g/embed.ae` (3, 4), so it is one separate
+commit that lands only in a key window; with it in place, files under the new paths move no key (5 = 4), where without it they
+would move every one of them (1); `test/js/`, `doc/js/` and the command `bin/repr-js` are outside every key's roots with or
+without it (2). Two cautions for that commit (JS0's): the spellings must be exact (a `find -path` pattern's `*` matches `/`, so
+`arbace/js*` would also take a later `arbace/json.ae`), and every Go package the crop adds must sit under a listed path (a
+`go/arbace/jsdump/` would be keyed).
+
+### 20.9 What to decide
+
+1. **JSS29** (the route), with **JSS31** and **JSS32**: they fix jsi's shape before any eval code; JS0-JS3 need none of them.
+2. **JSS33** (TypeScript's syntax verdicts): JS2's exit depends on it, and (a) is a fetch.
+3. **JSS35** (Temporal's place) and **JSS30** (AOT): can wait for JS4's start and JS6's end respectively.
+4. **JSS34** (the oracle tier's pins): when the tier is first wanted (JS1's ESTree cross-check is optional).
+
+### 20.10 New proposals (JSS29-JSS35)
+
+`git grep -E '\bJSS(29|3[0-9])\b'` on `e4316b396`: nothing; the ids continue from JSS28.
+
+- **JSS29 The eval route against the core** (revises JSS3 and JSS13; §20.3). (a) jsi as surveyed, its own IR and frame machine,
+  moved onto the core later; (b) the core first: JS waits for CR1, CR3 and CR7 and lowers into a JS-level dialect run by the
+  core's evaluator; (c) a core-shaped jsi: its IR a `js` dialect in the kernel's shape (CRS2 (b)) with its inventory (CRS22),
+  jsi's machine its first evaluator and, once the managed and control dialects exist, the core's oracle for JS (CRS17 (c));
+  (d) JS on mliri over MLIR's dialects. *Recommended: (c)*: it starts at the ruling, costs about 6-11 days more than (a) now and
+  about 7-15 less at the move, keeps JavaScript completable before the core, and gives CR7 a managed dialect drafted against
+  test262. (d) bends MLIR's evaluator toward the core, against the ruling of 2026-12-08.
+- **JSS30 AOT** (revises JSS14). (a) js2g, jsi's IR to Go forms; (b) only the core's compiler (CRS18 (a)), no JS AOT before CR7;
+  (c) with JSS29 (c), each `js` op defined once as a staged definition giving the interpreter's node and the emitter's Go template
+  (Futamura F1 (a)'s `defnode`, the shape CRS17 (c) asks of the core). *Recommended: (c)*, decided by JS6's end; (a)'s cost
+  (10-18 days) plus 2-4 for the definitions' discipline.
+- **JSS31 Where the lowering to the dialect lives** (JSS5 (a)'s consequence). (a) in Go forms in jsi beside the parser: run-time
+  `eval`, `new Function` and dynamic `import()` lower in the program, and AOT programs need no Arbace executable; the Arbace side
+  reads the dialect as data for printing, the inventory and the checks; (b) in Arbace as passes over the JS forms (Nanopass's
+  way), run-time `eval` only inside Arbace's executable (jsi embedded: a key window for every change, CRS19 (b)). *Recommended:
+  (a)*, the same reason as JSS5 (a).
+- **JSS32 The object protocol the runtime library is written against.** (a) the built-ins, realms, jobs, agents and the hosts
+  (page world, Bun layer) in Go forms against an explicit protocol, ECMA-262's internal methods as a Go interface (CRS4 (b)'s
+  messages), so one library serves jsi now and the managed dialect later; (b) tied to jsi's own representation (as wai's `js.ae`
+  is); (c) built-ins self-hosted in JavaScript (as engine262 and SpiderMonkey's self-hosting), compiled by the engine. *Recommended:
+  (a)*; (c) would be slow on an interpreter and needs the engine first. Cost: 2-4 days inside JSS29 (c)'s estimate.
+- **JSS33 TypeScript's syntax verdicts** (JS2's exit "the syntax-error baselines rejected"). The pinned sparse tree holds
+  `tests/cases/` only. (a) widen the same commit's sparse set to `tests/baselines/reference/*.errors.txt` (a fetch with the
+  user's word): the suite's own expected diagnostics, of which the parser's (the codes typescript-go's pinned `internal/parser`
+  reports, read from its source and `internal/diagnostics`' table; the checker's grammar checks use 1xxx codes too, so the code's
+  range alone does not decide) are the read level's own verdicts; (b) typescript-go's scanner and parser
+  vendored as Go forms through repr/go's native reader (a conversion for the main host: about 46,000 lines with `ast`) and run as a
+  second reader at check time; (c) no syntax-error level at JS2: the accepted files read and printed, the rest classed until (a).
+  *Recommended: (a)*: own verdicts, one fetch, no vendoring.
+- **JSS34 The oracle tier's pins** (replaces JSS23 (a)'s "`:node` now (installed)"; §20.2). (a) every JS oracle pinned, never
+  installed: `:node` the `nodejs` apk with its libraries (about 17 apks, `bin/lib/crops/apk-pin.bash`), TypeScript's parser by the
+  `typescript` apk on it, acorn's npm tarball by SHA-256 (no apk), `:esbuild` the `esbuild` apk, `:bun` Bun's musl release binary
+  by SHA-256, `:browser` Chromium's apks, each fetched when first wanted and run only in `bin/gate --oracle`; (b) no JS oracle
+  until JS12. *Recommended: (a)*, the rule every crop now follows; nothing fetched before the user's word.
+- **JSS35 Temporal's place** (JSS7 (a)'s consequence; §20.6). Temporal is stage 4 at the pin: 4,627 files in `built-ins/Temporal`.
+  (a) inside JS6 with Date (JS6's 8-14 days become about 18-32); (b) a milestone of its own, JS6T, between JS6 and JS9, its cases
+  `pending` in the records until it ends; (c) a ruling that parks Temporal as ECMA-402 is (not recorded), which narrows JSS7 (a).
+  *Recommended: (b)*: the scope JSS7 (a) set, with Temporal's cost visible and JS6's exit kept reachable.
