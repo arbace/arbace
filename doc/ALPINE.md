@@ -17,15 +17,14 @@ cloud-utils-growpart, curl, e2fsprogs, file, ghc, git, linux-headers, make,
 openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67:
 
 ```sh
-apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bat bison bubblewrap cabal \
-  cargo chez-scheme chibi-scheme chrony clang clojure cloud-init coreutils cpio cups-dev dhcpcd \
+apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison bubblewrap \
+  cabal cargo chez-scheme chibi-scheme chrony clang cloud-init coreutils cpio cups-dev dhcpcd \
   diffutils doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex \
-  fontconfig-dev gcc-cross-embedded gdb github-cli go grep grub-efi happy hdparm htop hyperfine \
-  icu-data-en ifupdown-ng joker linux-virt lld23=23.1.5-r0 llvm23 llvm23-test-utils maven mkinitfs \
-  mosh mount newlib nodejs nvme-cli ocaml5-compiler-libs openjdk25-jdk openssh \
-  openssh-client-default openssh-server-pam perf pigz procps proot py3-pip qemu-aarch64 \
-  qemu-guest-agent qemu-system-aarch64 reptyr rsync sed strace tmux tree ugrep util-linux-misc vim \
-  wabt wasmtime wget zellij zip
+  fontconfig-dev gcc-cross-embedded gdb github-cli grep grub-efi happy hdparm htop hyperfine \
+  icu-data-en ifupdown-ng joker linux-virt lld23=23.1.5-r0 llvm23 llvm23-test-utils mkinitfs mosh \
+  mount newlib nodejs nvme-cli ocaml5-compiler-libs openssh openssh-client-default openssh-server-pam \
+  perf pigz procps proot py3-pip qemu-aarch64 qemu-guest-agent qemu-system-aarch64 reptyr rlwrap rsync \
+  sed strace tmux tree ugrep util-linux-misc vim wabt wasmtime wget zellij zip
 ```
 
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
@@ -43,6 +42,15 @@ Without openjdk25-src's dependencies the line's closure no longer holds a provid
 installed ones in world (`apk add busybox-binsh icu-data-en ifupdown-ng mkinitfs openjdk25-jdk openssh-client-default`, all six
 installed already, by the rule `check` holds, below). busybox-binsh is then implied by the line's other names, so the line names
 the five others and holds 83; `check` confirms it (world 103 entries, the closure with `install_if` the 661 installed).
+
+On 2026-12-10 the user removed the system JDK and Go (`apk del openjdk25-jdk clojure maven go`, 14 packages, about 530 MB:
+openjdk25's jdk, jre, jre-headless and jmods, java-common, java-cacerts, p11-kit-trust and four X libraries, go, and clojure and
+maven, which depend on a JDK): the host is dedicated to Arbace, and nothing of Arbace runs them (every JVM is Java 26 from
+jdk26u's build, `bin/lib/java26.bash`, the oracle tier's alone; every Go build uses TamaGo's Go, `ARBACE_GOROOT`; the masked
+essential gate of 2026-12-09 ran with `/usr/lib/jvm` hidden). `bash` and `rlwrap`, implied before by clojure, are named now, so
+the line above holds 81; `check` confirms it (world 99 entries, the closure with `install_if` the 647 installed). The Mac VM's
+line is `apk del clojure maven go` (its world named no JDK; rlwrap, ca-certificates and libptytty go with them there, HTTPS kept by
+ca-certificates-bundle).
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
@@ -96,10 +104,10 @@ scripts and has not yet been tried on a fresh host.
 | The REPL's line editing (the executable runs its interactive REPL under it, doc/go/EXEC-NOTES.md; checked by `bin/arbace-go --smoke` and `bin/box-smoke`; optional) | `rlwrap` |
 | arm64 executables run on amd64 (`bin/arbace-go`, `bin/jrt`, `bin/j2g-evalproof`, `bin/j2g-check`, `bin/clojure-tests`, `bin/net-check`, `bin/build-go test`, `bin/repr-go check`); amd64 hosts only | `qemu-aarch64` |
 | The arm64 box's checks (`bin/box-arm64-vm`) | `qemu-system-aarch64 openssh-client` |
-| The boot JDK for jdk26u (whose build tree and image are the oracle tier's and the recorders' alone since JO3-JO4: no step outside `bin/gate --oracle` runs a JDK) | `openjdk25-jdk` (on this host by `clojure` and `maven`, which depend on the virtual `java-jdk`: apk takes the provider of highest priority, openjdk25 today, so a newer JDK package would be taken instead; name `openjdk25-jdk`, as the line below does; `openjdk25-src` depends on the JRE only) |
+| The boot JDK for jdk26u (whose build tree and image are the oracle tier's and the recorders' alone since JO3-JO4: no step outside `bin/gate --oracle` runs a JDK) | none installed since 2026-12-10: `openjdk25-jdk` only to rebuild jdk26u, installed for that and removed after |
 | Building jdk26u (headless; its build tree the oracle tier's reference and the recorders' input, JO3-JO4) | `alpine-sdk autoconf zip alsa-lib-dev cups-dev fontconfig-dev` |
 | repr/c's oracle (`bin/repr-c host record` and `check --tokens --record` run `gcc -E`, `gcc -print-file-name=include`: gcc 15.2's answers recorded under `test/c/host` and `test/repr/c/pp-gcc.sha256`) | `gcc` (comes with `alpine-sdk`) |
-| Bootstrapping TamaGo's Go from source | `go` (Alpine's Go, used for nothing else) |
+| Bootstrapping TamaGo's Go from source | none installed since 2026-12-10: TamaGo's own Go bootstraps a rebuild (`GOROOT_BOOTSTRAP=/root/tamago-go`); Alpine's `go` was used for nothing else |
 | repr/haskell's helper `tools/hsdump` and its checks (`bin/repr-haskell`, since 2026-10-17): GHC's parser through its `ghc` library, CPP through GHC's driver; the interface level (`roundtrip --iface`, since R2): `ghc --make`, `ghc --show-iface`, `hsc2hs`; R6 (2026-10-18): `hsc2hs` run by the helper, GHC's `unlit` through its driver | `ghc` (9.14.1, pinned by `tools/hsdump/GHC_VERSION` and checked; on this host by `cabal`; its CPP and `hsc2hs` run `cc` from `gcc`, a dependency of `ghc`; `hsc2hs` and `unlit` ship in `ghc`) |
 | repr/rust's helper `tools/rsdump` and its checks (`bin/repr-rust`, since 2026-10-17): rustc's parser through its `rustc_private` crates (the helper is built against `rustc-dev`'s metadata and links the host's `librustc_driver`), std's sources as the corpus | `rust` (1.99.1, pinned by `tools/rsdump/RUSTC_VERSION` and checked; on this host by `cargo`); `rustc-dev` and `rust-src` of the same build are fetched by `apk fetch` into `.tmp/repr-rust/apks/`, pinned by `tools/rsdump/apks.sha256`, and only extracted there, never installed; the behaviour level (RR5, 2026-10-18) links the UI suite's programs with `cc` from `gcc` (a dependency of `rust`), builds compiletest's C helper `rust_test_helpers.c` with it, and builds std by `cargo`'s `-Zbuild-std` (offline, `rust-src`'s vendored crates); `rustc-1.99.1-src.tar.xz` is downloaded into `.tmp/repr-rust/src/`, pinned by its SHA-256 in `test/rust/corpus-rustc-1.99.1-ui.edn` |
 | repr/ocaml's helper `tools/ocdump` and its checks (`bin/repr-ocaml`, O1, 2026-10-30): OCaml's own parser, typer and Lambda through `compiler-libs` (`ocamlopt -I +compiler-libs ocamlcommon.cmxa`; no ocamlfind, no dune, no opam) | `ocaml5-compiler-libs` (5.5.0-r0, installed by the user 2026-10-30, 70 MiB; pinned with the compiler by `tools/ocdump/OCAML_VERSION` and `test/ocaml/corpora.edn`'s `:host`, checked by `bin/repr-ocaml corpus check`; it depends on `ocaml5` and `ocaml5-runtime`, so the line names it alone); the corpus, OCaml's release tarball `ocaml-5.5.0.tar.xz`, is downloaded into `.tmp/repr-ocaml/src/` and pinned by its SHA-256 |
@@ -123,9 +131,12 @@ As one line:
 
 ```sh
 apk add bash coreutils findutils grep sed diffutils tar xz unzip python3 git curl \
-  ca-certificates strace rlwrap qemu-aarch64 qemu-system-aarch64 openssh-client openjdk25-jdk \
-  alpine-sdk autoconf zip alsa-lib-dev cups-dev fontconfig-dev go util-linux-misc
+  ca-certificates strace rlwrap qemu-aarch64 qemu-system-aarch64 openssh-client \
+  alpine-sdk autoconf zip alsa-lib-dev cups-dev fontconfig-dev util-linux-misc
 ```
+
+Since 2026-12-10 the line names neither `openjdk25-jdk` nor `go`: the boot JDK is added only to rebuild jdk26u, and TamaGo's Go
+bootstraps its own rebuild (the table above).
 
 The crops' checks, until their branches merge, add:
 
