@@ -277,6 +277,12 @@ These are built or fetched once, and pinned where Arbace depends on their bytes:
   - `golang.org/x/crypto/x509roots/fallback v0.0.0-20261011195143-3b414e3e8284`.
 
   `bin/x509roots-vendor` and `bin/box-vendor` download theirs when missing.
+
+  The crops read corpora from it too, through TamaGo's `go env GOMODCACHE` (checked 2026-12-10, 555 MB on this host):
+  `modernc.org/ccorpus2 v1.6.0`'s gcc torture tests (`bin/llvmi`, `bin/rv64i-torture`, ci's `check-aot`), `modernc.org/cc/v4
+  v4.29.7` (`bin/repr-c`, by its ziphash), repr/go's native corpora (`bin/lib/repr-go/native-corpus`, `plan-check`) and
+  `bin/corpus-dedup`; a missing module is downloaded first, so keep the cache. The Mac VM's `/root/go` is empty: its C and
+  torture runs set `GOMODCACHE` to the main checkout's `.tmp/q409/gomod` (ccorpus2 alone), and the other checks are this host's.
 - **Fetched by the scripts into `.tmp/`**:
   - Clojure's suite's jars from Maven Central (`bin/clojure-tests`, checked by SHA-1);
   - Alpine 3.24.2's aarch64 netboot for the arm64 VM (`bin/box-arm64-vm`).
