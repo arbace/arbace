@@ -129,14 +129,24 @@ page_check_app() {
   # 5. every printed module read back by JS1's reader to the forms that printed it; jsi's strips against the mirror's
   exe=$(jsi_exe); mkdir -p "$w/rb" "$w/sc"
   awk -F'\t' -v o="$w/a" -v r="$w/rb" '{ printf "module\t%s/%s\t%s/%d.dump\tlines\n", o, $1, r, NR - 1 }' "$w/a.work/canon.tsv" > "$w/rb.list"
-  awk -F'\t' -v s="$dir" -v r="$w/sc" '{ printf "ts\t%s/%s\t%s/%d.dump\n", s, $1, r, NR - 1 }' "$w/a.work/strip.tsv" > "$w/sc.list"
+  awk -F'\t' -v s="$dir" -v r="$w/sc" '{ printf "ts\t%s\t%s/%d.dump\n", ($1 ~ /^\//) ? $1 : s "/" $1, r, NR - 1 }' "$w/a.work/strip.tsv" > "$w/sc.list"
   "$exe" dump --batch "$w/rb.list"; [ ! -s "$w/sc.list" ] || "$exe" strip --batch "$w/sc.list"
   if (cd "$root" && arbace_tool -m arbace.repr.js.page readback "$w/a.work" "$w/rb") > "$w/rb.out" 2>&1; then
     ok "$(wc -l < "$w/rb.list") printed modules read back by JS1 to the forms that printed them"
   else bad "the read-back: $(head -3 "$w/rb.out" | tr '\n' ' ')"; fi
   if (cd "$root" && arbace_tool -m arbace.repr.js.page strip-check "$w/a.work" "$w/sc") > "$w/sc.out" 2>&1; then
-    ok "$(wc -l < "$w/sc.list") TypeScript modules: jsi's strip equals the mirror's"
+    ok "$(wc -l < "$w/sc.list") TypeScript modules (the panel's among them when it has one): jsi's strip equals the mirror's"
   else bad "the strips: $(head -3 "$w/sc.out" | tr '\n' ' ')"; fi
+  # their controls: the first module's recorded forms perturbed (another digest) must fail each judge
+  mkdir -p "$w/judge-control"
+  sed '1s/\t[0-9a-f]*$/\t0000000000000000000000000000000000000000000000000000000000000000/' "$w/a.work/canon.tsv" > "$w/judge-control/canon.tsv"
+  sed '1s/\t[0-9a-f]*$/\t0000000000000000000000000000000000000000000000000000000000000000/' "$w/a.work/strip.tsv" > "$w/judge-control/strip.tsv"
+  if (cd "$root" && arbace_tool -m arbace.repr.js.page readback "$w/judge-control" "$w/rb") > /dev/null 2>&1; then
+    bad "the read-back's control (a perturbed digest) passes"
+  else ok "the read-back's control fails as it must"; fi
+  if [ -s "$w/sc.list" ] && (cd "$root" && arbace_tool -m arbace.repr.js.page strip-check "$w/judge-control" "$w/sc") > /dev/null 2>&1; then
+    bad "the strips' control (a perturbed digest) passes"
+  else ok "the strips' control fails as it must"; fi
   return $fail
 }
 

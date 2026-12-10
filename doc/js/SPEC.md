@@ -453,7 +453,9 @@ the variants**: for each of the slider's values, `arbace.repr.js.page` edits the
 resolves and prints the whole app again into `v/I/` (I the value's index), the WGSL and the assets beside it; the value that is
 the source's own is `app/` itself (the slider's values must hold it). The JavaScript text is never edited: each variant is
 printed from its forms. The slider switches between the builds: it reloads the page with `?v=I` and `panel.js` imports the
-entry of `v/I/` (or of `app/` with no `v`), keeping the page's other query parameters.
+entry of `v/I/` (or of `app/` with no `v`), keeping the page's other query parameters (the panel's own: `panel=1` open, `file`
+the module shown, `forms=js` the JavaScript forms). The panel opens and closes by its `forms` button or the key F; its module
+is the page's script, which imports the app's entry first and builds the panel beside it.
 
 ### 10.5 Reproducibility and the check
 
@@ -476,4 +478,6 @@ relative to the app), and the files are written byte for byte the same; OUT and 
   passes fails the check;
 - every printed module (the app's, the variants' and the panel's) is read back by JS1's reader (`jsi dump`, the Module goal) to
   the forms that printed it (compared by the SHA-256 of their canonical text, §8);
-- the app's TypeScript modules are stripped by jsi (`jsi strip --batch`) to the forms the mirror gave them (§9.5).
+- the app's TypeScript modules, and the panel's, are stripped by jsi (`jsi strip --batch`) to the forms the mirror gave them
+  (§9.5);
+- the last two judges' controls: each judged against a record whose first digest is perturbed must fail.
