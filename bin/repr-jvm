@@ -15,6 +15,12 @@
 #                                                   recomputed for the platform); "absent" when not on this host, with its maker
 #   bin/repr-jvm corpus check [CORPUS...]           each corpus against its pin or digest (the platform's 68 module hashes
 #                                                   against jdk/javac/platform.sha256, a jar's SHA-256, a made corpus's files)
+#
+# Named and unnamed corpora (queue 651): a CORPUS named on the command line (corpus check, corpus lists, roundtrip, symbolic,
+# classfile-check, checks --corpora) must be one of test/jvm/corpora.edn's, not :deferred, on this host, its pin or digest and hold
+# a class file: else the verb fails with its name and its maker (:made-by), before any run. With no CORPUS a verb takes the
+# corpora present on this host: an absent one is left ("absent, left", with its maker) and its summary line counts them
+# ("N corpora ..., A absent"); a run with none present fails.
 #   bin/repr-jvm corpus make bytecode-check|java-jls   the corpora repr/jvm makes: bytecode-check's 24 class files from
 #                                                   committed sources (JVS12: javac on Arbace, jdk26u's verifier tests' bytes read
 #                                                   in place under $JDK (default /root/jdk26u), J's committed JVM forms;
@@ -105,6 +111,23 @@ work=$root/.tmp/repr-jvm
 jdk=${JDK:-/root/jdk26u}
 fail() { echo "repr-jvm: $*" >&2; exit 1; }
 
+# made_by ID: the corpus's maker (test/jvm/corpora.edn's :made-by)
+made_by() {
+  arbace_tool -e "(println (or (:made-by (first (filter #(= :$1 (:id %)) (:corpora (read-string (slurp \"$corpora\")))))) \"-\"))"
+}
+# named_ids VERB ID...: each named corpus one of test/jvm/corpora.edn's and not :deferred, else the verb fails before any run
+named_ids() {
+  local verb=$1 tsv x k; shift
+  tsv=$(corpora_tsv)
+  for x in "$@"; do
+    k=$(awk -v c="$x" '$1 == c { print $2 }' <<< "$tsv")
+    [ -n "$k" ] || fail "$verb: no corpus $x in test/jvm/corpora.edn (its corpora: $(awk '{print $1}' <<< "$tsv" | paste -sd' '))"
+    [ "$k" != deferred ] || fail "$verb: $x is :deferred in test/jvm/corpora.edn (not made: no class file to judge)"
+  done
+}
+# absent_named VERB ID STATE: a named corpus absent or not its pin: the failure with its maker
+absent_named() { fail "$1: $2 is named but $3 on this host; make it: $(made_by "$2")"; }
+
 # corpora: ID KIND ARG DIGEST-OR-PIN COUNT, a line a corpus
 corpora_tsv() {
   arbace_tool -e "(doseq [c (:corpora (read-string (slurp \"$corpora\")))]
@@ -189,16 +212,28 @@ corpus_list() {
   done < <(corpora_tsv)
 }
 
+# corpus_check [ID...]: a named corpus absent, not its pin or empty fails (with its maker); unnamed, the corpora present are
+# checked and the absent ones left and counted (the summary line); none present fails
 corpus_check() {
-  local id kind arg pin n s st=0
+  local id kind arg pin n s c st=0 checked=0 absent=0
+  named_ids "corpus check" "$@"
   while read -r id kind arg pin n; do
     [ $# = 0 ] || printf '%s\n' "$@" | grep -qx "$id" || continue
     [ "$kind" = deferred ] && continue
+    checked=$((checked + 1))
     s=$(state "$id" "$kind" "$arg" "$pin" deep)
-    case $s in pinned*|"the digest"|"the named pack's"*) echo "repr-jvm corpus check: $id: $s, $(count_of "$id" "$kind" "$arg") class files" ;;
-      absent) echo "repr-jvm corpus check: $id: absent" ;;
+    case $s in
+      pinned*|"the digest"|"the named pack's"*)
+        c=$(count_of "$id" "$kind" "$arg")
+        if [ "$c" -gt 0 ]; then echo "repr-jvm corpus check: $id: $s, $c class files"
+        else echo "repr-jvm corpus check: $id: $s, but no class file; make it: $(made_by "$id")" >&2; st=1; fi ;;
+      absent) absent=$((absent + 1))
+        if [ $# -gt 0 ]; then echo "repr-jvm corpus check: $id: named but absent on this host; make it: $(made_by "$id")" >&2; st=1
+        else echo "repr-jvm corpus check: $id: absent, left (make it: $(made_by "$id"))"; fi ;;
       *) echo "repr-jvm corpus check: $id: $s" >&2; st=1 ;; esac
   done < <(corpora_tsv)
+  [ $((checked - absent)) -gt 0 ] || { echo "repr-jvm corpus check: no corpus present on this host" >&2; st=1; }
+  echo "repr-jvm corpus check: $checked corpora $([ $# -gt 0 ] && echo named || echo "(every corpus not :deferred)"), $((checked - absent)) present, $absent absent$([ $# -gt 0 ] || echo ' (left: the corpora present)')$([ $st = 0 ] || echo '; FAILED')"
   return $st
 }
 
@@ -383,28 +418,33 @@ pack_make() {
 # (test/jvm/symbolic.ae) or classfile (test/jvm/classfile.ae), these two judged by test/jvm/levels.ae
 run_level() {
   local level=$1; shift
-  local record= jobs=4 ids=() id kind arg pin n w=$work/$level i st=0 script
+  local record= jobs=4 ids=() id kind arg pin n w=$work/$level i st=0 script ws where_out
   case $level in roundtrip) w=$work/rt; script=test/jvm/roundtrip.ae ;; symbolic) script=test/jvm/symbolic.ae ;; classfile) script=test/jvm/classfile.ae ;; esac
   while [ $# -gt 0 ]; do
     case $1 in --record) record=--record; shift ;; --jobs) jobs=$2; shift 2 ;; *) ids+=("$1"); shift ;; esac
   done
+  named_ids "$level" ${ids[@]+"${ids[@]}"}
   rm -rf "$w"; mkdir -p "$w"
   : > "$w/all.list"
-  local run=()
+  local run=() absent=0
   while read -r id kind arg pin n; do
     [ "$kind" = deferred ] && continue
     if [ ${#ids[@]} -gt 0 ]; then printf '%s\n' "${ids[@]}" | grep -qx "$id" || continue; fi
-    if ! where_out=$(where "$id" "$kind" "$arg"); then
-      [ ${#ids[@]} -gt 0 ] && fail "$id is not on this host ($(state "$id" "$kind" "$arg" "$pin"))"
-      echo "repr-jvm $level: $id absent, left"; continue
+    ws=0; where_out=$(where "$id" "$kind" "$arg" 2>/dev/null) || ws=$?
+    if [ $ws != 0 ]; then
+      [ ${#ids[@]} -gt 0 ] && absent_named "$level" "$id" "$(state "$id" "$kind" "$arg" "$pin" 2>/dev/null)"
+      [ $ws != 2 ] || fail "$level: $id is on this host but not its pin (bin/repr-jvm corpus check $id)"
+      absent=$((absent + 1)); echo "repr-jvm $level: $id absent, left (make it: $(made_by "$id"))"; continue
     fi
     case $(state "$id" "$kind" "$arg" "$pin") in pinned*|"the digest"|"the named pack's"*) ;; *) fail "$id is not its pin or digest (bin/repr-jvm corpus check $id)" ;; esac
     list "$id" "$kind" "$arg" > "$w/$id.list"
+    [ -s "$w/$id.list" ] || fail "$level: $id holds no class file on this host; make it: $(made_by "$id")"
     cat "$w/$id.list" >> "$w/all.list"
     head -5 "$w/$id.list" >> "$w/controls.list"
     run+=("$id")
   done < <(corpora_tsv)
-  [ ${#run[@]} -gt 0 ] || fail "no corpus to run"
+  [ ${#run[@]} -gt 0 ] || fail "$level: no corpus to run ($absent absent on this host)"
+  echo "repr-jvm $level: ${#run[@]} corpora $([ ${#ids[@]} -gt 0 ] && echo named || echo "present (unnamed: the corpora present)"), $absent absent"
   split -n "r/$jobs" -d "$w/all.list" "$w/shard."
   local t0=$SECONDS pids=()
   for i in "$w"/shard.*; do
@@ -425,23 +465,29 @@ run_level() {
 }
 
 checks_corpora() {
-  local record= jobs=4 ids=() id kind arg pin n w=$work/checks i st=0
+  local record= jobs=4 ids=() id kind arg pin n w=$work/checks i st=0 ws
   while [ $# -gt 0 ]; do
     case $1 in --record) record=--record; shift ;; --jobs) jobs=$2; shift 2 ;; *) ids+=("$1"); shift ;; esac
   done
+  named_ids "checks --corpora" ${ids[@]+"${ids[@]}"}
   rm -rf "$w"; mkdir -p "$w"; : > "$w/all.list"
-  local run=()
+  local run=() absent=0
   while read -r id kind arg pin n; do
     [ "$kind" = deferred ] && continue
     if [ ${#ids[@]} -gt 0 ]; then printf '%s\n' "${ids[@]}" | grep -qx "$id" || continue; fi
-    if ! where "$id" "$kind" "$arg" > "$w/where.out"; then
-      [ ${#ids[@]} -gt 0 ] && fail "$id is not on this host"
-      echo "repr-jvm checks: $id absent, left"; continue
+    ws=0; where "$id" "$kind" "$arg" > "$w/where.out" 2>/dev/null || ws=$?
+    if [ $ws != 0 ]; then
+      [ ${#ids[@]} -gt 0 ] && absent_named "checks --corpora" "$id" "$(state "$id" "$kind" "$arg" "$pin" 2>/dev/null)"
+      [ $ws != 2 ] || fail "checks --corpora: $id is on this host but not its pin (bin/repr-jvm corpus check $id)"
+      absent=$((absent + 1)); echo "repr-jvm checks: $id absent, left (make it: $(made_by "$id"))"; continue
     fi
-    list "$id" "$kind" "$arg" >> "$w/all.list"
+    list "$id" "$kind" "$arg" > "$w/$id.list"
+    [ -s "$w/$id.list" ] || fail "checks --corpora: $id holds no class file on this host; make it: $(made_by "$id")"
+    cat "$w/$id.list" >> "$w/all.list"
     run+=("$id")
   done < <(corpora_tsv)
-  [ ${#run[@]} -gt 0 ] || fail "no corpus to run"
+  [ ${#run[@]} -gt 0 ] || fail "checks --corpora: no corpus to run ($absent absent on this host)"
+  echo "repr-jvm checks: ${#run[@]} corpora $([ ${#ids[@]} -gt 0 ] && echo named || echo "present (unnamed: the corpora present)"), $absent absent"
   split -n "r/$jobs" -d "$w/all.list" "$w/shard."
   local t0=$SECONDS pids=()
   for i in "$w"/shard.*; do
@@ -460,7 +506,7 @@ checks_oracle() {
   local w=$work/checks-oracle j=$jdk/build/linux-$(uname -m)-server-release/images/jdk/bin out=
   [ "${1:-}" = --record ] && out=$root/test/jvm/checks-oracle.edn
   [ -x "$j/java" ] || fail "no JDK at $j"
-  [ -d test/bytecode/classes ] || make_bytecode
+  [ -n "$(ls -A test/bytecode/classes 2>/dev/null)" ] || make_bytecode
   rm -rf "$w"; mkdir -p "$w/cls" "$w/own/_base"
   arbace_tool test/jvm/checks.ae --write "$w/own" > "$w/write.log" 2>&1 || true
   [ -f "$w/own/names.tsv" ] || { cat "$w/write.log" >&2; fail "the mutants were not written"; }
@@ -479,7 +525,7 @@ case ${1:-} in
       # the bases: test/bytecode/classes, made (from the pack when it holds them pinned); the pack's in place under
       # REPR_JVM_FROM_PACK (the default), else a named pack's (a stand-in's) when test/bytecode/classes is absent
       if { from_pack || { [ ! -d test/bytecode/classes ] && pack_named; }; } && b=$(pack_corpus bytecode-check); then export REPR_JVM_BYTECODE_CLASSES=$b
-      else [ -d test/bytecode/classes ] || make_bytecode; fi
+      else [ -n "$(ls -A test/bytecode/classes 2>/dev/null)" ] || make_bytecode; fi
       arbace_tool test/jvm/checks.ae "$@"; fi ;;
   checks-oracle) shift; checks_oracle "$@" ;;
   unit) arbace_tool test/jvm/unit.ae ;;
@@ -494,13 +540,17 @@ case ${1:-} in
       list) corpus_list ;;
       check) shift 2; corpus_check "$@" ;;
       make) case ${3:-} in bytecode-check) make_bytecode ;; java-jls) make_jls ;; *) fail "corpus make bytecode-check|java-jls" ;; esac ;;
-      lists) shift 2; mkdir -p "$work/lists"
+      lists) shift 2; mkdir -p "$work/lists"; named_ids "corpus lists" "$@"; st=0
         while read -r id kind arg pin n; do
           [ "$kind" = deferred ] && continue
           if [ $# -gt 0 ]; then printf '%s\n' "$@" | grep -qx "$id" || continue; fi
-          if list "$id" "$kind" "$arg" > "$work/lists/$id.list"; then echo "$work/lists/$id.list: $(wc -l < "$work/lists/$id.list")"
-          else rm -f "$work/lists/$id.list"; echo "repr-jvm corpus lists: $id absent"; fi
-        done < <(corpora_tsv) ;;
+          if list "$id" "$kind" "$arg" > "$work/lists/$id.list" 2>/dev/null && [ -s "$work/lists/$id.list" ]; then echo "$work/lists/$id.list: $(wc -l < "$work/lists/$id.list")"
+          else rm -f "$work/lists/$id.list"
+            if [ $# -gt 0 ]; then echo "repr-jvm corpus lists: $id: named but absent or empty on this host; make it: $(made_by "$id")" >&2; st=1
+            else echo "repr-jvm corpus lists: $id absent, left (make it: $(made_by "$id"))"; fi
+          fi
+        done < <(corpora_tsv)
+        exit $st ;;
       *) fail "corpus list|check|make|lists" ;;
     esac ;;
   roundtrip) shift; run_level roundtrip "$@" ;;

@@ -79,6 +79,11 @@
 #                         decompiled sources' run results (DIR/results.tsv), the decompiled Java's; the disagreements listed
 #                         and each in a class of test/jvm/divergences-three-ways.edn
 #
+# Named corpora and lists (queue 651): a --corpus that names no corpus of the way, an empty --corpus, a --list or --only file that
+# is absent or names no test, --list without the java corpus, an absent or empty java-jls or frozen corpus: each fails with its name
+# and its maker before any run; and every judge (eval.ae, eval_b2j.ae, eval_aot.ae, three_ways.ae) fails a corpus it is asked
+# for that holds no case, --partial or not. Unnamed, check runs the way's default corpora, each required (no corpus is left).
+#
 # The executable: JVMI_EXE, else the gate's build at the checkout's key (ARBACE_GATE_EXES/KEY20/amd64/arbace), else
 # target/arbace-go/amd64/arbace. Tests naming javac's API run on javac's tool executable (REPR_JAVA_EXE), as java-check's
 # interp level runs them (F6). Each run under bin/lib/limit.bash's limits (java-check's, test/java/timeouts.txt, twice them:
@@ -133,8 +138,15 @@ tool_exe() {
 # ---------------------------------------------------------------------------------------------------------------
 # the java corpus
 
+# need_list OPTION FILE: a named list (--list, --only) must be a file that names a test (queue 651: a list that resolves to no
+# case fails here, before any run, rather than a check passing on nothing)
+need_list() {
+  [ -f "$2" ] || fail "$1 $2: no such file"
+  [ "$(java_ids "$2" | wc -l)" -gt 0 ] || fail "$1 $2 names no test (an id first on a line, # comments aside)"
+}
+
 java_ids() { # the tests of the corpus: FILE's ids, else check-interp.edn's
-  if [ -n "${1:-}" ]; then grep -v '^#' "$1" | awk '{print $1}' | grep .
+  if [ -n "${1:-}" ]; then { grep -v '^#' "$1" || :; } | awk '{print $1}' | { grep . || :; }
   else sed -n 's/^ \["\(t[0-9]*\)" .*/\1/p' "$root/test/java/check-interp.edn"; fi
 }
 
@@ -173,6 +185,7 @@ compile_one() {
 make_java() {
   local list="" jobs=6 tool
   while [ $# -gt 0 ]; do case $1 in --list) list=$2; shift 2 ;; --jobs) jobs=$2; shift 2 ;; *) fail "make java: $1?" ;; esac; done
+  [ -z "$list" ] || need_list "make java --list" "$list"
   tool=$(tool_exe) || fail "no javac tool executable (REPR_JAVA_EXE)"
   [ -f "$tool.key" ] || fail "no key beside $tool"
   export REPR_JAVA_EXE=$tool javac_key=$tool.key
@@ -337,6 +350,7 @@ check_frozen() { # EXE RES: each namespace of the frozen jar loaded from its cla
     if grep -q "^(in-ns '" <<< "$src" && ! grep -q '^(ns' <<< "$src"; then units=$((units + 1))
     else printf '%s\n' "$f" | tr / . | tr _ - >> "$work/frozen.ns"; fi
   done
+  [ -s "$work/frozen.ns" ] || fail "frozen: the jar $jar holds no namespace (no __init class): not the pinned jar's content"
   echo "jvmi: frozen: $(wc -l < "$work/frozen.ns") namespaces of the jar's $(grep -c '__init\.class$' "$work/frozen.list") __init classes, $units files loaded by their namespace" >&2
   for ns in $(sort "$work/frozen.ns"); do
     local pre=() miss n=0
@@ -381,6 +395,7 @@ check_jls() { # EXE WAY OUT
   local -a names wcmd
   jd=$(jls_dir); [ -d "$jd" ] || fail "no java-jls corpus at $jd (bin/repr-jvm corpus make java-jls, or JVMI_JLS)"
   if [ -n "${JVMI_JLS_ONLY:-}" ]; then mapfile -t names < "$JVMI_JLS_ONLY"; else mapfile -t names < <(ls "$jd" | LC_ALL=C sort); fi
+  [ ${#names[@]} -gt 0 ] || fail "the java-jls corpus at $jd${JVMI_JLS_ONLY:+ (JVMI_JLS_ONLY $JVMI_JLS_ONLY)} holds no program (bin/repr-jvm corpus make java-jls)"
   : > "$out"
   for i in "${!names[@]}"; do
     n=${names[$i]} w=$work/w/jls-$n tmp=$work/tmp/jls-$n
@@ -409,15 +424,27 @@ check_jls() { # EXE WAY OUT
 }
 
 check() {
-  local corpora="" list="" jobs=6 record="" save="" c res
+  local corpora list="" jobs=6 record="" save="" c res
   while [ $# -gt 0 ]; do
     case $1 in
       --corpus) corpora=$2; shift 2 ;; --list) list=$2; shift 2 ;; --jobs) jobs=$2; shift 2 ;;
       --record) record=--record; shift ;; --save) save=$2; shift 2 ;; --way) way=$2; shift 2 ;; *) fail "check: $1?" ;;
     esac
   done
-  case $way in classfiles) corpora=${corpora:-bytecode,format,java,frozen,b2j} ;; b2j) corpora=${corpora:-bytecode,format,java,jls,frozen} ;;
+  case $way in classfiles) corpora=${corpora-bytecode,format,java,frozen,b2j} ;; b2j) corpora=${corpora-bytecode,format,java,jls,frozen} ;;
     *) fail "check: no way $way (classfiles, b2j)" ;; esac
+  # queue 651: what is named is checked before any run: --corpus names corpora of the way (an empty --corpus is none: it fails),
+  # --list a file naming a test, and only with the java corpus (the only one it selects)
+  [ -n "${corpora//,/}" ] || fail "check: --corpus names no corpus"
+  for c in ${corpora//,/ }; do
+    case $way:$c in classfiles:bytecode|classfiles:format|classfiles:java|classfiles:frozen|classfiles:b2j) ;;
+      b2j:bytecode|b2j:format|b2j:java|b2j:jls|b2j:frozen) ;;
+      *) fail "check: no corpus $c of the way $way" ;; esac
+  done
+  if [ -n "$list" ]; then
+    need_list "check --list" "$list"
+    case ,$corpora, in *,java,*) ;; *) fail "check: --list selects the java corpus's tests, and --corpus $corpora has no java" ;; esac
+  fi
   # b2j's runs (JV8) apart from the class files': WORK/b2j
   [ "$way" = classfiles ] || work=$work/$way
   mkdir -p "$work"; res=$work/results.tsv; : > "$res"
@@ -426,7 +453,7 @@ check() {
   for c in ${corpora//,/ }; do
     case $c in
       bytecode|format)
-        [ -d test/bytecode/classes ] || "$root/bin/repr-jvm" corpus make bytecode-check
+        [ -n "$(ls -A test/bytecode/classes 2>/dev/null)" ] || "$root/bin/repr-jvm" corpus make bytecode-check
         cases_script=test/jvm/eval_cases.ae; [ "$way" = classfiles ] || cases_script=test/jvm/eval_b2j_cases.ae
         if [ "$c" = format ]; then
           rm -rf "$work/format"; arbace_tool test/jvm/eval_format.ae "$work/format" > /dev/null
@@ -493,9 +520,12 @@ check() {
 aot_cases() { # LIST OUT: the java corpus's ids (LIST's, else test/java/essential.txt's) and java-jls's programs
   local list=$1 out=$2 id jd n
   : > "$out"
+  need_list "aot-b2j --list" "${list:-$root/test/java/essential.txt}"
   java_ids "${list:-$root/test/java/essential.txt}" | while read -r id; do printf '%s\tjava\t%s\n' "$id" "$corp/java/$id"; done >> "$out"
+  # the corpus jls is judged by name (eval_b2j.ae --corpora java,jls): absent or empty, it fails here (queue 651), not left
   jd=$(jls_dir)
-  if [ -d "$jd" ]; then for n in $(ls "$jd" | LC_ALL=C sort); do printf 'jls/%s\tjls\t%s\n' "$n" "$jd/$n"; done >> "$out"; fi
+  [ -d "$jd" ] && [ -n "$(ls -A "$jd")" ] || fail "aot-b2j: no java-jls corpus at $jd (bin/repr-jvm corpus make java-jls, or JVMI_JLS)"
+  for n in $(ls "$jd" | LC_ALL=C sort); do printf 'jls/%s\tjls\t%s\n' "$n" "$jd/$n"; done >> "$out"
 }
 
 aot_b2j() {
@@ -836,6 +866,7 @@ aot() {
   [ -z "$record" ] || [ -z "$standin" ] || fail "aot: the stand-in's rows are never recorded"
   [ -z "$record" ] || [ -z "${JVMI_AOT_READ_EXE:-}" ] || fail "aot: a read on another host (JVMI_AOT_READ_EXE) is never recorded"
   list=${list:-$root/test/java/essential.txt}
+  need_list "aot --only" "$list"
   mkdir -p "$aw"
   exe=$(run_exe 2>/dev/null) || exe="(none: JVMI_EXE or the gate's build at the checkout's key)"
   if [ -n "$plan" ]; then
@@ -894,6 +925,7 @@ night() {
     rotate) k=${2:-$(( $(date -u +%s) / 86400 % 7 ))}
             out=$work/night-$k; mkdir -p "$out"; list=$out/list.txt
             arbace_tool -p "$root/test" test/jvm/subsets.ae night "$k" > "$list" || fail "night: no list"
+            need_list "night rotate $k:" "$list"
             echo "jvmi night: rotate slice $k, $(wc -l < "$list") tests" >&2 ;;
     *) fail "night whole [--record] | night rotate [K]" ;;
   esac
@@ -919,7 +951,7 @@ case ${1:-} in
   make) shift; case ${1:-} in java) shift; make_java "$@" ;; *) fail "make java" ;; esac ;;
   check) shift; check "$@" ;;
   judge) shift; arbace_tool test/jvm/eval.ae "$@" ;;
-  run-java) shift; check_java "${1:-}" "${2:-6}" "${3:-/dev/stdout}" ;;
+  run-java) shift; [ -z "${1:-}" ] || need_list "run-java" "$1"; check_java "${1:-}" "${2:-6}" "${3:-/dev/stdout}" ;;
   aot-b2j) shift; aot_b2j "$@" ;;
   aot) shift; aot "$@" ;;
   three-ways) shift; r=$work/java.tsv; case ${1:-} in ""|--*) ;; *) r=$1; shift ;; esac; arbace_tool test/jvm/three_ways.ae "$r" "$@" ;;
