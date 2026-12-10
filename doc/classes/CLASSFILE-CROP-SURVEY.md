@@ -1183,3 +1183,37 @@ goal's numbers (JVS2 (a)); `gate_key` stays `e1b2f8d66f4e...`, the base's.
 - **Scored apart** (`bin/crops-score --ref` on a scratch commit of the three spliced tables, the row's cells by `--input`):
   completeness 74.0% (read 100, eval 95.9 with the batch's 108 pending, AOT 0: no check yet, print 100), maturity 82.7% (91.1% with
   the fragment spliced), independence 99.9%.
+
+Queue 640 (2026-12-10, the same branch; the user's (a) on 639's three decisions), light again, every key unmoved:
+
+- **639-1 (a), the essential's pack.** `bin/repr-jvm pack make` makes `test/jvm/packs/essential.tar.xz`: bytecode-check's 24 class
+  files, the samples' (javac-samples-java, -module) and java-jls's, by javac on Arbace (`bin/repr-java javac`, `REPR_JAVA_EXE`; the
+  verifier tests' bytes from `bin/lib/jdk26u.bash`'s tree), each corpus held to `test/jvm/corpora.edn`'s pin or digest (`--accept`
+  takes a corpus whose sources moved since its digest, printing its new `:count` and `:digest`), a deterministic tar.xz (the seed's
+  recipe) with its pin `essential.sha256` and its members `essential.members` (sha256sum's lines, one a class file); `--javac CMD`
+  makes a stand-in's into `.tmp`. `pack check`: the bytes against the pin, every member against its digest, no file beyond them,
+  unpacked into `.tmp/repr-jvm/pack/SHA20`. The readers: a pack corpus absent here is read from the pack; `REPR_JVM_FROM_PACK=1`
+  reads them from the pack alone (the essential: never the host's javac-vendor classes); `corpus make bytecode-check|java-jls` take
+  the pack's when pinned (no javac, so bin/jvmi and bin/bytecode-check get theirs); `REPR_JVM_PACK` names another pack, taken as it is
+  ("the named pack's"). The fragment's `jvm-essential` reads it (round trip with the frozen jar, symbolic, the format checks and the
+  checks over the corpora, 2.5 GiB) and a new `jvmi-essential` runs the loader's bytecode corpus on the gate's executable (3 GiB,
+  ESTIMATE). The pack is the main host's to make and commit. The samples' and java-jls's sources moved since JV0's digests (12-02):
+  the samples gained `Binding*`, `Nil*` and `MrefVoid` (12-06), java-jls the six `JB5*` programs (12-07, 12-08), so the host makes it
+  with `--accept` and re-records those corpora (corpora.edn's `:count` and `:digest`, the round trip's, symbolic's and checks
+  --corpora's entries) in the same commit.
+- **639-2 (a), the controls as data.** `test/jvm/controls-{read,symbolic,checks,eval}.edn` in `test/jvm/controls.ae`'s format (as
+  MLIR's lists): each a control's case and the line its family's own judge must give it (`:expect`, or `:expect-match` where a count
+  varies with the run); `_control/` a negative ("fails as it must"), `_check/` a positive ("passes as it must"); one whose subject the
+  run does not hold is left, counted. The read and symbolic lists' subjects and the checks' bases are bytecode-check's files javac
+  does not make (jdk26u's verifier bytes, J's forms), so each line is the same on every host and in the pack. The scripts run them
+  beside the controls each run makes of its lists; judge.ae, levels.ae, checks.ae, checks_corpus.ae and eval.ae judge them.
+  `checks --corpora` has its first controls (639's F8): a corpus file's verdict against another stated verdict, a module descriptor's
+  against ok. `test/jvm/row/crops.edn`'s rules match the lists' data: maturity's controls item 7 of 7 (85.1%, from 82.7%).
+- **639-3 (a), the class-file results kept.** `test/jvm/eval_b2j.ae`'s writer adds `:refs {ID [RESULT REASON]}` to a corpus's entry,
+  the verdict each `:as-classfiles` row was judged against; `:jvm-records` takes them in place of the other record's row, and a kept
+  verdict that record's classes do not class takes `:as-record`'s `:class-files` (eval_b2j.ae's `:as-classfiles`, `:kind :eval`,
+  deferred in the AOT cell): `format-run/constant-value-instance/Hello` classed from the records alone (proved on a copy of the record
+  with its `:refs`; a changed reason in them, in no class). `check-b2j.edn` is not rewritten: JV8's re-record writes `:refs` and
+  drops the host path (the writer's fix, `748f642d1`).
+- **639's F6, F4.** `:interpreted-speed` left `divergences-eval.edn`: no case of the records times out (D625-3 (a)); crops-score's
+  problem is gone. `test/gate/caches.edn` has `.tmp/jvmi`'s row.
