@@ -11,6 +11,12 @@
   commit. A pass of that key in the store (STORE/NAME/KEY.edn, bin/gate writes it) skips the step.
   A build runs when a check that runs needs it; an :always step runs.
 
+  :awaits-pins [PIN ...] (queue 649; unkeyed): pins of the step's :pins not made yet (a pack a later commit adds, JV9's
+  essential pack). Each must be one of its :pins (else the table is refused); a pin of :pins that is not a file is refused
+  unless it is listed there. While one is missing the step is absent (\"pin PATH not made yet (awaited)\": no key, no run, no
+  failure, no pass); once every one exists the step is keyed as any other, its plan line noting \"awaited pin PATH exists: drop
+  :awaits-pins\", and gate.crops check reports the stale mark, so the commit that adds the pin drops it.
+
   -main plan ROOT LOGS STORE MODE [--rerun]
       MODE essential or full; LOGS holds files.sha256 (sha256sum's lines of the checkout's files,
       bin/gate's) and hosts.edn ({:gate ID ...}); writes LOGS/plan.tsv (one step a line, the
@@ -220,7 +226,9 @@
     ;; what this step checks
     :subsumes
     ;; :subsumes-cases (the 11-20 audit, GDS28 with GDS31): which of a subsumed step's cases a rotated subsumer's subset must hold
-    :subsumes-cases})
+    :subsumes-cases
+    ;; :awaits-pins (queue 649): when a pin is not made yet; the pins themselves are the key's pin lines
+    :awaits-pins})
 
 ;; ---- GD3 (doc/GATE-DIET-SURVEY.md, GDS9 (a), GDS11 (a), GDS4 (b), "As built: GD3"): the epoch, the load closures, the
 ;; weekly phase
@@ -493,7 +501,11 @@
               (str nm ": :uses " u ": no earlier step " pn " with :outputs"))
             (when (and (seq (:never-loads s)) (some #{:gate :javac} (:hosts s)))
               [(str nm ": :never-loads on :gate or :javac, whose identity holds every namespace: :prog, :javac-prog")])
-            (for [p (:pins s) :when (not (contains? files p))] (str nm ": pin " p " is not a file"))
+            (for [p (:pins s) :when (and (not (contains? files p)) (not (some #{p} (:awaits-pins s))))] (str nm ": pin " p " is not a file"))
+            ;; queue 649: :awaits-pins a vector of strings, each one of the step's :pins
+            (when (and (contains? s :awaits-pins) (not (and (vector? (:awaits-pins s)) (every? string? (:awaits-pins s)))))
+              [(str nm ": :awaits-pins is not a vector of pins")])
+            (for [p (:awaits-pins s) :when (not (some #{p} (:pins s)))] (str nm ": :awaits-pins " p " is not one of its :pins"))
             ;; GT8.4: a :rotate names its record and corpora files, and its :only takes the {list}
             (when-let [r (:rotate s)]
               (concat
@@ -1038,6 +1050,11 @@
                         :why (str "host " (str/join ", " (map str (filter #(and (cpus %) (= "none" (get hosts %))) (:hosts s))))
                                   " none here: a step of that CPU runs on it alone (test/gate/steps.edn's :host-ids :arch)")}]
                  (-> acc (update :v conj d) (assoc-in [:by nm] d)))
+               ;; queue 649: a step whose :awaits-pins pin is not made yet is absent likewise (no key, no run, no failure, no pass)
+               (some #(not (contains? files %)) (:awaits-pins s))
+               (let [d {:step s :name nm :kind kind :decision "absent"
+                        :why (str "pin " (str/join ", " (remove #(contains? files %) (:awaits-pins s))) " not made yet (awaited)")}]
+                 (-> acc (update :v conj d) (assoc-in [:by nm] d)))
                :else
                (let [lines (vec (material s (expand groups (:inputs s)) files hosts cache))
                      pending (some #(re-find #"^host \S+ pending$" %) lines)
@@ -1080,6 +1097,8 @@
                                                 (str "no pass at this key (the latest " (subs (str (:key p)) 0 12) ")")))))})
                      d (merge {:step s :name nm :kind kind :budget bud :admit (admission (:mem-gib s) ps)} d)
                      d (if-let [w (:weekly-why s)] (update d :why #(str w "; " %)) d)
+                     ;; queue 649: a mark whose pin exists now (every awaited pin a file here)
+                     d (if-let [ex (seq (:awaits-pins s))] (update d :why #(str "awaited pin " (str/join ", " ex) " exists: drop :awaits-pins; " %)) d)
                      ;; the crops tier: a crop's subset whose key moved runs only when its crop's own paths changed since its
                      ;; latest pass; else it is deferred to the night's gate (the decision night: no run, no failure, no pass)
                      d (if (and crops? (:crop-rules s) (= "run" (:decision d)) (not (:provisional d)))
