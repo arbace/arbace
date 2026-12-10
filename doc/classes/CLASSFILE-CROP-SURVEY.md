@@ -1435,3 +1435,167 @@ On branch `jv8-rest-1210` from `27cf7ca91`, stage 0 the host (seed 2026-11-30), 
   world.
 - **Array classes by name**: stage 0's jrt finds `[LC;` for a class its loader holds weakly only after `6dc7341dd` (not in stage 0),
   so b2j still gives its loader to a namespace's classes alone; no case of the record turns on it (java 428 of 428, jls 14 of 15).
+
+## As built: JV6 (write-ahead, 2026-12-10, branch `jv6-1210`)
+
+On branch `jv6-1210` from `mac/jv5-gaps-1209` `995424d18`. The source level's harness, its judges, records, classes and gate
+fragment, proved on a stand-in for the decompiler; **javad on Arbace does not exist yet** (window-1210 merges JV5's gaps A, B and C,
+then `bin/javad build`), so nothing is recorded: `test/jvm/source-results.edn` holds no module, and every judged run says "not
+recorded" until javad's first whole run is recorded by hand. No key moved: `gate_key` `a7ad7bee`, `arbace_javac_key` `a112f354`,
+`arbace_javac_rest_key` `9e9c8dc8`, `arbace_runtime_key` `2fb74558`, in this worktree and at the base (`env -u ARBACE_HOST_EXE
+bin/arbace-go --gate-key`; `bin/lib/version.bash`, `bin/lib/javac-key.bash`); `test/gate/gate-key-crops-test.bash` passes. The
+files: `bin/javad` (the verbs `source`), `test/jvm/source.ae` (namespace `jvm.source`), `test/jvm/{source-results,divergences-source,
+subsets}.edn`, `test/jvm/source-essential.txt`, `test/gate/crops/jvm.edn` (not spliced), the Makefile's `javad-source` and
+`javad-source-essential`. No file under `arbace/`, `go/`, `overlay/`, `jdk/` or `bin/lib/`.
+
+**The pipeline** (`bin/javad source run [--standin] [--g G] [--rg RG] [--jobs N] [--only LIST] [--record] [nine|all|MODULE...]`),
+per module:
+
+1. *The variant* (`bin/javad source variant`): the module compiled again by javac on Arbace exactly as the own platform's build does
+   (`jdk/javac/platform-build.edn`'s options and file list, checked against its `:files` and `:files-sha256`; the own gensrc of
+   `ARBACE_GATE_EXES/platform-PIN20`) with `-g` replaced by `-g:G` (JVS12 (b); `vars` by default), into `.tmp/javad/platform-gG-KEY`,
+   KEY the pin, platform-build.edn, G, javac's tool and jdk26u's commit. The nine modules at `-g:vars`, five at once: 91 s wall,
+   about 2.4 GB a process (java.base 90 s). The decompiled input is the variant's class files (module-info.class aside): the local
+   variable tables give the decompiler its names, as alliin's measure does (its rtg.jar is `-g:vars`).
+2. *The decompile*: javad on Arbace (`JAVAD_EXE`, default `bin/arbace-go --build-program`'s `programs/javad/ARCH/javad`), alliin's
+   invocation of JV5's record: `--include-runtime= -g -s -e=` the platform's other 67 modules, the module's directory as the input;
+   under `bin/heavy-lock` (`JAVAD_DECOMPILE_GIB`, default 16, to measure) and a wall cap (`JAVAD_DECOMPILE_TIMEOUT`, 3,600 s). In
+   slices when `JAVAD_DECOMPILE_SLICE=N`: N top-level classes a process by `-only=` (the whole module still the context). alliin keeps
+   every result in memory until it saves, so java.base whole does not fit a 10 GiB heap (OutOfMemoryError in the decompiler's
+   threads, after which its main thread waits for ever: the stand-in runs with `-XX:+ExitOnOutOfMemoryError`); with `-only=`
+   alliin's directory saver is not asked for the package directories, so the harness makes them first (its `saveClassFile` fails
+   with NoSuchFileException otherwise). Both are alliin's behaviours, so javad's. **Slicing is not neutral**: a class's output
+   depends on the `-only=` set (below), so the records come from whole modules, a slice only where memory forces it.
+3. *The recompile*: the decompiled sources of the judged classes' top-level classes, with the module's own `module-info.java` (the
+   descriptor is not judged), compiled by javac on Arbace (`REPR_JAVA_EXE`) with the build's options and `-g:RG` (RG = G unless
+   `--rg`), the decompiled tree the first root of `--module-source-path`'s pattern (`MIX/*:{gensrc}/*:...`; javac on Arbace's
+   file manager refuses a module-specific `--module-source-path M=DIR`, below), `-implicit:none` keeping the original sources
+   that fill what the decompiler did not write out of the output, `-Xpkginfo:always` (a `package-info.java` whose only
+   annotations had source retention, java.net's `@SuppressWarnings`, decompiles to a bare package clause, for which javac's
+   default writes no class), `-XDshould-stop.ifError=FLOW -Xmaxerrs 100000`. A decompiled file javac names in an error, or the
+   decompiled file of a duplicate class, is taken out (its classes then `:refused` with javac's first error) and the module
+   compiled again, at most `JAVAD_ROUNDS` (6) rounds.
+4. *The judges* (`test/jvm/source.ae check`, on stage 0, `JAVAD_JUDGE_JOBS` shards), each class against the pinned platform's
+   (`ARBACE_GATE_EXES/platform-PIN20/modules`, the build's `-g`) and the variant's file, through repr/jvm (`arbace.repr.jvm.full/
+   decode`, `symbolic/lift`):
+   - **same code** (the pass): javap `-p -c -constants`'s view as data, over repr/jvm's bare forms (`sym/bare`: the instructions'
+     widths, `ldc_w`, `goto_w`, `jsr_w`, `wide`, set aside as the producer's choices, as javap's `#N` is): the class's flags javap
+     shows (`0x2611`), names, super, interfaces, Signature; each field's flags (`0x00df`), name, descriptor, Signature,
+     ConstantValue; each method's flags (`0x0dbf`), name, descriptor, Signature, Exceptions and its instructions and exception
+     table, the labels nothing refers to dropped and the rest numbered in order. As alliin's `canon.py`, the references kept (javap's
+     comment column): a call to another overload is another method. Not in it (as in javap's): the debug tables, the frames,
+     NestMembers, MethodParameters, ACC_SYNTHETIC on members, the member order beyond each list's own;
+   - **same class**: repr/jvm's code view (`sym/code-view`) but SourceFile, equal: the frames, max stack and locals, every
+     attribute;
+   - **byte for byte**: the recompiled file equal to the variant's (`-g:RG`'s) file.
+   A pass's LEVEL is `:ident`, `:same` or `:code`; its causes below the next level (`:debug` the local variable tables' entries,
+   `:pool-order`, `:frames`, `:max`, `:flags`, attribute names); a non-pass is `:code-differs` (with the first method whose code
+   differs), `:class-differs`, `:refused`, `:no-source` (the decompiler wrote no file, or failed: its first exception), `:absent`.
+   The variant column says whether the variant is the pinned class's same class (JVS12 (b)'s premise: 9,857 of 9,857 on the nine).
+5. *The negative controls* (`test/jvm/source.ae control`, every run): for the first 12 recompiled classes, same code against the
+   next class's pinned file, same code with one reference changed, same class with the last non-debug attribute dropped (else the
+   minor version), byte identity with one byte changed: 48, each must fail; the judgment fails a run where one passes or none ran.
+6. *The judgment* (`test/jvm/source.ae judge`) against `test/jvm/source-results.edn` (per module the counts, then a row a class:
+   `[NAME :pass LEVEL "CAUSES"]` or `[NAME RESULT "REASON"]`), every non-pass in a class of `test/jvm/divergences-source.edn`
+   (`:results`, `:names`, `:match`). `--record` rewrites the run's modules (whole modules only, never `--only`, never the stand-in's
+   into this file); `--only LIST` (MODULE/PATH.class a line; `#` comments) judges what ran, row by row against the record.
+
+**The stand-in** (`--standin`, `JAVAD_STANDIN=1`; off by default): alliin's decompiler built from the harvest
+(`jvm/alliin/alliin-decompiler-6b82f937.tar.xz`) by jdk26u's javac into `.tmp/javad/standin`, its module's manifest JV5's oracle's
+`:build-no-version` (`34801a3b...`), run on jdk26u's JVM read only (`-Xmx${JAVAD_STANDIN_HEAP:-6g}`). javad on Arbace is meant to
+write the same bytes (JV5's exit: its output byte for byte alliin's on the JVM), so the stand-in's results are a forecast of javad's,
+not a record: its runs write `.tmp/javad/source/standin-*/standin-results.edn`, and the judge refuses to record them into the
+committed file.
+
+**On the stand-in** (amd64, 2026-12-10; javac's tool `javac-8abb02f3ced136091975`, the judges on stage 0; the controls 48 of 48
+failing in every run):
+
+- *-g against -g:vars*: java.compiler decompiled from the pinned platform (`-g`) and from the variant (`-g:vars`): the 129 sources
+  byte for byte the same (alliin's finding again: the line tables do not reach the output).
+- *java.compiler whole*: 156 of 156 same code, 156 same class, 154 byte for byte (2: `:debug`); 25 s wall (decompile 1.9 s, recompile
+  13 s at 1.7 GB, the judges 3 s).
+- *A slice of java.base* (1,518 classes: `java/io`, `java/util/{regex,zip,stream,function,concurrent}`, `java/time`, `java/text`,
+  `java/net`, `java/lang/invoke`, each package's own classes): 1,517 same code, 1,489 same class, 1,302 byte for byte; one
+  `:code-differs` (`MergeCollation`, below); 54 s (decompile 11 s at 6.3 GB, recompile 23 s at 2.6 GB, the judges 19 s in 8
+  processes).
+- *The short list* (`test/jvm/source-essential.txt`, 264 classes): 264 same code, 263 same class, 258 byte for byte; 28 s.
+- *The nine modules* (9,857 class files), three runs:
+
+| run | same code | same class | byte for byte | non-pass |
+|---|---:|---:|---:|---|
+| A: `-g:vars`, slices of 500 (java.base's first slice again at 50; judged with the bare view) | **9,744** (98.85%) | | | 19 `:code-differs`, 94 `:no-source` |
+| B: `-g:vars`, slices of 50 | **9,713** (98.54%) | 9,637 | 8,692 | 19 `:code-differs`, 31 `:refused`, 94 `:no-source` |
+| C: alliin's measure (`--rg none`: `-g:vars` decompiled, both sides `-g:none`), slices of 50 | 9,713 | 9,637 | **9,356** | as B |
+
+  C judges same code against the `-g:none` variant, as alliin's measure does (its reference is the originals at `-g:none`): javac's
+  code itself differs between `-g` and `-g:none` (judged against the `-g` platform, 148 more classes of the nine differ, the one
+  examined, jdk.jlink's `DefaultImageBuilder`, by its invokedynamics' bootstrap indices alone: the BootstrapMethods' order; against
+  the `-g:none` variant none of them does), so `--rg none` takes the variant as the reference.
+  Per module in B: java.compiler, jdk.internal.opt, jdk.jartool, jdk.jdeps, jdk.jlink, jdk.unsupported, jdk.zipfs 100% same code;
+  jdk.compiler 1,563 of 1,608; java.base 7,334 of 7,433. Byte identity's causes in C (`-g:none`): `:pool-order` 280, `:frames`
+  70, `:InnerClasses` 5, `:NestMembers` 1, `:frames-or-widths` 1 (alliin's 363: 307 pool order, 55 StackMapTable, 1 NestMembers);
+  in B also `:debug` 742 (the local variable tables' entries in another order: a decompiled block declares its locals in another
+  order). The variant `-g:vars` is the pinned `-g` class's same class for every class (JVS12 (b)'s premise). The non-passes:
+
+  - *19 `:code-differs`, the decompiler's*, classed in `test/jvm/divergences-source.edn`: `:append-charsequence` (18:
+    `java.text.MergeCollation`, `jdk.internal.classfile.impl.AnnotationImpl$AnnotationElementImpl`, 16 of jdk.compiler) and
+    `:compound-concat-array` (`sun.security.tools.keytool.Main`). Both come from the JDK build's `-XDstringConcat=inline`
+    (java.base, jdk.compiler, jdk.jartool of the nine; `jdk/javac/platform-build.edn`): an operand that is a CharSequence appended
+    by `append(Object)`, printed without a cast so javac picks `append(CharSequence)`; `a[i] += ...` rebuilt as `a[i] = a[i] + ...`
+    (no `dup2_x1`). alliin's own measure never met them: its rtg.jar is compiled without that option (indy concatenation).
+    `java.nio.ByteBuffer`'s only difference, `ldc` against `ldc_w`, is the pool's order: same code over repr/jvm's bare forms.
+  - *31 `:refused` (B and C only), the slices'*: at slices of 50 jdk.compiler's `Attr` (29 class files) prints `Resolve`'s nested
+    `InapplicableSymbolError` unqualified ("cannot find symbol") and java.base's `CompactNumberFormat` (2) a `Format.Field` where
+    a `NumberFormat.Field` is needed; at 500 both pass (A: 26 byte for byte, 5 same class). Not classed: an artefact of slicing.
+  - *94 `:no-source`, the stand-in's heap*: `java.lang.Character$UnicodeScript` alone exhausts an 8 GiB heap (alone, one prefix
+    `-only=java/lang/Character$UnicodeScript`, 10 s to the OutOfMemoryError; its 49,758-byte class holds the script table's
+    static initializer), and with it its slice (`java/lang/Character` matches every `Character*` class by prefix). A 20 GiB try
+    waited on the big lock and was withdrawn. Not classed: javad's own memory decides it.
+
+  So, on the stand-in, **9,744 of 9,857 same code with whole contexts, every other class either decompiled and recompiled to
+  the same code or classed (19), but for `Character`'s 94**, and byte identity at alliin's measure 9,356 of the 9,732 that ran
+  (alliin's 9,499 of 9,862 on its rtg.jar, without inline concatenation).
+
+**javac on Arbace refused no file the decompiler wrote with a whole context** (A: every module in one round); the 31 refusals
+of B and C are the slices' (above). The recompile gaps by cause, on the stand-in: none of javac on Arbace's own; the round loop and
+`:refused` wait for javad's output.
+
+**The costs** (the stand-in; javac on Arbace and the judges are javad's run's too), the nine's 9,857 classes: the decompile 254 s
+(A, slices of 500, 8 threads: 26 ms a class; B's slices of 50: 354 s, 36 ms) at up to 8.9 GB a process; the recompile 238 s
+(24 ms a class, one module at a time, javac's peak 3.5 GB on java.base); the judges 94-146 s in 6 processes (10-15 ms a class of
+wall); the variant 91 s for the nine at 5 at once (once per key); a run 634-702 s wall. **The budget**: the 68 modules hold about
+27,700 class files, 2.8 times the nine: the variant about 13 minutes serial (`platform-own`'s 782 s) once per key; the recompile
+about 11 minutes, the judges about 5 minutes at 6 processes; the decompile 12-17 minutes at the stand-in's speed, times javad on
+Arbace's factor F against HotSpot (to measure at the first javad run: javac on Arbace's java.base build, 84-90 s, is the nearest
+known figure; F of 3 to 10 gives 35 minutes to 3 hours). The whole source level: **about 30 minutes plus 12-17 x F minutes**, the
+nine about a third of it; under the big lock for the decompile (javad's peak to measure; the stand-in's 8.9 GB a 500-class slice,
+over 10 GB for java.base whole). Rotated nightly (a seventh of the nine plus the subset) about 5-10 minutes plus the decompile's
+seventh; weekly whole. JVS18's half a crop's share holds if F is at most about 5.
+
+**Gaps outside the crop's paths** (reported, not fixed here):
+
+1. *javac on Arbace's file manager* (`jdk.internal.jrt.javac.FileManager/setModuleSourcePath`,
+   `overlay/jdk/javac/jdk.compiler`'s jrt Java, the javac key): `--module-source-path M=DIR` (the module-specific form, JEP 261) is
+   refused, "unsupported --module-source-path entry". The harness puts the decompiled tree first in the pattern form instead
+   (only the module under test lives there), which gives javac the same search order.
+2. *javad on Arbace*: JV5's gaps A (landed on `jv5-gaps-1209`), B (`java.lang.module` in the runtime's and javac's worlds, after
+   window-1210's JB3) and C (landed), then the program's build (JV5's first failed at repr/go's print, a 4 GiB string).
+
+**Open questions for the main session** (the fragment's header): (1) how the gate knows javad's program: a host `:javad` by its
+executable, or a `:kind :build` step (`bin/javad build`) beside `javac-tool` whose output names `JAVAD_EXE`; (2) the essential
+tier builds neither javac's tool nor javad's program, so `jvm-source-essential` is nightly (the chain `jvm-full` after `javac-tool`)
+unless JV9 puts a build in the essential tier; (3) the class count: the nine modules of the own platform hold 9,857 class files
+besides their 9 module-info.class, alliin's measure 9,862; its list is not in the harvest (`test/jvm/alliin/` holds the counts, not
+the names), so the 5 are unreconciled; the exit criterion should read "every class file of the nine" (9,857 here).
+
+**Commands once javad exists** (javac's tool at the checkout's `arbace_javac_key`, `REPR_JAVA_EXE`; the own platform built, as
+`bin/javac-vendor platform-own` leaves it):
+
+    export REPR_JAVA_EXE=$ARBACE_GATE_EXES/javac-KEY20/arbace-javac
+    bin/javad build                                         # javad on Arbace (heavy, under the big lock)
+    bin/javad source variant --jobs 4 all                   # the -g:vars variant, 68 modules (about 13 min serial)
+    bin/javad source run --only test/jvm/source-essential.txt   # the short list first
+    bin/javad source run --record nine                      # the exit's nine, whole modules; then classes for every non-pass
+    bin/javad source run --jobs 2 --record all              # the 68 (JAVAD_DECOMPILE_SLICE only if javad's memory forces it)
+    bin/javad source run --g vars --rg none nine            # alliin's own measure (both sides -g:none), not recorded
+    bin/gate-subsets crops                                  # after the splice: test/jvm/subsets-source.edn's :subset-source

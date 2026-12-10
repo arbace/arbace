@@ -17,14 +17,34 @@
 ;; NO RECORD YET marks a step whose record the step judges does not exist: it fails until its milestone writes the record, so the
 ;; splice leaves it out (or :clean-only) until then: jvm-aot (JV7, test/jvm/check-aot.edn), jvmi-aot-b2j (JV8's heavy part,
 ;; test/jvm/check-aot-b2j.edn), jvm-source (JV6) and javad-build (JV5).
+;;
+;; JV6 (queue jv6-1210, merged 2026-12-10): the source level's steps below are JV6's, in place of the placeholder jvm-source.
+;; The source level runs three programs: javad on Arbace (alliin's decompiler built by bin/javad build: a whole-program j2g run,
+;; heavy, kept by bin/arbace-go --build-program's key), javac on Arbace (javac's tool, the gate's javac-tool step, GATE_JAVAC) and
+;; repr/jvm's judges on stage 0. No JVM: the stand-in (bin/javad source run --standin, alliin on jdk26u's JVM) is for developing the
+;; harness alone, never a step. The host :javad is to be declared at the splice: javad's program by its build's key, e.g.
+;;   :javad [[:exe "target/arbace-go/programs/javad/amd64/javad"]]
+;; or, better, a :kind :build step (bin/javad build) beside javac-tool whose output names it (JAVAD_EXE), as go-build's names
+;; GATE_EXE: the main session's choice (doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV6 (write-ahead)", open question 1).
+;;
+;; Not the crops tier: the essential gate builds neither javac's tool nor javad's program, so jvm-source-essential is nightly (the
+;; chain jvm-full after javac-tool) until a JV9 decision puts a build in the essential tier (open question 2).
+;;
+;; MEASURED on the stand-in (alliin on jdk26u's JVM in javad's place; javac on Arbace and the judges as in the step), amd64, 2026-12-10:
+;; jvm-source-essential 26-28 s (264 classes: the decompile 1.5 GB, javac 2.0 GB); the nine whole 634-702 s (the decompile 26-36 ms a
+;; class, javac 24 ms, the judges 10 ms at 6 processes; javac's peak 3.5 GB on java.base, the stand-in's 8.9 GB a slice). javad on
+;; Arbace's costs and peak are to measure when it exists (the survey's budget); each :mem-gib below is javac's and the judges', the
+;; decompile under the big lock by itself (JAVAD_DECOMPILE_GIB).
 ;;@ groups
   ;; repr/jvm, the crop's namespaces (arbace.jvm.*: b2j, the eval driver), its scripts, records, classes and fixtures (test/jvm/), the
   ;; loader's check (test/bytecode/), alliin's harvest (jvm/; JV5's Java forms there), the java corpus's plan and Java's interp record
   ;; and classes (eval.ae's :as-forms reads them), Java's controls (the java corpus's subjects)
-  :jvm ["bin/repr-jvm" "bin/jvmi" "bin/b2j" "bin/bytecode-check" "arbace/repr/jvm.ae" "arbace/repr/jvm/" "arbace/jvm/" "test/jvm/"
+  :jvm ["bin/javad" "bin/repr-jvm" "bin/jvmi" "bin/b2j" "bin/bytecode-check" "arbace/repr/jvm.ae" "arbace/repr/jvm/" "arbace/jvm/" "test/jvm/"
         "test/bytecode/" "jvm/" "test/java/controls.edn" "test/java/check-interp.edn" "test/java/divergences.edn"
         "test/java/verdicts.edn" "test/java/essential.txt" "bin/java-check" "test/java/check.ae" "bin/lib/limit.bash"
         "test/java/timeouts.txt" "test/oracle/frozen-jar.sha256" "jdk/javac/platform.sha256"]
+  ;; the source level's platform: the build's description of each module (the variant -g:vars is compiled from it) and the pin
+  :jvm-platform ["jdk/javac/platform-build.edn" "jdk/javac/platform.sha256"]
 ;;@ steps
   ;; ---- essential: the chain jvm-essential (the crops tier: run when :crop-paths :jvm, this declaration or its environment changed)
   ;; repr/jvm's unit tests (forms by hand for what the corpora may not hold, decoded again, read back); the essential's pack
@@ -133,13 +153,35 @@
    :hosts [:gate :prog :stage0 :go :javac] :pins ["jdk/javac/platform.sha256" "jvm/alliin/alliin-decompiler-6b82f937.sha256"]
    :inputs [:lib-tools :tools :jvm :build]
    :summary ["^javad|^control|^FAIL" 12]}
-  ;; NO RECORD YET (JV6): the source level, the decompiler over the own platform and javac on Arbace recompiling it module by module,
-  ;; same code by repr/jvm (reported beside read, JVS7 (a)); the -g:vars platform for byte identity (JVS12 (b)). ESTIMATE 8
-  {:name jvm-source :mem-gib 8 :phase :weekly :chain jvm-weekly :needs [javad-build]
-   :cmd "bin/javad source-check"
-   :hosts [:prog :stage0 :javac] :never-loads [arbace.j2g] :pins ["jdk/javac/platform.sha256"]
-   :inputs [:lib-tools :tools :jvm]
-   :summary ["^javad|^control|^FAIL" 12]}
+  ;; ---- --full (nightly): the chain jvm-full, after javac's tool
+  ;; the short list (test/jvm/source-essential.txt, java.compiler whole and a slice of java.base's packages, each a pass on the
+  ;; stand-in), decompiled, recompiled and judged with the negative controls (12 classes x 4 judges, each must fail)
+  {:name jvm-source-essential :mem-gib 4 :phase :full :chain jvm-full :needs [javac-tool javad-build]
+   :cmd "env REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/javad source run --only test/jvm/source-essential.txt"
+   :hosts [:javac :javad :stage0 :jdk26u] :never-loads [arbace.j2g] :pins ["jdk/javac/platform.sha256"]
+   :inputs [:lib-tools :tools :jvm :jvm-platform]
+   :summary ["^javad source|^FAIL" 20]}
+  ;; the source level over alliin's nine modules (9,857 class files), rotated (GT8.4's rule, bin/gate-subsets crops): the subset
+  ;; test/jvm/subsets-source.edn's :subset-source (its crop-rotations entry keeps test/jvm/source-essential.txt) and a seventh of the rest
+  ;; a night, --weekly whole ({only} removed: the nine modules, judged against the record); a rotated run judged on what it ran.
+  ;; javad over a module is one process (its --only= prefixes), under the big lock (JAVAD_DECOMPILE_GIB, to measure); javac
+  ;; on Arbace about 3 GB a module (java.base's slice)
+  {:name jvm-source :mem-gib 4 :heavy :inner :phase :full :chain jvm-full :needs [jvm-source-essential]
+   :cmd "env REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/javad source run {only} nine"
+   :hosts [:javac :javad :stage0 :jdk26u] :never-loads [arbace.j2g] :pins ["jdk/javac/platform.sha256"]
+   :inputs [:lib-tools :tools :jvm :jvm-platform]
+   :parts [{:part nine
+            :rotate {:only "--only {list}" :universe "test/jvm/source-results.edn" :id-re "^\\s*\\[\"((java\\.base|java\\.compiler|jdk\\.compiler|jdk\\.internal\\.opt|jdk\\.jartool|jdk\\.jdeps|jdk\\.jlink|jdk\\.unsupported|jdk\\.zipfs)/[^\"]+)\" "
+                     :subset "test/jvm/subsets-source.edn" :subset-key :subset-source}}]
+   :summary ["^javad source|^FAIL" 30]}
+  ;; ---- --weekly: the whole source level, the 68 modules (about 27,700 class files), --record never (the records are written by
+  ;; hand from a whole run: bin/javad source run --record all)
+  {:name jvm-source-weekly :mem-gib 4 :heavy :inner :phase :weekly :chain jvm-weekly :needs [javac-tool javad-build]
+   :cmd "env REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/javad source run --jobs 2 all"
+   :hosts [:javac :javad :stage0 :jdk26u] :never-loads [arbace.j2g] :pins ["jdk/javac/platform.sha256"]
+   :inputs [:lib-tools :tools :jvm :jvm-platform]
+   :subsumes [jvm-source-essential]
+   :summary ["^javad source|^FAIL" 90]}
   ;; NO RECORD YET (JV7): the decompiler route's AOT (each eval case's classes decompiled and recompiled to the same code, read by
   ;; repr/java, translated by j2g, built and run; a class not reproduced goes to b2j), against test/jvm/check-aot.edn (the AOT cell)
   {:name jvm-aot :heavy true :mem-gib 24 :phase :weekly :chain jvm-weekly :needs [jvm-source]
@@ -148,7 +190,7 @@
    :inputs [:lib-tools :tools :jvm :build]
    :summary ["^jvmi|^javad|^control|^FAIL" 16]}
 ;;@ crops
-         :jvm [jvm-essential jvmi-essential bytecode-check jvm-roundtrip jvm-symbolic jvm-checks jvmi-check jvmi-java jvmi-b2j jvm-classfile jvmi-java-whole jvmi-aot-b2j javad-build jvm-source jvm-aot]
+         :jvm [jvm-essential jvmi-essential bytecode-check jvm-roundtrip jvm-symbolic jvm-checks jvmi-check jvmi-java jvmi-b2j jvm-classfile jvmi-java-whole jvmi-aot-b2j javad-build jvm-source-essential jvm-source jvm-source-weekly jvm-aot]
 ;;@ controls
   jvm-essential ["test/jvm/controls-read.edn" "test/jvm/controls-symbolic.edn" "test/jvm/controls-checks.edn"]
   jvmi-essential "test/jvm/controls-eval.edn"
@@ -163,5 +205,7 @@
   jvmi-java-whole ["test/jvm/controls-eval.edn" "test/java/controls.edn"]
   jvmi-aot-b2j "test/jvm/eval_b2j.ae"
   javad-build {:waived "NO RECORD YET (JV5): the decompiler's output on Arbace against its recorded output; its control is JV5's to write (another class's recorded output, which must differ)"}
-  jvm-source {:waived "NO RECORD YET (JV6): same code by repr/jvm; its control is JV6's to write (a class's recompilation judged against another class's file, which must fail)"}
+  jvm-source-essential {:waived "bin/javad source run: its own negative controls, every run (test/jvm/source.ae control: the first 12 recompiled classes judged against the next class's file, with a reference changed, an attribute dropped and a byte changed, each must fail; the judge fails a run where one passes or none ran)"}
+  jvm-source {:waived "bin/javad source run: its own negative controls, every run (test/jvm/source.ae control)"}
+  jvm-source-weekly {:waived "bin/javad source run: its own negative controls, every run (test/jvm/source.ae control)"}
   jvm-aot {:waived "NO RECORD YET (JV7): judged by test/jvm/eval.ae's judges as the eval cell is; its controls are JV7's to write (a case's AOT run judged against another case's verdict)"}

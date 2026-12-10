@@ -1,0 +1,344 @@
+;; The source level's judges (doc/classes/CLASSFILE-CROP-SURVEY.md §6.3, §15 JV6; "As built: JV6 (write-ahead)"; bin/javad source):
+;; a class file of the own platform, decompiled by javad and compiled again by javac on Arbace with the JDK build's options, judged
+;; against the original by repr/jvm's forms alone (no javap, no JVM):
+;;
+;;   same code  the pass: the class as javap -p -c -constants shows it, alliin's test/roundtrip.sh measure (the pool's indices
+;;              normalised away), stated over repr/jvm's symbolic forms: the class's displayed flags, name, super, interfaces and
+;;              Signature; each field in order (displayed flags, name, descriptor, Signature, ConstantValue); each method in order
+;;              (displayed flags, name, descriptor, Signature, Exceptions, its instructions with their operands as data and its
+;;              exception table, labels numbered in order). Not in it, as javap does not print them: the debug attributes,
+;;              SourceFile, StackMapTable, max_stack and max_locals, InnerClasses, NestMembers and NestHost, MethodParameters,
+;;              annotations, BootstrapMethods' place (an invokedynamic's bootstrap is in its operand), the flags javap does not
+;;              display (synthetic, bridge, enum, ACC_SUPER)
+;;   same class reported beside: every attribute but the debug ones (LineNumberTable, LocalVariableTable, LocalVariableTypeTable,
+;;              CharacterRangeTable) and SourceFile equal (arbace.repr.jvm.symbolic/code-view: the frames as types at labels, the
+;;              widths set aside), against the pinned platform's class file
+;;   byte identity
+;;              reported beside: the recompiled file byte for byte the platform variant's (JVS12 (b): the platform compiled again
+;;              with -g:vars, whose class files carry no line numbers or SourceFile, so that a decompiled file can be identical)
+;;
+;; A script, run as
+;;
+;;   EXE test/jvm/source.ae check LIST OUT
+;;       LIST: NAME<tab>PINNED<tab>VARIANT<tab>RECOMPILED<tab>RESULT<tab>REASON a line, NAME MODULE/PATH.class, PINNED the own
+;;       platform's class file, VARIANT the variant's, RECOMPILED javac on Arbace's or "-", RESULT the harness's verdict when there
+;;       is no recompiled file (refused, no-source, absent) else "-"; OUT the rows
+;;       NAME<tab>RESULT<tab>REASON<tab>LEVEL<tab>CAUSES<tab>VARIANT, RESULT pass (same code) or a class, LEVEL ident (byte for byte),
+;;       same (same class), code (same code only) or none, CAUSES why the next level is not reached (space-separated), VARIANT 1
+;;       when the variant's class is the pinned one's same class (the variant check)
+;;   EXE test/jvm/source.ae control LIST OUT
+;;       the negative controls, a judge each, for the first rows with a recompiled file: same code against the next row's class;
+;;       same code with one instruction's reference changed; same class with the class's last non-debug attribute removed (else its
+;;       minor version changed); byte identity with one byte changed: a row a control, NAME<tab>RESULT, RESULT fail when the judge
+;;       failed as it must
+;;   EXE test/jvm/source.ae judge ROWS CONTROLS RECORDS CLASSES BY [--record] [--only] MODULE...
+;;       the rows judged against RECORDS (test/jvm/source-results.edn): each module's counts and each class's row the record's
+;;       (--only: a partial run, its rows alone), every non-pass in a class of CLASSES (test/jvm/divergences-source.edn), every
+;;       negative control failing; BY names the decompiler (javad KEY, or standin: the JVM-hosted stand-in, whose rows are never
+;;       recorded); --record writes the modules' entries and rows (whole modules only)
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.source
+  (:require [arbace.repr.jvm :as jvm]
+            [arbace.repr.jvm.full :as full]
+            [arbace.repr.jvm.symbolic :as sym]
+            [arbace.string :as str]
+            [arbace.java.io]))
+
+(defn- tsv-rows [f] (for [l (str/split-lines (slurp f)) :when (seq l)] (str/split l #"\t" -1)))
+(defn- tsv [x] (str/replace (str x) #"[\t\n]" " "))
+
+(defn forms
+  "A class file's symbolic forms, the producer's widths and frame kinds kept (arbace.repr.jvm.symbolic/lift)."
+  [^bytes b]
+  (sym/lift (full/decode b)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the views
+
+(defn- section [form h] (rest (some #(when (and (seq? %) (= h (first %))) %) form)))
+(defn- attr [as h] (some #(when (and (seq? %) (= h (first %))) %) as))
+(defn- attr-items [as h] (rest (attr as h)))
+
+;; the flags javap -p displays: the class's public, final, interface, abstract, annotation; a field's public, private, protected,
+;; static, final, volatile, transient; a method's public, private, protected, static, final, synchronized, varargs (its ...),
+;; native, abstract, strictfp
+(def ^:private class-shown 0x2611)
+(def ^:private field-shown 0x00df)
+(def ^:private method-shown 0x0dbf)
+
+(defn- code-insns
+  "A Code attribute's instructions and exception table, the labels nothing in them refers to dropped and the rest numbered in
+  order (the frames' and the debug tables' labels left out: javap -c prints neither)."
+  [[_ _ [_ & body] [_ & hs] _]]
+  (let [rest-forms [(remove symbol? body) hs]
+        used (into #{} (filter symbol?) (tree-seq coll? seq rest-forms))
+        kept (filter used (filter symbol? body))
+        ren (into {} (map-indexed (fn [i l] [l (sym/label-symbol i)])) kept)
+        walk (fn walk [x] (cond (symbol? x) (get ren x x) (vector? x) (mapv walk x) (seq? x) (apply list (map walk x)) :else x))]
+    [(vec (keep (fn [x] (if (symbol? x) (ren x) (walk x))) body)) (mapv walk hs)]))
+
+(defn javap-view
+  "The class as javap -p -c -constants shows it (the pass's view), over repr/jvm's bare forms (sym/bare): the instructions'
+  widths set aside as the producer's choices (ldc_w, goto_w, jsr_w and wide as ldc, goto, jsr and the plain instruction), as
+  the pool indices are (javap's #N): ldc against ldc_w is the constant pool's order, not the code."
+  [form]
+  (let [form (sym/bare form)
+        [_ h & _] form
+        cas (section form 'attrs)]
+    {:class [(bit-and (long (:access h)) class-shown) (:this h) (:super h) (:interfaces h) (attr-items cas 'Signature)]
+     :fields (vec (for [[_ m & as] (section form 'fields)]
+                    [(bit-and (long (:access m)) field-shown) (:name m) (:desc m) (attr-items as 'Signature) (attr-items as 'ConstantValue)]))
+     :methods (vec (for [[_ m & as] (section form 'methods)]
+                     [(bit-and (long (:access m)) method-shown) (:name m) (:desc m) (attr-items as 'Signature) (attr-items as 'Exceptions)
+                      (when-let [c (attr as 'Code)] (code-insns c))]))}))
+
+(defn class-view
+  "Every attribute but the debug ones and SourceFile (the same class)."
+  [form]
+  (apply list (map (fn [x] (if (and (seq? x) (= 'attrs (first x))) (apply list 'attrs (remove #(= 'SourceFile (first %)) (rest x))) x))
+                   (sym/code-view form))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the causes: where two views differ
+
+(defn- member-key [[_ m]] [(:name m) (:desc m)])
+
+(defn javap-causes
+  "Why two javap views differ: :class (the header), :fields, :methods (the members' sets), :member-order, :flags, :signature,
+  :exceptions, :code (a method's instructions or exception table); and the first method whose code differs."
+  [a b]
+  (let [c (transient #{})
+        first-code (volatile! nil)]
+    (when (not= (:class a) (:class b)) (conj! c :class))
+    (when (not= (:fields a) (:fields b))
+      (if (= (set (map #(subvec % 1 3) (:fields a))) (set (map #(subvec % 1 3) (:fields b))))
+        (if (= (set (:fields a)) (set (:fields b))) (conj! c :member-order) (conj! c :fields))
+        (conj! c :fields)))
+    (let [ma (:methods a) mb (:methods b)
+          ka (map #(subvec % 1 3) ma) kb (map #(subvec % 1 3) mb)]
+      (if (not= (set ka) (set kb))
+        (conj! c :methods)
+        (do (when (not= ka kb) (conj! c :member-order))
+            (let [ib (into {} (map (fn [m] [(subvec m 1 3) m]) mb))]
+              (doseq [m ma :let [n (ib (subvec m 1 3))]]
+                (when (not= (nth m 0) (nth n 0)) (conj! c :flags))
+                (when (not= (nth m 3) (nth n 3)) (conj! c :signature))
+                (when (not= (nth m 4) (nth n 4)) (conj! c :exceptions))
+                (when (not= (nth m 5) (nth n 5))
+                  (conj! c :code)
+                  (when-not @first-code (vreset! first-code (str (nth m 1) (nth m 2))))))))))
+    [(persistent! c) @first-code]))
+
+(defn class-causes
+  "Why two class views differ when their javap views agree: :frames (StackMapTable), :max (max_stack or max_locals), :flags (the
+  flags javap does not show), attribute names (a class's or member's attribute that differs: InnerClasses, NestMembers,
+  MethodParameters, annotations ...), :other."
+  [a b]
+  (let [c (transient #{})
+        hdr (fn [f] (dissoc (second f) :minor :major))
+        cmp-attrs (fn [xa xb]
+                    (let [na (into {} (map (fn [x] [(first x) x]) xa)) nb (into {} (map (fn [x] [(first x) x]) xb))]
+                      (doseq [k (into (set (keys na)) (keys nb)) :when (not= (na k) (nb k))]
+                        (if (= 'Code k)
+                          (let [[_ ma _ _ [_ & aa]] (na k) [_ mb _ _ [_ & ab]] (nb k)]
+                            (when (not= ma mb) (conj! c :max))
+                            (when (not= (attr aa 'StackMapTable) (attr ab 'StackMapTable)) (conj! c :frames)))
+                          (conj! c (keyword (str k)))))))]
+    (when (not= (second a) (second b)) (conj! c (if (= (hdr a) (hdr b)) :version :flags)))
+    (doseq [k '[fields methods]]
+      (let [xa (section a k) xb (section b k)
+            ib (into {} (map (fn [x] [(member-key x) x]) xb))]
+        (doseq [x xa :let [y (ib (member-key x))] :when (and y (not= x y))]
+          (when (not= (second x) (second y)) (conj! c :flags))
+          (cmp-attrs (drop 2 x) (drop 2 y)))))
+    (cmp-attrs (section a 'attrs) (section b 'attrs))
+    (let [r (persistent! c)] (if (empty? r) #{:other} r))))
+
+(defn ident-causes
+  "Why a recompiled file of the same class is not byte for byte the variant's: :debug (the local variable tables differ),
+  :frames-or-widths (a frame's kind or an instruction's width: the pool's order explains them), :pool-order (only the constant
+  pool's order and what follows from it)."
+  [fa fb]
+  (cond (not= (sym/bare fa) (sym/bare fb)) #{:debug}
+        (not= fa fb) #{:frames-or-widths}
+        :else #{:pool-order}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge of one class
+
+(defn judge-one
+  "{:result :pass|:code-differs|:unreadable :why :level :ident|:same|:code|:none :causes #{...} :variant bool}"
+  [^bytes pin ^bytes var ^bytes rc]
+  (let [fp (try (forms pin) (catch Exception e e))
+        fv (try (forms var) (catch Exception e e))
+        fr (try (forms rc) (catch Exception e e))]
+    (cond
+      (instance? Exception fp) {:result :unreadable :why (str "the platform's class: " (.getMessage ^Exception fp)) :level :none}
+      (instance? Exception fr) {:result :unreadable :why (str "the recompiled class: " (.getMessage ^Exception fr)) :level :none}
+      :else
+      (let [variant? (and (not (instance? Exception fv)) (= (class-view fp) (class-view fv)))
+            jp (javap-view fp) jr (javap-view fr)]
+        (if (not= jp jr)
+          (let [[cs m] (javap-causes jp jr)]
+            {:result :code-differs :why (str "javap's view differs: " (str/join " " (map name (sort cs))) (when m (str "; first " m)))
+             :level :none :causes cs :variant variant?})
+          (if (not= (class-view fp) (class-view fr))
+            {:result :pass :level :code :causes (class-causes (class-view fp) (class-view fr)) :variant variant?}
+            (if (and var (java.util.Arrays/equals var rc))
+              {:result :pass :level :ident :causes #{} :variant variant?}
+              {:result :pass :level :same :variant variant?
+               :causes (if (instance? Exception fv) #{:no-variant} (ident-causes fv fr))})))))))
+
+(defn- read-or-nil ^bytes [^String p] (when (and (seq p) (not= "-" p) (.exists (java.io.File. p))) (jvm/slurp-bytes p)))
+
+(defn check [list-file out-file]
+  (with-open [w (arbace.java.io/writer out-file)]
+    (doseq [[nm pin var rc res why] (tsv-rows list-file)]
+      (let [r (if-let [rb (read-or-nil rc)]
+                (try (judge-one (jvm/slurp-bytes pin) (read-or-nil var) rb)
+                     (catch Throwable e {:result :crash :why (str (.getName (class e)) ": " (.getMessage e)) :level :none}))
+                {:result (keyword (if (= "-" res) "absent" res)) :why why :level :none})]
+        (.write w (str nm "\t" (name (:result r)) "\t" (tsv (or (:why r) "")) "\t" (name (:level r)) "\t"
+                       (str/join " " (map name (sort (:causes r)))) "\t" (if (:variant r) 1 0) "\n"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the negative controls
+
+(defn- mutate-ref
+  "The forms with their first instruction operand that names something (a reference's or a class's name) changed."
+  [form]
+  (let [done (volatile! false)
+        change (fn [x] (cond (string? x) (str x "$Mutant")
+                             (and (vector? x) (keyword? (first x)) (string? (second x))) (assoc x 1 (str (second x) "$Mutant"))
+                             :else nil))
+        walk (fn walk [x]
+               (cond
+                 @done x
+                 (and (seq? x) (= 'insns (first x)))
+                 (apply list 'insns (map (fn [i] (if (and (not @done) (vector? i) (> (count i) 1))
+                                                   (if-let [c (change (second i))] (do (vreset! done true) (assoc i 1 c)) i)
+                                                   i))
+                                         (rest x)))
+                 (seq? x) (apply list (map walk x))
+                 :else x))
+        f (walk form)]
+    (if @done f (apply list (assoc (vec form) 1 (update (second form) :this str "$Mutant"))))))
+
+(defn- drop-attr
+  "The forms with the class's last attribute that the same class compares removed, else the minor version changed."
+  [form]
+  (let [as (section form 'attrs)
+        keep? #(not (or (sym/debug-attributes (first %)) (= 'SourceFile (first %))))
+        victim (last (filter keep? as))]
+    (if victim
+      (apply list (map (fn [x] (if (and (seq? x) (= 'attrs (first x))) (apply list 'attrs (remove #(identical? victim %) (rest x))) x)) form))
+      (apply list (assoc (vec form) 1 (update (second form) :minor inc))))))
+
+(defn controls [list-file out-file]
+  (let [rows (vec (filter #(read-or-nil (nth % 3)) (tsv-rows list-file)))
+        n (min 12 (count rows))]
+    (with-open [w (arbace.java.io/writer out-file)]
+      (doseq [i (range n)]
+        (let [[nm pin var rc] (rows i)
+              [nm2 pin2] (rows (mod (inc i) (count rows)))
+              fp (forms (jvm/slurp-bytes pin))
+              rb (jvm/slurp-bytes rc)
+              fr (forms rb)
+              out (fn [k differs?] (.write w (str nm " " k "\t" (if differs? "fail" "pass") "\n")))]
+          (when (not= nm nm2)
+            (out (str "same-code against " nm2) (not= (javap-view (forms (jvm/slurp-bytes pin2))) (javap-view fr))))
+          (out "same-code with a reference changed" (not= (javap-view fp) (javap-view (mutate-ref fr))))
+          (out "same-class with an attribute removed" (not= (class-view fp) (class-view (drop-attr fr))))
+          (let [vb (or (read-or-nil var) rb)
+                b2 (aclone ^bytes vb)
+                k (quot (alength b2) 2)]
+            (aset-byte b2 k (unchecked-byte (bit-xor (aget b2 k) 1)))
+            (out "byte identity with a byte changed" (not (java.util.Arrays/equals ^bytes vb b2)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judgment against the records
+
+(defn- module-of [^String nm] (subs nm 0 (.indexOf nm "/")))
+
+(defn- row-of [[n r why level causes]]
+  (if (= r "pass")
+    [n :pass (keyword level) causes]
+    [n (keyword r) why]))
+
+(defn- entry [rows]
+  (let [p (filter #(= "pass" (nth % 1)) rows)
+        lv (frequencies (map #(nth % 3) p))]
+    {:files (count rows) :pass (count p)
+     :same (+ (get lv "same" 0) (get lv "ident" 0)) :ident (get lv "ident" 0)
+     :variant (count (filter #(= "1" (nth % 5)) rows))
+     :non-pass (into (sorted-map) (frequencies (map #(keyword (nth % 1)) (remove #(= "pass" (nth % 1)) rows))))
+     :causes (into (sorted-map) (frequencies (mapcat #(when (= "pass" (nth % 1)) (map keyword (remove empty? (str/split (nth % 4) #" ")))) p)))}))
+
+(defn- classed? [classes [n r why]]
+  (some (fn [{:keys [results names match]}]
+          (and (contains? (set results) r)
+               (or (contains? (set names) n) (and match (re-find (re-pattern match) (str n " " why))))))
+        classes))
+
+(defn- write-records [f by m rows]
+  (spit f (str ";; The source level's records (bin/javad source; doc/classes/CLASSFILE-CROP-SURVEY.md, \"As built: JV6 (write-ahead)\"):\n"
+               ";; per module of the own platform its class files (module-info.class aside), the passes (same code: javap's view), the same\n"
+               ";; class, byte for byte the -g:vars variant's (:ident), the variant's classes that are the pinned platform's same class, the\n"
+               ";; non-passes by class and the causes below each pass's level (a file under each of its causes); then a row a class file:\n"
+               ";; [NAME :pass LEVEL \"CAUSES\"] (LEVEL :ident, :same or :code) or [NAME RESULT \"REASON\"]. Written by --record from a run\n"
+               ";; of javad on Arbace (never the stand-in's); read by test/jvm/source.ae. Read with the Clojure reader.\n"
+               "{:by " (pr-str by) "\n :modules\n {"
+               (str/join "\n  " (for [[k v] (sort-by key m)] (str (pr-str k) " " (pr-str (dissoc v :rows)))))
+               "}\n :rows\n ["
+               (str/join "\n  " (map pr-str (sort-by first rows)))
+               "]}\n")))
+
+(defn judge [[rows-f controls-f records-f classes-f by & more]]
+  (let [record? (some #{"--record"} more)
+        only? (some #{"--only"} more)
+        ids (remove #{"--record" "--only"} more)
+        rows (tsv-rows rows-f)
+        by-mod (group-by #(module-of (first %)) rows)
+        rec (if (.exists (java.io.File. ^String records-f)) (read-string (slurp records-f)) {})
+        rec-rows (into {} (map (fn [r] [(first r) r]) (:rows rec)))
+        cls (read-string (slurp classes-f))
+        bad (atom 0)
+        fail (fn [& xs] (swap! bad inc) (apply println "FAIL" xs))]
+    (doseq [id ids]
+      (let [rs (by-mod id) e (entry rs) r (get-in rec [:modules id])]
+        (println (format "javad source: %-22s %6d classes, %6d same code (%.2f%%), %6d same class, %6d byte for byte; non-pass %s; causes %s; variant %d"
+                         id (:files e) (:pass e) (if (pos? (:files e)) (* 100.0 (/ (:pass e) (double (:files e)))) 0.0)
+                         (:same e) (:ident e) (pr-str (:non-pass e)) (pr-str (:causes e)) (:variant e)))
+        (doseq [x rs :let [rw (row-of x)] :when (and (not= :pass (second rw)) (not (classed? cls rw)))]
+          (fail id "unclassed non-pass:" (pr-str rw)))
+        (when-not record?
+          (cond
+            (and (nil? r) (not only?)) (fail id "not recorded (--record)")
+            :else
+            (do (when (and r (not only?) (not= (dissoc e :rows) r))
+                  (fail id "the run's counts are not the record's:" (pr-str e) "recorded" (pr-str r)))
+                (doseq [x rs :let [rw (row-of x) old (rec-rows (first rw))] :when (not= rw old)]
+                  (fail id "a row the record does not hold:" (pr-str rw) "recorded" (pr-str old))))))))
+    (let [cs (tsv-rows controls-f)
+          passed (filter #(not= "fail" (second %)) cs)]
+      (doseq [c passed] (fail "negative control passed (its judge cannot fail):" (first c)))
+      (when (empty? cs) (fail "no negative control ran"))
+      (println (str "javad source: negative controls: " (count cs) ", " (- (count cs) (count passed)) " failing as they must")))
+    (when record?
+      (cond (and (= by "standin") (str/ends-with? records-f "test/jvm/source-results.edn"))
+            (fail "the stand-in's rows are never recorded into test/jvm/source-results.edn: the records are javad on Arbace's")
+            only? (fail "--record takes whole modules, not --only")
+            :else
+            (let [m (merge (:modules rec) (into {} (for [id ids] [id (entry (by-mod id))])))
+                  kept (remove #(contains? (set ids) (module-of (first %))) (:rows rec))]
+              (write-records records-f by m (concat kept (map row-of (filter #(contains? (set ids) (module-of (first %))) rows))))
+              (println "javad source: recorded" (str/join " " ids) "into" records-f))))
+    @bad))
+
+(let [[cmd & args] *command-line-args*]
+  (case cmd
+    "check" (apply check args)
+    "control" (apply controls args)
+    "judge" (System/exit (if (zero? (judge args)) 0 1))
+    (do (println "usage: test/jvm/source.ae check|control|judge ...") (System/exit 2))))

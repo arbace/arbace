@@ -36,8 +36,44 @@
 #                       sources: the JVM's output) and compiled again, each class file equal (the self-decompilation
 #                       fixpoint on Arbace). Every run is javad's invocation of the record: --include-runtime= and
 #                       -e= the own platform's java.base (ARBACE_GATE_EXES/platform-PIN20). Work in .tmp/javad/check
+#   bin/javad source variant [--g vars|none|g] [--jobs N] [nine|all|MODULE...]
+#                       JV6 (doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV6 (write-ahead)"): the own platform's
+#                       modules compiled again by javac on Arbace as the build does (jdk/javac/platform-build.edn's options
+#                       and files, checked against its :files-sha256) with -g as -g:G (JVS12 (b); default vars), into
+#                       .tmp/javad/platform-gG-KEY/modules (KEY: the pin, platform-build.edn, G, javac's tool, jdk26u's
+#                       commit), N at once (default 4; about 2.5 GB each, java.base 90 s); prints the directory
+#   bin/javad source run [--standin] [--g G] [--rg RG] [--jobs N] [--only LIST] [--record] [nine|all|MODULE...]
+#                       the source level: each module's class files of the -g:G variant (module-info.class aside) decompiled
+#                       by javad on Arbace (-g, -e= the platform's other modules), the decompiled sources of the module's
+#                       top-level classes with its own module-info.java compiled by javac on Arbace with the build's options
+#                       (-g:G; the decompiled tree first in the module source path, -XDshould-stop.ifError=FLOW), a file
+#                       javac refuses taken out and the module compiled again (at most JAVAD_ROUNDS, default 6); then
+#                       test/jvm/source.ae's judges per class: same code (javap -p -c's view of repr/jvm's forms, against
+#                       the pinned platform's class), same class (repr/jvm's code view but SourceFile), byte for byte (the
+#                       variant's file); the negative controls (a class against the next one's, a reference changed, an
+#                       attribute dropped, a byte changed: each must fail); judged against test/jvm/source-results.edn,
+#                       every non-pass in a class of test/jvm/divergences-source.edn; --record rewrites the run's modules'
+#                       entries (whole modules only, never the stand-in's run). --only LIST: the classes LIST names
+#                       (MODULE/PATH.class a line; their top-level classes decompiled with -only=), judged on what ran.
+#                       Default the nine (alliin's measure); modules one after another unless --jobs. Per module its
+#                       costs in WORK/costs.txt. --rg RG: compiled again with -g:RG, held byte for byte to the variant
+#                       -g:RG (--g vars --rg none: alliin's own measure, test/roundtrip.sh's: -g:vars decompiled, both sides
+#                       at -g:none). WORK .tmp/javad/source/{javad,standin}-gG[-rgRG]
+#                       JAVAD_DECOMPILE_SLICE=N decompiles N top-level classes a process (not neutral: below);
+#                       --standin (or JAVAD_STANDIN=1; off by default): the decompiler is alliin's built from the harvest
+#                       by jdk26u's javac and run on jdk26u's JVM (its manifest JV5's oracle's), to develop the harness
+#                       before javad on Arbace exists; its records go to WORK's standin-results.edn
+#   bin/javad source universe [MODULE...]
+#                       the source level's ids, MODULE/PATH.class a line (default all 68 modules)
+#   bin/javad source standin
+#                       build the stand-in alone; prints its directory
 #
-# Environment: REPR_JAVA_EXE (bin/repr-java's), REPR_JAVA_STALE_OK=1 (a javac tool whose key is not the
+# Environment: REPR_JAVA_EXE (bin/repr-java's; the source level's javac), JAVAD_EXE (javad on Arbace),
+# JAVAD_THREADS (the decompiler's --thread-count), JAVAD_DECOMPILE_GIB (javad's big-lock declaration, default 16),
+# JAVAD_DECOMPILE_SLICE (top-level classes per decompiler process; default 0, the module in one), JAVAD_DECOMPILE_TIMEOUT
+# (a decompiler process's wall cap in seconds, default 3600), JAVAD_STANDIN_HEAP
+# (default 6g), JAVAD_JUDGE_JOBS (default 4), JAVAD_SOURCE_KEEP=1 (keep the inputs and the
+# decompiled sources), JAVAD_SOURCE_RECORDS (another records file), REPR_JAVA_STALE_OK=1 (a javac tool whose key is not the
 # checkout's, recorded in forms.edn's :host), REPR_JAVA_VENDOR_READ (native or javac).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -224,6 +260,329 @@ check_self() {
   return $st
 }
 
+# ---------------------------------------------------------------------------------------------------------------------------
+# JV6, the source level (doc/classes/CLASSFILE-CROP-SURVEY.md §15, "As built: JV6 (write-ahead)"): the own platform's class
+# files decompiled by javad and compiled again by javac on Arbace, module by module with the JDK build's options, judged by
+# repr/jvm's forms (test/jvm/source.ae)
+
+nine="java.base java.compiler jdk.compiler jdk.internal.opt jdk.jartool jdk.jdeps jdk.jlink jdk.unsupported jdk.zipfs"
+pbuild=$root/jdk/javac/platform-build.edn
+srcwork=$work/source
+jdk_src() { echo "${JDK:-/root/jdk26u}/src"; }
+platform_root() { local d; d=$(platform_java_base) || return 1; dirname "$(dirname "$d")"; }
+# pin_modules: the pin's 68 modules, in its order
+pin_modules() { sed -n 's/^[0-9a-f]\{64\}  \([^/ ]*\)$/\1/p' "$root/jdk/javac/platform.sha256"; }
+# modules_of ARG...: nine, all, or module names
+modules_of() {
+  local a
+  for a in "$@"; do case $a in nine) echo $nine | tr ' ' '\n' ;; all) pin_modules ;; *) echo "$a" ;; esac; done | awk '!s[$0]++'
+}
+javac_exe() {
+  local e=${REPR_JAVA_EXE:-$root/target/arbace-go/$(case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac)/arbace-javac}
+  [ -x "$e" ] || { echo "javad: no javac tool executable $e (REPR_JAVA_EXE)" >&2; return 1; }
+  echo "$e"
+}
+javac_id() { local e; e=$(javac_exe) || return 1; if [ -f "$e.key" ]; then cut -c1-20 "$e.key"; else sha256sum < "$e" | cut -c1-20; fi; }
+# pb_get MODULE FIELD: the strings of MODULE's vector FIELD in platform-build.edn, a line each (bin/javac-vendor's pb_get)
+pb_get() {
+  awk -v mod="$1" -v field=":$2 [" '
+    /^  "[^"]*"$/ { cur = substr($0, 4, length($0) - 4); next }
+    cur == mod && (i = index($0, field)) {
+      s = substr($0, i + length(field)); ins = 0; buf = ""
+      for (j = 1; j <= length(s); j++) {
+        c = substr(s, j, 1)
+        if (ins) { if (c == "\\") { j++; buf = buf substr(s, j, 1) } else if (c == "\"") { print buf; ins = 0; buf = "" } else buf = buf c }
+        else if (c == "\"") ins = 1
+        else if (c == "]") exit
+      }
+      exit
+    }' "$pbuild"
+}
+pb_scalar() {
+  awk -v mod="$1" -v field=":$2 " '
+    /^  "[^"]*"$/ { cur = substr($0, 4, length($0) - 4); next }
+    cur == mod && (i = index($0, field)) { s = substr($0, i + length(field)); sub(/[ }].*/, "", s); gsub(/"/, "", s); print s; exit }' "$pbuild"
+}
+# roots MODULE GENSRC: the module's source roots, in the build's order (gensrc, linux, unix, share), those that exist
+roots() {
+  local m=$1 g=$2 s d; s=$(jdk_src)
+  for d in "$g/$m" "$s/$m/linux/classes" "$s/$m/unix/classes" "$s/$m/share/classes"; do [ -d "$d" ] && echo "$d"; done
+}
+# build_files MODULE GENSRC: the module's sources as the build lists them (platform-build.edn's roots less :exclude),
+# checked against its :files and :files-sha256 (bin/javac-vendor's pb_files_rel, in the placeholders' form)
+build_files() {
+  local m=$1 g=$2 s r d dd ex rel
+  s=$(jdk_src); ex=$TMPDIR/javad.exclude.$$.$BASHPID
+  pb_get "$m" exclude > "$ex"
+  rel=$(for r in gensrc linux unix share; do
+          case $r in gensrc) d="{gensrc}/$m"; dd=$g/$m ;; *) d="{src}/$m/$r/classes"; dd=$s/$m/$r/classes ;; esac
+          [ -d "$dd" ] || continue
+          (cd "$dd" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort) |
+            awk -v r="$r" -v d="$d" 'FILENAME == ARGV[1] { x[$0] = 1; next } !((r "/" $0) in x) { print d "/" $0 }' "$ex" -
+        done)
+  rm -f -- "${ex:?}"
+  [ "$(printf '%s\n' "$rel" | grep -c .)" = "$(pb_scalar "$m" files)" ] && [ "$(printf '%s\n' "$rel" | sha256sum | cut -c1-64)" = "$(pb_scalar "$m" files-sha256)" ] \
+    || { echo "javad: $m's sources are not platform-build.edn's (jdk26u's checkout moved?)" >&2; return 1; }
+  printf '%s\n' "$rel" | sed -e "s|{gensrc}|$g|g" -e "s|{src}|$s|g"
+}
+# build_options MODULE GENSRC G [MIXROOT]: the build's javac options, a line each, -g as -g:G (vars, none; g: the build's -g),
+# the module source path's pattern with MIXROOT/* first when given. (javac on Arbace's file manager takes no module-specific
+# --module-source-path M=DIR, jdk.internal.jrt.javac.FileManager/setModuleSourcePath: so the decompiled module's tree is the
+# pattern's first root, which only MODULE has)
+build_options() {
+  local m=$1 g=$2 G=$3 mix=${4:-} s; s=$(jdk_src)
+  pb_get "$m" options | sed -e "s|{gensrc}|$g|g" -e "s|{src}|$s|g" |
+    awk -v G="$G" -v mix="$mix" '
+      $0 == "-g" && G != "g" { print "-g:" G; prev = $0; next }
+      prev == "--module-source-path" && mix != "" { print mix "/*:" $0; prev = $0; next }
+      { print; prev = $0 }'
+}
+# the javac script javac on Arbace's tool runs (test/javac-platform/own.bash's)
+javac_script() { local f=$work/javac.ae; mkdir -p "$work"
+  local s='(System/exit (jdk.internal.jrt.javac.Main/run (into-array String *command-line-args*)))'
+  [ "$(cat "$f" 2>/dev/null)" = "$s" ] || printf '%s\n' "$s" > "$f"; echo "$f"; }
+
+# variant_dir G: the platform variant's directory, by key (the pin, platform-build.edn, G, javac's tool, jdk26u's commit)
+variant_dir() {
+  local G=$1 k
+  k=$( { cat "$root/jdk/javac/platform.sha256" "$pbuild"; echo "g:$G"; javac_id; git -C "$(dirname "$(jdk_src)")" rev-parse HEAD 2>/dev/null; } | sha256sum | cut -c1-20)
+  echo "$work/platform-g$G-$k"
+}
+# variant_module G MODULE: the module compiled again as the build does with -g:G (JVS12 (b)), into VARIANT/modules/MODULE
+variant_module() {
+  local G=$1 m=$2 v pl e o opts
+  v=$(variant_dir "$G"); pl=$(platform_root) && e=$(javac_exe) || return 1
+  [ -f "$v/modules/$m.ok" ] && return 0
+  o=$v/build/$m; rm -rf -- "${o:?}" "${v:?}/modules/${m:?}"; mkdir -p "$o/classes" "$v/modules" "$v/log"
+  build_options "$m" "$pl/gensrc" "$G" > "$o/options"
+  build_files "$m" "$pl/gensrc" > "$o/files" || return 1
+  mapfile -t opts < "$o/options"
+  (cd "$o" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} /usr/bin/time -v "$e" "$(javac_script)" "${opts[@]}" -d "$o/classes" "@$o/files") > "$v/log/$m.log" 2>&1 \
+    || { tail -5 "$v/log/$m.log" >&2; echo "javad: the variant -g:$G of $m failed ($v/log/$m.log)" >&2; return 1; }
+  [ -f "$o/classes/$m/module-info.class" ] || { echo "javad: the variant of $m has no module-info.class" >&2; return 1; }
+  mv "$o/classes/$m" "$v/modules/$m"; rm -rf -- "${o:?}"
+  echo "$m $(timeof "$v/log/$m.log") $(peakof "$v/log/$m.log")" > "$v/log/$m.cost"
+  touch "$v/modules/$m.ok"
+}
+variant() {
+  local G=$1 jobs=$2 m st=0 n=0; shift 2
+  for m in $(modules_of "$@"); do
+    variant_module "$G" "$m" & n=$((n + 1))
+    if [ "$n" -ge "$jobs" ]; then wait -n || st=1; n=$((n - 1)); fi
+  done
+  while [ "$n" -gt 0 ]; do wait -n || st=1; n=$((n - 1)); done
+  [ $st = 0 ] && variant_dir "$G"
+  return $st
+}
+
+# the stand-in (--standin or JAVAD_STANDIN=1; off by default): alliin's decompiler built from the harvest by jdk26u's javac and
+# run on jdk26u's JVM, read only, as JV5's oracle was (test/jvm/alliin/oracle-jv5.edn: its :build-no-version manifest is
+# required). For developing the harness alone: its rows are never recorded into test/jvm/source-results.edn
+jdk_bin() { echo "${JDK:-/root/jdk26u}/build/linux-x86_64-server-release/images/jdk/bin"; }
+standin() {
+  local s=$work/standin want got
+  if [ ! -f "$s/ok" ]; then
+    rm -rf -- "${s:?}"; extract "$s/src"
+    "$(jdk_bin)/javac" -J-Xmx1g -g --module-source-path "$s/src/alliin-$commit/src/*/share/classes" -d "$s/mods" -m alliin.decompiler > "$s/javac.log" 2>&1 \
+      || { cat "$s/javac.log" >&2; return 1; }
+    want=$(oracle_get '(:manifest (:build-no-version r))'); got=$(manifest "$s/mods/alliin.decompiler")
+    [ "$got" = "$want" ] || { echo "javad: the stand-in's build ($got) is not the oracle's ($want)" >&2; return 1; }
+    touch "$s/ok"
+  fi
+  echo "$s"
+}
+# decompile IN OUT LOG [ONLY]: javad (or the stand-in) over IN (-g: the local variable tables' names), the own platform's other
+# modules its libraries (-e=; --include-runtime= as JV5's record: Arbace has no jrt:/ file system); ONLY the -only= prefixes
+decompile() {
+  local in=$1 out=$2 log=$3 only=${4:-} libs m pl a=()
+  pl=$(platform_root) || return 1
+  m=$(basename "$in")
+  libs=$(ls "$pl/modules" | grep -vx "$m" | sed "s|^|$pl/modules/|" | paste -sd,)
+  [ -z "${JAVAD_THREADS:-}" ] || a+=("--thread-count=$JAVAD_THREADS")
+  a+=(--include-runtime= -g -s "-e=$libs")
+  [ -z "$only" ] || a+=("-only=$only")
+  # the output's package directories made first: with -only= alliin's directory saver is not asked for them (acceptDirectory
+  # skipped) and its saveClassFile fails ("Failed to save class", NoSuchFileException)
+  mkdir -p "$out"; (cd "$in" && find . -mindepth 1 -type d -print0) | (cd "$out" && xargs -0 -r mkdir -p)
+  if [ -n "${standin_on:-}" ]; then
+    local s; s=$(standin) || return 1
+    # an OutOfMemoryError in a decompiler thread leaves the main thread waiting: the JVM exits on one, under a wall cap
+    /usr/bin/time -v timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$(jdk_bin)/java" -Xmx"${JAVAD_STANDIN_HEAP:-6g}" -XX:+ExitOnOutOfMemoryError \
+      -p "$s/mods" -m alliin.decompiler/decompiler.main.decompiler.ConsoleDecompiler "${a[@]}" "$in" "$out" > "$log" 2>&1
+  else
+    local exe; exe=$(javad_exe) || return 1
+    # javad on Arbace's memory over a module is not measured yet: under the big lock (JAVAD_DECOMPILE_GIB, default 16)
+    if [ -n "${ARBACE_HEAVY_HELD:-}" ]; then /usr/bin/time -v timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1
+    else HEAVY_MEM_GIB=${JAVAD_DECOMPILE_GIB:-16} /usr/bin/time -v "$root/bin/heavy-lock" timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1; fi
+  fi
+}
+by_id() { if [ -n "${standin_on:-}" ]; then echo standin; else local e; e=$(javad_exe) || return 1; echo "javad $(sha256sum < "$e" | cut -c1-16)"; fi; }
+# secs T: time -v's elapsed time in seconds (busybox's "1h 2m 3.45s" or "1m 30.60s", GNU's "1:02:03" or "1:30.60")
+secs() { awk '{ t = 0; if ($0 ~ /[hms]/) { for (i = 1; i <= NF; i++) { v = $i + 0; if ($i ~ /h$/) t += v * 3600; else if ($i ~ /m$/) t += v * 60; else t += v } }
+                else { n = split($0, p, ":"); for (i = 1; i <= n; i++) t = t * 60 + p[i] } printf "%.1f\n", t }' <<< "$1"; }
+timeof() { local t; t=$(grep 'Elapsed' "$1" 2>/dev/null | tail -1 | sed 's/.*: //'); [ -n "$t" ] && secs "$t" || echo -; }
+peakof() { local k; k=$(grep 'Maximum resident' "$1" 2>/dev/null | tail -1 | sed 's/.*: //'); echo "${k:-0}"; }
+
+# source_module G RG MODULE W [ONLY-FILE]: one module through the source level into W/MODULE.list (the judge's list) and
+# W/MODULE.cost (MODULE CLASSES DECOMPILE-S DECOMPILE-KB RECOMPILE-S RECOMPILE-KB ROUNDS REFUSED-FILES SLICES): the variant -g:G
+# decompiled, the sources compiled with -g:RG and held byte for byte to the variant -g:RG
+source_module() {
+  local G=$1 RG=$2 m=$3 W=$4 onlyf=${5:-} v vr pl e d in dec mix rc only= round=0 opts bad st mi
+  v=$(variant_dir "$G"); vr=$(variant_dir "$RG"); pl=$(platform_root) && e=$(javac_exe) || return 1
+  [ -f "$v/modules/$m.ok" ] || { echo "javad source: no variant -g:$G of $m (bin/javad source variant --g $G $m)" >&2; return 1; }
+  [ -f "$vr/modules/$m.ok" ] || { echo "javad source: no variant -g:$RG of $m (bin/javad source variant --g $RG $m)" >&2; return 1; }
+  d=$W/$m; in=$d/in/$m; dec=$d/dec; mix=$d/mix; rc=$d/rc
+  rm -rf -- "${d:?}"; mkdir -p "$d/in" "$dec" "$mix/$m" "$rc"
+  cp -rl "$v/modules/$m" "$in"; rm -f -- "${in:?}/module-info.class"
+  # the classes judged: every class file but module-info's, or the --only list's of this module
+  (cd "$in" && find . -name '*.class' | sed 's|^\./||' | LC_ALL=C sort) > "$d/classes"
+  if [ -n "$onlyf" ]; then
+    { grep "^$m/" "$onlyf" || true; } | sed "s|^$m/||" | LC_ALL=C sort -u | LC_ALL=C comm -12 - "$d/classes" > "$d/classes.only"
+    mv "$d/classes.only" "$d/classes"
+    [ -s "$d/classes" ] || { echo "javad source: --only names no class file of $m" >&2; return 1; }
+    only=$(sed 's|\$.*||; s|\.class$||' "$d/classes" | LC_ALL=C sort -u | paste -sd,)
+  fi
+  sed 's|\$.*|.class|; s|\.class$|.java|' "$d/classes" | LC_ALL=C sort -u > "$d/tops"
+  # decompile: the module in one process, or in slices of JAVAD_DECOMPILE_SLICE top-level classes, one process each (-only=
+  # their names: alliin holds every result until it saves, so java.base whole passes a 10 GiB heap); the context is the whole
+  # module either way, and a prefix of one slice that matches another's class only writes that class again. NOT NEUTRAL: the
+  # output of a class depends on the -only= set (measured on the stand-in: at 50 a slice jdk.compiler's Attr prints Resolve's
+  # nested InapplicableSymbolError unqualified and java.base's CompactNumberFormat a Format.Field for NumberFormat.Field, both
+  # refused by javac, where at 500 they pass): the records come from whole modules; a slice only when memory forces it
+  local slice=${JAVAD_DECOMPILE_SLICE:-0} f ns=0 ds=0 dk=0 t
+  if [ "$slice" -gt 0 ] && [ "$(wc -l < "$d/tops")" -gt "$slice" ]; then
+    sed 's|\.java$||' "$d/tops" | split -l "$slice" -d -a 3 - "$d/slice."
+  else
+    printf '%s\n' "$only" | tr , '\n' | grep . > "$d/slice.000" || true
+  fi
+  for f in "$d"/slice.*; do
+    if ! decompile "$in" "$dec" "$d/decompile-$ns.log" "$(paste -sd, "$f")"; then
+      echo "javad source: $m: the decompiler failed ($d/decompile-$ns.log)" >&2
+      [ -s "$d/decompile.failed" ] || echo "the decompiler failed: $(grep -m1 -E 'Exception|Error|panic' "$d/decompile-$ns.log" | sed 's/^Exception in thread "[^"]*" //' | cut -c1-200)" > "$d/decompile.failed"
+    fi
+    t=$(timeof "$d/decompile-$ns.log"); [ "$t" = - ] || ds=$(awk -v a="$ds" -v b="$t" 'BEGIN { printf "%.1f", a + b }')
+    t=$(peakof "$d/decompile-$ns.log"); [ "$t" -gt "$dk" ] && dk=$t
+    ns=$((ns + 1))
+  done
+  # staged: the decompiled sources of the judged top-level classes, and the module's own module-info.java (the descriptor is
+  # not judged: the platform's carries what jmod adds)
+  (cd "$dec" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort) | LC_ALL=C comm -12 - "$d/tops" > "$d/staged"
+  (cd "$dec" && xargs -r -d '\n' cp --parents -t "$mix/$m") < "$d/staged"
+  mi=$(for r in $(roots "$m" "$pl/gensrc"); do [ -f "$r/module-info.java" ] && echo "$r/module-info.java" && break; done)
+  cp "$mi" "$mix/$m/module-info.java"
+  build_options "$m" "$pl/gensrc" "$RG" "$mix" > "$d/options"
+  mapfile -t opts < "$d/options"
+  : > "$d/refused"
+  # recompile (with -Xpkginfo:always: a package-info.class whose package-info.java held only source-retention annotations, as
+  # java.net's @SuppressWarnings, decompiles to a bare package clause, which javac's default, legacy, writes no class for; only
+  # the package-info files of judged classes are staged); a decompiled file javac refuses is taken out (its classes then come from the original sources, not written:
+  # -implicit:none), and again, until javac succeeds (at most JAVAD_ROUNDS, default 6)
+  local t0=$SECONDS peak=0 k f
+  while :; do
+    round=$((round + 1))
+    (cd "$mix/$m" && find . -name '*.java' | sed "s|^\./|$mix/$m/|" | LC_ALL=C sort) > "$d/files"
+    rm -rf -- "${rc:?}"; mkdir -p "$rc"
+    st=0
+    (cd "$d" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} /usr/bin/time -v "$e" "$(javac_script)" "${opts[@]}" -Xpkginfo:always -XDshould-stop.ifError=FLOW -Xmaxerrs 100000 \
+       -d "$rc" "@$d/files") > "$d/javac-$round.log" 2>&1 || st=1
+    k=$(peakof "$d/javac-$round.log"); [ "${k:-0}" -gt "$peak" ] && peak=$k
+    [ $st = 0 ] && break
+    # the decompiled files javac names with an error, each with its first error; a duplicate class's decompiled file
+    bad=$( { grep -E "^$mix/$m/.*\.java:[0-9]+: error: " "$d/javac-$round.log" || true; } | sed "s|^$mix/$m/||" |
+             awk '{ i = index($0, ": error: "); h = substr($0, 1, i - 1); sub(/:[0-9]+$/, "", h); if (!(h in s)) { s[h] = 1; print h "\t" substr($0, i + 9) } }')
+    bad+=$'\n'$( { grep -E ': error: duplicate class: ' "$d/javac-$round.log" || true; } | sed 's/.*duplicate class: //' | tr . / |
+                 while read -r c; do [ -f "$mix/$m/$c.java" ] && printf '%s\tduplicate class: %s\n' "$c.java" "$c"; done)
+    bad=$(printf '%s\n' "$bad" | grep . | grep -v '^module-info.java' || true)
+    if [ -z "$bad" ] || [ "$round" -ge "${JAVAD_ROUNDS:-6}" ]; then
+      echo "javad source: $m: javac failed with no decompiled file to take out, round $round ($d/javac-$round.log)" >&2
+      rm -rf -- "${rc:?}"; mkdir -p "$rc"; echo "javac: $(grep -m1 ': error: ' "$d/javac-$round.log" | sed 's/.*: error: //')" > "$d/failed"; break
+    fi
+    printf '%s\n' "$bad" >> "$d/refused"
+    while IFS=$'\t' read -r f _; do [ -n "$f" ] && rm -f -- "${mix:?}/${m:?}/${f:?}"; done <<< "$bad"
+  done
+  local rs=$((SECONDS - t0))
+  # the judge's list: NAME PINNED VARIANT RECOMPILED RESULT REASON. Same code's reference is the pinned platform's class (the
+  # build's -g), or with -g:none the variant -g:none's: javac's code itself differs between -g and -g:none (the order of the
+  # BootstrapMethods' entries, measured on the nine), and -g:none's reference is alliin's own (its originals at -g:none)
+  local P=$pl/modules/$m R=$rc/$m c t why
+  [ "$RG" != none ] || P=$vr/modules/$m
+  while read -r c; do
+    t=${c%%\$*}; t=${t%.class}.java
+    if [ -f "$R/$c" ]; then printf '%s\t%s\t%s\t%s\t-\t\n' "$m/$c" "$P/$c" "$vr/modules/$m/$c" "$R/$c"
+    elif [ -s "$d/failed" ]; then printf '%s\t%s\t%s\t-\tabsent\t%s\n' "$m/$c" "$P/$c" "$vr/modules/$m/$c" "$(cat "$d/failed")"
+    elif why=$(awk -F'\t' -v t="$t" '$1 == t { print $2; exit }' "$d/refused") && [ -n "$why" ]; then
+      printf '%s\t%s\t%s\t-\trefused\tjavac: %s\n' "$m/$c" "$P/$c" "$vr/modules/$m/$c" "$why"
+    elif [ ! -f "$dec/$t" ]; then printf '%s\t%s\t%s\t-\tno-source\t%s\n' "$m/$c" "$P/$c" "$vr/modules/$m/$c" \
+                                    "$(if [ -s "$d/decompile.failed" ]; then cat "$d/decompile.failed"; else echo "the decompiler wrote no $t"; fi)"
+    else printf '%s\t%s\t%s\t-\tabsent\tnot in the recompiled module\n' "$m/$c" "$P/$c" "$vr/modules/$m/$c"; fi
+  done < "$d/classes" > "$W/$m.list"
+  echo "$m $(wc -l < "$d/classes") $ds $dk $rs $peak $round $(grep -c . "$d/refused" || true) $ns" > "$W/$m.cost"
+  [ -n "${JAVAD_SOURCE_KEEP:-}" ] || rm -rf -- "${d:?}/in" "${d:?}/dec"
+}
+
+source_run() {
+  local G=vars RG= jobs=1 onlyf= record= ms=() m n=0 st=0 W by recs
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --standin) standin_on=1; shift ;;
+      --g) G=$2; shift 2 ;;
+      --rg) RG=$2; shift 2 ;;
+      --jobs) jobs=$2; shift 2 ;;
+      --only) onlyf=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+      --record) record=--record; shift ;;
+      *) ms+=("$1"); shift ;;
+    esac
+  done
+  [ -z "${JAVAD_STANDIN:-}" ] || standin_on=1
+  RG=${RG:-$G}
+  if [ -n "$onlyf" ] && [ ${#ms[@]} = 0 ]; then mapfile -t ms < <(grep -v '^#' "$onlyf" | sed 's|/.*||' | grep . | awk '!s[$0]++'); fi
+  [ ${#ms[@]} -gt 0 ] || ms=(nine)
+  mapfile -t ms < <(modules_of "${ms[@]}")
+  # --only: the modules its list names, of those asked
+  if [ -n "$onlyf" ]; then
+    mapfile -t ms < <(printf '%s\n' "${ms[@]}" | awk 'FILENAME == ARGV[1] { if (/^#/) next; sub(/\/.*/, ""); w[$0] = 1; next } $0 in w' "$onlyf" -)
+    [ ${#ms[@]} -gt 0 ] || { echo "javad source: --only $onlyf names no class of the modules asked" >&2; return 2; }
+  fi
+  by=$(by_id) || return 1
+  recs=${JAVAD_SOURCE_RECORDS:-$root/test/jvm/source-results.edn}
+  if [ -n "${standin_on:-}" ]; then
+    recs=${JAVAD_SOURCE_RECORDS:-$srcwork/standin-results.edn}
+    [ "$recs" != "$root/test/jvm/source-results.edn" ] || { echo "javad source: the stand-in's rows are never recorded into test/jvm/source-results.edn" >&2; return 2; }
+  fi
+  W=$srcwork/$([ -n "${standin_on:-}" ] && echo standin || echo javad)-g$G$([ "$RG" = "$G" ] || echo "-rg$RG")
+  rm -rf -- "${W:?}"; mkdir -p "$W"
+  echo "== javad source: ${#ms[@]} modules ($by), the variant -g:$G decompiled, compiled again with -g:$RG" >&2
+  variant "$G" "$jobs" "${ms[@]}" > /dev/null || return 1
+  [ "$RG" = "$G" ] || variant "$RG" "$jobs" "${ms[@]}" > /dev/null || return 1
+  local t0=$SECONDS
+  for m in "${ms[@]}"; do
+    ( source_module "$G" "$RG" "$m" "$W" "$onlyf" && echo "   $(cat "$W/$m.cost")" >&2 ) & n=$((n + 1))
+    if [ "$n" -ge "$jobs" ]; then wait -n || st=1; n=$((n - 1)); fi
+  done
+  while [ "$n" -gt 0 ]; do wait -n || st=1; n=$((n - 1)); done
+  [ $st = 0 ] || { echo "javad source: a module failed" >&2; return 1; }
+  for m in "${ms[@]}"; do cat "$W/$m.list"; done > "$W/all.list"
+  for m in "${ms[@]}"; do cat "$W/$m.cost"; done > "$W/costs.txt"
+  # the judges, sharded (JAVAD_JUDGE_JOBS, default 4), on the tools' host
+  . "$root/bin/lib/tools.bash"
+  local jj=${JAVAD_JUDGE_JOBS:-4} i pids=() t1=$SECONDS
+  split -n "r/$jj" -d "$W/all.list" "$W/shard."
+  for i in "$W"/shard.*; do [ -s "$i" ] || continue; (cd "$root" && arbace_tool test/jvm/source.ae check "$i" "$i.out") > "$i.log" 2>&1 & pids+=($!); done
+  (cd "$root" && arbace_tool test/jvm/source.ae control "$W/all.list" "$W/controls.tsv") > "$W/controls.log" 2>&1 & pids+=($!)
+  for i in "${pids[@]}"; do wait "$i" || st=1; done
+  [ $st = 0 ] || { tail -5 "$W"/shard.*.log "$W/controls.log" >&2; echo "javad source: a judge shard failed" >&2; return 1; }
+  cat "$W"/shard.*.out | LC_ALL=C sort > "$W/rows.tsv"
+  echo "javad source: $(wc -l < "$W/rows.tsv") classes in $((SECONDS - t0)) s (the judges $((SECONDS - t1)) s, $jj processes); per module $W/costs.txt (MODULE CLASSES DECOMPILE-S KB RECOMPILE-S KB ROUNDS REFUSED SLICES)" >&2
+  (cd "$root" && arbace_tool test/jvm/source.ae judge "$W/rows.tsv" "$W/controls.tsv" "$recs" "$root/test/jvm/divergences-source.edn" "$by" \
+     $record ${onlyf:+--only} "${ms[@]}")
+}
+
+# universe [MODULE...]: the class ids of the source level, MODULE/PATH.class a line (module-info.class aside)
+source_universe() {
+  local pl m; pl=$(platform_root) || return 1
+  for m in $(modules_of "${@:-all}"); do (cd "$pl/modules/$m" && find . -name '*.class' ! -path ./module-info.class | sed "s|^\./|$m/|" | LC_ALL=C sort); done
+}
+
 cmd=${1:-}; [ $# -gt 0 ] && shift
 case $cmd in
   vendor)
@@ -267,5 +626,16 @@ case $cmd in
       case $p in p1) check_p1 || st=1 ;; self) check_self || st=1 ;; *) usage ;; esac
     done
     exit $st ;;
+  source)
+    v=${1:-}; [ $# -gt 0 ] && shift
+    case $v in
+      variant) G=vars; jobs=4
+        while [ $# -gt 0 ]; do case $1 in --g) G=$2; shift 2 ;; --jobs) jobs=$2; shift 2 ;; *) break ;; esac; done
+        variant "$G" "$jobs" "${@:-nine}" ;;
+      standin) standin ;;
+      universe) source_universe "$@" ;;
+      run) source_run "$@" ;;
+      *) usage ;;
+    esac ;;
   *) usage ;;
 esac
