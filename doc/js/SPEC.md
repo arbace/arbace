@@ -875,7 +875,9 @@ property sites are the machine's later optimization (and AOT's, §7); JS4 measur
 - **The realm** is a value: its intrinsics (an array indexed by a Go enumeration of ECMA-262's well-known intrinsics, §6.1.7.4's table, plus the
   ones the algorithms name), its global object and global environment (the object record and the declarative record of
   GlobalDeclarationInstantiation), its [[TemplateMap]] and its host's hooks. `NewRealm(ag)` builds every intrinsic eagerly (a fresh
-  realm per run is test262's rule; its cost is measured at JS4.1). An agent holds its current realm, the exception register, the job
+  realm per run is test262's rule; its cost, measured at JS4.1: about 18 µs for a fresh agent and realm of the skeleton on
+  the arm64 host, 20,000 selfcheck cases in 0.35 s).
+  An agent holds its current realm, the exception register, the job
   queue and the call depth; `$262.createRealm` is `NewRealm` on the same agent; every function knows its [[Realm]], so cross-realm
   `instanceof`, GetFunctionRealm and the prototypes of objects made by another realm's constructors are as ECMA-262 says.
 - **The host's hooks** (an interface the host gives `NewRealm`): HostEnsureCanCompileStrings, HostEnqueuePromiseJob,
@@ -990,7 +992,9 @@ them, so lower lowers both (§11.2.3); `test_closure`'s `test_with` (151) and it
 - `test/js/check-lower.edn`: the lower level's rows (§11.7.5), the same shape.
 - `test/js/controls-eval.txt`, `test/js/controls-lower.txt`: the negative controls (§11.7.6), wai's format (`ID SUBJECT MODE
   [OTHER]`, `_control/` lines that must fail, `_check/` lines that must pass).
-- `test/js/dialect.edn` (the table, §11.2.5), `test/js/inventory.edn` (§11.2.5); the slice-1 cases (§11.8).
+- `test/js/dialect.edn` (the table, §11.2.5), `test/js/inventory.edn` (§11.2.5);
+  JS4.1's cases `test/js/jsi/values.txt` and `realm.txt`, their record
+  `test/js/check-selfcheck.edn` and controls `test/js/controls-selfcheck.txt` (§11.8, "As built: JS4.1").
 
 #### 11.7.4 What JS4's record covers (measured)
 
@@ -1057,6 +1061,25 @@ unchanged. A failure's reason names the slice that brings what it lacks (a node 
 | **JS4.5c** strings, numbers, Math, JSON, the globals | String (but its RegExp methods, JS6's) and its iterator, Number (with `toFixed`, `toPrecision`, `toExponential` exact, QuickJS's `dtoa.c` as their reference), Math, JSON, `parseInt`, `parseFloat`, the URI functions, `isNaN`, `isFinite`; Annex B's string methods, `escape`, `unescape`; RegExp objects without the matcher | 2,291 (+138); QuickJS's `test_language` | the record; control: `test_closure.js` with an assert inverted | 2-4 |
 | **JS4.5d** Proxy | Proxy's exotic object (every trap and invariant), `Proxy.revocable` | 307; QuickJS's `test_loop` | the record | 1-2 |
 | **JS4.6** test262's host | `$262` (`createRealm`, `evalScript`, `global`, `gc`, `IsHTMLDDA`), `raw`, the whole judge, the record covering §11.7.4's directories, the classes with `:js4-later` empty, every control of §11.7.6, the essential subset (`test/js/essential-eval.txt`, for JS12's gate fragment), the Makefile's `jsi-*` targets, JS5's and JS6's re-estimate | the 99, 31 and 24 files of `$262`'s three, the 30 `raw` files; **JS4's exit**: QuickJS's three pass, every row of the record passes or is in a class, `:js4-later` empty | all of §11.7.6 and §11.7.5 | 2-3 |
+
+**As built: JS4.1** (queue 663, 2026-12-10). `go/arbace/js/rt` (package `arbace/js/rt`, twelve files: `value`, `string`, `key`,
+`object`, `shape`, `ordinary`, `exotic`, `ops`, `intrinsics`, `realm`, `conv`, `numconv`) holds §11.5.1-§11.5.4 as designed: `*String`
+in its Latin-1, UTF-16 and rope forms (a rope from 64 units) with the process's atoms; `Key` a comparable struct (an atom, an array index,
+a symbol); the protocol with `Desc` and the agent's register (`Throw`, `ThrowValue`, `Abrupt`, `Catch`; `Abort` declared); `*Ordinary`
+with its storage behind `own`, `put` and `remove` (the agent's shape tree, a dictionary past 64 properties or after a delete or an
+attribute change, dense elements while every one is a data property {writable, enumerable, configurable} within 1,024 of the end, else a
+sparse map sorted when the keys are asked), `self` the outermost object for the exotic objects' overrides; Array, String and the
+immutable prototype exotic objects; the realm's skeleton of 25 intrinsics (%Object.prototype%, %Function.prototype%, %ThrowTypeError%,
+Error, the six NativeErrors and AggregateError with their prototypes, the five primitive wrappers' prototypes, %Array.prototype%) and its
+global object (globalThis, Infinity, NaN, undefined, the error constructors); the enumeration names all 89 intrinsics (§6.1.7.4's 72 and
+17 by path), the others nil until their slices. Number::toString is ported from wai's `jsNumStr`; StringToNumber and StringToBigInt are
+written anew after the grammar (wai's trims Go's white space and reads no `0o`, `0b` or long hexadecimal). Not in JS4.1: the host's
+hooks, the global environment and [[TemplateMap]] (JS4.2b, JS4.6), [[IsHTMLDDA]] (JS4.6), AggregateError's `errors` (JS4.5a). The check:
+`jsi selfcheck` (`go/arbace/jsi/selfcheck.ae`, a statement language over rt, each case on a fresh agent and realm), `bin/jsi selfcheck`
+(`bin/lib/jsi/selfcheck.bash`), judged by `arbace.js.check` on stage 0: 542 cases (`values.txt` 458, `realm.txt` 84), each EXPECTED
+written from ECMA-262, all passing, in `test/js/check-selfcheck.edn`; ten controls in `test/js/controls-selfcheck.txt`, all held (three
+cases judged against a changed expected value, three realm cases run with an intrinsic shared between their realms, `jsi selfcheck
+--share`, each failing; four `_check/` lines passing). The seven keys unchanged.
 
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
