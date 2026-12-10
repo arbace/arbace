@@ -1144,3 +1144,22 @@ and the night's whole run are the coordinator's.
 **Estimate.** JV4 took about 1.5 days of a planned 4-8 without its build; its batch's build and re-record are a day of queue. JV6
 5-10, JV7 3-6, JV8 6-12, JV9 2-3 days, unchanged: the builds pace them (each loader batch two Go-hosted builds, about 3.5 hours at
 the queue's head).
+
+## As built: JV8's rest, the light part (queue 641, 2026-12-10)
+
+On branch `jv8-rest-1210` from `27cf7ca91`, stage 0 the host (seed 2026-11-30), every run light (at most 3 GiB), no build.
+
+- **Memory kept per definition** (`ab13f184a`, `arbace/classes/interp.ae`): the Java forms' interpreter named each lambda's class
+  `Outer$$Lambda/N` from one count for the process, and jrt's registry kept every one (DefineDynamic), each holding its old class:
+  about 1.4 MB a definition of bytecode-check's T2 lifted by b2j. N now counts per class and starts again when the class is defined
+  again, so the registry replaces them. 60 definitions on stage 0: heap 535 to 620 MB before, 537 to 540 MB after; a control keeping
+  each definition grows to 622 MB. The class-file loader has the same pattern (`Bytecode.lambdaKlass`, `$$Lambda/0x<n>`: the registry
+  +20 classes and +1.56 MB a definition of jls/Lambdas), left to a loader batch.
+- **ConstantBootstraps.invoke** in the loader (`aac047963`, `BytecodeCode.condyInvoke`, JVMS 5.4.3.6, jdk26u's
+  `ConstantBootstraps.invoke` and `BootstrapMethodInvoker`; with an EnumDesc label in `switchIndex`), proven by `bin/j2g
+  --analyze-only` alone (0 failures) until a build; and in b2j (`3ca03fd31`, `Rt/condy`), proven on stage 0 by the fixtures
+  condy-invoke and condy-unknown and two mutants of `Rt` that fail them. `:condy-unresolved` is closed; jls/AnalysisGaps reaches b2j's
+  next gap, an array type of ten dimensions (`:array-over-nine-dims`), and both ways' next, `java.lang.Enum$EnumDesc` absent from the
+  world.
+- **Array classes by name**: stage 0's jrt finds `[LC;` for a class its loader holds weakly only after `6dc7341dd` (not in stage 0),
+  so b2j still gives its loader to a namespace's classes alone; no case of the record turns on it (java 428 of 428, jls 14 of 15).
