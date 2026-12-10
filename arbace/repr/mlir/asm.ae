@@ -135,7 +135,10 @@
   :switch-newline (cf.switch's cases without their final newline), :scalar-defaults (an OptionalParameter's `bool()` and
   `unsigned()` not evaluated: printed when false or 0), :brace-zero (an IntegerAttr's `{}` default not evaluated),
   :llvm-nested-types (LLVMTypeSyntax.cpp's dispatchPrint blind to ptr.ptr's LLVM address space and to ppc_fp128 as a
-  FloatType). Empty but in the controls."
+  FloatType); and track P's unit controls' (P8, test/mlir/controls-ops-p.edn): :full-from-empty (a region a parser made from
+  one read as `{}`, from-empty-region, not kept in the op's item), :spirv-module-bb0 (spirv.module's added block named, as
+  new-block makes it), :spirv-alias-unresolved (spirv's parsers and printers deciding on a type as written, not through its alias).
+  Empty but in the controls."
   #{})
 
 (def ^:private stock-dialects
@@ -688,6 +691,13 @@
      (when (empty? (rest r)) (.add ^ArrayList (aget f 4) (object-array [r (Long/valueOf i)])))
      r)))
 
+(defn from-empty-region
+  "The region `made` a parser builds from the region `r` read as `{}` (a block added, as `region.push_back(new Block())`): for
+  mode :full, `r`'s `{` and `}` stay in the op's item when the op's form holds `made` (parse-custom-operation), as when it
+  holds `r` itself (queue 633, P8: IRDL's SingleBlockRegion, whose printer then prints no region). Metadata only."
+  [r made]
+  (vary-meta made assoc :mlir/from-empty r))
+
 (defn parse-optional-region ";; CustomOpAsmParser::parseOptionalRegion: nil when no `{`." ([p arguments] (parse-optional-region p arguments false))
   ([p arguments enable-name-shadowing] (when (l/is? p :lbrace) (parse-region p arguments enable-name-shadowing))))
 
@@ -935,35 +945,13 @@
           :else [nil :no-format])))
 
 (def ^:private ops-outside-the-table
-  "The ops mlir-opt registers that mlir/ods.edn does not hold (it reads mlir/include and test/lib/Dialect/Test alone), at
-  llvmorg-23.1.5: test/lib/Dialect/Transform/TestTransformDialectExtension.td (41), test/lib/Interfaces/TilingInterface/
-  TestTilingInterfaceTransformOps.td (9) and test/lib/Transforms/TestTransformsOps.td (3), the transform dialect's test
-  extension, each `Op<Transform_Dialect, \"NAME\">`; TestTransformDialectExtension.cpp's two C++ ops; test/lib/Dialect/Test/
-  TestDialect.h's ManualCppOpWithFold. Not unknown to MLIR: listed as custom C++ (not ported), never refused."
-  #{"transform.apply_conversion_patterns.transform.test_conversion_patterns"
-    "transform.apply_conversion_patterns.transform.test_type_converter" "transform.apply_patterns.transform.test_patterns"
-    "transform.test.fuse_and_yield" "transform.test.fuse_consumer" "transform.test.fuse_consumer_using_slice"
-    "transform.test.fuse_using_forall" "transform.test.make_composed_folded_affine_apply" "transform.test.move_operand_deps"
-    "transform.test.move_value_defns" "transform.test.query_consumer_fusability" "transform.test.query_producer_fusability"
-    "transform.test.tile_and_fuse_outer_parallel_partial_reduction" "transform.test.tile_using_custom_loop"
-    "transform.test.tile_using_forall" "transform.test_add_test_extension" "transform.test_add_to_param"
-    "transform.test_branching_transform_op_terminator" "transform.test_check_if_test_extension_present"
-    "transform.test_consume_operand" "transform.test_consume_operand_each" "transform.test_consume_operand_of_op_kind_or_fail"
-    "transform.test_copy_payload" "transform.test_correct_number_of_multi_results" "transform.test_dummy_payload_op"
-    "transform.test_emit_remark_and_erase_operand" "transform.test_initializer_extension"
-    "transform.test_mixed_null_and_non_null_results" "transform.test_mixed_success_and_silenceable"
-    "transform.test_notify_payload_op_replaced" "transform.test_produce_empty_payload" "transform.test_produce_invalid_ir"
-    "transform.test_produce_null_param" "transform.test_produce_null_payload" "transform.test_produce_null_value"
-    "transform.test_produce_param" "transform.test_produce_param_with_number_of_test_ops"
-    "transform.test_produce_self_handle_or_forward_operand" "transform.test_produce_transform_param_or_forward_operand"
-    "transform.test_produce_value_handle_to_argument_of_parent_block" "transform.test_produce_value_handle_to_result"
-    "transform.test_produce_value_handle_to_self_operand" "transform.test_re_enter_region"
-    "transform.test_remap_operand_to_self" "transform.test_remove_test_extension"
-    "transform.test_report_number_of_tracked_handles_nested_under" "transform.test_required_memory_effects"
-    "transform.test_reverse_payload_ops" "transform.test_succeed_if_operand_of_op_kind" "transform.test_tracked_rewrite"
-    "transform.test_transform_op_with_regions" "transform.test_wrong_number_of_multi_results"
-    "transform.test_wrong_number_of_results" "transform.test_transform_op"
-    "transform.test_transform_unrestricted_op_no_interface" "test.manual_cpp_op_with_fold"})
+  "The ops mlir-opt registers that mlir/ods.edn does not hold, at llvmorg-23.1.5: TestTransformDialectExtension.cpp's two C++
+  ops and test/lib/Dialect/Test/TestDialect.h's ManualCppOpWithFold. Not unknown to MLIR: listed as custom C++ (not ported),
+  never refused. The table reads test/lib's transform test extensions' .td since queue 633 (TestTransformDialectExtension.td
+  since P2, TestTilingInterfaceTransformOps.td since D5, test/lib/Transforms/TestTransformsOps.td since D's, E1's find), so
+  their ops have an entry and never reach this set (unknown-op! is the parser's for an op without one): they were listed here
+  until then."
+  #{"transform.test_transform_op" "transform.test_transform_unrestricted_op_no_interface" "test.manual_cpp_op_with_fold"})
 
 (def ^:private dialects-outside-the-table
   "The dialects mlir-opt registers that mlir/ods.edn does not index: test/lib/Dialect/TestDyn's `test_dyn` (a DynamicDialect)
@@ -1020,14 +1008,18 @@
             (when (zero? nres) (l/fail! p "cannot name an operation with no results" start))
             (when-not (= nres want) (l/fail! p (str "operation defines " nres " results but was provided " want " to bind") start))))
         (l/push-item! p (long (aget fr 2)) (l/prev-end p))
-        ;; a region read as `{}` and kept without blocks in the op's form: its `{` and `}` in the op's item (parse-region),
-        ;; the last first so the indices hold
+        ;; a region read as `{}` and kept without blocks in the op's form, or a region a parser made from it
+        ;; (from-empty-region): its `{` and `}` in the op's item (parse-region), the last first so the indices hold
         (let [^ArrayList empties (aget fr 4)]
           (when-not (.isEmpty empties)
             (let [rs (op-regions op) ^ArrayList its (l/items p)]
               (doseq [^objects e (reverse (vec empties))
                       :let [r (aget e 0) i (long (aget e 1))]
-                      :when (and (empty? (rest r)) (some #(identical? r %) rs) (< (inc i) (.size its)))]
+                      :when (and (empty? (rest r))
+                                 (some #(or (identical? r %)
+                                            (and (not (contains? *broken* :full-from-empty)) (identical? r (:mlir/from-empty (meta %)))))
+                                       rs)
+                                 (< (inc i) (.size its)))]
                 (let [^longs a (.get its (int i)) ^longs b (.get its (int (inc i)))]
                   (aset b 0 (aget a 0))
                   (.remove its (int i)))))))

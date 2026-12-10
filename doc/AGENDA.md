@@ -81,9 +81,11 @@ Beyond the fifteen: MLIR's row, landed on next on 2026-12-09 as the sixteenth (6
    timing class). The demo's branch `k1-print-proof` (b148736) to merge. Next K2, the translator c2r, with KDS20-KDS24 to decide
    (a compiled host for kernel-scale reads, headers parsed once across units, ci's checker over the units, stage 0's stack for
    deep nesting, a boot-level mutant control).
-5. **Before the great-great milestone: the seeds out of git** (the user, 2026-12-09): each seed a GitHub release asset, git
-   keeping its pin, `bin/seed` fetching by pin; design written ahead first.
-6. **The great-great milestone** (the user's name), then **the refocus**: the common representation (doc/CORE-SURVEY.md: CRS1 (c)
+5. **The great-great milestone** (doc/GREAT-GREAT-SURVEY.md, GGS1-GGS24 (a), the user 2026-12-09): arbace/arbace renamed
+   arbace-2026, a fresh arbace from its final tag's tree, the side parts trimmed (the box; its entangled parts deferred). GG1 (the
+   seeds out to release assets) and GG2 (the old history by pin, `bin/arbace-2026`) now, light, one key window; GG3-GG5 (the freeze,
+   the cut and the trim, the proof by a clean run cloned from GitHub) after MLIR's 100 and JV5; GG6 after the cut.
+6. **The refocus**, in the fresh repo: the common representation (doc/CORE-SURVEY.md: CRS1 (c)
    and CRS2 (b) decided, the kernel borrowing MLIR's op/region shape; CRS3-CRS24 open), speed and space, the bridges between the
    core and the crops' native formats.
 
@@ -96,8 +98,6 @@ build armed on 12-06. Decisions taken: GH4 (ii), GJ1, GJ2, GX1 (a), GY1 (a), G4'
 
 ## Decisions pending for the user
 
-- **The seeds' history** (with the move below): whether main's history is rewritten to drop its 34 seed versions (478 MB), the
-  jar seed and the reference tree's class files; every SHA and tag would change. Until ruled, forward only.
 - **j2g's refusal of a class absent from the world entirely** (2026-12-01): a method naming such a class still refuses its whole
   class (`test/programs/refusals`). Blocks nothing so far.
 - **The survey questions of the crops to come:** JavaScript JSS1-JSS28; the class files' JVS20 (when, after this milestone).

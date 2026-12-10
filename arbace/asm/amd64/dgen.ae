@@ -4,8 +4,10 @@
   data for go/arbace/x86i's decoder (go/arbace/x86i/dectab.ae): the legacy, REX and (since AX5.5, AXS81 (a)) VEX opcode maps of
   64-bit mode (one byte, 0F, 0F38, 0F3A), every instruction context those maps reach (the legacy ones and the VEX ones by
   VEX.L, VEX.W and VEX.pp), each opcode's ModRM decision, and each instruction a decision names with its Intel mnemonic and its
-  operand specifiers (emitInstructionSpecifier's encoding and type, the operand's size by its record). The EVEX, XOP and REX2
-  maps are not in it yet (x86i's decoder refuses them: SIGILL, `:unimplemented`).
+  operand specifiers (emitInstructionSpecifier's encoding and type, the operand's size by its record). Since queue 633 (N13)
+  also EVEX's maps 1-3 (0F, 0F38, 0F3A) with every EVEX context they reach (by L'L, W, pp, aaa nonzero, z, b and U), a table
+  of their own beside the legacy and VEX ones, and each EVEX instruction's compressed displacement (CD8's scale, log2, by
+  operand). EVEX's maps 4-7, XOP and REX2 are not in it (x86i's decoder refuses them: SIGILL, `:unimplemented`).
 
   `gen` writes the file, `check` compares a fresh generation with the committed one (as goi's gen_nodes)."
   (:require [arbace.asm.amd64.asm :as x]
@@ -20,6 +22,16 @@
 
 (defn- ctx-of-mask [^long m5]
   (#'d/context-of (reduce (fn [acc [b a]] (if (pos? (bit-and m5 (long b))) (bit-or acc (long a)) acc)) 1 mask-bits)))
+
+;; the attribute bits x86i's decoder sets for an EVEX instruction (decode's get-id: 64bit 1 and evex 256 always; xs 2, xd 4,
+;; rexw 8, opsize 16 by pp and W, vexl 128 and evexl2 512 by L'L, evexk 1024 by aaa nonzero, evexkz 2048 by z, evexb 4096 by b,
+;; evexu 32768 by U clear with b and a register ModRM), packed into ten bits in this order (queue 633, N13)
+(def ^:private evex-mask-bits [[1 2] [2 4] [4 8] [8 16] [16 128] [32 512] [64 1024] [128 2048] [256 4096] [512 32768]])
+
+(defn- evex-ctx-of-mask [^long m]
+  (#'d/context-of (reduce (fn [acc [b a]] (if (pos? (bit-and m (long b))) (bit-or acc (long a)) acc)) (bit-or 1 256) evex-mask-bits)))
+
+(def evex-otypes "EVEX's maps x86i reads: 0F, 0F38, 0F3A." [:twobyte :t38 :t3a])
 
 (def otypes [:onebyte :twobyte :t38 :t3a])
 
@@ -58,9 +70,16 @@
                                  (hex2 (if (= :dup (:enc s)) (long (:of s)) (size-of rec)))))))
                       specs)))
 
+(defn- cd-hex
+  "An EVEX instruction's compressed displacements, a hex digit an operand (CD8's scale as log2; nil when every one is 0)."
+  [specs]
+  (let [cds (map #(long (or (:cd %) 0)) specs)]
+    (when (some pos? cds) (apply str (map #(Long/toHexString %) cds)))))
+
 (defn data
-  "The tables: {:ctx [CTX-INDEX by 7-bit mask] :ctxs [NAME] :index [DECISION by otype ctx opcode] :decisions [[ID...]]
-  :insns [[NAME MNEMONIC SPECS-HEX]]} (IDs from 1; 0 none)."
+  "The tables: {:ctx [CTX-INDEX by 7-bit mask] :ctxs [NAME] :index [DECISION by otype ctx opcode] :evex-ctx [CTX-INDEX by EVEX's
+  10-bit mask] :evex-ctxs [NAME] :evex-index [DECISION by EVEX's otype, ctx and opcode] :decisions [[ID...]] :insns [[NAME MNEMONIC
+  SPECS-HEX CD-HEX?]]} (IDs from 1; 0 none; the EVEX maps' IDs and decisions after the legacy and VEX maps')."
   [t]
   (binding [x/*t* t]
     (let [tb (#'d/tables-of t)
@@ -73,19 +92,46 @@
           index (vec (for [ot otypes c ctxs op (range 256)]
                        (let [dd (#'d/get-decision tb ot c op)]
                          (dec-of (if (:one dd) [(id-of (first (:ids dd)))] (mapv id-of (:ids dd)))))))
+          evex-names (mapv evex-ctx-of-mask (range 1024))
+          evex-ctxs (vec (distinct evex-names))
+          evex-decs (java.util.LinkedHashMap.)
+          evex-dec-of (fn [v] (or (.get evex-decs v) (let [k (.size evex-decs)] (.put evex-decs v k) k)))
+          evex-index (vec (for [ot evex-otypes c evex-ctxs op (range 256)]
+                            (let [dd (#'d/get-decision tb ot c op)]
+                              (evex-dec-of (if (:one dd) [(id-of (first (:ids dd)))] (mapv id-of (:ids dd)))))))
           insns (vec (for [n (keys ids)]
                        (let [i (assoc (get (:insns t) n) :name n)
                              specs (try @(get (:specs tb) n) (catch arbace.lang.ExceptionInfo e (if (:decode/table (ex-data e)) :bad (throw e))))]
-                         [n (mnemonic i) (if (= specs :bad) "!" (spec-hex i specs))])))]
-      {:ctx (mapv #(.indexOf ^java.util.List ctxs %) ctx-names) :ctxs ctxs :index index :decisions (vec (keys decs)) :insns insns})))
+                         (if (= specs :bad)
+                           [n (mnemonic i) "!"]
+                           (let [cd (cd-hex specs)] (cond-> [n (mnemonic i) (spec-hex i specs)] cd (conj cd)))))))]
+      {:ctx (mapv #(.indexOf ^java.util.List ctxs %) ctx-names) :ctxs ctxs :index index
+       :evex-ctx (mapv #(.indexOf ^java.util.List evex-ctxs %) evex-names) :evex-ctxs evex-ctxs :evex-index evex-index
+       :evex-decisions (vec (keys evex-decs)) :decisions (vec (keys decs)) :insns insns})))
 
 (defn- hex4 [^long v] (let [s (Long/toHexString v)] (str (subs "0000" (count s)) s)))
+
+(defn- runs
+  "xs as runs of equal values, [VALUE COUNT] each, a run at most `most` long."
+  [xs ^long most]
+  (reduce (fn [acc x]
+            (let [[v n] (peek acc)]
+              (if (and (= v x) (< (long n) most)) (conj (pop acc) [v (inc (long n))]) (conj acc [x 1]))))
+          [] xs))
+
+(defn- evex-decision-hex
+  "An EVEX decision's line: one ID (four hex digits) for one instruction, else 256 IDs by ModRM byte as runs, each the ID and
+  its count less one (two hex digits)."
+  [d]
+  (if (= 1 (count d))
+    (hex4 (first d))
+    (apply str (map (fn [[v n]] (str (hex4 v) (hex2 (dec (long n))))) (runs d 256)))))
 
 (defn forms
   "dectab.ae's text."
   [t]
-  (let [{:keys [ctx ctxs index decisions insns]} (data t)]
-    (str ";; x86i's decode tables (doc/asm/AMD64.md §10): LLVM's X86 disassembler's decisions for the legacy, REX and VEX maps of 64-bit mode,\n"
+  (let [{:keys [ctx ctxs index evex-ctx evex-ctxs evex-index evex-decisions decisions insns]} (data t)]
+    (str ";; x86i's decode tables (doc/asm/AMD64.md §10): LLVM's X86 disassembler's decisions for the legacy, REX, VEX and EVEX (maps 1-3) maps of 64-bit mode,\n"
          ";; made from asm/amd64/table.edn by arbace.asm.amd64.dgen (bin/repr-asm x86i gen): do not edit.\n"
          "(in-ns 'go.arbace.x86i)\n\n(go/file \"dectab.go\")\n\n"
          "(go/const\n"
@@ -94,9 +140,16 @@
          (pr-str (apply str (map hex2 ctx))) "]\n"
          "  [^{:tag string :doc \"decIndex is the decision's number (four hex digits) by map (one byte, 0F, 0F38, 0F3A), context and opcode.\\n\"} decIndex\n    "
          (pr-str (apply str (map hex4 index))) "]\n"
+         "  [^{:tag string :doc \"decEvexCtxNames are EVEX's instruction contexts, by index.\\n\"} decEvexCtxNames " (pr-str (str/join " " evex-ctxs)) "]\n"
+         "  [^{:tag string :doc \"decEvexCtx is EVEX's context's index (two hex digits) by its attribute mask (xs 1, xd 2, rexw 4, opsize 8, vexl 16, evexl2 32, evexk 64, evexkz 128, evexb 256, evexu 512).\\n\"} decEvexCtx "
+         (pr-str (apply str (map hex2 evex-ctx))) "]\n"
+         "  [^{:tag string :doc \"decEvexIndex is EVEX's decision's number by map (0F, 0F38, 0F3A), context and opcode, as runs: the number and the run's length (four hex digits each).\\n\"} decEvexIndex\n    "
+         (pr-str (apply str (map (fn [[v n]] (str (hex4 v) (hex4 n))) (runs evex-index 0xffff)))) "]\n"
+         "  [^{:tag string :doc \"decEvexDecisions are EVEX's ModRM decisions, a line each: one instruction ID (four hex digits), or the 256 IDs by ModRM byte as runs (the ID, four hex digits, and the run's length less one, two).\\n\"} decEvexDecisions\n    "
+         (pr-str (str/join "\n" (map evex-decision-hex evex-decisions))) "]\n"
          "  [^{:tag string :doc \"decDecisions are the ModRM decisions, a line each: one instruction ID, or 256 by ModRM byte (four hex digits each).\\n\"} decDecisions\n    "
          (pr-str (str/join "\n" (map #(apply str (map hex4 %)) decisions))) "]\n"
-         "  [^{:tag string :doc \"decInsns are the instructions by ID (from 1), a line each: NAME MNEMONIC SPECIFIERS (three bytes an operand: encoding, type, size or dup).\\n\"} decInsns\n    "
+         "  [^{:tag string :doc \"decInsns are the instructions by ID (from 1), a line each: NAME MNEMONIC SPECIFIERS (three bytes an operand: encoding, type, size or dup), and an EVEX instruction's compressed displacements (a hex digit an operand, CD8's scale as log2) when one is not 0.\\n\"} decInsns\n    "
          (pr-str (str/join "\n" (map #(str/join " " %) insns))) "])\n")))
 
 (defn -main [verb & [path]]

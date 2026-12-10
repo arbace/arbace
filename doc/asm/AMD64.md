@@ -445,4 +445,30 @@ oi's are (AXS51 (a)), out of every key (`arbace_crop_paths`): no Arbace build re
 - **The synthetic programs** add seven families (bmi, adx, ssemov, sseint, ssefp, ssecmp, ssecvt; `lib/hex.s`'s `put_vec` writes a
   vector and MXCSR in one write), and `test/asm/x86i/fault-movaps.s` a misaligned movaps's SIGSEGV.
 
-Not yet (AX5.6): musl's harnesses.
+Not yet (AX5.6): musl's harnesses.- **Queue 633, N13: EVEX and the AVX families** (MLIR's three inline-asm runs, doc/mlir/MLIRI.md §16, need `vaddps`, `vblendps` and
+  `vmovdqu32`; the coordinator's scope: those instructions with every VEX and EVEX form, not the ISA). dgen's tables hold EVEX's
+  contexts and its maps 1-3 (`arbace/asm/amd64/dgen.ae`, from the pin's X86 tables as `arbace.tablegen` reads them, as the VEX
+  contexts of AX5.5; `dectab.ae` regenerated); the Go decoder reads the 62 prefix (`x86i/evex.ae`: P0-P2's inverted R, X, B, R'
+  and V', W, vvvv, pp, mm, z, L'L, b, aaa; EVEX.b's broadcast, the embedded rounding at 512 bits and SAE; the mask and
+  mask-pair registers; disp8*N's compressed displacement by the tables' CD8 attributes), after X86DisassemblerDecoder as decode.ae
+  ports it. APX's extended general registers (R4, X4, B4), EVEX's maps 4-7, the NF forms of APX's promoted BMI instructions (map 2's
+  f2, f3, f5 and f7 with EVEX.NF) and a register index beyond
+  the 32 vector registers are refused (`!unsupported`; SIGILL at run time), never decoded as something else. The decode check:
+  **231 of 487** files pass (163 before; the rest `:encoding-deferred`: XOP, REX2, 3DNow!, maps 5-7). The families (`x86i/sem_avx.ae`,
+  hand-written from the Intel SDM vol. 2, the AMD APM vol. 4 a reference): the vector registers at their full width (ZMM0-31, the
+  XU and XZ fields beside XMM's X) and the eight mask registers; `avxfp` (vaddps: VEX.128 and .256, EVEX.128, .256 and .512, merge-
+  and zero-masked, the embedded broadcast, {rn-sae}; vblendps, VEX.128 and .256, and SSE4.1's blendps), `avxmov` (vmovdqu, VEX;
+  vmovdqu8, 16, 32 and 64, EVEX at every width: loads, stores and moves, masked, a masked-off element's fault suppressed) and
+  `kmask` (kmovb, kmovw, kmovd and kmovq between mask registers, general registers and memory, zero-extended). A VEX or EVEX write
+  zeroes the destination above its width (merge-masked too); a legacy SSE write keeps it. Floating point as SSE's (fpArith, round
+  to nearest, MXCSR's flags); another embedded rounding, DAZ or FTZ raises SIGILL (`:unimplemented`, AX8). The CPUID model is
+  unchanged (no AVX bit): a program that dispatches by CPUID keeps its SSE2 paths. `x86i.CPU`'s `Vec` and `SetVec` give a run's
+  vector registers to a host (go/arbace/mliri's `ops_asm.go`). `X86I_INJECT=avxfp:xmm`, `avxmov:xmm` flip the lowest bit of the
+  instruction's vector destination.
+- **Their programs** (queue 633, N13): `test/asm/x86i/avx.s` (the VEX forms and blendps, each result held to the value the SDM's
+  definitions give, written as hex; exit 0, stdout the CPU's: `# judge: cpu`) and `test/asm/x86i/avx512.s` (the EVEX forms and the
+  mask moves, each result held to the definitions' value; `# cpu: none`). `# cpu: none` (`test/asm/x86i_judge.ae`'s `cpu-none`): a
+  program this host's CPU cannot run (AVX-512; doc/asm/AMD64-SURVEY.md, "What the CPU cannot run": own verdicts only) is not run by
+  the CPU nor in lockstep; its rows are `x86i/NAME`, judged by its stated verdict alone, and `decode/NAME`; an `inject` control on it
+  is judged against that verdict. Controls: `inject-avx-avxfp-xmm`, `step-avx-avxmov-xmm`, `inject-avx512-avxfp-xmm`,
+  `inject-avx512-avxmov-xmm`. Their rows and the coverage are recorded by `bin/repr-asm x86i-check --record` on an amd64 host.

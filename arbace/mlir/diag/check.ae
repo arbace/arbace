@@ -8,7 +8,10 @@
   message of the judge's output, after the stage that emitted: read, resolve, verify, container, none), :custom (the reader
   stops at a custom op it has no port of: no verdict), :left (a pass-diagnostics or translation section that reads and
   verifies: its diagnostics are its passes'); against test/mlir/diag-results.edn, every non-pass in a class of
-  test/mlir/divergences-diag.edn, the controls of test/mlir/controls-diag.edn failing as they must."
+  test/mlir/divergences-diag.edn, the controls of test/mlir/controls-diag.edn failing as they must. A section of a file whose
+  run checks the handler's own output (`not mlir-opt ... -verify-diagnostics 2>&1 | FileCheck ARGS`) that holds check lines
+  is judged as that run judges it: the handler fails, and FileCheck (arbace.filecheck) passes the section's check lines over
+  what the handler printed for it (queue 633 M6, IR/diagnostic-handler-verify-regex.mlir)."
   (:require [arbace.mlir.diag :as d]
             [arbace.mlir.verify :as v]
             [arbace.repr.mlir :as m]
@@ -17,8 +20,10 @@
             [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.lex :as l]
             [arbace.mlir.verify-ods :as vo]
+            [arbace.filecheck :as fc]
             [arbace.string :as str])
-  (:import [java.util.concurrent Executors Future ConcurrentHashMap]))
+  (:import [java.util.concurrent Executors Future ConcurrentHashMap]
+           [java.nio.charset StandardCharsets]))
 
 (set! *warn-on-reflection* true)
 
@@ -49,6 +54,66 @@
      :no-implicit-module (any? #"(^|\s)--?no-implicit-module\b")
      :level (if (any? #"--?verify-diagnostics=only-expected") :only-expected :all)
      :no-verify (any? #"--?mlir-very-unsafe-disable-verifier-on-parsing")}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the runs that check the -verify-diagnostics handler's own output (queue 633 M6)
+
+(defn handler-filecheck
+  "The FileCheck arguments of the file's run that checks the -verify-diagnostics handler's own output, `not mlir-opt ...
+  -verify-diagnostics ... 2>&1 | FileCheck ARGS` (lit's `not`: the run must fail; `2>&1`: the handler's stderr is FileCheck's
+  input; IR/diagnostic-handler-verify-regex.mlir), else nil."
+  [^String text]
+  (some (fn [^String cmd]
+          (when-let [[_ args] (re-find #"^\s*not\s+mlir-opt\s.*\s--?verify-diagnostics\b.*\s2>&1\s*\|\s*FileCheck\s+(\S.*?)\s*$" cmd)]
+            (str/split args #"\s+")))
+        (run-commands text)))
+
+(defn check-prefixes
+  "FileCheck's check prefixes in ARGS (--check-prefix, --check-prefixes, with `=` or as the next argument), CHECK when none."
+  [args]
+  (let [ps (loop [[a & more] args out []]
+             (cond (nil? a) out
+                   (re-find #"^--?check-prefix(es)?$" a) (recur (rest more) (into out (str/split (str (first more)) #",")))
+                   :else (if-let [[_ _ v] (re-find #"^--?check-prefix(es)?=(.*)$" a)]
+                           (recur more (into out (str/split v #",")))
+                           (recur more out))))]
+    (if (seq ps) ps ["CHECK"])))
+
+(defn check-lines?
+  "Whether text[start, end) holds a directive of one of PREFIXES (`P:`, `P-NEXT:`, `P-COUNT-2:` ...; a prefix FileCheck
+  accepts is made of letters, digits, `_` and `-`)."
+  [^String text start end prefixes]
+  (let [s (subs text (int start) (int end))]
+    (boolean (some #(re-find (re-pattern (str "(?m)(^|[^A-Za-z0-9_-])" % "(-[A-Z]+(-[0-9]+)?)?:")) s) prefixes))))
+
+(defn section-check-text
+  "The check file of a section: the file's text, its chars [start, end) kept and the lines before them empty (the section's
+  lines keep their numbers, as mlir-opt's chunks keep theirs)."
+  ^String [^String text start end]
+  (let [sb (StringBuilder.)]
+    (dotimes [i (int start)] (when (= \newline (.charAt text i)) (.append sb \newline)))
+    (.append sb (subs text (int start) (int end)))
+    (.toString sb)))
+
+(defn- latin1-bytes ^bytes [^String s] (.getBytes s StandardCharsets/ISO_8859_1))
+
+(defn- unhost
+  "MSG with the test file's path FNAME written as the records name it, under mlir/test (no host path in a record)."
+  ^String [^String fname ^String msg]
+  (let [i (.lastIndexOf fname "/mlir/test/")]
+    (if (neg? i) msg (.replace msg fname (subs fname (+ i (count "/mlir/test/")))))))
+
+(defn judge-by-filecheck
+  "A section judged as its run judges the handler's output: `r` arbace.mlir.diag's judge-section of it, `args` the run's
+  FileCheck arguments (handler-filecheck). The run is under `not`, so the handler must fail, and FileCheck, the section's
+  check text (section-check-text) as the file `fname`, must pass over what the handler printed for the section. [OK REASON]."
+  [^String fname ^String text start end args r]
+  (let [fcr (fc/run-bytes (mapv #(str/replace % "%s" fname) args)
+                          {:stdin (latin1-bytes (:output r)) :files {fname (latin1-bytes (section-check-text text start end))}})
+        first-line (fn [^String s] (first (remove str/blank? (str/split-lines s))))]
+    (cond (:ok r) [false "the handler passed: its run is under `not`"]
+          (not (zero? (long (:exit fcr)))) [false (str "FileCheck: " (unhost fname (str (first-line (:stderr fcr)))))]
+          :else [true ""])))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a section's diagnostics
@@ -210,8 +275,14 @@
       :else
       (let [r (d/judge-section fname text start end emitted {:level (:level opts)})
             st (assoc st :expected (:expected r) :matched-first (:first-matched r))
-            st (if (and (seq (:texts r)) (every? v/structural-message? (:texts r))) (assoc st :structural true) st)]
-        (cond (:ok r) [:pass "" st]
+            st (if (and (seq (:texts r)) (every? v/structural-message? (:texts r))) (assoc st :structural true) st)
+            ;; a run that checks the handler's own output with FileCheck: the section's check lines judge it (queue 633 M6)
+            fc-args (when (not= kind :valid) (handler-filecheck text))
+            by-fc (when (and fc-args (check-lines? text start end (check-prefixes fc-args)))
+                    (judge-by-filecheck fname text start end fc-args r))
+            st (if by-fc (assoc st :handler-filecheck true) st)]
+        (cond by-fc (if (first by-fc) [:pass "" st] [:fail (str (if stage (name stage) "none") ": " (second by-fc)) st])
+              (:ok r) [:pass "" st]
               (and (seq refusals) (not= kind :valid) (or (empty? emitted) (:after-refusal (first emitted))))
               [:refused (str "refused: " (refusal-text refusals) " / " (if stage (name stage) "none") ": " (reason-of (:output r))) st]
               :else [:fail (str (if stage (name stage) "none") ": " (reason-of (:output r))) st])))))
@@ -289,14 +360,22 @@
 
 (defn- run-control
   "A negative control: [nil NOTE] when its subject passes and the control fails, as it must (NOTE the judge's first message);
-  else [WHY]. Kind :structural-rule: the subject (a section whose expected diagnostics all are structural) passes, and judged
+  else [WHY]. Kind :broken: the subject passes, and judged with arbace.mlir.diag's *broken* messages (:broken, a set) it must
+  fail. Kind :structural-rule: the subject (a section whose expected diagnostics all are structural) passes, and judged
   with its emitted diagnostics dropped the check's structural rule must report it."
-  [{:keys [kind section other]} sections classes]
+  [{:keys [kind section other] :as ctl} sections classes]
   (let [{fname :name :keys [text start end opts kind-of corpus]} (sections section)
         judge (fn [em] (d/judge-section fname text start end em {:level (:level opts)}))
         own (section-diags fname text start end opts true)
         note (fn [r] [nil (reason-of (:output r))])]
     (cond
+      (= kind :broken)
+      (let [kind-of (if (= corpus "valid") :valid kind-of)
+            r (judge-one fname text start end kind-of opts true)
+            b (binding [d/*broken* (set (:broken ctl))] (judge-one fname text start end kind-of opts true))]
+        (cond (not= :pass (r 0)) [(str "its subject " section " does not pass (" (r 0) " " (r 1) ")")]
+              (= :pass (b 0)) [(str section " with " (pr-str (:broken ctl)) " broken passes")]
+              :else [nil (b 1)]))
       (= kind :structural-rule)
       (let [r (judge-one fname text start end (if (= corpus "valid") :valid kind-of) opts true)
             dropped (judge [])
@@ -377,6 +456,10 @@
           (when (seq sr)
             (println (str "  the sections whose expected diagnostics all are the structural verifier's: " (count sr) ", "
                           (count (filter #(= :pass (second %)) sr)) " pass, " (count (filter #(= :custom (second %)) sr)) " custom"))))
+        (let [hf (filter #(:handler-filecheck (nth % 4)) rs)]
+          (when (seq hf)
+            (println (str "  the sections judged by FileCheck over the handler's own output: " (count hf) ", "
+                          (count (filter #(= :pass (second %)) hf)) " pass"))))
         (let [pe (reduce + 0 (keep #(:port-errors (nth % 4)) rs))]
           (when (pos? pe) (println (str "  the ports' verify threw in " pe " ops (counted as no message)"))))))
     (when-not @ods? (println "repr-mlir diag check: --no-ods, the record not compared"))

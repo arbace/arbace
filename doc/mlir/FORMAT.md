@@ -338,6 +338,77 @@ before. `verifier-scan`: the core tier 1,024 match, 18 other, 1,150 none, 0 fals
 20 controls holding; the record left to P. `bytecode`: ok, as recorded. `ods check`: `mlir/ods.edn` the generator's byte for byte,
 the five table controls differing as they must, D5's `tiling-fuse-consumer-format` at the edited format (line 53,132).
 
+## Tier 2's share (queue 633, D, `mlir2-D-format2`): as built
+
+Tier 2 enters no cell (MLS3 (a)); E1k measured it (OPS-E1.md's E1k section on `mlir2-E1-ops`; its lists in m2-e1's
+`.tmp/e1/e1k/tier2.tsv`, read only). D's share was two refusals of the engine and the custom directives of tier 2's dialects.
+
+**The types no resolver gave (95 rows) and the TypesMatchWith transformers (5).** OpFormatGen.cpp:2826-2850 (OpFormatParser::verify)
+resolves a variable's type by a trait's class, `isSubClassOf("AllTypesMatch")` (its `values`), `isSubClassOf("TypesMatchWith")`
+(`lhs`, `rhs`, `transformer`; handleTypesMatchConstraint, :3290) and `ShapedTypeMatchesElementCountAndTypes` (`shaped`,
+`elements`), besides the names SameTypeOperands and SameOperandsAndResultType. `format.ae` matched the trait's def by its text
+(`AllTypesMatch<`, `TypesMatchWith<`, ...), so the subclasses were not seen: ArmSME's HasMatchingMaskTypeConstraint,
+OuterProductResultTileTypeConstraint and TileSliceMaskConstraint, ArmSVE's SvboolTypeConstraint, SPIR-V's PointeeTypeMatchTrait,
+Vector's ResultIsHalf/DoubleSourceVectorType, OptionalTypesMatchWith and RangedTypesMatchWith. ML2's generator
+(`arbace/mlir/ods.ae`, trait-entry's PredTrait branch; a shared file, announced) now writes those fields of the subclasses of the
+three families into `mlir/ods.edn` (`bin/repr-mlir ods gen`: 514 PredTrait lines gain them, nothing else changes; every direct
+instantiation's fields equal what its text gave, 0 differ), and `type-resolvers` reads the fields, as OpFormatGen reads the
+record. The subclasses' transformers are ported in `apply-transformer*`, each from its .td at the pin: HasMatchingMaskTypeConstraint
+(`VectorType::cloneWith({}, i1)`: the shape and its scalable dimensions kept), OuterProductResultTileTypeConstraint (its `[{...}]`
+lambda: `VectorType::get({size, size}, element, {true, true})`, size getDimSize(0), a scalable dimension's base size),
+SvboolTypeConstraint (`VectorType::Builder::setDim(rank - 1, 16)`, the dimension's scalability kept), PointeeTypeMatchTrait
+(`PointerType::getPointeeType`, `!spirv.ptr<T, SC>`'s T), spirv.Image's `SampledImageType::getImageType`, emitc.load's
+`LValueType::getValueType`, and emitc.address_of's `PointerType::get(...getValueType())` and emitc.dereference's
+`LValueType::get(...getPointee())` (Target/Cpp/global.mlir#0's next refusal once GlobalOp's directive was ported). A dialect
+type's parameter is read in the op's context (`dialect-type-param`, `wrap-dialect-type`); a cast the C++ would assert on (a scalar
+for a vector, another dialect's pointer, a 0-d vector's getDimSize(0)) is a refusal, never a guess. TileSliceMaskConstraint's
+variable is always written in its ops' formats, so the engine never needs it.
+
+**The custom directives (110 rows).** `arbace/repr/mlir/ops/directives3.ae` ports, whole at the pin: `custom<ImageOperands>`
+(SPIRVOpDefinition.cpp's parseImageOperands and printImageOperands, with SPIRVParsingUtils.h's parseEnumStrAttr: `["Bias", ...]`,
+the attribute built through `#spirv.image_operands<...>`), `custom<SwitchOpCases>` (SPIRVOpDefinition.cpp's parseSwitchOpCases and
+printSwitchOpCases), `custom<ApplyRegisteredPassOptions>` (TransformOps.cpp: the dictionary sorted, an operand a ParamOperandAttr
+printed as its operand, arrays, MLIR's duplicate-key and key messages), `custom<AlternativesOpSelectedRegion>` (TuneExtensionOps.cpp:
+an index attribute or an operand), `custom<EmitCGlobalOpTypeAndInitialValue>` and `custom<EmitCFieldOpTypeAndInitialValue>`
+(EmitC.cpp: an `!emitc.array`'s initializer typed as a tensor of its shape), emitc's `custom<SwitchCases>`, PDL's and PDLInterp's
+`custom<RangeType>` and PDL's `custom<ResultsValueType>`, registered as `DIALECT.Name`.
+
+**Measured** (through the guard, one process, 4 threads, the private source tree): the 100 rows of the first part, 97 pass;
+Dialect/SPIRV/IR/availability.mlir#0 fails at mode :full (spirv.module's added block, P's: P8 fixes it on `mlir2-P-print`), and
+Target/Cpp/subscript.mlir#0 and Target/SPIRV/debug.mlir#0 now stop at E1's C++ ops (emitc.func, spirv.CompositeInsert). The 110
+directive rows: 90 pass; 13 are sections that expect errors and stop at the directive's own message, each at MLIR's line
+(arbace.mlir.diag.check's judge-one with `--verify`: all 13 pass); 7 now stop at E1's C++ ops (emitc.func 6, emitc.expression 1).
+The other sections of the 110 that expect errors read, and their errors are op verifiers' (51 refused by the ODS half as out of
+the tier, 7 not given: emitc.global's and emitc.field's verifiers, the transform interpreter's and transform.tune's), not the
+directives'. The core tier did not move: `bin/repr-mlir roundtrip` ok against its record (core-tier 9,343 sections: 8,807 pass, 2
+`:empty-entry-block`, 534 `:expects-errors`; core-conversion 784 of 785, 1 `:printer-elides`; samples 10 of 10; 280 s with its
+start, peak 2.54 GB), `ods check` (the regenerated table byte for byte, its controls) and `preds check` ok.
+
+**Cases and controls** (`bin/repr-mlir format-test`: ok, 291 judgments): 17 `:canonical` cases of the directives (MLIR's print where it
+differs from the test's text: OpFormatGen's space before a custom directive, `pdl.results 1 of %op  -> T`, emitc.switch's cases'
+terminators printed and its default region's elided), 14 `:generic` (each transformer's op, and spirv.Switch in a func: its
+successors), 3 `:errors` (the directives' messages) and 11 `:transformer` unit cases with their refusals. 28 controls: each
+transformer answering its own argument (8), a TypesMatchWith subclass taken from the op by its def (2), the ops' PredTraits without
+the fields (`:no-trait-fields`, 2: no resolver by a name is left), each directive's registration taken away (10, `:without-port`,
+which also takes a `:generic` case now), a directive's message against another's (1), each with a `_check/` that holds (5). The
+`:canonical` judge takes a text whose every op is custom (an op with regions: emitc.switch, emitc.class), as before one op.
+
+**TestTransformsOps.td (E1's find; `mlir2-D-format3`).** Tier 2's 25 sections of Transforms/move-operation-deps.mlir (24) and
+Transforms/make-composed-folded-affine-apply.mlir (1) use three ops of `mlir/test/lib/Transforms/TestTransformsOps.td`,
+transform.test.move_operand_deps, transform.test.move_value_defns and transform.test.make_composed_folded_affine_apply, which
+mlir-opt registers (TestTransformsOps.cpp:92-112, tools/mlir-opt/mlir-opt.cpp:345) and the table did not read: they stopped as
+custom C++ (asm.ae's `ops-outside-the-table`). `bin/lib/repr-mlir/ods.bash` reads the file now, as P2's and D5's
+(doc/mlir/ODS.md); the table gains the three ops and one constraint, `ods check` holds byte for byte with its new control
+`transforms-move-operand-deps-format`, and the file read alone by llvm-tblgen 23.1.7 and by Arbace's TableGen is `equal`. Their
+formats are the engine's as they are (`functional-type(operands, results)`, a variadic's types in parentheses then an empty
+literal). `ops-outside-the-table` keeps only the three ops the table cannot hold (TestTransformDialectExtension.cpp's two C++ ops,
+TestDialect.h's ManualCppOpWithFold): the 53 others it listed have been in the table since P2, D5 and this file, and the parser
+asks it only for an op without an entry. **Measured** (through the guard, the private source tree): the 25 sections' round trip
+25 of 25 pass, every op custom; diag's judge reads and verifies each with no diagnostic (17 valid; the 8 with `expected-remark`
+lines expect the transform interpreter's remarks, a pass's: `:left-to-passes`'s kind). The core tier did not move:
+`bin/repr-mlir roundtrip` ok against its record (core-tier 8,807 pass / 2 / 534, conversion 784 of 785, samples 10; 172 s, peak
+2.48 GB), `format-test` (291), `asm-test`, `ops-test` and `preds check` (`mlir/preds.edn` regenerated) ok.
+
 ## What the engine refuses (each a `custom format: OP: DETAIL` row, never a guess)
 
 - **ODS properties** (`the ODS property NAME: ...`, `the prop-dict's ...`): since D2 (below, "Properties") the engine reads and
@@ -517,7 +588,8 @@ bufferization.dealloc's result inference). Wall time 25 s on D's branch, 55 to 8
 
 1. ODS properties: done in D2, ArrayProp, IntArrayProp and OptionalProp in D4, the directives that take a property and
    EnumPropWithAttrForm's attribute form in D5 (P2 the test dialect's properties with C++ of their own). The core tier has no
-   refusal left (D5, above); the next reach is tier 2 (MLS3 (a)), after the row.
+   refusal left (D5, above); tier 2's share of the engine (its type resolvers, transformers and custom directives) is done
+   (above), its other refusals E1's and P's.
 2. Operation::create's defaults in the generic read: done in D2 (DECISION 633-D4).
 3. The OpenMP clauses' directives (`OpenMPDialect.cpp`), transform.named_sequence and transform.sequence, gpu.warp_execute_on_lane_0.
 4. The own-verdict level (the tests that run `mlir-opt -mlir-print-op-generic` with no pass, their CHECK lines against our generic

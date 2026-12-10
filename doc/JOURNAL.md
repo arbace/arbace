@@ -405,6 +405,68 @@ written ahead and brought to the user. Context, measured today: main's history h
 drop them (filter-repo: every commit's and tag's SHA changes, the journals' citations with them) is not decided: until the user
 rules, the move takes the seed out of the tree going forward only.
 
+## 2026-12-09: the great-great milestone sketched (the user): arbace-2026 and a fresh arbace
+
+The user: "Rewriting history is not necessary." And the milestone's sketch: the GitHub repo arbace/arbace renamed arbace-2026 (its
+whole history kept there), then a fresh arbace repo made from a shallow copy of arbace-2026; in it several side parts trimmed (the box,
+the UI experiments: projects of their own later); the fresh repo only for developing the essentials of the Arbace common
+representation with the crops as interfaces (doc/CORE-SURVEY.md). Discussed with the host (its points: the root commit verifiable as
+arbace-2026's final tag's tree; the seeds out of git first; the tools that read history from git tags fetched from arbace-2026 by pin;
+the box's entanglement with the core, `tamago/goroot` in goi's table and `gate_key`; doc/ and CLAUDE.md trimmed; a freeze point for
+the in-flight branches; the proof a clean run in a fresh clone). The user agreed and asked for a survey; ruled: "We should not worry
+about the side effects of the GitHub rename" and "The entangled box is to be discussed fairly later". The survey,
+doc/GREAT-GREAT-SURVEY.md (proposals GGS1...), is being written on the branch `ggm-survey-1209`.
+
+## 2026-12-09: the great-great milestone's survey ruled: GGS1-GGS24 (a), as recommended
+
+doc/GREAT-GREAT-SURVEY.md (branch `ggm-survey-1209` bf22206bc, merged into next at 0c4dcacdf) laid out the cut (GG1-GG6, about
+7.5-12.5 working days and 3-4 nights) and 24 proposals. The user ruled, asked by the host: **GGS23 (a)** GG1 (the seeds out to release
+assets) and GG2 (the old history fetched from arbace-2026 by pin, `bin/arbace-2026`) now as light day work, landing together in a
+key window (one gate build), GG3-GG5 (the freeze, the cut and the trim, the proof) after MLIR's 100 and JV5 land; **GGS13 (a)** the
+trim whole (§4.2: `box/`, the `bin/box-*` scripts, `tamago/goos/`, the box's records and tools, 13 Makefile targets, four box and UI
+surveys, and the box-only code in keyed files; the arm64 box corpus moved to `test/asm/`), the entangled parts (§4.3) deferred;
+**GGS17 (a)** CLAUDE.md the contract of §5.2 (about 120-150 lines), its detail in a non-binding `doc/LAYOUT.md`, `claude-md-test`
+rewritten with it; and **the other 21 as recommended** (GGS1-GGS12, GGS14-GGS16, GGS18-GGS22, GGS24 (a)): the root by `git
+commit-tree` of `arbace-2026-final^{tree}` plus one trim commit; the tags `arbace-2026-final` and `arbace-great-great-v1`; one release
+per seed (`seed-<id8>`, asset `arbace-seed-go.tar.xz`), git keeping `seed/arbace-seed-go.tar.xz.url` beside the unchanged `.sha256`;
+the fetch order `ARBACE_SEED_GO`, the main checkout's `.tmp/seeds/`, the mac mirror's `seeds` branch, GitHub, `ARBACE_SEED_OFFLINE=1`
+never fetching; the gate's `seed` step checks only, `stage0` fetches on a build, `--pins` fetches and checks; `git describe --match
+'arbace-*'`; the current seed and each later one as assets; `--make` caching and pinning and printing the `gh` and mirror commands
+without running them, `bin/seed --published` guarding a push to origin (every upload still asked of the user first); the old
+`heavy-lock` versions vendored as fixtures; the rotation's arbace-2026 ancestors listed; harnesses in no step kept; documents kept by
+citation, the rest indexed in `doc/ARBACE-2026.md`; the journal starting over at the cut, the agenda rewritten; this host's checkout
+staying at `/root/arbace` with a remote `arbace-2026`; the Mac's bare repo at the same path, its `main` and `next` force-updated once
+with the user's word; branches ported by `git rebase --onto`; the proof `bin/gate --full --clean --from` the GitHub URL; the oracle
+packs staying on their mirror.
+
+## 2026-12-09: GG1 and GG2 built (branch gg12-1209), and the first seed published as a release asset
+
+GG1 and GG2 of the great-great milestone (doc/GREAT-GREAT-SURVEY.md §2-§3, "As built: GG1", "As built: GG2"; GGS3-GGS12 (a)) on
+`gg12-1209` (421eb8fc0, on 7e4142785; it moves `gate_key` to 53b97151..., so it lands in the key window with `window-1210`).
+GG1: `seed/arbace-seed-go.tar.xz` out of the tree and ignored, its places in `seed/arbace-seed-go.tar.xz.url` (the mac mirror's orphan
+branch `seeds`, then the release `seed-c8aea390` in arbace/arbace and in arbace-2026), the pin unchanged; `bin/seed` gains `--fetch`,
+`--check [--fetch]`, `--publish-commands`, `--mirror [--push]`, `--published`, `--verify --where` (the fetch order `ARBACE_SEED_GO`, the
+main checkout's `.tmp/seeds/SHA256.tar.xz`, the places; the SHA-256 checked; `ARBACE_SEED_OFFLINE=1` fetches nothing); `--make`
+prints the `gh release create` and mirror commands without running them; the describes take `--match 'arbace-*'`; `bin/gate --pins`
+fetches and checks the seed; `bin/night` runs `bin/seed --published` before a push to GitHub. GG2: `bin/lib/arbace2026.bash` and
+`bin/arbace-2026 fetch|check|show|path|worktree|ancestors|test`, three pins by commit and tree id (`arbace-for-java-26-v1` 38a652de /
+91a501a6, `-v4` d83d6284 / 6e74d8ce, the seed's printed-from a53c2f83 / 56e9040a) fetched shallow into the main checkout's
+`.tmp/arbace-2026.git` from this repository, the mac mirror or GitHub; `frozen_clojure`, `frozen_jar`, `bin/gate --pins`, `bin/seed
+--verify` and `seed-units` rewired; heavy-lock-test's old versions vendored as `test/gate/fixtures/heavy-lock-{903b053e4,f9374cfdf}`;
+`test/gate/ancestors-arbace-2026.txt` (15 commits) beside `git rev-list HEAD` for the rotations; `bin/gate --clean --from URL`; the
+resolver out of every key, as `jdk26u.bash`. Differently from the survey: the mirror's path `arbace-seed-go/SHA256.tar.xz` (§2.2's
+`NAME/SHA256.tar.xz`); the places of the old history this repository, mac, arbace-2026, then arbace/arbace. Proof in a `git clone
+--no-local --depth 1 --no-tags` of the branch (one commit, no tags, no alternates): `bin/seed --check`, the fetch from the mirror and
+the offline refusal, `frozen_clojure`, the pins' commands with a wrong tree id refused, `--verify --where` (23 s), `seed-units` of HEAD
+and of a53c2f83, the ancestors list, the describe, heavy-lock-test with its cases 6 and 14 from the fixtures; the new tests
+`seed-fetch-test` (19, a tampered archive the negative control) and `arbace2026-test` (15), with gate-key-crops-test, caches-test
+`--coverage`, claude-md-test, check-makefile, markers and records-check; the stage-0 build from a fetched seed and the v4 jar's build
+in the fresh clone queued under the heavy lock. Not exercised: `--clean --from URL` (a gate run).
+The user (asked by the host, 2026-12-09: "Create it now"): the current seed published. `gh release create seed-c8aea390` on
+arbace/arbace, target 8334716aa (the re-seed's commit, 2026-11-30), asset `arbace-seed-go.tar.xz` (46,786,924 bytes,
+https://github.com/arbace/arbace/releases/tag/seed-c8aea390); `bin/seed --published` on gg12-1209: the mirror holds it, the arbace/arbace
+URL answers (the arbace-2026 URL answers after the rename), "can be fetched"; the asset downloaded again: SHA-256 c8aea390..., the pin's.
+
 ## 2026-12-07: JB1, java.base's small gaps: the absent public types in the closed world (branch `jb1-1207`)
 
 The plan to complete java.base (the user's decision of 2026-12-07: the API complete first, then behaviour), its step JB1
@@ -678,3 +740,31 @@ entries moved to the end unchanged, each with its note.
 - **Not resolved:** jb3's three jls programs have no golden file, so `bin/java-check golden --control` (the essential
   `java-check-judge`) fails on them, as on jb3 itself: golden files and their review, or a move to jb2's `:jb` corpus, is
   the owner's choice.
+
+## 2026-12-09/10: window-1210, the golden files, j2g's module renames and jdk/'s proof at the window's javac key
+
+- **Golden files** (`43e063a3e`): jb3's three jls programs (ModuleDescriptors, ModuleFinders, ModuleLayers) and jb4's four
+  (InvokeCombinators, InvokeExtras, VarHandleKinds, VarHandleViews) have `.out` files, each line reviewed against the JLS, the
+  API or the JDK in `test/java/jls/golden.edn` (1,728 reviewed lines; VarHandleKinds' 1,188 regular lines checked by a
+  simulation of each access mode, scratch in the worktree's `.tmp/tmp/golden-rev/`); jb4's four recorded in
+  `test/java/ref-jdk26.edn` (t09545, t09546, t09552, t09553, no id collision), the seven `:golden` in `verdicts.edn`;
+  `bin/java-check golden --verify`, `--oracle` and `--control` pass, which resolves the entry above's "Not resolved".
+- **j2g's Go names** (`1b5ffdcb5`): javac's tool build at the window's first javac key (1ec6d767...) stopped on 11 duplicate
+  Go names in package jrt: JB3's `java.lang.module.Configuration` and `Resolver` beside `javax.security.auth.login.Configuration`
+  and `javax.naming.spi.Resolver`, which the world held already (java-design-1122). `bin/javac-vendor names`
+  (`test/j2g/gonames.ae`) reported both pairs in both worlds, so the window's gate build would have stopped too. By the
+  `renames` table's rule (the side new to the world renamed) `arbace/j2g/names.ae` maps them to `Module_Configuration` and
+  `Module_Resolver`; after it gonames reports no duplicate in either world and `bin/j2g-unit` passes (563, none failing).
+  Alternatives: renaming the older classes (moves names the shipped world's code already uses) or leaving `java.lang.module`
+  out of javac's world (JB3's point is that it is in it): neither.
+- **javac's tool** at the window's javac key 8abb02f3... built by stage 0 (`bin/javac-vendor tool
+  .tmp/gate-exe/javac-8abb02f3ced136091975 --host target/seed/amd64/arbace`, no `--aot-base`), 11,919 s, j2g 5,668 s of it.
+- **jdk/'s proof**: `bin/jrt-convert verify` on that tool (`REPR_JAVA_EXE`, under the heavy lock at 14 GiB, `GOMEMLIMIT=28GiB`):
+  4,100 Java files converted (3,885 read natively, 215 fallbacks to javac), 0 failures, 4,364 of 4,364 forms files and 203
+  data files equal to the committed jdk/, byte for byte; only the provenance's host differs (0c58be88... against this run's
+  8abb02f3...), which verify does not compare. So no `update`: jdk/ as merged (jb4's forms included) is the conversion at
+  the window's key, and its provenance waits for the final tool after the next merges (d628-2-1209 moves the reader's hash,
+  so the provenance files are written then, by the tool at the merged javac key).
+- mac/next merged again (695b18534, then 30ed9abef: the great-great milestone's survey, GG1 and GG2's journal, the MLIR row's
+  records, x86i's AVX and AVX-512), the journal as next's followed by the window's entries.
+- Not merged yet, for the morning: gg12-1209, d628-2-1209, jv4-1209, jv5-gaps-1209.
