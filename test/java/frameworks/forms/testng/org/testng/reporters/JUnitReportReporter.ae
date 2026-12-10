@@ -1,0 +1,236 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/reporters/JUnitReportReporter.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.reporters)
+
+(import '(java.io File PrintWriter StringWriter)
+        '(java.net InetAddress UnknownHostException)
+        '(java.text DecimalFormat DecimalFormatSymbols)
+        '(java.util ArrayList Collection Collections Comparator List Map Map$Entry Properties Set)
+        '(java.util.function Function ToIntFunction)
+        '(org.testng IReporter ISuite ISuiteResult ITestNGMethod ITestResult Reporter)
+        '(org.testng.collections ListMultiMap Lists Maps SetMultiMap Sets)
+        '(org.testng.internal Utils)
+        '(org.testng.xml XmlSuite))
+
+(defclass ^:public JUnitReportReporter
+  :implements [IReporter]
+
+  (method ^:public generateReport ^void [this ^{:tag (List XmlSuite)} xmlSuites
+                                         ^{:tag (List ISuite)} suites ^String defaultOutputDirectory]
+    (let [^{:tag (Map (Class ?) (Set ITestResult))} results (Maps/newHashMap)
+          ^{:tag (ListMultiMap Object ITestResult)} befores (Maps/newListMultiMap)
+          ^{:tag (ListMultiMap Object ITestResult)} afters (Maps/newListMultiMap)
+          ^{:tag (SetMultiMap (Class ?) ITestNGMethod)} mapping (^:diamond SetMultiMap. false)]
+      (for-each [^ISuite suite suites]
+        (let [^{:tag (Map String ISuiteResult)} suiteResults (.getResults suite)]
+          (.addMapping this mapping (.getExcludedMethods suite))
+          (for-each [^ISuiteResult sr (.values suiteResults)]
+            (let [tc (.getTestContext sr)]
+              (.addResults this (.getAllResults (.getPassedTests tc)) results)
+              (.addResults this (.getAllResults (.getFailedTests tc)) results)
+              (.addResults this (.getAllResults (.getSkippedTests tc)) results)
+              (.addResults this (.getAllResults (.getFailedConfigurations tc)) results)
+              (for-each [^ITestResult tr (.getAllResults (.getPassedConfigurations tc))]
+                (when (.isBeforeMethodConfiguration (.getMethod tr))
+                  (.put befores (.getInstance tr) tr))
+                (when (.isAfterMethodConfiguration (.getMethod tr))
+                  (.put afters (.getInstance tr) tr)))))))
+      (for-each [^{:tag (Map$Entry (Class ?) (Set ITestResult))} entry (.entrySet results)]
+        (let [^{:tag (Class ?)} cls (cast Class (.getKey entry))
+              p1 (Properties.)]
+          (.setProperty p1 XMLConstants/ATTR_NAME (.getName cls))
+          (.setProperty p1 XMLConstants/ATTR_TIMESTAMP (JUnitXMLReporter/formattedTime))
+          (let [^{:tag (List TestTag)} testCases (Lists/newArrayList)
+                ^:mutable ^int failures 0
+                ^:mutable ^int errors 0
+                ^:mutable ^int skipped 0
+                ^:mutable ^int testCount 0
+                ^:mutable totalTime (float 0.0)
+                ^{:tag (Collection ITestResult)} iTestResults (JUnitReportReporter/sort
+                                                                (cast Set (.getValue entry)))]
+            (for-each [^ITestResult tr iTestResults]
+              (let [^:mutable time (unchecked-subtract (.getEndMillis tr) (.getStartMillis tr))]
+                (set! time (unchecked-add time (.getNextConfiguration this befores tr)))
+                (set! time (unchecked-add time (.getNextConfiguration this afters tr)))
+                (let [t (.getThrowable tr)]
+                  (switch (.getStatus tr)
+                    (ITestResult/SKIP ITestResult/SUCCESS_PERCENTAGE_FAILURE)
+                      (set! skipped (unchecked-inc-int skipped))
+                    ITestResult/FAILURE
+                      (if (instance? AssertionError t)
+                          (set! failures (unchecked-inc-int failures))
+                          (set! errors (unchecked-inc-int errors))))
+                  (set! totalTime (unchecked-add-float totalTime time))
+                  (set! testCount (unchecked-inc-int testCount))
+                  (let [testTag (.createTestTagFor this tr cls)]
+                    (.setProperty (.-properties testTag)
+                                  XMLConstants/ATTR_TIME
+                                  (java-str "" (.formatTime this time)))
+                    (.add testCases testTag)))))
+            (let [ignored (JUnitReportReporter/getDisabledTestCount
+                            (cast Set (.get mapping (cast Class (.getKey entry)))))]
+              (for-each [^ITestNGMethod eachMethod (cast
+                                                     Set
+                                                     (.get mapping (cast Class (.getKey entry))))]
+                (.add testCases (.createIgnoredTestTagFor this eachMethod)))
+              (.setProperty p1 XMLConstants/ATTR_FAILURES (Integer/toString failures))
+              (.setProperty p1 XMLConstants/ATTR_ERRORS (Integer/toString errors))
+              (.setProperty p1
+                            XMLConstants/SKIPPED
+                            (Integer/toString (unchecked-add-int skipped ignored)))
+              (.setProperty p1 XMLConstants/ATTR_NAME (.getName cls))
+              (.setProperty p1
+                            XMLConstants/ATTR_TESTS
+                            (Integer/toString (unchecked-add-int testCount ignored)))
+              (.setProperty p1 XMLConstants/ATTR_TIME (java-str "" (.formatTime this totalTime)))
+              (try
+                (.setProperty p1
+                              XMLConstants/ATTR_HOSTNAME
+                              (.getHostName (InetAddress/getLocalHost)))
+                (catch UnknownHostException e))
+              (let [xsb (XMLStringBuffer.)]
+                (.addComment xsb (java-str "Generated by " (.getName (.getClass this))))
+                (.push xsb XMLConstants/TESTSUITE p1)
+                (for-each [^TestTag testTag testCases]
+                  (when (.putElement this
+                                     xsb
+                                     XMLConstants/TESTCASE
+                                     (.-properties testTag)
+                                     (some? (.-childTag testTag)))
+                    (let [p (Properties.)]
+                      (.safeSetProperty this p XMLConstants/ATTR_MESSAGE (.-message testTag))
+                      (.safeSetProperty this p XMLConstants/ATTR_TYPE (.-type testTag))
+                      (when (.putElement this
+                                         xsb
+                                         (.-childTag testTag)
+                                         p
+                                         (some? (.-stackTrace testTag)))
+                        (.addCDATA xsb (.-stackTrace testTag))
+                        (.pop xsb (.-childTag testTag)))
+                      (.pop xsb XMLConstants/TESTCASE)))
+                  (when (.putElement this
+                                     xsb
+                                     XMLConstants/SYSTEM_OUT
+                                     (Properties.)
+                                     (some? (.-sysOut testTag)))
+                    (.addString xsb (.-sysOut testTag))
+                    (.pop xsb XMLConstants/SYSTEM_OUT)))
+                (.pop xsb XMLConstants/TESTSUITE)
+                (let [outputDirectory (java-str defaultOutputDirectory
+                                                File/separator
+                                                "junitreports")]
+                  (Utils/writeUtf8File outputDirectory (.getFileName this cls) (.toXML xsb))))))))))
+
+  (method ^:private ^:static sort ^{:tag (Collection ITestResult)} [^{:tag (Set ITestResult)} results]
+    (let [^{:tag (List ITestResult)} sortedResults (^:diamond ArrayList. results)]
+      (.sort sortedResults
+             (Comparator/comparingInt
+               (lambda ToIntFunction ^int [^ITestResult o] (.getPriority (.getMethod o)))))
+      (Collections/unmodifiableList sortedResults)))
+
+  (method ^:private ^:static getDisabledTestCount ^int [^{:tag (Set ITestNGMethod)} methods]
+    (let [^:mutable ^int count 0]
+      (for-each [^ITestNGMethod method methods]
+        (when-not (.getEnabled method) (set! count (unchecked-add-int count 1))))
+      count))
+
+  (method ^:private createIgnoredTestTagFor ^TestTag [this ^ITestNGMethod method]
+    (let [testTag (TestTag.)
+          p2 (Properties.)]
+      (.setProperty p2 XMLConstants/ATTR_CLASSNAME (.getName (.getRealClass method)))
+      (.setProperty p2 XMLConstants/ATTR_NAME (.getMethodName method))
+      (set! (.-childTag testTag) XMLConstants/SKIPPED)
+      (set! (.-properties testTag) p2)
+      testTag))
+
+  (method ^:private createTestTagFor ^TestTag [this ^ITestResult tr ^{:tag (Class ?)} cls]
+    (let [testTag (TestTag.)
+          p2 (Properties.)]
+      (.setProperty p2 XMLConstants/ATTR_CLASSNAME (.getName cls))
+      (.setProperty p2 XMLConstants/ATTR_NAME (.getTestName this tr))
+      (let [status (.getStatus tr)]
+        (cond
+          (or (== status ITestResult/SKIP) (== status ITestResult/SUCCESS_PERCENTAGE_FAILURE))
+            (set! (.-childTag testTag) XMLConstants/SKIPPED)
+          (== status ITestResult/FAILURE)
+            (JUnitReportReporter/handleFailure testTag (.getThrowable tr)))
+        (let [^{:tag (List String)} output (Reporter/getOutput tr)]
+          (when-not (.isEmpty output) (set! (.-sysOut testTag) (String/join " " output)))
+          (set! (.-properties testTag) p2)
+          testTag))))
+
+  (method ^:private ^:static handleFailure ^void [^TestTag testTag ^Throwable t]
+    (set! (.-childTag testTag)
+          (if (instance? AssertionError t) XMLConstants/FAILURE XMLConstants/ERROR))
+    (when (some? t)
+      (let [sw (StringWriter.)
+            pw (PrintWriter. sw)]
+        (.printStackTrace t pw)
+        (set! (.-message testTag) (.getMessage t))
+        (set! (.-type testTag) (.getName (.getClass t)))
+        (set! (.-stackTrace testTag) (.toString sw)))))
+
+  (method ^:private putElement ^boolean [this ^XMLStringBuffer xsb ^String tagName
+                                         ^Properties attributes ^boolean hasChildElements]
+    (if hasChildElements (.push xsb tagName attributes) (.addEmptyElement xsb tagName attributes))
+    hasChildElements)
+
+  (method ^:private safeSetProperty ^void [this ^Properties p ^String key ^String value]
+    (when (some? value) (.setProperty p key value)))
+
+  (method ^:private getNextConfiguration ^long [this
+                                                ^{:tag (ListMultiMap Object ITestResult)} configurations
+                                                ^ITestResult tr]
+    (let [^:mutable result 0
+          ^{:tag (List ITestResult)} confResults (cast List (.get configurations (.getInstance tr)))
+          ^{:tag (Map ITestNGMethod ITestResult)} seen (Maps/newHashMap)]
+      (for-each [^ITestResult r confResults]
+        (when-not (.containsKey seen (.getMethod r))
+          (set! result
+                (unchecked-add result (unchecked-subtract (.getEndMillis r) (.getStartMillis r))))
+          (.put seen (.getMethod r) r)))
+      (.removeAll confResults (.values seen))
+      result))
+
+  (method ^:protected getFileName ^String [this ^Class cls]
+    (java-str "TEST-" (.getName cls) ".xml"))
+
+  (method ^:protected getTestName ^String [this ^ITestResult tr]
+    (.getMethodName (.getMethod tr)))
+
+  (method ^:private formatTime ^String [this ^float time]
+    (let [symbols (DecimalFormatSymbols.)]
+      (.setDecimalSeparator symbols \.)
+      (let [format (DecimalFormat. "#.###" symbols)]
+        (.setMinimumFractionDigits format 3)
+        (.format format (unchecked-divide-float time (float 1000.0))))))
+
+  (defclass ^:private ^:static TestTag
+    (field ^Properties properties)
+
+    (field ^String message)
+
+    (field ^String type)
+
+    (field ^String stackTrace)
+
+    (field ^String childTag)
+
+    (field ^String sysOut))
+
+  (method ^:private addResults ^void [this ^{:tag (Set ITestResult)} allResults
+                                      ^{:tag (Map (Class ?) (Set ITestResult))} out]
+    (for-each [^ITestResult tr allResults]
+      (let [^{:tag (Class ?)} cls (.getRealClass (.getTestClass (.getMethod tr)))
+            ^{:tag (Set ITestResult)} l (cast
+                                          Set
+                                          (.computeIfAbsent
+                                            out
+                                            cls
+                                            (lambda Function ^Set [^Class k] (Sets/newHashSet))))]
+        (.add l tr))))
+
+  (method ^:private addMapping ^void [this ^{:tag (SetMultiMap (Class ?) ITestNGMethod)} mapping
+                                      ^{:tag (Collection ITestNGMethod)} methods]
+    (for-each [^ITestNGMethod method methods]
+      (when-not (.getEnabled method) (.put mapping (.getRealClass method) method)))))

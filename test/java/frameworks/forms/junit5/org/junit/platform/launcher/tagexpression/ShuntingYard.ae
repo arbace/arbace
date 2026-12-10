@@ -1,0 +1,129 @@
+;; Converted from junit-platform-launcher-1.13.4-sources.jar!org/junit/platform/launcher/tagexpression/ShuntingYard.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.launcher.tagexpression)
+
+(import '(java.util List)
+        '(java.util.function Supplier))
+
+(defclass ShuntingYard
+  (field ^:private ^:static ^:final ^Operator RightParenthesis (Operator/nullaryOperator ")" -1))
+
+  (field ^:private ^:static ^:final ^Operator LeftParenthesis (Operator/nullaryOperator "(" -2))
+
+  (field ^:private ^:static ^:final ^Operator Sentinel
+    (Operator/nullaryOperator "sentinel" Integer/MIN_VALUE))
+
+  (field ^:private ^:static ^:final ^Token SentinelToken (Token. -1 ""))
+
+  (field ^:private ^:final ^Operators validOperators (Operators.))
+
+  (field ^:private ^:final ^{:tag (Stack (TokenWith TagExpression))} expressions
+    (^:diamond DequeStack.))
+
+  (field ^:private ^:final ^{:tag (Stack (TokenWith Operator))} operators (^:diamond DequeStack.))
+
+  (field ^:private ^:final ^{:tag (List Token)} tokens)
+
+  (constructor [this ^{:tag (List Token)} tokens]
+    (set! (.-tokens this) tokens)
+    (.pushOperatorAt this SentinelToken Sentinel))
+
+  (method ^:public execute ^ParseResult [this]
+    (let [parseStatus (.process (.process (.processTokens this)
+                                          (method-ref
+                                            Supplier
+                                            ^ParseStatus []
+                                            this
+                                            ShuntingYard/.consumeRemainingOperators))
+                                (method-ref Supplier
+                                            ^ParseStatus []
+                                            this
+                                            ShuntingYard/.ensureOnlySingleExpressionRemains))]
+      (if (.isError parseStatus)
+          (ParseResults/error (.-errorMessage parseStatus))
+          (ParseResults/success
+            (cast TagExpression (.-element (cast TokenWith (.pop expressions))))))))
+
+  (method ^:private processTokens ^ParseStatus [this]
+    (let [^:mutable parseStatus (ParseStatus/success)]
+      (for-each [^Token token tokens]
+        (set! parseStatus
+              (.process parseStatus (lambda Supplier ^ParseStatus [] (.process this token)))))
+      parseStatus))
+
+  (method ^:private process ^ParseStatus [this ^Token token]
+    (let [trimmed (.string token)]
+      (cond
+        (.represents LeftParenthesis trimmed)
+          (do (.pushOperatorAt this token LeftParenthesis) (ParseStatus/success))
+        (.represents RightParenthesis trimmed) (.findMatchingLeftParenthesis this token)
+        (.isOperator validOperators trimmed)
+          (let [operator (.operatorFor validOperators trimmed)] (.findOperands this token operator))
+        :else
+          (do
+            (.pushExpressionAt this token (.convertLeafTokenToExpression this trimmed))
+            (ParseStatus/success)))))
+
+  (method ^:private convertLeafTokenToExpression ^TagExpression [this ^String trimmed]
+    (cond
+      (.equalsIgnoreCase "any()" trimmed) (TagExpressions/any)
+      (.equalsIgnoreCase "none()" trimmed) (TagExpressions/none)
+      :else (TagExpressions/tag trimmed)))
+
+  (method ^:private findMatchingLeftParenthesis ^ParseStatus [this ^Token token]
+    (while (not (.isEmpty operators))
+      (let [^{:tag (TokenWith Operator)} tokenWithWithOperator (cast TokenWith (.pop operators))
+            operator (cast Operator (.-element tokenWithWithOperator))]
+        (when (.equals LeftParenthesis operator) (return (ParseStatus/success)))
+        (let [parseStatus (.createAndAddExpressionTo
+                            operator
+                            expressions
+                            (.-token tokenWithWithOperator))]
+          (when (.isError parseStatus) (return parseStatus)))))
+    (ParseStatus/missingOpeningParenthesis token (.representation RightParenthesis)))
+
+  (method ^:private findOperands ^ParseStatus [this ^Token token ^Operator currentOperator]
+    (while (or (.hasLowerPrecedenceThan currentOperator (.previousOperator this))
+               (and (.hasSamePrecedenceAs currentOperator (.previousOperator this))
+                    (.isLeftAssociative currentOperator)))
+      (let [^{:tag (TokenWith Operator)} tokenWithWithOperator (cast TokenWith (.pop operators))
+            parseStatus (.createAndAddExpressionTo
+                          (cast Operator (.-element tokenWithWithOperator))
+                          expressions
+                          (.-token tokenWithWithOperator))]
+        (when (.isError parseStatus) (return parseStatus))))
+    (.pushOperatorAt this token currentOperator)
+    (ParseStatus/success))
+
+  (method ^:private previousOperator ^Operator [this]
+    (cast Operator (.-element (cast TokenWith (.peek operators)))))
+
+  (method ^:private pushExpressionAt ^void [this ^Token token ^TagExpression tagExpression]
+    (.push expressions (^:diamond TokenWith. token tagExpression)))
+
+  (method ^:private pushOperatorAt ^void [this ^Token token ^Operator operator]
+    (.push operators (^:diamond TokenWith. token operator)))
+
+  (method ^:private consumeRemainingOperators ^ParseStatus [this]
+    (while (not (.isEmpty operators))
+      (let [^{:tag (TokenWith Operator)} tokenWithWithOperator (cast TokenWith (.pop operators))
+            operator (cast Operator (.-element tokenWithWithOperator))]
+        (when (.equals LeftParenthesis operator)
+          (return (ParseStatus/missingClosingParenthesis
+                    (.-token tokenWithWithOperator)
+                    (.representation operator))))
+        (let [parseStatus (.createAndAddExpressionTo
+                            operator
+                            expressions
+                            (.-token tokenWithWithOperator))]
+          (when (.isError parseStatus) (return parseStatus)))))
+    (ParseStatus/success))
+
+  (method ^:private ensureOnlySingleExpressionRemains ^ParseStatus [this]
+    (cond
+      (== (.size expressions) 1) (ParseStatus/success)
+      (.isEmpty expressions) (ParseStatus/emptyTagExpression)
+      :else
+        (let [^{:tag (TokenWith TagExpression)} rhs (cast TokenWith (.pop expressions))
+              ^{:tag (TokenWith TagExpression)} lhs (cast TokenWith (.pop expressions))]
+          (ParseStatus/missingOperatorBetween lhs rhs)))))

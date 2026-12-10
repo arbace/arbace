@@ -1,0 +1,85 @@
+;; Converted from junit-platform-launcher-1.13.4-sources.jar!org/junit/platform/launcher/listeners/OutputDir.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.launcher.listeners)
+
+(import '(java.io IOException UncheckedIOException)
+        '(java.nio.file Files Path Paths)
+        '(java.nio.file.attribute BasicFileAttributes)
+        '(java.security SecureRandom)
+        '(java.util Optional)
+        '(java.util.function BiPredicate Supplier)
+        '(java.util.regex Pattern)
+        '(java.util.stream Stream)
+        '(org.apiguardian.api API API$Status)
+        '(org.junit.platform.commons.util StringUtils)
+        '(org.junit.platform.launcher LauncherConstants))
+
+(defclass ^:public ^{API {:status API$Status/INTERNAL :since "1.9"}} OutputDir
+  (field ^:private ^:static ^:final ^Pattern OUTPUT_DIR_UNIQUE_NUMBER_PLACEHOLDER_PATTERN
+    (Pattern/compile (Pattern/quote LauncherConstants/OUTPUT_DIR_UNIQUE_NUMBER_PLACEHOLDER)))
+
+  (method ^:public ^:static create ^OutputDir [^{:tag (Optional String)} customDir]
+    (OutputDir/create customDir (lambda Supplier ^Path [] (Paths/get "." (new String/1 [])))))
+
+  (method ^:static create ^OutputDir [^{:tag (Optional String)} customDir
+                                      ^{:tag (Supplier Path)} currentWorkingDir]
+    (try
+      (OutputDir/createSafely customDir currentWorkingDir)
+      (catch IOException e (throw (UncheckedIOException. "Failed to create output dir" e)))))
+
+  (method ^:static createSafely :throws [IOException] ^OutputDir [^{:tag (Optional String)} customDir
+                                                                  ^{:tag (Supplier Path)} currentWorkingDir]
+    (OutputDir/createSafely customDir currentWorkingDir (SecureRandom.)))
+
+  (method ^:private ^:static createSafely :throws [IOException] ^OutputDir [^{:tag (Optional String)} customDir
+                                                                            ^{:tag (Supplier Path)} currentWorkingDir
+                                                                            ^SecureRandom random]
+    (let [cwd (.toAbsolutePath (cast Path (.get currentWorkingDir)))
+          ^:mutable ^Path outputDir nil]
+      (cond
+        (and (.isPresent customDir) (StringUtils/isNotBlank (cast String (.get customDir))))
+          (let [^:mutable customPath (cast String (.get customDir))]
+            (while (.contains customPath LauncherConstants/OUTPUT_DIR_UNIQUE_NUMBER_PLACEHOLDER)
+              (set! customPath
+                    (.replaceFirst
+                      (.matcher OUTPUT_DIR_UNIQUE_NUMBER_PLACEHOLDER_PATTERN customPath)
+                      (String/valueOf (Math/abs (.nextLong random))))))
+            (set! outputDir (.resolve cwd customPath)))
+        (Files/exists (.resolve cwd "pom.xml")) (set! outputDir (.resolve cwd "target"))
+        (OutputDir/containsFilesWithExtensions cwd ".gradle" ".gradle.kts")
+          (set! outputDir (.resolve cwd "build"))
+        :else (set! outputDir cwd))
+      (when-not (Files/exists outputDir) (Files/createDirectories outputDir))
+      (OutputDir. (.normalize outputDir) random)))
+
+  (field ^:private ^:final ^Path path)
+
+  (field ^:private ^:final ^SecureRandom random)
+
+  (constructor ^:private [this ^Path path ^SecureRandom random]
+    (set! (.-path this) path)
+    (set! (.-random this) random))
+
+  (method ^:public toPath ^Path [this] path)
+
+  (method ^:public createFile :throws [UncheckedIOException] ^Path [this ^String prefix
+                                                                    ^String extension]
+    (let [filename (String/format "%s-%d.%s"
+                                  (new Object/1 [prefix (Math/abs (.nextLong random)) extension]))
+          outputFile (.resolve path filename)]
+      (try
+        (when (Files/exists outputFile) (Files/delete outputFile))
+        (Files/createFile outputFile)
+        (catch IOException e
+          (throw (UncheckedIOException. (java-str "Failed to create output file: " outputFile) e))))))
+
+  (method ^:private ^:static containsFilesWithExtensions :throws [IOException] ^boolean [^Path dir &
+                                                                                         ^String/1 extensions]
+    (let [^{:tag (BiPredicate Path BasicFileAttributes)} matcher
+            (lambda BiPredicate ^boolean [^Path path ^BasicFileAttributes basicFileAttributes]
+              (when (.isRegularFile basicFileAttributes)
+                (for-each [^String extension extensions]
+                  (when (.endsWith (.toString (.getFileName path)) extension) (return true))))
+              false)]
+      (with-resources [^:final ^{:tag (Stream Path)} pathStream (Files/find dir 1 matcher)]
+        (.isPresent (.findFirst pathStream))))))

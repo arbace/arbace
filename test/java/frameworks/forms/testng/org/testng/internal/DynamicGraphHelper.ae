@@ -1,0 +1,131 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/DynamicGraphHelper.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.util ArrayList Comparator List Map Map$Entry)
+        '(java.util.function Predicate ToIntFunction)
+        '(java.util.stream Collectors)
+        '(org.testng DependencyMap ITestNGMethod TestNGException TestRunner$PriorityWeight)
+        '(org.testng.collections ListMultiMap Lists Maps)
+        '(org.testng.xml XmlClass XmlSuite$ParallelMode XmlTest))
+
+(defclass ^:public ^:final DynamicGraphHelper
+  (constructor ^:private [this])
+
+  (method ^:public ^:static createDynamicGraph ^{:tag (DynamicGraph ITestNGMethod)} [^ITestNGMethod/1 methods
+                                                                                     ^XmlTest xmlTest]
+    (let [^{:tag (DynamicGraph ITestNGMethod)} result (^:diamond DynamicGraph.)
+          dependencyMap (DependencyMap. methods)
+          ^:mutable hasDependencies false]
+      (for-each [^ITestNGMethod m methods]
+        (let [added (.addNode result m)]
+          (when-not added (.addNode result (WrappedTestNGMethod. m)))
+          (let [dependentMethods (.getMethodsDependedUpon m)]
+            (for-each [^String d dependentMethods]
+              (let [dm (.getMethodDependingOn dependencyMap d m)]
+                (when-not (identical? m dm)
+                  (.addEdge result (.ordinal TestRunner$PriorityWeight/dependsOnMethods) m dm))))
+            (let [dependentGroups (.getGroupsDependedUpon m)]
+              (for-each [^String d dependentGroups]
+                (set! hasDependencies true)
+                (let [^{:tag (List ITestNGMethod)} dg (.getMethodsThatBelongTo dependencyMap d m)]
+                  (when (nil? dg)
+                    (throw (TestNGException.
+                             (java-str "Method \"" m "\" depends on nonexistent group \"" d "\""))))
+                  (for-each [^ITestNGMethod ddm dg]
+                    (.addEdge result (.ordinal TestRunner$PriorityWeight/dependsOnGroups) m ddm))))))))
+      (when (and (and (not hasDependencies)
+                      (identical? (.getParallel xmlTest) XmlSuite$ParallelMode/NONE))
+                 (.booleanValue (.getPreserveOrder xmlTest)))
+        (let [^{:tag (ListMultiMap ITestNGMethod ITestNGMethod)} classDependencies
+                (DynamicGraphHelper/createClassDependencies methods xmlTest)]
+          (for-each [^{:tag (Map$Entry ITestNGMethod (List ITestNGMethod))} es (.entrySet
+                                                                                 classDependencies)]
+            (for-each [^ITestNGMethod dm (cast List (.getValue es))]
+              (.addEdge result
+                        (.ordinal TestRunner$PriorityWeight/preserveOrder)
+                        dm
+                        (cast ITestNGMethod (.getKey es)))))))
+      (when (DynamicGraphHelper/canGroupByInstances xmlTest)
+        (let [^{:tag (ListMultiMap ITestNGMethod ITestNGMethod)} instanceDependencies
+                (DynamicGraphHelper/createInstanceDependencies methods)]
+          (for-each [^{:tag (Map$Entry ITestNGMethod (List ITestNGMethod))} es (.entrySet
+                                                                                 instanceDependencies)]
+            (.addEdges result
+                       (.ordinal TestRunner$PriorityWeight/groupByInstance)
+                       (cast ITestNGMethod (.getKey es))
+                       (cast Iterable (.getValue es))))))
+      result))
+
+  (method ^:private ^:static classComparator ^{:tag (Comparator XmlClass)} []
+    (Comparator/comparingInt (method-ref ToIntFunction [XmlClass] XmlClass/.getIndex)))
+
+  (method ^:private ^:static canGroupByInstances ^boolean [^XmlTest xmlTest]
+    (and (.getGroupByInstances xmlTest)
+         (not (.equals (.getParallel xmlTest) XmlSuite$ParallelMode/INSTANCES))))
+
+  (method ^:private ^:static createClassDependencies ^{:tag (ListMultiMap ITestNGMethod ITestNGMethod)} [^ITestNGMethod/1 methods
+                                                                                                         ^XmlTest test]
+    (let [^{:tag (Map String (List ITestNGMethod))} classes (Maps/newHashMap)
+          ^{:tag (List XmlClass)} sortedClasses (Lists/newArrayList)
+          ^{:tag (ListMultiMap String ITestNGMethod)} methodsFromClass (Maps/newListMultiMap)]
+      (for-each [^ITestNGMethod m methods] (.put methodsFromClass (.getName (.getTestClass m)) m))
+      (let [^:final ^{:tag (List XmlClass)} classesWithMethods (cast
+                                                                 List
+                                                                 (.collect
+                                                                   (.filter
+                                                                     (.stream (.getXmlClasses test))
+                                                                     (lambda Predicate ^boolean [^XmlClass xmlClass]
+                                                                       (.contains
+                                                                         (.keySet methodsFromClass)
+                                                                         (.getName xmlClass))))
+                                                                   (Collectors/toList)))]
+        (for-each [^XmlClass c classesWithMethods]
+          (.put classes (.getName c) (^:diamond ArrayList.))
+          (when-not (.contains sortedClasses c) (.add sortedClasses c)))
+        (.sort sortedClasses (DynamicGraphHelper/classComparator))
+        (let [^{:tag (Map String Integer)} indexedClasses1 (Maps/newHashMap)
+              ^{:tag (Map Integer String)} indexedClasses2 (Maps/newHashMap)
+              ^:mutable ^int i 0]
+          (for-each [^XmlClass c sortedClasses]
+            (.put indexedClasses1 (.getName c) i)
+            (.put indexedClasses2 i (.getName c))
+            (set! i (unchecked-inc-int i)))
+          (let [^{:tag (ListMultiMap ITestNGMethod ITestNGMethod)} result (Maps/newListMultiMap)]
+            (for-each [^ITestNGMethod m methods]
+              (let [name (.getName (.getTestClass m))
+                    index (cast Integer (.get indexedClasses1 name))]
+                (when (and (some? index) (> index 0))
+                  (let [classDependedUpon (cast String
+                                                (.get
+                                                  indexedClasses2
+                                                  (unchecked-subtract-int index 1)))
+                        ^{:tag (List ITestNGMethod)} methodsDependedUpon (cast
+                                                                           List
+                                                                           (.get
+                                                                             methodsFromClass
+                                                                             classDependedUpon))]
+                    (for-each [^ITestNGMethod mdu methodsDependedUpon] (.put result mdu m))))))
+            result)))))
+
+  (method ^:private ^:static createInstanceDependencies ^{:tag (ListMultiMap ITestNGMethod ITestNGMethod)} [^ITestNGMethod/1 methods]
+    (let [^{:tag (ListMultiMap Object ITestNGMethod)} instanceMap (Maps/newSortedListMultiMap)]
+      (for-each [^ITestNGMethod m methods] (.put instanceMap (.getInstance m) m))
+      (let [^{:tag (ListMultiMap ITestNGMethod ITestNGMethod)} result (Maps/newListMultiMap)
+            ^:mutable ^Object previousInstance nil]
+        (for-each [^{:tag (Map$Entry Object (List ITestNGMethod))} es (.entrySet instanceMap)]
+          (if (nil? previousInstance)
+              (set! previousInstance (.getKey es))
+              (let [^{:tag (List ITestNGMethod)} previousMethods (cast
+                                                                   List
+                                                                   (.get
+                                                                     instanceMap
+                                                                     previousInstance))
+                    currentInstance (.getKey es)
+                    ^{:tag (List ITestNGMethod)} currentMethods (cast
+                                                                  List
+                                                                  (.get instanceMap currentInstance))]
+                (for-each [^ITestNGMethod cm currentMethods]
+                  (for-each [^ITestNGMethod pm previousMethods] (.put result cm pm)))
+                (set! previousInstance currentInstance))))
+        result))))

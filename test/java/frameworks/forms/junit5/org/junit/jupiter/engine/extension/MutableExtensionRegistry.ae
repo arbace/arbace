@@ -1,0 +1,267 @@
+;; Converted from junit-jupiter-engine-5.13.4-sources.jar!org/junit/jupiter/engine/extension/MutableExtensionRegistry.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.engine.extension)
+
+(import '(java.lang.reflect Field Member Method)
+        '(java.util ArrayList
+                    Arrays
+                    Collections
+                    LinkedHashMap
+                    LinkedHashSet
+                    List
+                    Map
+                    Optional
+                    ServiceLoader
+                    Set)
+        '(java.util.function Consumer Function Predicate Supplier)
+        '(java.util.stream Collectors Stream)
+        '(org.apiguardian.api API API$Status)
+        '(org.junit.jupiter.api.extension Extension)
+        '(org.junit.jupiter.engine.config JupiterConfiguration)
+        '(org.junit.platform.commons.logging Logger LoggerFactory)
+        '(org.junit.platform.commons.support ReflectionSupport)
+        '(org.junit.platform.commons.util ClassLoaderUtils Preconditions ServiceLoaderUtils))
+
+(defclass ^:public ^{API {:status API$Status/INTERNAL :since "5.5"}} MutableExtensionRegistry
+  :implements [ExtensionRegistry ExtensionRegistrar]
+
+  (field ^:private ^:static ^:final ^Logger logger
+    (LoggerFactory/getLogger MutableExtensionRegistry))
+
+  (field ^:private ^:static ^:final ^{:tag (List Extension)} DEFAULT_STATELESS_EXTENSIONS
+    (Collections/unmodifiableList
+      (Arrays/asList
+        (new Extension/1
+             [(DisabledCondition.)
+              (AutoCloseExtension.)
+              (TimeoutExtension.)
+              (RepeatedTestExtension.)
+              (TestInfoParameterResolver.)
+              (TestReporterParameterResolver.)]))))
+
+  (method ^:public ^:static createRegistryWithDefaultExtensions ^MutableExtensionRegistry [^JupiterConfiguration configuration]
+    (let [extensionRegistry (MutableExtensionRegistry.)]
+      (.forEach DEFAULT_STATELESS_EXTENSIONS
+                (method-ref Consumer
+                            [Extension]
+                            extensionRegistry
+                            MutableExtensionRegistry/.registerDefaultExtension))
+      (.registerDefaultExtension extensionRegistry (TempDirectory. configuration))
+      (when (.isExtensionAutoDetectionEnabled configuration)
+        (MutableExtensionRegistry/registerAutoDetectedExtensions extensionRegistry configuration))
+      (when (.isThreadDumpOnTimeoutEnabled configuration)
+        (.registerDefaultExtension extensionRegistry (PreInterruptThreadDumpPrinter.)))
+      extensionRegistry))
+
+  (method ^:private ^:static registerAutoDetectedExtensions ^void [^MutableExtensionRegistry extensionRegistry
+                                                                   ^JupiterConfiguration configuration]
+    (let [^{:tag (Predicate (Class (? extends Extension)))} filter
+            (.getFilterForAutoDetectedExtensions configuration)
+          ^{:tag (List (Class (? extends Extension)))} excludedExtensions (^:diamond ArrayList.)
+          ^{:tag (ServiceLoader Extension)} serviceLoader (ServiceLoader/load
+                                                            Extension
+                                                            (ClassLoaderUtils/getDefaultClassLoader))]
+      (.forEach (ServiceLoaderUtils/filter serviceLoader
+                                           (lambda Predicate ^boolean [^Class clazz]
+                                             (let [included (.test filter clazz)]
+                                               (when-not included (.add excludedExtensions clazz))
+                                               included)))
+                (method-ref Consumer
+                            [Extension]
+                            extensionRegistry
+                            MutableExtensionRegistry/.registerAutoDetectedExtension))
+      (MutableExtensionRegistry/logExcludedExtensions excludedExtensions)))
+
+  (method ^:private ^:static logExcludedExtensions ^void [^{:tag (List (Class (? extends Extension)))} excludedExtensions]
+    (when-not (.isEmpty excludedExtensions)
+      (let [^{:tag (List String)} excludeExtensionNames (cast
+                                                          List
+                                                          (.collect
+                                                            (.map
+                                                              (.stream excludedExtensions)
+                                                              (method-ref
+                                                                Function
+                                                                ^String [Class]
+                                                                Class/.getName))
+                                                            (Collectors/toList)))]
+        (.config logger
+                 (lambda Supplier ^String []
+                   (String/format
+                     "Excluded auto-detected extensions due to configured includes/excludes: %s"
+                     (new Object/1 [excludeExtensionNames])))))))
+
+  (method ^:public ^:static createRegistryFrom ^MutableExtensionRegistry [^MutableExtensionRegistry parentRegistry
+                                                                          ^{:tag (Stream (Class (? extends Extension)))} extensionTypes]
+    (Preconditions/notNull parentRegistry "parentRegistry must not be null")
+    (let [registry (MutableExtensionRegistry. parentRegistry)]
+      (.forEach extensionTypes
+                (method-ref Consumer [Class] registry MutableExtensionRegistry/.registerExtension))
+      registry))
+
+  (field ^:private ^:final ^{:tag (Set (Class (? extends Extension)))} registeredExtensionTypes)
+
+  (field ^:private ^:final ^{:tag (List Entry)} registeredExtensions)
+
+  (field ^:private ^:final ^{:tag (Map (Class ?) LateInitExtensions)} lateInitExtensions)
+
+  (constructor ^:private [this]
+    (this. (Collections/emptySet) (Collections/emptyList)))
+
+  (constructor ^:private [this ^MutableExtensionRegistry parent]
+    (this. (.-registeredExtensionTypes parent) (.-registeredExtensions parent)))
+
+  (constructor ^:private [this ^{:tag (Set (Class (? extends Extension)))} registeredExtensionTypes
+                          ^{:tag (List Entry)} registeredExtensions]
+    (set! (.-registeredExtensionTypes this) (^:diamond LinkedHashSet. registeredExtensionTypes))
+    (set! (.-registeredExtensions this) (^:diamond ArrayList. (.size registeredExtensions)))
+    (set! (.-lateInitExtensions this) (^:diamond LinkedHashMap.))
+    (.forEach registeredExtensions
+              (lambda Consumer ^void [^Entry entry]
+                (let [^:mutable newEntry entry]
+                  (when (instance? LateInitEntry entry)
+                    (let [lateInitEntry (cast LateInitEntry entry)]
+                      (set! newEntry
+                            (cast Entry
+                                  (.orElseGet (.map
+                                                (.getExtension lateInitEntry)
+                                                (method-ref Function ^Entry [Extension] Entry/of))
+                                              (lambda Supplier ^Entry []
+                                                (.add
+                                                  (.getLateInitExtensions
+                                                    this
+                                                    (.getTestClass lateInitEntry))
+                                                  (.copy lateInitEntry))))))))
+                  (.add (.-registeredExtensions this) newEntry)))))
+
+  (method ^:public stream :type-params [(E extends Extension)] ^{:tag (Stream E)} [this
+                                                                                   ^{:tag (Class E)} extensionType]
+    (.map (.filter (.map (.stream (.-registeredExtensions this))
+                         (lambda Function ^Extension [^Entry p]
+                           (cast Extension (.orElse (.getExtension p) nil))))
+                   (method-ref Predicate [Extension] extensionType Class/.isInstance))
+          (method-ref Function ^Extension [Extension] extensionType Class/.cast)))
+
+  (method ^:public registerExtension ^void [this ^{:tag (Class (? extends Extension))} extensionType]
+    (when-not (.isAlreadyRegistered this extensionType)
+      (.registerLocalExtension this (cast Extension (ReflectionSupport/newInstance extensionType)))))
+
+  (method ^:private isAlreadyRegistered ^boolean [this
+                                                  ^{:tag (Class (? extends Extension))} extensionType]
+    (.contains (.-registeredExtensionTypes this) extensionType))
+
+  (method ^:public registerExtension ^void [this ^Extension extension source]
+    (Preconditions/notNull source "source must not be null")
+    (.registerExtension this "local" extension source))
+
+  (method ^:public registerSyntheticExtension ^void [this ^Extension extension source]
+    (.registerExtension this "synthetic" extension source))
+
+  (method ^:public registerUninitializedExtension ^void [this ^{:tag (Class ?)} testClass
+                                                         ^Field source
+                                                         ^{:tag (Function Object (? extends Extension))} initializer]
+    (Preconditions/notNull testClass "testClass must not be null")
+    (Preconditions/notNull source "source must not be null")
+    (Preconditions/notNull initializer "initializer must not be null")
+    (.trace logger
+            (lambda Supplier ^String []
+              (String/format "Registering local extension (late-init) for [%s]%s"
+                             (new Object/1
+                                  [(.getName (.getType source)) (.buildSourceInfo this source)]))))
+    (let [entry (.add (.getLateInitExtensions this testClass)
+                      (LateInitEntry. testClass initializer))]
+      (.add (.-registeredExtensions this) entry)))
+
+  (method ^:public initializeExtensions ^void [this ^{:tag (Class ?)} testClass testInstance]
+    (Preconditions/notNull testClass "testClass must not be null")
+    (Preconditions/notNull testInstance "testInstance must not be null")
+    (let [extensions (cast LateInitExtensions (.remove lateInitExtensions testClass))]
+      (when (some? extensions) (.initialize extensions testInstance))))
+
+  (method ^:private getLateInitExtensions ^LateInitExtensions [this ^{:tag (Class ?)} testClass]
+    (cast
+      LateInitExtensions
+      (.computeIfAbsent (.-lateInitExtensions this)
+                        testClass
+                        (lambda Function ^LateInitExtensions [^Class __] (LateInitExtensions.)))))
+
+  (method ^:private registerDefaultExtension ^void [this ^Extension extension]
+    (.registerExtension this "default" extension))
+
+  (method ^:private registerAutoDetectedExtension ^void [this ^Extension extension]
+    (.registerExtension this "auto-detected" extension))
+
+  (method ^:private registerLocalExtension ^void [this ^Extension extension]
+    (.registerExtension this "local" extension))
+
+  (method ^:private registerExtension ^void [this ^String category ^Extension extension]
+    (.registerExtension this category extension nil))
+
+  (method ^:private registerExtension ^void [this ^String category ^Extension extension source]
+    (Preconditions/notBlank category "category must not be null or blank")
+    (Preconditions/notNull extension "extension must not be null")
+    (.trace logger
+            (lambda Supplier ^String []
+              (String/format "Registering %s extension [%s]%s"
+                             (new Object/1 [category extension (.buildSourceInfo this source)]))))
+    (.add (.-registeredExtensions this) (Entry/of extension))
+    (.add (.-registeredExtensionTypes this) (.getClass extension)))
+
+  (method ^:private buildSourceInfo ^String [this ^:mutable source]
+    (if (nil? source)
+        ""
+        (do
+          (when (instance? Member source)
+            (let [member (cast Member source)
+                  type (if (instance? Method member) "method" "field")]
+              (set! source
+                    (String/format "%s %s.%s"
+                                   (new Object/1
+                                        [type
+                                         (.getName (.getDeclaringClass member))
+                                         (.getName member)])))))
+          (java-str " from source [" source "]"))))
+
+  (defclass ^:private ^:interface Entry
+    (method ^:static of ^Entry [^Extension extension]
+      (let [^{:tag (Optional Extension)} value (Optional/of extension)]
+        (lambda Entry ^Optional [] value)))
+
+    (method getExtension ^{:tag (Optional Extension)} [this]))
+
+  (defclass ^:private ^:static LateInitEntry
+    :implements [Entry]
+
+    (field ^:private ^:final ^{:tag (Class ?)} testClass)
+
+    (field ^:private ^:final ^{:tag (Function Object (? extends Extension))} initializer)
+
+    (field ^:private ^{:tag (Optional Extension)} extension (Optional/empty))
+
+    (constructor ^:public [this ^{:tag (Class ?)} testClass
+                           ^{:tag (Function Object (? extends Extension))} initializer]
+      (set! (.-testClass this) testClass)
+      (set! (.-initializer this) initializer))
+
+    (method ^:public getExtension ^{:tag (Optional Extension)} [this]
+      extension)
+
+    (method ^:public getTestClass ^{:tag (Class ?)} [this] testClass)
+
+    (method initialize ^void [this testInstance]
+      (Preconditions/condition (not (.isPresent extension)) "Extension already initialized")
+      (set! extension (Optional/of (cast Extension (.apply initializer testInstance)))))
+
+    (method copy ^LateInitEntry [this]
+      (Preconditions/condition (not (.isPresent extension)) "Extension already initialized")
+      (LateInitEntry. testClass initializer)))
+
+  (defclass ^:private ^:static LateInitExtensions
+    (field ^:private ^:final ^{:tag (List LateInitEntry)} entries (^:diamond ArrayList.))
+
+    (method add ^LateInitEntry [this ^LateInitEntry entry]
+      (.add entries entry)
+      entry)
+
+    (method initialize ^void [this testInstance]
+      (.forEach entries
+                (lambda Consumer ^void [^LateInitEntry entry] (.initialize entry testInstance))))))

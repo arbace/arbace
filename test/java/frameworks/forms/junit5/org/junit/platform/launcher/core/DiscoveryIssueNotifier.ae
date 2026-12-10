@@ -1,0 +1,142 @@
+;; Converted from junit-platform-launcher-1.13.4-sources.jar!org/junit/platform/launcher/core/DiscoveryIssueNotifier.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.launcher.core)
+
+(import '(java.util ArrayList Collections Comparator List Map)
+        '(java.util.function Consumer Function Predicate Supplier)
+        '(java.util.stream Collectors)
+        '(org.junit.platform.commons.logging Logger LoggerFactory)
+        '(org.junit.platform.commons.util ExceptionUtils Preconditions)
+        '(org.junit.platform.engine DiscoveryIssue DiscoveryIssue$Severity TestEngine TestSource)
+        '(org.junit.platform.engine.support.descriptor ClassSource MethodSource))
+
+(defclass DiscoveryIssueNotifier
+  (field ^:static ^:final ^DiscoveryIssueNotifier NO_ISSUES
+    (DiscoveryIssueNotifier. (Collections/emptyList)
+                             (Collections/emptyList)
+                             (Collections/emptyList)))
+
+  (field ^:private ^:static ^:final ^Logger logger (LoggerFactory/getLogger DiscoveryIssueNotifier))
+
+  (field ^:private ^:final ^{:tag (List DiscoveryIssue)} allIssues)
+
+  (field ^:private ^:final ^{:tag (List DiscoveryIssue)} criticalIssues)
+
+  (field ^:private ^:final ^{:tag (List DiscoveryIssue)} nonCriticalIssues)
+
+  (method ^:static from ^DiscoveryIssueNotifier [^DiscoveryIssue$Severity criticalSeverity
+                                                 ^{:tag (List DiscoveryIssue)} issues]
+    (let [^{:tag (Map Boolean (List DiscoveryIssue))} issuesByCriticality (cast
+                                                                            Map
+                                                                            (.collect
+                                                                              (.sorted
+                                                                                (.stream issues)
+                                                                                (.reversed
+                                                                                  (Comparator/comparing
+                                                                                    (method-ref
+                                                                                      Function
+                                                                                      ^DiscoveryIssue$Severity [DiscoveryIssue]
+                                                                                      DiscoveryIssue/.severity))))
+                                                                              (Collectors/partitioningBy
+                                                                                (lambda Predicate ^boolean [^DiscoveryIssue issue]
+                                                                                  (>=
+                                                                                    (.compareTo
+                                                                                      (.severity
+                                                                                        issue)
+                                                                                      criticalSeverity)
+                                                                                    0)))))
+          ^{:tag (List DiscoveryIssue)} criticalIssues (cast List (.get issuesByCriticality true))
+          ^{:tag (List DiscoveryIssue)} nonCriticalIssues (cast
+                                                            List
+                                                            (.get issuesByCriticality false))]
+      (DiscoveryIssueNotifier. (^:diamond ArrayList. issues) criticalIssues nonCriticalIssues)))
+
+  (constructor ^:private [this ^{:tag (List DiscoveryIssue)} allIssues
+                          ^{:tag (List DiscoveryIssue)} criticalIssues
+                          ^{:tag (List DiscoveryIssue)} nonCriticalIssues]
+    (set! (.-allIssues this) allIssues)
+    (set! (.-criticalIssues this) criticalIssues)
+    (set! (.-nonCriticalIssues this) nonCriticalIssues))
+
+  (method getAllIssues ^{:tag (List DiscoveryIssue)} [this] allIssues)
+
+  (method hasCriticalIssues ^boolean [this]
+    (not (.isEmpty criticalIssues)))
+
+  (method logCriticalIssues ^void [this ^TestEngine testEngine]
+    (.logIssues this testEngine criticalIssues "critical"))
+
+  (method logNonCriticalIssues ^void [this ^TestEngine testEngine]
+    (.logIssues this testEngine nonCriticalIssues "non-critical"))
+
+  (method createExceptionForCriticalIssues ^DiscoveryIssueException [this ^TestEngine testEngine]
+    (when-not (.isEmpty criticalIssues)
+      (let [message (DiscoveryIssueNotifier/formatMessage testEngine criticalIssues "critical")]
+        (DiscoveryIssueException. message))))
+
+  (method ^:private logIssues ^void [this ^TestEngine testEngine
+                                     ^{:tag (List DiscoveryIssue)} issues ^String adjective]
+    (when-not (.isEmpty issues)
+      (let [maxSeverity (.severity (cast DiscoveryIssue (.get issues 0)))]
+        (.accept (DiscoveryIssueNotifier/logger maxSeverity)
+                 (lambda Supplier ^String []
+                   (DiscoveryIssueNotifier/formatMessage testEngine issues adjective))))))
+
+  (method ^:private ^:static logger ^{:tag (Consumer (Supplier String))} [^DiscoveryIssue$Severity severity]
+    (switch severity
+      INFO (method-ref Consumer [Supplier] logger Logger/.info)
+      WARNING (method-ref Consumer [Supplier] logger Logger/.warn)
+      ERROR (method-ref Consumer [Supplier] logger Logger/.error)
+      (throw (IllegalArgumentException. (java-str "Unknown severity: " severity)))))
+
+  (method ^:private ^:static formatMessage ^String [^TestEngine testEngine
+                                                    ^{:tag (List DiscoveryIssue)} issues
+                                                    ^String adjective]
+    (Preconditions/notNull testEngine "testEngine must not be null")
+    (Preconditions/notNull issues "issues must not be null")
+    (Preconditions/notEmpty issues "issues must not be empty")
+    (let [engineId (.getId testEngine)
+          message (StringBuilder.)]
+      (.append (.append (.append message "TestEngine with ID '") engineId) "' encountered ")
+      (if (== (.size issues) 1)
+          (.append (.append (.append message "a ") adjective) " issue")
+          (.append (.append (.append (.append message (.size issues)) \space) adjective) " issues"))
+      (.append message " during test discovery:")
+      (loop [^int i 0]
+        (when (< i (.size issues))
+          (let [issue (cast DiscoveryIssue (.get issues i))]
+            (.append (.append (.append (.append (.append
+                                                  (.append message "\n\n(")
+                                                  (unchecked-add-int i 1))
+                                                ") [")
+                                       (.severity issue))
+                              "] ")
+                     (.message issue))
+            (.ifPresent (.source issue)
+                        (lambda Consumer ^void [^TestSource source]
+                          (.append (.append message "\n    Source: ") source)
+                          (cond
+                            (instance? MethodSource source)
+                              (let [methodSource (cast MethodSource source)]
+                                (DiscoveryIssueNotifier/appendIdeCompatibleLink
+                                  message
+                                  (.getClassName methodSource)
+                                  (.getMethodName methodSource)))
+                            (instance? ClassSource source)
+                              (let [classSource (cast ClassSource source)]
+                                (DiscoveryIssueNotifier/appendIdeCompatibleLink
+                                  message
+                                  (.getClassName classSource)
+                                  "<no-method>")))))
+            (.ifPresent (.cause issue)
+                        (lambda Consumer ^void [^Throwable t]
+                          (.append (.append message "\n    Cause: ")
+                                   (ExceptionUtils/readStackTrace t))))
+            (recur (unchecked-inc-int i)))))
+      (.toString message)))
+
+  (method ^:private ^:static appendIdeCompatibleLink ^void [^StringBuilder message ^String className
+                                                            ^String methodName]
+    (.append (.append (.append (.append (.append message "\n            at ") className) ".")
+                      methodName)
+             "(SourceFile:0)")))

@@ -1,0 +1,166 @@
+;; Converted from junit-jupiter-params-5.13.4-sources.jar!org/junit/jupiter/params/provider/MethodArgumentsProvider.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.params.provider)
+
+(import '(java.lang.reflect Method)
+        '(java.util Arrays List Optional)
+        '(java.util.function Function Predicate Supplier)
+        '(java.util.stream Collectors Stream)
+        '(org.junit.jupiter.api Test TestFactory TestTemplate)
+        '(org.junit.jupiter.api.extension ExtensionContext)
+        '(org.junit.jupiter.params.support ParameterDeclarations)
+        '(org.junit.platform.commons.support AnnotationSupport)
+        '(org.junit.platform.commons.util ClassLoaderUtils
+                                          CollectionUtils
+                                          Preconditions
+                                          ReflectionUtils
+                                          StringUtils))
+
+(defclass MethodArgumentsProvider
+  :extends (AnnotationBasedArgumentsProvider MethodSource)
+
+  (field ^:private ^:static ^:final ^{:tag (Predicate Method)} isFactoryMethod
+    (lambda Predicate ^boolean [^Method method]
+      (and (CollectionUtils/isConvertibleToStream (.getReturnType method))
+           (not (MethodArgumentsProvider/isTestMethod method)))))
+
+  (method ^:protected provideArguments ^{:tag (Stream (? extends Arguments))} [this
+                                                                               ^ParameterDeclarations parameters
+                                                                               ^ExtensionContext context
+                                                                               ^MethodSource methodSource]
+    (let [^{:tag (Class ?)} testClass (.getRequiredTestClass context)
+          ^{:tag (Optional Method)} testMethod (.getTestMethod context)
+          testInstance (.orElse (.getTestInstance context) nil)
+          methodNames (.value methodSource)]
+      (.map (.flatMap (.map (.map (.map (Arrays/stream methodNames)
+                                        (lambda Function ^Method [^String factoryMethodName]
+                                          (MethodArgumentsProvider/findFactoryMethod
+                                            testClass
+                                            testMethod
+                                            factoryMethodName)))
+                                  (lambda Function ^Method [^Method factoryMethod]
+                                    (MethodArgumentsProvider/validateFactoryMethod
+                                      factoryMethod
+                                      testInstance)))
+                            (lambda Function [^Method factoryMethod]
+                              (.invoke (.getExecutableInvoker context) factoryMethod testInstance)))
+                      (method-ref Function ^Stream [Object] CollectionUtils/toStream))
+            (method-ref Function ^Arguments [Object] ArgumentsUtils/toArguments))))
+
+  (method ^:private ^:static findFactoryMethod ^Method [^{:tag (Class ?)} testClass
+                                                        ^{:tag (Optional Method)} testMethod
+                                                        ^:mutable ^String factoryMethodName]
+    (let [originalFactoryMethodName factoryMethodName]
+      (if (StringUtils/isBlank factoryMethodName)
+          (do
+            (Preconditions/condition
+              (.isPresent testMethod)
+              "You must specify a method name when using @MethodSource with @ParameterizedClass")
+            (set! factoryMethodName (.getName (cast Method (.get testMethod))))
+            (MethodArgumentsProvider/findFactoryMethodBySimpleName
+              testClass
+              testMethod
+              factoryMethodName))
+          (do
+            (when-not (MethodArgumentsProvider/looksLikeAFullyQualifiedMethodName factoryMethodName)
+              (set! factoryMethodName (java-str (.getName testClass) "#" factoryMethodName)))
+            (let [factoryMethod (MethodArgumentsProvider/findFactoryMethodByFullyQualifiedName
+                                  testClass
+                                  testMethod
+                                  factoryMethodName)]
+              (Preconditions/condition
+                (.test isFactoryMethod factoryMethod)
+                (lambda Supplier ^String []
+                  (String/format
+                    "Could not find valid factory method [%s] for test class [%s] but found the following invalid candidate: %s"
+                    (new Object/1 [originalFactoryMethodName (.getName testClass) factoryMethod]))))
+              factoryMethod)))))
+
+  (method ^:private ^:static looksLikeAFullyQualifiedMethodName ^boolean [^String factoryMethodName]
+    (if (.contains factoryMethodName "#")
+        true
+        (let [indexOfFirstDot (.indexOf factoryMethodName \.)]
+          (if (== indexOfFirstDot -1)
+              false
+              (let [indexOfLastOpeningParenthesis (.lastIndexOf factoryMethodName \()]
+                (if (> indexOfLastOpeningParenthesis 0)
+                    (< indexOfFirstDot indexOfLastOpeningParenthesis)
+                    true))))))
+
+  (method ^:static findFactoryMethodByFullyQualifiedName ^Method [^{:tag (Class ?)} testClass
+                                                                  ^{:tag (Optional Method)} testMethod
+                                                                  ^String fullyQualifiedMethodName]
+    (let [methodParts (ReflectionUtils/parseFullyQualifiedMethodName fullyQualifiedMethodName)
+          className (aget methodParts 0)
+          methodName (aget methodParts 1)
+          methodParameters (aget methodParts 2)
+          classLoader (ClassLoaderUtils/getClassLoader testClass)
+          ^{:tag (Class ?)} clazz (ReflectionUtils/loadRequiredClass className classLoader)
+          factoryMethod (cast Method
+                              (.orElse (ReflectionUtils/findMethod
+                                         clazz
+                                         methodName
+                                         methodParameters)
+                                       nil))]
+      (if (some? factoryMethod)
+          factoryMethod
+          (let [explicitParameterListSpecified (or
+                                                 (StringUtils/isNotBlank methodParameters)
+                                                 (.endsWith fullyQualifiedMethodName "()"))]
+            (Preconditions/condition (not explicitParameterListSpecified)
+                                     (lambda Supplier ^String []
+                                       (String/format
+                                         "Could not find factory method [%s(%s)] in class [%s]"
+                                         (new Object/1 [methodName methodParameters className]))))
+            (MethodArgumentsProvider/findFactoryMethodBySimpleName clazz testMethod methodName)))))
+
+  (method ^:private ^:static findFactoryMethodBySimpleName ^Method [^{:tag (Class ?)} clazz
+                                                                    ^{:tag (Optional Method)} testMethod
+                                                                    ^String factoryMethodName]
+    (let [^{:tag (Predicate Method)} isCandidate (lambda Predicate ^boolean [^Method candidate]
+                                                   (and
+                                                     (.equals
+                                                       factoryMethodName
+                                                       (.getName candidate))
+                                                     (not
+                                                       (.equals candidate (.orElse testMethod nil)))))
+          ^{:tag (List Method)} candidates (ReflectionUtils/findMethods clazz isCandidate)
+          ^{:tag (List Method)} factoryMethods (cast
+                                                 List
+                                                 (.collect
+                                                   (.filter (.stream candidates) isFactoryMethod)
+                                                   (Collectors/toList)))]
+      (Preconditions/notEmpty
+        factoryMethods
+        (lambda Supplier ^String []
+          (if (.isEmpty candidates)
+              (String/format "Could not find factory method [%s] in class [%s]"
+                             (new Object/1 [factoryMethodName (.getName clazz)]))
+              (String/format
+                "Could not find valid factory method [%s] in class [%s] but found the following invalid candidates: %s"
+                (new Object/1 [factoryMethodName (.getName clazz) candidates])))))
+      (Preconditions/condition (== (.size factoryMethods) 1)
+                               (lambda Supplier ^String []
+                                 (String/format
+                                   "%d factory methods named [%s] were found in class [%s]: %s"
+                                   (new Object/1
+                                        [(.size factoryMethods)
+                                         factoryMethodName
+                                         (.getName clazz)
+                                         factoryMethods]))))
+      (cast Method (.get factoryMethods 0))))
+
+  (method ^:private ^:static isTestMethod ^boolean [^Method candidate]
+    (or (or (AnnotationSupport/isAnnotated candidate Test)
+            (AnnotationSupport/isAnnotated candidate TestTemplate))
+        (AnnotationSupport/isAnnotated candidate TestFactory)))
+
+  (method ^:private ^:static validateFactoryMethod ^Method [^Method factoryMethod testInstance]
+    (Preconditions/condition
+      (or (.isInstance (.getDeclaringClass factoryMethod) testInstance)
+          (ReflectionUtils/isStatic factoryMethod))
+      (lambda Supplier ^String []
+        (String/format
+          "Method '%s' must be static: local factory methods must be static unless the PER_CLASS @TestInstance lifecycle mode is used; external factory methods must always be static."
+          (new Object/1 [(.toGenericString factoryMethod)]))))
+    factoryMethod))

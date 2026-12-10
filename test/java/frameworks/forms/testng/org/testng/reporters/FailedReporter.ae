@@ -1,0 +1,155 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/reporters/FailedReporter.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.reporters)
+
+(import '(java.util Arrays Collections List Map Map$Entry Set)
+        '(org.testng IReporter
+                     ISuite
+                     ISuiteResult
+                     ITestClass
+                     ITestContext
+                     ITestNGMethod
+                     ITestResult
+                     TestListenerAdapter)
+        '(org.testng.collections Lists Maps Sets)
+        '(org.testng.internal MethodHelper Systematiser Utils)
+        '(org.testng.xml XmlClass XmlInclude XmlSuite XmlTest))
+
+(defclass ^:public FailedReporter
+  :extends TestListenerAdapter
+  :implements [IReporter]
+
+  (field ^:public ^:static ^:final ^String TESTNG_FAILED_XML "testng-failed.xml")
+
+  (field ^:private ^XmlSuite m_xmlSuite)
+
+  (constructor ^:public [this])
+
+  (constructor ^:public [this ^XmlSuite xmlSuite]
+    (set! m_xmlSuite xmlSuite))
+
+  (method ^:public generateReport ^void [this ^{:tag (List XmlSuite)} xmlSuites
+                                         ^{:tag (List ISuite)} suites ^String outputDirectory]
+    (for-each [^ISuite suite suites]
+      (.generateFailureSuite this (.getXmlSuite suite) suite outputDirectory)))
+
+  (method ^:protected generateFailureSuite ^void [this ^XmlSuite xmlSuite ^ISuite suite
+                                                  ^String outputDir]
+    (let [failedSuite (.shallowCopy xmlSuite)]
+      (.setName failedSuite (java-str "Failed suite [" (.getName xmlSuite) "]"))
+      (set! m_xmlSuite failedSuite)
+      (let [^{:tag (Map String ISuiteResult)} results (.getResults suite)]
+        (for-each [^{:tag (Map$Entry String ISuiteResult)} entry (.entrySet results)]
+          (let [suiteResult (cast ISuiteResult (.getValue entry))
+                testContext (.getTestContext suiteResult)]
+            (.generateXmlTest this
+                              (.getCurrentXmlTest testContext)
+                              testContext
+                              (.getAllResults (.getFailedTests testContext))
+                              (.getAllResults (.getSkippedTests testContext)))))
+        (when (and (some? (.getTests failedSuite)) (> (.size (.getTests failedSuite)) 0))
+          (Utils/writeUtf8File outputDir TESTNG_FAILED_XML (.toXml failedSuite))
+          (Utils/writeUtf8File (.getOutputDirectory suite) TESTNG_FAILED_XML (.toXml failedSuite))))))
+
+  (method ^:private generateXmlTest ^void [this ^XmlTest xmlTest ^ITestContext context
+                                           ^{:tag (Set ITestResult)} failedTests
+                                           ^{:tag (Set ITestResult)} skippedTests]
+    (when (or (> (.size skippedTests) 0) (> (.size failedTests) 0))
+      (let [^{:tag (Set ITestNGMethod)} methodsToReRun (Sets/newHashSet)
+            ^{:tag (Set ITestResult)} allTests (Sets/newHashSet)]
+        (.addAll allTests failedTests)
+        (.addAll allTests skippedTests)
+        (for-each [^ITestResult failedTest allTests]
+          (let [current (.getMethod failedTest)]
+            (when-not (not (.isTest current))
+              (.add methodsToReRun current)
+              (let [^{:tag (List ITestNGMethod)} methodsDependedUpon
+                      (MethodHelper/getMethodsDependedUpon
+                        current
+                        (.getAllTestMethods context)
+                        (Systematiser/getComparator))]
+                (for-each [^ITestNGMethod m methodsDependedUpon]
+                  (when (.isTest m) (.add methodsToReRun m)))))))
+        (let [^{:tag (List ITestNGMethod)} result (Lists/newArrayList)
+              ^{:tag (Set ITestNGMethod)} relevantConfigs (Sets/newHashSet)]
+          (for-each [^ITestNGMethod m (.getAllTestMethods context)]
+            (when (.contains methodsToReRun m)
+              (.add result m)
+              (FailedReporter/getAllApplicableConfigs relevantConfigs (.getTestClass m))))
+          (.addAll result relevantConfigs)
+          (.createXmlTest this context result xmlTest)))))
+
+  (method ^:private ^:static getAllApplicableConfigs ^void [^{:tag (Set ITestNGMethod)} configs
+                                                            ^ITestClass iTestClass]
+    (.addAll configs (Arrays/asList (.getBeforeSuiteMethods iTestClass)))
+    (.addAll configs (Arrays/asList (.getAfterSuiteMethods iTestClass)))
+    (.addAll configs (Arrays/asList (.getBeforeTestConfigurationMethods iTestClass)))
+    (.addAll configs (Arrays/asList (.getAfterTestConfigurationMethods iTestClass)))
+    (.addAll configs (Arrays/asList (.getBeforeTestMethods iTestClass)))
+    (.addAll configs (Arrays/asList (.getAfterTestMethods iTestClass)))
+    (.addAll configs (Arrays/asList (.getBeforeClassMethods iTestClass)))
+    (.addAll configs (Arrays/asList (.getAfterClassMethods iTestClass))))
+
+  (method ^:private createXmlTest ^void [this ^ITestContext context
+                                         ^{:tag (List ITestNGMethod)} methods ^XmlTest srcXmlTest]
+    (let [xmlTest (XmlTest. m_xmlSuite)]
+      (.setName xmlTest (java-str (.getName context) "(failed)"))
+      (.setScript xmlTest (.getScript srcXmlTest))
+      (.setIncludedGroups xmlTest (.getIncludedGroups srcXmlTest))
+      (.setExcludedGroups xmlTest (.getExcludedGroups srcXmlTest))
+      (.setParallel xmlTest (.getParallel srcXmlTest))
+      (.setParameters xmlTest (.getLocalParameters srcXmlTest))
+      (.setJUnit xmlTest (.isJUnit srcXmlTest))
+      (let [^{:tag (List XmlClass)} xmlClasses (.createXmlClasses this methods srcXmlTest)]
+        (.setXmlClasses xmlTest xmlClasses))))
+
+  (method ^:private createXmlClasses ^{:tag (List XmlClass)} [this
+                                                              ^{:tag (List ITestNGMethod)} methods
+                                                              ^XmlTest srcXmlTest]
+    (let [^{:tag (List XmlClass)} result (Lists/newArrayList)
+          ^{:tag (Map Class (Set ITestNGMethod))} methodsMap (Maps/newHashMap)]
+      (for-each [^ITestNGMethod m methods]
+        (let [instances (.getInstance m)
+              ^Class clazz (if (nil? instances) (.getRealClass m) (.getClass instances))
+              ^:mutable ^{:tag (Set ITestNGMethod)} methodList (cast Set (.get methodsMap clazz))]
+          (when (nil? methodList)
+            (set! methodList (Sets/newHashSet))
+            (.put methodsMap clazz methodList))
+          (.add methodList m)))
+      (let [^{:tag (Map String (Map String String))} classParameters (Maps/newHashMap)]
+        (for-each [^XmlClass c (.getClasses srcXmlTest)]
+          (.put classParameters (.getName c) (.getLocalParameters c)))
+        (let [^:mutable ^int index 0]
+          (for-each [^{:tag (Map$Entry Class (Set ITestNGMethod))} entry (.entrySet methodsMap)]
+            (let [clazz (cast Class (.getKey entry))
+                  ^{:tag (Set ITestNGMethod)} methodList (cast Set (.getValue entry))
+                  xmlClass (XmlClass. (.getName clazz)
+                                      (let [old-1 index]
+                                        (set! index (unchecked-inc-int index))
+                                        old-1)
+                                      false)
+                  ^{:tag (List XmlInclude)} methodNames (Lists/newArrayList (.size methodList))
+                  ^:mutable ^int ind 0]
+              (for-each [^ITestNGMethod m methodList]
+                (let [methodName (XmlInclude. (.getName (.getConstructorOrMethod m))
+                                              (.getFailedInvocationNumbers m)
+                                              (let [old-2 ind]
+                                                (set! ind (unchecked-inc-int ind))
+                                                old-2))]
+                  (.setParameters methodName
+                                  (FailedReporter/findMethodLocalParameters srcXmlTest m))
+                  (.add methodNames methodName)))
+              (.setIncludedMethods xmlClass methodNames)
+              (.setParameters xmlClass (cast Map (.get classParameters (.getName xmlClass))))
+              (.add result xmlClass)))
+          result))))
+
+  (method ^:private ^:static findMethodLocalParameters ^{:tag (Map String String)} [^XmlTest srcXmlTest
+                                                                                    ^ITestNGMethod method]
+    (let [clazz (.getRealClass method)]
+      (for-each [^XmlClass c (.getClasses srcXmlTest)]
+        (when (identical? clazz (.getSupportClass c))
+          (for-each [^XmlInclude xmlInclude (.getIncludedMethods c)]
+            (when (.equals (.getName xmlInclude) (.getMethodName method))
+              (return (.getLocalParameters xmlInclude))))))
+      (Collections/emptyMap))))

@@ -1,0 +1,236 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/xml/LaunchSuite.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.xml)
+
+(import '(java.io File FileOutputStream IOException OutputStreamWriter)
+        '(java.nio.charset Charset)
+        '(java.util Collection List Map Map$Entry Properties)
+        '(org.testng.collections Lists)
+        '(org.testng.internal Utils)
+        '(org.testng.log4testng Logger)
+        '(org.testng.reporters XMLStringBuffer))
+
+(defclass ^:public ^:abstract LaunchSuite
+  (field ^:private ^:static ^:final ^Logger LOGGER (Logger/getLogger LaunchSuite))
+
+  (field ^:protected ^boolean m_temporary)
+
+  (constructor ^:protected [this ^boolean isTemp]
+    (set! m_temporary isTemp))
+
+  (method ^:public isTemporary ^boolean [this] m_temporary)
+
+  (method ^:public ^:abstract save ^File [this ^File directory])
+
+  (method ^:public ^:abstract getSuiteBuffer ^XMLStringBuffer [this])
+
+  (defclass ^:public ^:static ExistingSuite
+    :extends LaunchSuite
+
+    (field ^:private ^File m_suitePath)
+
+    (constructor ^:public [this ^File path]
+      (super. false)
+      (set! m_suitePath path))
+
+    (method ^:public getSuiteBuffer ^XMLStringBuffer [this]
+      (throw (UnsupportedOperationException. "Not implemented yet")))
+
+    (method ^:public save ^File [this ^File directory] m_suitePath))
+
+  (defclass ^:private ^:abstract ^:static CustomizedSuite
+    :extends LaunchSuite
+
+    (field ^:protected ^String m_projectName)
+
+    (field ^:protected ^String m_suiteName)
+
+    (field ^:protected ^{:tag (Map String String)} m_parameters)
+
+    (field ^:private ^XMLStringBuffer m_suiteBuffer)
+
+    (constructor ^:private [this ^:final ^String projectName ^:final ^String className
+                            ^:final ^{:tag (Map String String)} parameters
+                            ^:final ^String annotationType]
+      (super. true)
+      (set! m_projectName projectName)
+      (set! m_suiteName className)
+      (set! m_parameters parameters))
+
+    (method ^:protected createContentBuffer ^XMLStringBuffer [this]
+      (let [suiteBuffer (XMLStringBuffer.)]
+        (.setDocType suiteBuffer
+                     (java-str (java-str "suite SYSTEM \"" Parser/HTTPS_TESTNG_DTD_URL) "\""))
+        (let [attrs (Properties.)]
+          (.setProperty attrs "parallel" (.toString XmlSuite$ParallelMode/NONE))
+          (.setProperty attrs "name" m_suiteName)
+          (.push suiteBuffer "suite" attrs)
+          (when (some? m_parameters)
+            (for-each [^{:tag (Map$Entry String String)} entry (.entrySet m_parameters)]
+              (let [paramAttrs (Properties.)]
+                (.setProperty paramAttrs "name" (cast String (.getKey entry)))
+                (.setProperty paramAttrs "value" (cast String (.getValue entry)))
+                (.push suiteBuffer "parameter" paramAttrs)
+                (.pop suiteBuffer "parameter"))))
+          (.initContentBuffer this suiteBuffer)
+          (.pop suiteBuffer "suite")
+          suiteBuffer)))
+
+    (method ^:public getSuiteBuffer ^XMLStringBuffer [this]
+      (when (nil? m_suiteBuffer) (set! m_suiteBuffer (.createContentBuffer this)))
+      m_suiteBuffer)
+
+    (method ^:protected ^:abstract initContentBuffer ^void [this ^XMLStringBuffer suiteBuffer])
+
+    (method ^:public save ^File [this ^File directory]
+      (let [^:final suiteFile (File. directory "temp-testng-customsuite.xml")]
+        (.saveSuiteContent this suiteFile (.getSuiteBuffer this))
+        suiteFile))
+
+    (method ^:protected saveSuiteContent ^void [this ^:final ^File file
+                                                ^:final ^XMLStringBuffer content]
+      (try
+        (with-resources [^:final fw (OutputStreamWriter.
+                                      (FileOutputStream. file)
+                                      (Charset/forName "UTF-8"))]
+          (.write fw (.toString (.getStringBuffer content))))
+        (catch IOException ioe (.error LOGGER "IO Exception" ioe)))))
+
+  (defclass ^:static MethodsSuite
+    :extends CustomizedSuite
+
+    (field ^:protected ^{:tag (Collection String)} m_methodNames)
+
+    (field ^:protected ^String m_className)
+
+    (field ^:protected ^int m_logLevel)
+
+    (constructor [this ^:final ^String projectName ^:final ^String className
+                  ^:final ^{:tag (Collection String)} methodNames
+                  ^:final ^{:tag (Map String String)} parameters ^:final ^String annotationType
+                  ^:final ^int logLevel]
+      (super. projectName className parameters annotationType)
+      (set! m_className className)
+      (set! m_methodNames methodNames)
+      (set! m_logLevel logLevel))
+
+    (method ^:protected initContentBuffer ^void [this ^XMLStringBuffer suiteBuffer]
+      (let [testAttrs (Properties.)]
+        (.setProperty testAttrs "name" m_className)
+        (.setProperty testAttrs "verbose" (String/valueOf m_logLevel))
+        (.push suiteBuffer "test" testAttrs)
+        (.push suiteBuffer "classes")
+        (let [classAttrs (Properties.)]
+          (.setProperty classAttrs "name" m_className)
+          (if (and (some? m_methodNames) (> (.size m_methodNames) 0))
+              (do
+                (.push suiteBuffer "class" classAttrs)
+                (.push suiteBuffer "methods")
+                (for-each [methodName m_methodNames]
+                  (let [methodAttrs (Properties.)]
+                    (.setProperty methodAttrs "name" (cast String methodName))
+                    (.addEmptyElement suiteBuffer "include" methodAttrs)))
+                (.pop suiteBuffer "methods")
+                (.pop suiteBuffer "class"))
+              (.addEmptyElement suiteBuffer "class" classAttrs))
+          (.pop suiteBuffer "classes")
+          (.pop suiteBuffer "test")))))
+
+  (defclass ^:static ClassesAndMethodsSuite
+    :extends CustomizedSuite
+
+    (field ^:protected ^{:tag (Map String (Collection String))} m_classes)
+
+    (field ^:protected ^int m_logLevel)
+
+    (constructor [this ^:final ^String projectName
+                  ^:final ^{:tag (Map String (Collection String))} classes
+                  ^:final ^{:tag (Map String String)} parameters ^:final ^String annotationType
+                  ^:final ^int logLevel]
+      (super. projectName "Custom suite" parameters annotationType)
+      (set! m_classes classes)
+      (set! m_logLevel logLevel))
+
+    (method ^:protected initContentBuffer ^void [this ^XMLStringBuffer suiteBuffer]
+      (let [testAttrs (Properties.)]
+        (.setProperty testAttrs "name" (.-m_projectName this))
+        (.setProperty testAttrs "verbose" (String/valueOf m_logLevel))
+        (.push suiteBuffer "test" testAttrs)
+        (.push suiteBuffer "classes")
+        (for-each [^{:tag (Map$Entry String (Collection String))} entry (.entrySet m_classes)]
+          (let [classAttrs (Properties.)]
+            (.setProperty classAttrs "name" (cast String (.getKey entry)))
+            (let [^{:tag (Collection String)} methodNames (.sanitize
+                                                            this
+                                                            (cast Collection (.getValue entry)))]
+              (if (and (some? methodNames) (> (.size methodNames) 0))
+                  (do
+                    (.push suiteBuffer "class" classAttrs)
+                    (.push suiteBuffer "methods")
+                    (for-each [^String methodName methodNames]
+                      (let [methodAttrs (Properties.)]
+                        (.setProperty methodAttrs "name" methodName)
+                        (.addEmptyElement suiteBuffer "include" methodAttrs)))
+                    (.pop suiteBuffer "methods")
+                    (.pop suiteBuffer "class"))
+                  (.addEmptyElement suiteBuffer "class" classAttrs)))))
+        (.pop suiteBuffer "classes")
+        (.pop suiteBuffer "test")))
+
+    (method ^:private sanitize ^{:tag (Collection String)} [this ^{:tag (Collection String)} source]
+      (when (some? source)
+        (let [^{:tag (List String)} result (Lists/newArrayList)]
+          (for-each [^String name source] (when (Utils/isStringNotBlank name) (.add result name)))
+          result))))
+
+  (defclass ^:static ClassListSuite
+    :extends CustomizedSuite
+
+    (field ^:protected ^{:tag (Collection String)} m_packageNames)
+
+    (field ^:protected ^{:tag (Collection String)} m_classNames)
+
+    (field ^:protected ^{:tag (Collection String)} m_groupNames)
+
+    (field ^:protected ^int m_logLevel)
+
+    (constructor [this ^:final ^String projectName ^:final ^{:tag (Collection String)} packageNames
+                  ^:final ^{:tag (Collection String)} classNames
+                  ^:final ^{:tag (Collection String)} groupNames
+                  ^:final ^{:tag (Map String String)} parameters ^:final ^String annotationType
+                  ^:final ^int logLevel]
+      (super. projectName "Custom suite" parameters annotationType)
+      (set! m_packageNames packageNames)
+      (set! m_classNames classNames)
+      (set! m_groupNames groupNames)
+      (set! m_logLevel logLevel))
+
+    (method ^:protected initContentBuffer ^void [this ^XMLStringBuffer suiteBuffer]
+      (let [testAttrs (Properties.)]
+        (.setProperty testAttrs "name" (.-m_projectName this))
+        (.setProperty testAttrs "verbose" (String/valueOf m_logLevel))
+        (.push suiteBuffer "test" testAttrs)
+        (when (some? m_groupNames)
+          (.push suiteBuffer "groups")
+          (.push suiteBuffer "run")
+          (for-each [^String groupName m_groupNames]
+            (let [includeAttrs (Properties.)]
+              (.setProperty includeAttrs "name" groupName)
+              (.addEmptyElement suiteBuffer "include" includeAttrs)))
+          (.pop suiteBuffer "run")
+          (.pop suiteBuffer "groups"))
+        (when (and (some? m_packageNames) (> (.size m_packageNames) 0))
+          (.push suiteBuffer "packages")
+          (for-each [^String packageName m_packageNames]
+            (let [packageAttrs (Properties.)]
+              (.setProperty packageAttrs "name" packageName)
+              (.addEmptyElement suiteBuffer "package" packageAttrs)))
+          (.pop suiteBuffer "packages"))
+        (when (and (some? m_classNames) (> (.size m_classNames) 0))
+          (.push suiteBuffer "classes")
+          (for-each [^String className m_classNames]
+            (let [classAttrs (Properties.)]
+              (.setProperty classAttrs "name" className)
+              (.addEmptyElement suiteBuffer "class" classAttrs)))
+          (.pop suiteBuffer "classes"))
+        (.pop suiteBuffer "test")))))

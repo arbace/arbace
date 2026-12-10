@@ -1,0 +1,118 @@
+;; Converted from junit-jupiter-engine-5.13.4-sources.jar!org/junit/jupiter/engine/descriptor/TemplateExecutor.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.engine.descriptor)
+
+(import '(java.util List Optional)
+        '(java.util.concurrent.atomic AtomicInteger)
+        '(java.util.function Consumer Predicate Supplier)
+        '(java.util.stream Collectors Stream)
+        '(org.junit.jupiter.api.extension Extension
+                                          ExtensionContext
+                                          TemplateInvocationValidationException)
+        '(org.junit.jupiter.engine.execution JupiterEngineExecutionContext)
+        '(org.junit.jupiter.engine.extension ExtensionRegistry)
+        '(org.junit.platform.commons.util ExceptionUtils Preconditions)
+        '(org.junit.platform.engine TestDescriptor UniqueId)
+        '(org.junit.platform.engine.support.hierarchical Node$DynamicTestExecutor))
+
+(defclass ^:abstract TemplateExecutor
+  :type-params [(P extends Extension) C]
+
+  (field ^:private ^:final ^TestDescriptor parent)
+
+  (field ^:private ^:final ^{:tag (Class P)} providerType)
+
+  (field ^:private ^:final ^DynamicDescendantFilter dynamicDescendantFilter)
+
+  (constructor :type-params [(T extends TestDescriptor Filterable)] [this ^T parent
+                                                                     ^{:tag (Class P)} providerType]
+    (set! (.-parent this) parent)
+    (set! (.-providerType this) providerType)
+    (set! (.-dynamicDescendantFilter this) (.getDynamicDescendantFilter (cast Filterable parent))))
+
+  (method execute ^void [this ^JupiterEngineExecutionContext context
+                         ^Node$DynamicTestExecutor dynamicTestExecutor]
+    (let [extensionContext (.getExtensionContext context)
+          ^{:tag (List P)} providers (.validateProviders
+                                       this
+                                       extensionContext
+                                       (.getExtensionRegistry context))
+          invocationIndex (AtomicInteger.)]
+      (for-each [^P provider providers]
+        (.executeForProvider this provider invocationIndex dynamicTestExecutor extensionContext))))
+
+  (method ^:private executeForProvider ^void [this ^P provider ^AtomicInteger invocationIndex
+                                              ^Node$DynamicTestExecutor dynamicTestExecutor
+                                              ^ExtensionContext extensionContext]
+    (let [initialValue (.get invocationIndex)
+          ^{:tag (Stream (? extends C))} stream (.provideContexts this provider extensionContext)]
+      (try
+        (.forEach stream
+                  (lambda Consumer ^void [invocationContext]
+                    (.ifPresent (.createInvocationTestDescriptor
+                                  this
+                                  invocationContext
+                                  (.incrementAndGet invocationIndex))
+                                (lambda Consumer ^void [^TestDescriptor testDescriptor]
+                                  (.execute this dynamicTestExecutor testDescriptor)))))
+        (catch Throwable t
+          (try (.close stream) (catch TemplateInvocationValidationException ignore))
+          (throw (ExceptionUtils/throwAsUncheckedException t)))
+        (finally (.close stream)))
+      (Preconditions/condition
+        (or (not (== (.get invocationIndex) initialValue))
+            (.mayReturnZeroContexts this provider extensionContext))
+        (.getZeroContextsProvidedErrorMessage this provider))))
+
+  (method ^:private validateProviders ^{:tag (List P)} [this ^ExtensionContext extensionContext
+                                                        ^ExtensionRegistry extensionRegistry]
+    (let [^{:tag (List P)} providers (cast List
+                                           (.collect
+                                             (.filter
+                                               (.stream extensionRegistry providerType)
+                                               (lambda Predicate ^boolean [^Extension provider]
+                                                 (.supports this provider extensionContext)))
+                                             (Collectors/toList)))]
+      (cast List
+            (Preconditions/notEmpty providers
+                                    (method-ref
+                                      Supplier
+                                      ^String []
+                                      this
+                                      TemplateExecutor/.getNoRegisteredProviderErrorMessage)))))
+
+  (method ^:private createInvocationTestDescriptor ^{:tag (Optional TestDescriptor)} [this
+                                                                                      ^C invocationContext
+                                                                                      ^int index]
+    (let [invocationUniqueId (.createInvocationUniqueId this (.getUniqueId parent) index)]
+      (if (.test (.-dynamicDescendantFilter this)
+                 invocationUniqueId
+                 (unchecked-subtract-int index 1))
+          (Optional/of (.createInvocationTestDescriptor
+                         this
+                         invocationUniqueId
+                         invocationContext
+                         index))
+          (Optional/empty))))
+
+  (method ^:private execute ^void [this ^Node$DynamicTestExecutor dynamicTestExecutor
+                                   ^TestDescriptor testDescriptor]
+    (.setParent testDescriptor parent)
+    (.execute dynamicTestExecutor testDescriptor))
+
+  (method ^:abstract supports ^boolean [this ^P provider ^ExtensionContext extensionContext])
+
+  (method ^:protected ^:abstract getNoRegisteredProviderErrorMessage ^String [this])
+
+  (method ^:abstract provideContexts ^{:tag (Stream (? extends C))} [this ^P provider
+                                                                     ^ExtensionContext extensionContext])
+
+  (method ^:abstract mayReturnZeroContexts ^boolean [this ^P provider
+                                                     ^ExtensionContext extensionContext])
+
+  (method ^:protected ^:abstract getZeroContextsProvidedErrorMessage ^String [this ^P provider])
+
+  (method ^:abstract createInvocationUniqueId ^UniqueId [this ^UniqueId parentUniqueId ^int index])
+
+  (method ^:abstract createInvocationTestDescriptor ^TestDescriptor [this ^UniqueId uniqueId
+                                                                     ^C invocationContext ^int index]))

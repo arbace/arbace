@@ -1,0 +1,123 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/MethodRunner.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.util Iterator List)
+        '(java.util.concurrent.atomic AtomicInteger)
+        '(org.testng ITestContext ITestResult)
+        '(org.testng.collections CollectionUtils Lists))
+
+(defclass MethodRunner
+  :implements [IMethodRunner]
+
+  (method ^:public runInSequence ^{:tag (List ITestResult)} [this ^TestMethodArguments arguments
+                                                             ^ITestInvoker testInvoker
+                                                             ^ITestContext context
+                                                             ^AtomicInteger invocationCount
+                                                             ^:mutable ^ITestInvoker$FailureContext failure
+                                                             ^{:tag (Iterator Object/1)} allParamValues
+                                                             ^boolean skipFailedInvocationCounts]
+    (let [^{:tag (List ITestResult)} result (Lists/newArrayList)
+          ^:mutable ^int parametersIndex 0
+          ^{:tag (Iterable Object/1)} allParameterValues (CollectionUtils/asIterable allParamValues)]
+      (for-each [^Object/1 next allParameterValues]
+        (if (nil? next)
+            (set! parametersIndex (unchecked-inc-int parametersIndex))
+            (let [parameterValues (Parameters/injectParameters
+                                    next
+                                    (.getMethod
+                                      (.getConstructorOrMethod (.getTestMethod arguments)))
+                                    context)
+                  ^{:tag (List ITestResult)} tmpResults (Lists/newArrayList)
+                  ^:mutable ^int tmpResultsIndex -1
+                  tmArguments (.build (.withParametersIndex
+                                        (.withParameterValues
+                                          (.usingArguments (TestMethodArguments$Builder.) arguments)
+                                          parameterValues)
+                                        parametersIndex))]
+              (try
+                (let [tmpResult (.invokeTestMethod
+                                  testInvoker
+                                  tmArguments
+                                  (.getXmlSuite (.getSuite context))
+                                  failure)]
+                  (.add tmpResults tmpResult)
+                  (set! tmpResultsIndex (unchecked-inc-int tmpResultsIndex)))
+                (finally
+                  (let [^:mutable lastSucces false]
+                    (when (>= tmpResultsIndex 0)
+                      (set! lastSucces
+                            (== (.getStatus (cast ITestResult (.get tmpResults tmpResultsIndex)))
+                                ITestResult/SUCCESS)))
+                    (if (or (.isEmpty (.-instances failure)) lastSucces)
+                        (.addAll result tmpResults)
+                        (let [^{:tag (List ITestResult)} retryResults (Lists/newArrayList)]
+                          (set! failure
+                                (.retryFailed testInvoker
+                                              tmArguments
+                                              retryResults
+                                              (.-count failure)
+                                              context))
+                          (.addAll result retryResults)))
+                    (when (and (> (.-count failure) 0)
+                               (or skipFailedInvocationCounts
+                                   (.skipFailedInvocations (.getTestMethod tmArguments))))
+                      (while (> (.getAndDecrement invocationCount) 0)
+                        (let [r (.registerSkippedTestResult
+                                  testInvoker
+                                  (.getTestMethod tmArguments)
+                                  (System/currentTimeMillis)
+                                  nil)]
+                          (.add result r)
+                          (let [invokedMethod (InvokedMethod.
+                                                (.getInstance r)
+                                                (.getTestMethod tmArguments)
+                                                (System/currentTimeMillis)
+                                                r)]
+                            (.invokeListenersForSkippedTestResult testInvoker r invokedMethod))))))))
+              (set! parametersIndex (unchecked-inc-int parametersIndex)))))
+      result))
+
+  (method ^:public runInParallel ^{:tag (List ITestResult)} [this ^TestMethodArguments arguments
+                                                             ^ITestInvoker testInvoker
+                                                             ^ITestContext context
+                                                             ^AtomicInteger invocationCount
+                                                             ^ITestInvoker$FailureContext failure
+                                                             ^{:tag (Iterator Object/1)} allParamValues
+                                                             ^boolean skipFailedInvocationCounts]
+    (let [suite (.getXmlSuite (.getSuite context))
+          ^{:tag (List ITestResult)} result (Lists/newArrayList)
+          ^{:tag (List TestMethodWithDataProviderMethodWorker)} workers (Lists/newArrayList)
+          ^:mutable ^int parametersIndex 0
+          ^{:tag (Iterable Object/1)} allParameterValues (CollectionUtils/asIterable allParamValues)]
+      (for-each [^Object/1 next allParameterValues]
+        (if (nil? next)
+            (set! parametersIndex (unchecked-add-int parametersIndex 1))
+            (let [parameterValues (Parameters/injectParameters
+                                    next
+                                    (.getMethod
+                                      (.getConstructorOrMethod (.getTestMethod arguments)))
+                                    context)
+                  w (TestMethodWithDataProviderMethodWorker.
+                      testInvoker
+                      (.getTestMethod arguments)
+                      parametersIndex
+                      parameterValues
+                      (.getInstance arguments)
+                      (.getParameters arguments)
+                      (.getTestClass arguments)
+                      (.getBeforeMethods arguments)
+                      (.getAfterMethods arguments)
+                      (.getGroupMethods arguments)
+                      context
+                      skipFailedInvocationCounts
+                      (.get invocationCount)
+                      (.-count failure)
+                      (.getNotifier testInvoker))]
+              (.add workers w)
+              (set! parametersIndex (unchecked-add-int parametersIndex 1)))))
+      (let [^{:tag (PoolService (List ITestResult))} ps (^:diamond PoolService.
+                                                          (.getDataProviderThreadCount suite))
+            ^{:tag (List (List ITestResult))} r (.submitTasksAndWait ps workers)]
+        (for-each [^{:tag (List ITestResult)} l2 r] (.addAll result l2))
+        result))))

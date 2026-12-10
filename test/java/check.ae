@@ -270,6 +270,28 @@
   documented behaviour), the main class of a framework action (`@run testng C` runs it with the arguments testng C)."
   "org.arbace.jtreg.Runner")
 
+(defn vendored-frameworks?
+  "JB6 (\"As built: JB6 (light)\"): JAVA_CHECK_FRAMEWORKS=vendored, the framework actions run on TestNG 7.3.0 and JUnit
+  5.13.4 themselves (test/java/frameworks/), each by its runner of test/java/frameworks/runner (runner-of); unset or own,
+  on the clean-room runner, the plans unchanged."
+  []
+  (= "vendored" (System/getenv "JAVA_CHECK_FRAMEWORKS")))
+
+(def framework-worlds
+  "JB6: a framework action's kind and the vendored world it runs on (test/java/frameworks/frameworks.edn's :id)."
+  {"testng" "testng" "junit" "junit5"})
+
+(def vendored-runners
+  "JB6: a framework action's kind and its vendored runner, a class a world (a JUnit test's source set holds no TestNG)."
+  {"testng" "org.arbace.jtreg.TestNGMain" "junit" "org.arbace.jtreg.JUnitMain"})
+
+(defn runner-of
+  "The main class of a framework action of KIND (testng, junit), run with the arguments KIND C."
+  [kind]
+  (if (vendored-frameworks?) (vendored-runners kind) framework-runner))
+
+(def runner-classes (conj (set (vals vendored-runners)) framework-runner))
+
 (defn categorize
   "A description's category (the survey's §3.1, the first that fits), its actions and its :base (JCS330 (a),
   JCS331 (a)): the category the description would have without its @library tags and with its @run testng and
@@ -348,12 +370,15 @@
           (distinct (cons (str "compile\t" main-file)
                           (for [c compiles fl (:files c)] (str "compile\t" fl))))
           (for [a acts :when (= :build (:tag a)) c (:classes a)] (str "build\t" c))
-          (when (some #(#{"testng" "junit"} (:kind %)) runs) [(str "build\t" framework-runner)])
+          (distinct (for [ru runs :when (#{"testng" "junit"} (:kind ru))] (str "build\t" (runner-of (:kind ru)))))
+          ;; JB6: the vendored worlds the framework actions run on (JAVA_CHECK_FRAMEWORKS=vendored): bin/java-check gives
+          ;; their jars to the JDK's javac and java, their sources to the reads and their forms to the interpreter
+          (when (vendored-frameworks?) (distinct (for [ru runs :let [w (framework-worlds (:kind ru))] :when w] (str "fwlib\t" w))))
           (for [ru runs
                 :let [cls (str/replace (or (:class ru) base) "${test.main.class}" base)
                       fw (#{"testng" "junit"} (:kind ru))]]
             (str "run\t" (or (some #(second (re-matches #"timeout=(\d+)" %)) (:modes ru)) "120") "\t"
-                 (if fw (str framework-runner "\t" fw "\t" cls) cls) "\t" (str/join "\t" (:args ru))))
+                 (if fw (str (runner-of fw) "\t" fw "\t" cls) cls) "\t" (str/join "\t" (:args ru))))
           ;; JCS335 (a): the system properties of run I (its -D options; the library and framework corpora's), given
           ;; to java and to run.ae before the class on both sides
           (for [[i ru] (map-indexed vector runs) :let [ps (run-props (:opts ru))] :when (seq ps)]
@@ -414,10 +439,40 @@
       (seq mods) (conj ["modules" (str/replace mods #"\s+" " ")])
       (seq libs) (into (for [l (str/split libs #"\s+") :when (seq l)] ["library" (rel l)])))))
 
+(defn- framework-root
+  "jtreg's TestNG.dirs and JUnit.dirs (JB6, DECISION 642-3 (a)): [framework package-root] of test file F when it lies
+  under one of the directories the nearest TEST.properties at or above its directory that has the key names (relative
+  to that file's directory: java/time/tck's `JUnit.dirs = ..`, the package root java/time of tck.java.time.format), the
+  framework testng or junit, TestNG.dirs first; else nil."
+  [^File f]
+  (let [fp (.getCanonicalPath f)]
+    (some (fn [[k fw]]
+            (when-let [[v ^File pdir] (dir-property (.getParentFile f) k)]
+              (some (fn [r] (let [rd (.getCanonicalFile (io/file pdir ^String r))]
+                              (when (str/starts-with? fp (str (.getPath rd) "/")) [fw rd])))
+                    (remove str/blank? (str/split v #"\s+")))))
+          [["TestNG.dirs" "testng"] ["JUnit.dirs" "junit"]])))
+
+(defn with-framework-root
+  "JB6, DECISION 642-3 (a): a description of a test file F in a TestNG or JUnit directory (framework-root) that has
+  no action is a framework test, as jtreg makes it: its default action `@run testng|junit C` (C the file's class,
+  qualified by its package at rename, as a main action's), and its package root on the source path (a @library of
+  the suite root's, as with-dir-defaults' lib.dirs). A description with an action keeps them (jtreg's default action
+  is for a description without one), and a file under no such directory is as it was."
+  [desc ^File f]
+  (let [[fw ^File root] (framework-root f)
+        sroot (when root (suite-root (.getParentFile f)))]
+    (if (and root sroot (not-any? #(#{"run" "compile" "build" "clean" "ignore"} (first %)) desc))
+      (conj (vec desc)
+            ["run" (str fw " " (str/replace (.getName f) #"\.java$" ""))]
+            ["library" (str "/" (.relativize (.toPath (.getCanonicalFile sroot)) (.toPath root)))])
+      desc)))
+
 (defn- runner-root
-  "The framework runner's sources (JCS331 (a)): the checkout's test/java/runner."
+  "The framework runner's sources (JCS331 (a)): the checkout's test/java/runner; JB6, with the vendored frameworks,
+  test/java/frameworks/runner."
   ^File []
-  (.getCanonicalFile (io/file "test/java/runner")))
+  (.getCanonicalFile (io/file (if (vendored-frameworks?) "test/java/frameworks/runner" "test/java/runner"))))
 
 ;; the diagnostics level (JC3, "As built: JC3"): a golden-diagnostics test (compile-fail-ref) is run
 ;; as jtreg runs it, in place (no renaming: its golden files name its files and classes), its
@@ -486,6 +541,8 @@
                    :when (str/includes? text "@test")
                    :let [ds (vec (descriptions text)) n (count ds)]
                    [i d] (map-indexed vector ds)
+                   ;; JB6, DECISION 642-3 (a): a file of a TestNG or JUnit directory a framework test, as jtreg makes it
+                   :let [d (with-framework-root d f)]
                    :let [tid (second (re-find #"^id=(\S+)" (second (first d))))
                          {:keys [category actions base]} (categorize d)
                          ;; JCS330 (a): a library or framework test with its directory's TEST.properties defaults
@@ -591,7 +648,7 @@
                                                     :else cls))
                                args (remove str/blank? args)
                                ;; JCS331 (a): the framework runner's test class, renamed as a main class is
-                               args (if (= cls framework-runner) (cons (first args) (cons (qual (second args)) (drop 2 args))) args)]]
+                               args (if (runner-classes cls) (cons (first args) (cons (qual (second args)) (drop 2 args))) args)]]
                      (str/join "\t" (concat [i tmo (qual cls)] args))))
       ;; JCS335 (a): run I's system properties (props.tsv: I, then each -Dk=v); a value naming a class of the test's
       ;; unnamed-package files (jdk.serialFilterFactory=SerialFactoryExample$FilterInThread) renamed with them, as a main

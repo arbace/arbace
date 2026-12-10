@@ -1,0 +1,67 @@
+;; Converted from junit-platform-engine-1.13.4-sources.jar!org/junit/platform/engine/support/hierarchical/CompositeLock.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.engine.support.hierarchical)
+
+(import '(java.util ArrayList Collections List)
+        '(java.util.concurrent ForkJoinPool ForkJoinPool$ManagedBlocker)
+        '(java.util.concurrent.locks Lock)
+        '(java.util.function Predicate)
+        '(org.junit.platform.commons.util Preconditions ToStringBuilder))
+
+(defclass CompositeLock
+  :implements [ResourceLock]
+
+  (field ^:private ^:final ^{:tag (List ExclusiveResource)} resources)
+
+  (field ^:private ^:final ^{:tag (List Lock)} locks)
+
+  (field ^:private ^:final ^boolean exclusive)
+
+  (constructor [this ^{:tag (List ExclusiveResource)} resources ^{:tag (List Lock)} locks]
+    (Preconditions/condition (== (.size resources) (.size locks))
+                             "Resources and locks must have the same size")
+    (set! (.-resources this) (Collections/unmodifiableList resources))
+    (set! (.-locks this) (cast List (Preconditions/notEmpty locks "Locks must not be empty")))
+    (set! (.-exclusive this)
+          (.anyMatch (.stream resources)
+                     (lambda Predicate ^boolean [^ExclusiveResource resource]
+                       (identical? (.getLockMode resource) ExclusiveResource$LockMode/READ_WRITE)))))
+
+  (method ^:public getResources ^{:tag (List ExclusiveResource)} [this]
+    resources)
+
+  (method getLocks ^{:tag (List Lock)} [this] (.-locks this))
+
+  (method ^:public acquire :throws [InterruptedException] ^ResourceLock [this]
+    (ForkJoinPool/managedBlock (CompositeLockManagedBlocker.))
+    this)
+
+  (method ^:private acquireAllLocks :throws [InterruptedException] ^void [this]
+    (let [^{:tag (List Lock)} acquiredLocks (^:diamond ArrayList. (.size (.-locks this)))]
+      (try
+        (for-each [^Lock lock (.-locks this)] (.lockInterruptibly lock) (.add acquiredLocks lock))
+        (catch InterruptedException e (.release this acquiredLocks) (throw e)))))
+
+  (method ^:public release ^void [this] (.release this (.-locks this)))
+
+  (method ^:private release ^void [this ^{:tag (List Lock)} acquiredLocks]
+    (loop [^int i (unchecked-subtract-int (.size acquiredLocks) 1)]
+      (when (>= i 0) (.unlock (cast Lock (.get acquiredLocks i))) (recur (unchecked-dec-int i)))))
+
+  (method ^:public isExclusive ^boolean [this] exclusive)
+
+  (method ^:public toString ^String [this]
+    (.toString (.append (ToStringBuilder. this) "resources" resources)))
+
+  (defclass ^:private CompositeLockManagedBlocker
+    :implements [ForkJoinPool$ManagedBlocker]
+
+    (field ^:private ^:volatile ^boolean acquired)
+
+    (method ^:public block :throws [InterruptedException] ^boolean [this]
+      (when-not (.-acquired this)
+        (.acquireAllLocks CompositeLock/this)
+        (set! (.-acquired this) true))
+      true)
+
+    (method ^:public isReleasable ^boolean [this] (.-acquired this))))
