@@ -40,8 +40,8 @@
   ;; kind: 0 ClassFormatError, 1 NoClassDefFoundError, 2 LinkageError, 3 IncompatibleClassChangeError, 4 VerifyError,
   ;; 5 NoSuchMethodError, 6 NoSuchFieldError, 7 IllegalAccessError, 8 InstantiationError, 9 AbstractMethodError,
   ;; 10 BootstrapMethodError, 11 ClassCircularityError, 12 UnsupportedClassVersionError. NoSuchFieldError,
-  ;; BootstrapMethodError, ClassCircularityError and UnsupportedClassVersionError are not in the Go build's world: their
-  ;; superclasses stand for them (doc/classes/BYTECODE-SURVEY.md §7)
+  ;; BootstrapMethodError, ClassCircularityError and UnsupportedClassVersionError in the Go build's world since JV4 (their
+  ;; superclasses stood for them before: doc/classes/BYTECODE-SURVEY.md §7)
   (method ^:public ^:static error ^Throwable [^int kind ^String msg]
     ;; @dev-strip-begin
     (switch kind
@@ -50,11 +50,13 @@
       3 (IncompatibleClassChangeError. msg)
       4 (VerifyError. msg)
       5 (NoSuchMethodError. msg)
-      6 (IncompatibleClassChangeError. msg)
+      6 (NoSuchFieldError. msg)
       7 (IllegalAccessError. msg)
       8 (InstantiationError. msg)
       9 (AbstractMethodError. msg)
-      12 (ClassFormatError. msg)
+      10 (BootstrapMethodError. msg)
+      11 (ClassCircularityError. msg)
+      12 (UnsupportedClassVersionError. msg)
       (LinkageError. msg))
     ;; @dev-strip-end
     ;; @dev-alt (switch kind 4 (VerifyError. msg) 5 (NoSuchMethodError. msg) 7 (IllegalAccessError. msg) 8 (InstantiationError. msg) (RuntimeException. (java-str "E" kind ": " msg)))
@@ -187,10 +189,9 @@
     (when (nil? b) (throw (NullPointerException.)))
     (when (or (< off 0) (< len 0) (> off (unchecked-subtract-int (alength b) len)))
       (throw (ArrayIndexOutOfBoundsException.)))
-    (let [cf (BytecodeFile/parse b off len)
+    ;; the name asked for checked by the parse, right after this_class (JV4)
+    (let [cf (BytecodeFile/parse b off len name)
           cname (.replace (.-thisName cf) \/ \.)]
-      (when (and (some? name) (not (.equals name cname)))
-        (throw (Bytecode/error 1 (java-str (.-thisName cf) " (wrong name: " (.replace name \. \/) ")"))))
       (when (.startsWith cname "java.")
         (throw (SecurityException. (java-str "Prohibited package name: " (.substring cname 0 (.lastIndexOf cname "."))))))
       (when (some? (Bytecode/loaded l cname))
@@ -217,7 +218,7 @@
                 (.isInterface sc)
                   (throw (Bytecode/error 3 (java-str "class " cname " has interface " (.getName sc) " as super class")))
                 (and iface (not (identical? sc Object)))
-                  (throw (Bytecode/error 0 (java-str "Interfaces must have java.lang.Object as superclass in class file " cname)))
+                  (throw (Bytecode/error 0 (java-str "Interfaces must have java.lang.Object as superclass in class file " (.-thisName cf))))
                 (not (== 0 (bit-and-int (.getModifiers sc) 0x0010)))
                   (throw (Bytecode/error 3 (java-str "class " cname " cannot inherit from final class " (.getName sc))))))
           ifcs (new Class/1 (alength (.-interfaces cf)))]
@@ -278,6 +279,17 @@
           (when (and (not (== 0 (bit-and-int (.-access cf) 0x4000))) (.equals "java/lang/Enum" (.-superName cf)))
             (let [vm (.declared k (java-str "values()[L" (.-thisName cf) ";"))]
               (when (some? vm) (.setEnum h k vm))))
+          ;; @dev-strip-begin
+          ;; a concrete Serializable class, neither an enum nor a record: its allocation for deserialization by its
+          ;; serialization constructor (JCS167's rule, ReflectionFactory.newConstructorForSerialization's), as the forms'
+          ;; interpreter hands it to the host (arbace.classes.interp's serial-new!); none, ObjectStreamClass's "no valid
+          ;; constructor" (JV4: java/io/Serializable's tests)
+          (when (and (not iface) (not (.-record k)) (== 0 (bit-and-int (.-access cf) 0x4400))
+                     (.implementsClass k java.io.Serializable))
+            (let [plan (Compiler$CF$Rt/serialPlan k)]
+              (when (some? plan)
+                (.setSerialNew h k (anon AFn [] (method ^:public invoke [this] (Compiler$CF$Rt/serialNew k plan)))))))
+          ;; @dev-strip-end
           (Bytecode/attributes bc)
           ;; the classes whose members name this one, published again
           (let [ws (locking LOCK (.remove WAITING (java-str (System/identityHashCode (Bytecode/loaderKey l)) "@" cname)))]

@@ -1,0 +1,87 @@
+;; jvmi's bytecode and format cases (bin/jvmi check; doc/classes/CLASSFILE-CROP-SURVEY.md §7.3, "As built: JV4"), on the executable
+;; under test (its loader, arbace.lang.Bytecode, through jrt's defineClass: arbace.jvm.run's Loader). A row a case, tab-separated:
+;; ID CORPUS RESULT REASON, RESULT pass, differ (another result than the stated one), fail (an error where none is stated).
+;;
+;;   EXE test/jvm/eval_cases.ae bytecode-program ID     bin/bytecode-check's program ID (hello, t2, plain49, jsr): its classes
+;;                                                      defined, linked and its entry run, the result against the JDK's
+;;                                                      recorded string (test/bytecode/expected.edn, the program's stated output)
+;;   EXE test/jvm/eval_cases.ae bytecode-verifier       the 7 verifier cases of jdk26u's verifier tests: their stated verdicts
+;;   EXE test/jvm/eval_cases.ae bytecode-mutants        the 900 mutants (one byte of a method's code, its max_stack or
+;;                                                      max_locals) linked, each verdict against HotSpot's recorded one (0.5)
+;;   EXE test/jvm/eval_cases.ae format DIR              the JVMS-stated mutants DIR/manifest.tsv lists (test/jvm/eval_format.ae),
+;;                                                      each defined under its base's name by a loader of its own over
+;;                                                      DIR/classpath (the bases by their class names): the verdict the JVMS states, its error's class;
+;;                                                      a pass's reason "stated VERDICT", and "; message: ..." when its
+;;                                                      message is not HotSpot's
+;;
+;; test/bytecode/check.ae's definitions are taken from it (its last form, the command, left out).
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.eval-cases
+  (:require [arbace.string :as str]
+            [arbace.jvm.run :as run]))
+
+(defn- load-bytecode-check []
+  (let [rdr (java.io.PushbackReader. (java.io.StringReader. (slurp "test/bytecode/check.ae")))
+        forms (take-while #(not= % ::eof) (repeatedly #(read rdr false ::eof)))]
+    (binding [*ns* *ns*]
+      (doseq [f forms :when (not (and (seq? f) (= 'let (first f))))] (eval f)))
+    (in-ns 'jvm.eval-cases)))
+
+(defn- bc [s] @(ns-resolve 'bytecode.check s))
+
+(defn- clean [s] (let [s (str/replace (str s) #"[\t\n\r]+" " ")] (if (> (count s) 300) (subs s 0 300) s)))
+
+(defn- row [id corpus result reason] (println (str id "\t" corpus "\t" result "\t" (clean reason))) (flush))
+
+(defn- read-bytes ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+
+(defn- error-name
+  "The verdict of a Throwable: its class's name, as the JVM's would be (jrt's ClassFormatError stands for
+  UnsupportedClassVersionError, which the world lacks: its message says which)."
+  [^Throwable e]
+  (let [n (.getSimpleName (class e))]
+    (if (and (= n "ClassFormatError") (str/starts-with? (str (.getMessage e)) "Unsupported class file version"))
+      "UnsupportedClassVersionError?"
+      n)))
+
+(defn- format-case [dir [nm asked stated _checks _cv cmsg]]
+  (let [l (run/loader [(str dir "/classpath")])
+        [verdict msg] (try (.define l asked (read-bytes (str dir "/" nm ".class"))) ["ok" ""]
+                           (catch Throwable e [(error-name e) (str (.getMessage e))]))]
+    (cond
+      (= verdict stated) (row (str "format/" nm) "format" "pass"
+                              (str "stated " stated (if (or (= stated "ok") (= msg cmsg)) "" (str "; message: " msg " | HotSpot's: " cmsg))))
+      (= stated "ok") (row (str "format/" nm) "format" "fail" (str verdict ": " msg))
+      :else (row (str "format/" nm) "format" "differ" (str verdict " (the JVMS states " stated "): " msg " | HotSpot's: " cmsg)))))
+
+(let [[mode arg] *command-line-args*]
+  (case mode
+    "format"
+    (doseq [l (str/split-lines (slurp (str arg "/manifest.tsv"))) :when (seq l)]
+      (format-case arg (str/split l #"\t" -1)))
+    "bytecode-program"
+    (do (load-bytecode-check)
+        (let [p (first (filter #(= arg (:id %)) (bc 'programs)))
+              want (get-in (read-string (slurp "test/bytecode/expected.edn")) [:programs arg])
+              got ((bc 'run-program) p)]
+          (row (str "bytecode/program/" arg) "bytecode" (if (= got want) "pass" "differ")
+               (if (= got want) "" (str "got " (pr-str got) ", stated " (pr-str want))))))
+    "bytecode-verifier"
+    (do (load-bytecode-check)
+        (doseq [[f deps want] (bc 'verifier-cases)
+                :let [got ((bc 'verdict) (map (bc 'class-file) deps) ((bc 'class-file) f))]]
+          (row (str "bytecode/verifier/" f) "bytecode" (if (= got want) "pass" "differ")
+               (if (= got want) "" (str "got " got ", stated " want)))))
+    "bytecode-mutants"
+    (do (load-bytecode-check)
+        (let [expected (read-string (slurp "test/bytecode/expected.edn"))]
+          (doseq [{:keys [id base deps n seed]} (bc 'mutant-sets)
+                  :let [ds (mapv (bc 'class-file) deps)
+                        want (get-in expected [:mutants id])]
+                  [i m] (map-indexed vector ((bc 'mutants) ((bc 'class-file) base) n seed))
+                  :let [got ((bc 'verdict) ds m) w (nth want i)]]
+            (row (format "bytecode/mutant/%s/m%04d" id i) "bytecode" (if (= got w) "pass" "differ")
+                 (str "seen " got ", HotSpot's " w)))))
+    (do (println "usage: EXE test/jvm/eval_cases.ae bytecode-program ID | bytecode-verifier | bytecode-mutants | format DIR")
+        (System/exit 2))))
+  (System/exit 0))

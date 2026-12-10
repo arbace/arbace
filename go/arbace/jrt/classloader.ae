@@ -48,10 +48,10 @@ whose overrides loadClass calls; java-bytecode-1122, defineclass.ae).\n"
                      :Modifiers (bit-or AccPublic AccAbstract) :Super Object_class
                      :Go "arbace/jrt.ClassLoader"))))
 
-(go/method Ctor "Ctor is ClassLoader(): the system class loader as parent.\n"
+(go/method Ctor "Ctor is ClassLoader(): the system class loader as parent (getSystemClassLoader's: JV4, JVS24 (a)).\n"
   [^{:tag (* ClassLoader)} t ^ClassLoader_I this]
   (set! (.-self t) this)
-  (set! (.-parent t) appLoader)
+  (set! (.-parent t) (ClassLoader_GetSystemClassLoader__ClassLoader))
   (set! (.-parallel t) (parallelRegistered (.GetClass__Class this))))
 (go/method Ctor_ClassLoader "Ctor_ClassLoader is ClassLoader(ClassLoader parent).\n"
   [^{:tag (* ClassLoader)} t ^ClassLoader_I this ^ClassLoader_I parent]
@@ -226,11 +226,51 @@ loader's class of that name, the registry's; ClassNotFoundException otherwise (C
    (addr (lit builtinLoader :ClassLoader (lit ClassLoader :parent platformLoader :name (Intern "app") :parallel true)
               :cls appLoader_class))])
 
+(go/var
+  [^{:tag sync/Mutex} systemMu]
+  [^{:tag ClassLoader_I :doc "the system class loader the property java.system.class.loader named, once made (under systemMu)\n"}
+   systemLoader]
+  [^{:tag bool :doc "whether it is being made (under systemMu)\n"} systemMaking])
+
 (go/func ClassLoader_GetSystemClassLoader__ClassLoader
   "ClassLoader_GetSystemClassLoader__ClassLoader is ClassLoader.getSystemClassLoader: the
-application loader.\n"
+application loader; when the system property java.system.class.loader names a class, an instance of
+it, made once by its public constructor (ClassLoader) with the application loader as its parent, as
+jdk26u's ClassLoader.initSystemClassLoader makes it (JV4, doc/classes/CLASSFILE-CROP-SURVEY.md, JVS24
+(a), the user's ruling of 2026-12-09: the JVM .class crop's runner, arbace.jvm.run, names its loader of
+the test's class files, so a test's getSystemResourceAsStream and its loaders' parent are it, as the
+JVM's application class loader holds the class path: compiler/c1/TestClassConstantPatching). The
+property is read on each call until it names one (the closed world has no command line read before
+the program sets it), the loader kept from then; IllegalStateException for a call while it is being
+made, Error when its class is not there.\n"
   ^ClassLoader_I []
-  appLoader)
+  (.Lock systemMu)
+  (when (!= systemLoader nil)
+    (let [l systemLoader]
+      (.Unlock systemMu)
+      (return l)))
+  (when systemMaking
+    (.Unlock systemMu)
+    (panic (IllegalStateException_New_String (Str "getSystemClassLoader cannot be called during the system class loader instantiation"))))
+  (let [p (System_GetProperty_String__String (Str "java.system.class.loader"))]
+    (when (or (== p nil) (== (.String p) ""))
+      (.Unlock systemMu)
+      (return appLoader))
+    (set! systemMaking true)
+    (.Unlock systemMu)
+    (let [c (ForName (.String p))]
+      (when (== c nil)
+        (panic (Error_New_String (Str (+ "java.system.class.loader: no class " (.String p))))))
+      (let [types (NewRefArray Class_class 1)
+            args (NewRefArray Object_class 1)]
+        (aset (.-A types) 0 ClassLoader_class)
+        (aset (.-A args) 0 appLoader)
+        (let [l (assert ClassLoader_I (.NewInstance_O1__O (.GetConstructor_Class1__Constructor c types) args))]
+          (.Lock systemMu)
+          (set! systemLoader l)
+          (set! systemMaking false)
+          (.Unlock systemMu)
+          l)))))
 
 (go/func ClassLoader_GetPlatformClassLoader__ClassLoader ^ClassLoader_I []
   platformLoader)

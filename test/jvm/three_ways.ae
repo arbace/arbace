@@ -1,0 +1,62 @@
+;; jvmi's differential (bin/jvmi three-ways; doc/classes/CLASSFILE-CROP-SURVEY.md §7.2, "As built: JV4"): each test of the java
+;; corpus run three ways, its verdict compared: from its class files (this crop's eval, bin/jvmi check's rows ID java RESULT REASON),
+;; from its Java forms (Java's interp level, test/java/check-interp.edn's rows [ID NAME RESULT REASON]) and, once JV5's decompiler
+;; gives them, from its decompiled Java (DIR/results.tsv, rows ID RESULT REASON: the decompiled sources read and run as the interp
+;; level runs Java). The ways agree on a test when their results are the same (pass with pass; a non-pass with a non-pass of the same
+;; result); every disagreement must be in a class of test/jvm/divergences-three-ways.edn (goi's format; a class's :match finds
+;; "WAY RESULT REASON" of the way that differs from the forms', :tests names the test). The negative control: the class files' rows
+;; compared with the forms' of the test after it, which must disagree somewhere. On the tools' host:
+;;
+;;   EXE test/jvm/three_ways.ae RESULTS [--decompiled DIR]
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.three-ways
+  (:require [arbace.string :as str]))
+
+(def classes-file "test/jvm/divergences-three-ways.edn")
+
+(defn- tsv-rows [f] (for [l (str/split-lines (slurp f)) :when (seq l)] (vec (str/split l #"\t" -1))))
+
+(defn- class-of [classes way id r why]
+  (first (filter (fn [{:keys [tests match ways]}]
+                   (and (or (nil? ways) (contains? (set ways) way))
+                        (or (contains? (set tests) id) (some #(re-find % (str way " " (name r) " " why)) match))))
+                 classes)))
+
+(let [[results & more] *command-line-args*
+      dec-dir (second (drop-while #(not= % "--decompiled") more))
+      forms (into {} (for [[id _ r why] (read-string (slurp "test/java/check-interp.edn"))] [id [r why]]))
+      bytes (into {} (for [[id c r why] (tsv-rows results) :when (and (= c "java") (re-matches #"t\d+" id))] [id [(keyword r) why]]))
+      dec-f (when dec-dir (java.io.File. (str dec-dir "/results.tsv")))
+      decomp (when (and dec-f (.exists dec-f)) (into {} (for [[id r why] (tsv-rows (str dec-f))] [id [(keyword r) why]])))
+      classes (if (.exists (java.io.File. ^String classes-file)) (read-string (slurp classes-file)) [])
+      ids (sort (filter forms (keys bytes)))
+      bad (atom 0)
+      fail (fn [& xs] (swap! bad inc) (apply println "FAIL" xs))
+      same? (fn [[a] [b]] (= a b))
+      tally (fn [way m]
+              (let [pairs (for [id ids :let [x (m id)] :when x] [id x (forms id)])
+                    agree (count (filter (fn [[_ x f]] (same? x f)) pairs))
+                    dis (remove (fn [[_ x f]] (same? x f)) pairs)
+                    kinds (frequencies (for [[id [r why]] dis :let [cl (class-of classes way id r why)]] (if cl (:id cl) :unclassed)))]
+                (println (format "jvmi three-ways: %-11s against the forms: %5d tests, %5d agree, %4d differ (both pass %d; %s passes alone %d, the forms alone %d)"
+                                 way (count pairs) agree (count dis)
+                                 (count (filter (fn [[_ [a] [b]]] (and (= a :pass) (= b :pass))) pairs)) way
+                                 (count (filter (fn [[_ [a] [b]]] (and (= a :pass) (not= b :pass))) pairs))
+                                 (count (filter (fn [[_ [a] [b]]] (and (not= a :pass) (= b :pass))) pairs))))
+                (doseq [[k n] (sort-by (comp str key) kinds)] (println (format "  %-34s %5d" (name k) n)))
+                (doseq [[id [r why] [fr fwhy]] dis :when (nil? (class-of classes way id r why))]
+                  (fail way id (name r) why "| the forms:" (name fr) fwhy))))]
+  (println "jvmi three-ways:" (count ids) "tests of the java corpus run from their class files and recorded from their forms")
+  (tally "classfiles" bytes)
+  (if decomp
+    (tally "decompiled" decomp)
+    (println "jvmi three-ways: decompiled: pending (JV5's decompiler, bin/javad; --decompiled DIR with DIR/results.tsv)"))
+  ;; the negative control: the class files' results against the forms' of the next test
+  (let [v (vec ids)
+        differ (count (for [[i id] (map-indexed vector v) :let [nxt (v (mod (inc i) (count v)))]
+                            :when (not (same? (bytes id) (forms nxt)))] 1))]
+    (println "jvmi three-ways: negative control: each test's class files' result against the next test's forms'," differ "disagreeing")
+    (when (and (seq v) (zero? differ)) (fail "the negative control: no disagreement (the comparison cannot tell)")))
+  (println (if (zero? @bad) "jvmi three-ways: passed" (str "jvmi three-ways: " @bad " failing")))
+  (System/exit (if (zero? @bad) 0 1)))

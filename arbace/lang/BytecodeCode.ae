@@ -46,7 +46,7 @@
 ;; a resolved method reference: kind 0 an interpreted method without dispatch (m), 1 a virtual call (key; m the
 ;; resolved interpreted method or nil, rm the world's), 2 a static method of the world (rm), 3 a super call of a
 ;; method of a superclass of the world (c, key), 4 a constructor of the world (rc: of a new object; on an object of an
-;; interpreted subclass, the host's superCtor of c)
+;; interpreted subclass, the host's superCtor of c), 5 MethodHandle's signature polymorphic invokeExact or invoke
 (defclass ^:public ^:final BytecodeMethodRef
   (field ^:public ^int kind)
   (field ^:public ^Compiler$CF$Meth m)
@@ -66,7 +66,9 @@
 
 ;; a resolved invokedynamic call site or dynamic constant: kind 0 a lambda (its class: k), 1 string concatenation
 ;; (recipe, constants), 2 ObjectMethods' toString, 3 hashCode, 4 equals (fields: the getters' field references,
-;; names), 5 SwitchBootstraps.typeSwitch, 6 enumSwitch (labels), 7 a constant (value)
+;; names), 5 SwitchBootstraps.typeSwitch, 6 enumSwitch (labels), 7 a constant (value); the frozen Arbace compiler's sites
+;; (arbace-for-java-26-v4's arbace.lang, JV4: its class files run on the executable's runtime): 8 KeywordInvokeSite's keyword
+;; lookup (value: the keyword), 9 ReflectorCallSite's reflective call (member, owner, site: its kind); ret the site's return
 (defclass ^:public ^:final BytecodeIndy
   (field ^:public ^int kind)
   (field ^:public ^Compiler$CF$Klass k)
@@ -79,6 +81,10 @@
   (field ^:public ^char/1 ptypes)
   (field ^:public ^int slots)
   (field ^:public value)
+  (field ^:public ^char ret)
+  (field ^:public ^String member)
+  (field ^:public ^String owner)
+  (field ^:public ^int site)
   (constructor ^:public [this]))
 
 ;; a lambda's method (LambdaMetafactory): the implementation method's handle, the captured values' count, the
@@ -99,12 +105,21 @@
   (field ^:public ^:final ^Object/1 sites)
   ;; a lambda's method (no code)
   (field ^:public ^BytecodeLambda lambda)
+  ;; the verifier's liveness (JVS27 (a)): by pc, each invocation's dead local slots, made at the first run (dead nil
+  ;; when none is dead or the method has a subroutine)
+  (field ^Object/1 dead)
+  (field ^boolean liveDone)
+  ;; the method's return type char (\V when none: a lambda's), ireturn's narrowing
+  (field ^:public ^:final ^char rt)
 
   (constructor ^:public [this ^BytecodeClass bc ^BytecodeMember mm ^Compiler$CF$Meth meth]
     (set! (.-bc this) bc)
     (set! (.-mm this) mm)
     (set! (.-meth this) meth)
     (set! (.-code this) (if (some? mm) (.-code mm) nil))
+    (set! (.-rt this) (if (and (some? mm) (some? (.-desc mm)) (> (.indexOf (.-desc mm) ")") 0))
+                          (.charAt (.-desc mm) (unchecked-inc-int (.lastIndexOf (.-desc mm) ")")))
+                          \V))
     (set! (.-sites this) (new Object/1 (if (and (some? mm) (some? (.-code mm))) (alength (.-code mm)) 0))))
 
   ;; ---------------------------------------------------------------------------------------------
@@ -121,6 +136,21 @@
       \F (Float/valueOf (BytecodeCode/fval b))
       \D (Double/valueOf (BytecodeCode/dval b))
       (Compiler$CF$Rt/box t b)))
+
+  ;; slot value b stored by putfield or putstatic into a field of type char t: a boolean field's value narrowed by & 1
+  ;; (JVMS 6.5 putfield, putstatic, SE 9 onward, every class version, as HotSpot does; Rt/box's \Z is != 0, which
+  ;; Arbace's own compiled code keeps), the others as box narrows them
+  (method ^:public ^:static boxField [^char t ^long b]
+    (BytecodeCode/box t (if (== t \Z) (bit-and b 1) b)))
+
+  ;; int return value v of a method of return type char t (ireturn: JVMS 6.5)
+  (method ^:public ^:static retNarrow ^long [^char t ^long v]
+    (switch t
+      \Z (bit-and v 1)
+      \B (unchecked-long (unchecked-byte v))
+      \C (unchecked-long (unchecked-char v))
+      \S (unchecked-long (unchecked-short v))
+      v))
 
   ;; object v as the slot value of type char t
   (method ^:public ^:static unbox ^long [^char t v]
@@ -175,6 +205,9 @@
     )
 
   (method ^:private interp [this ^Compiler$CF$Frame f]
+    (when (not liveDone)
+      (set! dead (BytecodeVerifier/deadSlots bc mm))
+      (set! liveDone true))
     (let [a (BytecodeAct. (unchecked-add-int (.-maxStack mm) 2))
           ;; queue 613: the thread's pooled frames in use on entry, given back to it at a handler
           mark (.-cur (.-thr f))]
@@ -182,6 +215,11 @@
         (try
           (return (.exec this f a))
           (catch Throwable e
+            ;; the shadow stack's top back at this frame (queue 416), as the Java forms' Try takes it back: a callee
+            ;; that threw left it at its own frame, which the unwind gives back to the pool; a later entry from
+            ;; outside the interpreter (Meth.invoke: its frame's caller the top) then made a cycle with the pooled
+            ;; frame taken again above this one, and Rt/snapshot looped until the memory ran out (JV4, t2)
+            (set! (.-top (.-thr f)) f)
             (.unwind (.-thr f) mark)
             (let [h (.handler this (.-pc a) e)]
               (when (< h 0) (throw e))
@@ -479,7 +517,10 @@
                   (set! sp (unchecked-dec-int sp))
                   (set! pc (unchecked-add-int pc off)))
             ;; returns
-            (172 173) (do (set! (.-jl f) (aget s (unchecked-subtract-int sp (if (== op 172) 1 2)))) (return nil))
+            ;; ireturn: a boolean, byte, char or short method's int converted as by & 1, i2b, i2c or i2s (JVMS 6.5 ireturn, SE
+            ;; 9 onward, every class version, as HotSpot does)
+            172 (do (set! (.-jl f) (BytecodeCode/retNarrow rt (aget s (unchecked-dec-int sp)))) (return nil))
+            173 (do (set! (.-jl f) (aget s (unchecked-subtract-int sp 2))) (return nil))
             174 (do (set! (.-jd f) (unchecked-double (BytecodeCode/fval (aget s (unchecked-dec-int sp))))) (return nil))
             175 (do (set! (.-jd f) (BytecodeCode/dval (aget s (unchecked-subtract-int sp 2)))) (return nil))
             176 (return (aget r (unchecked-dec-int sp)))
@@ -494,7 +535,7 @@
                         (if (== t \L) (aset r sp v) (aset s sp (BytecodeCode/unbox t v)))
                         (set! sp (unchecked-add-int sp w)))
                   179 (do (set! sp (unchecked-subtract-int sp w))
-                          (.putStatic this fr (if (== t \L) (aget r sp) (BytecodeCode/box t (aget s sp)))))
+                          (.putStatic this fr (if (== t \L) (aget r sp) (BytecodeCode/boxField t (aget s sp)))))
                   180 (let [o (aget r (unchecked-dec-int sp))]
                         (when (nil? o) (throw (NullPointerException.)))
                         (let [v (.getField this fr o)]
@@ -502,7 +543,7 @@
                           (if (== t \L) (aset r sp v) (aset s sp (BytecodeCode/unbox t v)))
                           (set! sp (unchecked-add-int sp w))))
                   (do (set! sp (unchecked-subtract-int sp w))
-                      (let [v (if (== t \L) (aget r sp) (BytecodeCode/box t (aget s sp)))
+                      (let [v (if (== t \L) (aget r sp) (BytecodeCode/boxField t (aget s sp)))
                             o (aget r (unchecked-dec-int sp))]
                         (when (nil? o) (throw (NullPointerException.)))
                         (.putField this fr o v)
@@ -511,10 +552,12 @@
             ;; invocations
             (182 183 184 185)
               (do (set! (.-sp a) sp)
+                  (BytecodeCode/clearDead dead pc lr r sp)
                   (.invoke this f a (.methodRef this pc op) op)
                   (set! sp (.-sp a))
                   (set! pc (unchecked-add-int pc (if (== op 185) 5 3))))
             186 (do (set! (.-sp a) sp)
+                    (BytecodeCode/clearDead dead pc lr r sp)
                     (.indy this f a pc)
                     (set! sp (.-sp a))
                     (set! pc (unchecked-add-int pc 5)))
@@ -605,6 +648,23 @@
             (throw (Bytecode/error 4 (java-str "Bad instruction " op " at " pc))))))))
 
   ;; dup and its kin, swap (JVMS 6.5) on the stack's slots, sp the depth before
+  ;; JVS27 (a): before an invocation at pc, the references of the locals dead there (the verifier's liveness, dead) and of
+  ;; the operand stack's slots above its top let go (java/io/Serializable/clearHandleTable: the loop's last string)
+  (method ^:private ^:static clearDead ^void [^Object/1 dead ^int pc ^Object/1 lr ^Object/1 r ^int sp]
+    (when (some? dead)
+      (let [d (aget dead pc)]
+        (when (some? d)
+          (let [ds (cast int/1 d)]
+            (loop [^int i 0]
+              (when (< i (alength ds))
+                (let [sl (aget ds i)]
+                  (when (< sl (alength lr)) (aset lr sl nil)))
+                (recur (unchecked-inc-int i))))))))
+    (loop [^int i sp]
+      (when (< i (alength r))
+        (aset r i nil)
+        (recur (unchecked-inc-int i)))))
+
   (method ^:private ^:static shuffle ^void [^int op ^long/1 s ^Object/1 r ^int sp]
     (switch op
       89 (BytecodeCode/mv s r (unchecked-dec-int sp) sp)
@@ -857,6 +917,13 @@
       (let [wc (if (some? k) (.worldSuper k) c)
             wc (if (nil? wc) Object wc)
             pcs (new Class/1 (alength ps))]
+        ;; MethodHandle's signature polymorphic invokeExact and invoke (JVMS 2.9.3): any descriptor, called with its
+        ;; arguments by invokeWithArguments (kind 5; JV4: java/lang/StackWalker/GetCallerClassTest)
+        (when (and (not init) (identical? wc java.lang.invoke.MethodHandle)
+                   (or (.equals name "invokeExact") (.equals name "invoke")))
+          (set! (.-kind mr) 5)
+          (set! (.-c mr) wc)
+          (return mr))
         (loop [^int j 0]
           (when (< j (alength ps))
             (aset pcs j (Bytecode/descClass (.-loader bc) (aget ps j)))
@@ -899,16 +966,20 @@
         (throw (Bytecode/error 3 (java-str "Expecting non-static method '" (.getName c) "." (.-name m) "'"))))))
 
   ;; a method of a class of the world by reflection: public ones (with the interfaces'), then the declared ones up
-  ;; the superclasses
+  ;; the superclasses; for an interface then Object's public ones (JVMS 5.4.3.4: an interface method's resolution looks
+  ;; in Object, which Class.getMethod of an interface does not: javac qualifies o.getClass() by o's interface type, JV4)
   (method ^:private ^:static worldMethod ^Method [^Class c ^String name ^Class/1 ps]
     (try
       (.getMethod c name ps)
       (catch Throwable _
-        (loop [^Class x c]
-          (if (nil? x)
-              nil
-              (let [m (try (.getDeclaredMethod x name ps) (catch Throwable _ nil))]
-                (if (some? m) m (recur (.getSuperclass x)))))))))
+        (let [m (loop [^Class x c]
+                  (if (nil? x)
+                      nil
+                      (let [m (try (.getDeclaredMethod x name ps) (catch Throwable _ nil))]
+                        (if (some? m) m (recur (.getSuperclass x))))))]
+          (if (and (nil? m) (.isInterface c))
+              (try (.getMethod Object name ps) (catch Throwable _ nil))
+              m)))))
 
   ;; a descriptor's parameters and return as Java names, for messages ("(int, java.lang.String)")
   (method ^:public ^:static javaParams ^String [^String desc]
@@ -938,6 +1009,12 @@
           o (if (.-hasThis mr) (aget r base) nil)
           first (if (.-hasThis mr) (unchecked-inc-int base) base)]
       (when (and (.-hasThis mr) (nil? o)) (throw (NullPointerException.)))
+      ;; invokeinterface on a receiver whose class does not implement the resolved interface: IncompatibleClassChangeError
+      ;; (JVMS 6.5 invokeinterface, before selection; HotSpot's LinkResolver text), where the selection found nothing and
+      ;; threw AbstractMethodError, its subclass. A receiver checkcast's host accepts as the interface (an adapted fn) is one
+      (when (and (== op 185) (not (.isInstance (.-c mr) o)) (not (BytecodeCode/castable (.-c mr) o)))
+        (throw (Bytecode/error 3 (java-str "Class " (.getName (.getClass o)) " does not implement the requested interface "
+                                           (.getName (.-c mr))))))
       (set! (.-sp a) base)
       ;; a constructor of the world: on a new object, the object made; on an interpreted subclass's object, its part
       (when (== (.-kind mr) 4)
@@ -984,12 +1061,24 @@
             (let [vs (BytecodeCode/boxArgs mr s r first)
                   res (switch (.-kind mr)
                         3 (BytecodeCode/superCall o (.-c mr) mr vs)
+                        5 (.invokeWithArguments (cast java.lang.invoke.MethodHandle o) vs)
                         (let [rm (.-rm mr)]
                           (when (nil? rm)
-                            (if (and (some? (.klassOf (Bytecode/host) o)) (some? (.worldSuper (.klassOf (Bytecode/host) o))))
+                            ;; the nearest superclass of the world's implementation, else (none: a default method of a world
+                            ;; interface the interpreted class implements, Iterable.forEach) the receiver's class's method, as the
+                            ;; forms' interpreter's reflect falls through (JV4: langtools' scope/RemoveSymbolTest)
+                            (when (and (some? (.klassOf (Bytecode/host) o)) (some? (.worldSuper (.klassOf (Bytecode/host) o))))
+                              (try
                                 (return (BytecodeCode/pushObj a (.-ret mr)
                                                               (.superCall (Bytecode/host) o (.worldSuper (.klassOf (Bytecode/host) o)) (.-key mr) vs)))
-                                (return (BytecodeCode/pushObj a (.-ret mr) (BytecodeCode/receiverCall o mr vs)))))
+                                (catch UnsupportedOperationException _ nil)))
+                            (return (BytecodeCode/pushObj a (.-ret mr) (BytecodeCode/receiverCall o mr vs))))
+                          ;; Object.clone of an interpreted object by invokevirtual (o.clone() on a Cloneable class that does not
+                          ;; declare it): Rt/cloneOf, as invokespecial's superCall makes it; the world's reflected clone sees no
+                          ;; Cloneable in an interpreted class (JV4: compiler/arraycopy/TestEliminatedCloneBadMemEdge)
+                          (when (and (identical? (.getDeclaringClass rm) Object) (.equals (.getName rm) "clone"))
+                            (let [x (Compiler$CF$Rt/cloneOf o)]
+                              (when (some? x) (return (BytecodeCode/pushObj a (.-ret mr) x)))))
                           (.setAccessible rm true)
                           ;; Class.forName(name) is caller-sensitive (JLS 12.2, its Javadoc): the caller's defining loader,
                           ;; a class defined from bytes its loader's (a processor's Class.forName of a class of its class path,
@@ -1102,7 +1191,23 @@
         1 (BytecodeCode/pushObj a \L (BytecodeCode/concat (.-recipe d) (.-consts d) vs pt))
         (2 3 4) (BytecodeCode/pushObj a (switch (.-kind d) 2 \L 3 \I \Z) (BytecodeCode/objectMethod d vs))
         (5 6) (BytecodeCode/pushObj a \I (Integer/valueOf (BytecodeCode/switchIndex d (aget vs 0) (.intValue (cast Integer (aget vs 1))))))
+        8 (BytecodeCode/pushObj a (.-ret d) (RT/get (aget vs 0) (.-value d)))
+        9 (BytecodeCode/pushObj a (.-ret d) (BytecodeCode/reflectorSite d vs))
         (BytecodeCode/pushObj a \L (.-value d)))))
+
+  ;; the frozen compiler's ReflectorCallSite: its fallback's path, Reflector's (the site's caches are the JVM's speed alone)
+  (method ^:private ^:static reflectorSite [^BytecodeIndy d ^Object/1 vs]
+    (let [name (.-member d)
+          owner (.-owner d)]
+      (switch (.-site d)
+        0 (let [args (java.util.Arrays/copyOfRange vs 1 (alength vs))]
+            (if (nil? owner)
+                (Reflector/invokeInstanceMethod (aget vs 0) name args)
+                (Reflector/invokeInstanceMethodOfClass (aget vs 0) owner name args)))
+        1 (Reflector/invokeNoArgInstanceMember (aget vs 0) name false)
+        2 (Reflector/invokeNoArgInstanceMember (aget vs 0) name true)
+        3 (Reflector/invokeStaticMethod (RT/classForName owner) name vs)
+        (Reflector/invokeConstructor (RT/classForName owner) vs))))
 
   ;; a bootstrap method's static argument i of entry e (a constant, a Class, a MethodType's descriptor, a method
   ;; handle's pool index as an int[] {kind, index})
@@ -1137,6 +1242,7 @@
           (recur (unchecked-inc-int j))))
       (set! (.-ptypes d) pt)
       (set! (.-slots d) n)
+      (set! (.-ret d) (Bytecode/tc (Bytecode/ret desc)))
       (cond
         (or (.equals bsm "java/lang/invoke/LambdaMetafactory.metafactory")
             (.equals bsm "java/lang/invoke/LambdaMetafactory.altMetafactory"))
@@ -1183,6 +1289,20 @@
                 (aset ls (unchecked-dec-int j) (.bsmArg this (aget e j)))
                 (recur (unchecked-inc-int j))))
             (set! (.-labels d) ls)
+            d)
+        ;; the frozen Arbace compiler's sites (kinds 8 and 9)
+        (.equals bsm "arbace/lang/KeywordInvokeSite.bootstrap")
+          (do (set! (.-kind d) 8)
+              (set! (.-value d) (if (== (alength e) 2)
+                                    (RT/keyword nil (cast String (.bsmArg this (aget e 1))))
+                                    (RT/keyword (cast String (.bsmArg this (aget e 1))) (cast String (.bsmArg this (aget e 2))))))
+              d)
+        (.equals bsm "arbace/lang/ReflectorCallSite.bootstrap")
+          (let [cn (cast String (.bsmArg this (aget e 2)))]
+            (set! (.-kind d) 9)
+            (set! (.-member d) (cast String (.bsmArg this (aget e 1))))
+            (set! (.-owner d) (if (.isEmpty cn) nil cn))
+            (set! (.-site d) (.intValue (cast Integer (.bsmArg this (aget e 3)))))
             d)
         :else (throw (Bytecode/error 10 (java-str "bootstrap method " (.replace bsm \/ \.)
                                                   " is not in the Go build (doc/classes/BYTECODE-SURVEY.md §4)"))))))
@@ -1514,6 +1634,11 @@
           (recur (unchecked-inc-int j))))
       (.append sb ")")
       (.toString sb)))
+
+  ;; whether checkcast's host takes o as an object of c (Compiler$Evaluator/checkCast)
+  (method ^:private ^:static castable ^boolean [^Class c o]
+    (try (do (.checkCast (Bytecode/host) c o) true)
+         (catch ClassCastException _ false)))
 
   (method ^:private ^:static receiverCall [o ^BytecodeMethodRef mr ^Object/1 vs]
     (let [key (.-key mr)

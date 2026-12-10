@@ -1009,7 +1009,8 @@
   ;; jsr and ret (inference only: type checking forbids them, 4.10.1)
 
   (method ^:private jsr ^void [this ^int pc ^int op ^BytecodeVFrame f]
-    (when checking (throw (.fail this pc "jsr is not allowed with a StackMapTable")))
+    ;; HotSpot's type-checking verifier's text (verifier.cpp: jsr and ret are no instructions of its format)
+    (when checking (throw (.fail this pc (java-str "Bad instruction: " (Integer/toHexString op)))))
     (let [t (.target this pc (unchecked-add-int pc (if (== op 168) (.s2 this (unchecked-inc-int pc)) (.s4 this (unchecked-inc-int pc)))))
           g (.copy f)]
       (.put jsrs (Integer/valueOf pc) (.copy f))
@@ -1023,7 +1024,7 @@
             (while (.hasNext it) (.add work (.next it))))))))
 
   (method ^:private ret ^void [this ^int pc ^int n ^BytecodeVFrame f]
-    (when checking (throw (.fail this pc "ret is not allowed with a StackMapTable")))
+    (when checking (throw (.fail this pc "Bad instruction: a9")))
     (when (or (< n 0) (>= n maxLocals)) (throw (.fail this pc "Illegal local variable number")))
     (let [x (aget (.-locals f) n)]
       (when (not (.startsWith x "r")) (throw (.fail this pc "Bad local variable type in ret")))
@@ -1049,4 +1050,161 @@
                       (when (.get (.-mod f) i) (aset (.-locals g) i (aget (.-locals f) i)))
                       (recur (unchecked-inc-int i))))
                   (.or (.-mod g) (.-mod f))
-                  (.mergeInto this (unchecked-add-int jpc (if (== jop 168) 3 5)) g))))))))))
+                  (.mergeInto this (unchecked-add-int jpc (if (== jop 168) 3 5)) g)))))))))
+
+  ;; ---------------------------------------------------------------------------------------------
+  ;; liveness (JVS27 (a), the user's ruling of 2026-12-09): at each invocation, the local slots whose reference the method
+  ;; does not read again (aload) before writing the slot (a store of any type), by a backward data flow over the instructions, their branches and their exception
+  ;; handlers (an instruction in a handler's range reaching the handler with its locals before it ran). The interpreter
+  ;; lets go of their references there (BytecodeCode/clearDead), as HotSpot's compiled frames' oop maps leave a dead
+  ;; local out: an object only a dead local held is collectable (java/io/Serializable/clearHandleTable, t04389). Each
+  ;; pc's live set a bit set of maxLocals bits in w longs. Computed once per method, at its first run, and kept with it
+  ;; (BytecodeCode's dead); nil for a method with jsr or ret (a subroutine's locals are not followed: none cleared) or
+  ;; whose invocations have no dead local.
+
+  ;; by pc, the dead local slots of each invocation (an int[], nil where none), or nil
+  (method ^:public ^:static deadSlots ^Object/1 [^BytecodeClass bc ^BytecodeMember m]
+    (.liveness (BytecodeVerifier. bc m)))
+
+  ;; the local slot of the load, store, iinc or ret at pc, -1 for another instruction
+  (method ^:private slotOf ^int [this ^int pc]
+    (let [op (.u1 this pc)]
+      (cond
+        (or (and (>= op 21) (<= op 25)) (and (>= op 54) (<= op 58)) (== op 132) (== op 169)) (.u1 this (unchecked-inc-int pc))
+        (and (>= op 26) (<= op 45)) (bit-and-int (unchecked-subtract-int op 26) 3)
+        (and (>= op 59) (<= op 78)) (bit-and-int (unchecked-subtract-int op 59) 3)
+        (== op 196) (.u2 this (unchecked-add-int pc 2))
+        :else -1)))
+
+  ;; what the instruction at pc does to its slot's reference: 1 reads it (aload), -1 writes the slot (a store of any
+  ;; type: the reference it held is gone), 0 neither (a load of a primitive, iinc: the slot's reference half untouched)
+  (method ^:private refAction ^int [this ^int pc]
+    (let [op0 (.u1 this pc)
+          op (if (== op0 196) (.u1 this (unchecked-inc-int pc)) op0)]
+      (cond
+        (or (== op 25) (and (>= op 42) (<= op 45))) 1
+        (or (and (>= op 54) (<= op 58)) (and (>= op 59) (<= op 78))) -1
+        :else 0)))
+
+  ;; the instructions control may go to from pc, of length l (the handlers apart)
+  (method ^:private successors ^int/1 [this ^int pc ^int l]
+    (let [op (.u1 this pc)
+          next (unchecked-add-int pc l)]
+      (cond
+        (or (and (>= op 153) (<= op 166)) (== op 198) (== op 199))
+          (let [t (new int/1 2)] (aset t 0 next) (aset t 1 (unchecked-add-int pc (.s2 this (unchecked-inc-int pc)))) t)
+        (== op 167) (let [t (new int/1 1)] (aset t 0 (unchecked-add-int pc (.s2 this (unchecked-inc-int pc)))) t)
+        (== op 200) (let [t (new int/1 1)] (aset t 0 (unchecked-add-int pc (.s4 this (unchecked-inc-int pc)))) t)
+        (== op 170)
+          (let [b (bit-and-int (unchecked-add-int pc 4) (bit-not-int 3))
+                lo (.s4 this (unchecked-add-int b 4))
+                k (unchecked-inc-int (unchecked-subtract-int (.s4 this (unchecked-add-int b 8)) lo))
+                t (new int/1 (unchecked-inc-int k))]
+            (aset t 0 (unchecked-add-int pc (.s4 this b)))
+            (loop [^int i 0]
+              (when (< i k)
+                (aset t (unchecked-inc-int i) (unchecked-add-int pc (.s4 this (unchecked-add-int (unchecked-add-int b 12) (unchecked-multiply-int 4 i)))))
+                (recur (unchecked-inc-int i))))
+            t)
+        (== op 171)
+          (let [b (bit-and-int (unchecked-add-int pc 4) (bit-not-int 3))
+                k (.s4 this (unchecked-add-int b 4))
+                t (new int/1 (unchecked-inc-int k))]
+            (aset t 0 (unchecked-add-int pc (.s4 this b)))
+            (loop [^int i 0]
+              (when (< i k)
+                (aset t (unchecked-inc-int i) (unchecked-add-int pc (.s4 this (unchecked-add-int (unchecked-add-int b 12) (unchecked-multiply-int 8 i)))))
+                (recur (unchecked-inc-int i))))
+            t)
+        (or (and (>= op 172) (<= op 177)) (== op 191)) (new int/1 0)
+        :else (let [t (new int/1 1)] (aset t 0 next) t))))
+
+  (method ^:private liveness ^Object/1 [this]
+    (let [n (alength code)
+          w (unchecked-divide-int (unchecked-add-int maxLocals 64) 64)
+          ps (java.util.ArrayList.)
+          ^:mutable ^boolean calls false]
+      ;; the instructions in order; none followed with a subroutine
+      (loop [^int pc 0]
+        (when (< pc n)
+          (let [op (.u1 this pc)
+                l (.length this pc)]
+            (when (or (<= l 0) (== op 168) (== op 169) (== op 201)
+                      (and (== op 196) (== (.u1 this (unchecked-inc-int pc)) 169)))
+              (return nil))
+            (when (and (>= op 182) (<= op 186)) (set! calls true))
+            (.add ps (Integer/valueOf pc))
+            (recur (unchecked-add-int pc l)))))
+      (when (not calls) (return nil))
+      (let [live (new long/1 (unchecked-multiply-int (unchecked-inc-int n) w))
+            tmp (new long/1 w)
+            hs (.-handlers mm)
+            ^:mutable ^boolean changed true]
+        (while changed
+          (set! changed false)
+          (loop [^int i (unchecked-dec-int (.size ps))]
+            (when (>= i 0)
+              (let [pc (.intValue (cast Integer (.get ps i)))
+                    succ (.successors this pc (.length this pc))]
+                (loop [^int j 0] (when (< j w) (aset tmp j 0) (recur (unchecked-inc-int j))))
+                (loop [^int j 0]
+                  (when (< j (alength succ))
+                    (let [t (aget succ j)]
+                      (when (and (>= t 0) (< t n))
+                        (BytecodeVerifier/orInto tmp live (unchecked-multiply-int t w) w)))
+                    (recur (unchecked-inc-int j))))
+                (let [sl (.slotOf this pc)]
+                  (when (and (>= sl 0) (< sl maxLocals))
+                    (let [x (unsigned-bit-shift-right-int sl 6)
+                          bit (bit-shift-left 1 (bit-and-int sl 63))]
+                      (switch (.refAction this pc)
+                        1 (aset tmp x (bit-or (aget tmp x) bit))
+                        -1 (aset tmp x (bit-and (aget tmp x) (bit-not bit)))
+                        nil))))
+                (loop [^int j 0]
+                  (when (< j (alength hs))
+                    (when (and (>= pc (aget hs j)) (< pc (aget hs (unchecked-inc-int j))))
+                      (BytecodeVerifier/orInto tmp live (unchecked-multiply-int (aget hs (unchecked-add-int j 2)) w) w))
+                    (recur (unchecked-add-int j 4))))
+                (let [o (unchecked-multiply-int pc w)]
+                  (loop [^int j 0]
+                    (when (< j w)
+                      (when (not (== (aget tmp j) (aget live (unchecked-add-int o j))))
+                        (aset live (unchecked-add-int o j) (aget tmp j))
+                        (set! changed true))
+                      (recur (unchecked-inc-int j))))))
+              (recur (unchecked-dec-int i)))))
+        ;; each invocation's dead slots
+        (let [out (new Object/1 n)
+              ^:mutable ^boolean any false]
+          (loop [^int i 0]
+            (when (< i (.size ps))
+              (let [pc (.intValue (cast Integer (.get ps i)))
+                    op (.u1 this pc)]
+                (when (and (>= op 182) (<= op 186))
+                  (let [o (unchecked-multiply-int pc w)
+                        ^:mutable ^int k 0]
+                    (loop [^int sl 0]
+                      (when (< sl maxLocals)
+                        (when (== 0 (bit-and (aget live (unchecked-add-int o (unsigned-bit-shift-right-int sl 6))) (bit-shift-left 1 (bit-and-int sl 63))))
+                          (set! k (unchecked-inc-int k)))
+                        (recur (unchecked-inc-int sl))))
+                    (when (> k 0)
+                      (let [d (new int/1 k)
+                            ^:mutable ^int x 0]
+                        (loop [^int sl 0]
+                          (when (< sl maxLocals)
+                            (when (== 0 (bit-and (aget live (unchecked-add-int o (unsigned-bit-shift-right-int sl 6))) (bit-shift-left 1 (bit-and-int sl 63))))
+                              (aset d x sl)
+                              (set! x (unchecked-inc-int x)))
+                            (recur (unchecked-inc-int sl))))
+                        (aset out pc d)
+                        (set! any true))))))
+              (recur (unchecked-inc-int i))))
+          (if any out nil)))))
+
+  (method ^:private ^:static orInto ^void [^long/1 tmp ^long/1 live ^int o ^int w]
+    (loop [^int j 0]
+      (when (< j w)
+        (aset tmp j (bit-or (aget tmp j) (aget live (unchecked-add-int o j))))
+        (recur (unchecked-inc-int j))))))

@@ -1,0 +1,251 @@
+;; The JVM .class crop's eval (doc/classes/CLASSFILE-CROP-SURVEY.md §7, JV4, "As built: JV4"): class files defined from their
+;; bytes by the executable's loader (arbace.lang.Bytecode, through jrt's ClassLoader.defineClass: JVMS 5.3.5) and run, as
+;; `java -cp CP MAIN ARG...` runs them. Loaded on the executable under test (bin/jvmi; the runtime must be the checkout's: the
+;; loader is embedded in it), evaluated from the checkout (a crop's namespace, out of every key).
+;;
+;; A class path of directories and jars (Loader, a ClassLoader of its own whose findClass reads NAME.class, or a jar's entry,
+;; and defines it: the JVM's application class loader's part; its parent the platform's, so java.* and the world's classes
+;; are the executable's own), the main class loaded through it and initialized, its public static main(String[]) called by
+;; reflection. jtreg's main action's rules, as test/java/run.ae gives them to the Java forms' run (the own verdict,
+;; doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JCV1"): an uncaught exception printed as the JVM's launcher prints it,
+;; status 1; System.exit's status the test's; another thread of the main thread's group whose exception went uncaught
+;; (jtreg's MainThreadGroup): status 97 once main returned. The class files are never interpreted from forms: only bytes.
+;;
+;;   EXE -m arbace.jvm.run [--child-first] [-cp CP] [-DNAME=VALUE]... MAIN [ARG...]
+;;
+;; CP the class path, ':'-separated directories and jars (default .). A class the loader cannot define prints
+;; "jvmi: load-failed: CLASS: MESSAGE" on stderr and exits 126 (the main class's load, as java's "Error: Could not find or load
+;; main class").
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns arbace.jvm.run
+  (:require [arbace.string :as str])
+  (:import (java.io File)))
+
+;; the application class loader of a run: each class path entry a directory or a jar (java.util.zip, read once, kept open)
+(defclass ^:public Loader
+  :extends ClassLoader
+  (field ^:private ^Object/1 roots)
+  (field ^:private ^java.util.HashMap zips)
+  ;; child first (the frozen jar's corpus): a class of the class path defined from it before the parent is asked, so the
+  ;; jar's namespaces' classes are its own and not the executable's world classes of the same names; java.* and the runtime's
+  ;; arbace.lang.* always the parent's (the jar's runtime is the JVM's: its namespaces run on the executable's)
+  (field ^:public ^boolean childFirst)
+  (constructor ^:public [this ^ClassLoader parent ^Object/1 roots]
+    (super. parent)
+    (set! (.-roots this) roots)
+    (set! (.-zips this) (java.util.HashMap.)))
+  ;; the system class loader's (java.system.class.loader names this class: JVS24 (a)): the class path java.class.path's,
+  ;; as the JVM's application class loader reads it
+  (constructor ^:public [this ^ClassLoader parent]
+    (super. parent)
+    (set! (.-roots this) (Loader/roots (System/getProperty "java.class.path" ".")))
+    (set! (.-zips this) (java.util.HashMap.)))
+
+  (method ^:public ^:static roots ^Object/1 [^String cp]
+    (let [es (.split cp ":")
+          l (java.util.ArrayList.)]
+      (loop [^int i 0]
+        (when (< i (alength es))
+          (when (not (.isEmpty (aget es i))) (.add l (File. (aget es i))))
+          (recur (unchecked-inc-int i))))
+      (.toArray l)))
+
+  ;; one class at a time (the JVM's loader by its class loading lock: two threads asking for one class define it once,
+  ;; java/lang/StackWalker/MultiThreadStackWalk)
+  (method ^:protected loadClass ^Class [this ^String name ^boolean resolve]
+    (locking this
+      (if (or (not childFirst) (.startsWith name "java.") (.startsWith name "arbace.lang."))
+          (.loadClass super name resolve)
+          (let [c (.findLoadedClass this name)]
+            (if (some? c)
+                c
+                (let [b (.find this (java-str (.replace name "." "/") ".class"))]
+                  (if (nil? b)
+                      (.loadClass super name resolve)
+                      (.defineClass this name b 0 (alength b)))))))))
+
+  ;; the bytes of class file PATH (a/b/C.class) in root r (a File), nil when absent
+  (method ^:private bytesOf ^byte/1 [this ^File r ^String path]
+    (if (.isDirectory r)
+        (let [f (File. r path)]
+          (if (.isFile f) (java.nio.file.Files/readAllBytes (.toPath f)) nil))
+        (let [^:mutable z (cast java.util.zip.ZipFile (.get zips r))]
+          (when (nil? z)
+            (set! z (java.util.zip.ZipFile. r))
+            (.put zips r z))
+          (let [e (.getEntry z path)]
+            (if (nil? e)
+                nil
+                (with-open [in (.getInputStream z e)] (.readAllBytes in)))))))
+
+  (method ^:public find ^byte/1 [this ^String path]
+    (loop [^int i 0]
+      (if (< i (alength roots))
+          (let [b (.bytesOf this (cast File (aget roots i)) path)]
+            (if (some? b) b (recur (unchecked-inc-int i))))
+          nil)))
+
+  (method ^:protected findClass ^Class [this ^String name]
+    ;; an array class by its name ("[Lp.C;", as Class.forName and ObjectInputStream.resolveClass ask the loader of the
+    ;; test's classes for one): its element class by this loader, as the JVM's Class.forName makes it (JV4)
+    (when (.startsWith name "[")
+      (let [d (loop [^int i 0] (if (== (int (.charAt name i)) (int \[)) (recur (unchecked-inc-int i)) i))
+            e (.substring name d)]
+        (when (and (.startsWith e "L") (.endsWith e ";"))
+          (return (.getClass (java.lang.reflect.Array/newInstance (.loadClass this (.substring e 1 (unchecked-dec-int (.length e))))
+                                                                  (new int/1 d)))))))
+    (let [b (.find this (java-str (.replace name "." "/") ".class"))]
+      (when (nil? b) (throw (ClassNotFoundException. name)))
+      (.defineClass this name b 0 (alength b))))
+
+  ;; a class of bytes b defined under name (nil: the class file's own) without the class path: the crop's format cases
+  (method ^:public define ^Class [this ^String name ^byte/1 b]
+    (.defineClass this name b 0 (alength b)))
+
+  ;; a resource the parent's first, else the class path's (ClassLoader.getResource's delegation; the world's ClassLoader
+  ;; asks no findResource of a subclass): a test's getSystemResourceAsStream of its class file when this is the system
+  ;; class loader
+  (method ^:public getResource ^java.net.URL [this ^String name]
+    (let [u (.getResource (.getParent this) name)]
+      (if (some? u) u (.findResource this name))))
+
+  (method ^:protected findResource ^java.net.URL [this ^String name]
+    (loop [^int i 0]
+      (if (< i (alength roots))
+          (let [r (cast File (aget roots i))]
+            (if (.isDirectory r)
+                (let [f (File. r name)]
+                  (if (.isFile f) (.toURL (.toURI f)) (recur (unchecked-inc-int i))))
+                (let [z (java.util.zip.ZipFile. r)]
+                  (if (some? (.getEntry z name))
+                      (java.net.URL. (java-str "jar:" (.toURL (.toURI r)) "!/" name))
+                      (recur (unchecked-inc-int i))))))
+          nil))))
+
+(defn loader
+  "A Loader over class path cp (a string of ':'-separated entries, or a seq of them), its parent the system class loader."
+  ^arbace.jvm.run.Loader [cp]
+  (let [es (if (string? cp) (remove str/blank? (str/split cp #":")) cp)]
+    (arbace.jvm.run.Loader. (ClassLoader/getSystemClassLoader) (object-array (map #(File. ^String %) es)))))
+
+(defn system-loader
+  "The system class loader a Loader over class path cp (':'-separated), as the JVM's application class loader is (JV4,
+  JVS24 (a)): java.class.path set to cp and java.system.class.loader naming Loader, which jrt's getSystemClassLoader makes
+  with the application loader as its parent; a test's ClassLoader() then has it as its parent, and its
+  getSystemResourceAsStream reads the class path (compiler/c1/TestClassConstantPatching). An executable whose
+  getSystemClassLoader does not honor the property (before JV4's batch): a Loader of its own, as loader makes it."
+  ^arbace.jvm.run.Loader [^String cp]
+  (System/setProperty "java.class.path" cp)
+  (System/setProperty "java.system.class.loader" "arbace.jvm.run.Loader")
+  (let [l (ClassLoader/getSystemClassLoader)]
+    (if (instance? arbace.jvm.run.Loader l) l (loader cp))))
+
+(defn- one-line [s] (str/replace (str s) #"\s*\n\s*" " "))
+
+(def ^:private uncaught
+  "The first Throwable but a ThreadDeath another thread of main's group did not catch, with its thread's name."
+  (atom nil))
+
+(defn- in-group? [^ThreadGroup top ^ThreadGroup g]
+  (loop [g g]
+    (cond (nil? g) false
+          (identical? g top) true
+          :else (recur (.getParent g)))))
+
+(defn run-main
+  "Loads class main through loader l, initializes it and calls its main(String[]) with args, under jtreg's rules; exits the
+  process with the run's status."
+  [^ClassLoader l ^String main args]
+  (let [group (.getThreadGroup (Thread/currentThread))
+        m (try
+            (let [c (Class/forName main true l)
+                  m (.getMethod c "main" (into-array Class [(class (into-array String []))]))]
+              (when-not (java.lang.reflect.Modifier/isStatic (.getModifiers m))
+                (throw (NoSuchMethodException. (str main ".main(String[]) is not static"))))
+              m)
+            (catch Throwable e
+              (let [c (last (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e))))]
+                (.println System/err (str "jvmi: load-failed: " main ": " (one-line (str (.getName (class c)) (when-let [s (.getMessage ^Throwable c)] (str ": " s))))))
+                (.flush System/err)
+                (System/exit 126))))]
+    (Thread/setDefaultUncaughtExceptionHandler
+     (reify Thread$UncaughtExceptionHandler
+       (uncaughtException [_ t e]
+         (when-not (instance? ThreadDeath e)
+           (when (in-group? group (.getThreadGroup ^Thread t))
+             (compare-and-set! uncaught nil [(.getName ^Thread t) e]))
+           (locking System/err
+             (.print System/err (str "Exception in thread \"" (.getName ^Thread t) "\" "))
+             (.printStackTrace ^Throwable e)
+             (.flush System/err))))))
+    (try
+      (.setAccessible ^java.lang.reflect.Method m true)
+      (.invoke ^java.lang.reflect.Method m nil (object-array [(into-array String args)]))
+      (catch java.lang.reflect.InvocationTargetException e
+        (.flush System/out)
+        (.print System/err "Exception in thread \"main\" ")
+        (.printStackTrace (.getCause e))
+        (.flush System/err)
+        (System/exit 1))
+      (catch Throwable e
+        (.flush System/out)
+        (.print System/err "Exception in thread \"main\" ")
+        (.printStackTrace e)
+        (.flush System/err)
+        (System/exit 1)))
+    (.flush System/out)
+    (when-let [[tn ^Throwable e] @uncaught]
+      (.println System/err (str "jvmi: uncaught: in thread \"" tn "\": " (one-line (str e))))
+      (.flush System/err)
+      (System/exit 97))
+    (.flush System/err)
+    (System/exit 0)))
+
+(defn init-ns
+  "The frozen jar's corpus (JV4): the namespace NS loaded from its class files, its __init class defined by the loader and
+  initialized (its static initializer interns the namespace's vars with its compiled fns, as the JVM's RT.load does). The verdict
+  is the namespace's own: the initializer returns, and its public vars' roots are the class files' (their classes the loader's).
+  Prints one line, exits 0 or 1."
+  [^ClassLoader l ns-name pre]
+  (let [cn (str (.replace (munge ns-name) "/" ".") "__init")]
+    ;; the classes it names resolved by the loader (RT.baseLoader: its imports, Class/forName of a name)
+    (push-thread-bindings {arbace.lang.Compiler/LOADER l})
+    (try
+      ;; PRE: the namespaces it requires that the executable does not hold, loaded from the jar first (the executable's RT.load
+      ;; reads no class files, where the JVM's found a namespace's __init class before its source; bin/jvmi adds each one a
+      ;; run names in its "Could not locate" and runs again)
+      (doseq [p pre] (Class/forName (str (.replace (munge p) "/" ".") "__init") true l))
+      (Class/forName cn true l)
+      (let [ns (find-ns (symbol ns-name))
+            vs (when ns (vals (ns-publics ns)))
+            fns (filter #(let [v (.getRawRoot ^arbace.lang.Var %)] (and (instance? arbace.lang.Fn v) (not (instance? arbace.lang.MultiFn v)))) vs)
+            own (filter #(identical? l (.getClassLoader (class (.getRawRoot ^arbace.lang.Var %)))) fns)]
+        ;; a file loaded into another namespace (arbace.core's core_print, arbace.pprint's parts) has no namespace of its name:
+        ;; its verdict is its initializer's alone
+        (println (str "jvmi: init " ns-name ": "
+                      (if ns
+                          (str (count vs) " public vars, " (count fns) " fns, " (count own) " from the class files")
+                          "a file of another namespace, its initializer returned")))
+        (.flush System/out)
+        (System/exit (if (or (nil? ns) (empty? fns) (seq own)) 0 1)))
+      (catch Throwable e
+        (let [c (last (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e))))]
+          (println (str "jvmi: init " ns-name ": failed: " (one-line (str (.getName (class c)) (when-let [s (.getMessage ^Throwable c)] (str ": " s))))))
+          (.flush System/out)
+          (System/exit 1))))))
+
+(defn -main [& argv]
+  (let [[child argv] (if (= "--child-first" (first argv)) [true (rest argv)] [false argv])
+        [cp argv] (if (= "-cp" (first argv)) [(second argv) (drop 2 argv)] ["." argv])
+        [props [main & args]] (split-with #(str/starts-with? % "-D") argv)]
+    (doseq [p props :let [[_ k v] (re-matches #"-D([^=]+)=(.*)" p)] :when k]
+      (System/setProperty k v))
+    (when-not main
+      (.println System/err "usage: EXE -m arbace.jvm.run [--child-first] [-cp CP] [-DNAME=VALUE]... MAIN [ARG...] | --init NS [PRE...]")
+      (System/exit 2))
+    (let [l (if (or child (= main "--init")) (loader cp) (system-loader cp))]
+      (set! (.-childFirst l) child)
+      (if (= main "--init")
+          (init-ns l (first args) (rest args))
+          (run-main l main args)))))

@@ -1,0 +1,100 @@
+;; jvmi's nightly rotation of the java corpus (doc/classes/CLASSFILE-CROP-SURVEY.md, JVS26 (a), the user's ruling of 2026-12-09):
+;; the whole corpus recorded once (bin/jvmi night whole), then each night a subset and a seventh of the rest (bin/jvmi night
+;; rotate). The subset by the gate's one rule (test/gate/subsets.ae, gate.subsets, GD2: "stratified by area, every test that ever
+;; failed or was classed kept, rotation through the rest"), its functions used as they are, per part of java-check's interp
+;; level (test/gate/steps.edn's java-interp: its parts, its :rotate's universe and :always):
+;;   U  the part's tests of the corpus (the java-interp rotation's universe, test/java/ref-jdk26.edn's, that
+;;      test/java/check-interp.edn records: bin/jvmi make java's tests)
+;;   K  the negative controls' subjects (:always); the ids test/jvm/divergences-eval.edn names (:tests); the ids that ever failed
+;;      in the rotation (test/gate/failed-ever.tsv's lines of jvmi-java.PART); one representative per class that holds the
+;;      record's non-passes by :match alone (test/jvm/check-eval.edn's java rows); java-check's essential subset
+;;      (test/java/essential.txt: the record's essential cases judged every night)
+;;   strata by area (gate.subsets' java-area: the corpus's :areas prefix of the test's :dir and its next component), each filled
+;;   to a fifth in ascending SHA-256 of the id
+;; The slices: gate.plan's slice-of (an id's SHA-256, its first 8 hex digits, mod 7) over U less the subset; a night's list the
+;; subset, the :always ids and slice K. On the tools' host, by hand (in no key):
+;;
+;;   EXE test/jvm/subsets.ae write|check        test/jvm/subsets.edn (per part {:id :PART :subset [...]}) written, or compared
+;;   EXE test/jvm/subsets.ae night K            the night's list, one id a line (K in 0..6; the subset alone for K = -1)
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.subsets
+  (:require [arbace.string :as str]
+            [gate.subsets]
+            [gate.plan]))
+
+(def ^:private subsets-file "test/jvm/subsets.edn")
+
+(def ^:private derive-part @#'gate.subsets/derive-part)
+(def ^:private reps @#'gate.subsets/reps)
+(def ^:private java-area @#'gate.subsets/java-area)
+(def ^:private java-dirs @#'gate.subsets/java-dirs)
+(def ^:private step-parts @#'gate.subsets/step-parts)
+(def ^:private table-steps @#'gate.subsets/table-steps)
+(def ^:private failed-ever @#'gate.subsets/failed-ever)
+(def ^:private list-ids @#'gate.subsets/list-ids)
+(def ^:private set-key @#'gate.subsets/set-key)
+(def ^:private record-ids @#'gate.plan/record-ids)
+
+(defn- read-file [f] (read-string (slurp f)))
+
+(defn- class-of
+  "test/jvm/eval.ae's rule: the first class whose :tests names the id or whose :match finds \"RESULT REASON\" (java's corpus)"
+  [classes id r why]
+  (some (fn [{:keys [tests match corpora] :as c}]
+          (when (and (or (nil? corpora) (some #{"java"} corpora))
+                     (or (some #{id} tests) (some #(re-find % (str (name r) " " why)) match)))
+            (:id c)))
+        classes))
+
+(defn plan [root]
+  (let [corpora (:corpora (read-file (str root "/test/java/corpora.edn")))
+        areas (into {} (for [c corpora] [(name (:id c)) (:areas c)]))
+        dirs (java-dirs root)
+        fe (failed-ever root)
+        made (set (for [[id] (read-file (str root "/test/java/check-interp.edn"))] id))
+        classes (read-file (str root "/test/jvm/divergences-eval.edn"))
+        explicit (set (for [c classes :when (or (nil? (:corpora c)) (some #{"java"} (:corpora c))) id (:tests c)] (str id)))
+        nonpass (get-in (read-file (str root "/test/jvm/check-eval.edn")) [:java :non-pass])
+        classed (for [[id r why] nonpass :let [k (class-of classes id r why)] :when k] [id k])
+        rp (reps classed explicit)
+        essential (set (list-ids root "test/java/essential.txt"))]
+    (vec (for [{:keys [part rotate]} (step-parts (table-steps root) "java-interp")
+               :let [u (filterv made (record-ids (str root "/" (:universe rotate)) part (:id-re rotate) (:id-as rotate)))]]
+           (merge {:part part :always (set (map str (:always rotate)))}
+                  (derive-part u {:always (set (map str (:always rotate))) :classed explicit
+                                  :failed (set (get fe (str "jvmi-java." part))) :reps rp :essential essential}
+                               (partial java-area (get areas part) dirs))
+                  {:universe u})))))
+
+(def ^:private header
+  (str ";; jvmi's nightly subsets of the java corpus (doc/classes/CLASSFILE-CROP-SURVEY.md, JVS26 (a), \"As built: JV4\"): per part of\n"
+       ";; java-check's interp level, the tests bin/jvmi night rotate runs every night, the rest a seventh a night. Made by\n"
+       ";; test/jvm/subsets.ae (gate.subsets' rule); `bin/jvmi subsets --check` checks it. Read with the Clojure reader.\n"))
+
+(defn- text [rows]
+  (reduce (fn [t {:keys [part subset]}] (set-key t (keyword part) :subset subset "  ")) (str header "[]\n") rows))
+
+(let [[verb k] *command-line-args*
+      root "."
+      rows (plan root)]
+  (case verb
+    "write" (do (spit subsets-file (text rows))
+                (doseq [{:keys [part u k subset kparts]} rows]
+                  (println (format "jvmi subsets: %-16s U %5d  K %4d %s  subset %4d (%.1f%%)" part u k (pr-str kparts) (count subset)
+                                   (* 100.0 (/ (double (count subset)) (max 1 u))))))
+                (println "jvmi subsets: written" subsets-file))
+    "check" (if (= (slurp subsets-file) (text rows))
+              (println "jvmi subsets: test/jvm/subsets.edn is the rule's")
+              (do (println "jvmi subsets: test/jvm/subsets.edn differs from the rule's (bin/jvmi subsets)") (System/exit 1)))
+    "night" (let [kk (Long/parseLong (str k))
+                  ;; the committed subsets (what the record's nights agreed on), the slice from the universe
+                  committed (into {} (for [m (read-file subsets-file)] [(name (:id m)) (set (:subset m))]))]
+              (doseq [{:keys [part universe always]} rows
+                      :let [sub (get committed part #{})
+                            ids (filter (fn [id] (or (sub id) (always id)
+                                                     (and (>= kk 0) (= kk (gate.plan/slice-of id)))))
+                                        universe)]
+                      id (sort ids)]
+                (println id)))
+    (do (println "usage: EXE test/jvm/subsets.ae write|check|night K") (System/exit 2))))
