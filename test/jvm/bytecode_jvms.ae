@@ -24,8 +24,8 @@
 ;;   EXE test/jvm/bytecode_jvms.ae oracle               the oracle tier's comparison (by hand, never the judge): the record's
 ;;                                                      verdicts against HotSpot's recorded ones (test/bytecode/expected.edn); every
 ;;                                                      disagreement must be one the record's :review lists, with its analysis
-;;   EXE test/jvm/bytecode_jvms.ae control              the record's negative control: each mutant judged against the stated verdict
-;;                                                      of the next mutant whose verdict is another, which must fail every time
+;;   EXE test/jvm/bytecode_jvms.ae control              the record's negative control: each mutant judged against its own entry
+;;                                                      with the other verdict (ok, VerifyError), which must fail every time
 ;;
 ;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
 (ns jvm.bytecode-jvms
@@ -65,24 +65,24 @@
    :branch-target      "4.9.1: each branch's and switch's target is the opcode of an instruction of the method; 4.10.1.6 targetIsTypeSafe: a target has a stack map frame (frames only at instructions, 4.10.1.5 mergeStackMapAndCode)"
    :frame-reserved     "4.7.4: a stack_map_frame's frame_type is one of the defined ranges (128-246 are reserved), a verification_type_info's tag 0-8"
    :frame-offset       "4.7.4, 4.10.1.5 mergeStackMapAndCode: every stack map frame is at the offset of an instruction, the frames in increasing order"
-   :frame-locals       "4.7.4 (append_frame, full_frame: it is an error if a local's index is greater than the maximum number of local variables; chop_frame: if k is larger than the previous frame's locals); 4.8 leaves StackMapTable out of format checking, so the frame is verification's: not type safe, a VerifyError (4.10.1, 5.4.1)"
-   :frame-stack        "4.7.4 (full_frame: it is an error if a stack entry's index is greater than the maximum operand stack size; the stack of a same_locals_1_stack_item frame is one the instructions reaching it pushed, held to max_stack by 4.10.1.4's operandStackHasLegalLength); 4.8 leaves StackMapTable out of format checking, so the frame is verification's: not type safe, a VerifyError (4.10.1, 5.4.1)"
+   :frame-locals       "4.10.1.4: the local variable array has a fixed length by construction (methodInitialStackFrame's FrameSize = max_locals), frameIsAssignable maps locals pairwise: a frame naming more locals is assignable from no flow (4.7.4 calls a local past the maximum an error; chop_frame: k past the previous frame's locals); 4.8's checks do not reach a StackMapTable's frames (its length is excepted): not type safe, a VerifyError (4.10.1, 5.4.1)"
+   :frame-stack        "4.10.1.4 operandStackHasLegalLength and frameIsAssignable (stacks of one length): no flow reaches a frame whose stack exceeds max_stack (4.9.2: the operand stack never deeper than max_stack; 4.7.4's full_frame clause the same intent); 4.8's checks do not reach a StackMapTable's frames (its length is excepted): not type safe, a VerifyError (4.10.1, 5.4.1)"
    :frame-uninit       "4.10.1.4, 4.10.1.9 new: Uninitialized_variable_info's offset is that of a new instruction"
    :args-locals        "4.7.3 max_locals (including the local variables used to pass parameters); 4.10.1.5 methodInitialStackFrame: expandToLength(ThisArgs, FrameSize, top, Locals) holds for no clause when this and the parameters take more than max_locals: not type safe, a VerifyError (4.10.1; not 4.8's, so no ClassFormatError, 5.3.5)"
-   :args-locals-inference "4.7.3 max_locals (including the local variables used to pass parameters); 4.10.2.2: the data-flow analyzer's first frame holds this and the parameters in the method's max_locals local variables, which cannot hold them: verification fails, a VerifyError (5.4.1; not 4.8's, so no ClassFormatError, 5.3.5)"
-   :stack-overflow     "4.7.3 max_stack; 4.10.1.4 validTypeTransition, operandStackHasLegalLength: the operand stack never exceeds max_stack"
-   :operand-types      "4.10.1.9: the instruction's rule: the operand stack holds the types it pops (popMatchingType, validTypeTransition)"
-   :local-type         "4.10.1.7 loadIsTypeSafe, 4.10.1.9 iinc: the local variable holds the type the instruction loads or increments"
+   :args-locals-inference "4.7.3 max_locals (including the local variables used to pass parameters); 4.9.1 and 4.10.2.2: no instruction accesses a local at an index of max_locals or more, and each of these methods' code loads or stores this or a parameter past it (4.10.2.2's first frame cannot hold them either): a VerifyError (5.4.1; not 4.8's, so no ClassFormatError, 5.3.5)"
+   :stack-overflow     "4.7.3 max_stack; 4.9.2; 4.10.1.4 validTypeTransition, operandStackHasLegalLength (4.10.2.2 before version 50: sufficient room on the operand stack): the operand stack never exceeds max_stack"
+   :operand-types      "4.10.1.9: the instruction's rule: the operand stack holds the types it pops (popMatchingType, validTypeTransition); 4.10.2.2 before version 50: the top values of an appropriate type, else verification fails"
+   :local-type         "4.10.1.7 loadIsTypeSafe, 4.10.1.9 iinc (4.10.2.2 before version 50): the local variable holds the type the instruction loads or increments"
    :store-pair         "4.10.1.7 storeIsTypeSafe, modifyLocalVariable: a long or double is stored in two locals within max_locals"
    :after-goto         "4.10.1.6 mergedCodeIsTypeSafe: an instruction after an unconditional branch (goto, a return, athrow, a switch) has a stack map frame"
    :frame-assignable   "4.10.1.6 mergedCodeIsTypeSafe, targetIsTypeSafe; 4.10.1.4 frameIsAssignable: the frame reaching a stack map frame (by falling through or by a branch) is assignable to it"
    :falls-off          "4.9.2, 4.10.1.6 mergedCodeIsTypeSafe: execution never falls off the end of the code array (endOfCode after an unconditional branch only)"
    :handler-legal      "4.7.3 exception_table; 4.10.1.5 handlersAreLegal: a handler's start and end at instructions (end at most code_length), start before end, its handler at an instruction with a stack map frame"
    :handler-frame      "4.10.1.6 instructionSatisfiesHandlers: the locals at an instruction a handler covers, with the exception class as the stack, are assignable to the handler's frame"
-   :return-type        "4.10.1.9 ireturn ... areturn, return: the instruction matches the method's return type"
+   :return-type        "4.9.2, 4.10.1.9 ireturn ... areturn, return: the instruction matches the method's return type"
    :return-uninit      "4.10.1.9 return: an <init> returns only after this is initialized (flagThisUninit not set)"
    :init-receiver      "4.10.1.9 invokespecial <init>: the receiver is uninitializedThis (this class's or its direct superclass's <init>) or uninitialized(Address), Address a new of the method's class"
-   :invokespecial-class "4.10.1.9 invokespecial: the current class is assignable to the method's class, the receiver to the current class"
+   :invokespecial-class "4.9.2 (each invokespecial names the current class's, a superclass's, a direct superinterface's or Object's method; the receiver assignment compatible with the current class); 4.10.1.9 invokespecial: validSpecialMethodClassType, the receiver the current class"
    :new-twice          "4.10.1.9 new: uninitialized(Offset) is not on the operand stack already"
    :merge              "4.10.2.2 (type inference, before version 50): at a join the operand stacks are of one size and their types merge (references to a common class, equal primitives); else verification fails, a VerifyError (5.4.1)"
    :ok-same            "the mutant's bytes are the base's (the byte drawn equal): the base's verdict, ok"
@@ -950,15 +950,16 @@
         (when (zero? unlisted) (fail "the oracle's negative control passed: its judge cannot fail"))))
     "control"
     ;; derive's negative control (JVS13 (a)): each mutant's derivation judged by derive's judge (the entry equal to the record's)
-    ;; against the wrong verdict, the record's entry of the next mutant whose verdict is another, its id the mutant's: none may pass
+    ;; against the wrong verdict, the mutant's own entry with the other verdict (queue 660's patch (c)): none may pass
     (let [rec (read-record)
           rows (:mutants rec)
           vs (mapv second rows)
-          wrong (fn [k] (let [o (first (remove #(= (nth vs k) (second %)) (concat (drop (inc k) rows) rows)))]
-                          (assoc o 0 (first (nth rows k)))))
+          ;; the mutant's own entry, its verdict the other one (queue 660's patch (c)): a judge blind to the verdict would
+          ;; find all 900 the same
+          wrong (fn [k] (assoc (nth rows k) 1 ({"ok" "VerifyError" "VerifyError" "ok"} (nth vs k))))
           js (mapv judge-mutant (mutants))
           same (count (for [[k j] (map-indexed vector js) :when (= (entry-row j) (wrong k))] 1))]
-      (println (format "bytecode-jvms control: %d mutants' derivations each against the wrong verdict (the next other stated one), %d the same"
+      (println (format "bytecode-jvms control: %d mutants' derivations each against its own entry with the other verdict, %d the same"
                        (count js) same))
       (when (pos? same) (fail "the control passed: a derivation equal to the wrong verdict's entry (derive's judge cannot fail)")))
     (do (println "usage: EXE test/jvm/bytecode_jvms.ae bases | show ID... | derive [--record] | oracle | control") (System/exit 2)))

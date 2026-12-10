@@ -129,9 +129,16 @@ mutants of `test/jvm/bytecode-jvms-verdicts.edn`'s `:hotspot-differs`; branch `j
 - this and the parameters past max_locals: a `VerifyError` at each method's start, before either verifier and with no
   failover (4.10.1.5's `methodInitialStackFrame`, 4.10.2.2's first frame), "Arguments can't fit into locals in class
   file NAME" (HotSpot: its parser's ClassFormatError at loading);
-- a StackMapTable frame whose locals pass max_locals or whose stack passes max_stack: a `VerifyError` (4.7.4, 4.10.1;
-  4.8 leaves StackMapTable out of format checking), "StackMapTable format error: bad type array size in method '...'"
-  (HotSpot: a ClassFormatError from its verifier); the frame's bad tag and reserved type stay ClassFormatErrors;
+- a StackMapTable frame whose locals pass max_locals or whose stack passes max_stack, a verification type's bad tag or a
+  reserved frame type (128-246): a `VerifyError` (4.7.4, 4.10.1; 4.8 exempts only StackMapTable's length, its checks not
+  reaching a frame), "StackMapTable format error: bad type array size in method '...'", "... bad verification type tag
+  ...", "... reserved frame type ..." (HotSpot: ClassFormatErrors from its verifier; the tag and the frame type queue
+  660's C1);
+- an exception table's start_pc, end_pc or handler_pc not at an instruction: a `VerifyError` (4.10.1.5 handlersAreLegal,
+  4.10.2.2; not 4.8's), "Illegal exception table start_pc ..." (HotSpot: a ClassFormatError from its verifier; queue
+  660's C2); its range (start before end, end within the code) stays the parse's ClassFormatError;
+- every failure the verifier throws is now a `VerifyError`, so a version 50 class fails over to inference on each of them
+  (4.10.1: "in all cases where verification by type checking fails"; queue 660's C3);
 - the switches' padding bytes are not checked (6.5 gives them no value; HotSpot refuses nonzero ones before version 51).
 
 ## 6. Stages

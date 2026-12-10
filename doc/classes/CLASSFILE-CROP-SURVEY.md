@@ -1847,8 +1847,8 @@ and after.
   `:hotspot-differs`. (1) 38 ClassFormatError where the JVMS states VerifyError: max_locals below this and the parameters (24:
   HotSpot's class file parser, "Arguments can't fit into locals"), below a stack map frame's locals (9) or max_stack below a frame's
   stack (5: HotSpot's verifier, "StackMapTable format error: bad type array size", a `class_format_error`). By the JVMS neither is
-  a format check: 4.7.3 states no must for max_locals, 4.7.4 calls such a frame "an error" without naming a class, 4.8 leaves
-  StackMapTable out of format checking, so 5.3.5's ClassFormatError does not apply; the method is not type safe (4.10.1.5
+  a format check: 4.7.3 states no must for max_locals, 4.7.4 calls such a frame "an error" without naming a class, 4.8 exempts
+  only StackMapTable's length, its checks not reaching a frame, so 5.3.5's ClassFormatError does not apply; the method is not type safe (4.10.1.5
   `methodInitialStackFrame`'s `expandToLength`, the frames of 4.10.1.4; 4.10.2.2's first frame for version 49), and 4.10.1 and
   5.4.1 throw a VerifyError at linking. (2) plain49/m0110, a VerifyError where the JVMS states ok: Plain.run's tableswitch at 200,
   its second padding byte 0 -> 2. 6.5 states that zero to three bytes act as padding, no value and no version condition; HotSpot
@@ -1893,7 +1893,7 @@ and after.
 ### As built: the loader on the JVMS's 39 (2026-12-10, branch `jvs13-loader-1210`, `264c1396c`; unbuilt)
 
 On branch `jvs13-loader-1210` from `mac/jv-deferred-1210` (`b81da1a4c`, the next window's line) with `mac/jvs13-1210` merged
-(`b79eced33`; `test/jvm/divergences-eval.edn`'s classes a union, `:frozen-xml` first), stage 0 `/root/arbace/target/seed/amd64/arbace`,
+(`b79eced33`; `test/jvm/divergences-eval.edn`'s classes a union, `:frozen-xml` first), stage 0 the main checkout's (`target/seed/amd64/arbace`, `ARBACE_HOST_EXE`),
 every run light. The loader takes the JVMS's verdict on the 39 of `:hotspot-differs`, HotSpot's message texts kept:
 - `arbace/lang/BytecodeFile.ae`'s Code attribute no longer throws "Arguments can't fit into locals" at parse; `BytecodeVerifier.ae`'s
   `verifyMethod` throws it as a `VerifyError` at each method's start, before type checking or inference and with no failover
@@ -1919,3 +1919,24 @@ every run light. The loader takes the JVMS's verdict on the 39 of `:hotspot-diff
   `pending` (38 and 1); the same rows with the 39 as stated: 911 pass, "passes now: --record" for the 39, the build's re-record.
 - `gate_key` (`bin/arbace-go --gate-key`, `ARBACE_HOST_EXE` unset) `b9a1a68f...` before, `abef7fc8...` after: `arbace/lang` moves it, as
   expected; the window's build carries it.
+- **Queue 660's review** (the Mac, an independent read of the SE 26 text: no blocker, the 39 right; `c825d3c48` the citations,
+  methodInitialStackFrame §4.10.1.5) and its findings taken here:
+  - C1: `vtype`'s bad verification type tag and `decodeMap`'s reserved frame type (128-246) are `VerifyError`s too (4.7.4 names no class,
+    4.8 exempts only StackMapTable's length, its checks not reaching a frame, `parseCodeAttribute` wants a well-formed stack map: 4.10.1,
+    5.4.1), HotSpot's texts kept; C2: `scan`'s three exception-table pcs not at an instruction (start_pc, end_pc, handler_pc) are
+    `VerifyError`s (4.10.1.5 handlersAreLegal, 4.10.2.2; not 4.8's, so not 5.3.5's ClassFormatError), HotSpot's texts kept. The checker
+    (`arbace/repr/jvm/checks.ae`) states the same, `:link` VerifyError, for `:stackmap-tag`, `:stackmap-frame` (already so) and
+    `:handler-start`, `:handler-end`, `:handler-pc`; no case of the 2,242 reaches them (`checks-results.edn` re-recorded: no verdict moved).
+    The exception table's range (`:exception-range`: start before end, end within the code; BytecodeFile.ae's parse) stays a
+    ClassFormatError: the own format corpus states it so (`handler-empty`, `handler-past-end`, 10 cases), left for a ruling.
+  - C3: every failure the verifier throws is now a `VerifyError`, so a version 50 class fails over to type inference on each (4.10.1:
+    "If, and only if, a class file's version number equals 50.0, then if the type checking fails, a Java Virtual Machine implementation
+    may choose to attempt to perform verification by type inference", and then "in all cases where verification by type checking
+    fails"); before, the tag, frame-type and exception-table ClassFormatErrors did not fail over. The args check's lack of failover
+    changes no outcome (inference's first frame refuses it too).
+  - The instrument's rule texts (`test/jvm/bytecode_jvms.ae`, patches (a) and (b)): the frame classes on 4.10.1.4, 4.9.1 and 4.9.2 where
+    4.7.4's "greater than the maximum" does not reach (7 of the 14); the Plain49 members' classes on 4.10.2.2 and 4.9.2;
+    args-locals-inference on 4.9.1 and 4.10.2.2's local-index rule; invokespecial-class on validSpecialMethodClassType. `jvms derive
+    --record`: only `:classes`' `:jvms` texts moved, the 900's ids, verdicts, classes and whys unchanged; the `:review` reworded by hand
+    where it said 4.8 "leaves StackMapTable out of format checking". `jvms control` (patch (c)) judges each mutant against its own entry
+    with the other verdict, so a judge blind to the verdict is caught.
