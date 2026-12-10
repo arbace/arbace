@@ -360,6 +360,22 @@ The modules are `test/haskell/rare/` (the three and `S4.hs`, more commands and q
 and lines, mode `:full` byte for byte). The forms of the corpus's modules that use `proc` as a
 variable (Cabal, process, unix) are unchanged.
 
+Correction (2026-12-10, branch `hs-rare-1210`): of this section's work only the paragraph above reached main
+(cc6d2bf10, 2026-11-07, which took branch `haskell-pp`'s text in): `test/haskell/rare/`, the converter's fixes and
+step 10 of `bin/lib/repr-haskell/test` were never committed, so the oracle tier's `haskell-native-oracle` failed on
+`native-check.txt`'s four `test:rare` lines. The four modules were recovered on 2026-12-10 from the repository's
+unreachable blobs (`git fsck --unreachable --no-reflogs`; a `git add` of `haskell-pp` that no commit kept): `S1.hs`
+81b6c2de, `S2.hs` 1cac40d6, `S3.hs` 2356dbdb, `S4.hs` 79a498e3, one blob each, a draft: GHC 9.14.1 rejects the
+drafts of `S1.hs` (`type` in the export and import lists) and `S3.hs` (`\case`, a multi-way `if`) with
+`native-check`'s flags (`-haddock`), so `ExplicitNamespaces` was added to `S1.hs`'s pragmas and `LambdaCase,
+MultiWayIf` to `S3.hs`'s, nothing else changed. `native-check` over them, both modes: 4 of 4 trees equal, all four
+counted `converter` (the trees equal, the converter rejecting both readers' dumps: `HsProc`, the quasi-quotes,
+`S2.hs`'s `Don't know how to create ISeq from: arbace.lang.Symbol`), which the check counts as a pass. The
+converter's fixes listed above and step 10 survive only as unreachable blobs too (`convert.ae` 1da00071, on
+`da3f92d48`'s version, 84 lines apart; `bin/lib/repr-haskell/test` f0116702, step 10 on the helper live, before
+ORS12's records); taking them in is left open: until then step 10 does not exist and the forms level of the rare
+syntax is not checked.
+
 ## The native reads' inputs (2026-11-07, branch `haskell-90`)
 
 Since the crop's independence work (doc/haskell/FRONTEND-SURVEY.md, "As built: the crop's independence") the native reader is

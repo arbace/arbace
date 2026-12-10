@@ -1,93 +1,65 @@
 # Agenda
 
-Where the work stands, as of 2026-12-09, 09:30 UTC. This file is rewritten as things change. The history is in
-[JOURNAL.md](JOURNAL.md) and in the journals at the tags (list at the end). The agenda before this rewrite (272 lines, as of
-2026-12-06) is at commit `e1b520659`: `git show e1b520659:doc/AGENDA.md`.
+Where the work stands, as of 2026-12-10, 13:45 UTC. This file is rewritten as things change. The history is in
+[JOURNAL.md](JOURNAL.md) and in the journals at the tags (list at the end). The agenda before this rewrite (as of 2026-12-09,
+09:30) is at commit `07c99b139`: `git show 07c99b139:doc/AGENDA.md`.
 
-## The milestone `arbace-reaps-15-crops-v1`
+## The goal: the great-great milestone with the class-file crop at 100%
 
-The goal "100% for rust and riscv" (the user's /goal; before it, 2026-12-03: "100% for rust independence and ghidra completeness")
-holds on the milestone line: Rust at 100/100/100 (the records of 2026-12-08), RISC-V assembly at 100 (the RISC-V line, RV7-RV9+).
-The milestone (the user, 2026-12-07): fifteen crops, the REAP matrix's 60 of 60 cells at 100% completeness (none by design,
-deferred or pending; n/a and budget classes outside the denominator, each citing the user's decision), every crop 100/100/100 in
-`bin/crops-score`; no re-seed and no clean run: one essential gate.
+The user's /goal (2026-12-09): the great-great milestone (doc/GREAT-GREAT-SURVEY.md, GGS1-GGS24 (a)) with the JVM class-file
+crop at 100/100/100 in `bin/crops-score` first; JavaScript after the milestone. **Stop before GG3** (the freeze) for the user's
+evaluation. GG1 (the seeds out to release assets: the seed `c8aea390` published, the user's word) and GG2 (the old history by
+pin, `bin/arbace-2026`) are built on `gg12-1209`, merged into the window.
 
-- **The line** (`jb5-host-1208` on mac): next (n3), the RISC-V line (`asm-rv-1207`), queue 629 (D625's rulings, the Java rows
-  classed), the Rust records (`rust-records-1208`), queue 622 (JB5: java.base 96.1% of its API's members; JB5Own's golden review),
-  the alliin harvest (`alliin-harvest-1208`) and the core survey (doc/CORE-SURVEY.md).
-- **The gate build** at key `be3d7933` (2026-12-08, 13,179 s), in `.tmp/gate-exe/be3d7933e0b62a1d2e18`.
-- **Done (2026-12-08):** the tag `arbace-reaps-15-crops-v1` on `cc380a1e7`, pushed to origin with main; the journal started
-  over. Before that, 622's compiled rows were recorded on the gate build (t05627 and t08762 pass; t05627 leaves `:util-classes`)
-  and the matrix and scores re-recorded (`3aa1334c2`: `bin/reap` 60 of 60 cells, `bin/crops-score --judge --strict` and
-  `bin/records-check` 0 problems).
-- **The essential gate:**
-  - its first run (150 min) failed two RISC-V steps on the shared asm corpus, whose stamp was current while llvm's RISC-V
-    members were missing; nothing was pushed then;
-  - the corpus was extracted again and the gate run again on the same commit: passed (the two steps and the canary);
-  - the code fault is fixed on `asm-ensure-1208` (`64857dacf`), to merge after the tag (JOURNAL.md, 2026-12-08).
-- The milestone's record: doc/FULL-SUPPORT-SURVEY.md, "REAP v4's divergences".
-- **Cleaned up (2026-12-09, the user):** `.tmp/` 104 to 72 GB, the branches on mac 208 to 34 (JOURNAL.md, 2026-12-09; the
-  lists and the text archive in `.tmp/keep`). `rust-threads-1207`'s worktree stays until RF14a is done: its caches name it.
+- **Main** is at the tag `arbace-reaps-15-crops-v1` (`cc380a1e7`, 2026-12-08) plus the masked gate's advance (JOURNAL.md,
+  2026-12-09 evening to 12-10 night). **next** is at `07c99b139` (`gate_key` `7ba746101d6c14baf188`): the oracle pins and the
+  hosts' packages of 2026-12-10 (below), MLIR's row.
+- **The window** (`window-1210`, `733bde6e4` on mac): next with GG1/GG2, D628-2, JV4, JV5's gaps, JB1-JB4 (java.base) and MLS6;
+  `gate_key` `81a76a4d66ce`, javac's key `eb4a2b67a1d7` (the tool built, `.tmp/gate-exe/javac-eb4a2b67a1d78fed32cd`). Its gate
+  build started 12:47 (`.tmp/runs/gate-build-window-81a76a4d.log`; its own stage 0: gg12's seed scripts move the pins line).
+  After it: JV4's and 641's re-records, b2j, the memld proof, Java's level rows (they give JB3's 21 cases the level records
+  `bin/reap` misses), `bin/j2g-edge verify`, `bin/reap` and `bin/crops-score --record`, the window's essential gate, main advanced
+  and pushed, the arm64 executable for the Mac.
+- **Tonight's batch** (`.tmp/runs/javac-batch-1210.md`, after the window's gate build): jb6-reader and javac's tool at its key, JB6's
+  host steps, 640's pack, then the class-file crop's line: `jv9-jar-1210` (`d43a1ceb3`: jv6, 644, 645, 646 with the patches
+  0003-0006, 647's fixes, 648's rulings, 649's planner fixes, 650's resolver; keys gate `983d8410`, javac `29d3f96a`) in place of
+  `jv7-three-1210`; javad built on Arbace, JV7's whole AOT run, the eval re-record before the AOT record (647), check-b2j's and
+  the javad source re-records; then JV9's splice (the two `:awaits-pins` marks dropped after the pack).
+- **The next window**: `jvm-world-1210` (`ba470f161`: RT.load's `__init` from a bound class loader, the `:load-class-files` case;
+  a program's key through a temporary name), keys gate `c3f8f839`, javac `cc1aa0bd`, runtime `054902a5`.
 
 ## The crops' scores
 
-`bin/crops-score` on the line (2026-12-08): every one of the fifteen crops at **100% completeness, 100% maturity and 100%
-independence**: Clojure, Java, Go, C, C++, OCaml, Scheme, Haskell, Rust, LLVM IR, Python, x86-64, arm64 and RISC-V assembly,
-WebAssembly. Their REAP cells: 60 of 60 at 100% (none by design, deferred or pending; n/a and budget classes outside the
-denominator, each on the user's ruling). The matrix's counts are in doc/FULL-SUPPORT-SURVEY.md, "REAP v4's divergences".
+`bin/crops-score` on main: the fifteen crops at 100/100/100 (2026-12-08). MLIR, the sixteenth, at 100 on next (2026-12-09
+afternoon, `mac/mlir2-row-3`). The class-file crop (no row on next yet): the scratch splice gives 74.9 / 93.5 / 100.0 as recorded
+and 99.9 / 100.0 / 100.0 with tonight's records (648); eval's last deferred case, `:load-class-files`, is the next window's.
 
-Beyond the fifteen: MLIR's row, landed on next on 2026-12-09 as the sixteenth (64 of 64 cells checked, 0 problems; MLIR at
-99.5 / 100 / 100, 99.8% without by design, at 969b330a3), the class files crop (no row yet), JavaScript (surveyed).
+## The class-file crop's rulings (2026-12-10, the user, each as recommended)
+
+644-1 (a) alliin's fixes as a patch series (`jvm/alliin/patches/`, GNU patch `--fuzz=0`); 645-1..3 (a) the AOT route by
+decompilation (`bin/jvmi aot`); 646-1 (a), 646-2 (a) the three patterns and the sample stops classed; 647-1 (a) the frozen
+corpus's `:frozen-core` and `:frozen-shadowed` n/a, the other four fixed; 647-2 (a) bytecode-check's 900 HotSpot-verdict mutants
+beside (judge 1.0); 647-3 (a) an AOT case passes when either route passes it; 647-4 (a) `javad-build` keys the host `:javad`.
+
+## Every oracle toolchain pinned (2026-12-10, the user)
+
+As extracted apks in the main checkout's `.tmp`, never installed (doc/ALPINE.md): rustc 1.99.1, Python 3.14.10, Chez 10.3.0,
+OCaml 5.5.0, LLVM/Clang/lld 23.1.5, Chibi 0.12, riscv-none-elf-gcc 16.2.0, GCC 15.2.0 (the system gcc stays: the system's
+compiler) and GHC 9.14.1 (run at the recorded paths in a private mount namespace). The system copies removed on both hosts, with
+every package no project needs: the lines 57 and 50 names, 46 shared, the 15 differences accepted (next `07c99b139`, verified on
+both hosts). Open: haskell-native-oracle's `test/haskell/rare/` never committed and stg-progs' `samples/LibSystem` stale (an agent
+on `hs-rare-1210`).
 
 ## Next, in rough order
 
-1. **After the tag (12-09).**
-   - Merged into next (2026-12-09): `asm-ensure-1208` (`b08765213`), kernel-demo K1's fixes (`347bfdf96`, its journal entry moved
-     into this journal), and MLIR's row (below). next is at a new `gate_key` (`7ba746101d6c14baf188`): its gate build is queued
-     under the heavy lock (`.tmp/runs/gate-build-next-7ba74610.log`), for tonight's essential gate.
-   - The user: retire /root/alliin and /root/jdk26slim (main is pushed with the harvest).
-   - MLIR's row (ML11): landed on next (`cb9ccfac8` the merge of `mac/mlir2-row` bd8258eb7, `7a4afac4f` doc/mlir/ROW.md §7's
-     splice and hand edits, `4797827e7` the follow-up `mac/mlir2-row-2` e6f44a606 with M5's read 16,569 / 5 / 2). Left: its budget
-     measured on this host (`mlir-essential` at its first pass tonight against the 120 s chain target; `mlir-full` 933 s on the VM
-     against its 864 s half share: 633-D14's fallbacks). Since, `mac/mlir2-row-3`'s heads fast-forwarded (L9, E1j, P7, N12 with the
-     user's 633-N11 (d) and 633-N9 (b)); MLS6 (`mac/mlir2-M-tablegen` 100a0d6db) held for the next key window (`gate_key` to
-     `dc7ec7c8`). The user's rulings of the afternoon: 633-D20 (a) (the by-design
-     rows where mlir-opt behaves as Arbace: n/a), 633-D21 (a) (the bytecode oracle record's `:rejected` rows n/a, the record wired
-     once its 1,458 `:not-read` rows are read), 633-D22 (a) (rsqrt: this host's VRSQRTPS recorded and ported); the Mac applies them.
-     Left for 100: the six portable rows (two math passes, the JIT's object file), pass-not-simulated's three (`-canonicalize`'s
-     driver), rsqrt and the three inline-asm runs; about 3 working days (2026-12-12), 12-14 with the bytecode record's reads.
-     Outside MLIR, `bin/gate-subsets crops --check` finds LLVM's, C's dg and Scheme's subsets stale against their rule, on main too.
-   - JO5's masked gate (jdk26u fully optional; its `--full --clean` and `--weekly` nights not yet, the user 2026-12-09), the Ghidra re-judge, D628-2 (`new C<T>()` falls back to javac), MLS6 (the TableGen
-     move, on the Mac).
-   - RF14a phase 3: Rust's front compiled (branch `rf14a-compiled-front` 5790ad797, RF14A-NOTES.md): its build, then its time
-     against the interpreted 1h53m.
-   - Kernel-demo K1's fixes merged (`mac/kernel-k1-1207` at 15c013bc3: repr/c's `__typeof_unqual__`, `__auto_type`, extended
-     asm as SPEC §7.9's `c/asm`, `-funsigned-char`, directives placed by binary search; it touches repr/c, in `gate_key`, so after
-     the tag; its journal entry moves into the new journal).
-2. **The crops to complete**, each a crop of its own (the user, 2026-12-08): MLIR (above), then JVM class files, then JavaScript.
-   - Class files ([classes/CLASSFILE-CROP-SURVEY.md](classes/CLASSFILE-CROP-SURVEY.md)): JV0-JV3 built; alliin's decompiler
-     captured (`jvm/alliin/`, 2026-12-08). Next JV5 proper (its 281 sources as Java forms, about 12-14 MB, built as an Arbace
-     program, the fixpoint on Arbace, the oracle once by hand; 4-7 days), JV6 (the nine modules' 9,862 classes), JV8 (b2j, also the
-     answer for classes javac did not make), JV11 (the `.clj` emitter).
-   - JavaScript ([js/JS-SURVEY.md](js/JS-SURVEY.md)): the user's scope, single-page HTML+WebGPU apps and Bun apps first; JSS1-JSS28
-     open, JSS28 first.
-3. **The nine modules on Arbace** (the user, 2026-12-08): java.base, java.compiler, jdk.compiler, jdk.internal.opt, jdk.jartool,
-   jdk.jdeps, jdk.jlink, jdk.unsupported and jdk.zipfs supported well, except parts that make no sense (each a by-design class by
-   the user's decision). java.base's JB6-JB8 first (doc/go/JAVA-BASE-SURVEY.md), then the same method for the other eight: the API
-   per module, then their jtreg areas (jar, javap, jdeps, jlink, jmod, zipfs, langtools).
-4. **The kernel-demo** (/root/kernel-demo; Linux 7.3.8 → forms → Rust by c2r, booting identically; KDS1-KDS15). **K1 done**
-   (2026-12-08): all 539 vmlinux units read by repr/c, printed back byte for byte, their printed C compiled to the reference's
-   objects byte for byte; vmlinux, bzImage and System.map identical; the boot 128 of 129 lines (the kvm-clock offset, KDS6's
-   timing class). The demo's branch `k1-print-proof` (b148736) to merge. Next K2, the translator c2r, with KDS20-KDS24 to decide
-   (a compiled host for kernel-scale reads, headers parsed once across units, ci's checker over the units, stage 0's stack for
-   deep nesting, a boot-level mutant control).
-5. **The great-great milestone** (doc/GREAT-GREAT-SURVEY.md, GGS1-GGS24 (a), the user 2026-12-09): arbace/arbace renamed
-   arbace-2026, a fresh arbace from its final tag's tree, the side parts trimmed (the box; its entangled parts deferred). GG1 (the
-   seeds out to release assets) and GG2 (the old history by pin, `bin/arbace-2026`) now, light, one key window; GG3-GG5 (the freeze,
-   the cut and the trim, the proof by a clean run cloned from GitHub) after MLIR's 100 and JV5; GG6 after the cut.
-6. **The refocus**, in the fresh repo: the common representation (doc/CORE-SURVEY.md: CRS1 (c)
-   and CRS2 (b) decided, the kernel borrowing MLIR's op/region shape; CRS3-CRS24 open), speed and space, the bridges between the
-   core and the crops' native formats.
+1. The window's gate build, its re-records and essential gate, main advanced (above).
+2. Tonight's batch and JV9's splice: the class-file crop at 100/100/100 (its last eval case in the next window).
+3. **Stop before GG3** for the user's evaluation; then GG3-GG5 (the freeze, the cut and the trim, the clean run cloned from
+   GitHub), GG6 after the cut.
+4. After the milestone: JavaScript ([js/JS-SURVEY.md](js/JS-SURVEY.md); single-page HTML+WebGPU apps and Bun apps first,
+   JSS1-JSS28 open); the nine modules on Arbace (java.base's JB6-JB8, then the other eight); the kernel-demo's K2 (c2r; KDS20-KDS24
+   to decide); RF14a phase 3 (Rust's front compiled); the refocus in the fresh repo (doc/CORE-SURVEY.md: the common representation,
+   CRS3-CRS24 open).
 
 ## The Ghidra demo (as of 2026-12-06; re-judged after the tag)
 
@@ -120,7 +92,7 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
   removing a worktree, grep the run scripts and caches for its absolute paths.
 - **Heavy lock:** N slots (4 on this host), each job capped by cgroup at 125% of its declaration.
 - **Branches:** work branches go to `mac`; GitHub's origin holds only main and the frozen branches.
-- **The Mac:** queue 633 (MLIR); reviews and small tasks. The host writes the journal, the agenda and tags.
+- **The Mac:** the class-file crop's light parts (queue 636-651); reviews and small tasks. The host writes the journal, the agenda and tags.
 - **/root/alliin and /root/jdk26slim** are the user's to retire: nothing here touches them (2026-12-08).
 - **The Ghidra demo:** its own repo, Ghidra pinned and never edited; only general machinery goes into Arbace.
 
