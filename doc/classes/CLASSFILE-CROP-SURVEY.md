@@ -1161,7 +1161,12 @@ branch leaves: `(label :once-N TEST ELSE)`, TEST cond-form's tests with `(do)` a
   else if (C && d) T else E` (the printer does not fold `||`), whose outer else, the second test with the copy of T, measures
   34,219: read again it takes a once label, so alliin's forms round trip differs there (not a check of any gate step; every
   committed corpus is below a ninth of the bound in either shape). The fix is the printer's: fold a test tree whose leaves are
-  one then and one else back into `||` and `&&`.
+  one then and one else back into `||` and `&&`. *Closed by queue 636 (2026-12-10, branch `printer-fold-1210`)*: print.ae's
+  `fold-cond` finds an expanded condition's two leaves and the `&&`, `||` and `!` over its tests, kept only when the forms
+  cond-form and simplify make of it are the forms printed (an if statement's with a `||` or an inner `!`, a once label's, a
+  `?:`'s and a pattern value's of two tests or more); `AssignmentExprent`'s if prints as the source's `||`, and its printed
+  text read again without javac (`bin/repr-java read --no-javac`) gives the committed forms byte for byte (`REPR_JAVA_PRINT_FOLD=0`
+  prints as before; `=values`, the statements' fold off, gives a sixth once label read again).
 
 **C: ForkJoinPool's worker factory** (alliin's `ContextUnit` makes its pool with
 `new ForkJoinPool(n, factory, null, false)`, its factory naming the threads). jrt's own pool (`go/arbace/jrt/forkjoin.ae`) takes

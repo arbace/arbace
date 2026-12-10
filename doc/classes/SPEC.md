@@ -1081,7 +1081,12 @@ explicit and `(break :once-N)` ends it where it can complete normally; what foll
 (a loop's `recur`) comes after the label; `N` is the label's depth among such labels. Below the bound
 (every corpus Arbace commits: the largest such else in jdk26u's sources and tests is about a tenth of
 it) the form is the nested one. The printer folds the label back into the source's `if (x instanceof T
-t && c) A else B`.
+t && c) A else B`, and since queue 636 (2026-12-10) any condition with patterns back into its `&&`, `||` and
+`!` (print.ae's `fold-cond`: the two branches found among the tests' leaves, the condition over the tests kept only
+when the forms this section gives for it are the forms printed): an if statement's with a `||` or an inner `!`
+(`if (x instanceof A a && a.p() || x instanceof B b && b.q())`, which a chain of else-ifs would give a longer
+else, enough to cross the bound when read again), a `?:`'s and a pattern value's of two tests or more (`x
+instanceof T t && t.p() ? a : b`, `a == b && x instanceof T t && t.p()`), and a once label's that holds them.
 
 ### 5.9 Exceptions and monitors
 
