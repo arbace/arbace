@@ -4,7 +4,7 @@
 import os, re, subprocess, sys
 src, work = sys.argv[1], sys.argv[2]
 tests = sys.argv[3:] or sorted(f for f in os.listdir(src) if f.startswith('riscv') or (src.rstrip('/').endswith('lld-riscv64') and f.endswith('.s')))
-env = dict(os.environ, PATH='/usr/lib/llvm23/bin:' + os.environ['PATH'])
+env = dict(os.environ, PATH=(os.environ.get('REPR_ASM_LLVM_BIN') or os.environ.get('REPR_LLVM_BIN') or '/usr/lib/llvm23/bin') + ':' + os.environ['PATH'])  # the user, 2026-12-10: the pinned 23.1.5's wrappers when taken
 for t in tests:
     p = os.path.join(src, t)
     lines, cur = [], ''

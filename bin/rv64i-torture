@@ -10,6 +10,11 @@
 #                                            a deterministic tar.xz with its .sha256 and .manifest.edn in test/asm/rv64i/packs/ (the
 #                                            manifest names the compiler, its flags, the pins, every unit's digest and every compile that
 #                                            failed with its reason); scratch in .tmp/rv64i-torture/work
+#   bin/rv64i-torture gcc fetch|take|which   the user, 2026-12-10: riscv-none-elf-gcc 16.2.0 with binutils and newlib at their pin, never installed:
+#                                            tools/riscv/gcc-apks.sha256's apks into the main checkout's .tmp/pinned-apks (fetch: the main
+#                                            checkout only, dl-cdn then mirror.latigo.net, each by its SHA-256), extracted into its
+#                                            .tmp/riscv-none-elf-gcc-16.2.0/root (take: a worktree's too), its usr/bin first on PATH and
+#                                            named ARBACE_RISCV_GCC for make's gcc16 (which: the gcc, its version; bin/lib/rv64i-torture/riscv-gcc-pin.bash)
 #   bin/rv64i-torture verify                 each pack's SHA-256 against its pin and its members against the manifest's digests (no tool)
 #   bin/rv64i-torture check [--producer P] [--level L] [--only LIST] [--no-relax] [--record]
 #                                            the AOT path: every unit of the packs assembled by Arbace's assembler (arbace.asm.riscv64.obj,
@@ -43,6 +48,8 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_path # the user, 2026-12-10: LLVM, Clang and lld 23.1.5 at their pin (the tree bin/repr-llvm llvm take extracts, else the host's when at the pin)
+. "$root/bin/lib/rv64i-torture/riscv-gcc-pin.bash"; riscv_pin_path # the user, 2026-12-10: riscv-none-elf-gcc 16.2.0 at its pin (the tree bin/rv64i-torture gcc take extracts, else the host's when at the pin)
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/rv64i-torture/test-flags"
 packs=${RV64I_TORTURE_PACKS:-$root/test/asm/rv64i/packs}
@@ -61,18 +68,19 @@ edn_get() { sed -n "/$1/,/:top\|:license/s/^ *:$2 \"\\(.*\\)\"/\\1/p" "$root/tes
 producer_setup() {
   case $1 in
     clang23)
-      PRODUCER_BIN=/usr/bin/clang-23
+      PRODUCER_BIN=$(command -v clang-23 || echo /usr/bin/clang-23) # the user, 2026-12-10: the pinned tree's first on PATH
       # (615, RVS63 (b): clang's default -faddrsig, its `.addrsig` and `.addrsig_sym` written as llvm-mc writes them)
       PRODUCER_FLAGS="--target=riscv64-linux-musl -march=rv64gc -mabi=lp64d -fno-pic -fno-pie"
       PRODUCER_INC=$($PRODUCER_BIN --target=riscv64-linux-musl -print-resource-dir)/include
       PRODUCER_OLD="-Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types -Wno-error=deprecated-non-prototype -Wno-error=strict-prototypes" ;;
     gcc16)
-      PRODUCER_BIN=/usr/bin/riscv-none-elf-gcc
+      PRODUCER_BIN=$ARBACE_RISCV_GCC # the user, 2026-12-10: the pinned tree's, else the host's when at the pin, else a name no command has
       PRODUCER_FLAGS="-march=rv64gc -mabi=lp64d -fno-pic -fno-pie -D__linux__=1 -D__unix__=1"
       PRODUCER_INC=$($PRODUCER_BIN -print-file-name=include)
       PRODUCER_OLD="-Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=return-mismatch -Wno-error=declaration-missing-parameter-type" ;;
     *) die "producer is clang23 or gcc16, not $1" ;;
   esac
+  [ "$PRODUCER_BIN" != "$riscv_pin_absent" ] || die "no riscv-none-elf-gcc at the pin: $(riscv_pin_why)"
   [ -x "$PRODUCER_BIN" ] || die "$PRODUCER_BIN is not here"
   PRODUCER_VERSION=$($PRODUCER_BIN --version | sed -n 1p)
   # the work directory's and the corpus's paths out of the assembly (.file, line markers, .string): the packs are the same wherever made
@@ -627,6 +635,14 @@ cmd_eval() {
 
 case ${1:-} in
   make) shift; cmd_make "$@" ;;
+  gcc) case ${2:-} in
+         fetch) riscv_pin_fetch ;;
+         take) riscv_pin_take ;;
+         which) ( unset ARBACE_RISCV_GCC ARBACE_RISCV_GCC_ROOT; riscv_pin_env
+                  if riscv_pin_have; then echo "riscv-gcc: $ARBACE_RISCV_GCC ($("$ARBACE_RISCV_GCC" --version 2>&1 | head -1))${ARBACE_RISCV_GCC_ROOT:+, the pinned tree $ARBACE_RISCV_GCC_ROOT}"
+                  else echo "riscv-gcc: none at the pin ($(riscv_pin_why))"; exit 1; fi ) ;;
+         *) echo "usage: bin/rv64i-torture gcc fetch|take|which" >&2; exit 2 ;;
+       esac ;;
   verify) cmd_verify ;;
   check) shift; cmd_check "$@" ;;
   run) shift; cmd_run "$@" ;;

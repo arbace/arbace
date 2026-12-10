@@ -134,16 +134,18 @@ oracle_get() {  # PIN ID: the member's path
 oracle_host_id() {  # TOOL
   case $1 in
     gcc)
-      local g c
-      g=$(command -v gcc) || { echo none; return; }
-      g=$(readlink -f "$g"); c=$(readlink -f "$(gcc -print-prog-name=cc1 2>"$TMPDIR/oracle-gcc.err")" 2>"$TMPDIR/oracle-gcc.err")
-      { gcc --version 2>"$TMPDIR/oracle-gcc.err" | head -1
+      # the user's ruling of 2026-12-10: the gcc at its pin (ARBACE_GCC, its driver ARBACE_GCC_BIN; the headers by their recorded
+      # paths under ARBACE_GCC_ROOT, the tree; bin/lib/repr-c/gcc-pin.bash), else the PATH's
+      local g c x=${ARBACE_GCC:-gcc}
+      g=$(command -v "${ARBACE_GCC_BIN:-gcc}") && command -v "$x" > "$TMPDIR/oracle-gcc.err" || { echo none; return; }
+      g=$(readlink -f "$g"); c=$(readlink -f "$("$x" -print-prog-name=cc1 2>"$TMPDIR/oracle-gcc.err")" 2>"$TMPDIR/oracle-gcc.err")
+      { "$x" --version 2>"$TMPDIR/oracle-gcc.err" | head -1
         sha256sum < "$g" | cut -c1-64
         if [ -f "$c" ]; then sha256sum < "$c" | cut -c1-64; else echo "no cc1"; fi
         awk '{print $2}' "$root/test/c/host/headers.sha256" 2>"$TMPDIR/oracle-gcc.err" | while read -r h; do
-          if [ -f "$h" ]; then sha256sum "$h"; else echo "missing $h"; fi; done; } | sha256sum | cut -c1-64 ;;
+          if [ -f "${ARBACE_GCC_ROOT:-}$h" ]; then printf '%s  %s\n' "$(sha256sum < "${ARBACE_GCC_ROOT:-}$h" | cut -c1-64)" "$h"; else echo "missing $h"; fi; done; } | sha256sum | cut -c1-64 ;;
     chez) oracle_scheme_id "${CHEZ:-chez}" --version /usr/lib/csv10.3.0/ta6le/petite.boot /usr/lib/csv10.3.0/ta6le/scheme.boot /usr/lib/csv10.3.0/ta6le/chez.boot ;;
-    chibi) oracle_scheme_id "${CHIBI:-chibi-scheme}" -V ;;
+    chibi) ARBACE_SCHEME_EXE=${ARBACE_CHIBI_BIN:-} oracle_scheme_id "${CHIBI:-chibi-scheme}" -V ;; # the user, 2026-12-10: the real executable's bytes when CHIBI is the pinned tree's wrapper
     ghc) oracle_ghc_id ;;
     rustc) oracle_rustc_id ;;
     cxx) oracle_cxx_id ;;
@@ -165,17 +167,19 @@ oracle_python_id() {  # steps.edn's :host-ids :python recipe (queue 320, from to
 oracle_scheme_id() {  # CMD VERSION-FLAG FILE...: bin/lib/gate-run.bash's gate_scheme_id (:chez, :chibi): the version line, the executable's
   # SHA-256 through its links, the FILEs' (Chez's boot files); none when the command is not installed
   local c=$1 v=$2 x f; shift 2
-  x=$(command -v "$c") || { echo none; return; }
+  x=$(command -v "${ARBACE_SCHEME_EXE:-$c}") || { echo none; return; }
   { "$c" "$v" 2>&1 | head -1
     sha256sum < "$(readlink -f "$x")" | cut -c1-64
     for f in "$@"; do if [ -f "$f" ]; then sha256sum < "$f" | cut -c1-64; else echo "missing $f"; fi; done; } | sha256sum | cut -c1-64
 }
 oracle_ghc_id() {  # GT9's :host-ids :ghc recipe (test/gate/crops/haskell.edn, steps.edn): ghc's --version line, then the SHA-256 of
   # {libdir}/../bin/ghc-[0-9]* and of {libdir}/package.conf.d/ghc-[0-9]*.conf (a glob with no file: "missing GLOB"); none without ghc
-  command -v ghc > "$TMPDIR/oracle-ghc.err" || { echo none; return; }
+  # the user's ruling of 2026-12-10: the ghc at its pin (ARBACE_GHC, bin/lib/repr-haskell/ghc-pin.bash: the pinned tree's wrapper, else the
+  # host's when at tools/hsdump/GHC_VERSION, else a name no command has: none), else the PATH's
+  command -v "${ARBACE_GHC:-ghc}" > "$TMPDIR/oracle-ghc.err" || { echo none; return; }
   local d g p m
-  d=$(ghc --print-libdir 2>"$TMPDIR/oracle-ghc.err")
-  { ghc --version 2>"$TMPDIR/oracle-ghc.err" | head -1
+  d=$("${ARBACE_GHC:-ghc}" --print-libdir 2>"$TMPDIR/oracle-ghc.err")
+  { "${ARBACE_GHC:-ghc}" --version 2>"$TMPDIR/oracle-ghc.err" | head -1
     for g in "$d/../bin/ghc-[0-9]*" "$d/package.conf.d/ghc-[0-9]*.conf"; do
       m=0
       for p in $g; do [ -f "$p" ] && { sha256sum < "$p" | cut -c1-64; m=1; }; done
@@ -196,27 +200,30 @@ oracle_rustc_id() {  # GT9's :host-ids :rustc recipe (test/gate/crops/llvm-rust.
 }
 oracle_cxx_id() {  # bin/lib/gate-run.bash's gate_cxx_id (the :cxx host, CX10; GT9's :host-ids :cxx): g++'s and clang++'s --version lines, the digests of
   # their drivers, cc1plus and clang's binary through their links, and of the headers C++'s checks read (test/cpp/host/headers.sha256's); none without either
-  local g c p
-  g=$(command -v g++) && c=$(command -v clang++) || { echo none; return; }
-  g=$(readlink -f "$g"); c=$(readlink -f "$c"); p=$(readlink -f "$(g++ -print-prog-name=cc1plus 2>"$TMPDIR/oracle-cxx.err")" 2>"$TMPDIR/oracle-cxx.err")
-  { g++ --version 2>"$TMPDIR/oracle-cxx.err" | head -1
-    clang++ --version 2>"$TMPDIR/oracle-cxx.err" | head -1
+  local g c p x=${ARBACE_GXX:-g++}
+  # the user, 2026-12-10: the clang++ at its pin (ARBACE_CLANGXX, bin/lib/repr-llvm/llvm-pin.bash), its binary's bytes under ARBACE_LLVM_ROOT (the tree; empty for the host's);
+  # and g++ at its pin (ARBACE_GXX, its driver ARBACE_GXX_BIN, the headers under ARBACE_GCC_ROOT: bin/lib/repr-c/gcc-pin.bash)
+  g=$(command -v "${ARBACE_GXX_BIN:-g++}") && command -v "$x" > "$TMPDIR/oracle-cxx.err" && command -v "${ARBACE_CLANGXX:-clang++}" > "$TMPDIR/oracle-cxx.err" || { echo none; return; }
+  g=$(readlink -f "$g"); c=${ARBACE_LLVM_ROOT:-}/usr/lib/llvm23/bin/clang++; p=$(readlink -f "$("$x" -print-prog-name=cc1plus 2>"$TMPDIR/oracle-cxx.err")" 2>"$TMPDIR/oracle-cxx.err")
+  { "$x" --version 2>"$TMPDIR/oracle-cxx.err" | head -1
+    "${ARBACE_CLANGXX:-clang++}" --version 2>"$TMPDIR/oracle-cxx.err" | head -1
     sha256sum < "$g" | cut -c1-64
     if [ -f "$p" ]; then sha256sum < "$p" | cut -c1-64; else echo "no cc1plus"; fi
-    sha256sum < "$c" | cut -c1-64
+    if [ -f "$c" ]; then sha256sum < "$c" | cut -c1-64; else echo "missing $c"; fi
     awk '{print $2}' "$root/test/cpp/host/headers.sha256" 2>"$TMPDIR/oracle-cxx.err" | while read -r h; do
-      if [ -f "$h" ]; then sha256sum "$h"; else echo "missing $h"; fi; done; } | sha256sum | cut -c1-64
+      if [ -f "${ARBACE_GCC_ROOT:-}$h" ]; then printf '%s  %s\n' "$(sha256sum < "${ARBACE_GCC_ROOT:-}$h" | cut -c1-64)" "$h"; else echo "missing $h"; fi; done; } | sha256sum | cut -c1-64
 }
 oracle_llvm_id() {  # GT9's :host-ids :llvm recipe (gt9-verbs: test/gate/steps.edn): llvm-as's --version lines, the digests of llvm-as, opt, lli and FileCheck of
-  # ${REPR_LLVM_BIN:-/usr/lib/llvm23/bin} and of ../lib/libLLVM.so.*; none without llvm-as
-  local b=${REPR_LLVM_BIN:-/usr/lib/llvm23/bin} f p m
+  # ${ARBACE_LLVM_ROOT:-}/usr/lib/llvm23/bin (the user, 2026-12-10: the pinned tree's real binaries; empty for the host's) and of ../lib/libLLVM.so.*; none without llvm-as at
+  # ${REPR_LLVM_BIN:-/usr/lib/llvm23/bin} (the pinned tree's wrappers, else the host's, bin/lib/repr-llvm/llvm-pin.bash)
+  local b=${REPR_LLVM_BIN:-/usr/lib/llvm23/bin} r=${ARBACE_LLVM_ROOT:-}/usr/lib/llvm23 f p m
   [ -x "$b/llvm-as" ] || { echo none; return; }
   { "$b/llvm-as" --version 2>"$TMPDIR/oracle-llvm.err"
     for f in llvm-as opt lli FileCheck; do
-      if [ -f "$b/$f" ]; then sha256sum < "$(readlink -f "$b/$f")" | cut -c1-64; else echo "missing $b/$f"; fi; done
+      if [ -f "$r/bin/$f" ]; then sha256sum < "$(readlink -f "$r/bin/$f")" | cut -c1-64; else echo "missing $r/bin/$f"; fi; done
     m=0
-    for p in "$b"/../lib/libLLVM.so.*; do [ -f "$p" ] && { sha256sum < "$(readlink -f "$p")" | cut -c1-64; m=1; }; done
-    [ $m = 1 ] || echo "missing $b/../lib/libLLVM.so.*"; } | sha256sum | cut -c1-64
+    for p in "$r"/lib/libLLVM.so.*; do [ -f "$p" ] && { sha256sum < "$(readlink -f "$p")" | cut -c1-64; m=1; }; done
+    [ $m = 1 ] || echo "missing $r/lib/libLLVM.so.*"; } | sha256sum | cut -c1-64
 }
 oracle_ocaml_id() {  # bin/lib/gate-run.bash's gate_ocaml_id (:ocaml, O8; GT9's :host-ids :ocaml is the same recipe): ocamlc's and ocamlopt's version lines, the
   # SHA-256 of their executables through their links, of compiler-libs' ocamlcommon (.cmxa, .a, .cma) and of the installed stdlib's archives
@@ -232,12 +239,12 @@ oracle_ocaml_id() {  # bin/lib/gate-run.bash's gate_ocaml_id (:ocaml, O8; GT9's 
 }
 oracle_host_version() {  # TOOL: its version line
   case $1 in
-    cxx) { g++ --version 2>"$TMPDIR/oracle-cxx.err" | head -1; clang++ --version 2>"$TMPDIR/oracle-cxx.err" | head -1; } | tr '\n' ';' | sed 's/;$//' ;;
+    cxx) { "${ARBACE_GXX:-g++}" --version 2>"$TMPDIR/oracle-cxx.err" | head -1; "${ARBACE_CLANGXX:-clang++}" --version 2>"$TMPDIR/oracle-cxx.err" | head -1; } | tr '\n' ';' | sed 's/;$//' ;;
     llvm) "${REPR_LLVM_BIN:-/usr/lib/llvm23/bin}/llvm-as" --version 2>"$TMPDIR/oracle-llvm.err" | sed -n 2p | sed 's/^ *//' ;;
-    gcc) gcc --version 2>"$TMPDIR/oracle-gcc.err" | head -1 ;;
+    gcc) "${ARBACE_GCC:-gcc}" --version 2>"$TMPDIR/oracle-gcc.err" | head -1 ;;
     chez) "${CHEZ:-chez}" --version 2>&1 | head -1 ;;
     chibi) "${CHIBI:-chibi-scheme}" -V 2>&1 | head -1 ;;
-    ghc) ghc --version 2>"$TMPDIR/oracle-ghc.err" | head -1 ;;
+    ghc) "${ARBACE_GHC:-ghc}" --version 2>"$TMPDIR/oracle-ghc.err" | head -1 ;;
     rustc) rustc --version 2>"$TMPDIR/oracle-rustc.err" | head -1 ;;
     ocaml) echo "ocamlc $(ocamlc -version 2>"$TMPDIR/oracle-ocaml.err")" ;;
     python) command python3 --version 2>&1 | head -1 ;;

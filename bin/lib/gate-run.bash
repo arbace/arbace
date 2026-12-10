@@ -8,6 +8,7 @@
 #   plan_inputs DIR      DIR/files.sha256 and DIR/hosts.edn, run_plan DIR [--rerun]: the plan
 #   step NAME HEAVY CMD  one step, logged, timed, measured (GT1); a heavy one under GATE_HEAVY_CMD
 #   record_pass, load_plan, run_one, report, pre_step, run_chain, chains_of, names_of
+#   stage0_builds DIR    whether bin/seed --build will build DIR (bin/seed --kept), for stage0's heavy lock (queue 655)
 #   inputs_unchanged NAME  the plan's file, pin and logic lines hashed again before a pass is recorded
 #   gate_prune [--dry-run] [--cheap] [--worktrees]  the store and the executables trimmed (GTS27 (a)); since GD4 every
 #                        cache of test/gate/caches.edn by its rule (GDS17 (a)); --cheap its cheap rules alone (a gate's start,
@@ -93,15 +94,17 @@ gate_env() {
 }
 
 gate_gcc_id() {  # the :gcc host's identity: gcc's --version line, its driver's, cc1's and the C checks' headers' SHA-256; none without gcc
-  local g c
-  g=$(command -v gcc) || { echo none; return; }
-  g=$(readlink -f "$g"); c=$(readlink -f "$(gcc -print-prog-name=cc1 2>"$TMPDIR/gate-gcc.err")" 2>"$TMPDIR/gate-gcc.err")
-  { gcc --version 2>"$TMPDIR/gate-gcc.err" | head -1
+  # the user's ruling of 2026-12-10: the gcc at its pin (bin/gate's gcc_pin_env, bin/lib/repr-c/gcc-pin.bash: ARBACE_GCC the tree's wrapper,
+  # ARBACE_GCC_BIN its driver, the headers by their recorded paths under ARBACE_GCC_ROOT; else the host's), the same bytes and lines
+  local g c x=${ARBACE_GCC:-gcc}
+  g=$(command -v "${ARBACE_GCC_BIN:-gcc}") && command -v "$x" > "$TMPDIR/gate-gcc.which" || { echo none; return; }
+  g=$(readlink -f "$g"); c=$(readlink -f "$("$x" -print-prog-name=cc1 2>"$TMPDIR/gate-gcc.err")" 2>"$TMPDIR/gate-gcc.err")
+  { "$x" --version 2>"$TMPDIR/gate-gcc.err" | head -1
     sha256sum < "$g" | cut -c1-64
     if [ -f "$c" ]; then sha256sum < "$c" | cut -c1-64; else echo "no cc1"; fi
     # the headers C's checks read through it (test/c/host/headers.sha256's paths: gcc's include directory, musl's /usr/include), their bytes now
     awk '{print $2}' "$root/test/c/host/headers.sha256" 2>"$TMPDIR/gate-gcc.err" | while read -r h; do
-      if [ -f "$h" ]; then sha256sum "$h"; else echo "missing $h"; fi; done; } | sha256sum | cut -c1-64
+      if [ -f "${ARBACE_GCC_ROOT:-}$h" ]; then printf '%s  %s\n' "$(sha256sum < "${ARBACE_GCC_ROOT:-}$h" | cut -c1-64)" "$h"; else echo "missing $h"; fi; done; } | sha256sum | cut -c1-64
 }
 plan_inputs() {  # plan_inputs DIR: DIR/files.sha256, DIR/hosts.edn and DIR/ancestors.txt
   local d=$1 jdk rel
@@ -594,11 +597,22 @@ report() {  # report NAME: a step's outcome, times, memory and summary lines
   [ "${sum_re[$n]:--}" = - ] || grep -E "${sum_re[$n]}" "$logs/$n.log" | tail -"${sum_n[$n]}" | sed 's/^/     /'
 }
 pre_step() {  # pre_step NAME REGEX LINES CMD...: before the plan, one after the other
+  # (queue 655: pre_heavy=yes, the caller's, runs it as the plan runs a :heavy true step, under GATE_HEAVY_CMD with
+  # ARBACE_HEAVY_HELD=1 inside, its admission GATE_STEP_MEM_GIB as HEAVY_MEM_GIB: bin/gate's stage0 when it builds)
   local name=$1 re=$2 nl=$3; shift 3
-  step "$name" "" "$@"; sum_re[$name]=$re sum_n[$name]=$nl; report "$name"
+  step "$name" "${pre_heavy:-}" "$@"; sum_re[$name]=$re sum_n[$name]=$nl; report "$name"
   if [ "$(cat "$logs/$name.status")" != 0 ]; then
     tail -20 "$logs/$name.log"; echo "== gate FAILED ($(secs "$start"))"; exit 1
   fi
+}
+# stage0_builds DIR: status 0 when the stage0 pre-step (bin/seed --build) will build DIR, 1 when it keeps it (queue 655,
+# report 654's F5: only a build needs the heavy lock; a kept stage 0 takes seconds). bin/seed --kept DIR answers (the pin, Go's
+# pin, the scripts' digest, the executables: builds nothing, reads no archive), its line on stdout; ARBACE_SEED_FORCE=1 builds.
+# --kept is --build's rule or stricter (it also holds seed.sha256 to the pin), so a "kept" here is never a build there
+stage0_builds() {
+  if [ "${ARBACE_SEED_FORCE:-}" = 1 ]; then echo "ARBACE_SEED_FORCE=1"; return 0; fi
+  "$root/bin/seed" --kept "$1" 2>&1 && return 1
+  return 0
 }
 chain_steps() {  # chain_steps PHASE CHAIN: its steps in the plan's order
   local n
