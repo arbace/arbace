@@ -1,0 +1,106 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/GuiceHelper.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng)
+
+(import '(com.google.inject Injector Module Stage)
+        '(java.lang.reflect Constructor)
+        '(java.util ArrayList Collections List ServiceLoader)
+        '(org.testng.annotations Guice)
+        '(org.testng.collections Lists)
+        '(org.testng.internal ClassHelper ClassImpl InstanceCreator Utils)
+        '(org.testng.internal.annotations AnnotationHelper))
+
+(defclass ^:public GuiceHelper
+  (field ^:private ^:final ^ITestContext context)
+
+  (constructor [this ^ITestContext context]
+    (set! (.-context this) context))
+
+  (method ^{Deprecated true} getInjector ^Injector [this ^IClass iClass]
+    (.getInjector this iClass (method-ref IInjectorFactory com.google.inject.Guice/createInjector)))
+
+  (method getInjector ^Injector [this ^:mutable ^IClass iClass ^IInjectorFactory injectorFactory]
+    (let [guice (cast Guice
+                      (AnnotationHelper/findAnnotationSuperClasses Guice (.getRealClass iClass)))]
+      (when (some? guice)
+        (when (instance? TestClass iClass) (set! iClass (.getIClass (cast TestClass iClass))))
+        (when-not (not (instance? ClassImpl iClass))
+          (let [parentInjector (.getParentInjector (cast ClassImpl iClass) injectorFactory)
+                ^{:tag (List Module)} moduleInstances (Lists/newArrayList
+                                                        (.getModules
+                                                          this
+                                                          guice
+                                                          parentInjector
+                                                          (.getRealClass iClass)))
+                ^{:tag (List Module)} moduleLookup (Lists/newArrayList moduleInstances)
+                parentModule (GuiceHelper/getParentModule context)]
+            (when (some? parentModule) (.add moduleInstances parentModule))
+            (let [^:mutable injector (.getInjector context moduleLookup)]
+              (when (nil? injector)
+                (set! injector (GuiceHelper/createInjector context injectorFactory moduleInstances))
+                (.addInjector context moduleInstances injector))
+              injector))))))
+
+  (method ^:private ^:static getParentModule ^Module [^ITestContext context]
+    (when-not (Utils/isStringEmpty (.getParentModule (.getSuite context)))
+      (let [^{:tag (Class ?)} parentModule (ClassHelper/forName
+                                             (.getParentModule (.getSuite context)))]
+        (when (nil? parentModule)
+          (throw (TestNGException.
+                   (java-str "Cannot load parent Guice module class: "
+                             (.getParentModule (.getSuite context))))))
+        (when-not (.isAssignableFrom Module parentModule)
+          (throw (TestNGException.
+                   (java-str "Provided class is not a Guice module: " (.getName parentModule)))))
+        (try
+          (let [^{:tag (Constructor ?)} moduleConstructor (.getDeclaredConstructor
+                                                            parentModule
+                                                            ITestContext)]
+            (cast Module (InstanceCreator/newInstance moduleConstructor (new Object/1 [context]))))
+          (catch NoSuchMethodException e (cast Module (InstanceCreator/newInstance parentModule)))))))
+
+  (method ^:public ^:static ^{Deprecated true} createInjector ^Injector [^ITestContext context
+                                                                         ^{:tag (List Module)} moduleInstances]
+    (GuiceHelper/createInjector context
+                                (method-ref IInjectorFactory com.google.inject.Guice/createInjector)
+                                moduleInstances))
+
+  (method ^:public ^:static createInjector ^Injector [^ITestContext context
+                                                      ^IInjectorFactory injectorFactory
+                                                      ^{:tag (List Module)} moduleInstances]
+    (let [parentModule (GuiceHelper/getParentModule context)
+          ^{:tag (List Module)} fullModules (Lists/newArrayList moduleInstances)]
+      (when (some? parentModule) (.add fullModules parentModule))
+      (let [^:mutable stage Stage/DEVELOPMENT
+            stageString (.getGuiceStage (.getSuite context))]
+        (when (Utils/isStringNotEmpty stageString) (set! stage (Stage/valueOf stageString)))
+        (.getInjector injectorFactory stage (cast Module/1 (.toArray fullModules (new Module/1 0)))))))
+
+  (method ^:private getModules ^{:tag (List Module)} [this ^Guice guice ^Injector parentInjector
+                                                      ^{:tag (Class ?)} testClass]
+    (let [^{:tag (List Module)} result (Lists/newArrayList)]
+      (for-each [^{:tag (Class (? extends Module))} moduleClass (.modules guice)]
+        (let [^{:tag (List Module)} modules (.getGuiceModules context moduleClass)]
+          (if (and (some? modules) (not (.isEmpty modules)))
+              (.addAll result modules)
+              (let [instance (cast Module (.getInstance parentInjector moduleClass))]
+                (.add result instance)
+                (.add (.getGuiceModules context moduleClass) instance)))))
+      (let [^{:tag (Class (? extends IModuleFactory))} factory (.moduleFactory guice)]
+        (when-not (identical? factory IModuleFactory)
+          (let [factoryInstance (cast IModuleFactory (.getInstance parentInjector factory))
+                module (.createModule factoryInstance context testClass)]
+            (when (some? module) (.add result module))))
+        (.addAll result (LazyHolder/getSpiModules))
+        result)))
+
+  (defclass ^:private ^:static ^:final LazyHolder
+    (field ^:private ^:static ^:final ^{:tag (List Module)} spiModules)
+
+    (static-initializer
+      (let [^{:tag (List Module)} modules (^:diamond ArrayList.)]
+        (for-each [^IModule module (ServiceLoader/load IModule)] (.add modules (.getModule module)))
+        (set! spiModules (Collections/unmodifiableList modules))))
+
+    (method ^:public ^:static getSpiModules ^{:tag (List Module)} []
+      spiModules)))

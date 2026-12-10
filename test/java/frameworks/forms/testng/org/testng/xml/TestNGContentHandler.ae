@@ -1,0 +1,611 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/xml/TestNGContentHandler.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.xml)
+
+(import '(java.io IOException InputStream)
+        '(java.net HttpURLConnection URI URISyntaxException URL)
+        '(java.util ArrayList List Map Map$Entry Stack)
+        '(org.testng ITestObjectFactory TestNGException)
+        '(org.testng.collections Lists Maps)
+        '(org.testng.internal RuntimeBehavior Utils)
+        '(org.testng.log4testng Logger)
+        '(org.xml.sax Attributes EntityResolver InputSource SAXException SAXParseException)
+        '(org.xml.sax.helpers DefaultHandler))
+
+(defclass ^:public TestNGContentHandler
+  :extends DefaultHandler
+
+  (field ^:private ^XmlSuite m_currentSuite nil)
+
+  (field ^:private ^XmlTest m_currentTest nil)
+
+  (field ^:private ^{:tag (List String)} m_currentDefines nil)
+
+  (field ^:private ^{:tag (List String)} m_currentRuns nil)
+
+  (field ^:private ^{:tag (List XmlClass)} m_currentClasses nil)
+
+  (field ^:private ^int m_currentTestIndex 0)
+
+  (field ^:private ^int m_currentClassIndex 0)
+
+  (field ^:private ^int m_currentIncludeIndex 0)
+
+  (field ^:private ^{:tag (List XmlPackage)} m_currentPackages nil)
+
+  (field ^:private ^XmlPackage m_currentPackage nil)
+
+  (field ^:private ^{:tag (List XmlSuite)} m_suites (Lists/newArrayList))
+
+  (field ^:private ^XmlGroups m_currentGroups nil)
+
+  (field ^:private ^{:tag (List String)} m_currentIncludedGroups nil)
+
+  (field ^:private ^{:tag (List String)} m_currentExcludedGroups nil)
+
+  (field ^:private ^{:tag (Map String String)} m_currentTestParameters nil)
+
+  (field ^:private ^{:tag (Map String String)} m_currentSuiteParameters nil)
+
+  (field ^:private ^{:tag (Map String String)} m_currentClassParameters nil)
+
+  (field ^:private ^Include m_currentInclude)
+
+  (field ^:private ^{:tag (List String)} m_currentMetaGroup nil)
+
+  (field ^:private ^String m_currentMetaGroupName)
+
+  (field ^:private ^:final ^EntityResolver m_redirectionAwareResolver
+    (lambda EntityResolver ^InputSource [^String publicId ^String systemId]
+      (let [url (URL. systemId)
+            ^:mutable conn (cast HttpURLConnection (.openConnection url))
+            status (.getResponseCode conn)]
+        (when (or (or (== status HttpURLConnection/HTTP_MOVED_TEMP)
+                      (== status HttpURLConnection/HTTP_MOVED_PERM))
+                  (== status HttpURLConnection/HTTP_SEE_OTHER))
+          (let [newUrl (.getHeaderField conn "Location")]
+            (set! conn (cast HttpURLConnection (.openConnection (URL. newUrl))))))
+        (InputSource. (.getInputStream conn)))))
+
+  (defclass ^:enum Location
+    (constants SUITE TEST CLASS INCLUDE EXCLUDE))
+
+  (field ^:private ^{:tag (Stack Location)} m_locations (^:diamond Stack.))
+
+  (field ^:private ^XmlClass m_currentClass nil)
+
+  (field ^:private ^{:tag (ArrayList XmlInclude)} m_currentIncludedMethods nil)
+
+  (field ^:private ^{:tag (List String)} m_currentExcludedMethods nil)
+
+  (field ^:private ^{:tag (ArrayList XmlMethodSelector)} m_currentSelectors nil)
+
+  (field ^:private ^XmlMethodSelector m_currentSelector nil)
+
+  (field ^:private ^String m_currentLanguage nil)
+
+  (field ^:private ^String m_currentExpression nil)
+
+  (field ^:private ^{:tag (List String)} m_suiteFiles (Lists/newArrayList))
+
+  (field ^:private ^boolean m_enabledTest)
+
+  (field ^:private ^{:tag (List String)} m_listeners)
+
+  (field ^:private ^String m_fileName)
+
+  (field ^:private ^boolean m_loadClasses)
+
+  (field ^:private ^boolean m_validate false)
+
+  (field ^:private ^boolean m_hasWarn false)
+
+  (constructor ^:public [this ^String fileName ^boolean loadClasses]
+    (set! m_fileName fileName)
+    (set! m_loadClasses loadClasses))
+
+  (method ^:public resolveEntity :throws [SAXException IOException] ^InputSource [this
+                                                                                  ^String systemId
+                                                                                  ^String publicId]
+    (cond
+      (nil? publicId) (.resolveEntity m_redirectionAwareResolver systemId nil)
+      (Parser/isUnRecognizedPublicId publicId)
+        (do
+          (when (and (RuntimeBehavior/useSecuredUrlForDtd)
+                     (TestNGContentHandler/isUnsecuredUrl publicId))
+            (throw (TestNGException. (RuntimeBehavior/unsecuredUrlDocumentation))))
+          (.resolveEntity m_redirectionAwareResolver systemId publicId))
+      :else
+        (do
+          (set! m_validate true)
+          (let [is (.loadDtdUsingClassLoader this)]
+            (if (some? is)
+                (InputSource. is)
+                (do
+                  (.println System/out
+                            (java-str "WARNING: couldn't find in classpath "
+                                      publicId
+                                      "\nFetching it from "
+                                      Parser/HTTPS_TESTNG_DTD_URL))
+                  (.resolveEntity super systemId Parser/HTTPS_TESTNG_DTD_URL)))))))
+
+  (method ^:private ^:static isUnsecuredUrl ^boolean [^String str]
+    (let [^:mutable ^URI uri nil]
+      (try (set! uri (URI. str)) (catch URISyntaxException e (throw (RuntimeException. e))))
+      (and (some? (.getScheme uri)) (.equals (.getScheme uri) "http"))))
+
+  (method ^:private loadDtdUsingClassLoader ^InputStream [this]
+    (let [is (.getResourceAsStream (.getClassLoader (.getClass this)) Parser/TESTNG_DTD)]
+      (if (some? is)
+          is
+          (.getResourceAsStream (.getContextClassLoader (Thread/currentThread)) Parser/TESTNG_DTD))))
+
+  (method ^:private xmlSuiteFile ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (let [path (.getValue attributes "path")]
+          (.pushLocation this Location/SUITE)
+          (.add m_suiteFiles path))
+        (do (.setSuiteFiles m_currentSuite m_suiteFiles) (.popLocation this))))
+
+  (method ^:private xmlSuite ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (do
+          (.pushLocation this Location/SUITE)
+          (let [name (.getValue attributes "name")]
+            (when (Utils/isStringBlank name)
+              (throw (TestNGException. "The <suite> tag must define the name attribute")))
+            (set! m_currentSuite (XmlSuite.))
+            (.setFileName m_currentSuite m_fileName)
+            (.setName m_currentSuite name)
+            (set! m_currentSuiteParameters (Maps/newHashMap))
+            (let [verbose (.getValue attributes "verbose")]
+              (when (some? verbose) (.setVerbose m_currentSuite (Integer/parseInt verbose)))
+              (let [jUnit (.getValue attributes "junit")]
+                (when (some? jUnit) (.setJUnit m_currentSuite (Boolean/valueOf jUnit)))
+                (let [parallel (.getValue attributes "parallel")]
+                  (when (some? parallel)
+                    (let [mode (XmlSuite$ParallelMode/getValidParallel parallel)]
+                      (if (some? mode)
+                          (.setParallel m_currentSuite mode)
+                          (Utils/log
+                            "Parser"
+                            1
+                            (java-str
+                              "[WARN] Unknown value of attribute 'parallel' at suite level: '"
+                              parallel
+                              "'.")))))
+                  (let [parentModule (.getValue attributes "parent-module")]
+                    (when (some? parentModule) (.setParentModule m_currentSuite parentModule))
+                    (let [guiceStage (.getValue attributes "guice-stage")]
+                      (when (some? guiceStage) (.setGuiceStage m_currentSuite guiceStage))
+                      (let [configFailurePolicy (XmlSuite$FailurePolicy/getValidPolicy
+                                                  (.getValue attributes "configfailurepolicy"))]
+                        (when (some? configFailurePolicy)
+                          (.setConfigFailurePolicy m_currentSuite configFailurePolicy))
+                        (let [groupByInstances (.getValue attributes "group-by-instances")]
+                          (when (some? groupByInstances)
+                            (.setGroupByInstances m_currentSuite (Boolean/valueOf groupByInstances)))
+                          (let [skip (.getValue attributes "skipfailedinvocationcounts")]
+                            (when (some? skip)
+                              (.setSkipFailedInvocationCounts m_currentSuite (Boolean/valueOf skip)))
+                            (let [threadCount (.getValue attributes "thread-count")]
+                              (when (some? threadCount)
+                                (.setThreadCount m_currentSuite (Integer/parseInt threadCount)))
+                              (let [dataProviderThreadCount (.getValue
+                                                              attributes
+                                                              "data-provider-thread-count")]
+                                (when (some? dataProviderThreadCount)
+                                  (.setDataProviderThreadCount
+                                    m_currentSuite
+                                    (Integer/parseInt dataProviderThreadCount)))
+                                (let [timeOut (.getValue attributes "time-out")]
+                                  (when (some? timeOut) (.setTimeOut m_currentSuite timeOut))
+                                  (let [objectFactory (.getValue attributes "object-factory")]
+                                    (when (and (some? objectFactory) m_loadClasses)
+                                      (try
+                                        (.setObjectFactory
+                                          m_currentSuite
+                                          (cast ITestObjectFactory
+                                                (.newInstance (Class/forName objectFactory))))
+                                        (catch Exception e
+                                          (Utils/log
+                                            "Parser"
+                                            1
+                                            (java-str
+                                              "[ERROR] Unable to create custom object factory '"
+                                              objectFactory
+                                              "' :"
+                                              e)))))
+                                    (let [preserveOrder (.getValue attributes "preserve-order")]
+                                      (when (some? preserveOrder)
+                                        (.setPreserveOrder
+                                          m_currentSuite
+                                          (Boolean/valueOf preserveOrder)))
+                                      (let [allowReturnValues (.getValue
+                                                                attributes
+                                                                "allow-return-values")]
+                                        (when (some? allowReturnValues)
+                                          (.setAllowReturnValues
+                                            m_currentSuite
+                                            (Boolean/valueOf allowReturnValues)))))))))))))))))))
+        (do
+          (.setParameters m_currentSuite m_currentSuiteParameters)
+          (.add m_suites m_currentSuite)
+          (set! m_currentSuiteParameters nil)
+          (.popLocation this))))
+
+  (method ^:private xmlDefine ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (let [name (.getValue attributes "name")]
+          (set! m_currentDefines (Lists/newArrayList))
+          (set! m_currentMetaGroup (Lists/newArrayList))
+          (set! m_currentMetaGroupName name))
+        (do
+          (if (some? m_currentTest)
+              (.addMetaGroup m_currentTest m_currentMetaGroupName m_currentMetaGroup)
+              (let [define (XmlDefine.)]
+                (.setName define m_currentMetaGroupName)
+                (.addAll (.getIncludes define) m_currentMetaGroup)
+                (.addDefine m_currentGroups define)))
+          (set! m_currentDefines nil))))
+
+  (method ^:private xmlScript ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (do
+          (set! m_currentLanguage (.getValue attributes "language"))
+          (set! m_currentExpression ""))
+        (let [script (XmlScript.)]
+          (.setExpression script m_currentExpression)
+          (.setLanguage script m_currentLanguage)
+          (.setScript m_currentSelector script)
+          (when (identical? (.peek m_locations) Location/TEST) (.setScript m_currentTest script))
+          (set! m_currentLanguage nil)
+          (set! m_currentExpression nil))))
+
+  (method ^:private xmlTest ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (do
+          (set! m_currentTest
+                (XmlTest. m_currentSuite
+                          (let [old-1 m_currentTestIndex]
+                            (set! m_currentTestIndex (unchecked-inc-int m_currentTestIndex))
+                            old-1)))
+          (.pushLocation this Location/TEST)
+          (set! m_currentTestParameters (Maps/newHashMap))
+          (let [^:final testName (.getValue attributes "name")]
+            (when (Utils/isStringBlank testName)
+              (throw (TestNGException. "The <test> tag must define the name attribute")))
+            (.setName m_currentTest (.getValue attributes "name"))
+            (let [verbose (.getValue attributes "verbose")]
+              (when (some? verbose) (.setVerbose m_currentTest (Integer/parseInt verbose)))
+              (let [jUnit (.getValue attributes "junit")]
+                (when (some? jUnit) (.setJUnit m_currentTest (Boolean/valueOf jUnit)))
+                (let [skip (.getValue attributes "skipfailedinvocationcounts")]
+                  (when (some? skip)
+                    (.setSkipFailedInvocationCounts m_currentTest (Boolean/valueOf skip)))
+                  (let [groupByInstances (.getValue attributes "group-by-instances")]
+                    (when (some? groupByInstances)
+                      (.setGroupByInstances m_currentTest (Boolean/valueOf groupByInstances)))
+                    (let [preserveOrder (.getValue attributes "preserve-order")]
+                      (when (some? preserveOrder)
+                        (.setPreserveOrder m_currentTest (Boolean/valueOf preserveOrder)))
+                      (let [parallel (.getValue attributes "parallel")]
+                        (when (some? parallel)
+                          (let [mode (XmlSuite$ParallelMode/getValidParallel parallel)]
+                            (if (some? mode)
+                                (.setParallel m_currentTest mode)
+                                (Utils/log
+                                  "Parser"
+                                  1
+                                  (java-str
+                                    "[WARN] Unknown value of attribute 'parallel' for test '"
+                                    (.getName m_currentTest)
+                                    "': '"
+                                    parallel
+                                    "'")))))
+                        (let [threadCount (.getValue attributes "thread-count")]
+                          (when (some? threadCount)
+                            (.setThreadCount m_currentTest (Integer/parseInt threadCount)))
+                          (let [timeOut (.getValue attributes "time-out")]
+                            (when (some? timeOut)
+                              (.setTimeOut m_currentTest (Long/parseLong timeOut)))
+                            (set! m_enabledTest true)
+                            (let [enabledTestString (.getValue attributes "enabled")]
+                              (when (some? enabledTestString)
+                                (set! m_enabledTest (Boolean/valueOf enabledTestString))))))))))))))
+        (do
+          (when (and (some? m_currentTestParameters) (> (.size m_currentTestParameters) 0))
+            (.setParameters m_currentTest m_currentTestParameters))
+          (when (some? m_currentClasses) (.setXmlClasses m_currentTest m_currentClasses))
+          (set! m_currentClasses nil)
+          (set! m_currentTest nil)
+          (set! m_currentTestParameters nil)
+          (.popLocation this)
+          (when-not m_enabledTest
+            (let [^{:tag (List XmlTest)} tests (.getTests m_currentSuite)]
+              (.remove tests (unchecked-subtract-int (.size tests) 1)))))))
+
+  (method ^:public xmlClasses ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (do (set! m_currentClasses (Lists/newArrayList)) (set! m_currentClassIndex 0))
+        (do (.setXmlClasses m_currentTest m_currentClasses) (set! m_currentClasses nil))))
+
+  (method ^:public xmlListeners ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (set! m_listeners (Lists/newArrayList))
+        (when (some? m_listeners) (.setListeners m_currentSuite m_listeners) (set! m_listeners nil))))
+
+  (method ^:public xmlListener ^void [this ^boolean start ^Attributes attributes]
+    (when start (let [listener (.getValue attributes "class-name")] (.add m_listeners listener))))
+
+  (method ^:public xmlPackages ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (set! m_currentPackages (Lists/newArrayList))
+        (do
+          (when (some? m_currentPackages)
+            (let [location (cast Location (.peek m_locations))]
+              (switch location
+                TEST (.setXmlPackages m_currentTest m_currentPackages)
+                SUITE (.setXmlPackages m_currentSuite m_currentPackages)
+                CLASS (throw (UnsupportedOperationException. "CLASS"))
+                (throw (AssertionError. (java-str "Unexpected value: " location))))))
+          (set! m_currentPackages nil)
+          (set! m_currentPackage nil))))
+
+  (method ^:public xmlMethodSelectors ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (set! m_currentSelectors (^:diamond ArrayList.))
+        (do
+          (if (identical? (.peek m_locations) Location/TEST)
+              (.setMethodSelectors m_currentTest m_currentSelectors)
+              (.setMethodSelectors m_currentSuite m_currentSelectors))
+          (set! m_currentSelectors nil))))
+
+  (method ^:public xmlSelectorClass ^void [this ^boolean start ^Attributes attributes]
+    (when start
+      (.setName m_currentSelector (.getValue attributes "name"))
+      (let [^:mutable priority (.getValue attributes "priority")]
+        (when (nil? priority) (set! priority "0"))
+        (.setPriority m_currentSelector (Integer/parseInt priority)))))
+
+  (method ^:public xmlMethodSelector ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (set! m_currentSelector (XmlMethodSelector.))
+        (do (.add m_currentSelectors m_currentSelector) (set! m_currentSelector nil))))
+
+  (method ^:private xmlMethod ^void [this ^boolean start]
+    (if start
+        (do
+          (set! m_currentIncludedMethods (^:diamond ArrayList.))
+          (set! m_currentExcludedMethods (Lists/newArrayList))
+          (set! m_currentIncludeIndex 0))
+        (do
+          (.setIncludedMethods m_currentClass m_currentIncludedMethods)
+          (.setExcludedMethods m_currentClass m_currentExcludedMethods)
+          (set! m_currentIncludedMethods nil)
+          (set! m_currentExcludedMethods nil))))
+
+  (method ^:public xmlRun ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (set! m_currentRuns (Lists/newArrayList))
+        (do
+          (if (some? m_currentTest)
+              (do
+                (.setIncludedGroups m_currentTest m_currentIncludedGroups)
+                (.setExcludedGroups m_currentTest m_currentExcludedGroups))
+              (do
+                (.setIncludedGroups m_currentSuite m_currentIncludedGroups)
+                (.setExcludedGroups m_currentSuite m_currentExcludedGroups)))
+          (set! m_currentRuns nil))))
+
+  (method ^:public xmlGroup ^void [this ^boolean start ^Attributes attributes]
+    (when start
+      (.addXmlDependencyGroup m_currentTest
+                              (.getValue attributes "name")
+                              (.getValue attributes "depends-on"))))
+
+  (method ^:public xmlGroups ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (do
+          (set! m_currentGroups (XmlGroups.))
+          (set! m_currentIncludedGroups (Lists/newArrayList))
+          (set! m_currentExcludedGroups (Lists/newArrayList)))
+        (do
+          (when (nil? m_currentTest) (.setGroups m_currentSuite m_currentGroups))
+          (set! m_currentGroups nil))))
+
+  (method ^:public startElement ^void [this ^String uri ^String localName ^String qName
+                                       ^Attributes attributes]
+    (when (and (not m_validate) (not m_hasWarn))
+      (let [msg (String/format
+                  "It is strongly recommended to add \"<!DOCTYPE suite SYSTEM \"%s\" >\" at the top of your file, otherwise TestNG may fail or not work as expected."
+                  (new Object/1 [Parser/HTTPS_TESTNG_DTD_URL]))]
+        (.warn (Logger/getLogger TestNGContentHandler) msg)
+        (set! m_hasWarn true)))
+    (let [name (.getValue attributes "name")]
+      (cond
+        (.equals "suite" qName) (.xmlSuite this true attributes)
+        (.equals "suite-file" qName) (.xmlSuiteFile this true attributes)
+        (.equals "test" qName) (.xmlTest this true attributes)
+        (.equals "script" qName) (.xmlScript this true attributes)
+        (.equals "method-selector" qName) (.xmlMethodSelector this true attributes)
+        (.equals "method-selectors" qName) (.xmlMethodSelectors this true attributes)
+        (.equals "selector-class" qName) (.xmlSelectorClass this true attributes)
+        (.equals "classes" qName) (.xmlClasses this true attributes)
+        (.equals "packages" qName) (.xmlPackages this true attributes)
+        (.equals "listeners" qName) (.xmlListeners this true attributes)
+        (.equals "listener" qName) (.xmlListener this true attributes)
+        (.equals "class" qName)
+          (when (some? m_currentClasses)
+            (set! m_currentClass
+                  (XmlClass. name
+                             (let [old-2 m_currentClassIndex]
+                               (set! m_currentClassIndex (unchecked-inc-int m_currentClassIndex))
+                               old-2)
+                             m_loadClasses))
+            (.setXmlTest m_currentClass m_currentTest)
+            (set! m_currentClassParameters (Maps/newHashMap))
+            (.add m_currentClasses m_currentClass)
+            (.pushLocation this Location/CLASS))
+        (.equals "package" qName)
+          (when (some? m_currentPackages)
+            (set! m_currentPackage (XmlPackage.))
+            (.setName m_currentPackage name)
+            (.add m_currentPackages m_currentPackage))
+        (.equals "define" qName) (.xmlDefine this true attributes)
+        (.equals "run" qName) (.xmlRun this true attributes)
+        (.equals "group" qName) (.xmlGroup this true attributes)
+        (.equals "groups" qName) (.xmlGroups this true attributes)
+        (.equals "methods" qName) (.xmlMethod this true)
+        (.equals "include" qName) (.xmlInclude this true attributes)
+        (.equals "exclude" qName) (.xmlExclude this true attributes)
+        (.equals "parameter" qName)
+          (let [value (TestNGContentHandler/expandValue (.getValue attributes "value"))
+                location (cast Location (.peek m_locations))]
+            (switch location
+              TEST (.put m_currentTestParameters name value)
+              SUITE (.put m_currentSuiteParameters name value)
+              CLASS (.put m_currentClassParameters name value)
+              INCLUDE (.put (.-parameters m_currentInclude) name value)
+              (throw (AssertionError. (java-str "Unexpected value: " location))))))))
+
+  (defclass ^:private ^:static Include
+    (field ^String name)
+
+    (field ^String invocationNumbers)
+
+    (field ^String description)
+
+    (field ^{:tag (Map String String)} parameters (Maps/newHashMap))
+
+    (constructor [this ^String name ^String numbers]
+      (set! (.-name this) name)
+      (set! (.-invocationNumbers this) numbers)))
+
+  (method ^:private xmlInclude ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (do
+          (.push m_locations Location/INCLUDE)
+          (set!
+            m_currentInclude
+            (Include. (.getValue attributes "name") (.getValue attributes "invocation-numbers")))
+          (set! (.-description m_currentInclude) (.getValue attributes "description")))
+        (let [name (.-name m_currentInclude)]
+          (cond
+            (some? m_currentIncludedMethods)
+              (let [in (.-invocationNumbers m_currentInclude)
+                    ^XmlInclude include (if (not (Utils/isStringEmpty in))
+                                            (XmlInclude.
+                                              name
+                                              (.stringToList this in)
+                                              (let [old-3 m_currentIncludeIndex]
+                                                (set!
+                                                  m_currentIncludeIndex
+                                                  (unchecked-inc-int m_currentIncludeIndex))
+                                                old-3))
+                                            (XmlInclude.
+                                              name
+                                              (let [old-4 m_currentIncludeIndex]
+                                                (set!
+                                                  m_currentIncludeIndex
+                                                  (unchecked-inc-int m_currentIncludeIndex))
+                                                old-4)))]
+                (for-each [^{:tag (Map$Entry String String)} entry (.entrySet
+                                                                     (.-parameters m_currentInclude))]
+                  (.addParameter include
+                                 (cast String (.getKey entry))
+                                 (cast String (.getValue entry))))
+                (.setDescription include (.-description m_currentInclude))
+                (.add m_currentIncludedMethods include))
+            (some? m_currentDefines) (.add m_currentMetaGroup name)
+            (some? m_currentRuns) (.add m_currentIncludedGroups name)
+            (some? m_currentPackage) (.add (.getInclude m_currentPackage) name))
+          (.popLocation this)
+          (set! m_currentInclude nil))))
+
+  (method ^:private xmlExclude ^void [this ^boolean start ^Attributes attributes]
+    (if start
+        (do
+          (.push m_locations Location/EXCLUDE)
+          (let [name (.getValue attributes "name")]
+            (cond
+              (some? m_currentExcludedMethods) (.add m_currentExcludedMethods name)
+              (some? m_currentRuns) (.add m_currentExcludedGroups name)
+              (some? m_currentPackage) (.add (.getExclude m_currentPackage) name))))
+        (.popLocation this)))
+
+  (method ^:private pushLocation ^void [this ^Location l]
+    (.push m_locations l))
+
+  (method ^:private popLocation ^void [this] (.pop m_locations))
+
+  (method ^:private stringToList ^{:tag (List Integer)} [this ^String in]
+    (let [numbers (.split in " ")
+          ^{:tag (List Integer)} result (Lists/newArrayList)]
+      (for-each [^String n numbers] (.add result (Integer/parseInt n)))
+      result))
+
+  (method ^:public endElement ^void [this ^String uri ^String localName ^String qName]
+    (cond
+      (.equals "suite" qName) (.xmlSuite this false nil)
+      (.equals "suite-file" qName) (.xmlSuiteFile this false nil)
+      (.equals "test" qName) (.xmlTest this false nil)
+      (.equals "define" qName) (.xmlDefine this false nil)
+      (.equals "run" qName) (.xmlRun this false nil)
+      (.equals "groups" qName) (.xmlGroups this false nil)
+      (.equals "methods" qName) (.xmlMethod this false)
+      (.equals "classes" qName) (.xmlClasses this false nil)
+      (.equals "packages" qName) (.xmlPackages this false nil)
+      (.equals "class" qName)
+        (do
+          (.setParameters m_currentClass m_currentClassParameters)
+          (set! m_currentClassParameters nil)
+          (.popLocation this))
+      (.equals "listeners" qName) (.xmlListeners this false nil)
+      (.equals "method-selector" qName) (.xmlMethodSelector this false nil)
+      (.equals "method-selectors" qName) (.xmlMethodSelectors this false nil)
+      (.equals "selector-class" qName) (.xmlSelectorClass this false nil)
+      (.equals "script" qName) (.xmlScript this false nil)
+      (.equals "include" qName) (.xmlInclude this false nil)
+      (.equals "exclude" qName) (.xmlExclude this false nil)))
+
+  (method ^:public error :throws [SAXException] ^void [this ^SAXParseException e]
+    (when m_validate (throw e)))
+
+  (method ^:private areWhiteSpaces ^boolean [this ^char/1 ch ^int start ^int length]
+    (loop [^int i start]
+      (when (< i (unchecked-add-int start length))
+        (let [c (aget ch i)]
+          (if (and (and (not (== c \newline)) (not (== c \tab))) (not (== c \space)))
+              (return false)
+              (recur (unchecked-inc-int i))))))
+    true)
+
+  (method ^:public characters ^void [this ^char/1 ch ^int start ^int length]
+    (when (and (some? m_currentLanguage) (not (.areWhiteSpaces this ch start length)))
+      (set! m_currentExpression (java-str m_currentExpression (String. ch start length)))))
+
+  (method ^:public getSuite ^XmlSuite [this] m_currentSuite)
+
+  (method ^:private ^:static expandValue ^String [^String value]
+    (let [^:mutable ^StringBuilder result nil
+          ^:mutable ^int startIndex 0
+          ^:mutable ^int endIndex 0
+          ^:mutable ^int startPosition 0
+          ^:mutable ^String property nil]
+      (while (and (> (set! startIndex (.indexOf value "${" startPosition)) -1)
+                  (> (set! endIndex (.indexOf value "}" (unchecked-add-int startIndex 3))) -1))
+        (set! property (.substring value (unchecked-add-int startIndex 2) endIndex))
+        (if (nil? result)
+            (set! result (StringBuilder. (.substring value startPosition startIndex)))
+            (.append result value startPosition startIndex))
+        (let [^:mutable propertyValue (System/getProperty property)]
+          (when (nil? propertyValue) (set! propertyValue (System/getenv property)))
+          (if (some? propertyValue)
+              (.append result propertyValue)
+              (do (.append result "${") (.append result property) (.append result "}")))
+          (set! startPosition
+                (unchecked-add-int (unchecked-add-int startIndex 3) (.length property)))))
+      (if (some? result)
+          (do (.append result (.substring value startPosition)) (.toString result))
+          value))))
