@@ -73,10 +73,103 @@
                                                                         (not (instance? Double o))
                                                                         (== (.intValue (cast Integer l)) (.intValue (cast Number o))))
                                               :else false)
+                  ;; an EnumDesc (a ConstantBootstraps.invoke condy, javac's enum label of a pattern switch): the loader's rule
+                  (instance? java.lang.constant.DynamicConstantDesc l)
+                    (let [dl (cast java.lang.constant.DynamicConstantDesc l)]
+                      (and (instance? Enum o)
+                           (.equals (.constantName dl) (.name (cast Enum o)))
+                           (.equals (.descriptorString (.constantType dl))
+                                    (java-str "L" (.replace (.getName (.getDeclaringClass (cast Enum o))) \. \/) ";"))))
                   :else (.equals l o))
                 i
                 (recur (unchecked-inc-int i))))
-          (alength labels)))))
+          (alength labels))))
+
+  ;; ---------------------------------------------------------------------------------------------
+  ;; ConstantBootstraps.invoke's dynamic constants (queue 641; the loader's BytecodeCode.condyInvoke): each resolved once per
+  ;; class and constant (JVMS 5.4.3.6), its value (null too) or the LinkageError of its resolution given at every later ldc
+  ;; (JVMS 5.4.3); what the bootstrap throws an Error as it is, anything else in a BootstrapMethodError (jdk26u's
+  ;; BootstrapMethodInvoker; made by the loader's Bytecode.error, kind 10: the interpreted forms cannot construct it, and an
+  ;; executable before JV4's world has its superclass LinkageError in its place); s computes the value, b2j's lifted call of
+  ;; the handle with its static arguments
+
+  ;; by class (weakly: a class defined again lets its constants go), by constant: {value, error}
+  (field ^:private ^:static ^java.util.WeakHashMap condys (java.util.WeakHashMap.))
+
+  (method ^:public ^:static condy [^Class c ^String key ^java.util.function.Supplier s]
+    (let [m (cast java.util.concurrent.ConcurrentHashMap
+                  (locking Rt/condys
+                    (let [x (.get Rt/condys c)]
+                      (if (some? x) x (let [y (java.util.concurrent.ConcurrentHashMap.)] (.put Rt/condys c y) y)))))
+          e (cast Object/1 (.get m key))]
+      (if (some? e)
+          (Rt/condyGive e)
+          (let [r (new Object/1 2)]
+            (try
+              (aset r 0 (.get s))
+              (catch Throwable t
+                (aset r 1 (if (instance? Error t) t (.initCause (arbace.lang.Bytecode/error 10 "bootstrap method initialization exception") t)))))
+            ;; an Error that is no LinkageError is not the constant's: thrown, not kept
+            (when (and (some? (aget r 1)) (not (instance? LinkageError (aget r 1)))) (throw (cast Throwable (aget r 1))))
+            (let [p (.putIfAbsent m key r)]
+              (Rt/condyGive (if (some? p) (cast Object/1 p) r)))))))
+
+  (method ^:private ^:static condyGive [^Object/1 e]
+    (when (some? (aget e 1)) (throw (cast Throwable (aget e 1))))
+    (aget e 0))
+
+  ;; invokeWithArguments' conversions of an Object (MethodHandle.asType, strict): v as a primitive of descriptor d, boxed: a
+  ;; wrapper that widens to it (null NullPointerException, else ClassCastException)
+  (method ^:public ^:static widen [v ^String d]
+    (when (nil? v) (throw (NullPointerException.)))
+    (let [t (.charAt d 0)
+          w (cond (instance? Integer v) \I (instance? Long v) \J (instance? Float v) \F (instance? Double v) \D
+                  (instance? Short v) \S (instance? Byte v) \B (instance? Character v) \C (instance? Boolean v) \Z
+                  :else \L)
+          _ (when (and (== w \L) (not (instance? Number v))) (.intValue (cast Number v)))
+          ok (or (== w t)
+                 (switch w
+                   \B (or (== t \S) (== t \I) (== t \J) (== t \F) (== t \D))
+                   (\S \C) (or (== t \I) (== t \J) (== t \F) (== t \D))
+                   \I (or (== t \J) (== t \F) (== t \D))
+                   \J (or (== t \F) (== t \D))
+                   \F (== t \D)
+                   false))]
+      (when (not ok)
+        (throw (ClassCastException. (java-str "Cannot cast " (.getName (.getClass v)) " to java.lang."
+                                              (switch t \I "Integer" \J "Long" \F "Float" \D "Double" \S "Short" \B "Byte"
+                                                        \C "Character" "Boolean")))))
+      (if (== w t)
+          v
+          (let [x (if (== w \C) (unchecked-long (.charValue (cast Character v))) (.longValue (cast Number v)))]
+            (switch t
+              \S (Short/valueOf (unchecked-short x))
+              \I (Integer/valueOf (unchecked-int x))
+              \J (Long/valueOf x)
+              \F (Float/valueOf (if (== w \C) (unchecked-float x) (.floatValue (cast Number v))))
+              (Double/valueOf (if (== w \C) (unchecked-double x) (.doubleValue (cast Number v)))))))))
+
+  ;; v as a reference of class c: checkcast's ClassCastException
+  (method ^:public ^:static check [v ^Class c]
+    (when (and (some? v) (not (.isInstance c v)))
+      (throw (ClassCastException. (java-str "Cannot cast " (.getName (.getClass v)) " to " (.getName c)))))
+    v)
+
+  ;; a void handle's value as a constant of primitive descriptor d (asType's zero)
+  (method ^:public ^:static zero [^String d]
+    (switch (.charAt d 0)
+      \Z Boolean/FALSE \B (Byte/valueOf (unchecked-byte 0)) \S (Short/valueOf (unchecked-short 0))
+      \C (Character/valueOf (unchecked-char 0)) \J (Long/valueOf 0) \F (Float/valueOf (unchecked-float 0))
+      \D (Double/valueOf 0.0) (Integer/valueOf 0)))
+
+  ;; the bootstrap's failure b2j knows when it lifts the constant (a wrong static argument count or kind, a class or member the
+  ;; world lacks), thrown when the constant is resolved
+  (method ^:public ^:static fail [^String kind ^String msg]
+    (cond
+      (.equals kind "WrongMethodTypeException") (throw (java.lang.invoke.WrongMethodTypeException. msg))
+      (.equals kind "ClassCastException") (throw (ClassCastException. msg))
+      :else (Rt/link kind msg))
+    nil))
 
 ;; b2j's class loader (doc/jvm/B2J.md, "Loading"): the class path's classes lifted and defined one nest at a time, on demand, as
 ;; the JVM's application class loader defines a class file when it is first resolved (JVMS 5.3): parent first (the world's
