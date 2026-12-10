@@ -144,7 +144,7 @@ cat > "$w/rules.edn" <<'F'
          {:name e3 :phase :essential :cmd "true" :mem-gib 2 :inputs [:oc] :essential-when-changed :rust}
          {:name e4 :phase :essential :cmd "true" :mem-gib 2 :inputs [:oc] :essential-when-changed :ocaml}
          {:name f1 :phase :full :cmd "true" :inputs [:oc]}
-         {:name f2 :phase :full :cmd "true" :mem-gib 2 :inputs [:oc]}
+         {:name f2 :phase :full :cmd "true" :mem-gib 2 :inputs [:oc] :hosts [:nohost :gate :h1] :parts [{:part p :hosts [:partless]}]}
          {:name f3 :phase :full :cmd "true" :mem-gib 2 :inputs [:oc]}
          {:name f4 :phase :full :cmd "true" :mem-gib 2 :inputs [:oc]}
          {:name b :phase :build :kind :build :cmd "true"}
@@ -168,10 +168,22 @@ for p in 'ocaml e1: an essential check of 4 GiB' 'ocaml e2: an essential check :
   grep -qF -- "$p" "$w/rules.out" && ok "rule: $p" || { bad "rule not found: $p"; }
 done
 grep -q 'ocaml e4:' "$w/rules.out" && bad "the crops tier's merged step e4 (a vector of controls, in the tier) refused" || ok "a merged step's vector of controls, each one good, and its :essential-when-changed its crop: no problem"
+# queue 648 (647's Low): a host no one declares (neither the gate's own nor :host-ids) is a problem, for a step's and a part's hosts;
+# a built-in host and a :host-ids host are not
+grep -qF 'f2: its host :nohost is declared nowhere' "$w/rules.out" && grep -qF 'f2: its host :partless is declared nowhere' "$w/rules.out" \
+  && ok "rule: a step's and a part's undeclared hosts (:nohost, :partless)" || bad "no undeclared-host problem for f2's :nohost and its part's :partless"
+grep -qE 'its host :(gate|h1) is declared' "$w/rules.out" && bad "a built-in host (:gate) or a :host-ids host (:h1) taken for undeclared" \
+  || ok "a built-in host and a :host-ids host are declared"
 grep -q ' four:' "$w/rules.out" && bad "a step of the four judged by GT9's rules" || ok "the four crops' steps are not GT9's rules' (no control or :mem-gib asked)"
 grep -q 'ocaml b: no negative' "$w/rules.out" && bad "a build asked for a control" || ok "a :build step needs no control"
 [ $fail = 0 ] || sed 's/^/     /' "$w/rules.out"
 crops check "$src" "$src/test/gate/steps.edn" > "$w/real.out" 2>&1 && ok "steps.edn passes GT9's rules" || { bad "steps.edn: GT9's rules"; cat "$w/real.out"; }
+# queue 648: gate.crops' builtin-hosts against the table, read apart from the rule: every host steps.edn's steps and parts name is a
+# built-in host or a :host-ids host (a host the gate came to write into hosts.edn without the constant fails here, not at plan time)
+{ crops builtin-hosts; crops host-names "$src/test/gate/steps.edn"; } 2>&1 | LC_ALL=C sort -u > "$w/declared.txt"
+grep -o ':hosts \[[^]]*\]' "$src/test/gate/steps.edn" | sed 's/^:hosts \[//; s/\]$//' | tr ' ' '\n' | sed -n 's/^://p' | LC_ALL=C sort -u > "$w/used.txt"
+miss=$(LC_ALL=C comm -23 "$w/used.txt" "$w/declared.txt" | tr '\n' ' ')
+[ -s "$w/used.txt" ] && [ -z "$miss" ] && ok "every host steps.edn names ($(wc -l < "$w/used.txt")) is built in or in :host-ids" || bad "steps.edn's hosts declared nowhere: ${miss:-none read}"
 
 # ---- a fragment spliced into steps.edn
 cat > "$w/frag.edn" <<'F'

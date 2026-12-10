@@ -7,6 +7,7 @@
   -main host-recipes TABLE HOSTS-EDN   the recipes (HOST<TAB>OP<TAB>ARG...) of the :host-ids hosts a step of TABLE names
                                        that HOSTS-EDN (plan_inputs' hosts.edn) does not hold, for bin/gate's gate_host_id
   -main host-names TABLE               the :host-ids hosts, one a line (the tests' fabricated hosts.edn)
+  -main builtin-hosts                  the hosts the gate declares without a recipe (builtin-hosts), one a line
   -main pins TABLE                     the gated crops' :crop-pins (CROP<TAB>WHAT<TAB>COMMAND), as bin/gate --pins's awk
                                        reads them (crops-test compares the two)
   -main concurrent TABLE               the :full chains GTS216 (a) runs beside the serial run, one a line
@@ -58,6 +59,23 @@
   "the hosts the table's steps and parts name, in the table's order"
   [table]
   (vec (distinct (for [s (:steps table) h (concat (:hosts s) (mapcat :hosts (:parts s)))] h))))
+
+;; queue 648 (647's Low, DECISION 647-4 (a)): the hosts the gate declares without a recipe, so that a step naming a host neither
+;; declares is a problem of gate.crops check (test/gate/plan.ae threw "hosts.edn: no host" at plan time). Where each comes from:
+;; bin/lib/gate-run.bash's plan_inputs writes hosts.edn's :gate (gate_key), :javac (arbace_javac_key), :prog-units :prog-rest
+;; :javac-prog-units :javac-prog-rest (the program hosts' units), :stage0 (the seed's pins and scripts), :frozen (the frozen jar's
+;; pin), :jdk (the JDK's release files), :go (TamaGo's VERSION) and :gcc (gate_gcc_id); test/gate/plan.ae's prog-hosts keys :prog
+;; and :javac-prog from them. A host beside these is declared by the table's :host-ids. Kept by hand: test/gate/crops-test.bash fails
+;; when a host a step of steps.edn names is neither here nor in :host-ids
+(def builtin-hosts #{:gate :javac :prog-units :prog-rest :javac-prog-units :javac-prog-rest :stage0 :frozen :jdk :go :gcc :prog :javac-prog})
+
+(defn undeclared-hosts
+  "[[STEP HOST] ...]: the hosts a step or part of TABLE names that neither builtin-hosts nor the table's :host-ids declare"
+  [table]
+  (vec (distinct (for [s (:steps table)
+                       h (concat (:hosts s) (mapcat :hosts (:parts s)))
+                       :when (not (or (builtin-hosts h) (contains? (:host-ids table) h)))]
+                   [(str (:name s)) h]))))
 
 (defn host-recipes
   "[[HOST OP ARG...] ...]: the :host-ids recipes of the hosts named by a step and absent from HOSTS (a map)"
@@ -176,6 +194,9 @@
                         (when (and (= :digest-list op) (string? (second it)) (not (exists? (second it)))) [(str ":digest-list " (second it) " is no file")]))]
                  q))]
         (str ":host-ids " h ": " p))
+      ;; queue 648: every host a step names declared (builtin-hosts or :host-ids)
+      (for [[nm h] (undeclared-hosts table)]
+        (str nm ": its host " h " is declared nowhere (neither the gate's own hosts nor :host-ids)"))
       ;; :crop-pins
       (for [e (:crop-pins table)
             p (concat
@@ -292,6 +313,7 @@
                          hosts (read-table h)]
                      (doseq [r (host-recipes (read-table t) hosts)] (println (str/join "\t" r))))
     "host-names" (doseq [h (keys (:host-ids (read-table (second args))))] (println (name h)))
+    "builtin-hosts" (doseq [h (sort (map name builtin-hosts))] (println h))
     "pins" (doseq [[c w cmd] (pins (read-table (second args)))] (println (str (name c) "\t" w "\t" cmd)))
     "concurrent" (doseq [c (concurrent-chains (read-table (second args)))] (println c))
     "check" (let [[_ root t] args
@@ -304,5 +326,5 @@
                ;; the result must read
                (read-string out)
                (print out) (flush))
-    (do (println "usage: gate.crops host-recipes TABLE HOSTS-EDN | host-names TABLE | pins TABLE | concurrent TABLE | check ROOT TABLE | splice TABLE FRAGMENT")
+    (do (println "usage: gate.crops host-recipes TABLE HOSTS-EDN | host-names TABLE | builtin-hosts | pins TABLE | concurrent TABLE | check ROOT TABLE | splice TABLE FRAGMENT")
         (System/exit 2))))
