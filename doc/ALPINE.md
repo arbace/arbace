@@ -17,14 +17,14 @@ cloud-utils-growpart, curl, e2fsprogs, file, ghc, git, linux-headers, make,
 openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67:
 
 ```sh
-apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison chez-scheme \
-  chibi-scheme chrony clang cloud-init coreutils cpio cups-dev curl dhcpcd diffutils doas \
-  dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev \
-  gcc-cross-embedded gdb ghc github-cli grep grub-efi htop hyperfine icu-data-en ifupdown-ng \
-  libssh2 linux-virt lld23 llvm23 llvm23-test-utils mkinitfs mosh mount newlib nodejs nvme-cli \
-  openssh openssh-client-default openssh-server-pam perf pigz procps py3-pip qemu-aarch64 \
-  qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep util-linux-misc vim \
-  wabt wasmtime wget zip
+apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison ca-certificates \
+  chez-scheme chibi-scheme chrony clang cloud-init coreutils cpio cups-dev curl dhcpcd diffutils \
+  doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev \
+  gcc-cross-embedded gdb ghc github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 \
+  linux-virt lld23 llvm23 llvm23-test-utils mkinitfs mosh mount newlib nvme-cli openssh \
+  openssh-client-default openssh-server-pam perf pigz procps py3-pip qemu-aarch64 qemu-guest-agent \
+  qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep util-linux-misc vim wabt wasmtime \
+  wget zip
 ```
 
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
@@ -69,6 +69,11 @@ are made natively), `joker` (prior art, read, not run), `proot` (`bin/alpine-pac
 by cargo) and `libssh2`; `check` confirms it (world 100 entries, the closure with `install_if` the 636 installed). Then `apk del reptyr`
 (the setup day's, 2026-08-24, nothing of Arbace's; edge builds it for x86_64 alone) and `apk add e2fsprogs shadow tzdata` (named
 already: kept should cloud-init, which implies them, ever go): the line above holds 74 (world 99 entries, the 635 installed).
+Then `apk del ocaml5-compiler-libs ocaml5` and `apk add patch` (below): 73 (world 98 entries, 632 installed). Then `apk del nodejs
+icu-data-en` (the user, 2026-12-10, on both hosts: WebAssembly's oracle engine, run by no command, no record made by it; `icu-data-en`
+named only to choose node's ICU data; Bun, should a JS engine be needed, pinned as extracted release builds when a command first needs
+it, the user's deferral; `test/wasm/corpora.edn`'s `:oracle-packages`): the line above holds 72, naming `ca-certificates`, implied
+by nodejs before (world 96 entries, the 624 installed).
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
@@ -173,7 +178,7 @@ SQLite, libffi, expat and the rest; Chez: liblz4, ncursesw, zlib), so `python3` 
 dependencies and the scripts' helpers, at any version.
 OCaml's tree needs only the host's `gcc` and `as` (`ocamlopt` links through them); no OCaml package is installed since the user ran
 `apk del ocaml5-compiler-libs ocaml5` on both hosts (2026-12-10; `ocaml5-runtime` went with them, 5.5.2-r0), and `apk add patch` (GNU patch,
-`bin/javad`'s, implied by alpine-sdk, named so it stays): this host's line holds 73 (world 98 entries, the 632 installed), the Mac VM's 66.
+`bin/javad`'s, implied by alpine-sdk, named so it stays): this host's line held 73 then (world 98 entries, the 632 installed), the Mac VM's 66.
 
 LLVM, Clang and lld are the third oracle at its pin (the user's ruling of 2026-12-10: the host's llvm23, clang23 and lld23 moved to
 23.1.6 and 23.1.7 by `apk upgrade`, while the crops' tarballs, records and corpora name llvm-project 23.1.5, and `bin/repr-llvm pins
