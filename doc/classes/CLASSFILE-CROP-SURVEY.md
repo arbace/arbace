@@ -1740,3 +1740,8 @@ next record, `:frozen-core`'s stated cause, memory, not the one found):
     javac's tool world by design (java-design-1123), as the executable's own arbace.xml records (hand change 30); outside the
     denominator as `:frozen-core` and `:frozen-shadowed` were ruled (DECISION 647-1 (a));
   - (c) by design: the same reason, kept in the denominator.
+
+  **Decided (the user, 2026-12-10): (b) n/a.** `test/jvm/divergences-eval.edn`'s class `:frozen-xml` (`:kind :na`, `:tests
+  ["frozen/arbace.xml"]`, first in the file so its `:tests` wins over `:world-gap`'s `:match`, which the same row's text also
+  finds); java.xml stays in javac's tool world (java-design-1123), and it is not among the nine jdk26slim modules the crop
+  supports (the user, 2026-12-08).
