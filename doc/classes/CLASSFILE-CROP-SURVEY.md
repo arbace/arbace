@@ -1192,8 +1192,9 @@ Queue 640 (2026-12-10, the same branch; the user's (a) on 639's three decisions)
   takes a corpus whose sources moved since its digest, printing its new `:count` and `:digest`), a deterministic tar.xz (the seed's
   recipe) with its pin `essential.sha256` and its members `essential.members` (sha256sum's lines, one a class file); `--javac CMD`
   makes a stand-in's into `.tmp`. `pack check`: the bytes against the pin, every member against its digest, no file beyond them,
-  unpacked into `.tmp/repr-jvm/pack/SHA20`. The readers: a pack corpus absent here is read from the pack; `REPR_JVM_FROM_PACK=1`
-  reads them from the pack alone (the essential: never the host's javac-vendor classes); `corpus make bytecode-check|java-jls` take
+  unpacked into `.tmp/repr-jvm/pack/SHA20`. The readers: the pack's corpora are read from the pack, before the host's made ones
+  (`REPR_JVM_FROM_PACK`, default 1, so that every level reads the bytes its records were made of; 0: the pack only for a corpus
+  absent here); `corpus make bytecode-check|java-jls` take
   the pack's when pinned (no javac, so bin/jvmi and bin/bytecode-check get theirs); `REPR_JVM_PACK` names another pack, taken as it is
   ("the named pack's"). The fragment's `jvm-essential` reads it (round trip with the frozen jar, symbolic, the format checks and the
   checks over the corpora, 2.5 GiB) and a new `jvmi-essential` runs the loader's bytecode corpus on the gate's executable (3 GiB,
