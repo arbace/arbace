@@ -242,9 +242,18 @@
     (js/spit-text (str work "/a/" (.getName (java.io.File. ^String shard)) ".tsv") (str sb))
     (js/spit-text (str work "/s/" (.getName (java.io.File. ^String shard)) ".tsv") (str ss))))
 
+(defn- near-line
+  "the line of the text that holds position pos, trimmed (the invalid-js judge's :near; tabs as spaces)"
+  ^String [^String text pos]
+  (if (and pos (<= 0 pos (count text)))
+    (let [a (inc (.lastIndexOf text "\n" (int (dec pos))))
+          b (let [i (.indexOf text "\n" (int pos))] (if (neg? i) (count text) i))]
+      (.replace (.trim (subs text a b)) "\t" " "))
+    ""))
+
 (defn pass-b
-  "A's results of SHARD: WORK/b/SHARD.tsv, ID STATUS DETAIL; STATUS pass, or reread (the :lines print rejected) or lines (it
-  reads to other forms)"
+  "A's results of SHARD: WORK/b/SHARD.tsv, ID STATUS DETAIL; STATUS pass, or reread (the :lines print rejected, a third column the
+  rejected line of the print) or lines (it reads to other forms)"
   [shard work]
   (let [sb (StringBuilder.)
         nm (.getName (java.io.File. ^String shard))]
@@ -268,11 +277,12 @@
             (when (= status "stripped")
               (let [r (try
                         (let [f (js/read-dump (js/slurp-text (str work "/restrip/" id ".dump")))]
-                          (cond (js/error? f) ["reread" (str (second f) ": " (nth f 2))]
+                          (cond (js/error? f) ["reread" (str (second f) ": " (nth f 2))
+                                               (near-line (js/slurp-text (str work "/stripped/" id ".js")) (first (js/opt f :pos)))]
                                 (not= digest (sha256 (js/canonical f))) ["lines" "the stripped print reads to other forms"]
                                 :else ["pass" ""]))
                         (catch Throwable e ["crash" (str (.getName (class e)) ": " (.getMessage e))]))]
-                (.append sb (row id (r 0) (r 1))))))))
+                (.append sb (row id (r 0) (r 1) (get r 2 ""))))))))
       (js/spit-text (str work "/sb/" nm ".tsv") (str sb)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -303,6 +313,30 @@
       (boolean (and code (some #{code} (map #(str "TS" %) (.split (subs e 2) ","))))))
     (= e (first (.split x " ")))))
 
+(defn invalid-js-key
+  "a JavaScript SyntaxError message in the normal form of test/js/ts-invalid-js.edn: the names of the messages that name a
+  declaration, an export, a label, a private name or a reserved word replaced by $ (not default, not yield)"
+  ^String [^String m]
+  (cond (re-matches #"Identifier '[^']*' has already been declared" m) "Identifier '$' has already been declared"
+        (and (re-matches #"Duplicate export '[^']*'" m) (not= m "Duplicate export 'default'")) "Duplicate export '$'"
+        (re-matches #"Export '[^']*' is not defined" m) "Export '$' is not defined"
+        (re-matches #"Private field '#[^']*' must be declared in an enclosing class" m)
+        "Private field '#$' must be declared in an enclosing class"
+        (re-matches #"Label '[^']*' is already declared" m) "Label '$' is already declared"
+        (and (re-matches #"The keyword '[^']*' is reserved" m) (not= m "The keyword 'yield' is reserved")) "The keyword '$' is reserved"
+        :else m))
+
+(defn invalid-js-entries
+  "the table's entries that state the rejection msg at the rejected line near: [{:js .. :near .. :codes {N [message why]}}]"
+  [table ^String msg ^String near]
+  (let [k (invalid-js-key msg)]
+    (filter #(and (= k (:js %)) (or (nil? (:near %)) (re-find (re-pattern ^String (:near %)) near))) (:pairs table))))
+
+(defn invalid-js-code
+  "the first of codes (strings) that a table entry for the rejection msg at near pairs with it, else nil"
+  [table msg near codes]
+  (first (for [en (invalid-js-entries table msg near) [c _] (sort-by key (:codes en)) :when (contains? codes (str c))] (str c))))
+
 (defn judge
   "every case against its expectation: WORK/results.tsv (CORPUS PATH GOAL VERDICT DETAIL) and WORK/summary.edn; RECORD (a
   path, or -) written when record is \"record\", else held to it; exit status 0 when every case passes or is known and the
@@ -315,7 +349,9 @@
         sb (read-results (str work "/sb"))
         ;; a TypeScript case's strip: pass, strip-error (both strippers refuse it), or a failure (differ, reread, lines, crash)
         strip-out (fn [id] (when-let [[st d] (s id)]
-                             (if (= st "stripped") (let [[st2 d2] (sb id)] [(or st2 "missing") (or d2 "")]) [st d])))
+                             (if (= st "stripped")
+                               (let [[st2 d2 n2] (sb id)] [(or st2 "missing") (or d2 "") (or n2 "")])
+                               [st d ""])))
         kf (if (.exists (java.io.File. ^String known-path)) (read-string (js/slurp-text known-path)) {})
         known (or (:known kf) {})
         ;; the strip's known divergences: a stripped print JavaScript rejects where tsc reports nothing, by CORPUS:PATH
@@ -347,20 +383,43 @@
                  (if (vector? v) (let [[k x y] (outs (first (first (filter #(= (nth % 3) (second v)) (groups gr)))))]
                                    (str (name k) (when x (str " " x)) (when y (str ": " y))))
                      "rejected in every goal")])
-        all (concat rows erows)
-        ;; a stripped print JavaScript's reader rejects (an early error) is classed invalid-js when tsc reports an error on the
-        ;; unit too (its baselines: TypeScript's checker holds such a program invalid), else it fails
+        all0 (concat rows erows)
+        ;; a stripped print JavaScript's reader rejects (an early error) is classed invalid-js when tsc reports, on the unit, a code
+        ;; that test/js/ts-invalid-js.edn pairs with that rejection (the JavaScript message and the rejected line, the tsc codes
+        ;; stating the same invalidity), else it fails unless the known file's :strip-known holds it
         ts-errors (let [f (str work "/ts-errors.tsv")]
                     (if (.exists (java.io.File. f)) (into {} (map (comp vec tsv) (lines-of f))) {}))
+        table-path "test/js/ts-invalid-js.edn"
+        table (if (and (seq ts-errors) (.exists (java.io.File. table-path))) (read-string (js/slurp-text table-path)) {})
+        js-message (fn [^String d] (str/replace d #"^[A-Za-z]+: " ""))
+        unit-codes (fn [p] (set (.split ^String (ts-errors p) ",")))
+        ;; the code of the table's pair that a stripped print's rejection o (strip-out's) has on the unit p, or nil
+        pair-code (fn [tbl o p] (when (and (= "reread" (first o)) (ts-errors p))
+                                  (invalid-js-code tbl (js-message (second o)) (nth o 2) (unit-codes p))))
         srows (for [[id c p g _ e] cases
                     :when (not= c "control")
                     :let [o (strip-out id)]
                     :when o]
-                (cond (and (= "reread" (first o)) (ts-errors p))
-                      [c p g "invalid-js" (str (second o) " (tsc: TS" (ts-errors p) ")")]
+                (cond (pair-code table o p)
+                      [c p g "invalid-js" (str (second o) " (tsc: TS" (pair-code table o p) ")")]
                       (and (= "reread" (first o)) (strip-known (str c ":" p)))
                       [c p g "known" (str (second o) " (" (strip-known (str c ":" p)) ")")]
                       :else [c p g (first o) (second o)]))
+        ;; the negative control of the invalid-js judge: the first invalid-js unit that one code of its tsc errors pairs and others do
+        ;; not, judged against the table with that code removed from its entries: it must fail (the judge must not pass a unit
+        ;; on any other error of tsc's)
+        inv-control (first (for [[id c p g _ e] cases
+                                 :when (not= c "control")
+                                 :let [o (strip-out id)]
+                                 :when (and o (pair-code table o p))
+                                 :let [ens (set (invalid-js-entries table (js-message (second o)) (nth o 2)))
+                                       paired (set (filter (unit-codes p) (for [en ens [k _] (:codes en)] (str k))))]
+                                 :when (and (= 1 (count paired)) (seq (remove paired (unit-codes p))))
+                                 :let [cut (update table :pairs
+                                                   (fn [ps] (map #(if (ens %) (update % :codes dissoc (Long/parseLong (first paired))) %) ps)))]]
+                             ["control" (str "invalid-js:" p) "ts" (if (pair-code cut o p) "control-passed" "control-held")
+                              (str "judged on TS" (apply str (interpose ",TS" (sort (remove paired (unit-codes p))))) " without TS" (first paired))]))
+        all (concat all0 (when inv-control [inv-control]))
         sbad (remove #(#{"pass" "strip-error" "invalid-js" "known"} (nth % 3)) srows)
         strip-stale (remove (set (for [r srows :when (= "known" (nth r 3))] (str (first r) ":" (second r)))) (keys strip-known))
         known? (fn [[c p g v]] (contains? known (str c ":" p)))
@@ -390,7 +449,7 @@
     (let [rec (cond-> {:by-corpus (:by-corpus summary) :classed (:classed summary) :known (:known summary)}
                 (:strip summary) (assoc :strip (:strip summary)))
           ok (and (empty? bad) (empty? sbad) (every? #(= "control-held" (nth % 3)) controls)
-                  (= (count controls) (count (filter #(= "control" (second %)) cases))) (>= (count controls) 2))]
+                  (= (count controls) (+ (count (filter #(= "control" (second %)) cases)) (if inv-control 1 0))) (>= (count controls) 2))]
       (cond (= record "record")
             (if ok
               (do (js/spit-text record-path (str ";; bin/repr-js check --record (doc/js/SPEC.md §8): the round trip's counts by corpus and verdict\n"

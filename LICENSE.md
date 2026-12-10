@@ -2809,7 +2809,7 @@ covers what.
   are ports of typescript-go's `internal/parser/parser.go` (github.com/microsoft/typescript-go, tag `typescript/v7.0.2`,
   `2bd066d87f5b`, test/js/corpora.edn's `:typescript-go`), and `test/js/ts-parser-codes.edn` holds the codes, names and messages
   of the diagnostics its `internal/parser` and `internal/scanner` raise, from its `internal/diagnostics` table (data, printed by
-  `go/arbace/jsi/tscodes.ae`): under the Apache License 2.0 (section "typescript-go: Apache License 2.0" below). JS2's other files
+  `go/arbace/jsi/tscodes.ae`; `test/js/ts-invalid-js.edn` carries some of those messages beside its pairs): under the Apache License 2.0 (section "typescript-go: Apache License 2.0" below). JS2's other files
   are Arbace's own: `go/arbace/js/dumpts.ae`, whose node names are typescript-estree's (JSS4 (a): the names alone); `go/arbace/jsi/tscase.ae`, which splits
   a case into its units by the rules of TypeScript's harness (microsoft/TypeScript `src/harness/harnessIO.ts` at the cases' pin,
   read for its rules); the strips `go/arbace/js/strip.ae` and `arbace/repr/js/strip.ae`, which lower to the JavaScript tsc and

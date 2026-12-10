@@ -374,9 +374,15 @@ call with other arguments than an ImportExpression holds, and an export of what 
 `bin/repr-js check typescript` reads every unit in its goal (jsi's dumps), round trips it in both modes, holds its verdict to §9.4's
 expectation, and strips each `.ts` unit that reads (`jsi strip --batch`): jsi's strip against the mirror's, form for form (a refusal
 the same StripError), the stripped forms printed in mode `:lines` and read again by JS1's reader to the same forms. A stripped print
-JavaScript rejects is classed `invalid-js` when tsc reports an error on the unit (its baselines: the program is invalid TypeScript, an
-ECMAScript early error JS2 leaves to the checker), else it fails unless `test/js/ts-known.edn`'s `:strip-known` holds it. Three
-negative controls must fail: a unit's `:full` print against a mutated original, a unit that reads presented as rejected with TS1005,
-and a unit's strip against a perturbed mirror (an empty statement appended). The counts, the strip's among them, are
-`test/js/ts-results.edn`'s.
+JavaScript rejects (an ECMAScript early error JS2 leaves to the checker) is classed `invalid-js` when tsc reports on the unit, in its
+baselines, a code that `test/js/ts-invalid-js.edn` pairs with that rejection, else it fails unless `test/js/ts-known.edn`'s
+`:strip-known` holds it. The table maps each JavaScript message in a normal form (the names of declarations, exports, labels, private
+names and reserved words replaced by `$`) to the tsc codes that state the same invalidity, each pair with tsc's message and what the
+two describe; a pair stands only when tsc's message describes the construct JavaScript rejects. JavaScript's "Unexpected token" names
+no construct, so its entries tell them by `:near`, a regular expression found in the rejected line of the stripped print. The judge
+is the unit's, not the line's (the stripped print's lines are not the original's): a paired code on another line of the unit
+satisfies it. The table's `:refused` lists the pairs seen on the units and not accepted, with the reason. Four negative controls
+must fail: a unit's `:full` print against a mutated original, a unit that reads presented as rejected with TS1005, a unit's strip
+against a perturbed mirror (an empty statement appended), and the first `invalid-js` unit that one code pairs and other codes of tsc's
+do not, judged against the table with that code removed. The counts, the strip's among them, are `test/js/ts-results.edn`'s.
 
