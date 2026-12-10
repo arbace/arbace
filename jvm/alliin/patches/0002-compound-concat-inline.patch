@@ -1,0 +1,92 @@
+alliin 6b82f937's decompiler, Arbace's patch 0002 (test/jvm/divergences-source.edn's :compound-concat-array; applied after 0001).
+
+a[i] += s + t (and an instance field's this.f += s + t) under -XDstringConcat=inline: javac makes the builder, duplicates the array
+and index (dup2_x1; a field's receiver, dup_x1) under it, appends the element's value and the right side's operands, and stores the
+string. For a class with indy concatenation (Java 9 and later) the decompiler keeps a StringBuilder chain as written
+(ConcatenationHelper.writtenBuilder), so updateAssignment, which rebuilds a compound assignment only from a STR_CONCAT, printed
+a[i] = new StringBuilder().append(a[i])...toString(): javac compiles that without the dup2_x1. updateAssignment now also takes a
+StringBuilder chain of javac's inline shape (ConcatenationHelper.inlineBuilderOperands: new StringBuilder(), each append the
+overload javac's StringConcat.Inline.appendString picks for its operand's type, toString()) whose first operand reads the written
+element or field through the duplicated stack values (readsWrittenTarget), and makes it a += of the remaining operands as a
+concatenation (ConcatenationHelper.compoundRemainder: one operand, or a first or second one that is a String and not both
+constants, so that javac's collectAll flattens it to the same appends). A static field's and a local's compound concatenation
+duplicate nothing and decompile as before.
+
+--- a/decompiler/modules/decompiler/ConcatenationHelper.java
++++ b/decompiler/modules/decompiler/ConcatenationHelper.java
+@@ -167,6 +167,56 @@
+         return createConcatExprent(lstOperands, expr.bytecode);
+     }
+ 
++    public static List<Exprent> inlineBuilderOperands(Exprent expr) {
++        if (expr instanceof InvocationExprent iex && "toString".equals(iex.getName()) && "java/lang/StringBuilder".equals(iex.getClassname()) && iex.getLstParameters().isEmpty()) {
++            List<Exprent> operands = new ArrayList<>();
++            Exprent exprTmp = iex.getInstance();
++
++            while (isInlineAppend(exprTmp)) {
++                InvocationExprent append = (InvocationExprent)exprTmp;
++                operands.add(0, append.getLstParameters().get(0));
++                exprTmp = append.getInstance();
++            }
++
++            if (!operands.isEmpty() && exprTmp instanceof NewExprent nex && isNewConcat(nex, builderType) && nex.getConstructor().getDescriptor().params.length == 0) {
++                return operands;
++            }
++        }
++
++        return null;
++    }
++
++    public static Exprent compoundRemainder(List<Exprent> operands, BitSet bytecode) {
++        List<Exprent> rest = new ArrayList<>(operands.subList(1, operands.size()));
++        if (rest.isEmpty()) {
++            return null;
++        } else if (rest.size() > 1 && (rest.get(0) instanceof ConstExprent && rest.get(1) instanceof ConstExprent || !rest.get(0).getExprType().equals(VarType.VARTYPE_STRING) && !rest.get(1).getExprType().equals(VarType.VARTYPE_STRING))) {
++            return null;
++        } else {
++            return createConcatExprent(rest, bytecode);
++        }
++    }
++
++    private static boolean isInlineAppend(Exprent expr) {
++        return expr instanceof InvocationExprent append && isAppendConcat(append, builderType) && appendedAsJavac(append);
++    }
++
++    private static boolean appendedAsJavac(InvocationExprent append) {
++        VarType param = append.getDescriptor().params[0];
++        VarType operand = append.getLstParameters().get(0).getExprType();
++        if (param.equals(VarType.VARTYPE_STRING)) {
++            return operand.equals(VarType.VARTYPE_STRING);
++        } else if (param.equals(VarType.VARTYPE_OBJECT)) {
++            return operand.arrayDim > 0 || operand.type == CodeType.NULL || operand.type == CodeType.GENVAR || operand.type == CodeType.OBJECT && !operand.equals(VarType.VARTYPE_STRING);
++        } else if (operand.arrayDim > 0) {
++            return false;
++        } else if (param.type == CodeType.INT) {
++            return operand.type == CodeType.INT || operand.type == CodeType.SHORT || operand.type == CodeType.BYTE || operand.type == CodeType.BYTECHAR || operand.type == CodeType.SHORTCHAR;
++        } else {
++            return operand.type == param.type;
++        }
++    }
++
+     private static Exprent createConcatExprent(List<Exprent> lstOperands, BitSet bytecode) {
+         Exprent func = lstOperands.get(0);
+ 
+--- a/decompiler/modules/decompiler/SecondaryFunctionsHelper.java
++++ b/decompiler/modules/decompiler/SecondaryFunctionsHelper.java
+@@ -3836,6 +3836,16 @@
+                     return true;
+                 }
+             }
++        } else if (assignment.getCondType() == null && rhs instanceof InvocationExprent rhsBuilder && (lhs instanceof ArrayExprent || lhs instanceof FieldExprent)) {
++            List<Exprent> operands = ConcatenationHelper.inlineBuilderOperands(rhsBuilder);
++            if (operands != null && readsWrittenTarget(lhs, operands.get(0))) {
++                Exprent rest = ConcatenationHelper.compoundRemainder(operands, rhsBuilder.bytecode);
++                if (rest != null) {
++                    assignment.setCondType(FunctionExprent.FunctionType.STR_CONCAT);
++                    assignment.setRight(rest);
++                    return true;
++                }
++            }
+         }
+ 
+         return false;

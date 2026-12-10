@@ -181,12 +181,15 @@ jvmi-night-whole: ## the JVM .class crop's whole java corpus, once, on JVMI_EXE 
 jvmi-night: ## the JVM .class crop's nightly rotation: the subset and a seventh of the java corpus under the heavy lock (bin/jvmi night rotate [K]; K=0..6, default the day's)
 	bin/jvmi night rotate $(K)
 
-.PHONY: javad-source javad-source-essential
+.PHONY: javad-source javad-source-essential javad-source-repros
 javad-source: ## JV6, the source level: alliin's nine modules decompiled by javad on Arbace, compiled again by javac on Arbace with the build's options, judged per class (same code, same class, byte for byte the -g:vars variant's) against test/jvm/source-results.edn with the negative controls (bin/javad source run; REPR_JAVA_EXE; heavy)
 	bin/javad source run nine
 
 javad-source-essential: ## the source level over test/jvm/source-essential.txt's classes (bin/javad source run --only; minutes)
 	bin/javad source run --only test/jvm/source-essential.txt
+
+javad-source-repros: ## the source level's repros of the decompiler's classes, test/jvm/source-repros/ (each with its control): decompiled text byte for byte expected/'s and same code (bin/javad source repros; seconds)
+	bin/javad source repros
 
 jrt-files-check: ## go/arbace/jrt.ae's file lists against go/arbace/jrt's files, with its negative control (bin/jrt files-check --control; seconds)
 	bin/jrt files-check --control

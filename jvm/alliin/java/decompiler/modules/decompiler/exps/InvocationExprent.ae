@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/InvocationExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/InvocationExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0001-append-narrower-overload.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler.exps)
 
@@ -2823,6 +2823,7 @@
             ^{:tag (List StructMethod)} varargMatches (.getMatchedDescriptors this true)
             ambiguousVararg (.isVarargsAmbiguous this varargMatches)
             setAmbiguousParameters (.getAmbiguousParameters this matches)]
+        (.or setAmbiguousParameters (.getNarrowerOverloads this matches))
         (when (and (and (== (.size (.-lstParameters this)) (alength (.-params (.-descriptor this))))
                         (.isVarArgCall this))
                    (not (.isEmpty (.-lstParameters this))))
@@ -4155,6 +4156,44 @@
                           (break)))
                       (when covers (return false))))
                   true))))))
+
+  (method ^:private getNarrowerOverloads ^BitSet [this ^{:tag (List StructMethod)} matches]
+    (let [narrower (BitSet. (alength (.-params (.-descriptor this))))]
+      (if (or (< (.size matches) 2)
+              (not (== (.size (.-lstParameters this)) (alength (.-params (.-descriptor this))))))
+          narrower
+          (do
+            (for-each [^StructMethod mt matches]
+              (let [md (.methodDescriptor mt)]
+                (when (and (== (alength (.-params md)) (alength (.-params (.-descriptor this))))
+                           (.acceptsWrittenArguments this md))
+                  (let [differs (BitSet. (alength (.-params md)))
+                        ^:mutable more true]
+                    (loop [^int i 0]
+                      (when (< i (alength (.-params md)))
+                        (let [own (aget (.-params (.-descriptor this)) i)
+                              other (aget (.-params md) i)]
+                          (if (not (.equals own other))
+                              (if (and (and (and
+                                              (and
+                                                (and
+                                                  (and
+                                                    (identical? (.-type own) CodeType/OBJECT)
+                                                    (identical? (.-type other) CodeType/OBJECT))
+                                                  (== (.-arrayDim own) 0))
+                                                (== (.-arrayDim other) 0))
+                                              (identical?
+                                                (.-type
+                                                  (InvocationExprent/writtenType
+                                                    (cast Exprent (.get (.-lstParameters this) i))))
+                                                CodeType/OBJECT))
+                                            (not (InvocationExprent/takesTypeVariable mt i)))
+                                       (InvocationExprent/isAssignable other own))
+                                  (do (.set differs i) (recur (unchecked-inc-int i)))
+                                  (do (set! more false) (recur (unchecked-inc-int i))))
+                              (recur (unchecked-inc-int i))))))
+                    (when more (.or narrower differs))))))
+            narrower))))
 
   (method ^:private getSubtypeAmbiguities ^BitSet [this ^{:tag (List StructMethod)} matches]
     (let [ambiguous (BitSet. (alength (.-params (.-descriptor this))))]
