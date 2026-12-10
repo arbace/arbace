@@ -1889,3 +1889,33 @@ and after.
   no counted case rested on HotSpot; now they count, judged by the JVMS); completeness 75.0% -> 74.6% (read 133,771 -> 134,671
   pass, all; eval 1,845 pass, 3 deferred -> 2,706 pass, 42 deferred: 99.8% -> 98.5%; AOT no check yet; print 100%); maturity 68.5%
   both (the tree's own unclassed eval rows, b2j/indy-arbace and frozen/arbace.pprint, and no steps spliced).
+
+### As built: the loader on the JVMS's 39 (2026-12-10, branch `jvs13-loader-1210`, `264c1396c`; unbuilt)
+
+On branch `jvs13-loader-1210` from `mac/jv-deferred-1210` (`b81da1a4c`, the next window's line) with `mac/jvs13-1210` merged
+(`b79eced33`; `test/jvm/divergences-eval.edn`'s classes a union, `:frozen-xml` first), stage 0 `/root/arbace/target/seed/amd64/arbace`,
+every run light. The loader takes the JVMS's verdict on the 39 of `:hotspot-differs`, HotSpot's message texts kept:
+- `arbace/lang/BytecodeFile.ae`'s Code attribute no longer throws "Arguments can't fit into locals" at parse; `BytecodeVerifier.ae`'s
+  `verifyMethod` throws it as a `VerifyError` at each method's start, before type checking or inference and with no failover
+  (4.10.1.6's `methodInitialStackFrame`, 4.10.2.2's first frame): the checker's order, `:code-locals` first at `:link`.
+- `setLocals` and `decodeMap`'s "StackMapTable format error: bad type array size" are `VerifyError`s (kind 4, not 0). At version 50 such a
+  method now fails over to inference, as HotSpot fails over on its ClassFormatError too (verifier.cpp, `can_failover`).
+- the switches' padding check (`< 51`, "Non zero padding bytes in switch") is gone; nothing else of the switches' decoding changed.
+- **Verification coverage.** Every class the loader defines is verified when it is linked (`Bytecode/link`: `CF$Klass.init`'s `linker`,
+  `BytecodeCode.run` before any method of it runs, b2j's runs, bytecode-check's `link`); no loader, trusted or not, skips it (JVMS 5.4.1:
+  no exemption; HotSpot's default leaves the boot loader's classes unverified, Arbace has no such path). Linking is lazy (5.4 allows it):
+  a class defined and never initialized nor run now gets no error, where the parse's ClassFormatError came at definition; the JVMS
+  states the error only where linking is required, so that is its verdict too.
+- **The judges.** `bin/bytecode-check` (`test/bytecode/check.ae`) judges the mutants by `test/jvm/bytecode-jvms-verdicts.edn`, HotSpot's
+  recorded verdicts printed beside, its control hello's verdicts against t2's stated ones; b2j's mutant runs (`test/jvm/eval_b2j_cases.ae`)
+  take the record's 91 ok mutants (HotSpot's 90 before: plain49/m0110 added, so the bytecode corpus of `check-b2j.edn` has one more case
+  on the build's re-record); `:hotspot-error-class` and `:hotspot-switch-padding` are `:pending`. The step `bytecode-check`'s inputs hold
+  the record through the `:jvm` group's `test/jvm/`.
+- **Proofs without a build.** `bin/j2g --analyze-only`: 4,246 files, 8,969 classes, 0 analysis failures (843 s). `bin/repr-jvm checks`:
+  the table's texts found (`:code-locals` in `BytecodeVerifier.ae`; with the old place, `BytecodeFile.ae`, it is missing: the control),
+  1,342 own and the 900 agreeing, 3,128 controls failing; `jvms derive`, `jvms control`, `jvms oracle` and `unit` pass. bytecode-check's
+  judge on fabricated runs (no loader run): the stated verdicts 0 differ; HotSpot's verdicts as the run 39 differ (12 hello, 16 t2, 11
+  plain49), every one `:hotspot-differs`'s; the control disagrees. `bin/jvmi judge` of JVS13's rebuilt bytecode rows: 872 of 911, the 39
+  `pending` (38 and 1); the same rows with the 39 as stated: 911 pass, "passes now: --record" for the 39, the build's re-record.
+- `gate_key` (`bin/arbace-go --gate-key`, `ARBACE_HOST_EXE` unset) `b9a1a68f...` before, `abef7fc8...` after: `arbace/lang` moves it, as
+  expected; the window's build carries it.
