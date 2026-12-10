@@ -510,8 +510,13 @@ check() {
 # Each case's row, ID CORPUS RESULT REASON, its route's stage the reason's prefix when the route fails before the run:
 #   refused  "b2j: KIND CLASS[.METHOD]: WHY"   b2j refused a class of the case (bin/b2j lift's "b2j: refused" line, status 3), or
 #            "b2j: the lift failed ..."         the lift's own failure
-#   unbuilt  "j2g: ..."                         j2g's refusal, the case whose package (java: tNNNNN) or classes (jls) it names, taken
-#                                               out and the shard translated again (up to 8 rounds)
+#   unbuilt  "j2g: analysis failure CLASS: ..."  j2g's analysis alone (--analyze-only, before the translation) failed a class of
+#                                               the case (its package, java's tNNNNN, or its top-level class, jls'), taken out
+#            "j2g: ..."                         j2g's refusal, the case whose package (java: tNNNNN) or classes (jls) it names, taken
+#                                               out and the shard translated again (up to 8 rounds); "j2g: died: ...": j2g died
+#                                               with no report, its message naming the case's class
+# The lift's files (bin/b2j lift -o): one a top-level class, its nest's member classes nested in it, a named package's with its
+# in-ns first (doc/jvm/B2J.md, "The forms on disk").
 #            "go: does not compile: ..."        the Go of the case's classes (j2g's file stems J_PKG_CLASS) does not compile
 #                                               (go build -gcflags=-e over j2g's packages), taken out and built again
 #   error    "the shard's program did not build ..."   a failure no case is blamed for: the shard's cases
@@ -565,6 +570,49 @@ aot_take_out() {
   while read -r f; do rm -f -- "$s/forms/$f"; done < "$s/lift/$key.files"
 }
 
+# aot_owner S CLASS: the case of shard S that lifted class CLASS (internal or binary name): a java case by its package (tNNNNN, the
+# class's first part), a jls program by its top-level class (the part before the first $, in the unnamed package), one of the
+# program's own files (S/lift/KEY.files); none (Rt, a world class) prints nothing
+aot_owner() {
+  local s=$1 c=${2//./\/} id kind cd key
+  while IFS=$'\t' read -r id kind cd; do
+    key=${id//\//_}
+    [ -f "$s/lift/$key.files" ] || continue
+    if [ "$kind" = java ]; then [ "${c%%/*}" = "$id" ] && [ "$c" != "$id" ] && { echo "$id"; return; }
+    else case $c in */*) ;; *) grep -qxF "${c%%\$*}.ae" "$s/lift/$key.files" && { echo "$id"; return; } ;; esac; fi
+  done < "$s/cases.tsv"
+}
+
+# aot_analysis_blame S REPORT: the cases whose classes j2g's analysis failed (REPORT's :analysis-failures, [class message] pairs),
+# each taken out before the translation with its first failure ("j2g: analysis failure CLASS: MESSAGE"); prints how many
+aot_analysis_blame() {
+  local s=$1 rep=$2 n=0 c msg id
+  sed -n '/:analysis-failures/,$p' "$rep" | grep -oE '\["([^"\\]|\\.)*" "([^"\\]|\\.)*"\]' |
+    sed -E 's/^\["(([^"\\]|\\.)*)" "(.*)"\]$/\1\t\3/' > "$s/analysis.tsv" || :
+  while IFS=$'\t' read -r c msg; do
+    id=$(aot_owner "$s" "$c")
+    [ -n "$id" ] || continue
+    grep -q "^$id"$'\t' "$s/refused.tsv" && continue
+    aot_take_out "$s" "$id" unbuilt "j2g: analysis failure $c: $msg"; n=$((n + 1))
+  done < "$s/analysis.tsv"
+  echo "$n"
+}
+
+# aot_death_blame S LOG: j2g died with no report (an exception, LOG's line after "Execution error"): the case whose class the
+# message names (a java case's package first, else a jls program's top-level class) taken out ("j2g: died: MESSAGE"); prints how many
+aot_death_blame() {
+  local s=$1 log=$2 msg c id
+  msg=$(grep -A1 -m1 '^Execution error' "$log" | tail -n 1 | tr '\t' ' ' | cut -c1-240)
+  [ -n "$msg" ] || { echo 0; return; }
+  for c in $(printf '%s\n' "$msg" | grep -oE '[A-Za-z_][A-Za-z0-9_$]*([./][A-Za-z_][A-Za-z0-9_$]*)+|[A-Z][A-Za-z0-9_$]*'); do
+    id=$(aot_owner "$s" "$c")
+    [ -n "$id" ] || continue
+    grep -q "^$id"$'\t' "$s/refused.tsv" && continue
+    aot_take_out "$s" "$id" unbuilt "j2g: died: $msg"; echo 1; return
+  done
+  echo 0
+}
+
 # aot_goerrors S LOG: the cases whose classes' Go files (j2g's stems J_PKG_CLASS, java.check's go-stem) or Go names (J_..._J) LOG's
 # errors name, each taken out with its first error ("go: does not compile: STEM: MSG"); prints how many
 aot_goerrors() {
@@ -581,7 +629,7 @@ aot_goerrors() {
       path = substr($0, 1, RLENGTH); msg = substr($0, RLENGTH + 1); sub(/:[0-9]+(:[0-9]+)?: $/, "", path)
       n = split(path, p, "/"); stem = p[n]; sub(/(_j2g)?\.(go|ae)$/, "", stem)
       who = owner[stem]
-      if (who == "") { s = msg; while (match(s, /J_[A-Za-z0-9_]+_J/)) { t = substr(s, RSTART, RLENGTH - 2); if (t in owner) { who = owner[t]; break } s = substr(s, RSTART + RLENGTH) } }
+      if (who == "") { s = msg; while (match(s, /J_[A-Za-z0-9_]+_J/)) { t = substr(s, RSTART, RLENGTH - 2); while (!(t in owner) && sub(/_[^_]*$/, "", t) && t != "J") ; if (t in owner) { who = owner[t]; break } s = substr(s, RSTART + RLENGTH) } }
       if (who != "" && !(who in seen)) { seen[who] = 1; print who "\t" stem ": " msg } }' "$s/stems.tsv" "$log" > "$s/goblame.tsv"
   while IFS=$'\t' read -r id msg; do aot_take_out "$s" "$id" unbuilt "go: does not compile: $msg"; n=$((n + 1)); done < "$s/goblame.tsv"
   echo "$n"
@@ -625,7 +673,8 @@ aot_b2j() {
   echo "  each shard S:"
   echo "    1. lift: B2J_EXE=EXE $b2jc lift -o S/lift/ID CLASSDIR   (each case, its classes together; status 3, a refusal: refused \"b2j: ...\")"
   echo "       into S/forms (a class another case of the shard has: an error), with arbace.jvm.b2j.Rt's defclass (arbace/jvm/b2j/rt.ae)"
-  echo "    2. j2g:  bin/j2g --program --input S/forms --input AOT --out S/out   (program_j2g; j2g's refusals unbuilt \"j2g: ...\", up to 8 rounds)"
+  echo "    2a. analysis: bin/j2g --program --analyze-only --input S/forms --out S/analysis   (a case whose class it fails: unbuilt \"j2g: analysis failure ...\")"
+  echo "    2. j2g:  bin/j2g --program --input S/forms --input AOT --out S/out   (program_j2g; j2g's refusals unbuilt \"j2g: ...\", its death blamed on the case its message names, up to 8 rounds)"
   echo "    3. go:   bin/build-go --line-file --arch $arch --work S/work -o S/prog ... S/out/prog   (program_build_go; Go errors blamed by stem: unbuilt \"go: ...\")"
   echo "    4. run:  each main on S/prog (-m arbace.jvm.run -cp EMPTY MAIN: the program's compiled classes, never a class file), judged as check --way b2j judges"
   echo "  5. judge: test/jvm/eval_aot.ae --route b2j ${record:+--record }${list:+--partial }--corpora java,jls --ref WORK/aot/jls-ref.tsv WORK/aot/results.tsv (test/jvm/check-aot-b2j.edn)"
@@ -668,12 +717,24 @@ aot_b2j() {
       if [ -n "$clash" ]; then rm -f "$s/lift/$key.files"; aot_take_out "$s" "$id" error "a class of the shard's program twice: $clash"; continue; fi
       cp -r "$s/lift/$key/." "$s/forms/"
     done < "$s/cases.tsv"
+    # 2a. j2g's analysis alone (--analyze-only over the shard's forms and the world, without the compiled namespaces, which no
+    # lifted class names: about a minute): a case one of whose classes it fails taken out before the translation, whose reach
+    # could stop on it (a root of the program that is not declared: j2g dies, no report)
+    rm -rf "$s/analysis"
+    (cd "$root" && J2G_GO_EXE=$exe REPR_GO_EXE=$exe J2G_GOMEMLIMIT=${J2G_GOMEMLIMIT:-36GiB} bin/j2g --program --analyze-only \
+       --input "$s/forms" --out "$s/analysis") > "$s/analysis.log" 2>&1 || :
+    if [ -f "$s/analysis/report.edn" ]; then n=$(aot_analysis_blame "$s" "$s/analysis/report.edn"); echo "  shard $k: $n cases j2g's analysis refused"
+    else echo "jvmi aot-b2j: shard $k: j2g's analysis alone died ($s/analysis.log): the translation's rounds blame" >&2; fi
     # 2-3. j2g and go, a case refused taken out and the rest again
     rm -f "$s/prog"
     for round in 1 2 3 4 5 6 7 8; do
       rm -rf "$s/out" "$s/work" "$s/prog"
       st=0; program_j2g "$exe" "$s/j2g$round.log" "$s/out" --input "$s/forms" --input "$aot" || st=$?
-      [ -f "$s/out/report.edn" ] || { echo "jvmi aot-b2j: shard $k: j2g died ($s/j2g$round.log)" >&2; break; }
+      if [ ! -f "$s/out/report.edn" ]; then
+        n=$(aot_death_blame "$s" "$s/j2g$round.log")
+        [ "$n" = 0 ] || continue
+        echo "jvmi aot-b2j: shard $k: j2g died, no case to blame ($s/j2g$round.log)" >&2; break
+      fi
       # j2g's refusals: each case whose package (java: tNNNNN) or classes (jls: their top-level names) the failure names
       n=0
       while IFS=$'\t' read -r id kind cd; do
