@@ -967,7 +967,7 @@
 
 
 (declare ex stmts class-body-lines anon-text lambda-text method-ref-text switch-lines stmt-expr-text
-         switch-expr-text fi-instance-text)
+         switch-expr-text fi-instance-text fold-value)
 
 (def P-ASSIGN 1) (def P-COND 2) (def P-OR 3) (def P-AND 4) (def P-BOR 5) (def P-BXOR 6)
 (def P-BAND 7) (def P-EQ 8) (def P-REL 9) (def P-SHIFT 10) (def P-ADD 11) (def P-MUL 12)
@@ -1038,7 +1038,7 @@
   qualifier, (do q (C/m ...)), one statement; see st); a once label unfolded."
   [x]
   (cond
-    (once-label? x) [(unfold-once x)]
+    (once-label? x) [(let [u (unfold-once x)] (if (instance? arbace.lang.IObj u) (vary-meta u assoc ::once x) u))]
     (and (is? x 'do) (not (:java/line (meta x)))) (mapcat forms-of (rest x))
     :else [x]))
 
@@ -2100,14 +2100,19 @@
      (and (nil? tform) (= "java.lang.Object" jt) (seq? x) (nil? (meta-tag x))
           (#{"lambda" "method-ref"} (str (head x))) (not (is? (second x) '&)))
      (str "(" (fi-instance-text env x) ") " (second (ex env x)))
-     (and tform (conditional-form? x) (#{"if" "when" "when-not"} (str (head x))) (nil? (meta-tag x)))
-     (let [[_ c a b] (case (str (head x)) "if" x "when" (cons 'if (when-branches x)) "when-not" (list 'if (nth x 1) nil (nth x 2)))
+     (and tform (conditional-form? x) (#{"if" "when" "when-not"} (str (head x))) (nil? (meta-tag x))
+          (not (:text (fold-value env x))))
+     (let [fv (fold-value env x)
+           [_ c a b] (case (str (head x)) "if" x "when" (cons 'if (when-branches x)) "when-not" (list 'if (nth x 1) nil (nth x 2)))
+           [a b] (if fv [(:a fv) (:b fv)] [a b])
            [a b] (unbox-branches env a b)
-           [a b] (promoted-branches env a b)]
-       (str (ex-text env c P-OR) " ? " (let [t (target-text env a jt tform)] (if (or (::paren (meta a)) (:parens (meta a))) (str "(" t ")") t)) " : "
+           [a b] (promoted-branches env a b)
+           [tenv fenv] (if fv [(:tenv fv) (:fenv fv)] [env env])]
+       ;; (a condition with patterns, folded back: fold-value)
+       (str (if fv (wrap (:cond fv) P-OR) (ex-text env c P-OR)) " ? " (let [t (target-text tenv a jt tform)] (if (or (::paren (meta a)) (:parens (meta a))) (str "(" t ")") t)) " : "
             ;; the false branch is a conditional expression (or a lambda): an assignment there
             ;; is parenthesized, c ? a : (x = b)
-            (let [t (target-text env b jt tform)]
+            (let [t (target-text fenv b jt tform)]
               (if (or (is? b 'set!) (is? b 'aset) (::paren (meta b)) (:parens (meta b))
                       (and (is? b 'let) (= :assign (first (expand-temps env b)))))
                 (str "(" t ")")
@@ -2435,6 +2440,344 @@
       ("when-instance") (and (= 3 (count x)) (expr-form? env (nth x 2)))
       true)))
 
+;;; ------------------------------------------------------------------------------------------
+;;; A condition with patterns folded back into its && and || (queue 636)
+;;
+;; The converter's cond-form (doc/classes/SPEC.md §5.8) expands a condition with patterns into nested
+;; tests whose leaves are the if's (or the ?:'s, or a pattern value's) two branches, each repeated at
+;; every test that leads to it: A && B is (if-instance [a x] (if b T E) E), A || B is (if-instance [a x]
+;; T (if b T E)), !A swaps a test's branches, and simplify then rewrites the nested ifs (when, when-not,
+;; when-instance, cond). and-chain folds the plain && chains of an if statement; the rest (||, a negated
+;; pattern inside the condition, a value's condition after its first test) printed as nested ifs or ?:s
+;; that repeat a branch. Read again they give the same forms, but the converter's measure of a repeated
+;; else (convert.ae's once-bound) and the native provider's attribution see another text than the
+;; source's: alliin's AssignmentExprent's if (A && b || C && d) printed as else-if took a once label
+;; read again (doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV5's gaps", limit (2)). fold-cond
+;; finds the two leaves and the condition over the tests, and keeps it only when the forms the converter
+;; makes of that condition (fold-build: cond-form, then simplify's rule for each test) are the forms
+;; printed, so the printed condition reads back to them.
+
+(def ^:private ^:dynamic *fold* nil)
+
+(defn- fold-off?
+  "The fold off for `kind` (:stmt or :value), the negative controls of queue 636's proof: REPR_JAVA_PRINT_FOLD=0
+  both, =values the statements' (the values' kept)."
+  [kind]
+  (let [v (System/getenv "REPR_JAVA_PRINT_FOLD")]
+    (or (= "0" v) (and (= "values" v) (= kind :stmt)))))
+
+(defn- fold-body [body]
+  (case (count body) 0 '(do) 1 (first body) (with-meta (apply list 'do body) {::made true})))
+
+(defn- fold-view
+  "Form `f` as a test of an expanded condition: [test then else pattern?] (test the binding vector of a
+  pattern test), simplify's when, when-not, when-instance and cond undone; nil for another form."
+  [f]
+  (when (seq? f)
+    (case (some-> (head f) str)
+      "if" (when (#{3 4} (count f)) (let [[_ c a b] f] [c a b false]))
+      "if-instance" (when (and (#{3 4} (count f)) (vector? (second f))) (let [[_ bv a b] f] [bv a b true]))
+      "when" (let [[_ c & body] f]
+               (if (and (= 1 (count body)) (is? (first body) 'if) (seq? c) (= 2 (count c)) (is? c 'some?))
+                 ;; (if (nil? x) nil (if ...)), which simplify writes (when (some? x) (if ...))
+                 [(list 'nil? (second c)) nil (first body) false]
+                 [c (fold-body body) nil false]))
+      "when-not" (let [[_ c & body] f
+                       b (fold-body body)]
+                   (if (is? b 'if) [c nil b false] [(list 'not c) b nil false]))
+      "when-instance" (when (vector? (second f)) (let [[_ bv & body] f] [bv (fold-body body) nil true]))
+      "cond" (when (and (odd? (count f)) (> (count f) 2) (not= :else (second f)))
+               (let [[_ c v & more] f]
+                 [c v (cond (empty? more) nil (= :else (first more)) (second more) :else (with-meta (apply list 'cond more) {::made true})) false]))
+      nil)))
+
+(defn- fold-norm
+  "Form `f` with its tests as (if c a b) and (if-instance bv a b): the leaves' copies compared."
+  [f]
+  (if (or (seq? f) (vector? f))
+    (let [^java.util.IdentityHashMap m (:memo *fold*)]
+      (or (.get m f)
+          (let [n (if (vector? f)
+                    (mapv fold-norm f)
+                    (if-let [[c a b inst?] (fold-view f)]
+                      (list (if inst? 'if-instance 'if) (fold-norm c) (fold-norm a) (fold-norm b))
+                      (apply list (map fold-norm f))))]
+            (.put m f n)
+            n)))
+    f))
+
+(defn- fold-pat? [x]
+  (case (first x) :atom (nth x 2) (:not :and :or) (some fold-pat? (rest x))))
+
+(defn- fold-node [op l r]
+  (let [x [op l r]] (when (fold-pat? x) x)))
+
+(defn- fold-subs
+  "The tests below test `n` above its leaves `t` and `e` (normalized), each once, the smallest first."
+  [n t e]
+  (let [acc (volatile! []) seen (volatile! #{})]
+    (letfn [(size [f] (if-let [[_ a b] (fold-view f)]
+                        (+ 1 (if (#{t e} (fold-norm a)) 0 (size a)) (if (#{t e} (fold-norm b)) 0 (size b)))
+                        1000))
+            (walk [f d]
+              (when-let [[_ a b] (and (< d 16) (< (count @acc) 64) (fold-view f))]
+                (doseq [x [a b]]
+                  (let [xn (fold-norm x)]
+                    (when (and (not= xn t) (not= xn e) (fold-view x) (not (@seen xn)))
+                      (vswap! seen conj xn)
+                      (vswap! acc conj [x (size x)])
+                      (walk x (inc d)))))))]
+      (walk n 0)
+      (map first (sort-by second @acc)))))
+
+(defn- fold-memo
+  "f's answer for `n` and key `k` in table `tab` of *fold*, computed once."
+  [tab n k f]
+  (let [^java.util.IdentityHashMap m (tab *fold*)
+        ^java.util.HashMap h (or (.get m n) (let [h (java.util.HashMap.)] (.put m n h) h))]
+    (if (.containsKey h k)
+      (.get h k)
+      (let [r (f)] (.put h k r) r))))
+
+(defn- fold-closed?
+  "Are the leaves below the tests of `f` all `t` or `e` (normalized)?"
+  [f t e]
+  (or (= (fold-norm f) t) (= (fold-norm f) e)
+      (boolean (fold-memo :closed f [t e]
+                          #(when-let [[_ a b] (fold-view f)] (and (fold-closed? a t e) (fold-closed? b t e)))))))
+
+(declare fold-parse*)
+
+(defn- fold-parse
+  "The condition over the tests of `n` whose leaves are `t` (true) and `e` (false), normalized, as
+  [:atom test pattern?], [:not x], [:and x y], [:or x y]; nil when there is none."
+  [env n t e neg?]
+  (when (fold-closed? n t e)
+    (fold-memo :parse n [t e neg?] #(fold-parse* env n t e neg?))))
+
+(defn- fold-parse*
+  [env n t e neg?]
+  (when (pos? (swap! (:budget *fold*) dec))
+    (when-let [[c a b inst?] (fold-view n)]
+      (when (if inst?
+              ;; a pattern binding already in scope: the converter's re-test (if-instance-lines)
+              (not (and (symbol? (first c)) (contains? (:locals env) (name (first c)))))
+              (and (expr-form? env c)
+                   (not (some #(and (seq? %) (#{'if-instance 'when-instance} (head %))) (tree-seq coll? seq c)))))
+        (let [an (fold-norm a) bn (fold-norm b)]
+          (cond
+            (and (= an t) (= bn e)) [:atom c inst?]
+            (and inst? (= an e) (= bn t)) [:not [:atom c inst?]]
+            :else
+            (or (some (fn [y]
+                        (when-let [ye (fold-parse env y t e true)]
+                          (let [yn (fold-norm y)]
+                            (or (some->> (fold-parse env n yn e true) (#(fold-node :and % ye)))
+                                (some->> (fold-parse env n t yn true) (#(fold-node :or % ye)))))))
+                      (fold-subs n t e))
+                (when neg?
+                  (when-let [x (fold-parse env n e t false)]
+                    (when (and (not= :atom (first x)) (fold-pat? x)) [:not x]))))))))))
+
+(defn- fold-splice [b] (if (and (is? b 'do) (not (:java/line (meta b)))) (rest b) [b]))
+
+(defn- fold-simp
+  "convert.ae's simplify on a test it made, (if c a b) or (if-instance bv a b), its branches simplified."
+  [y]
+  (let [if? (fn [x] (and (seq? x) (= 'if (first x))))]
+    (if (= 'if-instance (first y))
+      (let [[_ bv a b] y] (if (nil? b) (apply list 'when-instance bv (fold-splice a)) y))
+      (let [[_ c a b] y]
+        (cond
+          (and (nil? b) (not (if? a)))
+          (if (and (seq? c) (= 'not (first c)))
+            (apply list 'when-not (second c) (fold-splice a))
+            (apply list 'when c (fold-splice a)))
+          (nil? a) (if (and (seq? c) (= 'nil? (first c)) (= 2 (count c)))
+                     (apply list 'when (list 'some? (second c)) (fold-splice b))
+                     (apply list 'when-not c (fold-splice b)))
+          (:parens (meta b)) y
+          (or (and (if? b) (= 4 (count b))) (and (seq? b) (= 'cond (first b)))
+              (and (seq? b) (= 'when (first b)) (= 3 (count b))))
+          (let [tail (cond (= 'cond (first b)) (rest b)
+                           (= 'when (first b)) [(nth b 1) (nth b 2)]
+                           :else (let [[_ c2 a2 b2] b] (if (nil? b2) [c2 a2] [c2 a2 :else b2])))]
+            (apply list 'cond c a tail))
+          :else y)))))
+
+(defn- fold-build
+  "The forms the converter makes of condition `x` with leaves `t` and `e` (cond-form, then simplify)."
+  [x t e]
+  (case (first x)
+    :atom (let [[_ c inst?] x] (fold-simp (list (if inst? 'if-instance 'if) c t e)))
+    :not (fold-build (second x) e t)
+    :and (fold-build (nth x 1) (fold-build (nth x 2) t e) e)
+    :or (fold-build (nth x 1) t (fold-build (nth x 2) t e))))
+
+(defn- fold-unqualify [f]
+  (cond
+    (seq? f) (apply list (map fold-unqualify (if (symbol? (first f)) (cons (head f) (rest f)) f)))
+    (vector? f) (mapv fold-unqualify f)
+    :else f))
+
+(defn- fold-count [k x]
+  (if (#{:not :and :or} (first x)) (+ (if (= k (first x)) 1 0) (reduce + (map #(fold-count k %) (rest x)))) 0))
+
+(defn- fold-atoms [x] (if (= :atom (first x)) 1 (reduce + (map fold-atoms (rest x)))))
+
+(defn- fold-names
+  "The names of the bindings of pattern `p` (a binding vector's first element, or a nested pattern)."
+  [p]
+  (cond (symbol? p) (if (= '_ p) #{} #{(name p)})
+        (seq? p) (reduce into #{} (map fold-names (rest p)))
+        :else #{}))
+
+(defn- fold-binds
+  "{:t :f :all}: the names of the bindings condition `x` introduces when true and when false (JLS 6.3.1, as
+  convert.ae's pattern-binds), and all of them."
+  [x]
+  (case (first x)
+    :atom (let [[_ c inst?] x n (if inst? (fold-names (first c)) #{})] {:t n :f #{} :all n})
+    :not (let [{:keys [t f all]} (fold-binds (second x))] {:t f :f t :all all})
+    :and (let [l (fold-binds (nth x 1)) r (fold-binds (nth x 2))] {:t (into (:t l) (:t r)) :f #{} :all (into (:all l) (:all r))})
+    :or (let [l (fold-binds (nth x 1)) r (fold-binds (nth x 2))] {:t #{} :f (into (:f l) (:f r)) :all (into (:all l) (:all r))})))
+
+(defn- fold-scoped?
+  "Do the leaves `t` and `e` name only the bindings condition `x` has in scope there? (A test's binding that a
+  leaf names where Java would not have it, the same name bound by two tests of a ||: not the source's condition.)"
+  [x t e]
+  (let [{bt :t bf :f all :all} (fold-binds x)
+        ;; a leaf's names, less those it binds itself (a vector's even places: a pattern's, a let's): its own
+        ;; test of the same name, which Java allows where the condition's is not in scope
+        names (fn [f] (let [xs (tree-seq coll? seq f)
+                            own (into #{} (comp (filter vector?) (mapcat #(take-nth 2 %)) (mapcat fold-names)) xs)]
+                        (into #{} (comp (filter symbol?) (filter #(nil? (namespace %))) (map name) (remove own)) xs)))
+        out-t (remove bt all) out-f (remove bf all)
+        nt (names t) nf (names e)]
+    (and (not-any? nt out-t) (not-any? nf out-f))))
+
+(defn- fold-nots
+  "The weight of condition x's negations: a negated compound ten, a negated test one."
+  [x]
+  (case (first x)
+    :atom 0
+    :not (+ (if (= :atom (first (second x))) 1 10) (fold-nots (second x)))
+    (+ (fold-nots (nth x 1)) (fold-nots (nth x 2)))))
+
+(defn- fold-leaf
+  "The first occurrence in `f`'s tests of the leaf whose normal form is `n` (a form of the source, not
+  one fold-view made, when there is one)."
+  [f n]
+  (let [found (volatile! nil)]
+    (letfn [(walk [g]
+              (when-not (and @found (not (::made (meta @found))))
+                (if (= (fold-norm g) n)
+                  (when (or (nil? @found) (::made (meta @found))) (vreset! found g))
+                  (when-let [[_ a b] (fold-view g)] (walk a) (walk b)))))]
+      (walk f))
+    @found))
+
+(defn fold-cond
+  "The condition with patterns test form `x` expands, folded back: {:expr :t :e} (the condition, its
+  leaves), or nil. `kind` :stmt (an if statement: kept when it holds a || or a ! inside it, which
+  and-chain does not fold) or :value (a ?: or a pattern value: kept when it has two tests or more);
+  `fixed-e`, the else leaf when known (a once label's (do))."
+  [env x kind & [fixed-e]]
+  (binding [*fold* {:memo (java.util.IdentityHashMap.) :closed (java.util.IdentityHashMap.) :parse (java.util.IdentityHashMap.) :budget (atom 4000)}]
+    (when (and (fold-view x)
+               ;; a pattern test among the tests
+               (letfn [(inst? [f d] (when-let [[_ a b i] (and (< d 16) (fold-view f))] (or i (inst? a (inc d)) (inst? b (inc d)))))]
+                 (inst? x 0)))
+      (let [;; the candidates for one leaf: the tests' branches, breadth first
+            cands (loop [q [x] out [] seen #{} d 0]
+                    (if (or (empty? q) (> d 12) (>= (count out) 48))
+                      out
+                      (let [kids (mapcat (fn [f] (when-let [[_ a b] (fold-view f)] [a b])) q)
+                            new (reduce (fn [[o s] k] (let [kn (fold-norm k)] (if (s kn) [o s] [(conj o k) (conj s kn)])))
+                                        [[] seen] kids)]
+                        (recur (filter fold-view (first new)) (into out (first new)) (second new) (inc d)))))
+            has (java.util.IdentityHashMap.)
+            other (fn [ln]
+                    ;; the leaves beside ln: every subtree without ln below the tests that hold it, all one
+                    (letfn [(has? [f] (if (.containsKey has f) (.get has f)
+                                        (let [r (boolean (or (= (fold-norm f) ln)
+                                                             (when-let [[_ a b] (fold-view f)] (or (has? a) (has? b)))))]
+                                          (.put has f r) r)))
+                            (walk [f] (cond (= (fold-norm f) ln) nil
+                                            (has? f) (let [[_ a b] (fold-view f)] (concat (walk a) (walk b)))
+                                            :else [f]))]
+                      (.clear has)
+                      (let [ms (distinct (map fold-norm (walk x)))]
+                        (when (= 1 (count ms)) (first ms)))))
+            accept? (fn [ex]
+                      (if (= kind :stmt)
+                        (or (pos? (fold-count :or ex))
+                            (pos? (fold-count :not (if (= :not (first ex)) (second ex) ex))))
+                        (not (or (= :atom (first ex)) (and (= :not (first ex)) (= :atom (first (second ex))))))))
+            try-pair (fn [tn en]
+                       (when-let [ex (fold-parse env x tn en true)]
+                         (when (and (fold-pat? ex) (> (fold-atoms ex) 1))
+                           (let [[ex tn en] (if (= :not (first ex)) [(second ex) en tn] [ex tn en])
+                                 t (fold-leaf x tn) e (fold-leaf x en)]
+                             (when (and (= (fold-unqualify (fold-build ex t e)) (fold-unqualify x))
+                                        (fold-scoped? ex t e))
+                               {:expr ex :t t :e e})))))
+            pick (fn [rs]
+                   (let [rs (remove nil? rs)
+                         bool (fn [{:keys [t e]}] (cond (and (true? t) (false? e)) 0 (or (true? t) (false? e)) 1 (or (false? t) (true? e)) 3 :else 2))]
+                     (first (sort-by (fn [r] [(bool r) (fold-nots (:expr r))]) rs))))]
+        (let [r (if (some? fixed-e)
+          (let [en (fold-norm fixed-e) tn (other en)]
+            (when tn (try-pair tn en)))
+          ;; of the leaves found, the condition with the most tests (in its best orientation): the deepest
+          ;; leaves, a condition of the converter's that and-chain would stop short of (A && b || C && d)
+          (->> cands
+               (keep (fn [l]
+                       (let [ln (fold-norm l) mn (other ln)]
+                         (when mn (pick [(try-pair ln mn) (try-pair mn ln)])))))
+               (sort-by #(- (fold-atoms (:expr %))))
+               first))]
+          (when (and r (accept? (:expr r))) r))))))
+
+(defn- fold-text
+  "{:p :t :tenv :fenv}: condition `x` (fold-cond's) as Java's text, its bindings' envs when true and false."
+  [env x]
+  (case (first x)
+    :atom (let [[_ c inst?] x]
+            (if inst?
+              (let [[pat y] c
+                    {:keys [text] env' :env} (pattern-text env pat)]
+                {:p P-REL :t (str (ex-text env y P-REL) " instanceof " text) :tenv env' :fenv env})
+              (let [[p t] (ex env c)] {:p p :t t :tenv env :fenv env})))
+    :not (let [r (fold-text env (second x))]
+           {:p P-UNARY :t (str "!" (wrap [(:p r) (:t r)] P-UNARY)) :tenv (:fenv r) :fenv (:tenv r)})
+    :and (let [l (fold-text env (nth x 1)) r (fold-text (:tenv l) (nth x 2))]
+           {:p P-AND :t (str (wrap [(:p l) (:t l)] P-AND) " && " (wrap [(:p r) (:t r)] (inc P-AND)))
+            :tenv (:tenv r) :fenv env})
+    :or (let [l (fold-text env (nth x 1)) r (fold-text (:fenv l) (nth x 2))]
+          {:p P-OR :t (str (wrap [(:p l) (:t l)] P-OR) " || " (wrap [(:p r) (:t r)] (inc P-OR)))
+           :tenv env :fenv (:fenv r)})))
+
+(defn- fold-value
+  "A conditional value with patterns folded (fold-cond :value): {:text [p t]} for && and || (a leaf
+  true or false: pattern-bool's shapes), else {:cond [p t] :a :b :tenv :fenv} of a ?:; nil when none."
+  [env x]
+  (when-not (fold-off? :value)
+    (when-let [{:keys [expr t e]} (fold-cond env x :value)]
+      (let [{cp :p ct :t tenv :tenv fenv :fenv} (fold-text env expr)]
+        (cond
+          (and (true? t) (false? e)) {:text [cp ct]}
+          (false? e) {:text [P-AND (str (wrap [cp ct] P-AND) " && " (ex-text tenv t (inc P-AND)))]}
+          (true? t) {:text [P-OR (str (wrap [cp ct] P-OR) " || " (ex-text fenv e (inc P-OR)))]}
+          :else {:cond [cp ct] :a t :b e :tenv tenv :fenv fenv})))))
+
+(defn- fold-value-text [env x]
+  (when-let [{:keys [text cond a b tenv fenv]} (fold-value env x)]
+    (or text
+        (let [[a b] (unbox-branches env a b)
+              [a b] (promoted-branches env a b)]
+          [P-COND (str (wrap cond P-OR) " ? " (paren-text tenv a P-ASSIGN) " : " (paren-text fenv b P-COND))]))))
+
 (defn- if-instance-text
   "x instanceof P as a value: with && and || where the converter's cond-form made the value of
   a condition."
@@ -2735,6 +3078,9 @@
               (and (= 2 (count args)) (symbol? b) (namespace b) (not (prim-names (type-of env a))))
               (e P-POSTFIX (str (ex-text env a P-POSTFIX) "." (ident (name b))))
               :else (fallback-expr env x)))
+          ;; a condition with patterns, folded back into its && and || (fold-cond)
+          (and (#{"if" "when" "when-not" "cond" "if-instance" "when-instance"} hn) (fold-value env x))
+          (fold-value-text env x)
           (#{"if" "if-not"} hn)
           (let [[c a b] args
                 [a b] (if (= hn "if-not") [b a] [a b])]
@@ -3471,6 +3817,34 @@
           b? (or (some? b) (#{:return :yield} ctx))]
       (if-else-lines head (st env'' a' ctx) (when b? (st env b ctx))))))
 
+(defn- fold-if-lines
+  "An if statement whose condition with patterns holds a || or a ! inside it (fold-cond), printed with
+  the source's operators: if (A && b || C && d) T else E; nil when it has none."
+  [env x ctx]
+  (when-not (fold-off? :stmt)
+    (when-let [{:keys [expr t e]} (fold-cond env x :stmt)]
+      (when-not (and (#{:return :yield} ctx)
+                     (or (hoistable-temp? env t) (hoistable-temp? env e)
+                         (some #(and (seq? %) (or (:promoted (meta %)) (:parens (meta %)))) [t e])))
+        (let [{ct :t tenv :tenv fenv :fenv} (fold-text env expr)]
+          (if-else-lines (str "if (" ct ")") (st tenv t ctx) (when (or (some? e) (#{:return :yield} ctx)) (st fenv e ctx))))))))
+
+(defn- fold-once-lines
+  "A once label (once-label?) whose test holds a || or a ! inside it, printed as the source's if: its then
+  branch (its break to the label left out, as unfold-once does), its else the label's rest; nil else."
+  [env x ctx]
+  (when-not (fold-off? :stmt)
+    (let [[_ kw test & rs] x
+          r (if (= 1 (count rs)) (first rs) (apply list 'do rs))]
+      (when-let [{:keys [expr t]} (fold-cond env test :stmt '(do))]
+        (let [brk? (fn [f] (and (is? f 'break) (= 2 (count f)) (= kw (second f))))
+              u (cond (brk? t) nil
+                      (and (is? t 'do) (brk? (last t)))
+                      (let [fs (butlast (rest t))] (case (count fs) 0 nil 1 (first fs) (apply list 'do fs)))
+                      :else t)
+              {ct :t tenv :tenv fenv :fenv} (fold-text env expr)]
+          (if-else-lines (str "if (" ct ")") (st tenv u ctx) (st fenv r ctx)))))))
+
 (defn- push-loop [env frame]
   (-> env (update :loops conj frame) (update :jstack conj frame)))
 
@@ -3585,7 +3959,13 @@
   "Form `x` as statement lines in `ctx`."
   [env x ctx]
   (cond
-    (once-label? x) (st env (unfold-once x) ctx)
+    ;; a once label: its test folded back when it holds a || or a ! (fold-once-lines), else unfolded
+    (once-label? x) (or (fold-once-lines env x ctx) (st env (unfold-once x) ctx))
+    (::once (meta x)) (or (fold-once-lines env (::once (meta x)) ctx) (st env (vary-meta x dissoc ::once) ctx))
+    ;; a condition with patterns that holds a || or a ! inside it (fold-if-lines)
+    (and (seq? x) (#{"if" "when" "when-not" "cond" "if-instance" "when-instance"} (some-> (head x) str))
+         (nil? (namespace (head x))) (fold-if-lines env x ctx))
+    (fold-if-lines env x ctx)
     (or (not (seq? x))
           ;; a hinted conditional value: Java's cast of a ?: ((R) (c ? a : b))
           (and (#{:return :yield} ctx) (meta-tag x) (not= 'void (meta-tag x)) (expr-form? env (strip-tag x))))
