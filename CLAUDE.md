@@ -579,7 +579,11 @@ Prior art:
   TamaGo's Go, Go's module cache: only `bin/gate --full`'s vendoring checks need it). jdk26u's sources and tests by its pin
   (JO1, doc/JDK-OPTIONAL-SURVEY.md): `bin/lib/jdk26u.bash`'s resolver, `$JDK`, else `/root/jdk26u` at the pin, else the tree
   `bin/jdk26u fetch` fetched shallow into the main checkout's `.tmp/jdk26u/COMMIT` and verified by its commit and tree id
-  (`bin/jdk26u check`); the gate exports it as `JDK`. No build
+  (`bin/jdk26u check`); the gate exports it as `JDK`. go-whim's sources (`crefactor/`, `whiml/`, `whimsical/`, which the C, OCaml and Scheme readers
+  read in place) come in by their pin the same way, the checkout at `/root/go-whim` retired from the host (the user, 2026-12-10):
+  `bin/lib/crops/gowhim.bash`'s resolver (`$GOWHIM`, else `../go-whim` at the pin, else the tree `bin/go-whim fetch` fetched shallow into the main
+  checkout's `.tmp/go-whim/COMMIT`, verified by its commit and every pinned tree id; `bin/go-whim path|check|test`; `bin/gate --pins` checks it;
+  in `arbace_crop_paths`' libraries, so out of every key). No build
   uses cgo (`CGO_ENABLED=0` everywhere, 2026-10-16).
 - `Makefile`: a familiar interface for newcomers, nothing more (`make help`): each target runs a
   script of `bin/`, which holds the logic. Keep it in step with `bin/`: when a script's name or

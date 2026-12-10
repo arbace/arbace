@@ -1,0 +1,126 @@
+#!/bin/bash
+# go-whim's tree by its pin (the user, 2026-12-10): the sources the C, Scheme and OCaml readers read in place (crefactor/,
+# whiml/, whimsical/), fetched once per host into the main checkout's .tmp/go-whim (bin/lib/crops/gowhim.bash's gowhim_store),
+# shared by its worktrees and its clean runs' clones, as jdk26u's is (bin/jdk26u). The pin is git's own object ids: the commit
+# and each read path's tree id (GOWHIM_COMMIT, GOWHIM_TREES), the commit also the corpora files' (test/{c,ocaml,scheme}/corpora.edn).
+#
+# Usage: bin/go-whim path               the tree the readers read (gowhim_root: $GOWHIM, else ../go-whim at the pin, else the
+#                                       verified fetch); status 1 and why when none
+#        bin/go-whim fetch [--from SRC] the pinned commit fetched shallow (git init, fetch --depth 1, checkout) from SRC (default
+#                                       $ARBACE_GOWHIM_URL, else https://github.com/arbace/go-whim) into STORE/COMMIT.part, checked,
+#                                       moved to STORE/COMMIT with its stamp STORE/COMMIT.verified; nothing when verified already
+#        bin/go-whim check [DIR]        DIR (default the resolved tree) is go-whim at the pin: a git work tree whose HEAD is the
+#                                       commit, every pinned tree id as pinned, tracked files unchanged; the corpora files' commit the
+#                                       same. The fetched tree's stamp written when it passes
+#        bin/go-whim test               fabricated repositories refused at a wrong commit, a wrong tree id and a changed file;
+#                                       the resolver's order; no network
+# Environment: GOWHIM (a tree named by hand, first), ARBACE_GOWHIM_CHECKOUT, ARBACE_GOWHIM_STORE, ARBACE_GOWHIM_URL.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/crops/gowhim.bash"
+
+die() { echo "go-whim: $*" >&2; exit 1; }
+
+# corpora_commits: the commits test/{c,ocaml,scheme}/corpora.edn pin, one a line
+corpora_commits() {
+  sed -n '/^ *:go-whim-80c49bf5$/,/:root/s/.*:commit "\([0-9a-f]*\)".*/\1/p' "$root/test/c/corpora.edn" | head -1
+  sed -n '/^ *:go-whim$/,/:tree /s/.*:commit "\([0-9a-f]*\)".*/\1/p' "$root/test/ocaml/corpora.edn" | head -1
+  sed -n '/:id :whimsical/,/:tree /s/.*:commit "\([0-9a-f]*\)".*/\1/p' "$root/test/scheme/corpora.edn" | head -1
+}
+
+check() {
+  local d=$1 h dirty w p t have c
+  [ -d "$d" ] || die "no tree at $d (bin/go-whim fetch)"
+  h=$(gowhim_head "$d") || die "$d: no git HEAD"
+  [ "$h" = "$GOWHIM_COMMIT" ] || die "$d is at $h, not the pin $GOWHIM_COMMIT"
+  dirty=$(git --no-optional-locks -C "$d" status --porcelain --untracked-files=no 2>&1 | head -5)
+  [ -z "$dirty" ] || die "$d has changes to tracked files: $(echo "$dirty" | tr '\n' ' ')"
+  for w in $GOWHIM_TREES; do
+    p=${w%%=*}; t=${w#*=}
+    have=$(git -C "$d" rev-parse "HEAD:$p" 2>/dev/null) || have=none
+    [ "$have" = "$t" ] || die "$d's tree of $p is $have, the pin's $t"
+  done
+  if [ -z "${GOWHIM_NO_CORPORA:-}" ]; then
+    while read -r c; do
+      [ "$c" = "$GOWHIM_COMMIT" ] || die "bin/lib/crops/gowhim.bash pins $GOWHIM_COMMIT, a corpora file names ${c:-no commit}: sync them"
+    done < <(corpora_commits | grep -v '^$' | sed -n '1,3p'; [ "$(corpora_commits | grep -c .)" = 3 ] || echo missing)
+  fi
+  if [ "$d" = "$(gowhim_fetched)" ]; then echo "$GOWHIM_COMMIT" > "$d.verified.new" && mv "$d.verified.new" "$d.verified"; fi
+  echo "go-whim: $d at $GOWHIM_COMMIT, every pinned tree as pinned"
+}
+
+fetch() {
+  local src=${ARBACE_GOWHIM_URL:-$GOWHIM_URL} store d p t0
+  [ "${1:-}" = --from ] && { src=${2:?--from SRC}; }
+  store=$(gowhim_store); d=$store/$GOWHIM_COMMIT; p=$d.part
+  mkdir -p "$store"
+  exec 9> "$store/.lock"
+  flock 9
+  if gowhim_stamped "$d"; then echo "go-whim: $d at the pin already (verified)"; return 0; fi
+  [ ! -e "$d" ] || die "$d is there but not verified: bin/go-whim check $d, or remove it"
+  t0=$(date +%s)
+  rm -rf "$p"
+  git init -q "$p" || die "git init $p"
+  echo "go-whim: fetching $GOWHIM_COMMIT from $src (shallow) into $p"
+  GIT_TERMINAL_PROMPT=0 git -C "$p" fetch -q --depth 1 --no-tags "$src" "$GOWHIM_COMMIT" || die "the fetch from $src failed ($p left)"
+  git -C "$p" -c advice.detachedHead=false checkout -q --detach "$GOWHIM_COMMIT" || die "the checkout of $GOWHIM_COMMIT in $p failed"
+  # checked where it is, then moved: a refusal leaves nothing at $d
+  ( GOWHIM_FETCH_PART=1; check "$p" >/dev/null ) || { echo "go-whim: the fetched tree is not the pin's ($p left)" >&2; exit 1; }
+  mv "$p" "$d"
+  check "$d" || exit 1
+  echo "go-whim: fetched in $(( $(date +%s) - t0 )) s: $(du -sh "$d/.git" | cut -f1) of git objects, $(du -sh --exclude=.git "$d" | cut -f1) of files"
+}
+
+selftest() {
+  local t st=0 r c tr w p
+  t=$(mktemp -d "$TMPDIR/go-whim-test.XXXXXX")
+  ok() { echo "go-whim test: ok: $1"; }
+  bad() { echo "go-whim test: FAILED: $1"; st=1; }
+  mkdir -p "$t/repo/whiml" "$t/repo/whimsical" && echo 'a' > "$t/repo/whiml/a.ml" && echo 'b' > "$t/repo/whimsical/b.ss"
+  git -C "$t/repo" init -q && git -C "$t/repo" add -A \
+    && GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_AUTHOR_DATE="2026-01-01T00:00:00Z" GIT_COMMITTER_DATE="2026-01-01T00:00:00Z" \
+       git -C "$t/repo" commit -q -m fake || { echo "go-whim test: cannot make the fake repository" >&2; rm -rf "$t"; return 1; }
+  c=$(git -C "$t/repo" rev-parse HEAD)
+  trees="whiml=$(git -C "$t/repo" rev-parse HEAD:whiml) whimsical=$(git -C "$t/repo" rev-parse HEAD:whimsical)"
+  # the pin overridden in a copy of the resolver
+  mkdir -p "$t/root/bin/lib/crops" "$t/root/test/c" "$t/root/test/ocaml" "$t/root/test/scheme"
+  cp "$root/bin/go-whim" "$t/root/bin/" && cp "$root/bin/lib/tmpdir.bash" "$t/root/bin/lib/"
+  sed -e "s/^GOWHIM_COMMIT=.*/GOWHIM_COMMIT=$c/" -e "s|^GOWHIM_TREES=.*|GOWHIM_TREES=\"$trees\"|" "$root/bin/lib/crops/gowhim.bash" > "$t/root/bin/lib/crops/gowhim.bash"
+  run() { env -u GOWHIM ARBACE_GOWHIM_STORE="$t/store" ARBACE_GOWHIM_CHECKOUT="$t/none" GOWHIM_NO_CORPORA=1 TMPDIR="$t/tmp" "$@"; }
+  mkdir -p "$t/tmp"
+  g="$t/root/bin/go-whim"
+  run "$g" path > "$t/o" 2>&1 && bad "path with no tree should fail" || { grep -q 'bin/go-whim fetch' "$t/o" && ok "no tree: refused, naming the fetch" || bad "no tree: the message ($(cat "$t/o"))"; }
+  run "$g" fetch --from "$t/repo" > "$t/o" 2>&1 && ok "fetch from a local repository" || bad "fetch ($(tail -3 "$t/o"))"
+  r=$(run "$g" path 2>&1); [ "$r" = "$t/store/$c" ] && ok "the fetched tree resolved" || bad "path after the fetch ($r)"
+  r=$(GOWHIM="$t/other" ARBACE_GOWHIM_STORE="$t/store" TMPDIR="$t/tmp" "$g" path 2>&1); [ "$r" = "$t/other" ] && ok "GOWHIM first" || bad "GOWHIM first ($r)"
+  r=$(env -u GOWHIM ARBACE_GOWHIM_STORE="$t/store" ARBACE_GOWHIM_CHECKOUT="$t/repo" TMPDIR="$t/tmp" "$t/root/bin/go-whim" path 2>&1); [ "$r" = "$t/repo" ] && ok "the checkout at the pin before the fetch" || bad "the checkout first ($r)"
+  run "$g" check "$t/store/$c" > "$t/o" 2>&1 && ok "check of the fetched tree" || bad "check ($(cat "$t/o"))"
+  # negative controls
+  echo changed > "$t/store/$c/whiml/a.ml"
+  run "$g" check "$t/store/$c" > "$t/o" 2>&1 && bad "a changed tracked file passed" || ok "a changed tracked file refused"
+  git -C "$t/store/$c" checkout -q -- .
+  cp "$t/root/bin/lib/crops/gowhim.bash" "$t/good.bash"
+  sed -i "s/whiml=[0-9a-f]*/whiml=$(printf '%040d' 0)/" "$t/root/bin/lib/crops/gowhim.bash"
+  run "$g" check "$t/store/$c" > "$t/o" 2>&1 && bad "a wrong tree id passed" || { grep -q 'whiml' "$t/o" && ok "a wrong tree id refused" || bad "wrong tree id message"; }
+  r=$(run "$g" fetch --from "$t/repo" 2>&1); rm -rf "$t/store2"
+  ARBACE_GOWHIM_STORE="$t/store2" TMPDIR="$t/tmp" env -u GOWHIM GOWHIM_NO_CORPORA=1 "$g" fetch --from "$t/repo" > "$t/o" 2>&1 && bad "a fetch of a wrong tree id passed" || { [ ! -e "$t/store2/$c" ] && ok "a fetch of a wrong tree id refused, nothing kept" || bad "wrong fetch left $t/store2/$c"; }
+  cp "$t/good.bash" "$t/root/bin/lib/crops/gowhim.bash"
+  sed -i "s/^GOWHIM_COMMIT=.*/GOWHIM_COMMIT=$(printf '%040d' 1)/" "$t/root/bin/lib/crops/gowhim.bash"
+  run "$g" check "$t/store/$c" > "$t/o" 2>&1 && bad "a wrong commit passed" || ok "a wrong commit refused"
+  # the corpora files' commit out of step with the resolver's
+  cp "$t/good.bash" "$t/root/bin/lib/crops/gowhim.bash"
+  printf '{:pins {:go-whim-80c49bf5\n {:commit "%s" :root x}}}\n' "$(printf '%040d' 2)" > "$t/root/test/c/corpora.edn"
+  env -u GOWHIM ARBACE_GOWHIM_STORE="$t/store" TMPDIR="$t/tmp" "$g" check "$t/store/$c" > "$t/o" 2>&1 && bad "corpora out of step passed" || ok "a corpora file out of step refused"
+  rm -rf "$t"
+  [ $st = 0 ] && echo "go-whim test: ok" || echo "go-whim test: FAILED"
+  return $st
+}
+
+case ${1:-} in
+  path) gowhim_root ;;
+  fetch) shift; fetch "$@" ;;
+  check) shift; d=${1:-}; [ -n "$d" ] || d=$(gowhim_root) || exit 1; check "$d" ;;
+  test) selftest ;;
+  *) sed -n '/^# Usage/,/^# Environment/p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
