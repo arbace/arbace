@@ -1927,8 +1927,8 @@ every run light. The loader takes the JVMS's verdict on the 39 of `:hotspot-diff
     `VerifyError`s (4.10.1.5 handlersAreLegal, 4.10.2.2; not 4.8's, so not 5.3.5's ClassFormatError), HotSpot's texts kept. The checker
     (`arbace/repr/jvm/checks.ae`) states the same, `:link` VerifyError, for `:stackmap-tag`, `:stackmap-frame` (already so) and
     `:handler-start`, `:handler-end`, `:handler-pc`; no case of the 2,242 reaches them (`checks-results.edn` re-recorded: no verdict moved).
-    The exception table's range (`:exception-range`: start before end, end within the code; BytecodeFile.ae's parse) stays a
-    ClassFormatError: the own format corpus states it so (`handler-empty`, `handler-past-end`, 10 cases), left for a ruling.
+    The exception table's range (`:exception-range`) was left a ClassFormatError for a ruling; the ruling (the coordinator, 2026-12-10)
+    made it a VerifyError too, below.
   - C3: every failure the verifier throws is now a `VerifyError`, so a version 50 class fails over to type inference on each (4.10.1:
     "If, and only if, a class file's version number equals 50.0, then if the type checking fails, a Java Virtual Machine implementation
     may choose to attempt to perform verification by type inference", and then "in all cases where verification by type checking
@@ -1940,3 +1940,29 @@ every run light. The loader takes the JVMS's verdict on the 39 of `:hotspot-diff
     --record`: only `:classes`' `:jvms` texts moved, the 900's ids, verdicts, classes and whys unchanged; the `:review` reworded by hand
     where it said 4.8 "leaves StackMapTable out of format checking". `jvms control` (patch (c)) judges each mutant against its own entry
     with the other verdict, so a judge blind to the verdict is caught.
+- **The ruling on `:exception-range`** (the coordinator, 2026-12-10, on queue 660's C2): the exception table's range is the
+  verifier's too, so a `VerifyError` at linking. The JVMS checks it in handlersAreLegal (4.10.1.5: Start less than End, End an
+  instruction's offset or code_length; 4.10.2.2 before version 50), not among 4.8's format checks, so 5.3.5's ClassFormatError
+  does not apply (4.10.1, 5.4.1); HotSpot's parser throws a ClassFormatError (classFileParser.cpp, "Illegal exception table range
+  in class file %s"). The check left `BytecodeFile.ae`'s `readCode`, whose parse keeps every check 4.8 makes (lengths, the catch
+  type's constant), and is `BytecodeVerifier.ae`'s `scan`'s first exception-table check, before the three offsets (start_pc before
+  end_pc, end_pc at most code_length, handler_pc within the code: the order HotSpot's text covers), HotSpot's text kept; the
+  handler table is used only by the verifier and by `BytecodeCode.run` after linking, so nothing reads an unchecked entry. The
+  checker states `:exception-range` a `:link` VerifyError (4.7.3, 4.10.1.5 handlersAreLegal), checked in `link-method` before
+  `:handler-start`. The own format corpus's `handler-empty` and `handler-past-end` (10 cases) state VerifyError (`mutants.ae`,
+  `:verdict vfe`), each with `:hotspot`, HotSpot's verdict where it is not the JVMS's; `(level k)` checks a VerifyError class at
+  `:link` (test/jvm/checks.ae's own mutants and controls, eval_format's manifest, checks_oracle), and the format corpus links a
+  mutant whose stated verdict is VerifyError after defining it (`test/jvm/eval_cases.ae`). The oracle tier's comparison
+  (`test/jvm/checks_oracle.ae`) lists the 10 as HotSpot's differences (`:hotspot-differs` in `checks-oracle.edn`) and fails on an
+  unlisted one (control: `:handler-empty`'s listing removed, 5 unlisted, exit 1). `checks-results.edn` re-recorded: only the two
+  classes moved (verdict VerifyError, 5 of 5 each, `{:exception-range 5}`). The eval level: the format corpus run on the gate's
+  latest executables (`983d84106b...`, `81a76a4d...`, both the old loader) gives the 10 as ClassFormatErrors (`differ`), the
+  other 1,332 passing; re-recorded from that run (`check-eval.edn`'s `:format`: 1,332 of 1,342), the 10 in the `:pending` class
+  `:hotspot-exception-range`; on the window's build they pass ("passes now: --record", the rows of a run with the fix).
+  Proofs without a build: `bin/j2g --analyze-only` 4,246 files, 8,969 classes, 0 failures; `bin/repr-jvm checks` (1,342 own and
+  the 900 at 1.0000, 3,128 controls failing; the texts found, `:exception-range` in `BytecodeVerifier.ae`), `checks --corpora`
+  (no record moved), `jvms derive`, `control`, `oracle`, `bases` and `unit` pass; `checks-oracle` on jdk26u's HotSpot: 1,332 of
+  1,342 the JVMS's verdict, 10 listed, 0 unlisted, 1,114 of 1,114 messages HotSpot's. `gate_key` (`ARBACE_HOST_EXE` unset)
+  `974f4c8d...` before, `430dd785...` after (stage 0's `4ffa2d66...`, `155e1e02...`): `arbace/lang` moves it, the window's build
+  carries it. Beside: `test/jvm/eval_cases.ae`'s last form closed the `let` one paren early (its `(System/exit 0)` a form of its
+  own, then a stray paren the script never read), closed in place.

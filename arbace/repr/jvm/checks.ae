@@ -14,10 +14,12 @@
   JVMS leaves to verification, the checker states the JVMS's VerifyError at :link, HotSpot's text kept: this and the parameters
   past max_locals (:code-locals, HotSpot's parser's; 4.10.1.5 methodInitialStackFrame, 4.10.2.2) and a StackMapTable frame's
   tag, type or size (:stackmap-tag, :stackmap-frame, :stackmap-size; 4.7.4 calls them errors without a class and 4.8 exempts
-  only its length, its checks not reaching a frame: 4.10.1, 5.4.1), and since queue 660's C2 the exception table's offsets at
-  instruction starts (:handler-start, :handler-end, :handler-pc; 4.10.1.5 handlersAreLegal, 4.10.2.2: not 4.8's, 5.3.5). The
-  loader takes the JVMS's class for all of them on branch jvs13-loader-1210 (:code-locals at its verifier's method start,
-  BytecodeVerifier.ae verifyMethod), built in the next window's batch (JVS8).
+  only its length, its checks not reaching a frame: 4.10.1, 5.4.1), and since queue 660's C2 the exception table's range
+  (:exception-range, HotSpot's parser's: start_pc before end_pc, end_pc at most code_length, handler_pc within the code) and
+  its offsets at instruction starts (:handler-start, :handler-end, :handler-pc; 4.7.3, 4.10.1.5 handlersAreLegal, 4.10.2.2:
+  not 4.8's, 5.3.5). The loader takes the JVMS's class for all of them on branch jvs13-loader-1210 (:code-locals at its
+  verifier's method start, BytecodeVerifier.ae verifyMethod; the range and the offsets in its scan), built in the next
+  window's batch (JVS8).
 
   (check bytes), (check bytes level) or (check bytes level name) is a verdict:
     {:verdict \"ok\"}                                   no check fails
@@ -25,8 +27,9 @@
   ERROR ClassFormatError, UnsupportedClassVersionError, NoClassDefFoundError, or (at :link) VerifyError for the verifier's
   checks before its type checking (JVS13 (a)); L :load (JVMS 4.8, the loader's parse), :define
   (Bytecode.ae's make) or :link (BytecodeVerifier.ae's, before its type checking: the instruction scan, the exception
-  table's offsets, the StackMapTable's format). The level :load runs the :load and :define checks; :link all three. name:
-  the class asked for, as a loader's defineClass names it; nil, <Unknown> in the texts until this_class is read.
+  table's range and offsets, the StackMapTable's format). The level :load runs the :load and :define checks; :link all
+  three. name: the class asked for, as a loader's defineClass names it; nil, <Unknown> in the texts until this_class is
+  read.
 
   Where the checker departed from the loader (JV3), it followed HotSpot and the JVMS, each departure a fix the loader took in
   JV4's batch (JVS8; doc/classes/CLASSFILE-CROP-SURVEY.md, \"As built: JV4\"), the loader's texts HotSpot's since: the class's access flags (ACC_MODULE, then the modifiers, the bits HotSpot recognizes) are checked right
@@ -150,8 +153,6 @@
       :text "Multiple Code attributes in class file {where}" :source L :loader "BytecodeFile.ae readMemberAttributes"}
      {:id :code-length :error "ClassFormatError" :level :load :jvms "4.7.3"
       :text "Invalid method Code length {length} in class file {where}" :source L :loader "BytecodeFile.ae readCode"}
-     {:id :exception-range :error "ClassFormatError" :level :load :jvms "4.7.3"
-      :text "Illegal exception table range in class file {where}" :source L :loader "BytecodeFile.ae readCode"}
      {:id :exception-catch-type :error "ClassFormatError" :level :load :jvms "4.7.3 catch_type"
       :text "Catch type in exception table has bad constant type in class file {where}" :source H :loader "BytecodeFile.ae readCode"}
      {:id :stackmap-multiple :error "ClassFormatError" :level :load :jvms "4.7.4 (version 50 and later)"
@@ -237,6 +238,8 @@
       :text "Interfaces must have java.lang.Object as superclass in class file {where}" :source B :loader "Bytecode.ae make"}
      {:id :bad-instruction :error "VerifyError" :level :link :jvms "4.9.1, 4.10"
       :text "Bad verification at bci {pc} in method '{method}': {}Bad instruction: {opcode}" :source V :loader "BytecodeVerifier.ae scan, fail"}
+     {:id :exception-range :error "VerifyError" :level :link :jvms "4.7.3 (start_pc less than end_pc, end_pc at most code_length, handler_pc within the code), 4.10.1.5 handlersAreLegal, 4.10.2.2 (not 4.8's format checks, so no ClassFormatError, 5.3.5: a VerifyError, 4.10.1, 5.4.1); HotSpot's parser a ClassFormatError (the ruling on queue 660's C2)"
+      :text "Illegal exception table range in class file {where}" :source L :loader "BytecodeVerifier.ae scan"}
      {:id :handler-start :error "VerifyError" :level :link :jvms "4.7.3, 4.10.1.5 handlersAreLegal, 4.10.2.2 (not 4.8's format checks, so no ClassFormatError, 5.3.5: a VerifyError, 4.10.1, 5.4.1); HotSpot's verifier a ClassFormatError (queue 660's C2)"
       :text "Illegal exception table start_pc {pc} in method '{method}'" :source V :loader "BytecodeVerifier.ae scan"}
      {:id :handler-end :error "VerifyError" :level :link :jvms "4.7.3, 4.10.1.5 handlersAreLegal, 4.10.2.2 (not 4.8's format checks, so no ClassFormatError, 5.3.5: a VerifyError, 4.10.1, 5.4.1); HotSpot's verifier a ClassFormatError (queue 660's C2)"
@@ -529,7 +532,6 @@
           k (r2 r)
           hs (vec (for [_ (range k)]
                     (let [s (r2 r) e (r2 r) h (r2 r) ct (r2 r)]
-                      (when (or (>= s cl) (> e cl) (>= s e) (>= h cl)) (fail! :exception-range {}))
                       (when (and (not= ct 0) (not= 7 (tag-of pv ct))) (fail! :exception-catch-type {}))
                       [s e h ct])))
           na (r2 r)
@@ -704,6 +706,7 @@
           (aset starts (int pc) true)
           (recur (+ pc l)))))
     (doseq [[s e h _ct] handlers]
+      (when (or (>= s n) (> e n) (>= s e) (>= h n)) (fail! :exception-range {}))
       (when-not (aget starts (int s)) (fail! :handler-start {:pc s :method mname}))
       (when (and (< e n) (not (aget starts (int e)))) (fail! :handler-end {:pc e :method mname}))
       (when-not (aget starts (int h)) (fail! :handler-pc {:pc h :method mname})))

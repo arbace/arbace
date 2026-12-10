@@ -136,7 +136,10 @@ mutants of `test/jvm/bytecode-jvms-verdicts.edn`'s `:hotspot-differs`; branch `j
   660's C1);
 - an exception table's start_pc, end_pc or handler_pc not at an instruction: a `VerifyError` (4.10.1.5 handlersAreLegal,
   4.10.2.2; not 4.8's), "Illegal exception table start_pc ..." (HotSpot: a ClassFormatError from its verifier; queue
-  660's C2); its range (start before end, end within the code) stays the parse's ClassFormatError;
+  660's C2); and before them its range (start_pc before end_pc, end_pc at most code_length, handler_pc within the code):
+  a `VerifyError` from `scan` too (4.7.3, 4.10.1.5 handlersAreLegal; not 4.8's, 5.3.5), "Illegal exception table range in
+  class file NAME" (HotSpot: its parser's ClassFormatError at loading; moved out of BytecodeFile.ae's parse by the ruling on
+  queue 660's C2, the own format corpus's `handler-empty` and `handler-past-end`, 10 cases, stated VerifyError since);
 - every failure the verifier throws is now a `VerifyError`, so a version 50 class fails over to inference on each of them
   (4.10.1: "in all cases where verification by type checking fails"; queue 660's C3);
 - the switches' padding bytes are not checked (6.5 gives them no value; HotSpot refuses nonzero ones before version 51).
