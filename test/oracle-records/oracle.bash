@@ -174,10 +174,12 @@ oracle_scheme_id() {  # CMD VERSION-FLAG FILE...: bin/lib/gate-run.bash's gate_s
 }
 oracle_ghc_id() {  # GT9's :host-ids :ghc recipe (test/gate/crops/haskell.edn, steps.edn): ghc's --version line, then the SHA-256 of
   # {libdir}/../bin/ghc-[0-9]* and of {libdir}/package.conf.d/ghc-[0-9]*.conf (a glob with no file: "missing GLOB"); none without ghc
-  command -v ghc > "$TMPDIR/oracle-ghc.err" || { echo none; return; }
+  # the user's ruling of 2026-12-10: the ghc at its pin (ARBACE_GHC, bin/lib/repr-haskell/ghc-pin.bash: the pinned tree's wrapper, else the
+  # host's when at tools/hsdump/GHC_VERSION, else a name no command has: none), else the PATH's
+  command -v "${ARBACE_GHC:-ghc}" > "$TMPDIR/oracle-ghc.err" || { echo none; return; }
   local d g p m
-  d=$(ghc --print-libdir 2>"$TMPDIR/oracle-ghc.err")
-  { ghc --version 2>"$TMPDIR/oracle-ghc.err" | head -1
+  d=$("${ARBACE_GHC:-ghc}" --print-libdir 2>"$TMPDIR/oracle-ghc.err")
+  { "${ARBACE_GHC:-ghc}" --version 2>"$TMPDIR/oracle-ghc.err" | head -1
     for g in "$d/../bin/ghc-[0-9]*" "$d/package.conf.d/ghc-[0-9]*.conf"; do
       m=0
       for p in $g; do [ -f "$p" ] && { sha256sum < "$p" | cut -c1-64; m=1; }; done
@@ -242,7 +244,7 @@ oracle_host_version() {  # TOOL: its version line
     gcc) "${ARBACE_GCC:-gcc}" --version 2>"$TMPDIR/oracle-gcc.err" | head -1 ;;
     chez) "${CHEZ:-chez}" --version 2>&1 | head -1 ;;
     chibi) "${CHIBI:-chibi-scheme}" -V 2>&1 | head -1 ;;
-    ghc) ghc --version 2>"$TMPDIR/oracle-ghc.err" | head -1 ;;
+    ghc) "${ARBACE_GHC:-ghc}" --version 2>"$TMPDIR/oracle-ghc.err" | head -1 ;;
     rustc) rustc --version 2>"$TMPDIR/oracle-rustc.err" | head -1 ;;
     ocaml) echo "ocamlc $(ocamlc -version 2>"$TMPDIR/oracle-ocaml.err")" ;;
     python) command python3 --version 2>&1 | head -1 ;;

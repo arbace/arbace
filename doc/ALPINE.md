@@ -145,7 +145,7 @@ scripts and has not yet been tried on a fresh host.
 | Building jdk26u (headless; its build tree the oracle tier's reference and the recorders' input, JO3-JO4) | `alpine-sdk zip` installed; `autoconf alsa-lib-dev cups-dev fontconfig-dev` with the boot JDK, only to rebuild jdk26u (removed 2026-12-10, the user) |
 | repr/c's oracle (`bin/repr-c host record` and `check --tokens --record` run `gcc -E`, `gcc -print-file-name=include`: gcc 15.2's answers recorded under `test/c/host` and `test/repr/c/pp-gcc.sha256`) | `gcc` (comes with `alpine-sdk`) |
 | Bootstrapping TamaGo's Go from source | none installed since 2026-12-10: TamaGo's own Go bootstraps a rebuild (`GOROOT_BOOTSTRAP=/root/tamago-go`); Alpine's `go` was used for nothing else |
-| repr/haskell's helper `tools/hsdump` and its checks (`bin/repr-haskell`, since 2026-10-17): GHC's parser through its `ghc` library, CPP through GHC's driver; the interface level (`roundtrip --iface`, since R2): `ghc --make`, `ghc --show-iface`, `hsc2hs`; R6 (2026-10-18): `hsc2hs` run by the helper, GHC's `unlit` through its driver | `ghc` (9.14.1, pinned by `tools/hsdump/GHC_VERSION` and checked; named by itself since 2026-12-10, `cabal` removed; the oracle tier's alone; its CPP and `hsc2hs` run `cc` from `gcc`, a dependency of `ghc`; `hsc2hs` and `unlit` ship in `ghc`) |
+| repr/haskell's helper `tools/hsdump` and its checks (`bin/repr-haskell`, since 2026-10-17): GHC's parser through its `ghc` library, CPP through GHC's driver; the interface level (`roundtrip --iface`, since R2): `ghc --make`, `ghc --show-iface`, `hsc2hs`; R6 (2026-10-18): `hsc2hs` run by the helper, GHC's `unlit` through its driver | `ghc` (9.14.1, pinned by `tools/hsdump/GHC_VERSION` and checked; named by itself since 2026-12-10, `cabal` removed; the oracle tier's alone; its CPP and `hsc2hs` run `cc` from `gcc`, a dependency of `ghc`; `hsc2hs` and `unlit` ship in `ghc`); since the user's ruling of 2026-12-10 not the installed package but `ghc-9.14.1-r2`'s apk at its pin (`tools/hsdump/ghc-apks.sha256`, extracted into `.tmp/ghc-9.14.1/root`, below), with the host's `gcc`, `gmp-dev` and `libffi-dev` (`-lgmp`, `-lffi` of the libraries' package database), run in a mount namespace where it is `/usr/lib/ghc-9.14.1` |
 | repr/rust's helper `tools/rsdump` and its checks (`bin/repr-rust`, since 2026-10-17): rustc's parser through its `rustc_private` crates (the helper is built against `rustc-dev`'s metadata and links the host's `librustc_driver`), std's sources as the corpus | none installed since 2026-12-10: Alpine's rust 1.99.1-r0 with its cargo, pinned by `tools/rsdump/RUSTC_VERSION` and `tools/rsdump/rustc-apks.sha256`, extracted into `.tmp/rust-1.99.1/root` (`bin/lib/repr-rust/rustc-pin.bash`, RIND11 (a)), with the host's `libssh2` (its cargo's) and the other libraries it links; `rustc-dev` and `rust-src` of the same build are fetched by `apk fetch` into `.tmp/repr-rust/apks/`, pinned by `tools/rsdump/apks.sha256`, and only extracted there, never installed; the behaviour level (RR5, 2026-10-18) links the UI suite's programs with `cc` from `gcc` (a dependency of `rust`), builds compiletest's C helper `rust_test_helpers.c` with it, and builds std by `cargo`'s `-Zbuild-std` (offline, `rust-src`'s vendored crates); `rustc-1.99.1-src.tar.xz` is downloaded into `.tmp/repr-rust/src/`, pinned by its SHA-256 in `test/rust/corpus-rustc-1.99.1-ui.edn` |
 | repr/ocaml's helper `tools/ocdump` and its checks (`bin/repr-ocaml`, O1, 2026-10-30): OCaml's own parser, typer and Lambda through `compiler-libs` (`ocamlopt -I +compiler-libs ocamlcommon.cmxa`; no ocamlfind, no dune, no opam) | none installed since 2026-12-10 (`apk del ocaml5-compiler-libs ocaml5`, the user, on both hosts): `ocaml5`, `ocaml5-runtime` and `ocaml5-compiler-libs` 5.5.0-r0 (installed by the user 2026-10-30; Alpine's edge moved to 5.5.2 on 2026-11-27), pinned with the compiler by `tools/ocdump/OCAML_VERSION`, `test/ocaml/corpora.edn`'s `:host` and `tools/ocdump/ocaml-apks.sha256`, extracted into `.tmp/ocaml-5.5.0/root` with wrappers setting `OCAMLLIB` (`bin/lib/repr-ocaml/ocaml-pin.bash`, `bin/repr-ocaml ocaml fetch|take|which`; checked by `bin/repr-ocaml corpus check`); the corpus, OCaml's release tarball `ocaml-5.5.0.tar.xz`, is downloaded into `.tmp/repr-ocaml/src/` and pinned by its SHA-256 |
 
@@ -253,6 +253,33 @@ link opens nothing of `/usr/lib/gcc`, `/usr/libexec/gcc`, `/usr/include`, `/usr/
 host check` pass with those hidden. The crops' scripts (`bin/repr-c`, `bin/repr-cpp`, `bin/ci`, `bin/cppi`, `bin/rsi`, `bin/rust-front`,
 `bin/oracle-records`) put the tree's gcc and g++ first on PATH; every other tool (jdk26u's build, `ocamlopt`'s link, alpine-sdk) keeps the
 system's, so `gcc`, `g++`, `binutils`, `musl-dev` and `libstdc++-dev` follow `apk upgrade` freely.
+
+GHC 9.14.1 is the fifth (the user's ruling of 2026-12-10: every oracle toolchain at its pin, `apk upgrade` moving them off the
+records' versions): `ghc-9.14.1-r2`'s apk for each architecture (one apk: the compiler, its libraries static and dynamic with their
+interfaces, the package database, settings, `unlit`, `hsc2hs`, `ghc-pkg`, `runghc`; `ghc-dev`, the profiling libraries, and `ghc-doc`
+were never installed and are not pinned) is pinned in `tools/hsdump/ghc-apks.sha256`, fetched once into the same `.tmp/pinned-apks`
+(`bin/repr-haskell ghc fetch`; from dl-cdn, `apk verify` OK, aarch64's with `/usr/share/apk/keys/aarch64`) and extracted, never installed,
+into `.tmp/ghc-9.14.1/root` (`bin/lib/repr-haskell/ghc-pin.bash`). The tree is relocatable as it comes (the binaries' RUNPATH is
+`$ORIGIN`-relative, the package database names its directories by `${pkgroot}`, the settings name `unlit` by `$topdir` and the C
+toolchain by name); only the apk's `usr/bin` scripts hold absolute paths, so `.tmp/ghc-9.14.1/bin` holds the same scripts with those
+paths re-rooted (`-B` the tree's libdir, ghc-pkg's global database the tree's), the apk's bytes untouched, and `bin/repr-haskell` and
+`bin/hsi` put them first on PATH; `bin/gate` names the wrapper `ARBACE_GHC` for the host `:ghc` (the same identity: the same bytes).
+GHC writes its libdir's absolute path into what it makes (CPP's line markers, whose files the helper hashes by those paths and whose
+text it digests as `:cpp :output`; the interfaces' `addDependentFile`; the native inputs' `LIBDIR` and `sysroot/`), and the records were
+made at `/usr/lib/ghc-9.14.1`; so `bin/repr-haskell` and `bin/hsi`, when the oracle is the tree's wrapper, run themselves again in a mount
+namespace of their own (`unshare -m`, util-linux-misc's; `ghc_pin_ns`) where the tree's `usr/lib/ghc-9.14.1` is `/usr/lib/ghc-9.14.1`
+(bound over the host's when there is one, else the tree's `usr/lib` laid over the host's read-only) and `ghc` the apk's own scripts:
+GHC runs at the recorded paths on the tree's bytes, the host untouched, the answers the records' (`ARBACE_GHC_NS=0` the wrappers'
+paths, which differ by the libdir; without root the same). Run with the host's `ghc` hidden, nothing reads the system's. The tree uses the
+host's `cc`, `ld`, `ar` and `ranlib` from `gcc` and binutils (by PATH; the pinned gcc's, which `bin/oracle-records` puts first,
+taken off it: the records' CPP read the host's headers by their paths), the libraries `gmp-dev` and `libffi-dev` (the package database's
+`-lgmp`, `-lffi`), the compiler's own `libgmp`, `libffi` and `libncursesw` (ghci too), and the package `system-cxx-std-lib`'s library
+directory `/usr/lib/gcc/x86_64-alpine-linux-musl/15.2.0/../../../../lib` (libstdc++; a pinned gcc would be named there by a relocated copy
+of the package database beside the tree, not done); `-fllvm`'s `llvm15` and `clang16`, absolute in the settings, are used by no step.
+`-ltinfo` (`ncurses-dev`, removed by the user with `libedit-dev` on 2026-12-10) is only the packages `terminfo`'s and `haskeline`'s, which
+no step's program links: the helper builds and links without it (NEEDED `libgmp`, `libffi`, musl). Then `ghc` can go: `apk add gmp-dev
+libffi-dev && apk del ghc` (the two named so they stay; `apk del --simulate ghc` purges 8 packages, ghc with llvm15, llvm15-libs,
+clang16, clang16-libs, clang16-headers, llvm16-linker-tools and llvm16-libs), after which the lines above lose `ghc` and gain those two.
 
 The LLVM IR crop (doc/llvm/LLVM-CROP-SURVEY.md, after the tag) adds LLVM's own tools at clang's version, `llvm-as`,
 `opt -verify`, `llvm-dis`, `lli` and `FileCheck` (installed by the user 2026-11-03, 23.1.4). They live in
