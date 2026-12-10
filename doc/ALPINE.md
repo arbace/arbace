@@ -133,6 +133,15 @@ The crops' checks, until their branches merge, add:
 apk add clang ocaml5-compiler-libs chez-scheme chibi-scheme
 ```
 
+Two oracles are not the installed packages since queue 637 (the user's (b) on report 635, 2026-12-10: Alpine's edge moved to
+python3 3.14.11 and chez-scheme 10.4.1, while every Python and Scheme record names CPython 3.14.10 and Chez 10.3.0): their apks are
+pinned (`tools/pydump/python-apks.sha256`, `tools/schemedump/chez-apks.sha256`), fetched once into the main checkout's
+`.tmp/pinned-apks` (`bin/repr-python oracle fetch`, `bin/repr-scheme chez fetch`: dl-cdn, then mirror.latigo.net, which keeps the
+files edge drops, each by its SHA-256) and extracted, never installed, into `.tmp/python-3.14.10/root` and `.tmp/chez-10.3.0/root`,
+as the pinned rustc is into `.tmp/rust-1.99.1/root`. The trees use the host's other libraries (Python's extension modules: OpenSSL,
+SQLite, libffi, expat and the rest; Chez: liblz4, ncursesw, zlib), so `python3` and `chez-scheme` stay in the lines above for their
+dependencies and the scripts' helpers, at any version.
+
 The LLVM IR crop (doc/llvm/LLVM-CROP-SURVEY.md, after the tag) adds LLVM's own tools at clang's version, `llvm-as`,
 `opt -verify`, `llvm-dis`, `lli` and `FileCheck` (installed by the user 2026-11-03, 23.1.4). They live in
 `/usr/lib/llvm23/bin`, not on PATH, and the tools name that directory, as Java 26 is named: GHC's `llvm15` and `clang16`
