@@ -17,13 +17,13 @@ cloud-utils-growpart, curl, e2fsprogs, file, ghc, git, linux-headers, make,
 openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67:
 
 ```sh
-apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison ca-certificates \
-  chez-scheme chibi-scheme chrony cloud-init coreutils cpio cups-dev curl dhcpcd diffutils doas \
-  dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev \
-  gcc-cross-embedded gdb ghc github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 \
-  linux-virt mkinitfs mosh mount newlib nvme-cli openssh openssh-client-default openssh-server-pam \
-  perf pigz procps py3-pip qemu-aarch64 qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed \
-  strace tmux tree ugrep util-linux-misc vim wabt wasmtime wget zip
+apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison chez-scheme \
+  chibi-scheme chrony cloud-init coreutils cpio cups-dev curl dhcpcd diffutils doas dosfstools \
+  e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev gcc-cross-embedded \
+  gdb ghc github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 linux-virt mkinitfs mosh \
+  mount newlib nvme-cli openssh openssh-client-default openssh-server-pam perf pigz procps py3-pip \
+  qemu-aarch64 qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep \
+  util-linux-misc vim wabt wasmtime wget zip
 ```
 
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
@@ -73,8 +73,11 @@ icu-data-en` (the user, 2026-12-10, on both hosts: WebAssembly's oracle engine, 
 named only to choose node's ICU data; Bun, should a JS engine be needed, pinned as extracted release builds when a command first needs
 it, the user's deferral; `test/wasm/corpora.edn`'s `:oracle-packages`): 72, naming `ca-certificates`, implied by nodejs before
 (world 96 entries, 624 installed). Then `apk del clang llvm23 llvm23-test-utils lld23` (the user, 2026-12-10: LLVM, Clang and lld at
-their pin, extracted, below; eleven packages with `scudo-malloc`, about 480 MB): the line above holds 68 (world 92 entries, the 613
-installed); the pinned tree compiles, links by its `ld.lld` and runs FileCheck with no system LLVM 23 installed.
+their pin, extracted, below; eleven packages with `scudo-malloc`, about 480 MB): 68 (world 92 entries, 613 installed); the pinned tree compiles, links by its `ld.lld` and runs FileCheck with no
+system LLVM 23 installed. Then `apk del ca-certificates` (the user, 2026-12-10: Mozilla's roots as separate files, their hashed
+directory and `update-ca-certificates`, none of which Arbace reads; HTTPS takes `ca-certificates-bundle`'s one file,
+`/etc/ssl/certs/ca-certificates.crt` and `/etc/ssl/cert.pem`, which curl, git and apk depend on: curl and git over HTTPS checked
+after the removal): the line above holds 67 (world 91 entries, the 612 installed).
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
@@ -124,7 +127,7 @@ scripts and has not yet been tried on a fresh host.
 | Java's interp level's CPU cap (`bin/java-check`, `JAVA_CHECK_INTERP_CPUS`, 612-1 (b); Alpine's busybox has no taskset applet) | `util-linux-misc` (taskset) |
 | The gate's audit (`bin/gate --audit`, and `--clean`, whose every step runs under it; GT4, GT7: `strace -f --seccomp-bpf`, `bin/lib/gate-run.bash`) | `strace` |
 | Helpers in some scripts (`alpine-env`, `arbace-go`'s REPL check, `box-arm64-vm`, `box-smoke`, `box-suite`, `goi`, `net-check`, `tamago-vendor`, `toolchain-vendor`, `gate-tests`' `test/java/timeouts-test.bash`) | `python3` |
-| Sources, Clojure's suite's jars from Maven Central, the arm64 VM's netboot | `git curl ca-certificates` |
+| Sources, Clojure's suite's jars from Maven Central, the arm64 VM's netboot | `git curl` (with their dependency `ca-certificates-bundle`, the CA bundle; `ca-certificates` no longer, 2026-12-10) |
 | The REPL's line editing (the executable runs its interactive REPL under it, doc/go/EXEC-NOTES.md; checked by `bin/arbace-go --smoke` and `bin/box-smoke`; optional) | `rlwrap` |
 | arm64 executables run on amd64 (`bin/arbace-go`, `bin/jrt`, `bin/j2g-evalproof`, `bin/j2g-check`, `bin/clojure-tests`, `bin/net-check`, `bin/build-go test`, `bin/repr-go check`); amd64 hosts only | `qemu-aarch64` |
 | The arm64 box's checks (`bin/box-arm64-vm`) | `qemu-system-aarch64 openssh-client` |
@@ -155,7 +158,7 @@ As one line:
 
 ```sh
 apk add bash coreutils findutils grep sed diffutils tar xz unzip python3 git curl \
-  ca-certificates strace rlwrap qemu-aarch64 qemu-system-aarch64 openssh-client \
+  strace rlwrap qemu-aarch64 qemu-system-aarch64 openssh-client \
   alpine-sdk autoconf zip alsa-lib-dev cups-dev fontconfig-dev util-linux-misc
 ```
 
