@@ -1,0 +1,361 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/decompiler/ConsoleDecompiler.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main.decompiler)
+
+(import '(decompiler.main Alliin DecompilerContext)
+        '(decompiler.main.extern IAlliinLogger IAlliinLogger$Severity IContextSource IResultSaver)
+        '(decompiler.util InterpreterUtil ZipFileCache)
+        '(java.io File FileOutputStream IOException OutputStreamWriter Writer)
+        '(java.nio.charset StandardCharsets)
+        '(java.nio.file Files Paths)
+        '(java.util ArrayList Arrays HashMap HashSet List Map Set)
+        '(java.util.function Consumer Function Predicate)
+        '(java.util.jar JarOutputStream Manifest)
+        '(java.util.stream Stream)
+        '(java.util.zip ZipEntry ZipOutputStream))
+
+(defclass ^:public ConsoleDecompiler
+  :implements [IResultSaver AutoCloseable]
+
+  (field ^:private ^:static ^:final ^{:tag (Map String Object)} CONSOLE_DEFAULT_OPTIONS
+    (Map/of "include-runtime" "current"))
+
+  (field ^:private ^:final ^File root)
+
+  (field ^:private ^:final ^Alliin engine)
+
+  (field ^:private ^:final ^{:tag (Map String ZipOutputStream)} mapArchiveStreams
+    (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map String (Set String))} mapArchiveEntries (^:diamond HashMap.))
+
+  (field ^:private ^:final ^ZipFileCache openZips (ZipFileCache.))
+
+  (method ^:public ^:static main ^void [^:mutable ^String/1 args]
+    (let [^{:tag (List String)} params (^:diamond ArrayList.)]
+      (let [^:mutable ^int x 0]
+        (while (< x (alength args))
+          (if (.startsWith (aget args x) "-cfg")
+              (let [^:mutable ^String path nil]
+                (if (.startsWith (aget args x) "-cfg=")
+                    (set! path (.substring (aget args x) 5))
+                    (do
+                      (when (<= (alength args) (unchecked-add-int x 1))
+                        (.println System/out "Must specify a file when using -cfg argument.")
+                        (return))
+                      (set! path (aget args (set! x (unchecked-inc-int x))))))
+                (let [file (Paths/get path (new String/1 []))]
+                  (when-not (Files/exists file)
+                    (.println System/out (java-str "error: missing config '" path "'"))
+                    (return))
+                  (try
+                    (with-resources [^:final ^{:tag (Stream String)} stream (Files/lines file)]
+                      (.forEach stream (method-ref Consumer [String] params List/.add)))
+                    (catch IOException e
+                      (.println System/out
+                                (java-str "error: Failed to read config file '" path "'"))
+                      (throw (RuntimeException. e))))))
+              (.add params (aget args x)))
+          (set! x (unchecked-inc-int x))))
+      (set! args (cast String/1 (.toArray params (new String/1 (.size params)))))
+      (cond
+        (.anyMatch (Arrays/stream args)
+                   (lambda Predicate ^boolean [^String argx]
+                     (or (or (.equals argx "-h") (.equals argx "--help")) (.equals argx "-help"))))
+          (ConsoleHelp/printHelp)
+        (.anyMatch (Arrays/stream args)
+                   (lambda Predicate ^boolean [^String argx] (.equals argx "--list-plugins")))
+          (ConsoleHelp/printPlugins)
+        (< (alength args) 1)
+          (.println
+            System/out
+            (java-str
+              "=== alliin "
+              (ConsoleDecompiler/version)
+              " ===\n\nUsage: javad --<option>=<value>... <source>... <destination>\nExample: javad --decompile-generics ./MyJar.jar ./out_files\n\nUse -h or --help for more information."))
+        :else
+          (let [^{:tag (Map String Object)} mapOptions (^:diamond HashMap. CONSOLE_DEFAULT_OPTIONS)
+                ^{:tag (List File)} sources (^:diamond ArrayList.)
+                ^{:tag (List File)} libraries (^:diamond ArrayList.)
+                ^{:tag (Set String)} whitelist (^:diamond HashSet.)
+                ^:mutable ^SaveType userSaveType nil
+                ^:mutable isOption true
+                ^:mutable ^String lastPath nil]
+            (loop [^int i 0]
+              (when (< i (alength args))
+                (let [arg (aget args i)]
+                  (switch arg
+                    "--file"
+                      (do
+                        (when (some? userSaveType)
+                          (throw (RuntimeException. "Multiple save types specified")))
+                        (set! userSaveType SaveType/FILE)
+                        (recur (unchecked-inc-int i)))
+                    "--folder"
+                      (do
+                        (when (some? userSaveType)
+                          (throw (RuntimeException. "Multiple save types specified")))
+                        (set! userSaveType SaveType/FOLDER)
+                        (recur (unchecked-inc-int i)))
+                    "--legacy-saving"
+                      (do
+                        (when (some? userSaveType)
+                          (throw (RuntimeException. "Multiple save types specified")))
+                        (set! userSaveType SaveType/LEGACY_CONSOLEDECOMPILER)
+                        (recur (unchecked-inc-int i)))
+                    (let [^:mutable parsed false]
+                      (when (and (and isOption (> (.length arg) 5)) (.startsWith arg "-"))
+                        (set! parsed (OptionParser/parse arg mapOptions)))
+                      (if (not parsed)
+                          (do
+                            (set! isOption false)
+                            (cond
+                              (or (.equals arg "-s") (.equals arg "--silent"))
+                                (do
+                                  (.put mapOptions "log-level" "error")
+                                  (recur (unchecked-inc-int i)))
+                              (or (.equals arg "-g") (.equals arg "--debug"))
+                                (do
+                                  (.put mapOptions "use-debug-tables" "1")
+                                  (recur (unchecked-inc-int i)))
+                              (or (.startsWith arg "-e=") (.startsWith arg "--add-external="))
+                                (do
+                                  (for-each [^String path (.split
+                                                            (.substring
+                                                              arg
+                                                              (unchecked-add-int
+                                                                (.indexOf arg 61)
+                                                                1))
+                                                            ",")]
+                                    (ConsoleDecompiler/addPath libraries path))
+                                  (recur (unchecked-inc-int i)))
+                              (or (.startsWith arg "-only=") (.startsWith arg "--only="))
+                                (do
+                                  (.addAll whitelist
+                                           (Arrays/asList
+                                             (.split
+                                               (.substring
+                                                 arg
+                                                 (unchecked-add-int (.indexOf arg 61) 1))
+                                               ",")))
+                                  (recur (unchecked-inc-int i)))
+                              :else
+                                (do
+                                  (when (some? lastPath)
+                                    (ConsoleDecompiler/addPath sources lastPath))
+                                  (set! lastPath arg)
+                                  (recur (unchecked-inc-int i)))))
+                          (recur (unchecked-inc-int i))))))))
+            (when (and (.isEmpty sources) (some? lastPath))
+              (ConsoleDecompiler/addPath sources lastPath)
+              (set! lastPath nil))
+            (if (.isEmpty sources)
+                (.println System/out "error: no sources given")
+                (let [^:mutable saveType SaveType/CONSOLE
+                      ^:mutable destination (File. ".")]
+                  (when (some? lastPath)
+                    (set! saveType SaveType/FOLDER)
+                    (set! destination (File. lastPath))
+                    (if (nil? userSaveType)
+                        (if (or (.contains (.getName destination) ".zip")
+                                (.contains (.getName destination) ".jar"))
+                            (do
+                              (set! saveType SaveType/FILE)
+                              (when (some? (.getParentFile destination))
+                                (.mkdirs (.getParentFile destination))))
+                            (.mkdirs destination))
+                        (set! saveType userSaveType)))
+                  (let [logger (PrintStreamLogger. System/out)
+                        decompiler (ConsoleDecompiler. destination mapOptions logger saveType)]
+                    (for-each [^File library libraries] (.addLibrary decompiler library))
+                    (for-each [^File source sources] (.addSource decompiler source))
+                    (for-each [^String prefix whitelist] (.addWhitelist decompiler prefix))
+                    (try
+                      (.decompileContext decompiler)
+                      (catch CancelationManager$CanceledException e
+                        (.println System/out "Decompilation canceled"))))))))))
+
+  (method ^:private ^:static addPath ^void [^{:tag (List (? super File))} list ^String path]
+    (let [file (File. path)]
+      (if (.exists file)
+          (.add list file)
+          (.println System/out (java-str "warn: missing '" path "', ignored")))))
+
+  (constructor ^:protected [this ^File destination ^{:tag (Map String Object)} options
+                            ^IAlliinLogger logger]
+    (this.
+      destination
+      options
+      logger
+      ^SaveType (if (.isDirectory destination) SaveType/LEGACY_CONSOLEDECOMPILER SaveType/FILE)))
+
+  (constructor ^:protected [this ^File destination ^{:tag (Map String Object)} options
+                            ^IAlliinLogger logger ^SaveType saveType]
+    (set! (.-root this) destination)
+    (set! (.-engine this)
+          (Alliin. ^IResultSaver (if (identical? saveType SaveType/LEGACY_CONSOLEDECOMPILER)
+                                     ^IResultSaver this
+                                     (cast IResultSaver (.apply (.getSaver saveType) destination)))
+                   options
+                   logger)))
+
+  (method ^:public addSource ^void [this ^File source]
+    (.addSource (.-engine this) source))
+
+  (method ^:public addLibrary ^void [this ^File library]
+    (.addLibrary (.-engine this) library))
+
+  (method ^:public addLibrary ^void [this ^IContextSource source]
+    (.addLibrary (.-engine this) source))
+
+  (method ^:public addWhitelist ^void [this ^String prefix]
+    (.addWhitelist (.-engine this) prefix))
+
+  (method ^:public decompileContext ^void [this]
+    (try (.decompileContext (.-engine this)) (finally (.clearContext (.-engine this)))))
+
+  (method ^:public ^{Deprecated true} getBytecode :throws [IOException] ^byte/1 [this
+                                                                                 ^String externalPath
+                                                                                 ^String internalPath]
+    (if (nil? internalPath)
+        (let [file (File. externalPath)] (InterpreterUtil/getBytes file))
+        (let [archive (.get (.-openZips this) externalPath)
+              entry (.getEntry archive internalPath)]
+          (if (nil? entry)
+              (throw (IOException. (java-str "Entry not found: " internalPath)))
+              (InterpreterUtil/getBytes archive entry)))))
+
+  (method ^:private getAbsolutePath ^String [this ^String path]
+    (.getAbsolutePath (File. (.-root this) path)))
+
+  (method ^:public saveFolder ^void [this ^String path]
+    (let [dir (File. (.getAbsolutePath this path))]
+      (when (and (not (.mkdirs dir)) (not (.isDirectory dir)))
+        (throw (RuntimeException. (java-str "Cannot create directory " dir))))))
+
+  (method ^:public copyFile ^void [this ^String source ^String path ^String entryName]
+    (try
+      (InterpreterUtil/copyFile (File. source) (File. (.getAbsolutePath this path) entryName))
+      (catch IOException ex
+        (.writeMessage (DecompilerContext/getLogger)
+                       (java-str "Cannot copy " source " to " entryName)
+                       ex))))
+
+  (method ^:public saveClassFile ^void [this ^String path ^String qualifiedName ^String entryName
+                                        ^String content ^int/1 mapping]
+    (let [file (File. (.getAbsolutePath this path) entryName)]
+      (if (nil? content)
+          (.writeMessage (DecompilerContext/getLogger)
+                         (java-str "Attempted to write null class file to " file)
+                         IAlliinLogger$Severity/WARN)
+          (try
+            (with-resources [^:final ^Writer out (OutputStreamWriter.
+                                                   (FileOutputStream. file)
+                                                   StandardCharsets/UTF_8)]
+              (.write out content))
+            (catch IOException ex
+              (.writeMessage (DecompilerContext/getLogger)
+                             (java-str "Cannot write class file " file)
+                             ex))))))
+
+  (method ^:public createArchive ^void [this ^String path ^String archiveName ^Manifest manifest]
+    (let [file (File. (.getAbsolutePath this path) archiveName)]
+      (try
+        (when (and (not (.createNewFile file)) (not (.isFile file)))
+          (throw (IOException. (java-str "Cannot create file " file))))
+        (let [fileStream (FileOutputStream. file)
+              ^ZipOutputStream zipStream (if (some? manifest)
+                                             ^ZipOutputStream (JarOutputStream. fileStream manifest)
+                                             (ZipOutputStream. fileStream))]
+          (.put (.-mapArchiveStreams this) (.getPath file) zipStream))
+        (catch IOException ex
+          (.writeMessage (DecompilerContext/getLogger) (java-str "Cannot create archive " file) ex)))))
+
+  (method ^:public saveDirEntry ^void [this ^String path ^String archiveName
+                                       ^:mutable ^String entryName]
+    (when-not (== (.lastIndexOf entryName 47) (unchecked-subtract-int (.length entryName) 1))
+      (set! entryName (java-str entryName "/")))
+    (.saveClassEntry this path archiveName nil entryName nil))
+
+  (method ^:public copyEntry ^void [this ^String source ^String path ^String archiveName
+                                    ^String entryName]
+    (let [file (.getPath (File. (.getAbsolutePath this path) archiveName))]
+      (when (.checkEntry this entryName file)
+        (try
+          (let [srcArchive (.get (.-openZips this) source)
+                entry (.getEntry srcArchive entryName)]
+            (when (some? entry)
+              (with-resources [^:final in (.getInputStream srcArchive entry)]
+                (let [out (cast ZipOutputStream (.get (.-mapArchiveStreams this) file))]
+                  (.putNextEntry out (ZipEntry. entryName))
+                  (InterpreterUtil/copyStream in out)))))
+          (catch IOException ex
+            (let [message (java-str "Cannot copy entry " entryName " from " source " to " file)]
+              (.writeMessage (DecompilerContext/getLogger) message ex)))))))
+
+  (method ^:public saveClassEntry ^void [this ^String path ^String archiveName ^String qualifiedName
+                                         ^String entryName ^String content]
+    (.saveClassEntry this path archiveName qualifiedName entryName content nil))
+
+  (method ^:public saveClassEntry ^void [this ^String path ^String archiveName ^String qualifiedName
+                                         ^String entryName ^String content ^int/1 mapping]
+    (let [file (.getPath (File. (.getAbsolutePath this path) archiveName))]
+      (when (.checkEntry this entryName file)
+        (try
+          (let [out (cast ZipOutputStream (.get (.-mapArchiveStreams this) file))
+                entry (ZipEntry. entryName)]
+            (when (and (some? mapping) (DecompilerContext/getOption "dump-code-lines"))
+              (.setExtra entry (.getCodeLineData this mapping)))
+            (.putNextEntry out entry)
+            (when (some? content) (.write out (.getBytes content StandardCharsets/UTF_8))))
+          (catch IOException ex
+            (let [message (java-str "Cannot write entry " entryName " to " file)]
+              (.writeMessage (DecompilerContext/getLogger) message ex)))))))
+
+  (method ^:private checkEntry ^boolean [this ^String entryName ^String file]
+    (let [^{:tag (Set String)} set (cast Set
+                                         (.computeIfAbsent
+                                           (.-mapArchiveEntries this)
+                                           file
+                                           (lambda Function ^Set [^String k] (^:diamond HashSet.))))
+          added (.add set entryName)]
+      (when-not added
+        (let [message (java-str "Zip entry " entryName " already exists in " file)]
+          (.writeMessage (DecompilerContext/getLogger) message IAlliinLogger$Severity/WARN)))
+      added))
+
+  (method ^:public closeArchive ^void [this ^String path ^String archiveName]
+    (let [file (.getPath (File. (.getAbsolutePath this path) archiveName))]
+      (try
+        (.remove (.-mapArchiveEntries this) file)
+        (let [removed (cast ZipOutputStream (.remove (.-mapArchiveStreams this) file))]
+          (when (some? removed) (.close removed)))
+        (catch IOException ex
+          (.writeMessage (DecompilerContext/getLogger)
+                         (java-str "Cannot close " file)
+                         IAlliinLogger$Severity/WARN)))))
+
+  (method ^:public close :throws [IOException] ^void [this]
+    (.close (.-openZips this)))
+
+  (method ^:public ^:static version ^String []
+    (let [module (.getModule ConsoleDecompiler)
+          ^:mutable ^String ver (when (.isNamed module)
+                                  (cast String (.orElse (.rawVersion (.getDescriptor module)) nil)))]
+      (when (nil? ver) (set! ver (.getImplementationVersion (.getPackage ConsoleDecompiler))))
+      (if (nil? ver) "<UNK>" ver)))
+
+  (defclass ^:public ^:enum SaveType
+    (constants
+      (LEGACY_CONSOLEDECOMPILER [nil])
+      (FOLDER [(method-ref Function ^IResultSaver [File] DirectoryResultSaver/new)])
+      (FILE [(method-ref Function ^IResultSaver [File] SingleFileSaver/new)])
+      (CONSOLE [(method-ref Function ^IResultSaver [File] ConsoleFileSaver/new)]))
+
+    (field ^:private ^:final ^{:tag (Function File IResultSaver)} saver)
+
+    (constructor [this ^{:tag (Function File IResultSaver)} saver]
+      (set! (.-saver this) saver))
+
+    (method ^:public getSaver ^{:tag (Function File IResultSaver)} [this]
+      (.-saver this))))

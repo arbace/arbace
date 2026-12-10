@@ -1,0 +1,196 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/stats/CatchAllStatement.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.stats)
+
+(import '(decompiler.code ExceptionHandler FullInstructionSequence)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler DecHelper ExprProcessor StatEdge)
+        '(decompiler.modules.decompiler.exps VarExprent)
+        '(decompiler.struct.gen CodeType VarType)
+        '(decompiler.util TextBuffer)
+        '(java.util ArrayList Arrays BitSet List Set))
+
+(defclass ^:public CatchAllStatement
+  :extends Statement
+
+  (field ^:private ^Statement handler)
+
+  (field ^:private ^boolean isFinally)
+
+  (field ^:private ^boolean sharedFinalizer)
+
+  (field ^:private ^boolean continuesAfter)
+
+  (field ^:private ^boolean pinnedBreak)
+
+  (field ^:private ^VarExprent monitor)
+
+  (field ^:private ^:final ^{:tag (List VarExprent)} vars (^:diamond ArrayList.))
+
+  (constructor ^:protected [this]
+    (super. Statement$StatementType/CATCH_ALL))
+
+  (constructor ^:protected [this ^Statement head ^Statement handler]
+    (this.)
+    (set! (.-first this) head)
+    (.addWithKey (.-stats this) head (Integer/valueOf (.-id head)))
+    (set! (.-handler this) handler)
+    (.addWithKey (.-stats this) handler (Integer/valueOf (.-id handler)))
+    (let [^{:tag (List StatEdge)} lstSuccs (.getSuccessorEdges head Statement/STATEDGE_DIRECT_ALL)]
+      (when-not (.isEmpty lstSuccs)
+        (let [edge (cast StatEdge (.get lstSuccs 0))]
+          (when (== (.getType edge) 1) (set! (.-post this) (.getDestination edge)))))
+      (.add (.-vars this)
+            (VarExprent. (.getCounterAndIncrement (DecompilerContext/getCounterContainer) 2)
+                         (VarType. CodeType/OBJECT 0 "java/lang/Throwable")
+                         (DecompilerContext/getVarProcessor)))))
+
+  (method ^:public ^:static markSharedFinalizers ^void [^RootStatement root]
+    (let [seq (.getInstructionSequence (.-mt root))]
+      (when (some? seq) (CatchAllStatement/markSharedFinalizers root seq))))
+
+  (method ^:private ^:static markSharedFinalizers ^void [^Statement stat
+                                                         ^FullInstructionSequence seq]
+    (when-instance [^CatchAllStatement cas stat]
+      (set! (.-sharedFinalizer cas) (.sharesFinalizer cas seq)))
+    (for-each [^Statement st (.getStats stat)] (CatchAllStatement/markSharedFinalizers st seq)))
+
+  (method ^:private sharesFinalizer ^boolean [this ^FullInstructionSequence seq]
+    (if (or (not (.-isFinally this)) (not (instance? CatchStatement (.-first this))))
+        false
+        (let [offsets (BitSet.)]
+          (.getOffset (.-first this) offsets)
+          (if (.isEmpty offsets)
+              false
+              (let [start (cast Integer
+                                (.get (.offsetToIndex seq)
+                                      (Integer/valueOf (.nextSetBit offsets 0))))]
+                (if (nil? start)
+                    false
+                    (let [^:mutable ^int covered -1
+                          ^:mutable ^int caught -1]
+                      (for-each [^ExceptionHandler range (.getHandlers (.exceptionTable seq))]
+                        (when (== (.from range) start)
+                          (if (nil? (.exceptionClass range))
+                              (do (when (>= covered 0) (return false)) (set! covered (.to range)))
+                              (set! caught (Math/max caught (.to range))))))
+                      (and (> covered caught) (>= caught 0)))))))))
+
+  (method ^:public ^:static isHead ^Statement [^Statement head]
+    (when-not (not (identical? (.getLastBasicType head) Statement$LastBasicType/GENERAL))
+      (let [^{:tag (Set Statement)} setHandlers (DecHelper/getUniquePredExceptions head)]
+        (when-not (not (== (.size setHandlers) 1))
+          (for-each [^StatEdge edge (.getSuccessorEdges head 2)]
+            (let [exc (.getDestination edge)]
+              (when (and (and (nil? (.getExceptions edge))
+                              (identical? (.getLastBasicType exc) Statement$LastBasicType/GENERAL))
+                         (.contains setHandlers exc))
+                (let [^{:tag (List StatEdge)} lstSuccs (.getSuccessorEdges exc 1073741824)]
+                  (when (or (.isEmpty lstSuccs)
+                            (not (== (.getType (cast StatEdge (.get lstSuccs 0))) 1)))
+                    (when (or (.isMonitorEnter head) (.isMonitorEnter exc)) (return nil))
+                    (when (DecHelper/invalidHeadMerge head) (return nil))
+                    (when (DecHelper/checkStatementExceptions
+                            (Arrays/asList (new Statement/1 [head exc])))
+                      (return (CatchAllStatement. head exc))))))))
+          nil))))
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (let [new_line_separator (DecompilerContext/getNewLineSeparator)
+          buf (TextBuffer.)]
+      (.append buf (ExprProcessor/listToJava (.-varDefinitions this) indent))
+      (let [labeled (.isLabeled this)]
+        (when labeled
+          (.appendLineSeparator
+            (.append (.append (.append (.appendIndent buf indent) "label") (.-id this)) ":")))
+        (let [^{:tag (List StatEdge)} lstSuccs (.getSuccessorEdges (.-first this) 1073741824)]
+          (if (and (and (and (and (and (instance? CatchStatement (.-first this)) (.-isFinally this))
+                                  (not (.-sharedFinalizer this)))
+                             (not labeled))
+                        (not (.isLabeled (.-first this))))
+                   (or (.isEmpty lstSuccs) (not (.-explicit (cast StatEdge (.get lstSuccs 0))))))
+              (let [content (ExprProcessor/jmpWrapper (.-first this) indent true)]
+                (.setLength content
+                            (unchecked-subtract-int (.length content) (.length new_line_separator)))
+                (.append buf content))
+              (do
+                (.appendLineSeparator (.append (.appendIndent buf indent) "try {"))
+                (.append buf
+                         ^TextBuffer (if (.-pinnedBreak this)
+                                         (.toJava (.-first this) (unchecked-add-int indent 1))
+                                         (ExprProcessor/jmpWrapper
+                                           (.-first this)
+                                           (unchecked-add-int indent 1)
+                                           true)))
+                (.append (.appendIndent buf indent) "}")))
+          (if (.-isFinally this)
+              (.append buf " finally")
+              (.append (.append (.append buf " catch (")
+                                (.toJava (cast VarExprent (.get (.-vars this) 0)) indent))
+                       ")"))
+          (.appendLineSeparator (.append buf " {"))
+          (when (some? (.-monitor this))
+            (.appendLineSeparator
+              (.append (.append (.append (.appendIndent buf (unchecked-add-int indent 1)) "if (")
+                                (.toJava (.-monitor this) indent))
+                       ") {")))
+          (.append buf
+                   (ExprProcessor/jmpWrapper (.-handler this)
+                                             (unchecked-add-int
+                                               (unchecked-add-int indent 1)
+                                               (if (some? (.-monitor this)) 1 0))
+                                             true))
+          (when (some? (.-monitor this))
+            (.appendLineSeparator (.append (.appendIndent buf (unchecked-add-int indent 1)) "}")))
+          (.appendLineSeparator (.append (.appendIndent buf indent) "}"))
+          (when (.-pinnedBreak this) (.append buf (ExprProcessor/jumpSuffix (.-first this) indent)))
+          buf))))
+
+  (method ^:public replaceStatement ^void [this ^Statement oldstat ^Statement newstat]
+    (when (identical? (.-handler this) oldstat) (set! (.-handler this) newstat))
+    (.replaceStatement super oldstat newstat))
+
+  (method ^:public getSimpleCopy ^Statement [this]
+    (let [cas (CatchAllStatement.)]
+      (set! (.-isFinally cas) (.-isFinally this))
+      (when (some? (.-monitor this))
+        (set! (.-monitor cas)
+              (VarExprent. (.getCounterAndIncrement (DecompilerContext/getCounterContainer) 2)
+                           VarType/VARTYPE_INT
+                           (DecompilerContext/getVarProcessor))))
+      (when-not (.isEmpty (.-vars this))
+        (.add (.-vars cas)
+              (VarExprent. (.getCounterAndIncrement (DecompilerContext/getCounterContainer) 2)
+                           (VarType. CodeType/OBJECT 0 "java/lang/Throwable")
+                           (DecompilerContext/getVarProcessor))))
+      cas))
+
+  (method ^:public initSimpleCopy ^void [this]
+    (set! (.-first this) (cast Statement (.get (.-stats this) 0)))
+    (set! (.-handler this) (cast Statement (.get (.-stats this) 1))))
+
+  (method ^:public getHandler ^Statement [this] (.-handler this))
+
+  (method ^:public isFinally ^boolean [this] (.-isFinally this))
+
+  (method ^:public isContinuesAfter ^boolean [this]
+    (.-continuesAfter this))
+
+  (method ^:public setContinuesAfter ^void [this ^boolean continuesAfter]
+    (set! (.-continuesAfter this) continuesAfter))
+
+  (method ^:public setPinnedBreak ^void [this ^boolean pinnedBreak]
+    (set! (.-pinnedBreak this) pinnedBreak))
+
+  (method ^:public setFinally ^void [this ^boolean isFinally]
+    (set! (.-isFinally this) isFinally))
+
+  (method ^:public getMonitor ^VarExprent [this] (.-monitor this))
+
+  (method ^:public setMonitor ^void [this ^VarExprent monitor]
+    (set! (.-monitor this) monitor))
+
+  (method ^:public getVars ^{:tag (List VarExprent)} [this] (.-vars this))
+
+  (method ^:public getImplicitlyDefinedVars ^{:tag (List VarExprent)} [this]
+    (.-vars this)))

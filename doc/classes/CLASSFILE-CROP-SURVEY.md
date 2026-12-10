@@ -989,3 +989,196 @@ mutant defined as its base's class; `test/jvm/checks_oracle.ae`; recorded in `te
   length, the Record, NestMembers, PermittedSubclasses and Module attributes' structure, LocalVariableTable's ranges,
   annotations' parsing), and the checks that need other classes.
 - The mutants are of bytecode-check's 24 class files only; the corpora are checked (above), not mutated.
+
+## As built: JV5 (in progress, 2026-12-09)
+
+On branch `jv5-1209` from `mac/next` `8297c190a`. alliin's decompiler (`jvm/alliin/`, harvested 2026-12-08: github.com/arbace/alliin
+at `6b82f937`, `src/alliin.decompiler/share/classes`, 281 files) read into Java forms, its JVM oracle recorded once by hand, javac on
+Arbace proved to build it as the JDK's javac does, and the program and the checks of the exit written. No key moved (`gate_key`
+`7ba74610` as next's, runtime `1f8fd557`, the compiled namespaces' `b063f31c` as next's: `env -u ARBACE_HOST_EXE bin/arbace-go
+--gate-key`, `bin/lib/version.bash`'s `arbace_aot_key`, in this worktree and in next's); no file under `arbace/`, `go/`, `overlay/`, `jdk/` or `bin/lib/` changed. Nothing of /root/alliin or /root/jdk26slim was
+read or run: everything came from the harvest in the repo; jdk26u's image was run read-only, as the oracle.
+
+**The tools.** `bin/javad` (JVS14's name, alliin's launcher's):
+
+- `vendor convert [OUT]`: the archive extracted into `.tmp/javad/src` and every member checked by its `.sha256`; each file's header
+  names alliin's path (`--origins`); the vendoring tools' read (`repr_java_vendor_read`: `--no-javac`, a file that meets what only
+  javac answers read again by javac), on javac's tool executable. In chunks of whole packages (`JAVAD_READ_CHUNKS`, default 8; the
+  packages by their bytes, each to the lightest chunk), each chunk under `bin/heavy-lock` by itself (`JAVAD_CHUNK_GIB`, default 5),
+  a chunk read before by the same reader, options and archive taken again (`.tmp/javad/convert/chunk-I.ok`): one process over the 281
+  files passed a 12 GiB cap (the whole read accumulates); a package's namespace file lists the classes read with it, so a package is
+  never split. module-info's form (`defmodule`, a no-op in Arbace) goes to `jvm/alliin/module-info.ae`, beside the program's `java/`:
+  the program is built on the class path, as `bin/java-project` leaves module-info out. The provenance `jvm/alliin/forms.edn`.
+- `vendor verify`: the read again into `.tmp/javad/verify`, compared byte for byte, the provenance but its `:host` line.
+- `build`: `bin/arbace-go --build-program jvm/alliin` under the big lock (`HEAVY_MEM_GIB` 40 by default: the samples' program
+  builds peaked at 30 GB a process, 42-52 GB a tree, in the gate's passes of 2026-11-20). `jvm/alliin/program.edn`: `:main-class
+  decompiler.main.decompiler.ConsoleDecompiler`, `:name "javad"`. The program directory is `jvm/alliin/` itself (§12.1 named
+  `jvm/programs/javad/`): a program's key hashes its directory's files (`find -type f`), so a `java/` linked from elsewhere would
+  leave the forms out of the key.
+- `check [p1] [self]`: the exit, against the oracle's record (below).
+- The Makefile's `javad-convert`, `javad-verify`, `javad-build`, `javad-check`; the cache row `.tmp/javad` (`test/gate/caches.edn`).
+
+**The oracle, by hand** (`test/jvm/alliin/oracle-jv5.edn`; the oracle tier's, JVS19 (a), never a check). jdk26u's image at
+`baf63fbe4` (26.0.2.1-internal), read only:
+
+- Built from the vendored text as alliin's `make/make.sh:40` builds it (`javac -g --module-version 0.1 --module-source-path
+  'src/*/share/classes'`, the module alone): 445 class files in 11.9 s. The harvest's caveat (`results.edn`: alliin's last build was
+  one commit stale) is answered: this build is of `6b82f937`'s text.
+- **The JVM's fixpoint holds at the harvest**: the 445 classes decompiled with `-g` give the 281 vendored sources byte for byte
+  (manifest `984a0d23...`), 23.3 s, 4.3 GB peak.
+- **The library matters.** alliin's console default `--include-runtime=current` reads the running JVM's classes through the `jrt:/`
+  file system; Arbace's world has no jrt provider (`FileSystems.newFileSystem` throws `ProviderNotFoundException`, which `JrtFinder`
+  does not catch: the default cannot run on Arbace). Without a library 207 of the 281 sources differ (raw iterators, erased
+  diamonds). So both sides name it: `--include-runtime= -e=PLATFORM/java.base`, the own platform's java.base (javac on Arbace's,
+  `jdk/javac/platform.sha256`), which on the JVM gives the default's bytes for every run recorded (`:same-as-default`).
+- P1 (§4.5): the own platform's 7 `java/util/ArrayList*.class` give one `ArrayList.java`, plain 1,438 lines (`3ae17012...`) and `-g`
+  1,434 lines (`e1380b6f...`).
+- Without `--module-version` only `module-info.class` differs (manifest `34801a3b...`), and its self-decompilation is the same 281
+  sources: the build `bin/javad check` makes on Arbace (below).
+
+**javac on Arbace builds the decompiler as the JDK's javac does.** `bin/repr-java javac -g --module-source-path ... FILES` (javac's
+tool `0c58be88`, `REPR_JAVA_STALE_OK=1`): 445 class files, **byte for byte the JDK javac's** (manifest `34801a3b...`), 14.2 s, 1.3 GB.
+Two limits of the tool found: its launcher (`jdk.internal.jrt.javac.Main`) takes no `-m` ("--module requires an argument", then no
+source files: the files are named instead), and `--module-version` fails (`Option$35.process`: `j2g: class java.lang.module.ModuleDescriptor$Version is
+not in the closed world`). Both are javac's world's (`overlay/jdk/javac/`, `jdk/javac/`: the javac key), not changed here.
+
+**The forms.** `bin/javad vendor convert` (javac's tool `0c58be88`, `REPR_JAVA_STALE_OK=1`; `JAVAD_READ_CHUNKS=12`): 281 Java
+files, 281 converted, 0 failed, 0 javac errors, 0 unreadable; 267 read natively, 14 read again by javac (a conditional's arm naming
+its pattern binding 8, calling with it 4, a generic method's call in an argument context 1, `:names/hoist` no symbol 1: JN9's
+declines). 315 files in `jvm/alliin/java/` and `module-info.ae`, manifest `f8310c14...` (`forms.edn`). The chunks' reads took
+13.6 s to 172 s and 1.2 to 7.0 GB each, 397 s of reading in all (one process over the 281 files passed a 12 GiB cap: the read
+accumulates). **One file is pathological**: `decompiler/modules/decompiler/exps/AssignmentExprent.ae` is 45,222,146 bytes and
+375,708 lines from 138,171 bytes of Java; its method `inferDefinitionGenerics` (the Java's lines 2305-2531, 23 `return;`) is
+372,665 lines. repr/java's `cond-form` (`arbace/repr/java/convert.ae`, "A branch may be repeated") converts `x instanceof T t &&
+c` as `(if-instance [t x] (if c THEN ELSE) ELSE)`, its else branch once per conjunct, and the method nests such tests in each
+other's else branches (alliin's decompiled style: `else if (source instanceof VarExprent param && source == right && ...)`, 8
+copies; the `local` test inside it, 31): the else branches multiply. The other 314 files are 7.2 MB (52 MB in all, 2.1 MB
+gzipped). The forms are what the converter makes, committed as they are; the fix is the converter's (below). `bin/javad vendor
+verify` (8 chunks against the committed read's 12: the chunking does not change a file's forms) remade them byte for byte, 7 min
+14 s, peak 7.1 GiB.
+
+**The world's gaps** (Arbace's java.base, not alliin's: each needs a key window, none made here):
+
+- **`java.lang.module`** is not in the world (no `jdk/forms/java/lang/module/`): `ModuleDescriptor` with its `Modifier`,
+  `Requires$Modifier`, `Exports$Modifier`, `Opens$Modifier`, `Version` and `Builder` (`newModule`), `ModuleFinder` (`ofSystem`),
+  `ModuleReader`, `ModuleReference`. alliin reads and writes module descriptors with them (`StructModuleAttribute.asDescriptor`,
+  `ClassWriter`'s module-info, `ModuleBasedContextSource`, `ClasspathScanner`, `JrtFinder`): the self check's `module-info.class`
+  needs them. The interpreted probe (below) stops on it: `java-check: load-failed: Unknown type: ModuleDescriptor`. It is also
+  javac's tool's gap (`--module-version`: `ModuleDescriptor$Version is not in the closed world`): one gap, two keys (the runtime's,
+  `gate_key`; javac's world, the javac key).
+- **`ForkJoinPool`'s worker factory**: `ContextUnit.save` (every decompilation) makes `new ForkJoinPool(threads, namingScheme(),
+  null, true)` with a `ForkJoinPool$ForkJoinWorkerThreadFactory` making `ForkJoinWorkerThread` subclasses. jrt's pool
+  (`go/arbace/jrt/forkjoin.ae`) is hand-written and has neither the interface nor those constructors: "The worker factory (the two
+  constructors that take one, defaultForkJoinWorkerThreadFactory, getFactory) waits for JBS6's jdk26u pool"
+  (doc/go/JAVA-BASE-SURVEY.md, JBS6). The probe: `java-check: load-failed: Unknown type: ForkJoinPool$ForkJoinWorkerThreadFactory`.
+- **`jrt:/`**: no file system provider for it (`FileSystems.newFileSystem(URI "jrt:/")` throws `ProviderNotFoundException`),
+  so alliin's default library cannot be read on Arbace; the invocation names the platform's java.base instead (above), and the
+  oracle records that it gives the default's bytes. Not needed for the exit; a provider over the own platform's modules would let
+  javad run with its defaults.
+
+A static census agrees: of the 102 JDK classes the forms import, the 9 found nowhere in `jdk/forms/`, `overlay/jdk/` or jrt's
+hand-written Go are the `java.lang.module` ones and `ForkJoinPool$ForkJoinWorkerThreadFactory`. Members missing from classes that are
+in the world are j2g's to list (`:unavailable`), at the program's build.
+
+**The converter's gap**: `cond-form`'s repeated else branch (above) makes one 45 MB file. The fix is repr/java's (in the javac key:
+the reader is compiled into javac's tool, and `jdk/` would be read again): when the else branch would be repeated and is more than a
+leaf, emit it once (a `label` the then branch leaves with `break`, or the test's value bound first), as the converter already declines
+to fold an `if` whose rest would be repeated (`dup-sides`).
+
+**The interpreted probe** (JVS16 (b), the fallback): `test/java/run.ae` on `be3d7933`'s executable (the runtime `1f8fd557`, the
+checkout's) with `ARBACE_PATH=jvm/alliin/java`, P1's invocation. It stops at the first gap, at definition: ForkJoinPool's factory;
+with `ContextUnit`'s pool made `new ForkJoinPool(threads)` in a scratch copy (`.tmp/interp/forms`, never committed), at
+`ModuleDescriptor`.
+
+**The program's build** (`bin/javad build`, under the big lock at 40 GiB, 18:06-19:31 on the gate's build of the checkout's key,
+`ARBACE_GATE_EXES/7ba746101d6c14baf188`, its compiled namespaces `b063f31c`): **failed at the print**, after 1 h 25 min, peak RSS 35.6
+GB. The goi table and j2g ran: 48,258 classes analyzed (311 s), 48,108 reached with 215,938 methods (1,833 s), translated in 1,691 s,
+5,774 files; the program's 277 classes in `jp_1`..`jp_3` and `jpdyn*`, j2g warning that the component of
+`decompiler/api/java/JavaPassRegistrar` (209 classes, 52,131,417 bytes of Java forms, the 45 MB file among them) "would make an object
+of about 3701330607 bytes, near Go's 4 GiB". Then repr/go's printer stopped: `OutOfMemoryError at java.lang.StringBuilder/append
+(stringbuilder.ae:357). Requested array size exceeds VM limit`, in `print_code`'s nested `if_stmt`/`stmt_list` (one Go file's text
+past the 2^31 a Java array holds). The converter's gap is the build's first blocker. j2g's report (kept in
+`.tmp/javad/build-1209/report.edn` with the logs; the 1.8 GB build directory removed) lists the world's gaps as the probe found
+them, nothing else of alliin's:
+
+- 9 classes whose analysis failed: `StructModuleAttribute`, `ModuleBasedContextSource`, `JrtFinder` and its
+  `JavaRuntimeModuleContextSource`, `ClasspathScanner` and its `ModuleContextSource`, `ConsoleDecompiler` (`java.lang.module`);
+  `ContextUnit` (`ForkJoinPool$ForkJoinWorkerThreadFactory`); and `StructContext` ("No matching method isOwn": the method
+  reference `ContextUnit::isOwn` to the failed `ContextUnit`, a consequence);
+- 4 methods refused (`ClassWriter`'s module-info writers and `StructGeneralAttribute.init`: `StructModuleAttribute`'s members);
+- 323 methods with missing parts: 206 from `StructContext`'s failure (it holds the decompiler's classes: nearly every path), 15
+  from `java.lang.module`'s (with the 3 refused), 1 from `ContextUnit`'s; the other 101 the runtime's own (`VarHandle` 54, `MhUtil`
+  19, ...: classes of the shipped build that name what the world cuts, as in every program).
+
+So the build, once it prints, would run only up to `ContextUnit`: the two world gaps stop every decompilation, as the probe showed.
+
+**Not done yet, and the next step.** The exit needs the world's two gaps filled (a key window: `java.lang.module` into the closure,
+in java.base's world and javac's; jrt's `ForkJoinPool` factory constructors or JBS6 (b)'s jdk26u pool), then, on the program built
+again:
+
+    bin/javad build                              # under the big lock, HEAVY_MEM_GIB 40
+    JAVAD_EXE=target/arbace-go/programs/javad/amd64/javad bin/javad check p1 self
+
+`check p1` compares P1's two outputs with `oracle-jv5.edn`; `check self` compiles the vendored sources by javac on Arbace (445
+classes, their manifest the JVM javac's), decompiles them `-g` (the 281 sources byte for byte) and compiles that again (every class
+file equal). The converter's gap comes first (the print cannot hold its file): fixed in repr/java, `bin/javad vendor convert` remakes the forms
+and `forms.edn` (about 7 MB in place of 52), and the build is tried again.
+
+## As built: JV5's gaps (2026-12-09, branch `jv5-gaps-1209`)
+
+On branch `jv5-gaps-1209` from `mac/window-1210` `1b5ffdcb5` with `mac/jv5-1209` merged. The three gaps above that block JV5's
+build, each in its own commits.
+
+**A. The converter's repeated else branch** (`arbace/repr/java/convert.ae`, `print.ae`; doc/classes/SPEC.md §5.8, "An else
+branch emitted once"; the javac key: the reader is compiled into javac's tool). An if statement whose condition has patterns and
+whose else branch would add more than 20,000 characters of Java text (the branch's text, its own repetitions counted, times its
+copies less one; the source positions, the same for javac's trees and the native parser's) emits it once after a label the then
+branch leaves: `(label :once-N TEST ELSE)`, TEST cond-form's tests with `(do)` at the else's places and the then branch as `(do THEN
+(break :once-N))`; the printer unfolds the label back into the source's `&&`. Only the else (the printer folds `&&` chains, not
+`||`).
+
+- *The rule's ripple, measured before choosing it*: emitting every repeated non-leaf else once would change 89 if statements in 65
+  files (jdk/ 10, javac's world 6, jdk26u's other sources 19, its tests 26, the repository's Java 4): every committed corpus would be
+  read again. The bound keeps them as they are: the largest repeated else in jdk26u's sources and tests (5,485 files with a
+  pattern `instanceof`) and the repository's Java (160 files) is 2,208 characters (jdk.compiler's `Gen.java`), and the largest
+  repetition of both branches with the condition (what a printed if could carry in its else) 2,368: a ninth of the bound. In
+  alliin six if statements switch (`AssignmentExprent` 5, `InvocationExprent` 1). `bin/repr-java check`: only the new sample
+  changed.
+- *The sample* `test/repr/java/java/sample/OnceElse.java`: seven nested pattern tests in a method that returns a value and in a
+  loop's body (the then branches fall to the loop's next turn), two labels each. `bin/repr-java roundtrip --corpus samples --text`:
+  forms 30 and ae 30 pass, OnceElse at every level (its class files javac's byte for byte), recorded in
+  `test/repr/java/roundtrip/samples{,-text}.edn`; `front-check --corpus samples`: the native trees' forms equal javac's.
+- *alliin's forms* (`bin/javad vendor convert`, javac's tool `0c58be88`, `REPR_JAVA_STALE_OK=1`, the converter from the checkout):
+  52 MB to 7.4 MB, `AssignmentExprent.ae` 45,222,146 bytes to 506,059, `InvocationExprent.ae` to 325,907, the other 313 files
+  unchanged; `vendor verify` byte for byte. Printed back (`bin/repr-java print jvm/alliin/java`) `AssignmentExprent.java` compiles
+  with the other vendored sources (javac on Arbace, rc 0).
+- *Limits found.* (1) The printed alliin is not javac's classes byte for byte: 41 of `AssignmentExprent`'s 119 methods differ at
+  `-g:none`, the five once labels all in one of them, the rest the printer's known classes (`?:` as if and return, a pattern test's
+  shape), and 74 javac errors in 20 other printed files (erased generic casts, `(List) m.get(k)` iterated as `VarType`): the
+  printer on alliin is its own work, not JV5's. (2) The bound is measured on the text, so a file whose printed text re-shapes a
+  repeated branch can cross it when read again: `AssignmentExprent`'s `if (source instanceof InvocationExprent captured && ... ||
+  source instanceof FieldExprent capturedField && ...)` (its else 11,610 characters in the source) is printed as `if (A && b) T
+  else if (C && d) T else E` (the printer does not fold `||`), whose outer else, the second test with the copy of T, measures
+  34,219: read again it takes a once label, so alliin's forms round trip differs there (not a check of any gate step; every
+  committed corpus is below a ninth of the bound in either shape). The fix is the printer's: fold a test tree whose leaves are
+  one then and one else back into `||` and `&&`.
+
+**C: ForkJoinPool's worker factory** (alliin's `ContextUnit` makes its pool with
+`new ForkJoinPool(n, factory, null, false)`, its factory naming the threads). jrt's own pool (`go/arbace/jrt/forkjoin.ae`) takes
+the four-argument constructor (an `IllegalArgumentException` for a parallelism under 1, an `NPE` for a null factory) and keeps
+the factory, the handler and the mode (`getFactory`, `getUncaughtExceptionHandler`, `getAsyncMode` answer them);
+`ForkJoinPool.ForkJoinWorkerThreadFactory` is jrt's interface and `DefaultForkJoinWorkerThreadFactory` its class, with the static
+`defaultForkJoinWorkerThreadFactory`. A worker is the factory's thread when the pool's factory is not the default: its target the
+task's runnable, its pool the pool, started (`startWorker` by way of `newWorker`); the default factory, or a factory that returns
+null, gives jrt's own daemon thread with the pool's handler, as before (the JDK would leave the task queued for a later try; jrt
+runs it). A factory's exception reaches the caller of `execute`/`submit`, the slot given back. `ForkJoinWorkerThread` is a
+stand-in (`go/arbace/jrt/standin_forkjoin.ae`: its pool, `getPool`; the class j2g translates from the variant
+`overlay/jdk/variants/ForkJoinWorkerThread.ae` replaces it in a program: the constructor names the thread by the pool's
+`nextWorkerThreadName`, takes its handler, a daemon; `run` is `onStart`, Thread's `run`, `onTermination`; no work queue, pool
+index 0) and in `arbace/j2g/model.ae`'s class-supers, so that a world holding it without a subclass still has its interface
+(`bin/j2g --tests --slice 'java/util/concurrent/ForkJoinWorkerThread.*'`: rc 0, `ForkJoinWorkerThread_I` present, no
+`J2g_Missing`). The manifest (`test/jrt/manifest.ae`'s two entries, `bin/jrt manifest --api`: no edge member jrt does not define).
+`TestForkJoinFactory` (`bin/jrt test --arch amd64 --package jrt -run 'TestForkJoin|TestJB5Pool'`): the factory's worker
+(`custom-1`, a `ForkJoinWorkerThread`, in the pool), a null from the factory (jrt's worker), a throwing factory (the exception at
+`execute`, the pool terminating), a null factory, the default factory's threads (daemons named `ForkJoinPool-`). Left: the
+ten-argument constructor (JBS6's), and B, `java.lang.module` in the runtime's and javac's worlds, after window-1210's JB3.

@@ -1,0 +1,312 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/util/collections/FastSparseSetFactory.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.util.collections)
+
+(import '(java.util Arrays Collection HashSet Iterator Set))
+
+(defclass ^:public FastSparseSetFactory
+  :type-params [E]
+
+  (field ^:private ^:final ^{:tag (PackedMap E)} colValuesInternal (^:diamond PackedMap.))
+
+  (field ^:private ^int lastBlock)
+
+  (field ^:private ^int lastMask)
+
+  (constructor ^:public [this ^{:tag (Collection (? extends E))} set]
+    (let [^:mutable ^int block -1
+          ^:mutable ^int mask -1
+          ^:mutable ^int index 0]
+      (for-each [element set]
+        (set! block (bit-shift-right-int index 5))
+        (if (== (bit-and-int index 31) 0) (set! mask 1) (set! mask (bit-shift-left-int mask 1)))
+        (.putWithKey (.-colValuesInternal this) mask block element)
+        (set! index (unchecked-inc-int index)))
+      (set! (.-lastBlock this) block)
+      (set! (.-lastMask this) mask)))
+
+  (method ^:private addElement ^long [this ^E element]
+    (if (< (.-lastMask this) 0)
+        (do
+          (set! (.-lastMask this) 1)
+          (set! (.-lastBlock this) (unchecked-inc-int (.-lastBlock this))))
+        (set! (.-lastMask this) (bit-shift-left-int (.-lastMask this) 1)))
+    (.putWithKey (.-colValuesInternal this) (.-lastMask this) (.-lastBlock this) element))
+
+  (method ^:public createEmptySet ^{:tag (FastSparseSet E)} [this]
+    (^:diamond FastSparseSet. this))
+
+  (method ^:private getLastBlock ^int [this] (.-lastBlock this))
+
+  (method ^:private getInternalValuesCollection ^{:tag (PackedMap E)} [this]
+    (.-colValuesInternal this))
+
+  (defclass ^:public ^:static ^:final FastSparseSet
+    :implements [(Iterable E)]
+    :type-params [E]
+
+    (field ^:public ^:static ^:final ^FastSparseSet/1 EMPTY_ARRAY (new FastSparseSet/1 0))
+
+    (field ^:private ^:final ^{:tag (FastSparseSetFactory E)} factory)
+
+    (field ^:private ^:final ^{:tag (PackedMap E)} colValuesInternal)
+
+    (field ^:private ^int/1 data)
+
+    (field ^:private ^int/1 next)
+
+    (constructor ^:private [this ^{:tag (FastSparseSetFactory E)} factory]
+      (set! (.-factory this) factory)
+      (set! (.-colValuesInternal this) (.getInternalValuesCollection factory))
+      (let [length (^[int int] Math/max (.getLastBlock factory) 1)]
+        (set! (.-data this) (new int/1 length))
+        (set! (.-next this) nil)))
+
+    (constructor ^:private [this ^{:tag (FastSparseSetFactory E)} factory ^int/1 data ^int/1 next]
+      (set! (.-factory this) factory)
+      (set! (.-colValuesInternal this) (.getInternalValuesCollection factory))
+      (set! (.-data this) data)
+      (set! (.-next this) next))
+
+    (method ^:public getCopy ^{:tag (FastSparseSet E)} [this]
+      (let [newData (.clone (.-data this))
+            ^int/1 newNext (when (some? (.-next this)) (.clone (.-next this)))]
+        (^:diamond FastSparseSet. (.-factory this) newData newNext)))
+
+    (method ^:private ensureCapacity ^int/1 [this ^int index]
+      (let [^:mutable newlength (alength (.-data this))]
+        (when (== newlength 0) (set! newlength 1))
+        (while (<= newlength index) (set! newlength (unchecked-multiply-int newlength 2)))
+        (set! (.-data this) (Arrays/copyOf (.-data this) newlength))
+        (when (some? (.-next this)) (set! (.-next this) (Arrays/copyOf (.-next this) newlength)))
+        (.-data this)))
+
+    (method ^:public add ^void [this ^E element]
+      (let [^long index (if (.containsKey (.-colValuesInternal this) element)
+                            (.getWithKey (.-colValuesInternal this) element)
+                            (.addElement (.-factory this) element))]
+        (let [block (PackedMap/unpackLow index)]
+          (when (>= block (alength (.-data this))) (.ensureCapacity this block))
+          (aset (.-data this)
+                block
+                (bit-or-int (aget (.-data this) block) (PackedMap/unpackHigh index)))
+          (.changeNext this block (.getNextIdx this block) block))))
+
+    (method ^:private getNextIdx ^int [this ^int block]
+      (if (nil? (.-next this)) 0 (aget (.-next this) block)))
+
+    (method ^:private allocNext ^int/1 [this]
+      (when (nil? (.-next this)) (set! (.-next this) (new int/1 (alength (.-data this)))))
+      (.-next this))
+
+    (method ^:public remove ^void [this ^E element]
+      (let [^long index (if (.containsKey (.-colValuesInternal this) element)
+                            (.getWithKey (.-colValuesInternal this) element)
+                            (.addElement (.-factory this) element))]
+        (let [block (PackedMap/unpackLow index)]
+          (when (< block (alength (.-data this)))
+            (aset (.-data this)
+                  block
+                  (bit-and-int (aget (.-data this) block)
+                               (bit-not-int (PackedMap/unpackHigh index))))
+            (when (== (aget (.-data this) block) 0)
+              (.changeNext this block block (.getNextIdx this block)))))))
+
+    (method ^:public contains ^boolean [this ^E element]
+      (let [^long index (if (.containsKey (.-colValuesInternal this) element)
+                            (.getWithKey (.-colValuesInternal this) element)
+                            (.addElement (.-factory this) element))]
+        (let [block (PackedMap/unpackLow index)]
+          (and (< block (alength (.-data this)))
+               (not (== (bit-and-int (aget (.-data this) block) (PackedMap/unpackHigh index)) 0))))))
+
+    (method ^:private setNext ^void [this]
+      (let [^:mutable ^int link 0]
+        (loop [^int i (unchecked-subtract-int (alength (.-data this)) 1)]
+          (when (>= i 0)
+            (when (and (not (== link 0)) (nil? (.-next this)))
+              (.allocNext this)
+              (aset (.-next this) i link))
+            (if (not (== (aget (.-data this) i) 0))
+                (do (set! link i) (recur (unchecked-dec-int i)))
+                (recur (unchecked-dec-int i)))))))
+
+    (method ^:private changeNext ^void [this ^int key ^int oldnext ^int newnext]
+      (loop [^int i (unchecked-subtract-int key 1)]
+        (when (and (>= i 0) (== (.getNextIdx this i) oldnext))
+          (.allocNext this)
+          (aset (.-next this) i newnext)
+          (recur (unchecked-dec-int i)))))
+
+    (method ^:public union ^void [this ^{:tag (FastSparseSet E)} set]
+      (let [extdata (.getData set)
+            ^:mutable intdata (.-data this)
+            intlength (alength intdata)
+            ^:mutable ^int pointer 0]
+        (loop []
+          (when (>= pointer intlength)
+            (set! intdata (.ensureCapacity this (unchecked-subtract-int (alength extdata) 1))))
+          (let [nextrec (== (aget intdata pointer) 0)]
+            (aset intdata pointer (bit-or-int (aget intdata pointer) (aget extdata pointer)))
+            (when nextrec (.changeNext this pointer (.getNextIdx this pointer) pointer))
+            (set! pointer (.getNextIdx set pointer)))
+          (when-not (== pointer 0) (recur)))))
+
+    (method ^:public intersection ^void [this ^{:tag (FastSparseSet E)} set]
+      (let [extdata (.getData set)
+            intdata (.-data this)
+            minlength (Math/min (alength extdata) (alength intdata))]
+        (loop [^int i (unchecked-subtract-int minlength 1)]
+          (when (>= i 0)
+            (aset intdata i (bit-and-int (aget intdata i) (aget extdata i)))
+            (recur (unchecked-dec-int i))))
+        (loop [^int i (unchecked-subtract-int (alength intdata) 1)]
+          (when (>= i minlength) (aset intdata i 0) (recur (unchecked-dec-int i))))
+        (.setNext this)))
+
+    (method ^:public complement ^void [this ^{:tag (FastSparseSet E)} set]
+      (let [extdata (.getData set)
+            intdata (.-data this)
+            extlength (alength extdata)
+            ^:mutable ^int pointer 0]
+        (while (< pointer extlength)
+          (aset intdata
+                pointer
+                (bit-and-int (aget intdata pointer) (bit-not-int (aget extdata pointer))))
+          (when (== (aget intdata pointer) 0)
+            (.changeNext this pointer pointer (.getNextIdx this pointer)))
+          (set! pointer (.getNextIdx this pointer))
+          (when (== pointer 0) (break)))))
+
+    (method ^:public hashCode ^int [this] (.hashCode (.toPlainSet this)))
+
+    (method ^:public equals ^boolean [this o]
+      (cond
+        (identical? o this) true
+        (not (instance? FastSparseSet o)) false
+        :else
+          (let [^:mutable longdata (.getData (cast FastSparseSet o))
+                ^:mutable shortdata (.-data this)]
+            (when (> (alength (.-data this)) (alength longdata))
+              (set! shortdata longdata)
+              (set! longdata (.-data this)))
+            (loop [^int i (unchecked-subtract-int (alength shortdata) 1)]
+              (if (>= i 0)
+                  (if (not (== (aget shortdata i) (aget longdata i)))
+                      (return false)
+                      (recur (unchecked-dec-int i)))
+                  nil))
+            (loop [^int i (unchecked-subtract-int (alength longdata) 1)]
+              (if (>= i (alength shortdata))
+                  (if (not (== (aget longdata i) 0)) (return false) (recur (unchecked-dec-int i)))
+                  nil))
+            true)))
+
+    (method ^:public getCardinality ^int [this]
+      (let [^:mutable found false
+            intdata (.-data this)]
+        (loop [^int i (unchecked-subtract-int (alength intdata) 1)]
+          (when (>= i 0)
+            (let [block (aget intdata i)]
+              (if (not (== block 0))
+                  (do
+                    (when found (return 2))
+                    (when-not (== (bit-and-int block (unchecked-subtract-int block 1)) 0)
+                      (return 2))
+                    (set! found true)
+                    (recur (unchecked-dec-int i)))
+                  (recur (unchecked-dec-int i))))))
+        (if found 1 0)))
+
+    (method ^:public isEmpty ^boolean [this]
+      (or (== (alength (.-data this)) 0)
+          (and (== (.getNextIdx this 0) 0) (== (aget (.-data this) 0) 0))))
+
+    (method ^:public iterator ^{:tag (Iterator E)} [this]
+      (^:diamond FastSparseSetIterator. this))
+
+    (method ^:public toPlainSet ^{:tag (Set E)} [this]
+      (let [^{:tag (HashSet E)} set (^:diamond HashSet.)
+            intdata (.-data this)
+            ^:mutable size (unchecked-multiply-int (alength (.-data this)) 32)]
+        (when (> size (.size (.-colValuesInternal this)))
+          (set! size (.size (.-colValuesInternal this))))
+        (loop [^int i (unchecked-subtract-int size 1)]
+          (when (>= i 0)
+            (let [index (.get (.-colValuesInternal this) i)]
+              (if (not (== (bit-and-int (aget intdata (PackedMap/unpackLow index))
+                                        (PackedMap/unpackHigh index))
+                           0))
+                  (do
+                    (.add set (.getKey (.-colValuesInternal this) i))
+                    (recur (unchecked-dec-int i)))
+                  (recur (unchecked-dec-int i))))))
+        set))
+
+    (method ^:public toString ^String [this] (.toString (.toPlainSet this)))
+
+    (method ^:private getData ^int/1 [this] (.-data this))
+
+    (method ^:private getNext ^int/1 [this] (.-next this))
+
+    (method ^:private getFactory ^{:tag (FastSparseSetFactory E)} [this]
+      (.-factory this)))
+
+  (defclass ^:public ^:static ^:final FastSparseSetIterator
+    :implements [(Iterator E)]
+    :type-params [E]
+
+    (field ^:private ^:final ^{:tag (PackedMap E)} colValuesInternal)
+
+    (field ^:private ^:final ^int/1 data)
+
+    (field ^:private ^:final ^int/1 next)
+
+    (field ^:private ^:final ^int size)
+
+    (field ^:private ^int pointer -1)
+
+    (field ^:private ^int next_pointer -1)
+
+    (constructor ^:private [this ^{:tag (FastSparseSet E)} set]
+      (set! (.-colValuesInternal this) (.getInternalValuesCollection (.getFactory set)))
+      (set! (.-data this) (.getData set))
+      (set! (.-next this) (.getNext set))
+      (set! (.-size this) (.size (.-colValuesInternal this))))
+
+    (method ^:private getNextIndex ^int [this ^:mutable ^int index]
+      (let [^:mutable bindex (unsigned-bit-shift-right-int (set! index (unchecked-inc-int index)) 5)
+            ^:mutable dindex (bit-and-int index 31)]
+        (while (< bindex (alength (.-data this)))
+          (let [^:mutable block (aget (.-data this) bindex)]
+            (when-not (== block 0)
+              (set! block (unsigned-bit-shift-right-int block dindex))
+              (while (< dindex 32)
+                (when-not (== (bit-and-int block 1) 0)
+                  (return (unchecked-add-int (bit-shift-left-int bindex 5) dindex)))
+                (set! block (unsigned-bit-shift-right-int block 1))
+                (set! dindex (unchecked-inc-int dindex))))
+            (set! dindex 0)
+            (set! bindex (if (nil? (.-next this)) 0 (aget (.-next this) bindex)))
+            (when (== bindex 0) (break))))
+        -1))
+
+    (method ^:public hasNext ^boolean [this]
+      (set! (.-next_pointer this) (.getNextIndex this (.-pointer this)))
+      (>= (.-next_pointer this) 0))
+
+    (method ^:public next ^E [this]
+      (if (< (.-next_pointer this) 0)
+          (do
+            (set! (.-pointer this) (.getNextIndex this (.-pointer this)))
+            (when (== (.-pointer this) -1) (set! (.-pointer this) (.-size this))))
+          (set! (.-pointer this) (.-next_pointer this)))
+      (set! (.-next_pointer this) -1)
+      (when (< (.-pointer this) (.-size this))
+        (.getKey (.-colValuesInternal this) (.-pointer this))))
+
+    (method ^:public remove ^void [this]
+      (let [index (.get (.-colValuesInternal this) (.-pointer this))
+            arr-1 (.-data this)
+            i-2 (PackedMap/unpackLow index)]
+        (aset arr-1 i-2 (bit-and-int (aget arr-1 i-2) (bit-not-int (PackedMap/unpackHigh index))))))))

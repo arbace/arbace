@@ -1002,11 +1002,45 @@
 (defn- add-local [env s & {:as info}]
   (assoc-in env [:locals (name s)] (merge {:tag (tag-of s)} info)))
 
+(declare cond->if)
+
+(defn- once-label?
+  "Is `x` the converter's label of an if statement that emits a repeated branch once, (label :once-N TEST R...)
+  (convert.ae's once-if, doc/classes/SPEC.md §5.8)?"
+  [x]
+  (and (is? x 'label) (>= (count x) 4) (keyword? (second x)) (str/starts-with? (name (second x)) "once-")))
+
+(defn- unfold-once
+  "The once label `x` as cond-form's shape, R at each of its places: (if-instance [t x] (if c U R) R) for
+  (label :once-N (if-instance [t x] (if c (do U (break :once-N)) (do)) (do)) R), which the printer folds back
+  into the source's if (x instanceof T t && c) (and-chain). R's copies are one object."
+  [x]
+  (let [[_ kw test & rs] x
+        r (if (= 1 (count rs)) (first rs) (apply list 'do rs))
+        brk? (fn [f] (and (is? f 'break) (= 2 (count f)) (= kw (second f))))]
+    (letfn [(walk [f]
+              (let [f (if (is? f 'cond) (cond->if f) f)]
+                (cond
+                  (= f '(do)) r
+                  (and (or (is? f 'if) (is? f 'if-instance)) (= 4 (count f)))
+                  (let [[hd c a b] f
+                        g (list hd c (walk a) (walk b))]
+                    (if (meta f) (with-meta g (meta f)) g))
+                  (brk? f) nil
+                  (and (is? f 'do) (brk? (last f)))
+                  (let [fs (butlast (rest f))]
+                    (case (count fs) 0 nil 1 (first fs) (apply list 'do fs)))
+                  :else f)))]
+      (walk test))))
+
 (defn- forms-of
   "The statements of a body form: a do's forms spliced (but a do with a Java line: a static call through an impure
-  qualifier, (do q (C/m ...)), one statement; see st)."
+  qualifier, (do q (C/m ...)), one statement; see st); a once label unfolded."
   [x]
-  (if (and (is? x 'do) (not (:java/line (meta x)))) (mapcat forms-of (rest x)) [x]))
+  (cond
+    (once-label? x) [(unfold-once x)]
+    (and (is? x 'do) (not (:java/line (meta x)))) (mapcat forms-of (rest x))
+    :else [x]))
 
 ;;; ------------------------------------------------------------------------------------------
 ;;; The types of expressions (erased, as Arbace types them; nil when the printer cannot tell)
@@ -3550,10 +3584,13 @@
 (defn st
   "Form `x` as statement lines in `ctx`."
   [env x ctx]
-  (if (or (not (seq? x))
+  (cond
+    (once-label? x) (st env (unfold-once x) ctx)
+    (or (not (seq? x))
           ;; a hinted conditional value: Java's cast of a ?: ((R) (c ? a : b))
           (and (#{:return :yield} ctx) (meta-tag x) (not= 'void (meta-tag x)) (expr-form? env (strip-tag x))))
     (value-stmt env x ctx)
+    :else
     (let [h (head x)
           hn (when (and h (nil? (namespace h))) (name h))]
       (case hn
@@ -3671,9 +3708,9 @@
   "Is statement form `s`, printed as the last statement of a loop's body, one the converter
   converts with the loop's tail pushed into it (arbace.repr.java.convert/stmt's :fall: an if's
   branches, a block's or a labeled statement's end, a switch's arms; not a loop, a try or a
-  synchronized, after which it goes)?"
+  synchronized, after which it goes; not a once label, after which the converter puts it)?"
   [env s]
-  (and (seq? s)
+  (and (seq? s) (not (once-label? s))
        (case (str (head s))
          ("if" "if-not" "when" "when-not" "cond" "if-instance" "when-instance" "switch" "letclass") true
          "let" (not (or (expand-temps env s) (rebinding? (second s))))

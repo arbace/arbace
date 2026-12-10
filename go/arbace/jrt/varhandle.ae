@@ -10,10 +10,18 @@
 ;; respect to each other and to Unsafe's. Go's atomics are sequentially consistent: every
 ;; access mode (plain, opaque, acquire/release, volatile) is the volatile one, stronger than
 ;; Java requires, and a weak compare-and-set never fails spuriously.
+;;
+;; Since JB4 (J2G-SPEC §8.5, "As built: JB4") java.lang.invoke.VarHandle is a class of the world
+;; (jrt's own Java, overlay/jdk/java.base/java/lang/invoke): a handle made at run time reaches
+;; its variable through jdk.internal.jrt.VarHandleMemory, whose natives are below: the same
+;; atomics on the same memory (a field's slot as Unsafe's objectFieldOffset keys it, an array's
+;; elements, a byte[] or native memory viewed as wider elements), so that a run-time handle and
+;; a constant one on the same variable are atomic with respect to each other.
 (in-ns 'go.arbace.jrt)
 
 (go/file "varhandle.go"
-  :imports [[math "math"] [sync "sync"] [atomic "sync/atomic"] [unsafe "unsafe"]])
+  :imports [[binary "encoding/binary"] [math "math"] [reflect "reflect"] [sync "sync"] [atomic "sync/atomic"]
+            [unsafe "unsafe"]])
 
 ;; ---------------------------------------------------------------------------------------
 ;; Fences
@@ -333,3 +341,408 @@ the array's component type).\n"
   (vhViewPut (vhView a i 8) 8 true (conv uint64 x)))
 (go/func VhViewSetLongLE [^{:tag (* ByteArray)} a ^int32 i ^int64 x]
   (vhViewPut (vhView a i 8) 8 false (conv uint64 x)))
+
+;; ---------------------------------------------------------------------------------------
+;; Run-time handles (JB4): jdk.internal.jrt.VarHandleMemory's natives. A primitive variable is a
+;; field of o (its key from fieldKey0, the size 0: its width from the field's Go type: a volatile
+;; byte, short or char is an atomic.Int32, a volatile boolean an atomic.Bool), or size bytes of a
+;; primitive array at Java offset off (base 16 included), or of native memory at address off (o
+;; null; a direct buffer's). Its value crosses as its bits in a long: the natives store and compare
+;; the low bytes of the variable's width; Java converts (VarHandleImpl). An aligned variable of 4
+;; or 8 bytes is accessed with sync/atomic; one of 1 or 2 bytes through its aligned 32-bit word (a
+;; compare-and-swap loop for a store, so that no neighbour's byte is lost); one Go placed
+;; misaligned (a small byte[]'s view: Go aligns a tiny allocation to its size alone) under
+;; Unsafe's striped lock of its address, atomic with respect to every other access of a handle.
+
+(go/func VarHandleMemory_FieldKey0_Class_String__J_native
+  "VarHandleMemory_FieldKey0_Class_String__J_native is the key of the instance field name of class
+c, as Unsafe.objectFieldOffset gives it, or -1 when c has no registered Go type (a class the Java
+forms' interpreter made: the handle then reflects), no such Go field or one of a Go type the
+natives do not access.\n"
+  ^int64 [^{:tag (* Class)} c ^{:tag (* String)} name]
+  (when (or (== c nil) (== name nil))
+    (return -1))
+  (let [(values tv ok) (.Load goTypes c)]
+    (when (not ok)
+      (return -1))
+    (let [(values sf found) (.FieldByName (assert reflect/Type tv) (+ "F_" (.String name)))]
+      (when (not found)
+        (return -1))
+      (let [(values kind _) (fieldKind (.-Type sf))]
+        (when (< kind 0)
+          (return -1)))))
+  (.ObjectFieldOffset_Class_String__J theUnsafe c name))
+
+(go/func vhmCheckObject
+  "vhmCheckObject refuses a field access through an object of a class made at run time (Dyn): its
+fields are not its class's Go struct's.\n"
+  [^any o]
+  (let [(values _ d) (assert Dynamic o)]
+    (when d
+      (panic (Thrown (UnsupportedOperationException_New_String
+                       (Str "VarHandle: a field of a class of the closed world through an object of a class made at run time")))))))
+
+(go/func vhmPlace
+  "vhmPlace is the address of a primitive variable (above) and its width in bytes.\n"
+  [^any o ^int64 off ^int32 size] :results [unsafe/Pointer int]
+  (when (== size 0)
+    (when (== o nil)
+      (panic (NPE)))
+    (vhmCheckObject o)
+    (let [(values p f) (fieldSlot o off)]
+      (switch (.-kind f)
+        (case [slotInt32 slotFloat32 slotBool32 slotBits32] (return p 4))
+        (case [slotInt64 slotFloat64 slotBits64] (return p 8))
+        (case [slotInt8 slotBool] (return p 1))
+        (case [slotInt16 slotUint16] (return p 2)))
+      (panic (Thrown (InternalError_New_String (Str "VarHandle: not a primitive field"))))))
+  (let [b (arrayBytes o off (conv int64 size))]
+    (when (== b nil)
+      (panic (Thrown (InternalError_New_String (Str "VarHandle: not a primitive array")))))
+    (return (conv unsafe/Pointer (addr (aget b 0))) (conv int size))))
+
+(go/func vhmMask "vhmMask is the mask of a width's bytes.\n"
+  ^uint64 [^int w]
+  (when (>= w 8)
+    (return (bit-not (conv uint64 0))))
+  (- (<< (conv uint64 1) (conv uint (* 8 w))) 1))
+
+(go/func vhmAligned ^bool [^unsafe/Pointer p ^int w]
+  (== (% (conv uintptr p) (conv uintptr w)) 0))
+
+(go/func vhmWord
+  "vhmWord is the aligned 32-bit word holding the 1- or 2-byte variable at p (aligned to its width)
+and the variable's shift in it (little-endian, as every target of the Go build).\n"
+  [^unsafe/Pointer p] :results [(* uint32) uint]
+  (let [k (conv int (% (conv uintptr p) 4))]
+    (return (conv (* uint32) (unsafe/Add p (- k))) (conv uint (* 8 k)))))
+
+(go/func vhmBytes "vhmBytes is the w bytes at p.\n"
+  ^{:tag (slice byte)} [^unsafe/Pointer p ^int w]
+  (unsafe/Slice (conv (* byte) p) w))
+
+(go/func vhmLoadBytes ^uint64 [^{:tag (slice byte)} b]
+  (switch (len b)
+    (case [1] (return (conv uint64 (aget b 0))))
+    (case [2] (return (conv uint64 (.Uint16 binary/LittleEndian b))))
+    (case [4] (return (conv uint64 (.Uint32 binary/LittleEndian b)))))
+  (.Uint64 binary/LittleEndian b))
+
+(go/func vhmStoreBytes [^{:tag (slice byte)} b ^uint64 x]
+  (switch (len b)
+    (case [1] (aset b 0 (conv byte x)))
+    (case [2] (.PutUint16 binary/LittleEndian b (conv uint16 x)))
+    (case [4] (.PutUint32 binary/LittleEndian b (conv uint32 x)))
+    (default (.PutUint64 binary/LittleEndian b x))))
+
+(go/func vhmLoad "vhmLoad is the bits of the w-byte variable at p, zero-extended.\n"
+  ^uint64 [^unsafe/Pointer p ^int w]
+  (when (vhmAligned p w)
+    (switch w
+      (case [8] (return (atomic/LoadUint64 (conv (* uint64) p))))
+      (case [4] (return (conv uint64 (atomic/LoadUint32 (conv (* uint32) p)))))
+      (default
+        (let [(values wp sh) (vhmWord p)]
+          (return (bit-and (conv uint64 (>> (atomic/LoadUint32 wp) sh)) (vhmMask w)))))))
+  (let [m (stripe p)]
+    (.Lock m)
+    (let [v (vhmLoadBytes (vhmBytes p w))]
+      (.Unlock m)
+      v)))
+
+(go/func vhmCmpXchg
+  "vhmCmpXchg is compareAndExchange on the w-byte variable at p, e and x taken to its width: the
+witness value (zero-extended), x stored when it equals e.\n"
+  ^uint64 [^unsafe/Pointer p ^int w ^uint64 e ^uint64 x]
+  (let [mk (vhmMask w)
+        ee (bit-and e mk)
+        xx (bit-and x mk)]
+    (when (vhmAligned p w)
+      (switch w
+        (case [8]
+          (let [q (conv (* uint64) p)]
+            (while true
+              (let [v (atomic/LoadUint64 q)]
+                (when (!= v ee)
+                  (return v))
+                (when (atomic/CompareAndSwapUint64 q ee xx)
+                  (return ee))))))
+        (case [4]
+          (let [q (conv (* uint32) p)]
+            (while true
+              (let [v (atomic/LoadUint32 q)]
+                (when (!= (conv uint64 v) ee)
+                  (return (conv uint64 v)))
+                (when (atomic/CompareAndSwapUint32 q (conv uint32 ee) (conv uint32 xx))
+                  (return ee))))))
+        (default
+          (let [(values wp sh) (vhmWord p)
+                wm (<< (conv uint32 mk) sh)]
+            (while true
+              (let [cur (atomic/LoadUint32 wp)
+                    v (bit-and (conv uint64 (>> cur sh)) mk)]
+                (when (!= v ee)
+                  (return v))
+                (when (atomic/CompareAndSwapUint32 wp cur (bit-or (bit-and-not cur wm) (<< (conv uint32 xx) sh)))
+                  (return ee))))))))
+    (let [m (stripe p)
+          b (vhmBytes p w)]
+      (.Lock m)
+      (defer (.Unlock m))
+      (let [v (vhmLoadBytes b)]
+        (when (== v ee)
+          (vhmStoreBytes b xx))
+        v))))
+
+(go/func vhmStore "vhmStore stores x's low bytes into the w-byte variable at p.\n"
+  [^unsafe/Pointer p ^int w ^uint64 x]
+  (when (vhmAligned p w)
+    (switch w
+      (case [8] (atomic/StoreUint64 (conv (* uint64) p) x) (return))
+      (case [4] (atomic/StoreUint32 (conv (* uint32) p) (conv uint32 x)) (return))
+      (default
+        (let [(values wp sh) (vhmWord p)
+              wm (<< (conv uint32 (vhmMask w)) sh)
+              xx (<< (conv uint32 (bit-and x (vhmMask w))) sh)]
+          (while true
+            (let [cur (atomic/LoadUint32 wp)]
+              (when (atomic/CompareAndSwapUint32 wp cur (bit-or (bit-and-not cur wm) xx))
+                (return))))))))
+  (let [m (stripe p)]
+    (.Lock m)
+    (vhmStoreBytes (vhmBytes p w) x)
+    (.Unlock m)))
+
+(go/func VarHandleMemory_Get0_O_J_I__J_native
+  "VarHandleMemory_Get0_O_J_I__J_native is the bits of a primitive variable (above).\n"
+  ^int64 [^any o ^int64 off ^int32 size]
+  (let [(values p w) (vhmPlace o off size)]
+    (conv int64 (vhmLoad p w))))
+
+(go/func VarHandleMemory_Put0_O_J_I_J__V_native
+  "VarHandleMemory_Put0_O_J_I_J__V_native stores the bits x into a primitive variable.\n"
+  [^any o ^int64 off ^int32 size ^int64 x]
+  (let [(values p w) (vhmPlace o off size)]
+    (vhmStore p w (conv uint64 x))))
+
+(go/func VarHandleMemory_Cas0_O_J_I_J_J__Z_native
+  "VarHandleMemory_Cas0_O_J_I_J_J__Z_native is compareAndSet on a primitive variable's bits.\n"
+  ^bool [^any o ^int64 off ^int32 size ^int64 e ^int64 x]
+  (let [(values p w) (vhmPlace o off size)
+        ee (bit-and (conv uint64 e) (vhmMask w))]
+    (== (vhmCmpXchg p w ee (conv uint64 x)) ee)))
+
+(go/func VarHandleMemory_CmpXchg0_O_J_I_J_J__J_native
+  "VarHandleMemory_CmpXchg0_O_J_I_J_J__J_native is compareAndExchange on a primitive variable's
+bits: the witness bits.\n"
+  ^int64 [^any o ^int64 off ^int32 size ^int64 e ^int64 x]
+  (let [(values p w) (vhmPlace o off size)]
+    (conv int64 (vhmCmpXchg p w (conv uint64 e) (conv uint64 x)))))
+
+(go/func vhmRefPlace
+  "vhmRefPlace is the slot of a reference variable: an element of a reference array at Java
+offset off, or the field of o with key off.\n"
+  [^any o ^int64 off] :results [unsafe/Pointer (* unsafeField)]
+  (when (== o nil)
+    (panic (NPE)))
+  (vhmCheckObject o)
+  (refSlot o off))
+
+(go/func VarHandleMemory_GetRef0_O_J__O_native
+  "VarHandleMemory_GetRef0_O_J__O_native is a reference variable's value.\n"
+  ^any [^any o ^int64 off]
+  (let [(values p f) (vhmRefPlace o off)]
+    (loadRef p f)))
+
+(go/func VarHandleMemory_PutRef0_O_J_O__V_native
+  "VarHandleMemory_PutRef0_O_J_O__V_native stores x (of the variable's type: the handle checked
+it) into a reference variable.\n"
+  [^any o ^int64 off ^any x]
+  (let [(values p f) (vhmRefPlace o off)]
+    (storeRef p f x)))
+
+(go/func VarHandleMemory_CasRef0_O_J_O_O__Z_native
+  "VarHandleMemory_CasRef0_O_J_O_O__Z_native is compareAndSet on a reference variable: references
+compared by identity.\n"
+  ^bool [^any o ^int64 off ^any e ^any x]
+  (let [(values p f) (vhmRefPlace o off)]
+    (casRef p f e x)))
+
+(go/func VarHandleMemory_CmpXchgRef0_O_J_O_O__O_native
+  "VarHandleMemory_CmpXchgRef0_O_J_O_O__O_native is compareAndExchange on a reference variable:
+the witness, x stored when it is e.\n"
+  ^any [^any o ^int64 off ^any e ^any x]
+  (let [(values p f) (vhmRefPlace o off)]
+    (while true
+      (let [v (loadRef p f)]
+        (when (!= v e)
+          (return v))
+        (when (casRef p f e x)
+          (return e))))))
+
+(go/func VarHandleMemory_IsDynamic0_O__Z_native
+  "VarHandleMemory_IsDynamic0_O__Z_native tells whether o is an object of a class made at run time
+(its fields reflected, not keyed).\n"
+  ^bool [^any o]
+  (let [(values _ d) (assert Dynamic o)]
+    d))
+
+;; ---------------------------------------------------------------------------------------
+;; VarHandle's signature polymorphic methods (jrt's own Java, JB4). Their calls in Java forms are
+;; compiled (J2G-SPEC §8.5) or jdk.internal.jrt.VarHandles' (the analyzer, j2g's run-time handles);
+;; these natives are reached only by reflection, and throw as the JDK's Method.invoke of them throws.
+
+(go/func VarHandle_Get_O1__O_native
+  "VarHandle_Get_O1__O_native is VarHandle.get called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_Set_O1__V_native
+  "VarHandle_Set_O1__V_native is VarHandle.set called reflectively: UnsupportedOperationException.\n"
+  [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetVolatile_O1__O_native
+  "VarHandle_GetVolatile_O1__O_native is VarHandle.getVolatile called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_SetVolatile_O1__V_native
+  "VarHandle_SetVolatile_O1__V_native is VarHandle.setVolatile called reflectively: UnsupportedOperationException.\n"
+  [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetOpaque_O1__O_native
+  "VarHandle_GetOpaque_O1__O_native is VarHandle.getOpaque called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_SetOpaque_O1__V_native
+  "VarHandle_SetOpaque_O1__V_native is VarHandle.setOpaque called reflectively: UnsupportedOperationException.\n"
+  [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAcquire_O1__O_native
+  "VarHandle_GetAcquire_O1__O_native is VarHandle.getAcquire called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_SetRelease_O1__V_native
+  "VarHandle_SetRelease_O1__V_native is VarHandle.setRelease called reflectively: UnsupportedOperationException.\n"
+  [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_CompareAndSet_O1__Z_native
+  "VarHandle_CompareAndSet_O1__Z_native is VarHandle.compareAndSet called reflectively: UnsupportedOperationException.\n"
+  ^bool [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_CompareAndExchange_O1__O_native
+  "VarHandle_CompareAndExchange_O1__O_native is VarHandle.compareAndExchange called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_CompareAndExchangeAcquire_O1__O_native
+  "VarHandle_CompareAndExchangeAcquire_O1__O_native is VarHandle.compareAndExchangeAcquire called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_CompareAndExchangeRelease_O1__O_native
+  "VarHandle_CompareAndExchangeRelease_O1__O_native is VarHandle.compareAndExchangeRelease called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_WeakCompareAndSetPlain_O1__Z_native
+  "VarHandle_WeakCompareAndSetPlain_O1__Z_native is VarHandle.weakCompareAndSetPlain called reflectively: UnsupportedOperationException.\n"
+  ^bool [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_WeakCompareAndSet_O1__Z_native
+  "VarHandle_WeakCompareAndSet_O1__Z_native is VarHandle.weakCompareAndSet called reflectively: UnsupportedOperationException.\n"
+  ^bool [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_WeakCompareAndSetAcquire_O1__Z_native
+  "VarHandle_WeakCompareAndSetAcquire_O1__Z_native is VarHandle.weakCompareAndSetAcquire called reflectively: UnsupportedOperationException.\n"
+  ^bool [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_WeakCompareAndSetRelease_O1__Z_native
+  "VarHandle_WeakCompareAndSetRelease_O1__Z_native is VarHandle.weakCompareAndSetRelease called reflectively: UnsupportedOperationException.\n"
+  ^bool [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndSet_O1__O_native
+  "VarHandle_GetAndSet_O1__O_native is VarHandle.getAndSet called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndSetAcquire_O1__O_native
+  "VarHandle_GetAndSetAcquire_O1__O_native is VarHandle.getAndSetAcquire called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndSetRelease_O1__O_native
+  "VarHandle_GetAndSetRelease_O1__O_native is VarHandle.getAndSetRelease called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndAdd_O1__O_native
+  "VarHandle_GetAndAdd_O1__O_native is VarHandle.getAndAdd called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndAddAcquire_O1__O_native
+  "VarHandle_GetAndAddAcquire_O1__O_native is VarHandle.getAndAddAcquire called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndAddRelease_O1__O_native
+  "VarHandle_GetAndAddRelease_O1__O_native is VarHandle.getAndAddRelease called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndBitwiseOr_O1__O_native
+  "VarHandle_GetAndBitwiseOr_O1__O_native is VarHandle.getAndBitwiseOr called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndBitwiseOrAcquire_O1__O_native
+  "VarHandle_GetAndBitwiseOrAcquire_O1__O_native is VarHandle.getAndBitwiseOrAcquire called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndBitwiseOrRelease_O1__O_native
+  "VarHandle_GetAndBitwiseOrRelease_O1__O_native is VarHandle.getAndBitwiseOrRelease called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndBitwiseAnd_O1__O_native
+  "VarHandle_GetAndBitwiseAnd_O1__O_native is VarHandle.getAndBitwiseAnd called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndBitwiseAndAcquire_O1__O_native
+  "VarHandle_GetAndBitwiseAndAcquire_O1__O_native is VarHandle.getAndBitwiseAndAcquire called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndBitwiseAndRelease_O1__O_native
+  "VarHandle_GetAndBitwiseAndRelease_O1__O_native is VarHandle.getAndBitwiseAndRelease called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndBitwiseXor_O1__O_native
+  "VarHandle_GetAndBitwiseXor_O1__O_native is VarHandle.getAndBitwiseXor called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndBitwiseXorAcquire_O1__O_native
+  "VarHandle_GetAndBitwiseXorAcquire_O1__O_native is VarHandle.getAndBitwiseXorAcquire called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))
+
+(go/func VarHandle_GetAndBitwiseXorRelease_O1__O_native
+  "VarHandle_GetAndBitwiseXorRelease_O1__O_native is VarHandle.getAndBitwiseXorRelease called reflectively: UnsupportedOperationException.\n"
+  ^any [^any t ^{:tag (* RefArray)} args]
+  (panic (Thrown (UnsupportedOperationException_New_String (Str "cannot reflectively invoke VarHandle")))))

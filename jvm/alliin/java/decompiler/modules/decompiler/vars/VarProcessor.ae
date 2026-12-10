@@ -1,0 +1,474 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/vars/VarProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.vars)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.main.collectors VarNamesCollector)
+        '(decompiler.modules.decompiler.exps AssignmentExprent Exprent VarExprent)
+        '(decompiler.modules.decompiler.flow DirectGraph$ExprentIterator)
+        '(decompiler.modules.decompiler.stats RootStatement)
+        '(decompiler.struct StructMethod)
+        '(decompiler.struct.attr StructLocalVariableTableAttribute$LocalVariable)
+        '(decompiler.struct.gen CodeType MethodDescriptor VarType)
+        '(decompiler.struct.gen.generics GenericType)
+        '(decompiler.util Pair StatementIterator TextUtil)
+        '(java.util ArrayList
+                    BitSet
+                    Collection
+                    Collections
+                    Comparator
+                    HashMap
+                    HashSet
+                    List
+                    Map
+                    Map$Entry
+                    Set)
+        '(java.util.function Predicate ToIntFunction)
+        '(java.util.stream Collectors))
+
+(defclass ^:public VarProcessor
+  (field ^:private ^:final ^{:tag (Map Integer VarType)} definitionTypes (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map Integer VarType)} raisedFrom (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map Integer VarType)} raisedTo (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map Integer VarType)} loweredTo (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map Integer String)} closeOwners (^:diamond HashMap.))
+
+  (field ^:private ^:final ^VarNamesCollector varNamesCollector (VarNamesCollector.))
+
+  (field ^:private ^:final ^StructMethod method)
+
+  (field ^:private ^:final ^MethodDescriptor methodDescriptor)
+
+  (field ^:private ^{:tag (Map VarVersionPair String)} mapVarNames (^:diamond HashMap.))
+
+  (field ^:private ^{:tag (List VarVersionPair)} params (^:diamond ArrayList.))
+
+  (field ^:private ^{:tag (Map VarVersionPair StructLocalVariableTableAttribute$LocalVariable)} mapVarLVTs
+    (^:diamond HashMap.))
+
+  (field ^:private ^VarVersionsProcessor varVersions)
+
+  (field ^:private ^:final ^{:tag (Map VarVersionPair String)} thisVars (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Set VarVersionPair)} externalVars (^:diamond HashSet.))
+
+  (field ^:private ^:final ^{:tag (Map VarVersionPair String)} clashingNames (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map VarVersionPair String)} inheritedNames (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Set Integer)} syntheticSemaphores (^:diamond HashSet.))
+
+  (field ^:private ^:final ^{:tag (Map VarVersionPair (Pair String VarVersionPair))} varSources
+    (^:diamond HashMap.))
+
+  (field ^:private ^{:tag (Map Integer VarVersionPair)} previousVarIndices (Collections/emptyMap))
+
+  (field ^:private ^BitSet unusedSlots)
+
+  (field ^:private ^{:tag (Map Integer VarType)} declaredParams)
+
+  (field ^:private ^{:tag (Map Integer VarType)} genericParams)
+
+  (field ^:public ^boolean nestedProcessed)
+
+  (constructor ^:public [this ^StructMethod mt ^MethodDescriptor md]
+    (set! (.-method this) mt)
+    (set! (.-methodDescriptor this) md))
+
+  (method ^:public setRaised ^void [this ^int index ^VarType from ^VarType to]
+    (.put (.-raisedFrom this) (Integer/valueOf index) from)
+    (.put (.-raisedTo this) (Integer/valueOf index) to))
+
+  (method ^:public setLowered ^void [this ^int index ^VarType to]
+    (.put (.-loweredTo this) (Integer/valueOf index) to))
+
+  (method ^:public getRaisedFrom ^VarType [this ^int index]
+    (cast VarType (.get (.-raisedFrom this) (Integer/valueOf index))))
+
+  (method ^:public setCloseOwner ^void [this ^int slot ^String owner]
+    (let [old (cast String (.put (.-closeOwners this) (Integer/valueOf slot) owner))]
+      (when (and (some? old) (not (.equals old owner)))
+        (.put (.-closeOwners this) (Integer/valueOf slot) ""))))
+
+  (method ^:public getCloseOwner ^String [this ^int slot]
+    (let [owner (cast String (.get (.-closeOwners this) (Integer/valueOf slot)))]
+      (when-not (or (nil? owner) (.isEmpty owner)) owner)))
+
+  (method ^:public raise ^VarType [this ^int index ^VarType type]
+    (let [target (cast VarType (.get (.-raisedTo this) (Integer/valueOf index)))]
+      (cond
+        (or
+          (or (or (or (or (nil? target) (nil? type))
+                      (not (identical? (.-type type) CodeType/OBJECT)))
+                  (not (== (.-arrayDim type) (.-arrayDim target))))
+              (.equals (.-value type) (.-value target)))
+          (not (.instanceOf (DecompilerContext/getStructContext) (.-value type) (.-value target))))
+          (.lower this index type)
+        (and (.isGeneric type) (== (.-arrayDim type) 0))
+          (GenericType/getGenericSuperType type target)
+        :else target)))
+
+  (method ^:private lower ^VarType [this ^int index ^VarType type]
+    (let [target (cast VarType (.get (.-loweredTo this) (Integer/valueOf index)))]
+      (if (and (and (and (and (and (some? target) (some? type))
+                              (identical? (.-type type) CodeType/OBJECT))
+                         (== (.-arrayDim type) (.-arrayDim target)))
+                    (not (.equals (.-value type) (.-value target))))
+               (.instanceOf (DecompilerContext/getStructContext) (.-value target) (.-value type)))
+          target
+          type)))
+
+  (method ^:public setVarVersions ^void [this ^RootStatement root]
+    (let [oldProcessor (.-varVersions this)]
+      (when (some? oldProcessor)
+        (set! (.-previousVarIndices this) (.getMapOriginalVarIndices oldProcessor)))
+      (set! (.-varVersions this) (VarVersionsProcessor. (.-method this) (.-methodDescriptor this)))
+      (.setVarVersions (.-varVersions this) root oldProcessor)))
+
+  (method ^:public setVarDefinitions ^void [this ^RootStatement root]
+    (set! (.-mapVarNames this) (^:diamond HashMap.))
+    (let [varDef (VarDefinitionHelper. root (.-method this) this)]
+      (.setVarDefinitions varDef)
+      (.putAll (.-clashingNames this) (.getClashingNames varDef))))
+
+  (method ^:public setDebugVarNames ^void [this ^RootStatement root
+                                           ^{:tag (Map VarVersionPair String)} mapDebugVarNames]
+    (when (some? (.-varVersions this))
+      (let [^{:tag (Map Integer VarVersionPair)} mapOriginalVarIndices (.getMapOriginalVarIndices
+                                                                         (.-varVersions this))
+            ^{:tag (List VarVersionPair)} listVars (^:diamond ArrayList.
+                                                     (.keySet (.-mapVarNames this)))]
+        (.sort listVars
+               (Comparator/comparingInt (lambda ToIntFunction ^int [^VarVersionPair o] (.-var o))))
+        (let [^{:tag (Map String Integer)} mapNames (^:diamond HashMap.)
+              ^{:tag (Set String)} debugNames (^:diamond HashSet. (.values mapDebugVarNames))
+              ^{:tag (Set VarVersionPair)} unnamed (^:diamond HashSet.)
+              ^{:tag (Set Integer)} covered (^:diamond HashSet.)
+              ^{:tag (Map Integer Integer)} firstUse (^:diamond HashMap.)]
+          (StatementIterator/iterate root
+                                     (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                       (when-instance [^VarExprent used exprent]
+                                         (let [range (BitSet.)]
+                                           (.getBytecodeRange used range)
+                                           (let [atx (.nextSetBit range 0)]
+                                             (when (>= atx 0)
+                                               (let [known (cast
+                                                             Integer
+                                                             (.get
+                                                               firstUse
+                                                               (Integer/valueOf (.getIndex used))))]
+                                                 (when (or (nil? known) (< atx known))
+                                                   (.put
+                                                     firstUse
+                                                     (Integer/valueOf (.getIndex used))
+                                                     (Integer/valueOf atx))))))))
+                                       0))
+          (StatementIterator/iterate
+            root
+            (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+              (let [^VarExprent var (if-instance [^VarExprent v exprent]
+                                      v
+                                      (when-instance [^AssignmentExprent assignment exprent]
+                                        (when-instance [^VarExprent left (.getLeft assignment)]
+                                          left)))]
+                (when (some? var)
+                  (let [original (cast VarVersionPair
+                                       (.get mapOriginalVarIndices
+                                             (Integer/valueOf (.getIndex var))))]
+                    (cond
+                      (some? (.getLVT var))
+                        (when (some? original) (.add covered (Integer/valueOf (.-var original))))
+                      (and (and (instance? AssignmentExprent exprent) (some? original))
+                           (not (.coveredStore this exprent (.-var original))))
+                        (.add unnamed (.getVarVersionPair var)))))
+                0)))
+          (for-each [^VarVersionPair pair listVars]
+            (let [^:mutable name (cast String (.get (.-mapVarNames this) pair))
+                  ^:mutable lvtName false
+                  ^:mutable key (cast VarVersionPair
+                                      (.get mapOriginalVarIndices (Integer/valueOf (.-var pair))))]
+              (when (and (and (and (some? key) (.contains unnamed pair))
+                              (.contains covered (Integer/valueOf (.-var key))))
+                         (not (VarProcessor/namedSomewhere root pair)))
+                (set! key nil))
+              (when (some? key)
+                (let [^:mutable debugName (cast String (.get mapDebugVarNames key))
+                      attr (.getLocalVariableAttr (.-method this))
+                      at (cast Integer (.get firstUse (Integer/valueOf (.-var pair))))]
+                  (when (and (some? attr) (some? at))
+                    (let [located (.getName attr (.-var key) at)]
+                      (when (some? located) (set! debugName located))))
+                  (when (and (some? debugName)
+                             (TextUtil/isValidIdentifier
+                               debugName
+                               (.getBytecodeVersion (.-method this))
+                               (.-mt root)))
+                    (set! name debugName)
+                    (set! lvtName true))))
+              (let [counter (cast Integer (.get mapNames name))
+                    ^:mutable ^Integer var13 nil]
+                (.put mapNames
+                      name
+                      ^Integer (if (nil? counter)
+                                   (set! var13 (Integer/valueOf 0))
+                                   (set! var13 (Integer/valueOf (unchecked-add-int counter 1)))))
+                (when (and (and (> var13 0) (not lvtName)) (not (.contains debugNames name)))
+                  (set! name (java-str name var13)))
+                (.put (.-mapVarNames this) pair name))))
+          (.rerunClashing this root)))))
+
+  (method ^:private coveredStore ^boolean [this ^Exprent assignment ^int slot]
+    (let [attr (.getLocalVariableAttr (.-method this))
+          range (BitSet.)]
+      (.getBytecodeRange assignment range)
+      (let [store (unchecked-subtract-int (.length range) 1)]
+        (if (or (nil? attr) (< store 0))
+            true
+            (.anyMatch
+              (.getVariables attr)
+              (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable v]
+                (and (and (== (.-var (.getVersion v)) slot)
+                          (<= (.getStart v) (unchecked-add-int store 4)))
+                     (> (.getEnd v) store))))))))
+
+  (method ^:private ^:static namedSomewhere ^boolean [^RootStatement root ^VarVersionPair pair]
+    (let [named (new boolean/1 1)]
+      (StatementIterator/iterate root
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                   (when-instance [^VarExprent var exprent]
+                                     (when (some? (.getLVT var))
+                                       (when (.equals (.getVarVersionPair var) pair)
+                                         (aset named 0 true))))
+                                   0))
+      (aget named 0)))
+
+  (method ^:public reorderDefinitions ^void [this ^RootStatement root]
+    (let [helper (VarDefinitionHelper. root (.-method this) this false)]
+      (.orderScopeDefinitions helper root)
+      (.declareUnusedSlots helper root)
+      (.declareScopeHoles helper root)
+      (.dropCrossedStaticSplits helper root)
+      (.hoistAcrossScopedArms helper root)))
+
+  (method ^:public getUnusedSlots ^BitSet [this] (.-unusedSlots this))
+
+  (method ^:public setUnusedSlots ^void [this ^BitSet slots]
+    (set! (.-unusedSlots this) slots))
+
+  (method ^:public rerunClashing ^void [this ^RootStatement root]
+    (let [vardef (VarDefinitionHelper. root (.-method this) this false)]
+      (.remapClashingNames vardef root (.-method this))
+      (for-each [^{:tag (Map$Entry VarVersionPair String)} e (.entrySet (.getClashingNames vardef))]
+        (when-not (.contains (.-params this) (.getKey e))
+          (.put (.-clashingNames this)
+                (cast VarVersionPair (.getKey e))
+                (cast String (.getValue e)))))))
+
+  (method ^:public getMethod ^StructMethod [this] (.-method this))
+
+  (method ^:public getVarOriginalIndex ^Integer [this ^int index]
+    (when (some? (.-varVersions this))
+      (let [pair (cast VarVersionPair
+                       (.get (.getMapOriginalVarIndices (.-varVersions this))
+                             (Integer/valueOf index)))]
+        (when (some? pair) (Integer/valueOf (.-var pair))))))
+
+  (method ^:public refreshVarNames ^void [this ^VarNamesCollector vc]
+    (let [^{:tag (Map VarVersionPair String)} tempVarNames (^:diamond HashMap. (.-mapVarNames this))]
+      (for-each [^{:tag (Map$Entry VarVersionPair String)} ent (.entrySet tempVarNames)]
+        (.put (.-mapVarNames this)
+              (cast VarVersionPair (.getKey ent))
+              (.getFreeName vc (cast String (.getValue ent)))))))
+
+  (method ^:public getSyntheticSemaphores ^{:tag (Set Integer)} [this]
+    (.-syntheticSemaphores this))
+
+  (method ^:public getVarNamesCollector ^VarNamesCollector [this]
+    (.-varNamesCollector this))
+
+  (method ^:public getVarType ^VarType [this ^VarVersionPair pair]
+    (when (some? (.-varVersions this)) (.getVarType (.-varVersions this) pair)))
+
+  (method ^:public getGenericParamType ^VarType [this ^int index ^VarType erased]
+    (when (nil? (.-genericParams this))
+      (set! (.-genericParams this) (^:diamond HashMap.))
+      (set! (.-declaredParams this) (^:diamond HashMap.))
+      (let [signature (.getSignature (.-method this))
+            signed (and (some? signature)
+                        (== (.size (.-parameterTypes signature))
+                            (alength (.-params (.-methodDescriptor this)))))
+            ^:mutable ^int slot (if (.hasModifier (.-method this) 8) 0 1)
+            ^:mutable ^int i 0]
+        (while (< i (alength (.-params (.-methodDescriptor this))))
+          (let [^VarType generic (when signed (cast VarType (.get (.-parameterTypes signature) i)))]
+            (cond
+              (and (some? generic) (.isGeneric generic))
+                (.put (.-genericParams this) (Integer/valueOf slot) generic)
+              (identical? (.-type (aget (.-params (.-methodDescriptor this)) i)) CodeType/OBJECT)
+                (.put (.-declaredParams this)
+                      (Integer/valueOf slot)
+                      (aget (.-params (.-methodDescriptor this)) i)))
+            (set! slot
+                  (unchecked-add-int slot
+                                     (.-stackSize (aget (.-params (.-methodDescriptor this)) i)))))
+          (set! i (unchecked-inc-int i)))))
+    (let [generic (cast VarType (.get (.-genericParams this) (Integer/valueOf index)))]
+      (if (nil? generic)
+          (let [declared (cast VarType (.get (.-declaredParams this) (Integer/valueOf index)))]
+            (when (and (and (and (and (and (some? declared) (some? erased))
+                                      (identical? (.-type erased) CodeType/OBJECT))
+                                 (== (.-arrayDim erased) (.-arrayDim declared)))
+                            (not (.equals (.-value erased) (.-value declared))))
+                       (.instanceOf (DecompilerContext/getStructContext)
+                                    (.-value erased)
+                                    (.-value declared)))
+              declared))
+          (when-not (or (or (nil? erased) (not (== (.-arrayDim generic) (.-arrayDim erased))))
+                        (nil? (.-value generic)))
+            (when (or (or (.equals (.-value generic) (.-value erased))
+                          (identical? (.-type generic) CodeType/GENVAR))
+                      (and (identical? (.-type erased) CodeType/OBJECT)
+                           (.instanceOf (DecompilerContext/getStructContext)
+                                        (.-value erased)
+                                        (.-value generic))))
+              generic)))))
+
+  (method ^:public isParameterSlot ^boolean [this ^int index]
+    (let [^:mutable ^int slots (if (.hasModifier (.-method this) 8) 0 1)]
+      (for-each [^VarType param (.-params (.-methodDescriptor this))]
+        (set! slots (unchecked-add-int slots (.-stackSize param))))
+      (< index slots)))
+
+  (method ^:public isLongParameterSlot ^boolean [this ^int index]
+    (let [^:mutable ^int slot (if (.hasModifier (.-method this) 8) 0 1)]
+      (for-each [^VarType param (.-params (.-methodDescriptor this))]
+        (when (== slot index)
+          (return (and (== (.-arrayDim param) 0) (identical? (.-type param) CodeType/LONG))))
+        (set! slot (unchecked-add-int slot (.-stackSize param))))
+      false))
+
+  (method ^:public markParam ^void [this ^VarVersionPair pair]
+    (.add (.-params this) pair))
+
+  (method ^:public getParams ^{:tag (List VarVersionPair)} [this]
+    (.-params this))
+
+  (method ^:public setDefinitionType ^void [this ^int index ^VarType type]
+    (.put (.-definitionTypes this) (Integer/valueOf index) (.raise this index type)))
+
+  (method ^:public getDefinitionType ^VarType [this ^int index]
+    (cast VarType (.get (.-definitionTypes this) (Integer/valueOf index))))
+
+  (method ^:public setVarType ^void [this ^VarVersionPair pair ^VarType type]
+    (when (some? (.-varVersions this))
+      (.setVarType (.-varVersions this) pair (.raise this (.-var pair) type))))
+
+  (method ^:public getVarName ^String [this ^VarVersionPair pair]
+    (when (some? (.-mapVarNames this)) (cast String (.get (.-mapVarNames this) pair))))
+
+  (method ^:public getClashingName ^String [this ^VarVersionPair pair]
+    (cast String (.get (.-clashingNames this) pair)))
+
+  (method ^:public setClashingName ^void [this ^VarVersionPair pair ^String name]
+    (.put (.-clashingNames this) pair name))
+
+  (method ^:public clearClashingName ^void [this ^VarVersionPair pair]
+    (.remove (.-clashingNames this) pair))
+
+  (method ^:public clashingNames ^{:tag (Collection String)} [this]
+    (.values (.-clashingNames this)))
+
+  (method ^:public setVarName ^void [this ^VarVersionPair pair ^String name]
+    (.put (.-mapVarNames this) pair name))
+
+  (method ^:public setVarSource ^void [this ^VarVersionPair pair ^String method
+                                       ^VarVersionPair original]
+    (.put (.-varSources this) pair (Pair/of method original)))
+
+  (method ^:public setInheritedName ^void [this ^VarVersionPair pair ^String name]
+    (.setVarName this pair name)
+    (.put (.-inheritedNames this) pair name))
+
+  (method ^:public getInheritedNames ^{:tag (Map VarVersionPair String)} [this]
+    (.-inheritedNames this))
+
+  (method ^:public getUsedVarVersions ^{:tag (Set VarVersionPair)} [this]
+    (if (some? (.-mapVarNames this)) (.keySet (.-mapVarNames this)) (Collections/emptySet)))
+
+  (method ^:public getVarNames ^{:tag (Collection String)} [this]
+    (if (some? (.-mapVarNames this))
+        (.values (.-mapVarNames this))
+        ^Collection (Collections/emptySet)))
+
+  (method ^:public getVarFinal ^VarTypeProcessor$FinalType [this ^VarVersionPair pair]
+    (if (nil? (.-varVersions this))
+        VarTypeProcessor$FinalType/FINAL
+        (.getVarFinal (.-varVersions this) pair)))
+
+  (method ^:public getVarSource ^{:tag (Pair String VarVersionPair)} [this ^VarVersionPair pair]
+    (cast Pair (.get (.-varSources this) pair)))
+
+  (method ^:public setVarFinal ^void [this ^VarVersionPair pair
+                                      ^VarTypeProcessor$FinalType finalType]
+    (when (some? (.-varVersions this)) (.setVarFinal (.-varVersions this) pair finalType)))
+
+  (method ^:public getThisVars ^{:tag (Map VarVersionPair String)} [this]
+    (.-thisVars this))
+
+  (method ^:public getExternalVars ^{:tag (Set VarVersionPair)} [this]
+    (.-externalVars this))
+
+  (method ^:public getCandidates ^{:tag (List StructLocalVariableTableAttribute$LocalVariable)} [this
+                                                                                                 ^int origindex]
+    (when-not (not (.hasLVT this))
+      (cast List
+            (.collect (.matchingVars (.getLocalVariableAttr (.-method this)) origindex)
+                      (Collectors/toList)))))
+
+  (method ^:public findLVT ^void [this ^VarExprent exprent ^int start]
+    (when (.hasLVT this)
+      (let [lvt (cast
+                  StructLocalVariableTableAttribute$LocalVariable
+                  (.orElse
+                    (.findFirst
+                      (.filter
+                        (.getVariables (.getLocalVariableAttr (.-method this)))
+                        (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable v]
+                          (and (== (.-var (.getVersion v)) (.getIndex exprent))
+                               (== (.getStart v) start)))))
+                    nil))]
+        (when (some? lvt) (.setLVT exprent lvt)))))
+
+  (method ^:public getSlotVariable ^StructLocalVariableTableAttribute$LocalVariable [this ^int index
+                                                                                     ^int visibleOffset]
+    (when-not (not (.hasLVT this))
+      (let [^:mutable original (.getVarOriginalIndex this index)]
+        (when (nil? original)
+          (let [previous (cast VarVersionPair
+                               (.get (.-previousVarIndices this) (Integer/valueOf index)))]
+            (set! original (when (some? previous) (Integer/valueOf (.-var previous))))))
+        (let [^int slot (if (some? original) (.intValue original) index)]
+          (cast StructLocalVariableTableAttribute$LocalVariable
+                (.orElse (.findFirst (.matchingVars
+                                       (.getLocalVariableAttr (.-method this))
+                                       slot
+                                       visibleOffset))
+                         nil))))))
+
+  (method ^:public hasLVT ^boolean [this]
+    (some? (.getLocalVariableAttr (.-method this))))
+
+  (method ^:public getVarVersions ^VarVersionsProcessor [this]
+    (.-varVersions this))
+
+  (method ^:public setVarLVT ^void [this ^VarVersionPair var
+                                    ^StructLocalVariableTableAttribute$LocalVariable lvt]
+    (.put (.-mapVarLVTs this) var lvt))
+
+  (method ^:public getVarLVT ^StructLocalVariableTableAttribute$LocalVariable [this
+                                                                               ^VarVersionPair var]
+    (cast StructLocalVariableTableAttribute$LocalVariable (.get (.-mapVarLVTs this) var))))

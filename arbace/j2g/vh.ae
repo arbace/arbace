@@ -6,14 +6,18 @@
   or long[].class, ByteOrder.X)), and use them only through those fields
   (NEXT.compareAndSet(node, a, b)). j2g reads the initializers into a table of constant handles
   and translates each access mode called on one of these fields into an atomic operation on the
-  field it names (or on the array element), as Go code; java.lang.invoke itself stays outside
-  the world (erased: the initializers' lookups are not run). Fields a handle names get the
+  field it names (or on the array element), as Go code. Fields a handle names get the
   volatile representation (§8.2), so that every access to them, plain or by the handle, is
-  atomic."
+  atomic. Since JB4 (\"As built: JB4\") VarHandle is a class of the world (jrt's own Java over Go's
+  atomics): an access mode called on any other handle is jdk.internal.jrt.VarHandles' call
+  (arbace.j2g.reach/vh-runtime?), a JDK class's constant stores stay dropped (their lookups are
+  nil there), and the fields a program's own class names to a finder by constants anywhere in its
+  code get the volatile representation too (runtime-fields)."
   (:require [arbace.string :as str]
             [arbace.classes.types :as t]
             [arbace.classes.analyze :as a]
             [arbace.j2g.access :as acc]
+            [arbace.j2g.names :as nm]
             [arbace.j2g.reach :as r]))
 
 (def varhandle "java/lang/invoke/VarHandle")
@@ -142,17 +146,45 @@
                     nd))
     @out))
 
+(defn- runtime-fields
+  "JB4 (the user's JBS3 (a)): the instance fields program's own class n names to a finder by constants anywhere in its
+  code (a run-time handle's: Lookup.findVarHandle(C.class, \"f\", T.class) outside a static initializer's constant,
+  MhUtil.findVarHandle, ConstantBootstraps.fieldVarHandle), as [owner fieldname]: they get the volatile representation,
+  so that a handle's atomic access and the class's plain ones agree (an interface-typed field's two words)."
+  [n]
+  (let [st @(:state (a/decl n))
+        codes (concat (:clinit st) (:init st)
+                      (for [[_ ab] (:bodies st) k [:prologue :call :body] :let [x (get ab k)] :when x] x))
+        env (atom {})
+        out (atom #{})]
+    (doseq [nd codes]
+      (r/walk-nodes (fn [x]
+                      (when (#{:let :loop} (:op x))
+                        (doseq [[b init] (:bindings x) :when (and (map? b) (not (:mutable b)))]
+                          (swap! env assoc (:id b) init)))
+                      (when (= :invoke (:op x))
+                        (when-let [spec (handle-spec n x @env)]
+                          (when (= :field (:kind spec))
+                            (swap! out conj [(:class spec) (:name spec)])))))
+                    (if (sequential? nd) {:op :do :statements (vec nd) :ret nil} nd)))
+    @out))
+
 (defn handles
   "The VarHandle constants of every class of the world (run with the world bound): {:handles
-  {[owner fieldname] spec} :fields #{[owner fieldname]}}, the fields handles name."
+  {[owner fieldname] spec} :fields #{[owner fieldname]}}, the fields handles name: the constants', and since JB4 those a
+  program's own class names to a finder by constants (runtime-fields)."
   [class-names]
   (let [hs (into {} (for [n class-names
                           :let [d (a/decl n)]
                           :when (and d (some #(= vh-desc (:desc %)) (:fields d)))
                           e (try (class-handles n) (catch Throwable _ nil))]
-                      e))]
+                      e))
+        rt (into #{} (for [n class-names
+                           :when (and (nm/own-class? n) (a/decl n))
+                           f (try (runtime-fields n) (catch Throwable _ nil))]
+                       f))]
     {:handles hs
-     :fields (set (for [[_ s] hs :when (= :field (:kind s))] [(:class s) (:name s)]))}))
+     :fields (into (set (for [[_ s] hs :when (= :field (:kind s))] [(:class s) (:name s)])) rt)}))
 
 ;; ---------------------------------------------------------------------------------------
 ;; access modes
@@ -160,20 +192,10 @@
 (def fences #{"fullFence" "acquireFence" "releaseFence" "loadLoadFence" "storeStoreFence"})
 
 (defn mode
-  "The operation of access mode `name`: :get :set :cas :cmpxchg :swap :add :or :and :xor, or nil."
+  "The operation of access mode `name`: :get :set :cas :cmpxchg :swap :add :or :and :xor, or nil (reach's
+  vh-mode since JB4)."
   [name]
-  (cond
-    (#{"get" "getVolatile" "getAcquire" "getOpaque"} name) :get
-    (#{"set" "setVolatile" "setRelease" "setOpaque"} name) :set
-    (#{"compareAndSet" "weakCompareAndSet" "weakCompareAndSetPlain" "weakCompareAndSetAcquire"
-       "weakCompareAndSetRelease"} name) :cas
-    (#{"compareAndExchange" "compareAndExchangeAcquire" "compareAndExchangeRelease"} name) :cmpxchg
-    (#{"getAndSet" "getAndSetAcquire" "getAndSetRelease"} name) :swap
-    (#{"getAndAdd" "getAndAddAcquire" "getAndAddRelease"} name) :add
-    (#{"getAndBitwiseOr" "getAndBitwiseOrAcquire" "getAndBitwiseOrRelease"} name) :or
-    (#{"getAndBitwiseAnd" "getAndBitwiseAndAcquire" "getAndBitwiseAndRelease"} name) :and
-    (#{"getAndBitwiseXor" "getAndBitwiseXorAcquire" "getAndBitwiseXorRelease"} name) :xor
-    :else nil))
+  (r/vh-mode name))
 
 (defn fence? [node]
   (and (= :invoke (:op node)) (= :static (:kind node)) (= varhandle (:owner node)) (fences (:name node))))

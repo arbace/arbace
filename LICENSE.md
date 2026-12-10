@@ -1161,6 +1161,22 @@ covers what.
   affiliates, under the GNU General Public License version 2 with the Classpath Exception (text below); the adapters in
   place of the hidden class and the rest of the file, and `test/jrt/scf-diff/`, are Arbace's own, under the Eclipse Public
   License 1.0.
+- java.lang.invoke's VarHandle and the rest of the package (JB4, doc/go/J2G-SPEC.md section 8.5, "As built: JB4"; recorded
+  by the rule of B7): `overlay/jdk/java.base/java/lang/invoke/VarHandle.java` holds jdk26u's text
+  (https://github.com/openjdk/jdk26u at `baf63fb`, `src/java.base/share/classes/java/lang/invoke/VarHandle.java`) of its API
+  (the access modes' declarations, `AccessMode` with its method names and access types, `VarHandleDesc`, the fences'
+  declarations); `ConstantBootstraps.java`, `SwitchPoint.java` and `MethodHandleProxies.java` jdk26u's text of the members,
+  checks and messages of the files of the same names; `MethodHandles.java` since JB4 also jdk26u's checks and messages of
+  `dropArgumentsToMatch`, `tableSwitch` and the loops (`loop`, `whileLoop`, `doWhileLoop`, `countedLoop`, `iteratedLoop` and
+  their checks), and `VarHandleImpl.java` those of the combinators (jdk26u's `java/lang/invoke/VarHandles.java`:
+  `filterValue`, `filterCoordinates`, `insertCoordinates`, `permuteCoordinates`, `collectCoordinates`, `dropCoordinates`,
+  `exceptionTypes`, `adaptForCheckedExceptions`) and `MethodHandles.permuteArgumentChecks`': Copyright (c) Oracle and/or its
+  affiliates, under the GNU General Public License version 2 with the Classpath Exception (text below); the handles'
+  implementation (`VarHandleImpl.java`'s kinds and `Indirect`, `VarHandle.java`'s `accessFrom` and invokers, the loops'
+  adapter), `jdk/internal/jrt/VarHandleMemory.java`, `jdk/internal/jrt/VarHandles.java`, `go/arbace/jrt/varhandle.ae`, j2g's
+  run-time handles (`arbace/j2g/{reach,code,vh}.ae`, `arbace/classes/analyze.ae`'s `vh-runtime-access`) and the test programs
+  `test/java/jls/{VarHandleKinds,VarHandleViews,InvokeExtras,InvokeCombinators}.java` are Arbace's own, under the Eclipse
+  Public License 1.0.
 - java.lang.reflect.Parameter and Runtime.Version.parse (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: JCS280 (a)",
   "As built: JCS304 (b), JCS293"; recorded by the rule of B7): the derived overlay `overlay/jdk/java.base/java/lang/reflect/Parameter.java`
   is jdk26u's file of the same path (https://github.com/openjdk/jdk26u at `baf63fb`, `src/java.base/share/classes/`) with the
@@ -1975,7 +1991,8 @@ covers what.
   below). The testsuite's scripts (https://github.com/WebAssembly/testsuite, the corpus of WA2 on, extracted into `.tmp/`, never
   committed) are under the same licence. The rest is Arbace's own, under the Eclipse Public License 1.0. `test/wasm/go/hello/`
   is Arbace's own; the Go-built corpus's other programs are read in place from `$GOROOT/test` (Go's BSD 3-Clause License).
-- `arbace/asm/` (`arbace.asm.tablegen`, `arbace.asm.amd64.*`: the assembler of the assembly crops, AX2, doc/asm/AMD64.md):
+- `arbace/tablegen.ae` and `arbace/asm/` (`arbace.tablegen`, `arbace/asm/tablegen.ae` until MLS6 (a), shared by the assembly and
+  MLIR crops since; `arbace.asm.amd64.*`: the assembler of the assembly crops, AX2, doc/asm/AMD64.md):
   the TableGen reader and evaluator follows LLVM's `llvm/lib/TableGen/TGLexer.cpp`, `TGParser.cpp`, `Record.cpp` and
   `llvm/docs/TableGen/ProgRef.rst`, the table's generator `llvm/utils/TableGen/AsmMatcherEmitter.cpp` and
   `utils/TableGen/Common/CodeGenInstruction.cpp` (`FlattenAsmStringVariants`) and `CodeGenRegisters.cpp` (`TopoOrderRC`), the matcher
@@ -2051,7 +2068,7 @@ covers what.
   `llvm-project-23.1.5.src.tar.xz`'s `llvm/lib/Target/RISCV/*.td` with `llvm/include/llvm/{Target,CodeGen,IR,TableGen}/*.td` (read by
   Arbace's TableGen, extracted into `.tmp/`, never committed), is a work derived from them, under the Apache License 2.0 with the
   LLVM Exceptions (section "LLVM (clang)" below); the generator reads `Inst` as `llvm/utils/TableGen/CodeEmitterGen.cpp` does, and
-  the additions to `arbace/asm/tablegen.ae` (`let append` and `let prepend`, `!range`'s step, an identifier resolved where it is
+  the additions to `arbace/tablegen.ae` (`let append` and `let prepend`, `!range`'s step, an identifier resolved where it is
   written) follow `llvm/lib/TableGen/TGParser.cpp` and `llvm/docs/TableGen/ProgRef.rst` of the same tarball; no code is copied.
   `test/asm/table_oracle_riscv64.ae` reads llvm-tblgen's own output by hand (the oracle tier), never committed.
 - RV3 (doc/asm/RISCV64-SURVEY.md, "As built: RV3"; RVS9 (a)): `arbace/repr/asm/riscv64/enc.ae` (the matcher, the near-miss report,
@@ -2402,7 +2419,7 @@ covers what.
   lists the YAML's op names. `test/mlir/linalg_yaml_oracle.py` (by hand only) reads the pinned
   `mlir/python/mlir/dialects/linalg/opdsl/ops/core_named_ops.py` and `lang/dsl.py`'s naming rule, and is Arbace's own.
 - `arbace/mlir/ods.ae` (`arbace.mlir.ods`, MLIR's crop, ML2, doc/mlir/ODS.md) and the faithful evaluator of
-  `arbace/asm/tablegen.ae` (`read-td`, `dump-json`): ports of the LLVM Project's TableGen and of MLIR's TableGen library from
+  `arbace/tablegen.ae` (`read-td`, `dump-json`): ports of the LLVM Project's TableGen and of MLIR's TableGen library from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`): `llvm/lib/TableGen/TGLexer.cpp`,
   `TGParser.cpp`, `Record.cpp` (the Inits, their resolution and folding, the records' instantiation) and `JSONBackend.cpp` (the
   `--dump-json` output) by `tablegen.ae`; `mlir/lib/TableGen/Operator.cpp` (`populateOpStructure`: arguments, results, regions,
@@ -3042,7 +3059,9 @@ covers what.
   byte for byte, a reduced derivative of Vineflower (https://github.com/Vineflower/vineflower; its revision inferred as 1.12.0,
   `jvm/alliin/provenance.edn`), itself a descendant of Quiltflower and of JetBrains' Fernflower: under the Apache License 2.0
   with the JetBrains and Vineflower attribution (section "alliin's decompiler (Vineflower, Fernflower): Apache License 2.0"
-  below). Its Java forms, when made (JV5), are under the same. `doc/jvm/alliin/`, `test/jvm/alliin/corpus/`, `repros/` and the
+  below). Its Java forms, `jvm/alliin/java/` and `jvm/alliin/module-info.ae` (repr/java's read of that archive's 281 files by
+  `bin/javad vendor convert`, JV5, 2026-12-09; their provenance `jvm/alliin/forms.edn`), are under the same; `jvm/alliin/program.edn`
+  and `test/jvm/alliin/oracle-jv5.edn` (its outputs' digests on the JVM) are Arbace's. `doc/jvm/alliin/`, `test/jvm/alliin/corpus/`, `repros/` and the
   data of `test/jvm/alliin/` derived from alliin (`ambiguity.edn`, `corpus.edn`, `results.edn`): alliin's text, its
   harness (`alliin-harness-6b82f937.tar.xz`) and its records as of that commit, alliin's own work under its licence, the
   Apache License 2.0 (`doc/jvm/alliin/ALLIIN-LICENSE`, its first half); `doc/jvm/alliin/README.md` is Arbace's. That text also

@@ -13,7 +13,7 @@ Base: branch `riscv-survey-1201` from `mac/next` `ba2910069`. The work was readi
 
 - this repo's doc/asm/AMD64-SURVEY.md (with "As built: AX10"), doc/asm/ARM64-SURVEY.md, doc/asm/SPEC.md, doc/mlir/MLIR-SURVEY.md (the
   model), doc/CROPS-SCORE.md, `test/crops/{crops,independence,scores}.edn`, `test/gate/crops/asm.edn`, `test/asm/corpora.edn`,
-  `arbace/asm/tablegen.ae`, `go/arbace/emu/arm64.ae`, `c/target/abi.edn`;
+  `arbace/tablegen.ae`, `go/arbace/emu/arm64.ae`, `c/target/abi.edn`;
 - the pinned `llvm-project-23.1.5.src.tar.xz` (`test/asm/corpora.edn`'s `:llvmorg-23.1.5`, SHA-256 `fb50b1ea...`), listed whole
   (197,239 entries) and its RISC-V parts extracted into the worktree's `.tmp/rv/` (14 MB): `llvm/lib/Target/RISCV`,
   `llvm/test/MC/RISCV`, `llvm/test/MC/Disassembler/RISCV`, `lld/ELF/Arch/RISCV.cpp`, `lld/test/ELF/riscv*`,
@@ -54,7 +54,7 @@ cannot prove · 9 Independence and the oracle tier · 10 Relations to the rest o
 ## Summary
 
 - **Most of the machinery carries over.** The assembly crops' frame is architecture-neutral: the lexer and GNU's directive language
-  (`arbace.repr.asm.{lex,gnu,full}`), Arbace's TableGen (`arbace.asm.tablegen`, which already reads LLVM's X86 and AArch64 `.td`),
+  (`arbace.repr.asm.{lex,gnu,full}`), Arbace's TableGen (`arbace.tablegen`, which already reads LLVM's X86 and AArch64 `.td`),
   the ELF writer and reader and the static linker (`arbace.asm.{elf,obj,link}`), the emulator's frame (`go/arbace/emu`: address
   space, loader, Linux by name, signals, threads), the judges' readers in `test/reap/main.ae`, the controls and the gate fragment.
   **riscv64 Linux uses the generic system-call table, arm64's** (`asm-generic/unistd.h`), so emu's `Syscall` table and a64i's kernel
@@ -314,7 +314,7 @@ encoder is Go's (as arm64's AR9).
 
 ### 5.1 The table and the encoder
 
-Arbace's TableGen (`arbace.asm.tablegen`, lazy: a record's field evaluated when first read) over `RISCV.td` into
+Arbace's TableGen (`arbace.tablegen`, lazy: a record's field evaluated when first read) over `RISCV.td` into
 `asm/riscv64/table.edn`: each encodable instruction's operands, encoding bits, predicates (extensions), assembly string and
 `DiagnosticString`s; the aliases; the `CompressPat`s; the extensions with versions and descriptions; the CSR names; the profiles.
 `table check` regenerates it byte for byte; `table oracle` compares with llvm-tblgen by hand (§11's memory warning). The vector
@@ -588,7 +588,7 @@ Working days, as the other surveys give them. Each milestone ends with its check
 |---|---|---|---:|
 | **RV0** spec and corpora | doc/asm/SPEC.md's riscv64 sections; `test/asm/corpora.edn`'s RISC-V entries on the existing pins (`:riscv-td`, MC/RISCV, Disassembler/RISCV, lld's riscv tests, musl's riscv64, Go's riscv64 `.s`) | `corpus lists` lists 604 + 17 + 53 + 12 + 50 files | 1-2 |
 | **RV1** read and `:full` | the RISC-V GNU syntax (registers, relocation operators, `.option`, `.attribute`, `.insn`), Plan 9's lexically | **every file of §7.1 printed `:full` byte for byte and read again to equal forms** | 2-3 |
-| **RV2** the table | `arbace.asm.tablegen` over `RISCV.td` (what it lacks for RISC-V's `.td`), `asm/riscv64/table.edn`, `table check`, `table oracle` by hand | the 3,122 encodable records, 415 aliases, 147 compress patterns, 268 extensions equal to llvm-tblgen's | 2-4 |
+| **RV2** the table | `arbace.tablegen` over `RISCV.td` (what it lacks for RISC-V's `.td`), `asm/riscv64/table.edn`, `table check`, `table oracle` by hand | the 3,122 encodable records, 415 aliases, 147 compress patterns, 268 extensions equal to llvm-tblgen's | 2-4 |
 | **RV3** the encoder and acceptance | encoding with compression, the ISA-string state, pseudo expansion (`RISCVMatInt`'s port), branch relaxation, LLVM's messages; Go's syntax through Go's `obj/riscv` forms | **MC/RISCV's standard files: every stated encoding met, every stated error given with its text; `riscv64.s`'s 1,802 encodings, its error files' 1,030** | 4-7 |
 | **RV4** decoder and canonical print | the decoder from the table, the canonical printer with aliases, `-M no-aliases`/`numeric`; riscv64asm as forms, the cross-check; the vendor extensions recorded if the table covers them | **Disassembler/RISCV's 1,565 byte strings; every CHECK text of MC/RISCV's standard files**; rv64i's future decoder equal to riscv64asm's on the corpus | 2-3 |
 | **RV5** objects | relocations, RELAX and ALIGN, label-difference pairs, `.riscv.attributes`, e_flags, mapping symbols; the object verdict | **MC/RISCV's 316 object tests by their CHECK lines over Arbace's objects** (the files that state nothing by their round trip) | 3-6 |
@@ -742,7 +742,7 @@ table).
 `:llvmorg-23.1.5` pin. The target-independent `.td` files come from the `:x86-td` and `:aarch64-td` entries, so `corpus extract`
 extracts everything the table needs. Nothing is fetched (RVS13 (b)).
 
-**TableGen's gaps (`arbace/asm/tablegen.ae`).** Four were found, all closed, all after `TGParser.cpp` and `ProgRef.rst`:
+**TableGen's gaps (`arbace/tablegen.ae`).** Four were found, all closed, all after `TGParser.cpp` and `ProgRef.rst`:
 
 1. `let append` and `let prepend`, in bodies and at top level. The current value is concatenated with the new one by the field's
    type (`!listconcat`, `!strconcat`, `!con`); an unset current value takes the new one alone. `RISCVInstrInfoZb.td`'s
@@ -820,7 +820,7 @@ comes with RV9's fragment.
 
 **Shared files touched.** `bin/repr-asm`: the `--arch` check takes `riscv64`, plus a riscv64 branch in `table` and its header lines.
 `test/asm/corpora.edn`: `:tables`' `:riscv-td`. `Makefile`: three targets on a `.PHONY` line of their own. `LICENSE.md` and
-`doc/ARBACE.md`: one entry each. `arbace/asm/tablegen.ae`.
+`doc/ARBACE.md`: one entry each. `arbace/tablegen.ae`.
 
 ## Appendix A: the scratch
 

@@ -1,0 +1,1434 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/LabelHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.code ExceptionHandler
+                          FullInstructionSequence
+                          Instruction
+                          JumpInstruction
+                          SwitchInstruction)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler.exps ConstExprent
+                                             ExitExprent
+                                             Exprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              CatchStatement
+                                              DoStatement
+                                              DoStatement$Type
+                                              DummyExitStatement
+                                              IfStatement
+                                              RootStatement
+                                              SequenceStatement
+                                              Statement
+                                              Statement$EdgeDirection
+                                              Statement$StatementType
+                                              SwitchStatement
+                                              SynchronizedStatement)
+        '(java.util ArrayList
+                    BitSet
+                    Collection
+                    Collections
+                    HashMap
+                    HashSet
+                    LinkedHashSet
+                    List
+                    Map
+                    Map$Entry
+                    Set
+                    TreeSet)
+        '(java.util.function Function Predicate)
+        '(java.util.stream Stream))
+
+(defclass ^:public ^:final LabelHelper
+  (method ^:public ^:static cleanUpEdges ^void [^RootStatement root]
+    (LabelHelper/resetAllEdges root)
+    (LabelHelper/removeNonImmediateEdges root)
+    (LabelHelper/liftClosures root)
+    (LabelHelper/lowContinueLabels root (^:diamond LinkedHashSet.))
+    (LabelHelper/lowClosures root))
+
+  (method ^:public ^:static identifyLabels ^void [^RootStatement root]
+    (LabelHelper/lowClosures root)
+    (LabelHelper/restoreEmptyCaseBreaks root)
+    (LabelHelper/setExplicitEdges root)
+    (LabelHelper/processStatementLabel root)
+    (LabelHelper/setRetEdgesUnlabeled root)
+    (LabelHelper/liftSequenceLabel root))
+
+  (method ^:private ^:static restoreEmptyCaseBreaks ^void [^Statement stat]
+    (for-each [^Statement st (.getStats stat)] (LabelHelper/restoreEmptyCaseBreaks st))
+    (when-instance [^SwitchStatement swst stat]
+      (when-not (.isPattern swst)
+        (let [^{:tag (List Statement)} cases (.getCaseStatements swst)
+              ^:mutable ^StatEdge model nil]
+          (loop [^int i 0]
+            (when (< i (.size cases))
+              (let [cs (cast Statement (.get cases i))]
+                (arbace.core/cond (not (.isEmpty (.getAllSuccessorEdges cs)))
+                                  (do
+                                    (set! model (cast StatEdge (.get (.getAllSuccessorEdges cs) 0)))
+                                    (recur (unchecked-inc-int i)))
+                                  (and (and (and
+                                              (< (unchecked-add-int i 1) (.size cases))
+                                              (some? model))
+                                            (some? (.getExprents cs)))
+                                       (.isEmpty (.getExprents cs)))
+                                  (let [edge (StatEdge.
+                                               (.getType model)
+                                               cs
+                                               (.getDestination model)
+                                               (.-closure model))]
+                                    (set! (.-labeled edge) false)
+                                    (.addSuccessor cs edge)
+                                    (if (some? (.-closure model))
+                                        (do
+                                          (.addLabeledEdge (.-closure model) edge)
+                                          (set! (.-labeled edge) false)
+                                          (recur (unchecked-inc-int i)))
+                                        (recur (unchecked-inc-int i))))
+                                  :else
+                                  (recur (unchecked-inc-int i))))))))))
+
+  (method ^:private ^:static liftClosures ^void [^Statement stat]
+    (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+      (switch (.getType edge)
+        4
+          (let [dest (.getDestination edge)]
+            (when-not (instance? DummyExitStatement dest)
+              (let [parent (.getParent dest)
+                    ^{:tag (List Statement)} lst (^:diamond ArrayList.)]
+                (arbace.core/cond (instance? SequenceStatement parent)
+                                  (.addAll lst (.getStats parent))
+                                  (instance? SwitchStatement parent)
+                                  (.addAll lst (.getCaseStatements (cast SwitchStatement parent))))
+                (loop [^int i 1]
+                  (if (< i (.size lst))
+                      (if (identical? (.get lst i) dest)
+                          (let [st (cast Statement (.get lst (unchecked-subtract-int i 1)))]
+                            (if (and (not (instance? BasicBlockStatement st))
+                                     (.containsStatement st stat))
+                                (.addLabeledEdge st edge)
+                                (recur (unchecked-inc-int i))))
+                          (recur (unchecked-inc-int i)))
+                      nil)))))
+        8
+          (when-not (identical? (.getDestination edge) (.-closure edge))
+            (.addLabeledEdge (.getDestination edge) edge))))
+    (for-each [^Statement st (.getStats stat)] (LabelHelper/liftClosures st)))
+
+  (method ^:private ^:static removeNonImmediateEdges ^void [^Statement stat]
+    (for-each [^Statement st (.getStats stat)] (LabelHelper/removeNonImmediateEdges st))
+    (when-not (.hasBasicSuccEdge stat)
+      (for-each [^StatEdge edge (.getSuccessorEdges stat 12)] (.removeSuccessor stat edge))))
+
+  (method ^:public ^:static lowContinueLabels ^void [^Statement stat
+                                                     ^{:tag (HashSet StatEdge)} edges]
+    (let [^:mutable ok (not (instance? DoStatement stat))]
+      (when-not ok
+        (let [dostat (cast DoStatement stat)]
+          (set! ok
+                (or (or (identical? (.getLooptype dostat) DoStatement$Type/INFINITE)
+                        (and (identical? (.getLooptype dostat) DoStatement$Type/WHILE)
+                             (nil? (.getConditionExprent dostat))))
+                    (and (identical? (.getLooptype dostat) DoStatement$Type/FOR)
+                         (nil? (.getIncExprent dostat)))))))
+      (when ok (.addAll edges (.getPredecessorEdges stat 8)))
+      (when (and ok (instance? DoStatement stat))
+        (for-each [^StatEdge edge edges]
+          (when (.containsStatementStrict stat (.getSource edge))
+            (.removePredecessor (.getDestination edge) edge)
+            (.changeEdgeNode (.getSource edge) Statement$EdgeDirection/FORWARD edge stat)
+            (.addPredecessor stat edge)
+            (.addLabeledEdge stat edge))))
+      (for-each [^Statement st (.getStats stat)]
+        (if (identical? st (.getFirst stat))
+            (LabelHelper/lowContinueLabels st edges)
+            (LabelHelper/lowContinueLabels st (^:diamond LinkedHashSet.))))))
+
+  (method ^:public ^:static lowClosures ^void [^Statement stat]
+    (for-each [^StatEdge edge (^:diamond ArrayList. (.getLabelEdges stat))]
+      (when (== (.getType edge) 4)
+        (for-each [^Statement st (.getStats stat)]
+          (when (and (.containsStatementStrict st (.getSource edge))
+                     (MergeHelper/isDirectPath st (.getDestination edge)))
+            (when-not (and (and (instance? CatchStatement stat)
+                                (identical? st (.get (.getStats stat) 0)))
+                           (LabelHelper/leavesProtectedRange stat edge))
+              (.addLabeledEdge st edge))))))
+    (for-each [^Statement st (.getStats stat)] (LabelHelper/lowClosures st)))
+
+  (method ^:private ^:static leavesProtectedRange ^boolean [^Statement tryStat ^StatEdge edge]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))
+          dest (LabelHelper/basicHead (.getDestination edge))]
+      (if (or (nil? seq) (nil? dest))
+          false
+          (let [target (.getStartInstruction (.getBlock dest))]
+            (loop [^int i 1]
+              (when (< i (.size (.getStats tryStat)))
+                (let [head (LabelHelper/basicHead (cast Statement (.get (.getStats tryStat) i)))]
+                  (if (some? head)
+                      (let [index (cast Integer
+                                        (.get (.offsetToIndex seq)
+                                              (Integer/valueOf
+                                                (.getStartInstruction (.getBlock head)))))]
+                        (if (and (some? index) (LabelHelper/gapJumpsTo seq index target))
+                            (return true)
+                            (recur (unchecked-inc-int i))))
+                      (recur (unchecked-inc-int i))))))
+            (for-each [^int handler (LabelHelper/coveringHandlers seq tryStat)]
+              (when (LabelHelper/gapJumpsTo seq handler target) (return true)))
+            false))))
+
+  (method ^:private ^:static coveringHandlers ^{:tag (Set Integer)} [^FullInstructionSequence seq
+                                                                     ^Statement tryStat]
+    (let [^{:tag (Set Integer)} handlers (^:diamond LinkedHashSet.)]
+      (if (not (== (.size (.getStats tryStat)) 1))
+          handlers
+          (let [head (LabelHelper/basicHead (.getFirst tryStat))
+                ^Integer body (when (some? head)
+                                (cast Integer
+                                      (.get (.offsetToIndex seq)
+                                            (Integer/valueOf
+                                              (.getStartInstruction (.getBlock head))))))]
+            (if (nil? body)
+                handlers
+                (do
+                  (for-each [^ExceptionHandler range (.getHandlers (.exceptionTable seq))]
+                    (when (and (<= (.from range) body) (< body (.to range)))
+                      (.add handlers (Integer/valueOf (.handler range)))))
+                  handlers))))))
+
+  (method ^:private ^:static basicHead ^BasicBlockStatement [^:mutable ^Statement stat]
+    (while (some? stat)
+      (when-instance [^BasicBlockStatement block stat] (return block))
+      (set! stat (.getFirst stat)))
+    nil)
+
+  (method ^:private ^:static gapJumpsTo ^boolean [^FullInstructionSequence seq ^int handler
+                                                  ^int target]
+    (let [^{:tag (List Integer)} starts (^:diamond ArrayList.)
+          ^{:tag (Map Integer Integer)} ends (^:diamond HashMap.)]
+      (for-each [^ExceptionHandler range (.getHandlers (.exceptionTable seq))]
+        (when (== (.handler range) handler)
+          (.add starts (Integer/valueOf (.from range)))
+          (.put ends (Integer/valueOf (.from range)) (Integer/valueOf (.to range)))))
+      (Collections/sort starts)
+      (loop [^int i 1]
+        (when (< i (.size starts))
+          (let [gap (.intValue
+                      (cast Integer (.get ends (.get starts (unchecked-subtract-int i 1)))))
+                last (unchecked-subtract-int (.intValue (cast Integer (.get starts i))) 1)]
+            (if (and (and (>= gap 0) (<= gap last)) (< last (.length seq)))
+                (if-instance [^JumpInstruction jump (.getInstr seq last)]
+                  (if (== (.-opcode jump) 167)
+                      (let [jumped (.-destination jump)]
+                        (if (and (and (>= jumped 0) (< jumped (.length seq)))
+                                 (== (.-startOffset (.getInstr seq jumped)) target))
+                            (return true)
+                            (recur (unchecked-inc-int i))))
+                      (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))
+                (recur (unchecked-inc-int i))))))
+      false))
+
+  (method ^:private ^:static liftSequenceLabel ^void [^Statement stat]
+    (when (and (some? (.getParent stat)) (instance? IfStatement (.getParent stat)))
+      (let [ifStat (cast IfStatement (.getParent stat))]
+        (when (and (identical? (.getIfstat ifStat) stat) (instance? SequenceStatement stat))
+          (let [^{:tag (Set StatEdge)} edges (^:diamond HashSet.)]
+            (for-each [^StatEdge edge (.getLabelEdges stat)]
+              (when (and (not (.containsStatement stat (.getDestination edge)))
+                         (MergeHelper/isDirectPath ifStat (.getDestination edge)))
+                (.add edges edge)))
+            (when (== (.size edges) (.size (.getLabelEdges stat)))
+              (for-each [^StatEdge edge (^:diamond HashSet. (.getLabelEdges stat))]
+                (.addLabeledEdge ifStat edge)))))))
+    (for-each [^Statement st (.getStats stat)] (LabelHelper/liftSequenceLabel st)))
+
+  (method ^:private ^:static resetAllEdges ^void [^Statement stat]
+    (for-each [^Statement st (.getStats stat)] (LabelHelper/resetAllEdges st))
+    (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+      (set! (.-explicit edge) true)
+      (set! (.-labeled edge) true)))
+
+  (method ^:private ^:static setRetEdgesUnlabeled ^void [^RootStatement root]
+    (let [^Statement exit (.getDummyExit root)]
+      (for-each [^StatEdge edge (.getAllPredecessorEdges exit)]
+        (let [^{:tag (List Exprent)} lst (.getExprents (.getSource edge))]
+          (when (or (== (.getType edge) 32)
+                    (and (and (some? lst) (not (.isEmpty lst)))
+                         (instance? ExitExprent (.get lst (unchecked-subtract-int (.size lst) 1)))))
+            (set! (.-labeled edge) false))))))
+
+  (method ^:private ^:static setExplicitEdges ^{:tag (HashMap Statement (List StatEdge))} [^Statement stat]
+    (let [^:mutable ^{:tag (HashMap Statement (List StatEdge))} mapEdges (^:diamond HashMap.)]
+      (if (some? (.getExprents stat))
+          mapEdges
+          (do
+            (switch (.-type stat)
+              (TRY_CATCH CATCH_ALL)
+                (for-each [^Statement st (.getStats stat)]
+                  (let [^{:tag (HashMap Statement (List StatEdge))} mapEdges1
+                          (LabelHelper/setExplicitEdges st)]
+                    (LabelHelper/processEdgesWithNext st mapEdges1 nil)
+                    (when (and (or (instance? CatchStatement stat) (identical? st (.getFirst stat)))
+                               (some? mapEdges1))
+                      (for-each [^{:tag (Map$Entry Statement (List StatEdge))} entr (.entrySet
+                                                                                      mapEdges1)]
+                        (if (.containsKey mapEdges (.getKey entr))
+                            (.addAll (cast List (.get mapEdges (.getKey entr)))
+                                     (cast Collection (.getValue entr)))
+                            (.put mapEdges
+                                  (cast Statement (.getKey entr))
+                                  (cast List (.getValue entr))))))))
+              DO
+                (do
+                  (set! mapEdges (LabelHelper/setExplicitEdges (.getFirst stat)))
+                  (LabelHelper/processEdgesWithNext (.getFirst stat) mapEdges stat))
+              IF
+                (let [ifstat (cast IfStatement stat)]
+                  (if (nil? (.getIfstat ifstat))
+                      (LabelHelper/processEdgesWithNext (.getFirst ifstat) mapEdges nil)
+                      (do
+                        (set! mapEdges (LabelHelper/setExplicitEdges (.getIfstat ifstat)))
+                        (LabelHelper/processEdgesWithNext (.getIfstat ifstat) mapEdges nil)
+                        (let [^:mutable ^{:tag (HashMap Statement (List StatEdge))} mapEdges1 nil]
+                          (when (some? (.getElsestat ifstat))
+                            (set! mapEdges1 (LabelHelper/setExplicitEdges (.getElsestat ifstat)))
+                            (LabelHelper/processEdgesWithNext (.getElsestat ifstat) mapEdges1 nil))
+                          (when (some? mapEdges1)
+                            (for-each [^{:tag (Map$Entry Statement (List StatEdge))} entr (.entrySet
+                                                                                            mapEdges1)]
+                              (if (.containsKey mapEdges (.getKey entr))
+                                  (.addAll (cast List (.get mapEdges (.getKey entr)))
+                                           (cast Collection (.getValue entr)))
+                                  (.put mapEdges
+                                        (cast Statement (.getKey entr))
+                                        (cast List (.getValue entr))))))))))
+              ROOT
+                (do
+                  (set! mapEdges (LabelHelper/setExplicitEdges (.getFirst stat)))
+                  (LabelHelper/processEdgesWithNext
+                    (.getFirst stat)
+                    mapEdges
+                    (.getDummyExit (cast RootStatement stat))))
+              SEQUENCE
+                (let [^:mutable ^int index 0]
+                  (while (< index (unchecked-subtract-int (.size (.getStats stat)) 1))
+                    (let [st (cast Statement (.get (.getStats stat) index))]
+                      (LabelHelper/processEdgesWithNext
+                        st
+                        (LabelHelper/setExplicitEdges st)
+                        (cast Statement (.get (.getStats stat) (unchecked-add-int index 1)))))
+                    (set! index (unchecked-inc-int index)))
+                  (let [st (cast Statement (.get (.getStats stat) index))]
+                    (set! mapEdges (LabelHelper/setExplicitEdges st))
+                    (LabelHelper/processEdgesWithNext st mapEdges nil)))
+              SWITCH
+                (let [swst (cast SwitchStatement stat)
+                      isPatternSwitch (.isPattern swst)
+                      last (unchecked-subtract-int (.size (.getCaseStatements swst)) 1)]
+                  (loop [^int i 0]
+                    (when (< i last)
+                      (let [stt (cast Statement (.get (.getCaseStatements swst) i))
+                            ^:mutable stnext (cast
+                                               Statement
+                                               (.get
+                                                 (.getCaseStatements swst)
+                                                 (unchecked-add-int i 1)))]
+                        (when (and (and (and (and
+                                               (and
+                                                 (and
+                                                   (== (unchecked-add-int i 1) last)
+                                                   (some? (.getExprents stnext)))
+                                                 (.isEmpty (.getExprents stnext)))
+                                               (.hasAnySuccessor stnext))
+                                             (not isPatternSwitch))
+                                        (not (LabelHelper/hasTrailingBreakJump swst)))
+                                   (not (LabelHelper/lastGroupUnreached swst stnext)))
+                          (set! stnext
+                                (.getDestination
+                                  (cast StatEdge (.get (.getAllSuccessorEdges stnext) 0)))))
+                        (LabelHelper/processEdgesWithNext
+                          stt
+                          (LabelHelper/setExplicitEdges stt)
+                          stnext)
+                        (recur (unchecked-inc-int i)))))
+                  (when (>= last 0)
+                    (let [stlast (cast Statement (.get (.getCaseStatements swst) last))]
+                      (if (and (and (some? (.getExprents stlast)) (.isEmpty (.getExprents stlast)))
+                               (.hasAnySuccessor stlast))
+                          (let [edge (cast StatEdge (.get (.getAllSuccessorEdges stlast) 0))]
+                            (.put mapEdges
+                                  (.getDestination edge)
+                                  (^:diamond ArrayList. (Collections/singletonList edge))))
+                          (do
+                            (set! mapEdges (LabelHelper/setExplicitEdges stlast))
+                            (LabelHelper/processEdgesWithNext stlast mapEdges nil))))))
+              SYNCHRONIZED
+                (let [synstat (cast SynchronizedStatement stat)]
+                  (LabelHelper/processEdgesWithNext
+                    (.getFirst synstat)
+                    (LabelHelper/setExplicitEdges (.getFirst stat))
+                    (.getBody synstat))
+                  (set! mapEdges (LabelHelper/setExplicitEdges (.getBody synstat)))
+                  (LabelHelper/processEdgesWithNext (.getBody synstat) mapEdges nil)))
+            mapEdges))))
+
+  (method ^:private ^:static processEdgesWithNext ^void [^Statement stat
+                                                         ^{:tag (HashMap Statement (List StatEdge))} mapEdges
+                                                         ^:mutable ^Statement next]
+    (let [^:mutable ^StatEdge statedge nil]
+      (when (.hasAnySuccessor stat)
+        (set! statedge (.getFirstSuccessor stat))
+        (if (identical? (.getDestination statedge) next)
+            (do (set! (.-explicit statedge) false) (set! statedge nil))
+            (set! next (.getDestination statedge))))
+      (when (and (instance? DoStatement stat)
+                 (identical? (.getLooptype (cast DoStatement stat)) DoStatement$Type/INFINITE))
+        (set! next nil))
+      (when (and (instance? SwitchStatement stat) (.isPhantom (cast SwitchStatement stat)))
+        (for-each [^StatEdge edge (.getLabelEdges stat)]
+          (set! (.-explicit edge) false)
+          (set! (.-labeled edge) false)))
+      (if (nil? next)
+          (when (== (.size mapEdges) 1)
+            (let [^{:tag (List StatEdge)} lstEdges (cast
+                                                     List
+                                                     (.next (.iterator (.values mapEdges))))]
+              (when (and
+                      (> (.size lstEdges) 1)
+                      (not (instance? DummyExitStatement (.next (.iterator (.keySet mapEdges))))))
+                (let [edge_example (cast StatEdge (.get lstEdges 0))
+                      ^:mutable closure (.getParent stat)]
+                  (when-not (.containsStatementStrict closure (.-closure edge_example))
+                    (set! closure (.-closure edge_example)))
+                  (let [newedge (StatEdge. (.getType edge_example)
+                                           stat
+                                           (.getDestination edge_example)
+                                           closure)]
+                    (.addSuccessor stat newedge)
+                    (for-each [^StatEdge edge lstEdges] (set! (.-explicit edge) false))
+                    (.put mapEdges
+                          (.getDestination newedge)
+                          (^:diamond ArrayList. (Collections/singletonList newedge))))))))
+          (let [^:mutable implfound false]
+            (for-each [^{:tag (Map$Entry Statement (List StatEdge))} entr (.entrySet mapEdges)]
+              (when (identical? (.getKey entr) next)
+                (for-each [^StatEdge edge (cast List (.getValue entr))]
+                  (when (and (or (not (instance? DoStatement stat))
+                                 (not (identical? (.-closure edge) stat)))
+                             (or (or (not (instance? DoStatement (.-closure edge)))
+                                     (not (instance? IfStatement stat)))
+                                 (not (instance? DummyExitStatement (.getDestination edge)))))
+                    (set! (.-explicit edge) false)))
+                (set! implfound true)
+                (break)))
+            (when (and (not (.hasAnySuccessor stat)) (not implfound))
+              (let [^:mutable ^{:tag (List StatEdge)} lstEdges nil]
+                (for-each [^{:tag (Map$Entry Statement (List StatEdge))} entr (.entrySet mapEdges)]
+                  (when (and (not (instance? DummyExitStatement (.getKey entr)))
+                             (or (nil? lstEdges)
+                                 (> (.size (cast List (.getValue entr))) (.size lstEdges))))
+                    (set! lstEdges (cast List (.getValue entr)))))
+                (when (and (some? lstEdges)
+                           (or (> (.size lstEdges) 1)
+                               (and (instance? SwitchStatement stat)
+                                    (not (instance? DoStatement (.getParent stat))))))
+                  (let [edge_example (cast StatEdge (.get lstEdges 0))
+                        ^:mutable closure (.getParent stat)]
+                    (when-not (.containsStatementStrict closure (.-closure edge_example))
+                      (set! closure (.-closure edge_example)))
+                    (let [newedge (StatEdge. (.getType edge_example)
+                                             stat
+                                             (.getDestination edge_example)
+                                             closure)]
+                      (.addSuccessor stat newedge)
+                      (for-each [^StatEdge edge lstEdges] (set! (.-explicit edge) false)))))))
+            (.clear mapEdges)))
+      (when (some? statedge)
+        (.put mapEdges
+              (.getDestination statedge)
+              (^:diamond ArrayList. (Collections/singletonList statedge))))))
+
+  (method ^:private ^:static indexAfterOffset ^Integer [^FullInstructionSequence seq ^int offset]
+    (let [^:mutable ^Integer found nil]
+      (for-each [^{:tag (Map$Entry Integer Integer)} entry (.entrySet (.offsetToIndex seq))]
+        (when (and (> (.intValue (cast Integer (.getKey entry))) offset)
+                   (or (nil? found) (< (.intValue (cast Integer (.getKey entry))) found)))
+          (set! found (cast Integer (.getKey entry)))))
+      (when (some? found) (cast Integer (.get (.offsetToIndex seq) found)))))
+
+  (method ^:private ^:static defaultLandsOn ^boolean [^SwitchStatement swst ^int index]
+    (if-instance [^BasicBlockStatement head (.getFirst swst)]
+      (if-instance [^SwitchInstruction sw (.getLastInstruction (.getBlock head))]
+        (== (.getDefaultDestination sw) index)
+        false)
+      false))
+
+  (method ^:private ^:static hasTrailingBreakJump ^boolean [^SwitchStatement swst]
+    (let [root (.getTopParent swst)]
+      (if (or (nil? root) (< (.size (.getCaseStatements swst)) 2))
+          false
+          (let [seq (.getInstructionSequence (.-mt root))]
+            (if (nil? seq)
+                false
+                (let [range (.getStartEndRange
+                              (cast Statement
+                                    (.get (.getCaseStatements swst)
+                                          (unchecked-subtract-int
+                                            (.size (.getCaseStatements swst))
+                                            2))))]
+                  (if (< (.-end range) 0)
+                      false
+                      (let [^:mutable index (cast
+                                              Integer
+                                              (.get
+                                                (.offsetToIndex seq)
+                                                (Integer/valueOf (.-end range))))]
+                        (when (nil? index)
+                          (set! index (LabelHelper/indexAfterOffset seq (.-end range))))
+                        (if (nil? index)
+                            false
+                            (let [instr (.getInstr seq index)]
+                              (if-instance [^JumpInstruction jump instr]
+                                (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+                                    (arbace.core/cond
+                                      (== (.-destination jump) (unchecked-add-int index 1))
+                                      (do (.setTrailingGotoToNext swst true) true)
+                                      (and (== (.-destination jump) (unchecked-add-int index 2))
+                                           (< (unchecked-add-int index 1) (.length seq)))
+                                      (if-instance [^JumpInstruction pinned (.getInstr
+                                                                              seq
+                                                                              (unchecked-add-int
+                                                                                index
+                                                                                1))]
+                                        (if (or (==
+                                                  (.-opcode
+                                                    (.getInstr seq (unchecked-add-int index 1)))
+                                                  167)
+                                                (==
+                                                  (.-opcode
+                                                    (.getInstr seq (unchecked-add-int index 1)))
+                                                  200))
+                                            (if (==
+                                                  (.-destination pinned)
+                                                  (unchecked-add-int index 2))
+                                                (do (.setTrailingGotoToNext swst true) true)
+                                                (and
+                                                  (and
+                                                    (>
+                                                      (.-startOffset
+                                                        (.getInstr seq (.-destination jump)))
+                                                      (.-end (.getStartEndRange swst)))
+                                                    (not
+                                                      (LabelHelper/leavesMethod
+                                                        seq
+                                                        (unchecked-subtract-int index 1))))
+                                                  (not (LabelHelper/defaultLandsOn swst index))))
+                                            (and
+                                              (and
+                                                (>
+                                                  (.-startOffset
+                                                    (.getInstr seq (.-destination jump)))
+                                                  (.-end (.getStartEndRange swst)))
+                                                (not
+                                                  (LabelHelper/leavesMethod
+                                                    seq
+                                                    (unchecked-subtract-int index 1))))
+                                              (not (LabelHelper/defaultLandsOn swst index))))
+                                        (and (and
+                                               (>
+                                                 (.-startOffset
+                                                   (.getInstr seq (.-destination jump)))
+                                                 (.-end (.getStartEndRange swst)))
+                                               (not
+                                                 (LabelHelper/leavesMethod
+                                                   seq
+                                                   (unchecked-subtract-int index 1))))
+                                             (not (LabelHelper/defaultLandsOn swst index))))
+                                      :else
+                                      (and (and (>
+                                                  (.-startOffset
+                                                    (.getInstr seq (.-destination jump)))
+                                                  (.-end (.getStartEndRange swst)))
+                                                (not
+                                                  (LabelHelper/leavesMethod
+                                                    seq
+                                                    (unchecked-subtract-int index 1))))
+                                           (not (LabelHelper/defaultLandsOn swst index))))
+                                    false)
+                                false)))))))))))
+
+  (method ^:private ^:static lastGroupUnreached ^boolean [^SwitchStatement swst ^Statement stlast]
+    (let [root (.getTopParent swst)]
+      (if (nil? root)
+          false
+          (let [seq (.getInstructionSequence (.-mt root))]
+            (if (nil? seq)
+                false
+                (let [last (unchecked-subtract-int (.size (.getCaseStatements swst)) 1)
+                      ^{:tag (List StatEdge)} edges (cast List (.get (.getCaseEdges swst) last))]
+                  (if (or (or (nil? (.getDefaultEdge swst)) (not (== (.size edges) 1)))
+                          (not (identical? (.get edges 0) (.getDefaultEdge swst))))
+                      false
+                      (if-instance [^BasicBlockStatement block (.getFirst swst)]
+                        (if-instance [^SwitchInstruction sw (.getLastInstruction (.getBlock block))]
+                          (let [index (.getDefaultDestination sw)]
+                            (if (or (< index 0) (>= index (.length seq)))
+                                false
+                                (let [opcode (.-opcode (.getInstr seq index))]
+                                  (arbace.core/cond
+                                    (and (not (== opcode 167)) (not (== opcode 200)))
+                                    false
+                                    (or (== index 0)
+                                        (LabelHelper/fallsInto
+                                          (.-opcode
+                                            (.getInstr seq (unchecked-subtract-int index 1)))))
+                                    false
+                                    :else
+                                    (do
+                                      (loop [^int i 0]
+                                        (when (< i (.length seq))
+                                          (if-instance [^JumpInstruction jump (.getInstr seq i)]
+                                            (if (== (.-destination jump) index)
+                                                (return false)
+                                                (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i)))))
+                                      true)))))
+                          false)
+                        false))))))))
+
+  (method ^:private ^:static fallsInto ^boolean [^int opcode]
+    (and (and (and (and (and (and (not (== opcode 167)) (not (== opcode 200)))
+                             (not (== opcode 169)))
+                        (not (== opcode 170)))
+                   (not (== opcode 171)))
+              (not (== opcode 191)))
+         (or (< opcode 172) (> opcode 177))))
+
+  (method ^:private ^:static hasLastGroupBreak ^boolean [^SwitchStatement swst]
+    (let [root (.getTopParent swst)]
+      (if (or (or (or (nil? root) (< (.size (.getCaseStatements swst)) 2)) (.isPattern swst))
+              (.isPhantom swst))
+          false
+          (let [seq (.getInstructionSequence (.-mt root))]
+            (if (nil? seq)
+                false
+                (let [range (.getStartEndRange
+                              (cast Statement
+                                    (.get (.getCaseStatements swst)
+                                          (unchecked-subtract-int
+                                            (.size (.getCaseStatements swst))
+                                            1))))]
+                  (if (< (.-end range) 0)
+                      false
+                      (let [^:mutable index (cast
+                                              Integer
+                                              (.get
+                                                (.offsetToIndex seq)
+                                                (Integer/valueOf (.-end range))))]
+                        (when (nil? index)
+                          (set! index (LabelHelper/indexAfterOffset seq (.-end range))))
+                        (if (or (nil? index) (>= (unchecked-add-int index 1) (.length seq)))
+                            false
+                            (let [instr (.getInstr seq index)]
+                              (if-instance [^JumpInstruction jump instr]
+                                (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+                                    (== (.-destination jump) (unchecked-add-int index 1))
+                                    false)
+                                false)))))))))))
+
+  (method ^:private ^:static leavesMethod ^boolean [^FullInstructionSequence seq ^int index]
+    (if (< index 0)
+        false
+        (let [opcode (.-opcode (.getInstr seq index))]
+          (or (and (>= opcode 172) (<= opcode 177)) (== opcode 191)))))
+
+  (method ^:public ^:static hideDefaultSwitchEdges ^boolean [^Statement stat]
+    (let [^:mutable res false]
+      (when-instance [^SwitchStatement swst stat]
+        (.setTrailingBreakJump swst (LabelHelper/hasTrailingBreakJump swst))
+        (.setLastGroupBreak swst (LabelHelper/hasLastGroupBreak swst))
+        (LabelHelper/markJumpingCases swst)
+        (let [last (unchecked-subtract-int (.size (.getCaseStatements swst)) 1)]
+          (when (>= last 0)
+            (let [stlast (cast Statement (.get (.getCaseStatements swst) last))
+                  needsExhaustive (.isPresent (.findAny
+                                                (.filter
+                                                  (.map
+                                                    (.filter
+                                                      (.flatMap
+                                                        (.stream (.getCaseValues swst))
+                                                        (method-ref
+                                                          Function
+                                                          ^Stream [List]
+                                                          Collection/.stream))
+                                                      (lambda Predicate ^boolean [^Exprent exp]
+                                                        (instance? FunctionExprent exp)))
+                                                    (lambda Function ^FunctionExprent [^Exprent exp]
+                                                      (cast FunctionExprent exp)))
+                                                  (lambda Predicate ^boolean [^FunctionExprent exp]
+                                                    (identical?
+                                                      (.getFuncType exp)
+                                                      FunctionExprent$FunctionType/INSTANCEOF)))))]
+              (when (and (and (and (some? (.getExprents stlast)) (.isEmpty (.getExprents stlast)))
+                              (not needsExhaustive))
+                         (not (LabelHelper/hasTrailingBreakJump swst)))
+                (let [^{:tag (List StatEdge)} edges (.getAllSuccessorEdges stlast)]
+                  (when (or (or (.isEmpty edges) (not (.-explicit (cast StatEdge (.get edges 0)))))
+                            (LabelHelper/fallsOutOfClosure swst (cast StatEdge (.get edges 0))))
+                    (let [^{:tag (List StatEdge)} lstEdges (cast
+                                                             List
+                                                             (.get (.getCaseEdges swst) last))]
+                      (.remove lstEdges (.getDefaultEdge swst))
+                      (when (.isEmpty lstEdges)
+                        (.remove (.getCaseStatements swst) last)
+                        (.remove (.getCaseEdges swst) last))
+                      (set! res true)))))))
+          (set! res (let [a-1 res b-2 (LabelHelper/dropMisplacedDefault swst)] (or a-1 b-2)))))
+      (for-each [^Statement st (.getStats stat)]
+        (set! res (let [a-3 res b-4 (LabelHelper/hideDefaultSwitchEdges st)] (or a-3 b-4))))
+      res))
+
+  (method ^:private ^:static dropMisplacedDefault ^boolean [^SwitchStatement swst]
+    (let [defaultEdge (.getDefaultEdge swst)
+          sw (LabelHelper/switchInstruction swst)]
+      (if (or (or (or (nil? defaultEdge) (nil? sw)) (.isPattern swst)) (.isPhantom swst))
+          false
+          (do
+            (loop [^int i 0]
+              (when (< i (.size (.getCaseEdges swst)))
+                (let [^{:tag (List StatEdge)} edges (cast List (.get (.getCaseEdges swst) i))]
+                  (if (and (>= (.size edges) 2) (.contains edges defaultEdge))
+                      (let [target (LabelHelper/caseDestination
+                                     sw
+                                     (cast List (.get (.getCaseValues swst) i)))]
+                        (if (if (< target 0)
+                                (LabelHelper/defaultAmongCases sw)
+                                (== target (.getDefaultDestination sw)))
+                            (return false)
+                            (do (.remove edges defaultEdge) (return true))))
+                      (recur (unchecked-inc-int i))))))
+            false))))
+
+  (method ^:private ^:static markJumpingCases ^void [^SwitchStatement swst]
+    (let [root (.getTopParent swst)
+          sw (LabelHelper/switchInstruction swst)]
+      (when-not (or (or (or (or (nil? root) (nil? sw)) (< (.size (.getCaseStatements swst)) 2))
+                        (.isPattern swst))
+                    (.isPhantom swst))
+        (let [seq (.getInstructionSequence (.-mt root))]
+          (when (some? seq)
+            (loop [^int i 0]
+              (when (< i (.size (.getCaseStatements swst)))
+                (let [stat (cast Statement (.get (.getCaseStatements swst) i))]
+                  (if (and (some? (.getExprents stat)) (.isEmpty (.getExprents stat)))
+                      (let [^:mutable target (LabelHelper/caseDestination
+                                               sw
+                                               (cast List (.get (.getCaseValues swst) i)))]
+                        (when (and (< target 0)
+                                   (.contains (cast List (.get (.getCaseEdges swst) i))
+                                              (.getDefaultEdge swst)))
+                          (set! target (.getDefaultDestination sw)))
+                        (if (and (>= target 0) (< target (.length seq)))
+                            (let [instr (.getInstr seq target)]
+                              (if-instance [^JumpInstruction jump instr]
+                                (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+                                    (arbace.core/cond
+                                      (== (.-destination jump) (unchecked-add-int target 1))
+                                      (do
+                                        (.markJumpingCase swst stat)
+                                        (recur (unchecked-inc-int i)))
+                                      (LabelHelper/nothingFallsInto seq target)
+                                      (let [above (LabelHelper/groupBefore swst sw i target)]
+                                        (if (some? above)
+                                            (do
+                                              (.markJumpingCase swst above)
+                                              (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i))))
+                                      :else
+                                      (recur (unchecked-inc-int i)))
+                                    (recur (unchecked-inc-int i)))
+                                (recur (unchecked-inc-int i))))
+                            (recur (unchecked-inc-int i))))
+                      (recur (unchecked-inc-int i)))))))))))
+
+  (method ^:private ^:static groupBefore ^Statement [^SwitchStatement swst ^SwitchInstruction sw
+                                                     ^int index ^int target]
+    (let [^:mutable ^Statement above nil
+          ^:mutable ^int best -1]
+      (loop [^int i 0]
+        (if (< i (.size (.getCaseStatements swst)))
+            (if (not (== i index))
+                (let [^:mutable start (LabelHelper/caseDestination
+                                        sw
+                                        (cast List (.get (.getCaseValues swst) i)))]
+                  (when (and (< start 0)
+                             (.contains (cast List (.get (.getCaseEdges swst) i))
+                                        (.getDefaultEdge swst)))
+                    (set! start (.getDefaultDestination sw)))
+                  (if (and (and (>= start 0) (< start target)) (> start best))
+                      (do
+                        (set! best start)
+                        (set! above (cast Statement (.get (.getCaseStatements swst) i)))
+                        (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i))))
+                (recur (unchecked-inc-int i)))
+            nil))
+      (when (and (> index 0)
+                 (identical? above
+                             (.get (.getCaseStatements swst) (unchecked-subtract-int index 1))))
+        above)))
+
+  (method ^:private ^:static nothingFallsInto ^boolean [^FullInstructionSequence seq ^int index]
+    (if (<= index 0)
+        false
+        (let [opcode (.-opcode (.getInstr seq (unchecked-subtract-int index 1)))]
+          (or (or (or (== opcode 167) (== opcode 200)) (== opcode 191))
+              (and (>= opcode 172) (<= opcode 177))))))
+
+  (method ^:private ^:static switchInstruction ^SwitchInstruction [^SwitchStatement swst]
+    (when-instance [^BasicBlockStatement block (.getFirst swst)]
+      (when-instance [^SwitchInstruction sw (.getLastInstruction (.getBlock block))] sw)))
+
+  (method ^:private ^:static caseDestination ^int [^SwitchInstruction sw
+                                                   ^{:tag (List Exprent)} values]
+    (let [keys (.getValues sw)
+          destinations (.getDestinations sw)]
+      (for-each [^Exprent value values]
+        (when-instance [^ConstExprent constant value]
+          (when-instance [^Integer number (.getValue constant)]
+            (loop [^int i 0]
+              (if (and (< i (alength keys)) (< i (alength destinations)))
+                  (if (== (aget keys i) number)
+                      (return (aget destinations i))
+                      (recur (unchecked-inc-int i)))
+                  nil)))))
+      -1))
+
+  (method ^:private ^:static defaultAmongCases ^boolean [^SwitchInstruction sw]
+    (for-each [^int destination (.getDestinations sw)]
+      (when (== destination (.getDefaultDestination sw)) (return true)))
+    false)
+
+  (method ^:private ^:static processStatementLabel ^LabelSets [^Statement stat]
+    (let [sets (LabelSets.)]
+      (when (nil? (.getExprents stat))
+        (for-each [^Statement st (.getStats stat)]
+          (let [nested (LabelHelper/processStatementLabel st)]
+            (.addAll (.-breaks sets) (.-breaks nested))
+            (.addAll (.-continues sets) (.-continues nested))))
+        (let [shieldType (or (instance? DoStatement stat) (instance? SwitchStatement stat))]
+          (when shieldType
+            (for-each [^StatEdge edge (.getLabelEdges stat)]
+              (when (and (.-explicit edge)
+                         (or (and (== (.getType edge) 4)
+                                  (.contains (.-breaks sets) (.getSource edge)))
+                             (and (== (.getType edge) 8)
+                                  (.contains (.-continues sets) (.getSource edge)))))
+                (set! (.-labeled edge) false))))
+          (switch (.-type stat)
+            DO (do (.clear (.-continues sets)) (.clear (.-breaks sets)))
+            SWITCH (.clear (.-breaks sets)))))
+      (.add (.-breaks sets) stat)
+      (.add (.-continues sets) stat)
+      sets))
+
+  (method ^:public ^:static replaceContinueWithBreak ^boolean [^RootStatement root]
+    (LabelHelper/replaceContinueWithBreak root
+                                          ^FullInstructionSequence (when (some? (.-mt root))
+                                                                     (.getInstructionSequence
+                                                                       (.-mt root)))))
+
+  (method ^:private ^:static replaceContinueWithBreak ^boolean [^Statement stat
+                                                                ^FullInstructionSequence seq]
+    (let [^:mutable res false]
+      (when (instance? DoStatement stat)
+        (let [^{:tag (Set StatEdge)} seenEdges (^:diamond HashSet.)
+              ^:mutable ^boolean changed false]
+          (loop []
+            (set! changed false)
+            (for-each [^StatEdge edge (.getPredecessorEdges stat 8)]
+              (when (and (and (not (.contains seenEdges edge)) (.-explicit edge))
+                         (not (LabelHelper/jumpsToLoopHead
+                                seq
+                                (.getSource edge)
+                                (.getDestination edge))))
+                (let [minclosure (LabelHelper/getMinContinueClosure edge)
+                      needsLabel (InlineSingleBlockHelper/isBreakEdgeLabeled
+                                   (.getSource edge)
+                                   minclosure)]
+                  (when (and (not (identical? minclosure (.-closure edge)))
+                             (or (not needsLabel)
+                                 (LabelHelper/leavesClosure seq (.getSource edge) minclosure)))
+                    (.changeEdgeType (.getSource edge) Statement$EdgeDirection/FORWARD edge 4)
+                    (set! (.-labeled edge) needsLabel)
+                    (.addLabeledEdge minclosure edge)
+                    (.add seenEdges edge)
+                    (set! res true)
+                    (set! changed true))
+                  (let [enclosing (LabelHelper/findMaxJump
+                                    (LabelHelper/getEnclosingShieldType (.getSource edge)))]
+                    (when (and (and (and (instance? DoStatement enclosing)
+                                         (not (.isEmpty (.getSuccessorEdges enclosing 4))))
+                                    (identical? (LabelHelper/getEnclosingShieldType
+                                                  (.getParent enclosing))
+                                                minclosure))
+                               (LabelHelper/leavesTo enclosing (.getDestination edge)))
+                      (.changeEdgeType (.getSource edge) Statement$EdgeDirection/FORWARD edge 4)
+                      (set! (.-labeled edge) false)
+                      (set! (.-phantomContinue edge) true)
+                      (.addLabeledEdge enclosing edge)
+                      (.add seenEdges edge)
+                      (set! res true)
+                      (set! changed true))))))
+            (when changed (recur)))))
+      (for-each [^Statement st (.getStats stat)]
+        (set! res (let [a-5 res b-6 (LabelHelper/replaceContinueWithBreak st seq)] (or a-5 b-6))))
+      res))
+
+  (method ^:private ^:static leavesClosure ^boolean [^FullInstructionSequence seq ^Statement source
+                                                     ^Statement closure]
+    (if (nil? seq)
+        false
+        (arbace.core/cond (instance? DoStatement closure)
+                          (LabelHelper/leavesLoop seq source closure)
+                          (not (instance? SwitchStatement closure))
+                          false
+                          :else
+                          (let [range (BitSet.)]
+                            (.getOffset closure range)
+                            (let [target (LabelHelper/trailingJumpTarget seq source)]
+                              (and (and (not (.isEmpty range)) (some? target))
+                                   (== target (.length range))))))))
+
+  (method ^:private ^:static leavesLoop ^boolean [^FullInstructionSequence seq ^Statement source
+                                                  ^Statement closure]
+    (let [range (BitSet.)]
+      (.getOffset closure range)
+      (let [target (LabelHelper/trailingJumpTarget seq source)]
+        (if (or (.isEmpty range) (nil? target))
+            false
+            (let [^:mutable index (cast Integer
+                                        (.get (.offsetToIndex seq)
+                                              (Integer/valueOf (.length range))))]
+              (while (and (and (some? index) (< (unchecked-add-int index 1) (.length seq)))
+                          (LabelHelper/backInto seq index (.nextSetBit range 0) (.length range)))
+                (set! index (Integer/valueOf (unchecked-add-int index 1))))
+              (and (and (some? index) (< index (.length seq)))
+                   (== (.-startOffset (.getInstr seq index)) target)))))))
+
+  (method ^:private ^:static backInto ^boolean [^FullInstructionSequence seq ^int index ^int first
+                                                ^int end]
+    (let [instr (.getInstr seq index)]
+      (if-instance [^JumpInstruction jump instr]
+        (if (and (not (== (.-opcode instr) 167)) (not (== (.-opcode instr) 200)))
+            false
+            (arbace.core/cond (< (.-destination jump) 0)
+                              false
+                              (>= (.-destination jump) (.length seq))
+                              false
+                              :else
+                              (let [at (.-startOffset (.getInstr seq (.-destination jump)))]
+                                (and (>= at first) (< at end)))))
+        false)))
+
+  (method ^:private ^:static trailingJumpTarget ^Integer [^FullInstructionSequence seq
+                                                          ^Statement source]
+    (let [offsets (BitSet.)]
+      (.getOffset source offsets)
+      (when-not (.isEmpty offsets)
+        (let [^:mutable ^int from -1]
+          (loop [^int offset (unchecked-subtract-int (.length offsets) 1)]
+            (when (and (< from 0) (>= offset 0))
+              (let [index (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset)))]
+                (set! from (if (nil? index) -1 (.intValue index)))
+                (recur (unchecked-dec-int offset)))))
+          (when-not (< from 0)
+            (loop [^int i from]
+              (when (and (< i (.length seq)) (<= i (unchecked-add-int from 4)))
+                (let [instr (.getInstr seq i)]
+                  (if-instance [^JumpInstruction jump instr]
+                    (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+                        (return (Integer/valueOf
+                                  (.-startOffset (.getInstr seq (.-destination jump)))))
+                        (recur (unchecked-inc-int i)))
+                    (recur (unchecked-inc-int i))))))
+            nil)))))
+
+  (method ^:private ^:static jumpsToLoopHead ^boolean [^FullInstructionSequence seq
+                                                       ^Statement source ^Statement loop]
+    (if (or (nil? seq) (not (instance? DoStatement loop)))
+        false
+        (let [range (BitSet.)]
+          (.getOffset loop range)
+          (if (.isEmpty range)
+              false
+              (let [head (IfHelper/loopHead seq range)]
+                (when-instance [^IfStatement branch source]
+                  (when (some? (.getIfstat branch))
+                    (when (nil? (.getElsestat branch))
+                      (when (LabelHelper/conditionJumpsToHead seq branch head) (return true)))))
+                (let [offsets (BitSet.)]
+                  (.getOffset source offsets)
+                  (when (.isEmpty offsets)
+                    (when-instance [^IfStatement branch (.getParent source)]
+                      (when (identical? (.getFirst branch) source)
+                        (when (nil? (.getIfstat branch)) (.getOffset branch offsets)))))
+                  (if (.isEmpty offsets)
+                      (LabelHelper/emptyCaseJumpsToHead seq source head)
+                      (let [^:mutable ^int from -1]
+                        (arbace.core/loop [^int offset (unchecked-subtract-int (.length offsets) 1)]
+                                          (when (and (< from 0) (>= offset 0))
+                                            (let [index (cast
+                                                          Integer
+                                                          (.get
+                                                            (.offsetToIndex seq)
+                                                            (Integer/valueOf offset)))]
+                                              (set! from (if (nil? index) -1 (.intValue index)))
+                                              (recur (unchecked-dec-int offset)))))
+                        (if (< from 0)
+                            false
+                            (do
+                              (arbace.core/loop [^int i from]
+                                                (when (and
+                                                        (< i (.length seq))
+                                                        (<= i (unchecked-add-int from 4)))
+                                                  (let [instr (.getInstr seq i)]
+                                                    (if-instance [^JumpInstruction jump instr]
+                                                      (if (or
+                                                            (== (.-opcode instr) 167)
+                                                            (== (.-opcode instr) 200))
+                                                          (return
+                                                            (and
+                                                              (==
+                                                                (.-startOffset
+                                                                  (.getInstr
+                                                                    seq
+                                                                    (.-destination jump)))
+                                                                head)
+                                                              (not (LabelHelper/jumpedTo seq i))))
+                                                          (recur (unchecked-inc-int i)))
+                                                      (recur (unchecked-inc-int i))))))
+                              false))))))))))
+
+  (method ^:private ^:static conditionJumpsToHead ^boolean [^FullInstructionSequence seq
+                                                            ^IfStatement branch ^int head]
+    (if (nil? (.getHeadexprent branch))
+        false
+        (let [bytecode (.-bytecode (.getHeadexprent branch))]
+          (if (or (nil? bytecode) (.isEmpty bytecode))
+              false
+              (let [^:mutable ^Integer index nil]
+                (loop [^int offset (unchecked-subtract-int (.length bytecode) 1)]
+                  (when (and (>= offset 0) (nil? index))
+                    (set! index (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset))))
+                    (recur (.previousSetBit bytecode (unchecked-subtract-int offset 1)))))
+                (if (nil? index)
+                    false
+                    (let [instr (.getInstr seq index)]
+                      (if-instance [^JumpInstruction jump instr]
+                        (if (== (.-group instr) 2)
+                            (== (.-startOffset (.getInstr seq (.-destination jump))) head)
+                            false)
+                        false))))))))
+
+  (method ^:private ^:static jumpedTo ^boolean [^FullInstructionSequence seq ^int index]
+    (loop [^int i 0]
+      (if (< i (.length seq))
+          (if (not (== i index))
+              (if-instance [^JumpInstruction jump (.getInstr seq i)]
+                (if (== (.-destination jump) index) (return true) (recur (unchecked-inc-int i)))
+                (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i)))
+          nil))
+    false)
+
+  (method ^:private ^:static emptyCaseJumpsToHead ^boolean [^FullInstructionSequence seq
+                                                            ^Statement source ^int head]
+    (let [^:mutable group source]
+      (while (and (some? group) (not (instance? SwitchStatement (.getParent group))))
+        (set! group (.getParent group)))
+      (if (some? group)
+          (if-instance [^SwitchStatement swst (.getParent group)]
+            (if-instance [^BasicBlockStatement block (.getFirst swst)]
+              (if-instance [^SwitchInstruction selector (.getLastInstruction (.getBlock block))]
+                (LabelHelper/bareArmsJumpToHead seq selector head)
+                false)
+              false)
+            false)
+          false)))
+
+  (method ^:private ^:static bareArmsJumpToHead ^boolean [^FullInstructionSequence seq
+                                                          ^SwitchInstruction selector ^int head]
+    (let [^:mutable bare false]
+      (for-each [^int destination (.getDestinations selector)]
+        (let [state (LabelHelper/bareJumpToHead seq destination head)]
+          (when (< state 0) (return false))
+          (set! bare (let [a-7 bare b-8 (> state 0)] (or a-7 b-8)))))
+      (let [state (LabelHelper/bareJumpToHead seq (.getDefaultDestination selector) head)]
+        (if (< state 0) false (or bare (> state 0))))))
+
+  (method ^:private ^:static bareJumpToHead ^int [^FullInstructionSequence seq ^int destination
+                                                  ^int head]
+    (if (or (< destination 0) (>= destination (.length seq)))
+        0
+        (if-instance [^JumpInstruction jump (.getInstr seq destination)]
+          (arbace.core/cond (and (not (== (.-opcode jump) 167)) (not (== (.-opcode jump) 200)))
+                            0
+                            (== (.-startOffset (.getInstr seq (.-destination jump))) head)
+                            1
+                            :else
+                            -1)
+          0)))
+
+  (method ^:private ^:static leavesTo ^boolean [^Statement stat ^Statement destination]
+    (let [^{:tag (List StatEdge)} edges (.getAllSuccessorEdges stat)]
+      (if (.isEmpty edges)
+          false
+          (do
+            (for-each [^StatEdge edge edges]
+              (when-not (identical? (.getDestination edge) destination) (return false)))
+            true))))
+
+  (method ^:private ^:static findMaxJump ^Statement [^:mutable ^Statement enclosing]
+    (let [^:mutable last enclosing]
+      (while (and (instance? DoStatement enclosing)
+                  (not (.isEmpty (.getSuccessorEdges enclosing 4))))
+        (set! last enclosing)
+        (set! enclosing (LabelHelper/getEnclosingShieldType (.getParent enclosing))))
+      last))
+
+  (method ^:private ^:static getEnclosingShieldType ^Statement [^Statement stat]
+    (let [^:mutable res stat]
+      (while (and (not (instance? SwitchStatement res)) (not (instance? DoStatement res)))
+        (let [parent (.getParent res)] (when (nil? parent) (break)) (set! res parent)))
+      res))
+
+  (method ^:private ^:static getMinContinueClosure ^Statement [^StatEdge edge]
+    (let [^:mutable closure (.-closure edge)
+          ^:mutable ^boolean found false]
+      (loop []
+        (set! found false)
+        (for-each [^Statement st (.getStats closure)]
+          (when (and (.containsStatementStrict st (.getSource edge))
+                     (MergeHelper/isDirectPath st (.getDestination edge)))
+            (set! closure st)
+            (set! found true)
+            (break)))
+        (when found (recur)))
+      closure))
+
+  (method ^:public ^:static liftMonitorBreaks ^void [^RootStatement root]
+    (let [^FullInstructionSequence seq (when (some? (.-mt root))
+                                         (.getInstructionSequence (.-mt root)))]
+      (when (some? seq)
+        (let [^{:tag (List Statement)} all (^:diamond ArrayList.)]
+          (LabelHelper/collectStatements root all)
+          (for-each [^Statement stat all]
+            (when-instance [^SynchronizedStatement sync stat]
+              (when (some? (.getBody sync))
+                (when (.isEmpty (.getAllSuccessorEdges sync))
+                  (let [^:mutable tail (.getBody sync)]
+                    (while (and (instance? SequenceStatement tail)
+                                (not (.isEmpty (.getStats tail))))
+                      (set! tail (cast Statement (.getLast (.getStats tail)))))
+                    (let [^{:tag (List StatEdge)} edges (.getAllSuccessorEdges tail)]
+                      (when (== (.size edges) 1)
+                        (let [edge (cast StatEdge (.get edges 0))]
+                          (when (and (and (.-explicit edge)
+                                          (or (== (.getType edge) 4) (== (.getType edge) 8)))
+                                     (LabelHelper/chainedExit seq tail))
+                            (let [lifted (StatEdge.
+                                           (.getType edge)
+                                           sync
+                                           (.getDestination edge)
+                                           (.-closure edge))]
+                              (set! (.-labeled lifted) (.-labeled edge))
+                              (set! (.-explicit lifted) (.-explicit edge))
+                              (.removeSuccessor tail edge)
+                              (.addSuccessor sync lifted)))))))))))))))
+
+  (method ^:public ^:static markFallThroughCases ^void [^RootStatement root]
+    (let [^FullInstructionSequence seq (when (some? (.-mt root))
+                                         (.getInstructionSequence (.-mt root)))]
+      (when (some? seq)
+        (let [^{:tag (List Statement)} all (^:diamond ArrayList.)]
+          (LabelHelper/collectStatements root all)
+          (for-each [^Statement stat all]
+            (when-instance [^SwitchStatement sw stat] (.markFallThroughGroups sw seq)))))))
+
+  (method ^:public ^:static markArrowCases ^void [^RootStatement root]
+    (let [^FullInstructionSequence seq (when (some? (.-mt root))
+                                         (.getInstructionSequence (.-mt root)))]
+      (when (some? seq)
+        (let [^{:tag (List Statement)} all (^:diamond ArrayList.)]
+          (LabelHelper/collectStatements root all)
+          (for-each [^Statement stat all]
+            (when-instance [^SwitchStatement sw stat]
+              (when-instance [^BasicBlockStatement block (.getFirst sw)]
+                (when-instance [^SwitchInstruction selector (.getLastInstruction (.getBlock block))]
+                  (let [^{:tag (Set Integer)} starts (^:diamond TreeSet.)]
+                    (for-each [^int destination (.getDestinations selector)]
+                      (.add starts (Integer/valueOf destination)))
+                    (.add starts (Integer/valueOf (.getDefaultDestination selector)))
+                    (let [^:mutable arrow false
+                          ^:mutable lowest true]
+                      (for-each [^int index starts]
+                        (when (and (and (and (and (not lowest) (>= index 2))
+                                             (< index (.length seq)))
+                                        (LabelHelper/forwardJump
+                                          seq
+                                          (unchecked-subtract-int index 1)))
+                                   (LabelHelper/backwardJump seq (unchecked-subtract-int index 2)))
+                          (set! arrow true))
+                        (set! lowest false))
+                      (when arrow (.setArrowCases sw))))))))))))
+
+  (method ^:private ^:static forwardJump ^boolean [^FullInstructionSequence seq ^int index]
+    (let [instr (.getInstr seq index)]
+      (if-instance [^JumpInstruction jump instr]
+        (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+            (> (.-destination jump) index)
+            false)
+        false)))
+
+  (method ^:private ^:static backwardJump ^boolean [^FullInstructionSequence seq ^int index]
+    (let [instr (.getInstr seq index)]
+      (if-instance [^JumpInstruction jump instr]
+        (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+            (< (.-destination jump) index)
+            false)
+        false)))
+
+  (method ^:private ^:static collectStatements ^void [^Statement stat ^{:tag (List Statement)} all]
+    (.add all stat)
+    (for-each [^Statement st (.getStats stat)] (LabelHelper/collectStatements st all)))
+
+  (method ^:public ^:static markHandlerJumps ^void [^RootStatement root]
+    (let [^FullInstructionSequence seq (when (some? (.-mt root))
+                                         (.getInstructionSequence (.-mt root)))]
+      (when (some? seq)
+        (let [^{:tag (List Statement)} all (^:diamond ArrayList.)]
+          (LabelHelper/collectStatements root all)
+          (for-each [^Statement stat all]
+            (when (instance? CatchStatement stat)
+              (loop [^int i 1]
+                (when (< i (.size (.getStats stat)))
+                  (let [handler (cast Statement (.get (.getStats stat) i))
+                        ^{:tag (List StatEdge)} edges (.getAllSuccessorEdges handler)]
+                    (if (== (.size edges) 1)
+                        (let [edge (cast StatEdge (.get edges 0))]
+                          (if (and (and (not (.-explicit edge))
+                                        (or (== (.getType edge) 4) (== (.getType edge) 8)))
+                                   (or (or (LabelHelper/handlerJumpWritten seq handler)
+                                           (LabelHelper/handlerContinueWritten seq handler edge))
+                                       (LabelHelper/handlerTailJumpWritten seq handler)))
+                              (do
+                                (set! (.-explicit edge) true)
+                                (set! (.-labeled edge)
+                                      (and (.-labeled edge)
+                                           (not (LabelHelper/isInnermostClosure handler edge))))
+                                (recur (unchecked-inc-int i)))
+                              (recur (unchecked-inc-int i))))
+                        (recur (unchecked-inc-int i))))))))))))
+
+  (method ^:private ^:static handlerContinueWritten ^boolean [^FullInstructionSequence seq
+                                                              ^Statement handler ^StatEdge edge]
+    (if (not (== (.getType edge) 8))
+        false
+        (if-instance [^DoStatement loop (.getDestination edge)]
+          (if (nil? (.getIncExprent loop))
+              false
+              (let [inc (BitSet.)]
+                (.getBytecodeRange (.getIncExprent loop) inc)
+                (let [offsets (BitSet.)]
+                  (.getOffset handler offsets)
+                  (if (or (.isEmpty inc) (.isEmpty offsets))
+                      false
+                      (let [target (.nextSetBit inc 0)
+                            end (unchecked-subtract-int (.length offsets) 1)
+                            ^:mutable ^int at -1]
+                        (arbace.core/loop [^int i 0]
+                                          (if (and (< i (.length seq)) (< at 0))
+                                              (if (> (.-startOffset (.getInstr seq i)) end)
+                                                  (do (set! at i) (recur (unchecked-inc-int i)))
+                                                  (recur (unchecked-inc-int i)))
+                                              nil))
+                        (arbace.core/loop
+                          [^int i (^[int int] Math/max (unchecked-subtract-int at 1) 0)]
+                          (when (and (<= i at) (< (unchecked-add-int i 1) (.length seq)))
+                            (let [instr (.getInstr seq i)]
+                              (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+                                  (if-instance [^JumpInstruction jump instr]
+                                    (if (== (.-startOffset (.getInstr seq (.-destination jump)))
+                                            target)
+                                        (if (== (.-startOffset
+                                                  (.getInstr seq (unchecked-add-int i 1)))
+                                                target)
+                                            (return (not (LabelHelper/guardedByTest seq i target)))
+                                            (recur (unchecked-inc-int i)))
+                                        (recur (unchecked-inc-int i)))
+                                    (recur (unchecked-inc-int i)))
+                                  (recur (unchecked-inc-int i))))))
+                        false)))))
+          false)))
+
+  (method ^:private ^:static guardedByTest ^boolean [^FullInstructionSequence seq ^int index
+                                                     ^int target]
+    (if (< index 1)
+        false
+        (let [test (.getInstr seq (unchecked-subtract-int index 1))]
+          (if-instance [^JumpInstruction cond test]
+            (if (== (.-group test) 2)
+                (== (.-startOffset (.getInstr seq (.-destination cond))) target)
+                false)
+            false))))
+
+  (method ^:private ^:static isInnermostClosure ^boolean [^Statement handler ^StatEdge edge]
+    (loop [parent (.getParent handler)]
+      (if (some? parent)
+          (if (or (instance? DoStatement parent)
+                  (and (== (.getType edge) 4) (instance? SwitchStatement parent)))
+              (return (identical? parent (.-closure edge)))
+              (recur (.getParent parent)))
+          nil))
+    false)
+
+  (method ^:private ^:static handlerJumpWritten ^boolean [^FullInstructionSequence seq
+                                                          ^Statement handler]
+    (if (or (nil? (.getExprents handler)) (not (.isEmpty (.getExprents handler))))
+        false
+        (let [offset (.getOldOffset (.getBlock (.getBasichead handler)) 0)
+              ^Integer start (when (some? offset) (cast Integer (.get (.offsetToIndex seq) offset)))]
+          (if (or (or (nil? start) (>= (unchecked-add-int start 2) (.length seq)))
+                  (not (== (.-opcode (.getInstr seq start)) 58)))
+              false
+              (let [first (.getInstr seq (unchecked-add-int start 1))
+                    second (.getInstr seq (unchecked-add-int start 2))]
+                (if-instance [^JumpInstruction one first]
+                  (if-instance [^JumpInstruction two second]
+                    (if (or (== (.-opcode first) 167) (== (.-opcode first) 200))
+                        (if (or (== (.-opcode second) 167) (== (.-opcode second) 200))
+                            (== (.-destination one) (.-destination two))
+                            false)
+                        false)
+                    false)
+                  false))))))
+
+  (method ^:private ^:static chainedExit ^boolean [^FullInstructionSequence seq ^Statement tail]
+    (let [offsets (BitSet.)]
+      (.getOffset tail offsets)
+      (if (.isEmpty offsets)
+          false
+          (let [index (cast Integer
+                            (.get (.offsetToIndex seq)
+                                  (Integer/valueOf (unchecked-subtract-int (.length offsets) 1))))
+                ^:mutable ^int from (if (nil? index) -1 (.intValue index))]
+            (loop [^int offset (unchecked-subtract-int (.length offsets) 1)]
+              (when (and (< from 0) (> offset 0))
+                (let [previous (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf offset)))]
+                  (set! from (if (nil? previous) -1 (.intValue previous)))
+                  (recur (unchecked-dec-int offset)))))
+            (if (< from 0)
+                false
+                (do
+                  (loop [^int i (unchecked-add-int from 1)]
+                    (when (and (< i (.length seq)) (<= i (unchecked-add-int from 4)))
+                      (let [instr (.getInstr seq i)]
+                        (if-instance [^JumpInstruction jump instr]
+                          (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+                              (let [^Instruction next (when (and
+                                                              (>= (.-destination jump) 0)
+                                                              (< (.-destination jump) (.length seq)))
+                                                        (.getInstr seq (.-destination jump)))]
+                                (return
+                                  (and (some? next)
+                                       (or (== (.-opcode next) 167) (== (.-opcode next) 200)))))
+                              (recur (unchecked-inc-int i)))
+                          (recur (unchecked-inc-int i))))))
+                  false))))))
+
+  (method ^:private ^:static fallsOutOfClosure ^boolean [^SwitchStatement swst ^StatEdge edge]
+    (if (or (or (not (== (.getType edge) 4)) (nil? (.-closure edge)))
+            (identical? (.-closure edge) swst))
+        false
+        (let [^:mutable ^Statement cur swst]
+          (while (not (identical? cur (.-closure edge)))
+            (let [parent (.getParent cur)]
+              (when (or (nil? parent) (not (LabelHelper/fallsOutOfParent parent cur)))
+                (return false))
+              (set! cur parent)))
+          true)))
+
+  (method ^:private ^:static fallsOutOfParent ^boolean [^Statement parent ^Statement child]
+    (if-instance [^SwitchStatement sw parent]
+      (let [^{:tag (List Statement)} groups (.getCaseStatements sw)
+            index (.indexOf groups child)]
+        (if (< index 0)
+            false
+            (do
+              (loop [^int i (unchecked-add-int index 1)]
+                (if (< i (.size groups))
+                    (if (not (.synthesizedMatchException
+                               sw
+                               (cast Statement (.get groups i))
+                               (cast List (.get (.getCaseEdges sw) i))))
+                        (return false)
+                        (recur (unchecked-inc-int i)))
+                    nil))
+              true)))
+      (if (identical? (.-type parent) Statement$StatementType/SEQUENCE)
+          (identical? (.getLast (.getStats parent)) child)
+          false)))
+
+  (method ^:private ^:static handlerTailJumpWritten ^boolean [^FullInstructionSequence seq
+                                                              ^Statement handler]
+    (let [offsets (BitSet.)]
+      (.getOffset handler offsets)
+      (if (.isEmpty offsets)
+          false
+          (let [end (unchecked-subtract-int (.length offsets) 1)
+                ^:mutable ^int at -1]
+            (loop [^int i 0]
+              (if (and (< i (.length seq)) (< at 0))
+                  (if (> (.-startOffset (.getInstr seq i)) end)
+                      (do (set! at i) (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i)))
+                  nil))
+            (loop [^int i (^[int int] Math/max (unchecked-subtract-int at 1) 0)]
+              (when (and (and (>= at 0) (<= i at)) (< (unchecked-add-int i 1) (.length seq)))
+                (let [first (.getInstr seq i)
+                      second (.getInstr seq (unchecked-add-int i 1))]
+                  (if-instance [^JumpInstruction one first]
+                    (if-instance [^JumpInstruction two second]
+                      (if (or (== (.-opcode first) 167) (== (.-opcode first) 200))
+                          (if (or (== (.-opcode second) 167) (== (.-opcode second) 200))
+                              (if (== (.-destination one) (.-destination two))
+                                  (return
+                                    (or
+                                      (< i 1)
+                                      (not
+                                        (if-instance [^JumpInstruction over (.getInstr
+                                                                              seq
+                                                                              (unchecked-subtract-int
+                                                                                i
+                                                                                1))]
+                                          (== (.-destination over) (unchecked-add-int i 1))
+                                          false))))
+                                  (recur (unchecked-inc-int i)))
+                              (recur (unchecked-inc-int i)))
+                          (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i)))
+                    (recur (unchecked-inc-int i))))))
+            false))))
+
+  (defclass ^:private ^:static LabelSets
+    (field ^:private ^:final ^{:tag (Set Statement)} breaks (^:diamond HashSet.))
+
+    (field ^:private ^:final ^{:tag (Set Statement)} continues (^:diamond HashSet.))))

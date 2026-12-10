@@ -184,7 +184,7 @@ reach every use.
 ### Intrinsics
 
 The choice (the coordinator offered two): a table of the translation's own, `mlir/llvm-intrinsics.edn`, read from the .td files
-by `arbace.mlir.llvm.intrinsics-td` with `arbace.asm.tablegen`'s evaluator, the way `mlir/bytecode-llvm.edn` is made. Not
+by `arbace.mlir.llvm.intrinsics-td` with `arbace.tablegen`'s evaluator, the way `mlir/bytecode-llvm.edn` is made. Not
 `mlir/ods.edn`. The reasons:
 - the LLVM side (Intrinsics.td's names, properties and parameter attributes, which `Intrinsic::getAttributes` turns into the
   declaration's attributes) is not ODS. It needed a table either way.

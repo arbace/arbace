@@ -1,7 +1,7 @@
 # MLIR's ODS as data: `mlir/ods.edn` (ML2)
 
 ML2 of doc/mlir/MLIR-SURVEY.md. `arbace.mlir.ods` (`arbace/mlir/ods.ae`) reads MLIR's ODS sources with Arbace's TableGen
-(`arbace.asm.tablegen`'s faithful evaluator, `read-td`: llvm-tblgen's records, field for field) and makes the table
+(`arbace.tablegen`'s faithful evaluator, `read-td`: llvm-tblgen's records, field for field) and makes the table
 `mlir/ods.edn`. The table holds every dialect, operation, attribute and type definition, interface, enum and constraint, in the
 terms mlir-tblgen uses for them. ML4's format engine, the verifier (MLS7) and the readers take their facts from it, not from
 the `.td` files.
@@ -288,7 +288,7 @@ There are two controls, and each must fail:
 
 ### The TableGen
 
-`arbace.asm.tablegen` (`arbace/asm/tablegen.ae`) keeps asm's lazy evaluator unchanged. It gained a second, faithful evaluator
+`arbace.tablegen` (`arbace/tablegen.ae`) keeps asm's lazy evaluator unchanged. It gained a second, faithful evaluator
 (`read-td`, from the section ";; The faithful evaluator"), a port at the pin of the following:
 
 - `llvm/lib/TableGen/TGLexer.cpp`;
@@ -305,7 +305,7 @@ Locations are llvm's:
 - a `defm` copy gets the reference's location appended;
 - a VarDefInit's record is at its first creation's class name.
 
-Neither MLS6's move to `arbace.tablegen` nor any rename was made: that is deferred.
+Neither MLS6's move to `arbace.tablegen` nor any rename was made at ML2: deferred then, made at queue 633 ("As built: MLS6 (a)" below).
 
 To prove asm's tables unchanged, after the last change to `tablegen.ae`, asm's three tables regenerate byte for byte:
 
@@ -676,3 +676,74 @@ The verifiers (633-L13-1):
 - `bin/repr-mlir tools-test`: 49 ok, rc 0, with the new verification and its control. The control fails with "'transform.structured.match' op result #0
   must be TransformHandleTypeInterface instance, but got '!transform.my.call_op_interface'".
   - With `verify_ods.ae` at the merge, the new case fails: the check catches the gap.
+## As built: MLS6 (a) (queue 633, track M)
+
+`arbace/asm/tablegen.ae` (`arbace.asm.tablegen`) moved to `arbace/tablegen.ae` (`arbace.tablegen`), one namespace the assembly
+and MLIR crops share (doc/mlir/MLIR-SURVEY.md, MLS6 (a)). It is the same file with its `ns` renamed and its docstring naming both
+crops; nothing else in it changed. Its `::unset` keyword and its types `Rec`, `Bits` and `Dag` change namespace with it. No
+committed file spelled them, so no table moves for them. The requires and imports were updated in:
+
+- the assembly crops' `arbace/asm/{amd64,arm64,riscv64}/gen.ae` and `amd64/mcgen.ae`;
+- MLIR's `arbace/mlir/{ods,directive}.ae`, `arbace/mlir/llvm/intrinsics_td.ae`, `arbace/mlir/llvm_import/intrinsics_gen.ae` and
+  `arbace/repr/mlir/bytecode_td.ae`;
+- the usage text of `bin/repr-asm` and `bin/lib/repr-mlir/ods.bash`.
+
+On `mlir2-M-tablegen`, from mlir2-1208 063184d1c, every table the nine requiring namespaces make was regenerated. The asm
+tables' sources are the pinned tarballs' members, from `bin/repr-asm corpus extract` into the worktree's `.tmp/asm/src`; gcc's
+tarball is not on the VM and no table reads it. Each command ran under queue 633's guard, one at a time:
+
+| Command | Result | Time | Peak |
+| --- | --- | --- | --- |
+| `bin/repr-asm table check` | `asm/amd64/table.edn` byte for byte | 50.5 s | 1.34 GiB |
+| `bin/repr-asm --arch arm64 table check` | `asm/arm64/table.edn` and `arbace/repr/asm/arm64/table.ae` byte for byte | 20.5 s | 1.57 GiB |
+| `bin/repr-asm --arch riscv64 table check` | `asm/riscv64/table.edn` byte for byte | 19.0 s | 1.73 GiB |
+| `bin/repr-asm backend gen`, then `check` | `asm/amd64/backend.edn`: its header line alone moves | 23.0 s, 21.3 s | 1.31 GiB |
+| `ODS_JOBS=2 bin/repr-mlir ods check` | `mlir/ods.edn` byte for byte (327 of 345 files read); 5 controls differ | 156.4 s | 1.16 GiB |
+| `bin/repr-mlir ods directive --check` | OpenMP's and OpenACC's common `.td` the record's; 4 controls | 3.2 s | 0.71 GiB |
+| `bin/repr-mlir translate intrinsics` | `mlir/llvm-intrinsics.edn` byte for byte; its control | 32.4 s | 1.29 GiB |
+| `bin/repr-mlir import intrinsics gen`, then `check` | `mlir/llvm-import-intrinsics.edn`: its header line alone moves | 21.6 s, 21.1 s | 1.65 GiB |
+| `bin/repr-mlir bytecode td` | `mlir/bytecode-{builtin,llvm,quant,props}.edn` byte for byte; 4 controls | 15.0 s | 0.85 GiB |
+
+Two header lines name the generator's namespace. They were regenerated, not edited by hand:
+
+- `asm/amd64/backend.edn:2`: `;; X86.td read by arbace.asm.tablegen.` became `;; X86.td read by arbace.tablegen.`, written by
+  `arbace.asm.amd64.mcgen`.
+- `mlir/llvm-import-intrinsics.edn:3`: `;; arbace.asm.tablegen. Apache-2.0 WITH LLVM-exception ...` became
+  `;; arbace.tablegen. Apache-2.0 WITH LLVM-exception ...`, written by `arbace.mlir.llvm-import.intrinsics-gen`.
+
+The other tables name no namespace.
+
+The gate:
+
+- `arbace/tablegen.ae` joins `bin/lib/version.bash`'s `arbace_crop_paths`, and the lists kept in step with it:
+  - `arbace/j2g/embed.ae`'s `excluded`, so no executable embeds it;
+  - `test/gate/audit.ae`'s `crop-rules`;
+  - `test/gate/steps.edn`'s `:tools` exclusions;
+  - every group that named `arbace/asm/`: `:asm`, `:c` and `:hsi`, with the fragments `crops/asm.edn` and `crops/haskell.edn`;
+  - MLIR's `:mlir` (and `crops/mlir.edn`'s);
+  - the four crops' `:crop-paths`: `:asm-amd64`, `:asm-arm64`, `:asm-riscv64` and `:mlir`. A change to it wakes both crops'
+    essential checks.
+- `test/gate/gate-key-crops-test.bash` names it among the excluded files.
+- `test/gate/loads.edn` names neither path, so `--loads-update` has nothing to do.
+- gate_key moves from `7ba746101d6c14baf188` (063184d1c) because two of the files it hashes changed: `bin/lib/version.bash`
+  and `arbace/j2g/embed.ae`. `arbace_javac_key` hashes the same two, and `gate_rest_key` hashes `version.bash`.
+  `arbace_runtime_key` hashes neither.
+
+The checks after the move, through the guard, one at a time, on the same tree:
+
+- `bin/markers-check`: no marker.
+- `bin/records-check`: 9 pairs, 0 problems.
+- `mlir-essential`'s commands:
+  - the read subset: 61 sections pass, with 3 controls;
+  - `diag check --verify --only test/mlir/essential-diag.txt expects valid`: 27 and 41 pass, with 9 controls;
+  - `bin/filecheck self-check`: ok;
+  - `eval --aot --essential`: exit 0, 161 runs, 158 pass, the 3 failures in their classes.
+- The assembly crops' essential commands that need no light driver and no gcc tarball:
+  - amd64: `roundtrip musl mc-asmparser` (32 and 157 pass), `object-check musl` and `object-check synthetic`;
+  - arm64: `roundtrip` over its corpora but a64-libgcc (a64-musl, mc-aarch64, mc-asmparser-aarch64, a64-box, a64-go-testdata:
+    437 files pass), `encode-check`, `object-check`, `object-check mc-aarch64-obj` and `object-verdict`;
+  - riscv64: `roundtrip` (685 files pass) and `encode-check`.
+- Not run here:
+  - `run-check`, `a64i`, `rv64i` and riscv64's `go-encode-check`, which build light drivers;
+  - riscv64's `relax-check`, whose `corpus ensure` wants gcc-15.2.0's tarball, which is not on the VM.
+  - None of these loads `arbace.tablegen`: only the generators require it.

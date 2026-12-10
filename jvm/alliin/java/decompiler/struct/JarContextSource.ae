@@ -1,0 +1,120 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/struct/JarContextSource.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.struct)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.main.extern IAlliinLogger$Severity
+                                 IBytecodeProvider
+                                 IContextSource
+                                 IContextSource$Entries
+                                 IContextSource$Entry
+                                 IContextSource$IOutputSink
+                                 IResultSaver)
+        '(java.io ByteArrayInputStream File IOException InputStream)
+        '(java.util ArrayList Enumeration LinkedHashSet List Objects Set)
+        '(java.util.jar Manifest)
+        '(java.util.zip ZipEntry ZipFile))
+
+(defclass ^:final JarContextSource
+  :implements [IContextSource AutoCloseable]
+
+  (field ^:private ^:final ^IBytecodeProvider legacyProvider)
+
+  (field ^:private ^:final ^String relativePath)
+
+  (field ^:private ^:final ^File jarFile)
+
+  (field ^:private ^:final ^ZipFile file)
+
+  (constructor :throws [IOException] [this ^IBytecodeProvider legacyProvider ^File archive]
+    (this. legacyProvider archive ""))
+
+  (constructor :throws [IOException] [this ^IBytecodeProvider legacyProvider ^File archive
+                                      ^String relativePath]
+    (set! (.-legacyProvider this) legacyProvider)
+    (set! (.-relativePath this) relativePath)
+    (set! (.-jarFile this) (cast File (Objects/requireNonNull archive "archive")))
+    (set! (.-file this) (ZipFile. archive)))
+
+  (method ^:public getName ^String [this]
+    (java-str "archive " (.getAbsolutePath (.-jarFile this))))
+
+  (method ^:public getEntries ^IContextSource$Entries [this]
+    (let [^{:tag (List IContextSource$Entry)} classes (^:diamond ArrayList.)
+          ^{:tag (Set String)} directories (^:diamond LinkedHashSet.)
+          ^{:tag (List IContextSource$Entry)} others (^:diamond ArrayList.)
+          ^{:tag (Enumeration (? extends ZipEntry))} entries (.entries (.-file this))]
+      (while (.hasMoreElements entries)
+        (let [entry (cast ZipEntry (.nextElement entries))
+              name (.getName entry)]
+          (.addDirectories this entry directories)
+          (when-not (.isDirectory entry)
+            (if (.endsWith name IContextSource/CLASS_SUFFIX)
+                (.add classes
+                      (IContextSource$Entry/parse
+                        (.substring name
+                                    0
+                                    (unchecked-subtract-int (.length name) (.length ".class")))))
+                (.add others (IContextSource$Entry/parse name))))))
+      (IContextSource$Entries. classes (List/copyOf directories) others (List/of))))
+
+  (method ^:private addDirectories ^void [this ^ZipEntry entry ^{:tag (Set String)} directories]
+    (let [name (.getName entry)]
+      (loop [^int segmentIndex (.indexOf name 47)]
+        (when-not (== segmentIndex -1)
+          (.add directories (.substring name 0 segmentIndex))
+          (recur (.indexOf name 47 (unchecked-add-int segmentIndex 1)))))
+      (when (.isDirectory entry) (.add directories name))))
+
+  (method ^:public getInputStream :throws [IOException] ^InputStream [this ^String resource]
+    (if (some? (.-legacyProvider this))
+        (ByteArrayInputStream.
+          (.getBytecode (.-legacyProvider this) (.getAbsolutePath (.-jarFile this)) resource))
+        (let [entry (.getEntry (.-file this) resource)] (.getInputStream (.-file this) entry))))
+
+  (method ^:public createOutputSink ^IContextSource$IOutputSink [this ^:final ^IResultSaver saver]
+    (let [^:final archiveName (.getName (.-jarFile this))]
+      (anon IContextSource$IOutputSink []
+        (method ^:public begin ^void [this]
+          (let [potentialManifest (.getEntry (.-file JarContextSource/this) "META-INF/MANIFEST.MF")
+                ^:mutable ^Manifest manifest nil]
+            (when (some? potentialManifest)
+              (try
+                (with-resources [^:final is (.getInputStream
+                                              (.-file JarContextSource/this)
+                                              potentialManifest)]
+                  (set! manifest (Manifest. is)))
+                (catch IOException ex
+                  (.writeMessage (DecompilerContext/getLogger)
+                                 (java-str "Failed to read manifest from "
+                                           (.-file JarContextSource/this))
+                                 IAlliinLogger$Severity/ERROR
+                                 ex))))
+            (.saveFolder saver (.-relativePath JarContextSource/this))
+            (.createArchive saver (.-relativePath JarContextSource/this) archiveName manifest)))
+
+        (method ^:public acceptOther ^void [this ^String path]
+          (.copyEntry saver
+                      (.getAbsolutePath (.-jarFile JarContextSource/this))
+                      (.-relativePath JarContextSource/this)
+                      archiveName
+                      path))
+
+        (method ^:public acceptDirectory ^void [this ^String directory]
+          (.saveDirEntry saver (.-relativePath JarContextSource/this) archiveName directory))
+
+        (method ^:public acceptClass ^void [this ^String qualifiedName ^String fileName
+                                            ^String content ^int/1 mapping]
+          (.saveClassEntry saver
+                           (.-relativePath JarContextSource/this)
+                           (.getName (.-jarFile JarContextSource/this))
+                           qualifiedName
+                           fileName
+                           content
+                           mapping))
+
+        (method ^:public close :throws [IOException] ^void [this]
+          (.closeArchive saver (.-relativePath JarContextSource/this) archiveName)))))
+
+  (method ^:public close :throws [IOException] ^void [this]
+    (.close (.-file this))))

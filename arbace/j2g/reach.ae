@@ -22,26 +22,29 @@
 
 (defn walk-nodes
   "Calls (f node) on node and every node in it (operands, branches, bindings, cases, catches,
-  lambda bodies, patterns), each once, parents first."
-  [f node]
-  (letfn [(walk [n]
-            (f n)
-            (doseq [[k v] n :when (not (#{:b :field :method :ctor :boundary :sam :hidden :temp
-                                          :sel-binding :restart :var :frame :scope} k))]
-              (walk-val v)))
-          (walk-val [v]
-            (cond (node? v) (walk v)
-                  (sequential? v) (doseq [x v]
-                                    (cond (node? x) (walk x)
-                                          (map? x) (walk-plain x)
-                                          (sequential? x) (walk-val x)))
-                  :else nil))
-          (walk-plain [mp]
-            (doseq [[k v] mp :when (not (#{:b :frame :scope :accessor :ctor} k))]
-              (cond (node? v) (walk v)
-                    (sequential? v) (walk-val v)
-                    (and (map? v) (#{:pattern} k)) (walk-plain v))))]
-    (when (node? node) (walk node))))
+  lambda bodies, patterns), each once, parents first; with skip?, not on a node it answers true
+  for nor in it (reach's scan: jdk-vh-store?, JB4)."
+  ([f node] (walk-nodes f node nil))
+  ([f node skip?]
+   (letfn [(walk [n]
+             (when-not (and skip? (skip? n))
+               (f n)
+               (doseq [[k v] n :when (not (#{:b :field :method :ctor :boundary :sam :hidden :temp
+                                             :sel-binding :restart :var :frame :scope} k))]
+                 (walk-val v))))
+           (walk-val [v]
+             (cond (node? v) (walk v)
+                   (sequential? v) (doseq [x v]
+                                     (cond (node? x) (walk x)
+                                           (map? x) (walk-plain x)
+                                           (sequential? x) (walk-val x)))
+                   :else nil))
+           (walk-plain [mp]
+             (doseq [[k v] mp :when (not (#{:b :frame :scope :accessor :ctor} k))]
+               (cond (node? v) (walk v)
+                     (sequential? v) (walk-val v)
+                     (and (map? v) (#{:pattern} k)) (walk-plain v))))]
+     (when (node? node) (walk node)))))
 
 ;; ---------------------------------------------------------------------------------------
 ;; the run's state
@@ -661,6 +664,103 @@
              (let [tg (acc/unaccess (:target node))]
                (and (= :get-static (:op tg)) (vh-const? (:field tg))))))))
 
+;; run-time VarHandles (JB4, J2G-SPEC §8.5, "As built: JB4"): an access mode called on a handle that is not a constant
+;; j2g compiles is jdk.internal.jrt.VarHandles' call (a/vh-runtime-access), which reach scans in its place and code.ae
+;; translates; a JDK class's store into a static VarHandle field (§8.5's constants, made by a lookup that is nil in the
+;; JDK's code) is dropped by code.ae and not scanned, its value included, so that a program that makes no handle of its
+;; own reaches none of java.lang.invoke's VarHandle machinery, as before JB4
+
+(defn vh-mode
+  "The operation of VarHandle access mode `name`: :get :set :cas :cmpxchg :swap :add :or :and :xor, or nil
+  (arbace.j2g.vh/mode's, here since JB4: vh requires reach)."
+  [name]
+  (cond
+    (#{"get" "getVolatile" "getAcquire" "getOpaque"} name) :get
+    (#{"set" "setVolatile" "setRelease" "setOpaque"} name) :set
+    (#{"compareAndSet" "weakCompareAndSet" "weakCompareAndSetPlain" "weakCompareAndSetAcquire"
+       "weakCompareAndSetRelease"} name) :cas
+    (#{"compareAndExchange" "compareAndExchangeAcquire" "compareAndExchangeRelease"} name) :cmpxchg
+    (#{"getAndSet" "getAndSetAcquire" "getAndSetRelease"} name) :swap
+    (#{"getAndAdd" "getAndAddAcquire" "getAndAddRelease"} name) :add
+    (#{"getAndBitwiseOr" "getAndBitwiseOrAcquire" "getAndBitwiseOrRelease"} name) :or
+    (#{"getAndBitwiseAnd" "getAndBitwiseAndAcquire" "getAndBitwiseAndRelease"} name) :and
+    (#{"getAndBitwiseXor" "getAndBitwiseXorAcquire" "getAndBitwiseXorRelease"} name) :xor
+    :else nil))
+
+(defn vh-static?
+  "Does j2g translate access mode `name` of the constant handle h (a spec of arbace.j2g.vh) statically (J2G-SPEC §8.5)?
+  A field's every read, write and update mode, getAndAdd on int, long, float and double, the bitwise ones on boolean,
+  int and long; an array's elements of int, long or a reference: read, write and update, getAndAdd on int and long, the
+  bitwise ones on int and long; a byte[] view's plain get and set (amendment SC1). (code.ae's vh-supported? before JB4.)"
+  [h name]
+  (let [k (:kind h)
+        d (if (#{:array :view} k) (t/elem-type (:desc h)) (:desc h))]
+    (if (= :view k)
+      (boolean (#{"get" "set"} name))
+      (boolean
+        (case (vh-mode name)
+          (:get :set :cas :cmpxchg :swap) (or (= k :field) (#{"I" "J"} d) (t/ref? d))
+          :add (#{"I" "J" "F" "D"} d)
+          (:or :and :xor) (if (= k :field) (#{"Z" "I" "J"} d) (#{"I" "J"} d))
+          false)))))
+
+(defn vh-access-call?
+  "A call of a VarHandle access mode: signature polymorphic, the analyzer's node of its call site's descriptor (no
+  :method)."
+  [node]
+  (and (= :invoke (:op node)) (= "java/lang/invoke/VarHandle" (:owner node)) (not= :static (:kind node))
+       (nil? (:method node)) (some? (vh-mode (:name node)))))
+
+(defn jdk-vh-field?
+  "Is f a static VarHandle field of a JDK class? Its store is dropped (code.ae; reach scans neither the store nor its
+  value) and its handle compiled statically when a constant (§8.5), else missing, as before JB4: the JDK's lookups are
+  nil (code.ae's lookup-call?)."
+  [f]
+  (and (= "Ljava/lang/invoke/VarHandle;" (:desc f))
+       (= :jrt (nm/pkg-of (or (:declarer f) (:owner f))))))
+
+(defn jdk-vh-store?
+  "A store into a static VarHandle field of a JDK class (jdk-vh-field?)."
+  [node]
+  (and (= :set-static (:op node)) (jdk-vh-field? (:field node))))
+
+(defn vh-runtime?
+  "An access-mode call j2g writes as jdk.internal.jrt.VarHandles' (JB4): its handle not a static field of a JDK class
+  (jdk-vh-field?), and not a constant of the world (a program's own class's) that j2g translates statically in that
+  mode (vh-static?). False when the world has no VarHandles."
+  [node]
+  (and (vh-access-call? node)
+       (some? (env/info "jdk/internal/jrt/VarHandles"))
+       (let [tg (acc/unaccess (:target node))
+             f (when (= :get-static (:op tg)) (:field tg))
+             h (when f (get (:handles (:vh m/*w*)) [(or (:declarer f) (:owner f)) (:name f)]))]
+         (cond (and f (jdk-vh-field? f)) false
+               (nil? h) true
+               :else (not (vh-static? h (:name node)))))))
+
+(declare scan-code* plan-code)
+
+(defn- class-lit-st
+  "A class literal of descriptor c in the run whose state is st (scan-node!'s and plan-node's :class-lit). A class literal may be
+  initialized and instantiated by reflection (Class.forName's initialization, newInstance, getConstructor(...).newInstance, a
+  variant's rmiClass): a class's initializer, and a concrete class's constructors, instantiated (java-design-1122, queue 517's
+  finding 1: the literal had rooted the class alone, \"not translated: C.<clinit>\", then \".<init>(...)\", on its reflective
+  instantiation). Until j2g-classlit-1206 this was scan-node!'s alone, and run scans every node through plan-node, whose plan
+  only used the classes: the rule never ran (the Ghidra demo's G4: GoRttiMapper's Go RTTI types kept with stubbed
+  constructors and initializers)."
+  [^State st c]
+  (use-desc! st c)
+  (when (t/class-desc? c)
+    (let [n (t/desc->internal c)
+          d (get (.-cs st) n)
+          fl (or (:flags d) 0)]
+      (when (and d (zero? (bit-and fl 0x0200)) (use-st st n))
+        (init* st n)
+        (when (zero? (bit-and fl 0x0400))
+          (doseq [mm (:methods d) :when (= "<init>" (:name mm))]
+            (reach* st [n "<init>" (:desc mm)]))
+          (instantiate* st n))))))
+
 (defn- scan-node! [node]
   (let [^State st *st*
         node (acc/unaccess node)
@@ -672,6 +772,7 @@
             {:keys [name desc]} node]
         (cond
           (:array-clone node) (use-desc! st (:owner node))
+          (vh-runtime? node) (scan-code* st (a/vh-runtime-access node))
           (vh-call? node) (doseq [c (m/method-desc-classes desc)] (use-st st c))
           :else
           (do
@@ -703,7 +804,7 @@
       (:get-static :set-static)
       (let [f (:field node)
             o (or (:declarer f) (:owner f))]
-        (when (and (not (vh-const? f)) (use-st st o))
+        (when (and (not (vh-const? f)) (not (jdk-vh-field? f)) (use-st st o))
           (init* st o)
           (use-desc! st (:desc f))
           (when (and (m/hand-written? o) (not (hw-has-field? o (:name f) true)))
@@ -711,22 +812,7 @@
       (:get-field :set-field)
       (let [f (:field node)] (use-st st (or (:declarer f) (:owner f))) (use-desc! st (:desc f)))
       (:cast :instance?) (use-desc! st (:class node))
-      :class-lit (let [c (:class node)]
-                   (use-desc! st c)
-                   ;; a class literal may be initialized and instantiated by reflection (Class.forName's initialization,
-                   ;; newInstance, getConstructor(...).newInstance, a variant's rmiClass): a class's initializer, and a concrete
-                   ;; class's constructors, instantiated (java-design-1122, queue 517's finding 1: the literal had rooted the
-                   ;; class alone, "not translated: C.<clinit>", then ".<init>(...)", on its reflective instantiation)
-                   (when (t/class-desc? c)
-                     (let [n (t/desc->internal c)
-                           d (get (.-cs st) n)
-                           fl (or (:flags d) 0)]
-                       (when (and d (zero? (bit-and fl 0x0200)) (use-st st n))
-                         (init* st n)
-                         (when (zero? (bit-and fl 0x0400))
-                           (doseq [mm (:methods d) :when (= "<init>" (:name mm))]
-                             (reach* st [n "<init>" (:desc mm)]))
-                           (instantiate* st n))))))
+      :class-lit (class-lit-st st (:class node))
       (:new-array :array-init) (use-desc! st (:type node))
       :try (doseq [c (:catches node) cls (:classes c)] (use-st st cls))
       :lambda (do (when (use-st st (:fi node)) (lambda-st st (:fi node))) (markers-st st (:markers node)))
@@ -886,6 +972,9 @@
         (cond
           (:array-clone n) (let [cs (m/desc-classes owner)]
                              (interned ix [:u cs] #(plan-once st T (fast-uses st T cs))))
+          ;; JB4: VarHandles' call in its place (scan-node!'s), its own plans
+          (vh-runtime? n) (let [ps (plan-code ix pre (a/vh-runtime-access n))]
+                            (fn [^State st] (doseq [p ps] (p st))))
           (vh-call? n) (let [cs (m/method-desc-classes desc)]
                          (interned ix [:u cs] #(plan-once st T (fast-uses st T cs))))
           :else
@@ -969,7 +1058,7 @@
       (:get-static :set-static)
       (let [f (:field n)
             o (or (:declarer f) (:owner f))]
-        (if (vh-const? f)
+        (if (or (vh-const? f) (jdk-vh-field? f))
           (fn [^State st] nil)
           (let [cs (m/desc-classes (:desc f))
                 jc (m/jrt-class o)
@@ -1001,8 +1090,12 @@
             o (or (:declarer f) (:owner f))
             cs (m/desc-classes (:desc f))]
         (interned ix [:gf o cs] #(plan-once st T (fast-use st T o) (fast-uses st T cs))))
-      (:cast :instance? :class-lit)
+      (:cast :instance?)
       (let [cs (m/desc-classes (:class n))] (interned ix [:u cs] #(plan-once st T (fast-uses st T cs))))
+      ;; class-lit-st each time (its effects are idempotent, and a note of an unavailable class is the current method's)
+      :class-lit
+      (let [c (:class n)]
+        (interned ix [:cl c] #(fn [^State st] (class-lit-st st c))))
       (:new-array :array-init)
       (let [cs (m/desc-classes (:type n))] (interned ix [:u cs] #(plan-once st T (fast-uses st T cs))))
       (fn [^State st] (scan-node! node)))))
@@ -1022,8 +1115,9 @@
   [node]
   (let [acc (java.util.ArrayList.)]
     (letfn [(walk [n]
-              (when (contains? scanned-ops (:op n)) (.add acc n))
-              (reduce-kv walk-entry nil n))
+              (when-not (jdk-vh-store? n)
+                (when (contains? scanned-ops (:op n)) (.add acc n))
+                (reduce-kv walk-entry nil n)))
             (walk-entry [_ k v]
               (when-not (contains? skipped-keys k) (walk-val v))
               nil)
@@ -1056,7 +1150,7 @@
   [^State st node]
   (if-let [^java.util.List ps (.get ^java.util.IdentityHashMap (.-flat st) node)]
     (dotimes [i (.size ps)] ((.get ps i) st))
-    (walk-nodes scan-node! node)))
+    (walk-nodes scan-node! node jdk-vh-store?)))
 
 (defn scan-code! [node]
   (scan-code* *st* node))

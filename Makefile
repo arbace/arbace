@@ -134,6 +134,18 @@ repr-jvm-checks: ## the JVM .class format checks (JVMS 4.8, HotSpot's texts): th
 repr-jvm-checks-corpora: ## every class file of the JVM .class corpora on this host through the format checks, each well-formed, against test/jvm/checks-corpora.edn (bin/repr-jvm checks --corpora)
 	bin/repr-jvm checks --corpora $(if $(JOBS),--jobs $(JOBS),)
 
+javad-convert: ## alliin's decompiler (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) read by repr/java into jvm/alliin/java/ with its provenance jvm/alliin/forms.edn (bin/javad vendor convert; JV5; a corpus read: under bin/heavy-lock)
+	bin/javad vendor convert
+
+javad-verify: ## jvm/alliin/java/ read afresh and compared byte for byte, the provenance but its host (bin/javad vendor verify)
+	bin/javad vendor verify
+
+javad-build: ## alliin's decompiler built as an Arbace program, target/arbace-go/programs/javad (bin/javad build: bin/arbace-go --build-program jvm/alliin under bin/heavy-lock)
+	bin/javad build
+
+javad-check: ## JV5's exit against test/jvm/alliin/oracle-jv5.edn: P1's classes decompiled by javad on Arbace byte for byte as on the JVM, and the self-decompilation fixpoint with javac on Arbace (bin/javad check)
+	bin/javad check
+
 repr-jvm-checks-oracle: ## by hand, the oracle tier's: the own mutants on jdk26u's JDK, HotSpot's verdicts and messages against the stated ones and the checker's (bin/repr-jvm checks-oracle; never a check)
 	bin/repr-jvm checks-oracle
 
@@ -1489,7 +1501,7 @@ repr-ocaml-check: ## O2's check: the round trip over the default corpora and ove
 
 ## OCaml's row of the REAP matrix and its gate steps (O8, doc/ocaml/OCAML-SURVEY.md, "As built: O8 (write-ahead)")
 .PHONY: j2g-unit jrt-manifest
-.PHONY: bytecode-check bytecode-record repr-jvm-unit repr-jvm-corpus-list repr-jvm-corpus-check repr-jvm-corpus-make repr-jvm-roundtrip repr-jvm-record repr-jvm-symbolic repr-jvm-classfile-check repr-jvm-checks repr-jvm-checks-corpora repr-jvm-checks-oracle
+.PHONY: bytecode-check bytecode-record repr-jvm-unit repr-jvm-corpus-list repr-jvm-corpus-check repr-jvm-corpus-make repr-jvm-roundtrip repr-jvm-record repr-jvm-symbolic repr-jvm-classfile-check repr-jvm-checks repr-jvm-checks-corpora repr-jvm-checks-oracle javad-convert javad-verify javad-build javad-check
 .PHONY: program-mutant build-go-mutant-test
 .PHONY: repr-ocaml-record-results ocaml-read-essential oi-essential oi-divergences-all ocaml-essential ocaml-judges
 repr-ocaml-record-results: ## the round trip over every corpus at every level, recording the read and print levels' test/ocaml/{read,print}-results.edn (bin/repr-ocaml roundtrip --cmi --record-results all)

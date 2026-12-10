@@ -1,0 +1,316 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/struct/ContextUnit.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.struct)
+
+(import '(decompiler.main ClassWriter DecompilerContext)
+        '(decompiler.main.decompiler CancelationManager$CanceledException)
+        '(decompiler.main.extern IAlliinLogger$Severity
+                                 IContextSource
+                                 IContextSource$Entry
+                                 IResultSaver)
+        '(decompiler.util DataInputFullStream TextBuffer)
+        '(java.io IOException InputStream)
+        '(java.nio.charset StandardCharsets)
+        '(java.util ArrayList HashMap LinkedHashSet List Set)
+        '(java.util.concurrent ExecutionException
+                               ForkJoinPool
+                               ForkJoinPool$ForkJoinWorkerThreadFactory
+                               ForkJoinWorkerThread
+                               Future)
+        '(java.util.concurrent.atomic AtomicInteger)
+        '(java.util.function Function Predicate)
+        '(java.util.stream Collectors))
+
+(defclass ^:public ContextUnit
+  (field ^:private ^:static ^AtomicInteger THREAD_ID (AtomicInteger. 0))
+
+  (field ^:private ^:final ^IContextSource source)
+
+  (field ^:private ^:final ^boolean own)
+
+  (field ^:private ^:final ^boolean root)
+
+  (field ^:private ^:final ^IResultSaver resultSaver)
+
+  (field ^:private ^:final ^IDecompiledData decompiledData)
+
+  (field ^:private ^:volatile ^boolean entriesInitialized)
+
+  (field ^:private ^{:tag (List String)} classEntries (List/of))
+
+  (field ^:private ^{:tag (List String)} dirEntries (List/of))
+
+  (field ^:private ^{:tag (List IContextSource$Entry)} otherEntries (List/of))
+
+  (field ^:private ^{:tag (List IContextSource)} childContexts (List/of))
+
+  (constructor ^:public [this ^IContextSource source ^boolean own ^boolean root
+                         ^IResultSaver resultSaver ^IDecompiledData decompiledData]
+    (set! (.-source this) source)
+    (set! (.-own this) own)
+    (set! (.-root this) root)
+    (set! (.-resultSaver this) resultSaver)
+    (set! (.-decompiledData this) decompiledData))
+
+  (method ^:private initEntries ^void [this]
+    (when (and (not (.isLazy this)) (not (.-entriesInitialized this)))
+      (locking this
+        (when-not (.-entriesInitialized this)
+          (let [entries (.getEntries (.-source this))]
+            (set! (.-classEntries this)
+                  (.toList (.map (.filter (.stream (.classes entries))
+                                          (lambda Predicate ^boolean [^IContextSource$Entry ent]
+                                            (== (.multirelease ent) -1)))
+                                 (method-ref Function
+                                             ^String [IContextSource$Entry]
+                                             IContextSource$Entry/.basePath))))
+            (set! (.-dirEntries this) (.directories entries))
+            (let [includeExtras (not (DecompilerContext/getOption "skip-extra-files"))]
+              (set! (.-otherEntries this) (^:diamond ArrayList.))
+              (for-each [^IContextSource$Entry entry (.others entries)]
+                (cond
+                  (.equals "fernflower_abstract_parameter_names.txt" (.basePath entry))
+                    (try
+                      (with-resources [^:final is (.getInputStream (.-source this) entry)]
+                        (let [data (.readAllBytes is)]
+                          (.loadAbstractMetadata
+                            (DecompilerContext/getStructContext)
+                            (String. data StandardCharsets/UTF_8))))
+                      (catch IOException ex
+                        (.writeMessage (DecompilerContext/getLogger)
+                                       "Failed to load abstract parameter names file"
+                                       IAlliinLogger$Severity/ERROR
+                                       ex)))
+                  includeExtras (.add (.-otherEntries this) entry)))
+              (set! (.-childContexts this) (.childContexts entries))
+              (set! (.-entriesInitialized this) true)))))))
+
+  (method ^:public getClassNames ^{:tag (List String)} [this]
+    (.initEntries this)
+    (.-classEntries this))
+
+  (method ^:public hasClass :throws [IOException] ^boolean [this ^String className]
+    (.hasClass (.-source this) className))
+
+  (method ^:public getClassBytes :throws [IOException] ^byte/1 [this ^String className]
+    (.getClassBytes (.-source this) className))
+
+  (method ^:public tryLoadClass :throws [IOException] ^StructClass [this ^String className]
+    (let [data (.getClassBytes this className)]
+      (when (some? data) (StructClass/create (DataInputFullStream. data) (.isOwn this)))))
+
+  (method ^:public getDirectoryNames ^{:tag (List String)} [this]
+    (.initEntries this)
+    (.-dirEntries this))
+
+  (method ^:public getOtherEntries ^{:tag (List IContextSource$Entry)} [this]
+    (.initEntries this)
+    (.-otherEntries this))
+
+  (method ^:public getChildContexts ^{:tag (List IContextSource)} [this]
+    (.initEntries this)
+    (.-childContexts this))
+
+  (method ^:public getName ^String [this] (.getName (.-source this)))
+
+  (method ^:public clear :throws [IOException] ^void [this]
+    (locking this
+      (set! (.-entriesInitialized this) false)
+      (set! (.-classEntries this) (List/of))
+      (set! (.-dirEntries this) (List/of))
+      (set! (.-otherEntries this) (List/of))))
+
+  (method ^:public save :throws [IOException] ^void [this
+                                                     ^{:tag (Function String StructClass)} loader]
+    (when-not (.isOwn this) (throw (IllegalStateException. "Trying to save non-own unit?")))
+    (.initEntries this)
+    (let [sink (.createOutputSink (.-source this) (.-resultSaver this))]
+      (when (nil? sink)
+        (throw (IllegalStateException.
+                 (java-str "Context source "
+                           (.-source this)
+                           " cannot be saved, but had a save requested."))))
+      (.begin sink)
+      (let [rootContext (DecompilerContext/getCurrentContext)
+            ^{:tag (Set String)} otherNames (cast
+                                              Set
+                                              (.collect
+                                                (.map
+                                                  (.stream (.-otherEntries this))
+                                                  (method-ref
+                                                    Function
+                                                    ^String [IContextSource$Entry]
+                                                    IContextSource$Entry/.path))
+                                                (Collectors/toSet)))]
+        (for-each [^String dirEntry (.-dirEntries this)]
+          (let [^:mutable write true]
+            (when-not (.isWhitelisted (.-classProcessor rootContext) dirEntry)
+              (set! write
+                    (.anyMatch (.stream otherNames)
+                               (lambda Predicate ^boolean [^String s] (.startsWith s dirEntry)))))
+            (when write (.acceptDirectory sink dirEntry))))
+        (for-each [^String otherEntry otherNames] (.acceptOther sink otherEntry))
+        (let [^{:tag (List (Future ?))} futures (^:diamond ArrayList.)
+              ^:mutable threads (Integer/parseInt
+                                  (cast String (DecompilerContext/getProperty "thread-count")))]
+          (when (<= threads 0) (set! threads (.availableProcessors (Runtime/getRuntime))))
+          (let [pool (ForkJoinPool. threads (ContextUnit/namingScheme) nil true)
+                ^{:tag (List ClassContext)} toDump (^:diamond ArrayList.
+                                                     (.size (.-classEntries this)))
+                ^{:tag (List ClassContext)} toProcess (^:diamond ArrayList.
+                                                        (.size (.-classEntries this)))
+                ^{:tag (Set String)} seen (^:diamond LinkedHashSet.)
+                ^{:tag (Set String)} processed (^:diamond LinkedHashSet.)
+                ^{:tag (List StructClass)} unwritten (^:diamond ArrayList.)]
+            (loop [^int i 0]
+              (when (< i (.size (.-classEntries this)))
+                (let [cl (cast StructClass
+                               (.apply loader (cast String (.get (.-classEntries this) i))))]
+                  (if (nil? cl)
+                      (do
+                        (.writeMessage (DecompilerContext/getLogger)
+                                       (java-str
+                                         "Skipping class that could not be read: "
+                                         (cast String (.get (.-classEntries this) i)))
+                                       IAlliinLogger$Severity/ERROR)
+                        (recur (unchecked-inc-int i)))
+                      (let [entryName (.getClassEntryName
+                                        (.-decompiledData this)
+                                        cl
+                                        (cast String (.get (.-classEntries this) i)))]
+                        (if (some? entryName)
+                            (if (.add seen (.-qualifiedName cl))
+                                (let [classCtx (ClassContext. cl entryName)]
+                                  (.add toDump classCtx)
+                                  (.add toProcess classCtx)
+                                  (.add processed (.-qualifiedName cl))
+                                  (recur (unchecked-inc-int i)))
+                                (do
+                                  (.writeMessage
+                                    (DecompilerContext/getLogger)
+                                    (java-str "Skipping writing already existing class: "
+                                              (.-qualifiedName cl))
+                                    IAlliinLogger$Severity/ERROR)
+                                  (recur (unchecked-inc-int i))))
+                            (do (.add unwritten cl) (recur (unchecked-inc-int i)))))))))
+            (for-each [^StructClass cl unwritten]
+              (when (and (not (.contains processed (.-qualifiedName cl)))
+                         (.processWithoutOutput (.-decompiledData this) cl))
+                (.add processed (.-qualifiedName cl))
+                (.add toProcess (ClassContext. cl nil))))
+            (for-each [^ClassContext classCtx toProcess]
+              (.add futures
+                    (.submit pool
+                             (lambda Runnable ^void []
+                               (.setContext this rootContext)
+                               (set! (.-ctx classCtx) (DecompilerContext/getCurrentContext))
+                               (try
+                                 (.processClass (.-decompiledData this) (.-cl classCtx))
+                                 (catch OutOfMemoryError oom (throw oom))
+                                 (catch Throwable thr
+                                   (.writeMessage
+                                     (DecompilerContext/getLogger)
+                                     (java-str "Class "
+                                               (.-qualifiedName (.-cl classCtx))
+                                               " couldn't be fully decompiled.")
+                                     thr)
+                                   (.onError classCtx thr))
+                                 (finally (DecompilerContext/setCurrentContext nil)))))))
+            (ContextUnit/waitForAll futures)
+            (.clear futures)
+            (for-each [^ClassContext classCtx toDump]
+              (if (nil? (.-pendingError classCtx))
+                  (.add futures
+                        (.submit pool
+                                 (lambda Runnable ^void []
+                                   (DecompilerContext/setCurrentContext (.-ctx classCtx))
+                                   (set! (.-classContent classCtx)
+                                         (.getClassContent (.-decompiledData this) (.-cl classCtx)))
+                                   (when (DecompilerContext/getOption "bytecode-source-mapping")
+                                     (set! (.-mapping classCtx)
+                                           (.getOriginalLinesMapping
+                                             (DecompilerContext/getBytecodeSourceMapper)))))))
+                  (let [buf (TextBuffer.)]
+                    (ClassWriter/writeException buf (.-pendingError classCtx))
+                    (set! (.-classContent classCtx) (.convertToStringAndAllowDataDiscard buf)))))
+            (ContextUnit/waitForAll futures)
+            (.clear futures)
+            (.shutdown pool)
+            (.set THREAD_ID 0)
+            (for-each [^ClassContext cls toDump]
+              (when (some? (.-classContent cls))
+                (.acceptClass sink
+                              (.-qualifiedName (.-cl cls))
+                              (.-entryName cls)
+                              (.-classContent cls)
+                              (.-mapping cls))))
+            (.close sink))))))
+
+  (method ^:private ^:static namingScheme ^ForkJoinPool$ForkJoinWorkerThreadFactory []
+    (lambda ForkJoinPool$ForkJoinWorkerThreadFactory ^ForkJoinWorkerThread [^ForkJoinPool pool]
+      (let [^ForkJoinWorkerThread thread (anon ForkJoinWorkerThread [pool])]
+        (.setName thread (java-str "alliin-DecompilerThread-" (.getAndIncrement THREAD_ID)))
+        thread)))
+
+  (method ^:public setContext ^void [this ^DecompilerContext rootContext]
+    (let [^:mutable current (DecompilerContext/getCurrentContext)]
+      (when (nil? current)
+        (set! current
+              (DecompilerContext. (^:diamond HashMap. (.-properties rootContext))
+                                  (.-logger rootContext)
+                                  (.-structContext rootContext)
+                                  (.-classProcessor rootContext)
+                                  (.-poolInterceptor rootContext)))
+        (set! (.-renamerFactory current) (.-renamerFactory rootContext))
+        (DecompilerContext/setCurrentContext current))))
+
+  (method ^:private ^:static waitForAll ^void [^{:tag (List (Future ?))} futures]
+    (loop [^int i (unchecked-subtract-int (.size futures) 1)]
+      (when (>= i 0)
+        (let [^{:tag (Future ?)} future (cast Future (.get futures i))]
+          (try
+            (.get future)
+            (catch ExecutionException e
+              (when (instance? CancelationManager$CanceledException (.getCause e))
+                (throw (cast CancelationManager$CanceledException (.getCause e))))
+              (if (instance? OutOfMemoryError (.getCause e))
+                  (throw (cast OutOfMemoryError (.getCause e)))
+                  (throw (RuntimeException. e))))
+            (catch InterruptedException e (throw (RuntimeException. e))))
+          (recur (unchecked-dec-int i))))))
+
+  (method ^:public isOwn ^boolean [this] (.-own this))
+
+  (method ^:public isRoot ^boolean [this] (.-root this))
+
+  (method ^:public isLazy ^boolean [this]
+    (and (not (.-own this)) (.isLazy (.-source this))))
+
+  (method close :throws [Exception] ^void [this]
+    (when (instance? AutoCloseable (.-source this)) (.close (cast AutoCloseable (.-source this))))
+    (.clear this))
+
+  (method ^:public getStream :throws [IOException] ^InputStream [this ^IContextSource$Entry entry]
+    (.getInputStream (.-source this) entry))
+
+  (defclass ^:static ^:final ClassContext
+    (field ^:private ^:final ^StructClass cl)
+
+    (field ^DecompilerContext ctx)
+
+    (field ^:private ^:final ^String entryName)
+
+    (field ^String classContent)
+
+    (field ^int/1 mapping)
+
+    (field ^:private ^Throwable pendingError)
+
+    (constructor [this ^StructClass cl ^String entryName]
+      (set! (.-cl this) cl)
+      (set! (.-entryName this) entryName))
+
+    (method onError ^void [this ^Throwable thr]
+      (if (nil? (.-pendingError this))
+          (set! (.-pendingError this) thr)
+          (.addSuppressed (.-pendingError this) thr)))))

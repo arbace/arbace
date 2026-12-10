@@ -1,0 +1,381 @@
+;; Converted from jdk26u src/java.base/share/classes/jdk/internal/module/ModulePatcher.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'jdk.internal.module)
+
+(import '(java.io Closeable File IOError IOException InputStream UncheckedIOException)
+        '(java.lang.module ModuleDescriptor$Builder
+                           ModuleDescriptor$Exports
+                           ModuleDescriptor$Opens
+                           ModuleDescriptor$Provides
+                           ModuleDescriptor$Requires
+                           ModuleDescriptor$Version
+                           ModuleReader
+                           ModuleReference)
+        '(java.net MalformedURLException URI URL)
+        '(java.nio ByteBuffer)
+        '(java.nio.file FileVisitOption Files Path Paths)
+        '(java.nio.file.attribute BasicFileAttributes)
+        '(java.util ArrayList HashMap HashSet List Map Map$Entry Optional Set)
+        '(java.util.function BiPredicate Consumer Function Predicate Supplier)
+        '(java.util.jar JarEntry JarFile)
+        '(java.util.stream Stream)
+        '(jdk.internal.access JavaLangModuleAccess SharedSecrets)
+        '(jdk.internal.loader Resource)
+        '(sun.net.www ParseUtil))
+
+(defclass ^:public ^:final ModulePatcher
+  (field ^:private ^:static ^:final ^JavaLangModuleAccess JLMA
+    (SharedSecrets/getJavaLangModuleAccess))
+
+  (field ^:private ^:final ^{:tag (Map String (List Path))} map)
+
+  (constructor ^:public [this ^{:tag (Map String (List String))} input]
+    (if (.isEmpty input)
+        (set! (.-map this) (Map/of))
+        (let [^{:tag (Map String (List Path))} map (^:diamond HashMap.)]
+          (for-each [^{:tag (Map$Entry String (List String))} e (.entrySet input)]
+            (let [mn (cast String (.getKey e))
+                  ^{:tag (List Path)} paths (.toList
+                                              (.map
+                                                (.stream (cast List (.getValue e)))
+                                                (method-ref Function ^Path [String] Paths/get)))]
+              (.put map mn paths)))
+          (set! (.-map this) map))))
+
+  (method ^:public patchIfNeeded ^ModuleReference [this ^ModuleReference mref]
+    (let [^:mutable descriptor (.descriptor mref)
+          mn (.name descriptor)
+          ^{:tag (List Path)} paths (cast List (.get map mn))]
+      (if (nil? paths)
+          mref
+          (let [^{:tag (Set String)} packages (^:diamond HashSet.)
+                isAutomatic (.isAutomatic descriptor)]
+            (try
+              (for-each [^Path file paths]
+                (cond
+                  (Files/isRegularFile file)
+                    (with-resources [^:final jf (JarFile. (.toString file))]
+                      (.forEach (.filter (.map (.filter
+                                                 (.stream jf)
+                                                 (lambda Predicate ^boolean [^JarEntry e]
+                                                   (and
+                                                     (not (.isDirectory e))
+                                                     (or
+                                                       (not isAutomatic)
+                                                       (.endsWith (.getName e) ".class")))))
+                                               (lambda Function ^String [^JarEntry e]
+                                                 (ModulePatcher/toPackageName file e)))
+                                         (method-ref Predicate [String] Checks/isPackageName))
+                                (method-ref Consumer [String] packages Set/.add)))
+                  (Files/isDirectory file)
+                    (let [top file]
+                      (with-resources [^:final ^{:tag (Stream Path)} stream (Files/find
+                                                                              top
+                                                                              Integer/MAX_VALUE
+                                                                              (lambda BiPredicate ^boolean [^Path path
+                                                                                                            ^BasicFileAttributes attrs]
+                                                                                (.isRegularFile
+                                                                                  attrs)))]
+                        (.forEach (.filter (.map
+                                             (.filter
+                                               stream
+                                               (lambda Predicate ^boolean [^Path path]
+                                                 (and
+                                                   (or
+                                                     (not isAutomatic)
+                                                     (.endsWith (.toString path) ".class"))
+                                                   (not (.isHidden this path)))))
+                                             (lambda Function ^String [^Path path]
+                                               (ModulePatcher/toPackageName top path)))
+                                           (method-ref Predicate [String] Checks/isPackageName))
+                                  (method-ref Consumer [String] packages Set/.add))))))
+              (catch IOException ioe (throw (UncheckedIOException. ioe))))
+            (.removeAll packages (.packages descriptor))
+            (when-not (.isEmpty packages)
+              (let [builder (.newModuleBuilder JLMA
+                                               (.name descriptor)
+                                               (.isAutomatic descriptor)
+                                               (.modifiers descriptor))]
+                (when-not (.isAutomatic descriptor)
+                  (.forEach (.requires descriptor)
+                            (method-ref Consumer
+                                        [ModuleDescriptor$Requires]
+                                        builder
+                                        ModuleDescriptor$Builder/.requires))
+                  (.forEach (.exports descriptor)
+                            (method-ref Consumer
+                                        [ModuleDescriptor$Exports]
+                                        builder
+                                        ModuleDescriptor$Builder/.exports))
+                  (.forEach (.opens descriptor)
+                            (method-ref Consumer
+                                        [ModuleDescriptor$Opens]
+                                        builder
+                                        ModuleDescriptor$Builder/.opens))
+                  (.forEach (.uses descriptor)
+                            (method-ref Consumer [String] builder ModuleDescriptor$Builder/.uses)))
+                (.forEach (.provides descriptor)
+                          (method-ref Consumer
+                                      [ModuleDescriptor$Provides]
+                                      builder
+                                      ModuleDescriptor$Builder/.provides))
+                (.ifPresent (.version descriptor)
+                            (method-ref Consumer
+                                        [ModuleDescriptor$Version]
+                                        builder
+                                        ModuleDescriptor$Builder/.version))
+                (.ifPresent (.mainClass descriptor)
+                            (method-ref Consumer
+                                        [String]
+                                        builder
+                                        ModuleDescriptor$Builder/.mainClass))
+                (.packages builder (.packages descriptor))
+                (.packages builder packages)
+                (set! descriptor (.build builder))))
+            (let [location (cast URI (.orElse (.location mref) nil))
+                  ^:mutable ^ModuleTarget target nil
+                  ^:mutable ^ModuleHashes recordedHashes nil
+                  ^:mutable ^ModuleHashes$HashSupplier hasher nil
+                  ^:mutable ^ModuleResolution mres nil]
+              (when (instance? ModuleReferenceImpl mref)
+                (let [impl (cast ModuleReferenceImpl mref)]
+                  (set! target (.moduleTarget impl))
+                  (set! recordedHashes (.recordedHashes impl))
+                  (set! hasher (.hasher impl))
+                  (set! mres (.moduleResolution impl))))
+              (ModuleReferenceImpl. descriptor
+                                    location
+                                    (lambda Supplier ^ModuleReader []
+                                      (PatchedModuleReader. paths mref))
+                                    this
+                                    target
+                                    recordedHashes
+                                    hasher
+                                    mres))))))
+
+  (method ^:public hasPatches ^boolean [this] (not (.isEmpty map)))
+
+  (method patchedModules ^{:tag (Set String)} [this] (.keySet map))
+
+  (defclass ^:public ^:static PatchedModuleReader
+    :implements [ModuleReader]
+
+    (field ^:private ^:final ^{:tag (List ResourceFinder)} finders)
+
+    (field ^:private ^:final ^ModuleReference mref)
+
+    (field ^:private ^:final ^URL delegateCodeSourceURL)
+
+    (field ^:private ^:volatile ^ModuleReader delegate)
+
+    (field ^:private ^:volatile ^boolean closed)
+
+    (constructor [this ^{:tag (List Path)} patches ^ModuleReference mref]
+      (let [^{:tag (List ResourceFinder)} finders (^:diamond ArrayList.)
+            ^:mutable initialized false]
+        (try
+          (for-each [^Path file patches]
+            (if (Files/isRegularFile file)
+                (.add finders (JarResourceFinder. file))
+                (.add finders (ExplodedResourceFinder. file))))
+          (set! initialized true)
+          (catch IOException ioe (throw (UncheckedIOException. ioe)))
+          (finally (when-not initialized (PatchedModuleReader/closeAll finders))))
+        (set! (.-finders this) finders)
+        (set! (.-mref this) mref)
+        (set! (.-delegateCodeSourceURL this) (PatchedModuleReader/codeSourceURL mref))))
+
+    (method ^:private ^:static closeAll ^void [^{:tag (List ResourceFinder)} finders]
+      (for-each [^ResourceFinder finder finders] (try (.close finder) (catch IOException ioe))))
+
+    (method ^:private ^:static codeSourceURL ^URL [^ModuleReference mref]
+      (try
+        (let [^{:tag (Optional URI)} ouri (.location mref)]
+          (when (.isPresent ouri) (return (.toURL (cast URI (.get ouri))))))
+        (catch MalformedURLException e))
+      nil)
+
+    (method ^:private delegate :throws [IOException] ^ModuleReader [this]
+      (let [^:mutable r delegate]
+        (when (nil? r)
+          (locking this (set! r delegate) (when (nil? r) (set! delegate (set! r (.open mref))))))
+        r))
+
+    (method ^:private ensureOpen :throws [IOException] ^void [this]
+      (when closed (throw (IOException. "ModuleReader is closed"))))
+
+    (method ^:private findResourceInPatch :throws [IOException] ^Resource [this ^String name]
+      (when-not (.equals name "module-info.class")
+        (for-each [^ResourceFinder finder finders]
+          (let [r (.find finder name)] (when (some? r) (return r)))))
+      nil)
+
+    (method ^:public findResource :throws [IOException] ^Resource [this ^String name]
+      (java-assert (not closed) "module reader is closed")
+      (let [r (.findResourceInPatch this name)]
+        (if (some? r)
+            r
+            (let [bb (cast ByteBuffer (.orElse (.read (.delegate this) name) nil))]
+              (when (some? bb)
+                (anon Resource []
+                  (method ^:private shouldNotGetHere :type-params [T] ^T [this
+                                                                          ^{:tag (Class T)} type]
+                    (throw (InternalError. "should not get here")))
+
+                  (method ^:public getName ^String [this]
+                    (cast String (.shouldNotGetHere this String)))
+
+                  (method ^:public getURL ^URL [this]
+                    (cast URL (.shouldNotGetHere this URL)))
+
+                  (method ^:public getCodeSourceURL ^URL [this] delegateCodeSourceURL)
+
+                  (method ^:public getByteBuffer :throws [IOException] ^ByteBuffer [this]
+                    bb)
+
+                  (method ^:public getInputStream :throws [IOException] ^InputStream [this]
+                    (cast InputStream (.shouldNotGetHere this InputStream)))
+
+                  (method ^:public getContentLength :throws [IOException] ^int [this]
+                    (.intValue (cast Integer (.shouldNotGetHere this Integer/TYPE))))))))))
+
+    (method ^:public find :throws [IOException] ^{:tag (Optional URI)} [this ^String name]
+      (.ensureOpen this)
+      (let [r (.findResourceInPatch this name)]
+        (if (some? r)
+            (let [uri (URI/create (.toString (.getURL r)))] (Optional/of uri))
+            (.find (.delegate this) name))))
+
+    (method ^:public open :throws [IOException] ^{:tag (Optional InputStream)} [this ^String name]
+      (.ensureOpen this)
+      (let [r (.findResourceInPatch this name)]
+        (if (some? r) (Optional/of (.getInputStream r)) (.open (.delegate this) name))))
+
+    (method ^:public read :throws [IOException] ^{:tag (Optional ByteBuffer)} [this ^String name]
+      (.ensureOpen this)
+      (let [r (.findResourceInPatch this name)]
+        (if (some? r)
+            (let [bb (.getByteBuffer r)] (java-assert (not (.isDirect bb))) (Optional/of bb))
+            (.read (.delegate this) name))))
+
+    (method ^:public release ^void [this ^ByteBuffer bb]
+      (when (.isDirect bb)
+        (try (.release (.delegate this) bb) (catch IOException ioe (throw (InternalError. ioe))))))
+
+    (method ^:public list :throws [IOException] ^{:tag (Stream String)} [this]
+      (.ensureOpen this)
+      (let [^:mutable ^{:tag (Stream String)} s (.list (.delegate this))]
+        (for-each [^ResourceFinder finder finders] (set! s (Stream/concat s (.list finder))))
+        (.distinct s)))
+
+    (method ^:public close :throws [IOException] ^void [this]
+      (when-not closed
+        (set! closed true)
+        (PatchedModuleReader/closeAll finders)
+        (.close (.delegate this)))))
+
+  (defclass ^:private ^:static ^:interface ResourceFinder
+    :extends [Closeable]
+
+    (method find :throws [IOException] ^Resource [this ^String name])
+
+    (method list :throws [IOException] ^{:tag (Stream String)} [this]))
+
+  (defclass ^:private ^:static JarResourceFinder
+    :implements [ResourceFinder]
+
+    (field ^:private ^:final ^JarFile jf)
+
+    (field ^:private ^:final ^URL csURL)
+
+    (constructor :throws [IOException] [this ^Path path]
+      (set! (.-jf this) (JarFile. (.toString path)))
+      (set! (.-csURL this) (.toURL (.toUri path))))
+
+    (method ^:public close :throws [IOException] ^void [this] (.close jf))
+
+    (method ^:public find :throws [IOException] ^Resource [this ^String name]
+      (let [entry (.getJarEntry jf name)]
+        (when (some? entry)
+          (anon Resource []
+            (method ^:public getName ^String [this] name)
+
+            (method ^:public getURL ^URL [this]
+              (let [encodedPath (ParseUtil/encodePath name false)]
+                (try
+                  (let [result (URL. (java-str "jar:" csURL "!/" encodedPath))] result)
+                  (catch MalformedURLException e nil))))
+
+            (method ^:public getCodeSourceURL ^URL [this] csURL)
+
+            (method ^:public getByteBuffer :throws [IOException] ^ByteBuffer [this]
+              (with-resources [^:final in (.getInputStream this)]
+                (let [bytes (.readAllBytes in)] (ByteBuffer/wrap bytes))))
+
+            (method ^:public getInputStream :throws [IOException] ^InputStream [this]
+              (.getInputStream jf entry))
+
+            (method ^:public getContentLength :throws [IOException] ^int [this]
+              (let [size (.getSize entry)] (if (> size Integer/MAX_VALUE) -1 (unchecked-int size))))))))
+
+    (method ^:public list :throws [IOException] ^{:tag (Stream String)} [this]
+      (.map (.stream jf) (method-ref Function ^String [JarEntry] JarEntry/.getName))))
+
+  (defclass ^:private ^:static ExplodedResourceFinder
+    :implements [ResourceFinder]
+
+    (field ^:private ^:final ^Path dir)
+
+    (constructor [this ^Path dir] (set! (.-dir this) dir))
+
+    (method ^:public close ^void [this])
+
+    (method ^:public find :throws [IOException] ^Resource [this ^String name]
+      (let [file (Resources/toFilePath dir name)]
+        (when (some? file) (.newResource this name dir file))))
+
+    (method ^:private newResource ^Resource [this ^String name ^Path top ^Path file]
+      (anon Resource []
+        (method ^:public getName ^String [this] name)
+
+        (method ^:public getURL ^URL [this]
+          (try (.toURL (.toUri file)) (catch [IOException IOError] e nil)))
+
+        (method ^:public getCodeSourceURL ^URL [this]
+          (try (.toURL (.toUri top)) (catch [IOException IOError] e nil)))
+
+        (method ^:public getByteBuffer :throws [IOException] ^ByteBuffer [this]
+          (ByteBuffer/wrap (Files/readAllBytes file)))
+
+        (method ^:public getInputStream :throws [IOException] ^InputStream [this]
+          (Files/newInputStream file))
+
+        (method ^:public getContentLength :throws [IOException] ^int [this]
+          (let [size (Files/size file)] (if (> size Integer/MAX_VALUE) -1 (unchecked-int size))))))
+
+    (method ^:public list :throws [IOException] ^{:tag (Stream String)} [this]
+      (.filter (.map (Files/walk dir Integer/MAX_VALUE (new FileVisitOption/1 []))
+                     (lambda Function ^String [^Path f] (Resources/toResourceName dir f)))
+               (lambda Predicate ^boolean [^String s] (not (.isEmpty s))))))
+
+  (method ^:private ^:static toPackageName ^String [^Path top ^Path file]
+    (let [entry (.relativize top file)
+          parent (.getParent entry)]
+      (if (nil? parent)
+          (ModulePatcher/warnIfModuleInfo top (.toString entry))
+          (.replace (.toString parent) File/separatorChar \.))))
+
+  (method ^:private isHidden ^boolean [this ^Path file]
+    (try (Files/isHidden file) (catch IOException ioe false)))
+
+  (method ^:private ^:static toPackageName ^String [^Path file ^JarEntry entry]
+    (let [name (.getName entry)
+          index (.lastIndexOf name "/")]
+      (if (== index -1)
+          (ModulePatcher/warnIfModuleInfo file name)
+          (.replace (.substring name 0 index) \/ \.))))
+
+  (method ^:private ^:static warnIfModuleInfo ^String [^Path file ^String e]
+    (when (.equals e "module-info.class")
+      (.println System/err (java-str "WARNING: " e " ignored in patch: " file)))
+    ""))

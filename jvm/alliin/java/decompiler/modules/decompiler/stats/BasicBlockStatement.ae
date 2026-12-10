@@ -1,0 +1,111 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/stats/BasicBlockStatement.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.stats)
+
+(import '(decompiler.code Instruction InstructionSequence)
+        '(decompiler.code.cfg BasicBlock)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler ExprProcessor)
+        '(decompiler.modules.decompiler.exps Exprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             Pattern
+                                             VarExprent)
+        '(decompiler.util StartEndPair TextBuffer)
+        '(java.util ArrayList BitSet List))
+
+(defclass ^:public ^:final BasicBlockStatement
+  :extends Statement
+
+  (field ^:private ^:final ^BasicBlock block)
+
+  (field ^:private ^boolean removableMonitorexit)
+
+  (constructor ^:public [this ^BasicBlock block]
+    (super. Statement$StatementType/BASIC_BLOCK (.-id block))
+    (set! (.-block this) block)
+    (let [coun (DecompilerContext/getCounterContainer)]
+      (when (>= (.-id this) (.getCounter coun 0))
+        (.setCounter coun 0 (unchecked-add-int (.-id this) 1)))
+      (let [instr (.getLastInstruction block)]
+        (when (some? instr)
+          (cond
+            (and (== (.-group instr) 2) (not (== (.-opcode instr) 167)))
+              (set! (.-lastBasicType this) Statement$LastBasicType/IF)
+            (== (.-group instr) 3) (set! (.-lastBasicType this) Statement$LastBasicType/SWITCH)))
+        (.buildMonitorFlags this))))
+
+  (method ^:public markMonitorexitDead ^void [this]
+    (let [seq (.getSeq (.getBlock this))]
+      (when (and (some? seq) (not (.isEmpty seq)))
+        (loop [^int i 0]
+          (if (< i (.length seq))
+              (if (== (.-opcode (.getInstr seq i)) 195)
+                  (.setRemovableMonitorexit this true)
+                  (recur (unchecked-inc-int i)))
+              nil)))))
+
+  (method ^:public getBasichead ^BasicBlockStatement [this] this)
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (let [tb (ExprProcessor/listToJava (.-varDefinitions this) indent)
+          islabeled (.isLabeled this)]
+      (when islabeled
+        (.appendLineSeparator
+          (.append (.append (.append (.append (.appendIndent tb indent) "label") (.-id this)) \:)
+                   "// $AL: Invalid label!")))
+      (.append tb (ExprProcessor/listToJava (.-exprents this) indent))
+      tb))
+
+  (method ^:public getSimpleCopy ^Statement [this]
+    (let [newblock (BasicBlock. (.getCounterAndIncrement (DecompilerContext/getCounterContainer) 0))
+          seq (InstructionSequence.)]
+      (for-each [^Instruction instr (.getSeq (.-block this))] (.addInstruction seq (.clone instr)))
+      (.setSeq newblock seq)
+      (BasicBlockStatement. newblock)))
+
+  (method ^:public getImplicitlyDefinedVars ^{:tag (List VarExprent)} [this]
+    (when (and (some? (.getExprents this)) (> (.size (.getExprents this)) 0))
+      (let [^{:tag (List VarExprent)} vars (^:diamond ArrayList.)]
+        (for-each [^Exprent exp (.getExprents this)]
+          (let [^{:tag (List Exprent)} inner (.getAllExprents exp true)]
+            (.add inner exp)
+            (for-each [^Exprent exprent inner]
+              (when-instance [^FunctionExprent func exprent]
+                (when (identical? (.getFuncType func) FunctionExprent$FunctionType/INSTANCEOF)
+                  (when (> (.size (.getLstOperands func)) 2)
+                    (.addAll vars (.getPatternVars (cast Pattern (.get (.getLstOperands func) 2))))))))))
+        vars)))
+
+  (method ^:public isRemovableMonitorexit ^boolean [this]
+    (.-removableMonitorexit this))
+
+  (method ^:public setRemovableMonitorexit ^void [this ^boolean removableMonitorexit]
+    (set! (.-removableMonitorexit this) removableMonitorexit))
+
+  (method ^:public ^:static create ^BasicBlockStatement []
+    (let [stat (BasicBlockStatement.
+                 (BasicBlock. (.getCounterAndIncrement (DecompilerContext/getCounterContainer) 0)))]
+      (.setExprents stat (^:diamond ArrayList.))
+      stat))
+
+  (method ^:public hasBasicSuccEdge ^boolean [this] true)
+
+  (method ^:public getBlock ^BasicBlock [this] (.-block this))
+
+  (method ^:public replaceExprent ^void [this ^Exprent oldexpr ^Exprent newexpr]
+    (loop [^int i 0]
+      (if (< i (.size (.-exprents this)))
+          (if (identical? (.get (.-exprents this) i) oldexpr)
+              (do (.set (.-exprents this) i newexpr) (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i)))
+          nil)))
+
+  (method ^:public getStartEndRange ^StartEndPair [this]
+    (if (> (.size (.-block this)) 0)
+        (StartEndPair. (.getStartInstruction (.-block this)) (.getEndInstruction (.-block this)))
+        (let [range (BitSet.)]
+          (.getOffset this range)
+          (if (.isEmpty range)
+              (StartEndPair. 0 0)
+              (StartEndPair. (.nextSetBit range 0) (unchecked-subtract-int (.length range) 1)))))))

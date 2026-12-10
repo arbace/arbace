@@ -1,0 +1,180 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/struct/gen/MethodDescriptor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.struct.gen)
+
+(import '(decompiler.main ClassesProcessor
+                          ClassesProcessor$ClassNode
+                          ClassesProcessor$ClassNode$Type
+                          DecompilerContext)
+        '(decompiler.main.extern IAlliinLogger$Severity)
+        '(decompiler.modules.decompiler.vars VarVersionPair)
+        '(decompiler.struct StructMethod)
+        '(decompiler.struct.gen.generics GenericMethodDescriptor)
+        '(java.util ArrayList Arrays List Objects)
+        '(java.util.function Predicate))
+
+(defclass ^:public ^:final MethodDescriptor
+  (field ^:public ^:final ^VarType/1 params)
+
+  (field ^:public ^:final ^VarType ret)
+
+  (field ^:private ^:final ^String descriptor)
+
+  (field ^:public ^GenericMethodDescriptor genericInfo)
+
+  (constructor ^:private [this ^VarType/1 params ^VarType ret ^String descriptor]
+    (set! (.-params this) params)
+    (set! (.-ret this) ret)
+    (set! (.-descriptor this) descriptor))
+
+  (method ^:public ^:static parseDescriptor ^MethodDescriptor [^String descriptor]
+    (let [parenth (.lastIndexOf descriptor 41)]
+      (when (or (or (< (.length descriptor) 2) (< parenth 0)) (not (== (.charAt descriptor 0) \()))
+        (throw (IllegalArgumentException. (java-str "Invalid descriptor: " descriptor))))
+      (let [^:mutable ^VarType/1 params nil]
+        (if (> parenth 1)
+            (let [parameters (.substring descriptor 1 parenth)
+                  ^{:tag (List String)} lst (^:diamond ArrayList.)
+                  ^:mutable ^int indexFrom -1
+                  len (.length parameters)]
+              (let [^:mutable ^int index 0]
+                (while (< index len)
+                  (switch (.charAt parameters index)
+                    \L
+                      (let [ind (.indexOf parameters ";" index)]
+                        (.add lst
+                              (.substring parameters
+                                          (if (< indexFrom 0) index indexFrom)
+                                          (unchecked-add-int ind 1)))
+                        (set! index ind)
+                        (set! indexFrom -1))
+                    \[ (when (< indexFrom 0) (set! indexFrom index))
+                    (do
+                      (.add lst
+                            (.substring parameters
+                                        (if (< indexFrom 0) index indexFrom)
+                                        (unchecked-add-int index 1)))
+                      (set! indexFrom -1)))
+                  (set! index (unchecked-inc-int index))))
+              (set! params (new VarType/1 (.size lst)))
+              (loop [^int i 0]
+                (when (< i (.size lst))
+                  (aset params i (VarType. (cast String (.get lst i))))
+                  (recur (unchecked-inc-int i)))))
+            (set! params VarType/EMPTY_ARRAY))
+        (let [ret (VarType. (.substring descriptor (unchecked-add-int parenth 1)))]
+          (MethodDescriptor. params ret descriptor)))))
+
+  (method ^:public ^:static parseDescriptor ^MethodDescriptor [^StructMethod struct
+                                                               ^ClassesProcessor$ClassNode node]
+    (let [md (MethodDescriptor/parseDescriptor (.getDescriptor struct))
+          ^:mutable sig (.getSignature struct)]
+      (when (some? sig)
+        (when (some? node)
+          (let [methodWrapper (.getMethodWrapper
+                                (.getWrapper node)
+                                (.getName struct)
+                                (.getDescriptor struct))
+                init (and
+                       (.equals "<init>" (.getName struct))
+                       (not (identical? (.-type node) ClassesProcessor$ClassNode$Type/ANONYMOUS)))
+                ^:mutable ^long actualParams (alength (.-params md))
+                ^{:tag (List VarVersionPair)} sigFields (when (some? methodWrapper)
+                                                          (.-synthParameters methodWrapper))]
+            (if (nil? sigFields)
+                (when (and init (DecompilerContext/getOption "decompile-enums"))
+                  (let [^:mutable className (.getClassQualifiedName struct)]
+                    (when (DecompilerContext/getOption "rename-members")
+                      (set! className
+                            (.getOldName (DecompilerContext/getPoolInterceptor) className))
+                      (when (nil? className) (set! className (.getClassQualifiedName struct))))
+                    (when (.hasModifier (.getClass (DecompilerContext/getStructContext) className)
+                                        ClassesProcessor/AVERAGE_CLASS_SIZE)
+                      (set! actualParams (unchecked-subtract actualParams 2)))))
+                (set! actualParams
+                      (.count (.filter (.stream sigFields)
+                                       (method-ref Predicate [VarVersionPair] Objects/isNull)))))
+            (when-not (== actualParams (.size (.-parameterTypes sig)))
+              (when (or (nil? sigFields)
+                        (not (== (.size sigFields) (.size (.-parameterTypes sig)))))
+                (let [message (java-str
+                                "Descriptor and signature parameter counts mismatch, assuming ok: "
+                                (.getClassQualifiedName struct)
+                                " "
+                                (.getName struct)
+                                (.getDescriptor struct))]
+                  (.writeMessage (DecompilerContext/getLogger) message IAlliinLogger$Severity/WARN)
+                  (.addGenericDescriptor md sig)
+                  (return md)))
+              (let [message (java-str
+                              "Descriptor and signature parameter counts mismatch, attempting to correct: "
+                              (.getClassQualifiedName struct)
+                              " "
+                              (.getName struct)
+                              (.getDescriptor struct))]
+                (.writeMessage (DecompilerContext/getLogger) message IAlliinLogger$Severity/WARN)
+                (let [^{:tag (List VarType)} newVarTypes (^:diamond ArrayList.)]
+                  (loop [^int i 0]
+                    (if (< i (.size sigFields))
+                        (if (nil? (.get sigFields i))
+                            (do
+                              (.add newVarTypes (cast VarType (.get (.-parameterTypes sig) i)))
+                              (recur (unchecked-inc-int i)))
+                            (recur (unchecked-inc-int i)))
+                        nil))
+                  (set! sig
+                        (GenericMethodDescriptor.
+                          (.-typeParameters sig)
+                          (.-typeParameterBounds sig)
+                          newVarTypes
+                          (.-returnType sig)
+                          (.-exceptionTypes sig))))))))
+        (.addGenericDescriptor md sig))
+      md))
+
+  (method ^:public addGenericDescriptor ^void [this ^GenericMethodDescriptor desc]
+    (set! (.-genericInfo this) desc))
+
+  (method ^:public buildNewDescriptor ^String [this ^NewClassNameBuilder builder]
+    (let [^:mutable updated false
+          ^:mutable ^VarType/1 newParams nil]
+      (if (> (alength (.-params this)) 0)
+          (do
+            (set! newParams (.clone (.-params this)))
+            (loop [^int i 0]
+              (when (< i (alength (.-params this)))
+                (let [substitute (MethodDescriptor/buildNewType (aget (.-params this) i) builder)]
+                  (if (some? substitute)
+                      (do
+                        (aset newParams i substitute)
+                        (set! updated true)
+                        (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i)))))))
+          (set! newParams VarType/EMPTY_ARRAY))
+      (let [^:mutable newRet (.-ret this)
+            substitute (MethodDescriptor/buildNewType (.-ret this) builder)]
+        (when (some? substitute) (set! newRet substitute) (set! updated true))
+        (when-not (not updated)
+          (let [res (StringBuilder. "(")]
+            (for-each [^VarType param newParams] (.append res param))
+            (.append (.append res ")") (.toString newRet))
+            (.toString res))))))
+
+  (method ^:private ^:static buildNewType ^VarType [^VarType type ^NewClassNameBuilder builder]
+    (when (identical? (.-type type) CodeType/OBJECT)
+      (let [newClassName (.buildNewClassname builder (.-value type))]
+        (when (some? newClassName) (return (VarType. (.-type type) (.-arrayDim type) newClassName)))))
+    nil)
+
+  (method ^:public toString ^String [this] (.-descriptor this))
+
+  (method ^:public equals ^boolean [this o]
+    (if (identical? o this)
+        true
+        (if-instance [^MethodDescriptor md o]
+          (and (.equals (.-ret this) (.-ret md)) (Arrays/equals (.-params this) (.-params md)))
+          false)))
+
+  (method ^:public hashCode ^int [this]
+    (let [result (.hashCode (.-ret this))]
+      (unchecked-add-int (unchecked-multiply-int 31 result) (alength (.-params this))))))

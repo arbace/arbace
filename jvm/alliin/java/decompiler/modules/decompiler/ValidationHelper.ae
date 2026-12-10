@@ -1,0 +1,421 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/ValidationHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.modules.decompiler.exps ExitExprent ExitExprent$Type Exprent VarExprent)
+        '(decompiler.modules.decompiler.flow DirectEdge
+                                             DirectEdgeType
+                                             DirectGraph
+                                             DirectNode
+                                             DirectNodeType
+                                             FlattenStatementsHelper)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              CatchStatement
+                                              DoStatement
+                                              DummyExitStatement
+                                              IfStatement
+                                              RootStatement
+                                              Statement
+                                              Statement$StatementType)
+        '(decompiler.modules.decompiler.vars VarVersionNode VarVersionPair VarVersionsGraph)
+        '(decompiler.struct.gen VarType)
+        '(decompiler.util DotExporter)
+        '(decompiler.util.collections ListStack VBStyleCollection)
+        '(java.util Deque HashMap HashSet LinkedList Map Set)
+        '(java.util.function Predicate))
+
+(defclass ^:public ^:final ValidationHelper
+  (field ^:public ^:static ^:final ^boolean VALIDATE
+    (.equals (System/getProperty "VALIDATE_DECOMPILED_CODE" "false") "true"))
+
+  (method ^:public ^:static validateStatement ^void [^RootStatement statement]
+    (when VALIDATE
+      (let [^{:tag (VBStyleCollection Statement Integer)} statements (^:diamond VBStyleCollection.)
+            ^{:tag (Deque Statement)} stack (^:diamond LinkedList.)]
+        (.push stack (.getDummyExit statement))
+        (.push stack statement)
+        (while (not (.isEmpty stack))
+          (let [stat (cast Statement (.pop stack))]
+            (.putWithKey statements stat (Integer/valueOf (.-id stat)))
+            (.addAll stack (.getStats stat))))
+        (for-each [^Statement stat statements]
+          (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+            (ValidationHelper/validateEdgeContext statements stat edge))
+          (for-each [^StatEdge edge (.getAllPredecessorEdges stat)]
+            (ValidationHelper/validateEdgeContext statements stat edge))
+          (for-each [^StatEdge edge (.getLabelEdges stat)]
+            (ValidationHelper/validateEdgeContext statements stat edge))
+          (when (some? (.getExprents stat))
+            (for-each [^Exprent exprent (.getExprents stat)]
+              (ValidationHelper/validateExprent exprent)))
+          (when (and (and (not (.contains statements (.getFirst stat)))
+                          (not (instance? DummyExitStatement stat)))
+                     (not (instance? BasicBlockStatement stat)))
+            (throw (IllegalStateException.
+                     (java-str "Non-existing first statement: [" stat "] " (.getFirst stat)))))
+          (when (and (and (not (.contains (.getStats stat) (.getFirst stat)))
+                          (not (instance? DummyExitStatement stat)))
+                     (not (instance? BasicBlockStatement stat)))
+            (throw
+              (IllegalStateException.
+                (java-str "Stat doesn't contain first statement: [" stat "] " (.getFirst stat)))))
+          (for-each [^Statement statStat (.getStats stat)]
+            (when-not (identical? (.getParent statStat) stat)
+              (throw (IllegalStateException.
+                       (java-str "Statement parent is not set correctly ["
+                                 statStat
+                                 "]: Expected "
+                                 stat
+                                 " but was "
+                                 (.getParent statStat))))))
+          (ValidationHelper/validateSingleStatement stat))
+        (let [^:mutable ^DirectGraph directGraph nil]
+          (try
+            (let [flatten (FlattenStatementsHelper.)]
+              (set! directGraph (.buildDirectGraph flatten statement)))
+            (catch Throwable e (throw (IllegalStateException. "Failed to build direct graph" e))))
+          (ValidationHelper/validateDGraph directGraph statement)))))
+
+  (method ^:private ^:static validateEdgeContext ^void [^{:tag (VBStyleCollection Statement Integer)} statements
+                                                        ^Statement stat ^StatEdge edge]
+    (when-not (.contains statements (.getSource edge))
+      (throw (IllegalStateException.
+               (java-str "Edge pointing from non-existing statement: [" stat "] " edge))))
+    (when-not (.contains statements (.getDestination edge))
+      (throw (IllegalStateException.
+               (java-str "Edge pointing to non-existing statement: [" stat "] " edge))))
+    (when (and (some? (.-closure edge)) (not (.contains statements (.-closure edge))))
+      (throw (IllegalStateException. (java-str "Edge with non-existing closure: [" stat "] " edge))))
+    (ValidationHelper/validateEdge edge))
+
+  (method ^:public ^:static validateEdge ^void [^StatEdge edge]
+    (when VALIDATE
+      (when (and (.-labeled edge) (nil? (.-closure edge))) nil)
+      (when-not (ValidationHelper/isSuccessor (.getSource edge) edge)
+        (throw (IllegalStateException.
+                 (java-str "Edge pointing from statement but it isn't a successor: "
+                           (.getSource edge)
+                           " "
+                           edge))))
+      (when-not (.contains (.getAllPredecessorEdges (.getDestination edge)) edge)
+        (throw (IllegalStateException.
+                 (java-str "Edge pointing to statement but it isn't a predecessor: " edge))))
+      (when (and (and (.-labeled edge) (== (.getType edge) 4))
+                 (not (.contains (.getLabelEdges (.getDestination edge)) edge)))
+        nil)
+      (switch (.getType edge)
+        1 (when (some? (.-closure edge)) nil)
+        4
+          (do
+            (when (nil? (.-closure edge))
+              (throw (IllegalStateException.
+                       (java-str "Break edge with break type, but no closure: " edge))))
+            (when (identical? (.-type (.-closure edge)) Statement$StatementType/BASIC_BLOCK)
+              (throw (IllegalStateException. (java-str "Break edge closure to basic block: " edge))))
+            (when (and (identical? (.getSource edge) (.-closure edge))
+                       (not (.-phantomContinue edge)))
+              (throw (IllegalStateException.
+                       (java-str "Break edge with closure pointing to itself: " edge))))
+            (when (identical? (.getDestination edge) (.-closure edge))
+              (throw (IllegalStateException.
+                       (java-str "Break edge with closure pointing to itself: " edge))))
+            (when (identical? (.getSource edge) (.getDestination edge))
+              (throw (IllegalStateException. (java-str "Break edge pointing to itself: " edge))))
+            (when (and (not (instance? DummyExitStatement (.getDestination edge)))
+                       (not (MergeHelper/isDirectPath (.-closure edge) (.getDestination edge))))
+              (throw (IllegalStateException.
+                       (java-str "Break edge with closure with invalid direct path: " edge)))))
+        8
+          (do
+            (when (nil? (.-closure edge))
+              (throw (IllegalStateException.
+                       (java-str "Continue edge with continue type, but no closure: " edge))))
+            (when-not (identical? (.-closure edge) (.getDestination edge))
+              (throw (IllegalStateException.
+                       (java-str "Continue edge with closure pointing to different destination: "
+                                 edge))))
+            (when-not (instance? DoStatement (.getDestination edge))
+              (throw (IllegalStateException.
+                       (java-str "Continue edge where closure isn't pointing to a do: " edge)))))
+        32
+          (do
+            (when (nil? (.-closure edge))
+              (throw
+                (IllegalStateException.
+                  (java-str "Finally exit edge with finally exit type, but no closure: " edge))))
+            (when-not (instance? DummyExitStatement (.getDestination edge))
+              (throw (IllegalStateException.
+                       (java-str
+                         "Finally exit edge where closure isn't pointing to the dummy exit: "
+                         edge))))))))
+
+  (method ^:public ^:static validateSingleStatement ^void [^Statement stat]
+    (when VALIDATE
+      (when (and (identical? (.-type stat) Statement$StatementType/BASIC_BLOCK)
+                 (.isEmpty (.getAllSuccessorEdges stat)))
+        (throw (IllegalStateException. (java-str "Basic block " stat " has no edges"))))
+      (switch (.-type stat)
+        IF (ValidationHelper/validateIfStatement (cast IfStatement stat))
+        TRY_CATCH (ValidationHelper/validateTrycatchStatement (cast CatchStatement stat)))))
+
+  (method ^:public ^:static validateTrycatchStatement ^void [^CatchStatement catchStat]
+    (when (and (== (.size (.getStats catchStat)) 1) (.isEmpty (.getResources catchStat)))
+      (throw (IllegalStateException. (java-str "Try statement with single statement: " catchStat)))))
+
+  (method ^:public ^:static validateIfStatement ^void [^IfStatement ifStat]
+    (when VALIDATE
+      (let [^{:tag (VBStyleCollection Statement Integer)} stats (.getStats ifStat)]
+        (when (nil? (.getFirst ifStat))
+          (throw (IllegalStateException.
+                   (java-str "If statement without a first statement: " ifStat))))
+        (when-not (.contains stats (.getFirst ifStat))
+          (throw (IllegalStateException.
+                   (java-str "If statement does not contain own first statement: " ifStat))))
+        (when (nil? (.getIfEdge ifStat))
+          (throw (IllegalStateException. (java-str "If statement without an if edge: " ifStat))))
+        (when (some? (.getIfstat ifStat))
+          (when-not (identical? (.getDestination (.getIfEdge ifStat)) (.getIfstat ifStat))
+            (throw (IllegalStateException.
+                     (java-str "If statement if edge destination is not ifStat: "
+                               ifStat
+                               " (destination is: "
+                               (.getDestination (.getIfEdge ifStat))
+                               " but ifStat is: "
+                               (.getIfstat ifStat)
+                               ")"))))
+          (when-not (.contains stats (.getIfstat ifStat))
+            (throw (IllegalStateException.
+                     (java-str "If statement does not contain own ifStat: " ifStat)))))
+        (if (== (.-iftype ifStat) 0)
+            (do
+              (when (some? (.getElseEdge ifStat))
+                (throw (IllegalStateException.
+                         (java-str "If statement with unexpected else edge: " ifStat))))
+              (when (.isEmpty (.getSuccessorEdges ifStat 1073741824))
+                (throw (IllegalStateException.
+                         (java-str "If statement with no else edge and no successors: " ifStat))))
+              (when (> (.size (.getSuccessorEdges ifStat 1073741824)) 1)
+                (throw (IllegalStateException.
+                         (java-str "If statement with more than one successor: "
+                                   ifStat
+                                   " (successors: "
+                                   (.getSuccessorEdges ifStat 1073741824)
+                                   ")")))))
+            (do
+              (when-not (== (.-iftype ifStat) 1)
+                (throw (IllegalStateException. (java-str "Unknown if type: " ifStat))))
+              (when (nil? (.getElseEdge ifStat))
+                (throw (IllegalStateException.
+                         (java-str "IfElse statement without else edge: " ifStat))))
+              (when (nil? (.getIfstat ifStat))
+                (throw (IllegalStateException.
+                         (java-str "IfElse statement without ifStat: " ifStat))))
+              (when (nil? (.getElsestat ifStat))
+                (throw (IllegalStateException.
+                         (java-str "IfElse statement without elseStat: " ifStat))))
+              (when-not (identical? (.getDestination (.getElseEdge ifStat)) (.getElsestat ifStat))
+                (throw (IllegalStateException.
+                         (java-str "IfElse statement else edge destination is not elseStat: "
+                                   ifStat))))
+              (when-not (.contains stats (.getElsestat ifStat))
+                (throw (IllegalStateException.
+                         (java-str "IfElse statement does not contain own elseStat: " ifStat))))))
+        (when (and (some? (.getIfEdge ifStat))
+                   (not (identical? (.getSource (.getIfEdge ifStat)) (.getFirst ifStat))))
+          (throw (IllegalStateException.
+                   (java-str "If statement if edge source is not first statement: ["
+                             (.getIfEdge ifStat)
+                             "] "
+                             ifStat
+                             " (source is: "
+                             (.getSource (.getIfEdge ifStat))
+                             " but first is: "
+                             (.getFirst ifStat)
+                             ")"))))
+        (when (and (some? (.getElseEdge ifStat))
+                   (not (identical? (.getSource (.getElseEdge ifStat)) (.getFirst ifStat))))
+          (throw (IllegalStateException.
+                   (java-str "IfElse statement else edge source is not first statement: "
+                             ifStat
+                             " (elseEdge: "
+                             (.getElseEdge ifStat)
+                             ")"))))
+        (when (> (.size stats) 3)
+          (throw (IllegalStateException.
+                   (java-str "If statement with more than 3 sub statements: " ifStat))))
+        (for-each [^Statement stat stats]
+          (when (and (and (not (identical? stat (.getFirst ifStat)))
+                          (not (identical? stat (.getIfstat ifStat))))
+                     (not (identical? stat (.getElsestat ifStat))))
+            (throw (IllegalStateException.
+                     (java-str "If statement contains unknown sub statement: "
+                               ifStat
+                               " (subStatement: "
+                               stat
+                               ")")))))
+        (for-each [^StatEdge edge (.getSuccessorEdges (.getFirst ifStat) 1073741824)]
+          (when (and (not (identical? (.getIfEdge ifStat) edge))
+                     (not (identical? (.getElseEdge ifStat) edge)))
+            (throw (IllegalStateException.
+                     (java-str "If statement first contains unknown successor edge: "
+                               ifStat
+                               " (edge: "
+                               edge
+                               ")"))))))))
+
+  (method ^:public ^:static validateDGraph ^void [^DirectGraph graph ^RootStatement root]
+    (when VALIDATE
+      (try
+        (let [^{:tag (Set DirectNode)} inaccessibleNodes (^:diamond HashSet. (.-nodes graph))
+              ^{:tag (ListStack DirectNode)} stack (^:diamond ListStack.)]
+          (.push stack (.-first graph))
+          (.remove inaccessibleNodes (.-first graph))
+          (while (not (.isEmpty stack))
+            (let [node (cast DirectNode (.pop stack))]
+              (for-each [^DirectEdge pred (.getPredecessors node DirectEdgeType/REGULAR)]
+                (when-not (.contains (.getSuccessors (.getSource pred) DirectEdgeType/REGULAR) pred)
+                  (throw (IllegalStateException.
+                           (java-str "Predecessor " pred " does not have " node " as a successor")))))
+              (for-each [^DirectEdge succ (.getSuccessors node DirectEdgeType/REGULAR)]
+                (when-not (.contains (.getPredecessors
+                                       (.getDestination succ)
+                                       DirectEdgeType/REGULAR)
+                                     succ)
+                  (throw (IllegalStateException.
+                           (java-str "Successor " succ " does not have " node " as a predecessor"))))
+                (when (.remove inaccessibleNodes (.getDestination succ))
+                  (.push stack (.getDestination succ))))))
+          (when-not (.isEmpty inaccessibleNodes)
+            (for-each [^DirectNode inaccessibleNode inaccessibleNodes]
+              (when-not (identical? (.-type inaccessibleNode) DirectNodeType/FINALLY_END)
+                (throw (IllegalStateException.
+                         (java-str "Inaccessible direct graph nodes: " inaccessibleNodes))))))
+          (let [^{:tag (Map (ID Exprent) DirectNode)} allExprents (^:diamond HashMap.)]
+            (for-each [^DirectNode node (.-nodes graph)]
+              (for-each [^Exprent exprent (.-exprents node)]
+                (for-each [^Exprent subExprent (.getAllExprents exprent true true)]
+                  (let [^{:tag (ID Exprent)} key (^:diamond ID. subExprent)]
+                    (when (and (.containsKey allExprents key)
+                               (not (instance? VarExprent subExprent)))
+                      (throw (IllegalStateException.
+                               (java-str "Duplicated exprent: "
+                                         subExprent
+                                         " (Sub exprent of: "
+                                         exprent
+                                         ") in dgraph. Appears in both node "
+                                         (.-id node)
+                                         " and node "
+                                         (.-id (cast DirectNode (.get allExprents key)))
+                                         "!"))))
+                    (.put allExprents key node)))))))
+        (catch Throwable e
+          (DotExporter/errorToDotFile graph (.-mt root) "erroring_dgraph")
+          (throw e)))))
+
+  (method ^:public ^:static validateVars ^void [^DirectGraph dgraph ^RootStatement root
+                                                ^{:tag (Predicate VarExprent)} predicate
+                                                ^String message]
+    (when VALIDATE
+      (try
+        (for-each [^DirectNode node (.-nodes dgraph)]
+          (when (some? (.-exprents node))
+            (for-each [^Exprent exprent (.-exprents node)]
+              (for-each [^Exprent sub (.getAllExprents exprent true true)]
+                (when-instance [^VarExprent var sub]
+                  (when-not (.test predicate var)
+                    (throw (IllegalStateException.
+                             (java-str message
+                                       ": "
+                                       (.getIndex var)
+                                       "_"
+                                       (.getVersion var)
+                                       " "
+                                       (.getVarType var))))))))))
+        (catch Throwable e
+          (DotExporter/errorToDotFile dgraph (.-mt root) "erroring_dgraph")
+          (throw e)))))
+
+  (method ^:public ^:static notNull ^void [o]
+    (when (nil? o) (throw (NullPointerException. "Null not expected here"))))
+
+  (method ^:public ^:static validateExitExprent ^void [^ExitExprent exit]
+    (when VALIDATE
+      (when (identical? (.getExitType exit) ExitExprent$Type/RETURN)
+        (cond
+          (.equals (.getRetType exit) VarType/VARTYPE_VOID)
+            (when (some? (.getValue exit))
+              (throw (IllegalStateException. (java-str "Void return with value: " exit))))
+          (nil? (.getValue exit))
+            (throw (IllegalStateException. (java-str "Non-void return without value: " exit)))))
+      (for-each [^Exprent subExprents (.getAllExprents exit)]
+        (ValidationHelper/validateExprent subExprents))))
+
+  (method ^:public ^:static validateExprent ^void [^Exprent exprent]
+    (when VALIDATE
+      (switch (.-type exprent)
+        EXIT (ValidationHelper/validateExitExprent (cast ExitExprent exprent))
+        (for-each [^Exprent subExprents (.getAllExprents exprent)]
+          (ValidationHelper/validateExprent subExprents)))))
+
+  (method ^:public ^:static successorsExist ^void [^Statement stat]
+    (when (and VALIDATE (.isEmpty (.getAllSuccessorEdges stat)))
+      (throw (IllegalStateException. (java-str "Statement has no successors: " stat)))))
+
+  (method ^:public ^:static oneSuccessor ^void [^Statement stat]
+    (when (and VALIDATE (not (== (.size (.getAllSuccessorEdges stat)) 1)))
+      (throw (IllegalStateException.
+               (java-str "Statement has more than one successor: ["
+                         stat
+                         "] "
+                         (.getAllSuccessorEdges stat))))))
+
+  (method ^:private ^:static isSuccessor ^boolean [^Statement source ^StatEdge edge]
+    (if (.contains (.getAllSuccessorEdges source) edge)
+        true
+        (do
+          (when (instance? IfStatement (.getParent source))
+            (let [ifstat (cast IfStatement (.getParent source))]
+              (when (and (identical? (.getFirst ifstat) source)
+                         (or (identical? edge (.getIfEdge ifstat))
+                             (identical? edge (.getElseEdge ifstat))))
+                (return true))))
+          false)))
+
+  (method ^:public ^:static validateTrue ^void [^boolean condition ^String message]
+    (when (and VALIDATE (not condition))
+      (throw (IllegalStateException. (java-str "Validation failed: " message)))))
+
+  (method ^:public ^:static assertTrue ^void [^boolean condition ^String message]
+    (when-not condition (throw (IllegalStateException. (java-str "Assertion failed: " message)))))
+
+  (method ^:public ^:static validateVarVersionsGraph ^void [^VarVersionsGraph graph
+                                                            ^RootStatement statement
+                                                            ^{:tag (Map VarVersionPair VarVersionPair)} varAssignmentMap]
+    (when VALIDATE
+      (let [^{:tag (Set VarVersionNode)} roots (^:diamond HashSet.)]
+        (for-each [^VarVersionNode node (.-nodes graph)]
+          (when (.isEmpty (.-predecessors node)) (.add roots node)))
+        (let [^{:tag (Set VarVersionNode)} reached (VarVersionsGraph/rootReachability roots)]
+          (when-not (== (.size (.-nodes graph)) (.size reached))
+            (DotExporter/errorToDotFile graph
+                                        (.-mt statement)
+                                        "erroring_varVersionGraph"
+                                        varAssignmentMap)
+            (throw (IllegalStateException. "Highly cyclic varversions graph!")))))))
+
+  (defclass ^:private ^:static ID
+    :type-params [T]
+
+    (field ^:private ^:final ^T obj)
+
+    (constructor ^:private [this ^T obj] (set! (.-obj this) obj))
+
+    (method ^:public hashCode ^int [this]
+      (System/identityHashCode (.-obj this)))
+
+    (method ^:public equals ^boolean [this o]
+      (cond
+        (identical? this o) true
+        (and (some? o) (identical? (.getClass this) (.getClass o)))
+          (let [^{:tag (ID ?)} id (cast ID o)] (identical? (.-obj this) (.-obj id)))
+        :else false))))

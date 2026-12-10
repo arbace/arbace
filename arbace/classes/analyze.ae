@@ -2650,9 +2650,20 @@
       {:op :cast :class ret :expr node :type ret}
       node)))
 
+(defn vh-runtime-access
+  "j2g's run-time VarHandles (JB4, J2G-SPEC §8.5, \"As built: JB4\"): the call node of a VarHandle access mode (signature
+  polymorphic, the node of its call site's descriptor, its arguments converted to it) as VarHandles' accessR call, as
+  vh-access writes the interpreter's; nil when the world has no VarHandles. arbace.j2g.reach scans it in the call's
+  place, arbace.j2g.code translates it."
+  [node]
+  (when (some? (env/info var-handles))
+    (let [[ps ret] (t/parse-method-desc (:desc node))]
+      (vh-access nil (:name node) (:target node) ps ret (:args node)))))
+
 (defn- vh-method
   "A VarHandle method that is not an access mode (varType, coordinateTypes, toString, ...) as VarHandles.call(vh, name,
-  args), its result cast to the method's return type (unboxed for a primitive)."
+  args), its result cast to the method's return type (a primitive's: cast to its wrapper, then unboxed; since JB4: a
+  conversion from Object alone reached neither, isAccessModeSupported's boolean nor varType's Class)."
   [actx m target arg-nodes]
   (let [[_ ret] (t/parse-method-desc (:desc m))
         node (vh-static-call actx "call" [target (const-node t/string-desc (:name m))
@@ -2661,7 +2672,9 @@
     (cond
       (= ret "V") node
       (= ret t/object-desc) node
-      :else (convert-node node ret))))
+      (t/prim? ret) (let [w (boxed-desc ret)]
+                      (convert-node {:op :cast :class w :expr node :type w} ret))
+      :else {:op :cast :class ret :expr node :type ret})))
 
 (defn analyze-method-call
   "(.name target args) where target is a node of static type `tt`."

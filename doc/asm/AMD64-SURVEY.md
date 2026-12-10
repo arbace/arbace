@@ -651,7 +651,7 @@ AXS17-AXS22 as recommended. doc/asm/AMD64.md describes what was built.
 
 - **The table** (`asm/amd64/table.edn`, 8.9 MB, one entry a line): generated from llvm-project 23.1.5's X86 TableGen files (144,000
   lines in 106 files, extracted with the corpora: `test/asm/corpora.edn`'s `:tables`) by **Arbace's own TableGen**
-  (`arbace.asm.tablegen`, the language read and evaluated lazily; 22,373 instructions and 2,796 aliases, as llvm-tblgen counts
+  (`arbace.tablegen`, the language read and evaluated lazily; 22,373 instructions and 2,796 aliases, as llvm-tblgen counts
   them) and **AsmMatcherEmitter's rules** (`arbace.asm.amd64.gen`): 23,014 matchables in the matcher's order, 107 operand
   classes, 207 mnemonic aliases, 7 assembler predicates, 322 registers (those with an AsmName), and the encoding fields of
   the 20,465 instructions the matchables name. `bin/repr-asm table gen|check` (about 2.5 minutes, 1.2 GiB): `check` regenerates and compares byte for
@@ -970,7 +970,7 @@ ApplyLetStack, ParseDef, ParseDefm, AddSubClass, AddSubMultiClass, ParseTopLevel
 `llvm/utils/TableGen/AsmMatcherEmitter.cpp` (buildInstructionOperandReference, buildInstructionResultOperands,
 buildAliasResultOperands, emitConvertFuncs).
 
-- **AXS38, the let order.** `arbace.asm.tablegen`'s `complete-def` now makes a def's record in TGParser's order: the superclasses, the
+- **AXS38, the let order.** `arbace.tablegen`'s `complete-def` now makes a def's record in TGParser's order: the superclasses, the
   let stack it was written in (ParseObjectBody's ApplyLetStack, before the body), the body; then level by level outwards the defm's
   superclasses (ParseDefm's AddSubClass) and the let stack around that defm (its ApplyLetStack). A class's record already took the stack
   after its superclasses and before its body (the fourth slice); foreach, `if` and defset add no level of their own, as in TGParser, whose
@@ -2009,7 +2009,7 @@ triples). Queue 337 judges them by the tests' own verdicts, as AR4's arm64 verdi
 - **The object** (`arbace.asm.amd64.obj`, `arbace.asm.obj`): the run's X86AsmBackend options, after llvm-project 23.1.5's
   X86AsmBackend.cpp, MCAssembler.cpp and MCObjectStreamer.cpp (Apache-2.0 WITH LLVM-exception, written again in Arbace):
   -mcpu's NOPs (getMaximumNopSize over `asm/amd64/backend.edn`: each processor's FeatureNOPL and NOP tunings, Implies closed, and
-  the instructions' branch flags, generated from X86.td by arbace.asm.tablegen, `bin/repr-asm backend gen|check`,
+  the instructions' branch flags, generated from X86.td by arbace.tablegen, `bin/repr-asm backend gen|check`,
   `arbace.asm.amd64.mcgen`; the 32-bit generic CPU's one-byte NOPs, which the fixed 15 got wrong); the branch alignment
   (emitInstructionBegin/End, canPadInst, needAlign, X86BaseInfo.h's macro fusion, a `:boundary` chunk sized by relaxBoundaryAlign);
   finishLayout's padding (padInstructionViaRelaxation, padInstructionViaPrefix, determinePaddingPrefix, the relaxable chunks since

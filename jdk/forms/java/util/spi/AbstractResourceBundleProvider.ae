@@ -1,0 +1,77 @@
+;; Converted from overlay/jdk/java.base/java/util/spi/AbstractResourceBundleProvider.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'java.util.spi)
+
+(import '(java.io IOException UncheckedIOException)
+        '(java.lang.reflect Constructor InvocationTargetException Modifier)
+        '(java.util Locale PropertyResourceBundle ResourceBundle ResourceBundle$Control))
+
+(defclass ^:public ^:abstract AbstractResourceBundleProvider
+  :implements [ResourceBundleProvider]
+
+  (field ^:private ^:static ^:final ^String FORMAT_CLASS "java.class")
+
+  (field ^:private ^:static ^:final ^String FORMAT_PROPERTIES "java.properties")
+
+  (field ^:private ^:final ^String/1 formats)
+
+  (constructor ^:protected [this]
+    (this. (new String/1 [FORMAT_PROPERTIES])))
+
+  (constructor ^:protected [this & ^String/1 formats]
+    (set! (.-formats this) (.clone formats))
+    (when (== (alength (.-formats this)) 0) (throw (IllegalArgumentException. "empty formats")))
+    (for-each [^String f (.-formats this)]
+      (when (and (not (.equals FORMAT_CLASS f)) (not (.equals FORMAT_PROPERTIES f)))
+        (throw (IllegalArgumentException. f)))))
+
+  (method ^:protected toBundleName ^String [this ^String baseName ^Locale locale]
+    (.toBundleName (ResourceBundle$Control/getControl ResourceBundle$Control/FORMAT_DEFAULT)
+                   baseName
+                   locale))
+
+  (method ^:public getBundle ^ResourceBundle [this ^String baseName ^Locale locale]
+    (let [bundleName (.toBundleName this baseName locale)
+          ^:mutable ^ResourceBundle bundle nil]
+      (for-each [^String format formats]
+        (try
+          (cond
+            (.equals FORMAT_CLASS format) (set! bundle (.loadResourceBundle this bundleName))
+            (.equals FORMAT_PROPERTIES format)
+              (set! bundle (.loadPropertyResourceBundle this bundleName)))
+          (when (some? bundle) (break))
+          (catch IOException e (throw (UncheckedIOException. e)))))
+      bundle))
+
+  (method ^:private loadResourceBundle ^ResourceBundle [this ^String bundleName]
+    (let [^:mutable ^{:tag (Class ?)} c nil]
+      (try
+        (set! c (Class/forName bundleName false (.getClassLoader (.getClass this))))
+        (catch [ClassNotFoundException LinkageError] e (return nil)))
+      (when-not (not (.isAssignableFrom ResourceBundle c))
+        (try
+          (let [^{:tag (Constructor ?)} ctor (.getConstructor c)]
+            (when-not (Modifier/isPublic (.getModifiers ctor)) (return nil))
+            (try
+              (return (cast ResourceBundle (.newInstance ctor (cast Object/1 nil))))
+              (catch InvocationTargetException e (AbstractResourceBundleProvider/uncheckedThrow e))
+              (catch [InstantiationException IllegalAccessException] e (throw (InternalError. e)))))
+          (catch NoSuchMethodException e (throw (InternalError. e))))
+        nil)))
+
+  (method ^:private ^:static uncheckedThrow :type-params [(T extends Throwable)] :throws [T] ^void [^Throwable t]
+    (if (some? t) (throw t) (throw (Error. "Unknown Exception"))))
+
+  (method ^:private loadPropertyResourceBundle :throws [IOException] ^ResourceBundle [this
+                                                                                      ^String bundleName]
+    (let [resourceName (AbstractResourceBundleProvider/toResourceName bundleName "properties")]
+      (when (some? resourceName)
+        (let [stream (.getResourceAsStream (.getClass this) (java-str "/" resourceName))]
+          (when (some? stream) (with-resources [stream stream] (PropertyResourceBundle. stream)))))))
+
+  (method ^:private ^:static toResourceName ^String [^String bundleName ^String suffix]
+    (when-not (.contains bundleName "://")
+      (let [sb (StringBuilder.
+                 (unchecked-add-int (unchecked-add-int (.length bundleName) 1) (.length suffix)))]
+        (.append (.append (.append sb (.replace bundleName \. \/)) \.) suffix)
+        (.toString sb)))))

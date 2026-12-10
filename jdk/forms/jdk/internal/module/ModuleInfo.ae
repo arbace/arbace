@@ -1,0 +1,819 @@
+;; Converted from overlay/jdk/java.base/jdk/internal/module/ModuleInfo.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'jdk.internal.module)
+
+(import '(java.io DataInput
+                  DataInputStream
+                  EOFException
+                  IOException
+                  InputStream
+                  UncheckedIOException)
+        '(java.lang.classfile ClassFile)
+        '(java.lang.module InvalidModuleDescriptorException
+                           ModuleDescriptor
+                           ModuleDescriptor$Builder
+                           ModuleDescriptor$Exports$Modifier
+                           ModuleDescriptor$Modifier
+                           ModuleDescriptor$Opens$Modifier
+                           ModuleDescriptor$Requires$Modifier)
+        '(java.nio BufferUnderflowException ByteBuffer)
+        '(java.util ArrayList HashMap HashSet List Map Set)
+        '(java.util.function Supplier)
+        '(jdk.internal.access JavaLangModuleAccess SharedSecrets))
+
+(defclass ^:public ^:final ModuleInfo
+  (field ^:private ^:static ^:final ^JavaLangModuleAccess JLMA
+    (SharedSecrets/getJavaLangModuleAccess))
+
+  (field ^:private ^:final ^{:tag (Supplier (Set String))} packageFinder)
+
+  (field ^:private ^:final ^boolean parseHashes)
+
+  (constructor ^:private [this ^{:tag (Supplier (Set String))} pf ^boolean ph]
+    (set! packageFinder pf)
+    (set! parseHashes ph))
+
+  (constructor ^:private [this ^{:tag (Supplier (Set String))} pf]
+    (this. pf true))
+
+  (defclass ^:public ^:static ^:final Attributes
+    (field ^:private ^:final ^ModuleDescriptor descriptor)
+
+    (field ^:private ^:final ^ModuleTarget target)
+
+    (field ^:private ^:final ^ModuleHashes recordedHashes)
+
+    (field ^:private ^:final ^ModuleResolution moduleResolution)
+
+    (constructor [this ^ModuleDescriptor descriptor ^ModuleTarget target
+                  ^ModuleHashes recordedHashes ^ModuleResolution moduleResolution]
+      (set! (.-descriptor this) descriptor)
+      (set! (.-target this) target)
+      (set! (.-recordedHashes this) recordedHashes)
+      (set! (.-moduleResolution this) moduleResolution))
+
+    (method ^:public descriptor ^ModuleDescriptor [this] descriptor)
+
+    (method ^:public target ^ModuleTarget [this] target)
+
+    (method ^:public recordedHashes ^ModuleHashes [this] recordedHashes)
+
+    (method ^:public moduleResolution ^ModuleResolution [this]
+      moduleResolution))
+
+  (method ^:public ^:static read :throws [IOException] ^Attributes [^InputStream in
+                                                                    ^{:tag (Supplier (Set String))} pf]
+    (try
+      (.doRead (ModuleInfo. pf) (DataInputStream. in))
+      (catch [IllegalArgumentException IllegalStateException] e
+        (throw (ModuleInfo/invalidModuleDescriptor (.getMessage e))))
+      (catch EOFException x (throw (ModuleInfo/truncatedModuleDescriptor)))))
+
+  (method ^:public ^:static read ^Attributes [^ByteBuffer bb ^{:tag (Supplier (Set String))} pf]
+    (try
+      (.doRead (ModuleInfo. pf) (DataInputWrapper. bb))
+      (catch [IllegalArgumentException IllegalStateException] e
+        (throw (ModuleInfo/invalidModuleDescriptor (.getMessage e))))
+      (catch EOFException x (throw (ModuleInfo/truncatedModuleDescriptor)))
+      (catch IOException ioe (throw (UncheckedIOException. ioe)))))
+
+  (method ^:public ^:static readIgnoringHashes ^Attributes [^ByteBuffer bb
+                                                            ^{:tag (Supplier (Set String))} pf]
+    (try
+      (.doRead (ModuleInfo. pf false) (DataInputWrapper. bb))
+      (catch [IllegalArgumentException IllegalStateException] e
+        (throw (ModuleInfo/invalidModuleDescriptor (.getMessage e))))
+      (catch EOFException x (throw (ModuleInfo/truncatedModuleDescriptor)))
+      (catch IOException ioe (throw (UncheckedIOException. ioe)))))
+
+  (method ^:private ^:static isSupportedModuleDescriptorVersion ^boolean [^int major ^int minor]
+    (cond
+      (< major ClassFile/JAVA_9_VERSION) false
+      (or (< major ClassFile/JAVA_1_VERSION) (> major (ClassFile/latestMajorVersion))) false
+      (< major ClassFile/JAVA_12_VERSION) true
+      :else
+        (or (== minor 0)
+            (and (== minor ClassFile/PREVIEW_MINOR_VERSION)
+                 (== major (ClassFile/latestMajorVersion))))))
+
+  (method ^:private doRead :throws [IOException] ^Attributes [this ^DataInput input]
+    (let [in (CountingDataInput. input)
+          magic (.readInt in)]
+      (when-not (== magic (unchecked-int 0xCAFEBABE))
+        (throw (ModuleInfo/invalidModuleDescriptor "Bad magic number")))
+      (let [minor_version (.readUnsignedShort in)
+            major_version (.readUnsignedShort in)
+            isPreview (== minor_version ClassFile/PREVIEW_MINOR_VERSION)]
+        (when-not (ModuleInfo/isSupportedModuleDescriptorVersion major_version minor_version)
+          (throw (ModuleInfo/invalidModuleDescriptor
+                   (java-str "Unsupported major.minor version " major_version "." minor_version))))
+        (let [cpool (ConstantPool. in)
+              access_flags (.readUnsignedShort in)]
+          (when-not (== access_flags ClassFileConstants/ACC_MODULE)
+            (throw (ModuleInfo/invalidModuleDescriptor "access_flags should be ACC_MODULE")))
+          (let [this_class (.readUnsignedShort in)
+                mn (.getClassName cpool this_class)]
+            (when-not (.equals "module-info" mn)
+              (throw (ModuleInfo/invalidModuleDescriptor "this_class should be module-info")))
+            (let [super_class (.readUnsignedShort in)]
+              (when (> super_class 0)
+                (throw (ModuleInfo/invalidModuleDescriptor "bad #super_class")))
+              (let [interfaces_count (.readUnsignedShort in)]
+                (when (> interfaces_count 0)
+                  (throw (ModuleInfo/invalidModuleDescriptor "Bad #interfaces")))
+                (let [fields_count (.readUnsignedShort in)]
+                  (when (> fields_count 0)
+                    (throw (ModuleInfo/invalidModuleDescriptor "Bad #fields")))
+                  (let [methods_count (.readUnsignedShort in)]
+                    (when (> methods_count 0)
+                      (throw (ModuleInfo/invalidModuleDescriptor "Bad #methods")))
+                    (let [attributes_count (.readUnsignedShort in)
+                          ^{:tag (Set String)} attributes (^:diamond HashSet.)
+                          ^:mutable ^ModuleDescriptor$Builder builder nil
+                          ^:mutable ^{:tag (Set String)} allPackages nil
+                          ^:mutable ^String mainClass nil
+                          ^:mutable ^ModuleTarget moduleTarget nil
+                          ^:mutable ^ModuleHashes moduleHashes nil
+                          ^:mutable ^ModuleResolution moduleResolution nil]
+                      (loop [^int i 0]
+                        (when (< i attributes_count)
+                          (let [name_index (.readUnsignedShort in)
+                                attribute_name (.getUtf8 cpool name_index)
+                                length (.readInt in)
+                                added (.add attributes attribute_name)]
+                            (when (and (not added)
+                                       (ModuleInfo/isAttributeAtMostOnce attribute_name))
+                              (throw (ModuleInfo/invalidModuleDescriptor
+                                       (java-str "More than one " attribute_name " attribute"))))
+                            (let [initialPosition (.count in)]
+                              (switch attribute_name
+                                ClassFileConstants/MODULE
+                                  (set!
+                                    builder
+                                    (.readModuleAttribute this in cpool major_version isPreview))
+                                ClassFileConstants/MODULE_PACKAGES
+                                  (set! allPackages (.readModulePackagesAttribute this in cpool))
+                                ClassFileConstants/MODULE_MAIN_CLASS
+                                  (set! mainClass (.readModuleMainClassAttribute this in cpool))
+                                ClassFileConstants/MODULE_TARGET
+                                  (set! moduleTarget (.readModuleTargetAttribute this in cpool))
+                                ClassFileConstants/MODULE_HASHES
+                                  (if parseHashes
+                                      (set! moduleHashes (.readModuleHashesAttribute this in cpool))
+                                      (.skipBytes in length))
+                                ClassFileConstants/MODULE_RESOLUTION
+                                  (set! moduleResolution (.readModuleResolution this in cpool))
+                                (if (ModuleInfo/isAttributeDisallowed attribute_name)
+                                    (throw (ModuleInfo/invalidModuleDescriptor
+                                             (java-str attribute_name " attribute not allowed")))
+                                    (.skipBytes in length)))
+                              (let [newPosition (.count in)]
+                                (if (not (== (unchecked-subtract newPosition initialPosition)
+                                             length))
+                                    (throw (ModuleInfo/invalidModuleDescriptor
+                                             (java-str
+                                               "Attribute "
+                                               attribute_name
+                                               " does not match its expected length")))
+                                    (recur (unchecked-inc-int i))))))))
+                      (when (nil? builder)
+                        (throw (ModuleInfo/invalidModuleDescriptor
+                                 (java-str ClassFileConstants/MODULE " attribute not found"))))
+                      (when (some? mainClass) (.mainClass builder mainClass))
+                      (let [^:mutable usedPackageFinder false]
+                        (when (and (nil? allPackages) (some? packageFinder))
+                          (try
+                            (set! allPackages (cast Set (.get packageFinder)))
+                            (catch UncheckedIOException x (throw (.getCause x))))
+                          (set! usedPackageFinder true))
+                        (when (some? allPackages)
+                          (let [^{:tag (Set String)} knownPackages (.packages JLMA builder)]
+                            (when-not (.containsAll allPackages knownPackages)
+                              (let [^{:tag (Set String)} missingPackages (^:diamond HashSet.
+                                                                           knownPackages)]
+                                (.removeAll missingPackages allPackages)
+                                (java-assert (not (.isEmpty missingPackages)))
+                                (let [missingPackage (cast
+                                                       String
+                                                       (.next (.iterator missingPackages)))
+                                      ^String tail (if usedPackageFinder
+                                                       " not found in module"
+                                                       " missing from ModulePackages class file attribute")]
+                                  (throw (ModuleInfo/invalidModuleDescriptor
+                                           (java-str "Package " missingPackage tail))))))
+                            (.packages builder allPackages)))
+                        (let [descriptor (.build builder)]
+                          (Attributes. descriptor moduleTarget moduleHashes moduleResolution)))))))))))))
+
+  (method ^:private readModuleAttribute :throws [IOException] ^ModuleDescriptor$Builder [this
+                                                                                         ^DataInput in
+                                                                                         ^ConstantPool cpool
+                                                                                         ^int major
+                                                                                         ^boolean isPreview]
+    (let [module_name_index (.readUnsignedShort in)
+          mn (.getModuleName cpool module_name_index)
+          module_flags (.readUnsignedShort in)
+          ^{:tag (Set ModuleDescriptor$Modifier)} modifiers (^:diamond HashSet.)
+          open (not (== (bit-and-int module_flags ClassFileConstants/ACC_OPEN) 0))]
+      (when open (.add modifiers ModuleDescriptor$Modifier/OPEN))
+      (when-not (== (bit-and-int module_flags ClassFileConstants/ACC_SYNTHETIC) 0)
+        (.add modifiers ModuleDescriptor$Modifier/SYNTHETIC))
+      (when-not (== (bit-and-int module_flags ClassFileConstants/ACC_MANDATED) 0)
+        (.add modifiers ModuleDescriptor$Modifier/MANDATED))
+      (let [builder (.newModuleBuilder JLMA mn false modifiers)
+            module_version_index (.readUnsignedShort in)]
+        (when-not (== module_version_index 0)
+          (let [vs (.getUtf8 cpool module_version_index)] (.version builder vs)))
+        (let [requires_count (.readUnsignedShort in)
+              ^:mutable requiresJavaBase false]
+          (loop [^int i 0]
+            (when (< i requires_count)
+              (let [requires_index (.readUnsignedShort in)
+                    dn (.getModuleName cpool requires_index)
+                    requires_flags (.readUnsignedShort in)
+                    ^:mutable ^{:tag (Set ModuleDescriptor$Requires$Modifier)} mods nil]
+                (if (== requires_flags 0)
+                    (set! mods (Set/of))
+                    (do
+                      (set! mods (^:diamond HashSet.))
+                      (when-not (== (bit-and-int requires_flags ClassFileConstants/ACC_TRANSITIVE)
+                                    0)
+                        (.add mods ModuleDescriptor$Requires$Modifier/TRANSITIVE))
+                      (when-not (== (bit-and-int requires_flags ClassFileConstants/ACC_STATIC_PHASE)
+                                    0)
+                        (.add mods ModuleDescriptor$Requires$Modifier/STATIC))
+                      (when-not (== (bit-and-int requires_flags ClassFileConstants/ACC_SYNTHETIC) 0)
+                        (.add mods ModuleDescriptor$Requires$Modifier/SYNTHETIC))
+                      (when-not (== (bit-and-int requires_flags ClassFileConstants/ACC_MANDATED) 0)
+                        (.add mods ModuleDescriptor$Requires$Modifier/MANDATED))))
+                (let [requires_version_index (.readUnsignedShort in)]
+                  (if (== requires_version_index 0)
+                      (.requires builder mods dn)
+                      (let [vs (.getUtf8 cpool requires_version_index)]
+                        (.requires JLMA builder mods dn vs)))
+                  (if (.equals dn "java.base")
+                      (do
+                        (when (.contains mods ModuleDescriptor$Requires$Modifier/SYNTHETIC)
+                          (throw (ModuleInfo/invalidModuleDescriptor
+                                   "The requires entry for java.base has ACC_SYNTHETIC set")))
+                        (when (and (>= major 54)
+                                   (.contains mods ModuleDescriptor$Requires$Modifier/STATIC))
+                          (let [flagName "ACC_STATIC_PHASE"]
+                            (throw (ModuleInfo/invalidModuleDescriptor
+                                     (java-str "The requires entry for java.base has "
+                                               flagName
+                                               " set")))))
+                        (set! requiresJavaBase true)
+                        (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i)))))))
+          (if (.equals mn "java.base")
+              (when (> requires_count 0)
+                (throw (ModuleInfo/invalidModuleDescriptor
+                         "The requires table for java.base must be 0 length")))
+              (when-not requiresJavaBase
+                (throw (ModuleInfo/invalidModuleDescriptor
+                         "The requires table must have an entry for java.base"))))
+          (let [exports_count (.readUnsignedShort in)]
+            (when (> exports_count 0)
+              (loop [^int i 0]
+                (when (< i exports_count)
+                  (let [exports_index (.readUnsignedShort in)
+                        pkg (.getPackageName cpool exports_index)
+                        ^:mutable ^{:tag (Set ModuleDescriptor$Exports$Modifier)} mods nil
+                        exports_flags (.readUnsignedShort in)]
+                    (if (== exports_flags 0)
+                        (set! mods (Set/of))
+                        (do
+                          (set! mods (^:diamond HashSet.))
+                          (when-not (== (bit-and-int exports_flags ClassFileConstants/ACC_SYNTHETIC)
+                                        0)
+                            (.add mods ModuleDescriptor$Exports$Modifier/SYNTHETIC))
+                          (when-not (== (bit-and-int exports_flags ClassFileConstants/ACC_MANDATED)
+                                        0)
+                            (.add mods ModuleDescriptor$Exports$Modifier/MANDATED))))
+                    (let [exports_to_count (.readUnsignedShort in)]
+                      (if (> exports_to_count 0)
+                          (let [^{:tag (Set String)} targets (HashSet/newHashSet exports_to_count)]
+                            (loop [^int j 0]
+                              (when (< j exports_to_count)
+                                (let [exports_to_index (.readUnsignedShort in)
+                                      target (.getModuleName cpool exports_to_index)]
+                                  (if (not (.add targets target))
+                                      (throw (ModuleInfo/invalidModuleDescriptor
+                                               (java-str
+                                                 pkg
+                                                 " exported to "
+                                                 target
+                                                 " more than once")))
+                                      (recur (unchecked-inc-int j))))))
+                            (.exports builder mods pkg targets)
+                            (recur (unchecked-inc-int i)))
+                          (do (.exports builder mods pkg) (recur (unchecked-inc-int i)))))))))
+            (let [opens_count (.readUnsignedShort in)]
+              (when (> opens_count 0)
+                (when open
+                  (throw (ModuleInfo/invalidModuleDescriptor
+                           "The opens table for an open module must be 0 length")))
+                (loop [^int i 0]
+                  (when (< i opens_count)
+                    (let [opens_index (.readUnsignedShort in)
+                          pkg (.getPackageName cpool opens_index)
+                          ^:mutable ^{:tag (Set ModuleDescriptor$Opens$Modifier)} mods nil
+                          opens_flags (.readUnsignedShort in)]
+                      (if (== opens_flags 0)
+                          (set! mods (Set/of))
+                          (do
+                            (set! mods (^:diamond HashSet.))
+                            (when-not (== (bit-and-int opens_flags ClassFileConstants/ACC_SYNTHETIC)
+                                          0)
+                              (.add mods ModuleDescriptor$Opens$Modifier/SYNTHETIC))
+                            (when-not (== (bit-and-int opens_flags ClassFileConstants/ACC_MANDATED)
+                                          0)
+                              (.add mods ModuleDescriptor$Opens$Modifier/MANDATED))))
+                      (let [open_to_count (.readUnsignedShort in)]
+                        (if (> open_to_count 0)
+                            (let [^{:tag (Set String)} targets (HashSet/newHashSet open_to_count)]
+                              (loop [^int j 0]
+                                (when (< j open_to_count)
+                                  (let [opens_to_index (.readUnsignedShort in)
+                                        target (.getModuleName cpool opens_to_index)]
+                                    (if (not (.add targets target))
+                                        (throw (ModuleInfo/invalidModuleDescriptor
+                                                 (java-str
+                                                   pkg
+                                                   " opened to "
+                                                   target
+                                                   " more than once")))
+                                        (recur (unchecked-inc-int j))))))
+                              (.opens builder mods pkg targets)
+                              (recur (unchecked-inc-int i)))
+                            (do (.opens builder mods pkg) (recur (unchecked-inc-int i)))))))))
+              (let [uses_count (.readUnsignedShort in)]
+                (when (> uses_count 0)
+                  (loop [^int i 0]
+                    (when (< i uses_count)
+                      (let [index (.readUnsignedShort in)
+                            sn (.getClassName cpool index)]
+                        (.uses builder sn)
+                        (recur (unchecked-inc-int i))))))
+                (let [provides_count (.readUnsignedShort in)]
+                  (when (> provides_count 0)
+                    (loop [^int i 0]
+                      (when (< i provides_count)
+                        (let [^:mutable index (.readUnsignedShort in)
+                              sn (.getClassName cpool index)
+                              with_count (.readUnsignedShort in)
+                              ^{:tag (List String)} providers (^:diamond ArrayList. with_count)]
+                          (loop [^int j 0]
+                            (when (< j with_count)
+                              (set! index (.readUnsignedShort in))
+                              (let [pn (.getClassName cpool index)]
+                                (if (not (.add providers pn))
+                                    (throw (ModuleInfo/invalidModuleDescriptor
+                                             (java-str sn " provides " pn " more than once")))
+                                    (recur (unchecked-inc-int j))))))
+                          (.provides builder sn providers)
+                          (recur (unchecked-inc-int i))))))
+                  builder))))))))
+
+  (method ^:private readModulePackagesAttribute :throws [IOException] ^{:tag (Set String)} [this
+                                                                                            ^DataInput in
+                                                                                            ^ConstantPool cpool]
+    (let [package_count (.readUnsignedShort in)
+          ^{:tag (Set String)} packages (HashSet/newHashSet package_count)]
+      (loop [^int i 0]
+        (when (< i package_count)
+          (let [index (.readUnsignedShort in)
+                pn (.getPackageName cpool index)
+                added (.add packages pn)]
+            (if (not added)
+                (throw (ModuleInfo/invalidModuleDescriptor
+                         (java-str "Package " pn " in ModulePackagesattribute more than once")))
+                (recur (unchecked-inc-int i))))))
+      packages))
+
+  (method ^:private readModuleMainClassAttribute :throws [IOException] ^String [this ^DataInput in
+                                                                                ^ConstantPool cpool]
+    (let [index (.readUnsignedShort in)] (.getClassName cpool index)))
+
+  (method ^:private readModuleTargetAttribute :throws [IOException] ^ModuleTarget [this
+                                                                                   ^DataInput in
+                                                                                   ^ConstantPool cpool]
+    (let [^:mutable ^String targetPlatform nil
+          index (.readUnsignedShort in)]
+      (when-not (== index 0) (set! targetPlatform (.getUtf8 cpool index)))
+      (ModuleTarget. targetPlatform)))
+
+  (method ^:private readModuleHashesAttribute :throws [IOException] ^ModuleHashes [this
+                                                                                   ^DataInput in
+                                                                                   ^ConstantPool cpool]
+    (let [algorithm_index (.readUnsignedShort in)
+          algorithm (.getUtf8 cpool algorithm_index)
+          hash_count (.readUnsignedShort in)
+          ^{:tag (Map String byte/1)} map (HashMap/newHashMap hash_count)]
+      (loop [^int i 0]
+        (when (< i hash_count)
+          (let [module_name_index (.readUnsignedShort in)
+                mn (.getModuleName cpool module_name_index)
+                hash_length (.readUnsignedShort in)]
+            (when (== hash_length 0)
+              (throw (ModuleInfo/invalidModuleDescriptor "hash_length == 0")))
+            (let [hash (new byte/1 hash_length)]
+              (.readFully in hash)
+              (.put map mn hash)
+              (recur (unchecked-inc-int i))))))
+      (ModuleHashes. algorithm map)))
+
+  (method ^:private readModuleResolution :throws [IOException] ^ModuleResolution [this ^DataInput in
+                                                                                  ^ConstantPool cpool]
+    (let [flags (.readUnsignedShort in)
+          ^:mutable ^int reason 0]
+      (when-not (== (bit-and-int flags ClassFileConstants/WARN_DEPRECATED) 0)
+        (set! reason ClassFileConstants/WARN_DEPRECATED))
+      (when-not (== (bit-and-int flags ClassFileConstants/WARN_DEPRECATED_FOR_REMOVAL) 0)
+        (when-not (== reason 0)
+          (throw (ModuleInfo/invalidModuleDescriptor
+                   (java-str "Bad module resolution flags:" flags))))
+        (set! reason ClassFileConstants/WARN_DEPRECATED_FOR_REMOVAL))
+      (when-not (== (bit-and-int flags ClassFileConstants/WARN_INCUBATING) 0)
+        (when-not (== reason 0)
+          (throw (ModuleInfo/invalidModuleDescriptor
+                   (java-str "Bad module resolution flags:" flags)))))
+      (ModuleResolution. flags)))
+
+  (method ^:private ^:static isAttributeAtMostOnce ^boolean [^String name]
+    (if (or (or (or (or (or (or (or (.equals name ClassFileConstants/MODULE)
+                                    (.equals name ClassFileConstants/SOURCE_FILE))
+                                (.equals name ClassFileConstants/SDE))
+                            (.equals name ClassFileConstants/MODULE_PACKAGES))
+                        (.equals name ClassFileConstants/MODULE_MAIN_CLASS))
+                    (.equals name ClassFileConstants/MODULE_TARGET))
+                (.equals name ClassFileConstants/MODULE_HASHES))
+            (.equals name ClassFileConstants/MODULE_RESOLUTION))
+        true
+        false))
+
+  (method ^:private ^:static isAttributeDisallowed ^boolean [^String name]
+    (let [^:mutable ^{:tag (Set String)} notAllowed predefinedNotAllowed]
+      (when (nil? notAllowed)
+        (set! notAllowed
+              (Set/of (new String/1
+                           ["ConstantValue" "Code" "Deprecated" "StackMapTable" "Exceptions"
+                            "EnclosingMethod" "Signature" "LineNumberTable" "LocalVariableTable"
+                            "LocalVariableTypeTable" "RuntimeVisibleParameterAnnotations"
+                            "RuntimeInvisibleParameterAnnotations" "RuntimeVisibleTypeAnnotations"
+                            "RuntimeInvisibleTypeAnnotations" "Synthetic" "AnnotationDefault"
+                            "BootstrapMethods" "MethodParameters"])))
+        (set! predefinedNotAllowed notAllowed))
+      (.contains notAllowed name)))
+
+  (field ^:private ^:static ^:volatile ^{:tag (Set String)} predefinedNotAllowed)
+
+  (defclass ^:private ^:static ConstantPool
+    (field ^:static ^:final ^int CONSTANT_Utf8 1)
+
+    (field ^:static ^:final ^int CONSTANT_Integer 3)
+
+    (field ^:static ^:final ^int CONSTANT_Float 4)
+
+    (field ^:static ^:final ^int CONSTANT_Long 5)
+
+    (field ^:static ^:final ^int CONSTANT_Double 6)
+
+    (field ^:static ^:final ^int CONSTANT_Class 7)
+
+    (field ^:static ^:final ^int CONSTANT_String 8)
+
+    (field ^:static ^:final ^int CONSTANT_Fieldref 9)
+
+    (field ^:static ^:final ^int CONSTANT_Methodref 10)
+
+    (field ^:static ^:final ^int CONSTANT_InterfaceMethodref 11)
+
+    (field ^:static ^:final ^int CONSTANT_NameAndType 12)
+
+    (field ^:static ^:final ^int CONSTANT_MethodHandle 15)
+
+    (field ^:static ^:final ^int CONSTANT_MethodType 16)
+
+    (field ^:static ^:final ^int CONSTANT_InvokeDynamic 18)
+
+    (field ^:static ^:final ^int CONSTANT_Module 19)
+
+    (field ^:static ^:final ^int CONSTANT_Package 20)
+
+    (defclass ^:private ^:static Entry
+      (constructor ^:protected [this ^int tag] (set! (.-tag this) tag))
+
+      (field ^:final ^int tag))
+
+    (defclass ^:private ^:static IndexEntry
+      :extends Entry
+
+      (constructor [this ^int tag ^int index]
+        (super. tag)
+        (set! (.-index this) index))
+
+      (field ^:final ^int index))
+
+    (defclass ^:private ^:static Index2Entry
+      :extends Entry
+
+      (constructor [this ^int tag ^int index1 ^int index2]
+        (super. tag)
+        (set! (.-index1 this) index1)
+        (set! (.-index2 this) index2))
+
+      (field ^:final ^int index1)
+
+      (field ^:final ^int index2))
+
+    (defclass ^:private ^:static ValueEntry
+      :extends Entry
+
+      (constructor [this ^int tag value]
+        (super. tag)
+        (set! (.-value this) value))
+
+      (field ^:final value))
+
+    (field ^:final ^Entry/1 pool)
+
+    (constructor :throws [IOException] [this ^DataInput in]
+      (let [count (.readUnsignedShort in)]
+        (set! pool (new Entry/1 count))
+        (let [^:mutable ^int i 1]
+          (while (< i count)
+            (let [tag (.readUnsignedByte in)
+                  ^:mutable ^int index 0]
+              (switch tag
+                CONSTANT_Utf8 (let [svalue (.readUTF in)] (aset pool i (ValueEntry. tag svalue)))
+                (CONSTANT_Class CONSTANT_Package CONSTANT_Module CONSTANT_String)
+                  (do (set! index (.readUnsignedShort in)) (aset pool i (IndexEntry. tag index)))
+                CONSTANT_Double
+                  (let [dvalue (.readDouble in)]
+                    (aset pool i (ValueEntry. tag dvalue))
+                    (set! i (unchecked-inc-int i)))
+                (CONSTANT_Fieldref CONSTANT_InterfaceMethodref
+                                   CONSTANT_Methodref
+                                   CONSTANT_InvokeDynamic
+                                   CONSTANT_NameAndType)
+                  (let [index1 (.readUnsignedShort in)
+                        index2 (.readUnsignedShort in)]
+                    (aset pool i (Index2Entry. tag index1 index2)))
+                CONSTANT_MethodHandle
+                  (let [refKind (.readUnsignedByte in)]
+                    (set! index (.readUnsignedShort in))
+                    (aset pool i (Index2Entry. tag refKind index)))
+                CONSTANT_MethodType
+                  (do (set! index (.readUnsignedShort in)) (aset pool i (IndexEntry. tag index)))
+                CONSTANT_Float (let [fvalue (.readFloat in)] (aset pool i (ValueEntry. tag fvalue)))
+                CONSTANT_Integer (let [ivalue (.readInt in)] (aset pool i (ValueEntry. tag ivalue)))
+                CONSTANT_Long
+                  (let [lvalue (.readLong in)]
+                    (aset pool i (ValueEntry. tag lvalue))
+                    (set! i (unchecked-inc-int i)))
+                (throw
+                  (ModuleInfo/invalidModuleDescriptor (java-str "Bad constant pool entry: " i)))))
+            (set! i (unchecked-inc-int i))))))
+
+    (method getClassName ^String [this ^int index]
+      (.checkIndex this index)
+      (let [e (aget pool index)]
+        (when-not (== (.-tag e) CONSTANT_Class)
+          (throw (ModuleInfo/invalidModuleDescriptor
+                   (java-str "CONSTANT_Class expected at entry: " index))))
+        (let [value (.getUtf8 this (.-index (cast IndexEntry e)))]
+          (.checkUnqualifiedName this "CONSTANT_Class" index value)
+          (.replace value \/ \.))))
+
+    (method getPackageName ^String [this ^int index]
+      (.checkIndex this index)
+      (let [e (aget pool index)]
+        (when-not (== (.-tag e) CONSTANT_Package)
+          (throw (ModuleInfo/invalidModuleDescriptor
+                   (java-str "CONSTANT_Package expected at entry: " index))))
+        (let [value (.getUtf8 this (.-index (cast IndexEntry e)))]
+          (.checkUnqualifiedName this "CONSTANT_Package" index value)
+          (.replace value \/ \.))))
+
+    (method getModuleName ^String [this ^int index]
+      (.checkIndex this index)
+      (let [e (aget pool index)]
+        (when-not (== (.-tag e) CONSTANT_Module)
+          (throw (ModuleInfo/invalidModuleDescriptor
+                   (java-str "CONSTANT_Module expected at entry: " index))))
+        (let [value (.getUtf8 this (.-index (cast IndexEntry e)))]
+          (.decodeModuleName this index value))))
+
+    (method getUtf8 ^String [this ^int index]
+      (.checkIndex this index)
+      (let [e (aget pool index)]
+        (when-not (== (.-tag e) CONSTANT_Utf8)
+          (throw (ModuleInfo/invalidModuleDescriptor
+                   (java-str "CONSTANT_Utf8 expected at entry: " index))))
+        (cast String (.-value (cast ValueEntry e)))))
+
+    (method checkIndex ^void [this ^int index]
+      (when (or (< index 1) (>= index (alength pool)))
+        (throw (ModuleInfo/invalidModuleDescriptor "Index into constant pool out of range"))))
+
+    (method checkUnqualifiedName ^void [this ^String what ^int index ^String value]
+      (let [len (.length value)]
+        (when (== len 0)
+          (throw (ModuleInfo/invalidModuleDescriptor
+                   (java-str what " at entry " index " has zero length"))))
+        (loop [^int i 0]
+          (when (< i len)
+            (let [c (.charAt value i)]
+              (if (or (or (== c \.) (== c \;)) (== c \[))
+                  (throw (ModuleInfo/invalidModuleDescriptor
+                           (java-str what " at entry " index " has illegal character: '" c "'")))
+                  (recur (unchecked-inc-int i))))))))
+
+    (method decodeModuleName ^String [this ^int index ^String value]
+      (let [len (.length value)]
+        (when (== len 0)
+          (throw (ModuleInfo/invalidModuleDescriptor
+                   (java-str "CONSTANT_Module at entry " index " is zero length"))))
+        (let [^:mutable ^int i 0]
+          (while (< i len)
+            (let [cp (.codePointAt value i)]
+              (when (or (or (== cp \:) (== cp \@)) (< cp 0x20))
+                (throw (ModuleInfo/invalidModuleDescriptor
+                         (java-str "CONSTANT_Module at entry "
+                                   index
+                                   " has illegal character: "
+                                   (Character/getName cp)))))
+              (when (== cp \\) (return (.decodeModuleName this index i value)))
+              (set! i (unchecked-add-int i (Character/charCount cp)))))
+          value)))
+
+    (method decodeModuleName ^String [this ^int index ^:mutable ^int i ^String value]
+      (let [sb (StringBuilder.)
+            ^:mutable ^int j 0]
+        (while (< j i)
+          (let [cp (.codePointAt value j)]
+            (.appendCodePoint sb cp)
+            (set! j (unchecked-add-int j (Character/charCount cp)))))
+        (let [len (.length value)]
+          (while (< i len)
+            (let [cp (.codePointAt value i)]
+              (when (or (or (== cp \:) (== cp \@)) (< cp 0x20))
+                (throw (ModuleInfo/invalidModuleDescriptor
+                         (java-str "CONSTANT_Module at entry "
+                                   index
+                                   " has illegal character: "
+                                   (Character/getName cp)))))
+              (if (== cp \\)
+                  (do
+                    (set! j (unchecked-add-int i (Character/charCount cp)))
+                    (when (>= j len)
+                      (throw (ModuleInfo/invalidModuleDescriptor
+                               (java-str "CONSTANT_Module at entry "
+                                         index
+                                         " has illegal escape sequence"))))
+                    (let [next (.codePointAt value j)]
+                      (when (and (and (not (== next \\)) (not (== next \:))) (not (== next \@)))
+                        (throw (ModuleInfo/invalidModuleDescriptor
+                                 (java-str "CONSTANT_Module at entry "
+                                           index
+                                           " has illegal escape sequence"))))
+                      (.appendCodePoint sb next)
+                      (set! i (unchecked-add-int i (Character/charCount next)))))
+                  (.appendCodePoint sb cp))
+              (set! i (unchecked-add-int i (Character/charCount cp)))))
+          (.toString sb)))))
+
+  (defclass ^:private ^:static DataInputWrapper
+    :implements [DataInput]
+
+    (field ^:private ^:final ^ByteBuffer bb)
+
+    (constructor [this ^ByteBuffer bb] (set! (.-bb this) bb))
+
+    (method ^:public readFully :throws [IOException] ^void [this ^byte/1 b]
+      (.readFully this b 0 (alength b)))
+
+    (method ^:public readFully :throws [IOException] ^void [this ^byte/1 b ^int off ^int len]
+      (try
+        (.get bb b off len)
+        (catch BufferUnderflowException e (throw (EOFException. (.getMessage e))))))
+
+    (method ^:public skipBytes ^int [this ^int n]
+      (let [skip (Math/min n (.remaining bb))]
+        (.position bb (unchecked-add-int (.position bb) skip))
+        skip))
+
+    (method ^:public readBoolean :throws [IOException] ^boolean [this]
+      (try
+        (let [^int ch (.get bb)] (not (== ch 0)))
+        (catch BufferUnderflowException e (throw (EOFException. (.getMessage e))))))
+
+    (method ^:public readByte :throws [IOException] ^byte [this]
+      (try (.get bb) (catch BufferUnderflowException e (throw (EOFException. (.getMessage e))))))
+
+    (method ^:public readUnsignedByte :throws [IOException] ^int [this]
+      (try
+        (bit-and-int (int (.get bb)) 0xff)
+        (catch BufferUnderflowException e (throw (EOFException. (.getMessage e))))))
+
+    (method ^:public readShort :throws [IOException] ^short [this]
+      (try
+        (.getShort bb)
+        (catch BufferUnderflowException e (throw (EOFException. (.getMessage e))))))
+
+    (method ^:public readUnsignedShort :throws [IOException] ^int [this]
+      (try
+        (bit-and-int (int (.getShort bb)) 0xffff)
+        (catch BufferUnderflowException e (throw (EOFException. (.getMessage e))))))
+
+    (method ^:public readChar :throws [IOException] ^char [this]
+      (try (.getChar bb) (catch BufferUnderflowException e (throw (EOFException. (.getMessage e))))))
+
+    (method ^:public readInt :throws [IOException] ^int [this]
+      (try (.getInt bb) (catch BufferUnderflowException e (throw (EOFException. (.getMessage e))))))
+
+    (method ^:public readLong :throws [IOException] ^long [this]
+      (try (.getLong bb) (catch BufferUnderflowException e (throw (EOFException. (.getMessage e))))))
+
+    (method ^:public readFloat :throws [IOException] ^float [this]
+      (try
+        (.getFloat bb)
+        (catch BufferUnderflowException e (throw (EOFException. (.getMessage e))))))
+
+    (method ^:public readDouble :throws [IOException] ^double [this]
+      (try
+        (.getDouble bb)
+        (catch BufferUnderflowException e (throw (EOFException. (.getMessage e))))))
+
+    (method ^:public readLine ^String [this]
+      (throw (RuntimeException. "not implemented")))
+
+    (method ^:public readUTF :throws [IOException] ^String [this]
+      (DataInputStream/readUTF this)))
+
+  (defclass ^:private ^:static CountingDataInput
+    :implements [DataInput]
+
+    (field ^:private ^:final ^DataInput delegate)
+
+    (field ^:private ^long count)
+
+    (constructor [this ^DataInput delegate]
+      (set! (.-delegate this) delegate))
+
+    (method count ^long [this] count)
+
+    (method ^:public readFully :throws [IOException] ^void [this ^byte/1 b]
+      (.readFully delegate b 0 (alength b))
+      (set! count (unchecked-add count (alength b))))
+
+    (method ^:public readFully :throws [IOException] ^void [this ^byte/1 b ^int off ^int len]
+      (.readFully delegate b off len)
+      (set! count (unchecked-add count len)))
+
+    (method ^:public skipBytes :throws [IOException] ^int [this ^int n]
+      (let [skip (.skipBytes delegate n)] (set! count (unchecked-add count skip)) skip))
+
+    (method ^:public readBoolean :throws [IOException] ^boolean [this]
+      (let [b (.readBoolean delegate)] (set! count (unchecked-inc count)) b))
+
+    (method ^:public readByte :throws [IOException] ^byte [this]
+      (let [b (.readByte delegate)] (set! count (unchecked-inc count)) b))
+
+    (method ^:public readUnsignedByte :throws [IOException] ^int [this]
+      (let [i (.readUnsignedByte delegate)] (set! count (unchecked-inc count)) i))
+
+    (method ^:public readShort :throws [IOException] ^short [this]
+      (let [s (.readShort delegate)] (set! count (unchecked-add count 2)) s))
+
+    (method ^:public readUnsignedShort :throws [IOException] ^int [this]
+      (let [s (.readUnsignedShort delegate)] (set! count (unchecked-add count 2)) s))
+
+    (method ^:public readChar :throws [IOException] ^char [this]
+      (let [c (.readChar delegate)] (set! count (unchecked-add count 2)) c))
+
+    (method ^:public readInt :throws [IOException] ^int [this]
+      (let [i (.readInt delegate)] (set! count (unchecked-add count 4)) i))
+
+    (method ^:public readLong :throws [IOException] ^long [this]
+      (let [l (.readLong delegate)] (set! count (unchecked-add count 8)) l))
+
+    (method ^:public readFloat :throws [IOException] ^float [this]
+      (let [f (.readFloat delegate)] (set! count (unchecked-add count 4)) f))
+
+    (method ^:public readDouble :throws [IOException] ^double [this]
+      (let [d (.readDouble delegate)] (set! count (unchecked-add count 8)) d))
+
+    (method ^:public readLine ^String [this]
+      (throw (RuntimeException. "not implemented")))
+
+    (method ^:public readUTF :throws [IOException] ^String [this]
+      (DataInputStream/readUTF this)))
+
+  (method ^:private ^:static invalidModuleDescriptor ^InvalidModuleDescriptorException [^String msg]
+    (InvalidModuleDescriptorException. msg))
+
+  (method ^:private ^:static truncatedModuleDescriptor ^InvalidModuleDescriptorException []
+    (ModuleInfo/invalidModuleDescriptor "Truncated module-info.class")))

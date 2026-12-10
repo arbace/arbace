@@ -1,0 +1,139 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/struct/consts/ConstantPool.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.struct.consts)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.modules.renamer PoolInterceptor)
+        '(decompiler.struct.gen FieldDescriptor MethodDescriptor NewClassNameBuilder VarType)
+        '(java.io DataInputStream IOException)
+        '(java.util ArrayList BitSet List))
+
+(defclass ^:public ConstantPool
+  :implements [NewClassNameBuilder]
+
+  (field ^:public ^:static ^:final ^int FIELD 1)
+
+  (field ^:public ^:static ^:final ^int METHOD 2)
+
+  (field ^:private ^:final ^{:tag (List PooledConstant)} pool)
+
+  (field ^:private ^:final ^PoolInterceptor interceptor)
+
+  (constructor :throws [IOException] ^:public [this ^DataInputStream in]
+    (let [size (.readUnsignedShort in)]
+      (set! (.-pool this) (^:diamond ArrayList. size))
+      (let [nextPass (new BitSet/1 [(BitSet. size) (BitSet. size) (BitSet. size)])]
+        (.add (.-pool this) nil)
+        (let [^:mutable ^int i 1]
+          (while (< i size)
+            (let [tag (unchecked-byte (.readUnsignedByte in))]
+              (switch tag
+                1 (.add (.-pool this) (PrimitiveConstant. 1 (.readUTF in)))
+                3
+                  (.add (.-pool this)
+                        (^[int Object] PrimitiveConstant/new 3 (Integer/valueOf (.readInt in))))
+                4 (.add (.-pool this) (PrimitiveConstant. 4 (Float/valueOf (.readFloat in))))
+                5
+                  (do
+                    (.add (.-pool this) (PrimitiveConstant. 5 (Long/valueOf (.readLong in))))
+                    (.add (.-pool this) nil)
+                    (set! i (unchecked-inc-int i)))
+                6
+                  (do
+                    (.add (.-pool this) (PrimitiveConstant. 6 (Double/valueOf (.readDouble in))))
+                    (.add (.-pool this) nil)
+                    (set! i (unchecked-inc-int i)))
+                (7 8 16 19 20)
+                  (do
+                    (.add (.-pool this) (PrimitiveConstant. tag (.readUnsignedShort in)))
+                    (.set (aget nextPass 0) i))
+                (9 10 11 17 18)
+                  (do
+                    (.add (.-pool this)
+                          (LinkConstant. tag (.readUnsignedShort in) (.readUnsignedShort in)))
+                    (.set (aget nextPass 1) i))
+                12
+                  (do
+                    (.add (.-pool this)
+                          (LinkConstant. tag (.readUnsignedShort in) (.readUnsignedShort in)))
+                    (.set (aget nextPass 0) i))
+                15
+                  (do
+                    (.add (.-pool this)
+                          (LinkConstant. tag (.readUnsignedByte in) (.readUnsignedShort in)))
+                    (.set (aget nextPass 2) i))
+                (throw (IOException. (java-str "Invalid Constant Pool entry #" i " Type: " tag)))))
+            (set! i (unchecked-inc-int i))))
+        (for-each [^BitSet pass nextPass]
+          (let [^:mutable ^int idx 0]
+            (while (> (set! idx (.nextSetBit pass (unchecked-add-int idx 1))) 0)
+              (.resolveConstant (cast PooledConstant (.get (.-pool this) idx)) this))))
+        (set! (.-interceptor this) (DecompilerContext/getPoolInterceptor)))))
+
+  (method ^:public getClassElement ^String/1 [this ^int elementType ^:mutable ^String className
+                                              ^int nameIndex ^int descriptorIndex]
+    (let [^:mutable elementName (.getString (cast PrimitiveConstant (.getConstant this nameIndex)))
+          ^:mutable descriptor (.getString (cast
+                                             PrimitiveConstant
+                                             (.getConstant this descriptorIndex)))]
+      (when (some? (.-interceptor this))
+        (let [oldClassName (.getOldName (.-interceptor this) className)]
+          (when (some? oldClassName) (set! className oldClassName))
+          (let [newElement (.getName (.-interceptor this)
+                                     (java-str className " " elementName " " descriptor))]
+            (when (some? newElement) (set! elementName (aget (.split newElement " ") 1)))
+            (let [newDescriptor (.buildNewDescriptor this (== elementType 1) descriptor)]
+              (when (some? newDescriptor) (set! descriptor newDescriptor))))))
+      (new String/1 [elementName descriptor])))
+
+  (method ^:public getConstant ^PooledConstant [this ^int index]
+    (cast PooledConstant (.get (.-pool this) index)))
+
+  (method ^:public getPrimitiveConstant ^PrimitiveConstant [this ^int index]
+    (let [^:mutable cn (cast PrimitiveConstant (.getConstant this index))]
+      (when (and (and (some? cn) (some? (.-interceptor this))) (== (.-type cn) 7))
+        (let [newName (.buildNewClassname this (.getString cn))]
+          (when (some? newName) (set! cn (PrimitiveConstant. 7 newName)))))
+      cn))
+
+  (method ^:public getLinkConstant ^LinkConstant [this ^int index]
+    (let [^:mutable ln (cast LinkConstant (.getConstant this index))]
+      (when (and (and (some? ln) (some? (.-interceptor this)))
+                 (or (or (== (.-type ln) 9) (== (.-type ln) 10)) (== (.-type ln) 11)))
+        (let [newClassName (.buildNewClassname this (.-classname ln))
+              newElement (.getName (.-interceptor this)
+                                   (java-str (.-classname ln)
+                                             " "
+                                             (.-elementname ln)
+                                             " "
+                                             (.-descriptor ln)))
+              newDescriptor (.buildNewDescriptor this (== (.-type ln) 9) (.-descriptor ln))]
+          (when (or (or (some? newClassName) (some? newElement)) (some? newDescriptor))
+            (let [^String className (if (nil? newClassName) (.-classname ln) newClassName)
+                  ^String elementName (if (nil? newElement)
+                                          (.-elementname ln)
+                                          (aget (.split newElement " ") 1))
+                  ^String descriptor (if (nil? newDescriptor) (.-descriptor ln) newDescriptor)]
+              (set! ln (LinkConstant. (.-type ln) className elementName descriptor))))))
+      ln))
+
+  (method ^:public buildNewClassname ^String [this ^String className]
+    (let [vt (VarType. className true)
+          newName (.getName (.-interceptor this) (.-value vt))]
+      (when (some? newName)
+        (let [buffer (StringBuilder.)]
+          (if (> (.-arrayDim vt) 0)
+              (do
+                (loop [^int i 0]
+                  (when (< i (.-arrayDim vt)) (.append buffer \[) (recur (unchecked-inc-int i))))
+                (.append (.append (.append buffer \L) newName) \;))
+              (.append buffer newName))
+          (.toString buffer)))))
+
+  (method ^:public getPool ^{:tag (List PooledConstant)} [this]
+    (.-pool this))
+
+  (method ^:private buildNewDescriptor ^String [this ^boolean isField ^String descriptor]
+    (if isField
+        (.buildNewDescriptor (FieldDescriptor/parseDescriptor descriptor) this)
+        (.buildNewDescriptor (MethodDescriptor/parseDescriptor descriptor) this))))

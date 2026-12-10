@@ -458,11 +458,12 @@ into `.tmp/jrt/data`, compared with the build's module image; the program embeds
 JRT-SOURCES.md, "Time"). `java.time`, `java.time.temporal`, `java.time.format` and
 `java.time.zone` are in the world whole but their serialization proxies (`java.time.zone`'s
 `Ser` is in: it reads the time-zone database), `java.time.chrono` with the ISO chronology alone
-(the Hijrah, Japanese, Minguo and Thai Buddhist chronologies are cut: `Chronology.of` of them is
-the JDK's unknown-chronology exception); `DateTimeFormatter.toFormat` throws (`java.text.Format`
+(the Hijrah, Japanese, Minguo and Thai Buddhist chronologies were cut: `Chronology.of` of them was
+the JDK's unknown-chronology exception; since JB2, 2026-12-07, JAVA-BASE.md "As built: JB2", all four
+are in, with jdk26u's `AbstractChronology`); `DateTimeFormatter.toFormat` throws (`java.text.Format`
 is outside) (TM1). Variants: `ZoneRulesProvider` (the TZDB provider alone, no `ServiceLoader`, a
 synchronized `ArrayList` of providers), `TzdbZoneRulesProvider` and `ZoneInfoFile` (`tzdb.dat`
-from the resource `/lib/tzdb.dat`, §10.3), `AbstractChronology` (ISO alone), `ZoneOffset` (its
+from the resource `/lib/tzdb.dat`, §10.3), `AbstractChronology` (ISO alone; gone since JB2), `ZoneOffset` (its
 quarter-hour cache a `ConcurrentHashMap`), `OpenListResourceBundle` (no `LazyConstant`), `CRC32`
 (no zip library, no direct-buffer natives); `Instant`'s former variant and jrt's `TimeText` are
 gone. The generated sources include java.base's CLDR data, made by the JDK build's
@@ -764,6 +765,20 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   WithDefault, an interface with a default method, and NoDefault, one without; each superclass's `C_clinit` code, not
   the stub, WithDefault's reached and NoDefault's not; the controls: OnlyType, kept only as a field's type, a stub, and
   without the rule's roots AbstractFormat's unreached; on 5838bac15 three of its checks fail).
+
+  **A class literal** (`T` as a value, `ldc`) reaches its class's initializer (as its class's initialization) and, for a
+  concrete class, every constructor, the class instantiated: reflection may initialize and instantiate it
+  (`Class.forName`'s initialization, `newInstance`, `getConstructor(...).newInstance`; java-design-1122, queue 517's
+  finding 1); an interface's literal uses the class alone. The rule was written in `scan-node!` (452714830), but `run`
+  scans every node through its plans (`plan-node`), whose `:class-lit` plan only used the classes, so it never ran
+  (found 2026-12-06 by G4's stubs: Ghidra's `GoRttiMapper` names the Go RTTI types it instantiates by reflection,
+  GoArrayType, GoStructType and the rest, kept with stubbed constructors and initializers). Since branch
+  `j2g-classlit-1206` both paths call `class-lit-st`, the plan each time (its effects are idempotent; a note of an
+  unavailable class is the current method's). It over-approximates by design: a literal used only for `isAssignableFrom`
+  or a map key reaches its constructors too. Unit test: `bin/j2g-unit`'s `test-class-literal` (the fixture
+  test/j2g/unit/classlit: a concrete class's initializer and both constructors, an abstract class's initializer alone,
+  an interface nothing; the controls: the literals are `:class-lit` nodes of the entry's code, and a class kept only as a
+  field's type reaches nothing; on 040903ebe two of its checks fail).
 - **Refusals, stubbed or dropped** (GH6 (iv), item A7 of the G1 plan). A program class j2g refuses (its header,
   members or analysis fail: a type outside the world and the edge, such as java.desktop's) never fails the build:
   as before (JCS69 (b)) it is not translated and its uses are operation-level stubs, and since A7 the stub's
@@ -3034,6 +3049,62 @@ j2g compiles them statically (`arbace.j2g.vh`):
 - As with `Unsafe` (§9.2), plain reads of an array's reference elements that race with a
   handle's writes of them are two-word races; the JDK's classes access such arrays only through
   their handles (`AtomicReferenceArray`, `Exchanger`'s arena).
+
+**As built: JB4** (queue 620, 2026-12-07; java.base's plan, doc/go/JAVA-BASE-SURVEY.md on the branch `jb0-1207`, §8 and
+JBS3 (a), the user's decision of 2026-12-07: VarHandle over jrt's Go atomics, constant handles as above, any other handle a
+jrt object). `java.lang.invoke.VarHandle` is a class of the world since JB4, jrt's own Java (`overlay/jdk/java.base`):
+
+- **The classes.** `VarHandle` (abstract: the 31 signature polymorphic access modes as natives that throw
+  `UnsupportedOperationException` when called by reflection, as the JDK's; `AccessMode`, `VarHandleDesc`, `varType`,
+  `coordinateTypes`, `accessModeType`, `isAccessModeSupported`, `toMethodHandle`, the exact behaviour, `describeConstable`, the
+  fences over `Unsafe`'s), `VarHandleImpl` (its kinds: an instance field, a static field, an array's elements, a `byte[]` view
+  and a `ByteBuffer` view, each with the JDK's support matrix, checks and exceptions: a `byte[]` view's plain `get` and `set`
+  alone, a heap buffer's atomic access an `IllegalStateException`, as the JDK's since JDK 23 (an array's element alignment is
+  not promised); the order of the checks JDK 25's, run on the VM's OpenJDK 25.0.5.1), `jdk.internal.jrt.VarHandleMemory`
+  (the natives: `go/arbace/jrt/varhandle.ae`, `sync/atomic` on a field's slot by `Unsafe`'s field keys, on an array's or a
+  buffer's bytes, word-wide compare-and-swap for 1- and 2-byte variables, a striped lock for a misaligned one), and the rest of the
+  package's public types: `ConstantBootstraps` (with jdk26u's `java.lang.NoSuchFieldError`, the error it maps a missing
+  field's lookup to, now in the world), `MethodHandleProxies` (over `java.lang.reflect.Proxy`), `SwitchPoint`. `Lookup`'s
+  `findVarHandle`, `findStaticVarHandle`, `unreflectVarHandle` (the JDK's access checks) and `MethodHandles`' `arrayElementVarHandle`,
+  `byteArrayViewVarHandle`, `byteBufferViewVarHandle`, `varHandleInvoker` and `varHandleExactInvoker` make them.
+- **The call.** An access mode called on a handle j2g does not compile statically (above) is `jdk.internal.jrt.VarHandles`'
+  `accessR(vh, "mode", R.class, new Class[] {A...}, new Object[] {a...})`, R the call site's return kind, as the interpreter has
+  written it since F15 (`arbace.classes.analyze/vh-runtime-access`; `arbace.j2g.reach/vh-runtime?`, scanned in the call's place
+  by reach and translated by code.ae): `VarHandle.accessFrom` checks the exact behaviour (`WrongMethodTypeException`) and the mode
+  (`UnsupportedOperationException`), then calls the mode's method handle adapted to the call site's type (`asType`'s
+  conversions, `ClassCastException`, `WrongMethodTypeException`). Such a handle: one in a local, a parameter or a field that is
+  not a constant, a constant of a program's own class in a mode the list above does not compile (`getAndAdd` on a `short`, a
+  view's atomic updates), any handle made by `findStaticVarHandle`, `unreflectVarHandle` or `byteBufferViewVarHandle`.
+  In the interpreter's code VarHandle's other methods (`varType`, `isAccessModeSupported`, ...) are `VarHandles.call`'s as
+  before, their result now cast to the method's return type (a primitive's through its wrapper): a conversion from `Object`
+  alone refused both a `boolean` and a `Class` result, so no interpreted class could call them before.
+- **The constants stay as they were.** A program's own class's constant handles are still compiled statically in the modes
+  above; their static initializers now run (their lookups are real: `MethodHandles.lookup()` is a lookup of the caller's class
+  outside the JDK since F15), so the same field also holds the handle, for the other modes. A JDK class's static `VarHandle`
+  fields are §8.5's as before (`arbace.j2g.reach/jdk-vh-field?`): their stores are dropped with their values (the JDK's lookups
+  are `nil`), reach scans neither, and an access mode on one is compiled statically or is the stub that names this section;
+  a program that makes no handle of its own reaches no class of `java.lang.invoke`'s `VarHandle` machinery.
+- **The volatile representation** (JBS3 (a): "fields made volatile when a constant string or the program's metadata names
+  them"): the instance fields a program's own class names to a finder by constants anywhere in its code (`findVarHandle(C.class,
+  "f", T.class)` outside a static initializer's constant, `MhUtil.findVarHandle`, `ConstantBootstraps.fieldVarHandle`) are volatile
+  in Go too (`arbace.j2g.vh/runtime-fields`), so that a run-time handle's atomic operation and the class's plain accesses agree.
+  A field no constant names (its name computed at run time) keeps its plain representation: a primitive one is still updated
+  atomically through its slot (`sync/atomic` on its address), a reference one through `Unsafe`'s reference slots, whose plain
+  reads by the class's own code can tear while a handle writes it (§8.3; the report's Lows). An object of a class made at run
+  time (the interpreter's, `isDynamic0`) and every static field are reached by reflection under a striped lock.
+- **Memory order** as above: every mode is the volatile one, a weak compare-and-set never fails spuriously.
+- **The combinators and the loops.** `MethodHandles`' `filterValue`, `filterCoordinates`, `insertCoordinates`,
+  `permuteCoordinates`, `collectCoordinates` and `dropCoordinates` make a `VarHandleImpl.Indirect` (jdk26u's
+  `IndirectVarHandle`): the target's variable, each access mode's method handle the target's (`toMethodHandle`) adapted by
+  `MethodHandles`' combinators, the target's modes; a filter that is a direct handle declaring a checked exception refused,
+  any other's checked exception an `IllegalStateException` when thrown, as the JDK's. `loop` (one adapter interpreting the
+  clauses), `whileLoop`, `doWhileLoop`, both `countedLoop`s and `iteratedLoop` (built on `loop` as the JDK builds them),
+  `tableSwitch` and `dropArgumentsToMatch`. Their checks, their order and their messages are jdk26u's, compared with JDK 25's
+  (`test/java/jls/InvokeCombinators.java`).
+- **Not built.** `MethodHandleProxies`' default methods (jrt's `Proxy` has no `InvocationHandler.invokeDefault`: an
+  `UnsupportedOperationException`) and hidden-class wrappers (the wrapper is a `Proxy` instance); `MethodHandles.classData`
+  and `classDataAt` (no hidden classes) and `MemoryLayout.varHandle` (no `java.lang.foreign`) are proposals of the report.
+  `BootstrapCallInfo` and `ConstantGroup` are package-private in jdk26u: not API.
 
 ## 9. The boundary to jrt
 

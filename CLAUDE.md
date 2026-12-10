@@ -328,7 +328,7 @@ Prior art:
     `arbace_runtime_not`, W-P3 (a)); repr/ocaml's namespaces stay evaluated from the checkout, not embedded (`arbace/j2g/embed.ae`'s
     exclusions). Out of every key: since the keys commit (PYS30 (a), the user 2026-11-04; batch 1, 2026-11-07) one list,
     `bin/lib/version.bash`'s `arbace_crop_paths` (the namespaces no executable embeds: repr/haskell, repr/rust, repr/ocaml, rsi's
-    `arbace/rust`, llvmi's `arbace/llvm`, repr/asm, `arbace/asm/`, repr/wasm, `arbace/wasm/`, and C++'s oracle check tools
+    `arbace/rust`, llvmi's `arbace/llvm`, repr/asm, `arbace/asm/`, the shared TableGen `arbace/tablegen.ae` (MLS6 (a)), repr/wasm, `arbace/wasm/`, and C++'s oracle check tools
     `arbace/repr/cpp/{ncheck,tcheck}.ae` and `arbace/repr/llvm/{mutate,expect}.ae`, W-P4 (a); the Go forms `go/arbace/{oicapi,expat,
     pyexpat,hs,x86i,emu,mliri,rv64i,a64i,wai,cix86}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
     out of `arbace_runtime_key` alone by `arbace_runtime_not`), OCaml's
@@ -411,6 +411,7 @@ Prior art:
     status, the `.reference` or no output; `bin/oi own-verdicts`, exceptions `test/ocaml/own-verdict.edn`), the rest by the recorded run).
   - The assembly crops, repr/asm (`bin/repr-asm`, `bin/a64i`; doc/asm/AMD64-SURVEY.md, doc/asm/ARM64-SURVEY.md): `arbace/repr/asm{.ae,/}`,
     `arbace/asm/` and `asm/`, x86-64 and arm64 assembly as forms and back, with the encoder, decoder and linker made from LLVM's tables by Arbace's TableGen
+    (`arbace/tablegen.ae`, `arbace.tablegen`, shared with MLIR's crop since MLS6 (a))
     and x86i's and a64i's CPU runs (light drivers, `go/arbace/{x86i,a64i,emu}`); judged by the tests' own verdicts, no host assembler (llvm-mc only in the
     oracle tier); their gate steps are `test/gate/crops/asm.edn`'s (AX10).
   - `arbace/repr/clojure{.ae,/}`: `arbace.repr.clojure`, Clojure's bridge (`doc/REPR-CLOJURE.md`;

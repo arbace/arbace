@@ -533,6 +533,50 @@ java-bytecode-1122 MalformedParametersException's (a class defined from bytes' M
   []
   (and (m/hand-written? "java/lang/Class") (every? m/translated? protection-domain-classes)))
 
+(def module-support-class "jdk/internal/jrt/ModuleSupport")
+
+(def module-support-methods
+  "JB3 (doc/go/JAVA-BASE.md, \"As built: JB3\"): Module's module-system members j2g writes (jrt's Module cannot name
+  ModuleDescriptor nor ModuleLayer), each a call of jrt's own Java jdk.internal.jrt.ModuleSupport: [the Java method, its
+  descriptor, ModuleSupport's method, its descriptor, the parameters' kinds (:str a String, :mod a Module, :mod! a Module
+  null-checked, :null the everyone target)]."
+  (let [mod "Ljava/lang/Module;" s "Ljava/lang/String;"]
+    [["getDescriptor" "()Ljava/lang/module/ModuleDescriptor;"
+      "descriptor" (str "(" mod ")Ljava/lang/module/ModuleDescriptor;") []]
+     ["getLayer" "()Ljava/lang/ModuleLayer;" "layer" (str "(" mod ")Ljava/lang/ModuleLayer;") []]
+     ["canRead" (str "(" mod ")Z") "canRead" (str "(" mod mod ")Z") [:mod]]
+     ["isExported" (str "(" s ")Z") "isExported" (str "(" mod s mod ")Z") [:str :null]]
+     ["isExported" (str "(" s mod ")Z") "isExported" (str "(" mod s mod ")Z") [:str :mod!]]
+     ["isOpen" (str "(" s ")Z") "isOpen" (str "(" mod s mod ")Z") [:str :null]]
+     ["isOpen" (str "(" s mod ")Z") "isOpen" (str "(" mod s mod ")Z") [:str :mod!]]]))
+
+(defn module-support?
+  "Whether j2g writes Module's module-system members (JB3): jrt's Module hand-written, ModuleSupport translated."
+  []
+  (and (m/hand-written? "java/lang/Module") (m/translated? module-support-class)))
+
+(defn- module-support-forms
+  "JB3: Module's getDescriptor, getLayer, canRead, isExported and isOpen over ModuleSupport."
+  []
+  (for [[jm jd hm hd kinds] module-support-methods
+        :let [[ps r] (t/parse-method-desc jd)
+              pn (vec (for [i (range (count ps))] (symbol (str "p" i))))
+              args (loop [ks kinds pn pn out []]
+                     (if (empty? ks) out
+                       (case (first ks)
+                         :null (recur (rest ks) pn (conj out 'nil))
+                         (recur (rest ks) (rest pn) (conj out (first pn))))))
+              checks (for [[k p] (map vector (remove #{:null} kinds) pn) :when (= k :mod!)]
+                       (list 'when (list '== p nil) '(panic (NPE))))]]
+    (apply list
+      (concat
+      (list 'go/method (symbol (nm/method-base jm jd))
+            (str (nm/method-base jm jd) " is Module." jm ": ModuleSupport." hm " (JB3).\n")
+            (vary-meta (vec (cons (tag 'm '(* Module)) (map #(tag %1 (m/go-type :jrt %2)) pn ps)))
+                       assoc :tag (if (= r "Z") 'bool (m/go-type :jrt r))))
+      checks
+      [(list 'return (apply list (m/class-sym :jrt module-support-class (str "_" (nm/method-base hm hd))) 'm args))]))))
+
 (defn type-annotations?
   "Whether j2g writes Class, Method, Constructor and Field's getAnnotated* (JCS271 (b)): TypeAnnotationParser and
   jrt's TypeAnnotationSupport translated."
@@ -1151,10 +1195,17 @@ null when there is none.\n"
      ;; Module.getPackages (RPS150 (b)): a HashSet of the packages of the registered classes the module
      ;; holds (Class.getModule's answer), and of module_table.ae's packages for a named module
      (when (m/translated? "java/util/HashSet")
-       [(list 'go/method 'GetPackages__Set
+       [(apply list (remove nil? ['go/method 'GetPackages__Set
               "GetPackages__Set is Module.getPackages: the packages of the registered classes whose
 module is this one, and the packages of module_table.ae for a named module, as a HashSet.\n"
               (with-meta [(tag 'm '(* Module))] {:tag (m/go-type :jrt "Ljava/util/Set;")})
+              ;; JB3: a named module's descriptor's packages (ModuleSupport.packages), as jdk26u's
+              (when (module-support?)
+                (list 'when '(.IsNamed__Z m)
+                      (list 'let ['ps (list (m/class-sym :jrt module-support-class
+                                                         (str "_" (nm/method-base "packages" "(Ljava/lang/Module;)Ljava/util/Set;")))
+                                            'm)]
+                            '(when (!= ps nil) (return ps)))))
               '(let [s (HashSet_New)]
                  (.RLock registryMu)
                  (range [n c registry]
@@ -1166,7 +1217,10 @@ module is this one, and the packages of module_table.ae for a named module, as a
                  (range [p pm packageModule]
                    (when (== pm m)
                      (.Add_O__Z s (Str p))))
-                 (return s)))])
+                 (return s))]))])
+     ;; Module's getDescriptor, getLayer, canRead, isExported and isOpen (JB3) over jrt's own Java ModuleSupport
+     (when (module-support?)
+       (module-support-forms))
      ;; Class, Method, Constructor and Field's accessFlags (JCS273, doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built:
      ;; JCS273 (write-ahead)"): jdk26u's bodies in jrt's own Java jdk.internal.jrt.AccessFlagSupport over the modifiers
      ;; (jrt's hand-written classes cannot name AccessFlag's Set)
@@ -2159,6 +2213,9 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
         ;; (super.finalize(), C.this.finalize()) resolves; Object's table had clone alone of its protected
         ;; methods
         object-finalize? true
+        ;; Module's module-system members (JB3) and getPackages, getResourceAsStream (RPS150 (b)): support-forms' methods,
+        ;; found by reflection at the REPL too
+        mod? (module-support?)
         cls-ms (concat
                    ;; F26: Class.describeConstable (support-forms), for the interpreter (the smoke's
                    ;; "No accessible method describeConstable in java.lang.Class")
@@ -2171,11 +2228,28 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                      [(sig "getProtectionDomain" [] 'ProtectionDomain_class 0x1
                            '(.GetProtectionDomain__ProtectionDomain ((inst As (* Class)) this)))]))]
     (when (or (seq str-ms) (seq cls-ms) streams? loaders? ci? fc? pst-w? pst-s? getenv? instant? props? exec? flags? tann? inherited? ver-opt? ver-list? stacks? logger? console?
-              (parameters?) string-transform? object-finalize?)
+              (parameters?) string-transform? object-finalize? mod?)
       [(apply list 'go/func 'init []
               (concat
                 ;; JB5's support functions (m/jb5-support-calls) and ClassLoader's resource helpers
                 (jb5-init-forms)
+                (when mod?
+                  [(list 'set! '(.-Methods (.Info Module_class))
+                         (apply list 'append '(.-Methods (.Info Module_class))
+                                (concat
+                                  (for [[jm jd _ _ _] module-support-methods
+                                        :let [[ps r] (t/parse-method-desc jd)
+                                              cls (fn [d] (if (= d "Z") 'Prim_boolean
+                                                            (symbol (str (m/go-name (t/desc->internal d)) "_class"))))
+                                              arg (fn [i d] (list (list 'inst 'As (m/go-type :jrt d)) (list 'aget 'args i)))]]
+                                    (sig jm (mapv cls ps) (cls r) 0x1
+                                         (apply list (symbol (str "." (nm/method-base jm jd))) '(assert (* Module) this)
+                                                (map-indexed arg ps))))
+                                  (when (m/translated? "java/util/HashSet")
+                                    [(sig "getPackages" [] 'Set_class 0x1 '(.GetPackages__Set (assert (* Module) this)))])
+                                  (when (m/translated? "java/io/ByteArrayInputStream")
+                                    [(sig "getResourceAsStream" '[String_class] 'InputStream_class 0x1
+                                          '(.GetResourceAsStream_String__InputStream (assert (* Module) this) ((inst As (* String)) (aget args 0))))]))))])
                 (when tann?
                   (for [[t jm arr] type-annotation-calls
                         :let [c (symbol (str t "_class"))]]

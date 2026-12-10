@@ -467,6 +467,209 @@ completed"):
   `Serializable` that javac writes threw `ClassCastException`: `Comparator.comparing`,
   `comparingInt`, `thenComparing`, `Map.Entry.comparingByKey` and the like failed on Go. *Accepted 2026-10-10, folded into J2G-SPEC §7.11.*
 
+## As built: JB1 (2026-12-07, branch `jb1-1207`): the closed world's small gaps
+
+The plan to complete java.base (the user's decision of 2026-12-07: the API complete first, then its behaviour; JB0
+measures the whole gap in [JAVA-BASE-SURVEY.md](JAVA-BASE-SURVEY.md), JB2 takes java.time.chrono's calendars, JB3
+the module system's types). JB1 takes the public types of java.base's exported packages that were absent from the
+closed world (`jdk/forms` and `go/arbace/jrt/manifest.edn` against the packages' public top-level types, measured on
+n3), the module-system and preview types left out. (The names JB1-JB5 of 2026-10-10's amendments above are an older
+series; this JB1 is the plan of 2026-12-07.)
+
+**Added, jdk26u's files unchanged** (`test/jrt/jrt_sources.ae`'s `jb1-sources`, KIND share; `bin/jrt-convert
+update`): java.lang's `BootstrapMethodError`, `ClassCircularityError`, `ClassFormatError` and `MatchException` (both
+stand-ins until now, `standin_lang.ae`: a translated class replaces its stand-in, as `NoSuchFieldException`'s),
+`EnumConstantNotPresentException`, `IO` (Java 25's console helper, over `StaticProperty.stdinEncoding` and
+`IOError`), `NoSuchFieldError`, `UnknownError`, `UnsupportedClassVersionError`, the source annotations `Override`
+and `SuppressWarnings`; `java.lang.reflect.InaccessibleObjectException`; java.io's `CharConversionException` (the
+Ghidra build's most frequent "not in the closed world", 15 times) and `Serial`; `java.util.RandomAccess` (until now
+declared from reflection as a marker interface, `arbace.j2g.model/reflectable-interface?`: now translated);
+java.util.spi's `ResourceBundleProvider` and `ResourceBundleControlProvider`; java.net.spi's
+`InetAddressResolverProvider`, with `sun.net.ResolverProviderConfiguration` (the one class its sealed
+`Configuration` permits), and `URLStreamHandlerProvider`.
+
+**jrt's own Java** (`overlay/jdk/java.base`, each with its header; picked up by `overlay-sources`):
+
+- `java.lang.ClassValue`: jdk26u's keeps its values in `Class.classValueMap`, a field the VM gives every class, with a
+  versioned cache; jrt's `Class` is hand-written Go without it. Here each `ClassValue` holds a `ConcurrentHashMap`
+  from `Class` to a state, an `Entry` (the value, null among them) or a `RemovalToken` (the removing thread), with a
+  lock-free read of a value first and one lock per `ClassValue` for every decision: jdk26u's protocol as its
+  specification states it. `get` notes the state, calls `computeValue` outside the lock, and associates the result
+  only when the state is unchanged or is a removal by the computing thread itself (a recursive `remove`, a no-op);
+  a value associated meanwhile wins and is returned (a recursive `get`'s too); otherwise it computes again; an
+  exception associates nothing. Classes are never unloaded in the Go build, so holding the value strongly keeps it
+  exactly as long as the JDK would. Alternatives: a field on jrt's Go `Class` (a map per class, as the JDK's) would
+  touch the hand-written class and its manifest for no observable gain; jdk26u's file with a variant would keep its
+  cache arrays and `ClassValueMap`'s weak entries, all of them about unloading.
+- `java.lang.runtime.ObjectMethods` and `SwitchBootstraps`: jdk26u's spin hidden classes (java.lang.classfile,
+  `defineHiddenClass`; ObjectMethods for components of non-final types, SwitchBootstraps always) and look up their
+  own private methods reflectively; the Go build has neither hidden classes nor private members in a JDK class's
+  member table. j2g compiles records' methods and switches statically, so these are reached only when a program calls
+  a bootstrap itself (through `MethodHandles.lookup()`). Each generated target is one handle made by
+  `jdk.internal.jrt.Invokers.handle(type, body)`, a new method of jrt's `Invokers` whose `Access` `MethodHandles`
+  registers over `MethodHandleImpl.adapter` (a handle whose invocation is a Java body over its boxed arguments). The
+  bodies do what jdk26u's combinators and generated code do, in their order: equals tests the same object, then the
+  instance, then the components from the last to the first, each getter on the first then the second argument, a
+  primitive by its wrapper's `equals` (`Float.compare`/`Double.compare` == 0), a reference null-safely; hashCode
+  `31 * h + hash` in component order; toString `Name[c=v, ...]`; typeSwitch `Objects.checkIndex(restart, n + 1)`,
+  -1 for null, the first matching label from the restart (a Class by `isNotValidPair`, unconditional exactness, a
+  primitive class's exactness through `ExactConversionsSupport`, else `isInstance`; a String by `equals`; an Integer
+  against a Number's `intValue` or a Character's char), else n; enumSwitch jdk26u's two paths (constants only: null
+  -1 before the index check, names compared at restart 0; with a Class label the type switch), its labels checked
+  as `EnumDesc.of` checks names. Argument checks and messages are jdk26u's text. Two recorded refusals: a
+  typeSwitch label of type `Enum.EnumDesc` cannot occur (jrt's `Enum` is hand-written and has no `EnumDesc`;
+  enumSwitch matches by name without it), and the preview labels (Long, Float, Double, Boolean) are refused as on a
+  JVM without `--enable-preview`: the Go build runs no preview feature.
+- `java.util.spi.AbstractResourceBundleProvider`: jdk26u's loads from the provider's module
+  (`Class.forName(Module, String)`, SharedSecrets' `JavaUtilResourceBundleAccess`, `Module.getResourceAsStream`) and
+  tries `Bundles.toOtherBundleName`; jrt's `Module` has none of these and jrt's own `ResourceBundle` neither the access
+  nor `Bundles`. As for a provider in the unnamed module (whose module's loader is its class's), the class format is
+  `Class.forName(name, false, provider's loader)` and the bundle made by its public constructor
+  (`ResourceBundleProviderHelper.newResourceBundle`'s rule), the properties format the provider class's resource by
+  its absolute name; no other bundle name.
+
+**Left out, proposed:** JBS21: jdk26u's preview APIs, `java.security.PEMDecoder` and `PEMEncoder` (`@PreviewFeature
+PEM_API` in 26) and `java.util.concurrent.StructuredTaskScope` and `StructureViolationException`
+(`STRUCTURED_CONCURRENCY`), stay outside the world while the Go build runs no preview feature: no program compiled
+without `--enable-preview` can name them, and their APIs still change between releases; take them when they leave
+preview. JBS22 (behaviour, after the API): the providers these SPIs name are not consulted yet: jrt's
+`ResourceBundle.getBundle` asks no `ResourceBundleControlProvider` (jdk26u's `ResourceBundleControlProviderHolder`),
+`URL`'s variant finds no `URLStreamHandlerProvider` (`lookupViaProviders` returns null) and `InetAddress`'s variant
+loads no `InetAddressResolverProvider`; jrt's `ServiceLoader` (the build's registry) can serve all three. JBS23: the
+nested public types of java.base's packages (`Enum.EnumDesc` among them) were not in this measurement, which took
+the top-level types; JB0's survey measures them.
+
+**Proof** (`test/java/jls/`, the JLS corpus's own verdict, golden files reviewed in `golden.edn`): `ClassValues`
+(compute, cache, remove, null values, recursive remove and get, an exception, a remove by another thread during a
+computation, eight threads agreeing), `BaseErrors` (every added error's constructors, messages, causes and
+superclasses; a record pattern's MatchException), `BaseTypes` (the annotations' retention and targets and their
+absence at run time, RandomAccess's implementations, IO's print and println), `RuntimeBootstraps` (ObjectMethods'
+three bootstraps as call sites and handles, getter order, checks; typeSwitch and enumSwitch with restarts, null,
+primitive labels, checks), `SpiProviders` (ServiceLoader finding no provider of the four SPIs; a provider of each
+made and used directly; AbstractResourceBundleProvider's formats). Recorded on jdk26u's JDK (t08759-t08761, t08763; RuntimeBootstraps t09162, recorded again at the merge into window-1210, its first id t08762 being JB5Own's). The
+overlays were first run on the JDK itself, patched into java.base over a JDK-side `Invokers.handle`: the same output
+for all five programs. Finding one provider through `ServiceLoader` cannot be expressed in this corpus (a jls program
+has no `META-INF/services` resource; jrt's registry is the build's); `test/programs/` can (JBS24).
+
+**Checks so far:** `bin/jrt-convert update` (4047 files, 0 failures; 24 forms added); `bin/jrt-convert vet --classes`
+of the new and changed classes, 0 refused; j2g's analysis of the five programs (`bin/java-check --analyze-only`), 0
+refused. The interpreted and compiled runs need an executable of this world (`bin/arbace-go --gate-build`): pending.
+
+## As built: JB2, java.time.chrono's non-ISO calendars (branch `jb2-1207`, 2026-12-07)
+
+The plan to complete java.base (the user's decision of 2026-12-07: API complete first, then behaviour), its
+milestone JB2. (Not the amendment JB2 of 2026-10-10 above, `TreeMap`'s variants: the plan's milestones reuse the
+letters.) The twelve public types of `java.time.chrono` the Go build lacked are in: `HijrahChronology`,
+`HijrahDate`, `HijrahEra`, `JapaneseChronology`, `JapaneseDate`, `JapaneseEra`, `MinguoChronology`,
+`MinguoDate`, `MinguoEra`, `ThaiBuddhistChronology`, `ThaiBuddhistDate`, `ThaiBuddhistEra`.
+
+- **The closure**: `test/jrt/jrt_sources.ae`'s `time-sources` names the twelve files (jdk26u at baf63fb,
+  `src/java.base/share/classes/java/time/chrono/`); `sun.util.calendar.LocalGregorianCalendar` (the Japanese
+  eras, `CalendarSystem.forName("japanese")`) was in since queue 543, with `JapaneseImperialCalendar` and
+  `BuddhistCalendar`.
+- **The registry**: the variant `overlay/jdk/variants/AbstractChronology.ae` (ISO alone, no `ServiceLoader`) is
+  gone: jdk26u's `initCache` registers the four built-in chronologies, then a program's providers through jrt's
+  closed-world `ServiceLoader` (the overlay, J2G-SPEC §4.1, "Roots from a program's metadata"), then ISO;
+  `Chronology.of` and `getAvailableChronologies` keep their `ServiceLoader` lookups, `ofLocale` the `ca` extension.
+- **The Hijrah configuration**: `bin/jrt-convert`'s data step copies
+  `java/time/chrono/hijrah-config-Hijrah-umalqura_islamic-umalqura.properties` into `jdk/data` as the JDK build
+  copies the resource; `HijrahChronology` reads it by `getResourceAsStream` (j2g's `Class.getResourceAsStream`
+  over the embedded data). Its `CONF_PATH` (`${java.home}/conf/chronology`, a deployment's extra Hijrah variants)
+  is jdk26u's: on the Go build there is none.
+- **The calendar data**: the era and month names, the localized patterns and the calendars' display names come
+  from the CLDR bundles through jrt's `CalendarDataUtility` (its `japanese.`, `roc.`, `buddhist.` and `islamic.`
+  keys were transcribed already). `text-locales` gains `th` and `ar-SA` (the Thai Buddhist and Hijrah calendars'
+  locales: `FormatData_th`, `TimeZoneNames_th`, `CurrencyNames_th`, `LocaleNames_th`, `CollationData_th`,
+  `FormatData_ar_SA`, `LocaleNames_ar_SA`); ja's and zh-Hant's bundles were in. This widens CDR1's list (the user's
+  of 2026-11-05) by two locales: the main session's to keep or revert.
+- **The conversion**: `bin/jrt-convert update` (javac's tool `javac-9ca3867c019561db2d88`, `REPR_JAVA_STALE_OK=1`;
+  4285 s under the heavy lock at 14 GiB): 4042 Java files, 0 failed, 0 javac errors, 7921 javac classes; against
+  the committed forms 19 added (the twelve classes and the seven locale bundles), 6 changed (`java/time/chrono.ae`,
+  the locale packages, `LocaleDataIndex`, and `jdk/internal/access.ae`, whose load order the last commit's
+  `predict` left unsorted), 0 removed; 134 data files (+1). The provenance's reader hash is the checkout's again.
+  `update` runs every step `verify` runs and wrote `jdk/` from that run, so `verify` gives the committed tree.
+- **j2g**: `bin/j2g --analyze-only --jdk jdk/forms` (the gate executable `5a068f151ea3` as the tools' host, two
+  jobs): 4042 files, 7823 classes, 0 analysis failures, no refused method.
+- **The proof**: a new corpus of `bin/java-check`, `:jb` (`test/java/jb/`, `:root :checkout`; Arbace's own
+  programs of java.base's API, each judged by the JDK's recorded stdout, no golden file), its first five programs
+  recorded on jdk26u's JDK (`--record-ref --only test/java/jb/`: t09152-t09156, all pass on the JDK; the branch's t08759-t08763 were JB1's and JB5Own's, recorded again at the merge into window-1210):
+  `JapaneseChrono` (ISO round trips at every era boundary from Meiji 6 to Reiwa, fields and ranges, plus/minus/
+  until, periods, the errors of dates outside an era or before Meiji 6), `HijrahChrono` (Umm al-Qura: ISO round
+  trips, month lengths, the range limits AH 1300-1600 and their errors), `MinguoThaiChrono` (both eras either
+  side of year 1), `ChronoLookup` (`Chronology.of` by id and calendar type, `ofLocale`, `getAvailableChronologies`,
+  `ChronoLocalDate.from`, each chronology's dates of the others) and `ChronoFormat` (`DateTimeFormatter`'s
+  localized styles, era names in three styles, patterns and parsing back, in ja_JP_JP, th_TH, ar_SA, zh_TW and
+  en_US; non-ASCII printed as `\uXXXX` escapes so that stdout's encoding does not matter).
+- **jtreg**: jdk26u's tests of these calendars are TestNG or JUnit (`test/jdk/java/time`'s tck and test trees,
+  `java/util/Calendar/JapaneseLenientEraTest`): JB6's. The conformance corpus's plain java/time tests are four,
+  all `:jdk :skip`; the java/util/Calendar ones that touch the Japanese calendar (`Bug6448234`, `BuilderTest`,
+  `ZoneOffsets`, `CalendarTypeTest`, `JavatimeTest`) are the regression set.
+
+## As built: JB3, the module system's public API (branch `jb3-1207`, 2026-12-07)
+
+The plan to complete java.base (the user, 2026-12-07: the API complete first, then the behaviour), its third part:
+`java.lang.module`'s nine public types (`Configuration`, `FindException`, `InvalidModuleDescriptorException`,
+`ModuleDescriptor` with its `Builder`, `Requires`, `Exports`, `Opens`, `Provides` and `Version`, `ModuleFinder`,
+`ModuleReader`, `ModuleReference`, `ResolutionException`, `ResolvedModule`), `ModuleLayer` with its `Controller`,
+`LayerInstantiationException`, and what `java.lang.Module`'s public members lacked for them. Ghidra's build named
+`ModuleLayer`, `ModuleDescriptor` and `ModuleFinder` (`.tmp/night/g5-1206/report-build2.edn`'s `:unavailable`, `:missing`).
+
+**JBS30 (the scope, recommended and built): a read-only module system over the program's image.** jdk26u's own Java,
+translated, as everywhere in jrt: `test/jrt/jrt_sources.ae`'s `module-sources` adds `java/lang/module/*` (with the
+package-private `Resolver`, the JDK's resolver itself), `java/lang/ModuleLayer.java`, `LayerInstantiationException`,
+`jdk/internal/access/JavaLangModuleAccess` (an access interface of `arbace.j2g.model/serial-accessors`, set by
+`ModuleDescriptor`'s initializer) and of `jdk.internal.module` `Checks`, `ClassFileConstants`, `ModuleInfo` (the
+`module-info.class` reader), `ModuleHashes`, `ModuleResolution`, `ModuleTarget`, `ModuleReferenceImpl`,
+`ModuleReferences`, `ModulePath` (the module path: directories, exploded modules, modular and automatic jars),
+`ModulePatcher` and `Resources`, with `jdk.internal.jmod.JmodFile` (a module path's `.jmod` files) and
+`jdk.internal.loader.Resource`, which they name. What they ask of the JVM goes through four derived overlays
+(`test/jrt/derive.ae`'s `module-derivations`, each jdk26u's file with asserted replacements) and jrt's own Java
+`jdk.internal.jrt.ModuleSupport` (`overlay/jdk/java.base`):
+
+- `ModuleLayer`: a layer's modules are defined by `ModuleSupport.defineModules` (jdk26u's `Module.defineModules`, its
+  rules transcribed: a module's layer, descriptor, reads, exported and open packages, qualified ones by the layer's and
+  its parents' modules; the VM's calls dropped), `boot()` is `ModuleSupport.bootLayer()`, the controller's
+  `addReads`/`addExports`/`addOpens` are `ModuleSupport`'s (Module's reflective reads and exports), `enableNativeAccess`
+  checks the layer alone; the services catalog and the layers by class loader (the JDK's `ServiceLoader`'s; jrt's is the
+  closed world's) are cut.
+- `ModuleFinder.ofSystem()` is `ModuleSupport.systemFinder()`: the image's 68 modules, each module's `module-info.class`
+  as the image holds it (the platform's of `jdk/javac/platform.sha256`; java.base's without the `ModuleHashes` jlink
+  records, the same descriptor), embedded by `bin/jrt-convert`'s generate step as resource data,
+  `jdk/data/jdk/internal/jrt/modules/MODULE/module-info.class` and the list `modules.txt`, read by `ModuleInfo.read` into
+  `ModuleReferenceImpl`s at `jrt:/NAME` as `SystemModuleFinders.ofModuleInfos` makes them (their targets, hashes and
+  resolution attributes kept: `jdk.incubator.vector` is not resolved by default).
+- `ModuleInfo`: `jdk.internal.misc.VM` is not in the Go build, so its version check is VM's transcribed.
+- `ModulePath`: `jdk.internal.perf`'s two counters dropped.
+- **The boot layer**, made on first use: the modules ModuleBootstrap resolves for a program on the class path,
+  `DefaultRoots.compute`'s roots over the system modules, the configuration resolved and bound
+  (`Configuration.resolveAndBind`), then `ModuleLayer.empty().defineModules`: 60 modules, as the JDK's (`java.se`, the
+  incubator, Graal's, JVMCI's, `jdk.hotspot.agent`, `jdk.crypto.ec` and `jdk.jcmd` left out by the same rules). Its
+  modules are jrt's own `Module` instances (`ModuleSupport`'s natives in `go/arbace/jrt/module.ae`: `module0` answers
+  java.base and module_table.ae's modules, Class.getModule's, else makes one once by name), so
+  `ModuleLayer.boot().findModule("java.base").get() == Object.class.getModule()` and `java.sql.Connection`'s module is
+  the layer's. Their class loaders are ModuleLoaderMap's (the build's generated lists, `bootModules`,
+  `platformModules`), now module_table.ae's too: Class.getModule's named modules change loader where the old rule
+  guessed (java.management, java.naming, java.logging, ... the bootstrap loader; java.net.http, jdk.httpserver,
+  jdk.zipfs, ... the platform loader), as the JDK's.
+- **`java.lang.Module`'s members**: jrt's `Module` is hand-written Go and cannot name `ModuleDescriptor` or
+  `ModuleLayer`, so j2g writes `getDescriptor`, `getLayer`, `canRead`, `isExported(pn)`, `isExported(pn, other)`,
+  `isOpen(pn)` and `isOpen(pn, other)` (`arbace.j2g.out/module-support-methods`, the scan's methods in `arbace.j2g.main`,
+  their roots), each a call of `ModuleSupport` (jdk26u's `Module` bodies, the receiver a parameter: the unnamed module
+  exports and opens everything and reads every module, a named module by its descriptor's exports and opens, its reads by
+  the configuration's), with their entries in Module's member table for the interpreter (and `getPackages`,
+  `getResourceAsStream`); `getPackages` of a named module is its descriptor's packages.
+
+**By design (JBS31): Arbace loads no bytecode.** `defineModulesWithOneLoader` and `defineModulesWithManyLoaders` define the
+layer's modules (their names, descriptors, reads, exports, the layer's queries all as the JDK's) to class loaders that load
+nothing of their own (`ModuleSupport.oneLoader`, `manyLoaders`, in place of `jdk.internal.loader.Loader` and
+`LoaderPool`; one loader's duplicate package still a `LayerInstantiationException`, its remote packages not computed): a
+class of such a module is not found. A system module's reader holds its `module-info.class` alone (the closed world has no
+class files nor the modules' resources by module). `Module.getResourceAsStream`'s encapsulation (a resource of a
+package not open to the caller is not found) needs the caller's module, which the closed world does not know (no
+`Reflection.getCallerClass`): every caller is treated as the module itself, as before. `Module.addExports`, `addOpens`
+and `addReads` stay jrt's no-ops (caller-sensitive; nothing is encapsulated in the closed world); a controller's do
+change the answers.
+
 ## Decisions for the user
 
 - Whether `doc/go/java-base-coverage.edn` is regenerated in the freeze's checklist (it needs

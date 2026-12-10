@@ -1,0 +1,497 @@
+;; Converted from overlay/jdk/java.base/jdk/internal/jrt/ModuleSupport.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'jdk.internal.jrt)
+
+(import '(java.io ByteArrayInputStream IOException InputStream UncheckedIOException)
+        '(java.lang.module Configuration
+                           ModuleDescriptor
+                           ModuleDescriptor$Exports
+                           ModuleDescriptor$Opens
+                           ModuleFinder
+                           ModuleReader
+                           ModuleReference
+                           ResolvedModule)
+        '(java.net URI)
+        '(java.nio ByteBuffer)
+        '(java.nio.charset StandardCharsets)
+        '(java.util ArrayList Collections HashMap HashSet List Map Objects Optional Set)
+        '(java.util.concurrent ConcurrentHashMap)
+        '(java.util.function Function Predicate Supplier)
+        '(java.util.stream Collectors Stream)
+        '(jdk.internal.module ModuleInfo ModuleInfo$Attributes ModuleReferenceImpl ModuleResolution))
+
+(defclass ^:public ^:final ModuleSupport
+  (constructor ^:private [this])
+
+  (method ^:private ^:static ^:native module0 ^Module [^String name])
+
+  (method ^:private ^:static ^:native newModule0 ^Module [^String name ^ClassLoader loader])
+
+  (field ^:private ^:static ^:final EVERYONE (Object.))
+
+  (field ^:private ^:static ^:final ALL_UNNAMED (Object.))
+
+  (field ^:private ^:static ^:final ^{:tag (Set Object)} EVERYONE_SET (Set/of EVERYONE))
+
+  (defclass ^:private ^:static ^:final State
+    (field ^:final ^ModuleLayer layer)
+
+    (field ^:final ^ModuleDescriptor descriptor)
+
+    (field ^:volatile ^{:tag (Set Module)} reads)
+
+    (field ^:volatile ^{:tag (Map String (Set Object))} openPackages)
+
+    (field ^:volatile ^{:tag (Map String (Set Object))} exportedPackages)
+
+    (field ^:final ^{:tag (Map Object Boolean)} reflectiveReads (^:diamond ConcurrentHashMap.))
+
+    (field ^:final ^{:tag (Map Object (Map String Boolean))} reflectiveExports
+      (^:diamond ConcurrentHashMap.))
+
+    (constructor [this ^ModuleLayer layer ^ModuleDescriptor descriptor]
+      (set! (.-layer this) layer)
+      (set! (.-descriptor this) descriptor)))
+
+  (field ^:private ^:static ^:final ^{:tag (Map Module State)} states
+    (^:diamond ConcurrentHashMap.))
+
+  (method ^:private ^:static state ^State [^Module m]
+    (when-not (not (.isNamed m))
+      (let [^:mutable s (cast State (.get states m))]
+        (when (nil? s)
+          (ModuleSupport/bootLayer)
+          (set! s (cast State (.get states m)))
+          (when (nil? s)
+            (let [^{:tag (Optional ModuleReference)} r (.find
+                                                         (ModuleSupport/systemFinder)
+                                                         (.getName m))]
+              (when (.isPresent r)
+                (.putIfAbsent states m (State. nil (.descriptor (cast ModuleReference (.get r)))))
+                (set! s (cast State (.get states m)))))))
+        s)))
+
+  (method ^:public ^:static descriptor ^ModuleDescriptor [^Module m]
+    (let [s (ModuleSupport/state m)] (when (some? s) (.-descriptor s))))
+
+  (method ^:public ^:static layer ^ModuleLayer [^Module m]
+    (let [s (ModuleSupport/state m)] (when (some? s) (.-layer s))))
+
+  (method ^:public ^:static packages ^{:tag (Set String)} [^Module m]
+    (let [d (ModuleSupport/descriptor m)] (when (some? d) (.packages d))))
+
+  (field ^:private ^:static ^:volatile ^ModuleLayer boot)
+
+  (field ^:private ^:static ^boolean definingBoot)
+
+  (field ^:private ^:static ^:volatile ^ModuleFinder system)
+
+  (method ^:public ^:static bootLayer ^ModuleLayer []
+    (let [l boot]
+      (if (some? l)
+          l
+          (locking ModuleSupport
+            (if (some? boot)
+                boot
+                (when-not definingBoot
+                  (set! definingBoot true)
+                  (try
+                    (let [finder (ModuleSupport/systemFinder)
+                          ^{:tag (Set String)} roots (ModuleSupport/defaultRoots finder)
+                          cf (Configuration/resolveAndBind
+                               finder
+                               (List/of (Configuration/empty))
+                               (ModuleFinder/of)
+                               roots)]
+                      (set! boot
+                            (.defineModules (ModuleLayer/empty)
+                                            cf
+                                            (lambda Function ^ClassLoader [^String mn]
+                                              (.getClassLoader (ModuleSupport/module0 mn))))))
+                    (finally (set! definingBoot false)))
+                  boot))))))
+
+  (method ^:private ^:static defaultRoots ^{:tag (Set String)} [^ModuleFinder finder]
+    (cast Set
+          (.collect (.map (.filter (.map (.filter
+                                           (.stream (.findAll finder))
+                                           (lambda Predicate ^boolean [^ModuleReference mref]
+                                             (not (ModuleResolution/doNotResolveByDefault mref))))
+                                         (method-ref
+                                           Function
+                                           ^ModuleDescriptor [ModuleReference]
+                                           ModuleReference/.descriptor))
+                                   (lambda Predicate ^boolean [^ModuleDescriptor descriptor]
+                                     (and (.isPresent (.find finder (.name descriptor)))
+                                          (ModuleSupport/exportsAPI descriptor))))
+                          (method-ref Function ^String [ModuleDescriptor] ModuleDescriptor/.name))
+                    (Collectors/toSet))))
+
+  (method ^:private ^:static exportsAPI ^boolean [^ModuleDescriptor descriptor]
+    (.isPresent (.findAny (.filter (.stream (.exports descriptor))
+                                   (lambda Predicate ^boolean [^ModuleDescriptor$Exports e]
+                                     (not (.isQualified e)))))))
+
+  (field ^:private ^:static ^:final ^String MODULES "/jdk/internal/jrt/modules/")
+
+  (method ^:private ^:static resource ^byte/1 [^String name]
+    (try
+      (with-resources [^:final in (.getResourceAsStream ModuleSupport (java-str MODULES name))]
+        (when (some? in) (.readAllBytes in)))
+      (catch IOException e (throw (UncheckedIOException. e)))))
+
+  (method ^:public ^:static systemFinder ^ModuleFinder []
+    (let [f system]
+      (if (some? f)
+          f
+          (locking ModuleSupport
+            (if (some? system)
+                system
+                (let [list (ModuleSupport/resource "modules.txt")]
+                  (when (nil? list)
+                    (throw (InternalError.
+                             (java-str (java-str "Unable to detect the run-time image: no " MODULES)
+                                       "modules.txt"))))
+                  (let [^{:tag (Map String ModuleReference)} nameToModule (^:diamond HashMap.)]
+                    (for-each [^String mn (.split (String. list StandardCharsets/UTF_8) "\n")]
+                      (when-not (.isEmpty mn)
+                        (let [b (ModuleSupport/resource (java-str mn "/module-info.class"))]
+                          (when (nil? b)
+                            (throw (Error. (java-str
+                                             "Missing or invalid module-info.class for module: "
+                                             mn))))
+                          (let [attrs (ModuleInfo/read (ByteBuffer/wrap b) nil)]
+                            (.put nameToModule mn (ModuleSupport/toModuleReference attrs b))))))
+                    (let [^{:tag (Map String ModuleReference)} map (Map/copyOf nameToModule)
+                          ^{:tag (Set ModuleReference)} mrefs (Set/copyOf (.values map))]
+                      (set!
+                        system
+                        (anon ModuleFinder []
+                          (method ^:public find ^{:tag (Optional ModuleReference)} [this
+                                                                                    ^String name]
+                            (Objects/requireNonNull name)
+                            (Optional/ofNullable (cast ModuleReference (.get map name))))
+
+                          (method ^:public findAll ^{:tag (Set ModuleReference)} [this] mrefs)))
+                      system))))))))
+
+  (method ^:private ^:static toModuleReference ^ModuleReference [^ModuleInfo$Attributes attrs
+                                                                 ^byte/1 moduleInfo]
+    (let [mn (.name (.descriptor attrs))
+          uri (URI/create (.concat "jrt:/" mn))
+          ^{:tag (Supplier ModuleReader)} readerSupplier (lambda Supplier ^ModuleReader []
+                                                           (SystemModuleReader. mn moduleInfo))]
+      (ModuleReferenceImpl. (.descriptor attrs)
+                            uri
+                            readerSupplier
+                            nil
+                            (.target attrs)
+                            (.recordedHashes attrs)
+                            nil
+                            (.moduleResolution attrs))))
+
+  (defclass ^:private ^:static ^:final SystemModuleReader
+    :implements [ModuleReader]
+
+    (field ^:private ^:final ^String module)
+
+    (field ^:private ^:final ^byte/1 moduleInfo)
+
+    (field ^:private ^:volatile ^boolean closed)
+
+    (constructor [this ^String module ^byte/1 moduleInfo]
+      (set! (.-module this) module)
+      (set! (.-moduleInfo this) moduleInfo))
+
+    (method ^:private containsResource :throws [IOException] ^boolean [this ^String name]
+      (Objects/requireNonNull name)
+      (when closed (throw (IOException. "ModuleReader is closed")))
+      (.equals name "module-info.class"))
+
+    (method ^:public find :throws [IOException] ^{:tag (Optional URI)} [this ^String name]
+      (if (.containsResource this name)
+          (Optional/of (URI/create (java-str "jrt:/" module "/" name)))
+          (Optional/empty)))
+
+    (method ^:public open :throws [IOException] ^{:tag (Optional InputStream)} [this ^String name]
+      (if (.containsResource this name)
+          (Optional/of (ByteArrayInputStream. moduleInfo))
+          (Optional/empty)))
+
+    (method ^:public read :throws [IOException] ^{:tag (Optional ByteBuffer)} [this ^String name]
+      (if (.containsResource this name)
+          (Optional/of (ByteBuffer/wrap ^byte/1 (.clone moduleInfo)))
+          (Optional/empty)))
+
+    (method ^:public list :throws [IOException] ^{:tag (Stream String)} [this]
+      (when closed (throw (IOException. "ModuleReader is closed")))
+      (Stream/of "module-info.class"))
+
+    (method ^:public close ^void [this] (set! closed true)))
+
+  (method ^:public ^:static defineModules ^{:tag (Map String Module)} [^Configuration cf
+                                                                       ^{:tag (Function String ClassLoader)} clf
+                                                                       ^ModuleLayer layer]
+    (let [isBootLayer (nil? (ModuleLayer/boot))
+          numModules (.size (.modules cf))
+          ^{:tag (Map String Module)} nameToModule (HashMap/newHashMap numModules)
+          resolvedModules (cast ResolvedModule/1
+                                (.toArray (.modules cf) (new ResolvedModule/1 numModules)))
+          modules (new Module/1 numModules)
+          classLoaders (new ClassLoader/1 numModules)
+          pcl (ClassLoader/getPlatformClassLoader)]
+      (loop [^int index 0]
+        (when (< index numModules)
+          (let [name (.name (aget resolvedModules index))
+                loader (cast ClassLoader (.apply clf name))]
+            (when (and (or (nil? loader) (identical? loader pcl)) (not isBootLayer))
+              (throw (IllegalArgumentException.
+                       "loader can't be 'null' or the platform class loader")))
+            (aset classLoaders index loader)
+            (recur (unchecked-inc-int index)))))
+      (loop [^int index 0]
+        (when (< index numModules)
+          (let [descriptor (.descriptor (.reference (aget resolvedModules index)))
+                name (.name descriptor)
+                ^Module m (if isBootLayer
+                              (ModuleSupport/module0 name)
+                              (ModuleSupport/newModule0 name (aget classLoaders index)))]
+            (.put states m (State. layer descriptor))
+            (.put nameToModule name m)
+            (aset modules index m)
+            (recur (unchecked-inc-int index)))))
+      (loop [^int index 0]
+        (when (< index numModules)
+          (let [resolvedModule (aget resolvedModules index)
+                descriptor (.descriptor (.reference resolvedModule))
+                m (aget modules index)
+                s (cast State (.get states m))
+                ^{:tag (Set Module)} reads (^:diamond HashSet.)
+                ^:mutable ^{:tag (Map String Module)} nameToSource (Map/of)]
+            (for-each [^ResolvedModule other (.reads resolvedModule)]
+              (let [^:mutable ^Module m2 nil]
+                (if (identical? (.configuration other) cf)
+                    (set! m2 (cast Module (.get nameToModule (.name other))))
+                    (do
+                      (for-each [^ModuleLayer parent (.parents layer)]
+                        (set! m2 (ModuleSupport/findModule parent other))
+                        (when (some? m2) (break)))
+                      (when (.isEmpty nameToSource) (set! nameToSource (^:diamond HashMap.)))
+                      (.put nameToSource (.name other) m2)))
+                (.add reads m2)))
+            (set! (.-reads s) reads)
+            (when (.isAutomatic descriptor) (ModuleSupport/implAddReads m s ALL_UNNAMED))
+            (if (and (not (.isOpen descriptor)) (not (.isAutomatic descriptor)))
+                (do
+                  (ModuleSupport/initExportsAndOpens s nameToSource nameToModule (.parents layer))
+                  (recur (unchecked-inc-int index)))
+                (recur (unchecked-inc-int index))))))
+      nameToModule))
+
+  (method ^:private ^:static findModule ^Module [^ModuleLayer parent ^ResolvedModule resolvedModule]
+    (let [cf (.configuration resolvedModule)
+          dn (.name resolvedModule)]
+      (cast Module
+            (.orElse (.map (.findAny (.filter (Stream/concat
+                                                (Stream/of parent)
+                                                (ModuleSupport/allParents parent))
+                                              (lambda Predicate ^boolean [^ModuleLayer l]
+                                                (identical? (.configuration l) cf))))
+                           (lambda Function ^Module [^ModuleLayer layer]
+                             (cast Module (.get (.findModule layer dn)))))
+                     nil))))
+
+  (method ^:private ^:static allParents ^{:tag (Stream ModuleLayer)} [^ModuleLayer layer]
+    (let [^{:tag (List ModuleLayer)} out (^:diamond ArrayList.)
+          ^{:tag (Set ModuleLayer)} seen (^:diamond HashSet.)
+          ^{:tag (List ModuleLayer)} stack (^:diamond ArrayList. (.parents layer))]
+      (Collections/reverse stack)
+      (while (not (.isEmpty stack))
+        (let [l (cast ModuleLayer (.remove stack (unchecked-subtract-int (.size stack) 1)))]
+          (when (.add seen l)
+            (.add out l)
+            (let [^{:tag (List ModuleLayer)} ps (^:diamond ArrayList. (.parents l))]
+              (Collections/reverse ps)
+              (.addAll stack ps)))))
+      (.stream out)))
+
+  (method ^:private ^:static initExportsAndOpens ^void [^State s
+                                                        ^{:tag (Map String Module)} nameToSource
+                                                        ^{:tag (Map String Module)} nameToModule
+                                                        ^{:tag (List ModuleLayer)} parents]
+    (let [descriptor (.-descriptor s)
+          ^{:tag (Map String (Set Object))} openPackages (^:diamond HashMap.)
+          ^{:tag (Map String (Set Object))} exportedPackages (^:diamond HashMap.)]
+      (for-each [^ModuleDescriptor$Opens opens (.opens descriptor)]
+        (let [source (.source opens)]
+          (if (.isQualified opens)
+              (let [^{:tag (Set Object)} targets (^:diamond HashSet.)]
+                (for-each [^String target (.targets opens)]
+                  (let [m2 (ModuleSupport/findModule target nameToSource nameToModule parents)]
+                    (when (some? m2) (.add targets m2))))
+                (when-not (.isEmpty targets) (.put openPackages source targets)))
+              (.put openPackages source EVERYONE_SET))))
+      (for-each [^ModuleDescriptor$Exports exports (.exports descriptor)]
+        (let [source (.source exports)
+              ^{:tag (Set Object)} openToTargets (cast Set (.get openPackages source))]
+          (when-not (and (some? openToTargets) (.contains openToTargets EVERYONE))
+            (if (.isQualified exports)
+                (let [^{:tag (Set Object)} targets (^:diamond HashSet.)]
+                  (for-each [^String target (.targets exports)]
+                    (let [m2 (ModuleSupport/findModule target nameToSource nameToModule parents)]
+                      (when (some? m2)
+                        (when (or (nil? openToTargets) (not (.contains openToTargets m2)))
+                          (.add targets m2)))))
+                  (when-not (.isEmpty targets) (.put exportedPackages source targets)))
+                (.put exportedPackages source EVERYONE_SET)))))
+      (when-not (.isEmpty openPackages) (set! (.-openPackages s) openPackages))
+      (when-not (.isEmpty exportedPackages) (set! (.-exportedPackages s) exportedPackages))))
+
+  (method ^:private ^:static findModule ^Module [^String target
+                                                 ^{:tag (Map String Module)} nameToSource
+                                                 ^{:tag (Map String Module)} nameToModule
+                                                 ^{:tag (List ModuleLayer)} parents]
+    (let [^:mutable m (cast Module (.get nameToSource target))]
+      (when (nil? m)
+        (set! m (cast Module (.get nameToModule target)))
+        (when (nil? m)
+          (for-each [^ModuleLayer parent parents]
+            (set! m (cast Module (.orElse (.findModule parent target) nil)))
+            (when (some? m) (break)))))
+      m))
+
+  (method ^:public ^:static canRead ^boolean [^Module m ^Module other]
+    (Objects/requireNonNull other)
+    (cond
+      (not (.isNamed m)) true
+      (identical? other m) true
+      :else
+        (let [s (ModuleSupport/state m)]
+          (if (nil? s)
+              true
+              (do
+                (when (.isNamed other)
+                  (let [^{:tag (Set Module)} reads (.-reads s)]
+                    (when (and (some? reads) (.contains reads other)) (return true))))
+                (cond
+                  (.containsKey (.-reflectiveReads s) other) true
+                  (and (not (.isNamed other)) (.containsKey (.-reflectiveReads s) ALL_UNNAMED)) true
+                  :else false))))))
+
+  (method ^:public ^:static isExported ^boolean [^Module m ^String pn ^Module other]
+    (Objects/requireNonNull pn)
+    (ModuleSupport/implIsExportedOrOpen m pn (if (nil? other) EVERYONE ^Object other) false))
+
+  (method ^:public ^:static isOpen ^boolean [^Module m ^String pn ^Module other]
+    (Objects/requireNonNull pn)
+    (ModuleSupport/implIsExportedOrOpen m pn (if (nil? other) EVERYONE ^Object other) true))
+
+  (method ^:private ^:static implIsExportedOrOpen ^boolean [^Module m ^String pn other ^boolean open]
+    (if (not (.isNamed m))
+        true
+        (let [s (ModuleSupport/state m)]
+          (if (nil? s)
+              true
+              (let [descriptor (.-descriptor s)]
+                (cond
+                  (and (identical? other m) (.contains (.packages descriptor) pn)) true
+                  (or (.isOpen descriptor) (.isAutomatic descriptor))
+                    (.contains (.packages descriptor) pn)
+                  (ModuleSupport/isExplicitlyExportedOrOpened s pn other open) true
+                  (ModuleSupport/isReflectivelyExportedOrOpened s pn other open) true
+                  :else false))))))
+
+  (method ^:private ^:static isExplicitlyExportedOrOpened ^boolean [^State s ^String pn other
+                                                                    ^boolean open]
+    (let [^{:tag (Map String (Set Object))} openPackages (.-openPackages s)]
+      (if (and (some? openPackages) (ModuleSupport/allows (cast Set (.get openPackages pn)) other))
+          true
+          (do
+            (when-not open
+              (let [^{:tag (Map String (Set Object))} exportedPackages (.-exportedPackages s)]
+                (when (and (some? exportedPackages)
+                           (ModuleSupport/allows (cast Set (.get exportedPackages pn)) other))
+                  (return true))))
+            false))))
+
+  (method ^:private ^:static allows ^boolean [^{:tag (Set Object)} targets module]
+    (when (some? targets)
+      (when (.contains targets EVERYONE) (return true))
+      (when-not (identical? module EVERYONE)
+        (when (.contains targets module) (return true))
+        (when (and (not (.isNamed (cast Module module))) (.contains targets ALL_UNNAMED))
+          (return true))))
+    false)
+
+  (method ^:private ^:static isReflectivelyExportedOrOpened ^boolean [^State s ^String pn other
+                                                                      ^boolean open]
+    (if (ModuleSupport/allowsReflectively (cast Map (.get (.-reflectiveExports s) EVERYONE))
+                                          pn
+                                          open)
+        true
+        (do
+          (when-not (identical? other EVERYONE)
+            (when (ModuleSupport/allowsReflectively
+                    (cast Map (.get (.-reflectiveExports s) other))
+                    pn
+                    open)
+              (return true))
+            (when (and (not (.isNamed (cast Module other)))
+                       (ModuleSupport/allowsReflectively
+                         (cast Map (.get (.-reflectiveExports s) ALL_UNNAMED))
+                         pn
+                         open))
+              (return true)))
+          false)))
+
+  (method ^:private ^:static allowsReflectively ^boolean [^{:tag (Map String Boolean)} exports
+                                                          ^String pn ^boolean open]
+    (when (some? exports)
+      (let [b (cast Boolean (.get exports pn))]
+        (when (some? b)
+          (let [isOpen (.booleanValue b)] (when (or (not open) isOpen) (return true))))))
+    false)
+
+  (method ^:public ^:static addReads ^void [^Module m ^Module other]
+    (Objects/requireNonNull other)
+    (let [s (ModuleSupport/state m)] (when (some? s) (ModuleSupport/implAddReads m s other))))
+
+  (method ^:private ^:static implAddReads ^void [^Module m ^State s other]
+    (when (or (identical? other ALL_UNNAMED) (not (ModuleSupport/canRead m (cast Module other))))
+      (.putIfAbsent (.-reflectiveReads s) other Boolean/TRUE)))
+
+  (method ^:public ^:static addExportsOrOpens ^void [^Module m ^String pn ^Module other
+                                                     ^boolean open]
+    (Objects/requireNonNull other)
+    (Objects/requireNonNull pn)
+    (let [s (ModuleSupport/state m)]
+      (when-not (or (or (nil? s) (.isOpen (.-descriptor s))) (.isAutomatic (.-descriptor s)))
+        (when-not (ModuleSupport/implIsExportedOrOpen m pn other open)
+          (when-not (.contains (.packages (.-descriptor s)) pn)
+            (throw (IllegalArgumentException. (java-str "package " pn " not in contents"))))
+          (let [^{:tag (Map String Boolean)} map (cast
+                                                   Map
+                                                   (.computeIfAbsent
+                                                     (.-reflectiveExports s)
+                                                     other
+                                                     (lambda Function ^Map [k]
+                                                       (^:diamond ConcurrentHashMap.))))]
+            (if open (.put map pn Boolean/TRUE) (.putIfAbsent map pn Boolean/FALSE)))))))
+
+  (method ^:private ^:static layerLoader ^ClassLoader [^ClassLoader parent]
+    (anon ClassLoader [parent]))
+
+  (method ^:public ^:static oneLoader ^ClassLoader [^Configuration cf ^ClassLoader parent]
+    (let [^{:tag (Set String)} packages (^:diamond HashSet.)]
+      (for-each [^ResolvedModule resolvedModule (.modules cf)]
+        (for-each [^String pn (.packages (.descriptor (.reference resolvedModule)))]
+          (when-not (.add packages pn)
+            (throw (IllegalArgumentException. (java-str "Package " pn " in more than one module"))))))
+      (ModuleSupport/layerLoader parent)))
+
+  (method ^:public ^:static manyLoaders ^{:tag (Function String ClassLoader)} [^Configuration cf
+                                                                               ^ClassLoader parent]
+    (let [^{:tag (Map String ClassLoader)} loaders (^:diamond HashMap.)]
+      (for-each [^ResolvedModule resolvedModule (.modules cf)]
+        (.put loaders (.name resolvedModule) (ModuleSupport/layerLoader parent)))
+      (method-ref Function ^ClassLoader [String] loaders Map/.get))))

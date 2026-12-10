@@ -1,0 +1,387 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/sforms/SFormsConstructor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.sforms)
+
+(import '(decompiler.modules.decompiler ValidationHelper)
+        '(decompiler.modules.decompiler.exps Exprent FieldExprent NewExprent VarExprent)
+        '(decompiler.modules.decompiler.flow DirectEdge
+                                             DirectEdgeType
+                                             DirectGraph
+                                             DirectNode
+                                             DirectNodeType
+                                             FlattenStatementsHelper)
+        '(decompiler.modules.decompiler.stats CatchAllStatement
+                                              CatchStatement
+                                              RootStatement
+                                              Statement
+                                              SynchronizedStatement)
+        '(decompiler.modules.decompiler.vars VarVersionNode VarVersionPair)
+        '(decompiler.struct StructMethod)
+        '(decompiler.struct.gen CodeType MethodDescriptor)
+        '(decompiler.util InterpreterUtil)
+        '(decompiler.util.collections FastSparseSetFactory
+                                      FastSparseSetFactory$FastSparseSet
+                                      SFormsFastMapDirect)
+        '(java.util ArrayList HashMap HashSet List Map Map$Entry Set)
+        '(java.util.function BiFunction Predicate))
+
+(defclass ^:public ^:abstract SFormsConstructor
+  (field ^:public ^:final ^{Deprecated {:forRemoval true}} ^boolean trackFieldVars)
+
+  (field ^:public ^:final ^{Deprecated {:forRemoval true}} ^boolean trackDirectAssignments)
+
+  (field ^:private ^:final ^{:tag (HashMap String SFormsFastMapDirect)} inVarVersions
+    (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (HashMap String SFormsFastMapDirect)} outVarVersions
+    (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (HashMap String SFormsFastMapDirect)} outNegVarVersions
+    (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (HashMap String SFormsFastMapDirect)} extraVarVersions
+    (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (HashMap String SFormsFastMapDirect)} catchableVersions
+    (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (HashMap Integer Integer)} lastversion (^:diamond HashMap.))
+
+  (field ^{:tag (FastSparseSetFactory Integer)} factory)
+
+  (field ^:private ^:final ^{:tag (Map VarVersionPair Integer)} readCount (^:diamond HashMap.))
+
+  (field ^:private ^SFormsFastMapDirect currentCatchableMap nil)
+
+  (field ^:protected ^RootStatement root)
+
+  (field ^:private ^StructMethod mt)
+
+  (field ^DirectGraph dgraph)
+
+  (constructor ^:public [this ^boolean trackFieldVars ^boolean trackDirectAssignments]
+    (set! (.-trackFieldVars this) trackFieldVars)
+    (set! (.-trackDirectAssignments this) trackDirectAssignments))
+
+  (method ^:public splitVariables ^void [this ^RootStatement root ^StructMethod mt]
+    (set! (.-root this) root)
+    (set! (.-mt this) mt)
+    (let [flatthelper (FlattenStatementsHelper.)
+          dgraph (.buildDirectGraph flatthelper root)]
+      (set! (.-dgraph this) dgraph)
+      (ValidationHelper/validateDGraph dgraph root)
+      (ValidationHelper/validateVars dgraph
+                                     root
+                                     (lambda Predicate ^boolean [^VarExprent var]
+                                       (== (.getVersion var) 0))
+                                     "Var version is not zero")
+      (let [^{:tag (List Integer)} setInit (^:diamond ArrayList.)]
+        (loop [^int i 0]
+          (when (< i 64) (.add setInit (Integer/valueOf i)) (recur (unchecked-inc-int i))))
+        (set! (.-factory this) (^:diamond FastSparseSetFactory. setInit))
+        (.put (.-extraVarVersions this) (.-id (.-first dgraph)) (.createFirstMap this))
+        (.setCatchMaps this root dgraph flatthelper)
+        (let [^:mutable ^int iteration 1
+              ^{:tag (Set String)} updated (^:diamond HashSet.)]
+          (loop []
+            (.ssaStatements this dgraph updated false mt iteration)
+            (set! iteration (unchecked-inc-int iteration))
+            (when-not (.isEmpty updated) (recur)))))))
+
+  (method ssaStatements ^void [this ^DirectGraph dgraph ^{:tag (Set String)} updated
+                               ^boolean calcLiveVars ^StructMethod mt ^int iteration]
+    (for-each [^DirectNode node (.-nodes dgraph)]
+      (.remove updated (.-id node))
+      (.mergeInVarMaps this node dgraph)
+      (let [varmap (cast SFormsFastMapDirect (.get (.-inVarVersions this) (.-id node)))
+            varmaps (VarMapHolder/ofNormal varmap)]
+        (set! (.-currentCatchableMap this) nil)
+        (when (.hasSuccessors node DirectEdgeType/EXCEPTION)
+          (set! (.-currentCatchableMap this) (.getCopy varmap))
+          (.removeAllStacks (.-currentCatchableMap this))
+          (.removeAllFields (.-currentCatchableMap this))
+          (.put (.-catchableVersions this) (.-id node) (.-currentCatchableMap this)))
+        (cond
+          (and (identical? (.-type node) DirectNodeType/FOREACH_VARDEF)
+               (instance? VarExprent (.get (.-exprents node) 0)))
+            (.updateVarExprent this
+                               (cast VarExprent (.get (.-exprents node) 0))
+                               (.-statement node)
+                               (.getNormal varmaps)
+                               calcLiveVars)
+          (some? (.-exprents node))
+            (for-each [^Exprent expr (.-exprents node)]
+              (.toNormal varmaps)
+              (.processSforms expr this varmaps (.-statement node) calcLiveVars)))
+        (when (.hasUpdated this node varmaps)
+          (.put (.-outVarVersions this) (.-id node) (.getIfTrue varmaps))
+          (when (.containsKey (.-mapNegIfBranch dgraph) (.-id node))
+            (.put (.-outNegVarVersions this) (.-id node) (.getIfFalse varmaps)))
+          (when-not (.contains (.-extraNodes dgraph) node)
+            (for-each [^DirectEdge nd (.getSuccessors node DirectEdgeType/REGULAR)]
+              (.add updated (.-id (.getDestination nd))))
+            (for-each [^DirectEdge nd (.getSuccessors node DirectEdgeType/EXCEPTION)]
+              (.add updated (.-id (.getDestination nd)))))))))
+
+  (method ^:public ^:abstract getOrCreatePhantom ^VarVersionPair [this ^VarVersionPair var1])
+
+  (method ^:public varRead ^void [this ^VarMapHolder varMaps ^Statement stat ^boolean calcLiveVars
+                                  ^VarExprent varExprent]
+    (let [varmap (.getNormal varMaps)
+          ^{:tag (FastSparseSetFactory$FastSparseSet Integer)} versions (.get varmap varExprent)
+          ^int cardinality (if (some? versions) (.getCardinality versions) 0)]
+      (switch cardinality
+        0
+          (do
+            (.updateVarExprent this varExprent stat varmap calcLiveVars)
+            (ValidationHelper/validateTrue
+              false
+              (java-str "Variable read before assignment: " varExprent)))
+        1
+          (.varReadSingleVersion this
+                                 stat
+                                 calcLiveVars
+                                 varExprent
+                                 varmap
+                                 (.intValue (cast Integer (.next (.iterator versions)))))
+        2 (.varReadMultipleVersions this stat calcLiveVars varExprent varmap versions))
+      (.compute (.-readCount this)
+                (.getVarVersionPair varExprent)
+                (lambda BiFunction ^Integer [^VarVersionPair k ^Integer v]
+                  (Integer/valueOf (if (nil? v) 1 (unchecked-add-int v 1)))))))
+
+  (method ^:abstract varReadSingleVersion ^void [this ^Statement var1 ^boolean var2 ^VarExprent var3
+                                                 ^SFormsFastMapDirect var4 ^int var5])
+
+  (method ^:abstract varReadMultipleVersions ^void [this ^Statement var1 ^boolean var2
+                                                    ^VarExprent var3 ^SFormsFastMapDirect var4
+                                                    ^{:tag (FastSparseSetFactory$FastSparseSet Integer)} var5])
+
+  (method ^:public ^:abstract markDirectAssignment ^void [this ^VarVersionPair var1
+                                                          ^VarVersionPair var2])
+
+  (method ^:private ^:static makesFieldsDirty ^boolean [^Exprent expr]
+    (switch (.-type expr)
+      INVOCATION true
+      NEW (if (identical? (.-type (.getNewType (cast NewExprent expr))) CodeType/OBJECT) true false)
+      false))
+
+  (method ^:abstract initVersion ^void [this ^VarExprent var1 ^Statement var2])
+
+  (method ^:public updateVarExprent ^void [this ^VarExprent varassign ^Statement stat
+                                           ^SFormsFastMapDirect varmap ^boolean calcLiveVars]
+    (let [varIndex (.getIndex varassign)]
+      (.initVersion this varassign stat)
+      (.onAssignment this (.getVarVersionPair varassign) varmap calcLiveVars)
+      (.setCurrentVar this varmap varIndex (.getVersion varassign))
+      (when (and (and (some? (.-currentCatchableMap this)) (< varIndex 10000)) (>= varIndex 0))
+        (if (.containsKey (.-currentCatchableMap this) varIndex)
+            (.add (.get (.-currentCatchableMap this) varIndex)
+                  (Integer/valueOf (.getVersion varassign)))
+            (let [^{:tag (FastSparseSetFactory$FastSparseSet Integer)} set (.createEmptySet
+                                                                             (.-factory this))]
+              (.add set (Integer/valueOf (.getVersion varassign)))
+              (.put varmap varIndex set))))))
+
+  (method ^:protected onAssignment ^void [this ^VarVersionPair varVersionPair
+                                          ^SFormsFastMapDirect varMap ^boolean calcLiveVars])
+
+  (method ^:private mergeInVarMaps ^void [this ^DirectNode node ^DirectGraph dgraph]
+    (let [^:mutable mapNew (SFormsFastMapDirect. (.-factory this))]
+      (for-each [^DirectEdge pred (.getPredecessors node DirectEdgeType/REGULAR)]
+        (let [mapOut (.getFilteredOutMap this node (.getSource pred) dgraph)]
+          (if (.isEmpty mapNew)
+              (set! mapNew (.getCopy mapOut))
+              (VarMapHolder/mergeMaps mapNew mapOut))))
+      (for-each [^DirectEdge pred (.getPredecessors node DirectEdgeType/EXCEPTION)]
+        (let [mapOut (cast SFormsFastMapDirect
+                           (.get (.-catchableVersions this) (.-id (.getSource pred))))]
+          (when (some? mapOut)
+            (if (.isEmpty mapNew)
+                (set! mapNew (.getCopy mapOut))
+                (VarMapHolder/mergeMaps mapNew mapOut)))))
+      (when (.containsKey (.-extraVarVersions this) (.-id node))
+        (let [mapExtra (cast SFormsFastMapDirect (.get (.-extraVarVersions this) (.-id node)))]
+          (if (.isEmpty mapNew)
+              (set! mapNew (.getCopy mapExtra))
+              (VarMapHolder/mergeMaps mapNew mapExtra))))
+      (.put (.-inVarVersions this) (.-id node) mapNew)))
+
+  (method ^:private getFilteredOutMap ^SFormsFastMapDirect [this ^DirectNode node ^DirectNode pred
+                                                            ^DirectGraph dgraph]
+    (let [^:mutable mapNew (SFormsFastMapDirect. (.-factory this))]
+      (cond
+        (.equals (.-id node) (.get (.-mapNegIfBranch dgraph) (.-id pred)))
+          (when (.containsKey (.-outNegVarVersions this) (.-id pred))
+            (set! mapNew
+                  (.getCopy
+                    (cast SFormsFastMapDirect (.get (.-outNegVarVersions this) (.-id pred))))))
+        (.containsKey (.-outVarVersions this) (.-id pred))
+          (set! mapNew
+                (.getCopy (cast SFormsFastMapDirect (.get (.-outVarVersions this) (.-id pred))))))
+      (when (and (and
+                   (not (identical? (.-tryFinally node) (.-tryFinally pred)))
+                   (or (or (nil? (.-tryFinally node))
+                           (not (identical? (.-type (.-tryFinally node)) DirectNodeType/FINALLY)))
+                       (not (identical? (.-tryFinally (.-tryFinally node)) (.-tryFinally pred)))))
+                 (not (identical? (.-type pred) DirectNodeType/FINALLY)))
+        (loop [finallyNode (.-tryFinally pred)]
+          (when-not (identical? finallyNode (.-tryFinally node))
+            (ValidationHelper/notNull finallyNode)
+            (if (identical? (.-type finallyNode) DirectNodeType/FINALLY)
+                (do
+                  (SFormsConstructor/getAndApplyDiff
+                    (cast SFormsFastMapDirect
+                          (.get (.-inVarVersions this)
+                                (java-str (.-id (.-statement finallyNode)) "_FINALLY")))
+                    (cast SFormsFastMapDirect (.get (.-outVarVersions this) (.-id finallyNode)))
+                    mapNew)
+                  (recur (.-tryFinally finallyNode)))
+                (recur (.-tryFinally finallyNode))))))
+      mapNew))
+
+  (method ^:private ^:static getAndApplyDiff ^void [^SFormsFastMapDirect input
+                                                    ^SFormsFastMapDirect output
+                                                    ^SFormsFastMapDirect target]
+    (when (and (some? input) (some? output))
+      (for-each [^{:tag (Map$Entry Integer (FastSparseSetFactory$FastSparseSet Integer))} entry
+                   (.entryList input)]
+        (let [key (cast Integer (.getKey entry))]
+          (when (and (< key 10000)
+                     (not (.isEmpty (cast FastSparseSetFactory$FastSparseSet (.getValue entry)))))
+            (let [first (cast Integer
+                              (.next (.iterator (cast
+                                                  FastSparseSetFactory$FastSparseSet
+                                                  (.getValue entry)))))]
+              (when (.containsKey output key)
+                (if (.contains (.get output key) first)
+                    (let [^{:tag (FastSparseSetFactory$FastSparseSet Integer)} check (.getCopy
+                                                                                       (.get
+                                                                                         output
+                                                                                         key))]
+                      (.complement check
+                                   (cast FastSparseSetFactory$FastSparseSet (.getValue entry)))
+                      (when-not (.isEmpty check) (.union (.get target key) check)))
+                    (.put target
+                          key
+                          (.getCopy (cast FastSparseSetFactory$FastSparseSet (.getValue entry))))))))))
+      (for-each [^{:tag (Map$Entry Integer (FastSparseSetFactory$FastSparseSet Integer))} entry
+                   (.entryList output)]
+        (let [key (cast Integer (.getKey entry))]
+          (when (and (and (< key 10000)
+                          (not (.isEmpty
+                                 (cast FastSparseSetFactory$FastSparseSet (.getValue entry)))))
+                     (or (not (.containsKey input key)) (.isEmpty (.get input key))))
+            (.put target key (.getCopy (cast FastSparseSetFactory$FastSparseSet (.getValue entry)))))))))
+
+  (method ^:public ^:static getFirstProtectedRange ^Statement [^:mutable ^Statement stat]
+    (while true
+      (let [parent (.getParent stat)]
+        (when (nil? parent) (return nil))
+        (cond
+          (or (instance? CatchAllStatement parent) (instance? CatchStatement parent))
+            (when (identical? (.getFirst parent) stat) (return parent))
+          (and (instance? SynchronizedStatement parent)
+               (identical? (.getBody (cast SynchronizedStatement parent)) stat))
+            (return parent))
+        (set! stat parent))))
+
+  (method ^:private setCatchMaps ^void [this ^Statement stat ^DirectGraph dgraph
+                                        ^FlattenStatementsHelper flatthelper]
+    (switch (.-type stat)
+      (CATCH_ALL TRY_CATCH)
+        (let [^{:tag (List VarExprent)} lstVars (if (instance? CatchAllStatement stat)
+                                                    (.getVars (cast CatchAllStatement stat))
+                                                    (.getVars (cast CatchStatement stat)))]
+          (loop [^int i 1]
+            (when (< i (.size (.getStats stat)))
+              (let [varindex (.getIndex (cast VarExprent
+                                              (.get lstVars (unchecked-subtract-int i 1))))
+                    map (SFormsFastMapDirect. (.-factory this))]
+                (.initParameter this varindex map true)
+                (.put (.-extraVarVersions this)
+                      (.-id (.getDirectNode flatthelper (cast Statement (.get (.getStats stat) i))))
+                      map)
+                (recur (unchecked-inc-int i)))))
+          (for-each [^Statement st (.getStats stat)] (.setCatchMaps this st dgraph flatthelper)))
+      (for-each [^Statement st (.getStats stat)] (.setCatchMaps this st dgraph flatthelper))))
+
+  (method ^:private createFirstMap ^SFormsFastMapDirect [this]
+    (let [hasThis (not (.hasModifier (.-mt this) 8))
+          md (MethodDescriptor/parseDescriptor (.getDescriptor (.-mt this)))
+          paramCount (unchecked-add-int (alength (.-params md)) (if hasThis 1 0))
+          varMap (SFormsFastMapDirect. (.-factory this))
+          ^:mutable ^int varIndex 0]
+      (loop [^int i 0]
+        (when (< i paramCount)
+          (.initParameter this varIndex varMap false)
+          (if hasThis
+              (if (== i 0)
+                  (do (set! varIndex (unchecked-inc-int varIndex)) (recur (unchecked-inc-int i)))
+                  (do
+                    (set! varIndex
+                          (unchecked-add-int varIndex
+                                             (.-stackSize
+                                               (aget (.-params md) (unchecked-subtract-int i 1)))))
+                    (recur (unchecked-inc-int i))))
+              (do
+                (set! varIndex (unchecked-add-int varIndex (.-stackSize (aget (.-params md) i))))
+                (recur (unchecked-inc-int i))))))
+      varMap))
+
+  (method ^:public ^:abstract initParameter ^void [this ^int var1 ^SFormsFastMapDirect var2
+                                                   ^boolean var3])
+
+  (method ^:public ^:static makeReadEdge ^void [^VarVersionNode phiNode ^VarVersionNode tempNode]
+    (.add (.-successors tempNode) phiNode)
+    (.add (.-predecessors phiNode) tempNode))
+
+  (method ^:static mapsEqual ^boolean [^SFormsFastMapDirect map1 ^SFormsFastMapDirect map2]
+    (cond
+      (nil? map1) (nil? map2)
+      (nil? map2) false
+      (not (== (.size map1) (.size map2))) false
+      :else
+        (do
+          (for-each [^{:tag (Map$Entry Integer (FastSparseSetFactory$FastSparseSet Integer))} ent2
+                       (.entryList map2)]
+            (when-not (InterpreterUtil/equalObjects
+                        (.get map1 (.intValue (cast Integer (.getKey ent2))))
+                        (.getValue ent2))
+              (return false)))
+          true)))
+
+  (method ^:public fieldRead ^void [this ^FieldExprent field ^SFormsFastMapDirect varmap]
+    (when (.-trackFieldVars this)
+      (let [^int index (.getFieldIndex this field)] (.setCurrentVar varmap index 1))))
+
+  (method ^{Deprecated true} setCurrentVar ^void [this ^SFormsFastMapDirect varmap ^int var
+                                                  ^int vers]
+    (let [^{:tag (FastSparseSetFactory$FastSparseSet Integer)} set (.createEmptySet
+                                                                     (.-factory this))]
+      (.add set (Integer/valueOf vers))
+      (.put varmap var set)))
+
+  (method hasUpdated ^boolean [this ^DirectNode node ^VarMapHolder varmaps]
+    (or (not (SFormsConstructor/mapsEqual (.getIfTrue varmaps)
+                                          (cast SFormsFastMapDirect
+                                                (.get (.-outVarVersions this) (.-id node)))))
+        (and (.containsKey (.-outNegVarVersions this) (.-id node))
+             (not (SFormsConstructor/mapsEqual (.getIfFalse varmaps)
+                                               (cast
+                                                 SFormsFastMapDirect
+                                                 (.get (.-outNegVarVersions this) (.-id node))))))))
+
+  (method ^:public ^:abstract getFieldIndex ^Integer [this ^FieldExprent var1])
+
+  (method ^:protected getNextFreeVersion ^int [this ^int var ^Statement stat]
+    (.intValue (cast Integer
+                     (.compute (.-lastversion this)
+                               (Integer/valueOf var)
+                               (lambda BiFunction ^Integer [^Integer k ^Integer v]
+                                 (Integer/valueOf (if (nil? v) 1 (unchecked-add-int v 1))))))))
+
+  (method ^:public getReadCount ^int [this ^VarVersionPair var]
+    (.intValue (cast Integer (.getOrDefault (.-readCount this) var (Integer/valueOf 0)))))
+
+  (method ^:public getDirectGraph ^DirectGraph [this] (.-dgraph this)))

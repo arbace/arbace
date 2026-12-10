@@ -1,0 +1,239 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/ClassReference14Processor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.main ClassesProcessor$ClassNode DecompilerContext)
+        '(decompiler.main.rels ClassWrapper MethodWrapper)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ConstExprent
+                                             ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             FieldExprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             InvocationExprent
+                                             InvocationExprent$Type
+                                             NewExprent
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectGraph$ExprentIterator)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement CatchStatement)
+        '(decompiler.struct.gen CodeType MethodDescriptor VarType)
+        '(decompiler.util InterpreterUtil)
+        '(decompiler.util.collections VBStyleCollection)
+        '(java.util ArrayList Collections HashMap HashSet Map Map$Entry Set))
+
+(defclass ^:public ^:final ClassReference14Processor
+  (field ^:private ^:static ^:final ^ExitExprent BODY_EXPR)
+
+  (field ^:private ^:static ^:final ^ExitExprent HANDLER_EXPR)
+
+  (method ^:public ^:static processClassReferences ^void [^ClassesProcessor$ClassNode node]
+    (let [^{:tag (Map ClassWrapper MethodWrapper)} mapClassMeths (^:diamond HashMap.)]
+      (ClassReference14Processor/mapClassMethods node mapClassMeths)
+      (when-not (.isEmpty mapClassMeths)
+        (let [^{:tag (Set ClassWrapper)} setFound (^:diamond HashSet.)]
+          (ClassReference14Processor/processClassRec node mapClassMeths setFound)
+          (when-not (.isEmpty setFound)
+            (for-each [^ClassWrapper wrp setFound]
+              (let [mt (.-methodStruct (cast MethodWrapper (.get mapClassMeths wrp)))]
+                (.add (.getHiddenMembers wrp)
+                      (InterpreterUtil/makeUniqueKey (.getName mt) (.getDescriptor mt))))))))))
+
+  (method ^:private ^:static processClassRec ^void [^ClassesProcessor$ClassNode node
+                                                    ^{:tag (Map ClassWrapper MethodWrapper)} mapClassMeths
+                                                    ^{:tag (Set (? super ClassWrapper))} setFound]
+    (let [wrapper (.getWrapper node)]
+      (for-each [^MethodWrapper meth (.getMethods wrapper)]
+        (let [root (.-root meth)]
+          (when (some? root)
+            (let [graph (.getOrBuildGraph meth)]
+              (.iterateExprents graph
+                                (lambda DirectGraph$ExprentIterator ^int [^Exprent exprentx]
+                                  (for-each [^{:tag (Map$Entry ClassWrapper MethodWrapper)} entx
+                                               (.entrySet mapClassMeths)]
+                                    (when (ClassReference14Processor/replaceInvocations
+                                            exprentx
+                                            (cast ClassWrapper (.getKey entx))
+                                            (cast MethodWrapper (.getValue entx)))
+                                      (.add setFound (.getKey entx))))
+                                  0))))))
+      (loop [^int j 0]
+        (when (< j 2)
+          (let [^{:tag (VBStyleCollection Exprent String)} initializers (if (== j 0)
+                                                                            (.getStaticFieldInitializers
+                                                                              wrapper)
+                                                                            (.getDynamicFieldInitializers
+                                                                              wrapper))]
+            (loop [^int i 0]
+              (when (< i (.size initializers))
+                (for-each [^{:tag (Map$Entry ClassWrapper MethodWrapper)} ent (.entrySet
+                                                                                mapClassMeths)]
+                  (let [exprent (cast Exprent (.get initializers i))]
+                    (when (ClassReference14Processor/replaceInvocations
+                            exprent
+                            (cast ClassWrapper (.getKey ent))
+                            (cast MethodWrapper (.getValue ent)))
+                      (.add setFound (.getKey ent)))
+                    (let [cl (ClassReference14Processor/isClass14Invocation
+                               exprent
+                               (cast ClassWrapper (.getKey ent))
+                               (cast MethodWrapper (.getValue ent)))]
+                      (when (some? cl)
+                        (.set initializers
+                              i
+                              (ConstExprent. VarType/VARTYPE_CLASS
+                                             (.replace cl \. \/)
+                                             (.-bytecode exprent)))
+                        (.add setFound (.getKey ent))))))
+                (recur (unchecked-inc-int i))))
+            (recur (unchecked-inc-int j)))))
+      (for-each [^ClassesProcessor$ClassNode nd (.-nested node)]
+        (ClassReference14Processor/processClassRec nd mapClassMeths setFound))))
+
+  (method ^:private ^:static mapClassMethods ^void [^ClassesProcessor$ClassNode node
+                                                    ^{:tag (Map ClassWrapper MethodWrapper)} map]
+    (let [noSynthFlag (DecompilerContext/getOption "synthetic-not-set")
+          wrapper (.getWrapper node)]
+      (for-each [^MethodWrapper method (.getMethods wrapper)]
+        (let [mt (.-methodStruct method)]
+          (when (and (and (or noSynthFlag (.isSynthetic mt))
+                          (.equals (.getDescriptor mt) "(Ljava/lang/String;)Ljava/lang/Class;"))
+                     (.hasModifier mt 8))
+            (let [root (.-root method)]
+              (when (and (some? root) (instance? CatchStatement (.getFirst root)))
+                (let [cst (cast CatchStatement (.getFirst root))]
+                  (when (and (and (and (== (.size (.getStats cst)) 2)
+                                       (instance? BasicBlockStatement (.getFirst cst)))
+                                  (instance? BasicBlockStatement (.get (.getStats cst) 1)))
+                             (.equals (.getVarType (cast VarExprent (.get (.getVars cst) 0)))
+                                      (VarType. CodeType/OBJECT
+                                                0
+                                                "java/lang/ClassNotFoundException")))
+                    (let [body (cast BasicBlockStatement (.getFirst cst))
+                          handler (cast BasicBlockStatement (.get (.getStats cst) 1))]
+                      (when (and (and (and (== (.size (.getExprents body)) 1)
+                                           (== (.size (.getExprents handler)) 1))
+                                      (.equals BODY_EXPR (.get (.getExprents body) 0)))
+                                 (.equals HANDLER_EXPR (.get (.getExprents handler) 0)))
+                        (.put map wrapper method)
+                        (break))))))))))
+      (for-each [^ClassesProcessor$ClassNode nd (.-nested node)]
+        (ClassReference14Processor/mapClassMethods nd map))))
+
+  (method ^:private ^:static replaceInvocations ^boolean [^Exprent exprent ^ClassWrapper wrapper
+                                                          ^MethodWrapper meth]
+    (let [^:mutable res false
+          ^:mutable ^boolean found false]
+      (loop []
+        (set! found false)
+        (for-each [^Exprent expr (.getAllExprents exprent)]
+          (let [cl (ClassReference14Processor/isClass14Invocation expr wrapper meth)]
+            (when (some? cl)
+              (.replaceExprent exprent
+                               expr
+                               (ConstExprent. VarType/VARTYPE_CLASS
+                                              (.replace cl \. \/)
+                                              (.-bytecode expr)))
+              (set! found true)
+              (set! res true)
+              (break))
+            (set! res
+                  (let [a-1 res
+                        b-2 (ClassReference14Processor/replaceInvocations expr wrapper meth)]
+                    (or a-1 b-2)))))
+        (when found (recur)))
+      res))
+
+  (method ^:private ^:static isClass14Invocation ^String [^Exprent exprent ^ClassWrapper wrapper
+                                                          ^MethodWrapper meth]
+    (when-instance [^FunctionExprent fexpr exprent]
+      (when (identical? (.getFuncType fexpr) FunctionExprent$FunctionType/TERNARY)
+        (when (instance? FunctionExprent (.get (.getLstOperands fexpr) 0))
+          (let [headexpr (cast FunctionExprent (.get (.getLstOperands fexpr) 0))]
+            (when (and (and (and (identical? (.getFuncType headexpr)
+                                             FunctionExprent$FunctionType/EQ)
+                                 (instance? FieldExprent (.get (.getLstOperands headexpr) 0)))
+                            (instance? ConstExprent (.get (.getLstOperands headexpr) 1)))
+                       (.equals (.getConstType
+                                  (cast ConstExprent (.get (.getLstOperands headexpr) 1)))
+                                VarType/VARTYPE_NULL))
+              (let [field (cast FieldExprent (.get (.getLstOperands headexpr) 0))
+                    fieldnode (cast ClassesProcessor$ClassNode
+                                    (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                          (.getClassname field)))]
+                (when (and (some? fieldnode)
+                           (.equals (.-qualifiedName (.-classStruct fieldnode))
+                                    (.-qualifiedName (.getClassStruct wrapper))))
+                  (let [fd (.getField (.getClassStruct wrapper)
+                                      (.getName field)
+                                      (.-descriptorString (.getDescriptor field)))]
+                    (when (and (and (and (and (some? fd) (.hasModifier fd 8))
+                                         (or (.isSynthetic fd)
+                                             (DecompilerContext/getOption "synthetic-not-set")))
+                                    (instance? AssignmentExprent (.get (.getLstOperands fexpr) 1)))
+                               (.equals (cast Exprent (.get (.getLstOperands fexpr) 2)) field))
+                      (let [asexpr (cast AssignmentExprent (.get (.getLstOperands fexpr) 1))]
+                        (when (and (.equals (.getLeft asexpr) field)
+                                   (instance? InvocationExprent (.getRight asexpr)))
+                          (let [invexpr (cast InvocationExprent (.getRight asexpr))]
+                            (when (and
+                                    (and (and (.equals
+                                                (.getClassname invexpr)
+                                                (.-qualifiedName (.getClassStruct wrapper)))
+                                              (.equals
+                                                (.getName invexpr)
+                                                (.getName (.-methodStruct meth))))
+                                         (.equals
+                                           (.getStringDescriptor invexpr)
+                                           (.getDescriptor (.-methodStruct meth))))
+                                    (instance? ConstExprent (.get (.getLstParameters invexpr) 0)))
+                              (.add (.getHiddenMembers wrapper)
+                                    (InterpreterUtil/makeUniqueKey
+                                      (.getName fd)
+                                      (.getDescriptor fd)))
+                              (return
+                                (.toString (.getValue
+                                             (cast
+                                               ConstExprent
+                                               (.get (.getLstParameters invexpr) 0))))))))))))))))))
+    nil)
+
+  (static-initializer
+    (let [invFor (InvocationExprent.)]
+      (.setName invFor "forName")
+      (.setClassname invFor "java/lang/Class")
+      (.setStringDescriptor invFor "(Ljava/lang/String;)Ljava/lang/Class;")
+      (.setDescriptor invFor
+                      (MethodDescriptor/parseDescriptor "(Ljava/lang/String;)Ljava/lang/Class;"))
+      (.setStatic invFor true)
+      (.setLstParameters invFor
+                         (Collections/singletonList (VarExprent. 0 VarType/VARTYPE_STRING nil)))
+      (set! BODY_EXPR (ExitExprent. ExitExprent$Type/RETURN invFor VarType/VARTYPE_CLASS nil nil))
+      (let [ctor (InvocationExprent.)]
+        (.setName ctor "<init>")
+        (.setClassname ctor "java/lang/NoClassDefFoundError")
+        (.setStringDescriptor ctor "()V")
+        (.setFunctype ctor InvocationExprent$Type/INIT)
+        (.setDescriptor ctor (MethodDescriptor/parseDescriptor "()V"))
+        (let [newExpr (NewExprent. (VarType. CodeType/OBJECT 0 "java/lang/NoClassDefFoundError")
+                                   (^:diamond ArrayList.)
+                                   nil)]
+          (.setConstructor newExpr ctor)
+          (let [invCause (InvocationExprent.)]
+            (.setName invCause "initCause")
+            (.setClassname invCause "java/lang/NoClassDefFoundError")
+            (.setStringDescriptor invCause "(Ljava/lang/Throwable;)Ljava/lang/Throwable;")
+            (.setDescriptor invCause
+                            (MethodDescriptor/parseDescriptor
+                              "(Ljava/lang/Throwable;)Ljava/lang/Throwable;"))
+            (.setInstance invCause newExpr)
+            (.setLstParameters invCause
+                               (Collections/singletonList
+                                 (VarExprent. 2
+                                              (VarType.
+                                                CodeType/OBJECT
+                                                0
+                                                "java/lang/ClassNotFoundException")
+                                              nil)))
+            (set! HANDLER_EXPR (ExitExprent. ExitExprent$Type/THROW invCause nil nil nil))))))))
