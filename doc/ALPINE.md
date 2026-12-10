@@ -175,9 +175,27 @@ OCaml's tree needs only the host's `gcc` and `as` (`ocamlopt` links through them
 `apk del ocaml5-compiler-libs ocaml5` on both hosts (2026-12-10; `ocaml5-runtime` went with them, 5.5.2-r0), and `apk add patch` (GNU patch,
 `bin/javad`'s, implied by alpine-sdk, named so it stays): this host's line holds 73 (world 98 entries, the 632 installed), the Mac VM's 66.
 
+LLVM, Clang and lld are the third oracle at its pin (the user's ruling of 2026-12-10: the host's llvm23, clang23 and lld23 moved to
+23.1.6 and 23.1.7 by `apk upgrade`, while the crops' tarballs, records and corpora name llvm-project 23.1.5, and `bin/repr-llvm pins
+check` and `bin/repr-cpp host check` failed on the newer ones): the nine apks of 23.1.5-r0 for each architecture (llvm23, llvm23-libs,
+llvm23-linker-tools, llvm23-test-utils, clang23, clang23-libs, clang23-headers, lld23, lld23-libs) are pinned in
+`tools/llvm/llvm-apks.sha256`, fetched once into the same `.tmp/pinned-apks` (`bin/repr-llvm llvm fetch`; edge dropped them from dl-cdn,
+mirror.latigo.net keeps them; their signatures checked by `apk verify`, aarch64's with `/usr/share/apk/keys/aarch64`) and extracted, never
+installed, into `.tmp/llvm-23.1.5/root`, with a wrapper a command in `.tmp/llvm-23.1.5/bin` (`bin/lib/repr-llvm/llvm-pin.bash`): the tree's
+binaries have an absolute RUNPATH into `/usr/lib/llvm23` and clang a default configuration directory `/etc/clang23`, so each wrapper sets
+`LD_LIBRARY_PATH` to the tree's libraries (and clang's `--config-system-dir` to the tree's), and the resource directory (clang's builtin
+headers) is the tree's, found beside the real binary; `strace` of a compile, llvm-as, opt, lli and a link by `ld.lld` reads nothing from the
+host's libLLVM, libclang-cpp, `/usr/lib/llvm23`, `/usr/lib/clang` or `/etc/clang23`. The tree still uses the host's gcc toolchain
+(`/usr/lib/gcc`), libstdc++'s and musl's headers and its other libraries, as the records were made. The scripts put the tree's `clang`,
+`clang++`, `clang-23` and `ld.lld` first on PATH and name `REPR_LLVM_BIN`, `REPR_ASM_MC`, `REPR_ASM_TBLGEN`, `ARBACE_CLANGXX` and
+`ARBACE_LLD` (what `bin/gate` names for the hosts `:llvm`, `:cxx` and `:llvm-mc`: absent when neither the tree nor the host's tools are at
+23.1.5). So `llvm23`, `clang23`, `lld23`, `llvm23-test-utils` and their libraries follow `apk upgrade` freely, or may be removed:
+nothing of Arbace reads them once the tree is taken (clang23 and llvm23 stay in the lines below for their dependencies' sake: `clang`
+brings `libstdc++-dev`, `musl-dev` and the fortify headers, which the pinned clang uses).
+
 The LLVM IR crop (doc/llvm/LLVM-CROP-SURVEY.md, after the tag) adds LLVM's own tools at clang's version, `llvm-as`,
 `opt -verify`, `llvm-dis`, `lli` and `FileCheck` (installed by the user 2026-11-03, 23.1.4). They live in
-`/usr/lib/llvm23/bin`, not on PATH, and the tools name that directory, as Java 26 is named: GHC's `llvm15` and `clang16`
+`/usr/lib/llvm23/bin`, not on PATH, and the tools name that directory (since the user's ruling of 2026-12-10 the pinned 23.1.5's, above, when taken), as Java 26 is named: GHC's `llvm15` and `clang16`
 (its `-fllvm` back end's range) and perf's `llvm22-libs` are other versions beside them, not the reference.
 
 ```sh
@@ -186,7 +204,7 @@ apk add llvm23 llvm23-test-utils
 
 The assembly crop's oracle tier adds lld at the same version, `ld.lld` 23.1.7 (`lld23`, installed by the user 2026-11-10 for
 AXS46 at 23.1.5, pinned there until 2026-12-10, when llvm23 had moved to 23.1.7: the linker's byte-level reference, by hand only;
-`/usr/bin/ld.lld`). No check runs it, and x86i (doc/asm/AMD64.md §10)
+`/usr/bin/ld.lld`; since the user's ruling of 2026-12-10 the 23.1.5 apks' ld.lld is the reference, above, and the host's lld23 follows edge). No check runs it, and x86i (doc/asm/AMD64.md §10)
 needs nothing from apk: its tracer is pure Go over ptrace.
 
 ```sh

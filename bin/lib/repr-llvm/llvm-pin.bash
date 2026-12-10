@@ -1,0 +1,136 @@
+# LLVM, Clang and lld 23.1.5 at their pin (the user's ruling of 2026-12-10; parallel to queue 637's CPython and Chez,
+# bin/lib/repr-python/python-pin.bash and bin/lib/repr-scheme/chez-pin.bash): Alpine's llvm23, clang23 and lld23 23.1.5-r0, the
+# version the crops' llvm-project-23.1.5 tarballs and records name (test/cpp/corpora.edn's :alpine-clang23), kept as their apks
+# extracted into the main checkout's .tmp/llvm-23.1.5/root and never installed, as the pinned rustc is
+# (bin/lib/repr-rust/rustc-pin.bash): the host's llvm23, clang23 and lld23 moved to 23.1.6 and 23.1.7 and follow `apk upgrade`
+# freely. The apks: tools/llvm/llvm-apks.sha256 (bin/lib/crops/apk-pin.bash's format and store). Sourced by bin/repr-llvm,
+# bin/repr-cpp, bin/cppi, bin/llvmi, bin/repr-asm, bin/llvm-corpus and bin/gate (and the libraries that need a tool), after $root and
+# TMPDIR are set.
+#
+# The tree's binaries have an absolute RUNPATH (/usr/lib/llvm23/lib, the system's 23.1.7 libLLVM) and clang reads its default
+# configuration from /etc/clang23: not relocatable by themselves. take writes HOME/bin, one bash wrapper a command (every ELF of the
+# tree's usr/lib/llvm23/bin and usr/bin): its libraries by LD_LIBRARY_PATH (the tree's usr/lib/llvm23/lib and usr/lib), and for
+# clang's drivers --config-system-dir the tree's etc/clang23. The host's other libraries, its gcc toolchain
+# (/usr/lib/gcc/x86_64-alpine-linux-musl) and musl's and libstdc++'s headers stay the system's, as on the host where the records were
+# made; clang's resource directory (its builtin headers) is the tree's (`clang -print-resource-dir`), found beside the real binary.
+# HOME/path holds clang, clang++, clang-23, clang-cpp and ld.lld alone, the directory put first on PATH (llvm_pin_path), so that no other
+# LLVM command of the tree shadows a host's.
+#
+#   llvm_pin_home         the tree's home: ARBACE_LLVM_HOME, else the main checkout's .tmp/llvm-23.1.5
+#   llvm_pin_version      the pinned version, from the apks' names (23.1.5)
+#   llvm_pin_env          the tools named, PATH unchanged (bin/gate: the hosts' identities alone): ARBACE_LLVM_ROOT (the tree; empty
+#                         for the host's at the pin), REPR_LLVM_BIN (llvm-as, opt, lli, FileCheck, llvm-mc, llvm-tblgen, split-file:
+#                         the wrappers' directory, else /usr/lib/llvm23/bin when llvm-as is at the pin), REPR_LLVM_AS, REPR_LLVM_OPT,
+#                         LLVM_BIN, LLI, LLVM_TBLGEN, LLVM_SPLIT_FILE, REPR_ASM_MC, REPR_ASM_TBLGEN, and ARBACE_CLANG, ARBACE_CLANGXX,
+#                         ARBACE_LLD (the commands, a name no command has when the host's is not at the pin: the hosts :llvm, :cxx
+#                         and :llvm-mc absent, no key, no run); a variable the caller set is kept
+#   llvm_pin_path         llvm_pin_env, and HOME/path first on PATH when the tree is taken (the crops' scripts: their clang,
+#                         clang++ and ld.lld are the pinned ones); no LLVM run
+#   llvm_pin_have, llvm_pin_why    status 0 when every tool is at the pin; the refusal's reason
+#   llvm_pin_take         the tree from the store's apks (bin/repr-llvm llvm take); llvm_pin_fetch downloads them first
+
+. "$root/bin/lib/crops/apk-pin.bash"
+llvm_pin_file=${ARBACE_LLVM_PIN:-$root/tools/llvm/llvm-apks.sha256}
+llvm_pin_absent=llvm-not-at-the-pin
+llvm_pin_how="bin/repr-llvm llvm fetch"
+
+llvm_pin_home() { echo "${ARBACE_LLVM_HOME:-$(crop_main)/.tmp/llvm-23.1.5}"; }
+llvm_pin_version() { awk '$1 !~ /^#/ && NF == 2 { n = $2; sub(/.*\/llvm23-/, "", n); sub(/-r[0-9]+\.apk$/, "", n); print n; exit }' "$llvm_pin_file"; }
+llvm_pin_wkey() { echo "$(apk_pin_key "$llvm_pin_file") $(llvm_pin_home)"; }
+llvm_pin_taken() {
+  local h; h=$(llvm_pin_home)
+  apk_pin_fresh "$llvm_pin_file" "$h" && [ -x "$h/bin/clang" ] && [ "$(cat "$h/bin.key" 2>"$TMPDIR/llvm-pin.err")" = "$(llvm_pin_wkey)" ]
+}
+# llvm_pin_at CMD: status 0 when CMD --version names the pinned version ("LLVM version 23.1.5", "clang version 23.1.5")
+llvm_pin_at() { "$1" --version 2>&1 | grep -q "version $(llvm_pin_version)\$"; }
+
+llvm_pin_env() {
+  local h b p v
+  v=$(llvm_pin_version)
+  if llvm_pin_taken; then
+    h=$(llvm_pin_home)
+    export ARBACE_LLVM_ROOT=$h/root
+    : "${REPR_LLVM_BIN:=$h/bin}"
+    : "${ARBACE_CLANG:=$h/bin/clang}" "${ARBACE_CLANGXX:=$h/bin/clang++}" "${ARBACE_LLD:=$h/bin/ld.lld}"
+  else
+    export ARBACE_LLVM_ROOT=
+    b=/usr/lib/llvm23/bin
+    if [ -z "${REPR_LLVM_BIN:-}" ]; then
+      if [ -x "$b/llvm-as" ] && [ -x "$b/FileCheck" ] && llvm_pin_at "$b/llvm-as"; then REPR_LLVM_BIN=$b; else REPR_LLVM_BIN=$llvm_pin_absent; fi
+    fi
+    if [ -z "${ARBACE_CLANGXX:-}" ]; then
+      p=$(type -P clang++ 2>"$TMPDIR/llvm-pin.err") || p=
+      if [ -n "$p" ] && llvm_pin_at "$p"; then ARBACE_CLANGXX=$p; else ARBACE_CLANGXX=$llvm_pin_absent; fi
+    fi
+    if [ -z "${ARBACE_CLANG:-}" ]; then
+      p=$(type -P clang 2>"$TMPDIR/llvm-pin.err") || p=
+      if [ -n "$p" ] && llvm_pin_at "$p"; then ARBACE_CLANG=$p; else ARBACE_CLANG=$llvm_pin_absent; fi
+    fi
+    if [ -z "${ARBACE_LLD:-}" ]; then
+      p=$(type -P ld.lld 2>"$TMPDIR/llvm-pin.err") || p=
+      if [ -n "$p" ] && llvm_pin_at "$p"; then ARBACE_LLD=$p; else ARBACE_LLD=$llvm_pin_absent; fi
+    fi
+  fi
+  : "${REPR_LLVM_AS:=$REPR_LLVM_BIN/llvm-as}" "${REPR_LLVM_OPT:=$REPR_LLVM_BIN/opt}" "${LLVM_BIN:=$REPR_LLVM_BIN}" "${LLI:=$REPR_LLVM_BIN/lli}"
+  : "${LLVM_TBLGEN:=$REPR_LLVM_BIN/llvm-tblgen}" "${LLVM_SPLIT_FILE:=$REPR_LLVM_BIN/split-file}"
+  : "${REPR_ASM_MC:=$REPR_LLVM_BIN/llvm-mc}" "${REPR_ASM_TBLGEN:=$REPR_LLVM_BIN/llvm-tblgen}"
+  export REPR_LLVM_BIN REPR_LLVM_AS REPR_LLVM_OPT LLVM_BIN LLI LLVM_TBLGEN LLVM_SPLIT_FILE REPR_ASM_MC REPR_ASM_TBLGEN ARBACE_CLANG ARBACE_CLANGXX ARBACE_LLD
+}
+
+llvm_pin_path() {
+  local h
+  llvm_pin_env
+  llvm_pin_taken || return 0
+  h=$(llvm_pin_home)
+  case ":$PATH:" in ":$h/path:"*) ;; *) PATH=$h/path:$(printf %s ":$PATH:" | sed "s|:$h/path:|:|g; s|^:||; s|:\$||") ;; esac
+  export PATH
+}
+
+llvm_pin_have() { [ -n "${ARBACE_LLD+set}" ] || llvm_pin_env; [ "$REPR_LLVM_BIN" != "$llvm_pin_absent" ] && [ "$ARBACE_CLANGXX" != "$llvm_pin_absent" ] && [ "$ARBACE_LLD" != "$llvm_pin_absent" ]; }
+llvm_pin_why() {
+  local v
+  v=$({ /usr/lib/llvm23/bin/llvm-as --version 2>&1 | sed -n 2p; clang++ --version 2>&1 | head -1; } | tr '\n' ';' | sed 's/;$//') || v=
+  echo "the host's are ${v:-none}, not $(llvm_pin_version); bin/repr-llvm llvm take, after $llvm_pin_how once in the main checkout"
+}
+
+# llvm_pin_wrappers HOME: HOME/bin, a wrapper a command (LD_LIBRARY_PATH the tree's libraries; clang's drivers also the tree's
+# configuration directory), and HOME/path's four links; HOME/bin.key last
+llvm_pin_wrappers() {
+  local h=$1 r=$1/root n f t real
+  rm -rf "$h/bin.new.$$" "$h/path.new.$$"; mkdir -p "$h/bin.new.$$" "$h/path.new.$$" || return 1
+  rm -f "$h/bin.key"
+  for f in "$r"/usr/lib/llvm23/bin/* "$r"/usr/bin/*; do
+    n=${f##*/}
+    [ -e "$f" ] || continue
+    case $f in "$r"/usr/bin/*) # a usr/bin name that links into the llvm directory is that directory's command
+      [ -L "$f" ] && case $(readlink "$f") in ../lib/llvm23/bin/*) continue ;; esac ;; esac
+    [ -e "$h/bin.new.$$/$n" ] && continue
+    [ "$(head -c4 "$f" 2>/dev/null | od -An -c | tr -d ' ')" = '177ELF' ] || continue
+    real=$f
+    { echo '#!/bin/bash'
+      echo "# LLVM $(llvm_pin_version) at its pin, the tree $r (bin/lib/repr-llvm/llvm-pin.bash): its libraries by LD_LIBRARY_PATH, argv[0] the wrapper's path (the tools print it)"
+      case $n in
+        clang|clang++|clang-23|clang-cl|clang-cpp)
+          echo "LD_LIBRARY_PATH='$r/usr/lib/llvm23/lib:$r/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH} exec -a \"\$0\" '$real' --config-system-dir='$r/etc/clang23' \"\$@\"" ;;
+        *) echo "LD_LIBRARY_PATH='$r/usr/lib/llvm23/lib:$r/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH} exec -a \"\$0\" '$real' \"\$@\"" ;;
+      esac; } > "$h/bin.new.$$/$n"
+    chmod 755 "$h/bin.new.$$/$n"
+  done
+  for t in clang clang++ clang-23 clang-cpp ld.lld; do
+    [ -x "$h/bin.new.$$/$t" ] || { echo "llvm pin: no $t in the tree's apks" >&2; rm -rf "$h/bin.new.$$" "$h/path.new.$$"; return 1; }
+    ln -s "../bin/$t" "$h/path.new.$$/$t"
+  done
+  rm -rf "$h/bin" "$h/path"; mv "$h/bin.new.$$" "$h/bin"; mv "$h/path.new.$$" "$h/path"
+  llvm_pin_wkey > "$h/bin.key"
+}
+
+llvm_pin_take() {
+  local h; h=$(llvm_pin_home)
+  apk_pin_take "$llvm_pin_file" "$h" "llvm" "$llvm_pin_how" || return 1
+  llvm_pin_taken || (flock 8; llvm_pin_taken || llvm_pin_wrappers "$h") 8> "$h/take.lock"
+}
+llvm_pin_fetch() {
+  local h; h=$(llvm_pin_home)
+  apk_pin_fetch "$llvm_pin_file" "$h" "llvm" "$llvm_pin_how" || return 1
+  llvm_pin_taken || (flock 8; llvm_pin_taken || llvm_pin_wrappers "$h") 8> "$h/take.lock"
+}
