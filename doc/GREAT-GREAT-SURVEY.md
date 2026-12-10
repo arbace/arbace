@@ -690,7 +690,7 @@ before anything is pushed to GitHub, and the rehearsal runs again.
 |---|---|---|---|
 | **GG1 the seeds out** (in arbace/arbace) | `bin/seed` `--fetch`, `--published`, `--mirror`, lazy `go_check`; `seed/*.url`; the cache and its `caches.edn` row; `seed-go.bash`'s committed-path rule; `version.bash`'s and `fresh.bash`'s describe `--match 'arbace-*'`; `audit.ae`'s `:stage0` reads; `gate-unit-keys` by pin; `seed-make-test` and `host-seed-test` updated, a fetch test with a fake URL and a tampered archive as the negative control; the release `seed-c8aea390` and the `seeds` mirror (the user's GitHub write); the archive removed from the tree | in a clone with no archive: `bin/seed --check`, `--build` (fetched from the mirror, then from GitHub with the mirror hidden), `--kept` and `--link` with no network; `ARBACE_SEED_OFFLINE=1` with and without a cache; a wrong archive refused; the essential gate passes; `--verify` at the night of the key window (optional: three Go-hosted builds) | 1.5-2 |
 | **GG2 the history by pin** (same key window) | `bin/lib/arbace2026.bash`, `bin/arbace-2026 fetch\|check\|show`, the pins (v1, v4, the seed's commit; the final tag's in GG4's trim, §3.2); `frozen_clojure`, `frozen_jar`, `--verify`, `--pins` on it; `heavy-lock-test`'s two fixtures; the rotation list read by `plan_inputs` and `rotation_check`; `bin/gate --clean --from URL`; the caches row | in a scratch clone with the old tags deleted and no alternates (`git clone --no-local --no-tags`): the seven H1 steps' baseline parts and `--pins` pass on a fetched tree (from `/root/arbace` as `ARBACE2026_REPO`; from GitHub after the rename); a wrong tree id refused; `heavy-lock-test` runs cases 6 and 14 | 1.5-2.5 |
-| **GG3 the freeze** | §6's branches landed or archived (§8.1: kernel-demo-survey-1207 landed, five bundled then deleted from `mac`, F4 (a)); the Mac's queue paused (a task naming the cut); window-1210's gate; next to main; the final tag; then the history readers rehearsed at the tag from a history-less clone of `mac` (§7.1, F3 (a)) | main holds every branch meant to cross; `bin/reap`, `crops-score --judge --strict`, `records-check` 0 problems on main; the essential gate passed at the tag's tree; §7.1's rehearsal passed before the rename (a missed reader fixed and the rehearsal run again) | 1-3 (most of it is the branches' own work) |
+| **GG3 the freeze** | §6's branches landed or archived (§8.1: kernel-demo-survey-1207's survey landed alone, the host's (c); the six bundled then deleted from `mac`, F4 (a)); the Mac's queue paused (a task naming the cut); window-1210's gate; next to main; the final tag; then the history readers rehearsed at the tag from a history-less clone of `mac` (§7.1, F3 (a)) | main holds every branch meant to cross; `bin/reap`, `crops-score --judge --strict`, `records-check` 0 problems on main; the essential gate passed at the tag's tree; §7.1's rehearsal passed before the rename (a missed reader fixed and the rehearsal run again) | 1-3 (most of it is the branches' own work) |
 | **GG4 the cut** | the user: the rename and the empty repository; the seed published again in it; the root by `commit-tree` (§1.2); the trim (§4.2), with `arbace-2026-final`'s pin added to `bin/lib/arbace2026.bash` and its fourth place (`https://github.com/arbace/arbace`) dropped (§3.2's trim edit, queue 654): removals, the `:a64-box` move, the forced edits (steps, Makefile, LICENSE.md, caches rows), the docs (§5.1, the index), CLAUDE.md (§5.2) with `claude-md-test.bash`, the journal and agenda (§5.3), README's links; the local checkout and the Mac's bare repository retargeted (GGS19, GGS20) | §1.2's verification passes in a clone of the new repository; `make check-makefile`, `bin/markers-check`, `test/docs/claude-md-test.bash` (and its control), `bin/records-check` pass at the trim commit | 2-3 |
 | **GG5 the proof** | §7: the essential gate in place, then `bin/gate --full --clean --from` the new repository, `--only` rounds as needed | §7's five points; the record `test/gate/clean-TAG.edn` committed; the milestone's tag on the proved commit (GGS2) | 1 (work) + 2-3 nights |
 | **GG6 after the cut** | branches ported (GGS21); the old worktrees removed; the demos' URLs; the old local refs deleted; `git gc` of the local repository (optional) | no branch of arbace-2026's history in `refs/heads` or `refs/tags`; the Mac's clone on the new history | 0.5-1 |
@@ -712,11 +712,15 @@ The user ruled F4 (a) on 2026-12-10 for the six branches with no home (report 65
 - The other five go into one bundle, like `.tmp/keep/branches-1209.bundle`. Then they are deleted from `mac`.
 
 Queue 654 tried the merge of `kernel-demo-survey-1207` onto next. It conflicts in `doc/JOURNAL.md` alone: the branch appends to the
-journal that started over at `arbace-reaps-15-crops-v1`. `doc/KERNEL-DEMO-SURVEY.md` itself merges cleanly. The queue's report
-leaves the choice to the host.
+journal that started over at `arbace-reaps-15-crops-v1`. `doc/KERNEL-DEMO-SURVEY.md` itself merges cleanly. The host decided (c) on
+2026-12-10:
+- `doc/KERNEL-DEMO-SURVEY.md` lands alone, byte for byte from `5813d4821` (queue 655, on `gg3-prep-1210`);
+- the host appends a new dated entry to next's journal that summarizes the branch's 2026-12-07 entry and names `5813d4821`, so the
+  journal's dates stay in order;
+- the branch then joins the bundle, its journal commit kept there: six branches, not five.
 
-The host runs the commands below at GG3, in the main checkout, after the five tips are compared with the ones listed here.
-Queue 654 ran none of them.
+The host runs the commands below at GG3, in the main checkout, after the six tips are compared with the ones listed here.
+Queues 654 and 655 ran none of them.
 
 | Branch on `mac` | Tip (2026-12-10) | Not in next | What |
 |---|---|---:|---|
@@ -725,18 +729,19 @@ Queue 654 ran none of them.
 | `rust-host-1203c` | `a499435f1` | 2 | ruled archived 2026-12-09 |
 | `jb0-data-1207` | `48dce3f72` | 1 | JB0's measurement data (an orphan commit) |
 | `jv8-inputs` | `4bf4cb946` | 1 | queue 634's class-file corpora (an orphan commit) |
+| `kernel-demo-survey-1207` | `5813d4821` | 1 | the kernel-demo survey: its survey file landed alone (queue 655), its journal entry summarized in a new entry of next's journal |
 
 ```bash
-# GG3, in the main checkout, at GG3's tag, before the rename: the five branches kept in a bundle, then deleted from mac
+# GG3, in the main checkout, at GG3's tag, before the rename: the six branches kept in a bundle, then deleted from mac
 set -euo pipefail
 B=.tmp/keep/branches-gg3.bundle
-BR="oc-compiled-records-1206 repin-1207 rust-host-1203c jb0-data-1207 jv8-inputs"
+BR="oc-compiled-records-1206 repin-1207 rust-host-1203c jb0-data-1207 jv8-inputs kernel-demo-survey-1207"
 git fetch mac $(for b in $BR; do echo "+refs/heads/$b:refs/remotes/mac/$b"; done)
 for b in $BR; do git rev-parse "refs/remotes/mac/$b"; done        # compare with the table's tips before going on
-# self-contained but for the tag's history: the prerequisite is the tag's commit (the three with a parent fork from next)
+# self-contained but for the tag's history: the prerequisite is the tag's commit (the four with a parent fork from next)
 git bundle create "$B" $(for b in $BR; do echo "refs/remotes/mac/$b"; done) ^arbace-2026-final
 git bundle verify "$B"
-git bundle list-heads "$B"                                       # five heads, the tips above
+git bundle list-heads "$B"                                       # six heads, the tips above
 for b in $BR; do echo "$b $(git rev-parse "refs/remotes/mac/$b")"; done >> .tmp/keep/deleted-branches-gg3.txt
 # the deletions, each only if mac's tip is still the bundled one
 for b in $BR; do git push mac --force-with-lease="refs/heads/$b:$(git rev-parse "refs/remotes/mac/$b")" ":refs/heads/$b"; done
