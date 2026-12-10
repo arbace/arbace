@@ -1897,7 +1897,7 @@ On branch `jvs13-loader-1210` from `mac/jv-deferred-1210` (`b81da1a4c`, the next
 every run light. The loader takes the JVMS's verdict on the 39 of `:hotspot-differs`, HotSpot's message texts kept:
 - `arbace/lang/BytecodeFile.ae`'s Code attribute no longer throws "Arguments can't fit into locals" at parse; `BytecodeVerifier.ae`'s
   `verifyMethod` throws it as a `VerifyError` at each method's start, before type checking or inference and with no failover
-  (4.10.1.6's `methodInitialStackFrame`, 4.10.2.2's first frame): the checker's order, `:code-locals` first at `:link`.
+  (4.10.1.5's `methodInitialStackFrame`, 4.10.2.2's first frame): the checker's order, `:code-locals` first at `:link`.
 - `setLocals` and `decodeMap`'s "StackMapTable format error: bad type array size" are `VerifyError`s (kind 4, not 0). At version 50 such a
   method now fails over to inference, as HotSpot fails over on its ClassFormatError too (verifier.cpp, `can_failover`).
 - the switches' padding check (`< 51`, "Non zero padding bytes in switch") is gone; nothing else of the switches' decoding changed.

@@ -127,7 +127,7 @@ Not ported from HotSpot (a reference only, no code copied): its error message fo
 Where HotSpot goes beyond the JVMS, the verifier follows the JVMS (JVS13 (a), the user's ruling of 2026-12-10; the 39
 mutants of `test/jvm/bytecode-jvms-verdicts.edn`'s `:hotspot-differs`; branch `jvs13-loader-1210`), HotSpot's texts kept:
 - this and the parameters past max_locals: a `VerifyError` at each method's start, before either verifier and with no
-  failover (4.10.1.6's `methodInitialStackFrame`, 4.10.2.2's first frame), "Arguments can't fit into locals in class
+  failover (4.10.1.5's `methodInitialStackFrame`, 4.10.2.2's first frame), "Arguments can't fit into locals in class
   file NAME" (HotSpot: its parser's ClassFormatError at loading);
 - a StackMapTable frame whose locals pass max_locals or whose stack passes max_stack: a `VerifyError` (4.7.4, 4.10.1;
   4.8 leaves StackMapTable out of format checking), "StackMapTable format error: bad type array size in method '...'"
