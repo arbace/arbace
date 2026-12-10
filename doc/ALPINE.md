@@ -17,13 +17,12 @@ cloud-utils-growpart, curl, e2fsprogs, file, ghc, git, linux-headers, make,
 openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67:
 
 ```sh
-apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison chrony \
-  cloud-init coreutils cpio cups-dev curl dhcpcd diffutils doas dosfstools e2fsprogs-extra \
-  elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev gdb ghc github-cli grep grub-efi \
-  htop hyperfine ifupdown-ng libssh2 linux-virt mkinitfs mosh mount nvme-cli openssh \
-  openssh-client-default openssh-server-pam perf pigz procps py3-pip qemu-aarch64 qemu-guest-agent \
-  qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep util-linux-misc vim wabt wasmtime \
-  wget zip
+apk add alpine-base alpine-sdk atop bash bat bison chrony cloud-init coreutils cpio curl dhcpcd \
+  diffutils doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex ghc \
+  github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 linux-virt mkinitfs mosh mount \
+  nvme-cli openssh openssh-client-default openssh-server-pam pigz procps py3-pip qemu-aarch64 \
+  qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep util-linux-misc vim \
+  wabt wasmtime wget zip
 ```
 
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
@@ -83,12 +82,17 @@ not hang on rsync and ugrep alone, as `libssh2` is for the pinned rustc): 66 (wo
 implied by rsync, so not in the line). Then `apk del chibi-scheme gcc-cross-embedded newlib` (the user, 2026-12-10: Chibi 0.12 and the
 RISC-V GCC 16.2.0 with newlib at their pins, below; 36 packages, the ten other cross compilers among them, used by nothing of Arbace's,
 kernel-demo's or ghidra-demo's): the line above holds 63 (world 88 entries, the 575 installed); the pinned Chibi and riscv-none-elf-gcc
-run with no system copy installed.
+run with no system copy installed. Then `apk del alsa-lib-dev cups-dev fontconfig-dev autoconf automake gdb perf` (the user,
+2026-12-10: jdk26u's build dependencies, added back with the boot JDK to rebuild jdk26u, the table below; `automake` used by nothing,
+`gdb` and `perf` by no project; 76 packages, about 290 MB, avahi, dbus, gettext, gnutls-dev, glib-dev, docbook's stylesheets, the sqlite
+command and perf's `llvm22-libs` among them): the line above holds 56 (world 81 entries, the 499 installed). The jdk26u image's optional
+libraries (freetype, alsa-lib) stay, through ffmpeg; no pinned tree loads a purged library; the pinned Python's pyexpat, sqlite3,
+curses, bz2, lzma, ssl, ctypes and readline import.
 
-None of the 67 is implied by the others, so no shorter list of world's names gives the same
-installation. The line's dependency closure is 485 packages, and the other 75 come by
-`install_if`: the `-openrc` service scripts, the `-pyc` caches, `git-perl`, `gcc-gdb` and the
-like. apk adds those on its own when what they name is present.
+None of the line's names is implied by the others, so no shorter list of world's names gives the same
+installation. The line's dependency closure is 431 packages, and the other 68 come by
+`install_if`: the `-openrc` service scripts, the `-pyc` caches, `git-perl` and the like
+(`bin/alpine-env check`, 2026-12-10). apk adds those on its own when what they name is present.
 
 Packages installed on the host after 2026-10-12 for the user's own use are outside Arbace's set
 and not in the line above: ffmpeg, installed to watch the user's screen recording about Moshi
@@ -138,7 +142,7 @@ scripts and has not yet been tried on a fresh host.
 | arm64 executables run on amd64 (`bin/arbace-go`, `bin/jrt`, `bin/j2g-evalproof`, `bin/j2g-check`, `bin/clojure-tests`, `bin/net-check`, `bin/build-go test`, `bin/repr-go check`); amd64 hosts only | `qemu-aarch64` |
 | The arm64 box's checks (`bin/box-arm64-vm`) | `qemu-system-aarch64 openssh-client` |
 | The boot JDK for jdk26u (whose build tree and image are the oracle tier's and the recorders' alone since JO3-JO4: no step outside `bin/gate --oracle` runs a JDK) | none installed since 2026-12-10: `openjdk25-jdk` only to rebuild jdk26u, installed for that and removed after |
-| Building jdk26u (headless; its build tree the oracle tier's reference and the recorders' input, JO3-JO4) | `alpine-sdk autoconf zip alsa-lib-dev cups-dev fontconfig-dev` |
+| Building jdk26u (headless; its build tree the oracle tier's reference and the recorders' input, JO3-JO4) | `alpine-sdk zip` installed; `autoconf alsa-lib-dev cups-dev fontconfig-dev` with the boot JDK, only to rebuild jdk26u (removed 2026-12-10, the user) |
 | repr/c's oracle (`bin/repr-c host record` and `check --tokens --record` run `gcc -E`, `gcc -print-file-name=include`: gcc 15.2's answers recorded under `test/c/host` and `test/repr/c/pp-gcc.sha256`) | `gcc` (comes with `alpine-sdk`) |
 | Bootstrapping TamaGo's Go from source | none installed since 2026-12-10: TamaGo's own Go bootstraps a rebuild (`GOROOT_BOOTSTRAP=/root/tamago-go`); Alpine's `go` was used for nothing else |
 | repr/haskell's helper `tools/hsdump` and its checks (`bin/repr-haskell`, since 2026-10-17): GHC's parser through its `ghc` library, CPP through GHC's driver; the interface level (`roundtrip --iface`, since R2): `ghc --make`, `ghc --show-iface`, `hsc2hs`; R6 (2026-10-18): `hsc2hs` run by the helper, GHC's `unlit` through its driver | `ghc` (9.14.1, pinned by `tools/hsdump/GHC_VERSION` and checked; named by itself since 2026-12-10, `cabal` removed; the oracle tier's alone; its CPP and `hsc2hs` run `cc` from `gcc`, a dependency of `ghc`; `hsc2hs` and `unlit` ship in `ghc`) |
@@ -165,11 +169,11 @@ As one line:
 ```sh
 apk add bash coreutils findutils grep sed diffutils tar xz unzip python3 git curl \
   strace rlwrap qemu-aarch64 qemu-system-aarch64 openssh-client \
-  alpine-sdk autoconf zip alsa-lib-dev cups-dev fontconfig-dev util-linux-misc
+  alpine-sdk zip util-linux-misc
 ```
 
-Since 2026-12-10 the line names neither `openjdk25-jdk` nor `go`: the boot JDK is added only to rebuild jdk26u, and TamaGo's Go
-bootstraps its own rebuild (the table above).
+Since 2026-12-10 the line names neither `openjdk25-jdk` nor `go`, nor jdk26u's build dependencies: the boot JDK is added only to
+rebuild jdk26u, with `autoconf alsa-lib-dev cups-dev fontconfig-dev`, and TamaGo's Go bootstraps its own rebuild (the table above).
 
 The crops' checks add nothing since the pins of 2026-12-10 (below): `clang`, `chez-scheme` and `chibi-scheme` were their line until then.
 
@@ -253,7 +257,8 @@ system's, so `gcc`, `g++`, `binutils`, `musl-dev` and `libstdc++-dev` follow `ap
 The LLVM IR crop (doc/llvm/LLVM-CROP-SURVEY.md, after the tag) adds LLVM's own tools at clang's version, `llvm-as`,
 `opt -verify`, `llvm-dis`, `lli` and `FileCheck` (installed by the user 2026-11-03, 23.1.4). They live in
 `/usr/lib/llvm23/bin`, not on PATH, and the tools name that directory (since the user's ruling of 2026-12-10 the pinned 23.1.5's, above, when taken), as Java 26 is named: GHC's `llvm15` and `clang16`
-(its `-fllvm` back end's range) and perf's `llvm22-libs` are other versions beside them, not the reference. Since 2026-12-10 none
+(its `-fllvm` back end's range) is another version beside them, not the reference (perf's `llvm22-libs` too, until perf's removal,
+2026-12-10). Since 2026-12-10 none
 of llvm23, llvm23-test-utils, clang23 or lld23 is installed (the user): the pinned tree is the only LLVM 23.
 
 The assembly crop's oracle tier adds lld at the same version, `ld.lld` 23.1.7 (`lld23`, installed by the user 2026-11-10 for
