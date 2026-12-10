@@ -95,8 +95,14 @@ the `CF$Frame`'s slots by local index. Every instruction of JVMS 6.5 (202 opcode
 - `invokedynamic` and dynamic constants by their bootstrap methods: `LambdaMetafactory.metafactory` and
   `altMetafactory` (a class made at run time implementing the interface, its method calling the implementation method,
   serializable ones too), `StringConcatFactory.makeConcatWithConstants` and `makeConcat`, `ObjectMethods.bootstrap`
-  (records), `SwitchBootstraps.typeSwitch` and `enumSwitch`, and `ConstantBootstraps`' constants; another bootstrap
-  method is `BootstrapMethodError` (no `MethodHandle` call machinery in the Go build: J2G-SPEC §12);
+  (records), `SwitchBootstraps.typeSwitch` and `enumSwitch`, and `ConstantBootstraps`' constants; since
+  jv-deferred-1210 (2026-12-10) any other bootstrap method, the class file's own too, as JVMS 5.4.3.6 and jdk26u's
+  `BootstrapMethodInvoker` invoke it: its handle resolved as its kind's instruction (`resolveMethod`), called with a
+  `Lookup` on the class (`jdk.internal.jrt.Invokers.lookup`), the name, the call site's `MethodType` (a dynamic constant's
+  `Class`) and the static arguments (`invokeWithArguments`' conversions, a variable arity bootstrap's trailing ones
+  collected); an invokedynamic's value a `CallSite` of the site's type, its target invoked at each execution through jrt's
+  `MethodHandle` (`invokeWithArguments`), an Error thrown as it is, anything else in a `BootstrapMethodError`; a method
+  handle as a static argument, or a field's handle as the bootstrap, is still a `LinkageError` ("not in the Go build");
 - exceptions by the exception table (the first handler whose range holds the pc and whose class the exception is an
   instance of), `athrow`, exceptions of the world caught alike; `monitorenter`/`monitorexit` on the world's monitors
   (`Evaluator.monitorEnter`), a synchronized method's monitor held around its body;

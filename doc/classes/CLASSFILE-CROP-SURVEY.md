@@ -1691,3 +1691,52 @@ a lambda's return type `Object` printed as a cast to `String`: t05585; a constan
 variable's array rebuilt as an indexed loop, its slots renumbered: t06122), `javac: refused` one (a static import through a
 package-private superclass qualified by the declaring class: t06391) and `repr/java:` one (the native read's decline on stage 0,
 javac's tool its fallback on the host: t06245). Data for the host's first whole run; none patched here.
+
+## As built: the eval level's deferred five (write-ahead, 2026-12-10, branch `jv-deferred-1210`)
+
+Five non-passes of `test/jvm/check-eval.edn` (window-1210, `51457918f`, on the gate build `81a76a4d`), all `:deferred` then
+(`:frozen-core` and `:frozen-shadowed` n/a since DECISION 647-1 (a); both now pass, their classes left matching nothing until the
+next record, `:frozen-core`'s stated cause, memory, not the one found):
+
+- **b2j/indy-unknown, b2j/condy-unknown**: the loader resolved an invokedynamic or a dynamic constant only by the bootstraps of
+  doc/classes/BYTECODE-SURVEY.md §4 and refused any other with "bootstrap method ... is not in the Go build"; on the JV4 world
+  that refusal is a `BootstrapMethodError`, where the fixtures stated stage 0's `LinkageError`. condy-unknown (and condy-invoke)
+  are `ConstantBootstraps.invoke`, which queue 641 (`aac047963`) resolves: the `81a76a4d` build predates it, the next build
+  passes them by the JVMS expectation (their `:loader-differs` then stale). indy-unknown's expectation was the refusal itself;
+  it now states the JVMS's run (status 0, `from IndyU.bsm`), the refusal its `:loader-differs`. The loader invokes any other
+  bootstrap method, the class file's own too, as JVMS 5.4.3.6 and jdk26u's `BootstrapMethodInvoker` do (`BytecodeCode`'s
+  `indyBootstrap`, `condyBootstrap`, `bsmCall`; `condyCall`'s handle call shared as `callPoolHandle`): a `Lookup` on the class,
+  the name, the `MethodType` or `Class`, the static arguments; the call site's `CallSite` target invoked by jrt's
+  `invokeWithArguments`. Proven by `bin/j2g --analyze-only` until a build; the next build's `bin/jvmi check --corpus b2j`
+  runs it.
+- **frozen/arbace.core** (`:frozen-core`): not memory. The jar's `arbace.core` re-binds the roots of the executable's core
+  vars as it loads; the loader asks `arbace.classes.interp/klass` (`Bytecode.klassOf`) of every world class it resolves, and
+  `klass` called `string?` and `deref` through their vars: the jar's interpreted `string?`'s `instanceof` asked `klass`, which
+  called the jar's `string?`, a StackOverflowError in 2.5 s. `klass` now uses `instance?` and `.deref` (inline): the jar's core
+  loads in 3.3 s, 722 public vars, 672 fns, 593 from the class files, on `81a76a4d` with the checkout's `arbace.classes.interp`
+  (RT.toolSource).
+- **frozen/arbace.classes.native** (`:frozen-shadowed`): the executable holds a namespace of that name, rewritten since the
+  freeze, and the jar's ns form aliased `compiler` where the executable's aliases `arbace.classes.interp`. `arbace.jvm.run`'s
+  `init-ns` takes such a namespace out of the registry (`remove-ns`, never `arbace.core`) before loading the jar's, which then
+  loads alone, as on the JVM: 4 public vars, 4 fns, 4 from the class files; only under `--child-first` (the negative control
+  `control/frozen/arbace.string`, the executable's classes first, keeps the executable's namespace and fails as it must). The
+  frozen corpus on `81a76a4d` with both changes: 47 of 50, the control failing; left `arbace.instant` (RT/initClassLoaded,
+  `739e8cf3c`, not in that build), `arbace.pprint` (jv-eval-gaps-1210's) and `arbace.xml`.
+- **frozen/arbace.xml** (`:world-gap`): `arbace.lang.XMLHandler` extends `org.xml.sax.helpers.DefaultHandler`, which the shipped
+  world cuts (doc/go/java-surface.edn `:treatment :cut`, java.xml's SAX API in javac's tool world alone), so j2g makes
+  XMLHandler a cut class whose constructor throws (jrt's `absentMember`, "C's constructor is not in the Go build"); the
+  executable's own `arbace.xml` catches it (VENDOR-NOTES' hand change 30), the jar's does not. Not fixed here: java.xml lives in
+  javac's tool world by the user's decision java-design-1123 (`overlay/jdk/javac/closure.txt`), so shipping it is the user's to
+  rule. For the ruling:
+  - (a) ship java.xml's SAX API in the program's world: a list in `test/jrt/jrt_sources.ae` (`src/java.xml/share/classes/
+    org/xml/sax/`'s `Attributes`, `ContentHandler`, `DTDHandler`, `EntityResolver`, `ErrorHandler`, `InputSource`, `Locator`,
+    `SAXException`, `SAXNotRecognizedException`, `SAXNotSupportedException`, `SAXParseException`, `XMLReader`,
+    `helpers/DefaultHandler`, KIND `share:java.xml`, as `xml-datatype-sources`), `bin/jrt-convert update` (`jdk/sources.txt`,
+    `jdk/forms/org/xml/sax/`, the provenance), their lines out of `overlay/jdk/javac/closure.txt` and `bin/javac-vendor
+    convert` (javac's world holds the shipped world's), `bin/j2g-edge update` after a gate build (the cut classes' entries
+    go), a window's build; the init then passes (XMLHandler's constructor, the jar's proxy of ContentHandler), `parse` still
+    fails at `SAXParserFactory` (the parsers stay in javac's world) in both namespaces, its own case;
+  - (b) n/a: the frozen arbace.xml is Clojure's `clojure.xml`, a library over java.xml, which the shipped world leaves to
+    javac's tool world by design (java-design-1123), as the executable's own arbace.xml records (hand change 30); outside the
+    denominator as `:frozen-core` and `:frozen-shadowed` were ruled (DECISION 647-1 (a));
+  - (c) by design: the same reason, kept in the denominator.

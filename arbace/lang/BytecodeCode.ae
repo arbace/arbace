@@ -1380,9 +1380,14 @@
         (when (some? (.-error (cast BytecodeCondy c))) (throw (.-error (cast BytecodeCondy c))))
         (return (.-value (cast BytecodeCondy c))))
       (when (some? c) (return c))
+      ;; ConstantBootstraps.invoke and any bootstrap method but the four below, the class file's own too (resolved once, its
+      ;; error kept: condyInvoke)
       (when (and (== (.tag cf i) 17)
-                 (.equals (.handleName this (aget (aget (.-bootstraps cf) (aget (.-ia cf) i)) 0))
-                          "java/lang/invoke/ConstantBootstraps.invoke"))
+                 (let [b (.handleName this (aget (aget (.-bootstraps cf) (aget (.-ia cf) i)) 0))]
+                   (not (or (.equals b "java/lang/invoke/ConstantBootstraps.nullConstant")
+                            (.equals b "java/lang/invoke/ConstantBootstraps.primitiveClass")
+                            (.equals b "java/lang/invoke/ConstantBootstraps.enumConstant")
+                            (.equals b "java/lang/invoke/ConstantBootstraps.getStaticFinal")))))
         (return (.condyInvoke this i)))
       (let [v (switch (.tag cf i)
                 16 (java.lang.invoke.MethodType/fromMethodDescriptorString
@@ -1427,7 +1432,11 @@
           rs (.-resolved bc)
           r (BytecodeCondy.)]
       (try
-        (set! (.-value r) (.condyCall this (aget (.-bootstraps cf) (aget (.-ia cf) i)) (.natDesc cf (aget (.-ib cf) i))))
+        (let [e (aget (.-bootstraps cf) (aget (.-ia cf) i))
+              desc (.natDesc cf (aget (.-ib cf) i))]
+          (set! (.-value r) (if (.equals (.handleName this (aget e 0)) "java/lang/invoke/ConstantBootstraps.invoke")
+                                (.condyCall this e desc)
+                                (.condyBootstrap this e (.natName cf (aget (.-ib cf) i)) desc))))
         (catch Throwable t
           (if (instance? Error t)
               (set! (.-error r) t)
@@ -1536,7 +1545,7 @@
             (cond
               (nil? desc) (if (.equals hr "V") nil v)
               (.equals hr "V") (if (== (Bytecode/tc desc) \L) nil (.condyArg this desc (Integer/valueOf 0)))
-              :else (.condyArg this desc v))))))
+              :else (.condyArg this desc v)))))))
 
   ;; value v as descriptor d (MethodHandle.asType's conversion of an Object, strict): a reference cast (ClassCastException), a
   ;; primitive unboxed from a wrapper that widens to it (NullPointerException for null, else ClassCastException), as an
