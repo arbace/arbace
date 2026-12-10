@@ -1223,3 +1223,36 @@ entries moved to the end unchanged, each with its note.
 - **Left:** `bin/repr-java attr-check --corpus samples` differs on one fact before and after these commits (`:names/type-tree` of
   TypeAnns.java's receiver parameter `@TypeUseA TypeAnns<T> this`: javac's type carries the annotation, the native one not), a
   pre-existing gap (its declines go from 14 to the known 3 with the fix). The jdk26u corpus (weekly) was not run.
+
+## 2026-12-10: window-1210, the morning's merges, the edges and the provenance at the final javac key
+
+- **Merges** (each its own commit, `bin/markers-check` after each): mac/next 20b6094e1 (`4b08e5f36`; the journal as next's
+  file followed by the window's entries, doc/mlir/ODS.md both sections kept), mac/gg12-1209 421eb8fc0 (`18b0141ce`; .gitignore
+  both lines), mac/d628-2-1209 cc2918245 (`17983a824`; the journal, D628-2's entry appended; jdk/provenance.edn), mac/jv4-1209
+  67e73f4bd (`7ac32193d`; jdk/provenance.edn's :files), mac/jv5-gaps-1209 995424d18 (`62ac9107b`; the Makefile's .PHONY line,
+  JV4's jvmi and JV5's javad targets both kept, and CLASSFILE-CROP-SURVEY.md, "As built: JV4" then "As built: JV5"). Fixes:
+  L13's two comments named `arbace.asm.tablegen` beside MLS6's move (now `arbace.tablegen`), and
+  `.tmp/jvmi` (JV4's bin/jvmi) had no row in test/gate/caches.edn (caches-test --coverage), now `5ca8d11e4`.
+- **Checks** on the merged tree: `bin/javac-vendor names` (0 Go names twice in either world: 7,519 and 11,167 classes),
+  `bin/j2g-unit` (563 pass), `make -s check-makefile`, `bin/records-check` (9 pairs, 0 problems), claude-md-test,
+  gate-key-crops-test, caches-test --coverage (after the row), crops-test and `bin/gate --costs` (rc 0) pass.
+- **The edges.** javac's tool at the merged key a60b2244e2f6 (10,081 s) built; `bin/javac-vendor edge` (the own recorder)
+  stopped: the kept :method-order of java/lang/invoke/MethodHandles lacked JB4's countedLoop overloads. The remedy the tool
+  names, the oracle tier by hand as on 2026-12-08 (622, 1a912ce2c): `bin/j2g-edge update --jvm` (2m43s) re-recorded jdk/edge.edn
+  (the classes the merged world now holds leave it: JB1-JB4's, JV4's six, ForkJoinPool$WorkQueue; JV5's
+  ForkJoinWorkerThreadFactory and its default join; HotSpot's orders of MethodHandles' countedLoop, ModuleLayer's and
+  java.lang.module's overloads), then `bin/javac-vendor edge` on the tool's questions (REPR_JAVA_STALE_OK=1: only the answers
+  moved) re-recorded javac's edge: java.lang.module's classes and four others leave it, and its :exists set of 7 classes is the
+  one D628-2's convert wrote and left uncommitted, so settled by the tool's own record. The frozen JVM's record of javac's edge
+  (`edge-verify --jvm`) equals it but for that set, which the JVM's run over the program and the forms never asks (`1a6b0075c`).
+  The edges moved the javac key, so the tool was built again at eb4a2b67a1d7 (8,076 s); there `edge-verify` passes with its
+  control (the edge a fixpoint).
+- **jdk/ and the provenance** (`914a5367e`): on the final tool, one after another, `bin/jrt-convert update` (4,364 of 4,364 forms
+  and 203 data files unchanged), `bin/javac-vendor convert` (2,512 files unchanged), `bin/clojure-tests --java-fixtures update`
+  (15 unchanged) and `bin/java-check --forms update` (428 tests, 880 files unchanged, 428 of 428 agree with the JDK's record):
+  only :repr-java (a3ff113d: D628-2 and JV5's gap A) and :host move. JV4's six jdk/forms files were JB1's already, byte for
+  byte (e28c47375). The same runs on the first tool (a60b) changed nothing else either. `bin/provenance-check` passes.
+- **JV5's gap B**: on the final tool `bin/repr-java javac -g --module-version 0.1 --module-source-path ...` over alliin's 281
+  sources gives 445 class files, manifest ed9d0ddb41f2..., the oracle record's :build, byte for byte the JVM javac's (12.6 s);
+  bin/javad's header notes it (`026f63b9c`).
+- Keys at the head: gate_key 81a76a4d66ce99c16e71, arbace_javac_key eb4a2b67a1d78fed32cd. The gate build is the coordinator's.
