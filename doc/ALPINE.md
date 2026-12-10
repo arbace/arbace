@@ -186,7 +186,7 @@ architectures.
 
 ## The Mac VM's packages
 
-The user's arm64 VM on the Mac (Arbace864, doc/go/BOX-NOTES.md's Hypervisor.framework host; aarch64, the same edge repositories and
+The user's arm64 VM on the Mac (Arbace864, the second host's session; aarch64, the same edge repositories and
 apk-tools 3.0.11) keeps the same packages as this host but for what the two virtualizations and the two architectures make
 different (the user, 2026-12-10: "keep the divergence minimal"). Its line, `bin/alpine-env world` there (73 names; `check`: world 97
 entries, the closure with `install_if` the 510 installed):
