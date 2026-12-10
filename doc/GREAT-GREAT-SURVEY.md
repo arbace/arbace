@@ -627,7 +627,7 @@ grep -q "^pins: arbace-2026's arbace-for-java-26-v4" "$R/pins--oracle.txt" || { 
 bin/arbace-2026 worktree arbace-for-java-26-v4 "$R/v4"
 bin/arbace-2026 worktree --remove "$R/v4"
 SD=$(cut -c1-8 seed/arbace-seed-go.tar.xz.sha256)
-SEEDREV=$(. bin/lib/arbace2026.bash && arbace2026_pins | awk -v n="seed-$SD-printed" '$1 == n {print $2}')
+SEEDREV=$(root=$PWD; . bin/lib/arbace2026.bash && arbace2026_pins | awk -v n="seed-$SD-printed" '$1 == n {print $2}')
 printf '%s\n' "$SEEDREV" | grep -qx '[0-9a-f]\{40\}' \
   || { echo "gg3-rehearsal: FAILED: no pin seed-$SD-printed in bin/lib/arbace2026.bash (got '$SEEDREV')"; exit 1; }
 bin/seed --verify --where | tee "$R/seed-where.txt"
