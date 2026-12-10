@@ -231,6 +231,26 @@ the debuginfod tools), as the records were made; so the system's llvm23, clang23
 nothing of Arbace reads them once the tree is taken (clang23 and llvm23 stay in the lines below for their dependencies' sake: `clang`
 brings `libstdc++-dev`, `musl-dev` and the fortify headers, which the pinned clang uses).
 
+GCC 15.2.0, the C and C++ crops' oracle compilers (the hosts `:gcc` and `:cxx`, whose answers `test/c/host/` and `test/cpp/host/` record),
+is the fourth (the user's ruling of 2026-12-10: every oracle toolchain pinned, since `apk upgrade` moves the host's): the 21 apks of
+each architecture in `tools/gcc/gcc-apks.sha256` (gcc, g++, libstdc++-dev, libstdc++, libgcc, libgcc-static, libgomp, libatomic 15.2.0-r9,
+binutils 2.45.1-r1, musl and musl-dev 1.2.6-r7, fortify-headers 3.0.2-r0, gmp-dev and pcre2-dev for the two headers
+`test/c/host/headers.sha256` names beyond them, and gmp, mpfr4, mpc1, isl26, zlib, zstd-libs and jansson, which cc1, cc1plus, as and ld
+load; from dl-cdn, `apk verify` OK, aarch64's with `/usr/share/apk/keys/aarch64`), fetched once into `.tmp/pinned-apks` (`bin/repr-c gcc
+fetch`) and extracted, never installed, into `.tmp/gcc-15.2.0/root` (`bin/repr-c gcc take|which`, `bin/lib/repr-c/gcc-pin.bash`). GCC
+finds cc1, collect2, as and ld relative to its driver; each wrapper (`.tmp/gcc-15.2.0/bin`: gcc, g++, cc, c++, cpp) execs the real
+driver by its path with `--sysroot` the tree (musl's and fortify's headers, the crt files, libc), `LD_LIBRARY_PATH` the tree's libraries,
+and `-iprefix` a directory that is not there, which keeps the search list in the installed order (a relocated driver's own `-iprefix`
+puts gcc's include directory before `/usr/include` for C++). The search lists and `-print-file-name` read as the host's once the
+tree's prefix is taken off, and the identities are the records' (`:gcc` b0a52aaa…, `:cxx` e2af4f03…: the same bytes, the headers
+read under the tree by their recorded paths). The pinned clang's wrappers take the GCC tree as their `--sysroot` (its GCC installation,
+libstdc++'s and musl's headers, crt files; the tree's ld loads the tree's libbfd) when it is taken. `strace` of a C and a C++ compile and
+link opens nothing of `/usr/lib/gcc`, `/usr/libexec/gcc`, `/usr/include`, `/usr/bin/as` or `/usr/bin/ld`, only musl's loader
+`/lib/ld-musl-x86_64.so.1` (and the programs built run on the host's libstdc++ and libgcc_s); `bin/repr-c host check` and `bin/repr-cpp
+host check` pass with those hidden. The crops' scripts (`bin/repr-c`, `bin/repr-cpp`, `bin/ci`, `bin/cppi`, `bin/rsi`, `bin/rust-front`,
+`bin/oracle-records`) put the tree's gcc and g++ first on PATH; every other tool (jdk26u's build, `ocamlopt`'s link, alpine-sdk) keeps the
+system's, so `gcc`, `g++`, `binutils`, `musl-dev` and `libstdc++-dev` follow `apk upgrade` freely.
+
 The LLVM IR crop (doc/llvm/LLVM-CROP-SURVEY.md, after the tag) adds LLVM's own tools at clang's version, `llvm-as`,
 `opt -verify`, `llvm-dis`, `lli` and `FileCheck` (installed by the user 2026-11-03, 23.1.4). They live in
 `/usr/lib/llvm23/bin`, not on PATH, and the tools name that directory (since the user's ruling of 2026-12-10 the pinned 23.1.5's, above, when taken), as Java 26 is named: GHC's `llvm15` and `clang16`

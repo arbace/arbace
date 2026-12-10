@@ -13,6 +13,13 @@
 # clang's drivers --config-system-dir the tree's etc/clang23. The host's other libraries, its gcc toolchain
 # (/usr/lib/gcc/x86_64-alpine-linux-musl) and musl's and libstdc++'s headers stay the system's, as on the host where the records were
 # made; clang's resource directory (its builtin headers) is the tree's (`clang -print-resource-dir`), found beside the real binary.
+# Since the GCC pin (the user's ruling of 2026-12-10, bin/lib/repr-c/gcc-pin.bash): when GCC 15.2.0's tree is taken at the pin
+# tools/gcc/gcc-apks.sha256 names, clang's drivers take it as their --sysroot (prepended: a caller's own --sysroot wins), so that
+# their GCC installation, libstdc++'s headers, musl's and fortify's headers and crt files are the pinned tree's, not the host's
+# (the search list is the recorded one under the tree's prefix: bin/repr-cpp host check); each run checks the tree's marker, so
+# a GCC tree taken or removed after the wrappers were written is followed; the tree's usr/lib then follows LLVM's on
+# LD_LIBRARY_PATH (the tree's as and ld, which clang runs from its GCC installation, load the tree's libbfd). The wrappers' key names that pin's lines too, and
+# llvm_pin_env rewrites wrappers of an older key over a fresh tree (no extraction, no download).
 # HOME/path holds clang, clang++, clang-23, clang-cpp and ld.lld alone, the directory put first on PATH (llvm_pin_path), so that no other
 # LLVM command of the tree shadows a host's.
 #
@@ -36,7 +43,9 @@ llvm_pin_how="bin/repr-llvm llvm fetch"
 
 llvm_pin_home() { echo "${ARBACE_LLVM_HOME:-$(crop_main)/.tmp/llvm-23.1.5}"; }
 llvm_pin_version() { awk '$1 !~ /^#/ && NF == 2 { n = $2; sub(/.*\/llvm23-/, "", n); sub(/-r[0-9]+\.apk$/, "", n); print n; exit }' "$llvm_pin_file"; }
-llvm_pin_wkey() { echo "$(apk_pin_key "$llvm_pin_file") $(llvm_pin_home)"; }
+llvm_pin_gcc_pin=${ARBACE_GCC_PIN:-$root/tools/gcc/gcc-apks.sha256}
+llvm_pin_gcc_home() { echo "${ARBACE_GCC_HOME:-$(crop_main)/.tmp/gcc-15.2.0}"; }
+llvm_pin_wkey() { echo "$(apk_pin_key "$llvm_pin_file") $(llvm_pin_home) gcc $(apk_pin_key "$llvm_pin_gcc_pin") $(llvm_pin_gcc_home) w3"; }
 llvm_pin_taken() {
   local h; h=$(llvm_pin_home)
   apk_pin_fresh "$llvm_pin_file" "$h" && [ -x "$h/bin/clang" ] && [ "$(cat "$h/bin.key" 2>"$TMPDIR/llvm-pin.err")" = "$(llvm_pin_wkey)" ]
@@ -47,6 +56,10 @@ llvm_pin_at() { "$1" --version 2>&1 | grep -q "version $(llvm_pin_version)\$"; }
 llvm_pin_env() {
   local h b p v
   v=$(llvm_pin_version)
+  h=$(llvm_pin_home)
+  if [ -w "$h" ] && apk_pin_fresh "$llvm_pin_file" "$h" && [ "$(cat "$h/bin.key" 2>"$TMPDIR/llvm-pin.err")" != "$(llvm_pin_wkey)" ]; then
+    (flock 8; llvm_pin_taken || llvm_pin_wrappers "$h") 8> "$h/take.lock" # wrappers of an older key (before the GCC pin) rewritten
+  fi
   if llvm_pin_taken; then
     h=$(llvm_pin_home)
     export ARBACE_LLVM_ROOT=$h/root
@@ -96,7 +109,8 @@ llvm_pin_why() {
 # llvm_pin_wrappers HOME: HOME/bin, a wrapper a command (LD_LIBRARY_PATH the tree's libraries; clang's drivers also the tree's
 # configuration directory), and HOME/path's four links; HOME/bin.key last
 llvm_pin_wrappers() {
-  local h=$1 r=$1/root n f t real
+  local h=$1 r=$1/root n f t real g gk
+  g=$(llvm_pin_gcc_home); gk=$(apk_pin_key "$llvm_pin_gcc_pin")
   rm -rf "$h/bin.new.$$" "$h/path.new.$$"; mkdir -p "$h/bin.new.$$" "$h/path.new.$$" || return 1
   rm -f "$h/bin.key"
   for f in "$r"/usr/lib/llvm23/bin/* "$r"/usr/bin/*; do
@@ -111,6 +125,9 @@ llvm_pin_wrappers() {
       echo "# LLVM $(llvm_pin_version) at its pin, the tree $r (bin/lib/repr-llvm/llvm-pin.bash): its libraries by LD_LIBRARY_PATH, argv[0] the wrapper's path (the tools print it)"
       case $n in
         clang|clang++|clang-23|clang-cl|clang-cpp)
+          echo "# GCC's pinned tree as the sysroot when it is taken at tools/gcc/gcc-apks.sha256's pin, else the host's (/)"
+          echo "# (its as and ld, which clang runs, load the tree's libbfd: its usr/lib after LLVM's on LD_LIBRARY_PATH)"
+          echo "if [ -f '$g/root.extracted' ] && [ \"\$(< '$g/root.extracted')\" = '$gk' ]; then set -- --sysroot='$g/root' \"\$@\"; LD_LIBRARY_PATH='$g/root/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}; fi"
           echo "LD_LIBRARY_PATH='$r/usr/lib/llvm23/lib:$r/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH} exec -a \"\$0\" '$real' --config-system-dir='$r/etc/clang23' \"\$@\"" ;;
         *) echo "LD_LIBRARY_PATH='$r/usr/lib/llvm23/lib:$r/usr/lib'\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH} exec -a \"\$0\" '$real' \"\$@\"" ;;
       esac; } > "$h/bin.new.$$/$n"
