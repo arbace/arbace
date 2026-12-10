@@ -17,13 +17,13 @@ cloud-utils-growpart, curl, e2fsprogs, file, ghc, git, linux-headers, make,
 openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67:
 
 ```sh
-apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison chibi-scheme \
-  chrony cloud-init coreutils cpio cups-dev curl dhcpcd diffutils doas dosfstools e2fsprogs-extra \
-  elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev gcc-cross-embedded gdb ghc \
-  github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 linux-virt mkinitfs mosh mount \
-  newlib nvme-cli openssh openssh-client-default openssh-server-pam perf pigz procps py3-pip \
-  qemu-aarch64 qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep \
-  util-linux-misc vim wabt wasmtime wget zip
+apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison chrony \
+  cloud-init coreutils cpio cups-dev curl dhcpcd diffutils doas dosfstools e2fsprogs-extra \
+  elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev gdb ghc github-cli grep grub-efi \
+  htop hyperfine ifupdown-ng libssh2 linux-virt mkinitfs mosh mount nvme-cli openssh \
+  openssh-client-default openssh-server-pam perf pigz procps py3-pip qemu-aarch64 qemu-guest-agent \
+  qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep util-linux-misc vim wabt wasmtime \
+  wget zip
 ```
 
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
@@ -79,8 +79,11 @@ directory and `update-ca-certificates`, none of which Arbace reads; HTTPS takes 
 `/etc/ssl/certs/ca-certificates.crt` and `/etc/ssl/cert.pem`, which curl, git and apk depend on: curl and git over HTTPS checked
 after the removal): 67 (world 91 entries, 612 installed). Then `apk del chez-scheme && apk add lz4-libs` (the user, 2026-12-10:
 the pinned Chez 10.3.0 is Arbace's only Chez, the system's 10.4.1 ran nothing; the tree's libraries stay, `lz4-libs` named so it does
-not hang on rsync and ugrep alone, as `libssh2` is for the pinned rustc): the line above holds 66 (world 91 entries, the 611
-installed; `lz4-libs` in world, implied by rsync, so not in the line).
+not hang on rsync and ugrep alone, as `libssh2` is for the pinned rustc): 66 (world 91 entries, 611 installed; `lz4-libs` in world,
+implied by rsync, so not in the line). Then `apk del chibi-scheme gcc-cross-embedded newlib` (the user, 2026-12-10: Chibi 0.12 and the
+RISC-V GCC 16.2.0 with newlib at their pins, below; 36 packages, the ten other cross compilers among them, used by nothing of Arbace's,
+kernel-demo's or ghidra-demo's): the line above holds 63 (world 88 entries, the 575 installed); the pinned Chibi and riscv-none-elf-gcc
+run with no system copy installed.
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
@@ -168,11 +171,7 @@ apk add bash coreutils findutils grep sed diffutils tar xz unzip python3 git cur
 Since 2026-12-10 the line names neither `openjdk25-jdk` nor `go`: the boot JDK is added only to rebuild jdk26u, and TamaGo's Go
 bootstraps its own rebuild (the table above).
 
-The crops' checks, until their branches merge, add (`clang` and `chez-scheme` no longer, since the pins of 2026-12-10, below):
-
-```sh
-apk add chibi-scheme
-```
+The crops' checks add nothing since the pins of 2026-12-10 (below): `clang`, `chez-scheme` and `chibi-scheme` were their line until then.
 
 Two oracles are not the installed packages since queue 637 (the user's (b) on report 635, 2026-12-10: Alpine's edge moved to
 python3 3.14.11 and chez-scheme 10.4.1, while every Python and Scheme record names CPython 3.14.10 and Chez 10.3.0), and OCaml is the third
@@ -207,8 +206,8 @@ namespace with those, `/usr/bin/chibi-scheme` and `/usr/bin/riscv-none-elf-*` bi
 gmp, isl, mpc, mpfr, zlib, libstdc++, libgcc_s and zstd (shared libraries, and `gcc-riscv-none-elf` depends on the `gcc` package). So the
 host's `chibi-scheme`, `gcc-cross-embedded` (a meta package: it names all eleven cross compilers, xtensa, i386, x86_64, arm, msp430, or1k,
 aarch64 and riscv, with their binutils and newlib; Arbace uses only riscv) and `newlib` (empty; names the same) follow `apk upgrade` or go:
-`apk del chibi-scheme gcc-cross-embedded newlib` removes 36 packages, about 1.4 GB (`apk del --simulate` of it, 2026-12-10), and the lists
-above lose `chibi-scheme`, `gcc-cross-embedded` and `newlib` when the user does it.
+`apk del chibi-scheme gcc-cross-embedded newlib` removes 36 packages, about 1.4 GB (`apk del --simulate` of it, 2026-12-10); the user
+ran it the same day (above), the cross GCC's libraries kept by the system `gcc`.
 
 LLVM, Clang and lld are the third oracle at its pin (the user's ruling of 2026-12-10: the host's llvm23, clang23 and lld23 moved to
 23.1.6 and 23.1.7 by `apk upgrade`, while the crops' tarballs, records and corpora name llvm-project 23.1.5, and `bin/repr-llvm pins
