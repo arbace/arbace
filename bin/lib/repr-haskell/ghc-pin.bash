@@ -15,13 +15,13 @@
 # tree's template, runghc -f the tree's ghc, ghci the wrapper ghc. Left the system's (the hosts that made the records had them
 # installed as ghc's dependencies; ghc only calls or links them): gcc's cc, ld, ar and ranlib (the settings' "C compiler command"
 # and the rest, by PATH: the place a pinned gcc's tree would be put first later), gmp-dev and libffi-dev (-lgmp, -lffi when a
-# program links), libgmp, libffi and ncursesw (the compiler's own NEEDED libraries), the package system-cxx-std-lib's
+# program links; -ltinfo, ncurses-dev's, only for programs on terminfo or haskeline, which no step links), libgmp, libffi and
+# ncursesw (the compiler's own NEEDED libraries), the package system-cxx-std-lib's
 # library-dirs (/usr/lib/gcc/x86_64-alpine-linux-musl/15.2.0/../../../../lib, libstdc++: the other place a pinned gcc would be
 # named, by a relocated copy of the package database, not done), and llvm15's llc and opt and clang16 for -fllvm, which no
 # step uses (absolute in the settings file).
-# GHC writes its libdir's absolute path into what it makes (CPP's line markers, so the helper's :cpp :output digest; the interfaces'
-# flags fingerprints), so the tree's live answers for a CPP module differ from records made at /usr/lib/ghc-9.14.1 in those alone
-# (doc/ALPINE.md): the records' verification holds on the tree once they are path-free or made again on it.
+# GHC writes its libdir's absolute path into what it makes, and the records were made at /usr/lib/ghc-V: ghc_pin_ns runs the
+# crop's scripts in a mount namespace where the tree is that path, so the tree's answers are the records'.
 #
 #   ghc_pin_home          the tree's home: ARBACE_GHC_HOME, else the main checkout's .tmp/ghc-9.14.1
 #   ghc_pin_version       the pinned version, tools/hsdump/GHC_VERSION
@@ -33,6 +33,7 @@
 #                         runghc, hsc2hs are the pinned ones); no GHC run
 #   ghc_pin_have, ghc_pin_why   a GHC at the pin; the refusal's reason
 #   ghc_pin_id            :ghc's identity, the recorded recipe (test/oracle-records/oracle.bash's oracle_ghc_id) over ARBACE_GHC
+#   ghc_pin_ns "$0" "$@"   the script again in the namespace where the tree is /usr/lib/ghc-V (below)
 #   ghc_pin_take          the tree from the store's apk (bin/repr-haskell ghc take); ghc_pin_fetch downloads it first
 
 . "$root/bin/lib/crops/apk-pin.bash"
@@ -65,10 +66,44 @@ ghc_pin_env() {
 ghc_pin_path() {
   local h
   ghc_pin_env
+  # GHC's cc (CPP, hsc2hs) is the host's, as where the records were made: a caller's pinned gcc (bin/oracle-records' gcc_pin_path,
+  # the main checkout's .tmp/gcc-V/path, whose wrappers' --sysroot names the gcc tree's headers by its paths) taken off PATH
+  PATH=$(printf %s "$PATH" | awk -v RS=: -v ORS= '!/\/\.tmp\/gcc-[0-9][^\/]*\/path\n?$/ {sub(/\n$/, ""); printf "%s%s", s, $0; s = ":"}'); export PATH
   ghc_pin_taken || return 0
   h=$(ghc_pin_home)
   case ":$PATH:" in ":$h/bin:"*) ;; *) PATH=$h/bin:$(printf %s ":$PATH:" | sed "s|:$h/bin:|:|g; s|^:||; s|:\$||") ;; esac
   export PATH
+}
+
+# ghc_pin_ns "$0" "$@": the crop's scripts' answers path-free. GHC writes its libdir's absolute path into what it makes (CPP's line
+# markers, whose files the helper hashes by those paths and whose text it digests as :cpp :output; the interfaces' addDependentFile
+# and hashes; the native inputs' LIBDIR and sysroot), and the records were made at /usr/lib/ghc-V. So when the tree is the oracle
+# (ARBACE_GHC its wrapper), the script re-runs itself in a mount namespace of its own (unshare -m: the mounts are seen by that
+# process tree alone and go with it) where the tree's usr/lib/ghc-V is /usr/lib/ghc-V (bound over the host's when there is one,
+# else the tree's usr/lib over the host's /usr/lib, read-only), PATH's ghc the apk's own usr/bin scripts, unchanged: GHC runs at
+# the recorded paths, reading the tree's bytes. The host's system is untouched. ARBACE_GHC_NS: 1 inside, 0 never (the wrappers'
+# paths, the answers then differing from the records by the libdir: the negative control); without unshare or the right to mount
+# (not root) the script stays on the wrappers, as with 0
+ghc_pin_ns_mount() {
+  local v t; v=$(ghc_pin_version); t=$(ghc_pin_home)/root
+  if [ -d "/usr/lib/ghc-$v" ]; then echo "mount --bind '$t/usr/lib/ghc-$v' '/usr/lib/ghc-$v'"
+  else echo "mount -t overlay overlay -o 'lowerdir=$t/usr/lib:/usr/lib' /usr/lib"; fi
+}
+ghc_pin_ns() {
+  local v t m
+  v=$(ghc_pin_version); t=$(ghc_pin_home)/root
+  case ${ARBACE_GHC_NS:-} in
+    1) ARBACE_GHC=$t/usr/bin/ghc
+       PATH=$t/usr/bin:$(printf %s ":$PATH:" | sed "s|:$(ghc_pin_home)/bin:|:|g; s|:$t/usr/bin:|:|g; s|^:||; s|:\$||")
+       export ARBACE_GHC PATH; return 0 ;;
+    0) return 0 ;;
+  esac
+  ghc_pin_taken && [ "${ARBACE_GHC:-}" = "$(ghc_pin_home)/bin/ghc" ] || return 0
+  command -v unshare > /dev/null || return 0
+  m=$(ghc_pin_ns_mount)
+  unshare -m sh -c "$m && [ \"\$(/usr/lib/ghc-$v/bin/ghc-$v -B/usr/lib/ghc-$v/lib --print-libdir)\" = /usr/lib/ghc-$v/lib ]" \
+    > "$TMPDIR/ghc-pin.err" 2>&1 || return 0
+  ARBACE_GHC_NS=1 exec unshare -m sh -c "$m && exec \"\$0\" \"\$@\"" "$@"
 }
 
 ghc_pin_have() { [ -n "${ARBACE_GHC:-}" ] || ghc_pin_env; [ "$ARBACE_GHC" != "$ghc_pin_absent" ]; }

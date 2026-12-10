@@ -281,7 +281,7 @@ Prior art:
     `tools/hsdump/GHC_VERSION`; since the user's ruling of 2026-12-10 at its pin, never installed: `tools/hsdump/ghc-apks.sha256`'s
     apk extracted into the main checkout's `.tmp/ghc-9.14.1/root`, the apk's own wrappers re-rooted into `.tmp/ghc-9.14.1/bin`
     (`bin/repr-haskell ghc fetch|take|which`, `bin/lib/repr-haskell/ghc-pin.bash`), first on `bin/repr-haskell`'s and `bin/hsi`'s
-    PATH and named `ARBACE_GHC` for the host `:ghc`, a ghc of another version that host absent; `bin/repr-haskell read`, `print`, `roundtrip` (`--iface`: GHC's
+    PATH and named `ARBACE_GHC` for the host `:ghc`, a ghc of another version that host absent; the two scripts run themselves in a mount namespace where the tree is `/usr/lib/ghc-9.14.1`, the records' paths (`ghc_pin_ns`); `bin/repr-haskell read`, `print`, `roundtrip` (`--iface`: GHC's
     interfaces too; `--text`: mode `:full` printed back to the original text, byte for byte;
     `--layout`: printed by Haskell's layout rule, as a person writes it), `test`; corpus GHC
     9.14.1's boot libraries, `test/haskell/corpus-ghc-9.14.1.edn`; the helper's verbs `cpp`, `errors`, `flags`,
