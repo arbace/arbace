@@ -2,7 +2,8 @@
 
 Status: JS0, 2026-12-10, written ahead of JS1 and kept in step with it as built (JS1, queue 658) (doc/js/JS-SURVEY.md §4, §5; the user's rulings of
 2026-12-10: JSS4 (a) the forms take ESTree's names, JSS5 (a) the parser lives in Go forms and serves read and run-time `eval`,
-JSS7 (a) ES2026 plus what the 2027 draft has at stage 4 at test262's pin). TypeScript (JS2) is not in this text yet.
+JSS7 (a) ES2026 plus what the 2027 draft has at stage 4 at test262's pin). TypeScript (JS2, queue 658): §9, written ahead of JS2's
+grammar and kept in step with it as built.
 
 Words: *JS forms* are data the Clojure reader (`read`) reads; *the front end* is `go/arbace/js` (Go forms: the lexer, the parser,
 the early errors, the dump); *the driver* is `go/arbace/jsi` (`jsi dump`); *repr/js* is `arbace.repr.js` (Arbace: the forms' checks,
@@ -218,3 +219,103 @@ their tests are rejected or read as they fall, and not judged.
   SyntaxError). A control that passes fails the check.
 - **The runs**: the cases split into shards (`--jobs`, default 4), jsi's batch dumps, then each pass a stage-0 process a shard; nothing
   but jsi's front end and repr/js judges: no engine and no other tool at check time.
+
+## 9. TypeScript (JS2)
+
+TypeScript's forms are ECMAScript's (§2) and typescript-estree's additions, by typescript-estree's names (the user's JSS4 (a), 2026-12-10;
+`@typescript-eslint/typescript-estree`'s AST, the names `TSTypeAnnotation` to `TSSatisfiesExpression`). The front end is JS1's, extended
+(JSS5 (a): no second parser): `go/arbace/js` reads TypeScript when its options say so (`Options.TS`), its grammar ported from
+typescript-go's parser (`internal/parser/parser.go` at test/js/corpora.edn's pin), its verdicts typescript-go's parser's: TypeScript's
+own error baselines give them (JSS33 (a)), so the ECMAScript early errors TypeScript reports in its binder or checker, not in its
+parser (§5's declarations', contexts', classes' and most cover grammars'), are not reported in a TypeScript text.
+
+### 9.1 Units and goals
+
+A TypeScript case is one test file of `tests/cases/compiler` or `tests/cases/conformance`, split as TypeScript's harness splits it into
+units at its `// @filename:` lines; each unit is read alone, to a `js/Program` of its own. The options of the harness (`// @target:`,
+`// @module:` and the rest) are a case's and a unit's data, kept beside the forms in the units listing (`test/js/`'s), not in them. A
+unit's goal is its extension's: `.ts`, `.mts`, `.cts` TypeScript (`Options{TS}`), `.d.ts`, `.d.mts`, `.d.cts` a declaration file
+(`Options{TS, DTS}`: an ambient context throughout, read and printed only, never stripped), `.js` and its kin JavaScript as
+TypeScript's parser reads it (its JSDoc-free syntax with the errors `checkJSSyntax` gives, 8xxx); `.json`, `.tsx`, `.jsx` and other
+extensions are out of scope (`.tsx` and `.jsx` parked with JSX, JSS1). Every TypeScript unit is read with the Module goal's lexical
+grammar (no HTML-like comments), as typescript-go's scanner reads it.
+
+### 9.2 The nodes
+
+ECMAScript's nodes take TypeScript's fields as keywords after their own parts, each only when present:
+
+- `:typeAnnotation` (a `TSTypeAnnotation`) on `Identifier`, `RestElement`, `ArrayPattern`, `ObjectPattern`, `AssignmentPattern`'s left,
+  `PropertyDefinition` and its kin, `TSPropertySignature`, `TSIndexSignature`; `:returnType` (a `TSTypeAnnotation`) on the functions
+  (`FunctionDeclaration`, `FunctionExpression`, `ArrowFunctionExpression`, `TSDeclareFunction`, `TSEmptyBodyFunctionExpression`) and the
+  signatures (`TSFunctionType`, `TSConstructorType`, `TSMethodSignature`, `TSCallSignatureDeclaration`, `TSConstructSignatureDeclaration`);
+- `:typeParameters` (a `TSTypeParameterDeclaration`) on functions, classes, interfaces, type aliases and signatures; `:typeArguments`
+  (a `TSTypeParameterInstantiation`) on `CallExpression`, `NewExpression`, `TaggedTemplateExpression`, `TSTypeReference`,
+  `TSTypeQuery`, `TSImportType`, `TSInstantiationExpression`, `TSInterfaceHeritage`, `TSClassImplements`; `:superTypeArguments` and
+  `:implements` (a vector of `TSClassImplements`) on classes; `:extends` (a vector of `TSInterfaceHeritage`) on interfaces;
+- `:decorators` (a vector of `Decorator`); `:accessibility` ("public", "private" or "protected"); the flags `:optional`, `:definite`,
+  `:declare`, `:abstract`, `:readonly`, `:override`, `:static`, `:const`, `:in`, `:out`; `:importKind "type"` and `:exportKind "type"`
+  (`import type`, `export type`, a specifier's `type`); `:modifiers` (a vector of strings): the modifiers as written, when the fields do
+  not say them (a modifier repeated, two accessibilities, `export` or `default` where no export wraps the node), the printer's source
+  over the fields.
+
+TypeScript's nodes, their positional parts in order:
+
+- types: the keywords `(js/TSAnyKeyword)`, `TSUnknownKeyword`, `TSStringKeyword`, `TSNumberKeyword`, `TSBigIntKeyword`,
+  `TSSymbolKeyword`, `TSBooleanKeyword`, `TSUndefinedKeyword`, `TSNeverKeyword`, `TSObjectKeyword`, `TSVoidKeyword`,
+  `TSIntrinsicKeyword`, `(js/TSThisType)`; `(js/TSTypeReference NAME)` (NAME an `Identifier` or `TSQualifiedName`),
+  `(js/TSQualifiedName LEFT RIGHT)`, `(js/TSArrayType T)`, `(js/TSTupleType [T...])`, `(js/TSNamedTupleMember LABEL T)`,
+  `(js/TSOptionalType T)`, `(js/TSRestType T)`, `(js/TSUnionType [T...])`, `(js/TSIntersectionType [T...])`,
+  `(js/TSFunctionType [PARAM...])` and `(js/TSConstructorType [PARAM...])` (`:abstract`), `(js/TSTypeLiteral [MEMBER...])`,
+  `(js/TSMappedType KEY CONSTRAINT NAMETYPE T)` (`:readonly` and `:optional` true, "+" or "-"), `(js/TSConditionalType CHECK EXTENDS
+  TRUE FALSE)`, `(js/TSInferType TYPEPARAM)`, `(js/TSTypeOperator "keyof"|"unique"|"readonly" T)`, `(js/TSIndexedAccessType OBJECT
+  INDEX)`, `(js/TSTypeQuery NAME)`, `(js/TSImportType ARG QUALIFIER)` (`:options`), `(js/TSLiteralType LITERAL)` (a `Literal`, a
+  negative number's `UnaryExpression`, a `TemplateLiteral`), `(js/TSTemplateLiteralType [QUASI...] [T...])`, `(js/TSTypePredicate
+  PARAM ANNOTATION)` (`:asserts`), `(js/TSParenthesizedType T)` (kept: the print is the text's), and TypeScript's JSDoc types, which
+  typescript-go's parser reads in any file: `(js/TSJSDocAllType)`, `(js/TSJSDocNullableType T)`, `(js/TSJSDocNonNullableType T)`
+  (`:postfix`);
+- members: `(js/TSPropertySignature KEY)` (`:value` an initializer, an error TypeScript's checker reports),
+  `(js/TSMethodSignature KIND KEY [PARAM...])` (KIND "method", "get" or "set"), `(js/TSCallSignatureDeclaration [PARAM...])`,
+  `(js/TSConstructSignatureDeclaration [PARAM...])`, `(js/TSIndexSignature [PARAM...])`;
+- parameters: `(js/TSTypeAnnotation T)` (its range from the colon or arrow), `(js/TSTypeParameterDeclaration [P...])`,
+  `(js/TSTypeParameter NAME)` (`:constraint`, `:default`, `:in`, `:out`, `:const`), `(js/TSTypeParameterInstantiation [T...])`,
+  `(js/TSParameterProperty PARAM)` (a constructor's parameter with an accessibility, `readonly` or `override`);
+- expressions: `(js/TSAsExpression E T)`, `(js/TSSatisfiesExpression E T)`, `(js/TSTypeAssertion T E)`, `(js/TSNonNullExpression E)`,
+  `(js/TSInstantiationExpression E)` (`:typeArguments`);
+- declarations: `(js/TSInterfaceDeclaration ID BODY)`, `(js/TSInterfaceBody [MEMBER...])`, `(js/TSInterfaceHeritage E)`,
+  `(js/TSTypeAliasDeclaration ID T)`, `(js/TSEnumDeclaration ID BODY)` (`:const`, `:declare`), `(js/TSEnumBody [MEMBER...])`,
+  `(js/TSEnumMember ID INIT)`, `(js/TSModuleDeclaration KIND ID BODY)` (KIND "module", "namespace" or "global"; ID an `Identifier`, a
+  `Literal` or, for `namespace A.B`, a `TSQualifiedName`; BODY a `(js/TSModuleBlock [STATEMENT...])` or nil), `(js/TSDeclareFunction
+  ID [PARAM...] nil)` (a function without a body: an overload, a declaration), `(js/TSImportEqualsDeclaration ID REFERENCE)`
+  (`:isExport`, `:importKind`), `(js/TSExternalModuleReference STRING)`, `(js/TSExportAssignment E)`,
+  `(js/TSNamespaceExportDeclaration ID)`;
+- classes: `(js/Decorator E)`, `(js/AccessorProperty KEY VALUE)`, `(js/TSAbstractPropertyDefinition KEY VALUE)`,
+  `(js/TSAbstractAccessorProperty KEY VALUE)`, `(js/TSAbstractMethodDefinition KIND KEY VALUE)`, `(js/TSEmptyBodyFunctionExpression
+  nil [PARAM...] nil)` (a method's value without a body).
+
+A declaration after `export` (and `export default`) is an `ExportNamedDeclaration` (`ExportDefaultDeclaration`) holding it, both from
+the statement's start, typescript-estree's shape; `export import A = B` is a `TSImportEqualsDeclaration` with `:isExport`.
+
+### 9.3 Modes and the layer
+
+Mode `:full` keeps the text as §4 says, the layer's tokens typescript-go's: in a type a `>` is a token of its own (`A<B<C>>` has two
+`>`, where an expression has `>>`), as typescript-go's scanner rescans it. Mode `:lines` reads back to equal forms. A declaration file
+reads and prints like any unit.
+
+### 9.4 Errors
+
+A rejected unit is `(js/error SyntaxError "message" :pos [START END] :code N)`: N the TypeScript diagnostic code (`1005` for "'X'
+expected.", `1109` "Expression expected.", `1128` "Declaration or statement expected." and the rest), its message typescript-go's text
+with its arguments filled in. The codes the front end may give are those typescript-go's parser and scanner raise
+(`test/js/ts-parser-codes.edn`: each code with its message and where it is raised). A unit is judged by its case's baseline
+(`tests/baselines/reference/CASE.errors.txt` and its variants): rejected when the baseline holds an error of a parser code on that unit,
+read otherwise; the code is checked, the line and column where typescript-go's parser stops at the first error.
+
+### 9.5 Stripping
+
+`arbace.repr.js.strip` (and its Go twin in `go/arbace/js`) turns a TypeScript Program's forms into JavaScript's, as Bun (esbuild) does
+(JSS6 (a)): types, type-only imports and exports, interfaces, type aliases, `declare`d declarations, overloads, `abstract` members,
+non-null assertions, `as`, `satisfies` and type assertions removed; enums (numeric with their reverse mapping, string, `const enum` as
+esbuild under isolatedModules), namespaces with values, parameter properties and legacy decorators lowered; class fields with
+useDefineForClassFields' define semantics. The two strippers give equal forms on every TypeScript unit, and the stripped forms print as
+JavaScript JS1's reader reads back to the same forms.
+
