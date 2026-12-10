@@ -58,7 +58,25 @@
         f (walk form)]
     (if @done f (apply list (assoc (vec form) 1 (update (second form) :this str "$Mutant"))))))
 
-(defn control [list-file out-file]
+(load-file (str (System/getProperty "user.dir") "/test/jvm/controls.ae"))
+
+(defn- listed-run
+  "test/jvm/controls-symbolic.edn's kinds (jvm.controls): :other-bytes the subject's symbolic forms assembled against the reference's
+  bytes, :other-code its code view against the reference's, :mutated its forms with one reference changed assembled against its own
+  bytes, :mutated-code their code view against its own (these must differ); :itself its forms assembled against its own bytes (must be
+  the same)."
+  [c src ref]
+  (let [b (jvm.sources/source-bytes src) s (jvm/symbolic (full/decode b))
+        s2 (when ref (jvm/symbolic (full/decode (jvm.sources/source-bytes ref))))
+        code (fn [what x y] (if (= (sym/code-view x) (sym/code-view y)) ["pass" (str what ": the same")] ["fail" (str what ": not the same")]))]
+    (case (:kind c)
+      :other-bytes (jvm.controls/bytes-result "another file's bytes" (jvm/assemble s) (jvm.sources/source-bytes ref))
+      :other-code (code "another file's code" s s2)
+      :mutated (jvm.controls/bytes-result "one reference changed" (try (jvm/assemble (mutate s)) (catch Exception _ (byte-array 0))) b)
+      :mutated-code (code "one reference changed, its code" (mutate s) s)
+      :itself (jvm.controls/bytes-result "its own bytes" (jvm/assemble s) b))))
+
+(defn control [list-file out-file & [all-list]]
   (let [rs (vec (rows list-file))]
     (with-open [w (arbace.java.io/writer out-file)]
       (doseq [[[nm src] [nm2 src2]] (map vector rs (concat (rest rs) (take 1 rs)))]
@@ -70,7 +88,10 @@
           (.write w (str nm " against " nm2 "\t" (if (same? (jvm/assemble s) b2) "pass" "fail") "\tanother file's bytes\n"))
           (.write w (str nm " code against " nm2 "\t" (if (= (sym/code-view s) (sym/code-view s2)) "pass" "fail") "\tanother file's code\n"))
           (.write w (str nm " mutated\t" (if (same? mb b) "pass" "fail") "\tone reference changed, its bytes\n"))
-          (.write w (str nm " mutated code\t" (if (= (sym/code-view m) (sym/code-view s)) "pass" "fail") "\tone reference changed, its code\n")))))))
+          (.write w (str nm " mutated code\t" (if (= (sym/code-view m) (sym/code-view s)) "pass" "fail") "\tone reference changed, its code\n"))))
+      ;; the listed controls (test/jvm/controls-symbolic.edn) whose subject this run holds: ALL-LIST, the run's every file
+      (when all-list
+        (doseq [row (jvm.controls/run-listed "test/jvm/controls-symbolic.edn" all-list listed-run)] (.write w (str row "\n")))))))
 
-(let [[a b c] *command-line-args*]
-  (if (= a "control") (control b c) (check a b)))
+(let [[a b c d] *command-line-args*]
+  (if (= a "control") (control b c d) (check a b)))

@@ -22,6 +22,8 @@
 (ns jvm.eval
   (:require [arbace.string :as str]))
 
+(load-file (str (System/getProperty "user.dir") "/test/jvm/controls.ae"))
+
 (def records-file "test/jvm/check-eval.edn")
 (def classes-file "test/jvm/divergences-eval.edn")
 
@@ -123,6 +125,32 @@
       (fail "control passed:" id "(a test's run judged against another test's verdict passes: the judge passes what differs)"))
     (when (seq java-ctl)
       (println "jvmi eval: java's and frozen's negative controls:" (count java-ctl) "," (count (remove #(= "pass" (second %)) java-ctl)) "failing as they must"))
+    ;; the listed controls (DECISION 639-2 (a), queue 640): test/jvm/controls-eval.edn's, each a family's control as data with its
+    ;; line (a count's line by its pattern: the cases a run holds vary with its corpora and rotation)
+    (let [javas (filter #(re-matches #"c\d{5}" (first %)) ctl)
+          vs (vec (distinct (map second fmt)))
+          other (fn [v] (first (remove #{v} (concat (drop (inc (.indexOf ^java.util.List vs v)) vs) vs))))
+          judged (for [[_ v] fmt :let [o (other v)] :when o] (= v o))
+          lrows (for [c (jvm.controls/read-list "test/jvm/controls-eval.edn")
+                      :let [row (case (:kind c)
+                                  :row (when-let [[_ _ r why] (first (filter #(= (:row c) (first %)) ctl))] [r why])
+                                  :java-controls (when (seq javas)
+                                                   [(if (some #(= "pass" (nth % 2)) javas) "pass" "fail")
+                                                    (str (count (remove #(= "pass" (nth % 2)) javas)) " of " (count javas)
+                                                         " java controls failing (" (:file c) "'s subjects judged against another test's verdict)")])
+                                  :format-swap (when (seq judged)
+                                                 [(if (some true? judged) "pass" "fail")
+                                                  (str (count judged) " passing cases' verdicts against another class's, "
+                                                       (count (filter true? judged)) " the same")])
+                                  :bytecode-next (when (seq mut)
+                                                   (let [seen (map first mut) next-w (rest (concat (map second mut) [(second (first mut))]))
+                                                         differ (count (remove true? (map = seen next-w)))]
+                                                     [(if (zero? differ) "pass" "fail")
+                                                      (str (count mut) " mutants' verdicts against the next mutant's HotSpot verdict, " differ " differing")]))
+                                  nil)]
+                      :when row]
+                  [(str (:id c)) (first row) (second row)])]
+      (doseq [m (:failures (jvm.controls/judge-listed "test/jvm/controls-eval.edn" lrows "jvmi eval"))] (fail m)))
     ;; format: each passing case's verdict judged against the stated verdict of the next class whose verdict is another
     (when (seq fmt)
       (let [vs (vec (distinct (map second fmt)))

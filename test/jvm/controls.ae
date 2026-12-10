@@ -1,0 +1,70 @@
+;; The JVM .class crop's listed controls (DECISION 639-2 (a), queue 640; doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV9's light
+;; part"): test/jvm/controls-{read,symbolic,checks,eval}.edn, as MLIR's (test/mlir/controls-*.edn), each a vector of controls
+;;   {:id ID :kind KIND :subject NAME [:reference NAME] [:expect "RESULT<tab>REASON" | :expect-match "REGEXP"] ...}
+;; the case and the line its judge must give it. An id _control/... is a negative control: the check's own judge must fail it, with
+;; the line :expect (or one :expect-match finds, where the line varies from run to run). An id _check/... is a positive control: the
+;; same judge must pass it with its line, which shows the comparison can succeed, so that the negatives' failures are the judge's.
+;; The verdicts differ: a negative "fails as it must", a positive "passes as it must"; a control whose subject (or reference) the run
+;; does not hold is left, and counted. The scripts run them (run-listed, rows ID<tab>RESULT<tab>REASON) beside the controls each run
+;; makes of its own lists; the judges judge them (judge-listed). Loaded with load-file by test/jvm's scripts and judges.
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.controls
+  (:require [arbace.string :as str]))
+
+(defn read-list [f] (if (.exists (java.io.File. ^String f)) (read-string (slurp f)) []))
+
+(defn negative? [c] (str/starts-with? (str (:id c)) "_control/"))
+
+(defn listed? [^String id] (or (str/starts-with? id "_control/") (str/starts-with? id "_check/")))
+
+(defn first-difference
+  "The first byte where A and B differ (the shorter's length when one is the other's prefix), nil when they are equal."
+  [^bytes a ^bytes b]
+  (let [n (min (alength a) (alength b))]
+    (or (first (filter #(not= (aget a %) (aget b %)) (range n)))
+        (when (not= (alength a) (alength b)) n))))
+
+(defn bytes-result
+  "[RESULT REASON] of a comparison of PRINTED with REFERENCE: pass when equal; else fail, with both lengths and the first
+  difference (WHAT names the comparison)."
+  [what ^bytes printed ^bytes reference]
+  (if-let [i (first-difference printed reference)]
+    ["fail" (str what ": " (alength printed) " bytes against " (alength reference) ", first difference at byte " i)]
+    ["pass" (str what ": the same " (alength printed) " bytes")]))
+
+(defn run-listed
+  "The rows ID<tab>RESULT<tab>REASON of the controls of F whose :subject and :reference are names of LIST-FILE (NAME<tab>SOURCE a
+  line), each run by (RUN CONTROL SUBJECT-SOURCE REFERENCE-SOURCE), which gives [RESULT REASON]."
+  [f list-file run]
+  (let [names (into {} (for [l (str/split-lines (slurp list-file)) :when (seq l) :let [[n s] (str/split l #"\t")]] [n s]))]
+    (for [c (read-list f)
+          :let [s (names (:subject c)) r (some-> (:reference c) names)]
+          :when (and s (or (nil? (:reference c)) r))]
+      (let [[res why] (try (run c s r) (catch Throwable e ["crash" (str (.getName (class e)) ": " (.getMessage e))]))]
+        (str (:id c) "\t" res "\t" (str/replace (str why) #"[\t\n]" " "))))))
+
+(defn judge-listed
+  "The controls of F judged against ROWS ([ID RESULT REASON ...] each, the run's): a negative must have failed with its listed line,
+  a positive passed with its line (KEEP?, when given, selects the controls of the list this judge judges). Prints the summary under
+  PREFIX; returns {:failures [MESSAGE ...] :ran N}."
+  ([f rows prefix] (judge-listed f rows prefix (constantly true)))
+  ([f rows prefix keep?]
+  (let [by (into {} (for [[id :as r] rows] [id r]))
+        line-ok? (fn [c line] (if-let [m (:expect-match c)] (boolean (re-find (re-pattern m) line)) (= line (:expect c))))
+        res (for [c (filter keep? (read-list f)) :let [[_ r why :as row] (by (str (:id c))) line (str r "\t" why)]]
+              (cond
+                (nil? row) [:left]
+                (negative? c) (cond (= r "pass") [:wrong (str "negative control passed (its judge cannot fail): " (:id c) " " (pr-str line))]
+                                    (not (line-ok? c line)) [:wrong (str "negative control " (:id c) " failed with another line than its list's: "
+                                                                         (pr-str line) ", listed " (pr-str (or (:expect c) (:expect-match c))))]
+                                    :else [:negative])
+                :else (cond (not= r "pass") [:wrong (str "positive control " (:id c) " did not pass: " (pr-str line))]
+                            (not (line-ok? c line)) [:wrong (str "positive control " (:id c) " passed with another line than its list's: "
+                                                                 (pr-str line) ", listed " (pr-str (or (:expect c) (:expect-match c))))]
+                            :else [:positive])))
+        n (frequencies (map first res))]
+    (println (format "%s: listed controls (%s): %d negative failing as they must, %d positive passing as they must, %d left (not in this run)%s"
+                     prefix f (n :negative 0) (n :positive 0) (n :left 0)
+                     (if (pos? (n :wrong 0)) (str ", " (n :wrong) " WRONG") "")))
+    {:failures (vec (keep second (filter #(= :wrong (first %)) res)))
+     :ran (+ (n :negative 0) (n :positive 0) (n :wrong 0))})))

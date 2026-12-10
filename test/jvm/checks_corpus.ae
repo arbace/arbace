@@ -17,6 +17,8 @@
             [arbace.string :as str]
             [arbace.java.io]))
 
+(load-file (str (System/getProperty "user.dir") "/test/jvm/controls.ae"))
+
 (def ^:private zips (atom {}))
 
 (defn- source-bytes
@@ -55,6 +57,22 @@
         (fail "unclassed non-pass:" (pr-str np)))
       (when (and (not record?) (not= e (rec k)))
         (fail (name k) "is not the record's:" (pr-str (dissoc e :non-pass)) "recorded" (pr-str (some-> (rec k) (dissoc :non-pass))))))
+    ;; the listed controls (DECISION 639-2 (a), queue 640; report 639's F8): test/jvm/controls-checks.edn's :corpus-against-verdict and
+    ;; :corpus-as-stated, a corpus file's verdict judged against a verdict stated for it, as this judge judges a file (ok, or a module
+    ;; descriptor's NoClassDefFoundError): against another verdict it must fail, against its own pass
+    (let [by-name (into {} (for [r rows] [(first r) r]))
+          ls (for [x (jvm.controls/read-list "test/jvm/controls-checks.edn")
+                   :when (#{:corpus-against-verdict :corpus-as-stated} (:kind x))
+                   :let [[nm v ch] (by-name (:subject x))] :when nm]
+               [(:id x) (if (= v (:stated x)) "pass" "fail") (str nm ": " v " " ch ", stated " (:stated x))])
+          {:keys [failures ran]} (jvm.controls/judge-listed "test/jvm/controls-checks.edn" ls "repr-jvm checks --corpora"
+                                                            #(#{:corpus-against-verdict :corpus-as-stated} (:kind %)))]
+      (doseq [m failures] (fail m))
+      ;; a listed subject of a corpus this run holds must have run
+      (doseq [x (jvm.controls/read-list "test/jvm/controls-checks.edn")
+              :when (and (#{:corpus-against-verdict :corpus-as-stated} (:kind x))
+                         (some #{(first (str/split (:subject x) #"/"))} (map name ids)) (nil? (by-name (:subject x))))]
+        (fail "a listed control's subject is not in its corpus's run:" (:id x) (:subject x))))
     (when record?
       (spit records (str ";; repr/jvm's format checks over the corpora (bin/repr-jvm checks --corpora; test/jvm/checks_corpus.ae): per corpus of\n"
                          ";; test/jvm/corpora.edn, its class files checked at :link, those well-formed, its module descriptors (verdict\n"
