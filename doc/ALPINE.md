@@ -22,9 +22,9 @@ apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat biso
   dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev \
   gcc-cross-embedded gdb ghc github-cli grep grub-efi htop hyperfine icu-data-en ifupdown-ng \
   libssh2 linux-virt lld23 llvm23 llvm23-test-utils mkinitfs mosh mount newlib nodejs nvme-cli \
-  ocaml5-compiler-libs openssh openssh-client-default openssh-server-pam perf pigz procps py3-pip \
-  qemu-aarch64 qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep \
-  util-linux-misc vim wabt wasmtime wget zip
+  openssh openssh-client-default openssh-server-pam perf pigz procps py3-pip qemu-aarch64 \
+  qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep util-linux-misc vim \
+  wabt wasmtime wget zip
 ```
 
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
@@ -128,7 +128,7 @@ scripts and has not yet been tried on a fresh host.
 | Bootstrapping TamaGo's Go from source | none installed since 2026-12-10: TamaGo's own Go bootstraps a rebuild (`GOROOT_BOOTSTRAP=/root/tamago-go`); Alpine's `go` was used for nothing else |
 | repr/haskell's helper `tools/hsdump` and its checks (`bin/repr-haskell`, since 2026-10-17): GHC's parser through its `ghc` library, CPP through GHC's driver; the interface level (`roundtrip --iface`, since R2): `ghc --make`, `ghc --show-iface`, `hsc2hs`; R6 (2026-10-18): `hsc2hs` run by the helper, GHC's `unlit` through its driver | `ghc` (9.14.1, pinned by `tools/hsdump/GHC_VERSION` and checked; named by itself since 2026-12-10, `cabal` removed; the oracle tier's alone; its CPP and `hsc2hs` run `cc` from `gcc`, a dependency of `ghc`; `hsc2hs` and `unlit` ship in `ghc`) |
 | repr/rust's helper `tools/rsdump` and its checks (`bin/repr-rust`, since 2026-10-17): rustc's parser through its `rustc_private` crates (the helper is built against `rustc-dev`'s metadata and links the host's `librustc_driver`), std's sources as the corpus | none installed since 2026-12-10: Alpine's rust 1.99.1-r0 with its cargo, pinned by `tools/rsdump/RUSTC_VERSION` and `tools/rsdump/rustc-apks.sha256`, extracted into `.tmp/rust-1.99.1/root` (`bin/lib/repr-rust/rustc-pin.bash`, RIND11 (a)), with the host's `libssh2` (its cargo's) and the other libraries it links; `rustc-dev` and `rust-src` of the same build are fetched by `apk fetch` into `.tmp/repr-rust/apks/`, pinned by `tools/rsdump/apks.sha256`, and only extracted there, never installed; the behaviour level (RR5, 2026-10-18) links the UI suite's programs with `cc` from `gcc` (a dependency of `rust`), builds compiletest's C helper `rust_test_helpers.c` with it, and builds std by `cargo`'s `-Zbuild-std` (offline, `rust-src`'s vendored crates); `rustc-1.99.1-src.tar.xz` is downloaded into `.tmp/repr-rust/src/`, pinned by its SHA-256 in `test/rust/corpus-rustc-1.99.1-ui.edn` |
-| repr/ocaml's helper `tools/ocdump` and its checks (`bin/repr-ocaml`, O1, 2026-10-30): OCaml's own parser, typer and Lambda through `compiler-libs` (`ocamlopt -I +compiler-libs ocamlcommon.cmxa`; no ocamlfind, no dune, no opam) | none installed once the user removes it (`apk del ocaml5-compiler-libs ocaml5`, 2026-12-10; the lines below name it until then): `ocaml5`, `ocaml5-runtime` and `ocaml5-compiler-libs` 5.5.0-r0 (installed by the user 2026-10-30; Alpine's edge moved to 5.5.2 on 2026-11-27), pinned with the compiler by `tools/ocdump/OCAML_VERSION`, `test/ocaml/corpora.edn`'s `:host` and `tools/ocdump/ocaml-apks.sha256`, extracted into `.tmp/ocaml-5.5.0/root` with wrappers setting `OCAMLLIB` (`bin/lib/repr-ocaml/ocaml-pin.bash`, `bin/repr-ocaml ocaml fetch|take|which`; checked by `bin/repr-ocaml corpus check`); the corpus, OCaml's release tarball `ocaml-5.5.0.tar.xz`, is downloaded into `.tmp/repr-ocaml/src/` and pinned by its SHA-256 |
+| repr/ocaml's helper `tools/ocdump` and its checks (`bin/repr-ocaml`, O1, 2026-10-30): OCaml's own parser, typer and Lambda through `compiler-libs` (`ocamlopt -I +compiler-libs ocamlcommon.cmxa`; no ocamlfind, no dune, no opam) | none installed since 2026-12-10 (`apk del ocaml5-compiler-libs ocaml5`, the user, on both hosts): `ocaml5`, `ocaml5-runtime` and `ocaml5-compiler-libs` 5.5.0-r0 (installed by the user 2026-10-30; Alpine's edge moved to 5.5.2 on 2026-11-27), pinned with the compiler by `tools/ocdump/OCAML_VERSION`, `test/ocaml/corpora.edn`'s `:host` and `tools/ocdump/ocaml-apks.sha256`, extracted into `.tmp/ocaml-5.5.0/root` with wrappers setting `OCAMLLIB` (`bin/lib/repr-ocaml/ocaml-pin.bash`, `bin/repr-ocaml ocaml fetch|take|which`; checked by `bin/repr-ocaml corpus check`); the corpus, OCaml's release tarball `ocaml-5.5.0.tar.xz`, is downloaded into `.tmp/repr-ocaml/src/` and pinned by its SHA-256 |
 
 Since 2026-10-16 nothing Arbace builds needs a C toolchain: go-whim's tests and their C guests
 (which needed `clang` and a linker), jrt's `--race` and `bin/j2g-race` (Go's race detector needs
@@ -159,7 +159,7 @@ bootstraps its own rebuild (the table above).
 The crops' checks, until their branches merge, add:
 
 ```sh
-apk add clang ocaml5-compiler-libs chez-scheme chibi-scheme
+apk add clang chez-scheme chibi-scheme
 ```
 
 Two oracles are not the installed packages since queue 637 (the user's (b) on report 635, 2026-12-10: Alpine's edge moved to
@@ -171,9 +171,9 @@ files edge drops, each by its SHA-256) and extracted, never installed, into `.tm
 as the pinned rustc is into `.tmp/rust-1.99.1/root`. The trees use the host's other libraries (Python's extension modules: OpenSSL,
 SQLite, libffi, expat and the rest; Chez: liblz4, ncursesw, zlib), so `python3` and `chez-scheme` stay in the lines above for their
 dependencies and the scripts' helpers, at any version.
-OCaml's tree needs only the host's `gcc` and `as` (`ocamlopt` links through them); no OCaml package stays installed once the user has run
-`apk del ocaml5-compiler-libs ocaml5` (which takes `ocaml5-runtime` with it, its only dependent, 5.5.2-r0 on this host), and the two lines naming
-`ocaml5-compiler-libs` here and the Mac VM's line lose that name then.
+OCaml's tree needs only the host's `gcc` and `as` (`ocamlopt` links through them); no OCaml package is installed since the user ran
+`apk del ocaml5-compiler-libs ocaml5` on both hosts (2026-12-10; `ocaml5-runtime` went with them, 5.5.2-r0), and `apk add patch` (GNU patch,
+`bin/javad`'s, implied by alpine-sdk, named so it stays): this host's line holds 73 (world 98 entries, the 632 installed), the Mac VM's 66.
 
 The LLVM IR crop (doc/llvm/LLVM-CROP-SURVEY.md, after the tag) adds LLVM's own tools at clang's version, `llvm-as`,
 `opt -verify`, `llvm-dis`, `lli` and `FileCheck` (installed by the user 2026-11-03, 23.1.4). They live in
@@ -202,18 +202,18 @@ architectures.
 
 The user's arm64 VM on the Mac (Arbace864, the second host's session; aarch64, the same edge repositories and
 apk-tools 3.0.11) keeps the same packages as this host but for what the two virtualizations and the two architectures make
-different (the user, 2026-12-10: "keep the divergence minimal"). Its line, `bin/alpine-env world` there (67 names; `check`: world 88
-entries, the closure with `install_if` the 499 installed; after the same day's removal, above, made there too):
+different (the user, 2026-12-10: "keep the divergence minimal"). Its line, `bin/alpine-env world` there (66 names; `check`: world 87
+entries, the closure with `install_if` the 496 installed; after the same day's removal, above, made there too):
 
 ```sh
 apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison chez-scheme chibi-scheme chrony clang \
   coreutils cpio cups-dev curl diffutils doas e2fsprogs elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev \
   gcc-cross-embedded gdb ghc github-cli grep grub-efi htop hyperfine icu-data-en ifupdown-ng libssh2 linux-virt=7.3.8-r0 lld23 \
-  llvm23 llvm23-test-utils mkinitfs mosh newlib nodejs ocaml5-compiler-libs openssh openssh-client-default perf pigz procps \
-  py3-pip rlwrap rsync sed shadow strace tmux tree tzdata ugrep util-linux-misc vim wabt wasmtime wget zip
+  llvm23 llvm23-test-utils mkinitfs mosh newlib nodejs openssh openssh-client-default perf pigz procps py3-pip rlwrap rsync \
+  sed shadow strace tmux tree tzdata ugrep util-linux-misc vim wabt wasmtime wget zip
 ```
 
-63 names are the two lines'. The differences, each accepted:
+62 names are the two lines'. The differences, each accepted:
 
 - this host's alone (11): its cloud provisioning, `cloud-init` (with its 30 datasources and 17 Python libraries), `dhcpcd`,
   `dosfstools`, `e2fsprogs-extra`, `mount`, `nvme-cli`, `openssh-server-pam` and `qemu-guest-agent`, which the Mac's VM, booted
