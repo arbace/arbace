@@ -466,3 +466,62 @@ The user (asked by the host, 2026-12-09: "Create it now"): the current seed publ
 arbace/arbace, target 8334716aa (the re-seed's commit, 2026-11-30), asset `arbace-seed-go.tar.xz` (46,786,924 bytes,
 https://github.com/arbace/arbace/releases/tag/seed-c8aea390); `bin/seed --published` on gg12-1209: the mirror holds it, the arbace/arbace
 URL answers (the arbace-2026 URL answers after the rename), "can be fetched"; the asset downloaded again: SHA-256 c8aea390..., the pin's.
+
+## 2026-12-09: RF14a, the Rust front compiled (opt-in): built, validated equal, timed
+
+RF14a is the first step of doc/rust/FRONTEND-SURVEY.md's RF14 ("the front end compiled"), on the branch `rf14a-compiled-front`
+(from `mac/rust-threads-1207` 1967be4e8; design and log in its `RF14A-NOTES.md`). The perf of 2026-12-08 put 81% of the
+evaluated front's samples under the evaluator's frames: the front's namespaces (arbace/rust, arbace/repr/rust{.ae,/}, 57 files)
+are `arbace_crop_paths`', which no executable embeds, so stage 0 evaluates them.
+
+- The design (2026-12-08, e6ff8a5b1): the front is a user's program of `bin/arbace-go --build-program` (REAP7).
+  - `bin/lib/repr-rust/compiled.bash` writes the program directory: `src/` a copy of the front, the entry `rfexe.main` whose
+    `-main` is `arbace.main/main`, so the executable takes `-m`, `-e` and scripts as the arbace executable does.
+  - `bin/rust-front exe-build` builds it, kept by the key of the front's sources in the main checkout's `.tmp/rust-front-exe/`.
+  - `RF_EXE=compiled` makes `arbace_tool`'s host the compiled front for every Arbace process of `bin/rust-front`, refused when its
+    key is not the checkout's. Unset, the default is unchanged.
+  - Rejected: `bin/arbace-go --build-java`'s pattern (javac's tool: `--embed`), specific to repr/java and needing keyed edits.
+- c2j's survey over the front's 56 units (9f3cb9ede): 55 compiled, 1 refused. `arbace/rust/front/build.ae`'s
+  `capture-mutability` recurred a primitive boolean loop local with a boxed `true`; the local is now a boxed Boolean of the same
+  value.
+- Main merged into the branch (695383568, bb3b4b54e). Its `gate_key` is be3d7933e0b62a1d2e18, and `arbace_aot_key` d2b9e199d930
+  and `arbace_runtime_key` 1f8fd557855f equal the gate's build `.tmp/gate-exe/be3d7933e0b62a1d2e18/amd64`. program_base took that
+  build as the base, so no base build was needed (about 5.5 hours saved).
+- The build (09:02-10:06 UTC, `HEAVY_MEM_GIB=24 bin/heavy-lock bin/rust-front exe-build`, ARBACE_HOST_EXE unset):
+  - 1 h 4 m 20 s wall, 86,340 s user CPU, peak RSS 25.7 GiB: c2j 195 s (56 sources, 12,641 classes, 0 failed), j2g 2,180 s,
+    Go's build 428 s;
+  - the executable `.tmp/rust-front-exe/3036f334cec8a2456c7297be/rust-front`, 1.52 GB.
+- The validation: `rsi-build --native-lib` of panics, intrinsics and unwind in the record configuration (rust-threads-1207's
+  `.tmp/p1/measure.sh` with the kit's copies; RF11_GOMEMLIMIT 16GiB, GOGC 200, RF11_PROCS 12), evaluated on stage 0 and then
+  compiled.
+  - Every file of the work directories is equal byte for byte: the IR, the record, build-run.log, the captures, std-iface.edn and
+    std-names.edn.
+  - The only differences are by design: the line naming the compiled executable, and the probe state's name, whose key holds the
+    setting RF_EXE. The kept states are equal with the key replaced.
+  - Wall times, evaluated against compiled: panics 418/178 s, intrinsics 1,535/1,008 s, unwind 358/207 s.
+  - The kit's `core/modules.txt`, copied from rust-threads-1207, named that worktree's paths. When its key moved (mono.ae changed
+    through the merges), core-attrs.edn was regenerated as `{}`.
+  - Both files were made afresh, evaluated (2,000 s) and compiled (589 s). They are equal, with 10,598 functions' attributes, the
+    same bytes as the kit's original.
+  - No fix was needed.
+- The timing (14:15-16:35 UTC, `HEAVY_MEM_GIB=40`; RF11_GOMEMLIMIT 40960MiB, GOGC 200, RF11_PROCS 8): threads' whole front,
+  compiled.
+  - 2 h 19 m 22 s wall, 16,234 s CPU, peak RSS 33.8 GiB, exit 0.
+  - `own ... core's bodies from the pack 0, built natively 3258`.
+  - `threads.ours.ll` sha256 163e8572..., byte for byte the Mac's evaluated run of queue 632b (2026-12-08, at the callonce fix
+    c084e662a).
+  - That run's figures: 2 h 11 m 33 s, 17,631 s user CPU, 40.6 GB (632's at N 13: 1 h 53 m, 18,065 s, 40.8 GB).
+  - So against 632b: wall +6%, CPU -8%, peak -17%, across two machines (the Mac VM's 8 cores, this host's EPYC 7763).
+- The profile of a compiled panics run explains it (`perf record -F 99`, the stripped executable's functions resolved from its
+  pclntab by `go tool addr2line`):
+  - the evaluator's frames are at 0%;
+  - Go's runtime is at 42.9%, the GC's mark and scan at 23.1%;
+  - arbace/lang is at 16.3%, arbace/jrt at 13.0%;
+  - the front's own compiled packages are under 0.1% of self time.
+  - Compiled, the front is bound by the runtime and the collector, which threads' 34 GiB heap weighs more on.
+- Not done: an evaluated rerun of threads on this host. The profile settles what it would ask, and it would hold a 40 GiB slot for
+  hours into the night's gate build, gate and Ghidra re-judge. It is left as an option for a day slot.
+- Next for RF14: the runtime's share (the heap and allocation rate, the reader's EDN parsing, lazy std data).
+  - The branch's changes are all `arbace_crop_paths`' (build.ae, compiled.bash, bin/rust-front) or outside every key
+    (RF14A-NOTES.md), and the default is unchanged.
+  - It is ready to merge into next.
