@@ -73,10 +73,11 @@
 #   bin/javad source standin
 #                       build the stand-in alone; prints its directory
 #   bin/javad source repros [--standin]
-#                       test/jvm/source-repros/: the decompiler's classes of test/jvm/divergences-source.edn reduced to
-#                       small classes, each with a control: compiled by javac on Arbace with the build's code options
-#                       (-g:vars, -XDstringConcat=inline), decompiled, each file byte for byte expected/'s, compiled again
-#                       and judged same code (test/jvm/source.ae check); JAVAD_PATCHES_SKIP=NNNN,... (the stand-in's) builds
+#                       test/jvm/source-repros/: the decompiler's classes of test/jvm/divergences-source.edn and the
+#                       decompiler route's (bin/jvmi aot) reduced to small classes, one a patch, each with a control:
+#                       compiled by javac on Arbace with the build's code options (-g:vars, -XDstringConcat=inline),
+#                       decompiled, each file byte for byte expected/'s, compiled again (a refused file alone, the others
+#                       judged) and judged same code (test/jvm/source.ae check); JAVAD_PATCHES_SKIP=NNNN,... (the stand-in's) builds
 #                       it without those patches: the negative controls, whose repros must fail
 #   bin/javad decompile [--standin] IN OUT [LOG]
 #                       JV7 (bin/jvmi aot): the class files under IN (a class path directory, not a module) decompiled
@@ -648,7 +649,7 @@ source_run() {
      $record ${onlyf:+--only} "${ms[@]}")
 }
 
-# source_repros [--standin]: test/jvm/source-repros/ (the decompiler's classes of test/jvm/divergences-source.edn reduced, each repro
+# source_repros [--standin]: test/jvm/source-repros/ (the decompiler's classes of test/jvm/divergences-source.edn and the route's reduced, each repro
 # with its control): src/'s classes compiled by javac on Arbace (bin/repr-java javac) with the JDK build's code options (-g:vars,
 # -XDstringConcat=inline), decompiled by javad (or the stand-in, JAVAD_STANDIN_HEAP default 2g here) as the source level does, each
 # decompiled file byte for byte expected/'s (the controls' text is the unpatched decompiler's too), compiled again the same way
@@ -670,8 +671,15 @@ source_repros() {
   if [ "$nd" = 0 ]; then echo "ok   text: $(find "$w/dec" -name '*.java' | wc -l) decompiled files byte for byte expected/'s" >&2
   else echo "FAIL text: $nd decompiled files differ from expected/'s ($w/text.diff)" >&2; st=1; fi
   (cd "$w/dec" && find . -name '*.java' | sed "s|^\./|$w/dec/|" | LC_ALL=C sort) > "$w/files1"
-  "$root/bin/repr-java" javac "${opts[@]}" -d "$w/c1" "@$w/files1" > "$w/javac1.log" 2>&1 \
-    || { cat "$w/javac1.log" >&2; echo "FAIL javac refuses the decompiled sources ($w/javac1.log)" >&2; st=1; }
+  # a refused file is compiled alone after the others, so one repro's refusal leaves the rest judged (each repro and its
+  # control a source of its own, independent of the others)
+  if ! "$root/bin/repr-java" javac "${opts[@]}" -d "$w/c1" "@$w/files1" > "$w/javac1.log" 2>&1; then
+    st=1; rm -rf -- "${w:?}/c1"; mkdir -p "$w/c1"
+    while read -r f; do
+      "$root/bin/repr-java" javac "${opts[@]}" -d "$w/c1" "$f" >> "$w/javac1.log" 2>&1 \
+        || echo "FAIL javac refuses ${f#$w/dec/} ($w/javac1.log)" >&2
+    done < "$w/files1"
+  fi
   (cd "$w/c0/classes" && find . -name '*.class' | sed 's|^\./||' | LC_ALL=C sort) | while read -r c; do
     printf '%s\t%s\t%s\t%s\t-\t\n' "$c" "$w/c0/classes/$c" "$w/c0/classes/$c" "$([ -f "$w/c1/$c" ] && echo "$w/c1/$c" || echo -)"
   done > "$w/list"

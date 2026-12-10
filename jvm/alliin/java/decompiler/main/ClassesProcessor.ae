@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/ClassesProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/ClassesProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0005-initializer-lambda-local-class.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.main)
 
@@ -149,7 +149,28 @@
                                                    in
                                                    StructGeneralAttribute/ATTRIBUTE_ENCLOSING_METHOD))]
                                       (if (or (nil? attr) (nil? (.getMethodName attr)))
-                                          (set! (.-type rec) ClassesProcessor$ClassNode$Type/MEMBER)
+                                          (do
+                                            (set!
+                                              (.-type rec)
+                                              ClassesProcessor$ClassNode$Type/MEMBER)
+                                            (let [^String lambda (when-not (or
+                                                                             (nil? attr)
+                                                                             (not
+                                                                               (==
+                                                                                 (.-outerNameIdx
+                                                                                   entry)
+                                                                                 0)))
+                                                                   (.initializerLambda
+                                                                     this
+                                                                     in
+                                                                     (.getClass
+                                                                       (.-context this)
+                                                                       (.getClassName attr))))]
+                                              (when (some? lambda)
+                                                (set!
+                                                  (.-type rec)
+                                                  ClassesProcessor$ClassNode$Type/LOCAL)
+                                                (set! (.-enclosingMethod rec) lambda))))
                                           (set! (.-type rec) ClassesProcessor$ClassNode$Type/LOCAL))))))
                           (let [^String enclClassName (if (not (== (.-outerNameIdx entry) 0))
                                                           (.-enclosingName entry)
@@ -285,6 +306,10 @@
                                           (do
                                             (set! (.-simpleName nestedNode) (.-simpleName rec))
                                             (set! (.-type nestedNode) (.-type rec))
+                                            (when (some? (.-enclosingMethod rec))
+                                              (set!
+                                                (.-enclosingMethod nestedNode)
+                                                (.-enclosingMethod rec)))
                                             (when (identical?
                                                     (.-type nestedNode)
                                                     ClassesProcessor$ClassNode$Type/ANONYMOUS)
@@ -350,6 +375,44 @@
                                                 (.get mapEnclosingClassReferences nestedClass)))
                                             (.add stack nestedClass)))))))))))
                       (Collections/sort (.-nested superNode))))))))))))
+
+  (method ^:private initializerLambda ^String [this ^StructClass local ^StructClass enclosing]
+    (when-not (or (nil? enclosing) (nil? (.-superClass local)))
+      (let [^{:tag (Set String)} created (^:diamond HashSet.)]
+        (.add created (.-qualifiedName local))
+        (let [inner (cast StructInnerClassesAttribute
+                          (.getAttribute enclosing StructGeneralAttribute/ATTRIBUTE_INNER_CLASSES))]
+          (when (some? inner)
+            (for-each [^StructInnerClassesAttribute$Entry entry (.getEntries inner)]
+              (let [^StructClass in (when (and (nil? (.-simpleName entry))
+                                               (some? (.-innerName entry)))
+                                      (.getClass (.-context this) (.-innerName entry)))]
+                (when (and (and (some? in) (some? (.-superClass in)))
+                           (.equals (.-qualifiedName local) (.getString (.-superClass in))))
+                  (.add created (.-qualifiedName in))))))
+          (let [^:mutable ^String found nil
+                pool (.getPool enclosing)]
+            (for-each [^StructMethod mt (.getMethods enclosing)]
+              (let [^:mutable creates false]
+                (try
+                  (.expandData mt enclosing)
+                  (let [seq (.getInstructionSequence mt)]
+                    (when (some? seq)
+                      (for-each [^Instruction instr seq]
+                        (when (and (== (.-opcode instr) 187)
+                                   (.contains created
+                                              (.getString
+                                                (.getPrimitiveConstant pool (.operand instr 0)))))
+                          (set! creates true))))
+                    (.releaseResources mt))
+                  (catch IOException ex (return nil)))
+                (when creates
+                  (let [key (InterpreterUtil/makeUniqueKey (.getName mt) (.getDescriptor mt))]
+                    (when (or (or (some? found) (not (.isSynthetic mt)))
+                              (not (.startsWith (.getName mt) "lambda$")))
+                      (return nil))
+                    (set! found key)))))
+            found)))))
 
   (method ^:private ^:static isAnonymous ^boolean [^StructClass cl ^StructClass enclosingCl]
     (let [interfaces (.getInterfaces cl)]
@@ -688,6 +751,8 @@
     (field ^:private ^String source)
 
     (field ^:private ^String enclosingName)
+
+    (field ^:private ^String enclosingMethod)
 
     (method ^:private ^:static equal ^boolean [^Inner o1 ^Inner o2]
       (and (and (and (identical? (.-type o1) (.-type o2))

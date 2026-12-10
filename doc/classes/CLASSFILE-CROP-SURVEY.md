@@ -1652,3 +1652,29 @@ run on the main host. Every key unmoved (jvm/ and test/jvm/ crop paths; bin/jvmi
 - **The fragment** `test/gate/crops/jvm.edn`'s `jvm-aot` (NO RECORD YET): `bin/jvmi make java --list test/java/essential.txt` then
   `bin/jvmi aot`, `:heavy :inner`, `:needs [javad-build javac-tool]`, the host `:javad` (to declare at the splice), its controls
   `test/jvm/controls-aot.edn`; the row's cells and crops name `bin/jvmi aot`. `gate.crops check` on a scratch splice: 0 problems.
+
+## As built: the decompiler route's three patterns fixed (write-ahead, queue 646, 2026-12-10, branch `jv7-three-1210`)
+
+JV7's three `javac:` rows (t03439, t06065, t06155) are fixed in alliin's sources as patches 0003-0006 of Arbace's series
+(`jvm/alliin/patches/`, queue 644's way; the series `751a9995…` in `jvm/alliin/forms.edn`'s `:patches`, the four changed files' forms
+read again `--no-javac` on stage 0, the unpatched read of the same four byte for byte the committed forms first). Each patch keeps
+alliin's self-decompilation fixpoint (the patched build decompiles to its own sources, 281 of 281, 0 lines of difference).
+- `0003-pre-step-in-operand` (`SimplifyExprentsHelper`): `i3 -= --i1` was printed `i1--; i3 -= i1;` (javac then steps before
+  loading `i3`). `findFirstValidUsage` gave up at any SUB or DIV; it now crosses one when the step's offsets and those of every read
+  of the stepped local are known (`steppedAtUsage` orders them by offset already), and `steppedInPlace` takes an iinc by its
+  instruction when the local's type is not known yet (a loop's phi).
+- `0004-empty-default-switch` (`SwitchStatement.toJava`): `switch (e) { default: break; }` (a lookupswitch with no case) was
+  printed `switch (e) { }`, which javac compiles to the selector's `pop`; a switch with no case statement and a default edge now
+  prints `default:`.
+- `0005-initializer-lambda-local-class` (`ClassesProcessor`): a local class declared in a lambda of a field initializer has an
+  EnclosingMethod without a method (JVMS 4.7.7), was taken for a member class and written as a top-level `Outer$1Local`; it is now
+  the local class of the one synthetic `lambda$` method that creates it or an anonymous class extending it (`initializerLambda`).
+- `0006-local-class-anonymous-super-captures` (`NestedClassProcessor`): a local class created only as `new Local() {}` had its
+  captured variables mapped to the outer instance (`Outer.this.length()`); `resolveAnonymousSuperCalls` maps them through the
+  anonymous class's super call to its creation's variables. t06155 needs 0005 and 0006 together.
+
+Proofs on the VM (the stand-in, the JDK's javac for javac on Arbace, repr/java on stage 0): the three cases routed to their forms,
+14 of 14 classes the same code (`bin/jvmi aot --route-only --standin --only`, 10 s, 0.98 GB); `bin/javad source repros --standin`:
+the six repros and their controls, 27 of 27 classes the same code and the text byte for byte `expected/`, and with each patch
+skipped (`JAVAD_PATCHES_SKIP`) only its own repro failing, the controls' text and code unchanged (`bin/javad source repros` now
+compiles a refused file alone so the others are still judged).

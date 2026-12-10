@@ -1,0 +1,66 @@
+alliin 6b82f937's decompiler, Arbace's patch 0003 (the decompiler route's t03439, queue 646; bin/javad applies the series
+jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+A compound assignment or a subtraction whose right operand pre-steps a local, i3 -= --i1: javac loads i3, steps i1 by iinc,
+then loads i1. inlinePPIAndMMI folds the step i1-- into the next statement's first read of i1, but findFirstValidUsage gave up
+at any SUB or DIV (upstream's guard for not knowing which operand reads first), so the step stayed a statement of its own,
+i1--; i3 -= i1;, which javac compiles with the iinc before i3's load. steppedAtUsage already orders the step and the read by
+their bytecode offsets, and no other read of the consumer may fall between them, so a SUB or DIV is crossed when the step's
+offsets and those of every read of the stepped local in it are known (offsetKnown, readsOrdered); without offsets the guard
+stays. In a loop the stepped local's type is not known yet (a phi), so steppedInPlace, which tells an iinc from a load, add and
+store, also takes a step whose first offset is an iinc instruction (steppedByIinc).
+
+--- a/decompiler/modules/decompiler/SimplifyExprentsHelper.java
++++ b/decompiler/modules/decompiler/SimplifyExprentsHelper.java
+@@ -587,7 +587,7 @@
+                 return false;
+             }
+ 
+-            Pair<Exprent, VarExprent> usage = findFirstValidUsage(var, next);
++            Pair<Exprent, VarExprent> usage = findFirstValidUsage(var, next, offsetKnown(func));
+             if (usage != null && steppedAtUsage(func, next, usage.b)) {
+                 usage.a.replaceExprent(usage.b, func);
+                 return true;
+@@ -633,10 +633,10 @@
+     }
+ 
+     private static boolean steppedInPlace(Exprent step) {
+-        return step instanceof FunctionExprent func && func.getLstOperands().get(0) instanceof VarExprent counter && !counter.isStack() && counter.getVarType().type == CodeType.INT;
++        return step instanceof FunctionExprent func && func.getLstOperands().get(0) instanceof VarExprent counter && !counter.isStack() && (counter.getVarType().type == CodeType.INT || offsetKnown(step) && steppedByIinc(step.bytecode));
+     }
+ 
+-    private static Pair<Exprent, VarExprent> findFirstValidUsage(VarExprent match, Exprent next) {
++    private static Pair<Exprent, VarExprent> findFirstValidUsage(VarExprent match, Exprent next, boolean ordered) {
+         List<Exprent> stack = new ArrayList<>();
+         List<Exprent> parent = new ArrayList<>();
+         stack.add(next);
+@@ -663,7 +663,7 @@
+                     return null;
+                 }
+ 
+-                if (func.getFuncType() == FunctionExprent.FunctionType.SUB || func.getFuncType() == FunctionExprent.FunctionType.DIV) {
++                if ((func.getFuncType() == FunctionExprent.FunctionType.SUB || func.getFuncType() == FunctionExprent.FunctionType.DIV) && (!ordered || !readsOrdered(func, match))) {
+                     return null;
+                 }
+             }
+@@ -680,6 +680,20 @@
+         return null;
+     }
+ 
++    private static boolean offsetKnown(Exprent expr) {
++        return expr.bytecode != null && !expr.bytecode.isEmpty();
++    }
++
++    private static boolean readsOrdered(Exprent expr, VarExprent match) {
++        for (Exprent sub : expr.getAllExprents(true)) {
++            if (sub instanceof VarExprent ve && ve.getIndex() == match.getIndex() && !offsetKnown(ve)) {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
+     private static boolean isPPMM(FunctionExprent func) {
+         return func.getFuncType() == FunctionExprent.FunctionType.PPI || func.getFuncType() == FunctionExprent.FunctionType.MMI || func.getFuncType() == FunctionExprent.FunctionType.IPP || func.getFuncType() == FunctionExprent.FunctionType.IMM;
+     }

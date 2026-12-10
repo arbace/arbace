@@ -1,0 +1,105 @@
+alliin 6b82f937's decompiler, Arbace's patch 0005 (the decompiler route's t06155, queue 646; bin/javad applies the series
+jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+A local class declared in a lambda of a field initializer: javac writes its EnclosingMethod attribute with the class and no
+method (JVMS 4.7.7: an initializer), as it does before lowering the lambda into its synthetic method, and ClassesProcessor
+took a class without an enclosing method for a member class, whose name (Outer$1Local) failed validate-inner-classes-names,
+so it was written as a top-level class of its own and its creations as new Outer$1Local(...), which javac refuses or
+compiles to other code. Such a class (an InnerClasses entry with a name and no outer class) is now the local class of the
+lambda that creates it: initializerLambda takes the enclosing class's one method that creates it, or an anonymous class
+extending it, when that method is a synthetic lambda$ body, and NestedClassProcessor then declares it there as it does a
+local class of a lambda (enclosedByDeeperLambda). A creation in any other method, or in more than one, leaves the class as
+before.
+
+--- a/decompiler/main/ClassesProcessor.java
++++ b/decompiler/main/ClassesProcessor.java
+@@ -150,6 +150,11 @@
+                                     StructEnclosingMethodAttribute attr = in.getAttribute(StructGeneralAttribute.ATTRIBUTE_ENCLOSING_METHOD);
+                                     if (attr == null || attr.getMethodName() == null) {
+                                         rec.type = ClassesProcessor.ClassNode.Type.MEMBER;
++                                        String lambda = attr == null || entry.outerNameIdx != 0 ? null : this.initializerLambda(in, this.context.getClass(attr.getClassName()));
++                                        if (lambda != null) {
++                                            rec.type = ClassesProcessor.ClassNode.Type.LOCAL;
++                                            rec.enclosingMethod = lambda;
++                                        }
+                                     } else {
+                                         rec.type = ClassesProcessor.ClassNode.Type.LOCAL;
+                                     }
+@@ -228,6 +233,10 @@
+                                         } else {
+                                             nestedNode.simpleName = rec.simpleName;
+                                             nestedNode.type = rec.type;
++                                            if (rec.enclosingMethod != null) {
++                                                nestedNode.enclosingMethod = rec.enclosingMethod;
++                                            }
++
+                                             if (nestedNode.type == ClassesProcessor.ClassNode.Type.ANONYMOUS) {
+                                                 nestedNode.enclosingMethod = null;
+                                             }
+@@ -275,6 +284,58 @@
+         }
+     }
+ 
++    private String initializerLambda(StructClass local, StructClass enclosing) {
++        if (enclosing == null || local.superClass == null) {
++            return null;
++        }
++
++        Set<String> created = new HashSet<>();
++        created.add(local.qualifiedName);
++        StructInnerClassesAttribute inner = enclosing.getAttribute(StructGeneralAttribute.ATTRIBUTE_INNER_CLASSES);
++        if (inner != null) {
++            for (StructInnerClassesAttribute.Entry entry : inner.getEntries()) {
++                StructClass in = entry.simpleName == null && entry.innerName != null ? this.context.getClass(entry.innerName) : null;
++                if (in != null && in.superClass != null && local.qualifiedName.equals(in.superClass.getString())) {
++                    created.add(in.qualifiedName);
++                }
++            }
++        }
++
++        String found = null;
++        ConstantPool pool = enclosing.getPool();
++
++        for (StructMethod mt : enclosing.getMethods()) {
++            boolean creates = false;
++
++            try {
++                mt.expandData(enclosing);
++                FullInstructionSequence seq = mt.getInstructionSequence();
++                if (seq != null) {
++                    for (Instruction instr : seq) {
++                        if (instr.opcode == 187 && created.contains(pool.getPrimitiveConstant(instr.operand(0)).getString())) {
++                            creates = true;
++                        }
++                    }
++                }
++
++                mt.releaseResources();
++            } catch (IOException ex) {
++                return null;
++            }
++
++            if (creates) {
++                String key = InterpreterUtil.makeUniqueKey(mt.getName(), mt.getDescriptor());
++                if (found != null || !mt.isSynthetic() || !mt.getName().startsWith("lambda$")) {
++                    return null;
++                }
++
++                found = key;
++            }
++        }
++
++        return found;
++    }
++
+     private static boolean isAnonymous(StructClass cl, StructClass enclosingCl) {
+         int[] interfaces = cl.getInterfaces();
+         if (interfaces.length > 0) {
+@@ -621,6 +682,7 @@
+         private int accessFlags;
+         private String source;
+         private String enclosingName;
++        private String enclosingMethod;
+ 
+         private static boolean equal(ClassesProcessor.Inner o1, ClassesProcessor.Inner o2) {
+             return o1.type == o2.type && o1.accessFlags == o2.accessFlags && InterpreterUtil.equalObjects(o1.simpleName, o2.simpleName) && InterpreterUtil.equalObjects(o1.enclosingName, o2.enclosingName);

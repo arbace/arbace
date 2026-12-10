@@ -1,0 +1,94 @@
+alliin 6b82f937's decompiler, Arbace's patch 0006 (the decompiler route's t06155, queue 646; bin/javad applies the series
+jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+A local class created only through an anonymous class extending it, new Local() {}: computeLocalVarsAndDefinitions maps a
+local class's captured constructor parameters (its val$ fields) to the enclosing method's variables from the creations it
+finds, new Local(...), and found none, so it kept the first captured parameter only and mapped it to the outer instance,
+printing Outer.this.length() for s0.length(). resolveAnonymousSuperCalls takes, for each anonymous class whose superclass is a
+local class without a creation of its own, the anonymous constructor's super call: each captured argument is one of that
+constructor's parameters, whose variable at the anonymous class's creation is known already, and so becomes the local
+class's. A local class with a creation of its own keeps its pairs.
+
+--- a/decompiler/main/rels/NestedClassProcessor.java
++++ b/decompiler/main/rels/NestedClassProcessor.java
+@@ -590,6 +590,72 @@
+         return firstNode != null && secondNode != null && firstNode.enclosingMethod != null && firstNode.enclosingMethod.equals(secondNode.enclosingMethod);
+     }
+ 
++    private static void resolveAnonymousSuperCalls(ClassesProcessor.ClassNode node, Map<String, Map<String, List<NestedClassProcessor.VarFieldPair>>> mapVarMasks, Map<String, Map<String, List<NestedClassProcessor.VarFieldPair>>> mapVarFieldPairs) {
++        for (ClassesProcessor.ClassNode nd : node.nested) {
++            StructClass cl = nd.classStruct;
++            if (nd.type != ClassesProcessor.ClassNode.Type.ANONYMOUS || nd.getWrapper() == null || cl.superClass == null || mapVarFieldPairs.get(cl.qualifiedName) == null) {
++                continue;
++            }
++
++            String superName = cl.superClass.getString();
++            ClassesProcessor.ClassNode superNode = node.getClassNode(superName);
++            if (superNode == null || superNode.type != ClassesProcessor.ClassNode.Type.LOCAL || !mapVarMasks.containsKey(superName)) {
++                continue;
++            }
++
++            for (Entry<String, List<NestedClassProcessor.VarFieldPair>> created : mapVarFieldPairs.get(cl.qualifiedName).entrySet()) {
++                MethodWrapper init = nd.getWrapper().getMethodWrapper("<init>", created.getKey());
++                DirectGraph graph = init == null ? null : init.getOrBuildGraph();
++                if (graph == null) {
++                    continue;
++                }
++
++                MethodDescriptor md = MethodDescriptor.parseDescriptor(created.getKey());
++                Map<Integer, Integer> slots = new HashMap<>();
++                int slot = 1;
++
++                for (int i = 0; i < md.params.length; i++) {
++                    slots.put(Integer.valueOf(slot), Integer.valueOf(i));
++                    slot += md.params[i].stackSize;
++                }
++
++                for (Exprent exprent : graph.first.exprents) {
++                    if (exprent instanceof InvocationExprent inv && inv.getFunctype() == InvocationExprent.Type.INIT && superName.equals(inv.getClassname())) {
++                        List<NestedClassProcessor.VarFieldPair> mask = mapVarMasks.get(superName).get(inv.getStringDescriptor());
++                        boolean own = mapVarFieldPairs.containsKey(superName) && mapVarFieldPairs.get(superName).get(inv.getStringDescriptor()) != null;
++                        List<NestedClassProcessor.VarFieldPair> pairs = mask != null && mask.size() == inv.getLstParameters().size() && !own ? superCallPairs(inv, mask, slots, created.getValue()) : null;
++                        if (pairs != null) {
++                            mapVarFieldPairs.computeIfAbsent(superName, k -> new HashMap<>()).put(inv.getStringDescriptor(), pairs);
++                        }
++                        break;
++                    }
++                }
++            }
++        }
++    }
++
++    private static List<NestedClassProcessor.VarFieldPair> superCallPairs(InvocationExprent inv, List<NestedClassProcessor.VarFieldPair> mask, Map<Integer, Integer> slots, List<NestedClassProcessor.VarFieldPair> created) {
++        List<NestedClassProcessor.VarFieldPair> pairs = new ArrayList<>();
++
++        for (int i = 0; i < mask.size(); i++) {
++            NestedClassProcessor.VarFieldPair pair = null;
++            if (mask.get(i) != null) {
++                Exprent arg = inv.getLstParameters().get(i);
++                Integer at = arg instanceof VarExprent var ? slots.get(Integer.valueOf(var.getIndex())) : null;
++                NestedClassProcessor.VarFieldPair outer = at == null || at >= created.size() ? null : created.get(at);
++                if (outer == null || outer.varPair == null || outer.varPair.var < 0) {
++                    return null;
++                }
++
++                pair = new NestedClassProcessor.VarFieldPair(mask.get(i).fieldKey, outer.varPair, mask.get(i).assigned);
++            }
++
++            pairs.add(pair);
++        }
++
++        return pairs;
++    }
++
+     private static void resolveDeferred(ClassesProcessor.ClassNode node, Map<String, Map<String, List<NestedClassProcessor.VarFieldPair>>> mapVarMasks, Map<String, Map<String, List<NestedClassProcessor.VarFieldPair>>> mapVarFieldPairs, Map<String, Map<String, String[][]>> deferred) {
+         boolean changed = true;
+ 
+@@ -667,6 +733,7 @@
+                 }
+             }
+ 
++            resolveAnonymousSuperCalls(node, mapVarMasks, mapVarFieldPairs);
+             resolveDeferred(node, mapVarMasks, mapVarFieldPairs, deferred);
+         }
+ 
