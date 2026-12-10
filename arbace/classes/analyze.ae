@@ -1410,6 +1410,15 @@
 
 (declare branching-tail? convert-node)
 
+(defn- iface-array-hint?
+  "Is `to`, an array of an interface (at its innermost component), assignable as the verifier sees it from `from`,
+  an array of references of at least as many dimensions?"
+  [from to]
+  (and (t/array? from) (t/array? to)
+       (let [n (t/array-dims to) te (subs to n)]
+         (and (t/class-desc? te) (env/interface? (t/desc->internal te))
+              (>= (t/array-dims from) n) (t/ref? (subs from n))))))
+
 (defn coerce-hint
   "A tag on an expression gives its static type, as in Clojure; a checkcast keeps the
   verifier happy where the type is not already known."
@@ -1432,8 +1441,15 @@
       (and (t/ref? d) (branching-tail? node)
            (try (convert-node node d) true (catch arbace.lang.ExceptionInfo _ false)))
       (assoc (convert-node node d) :type d)
+      ;; java-new4-1210 (t08767): an array of an interface from an array of references of as many dimensions
+      ;; takes no checkcast, as the JVM's verifier takes it (JVMS 4.10.1.2, isJavaAssignable: an interface
+      ;; type is assignable from any reference, arrays by their components): repr/java's hint on an argument
+      ;; for its declared erasure where javac writes no checkcast (Arrays.compare(a1, a2) of a T[] erased
+      ;; Object[], ModuleDescriptor.compare(Set<T>, Set<T>); arbace.repr.java.convert's arg-targets*)
+      (iface-array-hint? (:type node) d) (assoc node :type d)
       (t/ref? (:type node)) {:op :cast :class d :expr node :type d}
       :else node)))
+
 
 (defn analyze-body
   "Analyzes forms as a `do`."

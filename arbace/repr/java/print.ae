@@ -1330,6 +1330,25 @@
     (strip-tag x)
     x))
 
+(defn- verifier-hint-arg
+  "Argument `x` as printed: without the converter's hint on a local array for a parameter's declared erasure that is no
+  supertype of the local's type (arbace.repr.java.convert's arg-targets*, java-new4-1210: javac's argument without a
+  checkcast, Arrays.compare(a1, a2) of T[]s erased Object[]), which it writes again; a widening hint (a source's cast of
+  a local, String[] as Comparable[]) stays, printed as the cast."
+  [env x]
+  (let [t (meta-tag x)]
+    (if (and t (local? env x))
+      (let [ht (erase (:scope env) t)
+            lt (local-jtype env x)
+            elem (fn [s] (str/replace s #"(\[\])+$" ""))
+            dims (fn [s] (count (re-seq #"\[\]" s)))]
+        (if (and (string? ht) (string? lt) (str/ends-with? ht "[]") (str/ends-with? lt "[]") (not= ht lt)
+                 (= (dims ht) (dims lt)) (not (prim-names (elem lt))) (not (prim-names (elem ht)))
+                 (not (some #{(elem ht)} (supertypes (elem lt)))))
+          (strip-tag x)
+          x))
+      x)))
+
 (defn- mtvar-param?
   "Do all candidates type parameter `i` with their own type variables (an argument there infers
   them, so an erasure cast on it is javac's, not the source's)?"
@@ -1483,7 +1502,7 @@
          env (dissoc env :raw-recv)
          ats (mapv (fn [a] (if (integer? a) :int-literal (type-of env a))) args)]
    (str "(" (str/join ", " (map-indexed (fn [i a]
-                                          (let [a (arg-form a)
+                                          (let [a (verifier-hint-arg env (arg-form a))
                                                 ;; an erasure cast of a generic value for a parameter that
                                                 ;; infers the callee's type variables: javac's, not the source's
                                                 a (if (and (is? a 'cast) (nil? (meta-tag a)) (mtvar-param? cands i)
@@ -1519,6 +1538,28 @@
                                                           (not (str/ends-with? p "[]")) (not= p at)
                                                           (some #{p} (supertypes at)))))
                                               (str "(" (jtype-text (:scope env) (param-at (first cands) i)) ") " (ex-text env a P-UNARY))
+                                              ;; java-new4-1210 (t09552): a pinned call's unhinted boxing of a
+                                              ;; primitive for a parameter of a supertype of the box (VarHandle's
+                                              ;; v.set(h, (Object) (false)), pinned ^[Holder Object]): the
+                                              ;; source's widening cast of the primitive, which javac boxes (JLS
+                                              ;; 5.5), so that the argument's static type, a signature
+                                              ;; polymorphic call's descriptor (JVMS 2.9.3) or the overload, is
+                                              ;; the pin's; written W.valueOf(x) it read back as W
+                                              (and (:pinned (first cands)) (= 1 (count cands)) (seq? a) (= 2 (count a))
+                                                   (nil? (meta-tag a)) (symbol? (first a)) (= "valueOf" (name (first a)))
+                                                   (namespace (first a))
+                                                   (wrappers (str/replace (namespace (first a)) #"^java\.lang\." ""))
+                                                   (not (get (:ctvar-ps (first cands)) i))
+                                                   (not (string? (second a)))
+                                                   (let [pt (type-of env (second a))] (or (nil? pt) (prim-names pt)))
+                                                   (let [p (param-at (first cands) i)
+                                                         w (str "java.lang." (str/replace (namespace (first a)) #"^java\.lang\." ""))]
+                                                     (and p (string? p) (not (prim-names p)) (not= p w) (some #{p} (supertypes w)))))
+                                              (str "(" (jtype-text (:scope env) (param-at (first cands) i)) ") "
+                                                   (if (and (integer? (second a))
+                                                            (= "Long" (str/replace (namespace (first a)) #"^java\.lang\." "")))
+                                                     (int-literal (second a) true)
+                                                     (ex-text env (second a) P-UNARY)))
                                               ;; ^W (W/valueOf x): javac's boxing of a primitive argument,
                                               ;; hinted with its box (a type variable's parameter); written
                                               ;; out, valueOf reads back unhinted (the source's own call)
