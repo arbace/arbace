@@ -49,8 +49,9 @@ maven, which depend on a JDK): the host is dedicated to Arbace, and nothing of A
 jdk26u's build, `bin/lib/java26.bash`, the oracle tier's alone; every Go build uses TamaGo's Go, `ARBACE_GOROOT`; the masked
 essential gate of 2026-12-09 ran with `/usr/lib/jvm` hidden). `bash` and `rlwrap`, implied before by clojure, are named now, so
 the line above holds 81; `check` confirms it (world 99 entries, the closure with `install_if` the 647 installed). The Mac VM's
-line is `apk del clojure maven go` (its world named no JDK; rlwrap, ca-certificates and libptytty go with them there, HTTPS kept by
-ca-certificates-bundle).
+line is `apk del clojure maven go && apk add rlwrap` (the user, 2026-12-10; its world named no JDK, and rlwrap, implied there by
+clojure alone, is named so the REPL keeps its line editing, doc/go/EXEC-NOTES.md, "Line editing: rlwrap", with libptytty, which it
+needs; ca-certificates goes, HTTPS kept by ca-certificates-bundle).
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
