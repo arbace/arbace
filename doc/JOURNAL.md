@@ -820,3 +820,25 @@ minimal"; doc/ALPINE.md); the window (window-1210) went to its gate build.
 - An Opus agent on hs-rare-1210: test/haskell/rare/ (native-check's test:rare S1-S4) never committed since cc6d2bf10, so the
   oracle tier's haskell-native-oracle fails as committed; the originals sought (unreachable objects, worktrees), else rebuilt from
   doc/haskell/NATIVE.md's description; stg-progs' samples/LibSystem's stale record traced.
+
+## 2026-12-10: doc/KERNEL-DEMO-SURVEY.md landed alone (kernel-demo-survey-1207; its 2026-12-07 entry summarized here)
+
+653-F4 (a) (the user, 2026-12-10): of the six branches on mac with no home, kernel-demo-survey-1207 lands before GG3's tag and the
+other five are bundled then deleted from mac (doc/GREAT-GREAT-SURVEY.md §8.1). The branch's journal entry, dated 2026-12-07, was
+written to the journal that ends at the tag `arbace-reaps-15-crops-v1` (2026-12-08) and was never merged, so this journal cannot take
+it in date order; the survey document lands alone (via gg3-prep-1210) and its entry is summarized here, the full text at commit
+`5813d4821` (in GG3's bundle of the branch):
+
+- 2026-12-07, at the user's request: the kernel-demo quest surveyed, in the spirit of ghidra-demo: a minimal virtualized amd64 Linux
+  pinned in a separate repo, read by Arbace into forms, translated to Rust, compiled by rustc and booted on KVM exactly as the C
+  original. Design and light probes only, proposals KDS1-KDS15. The pin: kernel.org's Linux 7.3.8 (linux-7.3.8.tar.xz, 162,697,748
+  bytes, SHA-256 92e118f3..., equal to sha256sums.asc's line; its PGP signature not checked). The build: tinyconfig plus a 16-line
+  fragment (64BIT, PRINTK, TTY, SERIAL_8250 and its console, HYPERVISOR_GUEST, PARAVIRT, KVM_GUEST, PVH; no MODULES, BLOCK, NET,
+  BLK_DEV_INITRD), gcc 15.2 and binutils 2.45.1, KBUILD_BUILD_* fixed: vmlinux 8,369,328 bytes from 539 C TUs and 27 .S, bzImage
+  918,528. The boot: a 349-line scratch VMM in Go on /dev/kvm booted it to "Kernel panic - not syncing: No working init found." in
+  0.74 s, 129 lines, only `kvm-clock: using sched offset` varying across boots. repr/c's probe: lib/string.c read whole once
+  `__typeof_unqual__` and `const __auto_type` were spelled around (both later supported, K1's fixes); extended asm read as text,
+  not SPEC §7.9's form. The pinned rustc 1.99.1: core for x86_64-unknown-none, a probe crate with code-model=kernel, AT&T asm!,
+  asm goto, link_section initcalls and a C-variadic definition (stable since 1.99.0), byte-identical twice. The design: c2r, C forms
+  to Rust forms (j2g's principles), per-TU Rust objects swapped into the kernel's own build, the transcript judged line by line with
+  four recorded classes and controls; milestones K0-K8. Since then K1 is done (2026-12-08, journal of that day at the tag).
