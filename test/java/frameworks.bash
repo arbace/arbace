@@ -35,7 +35,7 @@ store() {
 worlds_all=$(sed -n 's/^ *\[\?{:id "\([a-z0-9]*\)".*/\1/p' "$edn")
 worlds=("$@"); [ ${#worlds[@]} -gt 0 ] || read -r -a worlds <<< "$(echo $worlds_all)"
 # world_lines W: the lines of world W's map in frameworks.edn
-world_lines() { awk -v w="{:id \"$1\"" 'index($0, w) {on=1} on && /{:id "/ && !index($0, w) {on=0} on' "$edn"; }
+world_lines() { awk -v w="{:id \"$1\"" 'index($0, w) {on=1} on && /[{]:id "/ && !index($0, w) {on=0} on' "$edn"; }
 
 sources() {
   local w=$1 s d j src rel
