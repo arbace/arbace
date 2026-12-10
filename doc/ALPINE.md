@@ -18,11 +18,11 @@ openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67
 
 ```sh
 apk add alpine-base alpine-sdk atop bash bat bison chrony cloud-init coreutils cpio curl dhcpcd \
-  diffutils doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex ghc \
-  github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 linux-virt mkinitfs mosh mount \
-  nvme-cli openssh openssh-client-default openssh-server-pam pigz procps py3-pip qemu-aarch64 \
-  qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed strace tmux tree ugrep util-linux-misc vim \
-  wabt wasmtime wget zip
+  diffutils doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex \
+  github-cli gmp-dev grep grub-efi htop hyperfine ifupdown-ng libffi-dev libssh2 linux-virt \
+  mkinitfs mosh mount nvme-cli openssh openssh-client-default openssh-server-pam pigz procps \
+  py3-pip qemu-aarch64 qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed strace tmux tree \
+  ugrep util-linux-misc vim wabt wasmtime wget zip
 ```
 
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
@@ -87,7 +87,10 @@ run with no system copy installed. Then `apk del alsa-lib-dev cups-dev fontconfi
 `gdb` and `perf` by no project; 76 packages, about 290 MB, avahi, dbus, gettext, gnutls-dev, glib-dev, docbook's stylesheets, the sqlite
 command and perf's `llvm22-libs` among them): the line above holds 56 (world 81 entries, the 499 installed). The jdk26u image's optional
 libraries (freetype, alsa-lib) stay, through ffmpeg; no pinned tree loads a purged library; the pinned Python's pyexpat, sqlite3,
-curses, bz2, lzma, ssl, ctypes and readline import.
+curses, bz2, lzma, ssl, ctypes and readline import. Then `apk add gmp-dev libffi-dev && apk del ghc` (the user, 2026-12-10, once GHC's pin
+merged, below; 8 packages, ghc with GHC's `-fllvm` llvm15 and clang16, about 1.75 GB): the line above holds 57 (world 82 entries, the 491
+installed); with no system ghc the pinned one compiles, and `bin/repr-haskell record-native-inputs --verify` gives its 337 entries, all
+equal, in the namespace below.
 
 None of the line's names is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 431 packages, and the other 68 come by
@@ -145,7 +148,7 @@ scripts and has not yet been tried on a fresh host.
 | Building jdk26u (headless; its build tree the oracle tier's reference and the recorders' input, JO3-JO4) | `alpine-sdk zip` installed; `autoconf alsa-lib-dev cups-dev fontconfig-dev` with the boot JDK, only to rebuild jdk26u (removed 2026-12-10, the user) |
 | repr/c's oracle (`bin/repr-c host record` and `check --tokens --record` run `gcc -E`, `gcc -print-file-name=include`: gcc 15.2's answers recorded under `test/c/host` and `test/repr/c/pp-gcc.sha256`) | `gcc` (comes with `alpine-sdk`) |
 | Bootstrapping TamaGo's Go from source | none installed since 2026-12-10: TamaGo's own Go bootstraps a rebuild (`GOROOT_BOOTSTRAP=/root/tamago-go`); Alpine's `go` was used for nothing else |
-| repr/haskell's helper `tools/hsdump` and its checks (`bin/repr-haskell`, since 2026-10-17): GHC's parser through its `ghc` library, CPP through GHC's driver; the interface level (`roundtrip --iface`, since R2): `ghc --make`, `ghc --show-iface`, `hsc2hs`; R6 (2026-10-18): `hsc2hs` run by the helper, GHC's `unlit` through its driver | `ghc` (9.14.1, pinned by `tools/hsdump/GHC_VERSION` and checked; named by itself since 2026-12-10, `cabal` removed; the oracle tier's alone; its CPP and `hsc2hs` run `cc` from `gcc`, a dependency of `ghc`; `hsc2hs` and `unlit` ship in `ghc`); since the user's ruling of 2026-12-10 not the installed package but `ghc-9.14.1-r2`'s apk at its pin (`tools/hsdump/ghc-apks.sha256`, extracted into `.tmp/ghc-9.14.1/root`, below), with the host's `gcc`, `gmp-dev` and `libffi-dev` (`-lgmp`, `-lffi` of the libraries' package database), run in a mount namespace where it is `/usr/lib/ghc-9.14.1` |
+| repr/haskell's helper `tools/hsdump` and its checks (`bin/repr-haskell`, since 2026-10-17): GHC's parser through its `ghc` library, CPP through GHC's driver; the interface level (`roundtrip --iface`, since R2): `ghc --make`, `ghc --show-iface`, `hsc2hs`; R6 (2026-10-18): `hsc2hs` run by the helper, GHC's `unlit` through its driver | none installed since 2026-12-10 (the user): `ghc` (9.14.1, pinned by `tools/hsdump/GHC_VERSION` and checked; named by itself since 2026-12-10, `cabal` removed; the oracle tier's alone; its CPP and `hsc2hs` run `cc` from `gcc`, a dependency of `ghc`; `hsc2hs` and `unlit` ship in `ghc`); since the user's ruling of 2026-12-10 not the installed package but `ghc-9.14.1-r2`'s apk at its pin (`tools/hsdump/ghc-apks.sha256`, extracted into `.tmp/ghc-9.14.1/root`, below), with the host's `gcc`, `gmp-dev` and `libffi-dev` (`-lgmp`, `-lffi` of the libraries' package database), run in a mount namespace where it is `/usr/lib/ghc-9.14.1` |
 | repr/rust's helper `tools/rsdump` and its checks (`bin/repr-rust`, since 2026-10-17): rustc's parser through its `rustc_private` crates (the helper is built against `rustc-dev`'s metadata and links the host's `librustc_driver`), std's sources as the corpus | none installed since 2026-12-10: Alpine's rust 1.99.1-r0 with its cargo, pinned by `tools/rsdump/RUSTC_VERSION` and `tools/rsdump/rustc-apks.sha256`, extracted into `.tmp/rust-1.99.1/root` (`bin/lib/repr-rust/rustc-pin.bash`, RIND11 (a)), with the host's `libssh2` (its cargo's) and the other libraries it links; `rustc-dev` and `rust-src` of the same build are fetched by `apk fetch` into `.tmp/repr-rust/apks/`, pinned by `tools/rsdump/apks.sha256`, and only extracted there, never installed; the behaviour level (RR5, 2026-10-18) links the UI suite's programs with `cc` from `gcc` (a dependency of `rust`), builds compiletest's C helper `rust_test_helpers.c` with it, and builds std by `cargo`'s `-Zbuild-std` (offline, `rust-src`'s vendored crates); `rustc-1.99.1-src.tar.xz` is downloaded into `.tmp/repr-rust/src/`, pinned by its SHA-256 in `test/rust/corpus-rustc-1.99.1-ui.edn` |
 | repr/ocaml's helper `tools/ocdump` and its checks (`bin/repr-ocaml`, O1, 2026-10-30): OCaml's own parser, typer and Lambda through `compiler-libs` (`ocamlopt -I +compiler-libs ocamlcommon.cmxa`; no ocamlfind, no dune, no opam) | none installed since 2026-12-10 (`apk del ocaml5-compiler-libs ocaml5`, the user, on both hosts): `ocaml5`, `ocaml5-runtime` and `ocaml5-compiler-libs` 5.5.0-r0 (installed by the user 2026-10-30; Alpine's edge moved to 5.5.2 on 2026-11-27), pinned with the compiler by `tools/ocdump/OCAML_VERSION`, `test/ocaml/corpora.edn`'s `:host` and `tools/ocdump/ocaml-apks.sha256`, extracted into `.tmp/ocaml-5.5.0/root` with wrappers setting `OCAMLLIB` (`bin/lib/repr-ocaml/ocaml-pin.bash`, `bin/repr-ocaml ocaml fetch|take|which`; checked by `bin/repr-ocaml corpus check`); the corpus, OCaml's release tarball `ocaml-5.5.0.tar.xz`, is downloaded into `.tmp/repr-ocaml/src/` and pinned by its SHA-256 |
 
@@ -279,7 +282,8 @@ of the package database beside the tree, not done); `-fllvm`'s `llvm15` and `cla
 `-ltinfo` (`ncurses-dev`, removed by the user with `libedit-dev` on 2026-12-10) is only the packages `terminfo`'s and `haskeline`'s, which
 no step's program links: the helper builds and links without it (NEEDED `libgmp`, `libffi`, musl). Then `ghc` can go: `apk add gmp-dev
 libffi-dev && apk del ghc` (the two named so they stay; `apk del --simulate ghc` purges 8 packages, ghc with llvm15, llvm15-libs,
-clang16, clang16-libs, clang16-headers, llvm16-linker-tools and llvm16-libs), after which the lines above lose `ghc` and gain those two.
+clang16, clang16-libs, clang16-headers, llvm16-linker-tools and llvm16-libs), after which the lines above lose `ghc` and gain those two;
+the user ran it on both hosts the same day (above).
 
 The LLVM IR crop (doc/llvm/LLVM-CROP-SURVEY.md, after the tag) adds LLVM's own tools at clang's version, `llvm-as`,
 `opt -verify`, `llvm-dis`, `lli` and `FileCheck` (installed by the user 2026-11-03, 23.1.4). They live in
@@ -303,22 +307,22 @@ architectures.
 
 The user's arm64 VM on the Mac (Arbace864, the second host's session; aarch64, the same edge repositories and
 apk-tools 3.0.11) keeps the same packages as this host but for what the two virtualizations and the two architectures make
-different (the user, 2026-12-10: "keep the divergence minimal"). Its line, `bin/alpine-env world` there (49 names; `check`: world 70
-entries, the closure with `install_if` the 358 installed; after the same day's removals of OCaml, node, the system LLVM 23,
+different (the user, 2026-12-10: "keep the divergence minimal"). Its line, `bin/alpine-env world` there (50 names; `check`: world 71
+entries, the closure with `install_if` the 350 installed; after the same day's removals of OCaml, node, the system LLVM 23,
 ca-certificates, Chez (with `lz4-libs` named), Chibi and the cross compilers, and jdk26u's build dependencies, gdb and perf (81
-packages there), above; the pinned Chibi and riscv-none-elf-gcc taken
-and run there; no Chez there at all: Chez's pin is x86_64's alone, the reference's machine
+packages there), and `ghc` (with `gmp-dev` and `libffi-dev` named), above; the pinned Chibi, riscv-none-elf-gcc and GHC taken
+and run there (GHC's aarch64 apk, `:ghc` 1a4bb7ba there, the records' b9908216 x86_64's); no Chez there at all: Chez's pin is x86_64's alone, the reference's machine
 ta6le, so the host `:chez` is this host's; each removal made there too; the pinned LLVM tree alone compiles, links and runs
 FileCheck there):
 
 ```sh
 apk add alpine-base alpine-sdk atop bash bat bison chrony coreutils cpio curl diffutils doas e2fsprogs elfutils-dev fastfetch \
-  ffmpeg findutils flex ghc github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 linux-virt=7.3.8-r0 mkinitfs mosh \
-  openssh openssh-client-default pigz procps py3-pip rlwrap rsync sed shadow strace tmux tree tzdata ugrep util-linux-misc vim \
-  wabt wasmtime wget zip
+  ffmpeg findutils flex github-cli gmp-dev grep grub-efi htop hyperfine ifupdown-ng libffi-dev libssh2 linux-virt=7.3.8-r0 \
+  mkinitfs mosh openssh openssh-client-default pigz procps py3-pip rlwrap rsync sed shadow strace tmux tree tzdata ugrep \
+  util-linux-misc vim wabt wasmtime wget zip
 ```
 
-45 names are the two lines'. The differences, each accepted:
+46 names are the two lines'. The differences, each accepted:
 
 - this host's alone (11): its cloud provisioning, `cloud-init` (with its 30 datasources and 17 Python libraries), `dhcpcd`,
   `dosfstools`, `e2fsprogs-extra`, `mount`, `nvme-cli`, `openssh-server-pam` and `qemu-guest-agent`, which the Mac's VM, booted
