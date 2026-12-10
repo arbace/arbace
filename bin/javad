@@ -59,6 +59,7 @@
 #                       costs in WORK/costs.txt. --rg RG: compiled again with -g:RG, held byte for byte to the variant
 #                       -g:RG (--g vars --rg none: alliin's own measure, test/roundtrip.sh's: -g:vars decompiled, both sides
 #                       at -g:none). WORK .tmp/javad/source/{javad,standin}-gG[-rgRG]
+#                       JAVAD_DECOMPILE_SLICE=N decompiles N top-level classes a process (not neutral: below);
 #                       --standin (or JAVAD_STANDIN=1; off by default): the decompiler is alliin's built from the harvest
 #                       by jdk26u's javac and run on jdk26u's JVM (its manifest JV5's oracle's), to develop the harness
 #                       before javad on Arbace exists; its records go to WORK's standin-results.edn
@@ -69,7 +70,9 @@
 #
 # Environment: REPR_JAVA_EXE (bin/repr-java's; the source level's javac), JAVAD_EXE (javad on Arbace),
 # JAVAD_THREADS (the decompiler's --thread-count), JAVAD_DECOMPILE_GIB (javad's big-lock declaration, default 16),
-# JAVAD_STANDIN_HEAP (default 6g), JAVAD_JUDGE_JOBS (default 4), JAVAD_SOURCE_KEEP=1 (keep the inputs and the
+# JAVAD_DECOMPILE_SLICE (top-level classes per decompiler process; default 0, the module in one), JAVAD_DECOMPILE_TIMEOUT
+# (a decompiler process's wall cap in seconds, default 3600), JAVAD_STANDIN_HEAP
+# (default 6g), JAVAD_JUDGE_JOBS (default 4), JAVAD_SOURCE_KEEP=1 (keep the inputs and the
 # decompiled sources), JAVAD_SOURCE_RECORDS (another records file), REPR_JAVA_STALE_OK=1 (a javac tool whose key is not the
 # checkout's, recorded in forms.edn's :host), REPR_JAVA_VENDOR_READ (native or javac).
 set -euo pipefail
@@ -403,13 +406,14 @@ decompile() {
   mkdir -p "$out"; (cd "$in" && find . -mindepth 1 -type d -print0) | (cd "$out" && xargs -0 -r mkdir -p)
   if [ -n "${standin_on:-}" ]; then
     local s; s=$(standin) || return 1
-    /usr/bin/time -v "$(jdk_bin)/java" -Xmx"${JAVAD_STANDIN_HEAP:-6g}" -p "$s/mods" -m alliin.decompiler/decompiler.main.decompiler.ConsoleDecompiler \
-      "${a[@]}" "$in" "$out" > "$log" 2>&1
+    # an OutOfMemoryError in a decompiler thread leaves the main thread waiting: the JVM exits on one, under a wall cap
+    /usr/bin/time -v timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$(jdk_bin)/java" -Xmx"${JAVAD_STANDIN_HEAP:-6g}" -XX:+ExitOnOutOfMemoryError \
+      -p "$s/mods" -m alliin.decompiler/decompiler.main.decompiler.ConsoleDecompiler "${a[@]}" "$in" "$out" > "$log" 2>&1
   else
     local exe; exe=$(javad_exe) || return 1
     # javad on Arbace's memory over a module is not measured yet: under the big lock (JAVAD_DECOMPILE_GIB, default 16)
-    if [ -n "${ARBACE_HEAVY_HELD:-}" ]; then /usr/bin/time -v "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1
-    else HEAVY_MEM_GIB=${JAVAD_DECOMPILE_GIB:-16} /usr/bin/time -v "$root/bin/heavy-lock" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1; fi
+    if [ -n "${ARBACE_HEAVY_HELD:-}" ]; then /usr/bin/time -v timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1
+    else HEAVY_MEM_GIB=${JAVAD_DECOMPILE_GIB:-16} /usr/bin/time -v "$root/bin/heavy-lock" timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1; fi
   fi
 }
 by_id() { if [ -n "${standin_on:-}" ]; then echo standin; else local e; e=$(javad_exe) || return 1; echo "javad $(sha256sum < "$e" | cut -c1-16)"; fi; }
@@ -420,7 +424,7 @@ timeof() { local t; t=$(grep 'Elapsed' "$1" 2>/dev/null | tail -1 | sed 's/.*: /
 peakof() { local k; k=$(grep 'Maximum resident' "$1" 2>/dev/null | tail -1 | sed 's/.*: //'); echo "${k:-0}"; }
 
 # source_module G RG MODULE W [ONLY-FILE]: one module through the source level into W/MODULE.list (the judge's list) and
-# W/MODULE.cost (MODULE CLASSES DECOMPILE-S DECOMPILE-KB RECOMPILE-S RECOMPILE-KB ROUNDS REFUSED-FILES): the variant -g:G
+# W/MODULE.cost (MODULE CLASSES DECOMPILE-S DECOMPILE-KB RECOMPILE-S RECOMPILE-KB ROUNDS REFUSED-FILES SLICES): the variant -g:G
 # decompiled, the sources compiled with -g:RG and held byte for byte to the variant -g:RG
 source_module() {
   local G=$1 RG=$2 m=$3 W=$4 onlyf=${5:-} v vr pl e d in dec mix rc only= round=0 opts bad st mi
@@ -438,11 +442,28 @@ source_module() {
     [ -s "$d/classes" ] || { echo "javad source: --only names no class file of $m" >&2; return 1; }
     only=$(sed 's|\$.*||; s|\.class$||' "$d/classes" | LC_ALL=C sort -u | paste -sd,)
   fi
-  sed 's|\$.*||; s|\.class$|.java|' "$d/classes" | LC_ALL=C sort -u > "$d/tops"
-  if ! decompile "$in" "$dec" "$d/decompile.log" "$only"; then
-    echo "javad source: $m: the decompiler failed ($d/decompile.log)" >&2
-    echo "the decompiler failed: $(grep -m1 -E 'Exception|Error|panic' "$d/decompile.log" | sed 's/^Exception in thread "[^"]*" //' | cut -c1-200)" > "$d/decompile.failed"
+  sed 's|\$.*|.class|; s|\.class$|.java|' "$d/classes" | LC_ALL=C sort -u > "$d/tops"
+  # decompile: the module in one process, or in slices of JAVAD_DECOMPILE_SLICE top-level classes, one process each (-only=
+  # their names: alliin holds every result until it saves, so java.base whole passes a 10 GiB heap); the context is the whole
+  # module either way, and a prefix of one slice that matches another's class only writes that class again. NOT NEUTRAL: the
+  # output of a class depends on the -only= set (measured on the stand-in: at 50 a slice jdk.compiler's Attr prints Resolve's
+  # nested InapplicableSymbolError unqualified and java.base's CompactNumberFormat a Format.Field for NumberFormat.Field, both
+  # refused by javac, where at 500 they pass): the records come from whole modules; a slice only when memory forces it
+  local slice=${JAVAD_DECOMPILE_SLICE:-0} f ns=0 ds=0 dk=0 t
+  if [ "$slice" -gt 0 ] && [ "$(wc -l < "$d/tops")" -gt "$slice" ]; then
+    sed 's|\.java$||' "$d/tops" | split -l "$slice" -d -a 3 - "$d/slice."
+  else
+    printf '%s\n' "$only" | tr , '\n' | grep . > "$d/slice.000" || true
   fi
+  for f in "$d"/slice.*; do
+    if ! decompile "$in" "$dec" "$d/decompile-$ns.log" "$(paste -sd, "$f")"; then
+      echo "javad source: $m: the decompiler failed ($d/decompile-$ns.log)" >&2
+      [ -s "$d/decompile.failed" ] || echo "the decompiler failed: $(grep -m1 -E 'Exception|Error|panic' "$d/decompile-$ns.log" | sed 's/^Exception in thread "[^"]*" //' | cut -c1-200)" > "$d/decompile.failed"
+    fi
+    t=$(timeof "$d/decompile-$ns.log"); [ "$t" = - ] || ds=$(awk -v a="$ds" -v b="$t" 'BEGIN { printf "%.1f", a + b }')
+    t=$(peakof "$d/decompile-$ns.log"); [ "$t" -gt "$dk" ] && dk=$t
+    ns=$((ns + 1))
+  done
   # staged: the decompiled sources of the judged top-level classes, and the module's own module-info.java (the descriptor is
   # not judged: the platform's carries what jmod adds)
   (cd "$dec" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort) | LC_ALL=C comm -12 - "$d/tops" > "$d/staged"
@@ -480,8 +501,11 @@ source_module() {
     while IFS=$'\t' read -r f _; do [ -n "$f" ] && rm -f -- "${mix:?}/${m:?}/${f:?}"; done <<< "$bad"
   done
   local rs=$((SECONDS - t0))
-  # the judge's list: NAME PINNED VARIANT RECOMPILED RESULT REASON
+  # the judge's list: NAME PINNED VARIANT RECOMPILED RESULT REASON. Same code's reference is the pinned platform's class (the
+  # build's -g), or with -g:none the variant -g:none's: javac's code itself differs between -g and -g:none (the order of the
+  # BootstrapMethods' entries, measured on the nine), and -g:none's reference is alliin's own (its originals at -g:none)
   local P=$pl/modules/$m R=$rc/$m c t why
+  [ "$RG" != none ] || P=$vr/modules/$m
   while read -r c; do
     t=${c%%\$*}; t=${t%.class}.java
     if [ -f "$R/$c" ]; then printf '%s\t%s\t%s\t%s\t-\t\n' "$m/$c" "$P/$c" "$vr/modules/$m/$c" "$R/$c"
@@ -492,7 +516,7 @@ source_module() {
                                     "$(if [ -s "$d/decompile.failed" ]; then cat "$d/decompile.failed"; else echo "the decompiler wrote no $t"; fi)"
     else printf '%s\t%s\t%s\t-\tabsent\tnot in the recompiled module\n' "$m/$c" "$P/$c" "$vr/modules/$m/$c"; fi
   done < "$d/classes" > "$W/$m.list"
-  echo "$m $(wc -l < "$d/classes") $(timeof "$d/decompile.log") $(peakof "$d/decompile.log") $rs $peak $round $(grep -c . "$d/refused" || true)" > "$W/$m.cost"
+  echo "$m $(wc -l < "$d/classes") $ds $dk $rs $peak $round $(grep -c . "$d/refused" || true) $ns" > "$W/$m.cost"
   [ -n "${JAVAD_SOURCE_KEEP:-}" ] || rm -rf -- "${d:?}/in" "${d:?}/dec"
 }
 
@@ -548,7 +572,7 @@ source_run() {
   for i in "${pids[@]}"; do wait "$i" || st=1; done
   [ $st = 0 ] || { tail -5 "$W"/shard.*.log "$W/controls.log" >&2; echo "javad source: a judge shard failed" >&2; return 1; }
   cat "$W"/shard.*.out | LC_ALL=C sort > "$W/rows.tsv"
-  echo "javad source: $(wc -l < "$W/rows.tsv") classes in $((SECONDS - t0)) s (the judges $((SECONDS - t1)) s, $jj processes); per module $W/costs.txt (MODULE CLASSES DECOMPILE-S KB RECOMPILE-S KB ROUNDS REFUSED)" >&2
+  echo "javad source: $(wc -l < "$W/rows.tsv") classes in $((SECONDS - t0)) s (the judges $((SECONDS - t1)) s, $jj processes); per module $W/costs.txt (MODULE CLASSES DECOMPILE-S KB RECOMPILE-S KB ROUNDS REFUSED SLICES)" >&2
   (cd "$root" && arbace_tool test/jvm/source.ae judge "$W/rows.tsv" "$W/controls.tsv" "$recs" "$root/test/jvm/divergences-source.edn" "$by" \
      $record ${onlyf:+--only} "${ms[@]}")
 }
