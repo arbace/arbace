@@ -10,6 +10,12 @@
   (arbace.repr.jvm.full) and, for a file the forms cannot hold, over the reason its decoding stopped (the constant pool read
   alone, else the file truncated).
 
+  JVS13 (a) (the user, 2026-12-10; test/jvm/bytecode-jvms-verdicts.edn): where HotSpot throws a ClassFormatError for what the
+  JVMS leaves to verification, the checker states the JVMS's VerifyError at :link, HotSpot's text kept: this and the parameters
+  past max_locals (:code-locals, HotSpot's parser's; 4.10.1.5 methodInitialStackFrame, 4.10.2.2) and a StackMapTable frame's
+  tag, type or size (:stackmap-tag, :stackmap-frame, :stackmap-size; 4.7.4 calls them errors without a class and 4.8 leaves
+  StackMapTable out of format checking: 4.10.1, 5.4.1). The loader keeps HotSpot's classes until its next batch (JVS8).
+
   (check bytes), (check bytes level) or (check bytes level name) is a verdict:
     {:verdict \"ok\"}                                   no check fails
     {:verdict ERROR :check ID :message TEXT :level L}   the first check that fails, in the loader's order
@@ -149,7 +155,7 @@
       :text "Multiple StackMapTable attributes in class file {where}" :source H :loader "BytecodeFile.ae readCode"}
      {:id :code-segment :error "ClassFormatError" :level :load :jvms "4.7.3, 4.8 (2)"
       :text "Code segment has wrong length in class file {where}" :source L :loader "BytecodeFile.ae readCode"}
-     {:id :code-locals :error "ClassFormatError" :level :load :jvms "4.7.3, 4.10.1.6 (HotSpot's reading: a VerifyError by the JVMS)"
+     {:id :code-locals :error "VerifyError" :level :link :jvms "4.7.3, 4.10.1.5 methodInitialStackFrame (not type safe: a VerifyError, 4.10.1, 5.4.1; 4.10.2.2 before version 50); HotSpot's parser a ClassFormatError (JVS13 (a))"
       :text "Arguments can't fit into locals in class file {where}" :source L :loader "BytecodeFile.ae readMemberAttributes"}
      {:id :constant-value-length :error "ClassFormatError" :level :load :jvms "4.7.2 (a static field's), 4.8 (2)"
       :text "Invalid ConstantValue field attribute length {length} in class file {where}" :source H
@@ -234,11 +240,11 @@
       :text "Illegal exception table end_pc {pc} in method '{method}'" :source V :loader "BytecodeVerifier.ae scan"}
      {:id :handler-pc :error "ClassFormatError" :level :link :jvms "4.7.3 (HotSpot's verifier)"
       :text "Illegal exception table handler_pc {pc} in method '{method}'" :source V :loader "BytecodeVerifier.ae scan"}
-     {:id :stackmap-tag :error "ClassFormatError" :level :link :jvms "4.7.4 (HotSpot's verifier)"
+     {:id :stackmap-tag :error "VerifyError" :level :link :jvms "4.7.4, 4.10.1 (4.8 leaves StackMapTable out of format checking: a VerifyError, 5.4.1); HotSpot's verifier a ClassFormatError (JVS13 (a))"
       :text "StackMapTable format error: bad verification type tag {tag} in method '{method}'" :source V :loader "BytecodeVerifier.ae vtype"}
-     {:id :stackmap-frame :error "ClassFormatError" :level :link :jvms "4.7.4 (HotSpot's verifier)"
+     {:id :stackmap-frame :error "VerifyError" :level :link :jvms "4.7.4, 4.10.1 (4.8 leaves StackMapTable out of format checking: a VerifyError, 5.4.1); HotSpot's verifier a ClassFormatError (JVS13 (a))"
       :text "StackMapTable format error: reserved frame type {type} in method '{method}'" :source V :loader "BytecodeVerifier.ae decodeMap"}
-     {:id :stackmap-size :error "ClassFormatError" :level :link :jvms "4.7.4 (HotSpot's verifier)"
+     {:id :stackmap-size :error "VerifyError" :level :link :jvms "4.7.4 (it is an error if a frame's locals or stack pass max_locals or max_stack), 4.10.1 (4.8 leaves StackMapTable out of format checking: a VerifyError, 5.4.1); HotSpot's verifier a ClassFormatError (JVS13 (a))"
       :text "StackMapTable format error: bad type array size in method '{method}'" :source V :loader "BytecodeVerifier.ae setLocals, decodeMap"}
      {:id :stackmap-chop :error "VerifyError" :level :link :jvms "4.10.1.4"
       :text "Bad verification at bci {pc} in method '{method}': {}StackMapTable error: bad chop frame" :source V :loader "BytecodeVerifier.ae decodeMap"}
@@ -551,8 +557,7 @@
               (and method? (= an "Code"))
               (do (when code (fail! :code-multiple {}))
                   (let [c (read-code pv pl major)]
-                    (when (> (+ (method-desc-slots (:desc m)) (if static? 0 1)) (:max-locals c))
-                      (fail! :code-locals {}))
+                    ;; this and the parameters within max_locals: the verifier's (link-method), JVS13 (a)
                     (recur (rest as) c params?)))
               (and method? (= an "Exceptions"))
               (let [k (r2 r)]
@@ -686,6 +691,8 @@
         mname (method-text desc name (.replace ^String this-name \/ \.))
         starts (boolean-array n)
         vfail (fn [id pc & {:as more}] (fail! id (merge {:pc pc :method mname} more)))]
+    ;; JVS13 (a): this and the parameters fit in max_locals (4.10.1.5 methodInitialStackFrame; 4.10.2.2), the verifier's
+    (when (> (+ (method-desc-slots desc) (if (zero? (bit-and (long access) 0x0008)) 1 0)) max-locals) (fail! :code-locals {}))
     (loop [pc 0]
       (when (< pc n)
         (let [l (insn-length code pc)]

@@ -208,6 +208,19 @@
 
 (defn- static-desc [x] (when (t/ref? (:k x)) (let [d (second (:k x))] (when (string? d) d))))
 
+;; DECISION 641-4 (a): an array type of more than nine dimensions (types/deep?) has no Java forms' name; its value is typed
+;; Object, its class found at run time by its descriptor from the lifted class's loader (Rt/arrayClass), its arrays made by
+;; java.lang.reflect.Array (Rt/newArray), its length read by Array/getLength, its elements through Object/1 (aaload, aastore)
+(defn- deep-class [^String d] (list 'arbace.jvm.b2j.Rt/arrayClass d (t/class-sym (mget :class))))
+
+(defn- class-expr
+  "The class constant of internal name n (an array's descriptor): its symbol, or Rt/arrayClass for an array of more than nine
+  dimensions."
+  [^String n]
+  (if (t/deep? n) (deep-class n) (t/class-sym n)))
+
+(defn- deep-new [^String d dims] (list 'arbace.jvm.b2j.Rt/newArray d (t/class-sym (mget :class)) (list 'new 'int/1 (vec dims))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; locals
 
@@ -629,7 +642,7 @@
               :float (push sim :F (float-lit a))
               :double (push sim :D (double-lit a))
               :string (push sim [:A "Ljava/lang/String;"] a)
-              :class (push sim [:A "Ljava/lang/Class;"] (t/class-sym a))
+              :class (push sim [:A "Ljava/lang/Class;"] (class-expr a))
               :mtype (push-val sim [:A "Ljava/lang/invoke/MethodType;"]
                                (list 'java.lang.invoke.MethodType/fromMethodDescriptorString a
                                      (list '.getClassLoader (t/class-sym (mget :class)))))
@@ -656,7 +669,7 @@
                                   (list 'aset (list 'cast 'boolean/1 (:e a)) i (store-expr x "Z"))
                                   (list 'aset (list 'cast 'byte/1 (:e a)) i (store-expr x "B"))))))
       arraylength (let [[a sim] (pop1 sim) sd (static-desc a)]
-                    (push-val sim :I (if (and sd (str/starts-with? sd "["))
+                    (push-val sim :I (if (and sd (str/starts-with? sd "[") (not (t/deep? sd)))
                                        (list 'alength (arr a sd))
                                        (list 'java.lang.reflect.Array/getLength (:e a)))))
       pop (second (pop1 sim))
@@ -733,16 +746,19 @@
       newarray (let [[n sim] (pop1 sim) d (or (newarray-types (first args)) (refuse :newarray "atype " (first args)))]
                  (push-val sim [:A d] (list 'new (t/desc-sym d) (:e n))))
       anewarray (let [[n sim] (pop1 sim) d (str "[" (t/internal->desc (first args)))]
-                  (push-val sim [:A d] (list 'new (t/desc-sym d) (:e n))))
+                  (push-val sim [:A d] (if (t/deep? d) (deep-new d [(:e n)]) (list 'new (t/desc-sym d) (:e n)))))
       multianewarray (let [[c dims] args [ns sim] (popn sim dims)]
-                       (push-val sim [:A c] (list* 'new (t/desc-sym c) (map :e ns))))
+                       (push-val sim [:A c] (if (t/deep? c) (deep-new c (map :e ns)) (list* 'new (t/desc-sym c) (map :e ns)))))
       checkcast (let [[x sim] (pop1 sim) d (t/internal->desc (first args))]
                   (when (t/uninit? (:k x)) (refuse :uninit "checkcast of an uninitialized object"))
-                  (if (or (= (static-desc x) d) (= (second (:k x)) :null))
-                    (update sim :stack conj x)
-                    (push-val sim [:A d] (list 'cast (t/desc-sym d) (:e x)))))
-      instanceof (let [[x sim] (pop1 sim)]
-                   (push-val sim :I (list 'if (list 'instance? (t/class-sym (first args)) (:e x)) 1 0)))
+                  (cond
+                    (or (= (static-desc x) d) (= (second (:k x)) :null)) (update sim :stack conj x)
+                    (t/deep? d) (push-val sim [:A d] (list 'arbace.jvm.b2j.Rt/check (:e x) (deep-class d)))
+                    :else (push-val sim [:A d] (list 'cast (t/desc-sym d) (:e x)))))
+      instanceof (let [[x sim] (pop1 sim) n (first args)]
+                   (push-val sim :I (if (t/deep? n)
+                                      (list 'if (list '.isInstance (deep-class n) (:e x)) 1 0)
+                                      (list 'if (list 'instance? (t/class-sym n) (:e x)) 1 0))))
       monitorenter (let [[x sim] (pop1 sim)] (emit sim (list 'arbace.lang.BytecodeCode/monitorEnter (:e x))))
       monitorexit (let [[x sim] (pop1 sim)] (emit sim (list 'arbace.lang.BytecodeCode/monitorExit (:e x))))
       (refuse :opcode "the instruction " op))))
@@ -869,7 +885,7 @@
 
 (defn- label-expr [[h a :as e]]
   (case h
-    :class (t/class-sym a)
+    :class (class-expr a)
     :string a
     :int (list (quote Integer/valueOf) (list (quote unchecked-int) (long a)))
     :dynamic (condy-expr e)
@@ -957,7 +973,7 @@
     :float (list 'Float/valueOf (float-lit a))
     :double (list 'Double/valueOf (double-lit a))
     :string a
-    :class (if (absent? a) (list 'arbace.jvm.b2j.Rt/fail "NoClassDefFoundError" (ncdfe-name a)) (t/class-sym a))
+    :class (if (absent? a) (list 'arbace.jvm.b2j.Rt/fail "NoClassDefFoundError" (ncdfe-name a)) (class-expr a))
     :mtype (list 'java.lang.invoke.MethodType/fromMethodDescriptorString a (list '.getClassLoader (t/class-sym (mget :class))))
     :dynamic (conv (condy-expr b) (nth b 3) object-desc)
     (refuse :condy "ConstantBootstraps.invoke's static argument " (pr-str h))))

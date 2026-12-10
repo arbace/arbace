@@ -1223,3 +1223,329 @@ entries moved to the end unchanged, each with its note.
 - **Left:** `bin/repr-java attr-check --corpus samples` differs on one fact before and after these commits (`:names/type-tree` of
   TypeAnns.java's receiver parameter `@TypeUseA TypeAnns<T> this`: javac's type carries the annotation, the native one not), a
   pre-existing gap (its declines go from 14 to the known 3 with the fix). The jdk26u corpus (weekly) was not run.
+
+## 2026-12-10: window-1210, the morning's merges, the edges and the provenance at the final javac key
+
+- **Merges** (each its own commit, `bin/markers-check` after each): mac/next 20b6094e1 (`4b08e5f36`; the journal as next's
+  file followed by the window's entries, doc/mlir/ODS.md both sections kept), mac/gg12-1209 421eb8fc0 (`18b0141ce`; .gitignore
+  both lines), mac/d628-2-1209 cc2918245 (`17983a824`; the journal, D628-2's entry appended; jdk/provenance.edn), mac/jv4-1209
+  67e73f4bd (`7ac32193d`; jdk/provenance.edn's :files), mac/jv5-gaps-1209 995424d18 (`62ac9107b`; the Makefile's .PHONY line,
+  JV4's jvmi and JV5's javad targets both kept, and CLASSFILE-CROP-SURVEY.md, "As built: JV4" then "As built: JV5"). Fixes:
+  L13's two comments named `arbace.asm.tablegen` beside MLS6's move (now `arbace.tablegen`), and
+  `.tmp/jvmi` (JV4's bin/jvmi) had no row in test/gate/caches.edn (caches-test --coverage), now `5ca8d11e4`.
+- **Checks** on the merged tree: `bin/javac-vendor names` (0 Go names twice in either world: 7,519 and 11,167 classes),
+  `bin/j2g-unit` (563 pass), `make -s check-makefile`, `bin/records-check` (9 pairs, 0 problems), claude-md-test,
+  gate-key-crops-test, caches-test --coverage (after the row), crops-test and `bin/gate --costs` (rc 0) pass.
+- **The edges.** javac's tool at the merged key a60b2244e2f6 (10,081 s) built; `bin/javac-vendor edge` (the own recorder)
+  stopped: the kept :method-order of java/lang/invoke/MethodHandles lacked JB4's countedLoop overloads. The remedy the tool
+  names, the oracle tier by hand as on 2026-12-08 (622, 1a912ce2c): `bin/j2g-edge update --jvm` (2m43s) re-recorded jdk/edge.edn
+  (the classes the merged world now holds leave it: JB1-JB4's, JV4's six, ForkJoinPool$WorkQueue; JV5's
+  ForkJoinWorkerThreadFactory and its default join; HotSpot's orders of MethodHandles' countedLoop, ModuleLayer's and
+  java.lang.module's overloads), then `bin/javac-vendor edge` on the tool's questions (REPR_JAVA_STALE_OK=1: only the answers
+  moved) re-recorded javac's edge: java.lang.module's classes and four others leave it, and its :exists set of 7 classes is the
+  one D628-2's convert wrote and left uncommitted, so settled by the tool's own record. The frozen JVM's record of javac's edge
+  (`edge-verify --jvm`) equals it but for that set, which the JVM's run over the program and the forms never asks (`1a6b0075c`).
+  The edges moved the javac key, so the tool was built again at eb4a2b67a1d7 (8,076 s); there `edge-verify` passes with its
+  control (the edge a fixpoint).
+- **jdk/ and the provenance** (`914a5367e`): on the final tool, one after another, `bin/jrt-convert update` (4,364 of 4,364 forms
+  and 203 data files unchanged), `bin/javac-vendor convert` (2,512 files unchanged), `bin/clojure-tests --java-fixtures update`
+  (15 unchanged) and `bin/java-check --forms update` (428 tests, 880 files unchanged, 428 of 428 agree with the JDK's record):
+  only :repr-java (a3ff113d: D628-2 and JV5's gap A) and :host move. JV4's six jdk/forms files were JB1's already, byte for
+  byte (e28c47375). The same runs on the first tool (a60b) changed nothing else either. `bin/provenance-check` passes.
+- **JV5's gap B**: on the final tool `bin/repr-java javac -g --module-version 0.1 --module-source-path ...` over alliin's 281
+  sources gives 445 class files, manifest ed9d0ddb41f2..., the oracle record's :build, byte for byte the JVM javac's (12.6 s);
+  bin/javad's header notes it (`026f63b9c`).
+- Keys at the head: gate_key 81a76a4d66ce99c16e71, arbace_javac_key eb4a2b67a1d78fed32cd. The gate build is the coordinator's.
+
+## 2026-12-10: go-whim by its pin (the user retired the checkout)
+
+The user (2026-12-10 morning): "I've retired go-whim together with alliin and a few other checkouts from this host, while the remote
+origin is still there on github untouched." The essential gate's `scheme-read-essential` had failed on the absent `/root/go-whim`
+(12-09's masked gate); Scheme's whimsical, OCaml's whiml and C's crefactor corpora all read it in place, every pin at 80c49bf5
+(`main` of github.com/arbace/go-whim). Since `gowhim-1210` f42b726df (a Sonnet agent; next fast-forwarded to it): go-whim comes in by
+its pin as jdk26u does, `bin/lib/crops/gowhim.bash` (`$GOWHIM`, else `../go-whim` at the pinned commit, else the verified shallow fetch
+in the main checkout's `.tmp/go-whim/COMMIT`; worktrees and clean clones the main checkout's) and `bin/go-whim path|fetch|check|test`
+(the commit and the seven pinned trees, `crefactor/{cc,c23conf,c23conf/testdata,cemit,clisp}`, `whiml`, `whimsical`, held; a fetch
+verified in a `.part` directory before it is kept); the readers `bin/repr-scheme`, `bin/repr-c`, `bin/repr-ocaml`, `bin/lib/repr-c/*`,
+`bin/lib/ci/*` and `bin/gate --pins` use it; OCaml's literal `:root "/root/go-whim"` dropped; a caches row; Makefile targets. The
+library under `bin/lib/crops/` (already in `arbace_crop_paths`), so out of every key: `gate_key` 7ba746101d6c14baf188 at next
+20b6094e1 and at f42b726df. Proof: the fetch from GitHub (3 s) and `check`; `bin/go-whim test` (12, the negative controls a changed
+file, a wrong tree, a wrong commit, a corpora file out of step); `scheme-read-essential`'s command rc 0 (30 s); `bin/repr-ocaml corpus
+check`; `bin/repr-c ccdump-build`. The host chose the fetch by pin over a vendored copy (go-whim is not Arbace's to vendor whole).
+`bin/gate --pins` failed on three things unrelated to go-whim, left for the clean run's preparation: the host's Chez is 10.4.1 against
+the pinned 10.3.0 (its boot files absent), `bin/repr-python pins --check` in a worktree, and MLIR's oracle packs not on this host.
+The agent's last command carried a stray `pkill -f`, refused by the permission system (nothing ran).
+
+## 2026-12-10: mlir-essential's AOT row, a digest per architecture (the Mac)
+
+The masked gate's second failure (12-09): `mliri eval --aot`'s Integration/Dialect/Complex/CPU/correctness.mlir#1 printed another
+digest on amd64 (863c5ffc9f31626a) than the Mac's arm64 record (ae0728ad7b54874b). The Mac's cause (`mac/mliri-fma` 7b787ded9, next
+fast-forwarded to it): not fusion (the program built with every fusion off, `-gcflags=all=-d=fmahash=n`, printed the arm64 digest
+again) but the hardware's default NaN: `complex.pow((0,0), (-1,0))` makes its NaN by an invalid operation, x86's with the sign bit
+set (`-nan`), arm64's without; the amd64 text is the arm64 text with output lines 25 and 26 signed, rebuilt and its digest matched;
+upstream's test ignores the sign for this reason (llvm-project issue 58531). The fix: that row's digest is
+`{:amd64 "863c5ffc9f31626a" :arm64 "ae0728ad7b54874b"}`, judge-aot comparing the entry of the architecture the programs were built
+for (`MLIRI_AOT_ARCH`, `go env GOARCH`, bin/lib/repr-mlir/aot.bash), `--record` setting only that entry, a string digest judged as
+before; the NaN's sign left unmasked (the interpreter keeps the target's semantics; the other rows' NaN signs come from their data
+and agree on both); doc/mlir/MLIRI.md, "A digest per architecture". Crop paths only, no key moves (gate_key 7ba746101d6c14baf188).
+Proof: on arm64 the row passes and the two entries swapped fail ("1 rows differ", exit 1); on amd64 (the host, 2026-12-10) `bin/repr-mlir
+eval --aot --only` the row: 1 run, 1 pass, no row differs, rc 0.
+
+## 2026-12-10: the oracles' pins after the host's apk upgrade (queues 635, 637; the user's rulings)
+
+The host ran `apk upgrade` on 2026-12-08 and 12-09: python3 3.14.10-r1 to 3.14.11-r0, chez-scheme 10.3.0 to 10.4.1, so `bin/gate
+--pins` (the clean run's first step) failed on Python's and Scheme's oracle pins; a third failure, MLIR's oracle pack
+`mlir-oracle-results-llvm-23.1.7` (7e7fd1d2...), was the host's stale mirror of `oracle-packs` (`bin/oracle-records fetch` took it,
+the failing line already naming that command). The Mac's survey (queue 635) compared (a) re-pinning to the upgraded versions (Python:
+28,281 pack members and 49,278 reference runs re-recorded; Chez: 23 dumps, 15 essential dumps and the hand-made reader records) with
+(b) the pinned versions kept as fetched apks extracted into .tmp, never installed, as rustc is. The user (2026-12-10): "Keep 3.14.10",
+"Keep 10.3.0" (635-1 (b), 635-2 (b)). The host fetched the two apks from mirror.latigo.net (the one copy found that still serves
+both) into the main checkout's `.tmp/pinned-apks/x86_64/`: python3-3.14.10-r1.apk (549ed16b...) and chez-scheme-10.3.0-r2.apk
+(42394086...), each by its SHA-256 and by `apk verify` against Alpine's keys. Queue 637 (the Mac, `pinned-oracles-1210` 4423e8f5f,
+merged into next at 6e20ded55): `bin/repr-python oracle take|which` and `bin/repr-scheme chez take|which` extract them into
+`.tmp/python-3.14.10/root` and `.tmp/chez-10.3.0/root` (the main checkout's for worktrees and clean clones; dl-cdn then latigo
+when the local copy is absent, each by digest), the oracle steps and pin checks run on them (Python with
+`LD_LIBRARY_PATH=<tree>/usr/lib`: the binary has no RUNPATH, so the host's 3.14.11 libpython would load), a second mirror for the
+site-packages corpus (dl-cdn has dropped 5 of its 20 pinned apks); crop paths only, gate_key 7ba746101d6c14baf188 before and after.
+Proof on the host (a scratch worktree at 4423e8f5f): `:python c94aabf8...` and `:chez 1abe097a...`, the identities the records
+hold; `bin/repr-python pins --check` "the oracle, the tarball, the apks and the corpora hold"; `bin/repr-scheme pins check` with
+Chez 10.3.0's pinned tree; `bin/oracle-records verify scheme chez-dumps --sample 8`: 8 entries equal, the crossed pair differing
+(control passed). Left: the wheels' layout re-record needs the site-packages corpus's pinned pip (no pip in the python3 apk);
+638's guard line goes into 637's three new libraries when 638 merges.
+
+## 2026-12-10: the class-file crop's readiness (queues 636-651), every oracle toolchain pinned, the hosts' packages trimmed
+
+Recorded together from the host's notes, in the order they came. The Mac's queue built the class-file crop's light parts and its
+readiness for JV9's splice (636, 639-651; the user ruled 644-1, 645-1..3, 646-1..2 and 647-1..4, each as recommended); the host's
+agents pinned every oracle toolchain as extracted apks, never installed (the user: "pin the remaining oracle toolchains the same
+way"), after which the user removed the system copies and every package no project needs, on both hosts ("keep the divergence
+minimal"; doc/ALPINE.md); the window (window-1210) went to its gate build.
+
+- 636 done (the Mac, printer-fold-1210 354a9a984 on 1aa7f4d4d; report queue 40a3da779): repr/java's printer folds the
+  converter's expanded conditions back into && || ! (print.ae's fold-cond), a fold kept only when a model of cond-form and simplify
+  rebuilds the printed forms exactly; samples (23), baseline (173) and test/java/forms (447) print byte for byte as before; alliin
+  41, javac 7, jdk 57 files fold, each reading natively the same or closer (3 alliin files now equal the committed forms);
+  REPR_JAVA_PRINT_FOLD=0 prints as before; AssignmentExprent printed and read --no-javac equals its forms (the fold off: declined,
+  the control); peak 2.60 GB. Moves javac's key (repr/java), not gate_key. To merge with 638 into the window; javac's levels
+  (roundtrip samples,baseline,jdk plain and --text, the report's command) on a tool at the new javac key: a move to a pass
+  re-recorded from the whole run, a move to a fail back to the Mac.
+- 639 done (the Mac, jvm-row-1210 9d8be5903; report queue 8a2c50fb0): the class-file row's machinery, write-ahead: one reap
+  reader `:jvm-records` (agreeing with eval's judge 114 of 114), classes files test/jvm/divergences{,-aot,-print}.edn (-read in
+  goi's format), drafts test/jvm/row/{cells,crops,independence}.edn with row.ae to splice them (cells.edn and crops.edn untouched),
+  the fragment test/gate/crops/jvm.edn not spliced (gate.crops check 0 problems on a scratch splice, its control 2); on a scratch
+  cells.edn: read 134,671/0/0, eval 2,641/0/6 plus 108 pending (JV4's batch), AOT no check yet, print 88,286/0/0, 11 controls;
+  scored apart: completeness 74.0, maturity 82.7 (91.1 spliced), independence 99.9; F3 (a latent NPE in bin/reap on an unmapped
+  kind) fixed. The user (2026-12-10): 639-1 (a) the essential's javac-made classes as a pinned pack, 639-2 (a) the controls as
+  committed lists, 639-3 (a) check-b2j keeps the class-file results its stand-in rows were judged against. Queued 640 (those
+  applied) and 641 (JV8's light rest: ConstantBootstraps.invoke, the retained memory per lifted definition, the array registry).
+- 640 done (the Mac, jvm-row-1210 be6337a5e; report queue 690ec2341; keys unchanged): `bin/repr-jvm pack make|check`
+  (test/jvm/packs/essential.{tar.xz,sha256,members}, the readers taking corpora from the pack, falling back to the host's made
+  class files while none is committed; a JDK 25 stand-in of 264 members passes, one member altered fails at its pin), the control
+  lists test/jvm/controls-{read,symbolic,checks,eval}.edn read by the judges and crops-score (maturity 82.7 to 85.1 scored apart),
+  checks --corpora's own controls, eval_b2j's :refs (the case classed from them), :interpreted-speed removed, the .tmp/jvmi caches
+  row. The user (2026-12-10): 640-1 (a) the pack read first at every level; 640-2 (a) the pack made with --accept and the two
+  corpora (javac-samples-java, java-jls) re-recorded (their digests predate their 12-06..08 sources). The host's part after the
+  merge: `REPR_JAVA_EXE=.../javac-KEY20/arbace-javac bin/repr-jvm pack make --accept`, the counts and digests into
+  test/jvm/corpora.edn, `pack check`, the roundtrip, symbolic and checks --corpora re-records of those two corpora, one commit.
+- 641 done (the Mac, jv8-rest-1210 deda3241d on 27cf7ca91; report queue 23b80da43): ab13f184a interp (lambda classes
+  named per class definition: the memory kept per repeated definition fixed; 60 definitions on stage 0 flat 548 to 550 MB, the control
+  keeping them 553 to 635 MB; Java's essential interp 428 of 428), aac047963 the loader (ConstantBootstraps.invoke as JVMS 5.4.3.6 and
+  jdk26u define it; an EnumDesc label in switchIndex; moves gate, javac and runtime keys; proven only on the rebuilt executable),
+  3ca03fd31 b2j's Rt/condy (a condy-invoke fixture, classes, census; `bin/b2j units` 23 of 25, 0 fail, 13 controls), deda3241d the
+  survey. The user (2026-12-10), 641's four decisions as recommended: Enum$EnumDesc into jrt's world at the next world batch;
+  the loader's own lambda leak (Bytecode.lambdaKlass's setDefiningLoader, about 1.56 MB a definition) fixed in the next loader batch
+  (today's if ready); every lifted class b2j's loader after the re-seed carrying 6dc7341dd; arrays over nine dimensions in b2j
+  through java.lang.reflect.Array (no gate_key move). An incident on the VM: an agent's probe run directly on stage 0 under only a
+  soft GOMEMLIMIT grew to 63 GB and was OOM-killed (09:28, that process alone); the Mac's briefs now require a hard ulimit -v.
+  The window staged on wm-preview-1210 (next 59b8567e2, 636, 638 with the jvmi work-path fix, jvm-row-1210 be6337a5e, jv8-rest-1210):
+  gate_key e4637eb76d6f869aa47a.
+- A slip while staging: `git worktree add` failed (a path given as a revision), the `cd` after it failed, and the first
+  merge (mac/printer-fold-1210) ran in the main checkout, making a local merge commit on main (55f43b2e2); reset at once to
+  30ed9abef (`git reset --keep`), never pushed, no running process's script touched (heavy-lock unchanged); the staging then done
+  in its own worktree with the cd checked.
+- JV6 write-ahead (an Opus agent, jv6-1210 b890bec17 from jv5-gaps-1209; merged into the staged window c59ae19f7): `bin/javad
+  source variant|run|universe|standin` (each module: its -g:vars variant compiled again by javac on Arbace from
+  jdk/javac/platform-build.edn, decompiled `-g -s`, recompiled with the build's options, the decompiled tree first in the
+  --module-source-path pattern, a refused file taken out, at most 6 rounds), `test/jvm/source.ae`'s judges (same code: javap's view
+  over repr/jvm's bare forms; same class; byte for byte against the variant; 48 negative controls, every run), records
+  test/jvm/source-results.edn (empty, not recorded: the records must come from javad on Arbace), divergences-source.edn, the
+  essential list (264 classes), the rotation subset test/jvm/subsets-source.edn (apart from jvmi's subsets.edn, which
+  test/jvm/subsets.ae writes whole), three steps in the fragment (jvm-source-essential, jvm-source rotated, jvm-source-weekly) in
+  place of 639's placeholder. On the stand-in (alliin 6b82f937 on jdk26u's JVM, never a step): the nine modules 9,744 of 9,857 same
+  code, 19 classed (`:append-charsequence` 18, `:compound-concat-array` 1: the JDK build's -XDstringConcat=inline, which alliin's
+  rtg.jar never used: decompiler fixes owed for 100), 94 lost to the stand-in's heap (Character$UnicodeScript); byte identity at
+  alliin's measure 9,356 of 9,732 run (alliin had 9,499 of 9,862 on its rtg.jar); javac on Arbace refused nothing with whole modules
+  as context (slices of 50 made it refuse 31 class files that pass at 500: the records from whole modules). Costs: decompile 26-36 ms a
+  class, recompile 24, judge 10-15; the 68 modules about 30 min plus 12-17 x F min (F javad's slowdown against HotSpot). Gaps: javac
+  on Arbace's file manager refuses `--module-source-path M=DIR` (javac key; the pattern form works); the class count 9,857 against
+  alliin's 9,862 (alliin's list not in the harvest; the exit read as "every class file of the nine"). No key moved.
+- 642 (JB6, the VM; jb6-1210 1a9f0e881 on next 59b8567e2, no key moves): TestNG 7.3.0 (JCommander 1.82) and JUnit 5.13.4
+  (platform 1.13.4, opentest4j 1.3.0, apiguardian 1.1.2) at jtreg 8.1+1's pins, 13 Maven pins; native read on stage 0 TestNG 427 of
+  439, JUnit 632 of 637 (1,136 forms, 7.1 MB, test/java/frameworks/forms); 13 declines modules absent from stage 0's pack, 4 two
+  reader gaps; TestNGMain/JUnitMain give jtreg's verdict, behind JAVA_CHECK_FRAMEWORKS=vendored (6,417 plans unchanged unset, 1,083
+  changed set). Rulings (the user, 2026-12-10): 1 (a) run.ae requires the imported packages' namespaces from ARBACE_PATH; 2 (a)
+  vendored behind the variable until the interp proofs on the shipped executable, then the default with the clean-room runner a
+  negative control; 3 (a) TEST.properties' TestNG.dirs/JUnit.dirs honoured, re-recorded; 4 (a) the Guice/JSR 305 stubs kept, the 3
+  @CsvSource tests a divergence class; 5 (a) the reader gaps fixed in the javac window. Queue 643 does 1, 3, 4 (jb6-1210) and 5
+  (jb6-reader-1210).
+- The VM built jdk26u by the host's recipe (configure --enable-headless-only --disable-warnings-as-errors
+  --with-source-date=1787576400, make images; boot JDK 25.0.5.1 against the host's 25.0.4, gcc 15.2.0): gensrc 2,303 of 2,307 equal
+  (PlatformProps, UnixConstants: aarch64; CaseFolding: the boot JDK's Unicode; VarHandleGuards: getMethods' order), generated.sha256
+  26 of 26. The JDK image's path by `uname -m` (java26.bash, gate-run.bash, bin/gate, bin/javad, bin/repr-jvm; staged b84bb2452).
+  The user removed openjdk25-jdk, clojure, maven and go from this host (doc/ALPINE.md, next 15240fa08).
+- 643 part 5 (the VM; jb6-reader-1210 1bfd34315 on next 15240fa08): arbace/repr/java/scope.ae marks a type name's package
+  qualifier as naming a type (`q.Assert.ok(true)` no longer declines :names/hoist) and gives explicit type arguments on `new` their
+  :type (`new ArrayList<String>()` no longer declines :names/type-tree); two samples with controls; on stage 0 both read natively,
+  the other 19 samples unchanged, the frameworks TestNG 429 of 439, JUnit 634 of 637 (GuiceHelper reads; the 13 left the stage-0
+  pack's). javac key c5ebdc846947 -> 2a64a5ce91e7. Merged before 640's pack (the samples are javac-samples-java's source).
+- 643 parts 1, 3, 4 (the VM; jb6-1210 45a0c4041, no key moves): run.ae loads a test's imported library packages from
+  ARBACE_PATH transitively, a file whose superclass is not yet defined retried after it (JUnitMain on stage 0 reaches stage 0's world
+  gap Executable.getParameterAnnotations; unset, runner-test's 10 statuses unchanged); the class :csv-source-cut (t09733); java.check
+  honours TEST.properties' TestNG.dirs/JUnit.dirs (6,417 -> 6,410 tests; t05789-t05807 move to java-util-framework; 7 leave the
+  corpora, java/time t05417-t05420 and jdk/jdk t08104-t08106: 643-1 (a), the user, 2026-12-10, left out, :skip before).
+- The two hosts' packages synchronized (the user: "keep the divergence minimal"; doc/ALPINE.md "The Mac VM's packages", next
+  1004c41a4, 0bd8aedc3): on the VM apk add ca-certificates tzdata nodejs wabt wasmtime (+ names busybox-binsh ifupdown-ng mkinitfs
+  openssh-client-default), apk del gawk (awk was GNU awk there) binwalk sudo openssl-dev readline-dev xorriso squashfs-tools mtools,
+  names icu-data-en file ghc linux-headers make openssh-sftp-server rust unzip efibootmgr; on this host names alpine-conf apk-tools
+  build-base busybox busybox-mdev-openrc fakeroot openssl shadow xz xz-dev, lld23 unpinned (23.1.5 -> 23.1.7, llvm23's version).
+  Lines: host 81, VM 73, 69 shared; the rest the host's cloud provisioning, amd64's qemu-aarch64 emulation and reptyr, the VM's
+  linux-virt pin and three names the host's line leaves implied.
+- OCaml 5.5.0 pinned as extracted apks (the user, 2026-12-10; a Sonnet agent, ocaml-pin-1210 484327782, merged into next
+  e4e35a0f7): an apk upgrade of 2026-11-27 had moved the host's OCaml to 5.5.2, so ocdump-build refused and the oracle tier's
+  ocaml-dumps/ocaml-oracle were broken. The three 5.5.0-r0 apks per arch from mirror.latigo.net (dl-cdn dropped them), pinned in
+  tools/ocdump/ocaml-apks.sha256, extracted into .tmp/ocaml-5.5.0/root by bin/lib/repr-ocaml/ocaml-pin.bash (bin/lib/crops/apk-pin.bash),
+  wrappers setting OCAMLLIB first on PATH in bin/repr-ocaml and bin/oi; :host-ids :ocaml names the tree (absent without it). Proved
+  with the system OCaml hidden in a private mount namespace (ocdump-build, corpus check --host, samples, dumps samples, roundtrip
+  --cmi samples, ocamllex-check --host 38/38 with its control); a corrupted apk fails take. Alternatives: re-record against 5.5.2 (the
+  records name 5.5.0), OCAMLLIB global in bin/gate (leaks to every step). The system ocaml5 removable on both hosts.
+- WebAssembly's :oracle-packages record moved to the installed versions (wasmtime 50.0.1-r0, nodejs 26.13.1-r1, wabt
+  1.0.41-r0; next b63b705fd): no command runs them, no result re-recorded. LLVM/Clang 23.1.5 + lld 23.1.5 being pinned the same way
+  (llvm-pin-1210); the system llvm23/clang23 had moved to 23.1.7 (apk upgrades 2026-11-23, 12-05), bin/repr-llvm pins "NOT held",
+  clang's predefined macros differing in C++'s host check. The user apk-upgrades often for security fixes: every oracle toolchain
+  pinned by extraction (GHC, gcc/g++, riscv-none-elf-gcc, Chibi still system packages at their pins).
+- 644 (the VM; jv6-concat-1210 2aca0fb76 on jv6-1210, no key moves): the decompiler's two patterns fixed by a patch series
+  jvm/alliin/patches/ (0001 InvocationExprent's appendParamList casts to the called parameter's type when a more specific overload of
+  the same arity applies: 18 classes; 0002 updateAssignment rebuilds a compound assignment over javac's inline StringBuilder shape for
+  array and field targets: keytool Main), applied by GNU patch --fuzz=0 to the pinned tarball before every read and build, digests in
+  forms.edn :patches, the unpatched stand-in still held to JV5's oracle. 644-1 (a), the user, 2026-12-10 (alternatives: the forms
+  edited by hand, losing the Java review; a new archive). On the stand-in 9,763 of 9,857 same code (from 9,744), the 94 left the
+  stand-in heap's; divergences-source.edn empty.
+- LLVM, Clang and lld 23.1.5 pinned as extracted apks (the user, 2026-12-10; a Sonnet agent, llvm-pin-1210 5cb0964ca, merged into
+  next 64354929c with the OCaml pin's conflicts resolved as both and its "queue 639" corrected): nine apks per arch (llvm23, -libs,
+  -linker-tools, -test-utils, clang23, -libs, -headers, lld23, -libs) in tools/llvm/llvm-apks.sha256 from mirror.latigo.net, extracted into
+  .tmp/llvm-23.1.5/root; wrappers (LD_LIBRARY_PATH to the tree, clang's --config-system-dir; argv0 kept for opt's messages) since the
+  binaries' RUNPATH names /usr/lib/llvm23/lib; bin/repr-llvm llvm fetch|take|which; twelve scripts and bin/gate wired, :cxx/:llvm/:llvm-mc
+  recipes name the tree. Proved: strace shows nothing of the system LLVM read; pins check holds (478 probes); repr-cpp host check "the
+  recorded answers stand" (the 16 modes' macro differences gone); the live judge's probes 4/4 and llvmtest 43/43 with their controls;
+  link-nonalloc's oracle ok; :cxx's identity e2af4f03 equal to the records'. Alternatives: patchelf (changes the bytes, so the identity),
+  LD_LIBRARY_PATH exported (leaks), the system packages held at 23.1.5 (edge dropped them). The tree needs of the system only libffi,
+  libxml2, zlib, zstd-libs and gcc's toolchain. aarch64's apks pinned and verified, its tree not yet taken.
+- nodejs to be removed on both hosts (the user; no command ran it, no record was made by it: WAS18's oracle engine unused); Bun's
+  pin deferred until a command needs a JS engine (the user, 2026-12-10), at the latest the JS crop after the milestone.
+- 645 (the VM; jv7-1210 a1bf0bca3, keys unmoved): JV7's light part, the AOT route by decompilation: bin/jvmi aot (the case's
+  sources recompiled -g, decompiled by javad (bin/javad decompile, new), recompiled by javac, JV6's same-code check against eval's own
+  class files gating, read --no-javac, a --build-program directory; shards by java.check's compiled level), test/jvm/eval_aot.ae
+  judging into check-aot.edn (eval's format plus :refused, :unbuilt), test/jvm/controls-aot.edn. 17 of 20 sample cases reach their
+  forms; j2g's analysis of them 0 failures (2.87 GB); the 3 stopped at javac: (a compound pre-decrement's order, an empty enum switch,
+  a local class's captured constructor argument): queue 646. Rulings (the user, 2026-12-10): 645-1 (a) the -g variant, the same-code
+  check gating (eval's class files gated 13/20; the check beside 18/20, a pass possibly of different code); 645-2 (a) the survey's
+  stage prefixes plus repr/java:; 645-3 (a) the java corpus only (428), the loader's mutants and the frozen jar n/a or b2j's at JV9.
+  The VM's review reran the 8 judge proofs and 3 routes. LLVM's pin gained scudo-malloc (lld's multi-call driver; the VM's aarch64
+  check, next 68ac9ced3), bin/lib/ci/musl's note to stderr (it reached FileCheck through the MLIR runner's stdout).
+- 646 (the VM; jv7-three-1210 e6602aef5, keys unchanged): the decompiler's three AOT-route patterns as patches 0003-0006 (series
+  751a9995, forms c664ae07; t06155 two causes, two patches): the three cases 14/14 classes same code, the repros 26/26 with each patch
+  necessary, JV6's nine unchanged (9,763 of 9,857, every row 644's), 83 essential cases routed 73 -> 76. Rulings (the user, 2026-12-10):
+  646-1 (a) the two patches apart; 646-2 (a) the seven left (five not-same-code: a for-init scope, a lambda's cast, a constant through
+  an instance, a try-with-resources return, a foreach over a type variable's array; a javac refusal; a native-read decline) wait for
+  the whole run's classing.
+- Chibi 0.12 and riscv-none-elf-gcc 16.2.0 (binutils 2.45.1, newlib 4.6.0.20260123) pinned as extracted apks (the user; a Sonnet
+  agent, smallpins-1210 a9b0b2cbf, merged into next d05b69170): :chibi's identity fa919cb9 unchanged (the recipe hashes the real
+  binary); bin/si r7rs --chibi 1227/1234 as recorded, also with the system Chibi hidden; gcc16-rtlib.tar.xz rebuilt byte for byte from
+  the tree, also with the system's riscv dirs hidden. The system chibi-scheme, gcc-cross-embedded (eleven cross compilers) and newlib
+  can go. The system chez-scheme removed on both hosts (lz4-libs named for the pinned tree), ca-certificates removed (HTTPS on
+  ca-certificates-bundle), test/java/audited-marker-test.bash's part C moved from joker to stage 0.
+- GCC 15.2.0 pinned as extracted apks (the user; an Opus agent, gcc-pin-1210 4b535cff6, merged into next 415c8e7a4): 21 apks a
+  machine (gcc, g++, libstdc++-dev, libstdc++, libgcc, libgcc-static, libgomp, libatomic 15.2.0-r9; binutils 2.45.1-r1; musl, musl-dev
+  1.2.6-r7; fortify-headers 3.0.2; gmp-dev and pcre2-dev, whose headers test/c/host/headers.sha256 names; gmp, mpfr4, mpc1, isl26, zlib,
+  zstd-libs, jansson, which cc1, cc1plus, as and ld load) in tools/gcc/gcc-apks.sha256, extracted into .tmp/gcc-15.2.0/root by
+  bin/lib/repr-c/gcc-pin.bash; wrappers with --sysroot=TREE and an -iprefix to a missing directory (a relocated driver's own -iprefix put
+  C++'s gcc include directory before /usr/include: the g++ search-list check found it; -B and -nostdinc rejected); paths read back as the
+  host's (gcc_pin_unroot); the pinned clang's wrappers take the GCC tree as sysroot when taken. :gcc b0a52aaa and :cxx e2af4f03 unchanged;
+  repr-c and repr-cpp host check, target oracle and verify-pack hold, also with the system gcc's directories and binaries hidden; strace
+  shows only musl's loader outside the tree. The system gcc stays (the system's compiler) and follows upgrades. The system Chibi,
+  gcc-cross-embedded and newlib removed on both hosts (36 packages, 1.4 GB); the lines 63 and 56, 52 shared.
+- The user's further removals, after a search for packages no project needs: `apk del alsa-lib-dev cups-dev fontconfig-dev
+  autoconf automake gdb perf` on both hosts (this host 76 packages, ~290 MB; the Mac 81): jdk26u's build dependencies (added back with
+  the boot JDK to rebuild jdk26u), automake used by nothing, gdb and perf by no project. Checked: every pinned tree's NEEDED libraries
+  resolve (both hosts), the jdk26u image runs, the pinned Python's C modules import, a GHC program links. The lines: this host 56, the
+  Mac 49, 45 shared (next 433e00aff). Kept as the user's own tools (no project uses them): pigz, rsync, hyperfine, bat, fastfetch, ugrep,
+  tree, doas, htop, atop, tmux, mosh, vim, ffmpeg, github-cli.
+- GHC 9.14.1 pinned (ghc-pin-1210 fdab96883, an Opus agent): one apk a machine, relocatable as shipped (RUNPATH by $ORIGIN,
+  ${pkgroot}, $topdir), the apk's usr/bin scripts re-rooted into .tmp/ghc-9.14.1/bin; :ghc b9908216 unchanged. Found: GHC writes its
+  libdir into CPP's line markers and native-inputs, so the tree's live answers differed from records made at /usr/lib/ghc-9.14.1 (8 CPP
+  dumps). Sent back before the merge: read the tree's paths back as the installed ones (as gcc_pin_unroot), no re-record.
+- 647, the Mac's readiness audit of the .class crop (jvm-ready-1210 adf9ebcc5: javad-build's :cmd, :na-rule's AOT scope, NO PACK
+  YET marks; scratch splice 74.9/93.5/99.9 as recorded, 99.9/100.0/99.9 with tonight's records). The user ruled all four (a): 647-1 the
+  frozen corpus's :frozen-core and :frozen-shadowed n/a (the frozen design's consequence), the four world/loader gaps fixed; 647-2
+  bytecode-check's 900 HotSpot-verdict mutants beside (judge 1.0); 647-3 an AOT case passes when either route passes it (a reap reader
+  rule with a control); 647-4 a :kind :build javad-build step keying the host :javad, javad-check weekly. Queue 648 builds them.
+- The window (window-1210 733bde6e4, an Opus agent): next, gg12-1209, d628-2-1209, jv4-1209 and jv5-gaps-1209 merged; javac's tool
+  built twice (the first build's edge stopped on JB4's countedLoop overloads: `bin/j2g-edge update --jvm`, then javac's edge on the
+  tool's own questions, 1a6b0075c; the second build at eb4a2b67 verifies its edge); jdk/, javac's forms, the fixtures and Java's forms
+  unchanged but :repr-java and :host; JV5's gap B resolved (alliin's 281 sources by javac on Arbace -g --module-version: 445 class files,
+  the oracle's :build manifest byte for byte). Its gate build at 81a76a4d started 12:47 (its own stage 0: gg12's seed scripts move the
+  stage 0's pins line).
+- The user removed /root/.debug (perf's build-id cache, 920 MB; no reader once perf was removed). abseil-cpp kept (mosh -> libprotobuf).
+- GHC's pin merged into next (c977c08d6; ghc-pin-1210 6204f95a5 + 2c543e599): mapping the paths was not enough (the helper hashes
+  each CPP-marked file by its path, GHC's interfaces hash them as dependent files; a helper change moves hsr_helper_hash, in every
+  record's key), so bin/repr-haskell and bin/hsi re-run themselves under `unshare -m` where the tree's usr/lib/ghc-9.14.1 is at
+  /usr/lib/ghc-9.14.1 (bound over the host's, else the tree's usr/lib overlaid read-only), ARBACE_GHC_NS=0 off; GHC's cc is the host's
+  gcc (the pinned gcc's --sysroot wrote its header paths into hsc2hs's records: 57 native-inputs entries). Proved on the tree, also with
+  the host's ghc hidden: verify-records the worktree's 11 interfaces alone (control, the namespace off: 19), array and deepseq 16 of 16,
+  native-inputs 337 of 337 (control 360 diff lines). Pre-existing, found: haskell-native-oracle lists test:rare S1-S4 but test/haskell/rare/
+  was never committed (cc6d2bf10, 2026-11-07); stg-progs' samples/LibSystem stale with the host's ghc too. Residual: hsc2hs's native
+  inputs follow the system gcc's headers.
+- The system ghc removed on both hosts (`apk add gmp-dev libffi-dev && apk del ghc`, the user; 8 packages, ~1.75 GB here): native-inputs 337 of 337 on the pinned GHC with no system ghc; the lines 57 and 50, 46 shared, the differences the 15 accepted (next 07c99b139). The user closed the day's Alpine simplification; this host's world equals the doc's line, no leftover of the day's removals, the nine pinned trees present.
+- 648 done (the Mac): jvm-rulings-1210 d880d14f6 builds 647-1..4 on crop paths, keys unmoved (003bc9eed the two n/a; 2fa859294
+  bytecode-check's 900 beside by the reader's :split-part, the AOT routes one :any-of check, bin/reap --self-test 19 cases with controls;
+  d880d14f6 javad-build :kind :build, the host :javad keyed by the program's key file, the weekly javad-check with p1's plain-vs--g
+  control, gate.crops check reporting an undeclared host). jvm-world-1210 739e8cf3c (RT.load's __init from a bound class loader, the
+  :load-class-files case) moves the three keys: the next window's. Scratch splice: 99.9/100.0/100.0 with tonight's records. 649 posted:
+  the planner's three refusals of the fragment (:frozen without :jdk, :never-loads on gate hosts, the essential pack's pin).
+- Go's module cache /root/go stays on this host (it also holds the crops' corpora: ccorpus2, cc/v4, repr/go's); the Mac VM's,
+  empty, removed by the user (015015b34, 5e4f73b32).
+- 649 done (the Mac; jv9-plan-1210 392b0cc68 on jvm-rulings d880d14f6, keys unmoved): the seven :frozen steps only read the
+  jar's bytes (:frozen dropped, the pin test/oracle/frozen-jar.sha256 kept in :pins: the :frozen identity, gate-run.bash:155); the 13
+  :never-loads steps moved to program hosts (:prog, :javac-prog), REPR_JAVA_EXE="$GATE_JAVAC" as the core's steps; the planner's new
+  unkeyed :awaits-pins (a step absent while a listed pin is not made; gate.crops check reports a stale mark; test/gate/awaits-pins-test.bash
+  8 of 8); jvm-world-1210 ba470f161 writes a program's key through a temporary name (test/gate/program-key-test.bash 5 of 5; the next
+  window's keys gate c3f8f839, javac cc1aa0bd, runtime 054902a5). The fragment spliced: --plan, --nightly, --weekly, --oracle rc 0.
+- 650 done (the Mac; jv9-jar-1210 d43a1ceb3, keys unmoved): bin/lib/crops/frozen-jar.bash's crop_frozen_jar, the frozen jar's
+  bytes by pin without a JVM (FROZEN_JAR, the checkout's .tmp/oracle-frozen, the main checkout's; a wrong copy refused, status 2; none,
+  status 1, naming frozen_jar; strace: 37 execve, no java); bin/repr-jvm and bin/jvmi use it. 651 posted: a named corpus or list that
+  resolves to nothing fails the row's checks.
+- An Opus agent on hs-rare-1210: test/haskell/rare/ (native-check's test:rare S1-S4) never committed since cc6d2bf10, so the
+  oracle tier's haskell-native-oracle fails as committed; the originals sought (unreachable objects, worktrees), else rebuilt from
+  doc/haskell/NATIVE.md's description; stg-progs' samples/LibSystem's stale record traced.
+
+## 2026-12-10: doc/KERNEL-DEMO-SURVEY.md landed alone (kernel-demo-survey-1207; its 2026-12-07 entry summarized here)
+
+653-F4 (a) (the user, 2026-12-10): of the six branches on mac with no home, kernel-demo-survey-1207 lands before GG3's tag and the
+other five are bundled then deleted from mac (doc/GREAT-GREAT-SURVEY.md §8.1). The branch's journal entry, dated 2026-12-07, was
+written to the journal that ends at the tag `arbace-reaps-15-crops-v1` (2026-12-08) and was never merged, so this journal cannot take
+it in date order; the survey document lands alone (via gg3-prep-1210) and its entry is summarized here, the full text at commit
+`5813d4821` (in GG3's bundle of the branch):
+
+- 2026-12-07, at the user's request: the kernel-demo quest surveyed, in the spirit of ghidra-demo: a minimal virtualized amd64 Linux
+  pinned in a separate repo, read by Arbace into forms, translated to Rust, compiled by rustc and booted on KVM exactly as the C
+  original. Design and light probes only, proposals KDS1-KDS15. The pin: kernel.org's Linux 7.3.8 (linux-7.3.8.tar.xz, 162,697,748
+  bytes, SHA-256 92e118f3..., equal to sha256sums.asc's line; its PGP signature not checked). The build: tinyconfig plus a 16-line
+  fragment (64BIT, PRINTK, TTY, SERIAL_8250 and its console, HYPERVISOR_GUEST, PARAVIRT, KVM_GUEST, PVH; no MODULES, BLOCK, NET,
+  BLK_DEV_INITRD), gcc 15.2 and binutils 2.45.1, KBUILD_BUILD_* fixed: vmlinux 8,369,328 bytes from 539 C TUs and 27 .S, bzImage
+  918,528. The boot: a 349-line scratch VMM in Go on /dev/kvm booted it to "Kernel panic - not syncing: No working init found." in
+  0.74 s, 129 lines, only `kvm-clock: using sched offset` varying across boots. repr/c's probe: lib/string.c read whole once
+  `__typeof_unqual__` and `const __auto_type` were spelled around (both later supported, K1's fixes); extended asm read as text,
+  not SPEC §7.9's form. The pinned rustc 1.99.1: core for x86_64-unknown-none, a probe crate with code-model=kernel, AT&T asm!,
+  asm goto, link_section initcalls and a C-variadic definition (stable since 1.99.0), byte-identical twice. The design: c2r, C forms
+  to Rust forms (j2g's principles), per-TU Rust objects swapped into the kernel's own build, the transcript judged line by line with
+  four recorded classes and controls; milestones K0-K8. Since then K1 is done (2026-12-08, journal of that day at the tag).

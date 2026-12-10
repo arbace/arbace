@@ -8,6 +8,7 @@
 #   plan_inputs DIR      DIR/files.sha256 and DIR/hosts.edn, run_plan DIR [--rerun]: the plan
 #   step NAME HEAVY CMD  one step, logged, timed, measured (GT1); a heavy one under GATE_HEAVY_CMD
 #   record_pass, load_plan, run_one, report, pre_step, run_chain, chains_of, names_of
+#   stage0_builds DIR    whether bin/seed --build will build DIR (bin/seed --kept), for stage0's heavy lock (queue 655)
 #   inputs_unchanged NAME  the plan's file, pin and logic lines hashed again before a pass is recorded
 #   gate_prune [--dry-run] [--cheap] [--worktrees]  the store and the executables trimmed (GTS27 (a)); since GD4 every
 #                        cache of test/gate/caches.edn by its rule (GDS17 (a)); --cheap its cheap rules alone (a gate's start,
@@ -596,11 +597,22 @@ report() {  # report NAME: a step's outcome, times, memory and summary lines
   [ "${sum_re[$n]:--}" = - ] || grep -E "${sum_re[$n]}" "$logs/$n.log" | tail -"${sum_n[$n]}" | sed 's/^/     /'
 }
 pre_step() {  # pre_step NAME REGEX LINES CMD...: before the plan, one after the other
+  # (queue 655: pre_heavy=yes, the caller's, runs it as the plan runs a :heavy true step, under GATE_HEAVY_CMD with
+  # ARBACE_HEAVY_HELD=1 inside, its admission GATE_STEP_MEM_GIB as HEAVY_MEM_GIB: bin/gate's stage0 when it builds)
   local name=$1 re=$2 nl=$3; shift 3
-  step "$name" "" "$@"; sum_re[$name]=$re sum_n[$name]=$nl; report "$name"
+  step "$name" "${pre_heavy:-}" "$@"; sum_re[$name]=$re sum_n[$name]=$nl; report "$name"
   if [ "$(cat "$logs/$name.status")" != 0 ]; then
     tail -20 "$logs/$name.log"; echo "== gate FAILED ($(secs "$start"))"; exit 1
   fi
+}
+# stage0_builds DIR: status 0 when the stage0 pre-step (bin/seed --build) will build DIR, 1 when it keeps it (queue 655,
+# report 654's F5: only a build needs the heavy lock; a kept stage 0 takes seconds). bin/seed --kept DIR answers (the pin, Go's
+# pin, the scripts' digest, the executables: builds nothing, reads no archive), its line on stdout; ARBACE_SEED_FORCE=1 builds.
+# --kept is --build's rule or stricter (it also holds seed.sha256 to the pin), so a "kept" here is never a build there
+stage0_builds() {
+  if [ "${ARBACE_SEED_FORCE:-}" = 1 ]; then echo "ARBACE_SEED_FORCE=1"; return 0; fi
+  "$root/bin/seed" --kept "$1" 2>&1 && return 1
+  return 0
 }
 chain_steps() {  # chain_steps PHASE CHAIN: its steps in the plan's order
   local n

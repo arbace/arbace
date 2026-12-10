@@ -3,8 +3,9 @@
 ;; test/jvm/check-eval.edn, a corpus an entry:
 ;;   {:cases N :pass N :score X :passes "SHA-256 of the passing ids, sorted, a line each" :message-differ N
 ;;    :non-pass [[ID RESULT REASON] ...]}
-;; :score the cases' weight passing (bytecode-check's 900 mutants 0.5 a case: their verdicts HotSpot's recorded ones; every
-;; other case 1: its own verdict, the JVMS's or jtreg's); :message-differ the format cases that pass with another message than
+;; :score the cases' weight passing (every case 1: its own verdict, the JVMS's or jtreg's; bytecode-check's 900 mutants by the
+;; verdicts the JVMS states, the reviewed record test/jvm/bytecode-jvms-verdicts.edn, since JVS13 (a), 0.5 a case before, when
+;; HotSpot's recorded verdicts judged them); :message-differ the format cases that pass with another message than
 ;; HotSpot's (a sub-level, reported, not counted). A corpus run passes when its entry is the record's (a recorded pass that
 ;; fails, a new non-pass, a non-pass that passes now: each a failure, named), every non-pass is in a class of
 ;; test/jvm/divergences-eval.edn (goi's format: the first class whose :tests names the case or whose :match finds
@@ -12,8 +13,8 @@
 ;; in Java's interp level's record is in that level's class, :as-forms) and every negative control failed as it must: the java corpus's
 ;; (test/java/controls.edn's subjects judged against another test's verdict, rows c00001...), the frozen corpus's (a namespace
 ;; the executable holds loaded parent-first: its fns none of the class files', row control/frozen/NS), the format corpus's (each mutant's
-;; verdict against another class's stated one: test/jvm/eval_cases.ae's rows carry the verdict seen) and bytecode's (each mutant's
-;; verdict against HotSpot's for the mutant after it). --record writes the run's corpora's entries (the others kept). On the tools'
+;; verdict against another class's stated one: test/jvm/eval_cases.ae's rows carry the verdict seen) and bytecode's (each passing
+;; mutant's verdict judged against the wrong verdict, the other of ok and VerifyError than the one stated: none may pass). --record writes the run's corpora's entries (the others kept). On the tools'
 ;; host:
 ;;
 ;;   EXE test/jvm/eval.ae [--record] [--corpora C,...] RESULTS...
@@ -35,7 +36,8 @@
 
 (defn- control? [^String id] (boolean (or (re-matches #"c\d{5}" id) (str/starts-with? id "control/"))))
 
-(defn- weight [^String id] (if (str/starts-with? id "bytecode/mutant/") 0.5 1.0))
+;; every case 1 (JVS13 (a): the 900 mutants' verdicts the JVMS's, reviewed; 0.5 a case while HotSpot's recorded ones judged them)
+(defn- weight [^String id] 1.0)
 
 ;; a reason as recorded: what varies from run to run masked (an allocation's sizes, an identity hash code)
 (defn- stable ^String [why]
@@ -72,7 +74,7 @@
 
 (defn- write-records [f m]
   (spit f (str ";; jvmi's eval cases (bin/jvmi check --record; doc/classes/CLASSFILE-CROP-SURVEY.md §7.3, \"As built: JV4\"): per corpus,\n"
-               ";; its cases, those passing, the score (bytecode-check's 900 mutants 0.5 a case, the rest 1), the SHA-256 of the passing\n"
+               ";; its cases, those passing, the score (a case 1; bytecode-check's 900 mutants by the JVMS's stated verdicts, JVS13 (a)), the SHA-256 of the passing\n"
                ";; ids (sorted, a line each), the format cases passing with another message than HotSpot's, and every non-pass with its\n"
                ";; reason. Written by bin/jvmi check --record; read by test/jvm/eval.ae. Read with the Clojure reader.\n{"
                (str/join "\n " (for [[k v] (sort-by key m)]
@@ -123,8 +125,11 @@
   (let [java-ctl (for [[id _ r why] ctl] [id r why])
         fmt (for [[id c r why] rows :when (and (= c "format") (= r "pass"))]
               [(second (str/split id #"/")) (second (re-find #"^stated (\S+)" (str why)))])
-        mut (for [[id _ _ why] rows :when (str/starts-with? id "bytecode/mutant/")]
-              (rest (re-find #"seen (\S+), HotSpot's (\S+)" (str why))))]
+        ;; bytecode's passing mutants: [seen stated], each judged against the wrong verdict (the other of ok and VerifyError)
+        mut (for [[id _ r why] rows :when (and (str/starts-with? id "bytecode/mutant/") (= r "pass"))]
+              (rest (re-find #"seen (\S+), stated (\S+)" (str why))))
+        wrong {"ok" "VerifyError" "VerifyError" "ok"}
+        mut-judged (for [[seen stated] mut :when (wrong stated)] (= seen (wrong stated)))]
     (doseq [[id r why] java-ctl :when (= r "pass")]
       (fail "control passed:" id "(a test's run judged against another test's verdict passes: the judge passes what differs)"))
     (when (seq java-ctl)
@@ -146,11 +151,10 @@
                                                  [(if (some true? judged) "pass" "fail")
                                                   (str (count judged) " passing cases' verdicts against another class's, "
                                                        (count (filter true? judged)) " the same")])
-                                  :bytecode-next (when (seq mut)
-                                                   (let [seen (map first mut) next-w (rest (concat (map second mut) [(second (first mut))]))
-                                                         differ (count (remove true? (map = seen next-w)))]
-                                                     [(if (zero? differ) "pass" "fail")
-                                                      (str (count mut) " mutants' verdicts against the next mutant's HotSpot verdict, " differ " differing")]))
+                                  :bytecode-wrong (when (seq mut-judged)
+                                                    [(if (some true? mut-judged) "pass" "fail")
+                                                     (str (count mut-judged) " passing mutants' verdicts against the wrong verdict, "
+                                                          (count (filter true? mut-judged)) " the same")])
                                   nil)]
                       :when row]
                   [(str (:id c)) (first row) (second row)])]
@@ -163,13 +167,12 @@
         (println "jvmi eval: format's negative controls:" (count judged) "(each passing case's verdict against another class's),"
                  (count (remove true? judged)) "failing as they must")
         (when (or (empty? judged) (some true? judged)) (fail "format's controls: one passed or none was made"))))
-    ;; bytecode: each mutant's verdict seen judged against HotSpot's verdict of the next mutant
-    (when (seq mut)
-      (let [seen (map first mut) next-w (rest (concat (map second mut) [(second (first mut))]))
-            differ (count (remove true? (map = seen next-w)))]
-        (println "jvmi eval: bytecode's negative control: the" (count mut) "mutants' verdicts against the next mutant's HotSpot verdict,"
-                 differ "failing")
-        (when (zero? differ) (fail "bytecode's control: every verdict equals the next mutant's (the judge cannot tell)")))))
+    ;; bytecode: each passing mutant's verdict seen judged against the wrong verdict (JVS13 (a)): every judgment must fail
+    (when (some #(str/starts-with? (first %) "bytecode/mutant/") rows)
+      (println "jvmi eval: bytecode's negative control: the" (count mut-judged) "passing mutants' verdicts against the wrong verdict,"
+               (count (remove true? mut-judged)) "failing as they must")
+      (when (or (empty? mut-judged) (some true? mut-judged))
+        (fail "bytecode's control: a mutant's verdict passed against the wrong verdict, or none was judged (the judge cannot tell)"))))
   (when record?
     (let [m (merge rec (into {} (for [c corpora :when (contains? by c)] [(keyword c) (entry (by c))])))]
       (write-records records-file m)

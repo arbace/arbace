@@ -1,0 +1,966 @@
+;; JVS13 (a), the review of bytecode-check's 900 mutants against the JVMS (the user's ruling of 2026-12-10; doc/classes/
+;; CLASSFILE-CROP-SURVEY.md, "As built: JVS13 (a), the mutants reviewed against the JVMS"). The review's instrument and its record's
+;; checks, on the tools' host:
+;;
+;;   - the instrument: a class file's structure read here (no other reader), and its methods checked by the JVMS's rules as
+;;     chapter 4 states them, transcribed from its text: 4.9.1's static constraints over every instruction, then 4.10.1's type
+;;     checking (methodWithCodeIsTypeSafe: mergeStackMapAndCode, methodInitialStackFrame, handlersAreLegal, mergedCodeIsTypeSafe,
+;;     each instruction's rule of 4.10.1.9) for a class file of version 50 or more, 4.10.2's type inference (the data-flow analyzer,
+;;     its merges) for one before 50. Each refusal names the rule it fails and where. Neither HotSpot nor Arbace's loader
+;;     (arbace.lang.Bytecode) is asked: the class hierarchy the assignability rules need is the bases' own class files and the
+;;     Java SE API's (java.lang.Class on the tools' host for its classes' superclasses and interface flags).
+;;   - each mutant described by its change (test/bytecode/check.ae's generator: the byte, the method, the instruction before and
+;;     after) and its class of the review, the change's kind and the rule that decides it.
+;;
+;; The record, test/jvm/bytecode-jvms-verdicts.edn (written by `derive --record`, then reviewed: its classes' rules stated, its spot
+;; checks and every disagreement with HotSpot analysed by hand), is the mutants' judge (test/jvm/eval_cases.ae's bytecode-mutants,
+;; test/jvm/checks.ae's :recorded). A script:
+;;
+;;   EXE test/jvm/bytecode_jvms.ae derive [--record]   each mutant's verdict and rule derived; --record writes the record's mutants
+;;                                                      and classes (the review's text, :review, kept); without it, the derivation
+;;                                                      against the record: every entry the same, each spot check's id and verdict
+;;   EXE test/jvm/bytecode_jvms.ae bases                every method of the three bases checked by the instrument: all pass
+;;   EXE test/jvm/bytecode_jvms.ae show ID...           a mutant's change, verdict and rule (hello/m0012 ...)
+;;   EXE test/jvm/bytecode_jvms.ae oracle               the oracle tier's comparison (by hand, never the judge): the record's
+;;                                                      verdicts against HotSpot's recorded ones (test/bytecode/expected.edn); every
+;;                                                      disagreement must be one the record's :review lists, with its analysis
+;;   EXE test/jvm/bytecode_jvms.ae control              the record's negative control: each mutant judged against the stated verdict
+;;                                                      of the next mutant whose verdict is another, which must fail every time
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.bytecode-jvms
+  (:require [arbace.string :as str]))
+
+(def record-file "test/jvm/bytecode-jvms-verdicts.edn")
+(def classes-dir (or (System/getenv "REPR_JVM_BYTECODE_CLASSES") "test/bytecode/classes"))
+
+(defn- read-bytes ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; failing a rule
+
+(defn- refuse
+  "A refusal: RULE (a keyword of `rules`), WHERE (a pc or nil) and a description of what fails."
+  [rule where & msg]
+  (throw (ex-info (apply str msg) {::rule rule ::pc where})))
+
+(def rules
+  "Each rule a refusal names: the JVMS's clause (Java SE 26) and what it states."
+  {:opcode-undefined   "4.9.1: only the instructions of 6.5 may appear in the code array; the reserved opcodes 202 (breakpoint), 254 and 255 (impdep1, impdep2) and the unassigned 203-253 never"
+   :code-past-end      "4.9.1: the last byte of the last instruction is at index code_length - 1 (an instruction's operands within the code array)"
+   :wide-operand       "4.9.1, 6.5 wide: wide modifies only iload, fload, aload, lload, dload, istore, fstore, astore, lstore, dstore, ret and iinc"
+   :jsr-version        "4.9.1: in a class file of version 51.0 or above neither jsr nor jsr_w appears; 4.10.1.9: the type checker has no rule for jsr, jsr_w or ret (a method that uses one is not type safe)"
+   :local-index        "4.9.1: a load's, store's, iinc's or ret's local variable index is less than max_locals (a long's or double's index plus one too)"
+   :cp-index           "4.9.1: an instruction's constant pool operand is a valid index into the constant_pool table, of the kind its instruction names"
+   :ldc-kind           "4.9.1: ldc and ldc_w name a loadable entry of category 1 (int, float, String, Class, MethodType, MethodHandle, a Dynamic of a category 1 type), ldc2_w a long, double or Dynamic of J or D; MethodType and MethodHandle from version 51.0"
+   :invoke-special-name "4.9.1: only invokespecial invokes an instance initialization method <init>; no instruction invokes <clinit>; invokedynamic's name neither"
+   :invokeinterface-count "4.9.1: invokeinterface's count operand is the arguments' size plus one (4.3.3), its fourth operand byte zero"
+   :invokedynamic-zero "4.9.1: invokedynamic's third and fourth operand bytes are zero"
+   :newarray-atype     "4.9.1: newarray's atype is one of T_BOOLEAN (4) ... T_LONG (11)"
+   :new-array          "4.9.1: new's constant pool entry names a class or interface type, not an array type"
+   :anewarray-dims     "4.9.1: anewarray creates an array of at most 255 dimensions"
+   :multianewarray-dims "4.9.1: multianewarray's dimensions operand is at least 1 and at most the array type's dimensions"
+   :switch-bounds      "4.9.1, 6.5 tableswitch: low is at most high"
+   :switch-sorted      "4.9.1, 6.5 lookupswitch: npairs is at least 0 and the match-offset pairs are sorted by match; 4.10.1.9 lookupswitch: sort(Keys, Keys)"
+   :branch-target      "4.9.1: each branch's and switch's target is the opcode of an instruction of the method; 4.10.1.6 targetIsTypeSafe: a target has a stack map frame (frames only at instructions, 4.10.1.5 mergeStackMapAndCode)"
+   :frame-reserved     "4.7.4: a stack_map_frame's frame_type is one of the defined ranges (128-246 are reserved), a verification_type_info's tag 0-8"
+   :frame-offset       "4.7.4, 4.10.1.5 mergeStackMapAndCode: every stack map frame is at the offset of an instruction, the frames in increasing order"
+   :frame-locals       "4.7.4 (append_frame, full_frame: it is an error if a local's index is greater than the maximum number of local variables; chop_frame: if k is larger than the previous frame's locals); 4.8 leaves StackMapTable out of format checking, so the frame is verification's: not type safe, a VerifyError (4.10.1, 5.4.1)"
+   :frame-stack        "4.7.4 (full_frame: it is an error if a stack entry's index is greater than the maximum operand stack size; the stack of a same_locals_1_stack_item frame is one the instructions reaching it pushed, held to max_stack by 4.10.1.4's operandStackHasLegalLength); 4.8 leaves StackMapTable out of format checking, so the frame is verification's: not type safe, a VerifyError (4.10.1, 5.4.1)"
+   :frame-uninit       "4.10.1.4, 4.10.1.9 new: Uninitialized_variable_info's offset is that of a new instruction"
+   :args-locals        "4.7.3 max_locals (including the local variables used to pass parameters); 4.10.1.5 methodInitialStackFrame: expandToLength(ThisArgs, FrameSize, top, Locals) holds for no clause when this and the parameters take more than max_locals: not type safe, a VerifyError (4.10.1; not 4.8's, so no ClassFormatError, 5.3.5)"
+   :args-locals-inference "4.7.3 max_locals (including the local variables used to pass parameters); 4.10.2.2: the data-flow analyzer's first frame holds this and the parameters in the method's max_locals local variables, which cannot hold them: verification fails, a VerifyError (5.4.1; not 4.8's, so no ClassFormatError, 5.3.5)"
+   :stack-overflow     "4.7.3 max_stack; 4.10.1.4 validTypeTransition, operandStackHasLegalLength: the operand stack never exceeds max_stack"
+   :operand-types      "4.10.1.9: the instruction's rule: the operand stack holds the types it pops (popMatchingType, validTypeTransition)"
+   :local-type         "4.10.1.7 loadIsTypeSafe, 4.10.1.9 iinc: the local variable holds the type the instruction loads or increments"
+   :store-pair         "4.10.1.7 storeIsTypeSafe, modifyLocalVariable: a long or double is stored in two locals within max_locals"
+   :after-goto         "4.10.1.6 mergedCodeIsTypeSafe: an instruction after an unconditional branch (goto, a return, athrow, a switch) has a stack map frame"
+   :frame-assignable   "4.10.1.6 mergedCodeIsTypeSafe, targetIsTypeSafe; 4.10.1.4 frameIsAssignable: the frame reaching a stack map frame (by falling through or by a branch) is assignable to it"
+   :falls-off          "4.9.2, 4.10.1.6 mergedCodeIsTypeSafe: execution never falls off the end of the code array (endOfCode after an unconditional branch only)"
+   :handler-legal      "4.7.3 exception_table; 4.10.1.5 handlersAreLegal: a handler's start and end at instructions (end at most code_length), start before end, its handler at an instruction with a stack map frame"
+   :handler-frame      "4.10.1.6 instructionSatisfiesHandlers: the locals at an instruction a handler covers, with the exception class as the stack, are assignable to the handler's frame"
+   :return-type        "4.10.1.9 ireturn ... areturn, return: the instruction matches the method's return type"
+   :return-uninit      "4.10.1.9 return: an <init> returns only after this is initialized (flagThisUninit not set)"
+   :init-receiver      "4.10.1.9 invokespecial <init>: the receiver is uninitializedThis (this class's or its direct superclass's <init>) or uninitialized(Address), Address a new of the method's class"
+   :invokespecial-class "4.10.1.9 invokespecial: the current class is assignable to the method's class, the receiver to the current class"
+   :new-twice          "4.10.1.9 new: uninitialized(Offset) is not on the operand stack already"
+   :merge              "4.10.2.2 (type inference, before version 50): at a join the operand stacks are of one size and their types merge (references to a common class, equal primitives); else verification fails, a VerifyError (5.4.1)"
+   :ok-same            "the mutant's bytes are the base's (the byte drawn equal): the base's verdict, ok"
+   :ok-larger          "4.7.3: max_stack and max_locals are bounds; a larger one keeps every rule of 4.10 (the frames are the base's)"
+   :ok-typechecks      "4.9.1, 4.10.1 (4.10.2 before version 50): the changed code keeps every static constraint and type-checks"})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the class file's structure (4.1, 4.4, 4.6, 4.7.3, 4.7.4)
+
+(defn- u1 ^long [^bytes b ^long i] (bit-and (long (aget b (int i))) 0xff))
+(defn- u2 ^long [^bytes b ^long i] (bit-or (bit-shift-left (u1 b i) 8) (u1 b (inc i))))
+(defn- u4 ^long [^bytes b ^long i] (bit-or (bit-shift-left (u2 b i) 16) (u2 b (+ i 2))))
+(defn- s1 ^long [^bytes b ^long i] (let [v (u1 b i)] (if (>= v 128) (- v 256) v)))
+(defn- s2 ^long [^bytes b ^long i] (let [v (u2 b i)] (if (>= v 32768) (- v 65536) v)))
+(defn- s4 ^long [^bytes b ^long i] (long (unchecked-int (u4 b i))))
+
+(defn- parse-pool [^bytes b]
+  (let [n (u2 b 8)]
+    (loop [i 1 p 10 pool {}]
+      (if (>= i n)
+        [pool p n]
+        (let [t (u1 b p)]
+          (case (int t)
+            1 (let [l (u2 b (inc p))] (recur (inc i) (+ p 3 l) (assoc pool i [:utf8 (String. b (int (+ p 3)) (int l) "UTF-8")])))
+            3 (recur (inc i) (+ p 5) (assoc pool i [:int]))
+            4 (recur (inc i) (+ p 5) (assoc pool i [:float]))
+            5 (recur (+ i 2) (+ p 9) (assoc pool i [:long]))
+            6 (recur (+ i 2) (+ p 9) (assoc pool i [:double]))
+            7 (recur (inc i) (+ p 3) (assoc pool i [:class (u2 b (inc p))]))
+            8 (recur (inc i) (+ p 3) (assoc pool i [:string (u2 b (inc p))]))
+            9 (recur (inc i) (+ p 5) (assoc pool i [:field (u2 b (inc p)) (u2 b (+ p 3))]))
+            10 (recur (inc i) (+ p 5) (assoc pool i [:method (u2 b (inc p)) (u2 b (+ p 3))]))
+            11 (recur (inc i) (+ p 5) (assoc pool i [:imethod (u2 b (inc p)) (u2 b (+ p 3))]))
+            12 (recur (inc i) (+ p 5) (assoc pool i [:nat (u2 b (inc p)) (u2 b (+ p 3))]))
+            15 (recur (inc i) (+ p 4) (assoc pool i [:mh (u1 b (inc p)) (u2 b (+ p 2))]))
+            16 (recur (inc i) (+ p 3) (assoc pool i [:mtype (u2 b (inc p))]))
+            17 (recur (inc i) (+ p 5) (assoc pool i [:dynamic (u2 b (inc p)) (u2 b (+ p 3))]))
+            18 (recur (inc i) (+ p 5) (assoc pool i [:indy (u2 b (inc p)) (u2 b (+ p 3))]))
+            (19 20) (recur (inc i) (+ p 3) (assoc pool i [(if (= t 19) :module :package) (u2 b (inc p))]))))))))
+
+(defn- utf8 [pool i] (let [[t s] (pool i)] (when (= t :utf8) s)))
+(defn- class-name [pool i] (let [[t n] (pool i)] (when (= t :class) (utf8 pool n))))
+(defn- nat [pool i] (let [[t n d] (pool i)] (when (= t :nat) [(utf8 pool n) (utf8 pool d)])))
+
+(defn- member
+  "The entry at index i as [kind class name descriptor] for a field, method or interface method; [kind ...] else; nil when none."
+  [pool i]
+  (when-let [[t a c] (pool i)]
+    (case t
+      (:field :method :imethod) (let [[n d] (nat pool c)] [t (class-name pool a) n d])
+      (:indy :dynamic) (let [[n d] (nat pool c)] [t nil n d])
+      [t])))
+
+(defn parse-class
+  "The class file's structure: {:major :pool :count :this :super :flags :methods}, each method {:flags :name :desc :hdr :max-stack
+  :max-locals :code-start :code :handlers [[start end handler catch-class-or-nil]] :smt (the StackMapTable's bytes or nil)}."
+  [^bytes b]
+  (let [[pool p n] (parse-pool b)
+        flags (u2 b p) this (class-name pool (u2 b (+ p 2))) super (class-name pool (u2 b (+ p 4)))
+        p (+ p 6) p (+ p 2 (* 2 (u2 b p)))
+        attrs (fn [p] (let [na (u2 b p)]
+                        (loop [k 0 q (+ p 2) out []]
+                          (if (>= k na) [q out]
+                              (let [nm (utf8 pool (u2 b q)) l (u4 b (+ q 2))]
+                                (recur (inc k) (+ q 6 l) (conj out [nm (+ q 6) l])))))))
+        members (fn [p method?]
+                  (let [nm (u2 b p)]
+                    (loop [k 0 p (+ p 2) out []]
+                      (if (>= k nm) [p out]
+                          (let [[q as] (attrs (+ p 6))
+                                m {:flags (u2 b p) :name (utf8 pool (u2 b (+ p 2))) :desc (utf8 pool (u2 b (+ p 4)))}
+                                m (if-let [[_ c _] (when method? (first (filter #(= "Code" (first %)) as)))]
+                                    (let [cl (u4 b (+ c 4)) cs (+ c 8)
+                                          ne (u2 b (+ cs cl))
+                                          hs (vec (for [e (range ne) :let [q (+ cs cl 2 (* 8 e))]]
+                                                    [(u2 b q) (u2 b (+ q 2)) (u2 b (+ q 4)) (let [ct (u2 b (+ q 6))] (when (pos? ct) (class-name pool ct)))]))
+                                          [_ cas] (attrs (+ cs cl 2 (* 8 ne)))
+                                          smt (first (filter #(= "StackMapTable" (first %)) cas))]
+                                      (assoc m :hdr c :max-stack (u2 b c) :max-locals (u2 b (+ c 2)) :code-start cs
+                                             :code (java.util.Arrays/copyOfRange b (int cs) (int (+ cs cl))) :handlers hs
+                                             :smt (when smt (let [[_ s l] smt] (java.util.Arrays/copyOfRange b (int s) (int (+ s l)))))))
+                                    m)]
+                            (recur (inc k) q (conj out m)))))))
+        [p fields] (members p false)
+        [_ methods] (members p true)]
+    {:major (u2 b 6) :pool pool :count n :flags flags :this this :super super :fields fields :methods methods}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the instructions (6.5)
+
+(def ^:private names
+  (let [a (object-array 256)
+        put (fn [c & ns] (doseq [[i n] (map-indexed vector ns)] (aset a (int (+ c i)) n)))]
+    (put 0 "nop" "aconst_null" "iconst_m1" "iconst_0" "iconst_1" "iconst_2" "iconst_3" "iconst_4" "iconst_5" "lconst_0" "lconst_1"
+         "fconst_0" "fconst_1" "fconst_2" "dconst_0" "dconst_1" "bipush" "sipush" "ldc" "ldc_w" "ldc2_w" "iload" "lload" "fload"
+         "dload" "aload" "iload_0" "iload_1" "iload_2" "iload_3" "lload_0" "lload_1" "lload_2" "lload_3" "fload_0" "fload_1"
+         "fload_2" "fload_3" "dload_0" "dload_1" "dload_2" "dload_3" "aload_0" "aload_1" "aload_2" "aload_3" "iaload" "laload"
+         "faload" "daload" "aaload" "baload" "caload" "saload" "istore" "lstore" "fstore" "dstore" "astore" "istore_0" "istore_1"
+         "istore_2" "istore_3" "lstore_0" "lstore_1" "lstore_2" "lstore_3" "fstore_0" "fstore_1" "fstore_2" "fstore_3" "dstore_0"
+         "dstore_1" "dstore_2" "dstore_3" "astore_0" "astore_1" "astore_2" "astore_3" "iastore" "lastore" "fastore" "dastore"
+         "aastore" "bastore" "castore" "sastore" "pop" "pop2" "dup" "dup_x1" "dup_x2" "dup2" "dup2_x1" "dup2_x2" "swap" "iadd"
+         "ladd" "fadd" "dadd" "isub" "lsub" "fsub" "dsub" "imul" "lmul" "fmul" "dmul" "idiv" "ldiv" "fdiv" "ddiv" "irem" "lrem"
+         "frem" "drem" "ineg" "lneg" "fneg" "dneg" "ishl" "lshl" "ishr" "lshr" "iushr" "lushr" "iand" "land" "ior" "lor" "ixor"
+         "lxor" "iinc" "i2l" "i2f" "i2d" "l2i" "l2f" "l2d" "f2i" "f2l" "f2d" "d2i" "d2l" "d2f" "i2b" "i2c" "i2s" "lcmp" "fcmpl"
+         "fcmpg" "dcmpl" "dcmpg" "ifeq" "ifne" "iflt" "ifge" "ifgt" "ifle" "if_icmpeq" "if_icmpne" "if_icmplt" "if_icmpge"
+         "if_icmpgt" "if_icmple" "if_acmpeq" "if_acmpne" "goto" "jsr" "ret" "tableswitch" "lookupswitch" "ireturn" "lreturn"
+         "freturn" "dreturn" "areturn" "return" "getstatic" "putstatic" "getfield" "putfield" "invokevirtual" "invokespecial"
+         "invokestatic" "invokeinterface" "invokedynamic" "new" "newarray" "anewarray" "arraylength" "athrow" "checkcast"
+         "instanceof" "monitorenter" "monitorexit" "wide" "multianewarray" "ifnull" "ifnonnull" "goto_w" "jsr_w")
+    a))
+
+(defn op-name [^long op] (or (aget ^objects names (int op)) (str "<" op ">")))
+
+(defn- decode
+  "The instruction at pc of code: {:pc :op :name :len ...operands}; refuses an undefined opcode, an instruction past the end, a
+  wide of another instruction."
+  [^bytes code ^long pc]
+  (let [n (alength code)
+        op (u1 code pc)
+        nm (aget ^objects names (int op))
+        need (fn [len] (when (> (+ pc len) n) (refuse :code-past-end pc (op-name op) " at " pc " needs " len " bytes, " (- n pc) " left")) len)
+        i {:pc pc :op op :name nm}]
+    (when (nil? nm) (refuse :opcode-undefined pc "opcode " op " at " pc))
+    (cond
+      (or (<= 0 op 15) (<= 26 op 53) (<= 59 op 131) (<= 133 op 152) (<= 172 op 177) (#{190 191 194 195} op))
+      (assoc i :len 1)
+      (= op 16) (do (need 2) (assoc i :len 2 :value (s1 code (inc pc))))
+      (= op 17) (do (need 3) (assoc i :len 3 :value (s2 code (inc pc))))
+      (= op 18) (do (need 2) (assoc i :len 2 :cp (u1 code (inc pc))))
+      (#{19 20 178 179 180 181 182 183 184 187 189 192 193} op) (do (need 3) (assoc i :len 3 :cp (u2 code (inc pc))))
+      (or (<= 21 op 25) (<= 54 op 58) (= op 169)) (do (need 2) (assoc i :len 2 :local (u1 code (inc pc))))
+      (= op 132) (do (need 3) (assoc i :len 3 :local (u1 code (inc pc)) :value (s1 code (+ pc 2))))
+      (or (<= 153 op 168) (#{198 199} op)) (do (need 3) (assoc i :len 3 :target (+ pc (s2 code (inc pc)))))
+      (#{200 201} op) (do (need 5) (assoc i :len 5 :target (+ pc (s4 code (inc pc)))))
+      (= op 185) (do (need 5) (assoc i :len 5 :cp (u2 code (inc pc)) :count (u1 code (+ pc 3)) :zero (u1 code (+ pc 4))))
+      (= op 186) (do (need 5) (assoc i :len 5 :cp (u2 code (inc pc)) :zero (u2 code (+ pc 3))))
+      (= op 188) (do (need 2) (assoc i :len 2 :atype (u1 code (inc pc))))
+      (= op 197) (do (need 4) (assoc i :len 4 :cp (u2 code (inc pc)) :dims (u1 code (+ pc 3))))
+      (= op 170) (let [a (+ pc 1 (mod (- 3 pc) 4))]
+                   (need (- (+ a 12) pc))
+                   (let [lo (s4 code (+ a 4)) hi (s4 code (+ a 8))]
+                     (when (> lo hi) (refuse :switch-bounds pc "tableswitch at " pc ": low " lo " above high " hi))
+                     (let [len (+ (- a pc) 12 (* 4 (- hi lo -1)))]
+                       (need len)
+                       (assoc i :len len :default (+ pc (s4 code a)) :low lo :high hi
+                              :targets (vec (for [k (range (- hi lo -1))] (+ pc (s4 code (+ a 12 (* 4 k))))))))))
+      (= op 171) (let [a (+ pc 1 (mod (- 3 pc) 4))]
+                   (need (- (+ a 8) pc))
+                   (let [np (s4 code (+ a 4))]
+                     (when (neg? np) (refuse :switch-sorted pc "lookupswitch at " pc ": npairs " np))
+                     (let [len (+ (- a pc) 8 (* 8 np))]
+                       (need len)
+                       (let [keys (vec (for [k (range np)] (s4 code (+ a 8 (* 8 k)))))]
+                         (when-not (= keys (vec (sort keys))) (refuse :switch-sorted pc "lookupswitch at " pc ": keys " keys " not sorted"))
+                         (assoc i :len len :default (+ pc (s4 code a)) :keys keys
+                                :targets (vec (for [k (range np)] (+ pc (s4 code (+ a 12 (* 8 k)))))))))))
+      (= op 196) (let [_ (need 2) w (u1 code (inc pc))]
+                   (cond
+                     (= w 132) (do (need 6) (assoc i :len 6 :op 132 :name "iinc" :wide true :local (u2 code (+ pc 2)) :value (s2 code (+ pc 4))))
+                     (or (<= 21 w 25) (<= 54 w 58) (= w 169)) (do (need 4) (assoc i :len 4 :op w :name (op-name w) :wide true :local (u2 code (+ pc 2))))
+                     :else (refuse :wide-operand pc "wide at " pc " modifies " (op-name w)))))))
+
+(defn instructions
+  "Every instruction of code, in order (4.9.1: decoded from 0 to the end)."
+  [^bytes code]
+  (loop [pc 0 out []]
+    (if (>= pc (alength code)) out
+        (let [i (decode code pc)] (recur (+ pc (:len i)) (conj out i))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the class hierarchy (the assignability rules' loadedClass, superclass and classIsInterface)
+
+(def ^:private local-classes
+  (delay (into {} (for [f (.listFiles (java.io.File. ^String classes-dir)) :when (str/ends-with? (.getName ^java.io.File f) ".class")
+                        :let [c (parse-class (read-bytes (.getPath ^java.io.File f)))]]
+                    [(:this c) {:super (:super c) :interface (pos? (bit-and (:flags c) 0x200))}]))))
+
+(defn- class-info
+  "{:super NAME-or-nil :interface BOOL} of the class or interface NAME (internal form): the bases' own (bytecode-check's 24 class
+  files, Plain49's as Plain), else the Java SE API's on the tools' host."
+  [^String n]
+  (or (@local-classes n)
+      (let [c (try (Class/forName (.replace n "/" ".") false (ClassLoader/getSystemClassLoader)) (catch Throwable _ nil))]
+        (if c
+          {:super (some-> (.getSuperclass ^Class c) .getName (.replace "." "/")) :interface (.isInterface ^Class c)}
+          (throw (ex-info (str "class " n " unknown to the instrument") {::unknown n}))))))
+
+(defn- subclass? [from to]
+  (loop [c from]
+    (cond (nil? c) false (= c to) true :else (recur (:super (class-info c))))))
+
+(defn- array? [t] (and (string? t) (str/starts-with? t "[")))
+(defn- ref? [t] (or (string? t) (= t :null) (= t :uninit-this) (and (vector? t) (= :uninit (first t)))))
+(defn- uninit? [t] (or (= t :uninit-this) (and (vector? t) (= :uninit (first t)))))
+(defn- cat2? [t] (or (= t :long) (= t :double)))
+
+(defn- desc->vtype
+  "A field descriptor's verification type (4.10.1.2): B C S Z I int, F, J, D, a class its name, an array its descriptor."
+  [^String d]
+  (case (.charAt d 0)
+    (\B \C \S \Z \I) :int \F :float \J :long \D :double
+    \L (subs d 1 (dec (count d)))
+    \[ d))
+
+(defn- java-assignable? [from to]
+  (cond
+    (= from to) true
+    (= to "java/lang/Object") true
+    (array? to) (and (array? from)
+                     (let [a (subs from 1) b (subs to 1)]
+                       (if (or (#{\L \[} (.charAt ^String a 0)) (#{\L \[} (.charAt ^String b 0)))
+                         (and (#{\L \[} (.charAt ^String a 0)) (#{\L \[} (.charAt ^String b 0))
+                              (java-assignable? (desc->vtype a) (desc->vtype b)))
+                         (= a b))))
+    (array? from) (contains? #{"java/lang/Cloneable" "java/io/Serializable"} to)
+    (:interface (class-info to)) true
+    :else (subclass? from to)))
+
+(defn- assignable?
+  "isAssignable (4.10.1.2) of the verification types: top above everything, a reference's null and classes by isJavaAssignable."
+  [from to]
+  (cond
+    (= from to) true
+    (= to :top) true
+    (= to :ref) (ref? from)
+    (and (= from :null) (string? to)) true
+    (and (string? from) (string? to)) (java-assignable? from to)
+    :else false))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; frames: {:locals [T ...] (max_locals of them, a long's or double's second top) :stack [T ...] (a long or double then top) :this-uninit}
+
+(defn- method-args
+  "The parameter types of a method descriptor (4.3.3) and its return type, as verification types (nil for V)."
+  [^String d]
+  (loop [i 1 out []]
+    (let [c (.charAt d i)]
+      (if (= c \))
+        [out (when-not (= \V (.charAt d (inc i))) (desc->vtype (subs d (inc i))))]
+        (let [j (loop [j i] (if (= \[ (.charAt d j)) (recur (inc j)) j))
+              e (if (= \L (.charAt d j)) (inc (.indexOf d ";" j)) (inc j))]
+          (recur e (conj out (desc->vtype (subs d i e)))))))))
+
+(defn- slots [ts] (vec (mapcat #(if (cat2? %) [% :top] [%]) ts)))
+
+(defn- push [env st t]
+  (let [st (into st (slots [t]))]
+    (when (> (count st) (:max-stack env)) (refuse :stack-overflow (:pc env) (:name (:insn env)) " pushes past max_stack " (:max-stack env)))
+    st))
+
+(defn- pop1
+  "popMatchingType: the stack less one value of type t (:ref any reference), and the type it held."
+  [env st t]
+  (let [n (count st) what (fn [] (str (:name (:insn env)) " at " (:pc env) " pops " (if (keyword? t) (name t) t) " from " (pr-str st)))]
+    (if (cat2? t)
+      (do (when-not (and (>= n 2) (= :top (peek st)) (assignable? (nth st (- n 2)) t)) (refuse :operand-types (:pc env) (what)))
+          [(subvec st 0 (- n 2)) (nth st (- n 2))])
+      (do (when-not (and (>= n 1) (not= :top (peek st)) (assignable? (peek st) t)) (refuse :operand-types (:pc env) (what)))
+          [(pop st) (peek st)]))))
+
+(defn- pops [env st ts] (reduce (fn [s t] (first (pop1 env s t))) st ts))
+
+(defn- cat1 [env st] (let [n (count st)]
+                       (when-not (and (>= n 1) (not= :top (peek st)) (not (cat2? (peek st))))
+                         (refuse :operand-types (:pc env) (:name (:insn env)) " at " (:pc env) " needs a category 1 value: " (pr-str st)))
+                       [(pop st) (peek st)]))
+(defn- cat2-top? [st] (let [n (count st)] (and (>= n 2) (= :top (peek st)) (cat2? (nth st (- n 2))))))
+(defn- take2 [env st] (when-not (cat2-top? st) (refuse :operand-types (:pc env) (:name (:insn env)) " at " (:pc env) " needs a category 2 value: " (pr-str st)))
+  [(subvec st 0 (- (count st) 2)) (subvec st (- (count st) 2))])
+
+(defn- check-size [env st] (when (> (count st) (:max-stack env)) (refuse :stack-overflow (:pc env) (:name (:insn env)) " at " (:pc env) ": stack past max_stack")) st)
+
+(defn- local [env f i t]
+  (let [ls (:locals f)]
+    (when (>= i (count ls)) (refuse :local-index (:pc env) (:name (:insn env)) " at " (:pc env) ": local " i ", max_locals " (count ls)))
+    (let [a (nth ls i)]
+      (when-not (and (not= a :top) (assignable? a t)) (refuse :local-type (:pc env) (:name (:insn env)) " at " (:pc env) ": local " i " holds " (pr-str a) ", not " (pr-str t)))
+      a)))
+
+(defn- store [env f i t]
+  (let [[st a] (pop1 env (:stack f) t)
+        ls (:locals f)]
+    (when (>= (+ i (if (cat2? t) 1 0)) (count ls)) (refuse :store-pair (:pc env) (:name (:insn env)) " at " (:pc env) ": local " i " past max_locals " (count ls)))
+    (let [ls (assoc ls i a)
+          ls (if (cat2? t) (assoc ls (inc i) :top) ls)
+          ls (if (and (pos? i) (cat2? (nth ls (dec i)))) (assoc ls (dec i) :top) ls)]
+      (assoc f :stack st :locals ls))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; each instruction's rule (4.10.1.9): {:next FRAME-or-nil :branches [[TARGET FRAME] ...]}
+
+(def ^:private arith
+  {"iadd" :int "isub" :int "imul" :int "idiv" :int "irem" :int "iand" :int "ior" :int "ixor" :int "ishl" :int "ishr" :int "iushr" :int
+   "ladd" :long "lsub" :long "lmul" :long "ldiv" :long "lrem" :long "land" :long "lor" :long "lxor" :long
+   "fadd" :float "fsub" :float "fmul" :float "fdiv" :float "frem" :float
+   "dadd" :double "dsub" :double "dmul" :double "ddiv" :double "drem" :double})
+
+(def ^:private convs
+  {"i2l" [:int :long] "i2f" [:int :float] "i2d" [:int :double] "l2i" [:long :int] "l2f" [:long :float] "l2d" [:long :double]
+   "f2i" [:float :int] "f2l" [:float :long] "f2d" [:float :double] "d2i" [:double :int] "d2l" [:double :long] "d2f" [:double :float]
+   "i2b" [:int :int] "i2c" [:int :int] "i2s" [:int :int] "ineg" [:int :int] "lneg" [:long :long] "fneg" [:float :float] "dneg" [:double :double]})
+
+(def ^:private array-loads
+  {"iaload" ["[I" :int] "laload" ["[J" :long] "faload" ["[F" :float] "daload" ["[D" :double] "caload" ["[C" :int] "saload" ["[S" :int]})
+(def ^:private array-stores
+  {"iastore" ["[I" :int] "lastore" ["[J" :long] "fastore" ["[F" :float] "dastore" ["[D" :double] "castore" ["[C" :int] "sastore" ["[S" :int]})
+
+(def ^:private load-types {"iload" :int "lload" :long "fload" :float "dload" :double "aload" :ref})
+(def ^:private store-types {"istore" :int "lstore" :long "fstore" :float "dstore" :double "astore" :ref})
+
+(defn- short-local [nm] (when-let [[_ base k] (re-matches #"([ilfda](?:load|store))_([0-3])" nm)] [base (Long/parseLong k)]))
+
+(defn- cp-entry
+  "The constant pool entry the instruction names, which must be one of KINDS (4.9.1)."
+  [env kinds]
+  (let [{:keys [pool]} (:class env) i (:cp (:insn env)) e (pool i)]
+    (when-not (and e (kinds (first e)))
+      (refuse :cp-index (:pc env) (:name (:insn env)) " at " (:pc env) ": constant pool index " i " is "
+              (if e (name (first e)) "no entry") ", not " (str/join " or " (map name (sort kinds)))))
+    (member pool i)))
+
+(defn- cp-class [env]
+  (cp-entry env #{:class})
+  (class-name (:pool (:class env)) (:cp (:insn env))))
+
+(defn- this-class [env] (:this (:class env)))
+
+(defn- protected-ok?
+  "passesProtectedCheck (4.10.1.8): a protected member of a superclass in another run-time package is used on a receiver
+  assignable to the current class. The bases' superclasses are java.lang.Object (Hello, T2, Plain): its protected members are
+  clone() and finalize()."
+  [env cls nm desc receiver]
+  (or (not= cls "java/lang/Object") (not (#{["clone" "()Ljava/lang/Object;"] ["finalize" "()V"]} [nm desc]))
+      (assignable? receiver (this-class env))))
+
+(defn- rule [env f]
+  (let [{:keys [insn pc]} env
+        nm (:name insn)
+        st (:stack f)
+        next-st (fn [s] {:next (assoc f :stack s)})
+        tx (fn [ins out] (let [s (pops env st ins)] (next-st (if out (push env s out) s))))]
+    (if-let [[base k] (short-local nm)]
+      (rule (assoc env :insn (assoc insn :name base :local k)) f)
+      (cond
+        (= nm "nop") (next-st st)
+        (= nm "aconst_null") (next-st (push env st :null))
+        (#{"iconst_m1" "iconst_0" "iconst_1" "iconst_2" "iconst_3" "iconst_4" "iconst_5" "bipush" "sipush"} nm) (next-st (push env st :int))
+        (#{"lconst_0" "lconst_1"} nm) (next-st (push env st :long))
+        (#{"fconst_0" "fconst_1" "fconst_2"} nm) (next-st (push env st :float))
+        (#{"dconst_0" "dconst_1"} nm) (next-st (push env st :double))
+        (#{"ldc" "ldc_w" "ldc2_w"} nm)
+        (let [pool (:pool (:class env)) e (pool (:cp insn)) maj (:major (:class env))
+              t (when e (case (first e)
+                          :int :int :float :float :long :long :double :double :string "java/lang/String"
+                          :class (when (>= maj 49) "java/lang/Class")
+                          :mtype (when (>= maj 51) "java/lang/invoke/MethodType")
+                          :mh (when (>= maj 51) "java/lang/invoke/MethodHandle")
+                          :dynamic (when (>= maj 55) (desc->vtype (nth (member pool (:cp insn)) 3)))
+                          nil))]
+          (when (or (nil? t) (not= (= nm "ldc2_w") (cat2? t)))
+            (refuse :ldc-kind pc nm " at " pc ": constant pool index " (:cp insn) " is " (if e (name (first e)) "no entry")))
+          (next-st (push env st t)))
+        (load-types nm) (let [t (load-types nm) i (:local insn)
+                              _ (when (>= (+ i (if (cat2? t) 1 0)) (count (:locals f)))
+                                  (refuse :local-index pc nm " at " pc ": local " i ", max_locals " (count (:locals f))))
+                              a (local env f i t)]
+                          (next-st (push env st (if (= t :ref) a t))))
+        (store-types nm) (let [t (store-types nm) i (:local insn)]
+                           (when (>= (+ i (if (cat2? t) 1 0)) (count (:locals f)))
+                             (refuse :local-index pc nm " at " pc ": local " i ", max_locals " (count (:locals f))))
+                           {:next (store env f i t)})
+        (array-loads nm) (let [[at t] (array-loads nm)] (tx [:int at] t))
+        (array-stores nm) (let [[at t] (array-stores nm)] (tx [t :int at] nil))
+        (= nm "aaload") (let [[s1 _] (pop1 env st :int) [s2 a] (pop1 env s1 "[Ljava/lang/Object;")]
+                          (next-st (push env s2 (if (= a :null) :null (desc->vtype (subs a 1))))))
+        (= nm "aastore") (tx ["java/lang/Object" :int "[Ljava/lang/Object;"] nil)
+        (#{"baload" "bastore"} nm)
+        (let [[s0 v] (if (= nm "bastore") (pop1 env st :int) [st nil])
+              [s1 _] (pop1 env s0 :int)
+              [s2 a] (pop1 env s1 :ref)]
+          (when-not (#{"[B" "[Z" :null} a) (refuse :operand-types pc nm " at " pc ": " (pr-str a) " is no byte or boolean array"))
+          (next-st (if (= nm "baload") (push env s2 :int) s2)))
+        (= nm "arraylength") (let [[s a] (pop1 env st :ref)]
+                               (when-not (or (array? a) (= a :null)) (refuse :operand-types pc nm " at " pc ": " (pr-str a) " is no array"))
+                               (next-st (push env s :int)))
+        (= nm "pop") (next-st (first (cat1 env st)))
+        (= nm "pop2") (next-st (if (cat2-top? st) (first (take2 env st)) (first (cat1 env (first (cat1 env st))))))
+        (= nm "dup") (let [[_ a] (cat1 env st)] (next-st (check-size env (conj st a))))
+        (= nm "dup_x1") (let [[s1 a] (cat1 env st) [s2 b] (cat1 env s1)] (next-st (check-size env (conj s2 a b a))))
+        (= nm "dup_x2") (let [[s1 a] (cat1 env st)]
+                          (if (cat2-top? s1)
+                            (let [[s2 bb] (take2 env s1)] (next-st (check-size env (into (conj s2 a) (conj bb a)))))
+                            (let [[s2 b] (cat1 env s1) [s3 c] (cat1 env s2)] (next-st (check-size env (conj s3 a c b a))))))
+        (= nm "dup2") (if (cat2-top? st)
+                        (let [[_ aa] (take2 env st)] (next-st (check-size env (into st aa))))
+                        (let [[s1 a] (cat1 env st) [_ b] (cat1 env s1)] (next-st (check-size env (conj st b a)))))
+        (= nm "dup2_x1") (if (cat2-top? st)
+                           (let [[s1 aa] (take2 env st) [s2 b] (cat1 env s1)] (next-st (check-size env (into (into s2 aa) (into [b] aa)))))
+                           (let [[s1 a] (cat1 env st) [s2 b] (cat1 env s1) [s3 c] (cat1 env s2)] (next-st (check-size env (conj s3 b a c b a)))))
+        (= nm "dup2_x2") (if (cat2-top? st)
+                           (let [[s1 aa] (take2 env st)]
+                             (if (cat2-top? s1)
+                               (let [[s2 bb] (take2 env s1)] (next-st (check-size env (-> s2 (into aa) (into bb) (into aa)))))
+                               (let [[s2 b] (cat1 env s1) [s3 c] (cat1 env s2)] (next-st (check-size env (-> s3 (into aa) (conj c b) (into aa)))))))
+                           (let [[s1 a] (cat1 env st) [s2 b] (cat1 env s1)]
+                             (if (cat2-top? s2)
+                               (let [[s3 cc] (take2 env s2)] (next-st (check-size env (-> s3 (conj b a) (into cc) (conj b a)))))
+                               (let [[s3 c] (cat1 env s2) [s4 d] (cat1 env s3)] (next-st (check-size env (conj s4 b a d c b a)))))))
+        (= nm "swap") (let [[s1 a] (cat1 env st) [s2 b] (cat1 env s1)] (next-st (conj s2 a b)))
+        (arith nm) (let [t (arith nm)] (if (#{"lshl" "lshr" "lushr"} nm) (tx [:int :long] :long) (tx [t t] t)))
+        (#{"lshl" "lshr" "lushr"} nm) (tx [:int :long] :long)
+        (convs nm) (let [[a b] (convs nm)] (tx [a] b))
+        (= nm "iinc") (let [i (:local insn)]
+                        (when (>= i (count (:locals f))) (refuse :local-index pc nm " at " pc ": local " i ", max_locals " (count (:locals f))))
+                        (when-not (= :int (nth (:locals f) i)) (refuse :local-type pc nm " at " pc ": local " i " holds " (pr-str (nth (:locals f) i)) ", not int"))
+                        (next-st st))
+        (= nm "lcmp") (tx [:long :long] :int)
+        (#{"fcmpl" "fcmpg"} nm) (tx [:float :float] :int)
+        (#{"dcmpl" "dcmpg"} nm) (tx [:double :double] :int)
+        (#{"ifeq" "ifne" "iflt" "ifge" "ifgt" "ifle"} nm) (let [s (pops env st [:int])] {:next (assoc f :stack s) :branches [[(:target insn) (assoc f :stack s)]]})
+        (#{"if_icmpeq" "if_icmpne" "if_icmplt" "if_icmpge" "if_icmpgt" "if_icmple"} nm)
+        (let [s (pops env st [:int :int])] {:next (assoc f :stack s) :branches [[(:target insn) (assoc f :stack s)]]})
+        (#{"if_acmpeq" "if_acmpne"} nm) (let [s (pops env st [:ref :ref])] {:next (assoc f :stack s) :branches [[(:target insn) (assoc f :stack s)]]})
+        (#{"ifnull" "ifnonnull"} nm) (let [s (pops env st [:ref])] {:next (assoc f :stack s) :branches [[(:target insn) (assoc f :stack s)]]})
+        (#{"goto" "goto_w"} nm) {:next nil :branches [[(:target insn) f]]}
+        (#{"jsr" "jsr_w" "ret"} nm) (refuse :jsr-version pc nm " at " pc " in a class file of version " (:major (:class env)))
+        (#{"tableswitch" "lookupswitch"} nm) (let [s (pops env st [:int]) g (assoc f :stack s)]
+                                               {:next nil :branches (vec (for [t (cons (:default insn) (:targets insn))] [t g]))})
+        (#{"ireturn" "lreturn" "freturn" "dreturn" "areturn"} nm)
+        (let [rt (second (method-args (:desc (:method env))))
+              want (case nm "ireturn" :int "lreturn" :long "freturn" :float "dreturn" :double "areturn" :ref)]
+          (when-not (and rt (if (= want :ref) (string? rt) (= rt want)))
+            (refuse :return-type pc nm " at " pc " in a method returning " (or (pr-str rt) "void")))
+          (pop1 env st rt)
+          {:next nil})
+        (= nm "return") (do (when (second (method-args (:desc (:method env)))) (refuse :return-type pc "return at " pc " in a method returning a value"))
+                            (when (:this-uninit f) (refuse :return-uninit pc "return at " pc " before this is initialized"))
+                            {:next nil})
+        (= nm "athrow") (do (pop1 env st "java/lang/Throwable") {:next nil})
+        (#{"getstatic" "putstatic" "getfield" "putfield"} nm)
+        (let [[_ cls fnm d] (cp-entry env #{:field}) t (desc->vtype d)]
+          (case nm
+            "getstatic" (next-st (push env st t))
+            "putstatic" (tx [t] nil)
+            "getfield" (let [[s r] (pop1 env (pops env st []) cls)]
+                         (when-not (protected-ok? env cls fnm d r) (refuse :operand-types pc "getfield at " pc ": protected"))
+                         (next-st (push env s t)))
+            "putfield" (let [[s0 _] (pop1 env st t)
+                             init-this? (and (= "<init>" (:name (:method env))) (= cls (this-class env)) (= :uninit-this (peek s0)))]
+                         (next-st (if init-this? (pop s0) (first (pop1 env s0 cls)))))))
+        (#{"invokevirtual" "invokespecial" "invokestatic" "invokeinterface" "invokedynamic"} nm)
+        (let [kinds (case nm "invokevirtual" #{:method} "invokeinterface" #{:imethod} "invokedynamic" #{:indy}
+                          (if (>= (:major (:class env)) 52) #{:method :imethod} #{:method}))
+              [_ cls mnm d] (cp-entry env kinds)
+              [args ret] (method-args d)]
+          (when (or (= mnm "<clinit>") (and (= mnm "<init>") (not= nm "invokespecial")))
+            (refuse :invoke-special-name pc nm " at " pc " invokes " mnm))
+          (when (and (= nm "invokeinterface") (or (not= (:count insn) (inc (count (slots args)))) (not= 0 (:zero insn))))
+            (refuse :invokeinterface-count pc "invokeinterface at " pc ": count " (:count insn) ", fourth byte " (:zero insn) " (arguments' size " (count (slots args)) ")"))
+          (when (and (= nm "invokedynamic") (not= 0 (:zero insn))) (refuse :invokedynamic-zero pc "invokedynamic at " pc ": bytes 3-4 " (:zero insn)))
+          (let [s (pops env st (reverse args))
+                out (fn [s] (next-st (if ret (push env s ret) s)))]
+            (case nm
+              ("invokestatic" "invokedynamic") (out s)
+              ("invokevirtual" "invokeinterface") (let [[s r] (pop1 env s (if (array? cls) cls cls))]
+                                                    (when-not (protected-ok? env cls mnm d r) (refuse :operand-types pc nm " at " pc ": protected member on a receiver not of the current class"))
+                                                    (out s))
+              "invokespecial"
+              (if (= mnm "<init>")
+                (let [[s r] (pop1 env s :ref)
+                      this (this-class env)
+                      ok? (cond
+                            (= r :uninit-this) (or (= cls this) (= cls (:super (:class env))))
+                            (and (vector? r) (= :uninit (first r))) (let [n (get (:insns-by-pc env) (second r))]
+                                                                      (and n (= "new" (:name n)) (= cls (class-name (:pool (:class env)) (:cp n)))))
+                            :else false)]
+                  (when ret (refuse :return-type pc "<init> returns a value"))
+                  (when-not ok? (refuse :init-receiver pc "invokespecial <init> of " cls " at " pc " on " (pr-str r)))
+                  (let [to (if (= r :uninit-this) this cls)
+                        sub (fn [ts] (mapv #(if (= % r) to %) ts))]
+                    {:next (cond-> (assoc f :stack (sub s) :locals (sub (:locals f)))
+                             (= r :uninit-this) (assoc :this-uninit false))}))
+                (let [this (this-class env)]
+                  (when-not (java-assignable? this cls) (refuse :invokespecial-class pc "invokespecial at " pc ": " this " is not assignable to " cls))
+                  (let [[s _] (pop1 env s this)] (out s)))))))
+        (= nm "new") (let [c (cp-class env)]
+                       (when (array? c) (refuse :new-array pc "new at " pc " of " c))
+                       (when (some #{[:uninit pc]} st) (refuse :new-twice pc "new at " pc ": uninitialized(" pc ") on the stack already"))
+                       (next-st (push env st [:uninit pc])))
+        (= nm "newarray") (let [t ({4 "[Z" 5 "[C" 6 "[F" 7 "[D" 8 "[B" 9 "[S" 10 "[I" 11 "[J"} (:atype insn))]
+                            (when-not t (refuse :newarray-atype pc "newarray at " pc ": atype " (:atype insn)))
+                            (tx [:int] t))
+        (= nm "anewarray") (let [c (cp-class env) d (if (array? c) (str "[" c) (str "[L" c ";"))]
+                             (when (> (count (take-while #{\[} d)) 255) (refuse :anewarray-dims pc "anewarray at " pc))
+                             (tx [:int] d))
+        (= nm "multianewarray") (let [c (cp-class env) dims (:dims insn)]
+                                  (when-not (and (>= dims 1) (array? c) (<= dims (count (take-while #{\[} c))))
+                                    (refuse :multianewarray-dims pc "multianewarray at " pc ": " dims " dimensions of " c))
+                                  (tx (repeat dims :int) c))
+        (#{"checkcast" "instanceof"} nm) (let [c (cp-class env)] (tx ["java/lang/Object"] (if (= nm "checkcast") c :int)))
+        (#{"monitorenter" "monitorexit"} nm) (tx [:ref] nil)
+        :else (refuse :opcode-undefined pc "no rule for " nm)))))
+
+(defn- static-checks
+  "4.9.1's constraints that no type rule reaches (the local indices against max_locals, jsr in a version 51 class file)."
+  [cls m insns]
+  (doseq [{:keys [name pc local] :as i} insns]
+    (when (and (#{"jsr" "jsr_w"} name) (>= (:major cls) 51)) (refuse :jsr-version pc name " at " pc " in a class file of version " (:major cls)))
+    (when local
+      (let [wide? (or (#{"lload" "dload" "lstore" "dstore"} name) (re-matches #"[ld](load|store)_[0-3]" name))]
+        (when (>= (+ local (if wide? 1 0)) (:max-locals m))
+          (refuse :local-index pc name " at " pc ": local " local ", max_locals " (:max-locals m)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the method's initial frame and its stack map frames
+
+(defn- initial-locals
+  "The locals methodInitialStackFrame puts first, compressed (a long or double once), and the flag."
+  [cls m]
+  (let [static? (pos? (bit-and (:flags m) 0x8))
+        init? (= "<init>" (:name m))
+        this (cond static? [] (and init? (not= (:this cls) "java/lang/Object")) [:uninit-this] :else [(:this cls)])]
+    [(into this (first (method-args (:desc m)))) (and init? (not static?) (not= (:this cls) "java/lang/Object"))]))
+
+(defn- expand [env ls max-l what]
+  (let [s (slots ls)]
+    (when (> (count s) max-l) (refuse (case what :initial :args-locals :initial-49 :args-locals-inference :frame-locals) (:pc env)
+                                      (if (= what :frame) "a stack map frame's locals take " "this and the parameters take ")
+                                      (count s) " locals, max_locals " max-l))
+    (into s (repeat (- max-l (count s)) :top))))
+
+(defn- stack-map
+  "The StackMapTable's frames, expanded: {offset frame}, in order; refuses a reserved frame type, more locals or stack than the
+  method allows."
+  [cls m code-offsets]
+  (let [^bytes b (:smt m)
+        pool (:pool cls)
+        max-l (:max-locals m) max-s (:max-stack m)
+        [init-ls _] (initial-locals cls m)]
+    (if (nil? b)
+      (sorted-map)
+      (let [n (u2 b 0)
+            vt (fn [p] (let [t (u1 b p)]
+                         (case (int t)
+                           0 [:top 1] 1 [:int 1] 2 [:float 1] 3 [:double 1] 4 [:long 1] 5 [:null 1] 6 [:uninit-this 1]
+                           7 [(class-name pool (u2 b (inc p))) 3]
+                           8 [[:uninit (u2 b (inc p))] 3]
+                           (refuse :frame-reserved nil "verification type tag " t))))
+            vts (fn [p k] (loop [k k p p out []] (if (zero? k) [p out] (let [[t l] (vt p)] (recur (dec k) (+ p l) (conj out t))))))]
+        (loop [k 0 p 2 prev -1 ls init-ls out (sorted-map)]
+          (if (>= k n)
+            out
+            (let [ft (u1 b p)
+                  [delta p ls stk]
+                  (cond
+                    (<= ft 63) [ft (inc p) ls []]
+                    (<= ft 127) (let [[p s] (vts (inc p) 1)] [(- ft 64) p ls s])
+                    (<= ft 246) (if (= ft 247)
+                                  (let [[q s] (vts (+ p 3) 1)] [(u2 b (inc p)) q ls s])
+                                  (refuse :frame-reserved nil "frame type " ft))
+                    (<= ft 250) (let [c (- 251 ft)]
+                                  (when (> c (count ls)) (refuse :frame-locals nil "a chop frame removes " c " of " (count ls) " locals"))
+                                  [(u2 b (inc p)) (+ p 3) (subvec ls 0 (- (count ls) c)) []])
+                    (= ft 251) [(u2 b (inc p)) (+ p 3) ls []]
+                    (<= ft 254) (let [[q s] (vts (+ p 3) (- ft 251))] [(u2 b (inc p)) q (into ls s) []])
+                    :else (let [[q l] (vts (+ p 5) (u2 b (+ p 3))) [q s] (vts (+ q 2) (u2 b q))] [(u2 b (inc p)) q l s]))
+                  off (+ prev delta (if (neg? prev) 1 1))
+                  off (if (neg? prev) delta off)
+                  env {:pc off}
+                  st (slots stk)]
+              (when (> (count st) max-s) (refuse :frame-stack off "a stack map frame at " off " holds " (count st) " stack slots, max_stack " max-s))
+              (let [fl (expand env ls max-l :frame)]
+                (recur (inc k) p off ls
+                       (assoc out off {:locals fl :stack st :this-uninit (boolean (some #{:uninit-this} fl)) :compressed ls}))))))))))
+
+(defn- frame-assignable? [a b]
+  (and (= (count (:stack a)) (count (:stack b))) (= (count (:locals a)) (count (:locals b)))
+       (every? true? (map assignable? (:locals a) (:locals b)))
+       (every? true? (map assignable? (:stack a) (:stack b)))
+       (or (not (:this-uninit a)) (:this-uninit b))))
+
+(defn- frame-uninits [frames insns-by-pc]
+  (doseq [[off f] frames t (concat (:locals f) (:stack f)) :when (and (vector? t) (= :uninit (first t)))]
+    (let [n (insns-by-pc (second t))]
+      (when-not (and n (= "new" (:name n))) (refuse :frame-uninit off "the frame at " off " names uninitialized(" (second t) "), no new there")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; 4.10.1: type checking (version 50 and later)
+
+(defn- type-check [cls m]
+  (let [code ^bytes (:code m)
+        insns (instructions code)
+        by-pc (into {} (map (juxt :pc identity) insns))
+        [ls flag] (initial-locals cls m)
+        init {:locals (expand {:pc 0} ls (:max-locals m) :initial) :stack [] :this-uninit flag}
+        frames (stack-map cls m by-pc)
+        _ (static-checks cls m insns)
+        env0 {:class cls :method m :max-stack (:max-stack m) :insns-by-pc by-pc}
+        frame-at (fn [pc t] (or (frames t) (refuse :branch-target pc "a branch at " pc " to " t ": " (if (by-pc t) "no stack map frame there" "no instruction there"))))
+        n (alength code)]
+    (doseq [off (keys frames)] (when-not (by-pc off) (refuse :frame-offset off "a stack map frame at " off ", no instruction there")))
+    (frame-uninits frames by-pc)
+    (doseq [[s e h c] (:handlers m)]
+      (when-not (and (< s e) (by-pc s) (or (by-pc e) (= e n)) (by-pc h) (frames h))
+        (refuse :handler-legal s "the handler [" s " " e ") -> " h (if (and (by-pc h) (not (frames h))) ": no stack map frame at the handler" ": not at instructions")))
+      (when (and c (not (java-assignable? c "java/lang/Throwable"))) (refuse :handler-legal s "the handler's class " c " is no Throwable")))
+    (loop [[i & more] insns f init after-goto false]
+      (if (nil? i)
+        (when-not after-goto (refuse :falls-off n "execution falls off the end of the code"))
+        (let [pc (:pc i)
+              f (if-let [g (frames pc)]
+                  (do (when (and (not after-goto) (not (frame-assignable? f g)))
+                        (refuse :frame-assignable pc "the frame reaching " pc " " (pr-str (select-keys f [:locals :stack])) " is not assignable to its stack map frame " (pr-str (select-keys g [:locals :stack]))))
+                      g)
+                  (if after-goto (refuse :after-goto pc (:name i) " at " pc " follows an unconditional branch with no stack map frame") f))
+              env (assoc env0 :insn i :pc pc)]
+          (doseq [[s e h c] (:handlers m) :when (and (<= s pc) (< pc e))]
+            (let [x {:locals (:locals f) :stack [(or c "java/lang/Throwable")] :this-uninit (:this-uninit f)}]
+              (when-not (frame-assignable? x (frames h))
+                (refuse :handler-frame pc "the handler at " h " for " pc ": " (pr-str (:locals f)) " not assignable to " (pr-str (:locals (frames h)))))))
+          (let [{:keys [next branches]} (rule env f)]
+            (doseq [[t g] branches]
+              (when-not (frame-assignable? g (frame-at pc t))
+                (refuse :frame-assignable pc "the frame of the branch at " pc " " (pr-str (select-keys g [:locals :stack])) " is not assignable to " t "'s " (pr-str (select-keys (frames t) [:locals :stack])))))
+            (recur more next (nil? next))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; 4.10.2: type inference (before version 50)
+
+(defn- lub [a b]
+  (cond
+    (= a b) a
+    (= a :null) b (= b :null) a
+    (and (array? a) (array? b))
+    (let [x (subs a 1) y (subs b 1)]
+      (if (and (#{\L \[} (.charAt ^String x 0)) (#{\L \[} (.charAt ^String y 0)))
+        (let [l (lub (desc->vtype x) (desc->vtype y))] (str "[" (if (array? l) l (str "L" l ";"))))
+        "java/lang/Object"))
+    (or (array? a) (array? b)) "java/lang/Object"
+    :else (let [chain (fn [c] (take-while some? (iterate #(:super (class-info %)) c)))
+                as (set (chain a))]
+            (if (or (:interface (class-info a)) (:interface (class-info b)))
+              "java/lang/Object"
+              (or (first (filter as (chain b))) "java/lang/Object")))))
+
+(defn- merge-frames
+  "The frames merged at a join (4.10.2.2), or a refusal: the stacks of one size, their types equal or references (merged to the
+  first common superclass); the locals equal, references merged, else unusable (top)."
+  [pc a b]
+  (when-not (= (count (:stack a)) (count (:stack b))) (refuse :merge pc "at " pc " stacks of " (count (:stack a)) " and " (count (:stack b))))
+  (let [m (fn [x y stack?]
+            (cond (= x y) x
+                  (and (ref? x) (ref? y) (not (uninit? x)) (not (uninit? y))) (lub x y)
+                  stack? (refuse :merge pc "at " pc " the stack's " (pr-str x) " and " (pr-str y) " do not merge")
+                  :else :top))]
+    {:locals (mapv #(m %1 %2 false) (:locals a) (:locals b))
+     :stack (mapv #(m %1 %2 true) (:stack a) (:stack b))
+     :this-uninit (or (:this-uninit a) (:this-uninit b))}))
+
+(defn- infer [cls m]
+  (let [code ^bytes (:code m)
+        insns (instructions code)
+        by-pc (into {} (map (juxt :pc identity) insns))
+        n (alength code)
+        [ls flag] (initial-locals cls m)
+        init {:locals (expand {:pc 0} ls (:max-locals m) :initial-49) :stack [] :this-uninit flag}
+        _ (static-checks cls m insns)
+        env0 {:class cls :method m :max-stack (:max-stack m) :insns-by-pc by-pc}]
+    (doseq [i insns t (concat (when (:target i) [(:target i)]) (when (:default i) [(:default i)]) (:targets i))]
+      (when-not (by-pc t) (refuse :branch-target (:pc i) (:name i) " at " (:pc i) " to " t ": no instruction there")))
+    (doseq [[s e h _] (:handlers m)]
+      (when-not (and (< s e) (by-pc s) (or (by-pc e) (= e n)) (by-pc h))
+        (refuse :handler-legal s "the handler [" s " " e ") -> " h ": not at instructions")))
+    (loop [states {0 init} work (sorted-set 0)]
+      (if (empty? work)
+        :ok
+        (let [pc (first work) work (disj work pc)
+              i (by-pc pc) f (states pc)
+              env (assoc env0 :insn i :pc pc)
+              {:keys [next branches]} (rule env f)
+              succ (concat (when next [[(+ pc (:len i)) next]]) branches
+                           (for [[s e h c] (:handlers m) :when (and (<= s pc) (< pc e))]
+                             [h {:locals (:locals f) :stack [(or c "java/lang/Throwable")] :this-uninit (:this-uninit f)}]))
+              [states work] (reduce (fn [[sts w] [t g]]
+                                      (when (and next (= t n) (identical? g next)) (refuse :falls-off pc "execution falls off the end of the code at " pc))
+                                      (let [old (sts t) nw (if old (merge-frames t old g) g)]
+                                        (if (= old nw) [sts w] [(assoc sts t nw) (conj w t)])))
+                                    [states work] succ)]
+          (recur states work))))))
+
+(defn check-method
+  "nil when the method keeps every rule, else {:rule RULE :pc PC :msg TEXT}."
+  [cls m]
+  (try
+    (when (:code m) (if (>= (:major cls) 50) (type-check cls m) (infer cls m)))
+    nil
+    (catch arbace.lang.ExceptionInfo e
+      (let [d (ex-data e)]
+        (if (::rule d) {:rule (::rule d) :pc (::pc d) :msg (.getMessage e)} (throw e))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the mutants
+
+(defn- load-bytecode-check
+  "test/bytecode/check.ae's definitions, its last form (the command) left out."
+  []
+  (let [rdr (java.io.PushbackReader. (java.io.StringReader. (slurp "test/bytecode/check.ae")))
+        forms (take-while #(not= % ::eof) (repeatedly #(read rdr false ::eof)))]
+    (binding [*ns* *ns*]
+      (doseq [f forms :when (not (and (seq? f) (= 'let (first f))))] (eval f)))
+    (in-ns 'jvm.bytecode-jvms)))
+
+(defn- bc [s] @(ns-resolve 'bytecode.check s))
+
+(defn mutants
+  "Every mutant of bytecode-check: [id base-bytes mutant-bytes], in the generator's order (hello, t2, plain49; m0000 ...)."
+  []
+  (load-bytecode-check)
+  (vec (for [{:keys [id base n seed]} (bc 'mutant-sets)
+             :let [b (read-bytes (str classes-dir "/" base ".class"))]
+             [i m] (map-indexed vector ((bc 'mutants) b n seed))]
+         [(format "%s/m%04d" id i) b m])))
+
+(defn- insn-at [^bytes code pc]
+  (try (let [i (decode code pc)] (str (:name i) (cond (:cp i) (str " #" (:cp i)) (:local i) (str " " (:local i)) (:target i) (str " ->" (:target i))
+                                                      (:value i) (str " " (:value i)) (:atype i) (str " " (:atype i)) :else "")))
+       (catch arbace.lang.ExceptionInfo e (str "(" (.getMessage e) ")"))))
+
+(defn describe
+  "The change of mutant mb of base bb: {:kind :max-stack|:max-locals|:opcode|:operand|:unchanged :method NAME+DESC :pc :from :to ...}."
+  [^bytes bb ^bytes mb]
+  (let [i (first (filter #(not= (aget bb (int %)) (aget mb (int %))) (range (alength bb))))]
+    (if (nil? i)
+      {:kind :unchanged}
+      (let [cls (parse-class bb)
+            m (first (filter #(and (:hdr %) (or (<= (:hdr %) i (+ (:hdr %) 3)) (<= (:code-start %) i (+ (:code-start %) (alength ^bytes (:code %)) -1)))) (:methods cls)))
+            md (str (:name m) (:desc m))]
+        (cond
+          (<= (:hdr m) i (+ (:hdr m) 1)) {:kind :max-stack :method md :from (:max-stack m) :to (u2 mb (:hdr m))}
+          (<= (+ (:hdr m) 2) i (+ (:hdr m) 3)) {:kind :max-locals :method md :from (:max-locals m) :to (u2 mb (+ (:hdr m) 2))}
+          :else (let [off (- i (:code-start m))
+                      starts (map :pc (instructions (:code m)))
+                      pc (last (filter #(<= % off) starts))
+                      mc (java.util.Arrays/copyOfRange mb (int (:code-start m)) (int (+ (:code-start m) (alength ^bytes (:code m)))))]
+                  {:kind (if (= pc off) :opcode :operand) :method md :pc pc :byte off
+                   :from (insn-at (:code m) pc) :to (insn-at mc pc)
+                   :bytes [(u1 bb i) (u1 mb i)]}))))))
+
+(defn judge-mutant
+  "{:id :change :verdict :rule :pc :msg} of mutant ID: VerifyError with the first rule the changed method fails, else ok."
+  [[id ^bytes bb ^bytes mb]]
+  (let [ch (describe bb mb)]
+    (if (= :unchanged (:kind ch))
+      {:id id :change ch :verdict "ok" :rule :ok-same}
+      (let [cls (parse-class mb)
+            m (first (filter #(= (:method ch) (str (:name %) (:desc %))) (:methods cls)))
+            r (check-method cls m)]
+        (cond
+          r (assoc r :id id :change ch :verdict "VerifyError")
+          (and (#{:max-stack :max-locals} (:kind ch)) (> (:to ch) (:from ch))) {:id id :change ch :verdict "ok" :rule :ok-larger}
+          :else {:id id :change ch :verdict "ok" :rule :ok-typechecks})))))
+
+(defn review-class
+  "The review's class of a judged mutant: the change's kind and the rule that decides it."
+  [{:keys [change rule]}]
+  (keyword (str (name (:kind change)) "." (name rule))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the record
+
+(defn read-record [] (read-string (slurp record-file)))
+
+(defn- entry-row [{:keys [id verdict rule pc msg change] :as j}]
+  [id verdict (review-class j) (if (#{:ok-same :ok-larger :ok-typechecks} rule)
+                                 (str (name (:kind change)) (when (:method change) (str " of " (:method change)))
+                                      (when (:pc change) (str " at " (:pc change) ": " (:from change) " -> " (:to change)))
+                                      (when (#{:max-stack :max-locals} (:kind change)) (str ": " (:from change) " -> " (:to change))))
+                                 msg)])
+
+(defn- write-record [js review]
+  (let [by (group-by review-class js)]
+    (spit record-file
+          (str ";; bytecode-check's 900 mutants reviewed against the JVMS (JVS13 (a), the user's ruling of 2026-12-10; doc/classes/\n"
+               ";; CLASSFILE-CROP-SURVEY.md, \"As built: JVS13 (a), the mutants reviewed against the JVMS\"): each mutant's verdict as the JVMS\n"
+               ";; (Java SE 26) states it, the mutants' judge at weight 1 (test/jvm/eval_cases.ae bytecode-mutants, test/jvm/checks.ae's\n"
+               ";; :recorded), HotSpot's recorded verdicts (test/bytecode/expected.edn) the oracle tier's cross-check (test/jvm/bytecode_jvms.ae\n"
+               ";; oracle). :mutants [ID VERDICT CLASS WHY]: VERDICT \"ok\" or \"VerifyError\" (no mutant fails 4.8's format checks: the code\n"
+               ";; array's bytes, max_stack and max_locals are not of them, so none is a ClassFormatError, JVMS 5.3.5); CLASS the review's class,\n"
+               ";; KIND.RULE (the change's kind, the rule that decides it, :classes); WHY where and how it fails, or the change that keeps\n"
+               ";; every rule. Each class's rule is stated in :classes with the JVMS's clause; :review holds the method, the spot checks\n"
+               ";; and every disagreement with HotSpot, analysed. Derived by test/jvm/bytecode_jvms.ae derive --record (the review's\n"
+               ";; instrument: the JVMS's rules transcribed, neither HotSpot nor Arbace's loader asked), then reviewed; `derive` checks\n"
+               ";; every entry against the instrument. Read with the Clojure reader.\n"
+               "{:review\n " review "\n"
+               " :classes\n {"
+               (str/join "\n  " (for [[k js] (sort-by key by) :let [j (first js)]]
+                                  (pr-str k {:verdict (:verdict j) :rule (:rule j) :jvms (rules (:rule j)) :kind (:kind (:change j)) :cases (count js)})))
+               "}\n :mutants\n ["
+               (str/join "\n  " (map (comp pr-str entry-row) js))
+               "]}\n"))))
+
+(defn- review-text
+  "The record's :review as its text stands (written and kept by hand), or a placeholder for a first record."
+  []
+  (let [f (java.io.File. ^String record-file)
+        t (when (.exists f) (slurp f))
+        i (when t (.indexOf ^String t "{:review\n "))
+        j (when t (.indexOf ^String t "\n :classes\n"))]
+    (if (and i j (>= i 0) (> j i)) (subs t (+ i 10) j) "{:method \"TO REVIEW\"}")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; commands
+
+(let [[cmd & args] *command-line-args*
+      bad (atom 0)
+      fail (fn [& xs] (swap! bad inc) (apply println "FAIL" xs))]
+  (case cmd
+    "bases"
+    (doseq [f ["Hello" "T2" "Plain49"]
+            :let [cls (parse-class (read-bytes (str classes-dir "/" f ".class")))]
+            m (:methods cls)]
+      (let [r (check-method cls m)]
+        (println (if r "FAIL" "ok  ") f (str (:name m) (:desc m)) (if r (pr-str r) ""))
+        (when r (swap! bad inc))))
+    "show"
+    (let [ms (into {} (map (juxt first identity) (mutants)))
+          hs (read-string (slurp "test/bytecode/expected.edn"))]
+      (doseq [id args :let [[set i] (str/split id #"/m")]]
+        (let [j (judge-mutant (ms id))]
+          (println id (:verdict j) (review-class j) "HotSpot:" (nth (get-in hs [:mutants set]) (Long/parseLong i)))
+          (println "  " (pr-str (:change j)))
+          (println "  " (:msg j)))))
+    "derive"
+    (let [js (mapv judge-mutant (mutants))
+          rec (when (.exists (java.io.File. ^String record-file)) (read-record))]
+      (println (format "bytecode-jvms: %d mutants derived: %s" (count js) (pr-str (into (sorted-map) (frequencies (map :verdict js))))))
+      (doseq [[k n] (sort-by key (frequencies (map review-class js)))] (println (format "  %-40s %4d" (name k) n)))
+      (if (some #{"--record"} args)
+        (do (write-record js (review-text)) (println "bytecode-jvms: recorded into" record-file))
+        (let [want (into {} (map (juxt first identity) (:mutants rec)))]
+          (doseq [j js :let [r (entry-row j) w (want (first r))]]
+            (when-not (= r w) (fail "the record's" (first r) "is" (pr-str w) ", derived" (pr-str r))))
+          (when-not (= (count want) (count js)) (fail "the record holds" (count want) "mutants, derived" (count js)))
+          (doseq [{:keys [id verdict]} (get-in rec [:review :spot-checks])]
+            (when-not (= verdict (second (want id))) (fail "spot check" id "states" verdict ", the record" (second (want id))))))))
+    "oracle"
+    (let [rec (read-record)
+          hs (read-string (slurp "test/bytecode/expected.edn"))
+          listed (into {} (for [d (get-in rec [:review :hotspot-differs]) id (:ids d)] [id d]))
+          diffs (for [[id v cls] (:mutants rec) :let [[set i] (str/split id #"/m") h (nth (get-in hs [:mutants set]) (Long/parseLong i))]
+                      :when (not= v h)] [id v h cls])]
+      (println (format "bytecode-jvms oracle: %d mutants, %d with HotSpot's recorded verdict the one the record states, %d not"
+                       (count (:mutants rec)) (- (count (:mutants rec)) (count diffs)) (count diffs)))
+      (doseq [[[v h cls] n] (sort-by (comp str key) (frequencies (map rest diffs)))] (println (format "  stated %-12s HotSpot %-18s %-36s %4d" v h (name cls) n)))
+      (doseq [[id v h] diffs :when (not (listed id))] (fail "a disagreement the review does not list:" id "stated" v "HotSpot" h))
+      (doseq [[id d] listed :when (not (some #(= id (first %)) diffs))] (fail "the review lists" id "as a disagreement; it is none"))
+      ;; its negative control: each mutant's stated verdict against the HotSpot verdict of the next mutant whose verdict is another;
+      ;; the same judge must find disagreements the review does not list
+      (let [ms (:mutants rec)
+            hv (vec (for [[id] ms :let [[set i] (str/split id #"/m")]] (nth (get-in hs [:mutants set]) (Long/parseLong i))))
+            other (fn [k] (first (remove #{(nth hv k)} (concat (drop (inc k) hv) hv))))
+            unlisted (count (for [[k [id v]] (map-indexed vector ms) :let [h (other k)] :when (and (not= v h) (not (listed id)))] 1))]
+        (println (format "bytecode-jvms oracle: negative control: the %d stated verdicts against the next other HotSpot verdict, %d disagreements the review does not list"
+                         (count ms) unlisted))
+        (when (zero? unlisted) (fail "the oracle's negative control passed: its judge cannot fail"))))
+    "control"
+    ;; derive's negative control (JVS13 (a)): each mutant's derivation judged by derive's judge (the entry equal to the record's)
+    ;; against the wrong verdict, the record's entry of the next mutant whose verdict is another, its id the mutant's: none may pass
+    (let [rec (read-record)
+          rows (:mutants rec)
+          vs (mapv second rows)
+          wrong (fn [k] (let [o (first (remove #(= (nth vs k) (second %)) (concat (drop (inc k) rows) rows)))]
+                          (assoc o 0 (first (nth rows k)))))
+          js (mapv judge-mutant (mutants))
+          same (count (for [[k j] (map-indexed vector js) :when (= (entry-row j) (wrong k))] 1))]
+      (println (format "bytecode-jvms control: %d mutants' derivations each against the wrong verdict (the next other stated one), %d the same"
+                       (count js) same))
+      (when (pos? same) (fail "the control passed: a derivation equal to the wrong verdict's entry (derive's judge cannot fail)")))
+    (do (println "usage: EXE test/jvm/bytecode_jvms.ae bases | show ID... | derive [--record] | oracle | control") (System/exit 2)))
+  (println (if (zero? @bad) "bytecode-jvms: pass" (str "bytecode-jvms: " @bad " failing")))
+  (System/exit (if (zero? @bad) 0 1)))
