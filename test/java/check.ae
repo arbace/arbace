@@ -438,6 +438,35 @@
       (seq mods) (conj ["modules" (str/replace mods #"\s+" " ")])
       (seq libs) (into (for [l (str/split libs #"\s+") :when (seq l)] ["library" (rel l)])))))
 
+(defn- framework-root
+  "jtreg's TestNG.dirs and JUnit.dirs (JB6, DECISION 642-3 (a)): [framework package-root] of test file F when it lies
+  under one of the directories the nearest TEST.properties at or above its directory that has the key names (relative
+  to that file's directory: java/time/tck's `JUnit.dirs = ..`, the package root java/time of tck.java.time.format), the
+  framework testng or junit, TestNG.dirs first; else nil."
+  [^File f]
+  (let [fp (.getCanonicalPath f)]
+    (some (fn [[k fw]]
+            (when-let [[v ^File pdir] (dir-property (.getParentFile f) k)]
+              (some (fn [r] (let [rd (.getCanonicalFile (io/file pdir ^String r))]
+                              (when (str/starts-with? fp (str (.getPath rd) "/")) [fw rd])))
+                    (remove str/blank? (str/split v #"\s+")))))
+          [["TestNG.dirs" "testng"] ["JUnit.dirs" "junit"]])))
+
+(defn with-framework-root
+  "JB6, DECISION 642-3 (a): a description of a test file F in a TestNG or JUnit directory (framework-root) that has
+  no action is a framework test, as jtreg makes it: its default action `@run testng|junit C` (C the file's class,
+  qualified by its package at rename, as a main action's), and its package root on the source path (a @library of
+  the suite root's, as with-dir-defaults' lib.dirs). A description with an action keeps them (jtreg's default action
+  is for a description without one), and a file under no such directory is as it was."
+  [desc ^File f]
+  (let [[fw ^File root] (framework-root f)
+        sroot (when root (suite-root (.getParentFile f)))]
+    (if (and root sroot (not-any? #(#{"run" "compile" "build" "clean" "ignore"} (first %)) desc))
+      (conj (vec desc)
+            ["run" (str fw " " (str/replace (.getName f) #"\.java$" ""))]
+            ["library" (str "/" (.relativize (.toPath (.getCanonicalFile sroot)) (.toPath root)))])
+      desc)))
+
 (defn- runner-root
   "The framework runner's sources (JCS331 (a)): the checkout's test/java/runner; JB6, with the vendored frameworks,
   test/java/frameworks/runner."
@@ -511,6 +540,8 @@
                    :when (str/includes? text "@test")
                    :let [ds (vec (descriptions text)) n (count ds)]
                    [i d] (map-indexed vector ds)
+                   ;; JB6, DECISION 642-3 (a): a file of a TestNG or JUnit directory a framework test, as jtreg makes it
+                   :let [d (with-framework-root d f)]
                    :let [tid (second (re-find #"^id=(\S+)" (second (first d))))
                          {:keys [category actions base]} (categorize d)
                          ;; JCS330 (a): a library or framework test with its directory's TEST.properties defaults

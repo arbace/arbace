@@ -4,7 +4,8 @@
 # run, seconds. A --save of whole corpora (--corpus alone, the gate's parts) writes DIR/corpus, and --judge judges
 # those corpora whole (a test of theirs without a row is missing; the other corpora's tests are not), --record keeping
 # the other corpora's lines; a --list run is partial (DIR/partial); java.check/plan --list selects by id. The
-# checkout's bin/ and test/java/ are copied into a scratch root first. Usage: ARBACE_HOST_EXE=... test/java/corpora-test.bash
+# checkout's bin/ and test/java/ are copied into a scratch root first. Also (JB6, queue 643) java.check's TestNG.dirs and
+# JUnit.dirs over a fabricated suite, with two mutants as its negative controls. Usage: ARBACE_HOST_EXE=... test/java/corpora-test.bash
 set -u
 src=$(cd "$(dirname "$0")/../.." && pwd)
 : "${ARBACE_HOST_EXE:?set ARBACE_HOST_EXE to stage 0 (a tool must not build one here)}"
@@ -94,6 +95,35 @@ if grep -q -- '--list) list=$(realpath -m "$2")' "$root/bin/java-check" && grep 
 else no "bin/java-check --list's wiring"; fi
 "$root/bin/java-check" --list "$t/list.txt" --essential > "$t/ess.out" 2>&1
 if [ $? = 2 ] && grep -q 'with --essential' "$t/ess.out"; then ok "--list with --essential refused"; else no "--list with --essential: $(head -2 "$t/ess.out")"; fi
+
+# 8. JB6, DECISION 642-3 (a): TestNG.dirs and JUnit.dirs over a fabricated suite, java.check/with-framework-root on stage 0
+# (the dirs relative to their TEST.properties' directory, the nearest TEST.properties that has the key winning, a
+# description with an action kept); then its negative controls, the same cases on mutants of the copied check.ae, which
+# must fail: the dirs resolved against the test's own directory, and no default action
+s=$t/fd; mkdir -p "$s/a/p" "$s/a/n" "$s/b/tck/x" "$s/c"; : > "$s/TEST.ROOT"
+echo 'TestNG.dirs = .' > "$s/a/TEST.properties"; echo 'TestNG.dirs = sub' > "$s/a/n/TEST.properties"; echo 'JUnit.dirs = ..' > "$s/b/tck/TEST.properties"
+for f in a/p/T1 b/tck/x/T2 a/n/T3 a/p/T4 c/T5; do printf '/* @test */\nclass %s {}\n' "$(basename $f)" > "$s/$f.java"; done
+cat > "$t/fd.ae" <<'AE'
+(require 'java.check)
+(let [s (first *command-line-args*)]
+  (doseq [[f d] [["a/p/T1" [["test" ""]]] ["b/tck/x/T2" [["test" ""]]] ["a/n/T3" [["test" ""]]]
+                 ["a/p/T4" [["test" ""] ["run" "main T4"]]] ["c/T5" [["test" ""]]]]]
+    (println f (pr-str (java.check/with-framework-root d (java.io.File. (str s "/" f ".java")))))))
+AE
+want='a/p/T1 [["test" ""] ["run" "testng T1"] ["library" "/a"]]
+b/tck/x/T2 [["test" ""] ["run" "junit T2"] ["library" "/b"]]
+a/n/T3 [["test" ""]]
+a/p/T4 [["test" ""] ["run" "main T4"]]
+c/T5 [["test" ""]]'
+fd() { ARBACE_PATH=$1 "$ARBACE_HOST_EXE" "$t/fd.ae" "$s" 2>&1 | grep -v '^Reflection warning'; }
+got=$(fd "$root/test")
+if [ "$got" = "$want" ]; then ok "TestNG.dirs and JUnit.dirs: framework tests by the nearest TEST.properties, their package roots"; else no "TestNG.dirs and JUnit.dirs: $got"; fi
+for m in 'own-dir|s/\(io\/file pdir /(io\/file (.getParentFile f) /' \
+         'no-default|s/\["run" (str fw " "/["norun" (str fw " "/'; do
+  mkdir -p "$t/mut/java"; sed -E "${m#*|}" "$root/test/java/check.ae" > "$t/mut/java/check.ae"
+  if cmp -s "$t/mut/java/check.ae" "$root/test/java/check.ae"; then no "the control ${m%%|*}: the mutant is the original"
+  elif [ "$(fd "$t/mut")" != "$want" ]; then ok "the control ${m%%|*}: the mutant fails"; else no "the control ${m%%|*}: the mutant passes"; fi
+done
 
 echo "$((n - bad)) of $n passed"
 [ "$bad" = 0 ]
