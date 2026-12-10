@@ -571,6 +571,135 @@
                          [(str (:name src) ": " (:file src) " meets " (:met r) " of its " (:vectors r) " vectors")])
      :detail (str (format "%,d" (long (:vectors r))) " vectors over " (count (:ops r)) " operations at the seed " (:seed r) " in " (:file src))}))
 
+;; ---- the JVM .class crop's row (JV9, doc/classes/CLASSFILE-CROP-SURVEY.md §12.3, "As built: JV9's reader (write-ahead)"; queue 639):
+;; its records are maps by corpus (or by section), each part's counts and its non-passes [ID RESULT REASON], and its judges classify
+;; with rules of their own (test/jvm/eval.ae's :corpora and :as-forms, test/jvm/eval_b2j.ae's :as-classfiles), so the reader judges
+;; each non-pass as the check's judge does and gives it its class (:class-judged)
+
+(declare classify classes-of)
+
+(defn- jvm-class
+  "A class of the JVM crop's files as goi's format reads it: goi's own ({:id :kind :tests :match [RE ...] :corpora :results}), or
+  repr/jvm's judges' ({:class KW :results [R ...] :names [ID ...] :match \"RE\"} over \"ID REASON\", test/jvm/judge.ae, levels.ae,
+  checks.ae), which needs a :kind to be counted"
+  [c]
+  (if (:id c)
+    c
+    (assoc c :id (:class c) :title (:why c) :tests (:names c)
+             :match-id (when-let [m (:match c)] [(re-pattern (str m))]) :match nil)))
+
+(defn- jvm-classify
+  "test/jvm/eval.ae's class-of without its fallbacks: the first class that admits CORPUS (:corpora) and RESULT (:results), and whose
+  :tests names ID or one of whose :match finds \"RESULT REASON\" (repr/jvm's: :match-id finds \"ID REASON\")"
+  [classes corpus id r why]
+  (first (filter (fn [{:keys [tests match match-id corpora results]}]
+                   (and (or (nil? corpora) (some #{corpus} (map str corpora)))
+                        (or (nil? results) (some #{r} (map keyword results)))
+                        (or (some #{id} tests)
+                            (some #(re-find % (str (name r) " " why)) match)
+                            (some #(re-find % (str id " " why)) match-id))))
+                 classes)))
+
+(defn- jvm-same-reason
+  "test/jvm/eval_b2j.ae's comparison of two reasons: what varies from run to run masked (eval.ae's stable) and a frozen row's route
+  suffix \" (after the jar's NS...)\" left out"
+  [a b]
+  (let [f #(-> (str %)
+               (str/replace #"cannot allocate \d+-byte block \(\d+ in use\)" "cannot allocate N-byte block (N in use)")
+               (str/replace #"@[0-9a-f]{5,8}\b" "@HASH")
+               (str/replace #" \(after the jar's [^)]*\)$" ""))]
+    (= (f a) (f b))))
+
+(defn- jvm-parts
+  "The record's parts: [NAME COUNTS NON-PASSES]. By corpus (the top map's keys), or with :sections the sections' entries (NAME
+  SECTION/CLASS), whose non-passes are the record's top-level :non-pass (test/jvm/checks-results.edn)"
+  [src rec]
+  (if-let [secs (:sections src)]
+    (concat (for [s secs [k m] (sort-by (comp str key) (get rec s))] [(str (name s) "/" (name k)) m nil])
+            [["non-pass" {} (:non-pass rec)]])
+    (for [[k m] (sort-by (comp str key) rec) :when (map? m)] [(name k) m (:non-pass m)])))
+
+(defn- jvm-row
+  "A non-pass row as [ID RESULT REASON]: the eval and repr/jvm records' own; the format checks' [NAME VERDICT CHECK STATED] the
+  result :differ, its reason \"VERDICT CHECK STATED\""
+  [row]
+  (if (= 4 (count row))
+    (let [[n v c s] row] [(str n) :differ (str v " " (name c) " " s)])
+    (let [[id r why] row] [(str id) (keyword (name r)) (str why)])))
+
+;; each file read once a run: the classes' maps must be the same objects for the matrix to group a class's cases together
+(def ^:private jvm-memo (atom {}))
+
+(defn- jvm-once [k f] (or (get @jvm-memo k) (let [v (f)] (swap! jvm-memo assoc k v) v)))
+
+(defn- jvm-interp
+  [{:keys [file]}]
+  (jvm-once [:interp file] #(into {} (for [[id _ r why] (read-edn file) :when (not= :pass r)] [(str id) [r (str why)]]))))
+
+(defn- jvm-classes [cf] (jvm-once [:classes cf] #(mapv jvm-class (classes-of cf))))
+
+(defn- jvm-judge
+  "A non-pass's class as its check's judge finds it: the source's own classes (jvm-classify); else, for a corpus of :as-forms
+  {:file F :classes C :level L :corpora [...]}, the class C gives Java's row of the same test at level L when F's row has the same
+  result (test/jvm/eval.ae's :as-forms: the world's gap both ways share, judged where Java's eval judges it); else, with :as-record
+  {:file F :classes C ...} (another check's record of the same cases, read alike), the class that record's row of the same case takes
+  when it has the same result and reason (test/jvm/eval_b2j.ae's :as-classfiles, the AOT routes' :as-eval); else nil"
+  [src classes corpus [id r why]]
+  (or (jvm-classify classes corpus id r why)
+      (when-let [af (:as-forms src)]
+        (when (or (nil? (:corpora af)) (some #{corpus} (:corpora af)))
+          (let [[ir iwhy] (get (jvm-interp af) id)]
+            (when (= r ir)
+              (classify (jvm-once [:java-classes (:classes af)] #(classes-of (:classes af))) {:id id :result ir :reason iwhy :level (:level af)})))))
+      (when-let [ar (:as-record src)]
+        (let [orec (jvm-once [:record (:file ar)] #(read-edn (:file ar)))
+              orow (first (for [[p _ nps] (jvm-parts ar orec) :when (= p corpus) row nps
+                                :let [x (jvm-row row)] :when (= id (first x))]
+                            x))]
+          (when (and orow (= r (second orow)) (jvm-same-reason why (nth orow 2)))
+            (jvm-judge ar (jvm-classes (:classes ar)) corpus orow))))))
+
+(defmethod read-source :jvm-records [src]
+  ;; the JVM crop's records (test/jvm/roundtrip-results.edn, symbolic-results.edn, classfile-results.edn, checks-corpora.edn,
+  ;; checks-results.edn with :sections [:own :recorded], check-eval.edn, check-b2j.edn, and JV7's and JV8's AOT records proposed in
+  ;; check-eval.edn's format): a part's cases its :files or :cases, its passes the sum of :pass-keys present (default [:pass]; the
+  ;; format checks' corpora [:ok :modules], the recorded mutants' :agree), each non-pass an entry judged as its check judges it
+  ;; (jvm-judge); :include selects parts (corpora) by name; a part whose cases are not its passes and its non-passes, or (:same-counts F)
+  ;; whose cases are not F's part's of the same name, is a problem
+  (let [rec (read-edn (:file src))
+        classes (jvm-classes (:classes src))
+        pk (or (:pass-keys src) [:pass])
+        parts (filter #(selected? src (first %)) (jvm-parts src rec))
+        total (fn [m] (or (:files m) (:cases m) 0))
+        passes (fn [m] (reduce + 0 (keep #(get m %) pk)))
+        counted (remove #(= "non-pass" (first %)) parts)
+        nps (for [[p _ rows] parts row rows] [p (jvm-row row)])
+        other (when-let [f (:same-counts src)] (read-edn f))
+        sum (fn [k] (reduce + 0 (keep #(get (second %) k) counted)))]
+    {:pass (reduce + 0 (map (comp passes second) counted)) :selected (count counted)
+     :entries (vec (for [[p [id r why :as row]] nps
+                         :let [c (jvm-judge src classes (if (:sections src) nil p) row)]]
+                     (assoc (entry id r why) :class c :class-judged true)))
+     :results-problems
+     (vec (concat
+           (if (:sections src)
+             (let [d (- (reduce + 0 (map (comp total second) counted)) (reduce + 0 (map (comp passes second) counted)))]
+               (when (not= d (count nps))
+                 [(str (:name src) ": " (:file src) "'s sections do not pass " d " cases, " (count nps) " non-passes listed")]))
+             (for [[p m rows] counted :when (not= (- (total m) (passes m)) (count rows))]
+               (str (:name src) ": " p " of " (:file src) " does not pass " (- (total m) (passes m)) " of its " (total m)
+                    " cases, " (count rows) " non-passes listed")))
+           (for [[p m] counted :let [o (get other (keyword p))] :when (and other o (not= (total m) (total o)))]
+             (str (:name src) ": " p " holds " (total m) " cases, " (:same-counts src) "'s " (total o)))))
+     :detail (str (count counted) " " (if (:sections src) "sections" "corpora")
+                  (when-not (:sections src) (str " (" (str/join ", " (map first counted)) ")")) ", "
+                  (format "%,d" (long (reduce + 0 (map (comp total second) counted)))) " cases in " (:file src)
+                  (when (some #(:score (second %)) counted)
+                    (str "; scores " (str/join " " (for [[p m] counted :when (:score m)] (str p " " (:score m))))))
+                  (let [x (sum :message-differ)] (when (pos? x) (str "; " x " passing with another message than HotSpot's (reported)")))
+                  (let [x (sum :refused)] (when (pos? x) (str "; " x " refused")))
+                  (let [x (sum :ident)] (when (pos? x) (str "; " (format "%,d" (long x)) " byte-identical bare prints (reported, JVS7 (a))"))))}))
+
 ;; the cases a source must have (report 021's finding 1: a shrunk record is a valid record)
 
 (def ^:private ref-ids
@@ -1156,7 +1285,9 @@
             ;; (DECISION 547-1 (b), the user, 2026-11-25: a check of its own answers some of the record's cases)
             r (override src r)
             classes (classes-of cf)
-            es (for [e (:entries r)] (let [c (classify-entry classes e)] (assoc e :class c :kind (when c (kind-of cell c)))))
+            ;; (queue 639: a reader that judges as its check's judge does, the JVM row's :jvm-records, gives the class itself)
+            es (for [e (:entries r)] (let [c (if (:class-judged e) (:class e) (classify-entry classes e))]
+                                       (assoc e :class c :kind (when c (kind-of cell c)))))
             ;; (CR1 (a), the user 2026-11-22: a file known where the reference is wrong that passes by its own verdict elsewhere)
             [r es] (own-elsewhere src r es)
             ;; (RVS107 (a), the user 2026-12-07: riscv64's decode-check enc cases the bytes cannot pass, by the print level's verdict)
@@ -1254,7 +1385,9 @@
                     (when (:detail s) (str " (" (:detail s) ")"))))
       (doseq [[c xs] (sort-by (comp str :id key) (dissoc by nil))]
         (println (format "      %5d %s: %s (%s%s)" (long (reduce + (map :n xs))) (name (:id c)) (:title c)
-                         (name (:kind (first xs)))
+                         ;; (queue 639: a class whose kind the cell does not count, :pending in a cell without a mapping, printed
+                         ;; as such, its problem listed below; it threw a NullPointerException here)
+                         (if-let [k (:kind (first xs))] (name k) (str "kind " (pr-str (:kind c)) ", not counted: a problem"))
                          (if (= :pending (:decided c)) ", decision pending" "")))
         (when entries?
           (doseq [e xs]
