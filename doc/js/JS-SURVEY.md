@@ -10,6 +10,9 @@ JS0-JS2 (read and print) started. JSS3, JSS13 and JSS14 (the engine's route, eva
 JS4 against the core's rulings of 2026-12-08 (doc/CORE-SURVEY.md, CRS1 (c), CRS2 (b)): no eval or AOT code until the user rules on
 the revised options. §20, the refresh of 2026-12-10, restates the route (JSS29-JSS32), the facts and the keys, and adds JSS33-JSS35.
 
+**The user's rulings on the refresh (2026-12-10, about 19:00 UTC; queue 658):** JSS29 (c), JSS30 (c), JSS31 (a), JSS32 (a), JSS33 (a),
+JSS34 (a) and JSS35 (b), as recommended: eval and AOT go route (c), a core-shaped jsi, from JS4; JS1-JS3 first; Temporal is JS6T.
+
 The user's scope (2026-12-01, condensed in the brief): "Javascript is a mixed bag: the browser side is a markup mess imho, while it
 is a thriving ecosystem for visually attractive pitches, supporting as a crop may yield funding. The server side is a dangerous
 scaffolding, while the bun framework made this harness possible and indeed being excellent. So maybe the two areas of js i am
@@ -713,6 +716,10 @@ JSS3, JSS13 and JSS14 are to be revised before JS4 against the core's rulings CR
 §20.3 and §20.4, proposals JSS29-JSS32; no eval or AOT code until the user rules on them. JSS8-JSS12 and JSS15-JSS28 stay open;
 §20.5 says which still hold as written and which changed. New proposals from the refresh: JSS29-JSS35 (§20.10).
 
+**Decided (the user, 2026-12-10, about 19:00 UTC; queue 658's rulings on the refresh):** JSS29 (c), JSS30 (c), JSS31 (a), JSS32 (a),
+JSS33 (a), JSS34 (a) and JSS35 (b), each as recommended (§20.10). JSS3, JSS13 and JSS14 are revised by them: JSS29 (c) for the
+engine's route and eval's representation, JSS30 (c) for AOT; JSS23 (a) is replaced by JSS34 (a). Eval code may start at JS4.
+
 - **JSS1 The crop.** (a) one crop `:js` "JavaScript", TypeScript a dialect inside it, the two targets its hosts and corpora; (b) two
   crops, JavaScript and TypeScript (TS's eval and AOT would repeat JS's after stripping); (c) three (core, page, Bun). *Recommended:
   (a)*. **Decided (the user, 2026-12-10): (a).**
@@ -721,7 +728,7 @@ JSS3, JSS13 and JSS14 are to be revised before JS4 against the core's rulings CR
   **Decided (the user, 2026-12-10): (a).**
 - **JSS3 The engine's route.** (a) Arbace's own, spec-shaped Go forms from wai's value model; (b) goja or Sobek vendored as Go forms
   through repr/go; (c) QuickJS through the C crop as the engine; (d) engine262. *Recommended: (a)* (§6.1); (c) as the optional second
-  engine JS-Q, (d) as reading and JS-E. **To be revised before JS4 (the user, 2026-12-10): §20.** (JSS29.)
+  engine JS-Q, (d) as reading and JS-E. **To be revised before JS4 (the user, 2026-12-10): §20.** Revised: JSS29 (c), decided 2026-12-10.
 - **JSS4 The forms.** (a) ESTree's names, typescript-estree's for TS; (b) the spec's productions; (c) esbuild's or TypeScript's
   internal trees. *Recommended: (a)*. **Decided (the user, 2026-12-10): (a).**
 - **JSS5 Where the parser lives.** (a) in jsi (Go forms), `jsi dump` feeding repr/js; (b) esbuild's parser vendored as a second
@@ -746,9 +753,9 @@ JSS3, JSS13 and JSS14 are to be revised before JS4 against the core's rulings CR
   real clock always. *Recommended: (a)*.
 - **JSS13 eval's representation.** (a) an IR compiled by jsi's front end, a frame machine with heap frames (PYS7); (b) a tree walker
   over the forms; (c) a QuickJS-style bytecode. *Recommended: (a)*. **To be revised before JS4 (the user, 2026-12-10): §20.**
-  (JSS29, JSS31, JSS32.)
+  (JSS29, JSS31, JSS32.) Revised: JSS29 (c)'s `js` dialect and its frame machine, decided 2026-12-10.
 - **JSS14 AOT.** (a) js2g: the IR to Go forms, built by TamaGo's go; (b) no AOT cell; (c) through Java forms and j2g. *Recommended:
-  (a)*. **To be revised before JS4 (the user, 2026-12-10): §20.** (JSS30.)
+  (a)*. **To be revised before JS4 (the user, 2026-12-10): §20.** Revised: JSS30 (c), decided 2026-12-10.
 - **JSS15 The judges.** (a) own verdicts only at check time (test262's harness, QuickJS's asserts, Bun's `expect`, the demos'
   statements), packs only for the samples that state nothing; (b) node's runs recorded as the reference for everything. *Recommended:
   (a)*.
@@ -769,7 +776,7 @@ JSS3, JSS13 and JSS14 are to be revised before JS4 against the core's rulings CR
 - **JSS22 Layout and keys.** (a) §13.1's paths, all in `arbace_crop_paths`, no key moved; (b) jsi embedded in Arbace's executable
   now (JS forms at the REPL), at a key window. *Recommended: (a)*, (b) later.
 - **JSS23 The oracle tier's hosts.** (a) `:node` now (installed), `:bun` and `:browser` with the user's approval, only in `bin/gate
-  --oracle`; (b) none. *Recommended: (a)*.
+  --oracle`; (b) none. *Recommended: (a)*. **Replaced by JSS34 (a), decided (the user, 2026-12-10).**
 - **JSS24 The fetches.** (a) test262 at one commit before JS1's wide read (JS1 can start on QuickJS's files); TypeScript's cases
   (or typescript-go's testdata) before JS2; `webgpu.idl` and the webgpu-samples subset before JS7; the UCD 17.0 files if JS6 needs
   them; Bun's tag before JS10; engine262 and gpuweb/cts only with their optional stages; the oracle tier's Chromium (apk), bun (a
@@ -860,6 +867,10 @@ doc/JOURNAL.md as of `e4316b396`, `bin/lib/crops/apk-pin.bash` and its eight use
 `bin/arbace-go`'s `gate_key` and `gate_rest_key`, `git show 8853f3255`; the corpora fetched today into the main checkout's
 `.tmp/js-corpora/` (read only); the Mac's apk index (no network). No Arbace executable was run, nothing was built, no lock was
 taken, nothing was fetched or installed. The keys were computed on uncommitted edits of this worktree, then reverted (§20.8).
+
+**Decided since (the user, 2026-12-10, about 19:00 UTC; queue 658's rulings):** JSS29-JSS35 as recommended (§20.10). The user's
+word covers the fetch of TypeScript's `tests/baselines/reference/*.errors.txt` at 4d4f005c (JSS33) and each JS oracle by its pin
+when first needed, run only under `bin/gate --oracle` (JSS34).
 
 ### 20.1 What changed since 2026-12-01
 
@@ -1120,6 +1131,8 @@ without it (2). Two cautions for that commit (JS0's): the spellings must be exac
 3. **JSS35** (Temporal's place) and **JSS30** (AOT): can wait for JS4's start and JS6's end respectively.
 4. **JSS34** (the oracle tier's pins): when the tier is first wanted (JS1's ESTree cross-check is optional).
 
+All seven decided as recommended (the user, 2026-12-10, about 19:00 UTC; queue 658's rulings).
+
 ### 20.10 New proposals (JSS29-JSS35)
 
 `git grep -E '\bJSS(29|3[0-9])\b'` on `e4316b396`: nothing; the ids continue from JSS28.
@@ -1131,20 +1144,24 @@ without it (2). Two cautions for that commit (JS0's): the spellings must be exac
   (d) JS on mliri over MLIR's dialects. *Recommended: (c)*: it starts at the ruling, costs about 6-11 days more than (a) now and
   about 7-15 less at the move, keeps JavaScript completable before the core, and gives CR7 a managed dialect drafted against
   test262. (d) bends MLIR's evaluator toward the core, against the ruling of 2026-12-08.
+  **Decided (the user, 2026-12-10; queue 658): (c).**
 - **JSS30 AOT** (revises JSS14). (a) js2g, jsi's IR to Go forms; (b) only the core's compiler (CRS18 (a)), no JS AOT before CR7;
   (c) with JSS29 (c), each `js` op defined once as a staged definition giving the interpreter's node and the emitter's Go template
   (Futamura F1 (a)'s `defnode`, the shape CRS17 (c) asks of the core). *Recommended: (c)*, decided by JS6's end; (a)'s cost
   (10-18 days) plus 2-4 for the definitions' discipline.
+  **Decided (the user, 2026-12-10; queue 658): (c).**
 - **JSS31 Where the lowering to the dialect lives** (JSS5 (a)'s consequence). (a) in Go forms in jsi beside the parser: run-time
   `eval`, `new Function` and dynamic `import()` lower in the program, and AOT programs need no Arbace executable; the Arbace side
   reads the dialect as data for printing, the inventory and the checks; (b) in Arbace as passes over the JS forms (Nanopass's
   way), run-time `eval` only inside Arbace's executable (jsi embedded: a key window for every change, CRS19 (b)). *Recommended:
   (a)*, the same reason as JSS5 (a).
+  **Decided (the user, 2026-12-10; queue 658): (a).**
 - **JSS32 The object protocol the runtime library is written against.** (a) the built-ins, realms, jobs, agents and the hosts
   (page world, Bun layer) in Go forms against an explicit protocol, ECMA-262's internal methods as a Go interface (CRS4 (b)'s
   messages), so one library serves jsi now and the managed dialect later; (b) tied to jsi's own representation (as wai's `js.ae`
   is); (c) built-ins self-hosted in JavaScript (as engine262 and SpiderMonkey's self-hosting), compiled by the engine. *Recommended:
   (a)*; (c) would be slow on an interpreter and needs the engine first. Cost: 2-4 days inside JSS29 (c)'s estimate.
+  **Decided (the user, 2026-12-10; queue 658): (a).**
 - **JSS33 TypeScript's syntax verdicts** (JS2's exit "the syntax-error baselines rejected"). The pinned sparse tree holds
   `tests/cases/` only. (a) widen the same commit's sparse set to `tests/baselines/reference/*.errors.txt` (a fetch with the
   user's word): the suite's own expected diagnostics, of which the parser's (the codes typescript-go's pinned `internal/parser`
@@ -1153,12 +1170,15 @@ without it (2). Two cautions for that commit (JS0's): the spellings must be exac
   vendored as Go forms through repr/go's native reader (a conversion for the main host: about 46,000 lines with `ast`) and run as a
   second reader at check time; (c) no syntax-error level at JS2: the accepted files read and printed, the rest classed until (a).
   *Recommended: (a)*: own verdicts, one fetch, no vendoring.
+  **Decided (the user, 2026-12-10; queue 658): (a).** The fetch has the user's word.
 - **JSS34 The oracle tier's pins** (replaces JSS23 (a)'s "`:node` now (installed)"; §20.2). (a) every JS oracle pinned, never
   installed: `:node` the `nodejs` apk with its libraries (up to 18 library apks, `bin/lib/crops/apk-pin.bash`), TypeScript's parser by the
   `typescript` apk on it, acorn's npm tarball by SHA-256 (no apk), `:esbuild` the `esbuild` apk, `:bun` Bun's musl release binary
   by SHA-256, `:browser` Chromium's apks, each fetched when first wanted and run only in `bin/gate --oracle`; (b) no JS oracle
   until JS12. *Recommended: (a)*, the rule every crop now follows; nothing fetched before the user's word.
+  **Decided (the user, 2026-12-10; queue 658): (a).** The fetches, each when first needed, have the user's word.
 - **JSS35 Temporal's place** (JSS7 (a)'s consequence; §20.6). Temporal is stage 4 at the pin: 4,627 files in `built-ins/Temporal`.
   (a) inside JS6 with Date (JS6's 8-14 days become about 18-32); (b) a milestone of its own, JS6T, between JS6 and JS9, its cases
   `pending` in the records until it ends; (c) a ruling that parks Temporal as ECMA-402 is (not recorded), which narrows JSS7 (a).
   *Recommended: (b)*: the scope JSS7 (a) set, with Temporal's cost visible and JS6's exit kept reachable.
+  **Decided (the user, 2026-12-10; queue 658): (b).**
