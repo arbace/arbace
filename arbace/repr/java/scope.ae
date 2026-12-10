@@ -183,7 +183,12 @@
     (case (:tag t)
       (:IDENT :SELECT) (do (put! t :nonlocal true)
                            (put! t :env env)
-                           (when (= :SELECT (:tag t)) (w-type-names env (:selected t))))
+                           (when (= :SELECT (:tag t))
+                             ;; a qualified type name's qualifier names a type or a package (JLS 6.5.4.2,
+                             ;; 6.5.5.2), java of java.lang.reflect.Method too: the hoisting's eval-safe?
+                             ;; asks its symbol (n-java-hoist, 723e433a3; D628-2)
+                             (put! (:selected t) :type-expr? (delay true))
+                             (w-type-names env (:selected t))))
       (:ANNOTATED_TYPE) (do (w-annotations env (:annotations t)) (w-type-names env (:underlyingType t)))
       (:TYPE_ANNOTATION :ANNOTATION) (w-annotations env [t])
       (doseq [[k v] t :when (not= k :mods)]
@@ -298,6 +303,13 @@
                       (w-type-names env (:clazz t))
                       (w-type env (:clazz t)))
                     (put! (:clazz t) :diamond-of t)
+                    ;; D628-2 (a): the class's explicit type arguments, each typed in env (Attr.visitNewClass
+                    ;; attributes them by attribTypes in the creation's env, the qualified o.new C<T>() too: only
+                    ;; C is a member of o's type, T is a type of the scope); the converter records them on new's
+                    ;; head (:names/type-tree, java-print-1129); an annotated class tree's type application unwrapped
+                    (let [c (loop [c (:clazz t)] (if (= :ANNOTATED_TYPE (:tag c)) (recur (:underlyingType c)) c))]
+                      (when (= :TYPEAPPLY (:tag c))
+                        (doseq [a (:arguments c)] (put! a :type (delay (d/type-of-tree env a))))))
                     (doseq [[i a] (map-indexed vector (:args t))] (pt! a [:arg t i]))
                     (w-args env ctx (:args t))
                     (w-class-body-new env ctx t)

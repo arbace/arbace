@@ -851,3 +851,46 @@ entries moved to the end unchanged, each with its note.
 - mac/next merged again (695b18534, then 30ed9abef: the great-great milestone's survey, GG1 and GG2's journal, the MLIR row's
   records, x86i's AVX and AVX-512), the journal as next's followed by the window's entries.
 - Not merged yet, for the morning: gg12-1209, d628-2-1209, jv4-1209, jv5-gaps-1209.
+
+## 2026-12-09: D628-2 (a), `new C<T>()` in the read without javac, and two more gaps the baseline showed
+
+- **The decision:** the user's D628-2 (a) (the Mac's report `reports/628-jb6-frameworks-part1.md` on `mac/queue`, "A regression on
+  next"): commit the probe's fix in scope.ae, then nojavac-check and the provenance redone on the host.
+- **The cause:** c279cb8d4 (java-print-1129) made convert.ae's `new-class` ask `:names/type-tree` of each type argument of the class
+  tree; the native provider (scope.ae, `:NEWCLASS`) typed only the class tree, so every `new C<T>()` fell back to javac (the samples'
+  TypeAnns.java, 4 fallbacks against the known 3; 19 files of jdk26u's test/lib).
+- **The fix (7e483021d):** `:NEWCLASS` puts `:type` on each explicit type argument of a `:TYPEAPPLY` class tree (an `:ANNOTATED_TYPE`
+  unwrapped), typed in the creation's env as Attr.visitNewClass does. The qualified `o.new C<T>()` too: only C is a member of o's type,
+  T is a type of the scope, so the probe's `(not (:encl t))` is dropped; with it the new sample's qualified creations still fell back.
+  New sample `test/repr/java/java/sample/NewTypeArgs.java` (plain, nested, inner, `this.new` and `o.new` with type arguments); its
+  controls, read without javac on a stale tool with the checkout's scope.ae: before the fix 5 fallbacks (TypeAnns, NewTypeArgs), the
+  probe's fix 4 (NewTypeArgs, the qualified ones), this fix 3.
+- **Two more gaps (d153979b4),** found when the baseline gave 1 fallback (Compiler.java, `declined :names/hoist: no symbol`; it read
+  natively at the gate's last pass, 2026-11-18, before 723e433a3) and, once that was fixed, a difference: (1) n-java-hoist's
+  `eval-safe?` (723e433a3) asks the symbol of every name of a statement, `java` of `instanceof java.lang.reflect.Method` among them,
+  which the provider resolved as a value: scope.ae's `w-type-names` now marks a qualified type name's qualifier a type or package name
+  (`:type-expr?`), which also covers the test/lib reports' `:names/hoist` on fully qualified names in expressions (HprofReader,
+  FileUtils' kind; a scratch file with `java.lang.reflect.Array.newInstance(..., i++)` read natively, equal to javac's); (2) model.ae's
+  `const-value` gave a native field symbol the local's answer (`d/local-constant`, nil), so since 7175a240c a constant read through an
+  expression (`gen.EQ`) lost its `(do gen GeneratorAdapter/EQ)` natively: a field now takes `d/field-constant`.
+- **The proof** (javac's tool rebuilt at the checkout's `arbace_javac_key`, 9cbaaa778bce, by `bin/javac-vendor tool` under the heavy
+  lock, j2g on the gate build `be3d7933e0b62a1d2e18`'s executable, 5,447 s; a first build at 52c68b8bc33b for the first commit, 6,987
+  s): `bin/repr-java nojavac-check --corpus samples,baseline` passes: samples 27 files, 24 native, 3 fallbacks (the known 3), baseline
+  183 of 183 native, the forms equal to javac's. `jdk,javac` were run too, on the first tool with the checkout's sources (the fixes could
+  move them: every native read of `obj.C` and every qualified type name): javac 2,329 of 2,329 native, jdk 4,023 of 4,024 with the forms
+  equal; its one fallback, jrt's own `jdk/internal/jrt/VarHandles.java` ("a conditional's arm calling with its binding", the samples'
+  known reason; the file changed 2026-11-26, eb408fb7f, after the jdk part's last pass), is not this change's and is left. `bin/repr-java
+  check --update`: only the new sample's expected forms (`baseline.sha256` unchanged); `roundtrip --corpus samples --text --record`:
+  NewTypeArgs passes every level (forms, ae, classes, record, text, anew); `samples-known.edn`'s hand-written reason for Features kept.
+- **The provenance (this commit):** the fix moves `repr_java_reader_hash` (e8cbc0b5 to 67b637e0). Redone on the new tool:
+  `bin/jrt-convert update` (4,284 of 4,284 forms equal to the committed ones, data and sources.txt unchanged), `bin/javac-vendor convert`
+  (2,512 forms files, none changed), `bin/clojure-tests --java-fixtures update` (15 forms files, none changed), `bin/java-check --forms
+  update` (428 tests, 880 files, none changed): only the `:repr-java` and `:host` lines moved; `bin/provenance-check` passes. Two
+  by-products not taken: jrt-convert update's `:host` came out empty (javac-vendor convert, run beside it, rewrote `jdk/javac/edge.edn`,
+  which is in `arbace_javac_key`, so the end of the run found the tool stale), set by hand to the tool's line, the run's forms being
+  the proof; and that rewrite of `jdk/javac/edge.edn` (an `:exists` set of 7 classes the tool's j2g run asked, on the gate build's
+  executable as host, beside the committed record) was restored, since committing it would move the javac key again: the full gate's
+  javac edge check on its own tool decides it.
+- **Left:** `bin/repr-java attr-check --corpus samples` differs on one fact before and after these commits (`:names/type-tree` of
+  TypeAnns.java's receiver parameter `@TypeUseA TypeAnns<T> this`: javac's type carries the annotation, the native one not), a
+  pre-existing gap (its declines go from 14 to the known 3 with the fix). The jdk26u corpus (weekly) was not run.
