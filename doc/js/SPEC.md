@@ -316,7 +316,10 @@ expected.", `1109` "Expression expected.", `1128` "Declaration or statement expe
 with its arguments filled in. The codes the front end may give are those typescript-go's parser and scanner raise
 (`test/js/ts-parser-codes.edn`: each code with its message and where it is raised). A unit is judged by its case's baseline
 (`tests/baselines/reference/CASE.errors.txt` and its variants): rejected when the baseline holds an error of a parser code on that unit,
-read otherwise; the code is checked, the line and column where typescript-go's parser stops at the first error.
+read otherwise; the code is checked, the line and column where typescript-go's parser stops at the first error. A text that parses is
+then held to its comment pragmas as typescript-go's finishSourceFile processes them after the parse (processPragmasIntoFields): a
+`/// <reference .../>` among the comments before the first token with no `path`, `types` or `lib` (and no `no-default-lib="true"`)
+rejects it with 1084, a `types` reference whose `resolution-mode` is neither `require` nor `import` with 1453 (queue 662).
 
 `test/js/ts-parser-codes.edn` is made from typescript-go's sources by `jsi ts-codes` (each code's message, kind `:parse` or not, and
 its sites); a code of kind `:parse` in a baseline makes the unit's expectation a rejection with one of the unit's parse codes. JS2 stops at
