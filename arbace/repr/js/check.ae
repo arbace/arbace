@@ -55,6 +55,53 @@
         :else ["script" "strict"]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; TypeScript's cases (doc/js/SPEC.md §9.1, §9.4): a unit's expected verdict from the baselines
+
+(defn ts-parse-codes
+  "the codes of test/js/ts-parser-codes.edn whose kind is :parse, as strings"
+  [path]
+  (set (for [[c m] (read-string (js/slurp-text path)) :when (= :parse (:kind m))] (str c))))
+
+(def ^:private err-line #"^(.*)\((\d+),(\d+)\): error TS(\d+): .*")
+
+(defn- baseline-key
+  "a baseline's or a case's name without its extension, its options' variant `(...)` and case"
+  ^String [^String n]
+  (let [n (if (.endsWith n ".errors.txt") (subs n 0 (- (count n) 11)) (str/replace n #"\.[^./]*$" ""))
+        i (.indexOf n "(")]
+    (.toLowerCase (if (>= i 0) (subs n 0 i) n))))
+
+(defn- baseline-index
+  "baseline key -> the .errors.txt files of the directory"
+  [dir]
+  (group-by #(baseline-key (.getName ^java.io.File %))
+            (filter #(.endsWith (.getName ^java.io.File %) ".errors.txt")
+                    (sort-by #(.getName ^java.io.File %) (.listFiles (java.io.File. ^String dir))))))
+
+(defn- base-name ^String [^String p] (let [i (.lastIndexOf p "/")] (if (>= i 0) (subs p (inc i)) p)))
+
+(defn ts-expected
+  "unit name -> the sorted parser codes its case's baselines give it (every variant's errors before the first `====`), each
+  error assigned to the unit its file names (equal, one a path ending in the other, or the same base name)"
+  [files names codes]
+  (let [acc (java.util.HashMap.)]
+    (doseq [^java.io.File f files
+            ^String l (take-while #(not (.startsWith ^String % "==== ")) (str/split-lines (js/slurp-text (.getPath f))))]
+      (when-let [[_ nm _ _ c] (re-matches err-line l)]
+        (when (codes c)
+          (let [tgt (or (some (fn [^String x] (when (or (= nm x) (.endsWith ^String nm (str "/" x)) (.endsWith x (str "/" nm))
+                                                         (= (base-name nm) (base-name x)))
+                                                x))
+                              names)
+                        nm)]
+            (.put acc tgt (conj (or (.get acc tgt) (sorted-set)) c))))))
+    (into {} acc)))
+
+(def ^:private ts-out-of-scope
+  {"tsx" "tsx: JSX parked (JSS1)" "jsx" "jsx: JSX parked (JSS1)" "json" "json: not a program"
+   "js" "js: TypeScript's JavaScript units (checkJS syntax), not in JS2" "other" "other: no TypeScript or JavaScript extension"})
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; plan
 
 (defn- features-scope [path]
@@ -69,12 +116,31 @@
         cases (java.util.ArrayList.)
         classed (StringBuilder.)
         add (fn [corpus path goal file expect group] (.add cases [corpus path goal file expect group]))]
-    (doseq [^String spec specs]
+    (doseq [^String spec specs
+            :when (.startsWith spec "typescript=")]
+      ;; typescript=BASELINES=UNITS: the units jsi ts-units wrote, each case's baselines its expectations
+      (let [[corpus bdir units] (vec (.split spec "=" 3))
+            codes (ts-parse-codes "test/js/ts-parser-codes.edn")
+            idx (baseline-index bdir)
+            rows (map tsv (lines-of units))]
+        (doseq [us (partition-by first rows)]
+          (let [case-path (ffirst us)
+                names (map #(nth % 2) us)
+                exp (ts-expected (idx (baseline-key (base-name case-path))) names codes)]
+            (doseq [[_ i nm kind file] us
+                    :let [path (str case-path "|" nm)]]
+              (if-let [why (ts-out-of-scope kind)]
+                (.append classed (row corpus path "out-of-scope" why))
+                (let [cs (exp nm)]
+                  (add corpus path kind file (if (seq cs) (str "TS" (apply str (interpose "," cs))) "ok") ""))))))))
+    (doseq [^String spec specs
+            :when (not (.startsWith spec "typescript="))]
       (let [[corpus root lst] (vec (.split spec "=" 3))]
         (doseq [l (lines-of lst)]
           (let [[path kind ^String goals phase ntype _ ^String feats] (tsv l)
                 file (str root "/" path)]
             (case corpus
+              "typescript" nil
               "test262"
               (case kind
                 "harness" (add corpus path "script" file "ok" "")
@@ -98,7 +164,7 @@
                           (js/spit-text f "// a file of the check's own, when no case is expected to read\nvar a = [1, 2];\n")
                           ["control" "control.js" "script" f]))]
       (add "control" (str "mutated:" p) g f "control-mutated" "")
-      (add "control" (str "negative:" p) g f "SyntaxError" ""))
+      (add "control" (str "negative:" p) g f (if (#{"ts" "dts"} g) "TS1005" "SyntaxError") ""))
     (js/spit-text (str work "/cases.tsv")
                   (apply str (map-indexed (fn [i [c p g f e gr]] (row i c p g f e gr)) cases)))
     (js/spit-text (str work "/classed.tsv") (str classed))
@@ -126,7 +192,7 @@
             r (try
                 (let [f (js/read-dump (js/slurp-text (str work "/dump/" id ".dump")))]
                   (if (js/error? f)
-                    ["rejected" (str (second f) ": " (nth f 2)) ""]
+                    ["rejected" (str (second f) (when-let [c (js/opt f :code)] (str " TS" c)) ": " (nth f 2)) ""]
                     (let [text (js/slurp-text file)
                           text (if (= expect "control-mutated") (mutate text) text)]
                       (if-let [[why detail] (js/round-trip-checks f text)]
@@ -174,6 +240,15 @@
       nil [:fail "missing" ""]
       [:fail status detail])))
 
+(defn- expected-rejection?
+  "whether a rejection whose constructor (and TypeScript code) is x meets the expectation e: a constructor, or TS and the codes
+  one of which the rejection must carry"
+  [^String e ^String x]
+  (if (.startsWith e "TS")
+    (let [[_ code] (.split x " ")]
+      (boolean (and code (some #{code} (map #(str "TS" %) (.split (subs e 2) ","))))))
+    (= e (first (.split x " ")))))
+
 (defn judge
   "every case against its expectation: WORK/results.tsv (CORPUS PATH GOAL VERDICT DETAIL) and WORK/summary.edn; RECORD (a
   path, or -) written when record is \"record\", else held to it; exit status 0 when every case passes or is known and the
@@ -191,7 +266,7 @@
                       "control-mutated" (if (= k :read) :control-passed :control-held)
                       "either" :either
                       (if (= k :rejected)
-                        (if (= x e) (if (= c "control") :control-passed :pass) :fail)
+                        (if (expected-rejection? e x) (if (= c "control") :control-passed :pass) :fail)
                         (if (= c "control") :control-held :fail)))))
         ;; either: the group passes when its first goal that is not rejected reads and round trips
         groups (group-by #(nth % 6) (filter #(= "either" (nth % 5)) cases))
