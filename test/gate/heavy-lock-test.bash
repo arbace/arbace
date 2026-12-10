@@ -9,7 +9,7 @@
 #   3. FIFO: with no room for a second job, five waiters run in their order of arrival;
 #   4. a dead ticket and a dead state file are removed by the next waiter, which is not held up;
 #   5. plain `flock LOCK CMD`: it holds slot 1, a ticket runs beside it in slot 2 when it fits, and it waits for a ticket in slot 1;
-#   6. the one-slot version's waiters (the file at 903b053e4, when git has it): a ticket runs beside an old holder in slot 2;
+#   6. the one-slot version's waiters (the file at 903b053e4, test/gate/fixtures/heavy-lock-903b053e4, GGS11 (a)): a ticket runs beside an old holder in slot 2;
 #      with an old ticket at the head waiting for slot 1, a later ticket takes slot 2, never slot 1, and the old one gets slot 1;
 #      an old ticket after a new holder runs when it ends;
 #   7. one slot (LOCK.slots 1, the user, 2026-11-25): a big ticket does not run beside a holder, a small one (at most
@@ -23,7 +23,7 @@
 #      free, and a later small ticket backfills into slot 4;
 #  12. backfill at three slots past a head that fits only raw, not at its cap (cgroup v2; skipped without);
 #  13. FIFO at four slots with room for one job beside two holders: five waiters run in order, one at a time, beside them;
-#  14. the two-slot version's waiters (the file at f9374cfdf): with slots 1 and 2 held, a later ticket passes an old waiter
+#  14. the two-slot version's waiters (the file at f9374cfdf, test/gate/fixtures/heavy-lock-f9374cfdf): with slots 1 and 2 held, a later ticket passes an old waiter
 #      that fits into slot 3; --queue marks the old ticket; the old one runs when slot 1 frees.
 # HEAVY_LOCK_TEST_HL: another bin/heavy-lock to test (the negative proof: f9374cfdf's fails 9-14).
 # Usage: test/gate/heavy-lock-test.bash
@@ -120,7 +120,8 @@ before A end P start && ok "5: plain flock waited for slot 1's ticket" || bad "5
 
 # 6. the one-slot version's waiters
 OLD=$T/old/bin/heavy-lock; mkdir -p "$T/old/bin"
-if git -C "$here" show 903b053e4:bin/heavy-lock > "$OLD" 2>"$T/git.err"; then
+# GGS11 (a) (doc/GREAT-GREAT-SURVEY.md §3.1 H6): the old versions vendored as fixtures, so a clone with no history runs 6 and 14
+if cp "$here/test/gate/fixtures/heavy-lock-903b053e4" "$OLD" 2>"$T/git.err"; then
   chmod +x "$OLD"
   case_dir old-holder; export HEAVY_LOCK_MEMAVAIL_KIB=$((100 * G))
   run O 1.5 1 "$OLD"; sleep 0.4; run N 0.3 1; sleep 0.3
@@ -139,7 +140,7 @@ if git -C "$here" show 903b053e4:bin/heavy-lock > "$OLD" 2>"$T/git.err"; then
   before N1 end O start && ok "6d: an old ticket after a new holder ran when it ended" || bad "6d: $(cat "$LOG")"
   [ "$(slot N2)" = 2 ] && before N2 start N1 end && ok "6d: a later ticket ran in slot 2 meanwhile" || bad "6d: $(cat "$LOG")"
 else
-  echo "skip 6: the one-slot version (903b053e4) is not in this clone's history"
+  bad "6: no fixture test/gate/fixtures/heavy-lock-903b053e4 (the one-slot version, bin/heavy-lock at 903b053e4)"
 fi
 
 # 7. one slot, and the small slot beside it
@@ -239,7 +240,7 @@ seq_ok=1; for i in 1 2 3 4; do before W$i end W$((i + 1)) start || seq_ok=; done
 
 # 14. the two-slot version's waiters
 OLD2=$T/old2/bin/heavy-lock; mkdir -p "$T/old2/bin"
-if git -C "$here" show f9374cfdf:bin/heavy-lock > "$OLD2" 2>"$T/git.err"; then
+if cp "$here/test/gate/fixtures/heavy-lock-f9374cfdf" "$OLD2" 2>"$T/git.err"; then
   chmod +x "$OLD2"
   case_dir old2; export HEAVY_LOCK_MEMAVAIL_KIB=$((100 * G)); echo 3 > "$D/big.lock.slots"
   run A 2 1; sleep 0.3; run B 2 1; sleep 0.3; run O 0.3 1 "$OLD2"; sleep 0.3; run N 0.3 1; sleep 0.4
@@ -248,7 +249,7 @@ if git -C "$here" show f9374cfdf:bin/heavy-lock > "$OLD2" 2>"$T/git.err"; then
   before A end O start && [ "$(slot O)" = 1 ] && ok "14: the two-slot waiter ran in slot 1 when it freed" || bad "14: O: $(cat "$LOG")"
   grep -q 'two-slot version' <<< "$qs" && ok "14: --queue marks the two-slot ticket" || bad "14: --queue: $qs"
 else
-  echo "skip 14: the two-slot version (f9374cfdf) is not in this clone's history"
+  bad "14: no fixture test/gate/fixtures/heavy-lock-f9374cfdf (the two-slot version, bin/heavy-lock at f9374cfdf)"
 fi
 unset HEAVY_LOCK_MEMAVAIL_KIB
 

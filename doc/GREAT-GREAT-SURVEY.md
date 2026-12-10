@@ -659,6 +659,82 @@ all fetched by pin.
 - The doc triage beyond `grep`: each document's "stays" was not read for live content, beyond the four uncited ones named.
 - A run of anything: no probe of `frozen_clojure` without the tag was made (the failure is read from the code: its message).
 
+## As built: GG1
+
+The seed out of git (§2.2; GGS3-GGS9 (a), 2026-12-09), on the branch `gg12-1209` (from `mac/next`), in one key window with GG2.
+
+- **The places.** `seed/arbace-seed-go.tar.xz` is removed from the tree (and ignored, `.gitignore`); beside the unchanged pin
+  `seed/arbace-seed-go.tar.xz.sha256`, `seed/arbace-seed-go.tar.xz.url` lists the places in order: `mirror mac seeds
+  arbace-seed-go/SHA256.tar.xz` (the main checkout's remote `mac`, its orphan branch `seeds`, the file on it: §2.2's `NAME/SHA256.tar.xz`
+  layout, so the sample line's bare `SHA256.tar.xz` became `arbace-seed-go/SHA256.tar.xz`), then
+  `https://github.com/arbace/arbace/releases/download/seed-c8aea390/arbace-seed-go.tar.xz` and the same under `arbace-2026`. A line is
+  checked by `bin/seed --check`: a mirror line's path names the pin's SHA-256, a URL names it or `/seed-ID8/`; other forms fail.
+- **The fetch** (`bin/lib/seed-go.bash`'s `seed_go_archive --fetch`): `ARBACE_SEED_GO` (checked against its own `.sha256` when it
+  has one, else the pin), else the main checkout's `.tmp/seeds/SHA256.tar.xz` (`ARBACE_SEED_CACHE`; the main checkout as
+  `bin/lib/jdk26u.bash` finds it), else each place in turn under a flock on `.tmp/seeds/.lock`, into a `.part` file, its SHA-256
+  checked (another's discarded, said on stderr), then renamed. The mirror line is served from `.tmp/seeds/mirror.git`, a bare
+  repository fetching `seeds` from the remote's URL (`ARBACE_SEED_MIRROR` names another repository: the fresh clone's case, which
+  has no `mac` remote), `git cat-file blob`. URLs by `curl -fsSL`. `ARBACE_SEED_OFFLINE=1` fetches nothing and fails with no
+  cached seed, naming the cache path and the places.
+- **bin/seed.** `--check` (the gate's `seed` step) checks the pin's form, the places' form and the archive when it is cached or
+  named, fetching nothing ("pinned; its places 3 (...); not in the cache ..." otherwise, the summary's `pinned`); `--check
+  --fetch` and `--fetch` fetch (an `ARBACE_SEED_GO` file is copied into the cache); `--build` fetches only when it builds, so a
+  kept stage 0 never downloads; `--kept` and `--link` compare the pins line alone; `--make` without ARCHIVE packs into the cache,
+  writes the pin and the places (the old lines with the new SHA-256 and id) and prints the publishing commands, refusing the
+  tree's old path as ARCHIVE; `--publish-commands` prints them for the current pin (the release's `--target` is the commit that
+  added the pin, `git log -S`, the notes name the printed-from commit), runs none; `--mirror [--push]` commits the cached seed as
+  `arbace-seed-go/SHA256.tar.xz` on `seeds` (hash-object, mktree, commit-tree, as `bin/oracle-records mirror`) and pushes it to
+  the remote (never a github.com one); `--published` requires every mirror line to hold the pinned bytes and one URL to answer
+  (`curl -fsIL`); `--verify [REV] [--where]` fetches the seed and takes REV from this repository or, absent, from GG2's store
+  (`--where`: the worktree made and named, nothing built).
+- **Readers.** `bin/lib/host.bash` names the seed by its pin (no archive needed to find a kept stage 0); `bin/gate --pins` runs
+  `bin/seed --check --fetch` (the record's `:seed`); `bin/gate-unit-keys seed-units REV` reads the archive from REV's tree when it
+  holds one, else fetches by REV's pin and places (`ARBACE_SEED_PIN`, `ARBACE_SEED_URLS`); `bin/night` runs `bin/seed --published`
+  before a push to a GitHub remote (GGS9: origin's main never pins a seed nobody can fetch).
+- **The describe** (GGS7): `--match 'arbace-*'` in `bin/lib/version.bash`, `bin/lib/fresh.bash` and `bin/oi`, and
+  `%(describe:tags,match=arbace-*)` in VERSION's export-subst: a `seed-c8aea390` tag at HEAD leaves the version alone (checked).
+- **Keys and the audit.** `bin/seed` and `bin/lib/{seed-go,host,version,fresh}.bash` are in `gate_key`: the window's one gate
+  build. The audit's `:stage0` reads name the places file in place of the archive (the cache is under `.tmp/`, scratch to the audit);
+  the `:stage0` identity is unchanged (the pin, Go's pin, `bin/seed`, `bin/lib/seed-go.bash`): the places are a hint, not the trust.
+  `test/gate/caches.edn`: `.tmp/seeds` and `.tmp/seed-release` (`:where :main`, `:keep`).
+- **The mirror** (allowed: the Mac's bare repository): `seeds` created on `/root/arbace-mac.git` at `35948d8ca`, one commit,
+  `arbace-seed-go/c8aea390....tar.xz` (46,786,924 bytes). The release is not made (GGS9: the user's GitHub write); until it is,
+  `bin/seed --published` fails on its URL line and `bin/night` holds its pushes to GitHub.
+- **Tests.** `test/gate/seed-fetch-test.bash` (new; on a fabricated checkout and seed, file:// places and a fabricated mirror: 19
+  cases, among them a tampered archive at the first place discarded, the negative control, only tampered places refused with
+  nothing cached, the offline refusal, `--kept` and a kept `--build` with no archive anywhere, `--published` with and without the
+  mirror and a URL); `seed-make-test` (the pack into the cache, the pin and places written, the commands printed);
+  `host-seed-test` (case 11, the pin alone).
+
+## As built: GG2
+
+The old history by pin (§3.2; GGS10-GGS12 (a), 2026-12-09), same branch.
+
+- **The resolver** `bin/lib/arbace2026.bash`: `ARBACE2026_URL=https://github.com/arbace/arbace-2026`; the places in order `main`
+  (the main checkout's own repository, when it holds the commit), `mac` (its remote), the URL and, until the rename,
+  `https://github.com/arbace/arbace` (§3.2's "until the rename, arbace-2026 is today's repository");
+  `ARBACE2026_REPO` makes one place, `ARBACE2026_OFFLINE=1` skips the URLs. The pins, `NAME COMMIT TREE`:
+  `arbace-for-java-26-v1 38a652de9 91a501a6a`, `arbace-for-java-26-v4 d83d62840 6e74d8ce3`, `seed-c8aea390-printed a53c2f839
+  56e9040a5` (`arbace-2026-final` waits for GG3's tag). The store: the main checkout's `.tmp/arbace-2026.git`
+  (`ARBACE2026_STORE`), bare, each commit fetched `--depth 1 --no-tags` under a flock, its tree id checked, kept under
+  `refs/pins/`. `v4` is not on the mac mirror (it serves v1 and `a53c2f83`): `main` serves it here, GitHub elsewhere.
+- **The tool** `bin/arbace-2026`: `fetch [REF...]`, `check [REF...]`, `show REV:PATH`, `path`, `worktree REF DIR | --remove DIR`,
+  `ancestors [--write]`, `test` (15 cases on a fabricated repository, `test/gate/arbace2026-test.bash` in `gate-tests`).
+- **Readers.** H1 `frozen_clojure` archives `clojure/` from the store's commit (the `.rev` and digest checks unchanged); H2
+  `bin/gate --pins` fetches and checks v1 (and v4 with `--oracle` and no `FROZEN_JAR`), its `:frozen-tree` the pinned commit; H3
+  `frozen_jar` takes the main checkout's pinned jar when this checkout has none, else builds from a worktree of the store's commit
+  for a pinned tag (another tag from this repository); H4 `bin/seed --verify`; H5 `bin/gate-unit-keys seed-units`; H6
+  `heavy-lock-test` reads `test/gate/fixtures/heavy-lock-903b053e4` and `-f9374cfdf` (byte for byte the files at those commits;
+  a missing fixture now fails the test where it was skipped); H9 `test/gate/ancestors-arbace-2026.txt` (15 commits, written by
+  `bin/arbace-2026 ancestors --write`: the store's rotation-run commits that are ancestors of HEAD) appended by `plan_inputs` and
+  `rotation_check` to `git rev-list HEAD`; H10 `bin/gate --clean --from URL`, a clone from URL without `--shared`.
+- **Keys.** `bin/lib/arbace2026.bash` is out of `gate_key`, `gate_rest_key`, the javac keys and the audit's `:gate`, `:javac`,
+  `:prog` and `:javac-prog` (as `jdk26u.bash`), and implicit to the audit with the ancestors list (its pins are its content).
+  `bin/lib/{tools,frozen,gate-run}.bash` and `bin/gate` move their keys as before. `test/gate/caches.edn`: `.tmp/arbace-2026.git*`.
+
+The proof (a `git clone --no-local --depth 1 --no-tags` of the branch into `.tmp/gg12-fresh/clone`: one commit, no tag, no
+alternates, its own `.tmp/` as its main checkout) is in the branch's report and the journal's entry.
+
 ## 12. Sources
 
 - Arbace at `mac/next` `695b18534` (2026-12-09), worktree `.tmp/worktrees/ggm-survey-1209`: CLAUDE.md; doc/AGENDA.md, doc/JOURNAL.md

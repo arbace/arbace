@@ -64,9 +64,10 @@ Main builds it from its own seed (next section).
 
 Since standalone S4 (2026-10-12; the milestone `arbace-seed-is-go-v1`, 2026-10-13) the bootstrap needs no JVM
 ([doc/STANDALONE-NOTES.md](doc/STANDALONE-NOTES.md), [doc/STANDALONE-SURVEY.md](doc/STANDALONE-SURVEY.md)).
-Its seed is Arbace's own Go program as Arbace printed it, `seed/arbace-seed-go.tar.xz` (5.4 MB
-as xz, 61 MB of Go source, pinned by its SHA-256; the Go toolchain that builds it, TamaGo's go1.27.1,
-pinned by the hash of its sources). Go's toolchain alone builds it into stage 0, an Arbace
+Its seed is Arbace's own Go program as Arbace printed it, `arbace-seed-go.tar.xz` (5.4 MB
+as xz at S4, 47 MB today, pinned by its SHA-256 in `seed/arbace-seed-go.tar.xz.sha256`; since GG1 a release asset,
+`seed-<id8>`, fetched by `bin/seed --fetch` from the places `seed/arbace-seed-go.tar.xz.url` lists; the Go toolchain that
+builds it, TamaGo's go1.27.1, pinned by the hash of its sources). Go's toolchain alone builds it into stage 0, an Arbace
 executable; stage 0 runs j2g and repr/go on Arbace's sources and prints and builds the program
 again; that program does the same, and the third generation is the second byte for byte (the
 fixpoint). The seed is that fixpoint's printed source, so the executable built from it rebuilds

@@ -5,8 +5,8 @@
 #   arbace_version ROOT  prints the version map, read by *arbace-version*:
 #                          {:describe "arbace-for-go1.27.1-v1-6-ge2a9f6b" :commit "<40 hex>" :dirty false
 #                           :runtime "<64 hex>"} (:runtime: arbace_runtime_key, below)
-#                        In a git checkout whose top level is ROOT: git describe --tags --always
-#                        --dirty, git rev-parse HEAD, and :dirty when describe ends -dirty
+#                        In a git checkout whose top level is ROOT: git describe --tags --match 'arbace-*'
+#                        --always --dirty, git rev-parse HEAD, and :dirty when describe ends -dirty
 #                        (tracked files modified; the gitignored target/ and .tmp/ do not
 #                        count). Otherwise (a tarball, possibly unpacked inside another git
 #                        repository, as abuild's src/ in aports) ROOT/VERSION as git archive
@@ -18,10 +18,12 @@
 #                        :runtime the checkout's; else refused (status 1). The describe abbreviates to 12
 #                        (queue 037, finding 1: git's automatic length grows with the repository).
 #
-# The describe takes every tag (no --match): main descends from the freezes, so it reads
-# <last freeze tag>-<commits since>-g<hash> until main has a tag of its own, which then wins as
-# the nearest; the frozen branches' later tags (v2, v3 on arbace-for-java-26) are not ancestors
-# of main and never show.
+# The describe takes the milestone and freeze tags alone, --match 'arbace-*' (GG1, doc/GREAT-GREAT-SURVEY.md, GGS7 (a)): a
+# seed's release tag seed-ID is a git tag of the repository (GitHub's releases), and on main's history it would otherwise
+# become every build's version; main descends from the freezes, so it reads <last milestone or freeze tag>-<commits
+# since>-g<hash>; the frozen branches' later tags (v2, v3 on arbace-for-java-26) are not ancestors of main and never show.
+# A clone with no such tag (the fresh repository before its first tag) describes the abbreviated commit. VERSION's
+# export-subst takes the same match.
 
 # The crops' files out of every key (PYS30 (a), the user 2026-11-04; doc/GATE-SURVEY.md, "As built: GT9 (write-ahead)", the keys
 # commit): one list, find's -path patterns, that gate_key and gate_rest_key (bin/arbace-go), arbace_runtime_key,
@@ -139,7 +141,7 @@ arbace_version() {
   top=$(git -C "$r" rev-parse --show-toplevel 2>"$discard") && top=$(cd "$top" && pwd -P)
   if [ -n "$top" ] && [ "$top" = "$r" ] && c=$(git -C "$r" rev-parse HEAD 2>"$discard"); then
     # --abbrev=12 (queue 037, finding 1): git's automatic length grows with the repository's objects
-    d=$(git -C "$r" describe --tags --always --dirty --abbrev=12) || return 1
+    d=$(git -C "$r" describe --tags --match 'arbace-*' --always --dirty --abbrev=12) || return 1
     case $d in *-dirty) dirty=true ;; esac
     if [ -n "${ARBACE_VERSION:-}" ]; then
       # a version map given (bin/seed --verify: the seed's own, so that a clone with other tags prints the

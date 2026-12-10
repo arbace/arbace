@@ -68,20 +68,38 @@ Prior art:
 
 ## Layout
 
-- `seed/arbace-seed-go.tar.xz` is the seed of the bootstrap: Arbace's Go program as the Go-hosted
+- The seed of the bootstrap, `arbace-seed-go.tar.xz`: Arbace's Go program as the Go-hosted
   fixpoint printed it (j2g's translation printed by repr/go, the module `go build` compiles, with Go's
   runtime as `overlay/go` patches it; since S6 the program with its namespaces compiled to Go,
   doc/STANDALONE-NOTES.md, "S6: the compiled build as the default"), one deterministic tar.xz pinned by
   `seed/arbace-seed-go.tar.xz.sha256`; the Go toolchain that builds it (TamaGo's go1.27.1) pinned
   by `seed/goroot.sha256` (doc/STANDALONE-NOTES.md, "S4: the Go-source seed", "S4: the JVM
-  removed"). `bin/seed --check` checks the hash; `--build` builds stage 0 from it with Go's
-  toolchain alone (`target/seed/<arch>/arbace`, and when its runtime is the checkout's the checkout's namespaces compiled by it into `target/seed/aot`, `--no-aot` not); `--make` packs a build into the seed and its pin (the last `bin/arbace-go --build` by default; a seed to commit
-  is the fixpoint's G3, `ARBACE_SEED_GO_BUILD=target/arbace-go/fixpoint/g3`, rarely: a re-seed); `--verify` prints it again from its commit (the fixpoint from
-  the seed's own stage 0) and requires the same tar and stage 0 = G1 = G2 = G3. Until S4 the seed
+  removed"). Since GG1 (doc/GREAT-GREAT-SURVEY.md §2, "As built: GG1"; GGS3-GGS9 (a)) the archive is out of git: a release
+  asset per seed (tag `seed-<id8>`, asset `arbace-seed-go.tar.xz`, published by hand on the user's word: `bin/seed
+  --publish-commands` prints the `gh` and mirror commands, no script runs them), its places in order in
+  `seed/arbace-seed-go.tar.xz.url` (the Mac's mirror's orphan branch `seeds`, `mirror mac seeds arbace-seed-go/SHA256.tar.xz`, then
+  GitHub's release URLs), fetched by its pin (`ARBACE_SEED_GO`, else the main checkout's cache `.tmp/seeds/SHA256.tar.xz`, else the
+  places; `ARBACE_SEED_OFFLINE=1` never fetches; a place is a hint, the pin the trust: bytes of another SHA-256 discarded);
+  `bin/seed --check` checks the pin and the places file, and the archive when it is in the cache (no fetch; the gate's `seed`
+  step), `--fetch` fetches it, `--published` checks every place holds it (`bin/night` before a push to GitHub), `--mirror [--push]`
+  commits it on the mirror's `seeds` branch; `--build` builds stage 0 from it with Go's
+  toolchain alone, fetching it only when it builds (a kept stage 0 never downloads) (`target/seed/<arch>/arbace`, and when its runtime is the checkout's the checkout's namespaces compiled by it into `target/seed/aot`, `--no-aot` not); `--make` packs a build into the cache and pins it (the last `bin/arbace-go --build` by default; a seed to commit
+  is the fixpoint's G3, `ARBACE_SEED_GO_BUILD=target/arbace-go/fixpoint/g3`, rarely: a re-seed; it writes the pin and the places and
+  prints the publishing); `--verify [REV] [--where]` prints it again from its commit (the fixpoint from
+  the seed's own stage 0; a commit of the old history from arbace-2026's, below) and requires the same tar and stage 0 = G1 = G2 = G3.
+  Since GG1 the describe takes `--match 'arbace-*'` (the release tags `seed-*` never a version). Until S4 the seed
   was a jar (`arbace-for-java-26-v1`'s), and before that the frozen reference tree `clojure/`
   (upstream Clojure and ASM): both on the branch `arbace-for-java-26`. The tools take what they
   need of that tree as data (repr/java's corpus, the baseline of Clojure's suite) from the tag,
-  extracted into `.tmp/frozen/` by `bin/lib/tools.bash`.
+  extracted into `.tmp/frozen/` by `bin/lib/tools.bash`. Since GG2 (doc/GREAT-GREAT-SURVEY.md §3, "As built: GG2"; GGS10-GGS12 (a))
+  the old history is read by pin, as jdk26u's tree is: `bin/lib/arbace2026.bash`'s pins (the frozen tags `arbace-for-java-26-v1`
+  and `-v4`, the current seed's commit; each a commit and its tree id) fetched shallow into the main checkout's
+  `.tmp/arbace-2026.git` (`bin/arbace-2026 fetch|check|show|worktree|ancestors`; the places: this repository when it holds the commit,
+  the Mac's mirror, then GitHub's `arbace/arbace-2026` and, until the rename, `arbace/arbace`; `ARBACE2026_REPO` one place,
+  `ARBACE2026_OFFLINE=1` no URL), read by `frozen_clojure`, `frozen_jar`, `bin/gate --pins`, `bin/seed --verify` and
+  `bin/gate-unit-keys seed-units`; heavy-lock-test's old versions vendored as `test/gate/fixtures/heavy-lock-*` (GGS11), and the
+  rotation's arbace-2026 commits listed in `test/gate/ancestors-arbace-2026.txt` (GGS12, `bin/arbace-2026 ancestors --write`);
+  `bin/gate --clean --from URL` clones from URL, not `--shared` (no old tag at hand).
 - Stage 0 hosts Arbace's tools (`bin/lib/host.bash`'s `arbace_host_exe`: `ARBACE_HOST_EXE`, else
   the checkout's own stage 0, `target/seed/<arch>/arbace`, built when missing or when the
   seed changed by `bin/seed --build`, which also compiles the checkout's namespaces into `target/seed/aot` (RPS95 (b),
@@ -666,7 +684,7 @@ Prior art:
   every key with the planner and `bin/gate`'s header and summary not; the essential step `provenance`
   (`bin/provenance-check`) compares the provenance files' reader hash with repr/java's; each step's wall and CPU seconds and peak RSS
   (busybox `time -v`) in `.tmp/gate/NAME.mem`, a 5 s memory sampler's `.tmp/gate/mem.tsv`. The
-  steps: the Makefile's scripts (`make check-makefile`), no git conflict marker in a tracked file (`bin/markers-check`, queue 559), the seed's hash, stage 0 built from
+  steps: the Makefile's scripts (`make check-makefile`), no git conflict marker in a tracked file (`bin/markers-check`, queue 559), the seed's pin and places (its hash when cached; GG1), stage 0 built from
   it (`bin/seed --build --no-aot`, kept by the seed's and Go's pins and its scripts' digest, GTS53 (a); in a linked worktree
   without a current one of its own the main checkout's when its pins are the worktree's, `bin/seed --kept`, hard-linked into
   the worktree's `target/seed`, `bin/seed --link`, GTS83 (a)), the executable and the test build by stage 0 (`bin/arbace-go
@@ -674,7 +692,7 @@ Prior art:
   `gate_key`: `arbace/` less the namespaces no executable embeds (`bin/lib/version.bash`'s `arbace_embedded_sources`:
   repr/java and `arbace_crop_paths`' namespaces; repr/scheme, repr/cpp, repr/llvm, repr/python and theirs are in it since W2) and `arbace_embedded_resources` (si's `scheme/psyntax/psyntax.pp.ae`), `go/` less the crops' Go forms (`arbace_crop_paths`'; ci's, cinterp's and crt's are in it since C9, and since W2 oi's, si's `scm` and `scminterp`, pyi's `py` and `libm`: j2g copies them into the program), `overlay/` and `jdk/` less
   javac's world, `jdk/platform/`, OCaml's `jdk/ocaml/` and the provenance files, `x509roots/`, the fixtures' forms,
-  `bin/lib` (less the repr checks', C's `ci/`, `arbace_crop_paths`' libraries, `gate-run.bash`, `cover.bash` and since JO1 `jdk26u.bash`, keyed with the pin `jdk/javac/platform.sha256`; queue 111: no build
+  `bin/lib` (less the repr checks', C's `ci/`, `arbace_crop_paths`' libraries, `gate-run.bash`, `cover.bash` and since JO1 `jdk26u.bash`, keyed with the pin `jdk/javac/platform.sha256`, and since GG2 `arbace2026.bash`, its pins its content; queue 111: no build
   reads them), since GT7 `tamago/goroot` and `tools/godump` (goi's table), the build's scripts, the
   seed's and Go's pins, Go's `VERSION` and `ARBACE_HOST_EXE`'s bytes when set; seconds when unchanged, else two Go-hosted builds, about 3 to 4 hours (13,179 s at
   `be3d7933`, 2026-12-08, the test build 4,696 s of it): the test build reuses the executable's compiled namespaces), then
