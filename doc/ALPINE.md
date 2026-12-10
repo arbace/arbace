@@ -223,18 +223,19 @@ architectures.
 
 The user's arm64 VM on the Mac (Arbace864, the second host's session; aarch64, the same edge repositories and
 apk-tools 3.0.11) keeps the same packages as this host but for what the two virtualizations and the two architectures make
-different (the user, 2026-12-10: "keep the divergence minimal"). Its line, `bin/alpine-env world` there (65 names; `check`: world 85
-entries, the closure with `install_if` the 488 installed; after the same day's removals of OCaml and node, above, made there too):
+different (the user, 2026-12-10: "keep the divergence minimal"). Its line, `bin/alpine-env world` there (61 names; `check`: world 81
+entries, the closure with `install_if` the 477 installed; after the same day's removals of OCaml, node and the system LLVM 23, above,
+made there too; the pinned tree alone compiles, links and runs FileCheck there):
 
 ```sh
 apk add alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bash bat bison ca-certificates chez-scheme chibi-scheme \
-  chrony clang coreutils cpio cups-dev curl diffutils doas e2fsprogs elfutils-dev fastfetch ffmpeg findutils flex \
-  fontconfig-dev gcc-cross-embedded gdb ghc github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 linux-virt=7.3.8-r0 \
-  lld23 llvm23 llvm23-test-utils mkinitfs mosh newlib openssh openssh-client-default perf pigz procps py3-pip rlwrap rsync sed \
-  shadow strace tmux tree tzdata ugrep util-linux-misc vim wabt wasmtime wget zip
+  chrony coreutils cpio cups-dev curl diffutils doas e2fsprogs elfutils-dev fastfetch ffmpeg findutils flex fontconfig-dev \
+  gcc-cross-embedded gdb ghc github-cli grep grub-efi htop hyperfine ifupdown-ng libssh2 linux-virt=7.3.8-r0 mkinitfs mosh \
+  newlib openssh openssh-client-default perf pigz procps py3-pip rlwrap rsync sed shadow strace tmux tree tzdata ugrep \
+  util-linux-misc vim wabt wasmtime wget zip
 ```
 
-61 names are the two lines'. The differences, each accepted:
+57 names are the two lines'. The differences, each accepted:
 
 - this host's alone (11): its cloud provisioning, `cloud-init` (with its 30 datasources and 17 Python libraries), `dhcpcd`,
   `dosfstools`, `e2fsprogs-extra`, `mount`, `nvme-cli`, `openssh-server-pam` and `qemu-guest-agent`, which the Mac's VM, booted
