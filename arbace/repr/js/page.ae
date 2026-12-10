@@ -1,0 +1,509 @@
+(ns arbace.repr.js.page
+  "The page build (JS3, doc/js/SPEC.md §10; doc/js/JS-SURVEY.md §9.1): an app's TypeScript and JavaScript modules read by jsi's
+  front end (bin/js page dumps them), stripped by `arbace.repr.js.strip`, their imports resolved (relative URLs and the page's
+  import map: no bundler, no npm), printed by `arbace.repr.js.print`, and written with the app's WGSL and assets, `index.html`
+  and the development server's manifest. With a panel (§11's first pitch) the build also writes the panel's module and its data:
+  each module's TypeScript source, its forms and its stripped forms beside the printed JavaScript, and a variant of the app for
+  each value of the slider's constant, made by editing that constant in the forms (Arbace edits, repr/js prints; the JavaScript
+  text is never edited). No engine and no eval: read, strip, resolve, print. `-main` is bin/lib/repr-js/page.bash's Arbace half."
+  (:require [arbace.repr.js :as js]
+            [arbace.repr.js.strip :as strip]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; files
+
+(defn- fail [^String msg] (throw (ex-info msg {:page-error msg})))
+
+(defn- lines-of [path] (remove #(= "" %) (str/split-lines (js/slurp-text path))))
+(defn- tsv [^String l] (vec (.split l "\t" -1)))
+
+(defn- sha256-bytes ^String [^bytes bs]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest md bs)))))
+
+(defn- utf8 ^bytes [^String s] (.getBytes s java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- spit-bytes [^String path ^bytes bs]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o bs))))
+
+(defn- files-under
+  "the paths of the files under dir, relative to it, sorted by their UTF-16 order"
+  [^String dir]
+  (letfn [(walk [^java.io.File d ^String pre]
+            (mapcat (fn [^java.io.File f]
+                      (let [r (str pre (.getName f))]
+                        (if (.isDirectory f) (walk f (str r "/")) [r])))
+                    (sort-by #(.getName ^java.io.File %) (.listFiles d))))]
+    (sort (walk (java.io.File. dir) ""))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; paths: "/"-separated, relative to the app's directory
+
+(defn- ext ^String [^String p] (let [b (subs p (inc (.lastIndexOf p "/"))) i (.lastIndexOf b ".")] (if (pos? i) (subs b i) "")))
+
+(defn- dts? [^String p] (.endsWith p ".d.ts"))
+
+(defn- module-kind [^String p]
+  (cond (dts? p) nil
+        (= ".ts" (ext p)) :ts
+        (#{".js" ".mjs"} (ext p)) :js))
+
+(defn- out-path
+  "the printed module's path: a .ts module's as .js"
+  ^String [^String p]
+  (if (= :ts (module-kind p)) (str (subs p 0 (- (count p) 3)) ".js") p))
+
+(defn- dir-of ^String [^String p] (let [i (.lastIndexOf p "/")] (if (neg? i) "" (subs p 0 (inc i)))))
+
+(defn- normalize
+  "a path relative to the app's directory from DIR (\"\" or ending in /) and a relative path; nil when it leaves the app"
+  [^String dir ^String rel]
+  (loop [acc (vec (remove #{""} (.split dir "/"))) [s & more] (seq (.split rel "/" -1))]
+    (cond (nil? s) (str/join "/" acc)
+          (or (= s ".") (= s "")) (recur acc more)
+          (= s "..") (when (seq acc) (recur (pop acc) more))
+          :else (recur (conj acc s) more))))
+
+(defn- relative-url
+  "the URL of TO (a path in the output) from the module at FROM: ./x.js or ../y/x.js"
+  ^String [^String from ^String to]
+  (let [fs (vec (butlast (.split from "/"))) ts (vec (.split to "/"))
+        n (count (take-while true? (map = fs (butlast ts))))
+        ups (- (count fs) n)]
+    (str (if (zero? ups) "./" (apply str (repeat ups "../"))) (str/join "/" (drop n ts)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the forms
+
+(defn- ty ^String [f] (when (seq? f) (name (first f))))
+
+(defn- quote-url ^String [^String s]
+  (str "\"" (-> s (.replace "\\" "\\\\") (.replace "\"" "\\\"")) "\""))
+
+(defn- string-literal [f] (when (and (= "Literal" (ty f)) (string? (second f))) (second f)))
+
+(defn- url-literal [^String u] (list 'js/Literal u :raw (quote-url u)))
+
+(defn- rewrite
+  "f with each part rewritten by g bottom up (lists stay lists, vectors vectors)"
+  [g f]
+  (cond (seq? f) (g (apply list (map #(rewrite g %) f)))
+        (vector? f) (mapv #(rewrite g %) f)
+        :else f))
+
+(defn- source-index
+  "the index (after the head) of a module-loading form's specifier, or nil"
+  [f]
+  (case (ty f)
+    "ImportDeclaration" 2
+    "ExportNamedDeclaration" 3
+    "ExportAllDeclaration" 2
+    "ImportExpression" 1
+    nil))
+
+(defn- specifiers
+  "the string specifiers a module's forms load: static imports and exports, and import() of a string literal"
+  [prog]
+  (distinct (keep (fn [f] (when-let [i (source-index f)] (string-literal (nth f i nil)))) (tree-seq coll? seq prog))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; resolution: a relative URL, else the page's import map; never a URL outside the app
+
+(defn- candidates [^String p]
+  (case (ext p)
+    ".ts" [p]
+    ".mjs" [p]
+    ".js" [p (str (subs p 0 (- (count p) 3)) ".ts")]
+    [(str p ".ts") (str p ".js") (str p "/index.ts") (str p "/index.js")]))
+
+(defn- map-bare
+  "a bare specifier through the import map (exact keys, then the longest key ending in / that is its prefix), or nil"
+  [imports ^String spec]
+  (or (get imports spec)
+      (some (fn [[k v]] (when (and (.endsWith ^String k "/") (.startsWith spec ^String k)) (str v (subs spec (count k)))))
+            (sort-by #(- (count (key %))) imports))))
+
+(defn- resolve-spec
+  "the app module SPEC names from the module at FROM: its path, or a page error"
+  [modules imports ^String from ^String spec]
+  (let [target (cond (or (.startsWith spec "./") (.startsWith spec "../"))
+                     (or (normalize (dir-of from) spec) (fail (str from ": " (pr-str spec) " leaves the app's directory")))
+                     (or (.startsWith spec "/") (re-find #"^[A-Za-z][A-Za-z0-9+.-]*:" spec))
+                     (fail (str from ": " (pr-str spec) " is outside the app: the page resolves relative URLs and its import map alone"))
+                     :else (let [m (or (map-bare imports spec)
+                                       (fail (str from ": the bare specifier " (pr-str spec) " is not in the page's import map")))]
+                             (or (normalize "" m) (fail (str "the import map's " (pr-str spec) " leaves the app's directory")))))]
+    (or (some #(when (contains? modules %) %) (candidates target))
+        (fail (str from ": " (pr-str spec) " names no module of the app (tried " (str/join ", " (candidates target)) ")")))))
+
+(defn- resolve-imports
+  "the module's forms with each specifier the URL of its target's printed module, relative to its own"
+  [modules imports ^String from prog]
+  (rewrite (fn [f]
+             (if-let [i (source-index f)]
+               (if-let [spec (string-literal (nth f i nil))]
+                 (let [url (relative-url (out-path from) (out-path (resolve-spec modules imports from spec)))]
+                   (apply list (concat (take i f) [(url-literal url)] (drop (inc i) f))))
+                 f)
+               f))
+           prog))
+
+(defn- reachable
+  "the modules the entry loads, itself first, in the order of a depth-first walk"
+  [modules imports entry]
+  (loop [todo [entry] seen []]
+    (if-let [[m & more] (seq todo)]
+      (if (some #{m} seen)
+        (recur more seen)
+        (let [deps (map #(resolve-spec modules imports m %) (specifiers (:forms (modules m))))]
+          (recur (concat deps more) (conj seen m))))
+      seen)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the slider's edit: a top-level `const NAME = NUMBER` of the forms given another number
+
+(defn- number-raw ^String [v]
+  (let [d (double v)]
+    (if (and (== d (Math/floor d)) (< (Math/abs d) 1e15)) (str (long d)) (str d))))
+
+(defn- declarator-of [st]
+  (let [st (if (= "ExportNamedDeclaration" (ty st)) (second st) st)]
+    (when (and (= "VariableDeclaration" (ty st)) (= "const" (second st))) (nth st 2))))
+
+(defn- const-literal
+  "the number literal of NAME's top-level const declarator in prog, or a page error"
+  [prog ^String nm]
+  (let [hits (for [st (nth prog 2) d (declarator-of st)
+                   :when (and (= "VariableDeclarator" (ty d)) (= "Identifier" (ty (second d))) (= nm (second (second d))))]
+               (nth d 2 nil))]
+    (when-not (= 1 (count hits)) (fail (str "the slider's const " nm ": " (count hits) " top-level declarations")))
+    (let [lit (first hits)]
+      (when-not (and (= "Literal" (ty lit)) (number? (second lit)))
+        (fail (str "the slider's const " nm " is not initialized by a number literal")))
+      lit)))
+
+(defn- edit-const
+  "prog with NAME's top-level const initialized by the literal raw (its value read from raw)"
+  [prog ^String nm ^String raw]
+  (const-literal prog nm)
+  (let [new (list 'js/Literal (Double/parseDouble raw) :raw raw)
+        edit-decl (fn [d] (if (and (= "VariableDeclarator" (ty d)) (= nm (second (second d))))
+                            (apply list (concat (take 2 d) [new] (drop 3 d))) d))
+        edit-var (fn [v] (apply list (first v) (second v) (mapv edit-decl (nth v 2)) (drop 3 v)))
+        edit-st (fn [st] (cond (declarator-of st)
+                               (if (= "ExportNamedDeclaration" (ty st))
+                                 (apply list (first st) (edit-var (second st)) (drop 2 st))
+                                 (edit-var st))
+                               :else st))]
+    (apply list (first prog) (second prog) (mapv edit-st (nth prog 2)) (drop 3 prog))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the forms as the panel shows them: a form on a line when it fits, else its parts a line each
+
+(def ^:private width 96)
+
+(defn- flat ^String [x] (binding [*print-meta* false] (pr-str x)))
+
+(defn- layout [x ^long ind ^StringBuilder sb]
+  (let [s (flat x)]
+    (if (or (<= (+ ind (count s)) width) (not (or (seq? x) (vector? x))) (empty? x))
+      (.append sb s)
+      (let [pad (fn [n] (.append sb "\n") (dotimes [_ n] (.append sb " ")))]
+        (if (vector? x)
+          (do (.append sb "[")
+              (layout (first x) (inc ind) sb)
+              (doseq [y (rest x)] (pad (inc ind)) (layout y (inc ind) sb))
+              (.append sb "]"))
+          (do (.append sb "(") (.append sb (flat (first x)))
+              (loop [ys (rest x)]
+                (when-let [[y & more] (seq ys)]
+                  (pad (+ ind 2))
+                  (if (and (keyword? y) more)
+                    (let [k (str (flat y) " ")] (.append sb k) (layout (first more) (+ ind 2 (count k)) sb) (recur (rest more)))
+                    (do (layout y (+ ind 2) sb) (recur more)))))
+              (.append sb ")")))))
+    sb))
+
+(defn forms-text
+  "the forms as the panel shows them"
+  ^String [prog]
+  (let [[h goal body & opts] prog sb (StringBuilder.)]
+    (.append sb (str "(" (flat h) " " (flat goal) "\n ["))
+    (loop [i 0 [b & more] (seq body)]
+      (when b
+        (when (pos? i) (.append sb "\n\n  "))
+        (layout b 2 sb)
+        (recur (inc i) more)))
+    (.append sb "]")
+    (doseq [o opts] (.append sb (str " " (flat o))))
+    (.append sb ")\n")
+    (.toString sb)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; JSON, for the panel's data: arrays from vectors, objects from vectors of pairs (their order kept)
+
+(defn- json-str ^String [^String s]
+  (let [sb (StringBuilder. "\"")]
+    (doseq [c s]
+      (let [i (int c)]
+        (cond (= c \") (.append sb "\\\"")
+              (= c \\) (.append sb "\\\\")
+              (= c \newline) (.append sb "\\n")
+              (= c \return) (.append sb "\\r")
+              (= c \tab) (.append sb "\\t")
+              (or (< i 0x20) (= i 0x2028) (= i 0x2029)) (.append sb (format "\\u%04x" i))
+              :else (.append sb c))))
+    (.append sb "\"")
+    (.toString sb)))
+
+(defn- json ^String [x]
+  (cond (nil? x) "null"
+        (true? x) "true"
+        (false? x) "false"
+        (string? x) (json-str x)
+        (integer? x) (str x)
+        (and (map? x) (:obj x)) (str "{" (str/join "," (map (fn [[k v]] (str (json-str (name k)) ":" (json v))) (:obj x))) "}")
+        (sequential? x) (str "[" (str/join "," (map json x)) "]")
+        :else (fail (str "json: " (pr-str x)))))
+
+(defn- obj [& kvs] {:obj (vec (partition 2 kvs))})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the page's files
+
+(def mime-types
+  "each file's MIME type by its extension, as the development server (wasm/serve: Go's net/http and mime, .js and .wasm
+  added) serves it; a WGSL file is text Go sniffs as text/plain (WGSL's registered text/wgsl is not in Go's table)"
+  {".html" "text/html; charset=utf-8"
+   ".js" "text/javascript; charset=utf-8"
+   ".mjs" "text/javascript; charset=utf-8"
+   ".json" "application/json"
+   ".wgsl" "text/plain; charset=utf-8"
+   ".txt" "text/plain; charset=utf-8"
+   ".css" "text/css; charset=utf-8"
+   ".png" "image/png"
+   ".jpg" "image/jpeg"
+   ".svg" "image/svg+xml"
+   ".wasm" "application/wasm"})
+
+(defn- mime ^String [^String p] (or (mime-types (ext p)) (fail (str p ": no MIME type for " (pr-str (ext p)) " (the page's table)"))))
+
+(defn- html-escape ^String [^String s] (-> s (.replace "&" "&amp;") (.replace "<" "&lt;") (.replace ">" "&gt;") (.replace "\"" "&quot;")))
+
+(defn index-html
+  "the page: a canvas filling the window, a console, and one module script"
+  ^String [^String title ^String script panel?]
+  (str "<!doctype html>\n"
+       "<!-- written by bin/js page (doc/js/SPEC.md §10): the app's modules read, stripped and printed by repr/js -->\n"
+       "<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+       "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+       "<title>" (html-escape title) "</title>\n"
+       "<style>\n"
+       "  html, body { margin: 0; height: 100%; overflow: hidden; background: #101018; color: #d8d8e0;"
+       " font: 13px/1.4 ui-monospace, Menlo, monospace; }\n"
+       "  #screen { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }\n"
+       "  #console { position: fixed; left: 0; bottom: 0; margin: 0; max-width: 60vw; max-height: 40vh; overflow: auto;"
+       " padding: 4px 8px; white-space: pre-wrap; background: rgba(16, 16, 24, 0.75); pointer-events: none; }\n"
+       (when panel?
+         (str "  #panel { position: fixed; left: 0; right: 0; bottom: 0; height: 55vh; display: none; flex-direction: column;"
+              " background: rgba(16, 16, 24, 0.94); border-top: 1px solid #333; }\n"
+              "  #panel.open { display: flex; }\n"
+              "  #panel header { display: flex; gap: 12px; align-items: center; padding: 4px 8px; border-bottom: 1px solid #333; }\n"
+              "  #panel header button { background: #222230; color: inherit; border: 1px solid #444; font: inherit; padding: 1px 8px; }\n"
+              "  #panel header button.on { background: #3a3a58; }\n"
+              "  #panel .cols { flex: 1; display: grid; grid-template-columns: 1fr 1fr 1fr; min-height: 0; }\n"
+              "  #panel .col { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid #333; }\n"
+              "  #panel .col h2 { font: inherit; margin: 0; padding: 2px 8px; color: #9a9ab8; }\n"
+              "  #panel pre { flex: 1; margin: 0; padding: 4px 8px; overflow: auto; white-space: pre; }\n"
+              "  #panel mark { background: #6a5a10; color: #fff; }\n"
+              "  #toggle { position: fixed; right: 8px; top: 8px; background: #222230; color: inherit; border: 1px solid #444;"
+              " font: inherit; padding: 2px 10px; }\n"))
+       "</style>\n</head>\n<body>\n"
+       "<canvas id=\"screen\" tabindex=\"0\"></canvas>\n"
+       "<pre id=\"console\"></pre>\n"
+       "<script type=\"module\" src=\"" (html-escape script) "\"></script>\n"
+       "</body>\n</html>\n"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the build
+
+(defn- read-config [^String dir]
+  (let [f (java.io.File. dir "page.edn")]
+    (when-not (.isFile f) (fail (str "no page.edn in the app's directory")))
+    (let [c (read-string (js/slurp-text (.getPath f)))]
+      (when-not (and (map? c) (string? (:entry c))) (fail "page.edn: a map with :entry, the entry module"))
+      c)))
+
+(defn- load-modules
+  "the app's modules from the list bin/js page made (each line PATH, its dump): path -> {:kind :text :forms}"
+  [^String dir list]
+  (into (sorted-map)
+        (for [l (lines-of list) :let [[p dump] (tsv l)] :when (module-kind p)]
+          (let [f (js/read-dump (js/slurp-text dump))]
+            (when (js/error? f)
+              (fail (str p ": " (second f) ": " (nth f 2) (when-let [c (js/opt f :code)] (str " (TS" c ")")) " at " (pr-str (js/opt f :pos)))))
+            [p {:kind (module-kind p) :text (js/slurp-text (str dir "/" p)) :forms f}]))))
+
+(defn- stripped
+  "a module's forms as JavaScript's, in the Module goal (every page module is one)"
+  [{:keys [kind forms]}]
+  (let [s (if (= kind :ts)
+            (try (strip/strip forms)
+                 (catch arbace.lang.ExceptionInfo e (fail (str "the strip: " (.getMessage e)))))
+            forms)]
+    (apply list (first s) :module (drop 2 s))))
+
+(defn- build-app
+  "one build of the app's modules (the forms of each as edits gave them) into OUT/BASE: path -> what it wrote"
+  [^String out ^String base modules imports order canon]
+  (into (sorted-map)
+        (for [p order]
+          (let [m (modules p)
+                s (try (stripped m) (catch arbace.lang.ExceptionInfo e (fail (str p ": " (.getMessage e)))))
+                r (resolve-imports modules imports p s)
+                text (js/lines-text r)
+                o (str base "/" (out-path p))]
+            (spit-bytes (str out "/" o) (utf8 text))
+            (swap! canon conj [o (js/canonical r)])
+            [p {:out o :stripped s :js r}]))))
+
+(defn- assets [^String dir cfg]
+  (let [listed (set (:assets cfg))
+        all (files-under dir)]
+    (doseq [a listed] (when-not (some #{a} all) (fail (str "page.edn's asset " (pr-str a) " is not in the app"))))
+    (filter #(or (= ".wgsl" (ext %)) (listed %)) all)))
+
+(defn manifest
+  "the development server's manifest of the files under OUT (itself not among them): each path, size, SHA-256 and MIME type"
+  ^String [^String out]
+  (let [fs (remove #{"manifest.edn"} (files-under out))]
+    (str ";; the page's files (bin/js page, doc/js/SPEC.md §10.3): path, bytes, SHA-256 and the MIME type the development server\n"
+         ";; (bin/wasm serve) gives. Read with the Clojure reader.\n"
+         "{:files\n ["
+         (str/join "\n  "
+                   (for [p fs]
+                     (let [bs (js/slurp-bytes (str out "/" p))]
+                       (str "{:path " (pr-str p) " :bytes " (alength bs) " :sha256 " (pr-str (sha256-bytes bs)) " :mime " (pr-str (mime p)) "}"))))
+         "]}\n")))
+
+(defn build
+  "the page of the app in DIR (its modules' dumps listed in LIST) into OUT; WORK receives the check's material (the printed
+  modules' forms, canon.tsv; the mirror's strips of the app's TypeScript, strip.tsv). PANEL: the panel's own module's path
+  (bin/lib/repr-js/page/panel.ts) and its dump, used when page.edn asks for the panel. Returns the summary's lines."
+  [^String dir ^String list ^String out ^String work ^String panel-ts ^String panel-dump]
+  (let [cfg (read-config dir)
+        modules (load-modules dir list)
+        imports (into (sorted-map) (:imports cfg))
+        entry (:entry cfg)
+        _ (when-not (contains? modules entry) (fail (str "page.edn's entry " (pr-str entry) " is not a module of the app")))
+        order (reachable modules imports entry)
+        canon (atom [])
+        slider (:slider cfg)
+        base-app (build-app out "app" modules imports order canon)
+        title (or (:title cfg) (.getName (java.io.File. dir)))
+        as (assets dir cfg)
+        copy-assets (fn [base] (doseq [a as] (spit-bytes (str out "/" base "/" a) (js/slurp-bytes (str dir "/" a)))))
+        _ (copy-assets "app")
+        ;; the slider's variants: a build of the app for each value, the const edited in the forms
+        variants (when slider
+                   (let [{nm :const m :module vs :values} slider
+                         _ (when-not (contains? modules m) (fail (str "the slider's module " (pr-str m) " is not a module of the app")))
+                         lit (const-literal (:forms (modules m)) nm)
+                         own (js/opt lit :raw)
+                         raws (mapv #(if (string? %) % (number-raw %)) vs)]
+                     (when-not (some #{own} raws) (fail (str "the slider's values " (pr-str raws) " hold not the source's own " own)))
+                     (vec (map-indexed
+                           (fn [i raw]
+                             (if (= raw own)
+                               {:raw raw :dir "app" :app base-app}
+                               (let [d (str "v/" i)
+                                     ms (update-in modules [m :forms] edit-const nm raw)]
+                                 (copy-assets d)
+                                 {:raw raw :dir d :app (build-app out d ms imports order canon) :forms (:forms (ms m))})))
+                           raws))))
+        panel? (boolean (:panel cfg))
+        script (if panel? "panel.js" (str "app/" (out-path entry)))]
+    (when panel?
+      (let [pf (js/read-dump (js/slurp-text panel-dump))
+            _ (when (js/error? pf) (fail (str "the panel's module: " (nth pf 2))))
+            pm {"panel.ts" {:kind :ts :forms pf}}
+            r (resolve-imports pm {} "panel.ts" (stripped (get pm "panel.ts")))]
+        (spit-bytes (str out "/panel.js") (utf8 (js/lines-text r)))
+        (swap! canon conj ["panel.js" (js/canonical r)])
+        (spit-bytes (str out "/panel/page.json")
+                    (utf8 (json (obj :title title
+                                     :entry (out-path entry)
+                                     :modules (vec (for [p order] (obj :path p :out (out-path p) :source (:text (modules p)))))
+                                     :slider (when slider
+                                               (obj :module (:module slider) :const (:const slider)
+                                                    :values (mapv :raw variants) :dirs (mapv :dir variants)
+                                                    :own (some #(when (= "app" (:dir %)) (:raw %)) variants)))))))
+        (doseq [{d :dir app :app fm :forms} (or variants [{:dir "app" :app base-app}])]
+          (spit-bytes (str out "/panel/" (.replace ^String d "/" "-") ".json")
+                      (utf8 (json (obj :dir d
+                                       :modules (vec (for [p order]
+                                                       (let [f (if (and fm (= p (:module slider))) fm (:forms (modules p)))]
+                                                         (obj :path p
+                                                              :forms (forms-text f)
+                                                              :js (forms-text (:js (app p))))))))))))))
+    (spit-bytes (str out "/index.html") (utf8 (index-html title script panel?)))
+    (spit-bytes (str out "/manifest.edn") (utf8 (manifest out)))
+    ;; the check's material
+    (js/spit-text (str work "/canon.tsv")
+                  (apply str (for [[o c] @canon] (str o "\t" (sha256-bytes (utf8 c)) "\n"))))
+    (js/spit-text (str work "/strip.tsv")
+                  (apply str (for [p order :when (= :ts (:kind (modules p)))]
+                               (str p "\t" (sha256-bytes (utf8 (js/canonical (:stripped (base-app p))))) "\n"))))
+    (concat [(str "page: " title ": " (count order) " modules from " entry
+                  (when-let [u (seq (remove (set order) (keys modules)))] (str " (not reached: " (str/join " " u) ")")))
+             (str "page: " (count as) " assets, " (if variants (str (count variants) " slider values of " (:const slider)) "no slider")
+                  (when panel? ", the panel"))
+             (str "page: manifest " (sha256-bytes (js/slurp-bytes (str out "/manifest.edn"))))])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the check's halves: the printed modules read back by JS1, the app's strips against jsi's
+
+(defn readback
+  "each printed module of canon.tsv against its read-back dump (DUMPS/N.dump, N its line): the forms that printed it; the
+  failures' lines"
+  [^String work ^String dumps]
+  (for [[i l] (map-indexed vector (lines-of (str work "/canon.tsv")))
+        :let [[o digest] (tsv l)
+              f (js/read-dump (js/slurp-text (str dumps "/" i ".dump")))
+              why (cond (js/error? f) (str "JS1 rejects it: " (nth f 2))
+                        (not= digest (sha256-bytes (utf8 (js/canonical f)))) "it reads back to other forms")]
+        :when why]
+    (str o ": " why)))
+
+(defn strip-check
+  "each TypeScript module of strip.tsv: jsi's strip (DUMPS/N.dump) against the mirror's; the failures' lines"
+  [^String work ^String dumps]
+  (for [[i l] (map-indexed vector (lines-of (str work "/strip.tsv")))
+        :let [[p digest] (tsv l)
+              f (js/read-dump (js/slurp-text (str dumps "/" i ".dump")))
+              why (cond (js/error? f) (str "jsi's strip refuses it: " (nth f 2))
+                        (not= digest (sha256-bytes (utf8 (js/canonical (apply list (first f) :module (drop 2 f))))))
+                        "jsi's strip and the mirror's give other forms")]
+        :when why]
+    (str p ": " why)))
+
+(defn -main
+  "build DIR LIST OUT WORK PANEL_TS PANEL_DUMP | readback WORK DUMPS | strip-check WORK DUMPS"
+  [verb & args]
+  (try
+    (case verb
+      "build" (doseq [l (apply build args)] (println l))
+      ("readback" "strip-check")
+      (let [bad ((if (= verb "readback") readback strip-check) (first args) (second args))]
+        (doseq [l bad] (println (str "FAIL " l)))
+        (System/exit (if (seq bad) 1 0)))
+      (do (binding [*out* *err*] (println "arbace.repr.js.page: build DIR LIST OUT WORK PANEL_TS PANEL_DUMP | readback WORK DUMPS | strip-check WORK DUMPS"))
+          (System/exit 2)))
+    (catch arbace.lang.ExceptionInfo e
+      (if-let [m (:page-error (ex-data e))]
+        (do (binding [*out* *err*] (println (str "bin/js page: " m))) (System/exit 1))
+        (throw e)))))

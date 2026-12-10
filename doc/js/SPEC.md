@@ -3,7 +3,8 @@
 Status: JS0, 2026-12-10, written ahead of JS1 and kept in step with it as built (JS1, queue 658) (doc/js/JS-SURVEY.md §4, §5; the user's rulings of
 2026-12-10: JSS4 (a) the forms take ESTree's names, JSS5 (a) the parser lives in Go forms and serves read and run-time `eval`,
 JSS7 (a) ES2026 plus what the 2027 draft has at stage 4 at test262's pin). TypeScript (JS2, queue 658): §9, written ahead of JS2's
-grammar and kept in step with it as built.
+grammar and kept in step with it as built. The page build (JS3, queue 662): §10, written ahead of `bin/js page` and kept in step
+with it as built.
 
 Words: *JS forms* are data the Clojure reader (`read`) reads; *the front end* is `go/arbace/js` (Go forms: the lexer, the parser,
 the early errors, the dump); *the driver* is `go/arbace/jsi` (`jsi dump`); *repr/js* is `arbace.repr.js` (Arbace: the forms' checks,
@@ -380,3 +381,98 @@ negative controls must fail: a unit's `:full` print against a mutated original, 
 and a unit's strip against a perturbed mirror (an empty statement appended). The counts, the strip's among them, are
 `test/js/ts-results.edn`'s.
 
+## 10. The page build (JS3)
+
+`bin/js page DIR [OUT]` (doc/js/JS-SURVEY.md §9.1, §11's first pitch; `arbace.repr.js.page`, `bin/lib/repr-js/page.bash`) builds a
+web page from an app's TypeScript, JavaScript and WGSL with repr/js alone: jsi's front end reads, the strip (§9.5) strips,
+the page build resolves the imports and repr/js's printer prints. No engine runs and nothing is evaluated: the browser runs the
+printed JavaScript on its own engine. No bundler and no npm: each module stays a module, loaded by the browser from its own
+URL.
+
+### 10.1 The app
+
+An app is a directory holding `page.edn` (read with the Clojure reader) and its files:
+
+- `:entry` (required): the entry module's path, relative to the directory (`"main.ts"`);
+- `:title`: the page's title (default the directory's name);
+- `:imports`: the import map, a map from a bare specifier to a module's path in the app (`{"greet" "vendor/greet.js"}`); a key
+  ending in `/` maps every specifier it prefixes, the longest such key first (the HTML import maps' rule);
+- `:assets`: the paths of files the page serves beside its WGSL (each must exist; its extension one of §10.3's table);
+- `:panel`: true for the source-and-forms panel (§10.4); `:slider`: `{:module PATH :const NAME :values [N ...]}`, the panel's slider.
+
+Its modules are its `.ts` files (TypeScript, read in the TypeScript goal: §9.1; a `.d.ts` is no module of the page) and its `.js`
+and `.mjs` files (read in the Module goal: every file of a page is a module); its WGSL, every `.wgsl` file, is copied as text
+byte for byte (WGSL's reader and printer are JS7's, §9.7 of the survey). The page holds the modules the entry reaches through its
+static imports and exports and its `import()` of a string literal; the others are listed as not reached and not written.
+
+### 10.2 The build
+
+1. jsi dumps each module in mode `:lines` (`jsi dump --batch`), one process for the app.
+2. One stage-0 process, `arbace.repr.js.page`, reads the dumps (a rejected module stops the build with its error and its code),
+   strips each TypeScript module with `arbace.repr.js.strip` (a StripError stops it), sets every module's goal to `:module`, and
+   resolves each specifier of a static import or export (`ImportDeclaration`, `ExportNamedDeclaration` with a source,
+   `ExportAllDeclaration`) and of an `import()` of a string literal (an `import()` of anything else is left to the browser):
+   - a relative specifier (`./`, `../`) against the importing module's directory, which it must not leave; the candidates: the
+     path itself when it ends in `.ts` or `.mjs`; the path, then the same name in `.ts`, when it ends in `.js` (TypeScript's
+     convention); else the path with `.ts`, with `.js`, then `/index.ts` and `/index.js`. The first that is a module of the app;
+   - a bare specifier through the import map (§10.1), then as a path in the app the same way;
+   - an absolute URL (`/x`, `https:`, `data:`, any scheme) is refused: the page is served alone, from the app's files.
+   Each specifier becomes its target's printed module's URL relative to the importing module's (`./words.js`,
+   `../vendor/greet.js`): a `.ts` module's printed name ends in `.js`. A specifier no candidate satisfies stops the build.
+3. Each module's forms are printed by `arbace.repr.js.print` in mode `:lines` into `app/` under its path (a `.ts` as `.js`).
+4. The WGSL and the assets are copied into `app/` under their paths, so a module fetches them by
+   `new URL("./shaders/x.wgsl", import.meta.url)`.
+5. `index.html`, the panel's files (§10.4) and `manifest.edn` are written; the tree is written into a work directory and then
+   replaces OUT (default `.tmp/repr-js/page/NAME`, NAME the app directory's name; the work `.tmp/repr-js/page/NAME.work`).
+
+### 10.3 The page
+
+- `index.html`: a `<canvas id="screen">` filling the window, a `<pre id="console">` over its lower left corner, and one
+  `<script type="module">`: the entry's printed module (`app/main.js`), or with the panel `panel.js`, which loads it.
+- `app/`: the printed modules, the WGSL and the assets.
+- `manifest.edn`, the development server's manifest: every other file of the page, sorted by path, with its size, SHA-256 and
+  MIME type, by its extension as the development server (`bin/wasm serve`, `wasm/serve`: Go's `net/http` and `mime`, with `.js`
+  and `.wasm` added) serves it: `.html` `text/html; charset=utf-8`, `.js` and `.mjs` `text/javascript; charset=utf-8`, `.json`
+  `application/json`, `.wgsl` and `.txt` `text/plain; charset=utf-8` (Go's table has no `.wgsl`: it sniffs text; WGSL's registered
+  `text/wgsl` is not what the server sends, and `fetch(...).text()` needs neither), `.css` `text/css; charset=utf-8`, `.png`
+  `image/png`, `.jpg` `image/jpeg`, `.svg` `image/svg+xml`, `.wasm` `application/wasm`. Another extension stops the build. The
+  page's digest is the manifest's SHA-256.
+
+### 10.4 The panel and the slider (§11's first pitch)
+
+With `:panel true` the page also holds `panel.js` (`bin/lib/repr-js/page/panel.ts`, read, stripped and printed by the same build)
+and `panel/`: `page.json` (the title, the entry's printed name, each module's path, printed path and TypeScript source text, and
+the slider) and one `DIR.json` for each build of the app (`app.json`, `v-0.json`, ...: each module's forms, the TypeScript forms as
+read, and its JavaScript forms as stripped and resolved, both as text laid out a form a line when it fits in 96 columns, else its
+parts a line each). The panel shows, for the module chosen, its TypeScript source, its forms and its printed JavaScript side by
+side (the forms' pane switches between the TypeScript forms and the JavaScript forms), the slider's constant marked in each.
+
+The slider edits a constant in the forms. A rebuild in the browser needs Arbace in the browser (JS8), so at JS3 **the build makes
+the variants**: for each of the slider's values, `arbace.repr.js.page` edits the forms of the slider's module (its one top-level
+`const NAME = NUMBER`, possibly exported, the number literal replaced by the value's, its `:raw` the value's spelling), strips,
+resolves and prints the whole app again into `v/I/` (I the value's index), the WGSL and the assets beside it; the value that is
+the source's own is `app/` itself (the slider's values must hold it). The JavaScript text is never edited: each variant is
+printed from its forms. The slider switches between the builds: it reloads the page with `?v=I` and `panel.js` imports the
+entry of `v/I/` (or of `app/` with no `v`), keeping the page's other query parameters.
+
+### 10.5 Reproducibility and the check
+
+The page is a function of the app's files and the build's sources alone: every list is sorted, every map written in a fixed
+order, nothing reads the clock, the user, the host or a path outside the app (the modules' and assets' paths are written
+relative to the app), and the files are written byte for byte the same; OUT and the work directory never appear in the page.
+
+`bin/repr-js check page [DIR...] [--record]` (`make js-check-page`) checks each app of `test/js/web/` (a directory with
+`page.edn`), or those named:
+
+- two builds into other directories, from the app and from a copy of it at another path, a second apart and in another time
+  zone, give equal trees (`diff -r`, and their digests);
+- the page names no path of the host (the checkout, the main checkout, the work, `TMPDIR`, the home), the user, the host's name or
+  the day's date (UTC, today's and yesterday's);
+- the build equals the app's record `expected.sha256` (every file of the page and its SHA-256, as `sha256sum` writes them;
+  `--record` writes it);
+- two negative controls, each a copy of the app with one input changed, must change the manifest's digest and fail the record:
+  the first `const NAME = DIGITS;` of the first `.ts` module that has one, its number plus one, and the first digit of the first
+  `.wgsl` file, plus one modulo ten (an app with no such input has that control n/a); a control that passes fails the check;
+- every printed module (the app's, the variants' and the panel's) is read back by JS1's reader (`jsi dump`, the Module goal) to
+  the forms that printed it (compared by the SHA-256 of their canonical text, §8);
+- the app's TypeScript modules are stripped by jsi (`jsi strip --batch`) to the forms the mirror gave them (§9.5).
