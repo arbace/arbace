@@ -253,6 +253,13 @@ published (GGS8 (a)); the 33 older ones stay in arbace-2026's history.
 `bin/seed`, `bin/lib/seed-go.bash` and `bin/lib/version.bash` are `gate_key`'s, so the move is one gate build (13,179 s at
 `be3d7933`, 2026-12-08). It goes in a key window with GG2 (§8).
 
+**Correction (queue 654, report 653's F1, 2026-12-10): what the cut does to the history's places, unlike the seed's.** The seed's
+second URL line (`github.com/arbace/arbace/releases/...`) stays: the asset is published again in the fresh repository, so the line
+answers before and after the cut. The history's resolver is different (§3.2). Its fourth place, `https://github.com/arbace/arbace`,
+names today's repository only until the rename. After the rename the fresh repository at that URL holds none of the pinned commits,
+so GG4's trim commit drops that place. The pin of `arbace-2026-final` also goes in the trim commit, not at the freeze. A tree cannot
+hold its own commit's id, and the root's tree must equal the tag's (§1.2), so no commit of arbace-2026 can carry that pin.
+
 ## 3. The history the tools read from git
 
 ### 3.1 The readers
@@ -291,12 +298,31 @@ As `bin/lib/jdk26u.bash` (JO1, JDO1 (b), JDO2 (a)) resolves jdk26u, a resolver `
 - **The pins**, in the resolver: `ARBACE2026_URL=https://github.com/arbace/arbace-2026` and, for each ref a tool reads, its commit
   and tree id: `arbace-for-java-26-v1` (H1, H2), `arbace-for-java-26-v4` (H3), the current seed's commit `a53c2f83` (H4) and
   `arbace-2026-final` (for the record and `show`). Git's object ids are the check, as JDO2 (a) made them for jdk26u.
+  `arbace-2026-final`'s pin goes in GG4's trim commit in the fresh repository, never in a commit of arbace-2026 (correction,
+  queue 654: §2.3; the trim's edit below).
 - **The store**: the main checkout's `.tmp/arbace-2026.git`, a bare repository. `bin/arbace-2026 fetch REF` runs
   `git fetch --depth 1 URL COMMIT` (GitHub serves a reachable commit by id), then checks `COMMIT^{tree}`. `bin/arbace-2026 check`
   verifies every pinned ref present. `bin/arbace-2026 show SHA:PATH` reads an old file for a person (H7, H17). On this host, before
   the local old objects are dropped (GGS19), `ARBACE2026_REPO=/root/arbace` serves the fetch with no network.
 - **Callers**: `frozen_clojure` takes `git -C STORE archive COMMIT clojure` where it took the local tag, and the `.rev` and digest
   checks stay; `frozen_jar` and `bin/seed --verify` use `git -C STORE worktree add`; `--pins` checks the store's tree ids.
+- **The trim's edit to the resolver** (correction, queue 654, report 653's F1; written down here, made by GG4's trim commit and
+  not before: the file is on the key window and in every clone of arbace-2026). The line numbers are `bin/lib/arbace2026.bash`'s
+  at `window-1210` `733bde6e4`. `C` and `T` are the commit and tree of §1.2's `arbace-2026-final`.
+
+  ```
+  :36  ARBACE2026_PLACES="main mac $ARBACE2026_URL https://github.com/arbace/arbace"
+    ->  ARBACE2026_PLACES="main mac $ARBACE2026_URL"
+  :38  # the pins: NAME COMMIT TREE. arbace-2026-final joins them at the freeze (GG3, GGS2 (a)).
+    ->  # the pins: NAME COMMIT TREE. arbace-2026-final joined them in the fresh repository's trim commit (GG4).
+  the pins' here-document, after seed-c8aea390-printed's line:
+    +   arbace-2026-final C T
+  the header's ARBACE2026_PLACES paragraph: "then arbace/arbace (today's repository until the rename: ...)" removed, so the
+  places read: main, mac, then GitHub's arbace-2026
+  ```
+
+  Then, at the trim commit: `bin/arbace-2026 fetch arbace-2026-final` and `bin/arbace-2026 check` (the new pin served and its tree
+  id checked), and `test/gate/arbace2026-test.bash` (none of its cases names the fourth place at `window-1210`).
 - **Out of `gate_key`**, as `jdk26u.bash` is (queue 111's list of libraries no build reads): a step that reads the history declares
   the resolver's pin line. Editing `bin/lib/tools.bash` and `bin/lib/frozen.bash` still moves `gate_key`, hence GG2 rides GG1's
   key window.
@@ -539,14 +565,133 @@ The last clean run (`arbace-reaps-4-crops-v1`, four crops) took 39,146 s at its 
 23,095 s). With sixteen crops, GT8's compressed corpora and the rotation's subsets, this one is estimated at 1-2 nights, plus one
 `--only` round.
 
+### 7.1 The rehearsal at GG3's tag (write-ahead)
+
+Report 653's F3 found that GG5 would be the first run of `--clean --from` and of the history readers in a clone with no history.
+It would also come after the rename, which cannot be quietly undone. The user ruled F3 (a) on 2026-12-10: rehearse the readers at
+GG3's tag, from a clone of `mac` with no alternates, before the rename. A reader found missing then is fixed while arbace/arbace
+still exists. Queue 654 wrote this section; nothing in it has been run.
+
+The script runs on the main host, in the main checkout. Run it after GG3's tag is on `mac` and before the user's rename. It uses no
+network and makes no GitHub write. Everything it writes goes under `.tmp/worktrees/gg3-rehearsal/`. That place is under
+`.tmp/worktrees/`, so the tools find the main checkout's pinned trees (jdk26u, go-whim, the toolchains, the seeds) as they do from a
+worktree or the clean run's clone. `MAC_URL` is the bare repo mac's path or URL on the host.
+
+```bash
+#!/bin/bash
+# GG3's rehearsal of the history readers H1-H6 (doc/GREAT-GREAT-SURVEY.md §7.1; report 653's F3 (a)); no network, no GitHub write
+set -euo pipefail
+: "${MAC_URL:?set MAC_URL to the path or URL of the bare repo mac on the host}"
+TAG=${TAG:-arbace-2026-final}
+MAIN=$(git rev-parse --show-toplevel)
+R=$MAIN/.tmp/worktrees/gg3-rehearsal
+rm -rf "$R"; mkdir -p "$R"
+C=$(git ls-remote "$MAC_URL" "refs/tags/$TAG^{}" | cut -f1); [ -n "$C" ]          # the tag's commit, on mac
+
+# 1. the source: the tag's commit alone (--depth 1: no old object), no tag, no alternates (--no-local: git's transport copies
+#    the objects; no hard link, no objects/info/alternates). --from below names it: a clone of MAC_URL itself would bring every
+#    old tag and commit, and a reader that bypassed the pins would pass there
+git clone -q --no-local --bare --depth 1 --no-tags --branch "$TAG" "$MAC_URL" "$R/src.git"
+test "$(git -C "$R/src.git" rev-parse HEAD)" = "$C"
+test -z "$(git -C "$R/src.git" tag)"
+test ! -e "$R/src.git/objects/info/alternates"
+test "$(git -C "$R/src.git" rev-list --count HEAD)" = 1
+
+# 2. the checkout the gate runs from: a clone of the source (shallow, no tag, no alternates)
+git clone -q --no-local "$R/src.git" "$R/co"
+cd "$R/co"
+test "$(git rev-parse HEAD)" = "$C"
+test -z "$(git tag)"
+
+# 3. the old history by pin, from mac alone, into an empty store (the main checkout's repository and store not used);
+#    the host's heavy lock (the clone is a main checkout of its own, whose default lock is its own .tmp's)
+export ARBACE2026_REPO=$MAC_URL ARBACE2026_STORE=$R/arbace-2026.git ARBACE_HEAVY_LOCK=$MAIN/.tmp/big.lock
+#    the launcher's tools on the main checkout's stage 0 (the clean run drops ARBACE_* and builds its own)
+export ARBACE_HOST_EXE=$MAIN/target/seed/$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')/arbace
+test -x "$ARBACE_HOST_EXE"
+
+# 4. H2: the pins, as the clean run's first step; with --oracle also the frozen jar's tag (H3's fetch by pin). A pin of
+#    something else that fails (report 653: repr-python's in a worktree, MLIR's oracle packs) is reported, not decisive here:
+#    the history's lines decide
+for o in "" --oracle; do
+  bin/gate $o --pins "$R/pins$o.edn" > "$R/pins$o.txt" 2>&1 || echo "gg3-rehearsal: bin/gate $o --pins failed; its FAILED lines:"
+  grep '^pins: FAILED' "$R/pins$o.txt" || true
+  if grep -q "^pins: FAILED: arbace-2026's" "$R/pins$o.txt" || ! grep -q "^pins: arbace-2026's arbace-for-java-26-v1" "$R/pins$o.txt"; then
+    echo "gg3-rehearsal: FAILED: H2 (bin/gate $o --pins)"; exit 1
+  fi
+done
+grep -q "^pins: arbace-2026's arbace-for-java-26-v4" "$R/pins--oracle.txt" || { echo "gg3-rehearsal: FAILED: H3's tag"; exit 1; }
+# 5. H3, H4, H5 by hand: the jar's worktree from the store; the seed's printed-from commit; the seed's units at that commit
+bin/arbace-2026 worktree arbace-for-java-26-v4 "$R/v4"
+bin/arbace-2026 worktree --remove "$R/v4"
+bin/seed --verify --where
+bin/gate-unit-keys seed-units a53c2f839eca58263412ef03ca7b0b3c1412aa23 --out "$R/seed-units"
+
+# 6. H1 and H6: the clean run of the readers' steps from the source, audited, with javac's tool and the executables built fresh.
+#    --only needs a record to merge into: an empty one, untracked, under a tag of its own. The rotation's check runs, and an
+#    incomplete record is let through (GATE_CLEAN_ROTATION=0): H9 is GG5's, its list written at the tag. Nothing is published
+printf '{:tag "gg3-rehearsal" :runs [] :steps []}\n' > test/gate/clean-gg3-rehearsal.edn
+env GATE_CLEAN_PUBLISH=0 GATE_CLEAN_ROTATION=0 \
+  bin/gate --full --clean --tag gg3-rehearsal --from "$R/src.git" \
+    --only repr-java,repr-java-roundtrip.baseline,repr-java-parse.baseline,repr-java-attr.baseline,repr-java-nojavac.baseline,javac-verify,repr-clojure,gate-tests
+
+# 7. what was read of the old history: the store holds the pins this rehearsal fetched, and no case of H6 was skipped
+bin/arbace-2026 check
+if grep -l 'not in this clone' .tmp/gate-clean/"$C".logs*/gate/*.log; then echo "gg3-rehearsal: FAILED: H6 skipped"; exit 1; fi
+echo "gg3-rehearsal: passed at $C"
+```
+
+The steps of step 6, from `test/gate/steps.edn`'s commands at queue 654's head; queue 654's scratch planner (`bin/gate --full
+--plan`'s planner, `gate.plan` in mode `full`) lists each as a check. The time of each is its wall time in the last clean run's
+record, `test/gate/clean-arbace-reaps-4-crops-v1.edn` (2026-11-06).
+
+| Step (`--only`) | Command | Reader | Clean wall |
+|---|---|---|---:|
+| `repr-java` | `bin/repr-java check` | H1 (`bin/lib/repr-java/check`, `frozen_clojure`) | 186 s |
+| `repr-java-roundtrip.baseline` | `bin/repr-java roundtrip --corpus baseline --text` | H1 (`bin/lib/repr-java/roundtrip`) | 201 s |
+| `repr-java-parse.baseline` | `bin/repr-java parse-check --corpus baseline` | H1 (`bin/lib/repr-java/parse-check`) | 3 s |
+| `repr-java-attr.baseline` | `bin/repr-java attr-check --corpus baseline` | H1 (`bin/lib/repr-java/front-check`; front-check's own `baseline` part left the table with GDS30 (a), attr-check makes its reads) | 102 s |
+| `repr-java-nojavac.baseline` | `bin/repr-java nojavac-check --corpus baseline` | H1 (`front-check --no-javac`) | 89 s |
+| `javac-verify` | `bin/javac-vendor verify` | H1 (`bin/javac-vendor`'s `classes baseline`) | 237 s |
+| `repr-clojure` | `bin/repr-clojure check`, `--suite`, `--roundtrip` | H1 (`bin/lib/repr-clojure/check`) | 95 s |
+| `gate-tests` | `bin/gate-tests` | H6 (`heavy-lock-test`'s cases 6 and 14 on their fixtures); GG2's `arbace2026-test` and GG1's `seed-fetch-test` beside | 562 s |
+
+The builds come first. These figures are from the journal, not from the 2026-11-06 record, whose builds came before the build in
+bounded steps:
+- stage 0 from the fetched seed: 598 s (2026-12-09);
+- the executables: 6,764 s at `7ba74610`, 13,179 s at `be3d7933`;
+- javac's tool: 8,076 s to 11,919 s.
+
+With the checks' 1,475 s, the run is about 4.7 h, and at most about 7.5 h. Steps 4 and 5 take minutes: the pins took 13 s in that
+record, `--verify --where` 23 s in GG1's proof, and the fetches are local. Two steps are heavy, at 33 GiB each: the executables and
+javac's tool. They wait for the host's big lock. **Disk: not measured.** No clean record gives one. The gate holds its floor
+(`GATE_DISK_FLOOR`, 25 GiB) before each step, and Go's cache is capped at 40 GiB, so plan on 65 GiB free (an estimate).
+
+What failing looks like:
+- **H1, a reader that bypasses the pins.** The step fails on git's own error, an unknown revision or tag. The clone has no tag and
+  no old object, so nothing of the old history can be found there.
+- **H1, a fetch by pin that fails.** The step fails with `frozen_clojure`'s "the frozen clojure/ comes from arbace-2026's
+  arbace-for-java-26-v1, which no place serves: ...", or with its digest check ("is not the pinned tree").
+- **H2.** `pins: FAILED: arbace-2026's arbace-for-java-26-v1: ...`, or no `pins: arbace-2026's` line at all (a `--pins` that still
+  reads the local tag).
+- **H3.** `pins: FAILED: arbace-2026's arbace-for-java-26-v4`, or `bin/arbace-2026 worktree` refuses.
+- **H4.** `--verify --where` prints "no worktree of a53c2f839..., here or in arbace-2026's history".
+- **H5.** `seed-units: ...: neither here nor in arbace-2026's history`.
+- **H6.** `gate-tests` fails on "6: no fixture ..." or "14: ...". A skip ("not in this clone's history") is the silent loss that
+  step 7 catches.
+- **Any step.** The audit's `UNDECLARED`: a read of the checkout outside the step's declared inputs.
+
+A step that fails names its log, `.tmp/gate-clean/C.logs/gate/STEP.log`. A fix is a commit on main. GG3's tag then moves to the fix
+before anything is pushed to GitHub, and the rehearsal runs again.
+
 ## 8. The plan
 
 | Milestone | Work | Exit criteria | Days |
 |---|---|---|---|
 | **GG1 the seeds out** (in arbace/arbace) | `bin/seed` `--fetch`, `--published`, `--mirror`, lazy `go_check`; `seed/*.url`; the cache and its `caches.edn` row; `seed-go.bash`'s committed-path rule; `version.bash`'s and `fresh.bash`'s describe `--match 'arbace-*'`; `audit.ae`'s `:stage0` reads; `gate-unit-keys` by pin; `seed-make-test` and `host-seed-test` updated, a fetch test with a fake URL and a tampered archive as the negative control; the release `seed-c8aea390` and the `seeds` mirror (the user's GitHub write); the archive removed from the tree | in a clone with no archive: `bin/seed --check`, `--build` (fetched from the mirror, then from GitHub with the mirror hidden), `--kept` and `--link` with no network; `ARBACE_SEED_OFFLINE=1` with and without a cache; a wrong archive refused; the essential gate passes; `--verify` at the night of the key window (optional: three Go-hosted builds) | 1.5-2 |
-| **GG2 the history by pin** (same key window) | `bin/lib/arbace2026.bash`, `bin/arbace-2026 fetch\|check\|show`, the pins (v1, v4, the seed's commit, later the final tag); `frozen_clojure`, `frozen_jar`, `--verify`, `--pins` on it; `heavy-lock-test`'s two fixtures; the rotation list read by `plan_inputs` and `rotation_check`; `bin/gate --clean --from URL`; the caches row | in a scratch clone with the old tags deleted and no alternates (`git clone --no-local --no-tags`): the seven H1 steps' baseline parts and `--pins` pass on a fetched tree (from `/root/arbace` as `ARBACE2026_REPO`; from GitHub after the rename); a wrong tree id refused; `heavy-lock-test` runs cases 6 and 14 | 1.5-2.5 |
-| **GG3 the freeze** | §6's branches landed or archived; the Mac's queue paused (a task naming the cut); window-1210's gate; next to main; the final tag | main holds every branch meant to cross; `bin/reap`, `crops-score --judge --strict`, `records-check` 0 problems on main; the essential gate passed at the tag's tree | 1-3 (most of it is the branches' own work) |
-| **GG4 the cut** | the user: the rename and the empty repository; the seed published again in it; the root by `commit-tree` (§1.2); the trim (§4.2): removals, the `:a64-box` move, the forced edits (steps, Makefile, LICENSE.md, caches rows), the docs (§5.1, the index), CLAUDE.md (§5.2) with `claude-md-test.bash`, the journal and agenda (§5.3), README's links; the local checkout and the Mac's bare repository retargeted (GGS19, GGS20) | §1.2's verification passes in a clone of the new repository; `make check-makefile`, `bin/markers-check`, `test/docs/claude-md-test.bash` (and its control), `bin/records-check` pass at the trim commit | 2-3 |
+| **GG2 the history by pin** (same key window) | `bin/lib/arbace2026.bash`, `bin/arbace-2026 fetch\|check\|show`, the pins (v1, v4, the seed's commit; the final tag's in GG4's trim, §3.2); `frozen_clojure`, `frozen_jar`, `--verify`, `--pins` on it; `heavy-lock-test`'s two fixtures; the rotation list read by `plan_inputs` and `rotation_check`; `bin/gate --clean --from URL`; the caches row | in a scratch clone with the old tags deleted and no alternates (`git clone --no-local --no-tags`): the seven H1 steps' baseline parts and `--pins` pass on a fetched tree (from `/root/arbace` as `ARBACE2026_REPO`; from GitHub after the rename); a wrong tree id refused; `heavy-lock-test` runs cases 6 and 14 | 1.5-2.5 |
+| **GG3 the freeze** | §6's branches landed or archived (§8.1: kernel-demo-survey-1207 landed, five bundled then deleted from `mac`, F4 (a)); the Mac's queue paused (a task naming the cut); window-1210's gate; next to main; the final tag; then the history readers rehearsed at the tag from a history-less clone of `mac` (§7.1, F3 (a)) | main holds every branch meant to cross; `bin/reap`, `crops-score --judge --strict`, `records-check` 0 problems on main; the essential gate passed at the tag's tree; §7.1's rehearsal passed before the rename (a missed reader fixed and the rehearsal run again) | 1-3 (most of it is the branches' own work) |
+| **GG4 the cut** | the user: the rename and the empty repository; the seed published again in it; the root by `commit-tree` (§1.2); the trim (§4.2), with `arbace-2026-final`'s pin added to `bin/lib/arbace2026.bash` and its fourth place (`https://github.com/arbace/arbace`) dropped (§3.2's trim edit, queue 654): removals, the `:a64-box` move, the forced edits (steps, Makefile, LICENSE.md, caches rows), the docs (§5.1, the index), CLAUDE.md (§5.2) with `claude-md-test.bash`, the journal and agenda (§5.3), README's links; the local checkout and the Mac's bare repository retargeted (GGS19, GGS20) | §1.2's verification passes in a clone of the new repository; `make check-makefile`, `bin/markers-check`, `test/docs/claude-md-test.bash` (and its control), `bin/records-check` pass at the trim commit | 2-3 |
 | **GG5 the proof** | §7: the essential gate in place, then `bin/gate --full --clean --from` the new repository, `--only` rounds as needed | §7's five points; the record `test/gate/clean-TAG.edn` committed; the milestone's tag on the proved commit (GGS2) | 1 (work) + 2-3 nights |
 | **GG6 after the cut** | branches ported (GGS21); the old worktrees removed; the demos' URLs; the old local refs deleted; `git gc` of the local repository (optional) | no branch of arbace-2026's history in `refs/heads` or `refs/tags`; the Mac's clone on the new history | 0.5-1 |
 | **Total** | | | **about 7.5-12.5 working days, 3-4 nights** (about 6-10 elapsed with GG1 and GG2 in parallel) |
@@ -559,6 +704,47 @@ the keyed box-only code stays for later.
 What the user gets: a repository of about 100 MB with two commits, whose root is provably arbace-2026's last state; a CLAUDE.md that
 fits in one reading; a clone anywhere that builds and passes its gate with the seed, jdk26u, the oracle packs and the old history
 all fetched by pin.
+
+### 8.1 GG3's branches: the bundle and the deletions (write-ahead, not run)
+
+The user ruled F4 (a) on 2026-12-10 for the six branches with no home (report 653, §2):
+- `kernel-demo-survey-1207` lands before the tag. It is doc only and moves no key, and the kernel demo continues after the cut.
+- The other five go into one bundle, like `.tmp/keep/branches-1209.bundle`. Then they are deleted from `mac`.
+
+Queue 654 tried the merge of `kernel-demo-survey-1207` onto next. It conflicts in `doc/JOURNAL.md` alone: the branch appends to the
+journal that started over at `arbace-reaps-15-crops-v1`. `doc/KERNEL-DEMO-SURVEY.md` itself merges cleanly. The queue's report
+leaves the choice to the host.
+
+The host runs the commands below at GG3, in the main checkout, after the five tips are compared with the ones listed here.
+Queue 654 ran none of them.
+
+| Branch on `mac` | Tip (2026-12-10) | Not in next | What |
+|---|---|---:|---|
+| `oc-compiled-records-1206` | `e31142aae` | 5 | the oc-compiled chain's native compiled records, "the user's archive" |
+| `repin-1207` | `c51776246` | 4 | the 12-07 re-pin, superseded by the 12-10 pins |
+| `rust-host-1203c` | `a499435f1` | 2 | ruled archived 2026-12-09 |
+| `jb0-data-1207` | `48dce3f72` | 1 | JB0's measurement data (an orphan commit) |
+| `jv8-inputs` | `4bf4cb946` | 1 | queue 634's class-file corpora (an orphan commit) |
+
+```bash
+# GG3, in the main checkout, at GG3's tag, before the rename: the five branches kept in a bundle, then deleted from mac
+set -euo pipefail
+B=.tmp/keep/branches-gg3.bundle
+BR="oc-compiled-records-1206 repin-1207 rust-host-1203c jb0-data-1207 jv8-inputs"
+git fetch mac $(for b in $BR; do echo "+refs/heads/$b:refs/remotes/mac/$b"; done)
+for b in $BR; do git rev-parse "refs/remotes/mac/$b"; done        # compare with the table's tips before going on
+# self-contained but for the tag's history: the prerequisite is the tag's commit (the three with a parent fork from next)
+git bundle create "$B" $(for b in $BR; do echo "refs/remotes/mac/$b"; done) ^arbace-2026-final
+git bundle verify "$B"
+git bundle list-heads "$B"                                       # five heads, the tips above
+for b in $BR; do echo "$b $(git rev-parse "refs/remotes/mac/$b")"; done >> .tmp/keep/deleted-branches-gg3.txt
+# the deletions, each only if mac's tip is still the bundled one
+for b in $BR; do git push mac --force-with-lease="refs/heads/$b:$(git rev-parse "refs/remotes/mac/$b")" ":refs/heads/$b"; done
+for b in $BR; do git show-ref -q --verify "refs/heads/$b" && git branch -D "$b"; done; true   # the local ones, where they exist
+```
+
+After the cut, `git bundle verify` needs the prerequisite. It is arbace-2026's `arbace-2026-final`, reachable from the local
+remote `arbace-2026` (GGS19 (a)) or fetched by `bin/arbace-2026 fetch` (GG2).
 
 ## 9. Proposals for the user's decisions
 
