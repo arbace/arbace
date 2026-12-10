@@ -18,6 +18,11 @@
 #     (ARBACE_GATE_EXES, REPR_JVM_JAVAC_CLASSES an empty directory, REPR_JVM_PACK none): passes on the corpora present, each
 #     absent one "absent, left" with its maker, its summary line counting them ("..., A absent (left: the corpora present)").
 #
+#  1b. queue 652: the named-absent cases leave the checkout's .tmp/repr-jvm/{rt,classfile,checks,lists} alone (a marker file in each,
+#     present after; the verbs write into a scratch directory and clear their own only past every refusal; a directory the test
+#     made it removes).
+#  4. bin/repr-jvm corpus lists, unnamed, nothing present at all (no pack, no made corpus, FROZEN_JAR=<none>): fails with the makers.
+#
 # Usage: test/jvm/absent-corpus-test.bash    (stage 0 as the tools' host: ARBACE_HOST_EXE, else the checkout's)
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -63,7 +68,13 @@ lacks() {
   || no "the test's judge passes what it must fail"
 
 rj=$root/bin/repr-jvm jv=$root/bin/jvmi jd=$root/bin/javad
-# 1. bin/repr-jvm, named
+# 1. bin/repr-jvm, named. A marker in each of the checkout's work directories the verbs below used to clear (queue 652): present after
+work=$root/.tmp/repr-jvm; markers=(); made_dirs=(); made_work=
+[ -d "$work" ] || { made_work=1; mkdir -p "$work"; }
+for d in rt classfile checks lists; do
+  [ -d "$work/$d" ] || { made_dirs+=("$work/$d"); mkdir -p "$work/$d"; }
+  m=$work/$d/.absent-corpus-test-marker.$$; : > "$m"; markers+=("$m")
+done
 must_fail "corpus check frozen-jar (absent)" "frozen-jar: named but absent.*make it: bin/lib/frozen.bash" env FROZEN_JAR=$none "$rj" corpus check frozen-jar
 must_fail "corpus check nosuch" "no corpus nosuch in test/jvm/corpora.edn" "$rj" corpus check nosuch
 must_fail "corpus check java-check (:deferred)" "java-check is :deferred" "$rj" corpus check java-check
@@ -74,6 +85,10 @@ must_fail "symbolic java-check (:deferred)" "symbolic: java-check is :deferred" 
 must_fail "classfile-check frozen-jar (absent)" "classfile: frozen-jar is named but absent" env FROZEN_JAR=$none "$rj" classfile-check --jobs 1 frozen-jar
 must_fail "checks --corpora frozen-jar (absent)" "checks --corpora: frozen-jar is named but absent" env FROZEN_JAR=$none "$rj" checks --corpora --jobs 1 frozen-jar
 must_fail "checks --corpora nosuch" "checks --corpora: no corpus nosuch" "$rj" checks --corpora --jobs 1 nosuch
+must_fail "corpus lists nosuch" "no corpus nosuch in test/jvm/corpora.edn" "$rj" corpus lists nosuch
+for m in "${markers[@]}"; do [ -f "$m" ] && ok "the checkout's ${m%/*}: marker present after the named-absent cases" || no "the checkout's ${m%/*}: marker gone (a named absent corpus cleared it)"; done
+ls -d "$work"/.new-* > /dev/null 2>&1 && no "a scratch directory .tmp/repr-jvm/.new-* left behind" || ok "no scratch directory .tmp/repr-jvm/.new-* left behind"
+rm -f "${markers[@]}"; [ ${#made_dirs[@]} = 0 ] || rmdir "${made_dirs[@]}" 2>/dev/null; [ -z "$made_work" ] || rmdir "$work" 2>/dev/null
 # bin/jvmi, named
 must_fail "jvmi check --corpus nosuch" "no corpus nosuch of the way classfiles" "$jv" check --corpus nosuch
 must_fail "jvmi check --corpus ''" "--corpus names no corpus" "$jv" check --corpus ""
@@ -119,6 +134,16 @@ must_pass "corpus check (unnamed)" "corpus check: [0-9]+ corpora \(every corpus 
   env ARBACE_GATE_EXES=$S/empty REPR_JVM_JAVAC_CLASSES=$S/empty REPR_JVM_PACK=$S/none.tar.xz "$rj" corpus check
 grep -q 'platform: absent, left (make it: bin/javac-vendor platform-cache)' "$S/out" && ok "corpus check (unnamed): the platform absent, left, with its maker" \
   || no "corpus check (unnamed): no line 'platform: absent, left (make it: ...)'"
+# 4. corpus lists, unnamed, with nothing present at all: fails, the makers listed (the made corpora absent: no pack, no
+#    .tmp/repr-jvm/corpora/java-jls and no test/bytecode/classes in the checkout; the frozen jar FROZEN_JAR=<none>)
+if [ -e test/bytecode/classes ] || [ -e "$root/.tmp/repr-jvm/corpora/java-jls" ]; then
+  ok "corpus lists (unnamed, nothing present): skipped, a made corpus is in this checkout"
+else
+  must_fail "corpus lists (unnamed, nothing present)" "corpus lists: no corpus present on this host" \
+    env ARBACE_GATE_EXES=$S/empty REPR_JVM_JAVAC_CLASSES=$S/empty REPR_JVM_PACK=$S/none.tar.xz FROZEN_JAR=$none "$rj" corpus lists
+  [ "$(grep -c 'absent, left (make it: ' "$S/out")" -ge 4 ] && grep -q 'frozen-jar absent, left (make it: bin/lib/frozen.bash' "$S/out" \
+    && ok "corpus lists (unnamed, nothing present): each absent corpus listed with its maker" || no "corpus lists (unnamed, nothing present): the makers not listed"
+fi
 
 echo "absent-corpus-test: $n cases, $bad failing"
 [ $bad = 0 ]

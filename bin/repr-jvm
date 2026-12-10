@@ -424,7 +424,8 @@ run_level() {
     case $1 in --record) record=--record; shift ;; --jobs) jobs=$2; shift 2 ;; *) ids+=("$1"); shift ;; esac
   done
   named_ids "$level" ${ids[@]+"${ids[@]}"}
-  rm -rf "$w"; mkdir -p "$w"
+  # the lists go to a scratch directory; the verb's own directory is cleared only once every refusal is past (queue 652)
+  local final=$w; w=$work/.new-$level.$$; mkdir -p "$w"; trap 'rm -rf "$w"' EXIT
   : > "$w/all.list"
   local run=() absent=0
   while read -r id kind arg pin n; do
@@ -444,6 +445,7 @@ run_level() {
     run+=("$id")
   done < <(corpora_tsv)
   [ ${#run[@]} -gt 0 ] || fail "$level: no corpus to run ($absent absent on this host)"
+  rm -rf "$final"; mv "$w" "$final"; w=$final; trap - EXIT
   echo "repr-jvm $level: ${#run[@]} corpora $([ ${#ids[@]} -gt 0 ] && echo named || echo "present (unnamed: the corpora present)"), $absent absent"
   split -n "r/$jobs" -d "$w/all.list" "$w/shard."
   local t0=$SECONDS pids=()
@@ -470,7 +472,8 @@ checks_corpora() {
     case $1 in --record) record=--record; shift ;; --jobs) jobs=$2; shift 2 ;; *) ids+=("$1"); shift ;; esac
   done
   named_ids "checks --corpora" ${ids[@]+"${ids[@]}"}
-  rm -rf "$w"; mkdir -p "$w"; : > "$w/all.list"
+  local final=$w; w=$work/.new-checks.$$; mkdir -p "$w"; trap 'rm -rf "$w"' EXIT   # cleared only past every refusal (queue 652)
+  : > "$w/all.list"
   local run=() absent=0
   while read -r id kind arg pin n; do
     [ "$kind" = deferred ] && continue
@@ -487,6 +490,7 @@ checks_corpora() {
     run+=("$id")
   done < <(corpora_tsv)
   [ ${#run[@]} -gt 0 ] || fail "checks --corpora: no corpus to run ($absent absent on this host)"
+  rm -rf "$final"; mv "$w" "$final"; w=$final; trap - EXIT
   echo "repr-jvm checks: ${#run[@]} corpora $([ ${#ids[@]} -gt 0 ] && echo named || echo "present (unnamed: the corpora present)"), $absent absent"
   split -n "r/$jobs" -d "$w/all.list" "$w/shard."
   local t0=$SECONDS pids=()
@@ -540,16 +544,20 @@ case ${1:-} in
       list) corpus_list ;;
       check) shift 2; corpus_check "$@" ;;
       make) case ${3:-} in bytecode-check) make_bytecode ;; java-jls) make_jls ;; *) fail "corpus make bytecode-check|java-jls" ;; esac ;;
-      lists) shift 2; mkdir -p "$work/lists"; named_ids "corpus lists" "$@"; st=0
+      lists) shift 2; named_ids "corpus lists" "$@"; st=0; present=0
+        # written to a scratch directory, moved into .tmp/repr-jvm/lists only when the run does not fail (queue 652)
+        t=$work/.new-lists.$$; mkdir -p "$t"; trap 'rm -rf "$t"' EXIT; msgs=()
         while read -r id kind arg pin n; do
           [ "$kind" = deferred ] && continue
           if [ $# -gt 0 ]; then printf '%s\n' "$@" | grep -qx "$id" || continue; fi
-          if list "$id" "$kind" "$arg" > "$work/lists/$id.list" 2>/dev/null && [ -s "$work/lists/$id.list" ]; then echo "$work/lists/$id.list: $(wc -l < "$work/lists/$id.list")"
-          else rm -f "$work/lists/$id.list"
+          if list "$id" "$kind" "$arg" > "$t/$id.list" 2>/dev/null && [ -s "$t/$id.list" ]; then present=$((present + 1)); msgs+=("$work/lists/$id.list: $(wc -l < "$t/$id.list")")
+          else rm -f "$t/$id.list"
             if [ $# -gt 0 ]; then echo "repr-jvm corpus lists: $id: named but absent or empty on this host; make it: $(made_by "$id")" >&2; st=1
             else echo "repr-jvm corpus lists: $id absent, left (make it: $(made_by "$id"))"; fi
           fi
         done < <(corpora_tsv)
+        [ $present -gt 0 ] || { echo "repr-jvm corpus lists: no corpus present on this host (the makers above)" >&2; st=1; }
+        if [ $st = 0 ]; then mkdir -p "$work/lists"; mv "$t"/*.list "$work/lists/"; printf '%s\n' "${msgs[@]}"; fi
         exit $st ;;
       *) fail "corpus list|check|make|lists" ;;
     esac ;;
