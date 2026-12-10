@@ -182,8 +182,9 @@ OCaml's tree needs only the host's `gcc` and `as` (`ocamlopt` links through them
 
 LLVM, Clang and lld are the third oracle at its pin (the user's ruling of 2026-12-10: the host's llvm23, clang23 and lld23 moved to
 23.1.6 and 23.1.7 by `apk upgrade`, while the crops' tarballs, records and corpora name llvm-project 23.1.5, and `bin/repr-llvm pins
-check` and `bin/repr-cpp host check` failed on the newer ones): the nine apks of 23.1.5-r0 for each architecture (llvm23, llvm23-libs,
-llvm23-linker-tools, llvm23-test-utils, clang23, clang23-libs, clang23-headers, lld23, lld23-libs) are pinned in
+check` and `bin/repr-cpp host check` failed on the newer ones): the ten apks of 23.1.5-r0 for each architecture (llvm23, llvm23-libs,
+llvm23-linker-tools, llvm23-test-utils, clang23, clang23-libs, clang23-headers, lld23, lld23-libs, and scudo-malloc, the allocator
+lld's multi-call driver `usr/bin/lld` links, found by the Mac VM's check of the aarch64 tree the same day) are pinned in
 `tools/llvm/llvm-apks.sha256`, fetched once into the same `.tmp/pinned-apks` (`bin/repr-llvm llvm fetch`; edge dropped them from dl-cdn,
 mirror.latigo.net keeps them; their signatures checked by `apk verify`, aarch64's with `/usr/share/apk/keys/aarch64`) and extracted, never
 installed, into `.tmp/llvm-23.1.5/root`, with a wrapper a command in `.tmp/llvm-23.1.5/bin` (`bin/lib/repr-llvm/llvm-pin.bash`): the tree's
@@ -191,7 +192,9 @@ binaries have an absolute RUNPATH into `/usr/lib/llvm23` and clang a default con
 `LD_LIBRARY_PATH` to the tree's libraries (and clang's `--config-system-dir` to the tree's), and the resource directory (clang's builtin
 headers) is the tree's, found beside the real binary; `strace` of a compile, llvm-as, opt, lli and a link by `ld.lld` reads nothing from the
 host's libLLVM, libclang-cpp, `/usr/lib/llvm23`, `/usr/lib/clang` or `/etc/clang23`. The tree still uses the host's gcc toolchain
-(`/usr/lib/gcc`), libstdc++'s and musl's headers and its other libraries, as the records were made. The scripts put the tree's `clang`,
+(`/usr/lib/gcc`), libstdc++'s and musl's headers and its other libraries (libffi, libxml2, zlib, zstd-libs, libcurl for llvm-cov and
+the debuginfod tools), as the records were made; so the system's llvm23, clang23 and lld23 can follow `apk upgrade` or go
+(`apk del clang llvm23 llvm23-test-utils lld23`, eleven packages, about 480 MB here). The scripts put the tree's `clang`,
 `clang++`, `clang-23` and `ld.lld` first on PATH and name `REPR_LLVM_BIN`, `REPR_ASM_MC`, `REPR_ASM_TBLGEN`, `ARBACE_CLANGXX` and
 `ARBACE_LLD` (what `bin/gate` names for the hosts `:llvm`, `:cxx` and `:llvm-mc`: absent when neither the tree nor the host's tools are at
 23.1.5). So `llvm23`, `clang23`, `lld23`, `llvm23-test-utils` and their libraries follow `apk upgrade` freely, or may be removed:
