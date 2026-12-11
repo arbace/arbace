@@ -1,0 +1,492 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11RSACipher.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.security AlgorithmParameters
+                        InvalidAlgorithmParameterException
+                        InvalidKeyException
+                        Key
+                        KeyFactory
+                        NoSuchAlgorithmException
+                        PrivateKey
+                        ProviderException
+                        PublicKey
+                        SecureRandom)
+        '(java.security.spec AlgorithmParameterSpec
+                             InvalidKeySpecException
+                             PKCS8EncodedKeySpec
+                             X509EncodedKeySpec)
+        '(java.util Locale)
+        '(javax.crypto BadPaddingException
+                       Cipher
+                       CipherSpi
+                       IllegalBlockSizeException
+                       NoSuchPaddingException
+                       SecretKey
+                       ShortBufferException)
+        '(javax.crypto.spec SecretKeySpec)
+        '(sun.security.internal.spec TlsRsaPremasterSecretParameterSpec)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE
+                                      CK_MECHANISM
+                                      CK_VERSION
+                                      PKCS11Constants
+                                      PKCS11Exception)
+        '(sun.security.util KeyUtil))
+
+(defclasses
+  (defclass ^:final P11RSACipher
+    :extends CipherSpi
+
+    (field ^:private ^:static ^:final ^int PKCS1_MIN_PADDING_LENGTH 11)
+
+    (field ^:private ^:static ^:final ^byte/1 B0 (new byte/1 0))
+
+    (field ^:private ^:static ^:final ^int MODE_ENCRYPT 1)
+
+    (field ^:private ^:static ^:final ^int MODE_DECRYPT 2)
+
+    (field ^:private ^:static ^:final ^int MODE_SIGN 3)
+
+    (field ^:private ^:static ^:final ^int MODE_VERIFY 4)
+
+    (field ^:private ^:static ^:final ^int PAD_NONE 1)
+
+    (field ^:private ^:static ^:final ^int PAD_PKCS1 2)
+
+    (field ^:private ^:final ^Token token)
+
+    (field ^:private ^:final ^String algorithm)
+
+    (field ^:private ^:final ^long mechanism)
+
+    (field ^:private ^Session session)
+
+    (field ^:private ^int mode)
+
+    (field ^:private ^int padType)
+
+    (field ^:private ^byte/1 buffer)
+
+    (field ^:private ^int bufOfs)
+
+    (field ^:private ^P11Key p11Key)
+
+    (field ^:private ^boolean initialized)
+
+    (field ^:private ^int maxInputSize)
+
+    (field ^:private ^int outputSize)
+
+    (field ^:private ^AlgorithmParameterSpec spec nil)
+
+    (field ^:private ^SecureRandom random)
+
+    (constructor :throws [PKCS11Exception] [this ^Token token ^String algorithm ^long mechanism]
+      (super.)
+      (set! (.-token this) token)
+      (set! (.-algorithm this) "RSA")
+      (set! (.-mechanism this) mechanism))
+
+    (method ^:protected engineSetMode :throws [NoSuchAlgorithmException] ^void [this ^String mode]
+      (when-not (.equalsIgnoreCase mode "ECB")
+        (throw (NoSuchAlgorithmException. (java-str "Unsupported mode " mode)))))
+
+    (method ^:protected engineSetPadding :throws [NoSuchPaddingException] ^void [this
+                                                                                 ^String padding]
+      (let [lowerPadding (.toLowerCase padding Locale/ENGLISH)]
+        (cond
+          (.equals lowerPadding "pkcs1padding") (set! padType PAD_PKCS1)
+          (.equals lowerPadding "nopadding") (set! padType PAD_NONE)
+          :else (throw (NoSuchPaddingException. (java-str "Unsupported padding " padding))))))
+
+    (method ^:protected engineGetBlockSize ^int [this] 0)
+
+    (method ^:protected engineGetOutputSize ^int [this ^int inputLen]
+      outputSize)
+
+    (method ^:protected engineGetIV ^byte/1 [this] nil)
+
+    (method ^:protected engineGetParameters ^AlgorithmParameters [this] nil)
+
+    (method ^:protected engineInit :throws [InvalidKeyException] ^void [this ^int opmode ^Key key
+                                                                        ^SecureRandom random]
+      (.implInit this opmode key))
+
+    (method ^:protected engineInit :throws [InvalidKeyException InvalidAlgorithmParameterException] ^void [this
+                                                                                                           ^int opmode
+                                                                                                           ^Key key
+                                                                                                           ^AlgorithmParameterSpec params
+                                                                                                           ^SecureRandom random]
+      (when (some? params)
+        (when-not (instance? TlsRsaPremasterSecretParameterSpec params)
+          (throw (InvalidAlgorithmParameterException. "Parameters not supported")))
+        (set! spec params)
+        (set! (.-random this) random))
+      (.implInit this opmode key))
+
+    (method ^:protected engineInit :throws [InvalidKeyException InvalidAlgorithmParameterException] ^void [this
+                                                                                                           ^int opmode
+                                                                                                           ^Key key
+                                                                                                           ^AlgorithmParameters params
+                                                                                                           ^SecureRandom random]
+      (when (some? params) (throw (InvalidAlgorithmParameterException. "Parameters not supported")))
+      (.implInit this opmode key))
+
+    (method ^:private implInit :throws [InvalidKeyException] ^void [this ^int opmode ^Key key]
+      (.reset this true)
+      (set! p11Key (P11KeyFactory/convertKey token key algorithm))
+      (let [^:mutable ^boolean encrypt false]
+        (cond
+          (== opmode Cipher/ENCRYPT_MODE) (set! encrypt true)
+          (== opmode Cipher/DECRYPT_MODE) (set! encrypt false)
+          (== opmode Cipher/WRAP_MODE)
+            (do
+              (when-not (.isPublic p11Key)
+                (throw (InvalidKeyException. "Wrap has to be used with public keys")))
+              (return))
+          (== opmode Cipher/UNWRAP_MODE)
+            (do
+              (when-not (.isPrivate p11Key)
+                (throw (InvalidKeyException. "Unwrap has to be used with private keys")))
+              (return))
+          :else (throw (InvalidKeyException. (java-str "Unsupported mode: " opmode))))
+        (cond
+          (.isPublic p11Key) (set! mode (if encrypt MODE_ENCRYPT MODE_VERIFY))
+          (.isPrivate p11Key) (set! mode (if encrypt MODE_SIGN MODE_DECRYPT))
+          :else (throw (InvalidKeyException. (java-str "Unknown key type: " p11Key))))
+        (let [n (bit-shift-right-int (unchecked-add-int (.length p11Key) 7) 3)]
+          (set! outputSize n)
+          (set! buffer (new byte/1 n))
+          (set! maxInputSize
+                (if (and (== padType PAD_PKCS1) encrypt)
+                    (unchecked-subtract-int n PKCS1_MIN_PADDING_LENGTH)
+                    n))
+          (try
+            (.initialize this)
+            (catch PKCS11Exception e (throw (InvalidKeyException. "init() failed" e)))))))
+
+    (method ^:private reset ^void [this ^boolean doCancel]
+      (when-not (not initialized)
+        (set! initialized false)
+        (try
+          (when (some? session)
+            (when (and doCancel (.-explicitCancel token)) (.cancelOperation this)))
+          (finally (.releaseKeyID p11Key) (set! session (.releaseSession token session))))))
+
+    (method ^:private cancelOperation ^void [this]
+      (.ensureValid token)
+      (let [flags (switch mode
+                    MODE_ENCRYPT PKCS11Constants/CKF_ENCRYPT
+                    MODE_DECRYPT PKCS11Constants/CKF_DECRYPT
+                    MODE_SIGN PKCS11Constants/CKF_SIGN
+                    MODE_VERIFY PKCS11Constants/CKF_VERIFY
+                    (throw (AssertionError. (java-str "Unexpected value: " mode))))]
+        (when-not (P11Util/trySessionCancel token session flags)
+          (try
+            (let [p11 (.-p11 token)
+                  inLen maxInputSize
+                  outLen (alength buffer)
+                  sessId (.id session)]
+              (switch mode
+                MODE_ENCRYPT (.C_Encrypt p11 sessId 0 buffer 0 inLen 0 buffer 0 outLen)
+                MODE_DECRYPT (.C_Decrypt p11 sessId 0 buffer 0 inLen 0 buffer 0 outLen)
+                MODE_SIGN (let [tmpBuffer (new byte/1 maxInputSize)] (.C_Sign p11 sessId tmpBuffer))
+                MODE_VERIFY (.C_VerifyRecover p11 sessId buffer 0 inLen buffer 0 outLen)
+                (throw (ProviderException. "internal error"))))
+            (catch PKCS11Exception e)))))
+
+    (method ^:private ensureInitialized :throws [PKCS11Exception] ^void [this]
+      (.ensureValid token)
+      (when-not initialized (.initialize this)))
+
+    (method ^:private initialize :throws [PKCS11Exception] ^void [this]
+      (when (nil? p11Key)
+        (throw
+          (ProviderException. "Operation cannot be performed without calling engineInit first")))
+      (let [keyID (.getKeyID p11Key)]
+        (try
+          (when (nil? session) (set! session (.getOpSession token)))
+          (let [p11 (.-p11 token)
+                ckMechanism (CK_MECHANISM. mechanism)]
+            (switch mode
+              MODE_ENCRYPT (.C_EncryptInit p11 (.id session) ckMechanism keyID)
+              MODE_DECRYPT (.C_DecryptInit p11 (.id session) ckMechanism keyID)
+              MODE_SIGN (.C_SignInit p11 (.id session) ckMechanism keyID)
+              MODE_VERIFY (.C_VerifyRecoverInit p11 (.id session) ckMechanism keyID)
+              (throw (AssertionError. "internal error")))
+            (set! bufOfs 0)
+            (set! initialized true))
+          (catch PKCS11Exception e
+            (.releaseKeyID p11Key)
+            (set! session (.releaseSession token session))
+            (throw e)))))
+
+    (method ^:private implUpdate ^void [this ^byte/1 in ^int inOfs ^int inLen]
+      (try
+        (.ensureInitialized this)
+        (catch PKCS11Exception e (throw (ProviderException. "update() failed" e))))
+      (when-not (or (== inLen 0) (nil? in))
+        (if (> (unchecked-add-int bufOfs inLen) maxInputSize)
+            (set! bufOfs (unchecked-add-int maxInputSize 1))
+            (do
+              (System/arraycopy in inOfs buffer bufOfs inLen)
+              (set! bufOfs (unchecked-add-int bufOfs inLen))))))
+
+    (method ^:private implDoFinal :throws [BadPaddingException IllegalBlockSizeException] ^int [this
+                                                                                                ^byte/1 out
+                                                                                                ^int outOfs
+                                                                                                ^int outLen]
+      (when (> bufOfs maxInputSize)
+        (.reset this true)
+        (throw (IllegalBlockSizeException.
+                 (java-str "Data must not be longer than " maxInputSize " bytes"))))
+      (try
+        (.ensureInitialized this)
+        (let [p11 (.-p11 token)]
+          (switch mode
+            MODE_ENCRYPT (.C_Encrypt p11 (.id session) 0 buffer 0 bufOfs 0 out outOfs outLen)
+            MODE_DECRYPT (.C_Decrypt p11 (.id session) 0 buffer 0 bufOfs 0 out outOfs outLen)
+            MODE_SIGN
+              (let [^:mutable tmpBuffer (new byte/1 bufOfs)]
+                (System/arraycopy buffer 0 tmpBuffer 0 bufOfs)
+                (set! tmpBuffer (.C_Sign p11 (.id session) tmpBuffer))
+                (when (> (alength tmpBuffer) outLen)
+                  (throw (BadPaddingException.
+                           (java-str "Output buffer ("
+                                     outLen
+                                     ") is too small to hold the produced data ("
+                                     (alength tmpBuffer)
+                                     ")"))))
+                (System/arraycopy tmpBuffer 0 out outOfs (alength tmpBuffer))
+                (alength tmpBuffer))
+            MODE_VERIFY (.C_VerifyRecover p11 (.id session) buffer 0 bufOfs out outOfs outLen)
+            (throw (ProviderException. "internal error"))))
+        (catch PKCS11Exception e
+          (throw
+            (cast BadPaddingException (.initCause (BadPaddingException. "doFinal() failed") e))))
+        (finally (.reset this false))))
+
+    (method ^:protected engineUpdate ^byte/1 [this ^byte/1 in ^int inOfs ^int inLen]
+      (.implUpdate this in inOfs inLen)
+      B0)
+
+    (method ^:protected engineUpdate :throws [ShortBufferException] ^int [this ^byte/1 in ^int inOfs
+                                                                          ^int inLen ^byte/1 out
+                                                                          ^int outOfs]
+      (.implUpdate this in inOfs inLen)
+      0)
+
+    (method ^:protected engineDoFinal :throws [IllegalBlockSizeException BadPaddingException] ^byte/1 [this
+                                                                                                       ^byte/1 in
+                                                                                                       ^int inOfs
+                                                                                                       ^int inLen]
+      (.implUpdate this in inOfs inLen)
+      (let [n (.implDoFinal this buffer 0 (alength buffer))
+            out (new byte/1 n)]
+        (System/arraycopy buffer 0 out 0 n)
+        out))
+
+    (method ^:protected engineDoFinal :throws [ShortBufferException
+                                               IllegalBlockSizeException
+                                               BadPaddingException] ^int [this ^byte/1 in ^int inOfs
+                                                                          ^int inLen ^byte/1 out
+                                                                          ^int outOfs]
+      (.implUpdate this in inOfs inLen)
+      (.implDoFinal this out outOfs (unchecked-subtract-int (alength out) outOfs)))
+
+    (method ^:private doFinal :throws [BadPaddingException IllegalBlockSizeException] ^byte/1 [this]
+      (let [t (new byte/1 2048)
+            n (.implDoFinal this t 0 (alength t))
+            out (new byte/1 n)]
+        (System/arraycopy t 0 out 0 n)
+        out))
+
+    (method ^:protected engineWrap :throws [InvalidKeyException IllegalBlockSizeException] ^byte/1 [this
+                                                                                                    ^Key key]
+      (let [keyAlg (.getAlgorithm key)
+            ^:mutable ^P11Key sKey nil]
+        (try
+          (set! sKey (P11SecretKeyFactory/convertKey token key keyAlg))
+          (catch InvalidKeyException ike
+            (let [toBeWrappedKey (.getEncoded key)]
+              (when (nil? toBeWrappedKey)
+                (throw (InvalidKeyException. "wrap() failed, no encoding available" ike)))
+              (.implInit this Cipher/ENCRYPT_MODE p11Key)
+              (.implUpdate this toBeWrappedKey 0 (alength toBeWrappedKey))
+              (try
+                (return (.doFinal this))
+                (catch BadPaddingException bpe (throw (InvalidKeyException. "wrap() failed" bpe)))
+                (finally (.implInit this Cipher/WRAP_MODE p11Key))))))
+        (let [^:mutable ^Session s nil
+              p11KeyID (.getKeyID p11Key)
+              sKeyID (.getKeyID sKey)]
+          (try
+            (set! s (.getOpSession token))
+            (.C_WrapKey (.-p11 token) (.id s) (CK_MECHANISM. mechanism) p11KeyID sKeyID)
+            (catch PKCS11Exception e (throw (InvalidKeyException. "wrap() failed" e)))
+            (finally (.releaseKeyID p11Key) (.releaseKeyID sKey) (.releaseSession token s))))))
+
+    (method ^:protected engineUnwrap :throws [InvalidKeyException NoSuchAlgorithmException] ^Key [this
+                                                                                                  ^byte/1 wrappedKey
+                                                                                                  ^String algorithm
+                                                                                                  ^int type]
+      (let [isTlsRsaPremasterSecret (.equals algorithm "TlsRsaPremasterSecret")
+            ^:mutable ^Exception failover nil]
+        (if (.supportsRawSecretKeyImport token)
+            (do
+              (.implInit this Cipher/DECRYPT_MODE p11Key)
+              (try
+                (when (> (alength wrappedKey) maxInputSize)
+                  (throw (InvalidKeyException. "Key is too long for unwrapping")))
+                (let [^:mutable ^byte/1 encoded nil]
+                  (.implUpdate this wrappedKey 0 (alength wrappedKey))
+                  (try
+                    (set! encoded (.doFinal this))
+                    (catch BadPaddingException e
+                      (if isTlsRsaPremasterSecret
+                          (set! failover e)
+                          (throw (InvalidKeyException. "Unwrapping failed" e))))
+                    (catch IllegalBlockSizeException e
+                      (throw (InvalidKeyException. "Unwrapping failed" e))))
+                  (when isTlsRsaPremasterSecret
+                    (when-not (instance? TlsRsaPremasterSecretParameterSpec spec)
+                      (throw (IllegalStateException.
+                               "No TlsRsaPremasterSecretParameterSpec specified")))
+                    (let [psps (cast TlsRsaPremasterSecretParameterSpec spec)]
+                      (set! encoded
+                            (KeyUtil/checkTlsPreMasterSecretKey
+                              (.getClientVersion psps)
+                              (.getServerVersion psps)
+                              random
+                              encoded
+                              (some? failover)))))
+                  (ConstructKeys/constructKey encoded algorithm type))
+                (finally (.implInit this Cipher/UNWRAP_MODE p11Key))))
+            (let [^:mutable ^Session s nil
+                  ^:mutable ^SecretKey secretKey nil
+                  p11KeyID (.getKeyID p11Key)]
+              (try
+                (try
+                  (set! s (.getObjSession token))
+                  (let [p11KeyType (P11SecretKeyFactory/getPKCS11KeyType algorithm)
+                        ^:mutable attributes (new
+                                               CK_ATTRIBUTE/1
+                                               [(CK_ATTRIBUTE.
+                                                  PKCS11Constants/CKA_CLASS
+                                                  PKCS11Constants/CKO_SECRET_KEY)
+                                                (CK_ATTRIBUTE.
+                                                  PKCS11Constants/CKA_KEY_TYPE
+                                                  p11KeyType)])]
+                    (set! attributes
+                          (.getAttributes token
+                                          TemplateManager/O_IMPORT
+                                          PKCS11Constants/CKO_SECRET_KEY
+                                          p11KeyType
+                                          attributes))
+                    (let [keyID (.C_UnwrapKey (.-p11 token)
+                                              (.id s)
+                                              (CK_MECHANISM. mechanism)
+                                              p11KeyID
+                                              wrappedKey
+                                              attributes)]
+                      (set! secretKey
+                            (P11Key/secretKey s
+                                              keyID
+                                              algorithm
+                                              (bit-shift-left-int 48 3)
+                                              attributes))))
+                  (catch PKCS11Exception e
+                    (if isTlsRsaPremasterSecret
+                        (set! failover e)
+                        (throw (InvalidKeyException. "unwrap() failed" e)))))
+                (when isTlsRsaPremasterSecret
+                  (let [psps (cast TlsRsaPremasterSecretParameterSpec spec)]
+                    (set! secretKey
+                          (P11RSACipher/polishPreMasterSecretKey
+                            token
+                            s
+                            failover
+                            secretKey
+                            (.getClientVersion psps)
+                            (.getServerVersion psps)))))
+                secretKey
+                (finally (.releaseKeyID p11Key) (.releaseSession token s)))))))
+
+    (method ^:protected engineGetKeySize :throws [InvalidKeyException] ^int [this ^Key key]
+      (let [n (.length (P11KeyFactory/convertKey token key algorithm))] n))
+
+    (method ^:private ^:static polishPreMasterSecretKey ^SecretKey [^Token token ^Session session
+                                                                    ^Exception failover
+                                                                    ^SecretKey unwrappedKey
+                                                                    ^int clientVersion
+                                                                    ^int serverVersion]
+      (let [^:mutable ^SecretKey newKey nil
+            version (CK_VERSION. (bit-and-int (unsigned-bit-shift-right-int clientVersion 8) 0xFF)
+                                 (bit-and-int clientVersion 0xFF))]
+        (try
+          (let [attributes (.getAttributes token
+                                           TemplateManager/O_GENERATE
+                                           PKCS11Constants/CKO_SECRET_KEY
+                                           PKCS11Constants/CKK_GENERIC_SECRET
+                                           (new CK_ATTRIBUTE/1 0))
+                keyID (.C_GenerateKey (.-p11 token)
+                                      (.id session)
+                                      (CK_MECHANISM.
+                                        PKCS11Constants/CKM_SSL3_PRE_MASTER_KEY_GEN
+                                        version)
+                                      attributes)]
+            (set! newKey
+                  (P11Key/secretKey session
+                                    keyID
+                                    "TlsRsaPremasterSecret"
+                                    (bit-shift-left-int 48 3)
+                                    attributes)))
+          (catch PKCS11Exception e
+            (throw (ProviderException. "Could not generate premaster secret" e))))
+        (if (nil? failover) unwrappedKey newKey))))
+
+  (defclass ^:final ConstructKeys
+    (method ^:private ^:static constructPublicKey :throws [InvalidKeyException
+                                                           NoSuchAlgorithmException] ^PublicKey [^byte/1 encodedKey
+                                                                                                 ^String encodedKeyAlgorithm]
+      (try
+        (let [keyFactory (KeyFactory/getInstance encodedKeyAlgorithm)
+              keySpec (X509EncodedKeySpec. encodedKey)]
+          (.generatePublic keyFactory keySpec))
+        (catch NoSuchAlgorithmException nsae
+          (throw (NoSuchAlgorithmException.
+                   (java-str "No installed providers can create keys for the "
+                             encodedKeyAlgorithm
+                             "algorithm")
+                   nsae)))
+        (catch InvalidKeySpecException ike
+          (throw (InvalidKeyException. "Cannot construct public key" ike)))))
+
+    (method ^:private ^:static constructPrivateKey :throws [InvalidKeyException
+                                                            NoSuchAlgorithmException] ^PrivateKey [^byte/1 encodedKey
+                                                                                                   ^String encodedKeyAlgorithm]
+      (try
+        (let [keyFactory (KeyFactory/getInstance encodedKeyAlgorithm)
+              keySpec (PKCS8EncodedKeySpec. encodedKey)]
+          (.generatePrivate keyFactory keySpec))
+        (catch NoSuchAlgorithmException nsae
+          (throw (NoSuchAlgorithmException.
+                   (java-str "No installed providers can create keys for the "
+                             encodedKeyAlgorithm
+                             "algorithm")
+                   nsae)))
+        (catch InvalidKeySpecException ike
+          (throw (InvalidKeyException. "Cannot construct private key" ike)))))
+
+    (method ^:private ^:static constructSecretKey ^SecretKey [^byte/1 encodedKey
+                                                              ^String encodedKeyAlgorithm]
+      (SecretKeySpec. encodedKey encodedKeyAlgorithm))
+
+    (method ^:static constructKey :throws [InvalidKeyException NoSuchAlgorithmException] ^Key [^byte/1 encoding
+                                                                                               ^String keyAlgorithm
+                                                                                               ^int keyType]
+      (switch keyType
+        Cipher/SECRET_KEY (ConstructKeys/constructSecretKey encoding keyAlgorithm)
+        Cipher/PRIVATE_KEY (ConstructKeys/constructPrivateKey encoding keyAlgorithm)
+        Cipher/PUBLIC_KEY (ConstructKeys/constructPublicKey encoding keyAlgorithm)
+        (throw (InvalidKeyException. (java-str "Unknown keytype " keyType)))))))

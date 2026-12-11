@@ -1,0 +1,1103 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11Cipher.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.nio ByteBuffer)
+        '(java.security AlgorithmParameters
+                        GeneralSecurityException
+                        InvalidAlgorithmParameterException
+                        InvalidKeyException
+                        Key
+                        NoSuchAlgorithmException
+                        ProviderException
+                        SecureRandom)
+        '(java.security.spec AlgorithmParameterSpec InvalidParameterSpecException)
+        '(java.util Arrays Locale)
+        '(javax.crypto BadPaddingException
+                       Cipher
+                       CipherSpi
+                       IllegalBlockSizeException
+                       NoSuchPaddingException
+                       ShortBufferException)
+        '(javax.crypto.spec IvParameterSpec)
+        '(jdk.internal.access JavaNioAccess SharedSecrets)
+        '(sun.nio.ch DirectBuffer)
+        '(sun.security.jca JCAUtil)
+        '(sun.security.pkcs11.wrapper CK_AES_CTR_PARAMS
+                                      CK_MECHANISM
+                                      PKCS11Constants
+                                      PKCS11Exception
+                                      PKCS11Exception$RV))
+
+(defclass ^:final P11Cipher
+  :extends CipherSpi
+
+  (field ^:private ^:static ^:final ^JavaNioAccess NIO_ACCESS (SharedSecrets/getJavaNioAccess))
+
+  (defclass ^:private ^:enum Mode
+    (constants ECB CBC CTR CTS))
+
+  (defclass ^:private ^:enum Pad
+    (constants NONE PKCS5))
+
+  (defclass ^:private ^:static ^:interface Padding
+    (method setPaddingBytes ^int [this ^byte/1 paddingBuffer ^int startOff ^int padLen])
+
+    (method unpad :throws [BadPaddingException IllegalBlockSizeException] ^int [this
+                                                                                ^byte/1 paddedData
+                                                                                ^int len]))
+
+  (defclass ^:private ^:static PKCS5Padding
+    :implements [Padding]
+
+    (field ^:private ^:final ^int blockSize)
+
+    (constructor :throws [NoSuchPaddingException] [this ^int blockSize]
+      (when (== blockSize 0)
+        (throw (NoSuchPaddingException. "PKCS#5 padding not supported with stream ciphers")))
+      (set! (.-blockSize this) blockSize))
+
+    (method ^:public setPaddingBytes ^int [this ^byte/1 paddingBuffer ^int startOff ^int padLen]
+      (Arrays/fill paddingBuffer
+                   startOff
+                   (unchecked-add-int startOff padLen)
+                   (unchecked-byte (bit-and-int padLen 0x007f)))
+      padLen)
+
+    (method ^:public unpad :throws [BadPaddingException IllegalBlockSizeException] ^int [this
+                                                                                         ^byte/1 paddedData
+                                                                                         ^int len]
+      (when (or (< len 1) (not (== (unchecked-remainder-int len blockSize) 0)))
+        (throw (IllegalBlockSizeException.
+                 (java-str "Input length must be multiples of " blockSize))))
+      (let [padValue (aget paddedData (unchecked-subtract-int len 1))]
+        (when (or (< padValue 1) (> padValue blockSize))
+          (throw (BadPaddingException. "Invalid pad value!")))
+        (let [padStartIndex (unchecked-subtract-int len padValue)]
+          (loop [^int i padStartIndex]
+            (if (< i len)
+                (if (not (== (aget paddedData i) padValue))
+                    (throw (BadPaddingException. "Invalid pad bytes!"))
+                    (recur (unchecked-inc-int i)))
+                nil))
+          padValue))))
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^String algorithm)
+
+  (field ^:private ^:final ^String keyAlgorithm)
+
+  (field ^:private ^:final ^long mechanism)
+
+  (field ^:private ^Session session)
+
+  (field ^:private ^P11Key p11Key)
+
+  (field ^:private ^boolean initialized)
+
+  (field ^:private ^boolean encrypt)
+
+  (field ^:private ^:final ^Mode blockMode)
+
+  (field ^:private ^:final ^int blockSize)
+
+  (field ^:private ^Pad paddingType)
+
+  (field ^:private ^Padding paddingObj)
+
+  (field ^:private ^byte/1 padBuffer)
+
+  (field ^:private ^int padBufferLen)
+
+  (field ^:private ^byte/1 iv)
+
+  (field ^:private ^int bytesBuffered)
+
+  (field ^:private ^int fixedKeySize -1)
+
+  (field ^:private ^boolean reqBlockUpdates false)
+
+  (constructor :throws [PKCS11Exception NoSuchAlgorithmException] [this ^Token token
+                                                                   ^String algorithm ^long mechanism]
+    (super.)
+    (set! (.-token this) token)
+    (set! (.-algorithm this) algorithm)
+    (set! (.-mechanism this) mechanism)
+    (let [algoParts (.split algorithm "/")]
+      (if (.startsWith (aget algoParts 0) "AES")
+          (do
+            (set! blockSize 16)
+            (let [index (.indexOf (aget algoParts 0) \_)]
+              (when-not (== index -1)
+                (set! fixedKeySize
+                      (unchecked-divide-int
+                        (Integer/parseInt
+                          (.substring (aget algoParts 0) (unchecked-add-int index 1)))
+                        8)))
+              (set! keyAlgorithm "AES")))
+          (do
+            (set! keyAlgorithm (aget algoParts 0))
+            (if (or (.equals keyAlgorithm "RC4") (.equals keyAlgorithm "ARCFOUR"))
+                (set! blockSize 0)
+                (set! blockSize 8))))
+      (set! blockMode (if (> (alength algoParts) 1) (.parseMode this (aget algoParts 1)) Mode/ECB))
+      (let [^String defPadding (if (== blockSize 0) "NoPadding" "PKCS5Padding")
+            ^String paddingStr (if (> (alength algoParts) 2) (aget algoParts 2) defPadding)]
+        (try
+          (.engineSetPadding this paddingStr)
+          (catch NoSuchPaddingException nspe (throw (ProviderException. nspe)))))))
+
+  (method ^:protected engineSetMode :throws [NoSuchAlgorithmException] ^void [this ^String mode]
+    (throw (NoSuchAlgorithmException. (java-str "Unsupported mode " mode))))
+
+  (method ^:private parseMode :throws [NoSuchAlgorithmException] ^Mode [this ^:mutable ^String mode]
+    (set! mode (.toUpperCase mode Locale/ENGLISH))
+    (let [^:mutable ^Mode result nil]
+      (try
+        (set! result (Mode/valueOf mode))
+        (catch IllegalArgumentException ignored
+          (throw (NoSuchAlgorithmException. (java-str "Unsupported mode " mode)))))
+      (when (and (== blockSize 0) (not (identical? result Mode/ECB)))
+        (throw (NoSuchAlgorithmException.
+                 (java-str result " mode not supported with stream ciphers"))))
+      result))
+
+  (method ^:protected engineSetPadding :throws [NoSuchPaddingException] ^void [this
+                                                                               ^:mutable ^String padding]
+    (set! paddingObj nil)
+    (set! padBuffer nil)
+    (set! padding (.toUpperCase padding Locale/ENGLISH))
+    (cond
+      (.equals padding "NOPADDING")
+        (do
+          (set! paddingType Pad/NONE)
+          (when (identical? blockMode Mode/CTS)
+            (let [^int bufferedBlocks (if (P11Util/isNSS token) 3 2)]
+              (set! padBuffer (new byte/1 (unchecked-multiply-int bufferedBlocks blockSize))))))
+      (.equals padding "PKCS5PADDING")
+        (do
+          (when (or (identical? blockMode Mode/CTR) (identical? blockMode Mode/CTS))
+            (throw (NoSuchPaddingException.
+                     (java-str "PKCS#5 padding not supported with " blockMode " mode"))))
+          (set! paddingType Pad/PKCS5)
+          (when (and (and (not (== mechanism PKCS11Constants/CKM_DES_CBC_PAD))
+                          (not (== mechanism PKCS11Constants/CKM_DES3_CBC_PAD)))
+                     (not (== mechanism PKCS11Constants/CKM_AES_CBC_PAD)))
+            (set! paddingObj (PKCS5Padding. blockSize))
+            (set! padBuffer (new byte/1 blockSize))
+            (set! reqBlockUpdates (P11Util/isNSS token))))
+      :else (throw (NoSuchPaddingException. (java-str "Unsupported padding " padding)))))
+
+  (method ^:protected engineGetBlockSize ^int [this] blockSize)
+
+  (method ^:protected engineGetOutputSize ^int [this ^int inputLen]
+    (.doFinalLength this inputLen))
+
+  (method ^:protected engineGetIV ^byte/1 [this]
+    (when (some? iv) (.clone iv)))
+
+  (method ^:protected engineGetParameters ^AlgorithmParameters [this]
+    (when (some? iv)
+      (let [ivSpec (IvParameterSpec. iv)]
+        (try
+          (let [params (AlgorithmParameters/getInstance keyAlgorithm (P11Util/getSunJceProvider))]
+            (.init params ivSpec)
+            params)
+          (catch GeneralSecurityException e
+            (throw (ProviderException. "Could not encode parameters" e)))))))
+
+  (method ^:protected engineInit :throws [InvalidKeyException] ^void [this ^int opmode ^Key key
+                                                                      ^SecureRandom random]
+    (try
+      (.implInit this opmode key nil random)
+      (catch InvalidAlgorithmParameterException e (throw (InvalidKeyException. "init() failed" e)))))
+
+  (method ^:protected engineInit :throws [InvalidKeyException InvalidAlgorithmParameterException] ^void [this
+                                                                                                         ^int opmode
+                                                                                                         ^Key key
+                                                                                                         ^AlgorithmParameterSpec params
+                                                                                                         ^SecureRandom random]
+    (let [^:mutable ^byte/1 ivValue nil]
+      (if (some? params)
+          (do
+            (when-not (instance? IvParameterSpec params)
+              (throw (InvalidAlgorithmParameterException. "Only IvParameterSpec supported")))
+            (let [ivSpec (cast IvParameterSpec params)] (set! ivValue (.getIV ivSpec))))
+          (set! ivValue nil))
+      (.implInit this opmode key ivValue random)))
+
+  (method ^:protected engineInit :throws [InvalidKeyException InvalidAlgorithmParameterException] ^void [this
+                                                                                                         ^int opmode
+                                                                                                         ^Key key
+                                                                                                         ^AlgorithmParameters params
+                                                                                                         ^SecureRandom random]
+    (let [^:mutable ^byte/1 ivValue nil]
+      (if (some? params)
+          (try
+            (let [ivSpec (cast IvParameterSpec (.getParameterSpec params IvParameterSpec))]
+              (set! ivValue (.getIV ivSpec)))
+            (catch InvalidParameterSpecException e
+              (throw (InvalidAlgorithmParameterException. "Could not decode IV" e))))
+          (set! ivValue nil))
+      (.implInit this opmode key ivValue random)))
+
+  (method ^:private implInit :throws [InvalidKeyException InvalidAlgorithmParameterException] ^void [this
+                                                                                                     ^int opmode
+                                                                                                     ^Key key
+                                                                                                     ^:mutable ^byte/1 iv
+                                                                                                     ^:mutable ^SecureRandom random]
+    (.reset this true)
+    (when (and (not (== fixedKeySize -1))
+               (not (== (if (instance? P11Key key)
+                            (bit-shift-right-int (.length (cast P11Key key)) 3)
+                            (alength (.getEncoded key)))
+                        fixedKeySize)))
+      (throw (InvalidKeyException. "Key size is invalid")))
+    (set! encrypt
+          (switch opmode
+            Cipher/ENCRYPT_MODE true
+            Cipher/DECRYPT_MODE false
+            (Cipher/WRAP_MODE Cipher/UNWRAP_MODE)
+              (throw (UnsupportedOperationException. (java-str "Unsupported mode: " opmode)))
+            (throw (AssertionError. (java-str "Unknown mode: " opmode)))))
+    (cond
+      (identical? blockMode Mode/ECB)
+        (when (some? iv)
+          (if (== blockSize 0)
+              (throw (InvalidAlgorithmParameterException. "IV not used with stream ciphers"))
+              (throw (InvalidAlgorithmParameterException. "IV not used in ECB mode"))))
+      (nil? iv)
+        (do
+          (when-not encrypt
+            (throw (InvalidAlgorithmParameterException.
+                     (java-str "IV must be specified for decryption in " blockMode " mode"))))
+          (when (nil? random) (set! random (JCAUtil/getSecureRandom)))
+          (set! iv (new byte/1 blockSize))
+          (.nextBytes random iv))
+      :else
+        (when-not (== (alength iv) blockSize)
+          (throw (InvalidAlgorithmParameterException. "IV length must match block size"))))
+    (set! (.-iv this) iv)
+    (set! p11Key (P11SecretKeyFactory/convertKey token key keyAlgorithm))
+    (try
+      (.initialize this)
+      (catch PKCS11Exception e (throw (InvalidKeyException. "Could not initialize cipher" e)))))
+
+  (method ^:private reset ^void [this ^boolean doCancel]
+    (when-not (not initialized)
+      (set! initialized false)
+      (try
+        (when (some? session)
+          (when (and doCancel (.-explicitCancel token)) (.cancelOperation this)))
+        (finally
+          (.releaseKeyID p11Key)
+          (set! session (.releaseSession token session))
+          (set! bytesBuffered 0)
+          (set! padBufferLen 0)
+          (when (some? padBuffer) (Arrays/fill padBuffer (unchecked-byte 0)))))))
+
+  (method ^:private cancelOperation ^void [this]
+    (.ensureValid token)
+    (when-not (P11Util/trySessionCancel token
+                                        session
+                                        (if encrypt
+                                            PKCS11Constants/CKF_ENCRYPT
+                                            PKCS11Constants/CKF_DECRYPT))
+      (try
+        (let [bufLen (.doFinalLength this 0)
+              buffer (new byte/1 bufLen)]
+          (if encrypt
+              (.C_EncryptFinal (.-p11 token) (.id session) 0 buffer 0 bufLen)
+              (.C_DecryptFinal (.-p11 token) (.id session) 0 buffer 0 bufLen)))
+        (catch PKCS11Exception e
+          (when-not (.match e PKCS11Exception$RV/CKR_OPERATION_NOT_INITIALIZED)
+            (when encrypt (throw (ProviderException. "Cancel failed" e))))))))
+
+  (method ^:private ensureInitialized :throws [PKCS11Exception] ^void [this]
+    (when-not initialized (.initialize this)))
+
+  (method ^:private initialize :throws [PKCS11Exception] ^void [this]
+    (when (nil? p11Key)
+      (throw (ProviderException. "Operation cannot be performed without calling engineInit first")))
+    (.ensureValid token)
+    (let [p11KeyID (.getKeyID p11Key)]
+      (try
+        (when (nil? session) (set! session (.getOpSession token)))
+        (let [^CK_MECHANISM mechParams (if (identical? blockMode Mode/CTR)
+                                           (CK_MECHANISM. mechanism (CK_AES_CTR_PARAMS. iv))
+                                           (CK_MECHANISM. mechanism iv))]
+          (if encrypt
+              (.C_EncryptInit (.-p11 token) (.id session) mechParams p11KeyID)
+              (.C_DecryptInit (.-p11 token) (.id session) mechParams p11KeyID)))
+        (catch PKCS11Exception e
+          (.releaseKeyID p11Key)
+          (set! session (.releaseSession token session))
+          (throw e)))
+      (set! initialized true)
+      (set! bytesBuffered 0)
+      (set! padBufferLen 0)))
+
+  (method ^:private updateLength ^int [this ^int inLen]
+    (if (<= inLen 0)
+        0
+        (let [^:mutable result (unchecked-add-int inLen bytesBuffered)]
+          (cond
+            (identical? blockMode Mode/CTS)
+              (set! result (unchecked-subtract-int result (.getCTSMustBeBuffered this result)))
+            (and (not (== blockSize 0)) (not (identical? blockMode Mode/CTR)))
+              (set! result
+                    (unchecked-subtract-int result
+                                            (bit-and-int
+                                              result
+                                              (unchecked-subtract-int blockSize 1)))))
+          result)))
+
+  (method ^:private doFinalLength ^int [this ^int inLen]
+    (if (< inLen 0)
+        0
+        (let [^:mutable result (unchecked-add-int inLen bytesBuffered)]
+          (when (and (and (not (== blockSize 0)) encrypt) (not (identical? paddingType Pad/NONE)))
+            (set! result
+                  (unchecked-add-int result
+                                     (unchecked-subtract-int
+                                       blockSize
+                                       (bit-and-int result (unchecked-subtract-int blockSize 1))))))
+          result)))
+
+  (method ^:protected engineUpdate ^byte/1 [this ^byte/1 in ^int inOfs ^int inLen]
+    (try
+      (let [out (new byte/1 (.updateLength this inLen))
+            n (.engineUpdate this in inOfs inLen out 0)]
+        (P11Util/convert out 0 n))
+      (catch ShortBufferException e (throw (ProviderException. e)))))
+
+  (method ^:protected engineUpdate :throws [ShortBufferException] ^int [this ^byte/1 in ^int inOfs
+                                                                        ^int inLen ^byte/1 out
+                                                                        ^int outOfs]
+    (let [outLen (unchecked-subtract-int (alength out) outOfs)]
+      (.implUpdate this in inOfs inLen out outOfs outLen)))
+
+  (method ^:protected engineUpdate :throws [ShortBufferException] ^int [this ^ByteBuffer inBuffer
+                                                                        ^ByteBuffer outBuffer]
+    (.implUpdate this inBuffer outBuffer))
+
+  (method ^:protected engineDoFinal :throws [IllegalBlockSizeException BadPaddingException] ^byte/1 [this
+                                                                                                     ^byte/1 in
+                                                                                                     ^int inOfs
+                                                                                                     ^int inLen]
+    (try
+      (let [out (new byte/1 (.doFinalLength this inLen))
+            n (.engineDoFinal this in inOfs inLen out 0)]
+        (P11Util/convert out 0 n))
+      (catch ShortBufferException e (throw (ProviderException. e)))))
+
+  (method ^:protected engineDoFinal :throws [ShortBufferException
+                                             IllegalBlockSizeException
+                                             BadPaddingException] ^int [this ^byte/1 in ^int inOfs
+                                                                        ^int inLen ^byte/1 out
+                                                                        ^:mutable ^int outOfs]
+    (let [^:mutable ^int n 0]
+      (when (and (not (== inLen 0)) (some? in))
+        (set! n (.engineUpdate this in inOfs inLen out outOfs))
+        (set! outOfs (unchecked-add-int outOfs n)))
+      (set! n
+            (unchecked-add-int n
+                               (.implDoFinal this
+                                             out
+                                             outOfs
+                                             (unchecked-subtract-int (alength out) outOfs))))
+      n))
+
+  (method ^:protected engineDoFinal :throws [ShortBufferException
+                                             IllegalBlockSizeException
+                                             BadPaddingException] ^int [this ^ByteBuffer inBuffer
+                                                                        ^ByteBuffer outBuffer]
+    (let [^:mutable n (.engineUpdate this inBuffer outBuffer)]
+      (set! n (unchecked-add-int n (.implDoFinal this outBuffer)))
+      n))
+
+  (method ^:private implUpdate :throws [ShortBufferException] ^int [this ^byte/1 in
+                                                                    ^:mutable ^int inOfs
+                                                                    ^:mutable ^int inLen ^byte/1 out
+                                                                    ^int outOfs ^int outLen]
+    (when (< outLen (.updateLength this inLen)) (throw (ShortBufferException.)))
+    (try
+      (.ensureInitialized this)
+      (let [^:mutable ^int k 0
+            ^:mutable ^int newPadBufferLen 0]
+        (if (identical? blockMode Mode/CTS)
+            (let [totalInLen (unchecked-add-int padBufferLen inLen)]
+              (set! newPadBufferLen (.getCTSMustBeBuffered this totalInLen))
+              (let [dataForP11Update (unchecked-subtract-int totalInLen newPadBufferLen)]
+                (when (and (> dataForP11Update 0) (> padBufferLen 0))
+                  (let [^:mutable ^int flushFromPadBuffer 0
+                        fillLen (.getBytesToCompleteBlock this padBufferLen)]
+                    (if (>= dataForP11Update (unchecked-add-int padBufferLen fillLen))
+                        (do
+                          (when (> fillLen 0)
+                            (.bufferInputBytes this in inOfs fillLen)
+                            (set! inOfs (unchecked-add-int inOfs fillLen))
+                            (set! inLen (unchecked-subtract-int inLen fillLen)))
+                          (set! flushFromPadBuffer padBufferLen))
+                        (set! flushFromPadBuffer dataForP11Update))
+                    (if encrypt
+                        (set! k
+                              (.C_EncryptUpdate (.-p11 token)
+                                                (.id session)
+                                                0
+                                                padBuffer
+                                                0
+                                                flushFromPadBuffer
+                                                0
+                                                out
+                                                outOfs
+                                                outLen))
+                        (set! k
+                              (.C_DecryptUpdate (.-p11 token)
+                                                (.id session)
+                                                0
+                                                padBuffer
+                                                0
+                                                flushFromPadBuffer
+                                                0
+                                                out
+                                                outOfs
+                                                outLen)))
+                    (set! padBufferLen (unchecked-subtract-int padBufferLen flushFromPadBuffer))
+                    (when (> padBufferLen 0)
+                      (System/arraycopy padBuffer flushFromPadBuffer padBuffer 0 padBufferLen))))
+                (set! newPadBufferLen (unchecked-subtract-int newPadBufferLen padBufferLen))
+                (set! inLen (unchecked-subtract-int inLen newPadBufferLen))))
+            (when (and (some? paddingObj) (or (not encrypt) reqBlockUpdates))
+              (when-not (== padBufferLen 0)
+                (when-not (== padBufferLen (alength padBuffer))
+                  (let [bufCapacity (unchecked-subtract-int (alength padBuffer) padBufferLen)]
+                    (if (> inLen bufCapacity)
+                        (do
+                          (.bufferInputBytes this in inOfs bufCapacity)
+                          (set! inOfs (unchecked-add-int inOfs bufCapacity))
+                          (set! inLen (unchecked-subtract-int inLen bufCapacity)))
+                        (do (.bufferInputBytes this in inOfs inLen) (return 0)))))
+                (if encrypt
+                    (set! k
+                          (.C_EncryptUpdate (.-p11 token)
+                                            (.id session)
+                                            0
+                                            padBuffer
+                                            0
+                                            padBufferLen
+                                            0
+                                            out
+                                            outOfs
+                                            outLen))
+                    (set! k
+                          (.C_DecryptUpdate (.-p11 token)
+                                            (.id session)
+                                            0
+                                            padBuffer
+                                            0
+                                            padBufferLen
+                                            0
+                                            out
+                                            outOfs
+                                            outLen)))
+                (set! padBufferLen 0))
+              (set! newPadBufferLen (bit-and-int inLen (unchecked-subtract-int blockSize 1)))
+              (when (and (not encrypt) (== newPadBufferLen 0))
+                (set! newPadBufferLen (alength padBuffer)))
+              (set! inLen (unchecked-subtract-int inLen newPadBufferLen))))
+        (when (> inLen 0)
+          (if encrypt
+              (set! k
+                    (unchecked-add-int k
+                                       (.C_EncryptUpdate
+                                         (.-p11 token)
+                                         (.id session)
+                                         0
+                                         in
+                                         inOfs
+                                         inLen
+                                         0
+                                         out
+                                         (unchecked-add-int outOfs k)
+                                         (unchecked-subtract-int outLen k))))
+              (set! k
+                    (unchecked-add-int k
+                                       (.C_DecryptUpdate
+                                         (.-p11 token)
+                                         (.id session)
+                                         0
+                                         in
+                                         inOfs
+                                         inLen
+                                         0
+                                         out
+                                         (unchecked-add-int outOfs k)
+                                         (unchecked-subtract-int outLen k))))))
+        (when (and (or (identical? blockMode Mode/CTS) (some? paddingObj)) (> newPadBufferLen 0))
+          (.bufferInputBytes this in (unchecked-add-int inOfs inLen) newPadBufferLen))
+        (set! bytesBuffered (unchecked-add-int bytesBuffered (unchecked-subtract-int inLen k)))
+        k)
+      (catch PKCS11Exception e
+        (when (.match e PKCS11Exception$RV/CKR_BUFFER_TOO_SMALL)
+          (throw (cast ShortBufferException (.initCause (ShortBufferException.) e))))
+        (.reset this true)
+        (throw (ProviderException. "update() failed" e)))))
+
+  (method ^:private implUpdate :throws [ShortBufferException] ^int [this ^ByteBuffer inBuffer
+                                                                    ^ByteBuffer outBuffer]
+    (let [^:mutable inLen (.remaining inBuffer)]
+      (if (<= inLen 0)
+          0
+          (let [outLen (.remaining outBuffer)]
+            (when (< outLen (.updateLength this inLen)) (throw (ShortBufferException.)))
+            (let [origPos (.position inBuffer)]
+              (.acquireSession NIO_ACCESS inBuffer)
+              (try
+                (.acquireSession NIO_ACCESS outBuffer)
+                (try
+                  (.ensureInitialized this)
+                  (let [^:mutable inAddr 0
+                        ^:mutable ^int inOfs 0
+                        ^:mutable ^byte/1 inArray nil]
+                    (if (instance? DirectBuffer inBuffer)
+                        (do
+                          (set! inAddr (.getBufferAddress NIO_ACCESS inBuffer))
+                          (set! inOfs origPos))
+                        (when (.hasArray inBuffer)
+                          (set! inArray (.array inBuffer))
+                          (set! inOfs (unchecked-add-int origPos (.arrayOffset inBuffer)))))
+                    (let [^:mutable outAddr 0
+                          ^:mutable ^int outOfs 0
+                          ^:mutable ^byte/1 outArray nil]
+                      (cond
+                        (instance? DirectBuffer outBuffer)
+                          (do
+                            (set! outAddr (.getBufferAddress NIO_ACCESS outBuffer))
+                            (set! outOfs (.position outBuffer)))
+                        (.hasArray outBuffer)
+                          (do
+                            (set! outArray (.array outBuffer))
+                            (set!
+                              outOfs
+                              (unchecked-add-int (.position outBuffer) (.arrayOffset outBuffer))))
+                        :else (set! outArray (new byte/1 outLen)))
+                      (let [^:mutable ^int k 0
+                            ^:mutable ^int newPadBufferLen 0]
+                        (if (identical? blockMode Mode/CTS)
+                            (let [totalInLen (unchecked-add-int padBufferLen inLen)]
+                              (set! newPadBufferLen (.getCTSMustBeBuffered this totalInLen))
+                              (let [dataForP11Update (unchecked-subtract-int
+                                                       totalInLen
+                                                       newPadBufferLen)]
+                                (when (and (> dataForP11Update 0) (> padBufferLen 0))
+                                  (let [^:mutable ^int flushFromPadBuffer 0
+                                        fillLen (.getBytesToCompleteBlock this padBufferLen)]
+                                    (if (>= dataForP11Update
+                                            (unchecked-add-int padBufferLen fillLen))
+                                        (do
+                                          (when (> fillLen 0)
+                                            (.bufferInputBytes this inBuffer fillLen)
+                                            (set! inOfs (unchecked-add-int inOfs fillLen))
+                                            (set! inLen (unchecked-subtract-int inLen fillLen)))
+                                          (set! flushFromPadBuffer padBufferLen))
+                                        (set! flushFromPadBuffer dataForP11Update))
+                                    (if encrypt
+                                        (set! k
+                                              (.C_EncryptUpdate
+                                                (.-p11 token)
+                                                (.id session)
+                                                0
+                                                padBuffer
+                                                0
+                                                flushFromPadBuffer
+                                                outAddr
+                                                outArray
+                                                outOfs
+                                                outLen))
+                                        (set! k
+                                              (.C_DecryptUpdate
+                                                (.-p11 token)
+                                                (.id session)
+                                                0
+                                                padBuffer
+                                                0
+                                                flushFromPadBuffer
+                                                outAddr
+                                                outArray
+                                                outOfs
+                                                outLen)))
+                                    (set! padBufferLen
+                                          (unchecked-subtract-int padBufferLen flushFromPadBuffer))
+                                    (when (> padBufferLen 0)
+                                      (System/arraycopy
+                                        padBuffer
+                                        flushFromPadBuffer
+                                        padBuffer
+                                        0
+                                        padBufferLen))))
+                                (set! newPadBufferLen
+                                      (unchecked-subtract-int newPadBufferLen padBufferLen))
+                                (set! inLen (unchecked-subtract-int inLen newPadBufferLen))))
+                            (when (and (some? paddingObj) (or (not encrypt) reqBlockUpdates))
+                              (when-not (== padBufferLen 0)
+                                (when-not (== padBufferLen (alength padBuffer))
+                                  (let [bufCapacity (unchecked-subtract-int
+                                                      (alength padBuffer)
+                                                      padBufferLen)]
+                                    (if (> inLen bufCapacity)
+                                        (do
+                                          (.bufferInputBytes this inBuffer bufCapacity)
+                                          (set! inOfs (unchecked-add-int inOfs bufCapacity))
+                                          (set! inLen (unchecked-subtract-int inLen bufCapacity)))
+                                        (do (.bufferInputBytes this inBuffer inLen) (return 0)))))
+                                (if encrypt
+                                    (set! k
+                                          (.C_EncryptUpdate
+                                            (.-p11 token)
+                                            (.id session)
+                                            0
+                                            padBuffer
+                                            0
+                                            padBufferLen
+                                            outAddr
+                                            outArray
+                                            outOfs
+                                            outLen))
+                                    (set! k
+                                          (.C_DecryptUpdate
+                                            (.-p11 token)
+                                            (.id session)
+                                            0
+                                            padBuffer
+                                            0
+                                            padBufferLen
+                                            outAddr
+                                            outArray
+                                            outOfs
+                                            outLen)))
+                                (set! padBufferLen 0))
+                              (set! newPadBufferLen
+                                    (bit-and-int inLen (unchecked-subtract-int blockSize 1)))
+                              (when (and (not encrypt) (== newPadBufferLen 0))
+                                (set! newPadBufferLen (alength padBuffer)))
+                              (set! inLen (unchecked-subtract-int inLen newPadBufferLen))))
+                        (when (> inLen 0)
+                          (if (and (== inAddr 0) (nil? inArray))
+                              (do (set! inArray (new byte/1 inLen)) (.get inBuffer inArray))
+                              (.position inBuffer (unchecked-add-int (.position inBuffer) inLen)))
+                          (if encrypt
+                              (set! k
+                                    (unchecked-add-int
+                                      k
+                                      (.C_EncryptUpdate
+                                        (.-p11 token)
+                                        (.id session)
+                                        inAddr
+                                        inArray
+                                        inOfs
+                                        inLen
+                                        outAddr
+                                        outArray
+                                        (unchecked-add-int outOfs k)
+                                        (unchecked-subtract-int outLen k))))
+                              (set! k
+                                    (unchecked-add-int
+                                      k
+                                      (.C_DecryptUpdate
+                                        (.-p11 token)
+                                        (.id session)
+                                        inAddr
+                                        inArray
+                                        inOfs
+                                        inLen
+                                        outAddr
+                                        outArray
+                                        (unchecked-add-int outOfs k)
+                                        (unchecked-subtract-int outLen k))))))
+                        (when (and (or (identical? blockMode Mode/CTS) (some? paddingObj))
+                                   (> newPadBufferLen 0))
+                          (.bufferInputBytes this inBuffer newPadBufferLen))
+                        (set! bytesBuffered
+                              (unchecked-add-int bytesBuffered (unchecked-subtract-int inLen k)))
+                        (if (and (not (instance? DirectBuffer outBuffer))
+                                 (not (.hasArray outBuffer)))
+                            (.put outBuffer outArray outOfs k)
+                            (.position outBuffer (unchecked-add-int (.position outBuffer) k)))
+                        k)))
+                  (catch PKCS11Exception e
+                    (.position inBuffer origPos)
+                    (when (.match e PKCS11Exception$RV/CKR_BUFFER_TOO_SMALL)
+                      (throw (cast ShortBufferException (.initCause (ShortBufferException.) e))))
+                    (.reset this true)
+                    (throw (ProviderException. "update() failed" e)))
+                  (finally (.releaseSession NIO_ACCESS outBuffer)))
+                (finally (.releaseSession NIO_ACCESS inBuffer))))))))
+
+  (method ^:private implDoFinal :throws [ShortBufferException
+                                         IllegalBlockSizeException
+                                         BadPaddingException] ^int [this ^byte/1 out
+                                                                    ^:mutable ^int outOfs
+                                                                    ^:mutable ^int outLen]
+    (let [requiredOutLen (.doFinalLength this 0)]
+      (when (< outLen requiredOutLen) (throw (ShortBufferException.)))
+      (let [^:mutable doCancel true]
+        (try
+          (.ensureInitialized this)
+          (let [^:mutable ^int k 0]
+            (if encrypt
+                (do
+                  (cond
+                    (some? paddingObj)
+                      (let [^:mutable ^int startOff 0]
+                        (when reqBlockUpdates
+                          (if (== padBufferLen (alength padBuffer))
+                              (set! k
+                                    (.C_EncryptUpdate
+                                      (.-p11 token)
+                                      (.id session)
+                                      0
+                                      padBuffer
+                                      0
+                                      padBufferLen
+                                      0
+                                      out
+                                      outOfs
+                                      outLen))
+                              (set! startOff padBufferLen)))
+                        (let [actualPadLen (.setPaddingBytes
+                                             paddingObj
+                                             padBuffer
+                                             startOff
+                                             (unchecked-subtract-int requiredOutLen bytesBuffered))]
+                          (set! k
+                                (unchecked-add-int
+                                  k
+                                  (.C_EncryptUpdate
+                                    (.-p11 token)
+                                    (.id session)
+                                    0
+                                    padBuffer
+                                    0
+                                    (unchecked-add-int startOff actualPadLen)
+                                    0
+                                    out
+                                    (unchecked-add-int outOfs k)
+                                    (unchecked-subtract-int outLen k))))))
+                    (identical? blockMode Mode/CTS)
+                      (set! k
+                            (.C_EncryptUpdate (.-p11 token)
+                                              (.id session)
+                                              0
+                                              padBuffer
+                                              0
+                                              padBufferLen
+                                              0
+                                              out
+                                              outOfs
+                                              outLen)))
+                  (set! doCancel false)
+                  (set! k
+                        (unchecked-add-int k
+                                           (.C_EncryptFinal
+                                             (.-p11 token)
+                                             (.id session)
+                                             0
+                                             out
+                                             (unchecked-add-int outOfs k)
+                                             (unchecked-subtract-int outLen k))))
+                  (when (identical? blockMode Mode/CTS)
+                    (.convertCTSVariant this nil out (unchecked-add-int outOfs k))))
+                (do
+                  (when (and (== bytesBuffered 0) (== padBufferLen 0)) (return 0))
+                  (if (some? paddingObj)
+                      (do
+                        (when-not (== padBufferLen 0)
+                          (set! k
+                                (.C_DecryptUpdate
+                                  (.-p11 token)
+                                  (.id session)
+                                  0
+                                  padBuffer
+                                  0
+                                  padBufferLen
+                                  0
+                                  padBuffer
+                                  0
+                                  (alength padBuffer))))
+                        (set! doCancel false)
+                        (set! k
+                              (unchecked-add-int
+                                k
+                                (.C_DecryptFinal
+                                  (.-p11 token)
+                                  (.id session)
+                                  0
+                                  padBuffer
+                                  k
+                                  (unchecked-subtract-int (alength padBuffer) k))))
+                        (let [actualPadLen (.unpad paddingObj padBuffer k)]
+                          (set! k (unchecked-subtract-int k actualPadLen))
+                          (System/arraycopy padBuffer 0 out outOfs k)))
+                      (do
+                        (when (identical? blockMode Mode/CTS)
+                          (.convertCTSVariant this nil padBuffer padBufferLen)
+                          (set! k
+                                (.C_DecryptUpdate
+                                  (.-p11 token)
+                                  (.id session)
+                                  0
+                                  padBuffer
+                                  0
+                                  padBufferLen
+                                  0
+                                  out
+                                  outOfs
+                                  outLen))
+                          (set! outOfs (unchecked-add-int outOfs k))
+                          (set! outLen (unchecked-subtract-int outLen k)))
+                        (set! doCancel false)
+                        (set! k
+                              (unchecked-add-int
+                                k
+                                (.C_DecryptFinal (.-p11 token) (.id session) 0 out outOfs outLen)))))))
+            k)
+          (catch PKCS11Exception e
+            (.handleException this e)
+            (throw (ProviderException. "doFinal() failed" e)))
+          (finally (.reset this doCancel))))))
+
+  (method ^:private implDoFinal :throws [ShortBufferException
+                                         IllegalBlockSizeException
+                                         BadPaddingException] ^int [this ^ByteBuffer outBuffer]
+    (let [^:mutable outLen (.remaining outBuffer)
+          requiredOutLen (.doFinalLength this 0)]
+      (when (< outLen requiredOutLen) (throw (ShortBufferException.)))
+      (let [^:mutable doCancel true]
+        (.acquireSession NIO_ACCESS outBuffer)
+        (try
+          (try
+            (.ensureInitialized this)
+            (let [^:mutable outAddr 0
+                  ^:mutable ^byte/1 outArray nil
+                  ^:mutable ^int outOfs 0]
+              (cond
+                (instance? DirectBuffer outBuffer)
+                  (do
+                    (set! outAddr (.getBufferAddress NIO_ACCESS outBuffer))
+                    (set! outOfs (.position outBuffer)))
+                (.hasArray outBuffer)
+                  (do
+                    (set! outArray (.array outBuffer))
+                    (set! outOfs (unchecked-add-int (.position outBuffer) (.arrayOffset outBuffer))))
+                :else (set! outArray (new byte/1 outLen)))
+              (let [^:mutable ^int k 0]
+                (if encrypt
+                    (do
+                      (cond
+                        (some? paddingObj)
+                          (let [^:mutable ^int startOff 0]
+                            (when reqBlockUpdates
+                              (if (== padBufferLen (alength padBuffer))
+                                  (set! k
+                                        (.C_EncryptUpdate
+                                          (.-p11 token)
+                                          (.id session)
+                                          0
+                                          padBuffer
+                                          0
+                                          padBufferLen
+                                          outAddr
+                                          outArray
+                                          outOfs
+                                          outLen))
+                                  (set! startOff padBufferLen)))
+                            (let [actualPadLen (.setPaddingBytes
+                                                 paddingObj
+                                                 padBuffer
+                                                 startOff
+                                                 (unchecked-subtract-int
+                                                   requiredOutLen
+                                                   bytesBuffered))]
+                              (set! k
+                                    (unchecked-add-int
+                                      k
+                                      (.C_EncryptUpdate
+                                        (.-p11 token)
+                                        (.id session)
+                                        0
+                                        padBuffer
+                                        0
+                                        (unchecked-add-int startOff actualPadLen)
+                                        outAddr
+                                        outArray
+                                        (unchecked-add-int outOfs k)
+                                        (unchecked-subtract-int outLen k))))))
+                        (identical? blockMode Mode/CTS)
+                          (set! k
+                                (.C_EncryptUpdate
+                                  (.-p11 token)
+                                  (.id session)
+                                  0
+                                  padBuffer
+                                  0
+                                  padBufferLen
+                                  outAddr
+                                  outArray
+                                  outOfs
+                                  outLen)))
+                      (set! doCancel false)
+                      (set! k
+                            (unchecked-add-int k
+                                               (.C_EncryptFinal
+                                                 (.-p11 token)
+                                                 (.id session)
+                                                 outAddr
+                                                 outArray
+                                                 (unchecked-add-int outOfs k)
+                                                 (unchecked-subtract-int outLen k))))
+                      (when (identical? blockMode Mode/CTS)
+                        (.convertCTSVariant this outBuffer outArray (unchecked-add-int outOfs k))))
+                    (do
+                      (when (and (== bytesBuffered 0) (== padBufferLen 0)) (return 0))
+                      (if (some? paddingObj)
+                          (do
+                            (when-not (== padBufferLen 0)
+                              (set! k
+                                    (.C_DecryptUpdate
+                                      (.-p11 token)
+                                      (.id session)
+                                      0
+                                      padBuffer
+                                      0
+                                      padBufferLen
+                                      0
+                                      padBuffer
+                                      0
+                                      (alength padBuffer)))
+                              (set! padBufferLen 0))
+                            (set! doCancel false)
+                            (set! k
+                                  (unchecked-add-int
+                                    k
+                                    (.C_DecryptFinal
+                                      (.-p11 token)
+                                      (.id session)
+                                      0
+                                      padBuffer
+                                      k
+                                      (unchecked-subtract-int (alength padBuffer) k))))
+                            (let [actualPadLen (.unpad paddingObj padBuffer k)]
+                              (set! k (unchecked-subtract-int k actualPadLen))
+                              (set! outArray padBuffer)
+                              (set! outOfs 0)))
+                          (do
+                            (when (identical? blockMode Mode/CTS)
+                              (.convertCTSVariant this nil padBuffer padBufferLen)
+                              (set! k
+                                    (.C_DecryptUpdate
+                                      (.-p11 token)
+                                      (.id session)
+                                      0
+                                      padBuffer
+                                      0
+                                      padBufferLen
+                                      outAddr
+                                      outArray
+                                      outOfs
+                                      outLen))
+                              (set! outOfs (unchecked-add-int outOfs k))
+                              (set! outLen (unchecked-subtract-int outLen k)))
+                            (set! doCancel false)
+                            (set! k
+                                  (unchecked-add-int
+                                    k
+                                    (.C_DecryptFinal
+                                      (.-p11 token)
+                                      (.id session)
+                                      outAddr
+                                      outArray
+                                      outOfs
+                                      outLen)))))))
+                (if (or (and (not encrypt) (some? paddingObj))
+                        (and (not (instance? DirectBuffer outBuffer)) (not (.hasArray outBuffer))))
+                    (.put outBuffer outArray outOfs k)
+                    (.position outBuffer (unchecked-add-int (.position outBuffer) k)))
+                k))
+            (catch PKCS11Exception e
+              (.handleException this e)
+              (throw (ProviderException. "doFinal() failed" e)))
+            (finally (.reset this doCancel)))
+          (finally (.releaseSession NIO_ACCESS outBuffer))))))
+
+  (method ^:private getBytesToCompleteBlock ^int [this ^int availableBytes]
+    (let [partBlock (bit-and-int availableBytes (unchecked-subtract-int blockSize 1))]
+      (if (== partBlock 0) 0 (unchecked-subtract-int blockSize partBlock))))
+
+  (method ^:private getCTSMustBeBuffered ^int [this ^int availableBytes]
+    (Math/min availableBytes
+              (unchecked-subtract-int (alength padBuffer)
+                                      (.getBytesToCompleteBlock this availableBytes))))
+
+  (method ^:private convertCTSVariant ^void [this ^:mutable ^ByteBuffer ciphertextBuf
+                                             ^byte/1 ciphertextArr ^int ciphertextEnd]
+    (when-not (== padBufferLen blockSize)
+      (java-assert (some? (.-ctsVariant token))
+        "CTS algorithms should not be registered if the CTS variant of the token is unknown")
+      (when-not (identical? (.-ctsVariant token) Token$CTSVariant/CS3)
+        (let [^:mutable pad (unchecked-remainder-int padBufferLen blockSize)]
+          (when-not (and (identical? (.-ctsVariant token) Token$CTSVariant/CS2) (not (== pad 0)))
+            (when (some? ciphertextArr) (set! ciphertextBuf (ByteBuffer/wrap ciphertextArr)))
+            (when (some? ciphertextBuf)
+              (set! pad (if (== pad 0) blockSize pad))
+              (if encrypt
+                  (P11Cipher/swapLastTwoBlocks ciphertextBuf ciphertextEnd pad blockSize)
+                  (P11Cipher/swapLastTwoBlocks ciphertextBuf ciphertextEnd blockSize pad))))))))
+
+  (method ^:private ^:static swapLastTwoBlocks ^void [^ByteBuffer ciphertextBuf ^int ciphertextEnd
+                                                      ^int prevBlockLen ^int lastBlockLen]
+    (let [prevBlockStart (unchecked-subtract-int
+                           (unchecked-subtract-int ciphertextEnd prevBlockLen)
+                           lastBlockLen)
+          prevBlockBackup (new byte/1 prevBlockLen)]
+      (.get ciphertextBuf prevBlockStart prevBlockBackup)
+      (.put ciphertextBuf
+            prevBlockStart
+            ciphertextBuf
+            (unchecked-subtract-int ciphertextEnd lastBlockLen)
+            lastBlockLen)
+      (.put ciphertextBuf (unchecked-subtract-int ciphertextEnd prevBlockLen) prevBlockBackup)))
+
+  (method ^:private handleException :throws [ShortBufferException IllegalBlockSizeException] ^void [this
+                                                                                                    ^PKCS11Exception e]
+    (cond
+      (.match e PKCS11Exception$RV/CKR_BUFFER_TOO_SMALL)
+        (throw (cast ShortBufferException (.initCause (ShortBufferException.) e)))
+      (or (.match e PKCS11Exception$RV/CKR_DATA_LEN_RANGE)
+          (.match e PKCS11Exception$RV/CKR_ENCRYPTED_DATA_LEN_RANGE))
+        (throw (cast IllegalBlockSizeException
+                     (.initCause (IllegalBlockSizeException. (.toString e)) e)))))
+
+  (method ^:protected engineWrap :throws [IllegalBlockSizeException InvalidKeyException] ^byte/1 [this
+                                                                                                  ^Key key]
+    (throw (UnsupportedOperationException. "engineWrap()")))
+
+  (method ^:protected engineUnwrap :throws [InvalidKeyException NoSuchAlgorithmException] ^Key [this
+                                                                                                ^byte/1 wrappedKey
+                                                                                                ^String wrappedKeyAlgorithm
+                                                                                                ^int wrappedKeyType]
+    (throw (UnsupportedOperationException. "engineUnwrap()")))
+
+  (method ^:protected engineGetKeySize :throws [InvalidKeyException] ^int [this ^Key key]
+    (let [n (.length (P11SecretKeyFactory/convertKey token key keyAlgorithm))] n))
+
+  (method ^:private ^:final bufferInputBytes ^void [this ^byte/1 in ^int inOfs ^int len]
+    (System/arraycopy in inOfs padBuffer padBufferLen len)
+    (set! padBufferLen (unchecked-add-int padBufferLen len))
+    (set! bytesBuffered (unchecked-add-int bytesBuffered len)))
+
+  (method ^:private ^:final bufferInputBytes ^void [this ^ByteBuffer inBuffer ^int len]
+    (.get inBuffer padBuffer padBufferLen len)
+    (set! padBufferLen (unchecked-add-int padBufferLen len))
+    (set! bytesBuffered (unchecked-add-int bytesBuffered len))))

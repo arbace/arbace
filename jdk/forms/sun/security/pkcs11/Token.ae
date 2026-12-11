@@ -1,0 +1,305 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/Token.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.io IOException
+                  InvalidObjectException
+                  ObjectInputStream
+                  ObjectStreamException
+                  Serializable)
+        '(java.lang.ref Reference WeakReference)
+        '(java.security ProviderException)
+        '(java.util ArrayList Arrays List Map)
+        '(java.util.concurrent ConcurrentHashMap)
+        '(javax.security.auth.login LoginException)
+        '(sun.security.jca JCAUtil)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE
+                                      CK_MECHANISM_INFO
+                                      CK_TOKEN_INFO
+                                      PKCS11
+                                      PKCS11Constants
+                                      PKCS11Exception
+                                      PKCS11Exception$RV))
+
+(defclass ^:final Token
+  :implements [Serializable]
+
+  (defclass ^:public ^:enum CTSVariant
+    (constants CS1 CS2 CS3))
+
+  (field ^:private ^:static ^:final ^long serialVersionUID 2541527649100571747)
+
+  (field ^:private ^:static ^:final ^long CHECK_INTERVAL 50)
+
+  (field ^:final ^SunPKCS11 provider)
+
+  (field ^:final ^PKCS11 p11)
+
+  (field ^:final ^Config config)
+
+  (field ^:final ^:transient ^CTSVariant ctsVariant)
+
+  (field ^:final ^CK_TOKEN_INFO tokenInfo)
+
+  (field ^:final ^SessionManager sessionManager)
+
+  (field ^:private ^:final ^TemplateManager templateManager)
+
+  (field ^:final ^boolean explicitCancel)
+
+  (field ^:final ^KeyCache secretCache)
+
+  (field ^:final ^KeyCache privateCache)
+
+  (field ^:private ^:volatile ^P11KeyFactory rsaFactory)
+
+  (field ^:private ^:volatile ^P11KeyFactory dsaFactory)
+
+  (field ^:private ^:volatile ^P11KeyFactory dhFactory)
+
+  (field ^:private ^:volatile ^P11KeyFactory ecFactory)
+
+  (field ^:private ^:final ^{:tag (Map Long CK_MECHANISM_INFO)} mechInfoMap)
+
+  (field ^:private ^:volatile ^P11SecureRandom secureRandom)
+
+  (field ^:private ^:volatile ^P11KeyStore keyStore)
+
+  (field ^:private ^:final ^boolean removable)
+
+  (field ^:private ^:volatile ^boolean valid)
+
+  (field ^:private ^long lastPresentCheck)
+
+  (field ^:private ^byte/1 tokenId)
+
+  (field ^:private ^boolean writeProtected)
+
+  (field ^:private ^:volatile ^boolean loggedIn)
+
+  (field ^:private ^long lastLoginCheck)
+
+  (field ^:private ^:static ^:final CHECK_LOCK (Object.))
+
+  (field ^:private ^:static ^:final ^CK_MECHANISM_INFO INVALID_MECH (CK_MECHANISM_INFO. 0 0 0))
+
+  (field ^:private ^Boolean supportsRawSecretKeyImport)
+
+  (constructor :throws [PKCS11Exception] [this ^SunPKCS11 provider]
+    (set! (.-provider this) provider)
+    (set! (.-removable this) (.-removable provider))
+    (set! (.-valid this) true)
+    (set! p11 (.-p11 provider))
+    (set! config (.-config provider))
+    (set! tokenInfo (.C_GetTokenInfo p11 (.-slotID provider)))
+    (set! writeProtected
+          (not (== (bit-and (.-flags tokenInfo) PKCS11Constants/CKF_WRITE_PROTECTED) 0)))
+    (set! ctsVariant (.getCTSVariant this))
+    (let [^:mutable ^SessionManager sessionManager nil]
+      (try
+        (set! sessionManager (SessionManager. this))
+        (let [s (.getOpSession sessionManager)] (.releaseSession sessionManager s))
+        (catch PKCS11Exception e
+          (when writeProtected (throw e))
+          (set! writeProtected true)
+          (set! sessionManager (SessionManager. this))
+          (let [s (.getOpSession sessionManager)] (.releaseSession sessionManager s))))
+      (set! (.-sessionManager this) sessionManager)
+      (set! secretCache (KeyCache.))
+      (set! privateCache (KeyCache.))
+      (set! templateManager (.getTemplateManager config))
+      (set! explicitCancel (.getExplicitCancel config))
+      (set! mechInfoMap (^:diamond ConcurrentHashMap. 10))))
+
+  (method isWriteProtected ^boolean [this] writeProtected)
+
+  (method supportsRawSecretKeyImport ^boolean [this]
+    (when (nil? supportsRawSecretKeyImport)
+      (let [random (JCAUtil/getSecureRandom)
+            encoded (new byte/1 48)]
+        (.nextBytes random encoded)
+        (let [^:mutable attributes (new CK_ATTRIBUTE/1 3)]
+          (aset attributes
+                0
+                (CK_ATTRIBUTE. PKCS11Constants/CKA_CLASS PKCS11Constants/CKO_SECRET_KEY))
+          (aset attributes
+                1
+                (CK_ATTRIBUTE. PKCS11Constants/CKA_KEY_TYPE PKCS11Constants/CKK_GENERIC_SECRET))
+          (aset attributes 2 (CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE encoded))
+          (let [^:mutable ^Session session nil]
+            (try
+              (set! attributes
+                    (.getAttributes this
+                                    TemplateManager/O_IMPORT
+                                    PKCS11Constants/CKO_SECRET_KEY
+                                    PKCS11Constants/CKK_GENERIC_SECRET
+                                    attributes))
+              (set! session (.getObjSession this))
+              (let [keyID (.C_CreateObject p11 (.id session) attributes)]
+                (set! supportsRawSecretKeyImport Boolean/TRUE))
+              (catch PKCS11Exception e (set! supportsRawSecretKeyImport Boolean/FALSE))
+              (finally (.releaseSession this session)))))))
+    supportsRawSecretKeyImport)
+
+  (method isLoggedIn :throws [PKCS11Exception] ^boolean [this ^Session session]
+    (let [^:mutable loggedIn (.-loggedIn this)
+          time (System/currentTimeMillis)]
+      (when (> (unchecked-subtract time lastLoginCheck) CHECK_INTERVAL)
+        (set! loggedIn (.isLoggedInNow this session))
+        (set! lastLoginCheck time))
+      loggedIn))
+
+  (method isLoggedInNow :throws [PKCS11Exception] ^boolean [this ^:mutable ^Session session]
+    (let [allocSession (nil? session)]
+      (try
+        (when allocSession (set! session (.getOpSession this)))
+        (let [info (.C_GetSessionInfo p11 (.id session))
+              loggedIn (or (== (.-state info) PKCS11Constants/CKS_RO_USER_FUNCTIONS)
+                           (== (.-state info) PKCS11Constants/CKS_RW_USER_FUNCTIONS))]
+          (set! (.-loggedIn this) loggedIn)
+          loggedIn)
+        (finally (when allocSession (.releaseSession this session))))))
+
+  (method ensureLoggedIn :throws [PKCS11Exception LoginException] ^void [this ^Session session]
+    (when-not (.isLoggedIn this session) (.login provider nil nil)))
+
+  (method isValid ^boolean [this] (if (not removable) true valid))
+
+  (method ensureValid ^void [this]
+    (when-not (.isValid this) (throw (ProviderException. "Token has been removed"))))
+
+  (method isPresent ^boolean [this ^long sessionID]
+    (cond
+      (not removable) true
+      (not valid) false
+      :else
+        (let [time (System/currentTimeMillis)]
+          (when (>= (unchecked-subtract time lastPresentCheck) CHECK_INTERVAL)
+            (locking CHECK_LOCK
+              (when (>= (unchecked-subtract time lastPresentCheck) CHECK_INTERVAL)
+                (let [^:mutable ok false]
+                  (try
+                    (let [slotInfo (.C_GetSlotInfo (.-p11 provider) (.-slotID provider))]
+                      (when-not (== (bit-and (.-flags slotInfo) PKCS11Constants/CKF_TOKEN_PRESENT)
+                                    0)
+                        (let [sessInfo (.C_GetSessionInfo (.-p11 provider) sessionID)]
+                          (set! ok true))))
+                    (catch PKCS11Exception e))
+                  (set! valid ok)
+                  (set! lastPresentCheck (System/currentTimeMillis))
+                  (when-not ok (.destroy this))))))
+          valid)))
+
+  (method destroy ^void [this]
+    (.clear secretCache)
+    (.clear privateCache)
+    (.clearPools sessionManager)
+    (.uninitToken provider this)
+    (set! valid false))
+
+  (method getObjSession :throws [PKCS11Exception] ^Session [this]
+    (.getObjSession sessionManager))
+
+  (method getOpSession :throws [PKCS11Exception] ^Session [this]
+    (.getOpSession sessionManager))
+
+  (method releaseSession ^Session [this ^Session session]
+    (.releaseSession sessionManager session))
+
+  (method killSession ^Session [this ^Session session]
+    (.killSession sessionManager session))
+
+  (method getAttributes :throws [PKCS11Exception] ^CK_ATTRIBUTE/1 [this ^String op ^long type
+                                                                   ^long alg ^CK_ATTRIBUTE/1 attrs]
+    (let [newAttrs (.getAttributes templateManager op type alg attrs)]
+      (for-each [^CK_ATTRIBUTE attr newAttrs]
+        (when (== (.-type attr) PKCS11Constants/CKA_TOKEN)
+          (when (.getBoolean attr)
+            (try
+              (.ensureLoggedIn this nil)
+              (catch LoginException e (throw (ProviderException. "Login failed" e)))))
+          (break)))
+      newAttrs))
+
+  (method getKeyFactory ^P11KeyFactory [this ^String algorithm]
+    (let [^:mutable ^P11KeyFactory f nil]
+      (cond
+        (.equals algorithm "RSA")
+          (do
+            (set! f rsaFactory)
+            (when (nil? f) (set! f (P11RSAKeyFactory. this algorithm)) (set! rsaFactory f)))
+        (.equals algorithm "DSA")
+          (do
+            (set! f dsaFactory)
+            (when (nil? f) (set! f (P11DSAKeyFactory. this algorithm)) (set! dsaFactory f)))
+        (.equals algorithm "DH")
+          (do
+            (set! f dhFactory)
+            (when (nil? f) (set! f (P11DHKeyFactory. this algorithm)) (set! dhFactory f)))
+        (.equals algorithm "EC")
+          (do
+            (set! f ecFactory)
+            (when (nil? f) (set! f (P11ECKeyFactory. this algorithm)) (set! ecFactory f)))
+        :else (throw (ProviderException. (java-str "Unknown algorithm " algorithm))))
+      f))
+
+  (method getRandom ^P11SecureRandom [this]
+    (when (nil? secureRandom) (set! secureRandom (P11SecureRandom. this)))
+    secureRandom)
+
+  (method getKeyStore ^P11KeyStore [this]
+    (when (nil? keyStore) (set! keyStore (P11KeyStore. this)))
+    keyStore)
+
+  (method getMechanismInfo :throws [PKCS11Exception] ^CK_MECHANISM_INFO [this ^long mechanism]
+    (let [^:mutable result (cast CK_MECHANISM_INFO (.get mechInfoMap mechanism))]
+      (cond
+        (nil? result)
+          (try
+            (set! result (.C_GetMechanismInfo p11 (.-slotID provider) mechanism))
+            (.put mechInfoMap mechanism result)
+            (catch PKCS11Exception e
+              (if (not (.match e PKCS11Exception$RV/CKR_MECHANISM_INVALID))
+                  (throw e)
+                  (.put mechInfoMap mechanism INVALID_MECH))))
+        (identical? result INVALID_MECH) (set! result nil))
+      result))
+
+  (method ^:private getCTSVariant ^CTSVariant [this]
+    (let [ctsVariant (.getCTSVariant config)]
+      (cond (some? ctsVariant) ctsVariant (P11Util/isNSS this) CTSVariant/CS1)))
+
+  (method ^:private ^:synchronized getTokenId ^byte/1 [this]
+    (when (nil? tokenId)
+      (let [random (JCAUtil/getSecureRandom)]
+        (set! tokenId (new byte/1 20))
+        (.nextBytes random tokenId)
+        (.add serializedTokens (^:diamond WeakReference. this))))
+    tokenId)
+
+  (field ^:private ^:static ^:final ^{:tag (List (Reference Token))} serializedTokens
+    (^:diamond ArrayList.))
+
+  (method ^:private writeReplace :throws [ObjectStreamException] [this]
+    (when-not (.isValid this) (throw (InvalidObjectException. "Token has been removed")))
+    (TokenRep. this))
+
+  (method ^:private readObject :throws [IOException ClassNotFoundException] ^void [this
+                                                                                   ^ObjectInputStream stream]
+    (throw (InvalidObjectException. "Tokens are not directly deserializable")))
+
+  (defclass ^:private ^:static TokenRep
+    :implements [Serializable]
+
+    (field ^:private ^:static ^:final ^long serialVersionUID 3503721168218219807)
+
+    (field ^:private ^:final ^byte/1 tokenId)
+
+    (constructor [this ^Token token] (set! tokenId (.getTokenId token)))
+
+    (method ^:private readResolve :throws [ObjectStreamException] [this]
+      (for-each [^{:tag (Reference Token)} tokenRef serializedTokens]
+        (let [token (cast Token (.get tokenRef))]
+          (when (and (some? token) (.isValid token))
+            (when (Arrays/equals (.getTokenId token) tokenId) (return token)))))
+      (throw (InvalidObjectException. "Could not find token")))))

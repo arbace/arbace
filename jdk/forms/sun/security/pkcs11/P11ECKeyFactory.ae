@@ -1,0 +1,244 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11ECKeyFactory.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.io IOException)
+        '(java.security GeneralSecurityException
+                        InvalidKeyException
+                        KeyFactory
+                        PrivateKey
+                        Provider
+                        PublicKey
+                        Security)
+        '(java.security.interfaces ECPrivateKey ECPublicKey)
+        '(java.security.spec ECParameterSpec
+                             ECPoint
+                             ECPrivateKeySpec
+                             ECPublicKeySpec
+                             EllipticCurve
+                             InvalidKeySpecException
+                             KeySpec
+                             PKCS8EncodedKeySpec
+                             X509EncodedKeySpec)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE PKCS11Constants PKCS11Exception)
+        '(sun.security.util DerValue ECUtil))
+
+(defclass ^:final P11ECKeyFactory
+  :extends P11KeyFactory
+
+  (field ^:private ^:static ^Provider sunECprovider)
+
+  (method ^:private ^:static getSunECProvider ^Provider []
+    (when (nil? sunECprovider)
+      (set! sunECprovider (Security/getProvider "SunEC"))
+      (when (nil? sunECprovider) (throw (RuntimeException. "Cannot load SunEC provider"))))
+    sunECprovider)
+
+  (constructor [this ^Token token ^String algorithm]
+    (super. token algorithm))
+
+  (method ^:static getECParameterSpec ^ECParameterSpec [^String name]
+    (ECUtil/getECParameterSpec name))
+
+  (method ^:static getECParameterSpec ^ECParameterSpec [^int keySize]
+    (ECUtil/getECParameterSpec keySize))
+
+  (method ^:static getECParameterSpec ^ECParameterSpec [^ECParameterSpec spec]
+    (ECUtil/getECParameterSpec spec))
+
+  (method ^:static decodeParameters :throws [IOException] ^ECParameterSpec [^byte/1 params]
+    (ECUtil/getECParameterSpec params))
+
+  (method ^:static encodeParameters ^byte/1 [^ECParameterSpec params]
+    (ECUtil/encodeECParameterSpec params))
+
+  (method ^:static decodePoint :throws [IOException] ^ECPoint [^byte/1 encoded ^EllipticCurve curve]
+    (ECUtil/decodePoint encoded curve))
+
+  (method ^:static getEncodedPublicValue :throws [InvalidKeyException] ^byte/1 [^PublicKey key]
+    (if-instance [^ECPublicKey ecKey key]
+      (let [w (.getW ecKey) params (.getParams ecKey)] (ECUtil/encodePoint w (.getCurve params)))
+      (throw (InvalidKeyException.
+               (java-str "Key class not yet supported: " (.getName (.getClass key)))))))
+
+  (method implTranslatePublicKey :throws [InvalidKeyException] ^PublicKey [this
+                                                                           ^:mutable ^PublicKey key]
+    (try
+      (if-instance [^ECPublicKey ecKey key]
+        (.generatePublic this (.getW ecKey) (.getParams ecKey))
+        (if (.equals "X.509" (.getFormat key))
+            (let [encoded (.getEncoded key)]
+              (try
+                (set! key (ECUtil/decodeX509ECPublicKey encoded))
+                (catch InvalidKeySpecException ikse (throw (InvalidKeyException. ikse))))
+              (.implTranslatePublicKey this key))
+            (throw (InvalidKeyException.
+                     "PublicKey must be instance of ECPublicKey or have X.509 encoding"))))
+      (catch PKCS11Exception e (throw (InvalidKeyException. "Could not create EC public key" e)))))
+
+  (method implTranslatePrivateKey :throws [InvalidKeyException] ^PrivateKey [this
+                                                                             ^:mutable ^PrivateKey key]
+    (try
+      (if-instance [^ECPrivateKey ecKey key]
+        (.generatePrivate this (.getS ecKey) (.getParams ecKey))
+        (if (.equals "PKCS#8" (.getFormat key))
+            (let [encoded (.getEncoded key)]
+              (try
+                (set! key (ECUtil/decodePKCS8ECPrivateKey encoded))
+                (catch InvalidKeySpecException ikse (throw (InvalidKeyException. ikse))))
+              (.implTranslatePrivateKey this key))
+            (throw (InvalidKeyException.
+                     "PrivateKey must be instance of ECPrivateKey or have PKCS#8 encoding"))))
+      (catch PKCS11Exception e (throw (InvalidKeyException. "Could not create EC private key" e)))))
+
+  (method ^:protected engineGeneratePublic :throws [InvalidKeySpecException] ^PublicKey [this
+                                                                                         ^KeySpec keySpec]
+    (.ensureValid (.-token this))
+    (when (instance? X509EncodedKeySpec keySpec)
+      (try
+        (let [encoded (.getEncoded (cast X509EncodedKeySpec keySpec))
+              ^PublicKey key (ECUtil/decodeX509ECPublicKey encoded)]
+          (return (.implTranslatePublicKey this key)))
+        (catch InvalidKeyException e
+          (throw (InvalidKeySpecException. "Could not create EC public key" e)))))
+    (when-not (instance? ECPublicKeySpec keySpec)
+      (throw (InvalidKeySpecException.
+               "Only ECPublicKeySpec and X509EncodedKeySpec supported for EC public keys")))
+    (try
+      (let [ec (cast ECPublicKeySpec keySpec)] (.generatePublic this (.getW ec) (.getParams ec)))
+      (catch PKCS11Exception e
+        (throw (InvalidKeySpecException. "Could not create EC public key" e)))))
+
+  (method ^:protected engineGeneratePrivate :throws [InvalidKeySpecException] ^PrivateKey [this
+                                                                                           ^KeySpec keySpec]
+    (.ensureValid (.-token this))
+    (when (instance? PKCS8EncodedKeySpec keySpec)
+      (try
+        (let [encoded (.getEncoded (cast PKCS8EncodedKeySpec keySpec))
+              ^PrivateKey key (ECUtil/decodePKCS8ECPrivateKey encoded)]
+          (return (.implTranslatePrivateKey this key)))
+        (catch GeneralSecurityException e
+          (throw (InvalidKeySpecException. "Could not create EC private key" e)))))
+    (when-not (instance? ECPrivateKeySpec keySpec)
+      (throw (InvalidKeySpecException.
+               "Only ECPrivateKeySpec and PKCS8EncodedKeySpec supported for EC private keys")))
+    (try
+      (let [ec (cast ECPrivateKeySpec keySpec)] (.generatePrivate this (.getS ec) (.getParams ec)))
+      (catch PKCS11Exception e
+        (throw (InvalidKeySpecException. "Could not create EC private key" e)))))
+
+  (method ^:private generatePublic :throws [PKCS11Exception] ^PublicKey [this ^ECPoint point
+                                                                         ^ECParameterSpec params]
+    (let [encodedParams (ECUtil/encodeECParameterSpec params)
+          ^:mutable encodedPoint (ECUtil/encodePoint point (.getCurve params))]
+      (when-not (.getUseEcX963Encoding (.-config (.-token this)))
+        (set! encodedPoint (.toByteArray (DerValue. DerValue/tag_OctetString encodedPoint))))
+      (let [^:mutable attributes (new CK_ATTRIBUTE/1
+                                      [(CK_ATTRIBUTE.
+                                         PKCS11Constants/CKA_CLASS
+                                         PKCS11Constants/CKO_PUBLIC_KEY)
+                                       (CK_ATTRIBUTE.
+                                         PKCS11Constants/CKA_KEY_TYPE
+                                         PKCS11Constants/CKK_EC)
+                                       (CK_ATTRIBUTE. PKCS11Constants/CKA_EC_POINT encodedPoint)
+                                       (CK_ATTRIBUTE. PKCS11Constants/CKA_EC_PARAMS encodedParams)])]
+        (set! attributes
+              (.getAttributes (.-token this)
+                              TemplateManager/O_IMPORT
+                              PKCS11Constants/CKO_PUBLIC_KEY
+                              PKCS11Constants/CKK_EC
+                              attributes))
+        (let [^:mutable ^Session session nil]
+          (try
+            (set! session (.getObjSession (.-token this)))
+            (let [keyID (.C_CreateObject (.-p11 (.-token this)) (.id session) attributes)]
+              (P11Key/publicKey session
+                                keyID
+                                "EC"
+                                (.getFieldSize (.getField (.getCurve params)))
+                                attributes))
+            (finally (.releaseSession (.-token this) session)))))))
+
+  (method ^:private generatePrivate :throws [PKCS11Exception] ^PrivateKey [this ^BigInteger s
+                                                                           ^ECParameterSpec params]
+    (let [encodedParams (ECUtil/encodeECParameterSpec params)
+          ^:mutable attributes (new CK_ATTRIBUTE/1
+                                    [(CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_CLASS
+                                       PKCS11Constants/CKO_PRIVATE_KEY)
+                                     (CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_KEY_TYPE
+                                       PKCS11Constants/CKK_EC)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE s)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_EC_PARAMS encodedParams)])]
+      (set! attributes
+            (.getAttributes (.-token this)
+                            TemplateManager/O_IMPORT
+                            PKCS11Constants/CKO_PRIVATE_KEY
+                            PKCS11Constants/CKK_EC
+                            attributes))
+      (let [^:mutable ^Session session nil]
+        (try
+          (set! session (.getObjSession (.-token this)))
+          (let [keyID (.C_CreateObject (.-p11 (.-token this)) (.id session) attributes)]
+            (P11Key/privateKey session
+                               keyID
+                               "EC"
+                               (.getFieldSize (.getField (.getCurve params)))
+                               attributes))
+          (finally (.releaseSession (.-token this) session))))))
+
+  (method implGetPublicKeySpec :type-params [(T extends KeySpec)] :throws [PKCS11Exception
+                                                                           InvalidKeySpecException] ^T [this
+                                                                                                        ^P11Key key
+                                                                                                        ^{:tag (Class T)} keySpec
+                                                                                                        ^Session/1 session]
+    (if (.isAssignableFrom keySpec ECPublicKeySpec)
+        (do
+          (aset session 0 (.getObjSession (.-token this)))
+          (let [attributes (new CK_ATTRIBUTE/1
+                                [(CK_ATTRIBUTE. PKCS11Constants/CKA_EC_POINT)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_EC_PARAMS)])
+                keyID (.getKeyID key)]
+            (try
+              (.C_GetAttributeValue (.-p11 (.-token this)) (.id (aget session 0)) keyID attributes)
+              (let [params (P11ECKeyFactory/decodeParameters (.getByteArray (aget attributes 1)))
+                    ^ECPoint point (if (not (.getUseEcX963Encoding (.-config (.-token this))))
+                                       (P11ECKeyFactory/decodePoint
+                                         (.getOctetString
+                                           (DerValue. (.getByteArray (aget attributes 0))))
+                                         (.getCurve params))
+                                       (P11ECKeyFactory/decodePoint
+                                         (.getByteArray (aget attributes 0))
+                                         (.getCurve params)))]
+                (cast KeySpec (.cast keySpec (ECPublicKeySpec. point params))))
+              (catch IOException e (throw (InvalidKeySpecException. "Could not parse key" e)))
+              (finally (.releaseKeyID key)))))
+        (throw (InvalidKeySpecException.
+                 "Only ECPublicKeySpec and X509EncodedKeySpec supported for EC public keys"))))
+
+  (method implGetPrivateKeySpec :type-params [(T extends KeySpec)] :throws [PKCS11Exception
+                                                                            InvalidKeySpecException] ^T [this
+                                                                                                         ^P11Key key
+                                                                                                         ^{:tag (Class T)} keySpec
+                                                                                                         ^Session/1 session]
+    (if (.isAssignableFrom keySpec ECPrivateKeySpec)
+        (do
+          (aset session 0 (.getObjSession (.-token this)))
+          (let [attributes (new CK_ATTRIBUTE/1
+                                [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_EC_PARAMS)])
+                keyID (.getKeyID key)]
+            (try
+              (.C_GetAttributeValue (.-p11 (.-token this)) (.id (aget session 0)) keyID attributes)
+              (let [params (P11ECKeyFactory/decodeParameters (.getByteArray (aget attributes 1)))]
+                (cast KeySpec
+                      (.cast keySpec
+                             (ECPrivateKeySpec. (.getBigInteger (aget attributes 0)) params))))
+              (catch IOException e (throw (InvalidKeySpecException. "Could not parse key" e)))
+              (finally (.releaseKeyID key)))))
+        (throw (InvalidKeySpecException.
+                 "Only ECPrivateKeySpec and PKCS8EncodedKeySpec supported for EC private keys"))))
+
+  (method implGetSoftwareFactory :throws [GeneralSecurityException] ^KeyFactory [this]
+    (KeyFactory/getInstance "EC" (P11ECKeyFactory/getSunECProvider))))

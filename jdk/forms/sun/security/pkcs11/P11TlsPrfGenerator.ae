@@ -1,0 +1,118 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11TlsPrfGenerator.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.nio.charset StandardCharsets)
+        '(java.security InvalidAlgorithmParameterException
+                        InvalidKeyException
+                        InvalidParameterException
+                        ProviderException
+                        SecureRandom)
+        '(java.security.spec AlgorithmParameterSpec)
+        '(javax.crypto KeyGeneratorSpi SecretKey)
+        '(javax.crypto.spec SecretKeySpec)
+        '(sun.security.internal.spec TlsPrfParameterSpec)
+        '(sun.security.pkcs11.wrapper CK_MECHANISM
+                                      CK_TLS_MAC_PARAMS
+                                      CK_TLS_PRF_PARAMS
+                                      Functions
+                                      PKCS11Constants
+                                      PKCS11Exception))
+
+(defclass ^:final P11TlsPrfGenerator
+  :extends KeyGeneratorSpi
+
+  (field ^:private ^:static ^:final ^String MSG
+    "TlsPrfGenerator must be initialized using a TlsPrfParameterSpec")
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^String algorithm)
+
+  (field ^:private ^:final ^long mechanism)
+
+  (field ^:private ^TlsPrfParameterSpec spec)
+
+  (field ^:private ^P11Key p11Key)
+
+  (constructor :throws [PKCS11Exception] [this ^Token token ^String algorithm ^long mechanism]
+    (super.)
+    (set! (.-token this) token)
+    (set! (.-algorithm this) algorithm)
+    (set! (.-mechanism this) mechanism))
+
+  (method ^:protected engineInit ^void [this ^SecureRandom random]
+    (throw (InvalidParameterException. MSG)))
+
+  (method ^:protected engineInit :throws [InvalidAlgorithmParameterException] ^void [this
+                                                                                     ^AlgorithmParameterSpec params
+                                                                                     ^SecureRandom random]
+    (when-not (instance? TlsPrfParameterSpec params)
+      (throw (InvalidAlgorithmParameterException. MSG)))
+    (set! (.-spec this) (cast TlsPrfParameterSpec params))
+    (let [^:mutable key (.getSecret spec)]
+      (when (nil? key) (set! key NULL_KEY))
+      (try
+        (set! p11Key (P11SecretKeyFactory/convertKey token key nil))
+        (catch InvalidKeyException e
+          (throw (InvalidAlgorithmParameterException. "init() failed" e))))))
+
+  (field ^:private ^:static ^:final ^SecretKey NULL_KEY
+    (anon SecretKey []
+      (method ^:public getEncoded ^byte/1 [this] (new byte/1 0))
+
+      (method ^:public getFormat ^String [this] "RAW")
+
+      (method ^:public getAlgorithm ^String [this] "Generic")))
+
+  (method ^:protected engineInit ^void [this ^int keysize ^SecureRandom random]
+    (throw (InvalidParameterException. MSG)))
+
+  (method ^:protected engineGenerateKey ^SecretKey [this]
+    (when (nil? spec) (throw (IllegalStateException. "TlsPrfGenerator must be initialized")))
+    (let [seed (.getSeed spec)]
+      (when (== mechanism PKCS11Constants/CKM_TLS_MAC)
+        (let [^SecretKey k nil
+              ^:mutable ^int ulServerOrClient 0]
+          (when (.equals (.getLabel spec) "server finished") (set! ulServerOrClient 1))
+          (when (.equals (.getLabel spec) "client finished") (set! ulServerOrClient 2))
+          (if (not (== ulServerOrClient 0))
+              (let [params (CK_TLS_MAC_PARAMS. (Functions/getHashMechId (.getPRFHashAlg spec))
+                                               (.getOutputLength spec)
+                                               ulServerOrClient)
+                    ^:mutable ^Session session nil
+                    keyID (.getKeyID p11Key)]
+                (try
+                  (set! session (.getOpSession token))
+                  (.C_SignInit (.-p11 token) (.id session) (CK_MECHANISM. mechanism params) keyID)
+                  (.C_SignUpdate (.-p11 token) (.id session) 0 seed 0 (alength seed))
+                  (let [out (.C_SignFinal (.-p11 token) (.id session) (.getOutputLength spec))]
+                    (return (SecretKeySpec. out (.getKeyAlg spec))))
+                  (catch PKCS11Exception e (throw (ProviderException. "Could not calculate PRF" e)))
+                  (finally (.releaseKeyID p11Key) (.releaseSession token session))))
+              (throw
+                (ProviderException.
+                  "Only Finished message authentication code generation supported for TLS 1.2.")))))
+      (let [label (.getBytes (.getLabel spec) StandardCharsets/UTF_8)]
+        (when (== mechanism PKCS11Constants/CKM_NSS_TLS_PRF_GENERAL)
+          (let [^:mutable ^Session session nil
+                keyID (.getKeyID p11Key)]
+            (try
+              (set! session (.getOpSession token))
+              (.C_SignInit (.-p11 token) (.id session) (CK_MECHANISM. mechanism) keyID)
+              (.C_SignUpdate (.-p11 token) (.id session) 0 label 0 (alength label))
+              (.C_SignUpdate (.-p11 token) (.id session) 0 seed 0 (alength seed))
+              (let [out (.C_SignFinal (.-p11 token) (.id session) (.getOutputLength spec))]
+                (return (SecretKeySpec. out (.getKeyAlg spec))))
+              (catch PKCS11Exception e (throw (ProviderException. "Could not calculate PRF" e)))
+              (finally (.releaseKeyID p11Key) (.releaseSession token session)))))
+        (let [out (new byte/1 (.getOutputLength spec))
+              params (CK_TLS_PRF_PARAMS. seed label out)
+              ^:mutable ^Session session nil
+              keyID (.getKeyID p11Key)]
+          (try
+            (set! session (.getOpSession token))
+            (.C_DeriveKey (.-p11 token) (.id session) (CK_MECHANISM. mechanism params) keyID nil)
+            (SecretKeySpec. out (.getKeyAlg spec))
+            (catch PKCS11Exception e (throw (ProviderException. "Could not calculate PRF" e)))
+            (finally (.releaseKeyID p11Key) (.releaseSession token session))))))))

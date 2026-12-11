@@ -1,0 +1,193 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11DHKeyFactory.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.security GeneralSecurityException
+                        InvalidKeyException
+                        KeyFactory
+                        PrivateKey
+                        PublicKey)
+        '(java.security.spec InvalidKeySpecException KeySpec PKCS8EncodedKeySpec X509EncodedKeySpec)
+        '(javax.crypto.interfaces DHPrivateKey DHPublicKey)
+        '(javax.crypto.spec DHPrivateKeySpec DHPublicKeySpec)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE PKCS11Constants PKCS11Exception))
+
+(defclass ^:final P11DHKeyFactory
+  :extends P11KeyFactory
+
+  (constructor [this ^Token token ^String algorithm]
+    (super. token algorithm))
+
+  (method implTranslatePublicKey :throws [InvalidKeyException] ^PublicKey [this
+                                                                           ^:mutable ^PublicKey key]
+    (try
+      (if-instance [^DHPublicKey dhKey key]
+        (let [params (.getParams dhKey)]
+          (.generatePublic this (.getY dhKey) (.getP params) (.getG params)))
+        (if (.equals "X.509" (.getFormat key))
+            (try
+              (let [factory (.implGetSoftwareFactory this)]
+                (set! key (cast PublicKey (.translateKey factory key)))
+                (.implTranslatePublicKey this key))
+              (catch GeneralSecurityException e
+                (throw (InvalidKeyException. "Could not translate key" e))))
+            (throw (InvalidKeyException.
+                     "PublicKey must be instance of DHPublicKey or have X.509 encoding"))))
+      (catch PKCS11Exception e (throw (InvalidKeyException. "Could not create DH public key" e)))))
+
+  (method implTranslatePrivateKey :throws [InvalidKeyException] ^PrivateKey [this
+                                                                             ^:mutable ^PrivateKey key]
+    (try
+      (if-instance [^DHPrivateKey dhKey key]
+        (let [params (.getParams dhKey)]
+          (.generatePrivate this (.getX dhKey) (.getP params) (.getG params)))
+        (if (.equals "PKCS#8" (.getFormat key))
+            (try
+              (let [factory (.implGetSoftwareFactory this)]
+                (set! key (cast PrivateKey (.translateKey factory key)))
+                (.implTranslatePrivateKey this key))
+              (catch GeneralSecurityException e
+                (throw (InvalidKeyException. "Could not translate key" e))))
+            (throw (InvalidKeyException.
+                     "PrivateKey must be instance of DHPrivateKey or have PKCS#8 encoding"))))
+      (catch PKCS11Exception e (throw (InvalidKeyException. "Could not create DH private key" e)))))
+
+  (method ^:protected engineGeneratePublic :throws [InvalidKeySpecException] ^PublicKey [this
+                                                                                         ^KeySpec keySpec]
+    (.ensureValid (.-token this))
+    (when (instance? X509EncodedKeySpec keySpec)
+      (try
+        (let [factory (.implGetSoftwareFactory this)
+              key (.generatePublic factory keySpec)]
+          (return (.implTranslatePublicKey this key)))
+        (catch GeneralSecurityException e
+          (throw (InvalidKeySpecException. "Could not create DH public key" e)))))
+    (when-not (instance? DHPublicKeySpec keySpec)
+      (throw (InvalidKeySpecException.
+               "Only DHPublicKeySpec and X509EncodedKeySpec supported for DH public keys")))
+    (try
+      (let [ds (cast DHPublicKeySpec keySpec)]
+        (.generatePublic this (.getY ds) (.getP ds) (.getG ds)))
+      (catch PKCS11Exception e
+        (throw (InvalidKeySpecException. "Could not create DH public key" e)))))
+
+  (method ^:protected engineGeneratePrivate :throws [InvalidKeySpecException] ^PrivateKey [this
+                                                                                           ^KeySpec keySpec]
+    (.ensureValid (.-token this))
+    (when (instance? PKCS8EncodedKeySpec keySpec)
+      (try
+        (let [factory (.implGetSoftwareFactory this)
+              key (.generatePrivate factory keySpec)]
+          (return (.implTranslatePrivateKey this key)))
+        (catch GeneralSecurityException e
+          (throw (InvalidKeySpecException. "Could not create DH private key" e)))))
+    (when-not (instance? DHPrivateKeySpec keySpec)
+      (throw (InvalidKeySpecException.
+               "Only DHPrivateKeySpec and PKCS8EncodedKeySpec supported for DH private keys")))
+    (try
+      (let [ds (cast DHPrivateKeySpec keySpec)]
+        (.generatePrivate this (.getX ds) (.getP ds) (.getG ds)))
+      (catch PKCS11Exception e
+        (throw (InvalidKeySpecException. "Could not create DH private key" e)))))
+
+  (method ^:private generatePublic :throws [PKCS11Exception] ^PublicKey [this ^BigInteger y
+                                                                         ^BigInteger p ^BigInteger g]
+    (let [^:mutable attributes (new CK_ATTRIBUTE/1
+                                    [(CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_CLASS
+                                       PKCS11Constants/CKO_PUBLIC_KEY)
+                                     (CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_KEY_TYPE
+                                       PKCS11Constants/CKK_DH)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE y)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME p)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE g)])]
+      (set! attributes
+            (.getAttributes (.-token this)
+                            TemplateManager/O_IMPORT
+                            PKCS11Constants/CKO_PUBLIC_KEY
+                            PKCS11Constants/CKK_DH
+                            attributes))
+      (let [^:mutable ^Session session nil]
+        (try
+          (set! session (.getObjSession (.-token this)))
+          (let [keyID (.C_CreateObject (.-p11 (.-token this)) (.id session) attributes)]
+            (P11Key/publicKey session keyID "DH" (.bitLength p) attributes))
+          (finally (.releaseSession (.-token this) session))))))
+
+  (method ^:private generatePrivate :throws [PKCS11Exception] ^PrivateKey [this ^BigInteger x
+                                                                           ^BigInteger p
+                                                                           ^BigInteger g]
+    (let [^:mutable attributes (new CK_ATTRIBUTE/1
+                                    [(CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_CLASS
+                                       PKCS11Constants/CKO_PRIVATE_KEY)
+                                     (CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_KEY_TYPE
+                                       PKCS11Constants/CKK_DH)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE x)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME p)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE g)])]
+      (set! attributes
+            (.getAttributes (.-token this)
+                            TemplateManager/O_IMPORT
+                            PKCS11Constants/CKO_PRIVATE_KEY
+                            PKCS11Constants/CKK_DH
+                            attributes))
+      (let [^:mutable ^Session session nil]
+        (try
+          (set! session (.getObjSession (.-token this)))
+          (let [keyID (.C_CreateObject (.-p11 (.-token this)) (.id session) attributes)]
+            (P11Key/privateKey session keyID "DH" (.bitLength p) attributes))
+          (finally (.releaseSession (.-token this) session))))))
+
+  (method implGetPublicKeySpec :type-params [(T extends KeySpec)] :throws [PKCS11Exception
+                                                                           InvalidKeySpecException] ^T [this
+                                                                                                        ^P11Key key
+                                                                                                        ^{:tag (Class T)} keySpec
+                                                                                                        ^Session/1 session]
+    (if (.isAssignableFrom keySpec DHPublicKeySpec)
+        (do
+          (aset session 0 (.getObjSession (.-token this)))
+          (let [attributes (new CK_ATTRIBUTE/1
+                                [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE)])
+                keyID (.getKeyID key)]
+            (try
+              (.C_GetAttributeValue (.-p11 (.-token this)) (.id (aget session 0)) keyID attributes)
+              (finally (.releaseKeyID key)))
+            (let [^KeySpec spec (DHPublicKeySpec.
+                                  (.getBigInteger (aget attributes 0))
+                                  (.getBigInteger (aget attributes 1))
+                                  (.getBigInteger (aget attributes 2)))]
+              (cast KeySpec (.cast keySpec spec)))))
+        (throw (InvalidKeySpecException.
+                 "Only DHPublicKeySpec and X509EncodedKeySpec supported for DH public keys"))))
+
+  (method implGetPrivateKeySpec :type-params [(T extends KeySpec)] :throws [PKCS11Exception
+                                                                            InvalidKeySpecException] ^T [this
+                                                                                                         ^P11Key key
+                                                                                                         ^{:tag (Class T)} keySpec
+                                                                                                         ^Session/1 session]
+    (if (.isAssignableFrom keySpec DHPrivateKeySpec)
+        (do
+          (aset session 0 (.getObjSession (.-token this)))
+          (let [attributes (new CK_ATTRIBUTE/1
+                                [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE)])
+                keyID (.getKeyID key)]
+            (try
+              (.C_GetAttributeValue (.-p11 (.-token this)) (.id (aget session 0)) keyID attributes)
+              (finally (.releaseKeyID key)))
+            (let [^KeySpec spec (DHPrivateKeySpec.
+                                  (.getBigInteger (aget attributes 0))
+                                  (.getBigInteger (aget attributes 1))
+                                  (.getBigInteger (aget attributes 2)))]
+              (cast KeySpec (.cast keySpec spec)))))
+        (throw (InvalidKeySpecException.
+                 "Only DHPrivateKeySpec and PKCS8EncodedKeySpec supported for DH private keys"))))
+
+  (method implGetSoftwareFactory :throws [GeneralSecurityException] ^KeyFactory [this]
+    (KeyFactory/getInstance "DH" (P11Util/getSunJceProvider))))

@@ -1,0 +1,286 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11KeyGenerator.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.security InvalidAlgorithmParameterException
+                        InvalidParameterException
+                        ProviderException
+                        SecureRandom)
+        '(java.security.spec AlgorithmParameterSpec)
+        '(javax.crypto KeyGeneratorSpi SecretKey)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE
+                                      CK_MECHANISM
+                                      CK_MECHANISM_INFO
+                                      PKCS11Constants
+                                      PKCS11Exception)
+        '(sun.security.util SecurityProviderConstants))
+
+(defclass ^:final P11KeyGenerator
+  :extends KeyGeneratorSpi
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^String algorithm)
+
+  (field ^:private ^long mechanism)
+
+  (field ^:private ^int keySize)
+
+  (field ^:private ^int significantKeySize)
+
+  (field ^:private ^long keyType)
+
+  (field ^:private ^boolean supportBothKeySizes)
+
+  (field ^:private ^:final ^CK_MECHANISM_INFO range)
+
+  (method ^:private ^:static getSupportedRange :throws [ProviderException] ^CK_MECHANISM_INFO [^Token token
+                                                                                               ^long mech]
+    (when-not (or (or (or (== mech PKCS11Constants/CK_UNAVAILABLE_INFORMATION)
+                          (== mech PKCS11Constants/CKM_DES_KEY_GEN))
+                      (== mech PKCS11Constants/CKM_DES2_KEY_GEN))
+                  (== mech PKCS11Constants/CKM_DES3_KEY_GEN))
+      (let [^:mutable ^int lower 40
+            ^:mutable upper Integer/MAX_VALUE]
+        (try
+          (let [info (.getMechanismInfo token mech)]
+            (when (some? info)
+              (let [isBytes (or (and (not (== mech PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+                                     (not (== mech PKCS11Constants/CKM_RC4_KEY_GEN)))
+                                (< (.-iMinKeySize info) 8))]
+                (set! lower
+                      (Math/max lower
+                                (if isBytes
+                                    (^[int int] Math/multiplyExact (.-iMinKeySize info) 8)
+                                    (.-iMinKeySize info))))
+                (when-not (and (== mech PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN)
+                               (<= (.-iMaxKeySize info) 32))
+                  (when-not (== (.-iMaxKeySize info) Integer/MAX_VALUE)
+                    (set! upper
+                          (if isBytes
+                              (^[int int] Math/multiplyExact (.-iMaxKeySize info) 8)
+                              (.-iMaxKeySize info))))))))
+          (catch PKCS11Exception p11e
+            (throw (ProviderException. "Cannot retrieve mechanism info" p11e))))
+        (CK_MECHANISM_INFO. lower upper 0))))
+
+  (method ^:static checkKeySize :throws [InvalidAlgorithmParameterException ProviderException] ^int [^long keyGenMech
+                                                                                                     ^int keySize
+                                                                                                     ^Token token]
+    (let [range (P11KeyGenerator/getSupportedRange token keyGenMech)]
+      (P11KeyGenerator/checkKeySize keyGenMech keySize range)))
+
+  (method ^:private ^:static checkKeySize :throws [InvalidAlgorithmParameterException] ^int [^long keyGenMech
+                                                                                             ^int keySize
+                                                                                             ^CK_MECHANISM_INFO range]
+    (let [^:mutable ^int sigKeySize 0]
+      (switch (unchecked-int keyGenMech)
+        288
+          (do
+            (when (and (not (== keySize 64)) (not (== keySize 56)))
+              (throw (InvalidAlgorithmParameterException.
+                       (java-str "DES key length was " keySize " but must be 56 bits"))))
+            (set! sigKeySize 56))
+        (304 305)
+          (cond
+            (or (== keySize 112) (== keySize 128)) (set! sigKeySize 112)
+            (or (== keySize 168) (== keySize 192)) (set! sigKeySize 168)
+            :else
+              (throw (InvalidAlgorithmParameterException.
+                       (java-str "DESede key length was " keySize " but must be 112, or 168 bits"))))
+        (do
+          (when (and (some? range)
+                     (or (< keySize (.-iMinKeySize range)) (> keySize (.-iMaxKeySize range))))
+            (throw (InvalidAlgorithmParameterException.
+                     (java-str "Key length was "
+                               keySize
+                               " but must be between "
+                               (.-iMinKeySize range)
+                               " and "
+                               (.-iMaxKeySize range)
+                               " bits"))))
+          (when (== keyGenMech PKCS11Constants/CKM_AES_KEY_GEN)
+            (when (and (and (not (== keySize 128)) (not (== keySize 192))) (not (== keySize 256)))
+              (throw
+                (InvalidAlgorithmParameterException.
+                  (java-str "AES key length was " keySize " but must be 128, 192, or 256 bits")))))
+          (set! sigKeySize keySize)))
+      sigKeySize))
+
+  (method ^:private ^:static adjustKeySize ^int [^:mutable ^int ks ^CK_MECHANISM_INFO mi]
+    (when (some? mi)
+      (cond
+        (< ks (.-iMinKeySize mi)) (set! ks (.-iMinKeySize mi))
+        (> ks (.-iMaxKeySize mi)) (set! ks (.-iMaxKeySize mi))))
+    ks)
+
+  (constructor :throws [PKCS11Exception] [this ^Token token ^String algorithm ^long mechanism]
+    (super.)
+    (set! (.-token this) token)
+    (set! (.-algorithm this) algorithm)
+    (set! (.-mechanism this) mechanism)
+    (when (== (.-mechanism this) PKCS11Constants/CKM_DES3_KEY_GEN)
+      (set! supportBothKeySizes
+            (and (.isEnabled (.-config (.-provider token)) PKCS11Constants/CKM_DES2_KEY_GEN)
+                 (some? (.getMechanismInfo token PKCS11Constants/CKM_DES2_KEY_GEN)))))
+    (set! (.-range this) (P11KeyGenerator/getSupportedRange token mechanism))
+    (.setDefault this))
+
+  (method ^:private setDefault ^void [this]
+    (set! significantKeySize -1)
+    (switch (unchecked-int mechanism)
+      288 (do (set! keySize 64) (set! keyType PKCS11Constants/CKK_DES) (set! significantKeySize 56))
+      304
+        (do
+          (set! keySize 128)
+          (set! keyType PKCS11Constants/CKK_DES2)
+          (set! significantKeySize 112))
+      305
+        (do
+          (set! keySize 192)
+          (set! keyType PKCS11Constants/CKK_DES3)
+          (set! significantKeySize 168))
+      4224
+        (do
+          (set! keySize
+                (P11KeyGenerator/adjustKeySize (SecurityProviderConstants/getDefAESKeySize) range))
+          (set! keyType PKCS11Constants/CKK_AES))
+      272
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 128 range))
+          (set! keyType PKCS11Constants/CKK_RC4))
+      4240
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 128 range))
+          (set! keyType PKCS11Constants/CKK_BLOWFISH))
+      4645 (do (set! keySize 256) (set! keyType PKCS11Constants/CKK_CHACHA20))
+      16387
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 160 range))
+          (set! keyType PKCS11Constants/CKK_SHA_1_HMAC))
+      16388
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 224 range))
+          (set! keyType PKCS11Constants/CKK_SHA224_HMAC))
+      16389
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 256 range))
+          (set! keyType PKCS11Constants/CKK_SHA256_HMAC))
+      16390
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 384 range))
+          (set! keyType PKCS11Constants/CKK_SHA384_HMAC))
+      16391
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 512 range))
+          (set! keyType PKCS11Constants/CKK_SHA512_HMAC))
+      16392
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 224 range))
+          (set! keyType PKCS11Constants/CKK_SHA512_224_HMAC))
+      16393
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 256 range))
+          (set! keyType PKCS11Constants/CKK_SHA512_256_HMAC))
+      696
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 224 range))
+          (set! keyType PKCS11Constants/CKK_SHA3_224_HMAC))
+      691
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 256 range))
+          (set! keyType PKCS11Constants/CKK_SHA3_256_HMAC))
+      707
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 384 range))
+          (set! keyType PKCS11Constants/CKK_SHA3_384_HMAC))
+      723
+        (do
+          (set! keySize (P11KeyGenerator/adjustKeySize 512 range))
+          (set! keyType PKCS11Constants/CKK_SHA3_512_HMAC))
+      848
+        (do
+          (if (.startsWith algorithm "Hmac")
+              (let [digest (.substring algorithm 4)]
+                (set!
+                  keySize
+                  (P11KeyGenerator/adjustKeySize
+                    (switch digest
+                      "MD5" 512
+                      "SHA1" 160
+                      ("SHA224" "SHA512/224" "SHA3-224") 224
+                      ("SHA256" "SHA512/256" "SHA3-256") 256
+                      ("SHA384" "SHA3-384") 384
+                      ("SHA512" "SHA3-512") 512
+                      (throw (ProviderException. (java-str "Unsupported algorithm " algorithm))))
+                    range)))
+              (throw (ProviderException. (java-str "Unsupported algorithm " algorithm))))
+          (set! keyType PKCS11Constants/CKK_GENERIC_SECRET))
+      (throw (ProviderException. (java-str "Unknown mechanism " mechanism))))
+    (when (== significantKeySize -1) (set! significantKeySize keySize)))
+
+  (method ^:protected engineInit ^void [this ^SecureRandom random]
+    (.ensureValid token)
+    (.setDefault this))
+
+  (method ^:protected engineInit :throws [InvalidAlgorithmParameterException] ^void [this
+                                                                                     ^AlgorithmParameterSpec params
+                                                                                     ^SecureRandom random]
+    (throw (InvalidAlgorithmParameterException. "AlgorithmParameterSpec not supported")))
+
+  (method ^:protected engineInit ^void [this ^int keySize ^SecureRandom random]
+    (.ensureValid token)
+    (let [^:mutable ^int newSignificantKeySize 0]
+      (try
+        (set! newSignificantKeySize (P11KeyGenerator/checkKeySize mechanism keySize range))
+        (catch InvalidAlgorithmParameterException iape (throw (InvalidParameterException. iape))))
+      (when (or (== mechanism PKCS11Constants/CKM_DES2_KEY_GEN)
+                (== mechanism PKCS11Constants/CKM_DES3_KEY_GEN))
+        (let [newMechanism (if (== newSignificantKeySize 112)
+                               PKCS11Constants/CKM_DES2_KEY_GEN
+                               PKCS11Constants/CKM_DES3_KEY_GEN)]
+          (when-not (== mechanism newMechanism)
+            (if supportBothKeySizes
+                (do
+                  (set! mechanism newMechanism)
+                  (set! keyType
+                        (if (== mechanism PKCS11Constants/CKM_DES2_KEY_GEN)
+                            PKCS11Constants/CKK_DES2
+                            PKCS11Constants/CKK_DES3)))
+                (throw (InvalidParameterException.
+                         (java-str "Only " significantKeySize "-bit DESede is supported")))))))
+      (set! (.-keySize this) keySize)
+      (set! (.-significantKeySize this) newSignificantKeySize)))
+
+  (method ^:protected engineGenerateKey ^SecretKey [this]
+    (let [^:mutable ^Session session nil]
+      (try
+        (set! session (.getObjSession token))
+        (let [^:mutable ^CK_ATTRIBUTE/1 attributes (switch (unchecked-int mechanism)
+                                                     (288 304 305)
+                                                       (new
+                                                         CK_ATTRIBUTE/1
+                                                         [(CK_ATTRIBUTE.
+                                                            PKCS11Constants/CKA_CLASS
+                                                            PKCS11Constants/CKO_SECRET_KEY)])
+                                                     (new
+                                                       CK_ATTRIBUTE/1
+                                                       [(CK_ATTRIBUTE.
+                                                          PKCS11Constants/CKA_CLASS
+                                                          PKCS11Constants/CKO_SECRET_KEY)
+                                                        (CK_ATTRIBUTE.
+                                                          PKCS11Constants/CKA_VALUE_LEN
+                                                          (bit-shift-right-int keySize 3))]))]
+          (set! attributes
+                (.getAttributes token
+                                TemplateManager/O_GENERATE
+                                PKCS11Constants/CKO_SECRET_KEY
+                                keyType
+                                attributes))
+          (let [keyID (.C_GenerateKey (.-p11 token)
+                                      (.id session)
+                                      (CK_MECHANISM. mechanism)
+                                      attributes)]
+            (P11Key/secretKey session keyID algorithm significantKeySize attributes)))
+        (catch PKCS11Exception e (throw (ProviderException. "Could not generate key" e)))
+        (finally (.releaseSession token session))))))

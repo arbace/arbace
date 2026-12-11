@@ -1,0 +1,140 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11Util.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.lang.ref Cleaner)
+        '(java.nio CharBuffer)
+        '(java.nio.charset Charset)
+        '(java.security GeneralSecurityException MessageDigest Provider ProviderException Security)
+        '(sun.security.pkcs11.wrapper PKCS11Exception PKCS11Exception$RV))
+
+(defclass ^:public ^:final P11Util
+  (field ^:public ^:static ^:final ^Cleaner cleaner (Cleaner/create))
+
+  (field ^:private ^:static ^:final LOCK (Object.))
+
+  (field ^:private ^:static ^:volatile ^Provider sun)
+
+  (field ^:private ^:static ^:volatile ^Provider sunRsaSign)
+
+  (field ^:private ^:static ^:volatile ^Provider sunJce)
+
+  (constructor ^:private [this])
+
+  (method ^:static isNSS ^boolean [^Token token]
+    (let [tokenLabel (.-label (.-tokenInfo token))]
+      (if (and (some? tokenLabel) (>= (alength tokenLabel) 3))
+          (and (and (== (aget tokenLabel 0) \N) (== (aget tokenLabel 1) \S))
+               (== (aget tokenLabel 2) \S))
+          false)))
+
+  (method ^:static encodePassword ^char/1 [^char/1 password ^Charset cs ^int nullTermBytes]
+    (let [passwordBytes (.encode cs (CharBuffer/wrap password))
+          encPassword (new char/1 (unchecked-add-int (.remaining passwordBytes) nullTermBytes))
+          ^:mutable ^int i 0]
+      (while (.hasRemaining passwordBytes)
+        (aset encPassword i (unchecked-char (bit-and-int (.get passwordBytes) 0xFF)))
+        (.put passwordBytes i (unchecked-byte 0))
+        (set! i (unchecked-inc-int i)))
+      encPassword))
+
+  (method ^:static getSunProvider ^Provider []
+    (let [^:mutable p sun]
+      (when (nil? p)
+        (locking LOCK
+          (set! p (P11Util/getProvider sun "SUN" "sun.security.provider.Sun"))
+          (set! sun p)))
+      p))
+
+  (method ^:static getSunRsaSignProvider ^Provider []
+    (let [^:mutable p sunRsaSign]
+      (when (nil? p)
+        (locking LOCK
+          (set! p (P11Util/getProvider sunRsaSign "SunRsaSign" "sun.security.rsa.SunRsaSign"))
+          (set! sunRsaSign p)))
+      p))
+
+  (method ^:static getSunJceProvider ^Provider []
+    (let [^:mutable p sunJce]
+      (when (nil? p)
+        (locking LOCK
+          (set! p (P11Util/getProvider sunJce "SunJCE" "com.sun.crypto.provider.SunJCE"))
+          (set! sunJce p)))
+      p))
+
+  (method ^:private ^:static getProvider ^Provider [^:mutable ^Provider p ^String providerName
+                                                    ^String className]
+    (if (some? p)
+        p
+        (do
+          (set! p (Security/getProvider providerName))
+          (when (nil? p)
+            (try
+              (let [^:final ^{:tag (Class ?)} c (Class/forName className)]
+                (set! p (cast Provider (.newInstance c))))
+              (catch Exception e
+                (throw (ProviderException. (java-str "Could not find provider " providerName) e)))))
+          p)))
+
+  (method ^:static convert ^byte/1 [^byte/1 input ^int offset ^int len]
+    (if (and (== offset 0) (== len (alength input)))
+        input
+        (let [t (new byte/1 len)] (System/arraycopy input offset t 0 len) t)))
+
+  (method ^:static subarray ^byte/1 [^byte/1 b ^int ofs ^int len]
+    (let [out (new byte/1 len)] (System/arraycopy b ofs out 0 len) out))
+
+  (method ^:static concat ^byte/1 [^byte/1 b1 ^byte/1 b2]
+    (let [b (new byte/1 (unchecked-add-int (alength b1) (alength b2)))]
+      (System/arraycopy b1 0 b 0 (alength b1))
+      (System/arraycopy b2 0 b (alength b1) (alength b2))
+      b))
+
+  (method ^:static concat ^long/1 [^long/1 b1 ^long/1 b2]
+    (if (== (alength b1) 0)
+        b2
+        (let [b (new long/1 (unchecked-add-int (alength b1) (alength b2)))]
+          (System/arraycopy b1 0 b 0 (alength b1))
+          (System/arraycopy b2 0 b (alength b1) (alength b2))
+          b)))
+
+  (method ^:public ^:static getMagnitude ^byte/1 [^BigInteger bi]
+    (let [^:mutable b (.toByteArray bi)]
+      (when (and (> (alength b) 1) (== (aget b 0) 0))
+        (let [n (unchecked-subtract-int (alength b) 1)
+              newarray (new byte/1 n)]
+          (System/arraycopy b 1 newarray 0 n)
+          (set! b newarray)))
+      b))
+
+  (method ^:static sha1 ^byte/1 [^byte/1 data]
+    (try
+      (let [md (MessageDigest/getInstance "SHA-1")] (.update md data) (.digest md))
+      (catch GeneralSecurityException e (throw (ProviderException. e)))))
+
+  (field ^:private ^:static ^:final ^char/1 hexDigits (.toCharArray "0123456789abcdef"))
+
+  (method ^:static toString ^String [^byte/1 b]
+    (if (nil? b)
+        "(null)"
+        (let [sb (StringBuilder. (unchecked-multiply-int (alength b) 3))]
+          (loop [^int i 0]
+            (when (< i (alength b))
+              (let [k (bit-and-int (aget b i) 0xff)]
+                (when-not (== i 0) (.append sb \:))
+                (.append sb (aget hexDigits (unsigned-bit-shift-right-int k 4)))
+                (.append sb (aget hexDigits (bit-and-int k 0xf)))
+                (recur (unchecked-inc-int i)))))
+          (.toString sb))))
+
+  (method ^:static trySessionCancel :throws [ProviderException] ^boolean [^Token token
+                                                                          ^Session session
+                                                                          ^long flags]
+    (when (== (.-major (.getVersion (.-p11 token))) 3)
+      (try
+        (.C_SessionCancel (.-p11 token) (.id session) flags)
+        (return true)
+        (catch PKCS11Exception e
+          (when-not (.match e PKCS11Exception$RV/CKR_OPERATION_CANCEL_FAILED)
+            (throw (ProviderException. "cancel failed" e))))))
+    false))
