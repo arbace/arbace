@@ -13,10 +13,8 @@ public class SelfWrittenContinueControl {
 
         for (int s = 0; s < seq.length; s++) {
             if (seq[s] instanceof String spilled && before[s] != null && spilled.length() == 1) {
-                int[] spill = spill(before, s);
-                if (spill != null) {
-                    spills.put(Integer.valueOf(s), spill);
-                }
+                spills.put(Integer.valueOf(s), spill(before, s));
+                continue;
             }
 
             if (!(seq[s] instanceof String branch) || before[s] == null) {

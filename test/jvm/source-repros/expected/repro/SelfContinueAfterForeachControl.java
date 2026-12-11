@@ -14,18 +14,14 @@ public class SelfContinueAfterForeachControl {
                 }
 
                 if (k == list.size()) {
-                    for (Object o : list) {
-                        out.add(String.valueOf(o));
-                    }
-                }
-
-                out.add("rest");
-            } else {
-                if (item instanceof String) {
-                    out.add((String)item);
+                    out.add("all");
                     continue;
                 }
 
+                out.add("rest");
+            } else if (item instanceof String s) {
+                out.add(s);
+            } else {
                 return false;
             }
         }

@@ -2,7 +2,7 @@ package repro;
 
 import java.util.List;
 
-// the control of SelfContinueAfterForeach: no continue after the loop, no binding in the else-if
+// the control of SelfContinueAfterForeach: no loop before the continue
 public class SelfContinueAfterForeachControl {
     static boolean scan(List<Object> items, List<String> out) {
         for (int x = 0; x < items.size(); x++) {
@@ -14,14 +14,13 @@ public class SelfContinueAfterForeachControl {
                 }
 
                 if (k == list.size()) {
-                    for (Object o : list) {
-                        out.add(String.valueOf(o));
-                    }
+                    out.add("all");
+                    continue;
                 }
 
                 out.add("rest");
-            } else if (item instanceof String) {
-                out.add((String)item);
+            } else if (item instanceof String s) {
+                out.add(s);
             } else {
                 return false;
             }
