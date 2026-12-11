@@ -14,8 +14,8 @@
 #                                         from a run that holds); --only LIST: the runs of LIST's paths (test/...) alone, judged,
 #                                         not held to the record
 #
-# JS4.2b's directories: test262's test/language but the directories of JS4.3 (statements/try, statements/throw) and JS4.4
-# (eval-code, function-code, global-code, arguments-object, directive-prologue, identifier-resolution, statements/with). Each
+# The directories (JS4.2b's and JS4.4's): test262's test/language but JS4.3's (statements/try, statements/throw), the core
+# built-ins' (below), test/annexB/language and test/built-ins/eval (JS4.4 took in eval-code to statements/with). Each
 # file's runs planned from its metadata (bin/repr-js corpus list's test262.tsv, the includes from its front matter) as §11.7.1 and
 # §11.7.4 say: out of scope (test/js/features.edn) not recorded; module, async, private names, generators, a JS5 or JS6 built-in's
 # feature a :skip row; else its runs (both modes, onlyStrict, noStrict, raw). The work (default .tmp/jsi/check): plan.tsv,
@@ -30,13 +30,15 @@ declare -F jsi_build >/dev/null || . "$root/bin/lib/repr-js/build.bash"
 declare -F arbace_tool >/dev/null || . "$root/bin/lib/tools.bash"
 declare -F limited_cpu >/dev/null || . "$root/bin/lib/limit.bash"
 
-# the directories JS4.2b's record leaves to JS4.3 and JS4.4
-jsi_check_excluded="statements/try statements/throw eval-code function-code global-code arguments-object directive-prologue
-identifier-resolution statements/with"
+# the directories of test/language the record leaves to JS4.3 (JS4.4 took in eval-code, function-code, global-code,
+# arguments-object, directive-prologue, identifier-resolution and statements/with)
+jsi_check_excluded="statements/try statements/throw"
 # the built-ins' directories the record covers beside test/language (JS4.5a: Object, Function, Error and the NativeErrors,
-# AggregateError, %ThrowTypeError%, Boolean, Symbol, Reflect, and Annex B's Object and Function)
+# AggregateError, %ThrowTypeError%, Boolean, Symbol, Reflect, and Annex B's Object and Function; JS4.4: Annex B's language and
+# eval)
 jsi_check_builtins="built-ins/Object built-ins/Function built-ins/Error built-ins/NativeErrors built-ins/AggregateError
-built-ins/ThrowTypeError built-ins/Boolean built-ins/Symbol built-ins/Reflect annexB/built-ins/Object annexB/built-ins/Function"
+built-ins/ThrowTypeError built-ins/Boolean built-ins/Symbol built-ins/Reflect annexB/built-ins/Object annexB/built-ins/Function
+annexB/language built-ins/eval"
 
 # jsi_check_plan T262: the plan, ID<TAB>KIND<TAB>PATH<TAB>MODE<TAB>INCLUDES<TAB>NEG-PHASE<TAB>NEG-TYPE<TAB>REASON (KIND run or
 # skip), sorted by ID
