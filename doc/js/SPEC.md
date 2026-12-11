@@ -1408,6 +1408,32 @@ rows of the eval record moved: 112 to pass, 30 to `:js6` (the matcher), 1 to JS4
 of 42,153, `:js4-later` 1,834, `:js6` 326. Left: the matcher (JS6); Object.prototype.toString's "RegExp" builtinTag (JS4.5a's, which
 makes %Object.prototype.toString% its own).
 
+**As built: JS4.5a** (queue 663, 2026-12-11). JS4.5a completes Object, Function (but its constructor) and Error. %Object% gets
+OrdinaryCreateFromConstructor for a NewTarget other than itself, and every static of §20.1.2: Object.groupBy (`array-grouping`) is
+in the pin's standard features. %Object.prototype%'s methods are the realm's own, Object.prototype.toString the full §20.1.3.6 (the
+"RegExp" tag for [[RegExpMatcher]]), with Annex B's __proto__ accessor and __define/lookup{G,S}etter__ (B.2.2); an object literal's
+`__proto__: v` (B.3.1) was already lower's. Function.prototype.toString returns [[SourceText]]: a function's source range, a
+method's MethodDefinition range (lower's fn.source: an object literal's method from its name, a class element's without `static`),
+and a class's text kept on its constructor (Function.ClassSource, from the class op's "source"). A built-in returns the
+NativeFunction form with its [[InitialName]] (Builtin.initialName, set by CreateBuiltinFunction), and any other callable returns it
+without a name. Function.prototype[@@hasInstance] is OrdinaryHasInstance. AddRestrictedFunctionProperties uses the realm's one
+%ThrowTypeError%, and no function gets an own "caller" or "arguments": the §17.1 extension is not made (test262's feature `caller`,
+the class :caller-extension). %Error% and the six NativeErrors install message and then InstallErrorCause (`error-cause`).
+Error.prototype.toString is §20.5.3.4, and Error.isError (`Error.isError`) tests [[ErrorData]]. AggregateError adds "errors" from
+IteratorToList after the message and the cause. The eval level covers built-ins/Object, Function, Error, NativeErrors,
+AggregateError, ThrowTypeError, Boolean, Symbol and Reflect and annexB's Object and Function beside test/language
+(bin/lib/jsi/check.bash's jsi_check_builtins). jsi selfcheck's objects.txt holds the own verdicts that test262 reaches only through
+$262 or not at all (two realms, NewTarget from another realm, the protocol's order logged through a forwarding Proxy, the tags,
+[[SourceText]]). The pending class :super-base-late is the super reference's base read late by js.super-set, the machine's and
+lower's to fix. Fixed on the way: GetPrototypeFromConstructor's crash on a revoked proxy (now its TypeError), and `super[k]`'s get
+reading the base before ToPropertyKey (`ops_prop`); `check.bash` reads the includes of a test whose lines end in CR. The record
+grows with the built-ins' directories: 50,843 rows, 22,788 pass, 3,448 fail and 24,607 skip, every one in a class (`:js4-later`
+JS4.4 2,847 and JS4.6 94, JS4.5a and JS4.5c none; `:js5` 24,509; `:js6` 583; `:caller-extension` 16, by design; `:super-base-late`
+6, pending), 13 eval controls held, among them propertyHelper's run without its include (`_control/without-property-helper`, the
+strict run of `Object/keys/name.js`). The 11 directories pass 6,743 runs (3,588 before), Object 5,563 of them; annexB's two pass
+none yet ($262, JS4.4). Selfcheck: 5,163 cases (objects.txt 495), 148 controls held. The other built-ins made ahead (Array, String,
+JSON, Number, Math, the global functions, Proxy, RegExp) are not in the eval level's plan yet.
+
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
 recorded as `:skip` rows of JS5 and JS6 (§11.7.4): modules, async, generators' runs, private names, the JS5 built-ins, BigInt's
