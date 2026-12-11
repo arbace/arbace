@@ -60,6 +60,40 @@ public class SwitchExpressionSpillControl {
         }
     }
 
+    static Object open(String cmd, Object proxy) throws Exception {
+        try {
+            return passive(cmd);
+        } catch (IllegalStateException e) {
+            String errmsg = e.getMessage();
+            if (!errmsg.startsWith("PASV") && !errmsg.startsWith("EPSV")) {
+                throw e;
+            }
+        }
+
+        if (proxy != null && proxy.hashCode() == 3) {
+            throw new Exception("Passive mode failed");
+        }
+
+        StringBuilder port = new StringBuilder(cmd);
+
+        try {
+            String addr = port.toString();
+            if (addr.isEmpty()) {
+                addr = "none";
+            }
+
+            port.append(addr);
+        } finally {
+            port.setLength(0);
+        }
+
+        return port;
+    }
+
+    static Object passive(String cmd) {
+        throw new IllegalStateException(cmd);
+    }
+
     public static void main(String[] args) {
         System.out.println(plain(args));
     }

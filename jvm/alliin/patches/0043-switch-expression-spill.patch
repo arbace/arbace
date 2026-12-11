@@ -16,8 +16,9 @@ switch falls through). The decompiler took the case's yield for a statement afte
   before the spill folded into the selector, as SwitchPatternMatchProcessor folds it;
 - IfHelper.flattenScopedElse matches a local's reuse by its slot (not its name; one of the same name whose entry starts at the
   tail's first instruction, after no store, is the same variable: javac's table writes a local assigned in an || condition
-  twice, ArrayPrefixHelpers' compute), and MethodProcessor condenses the sequences it
-  flattened (SequenceHelper.condenseSequences), so a local of the spill's reused slot needs no bare block.
+  twice, ArrayPrefixHelpers' compute), and after a branch flattened for a reuse of the same name alone MethodProcessor
+  condenses the sequences (SequenceHelper.condenseSequences), so a local of the reused slot needs no bare block (a flattening
+  the name's test made is condensed no more than before: FtpClient's openDataConnection keeps its catch's tail after the try);
 The stack's evidence is held to javac's shapes (the nine's java.base, source-repros' SwitchExpressionSpillControl): a switch
 end is a block a case falls into with an operand dropped, never a case's athrow or return nor a block a case's goto reaches
 (ObjectStreamClass.FieldReflector's vals[offsets[i]] = switch ...), and a jump leaves values on the stack only with two or
@@ -416,13 +417,18 @@ guarded pattern switch expression with an operand below it and no try.
          if (ExceptionDeobfuscator.hasObfuscatedExceptions(graph)) {
              DotExporter.toDotFile(graph, mt, "cfgExceptionsPre", true);
              if (!ExceptionDeobfuscator.handleMultipleEntryExceptionRanges(graph)) {
-@@ -446,6 +481,9 @@ public class MethodProcessor implements Runnable {
+@@ -445,7 +480,14 @@ public class MethodProcessor implements Runnable {
+                 pluginContext.runPasses(JavaPassLocation.AFTER_MAIN, pctx);
                  root = pctx.getRoot();
                  debugCurrentlyDecompiling.set(root);
++                IfHelper.FLATTENED_BY_SLOT.set(Boolean.FALSE);
                  if (IfHelper.flattenScopedElse(root)) {
-+                    // the flattened branches beside the statements before them, where the scopes look for a slot's reuse
-+                    // (Arbace's patch 0043, the decompiler route's t06414)
-+                    SequenceHelper.condenseSequences(root);
++                    // the branches flattened for a slot's reuse of the same name beside the statements before them, where the
++                    // scopes look for a slot's reuse (Arbace's patch 0043, the decompiler route's t06414)
++                    if (IfHelper.FLATTENED_BY_SLOT.get()) {
++                        SequenceHelper.condenseSequences(root);
++                    }
++
                      decompileRecord.add("FlattenScopedElse", root);
                  }
  
@@ -496,15 +502,43 @@ guarded pattern switch expression with an operand below it and no try.
      private static boolean scopeEndsBefore(RootStatement root, IfStatement ifSt, Statement tail) {
          StructLocalVariableTableAttribute attr = root.mt.getLocalVariableAttr();
          if (attr == null) {
-@@ -3089,7 +3092,7 @@ public final class IfHelper {
+@@ -3086,19 +3089,33 @@ public final class IfHelper {
+         int condition = head.length();
+         List<StructLocalVariableTableAttribute.LocalVariable> vars = attr.getVariables().collect(Collectors.toList());
+ 
++        boolean bySlot = false;
          for (StructLocalVariableTableAttribute.LocalVariable dead : vars) {
              if (dead.getStart() < condition && dead.getEnd() <= range.start) {
                  for (StructLocalVariableTableAttribute.LocalVariable reuse : vars) {
 -                    if (reuse.getVersion().var == dead.getVersion().var && !reuse.getName().equals(dead.getName()) && reuse.getStart() >= dead.getEnd() && reuse.getStart() >= range.start && reuse.getStart() <= range.end) {
+-                        return true;
 +                    if (reuse.getVersion().var == dead.getVersion().var && reuse != dead && (!reuse.getName().equals(dead.getName()) || reuse.getStart() > range.start) && reuse.getStart() >= dead.getEnd() && reuse.getStart() >= range.start && reuse.getStart() <= range.end) {
-                         return true;
++                        if (!reuse.getName().equals(dead.getName())) {
++                            return true;
++                        }
++
++                        bySlot = true;
                      }
                  }
+             }
+         }
+ 
+-        return false;
++        if (bySlot) {
++            FLATTENED_BY_SLOT.set(Boolean.TRUE);
++        }
++
++        return bySlot;
+     }
+ 
++    // whether flattenScopedElse flattened a branch only for a reuse of the same name (the slot's, patch 0043's case): only then
++    // does MethodProcessor condense the sequences it made (a flattening the name's test made stays as before: FtpClient's
++    // openDataConnection kept its catch's tail after the try)
++    public static final ThreadLocal<Boolean> FLATTENED_BY_SLOT = ThreadLocal.withInitial(() -> Boolean.FALSE);
++
+     public static boolean prettifyIfs(Statement stat) {
+         boolean changed = prettifyIfs(stat, false);
+         clearAbsorbedContinues(stat);
 --- a/decompiler/modules/decompiler/SwitchExpressionHelper.java
 +++ b/decompiler/modules/decompiler/SwitchExpressionHelper.java
 @@ -7,6 +7,7 @@ import decompiler.main.DecompilerContext;
