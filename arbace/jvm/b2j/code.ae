@@ -465,6 +465,34 @@
     :else (let [[ps ret] (t/method-desc desc)]
             (str "'" (java-type ret) " " (java-type (str "L" owner ";")) "." name "(" (str/join ", " (map java-type ps)) ")'"))))
 
+(defn- resolved-static?
+  "Whether the method resolution of owner.name desc selects (JVMS 5.4.3.3: the class and its superclasses, then its
+  superinterfaces) is static: true, false, or nil when b2j cannot tell (an array, a class neither lifted nor the world's, no such
+  method: another check's)."
+  [^String owner ^String name ^String desc]
+  (let [ps (first (t/method-desc desc))
+        ;; [static?] of the first method named name with parameters ps, nil when none (a vector: some skips a false)
+        mstatic (fn [ms] (some #(when (and (= name (.getName ^java.lang.reflect.Method %)) (= ps (params-of %)))
+                                  [(java.lang.reflect.Modifier/isStatic (.getModifiers ^java.lang.reflect.Method %))])
+                               ms))
+        seen (java.util.HashSet.)]
+    (letfn [(in [^String n]
+              (when (and (some? n) (not (str/starts-with? n "[")) (.add seen n))
+                (let [w (world-class n)]
+                  (cond
+                    (= :none w) nil
+                    (class? w) (or (loop [^Class x w]
+                                     (when x (or (mstatic (try (.getDeclaredMethods x) (catch Throwable _ nil))) (recur (.getSuperclass x)))))
+                                   (mstatic (try (.getMethods w) (catch Throwable _ nil))))
+                    :else (let [c (peer n)
+                                {:keys [super interfaces]} (second c)
+                                own (some (fn [[_ m]] (when (and (= name (:name m)) (= desc (:desc m)))
+                                                        [(pos? (bit-and (long (:access m)) 0x0008))]))
+                                          (sym-items c 'methods))]
+                            (or own (in super) (some in interfaces)))))))]
+      ;; in gives [static?] or nil
+      (first (try (in owner) (catch Throwable _ nil))))))
+
 (defn- invoke [sim op [h owner name desc]]
   (let [[params ret] (t/method-desc desc)
         [xs sim] (popn sim (count params))
@@ -482,6 +510,15 @@
                         (update :locals (fn [ls] (mapv #(if (= k %) nk %) ls)))))
                   sim)]
         (link-error sim "NoSuchMethodError" missing ret))
+    (if-let [icce (when (and (not= name "<init>") (not (str/starts-with? owner "[")) (#{'invokestatic 'invokevirtual 'invokeinterface} op))
+                    (let [st (resolved-static? owner name desc)]
+                      (cond (and (= op 'invokestatic) (false? st)) (str "Expected static method '" (java-type (str "L" owner ";")) "." name "'")
+                            (and (not= op 'invokestatic) (true? st)) (str "Expecting non-static method '" (java-type (str "L" owner ";")) "." name "'"))))]
+      ;; JVMS 6.5 invokestatic, invokevirtual, invokeinterface: the resolved method's static-ness against the instruction's, an
+      ;; IncompatibleClassChangeError where it runs (the loader's BytecodeCode, HotSpot's LinkResolver messages); its operands
+      ;; popped, never used
+      (let [sim (if (= op 'invokestatic) sim (second (pop1 sim)))]
+        (link-error sim "IncompatibleClassChangeError" icce ret))
     (case op
       invokestatic (let [[xs sim] (fold sim xs)] (push-result sim (list* (with-tags (member-sym owner name) params) (mapv arg-expr xs params)) ret))
       (invokevirtual invokeinterface)
@@ -550,7 +587,7 @@
           (push-result sim (list* (symbol (str "." (t/member-name name))) (symbol (str (t/class-sym owner)) "super") args) ret)
 
           :else
-          (push-result sim (list* (with-tags (symbol (str "." (t/member-name name))) params) (quote super) args) ret)))))))
+          (push-result sim (list* (with-tags (symbol (str "." (t/member-name name))) params) (quote super) args) ret))))))))
 
 (defn- field-op [sim op [_ owner name desc]]
   (let [k (t/desc-kind desc)]
