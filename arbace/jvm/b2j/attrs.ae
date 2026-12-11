@@ -2,7 +2,8 @@
 ;; as the data jrt decodes for an interpreted class (go/arbace/jrt/annotation.ae's and classdata.ae's format, the one
 ;; arbace.classes.annot writes for the forms' own classes): Signature (S, G), InnerClasses and EnclosingMethod (K, Q), Record's
 ;; components (R, A), Exceptions (E), MethodParameters (W), the RUNTIME-visible annotations of the class, its members and
-;; parameters (T, M, C, F, P) and an annotation type's defaults (D). Taken from the class file itself, so a lifted class
+;; parameters (T, M, C, F, P), an annotation type's defaults (D) and the RUNTIME-visible type annotations (Y, with their pool's
+;; entries N: jrt's TypeAnnotationData). Taken from the class file itself, so a lifted class
 ;; answers reflection as the loader's class of the same file does. A crop's namespace (arbace_crop_paths).
 ;;
 ;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
@@ -57,6 +58,82 @@
 
 (defn- anns [items] (map enc-ann (attr items 'RuntimeVisibleAnnotations)))
 
+;; the RUNTIME-visible type annotations (Y records, with the N records of the constant pool entries they index): the class's,
+;; its methods', constructors' and fields' RuntimeVisibleTypeAnnotations as the class file holds them, re-encoded over a pool of
+;; their own (arbace.classes.annot's type-annotation-lines' format, which jrt's TypeAnnotationData serves jdk26u's
+;; TypeAnnotationParser; a record component's are its field's, as javac propagates them)
+
+(defn- pool-index!
+  "The index of pool entry [tag v] in pool (an atom {:next i :index {} :entries []}), added when new; a :j or :d takes two."
+  [pool tag v]
+  (or (get-in @pool [:index [tag v]])
+      (let [i (:next @pool)]
+        (swap! pool #(-> % (update :entries conj [tag v]) (assoc-in [:index [tag v]] i)
+                         (assoc :next (+ i (if (#{:j :d} tag) 2 1)))))
+        i)))
+
+(defn- u1 [^java.io.ByteArrayOutputStream out v] (.write out (int (bit-and (long v) 0xFF))))
+(defn- u2 [out v] (u1 out (bit-shift-right (long v) 8)) (u1 out v))
+
+(declare ta-ann)
+
+(defn- ta-value [out pool [t a & more :as v]]
+  (u1 out (int (.charAt ^String t 0)))
+  (case t
+    ("Z" "B" "S" "C" "I") (u2 out (pool-index! pool :i (long a)))
+    "J" (u2 out (pool-index! pool :j (long a)))
+    "F" (u2 out (pool-index! pool :f (long (unchecked-int (Long/parseLong a 16)))))
+    "D" (u2 out (pool-index! pool :d (.longValue (BigInteger. ^String a 16))))
+    ("s" "c") (u2 out (pool-index! pool :u a))
+    "e" (do (u2 out (pool-index! pool :u a)) (u2 out (pool-index! pool :u (first more))))
+    "@" (ta-ann out pool a)
+    "[" (let [xs (rest v)] (u2 out (count xs)) (doseq [x xs] (ta-value out pool x)))))
+
+(defn- ta-ann [out pool [d & pairs]]
+  (u2 out (pool-index! pool :u d))
+  (u2 out (count pairs))
+  (doseq [[n v] pairs] (u2 out (pool-index! pool :u n)) (ta-value out pool v)))
+
+(defn- type-anns-hex
+  "The RuntimeVisibleTypeAnnotations info of attribute items (num_annotations, each type_annotation: JVMS 4.7.20) as hex,
+  its constants in pool; nil when there is none (the code's targets, 0x40 up, are a Code attribute's, never here)."
+  [pool items]
+  (let [tas (remove (fn [[tt]] (>= (long tt) 0x40)) (attr items 'RuntimeVisibleTypeAnnotations))]
+    (when (seq tas)
+      (let [out (java.io.ByteArrayOutputStream.)]
+        (u2 out (count tas))
+        (doseq [[tt info path ann] tas]
+          (u1 out tt)
+          (case (int tt)
+            (0x00 0x01 0x16) (u1 out (first info))
+            (0x10 0x17) (u2 out (first info))
+            (0x11 0x12) (do (u1 out (first info)) (u1 out (second info)))
+            (0x13 0x14 0x15) nil)
+          (u1 out (count path))
+          (doseq [[k a] path] (u1 out k) (u1 out a))
+          (ta-ann out pool ann))
+        (apply str (map #(subs (Integer/toHexString (+ 0x100 (bit-and (long %) 0xFF))) 1) (.toByteArray out)))))))
+
+(defn- type-annotation-lines
+  "The Y records of the class (T), its methods (M NAME DESC), constructors (C DESC) and fields (F NAME) whose
+  RuntimeVisibleTypeAnnotations are not empty, after the N records of their pool (from index 1)."
+  [attrs methods fields head]
+  (let [pool (atom {:next 1 :index {} :entries []})
+        ys (doall
+             (concat
+               (when-let [h (type-anns-hex pool attrs)] [(str "Y T " h)])
+               (for [[_ m & items] methods
+                     :when (not= "<clinit>" (:name m))
+                     :let [h (type-anns-hex pool items)]
+                     :when h]
+                 (str "Y " (head m) " " h))
+               (for [[_ f & items] fields
+                     :let [h (type-anns-hex pool items)]
+                     :when h]
+                 (str "Y F " (t/member-name (:name f)) " " h))))]
+    (when (seq ys)
+      (concat (for [[tag v] (:entries @pool)] (str "N " (name tag) " " (if (= :u tag) (annot/enc-string v) v))) ys))))
+
 (defn class-data
   "The data of symbolic class c (arbace.repr.jvm.symbolic/lift's), nil when there is none."
   [[_ {:keys [this access]} [_ & fields] [_ & methods] [_ & attrs]]]
@@ -101,5 +178,6 @@
                 line (concat
                        (when-let [s (first (attr items 'Signature))] [(str "G F " (t/member-name (:name f)) " " s)])
                        (for [a (anns items)] (str "F " (t/member-name (:name f)) " " a)))]
-            line))]
+            line)
+          (try (type-annotation-lines attrs methods fields head) (catch Exception _ nil)))]
     (when (seq lines) (str/join "\n" lines))))
