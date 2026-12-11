@@ -2365,6 +2365,7 @@
    "java/net/spi/URLStreamHandlerProvider" "java/net/spi/InetAddressResolverProvider" "java/lang/module/ModuleReference"])
 
 (def ^:private dyn1211-jrt ["java/util/Date" "java/util/concurrent/ForkJoinTask" "java/lang/reflect/AccessibleObject"
+                            "java/util/concurrent/ForkJoinPool"
                             ;; made non-leaf for it (go/arbace/jrt/locks.ae)
                             "java/util/concurrent/locks/ReentrantLock" "java/util/concurrent/locks/ReentrantReadWriteLock"
                             "java/util/concurrent/locks/ReentrantReadWriteLock$ReadLock"
@@ -2389,7 +2390,7 @@
            (every? listed all) (pr-str (remove listed all)))
     (check "class-supers-1211: the translated ones are classes of jdk/forms, not final, not interfaces, not jrt's"
            (every? ok? dyn1211-translated) (pr-str (remove ok? dyn1211-translated)))
-    (check "class-supers-1211: jrt's hand-written ones have their class interfaces (Date_I, ForkJoinTask_I, AccessibleObject_I, the locks')"
+    (check "class-supers-1211: jrt's hand-written ones have their class interfaces (Date_I, ForkJoinTask_I, AccessibleObject_I, ForkJoinPool_I, the locks')"
            (every? ci? dyn1211-jrt) (pr-str (remove ci? dyn1211-jrt)))
     (check "class-supers-1211: negative controls: jrt's AtomicInteger (no class interface) and a translated class fail the
       class-interface judge; ModuleDescriptor (final) fails the translated judge and is not listed"
@@ -2417,6 +2418,49 @@
            (and (not (ex? fjt "exec" "()Z" 4)) (not (ex? fjt "nosuch" "()V" abs))
                 (not (ex? "java/util/concurrent/atomic/AtomicInteger" "nosuch" "()I" 0x0401)))
            (pr-str [(ex? fjt "exec" "()Z" 4) (ex? fjt "nosuch" "()V" abs) (ex? "java/util/concurrent/atomic/AtomicInteger" "nosuch" "()I" 0x0401)]))))
+
+;; java-dyn-1211 (JB5ForkJoin's Pool2): jrt's ForkJoinPool non-leaf (ForkJoinPool_I). A subclass's proxy (DynSub_ForkJoinPool,
+;; dyncf's super table) calls AbstractExecutorService's implementations m/impl-of names as .Impl_ on its embedded pool: jrt has
+;; submit's (forkjoin.ae), j2g writes invokeAll's, invokeAny's and newTaskFor's (out/fjp-support-forms), each taking the pool's
+;; Java object this; shutdownNow, ExecutorService's alone, has none. Over the model's world functions stubbed, no world.
+(defn- fjp-forms [translated]
+  (with-redefs [m/translated? (fn [n] (contains? translated n))
+                m/hand-written? (fn [n] (= n "java/util/concurrent/ForkJoinPool"))
+                m/go-type (fn [_ d] (if (#{"I" "J" "Z"} d) 'int32 (symbol (last (str/split (str/replace d ";" "") #"/")))))
+                m/class-sym (fn [_ c sfx] (symbol (str (last (str/split c #"/")) sfx)))]
+    (doall (out/fjp-support-forms))))
+
+(defn- go-method-named [forms nme]
+  (some #(when (and (seq? %) (= 'go/method (first %)) (= nme (name (second %)))) %) forms))
+
+(defn test-fjp-twins []
+  (let [all #{"java/util/concurrent/ExecutorService" out/fjp-support-class "java/util/concurrent/AbstractExecutorService"
+              "java/util/concurrent/RunnableFuture"}
+        fs (fjp-forms all)
+        twin? (fn [nme] (when-let [f (go-method-named fs (str "Impl_" nme))]
+                          (let [ps (nth f 2)]
+                            (and (= 't (first ps)) (= 'this (second ps)) (= 'ForkJoinPool_I (:tag (meta (second ps))))))))
+        ia ["InvokeAll_Collection__List" "InvokeAll_Collection_J_TimeUnit__List" "InvokeAny_Collection__O"
+            "InvokeAny_Collection_J_TimeUnit__O"]
+        ntf ["NewTaskFor_Runnable_O__RunnableFuture" "NewTaskFor_Callable__RunnableFuture"]
+        aes (slurp "jdk/forms/java/util/concurrent/AbstractExecutorService.ae")]
+    (check "fjp twins: invokeAll's and invokeAny's Impl_ twins on *ForkJoinPool take this ForkJoinPool_I"
+           (every? twin? ia) (pr-str (remove twin? ia)))
+    (check "fjp twins: the plain methods call their twin with the pool's Java object (jrt's poolObject)"
+           (every? #(let [body (last (go-method-named fs %))
+                          call (second body)]
+                      (and (= 'return (first body)) (= (symbol (str ".Impl_" %)) (first call)) (= 't (second call))
+                           (= '(.poolObject t) (nth call 2))))
+                   ia)
+           (pr-str (go-method-named fs (first ia))))
+    (check "fjp twins: newTaskFor's Impl_ twins, jrt's NewTaskFor_* as a RunnableFuture" (every? twin? ntf) (pr-str (remove twin? ntf)))
+    (check "fjp twins: AbstractExecutorService's forms declare each twinned method (impl-of's :class keys)"
+           (every? #(str/includes? aes (str "^:public " %)) ["invokeAll" "invokeAny"]) "jdk/forms")
+    (check "fjp twins: negative controls: shutdownNow, ExecutorService's alone, has no twin; without AbstractExecutorService
+      translated no newTaskFor twin; without ExecutorService no invokeAll at all"
+           (and (go-method-named fs "ShutdownNow__List") (not (go-method-named fs "Impl_ShutdownNow__List"))
+                (not-any? #(go-method-named (fjp-forms (disj all "java/util/concurrent/AbstractExecutorService")) (str "Impl_" %)) ntf)
+                (not (go-method-named (fjp-forms (disj all "java/util/concurrent/ExecutorService")) "Impl_InvokeAll_Collection__List"))))))
 
 ;; java-last-1130 (LdapLoginModule/CheckConfigs, t07869): (1) JAAS's abstract Configuration is a class-super, so that an
 ;; interpreted subclass's implicit super() finds its protected constructor (the interpreter's "No accessible constructor of
@@ -3970,6 +4014,7 @@
   (test-class-supers-q415)
   (test-class-supers-1211)
   (test-hw-abstract)
+  (test-fjp-twins)
   (test-java-last-1130)
   (test-shared-secrets-q437)
   (test-ffm-1127)

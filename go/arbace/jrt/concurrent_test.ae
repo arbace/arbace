@@ -917,7 +917,7 @@ caller that has no queue.\n"
 scheme), returning null when nothing, panicking when fail.\n"
   (struct Object ^{:tag atomic/Int32} made ^bool nothing ^bool fail))
 (go/method NewThread_ForkJoinPool__ForkJoinWorkerThread ^ForkJoinWorkerThread_I
-  [^{:tag (* testFactory)} f ^{:tag (* ForkJoinPool)} pool]
+  [^{:tag (* testFactory)} f ^ForkJoinPool_I pool]
   (when (.-fail f)
     (panic (IllegalStateException_New_String (Str "no thread"))))
   (when (.-nothing f)
@@ -1030,3 +1030,47 @@ that lock's struct; a null lock is NullPointerException.\n"
   (when (!= (res (fn ^string [] (ReentrantReadWriteLock_WriteLock_New_ReentrantReadWriteLock nil) "x")) "!java.lang.NullPointerException")
     (.Error t "a null lock")))
 
+(go/type subPool "subPool: a ForkJoinPool subclass's struct (java-dyn-1211: JB5ForkJoin's Pool2).\n" (struct ForkJoinPool))
+
+(go/func TestSubclassedPool
+  "TestSubclassedPool: java-dyn-1211's ForkJoinPool_I: getPool outside a pool is a nil interface (null, not a typed nil); a
+struct embedding ForkJoinPool built by Ctor_I is a ForkJoinPool_I whose tasks' getPool is the subclass's object itself (the
+pool keeps its Java object), as is the pool its factory's newThread gets (the four-argument constructor's); AbstractExecutorService's
+submit through its Impl_ submits to the pool.\n"
+  [^{:tag (* testing/T)} t]
+  (when (!= (ForkJoinTask_GetPool__ForkJoinPool) nil)
+    (.Error t "getPool outside a pool: not null"))
+  (let [sp (addr (lit subPool))
+        ^ForkJoinPool_I pi sp]
+    (.Ctor_I (.Self_ForkJoinPool pi) pi 2)
+    (let [^ForkJoinPool_I got nil
+          r (.Invoke_ForkJoinTask__O pi (ForkJoinTask_Adapt_Callable__ForkJoinTask
+                                          (callableOf (fn ^any [] (set! got (ForkJoinTask_GetPool__ForkJoinPool)) (Str "in")))))]
+      (when (or (== got nil) (!= got pi) (!= (.String (StrOfObj r)) "in"))
+        (.Error t "a subclassed pool's task: getPool is not the subclass's object"))
+      (when (or (!= (.GetParallelism__I pi) 2) (not (ForkJoinPool_InstanceOf sp)) (not (.IsInstance (.Info ForkJoinPool_class) sp)))
+        (.Error t "a subclassed pool"))
+      (let [f (.Impl_Submit_Callable__Future (.Self_ForkJoinPool pi) pi (callableOf (fn ^any [] (Str "submitted"))))]
+        (when (!= (.String (StrOfObj (.Get__O f))) "submitted")
+          (.Error t "AbstractExecutorService's submit"))))
+    (.Shutdown__V pi)
+    (when (not (.AwaitTermination_J_TimeUnit__Z pi 5 TimeUnit_SECONDS))
+      (.Error t "termination")))
+  ;; the factory's newThread gets the subclass's object, and its worker's getPool is it
+  (let [sp (addr (lit subPool))
+        ^ForkJoinPool_I pi sp
+        f (addr (lit testFactory))]
+    (.Ctor_I_ForkJoinPool_ForkJoinWorkerThreadFactory_Thread_UncaughtExceptionHandler_Z (.Self_ForkJoinPool pi) pi 1 f nil false)
+    (let [^ForkJoinPool_I got nil
+          ^ForkJoinPool_I wp nil]
+      (.Invoke_ForkJoinTask__O pi (ForkJoinTask_Adapt_Callable__ForkJoinTask
+                                    (callableOf (fn ^any []
+                                                  (set! got (ForkJoinTask_GetPool__ForkJoinPool))
+                                                  (let [(values w ok) (assert ForkJoinWorkerThread_I (Thread_CurrentThread__Thread))]
+                                                    (when ok (set! wp (.GetPool__ForkJoinPool w))))
+                                                  nil))))
+      (when (or (!= got pi) (!= (.GetFactory__ForkJoinPool_ForkJoinWorkerThreadFactory pi) f))
+        (.Error t "a subclassed pool with a factory: getPool"))
+      (when (and (!= wp nil) (!= wp pi))
+        (.Error t "the factory's worker's pool is not the subclass's object")))
+    (.Shutdown__V pi)))
