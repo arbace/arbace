@@ -1459,6 +1459,38 @@ The eval level's controls hold 15, among them with-run-strict: a noStrict file w
 no longer by design as JS4.5a recorded it but :proposed since ab138029f, its ruling the user's (n/a, by design, or the extension
 built; queue 663's report, item 10). The selfcheck: 5,497 cases, 170 controls held.
 
+**As built: JS4.3** (queue 663, 2026-12-11). `js.try`'s finally region starts from an undefined completion value when the try
+statement keeps one (`:keep-completion`). So a finally that completes abruptly gives UpdateEmpty(F, undefined): what the finally
+block gave before its break or continue (§14.15.3). A normal finally restores C's value. Every throw site makes its error through
+`Agent.Throw` in the running realm: a built-in's, its [[Realm]] (§10.3.1); the machine's, the running function's; a class
+constructor called as a function, its own realm (§10.2.1 step 2); a derived constructor's TypeError for a returned value neither an
+object nor undefined, and its this binding's ReferenceError, the caller's realm, because the callee's context is removed first
+(§10.2.2 steps 10-13). The call depth also counts a built-in's [[Call]] and [[Construct]] and each of a Proxy's internal methods
+(rt/depth.go). A recursion through built-ins alone (an array that holds itself, joined) or through a proxy's target or handler then
+ends in the RangeError, made in the caller's realm, not in Go's fatal stack overflow. The eval level takes in
+test/language/statements/try and statements/throw (`jsi_check_excluded` is empty): 416 rows, 388 passing, 28 `:js5`. Every `cptn-*`
+and `completion-values*` file passes or is a JS5 skip. The runtime-negative controls (`_control/positive-as-runtime-negative`,
+`_control/runtime-negative-other-type`) are JS4.2b's and hold. jsi selfcheck's exceptions.txt holds 111 own-verdict cases:
+completion values through scripts and eval, a finally overriding a return, break, continue or throw, nested finally, catch scopes,
+thrown primitives, a catch parameter's destructuring that throws, the machine's and the built-ins' errors in a second realm by their
+prototypes, `instanceof` and `Error.isError`, and the call depth. They use the ops `exDepth` and `exDepthNow` (selfcheckexc.ae) and
+come with 6 negative controls. The record: 53,710 rows, 27,904 passing.
+
+**As built: the ahead built-ins in the eval level** (queue 663, 2026-12-11). `jsi_check_builtins` takes in the directories of the
+built-ins made ahead of their slices: built-ins/Array, ArrayIteratorPrototype, String, StringIteratorPrototype, JSON, Number, Math,
+the global functions and values (parseInt, parseFloat, isNaN, isFinite, encodeURI, encodeURIComponent, decodeURI,
+decodeURIComponent, global, Infinity, NaN, undefined), RegExp, RegExpStringIteratorPrototype and Proxy. built-ins/Iterator is not
+taken in: its helpers are JS5's. They add 15,409 rows: 11,553 passing, `:js4-later` 131 (all JS4.6's `$262`), `:js5` 441, `:js6`
+3,284 (RegExp's matcher and its features above all). Two fixes came from running them: %ArrayIteratorPrototype%.next follows
+§23.1.5.2.1 as it stands at test262's pin, with [[IteratedArrayLike]], [[ArrayLikeNextIndex]] and [[ArrayLikeIterationKind]] and no
+generator. The index is read before LengthOfArrayLike and set to index + 1 before the element's Get, so a next reached again from
+the length's getter reads the same index. An abrupt step leaves the iterator as it is, and the re-entrancy TypeError is gone. And
+Final_Sigma treats a character both cased and case-ignorable (U+0345) as case-ignorable on both sides of the sigma. The record:
+69,119 rows, 39,457 passing, every other row in a class (`:js4-later` 318, all `$262`; `:js5` 25,429; `:js6` 3,892;
+`:caller-extension` 23). jsi check spends 2.2 ms a run on average and about 47 s of wall. The four decodeURI and decodeURIComponent
+A2.5_T1 runs (about 7 s each, about 260,000 iterations of global-variable-heavy code) are half of the new directories' time.
+Selfcheck: 5,617 cases, 186 controls held.
+
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
 recorded as `:skip` rows of JS5 and JS6 (§11.7.4): modules, async, generators' runs, private names, the JS5 built-ins, BigInt's
