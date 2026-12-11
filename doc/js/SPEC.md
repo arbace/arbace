@@ -822,6 +822,8 @@ frame's or the realm's (the global this, undefined).
   expression, through `?:`, `&&`, `||`, `??`, comma and parentheses, and tagged templates; not inside a `try` block with a catch or
   finally, a catch block with a finally, or a `for-of` body (whose iterator is closed after the call would return; ECMA-262 names
   the `for-of` body a tail position: a decision to confirm at JS4.2b against test262's `tco` files, none of which use `for-of`).
+  *Confirmed at JS4.2b* (§11.8's "As built: JS4.2b"); and a derived constructor's `return` is no tail position either (its
+  value and `this` are [[Construct]]'s after it).
 - *As built (JS4.2a)*, beside the above: a catch clause's parameters start in the hole too (`catch ({e = e})` throws); a derived
   constructor's `this` keeps `:tdz` on every read; a `switch`'s case bodies are lowered with their scope's bindings unproved at each
   case; Annex B's copy is `js.annexb-set` in a script's and a sloppy eval's code, `js.var-set` when the function's var scope is a
@@ -902,7 +904,8 @@ keep their steps. A Go panic of `*Throw` exists only across host boundaries that
 JS7), as wai's `*JSThrow` today. An **abort** (a `js.pending` reached, the step limit, an internal fault, the call depth past its limit
 when the RangeError itself cannot be made) is a Go panic of `*Abort` recovered by the driver at the run's top: no `finally` runs, the
 run's outcome is the abort with its reason. The call depth: a counter on the agent, a RangeError past a limit (implementation-defined,
-set at JS4.2b, so a deep recursion is a RangeError and not Go's stack overflow).
+set at JS4.2b, so a deep recursion is a RangeError and not Go's stack overflow). *As built (JS4.2b)*: the depth 4,000 calls, the step
+limit 10,000,000 a run; `js.try`'s catch and finally are built with the register as above.
 
 #### 11.4.3 Calls and proper tail calls
 
@@ -1099,6 +1102,11 @@ them, so lower lowers both (§11.2.3); `test_closure`'s `test_with` (151) and it
   outcome against the expectation: `uncaught Test262Error: ...`, `expected SyntaxError at parse, completed`, `aborted: JS5: generators`)
   or `:skip` (planned and not run, REASON the milestone and the feature: `JS5: async-functions`). Written by `bin/jsi check --record`
   from a run whose every row is in a class.
+  *As built (JS4.2b)*: ID also `own:NAME` (jsi's own run cases, `test/js/jsi/run/NAME.js` with its `.out` written from
+  ECMA-262); a run that reached a built-in not built yet is that slice's whatever its verdict, REASON `SLICE: NAME (not built yet)`;
+  an abort's REASON `JS4.N: WHAT (aborted)`; another failure `expected OUTCOME, OUTCOME`; a REASON at most 100 characters (the
+  whole outcome in the work directory's `out.tsv`); 5.4 MB. The plan is `bin/lib/jsi/check.bash`'s from the list's metadata, the
+  judge `arbace.js.check`'s `eval` verb; a shard under a CPU limit, the runs a stopped shard left retried alone.
 - `test/js/divergences-eval.edn`: the classes, goi's format (`:id`, `:title`, `:kind`, `:why`, `:decided`, `:match` on the REASON):
   `:js5` and `:js6` (kind `:pending`, matching `^JS5: ` and `^JS6: `, the later milestones' rows, run or planned), `:js4-later`
   (kind `:pending`, matching `^JS4\.[0-9]`: a JS4 slice not yet built, **empty at JS4's exit**), and design classes as they are met,
@@ -1109,7 +1117,8 @@ them, so lower lowers both (§11.2.3); `test_closure`'s `test_with` (151) and it
   moved digest lands) and `:non-pass` (every row not `:pass`, `[ID RESULT REASON]`); the run's rows stay in its work directory. About
   7 KB.
 - `test/js/controls-eval.txt`, `test/js/controls-lower.txt`: the negative controls (§11.7.6), wai's format (`ID SUBJECT MODE
-  [OTHER]`, `_control/` lines that must fail, `_check/` lines that must pass).
+  [OTHER]`, `_control/` lines that must fail, `_check/` lines that must pass). `test/js/controls-cases.txt` (JS4.2b): the case-shape
+  check's (`ID OP MODE`, §11.7.5).
 - `test/js/dialect.edn` (the table, §11.2.5), `test/js/inventory.edn` (§11.2.5);
   JS4.1's cases `test/js/jsi/values.txt` and `realm.txt`, their record
   `test/js/check-selfcheck.edn` and controls `test/js/controls-selfcheck.txt` (§11.8, "As built: JS4.1").
@@ -1184,7 +1193,7 @@ unchanged. A failure's reason names the slice that brings what it lacks (a node 
 |---|---|---|---|---:|
 | **JS4.1** values and the realm | rt's values (§11.5.1: `*String` and its three forms, the atoms, `*Symbol`, `*BigInt`'s type), the protocol (§11.5.2), `*Ordinary` with shapes and elements, Array's and String's exotic methods, the realm with its intrinsics' skeleton (%Object.prototype%, %Function.prototype%, %ThrowTypeError%, the global object, the error constructors' shells), the conversions (ToNumber, ToString, Number::toString, StringToNumber, ToPropertyKey, SameValue, IsLooselyEqual) | none of test262 yet (no machine) | `jsi selfcheck values|realm` over `test/js/jsi/values.txt` (cases a line, `ID OP ARGS => EXPECTED`, the expected values ECMA-262's algorithms give, written from the spec: own verdicts) and the realm's checks (two realms' intrinsics distinct, the prototype chains, [[OwnPropertyKeys]]' order), judged by `arbace.js.check`; controls: a case with its expected value changed, a realm check against one intrinsic shared | 2-3 |
 | **JS4.2a** the dialect and the IR compiler | `go/arbace/js/ir` (the structures, the table, the printer), `go/arbace/js/lower` (§11.3 whole: scopes, TDZ, closures, hoisting, Annex B's function in a block, classes but private names, generators and async lowered), `jsi lower`, `jsi dialect`, `arbace.js.dialect`, `test/js/dialect.edn`, `test/js/inventory.edn`, `arbace.js.cases`. *As built (queue 663)*: 111 ops (§11.2.2's as built); lower's seven files (the analysis, then the emitters), `go/arbace/jsi/lower.go` (`lower`, `lower --batch`, `dialect`), `arbace/js/dialect.ae` (`verify`, `inventory`, `controls`), `bin/lib/jsi/lower.bash` (`jsi_lower_main`); the unit cache and `arbace.js.cases` moved to JS4.2b | every file of JS4's scope lowered (21,329, in each mode: 39,996 units, and the harness's and QuickJS's). *As built*: 57,601 units of 30,357 files (JS5's and JS6's too, §11.7.5) with the harness's and QuickJS's, all `:pass` in `test/js/check-lower.edn`; lower's own time 4.7 s for them all (parse and lower, summed), one jsi process 5.5 s wall and 42 MB peak RSS over the whole scope, 326 MB of prints; the check 86 s wall (the stage-0 verifier about 37 s and 1.5 GB a shard of 14,400 units) | §11.7.5's lower level and its controls. *As built*: the 8 controls fail, the 3 checks hold | 4-6 |
-| **JS4.2b** the frame machine | the closure compiler, frames, registers, the node table, calls ([[Call]], [[Construct]], `new`, super calls), proper tail calls, the step and depth limits, the aborts; the plain test262 host (`print`, the harness and includes as scripts, positive and parse-negative judging), `bin/jsi run|check`, the record | `language/` but the directories of JS4.3 and JS4.4: 9,356 files (classes 2,108 among them: `statements/class` 1,104, `expressions/class` 899, `super` 92, `new.target` 13), each passing or `:js4-later` | the record's first write; controls: parse-negative as positive, the shared realm | 3-5 |
+| **JS4.2b** the frame machine | the closure compiler, frames, registers, the node table, calls ([[Call]], [[Construct]], `new`, super calls), proper tail calls, the step and depth limits, the aborts; the plain test262 host (`print`, the harness and includes as scripts, positive and parse-negative judging), `bin/jsi run|check`, the record | `language/` but the directories of JS4.3 and JS4.4: 9,356 files (classes 2,108 among them: `statements/class` 1,104, `expressions/class` 899, `super` 92, `new.target` 13), each passing or `:js4-later`. *As built*: 22,106 files planned (9,315 run, in 17,661 runs; 24,481 `:skip` rows of JS5's and JS6's features) and 11 own run cases: 15,550 pass, every other row in a class (`:js4-later` 1,976); 0.49 ms a run | the record's first write; controls: parse-negative as positive, the shared realm. *As built*: `test/js/controls-eval.txt`'s 7 controls fail and 4 checks hold; the case-shape check's 8 controls fail and 1 check holds | 3-5 |
 | **JS4.3** exceptions | `js.try`'s catch and finally, `js.throw`, every throw site of the machine and rt as a realm's error object, the call depth's RangeError, completion values (`js.completion`), the runtime-negative judge | `language/statements/{try,throw}` (201) and every file whose `assert.throws` or `try` waited (4,941 use them); the completion values' 94 `cptn-*` files | controls: a positive run against a runtime negative's metadata, a runtime negative with another `type` | 2-3 |
 | **JS4.4** strict and sloppy | records (`js.scope-record`, `js.with`, `@@unscopables`), direct and indirect eval, EvalDeclarationInstantiation, `Function`'s CreateDynamicFunction (189 files spell a call of `Function(`, a grep), OrdinaryCallBindThis' coercion, the mapped arguments object, Annex B's runtime semantics (function in a block, B.3.2.1-B.3.2.3), strict mode's runtime errors (assignment to an unresolvable or read-only binding, `delete` of a non-configurable property, `caller` and `callee`'s poison) | `language/{eval-code 293, function-code 217, global-code 38, arguments-object 128, directive-prologue 62, identifier-resolution 14}`, `statements/with` 176, `annexB/language` 841, `built-ins/eval` 9: 1,778; QuickJS's `test_closure` | control: a `noStrict` file with `with` run strict | 3-4 |
 | **JS4.5a** core built-ins: objects and functions | Object, Function (but its constructor, JS4.4's), Reflect, Symbol, Boolean, Error, NativeErrors, AggregateError, %ThrowTypeError%; Annex B's `__proto__` and the legacy accessors | 4,323 (+7 of `annexB/built-ins`) | the record; control: propertyHelper's run without its include | 3-5 |
@@ -1319,6 +1328,55 @@ the UCD files (no engine), its ops in `go/arbace/jsi/selfcheckstring.ae` (`S`, `
 ordering and Hangul, GetSubstitution, iteration by code units, a primitive's `@@replace`, U+180E as a space). Left: `match`,
 `matchAll`, `search` and RegExp's symbol methods (JS6), ECMA-402, `bin/jsi ucd check` in a gate fragment (JS4.6, with jsi's steps).
 The seven keys unchanged.
+
+**As built: JS4.2b** (queue 663, 2026-12-11). The frame machine is rt's (`go/arbace/js/rt`): `machine.ae` (the compiler of a
+`js.func` to closures over heap frames, compiled once a function and cached on the unit's code; the frame's registers, slots,
+cells and record chain; `Ctl` (normal, break, continue, return, throw, tail call, a value region's result); the node builders, one
+a case's arity and results; the step limit, 10,000,000 a run (loop back-edges and calls counted; 50,000,000 cost 18.7 s on a global
+`var` loop) and the call depth, 4,000 (a RangeError "Maximum call stack size exceeded", catchable),
+both implementation-defined, chosen here), `nodes.ae` (the node table: one line an op, all 111, `nodes[ir.C] =
+BUILDER(make_static_NAME, op_NAME)`), the cases in `ops_bind`, `ops_scope`, `ops_prop`, `ops_oper`, `ops_control`, `ops_iter`,
+`ops_func` and `ops_later` (one `op_NAME` an op, its statics `make_static_NAME`), `function.ae` (ECMAScript function objects:
+OrdinaryFunctionCreate, MakeConstructor, MakeMethod, SetFunctionName, SetFunctionLength; [[Call]] as the trampoline of strict
+tail calls; [[Construct]] with a derived constructor's return decided at its exit, §10.2.2 steps 10-12, so a `finally` may still
+call `super()`), `env.ae` (the global environment, §9.1.1.4: the object record and the declarative one, GlobalDeclarationInstantiation),
+`script.ae` (ScriptEvaluation, the unit cache by the source's SHA-256 with goal and strictness, `Protect`: an `*Abort` or any Go
+panic recovered at the run's top as its outcome, `internal: ...` with the frames for a fault) and `missing.ae` (a standard
+built-in not built yet, reached: a ReferenceError for a standard global's name, a Get that finds nothing where ECMA-262 defines the
+property on an intrinsic of the prototype chain, OrdinaryToPrimitive passing over such a method, noted `SLICE: NAME` with the slice
+that builds it, the run's first note kept; a property a fresh realm has is built, never noted, whatever a test deleted). What the
+machine does not build aborts when reached, never when declared: `JS4.4: the mapped arguments object`, `JS4.4: direct eval`,
+`JS4.4: the with statement`, `JS4.4: CreateDynamicFunction (the Function constructor)`, `JS4.5c: RegExp objects` (a literal), and
+JS5's generators, async, modules, `import()`, `import.meta` and private names (`ops_later`). `js.try` and `js.throw` are built
+(JS4.3's runtime-negative judge and its directories stay JS4.3's). The built-ins the harness needs, the smallest set, each the
+spec's algorithm: `lib_object.ae` (%Object%: the constructor, `defineProperty`, `getOwnPropertyDescriptor`,
+`getOwnPropertyNames`, `getPrototypeOf`; %Object.prototype%'s `hasOwnProperty`, `propertyIsEnumerable`, `toString` (lib_array's
+ObjectToString) and `valueOf`; `InstallCore`, which NewRealm calls after InstallNumberMath) and `lib_function.ae` (%Function.prototype%'s
+`apply`, `bind`, `call` with bound function exotic objects, §10.4.1; AddRestrictedFunctionProperties' `caller` and `arguments`;
+%Function%, whose call and construct abort as JS4.4's), `toString`, `valueOf` and %Function% installed only when no slice made them;
+the skeleton's 47 intrinsics with the other slices'. The case-shape check `arbace.js.cases` (`arbace/js/cases.ae`, §11.6): rt's forms
+read as data, every case held to the table (its parameters `*Agent`, `*Frame`, `*static_NAME` exactly when rt has its maker, a
+`Value` an operand, `[]Value` when variadic, a `Region` a region or one `[]Region` when they repeat; its results by the op's results
+and regions; one node an op naming its case and maker; no function literal, no `recover`, no package variable written or read but
+the immutable sentinels; a case calling `ag.Throw` an op with `:throws`), joined to `jsi lower-check` with its controls
+(`test/js/controls-cases.txt`: a parameter more, a result more, a node dropped, a package variable written, a closure; eight that
+fail, one `_check/` that holds). The host and the check: `jsi run [--strict] [--module] FILE...` (`print`; the outcome line;
+`missing SLICE: NAME` after it when a run reached one) and `jsi run-batch` (`go/arbace/jsi/run.ae`: a fresh agent and realm a run,
+the test parsed first, then `assert.js`, `sta.js` and the includes, each lowered once a process and cached, the test's unit not
+kept); `bin/jsi check` (`bin/lib/jsi/check.bash`, §11.7.3's record). Lower's fixes found by running: a compound assignment's base
+checked by RequireObjectCoercible before ToPropertyKey (§13.15.2's order), a parenthesized optional chain's `this` kept as
+a callee's, `var arguments` keeping the arguments object (§10.2.11), a derived constructor's `return` no tail position (its
+value and the this binding are [[Construct]]'s after it; the depth is not observable). The `for-of` body (JS4.2a's decision,
+§11.3.3) stays out of tail position: ECMA-262's HasCallInTailPosition names it one, but ForIn/OfBodyEvaluation closes the iterator
+after the body's return completion (§14.7.5.7), which a call that has already dropped the caller's frame cannot do; no
+tcoHelper test uses `for-of` (of the 34, 31 in JS4.2b's directories: 27 pass, 4 wait for JS4.4's eval, `with` and mapped
+arguments; the other 3 are `statements/try`'s), and a `for-of` body's `return f()` closes the iterator (return() called once).
+Measured on the record's run (arm64, two shards): 17,661 runs in 8.7 s of jsi's time summed, 0.49 ms a run on average
+(median 0.35 ms, 99th percentile 2.0 ms, the slowest 115 ms: `tco-call-args.js`, 100,000 tail calls), against the design's bound
+of 60 ms; 4.4 s of wall a shard, 65 MB peak RSS a shard; the whole check (plan, runs, own cases, controls, the judge on stage 0)
+9 s of wall. The record: 42,153 rows, 15,550 pass, 2,122 fail and 24,481 skip, every one in a class (`:js4-later` 1,976: JS4.4
+1,418, JS4.5a 405, JS4.5c 143, JS4.6 10; `:js5` 24,331; `:js6` 296); the 11 controls held. Left: the `:js4-later` rows to their
+slices; QuickJS's three files (JS4.6's host).
 
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
