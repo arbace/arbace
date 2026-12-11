@@ -1267,6 +1267,25 @@ value, failing; two intrinsics claimed shared across realms, failing) and eleven
 Boolean and Symbol directories on the machine; the cases of a String object's and `JSON`'s `toString` once
 %Object.prototype.toString% and %String.prototype%'s methods exist. The seven keys unchanged.
 
+**As built: JS4.5b's Array, ahead** (queue 663, 2026-12-10). `go/arbace/js/rt/lib_array.ae` holds Array (§23.1): the constructor's
+three forms, `from` (the iterable and array-like paths, mapfn, the constructor `this`, IteratorClose on an abrupt step), `isArray`
+(through a Proxy), `of`, `get [@@species]`; every method of %Array.prototype% (§23.1.3) in the clause's order, generic over
+array-likes, with the spec's order of property accesses (observed through a Proxy's trap log), the 2^53 - 1 TypeErrors and 2^32 - 1
+RangeErrors, ArraySpeciesCreate with its cross-realm rule, IsConcatSpreadable, FlattenIntoArray, SortIndexedProperties and
+CompareArrayElements (a stable top-down merge sort that writes nothing until it finishes, so a comparator that throws leaves the
+object unchanged), `@@iterator` (the `values` function) and `@@unscopables` (a null-prototype object of the 16 names); `toString`
+falls back to its own ObjectToString (§20.1.3.6's steps) until JS4.5a's %Object.prototype.toString%; `toLocaleString` joins with
+"," and no ECMA-402. `lib_array_iterator.ae` holds %ArrayIteratorPrototype% (§23.1.5: CreateArrayIterator, `next` over keys, values
+and entries, a reentrant `next` a TypeError, `@@toStringTag`) and a minimal %Iterator.prototype% (its `@@iterator` alone; §27.1.2's
+helpers are not this slice). `InstallArray`, which NewRealm calls, makes %Array% and fills the skeleton's %Array.prototype%: with
+JSON's, Boolean's and Symbol's, the skeleton's 43 intrinsics. `Array.fromAsync` is left to JS5 (a promise), the iterator's
+TypedArray branch to the slice that brings TypedArrays. The check: `test/js/jsi/arrays.txt`, 746 cases, each EXPECTED written from
+ECMA-262 (no engine), its ops in `go/arbace/jsi/selfcheckarray.ae` (`ap`, `A`, `elems`, callback makers); 3,261 cases passing in
+`test/js/check-selfcheck.edn` with JSON's, Boolean's and Symbol's; nine more controls, all held (sort's stability, species ignored,
+the realm check skipped, pop's trap order, indexOf's holes, the comparator checked late, lastIndexOf's undefined, an exhausted
+iterator resuming), each with a passing `_check/` line. Left: test262's `built-ins/Array` and `built-ins/ArrayIteratorPrototype` on
+the machine. The seven keys unchanged.
+
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
 recorded as `:skip` rows of JS5 and JS6 (§11.7.4): modules, async, generators' runs, private names, the JS5 built-ins, BigInt's
