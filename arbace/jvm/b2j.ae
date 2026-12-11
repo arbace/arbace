@@ -708,6 +708,31 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the command
 
+;; A lone surrogate (a String constant's char not in a pair, as a class file's CONSTANT_Utf8 may hold) does not survive a file
+;; in UTF-8: spit writes it as ?, and the compiled program's constant then differs (the AOT route's t04676, StringBuilder's
+;; Supplementary, 2026-12-11). The printed text keeps a string's as the reader's escape \uXXXX.
+(defn printable-text
+  "TEXT, prn's of a form, with each lone surrogate of a string written as the reader's escape \\uXXXX."
+  [^String text]
+  (let [n (.length text) sb (StringBuilder.)
+        lone? (fn [i] (let [c (.charAt text i)]
+                        (cond (Character/isHighSurrogate c) (not (and (< (inc i) n) (Character/isLowSurrogate (.charAt text (inc i)))))
+                              (Character/isLowSurrogate c) (not (and (pos? i) (Character/isHighSurrogate (.charAt text (dec i)))))
+                              :else false)))
+        esc (fn [i] (.append sb (format "\\u%04X" (int (.charAt text i)))))]
+    (loop [i 0 in-str false]
+      (if (>= i n)
+        (str sb)
+        (let [c (.charAt text i)]
+          (cond
+            ;; a string's escape (prn's \" \\ \n ...): the two chars as they are
+            (and in-str (= c \\) (< (inc i) n)) (do (.append sb c) (.append sb (.charAt text (inc i))) (recur (+ i 2) true))
+            ;; a character literal \C as it is (the reader takes no surrogate's \uXXXX as a character constant)
+            (and (not in-str) (= c \\) (< (inc i) n)) (do (doto sb (.append c) (.append (.charAt text (inc i)))) (recur (+ i 2) false))
+            (and in-str (lone? i)) (do (esc i) (recur (inc i) true))
+            (= c \") (do (.append sb c) (recur (inc i) (not in-str)))
+            :else (do (.append sb c) (recur (inc i) in-str))))))))
+
 (defn- lift-main* [args]
   ;; a directory's or a jar's classes are lifted together (lift-closure: each knowing the others, code/*peers*, so that a class the
   ;; path holds is no class the world lacks: its supertypes found, its members linked, as bin/b2j run's loader lifts them; JV8's
@@ -722,7 +747,7 @@
                   (if out
                     (let [f (File. ^String out (str nm ".ae"))]
                       (.mkdirs (.getParentFile f))
-                      (spit f (with-out-str (binding [*print-meta* true] (prn form)))))
+                      (spit f (printable-text (with-out-str (binding [*print-meta* true] (prn form))))))
                     (binding [*print-meta* true] (prn form))))))]
     (doseq [p args]
       (if (str/ends-with? p ".class")
@@ -745,7 +770,7 @@
                             f (File. ^String out (str (str/replace cn "." "/") ".ae"))]]
                 (.mkdirs (.getParentFile f))
                 (spit f (str (when (pos? i) (str "(in-ns '" (subs cn 0 i) ")\n\n"))
-                             (with-out-str (binding [*print-meta* true] (prn form)))))))))))
+                             (printable-text (with-out-str (binding [*print-meta* true] (prn form))))))))))))
     (.println System/err (str "b2j: lifted " (- @n @bad) " of " @n " classes, " @bad " refused"))
     (.flush System/err)
     (System/exit (if (pos? @bad) 3 0))))
