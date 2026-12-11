@@ -139,6 +139,19 @@
     e
     (list (quote cast) (t/desc-sym d) e)))
 
+;; A null constant as the receiver of a field, a method or an array instruction (javac's ((Object[]) null)[0], T7040104: aconst_null,
+;; checkcast, aaload; checkcast keeps a null constant as it is): a local of the receiver's type bound to it, as repr/java writes
+;; a typed null ((let [^:mutable ^Object/1 a nil] (aget (set! a nil) 0))). (cast T/1 nil) analyzes, but j2g's cast of the null
+;; literal is Go's untyped nil, whose field j2g's array access then names: go build's "nil.A undefined" (2026-12-11, the AOT route's
+;; t05962). The instruction then throws the NullPointerException it throws on the JVM.
+(defn- typed-null [^String d] (list (quote let) [(with-meta (quote b2j$null) {:tag (t/desc-sym d)}) nil] (quote b2j$null)))
+
+(defn- recv-ref
+  "Entry x's expression as the receiver of an instruction on a reference of descriptor d: cast-ref's, a typed null for a null
+  constant."
+  [x ^String d]
+  (if (nil? (:e x)) (typed-null d) (cast-ref x d)))
+
 (defn arg-expr
   "Entry x as an argument of descriptor d (the JVM passes an int for boolean, byte, char and short)."
   [x ^String d]
@@ -204,7 +217,7 @@
 (def ^:private astore-ops '{iastore "[I" lastore "[J" fastore "[F" dastore "[D" aastore "[Ljava/lang/Object;"
                             castore "[C" sastore "[S"})
 
-(defn- arr [x ^String d] (list (quote cast) (t/desc-sym d) (:e x)))
+(defn- arr [x ^String d] (if (nil? (:e x)) (typed-null d) (list (quote cast) (t/desc-sym d) (:e x))))
 
 (defn- static-desc [x] (when (t/ref? (:k x)) (let [d (second (:k x))] (when (string? d) d))))
 
@@ -483,7 +496,7 @@
                 head (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name name))) params)
                 recv (if (and (= op (quote invokeinterface)) (not= (:e r) (quote this)) (some? (:e r)))
                        (list (quote cast) (t/class-sym owner) (list (quote arbace.jvm.b2j.Rt/iface) (:e r) (t/class-sym owner)))
-                       (cast-ref r (t/internal->desc owner)))
+                       (recv-ref r (t/internal->desc owner)))
                 call (list* head recv args)
                 call (if sig-poly (with-meta call {:tag (t/desc-sym ret)}) call)]
             (push-result sim call ret))))
@@ -551,11 +564,11 @@
       getfield (let [[o sim] (pop1 sim)]
                  (when (t/uninit? (:k o)) (refuse :uninit "getfield of an uninitialized object"))
                  (let [[[o] sim] (fold sim [o])]
-                 (push-val sim k (result-expr (list (symbol (str ".-" (t/member-name name))) (cast-ref o (t/internal->desc owner))) desc))))
+                 (push-val sim k (result-expr (list (symbol (str ".-" (t/member-name name))) (recv-ref o (t/internal->desc owner))) desc))))
       putfield (let [[x sim] (pop1 sim) [o sim] (pop1 sim) [[o x] sim] (fold sim [o x])
                      target (cond (= :UT (:k o)) 'this
                                   (t/uninit? (:k o)) (refuse :uninit "putfield on an object before its constructor")
-                                  :else (cast-ref o (t/internal->desc owner)))]
+                                  :else (recv-ref o (t/internal->desc owner)))]
                  (emit sim (list 'set! (list (symbol (str ".-" (t/member-name name))) target) (store-expr x desc))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
