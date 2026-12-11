@@ -1491,6 +1491,38 @@ Final_Sigma treats a character both cased and case-ignorable (U+0345) as case-ig
 A2.5_T1 runs (about 7 s each, about 260,000 iterations of global-variable-heavy code) are half of the new directories' time.
 Selfcheck: 5,617 cases, 186 controls held.
 
+**As built: JS4.6** (queue 663, 2026-12-11). **The host.** test262's host is `go/arbace/jsi/host.ae`. Every realm the host makes
+(jsi run, run-batch) gets `print` and `$262` as {writable, configurable} data properties of its global. `$262` is an ordinary object
+with: `createRealm()`: a new realm on the run's agent with its own host globals; returns the new realm's `$262`; `evalScript(src)`:
+ToString, then ParseScript in the function's realm. A parse error is thrown as that realm's error of the parser's constructor. Then
+ScriptEvaluation, with GlobalDeclarationInstantiation's errors; returns the completion value. An abort inside is the run's abort;
+`global`; `gc()`: Go's `runtime.GC`; `IsHTMLDDA`: rt's `HTMLDDA` (`go/arbace/js/rt/htmldda.ae`, Annex B.3.6), an ordinary callable
+non-constructor whose [[Call]] returns null. Typeof gives "undefined" (B.3.6.3), ToBoolean false (B.3.6.1), IsLooselyEqual equal to
+undefined and null (B.3.6.2). `detachArrayBuffer` and `agent` (JS5's) and `AbstractModuleSource` are absent. The agent records every
+realm it made (`Agent.realms`), so a run that reaches a standard global or intrinsic property absent from any realm is noted for its
+slice. Of the 318 `$262` rows, 310 pass and 8 are JS5's or JS6's (another realm's SuppressedError, Date, RegExp's matcher, and
+ArrayBuffer). By member, over those files: createRealm 114 files (226 rows, 220 pass), evalScript 31 (44, 44), IsHTMLDDA 23 (46,
+46). None use `global`, `gc`, `detachArrayBuffer` or `agent`. **QuickJS.** The three tests are rows `quickjs:tests/FILE`, read in
+place at the C crop's pin. jsi run-batch's mode `quickjs` runs them sloppy with no harness. The failing run's top-level call comes
+from rt's `Outcome.At`, the offset of the script frame's last op, and arbace.js.check ends the reason with ", in NAME". Results:
+`test_closure.js` and `test_loop.js` pass; `test_language.js` is `:js5`: "JS5: generator function objects (not built yet), in
+test_destructuring". Its test_destructuring calls a generator (line 421). test_parse_semicolon's declarations need
+%GeneratorFunction.prototype% and %AsyncFunction.prototype%, and test_parse_arrow_function evaluates async arrows. §11.7.2's "never
+calls them" under-stated it. So JS4 exits with two of QuickJS's three; the third waits for JS5's generator and async function
+objects. The control `_control/quickjs-assert-changed` is a copy of test_closure.js made in the work, whose first assert expects
+`"changed:" +` its value. It fails, and `_check/quickjs-closure` holds. **The directories.** The plan adds Annex B's Array, String,
+escape and unescape (the rest of §11.7.4's), and Annex B's RegExp beside built-ins/RegExp. It leaves out annexB/built-ins/Date
+(JS6), TypedArrayConstructors (JS5) and built-ins/Iterator (JS5). The class `:js4-later` is removed, so a row naming a JS4 slice is
+now unclassed and fails the check. **The record**: 69,488 rows, 40,085 passing; every other row is in `:js5` (25,442), `:js6`
+(3,938) or `:caller-extension` (23). 17 controls are held, and the check takes about 50 s of wall. **The essential subset**
+(`test/js/essential-eval.txt`, for JS12's gate fragment): 673 IDs. In each of the 330 directory families with a passing run, it
+takes the first passing run of each kind that took at most 20 ms, plus every control's subject, jsi's own cases and QuickJS's two
+passing tests. `bin/jsi check --essential` runs them with the controls (an ID the plan lacks fails the check) and holds each row to
+`:pass` and to its row in the record, in about 8 s. **Selfcheck**: host.txt holds 106 cases written from ECMA-262 and
+INTERPRETING.md (ops `hostDDA`, `hostRun`, `hostStrict`), with 5 controls; the total is 5,723 cases and 196 controls. **Makefile**:
+jsi-build, jsi-run, jsi-selfcheck, jsi-check, jsi-check-essential, jsi-lower-check and jsi-ucd-check. **Re-estimate**: JS5 20-31
+working days (the survey said 15-25), JS6 9-14 (the survey said 8-14).
+
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
 recorded as `:skip` rows of JS5 and JS6 (§11.7.4): modules, async, generators' runs, private names, the JS5 built-ins, BigInt's
