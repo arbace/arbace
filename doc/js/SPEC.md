@@ -1083,16 +1083,18 @@ controls' way).
 
 #### 11.7.2 QuickJS's tests by their own asserts
 
-`test_language.js` (654 lines, 24 test functions called at its end), `test_closure.js` (221, 7) and `test_loop.js` (402, 18), at the C
-crop's pin (`:ccorpus2-v1.6.0`, QuickJS 2025-09-13, `test/js/corpora.edn`'s `:quickjs`): each is a script that defines its own `assert`
-(throwing an `Error` with "assertion failed: got |...|, expected |...|") and calls its test functions; it passes when it completes with
-nothing uncaught. One row a file; a failure's reason names the test function whose call let the exception out (the top-level call's
-position). What they need, measured in the files: `test_loop`'s `test_for_in_proxy` (line 170) a Proxy with `ownKeys` and
-`getOwnPropertyDescriptor` traps, which moves Proxy into JS4 (§11.1, 7); `test_language`'s `test_regexp_skip` (380) evaluates a regular
-expression literal as a destructuring default, so JS4 makes RegExp objects (`source`, `flags`, `lastIndex`, `toString`; their matcher
-JS6's, a run that reaches it pending); its `test_parse_semicolon` (569) declares a generator and an async function and never calls
-them, so lower lowers both (§11.2.3); `test_closure`'s `test_with` (151) and its arrows' direct evals of `this`, `new.target` and
-`super.f()` (127-144) need JS4.4's records.
+`test_language.js` (654 lines, 24 test functions called at its end), `test_closure.js` (221, 7) and `test_loop.js` (402, 18), at the
+C crop's pin (`:ccorpus2-v1.6.0`, QuickJS 2025-09-13, `test/js/corpora.edn`'s `:quickjs`): each is a script that defines its own
+`assert` (throwing an `Error` with "assertion failed: got |...|, expected |...|") and calls its test functions; it passes when it
+completes with nothing uncaught. One row a file; a failure's reason names the test function whose call let the exception out (the
+top-level call's position). What they need, measured in the files: `test_loop`'s `test_for_in_proxy` (line 170) a Proxy with
+`ownKeys` and `getOwnPropertyDescriptor` traps, which moves Proxy into JS4 (§11.1, 7); `test_language`'s `test_regexp_skip` (380)
+evaluates a regular expression literal as a destructuring default, so JS4 makes RegExp objects (`source`, `flags`, `lastIndex`,
+`toString`; their matcher JS6's, a run that reaches it pending); its `test_parse_semicolon` (569) declares a generator and an async
+function, so lower lowers both (§11.2.3), but making their function objects needs %GeneratorFunction.prototype% and
+%AsyncFunction.prototype%, `test_destructuring` (421) calls a generator and `test_parse_arrow_function` (596-597) evaluates async
+arrows, so `test_language` passes with JS5 (queue 663's item 19, ruled 2026-12-11; "As built: JS4.6"); `test_closure`'s `test_with`
+(151) and its arrows' direct evals of `this`, `new.target` and `super.f()` (127-144) need JS4.4's records.
 
 #### 11.7.3 The records
 
