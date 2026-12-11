@@ -2067,6 +2067,18 @@ application loader, the one that defines the program's classes. JVS24 (a) had `a
   reflection, the system class loader the run's; on an executable whose application loader has no such method, a Loader of its
   own as before JVS24. The frozen corpus (`--child-first`, `--init`) keeps its Loader. b2j's runner (`arbace/jvm/b2j.ae`, the
   crop's) still names `arbace.jvm.b2j.Loader` as `java.system.class.loader`: a follow-up for its lifted definitions.
+- **The definer** (the coordinator's follow-up, its contract agreed with jls-pkg-1211's b2j agent): b2j defines a class path
+  class from the forms it lifts, not by the class-file interpreter, so the define step alone can be replaced.
+  `jdk.internal.jrt.AppClassDefiner` (jrt's own class, no Java: `Class.forName` finds it) has static `set(Object)` and `get()`,
+  the same registration also `ClassLoaders$AppClassLoader.setClassPathDefiner(Object)`; the definer a
+  `BiFunction<ClassLoader, String, Class<?>>` or an Arbace fn of two arguments (adapted by `AdaptFn`), null none. appLoad calls
+  `apply(appLoader, binaryName)` only for a name the class path holds, after the loaded or closed-world class and the package's
+  definition, under the class's loading lock alone (a reentrant monitor: the same name from inside the definer comes back
+  without a deadlock), its answer the loader's (not recorded: b2j's lifted classes are the registry's, whose loader is the
+  application loader), null ClassNotFoundException with no fall-back to the bytes, its exceptions propagated; without one,
+  `arbace.lang.Bytecode.define` as before. jrt's `TestAppClassDefiner` (a fake definer: its calls, the loader passed, the null
+  and absent names, the same name reentered, the alias) and its negative control (set null: Bytecode.define defines the next
+  class); the definer's call disabled, it fails.
 - **Not here**: the manifest's `Class-Path`, sealing (a seal base is a translated `java.net.URL` jrt cannot make), a class's
   CodeSource and signers, ClassCircularityError for a class path cycle (the Loader's reentrant lock had the same gap).
 - **Proof so far**: jrt's tests `TestAppClassPathEntries`, `TestAppClassPathLoad` and the negative control `TestAppClassPathEmpty`
