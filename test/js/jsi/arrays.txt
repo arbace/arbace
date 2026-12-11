@@ -2,9 +2,10 @@
 # and ArraySpeciesCreate over rt, a case a line, `ID STATEMENT ; STATEMENT ... => EXPECTED` (the notation:
 # go/arbace/jsi/selfcheck.ae's header; the ops ap, A, elems, step, constructWith, fnCmp, fnCmpBy, fnMul, fnGt, fnAdd, fnCat,
 # fnPair, fnSeq, ctorLog and ctorObj: selfcheckarray.ae's; proxy, props, trap, trapThrow, fwdHandler and show:
-# selfcheckproxy.ae's; vo and iterable: selfchecknum.ae's). Each EXPECTED is written from ECMA-262 (the 2026 edition: §23.1's
-# algorithms and the abstract operations they call), stepped by hand: own verdicts, no engine ran. `elems O` spells O's
-# elements below its length, `_` a hole. A Proxy over a target with `fwdHandler` logs each internal method the algorithm
+# selfcheckproxy.ae's; vo and iterable: selfchecknum.ae's; slRun: selfchecksloppy.ae's). Each EXPECTED is written from
+# ECMA-262 (the 2026 edition: §23.1's algorithms and the abstract operations they call), stepped by hand: own verdicts, no
+# engine ran. `elems O` spells O's elements below its length, `_` a hole. A Proxy over a target with `fwdHandler` logs each
+# internal method the algorithm
 # asks of the target (selfcheckproxy.ae's spelling: a [[Set]] forwarded to an ordinary target asks the proxy, its receiver,
 # for the property's descriptor, then defines it), so a log is the spec's order of property accesses.
 
@@ -284,7 +285,8 @@ copywithin-frozen a = arrayOf 1 2 ; freeze a ; ap "copyWithin" a 0 1 => throws T
 copywithin-target-past a = arrayOf 1 2 ; ap "copyWithin" a 5 0 ; elems a => [1 2]
 
 # entries ( ), keys ( ), values ( ) (§23.1.3.5, §23.1.3.19, §23.1.3.38) and %ArrayIteratorPrototype%.next ( ) (§23.1.5.2.1):
-# the length read at each step, done for good once past it or once a step threw
+# the index read before the length at each step and moved on before the element is read (a next reached again from the
+# length's getter reads the same index), done for good once past the length; a step that throws leaves the iterator as it is
 iter-values-first it = ap "values" (arrayOf 1 2) ; step it => {value: 1, done: false}
 iter-values-second it = ap "values" (arrayOf 1 2) ; step it ; step it => {value: 2, done: false}
 iter-values-done it = ap "values" (arrayOf "a") ; step it ; step it => {value: undefined, done: true}
@@ -318,7 +320,11 @@ iter-values-reads t = arrayOf 1 ; p = proxy t (fwdHandler) ; it = ap "values" p 
 iter-creation-reads-nothing t = arrayOf 1 ; p = proxy t (fwdHandler) ; ap "entries" p ; log => []
 iter-done-reads-nothing t = arrayOf ; p = proxy t (fwdHandler) ; it = ap "values" p ; step it ; step it ; log => [get(t,"length",p)]
 iter-throw-propagates t = arrayOf 1 2 ; p = proxy t (props "get" (trapThrow "g")) ; it = ap "values" p ; caught step it => "g"
-iter-throw-completes t = arrayOf 1 2 ; p = proxy t (props "get" (trapThrow "g")) ; it = ap "values" p ; caught step it ; step it => {value: undefined, done: true}
+iter-throw-keeps t = arrayOf 1 2 ; p = proxy t (props "get" (trapThrow "g")) ; it = ap "values" p ; caught step it ; caught step it => "g"
+iter-element-throw-moves-on slRun "var a = { length: 2, get 0() { throw 'g' }, 1: 'b' }; var it = Array.prototype.values.call(a); try { it.next() } catch (e) { } it.next().value" => "b"
+iter-length-throw-keeps-index slRun "var c = 0; var a = { get length() { if (c++ === 0) throw 'l'; return 1 }, 0: 'z' }; var it = Array.prototype.values.call(a); try { it.next() } catch (e) { } it.next().value" => "z"
+iter-reads-index-before-length slRun "var it, nested = false, inner; var a = { get length() { if (!nested) { nested = true; inner = it.next().value } return 2 } }; it = Array.prototype.keys.call(a); var outer = it.next().value; [inner, outer, it.next().value, it.next().done].join()" => "0,0,1,true"
+iter-reentrant-values slRun "var it, nested = false, inner; var a = { 0: 'x', 1: 'y', get length() { if (!nested) { nested = true; inner = it.next().value } return 2 } }; it = Array.prototype.values.call(a); var outer = it.next().value; [inner, outer, it.next().value].join()" => "x,x,y"
 iter-other-realm-proto r2 = realm ; f = get (intrinsic r2 "%Array.prototype%") "values" ; getProto (call f (arrayOf)) => %ArrayIteratorPrototype%@r2
 iter-other-realm-next it = ap "values" (arrayOf 4) ; r2 = realm ; n2 = get (intrinsic r2 "%ArrayIteratorPrototype%") "next" ; show (call n2 it) => {value: 4, done: false}
 iter-other-realm-result-proto it = ap "values" (arrayOf 4) ; r2 = realm ; n2 = get (intrinsic r2 "%ArrayIteratorPrototype%") "next" ; getProto (call n2 it) => %Object.prototype%@r2
