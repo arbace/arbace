@@ -3,10 +3,12 @@
 ;; `java -cp CP MAIN ARG...` runs them. Loaded on the executable under test (bin/jvmi; the runtime must be the checkout's: the
 ;; loader is embedded in it), evaluated from the checkout (a crop's namespace, out of every key).
 ;;
-;; A class path of directories and jars (Loader, a ClassLoader of its own whose findClass reads NAME.class, or a jar's entry,
-;; and defines it: the JVM's application class loader's part; its parent the platform's, so java.* and the world's classes
-;; are the executable's own), the main class loaded through it and initialized, its public static main(String[]) called by
-;; reflection. jtreg's main action's rules, as test/java/run.ae gives them to the Java forms' run (the own verdict,
+;; A class path of directories and jars, the application class loader's (jrt's, go/arbace/jrt/classpath.ae: each entry
+;; appended as the JVM's launcher's -cp, java.class.path set; the user's ruling of 2026-12-11), so that the system class
+;; loader is the loader that defines the program's classes, as `java -cp` has it: the main class loaded through it and
+;; initialized, its public static main(String[]) called by reflection. The frozen jar's corpus (--child-first, --init) keeps a
+;; Loader of its own (a ClassLoader whose findClass reads NAME.class, or a jar's entry, and defines it), its parent the system
+;; class loader. jtreg's main action's rules, as test/java/run.ae gives them to the Java forms' run (the own verdict,
 ;; doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JCV1"): an uncaught exception printed as the JVM's launcher prints it,
 ;; status 1; System.exit's status the test's; another thread of the main thread's group whose exception went uncaught
 ;; (jtreg's MainThreadGroup): status 97 once main returned. The class files are never interpreted from forms: only bytes.
@@ -35,13 +37,6 @@
     (super. parent)
     (set! (.-roots this) roots)
     (set! (.-zips this) (java.util.HashMap.)))
-  ;; the system class loader's (java.system.class.loader names this class: JVS24 (a)): the class path java.class.path's,
-  ;; as the JVM's application class loader reads it
-  (constructor ^:public [this ^ClassLoader parent]
-    (super. parent)
-    (set! (.-roots this) (Loader/roots (System/getProperty "java.class.path" ".")))
-    (set! (.-zips this) (java.util.HashMap.)))
-
   (method ^:public ^:static roots ^Object/1 [^String cp]
     (let [es (.split cp ":")
           l (java.util.ArrayList.)]
@@ -104,8 +99,7 @@
     (.defineClass this name b 0 (alength b)))
 
   ;; a resource the parent's first, else the class path's (ClassLoader.getResource's delegation; the world's ClassLoader
-  ;; asks no findResource of a subclass): a test's getSystemResourceAsStream of its class file when this is the system
-  ;; class loader
+  ;; asks no findResource of a subclass)
   (method ^:public getResource ^java.net.URL [this ^String name]
     (let [u (.getResource (.getParent this) name)]
       (if (some? u) u (.findResource this name))))
@@ -130,16 +124,23 @@
     (arbace.jvm.run.Loader. (ClassLoader/getSystemClassLoader) (object-array (map #(File. ^String %) es)))))
 
 (defn system-loader
-  "The system class loader a Loader over class path cp (':'-separated), as the JVM's application class loader is (JV4,
-  JVS24 (a)): java.class.path set to cp and java.system.class.loader naming Loader, which jrt's getSystemClassLoader makes
-  with the application loader as its parent; a test's ClassLoader() then has it as its parent, and its
-  getSystemResourceAsStream reads the class path (compiler/c1/TestClassConstantPatching). An executable whose
-  getSystemClassLoader does not honor the property (before JV4's batch): a Loader of its own, as loader makes it."
-  ^arbace.jvm.run.Loader [^String cp]
+  "The system class loader once application loader app holds class path cp (':'-separated, an empty element the working
+  directory), as the JVM's launcher's -cp gives it (JV4; the user's ruling of 2026-12-11, in place of JVS24 (a)'s Loader
+  named by java.system.class.loader): java.class.path set to cp, each entry appended to app by
+  AppClassLoader.appendToClassPathForInstrumentation (the VM's entry, by reflection), so that app defines the program's
+  classes and is getSystemClassLoader's answer (ModuleLayer.boot().findLoader of an application module's too), its
+  getSystemResourceAsStream reading the class path (compiler/c1/TestClassConstantPatching); a -Djava.system.class.loader
+  of the run's names a class app loads, made with app as its parent. An executable whose application loader has no class
+  path (before this change): a Loader of its own, as loader makes it."
+  ^ClassLoader [^ClassLoader app ^String cp]
   (System/setProperty "java.class.path" cp)
-  (System/setProperty "java.system.class.loader" "arbace.jvm.run.Loader")
-  (let [l (ClassLoader/getSystemClassLoader)]
-    (if (instance? arbace.jvm.run.Loader l) l (loader cp))))
+  (let [m (try (.getDeclaredMethod (class app) "appendToClassPathForInstrumentation" (into-array Class [String]))
+               (catch NoSuchMethodException _ nil))]
+    (if m
+      (do (.setAccessible ^java.lang.reflect.Method m true)
+          (doseq [e (str/split cp #":" -1)] (.invoke ^java.lang.reflect.Method m app (object-array [e])))
+          (ClassLoader/getSystemClassLoader))
+      (loader cp))))
 
 (defn- one-line [s] (str/replace (str s) #"\s*\n\s*" " "))
 
@@ -247,7 +248,9 @@
           (System/exit 1))))))
 
 (defn -main [& argv]
-  (let [[child argv] (if (= "--child-first" (first argv)) [true (rest argv)] [false argv])
+  (let [;; the application loader, before a -Djava.system.class.loader can name another system class loader
+        app (ClassLoader/getSystemClassLoader)
+        [child argv] (if (= "--child-first" (first argv)) [true (rest argv)] [false argv])
         [cp argv] (if (= "-cp" (first argv)) [(second argv) (drop 2 argv)] ["." argv])
         [props [main & args]] (split-with #(str/starts-with? % "-D") argv)]
     (doseq [p props :let [[_ k v] (re-matches #"-D([^=]+)=(.*)" p)] :when k]
@@ -255,8 +258,9 @@
     (when-not main
       (.println System/err "usage: EXE -m arbace.jvm.run [--child-first] [-cp CP] [-DNAME=VALUE]... MAIN [ARG...] | --init NS [PRE...]")
       (System/exit 2))
-    (let [l (if (or child (= main "--init")) (loader cp) (system-loader cp))]
-      (set! (.-childFirst l) child)
+    (let [l (if (or child (= main "--init"))
+              (let [o (loader cp)] (set! (.-childFirst o) child) o)
+              (system-loader app cp))]
       (if (= main "--init")
           (init-ns l (first args) (rest args))
           (run-main l main args)))))
