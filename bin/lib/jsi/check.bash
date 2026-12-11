@@ -33,6 +33,10 @@ declare -F limited_cpu >/dev/null || . "$root/bin/lib/limit.bash"
 # the directories JS4.2b's record leaves to JS4.3 and JS4.4
 jsi_check_excluded="statements/try statements/throw eval-code function-code global-code arguments-object directive-prologue
 identifier-resolution statements/with"
+# the built-ins' directories the record covers beside test/language (JS4.5a: Object, Function, Error and the NativeErrors,
+# AggregateError, %ThrowTypeError%, Boolean, Symbol, Reflect, and Annex B's Object and Function)
+jsi_check_builtins="built-ins/Object built-ins/Function built-ins/Error built-ins/NativeErrors built-ins/AggregateError
+built-ins/ThrowTypeError built-ins/Boolean built-ins/Symbol built-ins/Reflect annexB/built-ins/Object annexB/built-ins/Function"
 
 # jsi_check_plan T262: the plan, ID<TAB>KIND<TAB>PATH<TAB>MODE<TAB>INCLUDES<TAB>NEG-PHASE<TAB>NEG-TYPE<TAB>REASON (KIND run or
 # skip), sorted by ID
@@ -40,8 +44,9 @@ jsi_check_plan() {
   local t262=$1 list=$root/.tmp/repr-js/lists/test262.tsv oos
   [ -s "$list" ] || "$root/bin/repr-js" corpus list test262 >&2
   oos=$(sed -n '/:out-of-scope/,/:pending/p' "$root/test/js/features.edn" | grep -o '^ *{\{0,1\} *"[^"]*"' | tr -d ' {"' | paste -sd, -)
-  awk -F'\t' -v oos="$oos" -v ex="$(echo $jsi_check_excluded)" '
+  awk -F'\t' -v oos="$oos" -v ex="$(echo $jsi_check_excluded)" -v bi="$(echo $jsi_check_builtins)" '
     BEGIN { n = split(oos, o, ","); for (i = 1; i <= n; i++) OOS[o[i]] = 1
+            k = split(bi, bs, " "); for (i = 1; i <= k; i++) BI["test/" bs[i] "/"] = 1
             m = split(ex, e, " "); for (i = 1; i <= m; i++) EX["test/language/" e[i] "/"] = 1
             js5 = "^(BigInt|explicit-resource-management|TypedArray|resizable-arraybuffer|Set|Map|WeakSet|WeakMap|WeakRef|" \
                   "FinalizationRegistry|Promise|promise-with-resolvers|SharedArrayBuffer|DataView|ArrayBuffer|Atomics|" \
@@ -52,7 +57,8 @@ jsi_check_plan() {
     /^#/ { next }
     $2 != "test" { next }
     { p = $1; g = $3; neg = $4; ntype = $5; f = $7; fl = $8
-      if (substr(p, 1, 14) != "test/language/") next
+      inb = 0; for (q in BI) if (index(p, q) == 1) inb = 1
+      if (substr(p, 1, 14) != "test/language/" && !inb) next
       for (e in EX) if (index(p, e) == 1) next
       nf = (f == "-") ? 0 : split(f, fs, ",")
       skip = 0
@@ -83,9 +89,10 @@ jsi_check_plan() {
       else if (g == "raw") print "test262:" p "\trun\t" p "\traw\t?\t" neg "\t" ntype "\t"
       else print "test262:" p "\trun\t" p "\tsloppy\t?\t" neg "\t" ntype "\t"
     }' "$list" | LC_ALL=C sort > "$work/plan0.tsv"
-  # the includes, from each run file's front matter (`includes: [a.js, b.js]` or a `- a.js` list)
+  # the includes, from each run file's front matter (`includes: [a.js, b.js]` or a `- a.js` list; a file with CR line ends,
+  # one of test262's, read by its lines too)
   awk -F'\t' '$2 == "run" { print $3 }' "$work/plan0.tsv" | LC_ALL=C sort -u | sed "s|^|$t262/|" |
-    xargs awk -v R="$t262/" '
+    xargs awk -v R="$t262/" 'BEGIN { RS = "\r\n|\r|\n" }
       FNR == 1 { if (f != "") print f "\t" (inc == "" ? "-" : inc); f = substr(FILENAME, length(R) + 1); inc = ""; fm = 0; il = 0 }
       /\/\*---/ { fm = 1; next }
       /---\*\// { fm = 0; il = 0; next }
@@ -189,7 +196,7 @@ jsi_check() {
   [ $record = 1 ] && mode=record
   [ -n "$only" ] && mode=only
   (cd "$root" && ulimit -v 4194304 && GOMEMLIMIT=1500MiB arbace_tool -m arbace.js.check eval "$work" test/js/controls-eval.txt \
-     test/js/divergences-eval.edn test/js/check-eval.edn "$mode" "$(echo $jsi_check_excluded)") > "$work/judge.log" 2>&1 || rc=1
+     test/js/divergences-eval.edn test/js/check-eval.edn "$mode" "$(echo $jsi_check_excluded)" "$(echo $jsi_check_builtins)") > "$work/judge.log" 2>&1 || rc=1
   # the summary: rows by result and class, the runs' speed and jsi's peak memory
   local runs us peak
   runs=$(wc -l < "$work/out.tsv")
