@@ -2462,6 +2462,84 @@
                 (not-any? #(go-method-named (fjp-forms (disj all "java/util/concurrent/AbstractExecutorService")) (str "Impl_" %)) ntf)
                 (not (go-method-named (fjp-forms (disj all "java/util/concurrent/ExecutorService")) "Impl_InvokeAll_Collection__List"))))))
 
+;; java-dyn-1211, the coordinator's review: super.shutdownNow() from an interpreted ForkJoinPool subclass gave AbstractMethodError.
+;; jrt's manifest of ForkJoinPool does not declare the methods j2g's support code writes on its struct (shutdownNow, invokeAll,
+;; invokeAny: out/fjp-support-forms, main.ae's scan), and AbstractExecutorService leaves shutdownNow abstract, so m/impl-of found
+;; none. It now takes a hand-written class's struct method its manifest lacks as the class's implementation. Every public and
+;; protected instance method of jdk26u's ForkJoinPool (javap -protected) is checked to reach the struct, but j2g's support functions.
+(def ^:private fjp-api
+  "jdk26u's ForkJoinPool's public and protected instance methods, [name desc] (javap -protected; AbstractExecutorService's
+  bridges of submit included)."
+  [["invoke" "(Ljava/util/concurrent/ForkJoinTask;)Ljava/lang/Object;"] ["execute" "(Ljava/util/concurrent/ForkJoinTask;)V"]
+   ["execute" "(Ljava/lang/Runnable;)V"]
+   ["submit" "(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;"]
+   ["submit" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/ForkJoinTask;"]
+   ["submit" "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/ForkJoinTask;"]
+   ["submit" "(Ljava/lang/Runnable;)Ljava/util/concurrent/ForkJoinTask;"]
+   ["externalSubmit" "(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;"]
+   ["lazySubmit" "(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;"] ["setParallelism" "(I)I"]
+   ["invokeAllUninterruptibly" "(Ljava/util/Collection;)Ljava/util/List;"] ["invokeAll" "(Ljava/util/Collection;)Ljava/util/List;"]
+   ["invokeAll" "(Ljava/util/Collection;JLjava/util/concurrent/TimeUnit;)Ljava/util/List;"]
+   ["invokeAny" "(Ljava/util/Collection;)Ljava/lang/Object;"]
+   ["invokeAny" "(Ljava/util/Collection;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;"]
+   ["schedule" "(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;"]
+   ["schedule" "(Ljava/util/concurrent/Callable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;"]
+   ["scheduleAtFixedRate" "(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;"]
+   ["scheduleWithFixedDelay" "(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;"]
+   ["submitWithTimeout" "(Ljava/util/concurrent/Callable;JLjava/util/concurrent/TimeUnit;Ljava/util/function/Consumer;)Ljava/util/concurrent/ForkJoinTask;"]
+   ["cancelDelayedTasksOnShutdown" "()V"]
+   ["getFactory" "()Ljava/util/concurrent/ForkJoinPool$ForkJoinWorkerThreadFactory;"]
+   ["getUncaughtExceptionHandler" "()Ljava/lang/Thread$UncaughtExceptionHandler;"] ["getParallelism" "()I"] ["getPoolSize" "()I"]
+   ["getAsyncMode" "()Z"] ["getRunningThreadCount" "()I"] ["getActiveThreadCount" "()I"] ["isQuiescent" "()Z"]
+   ["getStealCount" "()J"] ["getQueuedTaskCount" "()J"] ["getQueuedSubmissionCount" "()I"] ["getDelayedTaskCount" "()J"]
+   ["hasQueuedSubmissions" "()Z"] ["pollSubmission" "()Ljava/util/concurrent/ForkJoinTask;"]
+   ["drainTasksTo" "(Ljava/util/Collection;)I"] ["toString" "()Ljava/lang/String;"] ["shutdown" "()V"]
+   ["shutdownNow" "()Ljava/util/List;"] ["isTerminated" "()Z"] ["isTerminating" "()Z"] ["isShutdown" "()Z"]
+   ["awaitTermination" "(JLjava/util/concurrent/TimeUnit;)Z"] ["awaitQuiescence" "(JLjava/util/concurrent/TimeUnit;)Z"]
+   ["close" "()V"] ["newTaskFor" "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/RunnableFuture;"]
+   ["newTaskFor" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/RunnableFuture;"]
+   ["submit" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;"]
+   ["submit" "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;"]
+   ["submit" "(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;"]])
+
+(defn test-fjp-super []
+  (let [fjp "java/util/concurrent/ForkJoinPool" aes "java/util/concurrent/AbstractExecutorService"
+        scan0 (jrt/scan "go/arbace/jrt")
+        ;; main.ae's scan: the support methods and their twins on ForkJoinPool's struct
+        support (concat (map (fn [[n d]] (nm/method-base n d)) out/fjp-support-methods)
+                        (map (fn [[n d]] (str "Impl_" (nm/method-base n d))) out/fjp-impl-methods)
+                        (map (fn [[n d _]] (str "Impl_" (nm/method-base n d))) out/fjp-new-task-for))
+        scan (update-in scan0 [:methods "ForkJoinPool"] (fnil into #{}) support)
+        ;; AbstractExecutorService's bodies: submit, invokeAll, invokeAny, newTaskFor (shutdownNow abstract: none)
+        aes-body #{"submit" "invokeAll" "invokeAny" "newTaskFor"}
+        impl (fn [sc k]
+               (with-redefs [m/superclass-chain (fn [_] ["p/Pool2" fjp aes "java/lang/Object"])
+                             m/interface? (constantly false)
+                             m/hand-written? (fn [c] (= c fjp))
+                             m/translated? (fn [c] (= c aes))
+                             m/find-vmethod (fn [c nme d] (when (and (= c aes) (aes-body nme)) {:name nme :desc d :flags 1}))]
+                 (binding [m/*w* {:jrt sc :jrt-classes {}}]
+                   (m/impl-of "p/Pool2" k))))
+        kind (fn [sc k] (let [r (impl sc k)] (when r [(:kind r) (:owner r)])))
+        ;; no struct method: drainTasksTo (protected), invokeAllUninterruptibly and submitWithTimeout are j2g's support
+        ;; functions (m/jb5-support-calls: J2g_ForkJoinPoolDrainTasksTo and the others, called statically), not dispatch methods
+        gaps #{"drainTasksTo" "invokeAllUninterruptibly" "submitWithTimeout"}
+        missing (vec (for [k fjp-api :when (not (gaps (first k))) :when (nil? (impl scan k))] k))]
+    (check "fjp super: super.shutdownNow() reaches jrt's struct method (promoted from the embedded ForkJoinPool)"
+           (= [:promoted fjp] (kind scan ["shutdownNow" "()Ljava/util/List;"])) (pr-str (impl scan ["shutdownNow" "()Ljava/util/List;"])))
+    (check "fjp super: invokeAll, newTaskFor and submit's Future overloads reach the struct's Impl_ twins (ForkJoinPool's, before
+      AbstractExecutorService's)"
+           (every? #(= [:jrt-impl fjp] (kind scan %)) [["invokeAll" "(Ljava/util/Collection;)Ljava/util/List;"]
+                                                       ["newTaskFor" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/RunnableFuture;"]
+                                                       ["submit" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;"]]))
+    (check "fjp super: every public and protected instance method of jdk26u's ForkJoinPool reaches the struct but j2g's support
+      functions (drainTasksTo, invokeAllUninterruptibly, submitWithTimeout)"
+           (empty? missing) (pr-str missing))
+    (check "fjp super: negative controls: without the support methods on the struct shutdownNow is abstract again (nil), and so
+      is a gap (drainTasksTo) and a name the struct lacks"
+           (and (nil? (impl scan0 ["shutdownNow" "()Ljava/util/List;"])) (nil? (impl scan ["drainTasksTo" "(Ljava/util/Collection;)I"]))
+                (nil? (impl scan ["nosuch" "()V"]))))))
+
 ;; java-last-1130 (LdapLoginModule/CheckConfigs, t07869): (1) JAAS's abstract Configuration is a class-super, so that an
 ;; interpreted subclass's implicit super() finds its protected constructor (the interpreter's "No accessible constructor of
 ;; javax.security.auth.login.Configuration"); (2) VersionHelper's variant's platformFactory makes the platform's own JNDI
@@ -4015,6 +4093,7 @@
   (test-class-supers-1211)
   (test-hw-abstract)
   (test-fjp-twins)
+  (test-fjp-super)
   (test-java-last-1130)
   (test-shared-secrets-q437)
   (test-ffm-1127)

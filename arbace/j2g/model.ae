@@ -754,7 +754,7 @@
   go-mname's (JCS122: a renamed package-private family's name matches its own declarations alone)."
   [n [name desc :as k]]
   (or (some (fn [c]
-              (when-let [m (and (not (interface? c)) (find-vmethod c name desc))]
+              (if-let [m (and (not (interface? c)) (find-vmethod c name desc))]
                 (when (and (not (static? m)) (not (abstract-m? m))
                            (or (not (private? m)) (= c n)))
                   (cond
@@ -765,7 +765,18 @@
                       (cond (contains? ms (nm/impl-name base)) {:kind :jrt-impl :owner c :method m}
                             (contains? ms base) {:kind :promoted :owner c :method m}
                             :else nil))
-                    :else {:kind :class :owner c :method m}))))
+                    :else {:kind :class :owner c :method m}))
+                ;; java-dyn-1211: a method of jrt's hand-written class that its manifest does not declare but its Go struct
+                ;; has, j2g's support code's (ForkJoinPool's shutdownNow and its ExecutorService twins, out/fjp-support-forms,
+                ;; which main.ae's scan lists): the class's implementation, so that a subclass's super call (dyn's
+                ;; class-fallback, dyncf's super table) and a translated subclass's dispatch reach it, not AbstractMethodError
+                (when (and (hand-written? c) (not= c "java/lang/Object") (not (interface? c)))
+                  (let [base (nm/method-base name desc)
+                        ms (jrt/struct-methods (:jrt *w*) (go-name c))
+                        m {:name name :desc desc :flags Opcodes/ACC_PUBLIC :owner c}]
+                    (cond (contains? ms (nm/impl-name base)) {:kind :jrt-impl :owner c :method m}
+                          (contains? ms base) {:kind :promoted :owner c :method m}
+                          :else nil)))))
             (superclass-chain n))
       ;; default methods: the maximally specific one (JVMS 5.4.3.3)
       (let [cands (for [c (all-supertypes n)
