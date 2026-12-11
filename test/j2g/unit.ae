@@ -471,6 +471,38 @@
     (check "private reflection: control: a proxy's setMethod (dyn.ae, every method public) has no such rule"
            (and (some? px) (not (private-rule? px))))))
 
+;; java-dyn-1211 (:interp-framework-invoke, t08395, t05790, t05793, t05795, t05799, t05801): Method.invoke of an
+;; interpreted interface's method on an object of the world implementing it (jrt's annotation object of an
+;; interpreted annotation type, whose elements the framework runner reads by reflection) dispatches virtually to the
+;; receiver class's own public method, before dynOf (which refuses any object not made at run time). The Java forms'
+;; member entries are dyncf's setMethod's (Compiler$CFGo), the evaluator's interfaces' dyn's addInterfaceMethod
+;; (6a581f0ba). As data: their run needs the executable (the six tests at interp, the next gate build).
+
+(defn- world-dispatch?
+  "Whether a native's form has an invoker fn that calls dynReceiverMethod on the receiver's class (jrt/GetClass this)
+  before its (dynOf this)."
+  [form]
+  (boolean
+    (some (fn [f]
+            (when (and (seq? f) (= 'fn (first f)))
+              (let [xs (vec (tree-seq coll? seq f))
+                    at (fn [p] (first (keep-indexed (fn [i x] (when (p x) i)) xs)))
+                    rm (at #(and (seq? %) (= 'dynReceiverMethod (first %)) (= '(jrt/GetClass this) (second %))))
+                    d (at #(= % '(dynOf this)))]
+                (and rm d (< rm d)))))
+          (tree-seq coll? seq form))))
+
+(defn test-world-receiver-reflection []
+  (let [cf (native-form "arbace/j2g/dyncf.ae" "setMethod")
+        di (native-form "arbace/j2g/dyn.ae" "addInterfaceMethod")
+        af (native-form "arbace/j2g/dyncf.ae" "addField")]
+    (check "world receiver: dyncf's setMethod member entry dispatches an object of the world to its class's method before dynOf"
+           (and (some? cf) (world-dispatch? cf)))
+    (check "world receiver: dyn's addInterfaceMethod too (6a581f0ba)"
+           (and (some? di) (world-dispatch? di)))
+    (check "world receiver: control: dyncf's addField (an interpreted class's field, its objects all made at run time) has no such dispatch"
+           (and (some? af) (not (world-dispatch? af))))))
+
 (defn test-inner-ctor-annotations
   "JCS351 (a): a constructor's annotation records (arbace.classes.annot's C and P lines) name javac's descriptor, the one
   jrt's Constructor has (an inner class's outer instance first), and its parameters' indices follow the leading implicit
@@ -2306,6 +2338,42 @@
              (extendable-translated? manifest n) n)
       (println (str "skip  class-supers-q415: jdk/forms has no " n " yet (bin/jrt-convert update)")))))
 
+;; java-dyn-1211: the world's superclasses Arbace's own Java programs extend (ClassValues t08761, SpiProviders t08763, the
+;; class-file crop's JB5 programs) and jdk26u's module tests' ModuleReference (t08392-t08394) are class-supers: the translated
+;; ones each a class of jdk/forms, not final, not an interface, not jrt's; jrt's hand-written ones each with its class
+;; interface (JC4c's way: a hand-written class listed without one would stay a leaf, m/leaf?)
+(def ^:private dyn1211-translated
+  ["java/lang/ClassValue" "java/util/ListResourceBundle" "java/util/spi/AbstractResourceBundleProvider"
+   "java/net/spi/URLStreamHandlerProvider" "java/net/spi/InetAddressResolverProvider" "java/lang/module/ModuleReference"])
+
+(def ^:private dyn1211-jrt ["java/util/Date" "java/util/concurrent/ForkJoinTask" "java/lang/reflect/AccessibleObject"])
+
+(defn- jrt-class-interface?
+  "Is n jrt's hand-written class (go/arbace/jrt/manifest.edn) with a class interface C_I in go/arbace/jrt?"
+  [manifest n]
+  (let [simple (str/replace (last (str/split n #"/")) "$" "_")
+        decl (re-pattern (str "\\(go/type " (java.util.regex.Pattern/quote (str simple "_I")) "\\b"))]
+    (and (contains? manifest (str/replace n "/" "."))
+         (some #(re-find decl (slurp %))
+               (filter #(str/ends-with? (.getName ^java.io.File %) ".ae") (.listFiles (io/file "go/arbace/jrt")))))))
+
+(defn test-class-supers-1211 []
+  (let [manifest (set (map str (keys (read-string (slurp "go/arbace/jrt/manifest.edn")))))
+        ok? (partial extendable-translated? manifest)
+        ci? (partial jrt-class-interface? manifest)
+        listed (set dyn/sub-supers)
+        all (concat dyn1211-translated dyn1211-jrt)]
+    (check "class-supers-1211: every class is listed (model/class-supers, dyn/sub-supers)"
+           (every? listed all) (pr-str (remove listed all)))
+    (check "class-supers-1211: the translated ones are classes of jdk/forms, not final, not interfaces, not jrt's"
+           (every? ok? dyn1211-translated) (pr-str (remove ok? dyn1211-translated)))
+    (check "class-supers-1211: jrt's hand-written ones have their class interfaces (Date_I, ForkJoinTask_I, AccessibleObject_I)"
+           (every? ci? dyn1211-jrt) (pr-str (remove ci? dyn1211-jrt)))
+    (check "class-supers-1211: negative controls: jrt's AtomicInteger (no class interface) and a translated class fail the
+      class-interface judge; ModuleDescriptor (final) fails the translated judge and is not listed"
+           (and (not (ci? "java/util/concurrent/atomic/AtomicInteger")) (not (ci? "java/lang/ClassValue"))
+                (not (ok? "java/lang/module/ModuleDescriptor")) (not (listed "java/lang/module/ModuleDescriptor"))))))
+
 ;; java-last-1130 (LdapLoginModule/CheckConfigs, t07869): (1) JAAS's abstract Configuration is a class-super, so that an
 ;; interpreted subclass's implicit super() finds its protected constructor (the interpreter's "No accessible constructor of
 ;; javax.security.auth.login.Configuration"); (2) VersionHelper's variant's platformFactory makes the platform's own JNDI
@@ -3856,6 +3924,7 @@
   (test-dynsub-clone)
   (test-class-supers-r54)
   (test-class-supers-q415)
+  (test-class-supers-1211)
   (test-java-last-1130)
   (test-shared-secrets-q437)
   (test-ffm-1127)
@@ -3876,6 +3945,7 @@
   (test-lookup-call)
   (test-invokers)
   (test-private-reflection)
+  (test-world-receiver-reflection)
   (test-inner-ctor-annotations)
   (test-program-meta)
   (test-reflective-sites)
