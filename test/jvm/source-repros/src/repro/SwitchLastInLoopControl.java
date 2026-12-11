@@ -38,4 +38,32 @@ public class SwitchLastInLoopControl {
         }
         throw new Error();
     }
+
+    // a switch in an if in a loop, its default an exit and its breaks reaching the statement after it (String.translateEscapes'
+    // shape): no case's break is the loop's exit
+    static int escapes(char[] chars) {
+        int from = 0;
+        int to = 0;
+        while (from < chars.length) {
+            char ch = chars[from++];
+            if (ch == '\\') {
+                ch = from < chars.length ? chars[from++] : '\0';
+                switch (ch) {
+                    case 'n':
+                        ch = '\n';
+                        break;
+                    case '\\':
+                        break;
+                    case '\r':
+                        continue;
+                    default:
+                        throw new IllegalArgumentException("bad " + ch);
+                }
+            }
+
+            chars[to++] = ch;
+        }
+
+        return to;
+    }
 }

@@ -1,5 +1,8 @@
 package repro;
 
+import java.util.Collection;
+import java.util.List;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 public class MethodReferenceDesugaredControl {
@@ -14,6 +17,11 @@ public class MethodReferenceDesugaredControl {
                 return () -> super.plain();
             }
         };
+    }
+
+    static boolean removeAll(Collection<?> c, List<Object> l) {
+        Objects.requireNonNull(c);
+        return l.removeIf(e -> c.contains(e));
     }
 
     interface Pair {

@@ -1,9 +1,13 @@
 package repro;
 
+import java.util.Collection;
+import java.util.List;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 // the control of MethodReferenceDesugared: the same calls written as lambdas (their methods' parameters the instantiated ones,
-// no null check, named after the method), and references javac keeps as direct handles
+// no null check, named after the method), references javac keeps as direct handles, and a lambda after a statement that
+// null-checks what it captures (Vector.removeAll's shape: the null check a statement of its own, not a bound reference's)
 public class MethodReferenceDesugaredControl {
     interface Pair {
         void m(Integer a, Integer b);
@@ -42,5 +46,10 @@ public class MethodReferenceDesugaredControl {
                 return () -> super.plain();
             }
         };
+    }
+
+    static boolean removeAll(Collection<?> c, List<Object> l) {
+        Objects.requireNonNull(c);
+        return l.removeIf(e -> c.contains(e));
     }
 }

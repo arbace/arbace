@@ -14,8 +14,14 @@ switch falls through). The decompiler took the case's yield for a statement afte
   that statement's switch expression; the reloads are replaced by the values the spill stored, the result's temporary folded
   into the yield (yield x, also as a synchronized statement's last), and a pattern switch's selector temporary that javac stored
   before the spill folded into the selector, as SwitchPatternMatchProcessor folds it;
-- IfHelper.flattenScopedElse matches a local's reuse by its slot (not its name), and MethodProcessor condenses the sequences it
+- IfHelper.flattenScopedElse matches a local's reuse by its slot (not its name; one of the same name whose entry starts at the
+  tail's first instruction, after no store, is the same variable: javac's table writes a local assigned in an || condition
+  twice, ArrayPrefixHelpers' compute), and MethodProcessor condenses the sequences it
   flattened (SequenceHelper.condenseSequences), so a local of the spill's reused slot needs no bare block.
+The stack's evidence is held to javac's shapes (the nine's java.base, source-repros' SwitchExpressionSpillControl): a switch
+end is a block a case falls into with an operand dropped, never a case's athrow or return nor a block a case's goto reaches
+(ObjectStreamClass.FieldReflector's vals[offsets[i]] = switch ...), and a jump leaves values on the stack only with two or
+more (KeyUtil.hashAlgFromHSS' return switch in a try, its result alone).
 Known beside it, not fixed (the route has none): a one-case switch expression with no operand below whose case holds a
 synchronized statement (it falls through into the code after it); a pattern switch expression with a synchronized case; a
 guarded pattern switch expression with an operand below it and no try.
@@ -64,7 +70,7 @@ guarded pattern switch expression with an operand below it and no try.
  import java.util.Map;
  
  public final class StackDepths {
-@@ -82,6 +85,258 @@ public final class StackDepths {
+@@ -82,6 +85,275 @@ public final class StackDepths {
          return depths;
      }
  
@@ -145,6 +151,7 @@ guarded pattern switch expression with an operand below it and no try.
 +                int outer = before[s].getStack().size() - 1;
 +                Set<Integer> found = new HashSet<>();
 +                Set<Integer> seen = new HashSet<>();
++                Set<Integer> jumped = new HashSet<>();
 +                Deque<Integer> walk = new ArrayDeque<>();
 +                walk.push(Integer.valueOf(branch.getDefaultDestination()));
 +                for (int at : branch.getDestinations()) {
@@ -158,17 +165,33 @@ guarded pattern switch expression with an operand below it and no try.
 +                    }
 +
 +                    Instruction instr = seq.getInstr(j);
++                    if (instr.opcode == 191 || instr.opcode >= 172 && instr.opcode <= 177) {
++                        // a case that throws or returns leaves the switch expression with no join (FieldReflector's
++                        // vals[offsets[i]] = switch (c) { case 'L' -> ...; default -> throw new InternalError(); }: its athrow
++                        // drops the operands, no end of the switch)
++                        continue;
++                    }
++
 +                    if (keeps(before[j], instr, cl) < outer) {
-+                        found.add(Integer.valueOf(j));
++                        // an end a case falls into (no jump marks the join); one a case's goto reaches is a block's start
++                        // already, its block merged with the goto's as before (FieldReflector's vals[offsets[i]] = switch ...:
++                        // the aastore after the case's goto)
++                        if (!jumped.contains(Integer.valueOf(j))) {
++                            found.add(Integer.valueOf(j));
++                        }
++
 +                        continue;
 +                    }
 +
 +                    if (instr instanceof JumpInstruction jump) {
 +                        walk.push(Integer.valueOf(jump.destination));
++                        jumped.add(Integer.valueOf(jump.destination));
 +                    } else if (instr instanceof SwitchInstruction inner) {
 +                        walk.push(Integer.valueOf(inner.getDefaultDestination()));
++                        jumped.add(Integer.valueOf(inner.getDefaultDestination()));
 +                        for (int at : inner.getDestinations()) {
 +                            walk.push(Integer.valueOf(at));
++                            jumped.add(Integer.valueOf(at));
 +                        }
 +                    }
 +
@@ -413,7 +436,7 @@ guarded pattern switch expression with an operand below it and no try.
  import java.util.Set;
  
  public final class DeadCodeHelper {
-@@ -520,6 +521,36 @@ public final class DeadCodeHelper {
+@@ -520,6 +521,38 @@ public final class DeadCodeHelper {
      }
  
      public static void mergeBasicBlocks(ControlFlowGraph graph) {
@@ -423,7 +446,9 @@ guarded pattern switch expression with an operand below it and no try.
 +    // a block a jump leaves with values on the stack kept apart from its one successor (Arbace's patch 0030, the decompiler
 +    // route's t06413: a switch expression of one case whose yield leaves a try or a synchronized block, int i = 2 + switch (n)
 +    // { default -> { synchronized (o) { yield 1; } } }: the yield's goto past the handler carries 2 and the result, merged,
-+    // the code after the switch read as the case's)
++    // the code after the switch read as the case's). Only with an operand under the result (a depth of two or more): a switch
++    // expression's result alone at the join (KeyUtil.hashAlgFromHSS' return switch (num) { case 5, 6 -> X; default -> throw ...; })
++    // is the jump's block and the return merged, as before
 +    private static boolean jumpsWithStack(Map<Integer, Integer> depths, BasicBlock block, BasicBlock next) {
 +        FullInstructionSequence seq = DecompilerContext.getContextProperty(DecompilerContext.CURRENT_METHOD_SEQUENCE);
 +        if (depths == null || seq == null || next.getInstrOldOffsets().isEmpty() || block.getInstrOldOffsets().isEmpty()) {
@@ -432,7 +457,7 @@ guarded pattern switch expression with an operand below it and no try.
 +
 +        int start = next.getInstrOldOffsets().get(0);
 +        Integer depth = depths.get(Integer.valueOf(start));
-+        if (depth == null || depth == 0) {
++        if (depth == null || depth < 2) {
 +            return false;
 +        }
 +
@@ -450,7 +475,7 @@ guarded pattern switch expression with an operand below it and no try.
          boolean merged;
          int originBlocksCount;
          do {
-@@ -540,7 +571,7 @@ public final class DeadCodeHelper {
+@@ -540,7 +573,7 @@ public final class DeadCodeHelper {
                              }
                          }
  
@@ -461,12 +486,22 @@ guarded pattern switch expression with an operand below it and no try.
                              next.getSeq().clear();
 --- a/decompiler/modules/decompiler/IfHelper.java
 +++ b/decompiler/modules/decompiler/IfHelper.java
-@@ -3089,7 +3089,7 @@ public final class IfHelper {
+@@ -3070,6 +3070,9 @@ public final class IfHelper {
+         return changed;
+     }
+ 
++    // a local's slot reused in the tail ends its scope (Arbace's patch 0043: by the slot, a local of the same name too, t06414's
++    // int dummy in sibling blocks); one of the same name whose entry starts at the tail's first instruction, after no store of
++    // its own, is the same variable (javac's table writes a local assigned in an || condition twice: ArrayPrefixHelpers' compute)
+     private static boolean scopeEndsBefore(RootStatement root, IfStatement ifSt, Statement tail) {
+         StructLocalVariableTableAttribute attr = root.mt.getLocalVariableAttr();
+         if (attr == null) {
+@@ -3089,7 +3092,7 @@ public final class IfHelper {
          for (StructLocalVariableTableAttribute.LocalVariable dead : vars) {
              if (dead.getStart() < condition && dead.getEnd() <= range.start) {
                  for (StructLocalVariableTableAttribute.LocalVariable reuse : vars) {
 -                    if (reuse.getVersion().var == dead.getVersion().var && !reuse.getName().equals(dead.getName()) && reuse.getStart() >= dead.getEnd() && reuse.getStart() >= range.start && reuse.getStart() <= range.end) {
-+                    if (reuse.getVersion().var == dead.getVersion().var && reuse != dead && reuse.getStart() >= dead.getEnd() && reuse.getStart() >= range.start && reuse.getStart() <= range.end) {
++                    if (reuse.getVersion().var == dead.getVersion().var && reuse != dead && (!reuse.getName().equals(dead.getName()) || reuse.getStart() > range.start) && reuse.getStart() >= dead.getEnd() && reuse.getStart() >= range.start && reuse.getStart() <= range.end) {
                          return true;
                      }
                  }
