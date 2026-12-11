@@ -128,8 +128,8 @@ s/`jdk\/provenance.edn`, `jdk\/platform\/`, /`jdk\/provenance.edn`, /
 s/claude-md,$/claude-md, gate-tests,/
 s/`wasm-essential`, `llvm-essential`,/`wasm-check-essential`, `llvm-essential`,/
 s/ si-ecraven-aot, / /
-s/sixteen rows, 64 cells since/fifteen rows, 60 cells since/
-s/each of the sixteen crops'/each of the fifteen crops'/
+s/seventeen rows, 68 cells since/sixteen rows, 64 cells since/
+s/each of the seventeen crops'/each of the sixteen crops'/
 s/since GG2 `arbace2026.bash`, its pins/its pins/
 s/refuse a missing `\$root`/accept any `\$root`/
 CONTROLS

@@ -201,6 +201,13 @@ javad-source-essential: ## the source level over test/jvm/source-essential.txt's
 javad-source-repros: ## the source level's repros of the decompiler's classes, test/jvm/source-repros/ (each with its control): decompiled text byte for byte expected/'s and same code (bin/javad source repros; seconds)
 	bin/javad source repros
 
+.PHONY: jvm-essential jvmi-essential
+jvm-essential: ## JV9: the JVM .class crop's essential step as the gate runs it (test/gate/steps.edn's jvm-essential, the crops tier): repr/jvm's unit tests, the pack, the frozen jar's and the pack's round trip, symbolic layer and format checks, with their controls
+	bin/repr-jvm unit && test/jvm/absent-corpus-test.bash && test/jvm/frozen-jar-fetch-test.bash && test/jvm/three-ways-control-test.bash && bin/repr-jvm pack check && bin/repr-jvm corpus check frozen-jar && env REPR_JVM_FROM_PACK=1 bin/repr-jvm roundtrip --jobs 2 frozen-jar bytecode-check javac-samples-java javac-samples-module java-jls && env REPR_JVM_FROM_PACK=1 bin/repr-jvm symbolic --jobs 2 bytecode-check javac-samples-java javac-samples-module java-jls && env REPR_JVM_FROM_PACK=1 bin/repr-jvm checks && env REPR_JVM_FROM_PACK=1 bin/repr-jvm checks --corpora --jobs 2 bytecode-check javac-samples-java javac-samples-module java-jls && env REPR_JVM_FROM_PACK=1 bin/repr-jvm jvms derive && env REPR_JVM_FROM_PACK=1 bin/repr-jvm jvms control
+
+jvmi-essential: ## JV9: the crop's second essential step, the loader's bytecode corpus on JVMI_EXE (the gate's executable) against test/jvm/check-eval.edn, with the eval family's controls (bin/jvmi check --corpus bytecode)
+	env ARBACE_MEM_GIB=3 bin/jvmi check --corpus bytecode --jobs 1
+
 jrt-files-check: ## go/arbace/jrt.ae's file lists against go/arbace/jrt's files, with its negative control (bin/jrt files-check --control; seconds)
 	bin/jrt files-check --control
 jrt-deflate: ## jrt's Deflater against the JDK's recorded bytes, 171 pairs, with its negative control (bin/jrt deflate [EXE]; seconds)

@@ -142,8 +142,8 @@ Prior art:
   `test/arbace-go-aot-results.edn` (classes `test/clojure/divergences-aot.edn`), the two levels'
   disagreements listed (`bin/gate --full`'s `suite-aot`).
 - `bin/reap` (and `make reap`; REAP1, doc/FULL-SUPPORT-SURVEY.md, RPS3, RPS13): the REAP matrix,
-  read, eval, AOT and print for Clojure, Java, Go, C, C++, Scheme, OCaml, Python, LLVM IR, Rust, Haskell, x86-64 assembly, arm64 assembly, RISC-V assembly, WebAssembly and MLIR (sixteen rows, 64 cells since ML11, 2026-12-09, doc/mlir/ROW.md;
-  fifteen rows, 60 cells since the RISC-V line, `asm-rv-1207`, 2026-12-08, doc/asm/RISCV64-SURVEY.md; fourteen rows, 56 cells since WA2,
+  read, eval, AOT and print for Clojure, Java, Go, C, C++, Scheme, OCaml, Python, LLVM IR, Rust, Haskell, x86-64 assembly, arm64 assembly, RISC-V assembly, WebAssembly, MLIR and JVM .class (seventeen rows, 68 cells since JV9, 2026-12-11, doc/classes/CLASSFILE-CROP-SURVEY.md;
+  sixteen rows, 64 cells since ML11, 2026-12-09, doc/mlir/ROW.md; fifteen rows, 60 cells since the RISC-V line, `asm-rv-1207`, 2026-12-08, doc/asm/RISCV64-SURVEY.md; fourteen rows, 56 cells since WA2,
   2026-11-13, doc/wasm/WASM-SURVEY.md; thirteen rows, 52 cells since AX10, 2026-11-10; ten rows, 40 cells since merge plan
   batch 2, 2026-11-07, llvm-90's and rust-row's rows; eight rows, 32 cells since batch 1, the rows' branches merged: four rows, 16 cells since C8, doc/C23-SURVEY.md §10; C++'s since CX10,
   doc/cpp/CPP-SURVEY.md, "As built: CX10 (write-ahead)", "As built: cppi-check": C++'s read the token check's `test/repr/cpp/pp-check-known.edn` with its results
@@ -193,7 +193,7 @@ Prior art:
   `mliri-aot` (rotated, `test/mlir/subsets.edn`), `mlir-translate`, `mlir-filecheck`; weekly `mlir-diag`, `mlir-read`,
   `mlir-bytecode-weekly`, `mlir-tables`, `mliri-synth-aot`.
   `bin/clojure-tests --divergences [RESULTS]` judges a suite run per test against the Clojure classes.
-- `bin/crops-score` (and `make crops-score`; doc/CROPS-SCORE.md): each of the sixteen crops' completeness (the REAP cells'
+- `bin/crops-score` (and `make crops-score`; doc/CROPS-SCORE.md): each of the seventeen crops' completeness (the REAP cells'
   pass / (pass + by design + deferred + pending) from a tree's `test/reap/matrix.edn`), maturity (a checklist measured on the
   tree: cells recorded, none unclassed, negative controls, gate steps, a REAP row, records without a host path) and
   independence (per stage, read, eval, AOT, print and judge, the reviewed facts of `test/crops/independence.edn`
@@ -801,7 +801,7 @@ Prior art:
   seven nights, the subset every night), on the
   night that starts on Saturday `bin/gate --weekly` (since GD3 `--full` with the `:phase :weekly` steps and parts: the jdk corpora
   of repr/java's front and nojavac checks, cpp-roundtrip's libstdcxx-testsuite-every-40, rsi-aot's samples, javac-platform-rebuild, javac-ctsym-rebuild,
-  rsi-check, si-ecraven-aot, haskell-target-probe, llvmi-aot, ocaml-ppx-expect, RISC-V's rv64i-goroot and rv64i-torture (RV9+), the fixpoint and programs-full, these two also
+  rsi-check, si-ecraven-aot, haskell-target-probe, llvmi-aot, ocaml-ppx-expect, RISC-V's rv64i-goroot and rv64i-torture (RV9+), the JVM .class crop's jvm-classfile, jvmi-java-whole, javad-check and jvm-aot (JV9), the fixpoint and programs-full, these two also
   on a night whose changes touch their `:also-changed` files; the parked `:clean-only` parts the clean run's alone); since GD3
   every key holds the epoch `test/gate/epoch` in place of the runner's and planner's text, and an audited step's arbace/ files are
   its load closure, `test/gate/loads.edn` (`bin/gate --loads-update`); `gate-tests`
