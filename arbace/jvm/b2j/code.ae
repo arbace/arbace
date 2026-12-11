@@ -465,6 +465,22 @@
     :else (let [[ps ret] (t/method-desc desc)]
             (str "'" (java-type ret) " " (java-type (str "L" owner ";")) "." name "(" (str/join ", " (map java-type ps)) ")'"))))
 
+(def ^:private var-handle-modes
+  "VarHandle's access mode methods (jdk26u's VarHandle.AccessMode): signature polymorphic (JVMS 2.9.3)."
+  #{"get" "set" "getVolatile" "setVolatile" "getOpaque" "setOpaque" "getAcquire" "setRelease"
+    "compareAndSet" "compareAndExchange" "compareAndExchangeAcquire" "compareAndExchangeRelease"
+    "weakCompareAndSetPlain" "weakCompareAndSet" "weakCompareAndSetAcquire" "weakCompareAndSetRelease"
+    "getAndSet" "getAndSetAcquire" "getAndSetRelease" "getAndAdd" "getAndAddAcquire" "getAndAddRelease"
+    "getAndBitwiseOr" "getAndBitwiseOrRelease" "getAndBitwiseOrAcquire" "getAndBitwiseAnd" "getAndBitwiseAndRelease"
+    "getAndBitwiseAndAcquire" "getAndBitwiseXor" "getAndBitwiseXorRelease" "getAndBitwiseXorAcquire"})
+
+(defn- sig-poly?
+  "Whether owner.name is signature polymorphic (JVMS 2.9.3): MethodHandle's invoke and invokeExact, VarHandle's access modes.
+  The call site's descriptor is the call's own (no method of the world has it): resolved as such, never NoSuchMethodError."
+  [^String owner ^String name]
+  (or (and (= owner "java/lang/invoke/MethodHandle") (contains? #{"invoke" "invokeExact"} name))
+      (and (= owner "java/lang/invoke/VarHandle") (contains? var-handle-modes name))))
+
 (defn- resolved-static?
   "Whether the method resolution of owner.name desc selects (JVMS 5.4.3.3: the class and its superclasses, then its
   superinterfaces) is static: true, false, or nil when b2j cannot tell (an array, a class neither lifted nor the world's, no such
@@ -497,7 +513,8 @@
   (let [[params ret] (t/method-desc desc)
         [xs sim] (popn sim (count params))
         args (mapv arg-expr xs params)
-        missing (when-not (or (str/starts-with? owner "[") (and (= name "<init>") (= :UT (:k (peek (:stack sim))))))
+        missing (when-not (or (str/starts-with? owner "[") (and (= name "<init>") (= :UT (:k (peek (:stack sim)))))
+                              (and (= op 'invokevirtual) (sig-poly? owner name)))
                   (method-missing op owner name desc))]
     (if missing
       (let [[r sim] (if (= op (quote invokestatic)) [nil sim] (pop1 sim))
@@ -510,7 +527,8 @@
                         (update :locals (fn [ls] (mapv #(if (= k %) nk %) ls)))))
                   sim)]
         (link-error sim "NoSuchMethodError" missing ret))
-    (if-let [icce (when (and (not= name "<init>") (not (str/starts-with? owner "[")) (#{'invokestatic 'invokevirtual 'invokeinterface} op))
+    (if-let [icce (when (and (not= name "<init>") (not (str/starts-with? owner "[")) (#{'invokestatic 'invokevirtual 'invokeinterface} op)
+                             (not (sig-poly? owner name)))
                     (let [st (resolved-static? owner name desc)]
                       (cond (and (= op 'invokestatic) (false? st)) (str "Expected static method '" (java-type (str "L" owner ";")) "." name "'")
                             (and (not= op 'invokestatic) (true? st)) (str "Expecting non-static method '" (java-type (str "L" owner ";")) "." name "'"))))]
@@ -529,7 +547,7 @@
             args (mapv arg-expr (rest rxs) params)]
         (if (str/starts-with? owner "[")
           (push-result sim (list* (symbol (str "." (t/member-name name))) (arr r owner) args) ret)
-          (let [sig-poly (and (= owner "java/lang/invoke/MethodHandle") (#{"invoke" "invokeExact"} name))
+          (let [sig-poly (and (= op 'invokevirtual) (sig-poly? owner name))
                 head (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name name))) params)
                 recv (if (and (= op (quote invokeinterface)) (not= (:e r) (quote this)) (some? (:e r)))
                        (list (quote cast) (t/class-sym owner) (list (quote arbace.jvm.b2j.Rt/iface) (:e r) (t/class-sym owner)))
