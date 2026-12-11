@@ -16,7 +16,8 @@
 (ns jvm.unit
   (:require [arbace.repr.jvm :as jvm]
             [arbace.repr.jvm.full :as full]
-            [arbace.repr.jvm.symbolic :as sym]))
+            [arbace.repr.jvm.symbolic :as sym]
+            [arbace.walk]))
 
 (def pool
   '(pool
@@ -89,7 +90,11 @@
   (let [[r _ f] (jvm/roundtrip padded)
         code-form (some #(when (and (seq? %) (= 'Code (first %))) %) (nth (nth f 5) 1))]
     (report "a switch's padding not zero: printed back" (= r :pass) (str r))
-    (report "a switch's padding not zero: the code kept as bytes" (= 'hex (first (nth code-form 3))) (pr-str (take 4 code-form))))
+    ;; JVMS 6.5 gives the padding no value: the code an instruction sequence, the padding's bytes stated after the operands
+    (report "a switch's padding not zero: stated after the operands" (= 'insns (first (nth code-form 3)))
+            (pr-str (take 4 code-form)))
+    (report "a switch's padding not zero: its bytes" (some #{'[10 tableswitch 20 1 2 [30 40] [1]]} (rest (nth code-form 3)))
+            (pr-str (take 3 (rest (nth code-form 3))))))
   ;; the class attribute Weird renamed LineNumberTable (its name index 27 -> 30): its two bytes are no table of that name
   (let [f (vec unit-class)
         attrs (apply list 'attrs (map #(if (= 'attr (first %)) (list 'attr 30 (nth % 2)) %) (rest (nth f 6))))
@@ -209,5 +214,19 @@
     (report "symbolic: stated choices, the same class bare" (= (sym/bare ks) sym-class) "")
     (report "symbolic: stated choices, the method order kept" (= [1 0] (vec (jvm/choice-of ks 'method-order))) (pr-str (jvm/choice-of ks 'method-order)))
     (report "symbolic: stated choices kept print byte for byte" (java.util.Arrays/equals kb (jvm/assemble ks)) "")))
+
+
+;; a switch's padding not zero in symbolic forms (b2j lifts from them: the bytecode corpus's plain49/m0110): the symbolic class's
+;; tableswitch padded with sevens in its :full forms, read symbolic, assembled byte for byte, the bare forms without it
+(let [f (full/decode (jvm/assemble sym-class))
+      pad7 (fn [x] (if (and (vector? x) (number? (first x)) (= 'tableswitch (second x)))
+                     (let [n (mod (- 4 (mod (inc (long (first x))) 4)) 4)] (if (pos? n) (conj x (vec (repeat n 7))) x))
+                     x))
+      padded (full/encode (arbace.walk/postwalk pad7 f))
+      s (jvm/symbolic (full/decode padded))
+      sw #(some (fn [x] (when (and (vector? x) (= 'tableswitch (first x))) x)) (tree-seq coll? seq %))]
+  (report "a switch's padding not zero: symbolic, stated" (= 7 (first (peek (sw s)))) (pr-str (sw s)))
+  (report "a switch's padding not zero: symbolic, assembled byte for byte" (java.util.Arrays/equals ^bytes padded ^bytes (jvm/assemble s)) "")
+  (report "a switch's padding not zero: bare, set aside" (= (sym/bare s) sym-class) (pr-str (sw (sym/bare s)))))
 
 (System/exit (if (zero? @failures) 0 1))

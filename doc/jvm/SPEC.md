@@ -125,12 +125,12 @@ falls), the mnemonic JVMS 6.5's (`arbace.repr.jvm.ops`, 202 instructions). Opera
 | INDEX | `invokedynamic` (its two zero bytes implied; stated after INDEX when they are not zero) |
 | ATYPE | `newarray` (T_BOOLEAN 4 ... T_LONG 11) |
 | INDEX DIMENSIONS | `multianewarray` |
-| DEFAULT LOW HIGH [OFFSET ...] | `tableswitch` (the padding implied by the PC: zero bytes) |
-| DEFAULT [[MATCH OFFSET] ...] | `lookupswitch` |
+| DEFAULT LOW HIGH [OFFSET ...] | `tableswitch` (the padding implied by the PC: zero bytes; `[BYTE ...]`, every padding byte, stated after the operands when one is not zero, JVMS 6.5 giving them no value) |
+| DEFAULT [[MATCH OFFSET] ...] | `lookupswitch` (the padding as `tableswitch`'s) |
 | MNEMONIC INDEX [CONST] | `wide` (`[pc wide iload 300]`, `[pc wide iinc 300 -1]`) |
 
-A code array whose bytes are no instruction sequence (a reserved or unassigned opcode, an instruction past the end, a switch's
-padding not zero, a `wide` of another instruction) is kept as `(hex "...")` in place of `insns`: its verdict is JV3's and the
+A code array whose bytes are no instruction sequence (a reserved or unassigned opcode, an instruction past the end, a `wide`
+of another instruction) is kept as `(hex "...")` in place of `insns`: its verdict is JV3's and the
 loader's.
 
 ### 3.2 StackMapTable frames (JVMS 4.7.4)

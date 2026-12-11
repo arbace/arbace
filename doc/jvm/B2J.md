@@ -42,7 +42,7 @@ through b2j's loader (what `bin/b2j run` does), or eagerly, a closure lifted and
 The command, `bin/b2j` (the executable `B2J_EXE`, else `JVMI_EXE`, else `ARBACE_HOST_EXE`):
 
 ```
-bin/b2j lift [-o DIR] PATH...                                   the forms, one a class (stdout or DIR/NAME.ae)
+bin/b2j lift [-o DIR] PATH...                                   the forms, one a class on stdout; with -o a file a top-level class (below)
 bin/b2j run [--child-first] [-cp CP] [-DNAME=VALUE]... MAIN [ARG...]
 bin/b2j run [--child-first] [-cp CP] --init NS [PRE...]
 bin/b2j units [--only NAME,...]                                 the unit cases (§10)
@@ -52,6 +52,25 @@ A class the run needs that b2j refuses: stderr's one line `b2j: refused KIND CLA
 `nameDESC`), status 3 (no other status of the run is 3: jtreg's are 0, 1, 97 and the launcher's 126). Under an address-space
 cap (`ulimit -v`, `bin/lib/limit.bash`'s) `bin/b2j` sets `GOMEMLIMIT` to what the cap leaves the heap (§9). `B2J_TRACE=1`
 traces each load, `B2J_HEAP=1` the live heap after each.
+
+### The forms on disk
+
+`bin/b2j lift -o DIR` writes what j2g reads (the AOT route, `bin/jvmi aot-b2j`): a directory's or a jar's classes, lifted
+together, one file a top-level class, `DIR/p/q/C.ae`, the classes of its nest nested in it as member classes (the Java forms'
+private access is the nest's, by the top-level class: an enum constant's body calling its enum's private constructor), and a
+named package's file begins with `(in-ns 'p.q)`. Without the in-ns j2g's world takes a file as the unnamed package's (its
+`unnamed-package`) and declares `p/q/C` under the binary name `p.q.C`: every reference to it unresolved and, a root of the
+program, j2g dying with "root class not found" (2026-12-10, the batch's proof of aot-b2j). A member class is named by its binary
+name's suffix after its nearest lifted enclosing class whose suffix reads back as a symbol (`EnumsRecords$Op$1` the member
+`Op$1` of `EnumsRecords`: `1`, printed, reads as a number, `1Local` not at all); an anonymous or local class of a top-level
+class (`Main$1`, `Main$1Local`) keeps a top-level form of its own (`klass/assemble-printable`), with the option `:nest-host`
+of its class file's `NestHost` (doc/classes/SPEC.md §4.1; until 2026-12-11 none, its private access to its nestmates then
+refused by j2g's analysis: the AOT route's t06103, t06392). What the interpreter's host gives a lifted class after its
+definition (below: Enums, What reflection reads) the forms for j2g state (`klass/for-j2g`): an enum `^{:enum :as-written}`
+(an enum to j2g's registration, `Class.isEnum` and its constants from `$VALUES`, none of `^:enum`'s derived members), the
+class file's reflected attributes its `:class-data` (`b2j.attrs`' data, j2g's registration's in place of the data it derives:
+a nested class's `InnerClasses` flags `Class.getModifiers`', not the forms' `^:static`). The AOT lift asks no `canExtend`
+(`*compiled*`): a world superclass the interpreter cannot extend (its dyn adapters') j2g compiles as repr/java's subclasses.
 
 ## 2. The method body
 
