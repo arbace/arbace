@@ -306,9 +306,34 @@ cases_part() {
   else printf '%s\t%s\tfail\tstatus %s: %s\n' "$id" "${id%%/*}" "$st" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/part.err" | tr '\t' ' ' | cut -c1-200)" >> "$res"; fi
 }
 
+# limit_hit ST CPULOG CPU: whether a limited run (bin/lib/limit.bash) ended at its limit: the wall cap (124), SIGXCPU (152), or
+# a SIGKILL (137) after at least 90 % of its CPU limit CPU in user and system seconds (CPULOG, ARBACE_CPU_LOG's line): not the
+# OOM killer's or a self-kill's 137
+limit_hit() {
+  case $1 in
+    124|152) return 0 ;;
+    137) awk -F'\t' -v c="$3" 'END { exit !($3 + $4 >= 0.9 * c) }' "$2" ;;
+    *) return 1 ;;
+  esac
+}
+
+# mutant_run OUT EXE VERB SET I: test/jvm/eval_b2j_cases.ae's VERB for mutant I of SET (bytecode-mutant-classfile, -lifted) in a
+# process of its own under limited 60 (a CPU limit of 300 s), its output into OUT; its status, 0 when it printed, else 1, or
+# 3 when it ran into its limit (limit_hit), its stderr in $work/mref.err; the CPU log ARBACE_CPU_LOG's when set
+mutant_run() {
+  local out=$1 exe=$2 st=0; shift 2
+  : > "$work/mref.cpu"
+  (cd "$root" && ARBACE_CPU_LOG=$work/mref.cpu ARBACE_PATH=$root limited 60 "$exe" test/jvm/eval_b2j_cases.ae "$@") > "$out" 2> "$work/mref.err" || st=$?
+  [ -z "${ARBACE_CPU_LOG:-}" ] || cat "$work/mref.cpu" >> "$ARBACE_CPU_LOG"
+  if [ "$st" = 0 ] && [ -s "$out" ]; then return 0
+  elif limit_hit "$st" "$work/mref.cpu" 300; then return 3
+  else echo "$st" > "$work/mref.st"; return 1; fi
+}
+
 # mutant_refs EXE OUT: the verifying mutants' class-file runs (test/jvm/eval_b2j_cases.ae's references for b2j's), each in a
-# process of its own under the memory cap: OUT a line each, ID ran OUTCOME, or ID died "status S: ..." (the loader's run did
-# not survive: no reference)
+# process of its own under the memory cap: OUT a line each, ID ran OUTCOME, ID timeout WHY (the run did not end within its
+# limit: the reference that b2j's run must reach the same limit, mutant_timeouts), or ID died "status S: ..." (the loader's
+# run did not survive otherwise: no reference)
 mutant_refs() {
   local exe=$1 out=$2 set i st o
   # JVMI_REFS_KEEP=1: a reference made before on the same executable kept (the class files' runs do not depend on b2j)
@@ -316,10 +341,32 @@ mutant_refs() {
   : > "$out"
   (export ARBACE_PATH=$root; cd "$root" && limited 120 "$exe" test/jvm/eval_b2j_cases.ae bytecode-mutant-ids) > "$work/mutant-ids.txt"
   while read -r set i; do
-    st=0; o=$(cd "$root" && ARBACE_PATH=$root limited 60 "$exe" test/jvm/eval_b2j_cases.ae bytecode-mutant-classfile "$set" "$i" 2> "$work/mref.err") || st=$?
-    if [ "$st" = 0 ] && [ -n "$o" ]; then printf 'bytecode/mutant/%s/m%04d\tran\t%s\n' "$set" "$i" "$o"
-    else printf 'bytecode/mutant/%s/m%04d\tdied\tdied, status %s: %s\n' "$set" "$i" "$st" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/mref.err" | tr '\t' ' ' | cut -c1-200)"; fi
+    st=0; mutant_run "$work/mref.out" "$exe" bytecode-mutant-classfile "$set" "$i" || st=$?
+    case $st in
+      0) printf 'bytecode/mutant/%s/m%04d\tran\t%s\n' "$set" "$i" "$(cat "$work/mref.out")" ;;
+      3) printf 'bytecode/mutant/%s/m%04d\ttimeout\tthe class files'"'"' run did not end within the limit (limited 60: %s s of CPU)\n' "$set" "$i" \
+                "$(awk -F'\t' 'END { printf "%.0f", $3 + $4 }' "$work/mref.cpu")" ;;
+      *) printf 'bytecode/mutant/%s/m%04d\tdied\tdied, status %s: %s\n' "$set" "$i" "$(cat "$work/mref.st")" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/mref.err" | tr '\t' ' ' | cut -c1-200)" ;;
+    esac
   done < "$work/mutant-ids.txt" >> "$out"
+}
+
+# mutant_timeouts EXE REFS RES: each mutant whose class files' run did not end within the limit (REFS' timeout lines) run by b2j
+# in a process of its own under the same limit (bytecode-mutant-lifted), then judged (bytecode-mutant-timeout: a pass when it
+# reached the limit too, and its negative control), its rows into RES; a run that died otherwise judged as what it printed
+mutant_timeouts() {
+  local exe=$1 refs=$2 res=$3 id set i st
+  while IFS=$'\t' read -r id st _; do
+    [ "$st" = timeout ] || continue
+    set=${id#bytecode/mutant/}; i=$((10#${set##*/m})); set=${set%/m*}
+    st=0; mutant_run "$work/mlift.out" "$exe" bytecode-mutant-lifted "$set" "$i" || st=$?
+    case $st in
+      3) echo timeout > "$work/mlift.out" ;;
+      0) ;;
+      *) printf '[:ran "error: status %s: %s"]\n' "$(cat "$work/mref.st")" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/mref.err" | tr '\t"\\' '   ' | cut -c1-200)" > "$work/mlift.out" ;;
+    esac
+    cases_part "$exe" "$res" "$id" bytecode-mutant-timeout "$refs" "$id" "$work/mlift.out"
+  done < "$refs"
 }
 
 # format_refs EXE DIR OUT: the format corpus's runnable cases run from their class files, each in a process of its own (a run the
@@ -477,7 +524,8 @@ check() {
           for x in hello t2 plain49 jsr; do cases_part "$exe" "$res" "bytecode/program/$x" bytecode-program "$x"; done
           cases_part "$exe" "$res" bytecode/verifier/ bytecode-verifier
           if [ "$way" = classfiles ]; then cases_part "$exe" "$res" bytecode/mutant/ bytecode-mutants
-          else mutant_refs "$exe" "$work/mutant-refs.tsv"; cases_part "$exe" "$res" bytecode/mutant/ bytecode-mutants "$work/mutant-refs.tsv"; fi
+          else mutant_refs "$exe" "$work/mutant-refs.tsv"; cases_part "$exe" "$res" bytecode/mutant/ bytecode-mutants "$work/mutant-refs.tsv"
+               mutant_timeouts "$exe" "$work/mutant-refs.tsv" "$res"; fi
         fi ;;
       java) check_java "$list" "$jobs" "$work/java.tsv"; cat "$work/java.tsv" >> "$res" ;;
       jls) [ "$way" = b2j ] || fail "the corpus jls is b2j's (its class files' run is its reference)"
