@@ -397,9 +397,10 @@ queues no forked task (it runs one in a new worker or in the forking thread at o
   0)
 
 (go/func ForkJoinTask_GetPool__ForkJoinPool
-  "ForkJoinTask_GetPool__ForkJoinPool is ForkJoinTask.getPool(): the current worker's pool, or null.\n"
-  ^{:tag (* ForkJoinPool)} []
-  (currentPool))
+  "ForkJoinTask_GetPool__ForkJoinPool is ForkJoinTask.getPool(): the current worker's pool (its Java object, a subclass's
+too), or null.\n"
+  ^ForkJoinPool_I []
+  (.poolObject (currentPool)))
 
 (go/func ForkJoinTask_InvokeAll_ForkJoinTask_ForkJoinTask__V
   "ForkJoinTask_InvokeAll_ForkJoinTask_ForkJoinTask__V is invokeAll(t1, t2): t2 forked, t1
@@ -690,7 +691,45 @@ not (its runner interrupted when may), true; a done one answers whether it was c
 (go/method Clone__O ^any [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (panic (CloneNotSupported t)))
 
 ;; ---------------------------------------------------------------------------------------
-;; ForkJoinPool
+;; ForkJoinPool (non-leaf since java-dyn-1211: the Java forms' classes extend it, JB5ForkJoin's Pool2; its class interface
+;; as ForkJoinTask's, JC4c: the methods promoted to a subclass's struct, toString and AbstractExecutorService's submit
+;; Impl_s; the API's pools the interface, explicit nils, and the pool's Java object, self, for its identity: getPool, the
+;; worker factory's newThread. AbstractExecutorService's invokeAll, invokeAny and newTaskFor, whose types jrt's own build
+;; does not have, are j2g's Impl_ twins, arbace.j2g.out/fjp-support-forms)
+
+(go/type ForkJoinPool_I
+  "ForkJoinPool_I is java.util.concurrent.ForkJoinPool's class interface: ScheduledExecutorService's methods (and
+ExecutorService's j2g writes, fjp-support-forms) and the pool's own.\n"
+  (interface Object_I ScheduledExecutorService
+    (Self_ForkJoinPool ^{:tag (* ForkJoinPool)} [])
+    (Is_AutoCloseable [])
+    (AwaitQuiescence_J_TimeUnit__Z ^bool [^int64 timeout ^{:tag (* TimeUnit)} unit])
+    (CancelDelayedTasksOnShutdown__V [])
+    (Execute_ForkJoinTask__V [^ForkJoinTask_I task])
+    (ExternalSubmit_ForkJoinTask__ForkJoinTask ^ForkJoinTask_I [^ForkJoinTask_I task])
+    (GetActiveThreadCount__I ^int32 [])
+    (GetAsyncMode__Z ^bool [])
+    (GetDelayedTaskCount__J ^int64 [])
+    (GetFactory__ForkJoinPool_ForkJoinWorkerThreadFactory ^ForkJoinPool_ForkJoinWorkerThreadFactory [])
+    (GetParallelism__I ^int32 [])
+    (GetPoolSize__I ^int32 [])
+    (GetQueuedSubmissionCount__I ^int32 [])
+    (GetQueuedTaskCount__J ^int64 [])
+    (GetRunningThreadCount__I ^int32 [])
+    (GetStealCount__J ^int64 [])
+    (GetUncaughtExceptionHandler__Thread_UncaughtExceptionHandler ^Thread_UncaughtExceptionHandler [])
+    (HasQueuedSubmissions__Z ^bool [])
+    (Invoke_ForkJoinTask__O ^any [^ForkJoinTask_I task])
+    (IsQuiescent__Z ^bool [])
+    (IsTerminating__Z ^bool [])
+    (LazySubmit_ForkJoinTask__ForkJoinTask ^ForkJoinTask_I [^ForkJoinTask_I task])
+    (NextWorkerThreadName__String ^{:tag (* String)} [])
+    (PollSubmission__ForkJoinTask ^ForkJoinTask_I [])
+    (SetParallelism_I__I ^int32 [^int32 size])
+    (Submit_ForkJoinTask__ForkJoinTask ^ForkJoinTask_I [^ForkJoinTask_I task])
+    (Submit_Callable__ForkJoinTask ^ForkJoinTask_I [^Callable c])
+    (Submit_Runnable__ForkJoinTask ^ForkJoinTask_I [^Runnable r])
+    (Submit_Runnable_O__ForkJoinTask ^ForkJoinTask_I [^Runnable r ^any result])))
 
 (go/type ForkJoinPool
   "ForkJoinPool is java.util.concurrent.ForkJoinPool: its parallelism, the slots of the
@@ -712,7 +751,8 @@ termination: done is closed when the pool is shut down with none running).\n"
           ^{:tag bool :doc "cancelDelayedOnShutdown: cancelDelayedTasksOnShutdown was called (mu)\n"} cancelDelayedOnShutdown
           ^{:tag ForkJoinPool_ForkJoinWorkerThreadFactory :doc "factory: the worker factory (nil: the default; JV5)\n"} factory
           ^{:tag Thread_UncaughtExceptionHandler :doc "handler: the workers' uncaught exception handler, or nil (JV5)\n"} handler
-          ^{:tag bool :doc "asyncMode: the pool was made in FIFO mode (getAsyncMode; jrt's pool keeps no queue, JV5)\n"} asyncMode))
+          ^{:tag bool :doc "asyncMode: the pool was made in FIFO mode (getAsyncMode; jrt's pool keeps no queue, JV5)\n"} asyncMode
+          ^{:tag ForkJoinPool_I :doc "self: the pool's Java object, a subclass's (its constructor's this), else the pool (java-dyn-1211)\n"} self))
 
 (go/var ForkJoinPool_class
   (Define (addr (lit ClassInfo :Name "java.util.concurrent.ForkJoinPool" :Kind KindClass
@@ -768,13 +808,32 @@ there is never a queued task to help with, so the caller goes on to block, as th
 
 (go/var ^{:tag atomic/Int64 :doc "poolIds numbers the pools (ForkJoinPool-N-worker-M).\n"} poolIds)
 
-(go/func newForkJoinPool ^{:tag (* ForkJoinPool)} [^int32 parallelism ^string prefix]
+(go/method initPool "initPool sets a new pool's parallelism, its slots and its workers' name prefix, its Java object this.\n"
+  [^{:tag (* ForkJoinPool)} p ^ForkJoinPool_I this ^int32 parallelism ^string prefix]
   (when (or (<= parallelism 0) (> parallelism 0x7fff))
     (panic (IllegalArgumentException_New)))
-  (let [p (addr (lit ForkJoinPool :parallelism parallelism :prefix prefix))]
-    (when (> parallelism 1)
-      (set! (.-slots p) (make (chan (struct)) (- parallelism 1))))
+  (set! (.-parallelism p) parallelism)
+  (set! (.-prefix p) prefix)
+  (set! (.-self p) this)
+  (when (> parallelism 1)
+    (set! (.-slots p) (make (chan (struct)) (- parallelism 1)))))
+
+(go/func newForkJoinPool ^{:tag (* ForkJoinPool)} [^int32 parallelism ^string prefix]
+  (let [p (addr (lit ForkJoinPool))]
+    (.initPool p p parallelism prefix)
     p))
+
+(go/func poolPrefix "poolPrefix is a new pool's workers' name prefix (ForkJoinPool-N-worker-).\n" ^string []
+  (+ "ForkJoinPool-" (strconv/FormatInt (.Add poolIds 1) 10) "-worker-"))
+
+(go/method poolObject "poolObject is the pool's Java object (self), or nil for a nil pool.\n"
+  ^ForkJoinPool_I [^{:tag (* ForkJoinPool)} p]
+  (cond
+    (== p nil) (return nil)
+    (== (.-self p) nil) (return p))
+  (.-self p))
+
+(go/method Self_ForkJoinPool ^{:tag (* ForkJoinPool)} [^{:tag (* ForkJoinPool)} p] p)
 
 (go/func ForkJoinPool_New "ForkJoinPool_New is new ForkJoinPool(): parallelism the processors.\n"
   ^{:tag (* ForkJoinPool)} []
@@ -782,7 +841,29 @@ there is never a queued task to help with, so the caller goes on to block, as th
 
 (go/func ForkJoinPool_New_I "ForkJoinPool_New_I is new ForkJoinPool(parallelism).\n"
   ^{:tag (* ForkJoinPool)} [^int32 parallelism]
-  (newForkJoinPool parallelism (+ "ForkJoinPool-" (strconv/FormatInt (.Add poolIds 1) 10) "-worker-")))
+  (newForkJoinPool parallelism (poolPrefix)))
+
+;; the constructors a subclass calls (java-dyn-1211: JB5ForkJoin's Pool2, translated or interpreted), this the pool's Java
+;; object
+(go/method Ctor "Ctor is ForkJoinPool() as a subclass's constructor calls it.\n"
+  [^{:tag (* ForkJoinPool)} p ^ForkJoinPool_I this]
+  (.initPool p this (conv int32 (.NumCPU (CurrentHost))) (poolPrefix)))
+(go/method Ctor_I "Ctor_I is ForkJoinPool(parallelism) as a subclass's constructor calls it.\n"
+  [^{:tag (* ForkJoinPool)} p ^ForkJoinPool_I this ^int32 parallelism]
+  (.initPool p this parallelism (poolPrefix)))
+(go/method Ctor_I_ForkJoinPool_ForkJoinWorkerThreadFactory_Thread_UncaughtExceptionHandler_Z
+  "Ctor_I_ForkJoinPool_ForkJoinWorkerThreadFactory_Thread_UncaughtExceptionHandler_Z is ForkJoinPool(parallelism, factory,
+handler, asyncMode) as a subclass's constructor calls it.\n"
+  [^{:tag (* ForkJoinPool)} p ^ForkJoinPool_I this ^int32 parallelism ^ForkJoinPool_ForkJoinWorkerThreadFactory factory
+   ^Thread_UncaughtExceptionHandler handler ^bool asyncMode]
+  (when (or (<= parallelism 0) (> parallelism 0x7fff))
+    (panic (IllegalArgumentException_New)))
+  (when (== factory nil)
+    (panic (NPE)))
+  (.initPool p this parallelism (poolPrefix))
+  (set! (.-factory p) factory)
+  (set! (.-handler p) handler)
+  (set! (.-asyncMode p) asyncMode))
 
 (go/func ForkJoinPool_New_I_ForkJoinPool_ForkJoinWorkerThreadFactory_Thread_UncaughtExceptionHandler_Z
   "ForkJoinPool_New_I_ForkJoinPool_ForkJoinWorkerThreadFactory_Thread_UncaughtExceptionHandler_Z is new
@@ -813,7 +894,7 @@ JDK's.\n"
   "ForkJoinPool_ForkJoinWorkerThreadFactory is java.util.concurrent.ForkJoinPool$ForkJoinWorkerThreadFactory.\n"
   (interface Object_I
     (Is_ForkJoinPool_ForkJoinWorkerThreadFactory [])
-    (NewThread_ForkJoinPool__ForkJoinWorkerThread ^ForkJoinWorkerThread_I [^{:tag (* ForkJoinPool)} pool])))
+    (NewThread_ForkJoinPool__ForkJoinWorkerThread ^ForkJoinWorkerThread_I [^ForkJoinPool_I pool])))
 
 (go/var ForkJoinPool_ForkJoinWorkerThreadFactory_class
   (Define (addr (lit ClassInfo :Name "java.util.concurrent.ForkJoinPool$ForkJoinWorkerThreadFactory" :Kind KindInterface
@@ -851,7 +932,7 @@ the default factory's class.\n"
   "NewThread_ForkJoinPool__ForkJoinWorkerThread is the default factory's newThread(pool): jdk26u's new
 ForkJoinWorkerThread(null, pool, true, false), for the common pool too (jdk26u's an InnocuousForkJoinWorkerThread
 there). The pools jrt makes with the default factory do not call it: their workers are jrt's own threads.\n"
-  ^ForkJoinWorkerThread_I [^{:tag (* ForkJoinPool_DefaultForkJoinWorkerThreadFactory)} f ^{:tag (* ForkJoinPool)} pool]
+  ^ForkJoinWorkerThread_I [^{:tag (* ForkJoinPool_DefaultForkJoinWorkerThreadFactory)} f ^ForkJoinPool_I pool]
   (when (== pool nil)
     (panic (NPE)))
   (ForkJoinWorkerThread_New_ThreadGroup_ForkJoinPool_Z_Z nil pool true false))
@@ -888,7 +969,7 @@ the next attempt). A factory's exception propagates to the caller, as the JDK re
   (let [f (.-factory p)]
     (when (or (== f nil) (== f ForkJoinPool_defaultForkJoinWorkerThreadFactory))
       (return nil))
-    (.NewThread_ForkJoinPool__ForkJoinWorkerThread f p)))
+    (.NewThread_ForkJoinPool__ForkJoinWorkerThread f (.poolObject p))))
 
 (go/var ^{:tag sync/Once} commonOnce)
 (go/var ^{:tag (* ForkJoinPool)} commonPool)
@@ -1252,13 +1333,17 @@ RunnableExecuteAction does).\n"
                                                        (let [me (CurrentThread)]
                                                          (.dispatchUncaught me exc)))))))))
 
-(go/method Submit_Callable__Future "Submit_Callable__Future is submit(Callable): the adapted task.\n"
-  ^Future [^{:tag (* ForkJoinPool)} p ^Callable c]
+(go/method Submit_Callable__Future ^Future [^{:tag (* ForkJoinPool)} p ^Callable c] (.Impl_Submit_Callable__Future p p c))
+(go/method Impl_Submit_Callable__Future
+  "Impl_Submit_Callable__Future is submit(Callable): the adapted task (AbstractExecutorService's, which a subclass's proxy
+calls: java-dyn-1211).\n"
+  ^Future [^{:tag (* ForkJoinPool)} p ^ForkJoinPool_I this ^Callable c]
   (when (== c nil) (panic (NPE)))
   (let [t (ForkJoinTask_Adapt_Callable__ForkJoinTask c)]
     (.Execute_ForkJoinTask__V p t)
     t))
-(go/method Submit_Runnable__Future ^Future [^{:tag (* ForkJoinPool)} p ^Runnable r]
+(go/method Submit_Runnable__Future ^Future [^{:tag (* ForkJoinPool)} p ^Runnable r] (.Impl_Submit_Runnable__Future p p r))
+(go/method Impl_Submit_Runnable__Future ^Future [^{:tag (* ForkJoinPool)} p ^ForkJoinPool_I this ^Runnable r]
   (when (== r nil) (panic (NPE)))
   (let [(values ft ok) (assert ForkJoinTask_I r)]
     (when ok
@@ -1268,6 +1353,8 @@ RunnableExecuteAction does).\n"
     (.Execute_ForkJoinTask__V p t)
     t))
 (go/method Submit_Runnable_O__Future ^Future [^{:tag (* ForkJoinPool)} p ^Runnable r ^any result]
+  (.Impl_Submit_Runnable_O__Future p p r result))
+(go/method Impl_Submit_Runnable_O__Future ^Future [^{:tag (* ForkJoinPool)} p ^ForkJoinPool_I this ^Runnable r ^any result]
   (when (== r nil) (panic (NPE)))
   (let [t (ForkJoinTask_Adapt_Runnable_O__ForkJoinTask r result)]
     (.Execute_ForkJoinTask__V p t)
@@ -1301,7 +1388,7 @@ RunnableExecuteAction does).\n"
 (go/method Is_ExecutorService [^{:tag (* ForkJoinPool)} p])
 (go/method Is_AutoCloseable "Is_AutoCloseable: ExecutorService is an AutoCloseable (JDK 19).\n" [^{:tag (* ForkJoinPool)} p])
 
-(go/func ForkJoinPool_InstanceOf ^bool [^any x] (let [(values _ ok) (assert (* ForkJoinPool) x)] ok))
+(go/func ForkJoinPool_InstanceOf ^bool [^any x] (let [(values _ ok) (assert ForkJoinPool_I x)] ok))
 
 (go/func init []
   (set! (.-IsInstance (.Info ForkJoinTask_class)) ForkJoinTask_InstanceOf)
@@ -1310,5 +1397,6 @@ RunnableExecuteAction does).\n"
 
 (go/method Ref ^any [^{:tag (* ForkJoinPool)} t] (when (== t nil) (return nil)) t)
 (go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* ForkJoinPool)} t] ForkJoinPool_class)
-(go/method ToString__String ^{:tag (* String)} [^{:tag (* ForkJoinPool)} t] (Object_toString t))
+(go/method Impl_ToString__String ^{:tag (* String)} [^{:tag (* ForkJoinPool)} t ^ForkJoinPool_I this] (Object_toString this))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* ForkJoinPool)} t] (.Impl_ToString__String t (.poolObject t)))
 (go/method Clone__O ^any [^{:tag (* ForkJoinPool)} t] (panic (CloneNotSupported t)))

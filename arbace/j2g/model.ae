@@ -518,15 +518,23 @@
    ;; constructor of java.util.spi.AbstractResourceBundleProvider" (an implicit super()), as Configuration's above.
    ;; Translated: ClassValue (its constructor and get then real code), ListResourceBundle, AbstractResourceBundleProvider,
    ;; URLStreamHandlerProvider, InetAddressResolverProvider; jrt's hand-written with a class interface already (JC4c's way):
-   ;; Date, AccessibleObject (window2-1210: ForkJoinTask out until dyncf dispatches a hand-written abstract class's
-   ;; abstract methods: its DynSub missed exec, getRawResult, setRawResult and did not build)
+   ;; Date, ForkJoinTask, AccessibleObject (window2-1210 took ForkJoinTask out while its DynSub missed exec, getRawResult and
+   ;; setRawResult and did not build; java-dyn-1211's hw-method-exists? counts a class interface's abstract methods)
    "java/lang/ClassValue" "java/util/ListResourceBundle" "java/util/spi/AbstractResourceBundleProvider"
    "java/net/spi/URLStreamHandlerProvider" "java/net/spi/InetAddressResolverProvider"
-   "java/util/Date" "java/lang/reflect/AccessibleObject"
+   "java/util/Date" "java/util/concurrent/ForkJoinTask" "java/lang/reflect/AccessibleObject"
    ;; java-dyn-1211: java.lang.module.ModuleReference, whose protected constructor (ModuleDescriptor, URI) jdk26u's module tests'
    ;; anonymous references call (LayerControllerTest t08392, AutomaticModulesTest t08393, ModuleReferenceTest t08394: "No
    ;; matching constructor of java/lang/module/ModuleReference for argument types [ModuleDescriptor, URI]", the same rule)
-   "java/lang/module/ModuleReference"])
+   "java/lang/module/ModuleReference"
+   ;; java-dyn-1211: jrt's ReentrantLock, ReentrantReadWriteLock and its ReadLock and WriteLock, made non-leaf with class
+   ;; interfaces as JC4c's (go/arbace/jrt/locks.ae), which JB5Locks's Lock2, RW2, RL and WL extend (test/jvm/check-b2j.edn's
+   ;; "cannot be extended" until then)
+   "java/util/concurrent/locks/ReentrantLock" "java/util/concurrent/locks/ReentrantReadWriteLock"
+   "java/util/concurrent/locks/ReentrantReadWriteLock$ReadLock" "java/util/concurrent/locks/ReentrantReadWriteLock$WriteLock"
+   ;; java-dyn-1211: jrt's ForkJoinPool, made non-leaf (ForkJoinPool_I, go/arbace/jrt/forkjoin.ae), which JB5ForkJoin's Pool2
+   ;; extends; AbstractExecutorService's invokeAll, invokeAny and newTaskFor its Impl_ twins (out/fjp-support-forms)
+   "java/util/concurrent/ForkJoinPool"])
 
 (def ^:private proxy-super? (set (concat proxy-supers class-supers)))
 
@@ -664,7 +672,12 @@
                          (contains? (:funcs scan) (str g "_" base)))
       :else (let [ms (jrt/struct-methods scan g)]
               (or (contains? ms base) (contains? ms (nm/impl-name base))
-                  (j2g-method? n base))))))
+                  (j2g-method? n base)
+                  ;; an abstract method of a class whose class interface C_I declares it (java-dyn-1211: ForkJoinTask's
+                  ;; exec, getRawResult and setRawResult): no struct method, a subclass's, yet a virtual method (vmethods),
+                  ;; so that a subclass's proxy DynSub_C dispatches it to the interpreted override, else AbstractMethodError
+                  ;; (impl-of nil, dyn/class-fallback), as a translated abstract class's; DynSub_C is a C_I then
+                  (and (abstract-m? m) (contains? (jrt/iface-methods scan (str g "_I")) base)))))))
 
 (defn j2g-method?
   "An instance method of jrt's hand-written class n (Go base name base) that the program's
@@ -741,7 +754,7 @@
   go-mname's (JCS122: a renamed package-private family's name matches its own declarations alone)."
   [n [name desc :as k]]
   (or (some (fn [c]
-              (when-let [m (and (not (interface? c)) (find-vmethod c name desc))]
+              (if-let [m (and (not (interface? c)) (find-vmethod c name desc))]
                 (when (and (not (static? m)) (not (abstract-m? m))
                            (or (not (private? m)) (= c n)))
                   (cond
@@ -752,7 +765,18 @@
                       (cond (contains? ms (nm/impl-name base)) {:kind :jrt-impl :owner c :method m}
                             (contains? ms base) {:kind :promoted :owner c :method m}
                             :else nil))
-                    :else {:kind :class :owner c :method m}))))
+                    :else {:kind :class :owner c :method m}))
+                ;; java-dyn-1211: a method of jrt's hand-written class that its manifest does not declare but its Go struct
+                ;; has, j2g's support code's (ForkJoinPool's shutdownNow and its ExecutorService twins, out/fjp-support-forms,
+                ;; which main.ae's scan lists): the class's implementation, so that a subclass's super call (dyn's
+                ;; class-fallback, dyncf's super table) and a translated subclass's dispatch reach it, not AbstractMethodError
+                (when (and (hand-written? c) (not= c "java/lang/Object") (not (interface? c)))
+                  (let [base (nm/method-base name desc)
+                        ms (jrt/struct-methods (:jrt *w*) (go-name c))
+                        m {:name name :desc desc :flags Opcodes/ACC_PUBLIC :owner c}]
+                    (cond (contains? ms (nm/impl-name base)) {:kind :jrt-impl :owner c :method m}
+                          (contains? ms base) {:kind :promoted :owner c :method m}
+                          :else nil)))))
             (superclass-chain n))
       ;; default methods: the maximally specific one (JVMS 5.4.3.3)
       (let [cands (for [c (all-supertypes n)
