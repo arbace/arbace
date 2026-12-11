@@ -1001,3 +1001,106 @@ allocation; NullPointerException for null; IllegalAccessException for java.lang.
       (for [i 0] (< i (len cases)) (set! i + 2)
         (when (!= (aget cases i) (aget cases (+ i 1)))
           (.Errorf t "allocateInstance case %d: got %q, want %q" (/ i 2) (aget cases i) (aget cases (+ i 1))))))))
+
+;; jls-jb5-1211: the member types of a class defined from bytes, resolved at the call (classdata.ae). test.Bytes stands
+;; for a class arbace.lang.Bytecode published before test.K was loaded (Object in K's place); its source answers
+;; BytecodeAnnotations' keys "Y" (its members' descriptors) and "R" (a class through the defining loader), counting
+;; the loads. test.K's own source reflects on test.Bytes while K is being "loaded" (Tag and Tags).
+
+(go/var testBytes_class
+  (Define (addr (lit ClassInfo :Name "test.Bytes" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                     :Go "arbace/jrt.testBytes"))))
+(go/var testK_class
+  (Define (addr (lit ClassInfo :Name "test.K" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                     :Go "arbace/jrt.testK"))))
+(go/var testPlainBytes_class
+  (Define (addr (lit ClassInfo :Name "test.PlainBytes" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                     :Go "arbace/jrt.testPlainBytes"))))
+(go/var testLoads (make (map string int)))
+
+(go/func testDescs "testDescs is a String[] of ds.\n" ^any [& ^{:tag (slice string)} ds]
+  (let [^{:tag (slice any)} xs nil]
+    (range [_ d ds] (set! xs (append xs (Str d))))
+    (RefArrayOf String_class (spread xs))))
+
+(go/func testBytesSetup []
+  (let [pub (fn ^{:tag MethodInfo} [^string n ^{:tag (slice (* Class))} ps ^{:tag (* Class)} r]
+              (lit MethodInfo :Name n :Params ps :Return r :Modifiers AccPublic
+                   :Invoke (fn ^any [^any this ^{:tag (slice any)} args] nil)))
+        o (lit (slice (* Class)) Object_class)]
+    (set! (.-Methods (.Info testBytes_class))
+          (lit (slice MethodInfo)
+               (pub "many" nil Object_class) (pub "one" o Prim_void) (pub "plain" nil Object_class)
+               (pub "amb" o Prim_void) (pub "amb" (lit (slice (* Class)) String_class) Prim_void)))
+    (set! (.-Fields (.Info testBytes_class))
+          (lit (slice FieldInfo) (lit FieldInfo :Name "k" :Type Object_class :Modifiers AccPublic)))
+    (set! (.-Ctors (.Info testBytes_class))
+          (lit (slice CtorInfo) (lit CtorInfo :Params o :Modifiers AccPublic :New (fn ^any [^{:tag (slice any)} args] nil))))
+    (set! (.-Methods (.Info testK_class)) (lit (slice MethodInfo) (pub "back" nil Object_class)))
+    (set! (.-Methods (.Info testPlainBytes_class)) (lit (slice MethodInfo) (pub "many" nil Object_class)))
+    (SetAnnotationSource testBytes_class
+      (fn ^any [^string k]
+        (switch k
+          (case ["Y M many"] (return (testDescs "()[Ltest.K;")))
+          (case ["Y M one"] (return (testDescs "(Ltest.K;)V")))
+          (case ["Y M plain"] (return (testDescs "()Ljava.lang.Object;")))
+          (case ["Y M amb"] (return (testDescs "(Ltest.K;)V" "(Ltest.L;)V" "(Ljava.lang.String;)V")))
+          (case ["Y C"] (return (testDescs "(Ltest.K;)V")))
+          (case ["Y F k"] (return (testDescs "Ltest.K;")))
+          (case ["R Ltest.K;"]
+            (aset testLoads "K" (+ (aget testLoads "K") 1))
+            ;; K's loading reflects on test.Bytes's member back through K's own source (Tag naming Tags)
+            (let [b (.GetDeclaredMethod_String_Class1__Method testK_class (Str "back") (NewRefArray Class_class 0))]
+              (when (!= (.GetReturnType__Class b) testBytes_class)
+                (panic "K's back: not test.Bytes")))
+            (return testK_class))
+          (case ["R [Ltest.K;"]
+            (aset testLoads "[K" (+ (aget testLoads "[K") 1))
+            (return (.ArrayClass testK_class))))
+        (aset testLoads (+ "other " k) (+ (aget testLoads (+ "other " k)) 1))
+        nil))
+    (SetAnnotationSource testK_class
+      (fn ^any [^string k]
+        (switch k
+          (case ["Y M back"] (return (testDescs "()Ltest.Bytes;")))
+          (case ["R Ltest.Bytes;"] (return testBytes_class)))
+        nil))))
+
+(go/func TestBytesMemberTypes [^{:tag (* testing/T)} t]
+  (testBytesSetup)
+  (let [none (NewRefArray Class_class 0)
+        dm (fn ^{:tag (* Method)} [^{:tag (* Class)} c ^string n ^{:tag (* RefArray)} ps] (.GetDeclaredMethod_String_Class1__Method c (Str n) ps))
+        obj (RefArrayOf Class_class Object_class)]
+    (when (!= (.GetReturnType__Class (dm testBytes_class "many" none)) (.ArrayClass testK_class))
+      (.Errorf t "many: %s, want test.K[]" (typeName (.GetReturnType__Class (dm testBytes_class "many" none)))))
+    (when (!= (.GetGenericReturnType__Type (dm testBytes_class "many" none)) (.ArrayClass testK_class))
+      (.Error t "many's generic return type (no Signature): not test.K[]"))
+    (let [ps (.GetParameterTypes__Class1 (dm testBytes_class "one" obj))]
+      (when (or (!= (len (.-A ps)) 1) (!= (aget (.-A ps) 0) testK_class))
+        (.Error t "one's parameter: not test.K")))
+    (when (!= (aget (.-A (.GetGenericParameterTypes__Type1 (dm testBytes_class "one" obj))) 0) testK_class)
+      (.Error t "one's generic parameter type: not test.K"))
+    (when (!= (.GetType__Class (.GetDeclaredField_String__Field testBytes_class (Str "k"))) testK_class)
+      (.Error t "the field k: not test.K"))
+    (when (!= (.GetGenericType__Type (.GetDeclaredField_String__Field testBytes_class (Str "k"))) testK_class)
+      (.Error t "the field k's generic type: not test.K"))
+    (when (!= (aget (.-A (.GetParameterTypes__Class1 (.GetDeclaredConstructor_Class1__Constructor testBytes_class obj))) 0) testK_class)
+      (.Error t "the constructor's parameter: not test.K"))
+    (when (!= (.sigKey (dm testBytes_class "one" obj)) "M one (Ltest.K;)V")
+      (.Errorf t "one's key: %s" (.sigKey (dm testBytes_class "one" obj))))
+    ;; resolved at each call, through the loader (no load at publication): K once per resolution, the array likewise
+    (when (or (< (aget testLoads "K") 1) (< (aget testLoads "[K") 1))
+      (.Errorf t "the loads: %v" testLoads))
+    ;; the negative controls: a member whose type is Object stays Object, and nothing is loaded for it; two overloads
+    ;; with the same placeholders keep them (ambiguous); a class with no source keeps its placeholder
+    (let [before (len testLoads)]
+      (when (!= (.GetReturnType__Class (dm testBytes_class "plain" none)) Object_class)
+        (.Error t "plain: not Object"))
+      (when (!= (len testLoads) before)
+        (.Errorf t "plain asked the source to load: %v" testLoads)))
+    (when (!= (aget (.-A (.GetParameterTypes__Class1 (dm testBytes_class "amb" obj))) 0) Object_class)
+      (.Error t "amb(K) and amb(L) published alike: resolved, want the placeholder kept"))
+    (when (!= (.GetReturnType__Class (dm testPlainBytes_class "many" none)) Object_class)
+      (.Error t "a class with no source: its placeholder resolved"))
+    (when (!= (aget testLoads "other R Ltest.L;") 0)
+      (.Error t "test.L loaded"))))

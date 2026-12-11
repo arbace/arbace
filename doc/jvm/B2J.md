@@ -349,6 +349,7 @@ must fail.
 |---|---|
 | arith | every arithmetic, logic, shift, compare and conversion opcode of int, long, float, double at the edges |
 | arrays | newarray of each type, anewarray, multianewarray, every load and store, arraylength, the array exceptions |
+| arrayrecv | an array creation as the receiver of Object's methods (`new T[n].getClass()`, `equals`): the forms' analyzer kept the creation's own type (jls-jb5-1211) |
 | cat2 | dup2, dup2_x1, dup2_x2, pop2, swap over longs and doubles mixed with category-1 values |
 | condy | ConstantBootstraps' nullConstant, primitiveClass, enumConstant, getStaticFinal; ldc of array classes; condy-invoke and condy-unknown: ConstantBootstraps.invoke (queue 641) |
 | ctors | a prologue that branches before `super(...)`, a field stored before it, `this(...)`, a `new` whose arguments branch |
