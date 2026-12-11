@@ -784,6 +784,17 @@ cover_flags() {
 # holds them too, the tool at interp and javac-world shards at compiled (not javax.xml.datatype, XMLConstants or QName:
 # the shipped world's since java-design-1122)
 tool_re='(com\.sun\.tools\.javac|com\.sun\.source|javax\.tools|javax\.lang\.model|javax\.annotation\.processing)\.|java\.util\.spi\.ToolProvider|javax\.xml\.(parsers|transform|xpath|validation|stream|crypto|catalog)\b|(^|[^.[:alnum:]])org\.(w3c\.dom|xml\.sax)\b'
+# jdk-providers-1211 (the user's ruling of 2026-12-11 on t04608): tool_listed_re, the tests judged at interp on javac's tool though
+# their sources name none of tool_re's API, by their jtreg name: a test of the JDK's whole provider list, java.security's twelve,
+# whose provider 8, XMLDSig, is java.xml.crypto's, which java-design-1123 keeps in javac's tool world; the shipped program lists the
+# other eleven (overlay/jdk/variants/ProviderConfig.ae), the tool all twelve (overlay/jdk/javac/variants/ProviderConfig.ae).
+# Interp only: at compiled the test stays on the shipped program, n/a in test/java/divergences.edn's class citing java-design-1123.
+# Its control (test/java/controls.edn's :shipped, c00005): the same test run on the shipped executable must fail, with 11 of 12
+tool_listed_re='^jdk/java/lang/SecurityManager/CheckSecurityProvider\.java$'
+# tool_listed (run_actions' p): is the test's jtreg name one of tool_listed_re's
+tool_listed() {
+  awk -F'\t' '$1 == "test" { print $2; exit }' "$p/plan.tsv" | grep -qE "$tool_listed_re"
+}
 tool_exe() {
   local e
   . "$root/bin/lib/host.bash"
@@ -1040,7 +1051,7 @@ run_actions() {
     return 0
   fi
   # F6: a tool test interpreted on javac's tool, its system compiler against the platform
-  if [ "$level" = interp ] && [ -n "${texe:-}" ] && tool_test; then
+  if [ "$level" = interp ] && [ -n "${texe:-}" ] && { tool_test || tool_listed; }; then
     exe=$texe props0=(-Djdk.internal.jrt.javac.platform="$tplatform")
   elif [ "$level" = compiled ] && [ -n "${tplatform:-}" ] && tool_test; then
     # JD4 (a): its program holds javac's world (compiled_shard's javac shard), the platform as on the tool
@@ -1145,6 +1156,35 @@ run_actions() {
            esac ;;
       esac
       printf '%s\t%s\t%s\n' "${c[1]}" "$level" "${cres:-pass	}" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" ${fdir:+-e "s|$fdir|FORMS|g"} \
+        -e "s|$p|RUN|g" -e "s|$root|.|g" -e "s|$jdktest/||g"
+    done < "$p/plan.tsv"
+  fi
+  # jdk-providers-1211: control-shipped CID MATCH (test/java/controls.edn's :shipped), at interp: the subject's first action
+  # run again on the shipped executable (rexe, not the tool tool_listed routes it to), judged by its own verdict, which must
+  # fail with MATCH in its stderr (the routing is what makes the subject pass): fail when it does, an error when it fails
+  # otherwise, a pass when it passes (a control that passes, a problem)
+  if [ "$level" = interp ] && [ -n "$st0" ] && grep -q '^control-shipped	' "$p/plan.tsv"; then
+    local sx sst spl spa=()
+    IFS=$'\t' read -r -a sx < <(awk -F'\t' '$1 == "run" && $2 == 0' "$p/plan.tsv")
+    spl=$(awk -F'\t' '$1 == "props" && $2 == 0' "$p/plan.tsv")
+    [ -z "$spl" ] || { IFS=$'\t' read -r -a spa <<< "$spl"; spa=("${spa[@]:2}"); }
+    rm -rf "$w" "$tmp"; mkdir -p "$w" "$tmp"
+    sst=0; (cd "$w" && export TMPDIR="$tmp" JAVA_TOOL_OPTIONS="-Darbace.spec.skip-macros=true${JAVA_TOOL_OPTIONS:+ $JAVA_TOOL_OPTIONS}" \
+             && { [ -z "$fdir" ] || export ARBACE_PATH=$fdir; } \
+             && { [ ! -f "$p/classes.dir" ] || export ARBACE_PATH=${ARBACE_PATH:+$ARBACE_PATH:}$(cat "$p/classes.dir"); } \
+             && { fp=$(fw_path "$p/plan.tsv"); [ -z "$fp" ] || export ARBACE_PATH=${ARBACE_PATH:+$ARBACE_PATH:}$fp; } \
+             && "${lcmd[@]}" "$tmo" ${pin[@]+"${pin[@]}"} "$rexe" "$root/test/java/run.ae" --load "$mode" "${fdir:--}" "${sx[8]}" \
+             -Dtest.src="$dir" -Dtest.classes="$work/classes/$id" "${tprops[@]}" -Djava.io.tmpdir="$tmp" ${spa[@]+"${spa[@]}"} -- "${sx[@]:9}" \
+             < "$work/empty" > "$p/out-shipped" 2> "$p/err-shipped") || sst=$?
+    while IFS=$'\t' read -r -a c; do
+      [ "${c[0]}" = control-shipped ] || continue
+      cres=$(judge_own "$sst" "$p/err-shipped")
+      case $cres in
+        fail*) grep -qF -- "${c[2]}" "$p/out-shipped" "$p/err-shipped" \
+                 || cres="error	the shipped program's run failed otherwise than with '${c[2]}': ${cres#*	}" ;;
+        "") cres="pass	(on the shipped program: its routing to javac's tool is not what makes it pass)" ;;
+      esac
+      printf '%s\t%s\t%s\n' "${c[1]}" "$level" "$cres" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" ${fdir:+-e "s|$fdir|FORMS|g"} \
         -e "s|$p|RUN|g" -e "s|$root|.|g" -e "s|$jdktest/||g"
     done < "$p/plan.tsv"
   fi
@@ -1793,9 +1833,9 @@ check() {
   jc plan "$ref" "$work" ${pargs[@]+"${pargs[@]}"} >&2
   jc plan-diag "$ref" "$work" "$levels" >&2
   echo "== java-check: $(wc -l < "$work/run.list") tests at the levels $levels, $jobs at a time (the executable $rexe${texe:+; the tests naming the javac API on $texe})" >&2
-  export -f src_of fw_store fw_worlds fw_cp fw_opts fw_read_opts fw_path cache_slot cache_take tool_test classes_test test_classes cover_env cover_settle limited limited_cpu attempt_limits timeout_kind note_attempt program_tmo test_limit test_wall check_one nread_one read_opts read_finished first_line root_cause classes_sha classes_verdict judge run_actions jtreg_props run_dirs mask_hashes mask_dirs test_dir plan_bad check_diag diag_actions diag_root diag_norm diag_first_diff diag_golden diag_judge judge_own judge_golden interp_cpus
+  export -f src_of fw_store fw_worlds fw_cp fw_opts fw_read_opts fw_path cache_slot cache_take tool_test tool_listed classes_test test_classes cover_env cover_settle limited limited_cpu attempt_limits timeout_kind note_attempt program_tmo test_limit test_wall check_one nread_one read_opts read_finished first_line root_cause classes_sha classes_verdict judge run_actions jtreg_props run_dirs mask_hashes mask_dirs test_dir plan_bad check_diag diag_actions diag_root diag_norm diag_first_diff diag_golden diag_judge judge_own judge_golden interp_cpus
   reset_timeout_log "$work/timeout-attempts.tsv"
-  export root work formsc forms_only save jdktest levels timeout from_committed load rexe texe tplatform tool_re cf_re reader_key="${reader_key:-}" classes_opts_s="${classes_opts[*]}"
+  export root work formsc forms_only save jdktest levels timeout from_committed load rexe texe tplatform tool_re tool_listed_re cf_re reader_key="${reader_key:-}" classes_opts_s="${classes_opts[*]}"
   xargs -a "$work/run.list" -P "$jobs" -I{} bash -c 'classes_opts=($classes_opts_s); check_one "$1"' _ {} 8>&- | LC_ALL=C sort > "$work/results.tsv"
   case ",$levels," in *,interp,*) export -f again interp_one; export jobs; again interp "$work/results.tsv" interp_one 8>&- ;; esac
   case ",$levels," in

@@ -1,0 +1,1325 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11Key.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.io IOException
+                  InvalidObjectException
+                  NotSerializableException
+                  ObjectInputStream
+                  ObjectStreamException)
+        '(java.lang.ref PhantomReference Reference ReferenceQueue)
+        '(java.security GeneralSecurityException
+                        InvalidKeyException
+                        Key
+                        KeyFactory
+                        KeyRep
+                        KeyRep$Type
+                        MessageDigest
+                        PrivateKey
+                        ProviderException
+                        PublicKey)
+        '(java.security.interfaces DSAParams
+                                   DSAPrivateKey
+                                   DSAPublicKey
+                                   ECPrivateKey
+                                   ECPublicKey
+                                   RSAPrivateCrtKey
+                                   RSAPrivateKey
+                                   RSAPublicKey)
+        '(java.security.spec DSAParameterSpec ECParameterSpec ECPoint InvalidKeySpecException)
+        '(java.util Arrays Collections HashSet Objects Set)
+        '(javax.crypto SecretKey)
+        '(javax.crypto.interfaces DHPrivateKey DHPublicKey PBEKey)
+        '(javax.crypto.spec DHParameterSpec DHPrivateKeySpec DHPublicKeySpec)
+        '(sun.security.internal.interfaces TlsMasterSecret)
+        '(sun.security.jca JCAUtil)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE CK_MECHANISM PKCS11Constants PKCS11Exception)
+        '(sun.security.rsa RSAPrivateCrtKeyImpl RSAPublicKeyImpl RSAUtil$KeyType)
+        '(sun.security.util DerValue ECUtil Length))
+
+(defclasses
+  (defclass ^:abstract P11Key
+    :implements [Key Length]
+
+    (field ^:private ^:static ^:final ^long serialVersionUID -2575874101938349339)
+
+    (field ^:private ^:static ^:final ^String PUBLIC "public")
+
+    (field ^:private ^:static ^:final ^String PRIVATE "private")
+
+    (field ^:private ^:static ^:final ^String SECRET "secret")
+
+    (field ^:final ^String type)
+
+    (field ^:final ^Token token)
+
+    (field ^:final ^String algorithm)
+
+    (field ^:final ^int keyLength)
+
+    (field ^:final ^boolean tokenObject)
+
+    (field ^:final ^boolean sensitive)
+
+    (field ^:final ^boolean extractable)
+
+    (field ^:final ^:transient ^boolean isNSS)
+
+    (field ^:private ^:final ^NativeKeyHolder keyIDHolder)
+
+    (field ^:private ^:static ^:final ^boolean DISABLE_NATIVE_KEYS_EXTRACTION)
+
+    (static-initializer
+      (let [disableKeyExtraction (System/getProperty
+                                   "sun.security.pkcs11.disableKeyExtraction"
+                                   "false")]
+        (set! DISABLE_NATIVE_KEYS_EXTRACTION (.equalsIgnoreCase "true" disableKeyExtraction))))
+
+    (constructor [this ^String type ^Session session ^long keyID ^String algorithm ^int keyLength
+                  ^CK_ATTRIBUTE/1 attrs]
+      (set! (.-type this) type)
+      (set! (.-token this) (.-token session))
+      (set! (.-algorithm this) algorithm)
+      (set! (.-keyLength this) keyLength)
+      (let [^:mutable tokenObject false
+            ^:mutable sensitive false
+            ^:mutable extractable true]
+        (when (some? attrs)
+          (for-each [^CK_ATTRIBUTE attr attrs]
+            (cond
+              (== (.-type attr) PKCS11Constants/CKA_TOKEN) (set! tokenObject (.getBoolean attr))
+              (== (.-type attr) PKCS11Constants/CKA_SENSITIVE) (set! sensitive (.getBoolean attr))
+              (== (.-type attr) PKCS11Constants/CKA_EXTRACTABLE)
+                (set! extractable (.getBoolean attr)))))
+        (set! (.-tokenObject this) tokenObject)
+        (set! (.-sensitive this) sensitive)
+        (set! (.-extractable this) extractable)
+        (set! isNSS (P11Util/isNSS (.-token this)))
+        (let [extractKeyInfo (and (and (and (not DISABLE_NATIVE_KEYS_EXTRACTION) isNSS) extractable)
+                                  (not tokenObject))]
+          (set! (.-keyIDHolder this)
+                (NativeKeyHolder. this keyID session extractKeyInfo tokenObject)))))
+
+    (method ^:public getKeyID ^long [this] (.getKeyID keyIDHolder))
+
+    (method ^:public releaseKeyID ^void [this] (.releaseKeyID keyIDHolder))
+
+    (method ^:public ^:final getAlgorithm ^String [this]
+      (.ensureValid token)
+      algorithm)
+
+    (method ^:public ^:final getEncoded ^byte/1 [this]
+      (let [b (.getEncodedInternal this)] (when (some? b) (.clone b))))
+
+    (method ^:static drainRefQueue ^boolean []
+      (let [^:mutable found false
+            ^:mutable ^SessionKeyRef next nil]
+        (while (some? (set! next (cast SessionKeyRef (.poll SessionKeyRef/refQueue))))
+          (set! found true)
+          (.dispose next))
+        found))
+
+    (method ^:abstract getEncodedInternal ^byte/1 [this])
+
+    (method ^:public equals ^boolean [this obj]
+      (cond
+        (identical? this obj) true
+        (not (.isValid token)) false
+        :else
+          (if-instance [^Key other obj]
+            (let [thisFormat (.getFormat this)]
+              (cond
+                (nil? thisFormat) false
+                (not (.equals thisFormat (.getFormat other))) false
+                :else
+                  (let [thisEnc (.getEncodedInternal this)
+                        ^byte/1 otherEnc (if (instance? P11Key obj)
+                                             (.getEncodedInternal (cast P11Key other))
+                                             (.getEncoded other))]
+                    (MessageDigest/isEqual thisEnc otherEnc))))
+            false)))
+
+    (method ^:public hashCode ^int [this]
+      (if (not (.isValid token)) 0 (Arrays/hashCode (.getEncodedInternal this))))
+
+    (method ^:protected writeReplace :throws [ObjectStreamException] [this]
+      (let [^:mutable ^KeyRep$Type type nil
+            format (.getFormat this)]
+        (cond
+          (and (.isPrivate this) (.equals "PKCS#8" format)) (set! type KeyRep$Type/PRIVATE)
+          (and (.isPublic this) (.equals "X.509" format)) (set! type KeyRep$Type/PUBLIC)
+          (and (.isSecret this) (.equals "RAW" format)) (set! type KeyRep$Type/SECRET)
+          :else
+            (throw (NotSerializableException.
+                     (java-str "Cannot serialize sensitive, unextractable "
+                               (if isNSS ", and NSS token keys" "keys")))))
+        (KeyRep. type (.getAlgorithm this) format (.getEncodedInternal this))))
+
+    (method ^:private readObject :throws [IOException ClassNotFoundException] ^void [this
+                                                                                     ^ObjectInputStream stream]
+      (throw (InvalidObjectException. "P11Key not directly deserializable")))
+
+    (method ^:public toString ^String [this]
+      (.ensureValid token)
+      (let [^:mutable s1 (java-str (.getName (.-provider token))
+                                   " "
+                                   algorithm
+                                   " "
+                                   type
+                                   " key, "
+                                   keyLength
+                                   " bits ")]
+        (set! s1 (java-str s1 (java-str (if tokenObject "token" "session") " object")))
+        (if (.isPublic this)
+            (set! s1 (java-str s1 ")"))
+            (do
+              (set! s1 (java-str s1 (java-str ", " (if sensitive "" "not ") "sensitive")))
+              (set! s1 (java-str s1 (java-str ", " (if extractable "" "un") "extractable)")))))
+        s1))
+
+    (method ^:public length ^int [this] keyLength)
+
+    (method isPublic ^boolean [this] (identical? type PUBLIC))
+
+    (method isPrivate ^boolean [this] (identical? type PRIVATE))
+
+    (method isSecret ^boolean [this] (identical? type SECRET))
+
+    (method fetchAttributes ^CK_ATTRIBUTE/1 [this ^CK_ATTRIBUTE/1 attrs]
+      (Objects/requireNonNull attrs "attrs must be non-null")
+      (let [^:mutable ^Session tempSession nil
+            keyID (.getKeyID this)]
+        (try
+          (set! tempSession (.getOpSession token))
+          (.C_GetAttributeValue (.-p11 token) (.id tempSession) keyID attrs)
+          (catch PKCS11Exception e (throw (ProviderException. e)))
+          (finally (.releaseKeyID this) (.releaseSession token tempSession)))
+        attrs))
+
+    (method fetchAttributesAsInts ^BigInteger/1 [this ^:mutable ^CK_ATTRIBUTE/1 attrs]
+      (set! attrs (.fetchAttributes this attrs))
+      (let [res (new BigInteger/1 (alength attrs))]
+        (loop [^int i 0]
+          (when (< i (alength attrs))
+            (aset res i (.getBigInteger (aget attrs i)))
+            (recur (unchecked-inc-int i))))
+        res))
+
+    (field ^:private ^:static ^:final ^CK_ATTRIBUTE/1 A0 (new CK_ATTRIBUTE/1 0))
+
+    (method ^:private ^:static getAttributes ^CK_ATTRIBUTE/1 [^Session session ^long keyID
+                                                              ^:mutable ^CK_ATTRIBUTE/1 knownAttributes
+                                                              ^CK_ATTRIBUTE/1 desiredAttributes]
+      (when (nil? knownAttributes) (set! knownAttributes A0))
+      (loop [^int i 0]
+        (when (< i (alength desiredAttributes))
+          (let [attr (aget desiredAttributes i)]
+            (for-each [^CK_ATTRIBUTE known knownAttributes]
+              (when (and (== (.-type attr) (.-type known)) (some? (.-pValue known)))
+                (set! (.-pValue attr) (.-pValue known))
+                (break)))
+            (if (nil? (.-pValue attr))
+                (do
+                  (loop [^int j 0]
+                    (when (< j i)
+                      (set! (.-pValue (aget desiredAttributes j)) nil)
+                      (recur (unchecked-inc-int j))))
+                  (try
+                    (.C_GetAttributeValue (.-p11 (.-token session))
+                                          (.id session)
+                                          keyID
+                                          desiredAttributes)
+                    (catch PKCS11Exception e (throw (ProviderException. e)))))
+                (recur (unchecked-inc-int i))))))
+      desiredAttributes)
+
+    (method ^:static secretKey ^SecretKey [^Session session ^long keyID ^String algorithm
+                                           ^int keyLength ^:mutable ^CK_ATTRIBUTE/1 attrs]
+      (set! attrs
+            (P11Key/getAttributes session
+                                  keyID
+                                  attrs
+                                  (new CK_ATTRIBUTE/1
+                                       [(CK_ATTRIBUTE. PKCS11Constants/CKA_TOKEN)
+                                        (CK_ATTRIBUTE. PKCS11Constants/CKA_SENSITIVE)
+                                        (CK_ATTRIBUTE. PKCS11Constants/CKA_EXTRACTABLE)])))
+      (P11SecretKey. session keyID algorithm keyLength attrs))
+
+    (method ^:static pbkdfKey ^SecretKey [^Session session ^long keyID ^String algorithm
+                                          ^int keyLength ^:mutable ^CK_ATTRIBUTE/1 attrs
+                                          ^char/1 password ^byte/1 salt ^int iterationCount]
+      (set! attrs
+            (P11Key/getAttributes session
+                                  keyID
+                                  attrs
+                                  (new CK_ATTRIBUTE/1
+                                       [(CK_ATTRIBUTE. PKCS11Constants/CKA_TOKEN)
+                                        (CK_ATTRIBUTE. PKCS11Constants/CKA_SENSITIVE)
+                                        (CK_ATTRIBUTE. PKCS11Constants/CKA_EXTRACTABLE)])))
+      (P11PBKDFKey. session keyID algorithm keyLength attrs password salt iterationCount))
+
+    (method ^:static masterSecretKey ^SecretKey [^Session session ^long keyID ^String algorithm
+                                                 ^int keyLength ^:mutable ^CK_ATTRIBUTE/1 attrs
+                                                 ^int major ^int minor]
+      (set! attrs
+            (P11Key/getAttributes session
+                                  keyID
+                                  attrs
+                                  (new CK_ATTRIBUTE/1
+                                       [(CK_ATTRIBUTE. PKCS11Constants/CKA_TOKEN)
+                                        (CK_ATTRIBUTE. PKCS11Constants/CKA_SENSITIVE)
+                                        (CK_ATTRIBUTE. PKCS11Constants/CKA_EXTRACTABLE)])))
+      (P11TlsMasterSecretKey. session keyID algorithm keyLength attrs major minor))
+
+    (method ^:static publicKey ^PublicKey [^Session session ^long keyID ^String algorithm
+                                           ^int keyLength ^CK_ATTRIBUTE/1 attrs]
+      (switch algorithm
+        "RSA" (P11RSAPublicKey. session keyID algorithm keyLength attrs)
+        "DSA" (P11DSAPublicKey. session keyID algorithm keyLength attrs)
+        "DH" (P11DHPublicKey. session keyID algorithm keyLength attrs)
+        "EC" (P11ECPublicKey. session keyID algorithm keyLength attrs)
+        (throw (ProviderException. (java-str "Unknown public key algorithm " algorithm)))))
+
+    (method ^:static privateKey ^PrivateKey [^Session session ^long keyID ^String algorithm
+                                             ^int keyLength ^:mutable ^CK_ATTRIBUTE/1 attrs]
+      (set! attrs
+            (P11Key/getAttributes session
+                                  keyID
+                                  attrs
+                                  (new CK_ATTRIBUTE/1
+                                       [(CK_ATTRIBUTE. PKCS11Constants/CKA_TOKEN)
+                                        (CK_ATTRIBUTE. PKCS11Constants/CKA_SENSITIVE)
+                                        (CK_ATTRIBUTE. PKCS11Constants/CKA_EXTRACTABLE)])))
+      (let [keySensitive (or (or (and (.getBoolean (aget attrs 0))
+                                      (P11Util/isNSS (.-token session)))
+                                 (.getBoolean (aget attrs 1)))
+                             (not (.getBoolean (aget attrs 2))))]
+        (switch algorithm
+          "RSA" (P11RSAPrivateKeyInternal/of session keyID algorithm keyLength attrs keySensitive)
+          "DSA" (P11DSAPrivateKeyInternal/of session keyID algorithm keyLength attrs keySensitive)
+          "DH" (P11DHPrivateKeyInternal/of session keyID algorithm keyLength attrs keySensitive)
+          "EC" (P11ECPrivateKeyInternal/of session keyID algorithm keyLength attrs keySensitive)
+          (throw (ProviderException. (java-str "Unknown private key algorithm " algorithm))))))
+
+    (defclass ^:private ^:abstract ^:static P11PrivateKey
+      :extends P11Key
+      :implements [PrivateKey]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID -2138581185214187615)
+
+      (field ^:protected ^byte/1 encoded)
+
+      (constructor [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                    ^CK_ATTRIBUTE/1 attrs]
+        (super. PRIVATE session keyID algorithm keyLength attrs))
+
+      (method ^:public getFormat ^String [this]
+        (.ensureValid (.-token this))
+        nil)
+
+      (method getEncodedInternal ^byte/1 [this]
+        (.ensureValid (.-token this))
+        nil))
+
+    (defclass ^:static P11SecretKey
+      :extends P11Key
+      :implements [SecretKey]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID -7828241727014329084)
+
+      (field ^:private ^:volatile ^byte/1 encoded)
+
+      (constructor [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                    ^CK_ATTRIBUTE/1 attrs]
+        (super. SECRET session keyID algorithm keyLength attrs))
+
+      (method ^:public getFormat ^String [this]
+        (.ensureValid (.-token this))
+        (when-not (or (or (.-sensitive this) (not (.-extractable this)))
+                      (and (.-isNSS this) (.-tokenObject this)))
+          "RAW"))
+
+      (method getEncodedInternal ^byte/1 [this]
+        (.ensureValid (.-token this))
+        (when (some? (.getFormat this))
+          (let [^:mutable b encoded]
+            (when (nil? b)
+              (locking this
+                (set! b encoded)
+                (when (nil? b)
+                  (set! b
+                        (.getByteArray
+                          (aget (.fetchAttributes
+                                  this
+                                  (new CK_ATTRIBUTE/1 [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)]))
+                                0)))
+                  (set! encoded b))))
+            b))))
+
+    (defclass ^:private ^:abstract ^:static P11PublicKey
+      :extends P11Key
+      :implements [PublicKey]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID 1)
+
+      (field ^:protected ^byte/1 encoded)
+
+      (constructor [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                    ^CK_ATTRIBUTE/1 attrs]
+        (super. PUBLIC session keyID algorithm keyLength attrs)))
+
+    (defclass ^:static ^:final P11PBKDFKey
+      :extends P11SecretKey
+      :implements [PBEKey]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID 6847576994253634876)
+
+      (field ^:private ^char/1 password)
+
+      (field ^:private ^:final ^byte/1 salt)
+
+      (field ^:private ^:final ^int iterationCount)
+
+      (constructor [this ^Session session ^long keyID ^String keyAlgo ^int keyLength
+                    ^CK_ATTRIBUTE/1 attributes ^char/1 password ^byte/1 salt ^int iterationCount]
+        (super. session keyID keyAlgo keyLength attributes)
+        (set! (.-password this) (.clone password))
+        (set! (.-salt this) (.clone salt))
+        (set! (.-iterationCount this) iterationCount))
+
+      (method ^:public getPassword ^char/1 [this]
+        (when (nil? password) (throw (IllegalStateException. "password has been cleared")))
+        (.clone password))
+
+      (method ^:public getSalt ^byte/1 [this] (.clone salt))
+
+      (method ^:public getIterationCount ^int [this] iterationCount)
+
+      (method clearPassword ^void [this]
+        (Arrays/fill password \u0000)
+        (set! password nil)))
+
+    (defclass ^:private ^:static P11TlsMasterSecretKey
+      :extends P11SecretKey
+      :implements [TlsMasterSecret]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID -1318560923770573441)
+
+      (field ^:private ^:final ^int majorVersion)
+
+      (field ^:private ^:final ^int minorVersion)
+
+      (constructor [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                    ^CK_ATTRIBUTE/1 attrs ^int major ^int minor]
+        (super. session keyID algorithm keyLength attrs)
+        (set! (.-majorVersion this) major)
+        (set! (.-minorVersion this) minor))
+
+      (method ^:public getMajorVersion ^int [this] majorVersion)
+
+      (method ^:public getMinorVersion ^int [this] minorVersion))
+
+    (defclass ^:static P11RSAPrivateKeyInternal
+      :extends P11PrivateKey
+
+      (field ^:private ^:static ^:final ^long serialVersionUID -2138581185214187615)
+
+      (method ^:static of ^P11RSAPrivateKeyInternal [^Session session ^long keyID ^String algorithm
+                                                     ^int keyLength ^CK_ATTRIBUTE/1 attrs
+                                                     ^boolean keySensitive]
+        (let [^:mutable ^P11RSAPrivateKeyInternal p11Key nil]
+          (when-not keySensitive
+            (set! p11Key (P11RSAPrivateKeyInternal/asCRT session keyID algorithm keyLength attrs))
+            (when (nil? p11Key)
+              (set! p11Key
+                    (P11RSAPrivateKeyInternal/asNonCRT session keyID algorithm keyLength attrs))))
+          (when (nil? p11Key)
+            (set! p11Key (P11RSAPrivateKeyInternal. session keyID algorithm keyLength attrs)))
+          p11Key))
+
+      (method ^:private ^:static tryFetchAttributes ^CK_ATTRIBUTE/1 [^Session session ^long keyID &
+                                                                     ^long/1 attrTypes]
+        (let [^:mutable ^int i 0
+              attrs (new CK_ATTRIBUTE/1 (alength attrTypes))]
+          (for-each [^long attrType attrTypes]
+            (aset attrs i (CK_ATTRIBUTE. attrType))
+            (set! i (unchecked-inc-int i)))
+          (try
+            (.C_GetAttributeValue (.-p11 (.-token session)) (.id session) keyID attrs)
+            (for-each [^CK_ATTRIBUTE attr attrs]
+              (when-not (instance? byte/1 (.-pValue attr)) (return nil)))
+            attrs
+            (catch PKCS11Exception ignored nil))))
+
+      (method ^:private ^:static asCRT ^P11RSAPrivateKeyInternal [^Session session ^long keyID
+                                                                  ^String algorithm ^int keyLength
+                                                                  ^CK_ATTRIBUTE/1 attrs]
+        (let [rsaCRTAttrs (P11RSAPrivateKeyInternal/tryFetchAttributes
+                            session
+                            keyID
+                            PKCS11Constants/CKA_MODULUS
+                            PKCS11Constants/CKA_PRIVATE_EXPONENT
+                            PKCS11Constants/CKA_PUBLIC_EXPONENT
+                            PKCS11Constants/CKA_PRIME_1
+                            PKCS11Constants/CKA_PRIME_2
+                            PKCS11Constants/CKA_EXPONENT_1
+                            PKCS11Constants/CKA_EXPONENT_2
+                            PKCS11Constants/CKA_COEFFICIENT)]
+          (when (some? rsaCRTAttrs)
+            (P11RSAPrivateKey. session
+                               keyID
+                               algorithm
+                               keyLength
+                               attrs
+                               (.getBigInteger (aget rsaCRTAttrs 0))
+                               (.getBigInteger (aget rsaCRTAttrs 1))
+                               (cast CK_ATTRIBUTE/1
+                                     (Arrays/copyOfRange rsaCRTAttrs 2 (alength rsaCRTAttrs)))))))
+
+      (method ^:private ^:static asNonCRT ^P11RSAPrivateKeyInternal [^Session session ^long keyID
+                                                                     ^String algorithm
+                                                                     ^int keyLength
+                                                                     ^CK_ATTRIBUTE/1 attrs]
+        (let [rsaNonCRTAttrs (P11RSAPrivateKeyInternal/tryFetchAttributes
+                               session
+                               keyID
+                               PKCS11Constants/CKA_MODULUS
+                               PKCS11Constants/CKA_PRIVATE_EXPONENT)]
+          (when (some? rsaNonCRTAttrs)
+            (P11RSAPrivateNonCRTKey. session
+                                     keyID
+                                     algorithm
+                                     keyLength
+                                     attrs
+                                     (.getBigInteger (aget rsaNonCRTAttrs 0))
+                                     (.getBigInteger (aget rsaNonCRTAttrs 1))))))
+
+      (field ^:protected ^:transient ^BigInteger n)
+
+      (constructor ^:private [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                              ^CK_ATTRIBUTE/1 attrs]
+        (super. session keyID algorithm keyLength attrs))
+
+      (method ^:private ^:synchronized fetchValues ^void [this]
+        (.ensureValid (.-token this))
+        (when-not (some? n)
+          (set! n
+                (aget (.fetchAttributesAsInts this
+                                              (new
+                                                CK_ATTRIBUTE/1
+                                                [(CK_ATTRIBUTE. PKCS11Constants/CKA_MODULUS)]))
+                      0))))
+
+      (method ^:public getModulus ^BigInteger [this] (.fetchValues this) n))
+
+    (defclass ^:private ^:static ^:final P11RSAPrivateKey
+      :extends P11RSAPrivateKeyInternal
+      :implements [RSAPrivateCrtKey]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID 9215872438913515220)
+
+      (field ^:private ^:transient ^BigInteger e)
+
+      (field ^:private ^:transient ^BigInteger d)
+
+      (field ^:private ^:transient ^BigInteger p)
+
+      (field ^:private ^:transient ^BigInteger q)
+
+      (field ^:private ^:transient ^BigInteger pe)
+
+      (field ^:private ^:transient ^BigInteger qe)
+
+      (field ^:private ^:transient ^BigInteger coeff)
+
+      (constructor ^:private [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                              ^CK_ATTRIBUTE/1 attrs ^BigInteger n ^BigInteger d
+                              ^CK_ATTRIBUTE/1 crtAttrs]
+        (super. session keyID algorithm keyLength attrs)
+        (set! (.-n this) n)
+        (set! (.-d this) d)
+        (for-each [^CK_ATTRIBUTE a crtAttrs]
+          (cond
+            (== (.-type a) PKCS11Constants/CKA_PUBLIC_EXPONENT) (set! e (.getBigInteger a))
+            (== (.-type a) PKCS11Constants/CKA_PRIME_1) (set! p (.getBigInteger a))
+            (== (.-type a) PKCS11Constants/CKA_PRIME_2) (set! q (.getBigInteger a))
+            (== (.-type a) PKCS11Constants/CKA_EXPONENT_1) (set! pe (.getBigInteger a))
+            (== (.-type a) PKCS11Constants/CKA_EXPONENT_2) (set! qe (.getBigInteger a))
+            (== (.-type a) PKCS11Constants/CKA_COEFFICIENT) (set! coeff (.getBigInteger a)))))
+
+      (method ^:public getFormat ^String [this]
+        (.ensureValid (.-token this))
+        "PKCS#8")
+
+      (method ^:synchronized getEncodedInternal ^byte/1 [this]
+        (.ensureValid (.-token this))
+        (when (nil? (.-encoded this))
+          (try
+            (let [^Key newKey (RSAPrivateCrtKeyImpl/newKey
+                                RSAUtil$KeyType/RSA
+                                nil
+                                (.-n this)
+                                e
+                                d
+                                p
+                                q
+                                pe
+                                qe
+                                coeff)]
+              (set! (.-encoded this) (.getEncoded newKey)))
+            (catch GeneralSecurityException e (throw (ProviderException. e)))))
+        (.-encoded this))
+
+      (method ^:public getModulus ^BigInteger [this] (.-n this))
+
+      (method ^:public getPublicExponent ^BigInteger [this] e)
+
+      (method ^:public getPrivateExponent ^BigInteger [this] d)
+
+      (method ^:public getPrimeP ^BigInteger [this] p)
+
+      (method ^:public getPrimeQ ^BigInteger [this] q)
+
+      (method ^:public getPrimeExponentP ^BigInteger [this] pe)
+
+      (method ^:public getPrimeExponentQ ^BigInteger [this] qe)
+
+      (method ^:public getCrtCoefficient ^BigInteger [this] coeff))
+
+    (defclass ^:private ^:static ^:final P11RSAPrivateNonCRTKey
+      :extends P11RSAPrivateKeyInternal
+      :implements [RSAPrivateKey]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID 1137764983777411481)
+
+      (field ^:private ^:transient ^BigInteger d)
+
+      (constructor [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                    ^CK_ATTRIBUTE/1 attrs ^BigInteger n ^BigInteger d]
+        (super. session keyID algorithm keyLength attrs)
+        (set! (.-n this) n)
+        (set! (.-d this) d))
+
+      (method ^:public getFormat ^String [this]
+        (.ensureValid (.-token this))
+        "PKCS#8")
+
+      (method ^:synchronized getEncodedInternal ^byte/1 [this]
+        (.ensureValid (.-token this))
+        (when (nil? (.-encoded this))
+          (try
+            (let [factory (KeyFactory/getInstance "RSA" (P11Util/getSunRsaSignProvider))
+                  newKey (.translateKey factory this)]
+              (set! (.-encoded this) (.getEncoded newKey)))
+            (catch GeneralSecurityException e (throw (ProviderException. e)))))
+        (.-encoded this))
+
+      (method ^:public getModulus ^BigInteger [this] (.-n this))
+
+      (method ^:public getPrivateExponent ^BigInteger [this] d))
+
+    (defclass ^:private ^:static ^:final P11RSAPublicKey
+      :extends P11PublicKey
+      :implements [RSAPublicKey]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID -826726289023854455)
+
+      (field ^:private ^:transient ^BigInteger n)
+
+      (field ^:private ^:transient ^BigInteger e)
+
+      (constructor [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                    ^CK_ATTRIBUTE/1 attrs]
+        (super. session keyID algorithm keyLength attrs))
+
+      (method ^:private ^:synchronized fetchValues ^void [this]
+        (.ensureValid (.-token this))
+        (when-not (some? n)
+          (let [res (.fetchAttributesAsInts
+                      this
+                      (new CK_ATTRIBUTE/1
+                           [(CK_ATTRIBUTE. PKCS11Constants/CKA_MODULUS)
+                            (CK_ATTRIBUTE. PKCS11Constants/CKA_PUBLIC_EXPONENT)]))]
+            (set! n (aget res 0))
+            (set! e (aget res 1)))))
+
+      (method ^:public getFormat ^String [this]
+        (.ensureValid (.-token this))
+        "X.509")
+
+      (method ^:synchronized getEncodedInternal ^byte/1 [this]
+        (.ensureValid (.-token this))
+        (when (nil? (.-encoded this))
+          (.fetchValues this)
+          (try
+            (set! (.-encoded this)
+                  (.getEncoded (RSAPublicKeyImpl/newKey RSAUtil$KeyType/RSA nil n e)))
+            (catch InvalidKeyException e (throw (ProviderException. e)))))
+        (.-encoded this))
+
+      (method ^:public getModulus ^BigInteger [this] (.fetchValues this) n)
+
+      (method ^:public getPublicExponent ^BigInteger [this]
+        (.fetchValues this)
+        e)
+
+      (method ^:public toString ^String [this]
+        (.fetchValues this)
+        (java-str (.toString super) "\n  modulus: " n "\n  public exponent: " e)))
+
+    (defclass ^:private ^:static ^:final P11DSAPublicKey
+      :extends P11PublicKey
+      :implements [DSAPublicKey]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID 5989753793316396637)
+
+      (field ^:private ^:transient ^BigInteger y)
+
+      (field ^:private ^:transient ^DSAParams params)
+
+      (constructor [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                    ^CK_ATTRIBUTE/1 attrs]
+        (super. session keyID algorithm keyLength attrs))
+
+      (method ^:private ^:synchronized fetchValues ^void [this]
+        (.ensureValid (.-token this))
+        (when-not (some? y)
+          (let [res (.fetchAttributesAsInts this
+                                            (new
+                                              CK_ATTRIBUTE/1
+                                              [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_SUBPRIME)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE)]))]
+            (set! y (aget res 0))
+            (set! params (DSAParameterSpec. (aget res 1) (aget res 2) (aget res 3))))))
+
+      (method ^:public getFormat ^String [this]
+        (.ensureValid (.-token this))
+        "X.509")
+
+      (method ^:synchronized getEncodedInternal ^byte/1 [this]
+        (.ensureValid (.-token this))
+        (when (nil? (.-encoded this))
+          (.fetchValues this)
+          (let [^Key key (sun.security.provider.DSAPublicKey.
+                           y
+                           (.getP params)
+                           (.getQ params)
+                           (.getG params))]
+            (set! (.-encoded this) (.getEncoded key))))
+        (.-encoded this))
+
+      (method ^:public getY ^BigInteger [this] (.fetchValues this) y)
+
+      (method ^:public getParams ^DSAParams [this] (.fetchValues this) params)
+
+      (method ^:public toString ^String [this]
+        (.fetchValues this)
+        (java-str (.toString super)
+                  "\n  y: "
+                  y
+                  "\n  p: "
+                  (.getP params)
+                  "\n  q: "
+                  (.getQ params)
+                  "\n  g: "
+                  (.getG params))))
+
+    (defclass ^:static P11DSAPrivateKeyInternal
+      :extends P11PrivateKey
+
+      (field ^:private ^:static ^:final ^long serialVersionUID 3119629997181999389)
+
+      (field ^:protected ^:transient ^DSAParams params)
+
+      (method ^:static of ^P11DSAPrivateKeyInternal [^Session session ^long keyID ^String algorithm
+                                                     ^int keyLength ^CK_ATTRIBUTE/1 attrs
+                                                     ^boolean keySensitive]
+        (if keySensitive
+            (P11DSAPrivateKeyInternal. session keyID algorithm keyLength attrs)
+            (P11DSAPrivateKey. session keyID algorithm keyLength attrs)))
+
+      (constructor ^:private [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                              ^CK_ATTRIBUTE/1 attrs]
+        (super. session keyID algorithm keyLength attrs))
+
+      (method ^:private ^:synchronized fetchValues ^void [this]
+        (.ensureValid (.-token this))
+        (when-not (some? params)
+          (let [res (.fetchAttributesAsInts this
+                                            (new
+                                              CK_ATTRIBUTE/1
+                                              [(CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_SUBPRIME)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE)]))]
+            (set! params (DSAParameterSpec. (aget res 0) (aget res 1) (aget res 2))))))
+
+      (method ^:public getParams ^DSAParams [this] (.fetchValues this) params))
+
+    (defclass ^:private ^:static ^:final P11DSAPrivateKey
+      :extends P11DSAPrivateKeyInternal
+      :implements [DSAPrivateKey]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID 3119629997181999389)
+
+      (field ^:private ^:transient ^BigInteger x)
+
+      (constructor [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                    ^CK_ATTRIBUTE/1 attrs]
+        (super. session keyID algorithm keyLength attrs))
+
+      (method ^:private ^:synchronized fetchValues ^void [this]
+        (.ensureValid (.-token this))
+        (when-not (some? x)
+          (let [res (.fetchAttributesAsInts this
+                                            (new
+                                              CK_ATTRIBUTE/1
+                                              [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_SUBPRIME)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE)]))]
+            (set! x (aget res 0))
+            (set! (.-params this) (DSAParameterSpec. (aget res 1) (aget res 2) (aget res 3))))))
+
+      (method ^:public getFormat ^String [this]
+        (.ensureValid (.-token this))
+        "PKCS#8")
+
+      (method ^:synchronized getEncodedInternal ^byte/1 [this]
+        (.ensureValid (.-token this))
+        (when (nil? (.-encoded this))
+          (.fetchValues this)
+          (let [^Key key (sun.security.provider.DSAPrivateKey.
+                           x
+                           (.getP (.-params this))
+                           (.getQ (.-params this))
+                           (.getG (.-params this)))]
+            (set! (.-encoded this) (.getEncoded key))))
+        (.-encoded this))
+
+      (method ^:public getX ^BigInteger [this] (.fetchValues this) x)
+
+      (method ^:public getParams ^DSAParams [this]
+        (.fetchValues this)
+        (.-params this)))
+
+    (defclass ^:static P11DHPrivateKeyInternal
+      :extends P11PrivateKey
+
+      (field ^:private ^:static ^:final ^long serialVersionUID 1)
+
+      (field ^:protected ^:transient ^DHParameterSpec params)
+
+      (method ^:static of ^P11DHPrivateKeyInternal [^Session session ^long keyID ^String algorithm
+                                                    ^int keyLength ^CK_ATTRIBUTE/1 attrs
+                                                    ^boolean keySensitive]
+        (if keySensitive
+            (P11DHPrivateKeyInternal. session keyID algorithm keyLength attrs)
+            (P11DHPrivateKey. session keyID algorithm keyLength attrs)))
+
+      (constructor ^:private [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                              ^CK_ATTRIBUTE/1 attrs]
+        (super. session keyID algorithm keyLength attrs))
+
+      (method ^:private ^:synchronized fetchValues ^void [this]
+        (.ensureValid (.-token this))
+        (when-not (some? params)
+          (let [res (.fetchAttributesAsInts this
+                                            (new
+                                              CK_ATTRIBUTE/1
+                                              [(CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE)]))]
+            (set! params (DHParameterSpec. (aget res 0) (aget res 1))))))
+
+      (method ^:public getParams ^DHParameterSpec [this]
+        (.fetchValues this)
+        params))
+
+    (defclass ^:private ^:static ^:final P11DHPrivateKey
+      :extends P11DHPrivateKeyInternal
+      :implements [DHPrivateKey]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID -1698576167364928838)
+
+      (field ^:private ^:transient ^BigInteger x)
+
+      (constructor [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                    ^CK_ATTRIBUTE/1 attrs]
+        (super. session keyID algorithm keyLength attrs))
+
+      (method ^:private ^:synchronized fetchValues ^void [this]
+        (.ensureValid (.-token this))
+        (when-not (some? x)
+          (let [res (.fetchAttributesAsInts this
+                                            (new
+                                              CK_ATTRIBUTE/1
+                                              [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE)]))]
+            (set! x (aget res 0))
+            (set! (.-params this) (DHParameterSpec. (aget res 1) (aget res 2))))))
+
+      (method ^:public getFormat ^String [this]
+        (.ensureValid (.-token this))
+        "PKCS#8")
+
+      (method ^:synchronized getEncodedInternal ^byte/1 [this]
+        (.ensureValid (.-token this))
+        (when (nil? (.-encoded this))
+          (.fetchValues this)
+          (try
+            (let [spec (DHPrivateKeySpec. x (.getP (.-params this)) (.getG (.-params this)))
+                  kf (KeyFactory/getInstance "DH" (P11Util/getSunJceProvider))
+                  ^Key key (.generatePrivate kf spec)]
+              (set! (.-encoded this) (.getEncoded key)))
+            (catch GeneralSecurityException e (throw (ProviderException. e)))))
+        (.-encoded this))
+
+      (method ^:public getX ^BigInteger [this] (.fetchValues this) x)
+
+      (method ^:public getParams ^DHParameterSpec [this]
+        (.fetchValues this)
+        (.-params this))
+
+      (method ^:public hashCode ^int [this]
+        (.fetchValues this)
+        (if (not (.isValid (.-token this)))
+            0
+            (Objects/hash x (.getP (.-params this)) (.getG (.-params this)))))
+
+      (method ^:public equals ^boolean [this obj]
+        (cond
+          (identical? this obj) true
+          (not (.isValid (.-token this))) false
+          (not (instance? DHPrivateKey obj)) false
+          :else
+            (do
+              (.fetchValues this)
+              (let [other (cast DHPrivateKey obj)
+                    otherParams (.getParams other)]
+                (and (and (== (.compareTo (.-x this) (.getX other)) 0)
+                          (== (.compareTo (.getP (.-params this)) (.getP otherParams)) 0))
+                     (== (.compareTo (.getG (.-params this)) (.getG otherParams)) 0)))))))
+
+    (defclass ^:private ^:static ^:final P11DHPublicKey
+      :extends P11PublicKey
+      :implements [DHPublicKey]
+
+      (field ^:static ^:final ^long serialVersionUID -598383872153843657)
+
+      (field ^:private ^:transient ^BigInteger y)
+
+      (field ^:private ^:transient ^DHParameterSpec params)
+
+      (constructor [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                    ^CK_ATTRIBUTE/1 attrs]
+        (super. session keyID algorithm keyLength attrs))
+
+      (method ^:private ^:synchronized fetchValues ^void [this]
+        (.ensureValid (.-token this))
+        (when-not (some? y)
+          (let [res (.fetchAttributesAsInts this
+                                            (new
+                                              CK_ATTRIBUTE/1
+                                              [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME)
+                                               (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE)]))]
+            (set! y (aget res 0))
+            (set! params (DHParameterSpec. (aget res 1) (aget res 2))))))
+
+      (method ^:public getFormat ^String [this]
+        (.ensureValid (.-token this))
+        "X.509")
+
+      (method ^:synchronized getEncodedInternal ^byte/1 [this]
+        (.ensureValid (.-token this))
+        (when (nil? (.-encoded this))
+          (.fetchValues this)
+          (try
+            (let [spec (DHPublicKeySpec. y (.getP params) (.getG params))
+                  kf (KeyFactory/getInstance "DH" (P11Util/getSunJceProvider))
+                  ^Key key (.generatePublic kf spec)]
+              (set! (.-encoded this) (.getEncoded key)))
+            (catch GeneralSecurityException e (throw (ProviderException. e)))))
+        (.-encoded this))
+
+      (method ^:public getY ^BigInteger [this] (.fetchValues this) y)
+
+      (method ^:public getParams ^DHParameterSpec [this]
+        (.fetchValues this)
+        params)
+
+      (method ^:public toString ^String [this]
+        (.fetchValues this)
+        (java-str (.toString super) "\n  y: " y "\n  p: " (.getP params) "\n  g: " (.getG params)))
+
+      (method ^:public hashCode ^int [this]
+        (if (not (.isValid (.-token this)))
+            0
+            (do (.fetchValues this) (Objects/hash y (.getP params) (.getG params)))))
+
+      (method ^:public equals ^boolean [this obj]
+        (cond
+          (identical? this obj) true
+          (not (.isValid (.-token this))) false
+          :else
+            (if-instance [^DHPublicKey other obj]
+              (do
+                (.fetchValues this)
+                (let [otherParams (.getParams other)]
+                  (and (and (== (.compareTo (.-y this) (.getY other)) 0)
+                            (== (.compareTo (.getP (.-params this)) (.getP otherParams)) 0))
+                       (== (.compareTo (.getG (.-params this)) (.getG otherParams)) 0))))
+              false))))
+
+    (defclass ^:static P11ECPrivateKeyInternal
+      :extends P11PrivateKey
+
+      (field ^:private ^:static ^:final ^long serialVersionUID 1)
+
+      (field ^:protected ^:transient ^ECParameterSpec params)
+
+      (method ^:static of ^P11ECPrivateKeyInternal [^Session session ^long keyID ^String algorithm
+                                                    ^int keyLength ^CK_ATTRIBUTE/1 attrs
+                                                    ^boolean keySensitive]
+        (if keySensitive
+            (P11ECPrivateKeyInternal. session keyID algorithm keyLength attrs)
+            (P11ECPrivateKey. session keyID algorithm keyLength attrs)))
+
+      (constructor ^:private [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                              ^CK_ATTRIBUTE/1 attrs]
+        (super. session keyID algorithm keyLength attrs))
+
+      (method ^:private ^:synchronized fetchValues ^void [this]
+        (.ensureValid (.-token this))
+        (when-not (some? params)
+          (try
+            (let [paramBytes (.getByteArray
+                               (aget (.fetchAttributes
+                                       this
+                                       (new CK_ATTRIBUTE/1
+                                            [(CK_ATTRIBUTE. PKCS11Constants/CKA_EC_PARAMS)]))
+                                     0))]
+              (set! params (P11ECKeyFactory/decodeParameters paramBytes)))
+            (catch Exception e (throw (RuntimeException. "Could not parse key values" e))))))
+
+      (method ^:public getParams ^ECParameterSpec [this]
+        (.fetchValues this)
+        params))
+
+    (defclass ^:private ^:static ^:final P11ECPrivateKey
+      :extends P11ECPrivateKeyInternal
+      :implements [ECPrivateKey]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID -7786054399510515515)
+
+      (field ^:private ^:transient ^BigInteger s)
+
+      (constructor [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                    ^CK_ATTRIBUTE/1 attrs]
+        (super. session keyID algorithm keyLength attrs))
+
+      (method ^:private ^:synchronized fetchValues ^void [this]
+        (.ensureValid (.-token this))
+        (when-not (some? s)
+          (let [attrs (.fetchAttributes this
+                                        (new CK_ATTRIBUTE/1
+                                             [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)
+                                              (CK_ATTRIBUTE. PKCS11Constants/CKA_EC_PARAMS)]))]
+            (set! s (.getBigInteger (aget attrs 0)))
+            (try
+              (set! (.-params this)
+                    (P11ECKeyFactory/decodeParameters (.getByteArray (aget attrs 1))))
+              (catch Exception e (throw (RuntimeException. "Could not parse key values" e)))))))
+
+      (method ^:public getFormat ^String [this]
+        (.ensureValid (.-token this))
+        "PKCS#8")
+
+      (method ^:synchronized getEncodedInternal ^byte/1 [this]
+        (when (nil? (.-encoded this))
+          (try
+            (.fetchValues this)
+            (let [^Key key (ECUtil/generateECPrivateKey s (.-params this))]
+              (set! (.-encoded this) (.getEncoded key)))
+            (catch InvalidKeySpecException e (throw (ProviderException. e)))))
+        (.-encoded this))
+
+      (method ^:public getS ^BigInteger [this] (.fetchValues this) s)
+
+      (method ^:public getParams ^ECParameterSpec [this]
+        (.fetchValues this)
+        (.-params this)))
+
+    (defclass ^:private ^:static ^:final P11ECPublicKey
+      :extends P11PublicKey
+      :implements [ECPublicKey]
+
+      (field ^:private ^:static ^:final ^long serialVersionUID -6371481375154806089)
+
+      (field ^:private ^:transient ^ECPoint w)
+
+      (field ^:private ^:transient ^ECParameterSpec params)
+
+      (constructor [this ^Session session ^long keyID ^String algorithm ^int keyLength
+                    ^CK_ATTRIBUTE/1 attrs]
+        (super. session keyID algorithm keyLength attrs))
+
+      (method ^:private ^:synchronized fetchValues ^void [this]
+        (.ensureValid (.-token this))
+        (when-not (some? w)
+          (let [attrs (.fetchAttributes this
+                                        (new CK_ATTRIBUTE/1
+                                             [(CK_ATTRIBUTE. PKCS11Constants/CKA_EC_POINT)
+                                              (CK_ATTRIBUTE. PKCS11Constants/CKA_EC_PARAMS)]))]
+            (try
+              (set! params (P11ECKeyFactory/decodeParameters (.getByteArray (aget attrs 1))))
+              (let [ecKey (.getByteArray (aget attrs 0))]
+                (if (not (.getUseEcX963Encoding (.-config (.-token this))))
+                    (let [wECPoint (DerValue. ecKey)]
+                      (when-not (== (.getTag wECPoint) DerValue/tag_OctetString)
+                        (throw (IOException. (java-str
+                                               "Could not DER decode EC point. Unexpected tag: "
+                                               (.getTag wECPoint)))))
+                      (set! w
+                            (P11ECKeyFactory/decodePoint
+                              (.getDataBytes wECPoint)
+                              (.getCurve params))))
+                    (set! w (P11ECKeyFactory/decodePoint ecKey (.getCurve params)))))
+              (catch Exception e (throw (RuntimeException. "Could not parse key values" e)))))))
+
+      (method ^:public getFormat ^String [this]
+        (.ensureValid (.-token this))
+        "X.509")
+
+      (method ^:synchronized getEncodedInternal ^byte/1 [this]
+        (.ensureValid (.-token this))
+        (when (nil? (.-encoded this))
+          (.fetchValues this)
+          (try
+            (return (ECUtil/x509EncodeECPublicKey w params))
+            (catch InvalidKeySpecException e (throw (ProviderException. e)))))
+        (.-encoded this))
+
+      (method ^:public getW ^ECPoint [this] (.fetchValues this) w)
+
+      (method ^:public getParams ^ECParameterSpec [this]
+        (.fetchValues this)
+        params)
+
+      (method ^:public toString ^String [this]
+        (.fetchValues this)
+        (java-str (.toString super)
+                  "\n  public x coord: "
+                  (.getAffineX w)
+                  "\n  public y coord: "
+                  (.getAffineY w)
+                  "\n  parameters: "
+                  params))))
+
+  (defclass ^:final NativeKeyHolder
+    (field ^:private ^:static ^long nativeKeyWrapperKeyID 0)
+
+    (field ^:private ^:static ^CK_MECHANISM nativeKeyWrapperMechanism nil)
+
+    (field ^:private ^:static ^long nativeKeyWrapperRefCount 0)
+
+    (field ^:private ^:static ^Session nativeKeyWrapperSession nil)
+
+    (field ^:private ^:final ^P11Key p11Key)
+
+    (field ^:private ^:final ^byte/1 nativeKeyInfo)
+
+    (field ^:private ^boolean wrapperKeyUsed)
+
+    (field ^:private ^long keyID)
+
+    (field ^:private ^:final ^SessionKeyRef ref)
+
+    (field ^:private ^int refCount)
+
+    (method ^:private ^:static createNativeKeyWrapper :throws [PKCS11Exception] ^void [^Token token]
+      (java-assert (== nativeKeyWrapperKeyID 0))
+      (java-assert (== nativeKeyWrapperRefCount 0))
+      (java-assert (nil? nativeKeyWrapperSession))
+      (let [wrappingAttributes (.getAttributes token
+                                               TemplateManager/O_GENERATE
+                                               PKCS11Constants/CKO_SECRET_KEY
+                                               PKCS11Constants/CKK_AES
+                                               (new
+                                                 CK_ATTRIBUTE/1
+                                                 [(CK_ATTRIBUTE.
+                                                    PKCS11Constants/CKA_CLASS
+                                                    PKCS11Constants/CKO_SECRET_KEY)
+                                                  (CK_ATTRIBUTE.
+                                                    PKCS11Constants/CKA_VALUE_LEN
+                                                    (bit-shift-right-int 256 3))]))
+            ^:mutable ^Session s nil]
+        (try
+          (set! s (.getObjSession token))
+          (set! nativeKeyWrapperKeyID
+                (.C_GenerateKey (.-p11 token)
+                                (.id s)
+                                (CK_MECHANISM. PKCS11Constants/CKM_AES_KEY_GEN)
+                                wrappingAttributes))
+          (set! nativeKeyWrapperSession s)
+          (.addObject nativeKeyWrapperSession)
+          (let [iv (new byte/1 16)]
+            (.nextBytes (JCAUtil/getSecureRandom) iv)
+            (set! nativeKeyWrapperMechanism (CK_MECHANISM. PKCS11Constants/CKM_AES_CBC_PAD iv)))
+          (catch PKCS11Exception e)
+          (finally (.releaseSession token s)))))
+
+    (method ^:private ^:static deleteNativeKeyWrapper ^void []
+      (let [token (.-token nativeKeyWrapperSession)]
+        (when (.isValid token)
+          (let [^:mutable ^Session s nil]
+            (try
+              (set! s (.getOpSession token))
+              (.C_DestroyObject (.-p11 token) (.id s) nativeKeyWrapperKeyID)
+              (.removeObject nativeKeyWrapperSession)
+              (catch PKCS11Exception e)
+              (finally (.releaseSession token s)))))
+        (set! nativeKeyWrapperKeyID 0)
+        (set! nativeKeyWrapperMechanism nil)
+        (set! nativeKeyWrapperSession nil)))
+
+    (method ^:static decWrapperKeyRef ^void []
+      (locking NativeKeyHolder
+        (java-assert (not (== nativeKeyWrapperKeyID 0)))
+        (java-assert (> nativeKeyWrapperRefCount 0))
+        (set! nativeKeyWrapperRefCount (unchecked-dec nativeKeyWrapperRefCount))
+        (when (== nativeKeyWrapperRefCount 0) (NativeKeyHolder/deleteNativeKeyWrapper))))
+
+    (constructor [this ^P11Key p11Key ^long keyID ^Session keySession ^boolean extractKeyInfo
+                  ^boolean isTokenObject]
+      (set! (.-p11Key this) p11Key)
+      (set! (.-keyID this) keyID)
+      (set! (.-refCount this) -1)
+      (let [^:mutable ^byte/1 ki nil]
+        (if isTokenObject
+            (set! (.-ref this) nil)
+            (let [token (.-token p11Key)]
+              (when extractKeyInfo
+                (try
+                  (when (.-sensitive p11Key)
+                    (locking NativeKeyHolder
+                      (when (== nativeKeyWrapperKeyID 0)
+                        (NativeKeyHolder/createNativeKeyWrapper token))
+                      (when-not (== nativeKeyWrapperKeyID 0)
+                        (set! nativeKeyWrapperRefCount (unchecked-inc nativeKeyWrapperRefCount))
+                        (set! wrapperKeyUsed true))))
+                  (let [^:mutable ^Session opSession nil]
+                    (try
+                      (set! opSession (.getOpSession token))
+                      (set! ki
+                            (.getNativeKeyInfo (.-p11 (.-token p11Key))
+                                               (.id opSession)
+                                               keyID
+                                               nativeKeyWrapperKeyID
+                                               nativeKeyWrapperMechanism))
+                      (catch PKCS11Exception e)
+                      (finally (.releaseSession token opSession))))
+                  (catch PKCS11Exception e)))
+              (set! (.-ref this) (SessionKeyRef. p11Key keyID wrapperKeyUsed keySession))))
+        (set! (.-nativeKeyInfo this) (when-not (or (nil? ki) (== (alength ki) 0)) ki))))
+
+    (method getKeyID :throws [ProviderException] ^long [this]
+      (when (some? (.-nativeKeyInfo this))
+        (locking (.-nativeKeyInfo this)
+          (when (== (.-refCount this) -1) (set! (.-refCount this) 0))
+          (let [cnt (let [old-1 (.-refCount this)]
+                      (set! (.-refCount this) (unchecked-inc-int (.-refCount this)))
+                      old-1)]
+            (cond
+              (== keyID 0)
+                (do
+                  (when-not (== cnt 0)
+                    (throw (RuntimeException.
+                             (java-str "Error: null keyID with non-zero refCount " cnt))))
+                  (let [token (.-token p11Key)
+                        ^:mutable ^Session session nil]
+                    (try
+                      (set! session (.getObjSession token))
+                      (set! (.-keyID this)
+                            (.createNativeKey (.-p11 token)
+                                              (.id session)
+                                              nativeKeyInfo
+                                              nativeKeyWrapperKeyID
+                                              nativeKeyWrapperMechanism))
+                      (.registerNativeKey (.-ref this) (.-keyID this) session)
+                      (catch PKCS11Exception e
+                        (set! (.-refCount this) (unchecked-dec-int (.-refCount this)))
+                        (throw (ProviderException. "Error recreating native key" e)))
+                      (finally (.releaseSession token session)))))
+              (< cnt 0) (throw (RuntimeException. "ERROR: negative refCount"))))))
+      keyID)
+
+    (method releaseKeyID ^void [this]
+      (when (some? (.-nativeKeyInfo this))
+        (locking (.-nativeKeyInfo this)
+          (when (== (.-refCount this) -1)
+            (throw (RuntimeException. "Error: miss match getKeyID call")))
+          (let [cnt (set! (.-refCount this) (unchecked-dec-int (.-refCount this)))]
+            (cond
+              (== cnt 0)
+                (do
+                  (when (== (.-keyID this) 0)
+                    (throw (RuntimeException. "ERROR: null keyID can't be destroyed")))
+                  (set! (.-keyID this) 0)
+                  (try (.removeNativeKey (.-ref this)) (finally (Reference/reachabilityFence this))))
+              (< cnt 0) (throw (RuntimeException. (java-str "wrong refCount value: " cnt)))))))))
+
+  (defclass ^:final SessionKeyRef
+    :extends (PhantomReference P11Key)
+
+    (field ^:static ^{:tag (ReferenceQueue P11Key)} refQueue (^:diamond ReferenceQueue.))
+
+    (field ^:private ^:static ^{:tag (Set SessionKeyRef)} refSet
+      (Collections/synchronizedSet (^:diamond HashSet.)))
+
+    (field ^:private ^long keyID)
+
+    (field ^:private ^Session session)
+
+    (field ^:private ^boolean wrapperKeyUsed)
+
+    (constructor [this ^P11Key p11Key ^long keyID ^boolean wrapperKeyUsed ^Session session]
+      (super. p11Key refQueue)
+      (when (nil? session) (throw (ProviderException. "key must be associated with a session")))
+      (.registerNativeKey this keyID session)
+      (set! (.-wrapperKeyUsed this) wrapperKeyUsed)
+      (.add refSet this))
+
+    (method registerNativeKey ^void [this ^long newKeyID ^Session newSession]
+      (java-assert (not (== newKeyID 0)))
+      (java-assert (some? newSession))
+      (.updateNativeKey this newKeyID newSession))
+
+    (method removeNativeKey ^void [this]
+      (java-assert (some? session))
+      (.updateNativeKey this 0 nil))
+
+    (method ^:private updateNativeKey ^void [this ^long newKeyID ^Session newSession]
+      (if (== newKeyID 0)
+          (do
+            (java-assert (nil? newSession))
+            (let [token (.-token session)]
+              (when (.isValid token)
+                (let [^:mutable ^Session s nil]
+                  (try
+                    (set! s (.getOpSession token))
+                    (.C_DestroyObject (.-p11 token) (.id s) (.-keyID this))
+                    (catch PKCS11Exception e)
+                    (finally (.releaseSession token s)))))
+              (.removeObject session)))
+          (.addObject newSession))
+      (set! keyID newKeyID)
+      (set! session newSession))
+
+    (method dispose ^void [this]
+      (when wrapperKeyUsed (NativeKeyHolder/decWrapperKeyRef))
+      (when-not (== keyID 0) (.removeNativeKey this))
+      (.remove refSet this)
+      (.clear this))))

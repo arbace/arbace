@@ -46,8 +46,10 @@ public class JB5ForkJoin {
         System.out.println("parallelism " + p.getParallelism() + " async " + p.getAsyncMode() + " handler "
                            + p.getUncaughtExceptionHandler() + " terminating " + p.isTerminating());
         System.out.println("invoke: " + p.invoke(new Twice(21)));
-        ForkJoinTask<Integer> lazy = p.lazySubmit(new Twice(5));
-        System.out.println("lazySubmit: " + lazy.join());
+        // lazySubmit is for a caller that is a worker of the pool (it signals no worker: an external join could wait
+        // forever, as the JDK's run of the call from main did), so it is called, and its task joined, inside a task
+        ForkJoinTask<Integer> viaWorker = ForkJoinTask.adapt(() -> p.lazySubmit(new Twice(5)).join());
+        System.out.println("lazySubmit: " + p.invoke(viaWorker));
         System.out.println("externalSubmit: " + p.externalSubmit(new Twice(6)).join());
         System.out.println("quiescent: " + p.awaitQuiescence(30, TimeUnit.SECONDS));
         System.out.println("queued " + p.getQueuedTaskCount() + " " + p.getQueuedSubmissionCount() + " "

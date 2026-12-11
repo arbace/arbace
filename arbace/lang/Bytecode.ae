@@ -681,7 +681,12 @@
 ;; jrt's annotation.ae), parsed by jdk26u's sun.reflect.annotation.AnnotationParser over the class file's own constant
 ;; pool when reflection first asks (JVM_GetClassAnnotations and its kin): the key "T" the class's, "M NAME DESC" a
 ;; method's, "C DESC" a constructor's, "F NAME" a field's (an Annotation[] in order), "P NAME DESC" a method's
-;; parameters' (Annotation[][]), "D NAME DESC" an annotation type's element default (Method.getDefaultValue's)
+;; parameters' (Annotation[][]), "D NAME DESC" an annotation type's element default (Method.getDefaultValue's); and
+;; since jls-jb5-1211 its members' types as reflection asks for them at the call, as HotSpot resolves them (jrt's
+;; classdata.ae, "the member types of a class defined from bytes"): "Y M NAME", "Y C" and "Y F NAME" the descriptors
+;; of the methods of that name, of the constructors, of the field (a String[], binary names), "R DESC" the class of
+;; DESC through the defining loader, loaded and not initialized (descClass; NoClassDefFoundError when it cannot be). A
+;; member published before its type was loaded holds Object in its place (memberClass), which jrt resolves so
 (defclass ^:public ^:final BytecodeAnnotations
   :implements [java.util.function.Function]
   (field ^:public ^:final ^BytecodeClass bc)
@@ -722,6 +727,18 @@
               (if (or (nil? m) (nil? (.-paramAnnotations m)))
                   nil
                   (sun.reflect.annotation.AnnotationParser/parseParameterAnnotations (.-paramAnnotations m) (cast jdk.internal.reflect.ConstantPool (.constantPool this)) (.-cls bc))))
+        "Y" (let [what (aget sp 1)
+                  method (not (.equals what "F"))
+                  name (if (.equals what "C") "<init>" (aget sp 2))
+                  ms (if method (.-methods (.-cf bc)) (.-fields (.-cf bc)))
+                  out (java.util.ArrayList.)]
+              (loop [^int i 0]
+                (when (< i (alength ms))
+                  (let [m (aget ms i)]
+                    (when (.equals (.-name m) name) (.add out (.replace (.-desc m) \/ \.))))
+                  (recur (unchecked-inc-int i))))
+              (.toArray out (new String/1 0)))
+        "R" (Bytecode/descClass (.-loader bc) (aget sp 1))
         "D" (let [m (.member this (aget sp 1) (aget sp 2) true)]
               (if (or (nil? m) (nil? (.-annotationDefault m)))
                   nil

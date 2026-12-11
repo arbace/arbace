@@ -1,0 +1,194 @@
+;; Converted from jdk26u src/jdk.security.jgss/share/classes/com/sun/security/sasl/gsskerb/GssKrb5Server.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.security.sasl.gsskerb)
+
+(import '(java.io IOException)
+        '(java.nio.charset StandardCharsets)
+        '(java.util Map)
+        '(java.util.logging Level)
+        '(javax.security.auth.callback Callback CallbackHandler UnsupportedCallbackException)
+        '(javax.security.sasl AuthorizeCallback Sasl SaslException SaslServer)
+        '(org.ietf.jgss GSSCredential GSSException GSSManager GSSName MessageProp))
+
+(defclass ^:final GssKrb5Server
+  :extends GssKrb5Base
+  :implements [SaslServer]
+
+  (field ^:private ^:static ^:final ^String MY_CLASS_NAME (.getName GssKrb5Server))
+
+  (field ^:private ^int handshakeStage 0)
+
+  (field ^:private ^String peer)
+
+  (field ^:private ^String me)
+
+  (field ^:private ^String authzid)
+
+  (field ^:private ^CallbackHandler cbh)
+
+  (field ^:private ^:final ^String protocolSaved)
+
+  (constructor :throws [SaslException] [this ^String protocol ^String serverName
+                                        ^{:tag (Map String ?)} props ^CallbackHandler cbh]
+    (super. props MY_CLASS_NAME)
+    (set! (.-cbh this) cbh)
+    (let [^:mutable ^String service nil]
+      (if (nil? serverName)
+          (do (set! protocolSaved protocol) (set! service nil))
+          (do (set! protocolSaved nil) (set! service (java-str protocol "@" serverName))))
+      (.log GssKrb5Server/logger Level/FINE "KRB5SRV01:Using service name: {0}" service)
+      (try
+        (let [mgr (GSSManager/getInstance)
+              ^GSSName serviceName (when (some? service)
+                                     (.createName
+                                       mgr
+                                       service
+                                       GSSName/NT_HOSTBASED_SERVICE
+                                       GssKrb5Server/KRB5_OID))
+              cred (.createCredential mgr
+                                      serviceName
+                                      GSSCredential/INDEFINITE_LIFETIME
+                                      GssKrb5Server/KRB5_OID
+                                      GSSCredential/ACCEPT_ONLY)]
+          (set! (.-secCtx this) (.createContext mgr cred))
+          (when-not (== (bit-and-int (.-allQop this) GssKrb5Server/INTEGRITY_ONLY_PROTECTION) 0)
+            (.requestInteg (.-secCtx this) true))
+          (when-not (== (bit-and-int (.-allQop this) GssKrb5Server/PRIVACY_PROTECTION) 0)
+            (.requestConf (.-secCtx this) true)))
+        (catch GSSException e (throw (SaslException. "Failure to initialize security context" e))))
+      (.log GssKrb5Server/logger Level/FINE "KRB5SRV02:Initialization complete")))
+
+  (method ^:public evaluateResponse :throws [SaslException] ^byte/1 [this ^byte/1 responseData]
+    (when (.-completed this) (throw (SaslException. "SASL authentication already complete")))
+    (when (.isLoggable GssKrb5Server/logger Level/FINER)
+      (GssKrb5Server/traceOutput MY_CLASS_NAME
+                                 "evaluateResponse"
+                                 "KRB5SRV03:Response [raw]:"
+                                 responseData))
+    (switch handshakeStage
+      1 (.doHandshake1 this responseData)
+      2 (.doHandshake2 this responseData)
+      (try
+        (let [gssOutToken (.acceptSecContext (.-secCtx this) responseData 0 (alength responseData))]
+          (when (.isLoggable GssKrb5Server/logger Level/FINER)
+            (GssKrb5Server/traceOutput MY_CLASS_NAME
+                                       "evaluateResponse"
+                                       "KRB5SRV04:Challenge: [after acceptSecCtx]"
+                                       gssOutToken))
+          (when (.isEstablished (.-secCtx this))
+            (set! handshakeStage 1)
+            (set! peer (.toString (.getSrcName (.-secCtx this))))
+            (set! me (.toString (.getTargName (.-secCtx this))))
+            (.log GssKrb5Server/logger
+                  Level/FINE
+                  "KRB5SRV05:Peer name is : {0}, my name is : {1}"
+                  (new Object/1 [peer me]))
+            (when (and (some? protocolSaved)
+                       (not (.equalsIgnoreCase protocolSaved (aget (.split me "[/@]") 0))))
+              (throw (SaslException. (java-str "GSS context targ name protocol error: " me))))
+            (when (nil? gssOutToken) (return (.doHandshake1 this GssKrb5Server/EMPTY))))
+          gssOutToken)
+        (catch GSSException e (throw (SaslException. "GSS initiate failed" e))))))
+
+  (method ^:private doHandshake1 :throws [SaslException] ^byte/1 [this ^byte/1 responseData]
+    (try
+      (when (and (some? responseData) (> (alength responseData) 0))
+        (throw (SaslException. "Handshake expecting no response data from server")))
+      (let [gssInToken (new byte/1 4)]
+        (aset gssInToken 0 (.-allQop this))
+        (GssKrb5Server/intToNetworkByteOrder (.-recvMaxBufSize this) gssInToken 1 3)
+        (when (.isLoggable GssKrb5Server/logger Level/FINE)
+          (.log GssKrb5Server/logger
+                Level/FINE
+                "KRB5SRV06:Supported protections: {0}; recv max buf size: {1}"
+                (new Object/1 [(.-allQop this) (.-recvMaxBufSize this)])))
+        (set! handshakeStage 2)
+        (when (.isLoggable GssKrb5Server/logger Level/FINER)
+          (GssKrb5Server/traceOutput MY_CLASS_NAME
+                                     "doHandshake1"
+                                     "KRB5SRV07:Challenge [raw]"
+                                     gssInToken))
+        (let [gssOutToken (.wrap (.-secCtx this)
+                                 gssInToken
+                                 0
+                                 (alength gssInToken)
+                                 (MessageProp. 0 false))]
+          (when (.isLoggable GssKrb5Server/logger Level/FINER)
+            (GssKrb5Server/traceOutput MY_CLASS_NAME
+                                       "doHandshake1"
+                                       "KRB5SRV08:Challenge [after wrap]"
+                                       gssOutToken))
+          gssOutToken))
+      (catch GSSException e (throw (SaslException. "Problem wrapping handshake1" e)))))
+
+  (method ^:private doHandshake2 :throws [SaslException] ^byte/1 [this ^byte/1 responseData]
+    (try
+      (let [msgProp (MessageProp. false)
+            gssOutToken (.unwrap (.-secCtx this) responseData 0 (alength responseData) msgProp)]
+        (.checkMessageProp this "Handshake failure: " msgProp)
+        (when (.isLoggable GssKrb5Server/logger Level/FINER)
+          (GssKrb5Server/traceOutput MY_CLASS_NAME
+                                     "doHandshake2"
+                                     "KRB5SRV09:Response [after unwrap]"
+                                     gssOutToken))
+        (let [selectedQop (aget gssOutToken 0)]
+          (when (== (bit-and-int selectedQop (.-allQop this)) 0)
+            (throw (SaslException.
+                     (java-str "Client selected unsupported protection: " selectedQop))))
+          (if (not (== (bit-and-int selectedQop GssKrb5Server/PRIVACY_PROTECTION) 0))
+              (do (set! (.-privacy this) true) (set! (.-integrity this) true))
+              (when-not (== (bit-and-int selectedQop GssKrb5Server/INTEGRITY_ONLY_PROTECTION) 0)
+                (set! (.-integrity this) true)))
+          (let [clntMaxBufSize (GssKrb5Server/networkByteOrderToInt gssOutToken 1 3)]
+            (set! (.-sendMaxBufSize this)
+                  (if (== (.-sendMaxBufSize this) 0)
+                      clntMaxBufSize
+                      (Math/min (.-sendMaxBufSize this) clntMaxBufSize)))
+            (set! (.-rawSendSize this)
+                  (.getWrapSizeLimit (.-secCtx this)
+                                     GssKrb5Server/JGSS_QOP
+                                     (.-privacy this)
+                                     (.-sendMaxBufSize this)))
+            (when (.isLoggable GssKrb5Server/logger Level/FINE)
+              (.log GssKrb5Server/logger
+                    Level/FINE
+                    "KRB5SRV10:Selected protection: {0}; privacy: {1}; integrity: {2}"
+                    (new Object/1
+                         [selectedQop
+                          (Boolean/valueOf (.-privacy this))
+                          (Boolean/valueOf (.-integrity this))]))
+              (.log
+                GssKrb5Server/logger
+                Level/FINE
+                "KRB5SRV11:Client max recv size: {0}; server max send size: {1}; rawSendSize: {2}"
+                (new Object/1 [clntMaxBufSize (.-sendMaxBufSize this) (.-rawSendSize this)])))
+            (if (> (alength gssOutToken) 4)
+                (set! authzid
+                      (String. gssOutToken
+                               4
+                               (unchecked-subtract-int (alength gssOutToken) 4)
+                               StandardCharsets/UTF_8))
+                (set! authzid peer))
+            (.log GssKrb5Server/logger Level/FINE "KRB5SRV12:Authzid: {0}" authzid)
+            (let [acb (AuthorizeCallback. peer authzid)]
+              (.handle cbh (new Callback/1 [acb]))
+              (if (.isAuthorized acb)
+                  (do (set! authzid (.getAuthorizedID acb)) (set! (.-completed this) true))
+                  (throw (SaslException.
+                           (java-str peer " is not authorized to connect as " authzid))))
+              nil))))
+      (catch GSSException e (throw (SaslException. "Final handshake step failed" e)))
+      (catch [IOException UnsupportedCallbackException] e
+        (throw (SaslException. "Problem with callback handler" e)))))
+
+  (method ^:public getAuthorizationID ^String [this]
+    (if (.-completed this) authzid (throw (IllegalStateException. "Authentication incomplete"))))
+
+  (method ^:public getNegotiatedProperty [this ^String propName]
+    (when-not (.-completed this) (throw (IllegalStateException. "Authentication incomplete")))
+    (let [^:mutable ^Object result nil]
+      (switch propName
+        Sasl/BOUND_SERVER_NAME
+          (try (set! result (aget (.split me "[/@]") 1)) (catch Exception e (set! result nil)))
+        (set! result (.getNegotiatedProperty super propName)))
+      result)))

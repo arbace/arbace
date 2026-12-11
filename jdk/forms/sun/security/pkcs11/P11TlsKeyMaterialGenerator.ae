@@ -1,0 +1,218 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11TlsKeyMaterialGenerator.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.security InvalidAlgorithmParameterException
+                        InvalidKeyException
+                        InvalidParameterException
+                        ProviderException
+                        SecureRandom)
+        '(java.security.spec AlgorithmParameterSpec)
+        '(javax.crypto KeyGeneratorSpi SecretKey)
+        '(javax.crypto.spec IvParameterSpec)
+        '(sun.security.internal.spec TlsKeyMaterialParameterSpec TlsKeyMaterialSpec)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE
+                                      CK_MECHANISM
+                                      CK_SSL3_KEY_MAT_OUT
+                                      CK_SSL3_KEY_MAT_PARAMS
+                                      CK_SSL3_RANDOM_DATA
+                                      CK_TLS12_KEY_MAT_PARAMS
+                                      Functions
+                                      PKCS11Constants
+                                      PKCS11Exception))
+
+(defclass ^:public ^:final P11TlsKeyMaterialGenerator
+  :extends KeyGeneratorSpi
+
+  (field ^:private ^:static ^:final ^String MSG
+    "TlsKeyMaterialGenerator must be initialized using a TlsKeyMaterialParameterSpec")
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^String algorithm)
+
+  (field ^:private ^long mechanism)
+
+  (field ^:private ^int tlsVersion)
+
+  (field ^:private ^TlsKeyMaterialParameterSpec spec)
+
+  (field ^:private ^P11Key p11Key)
+
+  (field ^:private ^:final ^boolean supportSSLv3)
+
+  (constructor :throws [PKCS11Exception] [this ^Token token ^String algorithm ^long mechanism]
+    (super.)
+    (set! (.-token this) token)
+    (set! (.-algorithm this) algorithm)
+    (set! (.-mechanism this) mechanism)
+    (set! (.-supportSSLv3 this) (== mechanism PKCS11Constants/CKM_SSL3_KEY_AND_MAC_DERIVE)))
+
+  (method ^:protected engineInit ^void [this ^SecureRandom random]
+    (throw (InvalidParameterException. MSG)))
+
+  (method ^:protected engineInit :throws [InvalidAlgorithmParameterException] ^void [this
+                                                                                     ^AlgorithmParameterSpec params
+                                                                                     ^SecureRandom random]
+    (when (= (instance? TlsKeyMaterialParameterSpec params) false)
+      (throw (InvalidAlgorithmParameterException. MSG)))
+    (let [spec (cast TlsKeyMaterialParameterSpec params)]
+      (set! tlsVersion
+            (bit-or-int (bit-shift-left-int (.getMajorVersion spec) 8) (.getMinorVersion spec)))
+      (when (or (or (and (== tlsVersion 0x0300) (not supportSSLv3)) (< tlsVersion 0x0300))
+                (> tlsVersion 0x0303))
+        (throw (InvalidAlgorithmParameterException.
+                 (java-str "Only"
+                           (if supportSSLv3 " SSL 3.0," "")
+                           " TLS 1.0, TLS 1.1 and TLS 1.2 are supported ("
+                           tlsVersion
+                           ")"))))
+      (try
+        (set! p11Key
+              (P11SecretKeyFactory/convertKey token (.getMasterSecret spec) "TlsMasterSecret"))
+        (catch InvalidKeyException e
+          (throw (InvalidAlgorithmParameterException. "init() failed" e))))
+      (set! (.-spec this) spec)
+      (cond
+        (== tlsVersion 0x0300) (set! mechanism PKCS11Constants/CKM_SSL3_KEY_AND_MAC_DERIVE)
+        (or (== tlsVersion 0x0301) (== tlsVersion 0x0302))
+          (set! mechanism PKCS11Constants/CKM_TLS_KEY_AND_MAC_DERIVE)
+        (== tlsVersion 0x0303) (set! mechanism PKCS11Constants/CKM_TLS12_KEY_AND_MAC_DERIVE))))
+
+  (method ^:protected engineInit ^void [this ^int keysize ^SecureRandom random]
+    (throw (InvalidParameterException. MSG)))
+
+  (method ^:protected engineGenerateKey ^SecretKey [this]
+    (when (nil? spec)
+      (throw (IllegalStateException. "TlsKeyMaterialGenerator must be initialized")))
+    (let [macBits (bit-shift-left-int (.getMacKeyLength spec) 3)
+          ivBits (bit-shift-left-int (.getIvLength spec) 3)
+          ^:mutable expandedKeyBits (bit-shift-left-int (.getExpandedCipherKeyLength spec) 3)
+          keyBits (bit-shift-left-int (.getCipherKeyLength spec) 3)
+          ^:mutable ^boolean isExportable false]
+      (if (not (== expandedKeyBits 0))
+          (set! isExportable true)
+          (do (set! isExportable false) (set! expandedKeyBits keyBits)))
+      (let [random (CK_SSL3_RANDOM_DATA. (.getClientRandom spec) (.getServerRandom spec))
+            ^:mutable ^Object params nil
+            ^:mutable ^CK_MECHANISM ckMechanism nil]
+        (if (< tlsVersion 0x0303)
+            (do
+              (set! params (CK_SSL3_KEY_MAT_PARAMS. macBits keyBits ivBits isExportable random))
+              (set! ckMechanism (CK_MECHANISM. mechanism (cast CK_SSL3_KEY_MAT_PARAMS params))))
+            (when (== tlsVersion 0x0303)
+              (set! params
+                    (CK_TLS12_KEY_MAT_PARAMS. macBits
+                                              keyBits
+                                              ivBits
+                                              isExportable
+                                              random
+                                              (Functions/getHashMechId (.getPRFHashAlg spec))))
+              (set! ckMechanism (CK_MECHANISM. mechanism (cast CK_TLS12_KEY_MAT_PARAMS params)))))
+        (let [cipherAlgorithm (.getCipherAlgorithm spec)
+              ^:mutable keyType (P11SecretKeyFactory/getKeyType cipherAlgorithm)]
+          (when (< keyType 0)
+            (if (not (== keyBits 0))
+                (throw (ProviderException.
+                         (java-str "Unknown algorithm: " (.getCipherAlgorithm spec))))
+                (set! keyType PKCS11Constants/CKK_GENERIC_SECRET)))
+          (let [^:mutable ^Session session nil]
+            (try
+              (set! session (.getObjSession token))
+              (let [^:mutable ^CK_ATTRIBUTE/1 attributes (if (not (== keyBits 0))
+                                                             (new
+                                                               CK_ATTRIBUTE/1
+                                                               [(CK_ATTRIBUTE.
+                                                                  PKCS11Constants/CKA_CLASS
+                                                                  PKCS11Constants/CKO_SECRET_KEY)
+                                                                (CK_ATTRIBUTE.
+                                                                  PKCS11Constants/CKA_KEY_TYPE
+                                                                  keyType)
+                                                                (CK_ATTRIBUTE.
+                                                                  PKCS11Constants/CKA_VALUE_LEN
+                                                                  (bit-shift-right-int
+                                                                    expandedKeyBits
+                                                                    3))])
+                                                             (new CK_ATTRIBUTE/1 0))]
+                (set! attributes
+                      (.getAttributes token
+                                      TemplateManager/O_GENERATE
+                                      PKCS11Constants/CKO_SECRET_KEY
+                                      keyType
+                                      attributes))
+                (let [p11KeyID (.getKeyID p11Key)]
+                  (try
+                    (.C_DeriveKey (.-p11 token) (.id session) ckMechanism p11KeyID attributes)
+                    (finally (.releaseKeyID p11Key)))
+                  (let [^:mutable ^CK_SSL3_KEY_MAT_OUT out nil]
+                    (cond
+                      (instance? CK_SSL3_KEY_MAT_PARAMS params)
+                        (set! out (.-pReturnedKeyMaterial (cast CK_SSL3_KEY_MAT_PARAMS params)))
+                      (instance? CK_TLS12_KEY_MAT_PARAMS params)
+                        (set! out (.-pReturnedKeyMaterial (cast CK_TLS12_KEY_MAT_PARAMS params))))
+                    (let [^:mutable ^SecretKey clientMacKey nil
+                          ^:mutable ^SecretKey serverMacKey nil]
+                      (if (not (== macBits 0))
+                          (do
+                            (set! clientMacKey
+                                  (P11Key/secretKey
+                                    session
+                                    (.-hClientMacSecret out)
+                                    "MAC"
+                                    macBits
+                                    attributes))
+                            (set! serverMacKey
+                                  (P11Key/secretKey
+                                    session
+                                    (.-hServerMacSecret out)
+                                    "MAC"
+                                    macBits
+                                    attributes)))
+                          (do
+                            (when-not (== (.-hClientMacSecret out)
+                                          PKCS11Constants/CK_INVALID_HANDLE)
+                              (.C_DestroyObject (.-p11 token)
+                                                (.id session)
+                                                (.-hClientMacSecret out)))
+                            (when-not (== (.-hServerMacSecret out)
+                                          PKCS11Constants/CK_INVALID_HANDLE)
+                              (.C_DestroyObject (.-p11 token)
+                                                (.id session)
+                                                (.-hServerMacSecret out)))
+                            (set! clientMacKey nil)
+                            (set! serverMacKey nil)))
+                      (let [^:mutable ^SecretKey clientCipherKey nil
+                            ^:mutable ^SecretKey serverCipherKey nil]
+                        (if (not (== keyBits 0))
+                            (do
+                              (set! clientCipherKey
+                                    (P11Key/secretKey
+                                      session
+                                      (.-hClientKey out)
+                                      cipherAlgorithm
+                                      expandedKeyBits
+                                      attributes))
+                              (set! serverCipherKey
+                                    (P11Key/secretKey
+                                      session
+                                      (.-hServerKey out)
+                                      cipherAlgorithm
+                                      expandedKeyBits
+                                      attributes)))
+                            (do
+                              (java-assert (== (.-hClientKey out) 0))
+                              (java-assert (== (.-hServerKey out) 0))
+                              (set! clientCipherKey nil)
+                              (set! serverCipherKey nil)))
+                        (let [^IvParameterSpec clientIv (when (some? (.-pIVClient out))
+                                                          (IvParameterSpec. (.-pIVClient out)))
+                              ^IvParameterSpec serverIv (when (some? (.-pIVServer out))
+                                                          (IvParameterSpec. (.-pIVServer out)))]
+                          (TlsKeyMaterialSpec. clientMacKey
+                                               serverMacKey
+                                               clientCipherKey
+                                               clientIv
+                                               serverCipherKey
+                                               serverIv)))))))
+              (catch Exception e (throw (ProviderException. "Could not generate key" e)))
+              (finally (.releaseSession token session)))))))))

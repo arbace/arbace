@@ -1,0 +1,169 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/SessionManager.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.security ProviderException)
+        '(java.util AbstractQueue)
+        '(java.util.concurrent LinkedBlockingQueue)
+        '(java.util.concurrent.atomic AtomicInteger)
+        '(sun.security.pkcs11.wrapper PKCS11Constants PKCS11Exception)
+        '(sun.security.util Debug))
+
+(defclass ^:final SessionManager
+  (field ^:private ^:static ^:final ^int DEFAULT_MAX_SESSIONS 32)
+
+  (field ^:private ^:static ^:final ^Debug debug (Debug/getInstance "pkcs11"))
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^int maxSessions)
+
+  (field ^:private ^:final ^AtomicInteger activeSessions (AtomicInteger.))
+
+  (field ^:private ^:final ^Pool objSessions)
+
+  (field ^:private ^:final ^Pool opSessions)
+
+  (field ^:private ^int maxActiveSessions)
+
+  (field ^:private ^:final maxActiveSessionsLock)
+
+  (field ^:private ^:final ^long openSessionFlags)
+
+  (constructor [this ^Token token]
+    (let [^:mutable ^long n 0]
+      (if (.isWriteProtected token)
+          (do
+            (set! openSessionFlags PKCS11Constants/CKF_SERIAL_SESSION)
+            (set! n (.-ulMaxSessionCount (.-tokenInfo token))))
+          (do
+            (set! openSessionFlags
+                  (bit-or PKCS11Constants/CKF_SERIAL_SESSION PKCS11Constants/CKF_RW_SESSION))
+            (set! n (.-ulMaxRwSessionCount (.-tokenInfo token)))))
+      (cond
+        (== n PKCS11Constants/CK_EFFECTIVELY_INFINITE) (set! n Integer/MAX_VALUE)
+        (or (== n PKCS11Constants/CK_UNAVAILABLE_INFORMATION) (< n 0)) (set! n DEFAULT_MAX_SESSIONS))
+      (set! maxSessions (unchecked-int (Math/min n Integer/MAX_VALUE)))
+      (set! (.-token this) token)
+      (set! (.-objSessions this) (Pool. this true))
+      (set! (.-opSessions this) (Pool. this false))
+      (set! (.-maxActiveSessionsLock this) (when (some? debug) (Object.)))))
+
+  (method lowMaxSessions ^boolean [this]
+    (<= maxSessions DEFAULT_MAX_SESSIONS))
+
+  (method getObjSession :throws [PKCS11Exception] ^Session [this]
+    (let [^:mutable session (.poll objSessions)]
+      (if (some? session)
+          (.ensureValid this session)
+          (do
+            (set! session (.poll opSessions))
+            (if (some? session)
+                (.ensureValid this session)
+                (do (set! session (.openSession this)) (.ensureValid this session)))))))
+
+  (method getOpSession :throws [PKCS11Exception] ^Session [this]
+    (let [^:mutable session (.poll opSessions)]
+      (cond
+        (some? session) (.ensureValid this session)
+        (or (== maxSessions Integer/MAX_VALUE) (< (.get activeSessions) maxSessions))
+          (do (set! session (.openSession this)) (.ensureValid this session))
+        :else
+          (do
+            (set! session (.poll objSessions))
+            (if (some? session)
+                (.ensureValid this session)
+                (throw (ProviderException. "Could not obtain session")))))))
+
+  (method ^:private ensureValid ^Session [this ^Session session]
+    (.id session)
+    session)
+
+  (method killSession ^Session [this ^Session session]
+    (when-not (or (nil? session) (not (.isValid token)))
+      (when (some? debug)
+        (let [location (.toString (aget (.getStackTrace (Exception.)) 2))]
+          (.println System/out
+                    (java-str "Killing session (" location ") active: " (.get activeSessions)))))
+      (.kill session)
+      (.decrementAndGet activeSessions)
+      nil))
+
+  (method releaseSession ^Session [this ^Session session]
+    (when-not (or (nil? session) (not (.isValid token)))
+      (if (.hasObjects session) (.release objSessions session) (.release opSessions session))
+      nil))
+
+  (method clearPools ^void [this]
+    (.closeAll objSessions)
+    (.closeAll opSessions))
+
+  (method demoteObjSession ^void [this ^Session session]
+    (when-not (not (.isValid token))
+      (when (some? debug)
+        (.println System/out (java-str "Demoting session, active: " (.get activeSessions))))
+      (let [present (.remove objSessions session)]
+        (when-not (not present) (.releaseSession this session)))))
+
+  (method ^:private openSession :throws [PKCS11Exception] ^Session [this]
+    (when (and (not (== maxSessions Integer/MAX_VALUE)) (>= (.get activeSessions) maxSessions))
+      (throw (ProviderException. "No more sessions available")))
+    (let [id (.C_OpenSession (.-p11 token) (.-slotID (.-provider token)) openSessionFlags nil nil)
+          session (Session. token id)]
+      (.incrementAndGet activeSessions)
+      (when (some? debug)
+        (locking maxActiveSessionsLock
+          (when (> (.get activeSessions) maxActiveSessions)
+            (set! maxActiveSessions (.get activeSessions))
+            (when (== (unchecked-remainder-int maxActiveSessions 10) 0)
+              (.println System/out (java-str "Open sessions: " maxActiveSessions))))))
+      session))
+
+  (method ^:private closeSession ^void [this ^Session session]
+    (.close session)
+    (.decrementAndGet activeSessions))
+
+  (defclass ^:public ^:static ^:final Pool
+    (field ^:private ^:final ^SessionManager mgr)
+
+    (field ^:private ^:final ^{:tag (AbstractQueue Session)} pool)
+
+    (field ^:private ^:final ^int SESSION_MAX 5)
+
+    (field ^:private ^:volatile ^boolean closed false)
+
+    (constructor [this ^SessionManager mgr ^boolean obj]
+      (set! (.-mgr this) mgr)
+      (if obj
+          (set! pool (^:diamond LinkedBlockingQueue.))
+          (set! pool (^:diamond LinkedBlockingQueue. SESSION_MAX))))
+
+    (method remove ^boolean [this ^Session session] (.remove pool session))
+
+    (method poll ^Session [this] (cast Session (.poll pool)))
+
+    (method release ^void [this ^Session session]
+      (when (or closed (not (.offer pool session))) (.closeSession mgr session) (.free this)))
+
+    (method free ^void [this]
+      (when-not (== (.size pool) 0)
+        (let [n SESSION_MAX
+              ^:mutable ^int i 0
+              ^:mutable ^Session oldestSession nil
+              time (System/currentTimeMillis)]
+          (loop []
+            (set! oldestSession (cast Session (.peek pool)))
+            (when (or (or (nil? oldestSession) (.isLive oldestSession time))
+                      (not (.remove pool oldestSession)))
+              (break))
+            (set! i (unchecked-inc-int i))
+            (.closeSession mgr oldestSession)
+            (when (> (unchecked-subtract-int n i) 1) (recur)))
+          (when (some? debug)
+            (.println System/out
+                      (java-str "Closing " i " idle sessions, active: " (.-activeSessions mgr)))))))
+
+    (method closeAll ^void [this]
+      (set! closed true)
+      (let [^:mutable ^Session s nil]
+        (while (some? (set! s (cast Session (.poll pool)))) (.killSession mgr s))))))

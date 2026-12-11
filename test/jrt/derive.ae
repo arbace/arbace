@@ -2776,6 +2776,101 @@ import java.lang.module.ModuleDescriptor;
           ["\n\n    private static final PerfCounter scanTime\n        = PerfCounter.newPerfCounter(\"jdk.module.finder.modulepath.scanTime\");\n    private static final PerfCounter moduleCount\n        = PerfCounter.newPerfCounter(\"jdk.module.finder.modulepath.modules\");\n" "\n" 1]]}])
 
 
+;; ---------------------------------------------------------------------------------------
+;; jdk-providers-1211 (t04608, the user's ruling of 2026-12-11): java.security's providers 9 and 12, SunPCSC (java.smartcardio)
+;; and SunPKCS11 (jdk.crypto.cryptoki), in the world with their natives as the JDK's answer on a host with neither libpcsclite
+;; nor a PKCS#11 library: jrt loads no native library (no JNI, no cgo), so each native's body is what the JDK's native code does
+;; when the library it would open is absent (dlopen's failure in musl's words, dlerror's "Error loading shared library NAME: No
+;; such file or directory", jdk.internal.jrt.Dlopen; a module never connected; NSS never loaded). JNI's own libraries (libj2pcsc, libj2pkcs11) are the
+;; JDK's and always present there: their System.loadLibrary is dropped (these bodies are them).
+
+(defn- provider-header [rel src what]
+  (header [(str "Arbace (overlay/jdk, doc/go/JRT-NOTES.md, \"Security\", jdk-providers-1211): jdk26u's " rel)
+           (str "(" src " at https://github.com/openjdk/jdk26u baf63fb), derived by test/jrt/derive.ae")
+           (str "(bin/jrt-convert derive): " what)
+           "jdk26u's text Copyright (c) Oracle and/or its affiliates, under the GNU General Public License version 2 with the"
+           "Classpath Exception (LICENSE.md); the derivation Copyright (c) the Arbace authors; Eclipse Public License 1.0."]))
+
+(def ^:private native-decl
+  ;; a native method's declaration: modifiers kept before it, `native RET NAME(PARAMS) [throws ...];`
+  #"(?m)^(?![ \t]*//)([^\n]*?)\bnative\s+([\w.\[\]<>]+)\s+(\w+)(\s*\([^;{)]*\))\s*((?:throws\s+[\w.,\s]+?)?)\s*;")
+
+(def ^:private native-left
+  ;; a native declaration outside a // line (jdk26u's PKCS11 keeps five commented out)
+  #"(?m)^(?![ \t]*//)[^\n]*?\bnative\s+[\w.\[\]<>]+\s+\w+\s*\(")
+
+(defn- native-bodies
+  "An op giving each native method of the text a body: (body-of NAME RET) the statements, \"\" for none; it throws unless
+  exactly n natives were replaced."
+  [path n body-of]
+  (fn [^String s]
+    (let [k (count (re-seq native-decl s))]
+      (when (not= k n)
+        (throw (ex-info (str path ": " k " natives, not " n) {:path path :found k :expected n})))
+      (str/replace s native-decl
+                   (fn [[_ pre ret nm params throws]]
+                     (let [b (body-of nm ret)]
+                       (str pre ret " " nm params (if (str/blank? throws) "" (str " " (str/trim throws)))
+                            " {" (if (str/blank? b) "" (str "\n        " b "\n    ")) "}")))))))
+
+(defn- absent-lib
+  ;; dlopen's failure as dlerror gives it, in musl's words (jdk.internal.jrt.Dlopen: ENOENT, ENOEXEC; an ELF object jrt cannot load)
+  ([expr] (absent-lib expr ""))
+  ([expr then]
+   (str "throw new IOException(jdk.internal.jrt.Dlopen.error(" expr ")" then ");")))
+
+(def ^:private provider-derivations
+  [(let [rel "sun/security/pkcs11/wrapper/PKCS11.java" src (str "src/jdk.crypto.cryptoki/share/classes/" rel)]
+     {:path rel :from src
+      :header (provider-header rel src
+                               (str "the wrapper's natives (libj2pkcs11's) as the JDK's on a host without a PKCS#11 library: connect\n"
+                                    " * fails as dlopen does (p11_md.c: dlerror, then the path; jdk.internal.jrt.Dlopen), every C_ function and\n"
+                                    " * the native keys as on a module never connected (p11_util.c's throwDisconnectedRuntimeException), the\n"
+                                    " * library's initialization, finalization and disconnect nothing to do; System.loadLibrary(\"j2pkcs11\")\n"
+                                    " * dropped."))
+      :ops [["        System.loadLibrary(PKCS11_WRAPPER);\n" "        // Arbace: no System.loadLibrary(PKCS11_WRAPPER): the natives below are the wrapper's\n" 1]
+            (native-bodies rel 64
+                           (fn [nm _]
+                             (case nm
+                               ("initializeLibrary" "finalizeLibrary" "disconnect") ""
+                               "connect" (absent-lib "pkcs11ModulePath" " + pkcs11ModulePath")
+                               "throw new PKCS11RuntimeException(\"This object is not connected to a module.\");")))]
+      :verify (no-native native-left rel)})
+   (let [rel "sun/security/pkcs11/Secmod.java" src (str "src/jdk.crypto.cryptoki/share/classes/" rel)]
+     {:path rel :from src
+      :header (provider-header rel src
+                               (str "j2secmod's natives as the JDK's on a host without NSS: the library is not loaded (its handle 0),\n"
+                                    " * loading it fails as dlopen does (dlerror; jdk.internal.jrt.Dlopen), and what needs a handle never\n"
+                                    " * runs (no version, no initialization, no modules)."))
+      :ops [(native-bodies rel 5
+                           (fn [nm _]
+                             (case nm
+                               "nssGetLibraryHandle" "return 0L;"
+                               "nssLoadLibrary" (absent-lib "name")
+                               "nssVersionCheck" "return false;"
+                               "nssInitialize" "return false;"
+                               "nssGetModuleList" "return null;")))]
+      :verify (no-native native-left rel)})
+   (let [rel "sun/security/smartcardio/PlatformPCSC.java" src (str "src/java.smartcardio/unix/classes/" rel)]
+     {:path rel :from src
+      :header (provider-header rel src
+                               (str "libj2pcsc's initialize as the JDK's on a host without libpcsclite: dlopen's failure in musl's words\n"
+                                    " * (pcsc_md.c: dlerror; jdk.internal.jrt.Dlopen); System.loadLibrary(\"j2pcsc\") dropped. On such a host getLibraryName,\n"
+                                    " * jdk26u's, finds none first: \"No PC/SC library found on this system\"."))
+      :ops [["                System.loadLibrary(\"j2pcsc\");\n" "                // Arbace: no System.loadLibrary(\"j2pcsc\"): initialize below is libj2pcsc's\n" 1]
+            ["    private static native void initialize(String libraryName);\n"
+             (str "    private static void initialize(String libraryName) throws IOException {\n        "
+                  (absent-lib "libraryName") "\n    }\n") 1]]
+      :verify (no-native native-left rel)})
+   (let [rel "sun/security/smartcardio/PCSC.java" src (str "src/java.smartcardio/share/classes/" rel)]
+     {:path rel :from src
+      :header (provider-header rel src
+                               (str "the SCard natives (libj2pcsc's), which run only once PC/SC is available (checkAvailable): on a\n"
+                                    " * host without libpcsclite never; called anyway, the resource manager's absence,\n"
+                                    " * PCSCException(SCARD_E_NO_SERVICE)."))
+      :ops [(native-bodies rel 10 (fn [_ _] "throw new PCSCException(SCARD_E_NO_SERVICE);"))]
+      :verify (no-native native-left rel)})])
+
 (def derivations
   "Each derived overlay: :path below overlay/jdk/java.base, :from (jdk26u's file, relative to the checkout),
   :ops [[OLD NEW COUNT] or a function ...] (OLD a string or a regex, found exactly COUNT times, every one
@@ -2843,7 +2938,8 @@ import java.lang.module.ModuleDescriptor;
   jd1123-derivations
   jk1126-derivations
   console-derivations
-  module-derivations))
+  module-derivations
+  provider-derivations))
 
 ;; ---------------------------------------------------------------------------------------
 

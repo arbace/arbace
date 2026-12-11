@@ -278,3 +278,64 @@ constructor calls through serialCall.\n"
     (let [r (res (fn ^string [] (annotationHandler_New_Class_Map testHost_class m) (return "")))]
       (when (!= r "!java.lang.InternalError: AnnotationFormatError: Attempt to create proxy for a non-annotation type: test.Host")
         (.Errorf t "not an annotation type: %s" r)))))
+
+;; jls-jb5-1211: the annotations AnnotationParser makes of a class defined from bytes are proxies over an
+;; AnnotationInvocationHandler (a Dyn of arbace/lang: proxyFields, its first field the handler), not annotation objects jrt
+;; made; a @Repeatable type's container among them is read through annotationObjOf (JB5Reflection's @Tag("a") @Tag("b") on
+;; the class files' route, "*lang.Dyn is not jrt.annotationBased" before). testDynProxy stands for the Dyn (an Annotation by
+;; its handler, as the Dyn of an annotation interface answers annotationType).
+
+(go/type testDynProxy (struct Object ^{:tag (slice any)} f ^{:tag (* Class)} cls))
+(go/method DynFields ^{:tag (* (slice any))} [^{:tag (* testDynProxy)} p] (addr (.-f p)))
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* testDynProxy)} p] (.-cls p))
+(go/method Ref ^any [^{:tag (* testDynProxy)} p] (when (== p nil) (return nil)) p)
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* testDynProxy)} p] (Object_toString p))
+(go/method Clone__O ^any [^{:tag (* testDynProxy)} p] (panic (CloneNotSupported p)))
+(go/method Is_Annotation [^{:tag (* testDynProxy)} p])
+(go/method AnnotationType__Class ^{:tag (* Class)} [^{:tag (* testDynProxy)} p] (.-typ (annotationObjOf p)))
+
+(go/var testTag_class
+  (Define (addr (lit ClassInfo :Name "test.Tag" :Kind KindAnnotation
+                     :Modifiers (bit-or AccInterface AccAbstract AccAnnotation)
+                     :Interfaces (lit (slice (* Class)) Annotation_class) :Go "arbace/jrt.testTag"
+                     :Annots "T @Ljava.lang.annotation.Repeatable; 1 value cLtest.Tags;"))))
+(go/var testTags_class
+  (Define (addr (lit ClassInfo :Name "test.Tags" :Kind KindAnnotation
+                     :Modifiers (bit-or AccInterface AccAbstract AccAnnotation)
+                     :Interfaces (lit (slice (* Class)) Annotation_class) :Go "arbace/jrt.testTags"))))
+;; java.lang.annotation.Repeatable, the world's (translated), as the test's own
+(go/var testRepeatable_class
+  (Define (addr (lit ClassInfo :Name "java.lang.annotation.Repeatable" :Kind KindAnnotation
+                     :Modifiers (bit-or AccPublic AccInterface AccAbstract AccAnnotation)
+                     :Interfaces (lit (slice (* Class)) Annotation_class) :Go "arbace/jrt.testRepeatable"))))
+(go/var testProxy_class
+  (Define (addr (lit ClassInfo :Name "test.$Proxy9" :Kind KindClass :Modifiers (bit-or AccPublic AccFinal) :Super Proxy_class
+                     :Go "arbace/jrt.testDynProxy"))))
+
+(go/func testProxyOf "testProxyOf is a proxy of annotation type typ with the members names and vals, its handler jdk26u's.\n"
+  ^any [^{:tag (* Class)} typ ^{:tag (slice string)} names ^{:tag (slice any)} vals]
+  (addr (lit testDynProxy :cls testProxy_class
+             :f (lit (slice any) (annotationHandler_New_Class_Map typ (addr (lit testMap :kind "map" :keys names :vals vals)))))))
+
+(go/func TestAnnotationContainerProxy [^{:tag (* testing/T)} t]
+  (RegisterProxyClass testProxy_class)
+  (let [abs (bit-or AccPublic AccAbstract)]
+    (set! (.-Methods (.Info testTag_class)) (lit (slice MethodInfo) (lit MethodInfo :Name "value" :Return String_class :Modifiers abs)))
+    (set! (.-Methods (.Info testTags_class))
+          (lit (slice MethodInfo) (lit MethodInfo :Name "value" :Return (.ArrayClass testTag_class) :Modifiers abs)))
+    (set! (.-Methods (.Info testRepeatable_class)) (lit (slice MethodInfo) (lit MethodInfo :Name "value" :Return Class_class :Modifiers abs)))
+    (set! (.-IsInstance (.Info testTag_class)) (fn ^bool [^any x] (== (AnnotationTypeOf x) testTag_class))))
+  (let [ta (testProxyOf testTag_class (lit (slice string) "value") (lit (slice any) (Str "a")))
+        tb (testProxyOf testTag_class (lit (slice string) "value") (lit (slice any) (Str "b")))
+        c (testProxyOf testTags_class (lit (slice string) "value") (lit (slice any) (RefArrayOf testTag_class ta tb)))
+        got (directlyAndIndirectlyPresent (lit (slice any) c) testTag_class)]
+    (when (!= (containerType testTag_class) testTags_class)
+      (.Error t "Tag's container: not Tags"))
+    (when (or (!= (len got) 2) (!= (aget got 0) ta) (!= (aget got 1) tb))
+      (.Errorf t "the container proxy's Tags: %d of 2" (len got)))
+    (when (!= (annotationObjMust c) (annotationObjOf c))
+      (.Error t "annotationObjMust of a proxy: not its handler's annotation object"))
+    ;; the negative control: an object that is neither an annotation object nor an annotation proxy is still refused
+    (let [r (res (fn ^string [] (annotationObjMust (Str "x")) "accepted"))]
+      (when (not (strings/HasPrefix r "!java.lang.ClassCastException"))
+        (.Errorf t "annotationObjMust of a String: %s, want a ClassCastException" r)))))

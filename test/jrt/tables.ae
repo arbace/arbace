@@ -114,7 +114,9 @@
 ;; ---------------------------------------------------------------------------------------
 ;; Entries (a member of jrt.manifest/members)
 
-(defn method-entry [src defs ^String cname {:keys [name desc flags]}]
+(declare self-call?)
+
+(defn method-entry [src defs ^String cname {:keys [name desc flags] :as x}]
   (let [[params ret] (m/parse-desc desc)
         g (m/method-go-name name desc)
         t (m/go-type-name cname)
@@ -123,7 +125,10 @@
         call-of (fn [as]
                   (if static?
                     (format "(%s%s)" (if (contains? (:values defs) fname) fname (str fname "_native")) as)
-                    (format "(.%s %s%s)" g (receiver-expr src defs cname) as)))
+                    (format "(.%s %s%s)" g (if (self-call? src defs cname x)
+                                              (format "(.Self_%s %s)" t (receiver-expr src defs cname))
+                                              (receiver-expr src defs cname))
+                            as)))
         call (call-of (args src defs params))]
     (format "(lit MethodInfo :Name %s :Params %s :Return %s :Modifiers 0x%x\n         :Invoke (fn ^any [^any this ^{:tag (slice any)} args] %s)%s)"
             (pr-str name) (params-expr params) (class-expr ret) flags
@@ -147,15 +152,58 @@
             (pr-str name) (class-expr desc) flags n
             (if (pos? (bit-and flags 0x10)) "" (format "\n         :Set (fn [^any o ^any v] (set! %s %s))" n v)))))
 
+(defn- known-type?
+  "Does jrt's own build know the Java type t (or V): a primitive, Object, an array of one, or a class whose Class
+  object and Go type jrt defines (not a class only the program translates: ProtectionDomain, URL)?"
+  [defs ^String t]
+  (cond
+    (m/prim? t) true
+    (= t "Ljava/lang/Object;") true
+    (str/starts-with? t "[") (known-type? defs (subs t 1))
+    :else (let [n (m/go-type-name (m/class-of t))]
+            (and (contains? (:values defs) (str n "_class"))
+                 (or (contains? (:types defs) (symbol n)) (contains? (:types defs) (symbol (str n "_I"))))))))
+
+(defn self-call?
+  "Is the instance method x of jrt's non-leaf class cname, which its class interface C_I does not declare, a final one
+  of C's struct (jls-jb5-1211): called on the receiver's struct, (.Self_C (assert C_I this)), exactly as no subclass
+  overrides it (ClassLoader's defineClass, findLoadedClass, findSystemClass, resolveClass, setSigners)."
+  [src defs ^String cname {:keys [name desc flags]}]
+  (let [recv (go-type src defs (str "L" (str/replace cname "." "/") ";"))
+        t (m/go-type-name cname)
+        g (m/method-go-name name desc)]
+    (and (str/ends-with? recv "_I")
+         (pos? (bit-and flags 0x10))
+         (not (contains? (:methods defs) [recv g]))
+         (contains? (:methods defs) [recv (str "Self_" t)])
+         (contains? (:methods defs) [t g]))))
+
+(defn protected-instance?
+  "Is the protected instance method x of jrt's class cname in its table (java-fjp2-1211): its types known to jrt's own
+  build, and its receiver's Go type has it: the class interface C_I declares it (a non-leaf class's call is virtual: a
+  subclass's override), or the leaf's struct (its :ok), or since jls-jb5-1211 a final method of the non-leaf's struct
+  (self-call?)."
+  [src defs ^String cname {:keys [name desc] :as x}]
+  (let [[params ret] (m/parse-desc desc)
+        recv (go-type src defs (str "L" (str/replace cname "." "/") ";"))]
+    (and (every? #(known-type? defs %) (cons ret params))
+         (or (not (str/ends-with? recv "_I"))
+             (contains? (:methods defs) [recv (m/method-go-name name desc)])
+             (self-call? src defs cname x)))))
+
 (defn class-table
   "The init forms setting the member table of the hand-written class cname."
   [src defs [cname _ non-leaf?]]
-  (let [;; the public members, and the protected static methods (a subclass's static calls
+  (let [;; the public members, and the protected methods: the static ones (a subclass's static calls
         ;; through the analysis: ForkJoinTask.getSurplusQueuedTaskCount; JCS112 (a),
-        ;; doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JC4c")
+        ;; doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JC4c") and since java-fjp2-1211 the
+        ;; instance ones, which a subclass's class files resolve by getDeclaredMethod (arbace.lang.BytecodeCode's
+        ;; worldMethod: JB5ForkJoin's Pool2.pollSubmission(), a NoSuchMethodError before); getMethods
+        ;; lists the public ones alone (publicMethods)
         ms (filter #(and (:ok %)
                          (or (m/public? (:flags %))
-                             (and (= :method (:kind %)) (m/protected? (:flags %)) (m/static? (:flags %)))))
+                             (and (= :method (:kind %)) (m/protected? (:flags %)) (m/static? (:flags %)))
+                             (and (= :method (:kind %)) (m/protected? (:flags %)) (protected-instance? src defs cname %))))
                    (m/members src cname non-leaf? defs))
         of-kind (fn [k] (filter #(= k (:kind %)) ms))
         ;; by name; a name's overloads in the order the JVM's getMethods gives them, which

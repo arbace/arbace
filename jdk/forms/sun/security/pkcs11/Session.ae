@@ -1,0 +1,105 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/Session.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.lang.ref PhantomReference ReferenceQueue)
+        '(java.security ProviderException)
+        '(java.util Collections Set TreeSet)
+        '(java.util.concurrent.atomic AtomicInteger)
+        '(sun.security.pkcs11.wrapper PKCS11Exception))
+
+(defclasses
+  (defclass ^:final Session
+    :implements [(Comparable Session)]
+
+    (field ^:private ^:static ^:final ^long MAX_IDLE_TIME
+      (unchecked-multiply-int (unchecked-multiply-int 3 60) 1000))
+
+    (field ^:final ^Token token)
+
+    (field ^:private ^:final ^long id)
+
+    (field ^:private ^:final ^AtomicInteger createdObjects)
+
+    (field ^:private ^long lastAccess)
+
+    (field ^:private ^:final ^SessionRef sessionRef)
+
+    (constructor [this ^Token token ^long id]
+      (set! (.-token this) token)
+      (set! (.-id this) id)
+      (set! createdObjects (AtomicInteger.))
+      (.id this)
+      (set! sessionRef (SessionRef. this id token)))
+
+    (method ^:public compareTo ^int [this ^Session other]
+      (cond
+        (== (.-lastAccess this) (.-lastAccess other)) 0
+        (< (.-lastAccess this) (.-lastAccess other)) -1
+        :else 1))
+
+    (method isLive ^boolean [this ^long currentTime]
+      (< (unchecked-subtract currentTime lastAccess) MAX_IDLE_TIME))
+
+    (method id ^long [this]
+      (when-not (.isPresent token (.-id this))
+        (throw (ProviderException. "Token has been removed")))
+      (set! lastAccess (System/currentTimeMillis))
+      id)
+
+    (method addObject ^void [this]
+      (let [n (.incrementAndGet createdObjects)] nil))
+
+    (method removeObject ^void [this]
+      (let [n (.decrementAndGet createdObjects)]
+        (cond
+          (== n 0) (.demoteObjSession (.-sessionManager token) this)
+          (< n 0) (throw (ProviderException. (java-str "Internal error: objects created " n))))))
+
+    (method hasObjects ^boolean [this] (not (== (.get createdObjects) 0)))
+
+    (method close ^void [this] (.close this true))
+
+    (method kill ^void [this] (.close this false))
+
+    (method ^:private close ^void [this ^boolean checkObjCtr]
+      (when (and (.hasObjects this) checkObjCtr)
+        (throw (ProviderException. "Internal error: close session with active objects")))
+      (.dispose sessionRef))
+
+    (method ^:static drainRefQueue ^boolean []
+      (let [^:mutable found false
+            ^:mutable ^SessionRef next nil]
+        (while (some? (set! next (cast SessionRef (.poll SessionRef/REF_QUEUE))))
+          (set! found true)
+          (.dispose next))
+        found)))
+
+  (defclass ^:final SessionRef
+    :extends (PhantomReference Session)
+    :implements [(Comparable SessionRef)]
+
+    (field ^:static ^:final ^{:tag (ReferenceQueue Session)} REF_QUEUE (^:diamond ReferenceQueue.))
+
+    (field ^:private ^:static ^:final ^{:tag (Set SessionRef)} REF_LIST
+      (Collections/synchronizedSortedSet (^:diamond TreeSet.)))
+
+    (field ^:private ^:final ^long id)
+
+    (field ^:private ^:final ^Token token)
+
+    (constructor [this ^Session session ^long id ^Token token]
+      (super. session REF_QUEUE)
+      (set! (.-id this) id)
+      (set! (.-token this) token)
+      (.add REF_LIST this))
+
+    (method dispose ^void [this]
+      (.remove REF_LIST this)
+      (try
+        (when (.isPresent token id) (.C_CloseSession (.-p11 token) id))
+        (catch [PKCS11Exception ProviderException] e1)
+        (finally (.clear this))))
+
+    (method ^:public compareTo ^int [this ^SessionRef other]
+      (cond (== (.-id this) (.-id other)) 0 (< (.-id this) (.-id other)) -1 :else 1))))

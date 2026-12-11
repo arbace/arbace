@@ -494,10 +494,130 @@ else the repository's.\n"
 
 ;; ---- Method, Constructor (Executable)
 
+;; ---- the member types of a class defined from bytes (jls-jb5-1211)
+;; arbace.lang.Bytecode publishes a member before the classes its descriptor names are loaded with Object in their
+;; place (memberClass), and publishes it again when they are. HotSpot resolves a member's types through the defining
+;; loader when reflection asks (getReturnType, getParameterTypes, Field.getType: loaded, not initialized), so these
+;; resolve a placeholder at the call, through the class's source (SetAnnotationSource, BytecodeAnnotations' keys "Y"
+;; and "R"): the descriptors of its members of that name, the one whose published types fit (each the descriptor's class
+;; or Object in place of a reference type) taken, its classes loaded. JB5Reflection's Tags.value() answered Object before
+;; Tag was loaded, and AnnotationParser refused its Tag[] (AnnotationTypeMismatchException). Nothing is resolved at
+;; publication: a class loaded at the call publishes its own members (Tag's naming Tags) without asking reflection,
+;; so Tag and Tags do not recurse. Two overloads whose published types are the same placeholders keep them (ambiguous).
+
+(go/func bytesSource "bytesSource is the source of class c defined from bytes (SetAnnotationSource), else nil.\n"
+  ^{:tag (func [string] [any])} [^{:tag (* Class)} c]
+  (let [(values sv ok) (.Load (classCaches (.-info c)) "annSrc")]
+    (when (not ok) (return nil))
+    (assert (func [string] [any]) sv)))
+
+(go/func placeholderOf
+  "placeholderOf: whether published class p stands for descriptor d's class, not loaded at publication: Object for a
+reference type other than Object.\n"
+  ^bool [^{:tag (* Class)} p ^string d]
+  (and (== p Object_class) (!= d "Ljava.lang.Object;") (> (len d) 0) (or (== (aget d 0) \L) (== (aget d 0) \[))))
+
+(go/func fitsDesc "fitsDesc: whether published class p is descriptor d's class or its placeholder.\n"
+  ^bool [^{:tag (* Class)} p ^string d]
+  (or (== (binaryDescriptor p) d) (placeholderOf p d)))
+
+(go/func trueDesc
+  "trueDesc is the descriptor (binary names) of the member of class c that key names (\"M NAME\", \"C\", \"F NAME\") and
+whose published types are ps and r (a constructor's r nil, a field's ps nil), when c is defined from bytes, one of them
+is Object and exactly one of the descriptors of c's members of that name fits them; else \"\" (the published types
+are the member's).\n"
+  ^string [^{:tag (* Class)} c ^string key ^{:tag (slice (* Class))} ps ^{:tag (* Class)} r]
+  (let [hit (== r Object_class)]
+    (range [_ p ps] (when (== p Object_class) (set! hit true)))
+    (when (not hit) (return "")))
+  (let [src (bytesSource c)
+        found ""]
+    (when (== src nil) (return ""))
+    (range [_ x (refSlice (src (+ "Y " key)))]
+      (let [d (.String (assert (* String) x))
+            ok true]
+        (if (== (aget key 0) \F)
+          (set! ok (fitsDesc r d))
+          (let [(values dps dr) (descriptorParts d)]
+            (if (!= (len dps) (len ps))
+              (set! ok false)
+              (do (range [i p ps] (when (not (fitsDesc p (aget dps i))) (set! ok false)))
+                  (when (and (!= r nil) (not (fitsDesc r dr))) (set! ok false))))))
+        (when ok
+          (when (!= found "")
+            (return ""))
+          (set! found d))))
+    found))
+
+(go/func resolvedClass
+  "resolvedClass is the class of reference descriptor d (binary names) of a member of class c, through c's source: its
+defining loader's, loaded and not initialized (NoClassDefFoundError when it cannot be loaded).\n"
+  ^{:tag (* Class)} [^{:tag (* Class)} c ^string d]
+  (assert (* Class) ((bytesSource c) (+ "R " d))))
+
+(go/func resolvedTypes
+  "resolvedTypes are a member's published types ps and r with each placeholder replaced by its class (trueDesc's):
+HotSpot's resolution at the call.\n"
+  [^{:tag (* Class)} c ^string key ^{:tag (slice (* Class))} ps ^{:tag (* Class)} r]
+  :results [^{:tag (slice (* Class))} ps2 ^{:tag (* Class)} r2]
+  (let [d (trueDesc c key ps r)]
+    (when (== d "")
+      (return ps r))
+    (when (== (aget key 0) \F)
+      (return nil (resolvedClass c d)))
+    (let [(values dps dr) (descriptorParts d)
+          out (make (slice (* Class)) (len ps))]
+      (range [i p ps]
+        (if (placeholderOf p (aget dps i))
+          (aset out i (resolvedClass c (aget dps i)))
+          (aset out i p)))
+      (let [rr r]
+        (when (and (!= r nil) (placeholderOf r dr))
+          (set! rr (resolvedClass c dr)))
+        (return out rr)))))
+
+(go/method resolved "resolved are the method's parameter and return classes, each placeholder resolved.\n"
+  [^{:tag (* Method)} m] :results [^{:tag (slice (* Class))} ps ^{:tag (* Class)} r]
+  (resolvedTypes (.-clazz m) (+ "M " (.-Name (.-info m))) (.-params m) (.-Return (.-info m))))
+(go/method resolvedParams "resolvedParams are the method's parameter classes, each placeholder resolved.\n"
+  ^{:tag (slice (* Class))} [^{:tag (* Method)} m]
+  (let [(values ps _) (.resolved m)] ps))
+(go/method resolved "resolved are the constructor's parameter classes, each placeholder resolved.\n"
+  ^{:tag (slice (* Class))} [^{:tag (* Constructor)} k]
+  (let [(values ps _) (resolvedTypes (.-clazz k) "C" (.-params k) nil)] ps))
+
+(go/method GetReturnType__Class
+  "GetReturnType__Class is Method.getReturnType: the member table's, a placeholder resolved (jls-jb5-1211).\n"
+  ^{:tag (* Class)} [^{:tag (* Method)} m]
+  (let [(values _ r) (.resolved m)] r))
+(go/method GetParameterTypes__Class1
+  "GetParameterTypes__Class1 is Method.getParameterTypes: the member table's, each placeholder resolved.\n"
+  ^{:tag (* RefArray)} [^{:tag (* Method)} m]
+  (classArray (.resolvedParams m)))
+(go/method GetParameterTypes__Class1
+  "GetParameterTypes__Class1 is Constructor.getParameterTypes: the member table's, each placeholder resolved.\n"
+  ^{:tag (* RefArray)} [^{:tag (* Constructor)} k]
+  (classArray (.resolved k)))
+
+(go/method descKey
+  "descKey is the method's key in its class's records, NAME (DESC): its descriptor's, a placeholder's true one.\n"
+  ^string [^{:tag (* Method)} m]
+  (let [d (trueDesc (.-clazz m) (+ "M " (.-Name (.-info m))) (.-params m) (.-Return (.-info m)))]
+    (when (!= d "")
+      (return (+ (.-Name (.-info m)) " " d)))
+    (methodKey (.-Name (.-info m)) (.-params m) (.-Return (.-info m)))))
+(go/method descKey
+  "descKey is the constructor's key in its class's records, (DESC)V: its descriptor's, a placeholder's true one.\n"
+  ^string [^{:tag (* Constructor)} k]
+  (let [d (trueDesc (.-clazz k) "C" (.-params k) nil)]
+    (when (!= d "")
+      (return d))
+    (subslice (methodKey "" (.-params k) nil) 1)))
+
 (go/method sigKey ^string [^{:tag (* Method)} m]
-  (+ "M " (methodKey (.-Name (.-info m)) (.-params m) (.-Return (.-info m)))))
+  (+ "M " (.descKey m)))
 (go/method sigKey ^string [^{:tag (* Constructor)} k]
-  (+ "C " (subslice (methodKey "" (.-params k) nil) 1)))
+  (+ "C " (.descKey k)))
 
 (go/method genericInfo "genericInfo is Method.getGenericInfo: nil without a Signature.\n"
   ^any [^{:tag (* Method)} m]
@@ -508,6 +628,12 @@ else the repository's.\n"
   (memberRepo (.-clazz k) (.sigKey k)
               (fn ^any [^{:tag (* String)} s] (ReflectSupport_ConstructorRepository_Constructor_String__O k s))))
 
+(go/func resolvedQuietly "resolvedQuietly is resolvedClass, nil when it throws.\n"
+  ^{:tag (* Class)} [^{:tag (* Class)} c ^string d] :results [^{:tag (* Class)} x]
+  (defer ((fn [] (when (!= (recover) nil) (set! x nil)))))
+  (set! x (resolvedClass c d))
+  (return))
+
 (go/func throwsClasses
   "throwsClasses: the recorded Exceptions attribute as classes (one outside the closed world left
 out).\n"
@@ -515,6 +641,9 @@ out).\n"
   (let [^{:tag (slice (* Class))} out nil]
     (range [_ n (aget (.-throws (attrsOf c)) key)]
       (let [x (ForName n)]
+        ;; jls-jb5-1211: a class defined from bytes resolves it through its defining loader (one it cannot load left out)
+        (when (and (== x nil) (!= (bytesSource c) nil))
+          (set! x (resolvedQuietly c (+ "L" n ";"))))
         (when (!= x nil) (set! out (append out x)))))
     (classArray out)))
 
@@ -555,7 +684,7 @@ out).\n"
   "GetGenericReturnType__Type is Method.getGenericReturnType.\n"
   ^Type [^{:tag (* Method)} m]
   (let [r (.genericInfo m)]
-    (when (== r nil) (return (.-Return (.-info m))))
+    (when (== r nil) (return (.GetReturnType__Class m)))
     (assert Type (ReflectSupport_GenericReturnType_O__O r))))
 
 (go/func genericParams
@@ -578,11 +707,11 @@ getExceptionTypes.\n"
 (go/method GetGenericParameterTypes__Type1
   "GetGenericParameterTypes__Type1 is Executable.getGenericParameterTypes.\n"
   ^{:tag (* RefArray)} [^{:tag (* Method)} m]
-  (genericParams (.genericInfo m) (.-params m)))
+  (genericParams (.genericInfo m) (.resolvedParams m)))
 (go/method GetGenericParameterTypes__Type1
   "GetGenericParameterTypes__Type1 is Executable.getGenericParameterTypes.\n"
   ^{:tag (* RefArray)} [^{:tag (* Constructor)} k]
-  (genericParams (.genericInfo k) (.-params k)))
+  (genericParams (.genericInfo k) (.resolved k)))
 
 (go/method GetGenericExceptionTypes__Type1 ^{:tag (* RefArray)} [^{:tag (* Method)} m]
   (genericThrows (.genericInfo m) (.GetExceptionTypes__Class1 m)))
@@ -609,7 +738,7 @@ getExceptionTypes.\n"
   "GetGenericType__Type is Field.getGenericType.\n"
   ^Type [^{:tag (* Field)} f]
   (let [r (.genericInfo f)]
-    (when (== r nil) (return (.-Type (.-info f))))
+    (when (== r nil) (return (.GetType__Class f)))
     (assert Type (ReflectSupport_GenericType_O__O r))))
 
 (go/method ToGenericString__String
@@ -673,10 +802,10 @@ has none (the parameters are synthesized).\n"
     (type-switch [x e]
       (case [(* Method)]
         (set! c (.-clazz x))
-        (set! key (+ "M " (methodKey (.-Name (.-info x)) (.-params x) (.-Return (.-info x))))))
+        (set! key (.sigKey x)))
       (case [(* Constructor)]
         (set! c (.-clazz x))
-        (set! key (+ "C " (subslice (methodKey "" (.-params x) nil) 1)))))
+        (set! key (.sigKey x))))
     (when (== c nil) (return nil nil false false))
     (let [r (aget (.-params (attrsOf c)) key)]
       (when (== r nil) (return nil nil false false))

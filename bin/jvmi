@@ -52,7 +52,7 @@
 #                         JV8: the same cases run from b2j's lifted forms (bin/b2j run on the executable, B2J_EXE; JVMI_B2J
 #                         names another command), in WORK/b2j: java, jls (test/java/jls's programs as bin/repr-jvm corpus make
 #                         java-jls compiles them, JVMI_JLS: each run by b2j and from its class files, its reference, judged by
-#                         its golden file or jtreg's status), bytecode and format (test/jvm/eval_b2j_cases.ae) and frozen
+#                         its golden file or its JDK row (ref-jdk26.edn), else not counted), bytecode and format (test/jvm/eval_b2j_cases.ae) and frozen
 #                         (bin/b2j run --child-first --init); a refusal (bin/b2j's "b2j: refused KIND CLASS[.METHOD]: WHY") the
 #                         result refused. Judged by test/jvm/eval_b2j.ae against the eval verdicts (check-eval.edn; the class
 #                         files' jls rows), record test/jvm/check-b2j.edn, classes test/jvm/divergences-b2j.edn; JVMI_SHARE a
@@ -437,9 +437,11 @@ check_frozen() { # EXE RES: each namespace of the frozen jar loaded from its cla
 
 # the corpus jls (JV8): test/java/jls's programs as bin/repr-jvm corpus make java-jls compiles them (each alone, in its Java check's
 # package as java-check compiles it: its directory NAME, its main class NAME or tNNNNN.NAME, jls_main; JVMI_JLS, default .tmp/repr-jvm/corpora/java-jls), each run by the way WAY and judged by
-# its own verdict as java-check judges it: its golden file test/java/jls/NAME.out (judge_golden), else jtreg's status
-# (judge_own); rows jls/NAME jls RESULT REASON; with each program's negative control, control/jls/NAME: its stdout against the
-# next program's golden file, which must fail
+# its own verdict as java-check judges it: its golden file test/java/jls/NAME.out (judge_golden), else its row of the JDK's record
+# test/java/ref-jdk26.edn (judge: the JDK's status and stdout digest, java.check plan's run line), else none: a program with
+# neither, or whose row records no stdout (no two runs agreed), is not counted (error "no reference": a status alone is never a
+# pass, jls-jb5-1211); rows jls/NAME jls RESULT REASON; with each program's negative control, control/jls/NAME: its run against
+# the next program's reference (its golden file or its JDK row), which must fail
 jls_dir() { echo "${JVMI_JLS:-$root/.tmp/repr-jvm/corpora/java-jls}"; }
 # jls_main DIR NAME: the program's main class, NAME or, compiled in its Java check's package (bin/repr-jvm's jls_src), PKG.NAME
 jls_main() {
@@ -448,12 +450,49 @@ jls_main() {
   f=$(cd "$1" && find . -mindepth 2 -maxdepth 2 -name "$2.class" | LC_ALL=C sort | head -1)
   if [ -n "$f" ]; then f=${f#./}; echo "${f%%/*}.$2"; else echo "$2"; fi
 }
+# jls_refs NAMES... : for each program without a golden file its JDK row's first run as java.check plan writes it (a run line:
+# run 0 EXIT OUT OUT-LEN DET OUT-MASKED DET-MASKED MAIN), into the map jls_ref (NAME -> the line); a row that records no stdout
+# (neither :det nor :det-masked) left out
+declare -A jls_ref=()
+jls_refs() {
+  local n id pw ids l
+  jls_ref=()
+  pw=$work/jls-plan; rm -rf "$pw"; mkdir -p "$pw"; ids=$pw/ids.txt; : > "$ids"
+  declare -A idn=()
+  for n in "$@"; do
+    [ ! -f "$root/test/java/jls/$n.out" ] || continue
+    id=$(grep -F ":test \"test/java/jls/$n.java\"" "$root/test/java/ref-jdk26.edn" | sed -n 's/^ *{:id "\(t[0-9]*\)" .*/\1/p' | head -1) || id=
+    [ -z "$id" ] || { echo "$id" >> "$ids"; idn[$id]=$n; }
+  done
+  [ -s "$ids" ] || return 0
+  arbace_tool -p "$root/test" -m java.check plan "$root/test/java/ref-jdk26.edn" "$pw" --list "$ids" > /dev/null
+  for id in "${!idn[@]}"; do
+    l=$(awk -F'\t' '$1 == "run" && $2 == 0' "$pw/run/$id/plan.tsv" 2>/dev/null) || l=
+    [ -n "$l" ] || continue
+    case $(printf '%s' "$l" | cut -f6,8) in *1*) jls_ref[${idn[$id]}]=$l ;; esac
+  done
+}
+# jls_judge ST OUT ERR NAME: the run judged against program NAME's reference (its golden file, else its JDK row), nothing when it
+# passes; "error no reference ..." when NAME has neither
+jls_judge() {
+  local st=$1 o=$2 e=$3 n=$4 dir=$root/test/java/jls
+  local -a x
+  if [ -f "$dir/$n.out" ]; then judge_golden "$st" "$o" "$e" "$dir/$n.out"
+  elif [ -n "${jls_ref[$n]:-}" ]; then
+    IFS=$'\t' read -r -a x <<< "${jls_ref[$n]}"
+    # java-check's rule: an uncaught exception in another thread (97) is judged by the main thread's status and stdout
+    judge "$([ "$st" = 97 ] && echo 0 || echo "$st")" "$o" "$e"
+  else printf 'error\tno reference: no golden file test/java/jls/%s.out, no JDK row of test/java/ref-jdk26.edn with its stdout (a status alone is no verdict)\n' "$n"; fi
+}
 check_jls() { # EXE WAY OUT
-  local exe=$1 wy=$2 out=$3 jd n w tmp dir=$root/test/java/jls st res gold next cres i
+  local exe=$1 wy=$2 out=$3 jd n w tmp st res next cres i
   local -a names wcmd
   jd=$(jls_dir); [ -d "$jd" ] || fail "no java-jls corpus at $jd (bin/repr-jvm corpus make java-jls, or JVMI_JLS)"
   if [ -n "${JVMI_JLS_ONLY:-}" ]; then mapfile -t names < "$JVMI_JLS_ONLY"; else mapfile -t names < <(ls "$jd" | LC_ALL=C sort); fi
   [ ${#names[@]} -gt 0 ] || fail "the java-jls corpus at $jd${JVMI_JLS_ONLY:+ (JVMI_JLS_ONLY $JVMI_JLS_ONLY)} holds no program (bin/repr-jvm corpus make java-jls)"
+  # the references of all the corpus's programs (a control's subject's next program may lie outside JVMI_JLS_ONLY's)
+  local -a all; mapfile -t all < <(ls "$jd" | LC_ALL=C sort)
+  jls_refs "${all[@]}"
   : > "$out"
   for i in "${!names[@]}"; do
     n=${names[$i]} w=$work/w/jls-$n tmp=$work/tmp/jls-$n
@@ -461,20 +500,22 @@ check_jls() { # EXE WAY OUT
     rm -rf "$w" "$tmp"; mkdir -p "$w" "$tmp"
     st=0; (cd "$w" && export TMPDIR="$tmp" ARBACE_PATH="$root:$jd/$n" && limited "$((120 * tmo_scale))" "${wcmd[@]}" -cp "$([ "$wy" = aot ] && echo "$work/aot/empty" || echo "$jd/$n")" \
              -Djava.io.tmpdir="$tmp" "$(jls_main "$jd/$n" "$n")" < /dev/null > "$w.out" 2> "$w.err") || st=$?
-    gold=$dir/$n.out
     if [ "$wy" = b2j ] && grep -q '^b2j: refused ' "$w.err"; then
       res="refused	$(grep -m1 '^b2j: refused ' "$w.err" | sed 's/^b2j: refused //' | tr '\t' ' ' | cut -c1-400)"
     elif [ "$st" = 126 ] && grep -q '^jvmi: load-failed: ' "$w.err"; then
       res="load-failed	$(grep -m1 '^jvmi: load-failed: ' "$w.err" | sed 's/^jvmi: load-failed: //' | tr '\t' ' ' | cut -c1-400)"
     else
       sed -i 's/^jvmi: uncaught: /java-check: uncaught: /' "$w.err"
-      if [ -f "$gold" ]; then res=$(judge_golden "$st" "$w.out" "$w.err" "$gold"); else res=$(judge_own "$st" "$w.err"); fi
+      res=$(jls_judge "$st" "$w.out" "$w.err" "$n")
     fi
     printf 'jls/%s\tjls\t%s\n' "$n" "${res:-pass	}" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" -e "s|$root|.|g" | tr -d '\r' | head -1 >> "$out"
-    # the control: this program's run against the next program (with a golden file)'s golden file
-    next=$(for k in "${names[@]:$((i + 1))}" "${names[@]:0:$i}"; do [ -f "$dir/$k.out" ] && { echo "$k"; break; }; done)
-    if [ -n "$next" ] && [ -f "$gold" ]; then
-      case $res in refused*|load-failed*|timeout*) cres=$res ;; *) cres=$(judge_golden "$st" "$w.out" "$w.err" "$dir/$next.out") ;; esac
+    # the control: this program's run against the next program's reference (golden file or JDK row), which must fail
+    next=$(j=-1; for k in "${!all[@]}"; do [ "${all[$k]}" = "$n" ] && j=$k; done
+           for k in "${all[@]:$((j + 1))}" "${all[@]:0:$((j + 1))}"; do
+             [ "$k" != "$n" ] || continue
+             { [ -f "$root/test/java/jls/$k.out" ] || [ -n "${jls_ref[$k]:-}" ]; } && { echo "$k"; break; }; done; :)
+    if [ -n "$next" ] && { [ -f "$root/test/java/jls/$n.out" ] || [ -n "${jls_ref[$n]:-}" ]; }; then
+      case $res in refused*|load-failed*|timeout*) cres=$res ;; *) cres=$(jls_judge "$st" "$w.out" "$w.err" "$next") ;; esac
       printf 'control/jls/%s\tjls\t%s\n' "$n" "${cres:-pass	}" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" -e "s|$root|.|g" | tr -d '\r' | head -1 >> "$out"
     fi
     rm -rf "$w" "$tmp" "$w.out" "$w.err"

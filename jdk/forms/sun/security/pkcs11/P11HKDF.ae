@@ -1,0 +1,396 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11HKDF.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.security InvalidAlgorithmParameterException
+                        InvalidKeyException
+                        NoSuchAlgorithmException
+                        ProviderException)
+        '(java.security.spec AlgorithmParameterSpec)
+        '(java.util Arrays List)
+        '(javax.crypto KDFParameters KDFSpi SecretKey)
+        '(javax.crypto.spec HKDFParameterSpec
+                            HKDFParameterSpec$Expand
+                            HKDFParameterSpec$Extract
+                            HKDFParameterSpec$ExtractThenExpand
+                            SecretKeySpec)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE
+                                      CK_HKDF_PARAMS
+                                      CK_KEY_DERIVATION_STRING_DATA
+                                      CK_MECHANISM
+                                      Functions
+                                      PKCS11Constants
+                                      PKCS11Exception
+                                      PKCS11Exception$RV))
+
+(defclass ^:final P11HKDF
+  :extends KDFSpi
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^P11SecretKeyFactory$HKDFKeyInfo svcKi)
+
+  (field ^:private ^:static ^:final ^SecretKey EMPTY_KEY
+    (anon SecretKey []
+      (method ^:public getAlgorithm ^String [this] "Generic")
+
+      (method ^:public getFormat ^String [this] "RAW")
+
+      (method ^:public getEncoded ^byte/1 [this] (new byte/1 0))))
+
+  (method ^:private ^:static requireNull :throws [InvalidAlgorithmParameterException] ^KDFParameters [^KDFParameters kdfParameters
+                                                                                                      ^String message]
+    (when (some? kdfParameters) (throw (InvalidAlgorithmParameterException. message)))
+    nil)
+
+  (method ^:private checkMechanismEnabled ^void [this ^long mechanism]
+    (when-not (.isEnabled (.-config (.-provider token)) mechanism)
+      (throw (ProviderException.
+               (java-str "Mechanism "
+                         (Functions/getMechanismName mechanism)
+                         " is disabled through 'enabledMechanisms' or 'disabledMechanisms' in "
+                         (.getName (.-provider token))
+                         " configuration.")))))
+
+  (constructor :throws [InvalidAlgorithmParameterException] [this ^Token token ^String algorithm
+                                                             ^KDFParameters kdfParameters]
+    (super. (P11HKDF/requireNull kdfParameters (java-str algorithm " does not support parameters")))
+    (set! (.-token this) token)
+    (set! (.-svcKi this) (P11SecretKeyFactory/getHKDFKeyInfo algorithm))
+    (java-assert (some? (.-svcKi this)) (java-str "Unsupported HKDF algorithm " algorithm)))
+
+  (method ^:protected engineGetParameters ^KDFParameters [this] nil)
+
+  (method ^:protected engineDeriveKey :throws [InvalidAlgorithmParameterException
+                                               NoSuchAlgorithmException] ^SecretKey [this
+                                                                                     ^String alg
+                                                                                     ^AlgorithmParameterSpec derivationSpec]
+    (when (nil? alg)
+      (throw
+        (NullPointerException. "the algorithm for the SecretKey return value must not be null")))
+    (when (.isEmpty alg)
+      (throw (NoSuchAlgorithmException.
+               "the algorithm for the SecretKey return value must not be empty")))
+    (cast SecretKey (.derive this alg derivationSpec SecretKey)))
+
+  (method ^:protected engineDeriveData :throws [InvalidAlgorithmParameterException] ^byte/1 [this
+                                                                                             ^AlgorithmParameterSpec derivationSpec]
+    (cast byte/1 (.derive this "Generic" derivationSpec byte/1)))
+
+  (method ^:private derive :type-params [T] :throws [InvalidAlgorithmParameterException] ^T [this
+                                                                                             ^String alg
+                                                                                             ^AlgorithmParameterSpec derivationSpec
+                                                                                             ^{:tag (Class T)} retType]
+    (let [^:mutable ^SecretKey baseKey nil
+          ^:mutable salt EMPTY_KEY
+          ^:mutable ^byte/1 info nil
+          ^:mutable ^int outLen 0
+          ^:mutable isExtract false
+          ^:mutable isExpand false
+          isData (identical? retType byte/1)]
+      (java-assert (or isData (identical? retType SecretKey)) "Invalid return type.")
+      (java-assert (some? alg) "The algorithm cannot be null.")
+      (let [mechanism (if isData PKCS11Constants/CKM_HKDF_DATA PKCS11Constants/CKM_HKDF_DERIVE)]
+        (.checkMechanismEnabled this mechanism)
+        (switch derivationSpec
+          [^HKDFParameterSpec$Extract anExtract]
+            (do
+              (set! isExtract true)
+              (set! baseKey (.consolidateKeyMaterial this (.ikms anExtract)))
+              (set! salt (.consolidateKeyMaterial this (.salts anExtract)))
+              (set! outLen (unchecked-divide-int (.-prkLen svcKi) 8))
+              (java-assert (== (unchecked-multiply-int outLen 8) (.-prkLen svcKi))
+                "Invalid PRK length."))
+          [^HKDFParameterSpec$Expand anExpand]
+            (do
+              (set! isExpand true)
+              (set! baseKey (.prk anExpand))
+              (set! outLen (.length anExpand))
+              (set! info (.info anExpand)))
+          [^HKDFParameterSpec$ExtractThenExpand anExtractExpand]
+            (do
+              (set! isExtract true)
+              (set! isExpand true)
+              (set! baseKey (.consolidateKeyMaterial this (.ikms anExtractExpand)))
+              (set! salt (.consolidateKeyMaterial this (.salts anExtractExpand)))
+              (set! outLen (.length anExtractExpand))
+              (set! info (.info anExtractExpand)))
+          nil
+            (throw (NullPointerException.
+                     (java-str "derivationSpec must be a "
+                               HKDFParameterSpec
+                               " instance, instead of null.")))
+          (throw (InvalidAlgorithmParameterException.
+                   (java-str "derivationSpec must be a "
+                             HKDFParameterSpec
+                             " instance, instead of "
+                             (.getClass derivationSpec)))))
+        (let [ki (P11SecretKeyFactory/getKeyInfo alg)]
+          (when (nil? ki)
+            (throw (InvalidAlgorithmParameterException.
+                     (java-str
+                       "A PKCS #11 key type (CKK_*) was not found for a key of the algorithm '"
+                       alg
+                       "'."))))
+          (.checkDerivedKeyType this ki alg)
+          (P11KeyGenerator/checkKeySize (.-keyGenMech ki) (unchecked-multiply-int outLen 8) token)
+          (let [^:mutable ^long baseKeyID 0
+                ^:mutable ^P11Key p11BaseKey nil]
+            (try
+              (set! p11BaseKey
+                    (.convertKey this
+                                 baseKey
+                                 (java-str
+                                   (if isExtract "IKM" "PRK")
+                                   " could not be converted to a token key for HKDF derivation.")))
+              (set! baseKeyID (.getKeyID p11BaseKey))
+              (catch ProviderException pe
+                (when (some? p11BaseKey) (throw pe))
+                (if isExtract (set! baseKeyID (.convertKeyToData this baseKey pe)) (throw pe))))
+            (let [^:mutable ^Session session nil
+                  ^:mutable saltType PKCS11Constants/CKF_HKDF_SALT_NULL
+                  ^:mutable ^byte/1 saltBytes nil
+                  ^:mutable ^P11Key p11SaltKey nil]
+              (try
+                (if (instance? SecretKeySpec salt)
+                    (do
+                      (set! saltType PKCS11Constants/CKF_HKDF_SALT_DATA)
+                      (set! saltBytes (.getEncoded salt)))
+                    (when-not (identical? salt EMPTY_KEY)
+                      (set! saltType PKCS11Constants/CKF_HKDF_SALT_KEY)
+                      (set! p11SaltKey (cast P11Key$P11SecretKey salt))
+                      (java-assert (identical? (.-token p11SaltKey) token)
+                        "salt must be from the same token as service.")))
+                (let [derivedKeyClass (if isData
+                                          PKCS11Constants/CKO_DATA
+                                          PKCS11Constants/CKO_SECRET_KEY)
+                      ^:mutable attrs (new CK_ATTRIBUTE/1
+                                           [(CK_ATTRIBUTE.
+                                              PKCS11Constants/CKA_CLASS
+                                              derivedKeyClass)
+                                            (CK_ATTRIBUTE.
+                                              PKCS11Constants/CKA_KEY_TYPE
+                                              (.-keyType ki))
+                                            (CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE_LEN outLen)])]
+                  (set! session (.getOpSession token))
+                  (let [params (CK_HKDF_PARAMS. isExtract
+                                                isExpand
+                                                (.-hmacMech svcKi)
+                                                saltType
+                                                saltBytes
+                                                (if (some? p11SaltKey) (.getKeyID p11SaltKey) 0)
+                                                info)]
+                    (set! attrs
+                          (.getAttributes token
+                                          TemplateManager/O_GENERATE
+                                          derivedKeyClass
+                                          (.-keyType ki)
+                                          attrs))
+                    (let [derivedObjectID (.C_DeriveKey
+                                            (.-p11 token)
+                                            (.id session)
+                                            (CK_MECHANISM. mechanism params)
+                                            baseKeyID
+                                            attrs)
+                          ^:mutable ^Object ret nil]
+                      (if isData
+                          (try
+                            (let [dataAttr (new CK_ATTRIBUTE/1
+                                                [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)])]
+                              (.C_GetAttributeValue
+                                (.-p11 token)
+                                (.id session)
+                                derivedObjectID
+                                dataAttr)
+                              (set! ret (.getByteArray (aget dataAttr 0))))
+                            (finally (.C_DestroyObject (.-p11 token) (.id session) derivedObjectID)))
+                          (set! ret
+                                (P11Key/secretKey
+                                  session
+                                  derivedObjectID
+                                  alg
+                                  (unchecked-multiply-int outLen 8)
+                                  nil)))
+                      (.cast retType ret))))
+                (catch PKCS11Exception e
+                  (when (.match e PKCS11Exception$RV/CKR_KEY_SIZE_RANGE)
+                    (throw (InvalidAlgorithmParameterException.
+                             (java-str "Invalid key size ("
+                                       outLen
+                                       " bytes) for algorithm '"
+                                       alg
+                                       "'.")
+                             e)))
+                  (throw (ProviderException.
+                           (java-str "HKDF derivation for algorithm '" alg "' failed.")
+                           e)))
+                (finally
+                  (when (some? p11SaltKey) (.releaseKeyID p11SaltKey))
+                  (if (some? p11BaseKey)
+                      (.releaseKeyID p11BaseKey)
+                      (.destroyDataObject this baseKeyID))
+                  (.releaseSession token session)))))))))
+
+  (method ^:private destroyDataObject ^void [this ^long baseKeyID]
+    (try
+      (let [session (.getObjSession token)]
+        (try
+          (.C_DestroyObject (.-p11 token) (.id session) baseKeyID)
+          (finally (.releaseSession token session))))
+      (catch PKCS11Exception e (throw (ProviderException. "Failed to destroy IKM data object." e)))))
+
+  (method ^:private convertKeyToData ^long [this ^SecretKey key ^ProviderException pe]
+    (when-not (.equalsIgnoreCase "RAW" (.getFormat key)) (throw pe))
+    (let [keyBytes (.getEncoded key)]
+      (when (nil? keyBytes) (throw pe))
+      (let [inputAttributes (new CK_ATTRIBUTE/1
+                                 [(CK_ATTRIBUTE. PKCS11Constants/CKA_CLASS PKCS11Constants/CKO_DATA)
+                                  (CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE keyBytes)])]
+        (try
+          (let [session (.getObjSession token)]
+            (try
+              (.C_CreateObject (.-p11 token) (.id session) inputAttributes)
+              (finally (.releaseSession token session))))
+          (catch PKCS11Exception e
+            (throw (ProviderException. "Failed to create IKM data object." e)))
+          (finally (Arrays/fill keyBytes (unchecked-byte 0)))))))
+
+  (method ^:private ^:static canDeriveKeyInfoType ^boolean [^long t]
+    (or (or (or (or (or (or (== t PKCS11Constants/CKK_DES) (== t PKCS11Constants/CKK_DES3))
+                        (== t PKCS11Constants/CKK_AES))
+                    (== t PKCS11Constants/CKK_RC4))
+                (== t PKCS11Constants/CKK_BLOWFISH))
+            (== t PKCS11Constants/CKK_CHACHA20))
+        (== t PKCS11Constants/CKK_GENERIC_SECRET)))
+
+  (method ^:private checkDerivedKeyType :throws [InvalidAlgorithmParameterException] ^void [this
+                                                                                            ^P11SecretKeyFactory$KeyInfo ki
+                                                                                            ^String alg]
+    (let [^{:tag (Class ?)} kiClass (.getClass ki)]
+      (when (and (not (.equals kiClass P11SecretKeyFactory$TLSKeyInfo))
+                 (not (and (.equals kiClass P11SecretKeyFactory$KeyInfo)
+                           (P11HKDF/canDeriveKeyInfoType (.-keyType ki)))))
+        (throw (InvalidAlgorithmParameterException.
+                 (java-str "A key of algorithm '" alg "' is not valid for derivation."))))))
+
+  (method ^:private convertKey ^P11Key$P11SecretKey [this ^SecretKey key ^String errorMessage]
+    (try
+      (cast P11Key$P11SecretKey (P11SecretKeyFactory/convertKey token key nil))
+      (catch InvalidKeyException ike (throw (ProviderException. errorMessage ike)))))
+
+  (defclass ^:private ^:abstract ^:sealed KeyMaterialMerger
+    :permits [AnyKeyMaterialMerger KeyKeyMaterialMerger DataKeyMaterialMerger]
+
+    (method ^:final merge ^KeyMaterialMerger [this ^SecretKey nextKeyMaterial]
+      (if (instance? SecretKeySpec nextKeyMaterial)
+          (.merge this (.getEncoded nextKeyMaterial))
+          (.merge this
+                  (.convertKey P11HKDF/this nextKeyMaterial "Failure when merging key material."))))
+
+    (method ^:abstract getKeyMaterial ^SecretKey [this])
+
+    (method ^:protected ^:abstract merge ^KeyMaterialMerger [this ^byte/1 nextKeyMaterial])
+
+    (method ^:protected ^:abstract merge ^KeyMaterialMerger [this
+                                                             ^P11Key$P11SecretKey nextKeyMaterial])
+
+    (method ^:protected ^:final p11Merge ^P11Key$P11SecretKey [this ^P11Key$P11SecretKey baseKey
+                                                               ^CK_MECHANISM ckMech
+                                                               ^int derivedKeyLen]
+      (.checkMechanismEnabled P11HKDF/this (.-mechanism ckMech))
+      (let [^:mutable ^Session session nil
+            baseKeyID (.getKeyID baseKey)]
+        (try
+          (set! session (.getOpSession token))
+          (let [attrs (new CK_ATTRIBUTE/1
+                           [(CK_ATTRIBUTE. PKCS11Constants/CKA_CLASS PKCS11Constants/CKO_SECRET_KEY)
+                            (CK_ATTRIBUTE. PKCS11Constants/CKA_KEY_TYPE
+                                           PKCS11Constants/CKK_GENERIC_SECRET)])
+                derivedKeyID (.C_DeriveKey (.-p11 token) (.id session) ckMech baseKeyID attrs)]
+            (cast P11Key$P11SecretKey
+                  (P11Key/secretKey session
+                                    derivedKeyID
+                                    "Generic"
+                                    (unchecked-multiply-int derivedKeyLen 8)
+                                    nil)))
+          (catch PKCS11Exception e
+            (throw (ProviderException. "Failure when merging key material." e)))
+          (finally (.releaseKeyID baseKey) (.releaseSession token session))))))
+
+  (defclass ^:private ^:final AnyKeyMaterialMerger
+    :extends KeyMaterialMerger
+
+    (method ^:protected merge ^KeyMaterialMerger [this ^byte/1 nextKeyMaterial]
+      (.new P11HKDF/this DataKeyMaterialMerger nextKeyMaterial))
+
+    (method ^:protected merge ^KeyMaterialMerger [this ^P11Key$P11SecretKey nextKeyMaterial]
+      (.new P11HKDF/this KeyKeyMaterialMerger nextKeyMaterial))
+
+    (method getKeyMaterial ^SecretKey [this] EMPTY_KEY))
+
+  (defclass ^:private ^:final KeyKeyMaterialMerger
+    :extends KeyMaterialMerger
+
+    (field ^:private ^P11Key$P11SecretKey keyMaterial)
+
+    (constructor [this ^P11Key$P11SecretKey keyMaterial]
+      (set! (.-keyMaterial this) keyMaterial))
+
+    (method ^:protected merge ^KeyMaterialMerger [this ^byte/1 nextKeyMaterial]
+      (set! keyMaterial
+            (.p11Merge this
+                       keyMaterial
+                       (CK_MECHANISM. PKCS11Constants/CKM_CONCATENATE_BASE_AND_DATA
+                                      (CK_KEY_DERIVATION_STRING_DATA. nextKeyMaterial))
+                       (unchecked-add-int (.-keyLength keyMaterial) (alength nextKeyMaterial))))
+      this)
+
+    (method ^:protected merge ^KeyMaterialMerger [this ^P11Key$P11SecretKey nextKeyMaterial]
+      (try
+        (set! keyMaterial
+              (.p11Merge
+                this
+                keyMaterial
+                (CK_MECHANISM. PKCS11Constants/CKM_CONCATENATE_BASE_AND_KEY
+                               (.getKeyID nextKeyMaterial))
+                (unchecked-add-int (.-keyLength keyMaterial) (.-keyLength nextKeyMaterial))))
+        (finally (.releaseKeyID nextKeyMaterial)))
+      this)
+
+    (method getKeyMaterial ^SecretKey [this] keyMaterial))
+
+  (defclass ^:private ^:final DataKeyMaterialMerger
+    :extends KeyMaterialMerger
+
+    (field ^:private ^byte/1 keyMaterial)
+
+    (constructor [this ^byte/1 keyMaterial]
+      (set! (.-keyMaterial this) keyMaterial))
+
+    (method ^:protected merge ^KeyMaterialMerger [this ^byte/1 nextKeyMaterial]
+      (set! keyMaterial
+            (Arrays/copyOf keyMaterial
+                           (unchecked-add-int (alength keyMaterial) (alength nextKeyMaterial))))
+      (System/arraycopy nextKeyMaterial
+                        0
+                        keyMaterial
+                        (unchecked-subtract-int (alength keyMaterial) (alength nextKeyMaterial))
+                        (alength nextKeyMaterial))
+      this)
+
+    (method ^:protected merge ^KeyMaterialMerger [this ^P11Key$P11SecretKey nextKeyMaterial]
+      (.new P11HKDF/this
+            KeyKeyMaterialMerger
+            (.p11Merge this
+                       nextKeyMaterial
+                       (CK_MECHANISM. PKCS11Constants/CKM_CONCATENATE_DATA_AND_BASE
+                                      (CK_KEY_DERIVATION_STRING_DATA. keyMaterial))
+                       (unchecked-add-int (alength keyMaterial) (.-keyLength nextKeyMaterial)))))
+
+    (method getKeyMaterial ^SecretKey [this]
+      (SecretKeySpec. keyMaterial "Generic")))
+
+  (method ^:private consolidateKeyMaterial ^SecretKey [this ^{:tag (List SecretKey)} keys]
+    (let [^:mutable ^KeyMaterialMerger keyMerger (.new this AnyKeyMaterialMerger)]
+      (for-each [^SecretKey key keys] (set! keyMerger (.merge keyMerger key)))
+      (.getKeyMaterial keyMerger))))

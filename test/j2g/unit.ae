@@ -2540,6 +2540,42 @@
            (and (nil? (impl scan0 ["shutdownNow" "()Ljava/util/List;"])) (nil? (impl scan ["drainTasksTo" "(Ljava/util/Collection;)I"]))
                 (nil? (impl scan ["nosuch" "()V"]))))))
 
+;; java-fjp2-1211 (the .class crop's jls/JB5ForkJoin on window2's final build): (1) b2j's lifted Twice found "No accessible
+;; constructor of java.util.concurrent.ForkJoinTask": jrt's reflection lists no constructor of an abstract class and the world's
+;; signatures listed a hand-written extendable class's generic view without its constructors; dyncf/hw-abstract-ctors gives them
+;; (arbace.classes.go/constructors reads them). (2) The class files' Pool2.pollSubmission() was a NoSuchMethodError: jrt's member
+;; tables (test/jrt/tables.ae) listed no protected instance method; they list those jrt's own build can type whose receiver has
+;; them. (3) CountedCompleter, ForkJoinTask's third translated subclass, is a class-super.
+(defn test-fjp2-1211 []
+  (let [fjt "java/util/concurrent/ForkJoinTask"
+        methods {fjt [{:name "<init>" :desc "()V" :flags 1} {:name "fork" :desc "()Ljava/util/concurrent/ForkJoinTask;" :flags 0x11}]
+                 "p/Abs" [{:name "<init>" :desc "(I)V" :flags 4} {:name "<init>" :desc "()V" :flags 2}
+                          {:name "<init>" :desc "(J)V" :flags 0x1001}]
+                 "java/util/concurrent/ForkJoinPool" [{:name "<init>" :desc "()V" :flags 1}]}
+        ctors (fn [n abstract]
+                (with-redefs [m/interface? (constantly false) m/abstract? (fn [_] abstract) m/methods-of (fn [c] (get methods c))]
+                  (dyncf/hw-abstract-ctors n)))
+        rt (slurp "go/arbace/jrt/reflect_tables.ae")
+        table (fn [cls] (let [i (str/index-of rt (str "(set! (.-Methods (.Info " cls "_class))"))
+                              j (str/index-of rt "(set! (.-" (+ i 10))]
+                          (subs rt i j)))
+        has? (fn [cls nme mods] (boolean (re-find (re-pattern (str ":Name \"" nme "\" [^\n]* :Modifiers " mods "\n")) (table cls))))
+        listed (set dyn/sub-supers)]
+    (check "fjp2: ForkJoinTask, abstract and hand-written, has its public () constructor in the world's signatures"
+           (= [["()V" 1]] (ctors fjt true)) (pr-str (ctors fjt true)))
+    (check "fjp2: an abstract class's protected constructor is listed, its private and synthetic ones are not"
+           (= [["(I)V" 4]] (ctors "p/Abs" true)) (pr-str (ctors "p/Abs" true)))
+    (check "fjp2: negative control: a concrete class (ForkJoinPool: jrt's reflection lists its constructors) has none here"
+           (nil? (ctors "java/util/concurrent/ForkJoinPool" false)))
+    (check "fjp2: jrt's member tables list ForkJoinPool's protected pollSubmission and ForkJoinTask's protected abstract exec"
+           (and (has? "ForkJoinPool" "pollSubmission" "0x4") (has? "ForkJoinTask" "exec" "0x404")))
+    (check "fjp2: negative controls: drainTasksTo (j2g's support function, a translated parameter type) and ClassLoader's
+      defineClass with a ProtectionDomain (a class only the program translates) are not in jrt's own tables"
+           (and (not (has? "ForkJoinPool" "drainTasksTo" "0x4")) (not (str/includes? (table "ClassLoader") "ProtectionDomain"))))
+    (check "fjp2: CountedCompleter is a class-super beside RecursiveAction and RecursiveTask"
+           (every? listed ["java/util/concurrent/CountedCompleter" "java/util/concurrent/RecursiveAction"
+                           "java/util/concurrent/RecursiveTask"]))))
+
 ;; java-last-1130 (LdapLoginModule/CheckConfigs, t07869): (1) JAAS's abstract Configuration is a class-super, so that an
 ;; interpreted subclass's implicit super() finds its protected constructor (the interpreter's "No accessible constructor of
 ;; javax.security.auth.login.Configuration"); (2) VersionHelper's variant's platformFactory makes the platform's own JNDI
@@ -4094,6 +4130,7 @@
   (test-hw-abstract)
   (test-fjp-twins)
   (test-fjp-super)
+  (test-fjp2-1211)
   (test-java-last-1130)
   (test-shared-secrets-q437)
   (test-ffm-1127)

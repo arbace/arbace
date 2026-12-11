@@ -1,0 +1,1703 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/SunPKCS11.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(com.sun.crypto.provider ChaCha20Poly1305Parameters DHParameters)
+        '(java.io File
+                  IOException
+                  InvalidObjectException
+                  NotSerializableException
+                  ObjectInputStream
+                  ObjectStreamException
+                  Serializable)
+        '(java.security AuthProvider
+                        InvalidAlgorithmParameterException
+                        InvalidParameterException
+                        Key
+                        NoSuchAlgorithmException
+                        Provider
+                        Provider$Service
+                        ProviderException
+                        Security)
+        '(java.security.interfaces DSAPrivateKey
+                                   DSAPublicKey
+                                   ECPrivateKey
+                                   ECPublicKey
+                                   RSAPrivateKey
+                                   RSAPublicKey)
+        '(java.text MessageFormat)
+        '(java.util ArrayList Arrays HashMap HashSet List Map Map$Entry Set)
+        '(java.util.function Function Supplier)
+        '(java.util.stream Collectors)
+        '(javax.crypto KDFParameters)
+        '(javax.crypto.interfaces DHPrivateKey DHPublicKey)
+        '(javax.security.auth Subject)
+        '(javax.security.auth.callback Callback CallbackHandler PasswordCallback)
+        '(javax.security.auth.login FailedLoginException LoginException)
+        '(jdk.internal.misc InnocuousThread)
+        '(sun.security.pkcs11.wrapper CK_C_INITIALIZE_ARGS
+                                      CK_SLOT_INFO
+                                      Constants
+                                      Functions
+                                      PKCS11
+                                      PKCS11Constants
+                                      PKCS11Exception
+                                      PKCS11Exception$RV)
+        '(sun.security.rsa PSSParameters)
+        '(sun.security.util Debug
+                            ECParameters
+                            GCMParameters
+                            ResourcesMgr
+                            SecurityConstants
+                            SecurityProviderConstants))
+
+(defclass ^:public ^:final SunPKCS11
+  :extends AuthProvider
+
+  (field ^:private ^:static ^:final ^long serialVersionUID -1354835039035306505)
+
+  (field ^:static ^:final ^Debug debug (Debug/getInstance "sunpkcs11"))
+
+  (field ^:final ^PKCS11 p11)
+
+  (field ^:final ^Config config)
+
+  (field ^:final ^long slotID)
+
+  (field ^:private ^CallbackHandler pHandler)
+
+  (field ^:private ^:final LOCK_HANDLER (Object.))
+
+  (field ^:final ^boolean removable)
+
+  (field ^:final ^Secmod$Module nssModule)
+
+  (field ^:final ^boolean nssUseSecmodTrust)
+
+  (field ^:private ^:volatile ^Token token)
+
+  (field ^:private ^TokenPoller poller)
+
+  (field ^:static ^NativeResourceCleaner cleaner)
+
+  (method getToken ^Token [this] token)
+
+  (constructor ^:public [this]
+    (super. "SunPKCS11" SecurityConstants/PROVIDER_VER "Unconfigured and unusable PKCS11 provider")
+    (set! p11 nil)
+    (set! config nil)
+    (set! slotID 0)
+    (set! pHandler nil)
+    (set! removable false)
+    (set! nssModule nil)
+    (set! nssUseSecmodTrust false)
+    (set! token nil)
+    (set! poller nil))
+
+  (method ^:public configure :throws [InvalidParameterException] ^Provider [this ^String configArg]
+    (let [^:final newConfigName (cast String (SunPKCS11/checkNull configArg))]
+      (try
+        (SunPKCS11. (Config. newConfigName))
+        (catch IOException ioe
+          (throw (InvalidParameterException. "Error configuring SunPKCS11 provider" ioe))))))
+
+  (method ^:public isConfigured ^boolean [this] (some? config))
+
+  (method ^:private ^:static checkNull :type-params [T] ^T [^T obj]
+    (when (nil? obj) (throw (NullPointerException.)))
+    obj)
+
+  (constructor [this ^Config c]
+    (super. (java-str "SunPKCS11-" (.getName c)) SecurityConstants/PROVIDER_VER (.getDescription c))
+    (set! (.-config this) c)
+    (when (some? debug) (.println debug (java-str "SunPKCS11 loading " (.getFileName config))))
+    (let [^:mutable library (.getLibrary config)
+          ^:mutable functionList (.getFunctionList config)
+          ^:mutable ^long slotID (.getSlotID config)
+          ^:mutable slotListIndex (.getSlotListIndex config)
+          useSecmod (.getNssUseSecmod config)
+          ^:mutable nssUseSecmodTrust (.getNssUseSecmodTrust config)
+          ^:mutable ^Secmod$Module nssModule nil]
+      (when useSecmod
+        (let [secmod (Secmod/getInstance)
+              nssDbMode (.getNssDbMode config)]
+          (try
+            (let [nssLibraryDirectory (.getNssLibraryDirectory config)
+                  nssSecmodDirectory (.getNssSecmodDirectory config)
+                  nssOptimizeSpace (.getNssOptimizeSpace config)]
+              (if (.isInitialized secmod)
+                  (do
+                    (when (some? nssSecmodDirectory)
+                      (let [s (.getConfigDir secmod)]
+                        (when (and (some? s) (not (.equals s nssSecmodDirectory)))
+                          (throw (ProviderException.
+                                   (java-str "Secmod directory "
+                                             nssSecmodDirectory
+                                             " invalid, NSS already initialized with "
+                                             s))))))
+                    (when (some? nssLibraryDirectory)
+                      (let [s (.getLibDir secmod)]
+                        (when (and (some? s) (not (.equals s nssLibraryDirectory)))
+                          (throw (ProviderException.
+                                   (java-str "NSS library directory "
+                                             nssLibraryDirectory
+                                             " invalid, NSS already initialized with "
+                                             s)))))))
+                  (do
+                    (cond
+                      (not (identical? nssDbMode Secmod$DbMode/NO_DB))
+                        (when (nil? nssSecmodDirectory)
+                          (throw (ProviderException.
+                                   "Secmod not initialized and nssSecmodDirectory not specified")))
+                      (some? nssSecmodDirectory)
+                        (throw (ProviderException.
+                                 "nssSecmodDirectory must not be specified in noDb mode")))
+                    (.initialize secmod
+                                 nssDbMode
+                                 nssSecmodDirectory
+                                 nssLibraryDirectory
+                                 nssOptimizeSpace))))
+            (catch IOException e (throw (ProviderException. "Could not initialize NSS" e))))
+          (let [^{:tag (List Secmod$Module)} modules (.getModules secmod)]
+            (when (.getShowInfo config) (.println System/out (java-str "NSS modules: " modules)))
+            (let [^:mutable moduleName (.getNssModule config)]
+              (when (nil? moduleName)
+                (set! nssModule (.getModule secmod Secmod$ModuleType/FIPS))
+                (if (some? nssModule)
+                    (set! moduleName "fips")
+                    (set! moduleName
+                          (if (identical? nssDbMode Secmod$DbMode/NO_DB) "crypto" "keystore"))))
+              (cond
+                (.equals moduleName "fips")
+                  (do
+                    (set! nssModule (.getModule secmod Secmod$ModuleType/FIPS))
+                    (set! nssUseSecmodTrust true)
+                    (set! functionList "FC_GetFunctionList"))
+                (.equals moduleName "keystore")
+                  (do
+                    (set! nssModule (.getModule secmod Secmod$ModuleType/KEYSTORE))
+                    (set! nssUseSecmodTrust true))
+                (.equals moduleName "crypto")
+                  (set! nssModule (.getModule secmod Secmod$ModuleType/CRYPTO))
+                (.equals moduleName "trustanchors")
+                  (do
+                    (set! nssModule (.getModule secmod Secmod$ModuleType/TRUSTANCHOR))
+                    (set! nssUseSecmodTrust true))
+                (.startsWith moduleName "external-")
+                  (let [^:mutable ^int moduleIndex 0]
+                    (try
+                      (set! moduleIndex
+                            (Integer/parseInt (.substring moduleName (.length "external-"))))
+                      (catch NumberFormatException e (set! moduleIndex -1)))
+                    (when (< moduleIndex 1)
+                      (throw (ProviderException. (java-str "Invalid external module: " moduleName))))
+                    (let [^:mutable ^int k 0]
+                      (for-each [^Secmod$Module module modules]
+                        (when (identical? (.getType module) Secmod$ModuleType/EXTERNAL)
+                          (when (== (set! k (unchecked-inc-int k)) moduleIndex)
+                            (set! nssModule module)
+                            (break))))
+                      (when (nil? nssModule)
+                        (throw (ProviderException.
+                                 (java-str "Invalid module "
+                                           moduleName
+                                           ": only "
+                                           k
+                                           " external NSS modules available"))))))
+                :else (throw (ProviderException. (java-str "Unknown NSS module: " moduleName))))
+              (when (nil? nssModule)
+                (throw (ProviderException. (java-str "NSS module not available: " moduleName))))
+              (when (.hasInitializedProvider nssModule)
+                (throw (ProviderException. "Secmod module already configured")))
+              (set! library (.-libraryName nssModule))
+              (set! slotListIndex (.-slot nssModule))))))
+      (set! (.-nssUseSecmodTrust this) nssUseSecmodTrust)
+      (set! (.-nssModule this) nssModule)
+      (let [libraryFile (File. library)]
+        (when-not (.equals (.getName libraryFile) library)
+          (when-not (.isFile (File. library))
+            (let [msg (java-str "Library " library " does not exist")]
+              (if (== (.getHandleStartupErrors config) Config/ERR_HALT)
+                  (throw (ProviderException. msg))
+                  (throw (UnsupportedOperationException. msg))))))
+        (try
+          (when (some? debug) (.println debug (java-str "Initializing PKCS#11 library " library)))
+          (let [^:mutable initArgs (CK_C_INITIALIZE_ARGS.)
+                nssArgs (.getNssArgs config)]
+            (when (some? nssArgs) (set! (.-pReserved initArgs) nssArgs))
+            (set! (.-flags initArgs) PKCS11Constants/CKF_OS_LOCKING_OK)
+            (let [^:mutable ^PKCS11 tmpPKCS11 nil]
+              (try
+                (set!
+                  tmpPKCS11
+                  (PKCS11/getInstance library functionList initArgs (.getOmitInitialize config)))
+                (catch PKCS11Exception e
+                  (when (some? debug)
+                    (.println debug (java-str "Multi-threaded initialization failed: " e)))
+                  (when-not (.getAllowSingleThreadedModules config) (throw e))
+                  (if (nil? nssArgs) (set! initArgs nil) (set! (.-flags initArgs) 0))
+                  (set! tmpPKCS11
+                        (PKCS11/getInstance library
+                                            functionList
+                                            initArgs
+                                            (.getOmitInitialize config)))))
+              (set! p11 tmpPKCS11)
+              (when (< (.-major (.getVersion p11)) 2)
+                (throw (ProviderException.
+                         (java-str "Only PKCS#11 v2.0 and later supported, library version is v"
+                                   (.getVersion p11)))))
+              (let [showInfo (.getShowInfo config)]
+                (when showInfo
+                  (let [p11Info (.C_GetInfo p11)]
+                    (.println System/out (java-str "Information for provider " (.getName this)))
+                    (.println System/out "Library info:")
+                    (.println System/out p11Info)))
+                (when (or (< slotID 0) showInfo)
+                  (let [slots (.C_GetSlotList p11 false)]
+                    (when showInfo
+                      (.println System/out (java-str "All slots: " (SunPKCS11/toString slots)))
+                      (.println System/out
+                                (java-str "Slots with tokens: "
+                                          (SunPKCS11/toString (.C_GetSlotList p11 true)))))
+                    (when (< slotID 0)
+                      (when (or (< slotListIndex 0) (>= slotListIndex (alength slots)))
+                        (throw (ProviderException.
+                                 (java-str "slotListIndex is "
+                                           slotListIndex
+                                           " but token only has "
+                                           (alength slots)
+                                           " slots"))))
+                      (set! slotID (aget slots slotListIndex)))))
+                (set! (.-slotID this) slotID)
+                (let [slotInfo (.C_GetSlotInfo p11 slotID)]
+                  (set! removable
+                        (not (== (bit-and (.-flags slotInfo) PKCS11Constants/CKF_REMOVABLE_DEVICE)
+                                 0)))
+                  (.initToken this slotInfo)
+                  (when (some? nssModule) (.setProvider nssModule this))))))
+          (catch Exception e
+            (if (== (.getHandleStartupErrors config) Config/ERR_IGNORE_ALL)
+                (throw (UnsupportedOperationException. "Initialization failed" e))
+                (throw (ProviderException. "Initialization failed" e))))))))
+
+  (method ^:private ^:static toString ^String [^long/1 longs]
+    (if (== (alength longs) 0)
+        "(none)"
+        (let [sb (StringBuilder.)]
+          (.append sb (aget longs 0))
+          (loop [^int i 1]
+            (when (< i (alength longs))
+              (.append sb ", ")
+              (.append sb (aget longs i))
+              (recur (unchecked-inc-int i))))
+          (.toString sb))))
+
+  (method ^:public equals ^boolean [this obj] (identical? this obj))
+
+  (method ^:public hashCode ^int [this] (System/identityHashCode this))
+
+  (defclass ^:private ^:static ^:final Descriptor
+    (field ^:final ^String type)
+
+    (field ^:final ^String algorithm)
+
+    (field ^:final ^String className)
+
+    (field ^:final ^{:tag (List String)} aliases)
+
+    (field ^:final ^int/1 mechanisms)
+
+    (field ^:final ^int/1 requiredMechs)
+
+    (constructor ^:private [this ^String type ^String algorithm ^String className
+                            ^{:tag (List String)} aliases ^int/1 mechanisms]
+      (this. type algorithm className aliases mechanisms nil))
+
+    (constructor ^:private [this ^String type ^String algorithm ^String className
+                            ^{:tag (List String)} aliases ^int/1 mechanisms ^int/1 requiredMechs]
+      (set! (.-type this) type)
+      (set! (.-algorithm this) algorithm)
+      (set! (.-className this) className)
+      (set! (.-aliases this) aliases)
+      (set! (.-mechanisms this) mechanisms)
+      (set! (.-requiredMechs this) requiredMechs))
+
+    (method ^:private service ^P11Service [this ^Token token ^int mechanism]
+      (P11Service. token type algorithm className aliases mechanism))
+
+    (method ^:public toString ^String [this] (java-str type "." algorithm)))
+
+  (field ^:private ^:static ^:final ^{:tag (Map Integer (List Descriptor))} descriptors
+    (^{:type-args [Integer (List Descriptor)]} HashMap.))
+
+  (method ^:private ^:static m ^int/1 [^long m1]
+    (new int/1 [(unchecked-int m1)]))
+
+  (method ^:private ^:static m ^int/1 [^long m1 ^long m2]
+    (new int/1 [(unchecked-int m1) (unchecked-int m2)]))
+
+  (method ^:private ^:static m ^int/1 [^long m1 ^long m2 ^long m3]
+    (new int/1 [(unchecked-int m1) (unchecked-int m2) (unchecked-int m3)]))
+
+  (method ^:private ^:static m ^int/1 [^long m1 ^long m2 ^long m3 ^long m4]
+    (new int/1 [(unchecked-int m1) (unchecked-int m2) (unchecked-int m3) (unchecked-int m4)]))
+
+  (method ^:private ^:static d ^void [^String type ^String algorithm ^String className ^int/1 m]
+    (SunPKCS11/register (Descriptor. type algorithm className nil m)))
+
+  (method ^:private ^:static d ^void [^String type ^String algorithm ^String className
+                                      ^{:tag (List String)} aliases ^int/1 m]
+    (SunPKCS11/register (Descriptor. type algorithm className aliases m)))
+
+  (method ^:private ^:static d ^void [^String type ^String algorithm ^String className ^int/1 m
+                                      ^int/1 requiredMechs]
+    (SunPKCS11/register (Descriptor. type algorithm className nil m requiredMechs)))
+
+  (method ^:private ^:static dA ^void [^String type ^String algorithm ^String className ^int/1 m]
+    (SunPKCS11/register
+      (Descriptor. type algorithm className (SecurityProviderConstants/getAliases algorithm) m)))
+
+  (method ^:private ^:static dA ^void [^String type ^String algorithm ^String className ^int/1 m
+                                       ^int/1 requiredMechs]
+    (SunPKCS11/register
+      (Descriptor. type
+                   algorithm
+                   className
+                   (SecurityProviderConstants/getAliases algorithm)
+                   m
+                   requiredMechs)))
+
+  (method ^:private ^:static register ^void [^Descriptor d]
+    (loop [^int i 0]
+      (when (< i (alength (.-mechanisms d)))
+        (let [m (aget (.-mechanisms d) i)
+              key (Integer/valueOf m)
+              ^{:tag (List Descriptor)} list (cast
+                                               List
+                                               (.computeIfAbsent
+                                                 descriptors
+                                                 key
+                                                 (lambda Function ^List [^Integer k]
+                                                   (^:diamond ArrayList.))))]
+          (.add list d)
+          (recur (unchecked-inc-int i))))))
+
+  (field ^:private ^:static ^:final ^String MD "MessageDigest")
+
+  (field ^:private ^:static ^:final ^String SIG "Signature")
+
+  (field ^:private ^:static ^:final ^String KPG "KeyPairGenerator")
+
+  (field ^:private ^:static ^:final ^String KG "KeyGenerator")
+
+  (field ^:private ^:static ^:final ^String AGP "AlgorithmParameters")
+
+  (field ^:private ^:static ^:final ^String KF "KeyFactory")
+
+  (field ^:private ^:static ^:final ^String SKF "SecretKeyFactory")
+
+  (field ^:private ^:static ^:final ^String CIP "Cipher")
+
+  (field ^:private ^:static ^:final ^String MAC "Mac")
+
+  (field ^:private ^:static ^:final ^String KA "KeyAgreement")
+
+  (field ^:private ^:static ^:final ^String KS "KeyStore")
+
+  (field ^:private ^:static ^:final ^String SR "SecureRandom")
+
+  (field ^:private ^:static ^:final ^String KDF "KDF")
+
+  (static-initializer
+    (let [P11Digest "sun.security.pkcs11.P11Digest"
+          P11Mac "sun.security.pkcs11.P11Mac"
+          P11KeyPairGenerator "sun.security.pkcs11.P11KeyPairGenerator"
+          P11KeyGenerator "sun.security.pkcs11.P11KeyGenerator"
+          P11RSAKeyFactory "sun.security.pkcs11.P11RSAKeyFactory"
+          P11DSAKeyFactory "sun.security.pkcs11.P11DSAKeyFactory"
+          P11DHKeyFactory "sun.security.pkcs11.P11DHKeyFactory"
+          P11ECKeyFactory "sun.security.pkcs11.P11ECKeyFactory"
+          P11KeyAgreement "sun.security.pkcs11.P11KeyAgreement"
+          P11SecretKeyFactory "sun.security.pkcs11.P11SecretKeyFactory"
+          P11Cipher "sun.security.pkcs11.P11Cipher"
+          P11KeyWrapCipher "sun.security.pkcs11.P11KeyWrapCipher"
+          P11RSACipher "sun.security.pkcs11.P11RSACipher"
+          P11AEADCipher "sun.security.pkcs11.P11AEADCipher"
+          P11PBECipher "sun.security.pkcs11.P11PBECipher"
+          P11Signature "sun.security.pkcs11.P11Signature"
+          P11PSSSignature "sun.security.pkcs11.P11PSSSignature"
+          P11HKDF "sun.security.pkcs11.P11HKDF"]
+      (SunPKCS11/d MD "MD2" P11Digest (SunPKCS11/m PKCS11Constants/CKM_MD2))
+      (SunPKCS11/d MD "MD5" P11Digest (SunPKCS11/m PKCS11Constants/CKM_MD5))
+      (SunPKCS11/dA MD "SHA-1" P11Digest (SunPKCS11/m PKCS11Constants/CKM_SHA_1))
+      (SunPKCS11/dA MD "SHA-224" P11Digest (SunPKCS11/m PKCS11Constants/CKM_SHA224))
+      (SunPKCS11/dA MD "SHA-256" P11Digest (SunPKCS11/m PKCS11Constants/CKM_SHA256))
+      (SunPKCS11/dA MD "SHA-384" P11Digest (SunPKCS11/m PKCS11Constants/CKM_SHA384))
+      (SunPKCS11/dA MD "SHA-512" P11Digest (SunPKCS11/m PKCS11Constants/CKM_SHA512))
+      (SunPKCS11/dA MD "SHA-512/224" P11Digest (SunPKCS11/m PKCS11Constants/CKM_SHA512_224))
+      (SunPKCS11/dA MD "SHA-512/256" P11Digest (SunPKCS11/m PKCS11Constants/CKM_SHA512_256))
+      (SunPKCS11/dA MD "SHA3-224" P11Digest (SunPKCS11/m PKCS11Constants/CKM_SHA3_224))
+      (SunPKCS11/dA MD "SHA3-256" P11Digest (SunPKCS11/m PKCS11Constants/CKM_SHA3_256))
+      (SunPKCS11/dA MD "SHA3-384" P11Digest (SunPKCS11/m PKCS11Constants/CKM_SHA3_384))
+      (SunPKCS11/dA MD "SHA3-512" P11Digest (SunPKCS11/m PKCS11Constants/CKM_SHA3_512))
+      (SunPKCS11/d MAC "HmacMD5" P11Mac (SunPKCS11/m PKCS11Constants/CKM_MD5_HMAC))
+      (SunPKCS11/dA MAC "HmacSHA1" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SHA_1_HMAC))
+      (SunPKCS11/dA MAC "HmacSHA224" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SHA224_HMAC))
+      (SunPKCS11/dA MAC "HmacSHA256" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SHA256_HMAC))
+      (SunPKCS11/dA MAC "HmacSHA384" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SHA384_HMAC))
+      (SunPKCS11/dA MAC "HmacSHA512" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SHA512_HMAC))
+      (SunPKCS11/dA MAC "HmacSHA512/224" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SHA512_224_HMAC))
+      (SunPKCS11/dA MAC "HmacSHA512/256" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SHA512_256_HMAC))
+      (SunPKCS11/dA MAC "HmacSHA3-224" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SHA3_224_HMAC))
+      (SunPKCS11/dA MAC "HmacSHA3-256" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SHA3_256_HMAC))
+      (SunPKCS11/dA MAC "HmacSHA3-384" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SHA3_384_HMAC))
+      (SunPKCS11/dA MAC "HmacSHA3-512" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SHA3_512_HMAC))
+      (SunPKCS11/d MAC "SslMacMD5" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SSL3_MD5_MAC))
+      (SunPKCS11/d MAC "SslMacSHA1" P11Mac (SunPKCS11/m PKCS11Constants/CKM_SSL3_SHA1_MAC))
+      (SunPKCS11/d MAC
+                   "HmacPBESHA1"
+                   P11Mac
+                   (SunPKCS11/m PKCS11Constants/CKM_SHA_1_HMAC)
+                   (SunPKCS11/m PKCS11Constants/CKM_PBA_SHA1_WITH_SHA1_HMAC))
+      (SunPKCS11/d MAC
+                   "HmacPBESHA224"
+                   P11Mac
+                   (SunPKCS11/m PKCS11Constants/CKM_SHA224_HMAC)
+                   (SunPKCS11/m PKCS11Constants/CKM_NSS_PKCS12_PBE_SHA224_HMAC_KEY_GEN))
+      (SunPKCS11/d MAC
+                   "HmacPBESHA256"
+                   P11Mac
+                   (SunPKCS11/m PKCS11Constants/CKM_SHA256_HMAC)
+                   (SunPKCS11/m PKCS11Constants/CKM_NSS_PKCS12_PBE_SHA256_HMAC_KEY_GEN))
+      (SunPKCS11/d MAC
+                   "HmacPBESHA384"
+                   P11Mac
+                   (SunPKCS11/m PKCS11Constants/CKM_SHA384_HMAC)
+                   (SunPKCS11/m PKCS11Constants/CKM_NSS_PKCS12_PBE_SHA384_HMAC_KEY_GEN))
+      (SunPKCS11/d MAC
+                   "HmacPBESHA512"
+                   P11Mac
+                   (SunPKCS11/m PKCS11Constants/CKM_SHA512_HMAC)
+                   (SunPKCS11/m PKCS11Constants/CKM_NSS_PKCS12_PBE_SHA512_HMAC_KEY_GEN))
+      (SunPKCS11/d KPG
+                   "RSA"
+                   P11KeyPairGenerator
+                   (SecurityProviderConstants/getAliases "PKCS1")
+                   (SunPKCS11/m PKCS11Constants/CKM_RSA_PKCS_KEY_PAIR_GEN))
+      (let [^{:tag (List String)} dhAlias (List/of "DiffieHellman")]
+        (SunPKCS11/dA KPG
+                      "DSA"
+                      P11KeyPairGenerator
+                      (SunPKCS11/m PKCS11Constants/CKM_DSA_KEY_PAIR_GEN))
+        (SunPKCS11/d KPG
+                     "DH"
+                     P11KeyPairGenerator
+                     dhAlias
+                     (SunPKCS11/m PKCS11Constants/CKM_DH_PKCS_KEY_PAIR_GEN))
+        (SunPKCS11/d KPG "EC" P11KeyPairGenerator (SunPKCS11/m PKCS11Constants/CKM_EC_KEY_PAIR_GEN))
+        (SunPKCS11/dA KG "ARCFOUR" P11KeyGenerator (SunPKCS11/m PKCS11Constants/CKM_RC4_KEY_GEN))
+        (SunPKCS11/d KG "DES" P11KeyGenerator (SunPKCS11/m PKCS11Constants/CKM_DES_KEY_GEN))
+        (SunPKCS11/d
+          KG
+          "DESede"
+          P11KeyGenerator
+          (SunPKCS11/m PKCS11Constants/CKM_DES3_KEY_GEN PKCS11Constants/CKM_DES2_KEY_GEN))
+        (SunPKCS11/d KG "AES" P11KeyGenerator (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_GEN))
+        (SunPKCS11/d KG
+                     "Blowfish"
+                     P11KeyGenerator
+                     (SunPKCS11/m PKCS11Constants/CKM_BLOWFISH_KEY_GEN))
+        (SunPKCS11/d KG
+                     "ChaCha20"
+                     P11KeyGenerator
+                     (SunPKCS11/m PKCS11Constants/CKM_CHACHA20_KEY_GEN))
+        (SunPKCS11/d KG
+                     "HmacMD5"
+                     P11KeyGenerator
+                     (SunPKCS11/m PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/dA KG
+                      "HmacSHA1"
+                      P11KeyGenerator
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA_1_KEY_GEN
+                                   PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/dA KG
+                      "HmacSHA224"
+                      P11KeyGenerator
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA224_KEY_GEN
+                                   PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/dA KG
+                      "HmacSHA256"
+                      P11KeyGenerator
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA256_KEY_GEN
+                                   PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/dA KG
+                      "HmacSHA384"
+                      P11KeyGenerator
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA384_KEY_GEN
+                                   PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/dA KG
+                      "HmacSHA512"
+                      P11KeyGenerator
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA512_KEY_GEN
+                                   PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/dA KG
+                      "HmacSHA512/224"
+                      P11KeyGenerator
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA512_224_KEY_GEN
+                                   PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/dA KG
+                      "HmacSHA512/256"
+                      P11KeyGenerator
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA512_256_KEY_GEN
+                                   PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/dA KG
+                      "HmacSHA3-224"
+                      P11KeyGenerator
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA3_224_KEY_GEN
+                                   PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/dA KG
+                      "HmacSHA3-256"
+                      P11KeyGenerator
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA3_256_KEY_GEN
+                                   PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/dA KG
+                      "HmacSHA3-384"
+                      P11KeyGenerator
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA3_384_KEY_GEN
+                                   PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/dA KG
+                      "HmacSHA3-512"
+                      P11KeyGenerator
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA3_512_KEY_GEN
+                                   PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/d KF
+                     "RSA"
+                     P11RSAKeyFactory
+                     (SecurityProviderConstants/getAliases "PKCS1")
+                     (SunPKCS11/m PKCS11Constants/CKM_RSA_PKCS_KEY_PAIR_GEN
+                                  PKCS11Constants/CKM_RSA_PKCS
+                                  PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/dA KF
+                      "DSA"
+                      P11DSAKeyFactory
+                      (SunPKCS11/m PKCS11Constants/CKM_DSA_KEY_PAIR_GEN
+                                   PKCS11Constants/CKM_DSA
+                                   PKCS11Constants/CKM_DSA_SHA1))
+        (SunPKCS11/d KF
+                     "DH"
+                     P11DHKeyFactory
+                     dhAlias
+                     (SunPKCS11/m PKCS11Constants/CKM_DH_PKCS_KEY_PAIR_GEN
+                                  PKCS11Constants/CKM_DH_PKCS_DERIVE))
+        (SunPKCS11/d KF
+                     "EC"
+                     P11ECKeyFactory
+                     (SunPKCS11/m PKCS11Constants/CKM_EC_KEY_PAIR_GEN
+                                  PKCS11Constants/CKM_ECDH1_DERIVE
+                                  PKCS11Constants/CKM_ECDSA
+                                  PKCS11Constants/CKM_ECDSA_SHA1))
+        (SunPKCS11/dA AGP
+                      "EC"
+                      "sun.security.util.ECParameters"
+                      (SunPKCS11/m PKCS11Constants/CKM_EC_KEY_PAIR_GEN
+                                   PKCS11Constants/CKM_ECDH1_DERIVE
+                                   PKCS11Constants/CKM_ECDSA
+                                   PKCS11Constants/CKM_ECDSA_SHA1))
+        (SunPKCS11/d AGP
+                     "GCM"
+                     "sun.security.util.GCMParameters"
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_GCM))
+        (SunPKCS11/dA AGP
+                      "ChaCha20-Poly1305"
+                      "com.sun.crypto.provider.ChaCha20Poly1305Parameters"
+                      (SunPKCS11/m PKCS11Constants/CKM_CHACHA20_POLY1305))
+        (SunPKCS11/dA AGP
+                      "RSASSA-PSS"
+                      "sun.security.rsa.PSSParameters"
+                      (SunPKCS11/m PKCS11Constants/CKM_RSA_PKCS_PSS))
+        (SunPKCS11/dA AGP
+                      "DiffieHellman"
+                      "com.sun.crypto.provider.DHParameters"
+                      (SunPKCS11/m PKCS11Constants/CKM_DH_PKCS_DERIVE))
+        (SunPKCS11/d KA
+                     "DH"
+                     P11KeyAgreement
+                     dhAlias
+                     (SunPKCS11/m PKCS11Constants/CKM_DH_PKCS_DERIVE))
+        (SunPKCS11/d KA
+                     "ECDH"
+                     "sun.security.pkcs11.P11ECDHKeyAgreement"
+                     (SunPKCS11/m PKCS11Constants/CKM_ECDH1_DERIVE))
+        (SunPKCS11/dA SKF "ARCFOUR" P11SecretKeyFactory (SunPKCS11/m PKCS11Constants/CKM_RC4))
+        (SunPKCS11/d SKF "DES" P11SecretKeyFactory (SunPKCS11/m PKCS11Constants/CKM_DES_CBC))
+        (SunPKCS11/d SKF "DESede" P11SecretKeyFactory (SunPKCS11/m PKCS11Constants/CKM_DES3_CBC))
+        (SunPKCS11/dA SKF "AES" P11SecretKeyFactory (SunPKCS11/m PKCS11Constants/CKM_AES_CBC))
+        (SunPKCS11/d SKF
+                     "Blowfish"
+                     P11SecretKeyFactory
+                     (SunPKCS11/m PKCS11Constants/CKM_BLOWFISH_CBC))
+        (SunPKCS11/d SKF
+                     "ChaCha20"
+                     P11SecretKeyFactory
+                     (SunPKCS11/m PKCS11Constants/CKM_CHACHA20_POLY1305))
+        (SunPKCS11/d SKF
+                     "Generic"
+                     P11SecretKeyFactory
+                     (SunPKCS11/m PKCS11Constants/CKM_GENERIC_SECRET_KEY_GEN))
+        (SunPKCS11/dA SKF
+                      "PBKDF2WithHmacSHA1"
+                      P11SecretKeyFactory
+                      (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2)
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA_1_HMAC))
+        (SunPKCS11/d SKF
+                     "PBKDF2WithHmacSHA224"
+                     P11SecretKeyFactory
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2)
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA224_HMAC))
+        (SunPKCS11/d SKF
+                     "PBKDF2WithHmacSHA256"
+                     P11SecretKeyFactory
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2)
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA256_HMAC))
+        (SunPKCS11/d SKF
+                     "PBKDF2WithHmacSHA384"
+                     P11SecretKeyFactory
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2)
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA384_HMAC))
+        (SunPKCS11/d SKF
+                     "PBKDF2WithHmacSHA512"
+                     P11SecretKeyFactory
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2)
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA512_HMAC))
+        (SunPKCS11/dA CIP "ARCFOUR" P11Cipher (SunPKCS11/m PKCS11Constants/CKM_RC4))
+        (SunPKCS11/d CIP "DES/CBC/NoPadding" P11Cipher (SunPKCS11/m PKCS11Constants/CKM_DES_CBC))
+        (SunPKCS11/d CIP
+                     "DES/CBC/PKCS5Padding"
+                     P11Cipher
+                     (SunPKCS11/m PKCS11Constants/CKM_DES_CBC_PAD PKCS11Constants/CKM_DES_CBC))
+        (SunPKCS11/d CIP "DES/ECB/NoPadding" P11Cipher (SunPKCS11/m PKCS11Constants/CKM_DES_ECB))
+        (SunPKCS11/d CIP
+                     "DES/ECB/PKCS5Padding"
+                     P11Cipher
+                     (List/of "DES")
+                     (SunPKCS11/m PKCS11Constants/CKM_DES_ECB))
+        (SunPKCS11/d CIP
+                     "DESede/CBC/NoPadding"
+                     P11Cipher
+                     (SunPKCS11/m PKCS11Constants/CKM_DES3_CBC))
+        (SunPKCS11/d CIP
+                     "DESede/CBC/PKCS5Padding"
+                     P11Cipher
+                     (SunPKCS11/m PKCS11Constants/CKM_DES3_CBC_PAD PKCS11Constants/CKM_DES3_CBC))
+        (SunPKCS11/d CIP
+                     "DESede/ECB/NoPadding"
+                     P11Cipher
+                     (SunPKCS11/m PKCS11Constants/CKM_DES3_ECB))
+        (SunPKCS11/d CIP
+                     "DESede/ECB/PKCS5Padding"
+                     P11Cipher
+                     (List/of "DESede")
+                     (SunPKCS11/m PKCS11Constants/CKM_DES3_ECB))
+        (SunPKCS11/d CIP "AES/CBC/NoPadding" P11Cipher (SunPKCS11/m PKCS11Constants/CKM_AES_CBC))
+        (SunPKCS11/dA CIP
+                      "AES_128/CBC/NoPadding"
+                      P11Cipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_CBC))
+        (SunPKCS11/dA CIP
+                      "AES_192/CBC/NoPadding"
+                      P11Cipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_CBC))
+        (SunPKCS11/dA CIP
+                      "AES_256/CBC/NoPadding"
+                      P11Cipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_CBC))
+        (SunPKCS11/d CIP
+                     "AES/CBC/PKCS5Padding"
+                     P11Cipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CBC_PAD PKCS11Constants/CKM_AES_CBC))
+        (SunPKCS11/d CIP "AES/ECB/NoPadding" P11Cipher (SunPKCS11/m PKCS11Constants/CKM_AES_ECB))
+        (SunPKCS11/dA CIP
+                      "AES_128/ECB/NoPadding"
+                      P11Cipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_ECB))
+        (SunPKCS11/dA CIP
+                      "AES_192/ECB/NoPadding"
+                      P11Cipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_ECB))
+        (SunPKCS11/dA CIP
+                      "AES_256/ECB/NoPadding"
+                      P11Cipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_ECB))
+        (SunPKCS11/d CIP
+                     "AES/ECB/PKCS5Padding"
+                     P11Cipher
+                     (List/of "AES")
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_ECB))
+        (SunPKCS11/d CIP "AES/CTR/NoPadding" P11Cipher (SunPKCS11/m PKCS11Constants/CKM_AES_CTR))
+        (SunPKCS11/dA CIP
+                      "AES/KW/NoPadding"
+                      P11KeyWrapCipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_WRAP))
+        (SunPKCS11/dA CIP
+                      "AES_128/KW/NoPadding"
+                      P11KeyWrapCipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_WRAP))
+        (SunPKCS11/dA CIP
+                      "AES_192/KW/NoPadding"
+                      P11KeyWrapCipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_WRAP))
+        (SunPKCS11/dA CIP
+                      "AES_256/KW/NoPadding"
+                      P11KeyWrapCipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_WRAP))
+        (SunPKCS11/d CIP
+                     "AES/KW/PKCS5Padding"
+                     P11KeyWrapCipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_WRAP_PAD))
+        (SunPKCS11/d CIP
+                     "AES_128/KW/PKCS5Padding"
+                     P11KeyWrapCipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_WRAP_PAD))
+        (SunPKCS11/d CIP
+                     "AES_192/KW/PKCS5Padding"
+                     P11KeyWrapCipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_WRAP_PAD))
+        (SunPKCS11/d CIP
+                     "AES_256/KW/PKCS5Padding"
+                     P11KeyWrapCipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_WRAP_PAD))
+        (SunPKCS11/dA CIP
+                      "AES/KWP/NoPadding"
+                      P11KeyWrapCipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_WRAP_KWP))
+        (SunPKCS11/dA CIP
+                      "AES_128/KWP/NoPadding"
+                      P11KeyWrapCipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_WRAP_KWP))
+        (SunPKCS11/dA CIP
+                      "AES_192/KWP/NoPadding"
+                      P11KeyWrapCipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_WRAP_KWP))
+        (SunPKCS11/dA CIP
+                      "AES_256/KWP/NoPadding"
+                      P11KeyWrapCipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_KEY_WRAP_KWP))
+        (SunPKCS11/d CIP "AES/CTS/NoPadding" P11Cipher (SunPKCS11/m PKCS11Constants/CKM_AES_CTS))
+        (SunPKCS11/d CIP
+                     "AES_128/CTS/NoPadding"
+                     P11Cipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CTS))
+        (SunPKCS11/d CIP
+                     "AES_192/CTS/NoPadding"
+                     P11Cipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CTS))
+        (SunPKCS11/d CIP
+                     "AES_256/CTS/NoPadding"
+                     P11Cipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CTS))
+        (SunPKCS11/d CIP
+                     "AES/GCM/NoPadding"
+                     P11AEADCipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_GCM))
+        (SunPKCS11/dA CIP
+                      "AES_128/GCM/NoPadding"
+                      P11AEADCipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_GCM))
+        (SunPKCS11/dA CIP
+                      "AES_192/GCM/NoPadding"
+                      P11AEADCipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_GCM))
+        (SunPKCS11/dA CIP
+                      "AES_256/GCM/NoPadding"
+                      P11AEADCipher
+                      (SunPKCS11/m PKCS11Constants/CKM_AES_GCM))
+        (SunPKCS11/d CIP
+                     "Blowfish/CBC/NoPadding"
+                     P11Cipher
+                     (SunPKCS11/m PKCS11Constants/CKM_BLOWFISH_CBC))
+        (SunPKCS11/d CIP
+                     "Blowfish/CBC/PKCS5Padding"
+                     P11Cipher
+                     (SunPKCS11/m PKCS11Constants/CKM_BLOWFISH_CBC))
+        (SunPKCS11/dA CIP
+                      "ChaCha20-Poly1305"
+                      P11AEADCipher
+                      (SunPKCS11/m PKCS11Constants/CKM_CHACHA20_POLY1305))
+        (SunPKCS11/d CIP
+                     "RSA/ECB/PKCS1Padding"
+                     P11RSACipher
+                     (List/of "RSA")
+                     (SunPKCS11/m PKCS11Constants/CKM_RSA_PKCS))
+        (SunPKCS11/d CIP
+                     "RSA/ECB/NoPadding"
+                     P11RSACipher
+                     (SunPKCS11/m PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/d CIP
+                     "PBEWithHmacSHA1AndAES_128"
+                     P11PBECipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CBC_PAD PKCS11Constants/CKM_AES_CBC)
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2 PKCS11Constants/CKM_SHA_1_HMAC))
+        (SunPKCS11/d CIP
+                     "PBEWithHmacSHA224AndAES_128"
+                     P11PBECipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CBC_PAD PKCS11Constants/CKM_AES_CBC)
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2 PKCS11Constants/CKM_SHA224_HMAC))
+        (SunPKCS11/d CIP
+                     "PBEWithHmacSHA256AndAES_128"
+                     P11PBECipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CBC_PAD PKCS11Constants/CKM_AES_CBC)
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2 PKCS11Constants/CKM_SHA256_HMAC))
+        (SunPKCS11/d CIP
+                     "PBEWithHmacSHA384AndAES_128"
+                     P11PBECipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CBC_PAD PKCS11Constants/CKM_AES_CBC)
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2 PKCS11Constants/CKM_SHA384_HMAC))
+        (SunPKCS11/d CIP
+                     "PBEWithHmacSHA512AndAES_128"
+                     P11PBECipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CBC_PAD PKCS11Constants/CKM_AES_CBC)
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2 PKCS11Constants/CKM_SHA512_HMAC))
+        (SunPKCS11/d CIP
+                     "PBEWithHmacSHA1AndAES_256"
+                     P11PBECipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CBC_PAD PKCS11Constants/CKM_AES_CBC)
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2 PKCS11Constants/CKM_SHA_1_HMAC))
+        (SunPKCS11/d CIP
+                     "PBEWithHmacSHA224AndAES_256"
+                     P11PBECipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CBC_PAD PKCS11Constants/CKM_AES_CBC)
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2 PKCS11Constants/CKM_SHA224_HMAC))
+        (SunPKCS11/d CIP
+                     "PBEWithHmacSHA256AndAES_256"
+                     P11PBECipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CBC_PAD PKCS11Constants/CKM_AES_CBC)
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2 PKCS11Constants/CKM_SHA256_HMAC))
+        (SunPKCS11/d CIP
+                     "PBEWithHmacSHA384AndAES_256"
+                     P11PBECipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CBC_PAD PKCS11Constants/CKM_AES_CBC)
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2 PKCS11Constants/CKM_SHA384_HMAC))
+        (SunPKCS11/d CIP
+                     "PBEWithHmacSHA512AndAES_256"
+                     P11PBECipher
+                     (SunPKCS11/m PKCS11Constants/CKM_AES_CBC_PAD PKCS11Constants/CKM_AES_CBC)
+                     (SunPKCS11/m PKCS11Constants/CKM_PKCS5_PBKD2 PKCS11Constants/CKM_SHA512_HMAC))
+        (SunPKCS11/d SIG
+                     "RawDSA"
+                     P11Signature
+                     (List/of "NONEwithDSA")
+                     (SunPKCS11/m PKCS11Constants/CKM_DSA))
+        (SunPKCS11/dA SIG
+                      "SHA1withDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA1 PKCS11Constants/CKM_DSA))
+        (SunPKCS11/dA SIG "SHA224withDSA" P11Signature (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA224))
+        (SunPKCS11/dA SIG "SHA256withDSA" P11Signature (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA256))
+        (SunPKCS11/dA SIG "SHA384withDSA" P11Signature (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA384))
+        (SunPKCS11/dA SIG "SHA512withDSA" P11Signature (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA512))
+        (SunPKCS11/dA SIG
+                      "SHA3-224withDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA3_224))
+        (SunPKCS11/dA SIG
+                      "SHA3-256withDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA3_256))
+        (SunPKCS11/dA SIG
+                      "SHA3-384withDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA3_384))
+        (SunPKCS11/dA SIG
+                      "SHA3-512withDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA3_512))
+        (SunPKCS11/d SIG
+                     "RawDSAinP1363Format"
+                     P11Signature
+                     (List/of "NONEwithDSAinP1363Format")
+                     (SunPKCS11/m PKCS11Constants/CKM_DSA))
+        (SunPKCS11/d SIG
+                     "DSAinP1363Format"
+                     P11Signature
+                     (List/of "SHA1withDSAinP1363Format")
+                     (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA1 PKCS11Constants/CKM_DSA))
+        (SunPKCS11/d SIG
+                     "SHA224withDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA224))
+        (SunPKCS11/d SIG
+                     "SHA256withDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA256))
+        (SunPKCS11/d SIG
+                     "SHA384withDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA384))
+        (SunPKCS11/d SIG
+                     "SHA512withDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA512))
+        (SunPKCS11/d SIG
+                     "SHA3-224withDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA3_224))
+        (SunPKCS11/d SIG
+                     "SHA3-256withDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA3_256))
+        (SunPKCS11/d SIG
+                     "SHA3-384withDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA3_384))
+        (SunPKCS11/d SIG
+                     "SHA3-512withDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_DSA_SHA3_512))
+        (SunPKCS11/d SIG "NONEwithECDSA" P11Signature (SunPKCS11/m PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/dA SIG
+                      "SHA1withECDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA1 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/dA SIG
+                      "SHA224withECDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA224 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/dA SIG
+                      "SHA256withECDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA256 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/dA SIG
+                      "SHA384withECDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA384 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/dA SIG
+                      "SHA512withECDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA512 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/dA SIG
+                      "SHA3-224withECDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA3_224 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/dA SIG
+                      "SHA3-256withECDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA3_256 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/dA SIG
+                      "SHA3-384withECDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA3_384 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/dA SIG
+                      "SHA3-512withECDSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA3_512 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/d SIG
+                     "NONEwithECDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/d SIG
+                     "SHA1withECDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA1 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/d SIG
+                     "SHA224withECDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA224 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/d SIG
+                     "SHA256withECDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA256 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/d SIG
+                     "SHA384withECDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA384 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/d SIG
+                     "SHA512withECDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA512 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/d SIG
+                     "SHA3-224withECDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA3_224 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/d SIG
+                     "SHA3-256withECDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA3_256 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/d SIG
+                     "SHA3-384withECDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA3_384 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/d SIG
+                     "SHA3-512withECDSAinP1363Format"
+                     P11Signature
+                     (SunPKCS11/m PKCS11Constants/CKM_ECDSA_SHA3_512 PKCS11Constants/CKM_ECDSA))
+        (SunPKCS11/d SIG
+                     "NONEwithRSA"
+                     "sun.security.pkcs11.RSACipherAdaptor"
+                     (SunPKCS11/m PKCS11Constants/CKM_RSA_PKCS))
+        (SunPKCS11/dA SIG
+                      "MD2withRSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_MD2_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/dA SIG
+                      "MD5withRSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_MD5_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/dA SIG
+                      "SHA1withRSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA1_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/dA SIG
+                      "SHA224withRSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA224_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/dA SIG
+                      "SHA256withRSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA256_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/dA SIG
+                      "SHA384withRSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA384_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/dA SIG
+                      "SHA512withRSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA512_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/dA SIG
+                      "SHA3-224withRSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA3_224_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/dA SIG
+                      "SHA3-256withRSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA3_256_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/dA SIG
+                      "SHA3-384withRSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA3_384_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/dA SIG
+                      "SHA3-512withRSA"
+                      P11Signature
+                      (SunPKCS11/m PKCS11Constants/CKM_SHA3_512_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_PKCS
+                                   PKCS11Constants/CKM_RSA_X_509))
+        (SunPKCS11/dA SIG
+                      "RSASSA-PSS"
+                      P11PSSSignature
+                      (SunPKCS11/m PKCS11Constants/CKM_RSA_PKCS_PSS))
+        (SunPKCS11/d SIG
+                     "SHA1withRSASSA-PSS"
+                     P11PSSSignature
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA1_RSA_PKCS_PSS))
+        (SunPKCS11/d SIG
+                     "SHA224withRSASSA-PSS"
+                     P11PSSSignature
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA224_RSA_PKCS_PSS))
+        (SunPKCS11/d SIG
+                     "SHA256withRSASSA-PSS"
+                     P11PSSSignature
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA256_RSA_PKCS_PSS))
+        (SunPKCS11/d SIG
+                     "SHA384withRSASSA-PSS"
+                     P11PSSSignature
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA384_RSA_PKCS_PSS))
+        (SunPKCS11/d SIG
+                     "SHA512withRSASSA-PSS"
+                     P11PSSSignature
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA512_RSA_PKCS_PSS))
+        (SunPKCS11/d SIG
+                     "SHA3-224withRSASSA-PSS"
+                     P11PSSSignature
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA3_224_RSA_PKCS_PSS))
+        (SunPKCS11/d SIG
+                     "SHA3-256withRSASSA-PSS"
+                     P11PSSSignature
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA3_256_RSA_PKCS_PSS))
+        (SunPKCS11/d SIG
+                     "SHA3-384withRSASSA-PSS"
+                     P11PSSSignature
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA3_384_RSA_PKCS_PSS))
+        (SunPKCS11/d SIG
+                     "SHA3-512withRSASSA-PSS"
+                     P11PSSSignature
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA3_512_RSA_PKCS_PSS))
+        (SunPKCS11/d KG
+                     "SunTlsRsaPremasterSecret"
+                     "sun.security.pkcs11.P11TlsRsaPremasterSecretGenerator"
+                     (List/of "SunTls12RsaPremasterSecret")
+                     (SunPKCS11/m PKCS11Constants/CKM_SSL3_PRE_MASTER_KEY_GEN
+                                  PKCS11Constants/CKM_TLS_PRE_MASTER_KEY_GEN))
+        (SunPKCS11/d KG
+                     "SunTlsMasterSecret"
+                     "sun.security.pkcs11.P11TlsMasterSecretGenerator"
+                     (SunPKCS11/m PKCS11Constants/CKM_SSL3_MASTER_KEY_DERIVE
+                                  PKCS11Constants/CKM_TLS_MASTER_KEY_DERIVE
+                                  PKCS11Constants/CKM_SSL3_MASTER_KEY_DERIVE_DH
+                                  PKCS11Constants/CKM_TLS_MASTER_KEY_DERIVE_DH))
+        (SunPKCS11/d KG
+                     "SunTls12MasterSecret"
+                     "sun.security.pkcs11.P11TlsMasterSecretGenerator"
+                     (SunPKCS11/m PKCS11Constants/CKM_TLS12_MASTER_KEY_DERIVE
+                                  PKCS11Constants/CKM_TLS12_MASTER_KEY_DERIVE_DH))
+        (SunPKCS11/d KG
+                     "SunTlsKeyMaterial"
+                     "sun.security.pkcs11.P11TlsKeyMaterialGenerator"
+                     (SunPKCS11/m PKCS11Constants/CKM_SSL3_KEY_AND_MAC_DERIVE
+                                  PKCS11Constants/CKM_TLS_KEY_AND_MAC_DERIVE))
+        (SunPKCS11/d KG
+                     "SunTls12KeyMaterial"
+                     "sun.security.pkcs11.P11TlsKeyMaterialGenerator"
+                     (SunPKCS11/m PKCS11Constants/CKM_TLS12_KEY_AND_MAC_DERIVE))
+        (SunPKCS11/d KG
+                     "SunTlsPrf"
+                     "sun.security.pkcs11.P11TlsPrfGenerator"
+                     (SunPKCS11/m PKCS11Constants/CKM_TLS_PRF
+                                  PKCS11Constants/CKM_NSS_TLS_PRF_GENERAL))
+        (SunPKCS11/d KG
+                     "SunTls12Prf"
+                     "sun.security.pkcs11.P11TlsPrfGenerator"
+                     (SunPKCS11/m PKCS11Constants/CKM_TLS_MAC))
+        (SunPKCS11/d KDF
+                     "HKDF-SHA256"
+                     P11HKDF
+                     (SunPKCS11/m PKCS11Constants/CKM_HKDF_DERIVE PKCS11Constants/CKM_HKDF_DATA)
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA256_HMAC))
+        (SunPKCS11/d KDF
+                     "HKDF-SHA384"
+                     P11HKDF
+                     (SunPKCS11/m PKCS11Constants/CKM_HKDF_DERIVE PKCS11Constants/CKM_HKDF_DATA)
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA384_HMAC))
+        (SunPKCS11/d KDF
+                     "HKDF-SHA512"
+                     P11HKDF
+                     (SunPKCS11/m PKCS11Constants/CKM_HKDF_DERIVE PKCS11Constants/CKM_HKDF_DATA)
+                     (SunPKCS11/m PKCS11Constants/CKM_SHA512_HMAC)))))
+
+  (defclass ^:private ^:static TokenPoller
+    :implements [Runnable]
+
+    (field ^:private ^:final ^SunPKCS11 provider)
+
+    (field ^:private ^:volatile ^boolean enabled)
+
+    (constructor ^:private [this ^SunPKCS11 provider]
+      (set! (.-provider this) provider)
+      (set! enabled true))
+
+    (method ^:public run ^void [this]
+      (let [interval (.getInsertionCheckInterval (.-config provider))]
+        (while enabled
+          (try (Thread/sleep interval) (catch InterruptedException e (break)))
+          (when-not enabled (break))
+          (try (.initToken provider nil) (catch PKCS11Exception e)))))
+
+    (method disable ^void [this] (set! enabled false)))
+
+  (method ^:private createPoller ^void [this]
+    (when-not (some? poller)
+      (set! poller (TokenPoller. this))
+      (let [t (InnocuousThread/newSystemThread (java-str "Poller-" (.getName this))
+                                               poller
+                                               Thread/MIN_PRIORITY)]
+        (java-assert (nil? (.getContextClassLoader t)))
+        (.setDaemon t true)
+        (.start t))))
+
+  (method ^:private destroyPoller ^void [this]
+    (when (some? poller) (.disable poller) (set! poller nil)))
+
+  (method ^:private hasValidToken ^boolean [this]
+    (let [token (.-token this)] (and (some? token) (.isValid token))))
+
+  (defclass ^:private NativeResourceCleaner
+    :implements [Runnable]
+
+    (field ^:private ^long sleepMillis (.getResourceCleanerShortInterval config))
+
+    (field ^:private ^int count 0)
+
+    (field ^boolean keyRefFound)
+
+    (field ^boolean sessRefFound)
+
+    (method ^:public run ^void [this]
+      (while true
+        (try (Thread/sleep sleepMillis) (catch InterruptedException ie (break)))
+        (set! keyRefFound (P11Key/drainRefQueue))
+        (set! sessRefFound (Session/drainRefQueue))
+        (if (and (not keyRefFound) (not sessRefFound))
+            (do
+              (set! count (unchecked-inc-int count))
+              (when (> count 100) (set! sleepMillis (.getResourceCleanerLongInterval config))))
+            (do (set! count 0) (set! sleepMillis (.getResourceCleanerShortInterval config)))))))
+
+  (method ^:private createCleaner ^void [this]
+    (set! cleaner (NativeResourceCleaner.))
+    (let [t (InnocuousThread/newSystemThread "Cleanup-SunPKCS11" cleaner Thread/MIN_PRIORITY)]
+      (java-assert (nil? (.getContextClassLoader t)))
+      (.setDaemon t true)
+      (.start t)))
+
+  (method ^:synchronized uninitToken ^void [this ^Token token]
+    (when-not (not (identical? (.-token this) token))
+      (.destroyPoller this)
+      (set! (.-token this) nil)
+      (.clear this)
+      (when (and removable (not (.getDestroyTokenAfterLogout config))) (.createPoller this))))
+
+  (method ^:private initToken :throws [PKCS11Exception] ^void [this ^:mutable ^CK_SLOT_INFO slotInfo]
+    (when (nil? slotInfo) (set! slotInfo (.C_GetSlotInfo p11 slotID)))
+    (if (and removable (== (bit-and (.-flags slotInfo) PKCS11Constants/CKF_TOKEN_PRESENT) 0))
+        (.createPoller this)
+        (do
+          (.destroyPoller this)
+          (let [showInfo (.getShowInfo config)]
+            (when showInfo
+              (.println System/out (java-str "Slot info for slot " slotID ":"))
+              (.println System/out slotInfo))
+            (let [^:final token (Token. this)]
+              (when showInfo
+                (.println System/out (java-str "Token info for token in slot " slotID ":"))
+                (.println System/out (.-tokenInfo token)))
+              (let [^:mutable ^{:tag (Set Long)} brokenMechanisms (Set/of)]
+                (when (P11Util/isNSS token)
+                  (let [nssVersion (.-hardwareVersion slotInfo)]
+                    (when (or (< (.-major nssVersion) 3)
+                              (and (== (.-major nssVersion) 3) (< (.-minor nssVersion) 65)))
+                      (set! brokenMechanisms
+                            (Set/of PKCS11Constants/CKM_RSA_PKCS_PSS
+                                    PKCS11Constants/CKM_SHA1_RSA_PKCS_PSS
+                                    PKCS11Constants/CKM_SHA224_RSA_PKCS_PSS
+                                    PKCS11Constants/CKM_SHA256_RSA_PKCS_PSS
+                                    PKCS11Constants/CKM_SHA384_RSA_PKCS_PSS
+                                    PKCS11Constants/CKM_SHA512_RSA_PKCS_PSS
+                                    PKCS11Constants/CKM_SHA3_224_RSA_PKCS_PSS
+                                    PKCS11Constants/CKM_SHA3_256_RSA_PKCS_PSS
+                                    PKCS11Constants/CKM_SHA3_384_RSA_PKCS_PSS
+                                    PKCS11Constants/CKM_SHA3_512_RSA_PKCS_PSS)))))
+                (let [supportedMechanisms (.C_GetMechanismList p11 slotID)
+                      ^{:tag (Set Long)} supportedMechSet (cast
+                                                            Set
+                                                            (.collect
+                                                              (.boxed
+                                                                (Arrays/stream supportedMechanisms))
+                                                              (Collectors/toCollection
+                                                                (method-ref
+                                                                  Supplier
+                                                                  ^HashSet []
+                                                                  HashSet/new))))
+                      ^:final ^{:tag (Map Descriptor Integer)} supportedAlgs
+                        (^{:type-args [Descriptor Integer]} HashMap.)]
+                  (for-each [^long longMech supportedMechanisms]
+                    (let [mechInfo (.getMechanismInfo token longMech)]
+                      (when showInfo
+                        (.println System/out
+                                  (java-str "Mechanism " (Functions/getMechanismName longMech) ":"))
+                        (.println System/out
+                                  (if (nil? mechInfo)
+                                      ^Object (java-str Constants/INDENT "info n/a")
+                                      ^Object mechInfo)))
+                      (cond
+                        (not (.isEnabled config longMech))
+                          (when showInfo (.println System/out "DISABLED in configuration"))
+                        (and (== longMech PKCS11Constants/CKM_AES_CTS) (nil? (.-ctsVariant token)))
+                          (when showInfo
+                            (.println
+                              System/out
+                              "DISABLED due to an unspecified cipherTextStealingVariant in configuration"))
+                        (.contains brokenMechanisms longMech)
+                          (when showInfo
+                            (.println System/out "DISABLED due to known issue with NSS"))
+                        (not (== (unsigned-bit-shift-right longMech 32) 0))
+                          (when showInfo (.println System/out "DISABLED due to unknown mech value"))
+                        :else
+                          (let [mech (unchecked-int longMech)
+                                integerMech (Integer/valueOf mech)
+                                ^{:tag (List Descriptor)} ds (cast
+                                                               List
+                                                               (.get descriptors integerMech))]
+                            (when (some? ds)
+                              (let [allowLegacy (.getAllowLegacy config)]
+                                (label :descLoop
+                                  (for-each [^Descriptor d ds]
+                                    (let [oldMech (cast Integer (.get supportedAlgs d))]
+                                      (if (nil? oldMech)
+                                          (do
+                                            (when (some? (.-requiredMechs d))
+                                              (for-each [^int reqMech (.-requiredMechs d)]
+                                                (let [longReqMech (bit-and reqMech 0xFFFFFFFF)]
+                                                  (when (or
+                                                          (or
+                                                            (not (.isEnabled config longReqMech))
+                                                            (not
+                                                              (.contains
+                                                                supportedMechSet
+                                                                longReqMech)))
+                                                          (.contains brokenMechanisms longReqMech))
+                                                    (when showInfo
+                                                      (.println
+                                                        System/out
+                                                        (java-str
+                                                          "DISABLED "
+                                                          (.-type d)
+                                                          " "
+                                                          (.-algorithm d)
+                                                          " due to no support for req'd mech "
+                                                          (Functions/getMechanismName longReqMech))))
+                                                    (continue :descLoop)))))
+                                            (when (and (not allowLegacy) (some? mechInfo))
+                                              (when (or
+                                                      (and
+                                                        (identical? (.-type d) CIP)
+                                                        (==
+                                                          (bit-and
+                                                            (.-flags mechInfo)
+                                                            PKCS11Constants/CKF_ENCRYPT)
+                                                          0))
+                                                      (and
+                                                        (identical? (.-type d) SIG)
+                                                        (==
+                                                          (bit-and
+                                                            (.-flags mechInfo)
+                                                            PKCS11Constants/CKF_SIGN)
+                                                          0)))
+                                                (when showInfo
+                                                  (.println
+                                                    System/out
+                                                    (java-str
+                                                      "DISABLED "
+                                                      (.-type d)
+                                                      " "
+                                                      (.-algorithm d)
+                                                      " due to partial support")))
+                                                (continue)))
+                                            (.put supportedAlgs d integerMech))
+                                          (let [intOldMech (.intValue oldMech)]
+                                            (loop [^int j 0]
+                                              (when (< j (alength (.-mechanisms d)))
+                                                (let [nextMech (aget (.-mechanisms d) j)]
+                                                  (if (== mech nextMech)
+                                                      (.put supportedAlgs d integerMech)
+                                                      (when-not (== intOldMech nextMech)
+                                                        (recur (unchecked-inc-int j))))))))))))))))))
+                  (for-each [^{:tag (Map$Entry Descriptor Integer)} entry (.entrySet supportedAlgs)]
+                    (let [d (cast Descriptor (.getKey entry))
+                          mechanism (.intValue (cast Integer (.getValue entry)))
+                          ^Provider$Service s (.service d token mechanism)]
+                      (.putService this s)))
+                  (when (and (and (not (== (bit-and
+                                             (.-flags (.-tokenInfo token))
+                                             PKCS11Constants/CKF_RNG)
+                                           0))
+                                  (.isEnabled config PKCS11Constants/PCKM_SECURERANDOM))
+                             (not (.lowMaxSessions (.-sessionManager token))))
+                    (.putService this
+                                 (P11Service. token
+                                              SR
+                                              "PKCS11"
+                                              "sun.security.pkcs11.P11SecureRandom"
+                                              nil
+                                              PKCS11Constants/PCKM_SECURERANDOM)))
+                  (when (.isEnabled config PKCS11Constants/PCKM_KEYSTORE)
+                    (.putService this
+                                 (P11Service. token
+                                              KS
+                                              "PKCS11"
+                                              "sun.security.pkcs11.P11KeyStore"
+                                              (List/of (java-str "PKCS11-" (.getName config)))
+                                              PKCS11Constants/PCKM_KEYSTORE)))
+                  (set! (.-token this) token)
+                  (when (nil? cleaner) (.createCleaner this)))))))))
+
+  (defclass ^:private ^:static ^:final P11Service
+    :extends Provider$Service
+
+    (field ^:private ^:final ^Token token)
+
+    (field ^:private ^:final ^long mechanism)
+
+    (constructor [this ^Token token ^String type ^String algorithm ^String className
+                  ^{:tag (List String)} al ^long mechanism]
+      (super. (.-provider token)
+              type
+              algorithm
+              className
+              al
+              ^Map (when (.equals type SR) (Map/of "ThreadSafe" "true")))
+      (set! (.-token this) token)
+      (set! (.-mechanism this) (bit-and mechanism 0xFFFFFFFF)))
+
+    (method ^:public newInstance :throws [NoSuchAlgorithmException] [this param]
+      (when-not (.isValid token) (throw (NoSuchAlgorithmException. "Token has been removed")))
+      (try
+        (.newInstance0 this param)
+        (catch PKCS11Exception e (throw (NoSuchAlgorithmException. e)))))
+
+    (method ^:public newInstance0 :throws [PKCS11Exception NoSuchAlgorithmException] [this param]
+      (let [algorithm (.getAlgorithm this)
+            type (.getType this)]
+        (cond
+          (identical? type MD) (P11Digest. token algorithm mechanism)
+          (identical? type CIP)
+            (cond
+              (.startsWith algorithm "RSA") (P11RSACipher. token algorithm mechanism)
+              (or (.endsWith algorithm "GCM/NoPadding") (.startsWith algorithm "ChaCha20-Poly1305"))
+                (P11AEADCipher. token algorithm mechanism)
+              (or (.contains algorithm "/KW/") (.contains algorithm "/KWP/"))
+                (P11KeyWrapCipher. token algorithm mechanism)
+              (.startsWith algorithm "PBE") (P11PBECipher. token algorithm mechanism)
+              :else (P11Cipher. token algorithm mechanism))
+          (identical? type SIG)
+            (cond
+              (.contains algorithm "RSASSA-PSS") (P11PSSSignature. token algorithm mechanism)
+              (.equals algorithm "NONEwithRSA") (RSACipherAdaptor. token mechanism)
+              :else (P11Signature. token algorithm mechanism))
+          (identical? type MAC) (P11Mac. token algorithm mechanism)
+          (identical? type KPG) (P11KeyPairGenerator. token algorithm mechanism)
+          (identical? type KA)
+            (if (.equals algorithm "ECDH")
+                (P11ECDHKeyAgreement. token algorithm mechanism)
+                (P11KeyAgreement. token algorithm mechanism))
+          (identical? type KF) (.getKeyFactory token algorithm)
+          (identical? type SKF) (P11SecretKeyFactory. token algorithm)
+          (identical? type KG)
+            (cond
+              (identical? algorithm "SunTlsRsaPremasterSecret")
+                (P11TlsRsaPremasterSecretGenerator. token algorithm mechanism)
+              (or (identical? algorithm "SunTlsMasterSecret")
+                  (identical? algorithm "SunTls12MasterSecret"))
+                (P11TlsMasterSecretGenerator. token algorithm mechanism)
+              (or (identical? algorithm "SunTlsKeyMaterial")
+                  (identical? algorithm "SunTls12KeyMaterial"))
+                (P11TlsKeyMaterialGenerator. token algorithm mechanism)
+              (or (identical? algorithm "SunTlsPrf") (identical? algorithm "SunTls12Prf"))
+                (P11TlsPrfGenerator. token algorithm mechanism)
+              :else (P11KeyGenerator. token algorithm mechanism))
+          (identical? type SR) (.getRandom token)
+          (identical? type KS) (.getKeyStore token)
+          (identical? type AGP)
+            (cond
+              (identical? algorithm "EC") (ECParameters.)
+              (identical? algorithm "GCM") (GCMParameters.)
+              (identical? algorithm "ChaCha20-Poly1305") (ChaCha20Poly1305Parameters.)
+              (identical? algorithm "RSASSA-PSS") (PSSParameters.)
+              (identical? algorithm "DiffieHellman") (DHParameters.)
+              :else
+                (throw (NoSuchAlgorithmException. (java-str "Unsupported algorithm: " algorithm))))
+          (identical? type KDF)
+            (try
+              (P11HKDF. token algorithm (cast KDFParameters param))
+              (catch [ClassCastException InvalidAlgorithmParameterException] e
+                (throw (NoSuchAlgorithmException. "Cannot instantiate a service of KDF type." e))))
+          :else (throw (NoSuchAlgorithmException. (java-str "Unknown type: " type))))))
+
+    (method ^:public supportsParameter ^boolean [this param]
+      (if (or (nil? param) (not (.isValid token)))
+          false
+          (if-instance [^Key key param]
+            (let [algorithm (.getAlgorithm this)
+                  type (.getType this)
+                  keyAlgorithm (.getAlgorithm key)]
+              (cond
+                (or (and (identical? type CIP) (.startsWith algorithm "RSA"))
+                    (and (identical? type SIG) (.contains algorithm "RSA")))
+                  (if (not (.equals keyAlgorithm "RSA"))
+                      false
+                      (or (or (.isLocalKey this key) (instance? RSAPrivateKey key))
+                          (instance? RSAPublicKey key)))
+                (or (and (identical? type KA) (.equals algorithm "ECDH"))
+                    (and (identical? type SIG) (.contains algorithm "ECDSA")))
+                  (if (not (.equals keyAlgorithm "EC"))
+                      false
+                      (or (or (.isLocalKey this key) (instance? ECPrivateKey key))
+                          (instance? ECPublicKey key)))
+                (and (and (identical? type SIG) (.contains algorithm "DSA"))
+                     (not (.contains algorithm "ECDSA")))
+                  (if (not (.equals keyAlgorithm "DSA"))
+                      false
+                      (or (or (.isLocalKey this key) (instance? DSAPrivateKey key))
+                          (instance? DSAPublicKey key)))
+                (or (identical? type CIP) (identical? type MAC))
+                  (or (.isLocalKey this key) (.equals "RAW" (.getFormat key)))
+                (identical? type KA)
+                  (if (not (.equals keyAlgorithm "DH"))
+                      false
+                      (or (or (.isLocalKey this key) (instance? DHPrivateKey key))
+                          (instance? DHPublicKey key)))
+                :else (throw (AssertionError. (java-str "SunPKCS11 error: " type ", " algorithm)))))
+            (throw (InvalidParameterException. "Parameter must be a Key")))))
+
+    (method ^:private isLocalKey ^boolean [this ^Key key]
+      (and (instance? P11Key key) (identical? (.-token (cast P11Key key)) token)))
+
+    (method ^:public toString ^String [this]
+      (java-str (.toString super) " (" (Functions/getMechanismName mechanism) ")")))
+
+  (method ^:public login :throws [LoginException] ^void [this ^Subject subject
+                                                         ^CallbackHandler handler]
+    (when-not (.isConfigured this) (throw (IllegalStateException. "Configuration is required")))
+    (when-not (.hasValidToken this) (throw (LoginException. "No token present")))
+    (if (== (bit-and (.-flags (.-tokenInfo token)) PKCS11Constants/CKF_LOGIN_REQUIRED) 0)
+        (when (some? debug)
+          (.println debug "login operation not required for token - ignoring login request"))
+        (do
+          (try
+            (when (.isLoggedInNow token nil)
+              (when (some? debug) (.println debug "user already logged in"))
+              (return))
+            (catch PKCS11Exception e))
+          (let [^:mutable ^char/1 pin nil]
+            (when (== (bit-and (.-flags (.-tokenInfo token))
+                               PKCS11Constants/CKF_PROTECTED_AUTHENTICATION_PATH)
+                      0)
+              (let [myHandler (.getCallbackHandler this handler)]
+                (when (nil? myHandler)
+                  (throw
+                    (LoginException.
+                      "no password provided, and no callback handler available for retrieving password")))
+                (let [form (MessageFormat.
+                             (ResourcesMgr/getString "PKCS11.Token.providerName.Password."))
+                      source (new Object/1 [(.getName this)])
+                      pcall (PasswordCallback. (.format form source) false)
+                      callbacks (new Callback/1 [pcall])]
+                  (try
+                    (.handle myHandler callbacks)
+                    (catch Exception e
+                      (let [le (LoginException. "Unable to perform password callback")]
+                        (.initCause le e)
+                        (throw le))))
+                  (set! pin (.getPassword pcall))
+                  (.clearPassword pcall)
+                  (when (nil? pin) (when (some? debug) (.println debug "caller passed NULL pin"))))))
+            (let [^:mutable ^Session session nil]
+              (try
+                (set! session (.getOpSession token))
+                (.C_Login p11 (.id session) PKCS11Constants/CKU_USER pin)
+                (when (some? debug) (.println debug "login succeeded"))
+                (catch PKCS11Exception pe
+                  (cond
+                    (.match pe PKCS11Exception$RV/CKR_USER_ALREADY_LOGGED_IN)
+                      (when (some? debug) (.println debug "user already logged in"))
+                    (.match pe PKCS11Exception$RV/CKR_PIN_INCORRECT)
+                      (let [fle (FailedLoginException.)] (.initCause fle pe) (throw fle))
+                    :else (let [le (LoginException.)] (.initCause le pe) (throw le))))
+                (finally
+                  (.releaseSession token session)
+                  (when (some? pin) (Arrays/fill pin \space)))))))))
+
+  (method ^:public logout :throws [LoginException] ^void [this]
+    (when-not (.isConfigured this) (throw (IllegalStateException. "Configuration is required")))
+    (when-not (not (.hasValidToken this))
+      (if (== (bit-and (.-flags (.-tokenInfo token)) PKCS11Constants/CKF_LOGIN_REQUIRED) 0)
+          (when (some? debug)
+            (.println debug "logout operation not required for token - ignoring logout request"))
+          (do
+            (try
+              (when-not (.isLoggedInNow token nil)
+                (when (some? debug) (.println debug "user not logged in"))
+                (when (.getDestroyTokenAfterLogout config) (.destroy token))
+                (return))
+              (catch PKCS11Exception e))
+            (let [^:mutable ^Session session nil]
+              (try
+                (set! session (.getOpSession token))
+                (.C_Logout p11 (.id session))
+                (when (some? debug) (.println debug "logout succeeded"))
+                (catch PKCS11Exception pe
+                  (if (.match pe PKCS11Exception$RV/CKR_USER_NOT_LOGGED_IN)
+                      (when (some? debug) (.println debug "user not logged in"))
+                      (let [le (LoginException.)] (.initCause le pe) (throw le))))
+                (finally
+                  (.releaseSession token session)
+                  (when (.getDestroyTokenAfterLogout config) (.destroy token)))))))))
+
+  (method ^:public setCallbackHandler ^void [this ^CallbackHandler handler]
+    (when-not (.isConfigured this) (throw (IllegalStateException. "Configuration is required")))
+    (locking LOCK_HANDLER (set! pHandler handler)))
+
+  (method ^:private getCallbackHandler ^CallbackHandler [this ^CallbackHandler handler]
+    (if (some? handler)
+        handler
+        (do
+          (when (some? debug) (.println debug "getting provider callback handler"))
+          (locking LOCK_HANDLER
+            (if (some? pHandler)
+                pHandler
+                (do
+                  (when (some? debug) (.println debug "getting default callback handler"))
+                  (let [defaultHandler (Security/getProperty "auth.login.defaultCallbackHandler")]
+                    (if (or (nil? defaultHandler) (== (.length defaultHandler) 0))
+                        (do (when (some? debug) (.println debug "no default handler set")) nil)
+                        (do
+                          (try
+                            (let [^{:tag (Class ?)} c (Class/forName
+                                                        defaultHandler
+                                                        true
+                                                        (.getContextClassLoader
+                                                          (Thread/currentThread)))]
+                              (when-not (.isAssignableFrom CallbackHandler c)
+                                (when (some? debug)
+                                  (.println debug
+                                            (java-str
+                                              "default handler "
+                                              defaultHandler
+                                              " is not a CallbackHandler")))
+                                (return nil))
+                              (let [result (.newInstance c)
+                                    myHandler (cast CallbackHandler result)]
+                                (set! pHandler myHandler)
+                                (return myHandler)))
+                            (catch ReflectiveOperationException roe
+                              (when (some? debug)
+                                (.println debug "Unable to load default callback handler")
+                                (.printStackTrace roe))))
+                          nil)))))))))
+
+  (method ^:private writeReplace :throws [ObjectStreamException] [this]
+    (SunPKCS11Rep. this))
+
+  (method ^:private readObject :throws [IOException ClassNotFoundException] ^void [this
+                                                                                   ^ObjectInputStream stream]
+    (throw (InvalidObjectException. "SunPKCS11 not directly deserializable")))
+
+  (defclass ^:private ^:static SunPKCS11Rep
+    :implements [Serializable]
+
+    (field ^:static ^:final ^long serialVersionUID -2896606995897745419)
+
+    (field ^:private ^:final ^String providerName)
+
+    (field ^:private ^:final ^String configName)
+
+    (constructor :throws [NotSerializableException] [this ^SunPKCS11 provider]
+      (set! providerName (.getName provider))
+      (set! configName (.getFileName (.-config provider)))
+      (when-not (identical? (Security/getProvider providerName) provider)
+        (throw (NotSerializableException.
+                 "Only SunPKCS11 providers installed in java.security.Security can be serialized"))))
+
+    (method ^:private readResolve :throws [ObjectStreamException] [this]
+      (let [p (cast SunPKCS11 (Security/getProvider providerName))]
+        (when (or (nil? p) (not (.equals (.getFileName (.-config p)) configName)))
+          (throw (NotSerializableException.
+                   (java-str "Could not find " providerName " in installed providers"))))
+        p))))
