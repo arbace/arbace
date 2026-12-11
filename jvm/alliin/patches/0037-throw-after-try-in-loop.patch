@@ -1,0 +1,150 @@
+alliin 6b82f937's decompiler, Arbace's patch 0037 (the decompiler route's t05404, a file javac refused;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+A throw javac wrote inside a loop after a try whose body jumps to it (for (x : xs) { if (c) { try { f(x); } catch (E e) {
+continue; } throw new X(x); } }) is not on the way back to the loop's head, and the structuring left it after the loop, the loop's
+variable then declared outside it (a foreach javac refuses). ExitHelper moves the block (a throw alone, one way in: the try body's
+break, its offsets inside the loop's) back after the try (MethodProcessor runs it after the exits' processing).
+
+
+The series' text is in the decompiler's normal form (JV7, 2026-12-11): the tree it makes is the patched decompiler's own output
+for that tree's class files (javac -g), so that check self holds the 281 sources byte for byte and its fixpoint. Each change of
+that form is carried by the patch that last touched its lines, or, for a file whose forms would leave a tree of the series
+that javac refuses, by the last patch that changes the file; every tree of the series compiles. The comments the patches wrote
+and some spellings (constants folded, nested classes qualified, imports) are the printer's.
+--- a/decompiler/main/rels/MethodProcessor.java
++++ b/decompiler/main/rels/MethodProcessor.java
+@@ -213,6 +213,10 @@ public class MethodProcessor implements Runnable {
+             decompileRecord.add("SetVarVersions_PPMM_" + stackVarsProcessed, root);
+         } while (new PPandMMHelper(varProc).findPPandMM(root));
+ 
++        if (ExitHelper.sinkThrowIntoLoop(root)) {
++            decompileRecord.add("SinkThrowIntoLoop", root);
++        }
++
+         if (PPandMMHelper.rebuildBoxedFieldUpdates(root, mt.getInstructionSequence())) {
+             decompileRecord.add("RebuildBoxedFieldUpdates", root);
+         }
+--- a/decompiler/modules/decompiler/ExitHelper.java
++++ b/decompiler/modules/decompiler/ExitHelper.java
+@@ -10,6 +10,7 @@ import decompiler.modules.decompiler.exps.Exprent;
+ import decompiler.modules.decompiler.exps.FunctionExprent;
+ import decompiler.modules.decompiler.stats.BasicBlockStatement;
+ import decompiler.modules.decompiler.stats.CatchAllStatement;
++import decompiler.modules.decompiler.stats.CatchStatement;
+ import decompiler.modules.decompiler.stats.DoStatement;
+ import decompiler.modules.decompiler.stats.DummyExitStatement;
+ import decompiler.modules.decompiler.stats.IfStatement;
+@@ -20,6 +21,7 @@ import decompiler.modules.decompiler.stats.SwitchStatement;
+ import decompiler.modules.decompiler.stats.SynchronizedStatement;
+ import decompiler.struct.gen.MethodDescriptor;
+ import decompiler.util.StartEndPair;
++import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.BitSet;
+ import java.util.Collections;
+@@ -28,6 +30,103 @@ import java.util.List;
+ import java.util.Set;
+ 
+ public final class ExitHelper {
++    public static boolean sinkThrowIntoLoop(Statement stat) {
++        boolean res = false;
++
++        for (Statement st : new ArrayList<>(stat.getStats())) {
++            res |= sinkThrowIntoLoop(st);
++        }
++
++        if (!(stat instanceof SequenceStatement)) {
++            return res;
++        }
++
++        for (int i = 1; i < stat.getStats().size(); i++) {
++            Statement exit = stat.getStats().get(i);
++            Statement loop = stat.getStats().get(i - 1);
++            if (loop instanceof DoStatement && exit instanceof BasicBlockStatement && sinkThrowAfterTry(stat, (DoStatement)loop, exit)) {
++                return true;
++            }
++        }
++
++        return res;
++    }
++
++    private static boolean sinkThrowAfterTry(Statement seq, DoStatement loop, Statement exit) {
++        List<Exprent> data = exit.getExprents();
++        if (data == null || data.size() != 1 || !(data.get(0) instanceof ExitExprent ex) || ex.getExitType() != ExitExprent.Type.THROW) {
++            return false;
++        }
++
++        List<StatEdge> preds = exit.getAllPredecessorEdges();
++        StatEdge jump = null;
++        StatEdge fall = null;
++
++        for (StatEdge edge : preds) {
++            if (edge.getType() == 4 && loop.containsStatementStrict(edge.getSource())) {
++                if (jump != null) {
++                    return false;
++                }
++
++                jump = edge;
++            } else if (edge.getType() == 1 && edge.getSource() == loop) {
++                fall = edge;
++            } else {
++                return false;
++            }
++        }
++
++        if (jump == null || exit.hasAnySuccessor() && exit.getAllSuccessorEdges().size() != 1) {
++            return false;
++        }
++
++        BitSet inLoop = new BitSet();
++        loop.getOffset(inLoop);
++        BitSet inExit = new BitSet();
++        exit.getOffset(inExit);
++        if (inLoop.isEmpty() || inExit.isEmpty() || inExit.nextSetBit(0) < inLoop.nextSetBit(0) || inExit.length() > inLoop.length()) {
++            return false;
++        }
++
++        Statement anchor = jump.getSource();
++        boolean leftTry = false;
++
++        while (anchor.getParent() != loop) {
++            Statement parent = anchor.getParent();
++            if (parent instanceof CatchStatement && parent.getFirst() == anchor) {
++                leftTry = true;
++            } else if (!(parent instanceof SequenceStatement) || parent.getStats().getLast() != anchor || leftTry) {
++                break;
++            }
++
++            anchor = parent;
++        }
++
++        if (!leftTry || !(anchor instanceof CatchStatement) || anchor.getParent() == loop) {
++            return false;
++        }
++
++        Statement holder = anchor.getParent();
++        if (fall != null) {
++            loop.removeSuccessor(fall);
++        }
++
++        Statement source = jump.getSource();
++        source.removeSuccessor(jump);
++        seq.getStats().removeWithKey(Integer.valueOf(exit.id));
++        SequenceStatement block = new SequenceStatement(Arrays.asList(anchor, exit));
++        block.setAllParent();
++        holder.replaceStatement(anchor, block);
++
++        for (StatEdge edge : block.getAllSuccessorEdges()) {
++            block.removeSuccessor(edge);
++        }
++
++        anchor.addSuccessor(new StatEdge(1, anchor, exit));
++        source.addSuccessor(new StatEdge(4, source, exit, anchor));
++        return true;
++    }
++
+     public static boolean condenseExits(RootStatement root) {
+         int changed = integrateExits(root);
+         if (changed > 0) {

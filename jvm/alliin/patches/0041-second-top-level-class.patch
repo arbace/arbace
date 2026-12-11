@@ -1,0 +1,163 @@
+alliin 6b82f937's decompiler, Arbace's patch 0041 (the decompiler route's t05876, t05977, t06261, t06274: the class's SourceFile differed;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+The top-level classes one source file held were each written into a file of their own name, so a second top-level class was
+recompiled with another SourceFile ("Compiled from"). ContextUnit writes them into one file of their SourceFile's name: the
+package of the first, the imports of all (none two of one simple name), the class the file is named after first. Without a
+SourceFile (-g:none, -g:vars) each class in a file of its own name, as before.
+
+
+The series' text is in the decompiler's normal form (JV7, 2026-12-11): the tree it makes is the patched decompiler's own output
+for that tree's class files (javac -g), so that check self holds the 281 sources byte for byte and its fixpoint. Each change of
+that form is carried by the patch that last touched its lines, or, for a file whose forms would leave a tree of the series
+that javac refuses, by the last patch that changes the file; every tree of the series compiles. The comments the patches wrote
+and some spellings (constants folded, nested classes qualified, imports) are the printer's.
+--- a/decompiler/struct/ContextUnit.java
++++ b/decompiler/struct/ContextUnit.java
+@@ -6,6 +6,8 @@ import decompiler.main.decompiler.CancelationManager;
+ import decompiler.main.extern.IAlliinLogger;
+ import decompiler.main.extern.IContextSource;
+ import decompiler.main.extern.IResultSaver;
++import decompiler.struct.attr.StructGeneralAttribute;
++import decompiler.struct.attr.StructSourceFileAttribute;
+ import decompiler.util.DataInputFullStream;
+ import decompiler.util.TextBuffer;
+ import java.io.IOException;
+@@ -13,9 +15,13 @@ import java.io.InputStream;
+ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
+ import java.util.HashMap;
++import java.util.LinkedHashMap;
+ import java.util.LinkedHashSet;
+ import java.util.List;
++import java.util.Map;
++import java.util.Objects;
+ import java.util.Set;
++import java.util.Map.Entry;
+ import java.util.concurrent.ExecutionException;
+ import java.util.concurrent.ForkJoinPool;
+ import java.util.concurrent.ForkJoinWorkerThread;
+@@ -234,16 +240,121 @@ public class ContextUnit {
+         futures.clear();
+         pool.shutdown();
+         THREAD_ID.set(0);
++        Map<String, List<ContextUnit.ClassContext>> byFile = new LinkedHashMap<>();
+ 
+         for (ContextUnit.ClassContext cls : toDump) {
+             if (cls.classContent != null) {
+-                sink.acceptClass(cls.cl.qualifiedName, cls.entryName, cls.classContent, cls.mapping);
++                byFile.computeIfAbsent(sourceFileEntry(cls), k -> new ArrayList<>()).add(cls);
++            }
++        }
++
++        for (Entry<String, List<ContextUnit.ClassContext>> file : byFile.entrySet()) {
++            List<ContextUnit.ClassContext> group = file.getValue();
++            String merged = group.size() == 1 ? group.get(0).classContent : mergeSources(group, file.getKey());
++            if (merged == null) {
++                for (ContextUnit.ClassContext cls : group) {
++                    sink.acceptClass(cls.cl.qualifiedName, cls.entryName, cls.classContent, cls.mapping);
++                }
++            } else {
++                ContextUnit.ClassContext first = group.get(0);
++                sink.acceptClass(first.cl.qualifiedName, file.getKey(), merged, group.size() == 1 ? first.mapping : null);
+             }
+         }
+ 
+         sink.close();
+     }
+ 
++    private static String sourceFileEntry(ContextUnit.ClassContext cls) {
++        StructSourceFileAttribute attr = cls.cl.getAttribute(StructGeneralAttribute.ATTRIBUTE_SOURCE_FILE);
++        String file = attr == null ? null : attr.getSourceFile(cls.cl.getPool());
++        int slash = cls.entryName.lastIndexOf(47);
++        String dot = cls.entryName.substring(cls.entryName.lastIndexOf(46) + 1);
++        if (file == null || file.indexOf(47) >= 0 || !file.endsWith("." + dot) || dot.equals(cls.entryName)) {
++            return cls.entryName;
++        } else {
++            return cls.entryName.substring(0, slash + 1) + file;
++        }
++    }
++
++    private static String mergeSources(List<ContextUnit.ClassContext> group, String entry) {
++        String stem = entry.substring(entry.lastIndexOf(47) + 1, entry.lastIndexOf(46));
++        List<ContextUnit.ClassContext> ordered = new ArrayList<>();
++
++        for (ContextUnit.ClassContext cls : group) {
++            String simple = cls.cl.qualifiedName.substring(cls.cl.qualifiedName.lastIndexOf(47) + 1);
++            if (simple.equals(stem)) {
++                ordered.add(0, cls);
++            } else {
++                ordered.add(cls);
++            }
++        }
++
++        String pkg = null;
++        Map<String, String> imports = new LinkedHashMap<>();
++        List<String> bodies = new ArrayList<>();
++
++        for (ContextUnit.ClassContext cls : ordered) {
++            String[] lines = cls.classContent.split("\n", -1);
++            int i = 0;
++            String own = null;
++
++            for (; i < lines.length; i++) {
++                String line = lines[i];
++                if (line.startsWith("package ")) {
++                    own = line;
++                } else if (line.startsWith("import ")) {
++                    String name = line.substring(line.lastIndexOf(46) + 1);
++                    String key = line.endsWith(".*;") ? line : (line.startsWith("import static ") ? "static " + name : name);
++                    String prior = imports.putIfAbsent(key, line);
++                    if (prior != null && !prior.equals(line)) {
++                        return null;
++                    }
++                } else if (!line.isEmpty()) {
++                    break;
++                }
++            }
++
++            if (!bodies.isEmpty() && !Objects.equals(pkg, own)) {
++                return null;
++            }
++
++            pkg = own;
++            StringBuilder body = new StringBuilder();
++
++            for (int j = i; j < lines.length; j++) {
++                body.append(lines[j]);
++                if (j < lines.length - 1) {
++                    body.append('\n');
++                }
++            }
++
++            bodies.add(body.toString());
++        }
++
++        StringBuilder out = new StringBuilder();
++        if (pkg != null) {
++            out.append(pkg).append("\n\n");
++        }
++
++        if (!imports.isEmpty()) {
++            for (String line : imports.values()) {
++                out.append(line).append('\n');
++            }
++
++            out.append('\n');
++        }
++
++        for (int i = 0; i < bodies.size(); i++) {
++            if (i > 0) {
++                out.append('\n');
++            }
++
++            out.append(bodies.get(i));
++        }
++
++        return out.toString();
++    }
++
+     private static ForkJoinWorkerThreadFactory namingScheme() {
+         return pool -> {
+             ForkJoinWorkerThread thread = new ForkJoinWorkerThread(pool) {};

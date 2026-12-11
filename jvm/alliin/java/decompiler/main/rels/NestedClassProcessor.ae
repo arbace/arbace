@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/rels/NestedClassProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0006-local-class-anonymous-super-captures.patch by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/rels/NestedClassProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0006-local-class-anonymous-super-captures.patch jvm/alliin/patches/0033-local-superclass-order.patch jvm/alliin/patches/0036-anonymous-in-prologue-lambda.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.main.rels)
 
@@ -35,6 +35,7 @@
         '(decompiler.struct.gen.generics GenericType)
         '(decompiler.util DotExporter InterpreterUtil Pair)
         '(java.util ArrayList
+                    Arrays
                     Collection
                     Collections
                     EnumSet
@@ -1177,17 +1178,23 @@
                                 (.setVarFinal (.-varproc enclosing_method)
                                               (cast VarVersionPair (.getValue entry))
                                               VarTypeProcessor$FinalType/EXPLICIT_FINAL))))
-                          (when (or (or (== (.-var (cast VarVersionPair (.getValue entry))) -1)
-                                        (.equals "this" varName))
-                                    (and (some? varLVT) (.equals "this" (.getName varLVT))))
-                            (if (nil? (.-simpleName (.-parent classNode)))
-                                (set! varName "<VAR_NAMELESS_ENCLOSURE>")
-                                (set! varName
-                                      (java-str (.-simpleName (.-parent classNode)) ".this")))
-                            (when (some? varLVT) (set! varLVT (.rename varLVT varName)))
-                            (.put (.getThisVars (.-varproc method))
-                                  newVar
-                                  (.-qualifiedName (.-classStruct (.-parent classNode)))))
+                          (if (or (or (== (.-var (cast VarVersionPair (.getValue entry))) -1)
+                                      (.equals "this" varName))
+                                  (and (some? varLVT) (.equals "this" (.getName varLVT))))
+                              (do
+                                (if (nil? (.-simpleName (.-parent classNode)))
+                                    (set! varName "<VAR_NAMELESS_ENCLOSURE>")
+                                    (set! varName
+                                          (java-str (.-simpleName (.-parent classNode)) ".this")))
+                                (when (some? varLVT) (set! varLVT (.rename varLVT varName)))
+                                (.put (.getThisVars (.-varproc method))
+                                      newVar
+                                      (.-qualifiedName (.-classStruct (.-parent classNode)))))
+                              (when (and (and (and (some? varName) (.endsWith varName ".this"))
+                                              (some? varType))
+                                         (identical? (.-type varType) CodeType/OBJECT))
+                                (when (some? varLVT) (set! varLVT (.rename varLVT varName)))
+                                (.put (.getThisVars (.-varproc method)) newVar (.-value varType))))
                           (.put mapNewNames newVar varName)
                           (.put mapNewTypes newVar varType)
                           (.put mapNewLVTs newVar varLVT)
@@ -1630,7 +1637,39 @@
                                        (.-varproc method))]
                   (.setDefinition var true)
                   (.setClassDef var true)
-                  (.add lst addIndex var))))))))
+                  (.add lst addIndex var)
+                  (NestedClassProcessor/orderLocalSupertypes lst))))))))
+
+  (method ^:private ^:static orderLocalSupertypes ^void [^{:tag (List Exprent)} lst]
+    (let [^:mutable moved true]
+      (while moved
+        (set! moved false)
+        (loop [^int i 0]
+          (when (and (< i (.size lst)) (not moved))
+            (if-instance [^VarExprent sub (.get lst i)]
+              (if (.isClassDef sub)
+                  (let [cl (.getClass (DecompilerContext/getStructContext)
+                                      (.-value (.getVarType sub)))]
+                    (if (nil? cl)
+                        (recur (unchecked-inc-int i))
+                        (let [^{:tag (List String)} supers (^:diamond ArrayList.)]
+                          (when (some? (.-superClass cl))
+                            (.add supers (.getString (.-superClass cl))))
+                          (.addAll supers (Arrays/asList (.getInterfaceNames cl)))
+                          (loop [^int j (unchecked-add-int i 1)]
+                            (when (< j (.size lst))
+                              (if-instance [^VarExprent sup (.get lst j)]
+                                (if (.isClassDef sup)
+                                    (if (.contains supers (.-value (.getVarType sup)))
+                                        (do
+                                          (.add lst i (cast Exprent (.remove lst j)))
+                                          (set! moved true))
+                                        (recur (unchecked-inc-int j)))
+                                    (recur (unchecked-inc-int j)))
+                                (recur (unchecked-inc-int j)))))
+                          (recur (unchecked-inc-int i)))))
+                  (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i))))))))
 
   (method ^:private ^:static indexOfDeclaration ^int [^{:tag (List Exprent)} lst ^VarType classType]
     (loop [^int i 0]

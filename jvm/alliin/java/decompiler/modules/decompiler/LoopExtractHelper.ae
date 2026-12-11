@@ -1,10 +1,11 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/LoopExtractHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/LoopExtractHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0018-switch-last-in-loop.patch jvm/alliin/patches/0022-statement-then-break.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
 (import '(decompiler.code Instruction JumpInstruction)
         '(decompiler.modules.decompiler.exps FunctionExprent
                                              FunctionExprent$FunctionType
+                                             IfExprent
                                              VarExprent)
         '(decompiler.modules.decompiler.stats BasicBlockStatement
                                               CatchStatement
@@ -14,7 +15,8 @@
                                               IfStatement
                                               SequenceStatement
                                               Statement
-                                              Statement$EdgeDirection)
+                                              Statement$EdgeDirection
+                                              SwitchStatement)
         '(decompiler.struct.attr StructLocalVariableTableAttribute
                                  StructLocalVariableTableAttribute$LocalVariable)
         '(java.util ArrayList Arrays BitSet HashSet List Set))
@@ -35,11 +37,13 @@
             (set! res (let [a-1 res b-2 (not (== extr 0))] (or a-1 b-2)))
             (when (== extr 2) (set! updated true) (break))))
         (when updated (recur)))
-      (cond
+      (arbace.core/cond
         (and (instance? DoStatement stat) (LoopExtractHelper/extractLoop (cast DoStatement stat)))
-          (do (ValidationHelper/validateStatement (.getTopParent stat)) 2)
-        res 1
-        :else 0)))
+        (do (ValidationHelper/validateStatement (.getTopParent stat)) 2)
+        res
+        1
+        :else
+        0)))
 
   (method ^:private ^:static extractLoop ^boolean [^DoStatement stat]
     (if (not (identical? (.getLooptype stat) DoStatement$Type/INFINITE))
@@ -80,33 +84,74 @@
                         (let [^{:tag (List Statement)} merge (^:diamond ArrayList.)]
                           (.add merge anchor)
                           (.addAll merge tails)
-                          (for-each [^Statement st tails]
-                            (.removeWithKey (.getStats parent) (Integer/valueOf (.-id st))))
-                          (let [merged (SequenceStatement. merge)]
-                            (.replaceStatement (.getParent anchor) anchor merged)
-                            (.setAllParent merged)
-                            (for-each [^StatEdge edge (^:diamond ArrayList.
-                                                        (.getAllSuccessorEdges merged))]
-                              (.removeSuccessor merged edge)
-                              (.setSource edge anchor)
-                              (.addSuccessor anchor edge))
-                            (for-each [^StatEdge edge (^:diamond ArrayList.
-                                                        (.getAllPredecessorEdges tail))]
-                              (if (and (== (.getType edge) 1)
-                                       (not (.containsStatement loop (.getSource edge))))
-                                  (let [exit (.getFirstSuccessor tail)]
-                                    (.changeEdgeNode
-                                      (.getSource edge)
-                                      Statement$EdgeDirection/FORWARD
-                                      edge
-                                      (.getDestination exit))
-                                    (.removePredecessor tail edge)
-                                    (.addPredecessor (.getDestination exit) edge))
-                                  (.addLabeledEdge anchor edge)))
-                            (return true)))
+                          (let [sunk (and (instance? SwitchStatement anchor)
+                                          (not (.isEmpty (.getAllSuccessorEdges anchor))))]
+                            (when sunk (LoopExtractHelper/sinkContinues anchor loop true))
+                            (for-each [^Statement st tails]
+                              (.removeWithKey (.getStats parent) (Integer/valueOf (.-id st))))
+                            (let [merged (SequenceStatement. merge)]
+                              (.replaceStatement (.getParent anchor) anchor merged)
+                              (.setAllParent merged)
+                              (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                          (.getAllSuccessorEdges merged))]
+                                (.removeSuccessor merged edge)
+                                (.setSource edge anchor)
+                                (.addSuccessor anchor edge))
+                              (when sunk (.addSuccessor anchor (StatEdge. 1 anchor tail)))
+                              (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                          (.getAllPredecessorEdges tail))]
+                                (when-not (and sunk (identical? (.getSource edge) anchor))
+                                  (if (and (== (.getType edge) 1)
+                                           (not (.containsStatement loop (.getSource edge))))
+                                      (let [exit (.getFirstSuccessor tail)]
+                                        (.changeEdgeNode
+                                          (.getSource edge)
+                                          Statement$EdgeDirection/FORWARD
+                                          edge
+                                          (.getDestination exit))
+                                        (.removePredecessor tail edge)
+                                        (.addPredecessor (.getDestination exit) edge))
+                                      (.addLabeledEdge anchor edge))))
+                              (when sunk
+                                (for-each [^Statement group (.getCaseStatements
+                                                              (cast SwitchStatement anchor))]
+                                  (LoopExtractHelper/continueFirst group tail loop)))
+                              (return true))))
                         (recur (unchecked-inc-int i))))
                   (recur (unchecked-inc-int i)))))))
       ret))
+
+  (method ^:private ^:static continueFirst ^void [^Statement stat ^Statement tail ^DoStatement loop]
+    (when-instance [^IfStatement ifs stat]
+      (when (== (.-iftype ifs) 0)
+        (when (nil? (.getIfstat ifs))
+          (when-instance [^IfExprent cond (.getHeadexprent ifs)]
+            (let [jump (.getIfEdge ifs)
+                  ^{:tag (List StatEdge)} outs (.getAllSuccessorEdges ifs)]
+              (when (and (and (and (and (and (and (some? jump) (== (.getType jump) 4))
+                                             (identical? (.getDestination jump) tail))
+                                        (== (.size outs) 1))
+                                   (== (.getType (cast StatEdge (.get outs 0))) 8))
+                              (identical? (.getDestination (cast StatEdge (.get outs 0))) loop))
+                         (.-explicit (cast StatEdge (.get outs 0))))
+                (let [out (cast StatEdge (.get outs 0))
+                      head (.getFirst ifs)
+                      closure (.-closure jump)
+                      loopClosure (.-closure out)]
+                  (.removeSuccessor head jump)
+                  (.removeSuccessor ifs out)
+                  (let [cont (StatEdge. 8 head loop loopClosure)]
+                    (set! (.-explicit cont) true)
+                    (.addSuccessor head cont)
+                    (.setIfEdge ifs cont)
+                    (let [brk (StatEdge. 4 ifs tail closure)]
+                      (set! (.-explicit brk) true)
+                      (.addSuccessor ifs brk)
+                      (.negateIf cond)))))
+              (return))))))
+    (when-instance [^SequenceStatement seq stat]
+      (when-not (.isEmpty (.getStats seq))
+        (LoopExtractHelper/continueFirst (cast Statement (.getLast (.getStats seq))) tail loop))))
 
   (method ^:public ^:static dropDeadContinues ^boolean [^Statement stat]
     (let [^:mutable ret false]
@@ -206,7 +251,27 @@
                                           exit
                                           ends
                                           false)
-        (if (instance? BasicBlockStatement stat) (do (.add ends stat) true) false))))
+        (if (instance? BasicBlockStatement stat)
+            (do (.add ends stat) true)
+            (if-instance [^SwitchStatement sw stat]
+              (if root
+                  (if-instance [^DoStatement body (.getParent sw)]
+                    (if (identical? (.getFirst body) sw)
+                        (do
+                          (for-each [^Statement group (.getCaseStatements sw)]
+                            (LoopExtractHelper/collectExits group exit ends))
+                          true)
+                        false)
+                    false)
+                  false)
+              false)))))
+
+  (method ^:private ^:static collectExits ^void [^Statement stat ^StatEdge exit
+                                                 ^{:tag (List Statement)} ends]
+    (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+      (when (LoopExtractHelper/matches edge exit) (.add ends stat) (break)))
+    (when-not (instance? DoStatement stat)
+      (for-each [^Statement st (.getStats stat)] (LoopExtractHelper/collectExits st exit ends))))
 
   (method ^:private ^:static holderLoop ^DoStatement [^Statement holder]
     (if-instance [^DoStatement loop holder]
@@ -273,9 +338,20 @@
     (let [parent (.getParent stat)]
       (if (instance? SequenceStatement parent)
           true
-          (if-instance [^IfStatement holder parent]
-            (or (identical? (.getIfstat holder) stat) (identical? (.getElsestat holder) stat))
-            false))))
+          (if-instance [^DoStatement loop parent]
+            (if (identical? (.getFirst loop) stat)
+                (if (instance? SwitchStatement stat)
+                    true
+                    (if-instance [^IfStatement holder parent]
+                      (or (identical? (.getIfstat holder) stat)
+                          (identical? (.getElsestat holder) stat))
+                      false))
+                (if-instance [^IfStatement holder parent]
+                  (or (identical? (.getIfstat holder) stat) (identical? (.getElsestat holder) stat))
+                  false))
+            (if-instance [^IfStatement holder parent]
+              (or (identical? (.getIfstat holder) stat) (identical? (.getElsestat holder) stat))
+              false)))))
 
   (method ^:private ^:static commonAncestor ^Statement [^Statement one ^Statement two]
     (let [^{:tag (Set Statement)} chain (^:diamond HashSet.)]
@@ -378,8 +454,9 @@
                           (return false))
                         (for-each [^Statement s stats]
                           (when-not (.containsStatement ifstat s) (return false)))
-                        (if (or (LoopExtractHelper/usesHandlerVar (.getFirst stat) ifstat)
-                                (LoopExtractHelper/reusesLoopSlot stat ifstat))
+                        (if (or (or (LoopExtractHelper/usesHandlerVar (.getFirst stat) ifstat)
+                                    (LoopExtractHelper/reusesLoopSlot stat ifstat))
+                                (LoopExtractHelper/endsWithBreakGoto ifstat))
                             (return false)
                             (do (LoopExtractHelper/extractIfBlock stat lastif) (return true))))))))))))
       false))
@@ -426,10 +503,12 @@
         (while (instance? SequenceStatement last)
           (set! last (cast Statement (.getLast (.getStats last)))))
         (if-instance [^CatchStatement handler last]
-          (cond
-            (< (.size (.getStats handler)) 2) (break)
-            (not (.isEmpty (.getResources handler))) (break)
-            :else (set! last (cast Statement (.getLast (.getStats handler)))))
+          (arbace.core/cond (< (.size (.getStats handler)) 2)
+                            (break)
+                            (not (.isEmpty (.getResources handler)))
+                            (break)
+                            :else
+                            (set! last (cast Statement (.getLast (.getStats handler)))))
           (break)))
       last))
 
@@ -456,9 +535,10 @@
         (when (== (.-iftype firstif) 0)
           (when (some? (.getIfstat firstif))
             (let [ifstat (.getIfstat firstif)]
-              (when (and (and (LoopExtractHelper/isExternStatement stat ifstat ifstat)
-                              (not (LoopExtractHelper/writtenInsideLoop stat ifstat)))
-                         (not (LoopExtractHelper/precedesBackEdge stat ifstat)))
+              (when (and (and (and (LoopExtractHelper/isExternStatement stat ifstat ifstat)
+                                   (not (LoopExtractHelper/writtenInsideLoop stat ifstat)))
+                              (not (LoopExtractHelper/precedesBackEdge stat ifstat)))
+                         (not (LoopExtractHelper/endsWithBreakGoto ifstat)))
                 (LoopExtractHelper/extractIfBlock stat firstif)
                 (return true))
               (when (and (== (.size (.getStats stat)) 1) (identical? (.getFirst stat) firstif))
@@ -490,6 +570,36 @@
     (for-each [^StatEdge edge (.getAllSuccessorEdges ifstat)]
       (when (and (== (.getType edge) 8) (identical? (.getDestination edge) loop)) (return true)))
     false)
+
+  (method ^:static endsWithBreakGoto ^boolean [^Statement branch]
+    (let [^:mutable last branch]
+      (while (and (instance? SequenceStatement last) (not (.isEmpty (.getStats last))))
+        (set! last (cast Statement (.getLast (.getStats last)))))
+      (let [root (.getTopParent branch)]
+        (if-instance [^BasicBlockStatement block last]
+          (arbace.core/cond (nil? root)
+                            false
+                            (.isEmpty (.getInstrOldOffsets (.getBlock block)))
+                            false
+                            :else
+                            (let [seq (.getInstructionSequence (.-mt root))]
+                              (if (nil? seq)
+                                  false
+                                  (do
+                                    (for-each [^Integer offset (.getInstrOldOffsets
+                                                                 (.getBlock block))]
+                                      (let [index (cast Integer (.get (.offsetToIndex seq) offset))]
+                                        (when (some? index)
+                                          (when-instance [^JumpInstruction jump (.getInstr
+                                                                                  seq
+                                                                                  index)]
+                                            (when (== (.-opcode jump) 167)
+                                              (when (==
+                                                      (.-destination jump)
+                                                      (unchecked-add-int index 1))
+                                                (return true)))))))
+                                    false))))
+          false))))
 
   (method ^:private ^:static writtenInsideLoop ^boolean [^DoStatement loop ^Statement branch]
     (let [offsets (BitSet.)]

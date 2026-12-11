@@ -2036,6 +2036,104 @@ every run light. The loader takes the JVMS's verdict on the 39 of `:hotspot-diff
   carries it. Beside: `test/jvm/eval_cases.ae`'s last form closed the `let` one paren early (its `(System/exit 0)` a form of its
   own, then a stray paren the script never read), closed in place.
 
+## As built: javad on Arbace runs, patch 0007 (2026-12-10, branch `javad-fix-1210`)
+
+On branch `javad-fix-1210` from `mac/batch-1210` `b993dae14`. The batch's build of javad (`bin/javad build`, series `751a9995`) threw
+a `NullPointerException` in `StructContext.getSentinel` on every input. **The cause**: `StructContext.getClass` caches each name's
+`StructClass` in a `ConcurrentHashMap`, which holds no null, so a name no unit holds is cached as a sentinel `StructClass` compared
+by identity alone (getClass returns null for it). alliin (Vineflower's code) made the sentinel by parsing its own class file,
+`StructContext.class`, read with `Class.getResourceAsStream`; an Arbace program holds no class files, so the stream was nil.
+**The choice: (a), a patch.** `jvm/alliin/patches/0007-sentinel-without-resource.patch` makes the sentinel
+`StructClass.sentinel()` (a package-private factory over the private constructor: no name, no superclass, no interfaces, fields,
+methods or attributes) and drops the read. (b), `StructContext.class` as a program resource, was declined: the class file would be
+javac's output of alliin's own source carried into the program to be parsed for nothing but its identity, a build artefact standing
+in for a constant. The sentinel's content reaches the output nowhere: its only other reader, `getSubclasses` (each cached value by
+its superclass), now skips it (a null superclass), and alliin's sentinel, a `java/lang/Object` subclass there with no bridge method,
+was skipped by `ClassWriter.inheritedBridgeParameters`, getSubclasses' one caller, all the same. The patch is written as the
+decompiler prints it, so the fixpoint holds on the stand-in (the JVM's alliin of the patched sources, series `c202a149`): `bin/javad
+check --standin self` 281 of 281 sources byte for byte the patched tree, 445 of 445 class files of round 1 equal to round 0's; `check
+--standin p1` plain and `-g` byte for byte the record (`3ae17012`, `e1380b6f`): the series 0001-0007 leaves P1's output alliin's.
+
+The rest of the fixes: `bin/javad`'s `origins` (`grep && echo` as a loop's last command ended it with status 1 for a file the last
+patch does not change, which `pipefail` and `set -e` made the script's: `vendor convert` and `verify` stopped at once) is an `if`.
+`check p1` with a series (the record is alliin's JVM run of the unpatched sources and names no patched build): the unpatched stand-in
+is held to the record first, then javad's output tree is held byte for byte, file for file, to the patched stand-in's (the same JVM
+build of the patched sources), the patched reference's distance from the record printed; the negative control is judged against
+the `-g` reference the run holds. `check --standin [p1] [self]` puts the stand-in in javad's place (self: a patch's fixpoint before
+javad is built). `vendor convert` (javac's tool `a6ccf528`, reader `a3ff113d`): 281 files, 0 failed, 268 read natively, 13 again by
+javac; only `StructClass.ae` and `StructContext.ae` changed, the other 313 forms byte for byte the committed ones under the new reader
+hash; forms `3351e359`; `vendor verify` (a fresh read, 8 chunks) byte for byte, `forms.edn` the read's.
+
+**javad on the batch's runtime, 2026-12-10 (the race).** javad built on the batch's runtime (gate `983d84106b71`, program key moved by
+its own forms alone: 1,084 s, j2g 431 s, build-go 644 s, peak RSS 37.7 GB, 888 MB) no longer throws the NPE, but its output is wrong
+and changes from run to run: `check p1` fails plain and `-g` (stray `return;` lines, inverted ifs, methods "Couldn't be decompiled" with
+a `ConcurrentModificationException` or a `NullPointerException`, at times "Unable to decompile class" for ArrayList itself), each run's
+digest another, with `--thread-count=1` and `GOMAXPROCS=1` too; `check self` stops at Go's out of memory under `ulimit -v 8G` (6.2 GB in
+use); `source repros` 26 of 26 same code, but the text level differs in one file (a stray `return;` in `PreStepOperandControl`'s
+constructor); the stand-in is the same on every run and under `-XX:hashCode=0`, 2, 3 and 4 (identity hashes are no cause).
+**The cause is jrt's**, not alliin's: `ALLIIN_TRACE` shows each method decompiled twice at once, even for one class with one thread.
+jrt's `ForkJoinPool` starts a worker for each `submit`, and alliin's `waitForAll` calls `future.get()` at once: when the joiner claims
+the task first (`complete`, `tryRun`) it runs it, and the worker's `runForked`, finding it `fjRunning`, ran `exec` again beside it (its
+branch for a CountedCompleter forked again after an `exec` that returned false, which cannot tell a parked task from one running
+elsewhere now). Any program that submits and gets races so. The fix (the coordinator's decision: the runtime, not an alliin patch) is
+the branch `jrt-fj-1210`: each task counts the runs owed to the workers started for it, a joiner that claims the task takes one, a
+worker runs only for a push left (one run a submit or fork, as the JDK's queue gives it; re-forks still run), with jrt's regression test
+`TestForkJoinSubmitRunsOnce`. It moves `gate_key` and the runtime's key, so it goes in with the next window's build; javad is rebuilt,
+and `check p1`, `check self` (under the lock), the repros and JV7's AOT route run, on that build. No AOT route ran on the batch's runtime.
+
+## As built: javad on Arbace, patch 0008, and the shadowable `cast` (2026-12-11, branch `jv7-1210`)
+
+On branch `jv7-1210` from `mac/window2-1210` (the jrt ForkJoinPool fix, `jrt-fj-1210`), with `javad-fix-1210` merged. javad built on the
+window's build `2ba4ce63` (2,187 s in the big lock: j2g 430 s, build-go 898 s; peak RSS 37.4 GB) passed `check p1` three times out of
+three (plain and `-g` byte for byte the patched stand-in's, which are the record's, `3ae17012` and `e1380b6f`; the control failing) and
+`source repros` twice out of twice (27 of 27, the decompiled text byte for byte `expected/`, the two runs' text identical): the race is
+gone. **`check self` failed** (in the lock, peak 8.5 GB): 54 of 281 sources differ, 437 methods "Couldn't be decompiled", round 1's javac
+refusing the result (100 errors); a second run gave the same 437 and the same output file for file (but the one file its input changed).
+
+**The cause is Arbace's, not alliin's.** 421 of the 437 are `ClassCastException: FunctionExprent cannot be cast to arbace.lang.IFn` at
+`IfPatternMatchProcessor.foldedSource`. Its Java `right instanceof FunctionExprent cast && cast.getFuncType() == ... ?
+cast.getLstOperands().get(0) : right` was read by repr/java as `(if-instance [^FunctionExprent cast right] ... (cast Exprent (.get
+(.getLstOperands cast) 0)) ...)`. A Java cast is written as the bare head `cast`, `arbace.core/cast`, a core var: doc/classes/SPEC.md
+§1.1 and §9.5 make the dialect's names vars a namespace can exclude or shadow like any other core var, only the starred special forms
+(`class*`, `if-instance*`, ...) unshadowable, and `cast` is Clojure's own (§5.5). arbace/classes/analyze.ae's `analyze-op` lets the
+local win, as Clojure does, so the cast called the FunctionExprent as a fn. The converter qualifies a head as `arbace.core/cast`
+(`sh`, arbace/repr/java/convert.ae) only in `simplify` and only when the unit's `*local-names*` holds the name, and `*local-names*`
+(the unit's VARDEFs that `attr/local-of` takes as locals) does not hold pattern bindings: the units whose only `cast` local is a
+pattern binding have no qualified cast (IfPatternMatchProcessor 66 plain, 0 qualified; DoStatement 26 and 0), those with a declared
+`cast` local some (IntersectionCastProcessor 11, CloiureBody 6). The other 16 methods are 13 whole classes failing in
+`VarDefinitionHelper.rename` (a `NullPointerException`): each holds a lambda with an `instanceof` pattern (CloiureConstants:69, `ex
+-> { if (ex instanceof AssignmentExprent as && ...`) whose content method threw the same exception, so its variables have no names,
+and `rename(nameMap, null, ...)` evaluates `name::equals` on null, as Java does (JLS 15.13.3); no second bug.
+
+**The census.** A scope-aware script on stage 0 (each binding of the symbol `cast` by let, loop, if-instance, when-instance, a
+parameter or pattern vector, catch; its init excluded; every `(cast ...)` head in its scope) over the shipped forms, 7,931 files of
+`jdk/forms`, `jdk/javac/forms`, `overlay/` and `arbace/`: 9 binding sites, no cast in a binding's scope (the one report,
+arbace/rust/front/build_run.ae's local fn `cast`, is Clojure that calls it on purpose); 14 Clojure namespaces of `arbace/` the script
+could not read (auto-resolved `::alias/kw`) name `cast` only in comments. **The shipped runtime is not affected.** Over alliin's forms
+the script finds the one site, IfPatternMatchProcessor.ae:250 (its positive control).
+
+**Patch 0008 (the milestone's workaround, the user's ruling of 2026-12-11).** `jvm/alliin/patches/0008-cast-local-shadows-core-cast.patch`
+renames the pattern binding `castExpr`; its header says it works around Arbace's bug and is dropped with the fix. The decompiler prints
+the local variable table's name, so the patched tree is its own self-decompilation: the stand-in of the series 0001-0008 (`d9ab7d94`)
+`check --standin self` 281 of 281 byte for byte, the fixpoint 445 of 445; `check --standin p1` plain and `-g` the record's. `vendor
+convert` on window2's javac tool `c9ad94a0` (and again on the batch's `a6ccf528`, the same 315 files byte for byte): only
+IfPatternMatchProcessor.ae changes; forms `03108a6a`.
+
+**Open item, after the milestone (both move keys):**
+- (a) repr/java emits a head no local can shadow: every `cast` (and every other core head the converter writes) qualified as
+  `arbace.core/cast` where a local of that name is in scope, the converter's own cast emission included, pattern bindings entering
+  `*local-names*` (or the qualification unconditional). This is what the SPEC implies: `cast` is a core var, shadowable by design.
+- (a') the Java forms' analyzer refuses to let a local shadow `cast`: not what the SPEC says (§1.1, §9.5: only the starred forms
+  are unshadowable), so it would change the dialect.
+Then patch 0008 is dropped and the forms read again.
+
+**javad of the series 0001-0008 on Arbace** (window2's build `daebbff0`, the merge of `mac/window2-1210` b63e388be: gate `daebbff0`,
+javac `c9ad94a0`, aot `a28fb21c` unchanged; `bin/javad build` 1,329 s in the big lock at 36GiB/44, j2g 441 s, build-go 881 s, peak RSS
+37.4 GB): `vendor verify` byte for byte; `check p1` twice, plain and `-g` byte for byte the patched stand-in's (the record's), the
+control failing; **`check self` passes**: 281 of 281 sources byte for byte the patched tree, the fixpoint 445 of 445 class files (in the
+lock, peak 10.5 GB); `source repros` 27 of 27, the text byte for byte `expected/`. The 437 methods are decompiled: 0008 alone closed
+the CCE and the NPEs it caused.
+
 ## As built: the application loader's class path (write-ahead, 2026-12-11, branch `jvm-apploader-1211`; unbuilt)
 
 The user's ruling of 2026-12-11: jvmi runs a program exactly as `java -cp` does, so `ClassLoader.getSystemClassLoader()` is the

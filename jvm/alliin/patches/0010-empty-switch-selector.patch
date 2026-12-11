@@ -1,0 +1,119 @@
+alliin 6b82f937's decompiler, Arbace's patch 0010 (the decompiler route's t05892, the census of 2026-12-11's pattern H; bin/javad
+applies the series jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+switch (e) { } on an int expression that is no statement expression (an array element, an operator's result): javac compiles it
+to e's evaluation and a pop. The decompiler kept the stack variable the value was pushed into, stored and never read, and
+printed int var10000 = e;, which compiles to a store. StackVarsProcessor marks such a store (a stack variable without a local
+variable table entry, never read, its value neither an increment, a cast nor a constant) where it keeps it, the value's type
+not known yet there (an array element's); AssignmentExprent.toJava prints the marked store as switch (e) {} when the value's
+type is of an int family (int, short, char, byte), the only values javac pops for an empty switch, and as before otherwise.
+
+
+The series' text is in the decompiler's normal form (JV7, 2026-12-11): the tree it makes is the patched decompiler's own output
+for that tree's class files (javac -g), so that check self holds the 281 sources byte for byte and its fixpoint. Each change of
+that form is carried by the patch that last touched its lines, or, for a file whose forms would leave a tree of the series
+that javac refuses, by the last patch that changes the file; every tree of the series compiles. The comments the patches wrote
+and some spellings (constants folded, nested classes qualified, imports) are the printer's.
+--- a/decompiler/modules/decompiler/StackVarsProcessor.java
++++ b/decompiler/modules/decompiler/StackVarsProcessor.java
+@@ -38,6 +38,7 @@ import decompiler.struct.StructMethod;
+ import decompiler.struct.attr.StructLocalVariableTableAttribute;
+ import decompiler.struct.gen.CodeType;
+ import decompiler.struct.gen.MethodDescriptor;
++import decompiler.struct.gen.TypeFamily;
+ import decompiler.struct.gen.VarType;
+ import decompiler.util.InterpreterUtil;
+ import decompiler.util.collections.FastSparseSetFactory;
+@@ -630,6 +631,7 @@ public class StackVarsProcessor {
+                             lstExprents.set(index, right);
+                             setRet(ret, index, 1);
+                         } else if (func.getFuncType() != FunctionExprent.FunctionType.CAST || func.getLstOperands().get(0) instanceof InvocationExprent) {
++                            markEmptySwitchSelector(lstExprents.get(index), left, right);
+                             setRet(ret, -1, changed);
+                         } else {
+                             lstExprents.remove(index);
+@@ -639,6 +641,7 @@ public class StackVarsProcessor {
+                         lstExprents.remove(index);
+                         setRet(ret, index, 1);
+                     } else {
++                        markEmptySwitchSelector(lstExprents.get(index), left, right);
+                         setRet(ret, -1, changed);
+                     }
+                 } else {
+@@ -1661,4 +1664,17 @@ public class StackVarsProcessor {
+             return this;
+         }
+     }
++
++    // a stack variable stored and never read whose value is no statement expression (an array element, an operator's result):
++    // javac pops an int-family value of that kind only for switch (e) { }, which it compiles to e's evaluation and a pop; printed
++    // as a store it would compile to a store. Marked here, where the value's type may not be known yet (an array element's);
++    // AssignmentExprent.toJava prints the switch when the type is an int family's (Arbace's patch 0010, the decompiler route's
++    // t05892)
++    private static void markEmptySwitchSelector(Exprent exprent, VarExprent left, Exprent right) {
++        if (exprent instanceof AssignmentExprent assign && assign.getCondType() == null && left.isStack() && left.getLVT() == null
++                && !(right instanceof FunctionExprent func && (func.getFuncType().isPPMM() || func.getFuncType() == FunctionExprent.FunctionType.CAST))
++                && !(right instanceof ConstExprent)) {
++            assign.setEmptySwitchSelector();
++        }
++    }
+ }
+--- a/decompiler/modules/decompiler/exps/AssignmentExprent.java
++++ b/decompiler/modules/decompiler/exps/AssignmentExprent.java
+@@ -16,6 +16,7 @@ import decompiler.struct.StructMethod;
+ import decompiler.struct.attr.StructLocalVariableTableAttribute;
+ import decompiler.struct.gen.CodeType;
+ import decompiler.struct.gen.MethodDescriptor;
++import decompiler.struct.gen.TypeFamily;
+ import decompiler.struct.gen.VarType;
+ import decompiler.struct.gen.generics.GenericClassDescriptor;
+ import decompiler.struct.gen.generics.GenericMethodDescriptor;
+@@ -36,6 +37,7 @@ public class AssignmentExprent extends Exprent {
+     private Exprent left;
+     private Exprent right;
+     private FunctionExprent.FunctionType condType = null;
++    private boolean emptySwitchSelector = false;
+     private VarType foldedLeftType = null;
+ 
+     public AssignmentExprent(Exprent left, Exprent right, BitSet bytecodeOffsets) {
+@@ -100,9 +102,18 @@ public class AssignmentExprent extends Exprent {
+     public Exprent copy() {
+         AssignmentExprent copy = new AssignmentExprent(this.left.copy(), this.right.copy(), this.condType, this.bytecode);
+         copy.foldedLeftType = this.foldedLeftType;
++        copy.emptySwitchSelector = this.emptySwitchSelector;
+         return copy;
+     }
+ 
++    public boolean isEmptySwitchSelector() {
++        return this.emptySwitchSelector;
++    }
++
++    public void setEmptySwitchSelector() {
++        this.emptySwitchSelector = true;
++    }
++
+     @Override
+     public int getPrecedence() {
+         return 13;
+@@ -2598,6 +2609,7 @@ public class AssignmentExprent extends Exprent {
+         if (!(pinInferredType instanceof GenericType pinInferred) || !pinInferred.value.equals(pinDeclared.value) || pinInferred.arrayDim != pinDeclared.arrayDim || pinInferred.getArguments().size() != pinDeclared.getArguments().size() || pinInferred.getWildcard() != 4) {
+             return;
+         } else {
++            label110:
+             for (int i = 0; i < pinDeclared.getArguments().size(); i++) {
+                 VarType pinSlot = pinDeclared.getArguments().get(i);
+                 VarType pinSeen = pinInferred.getArguments().get(i);
+@@ -2652,6 +2664,13 @@ public class AssignmentExprent extends Exprent {
+ 
+     @Override
+     public TextBuffer toJava(int indent) {
++        if (this.emptySwitchSelector && this.right.getExprType().typeFamily == TypeFamily.INTEGER && this.right.getExprType().arrayDim == 0) {
++            TextBuffer selector = new TextBuffer();
++            selector.append("switch (").append(this.right.toJava(indent)).append(") {}");
++            selector.addBytecodeMapping(this.bytecode);
++            return selector;
++        }
++
+         inferDefinitionGenerics(this.left, this.right);
+         VarType leftType = this.left.getInferredExprType(null);
+         pinVariableIdentityLambda(this.left, this.right, leftType);

@@ -1,0 +1,132 @@
+alliin 6b82f937's decompiler, Arbace's patch 0046 (JV7, 2026-12-11: the two controls of patch 0045's SelfContinueAfterForeach
+and SelfWrittenContinue, a then ending in a loop's continue before the rest of the loop's body, decompiled as an if/else whose
+code differs; bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+- IfHelper.pairWrittenContinue: an if/else whose then ends in the innermost loop's implicit continue is one if whose then
+  continues, then the else's statements, when the class file shows the continue written: the condition's instanceof binding
+  freed before the else, its slot taken again there (bindingFreedBeforeElse: javac holds the binding's slot through an else;
+  SelfWrittenContinueControl), or the then's goto past the else's end, where a goto of its own to the same target follows a
+  local scope closing (thenJumpsPastScopeEnd: an else's then would have jumped to the scope's end, where javac resolved its
+  pending jump; SelfContinueAfterForeachControl). Its controls, SelfWrittenContinueElse and SelfContinueAfterForeachElse,
+  write the else and keep it. Each repro fails with its part of this patch taken out alone (JV7's ablation), and without
+  this patch.
+
+
+The series' text is in the decompiler's normal form (JV7, 2026-12-11): the tree it makes is the patched decompiler's own output
+for that tree's class files (javac -g), so that check self holds the 281 sources byte for byte and its fixpoint. Each change of
+that form is carried by the patch that last touched its lines, or, for a file whose forms would leave a tree of the series
+that javac refuses, by the last patch that changes the file; every tree of the series compiles. The comments the patches wrote
+and some spellings (constants folded, nested classes qualified, imports) are the printer's.
+--- a/decompiler/modules/decompiler/IfHelper.java
++++ b/decompiler/modules/decompiler/IfHelper.java
+@@ -3281,6 +3281,9 @@
+                     } else if (pairTryContinue(ifSt)) {
+                         changed = true;
+                         prettifyIfs(ifSt.getParent(), insideSwitch);
++                    } else if (pairWrittenContinue(ifSt)) {
++                        changed = true;
++                        prettifyIfs(ifSt.getParent(), insideSwitch);
+                     } else if (pairExitIf(owner, ifSt)) {
+                         changed = true;
+                         prettifyIfs(ifSt, insideSwitch);
+@@ -3515,6 +3518,99 @@
+         return true;
+     }
+ 
++    private static boolean pairWrittenContinue(IfStatement ifSt) {
++        Statement thenStat = ifSt.getIfstat();
++        Statement elseStat = ifSt.getElsestat();
++        if (ifSt.iftype != 1 || thenStat == null || elseStat == null || ifSt.isLabeled() || ifSt.isEmptyThen() || ifSt.isPatternElse()) {
++            return false;
++        }
++
++        if (thenStat.isLabeled() || elseStat.isLabeled() || !thenStat.getLabelEdges().isEmpty() || !elseStat.getLabelEdges().isEmpty() || exitsAlways(thenStat)) {
++            return false;
++        }
++
++        Statement tail = thenStat;
++
++        for (; tail instanceof SequenceStatement && !tail.getStats().isEmpty(); tail = tail.getStats().getLast()) {
++            if (!tail.getAllSuccessorEdges().isEmpty()) {
++                return false;
++            }
++        }
++
++        List<StatEdge> edges = tail.getAllSuccessorEdges();
++        Statement loop = innermostLoop(tail);
++        if (edges.size() != 1 || loop == null) {
++            return false;
++        }
++
++        StatEdge cont = edges.get(0);
++        if (cont.explicit || cont.getType() != 8 || cont.closure != loop || cont.getDestination() != loop) {
++            return false;
++        }
++
++        if (!bindingFreedBeforeElse(ifSt) && !thenJumpsPastScopeEnd(ifSt)) {
++            return false;
++        }
++
++        StatEdge elseEdge = ifSt.getElseEdge();
++        SequenceStatement seq = new SequenceStatement(ifSt, elseStat);
++        ifSt.iftype = 0;
++        ifSt.getStats().removeWithKey(Integer.valueOf(elseStat.id));
++        ifSt.setElsestat(null);
++        ifSt.setElseEdge(null);
++        ifSt.replaceWith(seq);
++        elseEdge.changeSource(ifSt);
++        seq.setAllParent();
++        cont.explicit = true;
++        cont.labeled = false;
++        return true;
++    }
++
++    private static boolean thenJumpsPastScopeEnd(IfStatement ifSt) {
++        RootStatement root = ifSt.getTopParent();
++        FullInstructionSequence seq = root == null ? null : methodSequence(root);
++        StructLocalVariableTableAttribute lvt = root == null ? null : root.mt.getLocalVariableAttr();
++        if (seq == null || lvt == null) {
++            return false;
++        }
++
++        BitSet then = new BitSet();
++        BitSet rest = new BitSet();
++        ifSt.getIfstat().getOffset(then);
++        ifSt.getElsestat().getOffset(rest);
++        if (then.isEmpty() || rest.isEmpty() || then.length() > rest.nextSetBit(0)) {
++            return false;
++        }
++
++        Integer first = seq.offsetToIndex().get(Integer.valueOf(rest.nextSetBit(0)));
++        if (first == null || first < 1) {
++            return false;
++        }
++
++        Instruction exit = seq.getInstr(first - 1);
++        if (!(exit instanceof JumpInstruction jump) || exit.opcode != 167 && exit.opcode != 200 || exit.startOffset < then.nextSetBit(0)) {
++            return false;
++        } else {
++            int join = first;
++
++            while (join < seq.length() && seq.getInstr(join).startOffset < rest.length()) {
++                join++;
++            }
++
++            while (join < seq.length() && passedAtJoin(seq, join, first)) {
++                join++;
++            }
++
++            if (join >= seq.length() || jump.destination <= join || !(seq.getInstr(join) instanceof JumpInstruction after) || after.opcode != 167 && after.opcode != 200 || after.destination != jump.destination) {
++                return false;
++            }
++
++            int at = seq.getInstr(join).startOffset;
++            int from = then.nextSetBit(0);
++            return lvt.getVariables().anyMatch(local -> local.getStart() < from && local.getEnd() == at);
++        }
++    }
++
+     private static StatEdge onlyContinue(Statement stat) {
+         List<StatEdge> edges = stat.getAllSuccessorEdges();
+         if (edges.size() != 1) {

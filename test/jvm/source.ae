@@ -6,31 +6,37 @@
 ;;              normalised away), stated over repr/jvm's symbolic forms: the class's displayed flags, name, super, interfaces and
 ;;              Signature; each field in order (displayed flags, name, descriptor, Signature, ConstantValue); each method in order
 ;;              (displayed flags, name, descriptor, Signature, Exceptions, its instructions with their operands as data and its
-;;              exception table, labels numbered in order). Not in it, as javap does not print them: the debug attributes,
-;;              SourceFile, StackMapTable, max_stack and max_locals, InnerClasses, NestMembers and NestHost, MethodParameters,
+;;              exception table, labels numbered in order). Not in it, as javap -p -c does not print them: the debug
+;;              attributes, StackMapTable, max_stack and max_locals, InnerClasses, NestMembers and NestHost, MethodParameters,
 ;;              annotations, BootstrapMethods' place (an invokedynamic's bootstrap is in its operand), the flags javap does not
-;;              display (synthetic, bridge, enum, ACC_SUPER)
+;;              display (synthetic, bridge, enum, ACC_SUPER); nor SourceFile, which javap does print (its "Compiled from" line)
+;;              but which is no part of the code, unless --source-file: the decompiler route's (bin/jvmi aot's step 3), whose
+;;              same code requires SourceFile equal too (a class whose SourceFile differs code-differs, cause SourceFile)
 ;;   same class reported beside: every attribute but the debug ones (LineNumberTable, LocalVariableTable, LocalVariableTypeTable,
-;;              CharacterRangeTable) and SourceFile equal (arbace.repr.jvm.symbolic/code-view: the frames as types at labels, the
-;;              widths set aside), against the pinned platform's class file
+;;              CharacterRangeTable) equal (arbace.repr.jvm.symbolic/code-view: the frames as types at labels, the widths set
+;;              aside), against the pinned platform's class file; SourceFile too with --source-file (the decompiler route's, bin/jvmi
+;;              aot: its reference, the eval's class file, and its recompiled one are both compiled without -g, javac's default
+;;              -g:source,lines, so both carry it, and a wrong one is a decompiler's fault, as patch 0041's file names were, which
+;;              setting it aside would hide), not without (the source level's: its variant is compiled with -g:vars, which writes
+;;              no SourceFile, and the pinned platform's class file has one, so the two could never agree)
 ;;   byte identity
 ;;              reported beside: the recompiled file byte for byte the platform variant's (JVS12 (b): the platform compiled again
 ;;              with -g:vars, whose class files carry no line numbers or SourceFile, so that a decompiled file can be identical)
 ;;
 ;; A script, run as
 ;;
-;;   EXE test/jvm/source.ae check LIST OUT
+;;   EXE test/jvm/source.ae check LIST OUT [--source-file]
 ;;       LIST: NAME<tab>PINNED<tab>VARIANT<tab>RECOMPILED<tab>RESULT<tab>REASON a line, NAME MODULE/PATH.class, PINNED the own
 ;;       platform's class file, VARIANT the variant's, RECOMPILED javac on Arbace's or "-", RESULT the harness's verdict when there
 ;;       is no recompiled file (refused, no-source, absent) else "-"; OUT the rows
 ;;       NAME<tab>RESULT<tab>REASON<tab>LEVEL<tab>CAUSES<tab>VARIANT, RESULT pass (same code) or a class, LEVEL ident (byte for byte),
 ;;       same (same class), code (same code only) or none, CAUSES why the next level is not reached (space-separated), VARIANT 1
 ;;       when the variant's class is the pinned one's same class (the variant check)
-;;   EXE test/jvm/source.ae control LIST OUT
+;;   EXE test/jvm/source.ae control LIST OUT [--source-file]
 ;;       the negative controls, a judge each, for the first rows with a recompiled file: same code against the next row's class;
 ;;       same code with one instruction's reference changed; same class with the class's last non-debug attribute removed (else its
-;;       minor version changed); byte identity with one byte changed: a row a control, NAME<tab>RESULT, RESULT fail when the judge
-;;       failed as it must
+;;       minor version changed); with --source-file, same class and same code with the recompiled class's SourceFile changed
+;;       (added when it has none); byte identity with one byte changed: a row a control, NAME<tab>RESULT, RESULT fail when the judge failed as it must
 ;;   EXE test/jvm/source.ae judge ROWS CONTROLS RECORDS CLASSES BY [--record] [--only] MODULE...
 ;;       the rows judged against RECORDS (test/jvm/source-results.edn): each module's counts and each class's row the record's
 ;;       (--only: a partial run, its rows alone), every non-pass in a class of CLASSES (test/jvm/divergences-source.edn), every
@@ -94,10 +100,14 @@
                       (when-let [c (attr as 'Code)] (code-insns c))]))}))
 
 (defn class-view
-  "Every attribute but the debug ones and SourceFile (the same class)."
-  [form]
-  (apply list (map (fn [x] (if (and (seq? x) (= 'attrs (first x))) (apply list 'attrs (remove #(= 'SourceFile (first %)) (rest x))) x))
-                   (sym/code-view form))))
+  "Every attribute but the debug ones (the same class), and but SourceFile unless source-file? (the route's, --source-file: see the
+  header)."
+  ([form] (class-view form false))
+  ([form source-file?]
+   (if source-file?
+     (sym/code-view form)
+     (apply list (map (fn [x] (if (and (seq? x) (= 'attrs (first x))) (apply list 'attrs (remove #(= 'SourceFile (first %)) (rest x))) x))
+                      (sym/code-view form))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the causes: where two views differ
@@ -167,9 +177,18 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the judge of one class
 
+(defn- source-file-differs
+  "With --source-file (the route's judge), why the two classes' SourceFile differ, else nil: javap -p -c's view leaves the
+  attribute out (its \"Compiled from\" line set aside), so the route's same code requires it beside (a decompiler's fault such as
+  patch 0041's file names)."
+  [fp fr]
+  (let [a (attr (section fp 'attrs) 'SourceFile) b (attr (section fr 'attrs) 'SourceFile)]
+    (when (not= a b) (str "SourceFile differs: " (pr-str (second a)) " against " (pr-str (second b))))))
+
 (defn judge-one
   "{:result :pass|:code-differs|:unreadable :why :level :ident|:same|:code|:none :causes #{...} :variant bool}"
-  [^bytes pin ^bytes var ^bytes rc]
+  ([pin var rc] (judge-one pin var rc false))
+  ([^bytes pin ^bytes var ^bytes rc sf?]
   (let [fp (try (forms pin) (catch Exception e e))
         fv (try (forms var) (catch Exception e e))
         fr (try (forms rc) (catch Exception e e))]
@@ -177,30 +196,35 @@
       (instance? Exception fp) {:result :unreadable :why (str "the platform's class: " (.getMessage ^Exception fp)) :level :none}
       (instance? Exception fr) {:result :unreadable :why (str "the recompiled class: " (.getMessage ^Exception fr)) :level :none}
       :else
-      (let [variant? (and (not (instance? Exception fv)) (= (class-view fp) (class-view fv)))
+      (let [variant? (and (not (instance? Exception fv)) (= (class-view fp sf?) (class-view fv sf?)))
             jp (javap-view fp) jr (javap-view fr)]
-        (if (not= jp jr)
+        (cond
+          (not= jp jr)
           (let [[cs m] (javap-causes jp jr)]
             {:result :code-differs :why (str "javap's view differs: " (str/join " " (map name (sort cs))) (when m (str "; first " m)))
              :level :none :causes cs :variant variant?})
-          (if (not= (class-view fp) (class-view fr))
-            {:result :pass :level :code :causes (class-causes (class-view fp) (class-view fr)) :variant variant?}
+          (and sf? (source-file-differs fp fr))
+          {:result :code-differs :why (source-file-differs fp fr) :level :none :causes #{:SourceFile} :variant variant?}
+          :else
+          (if (not= (class-view fp sf?) (class-view fr sf?))
+            {:result :pass :level :code :causes (class-causes (class-view fp sf?) (class-view fr sf?)) :variant variant?}
             (if (and var (java.util.Arrays/equals var rc))
               {:result :pass :level :ident :causes #{} :variant variant?}
               {:result :pass :level :same :variant variant?
-               :causes (if (instance? Exception fv) #{:no-variant} (ident-causes fv fr))})))))))
+               :causes (if (instance? Exception fv) #{:no-variant} (ident-causes fv fr))}))))))))
 
 (defn- read-or-nil ^bytes [^String p] (when (and (seq p) (not= "-" p) (.exists (java.io.File. p))) (jvm/slurp-bytes p)))
 
-(defn check [list-file out-file]
+(defn check [list-file out-file & [opt]]
+  (let [sf? (= "--source-file" opt)]
   (with-open [w (arbace.java.io/writer out-file)]
     (doseq [[nm pin var rc res why] (tsv-rows list-file)]
       (let [r (if-let [rb (read-or-nil rc)]
-                (try (judge-one (jvm/slurp-bytes pin) (read-or-nil var) rb)
+                (try (judge-one (jvm/slurp-bytes pin) (read-or-nil var) rb sf?)
                      (catch Throwable e {:result :crash :why (str (.getName (class e)) ": " (.getMessage e)) :level :none}))
                 {:result (keyword (if (= "-" res) "absent" res)) :why why :level :none})]
         (.write w (str nm "\t" (name (:result r)) "\t" (tsv (or (:why r) "")) "\t" (name (:level r)) "\t"
-                       (str/join " " (map name (sort (:causes r)))) "\t" (if (:variant r) 1 0) "\n"))))))
+                       (str/join " " (map name (sort (:causes r)))) "\t" (if (:variant r) 1 0) "\n")))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the negative controls
@@ -235,8 +259,20 @@
       (apply list (map (fn [x] (if (and (seq? x) (= 'attrs (first x))) (apply list 'attrs (remove #(identical? victim %) (rest x))) x)) form))
       (apply list (assoc (vec form) 1 (update (second form) :minor inc))))))
 
-(defn controls [list-file out-file]
-  (let [rows (vec (filter #(read-or-nil (nth % 3)) (tsv-rows list-file)))
+(defn- wrong-source-file
+  "The forms with the class's SourceFile changed (one added when it has none): a recompiled class from a file of another name."
+  [form]
+  (let [as (section form 'attrs)
+        sf (attr as 'SourceFile)
+        wrong (list 'SourceFile (str "Mutant" (if (string? (second sf)) (second sf) ".java")))]
+    (apply list (map (fn [x] (if (and (seq? x) (= 'attrs (first x)))
+                               (apply list 'attrs (if sf (map #(if (identical? sf %) wrong %) (rest x)) (concat (rest x) [wrong])))
+                               x))
+                     form))))
+
+(defn controls [list-file out-file & [opt]]
+  (let [sf? (= "--source-file" opt)
+        rows (vec (filter #(read-or-nil (nth % 3)) (tsv-rows list-file)))
         n (min 12 (count rows))]
     (with-open [w (arbace.java.io/writer out-file)]
       (doseq [i (range n)]
@@ -249,7 +285,11 @@
           (when (not= nm nm2)
             (out (str "same-code against " nm2) (not= (javap-view (forms (jvm/slurp-bytes pin2))) (javap-view fr))))
           (out "same-code with a reference changed" (not= (javap-view fp) (javap-view (mutate-ref fr))))
-          (out "same-class with an attribute removed" (not= (class-view fp) (class-view (drop-attr fr))))
+          (out "same-class with an attribute removed" (not= (class-view fp sf?) (class-view (drop-attr fr) sf?)))
+          (when sf?
+            (let [wf (wrong-source-file fr)]
+              (out "same-class with a wrong SourceFile" (not= (class-view fp sf?) (class-view wf sf?)))
+              (out "same code with a wrong SourceFile" (or (not= (javap-view fp) (javap-view wf)) (some? (source-file-differs fp wf))))))
           (let [vb (or (read-or-nil var) rb)
                 b2 (aclone ^bytes vb)
                 k (quot (alength b2) 2)]

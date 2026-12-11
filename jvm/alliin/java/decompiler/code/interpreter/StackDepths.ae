@@ -1,14 +1,16 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/code/interpreter/StackDepths.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/code/interpreter/StackDepths.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0043-switch-expression-spill.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.code.interpreter)
 
 (import '(decompiler.code ExceptionHandler
                           FullInstructionSequence
+                          Instruction
                           JumpInstruction
                           SwitchInstruction)
         '(decompiler.struct StructClass StructMethod)
         '(decompiler.struct.gen CodeType DataPoint VarType)
-        '(java.util ArrayDeque Deque HashMap Map))
+        '(decompiler.util.collections ListStack)
+        '(java.util ArrayDeque ArrayList Deque HashMap HashSet List Map Set))
 
 (defclass ^:public ^:final StackDepths
   (method ^:public ^:static of ^{:tag (Map Integer Integer)} [^StructClass cl ^StructMethod mt
@@ -62,6 +64,249 @@
                     (when-not (.canFallThrough instr) (break))
                     (set! i (unchecked-inc-int i))))))
             depths))))
+
+  (method ^:public ^:static switchExpressionEnds ^{:tag (Map Integer (Set Integer))} [^StructClass cl
+                                                                                      ^StructMethod mt
+                                                                                      ^FullInstructionSequence seq]
+    (StackDepths/switchExpressionEnds cl mt seq (^:diamond HashMap.)))
+
+  (method ^:public ^:static switchExpressionEnds ^{:tag (Map Integer (Set Integer))} [^StructClass cl
+                                                                                      ^StructMethod mt
+                                                                                      ^FullInstructionSequence seq
+                                                                                      ^{:tag (Map Integer int/1)} spills]
+    (let [^{:tag (Map Integer (Set Integer))} ends (^:diamond HashMap.)]
+      (if (or (nil? seq) (.isEmpty seq))
+          ends
+          (let [count (.length seq)
+                before (new DataPoint/1 count)
+                pending (new DataPoint/1 count)
+                ^{:tag (Deque Integer)} work (^:diamond ArrayDeque.)]
+            (aset pending 0 (DataPoint/getInitialDataPoint cl mt))
+            (.push work (Integer/valueOf 0))
+            (for-each [^ExceptionHandler handler (.getHandlers (.exceptionTable seq))]
+              (let [at (.handler handler)]
+                (when (and (and (>= at 0) (< at count)) (nil? (aget pending at)))
+                  (let [caught (DataPoint.)]
+                    (.push (.getStack caught) (VarType. CodeType/OBJECT 0 "java/lang/Throwable"))
+                    (aset pending at caught)
+                    (.push work (Integer/valueOf at))))))
+            (try
+              (while (not (.isEmpty work))
+                (let [^:mutable i (.intValue (cast Integer (.pop work)))
+                      data (aget pending i)]
+                  (aset pending i nil)
+                  (while (and (and (some? data) (< i count)) (nil? (aget before i)))
+                    (aset before i (.copy data))
+                    (let [instr (.getInstr seq i)]
+                      (InstructionImpact/stepTypes data instr (.getPool cl))
+                      (if-instance [^JumpInstruction jump instr]
+                        (StackDepths/seedAt pending before work count (.-destination jump) data)
+                        (when-instance [^SwitchInstruction branch instr]
+                          (StackDepths/seedAt pending
+                                              before
+                                              work
+                                              count
+                                              (.getDefaultDestination branch)
+                                              data)
+                          (for-each [^int at (.getDestinations branch)]
+                            (StackDepths/seedAt pending before work count at data))))
+                      (when-not (.canFallThrough instr) (break))
+                      (set! i (unchecked-inc-int i))))))
+              (loop [^int s 0]
+                (when (< s count)
+                  (when-instance [^SwitchInstruction spilled (.getInstr seq s)]
+                    (when (some? (aget before s))
+                      (when (== (.size (.getStack (aget before s))) 1)
+                        (let [spill (StackDepths/spill seq before s spilled)]
+                          (when (some? spill)
+                            (.put spills (Integer/valueOf s) spill)
+                            (.put ends
+                                  (Integer/valueOf s)
+                                  (Set/of
+                                    (Integer/valueOf
+                                      (aget spill (unchecked-subtract-int (alength spill) 1))))))
+                          (continue (unchecked-inc-int s))))))
+                  (if-instance [^SwitchInstruction branch (.getInstr seq s)]
+                    (cond
+                      (nil? (aget before s)) (recur (unchecked-inc-int s))
+                      (< (.size (.getStack (aget before s))) 2) (recur (unchecked-inc-int s))
+                      :else
+                        (let [outer (unchecked-subtract-int (.size (.getStack (aget before s))) 1)
+                              ^{:tag (Set Integer)} found (^:diamond HashSet.)
+                              ^{:tag (Set Integer)} seen (^:diamond HashSet.)
+                              ^{:tag (Set Integer)} jumped (^:diamond HashSet.)
+                              ^{:tag (Deque Integer)} walk (^:diamond ArrayDeque.)]
+                          (.push walk (Integer/valueOf (.getDefaultDestination branch)))
+                          (for-each [^int at (.getDestinations branch)]
+                            (.push walk (Integer/valueOf at)))
+                          (while (not (.isEmpty walk))
+                            (let [j (.intValue (cast Integer (.pop walk)))]
+                              (when-not (or (or (or (< j 0) (>= j count)) (nil? (aget before j)))
+                                            (not (.add seen (Integer/valueOf j))))
+                                (let [instr (.getInstr seq j)]
+                                  (when-not (or (== (.-opcode instr) 191)
+                                                (and
+                                                  (>= (.-opcode instr) 172)
+                                                  (<= (.-opcode instr) 177)))
+                                    (if (< (StackDepths/keeps (aget before j) instr cl) outer)
+                                        (when-not (.contains jumped (Integer/valueOf j))
+                                          (.add found (Integer/valueOf j)))
+                                        (do
+                                          (if-instance [^JumpInstruction jump instr]
+                                            (do
+                                              (.push walk (Integer/valueOf (.-destination jump)))
+                                              (.add jumped (Integer/valueOf (.-destination jump))))
+                                            (when-instance [^SwitchInstruction inner instr]
+                                              (.push
+                                                walk
+                                                (Integer/valueOf (.getDefaultDestination inner)))
+                                              (.add
+                                                jumped
+                                                (Integer/valueOf (.getDefaultDestination inner)))
+                                              (for-each [^int at (.getDestinations inner)]
+                                                (.push walk (Integer/valueOf at))
+                                                (.add jumped (Integer/valueOf at)))))
+                                          (when (.canFallThrough instr)
+                                            (.push walk (Integer/valueOf (unchecked-add-int j 1)))))))))))
+                          (if (not (.isEmpty found))
+                              (do
+                                (.put ends (Integer/valueOf s) found)
+                                (recur (unchecked-inc-int s)))
+                              (recur (unchecked-inc-int s)))))
+                    (recur (unchecked-inc-int s)))))
+              (catch RuntimeException e (return (^:diamond HashMap.))))
+            ends))))
+
+  (method ^:private ^:static isLoad ^boolean [^Instruction instr]
+    (and (and (>= (.-opcode instr) 21) (<= (.-opcode instr) 25)) (> (.operandsCount instr) 0)))
+
+  (method ^:private ^:static isStore ^boolean [^Instruction instr]
+    (and (and (>= (.-opcode instr) 54) (<= (.-opcode instr) 58)) (> (.operandsCount instr) 0)))
+
+  (method ^:private ^:static spill ^int/1 [^FullInstructionSequence seq ^DataPoint/1 before ^int s
+                                           ^SwitchInstruction branch]
+    (let [^:mutable q (unchecked-subtract-int s 1)]
+      (while (and (and (>= q 0) (some? (aget before q)))
+                  (not (.isEmpty (.getStack (aget before q)))))
+        (when (or (instance? JumpInstruction (.getInstr seq q))
+                  (instance? SwitchInstruction (.getInstr seq q)))
+          (return nil))
+        (set! q (unchecked-dec-int q)))
+      (when-not (or (< q 0) (nil? (aget before q)))
+        (let [^{:tag (List Integer)} run (^:diamond ArrayList.)
+              ^:mutable ^int depth 0]
+          (loop [^int i (unchecked-subtract-int q 1)]
+            (when (and (and (and (and (>= i 0) (some? (aget before i)))
+                                 (StackDepths/isStore (.getInstr seq i)))
+                            (> (.size (.getStack (aget before i))) depth))
+                       (== (.size (.getStack (aget before (unchecked-add-int i 1)))) depth))
+              (.add run (Integer/valueOf (.operand (.getInstr seq i) 0)))
+              (set! depth (.size (.getStack (aget before i))))
+              (recur (unchecked-dec-int i))))
+          (when-not (.isEmpty run)
+            (let [count (.length seq)
+                  ^{:tag (Set Integer)} seen (^:diamond HashSet.)
+                  ^{:tag (Deque Integer)} walk (^:diamond ArrayDeque.)]
+              (.push walk (Integer/valueOf (.getDefaultDestination branch)))
+              (for-each [^int at (.getDestinations branch)] (.push walk (Integer/valueOf at)))
+              (let [^:mutable ^int end -1
+                    ^:mutable ^int result -1
+                    ^:mutable ^int n -1]
+                (while (not (.isEmpty walk))
+                  (let [j (.intValue (cast Integer (.pop walk)))]
+                    (when-not (or (or (or (< j 0) (>= j count)) (nil? (aget before j)))
+                                  (not (.add seen (Integer/valueOf j))))
+                      (let [instr (.getInstr seq j)]
+                        (if (and (and (StackDepths/isLoad instr)
+                                      (== (.operand instr 0)
+                                          (.intValue (cast Integer (.get run 0)))))
+                                 (.isEmpty (.getStack (aget before j))))
+                            (let [^:mutable ^int k 0]
+                              (while (and (and (and
+                                                 (< k (.size run))
+                                                 (< (unchecked-add-int j k) count))
+                                               (StackDepths/isLoad
+                                                 (.getInstr seq (unchecked-add-int j k))))
+                                          (== (.operand (.getInstr seq (unchecked-add-int j k)) 0)
+                                              (.intValue (cast Integer (.get run k)))))
+                                (set! k (unchecked-inc-int k)))
+                              (if (or (or (== k 0) (>= (unchecked-add-int j k) count))
+                                      (not (StackDepths/isLoad
+                                             (.getInstr seq (unchecked-add-int j k)))))
+                                  (return nil)
+                                  (let [value (.operand (.getInstr seq (unchecked-add-int j k)) 0)
+                                        ^Instruction after (when (<
+                                                                   (unchecked-add-int
+                                                                     (unchecked-add-int j k)
+                                                                     1)
+                                                                   count)
+                                                             (.getInstr
+                                                               seq
+                                                               (unchecked-add-int
+                                                                 (unchecked-add-int j k)
+                                                                 1)))
+                                        ^int target (if (and
+                                                          (some? after)
+                                                          (== (.-opcode after) 167))
+                                                        (if-instance [^JumpInstruction jump after]
+                                                          (.-destination jump)
+                                                          (unchecked-add-int
+                                                            (unchecked-add-int j k)
+                                                            1))
+                                                        (unchecked-add-int
+                                                          (unchecked-add-int j k)
+                                                          1))]
+                                    (when (and (>= n 0)
+                                               (or
+                                                 (or (not (== n k)) (not (== result value)))
+                                                 (not (== end target))))
+                                      (return nil))
+                                    (set! n k)
+                                    (set! result value)
+                                    (set! end target))))
+                            (do
+                              (if-instance [^JumpInstruction jump instr]
+                                (.push walk (Integer/valueOf (.-destination jump)))
+                                (when-instance [^SwitchInstruction inner instr]
+                                  (.push walk (Integer/valueOf (.getDefaultDestination inner)))
+                                  (for-each [^int at (.getDestinations inner)]
+                                    (.push walk (Integer/valueOf at)))))
+                              (when (.canFallThrough instr)
+                                (.push walk (Integer/valueOf (unchecked-add-int j 1))))))))))
+                (when-not (or (or (or (or (<= n 0) (< end 0)) (>= end count))
+                                  (nil? (aget before end)))
+                              (< (.size (.getStack (aget before end))) (unchecked-add-int n 1)))
+                  (let [spill (new int/1 (unchecked-add-int n 3))]
+                    (aset spill 0 result)
+                    (aset spill 1 n)
+                    (loop [^int k 0]
+                      (when (< k n)
+                        (aset spill (unchecked-add-int 2 k) (.intValue (cast Integer (.get run k))))
+                        (recur (unchecked-inc-int k))))
+                    (aset spill (unchecked-add-int n 2) end)
+                    spill)))))))))
+
+  (method ^:private ^:static keeps ^int [^DataPoint at ^Instruction instr ^StructClass cl]
+    (let [probe (.copy at)
+          ^{:tag (ListStack VarType)} stack (^:diamond ListStack.)]
+      (for-each [^VarType type (.getStack probe)]
+        (.add stack (VarType. (.-type type) (.-arrayDim type) (.-value type))))
+      (.setStack probe stack)
+      (let [^{:tag (ListStack VarType)} old (^:diamond ListStack. stack)]
+        (InstructionImpact/stepTypes probe instr (.getPool cl))
+        (let [^{:tag (ListStack VarType)} now (.getStack probe)
+              ^:mutable ^int k 0]
+          (while (and (and (< k (.size old)) (< k (.size now)))
+                      (identical? (.get now k) (.get old k)))
+            (set! k (unchecked-inc-int k)))
+          k))))
+
+  (method ^:private ^:static seedAt ^void [^DataPoint/1 pending ^DataPoint/1 before
+                                           ^{:tag (Deque Integer)} work ^int count ^int at
+                                           ^DataPoint data]
+    (when (and (and (and (>= at 0) (< at count)) (nil? (aget before at))) (nil? (aget pending at)))
+      (aset pending at (.copy data))
+      (.push work (Integer/valueOf at))))
 
   (method ^:private ^:static seed ^void [^DataPoint/1 pending ^boolean/1 seen
                                          ^{:tag (Deque Integer)} work ^int count ^int at

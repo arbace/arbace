@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/vars/VarDefinitionHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/vars/VarDefinitionHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0012-declared-below-higher-slot.patch jvm/alliin/patches/0020-constant-local-not-final.patch jvm/alliin/patches/0021-reassigned-binding.patch jvm/alliin/patches/0039-continue-after-init-split.patch jvm/alliin/patches/0044-scoped-hoist-and-loop-end.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler.vars)
 
@@ -25,6 +25,7 @@
                                              FieldExprent
                                              FunctionExprent
                                              FunctionExprent$FunctionType
+                                             IfExprent
                                              InvocationExprent
                                              NewExprent
                                              Pattern
@@ -51,8 +52,15 @@
                                  StructMethodParametersAttribute$Entry)
         '(decompiler.struct.gen CodeType MethodDescriptor TypeFamily VarType)
         '(decompiler.struct.gen.generics GenericType)
-        '(decompiler.util ArrayHelper InterpreterUtil Pair StartEndPair StatementIterator)
+        '(decompiler.util ArrayHelper
+                          DataInputFullStream
+                          InterpreterUtil
+                          Pair
+                          StartEndPair
+                          StatementIterator)
         '(decompiler.util.collections VBStyleCollection)
+        '(java.io IOException)
+        '(java.nio.file Files Path)
         '(java.util ArrayDeque
                     ArrayList
                     Arrays
@@ -70,7 +78,9 @@
                     Map
                     Map$Entry
                     Objects
+                    Optional
                     Set)
+        '(java.util.concurrent ConcurrentHashMap)
         '(java.util.function BiFunction Consumer Function Predicate ToIntFunction))
 
 (defclass ^:public VarDefinitionHelper
@@ -103,6 +113,9 @@
   (field ^:private ^:final ^{:tag (Set Integer)} chainPinnedVars (^:diamond HashSet.))
 
   (field ^:private ^:static ^:final ^VarExprent/1 NO_VARS (new VarExprent/1 0))
+
+  (field ^:private ^:static ^:final ^{:tag (Map String (Optional StructClass))} EVAL_CLASSES
+    (^:diamond ConcurrentHashMap.))
 
   (constructor ^:public [this ^RootStatement root ^StructMethod mt ^VarProcessor varproc]
     (this. root mt varproc true))
@@ -343,10 +356,116 @@
                 (when (and (some? store) (some? (.getLVT store)))
                   (.set slots (.-var (.getVersion (.getLVT store)))))))
             (for-each [^Integer index candidates]
-              (when-not (.zeroedWorkingLocal this (cast VarExprent (.get stores index)) slots)
+              (when (and (not
+                           (.zeroedWorkingLocal this (cast VarExprent (.get stores index)) slots))
+                         (not (.storedInEvalClass this (cast VarExprent (.get stores index)))))
                 (.setVarFinal (.-varproc this)
                               (VarVersionPair. index 0)
                               VarTypeProcessor$FinalType/EXPLICIT_FINAL))))))))
+
+  (method ^:private storedInEvalClass ^boolean [this ^VarExprent var]
+    (let [dir (DecompilerContext/getProperty "eval-classes")]
+      (if-instance [^String path dir]
+        (if (.isEmpty path)
+            false
+            (arbace.core/cond
+              (nil? var)
+              false
+              (nil? (.getLVT var))
+              false
+              :else
+              (let [seq (.getInstructionSequence (.-mt this))
+                    own (.getClass (DecompilerContext/getStructContext)
+                                   (.getClassQualifiedName (.-mt this)))
+                    evalClass (VarDefinitionHelper/evalClass path (.-mt this))
+                    ^FullInstructionSequence eval (when (some? evalClass)
+                                                    (VarDefinitionHelper/evalSequence
+                                                      evalClass
+                                                      (.-mt this)))]
+                (if (or (or (nil? seq) (nil? eval)) (nil? own))
+                    false
+                    (let [slot (.-var (.getVersion (.getLVT var)))
+                          ^:mutable ^int store -1]
+                      (loop [^int i 0]
+                        (when (< i (.length seq))
+                          (let [instr (.getInstr seq i)]
+                            (if (and (and (VarDefinitionHelper/isLocalStore instr)
+                                          (== (.operand instr 0) slot))
+                                     (== (unchecked-add-int (.-startOffset instr) (.-length instr))
+                                         (.getStart (.getLVT var))))
+                                (set! store i)
+                                (recur (unchecked-inc-int i))))))
+                      (if (< store 1)
+                          false
+                          (let [^{:tag (List String)} theirs (^:diamond ArrayList.)]
+                            (loop [^int i 1]
+                              (if (< i (.length eval))
+                                  (if (VarDefinitionHelper/isLocalStore (.getInstr eval i))
+                                      (do
+                                        (.add theirs
+                                              (VarDefinitionHelper/storeKey eval i evalClass))
+                                        (recur (unchecked-inc-int i)))
+                                      (recur (unchecked-inc-int i)))
+                                  nil))
+                            (let [^:mutable ^int j 0]
+                              (loop [^int i 1]
+                                (if (< i (.length seq))
+                                    (if (VarDefinitionHelper/isLocalStore (.getInstr seq i))
+                                        (let [kept (and
+                                                     (< j (.size theirs))
+                                                     (.equals
+                                                       (cast String (.get theirs j))
+                                                       (VarDefinitionHelper/storeKey seq i own)))]
+                                          (when kept (set! j (unchecked-inc-int j)))
+                                          (if (== i store)
+                                              (return kept)
+                                              (recur (unchecked-inc-int i))))
+                                        (recur (unchecked-inc-int i)))
+                                    nil))
+                              false))))))))
+        false)))
+
+  (method ^:private ^:static storeKey ^String [^FullInstructionSequence seq ^int index
+                                               ^StructClass cl]
+    (let [instr (.getInstr seq index)
+          value (.getInstr seq (unchecked-subtract-int index 1))
+          ^:mutable operand ""]
+      (arbace.core/cond
+        (and (>= (.-opcode value) 18) (<= (.-opcode value) 20))
+        (let [constant (.getPrimitiveConstant (.getPool cl) (.operand value 0))]
+          (set! operand (String/valueOf (when (some? constant) (.-value constant)))))
+        (or (== (.-opcode value) 16) (== (.-opcode value) 17))
+        (set! operand (String/valueOf (.operand value 0))))
+      (java-str (.-opcode instr) "/" (.-opcode value) "/" operand)))
+
+  (method ^:private ^:static evalClass ^StructClass [^String dir ^StructMethod mt]
+    (let [name (.replace (.getClassQualifiedName mt) \. \/)]
+      (cast StructClass
+            (.orElse (cast Optional
+                           (.computeIfAbsent EVAL_CLASSES
+                                             (java-str dir "|" name)
+                                             (lambda Function ^Optional [^String k]
+                                               (try
+                                                 (let [bytes (Files/readAllBytes
+                                                               (Path/of
+                                                                 dir
+                                                                 (new
+                                                                   String/1
+                                                                   [(java-str name ".class")])))]
+                                                   (Optional/of
+                                                     (StructClass/create
+                                                       (DataInputFullStream. bytes)
+                                                       true)))
+                                                 (catch [IOException RuntimeException] e
+                                                   (Optional/empty))))))
+                     nil))))
+
+  (method ^:private ^:static evalSequence ^FullInstructionSequence [^StructClass cl ^StructMethod mt]
+    (let [method (.getMethod cl (.getName mt) (.getDescriptor mt))]
+      (when (some? method)
+        (locking method
+          (try (.expandData method cl) (catch IOException e (return nil)))
+          (.getInstructionSequence method)))))
 
   (method ^:private findUnusedSlots ^void [this]
     (let [seq (.getInstructionSequence (.-mt this))]
@@ -744,13 +863,247 @@
                               (set! i (unchecked-inc-int i)))))))))))
         (set! i (unchecked-inc-int i)))))
 
+  (method ^:public hoistOutOfUnclosedLoops ^void [this ^Statement root]
+    (let [offsets (.getCodeOffsets (.-varproc this))
+          ^{:tag (Map Integer Integer)} jumps (.getJumpTargets (.-varproc this))]
+      (when-not (or (nil? offsets) (nil? jumps))
+        (let [^{:tag (List Statement)} stats (^:diamond ArrayList.)]
+          (VarDefinitionHelper/collectStatements root stats)
+          (for-each [^Statement stat stats]
+            (when-instance [^DoStatement loop stat]
+              (when (identical? (.getLooptype loop) DoStatement$Type/FOR)
+                (when (some? (.getConditionExprent loop))
+                  (when-instance [^AssignmentExprent init (.getInitExprent loop)]
+                    (when-instance [^VarExprent var (.getLeft init)]
+                      (when (.isDefinition var)
+                        (when (some? (.slotOf this var))
+                          (let [end (.codeEnd this offsets loop)
+                                ^int target (if (== end Integer/MAX_VALUE)
+                                                -1
+                                                (.exitElsewhere this offsets jumps loop end))]
+                            (when-not (< target 0)
+                              (let [^:mutable ^Statement outer loop]
+                                (if (< target (.-start (.getStartEndRange loop)))
+                                    (while (and (some? (.getParent outer))
+                                                (or
+                                                  (or
+                                                    (not (instance? DoStatement outer))
+                                                    (identical? outer loop))
+                                                  (> (.-start (.getStartEndRange outer)) target)))
+                                      (set! outer (.getParent outer)))
+                                    (while (and
+                                             (and
+                                               (some? (.getParent outer))
+                                               (not (instance? RootStatement (.getParent outer))))
+                                             (<= (.codeEnd this offsets (.getParent outer)) target))
+                                      (set! outer (.getParent outer))))
+                                (when-not (or (or
+                                                (identical? outer loop)
+                                                (instance? RootStatement outer))
+                                              (and
+                                                (not
+                                                  (instance? SequenceStatement (.getParent outer)))
+                                                (not (instance? SequenceStatement outer))))
+                                  (.setDefinition var false)
+                                  (let [decl (cast VarExprent (.copy var))]
+                                    (.setDefinition decl true)
+                                    (.add (.getVarDefinitions outer) decl))))))))))))))))))
+
+  (method ^:private ^:static collectStatements ^void [^Statement stat ^{:tag (List Statement)} out]
+    (.add out stat)
+    (for-each [^Statement st (.getStats stat)] (VarDefinitionHelper/collectStatements st out)))
+
+  (method ^:private exitElsewhere ^int [this ^int/1 offsets ^{:tag (Map Integer Integer)} jumps
+                                        ^DoStatement loop ^int end]
+    (let [cond (BitSet.)]
+      (.getBytecodeRange (.getConditionExprent loop) cond)
+      (let [range (.getStartEndRange loop)]
+        (if (or (.isEmpty cond) (nil? range))
+            -1
+            (let [last (unchecked-subtract-int (.length cond) 1)
+                  index (Arrays/binarySearch offsets
+                                             0
+                                             (unchecked-subtract-int (alength offsets) 1)
+                                             last)
+                  ^int after (if (and (>= index 0)
+                                      (< (unchecked-add-int index 1)
+                                         (unchecked-subtract-int (alength offsets) 1)))
+                                 (aget offsets (unchecked-add-int index 1))
+                                 -1)]
+              (for-each [^{:tag (Map$Entry Integer Integer)} jump (.entrySet jumps)]
+                (let [at (.intValue (cast Integer (.getKey jump)))
+                      to (.intValue (cast Integer (.getValue jump)))]
+                  (when (and (and (and (or (.get cond at) (== at after))
+                                       (.isConditionalJump (.-varproc this) at))
+                                  (or (< to (.-start range)) (>= to end)))
+                             (not (== to end)))
+                    (return to))))
+              -1)))))
+
+  (method ^:private codeEnd ^int [this ^int/1 offsets ^Statement stat]
+    (let [range (.getStartEndRange stat)]
+      (if (or (nil? range) (< (.-end range) 0))
+          Integer/MAX_VALUE
+          (let [^:mutable index (Arrays/binarySearch
+                                  offsets
+                                  0
+                                  (unchecked-subtract-int (alength offsets) 1)
+                                  (.-end range))]
+            (when (< index 0) (set! index (unchecked-subtract-int (unchecked-negate-int index) 2)))
+            (if (< index 0)
+                Integer/MAX_VALUE
+                (let [^{:tag (Map Integer Integer)} jumps (.getJumpTargets (.-varproc this))
+                      ^:mutable i (unchecked-add-int index 1)
+                      ^:mutable last stat]
+                  (while (and (and (and (not (instance? DoStatement last))
+                                        (not (.isEmpty (.getStats last))))
+                                   (some? (.getStartEndRange
+                                            (cast Statement (.getLast (.getStats last))))))
+                              (== (.-end (.getStartEndRange
+                                           (cast Statement (.getLast (.getStats last)))))
+                                  (.-end range)))
+                    (set! last (cast Statement (.getLast (.getStats last)))))
+                  (when (instance? DoStatement last)
+                    (let [^:mutable j i]
+                      (while (and (< j (unchecked-subtract-int (alength offsets) 1))
+                                  (not (.containsKey jumps (Integer/valueOf (aget offsets j)))))
+                        (set! j (unchecked-inc-int j)))
+                      (when (and (and (and (and (< j (unchecked-subtract-int (alength offsets) 1))
+                                                (> j i))
+                                           (not (.isConditionalJump
+                                                  (.-varproc this)
+                                                  (aget offsets j))))
+                                      (>= (.intValue
+                                            (cast
+                                              Integer
+                                              (.get jumps (Integer/valueOf (aget offsets j)))))
+                                          (.-start range)))
+                                 (<= (.intValue (cast
+                                                  Integer
+                                                  (.get jumps (Integer/valueOf (aget offsets j)))))
+                                     (.-end range)))
+                        (set! i j))))
+                  (while (and (and (and (< i (unchecked-subtract-int (alength offsets) 1))
+                                        (.containsKey jumps (Integer/valueOf (aget offsets i))))
+                                   (<= (.intValue
+                                         (cast Integer
+                                               (.get jumps (Integer/valueOf (aget offsets i)))))
+                                       (.-end range)))
+                              (not (.isConditionalJump (.-varproc this) (aget offsets i))))
+                    (set! i (unchecked-inc-int i)))
+                  (aget offsets i)))))))
+
+  (method ^:public hoistBelowHigherSlot ^void [this ^Statement root]
+    (when (some? (.getLocalVariableAttr (.-mt this)))
+      (let [^:mutable moved true]
+        (loop [^int round 0]
+          (when (and moved (< round 64))
+            (set! moved (.hoistBelowHigherSlot this root (^:diamond ArrayList.)))
+            (recur (unchecked-inc-int round)))))))
+
+  (method ^:private hoistBelowHigherSlot ^boolean [this ^Statement stat
+                                                   ^{:tag (List ScopedDef)} scope]
+    (let [mark (.size scope)
+          ^:mutable ^ScopedDef initDef nil]
+      (try
+        (for-each [^{:tag (List Exprent)} lst (Arrays/asList
+                                                (new
+                                                  List/1
+                                                  [(.getVarDefinitions stat) (.getExprents stat)]))]
+          (when (and (some? lst) (.scanList this lst stat scope)) (return true)))
+        (when-instance [^DoStatement loop stat]
+          (when-instance [^AssignmentExprent init (.getInitExprent loop)]
+            (when-instance [^VarExprent var (.getLeft init)]
+              (when (.isDefinition var)
+                (when (.hoistOver this var nil loop scope) (return true))
+                (let [slot (.slotOf this var)]
+                  (when (some? slot)
+                    (set! initDef (ScopedDef. nil var loop slot))
+                    (.add scope initDef)))))))
+        (let [flat (instance? SequenceStatement stat)]
+          (for-each [^Statement st (.getStats stat)]
+            (let [inner (.size scope)]
+              (when (.hoistBelowHigherSlot this st scope) (return true))
+              (when-not flat (.clear (.subList scope inner (.size scope))))))
+          (when (some? initDef) (.remove scope initDef))
+          false)
+        (finally
+          (when (or (not (instance? SequenceStatement (.getParent stat)))
+                    (VarDefinitionHelper/bracedSequence stat))
+            (.clear (.subList scope (Math/min mark (.size scope)) (.size scope))))))))
+
+  (method ^:private ^:static bracedSequence ^boolean [^Statement stat]
+    (if-instance [^SequenceStatement sequence stat]
+      (or (.isBareBlock sequence) (.isLabeled sequence))
+      false))
+
+  (method ^:private scanList ^boolean [this ^{:tag (List Exprent)} lst ^Statement stat
+                                       ^{:tag (List ScopedDef)} scope]
+    (loop [^int i 0]
+      (when (< i (.size lst))
+        (let [var (VarDefinitionHelper/definedVar (cast Exprent (.get lst i)))]
+          (if (nil? var)
+              (recur (unchecked-inc-int i))
+              (do
+                (when (.hoistOver this
+                                  var
+                                  ^List (when (identical? (.get lst i) var) lst)
+                                  stat
+                                  scope)
+                  (return true))
+                (let [slot (.slotOf this var)]
+                  (if (some? slot)
+                      (do (.add scope (ScopedDef. lst var stat slot)) (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i)))))))))
+    false)
+
+  (method ^:private slotOf ^Integer [this ^VarExprent var]
+    (when-not (or (or (.isStack var) (>= (.getIndex var) 10000)) (nil? (.getLVT var)))
+      (.getVarOriginalIndex (.-varproc this) (.getIndex var))))
+
+  (method ^:private hoistOver ^boolean [this ^VarExprent var ^{:tag (List Exprent)} bare
+                                        ^Statement holder ^{:tag (List ScopedDef)} scope]
+    (let [slot (.slotOf this var)]
+      (if (nil? slot)
+          false
+          (let [^:mutable ^ScopedDef over nil]
+            (for-each [^ScopedDef def scope]
+              (when (and (> (.slot def) slot) (not (== (.getIndex (.var def)) (.getIndex var))))
+                (set! over def)
+                (break)))
+            (if (nil? over)
+                false
+                (do
+                  (if (some? bare) (.remove bare var) (.setDefinition var false))
+                  (let [decl (cast VarExprent (.copy var))]
+                    (.setDefinition decl true)
+                    (if (some? (.list over))
+                        (.add (.list over)
+                              (VarDefinitionHelper/indexOfDef (.list over) (.var over))
+                              decl)
+                        (.add (.getVarDefinitions (.holder over)) decl))
+                    true)))))))
+
+  (method ^:private ^:static indexOfDef ^int [^{:tag (List Exprent)} lst ^VarExprent var]
+    (loop [^int i 0]
+      (if (< i (.size lst))
+          (if (identical? (VarDefinitionHelper/definedVar (cast Exprent (.get lst i))) var)
+              (return i)
+              (recur (unchecked-inc-int i)))
+          nil))
+    0)
+
   (method ^:public orderScopeDefinitions ^void [this ^Statement stat]
     (let [^{:tag (List (List Exprent))} lists (^:diamond ArrayList.)
           ^{:tag (List Integer)} initSlots (^:diamond ArrayList.)
           ^{:tag (List Statement)} inner (^:diamond ArrayList.)
           ^{:tag (List int/1)} nested (^:diamond ArrayList.)]
       (.collectScope this stat lists initSlots inner nested)
-      (.orderScopeDefinitions this lists initSlots nested)
+      (.orderScopeDefinitions this
+                              lists
+                              initSlots
+                              nested
+                              (if (instance? RootStatement stat) (.parameterSlots this) -1))
       (for-each [^Statement st inner] (.orderScopeDefinitions this st))))
 
   (method ^:private collectScope ^void [this ^Statement stat ^{:tag (List (List Exprent))} lists
@@ -823,9 +1176,9 @@
 
   (method ^:private orderScopeDefinitions ^void [this ^{:tag (List (List Exprent))} lists
                                                  ^{:tag (List Integer)} initSlots
-                                                 ^{:tag (List int/1)} nested]
+                                                 ^{:tag (List int/1)} nested ^int entryFree]
     (let [^:mutable ^int maxslot -1
-          ^:mutable ^int nextFree -1
+          ^:mutable nextFree entryFree
           ^{:tag (List int/1)} gaps (^:diamond ArrayList.)]
       (loop [^int cur 0]
         (when (< cur (.size lists))
@@ -938,18 +1291,37 @@
   (method ^:private declareLeadingHole ^boolean [this ^:mutable ^Statement stat ^int hole
                                                  ^VarVersionsProcessor versions
                                                  ^{:tag (Set String)} taken]
-    (if (not (== hole (.parameterSlots this)))
-        false
-        (let [bare (not (VarDefinitionHelper/declaresAnyLocal stat))]
-          (while (some? stat)
-            (let [^{:tag (List Exprent)} defs (.getVarDefinitions stat)]
-              (when-not (.isEmpty defs)
-                (return (.insertLeadingHole this defs hole versions taken bare)))
-              (let [^{:tag (List Exprent)} exprents (.getExprents stat)]
-                (when (some? exprents)
-                  (return (.insertLeadingHole this exprents hole versions taken bare)))
-                (set! stat (.getFirst stat)))))
-          false)))
+    (let [params (.parameterSlots this)
+          holes (.getUnusedSlots (.-varproc this))]
+      (if (not (== hole params))
+          (if (or (< hole params) (<= (.nextClearBit holes params) hole))
+              false
+              (do
+                (loop [st stat]
+                  (when (some? st)
+                    (when (instance? SynchronizedStatement st)
+                      (.add (.getVarDefinitions st)
+                            (Math/min (unchecked-subtract-int hole params)
+                                      (.size (.getVarDefinitions st)))
+                            (.unusedDeclaration this hole versions taken))
+                      (return true))
+                    (if (or (not (.isEmpty (.getVarDefinitions st))) (some? (.getExprents st)))
+                        (return false)
+                        (recur (.getFirst st)))))
+                false))
+          (let [bare (not (VarDefinitionHelper/declaresAnyLocal stat))]
+            (while (some? stat)
+              (when (instance? SynchronizedStatement stat)
+                (.add (.getVarDefinitions stat) 0 (.unusedDeclaration this hole versions taken))
+                (return true))
+              (let [^{:tag (List Exprent)} defs (.getVarDefinitions stat)]
+                (when-not (.isEmpty defs)
+                  (return (.insertLeadingHole this defs hole versions taken bare)))
+                (let [^{:tag (List Exprent)} exprents (.getExprents stat)]
+                  (when (some? exprents)
+                    (return (.insertLeadingHole this exprents hole versions taken bare)))
+                  (set! stat (.getFirst stat)))))
+            false))))
 
   (method ^:private insertLeadingHole ^boolean [this ^{:tag (List Exprent)} lst ^int hole
                                                 ^VarVersionsProcessor versions
@@ -2387,9 +2759,14 @@
                                     (.setDestination edge block)
                                     (.addSuccessor (.getSource edge) edge))))
                               (let [sequence (SequenceStatement.
-                                               (Arrays/asList (new Statement/1 [block loop])))]
+                                               (Arrays/asList (new Statement/1 [block loop])))
+                                    ^{:tag (List StatEdge)} loopLabels (^:diamond ArrayList.
+                                                                         (.getLabelEdges loop))]
                                 (.replaceStatement parent loop sequence)
                                 (.setAllParent sequence)
+                                (for-each [^StatEdge edge loopLabels]
+                                  (when (identical? (.-closure edge) sequence)
+                                    (.addLabeledEdge loop edge)))
                                 (for-each [^StatEdge edge (^:diamond ArrayList.
                                                             (.getAllSuccessorEdges sequence))]
                                   (.removeSuccessor sequence edge)
@@ -6305,55 +6682,59 @@
                   (let [obj (.get objs i)]
                     (if-instance [^Statement st obj]
                       (let [^{:tag (Map Integer VarVersionPair)} leaked_n (^:diamond HashMap.)
-                            remap (.mergeVars this st this_vars leaked_n denylist)]
-                        (when (some? remap) (return remap))
-                        (if (not (.isEmpty leaked_n))
-                            (do
-                              (if-instance [^IfStatement ifst stat]
-                                (arbace.core/cond
-                                  (or (identical? obj (.getIfstat ifst))
-                                      (identical? obj (.getElsestat ifst)))
-                                  (.clear leaked_n)
-                                  (identical? obj (.getFirst ifst))
-                                  (.putAll leaked leaked_n))
-                                (arbace.core/cond
-                                  (or (instance? SwitchStatement stat)
-                                      (instance? SynchronizedStatement stat))
-                                  (if (identical? obj (.getFirst stat))
-                                      (.putAll leaked leaked_n)
-                                      (do
-                                        (.keepDeclaredBefore
-                                          this
-                                          stat
-                                          leaked_n
-                                          (if (instance? SynchronizedStatement stat)
-                                              (.monitorSlot this stat)
-                                              -1))
-                                        (.putAll leaked leaked_n)))
-                                  (or (instance? CatchStatement stat)
-                                      (instance? CatchAllStatement stat))
-                                  (let [^:mutable ^int limit -1]
-                                    (when-instance [^CatchStatement catchStat stat]
-                                      (when (identical? obj (.getFirst catchStat))
-                                        (set! limit Integer/MAX_VALUE)
-                                        (loop [^int h 1]
-                                          (when (< h (.size (.getStats catchStat)))
-                                            (let [slot (TryHelper/handlerSlot
-                                                         catchStat
-                                                         (cast
-                                                           Statement
-                                                           (.get (.getStats catchStat) h)))]
-                                              (if (>= slot 0)
-                                                  (do
-                                                    (set! limit (Math/min limit slot))
-                                                    (recur (unchecked-inc-int h)))
-                                                  (recur (unchecked-inc-int h))))))
-                                        (when (== limit Integer/MAX_VALUE) (set! limit -1))))
-                                    (.keepDeclaredBefore this stat leaked_n limit)
-                                    (.putAll leaked leaked_n))))
-                              (.putAll this_vars leaked_n)
-                              (recur (unchecked-inc-int i)))
-                            (recur (unchecked-inc-int i))))
+                            ^:mutable ^{:tag (Map Integer VarVersionPair)} scope this_vars]
+                        (when-instance [^IfStatement ifst stat]
+                          (when (identical? obj (.getIfstat ifst))
+                            (set! scope (.withPatternBindings this ifst this_vars))))
+                        (let [remap (.mergeVars this st scope leaked_n denylist)]
+                          (when (some? remap) (return remap))
+                          (if (not (.isEmpty leaked_n))
+                              (do
+                                (if-instance [^IfStatement ifst stat]
+                                  (arbace.core/cond
+                                    (or (identical? obj (.getIfstat ifst))
+                                        (identical? obj (.getElsestat ifst)))
+                                    (.clear leaked_n)
+                                    (identical? obj (.getFirst ifst))
+                                    (.putAll leaked leaked_n))
+                                  (arbace.core/cond
+                                    (or (instance? SwitchStatement stat)
+                                        (instance? SynchronizedStatement stat))
+                                    (if (identical? obj (.getFirst stat))
+                                        (.putAll leaked leaked_n)
+                                        (do
+                                          (.keepDeclaredBefore
+                                            this
+                                            stat
+                                            leaked_n
+                                            (if (instance? SynchronizedStatement stat)
+                                                (.monitorSlot this stat)
+                                                -1))
+                                          (.putAll leaked leaked_n)))
+                                    (or (instance? CatchStatement stat)
+                                        (instance? CatchAllStatement stat))
+                                    (let [^:mutable ^int limit -1]
+                                      (when-instance [^CatchStatement catchStat stat]
+                                        (when (identical? obj (.getFirst catchStat))
+                                          (set! limit Integer/MAX_VALUE)
+                                          (loop [^int h 1]
+                                            (when (< h (.size (.getStats catchStat)))
+                                              (let [slot (TryHelper/handlerSlot
+                                                           catchStat
+                                                           (cast
+                                                             Statement
+                                                             (.get (.getStats catchStat) h)))]
+                                                (if (>= slot 0)
+                                                    (do
+                                                      (set! limit (Math/min limit slot))
+                                                      (recur (unchecked-inc-int h)))
+                                                    (recur (unchecked-inc-int h))))))
+                                          (when (== limit Integer/MAX_VALUE) (set! limit -1))))
+                                      (.keepDeclaredBefore this stat leaked_n limit)
+                                      (.putAll leaked leaked_n))))
+                                (.putAll this_vars leaked_n)
+                                (recur (unchecked-inc-int i)))
+                              (recur (unchecked-inc-int i)))))
                       (if (instance? Exprent obj)
                           (let [ret (.processExprent
                                       this
@@ -6539,6 +6920,36 @@
                 (for-each [^Exprent ex (.getExprents stat)]
                   (when (.containsVar ex var) (return true)))))
           false)))
+
+  (method ^:private withPatternBindings ^{:tag (Map Integer VarVersionPair)} [this ^IfStatement ifst
+                                                                              ^{:tag (Map Integer VarVersionPair)} vars]
+    (if (nil? (.getHeadexprent ifst))
+        vars
+        (if-instance [^IfExprent cond (.getHeadexprent ifst)]
+          (let [^{:tag (List VarExprent)} bindings (^:diamond ArrayList.)]
+            (VarDefinitionHelper/collectBindings (.getCondition cond) bindings)
+            (if (.isEmpty bindings)
+                vars
+                (let [^{:tag (Map Integer VarVersionPair)} scope (^:diamond HashMap. vars)]
+                  (for-each [^VarExprent binding bindings]
+                    (let [index (.getVarOriginalIndex (.-varproc this) (.getIndex binding))]
+                      (when (some? index)
+                        (.put scope index (VarVersionPair. binding))
+                        (.putIfAbsent (.-definitionExprents this) (VarVersionPair. binding) binding))))
+                  scope)))
+          vars)))
+
+  (method ^:private ^:static collectBindings ^void [^Exprent condition
+                                                    ^{:tag (List VarExprent)} bindings]
+    (when-instance [^FunctionExprent func condition]
+      (arbace.core/cond (identical? (.getFuncType func) FunctionExprent$FunctionType/BOOLEAN_AND)
+                        (for-each [^Exprent operand (.getLstOperands func)]
+                          (VarDefinitionHelper/collectBindings operand bindings))
+                        (and (identical? (.getFuncType func)
+                                         FunctionExprent$FunctionType/INSTANCEOF)
+                             (== (.size (.getLstOperands func)) 3))
+                        (when-instance [^VarExprent binding (.get (.getLstOperands func) 2)]
+                          (.add bindings binding)))))
 
   (method ^:private processExprent ^VPPEntry [this ^Exprent exp
                                               ^{:tag (Map Integer VarVersionPair)} this_vars
@@ -9244,6 +9655,9 @@
                         2
                         :else
                         1)))
+
+  (defclass ^:private ^:record ScopedDef [^{:tag (List Exprent)} list ^VarExprent var
+                                          ^Statement holder ^int slot])
 
   (defclass ^:private ^:record DeadLocal [^StructLocalVariableTableAttribute$LocalVariable lvt
                                           ^Statement declared ^Exprent holder])

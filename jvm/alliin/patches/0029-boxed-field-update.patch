@@ -1,0 +1,226 @@
+alliin 6b82f937's decompiler, Arbace's patch 0029 (the decompiler route's t06039, the census of 2026-12-11's pattern Y;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+i.value++, --i.value, i.value += v on a boxed field (Byte, Short, Integer, ..., generic or not): javac's Lower holds the receiver
+in a temporary (and the old value in another for a postfix update, loaded and popped after the store; a prefix or compound one
+dup_x1s and pops the new value), decompiled as the temporaries' statements. PPandMMHelper.rebuildBoxedFieldUpdates (after the
+stack variables' simplification) rebuilds R.f++, R.f--, ++R.f, --R.f or R.f op= v when the bytecode around the putfield is
+javac's; and SecondaryFunctionsHelper keeps a statement's prefix update of a boxed operand (++R.f is not R.f++ there).
+
+
+The series' text is in the decompiler's normal form (JV7, 2026-12-11): the tree it makes is the patched decompiler's own output
+for that tree's class files (javac -g), so that check self holds the 281 sources byte for byte and its fixpoint. Each change of
+that form is carried by the patch that last touched its lines, or, for a file whose forms would leave a tree of the series
+that javac refuses, by the last patch that changes the file; every tree of the series compiles. The comments the patches wrote
+and some spellings (constants folded, nested classes qualified, imports) are the printer's.
+--- a/decompiler/main/rels/MethodProcessor.java
++++ b/decompiler/main/rels/MethodProcessor.java
+@@ -213,6 +213,10 @@ public class MethodProcessor implements Runnable {
+             decompileRecord.add("SetVarVersions_PPMM_" + stackVarsProcessed, root);
+         } while (new PPandMMHelper(varProc).findPPandMM(root));
+ 
++        if (PPandMMHelper.rebuildBoxedFieldUpdates(root, mt.getInstructionSequence())) {
++            decompileRecord.add("RebuildBoxedFieldUpdates", root);
++        }
++
+         if (IfHelper.foldOperandCrossingEmptyIf(root)) {
+             decompileRecord.add("FoldOperandCrossingEmptyIf", root);
+         }
+--- a/decompiler/modules/decompiler/PPandMMHelper.java
++++ b/decompiler/modules/decompiler/PPandMMHelper.java
+@@ -1,23 +1,28 @@
+ package decompiler.modules.decompiler;
+ 
+ import decompiler.code.FullInstructionSequence;
++import decompiler.code.Instruction;
+ import decompiler.main.DecompilerContext;
+ import decompiler.modules.decompiler.exps.AssignmentExprent;
+ import decompiler.modules.decompiler.exps.ConstExprent;
+ import decompiler.modules.decompiler.exps.Exprent;
++import decompiler.modules.decompiler.exps.FieldExprent;
+ import decompiler.modules.decompiler.exps.FunctionExprent;
++import decompiler.modules.decompiler.exps.InvocationExprent;
+ import decompiler.modules.decompiler.exps.VarExprent;
+ import decompiler.modules.decompiler.flow.DirectEdge;
+ import decompiler.modules.decompiler.flow.DirectEdgeType;
+ import decompiler.modules.decompiler.flow.DirectGraph;
+ import decompiler.modules.decompiler.flow.DirectNode;
+ import decompiler.modules.decompiler.flow.FlattenStatementsHelper;
++import decompiler.modules.decompiler.stats.BasicBlockStatement;
+ import decompiler.modules.decompiler.stats.IfStatement;
+ import decompiler.modules.decompiler.stats.RootStatement;
+ import decompiler.modules.decompiler.stats.Statement;
+ import decompiler.modules.decompiler.vars.VarProcessor;
+ import decompiler.modules.decompiler.vars.VarVersionPair;
+ import decompiler.struct.gen.VarType;
++import java.util.BitSet;
+ import java.util.Deque;
+ import java.util.HashSet;
+ import java.util.LinkedList;
+@@ -27,11 +32,146 @@ public class PPandMMHelper {
+     private boolean exprentReplaced;
+     private VarProcessor varProc;
+     private DirectGraph dgraph;
++    private static final List<FunctionExprent.FunctionType> COMPOUND = List.of(FunctionExprent.FunctionType.ADD, FunctionExprent.FunctionType.SUB, FunctionExprent.FunctionType.MUL, FunctionExprent.FunctionType.DIV, FunctionExprent.FunctionType.REM, FunctionExprent.FunctionType.SHL, FunctionExprent.FunctionType.SHR, FunctionExprent.FunctionType.USHR, FunctionExprent.FunctionType.AND, FunctionExprent.FunctionType.OR, FunctionExprent.FunctionType.XOR);
+ 
+     public PPandMMHelper(VarProcessor varProc) {
+         this.varProc = varProc;
+     }
+ 
++    public static boolean rebuildBoxedFieldUpdates(Statement stat, FullInstructionSequence seq) {
++        boolean res = false;
++
++        for (Statement st : stat.getStats()) {
++            res |= rebuildBoxedFieldUpdates(st, seq);
++        }
++
++        if (seq != null && stat instanceof BasicBlockStatement && stat.getExprents() != null) {
++            List<Exprent> list = stat.getExprents();
++
++            for (int i = 0; i < list.size(); i++) {
++                res |= rebuildBoxedFieldUpdate(list, i, seq);
++            }
++        }
++
++        return res;
++    }
++
++    private static boolean rebuildBoxedFieldUpdate(List<Exprent> list, int i, FullInstructionSequence seq) {
++        if (!(list.get(i) instanceof AssignmentExprent hold) || hold.getCondType() != null || !(hold.getLeft() instanceof VarExprent tmp) || i + 1 >= list.size()) {
++            return false;
++        } else {
++            VarExprent old = null;
++            FieldExprent read = null;
++            int at = i + 1;
++            if (list.get(at) instanceof AssignmentExprent keep && keep.getCondType() == null && keep.getLeft() instanceof VarExprent kept && heldField(stripCasts(keep.getRight()), tmp) != null && at + 1 < list.size()) {
++                old = kept;
++                read = heldField(stripCasts(keep.getRight()), tmp);
++                at++;
++            }
++
++            if (!(list.get(at) instanceof AssignmentExprent store) || store.getCondType() != null || !(store.getLeft() instanceof FieldExprent target) || heldField(target, tmp) == null || !(store.getRight() instanceof InvocationExprent box) || !box.isBoxingCall() || !(stripCasts(box.getLstParameters().get(0)) instanceof FunctionExprent op) || !COMPOUND.contains(op.getFuncType()) || op.getLstOperands().size() != 2) {
++                return false;
++            } else {
++                Exprent operand = op.getLstOperands().get(0);
++                if (operand instanceof InvocationExprent unbox && unbox.isUnboxingCall()) {
++                    operand = unbox.getInstance();
++                }
++
++                FieldExprent current = heldField(stripCasts(operand), tmp);
++                if (current == null || !sameField(current, target) || read != null && !sameField(read, target)) {
++                    return false;
++                }
++
++                int put = putfieldIndex(seq, store.bytecode);
++                if (put < 1 || put + 1 >= seq.length()) {
++                    return false;
++                }
++
++                Exprent value = op.getLstOperands().get(1);
++                boolean one = value instanceof ConstExprent c && c.hasValueOne() && (op.getFuncType() == FunctionExprent.FunctionType.ADD || op.getFuncType() == FunctionExprent.FunctionType.SUB);
++                Exprent rebuilt;
++                FieldExprent field = (FieldExprent)target.copy();
++                field.replaceExprent(field.getInstance(), hold.getRight());
++                if (old != null) {
++                    int load = put + 1;
++                    if (!one || load + 1 >= seq.length() || !isLoad(seq.getInstr(load).opcode) || seq.getInstr(load + 1).opcode != 87) {
++                        return false;
++                    }
++
++                    rebuilt = new FunctionExprent(op.getFuncType() == FunctionExprent.FunctionType.ADD ? FunctionExprent.FunctionType.IPP : FunctionExprent.FunctionType.IMM, field, null);
++                } else {
++                    if (seq.getInstr(put - 1).opcode != 90 || seq.getInstr(put + 1).opcode != 87) {
++                        return false;
++                    }
++
++                    if (one) {
++                        rebuilt = new FunctionExprent(op.getFuncType() == FunctionExprent.FunctionType.ADD ? FunctionExprent.FunctionType.PPI : FunctionExprent.FunctionType.MMI, field, null);
++                    } else {
++                        rebuilt = new AssignmentExprent(field, value, op.getFuncType(), null);
++                    }
++                }
++
++                if (rebuilt instanceof FunctionExprent func) {
++                    func.setImplicitType(target.getExprType());
++                }
++
++                for (int k = i; k <= at; k++) {
++                    rebuilt.addBytecodeOffsets(list.get(k).bytecode);
++                }
++
++                for (int k = at; k > i; k--) {
++                    list.remove(k);
++                }
++
++                list.set(i, rebuilt);
++                return true;
++            }
++        }
++    }
++
++    private static Exprent stripCasts(Exprent exp) {
++        FunctionExprent func;
++        while (exp instanceof FunctionExprent) {
++            func = (FunctionExprent)exp;
++            if (func.getFuncType() == FunctionExprent.FunctionType.CAST || func.getFuncType().castType != null) {
++                exp = func.getLstOperands().get(0);
++                continue;
++            }
++
++            break;
++        }
++
++        return exp;
++    }
++
++    private static FieldExprent heldField(Exprent exp, VarExprent tmp) {
++        return exp instanceof FieldExprent field && !field.isStatic() && field.getInstance() instanceof VarExprent holder && holder.getIndex() == tmp.getIndex() && holder.getVersion() == tmp.getVersion() ? field : null;
++    }
++
++    private static boolean sameField(FieldExprent a, FieldExprent b) {
++        return a.getName().equals(b.getName()) && a.getClassname().equals(b.getClassname()) && a.getDescriptor().equals(b.getDescriptor());
++    }
++
++    private static boolean isLoad(int opcode) {
++        return opcode == 25 || opcode >= 42 && opcode <= 45;
++    }
++
++    private static int putfieldIndex(FullInstructionSequence seq, BitSet offsets) {
++        int found = -1;
++        if (offsets == null) {
++            return found;
++        }
++
++        for (int k = 0; k < seq.length(); k++) {
++            Instruction instr = seq.getInstr(k);
++            if (instr.opcode == 181 && offsets.get(instr.startOffset)) {
++                found = k;
++            }
++        }
++
++        return found;
++    }
++
+     public boolean findPPandMM(RootStatement root) {
+         FlattenStatementsHelper flatthelper = new FlattenStatementsHelper();
+         this.dgraph = flatthelper.buildDirectGraph(root);
+--- a/decompiler/modules/decompiler/SecondaryFunctionsHelper.java
++++ b/decompiler/modules/decompiler/SecondaryFunctionsHelper.java
+@@ -202,14 +202,14 @@ public final class SecondaryFunctionsHelper {
+                     break;
+                 }
+                 case PPI:
+-                    if (statement_level) {
++                    if (statement_level && fexpr.getLstOperands().get(0).getExprType().type != CodeType.OBJECT) {
+                         FunctionExprent func = new FunctionExprent(FunctionExprent.FunctionType.IPP, fexpr.getLstOperands(), fexpr.bytecode);
+                         func.setImplicitType(fexpr.getExprType());
+                         return func;
+                     }
+                     break;
+                 case MMI:
+-                    if (statement_level) {
++                    if (statement_level && fexpr.getLstOperands().get(0).getExprType().type != CodeType.OBJECT) {
+                         FunctionExprent func = new FunctionExprent(FunctionExprent.FunctionType.IMM, fexpr.getLstOperands(), fexpr.bytecode);
+                         func.setImplicitType(fexpr.getExprType());
+                         return func;

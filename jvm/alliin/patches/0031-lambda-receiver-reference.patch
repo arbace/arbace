@@ -1,0 +1,269 @@
+alliin 6b82f937's decompiler, Arbace's patch 0031 (the decompiler route's t06233, a file javac refused;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+A method reference whose receiver is a lambda or another method reference (((SAM)() -> ...)::invoke) was printed without the
+cast to the referenced method's interface, () -> ...::invoke, which javac refuses: ClassWriter casts such a receiver to its
+inferred type.
+
+
+The series' text is in the decompiler's normal form (JV7, 2026-12-11): the tree it makes is the patched decompiler's own output
+for that tree's class files (javac -g), so that check self holds the 281 sources byte for byte and its fixpoint. Each change of
+that form is carried by the patch that last touched its lines, or, for a file whose forms would leave a tree of the series
+that javac refuses, by the last patch that changes the file; every tree of the series compiles. The comments the patches wrote
+and some spellings (constants folded, nested classes qualified, imports) are the printer's.
+--- a/decompiler/main/ClassWriter.java
++++ b/decompiler/main/ClassWriter.java
+@@ -22,17 +22,18 @@ import decompiler.modules.decompiler.MergeHelper;
+ import decompiler.modules.decompiler.RecordHelper;
+ import decompiler.modules.decompiler.SecondaryFunctionsHelper;
+ import decompiler.modules.decompiler.StackVarsProcessor;
++import decompiler.modules.decompiler.StatEdge;
+ import decompiler.modules.decompiler.SwitchHelper;
+ import decompiler.modules.decompiler.TryHelper;
+ import decompiler.modules.decompiler.exps.AnnotationExprent;
+ import decompiler.modules.decompiler.exps.AssignmentExprent;
+ import decompiler.modules.decompiler.exps.ConstExprent;
+-import decompiler.modules.decompiler.StatEdge;
+ import decompiler.modules.decompiler.exps.ExitExprent;
+ import decompiler.modules.decompiler.exps.Exprent;
+ import decompiler.modules.decompiler.exps.FieldExprent;
+ import decompiler.modules.decompiler.exps.FunctionExprent;
+ import decompiler.modules.decompiler.exps.IfExprent;
++import decompiler.modules.decompiler.exps.InvocationExprent;
+ import decompiler.modules.decompiler.exps.MonitorExprent;
+ import decompiler.modules.decompiler.exps.NewExprent;
+ import decompiler.modules.decompiler.exps.SwitchHeadExprent;
+@@ -99,6 +100,8 @@ import java.util.Set;
+ import java.util.AbstractMap.SimpleImmutableEntry;
+ import java.util.Map.Entry;
+ import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
+ import java.util.stream.Collectors;
+ 
+ public class ClassWriter implements StatementWriter {
+@@ -115,6 +118,7 @@ public class ClassWriter implements StatementWriter {
+     private static final int FIELD_EXCLUDED = 25;
+     private static final int METHOD_EXCLUDED = 1025;
+     private static final int ACCESSIBILITY_FLAGS = 7;
++    private List<Exprent> lambdaCaptures;
+ 
+     @Override
+     public boolean endsWithSemicolon(Exprent expr) {
+@@ -309,9 +313,6 @@ public class ClassWriter implements StatementWriter {
+         return overrides;
+     }
+ 
+-    // the lambda's captured values at its site, for a desugared method reference's receiver (Arbace's patch 0016)
+-    private List<Exprent> lambdaCaptures;
+-
+     public void classLambdaToJava(ClassesProcessor.ClassNode node, TextBuffer buffer, Exprent method_object, int indent, List<Exprent> captures) {
+         this.lambdaCaptures = captures;
+         Map<VarVersionPair, String> overrides = siteCaptureNames(node, captures);
+@@ -384,12 +385,6 @@ public class ClassWriter implements StatementWriter {
+         return overrides;
+     }
+ 
+-    // a method reference javac desugared into a lambda method (Arbace's patch 0016, the decompiler route's t06177, t06237,
+-    // t06274: super::m, a reference whose varargs javac packs, one whose receiver class is not accessible). The lambda method's
+-    // body forwards its own parameters to one call; it is printed as the reference when javac's own lambda would differ: the
+-    // method's parameter types are not the instantiated ones (a lambda's are), the receiver was null-checked before the capture
+-    // (Objects.requireNonNull, a bound reference's), or the method is named after the field it initialises (lambda$FIELD$N, a
+-    // reference's; a lambda in an initializer is lambda$new$N or lambda$static$N)
+     private TextBuffer desugaredReference(ClassesProcessor.ClassNode node, StructClass cl, RootStatement root, MethodWrapper methodWrapper, MethodDescriptor md_content, MethodDescriptor md_lambda, int indent) {
+         if (root == null || methodWrapper == null || methodWrapper.decompileError != null || !(root.getFirst() instanceof BasicBlockStatement block) || block.getExprents() == null || block.getExprents().size() != 1) {
+             return null;
+@@ -404,81 +399,84 @@ public class ClassWriter implements StatementWriter {
+             body = exit.getValue();
+         }
+ 
+-        if (!(body instanceof decompiler.modules.decompiler.exps.InvocationExprent inv) || inv.getFunctype() != decompiler.modules.decompiler.exps.InvocationExprent.Type.GENERAL) {
++        if (!(body instanceof InvocationExprent inv) || inv.getFunctype() != InvocationExprent.Type.GENERAL) {
+             return null;
+-        }
+-
+-        boolean isStatic = node.lambdaInformation.is_content_method_static;
+-        int captured = md_content.params.length - md_lambda.params.length;
+-        if (captured < 0) {
+-            return null;
+-        }
++        } else {
++            boolean isStatic = node.lambdaInformation.is_content_method_static;
++            int captured = md_content.params.length - md_lambda.params.length;
++            if (captured < 0) {
++                return null;
++            }
+ 
+-        List<Integer> slots = new ArrayList<>();
+-        int slot = isStatic ? 0 : 1;
+-        for (VarType param : md_content.params) {
+-            slots.add(Integer.valueOf(slot));
+-            slot += param.stackSize;
+-        }
++            List<Integer> slots = new ArrayList<>();
++            int slot = isStatic ? 0 : 1;
+ 
+-        List<Integer> own = slots.subList(captured, slots.size());
+-        boolean typesDiffer = !Arrays.equals(Arrays.copyOfRange(md_content.params, captured, md_content.params.length), md_lambda.params);
+-        boolean fieldNamed = false;
+-        java.util.regex.Matcher named = java.util.regex.Pattern.compile("lambda\\$(.+)\\$\\d+").matcher(node.lambdaInformation.content_method_name);
+-        if (named.matches() && !"new".equals(named.group(1)) && !"static".equals(named.group(1))) {
+-            String field = named.group(1);
+-            fieldNamed = cl.getFields().stream().anyMatch(f -> f.getName().equals(field)) && cl.getMethods().stream().noneMatch(m -> m.getName().equals(field));
+-        }
++            for (VarType param : md_content.params) {
++                slots.add(Integer.valueOf(slot));
++                slot += param.stackSize;
++            }
+ 
+-        boolean nullChecked = node.lambdaInformation.null_checked_receiver;
+-        if (!typesDiffer && !fieldNamed && !nullChecked) {
+-            return null;
+-        }
++            List<Integer> own = slots.subList(captured, slots.size());
++            boolean typesDiffer = !Arrays.equals(Arrays.copyOfRange(md_content.params, captured, md_content.params.length), md_lambda.params);
++            boolean fieldNamed = false;
++            Matcher named = Pattern.compile("lambda\\$(.+)\\$\\d+").matcher(node.lambdaInformation.content_method_name);
++            if (named.matches() && !"new".equals(named.group(1)) && !"static".equals(named.group(1))) {
++                String field = named.group(1);
++                fieldNamed = cl.getFields().stream().anyMatch(f -> f.getName().equals(field)) && cl.getMethods().stream().noneMatch(m -> m.getName().equals(field));
++            }
+ 
+-        TextBuffer reference = new TextBuffer();
+-        int next = 0;
+-        if (inv.isStatic()) {
+-            if (captured != 0) {
++            boolean nullChecked = node.lambdaInformation.null_checked_receiver;
++            if (!typesDiffer && !fieldNamed && !nullChecked) {
+                 return null;
+             }
+ 
+-            reference.appendCastTypeName(new VarType(inv.getClassname(), true));
+-        } else if (inv.getInvocationType() == decompiler.modules.decompiler.exps.InvocationExprent.InvocationType.SPECIAL && !isStatic && captured == 0 && isSlot(inv.getInstance(), 0) && !inv.getClassname().equals(cl.qualifiedName)) {
+-            reference.append("super");
+-        } else if (nullChecked && captured == 1 && isSlot(inv.getInstance(), slots.get(0)) && this.lambdaCaptures != null && this.lambdaCaptures.size() == (isStatic ? 1 : 2)) {
+-            Exprent site = this.lambdaCaptures.get(isStatic ? 0 : 1);
+-            if (site instanceof VarExprent || site instanceof FieldExprent) {
+-                reference.append(site.toJava(indent));
++            TextBuffer reference = new TextBuffer();
++            int next = 0;
++            if (inv.isStatic()) {
++                if (captured != 0) {
++                    return null;
++                }
++
++                reference.appendCastTypeName(new VarType(inv.getClassname(), true));
++            } else if (inv.getInvocationType() == InvocationExprent.InvocationType.SPECIAL && !isStatic && captured == 0 && isSlot(inv.getInstance(), 0) && !inv.getClassname().equals(cl.qualifiedName)) {
++                reference.append("super");
++            } else if (nullChecked && captured == 1 && isSlot(inv.getInstance(), slots.get(0)) && this.lambdaCaptures != null && this.lambdaCaptures.size() == (isStatic ? 1 : 2)) {
++                Exprent site = this.lambdaCaptures.get(isStatic ? 0 : 1);
++                if (site instanceof VarExprent || site instanceof FieldExprent) {
++                    reference.append(site.toJava(indent));
++                } else {
++                    reference.append('(').append(site.toJava(indent)).append(')');
++                }
++            } else if (captured == 0 && !own.isEmpty() && isSlot(inv.getInstance(), own.get(0))) {
++                reference.appendCastTypeName(new VarType(inv.getClassname(), true));
++                next = 1;
+             } else {
+-                reference.append('(').append(site.toJava(indent)).append(')');
++                return null;
+             }
+-        } else if (captured == 0 && !own.isEmpty() && isSlot(inv.getInstance(), own.get(0))) {
+-            reference.appendCastTypeName(new VarType(inv.getClassname(), true));
+-            next = 1;
+-        } else {
+-            return null;
+-        }
+ 
+-        List<Integer> rest = own.subList(next, own.size());
+-        List<Exprent> args = inv.getLstParameters();
+-        boolean forwards = args.size() == rest.size();
+-        for (int i = 0; forwards && i < args.size(); i++) {
+-            forwards = isSlot(args.get(i), rest.get(i));
+-        }
++            List<Integer> rest = own.subList(next, own.size());
++            List<Exprent> args = inv.getLstParameters();
++            boolean forwards = args.size() == rest.size();
+ 
+-        if (!forwards && !args.isEmpty() && args.get(args.size() - 1) instanceof NewExprent packed && packed.getNewType().arrayDim == 1 && !packed.getLstArrayElements().isEmpty() && args.size() - 1 + packed.getLstArrayElements().size() == rest.size()) {
+-            forwards = true;
+-            for (int i = 0; forwards && i < rest.size(); i++) {
+-                Exprent arg = i < args.size() - 1 ? args.get(i) : packed.getLstArrayElements().get(i - args.size() + 1);
+-                forwards = isSlot(arg, rest.get(i));
++            for (int i = 0; forwards && i < args.size(); i++) {
++                forwards = isSlot(args.get(i), rest.get(i));
+             }
+-        }
+ 
+-        if (!forwards) {
+-            return null;
+-        }
++            if (!forwards && !args.isEmpty() && args.get(args.size() - 1) instanceof NewExprent packed && packed.getNewType().arrayDim == 1 && !packed.getLstArrayElements().isEmpty() && args.size() - 1 + packed.getLstArrayElements().size() == rest.size()) {
++                forwards = true;
+ 
+-        return reference.append("::").append(inv.getName());
++                for (int i = 0; forwards && i < rest.size(); i++) {
++                    Exprent arg = i < args.size() - 1 ? args.get(i) : packed.getLstArrayElements().get(i - args.size() + 1);
++                    forwards = isSlot(arg, rest.get(i));
++                }
++            }
++
++            if (!forwards) {
++                return null;
++            } else {
++                return reference.append("::").append(inv.getName());
++            }
++        }
+     }
+ 
+     private static boolean isSlot(Exprent exprent, int slot) {
+@@ -499,10 +497,12 @@ public class ClassWriter implements StatementWriter {
+                     if (node.lambdaInformation.is_content_method_static || method_object == null) {
+                         buffer.appendCastTypeName(new VarType(node.lambdaInformation.content_class_name, true));
+                     } else {
+-                        method_object.getInferredExprType(new VarType(CodeType.OBJECT, 0, node.lambdaInformation.content_class_name));
++                        VarType receiverType = method_object.getInferredExprType(new VarType(CodeType.OBJECT, 0, node.lambdaInformation.content_class_name));
+                         TextBuffer instance = method_object.toJava(indent);
+                         if (method_object instanceof FunctionExprent && ((FunctionExprent)method_object).getFuncType() == FunctionExprent.FunctionType.CAST && ((FunctionExprent)method_object).doesCast()) {
+                             buffer.append('(').append(instance).append(')');
++                        } else if (method_object instanceof NewExprent receiver && receiver.isLambda()) {
++                            buffer.append("((").appendCastTypeName(receiverType != null && receiverType.type == CodeType.OBJECT ? receiverType : new VarType(node.lambdaInformation.content_class_name, true)).append(')').append(instance).append(')');
+                         } else {
+                             buffer.append(instance);
+                         }
+@@ -1809,13 +1809,10 @@ public class ClassWriter implements StatementWriter {
+ 
+     public static GenericsChecker buildGenericsChecker(ClassesProcessor.ClassNode node) {
+         GenericsChecker checker = new GenericsChecker();
+-
+-        // the lambda a class is created in is walked itself, not skipped for its parent (Arbace's patch 0025, the decompiler
+-        // route's t06199: a field of the type variable of the method around the lambda, RRRRR xxxxx, printed Object)
+         Set<ClassesProcessor.ClassNode> walked = new HashSet<>();
+         ClassesProcessor.ClassNode currentNode = node;
+ 
+-        label50:
++        label53:
+         while (currentNode != null && walked.add(currentNode)) {
+             String enclosingKey = enclosingMethodKey(currentNode);
+             if (enclosingKey != null && currentNode.parent != null) {
+@@ -1828,7 +1825,7 @@ public class ClassWriter implements StatementWriter {
+                     for (ClassesProcessor.ClassNode child : currentNode.parent.nested) {
+                         if (child.type == ClassesProcessor.ClassNode.Type.LAMBDA && enclosingKey.equals(child.lambdaInformation.content_method_key) && (child.lambdaInformation.content_method_invocation_type != 8 || currentNode.parent.classStruct.qualifiedName.equals(child.lambdaInformation.content_class_name))) {
+                             currentNode = child;
+-                            continue label50;
++                            continue label53;
+                         }
+                     }
+                 }
+@@ -2245,9 +2242,6 @@ public class ClassWriter implements StatementWriter {
+                         if (RecordHelper.isHiddenRecordMethod(cl, mt, root)) {
+                             hideMethod = true;
+                         } else {
+-                            // a static initializer that cannot complete normally (no return in its code) put in if (true) { ... }, which
+-                            // javac folds (Arbace's patch 0030, the decompiler route's t05876: static { if (true) throw new Error(); }
+-                            // printed static { throw new Error(); }, which javac refuses)
+                             boolean neverReturns = clInit && !returnsNormally(root);
+                             TextBuffer code = root.toJava(indent + (neverReturns ? 2 : 1));
+                             code.addBytecodeMapping(root.getDummyExit().bytecode);

@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/MergeHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/MergeHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0009-empty-do-while-last-in-loop.patch jvm/alliin/patches/0022-statement-then-break.patch jvm/alliin/patches/0027-unboxed-foreach.patch jvm/alliin/patches/0038-continue-from-catch.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
@@ -382,28 +382,41 @@
           (when (nil? (.getIfstat lastif))
             (let [ifedge (.getIfEdge lastif)
                   elseedge (.getFirstSuccessor lastif)]
-              (when (and (and (or (or (and (and (and
-                                                  (== (.getType ifedge) 4)
-                                                  (== (.getType elseedge) 8))
-                                                (identical? (.-closure elseedge) stat))
-                                           (or (MergeHelper/isDirectPath
+              (when (and (and (or (or
+                                    (or (and (and
+                                               (and
+                                                 (== (.getType ifedge) 4)
+                                                 (== (.getType elseedge) 8))
+                                               (identical? (.-closure elseedge) stat))
+                                             (or
+                                               (MergeHelper/isDirectPath
                                                  stat
                                                  (.getDestination ifedge))
                                                (MergeHelper/breaksOutOfSwitch stat ifedge)))
-                                      (and (and (and
+                                        (and (and
+                                               (and
+                                                 (== (.getType ifedge) 8)
+                                                 (== (.getType elseedge) 4))
+                                               (identical? (.-closure ifedge) stat))
+                                             (MergeHelper/isDirectPath
+                                               stat
+                                               (.getDestination elseedge))))
+                                    (and (and (and
+                                                (and
                                                   (== (.getType ifedge) 8)
-                                                  (== (.getType elseedge) 4))
-                                                (identical? (.-closure ifedge) stat))
-                                           (MergeHelper/isDirectPath
-                                             stat
-                                             (.getDestination elseedge))))
+                                                  (== (.getType elseedge) 8))
+                                                (identical? (.-closure elseedge) stat))
+                                              (MergeHelper/isLastInLoop stat))
+                                         (MergeHelper/isDirectPath stat (.getDestination ifedge))))
                                   (and (and (and
                                               (and
-                                                (== (.getType ifedge) 8)
-                                                (== (.getType elseedge) 8))
-                                              (identical? (.-closure elseedge) stat))
+                                                (and
+                                                  (== (.getType ifedge) 8)
+                                                  (== (.getType elseedge) 8))
+                                                (identical? (.-closure ifedge) stat))
+                                              (not (identical? (.-closure elseedge) stat)))
                                             (MergeHelper/isLastInLoop stat))
-                                       (MergeHelper/isDirectPath stat (.getDestination ifedge))))
+                                       (MergeHelper/isDirectPath stat (.getDestination elseedge))))
                               (not (MergeHelper/breaksPastLoop lastif)))
                          (not (MergeHelper/testsAtLoopStart lastif)))
                 (let [^{:tag (Set Statement)} set (.getNeighboursSet
@@ -440,7 +453,11 @@
                                               (.addSuccessor lastif newedge)
                                               (.addLabeledEdge stat newedge))))
                         (when (.isEmpty (.getAllSuccessorEdges stat))
-                          (let [^StatEdge edge (if (== (.getType elseedge) 8) ifedge elseedge)]
+                          (let [^StatEdge edge (if (and
+                                                     (== (.getType elseedge) 8)
+                                                     (identical? (.-closure elseedge) stat))
+                                                   ifedge
+                                                   elseedge)]
                             (.setSource edge stat)
                             (when (identical? (.-closure edge) stat)
                               (set! (.-closure edge) (.getParent stat)))
@@ -1580,7 +1597,10 @@
   (method ^:protected ^:static cleanEmptyStatements ^void [^DoStatement dostat ^Statement stat]
     (when (and (some? stat) (.isEmpty (.getExprents stat)))
       (let [^{:tag (List StatEdge)} lst (.getAllSuccessorEdges stat)]
-        (when-not (.isEmpty lst) (.removeSuccessor stat (cast StatEdge (.get lst 0))))
+        (when (and (not (.isEmpty lst))
+                   (or (not (== (.getType (cast StatEdge (.get lst 0))) 8))
+                       (identical? (MergeHelper/lastBlock (.getFirst dostat)) stat)))
+          (.removeSuccessor stat (cast StatEdge (.get lst 0))))
         (when-not (or (or (instance? CatchStatement (.getParent stat))
                           (instance? CatchAllStatement (.getParent stat)))
                       (instance? SynchronizedStatement (.getParent stat)))
@@ -1700,6 +1720,13 @@
           (if (instance? DoStatement st) (return true) (recur (.getParent st)))
           nil))
     false)
+
+  (method ^:private ^:static lastBlock ^Statement [^:mutable ^Statement stat]
+    (while (and (nil? (.getExprents stat)) (not (.isEmpty (.getStats stat))))
+      (set! stat
+            (cast Statement
+                  (.get (.getStats stat) (unchecked-subtract-int (.size (.getStats stat)) 1)))))
+    stat)
 
   (method ^:protected ^:static getLastDirectData ^Statement [^Statement stat]
     (if (some? (.getExprents stat))
@@ -1946,94 +1973,119 @@
                   (return false)))
               (return false)))
           (when (some? (aget initExprents 1))
-            (when (and (instance? ArrayExprent (.getRight firstDoExprent))
-                       (instance? VarExprent (.getLeft firstDoExprent)))
-              (when-not (instance? FunctionExprent lastExprent) (return false))
-              (when (and (and (instance? ConstExprent (.getRight (aget initExprents 0)))
-                              (instance? FunctionExprent (.getRight (aget initExprents 1))))
-                         (instance? FunctionExprent (.getConditionExprent stat)))
-                (let [funcRight (cast FunctionExprent (.getRight (aget initExprents 1)))
-                      funcInc (cast FunctionExprent lastExprent)
-                      arr (cast ArrayExprent (.getRight firstDoExprent))
-                      incType (.getFuncType funcInc)]
-                  (when (and (and (and (identical?
-                                         (.getFuncType funcRight)
-                                         FunctionExprent$FunctionType/ARRAY_LENGTH)
-                                       (or (identical? incType FunctionExprent$FunctionType/PPI)
-                                           (identical? incType FunctionExprent$FunctionType/IPP)))
-                                  (instance? VarExprent (.getIndex arr)))
-                             (instance? VarExprent (.getArray arr)))
-                    (let [index (cast VarExprent (.getIndex arr))
-                          array (cast VarExprent (.getArray arr))]
-                      (when (MergeHelper/isDeclaredLocal index stat) (return false))
-                      (let [countExpr (cast Exprent (.get (.getLstOperands funcInc) 0))]
-                        (when-instance [^VarExprent counter countExpr]
-                          (when (or (not (== (.getIndex counter) (.getIndex index)))
-                                    (not (== (.getVersion counter) (.getVersion index))))
+            (when-not (instance? FunctionExprent lastExprent)
+              (let [^{:tag (Set Statement)} sources (.getNeighboursSet
+                                                      stat
+                                                      8
+                                                      Statement$EdgeDirection/BACKWARD)
+                    ^Statement source (when (== (.size sources) 1)
+                                        (cast Statement (.next (.iterator sources))))]
+                (when (and (and (instance? BasicBlockStatement source)
+                                (not (identical? source lastData)))
+                           (not (.isEmpty (.getExprents source))))
+                  (when-instance [^FunctionExprent step (.get
+                                                          (.getExprents source)
+                                                          (unchecked-subtract-int
+                                                            (.size (.getExprents source))
+                                                            1))]
+                    (when (or (identical? (.getFuncType step) FunctionExprent$FunctionType/PPI)
+                              (identical? (.getFuncType step) FunctionExprent$FunctionType/IPP))
+                      (set! lastData source)
+                      (set! lastExprent step))))))
+            (let [^:mutable element (.getRight firstDoExprent)]
+              (when-instance [^InvocationExprent unbox element]
+                (when (.isUnboxingCall unbox)
+                  (when (instance? ArrayExprent (.getInstance unbox))
+                    (set! element (.getInstance unbox)))))
+              (when (and (instance? ArrayExprent element)
+                         (instance? VarExprent (.getLeft firstDoExprent)))
+                (when-not (instance? FunctionExprent lastExprent) (return false))
+                (when (and (and (instance? ConstExprent (.getRight (aget initExprents 0)))
+                                (instance? FunctionExprent (.getRight (aget initExprents 1))))
+                           (instance? FunctionExprent (.getConditionExprent stat)))
+                  (let [funcRight (cast FunctionExprent (.getRight (aget initExprents 1)))
+                        funcInc (cast FunctionExprent lastExprent)
+                        arr (cast ArrayExprent element)
+                        incType (.getFuncType funcInc)]
+                    (when (and (and (and (identical?
+                                           (.getFuncType funcRight)
+                                           FunctionExprent$FunctionType/ARRAY_LENGTH)
+                                         (or (identical? incType FunctionExprent$FunctionType/PPI)
+                                             (identical? incType FunctionExprent$FunctionType/IPP)))
+                                    (instance? VarExprent (.getIndex arr)))
+                               (instance? VarExprent (.getArray arr)))
+                      (let [index (cast VarExprent (.getIndex arr))
+                            array (cast VarExprent (.getArray arr))]
+                        (when (MergeHelper/isDeclaredLocal index stat) (return false))
+                        (let [countExpr (cast Exprent (.get (.getLstOperands funcInc) 0))]
+                          (when-instance [^VarExprent counter countExpr]
+                            (when (or (not (== (.getIndex counter) (.getIndex index)))
+                                      (not (== (.getVersion counter) (.getVersion index))))
+                              (return false))
+                            (when (.isVarReferenced
+                                    counter
+                                    (.getFirst stat)
+                                    (new VarExprent/1 [index]))
+                              (return false)))
+                          (when-not (.equalsVersions array (.get (.getLstOperands funcRight) 0))
                             (return false))
-                          (when (.isVarReferenced
-                                  counter
-                                  (.getFirst stat)
-                                  (new VarExprent/1 [index]))
-                            (return false)))
-                        (when-not (.equalsVersions array (.get (.getLstOperands funcRight) 0))
-                          (return false))
-                        (when (MergeHelper/isVarUsedBefore
-                                (cast VarExprent (.getLeft firstDoExprent))
-                                stat)
-                          (return false))
-                        (when (MergeHelper/isVarUsedAfterAnywhere
-                                (cast VarExprent (.getLeft firstDoExprent))
-                                stat)
-                          (return false))
-                        (.addBytecodeOffsets (cast Exprent (.get (.getLstOperands funcRight) 0))
-                                             (.-bytecode (aget initExprents 0)))
-                        (.addBytecodeOffsets (cast Exprent (.get (.getLstOperands funcRight) 0))
-                                             (.-bytecode (aget initExprents 1)))
-                        (.addBytecodeOffsets (cast Exprent (.get (.getLstOperands funcRight) 0))
-                                             (.-bytecode lastExprent))
-                        (.addBytecodeOffsets (.getLeft firstDoExprent) (.-bytecode firstDoExprent))
-                        (.addBytecodeOffsets (.getLeft firstDoExprent)
-                                             (.-bytecode (aget initExprents 0)))
-                        (.setLooptype stat DoStatement$Type/FOR_EACH)
-                        (.setInitExprent stat (.getLeft firstDoExprent))
-                        (.setIncExprent stat (cast Exprent (.get (.getLstOperands funcRight) 0)))
-                        (.remove (.getExprents preData) (aget initExprents 0))
-                        (.remove (.getExprents preData) (aget initExprents 1))
-                        (if (some? innerFor)
-                            (.setInitExprent innerFor nil)
-                            (.remove (.getExprents firstData) firstDoExprent))
-                        (.remove (.getExprents lastData) lastExprent)
-                        (when (and (some? (aget initExprents 2))
-                                   (instance? VarExprent (.getLeft (aget initExprents 2))))
-                          (when-instance [^VarExprent forArray (.getIncExprent stat)]
-                            (let [copy (cast VarExprent (.getLeft (aget initExprents 2)))]
-                              (when (and (and (== (.getIndex copy) (.getIndex array))
-                                              (== (.getVersion copy) (.getVersion array)))
-                                         (not (.isVarReferenced
-                                                copy
-                                                (.getParent stat)
-                                                (new VarExprent/1 [forArray]))))
-                                (.remove (.getExprents preData) (aget initExprents 2))
-                                (.addBytecodeOffsets
-                                  (.getRight (aget initExprents 2))
-                                  (.-bytecode (aget initExprents 2)))
-                                (.addBytecodeOffsets
-                                  (.getRight (aget initExprents 2))
-                                  (.-bytecode (.getIncExprent stat)))
-                                (.setIncExprent stat (.getRight (aget initExprents 2)))))))
-                        (let [typeRes (.checkExprTypeBounds firstDoExprent)]
-                          (when (and (some? typeRes) (not (.isEmpty (.getLowerBounds typeRes))))
-                            (let [boundType (.-type
-                                              (cast
-                                                CheckTypesResult$ExprentTypePair
-                                                (.get (.getLowerBounds typeRes) 0)))
-                                  var (cast VarExprent (.getLeft firstDoExprent))]
-                              (.setBoundType var boundType)))
-                          (return true)))))
-                  (return false)))
-              (return false))
-            (return false)))
+                          (when (MergeHelper/isVarUsedBefore
+                                  (cast VarExprent (.getLeft firstDoExprent))
+                                  stat)
+                            (return false))
+                          (when (MergeHelper/isVarUsedAfterAnywhere
+                                  (cast VarExprent (.getLeft firstDoExprent))
+                                  stat)
+                            (return false))
+                          (.addBytecodeOffsets (cast Exprent (.get (.getLstOperands funcRight) 0))
+                                               (.-bytecode (aget initExprents 0)))
+                          (.addBytecodeOffsets (cast Exprent (.get (.getLstOperands funcRight) 0))
+                                               (.-bytecode (aget initExprents 1)))
+                          (.addBytecodeOffsets (cast Exprent (.get (.getLstOperands funcRight) 0))
+                                               (.-bytecode lastExprent))
+                          (.addBytecodeOffsets (.getLeft firstDoExprent)
+                                               (.-bytecode firstDoExprent))
+                          (.addBytecodeOffsets (.getLeft firstDoExprent)
+                                               (.-bytecode (aget initExprents 0)))
+                          (.setLooptype stat DoStatement$Type/FOR_EACH)
+                          (.setInitExprent stat (.getLeft firstDoExprent))
+                          (.setIncExprent stat (cast Exprent (.get (.getLstOperands funcRight) 0)))
+                          (.remove (.getExprents preData) (aget initExprents 0))
+                          (.remove (.getExprents preData) (aget initExprents 1))
+                          (if (some? innerFor)
+                              (.setInitExprent innerFor nil)
+                              (.remove (.getExprents firstData) firstDoExprent))
+                          (.remove (.getExprents lastData) lastExprent)
+                          (when (and (some? (aget initExprents 2))
+                                     (instance? VarExprent (.getLeft (aget initExprents 2))))
+                            (when-instance [^VarExprent forArray (.getIncExprent stat)]
+                              (let [copy (cast VarExprent (.getLeft (aget initExprents 2)))]
+                                (when (and (and (== (.getIndex copy) (.getIndex array))
+                                                (== (.getVersion copy) (.getVersion array)))
+                                           (not (.isVarReferenced
+                                                  copy
+                                                  (.getParent stat)
+                                                  (new VarExprent/1 [forArray]))))
+                                  (.remove (.getExprents preData) (aget initExprents 2))
+                                  (.addBytecodeOffsets
+                                    (.getRight (aget initExprents 2))
+                                    (.-bytecode (aget initExprents 2)))
+                                  (.addBytecodeOffsets
+                                    (.getRight (aget initExprents 2))
+                                    (.-bytecode (.getIncExprent stat)))
+                                  (.setIncExprent stat (.getRight (aget initExprents 2)))))))
+                          (let [typeRes (.checkExprTypeBounds firstDoExprent)]
+                            (when (and (some? typeRes) (not (.isEmpty (.getLowerBounds typeRes))))
+                              (let [boundType (.-type
+                                                (cast
+                                                  CheckTypesResult$ExprentTypePair
+                                                  (.get (.getLowerBounds typeRes) 0)))
+                                    var (cast VarExprent (.getLeft firstDoExprent))]
+                                (.setBoundType var boundType)))
+                            (return true)))))
+                    (return false)))
+                (return false))
+              (return false))))
         false)))
 
   (method ^:private ^:static isDeclaredLocal ^boolean [^VarExprent var ^DoStatement stat]
@@ -3540,9 +3592,10 @@
                                               (return false)
                                               (recur (.getParent between)))
                                           nil))
-                    (if (or (or (MergeHelper/loopEscapes loop exit loop)
-                                (LoopExtractHelper/reusesLoopSlot loop exit))
-                            (MergeHelper/readsCatchParameter loop exit))
+                    (if (or (or (or (MergeHelper/loopEscapes loop exit loop)
+                                    (LoopExtractHelper/reusesLoopSlot loop exit))
+                                (MergeHelper/readsCatchParameter loop exit))
+                            (LoopExtractHelper/endsWithBreakGoto exit))
                         false
                         (let [ifedge (.getIfEdge holder)]
                           (.removeWithKey (.getStats holder) (Integer/valueOf (.-id exit)))

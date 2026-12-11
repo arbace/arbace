@@ -1,8 +1,9 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/TryWithResourcesProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/TryWithResourcesProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0015-try-with-resources-shapes.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
-(import '(decompiler.main DecompilerContext)
+(import '(decompiler.code ExceptionHandler FullInstructionSequence Instruction JumpInstruction)
+        '(decompiler.main DecompilerContext)
         '(decompiler.modules.decompiler.exps AssignmentExprent
                                              ExitExprent
                                              ExitExprent$Type
@@ -17,13 +18,14 @@
                                               CatchStatement
                                               DummyExitStatement
                                               IfStatement
+                                              RootStatement
                                               SequenceStatement
                                               Statement)
         '(decompiler.struct StructField)
         '(decompiler.struct.gen VarType)
         '(decompiler.util.collections VBStyleCollection)
-        '(java.util ArrayList BitSet HashMap HashSet LinkedHashSet List Map Map$Entry Set)
-        '(java.util.function Function Predicate)
+        '(java.util ArrayList Arrays BitSet HashMap HashSet LinkedHashSet List Map Map$Entry Set)
+        '(java.util.function Function IntPredicate Predicate)
         '(java.util.stream Collectors))
 
 (defclass ^:public ^:final TryWithResourcesProcessor
@@ -157,7 +159,8 @@
               false
               (let [^{:tag (Set Statement)} destinations (TryWithResourcesProcessor/findExitpoints
                                                            tryStatement)]
-                (if (.isEmpty destinations)
+                (if (and (.isEmpty destinations)
+                         (not (TryWithResourcesProcessor/onlyThrows tryStatement)))
                     false
                     (let [^:mutable ^Statement check tryStatement
                           ^:mutable ^{:tag (List StatEdge)} preds (^:diamond ArrayList.)]
@@ -241,7 +244,7 @@
                                                         StatEdge
                                                         (.get (.getAllSuccessorEdges block) 0))))))
                                               (let [returnStart
-                                                      (TryWithResourcesProcessor/firstOffset
+                                                      (TryWithResourcesProcessor/exitOffset
                                                         exitStat)]
                                                 (when (and
                                                         (and (>= handlerStart 0) (>= returnStart 0))
@@ -311,6 +314,189 @@
                                                                           exit)
                                                                         (.replaceWithEmpty exitStat))))))))))))))))
                                           true))))))))))))))
+
+  (method ^:private ^:static onlyThrows ^boolean [^CatchStatement tryStatement]
+    (let [^{:tag (Set StatEdge)} edges (^:diamond LinkedHashSet.)]
+      (TryWithResourcesProcessor/findEdgesLeaving (.getFirst tryStatement) tryStatement edges true)
+      (if (.isEmpty edges)
+          false
+          (do
+            (for-each [^StatEdge edge edges]
+              (let [^{:tag (List Exprent)} exprents (.getExprents (.getSource edge))]
+                (if (or (nil? exprents) (.isEmpty exprents))
+                    (return false)
+                    (if-instance [^ExitExprent exit (.get
+                                                      exprents
+                                                      (unchecked-subtract-int (.size exprents) 1))]
+                      (when-not (identical? (.getExitType exit) ExitExprent$Type/THROW)
+                        (return false))
+                      (return false)))))
+            true))))
+
+  (method ^:public ^:static makeDeadHandlerResources ^boolean [^RootStatement root]
+    (let [^FullInstructionSequence seq (when (some? (.-mt root))
+                                         (.getInstructionSequence (.-mt root)))]
+      (and (some? seq) (TryWithResourcesProcessor/deadHandlerResources root seq))))
+
+  (method ^:private ^:static deadHandlerResources ^boolean [^Statement stat
+                                                            ^FullInstructionSequence seq]
+    (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
+      (when (TryWithResourcesProcessor/deadHandlerResources st seq) (return true)))
+    (if (not (instance? SequenceStatement stat))
+        false
+        (let [^{:tag (List Statement)} stats (.getStats stat)]
+          (loop [^int i 1]
+            (when (< i (.size stats))
+              (if-instance [^IfStatement ifStat (.get stats (unchecked-subtract-int i 1))]
+                (if (some? (.getIfstat ifStat))
+                    (if (nil? (.getElsestat ifStat))
+                        (if-instance [^BasicBlockStatement body (.get stats i)]
+                          (let [^{:tag (List Exprent)} exits (.getExprents body)]
+                            (if (or (nil? exits) (not (== (.size exits) 1)))
+                                (recur (unchecked-inc-int i))
+                                (if-instance [^ExitExprent exit (.get exits 0)]
+                                  (if (not (identical? (.getExitType exit) ExitExprent$Type/RETURN))
+                                      (recur (unchecked-inc-int i))
+                                      (let [head (.getFirst ifStat)
+                                            ^{:tag (List Exprent)} heads (when (instance?
+                                                                                 BasicBlockStatement
+                                                                                 head)
+                                                                           (.getExprents head))]
+                                        (if (and (some? heads) (not (.isEmpty heads)))
+                                            (if-instance [^AssignmentExprent assignment (.get
+                                                                                          heads
+                                                                                          (unchecked-subtract-int
+                                                                                            (.size
+                                                                                              heads)
+                                                                                            1))]
+                                              (if-instance [^VarExprent closeable (.getLeft
+                                                                                    assignment)]
+                                                (let [close (.getIfstat ifStat)
+                                                      ^{:tag (List Exprent)} closes (when (instance?
+                                                                                            BasicBlockStatement
+                                                                                            close)
+                                                                                      (.getExprents
+                                                                                        close))]
+                                                  (cond
+                                                    (or
+                                                      (or
+                                                        (or
+                                                          (nil? closes)
+                                                          (not (== (.size closes) 1)))
+                                                        (not
+                                                          (TryWithResourcesProcessor/isCloseable
+                                                            (cast Exprent (.get closes 0)))))
+                                                      (not
+                                                        (.equals
+                                                          closeable
+                                                          (.getInstance
+                                                            (cast InvocationExprent (.get closes 0))))))
+                                                      (recur (unchecked-inc-int i))
+                                                    (or
+                                                      (or
+                                                        (or
+                                                          (not
+                                                            (TryWithResourcesProcessor/isValid
+                                                              ifStat
+                                                              closeable
+                                                              true))
+                                                          (not
+                                                            (==
+                                                              (.size (.getAllSuccessorEdges ifStat))
+                                                              1)))
+                                                        (not
+                                                          (identical?
+                                                            (.getDestination
+                                                              (.getFirstSuccessor ifStat))
+                                                            body)))
+                                                      (not
+                                                        (TryWithResourcesProcessor/deadHandlerAfter
+                                                          seq
+                                                          body)))
+                                                      (recur (unchecked-inc-int i))
+                                                    :else
+                                                      (do
+                                                        (.remove
+                                                          heads
+                                                          (unchecked-subtract-int (.size heads) 1))
+                                                        (let [^{:tag (List Exprent)} rest
+                                                                (^:diamond ArrayList. heads)]
+                                                          (for-each [^StatEdge edge
+                                                                       (.getAllSuccessorEdges head)]
+                                                            (.removePredecessor
+                                                              (.getDestination edge)
+                                                              edge))
+                                                          (for-each [^StatEdge edge
+                                                                       (.getAllSuccessorEdges close)]
+                                                            (.removePredecessor
+                                                              (.getDestination edge)
+                                                              edge)
+                                                            (when (some? (.-closure edge))
+                                                              (.remove
+                                                                (.getLabelEdges (.-closure edge))
+                                                                edge)))
+                                                          (let [empty (.replaceWithEmpty ifStat)]
+                                                            (.addAll (.getExprents empty) rest)
+                                                            (CatchStatement/resourceTry
+                                                              body
+                                                              assignment)
+                                                            (return true))))))
+                                                (recur (unchecked-inc-int i)))
+                                              (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i)))))
+                                  (recur (unchecked-inc-int i)))))
+                          (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i)))
+                    (recur (unchecked-inc-int i)))
+                (recur (unchecked-inc-int i)))))
+          false)))
+
+  (method ^:private ^:static deadHandlerAfter ^boolean [^FullInstructionSequence seq
+                                                        ^BasicBlockStatement body]
+    (let [bits (BitSet.)]
+      (.getOffset body bits)
+      (let [^Integer index (when-not (.isEmpty bits)
+                             (cast Integer
+                                   (.get
+                                     (.offsetToIndex seq)
+                                     (Integer/valueOf (unchecked-subtract-int (.length bits) 1)))))]
+        (if (or (nil? index) (>= (unchecked-add-int index 1) (.length seq)))
+            false
+            (let [dead (unchecked-add-int index 1)]
+              (for-each [^ExceptionHandler range (.getHandlers (.exceptionTable seq))]
+                (when (== (.handler range) dead) (return false)))
+              (for-each [^Instruction instr seq]
+                (when-instance [^JumpInstruction jump instr]
+                  (when (== (.-destination jump) dead) (return false))))
+              (let [shape (new int/2
+                               [[58 75 76 77 78] [182 185] [167] [58 75 76 77 78] [182] [191]])
+                    ^:mutable ^int at 0]
+                (loop [^int i dead]
+                  (when (and (and (< i (.length seq)) (< i (unchecked-add-int dead 16)))
+                             (< at (alength shape)))
+                    (let [opcode (.-opcode (.getInstr seq i))]
+                      (when (and (== i dead)
+                                 (not (.anyMatch
+                                        (Arrays/stream (aget shape 0))
+                                        (lambda IntPredicate ^boolean [^int o] (== o opcode)))))
+                        (return false))
+                      (if (.anyMatch (Arrays/stream (aget shape at))
+                                     (lambda IntPredicate ^boolean [^int o] (== o opcode)))
+                          (do (set! at (unchecked-inc-int at)) (recur (unchecked-inc-int i)))
+                          (recur (unchecked-inc-int i))))))
+                (== at (alength shape))))))))
+
+  (method ^:private ^:static exitOffset ^int [^Statement stat]
+    (when-instance [^BasicBlockStatement block stat]
+      (when-not (.isEmpty (.getExprents block))
+        (when-instance [^ExitExprent exit (.get (.getExprents block)
+                                                (unchecked-subtract-int
+                                                  (.size (.getExprents block))
+                                                  1))]
+          (let [bits (BitSet.)]
+            (.getBytecodeRange exit bits)
+            (when-not (.isEmpty bits) (return (unchecked-subtract-int (.length bits) 1)))))))
+    (TryWithResourcesProcessor/firstOffset stat))
 
   (method ^:private ^:static firstOffset ^int [^Statement stat]
     (let [bits (BitSet.)] (.getOffset stat bits) (.nextSetBit bits 0)))

@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/AssignmentExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/AssignmentExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0010-empty-switch-selector.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler.exps)
 
@@ -11,7 +11,7 @@
         '(decompiler.modules.decompiler.stats Statement)
         '(decompiler.modules.decompiler.vars CheckTypesResult VarVersionPair)
         '(decompiler.struct StructClass StructField)
-        '(decompiler.struct.gen CodeType MethodDescriptor VarType)
+        '(decompiler.struct.gen CodeType MethodDescriptor TypeFamily VarType)
         '(decompiler.struct.gen.generics GenericMethodDescriptor GenericType)
         '(decompiler.util InterpreterUtil TextBuffer)
         '(java.util ArrayList BitSet Collection HashMap HashSet List Map Map$Entry Set)
@@ -25,6 +25,8 @@
   (field ^:private ^Exprent right)
 
   (field ^:private ^FunctionExprent$FunctionType condType nil)
+
+  (field ^:private ^boolean emptySwitchSelector false)
 
   (field ^:private ^VarType foldedLeftType nil)
 
@@ -79,7 +81,14 @@
                                    (.-condType this)
                                    (.-bytecode this))]
       (set! (.-foldedLeftType copy) (.-foldedLeftType this))
+      (set! (.-emptySwitchSelector copy) (.-emptySwitchSelector this))
       copy))
+
+  (method ^:public isEmptySwitchSelector ^boolean [this]
+    (.-emptySwitchSelector this))
+
+  (method ^:public setEmptySwitchSelector ^void [this]
+    (set! (.-emptySwitchSelector this) true))
 
   (method ^:public getPrecedence ^int [this] 13)
 
@@ -5929,107 +5938,118 @@
                             (when (== (.getIndex returned) slot) exit))))))))))))))
 
   (method ^:public toJava ^TextBuffer [this ^int indent]
-    (AssignmentExprent/inferDefinitionGenerics (.-left this) (.-right this))
-    (let [leftType (.getInferredExprType (.-left this) nil)]
-      (AssignmentExprent/pinVariableIdentityLambda (.-left this) (.-right this) leftType)
-      (when-instance [^NewExprent created (.-right this)]
-        (.setRawTarget created
-                       (not (if-instance [^GenericType generic leftType]
-                              (not (.isEmpty (.getArguments generic)))
-                              false))))
-      (let [^:mutable fieldInClassInit false
-            ^:mutable hiddenField false]
-        (when-instance [^FieldExprent field (.-left this)]
-          (let [node (cast ClassesProcessor$ClassNode
-                           (DecompilerContext/getContextProperty
-                             DecompilerContext/CURRENT_CLASS_NODE))]
-            (when (some? node)
-              (let [fd (.getField (.-classStruct node)
-                                  (.getName field)
-                                  (.-descriptorString (.getDescriptor field)))]
-                (when (some? fd)
-                  (when (and (.isStatic field) (.hasModifier fd 16)) (set! fieldInClassInit true))
-                  (when (and (some? (.getWrapper node))
-                             (.contains (.getHiddenMembers (.getWrapper node))
-                                        (InterpreterUtil/makeUniqueKey
-                                          (.getName fd)
-                                          (.getDescriptor fd))))
-                    (set! hiddenField true)))))))
-        (if hiddenField
-            (TextBuffer.)
-            (let [buffer (TextBuffer.)]
-              (if fieldInClassInit
-                  (let [field (cast FieldExprent (.-left this))]
-                    (.appendField buffer
-                                  (.getName field)
-                                  false
-                                  (.getClassname field)
-                                  (.getName field)
-                                  (.getDescriptor field)))
-                  (.append buffer (.toJava (.-left this) indent)))
-              (when (instance? ConstExprent (.-right this))
-                (.adjustConstType (cast ConstExprent (.-right this)) leftType))
-              (.optimizeCastForAssign this)
-              (if (nil? (.-condType this))
-                  (do
-                    (.append buffer " = ")
-                    (let [^:mutable ^String castName nil]
-                      (with-resources [^:final lock (.lock (DecompilerContext/getImportCollector))]
-                        (set! castName (ExprProcessor/getCastTypeName leftType)))
-                      (cond
-                        (.equals castName "<unrepresentable>")
-                          (.append buffer (.toJava (.-right this) indent))
-                        (AssignmentExprent/distinctArguments
-                          leftType
-                          (.getInferredExprType (.-right this) leftType))
-                          (let [raw (VarType. CodeType/OBJECT
-                                              (.-arrayDim leftType)
-                                              (.-value leftType))
-                                operand (.toJava (.-right this) indent)]
-                            (when (>= (.getPrecedence (.-right this))
-                                      (.-precedence FunctionExprent$FunctionType/CAST))
-                              (.encloseWithParens operand))
-                            (.append (.append (.appendCastTypeName
-                                                (.append
-                                                  (.appendCastTypeName
-                                                    (.append buffer "(")
-                                                    leftType)
-                                                  ")(")
-                                                raw)
-                                              ")")
-                                     operand))
-                        :else
-                          (ExprProcessor/getCastedExprent
-                            (.-right this)
-                            leftType
-                            buffer
-                            indent
-                            ExprProcessor$NullCastType/DONT_CAST_AT_ALL
-                            (or (AssignmentExprent/bindsTypeVariable
+    (if (and (and (.-emptySwitchSelector this)
+                  (identical? (.-typeFamily (.getExprType (.-right this))) TypeFamily/INTEGER))
+             (== (.-arrayDim (.getExprType (.-right this))) 0))
+        (let [selector (TextBuffer.)]
+          (.append (.append (.append selector "switch (") (.toJava (.-right this) indent)) ") {}")
+          (.addBytecodeMapping selector (.-bytecode this))
+          selector)
+        (do
+          (AssignmentExprent/inferDefinitionGenerics (.-left this) (.-right this))
+          (let [leftType (.getInferredExprType (.-left this) nil)]
+            (AssignmentExprent/pinVariableIdentityLambda (.-left this) (.-right this) leftType)
+            (when-instance [^NewExprent created (.-right this)]
+              (.setRawTarget created
+                             (not (if-instance [^GenericType generic leftType]
+                                    (not (.isEmpty (.getArguments generic)))
+                                    false))))
+            (let [^:mutable fieldInClassInit false
+                  ^:mutable hiddenField false]
+              (when-instance [^FieldExprent field (.-left this)]
+                (let [node (cast ClassesProcessor$ClassNode
+                                 (DecompilerContext/getContextProperty
+                                   DecompilerContext/CURRENT_CLASS_NODE))]
+                  (when (some? node)
+                    (let [fd (.getField (.-classStruct node)
+                                        (.getName field)
+                                        (.-descriptorString (.getDescriptor field)))]
+                      (when (some? fd)
+                        (when (and (.isStatic field) (.hasModifier fd 16))
+                          (set! fieldInClassInit true))
+                        (when (and (some? (.getWrapper node))
+                                   (.contains (.getHiddenMembers (.getWrapper node))
+                                              (InterpreterUtil/makeUniqueKey
+                                                (.getName fd)
+                                                (.getDescriptor fd))))
+                          (set! hiddenField true)))))))
+              (if hiddenField
+                  (TextBuffer.)
+                  (let [buffer (TextBuffer.)]
+                    (if fieldInClassInit
+                        (let [field (cast FieldExprent (.-left this))]
+                          (.appendField buffer
+                                        (.getName field)
+                                        false
+                                        (.getClassname field)
+                                        (.getName field)
+                                        (.getDescriptor field)))
+                        (.append buffer (.toJava (.-left this) indent)))
+                    (when (instance? ConstExprent (.-right this))
+                      (.adjustConstType (cast ConstExprent (.-right this)) leftType))
+                    (.optimizeCastForAssign this)
+                    (if (nil? (.-condType this))
+                        (do
+                          (.append buffer " = ")
+                          (let [^:mutable ^String castName nil]
+                            (with-resources [^:final lock (.lock
+                                                            (DecompilerContext/getImportCollector))]
+                              (set! castName (ExprProcessor/getCastTypeName leftType)))
+                            (cond
+                              (.equals castName "<unrepresentable>")
+                                (.append buffer (.toJava (.-right this) indent))
+                              (AssignmentExprent/distinctArguments
+                                leftType
+                                (.getInferredExprType (.-right this) leftType))
+                                (let [raw (VarType.
+                                            CodeType/OBJECT
+                                            (.-arrayDim leftType)
+                                            (.-value leftType))
+                                      operand (.toJava (.-right this) indent)]
+                                  (when (>= (.getPrecedence (.-right this))
+                                            (.-precedence FunctionExprent$FunctionType/CAST))
+                                    (.encloseWithParens operand))
+                                  (.append (.append
+                                             (.appendCastTypeName
+                                               (.append
+                                                 (.appendCastTypeName (.append buffer "(") leftType)
+                                                 ")(")
+                                               raw)
+                                             ")")
+                                           operand))
+                              :else
+                                (ExprProcessor/getCastedExprent
+                                  (.-right this)
                                   leftType
-                                  (.getInferredExprType (.-right this) leftType))
-                                (if-instance [^InvocationExprent invocation (.-right this)]
-                                  (if (or (.hasCapturedReturn invocation)
-                                          (.hasUnsatisfiedTarget invocation))
-                                      (.isGeneric leftType)
-                                      false)
-                                  false))
-                            false
-                            false
-                            (.declaredLeftType this)))))
-                  (do
-                    (.append (.append (.append buffer " ") (.-operator (.-condType this))) "= ")
-                    (.getInferredExprType (.-right this) leftType)
-                    (.append buffer (.toJava (.-right this) indent))))
-              (.addStartBytecodeMapping buffer (.-bytecode this))
-              (when-instance [^VarExprent varLeft (.-left this)]
-                (when (DecompilerContext/getOption "decompiler-comments")
-                  (when (.isDefinition varLeft)
-                    (when (some? (.getProcessor varLeft))
-                      (when (.contains (.getSyntheticSemaphores (.getProcessor varLeft))
-                                       (Integer/valueOf (.getIndex varLeft)))
-                        (.append buffer " /* AL: Semaphore variable */"))))))
-              buffer)))))
+                                  buffer
+                                  indent
+                                  ExprProcessor$NullCastType/DONT_CAST_AT_ALL
+                                  (or (AssignmentExprent/bindsTypeVariable
+                                        leftType
+                                        (.getInferredExprType (.-right this) leftType))
+                                      (if-instance [^InvocationExprent invocation (.-right this)]
+                                        (if (or (.hasCapturedReturn invocation)
+                                                (.hasUnsatisfiedTarget invocation))
+                                            (.isGeneric leftType)
+                                            false)
+                                        false))
+                                  false
+                                  false
+                                  (.declaredLeftType this)))))
+                        (do
+                          (.append (.append (.append buffer " ") (.-operator (.-condType this)))
+                                   "= ")
+                          (.getInferredExprType (.-right this) leftType)
+                          (.append buffer (.toJava (.-right this) indent))))
+                    (.addStartBytecodeMapping buffer (.-bytecode this))
+                    (when-instance [^VarExprent varLeft (.-left this)]
+                      (when (DecompilerContext/getOption "decompiler-comments")
+                        (when (.isDefinition varLeft)
+                          (when (some? (.getProcessor varLeft))
+                            (when (.contains (.getSyntheticSemaphores (.getProcessor varLeft))
+                                             (Integer/valueOf (.getIndex varLeft)))
+                              (.append buffer " /* AL: Semaphore variable */"))))))
+                    buffer)))))))
 
   (method ^:private optimizeCastForAssign ^void [this]
     (when-instance [^FunctionExprent func (.-right this)]

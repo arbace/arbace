@@ -1,0 +1,72 @@
+alliin 6b82f937's decompiler, Arbace's patch 0035 (the decompiler route's t06130, a file javac refused;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+A qualified superclass constructor call (InnerTest(Outer o) { o.super(); }) was dropped as javac's own outer-instance call:
+InitializerProcessor keeps it unless its qualifier is the class's own outer instance, by its type (the enclosing class of a member
+class not static, or of a local or anonymous class of an instance method).
+
+
+The series' text is in the decompiler's normal form (JV7, 2026-12-11): the tree it makes is the patched decompiler's own output
+for that tree's class files (javac -g), so that check self holds the 281 sources byte for byte and its fixpoint. Each change of
+that form is carried by the patch that last touched its lines, or, for a file whose forms would leave a tree of the series
+that javac refuses, by the last patch that changes the file; every tree of the series compiles. The comments the patches wrote
+and some spellings (constants folded, nested classes qualified, imports) are the printer's.
+--- a/decompiler/modules/decompiler/InitializerProcessor.java
++++ b/decompiler/modules/decompiler/InitializerProcessor.java
+@@ -173,7 +173,7 @@ public final class InitializerProcessor {
+         }
+     }
+ 
+-    private static boolean naturalOuterArguments(InvocationExprent invExpr, List<VarVersionPair> mask) {
++    private static boolean naturalOuterArguments(InvocationExprent invExpr, List<VarVersionPair> mask, ClassWrapper wrapper) {
+         if (mask == null) {
+             return true;
+         }
+@@ -187,6 +187,10 @@ public final class InitializerProcessor {
+                     return false;
+                 }
+ 
++                if (i == 0 && param instanceof VarExprent var && !isOwnOuterInstance(wrapper, var)) {
++                    return false;
++                }
++
+                 if (!(param instanceof VarExprent) && !(param instanceof FieldExprent)) {
+                     return false;
+                 }
+@@ -196,6 +200,26 @@ public final class InitializerProcessor {
+         return true;
+     }
+ 
++    private static boolean isOwnOuterInstance(ClassWrapper wrapper, VarExprent var) {
++        ClassesProcessor.ClassNode node = DecompilerContext.getClassProcessor().getMapRootClasses().get(wrapper.getClassStruct().qualifiedName);
++        if (node == null || node.parent == null) {
++            return true;
++        }
++
++        boolean inner;
++        if (node.type == ClassesProcessor.ClassNode.Type.MEMBER) {
++            inner = (node.access & 8) == 0 && !wrapper.getClassStruct().hasModifier(8);
++        } else if (node.type == ClassesProcessor.ClassNode.Type.LOCAL || node.type == ClassesProcessor.ClassNode.Type.ANONYMOUS) {
++            StructMethod enclosing = node.enclosingMethod == null ? null : node.parent.classStruct.getMethod(node.enclosingMethod);
++            inner = enclosing == null || !enclosing.hasModifier(8);
++        } else {
++            inner = false;
++        }
++
++        VarType type = var.getVarType();
++        return inner && type != null && type.type == CodeType.OBJECT && node.parent.classStruct.qualifiedName.equals(type.value);
++    }
++
+     private static void hideEmptySuper(ClassWrapper wrapper) {
+         for (MethodWrapper method : wrapper.getMethods()) {
+             if ("<init>".equals(method.methodStruct.getName()) && method.root != null) {
+@@ -224,7 +248,7 @@ public final class InitializerProcessor {
+                         }
+                     }
+ 
+-                    if (hideSuper && !NewExprent.writesLibraryQualifier(invExpr.getClassname(), invExpr.getLstParameters()) && naturalOuterArguments(invExpr, mask)) {
++                    if (hideSuper && !NewExprent.writesLibraryQualifier(invExpr.getClassname(), invExpr.getLstParameters()) && naturalOuterArguments(invExpr, mask, wrapper)) {
+                         firstData.getExprents().remove(0);
+                     }
+                 }

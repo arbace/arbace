@@ -29,10 +29,12 @@
 #                       HEAVY_MEM_GIB default 40, unless ARBACE_HEAVY_HELD); prints the executable
 #   bin/javad run ARG...
 #                       the built executable (bin/arbace-go's programs/javad/ARCH/javad) with ARG...
-#   bin/javad check [p1] [self]
+#   bin/javad check [--standin] [p1] [self]
 #                       JV5's exit, against test/jvm/alliin/oracle-jv5.edn (alliin on the JVM, recorded once by hand):
 #                       p1, P1's 7 classes of the own platform's java.base decompiled by javad on Arbace, plain and -g,
-#                       each output byte for byte the JVM's; self, the decompiler's 281 sources compiled by javac on
+#                       each output byte for byte the JVM's (with the patch series, which the record does not name: the
+#                       unpatched stand-in held to the record, then javad's output tree byte for byte the patched
+#                       stand-in's, the same JVM build of the patched sources); self, the decompiler's 281 sources compiled by javac on
 #                       Arbace (bin/repr-java javac, alliin's make/make.sh:40's options but --module-version, as the
 #                       record's :build-no-version; and the files named, as its launcher takes no -m) into its 445
 #                       class files (javac's tool takes --module-version since window-1210, JB3's java.lang.module in
@@ -42,7 +44,9 @@
 #                       sources: the JVM's output) and compiled again, each class file equal (the self-decompilation
 #                       fixpoint on Arbace); p1's negative control: the plain output against the -g record must
 #                       differ. Every run is javad's invocation of the record: --include-runtime= and
-#                       -e= the own platform's java.base (ARBACE_GATE_EXES/platform-PIN20). Work in .tmp/javad/check
+#                       -e= the own platform's java.base (ARBACE_GATE_EXES/platform-PIN20). Work in .tmp/javad/check.
+#                       --standin: the stand-in in javad's place (p1 against the record; self, the patched sources'
+#                       fixpoint on the JVM's alliin, before javad on Arbace is built)
 #   bin/javad source variant [--g vars|none|g] [--jobs N] [nine|all|MODULE...]
 #                       JV6 (doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV6 (write-ahead)"): the own platform's
 #                       modules compiled again by javac on Arbace as the build does (jdk/javac/platform-build.edn's options
@@ -83,13 +87,20 @@
 #                       decompiler route's (bin/jvmi aot) reduced to small classes, one a patch, each with a control:
 #                       compiled by javac on Arbace with the build's code options (-g:vars, -XDstringConcat=inline),
 #                       decompiled, each file byte for byte expected/'s, compiled again (a refused file alone, the others
-#                       judged) and judged same code (test/jvm/source.ae check); JAVAD_PATCHES_SKIP=NNNN,... (the stand-in's) builds
+#                       judged) and judged same code (test/jvm/source.ae check); then src-route/'s the decompiler route's way
+#                       (bin/jvmi aot's steps 0-3: the -g class files decompiled with the ones compiled without -g as the
+#                       second input, JAVAD_EVAL_CLASSES, each file byte for byte expected-route/'s, compiled again without -g, with
+#                       javac's default concatenation, and judged the same code with SourceFile equal against those: the
+#                       --source-file judge of the route's step 3); JAVAD_PATCHES_SKIP=NNNN,... (the stand-in's) builds
 #                       it without those patches: the negative controls, whose repros must fail
 #   bin/javad decompile [--standin] IN OUT [LOG]
 #                       JV7 (bin/jvmi aot): the class files under IN (a class path directory, not a module) decompiled
 #                       into OUT as the source level decompiles a module (-g, --include-runtime=, -e= every module of
 #                       the own platform), by javad on Arbace or the stand-in (--standin, JAVAD_STANDIN=1); the
-#                       decompiler's output, wall time and peak RSS in LOG (default OUT.log); exit status the decompiler's
+#                       decompiler's output, wall time and peak RSS in LOG (default OUT.log); exit status the decompiler's;
+#                       JAVAD_EVAL_CLASSES=DIR: the same classes compiled without -g, the decompiler's second input
+#                       (--eval-classes=DIR, patch 0020, the user's ruling J (a): an unread local initialised by a constant
+#                       is final only when that class file does not store it)
 #
 # Environment: REPR_JAVA_EXE (bin/repr-java's; the source level's javac), JAVAD_EXE (javad on Arbace),
 # JAVAD_THREADS (the decompiler's --thread-count), JAVAD_DECOMPILE_GIB (javad's big-lock declaration, default 16),
@@ -150,7 +161,9 @@ origins() {
   local ps; ps=$(patches)
   echo "{"
   (cd "$1" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort) | while read -r p; do
-    w=$(for q in $ps; do grep -qxF "+++ b/$p" "$q" && echo "${q#$root/}"; done | paste -sd' ')
+    # (an if, not grep && echo: a last patch that does not change the file would end the loop with status 1, which
+    # pipefail makes the assignment's, and set -e the script's)
+    w=$(for q in $ps; do if grep -qxF "+++ b/$p" "$q"; then echo "${q#$root/}"; fi; done | paste -sd' ')
     echo "\"$p\" \"github.com/arbace/alliin $commit src/alliin.decompiler/share/classes/$p (jvm/alliin/alliin-decompiler-$commit.tar.xz)${w:+ with $w}\""
   done
   echo "}"
@@ -267,35 +280,78 @@ javad_exe() {
 timed() { local log=$1; shift; /usr/bin/time -v "$@" > "$log" 2>&1; local st=$?
   echo "   $(grep -E 'Elapsed' "$log" | sed 's/.*: //') wall, $(grep -E 'Maximum resident' "$log" | sed 's/.*: //') KB peak" >&2; return $st; }
 
+# run_decompiler WHO LOG ARG...: alliin's console decompiler with ARG..., its output in LOG (timed): WHO javad (javad on Arbace,
+# JAVAD_EXE), standin (the stand-in of the series, the patched build; JAVAD_STANDIN_PATCHES=0 the unpatched) or standin0 (the
+# unpatched stand-in: the oracle's build, held to its :build-no-version manifest)
+run_decompiler() {
+  local who=$1 log=$2 s exe; shift 2
+  case $who in
+    javad) exe=$(javad_exe) || return 1; timed "$log" "$exe" "$@" ;;
+    standin|standin0)
+      if [ "$who" = standin0 ]; then s=$(JAVAD_STANDIN_PATCHES=0 standin) || return 1; else s=$(standin) || return 1; fi
+      timed "$log" "$(jdk_bin)/java" -Xmx"${JAVAD_STANDIN_HEAP:-2g}" -XX:+ExitOnOutOfMemoryError -p "$s/mods" \
+        -m alliin.decompiler/decompiler.main.decompiler.ConsoleDecompiler "$@" ;;
+    *) echo "javad: no decompiler $who" >&2; return 1 ;;
+  esac
+}
+who_name() { case $1 in javad) echo "javad on Arbace" ;; standin) local r; r=$(standin_series); echo "the stand-in${r:+ (series ${r:0:16})}" ;; standin0) echo "the unpatched stand-in" ;; esac; }
+
+# check_p1 [WHO]: P1 by WHO (javad, default, or standin). The record (oracle-jv5.edn's :p1-plain and :p1-g) is alliin's JVM run of
+# the unpatched sources. Without a patch series, or for the stand-in, each run's output is held to it: one file, ArrayList.java
+# byte for byte the record's. With a series, javad on Arbace is built from the patched sources, which no record names: the
+# unpatched stand-in is held to the record first (the JVM's alliin of the archive reproduces the oracle), then the patched
+# stand-in (the same JVM build of the patched sources) runs P1 and is the reference, javad's output tree byte for byte its, file
+# for file; the patched reference's distance from the record is printed (a series that moves P1 says so)
 check_p1() {
-  local exe plat c=$work/check/p1 st=0 v f want got
-  exe=$(javad_exe) && plat=$(platform_java_base) || return 1
+  local who=${1:-javad} plat c=$work/check/p1 st=0 v want got n ser r rec
+  plat=$(platform_java_base) || return 1
+  ser=; [ "$who" != javad ] || ser=$(series_digest)
   rm -rf "$c"; mkdir -p "$c/in1/java/util"
   cp "$plat"/java/util/ArrayList*.class "$c/in1/java/util/"
-  oracle_get '(doseq [[k v] (sort (:inputs (second (:runs r))))] (println (str v "  " k)))' > "$c/inputs.sha256"
+  oracle_get '(do (doseq [[k v] (sort (:inputs (second (:runs r))))] (println (str v "  " k))) "")' > "$c/inputs.sha256"
   (cd "$c/in1" && sha256sum -c --quiet "$c/inputs.sha256") || { echo "javad: check p1: the platform's ArrayList classes are not the record's" >&2; return 1; }
   for v in plain g; do
-    echo "== javad on Arbace: P1 ($v)" >&2
-    timed "$c/$v.log" "$exe" --include-runtime= $([ $v = g ] && echo -g) -s -e="$plat" "$c/in1" "$c/out-$v" || { tail "$c/$v.log" >&2; st=1; continue; }
-    want=$(oracle_get "(get-in (some #(when (= :p1-$v (:id %)) %) (:runs r)) [:outputs \"java/util/ArrayList.java\" :sha256])")
+    rec=$(oracle_get "(get-in (some #(when (= :p1-$v (:id %)) %) (:runs r)) [:outputs \"java/util/ArrayList.java\" :sha256])")
+    if [ -n "$ser" ]; then
+      for r in standin0 standin; do
+        echo "== $(who_name $r): P1 ($v), the reference" >&2
+        run_decompiler $r "$c/$r-$v.log" --include-runtime= $([ $v = g ] && echo -g) -s -e="$plat" "$c/in1" "$c/$r-$v" \
+          || { tail "$c/$r-$v.log" >&2; echo "FAIL P1 $v: $(who_name $r) failed" >&2; return 1; }
+      done
+      got=$(sha256sum < "$c/standin0-$v/java/util/ArrayList.java" 2>/dev/null | cut -c1-64); n=$(find "$c/standin0-$v" -type f | wc -l)
+      if [ "$got" = "$rec" ] && [ "$n" = 1 ]; then echo "ok   P1 $v: the unpatched stand-in's ArrayList.java byte for byte the record's ($rec)" >&2
+      else echo "FAIL P1 $v: the unpatched stand-in's $n files, ArrayList.java ${got:-absent}, the record's $rec: no reference" >&2; return 1; fi
+      want=$(sha256sum < "$c/standin-$v/java/util/ArrayList.java" 2>/dev/null | cut -c1-64)
+      if [ "$want" = "$rec" ]; then echo "note P1 $v: the series leaves P1's output the record's" >&2
+      else echo "note P1 $v: the series moves P1's output: the patched stand-in's ArrayList.java $want, the record's $rec ($(diff "$c/standin0-$v/java/util/ArrayList.java" "$c/standin-$v/java/util/ArrayList.java" | grep -c '^[<>]') lines)" >&2; fi
+    else want=$rec; fi
+    echo "== $(who_name "$who"): P1 ($v)" >&2
+    run_decompiler "$who" "$c/$v.log" --include-runtime= $([ $v = g ] && echo -g) -s -e="$plat" "$c/in1" "$c/out-$v" || { tail "$c/$v.log" >&2; st=1; continue; }
     got=$(sha256sum < "$c/out-$v/java/util/ArrayList.java" 2>/dev/null | cut -c1-64)
     n=$(find "$c/out-$v" -type f | wc -l)
-    if [ "$got" = "$want" ] && [ "$n" = 1 ]; then echo "ok   P1 $v: java/util/ArrayList.java byte for byte the JVM's ($want)" >&2
+    if [ -n "$ser" ]; then
+      if diff -r "$c/standin-$v" "$c/out-$v" > "$c/$v.diff" && [ "$got" = "$want" ] && [ "$n" = 1 ]; then echo "ok   P1 $v: java/util/ArrayList.java byte for byte the patched stand-in's ($want, series ${ser:0:16})" >&2
+      else echo "FAIL P1 $v: $n files, ArrayList.java ${got:-absent}, the patched stand-in's $want ($c/$v.diff)" >&2; st=1; fi
+    elif [ "$got" = "$want" ] && [ "$n" = 1 ]; then echo "ok   P1 $v: java/util/ArrayList.java byte for byte the JVM's ($want)" >&2
     else echo "FAIL P1 $v: $n files, ArrayList.java ${got:-absent}, the JVM's $want" >&2; st=1; fi
   done
-  # the negative control (DECISION 647-4 (a), queue 648): the plain run's output judged against the -g run's recorded digest by the
-  # same comparison must fail (the two outputs differ: -g's local names); one that passes is a judge that passes what differs
-  want=$(oracle_get "(get-in (some #(when (= :p1-g (:id %)) %) (:runs r)) [:outputs \"java/util/ArrayList.java\" :sha256])")
+  # the negative control (DECISION 647-4 (a), queue 648): the plain run's output judged against the -g run's reference digest (the
+  # record's, or with a series the patched stand-in's) by the same comparison must fail (the two outputs differ: -g's local names);
+  # one that passes is a judge that passes what differs
+  if [ -n "$ser" ]; then want=$(sha256sum < "$c/standin-g/java/util/ArrayList.java" 2>/dev/null | cut -c1-64)
+  else want=$(oracle_get "(get-in (some #(when (= :p1-g (:id %)) %) (:runs r)) [:outputs \"java/util/ArrayList.java\" :sha256])"); fi
   got=$(sha256sum < "$c/out-plain/java/util/ArrayList.java" 2>/dev/null | cut -c1-64)
   if [ -z "$got" ]; then echo "FAIL control P1: no plain output to judge" >&2; st=1
-  elif [ "$got" = "$want" ]; then echo "FAIL control P1: the plain output ($got) passes against the -g record" >&2; st=1
-  else echo "ok   control P1: the plain output against the -g record fails, as it must ($got, the -g record $want)" >&2; fi
+  elif [ "$got" = "$want" ]; then echo "FAIL control P1: the plain output ($got) passes against the -g reference" >&2; st=1
+  else echo "ok   control P1: the plain output against the -g reference fails, as it must ($got, the -g reference $want)" >&2; fi
   return $st
 }
 
 check_self() {
-  local exe plat c=$work/check/self st=0 src want got nd ser
-  exe=$(javad_exe) && plat=$(platform_java_base) || return 1
+  local who=${1:-javad} plat c=$work/check/self st=0 src want got nd ser
+  [ "$who" = javad ] || c=$work/check/self-$who
+  plat=$(platform_java_base) || return 1
+  [ "$who" != javad ] || javad_exe > /dev/null || return 1
   rm -rf "$c"; mkdir -p "$c/mods0" "$c/mods1"
   # the vendored sources: the archive's tree with the patch series applied; with a series the oracle (alliin's JVM run of the
   # unpatched sources) no longer names them, and the self-decompilation is held to the patched tree itself
@@ -309,9 +365,9 @@ check_self() {
   got=$(manifest "$c/mods0/alliin.decompiler")
   if [ -n "$ser" ]; then echo "note round 0's $(find "$c/mods0" -name '*.class' | wc -l) class files ($got), of the patched sources (series ${ser:0:16}; the JVM javac's of the unpatched, $want)" >&2
   else echo "$([ "$got" = "$want" ] && echo 'ok  ' || echo 'note') round 0's $(find "$c/mods0" -name '*.class' | wc -l) class files ($got), the JVM javac's $want" >&2; fi
-  echo "== javad on Arbace: the decompiler's class files, -g" >&2
+  echo "== $(who_name "$who"): the decompiler's class files, -g" >&2
   mkdir -p "$c/r1/src/alliin.decompiler/share/classes"
-  timed "$c/self.log" "$exe" --include-runtime= -g -s -e="$plat" "$c/mods0/alliin.decompiler" "$c/r1/src/alliin.decompiler/share/classes" \
+  run_decompiler "$who" "$c/self.log" --include-runtime= -g -s -e="$plat" "$c/mods0/alliin.decompiler" "$c/r1/src/alliin.decompiler/share/classes" \
     || { tail "$c/self.log" >&2; return 1; }
   nd=$(diff -rq "$src/alliin.decompiler/share/classes" "$c/r1/src/alliin.decompiler/share/classes" | tee "$c/self.diff" | wc -l)
   got=$(manifest "$c/r1/src/alliin.decompiler/share/classes")
@@ -481,6 +537,8 @@ decompile() {
   m=$(basename "$in")
   libs=$(ls "$pl/modules" | grep -vx "$m" | sed "s|^|$pl/modules/|" | paste -sd,)
   [ -z "${JAVAD_THREADS:-}" ] || a+=("--thread-count=$JAVAD_THREADS")
+  # JAVAD_EVAL_CLASSES: the class files as compiled without -g, the decompiler's second input (patch 0020, J (a))
+  [ -z "${JAVAD_EVAL_CLASSES:-}" ] || a+=("--eval-classes=$JAVAD_EVAL_CLASSES")
   a+=(--include-runtime= -g -s "-e=$libs")
   [ -z "$only" ] || a+=("-only=$only")
   # the output's package directories made first: with -only= alliin's directory saver is not asked for them (acceptDirectory
@@ -684,16 +742,18 @@ source_repros() {
   echo "== javad source repros ($(by_id)): $(grep -c . "$w/files0") sources" >&2
   JAVAD_STANDIN_HEAP=${JAVAD_STANDIN_HEAP:-2g} decompile "$w/c0/classes" "$w/dec" "$w/decompile.log" \
     || { tail -5 "$w/decompile.log" >&2; echo "javad repros: the decompiler failed" >&2; return 1; }
+  # (a missing expected/ is a failure: diff's error alone would count no difference)
+  [ -d "$R/expected" ] || { echo "FAIL text: no $R/expected" >&2; st=1; }
   nd=$(diff -r "$R/expected" "$w/dec" | tee "$w/text.diff" | grep -c '^diff \|^Only ' || true)
-  if [ "$nd" = 0 ]; then echo "ok   text: $(find "$w/dec" -name '*.java' | wc -l) decompiled files byte for byte expected/'s" >&2
-  else echo "FAIL text: $nd decompiled files differ from expected/'s ($w/text.diff)" >&2; st=1; fi
+  if [ "$nd" = 0 ] && [ -d "$R/expected" ]; then echo "ok   text: $(find "$w/dec" -name '*.java' | wc -l) decompiled files byte for byte expected/'s" >&2
+  elif [ -d "$R/expected" ]; then echo "FAIL text: $nd decompiled files differ from expected/'s ($w/text.diff)" >&2; st=1; fi
   (cd "$w/dec" && find . -name '*.java' | sed "s|^\./|$w/dec/|" | LC_ALL=C sort) > "$w/files1"
   # a refused file is compiled alone after the others, so one repro's refusal leaves the rest judged (each repro and its
-  # control a source of its own, independent of the others)
+  # control a source of its own; the decompiled tree its source path, -implicit:none, for a repro of several files)
   if ! "$root/bin/repr-java" javac "${opts[@]}" -d "$w/c1" "@$w/files1" > "$w/javac1.log" 2>&1; then
     st=1; rm -rf -- "${w:?}/c1"; mkdir -p "$w/c1"
     while read -r f; do
-      "$root/bin/repr-java" javac "${opts[@]}" -d "$w/c1" "$f" >> "$w/javac1.log" 2>&1 \
+      "$root/bin/repr-java" javac "${opts[@]}" -sourcepath "$w/dec" -d "$w/c1" "$f" >> "$w/javac1.log" 2>&1 \
         || echo "FAIL javac refuses ${f#$w/dec/} ($w/javac1.log)" >&2
     done < "$w/files1"
   fi
@@ -706,6 +766,49 @@ source_repros() {
   while IFS=$'\t' read -r c r why _; do
     if [ "$r" = pass ]; then echo "ok   $c: same code" >&2; else echo "FAIL $c: $r $why" >&2; st=1; fi
   done < "$w/rows"
+  source_repros_route || st=1
+  return $st
+}
+
+# source_repros_route: src-route/'s repros the decompiler route's way (bin/jvmi aot: steps 0-3, F and J (a)): compiled with -g
+# (the decompiler's input) and without (the eval's class files, its second input, JAVAD_EVAL_CLASSES), javac's default
+# concatenation, decompiled, each file byte for byte expected-route/'s, compiled again without -g and judged the same code with
+# SourceFile equal (test/jvm/source.ae check --source-file) against the eval's class files
+source_repros_route() {
+  local R=$root/test/jvm/source-repros w=$work/repros/route st=0 nd
+  [ -d "$R/src-route" ] || return 0
+  # (javac's default concatenation, invokedynamic's recipes, as the route's cases are compiled: not the JDK build's inline)
+  local opts=(-implicit:none -proc:none -encoding utf-8)
+  mkdir -p "$w/c0" "$w/ce" "$w/dec" "$w/c1"
+  (cd "$R/src-route" && find . -name '*.java' | sed "s|^\./|$R/src-route/|" | LC_ALL=C sort) > "$w/files0"
+  "$root/bin/repr-java" javac -g "${opts[@]}" -d "$w/c0" "@$w/files0" > "$w/javac0.log" 2>&1 \
+    && "$root/bin/repr-java" javac "${opts[@]}" -d "$w/ce" "@$w/files0" >> "$w/javac0.log" 2>&1 \
+    || { cat "$w/javac0.log" >&2; echo "javad repros: javac failed on the route's repros" >&2; return 1; }
+  echo "== javad source repros, the route's way: $(grep -c . "$w/files0") sources" >&2
+  JAVAD_EVAL_CLASSES=$w/ce JAVAD_STANDIN_HEAP=${JAVAD_STANDIN_HEAP:-2g} decompile "$w/c0" "$w/dec" "$w/decompile.log" \
+    || { tail -5 "$w/decompile.log" >&2; echo "javad repros: the decompiler failed" >&2; return 1; }
+  [ -d "$R/expected-route" ] || { echo "FAIL text: no $R/expected-route" >&2; st=1; }
+  nd=$(diff -r "$R/expected-route" "$w/dec" | tee "$w/text.diff" | grep -c '^diff \|^Only ' || true)
+  if [ "$nd" = 0 ] && [ -d "$R/expected-route" ]; then echo "ok   text: $(find "$w/dec" -name '*.java' | wc -l) decompiled files byte for byte expected-route/'s" >&2
+  elif [ -d "$R/expected-route" ]; then echo "FAIL text: $nd decompiled files differ from expected-route/'s ($w/text.diff)" >&2; st=1; fi
+  (cd "$w/dec" && find . -name '*.java' | sed "s|^\./|$w/dec/|" | LC_ALL=C sort) > "$w/files1"
+  if ! "$root/bin/repr-java" javac "${opts[@]}" -d "$w/c1" "@$w/files1" > "$w/javac1.log" 2>&1; then
+    st=1; rm -rf -- "${w:?}/c1"; mkdir -p "$w/c1"
+    while read -r f; do
+      "$root/bin/repr-java" javac "${opts[@]}" -sourcepath "$w/dec" -d "$w/c1" "$f" >> "$w/javac1.log" 2>&1 \
+        || echo "FAIL javac refuses ${f#$w/dec/} ($w/javac1.log)" >&2
+    done < "$w/files1"
+  fi
+  (cd "$w/ce" && find . -name '*.class' | sed 's|^\./||' | LC_ALL=C sort) | while read -r c; do
+    printf '%s\t%s\t%s\t%s\t-\t\n' "$c" "$w/ce/$c" "$w/ce/$c" "$([ -f "$w/c1/$c" ] && echo "$w/c1/$c" || echo -)"
+  done > "$w/list"
+  # --source-file: the route's judge (bin/jvmi aot's step 3), the same code with SourceFile equal
+  (cd "$root" && arbace_tool test/jvm/source.ae check "$w/list" "$w/rows" --source-file) > "$w/judge.log" 2>&1 \
+    || { tail -5 "$w/judge.log" >&2; echo "javad repros: the judge failed" >&2; return 1; }
+  # the fields split on \x1f, not on the tab, which read takes as white space (an empty REASON would shift the rest)
+  while IFS=$'\x1f' read -r c r why level _; do
+    if [ "$r" = pass ]; then echo "ok   route $c: same code, SourceFile too (level $level)" >&2; else echo "FAIL route $c: $r $why" >&2; st=1; fi
+  done < <(awk -F'\t' -v OFS=$'\x1f' '{ print $1, $2, $3, $4, "" }' "$w/rows")
   return $st
 }
 
@@ -759,10 +862,12 @@ case $cmd in
     in=$(cd "$1" && pwd) || exit 2
     decompile "$in" "$2" "${3:-$2.log}" ;;
   check)
+    who=javad
+    [ "${1:-}" != --standin ] || { who=standin; shift; }
     [ $# -gt 0 ] || set -- p1 self
     st=0
     for p in "$@"; do
-      case $p in p1) check_p1 || st=1 ;; self) check_self || st=1 ;; *) usage ;; esac
+      case $p in p1) check_p1 $who || st=1 ;; self) check_self $who || st=1 ;; *) usage ;; esac
     done
     exit $st ;;
   source)

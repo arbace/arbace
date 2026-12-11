@@ -925,9 +925,12 @@ aot_run_java() {
 #                 eval's class files themselves (without their local variables, a slot's reuse and a generic local's type are
 #                 lost: of the VM's 20 cases 13 reached their forms so, 17 with -g)
 #   1. javad      bin/javad decompile CLASSES DEC (javad on Arbace; --standin: alliin on jdk26u's JVM, the harness's development
-#                 only, never recorded): refused "javad: ..." when the decompiler fails or writes no source for a top-level class
+#                 only, never recorded), with g the eval's class files its second input (JAVAD_EVAL_CLASSES, the user's ruling
+#                 J (a): a constant local the eval's code stores is no constant variable): refused "javad: ..." when the
+#                 decompiler fails or writes no source for a top-level class
 #   2. javac      the decompiled sources compiled again by javac on Arbace with the case's options (make java's: -nowarn
-#                 -XDsuppressNotes -implicit:none and the test's): refused "javac: refused FILE: ERROR" when javac refuses them
+#                 -XDsuppressNotes -implicit:none and the test's, without step 0's -g, as the eval's class files were compiled):
+#                 refused "javac: refused FILE: ERROR" when javac refuses them
 #   3. same code  each recompiled class file against the original by test/jvm/source.ae check (JV6's judge, javap -p -c's view of
 #                 repr/jvm's forms): refused "javac: not the same code CLASS: ..." when one is not (JVMI_AOT_SAME=gate, the
 #                 default, DECISION 645-1 (a); beside: listed in WORK/aot-dec/not-same.tsv and the route goes on)
@@ -992,20 +995,28 @@ aot_case() {
     in=$c/cls-g
   fi
   # 1. javad
-  st=0; "$root/bin/javad" decompile ${standin:+--standin} "$in" "$c/dec" "$c/decompile.log" || st=$?
+  # the eval's class files (compiled without -g) the decompiler's second input when its input is the -g variant (J (a), patch 0020)
+  st=0; JAVAD_EVAL_CLASSES=$([ "$in" = "$cls" ] || echo "$cls") "$root/bin/javad" decompile ${standin:+--standin} "$in" "$c/dec" "$c/decompile.log" || st=$?
   echo "decompile $(timeof_s "$c/decompile.log") $(peak_kb "$c/decompile.log")" > "$c/figures"
   if [ "$st" != 0 ]; then
     aot_out refused "javad: the decompiler failed: $(grep -m1 -E 'Exception|Error|panic|rror' "$c/decompile.log" | sed 's/^Exception in thread "[^"]*" //' | tr '\t' ' ' | cut -c1-300)"
     return 0
   fi
+  # a top-level class is written into the file of its SourceFile's name (patch 0041: javac's file holding several top-level
+  # classes), so its own name's file may be absent: refused only when its package has no decompiled source; step 3 holds each
+  # class to the recompiled one with SourceFile equal ("javac wrote no ..." when none was compiled)
   while read -r f; do
     t=${f%%\$*}; t=${t%.class}.java
-    [ -f "$c/dec/$t" ] || { aot_out refused "javad: wrote no source for ${f%.class}"; return 0; }
+    [ -f "$c/dec/$t" ] || compgen -G "$c/dec/$(dirname "$t")/*.java" > /dev/null \
+      || { aot_out refused "javad: wrote no source for ${f%.class}"; return 0; }
   done < "$c/classes"
-  # 2. javac: the decompiled sources compiled again with the case's options (make java's, with the variant's -g)
+  # 2. javac: the decompiled sources compiled again with the case's options, make java's alone, as the eval's class files were
+  # compiled (never the variant's -g: under -g javac's Gen stores a constant local and closes a variable's range, which resolves
+  # its pending jumps, so a -g recompile is not the same code as the eval's class files the same code is held to; the census of
+  # 2026-12-11, cause F: t03214, t05572, t06207, t06261)
   mapfile -t files < <(cd "$c/dec" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort)
   mkdir -p "$c/rc"; st=0
-  (cd "$c/dec" && /usr/bin/time -v "$root/bin/repr-java" javac -nowarn -XDsuppressNotes -implicit:none $([ "$g" = g ] && echo -g) -d "$c/rc" ${opts[@]+"${opts[@]}"} "${files[@]}") > "$c/javac.log" 2>&1 || st=$?
+  (cd "$c/dec" && /usr/bin/time -v "$root/bin/repr-java" javac -nowarn -XDsuppressNotes -implicit:none -d "$c/rc" ${opts[@]+"${opts[@]}"} "${files[@]}") > "$c/javac.log" 2>&1 || st=$?
   echo "javac $(timeof_s "$c/javac.log") $(peak_kb "$c/javac.log")" >> "$c/figures"
   if [ "$st" != 0 ]; then
     aot_out refused "javac: refused $(grep -m1 -E '\.java:[0-9]+: error: ' "$c/javac.log" | sed "s|^$c/dec/||" | tr '\t' ' ' | cut -c1-300)"
@@ -1059,8 +1070,18 @@ aot_route() {
   cat "$aw"/cases/*/same.list > "$aw/same.list" 2>/dev/null || :
   : > "$aw/same.tsv"
   if [ -s "$aw/same.list" ]; then
-    (cd "$root" && /usr/bin/time -v bash -c '. bin/lib/tools.bash; arbace_tool test/jvm/source.ae check "$1" "$2"' _ "$aw/same.list" "$aw/same.tsv") > "$aw/same.log" 2>&1 \
+    # --source-file: the same code requires SourceFile equal too (both sides compiled without -g carry it; a wrong one is the
+    # decompiler's fault, as patch 0041's file names were), and the same class holds it
+    (cd "$root" && /usr/bin/time -v bash -c '. bin/lib/tools.bash; arbace_tool test/jvm/source.ae check "$1" "$2" --source-file' _ "$aw/same.list" "$aw/same.tsv") > "$aw/same.log" 2>&1 \
       || { tail -5 "$aw/same.log" >&2; fail "aot: the same code's judge failed ($aw/same.log)"; }
+    # its negative controls (test/jvm/source.ae control --source-file: another class, a reference changed, an attribute removed, a
+    # wrong SourceFile at the same class and at the same code, a byte changed), each must fail
+    (cd "$root" && bash -c '. bin/lib/tools.bash; arbace_tool test/jvm/source.ae control "$1" "$2" --source-file' _ "$aw/same.list" "$aw/same-controls.tsv") > "$aw/same-controls.log" 2>&1 \
+      || { tail -5 "$aw/same-controls.log" >&2; fail "aot: the same code's negative controls failed to run ($aw/same-controls.log)"; }
+    n=$(awk -F'\t' '$2 != "fail"' "$aw/same-controls.tsv" | wc -l)
+    [ "$n" = 0 ] && [ -s "$aw/same-controls.tsv" ] \
+      || { awk -F'\t' '$2 != "fail"' "$aw/same-controls.tsv" >&2; fail "aot: $n of the same code's negative controls passed, or none ran ($aw/same-controls.tsv)"; }
+    echo "jvmi aot: step 3's negative controls: $(grep -c . "$aw/same-controls.tsv"), all failing as they must" >&2
   fi
   echo "jvmi aot: step 3 (same code): $(grep -c . "$aw/same.tsv" || true) classes, $(awk -F'\t' '$2 == "pass"' "$aw/same.tsv" | wc -l) the same code, $((SECONDS - t0)) s" >&2
   while read -r id; do
