@@ -35,9 +35,11 @@
 #                                                   in place under $JDK (default /root/jdk26u), J's committed JVM forms;
 #                                                   test/jvm/bytecode.ae) into test/bytecode/classes, where bin/bytecode-check reads
 #                                                   them, checked against test/jvm/bytecode-classes.sha256; java-jls, test/java/jls's
-#                                                   programs by javac on Arbace with bin/java-check's classes options, into
+#                                                   programs by javac on Arbace with bin/java-check's classes options, each in
+#                                                   its Java check's package as java-check compiles it ("package tNNNNN; " first,
+#                                                   its id in test/java/ref-jdk26.edn; one with none as it is: jls_src), into
 #                                                   .tmp/repr-jvm/corpora/java-jls, kept by key (the sources, the options, the
-#                                                   tool's key). javac on Arbace: bin/repr-java javac (REPR_JAVA_EXE)
+#                                                   ids, the tool's key). javac on Arbace: bin/repr-java javac (REPR_JAVA_EXE)
 #                                                   Both take the essential's pack first (below) when its members are the pin or
 #                                                   the digest: no javac
 #   bin/repr-jvm pack make [--javac CMD] [--out DIR]
@@ -283,6 +285,17 @@ make_bytecode() {
 }
 
 jls_opts=(-g:none -nowarn -XDsuppressNotes -proc:none -implicit:none)
+# jls_src NAME DIR: test/java/jls/NAME.java as bin/java-check compiles it (the coordinator's (B), 2026-12-11): a program Java's check
+# runs (its id tNNNNN in test/java/ref-jdk26.edn) put in its package, "package tNNNNN; " before its first line, as java-check's
+# source set does, so that its run prints what its golden file (made in that package) holds; a program with no id (the JB5s Java's
+# check does not run, judged by their own verdict) as it is. Into DIR/NAME.java; its id (or nothing) on stdout
+jls_src() {
+  local n=$1 d=$2 id
+  id=$(grep -o "{:id \"t[0-9]*\" :test \"test/java/jls/$n.java\"" "$root/test/java/ref-jdk26.edn" | grep -o 't[0-9][0-9]*' | head -1 || :)
+  mkdir -p "$d"
+  { [ -z "$id" ] || printf 'package %s; ' "$id"; cat "$root/test/java/jls/$n.java"; } > "$d/$n.java"
+  echo "$id"
+}
 make_jls() {
   local d=$work/corpora/java-jls key f n
   local p
@@ -294,12 +307,13 @@ make_jls() {
   fi
   . "$root/bin/lib/host.bash"
   local exe=${REPR_JAVA_EXE:-$root/target/arbace-go/$(arbace_host_arch)/arbace-javac}
-  key=$( { echo "${jls_opts[*]}"; { [ -f "$exe.key" ] && cat "$exe.key"; } || echo "no key: $exe"; (cd "$root" && sha256sum test/java/jls/*.java); } | sha256sum | cut -c1-64)
+  key=$( { echo "${jls_opts[*]}"; { [ -f "$exe.key" ] && cat "$exe.key"; } || echo "no key: $exe"; (cd "$root" && sha256sum test/java/jls/*.java); echo "packaged: java-check's ids"; grep -o '{:id "t[0-9]*" :test "test/java/jls/[A-Za-z0-9]*.java"' "$root/test/java/ref-jdk26.edn"; } | sha256sum | cut -c1-64)
   if [ -f "$d.key" ] && [ "$(cat "$d.key")" = "$key" ] && [ -d "$d" ]; then echo "repr-jvm corpus make: java-jls kept (key ${key:0:16})"; return 0; fi
-  rm -rf "$d" "$d.key"; mkdir -p "$d"
+  rm -rf "$d" "$d.key" "$work/jls-src"; mkdir -p "$d"
   for f in "$root"/test/java/jls/*.java; do
     n=$(basename "$f" .java)
-    (cd "$root/test/java/jls" && javac_arbace "${jls_opts[@]}" -d "$d/$n" "$n.java") > "$d.log" 2>&1 || { cat "$d.log" >&2; fail "javac on Arbace: test/java/jls/$n.java"; }
+    jls_src "$n" "$work/jls-src/$n" > /dev/null
+    (cd "$work/jls-src/$n" && javac_arbace "${jls_opts[@]}" -d "$d/$n" "$n.java") > "$d.log" 2>&1 || { cat "$d.log" >&2; fail "javac on Arbace: test/java/jls/$n.java"; }
   done
   echo "$key" > "$d.key"
   echo "repr-jvm corpus make: java-jls: $(find "$d" -name '*.class' | wc -l) class files, digest $(classes_sha "$d") (key ${key:0:16})"
@@ -409,7 +423,8 @@ pack_make() {
   # java-jls (make_jls's)
   for f in "$root"/test/java/jls/*.java; do
     n=$(basename "$f" .java)
-    if ! (cd "$root/test/java/jls" && jc "${jls_opts[@]}" -d "$w/tree/java-jls/$n" "$n.java") >> "$w/javac.log" 2>&1; then
+    jls_src "$n" "$w/jls-src/$n" > /dev/null
+    if ! (cd "$w/jls-src/$n" && jc "${jls_opts[@]}" -d "$w/tree/java-jls/$n" "$n.java") >> "$w/javac.log" 2>&1; then
       # a stand-in's javac may lack Java 26's API (JDK 25's lacks String.UNICODE_CASEFOLD_ORDER): its program left, reported
       [ -n "$javac" ] || { tail -20 "$w/javac.log" >&2; fail "javac: test/java/jls/$n.java"; }
       rm -rf "$w/tree/java-jls/$n"; echo "repr-jvm pack make: java-jls/$n left: the stand-in javac refused it"
