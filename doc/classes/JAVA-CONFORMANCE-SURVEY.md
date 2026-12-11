@@ -6233,3 +6233,49 @@ cells (`--input`): eval 3,256 / 3,259 = 99.91%, AOT 3,272 / 3,275 = 99.91%, Java
 adds `:pending` to `:deferred`, though reap's pending rows are among its deferred ones, so t05787 counts twice (without that 99.94%
 per cell, 99.97% the crop). After 622's merge and the host's re-record, t05627 passes at interp (eval 3,257 / 0 / 1) and, if the
 compiled run passes, at AOT; t05787 stays pending until D629-1.
+
+## As built: jdk-providers-1211, java.security's twelve providers (2026-12-11; branch `jdk-providers-1211`, from `jls-jb5-1211` `e6dd1bce0`)
+
+t04608 (jdk/java/lang/SecurityManager/CheckSecurityProvider.java), Java's last deferred row, checks the JDK's whole provider list:
+java.security's twelve, in order, each present when its module is in the boot layer (all 68 of the image are, ModuleSupport's
+`bootLayer`). The shipped world had eight. The user's ruling (2026-12-11): build the missing modules' providers for real, no empty
+provider to make the count; keep java-design-1123 (XML in javac's tool world), so XMLDSig, java.xml.crypto's provider 8, stays the
+tool's.
+
+- **The world** (doc/go/JRT-NOTES.md, "The providers since jdk-providers-1211"): jdk.security.jgss (JdkSASL, provider 11, and
+  `com.sun.security.jgss`'s extensions), java.smartcardio (SunPCSC, provider 9) and jdk.crypto.cryptoki (SunPKCS11, provider 12,
+  unconfigured as the JDK lists it) whole in java.base's tree (`test/jrt/jrt_sources.ae`'s `provider-sources`); both
+  `ProviderConfig` variants make them. The shipped program lists eleven, javac's tool twelve.
+- **t04608**: interp on javac's tool (`bin/java-check`'s `tool_listed_re`, the reason beside it), where the twelve are; compiled
+  n/a (`:xmldsig-provider-compiled`, citing java-design-1123: the shipped program's eleven, XMLDSig absent). Its control c00005
+  (`test/java/controls.edn`, a new kind `:shipped`: java.check/plan's `control-shipped` line, run_actions): the same test run on the
+  shipped executable must fail with "Unexpected provider count. Expected: 12. Actual: 11", so the routing is what makes it pass.
+- **`test/java/jls/NativeProviders.java`**: SunPCSC's, JdkSASL's and SunPKCS11's facts and failures against the JDK's run on this
+  host (no libpcsclite, no PKCS#11 library, no NSS), a control each that reaches the provider's own code past the missing library:
+  SunPCSC's factory refusing a parameter before it asks for PC/SC, JdkSASL's GSSAPI client made over the world's GSS-API (a realm
+  named, nothing asks the KDC), SunPKCS11's wrapper refusing a file that is no library ("Initialization failed" over dlopen's
+  "Exec format error"). Its JDK reference recorded on this host (`bin/java-check --record-ref --only NativeProviders`: t10323, exit
+  0, stdout `d06563a6da377355`, 2,435 bytes). jdk26u's two tests of jdk.security.jgss outside Kerberos's KDC
+  (com/sun/security/jgss/InquireSecContextPermissionCheck, javax/security/sasl/Sasl/PassSysProps, GSSAPI's client and server) are
+  `:run-modules` (their `@modules` a plain module), outside the corpora's categories: not measured.
+- **The conversion**: `bin/jrt-convert update` (4,214 files, 0 failed; 118 forms added, 2 packages' loads changed), then `verify`,
+  byte for byte; `jrt-convert predict` before it: the vet 0 refused, no analysis failure of the new classes, two operation-level
+  stubs on paths no unconfigured provider reaches (P11SecretKeyFactory's `SharedSecrets.getJavaxCryptoSpecAccess`, CardImpl's
+  `jdk.internal.util.OperatingSystem`). The proof is the next window's build after window3 (`jdk/edge.edn` with `bin/j2g-edge
+  update` after its gate build, if the new classes ask the edge anything new).
+
+### The providers' natives
+
+The PC/SC natives (libj2pcsc over libpcsclite: `PlatformPCSC.initialize`, `PCSC`'s ten `SCard` calls) and the PKCS#11 natives
+(libj2pkcs11's wrapper, `PKCS11`'s 64; j2secmod over NSS, `Secmod`'s five) are not ported: jrt loads no native library. They
+behave as the libraries' absence, as the JDK's do on a host without libpcsclite and without a PKCS#11 library or NSS (derived
+overlays, `test/jrt/derive.ae`'s `provider-derivations`; dlopen's failure in musl's words by `jdk.internal.jrt.Dlopen`). Checked
+against the JDK on this host: `TerminalFactory.getInstance("PC/SC")` throws `NoSuchAlgorithmException` "Error constructing
+TerminalFactory for PC/SC using SunPCSC", caused by `UnsupportedOperationException` "PC/SC not available on this platform",
+caused by `IOException` "No PC/SC library found on this system" (with `sun.security.smartcardio.library` naming an absent file:
+"Error loading shared library NAME: No such file or directory"; a file that is no library: "Exec format error");
+`TerminalFactory.getDefault()` is the "None" factory with no terminals; `SunPKCS11.configure` fails with the JDK's exceptions
+(`InvalidParameterException` over `FileNotFoundException` for a missing configuration, `ProviderException` "Library ... does not
+exist", "Initialization failed" over dlopen's error). Where the library is present the JDK would load it and Arbace cannot: a
+present ELF object gets dlopen's form with "Arbace loads no native library (jrt: no JNI)". A test that needs a card reader or a
+PKCS#11 token stays n/a (`:smartcardio`; JCS97 (a)).
