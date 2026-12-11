@@ -1,0 +1,214 @@
+# jsi's runs (doc/js/SPEC.md §11.4, §11.7.1, §11.7.3; JS4.2b, queue 663): `bin/jsi run` and the eval level's check. Sourced by
+# bin/jsi with its root, which calls jsi_check_main VERB ARGS... for the verbs run and check; corpora.bash, build.bash and
+# tools.bash sourced first.
+#
+#   run [--strict] [--module] FILE...     the files evaluated in order as scripts of one realm on the plain host (`print`), then
+#                                         the outcome: completed, threw CTOR: MSG, rejected CTOR: MSG, aborted: REASON (and
+#                                         `missing SLICE: NAME` when the run reached a standard built-in not built yet)
+#   check [--record] [--jobs N] [--only LIST] [--work DIR]
+#                                         the eval level: jsi's own run cases (test/js/jsi/run/NAME.js, the expected output in
+#                                         NAME.out, written from ECMA-262) and test262's runs of JS4.2b's directories (below), each
+#                                         judged by arbace.js.check on stage 0 by the test's own metadata, with the negative
+#                                         controls of test/js/controls-eval.txt, every row passing or in a class of
+#                                         test/js/divergences-eval.edn, against the record test/js/check-eval.edn (--record: written
+#                                         from a run that holds); --only LIST: the runs of LIST's paths (test/...) alone, judged,
+#                                         not held to the record
+#
+# JS4.2b's directories: test262's test/language but the directories of JS4.3 (statements/try, statements/throw) and JS4.4
+# (eval-code, function-code, global-code, arguments-object, directive-prologue, identifier-resolution, statements/with). Each
+# file's runs planned from its metadata (bin/repr-js corpus list's test262.tsv, the includes from its front matter) as §11.7.1 and
+# §11.7.4 say: out of scope (test/js/features.edn) not recorded; module, async, private names, generators, a JS5 or JS6 built-in's
+# feature a :skip row; else its runs (both modes, onlyStrict, noStrict, raw). The work (default .tmp/jsi/check): plan.tsv,
+# JOBS shards of the runs (default 2) each one jsi run-batch (fresh agent and realm a run) under ulimit -v 4 GiB and a CPU limit
+# (JSI_CHECK_SHARD_CPU, 1200 s; the runs a stopped shard left each retried alone under JSI_CHECK_RUN_CPU, 60 s), out.tsv,
+# results.edn, summary.txt. Out of every key: bin/lib/jsi/ is the crop's script library.
+
+jsi_check_usage() { sed -n '4,17p' "$root/bin/lib/jsi/check.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+declare -F jscorp_root >/dev/null || . "$root/bin/lib/repr-js/corpora.bash"
+declare -F jsi_build >/dev/null || . "$root/bin/lib/repr-js/build.bash"
+declare -F arbace_tool >/dev/null || . "$root/bin/lib/tools.bash"
+declare -F limited_cpu >/dev/null || . "$root/bin/lib/limit.bash"
+
+# the directories JS4.2b's record leaves to JS4.3 and JS4.4
+jsi_check_excluded="statements/try statements/throw eval-code function-code global-code arguments-object directive-prologue
+identifier-resolution statements/with"
+
+# jsi_check_plan T262: the plan, ID<TAB>KIND<TAB>PATH<TAB>MODE<TAB>INCLUDES<TAB>NEG-PHASE<TAB>NEG-TYPE<TAB>REASON (KIND run or
+# skip), sorted by ID
+jsi_check_plan() {
+  local t262=$1 list=$root/.tmp/repr-js/lists/test262.tsv oos
+  [ -s "$list" ] || "$root/bin/repr-js" corpus list test262 >&2
+  oos=$(sed -n '/:out-of-scope/,/:pending/p' "$root/test/js/features.edn" | grep -o '^ *{\{0,1\} *"[^"]*"' | tr -d ' {"' | paste -sd, -)
+  awk -F'\t' -v oos="$oos" -v ex="$(echo $jsi_check_excluded)" '
+    BEGIN { n = split(oos, o, ","); for (i = 1; i <= n; i++) OOS[o[i]] = 1
+            m = split(ex, e, " "); for (i = 1; i <= m; i++) EX["test/language/" e[i] "/"] = 1
+            js5 = "^(BigInt|explicit-resource-management|TypedArray|resizable-arraybuffer|Set|Map|WeakSet|WeakMap|WeakRef|" \
+                  "FinalizationRegistry|Promise|promise-with-resolvers|SharedArrayBuffer|DataView|ArrayBuffer|Atomics|" \
+                  "Float16Array|(Big)?(Ui|I)nt(8|16|32|64)(Clamped)?Array|Float(16|32|64)Array|iterator-helpers|set-methods|" \
+                  "symbols-as-weakmap-keys|Array.fromAsync|upsert|iterator-sequencing|joint-iteration|Atomics\\..*|" \
+                  "arraybuffer-transfer|uint8array-base64)$"
+            js6 = "^(regexp-.*|RegExp.*|String.prototype.matchAll|Date.*|Intl.*|Temporal)$" }
+    /^#/ { next }
+    $2 != "test" { next }
+    { p = $1; g = $3; neg = $4; ntype = $5; f = $7; fl = $8
+      if (substr(p, 1, 14) != "test/language/") next
+      for (e in EX) if (index(p, e) == 1) next
+      nf = (f == "-") ? 0 : split(f, fs, ",")
+      skip = 0
+      for (i = 1; i <= nf; i++) if (fs[i] in OOS) skip = 1
+      if (skip) next
+      dir = p; sub(/\/[^\/]*$/, "", dir); dir = dir "/"
+      reason = ""
+      if (g == "module" || fl ~ /(^|,)module(,|$)/ || dir ~ /^test\/language\/(module-code|import|export)\//) reason = "JS5: modules"
+      for (i = 1; i <= nf && reason == ""; i++) if (fs[i] == "dynamic-import" || fs[i] == "import.meta" || fs[i] == "top-level-await") reason = "JS5: modules (" fs[i] ")"
+      if (reason == "" && ($6 != "-" || fl ~ /(^|,)async(,|$)/)) reason = "JS5: async (the async flag)"
+      for (i = 1; i <= nf && reason == ""; i++) if (fs[i] == "async-functions" || fs[i] == "async-iteration") reason = "JS5: async (" fs[i] ")"
+      if (reason == "" && dir ~ /\/(async-[^\/]*|for-await-of|await)\//) reason = "JS5: async (its directory)"
+      for (i = 1; i <= nf && reason == ""; i++) if (fs[i] ~ /^class-.*private/) reason = "JS5: private names (" fs[i] ")"
+      for (i = 1; i <= nf && reason == ""; i++) if (fs[i] == "generators") reason = "JS5: generators"
+      if (reason == "" && dir ~ /\/(generators|yield)\//) reason = "JS5: generators (its directory)"
+      for (i = 1; i <= nf && reason == ""; i++) if (fs[i] ~ js5) reason = "JS5: " fs[i]
+      for (i = 1; i <= nf && reason == ""; i++) if (fs[i] ~ js6) reason = "JS6: " fs[i]
+      if (ntype == "-") ntype = ""
+      if (neg == "-") neg = ""
+      if (reason != "") {
+        print "test262:" p "\tskip\t" p "\t-\t-\t" neg "\t" ntype "\t" reason
+        if (g == "sloppy,strict" || g == "?") print "test262-strict:" p "\tskip\t" p "\t-\t-\t" neg "\t" ntype "\t" reason
+        next
+      }
+      if (g == "sloppy,strict" || g == "?") { print "test262:" p "\trun\t" p "\tsloppy\t?\t" neg "\t" ntype "\t"
+                                               print "test262-strict:" p "\trun\t" p "\tstrict\t?\t" neg "\t" ntype "\t" }
+      else if (g == "strict") print "test262:" p "\trun\t" p "\tstrict\t?\t" neg "\t" ntype "\t"
+      else if (g == "raw") print "test262:" p "\trun\t" p "\traw\t?\t" neg "\t" ntype "\t"
+      else print "test262:" p "\trun\t" p "\tsloppy\t?\t" neg "\t" ntype "\t"
+    }' "$list" | LC_ALL=C sort > "$work/plan0.tsv"
+  # the includes, from each run file's front matter (`includes: [a.js, b.js]` or a `- a.js` list)
+  awk -F'\t' '$2 == "run" { print $3 }' "$work/plan0.tsv" | LC_ALL=C sort -u | sed "s|^|$t262/|" |
+    xargs awk -v R="$t262/" '
+      FNR == 1 { if (f != "") print f "\t" (inc == "" ? "-" : inc); f = substr(FILENAME, length(R) + 1); inc = ""; fm = 0; il = 0 }
+      /\/\*---/ { fm = 1; next }
+      /---\*\// { fm = 0; il = 0; next }
+      fm && /^includes:/ { il = 0; s = $0; sub(/^includes: */, "", s)
+                           if (s ~ /^\[/) { gsub(/\[|\]| /, "", s); inc = s } else il = 1; next }
+      fm && il && /^ *- / { s = $0; sub(/^ *- */, "", s); gsub(/[ \r]/, "", s); inc = inc (inc == "" ? "" : ",") s; next }
+      fm && /^[A-Za-z]/ { il = 0 }
+      END { if (f != "") print f "\t" (inc == "" ? "-" : inc) }' > "$work/includes.tsv"
+  awk -F'\t' -v OFS='\t' 'NR == FNR { inc[$1] = $2; next } $5 == "?" { $5 = ($3 in inc) ? inc[$3] : "-" } { print }' \
+    "$work/includes.tsv" "$work/plan0.tsv"
+}
+
+jsi_check() {
+  local record=0 jobs=2 only= work=$root/.tmp/jsi/check exe t262 i rc=0 t0 n pids=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --record) record=1 ;;
+      --jobs) jobs=$2; shift ;;
+      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift ;;
+      --work) work=$2; shift ;;
+      *) jsi_check_usage ;;
+    esac
+    shift
+  done
+  [ -z "$only" ] || [ $record = 0 ] || { echo "jsi check: --only does not record" >&2; return 2; }
+  t0=$(date -u +%s)
+  jsi_build; exe=$(jsi_exe)
+  t262=$(jscorp_root test262)
+  rm -rf "$work"; mkdir -p "$work/s"
+  jsi_check_plan "$t262" > "$work/plan.tsv"
+  if [ -n "$only" ]; then
+    awk -F'\t' 'NR == FNR { want[$1] = 1; next } ($3 in want)' "$only" "$work/plan.tsv" > "$work/plan.only" &&
+      mv "$work/plan.only" "$work/plan.tsv"
+  fi
+  # the runs: test262's in JOBS shards (the controls' subjects are among them), jsi's own cases apart
+  awk -F'\t' -v R="$t262" '$2 == "run" { print $1 "\t" $4 "\t" R "/" $3 "\t" $5 }' "$work/plan.tsv" |
+    awk -v j="$jobs" -v w="$work/s" '{ print > (w "/" (NR % j) ".tsv") }'
+  # each shard under a CPU limit (JSI_CHECK_SHARD_CPU seconds, default 1200: a shard of the whole scope spends about 3 s, each run
+  # being under jsi's step limit), a loop or a crash costing its shard's rest; then the quiet retry: every run of a shard that
+  # has no line, alone, under a CPU limit of JSI_CHECK_RUN_CPU (default 60; wall cap four times it), a run that fails alone its
+  # row's outcome
+  for ((i = 0; i < jobs; i++)); do
+    [ -s "$work/s/$i.tsv" ] || continue
+    ( ulimit -v 4194304; ulimit -t "${JSI_CHECK_SHARD_CPU:-1200}"
+      command time -v "$exe" run-batch --harness "$t262/harness" "$work/s/$i.tsv" > "$work/s/$i.out" 2> "$work/s/$i.time" ) &
+    pids+=($!)
+  done
+  # (a shard's status is not enough: time -v exits 0 for a program the CPU limit killed; the lines tell)
+  for i in "${pids[@]}"; do wait "$i" || true; done
+  local left=0
+  for ((i = 0; i < jobs; i++)); do
+    [ -s "$work/s/$i.tsv" ] || continue
+    awk -F'\t' 'FILENAME == ARGV[1] { done[$1] = 1; next } !($1 in done)' "$work/s/$i.out" "$work/s/$i.tsv" > "$work/s/$i.left"
+    [ -s "$work/s/$i.left" ] && left=1
+  done
+  if [ $left = 1 ]; then
+    local line id st cpu=${JSI_CHECK_RUN_CPU:-60} retried=0
+    for ((i = 0; i < jobs; i++)); do
+      [ -s "$work/s/$i.tsv" ] || continue
+      while IFS= read -r line; do
+        id=${line%%$'\t'*}; retried=$((retried + 1))
+        printf '%s\n' "$line" > "$work/s/one.tsv"
+        ARBACE_MEM_GIB=4 limited_cpu "$cpu" $((4 * cpu)) "$exe" run-batch --harness "$t262/harness" "$work/s/one.tsv" \
+          > "$work/s/one.out" 2>/dev/null && st=0 || st=$?
+        if [ $st = 0 ] && [ -s "$work/s/one.out" ]; then cat "$work/s/one.out" >> "$work/s/$i.out"
+        else printf '%s\taborted: the run alone, status %s (a CPU limit of %s s, a wall cap or a crash)\t-\t0\t0\n' "$id" "$st" "$cpu" \
+               >> "$work/s/$i.out"; fi
+      done < "$work/s/$i.left"
+    done
+    echo "jsi check: a shard stopped; $retried run(s) retried alone" >&2
+  fi
+  cat "$work"/s/*.out | LC_ALL=C sort > "$work/out.tsv"
+  # the controls' runs that need a run of their own (a file without an include it has, a noStrict file run strict, a run
+  # after another test in its realm)
+  : > "$work/ctl-runs.tsv"
+  awk '!/^#/ && NF >= 3 && ($3 == "no-include" || $3 == "strict" || $3 == "shared") { print $1 "\t" $2 "\t" $3 "\t" $4 }' \
+    "$root/test/js/controls-eval.txt" 2>/dev/null |
+    while IFS=$'\t' read -r cid subj mode arg; do
+      awk -F'\t' -v s="$subj" -v c="$cid" -v m="$mode" -v a="$arg" -v R="$t262" -v OFS='\t' '$1 == s {
+          inc = $5
+          if (m == "no-include") { n = split(inc, x, ","); inc = ""; for (i = 1; i <= n; i++) if (x[i] != a) inc = inc (inc == "" ? "" : ",") x[i]
+                                   if (inc == "") inc = "-"; print c, $4, R "/" $3, inc }
+          else if (m == "shared") print c, $4, R "/" $3, inc, R "/" a
+          else print c, "strict", R "/" $3, inc }' "$work/plan.tsv"
+    done > "$work/ctl-runs.tsv"
+  if [ -s "$work/ctl-runs.tsv" ]; then
+    (ulimit -v 4194304; "$exe" run-batch --harness "$t262/harness" "$work/ctl-runs.tsv") > "$work/ctl-out.tsv" || rc=1
+  else : > "$work/ctl-out.tsv"; fi
+  # jsi's own run cases: each file's output (print's lines and the outcome) against its .out
+  : > "$work/own.tsv"
+  for f in "$root"/test/js/jsi/run/*.js; do
+    [ -f "$f" ] || continue
+    local name got
+    name=$(basename "$f" .js)
+    got=$( (cd "$root" && ulimit -v 4194304 && "$exe" run "test/js/jsi/run/$name.js") 2>&1 || true)
+    if [ "$got" = "$(cat "${f%.js}.out")" ]; then printf 'own:%s\tpass\t\n' "$name"
+    else printf 'own:%s\tfail\tgot %s\n' "$name" "$(printf '%s' "$got" | tr '\n\t' '| ' | cut -c1-300)"; fi >> "$work/own.tsv"
+  done
+  # the judgment on stage 0
+  local mode=check
+  [ $record = 1 ] && mode=record
+  [ -n "$only" ] && mode=only
+  (cd "$root" && ulimit -v 4194304 && GOMEMLIMIT=1500MiB arbace_tool -m arbace.js.check eval "$work" test/js/controls-eval.txt \
+     test/js/divergences-eval.edn test/js/check-eval.edn "$mode" "$(echo $jsi_check_excluded)") > "$work/judge.log" 2>&1 || rc=1
+  # the summary: rows by result and class, the runs' speed and jsi's peak memory
+  local runs us peak
+  runs=$(wc -l < "$work/out.tsv")
+  us=$(awk -F'\t' '{ s += $5 } END { print s + 0 }' "$work/out.tsv")
+  peak=$(grep -h 'Maximum resident' "$work"/s/*.time | awk '{ if ($NF > m) m = $NF } END { print m }')
+  { cat "$work/judge.log"
+    echo "runs $runs, jsi's time ${us} us summed ($(( runs > 0 ? us / runs : 0 )) us a run), jsi's peak RSS ${peak} KiB (a shard)"
+    echo "wall $(( $(date -u +%s) - t0 )) s"
+  } > "$work/summary.txt"
+  cat "$work/summary.txt"
+  [ $rc = 0 ] || { echo "jsi check: FAIL (the work: $work)" >&2; return 1; }
+  echo "jsi check: ok"
+}
+
+jsi_check_main() {
+  local verb=${1:-}; shift || true
+  case $verb in
+    run) jsi_build; exec "$(jsi_exe)" run "$@" ;;
+    check) jsi_check "$@" ;;
+    *) jsi_check_usage ;;
+  esac
+}

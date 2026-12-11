@@ -8,7 +8,8 @@
 #                                         every unit of the lower level (below) lowered by jsi, its print read by
 #                                         arbace.js.dialect on stage 0, verified against test/js/dialect.edn and printed again
 #                                         equal; `jsi dialect` equal to test/js/dialect.edn; test/js/inventory.edn complete; the
-#                                         negative controls of test/js/controls-lower.txt; the run's census against
+#                                         negative controls of test/js/controls-lower.txt; rt's cases' shape (arbace.js.cases,
+#                                         with test/js/controls-cases.txt); the run's census against
 #                                         test/js/check-lower.edn (a row not :pass in a class of test/js/divergences-lower.edn
 #                                         when that file exists); --record writes the record from a run whose rows all pass or
 #                                         are classed
@@ -22,7 +23,7 @@
 # (default 4) each lowered by one jsi run and verified by one stage-0 process (JOBS/2 at a time, each well under 2 GiB), the rows,
 # the summary with lower's time and peak memory. Out of every key: bin/lib/jsi/ is the crop's script library.
 
-jsi_lower_usage() { sed -n '4,15p' "$root/bin/lib/jsi/lower.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+jsi_lower_usage() { sed -n '4,16p' "$root/bin/lib/jsi/lower.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # sourced here, at the top level (corpora.bash declares its arrays: inside a function they would be its locals)
 declare -F jscorp_root >/dev/null || . "$root/bin/lib/repr-js/corpora.bash"
@@ -111,6 +112,12 @@ jsi_lower_check() {
   (cd "$root" && ulimit -v 4194304 && arbace_tool -m arbace.js.dialect controls test/js/dialect.edn test/js/inventory.edn \
      "$work/ctl.out" test/js/controls-lower.txt "$work/controls.tsv") > "$work/controls.log" 2>&1 ||
     fails+=("controls: $(awk -F'\t' '$2 != "ok" { printf "%s %s; ", $1, $3 }' "$work/controls.tsv" 2>/dev/null)$(tail -1 "$work/controls.log")")
+  # the cases' shape (arbace.js.cases, JS4.2b): rt's forms against the table, and its controls (test/js/controls-cases.txt)
+  (cd "$root" && ulimit -v 4194304 && arbace_tool -m arbace.js.cases check test/js/dialect.edn go/arbace/js/rt) \
+    > "$work/cases.log" 2>&1 || fails+=("the cases' shape: $(grep -v 'shape holds' "$work/cases.log" | head -3 | tr '\n' ' ')")
+  (cd "$root" && ulimit -v 4194304 && arbace_tool -m arbace.js.cases controls test/js/dialect.edn go/arbace/js/rt \
+     test/js/controls-cases.txt "$work/cases-controls.tsv") > "$work/cases-controls.log" 2>&1 ||
+    fails+=("the cases' controls: $(awk -F'\t' '$2 != "ok" { printf "%s %s; ", $1, $3 }' "$work/cases-controls.tsv" 2>/dev/null)$(tail -1 "$work/cases-controls.log")")
   # the rows: jsi's outcome, then the verifier's
   cat "$work"/s/*.res | LC_ALL=C sort > "$work/res.tsv"
   cat "$work"/s/*.ver | LC_ALL=C sort > "$work/ver.tsv"
@@ -142,6 +149,7 @@ jsi_lower_check() {
     awk -F'\t' '{ c[$2]++ } END { for (k in c) print k, c[k] }' "$work/rows.tsv" | LC_ALL=C sort
     echo "lower's time ${ns} s (the units' sum: parse and lower), prints ${bytes} bytes, jsi's peak RSS ${peak} KiB (a shard)"
     echo "the table $( [ $dialect_ok = 1 ] && echo equal || echo DIFFERS ), $(tail -1 "$work/inventory.log"), $(tail -1 "$work/controls.log")"
+    echo "$(tail -1 "$work/cases.log"), $(tail -1 "$work/cases-controls.log")"
     echo "wall $(( $(date -u +%s) - t0 )) s"
   } > "$work/summary.txt"
   cat "$work/summary.txt"
