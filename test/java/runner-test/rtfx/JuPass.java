@@ -1,4 +1,5 @@
 // the runner's self-test: JUnit 5, every test passes (PER_CLASS, TestInfo, MethodSource, ValueSource, CsvSource, an aborted assumption;
+package rtfx;
 // a factory's Object[] rows spread over one parameter, a 2-dimensional array one argument)
 import java.util.stream.Stream;
 import org.junit.jupiter.api.*;

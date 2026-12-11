@@ -1,4 +1,5 @@
 // the runner's self-test: JUnit 4, a test that throws what it did not expect
+package rtfx;
 import org.junit.Test;
 import static org.junit.Assert.*;
 public class Ju4Fail {
