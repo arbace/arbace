@@ -801,7 +801,7 @@ Prior art:
   seven nights, the subset every night), on the
   night that starts on Saturday `bin/gate --weekly` (since GD3 `--full` with the `:phase :weekly` steps and parts: the jdk corpora
   of repr/java's front and nojavac checks, cpp-roundtrip's libstdcxx-testsuite-every-40, rsi-aot's samples, javac-platform-rebuild, javac-ctsym-rebuild,
-  rsi-check, si-ecraven-aot, haskell-target-probe, llvmi-aot, ocaml-ppx-expect, RISC-V's rv64i-goroot and rv64i-torture (RV9+), the JVM .class crop's jvm-classfile, jvmi-java-whole, javad-check and jvm-aot (JV9), the fixpoint and programs-full, these two also
+  rsi-check, si-ecraven-aot, haskell-target-probe, llvmi-aot, ocaml-ppx-expect, RISC-V's rv64i-goroot and rv64i-torture (RV9+), the JVM .class crop's jvm-classfile, jvmi-java-whole, javad-check, jvm-aot and jvmi-aot-b2j (JV9), the fixpoint and programs-full, these two also
   on a night whose changes touch their `:also-changed` files; the parked `:clean-only` parts the clean run's alone); since GD3
   every key holds the epoch `test/gate/epoch` in place of the runner's and planner's text, and an audited step's arbace/ files are
   its load closure, `test/gate/loads.edn` (`bin/gate --loads-update`); `gate-tests`
