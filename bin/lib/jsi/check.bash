@@ -2,28 +2,31 @@
 # bin/jsi with its root, which calls jsi_check_main VERB ARGS... for the verbs run and check; corpora.bash, build.bash and
 # tools.bash sourced first.
 #
-#   run [--strict] [--module] FILE...     the files evaluated in order as scripts of one realm on the plain host (`print`), then
-#                                         the outcome: completed, threw CTOR: MSG, rejected CTOR: MSG, aborted: REASON (and
-#                                         `missing SLICE: NAME` when the run reached a standard built-in not built yet)
+#   run [--strict] [--module] FILE...     the files evaluated in order as scripts of one realm on test262's host (`print`,
+#                                         `$262`), then the outcome: completed, threw CTOR: MSG, rejected CTOR: MSG, aborted:
+#                                         REASON (and `missing SLICE: NAME` when the run reached a standard built-in not built
+#                                         yet)
 #   check [--record] [--jobs N] [--only LIST] [--work DIR]
 #                                         the eval level: jsi's own run cases (test/js/jsi/run/NAME.js, the expected output in
-#                                         NAME.out, written from ECMA-262) and test262's runs of JS4.2b's directories (below), each
-#                                         judged by arbace.js.check on stage 0 by the test's own metadata, with the negative
-#                                         controls of test/js/controls-eval.txt, every row passing or in a class of
-#                                         test/js/divergences-eval.edn, against the record test/js/check-eval.edn (--record: written
-#                                         from a run that holds); --only LIST: the runs of LIST's paths (test/...) alone, judged,
-#                                         not held to the record
+#                                         NAME.out, written from ECMA-262), test262's runs of JS4's directories (below) and
+#                                         QuickJS's three tests (§11.7.2: by their own asserts, a failure naming its test
+#                                         function), each judged by arbace.js.check on stage 0 by the test's own metadata,
+#                                         with the negative controls of test/js/controls-eval.txt, every row passing or in a
+#                                         class of test/js/divergences-eval.edn, against the record test/js/check-eval.edn
+#                                         (--record: written from a run that holds); --only LIST: the runs of LIST's paths
+#                                         (test/...) alone, judged, not held to the record
 #
 # The directories (JS4.2b's, JS4.3's and JS4.4's): test262's test/language (JS4.3 took in statements/try and
 # statements/throw, JS4.4 eval-code to statements/with), the built-ins' (below), test/annexB/language and test/built-ins/eval. Each
 # file's runs planned from its metadata (bin/repr-js corpus list's test262.tsv, the includes from its front matter) as §11.7.1 and
 # §11.7.4 say: out of scope (test/js/features.edn) not recorded; module, async, private names, generators, a JS5 or JS6 built-in's
-# feature a :skip row; else its runs (both modes, onlyStrict, noStrict, raw). The work (default .tmp/jsi/check): plan.tsv,
-# JOBS shards of the runs (default 2) each one jsi run-batch (fresh agent and realm a run) under ulimit -v 4 GiB and a CPU limit
-# (JSI_CHECK_SHARD_CPU, 1200 s; the runs a stopped shard left each retried alone under JSI_CHECK_RUN_CPU, 60 s), out.tsv,
-# results.edn, summary.txt. Out of every key: bin/lib/jsi/ is the crop's script library.
+# feature a :skip row; else its runs (both modes, onlyStrict, noStrict, raw). QuickJS's test_language.js, test_closure.js and
+# test_loop.js (quickjs:tests/FILE) read in place from Go's module cache at the C crop's pin (jscorp_quickjs_root). The work
+# (default .tmp/jsi/check): plan.tsv, JOBS shards of the runs (default 2) each one jsi run-batch (fresh agent and realm a run)
+# under ulimit -v 4 GiB and a CPU limit (JSI_CHECK_SHARD_CPU, 1200 s; the runs a stopped shard left each retried alone under
+# JSI_CHECK_RUN_CPU, 60 s), out.tsv, results.edn, summary.txt. Out of every key: bin/lib/jsi/ is the crop's script library.
 
-jsi_check_usage() { sed -n '4,17p' "$root/bin/lib/jsi/check.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+jsi_check_usage() { sed -n '4,19p' "$root/bin/lib/jsi/check.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 declare -F jscorp_root >/dev/null || . "$root/bin/lib/repr-js/corpora.bash"
 declare -F jsi_build >/dev/null || . "$root/bin/lib/repr-js/build.bash"
@@ -44,6 +47,8 @@ annexB/language built-ins/eval built-ins/Array built-ins/ArrayIteratorPrototype 
 built-ins/JSON built-ins/Number built-ins/Math built-ins/parseInt built-ins/parseFloat built-ins/isNaN built-ins/isFinite
 built-ins/encodeURI built-ins/encodeURIComponent built-ins/decodeURI built-ins/decodeURIComponent built-ins/global
 built-ins/Infinity built-ins/NaN built-ins/undefined built-ins/RegExp built-ins/RegExpStringIteratorPrototype built-ins/Proxy"
+# QuickJS's tests the record runs (§11.7.2), quickjs:tests/FILE
+jsi_check_quickjs="test_closure.js test_language.js test_loop.js"
 
 # jsi_check_plan T262: the plan, ID<TAB>KIND<TAB>PATH<TAB>MODE<TAB>INCLUDES<TAB>NEG-PHASE<TAB>NEG-TYPE<TAB>REASON (KIND run or
 # skip), sorted by ID
@@ -96,9 +101,17 @@ jsi_check_plan() {
       else if (g == "raw") print "test262:" p "\trun\t" p "\traw\t?\t" neg "\t" ntype "\t"
       else print "test262:" p "\trun\t" p "\tsloppy\t?\t" neg "\t" ntype "\t"
     }' "$list" | LC_ALL=C sort > "$work/plan0.tsv"
+  # QuickJS's three tests (§11.7.2), read in place at the C crop's pin in Go's module cache: one run each, judged by their
+  # own asserts (mode quickjs: no harness, sloppy; the outcome names the top-level call the exception left through)
+  local qjs f
+  qjs=$(jscorp_quickjs_root)
+  for f in $jsi_check_quickjs; do
+    [ -f "$qjs/tests/$f" ] || { echo "jsi check: no $qjs/tests/$f (QuickJS at the C crop's pin: GOMODCACHE)" >&2; return 1; }
+    printf 'quickjs:tests/%s\trun\t%s/tests/%s\tquickjs\t-\t\t\t\n' "$f" "$qjs" "$f"
+  done >> "$work/plan0.tsv"
   # the includes, from each run file's front matter (`includes: [a.js, b.js]` or a `- a.js` list; a file with CR line ends,
   # one of test262's, read by its lines too)
-  awk -F'\t' '$2 == "run" { print $3 }' "$work/plan0.tsv" | LC_ALL=C sort -u | sed "s|^|$t262/|" |
+  awk -F'\t' '$2 == "run" && $4 != "quickjs" { print $3 }' "$work/plan0.tsv" | LC_ALL=C sort -u | sed "s|^|$t262/|" |
     xargs awk -v R="$t262/" 'BEGIN { RS = "\r\n|\r|\n" }
       FNR == 1 { if (f != "") print f "\t" (inc == "" ? "-" : inc); f = substr(FILENAME, length(R) + 1); inc = ""; fm = 0; il = 0 }
       /\/\*---/ { fm = 1; next }
@@ -135,7 +148,7 @@ jsi_check() {
       mv "$work/plan.only" "$work/plan.tsv"
   fi
   # the runs: test262's in JOBS shards (the controls' subjects are among them), jsi's own cases apart
-  awk -F'\t' -v R="$t262" '$2 == "run" { print $1 "\t" $4 "\t" R "/" $3 "\t" $5 }' "$work/plan.tsv" |
+  awk -F'\t' -v R="$t262" '$2 == "run" { print $1 "\t" $4 "\t" ($3 ~ /^\// ? $3 : R "/" $3) "\t" $5 }' "$work/plan.tsv" |
     awk -v j="$jobs" -v w="$work/s" '{ print > (w "/" (NR % j) ".tsv") }'
   # each shard under a CPU limit (JSI_CHECK_SHARD_CPU seconds, default 1200: a shard of the whole scope spends about 3 s, each run
   # being under jsi's step limit), a loop or a crash costing its shard's rest; then the quiet retry: every run of a shard that
@@ -173,11 +186,25 @@ jsi_check() {
   fi
   cat "$work"/s/*.out | LC_ALL=C sort > "$work/out.tsv"
   # the controls' runs that need a run of their own (a file without an include it has, a noStrict file run strict, a run
-  # after another test in its realm)
+  # after another test in its realm, a QuickJS test whose first assert's expected value is changed: a copy made here, in the
+  # work, never committed)
   : > "$work/ctl-runs.tsv"
-  awk '!/^#/ && NF >= 3 && ($3 == "no-include" || $3 == "strict" || $3 == "shared") { print $1 "\t" $2 "\t" $3 "\t" $4 }' \
+  awk '!/^#/ && NF >= 3 && ($3 == "no-include" || $3 == "strict" || $3 == "shared" || $3 == "assert-changed") { print $1 "\t" $2 "\t" $3 "\t" $4 }' \
     "$root/test/js/controls-eval.txt" 2>/dev/null |
     while IFS=$'\t' read -r cid subj mode arg; do
+      if [ "$mode" = assert-changed ]; then
+        local src copy
+        src=$(awk -F'\t' -v s="$subj" '$1 == s { print $3 }' "$work/plan.tsv")
+        [ -n "$src" ] || continue
+        copy=$work/ctl/${cid//\//_}.js
+        mkdir -p "$work/ctl"
+        # the first line that calls assert (`assert(ACTUAL, EXPECTED...)` at a line's start, not the function's
+        # definition): EXPECTED becomes "changed:" + EXPECTED, a string no actual value of the test equals
+        awk 'done == 0 && /^[ \t]*assert\(/ && index($0, ", ") > 0 { i = index($0, ", "); $0 = substr($0, 1, i + 1) "\"changed:\" + " substr($0, i + 2); done = 1 }
+             { print } END { if (!done) exit 1 }' "$src" > "$copy" || { echo "jsi check: $cid: no assert call in $src" >&2; continue; }
+        printf '%s\tquickjs\t%s\t-\n' "$cid" "$copy"
+        continue
+      fi
       awk -F'\t' -v s="$subj" -v c="$cid" -v m="$mode" -v a="$arg" -v R="$t262" -v OFS='\t' '$1 == s {
           inc = $5
           if (m == "no-include") { n = split(inc, x, ","); inc = ""; for (i = 1; i <= n; i++) if (x[i] != a) inc = inc (inc == "" ? "" : ",") x[i]
