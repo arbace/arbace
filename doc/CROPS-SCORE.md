@@ -59,6 +59,16 @@ counts are printed beside each percentage.
   check's time budget: goi's, C's, WebAssembly's, rv64i's `:speed`) is outside both denominators too: `crops.score`'s
   `cases` sums pass, by design, deferred and pending alone. bin/reap printed it "in the denominator" until RVS110 (a) (the
   user, 2026-12-07; doc/asm/RISCV64-SURVEY.md, "Plan to 100% completeness"), which corrected the wording, not the score.
+- *As built: pending within its kind (2026-12-11, the javac batch).* bin/reap counts a cell's `:pending` as the entries whose
+  class is `:decided :pending` (test/reap/main.ae's cell record), each already summed under its kind (`:design`, `:deferred`,
+  `:na` or `:budget`): pending is a part of those counts, not a fourth one. `crops.score`'s `cases` added it again, so a cell
+  with pending had that many phantom cases: Java's eval counted 3,292 cases for 3,284 (pass 3,271, deferred 13 of which 8
+  pending), its completeness 3,271 / 3,292, and RFP53 (a)'s independence count four cases short of own (3,288 of 3,292 at 0.5)
+  where every case is own. The denominators are now pass + by design + deferred (strict) and pass + deferred (without by
+  design), "+ pending" above read as within them; no pending class of kind `:design` is in the tree (Java's pending classes
+  are `:interp`, `:analysis` and `:repr-java`, counted deferred). Not done: the ids of `:na` classes taking their rows by
+  `:match` alone stay among RFP53 (a)'s ids (dropping them needs bin/reap's matcher over each source's reasons, which
+  `cell-rows` does not keep); `rfp53-counts` caps the own count at the cell's total, so they cannot raise a score above 1.
 
 ### Maturity
 
