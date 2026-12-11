@@ -15,8 +15,13 @@ bin/repr-js check [CORPUS...] [--record] [--jobs N] [--keep] [--work DIR]
                                 test262 rejected with its constructor; the out-of-scope features classed (test/js/features.edn),
                                 the known divergences (test/js/read-known.edn) and two negative controls that must fail;
                                 against test/js/read-results.edn (--record: written, from a passing run)
-bin/repr-js roundtrip [--module|--strict] [--keep] FILE...
-                                the same round trip of the files (script goal by default), each must pass
+                                `typescript` alone (JS2, doc/js/SPEC.md §9): TypeScript's compiler and conformance cases split into
+                                units, each .ts/.d.ts read in its goal and round tripped the same way, a case whose baseline has
+                                a parse error (test/js/ts-parser-codes.edn) rejected with one of its codes, the rest classed;
+                                against test/js/ts-results.edn and test/js/ts-known.edn (--record with typescript alone)
+bin/repr-js roundtrip [--module|--strict|--ts|--dts] [--keep] FILE...
+                                the same round trip of the files (script goal by default; --ts TypeScript, stripped and the
+                                strip checked too; --dts a declaration file), each must pass
 USAGE
   exit 2
 }
@@ -29,25 +34,32 @@ check_run() {
   export GOMEMLIMIT=${REPR_JS_GOMEMLIMIT:-1200MiB}
   t0=$(date -u +%s)
   jsi_build; exe=$(jsi_exe)
-  rm -rf "$work"; mkdir -p "$work/dump" "$work/lines" "$work/relines" "$work/a" "$work/b" "$work/shards"
+  rm -rf "$work"; mkdir -p "$work/dump" "$work/lines" "$work/relines" "$work/a" "$work/b" "$work/shards" \
+    "$work/strip" "$work/stripped" "$work/restrip" "$work/s" "$work/sb"
   (cd "$root" && arbace_tool -m arbace.repr.js.check plan "$work" "$root/test/js/features.edn" "$@")
   # shards: round-robin over the cases (the files of a directory are alike in size)
   awk -F'\t' -v n="$jobs" -v w="$work/shards" '{ print > (w "/s" (NR % n)) }' "$work/cases.tsv"
   for s in "$work"/shards/s*; do
     awk -F'\t' -v w="$work" '{ printf "%s\t%s\t%s/dump/%s.dump\n", $4, $5, w, $1 }' "$s" > "$s.dumps"
+    # TypeScript's units (not .d.ts) stripped by jsi too (§9.5), against the mirror in pass a
+    awk -F'\t' -v w="$work" '$4 == "ts" { printf "ts\t%s\t%s/strip/%s.dump\n", $5, w, $1 }' "$s" > "$s.strips"
   done
-  for s in "$work"/shards/s*[0-9]; do "$exe" dump --batch "$s.dumps" & done; wait
+  for s in "$work"/shards/s*[0-9]; do
+    { "$exe" dump --batch "$s.dumps"; [ ! -s "$s.strips" ] || "$exe" strip --batch "$s.strips"; } &
+  done; wait
   for s in "$work"/shards/s*[0-9]; do (cd "$root" && arbace_tool -m arbace.repr.js.check a "$s" "$work") & done; wait
   for s in "$work"/shards/s*[0-9]; do
     n=$(basename "$s")
     awk -F'\t' 'NR == FNR { g[$1] = $4; next } $2 == "printed" { printf "%s\t%s/lines/%s.js\t%s/relines/%s.dump\tlines\n", g[$1], w, $1, w, $1 }' \
       w="$work" "$s" "$work/a/$n.tsv" > "$s.relines"
+    awk -F'\t' '$2 == "stripped" { printf "%s\t%s/stripped/%s.js\t%s/restrip/%s.dump\tlines\n", $5, w, $1, w, $1 }' \
+      w="$work" "$work/s/$n.tsv" >> "$s.relines"
     "$exe" dump --batch "$s.relines" &
   done; wait
   for s in "$work"/shards/s*[0-9]; do (cd "$root" && arbace_tool -m arbace.repr.js.check b "$s" "$work") & done; wait
   local rc=0
-  (cd "$root" && arbace_tool -m arbace.repr.js.check judge "$work" "$root/test/js/read-known.edn" "$record_path" "$record") || rc=$?
-  [ -n "$keep" ] || rm -rf "$work/dump" "$work/lines" "$work/relines"
+  (cd "$root" && arbace_tool -m arbace.repr.js.check judge "$work" "$known_path" "$record_path" "$record") || rc=$?
+  [ -n "$keep" ] || rm -rf "$work/dump" "$work/lines" "$work/relines" "$work/strip" "$work/stripped" "$work/restrip"
   echo "repr-js check: wall $(( $(date -u +%s) - t0 )) s ($work)"
   return $rc
 }
@@ -63,6 +75,8 @@ check_main() {
       --work) work=$2; shift ;;
       --module) goal=module ;;
       --strict) goal=strict ;;
+      --ts) goal=ts ;;
+      --dts) goal=dts ;;
       -h|--help) check_usage ;;
       -*) echo "repr-js $verb: unknown option $1" >&2; check_usage ;;
       *) corpora+=("$1") ;;
@@ -77,27 +91,46 @@ check_main() {
       mkdir -p "$work.lists"
       for a in "${corpora[@]}"; do printf '%s\t%s\n' "$(cd "$(dirname "$a")" && pwd)/$(basename "$a")" "$goal"; done \
         > "$work.lists/files.tsv"
+      known_path=$root/test/js/read-known.edn
       check_run "$work" "$jobs" "$keep" "" "files=/=$work.lists/files.tsv" ;;
     check)
       if [ ${#corpora[@]} -gt 0 ]; then
-        [ -z "$record" ] || { echo "repr-js check: --record records every corpus: give none" >&2; exit 2; }
+        [ -z "$record" ] || [ "${corpora[*]}" = typescript ] || { echo "repr-js check: --record records every corpus (or typescript alone): give none" >&2; exit 2; }
       else
         corpora=(test262 quickjs arbace-own)
       fi
-      work=${work:-$root/.tmp/repr-js/check}; record_path=$root/test/js/read-results.edn
+      # TypeScript's cases are a check of their own (JS2, doc/js/SPEC.md §9): their record and known file apart
+      local ts=
+      for a in "${corpora[@]}"; do [ "$a" = typescript ] && ts=1; done
+      if [ -n "$ts" ] && [ ${#corpora[@]} -gt 1 ]; then echo "repr-js check: typescript is checked alone" >&2; exit 2; fi
+      if [ -n "$ts" ]; then
+        work=${work:-$root/.tmp/repr-js/check-ts}; record_path=$root/test/js/ts-results.edn; known_path=$root/test/js/ts-known.edn
+      else
+        work=${work:-$root/.tmp/repr-js/check}; record_path=$root/test/js/read-results.edn; known_path=$root/test/js/read-known.edn
+      fi
       local lists=$root/.tmp/repr-js/lists
       for a in "${corpora[@]}"; do
-        [ -f "$lists/$a.tsv" ] || (. "$root/bin/lib/repr-js/corpus.bash" list "$a" > /dev/null)
+        # arbace-own listed afresh each run (its own cases are the checkout's, no host: a few files)
+        [ "$a" = typescript ] || { [ "$a" != arbace-own ] && [ -f "$lists/$a.tsv" ]; } || (. "$root/bin/lib/repr-js/corpus.bash" list "$a" > /dev/null)
         case $a in
           test262) specs+=("test262=$(jscorp_root test262)=$lists/test262.tsv") ;;
           quickjs) specs+=("quickjs=$(jscorp_quickjs_root)=$lists/quickjs.tsv") ;;
           arbace-own)
-            # its two files are in two places: the checkout's shim and Go's wasm_exec.js
+            # its files are in two places: the checkout's shim and own cases (test/js/own), and Go's wasm_exec.js
             mkdir -p "$work.lists"
             grep -v '^#' "$lists/arbace-own.tsv" | grep -v '^wasm_exec.js' > "$work.lists/own-repo.tsv"
             grep '^wasm_exec.js' "$lists/arbace-own.tsv" > "$work.lists/own-go.tsv"
             specs+=("arbace-own=$root=$work.lists/own-repo.tsv" "arbace-own=$(jscorp_goroot)/lib/wasm=$work.lists/own-go.tsv") ;;
-          *) echo "repr-js check: unknown corpus $a (test262, quickjs, arbace-own)" >&2; exit 2 ;;
+          typescript)
+            # compiler's and conformance's cases split into their units by jsi (the harness's @filename), each unit a file
+            local tsroot blroot; tsroot=$(jscorp_root typescript); blroot=$(jscorp_root typescript-baselines)
+            jsi_build
+            mkdir -p "$work.lists"; rm -rf "$work.lists/units"
+            (cd "$tsroot" && find tests/cases/compiler tests/cases/conformance -type f \( -name '*.ts' -o -name '*.tsx' \) | LC_ALL=C sort) \
+              > "$work.lists/ts-cases.txt"
+            "$(jsi_exe)" ts-units "$tsroot" "$work.lists/ts-cases.txt" "$work.lists/units" > "$work.lists/ts-units.tsv"
+            specs+=("typescript=$blroot/tests/baselines/reference=$work.lists/ts-units.tsv") ;;
+          *) echo "repr-js check: unknown corpus $a (test262, quickjs, arbace-own, typescript)" >&2; exit 2 ;;
         esac
       done
       check_run "$work" "$jobs" "$keep" "$record" "${specs[@]}" ;;

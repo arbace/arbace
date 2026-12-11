@@ -56,26 +56,29 @@
           (recur (nnext ts) e starts ends)
           (recur (nnext ts) e (conj! starts at) (conj! ends e)))))))
 
-(defn- children [f] (filter #(or (seq? %) (vector? %)) (rest f)))
+(defn- children
+  "f's child forms, the vectors among its parts flattened, in the order of their starts (TypeScript's fields follow a node's
+  own parts in the form but may come before them in the text)"
+  [f]
+  (letfn [(flat [x] (mapcat #(cond (seq? %) [%] (vector? %) (flat %) :else []) x))]
+    (sort-by #(or (first (:pos (meta %))) -1) (flat (rest f)))))
 
 (defn weave
   "nil when the forms' positions agree with the layer: the Program spans the text, every other form starts where a token
-  starts and ends where one ends, within its parent's span, the children's starts in order; else what disagrees"
+  starts and ends where one ends, within its parent's span; else what disagrees"
   [prog]
   (let [[starts ends total] (token-bounds prog)
         [s0 e0] (:pos (meta prog))]
     (if (not= [s0 e0] [0 total])
       (str "the Program spans " (pr-str [s0 e0]) ", the layer " total " bytes")
       (letfn [(walk [f ps pe]
-                (loop [xs (children f) prev ps]
-                  (when-let [x (first xs)]
-                    (if (vector? x)
-                      (or (walk (cons 'v x) prev pe) (recur (rest xs) prev))
-                      (let [[s e] (:pos (meta x))]
-                        (cond (nil? s) (str "no position on " (pr-str (first x)))
-                              (not (and (starts s) (ends e) (<= s e))) (str (first x) " at " (pr-str [s e]) " is not on the tokens")
-                              (not (and (<= prev s) (<= e pe))) (str (first x) " at " (pr-str [s e]) " is out of its place")
-                              :else (or (walk x s e) (recur (rest xs) s))))))))]
+                (some (fn [x]
+                        (let [[s e] (:pos (meta x))]
+                          (cond (nil? s) (str "no position on " (pr-str (first x)))
+                                (not (and (starts s) (ends e) (<= s e))) (str (first x) " at " (pr-str [s e]) " is not on the tokens")
+                                (not (and (<= ps s) (<= e pe))) (str (first x) " at " (pr-str [s e]) " is out of its place")
+                                :else (walk x s e))))
+                      (children f)))]
         (walk prog 0 total)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -142,7 +145,7 @@
   ^String [prog]
   (binding [*print-meta* false] (pr-str prog)))
 
-(defn- opt [r k] (second (drop-while #(not= k %) r)))
+(defn opt "the value after keyword k in r" [r k] (second (drop-while #(not= k %) r)))
 
 (defn -main
   "bin/repr-js read's and print's Arbace half: ae DUMP [--full] [-o OUT.ae] (jsi's dump as .ae text); print [--full]

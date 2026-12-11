@@ -40,7 +40,15 @@
     ("CallExpression" "NewExpression" "MemberExpression" "ChainExpression" "TaggedTemplateExpression" "ImportExpression") 16
     17))
 
-(declare expr stmt block-body fn-rest class-rest)
+(declare expr stmt block-body fn-rest class-rest ty tps targs ann decos mods-text ts-stmt*)
+
+(defn- o
+  "the value of TypeScript's option k on form f (doc/js/SPEC.md §9.2): its keywords follow the node's own parts and options"
+  [f k]
+  (loop [r (rest f)]
+    (cond (empty? r) nil
+          (and (= (first r) k) (next r)) (second r)
+          :else (recur (rest r)))))
 
 (defn- word? [^String op] (Character/isLetter (.charAt op 0)))
 
@@ -65,7 +73,8 @@
 (defn- args [xs ind] (apply str (interpose ", " (map #(sub % 1 ind) xs))))
 
 (defn- prop-key [k computed ind]
-  (if computed (str "[" (sub k 1 ind) "]") (expr k ind)))
+  ;; TypeScript's computed names are expressions, a sequence among them
+  (if computed (str "[" (if (= (t k) "SequenceExpression") (expr k ind) (sub k 1 ind)) "]") (expr k ind)))
 
 (defn- params [ps ind] (str "(" (args ps ind) ")"))
 
@@ -82,14 +91,18 @@
                                        (concat (map #(str "${" (expr % ind) "}") exprs) [""]))
                            ["`"]))))
 
+(defn- no-semi ^String [^String r] (if (.endsWith r ";") (subs r 0 (dec (count r))) r))
+
 (defn- property [f ind]
   (let [[_ kind k v] f
-        computed (opt f 3 :computed)]
-    (cond (opt f 3 :shorthand) (expr v ind)
-          (#{"get" "set"} kind) (str kind " " (prop-key k computed ind) (fn-rest v ind))
-          (opt f 3 :method) (str (when (opt v 3 :async) "async ") (when (opt v 3 :generator) "*")
-                                 (prop-key k computed ind) (fn-rest v ind))
-          :else (str (prop-key k computed ind) ": " (sub v 1 ind)))))
+        computed (opt f 3 :computed)
+        q (cond (o f :optional) "?" (o f :definite) "!")
+        m (mods-text f)]
+    (cond (opt f 3 :shorthand) (str m (expr v ind) q)
+          (#{"get" "set"} kind) (str m kind " " (prop-key k computed ind) q (no-semi (fn-rest v ind)))
+          (opt f 3 :method) (str m (when (and (opt v 3 :async) (not (o f :modifiers))) "async ") (when (opt v 3 :generator) "*")
+                                 (prop-key k computed ind) q (no-semi (fn-rest v ind)))
+          :else (str m (prop-key k computed ind) q ": " (sub v 1 ind)))))
 
 (defn- elems [xs ind]
   (str (apply str (interpose ", " (map #(if (nil? %) "" (sub % 1 ind)) xs)))
@@ -99,7 +112,7 @@
   "the expression form f as text; ind: the indentation of the statement it is in (for the bodies of its functions)"
   ^String [f ^String ind]
   (case (t f)
-    "Identifier" (raw-ident f)
+    "Identifier" (str (decos f) (raw-ident f) (when (o f :optional) "?") (when (o f :definite) "!") (ann f))
     "PrivateIdentifier" (str "#" (raw-ident f))
     "Literal" (lit f)
     "ThisExpression" "this"
@@ -107,16 +120,28 @@
     "ParenthesizedExpression" (str "(" (expr (second f) ind) ")")
     "SequenceExpression" (apply str (interpose ", " (map #(sub % 1 ind) (second f))))
     "ArrayExpression" (str "[" (elems (second f) ind) "]")
-    "ArrayPattern" (str "[" (elems (second f) ind) "]")
+    "ArrayPattern" (str (decos f) "[" (elems (second f) ind) "]" (when (o f :optional) "?") (ann f))
     ("ObjectExpression" "ObjectPattern")
     (let [ps (second f)]
-      (if (empty? ps) "{}"
-          (str "{" (apply str (interpose ", " (map #(case (t %) "Property" (property % ind) (expr % ind)) ps))) "}")))
+      (str (decos f)
+           (if (empty? ps) "{}"
+               (str "{" (apply str (interpose ", " (map #(case (t %) "Property" (property % ind) (expr % ind)) ps))) "}"))
+           (when (o f :optional) "?") (ann f)))
     "Property" (property f ind)
-    ("SpreadElement" "RestElement") (str "..." (sub (second f) 1 ind))
-    "AssignmentPattern" (str (expr (second f) ind) " = " (sub (nth f 2) 1 ind))
+    "SpreadElement" (str "..." (sub (second f) 1 ind))
+    "RestElement" (str (decos f) "..." (sub (second f) 1 ind) (when (o f :optional) "?") (ann f))
+    "AssignmentPattern" (str (decos f) (expr (second f) ind) " = " (sub (nth f 2) 1 ind))
+    "TSParameterProperty" (str (decos f) (mods-text f) (expr (second f) ind))
+    "TSAsExpression" (str (sub (second f) 9 ind) " as " (ty (nth f 2) ind))
+    "TSSatisfiesExpression" (str (sub (second f) 9 ind) " satisfies " (ty (nth f 2) ind))
+    "TSTypeAssertion" (let [^String t (ty (second f) ind)]
+                        ;; a type starting with `<` (a generic function's) apart from the `<`: `<<` is the shift's token
+                        (str "<" (when (.startsWith t "<") " ") t ">" (sub (nth f 2) 14 ind)))
+    "TSNonNullExpression" (str (sub (second f) 16 ind) "!")
+    "TSInstantiationExpression" (str (sub (second f) 16 ind) (targs f :typeArguments ind))
+    "Import" "import"
     "TemplateLiteral" (template f ind)
-    "TaggedTemplateExpression" (str (sub (second f) 16 ind) (template (nth f 2) ind))
+    "TaggedTemplateExpression" (str (sub (second f) 16 ind) (targs f :typeArguments ind) (template (nth f 2) ind))
     "MemberExpression"
     (let [[_ o p] f
           computed (opt f 2 :computed)
@@ -127,8 +152,9 @@
                  computed (str "[" (expr p ind) "]")
                  :else (str "." (expr p ind)))))
     "ChainExpression" (expr (second f) ind)
-    "CallExpression" (str (sub (second f) 16 ind) (when (opt f 2 :optional) "?.") "(" (args (nth f 2) ind) ")")
-    "NewExpression" (str "new " (sub (second f) 16 ind) "(" (args (nth f 2) ind) ")")
+    "CallExpression" (str (sub (second f) 16 ind) (when (opt f 2 :optional) "?.") (targs f :typeArguments ind)
+                          "(" (args (nth f 2) ind) ")")
+    "NewExpression" (str "new " (sub (second f) 16 ind) (targs f :typeArguments ind) "(" (args (nth f 2) ind) ")")
     "MetaProperty" (str (second (second f)) "." (raw-ident (nth f 2)))
     "ImportExpression" (str "import(" (sub (second f) 1 ind) (when (> (count f) 2) (str ", " (sub (nth f 2) 1 ind))) ")")
     "UnaryExpression"
@@ -151,10 +177,13 @@
     "AssignmentExpression" (let [[_ op a b] f] (str (sub a 2 ind) " " op " " (sub b 1 ind)))
     "ConditionalExpression" (let [[_ a b c] f] (str (sub a 3 ind) " ? " (sub b 1 ind) " : " (sub c 1 ind)))
     "ArrowFunctionExpression"
-    (let [[_ ps body] f]
+    (let [[_ ps body] f
+          p1 (first ps)
+          bare (and (= 1 (count ps)) (= (t p1) "Identifier") (= 2 (count p1)) (not (o f :typeParameters))
+                    (not (o f :returnType)))]
       ;; one identifier without parentheses: after a statement that ended by :asi, `(x) => 1` would continue it as a call
-      (str (when (opt f 2 :async) "async ")
-           (if (and (= 1 (count ps)) (= (t (first ps)) "Identifier")) (expr (first ps) ind) (params ps ind)) " => "
+      (str (when (opt f 2 :async) "async ") (tps f ind)
+           (if bare (expr p1 ind) (params ps ind)) (ann f :returnType) " => "
            (if (= (t body) "BlockStatement") (block-body (second body) ind) (sub body 1 ind))))
     "FunctionExpression"
     (let [[_ id] f]
@@ -164,12 +193,13 @@
     (throw (ex-info (str "repr/js print: not an expression: " (t f)) {:form f}))))
 
 (defn- fn-rest
-  "a function's parameters and body"
+  "a function's type parameters, parameters, return type and body (`;` for none)"
   [f ind]
   (let [[_ _ ps body] f]
-    (str (params ps ind) " " (block-body (second body) ind))))
+    (str (tps f ind) (params ps ind) (ann f :returnType)
+         (if (and body (not (keyword? body))) (str " " (block-body (second body) ind)) ";"))))
 
-(declare stmts)
+(declare stmts es-stmt)
 
 (defn- block-body
   "`{`, the statements a line each one level deeper, `}` at ind"
@@ -177,25 +207,207 @@
   (if (empty? ss) "{}" (str "{\n" (stmts ss (str ind "  ")) ind "}")))
 
 (defn- class-element [e ^String ind]
-  (case (t e)
-    "MethodDefinition"
-    (let [[_ kind k v] e
-          computed (opt e 3 :computed)]
-      (str ind (when (opt e 3 :static) "static ")
-           (when (#{"get" "set"} kind) (str kind " "))
-           (when (opt v 3 :async) "async ") (when (opt v 3 :generator) "*")
-           (prop-key k computed ind) (fn-rest v ind) "\n"))
-    "PropertyDefinition"
-    (let [[_ k v] e]
-      (str ind (when (opt e 2 :static) "static ") (prop-key k (opt e 2 :computed) ind)
-           (when v (str " = " (sub v 1 ind))) ";\n"))
-    "StaticBlock" (str ind "static " (block-body (second e) ind) "\n")))
+  (let [pre (str ind (decos e) (mods-text e))]
+    (case (t e)
+      ("MethodDefinition" "TSAbstractMethodDefinition")
+      (let [[_ kind k v] e
+            computed (opt e 3 :computed)]
+        (str pre (when (#{"get" "set"} kind) (str kind " "))
+             (when (and (opt v 3 :async) (not (o e :modifiers))) "async ") (when (opt v 3 :generator) "*")
+             (prop-key k computed ind) (when (o e :optional) "?")
+             (let [r (fn-rest v ind)]
+               (if (and (or (o e :asi) (o v :asi)) (.endsWith ^String r ";")) (subs r 0 (dec (count r))) r))
+             "\n"))
+      ("PropertyDefinition" "AccessorProperty" "TSAbstractPropertyDefinition" "TSAbstractAccessorProperty")
+      (let [[_ k v] e]
+        (str pre (prop-key k (o e :computed) ind) (cond (o e :optional) "?" (o e :definite) "!") (ann e)
+             (when v (str " = " (sub v 1 ind))) (if (o e :asi) "\n" ";\n")))
+      "TSIndexSignature" (str ind (decos e) (ty e ind) (if (o e :asi) "\n" ";\n"))
+      "StaticBlock" (str ind (decos e) (mods-text e) "static " (block-body (second e) ind) "\n"))))
+
+(defn- heritage-text [f ind]
+  (apply str (for [c (o f :heritage)]
+               (str " " (second c) " " (apply str (interpose ", " (map #(ty % ind) (nth c 2))))))))
 
 (defn- class-rest [f ^String ind]
   (let [[_ id sup body] f
         els (second body)]
-    (str "class" (when id (str " " (expr id ind))) (when sup (str " extends " (sub sup 16 ind)))
+    (str (decos f) (mods-text f) "class" (when id (str " " (expr id ind))) (tps f ind)
+         (when sup (str " extends " (sub sup 16 ind) (targs f :superTypeArguments ind)))
+         (when-let [is (o f :implements)] (str " implements " (apply str (interpose ", " (map #(ty % ind) is)))))
+         (heritage-text f ind)
          (if (empty? els) " {}" (str " {\n" (apply str (map #(class-element % (str ind "  ")) els)) ind "}")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; TypeScript (doc/js/SPEC.md §9): types, annotations, modifiers, decorators
+
+(def ^:private abstract-types #{"TSAbstractMethodDefinition" "TSAbstractPropertyDefinition" "TSAbstractAccessorProperty"})
+
+(defn- mods-text
+  "the modifiers of f, each followed by a space: :modifiers as written when the node keeps them, else from its fields"
+  [f]
+  (if-let [ms (o f :modifiers)]
+    (str (apply str (map #(str % " ") ms)) (when (#{"AccessorProperty" "TSAbstractAccessorProperty"} (t f)) "accessor "))
+    (str (when-let [a (o f :accessibility)] (str a " "))
+         (when (o f :static) "static ")
+         (when (or (o f :abstract) (abstract-types (t f))) "abstract ")
+         (when (o f :override) "override ")
+         (when (o f :readonly) "readonly ")
+         (when (o f :declare) "declare ")
+         (when (#{"AccessorProperty" "TSAbstractAccessorProperty"} (t f)) "accessor ")
+         (when (and (o f :const) (not (#{"TSEnumDeclaration" "TSTypeParameter"} (t f)))) "const ")
+         (when (and (o f :in) (not= "TSTypeParameter" (t f))) "in ")
+         (when (and (o f :out) (not= "TSTypeParameter" (t f))) "out ")
+         (when (and (o f :async) (#{"PropertyDefinition" "TSParameterProperty" "TSIndexSignature" "TSPropertySignature"
+                                     "TSMethodSignature" "Identifier"} (t f)))
+           "async "))))
+
+(defn- decos [f] (apply str (map (fn [d] (str "@" (sub (second d) 16 "") " ")) (o f :decorators))))
+
+(defn- ann
+  "`: T` for the annotation k (:typeAnnotation by default) of f, when it has one"
+  ([f] (ann f :typeAnnotation))
+  ([f k] (when-let [a (o f k)] (str ": " (ty (second a) "")))))
+
+(defn- tparam [p ind]
+  (str (mods-text p) (when-not (o p :modifiers) (str (when (o p :const) "const ") (when (o p :in) "in ") (when (o p :out) "out "))) (expr (second p) ind)
+       (when-let [c (o p :constraint)] (str " extends " (ty c ind)))
+       (when-let [d (o p :default)] (str " = " (ty d ind)))))
+
+(defn- tps [f ind]
+  (when-let [d (o f :typeParameters)]
+    (str "<" (apply str (interpose ", " (map #(tparam % ind) (second d)))) ">")))
+
+(defn- targs [f k ind]
+  (when-let [d (o f k)]
+    (str "<" (apply str (interpose ", " (map #(ty % ind) (second d)))) ">")))
+
+(defn- tparams [ps ind] (str "(" (args ps ind) ")"))
+
+(defn- member
+  "a member of a type literal or an interface body"
+  [m ind]
+  (let [q (when (o m :optional) "?")]
+    (case (t m)
+      "TSPropertySignature" (str (mods-text m) (prop-key (second m) (o m :computed) ind) q (ann m)
+                                 (when-let [v (o m :value)] (str " = " (sub v 1 ind))))
+      "TSMethodSignature"
+      (let [[_ kind k ps] m]
+        (str (mods-text m) (when (#{"get" "set"} kind) (str kind " ")) (prop-key k (o m :computed) ind) q (tps m ind)
+             (tparams ps ind) (ann m :returnType) (when-let [b (o m :body)] (str " " (block-body (second b) ind)))))
+      "TSCallSignatureDeclaration" (str (tps m ind) (tparams (second m) ind) (ann m :returnType))
+      "TSConstructSignatureDeclaration" (str "new " (tps m ind) (tparams (second m) ind) (ann m :returnType))
+      (ty m ind))))
+
+(defn- members
+  "a type literal's members on one line, each ended by `;`, or by a line break when it ended without one (:asi)"
+  [ms ind]
+  (if (empty? ms) "{}"
+      (str "{ " (apply str (map #(str (member % ind) (if (or (o % :asi) (o % :body)) (str "\n" ind) "; ")) ms)) "}")))
+
+(defn- entity [f ind] (if (= (t f) "TSQualifiedName") (str (entity (second f) ind) "." (expr (nth f 2) ind)) (expr f ind)))
+
+(defn ty
+  "the type form f as text"
+  ^String [f ^String ind]
+  (case (t f)
+    "TSAnyKeyword" "any" "TSUnknownKeyword" "unknown" "TSStringKeyword" "string" "TSNumberKeyword" "number"
+    "TSBigIntKeyword" "bigint" "TSSymbolKeyword" "symbol" "TSBooleanKeyword" "boolean" "TSUndefinedKeyword" "undefined"
+    "TSNeverKeyword" "never" "TSObjectKeyword" "object" "TSVoidKeyword" "void" "TSThisType" "this" "TSNullKeyword" "null"
+    "TSIntrinsicKeyword" "intrinsic" "TSJSDocAllType" "*" "TSJSDocUnknownType" "?"
+    "TSTypeReference" (str (entity (second f) ind) (when (o f :jsdocDot) ".") (targs f :typeArguments ind))
+    ("TSQualifiedName" "Identifier") (entity f ind)
+    ("TSInterfaceHeritage" "TSClassImplements") (str (expr (second f) ind) (targs f :typeArguments ind))
+    "TSArrayType" (str (ty (second f) ind) "[]")
+    "TSIndexedAccessType" (str (ty (second f) ind) "[" (ty (nth f 2) ind) "]")
+    "TSOptionalType" (str (ty (second f) ind) "?")
+    "TSRestType" (str "..." (ty (second f) ind))
+    "TSParenthesizedType" (str "(" (ty (second f) ind) ")")
+    "TSInferType" (str "infer " (tparam (second f) ind))
+    "TSLiteralType" (expr (second f) ind)
+    "TSTemplateLiteralType"
+    (let [[_ quasis types] f]
+      (apply str "`" (concat (interleave (map second quasis) (concat (map #(str "${" (ty % ind) "}") types) [""])) ["`"])))
+    "TSTypeOperator" (str (second f) " " (ty (nth f 2) ind))
+    "TSTypeQuery" (str "typeof " (let [e (second f)] (if (= (t e) "TSImportType") (ty e ind) (entity e ind)))
+                       (targs f :typeArguments ind))
+    "TSImportType"
+    (let [[_ a q] f]
+      (str "import(" (ty a ind) (when-let [op (o f :options)] (str ", " (expr op ind))) ")"
+           (when q (str "." (entity q ind))) (targs f :typeArguments ind)))
+    "TSUnionType" (str (when (= 1 (count (second f))) "| ") (apply str (interpose " | " (map #(ty % ind) (second f)))))
+    "TSIntersectionType" (str (when (= 1 (count (second f))) "& ") (apply str (interpose " & " (map #(ty % ind) (second f)))))
+    "TSFunctionType" (str (tps f ind) (tparams (second f) ind) " => " (ty (second (o f :returnType)) ind))
+    "TSConstructorType" (str (when (o f :abstract) "abstract ") "new " (tps f ind) (tparams (second f) ind) " => "
+                             (ty (second (o f :returnType)) ind))
+    "TSConditionalType" (let [[_ a b c d] f] (str (ty a ind) " extends " (ty b ind) " ? " (ty c ind) " : " (ty d ind)))
+    "TSMappedType"
+    (let [[_ k c n v] f
+          ro (o f :readonly) op (o f :optional)]
+      (str "{ " (case ro nil "" true "readonly " "true" "readonly " (str ro "readonly ")) "[" (expr k ind) " in " (ty c ind)
+           (when n (str " as " (ty n ind))) "]" (case op nil "" true "?" "true" "?" (str op "?"))
+           (when v (str ": " (ty v ind)))
+           (if-let [ms (seq (o f :members))]
+             (str "; " (apply str (map #(str (member % ind) (if (or (o % :asi) (o % :body)) (str "\n" ind) "; ")) ms)) "}")
+             " }")))
+    "TSTypeLiteral" (members (second f) ind)
+    "TSTupleType" (str "[" (apply str (interpose ", " (map #(ty % ind) (second f)))) "]")
+    "TSNamedTupleMember" (str (expr (second f) ind) (when (o f :optional) "?") ": " (ty (nth f 2) ind))
+    "TSTypePredicate"
+    (let [[_ p a] f]
+      (str (when (o f :asserts) "asserts ") (if (= (t p) "TSThisType") "this" (expr p ind))
+           (when (and a (not (keyword? a))) (str " is " (ty (second a) ind)))))
+    "TSJSDocNullableType" (if (o f :postfix) (str (ty (second f) ind) "?") (str "?" (ty (second f) ind)))
+    "TSJSDocNonNullableType" (if (o f :postfix) (str (ty (second f) ind) "!") (str "!" (ty (second f) ind)))
+    "TSIndexSignature" (str (mods-text f) "[" (args (second f) ind) "]" (ann f))
+    ("TSPropertySignature" "TSMethodSignature" "TSCallSignatureDeclaration" "TSConstructSignatureDeclaration") (member f ind)
+    (throw (ex-info (str "repr/js print: not a type: " (t f)) {:form f}))))
+
+(defn- ts-semi [f] (if (o f :asi) "\n" ";\n"))
+
+(defn- body-members
+  "an interface's or a type literal's members, a line each one level deeper"
+  [ms ^String ind]
+  (if (empty? ms) "{}" (str "{\n" (apply str (map #(str ind "  " (member % (str ind "  ")) (if (or (o % :asi) (o % :body)) "\n" ";\n")) ms)) ind "}")))
+
+(defn- ts-stmt
+  "a TypeScript declaration as text, or nil for another form"
+  [f ^String ind]
+  (when-let [s (ts-stmt* f ind)]
+    (if-let [d (seq (o f :decorators))] (str ind (decos f) (subs s (count ind))) s)))
+
+(defn- ts-stmt*
+  [f ^String ind]
+  (case (t f)
+    "TSTypeAliasDeclaration" (str ind (mods-text f) "type " (expr (second f) ind) (tps f ind) " = " (ty (nth f 2) ind) (ts-semi f))
+    "TSInterfaceDeclaration"
+    (str ind (mods-text f) "interface " (expr (second f) ind) (tps f ind)
+         (when-let [es (o f :extends)] (str " extends " (apply str (interpose ", " (map #(ty % ind) es)))))
+         (heritage-text f ind) " " (body-members (second (nth f 2)) ind) "\n")
+    "TSEnumDeclaration"
+    (str ind (mods-text f) (when (o f :const) "const ") "enum " (expr (second f) ind)
+         (let [ms (second (nth f 2))]
+           (if (empty? ms) " {}"
+               (str " {\n" (apply str (for [[_ k v :as m] ms]
+                                        (str ind "  " (prop-key k (o m :computed) ind)
+                                             (when (and v (not (keyword? v))) (str " = " (sub v 1 ind))) ",\n")))
+                    ind "}")))
+         "\n")
+    "TSModuleDeclaration"
+    (let [[_ kind id body] f]
+      (str ind (mods-text f) (if (= kind "global") "global" (str kind " " (entity id ind)))
+           (if (and body (not (keyword? body))) (str " " (block-body (second body) ind) "\n") (ts-semi f))))
+    "TSDeclareFunction"
+    (let [[_ id] f]
+      (str ind (mods-text f) (when (o f :async) "async ") "function" (when (o f :generator) "*") (when id (str " " (expr id ind)))
+           (tps f ind) (tparams (nth f 2) ind) (ann f :returnType) (ts-semi f)))
+    "TSImportEqualsDeclaration"
+    (let [[_ id r] f]
+      (str ind (when (o f :isExport) "export ") (mods-text f) "import " (when (= (o f :importKind) "type") "type ") (expr id ind) " = "
+           (if (= (t r) "TSExternalModuleReference") (str "require(" (expr (second r) ind) ")") (entity r ind)) (ts-semi f)))
+    "TSExportAssignment" (str ind (mods-text f) "export = " (expr (second f) ind) (ts-semi f))
+    "TSNamespaceExportDeclaration" (str ind "export as namespace " (expr (second f) ind) (ts-semi f))
+    nil))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; statements
@@ -206,7 +418,14 @@
   "a declaration without its `;`"
   [f ind]
   (let [[_ kind ds] f]
-    (str kind " " (apply str (interpose ", " (map (fn [[_ id init]] (str (expr id ind) (when (and init (not (keyword? init))) (str " = " (sub init 1 ind))))) ds))))))
+    (str (mods-text f) kind (when (seq ds) " ")
+         (apply str (interpose ", " (map (fn [[_ id init :as d]]
+                                           (str (if (o d :definite)
+                                                  (str (decos id) (raw-ident id) (when (o id :optional) "?") "!" (ann id))
+                                                  (expr id ind))
+                                                (when (and init (not (keyword? init))) (str " = " (sub init 1 ind)))))
+                                         ds)))
+         (when (o f :trailingComma) ","))))
 
 (defn- body-stmt
   "the body of a compound statement after its head: a block on the same line, another statement on the next line
@@ -219,11 +438,14 @@
 (defn- for-left [l ind] (if (= (t l) "VariableDeclaration") (var-decl l ind) (expr l ind)))
 
 (defn- specs-text [specs ind]
-  (apply str (interpose ", " (map (fn [[_ a b]] (if (= a b) (expr a ind) (str (expr a ind) " as " (expr b ind)))) specs))))
+  (apply str (interpose ", " (map (fn [[_ a b :as sp]]
+                                    (str (when (or (= (o sp :importKind) "type") (= (o sp :exportKind) "type")) "type ")
+                                         (if (= a b) (expr a ind) (str (expr a ind) " as " (expr b ind)))))
+                                  specs))))
 
 (defn- attrs-text [f n ind]
   (when-let [as (opt f n :attributes)]
-    (str " with {" (apply str (interpose ", " (map (fn [[_ k v]] (str (expr k ind) ": " (expr v ind))) as))) "}")))
+    (str (if (o f :assert) " assert {" " with {") (apply str (interpose ", " (map (fn [[_ k v]] (str (expr k ind) ": " (expr v ind))) as))) "}")))
 
 (defn- import-text [f ind]
   (let [[_ specs src] f
@@ -233,10 +455,19 @@
         parts (concat (map #(expr (second %) ind) dflt)
                       (map #(str "* as " (expr (second %) ind)) ns)
                       (when (seq named) [(str "{" (specs-text named ind) "}")]))]
-    (str "import " (when (seq parts) (str (apply str (interpose ", " parts)) " from ")) (expr src ind) (attrs-text f 2 ind))))
+    (str "import " (when (o f :defer) "defer ") (when (= (o f :importKind) "type") "type ")
+         (when (and (empty? parts) (= (o f :importKind) "type")) "{} from ")
+         (when (seq parts) (str (apply str (interpose ", " parts)) " from ")) (expr src ind) (attrs-text f 2 ind))))
 
 (defn stmt
   "the statement form f as text, its lines at indentation ind, ending with a line break"
+  ^String [f ^String ind]
+  (let [s (or (ts-stmt f ind) (es-stmt f ind))]
+    (if (and (seq (o f :decorators)) (not (#{"ClassDeclaration"} (t f))) (not (.startsWith ^String (t f) "TS")))
+      (str ind (decos f) (subs s (count ind)))
+      s)))
+
+(defn- es-stmt
   ^String [f ^String ind]
   (case (t f)
     "ExpressionStatement" (str ind (expr (second f) ind) (semi f 1))
@@ -297,23 +528,25 @@
                      (str " catch " (when p (str "(" (expr p ind) ") ")) (block-body (second body) ind))))
            (when fin (str " finally " (block-body (second fin) ind)))
            "\n"))
-    "FunctionDeclaration" (str ind (expr (cons 'js/FunctionExpression (rest f)) ind) "\n")
+    "FunctionDeclaration" (str ind (mods-text f) (expr (cons 'js/FunctionExpression (rest f)) ind) "\n")
     "ClassDeclaration" (str ind (class-rest f ind) "\n")
-    "ImportDeclaration" (str ind (import-text f ind) (semi f 2))
+    "ImportDeclaration" (str ind (mods-text f) (import-text f ind) (semi f 2))
     "ExportNamedDeclaration"
     (let [[_ decl specs src] f]
       (if decl
         (str ind "export " (subs (stmt decl ind) (count ind)))
-        (str ind "export {" (specs-text specs ind) "}" (when src (str " from " (expr src ind))) (attrs-text f 3 ind)
+        (str ind (mods-text f) "export " (when (= (o f :exportKind) "type") "type ") "{" (specs-text specs ind) "}" (when src (str " from " (expr src ind))) (attrs-text f 3 ind)
              (semi f 3))))
     "ExportDefaultDeclaration"
     (let [d (second f)]
       (case (t d)
-        ("FunctionDeclaration" "ClassDeclaration") (str ind "export default " (subs (stmt d ind) (count ind)))
-        (str ind "export default " (sub d 1 ind) (semi f 1))))
+        ("FunctionDeclaration" "ClassDeclaration" "TSInterfaceDeclaration" "TSDeclareFunction" "TSEnumDeclaration"
+         "TSModuleDeclaration" "TSTypeAliasDeclaration")
+        (str ind (mods-text f) "export default " (subs (stmt d ind) (count ind)))
+        (str ind (mods-text f) "export default " (sub d 1 ind) (semi f 1))))
     "ExportAllDeclaration"
     (let [[_ ex src] f]
-      (str ind "export *" (when ex (str " as " (expr ex ind))) " from " (expr src ind) (attrs-text f 2 ind) (semi f 2)))
+      (str ind "export " (when (= (o f :exportKind) "type") "type ") "*" (when ex (str " as " (expr ex ind))) " from " (expr src ind) (attrs-text f 2 ind) (semi f 2)))
     (throw (ex-info (str "repr/js print: not a statement: " (t f)) {:form f}))))
 
 (defn- stmts [ss ind] (apply str (map #(stmt % ind) ss)))

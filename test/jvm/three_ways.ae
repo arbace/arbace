@@ -4,13 +4,23 @@
 ;; gives them, from its decompiled Java (DIR/results.tsv, rows ID RESULT REASON: the decompiled sources read and run as the interp
 ;; level runs Java). The ways agree on a test when their results are the same (pass with pass; a non-pass with a non-pass of the same
 ;; result); every disagreement must be in a class of test/jvm/divergences-three-ways.edn (goi's format; a class's :match finds
-;; "WAY RESULT REASON" of the way that differs from the forms', :tests names the test). The negative control: the class files' rows
-;; compared with the forms' of the test after it, which must disagree somewhere. On the tools' host:
+;; "WAY RESULT REASON" of the way that differs from the forms', :tests names the test). The negative control (window2-1210,
+;; 2026-12-11) rests on the routes' outputs, not on failures. Java's negative controls (test/java/controls.edn: a subject's run
+;; judged against a reference whose stdout differs, :reference or :golden-of) are run by bin/jvmi check on the route as rows
+;; cNNNNN java RESULT REASON: the subject's output from its class files judged as the reference. Each such row is compared,
+;; by the comparison above, with the forms' verdict of its reference, and every pair must disagree. A pair that agrees means
+;; the comparison cannot tell two outputs apart, and so does a run with no such pair ("the comparison cannot tell"). The control
+;; before it, each test's class files' result against the forms' result of the test after it, could only disagree where some test
+;; failed, so on a corpus that passes everywhere it proved nothing. It is still printed, for information.
+;; test/jvm/three-ways-control-test.bash shows both on fabricated rows. On the tools' host:
 ;;
-;;   EXE test/jvm/three_ways.ae RESULTS [--decompiled DIR] [--b2j B2J-RESULTS]
+;;   EXE test/jvm/three_ways.ae RESULTS [--decompiled DIR] [--b2j B2J-RESULTS] [--forms FILE] [--controls FILE]
+;;
+;; --forms (default test/java/check-interp.edn) and --controls (default test/java/controls.edn) are for the test's fixtures.
 ;;
 ;; JV8 adds b2j's column (--b2j: bin/jvmi check --way b2j's rows): b2j's verdicts against the forms' (way b2j) and against the
-;; class files' (way b2j-classfiles, a class's :match on "b2j-classfiles RESULT REASON" of b2j's row), with its negative control.
+;; class files' (way b2j-classfiles, a class's :match on "b2j-classfiles RESULT REASON" of b2j's row). Its negative control is the same
+;; one on b2j's control rows, against the class files' verdict of each reference.
 ;;
 ;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
 (ns jvm.three-ways
@@ -29,8 +39,16 @@
 (let [[results & more] *command-line-args*
       dec-dir (second (drop-while #(not= % "--decompiled") more))
       b2j-f (second (drop-while #(not= % "--b2j") more))
+      forms-f (or (second (drop-while #(not= % "--forms") more)) "test/java/check-interp.edn")
+      controls-f (or (second (drop-while #(not= % "--controls") more)) "test/java/controls.edn")
+      ;; Java's output controls: a subject's run judged as a reference whose stdout differs (not :inverted, judged at interp)
+      ctl-refs (into {} (for [{:keys [id reference golden-of inverted levels]} (read-string (slurp controls-f))
+                              :let [ref (or reference golden-of)]
+                              :when (and ref (not inverted) (some #{:interp} levels))]
+                          [id ref]))
+      ctl-rows (fn [f] (into {} (for [[id c r why] (tsv-rows f) :when (and (= c "java") (ctl-refs id))] [id [(keyword r) why]])))
       b2j (when b2j-f (into {} (for [[id c r why] (tsv-rows b2j-f) :when (and (= c "java") (re-matches #"t\d+" id))] [id [(keyword r) why]])))
-      forms (into {} (for [[id _ r why] (read-string (slurp "test/java/check-interp.edn"))] [id [r why]]))
+      forms (into {} (for [[id _ r why] (read-string (slurp forms-f))] [id [r why]]))
       bytes (into {} (for [[id c r why] (tsv-rows results) :when (and (= c "java") (re-matches #"t\d+" id))] [id [(keyword r) why]]))
       dec-f (when dec-dir (java.io.File. (str dec-dir "/results.tsv")))
       decomp (when (and dec-f (.exists dec-f)) (into {} (for [[id r why] (tsv-rows (str dec-f))] [id [(keyword r) why]])))
@@ -39,6 +57,17 @@
       bad (atom 0)
       fail (fn [& xs] (swap! bad inc) (apply println "FAIL" xs))
       same? (fn [[a] [b]] (= a b))
+      ;; the output control of a route's control rows ROWS against OTHER's verdicts of their references
+      out-control (fn [label rows other other-name]
+                    (let [pairs (for [[cid x] (sort rows) :let [ref (ctl-refs cid) y (other ref)] :when y] [cid ref x y])
+                          agree (filter (fn [[_ _ x y]] (same? x y)) pairs)]
+                      (println (format "jvmi three-ways: %s negative control: %d control runs (a subject's output judged as its reference) against %s verdict of the reference, %d disagreeing"
+                                       label (count pairs) other-name (- (count pairs) (count agree))))
+                      (if (empty? pairs)
+                        (fail (str label " negative control: no control run whose reference " other-name " verdict holds (the comparison cannot tell)"))
+                        (doseq [[cid ref [r why] [or* owhy]] agree]
+                          (fail (str label " negative control: " cid " (judged as " ref ") agrees with " other-name " verdict of " ref ":")
+                                (name r) why "|" (name or*) owhy "(the comparison cannot tell the outputs apart)")))))
       tally (fn [way m]
               (let [pairs (for [id ids :let [x (m id)] :when x] [id x (forms id)])
                     agree (count (filter (fn [[_ x f]] (same? x f)) pairs))
@@ -75,16 +104,13 @@
         (println (format "  %-34s %5d" (name k) n)))
       (doseq [[id [r why] [br bwhy]] dis :when (nil? (class-of classes "b2j-classfiles" id r why))]
         (fail "b2j-classfiles" id (name r) why "| the class files:" (name br) bwhy))
-      (let [v (vec (map first pairs))
-            differ (count (for [[i id] (map-indexed vector v) :let [nxt (v (mod (inc i) (count v)))]
-                                :when (not (same? (b2j id) (bytes nxt)))] 1))]
-        (println "jvmi three-ways: b2j's negative control: each test's b2j result against the next test's class files'," differ "disagreeing")
-        (when (and (> (count v) 1) (zero? differ)) (fail "b2j's negative control: no disagreement (the comparison cannot tell)")))))
-  ;; the negative control: the class files' results against the forms' of the next test
+      (out-control "b2j's" (ctl-rows b2j-f) bytes "the class files'")))
+  ;; the negative control: the class files' control runs against the forms' verdict of their references
+  (out-control "the class files'" (ctl-rows results) forms "the forms'")
+  ;; the control before window2-1210's, for information only: on a corpus that passes everywhere it finds nothing
   (let [v (vec ids)
         differ (count (for [[i id] (map-indexed vector v) :let [nxt (v (mod (inc i) (count v)))]
                             :when (not (same? (bytes id) (forms nxt)))] 1))]
-    (println "jvmi three-ways: negative control: each test's class files' result against the next test's forms'," differ "disagreeing")
-    (when (and (seq v) (zero? differ)) (fail "the negative control: no disagreement (the comparison cannot tell)")))
+    (println "jvmi three-ways: (information) each test's class files' result against the next test's forms'," differ "disagreeing"))
   (println (if (zero? @bad) "jvmi three-ways: passed" (str "jvmi three-ways: " @bad " failing")))
   (System/exit (if (zero? @bad) 0 1)))
