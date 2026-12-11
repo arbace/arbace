@@ -1286,6 +1286,40 @@ the realm check skipped, pop's trap order, indexOf's holes, the comparator check
 iterator resuming), each with a passing `_check/` line. Left: test262's `built-ins/Array` and `built-ins/ArrayIteratorPrototype` on
 the machine. The seven keys unchanged.
 
+**As built: JS4.5c's String and its Unicode data, ahead** (queue 663, 2026-12-11). `go/arbace/js/rt/lib_string.ae` holds String
+(§22.1): the constructor, `fromCharCode`, `fromCodePoint`, `raw`, and every method of %String.prototype% (§22.1.3) but `match`,
+`matchAll` and `search` (they call RegExpCreate: JS6's), with StringIndexOf, IsRegExp (its [[RegExpMatcher]] step false until RegExp
+objects), GetSubstitution (its patterns `$$`, `$&`, ``$` ``, `$'`, `$n`, `$nn`, `$<`) and TrimString; `replace`, `replaceAll` and
+`split` look up `@@replace` and `@@split` on an Object argument alone (ES2026's text). `lib_string_unicode.ae`: StringToCodePoints,
+CodePointAt, UAX #15's four normalization forms (decomposition, canonical ordering, composition, Hangul by arithmetic) and the
+Default Case Conversion with Final_Sigma, over tables parsed once at first use; `localeCompare` compares the NFC forms by code units
+(no ECMA-402) and the locale case methods are the plain ones. `lib_string_annexb.ae`: Annex B.2.2's `substr`, CreateHTML's thirteen
+methods, `trimLeft` and `trimRight` the very `trimStart` and `trimEnd`. `lib_string_iterator.ae`: %StringIteratorPrototype% by code
+points over %Iterator.prototype% (made by Array's installer, reused). Strings are at most 2^30 code units (a RangeError beyond).
+`InstallString`, which NewRealm calls after InstallArray: the skeleton's 45 intrinsics. String's Unicode data,
+`go/arbace/js/rt/lib_unicode_data.ae` (287,142 bytes, generated), is made by `arbace.js.ucd` (`arbace/js/ucd.ae`; `bin/jsi ucd
+gen|check`, `bin/lib/jsi/ucd.bash`) from the Unicode Character Database 17.0.0 as jdk26u carries it at the platform's pin, commit
+`baf63fbe42b8758448fee570a9d9bb914272d259`, `src/java.base/share/data/unicodedata/`: `UnicodeData.txt` (its version ReadMe.txt's
+"for Version 17.0.0", which the generator requires), `SpecialCasing.txt` (17.0.0) and `DerivedCoreProperties.txt` (17.0.0), each
+named in the file's header with its SHA-256; jdk26u carries no `DerivedNormalizationProps.txt`, so Full_Composition_Exclusion is UCD
+16.0.0's (`DerivedNormalizationProps.txt` by `test/scheme/ucd.edn`'s pin, the main checkout's `.tmp/scheme/ucd-16.0.0`,
+`bin/repr-scheme ucd fetch`) with the singletons and non-starter decompositions derived again from 17.0.0's data, the generator
+asserting that every exclusion 16.0.0's data derives is in 16.0.0's list and that 17.0.0 derives none new and adds no primary
+composite (1,120 exclusions, none added); main's option (a), 2026-12-10. The tables: 2,081 canonical and 3,849 compatibility
+decompositions, 961 primary composites, 55 combining-class lines, 1,580 and 1,488 full case mappings, the Cased, Case_Ignorable and
+Zs ranges; CaseFolding.txt waits for JS6's `/iu`. `bin/jsi ucd check` regenerates the table and compares it byte for byte (its
+negative control, UnicodeData's U+00C0 line changed, must change the output), then runs `jsi ucd-check`
+(`go/arbace/jsi/ucdcheck.ae`) over jdk26u's `NormalizationTest-17.0.0.txt`: its 20,034 lines in the four forms against the header's
+invariants, and every code point not in Part 1 normalizing to itself, 4,788,784 checks, none failing; again with U+00C0's table
+entry changed, which must fail (12 failures, all on its line). LICENSE.md lists the generated file under the Unicode License V3's
+sections for jdk26u's UCD and repr/scheme's UCD 16.0.0. The check: `test/js/jsi/strings.txt`, 717 cases written from ECMA-262 and
+the UCD files (no engine), its ops in `go/arbace/jsi/selfcheckstring.ae` (`S`, `str`, `getEach`, `iterate`, `fnArgs`; `getEach` was
+`elems` on its branch, renamed at the merge, where Array's `elems` of the same name overwrote it and 22 of Array's cases failed);
+3,978 cases passing in `test/js/check-selfcheck.edn`; twelve more controls, all held (Final_Sigma, the normalization's exclusions,
+ordering and Hangul, GetSubstitution, iteration by code units, a primitive's `@@replace`, U+180E as a space). Left: `match`,
+`matchAll`, `search` and RegExp's symbol methods (JS6), ECMA-402, `bin/jsi ucd check` in a gate fragment (JS4.6, with jsi's steps).
+The seven keys unchanged.
+
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
 recorded as `:skip` rows of JS5 and JS6 (§11.7.4): modules, async, generators' runs, private names, the JS5 built-ins, BigInt's

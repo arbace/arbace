@@ -1,0 +1,339 @@
+(ns arbace.js.ucd
+  "The generator of jsi's String Unicode data (doc/js/SPEC.md §11, JS4.5c; main's decision of 2026-12-10, option (a)): the tables
+  of UAX #15's normalization (String.prototype.normalize, localeCompare's canonical equivalence) and of the Unicode Default Case
+  Conversion's full mappings (toLowerCase, toUpperCase: UnicodeData.txt's simple mappings, SpecialCasing.txt's unconditional ones,
+  Cased and Case_Ignorable for the Final_Sigma condition), and the space separators (Zs) of trim's WhiteSpace, from the Unicode
+  Character Database 17.0.0 as jdk26u carries it at the repository's pin (bin/lib/jdk26u.bash's JDK26U_COMMIT,
+  src/java.base/share/data/unicodedata/). jdk26u's set has no DerivedNormalizationProps.txt: Full_Composition_Exclusion is UCD
+  16.0.0's (si's pinned file, test/scheme/ucd.edn, read where bin/repr-scheme's ARBACE_SCHEME_UCD default resolves) with the
+  singletons and non-starter decompositions of 17.0.0's UnicodeData.txt (UAX #15's definitions, derived for every character; those
+  16.0.0 lacks are the characters new in 17.0.0). It writes one file:
+
+    go/arbace/js/rt/lib_unicode_data.ae   Go forms of eight string constants, a table a constant, one entry a line, parsed once
+                                          at first use by lib_string_unicode.ae: the forms repr/go's reader gives the Go text
+                                          this namespace lays out (positions and comments as `read --full` writes them), so
+                                          the file prints and reads back to itself
+
+    -m arbace.js.ucd gen UCD17-DIR UCD16-DIR ROOT          the file written
+    -m arbace.js.ucd check UCD17-DIR UCD16-DIR ROOT OUT    written into OUT and compared byte for byte with the checkout's;
+                                                           its negative control: UnicodeData.txt's 00C0 line with its
+                                                           decomposition 0041 0300 made 0041 0301 must make the generation
+                                                           differ from the checkout's, else the check fails
+
+  bin/jsi ucd gen|check (bin/lib/jsi/ucd.bash) runs it on stage 0; check then runs jsi's `ucd-check`, NormalizationTest.txt's every
+  line against the tables, and its control (the tables with one entry changed must fail it). Data only: nothing of the UCD is run."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- hex ^long [^String s] (Long/parseLong (str/trim s) 16))
+(defn- hex-up ^String [^long n] (str/upper-case (Long/toHexString n)))
+
+(defn- read-bytes ^bytes [^String path] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
+(defn- read-text ^String [^String path] (String. (read-bytes path) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+(defn- sha256 ^String [^bytes b]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") b)]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d))))
+
+(defn- version-line
+  "A UCD file's first line (`# NAME-VERSION.txt`), checked to name the version."
+  ^String [^String text ^String version]
+  (let [l (first (str/split-lines text))]
+    (when-not (and l (.startsWith ^String l "# ") (.contains ^String l (str "-" version ".txt")))
+      (throw (ex-info (str "arbace.js.ucd: not a " version " file: " l) {})))
+    l))
+
+;; ---- UnicodeData.txt
+
+(defn- unicode-rows
+  "UnicodeData.txt's lines as {:cps #{every code point a line names} :gc {cp category} :ccc {cp class > 0} :dec {cp [compat? [cp ...]]}
+  :upper {cp cp} :lower {cp cp}} (fields 0, 2, 3, 5, 12, 13; a First/Last pair names its two ends only: the ranges hold no
+  decomposition, class above 0, case mapping or Zs)."
+  [lines]
+  (reduce (fn [m ^String l]
+            (if (str/blank? l) m
+                (let [fs (str/split l #";" -1) cp (hex (nth fs 0))
+                      cc (Long/parseLong (str/trim (nth fs 3))) d (str/trim (nth fs 5))
+                      up (str/trim (nth fs 12)) lo (str/trim (nth fs 13))
+                      m (-> m (update :cps conj cp) (assoc-in [:gc cp] (str/trim (nth fs 2))))
+                      m (if (pos? cc) (assoc-in m [:ccc cp] cc) m)
+                      m (if (seq up) (assoc-in m [:upper cp] (hex up)) m)
+                      m (if (seq lo) (assoc-in m [:lower cp] (hex lo)) m)]
+                  (if (empty? d) m
+                      (let [compat (str/starts-with? d "<")
+                            d (if compat (str/trim (second (str/split d #">" 2))) d)]
+                        (assoc-in m [:dec cp] [compat (mapv hex (str/split d #" +"))]))))))
+          {:cps #{} :gc {} :ccc {} :dec {} :upper {} :lower {}} lines))
+
+(def ^:private s-base 0xAC00)
+(def ^:private s-count 11172)
+
+(defn- hangul? [^long c] (and (>= c s-base) (< c (+ s-base s-count))))
+
+(defn- hangul-decomposition
+  "UAX #15's algorithmic decomposition of the Hangul syllable c (Unicode 3.12): L V, or L V T."
+  [^long c]
+  (let [s (- c s-base) l (+ 0x1100 (quot s 588)) v (+ 0x1161 (quot (rem s 588) 28)) t (+ 0x11A7 (rem s 28))]
+    (if (== t 0x11A7) [l v] [l v t])))
+
+(defn- full-decomposition
+  "The full (recursive) canonical, or with compat? compatibility, decomposition of c, before the canonical ordering."
+  [dec ^long c compat?]
+  (if (hangul? c)
+    (hangul-decomposition c)
+    (let [[k xs] (get dec c)]
+      (if (or (nil? xs) (and k (not compat?)))
+        [c]
+        (vec (mapcat #(full-decomposition dec % compat?) xs))))))
+
+(defn- canonical-order
+  "xs in canonical order (UAX #15, 3.11): each run of characters of class above 0 sorted by class, stably."
+  [ccc xs]
+  (loop [xs (seq xs) acc [] run []]
+    (let [flush (fn [] (into acc (sort-by #(get ccc %) run)))]
+      (cond (nil? xs) (flush)
+            (pos? (long (get ccc (first xs) 0))) (recur (next xs) acc (conj run (first xs)))
+            :else (recur (next xs) (conj (flush) (first xs)) [])))))
+
+(defn- derived-exclusions
+  "The singletons and non-starter decompositions (Unicode 3.11, D110a, D111): the characters whose canonical decomposition mapping
+  is one character, or two or more whose first character, or the character itself, is not a starter (class above 0)."
+  [{:keys [ccc dec]}]
+  (set (for [[c [k xs]] dec
+             :when (and (not k) (or (== 1 (count xs)) (pos? (long (get ccc c 0))) (pos? (long (get ccc (first xs) 0)))))]
+         c)))
+
+;; ---- the property files
+
+(defn- range-lines
+  "The `XXXX..YYYY ; Name # ...` lines of a property file as {name [[lo hi] ...]}."
+  [^String text]
+  (reduce (fn [m l]
+            (let [l (str/trim (first (str/split l #"#" 2)))]
+              (if (empty? l) m
+                  (let [[r nm] (map str/trim (str/split l #";"))
+                        [lo hi] (str/split r #"\.\.")
+                        lo (hex lo) hi (if hi (hex hi) lo)]
+                    (update m nm (fnil conj []) [lo hi])))))
+          {} (str/split-lines text)))
+
+(defn- merged
+  "The ranges [lo hi] merged where adjacent or overlapping, ascending."
+  [rs]
+  (reduce (fn [acc [lo hi]]
+            (let [[plo phi] (peek acc)]
+              (if (and phi (<= (long lo) (inc (long phi)))) (conj (pop acc) [plo (max (long phi) (long hi))]) (conj acc [lo hi]))))
+          [] (sort rs)))
+
+(defn- expand [rs] (set (mapcat (fn [[lo hi]] (range lo (inc (long hi)))) rs)))
+
+(defn- ranges-of [cps] (merged (map (fn [c] [c c]) cps)))
+
+(defn- range-text
+  "The ranges as `LO-HI` and single `CP`, one space between."
+  [rs]
+  (str/join " " (for [[lo hi] rs] (if (== (long lo) (long hi)) (hex-up lo) (str (hex-up lo) "-" (hex-up hi))))))
+
+(defn- special-casing
+  "SpecialCasing.txt's lines: {:unconditional {:lower {cp [cp ...]} :upper {...}} :conditions [[cp condition] ...]}, the
+  unconditional lines (no condition field) and the conditions of the others."
+  [^String text]
+  (reduce (fn [m l]
+            (let [l (str/trim (first (str/split l #"#" 2)))]
+              (if (empty? l) m
+                  (let [fs (mapv str/trim (str/split l #";" -1))
+                        cps (fn [^String v] (if (empty? v) [] (mapv hex (str/split v #" +"))))
+                        c (hex (nth fs 0))]
+                    ;; `c; l; t; u;` splits into five fields, the last empty; a condition makes six
+                    (if (or (== 5 (count fs)) (and (== 6 (count fs)) (empty? (nth fs 4))))
+                      (-> m (assoc-in [:unconditional :lower c] (cps (nth fs 1)))
+                          (assoc-in [:unconditional :upper c] (cps (nth fs 3))))
+                      (update m :conditions conj [c (nth fs 4)]))))))
+          {:unconditional {:lower {} :upper {}} :conditions []} (str/split-lines text)))
+
+(defn- language-independent
+  "The conditions that name no language (a condition list whose first word is not a language tag in lower case)."
+  [conditions]
+  (vec (for [[c cond] conditions :when (not (re-matches #"[a-z]{2,3}( .*)?" cond))] [c cond])))
+
+;; ---- the tables
+
+(defn tables
+  "The generated tables from the 17.0.0 set in dir17 and UCD 16.0.0's DerivedNormalizationProps.txt in dir16: {:consts [[NAME DOC
+  TEXT] ...] :counts {...} :sources [[FILE VERSION-LINE SHA-256] ...]}. With mutate (the check's negative control) UnicodeData.txt's
+  lines are (mutate lines)."
+  ([dir17 dir16] (tables dir17 dir16 identity))
+  ([^String dir17 ^String dir16 mutate]
+   (let [ud-bytes (read-bytes (str dir17 "/UnicodeData.txt"))
+         ud (unicode-rows (mutate (str/split-lines (String. ud-bytes java.nio.charset.StandardCharsets/UTF_8))))
+         readme (read-text (str dir17 "/ReadMe.txt"))
+         _ (when-not (.contains readme "for Version 17.0.0 of the Unicode Standard")
+             (throw (ex-info "arbace.js.ucd: ReadMe.txt does not name Version 17.0.0" {})))
+         sc-text (read-text (str dir17 "/SpecialCasing.txt"))
+         dcp-text (read-text (str dir17 "/DerivedCoreProperties.txt"))
+         dnp-text (read-text (str dir16 "/DerivedNormalizationProps.txt"))
+         ud16 (unicode-rows (str/split-lines (read-text (str dir16 "/UnicodeData.txt"))))
+         fce16 (expand (get (range-lines dnp-text) "Full_Composition_Exclusion"))
+         _ (when (empty? fce16) (throw (ex-info "DerivedNormalizationProps.txt: no Full_Composition_Exclusion lines" {})))
+         derived16 (derived-exclusions ud16)
+         _ (when-let [x (seq (remove fce16 derived16))]
+             (throw (ex-info (str "arbace.js.ucd: 16.0.0's singletons and non-starter decompositions not all excluded: " (pr-str (take 10 x))) {})))
+         derived17 (derived-exclusions ud)
+         added (sort (remove fce16 derived17))
+         _ (when-let [x (seq (filter (:cps ud16) added))]
+             (throw (ex-info (str "arbace.js.ucd: a 16.0.0 character newly derived as excluded: " (pr-str (take 10 x))) {})))
+         fce (into fce16 derived17)
+         {:keys [ccc dec]} ud
+         cps (sort (keys dec))
+         canon (into {} (for [c cps] [c (canonical-order ccc (full-decomposition dec c false))]))
+         ds (for [c cps :let [d (canon c)] :when (not= d [c])] [c d])
+         ks (for [c cps :let [k (canonical-order ccc (full-decomposition dec c true))] :when (not= k (canon c))] [c k])
+         cs (for [c cps :let [[k xs] (dec c)] :when (and (not k) (== 2 (count xs)) (not (contains? fce c)))] [c xs])
+         new-composites (vec (for [[c _] cs :when (not ((:cps ud16) c))] c))
+         dset (set (map first ds))
+         ns (sort-by key (group-by #(get ccc %) (remove dset (keys ccc))))
+         sc (special-casing sc-text)
+         free (language-independent (:conditions sc))
+         _ (when-not (= free [[0x03A3 "Final_Sigma"]])
+             (throw (ex-info (str "arbace.js.ucd: SpecialCasing.txt's language-independent conditions are not U+03A3's Final_Sigma alone: " (pr-str free)) {})))
+         full (fn [k simple]
+                (let [special (get-in sc [:unconditional k])]
+                  (sort-by first
+                           (for [c (sort (into (set (keys simple)) (keys special)))
+                                 :let [m (or (special c) [(simple c)])]
+                                 :when (not= m [c])]
+                             [c m]))))
+         upper (full :upper (:upper ud))
+         lower (full :lower (:lower ud))
+         props (range-lines dcp-text)
+         cased (merged (props "Cased"))
+         ignorable (merged (props "Case_Ignorable"))
+         _ (when (or (empty? cased) (empty? ignorable)) (throw (ex-info "DerivedCoreProperties.txt: no Cased or Case_Ignorable lines" {})))
+         zs (ranges-of (sort (for [[c g] (:gc ud) :when (= g "Zs")] c)))
+         line (fn [& parts] (str (str/join " " parts) "\n"))
+         cp-line (fn [tag c xs] (apply line (concat (when tag [tag]) [(hex-up c)] (map hex-up xs))))]
+     {:consts
+      [["ucdDecompositions"
+        "the full decompositions: `D CP X..` canonical (in canonical order), `K CP X..` compatibility where it is not the canonical one; Hangul syllables are algorithmic"
+        (apply str (concat (for [[c d] ds] (cp-line "D" c d)) (for [[c k] ks] (cp-line "K" c k))))]
+       ["ucdCompositions"
+        "the primary composites: `CP A B`, CP the composition of A and B (Full_Composition_Exclusion's characters not listed)"
+        (apply str (for [[c xs] cs] (cp-line nil c xs)))]
+       ["ucdCombiningClasses"
+        "the canonical combining classes above 0: `CCC RANGES`, the characters of the class that do not decompose"
+        (apply str (for [[v xs] ns] (line v (range-text (ranges-of (sort xs))))))]
+       ["ucdUppercase"
+        "the full uppercase mappings: `CP X..`, SpecialCasing.txt's unconditional ones, else UnicodeData.txt's simple one"
+        (apply str (for [[c m] upper] (cp-line nil c m)))]
+       ["ucdLowercase"
+        "the full lowercase mappings: `CP X..`, as ucdUppercase (U+03A3's Final_Sigma is the code's)"
+        (apply str (for [[c m] lower] (cp-line nil c m)))]
+       ["ucdCased" "the Cased characters (DerivedCoreProperties.txt): ranges" (range-text cased)]
+       ["ucdCaseIgnorable" "the Case_Ignorable characters (DerivedCoreProperties.txt): ranges" (range-text ignorable)]
+       ["ucdSpaceSeparator" "the Zs characters (UnicodeData.txt's category): ranges" (range-text zs)]]
+      :counts {:decompositions (count ds) :compatibility (count ks) :compositions (count cs) :classes (count ns)
+               :uppercase (count upper) :lowercase (count lower) :cased (count cased) :case-ignorable (count ignorable)
+               :zs (count zs) :excluded-16 (count fce16) :excluded (count fce)
+               :excluded-added (mapv hex-up added) :new-composites (mapv hex-up new-composites)}
+      :sources [["UnicodeData.txt" "no version line; ReadMe.txt: for Version 17.0.0" (sha256 ud-bytes)]
+                ["SpecialCasing.txt" (version-line sc-text "17.0.0") (sha256 (.getBytes sc-text "UTF-8"))]
+                ["DerivedCoreProperties.txt" (version-line dcp-text "17.0.0") (sha256 (.getBytes dcp-text "UTF-8"))]
+                ["DerivedNormalizationProps.txt" (version-line dnp-text "16.0.0") (sha256 (.getBytes dnp-text "UTF-8"))]]})))
+
+;; ---- the file: the Go text's layout stated once, its forms as repr/go's `read --full` gives them
+
+(def ^:private jdk-commit "baf63fbe42b8758448fee570a9d9bb914272d259")
+
+(defn- header-lines
+  "The Go file's header comment lines (each after `// `)."
+  [{:keys [sources]}]
+  (let [[ud sc dcp dnp] sources
+        src (fn [[f v h]] (str "  " f " (" v "), sha256 " h))]
+    (concat
+     ["String's Unicode data (doc/js/SPEC.md §11, JS4.5c): UAX #15's normalization and the full case mappings of the Unicode"
+      "Default Case Conversion, for String.prototype.normalize, localeCompare, toLowerCase and toUpperCase, and the Zs of trim's"
+      "WhiteSpace; parsed once at first use (lib_string_unicode.go). Generated by `bin/jsi ucd gen` (arbace.js.ucd) from the"
+      "Unicode Character Database 17.0.0 as jdk26u carries it at the repository's pin, commit"
+      (str jdk-commit ", src/java.base/share/data/unicodedata/:")
+      (src ud) (src sc) (src dcp)
+      "and Full_Composition_Exclusion from UCD 16.0.0's DerivedNormalizationProps.txt as test/scheme/ucd.edn pins it:"
+      (src dnp)
+      "with the singletons and non-starter decompositions of 17.0.0's UnicodeData.txt (UAX #15's definitions). `bin/jsi ucd check`"
+      "regenerates it and compares byte for byte, and checks the tables against NormalizationTest.txt (17.0.0) every line. Do not"
+      "edit."])))
+
+(defn- clj-str
+  "A Go string's text as a Clojure string literal (the tables are ASCII without quotes or backslashes but the line ends)."
+  ^String [^String s]
+  (str "\"" (-> s (str/replace "\\" "\\\\") (str/replace "\"" "\\\"") (str/replace "\n" "\\n")) "\""))
+
+(defn data-file
+  "The forms of lib_unicode_data.go, laid out as: the header comment, a blank line, `package rt`, a blank line, then each table a
+  doc comment and `const NAME = \"...\"`, a blank line between."
+  ^String [t]
+  (let [hs (vec (header-lines t))
+        h (count hs)
+        pkg (+ h 2)
+        consts (:consts t)
+        const-line (fn [i] (+ h 5 (* 3 i)))
+        comments (concat (map-indexed (fn [i l] [(inc i) 1 (str "// " l)]) hs)
+                         (map-indexed (fn [i [nm doc _]] [(dec (const-line i)) 1 (str "// " nm " is " doc ".")]) consts))]
+    (str (apply str (map #(str ";; " % "\n") hs))
+         "\n(in-ns 'go.arbace.js.rt) ^{:go/comments ["
+         (str/join " " (for [[l c s] comments] (str "[" l " " c " " (clj-str s) "]")))
+         "] :go/pos {:name [" pkg " 9] :package [" pkg " 1]} :go/semis []} (go/file \"lib_unicode_data.go\" :imports [])\n"
+         (apply str
+                (map-indexed
+                 (fn [i [nm doc text]]
+                   (let [l (const-line i) col (+ 10 (count nm))]
+                     (str "\n\n^{:go/apos {2 [" l " " col "]} :go/pos {:doc [" (dec l) " 1] :tok-pos [" l " 1]}} (go/const ^{:val "
+                          (clj-str text) " :doc " (clj-str (str nm " is " doc ".\n")) " :go/pos {:name-pos [" l " 7]}} " nm " "
+                          (clj-str text) ")\n")))
+                 consts)))))
+
+(def output "go/arbace/js/rt/lib_unicode_data.ae")
+
+;; the check's negative control: UnicodeData.txt's U+00C0 line with its canonical decomposition 0041 0300 made 0041 0301 must make
+;; the generated file differ from the checkout's (its D and composition lines of U+00C0)
+(def ^:private control-cp "00C0")
+(def ^:private control-from ";0041 0300;")
+(def ^:private control-to ";0041 0301;")
+
+(defn- control-mutate [lines]
+  (mapv (fn [^String l] (if (str/starts-with? l (str control-cp ";")) (str/replace l control-from control-to) l)) lines))
+
+(defn- summary [t]
+  (str "ucd: " (str/join "; " (for [[f v h] (:sources t)] (str f " (" v ") " (subs h 0 12)))) "\nucd: " (pr-str (:counts t))))
+
+(defn -main [& [verb dir17 dir16 root out]]
+  (let [status
+        (case verb
+          "gen" (let [t (tables dir17 dir16)]
+                  (println (summary t))
+                  (spit-text (str root "/" output) (data-file t))
+                  (println (str "wrote " output))
+                  0)
+          "check" (let [t (tables dir17 dir16)
+                        text (data-file t)
+                        cf (java.io.File. (str root "/" output))
+                        checked (if (.exists cf) (read-text (str root "/" output)) "")
+                        same (= text checked)
+                        ctl (data-file (tables dir17 dir16 control-mutate))
+                        held (not= ctl checked)]
+                    (println (summary t))
+                    (spit-text (str out "/lib_unicode_data.ae") text)
+                    (spit-text (str out "/lib_unicode_data.control.ae") ctl)
+                    (println (str "ucd check: " output (if same " equal to its generation, byte for byte" " DIFFERS from its generation (bin/jsi ucd gen)")))
+                    (println (str "ucd check: the control (UnicodeData.txt's " control-cp " line, " (subs control-from 1 (dec (count control-from)))
+                                  " made " (subs control-to 1 (dec (count control-to))) "): "
+                                  (if held "the generation differs from the checkout's, as it must"
+                                      "the generation EQUAL to the checkout's: the check does not see UnicodeData.txt's decompositions")))
+                    (if (and same held) 0 1))
+          (do (println "usage: -m arbace.js.ucd gen UCD17-DIR UCD16-DIR ROOT | check UCD17-DIR UCD16-DIR ROOT OUT") 2))]
+    (flush)
+    (System/exit status)))
