@@ -1,0 +1,169 @@
+(ns arbace.repr.js
+  "repr/js, JavaScript's bridge (doc/js/SPEC.md; doc/js/JS-SURVEY.md §4, JS1): JavaScript text as JS forms and back. The
+  front end is jsi's (`go/arbace/js`, ECMA-262's lexer, parser and early errors in Go forms; `jsi dump` writes a parse's forms
+  as text, `bin/repr-js build`); this namespace reads that text, writes the forms as `.ae` text and reads it back, prints
+  them in mode :full (the text of the layer's tokens, byte for byte the original) and in mode :lines (`arbace.repr.js.print`),
+  and checks a parse's positions against its tokens (the weave). `-main` is bin/repr-js's read and print; the corpora's round
+  trip and its judgment are `arbace.repr.js.check`'s."
+  (:require [arbace.repr.js.print :as print]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn slurp-bytes ^bytes [^String path] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
+(defn spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+(defn slurp-text ^String [^String path] (String. (slurp-bytes path) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn error? [f] (and (seq? f) (= (first f) 'js/error)))
+
+(defn read-dump
+  "the forms of jsi's dump text: a Program (its positions and layer in the metadata when :full) or a (js/error ...)"
+  [^String text]
+  (read-string text))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the layer: mode :full's print, the weave
+
+(defn tokens [prog] (:tokens (meta prog)))
+
+(defn full-text
+  "mode :full's print: the layer's texts in order"
+  ^String [prog]
+  (let [sb (StringBuilder.)]
+    (loop [ts (seq (tokens prog))]
+      (when ts (.append sb ^String (second ts)) (recur (nnext ts))))
+    (.toString sb)))
+
+(defn utf8-length ^long [^String s]
+  (let [n (.length s)]
+    (loop [i 0 b 0]
+      (if (= i n) b
+          (let [c (int (.charAt s i))]
+            (recur (inc i) (+ b (long (cond (< c 0x80) 1 (< c 0x800) 2 (and (>= c 0xd800) (<= c 0xdfff)) 2 :else 3)))))))))
+
+(def ^:private trivia #{:ws :lt :comment})
+
+(defn- token-bounds
+  "the sets of the byte offsets where a token (not trivia) starts and where one ends"
+  [prog]
+  (loop [ts (seq (tokens prog)) at 0 starts (transient #{}) ends (transient #{})]
+    (if-not ts
+      [(persistent! starts) (persistent! ends) at]
+      (let [k (first ts) s (second ts) e (+ at (utf8-length s))]
+        (if (trivia k)
+          (recur (nnext ts) e starts ends)
+          (recur (nnext ts) e (conj! starts at) (conj! ends e)))))))
+
+(defn- children [f] (filter #(or (seq? %) (vector? %)) (rest f)))
+
+(defn weave
+  "nil when the forms' positions agree with the layer: the Program spans the text, every other form starts where a token
+  starts and ends where one ends, within its parent's span, the children's starts in order; else what disagrees"
+  [prog]
+  (let [[starts ends total] (token-bounds prog)
+        [s0 e0] (:pos (meta prog))]
+    (if (not= [s0 e0] [0 total])
+      (str "the Program spans " (pr-str [s0 e0]) ", the layer " total " bytes")
+      (letfn [(walk [f ps pe]
+                (loop [xs (children f) prev ps]
+                  (when-let [x (first xs)]
+                    (if (vector? x)
+                      (or (walk (cons 'v x) prev pe) (recur (rest xs) prev))
+                      (let [[s e] (:pos (meta x))]
+                        (cond (nil? s) (str "no position on " (pr-str (first x)))
+                              (not (and (starts s) (ends e) (<= s e))) (str (first x) " at " (pr-str [s e]) " is not on the tokens")
+                              (not (and (<= prev s) (<= e pe))) (str (first x) " at " (pr-str [s e]) " is out of its place")
+                              :else (or (walk x s e) (recur (rest xs) s))))))))]
+        (walk prog 0 total)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the .ae text
+
+(defn- escape-lone-surrogates
+  "the text with each unpaired surrogate (a JS string's value may hold one) as a \\uXXXX escape, so that it survives UTF-8"
+  ^String [^String s]
+  (let [n (.length s)]
+    (if-not (loop [i 0] (cond (= i n) false (Character/isSurrogate (.charAt s i)) true :else (recur (inc i))))
+      s
+      (let [sb (StringBuilder.)]
+        (loop [i 0]
+          (when (< i n)
+            (let [c (.charAt s i)]
+              (cond (and (Character/isHighSurrogate c) (< (inc i) n) (Character/isLowSurrogate (.charAt s (inc i))))
+                    (do (.append sb c) (.append sb (.charAt s (inc i))) (recur (+ i 2)))
+                    (Character/isSurrogate c)
+                    (do (.append sb (format "\\u%04X" (int c))) (recur (inc i)))
+                    :else (do (.append sb c) (recur (inc i)))))))
+        (.toString sb)))))
+
+(defn ae-text
+  "the forms as `.ae` text: the Program's head and goal on a line, a statement a line, the metadata (positions and layer)
+  printed with them when full"
+  ^String [prog full]
+  (binding [*print-meta* full]
+    (let [[_ goal body & opts] prog]
+      (escape-lone-surrogates
+       (str (when full (str "^" (pr-str (meta prog)) "\n"))
+            "(js/Program " goal "\n ["
+            (apply str (interpose "\n  " (map pr-str body)))
+            "]"
+            (apply str (map #(str " " (pr-str %)) opts))
+            ")\n")))))
+
+(defn read-ae [^String text] (read-string text))
+
+(defn same-meta?
+  "the two forms are equal with their metadata, at every level (a list and a vector are not)"
+  [a b]
+  (and (= (meta a) (meta b))
+       (if (coll? a)
+         (and (coll? b) (= (vector? a) (vector? b)) (= (count a) (count b)) (every? true? (map same-meta? a b)))
+         (= a b))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; one file's checks
+
+(defn round-trip-checks
+  "a parse's checks but the re-read of its :lines print: nil, or [REASON DETAIL]. text: the original's text"
+  [prog ^String text]
+  (or (when-let [w (weave prog)] ["weave" w])
+      (when (not= (full-text prog) text) ["full" "the :full print differs from the original"])
+      (let [ae (ae-text prog true)
+            back (try (read-ae ae) (catch Exception e e))]
+        (when-not (and (not (instance? Exception back)) (same-meta? back prog))
+          ["ae" "the .ae text does not read back to the same forms"]))))
+
+(defn lines-text ^String [prog] (print/program prog))
+
+(defn canonical
+  "the forms without positions or layer, as text: what the :lines round trip compares"
+  ^String [prog]
+  (binding [*print-meta* false] (pr-str prog)))
+
+(defn- opt [r k] (second (drop-while #(not= k %) r)))
+
+(defn -main
+  "bin/repr-js read's and print's Arbace half: ae DUMP [--full] [-o OUT.ae] (jsi's dump as .ae text); print [--full]
+  FILE.ae [-o OUT.js] (mode :full's print needs the layer)."
+  [& args]
+  (let [[verb & r] args
+        full? (some #{"--full"} r)
+        out (opt r "-o")
+        r (remove #{"--full"} (take-while #(not= "-o" %) r))
+        emit (fn [^String s] (if out (spit-text out s) (do (print s) (flush))))]
+    (case verb
+      "ae" (let [f (read-dump (slurp-text (first r)))]
+             (if (error? f)
+               (do (binding [*out* *err*] (println (str "repr-js read: " (first r) ": " (second f) ": " (nth f 2) " at " (pr-str (opt f :pos)))))
+                   (System/exit 1))
+               (emit (ae-text f full?))))
+      "print" (let [f (read-ae (slurp-text (first r)))]
+                (if full?
+                  (if (tokens f) (emit (full-text f))
+                      (do (binding [*out* *err*] (println "repr-js print --full: the forms have no layer (read them with --full)"))
+                          (System/exit 1)))
+                  (emit (lines-text f))))
+      (do (binding [*out* *err*] (println "repr-js: ae DUMP [--full] [-o OUT] | print [--full] FILE.ae [-o OUT]"))
+          (System/exit 2)))))

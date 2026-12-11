@@ -68,7 +68,9 @@
 ;; (recipe, constants), 2 ObjectMethods' toString, 3 hashCode, 4 equals (fields: the getters' field references,
 ;; names), 5 SwitchBootstraps.typeSwitch, 6 enumSwitch (labels), 7 a constant (value); the frozen Arbace compiler's sites
 ;; (arbace-for-java-26-v4's arbace.lang, JV4: its class files run on the executable's runtime): 8 KeywordInvokeSite's keyword
-;; lookup (value: the keyword), 9 ReflectorCallSite's reflective call (member, owner, site: its kind); ret the site's return
+;; lookup (value: the keyword), 9 ReflectorCallSite's reflective call (member, owner, site: its kind); 10 any other
+;; bootstrap method's call site (value: its CallSite, jv-deferred-1210); -1 a linkage that failed (value: its LinkageError,
+;; thrown again at every execution, JVMS 5.4.3); ret the site's return
 (defclass ^:public ^:final BytecodeIndy
   (field ^:public ^int kind)
   (field ^:public ^Compiler$CF$Klass k)
@@ -85,6 +87,9 @@
   (field ^:public ^String member)
   (field ^:public ^String owner)
   (field ^:public ^int site)
+  ;; a typeSwitch's or enumSwitch's selector type (its invocation type's first parameter): a primitive's class or a wrapper's,
+  ;; else nil (another reference type, its class not loaded): the Class labels' tests of jdk26u's SwitchBootstraps need it
+  (field ^:public ^Class selector)
   (constructor ^:public [this]))
 
 ;; a lambda's method (LambdaMetafactory): the implementation method's handle, the captured values' count, the
@@ -956,6 +961,19 @@
                                                          (BytecodeCode/javaParams desc) "'")))
                       (throw (Bytecode/error 3 (java-str "Expected static method '" (.getName c) "." name "'"))))
                 (== op 183) (do (set! (.-kind mr) 3) (set! (.-c mr) wc) mr)
+                ;; invokevirtual or invokeinterface of an interpreted class's method that neither its classes nor their
+                ;; nearest superclass of the world declare: a virtual call (kind 1, JVMS 5.4.6's selection: the receiver's
+                ;; classes, then the world's superclass by the host's superCall, then a default method of a world interface
+                ;; by the receiver's class's method, receiverCall), not a super call of the world's superclass alone (kind 3),
+                ;; which has no Iterable.forEach to call (JV4: langtools' scope/RemoveSymbolTest, "super call of
+                ;; java.lang.Object.forEach(Ljava/util/function/Consumer;)V is not in the Go build")
+                ;; and when none of the world interfaces above it declares it either, resolution fails (JVMS 5.4.3.3,
+                ;; 5.4.3.4: NoSuchMethodError, not an AbstractMethodError at the call)
+                (and (nil? rm) (some? k))
+                  (if (BytecodeCode/worldIfaceDeclares c name pcs)
+                      (do (set! (.-kind mr) 1) mr)
+                      (throw (Bytecode/error 5 (java-str "'" (BytecodeCode/javaRet desc) " " (.getName c) "." name
+                                                         (BytecodeCode/javaParams desc) "'"))))
                 (nil? rm)
                   (if (.isAssignableFrom wc (.-cls bc))
                       (do (set! (.-kind mr) 3) (set! (.-c mr) wc) mr)
@@ -964,6 +982,26 @@
                           (throw (Bytecode/error 5 (java-str "'" (BytecodeCode/javaRet desc) " " (.getName c) "." name
                                                              (BytecodeCode/javaParams desc) "'")))))
                 :else (do (set! (.-kind mr) 1) mr)))))))
+
+  ;; does a world interface of interpreted class or interface c (its own, its interpreted superclasses' and superinterfaces',
+  ;; transitively) declare or inherit the method name of parameter classes pcs (JVMS 5.4.3.3 step 3, 5.4.3.4 step 3)
+  (method ^:private ^:static worldIfaceDeclares ^boolean [^Class c ^String name ^Class/1 pcs]
+    (if (nil? c)
+        false
+        (let [is (.getInterfaces c)
+              hit (loop [^int i 0]
+                    (if (< i (alength is))
+                        (let [ic (aget is i)]
+                          (if (if (nil? (Bytecode/klassOf ic))
+                                  (some? (BytecodeCode/worldMethod ic name pcs))
+                                  (BytecodeCode/worldIfaceDeclares ic name pcs))
+                              true
+                              (recur (unchecked-inc-int i))))
+                        false))]
+          (if hit
+              true
+              (let [sc (.getSuperclass c)]
+                (and (some? sc) (some? (Bytecode/klassOf sc)) (BytecodeCode/worldIfaceDeclares sc name pcs)))))))
 
   (method ^:private ^:static checkStatic ^void [^Compiler$CF$Meth m ^int op ^Class c]
     (let [st (.-isStatic m)]
@@ -1174,7 +1212,9 @@
 
   (method ^:private indy ^void [this ^Compiler$CF$Frame f ^BytecodeAct a ^int pc]
     (let [x (aget sites pc)
-          d (if (some? x) (cast BytecodeIndy x) (let [y (.resolveIndy this (.u2 this (unchecked-inc-int pc)))] (aset sites pc y) y))
+          d (let [y (if (some? x) (cast BytecodeIndy x) (.linkIndy this pc))]
+              (when (== (.-kind y) -1) (throw (cast Throwable (.-value y))))
+              y)
           s (.-s a)
           r (.-r a)
           base (unchecked-subtract-int (.-sp a) (.-slots d))
@@ -1200,7 +1240,24 @@
         (5 6) (BytecodeCode/pushObj a \I (Integer/valueOf (BytecodeCode/switchIndex d (aget vs 0) (.intValue (cast Integer (aget vs 1))))))
         8 (BytecodeCode/pushObj a (.-ret d) (RT/get (aget vs 0) (.-value d)))
         9 (BytecodeCode/pushObj a (.-ret d) (BytecodeCode/reflectorSite d vs))
+        ;; a call site of any other bootstrap method (JVMS 5.4.3.6): its CallSite's current target invoked with the arguments
+        ;; JVMS 6.5 invokedynamic: the target invoked as if by invokeExact with the site's descriptor, the CallSite's type (a
+        ;; variable arity target's trailing array passed as it is; jdk26u's CallSite.makeDynamicInvoker)
+        10 (let [cs (cast java.lang.invoke.CallSite (.-value d))
+                 mt (.type cs)]
+             (BytecodeCode/pushObj a (.-ret d)
+                                   (jdk.internal.jrt.Invokers/invokeExactL (.getTarget cs) (.returnType mt) (.parameterArray mt) vs)))
         (BytecodeCode/pushObj a \L (.-value d)))))
+
+  ;; the invokedynamic at pc linked once (JVMS 5.4.3, 5.4.3.6; HotSpot's save_and_throw_indy_exc): a LinkageError kept for
+  ;; the site (kind -1, value the error, thrown again at every execution), any other throwable not kept; two threads at once:
+  ;; the first to finish gives every one its call site (or its error), as condyInvoke does
+  (method ^:private linkIndy ^BytecodeIndy [this ^int pc]
+    (let [y (try (.resolveIndy this (.u2 this (unchecked-inc-int pc)))
+                 (catch LinkageError t
+                   (let [z (BytecodeIndy.)] (set! (.-kind z) -1) (set! (.-value z) t) z)))]
+      (cast BytecodeIndy (locking Bytecode/LOCK
+                           (let [c (aget sites pc)] (if (some? c) c (do (aset sites pc y) y)))))))
 
   ;; the frozen compiler's ReflectorCallSite: its fallback's path, Reflector's (the site's caches are the JVM's speed alone)
   (method ^:private ^:static reflectorSite [^BytecodeIndy d ^Object/1 vs]
@@ -1291,6 +1348,7 @@
             (.equals bsm "java/lang/runtime/SwitchBootstraps.enumSwitch"))
           (let [ls (new Object/1 (unchecked-dec-int (alength e)))]
             (set! (.-kind d) (if (.endsWith bsm "typeSwitch") 5 6))
+            (set! (.-selector d) (BytecodeCode/selectorClass (aget ps 0)))
             (loop [^int j 1]
               (when (< j (alength e))
                 (aset ls (unchecked-dec-int j) (.bsmArg this (aget e j)))
@@ -1311,8 +1369,65 @@
             (set! (.-owner d) (if (.isEmpty cn) nil cn))
             (set! (.-site d) (.intValue (cast Integer (.bsmArg this (aget e 3)))))
             d)
-        :else (throw (Bytecode/error 10 (java-str "bootstrap method " (.replace bsm \/ \.)
-                                                  " is not in the Go build (doc/classes/BYTECODE-SURVEY.md §4)"))))))
+        ;; any other bootstrap method, the class file's own too (kind 10): invoked as JVMS 5.4.3.6 and jdk26u's
+        ;; BootstrapMethodInvoker invoke it, its CallSite kept
+        :else (do (set! (.-kind d) 10)
+                  (set! (.-value d) (.indyBootstrap this e name desc))
+                  d))))
+
+  ;; the call site of an invokedynamic whose bootstrap method is none of the above (JVMS 5.4.3.6; jdk26u's
+  ;; java/lang/invoke/BootstrapMethodInvoker.java and CallSite.java makeSite): the bootstrap method handle invoked with a
+  ;; Lookup on this class, the name, the call site's MethodType and the static arguments (invokeWithArguments' conversions,
+  ;; a variable arity bootstrap's trailing ones collected). The errors are jdk26u's: an Error thrown as it is; the call's
+  ;; exception, or a value that is not a CallSite ("Cannot cast X to java.lang.invoke.CallSite", the invoker's cast), in a
+  ;; BootstrapMethodError "bootstrap method initialization exception" (BootstrapMethodInvoker.java:187); a null value or a
+  ;; CallSite of another type, makeSite's checks, in "CallSite bootstrap method initialization exception" (CallSite.java:339).
+  ;; The descriptor's MethodType is resolved first and its failure wrapped likewise (HotSpot resolves the handle first and
+  ;; gives a missing class NoClassDefFoundError: doc/classes/BYTECODE-SURVEY.md §4, the order)
+  (method ^:private indyBootstrap [this ^int/1 e ^String name ^String desc]
+    (let [mt (try (java.lang.invoke.MethodType/fromMethodDescriptorString desc (.-loader bc))
+                  (catch Throwable t
+                    (if (instance? Error t)
+                        (throw t)
+                        (throw (.initCause (Bytecode/error 10 "bootstrap method initialization exception") t)))))
+          v (try
+              (let [v (.bsmCall this e name mt)]
+                (when (and (some? v) (not (instance? java.lang.invoke.CallSite v)))
+                  (throw (ClassCastException. (java-str "Cannot cast " (.getName (.getClass v)) " to java.lang.invoke.CallSite"))))
+                v)
+              (catch Throwable t
+                (if (instance? Error t)
+                    (throw t)
+                    (throw (.initCause (Bytecode/error 10 "bootstrap method initialization exception") t)))))]
+      (when (nil? v)
+        (throw (.initCause (Bytecode/error 10 "CallSite bootstrap method initialization exception")
+                           (ClassCastException. "CallSite bootstrap method failed to produce an instance of CallSite"))))
+      (let [cs (cast java.lang.invoke.CallSite v)]
+        (when (not (.equals (.type cs) mt))
+          (throw (.initCause (Bytecode/error 10 "CallSite bootstrap method initialization exception")
+                             (java.lang.invoke.WrongMethodTypeException.
+                               (java-str (String/valueOf (.getTarget cs)) " should be of type " mt)))))
+        cs)))
+
+  ;; a bootstrap method's call (JVMS 5.4.3.6): its handle (e's first entry) invoked with a Lookup on this class (full
+  ;; privilege, as MethodHandles.lookup() in its code), the name, the type (a MethodType for a call site, a Class for a dynamic
+  ;; constant) and the static arguments resolved in order (a MethodType a MethodType; a method handle not in the Go build)
+  (method ^:private bsmCall [this ^int/1 e ^String name type]
+    (let [cf (.-cf bc)
+          args (new Object/1 (unchecked-add-int (alength e) 2))]
+      (aset args 0 (jdk.internal.jrt.Invokers/lookup (.-cls bc)))
+      (aset args 1 name)
+      (aset args 2 type)
+      (loop [^int j 1]
+        (when (< j (alength e))
+          (aset args (unchecked-add-int j 2)
+                (switch (.tag cf (aget e j))
+                  16 (java.lang.invoke.MethodType/fromMethodDescriptorString
+                       (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e j))))) (.-loader bc))
+                  15 (throw (Bytecode/error 2 "a method handle as a bootstrap method's static argument is not in the Go build"))
+                  (.bsmArg this (aget e j))))
+          (recur (unchecked-inc-int j))))
+      (.callPoolHandle this (aget e 0) args nil "a bootstrap method")))
 
   ;; a dynamic constant (JVMS 4.4.10: CONSTANT_Dynamic by ConstantBootstraps), a MethodType or a MethodHandle
   (method ^:private ldcOther [this ^int i ^int pc]
@@ -1323,9 +1438,14 @@
         (when (some? (.-error (cast BytecodeCondy c))) (throw (.-error (cast BytecodeCondy c))))
         (return (.-value (cast BytecodeCondy c))))
       (when (some? c) (return c))
+      ;; ConstantBootstraps.invoke and any bootstrap method but the four below, the class file's own too (resolved once, its
+      ;; error kept: condyInvoke)
       (when (and (== (.tag cf i) 17)
-                 (.equals (.handleName this (aget (aget (.-bootstraps cf) (aget (.-ia cf) i)) 0))
-                          "java/lang/invoke/ConstantBootstraps.invoke"))
+                 (let [b (.handleName this (aget (aget (.-bootstraps cf) (aget (.-ia cf) i)) 0))]
+                   (not (or (.equals b "java/lang/invoke/ConstantBootstraps.nullConstant")
+                            (.equals b "java/lang/invoke/ConstantBootstraps.primitiveClass")
+                            (.equals b "java/lang/invoke/ConstantBootstraps.enumConstant")
+                            (.equals b "java/lang/invoke/ConstantBootstraps.getStaticFinal")))))
         (return (.condyInvoke this i)))
       (let [v (switch (.tag cf i)
                 16 (java.lang.invoke.MethodType/fromMethodDescriptorString
@@ -1350,8 +1470,8 @@
                                  (when (nil? si) (throw (Bytecode/error 6 name)))
                                  (.init k)
                                  (aget (.-statics k) (.intValue si)))))
-                       :else (throw (Bytecode/error 10 (java-str "bootstrap method " (.replace bsm \/ \.)
-                                                                 " is not in the Go build (doc/classes/BYTECODE-SURVEY.md §4)")))))
+                       ;; unreachable: every other bootstrap method is condyInvoke's, above
+                       :else (throw (IllegalStateException. (java-str "bootstrap method " (.replace bsm \/ \.))))))
                 (throw (Bytecode/error 10 (java-str "constant " i " of tag " (.tag cf i) " is not in the Go build"))))]
         (when (some? v) (aset rs i v))
         v)))
@@ -1370,7 +1490,11 @@
           rs (.-resolved bc)
           r (BytecodeCondy.)]
       (try
-        (set! (.-value r) (.condyCall this (aget (.-bootstraps cf) (aget (.-ia cf) i)) (.natDesc cf (aget (.-ib cf) i))))
+        (let [e (aget (.-bootstraps cf) (aget (.-ia cf) i))
+              desc (.natDesc cf (aget (.-ib cf) i))]
+          (set! (.-value r) (if (.equals (.handleName this (aget e 0)) "java/lang/invoke/ConstantBootstraps.invoke")
+                                (.condyCall this e desc)
+                                (.condyBootstrap this e (.natName cf (aget (.-ib cf) i)) desc))))
         (catch Throwable t
           (if (instance? Error t)
               (set! (.-error r) t)
@@ -1395,24 +1519,41 @@
       (when (not (== (.tag cf (aget e 1)) 15))
         (let [a (.bsmArg this (aget e 1))]
           (throw (ClassCastException. (java-str "Cannot cast " (if (nil? a) "null" (.getName (.getClass a))) " to java.lang.invoke.MethodHandle")))))
-      (let [mh (aget e 1)
-            kind (aget (.-ia cf) mh)
-            ref (aget (.-ib cf) mh)]
+      (let [kind (aget (.-ia cf) (aget e 1))]
         (when (or (< kind 5) (> kind 9))
           (throw (Bytecode/error 2 (java-str "ConstantBootstraps.invoke of a method handle of kind " kind
-                                             " (a field's) is not in the Go build (queue 641)"))))
+                                             " (a field's) is not in the Go build (queue 641)")))))
+      ;; the static arguments after the handle, in order (a MethodType a MethodType, a method handle not in the Go build)
+      (let [args (new Object/1 (unchecked-dec-int n))]
+        (loop [^int j 2]
+          (when (< j (alength e))
+            (aset args (unchecked-subtract-int j 2)
+                  (switch (.tag cf (aget e j))
+                    16 (java.lang.invoke.MethodType/fromMethodDescriptorString
+                         (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e j))))) (.-loader bc))
+                    15 (throw (Bytecode/error 2 "ConstantBootstraps.invoke of a method handle argument is not in the Go build (queue 641)"))
+                    (.bsmArg this (aget e j))))
+            (recur (unchecked-inc-int j))))
+        (.callPoolHandle this (aget e 1) args desc "ConstantBootstraps.invoke"))))
+
+  ;; a dynamic constant of any other bootstrap method, the class file's own too (JVMS 5.4.3.6; jdk26u's
+  ;; BootstrapMethodInvoker): the bootstrap invoked with a Lookup, the name, the constant's Class and the static arguments,
+  ;; its value converted to the constant's type
+  (method ^:private condyBootstrap [this ^int/1 e ^String name ^String desc]
+    (.condyArg this desc (.bsmCall this e name (.condyClass this desc))))
+
+  ;; the call of the method handle of constant pool entry mh (kinds 5 to 9) with args (JVMS 5.4.3.5: resolved as its kind's
+  ;; instruction resolves its reference), converted to its parameters as invokeWithArguments converts an Object (a variable
+  ;; arity method's trailing ones collected), its value converted to desc's type (nil: as it is); what names the caller in
+  ;; the errors
+  (method ^:private callPoolHandle [this ^int mh ^Object/1 args ^String desc ^String what]
+    (let [cf (.-cf bc)]
+      (let [kind (aget (.-ia cf) mh)
+            ref (aget (.-ib cf) mh)]
+        (when (or (< kind 5) (> kind 9))
+          (throw (Bytecode/error 2 (java-str what " of a method handle of kind " kind
+                                             " (a field's) is not in the Go build"))))
         (let [mr (.resolveMethod this ref (switch kind 5 182 6 184 7 183 8 183 185))
-              ;; the static arguments after the handle, in order (a MethodType a MethodType, a method handle not in the Go build)
-              args (new Object/1 (unchecked-dec-int n))
-              _ (loop [^int j 2]
-                  (when (< j (alength e))
-                    (aset args (unchecked-subtract-int j 2)
-                          (switch (.tag cf (aget e j))
-                            16 (java.lang.invoke.MethodType/fromMethodDescriptorString
-                                 (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e j))))) (.-loader bc))
-                            15 (throw (Bytecode/error 2 "ConstantBootstraps.invoke of a method handle argument is not in the Go build (queue 641)"))
-                            (.bsmArg this (aget e j))))
-                    (recur (unchecked-inc-int j))))
               ps (Bytecode/params (.-desc mr))
               recv (and (not (== kind 6)) (not (== kind 8)))
               ;; the handle's parameter descriptors: the receiver's class first for a virtual, interface or special one
@@ -1431,12 +1572,11 @@
               np (alength hp)
               na (alength args)
               lp (if (> np 0) (aget hp (unchecked-dec-int np)) nil)
-              ;; invokeWithArguments' arity: the handle's, or a variable arity one's trailing arguments as its array (the
-              ;; array itself when the count is the handle's and the last argument is one)
-              collect (and varargs (some? lp) (.startsWith lp "[")
-                           (or (not (== na np))
-                               (let [x (aget args (unchecked-dec-int na))]
-                                 (and (some? x) (not (.isInstance (.condyClass this lp) x))))))
+              ;; invokeWithArguments' arity: the handle's, or a variable arity one's trailing arguments always collected into
+              ;; its array, an array or a null among them too (its Object-typed call: jdk26u's MethodHandle.java:734-738,
+              ;; AsVarargsCollector.asTypeUncached, MethodHandleImpl.java:502-525; BootstrapMethodInvoker's, ConstantBootstraps'
+              ;; invokeWithArguments)
+              collect (and varargs (some? lp) (.startsWith lp "["))
               _ (when (if collect (< na (unchecked-dec-int np)) (not (== na np)))
                   (throw (java.lang.invoke.WrongMethodTypeException.
                            (java-str "cannot convert " (BytecodeCode/handleType hp hr) " to " (BytecodeCode/genericType na)))))
@@ -1458,10 +1598,11 @@
           ;; REF_newInvokeSpecial handle)
           (when (and (or (== kind 6) (== kind 8)) (some? (.-m mr))) (.init (.-k (.-m mr))))
           (let [v (BytecodeCode/callHandle kind mr all)]
-            ;; the value as the constant's type (asType of the handle's return): void a null or a zero
-            (if (.equals hr "V")
-                (if (== (Bytecode/tc desc) \L) nil (.condyArg this desc (Integer/valueOf 0)))
-                (.condyArg this desc v)))))))
+            ;; the value as the constant's type (asType of the handle's return): void a null or a zero; desc nil: as it is
+            (cond
+              (nil? desc) (if (.equals hr "V") nil v)
+              (.equals hr "V") (if (== (Bytecode/tc desc) \L) nil (.condyArg this desc (Integer/valueOf 0)))
+              :else (.condyArg this desc v)))))))
 
   ;; value v as descriptor d (MethodHandle.asType's conversion of an Object, strict): a reference cast (ClassCastException), a
   ;; primitive unboxed from a wrapper that widens to it (NullPointerException for null, else ClassCastException), as an
@@ -1621,7 +1762,7 @@
         (if (< i (alength ls))
             (let [l (aget ls i)]
               (if (cond
-                    (instance? Class l) (.isInstance (cast Class l) o)
+                    (instance? Class l) (BytecodeCode/classLabel (.-selector d) (cast Class l) o)
                     (instance? String l) (if (== (.-kind d) 6) (.equals (.name (cast Enum o)) l) (.equals l o))
                     (instance? Integer l) (cond (instance? Character o) (== (.intValue (cast Integer l)) (unchecked-int (.charValue (cast Character o))))
                                                 (instance? Number o) (and (not (instance? Long o)) (not (instance? Float o)) (not (instance? Double o))
@@ -1640,6 +1781,135 @@
                   i
                   (recur (unchecked-inc-int i))))
             (alength ls)))))
+
+  ;; a switch's selector type of descriptor p as switchIndex's Class labels need it: a primitive's class, a wrapper's
+  ;; (java/lang/Integer...), else nil (no class loaded for it)
+  (method ^:private ^:static selectorClass ^Class [^String p]
+    (switch (.charAt p 0)
+      (\I \J \F \D \Z \B \C \S) (Bytecode/descClass nil p)
+      \L (switch p
+           "Ljava/lang/Boolean;" Boolean
+           "Ljava/lang/Byte;" Byte
+           "Ljava/lang/Short;" Short
+           "Ljava/lang/Character;" Character
+           "Ljava/lang/Integer;" Integer
+           "Ljava/lang/Long;" Long
+           "Ljava/lang/Float;" Float
+           "Ljava/lang/Double;" Double
+           nil)
+      nil))
+
+  ;; the wrapper class of primitive class p, nil for another class (sun.invoke.util.Wrapper's wrapperType)
+  (method ^:private ^:static wrapperOf ^Class [^Class p]
+    (cond
+      (identical? p Boolean/TYPE) Boolean
+      (identical? p Byte/TYPE) Byte
+      (identical? p Short/TYPE) Short
+      (identical? p Character/TYPE) Character
+      (identical? p Integer/TYPE) Integer
+      (identical? p Long/TYPE) Long
+      (identical? p Float/TYPE) Float
+      (identical? p Double/TYPE) Double
+      :else nil))
+
+  ;; the primitive class of a wrapper class w (w itself when primitive): Wrapper.asPrimitiveType of selectorClass's classes
+  (method ^:private ^:static primOf ^Class [^Class w]
+    (cond
+      (.isPrimitive w) w
+      (identical? w Boolean) Boolean/TYPE
+      (identical? w Byte) Byte/TYPE
+      (identical? w Short) Short/TYPE
+      (identical? w Character) Character/TYPE
+      (identical? w Integer) Integer/TYPE
+      (identical? w Long) Long/TYPE
+      (identical? w Float) Float/TYPE
+      :else Double/TYPE))
+
+  ;; Wrapper's numericClass and superClasses bits of a primitive class (byte 1, char 2, short 4, int 8, long 16, float 32,
+  ;; double 64; boolean and the rest 0)
+  (method ^:private ^:static numericBits ^int [^Class p]
+    (cond (identical? p Byte/TYPE) 1 (identical? p Character/TYPE) 2 (identical? p Short/TYPE) 4 (identical? p Integer/TYPE) 8
+          (identical? p Long/TYPE) 16 (identical? p Float/TYPE) 32 (identical? p Double/TYPE) 64 :else 0))
+  (method ^:private ^:static superBits ^int [^Class p]
+    (cond (identical? p Byte/TYPE) 125 (identical? p Character/TYPE) 122 (identical? p Short/TYPE) 124 (identical? p Integer/TYPE) 120
+          (identical? p Long/TYPE) 112 (identical? p Float/TYPE) 96 (identical? p Double/TYPE) 64 :else 0))
+
+  ;; jdk26u's SwitchBootstraps.unconditionalExactnessCheck (javac's Types.isUnconditionallyExactTypeBased): selector type s
+  ;; (non-nil) matched by target type t whatever the value
+  (method ^:private ^:static unconditional ^boolean [^Class s ^Class t]
+    (or (and (.isPrimitive s) (identical? t (BytecodeCode/wrapperOf s)))
+        (identical? s t)
+        (and (.isPrimitive t) (.isPrimitive s)
+             (not (== 0 (bit-and-int (BytecodeCode/superBits s) (BytecodeCode/numericBits t))))
+             (not (or (and (identical? s Byte/TYPE) (identical? t Character/TYPE))
+                      (and (identical? s Integer/TYPE) (identical? t Float/TYPE))
+                      (and (identical? s Long/TYPE) (or (identical? t Double/TYPE) (identical? t Float/TYPE))))))))
+
+  ;; a Class label cl of a typeSwitch on selector type st (selectorClass's: nil another reference type) against the non-null
+  ;; value o, as jdk26u's SwitchBootstraps.generateTypeSwitchSkeleton tests it (Java 26's primitive patterns: a record pattern's
+  ;; int component matched by int.class, javac's typeSwitch (II)I over ConstantBootstraps.primitiveClass labels; JV4's
+  ;; test/java/jls/Switches, t03218): isNotValidPair's refusals, unconditionalExactnessCheck's match, a primitive label by
+  ;; its wrapper's instanceof (a reference selector) or ExactConversionsSupport's test of the value, else isInstance
+  (method ^:private ^:static classLabel ^boolean [^Class st ^Class cl o]
+    (cond
+      (nil? st) (if (.isPrimitive cl) (.isInstance (BytecodeCode/wrapperOf cl) o) (.isInstance cl o))
+      ;; isNotValidPair
+      (and (identical? st Boolean/TYPE) (not (identical? cl Boolean/TYPE)) (not (identical? cl Boolean))) false
+      (and (.isPrimitive st) (not (identical? st Boolean/TYPE)) (or (identical? cl Boolean/TYPE) (identical? cl Boolean))) false
+      (BytecodeCode/unconditional st cl) true
+      (.isPrimitive cl) (let [from (BytecodeCode/primOf st)]
+                          (or (BytecodeCode/unconditional from cl) (BytecodeCode/exact from cl o)))
+      :else (.isInstance cl o)))
+
+  ;; ExactConversionsSupport's test of value o (a Number, or a Character for an int-like selector) from primitive type from
+  ;; to primitive type to (jdk26u's TypePairs: byte, short and char as int); false for a pair it has no test of
+  (method ^:private ^:static exact ^boolean [^Class from ^Class to o]
+    (cond
+      (identical? from Long/TYPE)
+        (if (instance? Number o)
+            (let [n (.longValue (cast Number o))]
+              (cond
+                (identical? to Byte/TYPE) (java.lang.runtime.ExactConversionsSupport/isLongToByteExact n)
+                (identical? to Short/TYPE) (java.lang.runtime.ExactConversionsSupport/isLongToShortExact n)
+                (identical? to Character/TYPE) (java.lang.runtime.ExactConversionsSupport/isLongToCharExact n)
+                (identical? to Integer/TYPE) (java.lang.runtime.ExactConversionsSupport/isLongToIntExact n)
+                (identical? to Float/TYPE) (java.lang.runtime.ExactConversionsSupport/isLongToFloatExact n)
+                (identical? to Double/TYPE) (java.lang.runtime.ExactConversionsSupport/isLongToDoubleExact n)
+                :else false))
+            false)
+      (identical? from Float/TYPE)
+        (if (instance? Number o)
+            (let [n (.floatValue (cast Number o))]
+              (cond
+                (identical? to Byte/TYPE) (java.lang.runtime.ExactConversionsSupport/isFloatToByteExact n)
+                (identical? to Short/TYPE) (java.lang.runtime.ExactConversionsSupport/isFloatToShortExact n)
+                (identical? to Character/TYPE) (java.lang.runtime.ExactConversionsSupport/isFloatToCharExact n)
+                (identical? to Integer/TYPE) (java.lang.runtime.ExactConversionsSupport/isFloatToIntExact n)
+                (identical? to Long/TYPE) (java.lang.runtime.ExactConversionsSupport/isFloatToLongExact n)
+                :else false))
+            false)
+      (identical? from Double/TYPE)
+        (if (instance? Number o)
+            (let [n (.doubleValue (cast Number o))]
+              (cond
+                (identical? to Byte/TYPE) (java.lang.runtime.ExactConversionsSupport/isDoubleToByteExact n)
+                (identical? to Short/TYPE) (java.lang.runtime.ExactConversionsSupport/isDoubleToShortExact n)
+                (identical? to Character/TYPE) (java.lang.runtime.ExactConversionsSupport/isDoubleToCharExact n)
+                (identical? to Integer/TYPE) (java.lang.runtime.ExactConversionsSupport/isDoubleToIntExact n)
+                (identical? to Long/TYPE) (java.lang.runtime.ExactConversionsSupport/isDoubleToLongExact n)
+                (identical? to Float/TYPE) (java.lang.runtime.ExactConversionsSupport/isDoubleToFloatExact n)
+                :else false))
+            false)
+      :else
+        (if (or (instance? Number o) (instance? Character o))
+            (let [n (if (instance? Number o) (.intValue (cast Number o)) (unchecked-int (.charValue (cast Character o))))]
+              (cond
+                (identical? to Byte/TYPE) (java.lang.runtime.ExactConversionsSupport/isIntToByteExact n)
+                (identical? to Short/TYPE) (java.lang.runtime.ExactConversionsSupport/isIntToShortExact n)
+                (identical? to Character/TYPE) (java.lang.runtime.ExactConversionsSupport/isIntToCharExact n)
+                (identical? to Float/TYPE) (java.lang.runtime.ExactConversionsSupport/isIntToFloatExact n)
+                :else false))
+            false)))
 
   ;; ---------------------------------------------------------------------------------------------
   ;; lambdas (LambdaMetafactory): a class made at run time implementing the functional interface, its method calling

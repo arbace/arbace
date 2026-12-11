@@ -358,12 +358,14 @@ A third reading of the same forms (doc/classes/CLASSFILE-CROP-SURVEY.md, "As bui
 - **The verdict.** `{:verdict "ok"}`, or `{:verdict ERROR :check ID :message TEXT :level L}` for the first check that fails.
   ERROR is the Throwable JVMS 5.3.5 names: ClassFormatError (not a ClassFile structure, 4.1-4.8), UnsupportedClassVersionError
   (4.1's versions), NoClassDefFoundError (ACC_MODULE; a this_class other than the name asked for); VerifyError only at `:link`,
-  for the verifier's instruction scan. `name` is the class asked for, as `defineClass` names it; without one the texts say
+  for the verifier's checks before its type checking. `name` is the class asked for, as `defineClass` names it; without one the texts say
   `<Unknown>` until this_class is read, as HotSpot's do.
 - **The levels.** `:load`: the loader's parse (BytecodeFile.ae) and define (Bytecode.ae's make, an interface's superclass).
-  `:link`: also BytecodeVerifier.ae's checks before its type checking (the instruction scan, the exception table's offsets on
-  instruction starts, the StackMapTable's frames decoded): HotSpot's verifier's ClassFormatErrors. Type checking itself (JVMS
-  4.10) is the loader's, eval's (JV4).
+  `:link`: also BytecodeVerifier.ae's checks before its type checking (this and the parameters within max_locals, the
+  instruction scan, the exception table's range and its offsets on instruction starts, the StackMapTable's frames decoded):
+  VerifyErrors, the JVMS's class (JVS13 (a), queue 660's C1 and C2, the ruling on its range: 4.10.1.5, 4.10.2.2, 5.4.1; none
+  is among 4.8's format checks), with HotSpot's texts, where HotSpot's parser and verifier throw ClassFormatErrors. Type
+  checking itself (JVMS 4.10) is the loader's, eval's (JV4).
 - **The checks are data.** `table`: 83 checks, each its id, error, level, JVMS clause, text, the text's source and the loader's
   method; the text HotSpot's (the loader's where it is HotSpot's, else classFileParser.cpp's with the loader's beside it,
   `:loader-text`). `texts` finds every text's literal parts in its source: the loader's in `arbace/lang/`, HotSpot's in jdk26u's
@@ -378,8 +380,12 @@ A third reading of the same forms (doc/classes/CLASSFILE-CROP-SURVEY.md, "As bui
 
 The mutants (`arbace.repr.jvm.mutants`): a class of mutants is one change made through the `:full` forms (or the bytes where the
 forms cannot say it: a count, a tag, truncation) to each corpus file it applies to, with the verdict the JVMS states and the
-checks that state it: `{:class :jvms :verdict :checks :make}`; `(mutants bases)` is `[[CLASS/BASE bytes CLASS] ...]`. Judged by
-`bin/repr-jvm checks` (test/jvm/checks.ae): a mutant passes when its verdict is the stated one and, for an error, its check one
-the class names; bin/bytecode-check's 900 are judged by HotSpot's recorded verdicts (`test/bytecode/expected.edn`) at `:link`.
+checks that state it: `{:class :jvms :verdict :checks :make}`, and `:hotspot {:verdict :why}` where HotSpot's verdict is not
+the JVMS's (the exception table's range, `handler-empty` and `handler-past-end`: a VerifyError, HotSpot's parser's
+ClassFormatError); `(mutants bases)` is `[[CLASS/BASE bytes CLASS] ...]`; `(level k)` the level a class is checked at, `:link`
+for a VerifyError, else `:load`. Judged by `bin/repr-jvm checks` (test/jvm/checks.ae): a mutant passes when its verdict is the
+stated one and, for an error, its check one the class names; bin/bytecode-check's 900 are judged at `:link` by the verdicts the
+JVMS states (JVS13 (a), `test/jvm/bytecode-jvms-verdicts.edn`), HotSpot's recorded ones (`test/bytecode/expected.edn`) the
+oracle tier's. The oracle tier's comparison lists a class's `:hotspot` differences and fails on any other.
 Records: `test/jvm/checks-results.edn` (per class), `test/jvm/checks-corpora.edn` (per corpus), classes
 `test/jvm/divergences-checks.edn`; the oracle tier's `test/jvm/checks-oracle.edn` (`bin/repr-jvm checks-oracle`, by hand).

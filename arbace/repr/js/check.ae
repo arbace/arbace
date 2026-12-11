@@ -1,0 +1,258 @@
+(ns arbace.repr.js.check
+  "repr/js's round trip over the corpora and its judgment (doc/js/SPEC.md §8; JS1): test262 at its pin (every test in the goals
+  its metadata gives, its harness and fixtures), QuickJS's tests and examples, Arbace's own JavaScript. bin/repr-js check runs
+  the passes, jsi's dumps between them:
+
+    plan    the cases: a file and a goal each, with what is expected of it (test262's front matter: a test negative in phase
+            parse must be rejected with its error constructor; every other one must read and round trip; a fixture or a file of
+            QuickJS's in either goal, the first preferred), and the tests out of the language's pin's scope classed apart
+            (test/js/features.edn, JSS7 (a)); two negative controls among them
+    a       each dump read: a rejection noted, else the weave, the :full print against the original byte for byte, the .ae text
+            read back to the same forms with their metadata, and the :lines print written for jsi
+    b       each :lines print's dump read again: its forms equal to the original's (the positions aside)
+    judge   every case against its expectation, the known divergences (test/js/read-known.edn) and the controls (each must
+            fail); the summary, and with --record test/js/read-results.edn; a difference from the record fails
+
+  Judged by test262's metadata and the round trip alone: no JavaScript engine and no other tool at check time."
+  (:require [arbace.repr.js :as js]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- lines-of [path] (remove #(or (= "" %) (.startsWith ^String % "#")) (str/split-lines (js/slurp-text path))))
+(defn- tsv [^String l] (vec (.split l "\t" -1)))
+(defn- row ^String [& xs] (str (apply str (interpose "\t" xs)) "\n"))
+
+(defn- sha256 ^String [^String s]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")
+        bs (.digest md (.getBytes s java.nio.charset.StandardCharsets/UTF_8))]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) bs))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; test262's front matter, for a file the lister could not read (one with CR line ends: the lister reads LF lines)
+
+(defn front-matter
+  "the flags, negative phase and type, and features of a test262 file's /*--- ... ---*/ block, whatever its line ends"
+  [^String text]
+  (let [i (.indexOf text "/*---") j (.indexOf text "---*/")]
+    (when (and (>= i 0) (> j i))
+      (let [ls (vec (.split (subs text (+ i 5) j) "\r\n|\r|\n"))
+            item (fn [k] (some (fn [^String l] (let [l (.trim l)] (when (.startsWith l (str k ":")) (.trim (subs l (inc (count k))))))) ls))
+            listed (fn [k] (when-let [v (item k)]
+                             (when (.startsWith ^String v "[")
+                               (vec (remove #(= "" %) (map #(.trim ^String %) (.split (subs v 1 (max 1 (dec (count v)))) ",")))))))
+            neg (some #(when (= "negative:" (.trim ^String (ls %))) %) (range (count ls)))]
+        {:flags (set (listed "flags"))
+         :features (set (listed "features"))
+         :phase (when neg (item "phase"))
+         :type (when neg (item "type"))}))))
+
+(defn- goals-of-flags [flags]
+  (cond (flags "module") ["module"]
+        (flags "raw") ["script"]
+        (flags "onlyStrict") ["strict"]
+        (flags "noStrict") ["script"]
+        :else ["script" "strict"]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; plan
+
+(defn- features-scope [path]
+  (let [m (read-string (js/slurp-text path))]
+    (set (keys (:out-of-scope m)))))
+
+(defn plan
+  "WORK/cases.tsv: ID CORPUS PATH GOAL FILE EXPECT GROUP (EXPECT ok, a constructor, either (GROUP's first goal that reads),
+  or control-mutated); WORK/classed.tsv: CORPUS PATH CLASS REASON. Each SPEC is CORPUS=ROOT=LIST."
+  [work features & specs]
+  (let [oos (features-scope features)
+        cases (java.util.ArrayList.)
+        classed (StringBuilder.)
+        add (fn [corpus path goal file expect group] (.add cases [corpus path goal file expect group]))]
+    (doseq [^String spec specs]
+      (let [[corpus root lst] (vec (.split spec "=" 3))]
+        (doseq [l (lines-of lst)]
+          (let [[path kind ^String goals phase ntype _ ^String feats] (tsv l)
+                file (str root "/" path)]
+            (case corpus
+              "test262"
+              (case kind
+                "harness" (add corpus path "script" file "ok" "")
+                "fixture" (do (add corpus path "module" file "either" path) (add corpus path "script" file "either" path))
+                (let [fm (when (= goals "?") (front-matter (js/slurp-text file)))
+                      fs (if fm (:features fm) (set (remove #{"" "-"} (str/split (str feats) #","))))
+                      gs (if fm
+                           (goals-of-flags (:flags fm))
+                           (mapv #(case % ("sloppy" "raw") "script" %) (.split goals ",")))
+                      [ph ty] (if fm [(:phase fm) (:type fm)] [phase ntype])
+                      out (filter oos fs)]
+                  (if (seq out)
+                    (.append classed (row corpus path "out-of-scope" (apply str (interpose "," (sort out)))))
+                    (doseq [g gs] (add corpus path g file (if (= ph "parse") ty "ok") "")))))
+              "files" (add corpus path kind path "ok" "")
+              (do (add corpus path "script" file "either" path) (add corpus path "module" file "either" path)))))))
+    ;; the negative controls: a file's :full print compared with a mutated copy of the original; a file that reads,
+    ;; presented as a negative test
+    (let [[c p g f] (or (first (filter #(= "ok" (nth % 4)) cases))
+                        (let [f (str work "/control.js")]
+                          (js/spit-text f "// a file of the check's own, when no case is expected to read\nvar a = [1, 2];\n")
+                          ["control" "control.js" "script" f]))]
+      (add "control" (str "mutated:" p) g f "control-mutated" "")
+      (add "control" (str "negative:" p) g f "SyntaxError" ""))
+    (js/spit-text (str work "/cases.tsv")
+                  (apply str (map-indexed (fn [i [c p g f e gr]] (row i c p g f e gr)) cases)))
+    (js/spit-text (str work "/classed.tsv") (str classed))
+    (println (str "repr-js check: " (count cases) " cases planned"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the passes
+
+(defn- mutate
+  "the text with its first ASCII letter after the first fifth changed to another"
+  ^String [^String s]
+  (let [n (.length s)
+        i (or (first (filter #(Character/isLetter (.charAt s (int %))) (range (quot n 5) n))) 0)
+        c (.charAt s (int i))]
+    (str (subs s 0 i) (if (= c \x) \y \x) (subs s (min n (inc i))))))
+
+(defn pass-a
+  "SHARD's cases (lines of cases.tsv): WORK/a/SHARD.tsv, ID STATUS DETAIL DIGEST; STATUS rejected (DETAIL the constructor
+  and the message), weave, full, ae, crash (each a failure of that check) or printed (the :lines print in WORK/lines/ID.js,
+  DIGEST the canonical text's)"
+  [shard work]
+  (let [sb (StringBuilder.)]
+    (doseq [l (lines-of shard)]
+      (let [[id _ _ _ file expect] (tsv l)
+            r (try
+                (let [f (js/read-dump (js/slurp-text (str work "/dump/" id ".dump")))]
+                  (if (js/error? f)
+                    ["rejected" (str (second f) ": " (nth f 2)) ""]
+                    (let [text (js/slurp-text file)
+                          text (if (= expect "control-mutated") (mutate text) text)]
+                      (if-let [[why detail] (js/round-trip-checks f text)]
+                        [why detail ""]
+                        (do (js/spit-text (str work "/lines/" id ".js") (js/lines-text f))
+                            ["printed" "" (sha256 (js/canonical f))])))))
+                (catch Throwable e ["crash" (str (.getName (class e)) ": " (.getMessage e)) ""]))]
+        (.append sb (row id (r 0) (.replace ^String (r 1) "\n" " ") (r 2)))))
+    (js/spit-text (str work "/a/" (.getName (java.io.File. ^String shard)) ".tsv") (str sb))))
+
+(defn pass-b
+  "A's results of SHARD: WORK/b/SHARD.tsv, ID STATUS DETAIL; STATUS pass, or reread (the :lines print rejected) or lines (it
+  reads to other forms)"
+  [shard work]
+  (let [sb (StringBuilder.)
+        nm (.getName (java.io.File. ^String shard))]
+    (doseq [l (lines-of (str work "/a/" nm ".tsv"))]
+      (let [[id status _ digest] (tsv l)]
+        (when (= status "printed")
+          (let [r (try
+                    (let [f (js/read-dump (js/slurp-text (str work "/relines/" id ".dump")))]
+                      (cond (js/error? f) ["reread" (str (second f) ": " (nth f 2))]
+                            (not= digest (sha256 (js/canonical f))) ["lines" "the :lines print reads to other forms"]
+                            :else ["pass" ""]))
+                    (catch Throwable e ["crash" (str (.getName (class e)) ": " (.getMessage e))]))]
+            (.append sb (row id (r 0) (r 1)))))))
+    (js/spit-text (str work "/b/" nm ".tsv") (str sb))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; judge
+
+(defn- read-results [dir]
+  (into {} (for [^java.io.File f (sort-by #(.getName ^java.io.File %) (.listFiles (java.io.File. ^String dir)))
+                 :when (.endsWith (.getName f) ".tsv")
+                 l (lines-of (.getPath f))]
+             (let [[id & r] (tsv l)] [id (vec r)]))))
+
+(defn- outcome
+  "a case's outcome: [:read] (read and round tripped), [:rejected CTOR MSG], or [:fail CHECK DETAIL]"
+  [a b]
+  (let [[status detail] a]
+    (case status
+      "rejected" (let [[c m] (.split ^String detail ": " 2)] [:rejected c m])
+      "printed" (let [[s d] b] (if (= s "pass") [:read] [:fail (or s "missing") d]))
+      nil [:fail "missing" ""]
+      [:fail status detail])))
+
+(defn judge
+  "every case against its expectation: WORK/results.tsv (CORPUS PATH GOAL VERDICT DETAIL) and WORK/summary.edn; RECORD (a
+  path, or -) written when record is \"record\", else held to it; exit status 0 when every case passes or is known and the
+  controls fail"
+  [work known-path record-path record]
+  (let [cases (map tsv (lines-of (str work "/cases.tsv")))
+        a (read-results (str work "/a"))
+        b (read-results (str work "/b"))
+        known (if (.exists (java.io.File. ^String known-path)) (:known (read-string (js/slurp-text known-path))) {})
+        outs (into {} (for [[id c p g _ e gr] cases] [id (outcome (a id) (b id))]))
+        verdict (fn [[id c p g _ e gr]]
+                  (let [[k x y] (outs id)]
+                    (case e
+                      "ok" (if (= k :read) :pass :fail)
+                      "control-mutated" (if (= k :read) :control-passed :control-held)
+                      "either" :either
+                      (if (= k :rejected)
+                        (if (= x e) (if (= c "control") :control-passed :pass) :fail)
+                        (if (= c "control") :control-held :fail)))))
+        ;; either: the group passes when its first goal that is not rejected reads and round trips
+        groups (group-by #(nth % 6) (filter #(= "either" (nth % 5)) cases))
+        either-verdicts (into {} (for [[gr cs] groups]
+                                   (let [pick (first (remove #(= :rejected (first (outs (first %)))) cs))]
+                                     [gr (cond (nil? pick) :rejected-all
+                                               (= :read (first (outs (first pick)))) [:pass (nth pick 3)]
+                                               :else [:fail (nth pick 3)])])))
+        rows (for [cs cases :let [[id c p g _ e gr] cs v (verdict cs)]
+                   :when (not= v :either)]
+               [c p g (name v) (let [[k x y] (outs id)] (str (name k) (when x (str " " x)) (when y (str ": " y))))])
+        erows (for [[gr v] (sort-by key either-verdicts)
+                    :let [[id c p] (first (groups gr))]]
+                [c p (if (vector? v) (second v) "-") (name (if (vector? v) (first v) v))
+                 (if (vector? v) (let [[k x y] (outs (first (first (filter #(= (nth % 3) (second v)) (groups gr)))))]
+                                   (str (name k) (when x (str " " x)) (when y (str ": " y))))
+                     "rejected in every goal")])
+        all (concat rows erows)
+        known? (fn [[c p g v]] (contains? known (str c ":" p)))
+        bad (remove #(or (#{"pass" "control-held"} (nth % 3)) (known? %)) all)
+        known-hit (filter #(and (not (#{"pass" "control-held"} (nth % 3))) (known? %)) all)
+        known-stale (remove (set (map #(str (first %) ":" (second %)) known-hit)) (keys known))
+        controls (filter #(= "control" (first %)) all)
+        classed (map tsv (lines-of (str work "/classed.tsv")))
+        count-by (fn [xs f] (into (sorted-map) (frequencies (map f xs))))
+        summary {:cases (count all)
+                 :by-corpus (into (sorted-map) (for [[c xs] (group-by first (remove #(= "control" (first %)) all))]
+                                                 [c (count-by xs #(str (nth % 3) "/" (first (.split ^String (nth % 4) " "))))]))
+                 :controls (count-by controls #(nth % 3))
+                 :known (count known-hit)
+                 :classed (count-by classed #(nth % 2))
+                 :failing (count bad)}]
+    (js/spit-text (str work "/results.tsv") (apply str (map #(apply row %) all)))
+    (js/spit-text (str work "/summary.edn") (with-out-str (prn summary)))
+    (doseq [r (take 40 bad)] (println (str "repr-js check: FAIL " (apply str (interpose " " r)))))
+    (when (> (count bad) 40) (println (str "repr-js check: ... and " (- (count bad) 40) " more (" work "/results.tsv)")))
+    (doseq [k known-stale] (println (str "repr-js check: known but passing or not run: " k)))
+    (println (str "repr-js check: " (pr-str summary)))
+    (let [rec {:by-corpus (:by-corpus summary) :classed (:classed summary) :known (:known summary)}
+          ok (and (empty? bad) (every? #(= "control-held" (nth % 3)) controls) (= 2 (count controls)))]
+      (cond (= record "record")
+            (if ok
+              (do (js/spit-text record-path (str ";; bin/repr-js check --record (doc/js/SPEC.md §8): the round trip's counts by corpus and verdict\n"
+                                                 (with-out-str (prn rec))))
+                  (println (str "repr-js check: recorded " record-path)))
+              (println "repr-js check: not recorded: the check fails"))
+            (and ok (not= record-path "-") (.exists (java.io.File. ^String record-path)))
+            (let [want (read-string (js/slurp-text record-path))
+                  run (set (keys (:by-corpus rec)))
+                  ;; a run of some corpora is held to their counts alone
+                  want (if (= run (set (keys (:by-corpus want)))) want
+                           (assoc rec :by-corpus (select-keys (:by-corpus want) run)))]
+              (when (not= want rec)
+                (println (str "repr-js check: the counts differ from " record-path ": " (pr-str want)))
+                (System/exit 1))))
+      (System/exit (if ok 0 1)))))
+
+(defn -main [verb & args]
+  (case verb
+    "plan" (apply plan args)
+    "a" (apply pass-a args)
+    "b" (apply pass-b args)
+    "judge" (apply judge args)
+    (do (println (str "arbace.repr.js.check: unknown verb " verb)) (System/exit 2))))

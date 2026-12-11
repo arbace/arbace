@@ -111,7 +111,7 @@ go-whim-test: ## bin/go-whim's fake-repository test: refusals at a wrong commit,
 java-project-fetch: ## the pinned Maven artifacts of Arbace's own Java fixtures (JUnit, hamcrest-core) into the main checkout's .tmp/maven, checked by size and SHA-256 (bin/java-project fetch; FROM=DIR copies from a local repository)
 	bin/java-project fetch $(if $(FROM),--from $(FROM),)
 
-bytecode-check: ## classes defined from class-file bytes: test/bytecode's programs run, its verifier cases and 900 mutants judged by arbace.lang.Bytecode against the JDK's results, with the negative control (bin/bytecode-check [EXE]; seconds; doc/classes/BYTECODE-SURVEY.md)
+bytecode-check: ## classes defined from class-file bytes: test/bytecode's programs run, its verifier cases and 900 mutants judged by arbace.lang.Bytecode, the programs against the JDK's results, the mutants against the JVMS's stated verdicts (test/jvm/bytecode-jvms-verdicts.edn; HotSpot's beside), with the negative control (bin/bytecode-check [EXE]; seconds; doc/classes/BYTECODE-SURVEY.md)
 	bin/bytecode-check $(EXE)
 
 bytecode-record: ## rewrites test/bytecode/expected.edn: the programs on jdk26u's java and HotSpot's verdicts of the mutants (bin/bytecode-check --record-jdk [EXE])
@@ -142,7 +142,7 @@ repr-jvm-symbolic: ## the symbolic layer (JV2): every class file read into symbo
 repr-jvm-classfile-check: ## repr/jvm's read against java.lang.classfile's model on the tools' host, an N-version check over every corpus, against test/jvm/classfile-results.edn, with its controls (bin/repr-jvm classfile-check)
 	bin/repr-jvm classfile-check $(if $(JOBS),--jobs $(JOBS),)
 
-repr-jvm-checks: ## the JVM .class format checks (JVMS 4.8, HotSpot's texts): the JVMS-stated mutants by their stated verdicts, bytecode-check's 900 by HotSpot's record, the controls, against test/jvm/checks-results.edn (bin/repr-jvm checks; about a minute)
+repr-jvm-checks: ## the JVM .class format checks (JVMS 4.8, HotSpot's texts): the JVMS-stated mutants by their stated verdicts, bytecode-check's 900 by the JVMS's stated verdicts (JVS13 (a)), the controls, against test/jvm/checks-results.edn (bin/repr-jvm checks; about a minute)
 	bin/repr-jvm checks
 
 repr-jvm-checks-corpora: ## every class file of the JVM .class corpora on this host through the format checks, each well-formed, against test/jvm/checks-corpora.edn (bin/repr-jvm checks --corpora)
@@ -1785,3 +1785,20 @@ mlir-import-intrinsics: ## ML9's import: the intrinsic table mlir/llvm-import-in
 .PHONY: mlir-runner-check
 mlir-runner-check: ## ML9: test/mlir-runner's programs (but eval's async five), a module in the llvm dialect on Arbace's mlir-runner (Q's translation, llvmi's lowering, ci with the runner utilities), any other on mliri, judged by their own CHECK lines against test/mlir/runner-results.edn, the classes and the controls (bin/repr-mlir runner check [--record]; RECORD=1)
 	bin/repr-mlir runner check $(if $(RECORD),--record)
+
+## JavaScript's corpora (JS0, doc/js/JS-SURVEY.md §8; bin/repr-js corpus)
+.PHONY: js-corpus-fetch js-corpus-check js-corpus-list js-corpus-test
+js-corpus-fetch: ## test262, TypeScript's cases and typescript-go fetched by their pins into the main checkout's .tmp/js-corpora, checked and stamped; ID=NAME one (needs the network; bin/repr-js corpus fetch)
+	bin/repr-js corpus fetch $(ID)
+js-corpus-check: ## the three fetched trees' commit and tree ids, QuickJS's module and Arbace's own files verified against their pins (bin/repr-js corpus check); ID=NAME one
+	bin/repr-js corpus check $(ID)
+js-corpus-list: ## the corpora's files as TSVs in .tmp/repr-js/lists with counts (test262's with each test's goals, negative, async, features, flags), ID=NAME one (bin/repr-js corpus list)
+	bin/repr-js corpus list $(ID)
+js-corpus-test: ## the fetch and check on a fabricated repository, the front matter's reader on fabricated files, and their negative controls; no network (bin/repr-js corpus test)
+	bin/repr-js corpus test
+
+.PHONY: js-build js-check
+js-build: ## jsi, the JavaScript front end's driver, built from its Go forms by TamaGo's go alone into .tmp/repr-js/jsi (bin/repr-js build)
+	bin/repr-js build
+js-check: ## the read level and round trip over test262, QuickJS and Arbace's own JavaScript, judged by test262's metadata and the round trip, against test/js/read-results.edn; CORPUS=NAME one (bin/repr-js check)
+	bin/repr-js check $(CORPUS)

@@ -7,10 +7,14 @@
 ;;                                                      recorded string (test/bytecode/expected.edn, the program's stated output)
 ;;   EXE test/jvm/eval_cases.ae bytecode-verifier       the 7 verifier cases of jdk26u's verifier tests: their stated verdicts
 ;;   EXE test/jvm/eval_cases.ae bytecode-mutants        the 900 mutants (one byte of a method's code, its max_stack or
-;;                                                      max_locals) linked, each verdict against HotSpot's recorded one (0.5)
+;;                                                      max_locals) linked, each verdict against the one the JVMS states
+;;                                                      (JVS13 (a): the reviewed record test/jvm/bytecode-jvms-verdicts.edn,
+;;                                                      weight 1); the reason "seen X, stated Y (CLASS)", CLASS the review's
+;;                                                      (HotSpot's recorded verdicts the oracle tier's: bin/repr-jvm jvms oracle)
 ;;   EXE test/jvm/eval_cases.ae format DIR              the JVMS-stated mutants DIR/manifest.tsv lists (test/jvm/eval_format.ae),
 ;;                                                      each defined under its base's name by a loader of its own over
-;;                                                      DIR/classpath (the bases by their class names): the verdict the JVMS states, its error's class;
+;;                                                      DIR/classpath (the bases by their class names), and linked where the
+;;                                                      JVMS states a VerifyError: the verdict the JVMS states, its error's class;
 ;;                                                      a pass's reason "stated VERDICT", and "; message: ..." when its
 ;;                                                      message is not HotSpot's
 ;;
@@ -44,9 +48,18 @@
       "UnsupportedClassVersionError?"
       n)))
 
+(defn- link
+  "Class c linked by the executable's loader (arbace.lang.Bytecode's link: its verification, 5.4.1), not initialized."
+  [c]
+  (arbace.lang.Reflector/invokeStaticMethod "arbace.lang.Bytecode" "link"
+                                            (object-array [(arbace.lang.Reflector/invokeStaticMethod "arbace.lang.Bytecode" "ofClass" (object-array [c]))])))
+
 (defn- format-case [dir [nm asked stated _checks _cv cmsg]]
   (let [l (run/loader [(str dir "/classpath")])
-        [verdict msg] (try (.define l asked (read-bytes (str dir "/" nm ".class"))) ["ok" ""]
+        ;; a VerifyError the JVMS states is the verifier's, at linking (arbace.repr.jvm.mutants/level): defined, then linked
+        [verdict msg] (try (let [c (.define l asked (read-bytes (str dir "/" nm ".class")))]
+                             (when (= stated "VerifyError") (link c))
+                             ["ok" ""])
                            (catch Throwable e [(error-name e) (str (.getMessage e))]))]
     (cond
       (= verdict stated) (row (str "format/" nm) "format" "pass"
@@ -74,14 +87,15 @@
                (if (= got want) "" (str "got " got ", stated " want)))))
     "bytecode-mutants"
     (do (load-bytecode-check)
-        (let [expected (read-string (slurp "test/bytecode/expected.edn"))]
+        (let [stated (into {} (for [[id v cl] (:mutants (read-string (slurp "test/jvm/bytecode-jvms-verdicts.edn")))] [id [v cl]]))]
           (doseq [{:keys [id base deps n seed]} (bc 'mutant-sets)
-                  :let [ds (mapv (bc 'class-file) deps)
-                        want (get-in expected [:mutants id])]
+                  :let [ds (mapv (bc 'class-file) deps)]
                   [i m] (map-indexed vector ((bc 'mutants) ((bc 'class-file) base) n seed))
-                  :let [got ((bc 'verdict) ds m) w (nth want i)]]
-            (row (format "bytecode/mutant/%s/m%04d" id i) "bytecode" (if (= got w) "pass" "differ")
-                 (str "seen " got ", HotSpot's " w)))))
+                  :let [mid (format "%s/m%04d" id i)
+                        [w cl] (or (get stated mid) (throw (ex-info (str "no stated verdict for " mid " in test/jvm/bytecode-jvms-verdicts.edn") {})))
+                        got ((bc 'verdict) ds m)]]
+            (row (str "bytecode/mutant/" mid) "bytecode" (if (= got w) "pass" "differ")
+                 (str "seen " got ", stated " w " (" (name cl) ")")))))
     (do (println "usage: EXE test/jvm/eval_cases.ae bytecode-program ID | bytecode-verifier | bytecode-mutants | format DIR")
-        (System/exit 2))))
+        (System/exit 2)))
   (System/exit 0))

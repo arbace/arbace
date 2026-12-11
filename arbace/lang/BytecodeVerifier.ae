@@ -83,6 +83,12 @@
           (recur (unchecked-inc-int i))))))
 
   (method ^:public ^:static verifyMethod ^void [^BytecodeClass bc ^BytecodeMember m]
+    ;; this and the parameters fit in max_locals (4.10.1.5 methodInitialStackFrame; 4.10.2.2's first frame before version
+    ;; 50): a VerifyError at linking, before either verifier and with no failover, inference's first frame refusing it too
+    ;; (JVS13 (a): HotSpot's parser throws a ClassFormatError at loading, beyond the JVMS; its text kept, the class named by
+    ;; this_class, the name asked for once defined)
+    (when (> (unchecked-add-int (BytecodeFile/methodDescSlots (.-desc m)) (if (.isStatic m) 0 1)) (.-maxLocals m))
+      (throw (Bytecode/error 4 (java-str "Arguments can't fit into locals in class file " (.-thisName (.-cf bc))))))
     (let [major (.-major (.-cf bc))]
       (if (>= major 50)
           (try
@@ -222,13 +228,18 @@
         (loop [^int i 0]
           (when (< i (alength hs))
             (let [s (aget hs i) e (aget hs (unchecked-inc-int i)) h (aget hs (unchecked-add-int i 2))]
-              ;; HotSpot's ClassFormatErrors (its verifier's classfile_parse_error)
+              ;; VerifyErrors (4.10.1.5 handlersAreLegal, 4.10.2.2: not 4.8's format checks, 5.3.5; queue 660's C2): HotSpot's
+              ;; verifier's ClassFormatErrors (classfile_parse_error), their texts kept; first the range (start_pc before
+              ;; end_pc, end_pc at most code_length, handler_pc within the code; 4.7.3), HotSpot's parser's ClassFormatError
+              ;; (the coordinator's ruling on queue 660's C2, 2026-12-10)
+              (when (or (>= s n) (> e n) (>= s e) (>= h n))
+                (throw (Bytecode/error 4 (java-str "Illegal exception table range in class file " (.-thisName cf)))))
               (when (not (aget starts s))
-                (throw (Bytecode/error 0 (java-str "Illegal exception table start_pc " s " in method '" (.mname this) "'"))))
+                (throw (Bytecode/error 4 (java-str "Illegal exception table start_pc " s " in method '" (.mname this) "'"))))
               (when (and (< e n) (not (aget starts e)))
-                (throw (Bytecode/error 0 (java-str "Illegal exception table end_pc " e " in method '" (.mname this) "'"))))
+                (throw (Bytecode/error 4 (java-str "Illegal exception table end_pc " e " in method '" (.mname this) "'"))))
               (when (not (aget starts h))
-                (throw (Bytecode/error 0 (java-str "Illegal exception table handler_pc " h " in method '" (.mname this) "'"))))
+                (throw (Bytecode/error 4 (java-str "Illegal exception table handler_pc " h " in method '" (.mname this) "'"))))
               (let [ct (aget hs (unchecked-add-int i 3))]
                 (when (not (== ct 0))
                   (when (not (.assignable this (java-str "L" (.className cf ct) ";") "Ljava/lang/Throwable;"))
@@ -241,7 +252,7 @@
     t)
 
   ;; ---------------------------------------------------------------------------------------------
-  ;; the initial frame (4.10.1.6 methodInitialStackFrame)
+  ;; the initial frame (4.10.1.5 methodInitialStackFrame)
 
   (method ^:private initial ^BytecodeVFrame [this]
     (let [f (BytecodeVFrame. maxLocals)
@@ -273,7 +284,8 @@
         7 (let [n (.className cf (bit-and-int (.getShort b) 0xFFFF))]
             (if (== (.charAt n 0) \[) n (java-str "L" n ";")))
         8 (java-str "u" (bit-and-int (.getShort b) 0xFFFF))
-        (throw (Bytecode/error 0 (java-str "StackMapTable format error: bad verification type tag " tag " in method '"
+        ;; a VerifyError (4.7.4, 4.10.1: the stack map is type checking's; queue 660's C1), HotSpot's class_format_error's text kept
+        (throw (Bytecode/error 4 (java-str "StackMapTable format error: bad verification type tag " tag " in method '"
                                            (Bytecode/bin2 (.-desc mm) (.-name mm) (.replace (.-thisName cf) \/ \.)) "'"))))))
 
   ;; the locals of a frame from its listed types (a long or double taking two slots)
@@ -283,8 +295,9 @@
       (loop [^int j 0]
         (when (< j (.size ts))
           (let [t (cast String (.get ts j))]
+            ;; a VerifyError (4.7.4, 4.10.1; JVS13 (a): HotSpot's class_format_error, its text kept)
             (when (> (unchecked-add-int i (BytecodeVerifier/size t)) maxLocals)
-              (throw (Bytecode/error 0 (java-str "StackMapTable format error: bad type array size in method '"
+              (throw (Bytecode/error 4 (java-str "StackMapTable format error: bad type array size in method '"
                                                  (Bytecode/bin2 (.-desc mm) (.-name mm) (.replace (.-thisName cf) \/ \.)) "'"))))
             (aset (.-locals f) i t)
             (set! i (unchecked-add-int i (BytecodeVerifier/size t))))
@@ -319,7 +332,8 @@
                     delta (cond
                             (< ft 64) ft
                             (< ft 128) (unchecked-subtract-int ft 64)
-                            (< ft 247) (throw (Bytecode/error 0 (java-str "StackMapTable format error: reserved frame type " ft " in method '"
+                            ;; a VerifyError, as vtype's (queue 660's C1)
+                            (< ft 247) (throw (Bytecode/error 4 (java-str "StackMapTable format error: reserved frame type " ft " in method '"
                                                                           (Bytecode/bin2 (.-desc mm) (.-name mm) (.replace (.-thisName cf) \/ \.)) "'")))
                             :else (bit-and-int (.getShort b) 0xFFFF))
                     pc (unchecked-add-int off (unchecked-inc-int delta))]
@@ -352,8 +366,9 @@
                     (recur (unchecked-inc-int q))))
                 (when (or (>= pc (alength code)) (not (aget starts pc)))
                   (throw (.fail this pc "StackMapTable error: bad offset")))
+                ;; a VerifyError, as setLocals' (JVS13 (a))
                 (when (> (.stackSize f) maxStack)
-                  (throw (Bytecode/error 0 (java-str "StackMapTable format error: bad type array size in method '" (.mname this) "'"))))
+                  (throw (Bytecode/error 4 (java-str "StackMapTable format error: bad type array size in method '" (.mname this) "'"))))
                 (aset frames pc f)
                 (set! prev f)
                 (set! off pc))
@@ -666,8 +681,7 @@
           (do (.branch this pc (unchecked-add-int pc (if (== op 167) (.s2 this (unchecked-inc-int pc)) (.s4 this (unchecked-inc-int pc)))) f) nil)
         (168 201) (do (.jsr this pc op f) nil)
         169 (do (.ret this pc (.u1 this (unchecked-inc-int pc)) f) nil)
-        170 (let [_ (.padding this pc)
-                  b (bit-and-int (unchecked-add-int pc 4) (bit-not-int 3))
+        170 (let [b (bit-and-int (unchecked-add-int pc 4) (bit-not-int 3))
                   lo (.s4 this (unchecked-add-int b 4))
                   hi (.s4 this (unchecked-add-int b 8))]
               (.popAs this f pc "I")
@@ -677,8 +691,7 @@
                   (.branch this pc (unchecked-add-int pc (.s4 this (unchecked-add-int (unchecked-add-int b 12) (unchecked-multiply-int 4 i)))) f)
                   (recur (unchecked-inc-int i))))
               nil)
-        171 (let [_ (.padding this pc)
-                  b (bit-and-int (unchecked-add-int pc 4) (bit-not-int 3))
+        171 (let [b (bit-and-int (unchecked-add-int pc 4) (bit-not-int 3))
                   n (.s4 this (unchecked-add-int b 4))]
               (.popAs this f pc "I")
               (.branch this pc (unchecked-add-int pc (.s4 this b)) f)
@@ -744,13 +757,8 @@
               f)
         (throw (.fail this pc (java-str "Bad instruction: " (Integer/toHexString op)))))))
 
-  ;; the switches' padding: zero in class files before version 51 (HotSpot's NONZERO_PADDING_BYTES_IN_SWITCH)
-  (method ^:private padding ^void [this ^int pc]
-    (when (< (.-major cf) 51)
-      (loop [^int i (unchecked-inc-int pc)]
-        (when (< i (bit-and-int (unchecked-add-int pc 4) (bit-not-int 3)))
-          (when (not (== 0 (.u1 this i))) (throw (.fail this pc "Non zero padding bytes in switch")))
-          (recur (unchecked-inc-int i))))))
+  ;; the switches' padding bytes are not checked: JVMS 6.5 (tableswitch, lookupswitch) gives them no value and no version
+  ;; condition (JVS13 (a): HotSpot's NONZERO_PADDING_BYTES_IN_SWITCH, zero before version 51, goes beyond the JVMS)
 
   ;; xload n (op 21-25)
   (method ^:private ^:static loadOp ^void [^BytecodeVerifier v ^BytecodeVFrame f ^int pc ^int op ^int n]

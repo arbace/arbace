@@ -57,7 +57,9 @@ does not see it); it is kept by its loader (J2G-SPEC V9 amended).
 `Bytecode$ClassFile` parses the bytes (JVMS 4.1-4.7): the constant pool (all 17 tags), access flags, this, super,
 interfaces, fields, methods, attributes, with the format checks of JVMS 4.8 that raise `ClassFormatError`
 (truncation, extra bytes, constant pool indices and tags, names, descriptors, flags' combinations, duplicate members,
-the attributes' lengths) and `UnsupportedClassVersionError` (major beyond 70, the platform's: Java 26). The attributes
+the attributes' lengths) and `UnsupportedClassVersionError` (major beyond 70, the platform's: Java 26); a Code whose
+max_locals cannot hold this and the parameters is not a format error (JVMS 4.7.3 and 4.8 state no such check): the
+verifier refuses it (§5; JVS13 (a), where HotSpot's parser throws a ClassFormatError, "Arguments can't fit into locals"). The attributes
 read: Code (max_stack, max_locals, code, exception table, StackMapTable, LineNumberTable), Exceptions, ConstantValue,
 InnerClasses, EnclosingMethod, Signature, SourceFile, BootstrapMethods, MethodParameters, RuntimeVisibleAnnotations,
 RuntimeVisibleParameterAnnotations, AnnotationDefault, Record, NestHost, NestMembers, PermittedSubclasses; the rest
@@ -95,8 +97,27 @@ the `CF$Frame`'s slots by local index. Every instruction of JVMS 6.5 (202 opcode
 - `invokedynamic` and dynamic constants by their bootstrap methods: `LambdaMetafactory.metafactory` and
   `altMetafactory` (a class made at run time implementing the interface, its method calling the implementation method,
   serializable ones too), `StringConcatFactory.makeConcatWithConstants` and `makeConcat`, `ObjectMethods.bootstrap`
-  (records), `SwitchBootstraps.typeSwitch` and `enumSwitch`, and `ConstantBootstraps`' constants; another bootstrap
-  method is `BootstrapMethodError` (no `MethodHandle` call machinery in the Go build: J2G-SPEC §12);
+  (records), `SwitchBootstraps.typeSwitch` and `enumSwitch`, and `ConstantBootstraps`' constants; since
+  jv-deferred-1210 (2026-12-10) any other bootstrap method, the class file's own too, as JVMS 5.4.3.6 and jdk26u's
+  `BootstrapMethodInvoker` invoke it: its handle resolved as its kind's instruction (`resolveMethod`), called with a
+  `Lookup` on the class (`jdk.internal.jrt.Invokers.lookup`), the name, the call site's `MethodType` (a dynamic constant's
+  `Class`) and the static arguments (`invokeWithArguments`' conversions, a variable arity bootstrap's trailing ones
+  collected, an array or a null among them too, as `invokeWithArguments`' `Object`-typed call collects them: review 659's
+  R2); an invokedynamic's value a `CallSite` of the site's type, its target invoked at each execution as by `invokeExact`
+  with the `CallSite`'s type (`jdk.internal.jrt.Invokers.invokeExactL`, JVMS 6.5: a variable arity target's trailing array
+  passed as it is; review 659's B1); the errors jdk26u's: an Error thrown as it is, the call's exception or a value that is
+  not a `CallSite` in a `BootstrapMethodError` "bootstrap method initialization exception" (`BootstrapMethodInvoker`), a
+  null or a `CallSite` of another type in "CallSite bootstrap method initialization exception" (`CallSite.makeSite`; review
+  659's R1); a failed linkage kept for its site, a `LinkageError` thrown again at every later execution, the first of two
+  threads linking at once giving every one its result (JVMS 5.4.3, HotSpot's `save_and_throw_indy_exc`; review 659's B2:
+  Arbace throws the kept error object itself, HotSpot a new error of its class and message, without the cause); a method
+  handle as a static argument, or a field's handle as the bootstrap, is still a `LinkageError` ("not in the Go build").
+  The order of resolution differs from HotSpot's (review 659's R3, recorded): Arbace resolves the call site's `MethodType`
+  (a dynamic constant's `Class`), then the static arguments, then the bootstrap's handle; HotSpot the handle, the name and
+  type, then the arguments (`bootstrapInfo.cpp:88-113`). So a bootstrap handle that fails to resolve, with a dynamic
+  constant among the static arguments, runs that constant's bootstrap where HotSpot never does, and an invokedynamic
+  descriptor naming a missing class fails in a `BootstrapMethodError` whose cause is the class's error, where HotSpot gives
+  `NoClassDefFoundError` itself (both kept for the site);
 - exceptions by the exception table (the first handler whose range holds the pc and whose class the exception is an
   instance of), `athrow`, exceptions of the world caught alike; `monitorenter`/`monitorexit` on the world's monitors
   (`Evaluator.monitorEnter`), a synchronized method's monitor held around its body;
@@ -116,6 +137,25 @@ reason text where a test reads it:
   rules, merging frames at join points (references to their first common superclass, interfaces as Object), with
   `jsr`/`ret` subroutines.
 Not ported from HotSpot (a reference only, no code copied): its error message formats beyond the reason's text.
+Where HotSpot goes beyond the JVMS, the verifier follows the JVMS (JVS13 (a), the user's ruling of 2026-12-10; the 39
+mutants of `test/jvm/bytecode-jvms-verdicts.edn`'s `:hotspot-differs`; branch `jvs13-loader-1210`), HotSpot's texts kept:
+- this and the parameters past max_locals: a `VerifyError` at each method's start, before either verifier and with no
+  failover (4.10.1.5's `methodInitialStackFrame`, 4.10.2.2's first frame), "Arguments can't fit into locals in class
+  file NAME" (HotSpot: its parser's ClassFormatError at loading);
+- a StackMapTable frame whose locals pass max_locals or whose stack passes max_stack, a verification type's bad tag or a
+  reserved frame type (128-246): a `VerifyError` (4.7.4, 4.10.1; 4.8 exempts only StackMapTable's length, its checks not
+  reaching a frame), "StackMapTable format error: bad type array size in method '...'", "... bad verification type tag
+  ...", "... reserved frame type ..." (HotSpot: ClassFormatErrors from its verifier; the tag and the frame type queue
+  660's C1);
+- an exception table's start_pc, end_pc or handler_pc not at an instruction: a `VerifyError` (4.10.1.5 handlersAreLegal,
+  4.10.2.2; not 4.8's), "Illegal exception table start_pc ..." (HotSpot: a ClassFormatError from its verifier; queue
+  660's C2); and before them its range (start_pc before end_pc, end_pc at most code_length, handler_pc within the code):
+  a `VerifyError` from `scan` too (4.7.3, 4.10.1.5 handlersAreLegal; not 4.8's, 5.3.5), "Illegal exception table range in
+  class file NAME" (HotSpot: its parser's ClassFormatError at loading; moved out of BytecodeFile.ae's parse by the ruling on
+  queue 660's C2, the own format corpus's `handler-empty` and `handler-past-end`, 10 cases, stated VerifyError since);
+- every failure the verifier throws is now a `VerifyError`, so a version 50 class fails over to inference on each of them
+  (4.10.1: "in all cases where verification by type checking fails"; queue 660's C3);
+- the switches' padding bytes are not checked (6.5 gives them no value; HotSpot refuses nonzero ones before version 51).
 
 ## 6. Stages
 
@@ -170,7 +210,8 @@ Not ported from HotSpot (a reference only, no code copied): its error message fo
   the JDK's results; the rows' verifier classes (VerifyStackForExceptionHandlers', VerifyProtectedConstructor's at
   versions 49 and 50, DefaultMethodRegressionTests' I and C); 900 mutants (one byte of a method's code or its
   max_stack or max_locals) of three class files, every verdict HotSpot's (`-Xverify:all`; the record
-  test/bytecode/expected.edn, `--record-jdk`), with a negative control. On the REPL (the Java forms interpreted,
+  test/bytecode/expected.edn, `--record-jdk`), with a negative control. (Since `jvs13-loader-1210` the mutants' verdicts are
+  the JVMS's, `test/jvm/bytecode-jvms-verdicts.edn`, HotSpot's beside: §5.) On the REPL (the Java forms interpreted,
   .tmp/dev's harness) before the build: every result the JDK's; GetSimpleNameTest's twelve classes' simple names
   jdk26u's.
 

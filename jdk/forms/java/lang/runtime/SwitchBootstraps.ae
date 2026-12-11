@@ -16,6 +16,8 @@
   (field ^:private ^:static ^:final ^MethodType MT_TYPE_SWITCH
     (MethodType/methodType Integer/TYPE Object (new Class/1 [Integer/TYPE])))
 
+  (field ^:private ^:static ^:final SENTINEL (Object.))
+
   (method ^:public ^:static typeSwitch ^CallSite [^MethodHandles$Lookup lookup
                                                   ^String invocationName ^MethodType invocationType
                                                   & ^Object/1 labels]
@@ -26,6 +28,7 @@
         (throw (IllegalArgumentException. (java-str "Illegal invocation type " invocationType))))
       (for-each [l labels] (SwitchBootstraps/verifyLabel l selectorType))
       (let [^:mutable target (SwitchBootstraps/generateTypeSwitch
+                               lookup
                                selectorType
                                ^Object/1 (.clone labels)
                                nil)]
@@ -35,8 +38,10 @@
   (method ^:private ^:static verifyLabel ^void [label ^{:tag (Class ?)} selectorType]
     (when (nil? label) (throw (IllegalArgumentException. "null label found")))
     (let [^{:tag (Class ?)} labelClass (.getClass label)]
-      (when (and (and (and (not (identical? labelClass Class)) (not (identical? labelClass String)))
-                      (not (identical? labelClass Integer)))
+      (when (and (and (and (and (not (identical? labelClass Class))
+                                (not (identical? labelClass String)))
+                           (not (identical? labelClass Integer)))
+                      (not (identical? labelClass Enum$EnumDesc)))
                  (or (or (and (and (and (not (identical? labelClass Float))
                                         (not (identical? labelClass Long)))
                                    (not (identical? labelClass Double)))
@@ -89,7 +94,7 @@
                                      ", expected label of type either String or Class"))))))))
       (let [^:mutable ^MethodHandle target nil]
         (if (and (> (alength labels) 0) constantsOnly)
-            (let [general (SwitchBootstraps/generateTypeSwitch enumClass labels enumClass)
+            (let [general (SwitchBootstraps/generateTypeSwitch lookup enumClass labels enumClass)
                   ls labels]
               (set! target
                     (Invokers/handle MT_TYPE_SWITCH
@@ -110,32 +115,52 @@
                                                                (recur (unchecked-inc-int i)))
                                                            nil))
                                                      (alength ls))))))))))
-            (set! target (SwitchBootstraps/generateTypeSwitch enumClass labels enumClass)))
+            (set! target (SwitchBootstraps/generateTypeSwitch lookup enumClass labels enumClass)))
         (set! target (.asType target invocationType))
         (ConstantCallSite. target))))
 
-  (method ^:private ^:static generateTypeSwitch ^MethodHandle [^{:tag (Class ?)} selectorType
+  (method ^:private ^:static generateTypeSwitch ^MethodHandle [^MethodHandles$Lookup lookup
+                                                               ^{:tag (Class ?)} selectorType
                                                                ^Object/1 labels
                                                                ^{:tag (Class ?)} enumClass]
-    (Invokers/handle MT_TYPE_SWITCH
-                     (lambda Invokers$Body [^Object/1 a]
-                       (let [sel (aget a 0)
-                             ^int restart (cast Integer (aget a 1))]
-                         (Objects/checkIndex restart (unchecked-add-int (alength labels) 1))
-                         (if (nil? sel)
-                             (Integer/valueOf -1)
-                             (do
-                               (loop [^int idx restart]
-                                 (if (< idx (alength labels))
-                                     (if (SwitchBootstraps/matches
-                                           selectorType
-                                           (aget labels idx)
-                                           sel
-                                           enumClass)
-                                         (return idx)
-                                         (recur (unchecked-inc-int idx)))
-                                     nil))
-                               (alength labels)))))))
+    (let [resolved (new Object/1 (alength labels))]
+      (Invokers/handle
+        MT_TYPE_SWITCH
+        (lambda Invokers$Body [^Object/1 a]
+          (let [sel (aget a 0)
+                ^int restart (cast Integer (aget a 1))]
+            (Objects/checkIndex restart (unchecked-add-int (alength labels) 1))
+            (if (nil? sel)
+                (Integer/valueOf -1)
+                (do
+                  (loop [^int idx restart]
+                    (if (< idx (alength labels))
+                        (if (if-instance [^{:tag (Enum$EnumDesc ?)} enumLabel (aget labels idx)]
+                              (SwitchBootstraps/enumMatches lookup resolved idx enumLabel sel)
+                              (SwitchBootstraps/matches
+                                selectorType
+                                (aget labels idx)
+                                sel
+                                enumClass))
+                            (return idx)
+                            (recur (unchecked-inc-int idx)))
+                        nil))
+                  (alength labels))))))))
+
+  (method ^:private ^:static enumMatches ^boolean [^MethodHandles$Lookup lookup ^Object/1 resolved
+                                                   ^int labelIndex ^{:tag (Enum$EnumDesc ?)} label
+                                                   value]
+    (let [^:mutable result (aget resolved labelIndex)]
+      (when (nil? result)
+        (try
+          (if-instance [^{:tag (Enum ?)} enumValue value]
+            (let [^{:tag (Class ?)} clazz (.resolveConstantDesc (.constantType label) lookup)]
+              (when-not (identical? (.getDeclaringClass enumValue) clazz) (return false))
+              (set! result (.resolveConstantDesc label lookup)))
+            (return false))
+          (catch [IllegalArgumentException ReflectiveOperationException] ex (set! result SENTINEL)))
+        (aset resolved labelIndex result))
+      (identical? result value)))
 
   (method ^:private ^:static matches ^boolean [^{:tag (Class ?)} selectorType caseLabel sel
                                                ^{:tag (Class ?)} enumClass]

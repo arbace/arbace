@@ -1,0 +1,108 @@
+# bin/repr-js roundtrip|check (doc/js/SPEC.md §8; JS1, queue 658): the round trip of files or of the corpora, judged by
+# arbace.repr.js.check on stage 0 with jsi's dumps between its passes. Sourced by bin/repr-js with its variables (root, main)
+# and the verb's arguments; corpora.bash and build.bash sourced first.
+#
+# The work (default .tmp/repr-js/check, or .tmp/repr-js/roundtrip) holds the cases, each pass's results, the summary and
+# results.tsv; the dumps and prints are removed at the end unless --keep. The cases are split into JOBS shards (default 4):
+# jsi's dumps, then the two passes, one stage-0 process a shard at a time each (each well under 3 GiB), then the judgment.
+
+check_usage() {
+  cat >&2 <<'USAGE'
+bin/repr-js check [CORPUS...] [--record] [--jobs N] [--keep] [--work DIR]
+                                the round trip over the corpora (default test262 quickjs arbace-own): every case read by jsi,
+                                its positions woven with its layer, printed :full byte for byte, written as .ae text and read
+                                back to the same forms, printed :lines and read again to the same forms; a negative test of
+                                test262 rejected with its constructor; the out-of-scope features classed (test/js/features.edn),
+                                the known divergences (test/js/read-known.edn) and two negative controls that must fail;
+                                against test/js/read-results.edn (--record: written, from a passing run)
+bin/repr-js roundtrip [--module|--strict] [--keep] FILE...
+                                the same round trip of the files (script goal by default), each must pass
+USAGE
+  exit 2
+}
+
+check_run() {
+  # check_run WORK JOBS KEEP RECORD SPEC...
+  local work=$1 jobs=$2 keep=$3 record=$4; shift 4
+  local exe i s t0
+  # each stage-0 process's heap held near this (Go's GOMEMLIMIT): JOBS of them run at once
+  export GOMEMLIMIT=${REPR_JS_GOMEMLIMIT:-1200MiB}
+  t0=$(date -u +%s)
+  jsi_build; exe=$(jsi_exe)
+  rm -rf "$work"; mkdir -p "$work/dump" "$work/lines" "$work/relines" "$work/a" "$work/b" "$work/shards"
+  (cd "$root" && arbace_tool -m arbace.repr.js.check plan "$work" "$root/test/js/features.edn" "$@")
+  # shards: round-robin over the cases (the files of a directory are alike in size)
+  awk -F'\t' -v n="$jobs" -v w="$work/shards" '{ print > (w "/s" (NR % n)) }' "$work/cases.tsv"
+  for s in "$work"/shards/s*; do
+    awk -F'\t' -v w="$work" '{ printf "%s\t%s\t%s/dump/%s.dump\n", $4, $5, w, $1 }' "$s" > "$s.dumps"
+  done
+  for s in "$work"/shards/s*[0-9]; do "$exe" dump --batch "$s.dumps" & done; wait
+  for s in "$work"/shards/s*[0-9]; do (cd "$root" && arbace_tool -m arbace.repr.js.check a "$s" "$work") & done; wait
+  for s in "$work"/shards/s*[0-9]; do
+    n=$(basename "$s")
+    awk -F'\t' 'NR == FNR { g[$1] = $4; next } $2 == "printed" { printf "%s\t%s/lines/%s.js\t%s/relines/%s.dump\tlines\n", g[$1], w, $1, w, $1 }' \
+      w="$work" "$s" "$work/a/$n.tsv" > "$s.relines"
+    "$exe" dump --batch "$s.relines" &
+  done; wait
+  for s in "$work"/shards/s*[0-9]; do (cd "$root" && arbace_tool -m arbace.repr.js.check b "$s" "$work") & done; wait
+  local rc=0
+  (cd "$root" && arbace_tool -m arbace.repr.js.check judge "$work" "$root/test/js/read-known.edn" "$record_path" "$record") || rc=$?
+  [ -n "$keep" ] || rm -rf "$work/dump" "$work/lines" "$work/relines"
+  echo "repr-js check: wall $(( $(date -u +%s) - t0 )) s ($work)"
+  return $rc
+}
+
+check_main() {
+  local verb=$1; shift
+  local jobs=${REPR_JS_JOBS:-4} keep= record= work= goal=script corpora=() specs=() a
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --jobs) jobs=$2; shift ;;
+      --keep) keep=1 ;;
+      --record) record=record ;;
+      --work) work=$2; shift ;;
+      --module) goal=module ;;
+      --strict) goal=strict ;;
+      -h|--help) check_usage ;;
+      -*) echo "repr-js $verb: unknown option $1" >&2; check_usage ;;
+      *) corpora+=("$1") ;;
+    esac
+    shift
+  done
+  [ -z "$work" ] || work=$(mkdir -p "$work" && cd "$work" && pwd)
+  case $verb in
+    roundtrip)
+      [ ${#corpora[@]} -gt 0 ] || check_usage
+      work=${work:-$root/.tmp/repr-js/roundtrip}; record_path=-
+      mkdir -p "$work.lists"
+      for a in "${corpora[@]}"; do printf '%s\t%s\n' "$(cd "$(dirname "$a")" && pwd)/$(basename "$a")" "$goal"; done \
+        > "$work.lists/files.tsv"
+      check_run "$work" "$jobs" "$keep" "" "files=/=$work.lists/files.tsv" ;;
+    check)
+      if [ ${#corpora[@]} -gt 0 ]; then
+        [ -z "$record" ] || { echo "repr-js check: --record records every corpus: give none" >&2; exit 2; }
+      else
+        corpora=(test262 quickjs arbace-own)
+      fi
+      work=${work:-$root/.tmp/repr-js/check}; record_path=$root/test/js/read-results.edn
+      local lists=$root/.tmp/repr-js/lists
+      for a in "${corpora[@]}"; do
+        [ -f "$lists/$a.tsv" ] || (. "$root/bin/lib/repr-js/corpus.bash" list "$a" > /dev/null)
+        case $a in
+          test262) specs+=("test262=$(jscorp_root test262)=$lists/test262.tsv") ;;
+          quickjs) specs+=("quickjs=$(jscorp_quickjs_root)=$lists/quickjs.tsv") ;;
+          arbace-own)
+            # its two files are in two places: the checkout's shim and Go's wasm_exec.js
+            mkdir -p "$work.lists"
+            grep -v '^#' "$lists/arbace-own.tsv" | grep -v '^wasm_exec.js' > "$work.lists/own-repo.tsv"
+            grep '^wasm_exec.js' "$lists/arbace-own.tsv" > "$work.lists/own-go.tsv"
+            specs+=("arbace-own=$root=$work.lists/own-repo.tsv" "arbace-own=$(jscorp_goroot)/lib/wasm=$work.lists/own-go.tsv") ;;
+          *) echo "repr-js check: unknown corpus $a (test262, quickjs, arbace-own)" >&2; exit 2 ;;
+        esac
+      done
+      check_run "$work" "$jobs" "$keep" "$record" "${specs[@]}" ;;
+  esac
+}
+
+. "$root/bin/lib/tools.bash"
+check_main "$@"
