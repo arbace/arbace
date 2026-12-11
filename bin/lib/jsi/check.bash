@@ -14,8 +14,8 @@
 #                                         from a run that holds); --only LIST: the runs of LIST's paths (test/...) alone, judged,
 #                                         not held to the record
 #
-# The directories (JS4.2b's and JS4.4's): test262's test/language but JS4.3's (statements/try, statements/throw), the core
-# built-ins' (below), test/annexB/language and test/built-ins/eval (JS4.4 took in eval-code to statements/with). Each
+# The directories (JS4.2b's, JS4.3's and JS4.4's): test262's test/language (JS4.3 took in statements/try and
+# statements/throw, JS4.4 eval-code to statements/with), the built-ins' (below), test/annexB/language and test/built-ins/eval. Each
 # file's runs planned from its metadata (bin/repr-js corpus list's test262.tsv, the includes from its front matter) as §11.7.1 and
 # §11.7.4 say: out of scope (test/js/features.edn) not recorded; module, async, private names, generators, a JS5 or JS6 built-in's
 # feature a :skip row; else its runs (both modes, onlyStrict, noStrict, raw). The work (default .tmp/jsi/check): plan.tsv,
@@ -30,9 +30,9 @@ declare -F jsi_build >/dev/null || . "$root/bin/lib/repr-js/build.bash"
 declare -F arbace_tool >/dev/null || . "$root/bin/lib/tools.bash"
 declare -F limited_cpu >/dev/null || . "$root/bin/lib/limit.bash"
 
-# the directories of test/language the record leaves to JS4.3 (JS4.4 took in eval-code, function-code, global-code,
-# arguments-object, directive-prologue, identifier-resolution and statements/with)
-jsi_check_excluded="statements/try statements/throw"
+# the directories of test/language the record leaves out: none (JS4.4 took in eval-code, function-code, global-code,
+# arguments-object, directive-prologue, identifier-resolution and statements/with; JS4.3 statements/try and statements/throw)
+jsi_check_excluded=""
 # the built-ins' directories the record covers beside test/language (JS4.5a: Object, Function, Error and the NativeErrors,
 # AggregateError, %ThrowTypeError%, Boolean, Symbol, Reflect, and Annex B's Object and Function; JS4.4: Annex B's language and
 # eval)
