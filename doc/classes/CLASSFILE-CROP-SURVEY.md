@@ -1045,6 +1045,13 @@ forms' (Java's interp record): over the essential subset 425 of 428 agree, the 3
 Its negative control (each test's class files' result against the next test's forms') disagrees 3 times over the essential
 subset, 59 over the 369: weak where nearly everything passes both ways, a stronger one (each test against a test of another
 verdict) JV6's.
+Since window2-1210 (2026-12-11) the control rests on the routes' outputs, not on failures. On the line's build every essential
+test passes both ways (428 of 428), and the old control found no disagreement and failed ("the comparison cannot tell"). Where
+some test fails, it passes whatever the judge does. Now Java's output controls (`test/java/controls.edn`: c00001 and c00004, a
+subject's run judged as a reference whose stdout differs), run by `bin/jvmi check` on the route, are compared with the forms'
+verdict of their reference. Every such pair must disagree, and a run with none fails. b2j's column gets the same control, against
+the class files' verdict of each reference. The old pairing is printed for information. `test/jvm/three-ways-control-test.bash`
+(fabricated rows, in `jvm-essential`) shows the old control passing on a judge that passes every run, and the new one failing it.
 
 **The loader batch (JVS8)**, every commit `arbace/lang` or `go/arbace/jrt` or `jdk/`, moving `gate_key` (mac/next's
 `7ba746101d6c...` to `49ae3566195c...`; with the rulings' JVS24 and JVS27 below, `a3ebf456a8dc...`). None built or run (above); each made against the failure it fixes:
