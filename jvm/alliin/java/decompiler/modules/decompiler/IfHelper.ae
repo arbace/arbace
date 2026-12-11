@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/IfHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0023-always-true-operand.patch jvm/alliin/patches/0043-switch-expression-spill.patch by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/IfHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0023-always-true-operand.patch jvm/alliin/patches/0043-switch-expression-spill.patch jvm/alliin/patches/0045-self-fixpoint.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
@@ -7,7 +7,7 @@
                           Instruction
                           JumpInstruction
                           SwitchInstruction)
-        '(decompiler.main DecompilerContext)
+        '(decompiler.main ClassesProcessor$ClassNode DecompilerContext)
         '(decompiler.modules.decompiler.exps AssignmentExprent
                                              ConstExprent
                                              ExitExprent
@@ -36,6 +36,7 @@
                                  StructLocalVariableTableAttribute$LocalVariable)
         '(decompiler.struct.gen VarType)
         '(decompiler.util StatementIterator)
+        '(java.io IOException)
         '(java.util ArrayList Arrays BitSet HashMap HashSet List Map Set)
         '(java.util.function Function Predicate Supplier)
         '(java.util.stream Collectors))
@@ -911,6 +912,18 @@
                 (return edge)))))))
     nil)
 
+  (method ^:private ^:static declaredPastBreak ^boolean [^Statement stat ^int breakOffset]
+    (let [past (new boolean/1 1)]
+      (StatementIterator/iterate stat
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent exprent]
+                                   (when-instance [^VarExprent var exprent]
+                                     (when (.isDefinition var)
+                                       (when (some? (.getLVT var))
+                                         (when (> (.getEnd (.getLVT var)) breakOffset)
+                                           (aset past 0 true)))))
+                                   0))
+      (aget past 0)))
+
   (method ^:private ^:static markPinnedBreaks ^void [^SwitchStatement swst]
     (let [root (.getTopParent swst)
           ^FullInstructionSequence seq (when (some? root) (.getInstructionSequence (.-mt root)))]
@@ -951,10 +964,12 @@
                                       (recur (unchecked-inc-int index))
                                       (let [breakOffset (.-startOffset (.getInstr seq after))]
                                         (if (or
-                                              (not (IfHelper/declaresAtLevel stat))
-                                              (and
-                                                (IfHelper/pinExplainedInside stat)
-                                                (not (IfHelper/thenExitPins stat seq breakOffset))))
+                                              (or
+                                                (not (IfHelper/declaresAtLevel stat))
+                                                (and
+                                                  (IfHelper/pinExplainedInside stat)
+                                                  (not (IfHelper/thenExitPins stat seq breakOffset))))
+                                              (IfHelper/declaredPastBreak stat breakOffset))
                                             (recur (unchecked-inc-int index))
                                             (do
                                               (loop [^int i 0]
@@ -1979,6 +1994,223 @@
                                   (and (and backJump (>= last 0))
                                        (not (IfHelper/fallsPast (.getInstr seq last)))))))))))))))
 
+  (method ^:private ^:static thenEndsInWrittenJump ^boolean [^IfStatement ifstat]
+    (let [^:mutable tail (.getIfstat ifstat)]
+      (while (and (instance? SequenceStatement tail) (not (.isEmpty (.getStats tail))))
+        (set! tail (cast Statement (.getLast (.getStats tail)))))
+      (if-instance [^IfStatement inner tail]
+        (if (not (== (.-iftype inner) 0))
+            false
+            (arbace.core/cond
+              (nil? (.getIfstat inner))
+              false
+              (nil? (.getHeadexprent inner))
+              false
+              :else
+              (let [root (.getTopParent ifstat)
+                    ^FullInstructionSequence seq (when (some? root)
+                                                   (.getInstructionSequence (.-mt root)))
+                    then (BitSet.)]
+                (.getOffset (.getIfstat ifstat) then)
+                (let [test (unchecked-subtract-int (IfHelper/indexAfterWholeCondition inner) 1)]
+                  (if (or (or (nil? seq) (.isEmpty then)) (< test 0))
+                      false
+                      (if-instance [^JumpInstruction jump (.getInstr seq test)]
+                        (arbace.core/cond
+                          (== (.-opcode (.getInstr seq test)) 167)
+                          false
+                          (== (.-opcode (.getInstr seq test)) 200)
+                          false
+                          :else
+                          (let [^:mutable ^int exit -1]
+                            (loop [^int i 0]
+                              (if (and (< i (.length seq))
+                                       (< (.-startOffset (.getInstr seq i)) (.length then)))
+                                  (if (.get then (.-startOffset (.getInstr seq i)))
+                                      (do (set! exit i) (recur (unchecked-inc-int i)))
+                                      (recur (unchecked-inc-int i)))
+                                  nil))
+                            (when (and (and (>= exit 0)
+                                            (not (instance? JumpInstruction (.getInstr seq exit))))
+                                       (< (unchecked-add-int exit 1) (.length seq)))
+                              (set! exit (unchecked-inc-int exit)))
+                            (while (and (and (>= exit 0)
+                                             (< (unchecked-add-int exit 1) (.length seq)))
+                                        (or (== (.-opcode (.getInstr seq exit)) 87)
+                                            (== (.-opcode (.getInstr seq exit)) 88)))
+                              (set! exit (unchecked-inc-int exit)))
+                            (if (<= exit test)
+                                false
+                                (if-instance [^JumpInstruction written (.getInstr seq exit)]
+                                  (if (and (not (== (.-opcode written) 167))
+                                           (not (== (.-opcode written) 200)))
+                                      false
+                                      (arbace.core/cond
+                                        (not (== (.-destination jump) (.-destination written)))
+                                        false
+                                        (== (.-destination jump) exit)
+                                        false
+                                        :else
+                                        (let [lvt (.getLocalVariableAttr (.-mt root))
+                                              from (.nextSetBit then 0)
+                                              at (.-startOffset (.getInstr seq exit))
+                                              ^int past (if (<
+                                                              (unchecked-add-int exit 1)
+                                                              (.length seq))
+                                                            (.-startOffset
+                                                              (.getInstr
+                                                                seq
+                                                                (unchecked-add-int exit 1)))
+                                                            (unchecked-add-int at 1))
+                                              code seq]
+                                          (and
+                                            (some? lvt)
+                                            (.anyMatch
+                                              (.getVariables lvt)
+                                              (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable local]
+                                                (and
+                                                  (and
+                                                    (and
+                                                      (>= (.getStart local) from)
+                                                      (>= (.getEnd local) at))
+                                                    (<= (.getEnd local) past))
+                                                  (not
+                                                    (IfHelper/patternBinding code (.getStart local))))))))))
+                                  false))))
+                        false))))))
+        false)))
+
+  (method ^:private ^:static patternBinding ^boolean [^FullInstructionSequence seq ^int start]
+    (let [next (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf start)))
+          ^int k (if (nil? next) -1 (unchecked-subtract-int next 1))]
+      (and (and (and (and (>= k 4) (>= (IfHelper/storedSlot (.getInstr seq k)) 0))
+                     (== (.-opcode (.getInstr seq (unchecked-subtract-int k 1))) 192))
+                (== (.-opcode (.getInstr seq (unchecked-subtract-int k 3))) 153))
+           (== (.-opcode (.getInstr seq (unchecked-subtract-int k 4))) 193))))
+
+  (method ^:private ^:static passedAtJoin ^boolean [^FullInstructionSequence seq ^int join
+                                                    ^int first]
+    (let [instr (.getInstr seq join)]
+      (or (or (== (.-opcode instr) 87) (== (.-opcode instr) 88))
+          (if-instance [^JumpInstruction inside instr]
+            (if (or (== (.-opcode inside) 167) (== (.-opcode inside) 200))
+                (if (>= (.-destination inside) first) (< (.-destination inside) join) false)
+                false)
+            false))))
+
+  (method ^:private ^:static thenJumpsPastElse ^boolean [^IfStatement ifstat ^Statement parent]
+    (if (nil? (.getIfstat ifstat))
+        false
+        (if-instance [^SequenceStatement sequence parent]
+          (let [root (.getTopParent ifstat)
+                ^FullInstructionSequence seq (when (some? root)
+                                               (.getInstructionSequence (.-mt root)))]
+            (if (nil? seq)
+                false
+                (let [rest (BitSet.)]
+                  (loop [^int i (unchecked-subtract-int (.size (.getStats sequence)) 1)]
+                    (when (and (>= i 0) (not (identical? (.get (.getStats sequence) i) ifstat)))
+                      (.getOffset (cast Statement (.get (.getStats sequence) i)) rest)
+                      (recur (unchecked-dec-int i))))
+                  (let [then (BitSet.)]
+                    (.getOffset (.getIfstat ifstat) then)
+                    (if (or (.isEmpty rest) (.isEmpty then))
+                        false
+                        (let [first (cast Integer
+                                          (.get (.offsetToIndex seq)
+                                                (Integer/valueOf (.nextSetBit rest 0))))]
+                          (if (or (nil? first) (< first 1))
+                              false
+                              (let [exit (.getInstr seq (unchecked-subtract-int first 1))]
+                                (if-instance [^JumpInstruction jump exit]
+                                  (arbace.core/cond
+                                    (and (not (== (.-opcode exit) 167))
+                                         (not (== (.-opcode exit) 200)))
+                                    false
+                                    (< (.-startOffset exit) (.nextSetBit then 0))
+                                    false
+                                    :else
+                                    (let [^:mutable ^int join first]
+                                      (while (and
+                                               (< join (.length seq))
+                                               (<
+                                                 (.-startOffset (.getInstr seq join))
+                                                 (.length rest)))
+                                        (set! join (unchecked-inc-int join)))
+                                      (while (and
+                                               (< join (.length seq))
+                                               (IfHelper/passedAtJoin seq join first))
+                                        (set! join (unchecked-inc-int join)))
+                                      (if (or (<= (.-destination jump) join)
+                                              (>= join (.length seq)))
+                                          false
+                                          (if-instance [^JumpInstruction after (.getInstr seq join)]
+                                            (arbace.core/cond
+                                              (and
+                                                (not (== (.-opcode after) 167))
+                                                (not (== (.-opcode after) 200)))
+                                              false
+                                              (not (== (.-destination after) (.-destination jump)))
+                                              false
+                                              :else
+                                              (let [^:mutable loop (.getParent ifstat)]
+                                                (while (and
+                                                         (some? loop)
+                                                         (not (instance? DoStatement loop)))
+                                                  (set! loop (.getParent loop)))
+                                                (if (nil? loop)
+                                                    false
+                                                    (let [offsets (BitSet.)]
+                                                      (.getOffset loop offsets)
+                                                      (let [head (IfHelper/loopHead seq offsets)
+                                                            ^:mutable i (.-destination jump)]
+                                                        (while (and
+                                                                 (and
+                                                                   (and
+                                                                     (and
+                                                                       (and
+                                                                         (< i (.length seq))
+                                                                         (not
+                                                                           (instance?
+                                                                             JumpInstruction
+                                                                             (.getInstr seq i))))
+                                                                       (not
+                                                                         (==
+                                                                           (.-opcode
+                                                                             (.getInstr seq i))
+                                                                           170)))
+                                                                     (not
+                                                                       (==
+                                                                         (.-opcode
+                                                                           (.getInstr seq i))
+                                                                         171)))
+                                                                   (not
+                                                                     (IfHelper/isReturn
+                                                                       (.getInstr seq i))))
+                                                                 (not
+                                                                   (==
+                                                                     (.-opcode (.getInstr seq i))
+                                                                     191)))
+                                                          (set! i (unchecked-inc-int i)))
+                                                        (if (< i (.length seq))
+                                                            (if-instance [^JumpInstruction back
+                                                                            (.getInstr seq i)]
+                                                              (if (or
+                                                                    (== (.-opcode back) 167)
+                                                                    (== (.-opcode back) 200))
+                                                                  (==
+                                                                    (.-startOffset
+                                                                      (.getInstr
+                                                                        seq
+                                                                        (.-destination back)))
+                                                                    head)
+                                                                  false)
+                                                              false)
+                                                            false))))))
+                                            false))))
+                                  false)))))))))
+          false)))
+
   (method ^:private ^:static fallsPast ^boolean [^Instruction instr]
     (let [op (.-opcode instr)]
       (and (and (and (not (== op 167)) (not (== op 200))) (not (== op 191)))
@@ -2453,15 +2685,20 @@
                 (let [written (and (and (not noifstat) (not noelsestat))
                                    (IfHelper/elseWrittenInside ifstat parent))
                       closes (IfHelper/resourceContinueSplit ifstat)]
-                  (if (and (and (and (and (and (and
-                                                 (and
-                                                   (or (or ifdirect ifdirectpath) written)
-                                                   (or (or elsedirect elsedirectpath) written))
-                                                 (not noifstat))
-                                               (not noelsestat))
-                                          (not (IfHelper/siblingPatterns ifstat)))
-                                     (not (IfHelper/emptyFinallyExit (.getIfstat ifstat))))
-                                (not (IfHelper/branchWritesContinue ifstat)))
+                  (if (and (and (and (and (and
+                                            (and
+                                              (and
+                                                (and
+                                                  (and
+                                                    (or (or ifdirect ifdirectpath) written)
+                                                    (or (or elsedirect elsedirectpath) written))
+                                                  (not noifstat))
+                                                (not noelsestat))
+                                              (not (IfHelper/siblingPatterns ifstat)))
+                                            (not (IfHelper/emptyFinallyExit (.getIfstat ifstat))))
+                                          (not (IfHelper/branchWritesContinue ifstat)))
+                                     (not (IfHelper/thenJumpsPastElse ifstat parent)))
+                                (not (IfHelper/thenEndsInWrittenJump ifstat)))
                            (== closes 0))
                       (let [sequence (cast SequenceStatement parent)
                             ^{:tag (List Statement)} lst (^:diamond ArrayList.)]
@@ -2682,6 +2919,9 @@
                                    0))
       (aget read 0)))
 
+  (field ^:public ^:static ^:final ^{:tag (ThreadLocal Boolean)} FLATTENED_BY_SLOT
+    (ThreadLocal/withInitial (lambda Supplier ^Boolean [] Boolean/FALSE)))
+
   (method ^:private ^:static siblingPatterns ^boolean [^IfStatement ifstat]
     (let [slot (IfHelper/patternSlot ifstat)]
       (if (< slot 0)
@@ -2759,23 +2999,85 @@
                       (.add trailing (cast Statement (.get (.getStats sequence) i)))
                       (recur (unchecked-inc-int i))))
                   (let [own (IfHelper/patternBindingSlot ifstat)]
-                    (arbace.core/cond (>= own 0)
-                                      (let [range (BitSet.)]
-                                        (for-each [^Statement stat trailing]
-                                          (when (IfHelper/bindingReadIn stat own) (return false))
-                                          (.getOffset stat range))
-                                        (IfHelper/reservesSlotAbove range own))
-                                      (not (== (.size trailing) 1))
-                                      false
-                                      :else
-                                      (if-instance [^IfStatement next (.get trailing 0)]
-                                        (let [slot (IfHelper/patternBindingSlot next)]
-                                          (if (< slot 0)
-                                              false
-                                              (let [range (BitSet.)]
-                                                (.getOffset (.getIfstat ifstat) range)
-                                                (IfHelper/reservesSlotAbove range slot))))
-                                        false))))))
+                    (if (and (>= own 0) (== index 0))
+                        (if-instance [^IfStatement outer (.getParent sequence)]
+                          (if (or (identical? (.getElsestat outer) sequence)
+                                  (and (identical? (.getIfstat outer) sequence)
+                                       (IfHelper/negatedPattern outer)))
+                              (if (> (IfHelper/patternBindingSlot outer) own)
+                                  true
+                                  (arbace.core/cond
+                                    (>= own 0)
+                                    (let [range (BitSet.)]
+                                      (for-each [^Statement stat trailing]
+                                        (when (IfHelper/bindingReadIn stat own) (return false))
+                                        (.getOffset stat range))
+                                      (IfHelper/reservesSlotAbove range own))
+                                    (not (== (.size trailing) 1))
+                                    false
+                                    :else
+                                    (if-instance [^IfStatement next (.get trailing 0)]
+                                      (let [slot (IfHelper/patternBindingSlot next)]
+                                        (if (< slot 0)
+                                            false
+                                            (let [range (BitSet.)]
+                                              (.getOffset (.getIfstat ifstat) range)
+                                              (IfHelper/reservesSlotAbove range slot))))
+                                      false)))
+                              (arbace.core/cond (>= own 0)
+                                                (let [range (BitSet.)]
+                                                  (for-each [^Statement stat trailing]
+                                                    (when (IfHelper/bindingReadIn stat own)
+                                                      (return false))
+                                                    (.getOffset stat range))
+                                                  (IfHelper/reservesSlotAbove range own))
+                                                (not (== (.size trailing) 1))
+                                                false
+                                                :else
+                                                (if-instance [^IfStatement next (.get trailing 0)]
+                                                  (let [slot (IfHelper/patternBindingSlot next)]
+                                                    (if (< slot 0)
+                                                        false
+                                                        (let [range (BitSet.)]
+                                                          (.getOffset (.getIfstat ifstat) range)
+                                                          (IfHelper/reservesSlotAbove range slot))))
+                                                  false)))
+                          (arbace.core/cond (>= own 0)
+                                            (let [range (BitSet.)]
+                                              (for-each [^Statement stat trailing]
+                                                (when (IfHelper/bindingReadIn stat own)
+                                                  (return false))
+                                                (.getOffset stat range))
+                                              (IfHelper/reservesSlotAbove range own))
+                                            (not (== (.size trailing) 1))
+                                            false
+                                            :else
+                                            (if-instance [^IfStatement next (.get trailing 0)]
+                                              (let [slot (IfHelper/patternBindingSlot next)]
+                                                (if (< slot 0)
+                                                    false
+                                                    (let [range (BitSet.)]
+                                                      (.getOffset (.getIfstat ifstat) range)
+                                                      (IfHelper/reservesSlotAbove range slot))))
+                                              false)))
+                        (arbace.core/cond (>= own 0)
+                                          (let [range (BitSet.)]
+                                            (for-each [^Statement stat trailing]
+                                              (when (IfHelper/bindingReadIn stat own)
+                                                (return false))
+                                              (.getOffset stat range))
+                                            (IfHelper/reservesSlotAbove range own))
+                                          (not (== (.size trailing) 1))
+                                          false
+                                          :else
+                                          (if-instance [^IfStatement next (.get trailing 0)]
+                                            (let [slot (IfHelper/patternBindingSlot next)]
+                                              (if (< slot 0)
+                                                  false
+                                                  (let [range (BitSet.)]
+                                                    (.getOffset (.getIfstat ifstat) range)
+                                                    (IfHelper/reservesSlotAbove range slot))))
+                                            false)))))))
           false)))
 
   (method ^:private ^:static patternBindingSlot ^int [^IfStatement ifstat]
@@ -2793,6 +3095,19 @@
                   (when-instance [^VarExprent binding (.get (.getLstOperands test) 2)]
                     (return (IfHelper/originalSlot binding)))))))
           -1)))
+
+  (method ^:private ^:static negatedPattern ^boolean [^IfStatement ifstat]
+    (if (some? (.getHeadexprent ifstat))
+        (if-instance [^FunctionExprent not (.getCondition (.getHeadexprent ifstat))]
+          (if (identical? (.getFuncType not) FunctionExprent$FunctionType/BOOL_NOT)
+              (if-instance [^FunctionExprent test (.get (.getLstOperands not) 0)]
+                (if (identical? (.getFuncType test) FunctionExprent$FunctionType/INSTANCEOF)
+                    (> (.size (.getLstOperands test)) 2)
+                    false)
+                false)
+              false)
+          false)
+        false))
 
   (method ^:private ^:static reservesSlotAbove ^boolean [^BitSet range ^int slot]
     (let [seq (cast
@@ -3028,9 +3343,6 @@
                             (set! bySlot true)))))
                     (when bySlot (.set FLATTENED_BY_SLOT Boolean/TRUE))
                     bySlot)))))))
-
-  (field ^:public ^:static ^:final ^{:tag (ThreadLocal Boolean)} FLATTENED_BY_SLOT
-    (ThreadLocal/withInitial (lambda Supplier ^Boolean [] Boolean/FALSE)))
 
   (method ^:public ^:static prettifyIfs ^boolean [^Statement stat]
     (let [changed (IfHelper/prettifyIfs stat false)] (IfHelper/clearAbsorbedContinues stat) changed))
@@ -4052,44 +4364,154 @@
                                     (return false)))
                                 (.add trailing st)
                                 (recur (unchecked-inc-int i)))))
-                          (if (and (.-labeled jumpEdge)
-                                   (not (instance?
-                                          BasicBlockStatement
-                                          (.get trailing
+                          (arbace.core/cond
+                            (and (.-labeled jumpEdge)
+                                 (not
+                                   (instance? BasicBlockStatement
+                                              (.get
+                                                trailing
                                                 (unchecked-subtract-int (.size trailing) 1)))))
+                            false
+                            (and (and (== (.getType jumpEdge) 4)
+                                      (IfHelper/trailingSharesWrittenJump ifSt trailing))
+                                 (IfHelper/shareTrailingJump parent ifSt trailing bodyEdge))
+                            true
+                            :else
+                            (do
+                              (for-each [^Statement st trailing]
+                                (.removeWithKey (.getStats parent) (Integer/valueOf (.-id st))))
+                              (let [^Statement body (if (== (.size trailing) 1)
+                                                        (cast Statement (.get trailing 0))
+                                                        ^Statement (SequenceStatement. trailing))
+                                    jump (BasicBlockStatement/create)]
+                                (.changeSource jumpEdge jump)
+                                (let [head (.getHeadexprent ifSt)]
+                                  (.setCondition
+                                    head
+                                    (FunctionExprent/negated (.getCondition head)))
+                                  (.addWithKey (.getStats ifSt) body (Integer/valueOf (.-id body)))
+                                  (.setParent body ifSt)
+                                  (.setAllParent body)
+                                  (.changeSource bodyEdge (.getFirst ifSt))
+                                  (.setIfstat ifSt body)
+                                  (.setIfEdge ifSt bodyEdge)
+                                  (.addWithKey (.getStats ifSt) jump (Integer/valueOf (.-id jump)))
+                                  (.setParent jump ifSt)
+                                  (let [elseEdge (StatEdge. 1 (.getFirst ifSt) jump)]
+                                    (.addSuccessor (.getFirst ifSt) elseEdge)
+                                    (.setElsestat ifSt jump)
+                                    (.setElseEdge ifSt elseEdge)
+                                    (set! (.-iftype ifSt) 1)
+                                    true))))))))))))))
+
+  (method ^:private ^:static shareTrailingJump ^boolean [^Statement parent ^IfStatement ifSt
+                                                         ^{:tag (List Statement)} trailing
+                                                         ^StatEdge bodyEdge]
+    (let [jumpEdge (.getIfEdge ifSt)
+          ^{:tag (List StatEdge)} tails (.getAllSuccessorEdges
+                                          (cast Statement
+                                                (.get
+                                                  trailing
+                                                  (unchecked-subtract-int (.size trailing) 1))))]
+      (if (or (or (not (== (.size tails) 1))
+                  (not (== (.getType (cast StatEdge (.get tails 0))) (.getType jumpEdge))))
+              (not (identical? (.getDestination (cast StatEdge (.get tails 0)))
+                               (.getDestination jumpEdge))))
+          false
+          (let [tail (cast StatEdge (.get tails 0))]
+            (for-each [^Statement st trailing]
+              (.removeWithKey (.getStats parent) (Integer/valueOf (.-id st))))
+            (let [^Statement body (if (== (.size trailing) 1)
+                                      (cast Statement (.get trailing 0))
+                                      ^Statement (SequenceStatement. trailing))
+                  head (.getHeadexprent ifSt)]
+              (.setCondition head (FunctionExprent/negated (.getCondition head)))
+              (.addWithKey (.getStats ifSt) body (Integer/valueOf (.-id body)))
+              (.setParent body ifSt)
+              (.setAllParent body)
+              (.changeSource bodyEdge (.getFirst ifSt))
+              (.setIfstat ifSt body)
+              (.setIfEdge ifSt bodyEdge)
+              (.changeSource jumpEdge ifSt)
+              (set! (.-explicit jumpEdge) (.-explicit tail))
+              (set! (.-labeled jumpEdge) (.-labeled tail))
+              (set! (.-explicit tail) false)
+              (set! (.-labeled tail) false)
+              (when-instance [^SwitchStatement swst (.getParent parent)]
+                (when (.contains (.getCaseStatements swst) parent)
+                  (when (.isScopedCase swst parent)
+                    (when-not (IfHelper/definesAtArmLevel parent ifSt)
+                      (.unscopeCaseStatement swst parent)))))
+              true)))))
+
+  (method ^:private ^:static definesAtArmLevel ^boolean [^Statement arm ^IfStatement ifSt]
+    (for-each [^Statement st (.getStats arm)]
+      (when-not (.isEmpty (.getVarDefinitions st)) (return true))
+      (let [^{:tag (List Exprent)} top (if (identical? st ifSt)
+                                           (if (nil? (.getHeadexprent ifSt))
+                                               (List/of)
+                                               (List/of (.getHeadexprent ifSt)))
+                                           (.getExprents st))]
+        (when (some? top)
+          (for-each [^Exprent ex top]
+            (when (.anyMatch (.stream (.getAllExprents ex true true))
+                             (lambda Predicate ^boolean [^Exprent sub]
+                               (if-instance [^VarExprent var sub] (.isDefinition var) false)))
+              (return true))))))
+    false)
+
+  (method ^:private ^:static trailingSharesWrittenJump ^boolean [^IfStatement ifSt
+                                                                 ^{:tag (List Statement)} trailing]
+    (let [root (.getTopParent ifSt)
+          ^FullInstructionSequence seq (when (some? root) (IfHelper/methodSequence root))]
+      (if (nil? seq)
+          false
+          (let [head (BitSet.)]
+            (.getOffset (.getFirst ifSt) head)
+            (when (some? (.getHeadexprent ifSt)) (.getBytecodeRange (.getHeadexprent ifSt) head))
+            (let [range (BitSet.)]
+              (for-each [^Statement st trailing] (.getOffset st range))
+              (if (or (.isEmpty head) (.isEmpty range))
+                  false
+                  (let [^:mutable ^int test -1
+                        ^:mutable ^int written -1]
+                    (loop [^int i 0]
+                      (when (< i (.length seq))
+                        (let [at (.-startOffset (.getInstr seq i))]
+                          (when (.get head at) (set! test i))
+                          (if (and (< written 0) (>= at (.length range)))
+                              (do (set! written i) (recur (unchecked-inc-int i)))
+                              (recur (unchecked-inc-int i))))))
+                    (while (and (and (>= written 0) (< (unchecked-add-int written 1) (.length seq)))
+                                (or (== (.-opcode (.getInstr seq written)) 87)
+                                    (== (.-opcode (.getInstr seq written)) 88)))
+                      (set! written (unchecked-inc-int written)))
+                    (if (or (< test 0) (< written 0))
+                        false
+                        (if-instance [^JumpInstruction jump (.getInstr seq test)]
+                          (if-instance [^JumpInstruction exit (.getInstr seq written)]
+                            (arbace.core/cond
+                              (and (not (== (.-opcode exit) 167)) (not (== (.-opcode exit) 200)))
                               false
+                              (and (not (== (.-destination jump) (.-destination exit)))
+                                   (not (== (.-destination jump) written)))
+                              false
+                              :else
                               (do
-                                (for-each [^Statement st trailing]
-                                  (.removeWithKey (.getStats parent) (Integer/valueOf (.-id st))))
-                                (let [^Statement body (if (== (.size trailing) 1)
-                                                          (cast Statement (.get trailing 0))
-                                                          ^Statement (SequenceStatement. trailing))
-                                      jump (BasicBlockStatement/create)]
-                                  (.changeSource jumpEdge jump)
-                                  (let [head (.getHeadexprent ifSt)]
-                                    (.setCondition
-                                      head
-                                      (FunctionExprent/negated (.getCondition head)))
-                                    (.addWithKey
-                                      (.getStats ifSt)
-                                      body
-                                      (Integer/valueOf (.-id body)))
-                                    (.setParent body ifSt)
-                                    (.setAllParent body)
-                                    (.changeSource bodyEdge (.getFirst ifSt))
-                                    (.setIfstat ifSt body)
-                                    (.setIfEdge ifSt bodyEdge)
-                                    (.addWithKey
-                                      (.getStats ifSt)
-                                      jump
-                                      (Integer/valueOf (.-id jump)))
-                                    (.setParent jump ifSt)
-                                    (let [elseEdge (StatEdge. 1 (.getFirst ifSt) jump)]
-                                      (.addSuccessor (.getFirst ifSt) elseEdge)
-                                      (.setElsestat ifSt jump)
-                                      (.setElseEdge ifSt elseEdge)
-                                      (set! (.-iftype ifSt) 1)
-                                      true))))))))))))))
+                                (loop [^int i 0]
+                                  (if (< i written)
+                                      (if (>= (.-startOffset (.getInstr seq i))
+                                              (.nextSetBit range 0))
+                                          (if-instance [^JumpInstruction inner (.getInstr seq i)]
+                                            (if (== (.-destination inner) written)
+                                                (return true)
+                                                (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i)))
+                                          (recur (unchecked-inc-int i)))
+                                      nil))
+                                false))
+                            false)
+                          false)))))))))
 
   (method ^:private ^:static invertGuardBreak ^boolean [^Statement parent ^IfStatement ifSt]
     (arbace.core/cond
@@ -4699,30 +5121,24 @@
               offset)))))
 
   (method ^:private ^:static prettifyIf ^boolean [^IfStatement ifSt]
-    (if (and (and (and (and (and (== (.-iftype ifSt) 1) (.isPatternMatched ifSt))
-                            (some? (.getIfstat ifSt)))
-                       (some? (.getElsestat ifSt)))
-                  (IfHelper/exitsAlways (.getIfstat ifSt)))
-             (IfHelper/bindingFreedBeforeElse ifSt))
-        (let [elseStat (.getElsestat ifSt)]
-          (set! (.-iftype ifSt) 0)
-          (let [seq (SequenceStatement. (new Statement/1 [ifSt elseStat]))
-                elseEdge (.getElseEdge ifSt)]
-            (.removeWithKey (.getStats ifSt) (Integer/valueOf (.-id elseStat)))
-            (.setElsestat ifSt nil)
-            (.setElseEdge ifSt nil)
-            (.replaceWith ifSt seq)
-            (.changeSource elseEdge ifSt)
-            (.setAllParent seq)
-            true))
-        (do
-          (when (and (and (and (and (and (== (.-iftype ifSt) 1) (not (.isPatternMatched ifSt)))
-                                    (not (.isPatternElse ifSt)))
-                               (some? (.getIfstat ifSt)))
-                          (not (IfHelper/isExit (.getIfstat ifSt))))
-                     (IfHelper/exitsAlways (.getIfstat ifSt)))
-            (when-instance [^IfStatement bindingElse (.getElsestat ifSt)]
-              (when (IfHelper/conditionBinds bindingElse)
+    (if (and (and (and (and (== (.-iftype ifSt) 1) (.isPatternMatched ifSt))
+                       (some? (.getIfstat ifSt)))
+                  (some? (.getElsestat ifSt)))
+             (IfHelper/exitsAlways (.getIfstat ifSt)))
+        (if (IfHelper/bindingFreedBeforeElse ifSt)
+            (let [elseStat (.getElsestat ifSt)]
+              (set! (.-iftype ifSt) 0)
+              (let [seq (SequenceStatement. (new Statement/1 [ifSt elseStat]))
+                    elseEdge (.getElseEdge ifSt)]
+                (.removeWithKey (.getStats ifSt) (Integer/valueOf (.-id elseStat)))
+                (.setElsestat ifSt nil)
+                (.setElseEdge ifSt nil)
+                (.replaceWith ifSt seq)
+                (.changeSource elseEdge ifSt)
+                (.setAllParent seq)
+                (return true)))
+            (when-instance [^IfStatement elseIf (.getElsestat ifSt)]
+              (when (IfHelper/conditionStoresBelow ifSt elseIf)
                 (let [elseStat (.getElsestat ifSt)]
                   (set! (.-iftype ifSt) 0)
                   (let [seq (SequenceStatement. (new Statement/1 [ifSt elseStat]))
@@ -4734,33 +5150,232 @@
                     (.changeSource elseEdge ifSt)
                     (.setAllParent seq)
                     (return true))))))
-          (when (and (and (== (.-iftype ifSt) 1) (not (.isPatternMatched ifSt)))
-                     (not (.isPatternElse ifSt)))
-            (let [ifStat (.getIfstat ifSt)
-                  elseStat (.getElsestat ifSt)]
-              (when (and (some? ifStat) (IfHelper/isExit ifStat))
-                (when (IfHelper/bindingHoistedAbove ifSt (IfHelper/chainedPatternIf elseStat))
-                  (return false))
-                (let [force (and (and (== (.size (.getExprents ifStat)) 1)
-                                      (some? (.getExprents elseStat)))
-                                 (> (.size (.getExprents elseStat)) 1))]
-                  (when-not force
-                    (when (IfHelper/isExit elseStat) (return false))
-                    (when-instance [^IfStatement elseIf elseStat]
-                      (when (some? (.getIfstat elseIf))
-                        (when (IfHelper/isExit (.getIfstat elseIf))
-                          (when-not (IfHelper/pastEnclosingElse ifSt elseStat) (return false))))))
-                  (set! (.-iftype ifSt) 0)
-                  (let [seq (SequenceStatement. (new Statement/1 [ifSt elseStat]))
-                        elseEdge (.getElseEdge ifSt)]
-                    (.removeWithKey (.getStats ifSt) (Integer/valueOf (.-id elseStat)))
-                    (.setElsestat ifSt nil)
-                    (.setElseEdge ifSt nil)
-                    (.replaceWith ifSt seq)
-                    (.changeSource elseEdge ifSt)
-                    (.setAllParent seq)
-                    (return true))))))
-          false)))
+        nil)
+    (when (and (and (and (and (and (== (.-iftype ifSt) 1) (not (.isPatternMatched ifSt)))
+                              (not (.isPatternElse ifSt)))
+                         (some? (.getIfstat ifSt)))
+                    (not (IfHelper/isExit (.getIfstat ifSt))))
+               (IfHelper/exitsAlways (.getIfstat ifSt)))
+      (when-instance [^IfStatement bindingElse (.getElsestat ifSt)]
+        (when (IfHelper/conditionBinds bindingElse)
+          (let [elseStat (.getElsestat ifSt)]
+            (set! (.-iftype ifSt) 0)
+            (let [seq (SequenceStatement. (new Statement/1 [ifSt elseStat]))
+                  elseEdge (.getElseEdge ifSt)]
+              (.removeWithKey (.getStats ifSt) (Integer/valueOf (.-id elseStat)))
+              (.setElsestat ifSt nil)
+              (.setElseEdge ifSt nil)
+              (.replaceWith ifSt seq)
+              (.changeSource elseEdge ifSt)
+              (.setAllParent seq)
+              (return true))))))
+    (when (and (and (== (.-iftype ifSt) 1) (not (.isPatternMatched ifSt)))
+               (not (.isPatternElse ifSt)))
+      (let [ifStat (.getIfstat ifSt)
+            elseStat (.getElsestat ifSt)]
+        (when (and (some? ifStat) (IfHelper/isExit ifStat))
+          (if (or (IfHelper/bindingHoistedAbove ifSt (IfHelper/chainedPatternIf elseStat))
+                  (IfHelper/bindingReservedInElse ifSt))
+              (return false)
+              (let [force (and (and (== (.size (.getExprents ifStat)) 1)
+                                    (some? (.getExprents elseStat)))
+                               (> (.size (.getExprents elseStat)) 1))]
+                (when-not force
+                  (when (IfHelper/isExit elseStat) (return false))
+                  (when-instance [^IfStatement elseIf elseStat]
+                    (when (some? (.getIfstat elseIf))
+                      (when (IfHelper/isExit (.getIfstat elseIf))
+                        (when-not (IfHelper/pastEnclosingElse ifSt elseStat) (return false))))))
+                (set! (.-iftype ifSt) 0)
+                (let [seq (SequenceStatement. (new Statement/1 [ifSt elseStat]))
+                      elseEdge (.getElseEdge ifSt)]
+                  (.removeWithKey (.getStats ifSt) (Integer/valueOf (.-id elseStat)))
+                  (.setElsestat ifSt nil)
+                  (.setElseEdge ifSt nil)
+                  (.replaceWith ifSt seq)
+                  (.changeSource elseEdge ifSt)
+                  (.setAllParent seq)
+                  (return true)))))))
+    false)
+
+  (method ^:private ^:static methodSequence ^FullInstructionSequence [^RootStatement root]
+    (let [^:mutable seq (.getInstructionSequence (.-mt root))]
+      (if (some? seq)
+          seq
+          (let [node (cast ClassesProcessor$ClassNode
+                           (DecompilerContext/getContextProperty
+                             DecompilerContext/CURRENT_CLASS_NODE))]
+            (when (some? node)
+              (try
+                (.expandData (.-mt root) (.-classStruct node))
+                (catch IOException e (return nil)))
+              (set! seq (.getInstructionSequence (.-mt root)))
+              (.releaseResources (.-mt root))
+              seq)))))
+
+  (method ^:private ^:static bindingReservedInElse ^boolean [^IfStatement ifSt]
+    (let [root (.getTopParent ifSt)
+          binding (IfHelper/patternBindingSlot ifSt)]
+      (if (or (or (or (nil? root) (< binding 0)) (nil? (.getElsestat ifSt)))
+              (nil? (.getHeadexprent ifSt)))
+          false
+          (let [seq (IfHelper/methodSequence root)
+                condition (BitSet.)]
+            (.getBytecodeRange (.getHeadexprent ifSt) condition)
+            (let [elseRange (BitSet.)]
+              (.getOffset (.getElsestat ifSt) elseRange)
+              (if (or (or (nil? seq) (.isEmpty condition)) (.isEmpty elseRange))
+                  false
+                  (let [^:mutable positive false]
+                    (loop [^int i 0]
+                      (when (and (< (unchecked-add-int i 1) (.length seq)) (not positive))
+                        (let [instr (.getInstr seq i)]
+                          (if (and (and (== (.-opcode instr) 193)
+                                        (>= (.-startOffset instr) (.nextSetBit condition 0)))
+                                   (< (.-startOffset instr) (.length condition)))
+                              (if-instance [^JumpInstruction test (.getInstr
+                                                                    seq
+                                                                    (unchecked-add-int i 1))]
+                                (if (== (.-opcode (.getInstr seq (unchecked-add-int i 1))) 153)
+                                    (do
+                                      (set! positive
+                                            (.get
+                                              elseRange
+                                              (.-startOffset (.getInstr seq (.-destination test)))))
+                                      (recur (unchecked-inc-int i)))
+                                    (recur (unchecked-inc-int i)))
+                                (recur (unchecked-inc-int i)))
+                              (recur (unchecked-inc-int i))))))
+                    (if (not positive)
+                        false
+                        (let [^:mutable above false]
+                          (loop [^int i 0]
+                            (when (< i (.length seq))
+                              (let [stored (IfHelper/storedSlot (.getInstr seq i))]
+                                (if (and (>= stored 0)
+                                         (.get elseRange (.-startOffset (.getInstr seq i))))
+                                    (do
+                                      (when (== stored binding) (return false))
+                                      (set! above
+                                            (let [a-41 above
+                                                  b-42 (> stored binding)]
+                                              (or a-41 b-42)))
+                                      (recur (unchecked-inc-int i)))
+                                    (recur (unchecked-inc-int i))))))
+                          above)))))))))
+
+  (method ^:private ^:static conditionStoresBelow ^boolean [^IfStatement ifSt ^IfStatement elseIf]
+    (let [root (.getTopParent ifSt)]
+      (arbace.core/cond
+        (or (or (nil? root) (nil? (.getHeadexprent ifSt))) (nil? (.getHeadexprent elseIf)))
+        false
+        (or (nil? (.getIfstat elseIf)) (nil? (.getElsestat elseIf)))
+        false
+        :else
+        (let [seq (IfHelper/methodSequence root)]
+          (if (nil? seq)
+              false
+              (let [^:mutable binding Integer/MAX_VALUE
+                    ^{:tag (List Exprent)} chained (^:diamond ArrayList.
+                                                     (.getAllExprents
+                                                       (.getCondition (.getHeadexprent elseIf))
+                                                       true
+                                                       true))]
+                (.add chained (.getCondition (.getHeadexprent elseIf)))
+                (for-each [^Exprent exprent chained]
+                  (when-instance [^FunctionExprent test exprent]
+                    (when (identical? (.getFuncType test) FunctionExprent$FunctionType/INSTANCEOF)
+                      (when (> (.size (.getLstOperands test)) 2)
+                        (when-instance [^VarExprent var (.get (.getLstOperands test) 2)]
+                          (set! binding (Math/min binding (IfHelper/originalSlot var))))))))
+                (let [chainedRange (BitSet.)]
+                  (.getBytecodeRange (.getHeadexprent elseIf) chainedRange)
+                  (let [thenRange (BitSet.)]
+                    (.getOffset (.getIfstat elseIf) thenRange)
+                    (let [elseRange (BitSet.)]
+                      (.getOffset (.getElsestat elseIf) elseRange)
+                      (if (or (or (== binding Integer/MAX_VALUE) (< binding 0))
+                              (.isEmpty chainedRange))
+                          false
+                          (let [^:mutable hoisted false]
+                            (loop [^int i 0]
+                              (when (and (< (unchecked-add-int i 1) (.length seq)) (not hoisted))
+                                (let [instr (.getInstr seq i)]
+                                  (if (and (and (== (.-opcode instr) 193)
+                                                (>=
+                                                  (.-startOffset instr)
+                                                  (.nextSetBit chainedRange 0)))
+                                           (< (.-startOffset instr) (.length chainedRange)))
+                                      (if-instance [^JumpInstruction test (.getInstr
+                                                                            seq
+                                                                            (unchecked-add-int i 1))]
+                                        (if (== (.-opcode (.getInstr seq (unchecked-add-int i 1)))
+                                                153)
+                                            (let [target (.-startOffset
+                                                           (.getInstr seq (.-destination test)))]
+                                              (set!
+                                                hoisted
+                                                (or
+                                                  (and
+                                                    (and
+                                                      (.get thenRange target)
+                                                      (IfHelper/exitsAlways (.getIfstat elseIf)))
+                                                    (<
+                                                      (.nextSetBit thenRange 0)
+                                                      (unchecked-subtract-int (.length elseRange) 1)))
+                                                  (and
+                                                    (and
+                                                      (.get elseRange target)
+                                                      (IfHelper/exitsAlways (.getElsestat elseIf)))
+                                                    (<
+                                                      (.nextSetBit elseRange 0)
+                                                      (unchecked-subtract-int (.length thenRange) 1)))))
+                                              (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i)))
+                                        (recur (unchecked-inc-int i)))
+                                      (recur (unchecked-inc-int i))))))
+                            (if (not hoisted)
+                                false
+                                (let [^{:tag (Set Integer)} own (^:diamond HashSet.)
+                                      ^{:tag (List Exprent)} head (^:diamond ArrayList.
+                                                                    (.getAllExprents
+                                                                      (.getCondition
+                                                                        (.getHeadexprent ifSt))
+                                                                      true
+                                                                      true))]
+                                  (.add head (.getCondition (.getHeadexprent ifSt)))
+                                  (for-each [^Exprent exprent head]
+                                    (when-instance [^FunctionExprent test exprent]
+                                      (when (identical?
+                                              (.getFuncType test)
+                                              FunctionExprent$FunctionType/INSTANCEOF)
+                                        (when (> (.size (.getLstOperands test)) 2)
+                                          (when-instance [^VarExprent var (.get
+                                                                            (.getLstOperands test)
+                                                                            2)]
+                                            (.add own (Integer/valueOf (IfHelper/originalSlot var))))))))
+                                  (let [range (BitSet.)]
+                                    (.getBytecodeRange (.getHeadexprent ifSt) range)
+                                    (if (.isEmpty range)
+                                        false
+                                        (do
+                                          (loop [^int i 0]
+                                            (when (< i (.length seq))
+                                              (let [stored (IfHelper/storedSlot (.getInstr seq i))]
+                                                (if (and
+                                                      (and
+                                                        (and
+                                                          (and (>= stored 0) (<= stored binding))
+                                                          (>=
+                                                            (.-startOffset (.getInstr seq i))
+                                                            (.nextSetBit range 0)))
+                                                        (<
+                                                          (.-startOffset (.getInstr seq i))
+                                                          (.length range)))
+                                                      (not (.contains own (Integer/valueOf stored))))
+                                                    (return true)
+                                                    (recur (unchecked-inc-int i))))))
+                                          false))))))))))))))))
 
   (method ^:private ^:static pastEnclosingElse ^boolean [^IfStatement ifSt ^Statement elseStat]
     (let [^:mutable outer (.getParent ifSt)]
@@ -5136,14 +5751,14 @@
                                                                          (.-destination chained)))]
                                                           (set!
                                                             onto
-                                                            (let [a-41 onto
-                                                                  b-42 (== target breakOffset)]
-                                                              (or a-41 b-42)))
+                                                            (let [a-43 onto
+                                                                  b-44 (== target breakOffset)]
+                                                              (or a-43 b-44)))
                                                           (set!
                                                             through
-                                                            (let [a-43 through
-                                                                  b-44 (== target dest)]
-                                                              (or a-43 b-44)))
+                                                            (let [a-45 through
+                                                                  b-46 (== target dest)]
+                                                              (or a-45 b-46)))
                                                           (recur (unchecked-inc-int i)))
                                                         (recur (unchecked-inc-int i)))
                                                       (recur (unchecked-inc-int i))))))

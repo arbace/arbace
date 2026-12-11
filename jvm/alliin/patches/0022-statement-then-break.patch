@@ -7,9 +7,97 @@ the back edge, the break a goto onto the next instruction; the decompiler sank t
 which compiles to code after the loop without that goto. A branch whose block holds the goto onto the next instruction
 (LoopExtractHelper.endsWithBreakGoto) stays in the loop: extractFirstIf, extractLastIf and MergeHelper.extractBranchExit leave it.
 
+
+The series' text is in the decompiler's normal form (JV7, 2026-12-11): the tree it makes is the patched decompiler's own output
+for that tree's class files (javac -g), so that check self holds the 281 sources byte for byte and its fixpoint. Each change of
+that form is carried by the patch that last touched its lines, or, for a file whose forms would leave a tree of the series
+that javac refuses, by the last patch that changes the file; every tree of the series compiles. The comments the patches wrote
+and some spellings (constants folded, nested classes qualified, imports) are the printer's.
 --- a/decompiler/modules/decompiler/LoopExtractHelper.java
 +++ b/decompiler/modules/decompiler/LoopExtractHelper.java
-@@ -604,7 +604,7 @@ public final class LoopExtractHelper {
+@@ -13,8 +13,8 @@ import decompiler.modules.decompiler.stats.DummyExitStatement;
+ import decompiler.modules.decompiler.stats.IfStatement;
+ import decompiler.modules.decompiler.stats.RootStatement;
+ import decompiler.modules.decompiler.stats.SequenceStatement;
+-import decompiler.modules.decompiler.stats.SwitchStatement;
+ import decompiler.modules.decompiler.stats.Statement;
++import decompiler.modules.decompiler.stats.SwitchStatement;
+ import decompiler.struct.attr.StructLocalVariableTableAttribute;
+ import decompiler.util.StartEndPair;
+ import java.util.ArrayList;
+@@ -102,10 +102,8 @@ public final class LoopExtractHelper {
+                         List<Statement> merge = new ArrayList<>();
+                         merge.add(anchor);
+                         merge.addAll(tails);
+-
+                         boolean sunk = anchor instanceof SwitchStatement && !anchor.getAllSuccessorEdges().isEmpty();
+                         if (sunk) {
+-                            // the switch's own exit sunk into its cases' jumps, the exit after it reached by falling out
+                             sinkContinues(anchor, loop, true);
+                         }
+ 
+@@ -124,7 +122,7 @@ public final class LoopExtractHelper {
+                         }
+ 
+                         if (sunk) {
+-                            anchor.addSuccessor(new StatEdge(StatEdge.TYPE_REGULAR, anchor, tail));
++                            anchor.addSuccessor(new StatEdge(1, anchor, tail));
+                         }
+ 
+                         for (StatEdge edge : new ArrayList<>(tail.getAllPredecessorEdges())) {
+@@ -157,8 +155,6 @@ public final class LoopExtractHelper {
+         return ret;
+     }
+ 
+-    // a case's if (c) continue; break; as javac wrote it, the condition jumping to the break (Arbace's patch 0018): the
+-    // continue sunk into the if's way on, the break its jump, swapped and the condition negated
+     private static void continueFirst(Statement stat, Statement tail, DoStatement loop) {
+         if (stat instanceof IfStatement ifs && ifs.iftype == 0 && ifs.getIfstat() == null && ifs.getHeadexprent() instanceof IfExprent cond) {
+             StatEdge jump = ifs.getIfEdge();
+@@ -333,20 +329,21 @@ public final class LoopExtractHelper {
+             }
+         } else if (stat instanceof SequenceStatement seq) {
+             return collectFallOut(seq.getStats().getLast(), exit, ends, false);
+-        } else if (stat instanceof BasicBlockStatement) {
+-            ends.add(stat);
+-            return true;
+-        } else if (stat instanceof SwitchStatement sw && root && sw.getParent() instanceof DoStatement body && body.getFirst() == sw) {
+-            // a switch's way out is each case's own jump to the exit (Arbace's patch 0018), for a loop whose body is the switch
+-            // alone (t06063's); elsewhere, String.translateEscapes' switch in an if in its loop, a case's break reaches the
+-            // statement after the switch, not the loop's exit
+-            for (Statement group : sw.getCaseStatements()) {
+-                collectExits(group, exit, ends);
++        } else {
++            if (stat instanceof BasicBlockStatement) {
++                ends.add(stat);
++                return true;
+             }
+ 
+-            return true;
+-        } else {
+-            return false;
++            if (stat instanceof SwitchStatement sw && root && sw.getParent() instanceof DoStatement body && body.getFirst() == sw) {
++                for (Statement group : sw.getCaseStatements()) {
++                    collectExits(group, exit, ends);
++                }
++
++                return true;
++            } else {
++                return false;
++            }
+         }
+     }
+ 
+@@ -469,8 +466,6 @@ public final class LoopExtractHelper {
+         if (parent instanceof SequenceStatement) {
+             return true;
+         } else if (parent instanceof DoStatement loop && loop.getFirst() == stat && stat instanceof SwitchStatement) {
+-            // a loop whose body is a switch alone, the exit written after it inside the loop (Arbace's patch 0018, the
+-            // decompiler route's t06063: for (...) { switch (v) { case red: if (i == 0) continue; break; ... } throw ...; })
+             return true;
+         } else {
+             return parent instanceof IfStatement holder && (holder.getIfstat() == stat || holder.getElsestat() == stat);
+@@ -606,7 +601,7 @@ public final class LoopExtractHelper {
                          }
                      }
  
@@ -18,7 +106,7 @@ which compiles to code after the loop without that goto. A branch whose block ho
                          return false;
                      } else {
                          extractIfBlock(stat, lastif);
-@@ -701,7 +701,7 @@ public final class LoopExtractHelper {
+@@ -703,7 +698,7 @@ public final class LoopExtractHelper {
  
          if (first instanceof IfStatement firstif && firstif.iftype == 0 && firstif.getIfstat() != null) {
              Statement ifstat = firstif.getIfstat();
@@ -27,15 +115,13 @@ which compiles to code after the loop without that goto. A branch whose block ho
                  extractIfBlock(stat, firstif);
                  return true;
              }
-@@ -748,6 +748,36 @@ public final class LoopExtractHelper {
+@@ -750,6 +745,33 @@ public final class LoopExtractHelper {
          return false;
      }
  
-+    // a branch written inside the loop with its break, though after the loop's back edge (Arbace's patch 0022, the decompiler
-+    // route's t04302: while (true) { ...; if (c) continue; reader.reset(); break; }): its last block ends in javac's goto onto
-+    // the next instruction, the break's, which code written after the loop would not have
 +    static boolean endsWithBreakGoto(Statement branch) {
 +        Statement last = branch;
++
 +        while (last instanceof SequenceStatement && !last.getStats().isEmpty()) {
 +            last = last.getStats().getLast();
 +        }
@@ -43,22 +129,21 @@ which compiles to code after the loop without that goto. A branch whose block ho
 +        RootStatement root = branch.getTopParent();
 +        if (!(last instanceof BasicBlockStatement block) || root == null || block.getBlock().getInstrOldOffsets().isEmpty()) {
 +            return false;
-+        }
++        } else {
++            FullInstructionSequence seq = root.mt.getInstructionSequence();
++            if (seq == null) {
++                return false;
++            }
 +
-+        FullInstructionSequence seq = root.mt.getInstructionSequence();
-+        if (seq == null) {
++            for (Integer offset : block.getBlock().getInstrOldOffsets()) {
++                Integer index = seq.offsetToIndex().get(offset);
++                if (index != null && seq.getInstr(index) instanceof JumpInstruction jump && jump.opcode == 167 && jump.destination == index + 1) {
++                    return true;
++                }
++            }
++
 +            return false;
 +        }
-+
-+        // the block's own offsets keep the goto (a block that the return after it was inlined into holds both)
-+        for (Integer offset : block.getBlock().getInstrOldOffsets()) {
-+            Integer index = seq.offsetToIndex().get(offset);
-+            if (index != null && seq.getInstr(index) instanceof JumpInstruction jump && jump.opcode == 167 && jump.destination == index + 1) {
-+                return true;
-+            }
-+        }
-+
-+        return false;
 +    }
 +
      private static boolean writtenInsideLoop(DoStatement loop, Statement branch) {
@@ -66,12 +151,11 @@ which compiles to code after the loop without that goto. A branch whose block ho
          branch.getOffset(offsets);
 --- a/decompiler/modules/decompiler/MergeHelper.java
 +++ b/decompiler/modules/decompiler/MergeHelper.java
-@@ -3388,7 +3388,8 @@ public class MergeHelper {
+@@ -3385,7 +3385,7 @@ public class MergeHelper {
              }
          }
  
 -        if (loopEscapes(loop, exit, loop) || LoopExtractHelper.reusesLoopSlot(loop, exit) || readsCatchParameter(loop, exit)) {
-+        // a branch javac wrote inside the loop with its break (Arbace's patch 0022)
 +        if (loopEscapes(loop, exit, loop) || LoopExtractHelper.reusesLoopSlot(loop, exit) || readsCatchParameter(loop, exit) || LoopExtractHelper.endsWithBreakGoto(exit)) {
              return false;
          }

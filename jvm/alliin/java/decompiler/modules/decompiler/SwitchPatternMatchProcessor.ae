@@ -111,14 +111,6 @@
                   (recur (unchecked-inc-int i)))
               (recur (unchecked-inc-int i))))))))
 
-  (defclass ^:private ^:record ComponentLift [^{:tag (List Exprent)} bindings ^Exprent guard
-                                              ^Statement payload
-                                              ^{:tag (List (Pair Statement Exprent))} strip])
-
-  (defclass ^:private ^:record ComponentPlan [^DoStatement loop ^SwitchStatement inner
-                                              ^StructClass cl ^VarType type ^String primitive
-                                              ^{:tag (List ComponentLift)} lifts])
-
   (method ^:private ^:static liftPrimitiveComponentSwitches ^{:tag (Set Statement)} [^SwitchStatement stat
                                                                                      ^Exprent realSelector]
     (let [^{:tag (Set Statement)} lifted (Collections/newSetFromMap (^:diamond IdentityHashMap.))]
@@ -198,7 +190,7 @@
       (when-not (not (== (.size (.getStats seq)) 4))
         (let [^{:tag (List Statement)} parts (.getStats seq)]
           (when-instance [^DoStatement loop (.get parts 3)]
-            (when-not (not (identical? (.getLooptype loop) DoStatement$Type/INFINITE))
+            (when (identical? (.getLooptype loop) DoStatement$Type/INFINITE)
               (when-instance [^SwitchStatement inner (.getFirst loop)]
                 (when-not (.isPhantom inner)
                   (when-instance [^SwitchHeadExprent innerHead (.getHeadexprent inner)]
@@ -297,22 +289,17 @@
                                                                                                parts
                                                                                                2)]
                                                     (when (some? (.getExprents store))
-                                                      (when-not (not
-                                                                  (==
-                                                                    (.size (.getExprents store))
-                                                                    2))
+                                                      (when (== (.size (.getExprents store)) 2)
                                                         (when-instance [^AssignmentExprent stored
                                                                           (.get
                                                                             (.getExprents store)
                                                                             0)]
-                                                          (when-not (not
-                                                                      (.equalsVersions
-                                                                        sel
-                                                                        (.getLeft stored)))
-                                                            (when-not (not
-                                                                        (.equalsVersions
-                                                                          read
-                                                                          (.getRight stored)))
+                                                          (when (.equalsVersions
+                                                                  sel
+                                                                  (.getLeft stored))
+                                                            (when (.equalsVersions
+                                                                    read
+                                                                    (.getRight stored))
                                                               (when-instance [^AssignmentExprent index
                                                                                 (.get
                                                                                   (.getExprents
@@ -395,7 +382,8 @@
                                                                                             (some?
                                                                                               (.put
                                                                                                 byLabel
-                                                                                                label
+                                                                                                (Integer/valueOf
+                                                                                                  label)
                                                                                                 lift)))
                                                                                           (return
                                                                                             nil)
@@ -438,74 +426,6 @@
                                      records
                                      (.getInstance invocation)))
                           var))))))))))))
-
-  (defclass ^:private ^:static ^:final LiftScan
-    (field ^:final ^VarExprent restart)
-
-    (field ^:final ^{:tag (List VarExprent)} records)
-
-    (field ^:final ^VarType type)
-
-    (field ^:final ^{:tag (List StructRecordComponent)} components)
-
-    (field ^:final ^{:tag (List (List VarExprent))} chains (^:diamond ArrayList.))
-
-    (field ^int next 1)
-
-    (field ^Exprent guard)
-
-    (field ^Statement payload)
-
-    (field ^:final ^{:tag (List (Pair Statement Exprent))} strip (^:diamond ArrayList.))
-
-    (constructor [this ^VarExprent sel ^VarExprent restart ^{:tag (List VarExprent)} records
-                  ^VarType type ^{:tag (List StructRecordComponent)} components]
-      (set! (.-restart this) restart)
-      (set! (.-records this) (^:diamond ArrayList. records))
-      (set! (.-type this) type)
-      (set! (.-components this) components)
-      (loop [^int i 0]
-        (when (< i (.size components))
-          (.add (.-chains this) (^:diamond ArrayList.))
-          (recur (unchecked-inc-int i))))
-      (.add (cast List (.get (.-chains this) 0)) sel))
-
-    (method bound ^boolean [this]
-      (if (not (== (.-next this) (.size (.-components this))))
-          false
-          (do
-            (for-each [^{:tag (List VarExprent)} chain (.-chains this)]
-              (when (or (< (.size chain) 2)
-                        (.isStack (cast VarExprent
-                                        (.get chain (unchecked-subtract-int (.size chain) 1)))))
-                (return false)))
-            true)))
-
-    (method scaffolding ^boolean [this ^Exprent exprent]
-      (when-instance [^AssignmentExprent assign exprent]
-        (when-instance [^VarExprent left (.getLeft assign)]
-          (when-instance [^VarExprent right (.getRight assign)]
-            (for-each [^{:tag (List VarExprent)} chain (.-chains this)]
-              (when (and (not (.isEmpty chain))
-                         (.equalsVersions
-                           (cast VarExprent (.get chain (unchecked-subtract-int (.size chain) 1)))
-                           right))
-                (.add chain left)
-                (return true)))
-            (when (SwitchPatternMatchProcessor/holds (.-records this) right)
-              (.add (.-records this) left)
-              (return true)))))
-      false)
-
-    (method isRestart ^boolean [this ^Statement stat]
-      (if (and (and (instance? BasicBlockStatement stat) (some? (.getExprents stat)))
-               (== (.size (.getExprents stat)) 1))
-          (if-instance [^AssignmentExprent assign (.get (.getExprents stat) 0)]
-            (if (.equalsVersions (.-restart this) (.getLeft assign))
-                (instance? ConstExprent (.getRight assign))
-                false)
-            false)
-          false)))
 
   (method ^:private ^:static componentLift ^ComponentLift [^Statement body ^VarExprent sel
                                                            ^VarExprent restart
@@ -562,11 +482,11 @@
       (loop [^int x 0]
         (when (< x (.size items))
           (let [item (cast Statement (.get items x))]
-            (when (or closed (some? (.-payload scan)))
-              (when (or (identical? (.-payload scan) stat) (.isRestart scan item))
-                (continue (unchecked-inc-int x)))
-              (return false))
             (cond
+              (or closed (some? (.-payload scan)))
+                (if (or (identical? (.-payload scan) stat) (.isRestart scan item))
+                    (recur (unchecked-inc-int x))
+                    (return false))
               (instance? BasicBlockStatement item)
                 (do
                   (when (.isRestart scan item) (return false))
@@ -1769,13 +1689,15 @@
                                             (not (instance? BasicBlockStatement source)))
                                         (do (set! owner -2) (break))
                                         (if-instance [^IfStatement guardIf (.getParent source)]
-                                          (if (== (.-iftype guardIf) 0)
-                                              (if (nil? (.getIfstat guardIf))
-                                                  (when-not (identical? (.getFirst guardIf) source)
-                                                    (set! owner -2)
-                                                    (break))
-                                                  (do (set! owner -2) (break)))
-                                              (do (set! owner -2) (break)))
+                                          (cond
+                                            (not (== (.-iftype guardIf) 0))
+                                              (do (set! owner -2) (break))
+                                            (some? (.getIfstat guardIf))
+                                              (do (set! owner -2) (break))
+                                            :else
+                                              (when-not (identical? (.getFirst guardIf) source)
+                                                (set! owner -2)
+                                                (break)))
                                           (do (set! owner -2) (break))))
                                     (set! guardEdge edge))
                                   (do
@@ -1783,13 +1705,15 @@
                                             (not (instance? BasicBlockStatement source)))
                                         (do (set! owner -2) (break))
                                         (if-instance [^IfStatement guardIf (.getParent source)]
-                                          (if (== (.-iftype guardIf) 0)
-                                              (if (nil? (.getIfstat guardIf))
-                                                  (when-not (identical? (.getFirst guardIf) source)
-                                                    (set! owner -2)
-                                                    (break))
-                                                  (do (set! owner -2) (break)))
-                                              (do (set! owner -2) (break)))
+                                          (cond
+                                            (not (== (.-iftype guardIf) 0))
+                                              (do (set! owner -2) (break))
+                                            (some? (.getIfstat guardIf))
+                                              (do (set! owner -2) (break))
+                                            :else
+                                              (when-not (identical? (.getFirst guardIf) source)
+                                                (set! owner -2)
+                                                (break)))
                                           (do (set! owner -2) (break))))
                                     (set! guardEdge edge)))
                               (do
@@ -1797,39 +1721,39 @@
                                         (not (instance? BasicBlockStatement source)))
                                     (do (set! owner -2) (break))
                                     (if-instance [^IfStatement guardIf (.getParent source)]
-                                      (if (== (.-iftype guardIf) 0)
-                                          (if (nil? (.getIfstat guardIf))
-                                              (when-not (identical? (.getFirst guardIf) source)
-                                                (set! owner -2)
-                                                (break))
-                                              (do (set! owner -2) (break)))
-                                          (do (set! owner -2) (break)))
+                                      (cond
+                                        (not (== (.-iftype guardIf) 0)) (do (set! owner -2) (break))
+                                        (some? (.getIfstat guardIf)) (do (set! owner -2) (break))
+                                        :else
+                                          (when-not (identical? (.getFirst guardIf) source)
+                                            (set! owner -2)
+                                            (break)))
                                       (do (set! owner -2) (break))))
                                 (set! guardEdge edge)))
                           (do
                             (if (or (some? guardEdge) (not (instance? BasicBlockStatement source)))
                                 (do (set! owner -2) (break))
                                 (if-instance [^IfStatement guardIf (.getParent source)]
-                                  (if (== (.-iftype guardIf) 0)
-                                      (if (nil? (.getIfstat guardIf))
-                                          (when-not (identical? (.getFirst guardIf) source)
-                                            (set! owner -2)
-                                            (break))
-                                          (do (set! owner -2) (break)))
-                                      (do (set! owner -2) (break)))
+                                  (cond
+                                    (not (== (.-iftype guardIf) 0)) (do (set! owner -2) (break))
+                                    (some? (.getIfstat guardIf)) (do (set! owner -2) (break))
+                                    :else
+                                      (when-not (identical? (.getFirst guardIf) source)
+                                        (set! owner -2)
+                                        (break)))
                                   (do (set! owner -2) (break))))
                             (set! guardEdge edge)))
                       (do
                         (if (or (some? guardEdge) (not (instance? BasicBlockStatement source)))
                             (do (set! owner -2) (break))
                             (if-instance [^IfStatement guardIf (.getParent source)]
-                              (if (== (.-iftype guardIf) 0)
-                                  (if (nil? (.getIfstat guardIf))
-                                      (when-not (identical? (.getFirst guardIf) source)
-                                        (set! owner -2)
-                                        (break))
-                                      (do (set! owner -2) (break)))
-                                  (do (set! owner -2) (break)))
+                              (cond
+                                (not (== (.-iftype guardIf) 0)) (do (set! owner -2) (break))
+                                (some? (.getIfstat guardIf)) (do (set! owner -2) (break))
+                                :else
+                                  (when-not (identical? (.getFirst guardIf) source)
+                                    (set! owner -2)
+                                    (break)))
                               (do (set! owner -2) (break))))
                         (set! guardEdge edge))))
                   (let [^:mutable ^int found -1]
@@ -2232,4 +2156,80 @@
                                 (when (> other slot) (return false))
                                 (set! bound true))))))))
                   bound))))
-      false)))
+      false))
+
+  (defclass ^:private ^:record ComponentLift [^{:tag (List Exprent)} bindings ^Exprent guard
+                                              ^Statement payload
+                                              ^{:tag (List (Pair Statement Exprent))} strip])
+
+  (defclass ^:private ^:record ComponentPlan [^DoStatement loop ^SwitchStatement inner
+                                              ^StructClass cl ^VarType type ^String primitive
+                                              ^{:tag (List ComponentLift)} lifts])
+
+  (defclass ^:private ^:static ^:final LiftScan
+    (field ^:final ^VarExprent restart)
+
+    (field ^:final ^{:tag (List VarExprent)} records)
+
+    (field ^:final ^VarType type)
+
+    (field ^:final ^{:tag (List StructRecordComponent)} components)
+
+    (field ^:final ^{:tag (List (List VarExprent))} chains (^:diamond ArrayList.))
+
+    (field ^int next 1)
+
+    (field ^Exprent guard)
+
+    (field ^Statement payload)
+
+    (field ^:final ^{:tag (List (Pair Statement Exprent))} strip (^:diamond ArrayList.))
+
+    (constructor [this ^VarExprent sel ^VarExprent restart ^{:tag (List VarExprent)} records
+                  ^VarType type ^{:tag (List StructRecordComponent)} components]
+      (set! (.-restart this) restart)
+      (set! (.-records this) (^:diamond ArrayList. records))
+      (set! (.-type this) type)
+      (set! (.-components this) components)
+      (loop [^int i 0]
+        (when (< i (.size components))
+          (.add (.-chains this) (^:diamond ArrayList.))
+          (recur (unchecked-inc-int i))))
+      (.add (cast List (.get (.-chains this) 0)) sel))
+
+    (method bound ^boolean [this]
+      (if (not (== (.-next this) (.size (.-components this))))
+          false
+          (do
+            (for-each [^{:tag (List VarExprent)} chain (.-chains this)]
+              (when (or (< (.size chain) 2)
+                        (.isStack (cast VarExprent
+                                        (.get chain (unchecked-subtract-int (.size chain) 1)))))
+                (return false)))
+            true)))
+
+    (method scaffolding ^boolean [this ^Exprent exprent]
+      (when-instance [^AssignmentExprent assign exprent]
+        (when-instance [^VarExprent left (.getLeft assign)]
+          (when-instance [^VarExprent right (.getRight assign)]
+            (for-each [^{:tag (List VarExprent)} chain (.-chains this)]
+              (when (and (not (.isEmpty chain))
+                         (.equalsVersions
+                           (cast VarExprent (.get chain (unchecked-subtract-int (.size chain) 1)))
+                           right))
+                (.add chain left)
+                (return true)))
+            (when (SwitchPatternMatchProcessor/holds (.-records this) right)
+              (.add (.-records this) left)
+              (return true)))))
+      false)
+
+    (method isRestart ^boolean [this ^Statement stat]
+      (if (and (and (instance? BasicBlockStatement stat) (some? (.getExprents stat)))
+               (== (.size (.getExprents stat)) 1))
+          (if-instance [^AssignmentExprent assign (.get (.getExprents stat) 0)]
+            (if (.equalsVersions (.-restart this) (.getLeft assign))
+                (instance? ConstExprent (.getRight assign))
+                false)
+            false)
+          false))))

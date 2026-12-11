@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/IfPatternMatchProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0008-cast-local-shadows-core-cast.patch by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/IfPatternMatchProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0008-cast-local-shadows-core-cast.patch jvm/alliin/patches/0045-self-fixpoint.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
@@ -181,7 +181,7 @@
               (if (or (nil? attr) (nil? range))
                   true
                   (let [lvt (.getLVT var)]
-                    (if (IfPatternMatchProcessor/slotHeldAbove attr lvt)
+                    (if (IfPatternMatchProcessor/slotHeldAbove attr lvt statement)
                         false
                         (.noneMatch
                           (.matchingVars attr (.-var (.getVersion lvt)))
@@ -226,14 +226,53 @@
       false))
 
   (method ^:private ^:static slotHeldAbove ^boolean [^StructLocalVariableTableAttribute attr
-                                                     ^StructLocalVariableTableAttribute$LocalVariable lvt]
+                                                     ^StructLocalVariableTableAttribute$LocalVariable lvt
+                                                     ^Statement statement]
     (let [slot (.-var (.getVersion lvt))
           start (.getStart lvt)
           end (.getEnd lvt)]
       (.anyMatch (.getVariables attr)
                  (lambda Predicate ^boolean [^StructLocalVariableTableAttribute$LocalVariable v]
-                   (and (and (> (.-var (.getVersion v)) slot) (< (.getStart v) start))
-                        (> (.getEnd v) end))))))
+                   (and (and (and (> (.-var (.getVersion v)) slot) (< (.getStart v) start))
+                             (> (.getEnd v) end))
+                        (not (IfPatternMatchProcessor/enclosingBinding v statement)))))))
+
+  (method ^:private ^:static enclosingBinding ^boolean [^StructLocalVariableTableAttribute$LocalVariable row
+                                                        ^Statement statement]
+    (loop [up (.getParent statement)]
+      (when (some? up)
+        (if-instance [^IfStatement outer up]
+          (if (some? (.getHeadexprent outer))
+              (if (some? (.getIfEdge outer))
+                  (if-instance [^FunctionExprent iof (IfPatternMatchProcessor/getLastExprentWhen
+                                                       (.getCondition (.getHeadexprent outer))
+                                                       true
+                                                       true)]
+                    (if (identical? (.getFuncType iof) FunctionExprent$FunctionType/INSTANCEOF)
+                        (let [branch (.getDestination (.getIfEdge outer))
+                              head (.getBasichead branch)]
+                          (if (and (and (.containsStatement branch statement)
+                                        (some? (.getExprents head)))
+                                   (not (.isEmpty (.getExprents head))))
+                              (if-instance [^AssignmentExprent store (.get (.getExprents head) 0)]
+                                (if-instance [^VarExprent bound (.getLeft store)]
+                                  (if (some? (.getLVT bound))
+                                      (if (== (.-var (.getVersion (.getLVT bound)))
+                                              (.-var (.getVersion row)))
+                                          (if (== (.getStart (.getLVT bound)) (.getStart row))
+                                              (return true)
+                                              (recur (.getParent up)))
+                                          (recur (.getParent up)))
+                                      (recur (.getParent up)))
+                                  (recur (.getParent up)))
+                                (recur (.getParent up)))
+                              (recur (.getParent up))))
+                        (recur (.getParent up)))
+                    (recur (.getParent up)))
+                  (recur (.getParent up)))
+              (recur (.getParent up)))
+          (recur (.getParent up)))))
+    false)
 
   (method ^:private ^:static foldedSource ^Exprent [^IfStatement statement ^Exprent source
                                                     ^Exprent right ^Exprent binding

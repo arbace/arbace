@@ -1,0 +1,828 @@
+alliin 6b82f937's decompiler, Arbace's patch 0045 (check self: the decompiler's 281 sources compiled -g by javac and decompiled
+by the patched decompiler, five classes not the same code: StackDepths, ExprProcessor, SecondaryFunctionsHelper,
+StackVarsProcessor and SwitchPatternMatchProcessor; bin/javad applies the series jvm/alliin/patches/ in order to the archive's
+tree, src/alliin.decompiler/share/classes, patch -p1). Each fault's repro is test/jvm/source-repros/src/repro/Self*.java, with
+its control: each fails with its part of this patch taken out alone (JV7's ablation, 2026-12-11), and without this patch.
+
+- IfPatternMatchProcessor.slotHeldAbove: a binding of an enclosing if (its then's first store) held no slot above a binding inside
+  an or; the inner binding was refused and printed as a cast (SelfBindingInsideOr).
+- IfHelper.reorderIf: a then whose last statement jumps past the else (a loop's written continue, javac's goto onto the loop's
+  head) was reordered into an else (thenJumpsPastElse); a then that ends in a written jump after a local scope that closes at
+  its end, likewise (thenEndsInWrittenJump: javac resolved the inner jumps at the scope's end, before the jump)
+  (SelfContinueAfterForeach, SelfWrittenContinue).
+- IfHelper.patternPinsElse, IfStatement.writesTrailingContinue: a pattern binding below the outer if's pins its else-if chain;
+  a pinned pattern else writes no trailing continue (SelfContinueAfterForeach).
+- IfHelper.markPinnedBreaks: a declaration whose scope runs past an arm's break pins no braces (SelfBreakPastDeclaration).
+- IfHelper.prettifyIf: a chained else-if whose instanceof binding javac hoisted above the outer condition's temps (its false
+  branch exits first) stays guards, not an else-if chain (conditionStoresBelow; SelfChainedBindings); a then-only binding whose
+  slot stays reserved through the else keeps the else (bindingReservedInElse; SelfElseAfterBinding).
+- IfHelper.pairTrailingJumpIf: a guard's break that javac chained into the arm's written break, the rest's jumps landing on
+  that break (its goto, after the pops of a dropped call), is one if then the break, not an if/else of breaks; the arm's braces
+  dropped when no declaration is left at its level (shareTrailingJump, SwitchStatement.unscopeCaseStatement; SelfSharedBreak,
+  SelfSharedBreakElse).
+
+The series' text is in the decompiler's normal form (JV7, 2026-12-11): the tree it makes is the patched decompiler's own output
+for that tree's class files (javac -g), so that check self holds the 281 sources byte for byte and its fixpoint. Each change of
+that form is carried by the patch that last touched its lines, or, for a file whose forms would leave a tree of the series
+that javac refuses, by the last patch that changes the file; every tree of the series compiles. The comments the patches wrote
+and some spellings (constants folded, nested classes qualified, imports) are the printer's.
+--- a/decompiler/main/cloiure/CloiureBody.java
++++ b/decompiler/main/cloiure/CloiureBody.java
+@@ -5414,6 +5414,7 @@ public final class CloiureBody {
+         List<Exprent> tests = new ArrayList<>();
+         Statement other = null;
+ 
++        label126:
+         for (int j = 0; j < values.size(); j++) {
+             List<Exprent> vs = values.get(j);
+             Statement cs = cases.get(j);
+--- a/decompiler/main/cloiure/CloiureSugar.java
++++ b/decompiler/main/cloiure/CloiureSugar.java
+@@ -705,18 +705,18 @@ final class CloiureSugar {
+             }
+ 
+             return atom(this.text.substring(at, Math.min(this.pos, this.text.length())));
+-        } else {
+-            int at = this.pos;
++        }
+ 
+-            while (this.pos < this.text.length() && !stop(this.text.charAt(this.pos))) {
+-                this.pos++;
+-            }
++        int at = this.pos;
+ 
+-            if (this.pos == at) {
+-                throw new IllegalStateException("empty token at " + at);
+-            } else {
+-                return atom(this.text.substring(at, this.pos));
+-            }
++        while (this.pos < this.text.length() && !stop(this.text.charAt(this.pos))) {
++            this.pos++;
++        }
++
++        if (this.pos == at) {
++            throw new IllegalStateException("empty token at " + at);
++        } else {
++            return atom(this.text.substring(at, this.pos));
+         }
+     }
+ 
+@@ -2034,6 +2034,7 @@ final class CloiureSugar {
+         boolean destructured = false;
+         int j = 0;
+ 
++        label120:
+         for (int i = 0; i < gs.size(); i++) {
+             if (j >= obs.size() || !isAtom(obs.get(j), gs.get(i))) {
+                 return f;
+--- a/decompiler/main/cloiure/CloiureWriter.java
++++ b/decompiler/main/cloiure/CloiureWriter.java
+@@ -1177,6 +1177,7 @@ public class CloiureWriter implements StatementWriter {
+                 return null;
+             }
+ 
++            label87:
+             for (int i = 0; i < items.size(); i += 2) {
+                 String key = items.get(i);
+                 String value = items.get(i + 1);
+--- a/decompiler/modules/decompiler/AssertProcessor.java
++++ b/decompiler/modules/decompiler/AssertProcessor.java
+@@ -315,6 +315,7 @@ public final class AssertProcessor {
+ 
+         int failing = -1;
+ 
++        label109:
+         for (int i = 0; i < cases.size(); i++) {
+             Statement arm = cases.get(i);
+             InvocationExprent error = isAssertionError(arm);
+--- a/decompiler/modules/decompiler/ExitHelper.java
++++ b/decompiler/modules/decompiler/ExitHelper.java
+@@ -165,7 +165,7 @@ public final class ExitHelper {
+                     Statement last = st.getStats().getLast();
+                     Statement secondlast = st.getStats().get(st.getStats().size() - 2);
+                     if (!secondlast.hasBasicSuccEdge() && (!(secondlast instanceof SynchronizedStatement) || !completesInto(secondlast, last))) {
+-                        Set<Statement> set = last.getNeighboursSet(1073741824, Statement.EdgeDirection.BACKWARD);
++                        Set<Statement> set = last.getNeighboursSet(Statement.STATEDGE_DIRECT_ALL, Statement.EdgeDirection.BACKWARD);
+                         set.remove(secondlast);
+                         if (set.isEmpty()) {
+                             last.getExprents().clear();
+--- a/decompiler/modules/decompiler/IfHelper.java
++++ b/decompiler/modules/decompiler/IfHelper.java
+@@ -6,6 +6,7 @@ import decompiler.code.Instruction;
+ import decompiler.code.JumpInstruction;
+ import decompiler.code.MethodProperties;
+ import decompiler.code.SwitchInstruction;
++import decompiler.main.ClassesProcessor;
+ import decompiler.main.DecompilerContext;
+ import decompiler.main.rels.ClassWrapper;
+ import decompiler.modules.decompiler.exps.AssignmentExprent;
+@@ -33,6 +34,7 @@ import decompiler.struct.attr.StructLocalVariableTableAttribute;
+ import decompiler.struct.gen.VarType;
+ import decompiler.util.StartEndPair;
+ import decompiler.util.StatementIterator;
++import java.io.IOException;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.BitSet;
+@@ -341,11 +343,9 @@ public final class IfHelper {
+         return false;
+     }
+ 
+-    // an if with nothing in it whose condition javac evaluated with an operand already on the stack (Arbace's patch 0023, the
+-    // decompiler route's t03283: "s".charAt((c ? true : true) ? K : 'Y'), the outer conditional's always true condition): the
+-    // if folded back into the operand after it, (c ? true : true) ? x : x, so the operand before stays before the condition
+     public static boolean foldOperandCrossingEmptyIf(Statement stat) {
+         boolean res = false;
++
+         for (Statement st : new ArrayList<>(stat.getStats())) {
+             res |= foldOperandCrossingEmptyIf(st);
+         }
+@@ -364,9 +364,7 @@ public final class IfHelper {
+     }
+ 
+     private static boolean foldIntoNext(Statement parent, IfStatement ifst, BasicBlockStatement next) {
+-        if (ifst.iftype != 0 || ifst.getIfstat() != null || ifst.getElsestat() != null || ifst.getHeadexprent() == null
+-            || ifst.getFirst().getExprents() == null || !ifst.getFirst().getExprents().isEmpty() || ifst.getIfEdge().getDestination() != next
+-            || next.getExprents() == null || next.getExprents().isEmpty() || next.getBlock().getInstrOldOffsets().isEmpty()) {
++        if (ifst.iftype != 0 || ifst.getIfstat() != null || ifst.getElsestat() != null || ifst.getHeadexprent() == null || ifst.getFirst().getExprents() == null || !ifst.getFirst().getExprents().isEmpty() || ifst.getIfEdge().getDestination() != next || next.getExprents() == null || next.getExprents().isEmpty() || next.getBlock().getInstrOldOffsets().isEmpty()) {
+             return false;
+         }
+ 
+@@ -394,6 +392,7 @@ public final class IfHelper {
+         boolean crossing = false;
+         Exprent operand = null;
+         Exprent holder = null;
++
+         for (Exprent exp : first.getAllExprents(true, true)) {
+             if (exp.bytecode != null && !exp.bytecode.isEmpty() && exp.bytecode.nextSetBit(0) < conditionStart) {
+                 crossing = true;
+@@ -429,6 +428,7 @@ public final class IfHelper {
+         Exprent always = new FunctionExprent(FunctionExprent.FunctionType.TERNARY, Arrays.asList(ifst.getHeadexprent().getCondition(), new ConstExprent(VarType.VARTYPE_BOOLEAN, Integer.valueOf(1), null), new ConstExprent(VarType.VARTYPE_BOOLEAN, Integer.valueOf(1), null)), null);
+         holder.replaceExprent(operand, new FunctionExprent(FunctionExprent.FunctionType.TERNARY, Arrays.asList(always, operand, operand.copy()), null));
+         Statement head = ifst.getFirst();
++
+         for (StatEdge edge : new ArrayList<>(head.getAllSuccessorEdges())) {
+             edge.remove();
+         }
+@@ -973,6 +973,18 @@ public final class IfHelper {
+         return null;
+     }
+ 
++    private static boolean declaredPastBreak(Statement stat, int breakOffset) {
++        boolean[] past = new boolean[1];
++        StatementIterator.iterate(stat, exprent -> {
++            if (exprent instanceof VarExprent var && var.isDefinition() && var.getLVT() != null && var.getLVT().getEnd() > breakOffset) {
++                past[0] = true;
++            }
++
++            return 0;
++        });
++        return past[0];
++    }
++
+     private static void markPinnedBreaks(SwitchStatement swst) {
+         RootStatement root = swst.getTopParent();
+         FullInstructionSequence seq = root == null ? null : root.mt.getInstructionSequence();
+@@ -1018,7 +1030,7 @@ public final class IfHelper {
+             }
+ 
+             int breakOffset = seq.getInstr(after).startOffset;
+-            if (!declaresAtLevel(stat) || pinExplainedInside(stat) && !thenExitPins(stat, seq, breakOffset)) {
++            if (!declaresAtLevel(stat) || pinExplainedInside(stat) && !thenExitPins(stat, seq, breakOffset) || declaredPastBreak(stat, breakOffset)) {
+                 continue;
+             }
+ 
+@@ -2021,6 +2033,7 @@ public final class IfHelper {
+         boolean backJump = false;
+         int last = -1;
+ 
++        label74:
+         for (int i = 0; i < seq.length(); i++) {
+             Instruction instr = seq.getInstr(i);
+             if (instr.startOffset < from || instr.startOffset > end) {
+@@ -2043,6 +2056,134 @@ public final class IfHelper {
+         return backJump && last >= 0 && !fallsPast(seq.getInstr(last));
+     }
+ 
++    private static boolean thenEndsInWrittenJump(IfStatement ifstat) {
++        Statement tail = ifstat.getIfstat();
++
++        while (tail instanceof SequenceStatement && !tail.getStats().isEmpty()) {
++            tail = tail.getStats().getLast();
++        }
++
++        if (!(tail instanceof IfStatement inner) || inner.iftype != 0 || inner.getIfstat() == null || inner.getHeadexprent() == null) {
++            return false;
++        } else {
++            RootStatement root = ifstat.getTopParent();
++            FullInstructionSequence seq = root == null ? null : root.mt.getInstructionSequence();
++            BitSet then = new BitSet();
++            ifstat.getIfstat().getOffset(then);
++            int test = indexAfterWholeCondition(inner) - 1;
++            if (seq == null || then.isEmpty() || test < 0 || !(seq.getInstr(test) instanceof JumpInstruction jump) || seq.getInstr(test).opcode == 167 || seq.getInstr(test).opcode == 200) {
++                return false;
++            }
++
++            int exit = -1;
++
++            for (int i = 0; i < seq.length() && seq.getInstr(i).startOffset < then.length(); i++) {
++                if (then.get(seq.getInstr(i).startOffset)) {
++                    exit = i;
++                }
++            }
++
++            if (exit >= 0 && !(seq.getInstr(exit) instanceof JumpInstruction) && exit + 1 < seq.length()) {
++                exit++;
++            }
++
++            while (exit >= 0 && exit + 1 < seq.length() && (seq.getInstr(exit).opcode == 87 || seq.getInstr(exit).opcode == 88)) {
++                exit++;
++            }
++
++            if (exit <= test || !(seq.getInstr(exit) instanceof JumpInstruction written) || written.opcode != 167 && written.opcode != 200 || jump.destination != written.destination || jump.destination == exit) {
++                return false;
++            }
++
++            StructLocalVariableTableAttribute lvt = root.mt.getLocalVariableAttr();
++            int from = then.nextSetBit(0);
++            int at = seq.getInstr(exit).startOffset;
++            int past = exit + 1 < seq.length() ? seq.getInstr(exit + 1).startOffset : at + 1;
++            FullInstructionSequence code = seq;
++            return lvt != null && lvt.getVariables().anyMatch(local -> local.getStart() >= from && local.getEnd() >= at && local.getEnd() <= past && !patternBinding(code, local.getStart()));
++        }
++    }
++
++    private static boolean patternBinding(FullInstructionSequence seq, int start) {
++        Integer next = seq.offsetToIndex().get(Integer.valueOf(start));
++        int k = next == null ? -1 : next - 1;
++        return k >= 4 && storedSlot(seq.getInstr(k)) >= 0 && seq.getInstr(k - 1).opcode == 192 && seq.getInstr(k - 3).opcode == 153 && seq.getInstr(k - 4).opcode == 193;
++    }
++
++    private static boolean passedAtJoin(FullInstructionSequence seq, int join, int first) {
++        Instruction instr = seq.getInstr(join);
++        return instr.opcode == 87 || instr.opcode == 88 || instr instanceof JumpInstruction inside && (inside.opcode == 167 || inside.opcode == 200) && inside.destination >= first && inside.destination < join;
++    }
++
++    private static boolean thenJumpsPastElse(IfStatement ifstat, Statement parent) {
++        if (ifstat.getIfstat() == null || !(parent instanceof SequenceStatement sequence)) {
++            return false;
++        } else {
++            RootStatement root = ifstat.getTopParent();
++            FullInstructionSequence seq = root == null ? null : root.mt.getInstructionSequence();
++            if (seq == null) {
++                return false;
++            }
++
++            BitSet rest = new BitSet();
++
++            for (int i = sequence.getStats().size() - 1; i >= 0 && sequence.getStats().get(i) != ifstat; i--) {
++                sequence.getStats().get(i).getOffset(rest);
++            }
++
++            BitSet then = new BitSet();
++            ifstat.getIfstat().getOffset(then);
++            if (rest.isEmpty() || then.isEmpty()) {
++                return false;
++            }
++
++            Integer first = seq.offsetToIndex().get(Integer.valueOf(rest.nextSetBit(0)));
++            if (first == null || first < 1) {
++                return false;
++            }
++
++            Instruction exit = seq.getInstr(first - 1);
++            if (!(exit instanceof JumpInstruction jump) || exit.opcode != 167 && exit.opcode != 200 || exit.startOffset < then.nextSetBit(0)) {
++                return false;
++            } else {
++                int join = first;
++
++                while (join < seq.length() && seq.getInstr(join).startOffset < rest.length()) {
++                    join++;
++                }
++
++                while (join < seq.length() && passedAtJoin(seq, join, first)) {
++                    join++;
++                }
++
++                if (jump.destination <= join || join >= seq.length() || !(seq.getInstr(join) instanceof JumpInstruction after) || after.opcode != 167 && after.opcode != 200 || after.destination != jump.destination) {
++                    return false;
++                }
++
++                Statement loop = ifstat.getParent();
++
++                while (loop != null && !(loop instanceof DoStatement)) {
++                    loop = loop.getParent();
++                }
++
++                if (loop == null) {
++                    return false;
++                }
++
++                BitSet offsets = new BitSet();
++                loop.getOffset(offsets);
++                int head = loopHead(seq, offsets);
++                int i = jump.destination;
++
++                while (i < seq.length() && !(seq.getInstr(i) instanceof JumpInstruction) && seq.getInstr(i).opcode != 170 && seq.getInstr(i).opcode != 171 && !isReturn(seq.getInstr(i)) && seq.getInstr(i).opcode != 191) {
++                    i++;
++                }
++
++                return i < seq.length() && seq.getInstr(i) instanceof JumpInstruction back && (back.opcode == 167 || back.opcode == 200) && seq.getInstr(back.destination).startOffset == head;
++            }
++        }
++    }
++
+     private static boolean fallsPast(Instruction instr) {
+         int op = instr.opcode;
+         return op != 167 && op != 200 && op != 191 && (op < 172 || op > 177);
+@@ -2490,7 +2631,7 @@ public final class IfHelper {
+ 
+         boolean written = !noifstat && !noelsestat && elseWrittenInside(ifstat, parent);
+         int closes = resourceContinueSplit(ifstat);
+-        if ((ifdirect || ifdirectpath || written) && (elsedirect || elsedirectpath || written) && !noifstat && !noelsestat && !siblingPatterns(ifstat) && !emptyFinallyExit(ifstat.getIfstat()) && !branchWritesContinue(ifstat) && closes == 0) {
++        if ((ifdirect || ifdirectpath || written) && (elsedirect || elsedirectpath || written) && !noifstat && !noelsestat && !siblingPatterns(ifstat) && !emptyFinallyExit(ifstat.getIfstat()) && !branchWritesContinue(ifstat) && !thenJumpsPastElse(ifstat, parent) && !thenEndsInWrittenJump(ifstat) && closes == 0) {
+             SequenceStatement sequence = (SequenceStatement)parent;
+             List<Statement> lst = new ArrayList<>();
+ 
+@@ -2730,6 +2871,7 @@ public final class IfHelper {
+         });
+         return read[0];
+     }
++    public static final ThreadLocal<Boolean> FLATTENED_BY_SLOT = ThreadLocal.<Boolean>withInitial(() -> Boolean.FALSE);
+ 
+     private static boolean siblingPatterns(IfStatement ifstat) {
+         int slot = patternSlot(ifstat);
+@@ -2824,7 +2966,9 @@ public final class IfHelper {
+             }
+ 
+             int own = patternBindingSlot(ifstat);
+-            if (own >= 0) {
++            if (own >= 0 && index == 0 && sequence.getParent() instanceof IfStatement outer && (outer.getElsestat() == sequence || outer.getIfstat() == sequence && negatedPattern(outer)) && patternBindingSlot(outer) > own) {
++                return true;
++            } else if (own >= 0) {
+                 BitSet range = new BitSet();
+ 
+                 for (Statement stat : trailing) {
+@@ -2871,6 +3015,10 @@ public final class IfHelper {
+         return -1;
+     }
+ 
++    private static boolean negatedPattern(IfStatement ifstat) {
++        return ifstat.getHeadexprent() != null && ifstat.getHeadexprent().getCondition() instanceof FunctionExprent not && not.getFuncType() == FunctionExprent.FunctionType.BOOL_NOT && not.getLstOperands().get(0) instanceof FunctionExprent test && test.getFuncType() == FunctionExprent.FunctionType.INSTANCEOF && test.getLstOperands().size() > 2;
++    }
++
+     private static boolean reservesSlotAbove(BitSet range, int slot) {
+         FullInstructionSequence seq = DecompilerContext.getContextProperty(DecompilerContext.CURRENT_METHOD_SEQUENCE);
+         if (seq == null || range.isEmpty()) {
+@@ -3070,9 +3218,6 @@ public final class IfHelper {
+         return changed;
+     }
+ 
+-    // a local's slot reused in the tail ends its scope (Arbace's patch 0043: by the slot, a local of the same name too, t06414's
+-    // int dummy in sibling blocks); one of the same name whose entry starts at the tail's first instruction, after no store of
+-    // its own, is the same variable (javac's table writes a local assigned in an || condition twice: ArrayPrefixHelpers' compute)
+     private static boolean scopeEndsBefore(RootStatement root, IfStatement ifSt, Statement tail) {
+         StructLocalVariableTableAttribute attr = root.mt.getLocalVariableAttr();
+         if (attr == null) {
+@@ -3088,8 +3233,8 @@ public final class IfHelper {
+ 
+         int condition = head.length();
+         List<StructLocalVariableTableAttribute.LocalVariable> vars = attr.getVariables().collect(Collectors.toList());
+-
+         boolean bySlot = false;
++
+         for (StructLocalVariableTableAttribute.LocalVariable dead : vars) {
+             if (dead.getStart() < condition && dead.getEnd() <= range.start) {
+                 for (StructLocalVariableTableAttribute.LocalVariable reuse : vars) {
+@@ -3111,11 +3256,6 @@ public final class IfHelper {
+         return bySlot;
+     }
+ 
+-    // whether flattenScopedElse flattened a branch only for a reuse of the same name (the slot's, patch 0043's case): only then
+-    // does MethodProcessor condense the sequences it made (a flattening the name's test made stays as before: FtpClient's
+-    // openDataConnection kept its catch's tail after the try)
+-    public static final ThreadLocal<Boolean> FLATTENED_BY_SLOT = ThreadLocal.withInitial(() -> Boolean.FALSE);
+-
+     public static boolean prettifyIfs(Statement stat) {
+         boolean changed = prettifyIfs(stat, false);
+         clearAbsorbedContinues(stat);
+@@ -4167,6 +4307,10 @@ public final class IfHelper {
+             return false;
+         }
+ 
++        if (jumpEdge.getType() == 4 && trailingSharesWrittenJump(ifSt, trailing) && shareTrailingJump(parent, ifSt, trailing, bodyEdge)) {
++            return true;
++        }
++
+         for (Statement st : trailing) {
+             parent.getStats().removeWithKey(Integer.valueOf(st.id));
+         }
+@@ -4192,6 +4336,113 @@ public final class IfHelper {
+         return true;
+     }
+ 
++    private static boolean shareTrailingJump(Statement parent, IfStatement ifSt, List<Statement> trailing, StatEdge bodyEdge) {
++        StatEdge jumpEdge = ifSt.getIfEdge();
++        List<StatEdge> tails = trailing.get(trailing.size() - 1).getAllSuccessorEdges();
++        if (tails.size() != 1 || tails.get(0).getType() != jumpEdge.getType() || tails.get(0).getDestination() != jumpEdge.getDestination()) {
++            return false;
++        }
++
++        StatEdge tail = tails.get(0);
++
++        for (Statement st : trailing) {
++            parent.getStats().removeWithKey(Integer.valueOf(st.id));
++        }
++
++        Statement body = trailing.size() == 1 ? trailing.get(0) : new SequenceStatement(trailing);
++        IfExprent head = ifSt.getHeadexprent();
++        head.setCondition(FunctionExprent.negated(head.getCondition()));
++        ifSt.getStats().addWithKey(body, Integer.valueOf(body.id));
++        body.setParent(ifSt);
++        body.setAllParent();
++        bodyEdge.changeSource(ifSt.getFirst());
++        ifSt.setIfstat(body);
++        ifSt.setIfEdge(bodyEdge);
++        jumpEdge.changeSource(ifSt);
++        jumpEdge.explicit = tail.explicit;
++        jumpEdge.labeled = tail.labeled;
++        tail.explicit = false;
++        tail.labeled = false;
++        if (parent.getParent() instanceof SwitchStatement swst && swst.getCaseStatements().contains(parent) && swst.isScopedCase(parent) && !definesAtArmLevel(parent, ifSt)) {
++            swst.unscopeCaseStatement(parent);
++        }
++
++        return true;
++    }
++
++    private static boolean definesAtArmLevel(Statement arm, IfStatement ifSt) {
++        for (Statement st : arm.getStats()) {
++            if (!st.getVarDefinitions().isEmpty()) {
++                return true;
++            }
++
++            List<Exprent> top = st == ifSt ? (ifSt.getHeadexprent() == null ? List.of() : List.of(ifSt.getHeadexprent())) : st.getExprents();
++            if (top != null) {
++                for (Exprent ex : top) {
++                    if (ex.getAllExprents(true, true).stream().anyMatch(sub -> sub instanceof VarExprent var && var.isDefinition())) {
++                        return true;
++                    }
++                }
++            }
++        }
++
++        return false;
++    }
++
++    private static boolean trailingSharesWrittenJump(IfStatement ifSt, List<Statement> trailing) {
++        RootStatement root = ifSt.getTopParent();
++        FullInstructionSequence seq = root == null ? null : methodSequence(root);
++        if (seq == null) {
++            return false;
++        }
++
++        BitSet head = new BitSet();
++        ifSt.getFirst().getOffset(head);
++        if (ifSt.getHeadexprent() != null) {
++            ifSt.getHeadexprent().getBytecodeRange(head);
++        }
++
++        BitSet range = new BitSet();
++
++        for (Statement st : trailing) {
++            st.getOffset(range);
++        }
++
++        if (head.isEmpty() || range.isEmpty()) {
++            return false;
++        }
++
++        int test = -1;
++        int written = -1;
++
++        for (int i = 0; i < seq.length(); i++) {
++            int at = seq.getInstr(i).startOffset;
++            if (head.get(at)) {
++                test = i;
++            }
++
++            if (written < 0 && at >= range.length()) {
++                written = i;
++            }
++        }
++
++        while (written >= 0 && written + 1 < seq.length() && (seq.getInstr(written).opcode == 87 || seq.getInstr(written).opcode == 88)) {
++            written++;
++        }
++
++        if (test < 0 || written < 0 || !(seq.getInstr(test) instanceof JumpInstruction jump) || !(seq.getInstr(written) instanceof JumpInstruction exit) || exit.opcode != 167 && exit.opcode != 200 || jump.destination != exit.destination && jump.destination != written) {
++            return false;
++        } else {
++            for (int i = 0; i < written; i++) {
++                if (seq.getInstr(i).startOffset >= range.nextSetBit(0) && seq.getInstr(i) instanceof JumpInstruction inner && inner.destination == written) {
++                    return true;
++                }
++            }
++
++            return false;
++        }
++    }
++
+     private static boolean invertGuardBreak(Statement parent, IfStatement ifSt) {
+         if (ifSt.iftype != 0 || ifSt.getIfstat() != null || ifSt.isPatternMatched() || ifSt.isLabeled() || ifSt.getParent() != parent) {
+             return false;
+@@ -4842,7 +5093,7 @@ public final class IfHelper {
+     }
+ 
+     private static boolean prettifyIf(IfStatement ifSt) {
+-        if (ifSt.iftype == 1 && ifSt.isPatternMatched() && ifSt.getIfstat() != null && ifSt.getElsestat() != null && exitsAlways(ifSt.getIfstat()) && bindingFreedBeforeElse(ifSt)) {
++        if (ifSt.iftype == 1 && ifSt.isPatternMatched() && ifSt.getIfstat() != null && ifSt.getElsestat() != null && exitsAlways(ifSt.getIfstat()) && (bindingFreedBeforeElse(ifSt) || ifSt.getElsestat() instanceof IfStatement elseIf && conditionStoresBelow(ifSt, elseIf))) {
+             Statement elseStat = ifSt.getElsestat();
+             ifSt.iftype = 0;
+             SequenceStatement seq = new SequenceStatement(ifSt, elseStat);
+@@ -4874,30 +5125,172 @@ public final class IfHelper {
+             Statement ifStat = ifSt.getIfstat();
+             Statement elseStat = ifSt.getElsestat();
+             if (ifStat != null && isExit(ifStat)) {
+-                if (bindingHoistedAbove(ifSt, chainedPatternIf(elseStat))) {
++                if (bindingHoistedAbove(ifSt, chainedPatternIf(elseStat)) || bindingReservedInElse(ifSt)) {
+                     return false;
+-                }
++                } else {
++                    boolean force = ifStat.getExprents().size() == 1 && elseStat.getExprents() != null && elseStat.getExprents().size() > 1;
++                    if (!force) {
++                        if (isExit(elseStat)) {
++                            return false;
++                        }
+ 
+-                boolean force = ifStat.getExprents().size() == 1 && elseStat.getExprents() != null && elseStat.getExprents().size() > 1;
+-                if (!force) {
+-                    if (isExit(elseStat)) {
+-                        return false;
++                        if (elseStat instanceof IfStatement elseIf && elseIf.getIfstat() != null && isExit(elseIf.getIfstat()) && !pastEnclosingElse(ifSt, elseStat)) {
++                            return false;
++                        }
+                     }
+ 
+-                    if (elseStat instanceof IfStatement elseIf && elseIf.getIfstat() != null && isExit(elseIf.getIfstat()) && !pastEnclosingElse(ifSt, elseStat)) {
+-                        return false;
+-                    }
++                    ifSt.iftype = 0;
++                    SequenceStatement seq = new SequenceStatement(ifSt, elseStat);
++                    StatEdge elseEdge = ifSt.getElseEdge();
++                    ifSt.getStats().removeWithKey(Integer.valueOf(elseStat.id));
++                    ifSt.setElsestat(null);
++                    ifSt.setElseEdge(null);
++                    ifSt.replaceWith(seq);
++                    elseEdge.changeSource(ifSt);
++                    seq.setAllParent();
++                    return true;
+                 }
++            }
++        }
+ 
+-                ifSt.iftype = 0;
+-                SequenceStatement seq = new SequenceStatement(ifSt, elseStat);
+-                StatEdge elseEdge = ifSt.getElseEdge();
+-                ifSt.getStats().removeWithKey(Integer.valueOf(elseStat.id));
+-                ifSt.setElsestat(null);
+-                ifSt.setElseEdge(null);
+-                ifSt.replaceWith(seq);
+-                elseEdge.changeSource(ifSt);
+-                seq.setAllParent();
++        return false;
++    }
++
++    private static FullInstructionSequence methodSequence(RootStatement root) {
++        FullInstructionSequence seq = root.mt.getInstructionSequence();
++        if (seq != null) {
++            return seq;
++        }
++
++        ClassesProcessor.ClassNode node = DecompilerContext.getContextProperty(DecompilerContext.CURRENT_CLASS_NODE);
++        if (node == null) {
++            return null;
++        }
++
++        try {
++            root.mt.expandData(node.classStruct);
++        } catch (IOException e) {
++            return null;
++        }
++
++        seq = root.mt.getInstructionSequence();
++        root.mt.releaseResources();
++        return seq;
++    }
++
++    private static boolean bindingReservedInElse(IfStatement ifSt) {
++        RootStatement root = ifSt.getTopParent();
++        int binding = patternBindingSlot(ifSt);
++        if (root == null || binding < 0 || ifSt.getElsestat() == null || ifSt.getHeadexprent() == null) {
++            return false;
++        }
++
++        FullInstructionSequence seq = methodSequence(root);
++        BitSet condition = new BitSet();
++        ifSt.getHeadexprent().getBytecodeRange(condition);
++        BitSet elseRange = new BitSet();
++        ifSt.getElsestat().getOffset(elseRange);
++        if (seq == null || condition.isEmpty() || elseRange.isEmpty()) {
++            return false;
++        }
++
++        boolean positive = false;
++
++        for (int i = 0; i + 1 < seq.length() && !positive; i++) {
++            Instruction instr = seq.getInstr(i);
++            if (instr.opcode == 193 && instr.startOffset >= condition.nextSetBit(0) && instr.startOffset < condition.length() && seq.getInstr(i + 1) instanceof JumpInstruction test && seq.getInstr(i + 1).opcode == 153) {
++                positive = elseRange.get(seq.getInstr(test.destination).startOffset);
++            }
++        }
++
++        if (!positive) {
++            return false;
++        }
++
++        boolean above = false;
++
++        for (int i = 0; i < seq.length(); i++) {
++            int stored = storedSlot(seq.getInstr(i));
++            if (stored >= 0 && elseRange.get(seq.getInstr(i).startOffset)) {
++                if (stored == binding) {
++                    return false;
++                }
++
++                above |= stored > binding;
++            }
++        }
++
++        return above;
++    }
++
++    private static boolean conditionStoresBelow(IfStatement ifSt, IfStatement elseIf) {
++        RootStatement root = ifSt.getTopParent();
++        if (root == null || ifSt.getHeadexprent() == null || elseIf.getHeadexprent() == null) {
++            return false;
++        }
++
++        if (elseIf.getIfstat() == null || elseIf.getElsestat() == null) {
++            return false;
++        }
++
++        FullInstructionSequence seq = methodSequence(root);
++        if (seq == null) {
++            return false;
++        }
++
++        int binding = Integer.MAX_VALUE;
++        List<Exprent> chained = new ArrayList<>(elseIf.getHeadexprent().getCondition().getAllExprents(true, true));
++        chained.add(elseIf.getHeadexprent().getCondition());
++
++        for (Exprent exprent : chained) {
++            if (exprent instanceof FunctionExprent test && test.getFuncType() == FunctionExprent.FunctionType.INSTANCEOF && test.getLstOperands().size() > 2 && test.getLstOperands().get(2) instanceof VarExprent var) {
++                binding = Math.min(binding, originalSlot(var));
++            }
++        }
++
++        BitSet chainedRange = new BitSet();
++        elseIf.getHeadexprent().getBytecodeRange(chainedRange);
++        BitSet thenRange = new BitSet();
++        elseIf.getIfstat().getOffset(thenRange);
++        BitSet elseRange = new BitSet();
++        elseIf.getElsestat().getOffset(elseRange);
++        if (binding == Integer.MAX_VALUE || binding < 0 || chainedRange.isEmpty()) {
++            return false;
++        }
++
++        boolean hoisted = false;
++
++        for (int i = 0; i + 1 < seq.length() && !hoisted; i++) {
++            Instruction instr = seq.getInstr(i);
++            if (instr.opcode == 193 && instr.startOffset >= chainedRange.nextSetBit(0) && instr.startOffset < chainedRange.length() && seq.getInstr(i + 1) instanceof JumpInstruction test && seq.getInstr(i + 1).opcode == 153) {
++                int target = seq.getInstr(test.destination).startOffset;
++                hoisted = thenRange.get(target) && exitsAlways(elseIf.getIfstat()) && thenRange.nextSetBit(0) < elseRange.length() - 1 || elseRange.get(target) && exitsAlways(elseIf.getElsestat()) && elseRange.nextSetBit(0) < thenRange.length() - 1;
++            }
++        }
++
++        if (!hoisted) {
++            return false;
++        }
++
++        Set<Integer> own = new HashSet<>();
++        List<Exprent> head = new ArrayList<>(ifSt.getHeadexprent().getCondition().getAllExprents(true, true));
++        head.add(ifSt.getHeadexprent().getCondition());
++
++        for (Exprent exprent : head) {
++            if (exprent instanceof FunctionExprent test && test.getFuncType() == FunctionExprent.FunctionType.INSTANCEOF && test.getLstOperands().size() > 2 && test.getLstOperands().get(2) instanceof VarExprent var) {
++                own.add(Integer.valueOf(originalSlot(var)));
++            }
++        }
++
++        BitSet range = new BitSet();
++        ifSt.getHeadexprent().getBytecodeRange(range);
++        if (range.isEmpty()) {
++            return false;
++        }
++
++        for (int i = 0; i < seq.length(); i++) {
++            int stored = storedSlot(seq.getInstr(i));
++            if (stored >= 0 && stored <= binding && seq.getInstr(i).startOffset >= range.nextSetBit(0) && seq.getInstr(i).startOffset < range.length() && !own.contains(Integer.valueOf(stored))) {
+                 return true;
+             }
+         }
+--- a/decompiler/modules/decompiler/IfPatternMatchProcessor.java
++++ b/decompiler/modules/decompiler/IfPatternMatchProcessor.java
+@@ -159,7 +159,7 @@ public final class IfPatternMatchProcessor {
+             }
+ 
+             StructLocalVariableTableAttribute.LocalVariable lvt = var.getLVT();
+-            if (slotHeldAbove(attr, lvt)) {
++            if (slotHeldAbove(attr, lvt, statement)) {
+                 return false;
+             } else {
+                 return attr.matchingVars(lvt.getVersion().var).noneMatch(v -> !v.getName().equals(lvt.getName()) && v.getStart() >= lvt.getEnd() && v.getStart() < range.end);
+@@ -208,11 +208,25 @@ public final class IfPatternMatchProcessor {
+         }
+     }
+ 
+-    private static boolean slotHeldAbove(StructLocalVariableTableAttribute attr, StructLocalVariableTableAttribute.LocalVariable lvt) {
++    private static boolean slotHeldAbove(StructLocalVariableTableAttribute attr, StructLocalVariableTableAttribute.LocalVariable lvt, Statement statement) {
+         int slot = lvt.getVersion().var;
+         int start = lvt.getStart();
+         int end = lvt.getEnd();
+-        return attr.getVariables().anyMatch(v -> v.getVersion().var > slot && v.getStart() < start && v.getEnd() > end);
++        return attr.getVariables().anyMatch(v -> v.getVersion().var > slot && v.getStart() < start && v.getEnd() > end && !enclosingBinding(v, statement));
++    }
++
++    private static boolean enclosingBinding(StructLocalVariableTableAttribute.LocalVariable row, Statement statement) {
++        for (Statement up = statement.getParent(); up != null; up = up.getParent()) {
++            if (up instanceof IfStatement outer && outer.getHeadexprent() != null && outer.getIfEdge() != null && getLastExprentWhen(outer.getHeadexprent().getCondition(), true, true) instanceof FunctionExprent iof && iof.getFuncType() == FunctionExprent.FunctionType.INSTANCEOF) {
++                Statement branch = outer.getIfEdge().getDestination();
++                BasicBlockStatement head = branch.getBasichead();
++                if (branch.containsStatement(statement) && head.getExprents() != null && !head.getExprents().isEmpty() && head.getExprents().get(0) instanceof AssignmentExprent store && store.getLeft() instanceof VarExprent bound && bound.getLVT() != null && bound.getLVT().getVersion().var == row.getVersion().var && bound.getLVT().getStart() == row.getStart()) {
++                    return true;
++                }
++            }
++        }
++
++        return false;
+     }
+ 
+     private static Exprent foldedSource(IfStatement statement, Exprent source, Exprent right, Exprent binding, RootStatement root) {
+--- a/decompiler/modules/decompiler/SecondaryFunctionsHelper.java
++++ b/decompiler/modules/decompiler/SecondaryFunctionsHelper.java
+@@ -446,7 +446,6 @@ public final class SecondaryFunctionsHelper {
+                 if (compoundAssignment((AssignmentExprent)exprent, false)) {
+                     ret = exprent;
+                 }
+-
+                 break;
+             case INVOCATION:
+                 InvocationExprent invocationExpr = (InvocationExprent)exprent;
+--- a/decompiler/modules/decompiler/SwitchHelper.java
++++ b/decompiler/modules/decompiler/SwitchHelper.java
+@@ -901,6 +901,7 @@ public final class SwitchHelper {
+ 
+                 SwitchHelper.SyntheticDupVarResult possibleDupVar = SwitchHelper.findSyntheticDupVar(sw);
+ 
++                label153:
+                 for (int i = 0; i < sw.first().getCaseStatements().size(); i++) {
+                     Statement currStat = sw.first().getCaseStatements().get(i);
+                     List<StatEdge> currEdge = sw.first().getCaseEdges().get(i);
+--- a/decompiler/modules/decompiler/stats/IfStatement.java
++++ b/decompiler/modules/decompiler/stats/IfStatement.java
+@@ -1369,7 +1369,7 @@ public class IfStatement extends Statement {
+     }
+ 
+     private boolean writesTrailingContinue(Statement thenBranch, Statement elseBranch, boolean nested) {
+-        if (this.iftype != 1 || thenBranch == null || elseBranch == null || this.isLabeled() || this.headexprent.get(0) == null) {
++        if (this.iftype != 1 || this.patternElse || thenBranch == null || elseBranch == null || this.isLabeled() || this.headexprent.get(0) == null) {
+             return false;
+         }
+ 
+--- a/decompiler/modules/decompiler/stats/SwitchStatement.java
++++ b/decompiler/modules/decompiler/stats/SwitchStatement.java
+@@ -127,6 +127,12 @@ public class SwitchStatement extends Statement {
+         this.armClosesEarly.add(stat);
+     }
+ 
++    public void unscopeCaseStatement(Statement stat) {
++        this.scopedCaseStatements.remove(stat);
++        this.armClosesEarly.remove(stat);
++        this.pinnedBreaks.remove(stat);
++    }
++
+     private StatEdge armBreak(Statement group) {
+         Statement last = group;
+ 
+--- a/decompiler/struct/gen/generics/GenericType.java
++++ b/decompiler/struct/gen/generics/GenericType.java
+@@ -447,6 +447,7 @@ public class GenericType extends VarType {
+                 return genFrom.arguments.isEmpty() || genTo.arguments.isEmpty();
+             }
+ 
++            label90:
+             for (int i = 0; i < genFrom.arguments.size(); i++) {
+                 VarType f = genFrom.arguments.get(i);
+                 VarType t = genTo.arguments.get(i);

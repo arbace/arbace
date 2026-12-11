@@ -11,22 +11,31 @@ printed q.F with F a static final field of q's static type or of its supertypes 
 accessible here, and as before when there is none), or a static field written at the pop's depth, its value evaluated between
 (q.s = v; with q.s = 5 the constant pushed next, the whole value, gives the qualifier to the write).
 
+
+The series' text is in the decompiler's normal form (JV7, 2026-12-11): the tree it makes is the patched decompiler's own output
+for that tree's class files (javac -g), so that check self holds the 281 sources byte for byte and its fixpoint. Each change of
+that form is carried by the patch that last touched its lines, or, for a file whose forms would leave a tree of the series
+that javac refuses, by the last patch that changes the file; every tree of the series compiles. The comments the patches wrote
+and some spellings (constants folded, nested classes qualified, imports) are the printer's.
 --- a/decompiler/modules/decompiler/ExprProcessor.java
 +++ b/decompiler/modules/decompiler/ExprProcessor.java
-@@ -186,9 +186,12 @@ public class ExprProcessor implements CodeConstants {
+@@ -67,6 +67,7 @@ import java.util.BitSet;
+ import java.util.Collections;
+ import java.util.HashMap;
+ import java.util.HashSet;
++import java.util.Iterator;
+ import java.util.LinkedList;
+ import java.util.List;
+ import java.util.Map;
+@@ -186,6 +187,7 @@ public class ExprProcessor implements CodeConstants {
          List<Exprent> exprlist = data.getLstExprents();
          InstructionSequence seq = block.getSeq();
          List<Integer> oldOffsets = alignedOffsets(block);
-+        // Arbace's patch 0013: the qualifiers javac evaluated and popped before a static member (q.s, q.s = v, q.F)
-+        List<Dropped> dropped = new ArrayList<>();
++        List<ExprProcessor.Dropped> dropped = new ArrayList<>();
  
          for (int i = 0; i < seq.length(); i++) {
              Instruction instr = seq.getInstr(i);
-+
-             Integer bytecode_offset = block.getOldOffset(i);
-             Integer lvt_offset = Integer.valueOf(i < oldOffsets.size() ? oldOffsets.get(i) : -1);
-             BitSet bytecode_offsets = null;
-@@ -364,7 +367,16 @@ public class ExprProcessor implements CodeConstants {
+@@ -364,7 +366,15 @@ public class ExprProcessor implements CodeConstants {
                      break;
                  }
                  case 87:
@@ -34,61 +43,39 @@ accessible here, and as before when there is none), or a static field written at
 +                    Exprent popped = stack.pop();
 +                    VarExprent qualifier = droppedQualifier(popped, exprlist);
 +                    if (qualifier != null) {
-+                        // a stack variable of its own: the pop's depth is pushed again before a written field takes it
-+                        VarExprent own = new VarExprent(VarExprent.STACK_BASE + 5000 + i, popped.getExprType(), this.varProcessor);
++                        VarExprent own = new VarExprent(15000 + i, popped.getExprType(), this.varProcessor);
 +                        own.setStack(true);
 +                        exprlist.add(new AssignmentExprent(own, popped, null));
-+                        dropped.add(new Dropped((VarExprent)own.copy(), i, stack.size()));
++                        dropped.add(new ExprProcessor.Dropped((VarExprent)own.copy(), i, stack.size()));
 +                    }
 +
                      if (!exprlist.isEmpty()) {
                          Exprent last = exprlist.get(exprlist.size() - 1);
                          if (last instanceof AssignmentExprent && ((AssignmentExprent)last).getRight() instanceof InvocationExprent) {
-@@ -602,9 +614,78 @@ public class ExprProcessor implements CodeConstants {
+@@ -602,6 +612,53 @@ public class ExprProcessor implements CodeConstants {
                  case 199:
                      exprlist.add(new IfExprent(func7[instr.opcode - 198].getNegative(), stack, bytecode_offsets));
              }
 +
 +            if (!dropped.isEmpty()) {
-+                for (java.util.Iterator<Dropped> it = dropped.iterator(); it.hasNext(); ) {
++                for (Iterator<ExprProcessor.Dropped> it = dropped.iterator(); it.hasNext();) {
 +                    if (attachDropped(it.next(), instr.opcode, i, stack.size(), exprlist)) {
 +                        it.remove();
 +                    }
 +                }
 +            }
-         }
-     }
- 
-+    // a qualifier javac popped: its stack variable, the pop's index, the stack's depth after it, and the constant it was given
-+    private static final class Dropped {
-+        final VarExprent qualifier;
-+        final int at;
-+        final int depth;
-+        ConstExprent constant;
-+        int constantAt = -1;
-+
-+        Dropped(VarExprent qualifier, int at, int depth) {
-+            this.qualifier = qualifier;
-+            this.at = at;
-+            this.depth = depth;
 +        }
 +    }
 +
-+    // the popped value when javac's pop dropped a qualifier: a stack variable whose value (the last assignment) is a local or a
-+    // field read, with no effect of its own
 +    private static VarExprent droppedQualifier(Exprent popped, List<Exprent> exprlist) {
-+        if (popped instanceof VarExprent var && var.isStack() && !exprlist.isEmpty() && exprlist.get(exprlist.size() - 1) instanceof AssignmentExprent last
-+            && last.getLeft() instanceof VarExprent left && left.getIndex() == var.getIndex() && (last.getRight() instanceof VarExprent || last.getRight() instanceof FieldExprent)) {
++        if (popped instanceof VarExprent var && var.isStack() && !exprlist.isEmpty() && exprlist.get(exprlist.size() - 1) instanceof AssignmentExprent last && last.getLeft() instanceof VarExprent left && left.getIndex() == var.getIndex() && (last.getRight() instanceof VarExprent || last.getRight() instanceof FieldExprent)) {
 +            return var;
++        } else {
++            return null;
 +        }
-+
-+        return null;
 +    }
 +
-+    // the dropped qualifier given to the static member that follows it: a constant or a static field read pushed next (q.F,
-+    // q.s), or a static field written at the qualifier's depth, its value evaluated between (q.s = v; q.s = 5, the constant
-+    // pushed next its whole value, takes it from the constant). True when the qualifier is done with
-+    private static boolean attachDropped(Dropped d, int opcode, int i, int depth, List<Exprent> exprlist) {
++    private static boolean attachDropped(ExprProcessor.Dropped d, int opcode, int i, int depth, List<Exprent> exprlist) {
 +        if (i <= d.at) {
 +            return false;
 +        }
@@ -107,34 +94,102 @@ accessible here, and as before when there is none), or a static field written at
 +            }
 +        }
 +
-+        if (opcode == 179 && depth == d.depth && (d.constant == null || i == d.constantAt + 1) && last instanceof AssignmentExprent store
-+            && store.getLeft() instanceof FieldExprent fd && fd.isStatic() && fd.getInstance() == null) {
++        if (opcode == 179 && depth == d.depth && (d.constant == null || i == d.constantAt + 1) && last instanceof AssignmentExprent store && store.getLeft() instanceof FieldExprent fd && fd.isStatic() && fd.getInstance() == null) {
 +            if (d.constant != null) {
 +                d.constant.setDroppedQualifier(null);
 +            }
 +
 +            store.replaceExprent(fd, new FieldExprent(fd.getName(), fd.getClassname(), true, d.qualifier, fd.getDescriptor(), fd.bytecode));
 +            return true;
-+        }
++        } else {
++            return d.constant != null || depth <= d.depth;
+         }
+     }
+ 
+@@ -1403,19 +1460,23 @@ public class ExprProcessor implements CodeConstants {
+         if (leftType.isGeneric()) {
+             GenericType genLeft = (GenericType)leftType;
+             if (rightType.isGeneric()) {
+-                GenericType genRight = (GenericType)rightType;
+-                if (leftType.higherEqualInLatticeThan(rightType)) {
+-                    if ((genLeft.getWildcard() == 4 || genLeft.getWildcard() == 1) && genRight.getWildcard() == 2) {
+-                        boolean ok = true;
+-                        if (genLeft.getWildcard() == 1 && !genLeft.getArguments().isEmpty() && !genRight.getArguments().isEmpty() && leftType.equals(rightType)) {
+-                            ok = false;
+-                        }
++                GenericType genRight;
++                label123: {
++                    genRight = (GenericType)rightType;
++                    if (leftType.higherEqualInLatticeThan(rightType)) {
++                        if ((genLeft.getWildcard() == 4 || genLeft.getWildcard() == 1) && genRight.getWildcard() == 2) {
++                            boolean ok = true;
++                            if (genLeft.getWildcard() == 1 && !genLeft.getArguments().isEmpty() && !genRight.getArguments().isEmpty() && leftType.equals(rightType)) {
++                                ok = false;
++                            }
+ 
+-                        if (ok) {
+-                            return true;
++                            if (ok) {
++                                return true;
++                            }
+                         }
++                        break label123;
+                     }
+-                } else {
 +
-+        return d.constant != null || depth <= d.depth;
+                     if (genLeft.getWildcard() == 1 && genRight.getWildcard() == 2) {
+                         return true;
+                     }
+@@ -1724,6 +1785,20 @@ public class ExprProcessor implements CodeConstants {
+         mapConsts.put(Integer.valueOf(193), FunctionExprent.FunctionType.INSTANCEOF);
+     }
+ 
++    private static final class Dropped {
++        final VarExprent qualifier;
++        final int at;
++        final int depth;
++        ConstExprent constant;
++        int constantAt = -1;
++
++        Dropped(VarExprent qualifier, int at, int depth) {
++            this.qualifier = qualifier;
++            this.at = at;
++            this.depth = depth;
++        }
 +    }
 +
-     private void pushEx(ListStack<Exprent> stack, List<Exprent> exprlist, Exprent exprent) {
-         this.pushEx(stack, exprlist, exprent, null);
-     }
+     public enum NullCastType {
+         CAST(true),
+         DONT_CAST(false),
 --- a/decompiler/modules/decompiler/exps/ConstExprent.java
 +++ b/decompiler/modules/decompiler/exps/ConstExprent.java
-@@ -46,6 +46,8 @@ public class ConstExprent extends Exprent {
+@@ -6,6 +6,9 @@ import decompiler.main.collectors.ImportCollector;
+ import decompiler.modules.decompiler.ExprProcessor;
+ import decompiler.modules.decompiler.ValidationHelper;
+ import decompiler.struct.StructClass;
++import decompiler.struct.StructField;
++import decompiler.struct.attr.StructConstantValueAttribute;
++import decompiler.struct.attr.StructGeneralAttribute;
+ import decompiler.struct.consts.PooledConstant;
+ import decompiler.struct.consts.PrimitiveConstant;
+ import decompiler.struct.gen.CodeType;
+@@ -19,6 +22,7 @@ import decompiler.struct.match.MatchNode;
+ import decompiler.util.InterpreterUtil;
+ import decompiler.util.TextBuffer;
+ import decompiler.util.TextUtil;
++import java.util.ArrayDeque;
+ import java.util.BitSet;
+ import java.util.Collections;
+ import java.util.HashMap;
+@@ -46,6 +50,7 @@ public class ConstExprent extends Exprent {
      private boolean namedUnqualified = false;
      private boolean namedStatic = false;
      private String namedLocal;
-+    // Arbace's patch 0013: the qualifier javac evaluated and dropped before this constant (q.F, F a constant variable)
 +    private Exprent droppedQualifier;
      private int namedOffset = 0;
      private List<String> namedBits;
      private List<String> namedBitDescriptors;
-@@ -177,6 +179,7 @@ public class ConstExprent extends Exprent {
+@@ -177,6 +182,7 @@ public class ConstExprent extends Exprent {
          copy.namedBits = this.namedBits;
          copy.namedBitDescriptors = this.namedBitDescriptors;
          copy.keepLiterals = this.keepLiterals;
@@ -142,7 +197,7 @@ accessible here, and as before when there is none), or a static field written at
          return copy;
      }
  
-@@ -192,9 +195,96 @@ public class ConstExprent extends Exprent {
+@@ -192,9 +198,92 @@ public class ConstExprent extends Exprent {
  
      @Override
      public List<Exprent> getAllExprents(List<Exprent> list) {
@@ -168,9 +223,6 @@ accessible here, and as before when there is none), or a static field written at
 +        this.droppedQualifier = qualifier;
 +    }
 +
-+    // Arbace's patch 0013 (the decompiler route's t05905): javac compiles q.F, F a static constant variable, to q's evaluation, a
-+    // pop and F's value. The constant is printed q.F again, F a static final field of q's static type (or of its supertypes)
-+    // whose ConstantValue is this constant's, accessible here: any such field compiles to the same value. Null when there is none
 +    private FieldExprent qualifiedConstant() {
 +        VarType type = this.droppedQualifier.getExprType();
 +        if (type == null || type.type != CodeType.OBJECT || type.arrayDim != 0 || type.value == null || this.value == null) {
@@ -179,9 +231,10 @@ accessible here, and as before when there is none), or a static field written at
 +
 +        ClassesProcessor.ClassNode node = DecompilerContext.getContextProperty(DecompilerContext.CURRENT_CLASS_NODE);
 +        String here = node == null ? null : node.classStruct.qualifiedName;
-+        java.util.ArrayDeque<String> todo = new java.util.ArrayDeque<>();
++        ArrayDeque<String> todo = new ArrayDeque<>();
 +        Set<String> seen = new HashSet<>();
 +        todo.add(type.value);
++
 +        while (!todo.isEmpty()) {
 +            String name = todo.poll();
 +            StructClass cl = seen.add(name) ? DecompilerContext.getCurrentContext().structContext.getClass(name) : null;
@@ -189,9 +242,9 @@ accessible here, and as before when there is none), or a static field written at
 +                continue;
 +            }
 +
-+            for (decompiler.struct.StructField fd : cl.getFields()) {
++            for (StructField fd : cl.getFields()) {
 +                if (fd.hasModifier(8) && fd.hasModifier(16) && accessible(fd, cl.qualifiedName, here)) {
-+                    decompiler.struct.attr.StructConstantValueAttribute attr = fd.getAttribute(decompiler.struct.attr.StructGeneralAttribute.ATTRIBUTE_CONSTANT_VALUE);
++                    StructConstantValueAttribute attr = fd.getAttribute(StructGeneralAttribute.ATTRIBUTE_CONSTANT_VALUE);
 +                    PrimitiveConstant value = attr == null ? null : cl.getPool().getPrimitiveConstant(attr.getIndex());
 +                    if (value != null && sameStackValue(this.value, value.value, fd.getDescriptor())) {
 +                        return new FieldExprent(fd.getName(), cl.qualifiedName, true, this.droppedQualifier, FieldDescriptor.parseDescriptor(fd.getDescriptor()), this.bytecode);
@@ -209,37 +262,35 @@ accessible here, and as before when there is none), or a static field written at
 +        return null;
 +    }
 +
-+    private static boolean accessible(decompiler.struct.StructField fd, String owner, String here) {
++    private static boolean accessible(StructField fd, String owner, String here) {
 +        if (fd.hasModifier(1) || here == null) {
 +            return true;
 +        }
 +
-+        String top = here.contains("$") ? here.substring(0, here.indexOf('$')) : here;
-+        String ownerTop = owner.contains("$") ? owner.substring(0, owner.indexOf('$')) : owner;
++        String top = here.contains("$") ? here.substring(0, here.indexOf(36)) : here;
++        String ownerTop = owner.contains("$") ? owner.substring(0, owner.indexOf(36)) : owner;
 +        if (fd.hasModifier(2)) {
 +            return top.equals(ownerTop);
 +        }
 +
-+        int a = here.lastIndexOf('/');
-+        int b = owner.lastIndexOf('/');
++        int a = here.lastIndexOf(47);
++        int b = owner.lastIndexOf(47);
 +        return (a < 0 ? "" : here.substring(0, a)).equals(b < 0 ? "" : owner.substring(0, b));
 +    }
 +
-+    // the same value on the operand stack: an int-family field's (int, short, char, byte, boolean) value an Integer, as are the
-+    // constant's of those types
 +    private static boolean sameStackValue(Object mine, Object field, String descriptor) {
-+        Object a = mine instanceof Character c ? Integer.valueOf(c) : mine instanceof Boolean z ? Integer.valueOf(z ? 1 : 0) : mine;
++        Object a = mine instanceof Character c ? Integer.valueOf(c) : (mine instanceof Boolean z ? Integer.valueOf(z ? 1 : 0) : mine);
 +        if (a instanceof Integer && !"ISCBZ".contains(descriptor)) {
 +            return false;
++        } else {
++            return a != null && a.equals(field);
 +        }
-+
-+        return a != null && a.equals(field);
 +    }
 +
      private static boolean namesOwner(String owner) {
          ClassesProcessor.ClassNode node = DecompilerContext.getContextProperty(DecompilerContext.CURRENT_CLASS_NODE);
          StructClass cl = node == null ? DecompilerContext.getContextProperty(DecompilerContext.CURRENT_CLASS) : node.classStruct;
-@@ -225,6 +315,13 @@ public class ConstExprent extends Exprent {
+@@ -225,6 +314,13 @@ public class ConstExprent extends Exprent {
              return buf.appendCastTypeName(ExprProcessor.getRawCastTypeName(this.constType), this.constType);
          }
  
@@ -253,7 +304,7 @@ accessible here, and as before when there is none), or a static field written at
          if (this.namedLocal != null) {
              return buf.append(this.namedLocal);
          }
-@@ -680,6 +777,7 @@ public class ConstExprent extends Exprent {
+@@ -680,6 +776,7 @@ public class ConstExprent extends Exprent {
  
      @Override
      public void getBytecodeRange(BitSet values) {
@@ -263,13 +314,12 @@ accessible here, and as before when there is none), or a static field written at
  
 --- a/decompiler/modules/decompiler/exps/FieldExprent.java
 +++ b/decompiler/modules/decompiler/exps/FieldExprent.java
-@@ -250,7 +250,16 @@ public class FieldExprent extends Exprent {
+@@ -250,7 +250,15 @@ public class FieldExprent extends Exprent {
                  return buf;
              }
  
 -            if (this.useQualifiedStatic()) {
 +            if (this.instance != null) {
-+                // Arbace's patch 0013: a static field through an expression javac evaluated and dropped (q.s, q.F)
 +                this.instance.setIsQualifier();
 +                TextBuffer qual = this.instance.toJava(indent);
 +                if (this.instance.getPrecedence() > this.getPrecedence()) {
