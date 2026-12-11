@@ -2028,3 +2028,48 @@ every run light. The loader takes the JVMS's verdict on the 39 of `:hotspot-diff
   `974f4c8d...` before, `430dd785...` after (stage 0's `4ffa2d66...`, `155e1e02...`): `arbace/lang` moves it, the window's build
   carries it. Beside: `test/jvm/eval_cases.ae`'s last form closed the `let` one paren early (its `(System/exit 0)` a form of its
   own, then a stray paren the script never read), closed in place.
+
+## As built: javad on Arbace runs, patch 0007 (2026-12-10, branch `javad-fix-1210`)
+
+On branch `javad-fix-1210` from `mac/batch-1210` `b993dae14`. The batch's build of javad (`bin/javad build`, series `751a9995`) threw
+a `NullPointerException` in `StructContext.getSentinel` on every input. **The cause**: `StructContext.getClass` caches each name's
+`StructClass` in a `ConcurrentHashMap`, which holds no null, so a name no unit holds is cached as a sentinel `StructClass` compared
+by identity alone (getClass returns null for it). alliin (Vineflower's code) made the sentinel by parsing its own class file,
+`StructContext.class`, read with `Class.getResourceAsStream`; an Arbace program holds no class files, so the stream was nil.
+**The choice: (a), a patch.** `jvm/alliin/patches/0007-sentinel-without-resource.patch` makes the sentinel
+`StructClass.sentinel()` (a package-private factory over the private constructor: no name, no superclass, no interfaces, fields,
+methods or attributes) and drops the read. (b), `StructContext.class` as a program resource, was declined: the class file would be
+javac's output of alliin's own source carried into the program to be parsed for nothing but its identity, a build artefact standing
+in for a constant. The sentinel's content reaches the output nowhere: its only other reader, `getSubclasses` (each cached value by
+its superclass), now skips it (a null superclass), and alliin's sentinel, a `java/lang/Object` subclass there with no bridge method,
+was skipped by `ClassWriter.inheritedBridgeParameters`, getSubclasses' one caller, all the same. The patch is written as the
+decompiler prints it, so the fixpoint holds on the stand-in (the JVM's alliin of the patched sources, series `c202a149`): `bin/javad
+check --standin self` 281 of 281 sources byte for byte the patched tree, 445 of 445 class files of round 1 equal to round 0's; `check
+--standin p1` plain and `-g` byte for byte the record (`3ae17012`, `e1380b6f`): the series 0001-0007 leaves P1's output alliin's.
+
+The rest of the fixes: `bin/javad`'s `origins` (`grep && echo` as a loop's last command ended it with status 1 for a file the last
+patch does not change, which `pipefail` and `set -e` made the script's: `vendor convert` and `verify` stopped at once) is an `if`.
+`check p1` with a series (the record is alliin's JVM run of the unpatched sources and names no patched build): the unpatched stand-in
+is held to the record first, then javad's output tree is held byte for byte, file for file, to the patched stand-in's (the same JVM
+build of the patched sources), the patched reference's distance from the record printed; the negative control is judged against
+the `-g` reference the run holds. `check --standin [p1] [self]` puts the stand-in in javad's place (self: a patch's fixpoint before
+javad is built). `vendor convert` (javac's tool `a6ccf528`, reader `a3ff113d`): 281 files, 0 failed, 268 read natively, 13 again by
+javac; only `StructClass.ae` and `StructContext.ae` changed, the other 313 forms byte for byte the committed ones under the new reader
+hash; forms `3351e359`; `vendor verify` (a fresh read, 8 chunks) byte for byte, `forms.edn` the read's.
+
+**javad on the batch's runtime, 2026-12-10 (the race).** javad built on the batch's runtime (gate `983d84106b71`, program key moved by
+its own forms alone: 1,084 s, j2g 431 s, build-go 644 s, peak RSS 37.7 GB, 888 MB) no longer throws the NPE, but its output is wrong
+and changes from run to run: `check p1` fails plain and `-g` (stray `return;` lines, inverted ifs, methods "Couldn't be decompiled" with
+a `ConcurrentModificationException` or a `NullPointerException`, at times "Unable to decompile class" for ArrayList itself), each run's
+digest another, with `--thread-count=1` and `GOMAXPROCS=1` too; `check self` stops at Go's out of memory under `ulimit -v 8G` (6.2 GB in
+use); `source repros` 26 of 26 same code, but the text level differs in one file (a stray `return;` in `PreStepOperandControl`'s
+constructor); the stand-in is the same on every run and under `-XX:hashCode=0`, 2, 3 and 4 (identity hashes are no cause).
+**The cause is jrt's**, not alliin's: `ALLIIN_TRACE` shows each method decompiled twice at once, even for one class with one thread.
+jrt's `ForkJoinPool` starts a worker for each `submit`, and alliin's `waitForAll` calls `future.get()` at once: when the joiner claims
+the task first (`complete`, `tryRun`) it runs it, and the worker's `runForked`, finding it `fjRunning`, ran `exec` again beside it (its
+branch for a CountedCompleter forked again after an `exec` that returned false, which cannot tell a parked task from one running
+elsewhere now). Any program that submits and gets races so. The fix (the coordinator's decision: the runtime, not an alliin patch) is
+the branch `jrt-fj-1210`: each task counts the runs owed to the workers started for it, a joiner that claims the task takes one, a
+worker runs only for a push left (one run a submit or fork, as the JDK's queue gives it; re-forks still run), with jrt's regression test
+`TestForkJoinSubmitRunsOnce`. It moves `gate_key` and the runtime's key, so it goes in with the next window's build; javad is rebuilt,
+and `check p1`, `check self` (under the lock), the repros and JV7's AOT route run, on that build. No AOT route ran on the batch's runtime.
