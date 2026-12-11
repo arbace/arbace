@@ -114,9 +114,16 @@
                iface? (-> (dissoc :abstract) (assoc :interface true))
                annotation? (-> (dissoc :interface) (assoc :annotation true))
                record? (-> (assoc :record true) (dissoc :final)))
-        ;; a record's components are its fields' (the Record attribute); its fields stay written
+        ;; a record's components are its fields' (the Record attribute)
         comps (when record? (mapv (fn [[_ {:keys [name desc]}]] (with-meta (symbol (t/member-name name)) {:tag (t/desc-sym desc)}))
                                   record))
+        ;; the components vector gives the private final fields (SPEC 4.11; arbace.classes.analyze derives them always, as a
+        ;; record's source cannot declare an instance field): a component's field written again was declared twice, which j2g's
+        ;; Go refuses (F_x redeclared, aot-b2j-1210's proof 8); lift-field writes no annotation or signature such a field could lose
+        comp-names (set (map str comps))
+        fields (if record?
+                 (remove (fn [[_ {:keys [access name]}]] (and (not (has? access 0x0008)) (comp-names (t/member-name name)))) fields)
+                 fields)
         opts (concat (cond
                        iface? (when (seq interfaces) [:extends (mapv t/class-sym interfaces)])
                        :else (concat (when-not (or record? (= super "java/lang/Object") (nil? super))
@@ -149,6 +156,34 @@
                  (when (and outer (contains? lifted outer) (str/starts-with? name (str outer "$"))
                             (< (inc (count outer)) (count name)))
                    outer))
+        kids (group-by #(parent (:info (lifted %))) (sort (keys lifted)))
+        build (fn build [n]
+                (let [{:keys [form info]} (lifted n)
+                      form (if-let [o (parent info)] (set-name form (symbol (subs n (inc (count o))))) form)]
+                  (concat form (map build (get kids n)))))]
+    (mapv build (get kids nil))))
+
+(defn- readable-simple?
+  "Whether s, printed as a symbol, reads back as that symbol (a member class's name in a file of Java forms: an anonymous
+  class's 1 reads as a number, a local class's 1Local not at all)."
+  [^String s]
+  (and (seq s)
+       (let [r (try (read-string s) (catch Throwable _ nil))]
+         (and (symbol? r) (nil? (namespace r)) (= s (name r))))))
+
+(defn assemble-printable
+  "assemble's top-level Java forms for a file (bin/b2j lift -o, the AOT route's input to j2g, which reads the forms back): each
+  class a member class of its nearest lifted enclosing class (its outer, else that one's outer, ...) whose binary name's suffix
+  after it reads back as a symbol (an anonymous class EnumsRecords$Op$1 a member Op$1 of EnumsRecords, not 1 of Op), so that
+  the nest's private access holds, as assemble's nesting gives it in the interpreter; a class with no such enclosing class (an
+  anonymous or local class of a top-level class: Main$1, Main$1Local) keeps its own top-level form. [forms {name info}]."
+  [lifted]
+  (let [parent (fn [{:keys [name outer]}]
+                 (loop [o outer]
+                   (when (and o (contains? lifted o) (str/starts-with? name (str o "$")))
+                     (if (readable-simple? (subs name (inc (count o))))
+                       o
+                       (recur (:outer (:info (lifted o))))))))
         kids (group-by #(parent (:info (lifted %))) (sort (keys lifted)))
         build (fn build [n]
                 (let [{:keys [form info]} (lifted n)

@@ -696,7 +696,22 @@
               r (lift-class b)]
           (one (try (:this (second (sym/lift (full/decode b)))) (catch Throwable _ p)) (if (map? r) r {:form r})))
         (let [lifted (lift-closure (path-bytes p) (path-classes p))]
-          (doseq [nm (sort (keys lifted))] (one nm (lifted nm))))))
+          (if-not out
+            (doseq [nm (sort (keys lifted))] (one nm (lifted nm)))
+            ;; -o DIR: a file a top-level class, as j2g reads Java forms (the AOT route, bin/jvmi aot-b2j): its nest's member
+            ;; classes nested in it (klass/assemble-printable: the nest's private access, as define-lifted's assembly gives it in
+            ;; the interpreter) and, in a named package, an in-ns of the package first (without one j2g's world takes the file as
+            ;; the unnamed package's and declares t/C under the binary name "t.C"); a refused class its line, as before
+            (let [ok (into {} (remove (comp :refused val) lifted))]
+              (doseq [nm (sort (keys lifted)) :let [r (lifted nm)] :when (:refused r)] (one nm r))
+              (swap! n + (count ok))
+              (doseq [form (klass/assemble-printable ok)
+                      :let [cn (str (second form))
+                            i (.lastIndexOf cn ".")
+                            f (File. ^String out (str (str/replace cn "." "/") ".ae"))]]
+                (.mkdirs (.getParentFile f))
+                (spit f (str (when (pos? i) (str "(in-ns '" (subs cn 0 i) ")\n\n"))
+                             (with-out-str (binding [*print-meta* true] (prn form)))))))))))
     (.println System/err (str "b2j: lifted " (- @n @bad) " of " @n " classes, " @bad " refused"))
     (.flush System/err)
     (System/exit (if (pos? @bad) 3 0))))
