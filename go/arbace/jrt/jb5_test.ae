@@ -215,6 +215,45 @@ a multi-code-point fold: bits 48 and up not 0), else the code point.\n"
     (when (!= got "!java.lang.IllegalArgumentException: name must be non-empty or null")
       (.Errorf t "empty name: %s" got))))
 
+(go/func TestJB5ClassLoaderProtectedTable
+  "TestJB5ClassLoaderProtectedTable: jls-jb5-1211. ClassLoader's protected methods are declared members of its table, as a
+subclass's class files resolve them (JB5Lang's Named.getClassLoadingLock, a NoSuchMethodError before): getClassLoadingLock,
+findClass(module, name) and findLibrary through the class interface (virtual), the final findLoadedClass and resolveClass
+on the receiver's struct (Self_ClassLoader); each found by getDeclaredMethod, protected (final), and invoked on a loader
+object. The negative control: getMethod (public alone) finds none of them.\n"
+  [^{:tag (* testing/T)} t]
+  (let [b (addr (lit builtinLoader :cls appLoader_class))
+        l (addr (.-ClassLoader b))
+        s1 (fn ^{:tag (* RefArray)} [] (RefArrayOf Class_class String_class))
+        dm (fn ^{:tag (* Method)} [^string n ^{:tag (* RefArray)} ps] (.GetDeclaredMethod_String_Class1__Method ClassLoader_class (Str n) ps))
+        args1 (fn ^{:tag (* RefArray)} [^any x] (RefArrayOf Object_class x))]
+    (.Ctor_String_ClassLoader l b (Str "jb5") nil)
+    (let [m (dm "getClassLoadingLock" (s1))
+          k (.Invoke_O_O1__O m b (args1 (Str "a.B")))]
+      (when (!= (.GetModifiers__I m) AccProtected)
+        (.Errorf t "getClassLoadingLock: modifiers %d" (.GetModifiers__I m)))
+      ;; the built-in loaders' class is parallel capable: the name's own lock object, the same on each call
+      (when (or (== k nil) (== k b) (!= k (.GetClassLoadingLock_String__O l (Str "a.B"))))
+        (.Errorf t "getClassLoadingLock invoked: not the name's lock")))
+    (let [m (dm "findClass" (RefArrayOf Class_class String_class String_class))]
+      (when (or (!= (.GetModifiers__I m) AccProtected) (!= (.Invoke_O_O1__O m b (RefArrayOf Object_class (Str "m") (Str "a.B"))) nil))
+        (.Errorf t "findClass(module, name): not protected answering null")))
+    (let [m (dm "findLibrary" (s1))]
+      (when (or (!= (.GetModifiers__I m) AccProtected) (!= (.Invoke_O_O1__O m b (args1 (Str "z"))) nil))
+        (.Errorf t "findLibrary: not protected answering null")))
+    (let [m (dm "findLoadedClass" (s1))]
+      (when (or (!= (.GetModifiers__I m) (bit-or AccProtected AccFinal)) (!= (.Invoke_O_O1__O m b (args1 (Str "a.B"))) nil))
+        (.Errorf t "findLoadedClass: not protected final answering null")))
+    (let [m (dm "resolveClass" (RefArrayOf Class_class Class_class))
+          got (res (fn ^string [] (.Invoke_O_O1__O m b (args1 nil)) "ok"))]
+      (when (not (strings/HasPrefix got "!java.lang.reflect.InvocationTargetException"))
+        (.Errorf t "resolveClass(null): %s, want its NullPointerException wrapped" got)))
+    ;; the negative control: getMethod (public alone) finds none of them
+    (range [_ n (lit (slice string) "getClassLoadingLock" "findLibrary" "findLoadedClass")]
+      (let [got (res (fn ^string [] (.GetMethod_String_Class1__Method ClassLoader_class (Str n) (s1)) "found"))]
+        (when (not (strings/HasPrefix got "!java.lang.NoSuchMethodException"))
+          (.Errorf t "getMethod(%s): %s, want NoSuchMethodException" n got))))))
+
 (go/func jb5Until "jb5Until polls ok until it holds, at most 5 s.\n" ^bool [^{:tag (func [] [bool])} ok]
   (for [i 0] (< i 5000) (inc! i)
     (when (ok)
