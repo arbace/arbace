@@ -818,7 +818,9 @@
 ;; EventListener_class" and "undefined: jrt.ReentrantLock_I"). The fixture test/j2g/unit/cutworld: p.Amount and p.Listener
 ;; outside the world (cut classes of arbace/lang) over the world's Number, Executor (RandomAccess until the edge's re-record of
 ;; 2026-12-10, 1a6b0075c, dropped it: java-dyn-1211) and InvocationHandler; p.Seg, abstract,
-;; over jrt's hand-written ReentrantLock, extended by p.StrongSeg. jrt's scan is the checkout's go/arbace/jrt.
+;; over jrt's hand-written ReentrantLock, extended by p.StrongSeg. jrt's scan is the checkout's go/arbace/jrt. Since java-dyn-1211
+;; ReentrantLock has its class interface (go/arbace/jrt/locks.ae): the leaf checks run on the scan without ReentrantLock_I (the
+;; leaf as it was), the class interface's on the checkout's.
 
 (defn test-cut-world []
   (let [e (edge/read-edge "jdk/edge.edn")
@@ -834,13 +836,21 @@
                      (binding [m/*w* mw env/*declared* (:classes e)
                                code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
                        (try (f) (catch Throwable t (str "threw: " t))))))
+        ;; ReentrantLock a leaf again: jrt's scan without its class interface
+        mw-leaf (let [w (-> mw (update :jrt update :types dissoc "ReentrantLock_I") (update :jrt update :interfaces dissoc "ReentrantLock_I")
+                            (assoc :vmethods-cache (atom {}) :trivial-cache (atom {})))]
+                  (assoc w :subclass-index (m/make-subclass-index w)))
+        in-leaf (fn [f] (in #(binding [m/*w* mw-leaf] (f))))
         info (fn [form] (when (seq? form) (apply hash-map (drop 2 (second (second (nth form 2)))))))
         cut (fn [pkg n] (info (first (in #(vec (out/cut-forms pkg [n]))))))
         amount (cut :lang "p/Amount")
         listener (cut :lang "p/Listener")
-        seg-i (in #(some (fn [f] (when (and (seq? f) (= 'go/type (first f)) (str/ends-with? (str (second f)) "_I")) f))
-                         (decls/class-forms "p/Seg")))
-        elems (when (seq? seg-i) (set (map #(if (seq? %) (str (first %)) (str %)) (rest (nth seg-i 2)))))]
+        seg-iface (fn [] (some (fn [f] (when (and (seq? f) (= 'go/type (first f)) (str/ends-with? (str (second f)) "_I")) f))
+                               (decls/class-forms "p/Seg")))
+        seg-i (in-leaf seg-iface)
+        elems (when (seq? seg-i) (set (map #(if (seq? %) (str (first %)) (str %)) (rest (nth seg-i 2)))))
+        seg-nl (in seg-iface)
+        elems-nl (when (seq? seg-nl) (set (map #(if (seq? %) (str (first %)) (str %)) (rest (nth seg-nl 2)))))]
     (check "cut world: a cut class of arbace/lang names the world's superclass as jrt/Number_class"
            (= 'jrt/Number_class (:Super amount)) (pr-str amount))
     (check "cut world: and its interfaces as jrt/Executor_class, jrt/InvocationHandler_class (Go: jrt.X_class)"
@@ -866,6 +876,11 @@
            (and (set? elems) (contains? elems "jrt/Lock") (not (contains? elems "Lock__V"))
                 (= 1 (count (filter #(and (seq? %) (= "Unlock__V" (str (first %)))) (rest (nth seg-i 2))))))
            (pr-str seg-i))
+    (check "hw super with a class interface (java-dyn-1211): Seg's interface embeds jrt/ReentrantLock_I, ReentrantLock's methods
+      not declared again (IsLocked__Z, GetOwner__Thread); control: the leaf's above declares them"
+           (and (set? elems-nl) (contains? elems-nl "jrt/ReentrantLock_I") (not (contains? elems-nl "IsLocked__Z"))
+                (not (contains? elems-nl "GetOwner__Thread")) (contains? elems "IsLocked__Z"))
+           (pr-str seg-nl))
     ;; JB5 gave jrt's struct getOwner (GetOwner__Thread); getQueuedThreads, protected and over a Collection, is j2g's support
     ;; function J2g_ReentrantLockGetQueuedThreads, not a method of the struct
     (check "hw leaf super: a method jrt's struct has since JB5 is declared (getOwner, protected: GetOwner__Thread)"
@@ -874,7 +889,7 @@
            (and (set? elems) (not-any? #(str/starts-with? % "GetQueuedThreads") elems)) (pr-str elems))
     ;; a dynamic class's slot result (dyn/convert-result): Ghidra's docking interfaces return java.awt.Component, a cut
     ;; class of jrt with no jrt.Component_Cast
-    (let [cr (fn [d] (in #(#'dyn/convert-result 'r d)))]
+    (let [cr (fn [d] (in-leaf #(#'dyn/convert-result 'r d)))]
       (check "dyn result: a class outside the world (java.awt.Component, Go's any) is the result itself, no C_Cast"
              (= 'r (cr "Ljava/awt/Component;")) (pr-str (cr "Ljava/awt/Component;")))
       (check "dyn result: an array of one is jrt.As[*jrt.RefArray]"
@@ -882,6 +897,8 @@
       (check "dyn result: jrt's hand-written class without a C_Cast (ReentrantLock) is jrt.As[*jrt.ReentrantLock]"
              (= '((inst jrt/As (* jrt/ReentrantLock)) r) (cr "Ljava/util/concurrent/locks/ReentrantLock;"))
              (pr-str (cr "Ljava/util/concurrent/locks/ReentrantLock;")))
+      (check "dyn result: with its class interface (java-dyn-1211) jrt.As[jrt.ReentrantLock_I]"
+             (= '((inst jrt/As jrt/ReentrantLock_I) r) (in #(#'dyn/convert-result 'r "Ljava/util/concurrent/locks/ReentrantLock;"))))
       (check "dyn result: control: a class of the world is its C_Cast (jrt/Number_Cast)"
              (= '(jrt/Number_Cast r) (cr "Ljava/lang/Number;")) (pr-str (cr "Ljava/lang/Number;"))))))
 
@@ -2347,7 +2364,11 @@
   ["java/lang/ClassValue" "java/util/ListResourceBundle" "java/util/spi/AbstractResourceBundleProvider"
    "java/net/spi/URLStreamHandlerProvider" "java/net/spi/InetAddressResolverProvider" "java/lang/module/ModuleReference"])
 
-(def ^:private dyn1211-jrt ["java/util/Date" "java/util/concurrent/ForkJoinTask" "java/lang/reflect/AccessibleObject"])
+(def ^:private dyn1211-jrt ["java/util/Date" "java/util/concurrent/ForkJoinTask" "java/lang/reflect/AccessibleObject"
+                            ;; made non-leaf for it (go/arbace/jrt/locks.ae)
+                            "java/util/concurrent/locks/ReentrantLock" "java/util/concurrent/locks/ReentrantReadWriteLock"
+                            "java/util/concurrent/locks/ReentrantReadWriteLock$ReadLock"
+                            "java/util/concurrent/locks/ReentrantReadWriteLock$WriteLock"])
 
 (defn- jrt-class-interface?
   "Is n jrt's hand-written class (go/arbace/jrt/manifest.edn) with a class interface C_I in go/arbace/jrt?"
@@ -2368,7 +2389,7 @@
            (every? listed all) (pr-str (remove listed all)))
     (check "class-supers-1211: the translated ones are classes of jdk/forms, not final, not interfaces, not jrt's"
            (every? ok? dyn1211-translated) (pr-str (remove ok? dyn1211-translated)))
-    (check "class-supers-1211: jrt's hand-written ones have their class interfaces (Date_I, ForkJoinTask_I, AccessibleObject_I)"
+    (check "class-supers-1211: jrt's hand-written ones have their class interfaces (Date_I, ForkJoinTask_I, AccessibleObject_I, the locks')"
            (every? ci? dyn1211-jrt) (pr-str (remove ci? dyn1211-jrt)))
     (check "class-supers-1211: negative controls: jrt's AtomicInteger (no class interface) and a translated class fail the
       class-interface judge; ModuleDescriptor (final) fails the translated judge and is not listed"
