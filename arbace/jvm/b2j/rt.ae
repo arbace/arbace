@@ -114,6 +114,57 @@
             (let [p (.putIfAbsent m key r)]
               (Rt/condyGive (if (some? p) (cast Object/1 p) r)))))))
 
+;; invokedynamic call sites of a bootstrap method b2j lifts no other way, the class file's own too (JVMS 5.4.3.6; the loader's
+  ;; BytecodeCode.linkIndy and indyBootstrap, kind 10): each linked once per class and site (key: the method and the
+  ;; instruction), its CallSite given at every later execution; a LinkageError of the linkage kept for the site and thrown again
+  ;; (HotSpot's save_and_throw_indy_exc), any other throwable not kept. The errors are jdk26u's: the site's MethodType resolved
+  ;; first; an Error thrown as it is; the bootstrap's exception, or a value that is not a CallSite, in a BootstrapMethodError
+  ;; "bootstrap method initialization exception" (BootstrapMethodInvoker.java:187); a null value or a CallSite of another type
+  ;; in "CallSite bootstrap method initialization exception" (CallSite.java:339). f is b2j's lifted call of the bootstrap's
+  ;; handle with a Lookup on c, the name, the MethodType it is given and the static arguments.
+  (field ^:private ^:static ^java.util.WeakHashMap indys (java.util.WeakHashMap.))
+
+  (method ^:public ^:static ^java.lang.invoke.CallSite indy [^Class c ^String key ^String desc ^java.util.function.Function f]
+    (let [m (cast java.util.concurrent.ConcurrentHashMap
+                  (locking Rt/indys
+                    (let [x (.get Rt/indys c)]
+                      (if (some? x) x (let [y (java.util.concurrent.ConcurrentHashMap.)] (.put Rt/indys c y) y)))))
+          e (.get m key)]
+      (if (some? e)
+          (Rt/indyGive e)
+          (let [r (try (Rt/indyLink c desc f) (catch LinkageError t t))
+                p (.putIfAbsent m key r)]
+            (Rt/indyGive (if (some? p) p r))))))
+
+  (method ^:private ^:static ^java.lang.invoke.CallSite indyGive [e]
+    (when (instance? Throwable e) (throw (cast Throwable e)))
+    (cast java.lang.invoke.CallSite e))
+
+  (method ^:private ^:static ^java.lang.invoke.CallSite indyLink [^Class c ^String desc ^java.util.function.Function f]
+    (let [mt (try (java.lang.invoke.MethodType/fromMethodDescriptorString desc (.getClassLoader c))
+                  (catch Throwable t
+                    (if (instance? Error t)
+                        (throw t)
+                        (throw (.initCause (arbace.lang.Bytecode/error 10 "bootstrap method initialization exception") t)))))
+          v (try
+              (let [v (.apply f mt)]
+                (when (and (some? v) (not (instance? java.lang.invoke.CallSite v)))
+                  (throw (ClassCastException. (java-str "Cannot cast " (.getName (.getClass v)) " to java.lang.invoke.CallSite"))))
+                v)
+              (catch Throwable t
+                (if (instance? Error t)
+                    (throw t)
+                    (throw (.initCause (arbace.lang.Bytecode/error 10 "bootstrap method initialization exception") t)))))]
+      (when (nil? v)
+        (throw (.initCause (arbace.lang.Bytecode/error 10 "CallSite bootstrap method initialization exception")
+                           (ClassCastException. "CallSite bootstrap method failed to produce an instance of CallSite"))))
+      (let [cs (cast java.lang.invoke.CallSite v)]
+        (when (not (.equals (.type cs) mt))
+          (throw (.initCause (arbace.lang.Bytecode/error 10 "CallSite bootstrap method initialization exception")
+                             (java.lang.invoke.WrongMethodTypeException.
+                               (java-str (String/valueOf (.getTarget cs)) " should be of type " mt)))))
+        cs)))
+
   (method ^:private ^:static condyGive [^Object/1 e]
     (when (some? (aget e 1)) (throw (cast Throwable (aget e 1))))
     (aget e 0))
