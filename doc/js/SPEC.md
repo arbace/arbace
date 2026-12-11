@@ -1346,7 +1346,8 @@ built-in not built yet, reached: a ReferenceError for a standard global's name, 
 property on an intrinsic of the prototype chain, OrdinaryToPrimitive passing over such a method, noted `SLICE: NAME` with the slice
 that builds it, the run's first note kept; a property a fresh realm has is built, never noted, whatever a test deleted). What the
 machine does not build aborts when reached, never when declared: `JS4.4: the mapped arguments object`, `JS4.4: direct eval`,
-`JS4.4: the with statement`, `JS4.4: CreateDynamicFunction (the Function constructor)`, `JS4.5c: RegExp objects` (a literal), and
+`JS4.4: the with statement`, `JS4.4: CreateDynamicFunction (the Function constructor)`,
+`JS4.5c: RegExp objects` (a literal, until "As built: JS4.5c's RegExp without the matcher" below), and
 JS5's generators, async, modules, `import()`, `import.meta` and private names (`ops_later`). `js.try` and `js.throw` are built
 (JS4.3's runtime-negative judge and its directories stay JS4.3's). The built-ins the harness needs, the smallest set, each the
 spec's algorithm: `lib_object.ae` (%Object%: the constructor, `defineProperty`, `getOwnPropertyDescriptor`,
@@ -1377,6 +1378,35 @@ of 60 ms; 4.4 s of wall a shard, 65 MB peak RSS a shard; the whole check (plan, 
 9 s of wall. The record: 42,153 rows, 15,550 pass, 2,122 fail and 24,481 skip, every one in a class (`:js4-later` 1,976: JS4.4
 1,418, JS4.5a 405, JS4.5c 143, JS4.6 10; `:js5` 24,331; `:js6` 296); the 11 controls held. Left: the `:js4-later` rows to their
 slices; QuickJS's three files (JS4.6's host).
+
+**As built: JS4.5c's RegExp without the matcher** (queue 663, 2026-12-11). `go/arbace/js/rt/lib_regexp.ae` holds RegExp objects
+(§22.2.3-§22.2.5): RegExpObject, an ordinary object with [[OriginalSource]], [[OriginalFlags]] and the parsed flags; RegExpAlloc
+(`lastIndex` {writable: true, enumerable: false, configurable: false}); RegExpInitialize (a SyntaxError for a flag outside
+"dgimsuvy", a repeated flag, or `u` with `v`; the pattern judged by `js.ValidatePattern`, its reason in the message; a lone
+surrogate validated as U+FFFD, since the validator takes a Go string: observable only in a class range between literal lone
+surrogates); RegExpCreate; RegExpCreateLiteral, a literal's evaluation (`op_regexp`'s), not validated again since the parser checked
+the literal; the constructor (§22.2.4.1: IsRegExp, the pattern itself returned when called with a regexp whose `constructor` is the
+active function, a RegExp's [[OriginalSource]], an IsRegExp object's `source` and `flags` by Get); `get RegExp[@@species]`;
+`RegExp.escape` (§22.2.5.1, in scope: features.txt's standard section, 20 files of test262); EscapeRegExpPattern (`/` escaped
+outside a class and left bare inside one, the line terminators as `\n`, `\r`, `\u2028` and `\u2029`, `(?:)` for the empty
+pattern). `lib_regexp_proto.ae` holds %RegExp.prototype% (§22.2.6): the `flags` getter (the eight flags read by Get in the order
+dgimsuvy), the flag getters (RegExpHasFlag, undefined for %RegExp.prototype% itself), `source`, the generic `toString`, `exec`,
+`test`, and `@@match`, `@@matchAll`, `@@replace` (GetSubstitution and the functional replacer), `@@search` and `@@split`
+(SpeciesConstructor, "y" added), each its generic algorithm in full over RegExpExec, so a user-defined `exec` drives it;
+RegExpBuiltinExec up to the matcher (lastIndex's ToLength, the flags read after it, the reset of a regexp neither global nor sticky,
+lastIndex past the end giving null and 0 for `g` and `y`), then its one call of the matcher, `regexpMatcherJS6`, which aborts as
+`JS6: RegExp's matcher`; AdvanceStringIndex, SpeciesConstructor (§7.3.22, rt's first), %RegExpStringIteratorPrototype%'s `next`
+(§22.2.9) and Annex B.2.4.1's `compile`. `lib_string_regexp.ae` holds `String.prototype.match`, `matchAll` and `search` (§22.1.3),
+the symbol method taken from an Object argument only (ES2026's text), else the new regexp's. `lib_regexp_install.ae` holds
+InstallRegExp, which NewRealm calls after InstallString: %RegExp%, %RegExp.prototype% (JS4.1's skeleton has no slot for it: read
+from %RegExp%'s own `prototype`), %RegExpStringIteratorPrototype% (%Iterator.prototype% made only when absent) and the global
+`RegExp`. IsRegExp's [[RegExpMatcher]] step (`lib_string.ae`) checks for a RegExpObject. The legacy statics (`RegExp.$1`,
+`RegExp.input`, ...) are out of scope (`legacy-regexp`, stage 3). The check: `test/js/jsi/regexps.txt`, 690 own-verdict cases (the
+symbol methods driven by a user-defined `exec`; the ops `rx*`) and 14 controls; one case, `builtin-exec-reaches-matcher`, reaches
+the matcher and expects its abort. Selfcheck 4,668 cases, 128 controls held; the census 49 intrinsics. At the merge with JS4.2b, 143
+rows of the eval record moved: 112 to pass, 30 to `:js6` (the matcher), 1 to JS4.4's mapped arguments object; the record 15,662 pass
+of 42,153, `:js4-later` 1,834, `:js6` 326. Left: the matcher (JS6); Object.prototype.toString's "RegExp" builtinTag (JS4.5a's, which
+makes %Object.prototype.toString% its own).
 
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
