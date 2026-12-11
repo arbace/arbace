@@ -1248,6 +1248,25 @@ twelve more controls, all held (six cases judged against a wrong rule's value, f
 JS4.5c's slice: test262's Number, Math and global-function directories on the machine, String, JSON and RegExp objects.
 The seven keys unchanged.
 
+**As built: JSON (JS4.5c), Boolean and Symbol (JS4.5a), ahead** (queue 663, 2026-12-10). `go/arbace/js/rt/lib_json.ae` holds JSON
+(§25.5): `parse` by ECMA-404's grammar (JSON's white space alone; numbers through rt's StringToNumber; `"__proto__"` an own
+property by CreateDataProperty; a duplicate key's last value at its first position), the reviver's InternalizeJSONProperty walk
+(IsArray through a Proxy, undefined deletes, CreateDataProperty's result ignored) and json-parse-with-source (in scope at test262's
+pin: the reviver's context object with `source` for a primitive still SameValue to the parsed one, `JSON.rawJSON`, `JSON.isRawJSON`,
+a raw JSON object a frozen null-prototype object of the Go type `jsonRawObject`, its [[IsRawJSON]], printed as its text);
+`stringify` with toJSON (on objects and BigInts), the replacer function and the deduplicated property list, `space`'s forms, boxed
+primitives, QuoteJSONString's well-formed output (lone surrogates as lower-case `\u` escapes), the cycle's and BigInt's TypeErrors;
+`@@toStringTag`. Parse and stringify recurse in Go with no nesting limit (a 20,000-deep array parses). `lib_boolean.ae`: the
+constructor and %Boolean.prototype%'s `constructor`, `toString`, `valueOf`. `lib_symbol.ae`: the constructor (`new` a TypeError),
+`Symbol.for` and `Symbol.keyFor` over rt's per-agent GlobalSymbolRegistry (shared by the agent's realms), the thirteen well-known
+symbols, %Symbol.prototype%'s `description`, `toString`, `valueOf`, `@@toPrimitive`, `@@toStringTag`. `InstallJSON` and
+`InstallBooleanSymbol`, which NewRealm calls: the skeleton's 40 intrinsics. The check: `test/js/jsi/json.txt` (549 cases) and
+`symbols.txt` (290), each EXPECTED written from ECMA-262 and ECMA-404, no engine, their ops in `go/arbace/jsi/selfcheckjson.ae`;
+2,515 cases passing in `test/js/check-selfcheck.edn`; eleven more controls, all held (nine cases judged against a wrong rule's
+value, failing; two intrinsics claimed shared across realms, failing) and eleven `_check/` lines passing. Left: test262's JSON,
+Boolean and Symbol directories on the machine; the cases of a String object's and `JSON`'s `toString` once
+%Object.prototype.toString% and %String.prototype%'s methods exist. The seven keys unchanged.
+
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
 recorded as `:skip` rows of JS5 and JS6 (§11.7.4): modules, async, generators' runs, private names, the JS5 built-ins, BigInt's
