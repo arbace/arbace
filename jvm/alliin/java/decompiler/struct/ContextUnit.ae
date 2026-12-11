@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/struct/ContextUnit.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/struct/ContextUnit.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0041-second-top-level-class.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.struct)
 
@@ -8,10 +8,11 @@
                                  IContextSource
                                  IContextSource$Entry
                                  IResultSaver)
+        '(decompiler.struct.attr StructGeneralAttribute StructSourceFileAttribute)
         '(decompiler.util DataInputFullStream TextBuffer)
         '(java.io IOException InputStream)
         '(java.nio.charset StandardCharsets)
-        '(java.util ArrayList HashMap LinkedHashSet List Set)
+        '(java.util ArrayList HashMap LinkedHashMap LinkedHashSet List Map Map$Entry Objects Set)
         '(java.util.concurrent ExecutionException
                                ForkJoinPool
                                ForkJoinPool$ForkJoinWorkerThreadFactory
@@ -237,14 +238,104 @@
             (.clear futures)
             (.shutdown pool)
             (.set THREAD_ID 0)
-            (for-each [^ClassContext cls toDump]
-              (when (some? (.-classContent cls))
-                (.acceptClass sink
-                              (.-qualifiedName (.-cl cls))
-                              (.-entryName cls)
-                              (.-classContent cls)
-                              (.-mapping cls))))
-            (.close sink))))))
+            (let [^{:tag (Map String (List ClassContext))} byFile (^:diamond LinkedHashMap.)]
+              (for-each [^ClassContext cls toDump]
+                (when (some? (.-classContent cls))
+                  (.add (cast List
+                              (.computeIfAbsent byFile
+                                                (ContextUnit/sourceFileEntry cls)
+                                                (lambda Function ^List [^String k]
+                                                  (^:diamond ArrayList.))))
+                        cls)))
+              (for-each [^{:tag (Map$Entry String (List ClassContext))} file (.entrySet byFile)]
+                (let [^{:tag (List ClassContext)} group (cast List (.getValue file))
+                      ^String merged (if (== (.size group) 1)
+                                         (.-classContent (cast ClassContext (.get group 0)))
+                                         (ContextUnit/mergeSources
+                                           group
+                                           (cast String (.getKey file))))]
+                  (if (nil? merged)
+                      (for-each [^ClassContext cls group]
+                        (.acceptClass sink
+                                      (.-qualifiedName (.-cl cls))
+                                      (.-entryName cls)
+                                      (.-classContent cls)
+                                      (.-mapping cls)))
+                      (let [first (cast ClassContext (.get group 0))]
+                        (.acceptClass sink
+                                      (.-qualifiedName (.-cl first))
+                                      (cast String (.getKey file))
+                                      merged
+                                      ^int/1 (when (== (.size group) 1) (.-mapping first)))))))
+              (.close sink)))))))
+
+  (method ^:private ^:static sourceFileEntry ^String [^ClassContext cls]
+    (let [attr (cast StructSourceFileAttribute
+                     (.getAttribute (.-cl cls) StructGeneralAttribute/ATTRIBUTE_SOURCE_FILE))
+          ^String file (when (some? attr) (.getSourceFile attr (.getPool (.-cl cls))))
+          slash (.lastIndexOf (.-entryName cls) \/)
+          dot (.substring (.-entryName cls)
+                          (unchecked-add-int (.lastIndexOf (.-entryName cls) \.) 1))]
+      (if (or (or (or (nil? file) (>= (.indexOf file \/) 0))
+                  (not (.endsWith file (java-str "." dot))))
+              (.equals dot (.-entryName cls)))
+          (.-entryName cls)
+          (java-str (.substring (.-entryName cls) 0 (unchecked-add-int slash 1)) file))))
+
+  (method ^:private ^:static mergeSources ^String [^{:tag (List ClassContext)} group ^String entry]
+    (let [stem (.substring entry
+                           (unchecked-add-int (.lastIndexOf entry \/) 1)
+                           (.lastIndexOf entry \.))
+          ^{:tag (List ClassContext)} ordered (^:diamond ArrayList.)]
+      (for-each [^ClassContext cls group]
+        (let [simple (.substring (.-qualifiedName (.-cl cls))
+                                 (unchecked-add-int
+                                   (.lastIndexOf (.-qualifiedName (.-cl cls)) \/)
+                                   1))]
+          (if (.equals simple stem) (.add ordered 0 cls) (.add ordered cls))))
+      (let [^:mutable ^String pkg nil
+            ^{:tag (Map String String)} imports (^:diamond LinkedHashMap.)
+            ^{:tag (List String)} bodies (^:diamond ArrayList.)]
+        (for-each [^ClassContext cls ordered]
+          (let [lines (.split (.-classContent cls) "\n" -1)
+                ^:mutable ^int i 0
+                ^:mutable ^String own nil]
+            (while (< i (alength lines))
+              (let [line (aget lines i)]
+                (cond
+                  (.startsWith line "package ") (set! own line)
+                  (.startsWith line "import ")
+                    (let [name (.substring line (unchecked-add-int (.lastIndexOf line \.) 1))
+                          ^String key (cond
+                                        (.endsWith line ".*;") line
+                                        (.startsWith line "import static ")
+                                          (java-str "static " name)
+                                        :else name)
+                          prior (cast String (.putIfAbsent imports key line))]
+                      (when (and (some? prior) (not (.equals prior line))) (return nil)))
+                  :else (when-not (.isEmpty line) (break))))
+              (set! i (unchecked-inc-int i)))
+            (when (and (not (.isEmpty bodies)) (not (Objects/equals pkg own))) (return nil))
+            (set! pkg own)
+            (let [body (StringBuilder.)]
+              (loop [^int j i]
+                (when (< j (alength lines))
+                  (.append body (aget lines j))
+                  (if (< j (unchecked-subtract-int (alength lines) 1))
+                      (do (.append body \newline) (recur (unchecked-inc-int j)))
+                      (recur (unchecked-inc-int j)))))
+              (.add bodies (.toString body)))))
+        (let [out (StringBuilder.)]
+          (when (some? pkg) (.append (.append out pkg) "\n\n"))
+          (when-not (.isEmpty imports)
+            (for-each [^String line (.values imports)] (.append (.append out line) \newline))
+            (.append out \newline))
+          (loop [^int i 0]
+            (when (< i (.size bodies))
+              (when (> i 0) (.append out \newline))
+              (.append out (cast String (.get bodies i)))
+              (recur (unchecked-inc-int i))))
+          (.toString out)))))
 
   (method ^:private ^:static namingScheme ^ForkJoinPool$ForkJoinWorkerThreadFactory []
     (lambda ForkJoinPool$ForkJoinWorkerThreadFactory ^ForkJoinWorkerThread [^ForkJoinPool pool]

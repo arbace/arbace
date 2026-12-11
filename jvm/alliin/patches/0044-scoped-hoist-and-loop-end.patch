@@ -1,0 +1,70 @@
+alliin 6b82f937's decompiler, Arbace's patch 0044 (the source level's java.base: MethodHandleImpl, MethodHandles, BoundAttribute
+refused by javac, Attrs and DirectCodeBuilder of other code, TypeClass not byte for byte, under patch 0012; bin/javad applies the
+series jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+Two gaps of patch 0012's passes in VarDefinitionHelper:
+- hoistBelowHigherSlot took a sequence's children as one scope, a bare block (or a labeled sequence) among them too: a declaration
+  was hoisted into an earlier block, under a local of a higher slot declared there, out of its uses' scope. A sequence printed in
+  braces closes its scope (bracedSequence).
+- codeEnd took a loop's code to end past its last exprent's range: a char's update (idx++ as iadd, i2c, istore) ends in
+  instructions no exprent's range holds, so the else arm's for loop seemed to exit elsewhere than its end and
+  hoistOutOfUnclosedLoops declared its local out of the if, a slot up. A loop's code, and a statement's that ends with a loop's,
+  runs on to its back edge, the first jump after its range when that jumps back into it.
+--- a/decompiler/modules/decompiler/vars/VarDefinitionHelper.java
++++ b/decompiler/modules/decompiler/vars/VarDefinitionHelper.java
+@@ -1083,6 +1083,26 @@ public class VarDefinitionHelper {
+ 
+         Map<Integer, Integer> jumps = this.varproc.getJumpTargets();
+         int i = index + 1;
++        // a loop's update can end in instructions no exprent's range holds (a char's i2c and its store, after idx++'s iadd): its
++        // code runs on to its back edge, the first jump after its range, when that jumps back into it (Arbace's patch 0044,
++        // java.base's Attrs.getIndexNullNS: the else arm's for loop seemed to exit elsewhere than its end, and its local was
++        // declared out of the if); so does a statement's whose code ends with such a loop's
++        Statement last = stat;
++        while (!(last instanceof DoStatement) && !last.getStats().isEmpty() && last.getStats().getLast().getStartEndRange() != null && last.getStats().getLast().getStartEndRange().end == range.end) {
++            last = last.getStats().getLast();
++        }
++
++        if (last instanceof DoStatement) {
++            int j = i;
++            while (j < offsets.length - 1 && !jumps.containsKey(offsets[j])) {
++                j++;
++            }
++
++            if (j < offsets.length - 1 && j > i && !this.varproc.isConditionalJump(offsets[j]) && jumps.get(offsets[j]) >= range.start && jumps.get(offsets[j]) <= range.end) {
++                i = j;
++            }
++        }
++
+         while (i < offsets.length - 1 && jumps.containsKey(offsets[i]) && jumps.get(offsets[i]) <= range.end && !this.varproc.isConditionalJump(offsets[i])) {
+             i++;
+         }
+@@ -1133,7 +1153,9 @@ public class VarDefinitionHelper {
+                 }
+             }
+ 
+-            // a sequence's children share its scope one after another; any other statement's children each open their own
++            // a sequence's children share its scope one after another; any other statement's children each open their own, and so
++            // does a sequence printed in braces, a bare block or a labeled one (Arbace's patch 0044, java.base's MethodHandleImpl,
++            // MethodHandles, BoundAttribute: a declaration hoisted into an earlier block, out of its uses' scope)
+             boolean flat = stat instanceof SequenceStatement;
+             for (Statement st : stat.getStats()) {
+                 int inner = scope.size();
+@@ -1152,12 +1174,16 @@ public class VarDefinitionHelper {
+ 
+             return false;
+         } finally {
+-            if (!(stat.getParent() instanceof SequenceStatement)) {
++            if (!(stat.getParent() instanceof SequenceStatement) || bracedSequence(stat)) {
+                 scope.subList(Math.min(mark, scope.size()), scope.size()).clear();
+             }
+         }
+     }
+ 
++    private static boolean bracedSequence(Statement stat) {
++        return stat instanceof SequenceStatement sequence && (sequence.isBareBlock() || sequence.isLabeled());
++    }
++
+     private boolean scanList(List<Exprent> lst, Statement stat, List<ScopedDef> scope) {
+         for (int i = 0; i < lst.size(); i++) {
+             VarExprent var = definedVar(lst.get(i));

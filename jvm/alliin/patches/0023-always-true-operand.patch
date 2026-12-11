@@ -1,0 +1,136 @@
+alliin 6b82f937's decompiler, Arbace's patch 0023 (the decompiler route's t03283, the census of 2026-12-11's pattern I;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+"s".charAt((c ? true : true) ? K : 'Y'): the outer conditional's condition always true, javac leaves the condition's jump onto
+the next instruction with the receiver already on the stack; decompiled as an empty if before the call, the receiver's
+evaluation moved after the condition. An if with nothing in it, in a sequence before a block whose first expression has an
+operand evaluated before the condition (by bytecode offset), is folded into that block's first operand evaluated after it,
+(c ? true : true) ? x : x (IfHelper.foldOperandCrossingEmptyIf, a pass after the stack variables' simplification).
+
+--- a/decompiler/main/rels/MethodProcessor.java
++++ b/decompiler/main/rels/MethodProcessor.java
+@@ -213,6 +213,10 @@ public class MethodProcessor implements Runnable {
+             decompileRecord.add("SetVarVersions_PPMM_" + stackVarsProcessed, root);
+         } while (new PPandMMHelper(varProc).findPPandMM(root));
+ 
++        if (IfHelper.foldOperandCrossingEmptyIf(root)) {
++            decompileRecord.add("FoldOperandCrossingEmptyIf", root);
++        }
++
+         if (ExprProcessor.dropThisClears(root, mt)) {
+             decompileRecord.add("DropThisClears", root);
+         }
+--- a/decompiler/modules/decompiler/IfHelper.java
++++ b/decompiler/modules/decompiler/IfHelper.java
+@@ -30,6 +30,7 @@ import decompiler.modules.decompiler.stats.SynchronizedStatement;
+ import decompiler.modules.decompiler.vars.VarProcessor;
+ import decompiler.struct.StructField;
+ import decompiler.struct.attr.StructLocalVariableTableAttribute;
++import decompiler.struct.gen.VarType;
+ import decompiler.util.StartEndPair;
+ import decompiler.util.StatementIterator;
+ import java.util.ArrayList;
+@@ -340,6 +341,102 @@ public final class IfHelper {
+         return false;
+     }
+ 
++    // an if with nothing in it whose condition javac evaluated with an operand already on the stack (Arbace's patch 0023, the
++    // decompiler route's t03283: "s".charAt((c ? true : true) ? K : 'Y'), the outer conditional's always true condition): the
++    // if folded back into the operand after it, (c ? true : true) ? x : x, so the operand before stays before the condition
++    public static boolean foldOperandCrossingEmptyIf(Statement stat) {
++        boolean res = false;
++        for (Statement st : new ArrayList<>(stat.getStats())) {
++            res |= foldOperandCrossingEmptyIf(st);
++        }
++
++        if (!(stat instanceof SequenceStatement)) {
++            return res;
++        }
++
++        for (int i = 0; i + 1 < stat.getStats().size(); i++) {
++            if (stat.getStats().get(i) instanceof IfStatement ifst && stat.getStats().get(i + 1) instanceof BasicBlockStatement next && foldIntoNext(stat, ifst, next)) {
++                res = true;
++            }
++        }
++
++        return res;
++    }
++
++    private static boolean foldIntoNext(Statement parent, IfStatement ifst, BasicBlockStatement next) {
++        if (ifst.iftype != 0 || ifst.getIfstat() != null || ifst.getElsestat() != null || ifst.getHeadexprent() == null
++            || ifst.getFirst().getExprents() == null || !ifst.getFirst().getExprents().isEmpty() || ifst.getIfEdge().getDestination() != next
++            || next.getExprents() == null || next.getExprents().isEmpty() || next.getBlock().getInstrOldOffsets().isEmpty()) {
++            return false;
++        }
++
++        for (StatEdge edge : ifst.getAllSuccessorEdges()) {
++            if (edge.getDestination() != next) {
++                return false;
++            }
++        }
++
++        for (StatEdge edge : ifst.getLabelEdges()) {
++            if (edge.getSource() != ifst.getFirst()) {
++                return false;
++            }
++        }
++
++        BitSet condition = new BitSet();
++        ifst.getHeadexprent().getCondition().getBytecodeRange(condition);
++        if (condition.isEmpty()) {
++            return false;
++        }
++
++        int conditionStart = condition.nextSetBit(0);
++        int nextStart = next.getBlock().getStartInstruction();
++        Exprent first = next.getExprents().get(0);
++        boolean crossing = false;
++        Exprent operand = null;
++        Exprent holder = null;
++        for (Exprent exp : first.getAllExprents(true, true)) {
++            if (exp.bytecode != null && !exp.bytecode.isEmpty() && exp.bytecode.nextSetBit(0) < conditionStart) {
++                crossing = true;
++            }
++        }
++
++        if (!crossing) {
++            return false;
++        }
++
++        for (Exprent exp : first.getAllExprents(true, true)) {
++            if (exp.getAllExprents().isEmpty() && exp.bytecode != null && exp.bytecode.get(nextStart)) {
++                operand = exp;
++            }
++        }
++
++        if (operand == null) {
++            return false;
++        }
++
++        for (Exprent exp : first.getAllExprents(true, true)) {
++            for (Exprent child : exp.getAllExprents()) {
++                if (child == operand) {
++                    holder = exp;
++                }
++            }
++        }
++
++        if (holder == null) {
++            return false;
++        }
++
++        Exprent always = new FunctionExprent(FunctionExprent.FunctionType.TERNARY, Arrays.asList(ifst.getHeadexprent().getCondition(), new ConstExprent(VarType.VARTYPE_BOOLEAN, Integer.valueOf(1), null), new ConstExprent(VarType.VARTYPE_BOOLEAN, Integer.valueOf(1), null)), null);
++        holder.replaceExprent(operand, new FunctionExprent(FunctionExprent.FunctionType.TERNARY, Arrays.asList(always, operand, operand.copy()), null));
++        Statement head = ifst.getFirst();
++        for (StatEdge edge : new ArrayList<>(head.getAllSuccessorEdges())) {
++            edge.remove();
++        }
++
++        parent.replaceStatement(ifst, head);
++        return true;
++    }
++
+     private static boolean canBecomeLoopCondition(IfStatement stat) {
+         Statement child = stat;
+         Statement parent = stat.getParent();

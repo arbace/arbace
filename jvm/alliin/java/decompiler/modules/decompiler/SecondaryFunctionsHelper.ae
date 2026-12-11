@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/SecondaryFunctionsHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0002-compound-concat-inline.patch by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/SecondaryFunctionsHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0002-compound-concat-inline.patch jvm/alliin/patches/0014-store-in-compound-operand.patch jvm/alliin/patches/0029-boxed-field-update.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
@@ -56,6 +56,17 @@
                       FunctionExprent$FunctionType/L2F
                       FunctionExprent$FunctionType/L2D
                       FunctionExprent$FunctionType/F2D])))
+
+  (field ^:private ^:static ^:final ^{:tag (Set FunctionExprent$FunctionType)} COMPOUND_WIDENED
+    (EnumSet/of FunctionExprent$FunctionType/ADD
+                (new FunctionExprent$FunctionType/1
+                     [FunctionExprent$FunctionType/SUB
+                      FunctionExprent$FunctionType/MUL
+                      FunctionExprent$FunctionType/DIV
+                      FunctionExprent$FunctionType/REM
+                      FunctionExprent$FunctionType/AND
+                      FunctionExprent$FunctionType/OR
+                      FunctionExprent$FunctionType/XOR])))
 
   (field ^:private ^:static ^:final ^IdentifySecondaryOptions DEFAULT_OPTIONS
     (IdentifySecondaryOptions.))
@@ -143,6 +154,11 @@
                                     (recur (unchecked-inc-int i))))))))
       ret))
 
+  (method ^:public ^:static compoundAfterFold ^void [^Statement stat ^Exprent exprent
+                                                     ^VarProcessor varProc]
+    (when-instance [^AssignmentExprent asexpr exprent]
+      (SecondaryFunctionsHelper/compoundAssignment asexpr true)))
+
   (method ^:private ^:static identifySecondaryFunctions ^Exprent [^Statement stat ^Exprent exprent
                                                                   ^boolean statement_level
                                                                   ^VarProcessor varProc
@@ -200,14 +216,20 @@
                                                 (.getLstOperands funcexpr)
                                                 (.-bytecode funcexpr)))))))))
         PPI
-          (when statement_level
+          (when (and statement_level
+                     (not (identical? (.-type (.getExprType
+                                                (cast Exprent (.get (.getLstOperands fexpr) 0))))
+                                      CodeType/OBJECT)))
             (let [func (FunctionExprent. FunctionExprent$FunctionType/IPP
                                          (.getLstOperands fexpr)
                                          (.-bytecode fexpr))]
               (.setImplicitType func (.getExprType fexpr))
               (return func)))
         MMI
-          (when statement_level
+          (when (and statement_level
+                     (not (identical? (.-type (.getExprType
+                                                (cast Exprent (.get (.getLstOperands fexpr) 0))))
+                                      CodeType/OBJECT)))
             (let [func (FunctionExprent. FunctionExprent$FunctionType/IMM
                                          (.getLstOperands fexpr)
                                          (.-bytecode fexpr))]
@@ -515,72 +537,8 @@
                   (return ret))
               (return ret)))
         ASSIGNMENT
-          (let [asexpr (cast AssignmentExprent exprent)]
-            (when (some? (.getCondType asexpr)) (return ret))
-            (let [^:mutable right (.getRight asexpr)
-                  left (.getLeft asexpr)]
-              (when-instance [^:mutable ^FunctionExprent func right]
-                (arbace.core/when (SecondaryFunctionsHelper/isSimple left nil)
-                                  (let [^:mutable ^VarType midlayer nil]
-                                    (when (some? (.-castType (.getFuncType func)))
-                                      (set! right (cast Exprent (.get (.getLstOperands func) 0)))
-                                      (set! midlayer (.getSimpleCastType func))
-                                      (when-not (instance? FunctionExprent right) (return ret))
-                                      (set! func (cast FunctionExprent right)))
-                                    (let [^{:tag (List Exprent)} lstFuncOperands (.getLstOperands
-                                                                                   func)
-                                          ^:mutable ^Exprent cond nil
-                                          ^:mutable ^Exprent read nil]
-                                      (switch (.getFuncType func)
-                                        (XOR ADD SUB MUL DIV SHL SHR USHR AND OR REM)
-                                          (when (.equals left (.get lstFuncOperands 0))
-                                            (set! cond (cast Exprent (.get lstFuncOperands 1)))
-                                            (set! read (cast Exprent (.get lstFuncOperands 0))))
-                                        (TERNARY
-                                          LCMP
-                                          FCMPL
-                                          FCMPG
-                                          DCMPL
-                                          DCMPG
-                                          L2I
-                                          F2I
-                                          F2L
-                                          D2I
-                                          D2L
-                                          D2F
-                                          I2B
-                                          I2C
-                                          I2S
-                                          I2L
-                                          I2F
-                                          I2D
-                                          L2F
-                                          L2D
-                                          F2D
-                                          NEG
-                                          BIT_NOT)
-                                          nil)
-                                      (when (and
-                                              (and
-                                                (and
-                                                  (some? cond)
-                                                  (or
-                                                    (nil? midlayer)
-                                                    (.equals midlayer (.getExprType cond))))
-                                                (SecondaryFunctionsHelper/isSimple left cond))
-                                              (SecondaryFunctionsHelper/compiledInPlace
-                                                asexpr
-                                                left
-                                                read
-                                                func
-                                                cond))
-                                        (SecondaryFunctionsHelper/pinFoldedWidth
-                                          asexpr
-                                          left
-                                          midlayer)
-                                        (.setRight asexpr cond)
-                                        (.setCondType asexpr (.getFuncType func))
-                                        (set! ret exprent))))))))
+          (when (SecondaryFunctionsHelper/compoundAssignment (cast AssignmentExprent exprent) false)
+            (set! ret exprent))
         INVOCATION
           (let [invocationExpr (cast InvocationExprent exprent)]
             (when (.isBoxingCall invocationExpr)
@@ -597,6 +555,98 @@
                                 exprent)]
                   (when-not (.equals exprent retexpr) (return retexpr))))))
       ret))
+
+  (method ^:private ^:static compoundAssignment ^boolean [^AssignmentExprent asexpr ^boolean late]
+    (if (some? (.getCondType asexpr))
+        false
+        (let [^:mutable right (.getRight asexpr)
+              left (.getLeft asexpr)]
+          (when-instance [^:mutable ^FunctionExprent func right]
+            (arbace.core/when
+              (or (SecondaryFunctionsHelper/isSimple left nil)
+                  (and late (SecondaryFunctionsHelper/lateSimple left)))
+              (let [^:mutable ^VarType midlayer nil]
+                (when (some? (.-castType (.getFuncType func)))
+                  (set! right (cast Exprent (.get (.getLstOperands func) 0)))
+                  (set! midlayer (.getSimpleCastType func))
+                  (when-not (instance? FunctionExprent right) (return false))
+                  (set! func (cast FunctionExprent right)))
+                (let [^{:tag (List Exprent)} lstFuncOperands (.getLstOperands func)
+                      ^:mutable ^Exprent cond nil
+                      ^:mutable ^Exprent read nil]
+                  (switch (.getFuncType func)
+                    (XOR ADD SUB MUL DIV SHL SHR USHR AND OR REM)
+                      (when (.equals left (.get lstFuncOperands 0))
+                        (set! cond (cast Exprent (.get lstFuncOperands 1)))
+                        (set! read (cast Exprent (.get lstFuncOperands 0))))
+                    (TERNARY LCMP
+                             FCMPL
+                             FCMPG
+                             DCMPL
+                             DCMPG
+                             L2I
+                             F2I
+                             F2L
+                             D2I
+                             D2L
+                             D2F
+                             I2B
+                             I2C
+                             I2S
+                             I2L
+                             I2F
+                             I2D
+                             L2F
+                             L2D
+                             F2D
+                             NEG
+                             BIT_NOT)
+                      nil)
+                  (let [^:mutable widenedRead false]
+                    (arbace.core/when
+                      (and (and (nil? cond) (some? midlayer)) (== (.size lstFuncOperands) 2))
+                      (when-instance [^FunctionExprent widen (.get lstFuncOperands 0)]
+                        (arbace.core/when (.contains WIDENINGS (.getFuncType widen))
+                                          (arbace.core/when
+                                            (.equals left (.get (.getLstOperands widen) 0))
+                                            (arbace.core/when
+                                              (.equals midlayer (.getExprType left))
+                                              (arbace.core/when
+                                                (.equals
+                                                  (.getExprType widen)
+                                                  (.getExprType
+                                                    (cast Exprent (.get lstFuncOperands 1))))
+                                                (arbace.core/when
+                                                  (.contains COMPOUND_WIDENED (.getFuncType func))
+                                                  (set!
+                                                    cond
+                                                    (cast Exprent (.get lstFuncOperands 1)))
+                                                  (set!
+                                                    read
+                                                    (cast Exprent (.get (.getLstOperands widen) 0)))
+                                                  (set! widenedRead true))))))))
+                    (when (and
+                            (and (and (some? cond)
+                                      (or (or (nil? midlayer) widenedRead)
+                                          (.equals midlayer (.getExprType cond))))
+                                 (or (SecondaryFunctionsHelper/isSimple left cond)
+                                     (and late (SecondaryFunctionsHelper/lateSimple left))))
+                            (SecondaryFunctionsHelper/compiledInPlace asexpr left read func cond))
+                      (SecondaryFunctionsHelper/pinFoldedWidth asexpr left midlayer)
+                      (.setRight asexpr cond)
+                      (.setCondType asexpr (.getFuncType func))
+                      (return true)))))))
+          false)))
+
+  (method ^:private ^:static lateSimple ^boolean [^Exprent exprent]
+    (if-instance [^ArrayExprent array exprent]
+      (if (SecondaryFunctionsHelper/isSuperSimple (.getIndex array))
+          (if-instance [^FieldExprent field (.getArray array)]
+            (or (nil? (.getInstance field))
+                (if-instance [^VarExprent owner (.getInstance field)] (not (.isStack owner)) false))
+            false)
+          false)
+      false))
 
   (method ^:private ^:static isSimple ^boolean [^Exprent exprent ^Exprent other]
     (switch (.-type exprent)

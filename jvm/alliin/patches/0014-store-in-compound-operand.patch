@@ -1,0 +1,285 @@
+alliin 6b82f937's decompiler, Arbace's patch 0014 (the decompiler route's t03209, t03687, the census of 2026-12-11's pattern G;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+An assignment inside the operand of a compound assignment, field += (field = 10) * 2, arr[1] /= l1 = 1 (arr int[], l1 long):
+javac duplicates the stored value and the operation reads it. The decompiler printed the left operand's old value through a
+temporary and the store as a statement of its own (int var28 = field; field = 10; field = var28 + 10 * 2; long var10002 =
+arr[1]; ... arr[1] = (int)(var10002 / (l1 = 1L))), which compiles otherwise. Three gaps of StackVarsProcessor's late folds and
+of SecondaryFunctionsHelper's compound assignments:
+- foldDupStores folds a store into the read of its duplicated value for a local only: a field's store too (static, or of a
+  local or this), field = 10 into (field = 10);
+- foldLeadingTemps' readsOnlyBefore refused any node evaluated before the temporary's read that is not a local or a constant:
+  the written element of an assignment is not read (its array and index are judged as nodes of their own);
+- the compound assignment E1 op= E2 with E2 wider than E1 (javac widens E1's value, operates in E2's type and narrows back to
+  E1's) was refused, the narrowing's type not E2's: taken when the read is E1 widened; and after foldLeadingTemps folds a
+  temporary back, the folded statement's compound assignment is looked for again (compoundAfterFold, the assignment case of
+  identifySecondaryFunctions as compoundAssignment), an element of a static field's or a local's field array taken as simple
+  there (compiledInPlace still asks that javac duplicated the element's array and index).
+
+--- a/decompiler/modules/decompiler/SecondaryFunctionsHelper.java
++++ b/decompiler/modules/decompiler/SecondaryFunctionsHelper.java
+@@ -56,6 +56,7 @@ import java.util.concurrent.ConcurrentHashMap;
+ 
+ public final class SecondaryFunctionsHelper {
+     private static final Set<FunctionExprent.FunctionType> WIDENINGS = EnumSet.of(FunctionExprent.FunctionType.I2L, FunctionExprent.FunctionType.I2F, FunctionExprent.FunctionType.I2D, FunctionExprent.FunctionType.L2F, FunctionExprent.FunctionType.L2D, FunctionExprent.FunctionType.F2D);
++    private static final Set<FunctionExprent.FunctionType> COMPOUND_WIDENED = EnumSet.of(FunctionExprent.FunctionType.ADD, FunctionExprent.FunctionType.SUB, FunctionExprent.FunctionType.MUL, FunctionExprent.FunctionType.DIV, FunctionExprent.FunctionType.REM, FunctionExprent.FunctionType.AND, FunctionExprent.FunctionType.OR, FunctionExprent.FunctionType.XOR);
+     private static final SecondaryFunctionsHelper.IdentifySecondaryOptions DEFAULT_OPTIONS = new SecondaryFunctionsHelper.IdentifySecondaryOptions();
+     private static final Map<FunctionExprent.FunctionType, FunctionExprent.FunctionType> funcsnot = new HashMap<>();
+     private static final HashMap<FunctionExprent.FunctionType, FunctionExprent.FunctionType[]> mapNumComparisons = new HashMap<>();
+@@ -132,6 +133,14 @@ public final class SecondaryFunctionsHelper {
+         return ret;
+     }
+ 
++    // a compound assignment of a statement a late pass folded (Arbace's patch 0014: StackVarsProcessor.foldLeadingTemps after
++    // foldDupStores, the decompiler route's t03687): the assignment case alone
++    public static void compoundAfterFold(Statement stat, Exprent exprent, VarProcessor varProc) {
++        if (exprent instanceof AssignmentExprent asexpr) {
++            compoundAssignment(asexpr, true);
++        }
++    }
++
+     private static Exprent identifySecondaryFunctions(Statement stat, Exprent exprent, boolean statement_level, VarProcessor varProc, SecondaryFunctionsHelper.IdentifySecondaryOptions options) {
+         if (exprent instanceof FunctionExprent fexpr) {
+             switch (fexpr.getFuncType()) {
+@@ -435,79 +444,12 @@ public final class SecondaryFunctionsHelper {
+                         return ret;
+                 }
+             }
+-            case ASSIGNMENT: {
+-                AssignmentExprent asexpr = (AssignmentExprent)exprent;
+-                if (asexpr.getCondType() != null) {
+-                    return ret;
++            case ASSIGNMENT:
++                if (compoundAssignment((AssignmentExprent)exprent, false)) {
++                    ret = exprent;
+                 }
+ 
+-                Exprent right = asexpr.getRight();
+-                Exprent left = asexpr.getLeft();
+-                if (right instanceof FunctionExprent func && isSimple(left, null)) {
+-                    VarType midlayer = null;
+-                    if (func.getFuncType().castType != null) {
+-                        right = func.getLstOperands().get(0);
+-                        midlayer = func.getSimpleCastType();
+-                        if (!(right instanceof FunctionExprent)) {
+-                            return ret;
+-                        }
+-
+-                        func = (FunctionExprent)right;
+-                    }
+-
+-                    List<Exprent> lstFuncOperands = func.getLstOperands();
+-                    Exprent cond = null;
+-                    Exprent read = null;
+-                    switch (func.getFuncType()) {
+-                        case XOR:
+-                        case ADD:
+-                        case SUB:
+-                        case MUL:
+-                        case DIV:
+-                        case SHL:
+-                        case SHR:
+-                        case USHR:
+-                        case AND:
+-                        case OR:
+-                        case REM:
+-                            if (left.equals(lstFuncOperands.get(0))) {
+-                                cond = lstFuncOperands.get(1);
+-                                read = lstFuncOperands.get(0);
+-                            }
+-                        case TERNARY:
+-                        case LCMP:
+-                        case FCMPL:
+-                        case FCMPG:
+-                        case DCMPL:
+-                        case DCMPG:
+-                        case L2I:
+-                        case F2I:
+-                        case F2L:
+-                        case D2I:
+-                        case D2L:
+-                        case D2F:
+-                        case I2B:
+-                        case I2C:
+-                        case I2S:
+-                        case I2L:
+-                        case I2F:
+-                        case I2D:
+-                        case L2F:
+-                        case L2D:
+-                        case F2D:
+-                        case NEG:
+-                        case BIT_NOT:
+-                    }
+-
+-                    if (cond != null && (midlayer == null || midlayer.equals(cond.getExprType())) && isSimple(left, cond) && compiledInPlace(asexpr, left, read, func, cond)) {
+-                        pinFoldedWidth(asexpr, left, midlayer);
+-                        asexpr.setRight(cond);
+-                        asexpr.setCondType(func.getFuncType());
+-                        ret = exprent;
+-                    }
+-                }
+                 break;
+-            }
+             case INVOCATION:
+                 InvocationExprent invocationExpr = (InvocationExprent)exprent;
+                 if (invocationExpr.isBoxingCall()) {
+@@ -533,6 +475,100 @@ public final class SecondaryFunctionsHelper {
+         return ret;
+     }
+ 
++    // the assignment case of identifySecondaryFunctions: left = left op e folded into left op= e; true when folded. late: a late
++    // fold's, the stack variables of the element's array gone, a static field's or a local's field array taken as simple too
++    // (compiledInPlace still asks that javac duplicated the element's array and index)
++    private static boolean compoundAssignment(AssignmentExprent asexpr, boolean late) {
++        if (asexpr.getCondType() != null) {
++            return false;
++        }
++
++        Exprent right = asexpr.getRight();
++        Exprent left = asexpr.getLeft();
++        if (right instanceof FunctionExprent func && (isSimple(left, null) || late && lateSimple(left))) {
++            VarType midlayer = null;
++            if (func.getFuncType().castType != null) {
++                right = func.getLstOperands().get(0);
++                midlayer = func.getSimpleCastType();
++                if (!(right instanceof FunctionExprent)) {
++                    return false;
++                }
++
++                func = (FunctionExprent)right;
++            }
++
++            List<Exprent> lstFuncOperands = func.getLstOperands();
++            Exprent cond = null;
++            Exprent read = null;
++            switch (func.getFuncType()) {
++                case XOR:
++                case ADD:
++                case SUB:
++                case MUL:
++                case DIV:
++                case SHL:
++                case SHR:
++                case USHR:
++                case AND:
++                case OR:
++                case REM:
++                    if (left.equals(lstFuncOperands.get(0))) {
++                        cond = lstFuncOperands.get(1);
++                        read = lstFuncOperands.get(0);
++                    }
++                case TERNARY:
++                case LCMP:
++                case FCMPL:
++                case FCMPG:
++                case DCMPL:
++                case DCMPG:
++                case L2I:
++                case F2I:
++                case F2L:
++                case D2I:
++                case D2L:
++                case D2F:
++                case I2B:
++                case I2C:
++                case I2S:
++                case I2L:
++                case I2F:
++                case I2D:
++                case L2F:
++                case L2D:
++                case F2D:
++                case NEG:
++                case BIT_NOT:
++            }
++
++            // Arbace's patch 0014 (the decompiler route's t03687): E1 op= E2 with E2 of a wider type than E1, a[1] /= l (int and
++            // long): javac widens E1's value to E2's, operates there and narrows the result back to E1's type, so the read
++            // is E1 widened, and E2's type is the operation's, not the narrowing's
++            boolean widenedRead = false;
++            if (cond == null && midlayer != null && lstFuncOperands.size() == 2 && lstFuncOperands.get(0) instanceof FunctionExprent widen && WIDENINGS.contains(widen.getFuncType())
++                && left.equals(widen.getLstOperands().get(0)) && midlayer.equals(left.getExprType()) && widen.getExprType().equals(lstFuncOperands.get(1).getExprType())
++                && COMPOUND_WIDENED.contains(func.getFuncType())) {
++                cond = lstFuncOperands.get(1);
++                read = widen.getLstOperands().get(0);
++                widenedRead = true;
++            }
++
++            if (cond != null && (midlayer == null || widenedRead || midlayer.equals(cond.getExprType())) && (isSimple(left, cond) || late && lateSimple(left)) && compiledInPlace(asexpr, left, read, func, cond)) {
++                pinFoldedWidth(asexpr, left, midlayer);
++                asexpr.setRight(cond);
++                asexpr.setCondType(func.getFuncType());
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    private static boolean lateSimple(Exprent exprent) {
++        return exprent instanceof ArrayExprent array && isSuperSimple(array.getIndex()) && array.getArray() instanceof FieldExprent field
++            && (field.getInstance() == null || field.getInstance() instanceof VarExprent owner && !owner.isStack());
++    }
++
+     private static boolean isSimple(Exprent exprent, Exprent other) {
+         switch (exprent.type) {
+             case VAR:
+--- a/decompiler/modules/decompiler/StackVarsProcessor.java
++++ b/decompiler/modules/decompiler/StackVarsProcessor.java
+@@ -5,6 +5,7 @@ import decompiler.code.FullInstructionSequence;
+ import decompiler.code.Instruction;
+ import decompiler.main.ClassesProcessor;
+ import decompiler.main.DecompilerContext;
++import decompiler.modules.decompiler.exps.ArrayExprent;
+ import decompiler.modules.decompiler.exps.AssignmentExprent;
+ import decompiler.modules.decompiler.exps.ConstExprent;
+ import decompiler.modules.decompiler.exps.Exprent;
+@@ -139,6 +140,8 @@ public class StackVarsProcessor {
+ 
+                 if (reads == 1 && owners.get(read) != null && heldOldValue(order, read, assign.getRight()) && (firstEvaluated(next) == order.get(read) || readsOnlyBefore(order, owners, read, assign.getRight())) && !readElsewhere(block.getTopParent(), temp.getVarVersionPair(), current, next)) {
+                     owners.get(read).replaceExprent(order.get(read), assign.getRight());
++                    // the read folded back, left = left op e may be left op= e again (Arbace's patch 0014)
++                    SecondaryFunctionsHelper.compoundAfterFold(block, next, null);
+                     if (!mentions(next, temp)) {
+                         if (current.bytecode != null) {
+                             next.addBytecodeOffsets(current.bytecode);
+@@ -222,6 +225,12 @@ public class StackVarsProcessor {
+                     continue;
+                 }
+ 
++                // an element written (Arbace's patch 0014, the decompiler route's t03687): its array and index are checked as nodes of
++                // their own, the element itself is not read
++                if (owners.get(i) instanceof AssignmentExprent target && target.getLeft() == node && node instanceof ArrayExprent) {
++                    continue;
++                }
++
+                 if (node instanceof VarExprent var && !var.isDefinition() && !written.contains(Integer.valueOf(var.getIndex()))) {
+                     continue;
+                 }
+@@ -1545,7 +1554,7 @@ public class StackVarsProcessor {
+         boolean found = false;
+ 
+         for (int i = exprents.size() - 2; i >= 0; i--) {
+-            if (exprents.get(i) instanceof AssignmentExprent assign && assign.getCondType() == null && assign.getLeft() instanceof VarExprent target && !target.isStack() && !target.isDefinition() && assign.bytecode != null && !assign.bytecode.isEmpty()) {
++            if (exprents.get(i) instanceof AssignmentExprent assign && assign.getCondType() == null && dupStoreTarget(assign.getLeft()) && assign.bytecode != null && !assign.bytecode.isEmpty()) {
+                 int at = i + 1;
+ 
+                 for (; at < exprents.size(); at++) {
+@@ -1599,6 +1608,16 @@ public class StackVarsProcessor {
+         return found;
+     }
+ 
++    // a store whose value javac duplicated may be folded into the read of that value: a local's (b[k] = k = 2), and since Arbace's
++    // patch 0014 (the decompiler route's t03209, t03687) a field's, static or of a local or this (field += (field = 10) * 2)
++    private static boolean dupStoreTarget(Exprent left) {
++        if (left instanceof VarExprent target) {
++            return !target.isStack() && !target.isDefinition();
++        }
++
++        return left instanceof FieldExprent field && (field.getInstance() == null || field.getInstance() instanceof VarExprent owner && !owner.isStack());
++    }
++
+     private static boolean mentionsNode(Exprent root, Exprent node) {
+         for (Exprent current : root.getAllExprents(true, true)) {
+             if (current == node) {

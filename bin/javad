@@ -87,13 +87,20 @@
 #                       decompiler route's (bin/jvmi aot) reduced to small classes, one a patch, each with a control:
 #                       compiled by javac on Arbace with the build's code options (-g:vars, -XDstringConcat=inline),
 #                       decompiled, each file byte for byte expected/'s, compiled again (a refused file alone, the others
-#                       judged) and judged same code (test/jvm/source.ae check); JAVAD_PATCHES_SKIP=NNNN,... (the stand-in's) builds
+#                       judged) and judged same code (test/jvm/source.ae check); then src-route/'s the decompiler route's way
+#                       (bin/jvmi aot's steps 0-3: the -g class files decompiled with the ones compiled without -g as the
+#                       second input, JAVAD_EVAL_CLASSES, each file byte for byte expected-route/'s, compiled again without -g, with
+#                       javac's default concatenation, and judged the same code with SourceFile equal against those: the
+#                       --source-file judge of the route's step 3); JAVAD_PATCHES_SKIP=NNNN,... (the stand-in's) builds
 #                       it without those patches: the negative controls, whose repros must fail
 #   bin/javad decompile [--standin] IN OUT [LOG]
 #                       JV7 (bin/jvmi aot): the class files under IN (a class path directory, not a module) decompiled
 #                       into OUT as the source level decompiles a module (-g, --include-runtime=, -e= every module of
 #                       the own platform), by javad on Arbace or the stand-in (--standin, JAVAD_STANDIN=1); the
-#                       decompiler's output, wall time and peak RSS in LOG (default OUT.log); exit status the decompiler's
+#                       decompiler's output, wall time and peak RSS in LOG (default OUT.log); exit status the decompiler's;
+#                       JAVAD_EVAL_CLASSES=DIR: the same classes compiled without -g, the decompiler's second input
+#                       (--eval-classes=DIR, patch 0020, the user's ruling J (a): an unread local initialised by a constant
+#                       is final only when that class file does not store it)
 #
 # Environment: REPR_JAVA_EXE (bin/repr-java's; the source level's javac), JAVAD_EXE (javad on Arbace),
 # JAVAD_THREADS (the decompiler's --thread-count), JAVAD_DECOMPILE_GIB (javad's big-lock declaration, default 16),
@@ -530,6 +537,8 @@ decompile() {
   m=$(basename "$in")
   libs=$(ls "$pl/modules" | grep -vx "$m" | sed "s|^|$pl/modules/|" | paste -sd,)
   [ -z "${JAVAD_THREADS:-}" ] || a+=("--thread-count=$JAVAD_THREADS")
+  # JAVAD_EVAL_CLASSES: the class files as compiled without -g, the decompiler's second input (patch 0020, J (a))
+  [ -z "${JAVAD_EVAL_CLASSES:-}" ] || a+=("--eval-classes=$JAVAD_EVAL_CLASSES")
   a+=(--include-runtime= -g -s "-e=$libs")
   [ -z "$only" ] || a+=("-only=$only")
   # the output's package directories made first: with -only= alliin's directory saver is not asked for them (acceptDirectory
@@ -733,16 +742,18 @@ source_repros() {
   echo "== javad source repros ($(by_id)): $(grep -c . "$w/files0") sources" >&2
   JAVAD_STANDIN_HEAP=${JAVAD_STANDIN_HEAP:-2g} decompile "$w/c0/classes" "$w/dec" "$w/decompile.log" \
     || { tail -5 "$w/decompile.log" >&2; echo "javad repros: the decompiler failed" >&2; return 1; }
+  # (a missing expected/ is a failure: diff's error alone would count no difference)
+  [ -d "$R/expected" ] || { echo "FAIL text: no $R/expected" >&2; st=1; }
   nd=$(diff -r "$R/expected" "$w/dec" | tee "$w/text.diff" | grep -c '^diff \|^Only ' || true)
-  if [ "$nd" = 0 ]; then echo "ok   text: $(find "$w/dec" -name '*.java' | wc -l) decompiled files byte for byte expected/'s" >&2
-  else echo "FAIL text: $nd decompiled files differ from expected/'s ($w/text.diff)" >&2; st=1; fi
+  if [ "$nd" = 0 ] && [ -d "$R/expected" ]; then echo "ok   text: $(find "$w/dec" -name '*.java' | wc -l) decompiled files byte for byte expected/'s" >&2
+  elif [ -d "$R/expected" ]; then echo "FAIL text: $nd decompiled files differ from expected/'s ($w/text.diff)" >&2; st=1; fi
   (cd "$w/dec" && find . -name '*.java' | sed "s|^\./|$w/dec/|" | LC_ALL=C sort) > "$w/files1"
   # a refused file is compiled alone after the others, so one repro's refusal leaves the rest judged (each repro and its
-  # control a source of its own, independent of the others)
+  # control a source of its own; the decompiled tree its source path, -implicit:none, for a repro of several files)
   if ! "$root/bin/repr-java" javac "${opts[@]}" -d "$w/c1" "@$w/files1" > "$w/javac1.log" 2>&1; then
     st=1; rm -rf -- "${w:?}/c1"; mkdir -p "$w/c1"
     while read -r f; do
-      "$root/bin/repr-java" javac "${opts[@]}" -d "$w/c1" "$f" >> "$w/javac1.log" 2>&1 \
+      "$root/bin/repr-java" javac "${opts[@]}" -sourcepath "$w/dec" -d "$w/c1" "$f" >> "$w/javac1.log" 2>&1 \
         || echo "FAIL javac refuses ${f#$w/dec/} ($w/javac1.log)" >&2
     done < "$w/files1"
   fi
@@ -755,6 +766,49 @@ source_repros() {
   while IFS=$'\t' read -r c r why _; do
     if [ "$r" = pass ]; then echo "ok   $c: same code" >&2; else echo "FAIL $c: $r $why" >&2; st=1; fi
   done < "$w/rows"
+  source_repros_route || st=1
+  return $st
+}
+
+# source_repros_route: src-route/'s repros the decompiler route's way (bin/jvmi aot: steps 0-3, F and J (a)): compiled with -g
+# (the decompiler's input) and without (the eval's class files, its second input, JAVAD_EVAL_CLASSES), javac's default
+# concatenation, decompiled, each file byte for byte expected-route/'s, compiled again without -g and judged the same code with
+# SourceFile equal (test/jvm/source.ae check --source-file) against the eval's class files
+source_repros_route() {
+  local R=$root/test/jvm/source-repros w=$work/repros/route st=0 nd
+  [ -d "$R/src-route" ] || return 0
+  # (javac's default concatenation, invokedynamic's recipes, as the route's cases are compiled: not the JDK build's inline)
+  local opts=(-implicit:none -proc:none -encoding utf-8)
+  mkdir -p "$w/c0" "$w/ce" "$w/dec" "$w/c1"
+  (cd "$R/src-route" && find . -name '*.java' | sed "s|^\./|$R/src-route/|" | LC_ALL=C sort) > "$w/files0"
+  "$root/bin/repr-java" javac -g "${opts[@]}" -d "$w/c0" "@$w/files0" > "$w/javac0.log" 2>&1 \
+    && "$root/bin/repr-java" javac "${opts[@]}" -d "$w/ce" "@$w/files0" >> "$w/javac0.log" 2>&1 \
+    || { cat "$w/javac0.log" >&2; echo "javad repros: javac failed on the route's repros" >&2; return 1; }
+  echo "== javad source repros, the route's way: $(grep -c . "$w/files0") sources" >&2
+  JAVAD_EVAL_CLASSES=$w/ce JAVAD_STANDIN_HEAP=${JAVAD_STANDIN_HEAP:-2g} decompile "$w/c0" "$w/dec" "$w/decompile.log" \
+    || { tail -5 "$w/decompile.log" >&2; echo "javad repros: the decompiler failed" >&2; return 1; }
+  [ -d "$R/expected-route" ] || { echo "FAIL text: no $R/expected-route" >&2; st=1; }
+  nd=$(diff -r "$R/expected-route" "$w/dec" | tee "$w/text.diff" | grep -c '^diff \|^Only ' || true)
+  if [ "$nd" = 0 ] && [ -d "$R/expected-route" ]; then echo "ok   text: $(find "$w/dec" -name '*.java' | wc -l) decompiled files byte for byte expected-route/'s" >&2
+  elif [ -d "$R/expected-route" ]; then echo "FAIL text: $nd decompiled files differ from expected-route/'s ($w/text.diff)" >&2; st=1; fi
+  (cd "$w/dec" && find . -name '*.java' | sed "s|^\./|$w/dec/|" | LC_ALL=C sort) > "$w/files1"
+  if ! "$root/bin/repr-java" javac "${opts[@]}" -d "$w/c1" "@$w/files1" > "$w/javac1.log" 2>&1; then
+    st=1; rm -rf -- "${w:?}/c1"; mkdir -p "$w/c1"
+    while read -r f; do
+      "$root/bin/repr-java" javac "${opts[@]}" -sourcepath "$w/dec" -d "$w/c1" "$f" >> "$w/javac1.log" 2>&1 \
+        || echo "FAIL javac refuses ${f#$w/dec/} ($w/javac1.log)" >&2
+    done < "$w/files1"
+  fi
+  (cd "$w/ce" && find . -name '*.class' | sed 's|^\./||' | LC_ALL=C sort) | while read -r c; do
+    printf '%s\t%s\t%s\t%s\t-\t\n' "$c" "$w/ce/$c" "$w/ce/$c" "$([ -f "$w/c1/$c" ] && echo "$w/c1/$c" || echo -)"
+  done > "$w/list"
+  # --source-file: the route's judge (bin/jvmi aot's step 3), the same code with SourceFile equal
+  (cd "$root" && arbace_tool test/jvm/source.ae check "$w/list" "$w/rows" --source-file) > "$w/judge.log" 2>&1 \
+    || { tail -5 "$w/judge.log" >&2; echo "javad repros: the judge failed" >&2; return 1; }
+  # the fields split on \x1f, not on the tab, which read takes as white space (an empty REASON would shift the rest)
+  while IFS=$'\x1f' read -r c r why level _; do
+    if [ "$r" = pass ]; then echo "ok   route $c: same code, SourceFile too (level $level)" >&2; else echo "FAIL route $c: $r $why" >&2; st=1; fi
+  done < <(awk -F'\t' -v OFS=$'\x1f' '{ print $1, $2, $3, $4, "" }' "$w/rows")
   return $st
 }
 

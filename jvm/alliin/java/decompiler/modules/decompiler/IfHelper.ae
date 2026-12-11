@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/IfHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/IfHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0023-always-true-operand.patch jvm/alliin/patches/0043-switch-expression-spill.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
@@ -34,6 +34,7 @@
                                               SynchronizedStatement)
         '(decompiler.struct.attr StructLocalVariableTableAttribute
                                  StructLocalVariableTableAttribute$LocalVariable)
+        '(decompiler.struct.gen VarType)
         '(decompiler.util StatementIterator)
         '(java.util ArrayList Arrays BitSet HashMap HashSet List Map Set)
         '(java.util.function Function Predicate)
@@ -310,6 +311,103 @@
                         (.replaceStatement secondif (.getFirst secondif) (.getFirst firstif)))
                       (return true)))))))))
     false)
+
+  (method ^:public ^:static foldOperandCrossingEmptyIf ^boolean [^Statement stat]
+    (let [^:mutable res false]
+      (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
+        (set! res (let [a-3 res b-4 (IfHelper/foldOperandCrossingEmptyIf st)] (or a-3 b-4))))
+      (if (not (instance? SequenceStatement stat))
+          res
+          (do
+            (loop [^int i 0]
+              (when (< (unchecked-add-int i 1) (.size (.getStats stat)))
+                (if-instance [^IfStatement ifst (.get (.getStats stat) i)]
+                  (if-instance [^BasicBlockStatement next (.get
+                                                            (.getStats stat)
+                                                            (unchecked-add-int i 1))]
+                    (if (IfHelper/foldIntoNext stat ifst next)
+                        (do (set! res true) (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i)))
+                    (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))))
+            res))))
+
+  (method ^:private ^:static foldIntoNext ^boolean [^Statement parent ^IfStatement ifst
+                                                    ^BasicBlockStatement next]
+    (if (or (or (or (or (or (or (or (or (or (not (== (.-iftype ifst) 0)) (some? (.getIfstat ifst)))
+                                        (some? (.getElsestat ifst)))
+                                    (nil? (.getHeadexprent ifst)))
+                                (nil? (.getExprents (.getFirst ifst))))
+                            (not (.isEmpty (.getExprents (.getFirst ifst)))))
+                        (not (identical? (.getDestination (.getIfEdge ifst)) next)))
+                    (nil? (.getExprents next)))
+                (.isEmpty (.getExprents next)))
+            (.isEmpty (.getInstrOldOffsets (.getBlock next))))
+        false
+        (do
+          (for-each [^StatEdge edge (.getAllSuccessorEdges ifst)]
+            (when-not (identical? (.getDestination edge) next) (return false)))
+          (for-each [^StatEdge edge (.getLabelEdges ifst)]
+            (when-not (identical? (.getSource edge) (.getFirst ifst)) (return false)))
+          (let [condition (BitSet.)]
+            (.getBytecodeRange (.getCondition (.getHeadexprent ifst)) condition)
+            (if (.isEmpty condition)
+                false
+                (let [conditionStart (.nextSetBit condition 0)
+                      nextStart (.getStartInstruction (.getBlock next))
+                      first (cast Exprent (.get (.getExprents next) 0))
+                      ^:mutable crossing false
+                      ^:mutable ^Exprent operand nil
+                      ^:mutable ^Exprent holder nil]
+                  (for-each [^Exprent exp (.getAllExprents first true true)]
+                    (when (and (and (some? (.-bytecode exp)) (not (.isEmpty (.-bytecode exp))))
+                               (< (.nextSetBit (.-bytecode exp) 0) conditionStart))
+                      (set! crossing true)))
+                  (if (not crossing)
+                      false
+                      (do
+                        (for-each [^Exprent exp (.getAllExprents first true true)]
+                          (when (and (and (.isEmpty (.getAllExprents exp)) (some? (.-bytecode exp)))
+                                     (.get (.-bytecode exp) nextStart))
+                            (set! operand exp)))
+                        (if (nil? operand)
+                            false
+                            (do
+                              (for-each [^Exprent exp (.getAllExprents first true true)]
+                                (for-each [^Exprent child (.getAllExprents exp)]
+                                  (when (identical? child operand) (set! holder exp))))
+                              (if (nil? holder)
+                                  false
+                                  (let [^Exprent always (FunctionExprent.
+                                                          FunctionExprent$FunctionType/TERNARY
+                                                          (Arrays/asList
+                                                            (new
+                                                              Exprent/1
+                                                              [(.getCondition
+                                                                 (.getHeadexprent ifst))
+                                                               (ConstExprent.
+                                                                 VarType/VARTYPE_BOOLEAN
+                                                                 (Integer/valueOf 1)
+                                                                 nil)
+                                                               (ConstExprent.
+                                                                 VarType/VARTYPE_BOOLEAN
+                                                                 (Integer/valueOf 1)
+                                                                 nil)]))
+                                                          nil)]
+                                    (.replaceExprent
+                                      holder
+                                      operand
+                                      (FunctionExprent.
+                                        FunctionExprent$FunctionType/TERNARY
+                                        (Arrays/asList
+                                          (new Exprent/1 [always operand (.copy operand)]))
+                                        nil))
+                                    (let [head (.getFirst ifst)]
+                                      (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                                  (.getAllSuccessorEdges head))]
+                                        (.remove edge))
+                                      (.replaceStatement parent ifst head)
+                                      true)))))))))))))
 
   (method ^:private ^:static canBecomeLoopCondition ^boolean [^IfStatement stat]
     (let [^:mutable ^Statement child stat
@@ -883,7 +981,7 @@
   (method ^:private ^:static wrapScopedHeads ^boolean [^Statement stat ^Statement root]
     (let [^:mutable changed false]
       (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
-        (set! changed (let [a-3 changed b-4 (IfHelper/wrapScopedHeads st root)] (or a-3 b-4))))
+        (set! changed (let [a-5 changed b-6 (IfHelper/wrapScopedHeads st root)] (or a-5 b-6))))
       (when (or (instance? SequenceStatement stat) (instance? RootStatement stat))
         (for-each [^Statement child (^:diamond ArrayList. (.getStats stat))]
           (when-instance [^IfStatement ifstat child]
@@ -940,14 +1038,14 @@
                                                              (.getInstr seq (.-destination inner)))]
                                                 (set!
                                                   onto
-                                                  (let [a-5 onto
-                                                        b-6 (== target gotoOffset)]
-                                                    (or a-5 b-6)))
+                                                  (let [a-7 onto
+                                                        b-8 (== target gotoOffset)]
+                                                    (or a-7 b-8)))
                                                 (set!
                                                   through
-                                                  (let [a-7 through
-                                                        b-8 (== target dest)]
-                                                    (or a-7 b-8)))
+                                                  (let [a-9 through
+                                                        b-10 (== target dest)]
+                                                    (or a-9 b-10)))
                                                 (recur (unchecked-inc-int i)))
                                               (recur (unchecked-inc-int i)))
                                             (recur (unchecked-inc-int i))))))
@@ -989,9 +1087,9 @@
                                     (when (.isDefinition var)
                                       (when (nil? (.getLVT var)) (return false))
                                       (set! closes
-                                            (let [a-9 closes
-                                                  b-10 (== (.getEnd (.getLVT var)) close)]
-                                              (or a-9 b-10)))))))
+                                            (let [a-11 closes
+                                                  b-12 (== (.getEnd (.getLVT var)) close)]
+                                              (or a-11 b-12)))))))
                               closes))))))))))
 
   (method ^:private ^:static bodyEndUnpinned ^boolean [^Statement loop]
@@ -2602,7 +2700,7 @@
   (method ^:public ^:static absorbPatternElse ^boolean [^Statement stat]
     (let [^:mutable res false]
       (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
-        (set! res (let [a-11 res b-12 (IfHelper/absorbPatternElse st)] (or a-11 b-12))))
+        (set! res (let [a-13 res b-14 (IfHelper/absorbPatternElse st)] (or a-13 b-14))))
       (when-instance [^SequenceStatement sequence stat]
         (for-each [^Statement st (^:diamond ArrayList. (.getStats sequence))]
           (when-instance [^IfStatement ifstat st]
@@ -2864,7 +2962,7 @@
   (method ^:private ^:static flattenScopedElse ^boolean [^RootStatement root ^Statement stat]
     (let [^:mutable changed false]
       (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
-        (set! changed (let [a-13 changed b-14 (IfHelper/flattenScopedElse root st)] (or a-13 b-14))))
+        (set! changed (let [a-15 changed b-16 (IfHelper/flattenScopedElse root st)] (or a-15 b-16))))
       (when-instance [^IfStatement ifSt stat]
         (when (== (.-iftype ifSt) 1)
           (when-not (.isPatternMatched ifSt)
@@ -2917,7 +3015,7 @@
                                                  (==
                                                    (.-var (.getVersion reuse))
                                                    (.-var (.getVersion dead)))
-                                                 (not (.equals (.getName reuse) (.getName dead))))
+                                                 (not (identical? reuse dead)))
                                                (>= (.getStart reuse) (.getEnd dead)))
                                           (>= (.getStart reuse) (.-start range)))
                                      (<= (.getStart reuse) (.-end range)))
@@ -2931,14 +3029,14 @@
     (let [^:mutable changed false]
       (for-each [^Statement st (^:diamond ArrayList. (.getStats stat))]
         (set! changed
-              (let [a-15 changed
-                    b-16 (IfHelper/prettifyIfs st (or insideSwitch (instance? SwitchStatement st)))]
-                (or a-15 b-16)))
+              (let [a-17 changed
+                    b-18 (IfHelper/prettifyIfs st (or insideSwitch (instance? SwitchStatement st)))]
+                (or a-17 b-18)))
         (when-instance [^IfStatement ifSt st]
           (set! changed
-                (let [a-17 changed b-18 (IfHelper/swapReversedBranches ifSt)] (or a-17 b-18)))
+                (let [a-19 changed b-20 (IfHelper/swapReversedBranches ifSt)] (or a-19 b-20)))
           (set! changed
-                (let [a-19 changed b-20 (IfHelper/swapPatternBranches ifSt)] (or a-19 b-20)))
+                (let [a-21 changed b-22 (IfHelper/swapPatternBranches ifSt)] (or a-21 b-22)))
           (let [prettified (and (not (.liftsDeepExit ifSt)) (IfHelper/prettifyIf ifSt))]
             (set! changed ^:eager (or changed prettified))
             (when (and (not prettified) (not (.liftsDeepExit ifSt)))
@@ -2970,41 +3068,41 @@
                                       :else
                                       (do
                                         (set! changed
-                                              (let [a-21 changed
-                                                    b-22 (IfHelper/pairTrailingJumpIf owner ifSt)]
-                                                (or a-21 b-22)))
-                                        (set! changed
                                               (let [a-23 changed
-                                                    b-24 (IfHelper/pairCopiedExitIf owner ifSt)]
+                                                    b-24 (IfHelper/pairTrailingJumpIf owner ifSt)]
                                                 (or a-23 b-24)))
                                         (set! changed
                                               (let [a-25 changed
-                                                    b-26 (IfHelper/invertGuardBreak owner ifSt)]
+                                                    b-26 (IfHelper/pairCopiedExitIf owner ifSt)]
                                                 (or a-25 b-26)))
                                         (set! changed
                                               (let [a-27 changed
-                                                    b-28 (IfHelper/invertJumpIf owner ifSt)]
+                                                    b-28 (IfHelper/invertGuardBreak owner ifSt)]
                                                 (or a-27 b-28)))
                                         (set! changed
                                               (let [a-29 changed
-                                                    b-30 (IfHelper/invertContinueIf owner ifSt)]
+                                                    b-30 (IfHelper/invertJumpIf owner ifSt)]
                                                 (or a-29 b-30)))
                                         (set! changed
                                               (let [a-31 changed
-                                                    b-32 (IfHelper/spellFallThroughExit ifSt)]
+                                                    b-32 (IfHelper/invertContinueIf owner ifSt)]
                                                 (or a-31 b-32)))
                                         (set! changed
                                               (let [a-33 changed
-                                                    b-34 (IfHelper/pairJumpThen ifSt)]
+                                                    b-34 (IfHelper/spellFallThroughExit ifSt)]
                                                 (or a-33 b-34)))
                                         (set! changed
                                               (let [a-35 changed
-                                                    b-36 (IfHelper/pairBreakThen ifSt)]
+                                                    b-36 (IfHelper/pairJumpThen ifSt)]
                                                 (or a-35 b-36)))
                                         (set! changed
                                               (let [a-37 changed
-                                                    b-38 (IfHelper/swapJumpEdges ifSt)]
-                                                (or a-37 b-38))))))))))))
+                                                    b-38 (IfHelper/pairBreakThen ifSt)]
+                                                (or a-37 b-38)))
+                                        (set! changed
+                                              (let [a-39 changed
+                                                    b-40 (IfHelper/swapJumpEdges ifSt)]
+                                                (or a-39 b-40))))))))))))
       changed))
 
   (method ^:private ^:static pairTryReturn ^boolean [^Statement parent ^IfStatement ifSt]
@@ -5028,14 +5126,14 @@
                                                                          (.-destination chained)))]
                                                           (set!
                                                             onto
-                                                            (let [a-39 onto
-                                                                  b-40 (== target breakOffset)]
-                                                              (or a-39 b-40)))
+                                                            (let [a-41 onto
+                                                                  b-42 (== target breakOffset)]
+                                                              (or a-41 b-42)))
                                                           (set!
                                                             through
-                                                            (let [a-41 through
-                                                                  b-42 (== target dest)]
-                                                              (or a-41 b-42)))
+                                                            (let [a-43 through
+                                                                  b-44 (== target dest)]
+                                                              (or a-43 b-44)))
                                                           (recur (unchecked-inc-int i)))
                                                         (recur (unchecked-inc-int i)))
                                                       (recur (unchecked-inc-int i))))))

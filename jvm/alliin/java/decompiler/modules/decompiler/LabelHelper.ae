@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/LabelHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/LabelHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0015-try-with-resources-shapes.patch jvm/alliin/patches/0017-empty-case-breaks.patch jvm/alliin/patches/0018-switch-last-in-loop.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
@@ -401,7 +401,7 @@
                                                      List
                                                      (.next (.iterator (.values mapEdges))))]
               (when (and
-                      (> (.size lstEdges) 1)
+                      (or (> (.size lstEdges) 1) (LabelHelper/breakAfterResources stat lstEdges))
                       (not (instance? DummyExitStatement (.next (.iterator (.keySet mapEdges))))))
                 (let [edge_example (cast StatEdge (.get lstEdges 0))
                       ^:mutable closure (.getParent stat)]
@@ -436,9 +436,10 @@
                                  (> (.size (cast List (.getValue entr))) (.size lstEdges))))
                     (set! lstEdges (cast List (.getValue entr)))))
                 (when (and (some? lstEdges)
-                           (or (> (.size lstEdges) 1)
-                               (and (instance? SwitchStatement stat)
-                                    (not (instance? DoStatement (.getParent stat))))))
+                           (or (or (> (.size lstEdges) 1)
+                                   (and (instance? SwitchStatement stat)
+                                        (not (instance? DoStatement (.getParent stat)))))
+                               (LabelHelper/breakAfterResources stat lstEdges)))
                   (let [edge_example (cast StatEdge (.get lstEdges 0))
                         ^:mutable closure (.getParent stat)]
                     (when-not (.containsStatementStrict closure (.-closure edge_example))
@@ -454,6 +455,103 @@
         (.put mapEdges
               (.getDestination statedge)
               (^:diamond ArrayList. (Collections/singletonList statedge))))))
+
+  (method ^:private ^:static breakAfterResources ^boolean [^Statement stat
+                                                           ^{:tag (List StatEdge)} edges]
+    (if-instance [^CatchStatement tryStat stat]
+      (if (.isEmpty (.getResources tryStat))
+          false
+          (arbace.core/cond
+            (not (== (.size edges) 1))
+            false
+            (not (== (.getType (cast StatEdge (.get edges 0))) StatEdge/TYPE_BREAK))
+            false
+            :else
+            (let [seq (cast FullInstructionSequence
+                            (DecompilerContext/getContextProperty
+                              DecompilerContext/CURRENT_METHOD_SEQUENCE))
+                  edge (cast StatEdge (.get edges 0))
+                  dest (LabelHelper/basicHead (.getDestination edge))]
+              (if (or (nil? seq) (nil? dest))
+                  false
+                  (if-instance [^BasicBlockStatement source (.getSource edge)]
+                    (if (.isEmpty (.getInstrOldOffsets (.getBlock source)))
+                        false
+                        (let [index (cast Integer
+                                          (.get (.offsetToIndex seq)
+                                                (Integer/valueOf
+                                                  (.getEndInstruction (.getBlock source)))))]
+                          (if (nil? index)
+                              false
+                              (do
+                                (loop [^int i index
+                                       ^int end (Math/min (.length seq) (unchecked-add-int index 6))]
+                                  (when (< i end)
+                                    (if-instance [^JumpInstruction jump (.getInstr seq i)]
+                                      (arbace.core/cond
+                                        (or (== (.-opcode jump) 198) (== (.-opcode jump) 199))
+                                        (recur (unchecked-inc-int i) end)
+                                        (or (or (or
+                                                  (not (== (.-opcode jump) 167))
+                                                  (< (.-destination jump) 0))
+                                                (>= (.-destination jump) (.length seq)))
+                                            (<= (.-destination jump) i))
+                                        (return false)
+                                        :else
+                                        (if-instance [^JumpInstruction next (.getInstr
+                                                                              seq
+                                                                              (.-destination jump))]
+                                          (if (not (== (.-opcode next) 167))
+                                              (return false)
+                                              (return
+                                                (and
+                                                  (and
+                                                    (>= (.-destination next) 0)
+                                                    (< (.-destination next) (.length seq)))
+                                                  (==
+                                                    (.-startOffset
+                                                      (.getInstr seq (.-destination next)))
+                                                    (.getStartInstruction (.getBlock dest))))))
+                                          (return false)))
+                                      (recur (unchecked-inc-int i) end))))
+                                false))))
+                    false)))))
+      false))
+
+  (method ^:private ^:static fallOutOfLastCase ^void [^SwitchStatement swst ^StatEdge out]
+    (let [root (.getTopParent swst)
+          ^{:tag (List Statement)} cases (.getCaseStatements swst)]
+      (when-not (or (or (nil? root) (.isEmpty cases)) (nil? out))
+        (let [seq (.getInstructionSequence (.-mt root))
+              ^:mutable last (cast Statement (.get cases (unchecked-subtract-int (.size cases) 1)))]
+          (while (and (instance? SequenceStatement last) (not (.isEmpty (.getStats last))))
+            (set! last (cast Statement (.getLast (.getStats last)))))
+          (let [^{:tag (List StatEdge)} edges (.getAllSuccessorEdges last)]
+            (when (some? seq)
+              (when-instance [^BasicBlockStatement block last]
+                (when-not (.isEmpty (.getInstrOldOffsets (.getBlock block)))
+                  (when-not (not (== (.size edges) 1))
+                    (let [edge (cast StatEdge (.get edges 0))]
+                      (when-not (or (or (or (or
+                                              (not (.-explicit edge))
+                                              (and
+                                                (not (== (.getType edge) StatEdge/TYPE_BREAK))
+                                                (not (== (.getType edge) StatEdge/TYPE_CONTINUE))))
+                                            (not
+                                              (identical?
+                                                (.getDestination edge)
+                                                (.getDestination out))))
+                                        (not (== (.getType edge) (.getType out))))
+                                    (.containsStatement swst (.getDestination edge)))
+                        (let [index (cast Integer
+                                          (.get (.offsetToIndex seq)
+                                                (Integer/valueOf
+                                                  (.getEndInstruction (.getBlock block)))))]
+                          (when (some? index)
+                            (if-instance [^JumpInstruction jump (.getInstr seq index)]
+                              (when-not (or (== (.-opcode jump) 167) (== (.-opcode jump) 200))
+                                (set! (.-explicit edge) false))
+                              (set! (.-explicit edge) false)))))))))))))))
 
   (method ^:private ^:static indexAfterOffset ^Integer [^FullInstructionSequence seq ^int offset]
     (let [^:mutable ^Integer found nil]
@@ -477,37 +575,57 @@
           (let [seq (.getInstructionSequence (.-mt root))]
             (if (nil? seq)
                 false
-                (let [range (.getStartEndRange
-                              (cast Statement
-                                    (.get (.getCaseStatements swst)
-                                          (unchecked-subtract-int
-                                            (.size (.getCaseStatements swst))
-                                            2))))]
-                  (if (< (.-end range) 0)
-                      false
-                      (let [^:mutable index (cast
-                                              Integer
+                (let [before (cast Statement
+                                   (.get (.getCaseStatements swst)
+                                         (unchecked-subtract-int
+                                           (.size (.getCaseStatements swst))
+                                           2)))]
+                  (when (and (some? (.getExprents before)) (.isEmpty (.getExprents before)))
+                    (let [sw (LabelHelper/switchInstruction swst)
+                          ^int target (if (nil? sw)
+                                          -1
+                                          (LabelHelper/caseDestination
+                                            sw
+                                            (cast
+                                              List
                                               (.get
-                                                (.offsetToIndex seq)
-                                                (Integer/valueOf (.-end range))))]
-                        (when (nil? index)
-                          (set! index (LabelHelper/indexAfterOffset seq (.-end range))))
-                        (if (nil? index)
-                            false
-                            (let [instr (.getInstr seq index)]
-                              (if-instance [^JumpInstruction jump instr]
-                                (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
-                                    (arbace.core/cond
-                                      (== (.-destination jump) (unchecked-add-int index 1))
-                                      (do (.setTrailingGotoToNext swst true) true)
-                                      (and (== (.-destination jump) (unchecked-add-int index 2))
-                                           (< (unchecked-add-int index 1) (.length seq)))
-                                      (if-instance [^JumpInstruction pinned (.getInstr
-                                                                              seq
-                                                                              (unchecked-add-int
-                                                                                index
-                                                                                1))]
-                                        (if (or (==
+                                                (.getCaseValues swst)
+                                                (unchecked-subtract-int
+                                                  (.size (.getCaseStatements swst))
+                                                  2)))))]
+                      (when (and (>= target 0) (< target (.length seq)))
+                        (when-instance [^JumpInstruction jump (.getInstr seq target)]
+                          (when (== (.-opcode jump) 167)
+                            (when (== (.-destination jump) (unchecked-add-int target 1))
+                              (.setTrailingGotoToNext swst true)
+                              (return true)))))))
+                  (let [range (.getStartEndRange before)]
+                    (if (< (.-end range) 0)
+                        false
+                        (let [^:mutable index (cast
+                                                Integer
+                                                (.get
+                                                  (.offsetToIndex seq)
+                                                  (Integer/valueOf (.-end range))))]
+                          (when (nil? index)
+                            (set! index (LabelHelper/indexAfterOffset seq (.-end range))))
+                          (if (nil? index)
+                              false
+                              (let [instr (.getInstr seq index)]
+                                (if-instance [^JumpInstruction jump instr]
+                                  (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+                                      (arbace.core/cond
+                                        (== (.-destination jump) (unchecked-add-int index 1))
+                                        (do (.setTrailingGotoToNext swst true) true)
+                                        (and (== (.-destination jump) (unchecked-add-int index 2))
+                                             (< (unchecked-add-int index 1) (.length seq)))
+                                        (if-instance [^JumpInstruction pinned (.getInstr
+                                                                                seq
+                                                                                (unchecked-add-int
+                                                                                  index
+                                                                                  1))]
+                                          (if (or
+                                                (==
                                                   (.-opcode
                                                     (.getInstr seq (unchecked-add-int index 1)))
                                                   167)
@@ -515,32 +633,43 @@
                                                   (.-opcode
                                                     (.getInstr seq (unchecked-add-int index 1)))
                                                   200))
-                                            (if (==
-                                                  (.-destination pinned)
-                                                  (unchecked-add-int index 2))
-                                                (do (.setTrailingGotoToNext swst true) true)
-                                                (and
+                                              (if (==
+                                                    (.-destination pinned)
+                                                    (unchecked-add-int index 2))
+                                                  (do (.setTrailingGotoToNext swst true) true)
                                                   (and
-                                                    (>
-                                                      (.-startOffset
-                                                        (.getInstr seq (.-destination jump)))
-                                                      (.-end (.getStartEndRange swst)))
-                                                    (not
-                                                      (LabelHelper/leavesMethod
-                                                        seq
-                                                        (unchecked-subtract-int index 1))))
-                                                  (not (LabelHelper/defaultLandsOn swst index))))
-                                            (and
+                                                    (and
+                                                      (>
+                                                        (.-startOffset
+                                                          (.getInstr seq (.-destination jump)))
+                                                        (.-end (.getStartEndRange swst)))
+                                                      (not
+                                                        (LabelHelper/leavesMethod
+                                                          seq
+                                                          (unchecked-subtract-int index 1))))
+                                                    (not (LabelHelper/defaultLandsOn swst index))))
                                               (and
-                                                (>
-                                                  (.-startOffset
-                                                    (.getInstr seq (.-destination jump)))
-                                                  (.-end (.getStartEndRange swst)))
-                                                (not
-                                                  (LabelHelper/leavesMethod
-                                                    seq
-                                                    (unchecked-subtract-int index 1))))
-                                              (not (LabelHelper/defaultLandsOn swst index))))
+                                                (and
+                                                  (>
+                                                    (.-startOffset
+                                                      (.getInstr seq (.-destination jump)))
+                                                    (.-end (.getStartEndRange swst)))
+                                                  (not
+                                                    (LabelHelper/leavesMethod
+                                                      seq
+                                                      (unchecked-subtract-int index 1))))
+                                                (not (LabelHelper/defaultLandsOn swst index))))
+                                          (and (and
+                                                 (>
+                                                   (.-startOffset
+                                                     (.getInstr seq (.-destination jump)))
+                                                   (.-end (.getStartEndRange swst)))
+                                                 (not
+                                                   (LabelHelper/leavesMethod
+                                                     seq
+                                                     (unchecked-subtract-int index 1))))
+                                               (not (LabelHelper/defaultLandsOn swst index))))
+                                        :else
                                         (and (and
                                                (>
                                                  (.-startOffset
@@ -551,18 +680,8 @@
                                                    seq
                                                    (unchecked-subtract-int index 1))))
                                              (not (LabelHelper/defaultLandsOn swst index))))
-                                      :else
-                                      (and (and (>
-                                                  (.-startOffset
-                                                    (.getInstr seq (.-destination jump)))
-                                                  (.-end (.getStartEndRange swst)))
-                                                (not
-                                                  (LabelHelper/leavesMethod
-                                                    seq
-                                                    (unchecked-subtract-int index 1))))
-                                           (not (LabelHelper/defaultLandsOn swst index))))
-                                    false)
-                                false)))))))))))
+                                      false)
+                                  false))))))))))))
 
   (method ^:private ^:static lastGroupUnreached ^boolean [^SwitchStatement swst ^Statement stlast]
     (let [root (.getTopParent swst)]
@@ -688,7 +807,8 @@
                       (.remove lstEdges (.getDefaultEdge swst))
                       (when (.isEmpty lstEdges)
                         (.remove (.getCaseStatements swst) last)
-                        (.remove (.getCaseEdges swst) last))
+                        (.remove (.getCaseEdges swst) last)
+                        (LabelHelper/fallOutOfLastCase swst (.getDefaultEdge swst)))
                       (set! res true)))))))
           (set! res (let [a-1 res b-2 (LabelHelper/dropMisplacedDefault swst)] (or a-1 b-2)))))
       (for-each [^Statement st (.getStats stat)]

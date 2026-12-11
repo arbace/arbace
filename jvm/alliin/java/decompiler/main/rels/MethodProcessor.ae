@@ -1,11 +1,13 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/rels/MethodProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/rels/MethodProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0015-try-with-resources-shapes.patch jvm/alliin/patches/0023-always-true-operand.patch jvm/alliin/patches/0029-boxed-field-update.patch jvm/alliin/patches/0037-throw-after-try-in-loop.patch jvm/alliin/patches/0043-switch-expression-spill.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.main.rels)
 
 (import '(decompiler.api.java JavaPassLocation)
         '(decompiler.api.plugin LanguageSpec)
         '(decompiler.api.plugin.pass PassContext)
+        '(decompiler.code FullInstructionSequence SwitchInstruction)
         '(decompiler.code.cfg ControlFlowGraph)
+        '(decompiler.code.interpreter StackDepths)
         '(decompiler.main DecompilerContext)
         '(decompiler.main.decompiler CancelationManager CancelationManager$CanceledException)
         '(decompiler.main.extern IAlliinLogger$Severity)
@@ -34,7 +36,8 @@
                                         SwitchHelper
                                         SwitchPatternMatchProcessor
                                         SynchronizedHelper
-                                        TryHelper)
+                                        TryHelper
+                                        TryWithResourcesProcessor)
         '(decompiler.modules.decompiler.decompose DomHelper)
         '(decompiler.modules.decompiler.flow FlattenStatementsHelper)
         '(decompiler.modules.decompiler.stats CatchAllStatement RootStatement)
@@ -43,6 +46,7 @@
         '(decompiler.struct.gen MethodDescriptor)
         '(decompiler.util DotExporter)
         '(java.io IOException)
+        '(java.util Collection HashMap HashSet Map Map$Entry Set)
         '(java.util.function Supplier))
 
 (defclass ^:public MethodProcessor
@@ -105,6 +109,15 @@
     (set! (.-finished this) true)
     (locking (.-lock this) (.notifyAll (.-lock this))))
 
+  (method ^:private ^:static hasSwitch ^boolean [^FullInstructionSequence seq]
+    (loop [^int i 0]
+      (if (< i (.length seq))
+          (if (instance? SwitchInstruction (.getInstr seq i))
+              (return true)
+              (recur (unchecked-inc-int i)))
+          nil))
+    false)
+
   (method ^:public ^:static codeToJava :throws [IOException] ^RootStatement [^StructClass cl
                                                                              ^StructMethod mt
                                                                              ^MethodDescriptor md
@@ -120,301 +133,388 @@
       (let [seq (.getInstructionSequence mt)]
         (DecompilerContext/setProperty DecompilerContext/CURRENT_METHOD_SEQUENCE seq)
         (DecompilerContext/setProperty DecompilerContext/CURRENT_VAR_PROCESSOR varProc)
-        (let [graph (ControlFlowGraph. seq)]
-          (.set debugCurrentCFG graph)
-          (DotExporter/toDotFile graph mt "cfgConstructed" true)
-          (.setCounter (DecompilerContext/getCounterContainer) 2 (.getLocalVariables mt))
-          (DeadCodeHelper/removeDeadBlocks graph)
-          (when (or (.hasJsr (.getBytecodeVersion mt))
-                    (DecompilerContext/getOption "force-jsr-inline"))
-            (.inlineJsr graph cl mt))
-          (DeadCodeHelper/connectDummyExitBlock graph)
-          (DeadCodeHelper/removeGotos graph)
-          (let [decompileRecord (DecompileRecord. mt)]
-            (if (some? spec)
-                (let [pctx (PassContext. nil graph mt cl varProc decompileRecord)]
-                  (.run (.-cfgPass spec) pctx)
-                  (let [root (.createStatement (.-graphParser spec) graph mt)]
-                    (.setRoot pctx root)
-                    (.run (.-pass spec) pctx)
-                    (.getRoot pctx)))
-                (let [^:mutable pctx (PassContext. nil graph mt cl varProc decompileRecord)]
-                  (.runPasses pluginContext JavaPassLocation/CFG_CONSTRUCTION pctx)
-                  (ExceptionDeobfuscator/removeCircularRanges graph)
-                  (ExceptionDeobfuscator/restorePopRanges graph)
-                  (when (DecompilerContext/getOption "remove-empty-try-catch")
-                    (ExceptionDeobfuscator/removeEmptyRanges graph))
-                  (when (DecompilerContext/getOption "ensure-synchronized-monitors")
-                    (DeadCodeHelper/extendSynchronizedRangeToMonitorexit graph))
-                  (when (DecompilerContext/getOption "incorporate-returns")
-                    (DeadCodeHelper/incorporateValueReturns graph))
-                  (ExceptionDeobfuscator/insertEmptyExceptionHandlerBlocks graph)
-                  (DeadCodeHelper/mergeBasicBlocks graph)
-                  (when (ExceptionDeobfuscator/hasObfuscatedExceptions graph)
-                    (DotExporter/toDotFile graph mt "cfgExceptionsPre" true)
-                    (when-not (ExceptionDeobfuscator/handleMultipleEntryExceptionRanges graph)
-                      (.writeMessage
-                        (DecompilerContext/getLogger)
-                        "Found multiple entry exception ranges which could not be splitted"
-                        IAlliinLogger$Severity/WARN)
-                      (.addComment graph
-                                   "$AL: Could not handle exception ranges with multiple entries")
-                      (set! (.-addErrorComment graph) true))
-                    (DotExporter/toDotFile graph mt "cfgMultipleExceptionEntry" true)
-                    (ExceptionDeobfuscator/insertDummyExceptionHandlerBlocks
-                      graph
-                      (.getBytecodeVersion mt))
-                    (DotExporter/toDotFile graph mt "cfgMultipleExceptionDummyHandlers" true))
-                  (.runPasses pluginContext JavaPassLocation/CFG_PRE_STATEMENT pctx)
-                  (DotExporter/toDotFile graph mt "cfgParsed" true)
-                  (let [^:mutable root (DomHelper/parseGraph graph mt 0)]
-                    (.set debugCurrentDecompileRecord decompileRecord)
-                    (.add decompileRecord "Initial" root)
-                    (.set debugCurrentlyDecompiling root)
-                    (let [fProc (FinallyProcessor. mt md varProc)
-                          ^:mutable ^int finallyProcessed 0]
-                      (while (.iterateGraph fProc cl mt root graph)
-                        (set! finallyProcessed (unchecked-inc-int finallyProcessed))
-                        (let [oldRoot root]
-                          (.add decompileRecord
-                                (java-str "ProcessFinallyOld_" finallyProcessed)
-                                root)
-                          (DotExporter/toDotFile
+        (let [^{:tag (Map Integer int/1)} spills (^:diamond HashMap.)
+              ^{:tag (Map Integer (Set Integer))} switchEndMap (if (MethodProcessor/hasSwitch seq)
+                                                                   (StackDepths/switchExpressionEnds
+                                                                     cl
+                                                                     mt
+                                                                     seq
+                                                                     spills)
+                                                                   (Map/of))
+              ^{:tag (Map Integer int/1)} spillOffsets (^:diamond HashMap.)]
+          (for-each [^{:tag (Map$Entry Integer int/1)} entry (.entrySet spills)]
+            (.put spillOffsets
+                  (Integer/valueOf
+                    (.-startOffset (.getInstr seq (.intValue (cast Integer (.getKey entry))))))
+                  (cast int/1 (.getValue entry))))
+          (.set SwitchExpressionHelper/SPILLS spillOffsets)
+          (let [^{:tag (Set Integer)} switchEnds (^:diamond HashSet.)
+                ^{:tag (Map Integer Integer)} endOffsets (^:diamond HashMap.)]
+            (for-each [^{:tag (Map$Entry Integer (Set Integer))} entry (.entrySet switchEndMap)]
+              (.addAll switchEnds (cast Collection (.getValue entry)))
+              (when (== (.size (cast Set (.getValue entry))) 1)
+                (.put endOffsets
+                      (Integer/valueOf
+                        (.-startOffset (.getInstr seq (.intValue (cast Integer (.getKey entry))))))
+                      (Integer/valueOf
+                        (.-startOffset
+                          (.getInstr
+                            seq
+                            (.intValue (cast Integer
+                                             (.next (.iterator (cast Set (.getValue entry))))))))))))
+            (.set SwitchExpressionHelper/SWITCH_ENDS endOffsets)
+            (let [graph (ControlFlowGraph. seq switchEnds)]
+              (.set debugCurrentCFG graph)
+              (DotExporter/toDotFile graph mt "cfgConstructed" true)
+              (.setCounter (DecompilerContext/getCounterContainer) 2 (.getLocalVariables mt))
+              (DeadCodeHelper/removeDeadBlocks graph)
+              (when (or (.hasJsr (.getBytecodeVersion mt))
+                        (DecompilerContext/getOption "force-jsr-inline"))
+                (.inlineJsr graph cl mt))
+              (DeadCodeHelper/connectDummyExitBlock graph)
+              (DeadCodeHelper/removeGotos graph)
+              (let [decompileRecord (DecompileRecord. mt)]
+                (if (some? spec)
+                    (let [pctx (PassContext. nil graph mt cl varProc decompileRecord)]
+                      (.run (.-cfgPass spec) pctx)
+                      (let [root (.createStatement (.-graphParser spec) graph mt)]
+                        (.setRoot pctx root)
+                        (.run (.-pass spec) pctx)
+                        (.getRoot pctx)))
+                    (let [^:mutable pctx (PassContext. nil graph mt cl varProc decompileRecord)]
+                      (.runPasses pluginContext JavaPassLocation/CFG_CONSTRUCTION pctx)
+                      (ExceptionDeobfuscator/removeCircularRanges graph)
+                      (ExceptionDeobfuscator/restorePopRanges graph)
+                      (when (DecompilerContext/getOption "remove-empty-try-catch")
+                        (ExceptionDeobfuscator/removeEmptyRanges graph))
+                      (when (DecompilerContext/getOption "ensure-synchronized-monitors")
+                        (DeadCodeHelper/extendSynchronizedRangeToMonitorexit graph))
+                      (when (DecompilerContext/getOption "incorporate-returns")
+                        (DeadCodeHelper/incorporateValueReturns graph))
+                      (ExceptionDeobfuscator/insertEmptyExceptionHandlerBlocks graph)
+                      (let [^{:tag (Set Integer)} keepStarts (^:diamond HashSet.)]
+                        (for-each [^Integer end switchEnds]
+                          (.add keepStarts
+                                (Integer/valueOf (.-startOffset (.getInstr seq (.intValue end))))))
+                        (DeadCodeHelper/mergeBasicBlocks
+                          graph
+                          ^Map (when (and (MethodProcessor/hasSwitch seq)
+                                          (not (.isEmpty (.getHandlers (.exceptionTable seq)))))
+                                 (StackDepths/of cl mt seq false))
+                          keepStarts)
+                        (when (ExceptionDeobfuscator/hasObfuscatedExceptions graph)
+                          (DotExporter/toDotFile graph mt "cfgExceptionsPre" true)
+                          (when-not (ExceptionDeobfuscator/handleMultipleEntryExceptionRanges graph)
+                            (.writeMessage
+                              (DecompilerContext/getLogger)
+                              "Found multiple entry exception ranges which could not be splitted"
+                              IAlliinLogger$Severity/WARN)
+                            (.addComment
+                              graph
+                              "$AL: Could not handle exception ranges with multiple entries")
+                            (set! (.-addErrorComment graph) true))
+                          (DotExporter/toDotFile graph mt "cfgMultipleExceptionEntry" true)
+                          (ExceptionDeobfuscator/insertDummyExceptionHandlerBlocks
                             graph
-                            mt
-                            (java-str "cfgProcessFinally_" finallyProcessed)
-                            true)
-                          (set! root (DomHelper/parseGraph graph mt finallyProcessed))
-                          (.addComments root oldRoot)
-                          (.add decompileRecord (java-str "ProcessFinally_" finallyProcessed) root)
-                          (.set debugCurrentCFG graph)
-                          (.set debugCurrentlyDecompiling root)))
-                      (when (DomHelper/buildSynchronized root)
-                        (.add decompileRecord "BuildFinallySynchronized" root))
-                      (when (> finallyProcessed 0)
-                        (.add decompileRecord "ProcessFinally_Post" root))
-                      (when (DomHelper/removeSynchronizedHandler root)
-                        (.add decompileRecord "RemoveSynchronizedHandler" root))
-                      (.buildContentFlags root)
-                      (SequenceHelper/condenseSequences root)
-                      (.add decompileRecord "CondenseSequences" root)
-                      (ClearStructHelper/clearStatements root)
-                      (.add decompileRecord "ClearStatements" root)
-                      (let [proc (ExprProcessor. md varProc)]
-                        (DecompilerContext/setProperty
-                          DecompilerContext/CURRENT_VAR_PROCESSOR
-                          varProc)
-                        (.processStatement proc root cl)
-                        (.add decompileRecord "ProcessStatement" root)
-                        (SequenceHelper/condenseSequences root)
-                        (.add decompileRecord "CondenseSequences_1" root)
-                        (let [^:mutable ^int stackVarsProcessed 0]
-                          (loop []
-                            (set! stackVarsProcessed (unchecked-inc-int stackVarsProcessed))
-                            (StackVarsProcessor/simplifyStackVars root mt cl)
-                            (.add decompileRecord
-                                  (java-str "SimplifyStackVars_PPMM_" stackVarsProcessed)
-                                  root)
-                            (.setVarVersions varProc root)
-                            (.add decompileRecord
-                                  (java-str "SetVarVersions_PPMM_" stackVarsProcessed)
-                                  root)
-                            (when (.findPPandMM (PPandMMHelper. varProc) root) (recur)))
-                          (when (ExprProcessor/dropThisClears root mt)
-                            (.add decompileRecord "DropThisClears" root))
-                          (set! pctx (PassContext. root graph mt cl varProc decompileRecord))
-                          (when (PPandMMHelper/inlinePPIandMMIIf root)
-                            (.add decompileRecord "InlinePPIandMMI" root))
-                          (when (.hasIndyStringConcat (.getVersion cl))
-                            (ConcatenationHelper/simplifyStringConcat root)
-                            (.add decompileRecord "SimplifyStringConcat" root))
-                          (when (AssertProcessor/buildAssertions root)
-                            (.add decompileRecord "BuildAsserts" root))
-                          (.runPasses pluginContext JavaPassLocation/BEFORE_MAIN pctx)
-                          (set! root (.getRoot pctx))
+                            (.getBytecodeVersion mt))
+                          (DotExporter/toDotFile graph mt "cfgMultipleExceptionDummyHandlers" true))
+                        (.runPasses pluginContext JavaPassLocation/CFG_PRE_STATEMENT pctx)
+                        (DotExporter/toDotFile graph mt "cfgParsed" true)
+                        (let [^:mutable root (DomHelper/parseGraph graph mt 0)]
+                          (.set debugCurrentDecompileRecord decompileRecord)
+                          (.add decompileRecord "Initial" root)
                           (.set debugCurrentlyDecompiling root)
-                          (while true
-                            (while true
-                              (.incrementMainLoop decompileRecord)
-                              (.add decompileRecord "Start" root)
-                              (LabelHelper/cleanUpEdges root)
-                              (.add decompileRecord "CleanupEdges" root)
-                              (when (.hasLoops root)
+                          (let [fProc (FinallyProcessor. mt md varProc)
+                                ^:mutable ^int finallyProcessed 0]
+                            (while (.iterateGraph fProc cl mt root graph)
+                              (set! finallyProcessed (unchecked-inc-int finallyProcessed))
+                              (let [oldRoot root]
+                                (.add decompileRecord
+                                      (java-str "ProcessFinallyOld_" finallyProcessed)
+                                      root)
+                                (DotExporter/toDotFile
+                                  graph
+                                  mt
+                                  (java-str "cfgProcessFinally_" finallyProcessed)
+                                  true)
+                                (set! root (DomHelper/parseGraph graph mt finallyProcessed))
+                                (.addComments root oldRoot)
+                                (.add decompileRecord
+                                      (java-str "ProcessFinally_" finallyProcessed)
+                                      root)
+                                (.set debugCurrentCFG graph)
+                                (.set debugCurrentlyDecompiling root)))
+                            (when (DomHelper/buildSynchronized root)
+                              (.add decompileRecord "BuildFinallySynchronized" root))
+                            (when (> finallyProcessed 0)
+                              (.add decompileRecord "ProcessFinally_Post" root))
+                            (when (DomHelper/removeSynchronizedHandler root)
+                              (.add decompileRecord "RemoveSynchronizedHandler" root))
+                            (.buildContentFlags root)
+                            (SequenceHelper/condenseSequences root)
+                            (.add decompileRecord "CondenseSequences" root)
+                            (ClearStructHelper/clearStatements root)
+                            (.add decompileRecord "ClearStatements" root)
+                            (let [proc (ExprProcessor. md varProc)]
+                              (DecompilerContext/setProperty
+                                DecompilerContext/CURRENT_VAR_PROCESSOR
+                                varProc)
+                              (.processStatement proc root cl)
+                              (.add decompileRecord "ProcessStatement" root)
+                              (SequenceHelper/condenseSequences root)
+                              (.add decompileRecord "CondenseSequences_1" root)
+                              (let [^:mutable ^int stackVarsProcessed 0]
+                                (loop []
+                                  (set! stackVarsProcessed (unchecked-inc-int stackVarsProcessed))
+                                  (StackVarsProcessor/simplifyStackVars root mt cl)
+                                  (.add decompileRecord
+                                        (java-str "SimplifyStackVars_PPMM_" stackVarsProcessed)
+                                        root)
+                                  (.setVarVersions varProc root)
+                                  (.add decompileRecord
+                                        (java-str "SetVarVersions_PPMM_" stackVarsProcessed)
+                                        root)
+                                  (when (.findPPandMM (PPandMMHelper. varProc) root) (recur)))
+                                (when (ExitHelper/sinkThrowIntoLoop root)
+                                  (.add decompileRecord "SinkThrowIntoLoop" root))
+                                (when (PPandMMHelper/rebuildBoxedFieldUpdates
+                                        root
+                                        (.getInstructionSequence mt))
+                                  (.add decompileRecord "RebuildBoxedFieldUpdates" root))
+                                (when (IfHelper/foldOperandCrossingEmptyIf root)
+                                  (.add decompileRecord "FoldOperandCrossingEmptyIf" root))
+                                (when (ExprProcessor/dropThisClears root mt)
+                                  (.add decompileRecord "DropThisClears" root))
+                                (set! pctx (PassContext. root graph mt cl varProc decompileRecord))
+                                (when (PPandMMHelper/inlinePPIandMMIIf root)
+                                  (.add decompileRecord "InlinePPIandMMI" root))
+                                (when (.hasIndyStringConcat (.getVersion cl))
+                                  (ConcatenationHelper/simplifyStringConcat root)
+                                  (.add decompileRecord "SimplifyStringConcat" root))
+                                (when (AssertProcessor/buildAssertions root)
+                                  (.add decompileRecord "BuildAsserts" root))
+                                (.runPasses pluginContext JavaPassLocation/BEFORE_MAIN pctx)
+                                (set! root (.getRoot pctx))
+                                (.set debugCurrentlyDecompiling root)
                                 (while true
-                                  (.incrementMergeLoop decompileRecord)
-                                  (.add decompileRecord "MergeLoopStart" root)
-                                  (if (EliminateLoopsHelper/eliminateLoops root cl)
-                                      (.add decompileRecord "EliminateLoops" root)
+                                  (while true
+                                    (.incrementMainLoop decompileRecord)
+                                    (.add decompileRecord "Start" root)
+                                    (LabelHelper/cleanUpEdges root)
+                                    (.add decompileRecord "CleanupEdges" root)
+                                    (when (.hasLoops root)
+                                      (while true
+                                        (.incrementMergeLoop decompileRecord)
+                                        (.add decompileRecord "MergeLoopStart" root)
+                                        (if (EliminateLoopsHelper/eliminateLoops root cl)
+                                            (.add decompileRecord "EliminateLoops" root)
+                                            (do
+                                              (when (MergeHelper/enhanceLoops root)
+                                                (.add decompileRecord "EnhanceLoops" root))
+                                              (cond
+                                                (LoopExtractHelper/extractLoops root)
+                                                  (.add decompileRecord "ExtractLoops" root)
+                                                (.runPasses
+                                                  pluginContext
+                                                  JavaPassLocation/IN_LOOP_DECOMP
+                                                  pctx)
+                                                  (do
+                                                    (set! root (.getRoot pctx))
+                                                    (.set debugCurrentlyDecompiling root))
+                                                :else
+                                                  (do
+                                                    (set! root (.getRoot pctx))
+                                                    (.set debugCurrentlyDecompiling root)
+                                                    (when-not (IfHelper/mergeAllIfs root)
+                                                      (.resetMergeLoop decompileRecord)
+                                                      (.add decompileRecord "MergeLoopEnd" root)
+                                                      (break))
+                                                    (.add decompileRecord "MergeAllIfs" root)))))))
+                                    (StackVarsProcessor/simplifyStackVars root mt cl)
+                                    (.add decompileRecord "SimplifyStackVars" root)
+                                    (.setVarVersions varProc root)
+                                    (.add decompileRecord "SetVarVersions" root)
+                                    (when (SynchronizedHelper/sinkReturnIntoSynchronized root root)
+                                      (.add decompileRecord "SinkSynchronizedReturns" root))
+                                    (when (and (.hasLoops root)
+                                               (LoopExtractHelper/absorbLoopExits root))
+                                      (.add decompileRecord "AbsorbLoopExits" root))
+                                    (LabelHelper/identifyLabels root)
+                                    (.add decompileRecord "IdentifyLabels" root)
+                                    (cond
+                                      (SecondaryFunctionsHelper/identifySecondaryFunctions
+                                        root
+                                        varProc)
+                                        (.add decompileRecord "IdentifySecondary" root)
+                                      (IntersectionCastProcessor/makeIntersectionCasts root)
+                                        (.add decompileRecord "intersectionCasts" root)
+                                      (and (and (DecompilerContext/getOption "pattern-matching")
+                                                (.hasIfPatternMatching (.getVersion cl)))
+                                           (IfPatternMatchProcessor/matchInstanceof root))
+                                        (.add decompileRecord "MatchIfPatterns" root)
+                                      :else
+                                        (do
+                                          (when-not (.hasSwitch root) (break))
+                                          (let [^:mutable changed false]
+                                            (when (and
+                                                    (SwitchPatternMatchProcessor/hasPatternMatch
+                                                      root)
+                                                    (SwitchPatternMatchProcessor/processPatternMatching
+                                                      root))
+                                              (.add
+                                                decompileRecord
+                                                "ProcessSwitchPatternMatch"
+                                                root)
+                                              (set! changed true))
+                                            (when (and
+                                                    (SwitchExpressionHelper/hasSwitchExpressions
+                                                      root)
+                                                    (SwitchExpressionHelper/processSwitchExpressions
+                                                      root))
+                                              (.add decompileRecord "ProcessSwitchExpr" root)
+                                              (set! changed true))
+                                            (when-not changed (break))))))
+                                  (cond
+                                    (TryWithResourcesProcessor/makeDeadHandlerResources root)
                                       (do
-                                        (when (MergeHelper/enhanceLoops root)
-                                          (.add decompileRecord "EnhanceLoops" root))
-                                        (cond
-                                          (LoopExtractHelper/extractLoops root)
-                                            (.add decompileRecord "ExtractLoops" root)
+                                        (SequenceHelper/condenseSequences root)
+                                        (.add decompileRecord "DeadHandlerResource" root))
+                                    (and (.hasTryCatch root) (TryHelper/enhanceTryStats root cl))
+                                      (.add decompileRecord "EnhanceTry" root)
+                                    (InlineSingleBlockHelper/inlineSingleBlocks root)
+                                      (.add decompileRecord "InlineSingleBlocks" root)
+                                    (MergeHelper/matchBreakingLoops root)
+                                      (do
+                                        (.add decompileRecord "MatchBreakingLoops" root)
+                                        (.buildContentFlags root))
+                                    (and (.hasLoops root) (MergeHelper/makeDoWhileLoops root))
+                                      (.add decompileRecord "MatchDoWhile" root)
+                                    (and (.hasLoops root)
+                                         (MergeHelper/condenseInfiniteLoopsWithReturn root))
+                                      (.add decompileRecord "CondenseDo" root)
+                                    (and (.hasLoops root) (MergeHelper/extractLoopExits root))
+                                      (.add decompileRecord "ExtractLoopExits" root)
+                                    (and (.hasLoops root) (MergeHelper/matchInfiniteFors root))
+                                      (.add decompileRecord "MatchInfiniteFor" root)
+                                    (and (.hasLoops root) (MergeHelper/absorbEarlyExits root))
+                                      (.add decompileRecord "AbsorbEarlyExits" root)
+                                    (and (.hasSwitch root) (MergeHelper/absorbSwitchTails root))
+                                      (.add decompileRecord "AbsorbSwitchTails" root)
+                                    (and (.hasSwitch root) (SwitchHelper/orderCases root))
+                                      (.add decompileRecord "OrderSwitchCases" root)
+                                    (.runPasses pluginContext JavaPassLocation/MAIN_LOOP pctx)
+                                      (do
+                                        (set! root (.getRoot pctx))
+                                        (.set debugCurrentlyDecompiling root))
+                                    :else
+                                      (do
+                                        (set! root (.getRoot pctx))
+                                        (.set debugCurrentlyDecompiling root)
+                                        (when (or
+                                                isInitializer
+                                                (not (ExitHelper/condenseExits root)))
+                                          (.resetMainLoop decompileRecord)
+                                          (.add decompileRecord "MainLoopEnd" root)
+                                          (when (and
+                                                  (.hasSwitch root)
+                                                  (SwitchHelper/simplifySwitches root mt root))
+                                            (SequenceHelper/condenseSequences root)
+                                            (.add decompileRecord "SimplifySwitches" root)
+                                            (when (and
+                                                    (SwitchExpressionHelper/hasSwitchExpressions
+                                                      root)
+                                                    (SwitchExpressionHelper/processSwitchExpressions
+                                                      root))
+                                              (.add decompileRecord "ProcessSwitchExpr_SS" root)
+                                              (StackVarsProcessor/simplifyStackVars root mt cl)
+                                              (.add decompileRecord "SimplifyStackVars_SS" root)
+                                              (.setVarVersions varProc root)
+                                              (.add decompileRecord "SetVarVersions_SS" root)))
+                                          (when (ExitHelper/adjustReturnType root md)
+                                            (.add decompileRecord "AdjustReturnType" root))
+                                          (when (ExitHelper/removeRedundantReturns
+                                                  root
+                                                  isInitializer)
+                                            (.add decompileRecord "RedundantReturns" root))
+                                          (when (SecondaryFunctionsHelper/identifySecondaryFunctions
+                                                  root
+                                                  varProc)
+                                            (.add decompileRecord "IdentifySecondary" root))
+                                          (when (SynchronizedHelper/cleanSynchronizedVar root)
+                                            (.add decompileRecord "ClearSynchronized" root))
+                                          (when (SynchronizedHelper/insertSink root varProc root)
+                                            (.add
+                                              decompileRecord
+                                              "InsertSynchronizedAssignments"
+                                              root))
+                                          (when (AssertProcessor/buildAssertions root)
+                                            (.add decompileRecord "BuildAsserts_Late" root))
                                           (.runPasses
                                             pluginContext
-                                            JavaPassLocation/IN_LOOP_DECOMP
+                                            JavaPassLocation/AFTER_MAIN
                                             pctx)
-                                            (do
-                                              (set! root (.getRoot pctx))
-                                              (.set debugCurrentlyDecompiling root))
-                                          :else
-                                            (do
-                                              (set! root (.getRoot pctx))
-                                              (.set debugCurrentlyDecompiling root)
-                                              (when-not (IfHelper/mergeAllIfs root)
-                                                (.resetMergeLoop decompileRecord)
-                                                (.add decompileRecord "MergeLoopEnd" root)
-                                                (break))
-                                              (.add decompileRecord "MergeAllIfs" root)))))))
-                              (StackVarsProcessor/simplifyStackVars root mt cl)
-                              (.add decompileRecord "SimplifyStackVars" root)
-                              (.setVarVersions varProc root)
-                              (.add decompileRecord "SetVarVersions" root)
-                              (when (SynchronizedHelper/sinkReturnIntoSynchronized root root)
-                                (.add decompileRecord "SinkSynchronizedReturns" root))
-                              (when (and (.hasLoops root) (LoopExtractHelper/absorbLoopExits root))
-                                (.add decompileRecord "AbsorbLoopExits" root))
-                              (LabelHelper/identifyLabels root)
-                              (.add decompileRecord "IdentifyLabels" root)
-                              (cond
-                                (SecondaryFunctionsHelper/identifySecondaryFunctions root varProc)
-                                  (.add decompileRecord "IdentifySecondary" root)
-                                (IntersectionCastProcessor/makeIntersectionCasts root)
-                                  (.add decompileRecord "intersectionCasts" root)
-                                (and (and (DecompilerContext/getOption "pattern-matching")
-                                          (.hasIfPatternMatching (.getVersion cl)))
-                                     (IfPatternMatchProcessor/matchInstanceof root))
-                                  (.add decompileRecord "MatchIfPatterns" root)
-                                :else
-                                  (do
-                                    (when-not (.hasSwitch root) (break))
-                                    (let [^:mutable changed false]
-                                      (when (and
-                                              (SwitchPatternMatchProcessor/hasPatternMatch root)
-                                              (SwitchPatternMatchProcessor/processPatternMatching
-                                                root))
-                                        (.add decompileRecord "ProcessSwitchPatternMatch" root)
-                                        (set! changed true))
-                                      (when (and
-                                              (SwitchExpressionHelper/hasSwitchExpressions root)
-                                              (SwitchExpressionHelper/processSwitchExpressions root))
-                                        (.add decompileRecord "ProcessSwitchExpr" root)
-                                        (set! changed true))
-                                      (when-not changed (break))))))
-                            (cond
-                              (and (.hasTryCatch root) (TryHelper/enhanceTryStats root cl))
-                                (.add decompileRecord "EnhanceTry" root)
-                              (InlineSingleBlockHelper/inlineSingleBlocks root)
-                                (.add decompileRecord "InlineSingleBlocks" root)
-                              (MergeHelper/matchBreakingLoops root)
-                                (do
-                                  (.add decompileRecord "MatchBreakingLoops" root)
-                                  (.buildContentFlags root))
-                              (and (.hasLoops root) (MergeHelper/makeDoWhileLoops root))
-                                (.add decompileRecord "MatchDoWhile" root)
-                              (and (.hasLoops root)
-                                   (MergeHelper/condenseInfiniteLoopsWithReturn root))
-                                (.add decompileRecord "CondenseDo" root)
-                              (and (.hasLoops root) (MergeHelper/extractLoopExits root))
-                                (.add decompileRecord "ExtractLoopExits" root)
-                              (and (.hasLoops root) (MergeHelper/matchInfiniteFors root))
-                                (.add decompileRecord "MatchInfiniteFor" root)
-                              (and (.hasLoops root) (MergeHelper/absorbEarlyExits root))
-                                (.add decompileRecord "AbsorbEarlyExits" root)
-                              (and (.hasSwitch root) (MergeHelper/absorbSwitchTails root))
-                                (.add decompileRecord "AbsorbSwitchTails" root)
-                              (and (.hasSwitch root) (SwitchHelper/orderCases root))
-                                (.add decompileRecord "OrderSwitchCases" root)
-                              (.runPasses pluginContext JavaPassLocation/MAIN_LOOP pctx)
-                                (do
-                                  (set! root (.getRoot pctx))
-                                  (.set debugCurrentlyDecompiling root))
-                              :else
-                                (do
-                                  (set! root (.getRoot pctx))
-                                  (.set debugCurrentlyDecompiling root)
-                                  (when (or isInitializer (not (ExitHelper/condenseExits root)))
-                                    (.resetMainLoop decompileRecord)
-                                    (.add decompileRecord "MainLoopEnd" root)
-                                    (when (and (.hasSwitch root)
-                                               (SwitchHelper/simplifySwitches root mt root))
-                                      (SequenceHelper/condenseSequences root)
-                                      (.add decompileRecord "SimplifySwitches" root)
-                                      (when (and
-                                              (SwitchExpressionHelper/hasSwitchExpressions root)
-                                              (SwitchExpressionHelper/processSwitchExpressions root))
-                                        (.add decompileRecord "ProcessSwitchExpr_SS" root)
-                                        (StackVarsProcessor/simplifyStackVars root mt cl)
-                                        (.add decompileRecord "SimplifyStackVars_SS" root)
-                                        (.setVarVersions varProc root)
-                                        (.add decompileRecord "SetVarVersions_SS" root)))
-                                    (when (ExitHelper/adjustReturnType root md)
-                                      (.add decompileRecord "AdjustReturnType" root))
-                                    (when (ExitHelper/removeRedundantReturns root isInitializer)
-                                      (.add decompileRecord "RedundantReturns" root))
-                                    (when (SecondaryFunctionsHelper/identifySecondaryFunctions
-                                            root
-                                            varProc)
-                                      (.add decompileRecord "IdentifySecondary" root))
-                                    (when (SynchronizedHelper/cleanSynchronizedVar root)
-                                      (.add decompileRecord "ClearSynchronized" root))
-                                    (when (SynchronizedHelper/insertSink root varProc root)
-                                      (.add decompileRecord "InsertSynchronizedAssignments" root))
-                                    (when (AssertProcessor/buildAssertions root)
-                                      (.add decompileRecord "BuildAsserts_Late" root))
-                                    (.runPasses pluginContext JavaPassLocation/AFTER_MAIN pctx)
-                                    (set! root (.getRoot pctx))
-                                    (.set debugCurrentlyDecompiling root)
-                                    (when (IfHelper/flattenScopedElse root)
-                                      (.add decompileRecord "FlattenScopedElse" root))
-                                    (.setVarDefinitions varProc root)
-                                    (.add decompileRecord "SetVarDefinitions" root)
-                                    (when (SecondaryFunctionsHelper/updateAssignments root)
-                                      (.add decompileRecord "UpdateAssignments" root))
-                                    (when (SecondaryFunctionsHelper/foldAssignmentsIntoConditions
-                                            root)
-                                      (.add decompileRecord "FoldAssignmentsIntoConditions" root))
-                                    (when (SecondaryFunctionsHelper/restoreConstantFields root)
-                                      (.add decompileRecord "RestoreConstantFields" root))
-                                    (when (and (.hasSwitch root)
-                                               (LabelHelper/hideDefaultSwitchEdges root))
-                                      (.add decompileRecord "HideEmptyDefault" root))
-                                    (when (GenericsProcessor/qualifyChains root)
-                                      (.add decompileRecord "QualifyGenericChains" root))
-                                    (when (ExprProcessor/canonicalizeCasts root)
-                                      (.add decompileRecord "CanonicalizeCasts" root))
-                                    (.runPasses pluginContext JavaPassLocation/AT_END pctx)
-                                    (set! root (.getRoot pctx))
-                                    (.set debugCurrentlyDecompiling root)
-                                    (when (LabelHelper/replaceContinueWithBreak root)
-                                      (.add decompileRecord "ReplaceContinues" root))
-                                    (ExprProcessor/markExprOddities root)
-                                    (DotExporter/toDotFile root mt "finalStatement")
-                                    (when DotExporter/DUMP_DOTS
-                                      (let [flatten (FlattenStatementsHelper.)
-                                            digraph (.buildDirectGraph flatten root)]
-                                        (DotExporter/toDotFile digraph mt "finalStatementDigraph")))
-                                    (when (and (.hasLoops root) (MergeHelper/absorbLoopExits root))
-                                      (.add decompileRecord "AbsorbLoopExits" root))
-                                    (DotExporter/toDotFile
-                                      decompileRecord
-                                      mt
-                                      "decompileRecord"
-                                      false)
-                                    (IfHelper/absorbPatternElse root)
-                                    (LabelHelper/liftMonitorBreaks root)
-                                    (LabelHelper/markHandlerJumps root)
-                                    (LabelHelper/markArrowCases root)
-                                    (LabelHelper/markFallThroughCases root)
-                                    (TryHelper/markFinallyContinues root)
-                                    (IfHelper/markJumpFollows root)
-                                    (MergeHelper/markBackEdges root)
-                                    (CatchAllStatement/markSharedFinalizers root)
-                                    (VarDefinitionHelper/sinkLabelledLead root)
-                                    (.releaseResources mt)
-                                    (return root))
-                                  (.add decompileRecord "CondenseExits" root)))))))))))))))
+                                          (set! root (.getRoot pctx))
+                                          (.set debugCurrentlyDecompiling root)
+                                          (when (IfHelper/flattenScopedElse root)
+                                            (SequenceHelper/condenseSequences root)
+                                            (.add decompileRecord "FlattenScopedElse" root))
+                                          (.setVarDefinitions varProc root)
+                                          (.add decompileRecord "SetVarDefinitions" root)
+                                          (when (SecondaryFunctionsHelper/updateAssignments root)
+                                            (.add decompileRecord "UpdateAssignments" root))
+                                          (when (SecondaryFunctionsHelper/foldAssignmentsIntoConditions
+                                                  root)
+                                            (.add
+                                              decompileRecord
+                                              "FoldAssignmentsIntoConditions"
+                                              root))
+                                          (when (SecondaryFunctionsHelper/restoreConstantFields
+                                                  root)
+                                            (.add decompileRecord "RestoreConstantFields" root))
+                                          (when (and
+                                                  (.hasSwitch root)
+                                                  (LabelHelper/hideDefaultSwitchEdges root))
+                                            (.add decompileRecord "HideEmptyDefault" root))
+                                          (when (GenericsProcessor/qualifyChains root)
+                                            (.add decompileRecord "QualifyGenericChains" root))
+                                          (when (ExprProcessor/canonicalizeCasts root)
+                                            (.add decompileRecord "CanonicalizeCasts" root))
+                                          (.runPasses pluginContext JavaPassLocation/AT_END pctx)
+                                          (set! root (.getRoot pctx))
+                                          (.set debugCurrentlyDecompiling root)
+                                          (when (LabelHelper/replaceContinueWithBreak root)
+                                            (.add decompileRecord "ReplaceContinues" root))
+                                          (ExprProcessor/markExprOddities root)
+                                          (DotExporter/toDotFile root mt "finalStatement")
+                                          (when DotExporter/DUMP_DOTS
+                                            (let [flatten (FlattenStatementsHelper.)
+                                                  digraph (.buildDirectGraph flatten root)]
+                                              (DotExporter/toDotFile
+                                                digraph
+                                                mt
+                                                "finalStatementDigraph")))
+                                          (when (and
+                                                  (.hasLoops root)
+                                                  (MergeHelper/absorbLoopExits root))
+                                            (.add decompileRecord "AbsorbLoopExits" root))
+                                          (DotExporter/toDotFile
+                                            decompileRecord
+                                            mt
+                                            "decompileRecord"
+                                            false)
+                                          (IfHelper/absorbPatternElse root)
+                                          (LabelHelper/liftMonitorBreaks root)
+                                          (LabelHelper/markHandlerJumps root)
+                                          (LabelHelper/markArrowCases root)
+                                          (LabelHelper/markFallThroughCases root)
+                                          (TryHelper/markFinallyContinues root)
+                                          (IfHelper/markJumpFollows root)
+                                          (MergeHelper/markBackEdges root)
+                                          (CatchAllStatement/markSharedFinalizers root)
+                                          (VarDefinitionHelper/sinkLabelledLead root)
+                                          (.releaseResources mt)
+                                          (return root))
+                                        (.add decompileRecord "CondenseExits" root))))))))))))))))))
 
   (method ^:public getResult :throws [Throwable] ^RootStatement [this]
     (let [t (.-error this)] (if (nil? t) (.-root this) (throw t))))

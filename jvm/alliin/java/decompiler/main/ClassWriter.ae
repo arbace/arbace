@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/ClassWriter.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/ClassWriter.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0016-desugared-method-references.patch jvm/alliin/patches/0025-lambda-class-type-variable.patch jvm/alliin/patches/0030-static-never-returns.patch jvm/alliin/patches/0031-lambda-receiver-reference.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.main)
 
@@ -20,6 +20,7 @@
                                         RecordHelper
                                         SecondaryFunctionsHelper
                                         StackVarsProcessor
+                                        StatEdge
                                         SwitchHelper
                                         TryHelper)
         '(decompiler.modules.decompiler.exps AnnotationExprent
@@ -32,6 +33,9 @@
                                              FunctionExprent
                                              FunctionExprent$FunctionType
                                              IfExprent
+                                             InvocationExprent
+                                             InvocationExprent$InvocationType
+                                             InvocationExprent$Type
                                              MonitorExprent
                                              NewExprent
                                              SwitchHeadExprent
@@ -39,7 +43,7 @@
                                              TypeAnnotation$PathValue
                                              VarExprent)
         '(decompiler.modules.decompiler.flow DirectGraph$ExprentIterator)
-        '(decompiler.modules.decompiler.stats BasicBlockStatement Statement)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement RootStatement Statement)
         '(decompiler.modules.decompiler.vars VarDefinitionHelper
                                              VarTypeProcessor$FinalType
                                              VarVersionPair)
@@ -88,6 +92,7 @@
                     Set)
         '(java.util.concurrent.atomic AtomicBoolean)
         '(java.util.function BiConsumer Function Predicate)
+        '(java.util.regex Pattern)
         '(java.util.stream Collectors))
 
 (defclass ^:public ClassWriter
@@ -331,9 +336,12 @@
                         (recur (unchecked-inc-int i)))))
                   overrides))))))
 
+  (field ^:private ^{:tag (List Exprent)} lambdaCaptures)
+
   (method ^:public classLambdaToJava ^void [this ^ClassesProcessor$ClassNode node ^TextBuffer buffer
                                             ^Exprent method_object ^int indent
                                             ^{:tag (List Exprent)} captures]
+    (set! (.-lambdaCaptures this) captures)
     (let [^{:tag (Map VarVersionPair String)} overrides (ClassWriter/siteCaptureNames node captures)
           ^{:tag (Map VarVersionPair VarType)} typeOverrides (ClassWriter/siteCaptureTypes
                                                                node
@@ -417,6 +425,157 @@
                         (recur (unchecked-inc-int i)))))
                   overrides))))))
 
+  (method ^:private desugaredReference ^TextBuffer [this ^ClassesProcessor$ClassNode node
+                                                    ^StructClass cl ^RootStatement root
+                                                    ^MethodWrapper methodWrapper
+                                                    ^MethodDescriptor md_content
+                                                    ^MethodDescriptor md_lambda ^int indent]
+    (when-not (or (or (nil? root) (nil? methodWrapper)) (some? (.-decompileError methodWrapper)))
+      (when-instance [^BasicBlockStatement block (.getFirst root)]
+        (when (some? (.getExprents block))
+          (when-not (not (== (.size (.getExprents block)) 1))
+            (let [^:mutable body (cast Exprent (.get (.getExprents block) 0))]
+              (when-instance [^ExitExprent exit body]
+                (when (or (not (identical? (.getExitType exit) ExitExprent$Type/RETURN))
+                          (nil? (.getValue exit)))
+                  (return nil))
+                (set! body (.getValue exit)))
+              (when-instance [^InvocationExprent inv body]
+                (when-not (not (identical? (.getFunctype inv) InvocationExprent$Type/GENERAL))
+                  (let [isStatic (.-is_content_method_static (.-lambdaInformation node))
+                        captured (unchecked-subtract-int
+                                   (alength (.-params md_content))
+                                   (alength (.-params md_lambda)))]
+                    (when-not (< captured 0)
+                      (let [^{:tag (List Integer)} slots (^:diamond ArrayList.)
+                            ^:mutable ^int slot (if isStatic 0 1)]
+                        (for-each [^VarType param (.-params md_content)]
+                          (.add slots (Integer/valueOf slot))
+                          (set! slot (unchecked-add-int slot (.-stackSize param))))
+                        (let [^{:tag (List Integer)} own (.subList slots captured (.size slots))
+                              typesDiffer (not (Arrays/equals
+                                                 (Arrays/copyOfRange
+                                                   (.-params md_content)
+                                                   captured
+                                                   (alength (.-params md_content)))
+                                                 (.-params md_lambda)))
+                              ^:mutable fieldNamed false
+                              named (.matcher (Pattern/compile "lambda\\$(.+)\\$\\d+")
+                                              (.-content_method_name (.-lambdaInformation node)))]
+                          (when (and (and (.matches named) (not (.equals "new" (.group named 1))))
+                                     (not (.equals "static" (.group named 1))))
+                            (let [field (.group named 1)]
+                              (set! fieldNamed
+                                    (and (.anyMatch
+                                           (.stream (.getFields cl))
+                                           (lambda Predicate ^boolean [^StructField f]
+                                             (.equals (.getName f) field)))
+                                         (.noneMatch
+                                           (.stream (.getMethods cl))
+                                           (lambda Predicate ^boolean [^StructMethod m]
+                                             (.equals (.getName m) field)))))))
+                          (let [nullChecked (.-null_checked_receiver (.-lambdaInformation node))]
+                            (when-not (and (and (not typesDiffer) (not fieldNamed))
+                                           (not nullChecked))
+                              (let [reference (TextBuffer.)
+                                    ^:mutable ^int next 0]
+                                (cond
+                                  (.isStatic inv)
+                                    (do
+                                      (when-not (== captured 0) (return nil))
+                                      (.appendCastTypeName
+                                        reference
+                                        (VarType. (.getClassname inv) true)))
+                                  (and (and (and
+                                              (and
+                                                (identical?
+                                                  (.getInvocationType inv)
+                                                  InvocationExprent$InvocationType/SPECIAL)
+                                                (not isStatic))
+                                              (== captured 0))
+                                            (ClassWriter/isSlot (.getInstance inv) 0))
+                                       (not (.equals (.getClassname inv) (.-qualifiedName cl))))
+                                    (.append reference "super")
+                                  (and (and (and
+                                              (and nullChecked (== captured 1))
+                                              (ClassWriter/isSlot
+                                                (.getInstance inv)
+                                                (.intValue (cast Integer (.get slots 0)))))
+                                            (some? (.-lambdaCaptures this)))
+                                       (== (.size (.-lambdaCaptures this)) (if isStatic 1 2)))
+                                    (let [site (cast
+                                                 Exprent
+                                                 (.get (.-lambdaCaptures this) (if isStatic 0 1)))]
+                                      (if (or (instance? VarExprent site)
+                                              (instance? FieldExprent site))
+                                          (.append reference (.toJava site indent))
+                                          (.append
+                                            (.append (.append reference \() (.toJava site indent))
+                                            \))))
+                                  (and (and (== captured 0) (not (.isEmpty own)))
+                                       (ClassWriter/isSlot
+                                         (.getInstance inv)
+                                         (.intValue (cast Integer (.get own 0)))))
+                                    (do
+                                      (.appendCastTypeName
+                                        reference
+                                        (VarType. (.getClassname inv) true))
+                                      (set! next 1))
+                                  :else (return nil))
+                                (let [^{:tag (List Integer)} rest (.subList own next (.size own))
+                                      ^{:tag (List Exprent)} args (.getLstParameters inv)
+                                      ^:mutable forwards (== (.size args) (.size rest))]
+                                  (loop [^int i 0]
+                                    (when (and forwards (< i (.size args)))
+                                      (set! forwards
+                                            (ClassWriter/isSlot
+                                              (cast Exprent (.get args i))
+                                              (.intValue (cast Integer (.get rest i)))))
+                                      (recur (unchecked-inc-int i))))
+                                  (when (and (not forwards) (not (.isEmpty args)))
+                                    (when-instance [^NewExprent packed (.get
+                                                                         args
+                                                                         (unchecked-subtract-int
+                                                                           (.size args)
+                                                                           1))]
+                                      (when (== (.-arrayDim (.getNewType packed)) 1)
+                                        (when-not (.isEmpty (.getLstArrayElements packed))
+                                          (when (==
+                                                  (unchecked-add-int
+                                                    (unchecked-subtract-int (.size args) 1)
+                                                    (.size (.getLstArrayElements packed)))
+                                                  (.size rest))
+                                            (set! forwards true)
+                                            (loop [^int i 0]
+                                              (when (and forwards (< i (.size rest)))
+                                                (let [^Exprent arg (if (<
+                                                                         i
+                                                                         (unchecked-subtract-int
+                                                                           (.size args)
+                                                                           1))
+                                                                       (cast Exprent (.get args i))
+                                                                       (cast
+                                                                         Exprent
+                                                                         (.get
+                                                                           (.getLstArrayElements
+                                                                             packed)
+                                                                           (unchecked-add-int
+                                                                             (unchecked-subtract-int
+                                                                               i
+                                                                               (.size args))
+                                                                             1))))]
+                                                  (set!
+                                                    forwards
+                                                    (ClassWriter/isSlot
+                                                      arg
+                                                      (.intValue (cast Integer (.get rest i)))))
+                                                  (recur (unchecked-inc-int i))))))))))
+                                  (when-not (not forwards)
+                                    (.append (.append reference "::") (.getName inv)))))))))))))))))))
+
+  (method ^:private ^:static isSlot ^boolean [^Exprent exprent ^int slot]
+    (if-instance [^VarExprent var exprent] (== (.getIndex var) slot) false))
+
   (method ^:private classLambdaToJava0 ^void [this ^ClassesProcessor$ClassNode node
                                               ^TextBuffer buffer ^Exprent method_object ^int indent]
     (let [wrapper (.getWrapper node)]
@@ -437,19 +596,39 @@
                                              (VarType.
                                                (.-content_class_name (.-lambdaInformation node))
                                                true))
-                        (do
-                          (.getInferredExprType
-                            method_object
-                            (VarType. CodeType/OBJECT
-                                      0
-                                      (.-content_class_name (.-lambdaInformation node))))
-                          (let [instance (.toJava method_object indent)]
-                            (if (and (and (instance? FunctionExprent method_object)
-                                          (identical?
-                                            (.getFuncType (cast FunctionExprent method_object))
-                                            FunctionExprent$FunctionType/CAST))
-                                     (.doesCast (cast FunctionExprent method_object)))
-                                (.append (.append (.append buffer \() instance) \))
+                        (let [receiverType (.getInferredExprType
+                                             method_object
+                                             (VarType.
+                                               CodeType/OBJECT
+                                               0
+                                               (.-content_class_name (.-lambdaInformation node))))
+                              instance (.toJava method_object indent)]
+                          (if (and (and (instance? FunctionExprent method_object)
+                                        (identical?
+                                          (.getFuncType (cast FunctionExprent method_object))
+                                          FunctionExprent$FunctionType/CAST))
+                                   (.doesCast (cast FunctionExprent method_object)))
+                              (.append (.append (.append buffer \() instance) \))
+                              (if-instance [^NewExprent receiver method_object]
+                                (if (.isLambda receiver)
+                                    (.append (.append
+                                               (.append
+                                                 (.appendCastTypeName
+                                                   (.append buffer "((")
+                                                   ^VarType (if (and
+                                                                  (some? receiverType)
+                                                                  (identical?
+                                                                    (.-type receiverType)
+                                                                    CodeType/OBJECT))
+                                                                receiverType
+                                                                (VarType.
+                                                                  (.-content_class_name
+                                                                    (.-lambdaInformation node))
+                                                                  true)))
+                                                 \))
+                                               instance)
+                                             \))
+                                    (.append buffer instance))
                                 (.append buffer instance)))))
                     (.appendMethod (.append buffer "::")
                                    ^String (if (.equals
@@ -541,6 +720,17 @@
                                                   (.appendCastTypeName buffer returnType)
                                                   (.append buffer "::new")
                                                   (set! written true))))))))))))))
+                        (when-not written
+                          (let [reference (.desugaredReference
+                                            this
+                                            node
+                                            cl
+                                            root
+                                            methodWrapper
+                                            md_content
+                                            md_lambda
+                                            indent)]
+                            (when (some? reference) (.append buffer reference) (set! written true))))
                         (when-not written
                           (let [lambdaParametersNeedParentheses (not
                                                                   (==
@@ -1769,41 +1959,54 @@
                               (.getClassName attr)))
             (InterpreterUtil/makeUniqueKey (.getMethodName attr) (.getMethodDescriptor attr))))))
 
+  (method ^:private ^:static returnsNormally ^boolean [^RootStatement root]
+    (let [^{:tag (List StatEdge)} exits (.getAllPredecessorEdges (.getDummyExit root))]
+      (if (.isEmpty exits)
+          true
+          (do
+            (for-each [^StatEdge edge exits]
+              (let [^{:tag (List Exprent)} exprents (.getExprents (.getSource edge))]
+                (if (or (nil? exprents) (.isEmpty exprents))
+                    (return true)
+                    (if-instance [^ExitExprent exit (.get
+                                                      exprents
+                                                      (unchecked-subtract-int (.size exprents) 1))]
+                      (when-not (identical? (.getExitType exit) ExitExprent$Type/THROW)
+                        (return true))
+                      (return true)))))
+            false))))
+
   (method ^:public ^:static buildGenericsChecker ^GenericsChecker [^ClassesProcessor$ClassNode node]
-    (let [^:mutable checker (GenericsChecker.)]
-      (let [^:mutable currentNode node]
-        (label :label50
-          (while (some? currentNode)
-            (let [enclosingKey (ClassWriter/enclosingMethodKey currentNode)]
-              (when (and (some? enclosingKey) (some? (.-parent currentNode)))
-                (let [enclosingMethod (.getMethod
-                                        (.-classStruct (.-parent currentNode))
-                                        enclosingKey)]
-                  (when (some? enclosingMethod)
-                    (when (some? (.getSignature enclosingMethod))
-                      (set! checker
-                            (.copy checker
-                                   (.-typeParameters (.getSignature enclosingMethod))
-                                   (.-typeParameterBounds (.getSignature enclosingMethod)))))
-                    (for-each [^ClassesProcessor$ClassNode child (.-nested (.-parent currentNode))]
-                      (when (and (and (identical?
-                                        (.-type child)
-                                        ClassesProcessor$ClassNode$Type/LAMBDA)
-                                      (.equals enclosingKey
-                                               (.-content_method_key (.-lambdaInformation child))))
-                                 (or (not (== (.-content_method_invocation_type
-                                                (.-lambdaInformation child))
-                                              8))
-                                     (.equals (.-qualifiedName
-                                                (.-classStruct (.-parent currentNode)))
-                                              (.-content_class_name (.-lambdaInformation child)))))
-                        (set! currentNode child)
-                        (set! currentNode (.-parent currentNode))
-                        (continue :label50))))))
-              (let [parentSignature (.getSignature (.-classStruct currentNode))]
-                (when (some? parentSignature)
-                  (set! checker (.copy checker (.getChecker parentSignature))))))
-            (set! currentNode (.-parent currentNode)))))
+    (let [^:mutable checker (GenericsChecker.)
+          ^{:tag (Set ClassesProcessor$ClassNode)} walked (^:diamond HashSet.)
+          ^:mutable currentNode node]
+      (label :label50
+        (while (and (some? currentNode) (.add walked currentNode))
+          (let [enclosingKey (ClassWriter/enclosingMethodKey currentNode)]
+            (when (and (some? enclosingKey) (some? (.-parent currentNode)))
+              (let [enclosingMethod (.getMethod (.-classStruct (.-parent currentNode)) enclosingKey)]
+                (when (some? enclosingMethod)
+                  (when (some? (.getSignature enclosingMethod))
+                    (set! checker
+                          (.copy checker
+                                 (.-typeParameters (.getSignature enclosingMethod))
+                                 (.-typeParameterBounds (.getSignature enclosingMethod)))))
+                  (for-each [^ClassesProcessor$ClassNode child (.-nested (.-parent currentNode))]
+                    (when (and (and (identical? (.-type child)
+                                                ClassesProcessor$ClassNode$Type/LAMBDA)
+                                    (.equals enclosingKey
+                                             (.-content_method_key (.-lambdaInformation child))))
+                               (or (not (== (.-content_method_invocation_type
+                                              (.-lambdaInformation child))
+                                            8))
+                                   (.equals (.-qualifiedName (.-classStruct (.-parent currentNode)))
+                                            (.-content_class_name (.-lambdaInformation child)))))
+                      (set! currentNode child)
+                      (continue :label50))))))
+            (let [parentSignature (.getSignature (.-classStruct currentNode))]
+              (when (some? parentSignature)
+                (set! checker (.copy checker (.getChecker parentSignature))))
+              (set! currentNode (.-parent currentNode))))))
       checker))
 
   (method ^:public writeField ^void [this ^ClassWrapper wrapper ^StructClass cl ^StructField fd
@@ -2294,7 +2497,12 @@
                               (try
                                 (if (RecordHelper/isHiddenRecordMethod cl mt root)
                                     (set! hideMethod true)
-                                    (let [code (.toJava root (unchecked-add-int indent 1))]
+                                    (let [neverReturns (and
+                                                         clInit
+                                                         (not (ClassWriter/returnsNormally root)))
+                                          code (.toJava
+                                                 root
+                                                 (unchecked-add-int indent (if neverReturns 2 1)))]
                                       (.addBytecodeMapping code (.-bytecode (.getDummyExit root)))
                                       (set! hideMethod
                                             (and
@@ -2310,12 +2518,22 @@
                                                   paramCount
                                                   flags
                                                   mt))))
+                                      (when (and neverReturns (> (.length code) 0))
+                                        (.appendLineSeparator
+                                          (.append
+                                            (.appendIndent buffer (unchecked-add-int indent 1))
+                                            "if (true) {")))
                                       (.append buffer
                                                code
                                                (.-qualifiedName cl)
                                                (InterpreterUtil/makeUniqueKey
                                                  (.getName mt)
-                                                 (.getDescriptor mt)))))
+                                                 (.getDescriptor mt)))
+                                      (when (and neverReturns (> (.length code) 0))
+                                        (.appendLineSeparator
+                                          (.append
+                                            (.appendIndent buffer (unchecked-add-int indent 1))
+                                            \})))))
                                 (catch CancelationManager$CanceledException e (throw e))
                                 (catch OutOfMemoryError oom (throw oom))
                                 (catch Throwable t

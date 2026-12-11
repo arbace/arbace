@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/SwitchPatternMatchProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/SwitchPatternMatchProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0040-shared-record-restart.patch jvm/alliin/patches/0042-primitive-component-switch.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
@@ -16,19 +16,31 @@
                                              SwitchHeadExprent
                                              VarExprent)
         '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              CatchStatement
                                               DoStatement
+                                              DoStatement$Type
                                               IfStatement
                                               RootStatement
                                               SequenceStatement
                                               Statement
                                               SwitchStatement)
-        '(decompiler.struct StructClass)
+        '(decompiler.struct StructClass StructRecordComponent)
         '(decompiler.struct.attr StructBootstrapMethodsAttribute StructGeneralAttribute)
         '(decompiler.struct.consts LinkConstant PooledConstant PrimitiveConstant)
         '(decompiler.struct.gen FieldDescriptor TypeFamily VarType)
         '(decompiler.util Pair)
         '(decompiler.util.collections VBStyleCollection)
-        '(java.util ArrayList Collection Collections HashMap HashSet List Map Objects Set)
+        '(java.util ArrayList
+                    Collection
+                    Collections
+                    HashMap
+                    HashSet
+                    IdentityHashMap
+                    List
+                    Map
+                    Objects
+                    Set
+                    TreeMap)
         '(java.util.function BiConsumer Consumer Function IntFunction Predicate UnaryOperator)
         '(java.util.stream Stream))
 
@@ -56,6 +68,601 @@
                 (or a-3 b-4)))
         (ValidationHelper/validateStatement (cast RootStatement root)))
       ret))
+
+  (method ^:private ^:static primitiveClassLabels ^void [^{:tag (List PooledConstant)} labels]
+    (when (some? labels)
+      (let [cl (cast StructClass
+                     (DecompilerContext/getContextProperty DecompilerContext/CURRENT_CLASS))
+            ^StructBootstrapMethodsAttribute bootstrap (when (some? cl)
+                                                         (cast
+                                                           StructBootstrapMethodsAttribute
+                                                           (.getAttribute
+                                                             cl
+                                                             StructGeneralAttribute/ATTRIBUTE_BOOTSTRAP_METHODS)))]
+        (loop [^int i 0]
+          (when (< i (.size labels))
+            (if-instance [^LinkConstant condy (.get labels i)]
+              (if (== (.-type condy) 17)
+                  (if (.equals "Ljava/lang/Class;" (.-descriptor condy))
+                      (if (SwitchPatternMatchProcessor/isPrimitiveDescriptor (.-elementname condy))
+                          (if (some? bootstrap)
+                              (if (>= (.-index1 condy) 0)
+                                  (if (< (.-index1 condy) (.getMethodsNumber bootstrap))
+                                      (let [method (.getMethodReference bootstrap (.-index1 condy))]
+                                        (if (and
+                                              (and
+                                                (some? method)
+                                                (.equals
+                                                  "java/lang/invoke/ConstantBootstraps"
+                                                  (.-classname method)))
+                                              (.equals "primitiveClass" (.-elementname method)))
+                                            (do
+                                              (.set
+                                                labels
+                                                i
+                                                (PrimitiveConstant. 7 (.-elementname condy)))
+                                              (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i))))
+                                      (recur (unchecked-inc-int i)))
+                                  (recur (unchecked-inc-int i)))
+                              (recur (unchecked-inc-int i)))
+                          (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i))))))))
+
+  (defclass ^:private ^:record ComponentLift [^{:tag (List Exprent)} bindings ^Exprent guard
+                                              ^Statement payload
+                                              ^{:tag (List (Pair Statement Exprent))} strip])
+
+  (defclass ^:private ^:record ComponentPlan [^DoStatement loop ^SwitchStatement inner
+                                              ^StructClass cl ^VarType type ^String primitive
+                                              ^{:tag (List ComponentLift)} lifts])
+
+  (method ^:private ^:static liftPrimitiveComponentSwitches ^{:tag (Set Statement)} [^SwitchStatement stat
+                                                                                     ^Exprent realSelector]
+    (let [^{:tag (Set Statement)} lifted (Collections/newSetFromMap (^:diamond IdentityHashMap.))]
+      (if-instance [^VarExprent selector realSelector]
+        (do
+          (loop [^int i (unchecked-subtract-int (.size (.getCaseStatements stat)) 1)]
+            (when (>= i 0)
+              (let [old (cast Statement (.get (.getCaseStatements stat) i))
+                    plan (SwitchPatternMatchProcessor/componentPlan old selector)]
+                (if (nil? plan)
+                    (recur (unchecked-dec-int i))
+                    (do
+                      (while (< (.size (.getCaseGuards stat)) (.size (.getCaseStatements stat)))
+                        (.add (.getCaseGuards stat) nil))
+                      (for-each [^ComponentLift lift (.lifts plan)]
+                        (for-each [^{:tag (Pair Statement Exprent)} strip (.strip lift)]
+                          (.remove (.getExprents (cast Statement (.-a strip))) (.-b strip)))
+                        (let [payload (.payload lift)]
+                          (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                      (.getAllPredecessorEdges payload))]
+                            (.remove edge))
+                          (let [parent (.getParent payload)]
+                            (.removeWithKey (.getStats parent) (Integer/valueOf (.-id payload)))
+                            (when-instance [^IfStatement ifParent parent]
+                              (when (identical? (.getIfstat ifParent) payload)
+                                (.setIfstat ifParent nil)))
+                            (SwitchPatternMatchProcessor/recloseLifted
+                              payload
+                              (.loop plan)
+                              (.inner plan)
+                              stat))))
+                      (SwitchPatternMatchProcessor/dropSubtreeEdges old)
+                      (.removeCase stat i)
+                      (.remove (.getCaseGuards stat) i)
+                      (loop [^int j 0]
+                        (when (< j (.size (.lifts plan)))
+                          (let [lift (cast ComponentLift (.get (.lifts plan) j))
+                                pattern (PatternExprent.
+                                          (PatternExprent/recordData (.cl plan))
+                                          (.type plan)
+                                          (^:diamond ArrayList. (.bindings lift)))]
+                            (.set (.getBoundTypes pattern) 0 (VarType. (.primitive plan) false))
+                            (let [^{:tag (List Exprent)} operands (^:diamond ArrayList.)]
+                              (.add operands selector)
+                              (.add operands (ConstExprent. (.type plan) nil nil))
+                              (.add operands pattern)
+                              (let [^{:tag (List Exprent)} values (^:diamond ArrayList.)]
+                                (.add values
+                                      (FunctionExprent.
+                                        FunctionExprent$FunctionType/INSTANCEOF
+                                        operands
+                                        nil))
+                                (.addCase stat (unchecked-add-int i j) values (.payload lift))
+                                (.setParent (.payload lift) stat)
+                                (.add (.getCaseGuards stat) (unchecked-add-int i j) (.guard lift))
+                                (.add lifted (.payload lift))
+                                (recur (unchecked-inc-int j)))))))
+                      (recur (unchecked-dec-int i)))))))
+          lifted)
+        lifted)))
+
+  (method ^:private ^:static recloseLifted ^void [^Statement stat ^Statement loop ^Statement inner
+                                                  ^SwitchStatement outer]
+    (for-each [^Statement child (.getStats stat)]
+      (SwitchPatternMatchProcessor/recloseLifted child loop inner outer))
+    (for-each [^StatEdge edge (^:diamond ArrayList. (.getAllSuccessorEdges stat))]
+      (when (or (identical? (.-closure edge) loop) (identical? (.-closure edge) inner))
+        (.changeClosure edge outer))))
+
+  (method ^:private ^:static holds ^boolean [^{:tag (List VarExprent)} vars ^Exprent exprent]
+    (when-instance [^VarExprent var exprent]
+      (for-each [^VarExprent v vars] (when (.equalsVersions v var) (return true))))
+    false)
+
+  (method ^:private ^:static componentPlan ^ComponentPlan [^Statement caseStat ^VarExprent selector]
+    (when-instance [^SequenceStatement seq caseStat]
+      (when-not (not (== (.size (.getStats seq)) 4))
+        (let [^{:tag (List Statement)} parts (.getStats seq)]
+          (when-instance [^DoStatement loop (.get parts 3)]
+            (when-not (not (identical? (.getLooptype loop) DoStatement$Type/INFINITE))
+              (when-instance [^SwitchStatement inner (.getFirst loop)]
+                (when-not (.isPhantom inner)
+                  (when-instance [^SwitchHeadExprent innerHead (.getHeadexprent inner)]
+                    (when-not (not (SwitchPatternMatchProcessor/isSwitchPatternMatch innerHead))
+                      (when-instance [^InvocationExprent innerValue (.getValue innerHead)]
+                        (when-not (not (== (.size (.getLstParameters innerValue)) 2))
+                          (when-instance [^VarExprent sel (.get (.getLstParameters innerValue) 0)]
+                            (when-instance [^VarExprent restart (.get
+                                                                  (.getLstParameters innerValue)
+                                                                  1)]
+                              (SwitchPatternMatchProcessor/primitiveClassLabels
+                                (.getBootstrapArguments innerValue))
+                              (let [^:mutable ^String primitive nil]
+                                (for-each [^PooledConstant label (.getBootstrapArguments innerValue)]
+                                  (if-instance [^PrimitiveConstant p label]
+                                    (cond
+                                      (not (== (.-type p) 7)) (return nil)
+                                      (not (SwitchPatternMatchProcessor/isPrimitiveDescriptor
+                                             (.getString p)))
+                                        (return nil)
+                                      (and (some? primitive)
+                                           (not (.equals primitive (.getString p))))
+                                        (return nil)
+                                      :else (set! primitive (.getString p)))
+                                    (return nil)))
+                                (when (some? primitive)
+                                  (when-instance [^BasicBlockStatement head (.get parts 0)]
+                                    (when (some? (.getExprents head))
+                                      (when-not (.isEmpty (.getExprents head))
+                                        (let [^{:tag (List VarExprent)} records
+                                                (^:diamond ArrayList.)
+                                              ^:mutable ^VarType type nil]
+                                          (for-each [^Exprent exprent (.getExprents head)]
+                                            (if-instance [^AssignmentExprent assign exprent]
+                                              (if-instance [^VarExprent left (.getLeft assign)]
+                                                (do
+                                                  (if (nil? type)
+                                                      (if-instance [^FunctionExprent cast (.getRight
+                                                                                            assign)]
+                                                        (cond
+                                                          (not
+                                                            (identical?
+                                                              (.getFuncType cast)
+                                                              FunctionExprent$FunctionType/CAST))
+                                                            (return nil)
+                                                          (not
+                                                            (.equalsVersions
+                                                              selector
+                                                              (.get (.getLstOperands cast) 0)))
+                                                            (return nil)
+                                                          :else
+                                                            (if-instance [^ConstExprent castType
+                                                                            (.get
+                                                                              (.getLstOperands cast)
+                                                                              1)]
+                                                              (set! type (.getConstType castType))
+                                                              (return nil)))
+                                                        (return nil))
+                                                      (when-not (SwitchPatternMatchProcessor/holds
+                                                                  records
+                                                                  (.getRight assign))
+                                                        (return nil)))
+                                                  (.add records left))
+                                                (return nil))
+                                              (return nil)))
+                                          (let [cl (.getClass
+                                                     (DecompilerContext/getStructContext)
+                                                     (.-value type))]
+                                            (when-not (or
+                                                        (or
+                                                          (or
+                                                            (nil? cl)
+                                                            (nil? (.getRecordComponents cl)))
+                                                          (< (.size (.getRecordComponents cl)) 2))
+                                                        (not
+                                                          (.equals
+                                                            (VarType. primitive false)
+                                                            (VarType.
+                                                              (.getDescriptor
+                                                                (cast
+                                                                  StructRecordComponent
+                                                                  (.get (.getRecordComponents cl) 0)))
+                                                              false))))
+                                              (let [^{:tag (List StructRecordComponent)} components
+                                                      (.getRecordComponents cl)
+                                                    read (SwitchPatternMatchProcessor/componentRead
+                                                           (cast Statement (.get parts 1))
+                                                           records
+                                                           type
+                                                           (.getName
+                                                             (cast
+                                                               StructRecordComponent
+                                                               (.get components 0))))]
+                                                (when (some? read)
+                                                  (when-instance [^BasicBlockStatement store (.get
+                                                                                               parts
+                                                                                               2)]
+                                                    (when (some? (.getExprents store))
+                                                      (when-not (not
+                                                                  (==
+                                                                    (.size (.getExprents store))
+                                                                    2))
+                                                        (when-instance [^AssignmentExprent stored
+                                                                          (.get
+                                                                            (.getExprents store)
+                                                                            0)]
+                                                          (when-not (not
+                                                                      (.equalsVersions
+                                                                        sel
+                                                                        (.getLeft stored)))
+                                                            (when-not (not
+                                                                        (.equalsVersions
+                                                                          read
+                                                                          (.getRight stored)))
+                                                              (when-instance [^AssignmentExprent index
+                                                                                (.get
+                                                                                  (.getExprents
+                                                                                    store)
+                                                                                  1)]
+                                                                (when-not (not
+                                                                            (.equalsVersions
+                                                                              restart
+                                                                              (.getLeft index)))
+                                                                  (when-instance [^ConstExprent zero
+                                                                                    (.getRight
+                                                                                      index)]
+                                                                    (when-not (not
+                                                                                (==
+                                                                                  (.getIntValue
+                                                                                    zero)
+                                                                                  0))
+                                                                      (let [^{:tag (Map Integer ComponentLift)} byLabel
+                                                                              (^:diamond TreeMap.)]
+                                                                        (arbace.core/loop
+                                                                          [^int j 0]
+                                                                          (if (<
+                                                                                j
+                                                                                (.size
+                                                                                  (.getCaseStatements
+                                                                                    inner)))
+                                                                              (if (.contains
+                                                                                    (cast
+                                                                                      List
+                                                                                      (.get
+                                                                                        (.getCaseValues
+                                                                                          inner)
+                                                                                        j))
+                                                                                    nil)
+                                                                                  (recur
+                                                                                    (unchecked-inc-int
+                                                                                      j))
+                                                                                  (let [^:mutable label
+                                                                                          Integer/MAX_VALUE]
+                                                                                    (for-each [^Exprent value
+                                                                                                 (cast
+                                                                                                   List
+                                                                                                   (.get
+                                                                                                     (.getCaseValues
+                                                                                                       inner)
+                                                                                                     j))]
+                                                                                      (when-instance [^ConstExprent constant
+                                                                                                        value]
+                                                                                        (when (>=
+                                                                                                (.getIntValue
+                                                                                                  constant)
+                                                                                                0)
+                                                                                          (set!
+                                                                                            label
+                                                                                            (Math/min
+                                                                                              label
+                                                                                              (.getIntValue
+                                                                                                constant))))))
+                                                                                    (let [lift
+                                                                                            (SwitchPatternMatchProcessor/componentLift
+                                                                                              (cast
+                                                                                                Statement
+                                                                                                (.get
+                                                                                                  (.getCaseStatements
+                                                                                                    inner)
+                                                                                                  j))
+                                                                                              sel
+                                                                                              restart
+                                                                                              records
+                                                                                              type
+                                                                                              components
+                                                                                              caseStat)]
+                                                                                      (if (or
+                                                                                            (or
+                                                                                              (nil?
+                                                                                                lift)
+                                                                                              (==
+                                                                                                label
+                                                                                                Integer/MAX_VALUE))
+                                                                                            (some?
+                                                                                              (.put
+                                                                                                byLabel
+                                                                                                label
+                                                                                                lift)))
+                                                                                          (return
+                                                                                            nil)
+                                                                                          (recur
+                                                                                            (unchecked-inc-int
+                                                                                              j))))))
+                                                                              nil))
+                                                                        (let [^{:tag (List ComponentLift)} lifts
+                                                                                (^:diamond ArrayList.
+                                                                                  (.values byLabel))]
+                                                                          (when-not (.isEmpty lifts)
+                                                                            (ComponentPlan.
+                                                                              loop
+                                                                              inner
+                                                                              cl
+                                                                              type
+                                                                              primitive
+                                                                              lifts))))))))))))))))))))))))))))))))))))))
+
+  (method ^:private ^:static componentRead ^VarExprent [^Statement stat
+                                                        ^{:tag (List VarExprent)} records
+                                                        ^VarType type ^String name]
+    (when-instance [^CatchStatement catchSt stat]
+      (when-not (not (== (.size (.getVars catchSt)) 1))
+        (when-not (not (.equals "java/lang/Throwable"
+                                (.-value
+                                  (.getVarType (cast VarExprent (.get (.getVars catchSt) 0))))))
+          (when-not (not (== (.size (.getStats catchSt)) 2))
+            (when-not (not (IfPatternMatchProcessor/isStatementMatchThrow
+                             (cast Statement (.get (.getStats catchSt) 1))))
+              (let [body (cast Statement (.get (.getStats catchSt) 0))]
+                (when-not (or (not (instance? BasicBlockStatement body))
+                              (not (== (.size (.getExprents body)) 1)))
+                  (when-instance [^AssignmentExprent assign (.get (.getExprents body) 0)]
+                    (when-instance [^VarExprent var (.getLeft assign)]
+                      (when-instance [^InvocationExprent invocation (.getRight assign)]
+                        (when (and (and (.equals (.getClassname invocation) (.-value type))
+                                        (.equals (.getName invocation) name))
+                                   (SwitchPatternMatchProcessor/holds
+                                     records
+                                     (.getInstance invocation)))
+                          var))))))))))))
+
+  (defclass ^:private ^:static ^:final LiftScan
+    (field ^:final ^VarExprent restart)
+
+    (field ^:final ^{:tag (List VarExprent)} records)
+
+    (field ^:final ^VarType type)
+
+    (field ^:final ^{:tag (List StructRecordComponent)} components)
+
+    (field ^:final ^{:tag (List (List VarExprent))} chains (^:diamond ArrayList.))
+
+    (field ^int next 1)
+
+    (field ^Exprent guard)
+
+    (field ^Statement payload)
+
+    (field ^:final ^{:tag (List (Pair Statement Exprent))} strip (^:diamond ArrayList.))
+
+    (constructor [this ^VarExprent sel ^VarExprent restart ^{:tag (List VarExprent)} records
+                  ^VarType type ^{:tag (List StructRecordComponent)} components]
+      (set! (.-restart this) restart)
+      (set! (.-records this) (^:diamond ArrayList. records))
+      (set! (.-type this) type)
+      (set! (.-components this) components)
+      (loop [^int i 0]
+        (when (< i (.size components))
+          (.add (.-chains this) (^:diamond ArrayList.))
+          (recur (unchecked-inc-int i))))
+      (.add (cast List (.get (.-chains this) 0)) sel))
+
+    (method bound ^boolean [this]
+      (if (not (== (.-next this) (.size (.-components this))))
+          false
+          (do
+            (for-each [^{:tag (List VarExprent)} chain (.-chains this)]
+              (when (or (< (.size chain) 2)
+                        (.isStack (cast VarExprent
+                                        (.get chain (unchecked-subtract-int (.size chain) 1)))))
+                (return false)))
+            true)))
+
+    (method scaffolding ^boolean [this ^Exprent exprent]
+      (when-instance [^AssignmentExprent assign exprent]
+        (when-instance [^VarExprent left (.getLeft assign)]
+          (when-instance [^VarExprent right (.getRight assign)]
+            (for-each [^{:tag (List VarExprent)} chain (.-chains this)]
+              (when (and (not (.isEmpty chain))
+                         (.equalsVersions
+                           (cast VarExprent (.get chain (unchecked-subtract-int (.size chain) 1)))
+                           right))
+                (.add chain left)
+                (return true)))
+            (when (SwitchPatternMatchProcessor/holds (.-records this) right)
+              (.add (.-records this) left)
+              (return true)))))
+      false)
+
+    (method isRestart ^boolean [this ^Statement stat]
+      (if (and (and (instance? BasicBlockStatement stat) (some? (.getExprents stat)))
+               (== (.size (.getExprents stat)) 1))
+          (if-instance [^AssignmentExprent assign (.get (.getExprents stat) 0)]
+            (if (.equalsVersions (.-restart this) (.getLeft assign))
+                (instance? ConstExprent (.getRight assign))
+                false)
+            false)
+          false)))
+
+  (method ^:private ^:static componentLift ^ComponentLift [^Statement body ^VarExprent sel
+                                                           ^VarExprent restart
+                                                           ^{:tag (List VarExprent)} records
+                                                           ^VarType type
+                                                           ^{:tag (List StructRecordComponent)} components
+                                                           ^Statement old]
+    (let [scan (LiftScan. sel restart records type components)]
+      (when-not (or (or (not (SwitchPatternMatchProcessor/scanLift body scan))
+                        (nil? (.-payload scan)))
+                    (not (.bound scan)))
+        (when-not (not (SwitchPatternMatchProcessor/leavesLift
+                         (.-payload scan)
+                         (.-payload scan)
+                         old))
+          (let [^{:tag (List Exprent)} bindings (^:diamond ArrayList.)]
+            (for-each [^{:tag (List VarExprent)} chain (.-chains scan)]
+              (.add bindings (cast Exprent (.get chain (unchecked-subtract-int (.size chain) 1)))))
+            (ComponentLift. bindings (.-guard scan) (.-payload scan) (.-strip scan)))))))
+
+  (method ^:private ^:static leavesLift ^boolean [^Statement stat ^Statement payload ^Statement old]
+    (for-each [^Statement child (.getStats stat)]
+      (when-not (SwitchPatternMatchProcessor/leavesLift child payload old) (return false)))
+    (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+      (when (and (.containsStatement old (.getDestination edge))
+                 (not (.containsStatement payload (.getDestination edge))))
+        (return false)))
+    true)
+
+  (method ^:private ^:static constantTrue ^boolean [^Exprent condition]
+    (if-instance [^ConstExprent constant condition]
+      (if (.hasBooleanValue constant)
+          (== (.getIntValue constant) 1)
+          (if-instance [^FunctionExprent function condition]
+            (if (identical? (.getFuncType function) FunctionExprent$FunctionType/BOOL_NOT)
+                (if-instance [^ConstExprent constant (.get (.getLstOperands function) 0)]
+                  (if (.hasBooleanValue constant) (== (.getIntValue constant) 0) false)
+                  false)
+                false)
+            false))
+      (if-instance [^FunctionExprent function condition]
+        (if (identical? (.getFuncType function) FunctionExprent$FunctionType/BOOL_NOT)
+            (if-instance [^ConstExprent constant (.get (.getLstOperands function) 0)]
+              (if (.hasBooleanValue constant) (== (.getIntValue constant) 0) false)
+              false)
+            false)
+        false)))
+
+  (method ^:private ^:static scanLift ^boolean [^Statement stat ^LiftScan scan]
+    (let [^{:tag (List Statement)} items (if (instance? SequenceStatement stat)
+                                             ^List (^:diamond ArrayList. (.getStats stat))
+                                             (List/of stat))
+          ^:mutable closed false]
+      (loop [^int x 0]
+        (when (< x (.size items))
+          (let [item (cast Statement (.get items x))]
+            (when (or closed (some? (.-payload scan)))
+              (when (or (identical? (.-payload scan) stat) (.isRestart scan item))
+                (continue (unchecked-inc-int x)))
+              (return false))
+            (cond
+              (instance? BasicBlockStatement item)
+                (do
+                  (when (.isRestart scan item) (return false))
+                  (let [^{:tag (List Exprent)} exprents (.getExprents item)
+                        ^:mutable ^int k 0]
+                    (while (and (< k (.size exprents))
+                                (.scaffolding scan (cast Exprent (.get exprents k))))
+                      (set! k (unchecked-inc-int k)))
+                    (if (== k (.size exprents))
+                        (do
+                          (for-each [^Exprent exprent exprents]
+                            (.add (.-strip scan) (Pair/of item exprent)))
+                          (recur (unchecked-inc-int x)))
+                        (do
+                          (when-not (.bound scan) (return false))
+                          (loop [^int e 0]
+                            (when (< e k)
+                              (.add (.-strip scan) (Pair/of item (cast Exprent (.get exprents e))))
+                              (recur (unchecked-inc-int e))))
+                          (let [^:mutable restOnly true]
+                            (loop [^int y (unchecked-add-int x 1)]
+                              (when (< y (.size items))
+                                (set! restOnly
+                                      (let [a-5 restOnly
+                                            b-6 (.isRestart scan (cast Statement (.get items y)))]
+                                        (and a-5 b-6)))
+                                (recur (unchecked-inc-int y))))
+                            (if restOnly
+                                (do (set! (.-payload scan) item) (recur (unchecked-inc-int x)))
+                                (let [^:mutable leadOnly true]
+                                  (loop [^int y 0]
+                                    (when (< y x)
+                                      (set!
+                                        leadOnly
+                                        (let [a-7 leadOnly
+                                              b-8 (instance? BasicBlockStatement (.get items y))]
+                                          (and a-7 b-8)))
+                                      (recur (unchecked-inc-int y))))
+                                  (when (or (not leadOnly) (not (instance? SequenceStatement stat)))
+                                    (return false))
+                                  (set! (.-payload scan) stat)
+                                  (recur (unchecked-inc-int x)))))))))
+              (instance? CatchStatement item)
+                (do
+                  (when (>= (.-next scan) (.size (.-components scan))) (return false))
+                  (let [read (SwitchPatternMatchProcessor/componentRead
+                               item
+                               (.-records scan)
+                               (.-type scan)
+                               (.getName (cast StructRecordComponent
+                                               (.get (.-components scan) (.-next scan)))))]
+                    (when (nil? read) (return false))
+                    (.add (cast List
+                                (.get (.-chains scan)
+                                      (let [old-9 (.-next scan)]
+                                        (set! (.-next scan) (unchecked-inc-int (.-next scan)))
+                                        old-9)))
+                          read)
+                    (recur (unchecked-inc-int x))))
+              :else
+                (if-instance [^IfStatement ifSt item]
+                  (do
+                    (for-each [^Exprent exprent (.getExprents (.getFirst ifSt))]
+                      (when-not (.scaffolding scan exprent) (return false))
+                      (.add (.-strip scan) (Pair/of (.getFirst ifSt) exprent)))
+                    (let [condition (.getCondition (.getHeadexprent ifSt))]
+                      (cond
+                        (and
+                          (and (SwitchPatternMatchProcessor/constantTrue condition)
+                               (some? (.getIfstat ifSt)))
+                          (or (== (.-iftype ifSt) 0)
+                              (and (== (.-iftype ifSt) 1) (.isRestart scan (.getElsestat ifSt)))))
+                          (do
+                            (when-not (SwitchPatternMatchProcessor/scanLift (.getIfstat ifSt) scan)
+                              (return false))
+                            (set! closed true)
+                            (recur (unchecked-inc-int x)))
+                        (and (and (and (and (not
+                                              (SwitchPatternMatchProcessor/constantTrue condition))
+                                            (nil? (.-guard scan)))
+                                       (== (.-iftype ifSt) 0))
+                                  (some? (.getIfstat ifSt)))
+                             (.bound scan))
+                          (do
+                            (set! (.-guard scan) condition)
+                            (set! (.-payload scan) (.getIfstat ifSt))
+                            (recur (unchecked-inc-int x)))
+                        :else (return false))))
+                  (do
+                    (when-not (.bound scan) (return false))
+                    (set! (.-payload scan) item)
+                    (recur (unchecked-inc-int x))))))))
+      true))
+
+  (method ^:private ^:static isPrimitiveDescriptor ^boolean [^String name]
+    (and (and (some? name) (== (.length name) 1)) (.contains "ZCBSIJFD" name)))
 
   (method ^:private ^:static enumDescLabel ^Exprent [^PooledConstant constant]
     (let [^{:tag (List PooledConstant)} args (SwitchPatternMatchProcessor/condyArguments
@@ -126,577 +733,652 @@
               switchPatternMatch (SwitchPatternMatchProcessor/isSwitchPatternMatch head)]
           (if (not switchPatternMatch)
               false
-              (let [value (cast InvocationExprent (.getValue head))
-                    ^{:tag (List Exprent)} origParams (.getLstParameters value)
-                    ^:mutable realSelector (cast Exprent (.get origParams 0))]
-                (if (SwitchPatternMatchProcessor/inlineEscapedCaseBody stat head realSelector)
-                    true
-                    (do
-                      (when (instance? VarExprent (.get origParams 1))
-                        (SwitchPatternMatchProcessor/splitGuardElse
-                          stat
-                          (cast VarExprent (.get origParams 1))))
-                      (let [^:mutable guarded true
-                            isEnumSwitch (.equals (.getName value) "enumSwitch")
-                            ^:mutable nullCase false
-                            ^{:tag (List (Pair Statement Exprent))} references
-                              (^:diamond ArrayList.)]
+              (let [value (cast InvocationExprent (.getValue head))]
+                (SwitchPatternMatchProcessor/primitiveClassLabels (.getBootstrapArguments value))
+                (let [^{:tag (List Exprent)} origParams (.getLstParameters value)
+                      ^:mutable realSelector (cast Exprent (.get origParams 0))]
+                  (if (SwitchPatternMatchProcessor/inlineEscapedCaseBody stat head realSelector)
+                      true
+                      (let [^{:tag (Set Statement)} lifted
+                              (SwitchPatternMatchProcessor/liftPrimitiveComponentSwitches
+                                stat
+                                realSelector)]
                         (when (instance? VarExprent (.get origParams 1))
-                          (let [var (cast VarExprent (.get origParams 1))
-                                defaultCase var]
-                            (SwitchHelper/findExprents
-                              root
-                              Exprent
-                              (lambda Predicate ^boolean [^Exprent x$0]
-                                (.isVarReferenced defaultCase x$0 (new VarExprent/1 [])))
-                              false
-                              (lambda BiConsumer ^void [^Statement st ^Exprent exprx]
-                                (.add references (Pair/of st exprx))))
-                            (when (== (.size references) 1)
-                              (let [^{:tag (Pair Statement Exprent)} ref (cast
-                                                                           Pair
-                                                                           (.get references 0))]
-                                (when (instance? AssignmentExprent (.-b ref))
-                                  (.remove (.getExprents (cast Statement (.-a ref))) (.-b ref))
-                                  (set! guarded false))))))
-                        (let [^:mutable ^{:tag (Map (List Exprent) Exprent)} guards
-                                (^:diamond HashMap. 0)]
-                          (when guarded
-                            (set! guards (^:diamond HashMap. (.size references)))
-                            (let [^:mutable canEliminate true
-                                  ^{:tag (Pair Statement Exprent)} initialUse (cast
-                                                                                Pair
-                                                                                (.get references 0))]
-                              (when (or (not (instance? AssignmentExprent (.-b initialUse)))
-                                        (not
-                                          (instance?
-                                            ConstExprent
-                                            (.getRight (cast AssignmentExprent (.-b initialUse))))))
-                                (return false))
-                              (let [constExprent (cast
-                                                   ConstExprent
-                                                   (.getRight
-                                                     (cast AssignmentExprent (.-b initialUse))))]
-                                (when (or (not (identical?
-                                                 (.-typeFamily (.getConstType constExprent))
-                                                 TypeFamily/INTEGER))
-                                          (not (== (.getIntValue constExprent) 0)))
+                          (SwitchPatternMatchProcessor/splitGuardElse
+                            stat
+                            (cast VarExprent (.get origParams 1))))
+                        (let [^:mutable guarded true
+                              isEnumSwitch (.equals (.getName value) "enumSwitch")
+                              ^:mutable nullCase false
+                              ^{:tag (List (Pair Statement Exprent))} references
+                                (^:diamond ArrayList.)]
+                          (when (instance? VarExprent (.get origParams 1))
+                            (let [var (cast VarExprent (.get origParams 1))
+                                  defaultCase var]
+                              (SwitchHelper/findExprents
+                                root
+                                Exprent
+                                (lambda Predicate ^boolean [^Exprent x$0]
+                                  (.isVarReferenced defaultCase x$0 (new VarExprent/1 [])))
+                                false
+                                (lambda BiConsumer ^void [^Statement st ^Exprent exprx]
+                                  (.add references (Pair/of st exprx))))
+                              (when (== (.size references) 1)
+                                (let [^{:tag (Pair Statement Exprent)} ref (cast
+                                                                             Pair
+                                                                             (.get references 0))]
+                                  (when (instance? AssignmentExprent (.-b ref))
+                                    (.remove (.getExprents (cast Statement (.-a ref))) (.-b ref))
+                                    (set! guarded false))))))
+                          (let [^:mutable ^{:tag (Map (List Exprent) Exprent)} guards
+                                  (^:diamond HashMap. 0)
+                                ^{:tag (Map (List Exprent) Exprent)} recordGuards
+                                  (^:diamond IdentityHashMap.)]
+                            (when guarded
+                              (set! guards (^:diamond HashMap. (.size references)))
+                              (let [^:mutable canEliminate true
+                                    ^{:tag (Pair Statement Exprent)} initialUse (cast
+                                                                                  Pair
+                                                                                  (.get
+                                                                                    references
+                                                                                    0))]
+                                (when (or (not (instance? AssignmentExprent (.-b initialUse)))
+                                          (not (instance?
+                                                 ConstExprent
+                                                 (.getRight
+                                                   (cast AssignmentExprent (.-b initialUse))))))
                                   (return false))
-                                (^[int] List/.remove references 0)
-                                (for-each [^{:tag (Pair Statement Exprent)} reference references]
-                                  (set! canEliminate
-                                        (let [a-5 canEliminate
-                                              b-6 (SwitchPatternMatchProcessor/eliminateGuardRef
-                                                    stat
-                                                    guards
-                                                    reference
-                                                    true
-                                                    unnamedOk)]
-                                          (and a-5 b-6))))
-                                (when-not canEliminate (return false))
-                                (.remove (.getExprents (cast Statement (.-a initialUse)))
-                                         (.-b initialUse))
-                                (for-each [^{:tag (Pair Statement Exprent)} reference references]
-                                  (SwitchPatternMatchProcessor/eliminateGuardRef
-                                    stat
-                                    guards
-                                    reference
-                                    false
-                                    unnamedOk)))))
-                          (let [^:mutable ^int defaultCase -1]
-                            (loop [^int i 0]
-                              (when (< i (.size (.getCaseStatements stat)))
-                                (when (and (.contains
-                                             (cast List (.get (.getCaseValues stat) i))
-                                             nil)
-                                           (not (SwitchPatternMatchProcessor/recoverTotalPattern
-                                                  stat
-                                                  head
-                                                  i)))
-                                  (set! defaultCase i))
-                                (let [^:mutable caseStat (cast
-                                                           Statement
-                                                           (.get (.getCaseStatements stat) i))
-                                      ^{:tag (List Exprent)} allCases (cast
-                                                                        List
-                                                                        (.get
-                                                                          (.getCaseValues stat)
-                                                                          i))
-                                      caseExpr (cast Exprent (.get allCases 0))]
-                                  (if (some? caseExpr)
-                                      (do
-                                        (when (.containsKey guards allCases)
-                                          (while (<= (.size (.getCaseGuards stat)) i)
-                                            (.add (.getCaseGuards stat) nil))
-                                          (.set (.getCaseGuards stat)
-                                                i
-                                                (cast Exprent (.get guards allCases))))
-                                        (when (instance? ConstExprent caseExpr)
-                                          (let [caseValue (.getIntValue
-                                                            (cast ConstExprent caseExpr))]
-                                            (when (== caseValue -1)
-                                              (set! nullCase true)
-                                              (.remove allCases caseExpr)
-                                              (let [nullConst (ConstExprent.
-                                                                VarType/VARTYPE_NULL
-                                                                nil
-                                                                nil)]
-                                                (if (.contains allCases nil)
-                                                    (.add
-                                                      allCases
-                                                      (.indexOf allCases nil)
-                                                      nullConst)
-                                                    (.add allCases nullConst))))))
-                                        (when (instance? SequenceStatement caseStat)
-                                          (let [oldStat caseStat]
-                                            (set!
-                                              caseStat
-                                              (cast Statement (.get (.getStats caseStat) 0)))
-                                            (when (== (.size (.getStats oldStat)) 1)
-                                              (.replaceWith oldStat caseStat))))
-                                        (let [^PatternExprent pattern (if (and
-                                                                            (>
-                                                                              (.size
-                                                                                (.getCaseGuards
-                                                                                  stat))
-                                                                              i)
-                                                                            (instance?
-                                                                              PatternExprent
-                                                                              (.get
-                                                                                (.getCaseGuards
-                                                                                  stat)
-                                                                                i)))
-                                                                          (cast
-                                                                            PatternExprent
-                                                                            (.set
-                                                                              (.getCaseGuards stat)
-                                                                              i
-                                                                              nil))
-                                                                          (SwitchPatternMatchProcessor/identifySwitchRecordPatternMatch
-                                                                            stat
-                                                                            (cast
-                                                                              Statement
-                                                                              (.get
-                                                                                (.getCaseStatements
-                                                                                  stat)
-                                                                                i))
-                                                                            false))]
-                                          (if (nil? pattern)
-                                              (let [caseStatBlock (.getBasichead caseStat)]
-                                                (if (>= (.size (.getExprents caseStatBlock)) 1)
-                                                    (let [expr (cast
-                                                                 Exprent
-                                                                 (.get
-                                                                   (.getExprents caseStatBlock)
-                                                                   0))]
-                                                      (if-instance [^AssignmentExprent assign expr]
-                                                        (if (instance? VarExprent (.getLeft assign))
-                                                            (let [var (cast
-                                                                        VarExprent
-                                                                        (.getLeft assign))]
-                                                              (if (SwitchPatternMatchProcessor/isPatternMatchingCastAssignment
-                                                                    head
-                                                                    assign)
-                                                                  (let [^{:tag (List Exprent)} operands
-                                                                          (^:diamond ArrayList.)]
-                                                                    (if-instance [^VarExprent check
-                                                                                    (.getRight
-                                                                                      assign)]
-                                                                      (when-instance [^ConstExprent constExpr
-                                                                                        caseExpr]
-                                                                        (when-instance [^PrimitiveConstant primitive
-                                                                                          (.get
-                                                                                            (.getBootstrapArguments
-                                                                                              value)
-                                                                                            (if (==
-                                                                                                  (.getIntValue
-                                                                                                    constExpr)
-                                                                                                  -1)
-                                                                                                (unchecked-subtract-int
-                                                                                                  (.size
+                                (let [constExprent (cast
+                                                     ConstExprent
+                                                     (.getRight
+                                                       (cast AssignmentExprent (.-b initialUse))))]
+                                  (when (or (not
+                                              (identical?
+                                                (.-typeFamily (.getConstType constExprent))
+                                                TypeFamily/INTEGER))
+                                            (not (== (.getIntValue constExprent) 0)))
+                                    (return false))
+                                  (^[int] List/.remove references 0)
+                                  (for-each [^{:tag (Pair Statement Exprent)} reference references]
+                                    (set! canEliminate
+                                          (let [a-10 canEliminate
+                                                b-11 (SwitchPatternMatchProcessor/eliminateGuardRef
+                                                       stat
+                                                       guards
+                                                       recordGuards
+                                                       reference
+                                                       true
+                                                       unnamedOk)]
+                                            (and a-10 b-11))))
+                                  (when-not canEliminate (return false))
+                                  (.remove (.getExprents (cast Statement (.-a initialUse)))
+                                           (.-b initialUse))
+                                  (for-each [^{:tag (Pair Statement Exprent)} reference references]
+                                    (SwitchPatternMatchProcessor/eliminateGuardRef
+                                      stat
+                                      guards
+                                      recordGuards
+                                      reference
+                                      false
+                                      unnamedOk)))))
+                            (let [^:mutable ^int defaultCase -1]
+                              (loop [^int i 0]
+                                (when (< i (.size (.getCaseStatements stat)))
+                                  (when (and (.contains
+                                               (cast List (.get (.getCaseValues stat) i))
+                                               nil)
+                                             (not
+                                               (SwitchPatternMatchProcessor/recoverTotalPattern
+                                                 stat
+                                                 head
+                                                 i)))
+                                    (set! defaultCase i))
+                                  (let [^:mutable caseStat (cast
+                                                             Statement
+                                                             (.get (.getCaseStatements stat) i))]
+                                    (if (.contains lifted caseStat)
+                                        (recur (unchecked-inc-int i))
+                                        (let [^{:tag (List Exprent)} allCases (cast
+                                                                                List
+                                                                                (.get
+                                                                                  (.getCaseValues
+                                                                                    stat)
+                                                                                  i))
+                                              caseExpr (cast Exprent (.get allCases 0))]
+                                          (if (some? caseExpr)
+                                              (do
+                                                (when (.containsKey guards allCases)
+                                                  (while (<= (.size (.getCaseGuards stat)) i)
+                                                    (.add (.getCaseGuards stat) nil))
+                                                  (.set
+                                                    (.getCaseGuards stat)
+                                                    i
+                                                    (cast Exprent (.get guards allCases))))
+                                                (when (instance? ConstExprent caseExpr)
+                                                  (let [caseValue (.getIntValue
+                                                                    (cast ConstExprent caseExpr))]
+                                                    (when (== caseValue -1)
+                                                      (set! nullCase true)
+                                                      (.remove allCases caseExpr)
+                                                      (let [nullConst (ConstExprent.
+                                                                        VarType/VARTYPE_NULL
+                                                                        nil
+                                                                        nil)]
+                                                        (if (.contains allCases nil)
+                                                            (.add
+                                                              allCases
+                                                              (.indexOf allCases nil)
+                                                              nullConst)
+                                                            (.add allCases nullConst))))))
+                                                (when (instance? SequenceStatement caseStat)
+                                                  (let [oldStat caseStat]
+                                                    (set!
+                                                      caseStat
+                                                      (cast Statement (.get (.getStats caseStat) 0)))
+                                                    (when (== (.size (.getStats oldStat)) 1)
+                                                      (.replaceWith oldStat caseStat))))
+                                                (let [^:mutable ^PatternExprent pattern nil]
+                                                  (if (and
+                                                        (> (.size (.getCaseGuards stat)) i)
+                                                        (instance?
+                                                          PatternExprent
+                                                          (.get (.getCaseGuards stat) i)))
+                                                      (do
+                                                        (set!
+                                                          pattern
+                                                          (cast
+                                                            PatternExprent
+                                                            (.set (.getCaseGuards stat) i nil)))
+                                                        (when (.containsKey recordGuards allCases)
+                                                          (.set
+                                                            (.getCaseGuards stat)
+                                                            i
+                                                            (cast
+                                                              Exprent
+                                                              (.get recordGuards allCases)))))
+                                                      (set!
+                                                        pattern
+                                                        (SwitchPatternMatchProcessor/identifySwitchRecordPatternMatch
+                                                          stat
+                                                          (cast
+                                                            Statement
+                                                            (.get (.getCaseStatements stat) i))
+                                                          false)))
+                                                  (if (nil? pattern)
+                                                      (let [caseStatBlock (.getBasichead caseStat)]
+                                                        (if (>=
+                                                              (.size (.getExprents caseStatBlock))
+                                                              1)
+                                                            (let [expr (cast
+                                                                         Exprent
+                                                                         (.get
+                                                                           (.getExprents
+                                                                             caseStatBlock)
+                                                                           0))]
+                                                              (if-instance [^AssignmentExprent assign
+                                                                              expr]
+                                                                (if (instance?
+                                                                      VarExprent
+                                                                      (.getLeft assign))
+                                                                    (let [var (cast
+                                                                                VarExprent
+                                                                                (.getLeft assign))]
+                                                                      (if (SwitchPatternMatchProcessor/isPatternMatchingCastAssignment
+                                                                            head
+                                                                            assign)
+                                                                          (let [^{:tag (List Exprent)} operands
+                                                                                  (^:diamond ArrayList.)]
+                                                                            (if-instance [^VarExprent check
+                                                                                            (.getRight
+                                                                                              assign)]
+                                                                              (when-instance [^ConstExprent constExpr
+                                                                                                caseExpr]
+                                                                                (when-instance [^PrimitiveConstant primitive
+                                                                                                  (.get
                                                                                                     (.getBootstrapArguments
-                                                                                                      value))
-                                                                                                  1)
-                                                                                                (.getIntValue
-                                                                                                  constExpr)))]
-                                                                          (when (==
-                                                                                  (.-type primitive)
-                                                                                  7)
-                                                                            (.add operands check)
-                                                                            (.add
-                                                                              operands
-                                                                              (ConstExprent.
-                                                                                VarType/VARTYPE_CLASS
-                                                                                (.-value primitive)
-                                                                                nil))
-                                                                            (.add operands var)
-                                                                            (when (.contains
-                                                                                    allCases
-                                                                                    nil)
-                                                                              (.setDefaultEdge
-                                                                                stat
-                                                                                nil)
-                                                                              (let [index (.indexOf
+                                                                                                      value)
+                                                                                                    (if (==
+                                                                                                          (.getIntValue
+                                                                                                            constExpr)
+                                                                                                          -1)
+                                                                                                        (unchecked-subtract-int
+                                                                                                          (.size
+                                                                                                            (.getBootstrapArguments
+                                                                                                              value))
+                                                                                                          1)
+                                                                                                        (.getIntValue
+                                                                                                          constExpr)))]
+                                                                                  (when (==
+                                                                                          (.-type
+                                                                                            primitive)
+                                                                                          7)
+                                                                                    (.add
+                                                                                      operands
+                                                                                      check)
+                                                                                    (.add
+                                                                                      operands
+                                                                                      (ConstExprent.
+                                                                                        VarType/VARTYPE_CLASS
+                                                                                        (.-value
+                                                                                          primitive)
+                                                                                        nil))
+                                                                                    (.add
+                                                                                      operands
+                                                                                      var)
+                                                                                    (when (.contains
                                                                                             allCases
-                                                                                            nil)]
-                                                                                (.remove
-                                                                                  allCases
-                                                                                  index)
-                                                                                (.remove
-                                                                                  (cast
-                                                                                    List
+                                                                                            nil)
+                                                                                      (.setDefaultEdge
+                                                                                        stat
+                                                                                        nil)
+                                                                                      (let [index
+                                                                                              (.indexOf
+                                                                                                allCases
+                                                                                                nil)]
+                                                                                        (.remove
+                                                                                          allCases
+                                                                                          index)
+                                                                                        (.remove
+                                                                                          (cast
+                                                                                            List
+                                                                                            (.get
+                                                                                              (.getCaseEdges
+                                                                                                stat)
+                                                                                              i))
+                                                                                          index))))))
+                                                                              (when-instance [^FunctionExprent cast
+                                                                                                (.getRight
+                                                                                                  assign)]
+                                                                                (.add
+                                                                                  operands
+                                                                                  (arbace.core/cast
+                                                                                    Exprent
                                                                                     (.get
-                                                                                      (.getCaseEdges
-                                                                                        stat)
-                                                                                      i))
-                                                                                  index))))))
-                                                                      (when-instance [^FunctionExprent cast
-                                                                                        (.getRight
-                                                                                          assign)]
-                                                                        (.add
-                                                                          operands
-                                                                          (arbace.core/cast
-                                                                            Exprent
-                                                                            (.get
-                                                                              (.getLstOperands cast)
-                                                                              0)))
-                                                                        (.add
-                                                                          operands
-                                                                          (arbace.core/cast
-                                                                            Exprent
-                                                                            (.get
-                                                                              (.getLstOperands cast)
-                                                                              1)))
-                                                                        (.add operands var)))
-                                                                    (if (not (.isEmpty operands))
-                                                                        (let [func (FunctionExprent.
-                                                                                     FunctionExprent$FunctionType/INSTANCEOF
-                                                                                     operands
-                                                                                     nil)]
-                                                                          (^[int] List/.remove
-                                                                            (.getExprents
-                                                                              caseStatBlock)
-                                                                            0)
-                                                                          (.set allCases 0 func)
+                                                                                      (.getLstOperands
+                                                                                        cast)
+                                                                                      0)))
+                                                                                (.add
+                                                                                  operands
+                                                                                  (arbace.core/cast
+                                                                                    Exprent
+                                                                                    (.get
+                                                                                      (.getLstOperands
+                                                                                        cast)
+                                                                                      1)))
+                                                                                (.add operands var)))
+                                                                            (if (not
+                                                                                  (.isEmpty
+                                                                                    operands))
+                                                                                (let [func
+                                                                                        (FunctionExprent.
+                                                                                          FunctionExprent$FunctionType/INSTANCEOF
+                                                                                          operands
+                                                                                          nil)]
+                                                                                  (^[int] List/.remove
+                                                                                    (.getExprents
+                                                                                      caseStatBlock)
+                                                                                    0)
+                                                                                  (.set
+                                                                                    allCases
+                                                                                    0
+                                                                                    func)
+                                                                                  (recur
+                                                                                    (unchecked-inc-int
+                                                                                      i)))
+                                                                                (recur
+                                                                                  (unchecked-inc-int
+                                                                                    i))))
                                                                           (recur
-                                                                            (unchecked-inc-int i)))
-                                                                        (recur
-                                                                          (unchecked-inc-int i))))
-                                                                  (recur (unchecked-inc-int i))))
-                                                            (recur (unchecked-inc-int i)))
-                                                        (recur (unchecked-inc-int i))))
-                                                    (recur (unchecked-inc-int i))))
-                                              (let [^{:tag (List Exprent)} operands
-                                                      (^:diamond ArrayList.)]
-                                                (.add operands realSelector)
-                                                (.add
-                                                  operands
-                                                  (ConstExprent. (.getExprType pattern) nil nil))
-                                                (.add operands pattern)
-                                                (let [function (FunctionExprent.
-                                                                 FunctionExprent$FunctionType/INSTANCEOF
-                                                                 operands
-                                                                 nil)]
-                                                  (.set allCases 0 function)
-                                                  (recur (unchecked-inc-int i)))))))
-                                      (recur (unchecked-inc-int i))))))
-                            (when-not (== defaultCase -1)
-                              (.add (.getCaseValues stat)
-                                    (cast List (.remove (.getCaseValues stat) defaultCase)))
-                              (.add
-                                (.getCaseStatements stat)
-                                (cast Statement (.remove (.getCaseStatements stat) defaultCase)))
-                              (.add (.getCaseEdges stat)
-                                    (cast List (.remove (.getCaseEdges stat) defaultCase)))
-                              (when (< defaultCase (.size (.getCaseGuards stat)))
-                                (if (nil? (.get (.getCaseGuards stat) defaultCase))
-                                    (.remove (.getCaseGuards stat) defaultCase)
-                                    (do
-                                      (while (< (.size (.getCaseGuards stat))
-                                                (.size (.getCaseStatements stat)))
-                                        (.add (.getCaseGuards stat) nil))
-                                      (.add (.getCaseGuards stat)
-                                            (cast
-                                              Exprent
-                                              (.remove (.getCaseGuards stat) defaultCase)))))))
-                            (loop [^int i 0]
-                              (when (< i (.size (.getBootstrapArguments value)))
-                                (let [bsa (cast PooledConstant
-                                                (.get (.getBootstrapArguments value) i))
-                                      ^:mutable replaceIndex i]
-                                  (for-each [^{:tag (List Exprent)} caseValueSet (.getCaseValues
-                                                                                   stat)]
-                                    (for-each [^Exprent caseValue caseValueSet]
-                                      (when-instance [^ConstExprent constExpr caseValue]
-                                        (when (instance? Integer (.getValue constExpr))
-                                          (when (== (cast Integer (.getValue constExpr)) i)
-                                            (set!
-                                              replaceIndex
-                                              (.indexOf (.getCaseValues stat) caseValueSet)))))))
-                                  (if-instance [^PrimitiveConstant p bsa]
-                                    (let [^:mutable ^Exprent newValue nil]
-                                      (switch (.-type p)
-                                        3
-                                          (set!
-                                            newValue
-                                            (ConstExprent. (cast Integer (.-value p)) false nil))
-                                        7
-                                          (let [rawIndex i]
-                                            (when (.anyMatch
-                                                    (.stream
-                                                      (cast
-                                                        List
-                                                        (.get (.getCaseValues stat) replaceIndex)))
-                                                    (lambda Predicate ^boolean [^Exprent x]
-                                                      (if-instance [^ConstExprent c x]
-                                                        (if (instance? Integer (.getValue c))
-                                                            (== (.getIntValue c) rawIndex)
-                                                            false)
-                                                        false)))
-                                              (let [castName (cast String (.-value p))
-                                                    castType (VarType.
-                                                               castName
-                                                               (not (.startsWith castName "[")))
-                                                    ^{:tag (List Exprent)} operands
-                                                      (^:diamond ArrayList.)]
-                                                (.add operands realSelector)
-                                                (.add operands (ConstExprent. castType nil nil))
-                                                (let [synthetic (VarExprent.
-                                                                  (.getCounterAndIncrement
-                                                                    (DecompilerContext/getCounterContainer)
-                                                                    2)
-                                                                  castType
-                                                                  (DecompilerContext/getVarProcessor))]
-                                                  (when unnamedOk (.setUnnamed synthetic))
-                                                  (.add operands synthetic)
-                                                  (set!
-                                                    newValue
-                                                    (FunctionExprent.
-                                                      FunctionExprent$FunctionType/INSTANCEOF
-                                                      operands
-                                                      nil))))))
-                                        8
-                                          (do
-                                            (if isEnumSwitch
-                                                (let [typeName (.-value (.getExprType realSelector))]
-                                                  (set!
-                                                    newValue
-                                                    (FieldExprent.
-                                                      (.toString (.-value p))
-                                                      typeName
-                                                      true
-                                                      nil
-                                                      (FieldDescriptor/parseDescriptor
-                                                        (java-str "L" typeName ";"))
-                                                      nil
-                                                      false
-                                                      false)))
-                                                (set!
-                                                  newValue
-                                                  (ConstExprent.
-                                                    VarType/VARTYPE_STRING
-                                                    (.-value p)
-                                                    nil)))
-                                            (set!
-                                              replaceIndex
-                                              (SwitchPatternMatchProcessor/getIndex
-                                                i
-                                                (.getCaseValues stat))))
-                                        (ValidationHelper/assertTrue false "unexpected case"))
-                                      (if (some? newValue)
-                                          (let [ix i
-                                                nvx newValue]
-                                            (.replaceAll
-                                              (cast List (.get (.getCaseValues stat) replaceIndex))
-                                              (lambda UnaryOperator ^Exprent [^Exprent u]
-                                                (if (and
-                                                      (and
-                                                        (instance? ConstExprent u)
-                                                        (identical?
-                                                          (.-typeFamily (.getExprType u))
-                                                          TypeFamily/INTEGER))
-                                                      (== (.getIntValue (cast ConstExprent u)) ix))
-                                                    nvx
-                                                    u)))
-                                            (recur (unchecked-inc-int i)))
-                                          (recur (unchecked-inc-int i))))
-                                    (let [newValue (SwitchPatternMatchProcessor/enumDescLabel bsa)]
-                                      (if (some? newValue)
-                                          (let [ix i]
-                                            (.replaceAll
-                                              (cast List (.get (.getCaseValues stat) replaceIndex))
-                                              (lambda UnaryOperator ^Exprent [^Exprent u]
-                                                (if (and
-                                                      (and
-                                                        (instance? ConstExprent u)
-                                                        (identical?
-                                                          (.-typeFamily (.getExprType u))
-                                                          TypeFamily/INTEGER))
-                                                      (== (.getIntValue (cast ConstExprent u)) ix))
-                                                    newValue
-                                                    u)))
-                                            (recur (unchecked-inc-int i)))
-                                          (recur (unchecked-inc-int i))))))))
-                            (loop [^int i 0]
-                              (when (< i (.size (.getCaseValues stat)))
-                                (let [^{:tag (List Exprent)} caseValueSet (cast
-                                                                            List
-                                                                            (.get
-                                                                              (.getCaseValues stat)
-                                                                              i))]
-                                  (if (> (.count
-                                           (.filter
-                                             (.stream caseValueSet)
-                                             (method-ref
-                                               Predicate
-                                               [Exprent]
-                                               SwitchPatternMatchProcessor/isTypePattern)))
-                                         1)
+                                                                            (unchecked-inc-int i))))
+                                                                    (recur (unchecked-inc-int i)))
+                                                                (recur (unchecked-inc-int i))))
+                                                            (recur (unchecked-inc-int i))))
+                                                      (let [^{:tag (List Exprent)} operands
+                                                              (^:diamond ArrayList.)]
+                                                        (.add operands realSelector)
+                                                        (.add
+                                                          operands
+                                                          (ConstExprent.
+                                                            (.getExprType pattern)
+                                                            nil
+                                                            nil))
+                                                        (.add operands pattern)
+                                                        (let [function (FunctionExprent.
+                                                                         FunctionExprent$FunctionType/INSTANCEOF
+                                                                         operands
+                                                                         nil)]
+                                                          (.set allCases 0 function)
+                                                          (recur (unchecked-inc-int i)))))))
+                                              (recur (unchecked-inc-int i))))))))
+                              (when-not (== defaultCase -1)
+                                (.add (.getCaseValues stat)
+                                      (cast List (.remove (.getCaseValues stat) defaultCase)))
+                                (.add (.getCaseStatements stat)
+                                      (cast Statement
+                                            (.remove (.getCaseStatements stat) defaultCase)))
+                                (.add (.getCaseEdges stat)
+                                      (cast List (.remove (.getCaseEdges stat) defaultCase)))
+                                (when (< defaultCase (.size (.getCaseGuards stat)))
+                                  (if (nil? (.get (.getCaseGuards stat) defaultCase))
+                                      (.remove (.getCaseGuards stat) defaultCase)
                                       (do
-                                        (for-each [^Exprent caseValue caseValueSet]
-                                          (when (SwitchPatternMatchProcessor/isTypePattern
-                                                  caseValue)
-                                            (when-instance [^VarExprent binding (.get
-                                                                                  (.getLstOperands
-                                                                                    (cast
-                                                                                      FunctionExprent
-                                                                                      caseValue))
-                                                                                  2)]
-                                              (.setUnnamed binding))))
-                                        (if (and
-                                              (< i (.size (.getCaseGuards stat)))
-                                              (SwitchPatternMatchProcessor/isImpliedTypeGuard
-                                                (cast Exprent (.get (.getCaseGuards stat) i))
-                                                caseValueSet))
+                                        (while (<
+                                                 (.size (.getCaseGuards stat))
+                                                 (.size (.getCaseStatements stat)))
+                                          (.add (.getCaseGuards stat) nil))
+                                        (.add (.getCaseGuards stat)
+                                              (cast
+                                                Exprent
+                                                (.remove (.getCaseGuards stat) defaultCase)))))))
+                              (loop [^int i 0]
+                                (when (< i (.size (.getBootstrapArguments value)))
+                                  (let [bsa (cast
+                                              PooledConstant
+                                              (.get (.getBootstrapArguments value) i))
+                                        ^:mutable replaceIndex i]
+                                    (for-each [^{:tag (List Exprent)} caseValueSet (.getCaseValues
+                                                                                     stat)]
+                                      (for-each [^Exprent caseValue caseValueSet]
+                                        (when-instance [^ConstExprent constExpr caseValue]
+                                          (when (instance? Integer (.getValue constExpr))
+                                            (when (== (cast Integer (.getValue constExpr)) i)
+                                              (set!
+                                                replaceIndex
+                                                (.indexOf (.getCaseValues stat) caseValueSet)))))))
+                                    (if-instance [^PrimitiveConstant p bsa]
+                                      (let [^:mutable ^Exprent newValue nil]
+                                        (switch (.-type p)
+                                          3
+                                            (set!
+                                              newValue
+                                              (ConstExprent. (cast Integer (.-value p)) false nil))
+                                          7
+                                            (let [rawIndex i]
+                                              (when (.anyMatch
+                                                      (.stream
+                                                        (cast
+                                                          List
+                                                          (.get (.getCaseValues stat) replaceIndex)))
+                                                      (lambda Predicate ^boolean [^Exprent x]
+                                                        (if-instance [^ConstExprent c x]
+                                                          (if (instance? Integer (.getValue c))
+                                                              (== (.getIntValue c) rawIndex)
+                                                              false)
+                                                          false)))
+                                                (let [castName (cast String (.-value p))
+                                                      ^VarType castType
+                                                        (if (SwitchPatternMatchProcessor/isPrimitiveDescriptor
+                                                              castName)
+                                                            (VarType. castName false)
+                                                            (VarType.
+                                                              castName
+                                                              (not (.startsWith castName "["))))
+                                                      ^{:tag (List Exprent)} operands
+                                                        (^:diamond ArrayList.)]
+                                                  (.add operands realSelector)
+                                                  (.add operands (ConstExprent. castType nil nil))
+                                                  (let [synthetic (VarExprent.
+                                                                    (.getCounterAndIncrement
+                                                                      (DecompilerContext/getCounterContainer)
+                                                                      2)
+                                                                    castType
+                                                                    (DecompilerContext/getVarProcessor))]
+                                                    (when unnamedOk (.setUnnamed synthetic))
+                                                    (.add operands synthetic)
+                                                    (set!
+                                                      newValue
+                                                      (FunctionExprent.
+                                                        FunctionExprent$FunctionType/INSTANCEOF
+                                                        operands
+                                                        nil))))))
+                                          8
                                             (do
-                                              (.set (.getCaseGuards stat) i nil)
+                                              (if isEnumSwitch
+                                                  (let [typeName (.-value
+                                                                   (.getExprType realSelector))]
+                                                    (set!
+                                                      newValue
+                                                      (FieldExprent.
+                                                        (.toString (.-value p))
+                                                        typeName
+                                                        true
+                                                        nil
+                                                        (FieldDescriptor/parseDescriptor
+                                                          (java-str "L" typeName ";"))
+                                                        nil
+                                                        false
+                                                        false)))
+                                                  (set!
+                                                    newValue
+                                                    (ConstExprent.
+                                                      VarType/VARTYPE_STRING
+                                                      (.-value p)
+                                                      nil)))
+                                              (set!
+                                                replaceIndex
+                                                (SwitchPatternMatchProcessor/getIndex
+                                                  i
+                                                  (.getCaseValues stat))))
+                                          (ValidationHelper/assertTrue false "unexpected case"))
+                                        (if (some? newValue)
+                                            (let [ix i
+                                                  nvx newValue]
+                                              (.replaceAll
+                                                (cast
+                                                  List
+                                                  (.get (.getCaseValues stat) replaceIndex))
+                                                (lambda UnaryOperator ^Exprent [^Exprent u]
+                                                  (if (and
+                                                        (and
+                                                          (instance? ConstExprent u)
+                                                          (identical?
+                                                            (.-typeFamily (.getExprType u))
+                                                            TypeFamily/INTEGER))
+                                                        (== (.getIntValue (cast ConstExprent u)) ix))
+                                                      nvx
+                                                      u)))
                                               (recur (unchecked-inc-int i)))
                                             (recur (unchecked-inc-int i))))
-                                      (recur (unchecked-inc-int i))))))
-                            (SwitchPatternMatchProcessor/flattenNestedPatternSwitches
-                              stat
-                              realSelector
-                              (cast Exprent (.get origParams 1))
-                              (.size (.getBootstrapArguments value)))
-                            (let [^:mutable ^Statement replaceWith stat
-                                  ^:mutable parent (.getParent stat)]
-                              (when-instance [^SequenceStatement seq parent]
-                                (when (== (.size (.getStats seq)) 2)
-                                  (when (identical? (.get (.getStats seq) 0) stat)
-                                    (when-instance [^BasicBlockStatement block (.get
-                                                                                 (.getStats seq)
-                                                                                 1)]
-                                      (when-not (.isEmpty (.getExprents block))
-                                        (when-instance [^ExitExprent exit (.get
-                                                                            (.getExprents block)
-                                                                            (unchecked-subtract-int
-                                                                              (.size
-                                                                                (.getExprents block))
-                                                                              1))]
-                                          (when (some? (.getValue exit))
-                                            (set! replaceWith parent)
-                                            (set! parent (.getParent parent)))))))))
-                              (when (and guarded (instance? DoStatement parent))
-                                (.replaceWith parent replaceWith)
-                                (for-each [^StatEdge edge (.getPredecessorEdges stat 8)]
-                                  (.changeType edge 4)))
-                              (.setSelectorAfterBindings
+                                      (let [newValue (SwitchPatternMatchProcessor/enumDescLabel bsa)]
+                                        (if (some? newValue)
+                                            (let [ix i]
+                                              (.replaceAll
+                                                (cast
+                                                  List
+                                                  (.get (.getCaseValues stat) replaceIndex))
+                                                (lambda UnaryOperator ^Exprent [^Exprent u]
+                                                  (if (and
+                                                        (and
+                                                          (instance? ConstExprent u)
+                                                          (identical?
+                                                            (.-typeFamily (.getExprType u))
+                                                            TypeFamily/INTEGER))
+                                                        (== (.getIntValue (cast ConstExprent u)) ix))
+                                                      newValue
+                                                      u)))
+                                              (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i))))))))
+                              (loop [^int i 0]
+                                (when (< i (.size (.getCaseValues stat)))
+                                  (let [^{:tag (List Exprent)} caseValueSet (cast
+                                                                              List
+                                                                              (.get
+                                                                                (.getCaseValues
+                                                                                  stat)
+                                                                                i))]
+                                    (if (> (.count
+                                             (.filter
+                                               (.stream caseValueSet)
+                                               (method-ref
+                                                 Predicate
+                                                 [Exprent]
+                                                 SwitchPatternMatchProcessor/isTypePattern)))
+                                           1)
+                                        (do
+                                          (for-each [^Exprent caseValue caseValueSet]
+                                            (when (SwitchPatternMatchProcessor/isTypePattern
+                                                    caseValue)
+                                              (when-instance [^VarExprent binding (.get
+                                                                                    (.getLstOperands
+                                                                                      (cast
+                                                                                        FunctionExprent
+                                                                                        caseValue))
+                                                                                    2)]
+                                                (.setUnnamed binding))))
+                                          (if (and
+                                                (< i (.size (.getCaseGuards stat)))
+                                                (SwitchPatternMatchProcessor/isImpliedTypeGuard
+                                                  (cast Exprent (.get (.getCaseGuards stat) i))
+                                                  caseValueSet))
+                                              (do
+                                                (.set (.getCaseGuards stat) i nil)
+                                                (recur (unchecked-inc-int i)))
+                                              (recur (unchecked-inc-int i))))
+                                        (recur (unchecked-inc-int i))))))
+                              (SwitchPatternMatchProcessor/flattenNestedPatternSwitches
                                 stat
-                                (SwitchPatternMatchProcessor/selectorAfterBindings
-                                  realSelector
-                                  stat))
-                              (let [oldSelector realSelector
-                                    ^:mutable ^{:tag (List Exprent)} basicHead (.getExprents
-                                                                                 (.getBasichead
-                                                                                   stat))]
-                                (when (.isEmpty basicHead)
-                                  (set! basicHead
-                                        (SwitchPatternMatchProcessor/selectorHead replaceWith)))
-                                (when-instance [^VarExprent var realSelector]
-                                  (when (some? basicHead)
-                                    (when (>= (.size basicHead) 1)
-                                      (when-instance [^AssignmentExprent assignment (.get
-                                                                                      basicHead
-                                                                                      (unchecked-subtract-int
-                                                                                        (.size
-                                                                                          basicHead)
-                                                                                        1))]
-                                        (when-instance [^VarExprent assigned (.getLeft assignment)]
-                                          (when (.equals var assigned)
-                                            (when-not (.isVarReferenced
-                                                        var
-                                                        root
-                                                        (cast
-                                                          VarExprent/1
-                                                          (.toArray
-                                                            (Stream/concat
-                                                              (Stream/of assigned)
-                                                              (.map
-                                                                (.filter
-                                                                  (.flatMap
-                                                                    (.stream (.getCaseValues stat))
-                                                                    (method-ref
-                                                                      Function
-                                                                      ^Stream [List]
-                                                                      Collection/.stream))
-                                                                  (lambda Predicate ^boolean [^Exprent exp]
-                                                                    (if-instance [^FunctionExprent funcx
-                                                                                    exp]
-                                                                      (if (identical?
-                                                                            (.getFuncType funcx)
-                                                                            FunctionExprent$FunctionType/INSTANCEOF)
-                                                                          (if-instance [^VarExprent checked
-                                                                                          (.get
-                                                                                            (.getLstOperands
-                                                                                              funcx)
-                                                                                            0)]
-                                                                            (.equals checked var)
-                                                                            false)
-                                                                          false)
-                                                                      false)))
-                                                                (lambda Function ^VarExprent [^Exprent exp]
-                                                                  (cast
-                                                                    VarExprent
-                                                                    (.get
-                                                                      (.getLstOperands
-                                                                        (cast FunctionExprent exp))
-                                                                      0)))))
-                                                            (lambda IntFunction ^VarExprent/1 ^:method-ref [^int n-7]
-                                                              (new VarExprent/1 n-7)))))
-                                              (set! realSelector (.getRight assignment))
-                                              (.remove
-                                                basicHead
-                                                (unchecked-subtract-int (.size basicHead) 1)))))))))
-                                (when-not (identical? oldSelector realSelector)
-                                  (let [finalSelector realSelector]
-                                    (.forEach (.filter
-                                                (.filter
-                                                  (.flatMap
-                                                    (.stream (.getCaseValues stat))
-                                                    (method-ref
-                                                      Function
-                                                      ^Stream [List]
-                                                      Collection/.stream))
-                                                  (method-ref Predicate [Exprent] Objects/nonNull))
-                                                (lambda Predicate ^boolean [^Exprent exp]
-                                                  (if-instance [^FunctionExprent funcx exp]
-                                                    (if (identical?
-                                                          (.getFuncType funcx)
-                                                          FunctionExprent$FunctionType/INSTANCEOF)
-                                                        (.equals
+                                realSelector
+                                (cast Exprent (.get origParams 1))
+                                (.size (.getBootstrapArguments value)))
+                              (let [^:mutable ^Statement replaceWith stat
+                                    ^:mutable parent (.getParent stat)]
+                                (when-instance [^SequenceStatement seq parent]
+                                  (when (== (.size (.getStats seq)) 2)
+                                    (when (identical? (.get (.getStats seq) 0) stat)
+                                      (when-instance [^BasicBlockStatement block (.get
+                                                                                   (.getStats seq)
+                                                                                   1)]
+                                        (when-not (.isEmpty (.getExprents block))
+                                          (when-instance [^ExitExprent exit (.get
+                                                                              (.getExprents block)
+                                                                              (unchecked-subtract-int
+                                                                                (.size
+                                                                                  (.getExprents
+                                                                                    block))
+                                                                                1))]
+                                            (when (some? (.getValue exit))
+                                              (set! replaceWith parent)
+                                              (set! parent (.getParent parent)))))))))
+                                (when guarded
+                                  (when-instance [^SequenceStatement outer parent]
+                                    (when (== (.size (.getStats outer)) 2)
+                                      (when (identical? (.get (.getStats outer) 0) replaceWith)
+                                        (when-instance [^BasicBlockStatement rest (.get
+                                                                                    (.getStats
+                                                                                      outer)
+                                                                                    1)]
+                                          (when (some? (.getExprents rest))
+                                            (when (.isEmpty (.getExprents rest))
+                                              (when (.isEmpty (.getPredecessorEdges rest 4))
+                                                (when (.isEmpty (.getSuccessorEdges rest 8))
+                                                  (when (instance? DoStatement (.getParent outer))
+                                                    (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                                                (.getSuccessorEdges
+                                                                                  replaceWith
+                                                                                  1))]
+                                                      (when (identical? (.getDestination edge) rest)
+                                                        (.removeSuccessor replaceWith edge)))
+                                                    (set! parent (.getParent outer))))))))))))
+                                (when (and guarded (instance? DoStatement parent))
+                                  (.replaceWith parent replaceWith)
+                                  (for-each [^StatEdge edge (.getPredecessorEdges stat 8)]
+                                    (.changeType edge 4)))
+                                (.setSelectorAfterBindings
+                                  stat
+                                  (SwitchPatternMatchProcessor/selectorAfterBindings
+                                    realSelector
+                                    stat))
+                                (let [oldSelector realSelector
+                                      ^:mutable ^{:tag (List Exprent)} basicHead (.getExprents
+                                                                                   (.getBasichead
+                                                                                     stat))]
+                                  (when (.isEmpty basicHead)
+                                    (set! basicHead
+                                          (SwitchPatternMatchProcessor/selectorHead replaceWith)))
+                                  (when-instance [^VarExprent var realSelector]
+                                    (when (some? basicHead)
+                                      (when (>= (.size basicHead) 1)
+                                        (when-instance [^AssignmentExprent assignment (.get
+                                                                                        basicHead
+                                                                                        (unchecked-subtract-int
+                                                                                          (.size
+                                                                                            basicHead)
+                                                                                          1))]
+                                          (when-instance [^VarExprent assigned (.getLeft assignment)]
+                                            (when (.equals var assigned)
+                                              (when-not (.isVarReferenced
+                                                          var
+                                                          root
                                                           (cast
-                                                            Exprent
-                                                            (.get (.getLstOperands funcx) 0))
-                                                          oldSelector)
-                                                        false)
-                                                    false)))
-                                              (lambda Consumer ^void [^Exprent exp]
-                                                (.set
-                                                  (.getLstOperands (cast FunctionExprent exp))
-                                                  0
-                                                  finalSelector)))))
-                                (.setValue head realSelector)
-                                true))))))))))))
+                                                            VarExprent/1
+                                                            (.toArray
+                                                              (Stream/concat
+                                                                (Stream/of assigned)
+                                                                (.map
+                                                                  (.filter
+                                                                    (.flatMap
+                                                                      (.stream
+                                                                        (.getCaseValues stat))
+                                                                      (method-ref
+                                                                        Function
+                                                                        ^Stream [List]
+                                                                        Collection/.stream))
+                                                                    (lambda Predicate ^boolean [^Exprent exp]
+                                                                      (if-instance [^FunctionExprent funcx
+                                                                                      exp]
+                                                                        (if (identical?
+                                                                              (.getFuncType funcx)
+                                                                              FunctionExprent$FunctionType/INSTANCEOF)
+                                                                            (if-instance [^VarExprent checked
+                                                                                            (.get
+                                                                                              (.getLstOperands
+                                                                                                funcx)
+                                                                                              0)]
+                                                                              (.equals checked var)
+                                                                              false)
+                                                                            false)
+                                                                        false)))
+                                                                  (lambda Function ^VarExprent [^Exprent exp]
+                                                                    (cast
+                                                                      VarExprent
+                                                                      (.get
+                                                                        (.getLstOperands
+                                                                          (cast FunctionExprent exp))
+                                                                        0)))))
+                                                              (lambda IntFunction ^VarExprent/1 ^:method-ref [^int n-12]
+                                                                (new VarExprent/1 n-12)))))
+                                                (set! realSelector (.getRight assignment))
+                                                (.remove
+                                                  basicHead
+                                                  (unchecked-subtract-int (.size basicHead) 1)))))))))
+                                  (when-not (identical? oldSelector realSelector)
+                                    (let [finalSelector realSelector]
+                                      (.forEach
+                                        (.filter
+                                          (.filter
+                                            (.flatMap
+                                              (.stream (.getCaseValues stat))
+                                              (method-ref
+                                                Function
+                                                ^Stream [List]
+                                                Collection/.stream))
+                                            (method-ref Predicate [Exprent] Objects/nonNull))
+                                          (lambda Predicate ^boolean [^Exprent exp]
+                                            (if-instance [^FunctionExprent funcx exp]
+                                              (if (identical?
+                                                    (.getFuncType funcx)
+                                                    FunctionExprent$FunctionType/INSTANCEOF)
+                                                  (.equals
+                                                    (cast Exprent (.get (.getLstOperands funcx) 0))
+                                                    oldSelector)
+                                                  false)
+                                              false)))
+                                        (lambda Consumer ^void [^Exprent exp]
+                                          (.set (.getLstOperands (cast FunctionExprent exp))
+                                                0
+                                                finalSelector)))))
+                                  (.setValue head realSelector)
+                                  true)))))))))))))
 
   (method ^:private ^:static flattenNestedPatternSwitches ^void [^SwitchStatement stat
                                                                  ^Exprent realSelector
@@ -1047,6 +1729,7 @@
 
   (method ^:private ^:static eliminateGuardRef ^boolean [^SwitchStatement stat
                                                          ^{:tag (Map (List Exprent) Exprent)} guards
+                                                         ^{:tag (Map (List Exprent) Exprent)} recordGuards
                                                          ^{:tag (Pair Statement Exprent)} reference
                                                          ^boolean simulate ^boolean unnamedOk]
     (when (instance? AssignmentExprent (.-b reference))
@@ -1066,6 +1749,133 @@
                       (return true)))
                   (recur (unchecked-inc-int i)))
               nil))
+        (when (and (and (instance? BasicBlockStatement assignStat)
+                        (== (.size (.getExprents assignStat)) 1))
+                   (not (.containsStatement stat assignStat)))
+          (let [^{:tag (List StatEdge)} preds (.getAllPredecessorEdges assignStat)
+                ^:mutable ^int owner -1
+                ^:mutable ^StatEdge guardEdge nil]
+            (for-each [^StatEdge edge preds]
+              (when-not (and (== (.getType edge) 1) (.containsStatement (.getSource edge) stat))
+                (let [source (.getSource edge)]
+                  (when (== (.getType edge) 4)
+                    (if-instance [^IfStatement check (.getParent source)]
+                      (if (== (.-iftype check) 0)
+                          (if (nil? (.getIfstat check))
+                              (if (identical? (.getFirst check) source)
+                                  (when-not (SwitchPatternMatchProcessor/isComponentCheck
+                                              (.getCondition (.getHeadexprent check)))
+                                    (if (or (some? guardEdge)
+                                            (not (instance? BasicBlockStatement source)))
+                                        (do (set! owner -2) (break))
+                                        (if-instance [^IfStatement guardIf (.getParent source)]
+                                          (if (== (.-iftype guardIf) 0)
+                                              (if (nil? (.getIfstat guardIf))
+                                                  (when-not (identical? (.getFirst guardIf) source)
+                                                    (set! owner -2)
+                                                    (break))
+                                                  (do (set! owner -2) (break)))
+                                              (do (set! owner -2) (break)))
+                                          (do (set! owner -2) (break))))
+                                    (set! guardEdge edge))
+                                  (do
+                                    (if (or (some? guardEdge)
+                                            (not (instance? BasicBlockStatement source)))
+                                        (do (set! owner -2) (break))
+                                        (if-instance [^IfStatement guardIf (.getParent source)]
+                                          (if (== (.-iftype guardIf) 0)
+                                              (if (nil? (.getIfstat guardIf))
+                                                  (when-not (identical? (.getFirst guardIf) source)
+                                                    (set! owner -2)
+                                                    (break))
+                                                  (do (set! owner -2) (break)))
+                                              (do (set! owner -2) (break)))
+                                          (do (set! owner -2) (break))))
+                                    (set! guardEdge edge)))
+                              (do
+                                (if (or (some? guardEdge)
+                                        (not (instance? BasicBlockStatement source)))
+                                    (do (set! owner -2) (break))
+                                    (if-instance [^IfStatement guardIf (.getParent source)]
+                                      (if (== (.-iftype guardIf) 0)
+                                          (if (nil? (.getIfstat guardIf))
+                                              (when-not (identical? (.getFirst guardIf) source)
+                                                (set! owner -2)
+                                                (break))
+                                              (do (set! owner -2) (break)))
+                                          (do (set! owner -2) (break)))
+                                      (do (set! owner -2) (break))))
+                                (set! guardEdge edge)))
+                          (do
+                            (if (or (some? guardEdge) (not (instance? BasicBlockStatement source)))
+                                (do (set! owner -2) (break))
+                                (if-instance [^IfStatement guardIf (.getParent source)]
+                                  (if (== (.-iftype guardIf) 0)
+                                      (if (nil? (.getIfstat guardIf))
+                                          (when-not (identical? (.getFirst guardIf) source)
+                                            (set! owner -2)
+                                            (break))
+                                          (do (set! owner -2) (break)))
+                                      (do (set! owner -2) (break)))
+                                  (do (set! owner -2) (break))))
+                            (set! guardEdge edge)))
+                      (do
+                        (if (or (some? guardEdge) (not (instance? BasicBlockStatement source)))
+                            (do (set! owner -2) (break))
+                            (if-instance [^IfStatement guardIf (.getParent source)]
+                              (if (== (.-iftype guardIf) 0)
+                                  (if (nil? (.getIfstat guardIf))
+                                      (when-not (identical? (.getFirst guardIf) source)
+                                        (set! owner -2)
+                                        (break))
+                                      (do (set! owner -2) (break)))
+                                  (do (set! owner -2) (break)))
+                              (do (set! owner -2) (break))))
+                        (set! guardEdge edge))))
+                  (let [^:mutable ^int found -1]
+                    (loop [^int i 0]
+                      (if (< i (.size (.getCaseStatements stat)))
+                          (if (.containsStatement
+                                (cast Statement (.get (.getCaseStatements stat) i))
+                                (.getSource edge))
+                              (do (set! found i) (recur (unchecked-inc-int i)))
+                              (recur (unchecked-inc-int i)))
+                          nil))
+                    (when (or (or (not (== (.getType edge) 4)) (< found 0))
+                              (and (>= owner 0) (not (== owner found))))
+                      (set! owner -2)
+                      (break))
+                    (set! owner found)))))
+            (when (>= owner 0)
+              (let [pattern (SwitchPatternMatchProcessor/identifySwitchRecordPatternMatch
+                              stat
+                              (cast Statement (.get (.getCaseStatements stat) owner))
+                              simulate)]
+                (when (nil? pattern) (return false))
+                (when-not simulate
+                  (.put guards (cast List (.get (.getCaseValues stat) owner)) pattern)
+                  (when (some? guardEdge)
+                    (let [guardIf (cast IfStatement (.getParent (.getSource guardEdge)))
+                          condition (.getCondition (.getHeadexprent guardIf))]
+                      (.put recordGuards
+                            (cast List (.get (.getCaseValues stat) owner))
+                            (FunctionExprent. FunctionExprent$FunctionType/BOOL_NOT
+                                              condition
+                                              (.-bytecode condition)))
+                      (.remove guardEdge)
+                      (let [guardHead (.getFirst guardIf)]
+                        (if (.isEmpty (.getExprents guardHead))
+                            (.replaceWithEmpty guardIf)
+                            (let [kept (.replaceWithEmpty guardIf)]
+                              (.addAll (.getExprents kept) (.getExprents guardHead)))))))
+                  (for-each [^StatEdge edge (^:diamond ArrayList.
+                                              (.getAllPredecessorEdges assignStat))]
+                    (when (== (.getType edge) 4) (.remove edge)))
+                  (.remove (.getExprents assignStat) (.-b reference))
+                  (for-each [^StatEdge edge (^:diamond ArrayList.
+                                              (.getAllSuccessorEdges assignStat))]
+                    (when (== (.getType edge) 8) (.remove edge))))
+                (return true)))))
         (when (> (.size (.getAllPredecessorEdges assignStat)) 1) (return false))
         (let [^:mutable parent (.getParent assignStat)
               ^:mutable invert true]
@@ -1217,6 +2027,16 @@
                           (recur (unchecked-inc-int i)))
                       nil)))))))
     false)
+
+  (method ^:private ^:static isComponentCheck ^boolean [^Exprent condition]
+    (if-instance [^ConstExprent constant condition]
+      (.hasBooleanValue constant)
+      (if-instance [^FunctionExprent function condition]
+        (if (identical? (.getFuncType function) FunctionExprent$FunctionType/BOOL_NOT)
+            (SwitchPatternMatchProcessor/isComponentCheck
+              (cast Exprent (.get (.getLstOperands function) 0)))
+            (identical? (.getFuncType function) FunctionExprent$FunctionType/INSTANCEOF))
+        false)))
 
   (method ^:private ^:static identifySwitchRecordPatternMatch ^PatternExprent [^SwitchStatement stat
                                                                                ^Statement statement

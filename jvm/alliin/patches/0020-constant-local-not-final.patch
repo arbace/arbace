@@ -1,0 +1,148 @@
+alliin 6b82f937's decompiler, Arbace's patch 0020 (the decompiler route's t03478, t03676, t03826, the census of 2026-12-11's
+pattern J; the user's ruling J (a); bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+An unread local initialised by a constant was printed final (VarDefinitionHelper.markFoldedConstants): under -g javac stores
+it either way, so the decompiler's input cannot tell int x = 3; from final int x = 3;, but without -g javac stores, and gives
+a slot to, only a local that is not a constant variable (Gen.visitVarDef), and the route compiles the decompiled source
+again without -g. A second input, --eval-classes=DIR (a class path directory of the same classes compiled without -g; bin/javad's
+JAVAD_EVAL_CLASSES, bin/jvmi aot's step 1): the method's stores there aligned in order with the stores here by their kind and
+the value stored (storedInEvalClass, storeKey), a store here that is not there a constant variable's, final, one there too a
+local's that is not. Without the option nothing changes.
+
+--- a/decompiler/modules/decompiler/vars/VarDefinitionHelper.java
++++ b/decompiler/modules/decompiler/vars/VarDefinitionHelper.java
+@@ -39,6 +39,8 @@ import decompiler.modules.decompiler.stats.Statement;
+ import decompiler.modules.decompiler.stats.SwitchStatement;
+ import decompiler.modules.decompiler.stats.SynchronizedStatement;
+ import decompiler.struct.StructClass;
++import decompiler.struct.consts.PrimitiveConstant;
++import decompiler.util.DataInputFullStream;
+ import decompiler.struct.StructField;
+ import decompiler.struct.StructMethod;
+ import decompiler.struct.attr.StructGeneralAttribute;
+@@ -70,6 +72,8 @@ import java.util.LinkedHashMap;
+ import java.util.LinkedList;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Optional;
++import java.io.IOException;
+ import java.util.Objects;
+ import java.util.Set;
+ import java.util.Map.Entry;
+@@ -363,12 +367,114 @@ public class VarDefinitionHelper {
+         }
+ 
+         for (Integer index : candidates) {
+-            if (!this.zeroedWorkingLocal(stores.get(index), slots)) {
++            if (!this.zeroedWorkingLocal(stores.get(index), slots) && !this.storedInEvalClass(stores.get(index))) {
+                 this.varproc.setVarFinal(new VarVersionPair(index, 0), VarTypeProcessor.FinalType.EXPLICIT_FINAL);
+             }
+         }
+     }
+ 
++    // the second input (Arbace's patch 0020, the user's ruling J (a); the decompiler route's t03478, t03676, t03826): the method's
++    // class file as compiled without -g (--eval-classes=DIR, a class path directory), where javac stores a local initialised by a
++    // constant, and gives it a slot, unless it is a constant variable (Gen.visitVarDef: the store kept under -g alone); the stores
++    // of both aligned in order by their kind and the value stored, a store here that is not there a constant variable's, final; one
++    // there too a local's that is not
++    private boolean storedInEvalClass(VarExprent var) {
++        Object dir = DecompilerContext.getProperty("eval-classes");
++        if (!(dir instanceof String path) || path.isEmpty() || var == null || var.getLVT() == null) {
++            return false;
++        }
++
++        FullInstructionSequence seq = this.mt.getInstructionSequence();
++        StructClass own = DecompilerContext.getStructContext().getClass(this.mt.getClassQualifiedName());
++        StructClass evalClass = evalClass(path, this.mt);
++        FullInstructionSequence eval = evalClass == null ? null : evalSequence(evalClass, this.mt);
++        if (seq == null || eval == null || own == null) {
++            return false;
++        }
++
++        int slot = var.getLVT().getVersion().var;
++        int store = -1;
++        for (int i = 0; i < seq.length(); i++) {
++            Instruction instr = seq.getInstr(i);
++            if (isLocalStore(instr) && instr.operand(0) == slot && instr.startOffset + instr.length == var.getLVT().getStart()) {
++                store = i;
++                break;
++            }
++        }
++
++        if (store < 1) {
++            return false;
++        }
++
++        List<String> theirs = new ArrayList<>();
++        for (int i = 1; i < eval.length(); i++) {
++            if (isLocalStore(eval.getInstr(i))) {
++                theirs.add(storeKey(eval, i, evalClass));
++            }
++        }
++
++        int j = 0;
++        for (int i = 1; i < seq.length(); i++) {
++            if (isLocalStore(seq.getInstr(i))) {
++                boolean kept = j < theirs.size() && theirs.get(j).equals(storeKey(seq, i, own));
++                if (kept) {
++                    j++;
++                }
++
++                if (i == store) {
++                    return kept;
++                }
++            }
++        }
++
++        return false;
++    }
++
++    private static String storeKey(FullInstructionSequence seq, int index, StructClass cl) {
++        Instruction instr = seq.getInstr(index);
++        Instruction value = seq.getInstr(index - 1);
++        String operand = "";
++        if (value.opcode >= 18 && value.opcode <= 20) {
++            PrimitiveConstant constant = cl.getPool().getPrimitiveConstant(value.operand(0));
++            operand = String.valueOf(constant == null ? null : constant.value);
++        } else if (value.opcode == 16 || value.opcode == 17) {
++            operand = String.valueOf(value.operand(0));
++        }
++
++        return instr.opcode + "/" + value.opcode + "/" + operand;
++    }
++
++    private static final Map<String, Optional<StructClass>> EVAL_CLASSES = new java.util.concurrent.ConcurrentHashMap<>();
++
++    private static StructClass evalClass(String dir, StructMethod mt) {
++        String name = mt.getClassQualifiedName().replace('.', '/');
++        return EVAL_CLASSES.computeIfAbsent(dir + "|" + name, k -> {
++            try {
++                byte[] bytes = java.nio.file.Files.readAllBytes(java.nio.file.Path.of(dir, name + ".class"));
++                return Optional.of(StructClass.create(new DataInputFullStream(bytes), true));
++            } catch (IOException | RuntimeException e) {
++                return Optional.empty();
++            }
++        }).orElse(null);
++    }
++
++    private static FullInstructionSequence evalSequence(StructClass cl, StructMethod mt) {
++        StructMethod method = cl.getMethod(mt.getName(), mt.getDescriptor());
++        if (method == null) {
++            return null;
++        }
++
++        synchronized (method) {
++            try {
++                method.expandData(cl);
++            } catch (IOException e) {
++                return null;
++            }
++
++            return method.getInstructionSequence();
++        }
++    }
++
+     private void findUnusedSlots() {
+         FullInstructionSequence seq = this.mt.getInstructionSequence();
+         if (seq == null) {

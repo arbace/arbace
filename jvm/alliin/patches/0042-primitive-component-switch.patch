@@ -1,0 +1,471 @@
+alliin 6b82f937's decompiler, Arbace's patch 0042 (the decompiler route's t03218;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+javac's switch over a record pattern's first component when its type is primitive (case Rect(int w, int h) when w == h beside
+case Rect(var w, var h)): the record cast, its first component read and stored, then a typeSwitch over the component whose every
+label is the component's primitive type, each case the rest of one record pattern (the other components read, javac 26's exact
+checks constant, a guard), its body and a restart to the next. SwitchPatternMatchProcessor lifts each such case into the outer
+switch as the record pattern, its guard and its body (ordered by their labels), the component switch, its restarts and the reads
+dropped.
+
+--- a/decompiler/modules/decompiler/SwitchPatternMatchProcessor.java
++++ b/decompiler/modules/decompiler/SwitchPatternMatchProcessor.java
+@@ -11,7 +11,9 @@ import decompiler.modules.decompiler.exps.InvocationExprent;
+ import decompiler.modules.decompiler.exps.PatternExprent;
+ import decompiler.modules.decompiler.exps.SwitchHeadExprent;
+ import decompiler.modules.decompiler.exps.VarExprent;
++import decompiler.modules.decompiler.StatEdge;
+ import decompiler.modules.decompiler.stats.BasicBlockStatement;
++import decompiler.modules.decompiler.stats.CatchStatement;
+ import decompiler.modules.decompiler.stats.DoStatement;
+ import decompiler.modules.decompiler.stats.IfStatement;
+ import decompiler.modules.decompiler.stats.RootStatement;
+@@ -19,6 +21,7 @@ import decompiler.modules.decompiler.stats.SequenceStatement;
+ import decompiler.modules.decompiler.stats.Statement;
+ import decompiler.modules.decompiler.stats.SwitchStatement;
+ import decompiler.struct.StructClass;
++import decompiler.struct.StructRecordComponent;
+ import decompiler.struct.attr.StructBootstrapMethodsAttribute;
+ import decompiler.struct.attr.StructGeneralAttribute;
+ import decompiler.struct.consts.LinkConstant;
+@@ -87,6 +90,420 @@ public final class SwitchPatternMatchProcessor {
+         }
+     }
+ 
++    // javac's switch over a record pattern's first component when its type is primitive (case Rect(int w, int h) when w == h
++    // beside case Rect(var w, var h)): the record cast, its first component read and stored, then a typeSwitch over the
++    // component whose every label is the component's primitive type, each of its cases the rest of one record pattern (the
++    // other components read, javac 26's exact checks constant, a guard), its body, and a restart to the next. Each such case
++    // lifted into the outer switch as the record pattern, its guard and its body; the component switch, its restarts and the
++    // reads dropped (Arbace's patch 0042, the decompiler route's t03218)
++    private record ComponentLift(List<Exprent> bindings, Exprent guard, Statement payload, List<Pair<Statement, Exprent>> strip) {
++    }
++
++    private record ComponentPlan(DoStatement loop, SwitchStatement inner, StructClass cl, VarType type, String primitive, List<ComponentLift> lifts) {
++    }
++
++    private static Set<Statement> liftPrimitiveComponentSwitches(SwitchStatement stat, Exprent realSelector) {
++        Set<Statement> lifted = Collections.newSetFromMap(new IdentityHashMap<>());
++        if (!(realSelector instanceof VarExprent selector)) {
++            return lifted;
++        }
++
++        for (int i = stat.getCaseStatements().size() - 1; i >= 0; i--) {
++            Statement old = stat.getCaseStatements().get(i);
++            ComponentPlan plan = componentPlan(old, selector);
++            if (plan == null) {
++                continue;
++            }
++
++            while (stat.getCaseGuards().size() < stat.getCaseStatements().size()) {
++                stat.getCaseGuards().add(null);
++            }
++
++            for (ComponentLift lift : plan.lifts()) {
++                for (Pair<Statement, Exprent> strip : lift.strip()) {
++                    strip.a.getExprents().remove(strip.b);
++                }
++
++                Statement payload = lift.payload();
++                for (StatEdge edge : new ArrayList<>(payload.getAllPredecessorEdges())) {
++                    edge.remove();
++                }
++
++                Statement parent = payload.getParent();
++                parent.getStats().removeWithKey(Integer.valueOf(payload.id));
++                if (parent instanceof IfStatement ifParent && ifParent.getIfstat() == payload) {
++                    ifParent.setIfstat(null);
++                }
++
++                recloseLifted(payload, plan.loop(), plan.inner(), stat);
++            }
++
++            dropSubtreeEdges(old);
++            stat.removeCase(i);
++            stat.getCaseGuards().remove(i);
++            for (int j = 0; j < plan.lifts().size(); j++) {
++                ComponentLift lift = plan.lifts().get(j);
++                PatternExprent pattern = new PatternExprent(PatternExprent.recordData(plan.cl()), plan.type(), new ArrayList<>(lift.bindings()));
++                pattern.getBoundTypes().set(0, new VarType(plan.primitive(), false));
++                List<Exprent> operands = new ArrayList<>();
++                operands.add(selector);
++                operands.add(new ConstExprent(plan.type(), null, null));
++                operands.add(pattern);
++                List<Exprent> values = new ArrayList<>();
++                values.add(new FunctionExprent(FunctionExprent.FunctionType.INSTANCEOF, operands, null));
++                stat.addCase(i + j, values, lift.payload());
++                lift.payload().setParent(stat);
++                stat.getCaseGuards().add(i + j, lift.guard());
++                lifted.add(lift.payload());
++            }
++        }
++
++        return lifted;
++    }
++
++    private static void recloseLifted(Statement stat, Statement loop, Statement inner, SwitchStatement outer) {
++        for (Statement child : stat.getStats()) {
++            recloseLifted(child, loop, inner, outer);
++        }
++
++        for (StatEdge edge : new ArrayList<>(stat.getAllSuccessorEdges())) {
++            if (edge.closure == loop || edge.closure == inner) {
++                edge.changeClosure(outer);
++            }
++        }
++    }
++
++    private static boolean holds(List<VarExprent> vars, Exprent exprent) {
++        if (exprent instanceof VarExprent var) {
++            for (VarExprent v : vars) {
++                if (v.equalsVersions(var)) {
++                    return true;
++                }
++            }
++        }
++
++        return false;
++    }
++
++    private static ComponentPlan componentPlan(Statement caseStat, VarExprent selector) {
++        if (!(caseStat instanceof SequenceStatement seq) || seq.getStats().size() != 4) {
++            return null;
++        }
++
++        List<Statement> parts = seq.getStats();
++        if (!(parts.get(3) instanceof DoStatement loop) || loop.getLooptype() != DoStatement.Type.INFINITE || !(loop.getFirst() instanceof SwitchStatement inner) || inner.isPhantom()) {
++            return null;
++        }
++
++        if (!(inner.getHeadexprent() instanceof SwitchHeadExprent innerHead) || !isSwitchPatternMatch(innerHead) || !(innerHead.getValue() instanceof InvocationExprent innerValue)) {
++            return null;
++        }
++
++        if (innerValue.getLstParameters().size() != 2 || !(innerValue.getLstParameters().get(0) instanceof VarExprent sel) || !(innerValue.getLstParameters().get(1) instanceof VarExprent restart)) {
++            return null;
++        }
++
++        primitiveClassLabels(innerValue.getBootstrapArguments());
++        String primitive = null;
++        for (PooledConstant label : innerValue.getBootstrapArguments()) {
++            if (!(label instanceof PrimitiveConstant p) || p.type != 7 || !isPrimitiveDescriptor(p.getString()) || primitive != null && !primitive.equals(p.getString())) {
++                return null;
++            }
++
++            primitive = p.getString();
++        }
++
++        if (primitive == null || !(parts.get(0) instanceof BasicBlockStatement head) || head.getExprents() == null || head.getExprents().isEmpty()) {
++            return null;
++        }
++
++        List<VarExprent> records = new ArrayList<>();
++        VarType type = null;
++        for (Exprent exprent : head.getExprents()) {
++            if (!(exprent instanceof AssignmentExprent assign) || !(assign.getLeft() instanceof VarExprent left)) {
++                return null;
++            }
++
++            if (type == null) {
++                if (!(assign.getRight() instanceof FunctionExprent cast) || cast.getFuncType() != FunctionExprent.FunctionType.CAST || !selector.equalsVersions(cast.getLstOperands().get(0)) || !(cast.getLstOperands().get(1) instanceof ConstExprent castType)) {
++                    return null;
++                }
++
++                type = castType.getConstType();
++            } else if (!holds(records, assign.getRight())) {
++                return null;
++            }
++
++            records.add(left);
++        }
++
++        StructClass cl = DecompilerContext.getStructContext().getClass(type.value);
++        if (cl == null || cl.getRecordComponents() == null || cl.getRecordComponents().size() < 2 || !new VarType(primitive, false).equals(new VarType(cl.getRecordComponents().get(0).getDescriptor(), false))) {
++            return null;
++        }
++
++        List<StructRecordComponent> components = cl.getRecordComponents();
++        VarExprent read = componentRead(parts.get(1), records, type, components.get(0).getName());
++        if (read == null || !(parts.get(2) instanceof BasicBlockStatement store) || store.getExprents() == null || store.getExprents().size() != 2) {
++            return null;
++        }
++
++        if (!(store.getExprents().get(0) instanceof AssignmentExprent stored) || !sel.equalsVersions(stored.getLeft()) || !read.equalsVersions(stored.getRight())) {
++            return null;
++        }
++
++        if (!(store.getExprents().get(1) instanceof AssignmentExprent index) || !restart.equalsVersions(index.getLeft()) || !(index.getRight() instanceof ConstExprent zero) || zero.getIntValue() != 0) {
++            return null;
++        }
++
++        // in the labels' order, the order javac tries them in (the source's)
++        Map<Integer, ComponentLift> byLabel = new java.util.TreeMap<>();
++        for (int j = 0; j < inner.getCaseStatements().size(); j++) {
++            if (inner.getCaseValues().get(j).contains(null)) {
++                continue;
++            }
++
++            int label = Integer.MAX_VALUE;
++            for (Exprent value : inner.getCaseValues().get(j)) {
++                if (value instanceof ConstExprent constant && constant.getIntValue() >= 0) {
++                    label = Math.min(label, constant.getIntValue());
++                }
++            }
++
++            ComponentLift lift = componentLift(inner.getCaseStatements().get(j), sel, restart, records, type, components, caseStat);
++            if (lift == null || label == Integer.MAX_VALUE || byLabel.put(label, lift) != null) {
++                return null;
++            }
++        }
++
++        List<ComponentLift> lifts = new ArrayList<>(byLabel.values());
++
++        return lifts.isEmpty() ? null : new ComponentPlan(loop, inner, cl, type, primitive, lifts);
++    }
++
++    private static VarExprent componentRead(Statement stat, List<VarExprent> records, VarType type, String name) {
++        if (!(stat instanceof CatchStatement catchSt) || catchSt.getVars().size() != 1 || !"java/lang/Throwable".equals(catchSt.getVars().get(0).getVarType().value) || catchSt.getStats().size() != 2 || !IfPatternMatchProcessor.isStatementMatchThrow(catchSt.getStats().get(1))) {
++            return null;
++        }
++
++        Statement body = catchSt.getStats().get(0);
++        if (!(body instanceof BasicBlockStatement) || body.getExprents().size() != 1 || !(body.getExprents().get(0) instanceof AssignmentExprent assign) || !(assign.getLeft() instanceof VarExprent var) || !(assign.getRight() instanceof InvocationExprent invocation)) {
++            return null;
++        }
++
++        return invocation.getClassname().equals(type.value) && invocation.getName().equals(name) && holds(records, invocation.getInstance()) ? var : null;
++    }
++
++    private static final class LiftScan {
++        final VarExprent restart;
++        final List<VarExprent> records;
++        final VarType type;
++        final List<StructRecordComponent> components;
++        final List<List<VarExprent>> chains = new ArrayList<>();
++        int next = 1;
++        Exprent guard;
++        Statement payload;
++        final List<Pair<Statement, Exprent>> strip = new ArrayList<>();
++
++        LiftScan(VarExprent sel, VarExprent restart, List<VarExprent> records, VarType type, List<StructRecordComponent> components) {
++            this.restart = restart;
++            this.records = new ArrayList<>(records);
++            this.type = type;
++            this.components = components;
++            for (int i = 0; i < components.size(); i++) {
++                this.chains.add(new ArrayList<>());
++            }
++
++            this.chains.get(0).add(sel);
++        }
++
++        boolean bound() {
++            if (this.next != this.components.size()) {
++                return false;
++            }
++
++            for (List<VarExprent> chain : this.chains) {
++                if (chain.size() < 2 || chain.get(chain.size() - 1).isStack()) {
++                    return false;
++                }
++            }
++
++            return true;
++        }
++
++        // the scaffolding: a component's value moved on towards its binding, the record copied
++        boolean scaffolding(Exprent exprent) {
++            if (exprent instanceof AssignmentExprent assign && assign.getLeft() instanceof VarExprent left && assign.getRight() instanceof VarExprent right) {
++                for (List<VarExprent> chain : this.chains) {
++                    if (!chain.isEmpty() && chain.get(chain.size() - 1).equalsVersions(right)) {
++                        chain.add(left);
++                        return true;
++                    }
++                }
++
++                if (holds(this.records, right)) {
++                    this.records.add(left);
++                    return true;
++                }
++            }
++
++            return false;
++        }
++
++        boolean isRestart(Statement stat) {
++            return stat instanceof BasicBlockStatement && stat.getExprents() != null && stat.getExprents().size() == 1 && stat.getExprents().get(0) instanceof AssignmentExprent assign && this.restart.equalsVersions(assign.getLeft()) && assign.getRight() instanceof ConstExprent;
++        }
++    }
++
++    private static ComponentLift componentLift(Statement body, VarExprent sel, VarExprent restart, List<VarExprent> records, VarType type, List<StructRecordComponent> components, Statement old) {
++        LiftScan scan = new LiftScan(sel, restart, records, type, components);
++        if (!scanLift(body, scan) || scan.payload == null || !scan.bound()) {
++            return null;
++        }
++
++        // the payload leaves only outwards: no edge back into the reads, the checks or the restarts
++        if (!leavesLift(scan.payload, scan.payload, old)) {
++            return null;
++        }
++
++        List<Exprent> bindings = new ArrayList<>();
++        for (List<VarExprent> chain : scan.chains) {
++            bindings.add(chain.get(chain.size() - 1));
++        }
++
++        return new ComponentLift(bindings, scan.guard, scan.payload, scan.strip);
++    }
++
++    private static boolean leavesLift(Statement stat, Statement payload, Statement old) {
++        for (Statement child : stat.getStats()) {
++            if (!leavesLift(child, payload, old)) {
++                return false;
++            }
++        }
++
++        for (StatEdge edge : stat.getAllSuccessorEdges()) {
++            if (old.containsStatement(edge.getDestination()) && !payload.containsStatement(edge.getDestination())) {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    private static boolean constantTrue(Exprent condition) {
++        if (condition instanceof ConstExprent constant && constant.hasBooleanValue()) {
++            return constant.getIntValue() == 1;
++        } else if (condition instanceof FunctionExprent function && function.getFuncType() == FunctionExprent.FunctionType.BOOL_NOT && function.getLstOperands().get(0) instanceof ConstExprent constant && constant.hasBooleanValue()) {
++            return constant.getIntValue() == 0;
++        } else {
++            return false;
++        }
++    }
++
++    private static boolean scanLift(Statement stat, LiftScan scan) {
++        List<Statement> items = stat instanceof SequenceStatement ? new ArrayList<>(stat.getStats()) : List.of(stat);
++        boolean closed = false;
++        for (int x = 0; x < items.size(); x++) {
++            Statement item = items.get(x);
++            if (closed || scan.payload != null) {
++                if (scan.payload == stat || scan.isRestart(item)) {
++                    continue;
++                }
++
++                return false;
++            }
++
++            if (item instanceof BasicBlockStatement) {
++                if (scan.isRestart(item)) {
++                    return false;
++                }
++
++                List<Exprent> exprents = item.getExprents();
++                int k = 0;
++                while (k < exprents.size() && scan.scaffolding(exprents.get(k))) {
++                    k++;
++                }
++
++                if (k == exprents.size()) {
++                    for (Exprent exprent : exprents) {
++                        scan.strip.add(Pair.of(item, exprent));
++                    }
++
++                    continue;
++                }
++
++                if (!scan.bound()) {
++                    return false;
++                }
++
++                for (int e = 0; e < k; e++) {
++                    scan.strip.add(Pair.of(item, exprents.get(e)));
++                }
++
++                boolean restOnly = true;
++                for (int y = x + 1; y < items.size(); y++) {
++                    restOnly &= scan.isRestart(items.get(y));
++                }
++
++                if (restOnly) {
++                    scan.payload = item;
++                } else {
++                    boolean leadOnly = true;
++                    for (int y = 0; y < x; y++) {
++                        leadOnly &= items.get(y) instanceof BasicBlockStatement;
++                    }
++
++                    if (!leadOnly || !(stat instanceof SequenceStatement)) {
++                        return false;
++                    }
++
++                    scan.payload = stat;
++                }
++            } else if (item instanceof CatchStatement) {
++                if (scan.next >= scan.components.size()) {
++                    return false;
++                }
++
++                VarExprent read = componentRead(item, scan.records, scan.type, scan.components.get(scan.next).getName());
++                if (read == null) {
++                    return false;
++                }
++
++                scan.chains.get(scan.next++).add(read);
++            } else if (item instanceof IfStatement ifSt) {
++                for (Exprent exprent : ifSt.getFirst().getExprents()) {
++                    if (!scan.scaffolding(exprent)) {
++                        return false;
++                    }
++
++                    scan.strip.add(Pair.of(ifSt.getFirst(), exprent));
++                }
++
++                Exprent condition = ifSt.getHeadexprent().getCondition();
++                if (constantTrue(condition) && ifSt.getIfstat() != null && (ifSt.iftype == 0 || ifSt.iftype == 1 && scan.isRestart(ifSt.getElsestat()))) {
++                    if (!scanLift(ifSt.getIfstat(), scan)) {
++                        return false;
++                    }
++
++                    closed = true;
++                } else if (!constantTrue(condition) && scan.guard == null && ifSt.iftype == 0 && ifSt.getIfstat() != null && scan.bound()) {
++                    scan.guard = condition;
++                    scan.payload = ifSt.getIfstat();
++                } else {
++                    return false;
++                }
++            } else {
++                if (!scan.bound()) {
++                    return false;
++                }
++
++                scan.payload = item;
++            }
++        }
++
++        return true;
++    }
++
+     private static boolean isPrimitiveDescriptor(String name) {
+         return name != null && name.length() == 1 && "ZCBSIJFD".contains(name);
+     }
+@@ -154,6 +571,7 @@ public final class SwitchPatternMatchProcessor {
+             return true;
+         }
+ 
++        Set<Statement> lifted = liftPrimitiveComponentSwitches(stat, realSelector);
+         if (origParams.get(1) instanceof VarExprent) {
+             splitGuardElse(stat, (VarExprent)origParams.get(1));
+         }
+@@ -215,6 +633,10 @@ public final class SwitchPatternMatchProcessor {
+             }
+ 
+             Statement caseStat = stat.getCaseStatements().get(i);
++            if (lifted.contains(caseStat)) {
++                continue;
++            }
++
+             List<Exprent> allCases = stat.getCaseValues().get(i);
+             Exprent caseExpr = allCases.get(0);
+             if (caseExpr != null) {

@@ -1,0 +1,78 @@
+alliin 6b82f937's decompiler, Arbace's patch 0022 (the decompiler route's t04302, the census of 2026-12-11's pattern D;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+while (true) { ...; if (c) continue; reader.reset(); break; }: javac writes the statement and its break inside the loop, after
+the back edge, the break a goto onto the next instruction; the decompiler sank the branch after the loop (break; } reader.reset();),
+which compiles to code after the loop without that goto. A branch whose block holds the goto onto the next instruction
+(LoopExtractHelper.endsWithBreakGoto) stays in the loop: extractFirstIf, extractLastIf and MergeHelper.extractBranchExit leave it.
+
+--- a/decompiler/modules/decompiler/LoopExtractHelper.java
++++ b/decompiler/modules/decompiler/LoopExtractHelper.java
+@@ -604,7 +604,7 @@ public final class LoopExtractHelper {
+                         }
+                     }
+ 
+-                    if (usesHandlerVar(stat.getFirst(), ifstat) || reusesLoopSlot(stat, ifstat)) {
++                    if (usesHandlerVar(stat.getFirst(), ifstat) || reusesLoopSlot(stat, ifstat) || endsWithBreakGoto(ifstat)) {
+                         return false;
+                     } else {
+                         extractIfBlock(stat, lastif);
+@@ -701,7 +701,7 @@ public final class LoopExtractHelper {
+ 
+         if (first instanceof IfStatement firstif && firstif.iftype == 0 && firstif.getIfstat() != null) {
+             Statement ifstat = firstif.getIfstat();
+-            if (isExternStatement(stat, ifstat, ifstat) && !writtenInsideLoop(stat, ifstat) && !precedesBackEdge(stat, ifstat)) {
++            if (isExternStatement(stat, ifstat, ifstat) && !writtenInsideLoop(stat, ifstat) && !precedesBackEdge(stat, ifstat) && !endsWithBreakGoto(ifstat)) {
+                 extractIfBlock(stat, firstif);
+                 return true;
+             }
+@@ -748,6 +748,36 @@ public final class LoopExtractHelper {
+         return false;
+     }
+ 
++    // a branch written inside the loop with its break, though after the loop's back edge (Arbace's patch 0022, the decompiler
++    // route's t04302: while (true) { ...; if (c) continue; reader.reset(); break; }): its last block ends in javac's goto onto
++    // the next instruction, the break's, which code written after the loop would not have
++    static boolean endsWithBreakGoto(Statement branch) {
++        Statement last = branch;
++        while (last instanceof SequenceStatement && !last.getStats().isEmpty()) {
++            last = last.getStats().getLast();
++        }
++
++        RootStatement root = branch.getTopParent();
++        if (!(last instanceof BasicBlockStatement block) || root == null || block.getBlock().getInstrOldOffsets().isEmpty()) {
++            return false;
++        }
++
++        FullInstructionSequence seq = root.mt.getInstructionSequence();
++        if (seq == null) {
++            return false;
++        }
++
++        // the block's own offsets keep the goto (a block that the return after it was inlined into holds both)
++        for (Integer offset : block.getBlock().getInstrOldOffsets()) {
++            Integer index = seq.offsetToIndex().get(offset);
++            if (index != null && seq.getInstr(index) instanceof JumpInstruction jump && jump.opcode == 167 && jump.destination == index + 1) {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
+     private static boolean writtenInsideLoop(DoStatement loop, Statement branch) {
+         BitSet offsets = new BitSet();
+         branch.getOffset(offsets);
+--- a/decompiler/modules/decompiler/MergeHelper.java
++++ b/decompiler/modules/decompiler/MergeHelper.java
+@@ -3388,7 +3388,8 @@ public class MergeHelper {
+             }
+         }
+ 
+-        if (loopEscapes(loop, exit, loop) || LoopExtractHelper.reusesLoopSlot(loop, exit) || readsCatchParameter(loop, exit)) {
++        // a branch javac wrote inside the loop with its break (Arbace's patch 0022)
++        if (loopEscapes(loop, exit, loop) || LoopExtractHelper.reusesLoopSlot(loop, exit) || readsCatchParameter(loop, exit) || LoopExtractHelper.endsWithBreakGoto(exit)) {
+             return false;
+         }
+ 

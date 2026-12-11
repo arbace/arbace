@@ -1,0 +1,60 @@
+alliin 6b82f937's decompiler, Arbace's patch 0038 (the decompiler route's t05404, with 0037;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+A continue from a catch before the loop body's end (catch (E e) { continue; }, the try followed by more of the body) was printed
+catch (E e) { }, the code after the try then run: MergeHelper keeps a continue from a block before the body's end, and an array
+foreach whose index's update is in that one block keeps it there. The body's end is its last block as it stands, empty
+or not: the update emptied at the body's end keeps no continue (an unused label on the loop otherwise).
+
+--- a/decompiler/modules/decompiler/MergeHelper.java
++++ b/decompiler/modules/decompiler/MergeHelper.java
+@@ -1545,7 +1545,10 @@ public class MergeHelper {
+     protected static void cleanEmptyStatements(DoStatement dostat, Statement stat) {
+         if (stat != null && stat.getExprents().isEmpty()) {
+             List<StatEdge> lst = stat.getAllSuccessorEdges();
+-            if (!lst.isEmpty()) {
++            // a continue from a block before the loop body's end (the update javac's continue jumps to taken from a catch whose
++            // try the body goes on after) stays (Arbace's patch 0038, the decompiler route's t05404: catch (E e) { continue; }
++            // printed catch (E e) { }, the code after the try then run)
++            if (!lst.isEmpty() && !(lst.get(0).getType() == 8 && lastBlock(dostat.getFirst()) != stat)) {
+                 stat.removeSuccessor(lst.get(0));
+             }
+ 
+@@ -1666,6 +1669,16 @@ public class MergeHelper {
+         return false;
+     }
+ 
++    // the body's last block as it stands, empty or not (getLastDirectData passes over empty ones: the update just emptied is
++    // one, at the body's end)
++    private static Statement lastBlock(Statement stat) {
++        while (stat.getExprents() == null && !stat.getStats().isEmpty()) {
++            stat = stat.getStats().get(stat.getStats().size() - 1);
++        }
++
++        return stat;
++    }
++
+     protected static Statement getLastDirectData(Statement stat) {
+         if (stat.getExprents() != null) {
+             return stat;
+@@ -1867,6 +1880,19 @@ public class MergeHelper {
+             }
+ 
+             if (initExprents[1] != null) {
++                // the index's update in the one block that continues the loop, not at the body's end (a catch's continue,
++                // the try followed by a throw: Arbace's patch 0038, the decompiler route's t05404), the block keeping its continue
++                if (!(lastExprent instanceof FunctionExprent)) {
++                    Set<Statement> sources = stat.getNeighboursSet(8, Statement.EdgeDirection.BACKWARD);
++                    Statement source = sources.size() == 1 ? sources.iterator().next() : null;
++                    if (source instanceof BasicBlockStatement && source != lastData && !source.getExprents().isEmpty()
++                        && source.getExprents().get(source.getExprents().size() - 1) instanceof FunctionExprent step
++                        && (step.getFuncType() == FunctionExprent.FunctionType.PPI || step.getFuncType() == FunctionExprent.FunctionType.IPP)) {
++                        lastData = source;
++                        lastExprent = step;
++                    }
++                }
++
+                 // the element unboxed into the loop's variable too (Arbace's patch 0027, the decompiler route's t06122:
+                 // for (int i : a) over an E[] a, E extends Integer, left an indexed loop)
+                 Exprent element = firstDoExprent.getRight();

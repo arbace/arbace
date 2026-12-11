@@ -1,0 +1,912 @@
+alliin 6b82f937's decompiler, Arbace's patch 0043 (the decompiler route's t06413, t06414, the census of 2026-12-11's pattern X;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+A switch expression with operands on the stack below its selector (2 + switch (x) { ... }) whose case holds a try or a
+synchronized statement: javac's Gen spills the operands into synthetic locals before the selector, and each yield stores the
+result into a temporary, runs the finalizer, reloads the operands and the result and jumps to the switch's end (a one-case
+switch falls through). The decompiler took the case's yield for a statement after the switch:
+- StackDepths.switchExpressionEnds finds, from the stack's depths, each switch expression's end and javac's spill (the result's
+  slot, the operands' slots, their reloads in every case, which must agree); the control flow graph starts a block at each end
+  (ControlFlowGraph's extra starts) and DeadCodeHelper.mergeBasicBlocks keeps them apart, and a block a jump leaves with values
+  on the stack stays apart from its one successor;
+- SwitchExpressionHelper.splitInlinedYield: a one-case switch whose case's value flows into a statement at the switch's end is
+  that statement's switch expression; the reloads are replaced by the values the spill stored, the result's temporary folded
+  into the yield (yield x, also as a synchronized statement's last), and a pattern switch's selector temporary that javac stored
+  before the spill folded into the selector, as SwitchPatternMatchProcessor folds it;
+- IfHelper.flattenScopedElse matches a local's reuse by its slot (not its name), and MethodProcessor condenses the sequences it
+  flattened (SequenceHelper.condenseSequences), so a local of the spill's reused slot needs no bare block.
+Known beside it, not fixed (the route has none): a one-case switch expression with no operand below whose case holds a
+synchronized statement (it falls through into the code after it); a pattern switch expression with a synchronized case; a
+guarded pattern switch expression with an operand below it and no try.
+--- a/decompiler/code/cfg/ControlFlowGraph.java
++++ b/decompiler/code/cfg/ControlFlowGraph.java
+@@ -42,8 +42,13 @@ public class ControlFlowGraph implements CodeConstants {
+     public boolean addErrorComment = false;
+ 
+     public ControlFlowGraph(FullInstructionSequence seq) {
++        this(seq, Set.of());
++    }
++
++    // starts: instructions that begin a block beyond the jumps' (StackDepths.switchExpressionEnds, Arbace's patch 0043)
++    public ControlFlowGraph(FullInstructionSequence seq, Set<Integer> starts) {
+         this.sequence = seq;
+-        this.buildBlocks(seq);
++        this.buildBlocks(seq, starts);
+     }
+ 
+     public void removeMarkers() {
+@@ -146,8 +151,14 @@ public class ControlFlowGraph implements CodeConstants {
+         return null;
+     }
+ 
+-    private void buildBlocks(FullInstructionSequence instrseq) {
++    private void buildBlocks(FullInstructionSequence instrseq, Set<Integer> starts) {
+         short[] states = findStartInstructions(instrseq);
++        for (Integer start : starts) {
++            if (start.intValue() > 0 && start.intValue() < states.length) {
++                states[start.intValue()] = 1;
++            }
++        }
++
+         Map<Integer, BasicBlock> mapInstrBlocks = this.createBasicBlocks(states, instrseq);
+         this.connectBlocks(mapInstrBlocks);
+         this.setExceptionEdges(instrseq, mapInstrBlocks);
+--- a/decompiler/code/interpreter/StackDepths.java
++++ b/decompiler/code/interpreter/StackDepths.java
+@@ -13,6 +13,9 @@ import decompiler.struct.gen.VarType;
+ import java.util.ArrayDeque;
+ import java.util.Deque;
+ import java.util.HashMap;
++import java.util.HashSet;
++import java.util.Set;
++import decompiler.util.collections.ListStack;
+ import java.util.Map;
+ 
+ public final class StackDepths {
+@@ -82,6 +85,258 @@ public final class StackDepths {
+         return depths;
+     }
+ 
++    // the ends of the switch expressions entered with operands on the stack, as instruction indices: from each case, the first
++    // instruction that takes an operand pushed before the switch (int i = 1 + switch (n) { default -> { n++; yield 1; } }: the
++    // iadd, where the case's code falls into the code after the switch with no jump to mark the join; Arbace's patch 0043, the
++    // decompiler route's t06414). Each is a block's start, kept apart from the case before it
++    public static Map<Integer, Set<Integer>> switchExpressionEnds(StructClass cl, StructMethod mt, FullInstructionSequence seq) {
++        return switchExpressionEnds(cl, mt, seq, new HashMap<>());
++    }
++
++    // spills: javac's stash of the operands under a switch expression that holds a try or a synchronized statement (Gen's
++    // stackBeforeSwitchExpression: each stored in a local before the selector, all loaded again with the result, its own
++    // local, at each yield, then a jump to the end), by the switch's index: {result slot, n, the n slots from the bottom}
++    public static Map<Integer, Set<Integer>> switchExpressionEnds(StructClass cl, StructMethod mt, FullInstructionSequence seq, Map<Integer, int[]> spills) {
++        Map<Integer, Set<Integer>> ends = new HashMap<>();
++        if (seq == null || seq.isEmpty()) {
++            return ends;
++        }
++
++        int count = seq.length();
++        DataPoint[] before = new DataPoint[count];
++        DataPoint[] pending = new DataPoint[count];
++        Deque<Integer> work = new ArrayDeque<>();
++        pending[0] = DataPoint.getInitialDataPoint(cl, mt);
++        work.push(Integer.valueOf(0));
++        for (ExceptionHandler handler : seq.exceptionTable().getHandlers()) {
++            int at = handler.handler();
++            if (at >= 0 && at < count && pending[at] == null) {
++                DataPoint caught = new DataPoint();
++                caught.getStack().push(new VarType(CodeType.OBJECT, 0, "java/lang/Throwable"));
++                pending[at] = caught;
++                work.push(Integer.valueOf(at));
++            }
++        }
++
++        try {
++            while (!work.isEmpty()) {
++                int i = work.pop();
++                DataPoint data = pending[i];
++                pending[i] = null;
++                while (data != null && i < count && before[i] == null) {
++                    before[i] = data.copy();
++                    Instruction instr = seq.getInstr(i);
++                    InstructionImpact.stepTypes(data, instr, cl.getPool());
++                    if (instr instanceof JumpInstruction jump) {
++                        seedAt(pending, before, work, count, jump.destination, data);
++                    } else if (instr instanceof SwitchInstruction branch) {
++                        seedAt(pending, before, work, count, branch.getDefaultDestination(), data);
++                        for (int at : branch.getDestinations()) {
++                            seedAt(pending, before, work, count, at, data);
++                        }
++                    }
++
++                    if (!instr.canFallThrough()) {
++                        break;
++                    }
++
++                    i++;
++                }
++            }
++
++            for (int s = 0; s < count; s++) {
++                if (seq.getInstr(s) instanceof SwitchInstruction spilled && before[s] != null && before[s].getStack().size() == 1) {
++                    int[] spill = spill(seq, before, s, spilled);
++                    if (spill != null) {
++                        spills.put(Integer.valueOf(s), spill);
++                        ends.put(Integer.valueOf(s), Set.of(Integer.valueOf(spill[spill.length - 1])));
++                    }
++
++                    continue;
++                }
++
++                if (!(seq.getInstr(s) instanceof SwitchInstruction branch) || before[s] == null || before[s].getStack().size() < 2) {
++                    continue;
++                }
++
++                int outer = before[s].getStack().size() - 1;
++                Set<Integer> found = new HashSet<>();
++                Set<Integer> seen = new HashSet<>();
++                Deque<Integer> walk = new ArrayDeque<>();
++                walk.push(Integer.valueOf(branch.getDefaultDestination()));
++                for (int at : branch.getDestinations()) {
++                    walk.push(Integer.valueOf(at));
++                }
++
++                while (!walk.isEmpty()) {
++                    int j = walk.pop();
++                    if (j < 0 || j >= count || before[j] == null || !seen.add(Integer.valueOf(j))) {
++                        continue;
++                    }
++
++                    Instruction instr = seq.getInstr(j);
++                    if (keeps(before[j], instr, cl) < outer) {
++                        found.add(Integer.valueOf(j));
++                        continue;
++                    }
++
++                    if (instr instanceof JumpInstruction jump) {
++                        walk.push(Integer.valueOf(jump.destination));
++                    } else if (instr instanceof SwitchInstruction inner) {
++                        walk.push(Integer.valueOf(inner.getDefaultDestination()));
++                        for (int at : inner.getDestinations()) {
++                            walk.push(Integer.valueOf(at));
++                        }
++                    }
++
++                    if (instr.canFallThrough()) {
++                        walk.push(Integer.valueOf(j + 1));
++                    }
++                }
++
++                if (!found.isEmpty()) {
++                    ends.put(Integer.valueOf(s), found);
++                }
++            }
++        } catch (RuntimeException e) {
++            return new HashMap<>();
++        }
++
++        return ends;
++    }
++
++    private static boolean isLoad(Instruction instr) {
++        return instr.opcode >= 21 && instr.opcode <= 25 && instr.operandsCount() > 0;
++    }
++
++    private static boolean isStore(Instruction instr) {
++        return instr.opcode >= 54 && instr.opcode <= 58 && instr.operandsCount() > 0;
++    }
++
++    // a spilled switch's {result slot, n, the n slots from the bottom, the end's index}, or null
++    private static int[] spill(FullInstructionSequence seq, DataPoint[] before, int s, SwitchInstruction branch) {
++        int q = s - 1;
++        while (q >= 0 && before[q] != null && !before[q].getStack().isEmpty()) {
++            if (seq.getInstr(q) instanceof JumpInstruction || seq.getInstr(q) instanceof SwitchInstruction) {
++                return null;
++            }
++
++            q--;
++        }
++
++        if (q < 0 || before[q] == null) {
++            return null;
++        }
++
++        // the stores before the selector, the operand at the stack's bottom stored last
++        java.util.List<Integer> run = new java.util.ArrayList<>();
++        int depth = 0;
++        for (int i = q - 1; i >= 0 && before[i] != null && isStore(seq.getInstr(i)) && before[i].getStack().size() > depth && before[i + 1].getStack().size() == depth; i--) {
++            run.add(Integer.valueOf(seq.getInstr(i).operand(0)));
++            depth = before[i].getStack().size();
++        }
++
++        if (run.isEmpty()) {
++            return null;
++        }
++
++        int count = seq.length();
++        Set<Integer> seen = new HashSet<>();
++        Deque<Integer> walk = new ArrayDeque<>();
++        walk.push(Integer.valueOf(branch.getDefaultDestination()));
++        for (int at : branch.getDestinations()) {
++            walk.push(Integer.valueOf(at));
++        }
++
++        int end = -1;
++        int result = -1;
++        int n = -1;
++        while (!walk.isEmpty()) {
++            int j = walk.pop();
++            if (j < 0 || j >= count || before[j] == null || !seen.add(Integer.valueOf(j))) {
++                continue;
++            }
++
++            Instruction instr = seq.getInstr(j);
++            if (isLoad(instr) && instr.operand(0) == run.get(0) && before[j].getStack().isEmpty()) {
++                int k = 0;
++                while (k < run.size() && j + k < count && isLoad(seq.getInstr(j + k)) && seq.getInstr(j + k).operand(0) == run.get(k)) {
++                    k++;
++                }
++
++                if (k == 0 || j + k >= count || !isLoad(seq.getInstr(j + k))) {
++                    return null;
++                }
++
++                int value = seq.getInstr(j + k).operand(0);
++                Instruction after = j + k + 1 < count ? seq.getInstr(j + k + 1) : null;
++                int target = after != null && after.opcode == 167 && after instanceof JumpInstruction jump ? jump.destination : j + k + 1;
++                if (n >= 0 && (n != k || result != value || end != target)) {
++                    return null;
++                }
++
++                n = k;
++                result = value;
++                end = target;
++                continue;
++            }
++
++            if (instr instanceof JumpInstruction jump) {
++                walk.push(Integer.valueOf(jump.destination));
++            } else if (instr instanceof SwitchInstruction inner) {
++                walk.push(Integer.valueOf(inner.getDefaultDestination()));
++                for (int at : inner.getDestinations()) {
++                    walk.push(Integer.valueOf(at));
++                }
++            }
++
++            if (instr.canFallThrough()) {
++                walk.push(Integer.valueOf(j + 1));
++            }
++        }
++
++        if (n <= 0 || end < 0 || end >= count || before[end] == null || before[end].getStack().size() < n + 1) {
++            return null;
++        }
++
++        int[] spill = new int[n + 3];
++        spill[0] = result;
++        spill[1] = n;
++        for (int k = 0; k < n; k++) {
++            spill[2 + k] = run.get(k);
++        }
++
++        spill[n + 2] = end;
++        return spill;
++    }
++
++    // how many of the stack's entries, from the bottom, an instruction leaves untouched
++    private static int keeps(DataPoint at, Instruction instr, StructClass cl) {
++        DataPoint probe = at.copy();
++        ListStack<VarType> stack = new ListStack<>();
++        for (VarType type : probe.getStack()) {
++            stack.add(new VarType(type.type, type.arrayDim, type.value));
++        }
++
++        probe.setStack(stack);
++        ListStack<VarType> old = new ListStack<>(stack);
++        InstructionImpact.stepTypes(probe, instr, cl.getPool());
++        ListStack<VarType> now = probe.getStack();
++        int k = 0;
++        while (k < old.size() && k < now.size() && now.get(k) == old.get(k)) {
++            k++;
++        }
++
++        return k;
++    }
++
++    private static void seedAt(DataPoint[] pending, DataPoint[] before, Deque<Integer> work, int count, int at, DataPoint data) {
++        if (at >= 0 && at < count && before[at] == null && pending[at] == null) {
++            pending[at] = data.copy();
++            work.push(Integer.valueOf(at));
++        }
++    }
++
+     private static void seed(DataPoint[] pending, boolean[] seen, Deque<Integer> work, int count, int at, DataPoint data) {
+         if (at >= 0 && at < count && !seen[at] && pending[at] == null) {
+             pending[at] = data.copy();
+--- a/decompiler/main/rels/MethodProcessor.java
++++ b/decompiler/main/rels/MethodProcessor.java
+@@ -4,7 +4,9 @@ import decompiler.api.java.JavaPassLocation;
+ import decompiler.api.plugin.LanguageSpec;
+ import decompiler.api.plugin.pass.PassContext;
+ import decompiler.code.FullInstructionSequence;
++import decompiler.code.SwitchInstruction;
+ import decompiler.code.cfg.ControlFlowGraph;
++import decompiler.code.interpreter.StackDepths;
+ import decompiler.main.DecompilerContext;
+ import decompiler.main.decompiler.CancelationManager;
+ import decompiler.main.extern.IAlliinLogger;
+@@ -96,6 +98,16 @@ public class MethodProcessor implements Runnable {
+         }
+     }
+ 
++    private static boolean hasSwitch(FullInstructionSequence seq) {
++        for (int i = 0; i < seq.length(); i++) {
++            if (seq.getInstr(i) instanceof SwitchInstruction) {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
+     public static RootStatement codeToJava(StructClass cl, StructMethod mt, MethodDescriptor md, VarProcessor varProc, LanguageSpec spec) throws IOException {
+         CancelationManager.checkCanceled();
+         debugCurrentlyDecompiling.set(null);
+@@ -107,7 +119,25 @@ public class MethodProcessor implements Runnable {
+         FullInstructionSequence seq = mt.getInstructionSequence();
+         DecompilerContext.setProperty(DecompilerContext.CURRENT_METHOD_SEQUENCE, seq);
+         DecompilerContext.setProperty(DecompilerContext.CURRENT_VAR_PROCESSOR, varProc);
+-        ControlFlowGraph graph = new ControlFlowGraph(seq);
++        java.util.Map<Integer, int[]> spills = new java.util.HashMap<>();
++        java.util.Map<Integer, java.util.Set<Integer>> switchEndMap = hasSwitch(seq) ? StackDepths.switchExpressionEnds(cl, mt, seq, spills) : java.util.Map.of();
++        java.util.Map<Integer, int[]> spillOffsets = new java.util.HashMap<>();
++        for (java.util.Map.Entry<Integer, int[]> entry : spills.entrySet()) {
++            spillOffsets.put(Integer.valueOf(seq.getInstr(entry.getKey().intValue()).startOffset), entry.getValue());
++        }
++
++        SwitchExpressionHelper.SPILLS.set(spillOffsets);
++        java.util.Set<Integer> switchEnds = new java.util.HashSet<>();
++        java.util.Map<Integer, Integer> endOffsets = new java.util.HashMap<>();
++        for (java.util.Map.Entry<Integer, java.util.Set<Integer>> entry : switchEndMap.entrySet()) {
++            switchEnds.addAll(entry.getValue());
++            if (entry.getValue().size() == 1) {
++                endOffsets.put(Integer.valueOf(seq.getInstr(entry.getKey().intValue()).startOffset), Integer.valueOf(seq.getInstr(entry.getValue().iterator().next().intValue()).startOffset));
++            }
++        }
++
++        SwitchExpressionHelper.SWITCH_ENDS.set(endOffsets);
++        ControlFlowGraph graph = new ControlFlowGraph(seq, switchEnds);
+         debugCurrentCFG.set(graph);
+         DotExporter.toDotFile(graph, mt, "cfgConstructed", true);
+         DecompilerContext.getCounterContainer().setCounter(2, mt.getLocalVariables());
+@@ -145,7 +175,12 @@ public class MethodProcessor implements Runnable {
+         }
+ 
+         ExceptionDeobfuscator.insertEmptyExceptionHandlerBlocks(graph);
+-        DeadCodeHelper.mergeBasicBlocks(graph);
++        java.util.Set<Integer> keepStarts = new java.util.HashSet<>();
++        for (Integer end : switchEnds) {
++            keepStarts.add(Integer.valueOf(seq.getInstr(end.intValue()).startOffset));
++        }
++
++        DeadCodeHelper.mergeBasicBlocks(graph, hasSwitch(seq) && !seq.exceptionTable().getHandlers().isEmpty() ? StackDepths.of(cl, mt, seq, false) : null, keepStarts);
+         if (ExceptionDeobfuscator.hasObfuscatedExceptions(graph)) {
+             DotExporter.toDotFile(graph, mt, "cfgExceptionsPre", true);
+             if (!ExceptionDeobfuscator.handleMultipleEntryExceptionRanges(graph)) {
+@@ -446,6 +481,9 @@ public class MethodProcessor implements Runnable {
+                 root = pctx.getRoot();
+                 debugCurrentlyDecompiling.set(root);
+                 if (IfHelper.flattenScopedElse(root)) {
++                    // the flattened branches beside the statements before them, where the scopes look for a slot's reuse
++                    // (Arbace's patch 0043, the decompiler route's t06414)
++                    SequenceHelper.condenseSequences(root);
+                     decompileRecord.add("FlattenScopedElse", root);
+                 }
+ 
+--- a/decompiler/modules/code/DeadCodeHelper.java
++++ b/decompiler/modules/code/DeadCodeHelper.java
+@@ -15,6 +15,7 @@ import java.util.Deque;
+ import java.util.HashSet;
+ import java.util.LinkedList;
+ import java.util.List;
++import java.util.Map;
+ import java.util.Set;
+ 
+ public final class DeadCodeHelper {
+@@ -520,6 +521,36 @@ public final class DeadCodeHelper {
+     }
+ 
+     public static void mergeBasicBlocks(ControlFlowGraph graph) {
++        mergeBasicBlocks(graph, null, Set.of());
++    }
++
++    // a block a jump leaves with values on the stack kept apart from its one successor (Arbace's patch 0030, the decompiler
++    // route's t06413: a switch expression of one case whose yield leaves a try or a synchronized block, int i = 2 + switch (n)
++    // { default -> { synchronized (o) { yield 1; } } }: the yield's goto past the handler carries 2 and the result, merged,
++    // the code after the switch read as the case's)
++    private static boolean jumpsWithStack(Map<Integer, Integer> depths, BasicBlock block, BasicBlock next) {
++        FullInstructionSequence seq = DecompilerContext.getContextProperty(DecompilerContext.CURRENT_METHOD_SEQUENCE);
++        if (depths == null || seq == null || next.getInstrOldOffsets().isEmpty() || block.getInstrOldOffsets().isEmpty()) {
++            return false;
++        }
++
++        int start = next.getInstrOldOffsets().get(0);
++        Integer depth = depths.get(Integer.valueOf(start));
++        if (depth == null || depth == 0) {
++            return false;
++        }
++
++        for (int i = 0; i < seq.length(); i++) {
++            Instruction instr = seq.getInstr(i);
++            if (instr.startOffset + instr.length == start) {
++                return !block.getInstrOldOffsets().contains(Integer.valueOf(instr.startOffset));
++            }
++        }
++
++        return false;
++    }
++
++    public static void mergeBasicBlocks(ControlFlowGraph graph, Map<Integer, Integer> depths, Set<Integer> keepStarts) {
+         boolean merged;
+         int originBlocksCount;
+         do {
+@@ -540,7 +571,7 @@ public final class DeadCodeHelper {
+                             }
+                         }
+ 
+-                        if (sameRanges && !crossesBackEdge(block, next)) {
++                        if (sameRanges && !crossesBackEdge(block, next) && !jumpsWithStack(depths, block, next) && (next.getInstrOldOffsets().isEmpty() || !keepStarts.contains(next.getInstrOldOffsets().get(0)))) {
+                             seq.addSequence(next.getSeq());
+                             block.getInstrOldOffsets().addAll(next.getInstrOldOffsets());
+                             next.getSeq().clear();
+--- a/decompiler/modules/decompiler/IfHelper.java
++++ b/decompiler/modules/decompiler/IfHelper.java
+@@ -3089,7 +3089,7 @@ public final class IfHelper {
+         for (StructLocalVariableTableAttribute.LocalVariable dead : vars) {
+             if (dead.getStart() < condition && dead.getEnd() <= range.start) {
+                 for (StructLocalVariableTableAttribute.LocalVariable reuse : vars) {
+-                    if (reuse.getVersion().var == dead.getVersion().var && !reuse.getName().equals(dead.getName()) && reuse.getStart() >= dead.getEnd() && reuse.getStart() >= range.start && reuse.getStart() <= range.end) {
++                    if (reuse.getVersion().var == dead.getVersion().var && reuse != dead && reuse.getStart() >= dead.getEnd() && reuse.getStart() >= range.start && reuse.getStart() <= range.end) {
+                         return true;
+                     }
+                 }
+--- a/decompiler/modules/decompiler/SwitchExpressionHelper.java
++++ b/decompiler/modules/decompiler/SwitchExpressionHelper.java
+@@ -7,6 +7,7 @@ import decompiler.main.DecompilerContext;
+ import decompiler.modules.decompiler.exps.ArrayExprent;
+ import decompiler.modules.decompiler.exps.AssignmentExprent;
+ import decompiler.modules.decompiler.exps.ExitExprent;
++import decompiler.modules.decompiler.exps.FunctionExprent;
+ import decompiler.modules.decompiler.exps.Exprent;
+ import decompiler.modules.decompiler.exps.InvocationExprent;
+ import decompiler.modules.decompiler.exps.SwitchExprent;
+@@ -20,6 +21,7 @@ import decompiler.modules.decompiler.stats.RootStatement;
+ import decompiler.modules.decompiler.stats.SequenceStatement;
+ import decompiler.modules.decompiler.stats.Statement;
+ import decompiler.modules.decompiler.stats.SwitchStatement;
++import decompiler.modules.decompiler.stats.SynchronizedStatement;
+ import decompiler.modules.decompiler.vars.VarVersionPair;
+ import decompiler.util.Pair;
+ import java.util.ArrayList;
+@@ -35,6 +37,399 @@ import java.util.Map.Entry;
+ import java.util.stream.Collectors;
+ 
+ public final class SwitchExpressionHelper {
++    // a switch expression whose cases fall into the code after it: the block where the switch's value and what was pushed
++    // before it stand on the stack (javac's join, a switch expression of one case, its yield leaving a synchronized block or
++    // a try) read as the end of the case it follows. Split off with the code after it, the switch then exits into it, as one
++    // of several cases' yields do (Arbace's patch 0043, the decompiler route's t06413 and t06414: int i1 = 2 + switch (n) {
++    // default -> { synchronized (o) { yield 1; } } }, the code after it printed inside the default)
++    // the switch instructions entered with operands on the stack, by offset, each with the offset of its one end
++    // (StackDepths.switchExpressionEnds), set by MethodProcessor for the method being decompiled (Arbace's patch 0043)
++    public static final ThreadLocal<Map<Integer, Integer>> SWITCH_ENDS = ThreadLocal.withInitial(HashMap::new);
++
++    // the spilled switch expressions (StackDepths.switchExpressionEnds' spills), by the switch's offset: {result slot, n, the n
++    // slots from the bottom, the end's index}
++    public static final ThreadLocal<Map<Integer, int[]>> SPILLS = ThreadLocal.withInitial(HashMap::new);
++
++    // a switch expression entered with operands on the stack whose cases fall into the code after it with no jump (javac's
++    // one case: int dummy = 1 + switch (i) { default -> { i++; yield 1; } }), its value left in the case on no variable
++    // of its own, so the stack's simplification read the code after the switch as the case's (i++; int dummy = 1 + 1;
++    // inside the default): the exprent that takes the operands pushed before the switch split at the end the stack
++    // gives, the case's part of it yielded, the rest after the switch (Arbace's patch 0043, the decompiler route's t06414)
++    private static boolean splitInlinedYield(SwitchStatement sw) {
++        if (sw.isPhantom() || sw.getCaseStatements().size() != 1 || !(sw.getFirst() instanceof BasicBlockStatement head) || head.getBlock() == null || head.getBlock().getInstrOldOffsets().isEmpty()) {
++            return false;
++        }
++
++        List<Integer> headOffsets = head.getBlock().getInstrOldOffsets();
++        int start = headOffsets.get(headOffsets.size() - 1);
++        // the stack's evidence: a statement's switch is entered with no operand under its selector, and javac loads no spill
++        Integer end = SWITCH_ENDS.get().get(Integer.valueOf(start));
++        if (end == null) {
++            return false;
++        }
++
++        int[] spill = SPILLS.get().get(Integer.valueOf(start));
++        Statement caseStat = sw.getCaseStatements().get(0);
++        List<Statement> items = caseStat instanceof SequenceStatement ? new ArrayList<>(caseStat.getStats()) : List.of(caseStat);
++        int k = -1;
++        BasicBlockStatement block = null;
++        int idx = -1;
++        for (int x = 0; x < items.size() && k < 0; x++) {
++            BasicBlockStatement first = items.get(x).getBasichead();
++            if (first != null && first.getExprents() != null) {
++                for (int i = 0; i < first.getExprents().size(); i++) {
++                    BitSet range = new BitSet();
++                    first.getExprents().get(i).getBytecodeRange(range);
++                    if (range.get(end)) {
++                        k = x;
++                        block = first;
++                        idx = i;
++                        break;
++                    }
++                }
++            }
++
++            if (k < 0) {
++                BitSet own = new BitSet();
++                collectBlockOffsets(items.get(x), own);
++                if (own.isEmpty() || own.nextSetBit(0) < start || own.length() - 1 >= end) {
++                    return false;
++                }
++            }
++        }
++
++        if (k < 0) {
++            return false;
++        }
++
++        List<Exprent> exprents = block.getExprents();
++        for (int i = 0; i < idx; i++) {
++            BitSet range = new BitSet();
++            exprents.get(i).getBytecodeRange(range);
++            if (range.isEmpty() || range.nextSetBit(0) < start || range.length() - 1 >= end) {
++                return false;
++            }
++        }
++
++        Exprent spanning = exprents.get(idx);
++        List<Exprent> found = new ArrayList<>();
++        if (!caseValue(spanning, start, end, found)) {
++            return false;
++        }
++
++        // a spilled switch's operands loaded again at the yield are the operands themselves: their stores before the selector
++        List<Exprent> reloads = new ArrayList<>();
++        Exprent value = null;
++        for (Exprent part : found) {
++            if (spill != null && part instanceof VarExprent var && spilledSlot(spill, loadedSlot(var))) {
++                reloads.add(part);
++            } else if (value == null) {
++                value = part;
++            } else {
++                return false;
++            }
++        }
++
++        if (value == null || value == spanning || spill != null && reloads.size() != spill[1]) {
++            return false;
++        }
++
++        Map<Exprent, AssignmentExprent> stores = new java.util.IdentityHashMap<>();
++        for (Exprent reload : reloads) {
++            AssignmentExprent store = null;
++            for (Exprent e : head.getExprents()) {
++                if (e instanceof AssignmentExprent assign && assign.getLeft() instanceof VarExprent left && left.getIndex() == ((VarExprent)reload).getIndex()) {
++                    store = assign;
++                }
++            }
++
++            if (store == null || stores.containsValue(store) || parentOf(spanning, reload) == null) {
++                return false;
++            }
++
++            stores.put(reload, store);
++        }
++
++        Exprent parent = parentOf(spanning, value);
++        if (parent == null) {
++            return false;
++        }
++
++        for (Exprent reload : reloads) {
++            AssignmentExprent store = stores.get(reload);
++            parentOf(spanning, reload).replaceExprent(reload, store.getRight());
++            head.getExprents().remove(store);
++        }
++
++        if (!reloads.isEmpty()) {
++            foldSelectorTemp(sw, head);
++        }
++
++        BasicBlockStatement open = BasicBlockStatement.create();
++        open.getExprents().addAll(exprents.subList(0, idx));
++        exprents.subList(0, idx).clear();
++        open.getExprents().add(new YieldExprent(value, value.getExprType()));
++        parent.replaceExprent(value, new SwitchExprent(sw, value.getExprType(), false, false));
++
++        List<Statement> tail = new ArrayList<>(items.subList(k, items.size()));
++        Statement caseBody;
++        if (k == 0) {
++            for (StatEdge edge : new ArrayList<>(caseStat.getAllPredecessorEdges())) {
++                edge.changeDestination(open);
++            }
++
++            sw.getStats().removeWithKey(Integer.valueOf(caseStat.id));
++            sw.getStats().addWithKey(open, Integer.valueOf(open.id));
++            sw.getCaseStatements().set(0, open);
++            open.setParent(sw);
++            caseBody = open;
++        } else {
++            Statement first = tail.get(0);
++            for (StatEdge edge : new ArrayList<>(first.getAllPredecessorEdges())) {
++                if (tail.stream().noneMatch(st -> st.containsStatement(edge.getSource()))) {
++                    edge.changeDestination(open);
++                }
++            }
++
++            for (Statement st : tail) {
++                caseStat.getStats().removeWithKey(Integer.valueOf(st.id));
++            }
++
++            caseStat.getStats().addWithKey(open, Integer.valueOf(open.id));
++            open.setParent(caseStat);
++            caseBody = caseStat;
++        }
++
++        // the code after the switch beside it in its sequence (where VarDefinitionHelper's scopes look for a slot's reuse), else
++        // the two in a sequence of their own
++        Statement switchParent = sw.getParent();
++        Statement holder;
++        if (switchParent instanceof SequenceStatement parentSeq) {
++            int at = parentSeq.getStats().getIndexByKey(Integer.valueOf(sw.id));
++            for (int x = 0; x < tail.size(); x++) {
++                parentSeq.getStats().addWithKeyAndIndex(at + 1 + x, tail.get(x), Integer.valueOf(tail.get(x).id));
++                tail.get(x).setParent(parentSeq);
++            }
++
++            holder = parentSeq;
++        } else {
++            List<Statement> all = new ArrayList<>();
++            all.add(sw);
++            all.addAll(tail);
++            holder = new SequenceStatement(all);
++            holder.setParent(switchParent);
++            sw.replaceWith(holder);
++            holder.setAllParent();
++        }
++
++        sw.setAllParent();
++        for (StatEdge edge : new ArrayList<>(sw.getAllSuccessorEdges())) {
++            sw.removeSuccessor(edge);
++        }
++
++        // the yield's exit kept where it is: the code after the switch is not the case's (InlineSingleBlockHelper)
++        StatEdge exit = new StatEdge(4, open, tail.get(0), sw);
++        exit.canInline = false;
++        open.addSuccessor(exit);
++        sw.addSuccessor(new StatEdge(1, sw, tail.get(0), holder));
++        for (Statement st : tail) {
++            closeOn(st, sw, holder);
++            if (caseStat != st) {
++                closeOn(st, caseStat, holder);
++            }
++        }
++
++        sw.setPhantom(true);
++        if (spill != null) {
++            foldYieldTemp(caseBody, open);
++        }
++
++        return true;
++    }
++
++    // the slot the instruction behind a variable's read loads, or -1
++    private static int loadedSlot(VarExprent var) {
++        FullInstructionSequence seq = DecompilerContext.getContextProperty(DecompilerContext.CURRENT_METHOD_SEQUENCE);
++        if (seq == null || var.bytecode == null) {
++            return -1;
++        }
++
++        int slot = -1;
++        for (int at = var.bytecode.nextSetBit(0); at >= 0; at = var.bytecode.nextSetBit(at + 1)) {
++            Integer index = seq.offsetToIndex().get(Integer.valueOf(at));
++            if (index != null) {
++                Instruction instr = seq.getInstr(index.intValue());
++                if (instr.opcode >= 21 && instr.opcode <= 25 && instr.operandsCount() > 0) {
++                    if (slot >= 0 && slot != instr.operand(0)) {
++                        return -1;
++                    }
++
++                    slot = instr.operand(0);
++                }
++            }
++        }
++
++        return slot;
++    }
++
++    // a pattern switch's selector temp (javac's selector2$temp, no name of its own), stored before the spill's stores, so left
++    // when SwitchPatternMatchProcessor looked for it as the head's last: the switch on its value again
++    private static void foldSelectorTemp(SwitchStatement sw, BasicBlockStatement head) {
++        List<Exprent> exprents = head.getExprents();
++        if (exprents.isEmpty() || !(exprents.get(exprents.size() - 1) instanceof AssignmentExprent assign) || !(assign.getLeft() instanceof VarExprent temp) || temp.getLVT() != null || temp.isStack()) {
++            return;
++        }
++
++        if (!(sw.getHeadexprent() instanceof SwitchHeadExprent switchHead) || !(switchHead.getValue() instanceof VarExprent selector) || !selector.equalsVersions(temp)) {
++            return;
++        }
++
++        // as SwitchPatternMatchProcessor folds it: the case labels' instanceof operands are the selector, no other reference
++        List<VarExprent> exempt = new ArrayList<>();
++        exempt.add(temp);
++        exempt.add(selector);
++        List<FunctionExprent> tests = new ArrayList<>();
++        for (List<Exprent> values : sw.getCaseValues()) {
++            for (Exprent value : values) {
++                if (value instanceof FunctionExprent func && func.getFuncType() == FunctionExprent.FunctionType.INSTANCEOF && func.getLstOperands().get(0) instanceof VarExprent checked && checked.equalsVersions(temp)) {
++                    exempt.add(checked);
++                    tests.add(func);
++                }
++            }
++        }
++
++        if (temp.isVarReferenced(sw.getTopParent(), exempt.toArray(new VarExprent[0]))) {
++            return;
++        }
++
++        exprents.remove(exprents.size() - 1);
++        for (FunctionExprent func : tests) {
++            func.getLstOperands().set(0, assign.getRight());
++        }
++
++        switchHead.setValue(assign.getRight());
++    }
++
++    private static boolean spilledSlot(int[] spill, int slot) {
++        for (int k = 0; k < spill[1]; k++) {
++            if (spill[2 + k] == slot) {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    // javac's result local of a spilled switch, stored at each yield and loaded again with the operands: yield r where
++    // r = x just before, or where r = x ends the synchronized statement before it (yield x inside it, the yield javac
++    // compiled: Gen stores the result, runs the finalizer, then loads it)
++    private static void foldYieldTemp(Statement caseBody, BasicBlockStatement open) {
++        List<Exprent> exprents = open.getExprents();
++        if (!(exprents.get(exprents.size() - 1) instanceof YieldExprent yield) || !(yield.getContent() instanceof VarExprent temp) || temp.getLVT() != null) {
++            return;
++        }
++
++        if (exprents.size() >= 2) {
++            if (exprents.get(exprents.size() - 2) instanceof AssignmentExprent assign && assign.getLeft() instanceof VarExprent left && left.equalsVersions(temp)) {
++                exprents.remove(exprents.size() - 2);
++                exprents.set(exprents.size() - 1, new YieldExprent(assign.getRight(), yield.getRetType()));
++            }
++
++            return;
++        }
++
++        if (!(caseBody instanceof SequenceStatement seq) || seq.getStats().size() < 2 || seq.getStats().getLast() != open || !(seq.getStats().get(seq.getStats().size() - 2) instanceof SynchronizedStatement sync)) {
++            return;
++        }
++
++        Statement last = sync.getBody();
++        while (last instanceof SequenceStatement && !last.getStats().isEmpty()) {
++            last = last.getStats().getLast();
++        }
++
++        if (!(last instanceof BasicBlockStatement inner) || inner.getExprents() == null || inner.getExprents().isEmpty() || !(inner.getExprents().get(inner.getExprents().size() - 1) instanceof AssignmentExprent assign) || !(assign.getLeft() instanceof VarExprent left) || !left.equalsVersions(temp)) {
++            return;
++        }
++
++        List<StatEdge> exits = open.getAllSuccessorEdges();
++        if (exits.size() != 1) {
++            return;
++        }
++
++        StatEdge exit = exits.get(0);
++        inner.getExprents().set(inner.getExprents().size() - 1, new YieldExprent(assign.getRight(), yield.getRetType()));
++        for (StatEdge edge : new ArrayList<>(inner.getAllSuccessorEdges())) {
++            inner.removeSuccessor(edge);
++        }
++
++        for (StatEdge edge : new ArrayList<>(open.getAllPredecessorEdges())) {
++            edge.getSource().removeSuccessor(edge);
++        }
++
++        open.removeSuccessor(exit);
++        StatEdge moved = new StatEdge(exit.getType(), inner, exit.getDestination(), exit.closure);
++        moved.canInline = false;
++        inner.addSuccessor(moved);
++        seq.getStats().removeWithKey(Integer.valueOf(open.id));
++    }
++
++    // the parts of an exprent the case computed: its subexprents whose bytecode lies in [start, end), the rest before the
++    // switch or at and after its end
++    private static boolean caseValue(Exprent node, int start, int end, List<Exprent> found) {
++        BitSet range = new BitSet();
++        node.getBytecodeRange(range);
++        if (range.isEmpty()) {
++            return true;
++        }
++
++        if (range.nextSetBit(0) >= start && range.length() - 1 < end) {
++            found.add(node);
++            return true;
++        }
++
++        if (node.bytecode != null) {
++            int at = node.bytecode.nextSetBit(start);
++            if (at >= 0 && at < end) {
++                return false;
++            }
++        }
++
++        for (Exprent child : node.getAllExprents()) {
++            if (!caseValue(child, start, end, found)) {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    private static Exprent parentOf(Exprent node, Exprent child) {
++        for (Exprent e : node.getAllExprents()) {
++            if (e == child) {
++                return node;
++            }
++
++            Exprent found = parentOf(e, child);
++            if (found != null) {
++                return found;
++            }
++        }
++
++        return null;
++    }
++
++    private static void closeOn(Statement stat, Statement from, Statement to) {
++        for (Statement child : stat.getStats()) {
++            closeOn(child, from, to);
++        }
++
++        for (StatEdge edge : stat.getAllSuccessorEdges()) {
++            if (edge.closure == from) {
++                edge.changeClosure(to);
++            }
++        }
++    }
++
+     public static boolean processSwitchExpressions(Statement root) {
+         boolean ret = processSwitchExpressionsRec(root);
+         if (ret) {
+@@ -52,7 +447,7 @@ public final class SwitchExpressionHelper {
+         }
+ 
+         if (stat instanceof SwitchStatement) {
+-            ret |= splitStackJoin((SwitchStatement)stat) || processStatement((SwitchStatement)stat) || processReturnedSwitch((SwitchStatement)stat);
++            ret |= splitStackJoin((SwitchStatement)stat) || processStatement((SwitchStatement)stat) || processReturnedSwitch((SwitchStatement)stat) || splitInlinedYield((SwitchStatement)stat);
+         }
+ 
+         ret |= hoistPhantomHead(stat);
+--- a/decompiler/modules/decompiler/exps/YieldExprent.java
++++ b/decompiler/modules/decompiler/exps/YieldExprent.java
+@@ -48,6 +48,10 @@ public class YieldExprent extends Exprent {
+         return buf;
+     }
+ 
++    public VarType getRetType() {
++        return this.retType;
++    }
++
+     public Exprent getContent() {
+         return this.content;
+     }

@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/PPandMMHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/PPandMMHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0029-boxed-field-update.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
@@ -7,8 +7,10 @@
         '(decompiler.modules.decompiler.exps AssignmentExprent
                                              ConstExprent
                                              Exprent
+                                             FieldExprent
                                              FunctionExprent
                                              FunctionExprent$FunctionType
+                                             InvocationExprent
                                              VarExprent)
         '(decompiler.modules.decompiler.flow DirectEdge
                                              DirectEdgeType
@@ -16,9 +18,12 @@
                                              DirectGraph$ExprentIterator
                                              DirectNode
                                              FlattenStatementsHelper)
-        '(decompiler.modules.decompiler.stats IfStatement RootStatement Statement)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              IfStatement
+                                              RootStatement
+                                              Statement)
         '(decompiler.modules.decompiler.vars VarProcessor VarVersionPair)
-        '(java.util Deque HashSet LinkedList List))
+        '(java.util BitSet Deque HashSet LinkedList List))
 
 (defclass ^:public PPandMMHelper
   (field ^:private ^boolean exprentReplaced)
@@ -29,6 +34,265 @@
 
   (constructor ^:public [this ^VarProcessor varProc]
     (set! (.-varProc this) varProc))
+
+  (field ^:private ^:static ^:final ^{:tag (List FunctionExprent$FunctionType)} COMPOUND
+    (List/of (new FunctionExprent$FunctionType/1
+                  [FunctionExprent$FunctionType/ADD
+                   FunctionExprent$FunctionType/SUB
+                   FunctionExprent$FunctionType/MUL
+                   FunctionExprent$FunctionType/DIV
+                   FunctionExprent$FunctionType/REM
+                   FunctionExprent$FunctionType/SHL
+                   FunctionExprent$FunctionType/SHR
+                   FunctionExprent$FunctionType/USHR
+                   FunctionExprent$FunctionType/AND
+                   FunctionExprent$FunctionType/OR
+                   FunctionExprent$FunctionType/XOR])))
+
+  (method ^:public ^:static rebuildBoxedFieldUpdates ^boolean [^Statement stat
+                                                               ^FullInstructionSequence seq]
+    (let [^:mutable res false]
+      (for-each [^Statement st (.getStats stat)]
+        (set! res (let [a-1 res b-2 (PPandMMHelper/rebuildBoxedFieldUpdates st seq)] (or a-1 b-2))))
+      (when (and (and (some? seq) (instance? BasicBlockStatement stat)) (some? (.getExprents stat)))
+        (let [^{:tag (List Exprent)} list (.getExprents stat)]
+          (loop [^int i 0]
+            (when (< i (.size list))
+              (set! res
+                    (let [a-3 res
+                          b-4 (PPandMMHelper/rebuildBoxedFieldUpdate list i seq)]
+                      (or a-3 b-4)))
+              (recur (unchecked-inc-int i))))))
+      res))
+
+  (method ^:private ^:static rebuildBoxedFieldUpdate ^boolean [^{:tag (List Exprent)} list ^int i
+                                                               ^FullInstructionSequence seq]
+    (if-instance [^AssignmentExprent hold (.get list i)]
+      (if (some? (.getCondType hold))
+          false
+          (if-instance [^VarExprent tmp (.getLeft hold)]
+            (if (>= (unchecked-add-int i 1) (.size list))
+                false
+                (let [^:mutable ^VarExprent old nil
+                      ^:mutable ^FieldExprent read nil
+                      ^:mutable at (unchecked-add-int i 1)]
+                  (when-instance [^AssignmentExprent keep (.get list at)]
+                    (when (nil? (.getCondType keep))
+                      (when-instance [^VarExprent kept (.getLeft keep)]
+                        (when (some? (PPandMMHelper/heldField
+                                       (PPandMMHelper/stripCasts (.getRight keep))
+                                       tmp))
+                          (when (< (unchecked-add-int at 1) (.size list))
+                            (set! old kept)
+                            (set! read
+                                  (PPandMMHelper/heldField
+                                    (PPandMMHelper/stripCasts (.getRight keep))
+                                    tmp))
+                            (set! at (unchecked-inc-int at)))))))
+                  (if-instance [^AssignmentExprent store (.get list at)]
+                    (if (some? (.getCondType store))
+                        false
+                        (if-instance [^FieldExprent target (.getLeft store)]
+                          (if (nil? (PPandMMHelper/heldField target tmp))
+                              false
+                              (if-instance [^InvocationExprent box (.getRight store)]
+                                (if (not (.isBoxingCall box))
+                                    false
+                                    (if-instance [^FunctionExprent op (PPandMMHelper/stripCasts
+                                                                        (cast
+                                                                          Exprent
+                                                                          (.get
+                                                                            (.getLstParameters box)
+                                                                            0)))]
+                                      (cond
+                                        (not (.contains COMPOUND (.getFuncType op))) false
+                                        (not (== (.size (.getLstOperands op)) 2)) false
+                                        :else
+                                          (let [^:mutable operand (cast
+                                                                    Exprent
+                                                                    (.get (.getLstOperands op) 0))]
+                                            (when-instance [^InvocationExprent unbox operand]
+                                              (when (.isUnboxingCall unbox)
+                                                (set! operand (.getInstance unbox))))
+                                            (let [current (PPandMMHelper/heldField
+                                                            (PPandMMHelper/stripCasts operand)
+                                                            tmp)]
+                                              (if (or
+                                                    (or
+                                                      (nil? current)
+                                                      (not (PPandMMHelper/sameField current target)))
+                                                    (and
+                                                      (some? read)
+                                                      (not (PPandMMHelper/sameField read target))))
+                                                  false
+                                                  (let [put (PPandMMHelper/putfieldIndex
+                                                              seq
+                                                              (.-bytecode store))]
+                                                    (if (or
+                                                          (< put 1)
+                                                          (>=
+                                                            (unchecked-add-int put 1)
+                                                            (.length seq)))
+                                                        false
+                                                        (let [value (cast
+                                                                      Exprent
+                                                                      (.get (.getLstOperands op) 1))
+                                                              one (if-instance [^ConstExprent c
+                                                                                  value]
+                                                                    (if (.hasValueOne c)
+                                                                        (or
+                                                                          (identical?
+                                                                            (.getFuncType op)
+                                                                            FunctionExprent$FunctionType/ADD)
+                                                                          (identical?
+                                                                            (.getFuncType op)
+                                                                            FunctionExprent$FunctionType/SUB))
+                                                                        false)
+                                                                    false)
+                                                              ^:mutable ^Exprent rebuilt nil
+                                                              field (cast
+                                                                      FieldExprent
+                                                                      (.copy target))]
+                                                          (.replaceExprent
+                                                            field
+                                                            (.getInstance field)
+                                                            (.getRight hold))
+                                                          (if (some? old)
+                                                              (let [load (unchecked-add-int put 1)]
+                                                                (when (or
+                                                                        (or
+                                                                          (or
+                                                                            (not one)
+                                                                            (>=
+                                                                              (unchecked-add-int
+                                                                                load
+                                                                                1)
+                                                                              (.length seq)))
+                                                                          (not
+                                                                            (PPandMMHelper/isLoad
+                                                                              (.-opcode
+                                                                                (.getInstr seq load)))))
+                                                                        (not
+                                                                          (==
+                                                                            (.-opcode
+                                                                              (.getInstr
+                                                                                seq
+                                                                                (unchecked-add-int
+                                                                                  load
+                                                                                  1)))
+                                                                            87)))
+                                                                  (return false))
+                                                                (set!
+                                                                  rebuilt
+                                                                  (FunctionExprent.
+                                                                    ^FunctionExprent$FunctionType (if (identical?
+                                                                                                        (.getFuncType
+                                                                                                          op)
+                                                                                                        FunctionExprent$FunctionType/ADD)
+                                                                                                      FunctionExprent$FunctionType/IPP
+                                                                                                      FunctionExprent$FunctionType/IMM)
+                                                                    field
+                                                                    nil)))
+                                                              (do
+                                                                (when (or
+                                                                        (not
+                                                                          (==
+                                                                            (.-opcode
+                                                                              (.getInstr
+                                                                                seq
+                                                                                (unchecked-subtract-int
+                                                                                  put
+                                                                                  1)))
+                                                                            90))
+                                                                        (not
+                                                                          (==
+                                                                            (.-opcode
+                                                                              (.getInstr
+                                                                                seq
+                                                                                (unchecked-add-int
+                                                                                  put
+                                                                                  1)))
+                                                                            87)))
+                                                                  (return false))
+                                                                (if one
+                                                                    (set!
+                                                                      rebuilt
+                                                                      (FunctionExprent.
+                                                                        ^FunctionExprent$FunctionType (if (identical?
+                                                                                                            (.getFuncType
+                                                                                                              op)
+                                                                                                            FunctionExprent$FunctionType/ADD)
+                                                                                                          FunctionExprent$FunctionType/PPI
+                                                                                                          FunctionExprent$FunctionType/MMI)
+                                                                        field
+                                                                        nil))
+                                                                    (set!
+                                                                      rebuilt
+                                                                      (AssignmentExprent.
+                                                                        field
+                                                                        value
+                                                                        (.getFuncType op)
+                                                                        nil)))))
+                                                          (when-instance [^FunctionExprent func
+                                                                            rebuilt]
+                                                            (.setImplicitType
+                                                              func
+                                                              (.getExprType target)))
+                                                          (loop [^int k i]
+                                                            (when (<= k at)
+                                                              (.addBytecodeOffsets
+                                                                rebuilt
+                                                                (.-bytecode
+                                                                  (cast Exprent (.get list k))))
+                                                              (recur (unchecked-inc-int k))))
+                                                          (loop [^int k at]
+                                                            (when (> k i)
+                                                              (.remove list k)
+                                                              (recur (unchecked-dec-int k))))
+                                                          (.set list i rebuilt)
+                                                          true)))))))
+                                      false))
+                                false))
+                          false))
+                    false)))
+            false))
+      false))
+
+  (method ^:private ^:static stripCasts ^Exprent [^:mutable ^Exprent exp]
+    (loop []
+      (when-instance [^FunctionExprent func exp]
+        (when (or (identical? (.getFuncType func) FunctionExprent$FunctionType/CAST)
+                  (some? (.-castType (.getFuncType func))))
+          (set! exp (cast Exprent (.get (.getLstOperands func) 0)))
+          (recur))))
+    exp)
+
+  (method ^:private ^:static heldField ^FieldExprent [^Exprent exp ^VarExprent tmp]
+    (when-instance [^FieldExprent field exp]
+      (when-not (.isStatic field)
+        (when-instance [^VarExprent holder (.getInstance field)]
+          (when (== (.getIndex holder) (.getIndex tmp))
+            (when (== (.getVersion holder) (.getVersion tmp)) field))))))
+
+  (method ^:private ^:static sameField ^boolean [^FieldExprent a ^FieldExprent b]
+    (and (and (.equals (.getName a) (.getName b)) (.equals (.getClassname a) (.getClassname b)))
+         (.equals (.getDescriptor a) (.getDescriptor b))))
+
+  (method ^:private ^:static isLoad ^boolean [^int opcode]
+    (or (== opcode 25) (and (>= opcode 42) (<= opcode 45))))
+
+  (method ^:private ^:static putfieldIndex ^int [^FullInstructionSequence seq ^BitSet offsets]
+    (let [^:mutable ^int found -1]
+      (if (nil? offsets)
+          found
+          (do
+            (loop [^int k 0]
+              (when (< k (.length seq))
+                (let [instr (.getInstr seq k)]
+                  (if (and (== (.-opcode instr) 181) (.get offsets (.-startOffset instr)))
+                      (do (set! found k) (recur (unchecked-inc-int k)))
+                      (recur (unchecked-inc-int k))))))
+            found))))
 
   (method ^:public findPPandMM ^boolean [this ^RootStatement root]
     (let [flatthelper (FlattenStatementsHelper.)]
@@ -42,7 +306,7 @@
               (when-not (.contains setVisited node)
                 (.add setVisited node)
                 (set! res
-                      (let [a-1 res b-2 (.processExprentList this (.-exprents node))] (or a-1 b-2)))
+                      (let [a-5 res b-6 (.processExprentList this (.-exprents node))] (or a-5 b-6)))
                 (for-each [^DirectEdge suc (.getSuccessors node DirectEdgeType/REGULAR)]
                   (.add stack (.getDestination suc))))))
           res))))
@@ -58,7 +322,7 @@
                 (.set lst i retexpr)
                 (set! result true)
                 (set! i (unchecked-dec-int i)))
-              (set! result (let [a-3 result b-4 (.-exprentReplaced this)] (or a-3 b-4)))))
+              (set! result (let [a-7 result b-8 (.-exprentReplaced this)] (or a-7 b-8)))))
           (set! i (unchecked-inc-int i))))
       result))
 
@@ -165,7 +429,7 @@
   (method ^:private ^:static inlinePPIandMMIIfRec ^boolean [^Statement stat]
     (let [^:mutable res false]
       (for-each [^Statement st (.getStats stat)]
-        (set! res (let [a-5 res b-6 (PPandMMHelper/inlinePPIandMMIIfRec st)] (or a-5 b-6))))
+        (set! res (let [a-9 res b-10 (PPandMMHelper/inlinePPIandMMIIfRec st)] (or a-9 b-10))))
       (when (and (some? (.getExprents stat)) (not (.isEmpty (.getExprents stat))))
         (let [destination (PPandMMHelper/findIfSuccessor stat)]
           (when (some? destination)

@@ -1,0 +1,73 @@
+alliin 6b82f937's decompiler, Arbace's patch 0017 (the decompiler route's t03508, t03892, the census of 2026-12-11's pattern N;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+Empty cases each with a break of their own (case 7: break; case 3: break; default: break;): javac writes a goto for each, so
+the switch's targets differ, but once the gotos are gone the graph holds the empty groups as one exit and the decompiler
+merged them into one group (case 7: case 3: break;) or dropped the last (default: break;), which compiles otherwise:
+- SwitchStatement.sortEdgesAndNodes groups the edges to the switch's exit by their raw targets too (rawTarget, the
+  switch instruction's destinations), one group a target;
+- LabelHelper's hasTrailingBreakJump takes an empty last-but-one group whose own target is a goto onto the next instruction
+  (javac keeps it when a later break of the switch was the one it dropped): the empty default after it is kept.
+
+--- a/decompiler/modules/decompiler/LabelHelper.java
++++ b/decompiler/modules/decompiler/LabelHelper.java
+@@ -578,7 +578,20 @@ public final class LabelHelper {
+             return false;
+         }
+ 
+-        StartEndPair range = swst.getCaseStatements().get(swst.getCaseStatements().size() - 2).getStartEndRange();
++        Statement before = swst.getCaseStatements().get(swst.getCaseStatements().size() - 2);
++        if (before.getExprents() != null && before.getExprents().isEmpty()) {
++            // an empty group's own break (Arbace's patch 0017, the decompiler route's t03508: case 3: break; default: break;):
++            // the goto the switch jumps to for it, onto the next instruction, which javac keeps only when a later break of the
++            // switch was the one it dropped
++            SwitchInstruction sw = switchInstruction(swst);
++            int target = sw == null ? -1 : caseDestination(sw, swst.getCaseValues().get(swst.getCaseStatements().size() - 2));
++            if (target >= 0 && target < seq.length() && seq.getInstr(target) instanceof JumpInstruction jump && jump.opcode == 167 && jump.destination == target + 1) {
++                swst.setTrailingGotoToNext(true);
++                return true;
++            }
++        }
++
++        StartEndPair range = before.getStartEndRange();
+         if (range.end < 0) {
+             return false;
+         }
+--- a/decompiler/modules/decompiler/stats/SwitchStatement.java
++++ b/decompiler/modules/decompiler/stats/SwitchStatement.java
+@@ -1155,6 +1155,10 @@ public class SwitchStatement extends Statement {
+             }
+ 
+             List<StatEdge> lstExitEdges = this.first.getSuccessorEdges(12);
++            // the switch instruction's own targets (Arbace's patch 0017, the decompiler route's t03892, t03508): cases that leave
++            // the switch each by a break of their own (case 98: break; case 110: break;) jump to gotos of their own, which the
++            // graph no longer holds; their exits are one group only when their targets are one instruction
++            SwitchInstruction swInstr = (SwitchInstruction)bbstat.getBlock().getLastInstruction();
+ 
+             while (!lstExitEdges.isEmpty()) {
+                 StatEdge edge = lstExitEdges.get(0);
+@@ -1162,7 +1166,7 @@ public class SwitchStatement extends Statement {
+ 
+                 for (int i = lstExitEdges.size() - 1; i >= 0; i--) {
+                     StatEdge edgeTemp = lstExitEdges.get(i);
+-                    if (edgeTemp.getDestination() == edge.getDestination() && edgeTemp.getType() == edge.getType()) {
++                    if (edgeTemp.getDestination() == edge.getDestination() && edgeTemp.getType() == edge.getType() && rawTarget(swInstr, mapEdgeIndex.get(edgeTemp), lstFirstSuccs.size()) == rawTarget(swInstr, mapEdgeIndex.get(edge), lstFirstSuccs.size())) {
+                         lst.add(mapEdgeIndex.get(edgeTemp));
+                         lstExitEdges.remove(i);
+                     }
+@@ -1253,6 +1257,15 @@ public class SwitchStatement extends Statement {
+         }
+     }
+ 
++    private static int rawTarget(SwitchInstruction sw, Integer edgeIndex, int count) {
++        if (edgeIndex == null) {
++            return -1;
++        }
++
++        int index = edgeIndex.intValue() == count ? 0 : edgeIndex.intValue();
++        return index == 0 ? sw.getDefaultDestination() : index - 1 < sw.getDestinations().length ? sw.getDestinations()[index - 1] : -1;
++    }
++
+     private static int medianOffset(Statement stat) {
+         BitSet range = new BitSet();
+         stat.getOffset(range);

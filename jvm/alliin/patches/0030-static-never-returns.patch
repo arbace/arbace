@@ -1,0 +1,64 @@
+alliin 6b82f937's decompiler, Arbace's patch 0030 (the decompiler route's t05876, a file javac refused;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+A static initializer that cannot complete normally (no return in its code) was printed as it is, static { throw new Error(); },
+which javac refuses (an initializer must be able to complete normally). ClassWriter puts such a body in if (true) { ... }, which
+javac folds away: the same code.
+
+--- a/decompiler/main/ClassWriter.java
++++ b/decompiler/main/ClassWriter.java
+@@ -27,6 +27,7 @@ import decompiler.modules.decompiler.TryHelper;
+ import decompiler.modules.decompiler.exps.AnnotationExprent;
+ import decompiler.modules.decompiler.exps.AssignmentExprent;
+ import decompiler.modules.decompiler.exps.ConstExprent;
++import decompiler.modules.decompiler.StatEdge;
+ import decompiler.modules.decompiler.exps.ExitExprent;
+ import decompiler.modules.decompiler.exps.Exprent;
+ import decompiler.modules.decompiler.exps.FieldExprent;
+@@ -1790,6 +1791,22 @@ public class ClassWriter implements StatementWriter {
+         return attr != null && attr.getMethodName() != null && attr.getMethodDescriptor() != null && node.parent.classStruct.qualifiedName.equals(attr.getClassName()) ? InterpreterUtil.makeUniqueKey(attr.getMethodName(), attr.getMethodDescriptor()) : null;
+     }
+ 
++    private static boolean returnsNormally(RootStatement root) {
++        List<StatEdge> exits = root.getDummyExit().getAllPredecessorEdges();
++        if (exits.isEmpty()) {
++            return true;
++        }
++
++        for (StatEdge edge : exits) {
++            List<Exprent> exprents = edge.getSource().getExprents();
++            if (exprents == null || exprents.isEmpty() || !(exprents.get(exprents.size() - 1) instanceof ExitExprent exit) || exit.getExitType() != ExitExprent.Type.THROW) {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
+     public static GenericsChecker buildGenericsChecker(ClassesProcessor.ClassNode node) {
+         GenericsChecker checker = new GenericsChecker();
+ 
+@@ -2228,10 +2245,21 @@ public class ClassWriter implements StatementWriter {
+                         if (RecordHelper.isHiddenRecordMethod(cl, mt, root)) {
+                             hideMethod = true;
+                         } else {
+-                            TextBuffer code = root.toJava(indent + 1);
++                            // a static initializer that cannot complete normally (no return in its code) put in if (true) { ... }, which
++                            // javac folds (Arbace's patch 0030, the decompiler route's t05876: static { if (true) throw new Error(); }
++                            // printed static { throw new Error(); }, which javac refuses)
++                            boolean neverReturns = clInit && !returnsNormally(root);
++                            TextBuffer code = root.toJava(indent + (neverReturns ? 2 : 1));
+                             code.addBytecodeMapping(root.getDummyExit().bytecode);
+                             hideMethod = code.length() == 0 && (clInit && mt.getCodeLength() != 1 || dInit || hideConstructor(node, init, throwsExceptions, paramCount, flags, mt));
++                            if (neverReturns && code.length() > 0) {
++                                buffer.appendIndent(indent + 1).append("if (true) {").appendLineSeparator();
++                            }
++
+                             buffer.append(code, cl.qualifiedName, InterpreterUtil.makeUniqueKey(mt.getName(), mt.getDescriptor()));
++                            if (neverReturns && code.length() > 0) {
++                                buffer.appendIndent(indent + 1).append('}').appendLineSeparator();
++                            }
+                         }
+                     } catch (CancelationManager.CanceledException e) {
+                         throw e;

@@ -1,11 +1,11 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/code/DeadCodeHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/code/DeadCodeHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0043-switch-expression-spill.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.code)
 
 (import '(decompiler.code FullInstructionSequence Instruction JumpInstruction SwitchInstruction)
         '(decompiler.code.cfg BasicBlock ControlFlowGraph ExceptionRangeCFG)
         '(decompiler.main DecompilerContext)
-        '(java.util ArrayDeque ArrayList Deque HashSet LinkedList List Set))
+        '(java.util ArrayDeque ArrayList Deque HashSet LinkedList List Map Set))
 
 (defclass ^:public ^:final DeadCodeHelper
   (method ^:public ^:static removeDeadBlocks ^void [^ControlFlowGraph graph]
@@ -345,6 +345,34 @@
                             (.removeSuccessorException block succ))))))))))))))
 
   (method ^:public ^:static mergeBasicBlocks ^void [^ControlFlowGraph graph]
+    (DeadCodeHelper/mergeBasicBlocks graph nil (Set/of)))
+
+  (method ^:private ^:static jumpsWithStack ^boolean [^{:tag (Map Integer Integer)} depths
+                                                      ^BasicBlock block ^BasicBlock next]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (or (or (or (nil? depths) (nil? seq)) (.isEmpty (.getInstrOldOffsets next)))
+              (.isEmpty (.getInstrOldOffsets block)))
+          false
+          (let [start (.intValue (cast Integer (.get (.getInstrOldOffsets next) 0)))
+                depth (cast Integer (.get depths (Integer/valueOf start)))]
+            (if (or (nil? depth) (== depth 0))
+                false
+                (do
+                  (loop [^int i 0]
+                    (when (< i (.length seq))
+                      (let [instr (.getInstr seq i)]
+                        (if (== (unchecked-add-int (.-startOffset instr) (.-length instr)) start)
+                            (return (not (.contains
+                                           (.getInstrOldOffsets block)
+                                           (Integer/valueOf (.-startOffset instr)))))
+                            (recur (unchecked-inc-int i))))))
+                  false))))))
+
+  (method ^:public ^:static mergeBasicBlocks ^void [^ControlFlowGraph graph
+                                                    ^{:tag (Map Integer Integer)} depths
+                                                    ^{:tag (Set Integer)} keepStarts]
     (let [^:mutable ^boolean merged false
           ^:mutable ^int originBlocksCount 0]
       (loop []
@@ -366,7 +394,11 @@
                                    (.contains (.getProtectedRange range) next))
                         (set! sameRanges false)
                         (break)))
-                    (when (and sameRanges (not (DeadCodeHelper/crossesBackEdge block next)))
+                    (when (and
+                            (and (and sameRanges (not (DeadCodeHelper/crossesBackEdge block next)))
+                                 (not (DeadCodeHelper/jumpsWithStack depths block next)))
+                            (or (.isEmpty (.getInstrOldOffsets next))
+                                (not (.contains keepStarts (.get (.getInstrOldOffsets next) 0)))))
                       (.addSequence seq (.getSeq next))
                       (.addAll (.getInstrOldOffsets block) (.getInstrOldOffsets next))
                       (.clear (.getSeq next))

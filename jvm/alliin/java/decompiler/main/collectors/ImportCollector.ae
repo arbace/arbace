@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/collectors/ImportCollector.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/collectors/ImportCollector.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0034-hidden-member-through-heir.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.main.collectors)
 
@@ -110,8 +110,16 @@
                          (identical? (.-type node) ClassesProcessor$ClassNode$Type/ANONYMOUS))
                 (set! result "<unrepresentable>"))
               (return result))
-            (set! fullName (.-qualifiedName (.-classStruct node)))
-            (set! fullName (.replace fullName \/ \.)))
+            (let [^StructClass heir (when (and (some? result) (>= (.indexOf result \.) 0))
+                                      (.accessibleHeir this (.-classStruct node)))]
+              (when (some? heir)
+                (return (java-str (.getShortName
+                                    this
+                                    (.replace (.-qualifiedName heir) \/ \.)
+                                    imported)
+                                  (.substring result (.indexOf result \.)))))
+              (set! fullName (.-qualifiedName (.-classStruct node)))
+              (set! fullName (.replace fullName \/ \.))))
           (set! fullName
                 (.buildJavaName (DecompilerContext/getStructContext) (.replace fullName \. \/))))
       (let [^:mutable shortName fullName
@@ -178,6 +186,26 @@
                                                (java-str packageName "." shortName)))))
                     (.add (.-setNotImportedNames this) shortName)))
                 (if (nil? result) shortName result)))))))
+
+  (method ^:private accessibleHeir ^StructClass [this ^StructClass top]
+    (when-not (not (== (bit-and-int (.getAccessFlags top) 1) 0))
+      (let [slash (.lastIndexOf (.-qualifiedName top) \/)
+            ^String pkg (if (< slash 0)
+                            ""
+                            (.substring (.-qualifiedName top) 0 (unchecked-add-int slash 1)))]
+        (when-not (.equals pkg (.-currentPackageSlash this))
+          (let [^:mutable ^StructClass heir nil]
+            (for-each [^StructClass cl (.getSubclasses
+                                         (DecompilerContext/getStructContext)
+                                         (.-qualifiedName top))]
+              (when (and (and (and (and (not (== (bit-and-int (.getAccessFlags cl) 1) 0))
+                                        (.startsWith (.-qualifiedName cl) pkg))
+                                   (< (.indexOf (.-qualifiedName cl) \/ (.length pkg)) 0))
+                              (< (.indexOf (.-qualifiedName cl) \$ (.length pkg)) 0))
+                         (or (nil? heir)
+                             (< (.compareTo (.-qualifiedName cl) (.-qualifiedName heir)) 0)))
+                (set! heir cl)))
+            heir)))))
 
   (method ^:private isImportableNested ^boolean [this ^String fullName]
     (let [ctx (DecompilerContext/getStructContext)

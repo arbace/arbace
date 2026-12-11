@@ -1,0 +1,235 @@
+alliin 6b82f937's decompiler, Arbace's patch 0040 (the decompiler route's t03218, with 0042;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+A record pattern of several components: each component's check breaks out to one restart block after the switch that the
+pattern's cases share, the guard among them; SwitchPatternMatchProcessor takes the shared restart back (the loop around the switch
+goes with it once the restart is emptied) and reads a primitive type's label, ConstantBootstraps.primitiveClass's dynamic
+constant, as the class label it names (Rect(int w, int h) when w == h beside Rect(var w, var h) was left as a nested typeSwitch).
+
+--- a/decompiler/modules/decompiler/SwitchPatternMatchProcessor.java
++++ b/decompiler/modules/decompiler/SwitchPatternMatchProcessor.java
+@@ -33,6 +33,7 @@ import java.util.Collection;
+ import java.util.Collections;
+ import java.util.HashMap;
+ import java.util.HashSet;
++import java.util.IdentityHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Objects;
+@@ -66,6 +67,30 @@ public final class SwitchPatternMatchProcessor {
+         return ret;
+     }
+ 
++    // a primitive type's label, ConstantBootstraps.primitiveClass's dynamic constant (javac's component switch of a record
++    // pattern whose component is primitive), read as the class label it names (Arbace's patch 0040, the decompiler route's
++    // t03218: Rect(int w, int h) when w == h beside Rect(var w, var h) left as a nested typeSwitch)
++    private static void primitiveClassLabels(List<PooledConstant> labels) {
++        if (labels == null) {
++            return;
++        }
++
++        StructClass cl = DecompilerContext.getContextProperty(DecompilerContext.CURRENT_CLASS);
++        StructBootstrapMethodsAttribute bootstrap = cl == null ? null : cl.getAttribute(StructGeneralAttribute.ATTRIBUTE_BOOTSTRAP_METHODS);
++        for (int i = 0; i < labels.size(); i++) {
++            if (labels.get(i) instanceof LinkConstant condy && condy.type == 17 && "Ljava/lang/Class;".equals(condy.descriptor) && isPrimitiveDescriptor(condy.elementname) && bootstrap != null && condy.index1 >= 0 && condy.index1 < bootstrap.getMethodsNumber()) {
++                LinkConstant method = bootstrap.getMethodReference(condy.index1);
++                if (method != null && "java/lang/invoke/ConstantBootstraps".equals(method.classname) && "primitiveClass".equals(method.elementname)) {
++                    labels.set(i, new PrimitiveConstant(7, condy.elementname));
++                }
++            }
++        }
++    }
++
++    private static boolean isPrimitiveDescriptor(String name) {
++        return name != null && name.length() == 1 && "ZCBSIJFD".contains(name);
++    }
++
+     private static Exprent enumDescLabel(PooledConstant constant) {
+         List<PooledConstant> args = condyArguments(constant, "Ljava/lang/Enum$EnumDesc;", "java/lang/Enum$EnumDesc", 3);
+         if (args == null) {
+@@ -122,6 +147,7 @@ public final class SwitchPatternMatchProcessor {
+         }
+ 
+         InvocationExprent value = (InvocationExprent)head.getValue();
++        primitiveClassLabels(value.getBootstrapArguments());
+         List<Exprent> origParams = value.getLstParameters();
+         Exprent realSelector = origParams.get(0);
+         if (inlineEscapedCaseBody(stat, head, realSelector)) {
+@@ -150,6 +176,7 @@ public final class SwitchPatternMatchProcessor {
+         }
+ 
+         Map<List<Exprent>, Exprent> guards = new HashMap<>(0);
++        Map<List<Exprent>, Exprent> recordGuards = new IdentityHashMap<>();
+         if (guarded) {
+             guards = new HashMap<>(references.size());
+             boolean canEliminate = true;
+@@ -166,7 +193,7 @@ public final class SwitchPatternMatchProcessor {
+             references.remove(0);
+ 
+             for (Pair<Statement, Exprent> reference : references) {
+-                canEliminate &= eliminateGuardRef(stat, guards, reference, true, unnamedOk);
++                canEliminate &= eliminateGuardRef(stat, guards, recordGuards, reference, true, unnamedOk);
+             }
+ 
+             if (!canEliminate) {
+@@ -176,7 +203,7 @@ public final class SwitchPatternMatchProcessor {
+             initialUse.a.getExprents().remove(initialUse.b);
+ 
+             for (Pair<Statement, Exprent> reference : references) {
+-                eliminateGuardRef(stat, guards, reference, false, unnamedOk);
++                eliminateGuardRef(stat, guards, recordGuards, reference, false, unnamedOk);
+             }
+         }
+ 
+@@ -224,6 +251,9 @@ public final class SwitchPatternMatchProcessor {
+                 PatternExprent pattern;
+                 if (stat.getCaseGuards().size() > i && stat.getCaseGuards().get(i) instanceof PatternExprent) {
+                     pattern = (PatternExprent)stat.getCaseGuards().set(i, null);
++                    if (recordGuards.containsKey(allCases)) {
++                        stat.getCaseGuards().set(i, recordGuards.get(allCases));
++                    }
+                 } else {
+                     pattern = identifySwitchRecordPatternMatch(stat, stat.getCaseStatements().get(i), false);
+                 }
+@@ -312,7 +342,7 @@ public final class SwitchPatternMatchProcessor {
+                         int rawIndex = i;
+                         if (stat.getCaseValues().get(replaceIndex).stream().anyMatch(x -> x instanceof ConstExprent c && c.getValue() instanceof Integer && c.getIntValue() == rawIndex)) {
+                             String castName = (String)p.value;
+-                            VarType castType = new VarType(castName, !castName.startsWith("["));
++                            VarType castType = isPrimitiveDescriptor(castName) ? new VarType(castName, false) : new VarType(castName, !castName.startsWith("["));
+                             List<Exprent> operands = new ArrayList<>();
+                             operands.add(realSelector);
+                             operands.add(new ConstExprent(castType, null, null));
+@@ -377,6 +407,17 @@ public final class SwitchPatternMatchProcessor {
+             parent = parent.getParent();
+         }
+ 
++        // the shared restart block emptied (patch 0040) after the switch in the loop: the loop goes with it
++        if (guarded && parent instanceof SequenceStatement outer && outer.getStats().size() == 2 && outer.getStats().get(0) == replaceWith && outer.getStats().get(1) instanceof BasicBlockStatement rest && rest.getExprents() != null && rest.getExprents().isEmpty() && rest.getPredecessorEdges(4).isEmpty() && rest.getSuccessorEdges(8).isEmpty() && outer.getParent() instanceof DoStatement) {
++            for (StatEdge edge : new ArrayList<>(replaceWith.getSuccessorEdges(1))) {
++                if (edge.getDestination() == rest) {
++                    replaceWith.removeSuccessor(edge);
++                }
++            }
++
++            parent = outer.getParent();
++        }
++
+         if (guarded && parent instanceof DoStatement) {
+             parent.replaceWith(replaceWith);
+ 
+@@ -671,7 +712,7 @@ public final class SwitchPatternMatchProcessor {
+         }
+     }
+ 
+-    private static boolean eliminateGuardRef(SwitchStatement stat, Map<List<Exprent>, Exprent> guards, Pair<Statement, Exprent> reference, boolean simulate, boolean unnamedOk) {
++    private static boolean eliminateGuardRef(SwitchStatement stat, Map<List<Exprent>, Exprent> guards, Map<List<Exprent>, Exprent> recordGuards, Pair<Statement, Exprent> reference, boolean simulate, boolean unnamedOk) {
+         if (reference.b instanceof AssignmentExprent) {
+             Statement assignStat = reference.a;
+ 
+@@ -690,6 +731,83 @@ public final class SwitchPatternMatchProcessor {
+                 }
+             }
+ 
++            // a restart javac's record pattern of several components shares: each component's check (constant for a
++            // primitive component that matches exactly) breaks out to one restart block after the switch, every break
++            // from the one case whose record pattern it is (Arbace's patch 0040, the decompiler route's t03218:
++            // case Rect(int w, int h) left as SwitchBootstraps.typeSwitch)
++            if (assignStat instanceof BasicBlockStatement && assignStat.getExprents().size() == 1 && !stat.containsStatement(assignStat)) {
++                List<StatEdge> preds = assignStat.getAllPredecessorEdges();
++                int owner = -1;
++                StatEdge guardEdge = null;
++                for (StatEdge edge : preds) {
++                    if (edge.getType() == 1 && edge.getSource().containsStatement(stat)) {
++                        continue;
++                    }
++
++                    // one break that is not a component's check: the case's guard, if (!guard) break
++                    Statement source = edge.getSource();
++                    if (edge.getType() == 4 && !(source.getParent() instanceof IfStatement check && check.iftype == 0 && check.getIfstat() == null && check.getFirst() == source && isComponentCheck(check.getHeadexprent().getCondition()))) {
++                        if (guardEdge != null || !(source instanceof BasicBlockStatement) || !(source.getParent() instanceof IfStatement guardIf && guardIf.iftype == 0 && guardIf.getIfstat() == null && guardIf.getFirst() == source)) {
++                            owner = -2;
++                            break;
++                        }
++
++                        guardEdge = edge;
++                    }
++
++                    int found = -1;
++                    for (int i = 0; i < stat.getCaseStatements().size(); i++) {
++                        if (stat.getCaseStatements().get(i).containsStatement(edge.getSource())) {
++                            found = i;
++                        }
++                    }
++                    if (edge.getType() != 4 || found < 0 || (owner >= 0 && owner != found)) {
++                        owner = -2;
++                        break;
++                    }
++                    owner = found;
++                }
++
++                if (owner >= 0) {
++                    PatternExprent pattern = identifySwitchRecordPatternMatch(stat, stat.getCaseStatements().get(owner), simulate);
++                    if (pattern == null) {
++                        return false;
++                    }
++
++                    if (!simulate) {
++                        guards.put(stat.getCaseValues().get(owner), pattern);
++                        if (guardEdge != null) {
++                            IfStatement guardIf = (IfStatement)guardEdge.getSource().getParent();
++                            Exprent condition = guardIf.getHeadexprent().getCondition();
++                            recordGuards.put(stat.getCaseValues().get(owner), new FunctionExprent(FunctionExprent.FunctionType.BOOL_NOT, condition, condition.bytecode));
++                            guardEdge.remove();
++                            Statement guardHead = guardIf.getFirst();
++                            if (guardHead.getExprents().isEmpty()) {
++                                guardIf.replaceWithEmpty();
++                            } else {
++                                // what the head still holds beside the binding the pattern took stays before the body
++                                BasicBlockStatement kept = guardIf.replaceWithEmpty();
++                                kept.getExprents().addAll(guardHead.getExprents());
++                            }
++                        }
++
++                        for (StatEdge edge : new ArrayList<>(assignStat.getAllPredecessorEdges())) {
++                            if (edge.getType() == 4) {
++                                edge.remove();
++                            }
++                        }
++                        assignStat.getExprents().remove(reference.b);
++                        for (StatEdge edge : new ArrayList<>(assignStat.getAllSuccessorEdges())) {
++                            if (edge.getType() == 8) {
++                                edge.remove();
++                            }
++                        }
++                    }
++
++                    return true;
++                }
++            }
++
+             if (assignStat.getAllPredecessorEdges().size() > 1) {
+                 return false;
+             }
+@@ -814,6 +932,20 @@ public final class SwitchPatternMatchProcessor {
+         return false;
+     }
+ 
++    private static boolean isComponentCheck(Exprent condition) {
++        if (condition instanceof ConstExprent constant) {
++            return constant.hasBooleanValue();
++        } else if (condition instanceof FunctionExprent function) {
++            if (function.getFuncType() == FunctionExprent.FunctionType.BOOL_NOT) {
++                return isComponentCheck(function.getLstOperands().get(0));
++            }
++
++            return function.getFuncType() == FunctionExprent.FunctionType.INSTANCEOF;
++        } else {
++            return false;
++        }
++    }
++
+     private static PatternExprent identifySwitchRecordPatternMatch(SwitchStatement stat, Statement statement, boolean simulate) {
+         BasicBlockStatement head = statement.getBasichead();
+         if (head.getExprents() == null || head.getExprents().isEmpty()) {

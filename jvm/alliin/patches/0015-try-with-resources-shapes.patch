@@ -1,0 +1,311 @@
+alliin 6b82f937's decompiler, Arbace's patch 0015 (the decompiler route's t05976, t05977, t05980, the census of 2026-12-11's
+pattern U; bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes,
+patch -p1).
+
+try-with-resources whose shape javac's lowering leaves in the code but the decompiler did not take back:
+- a resource whose body only throws (no way out but its handler): TryWithResourcesProcessor's match asked for a regular
+  successor; onlyThrows takes a body with none, the handler's close then dead (makeDeadHandlerResources, MethodProcessor's
+  DeadHandlerResource pass, CatchStatement.resourceTry);
+- a return inside the resource's body sunk after the try when its own last offset (not its first: the return's range holds
+  javac's goto) lies past the body's close (exitOffset);
+- a break of an enclosing statement written after the resource's try, the close javac wrote before the jump kept inside it
+  (LabelHelper.breakAfterResources; deadHandlerAfter);
+- a resource's try whose body protects nothing (a single call javac's ranges leave out) kept as a resource, not a plain
+  block.
+Known beside it, not fixed: `try (R r = ...) { x(); return; }`, a void return after a protected call, is still sunk after the
+try (the census's extra, 2026-12-11).
+
+--- a/decompiler/main/rels/MethodProcessor.java
++++ b/decompiler/main/rels/MethodProcessor.java
+@@ -326,6 +326,12 @@ public class MethodProcessor implements Runnable {
+                 }
+             }
+ 
++            if (decompiler.modules.decompiler.TryWithResourcesProcessor.makeDeadHandlerResources(root)) {
++                SequenceHelper.condenseSequences(root);
++                decompileRecord.add("DeadHandlerResource", root);
++                continue;
++            }
++
+             if (root.hasTryCatch() && TryHelper.enhanceTryStats(root, cl)) {
+                 decompileRecord.add("EnhanceTry", root);
+                 continue;
+--- a/decompiler/modules/decompiler/LabelHelper.java
++++ b/decompiler/modules/decompiler/LabelHelper.java
+@@ -447,7 +447,7 @@ public final class LabelHelper {
+         if (next == null) {
+             if (mapEdges.size() == 1) {
+                 List<StatEdge> lstEdges = mapEdges.values().iterator().next();
+-                if (lstEdges.size() > 1 && !(mapEdges.keySet().iterator().next() instanceof DummyExitStatement)) {
++                if ((lstEdges.size() > 1 || breakAfterResources(stat, lstEdges)) && !(mapEdges.keySet().iterator().next() instanceof DummyExitStatement)) {
+                     StatEdge edge_example = lstEdges.get(0);
+                     Statement closure = stat.getParent();
+                     if (!closure.containsStatementStrict(edge_example.closure)) {
+@@ -489,7 +489,7 @@ public final class LabelHelper {
+                     }
+                 }
+ 
+-                if (lstEdges != null && (lstEdges.size() > 1 || stat instanceof SwitchStatement && !(stat.getParent() instanceof DoStatement))) {
++                if (lstEdges != null && (lstEdges.size() > 1 || stat instanceof SwitchStatement && !(stat.getParent() instanceof DoStatement) || breakAfterResources(stat, lstEdges))) {
+                     StatEdge edge_example = lstEdges.get(0);
+                     Statement closure = stat.getParent();
+                     if (!closure.containsStatementStrict(edge_example.closure)) {
+@@ -513,6 +513,44 @@ public final class LabelHelper {
+         }
+     }
+ 
++    // a try-with-resources whose one break was written after it (Arbace's patch 0015, the decompiler route's t05977:
++    // try (R r = ...) { ... } break;): javac closes the resource and jumps to the break's own goto, which jumps on; a break
++    // inside the body closes and jumps to the destination at once. The jump after the body's close is followed in the method's
++    // instructions: a goto onto a goto onto the destination is the break after the try
++    private static boolean breakAfterResources(Statement stat, List<StatEdge> edges) {
++        if (!(stat instanceof CatchStatement tryStat) || tryStat.getResources().isEmpty() || edges.size() != 1 || edges.get(0).getType() != StatEdge.TYPE_BREAK) {
++            return false;
++        }
++
++        FullInstructionSequence seq = DecompilerContext.getContextProperty(DecompilerContext.CURRENT_METHOD_SEQUENCE);
++        StatEdge edge = edges.get(0);
++        BasicBlockStatement dest = basicHead(edge.getDestination());
++        if (seq == null || dest == null || !(edge.getSource() instanceof BasicBlockStatement source) || source.getBlock().getInstrOldOffsets().isEmpty()) {
++            return false;
++        }
++
++        Integer index = seq.offsetToIndex().get(Integer.valueOf(source.getBlock().getEndInstruction()));
++        if (index == null) {
++            return false;
++        }
++
++        for (int i = index, end = Math.min(seq.length(), index + 6); i < end; i++) {
++            if (seq.getInstr(i) instanceof JumpInstruction jump) {
++                if (jump.opcode == 198 || jump.opcode == 199) {
++                    continue;
++                }
++
++                if (jump.opcode != 167 || jump.destination < 0 || jump.destination >= seq.length() || jump.destination <= i || !(seq.getInstr(jump.destination) instanceof JumpInstruction next) || next.opcode != 167) {
++                    return false;
++                }
++
++                return next.destination >= 0 && next.destination < seq.length() && seq.getInstr(next.destination).startOffset == dest.getBlock().getStartInstruction();
++            }
++        }
++
++        return false;
++    }
++
+     private static Integer indexAfterOffset(FullInstructionSequence seq, int offset) {
+         Integer found = null;
+ 
+--- a/decompiler/modules/decompiler/TryWithResourcesProcessor.java
++++ b/decompiler/modules/decompiler/TryWithResourcesProcessor.java
+@@ -1,5 +1,6 @@
+ package decompiler.modules.decompiler;
+ 
++import decompiler.code.FullInstructionSequence;
+ import decompiler.main.DecompilerContext;
+ import decompiler.modules.decompiler.exps.AssignmentExprent;
+ import decompiler.modules.decompiler.exps.ExitExprent;
+@@ -13,6 +14,7 @@ import decompiler.modules.decompiler.stats.CatchAllStatement;
+ import decompiler.modules.decompiler.stats.CatchStatement;
+ import decompiler.modules.decompiler.stats.DummyExitStatement;
+ import decompiler.modules.decompiler.stats.IfStatement;
++import decompiler.modules.decompiler.stats.RootStatement;
+ import decompiler.modules.decompiler.stats.SequenceStatement;
+ import decompiler.modules.decompiler.stats.Statement;
+ import decompiler.struct.StructClass;
+@@ -179,8 +181,10 @@ public final class TryWithResourcesProcessor {
+             return false;
+         }
+ 
++        // a body that cannot complete normally has no exit to close the resource at (Arbace's patch 0015, the decompiler route's
++        // t05980: try (AutoCloseable r = null) { throw new IOException(); }): javac emits only the handler's close
+         Set<Statement> destinations = findExitpoints(tryStatement);
+-        if (destinations.isEmpty()) {
++        if (destinations.isEmpty() && !onlyThrows(tryStatement)) {
+             return false;
+         }
+ 
+@@ -237,7 +241,10 @@ public final class TryWithResourcesProcessor {
+                 exitStat = block.getAllSuccessorEdges().get(0).getDestination();
+             }
+ 
+-            int returnStart = firstOffset(exitStat);
++            // the return's own last offset (Arbace's patch 0015, the decompiler route's t05976): a block whose close and return
++            // javac laid out on both sides of the handler (ret = ...; } return ret;, the close's goto past the handler, which the
++            // return's offsets take in) starts before the handler though its return follows it
++            int returnStart = exitOffset(exitStat);
+             if (handlerStart >= 0 && returnStart >= 0 && returnStart < handlerStart && exitStat instanceof BasicBlockStatement block && block.getExprents().size() == 1 && block.getExprents().get(0) instanceof ExitExprent exit && exit.getExitType() == ExitExprent.Type.RETURN && destination.getPredecessorEdges(4).size() == 1 && destination.getPredecessorEdges(4).get(0).getSource() instanceof BasicBlockStatement setExit && !setExit.getExprents().isEmpty() && setExit.getExprents().get(setExit.getExprents().size() - 1) instanceof AssignmentExprent assign && assign.getLeft() instanceof VarExprent variable && variable.equalsVersions(exit.getValue()) && !variable.isVarReferenced(tryStatement.getTopParent(), (VarExprent)exit.getValue())) {
+                 exit.replaceExprent(exit.getValue(), assign.getRight());
+                 setExit.getExprents().set(setExit.getExprents().size() - 1, exit);
+@@ -248,6 +255,144 @@ public final class TryWithResourcesProcessor {
+         return true;
+     }
+ 
++    // every edge leaving the try's body a throw's
++    private static boolean onlyThrows(CatchStatement tryStatement) {
++        Set<StatEdge> edges = new LinkedHashSet<>();
++        findEdgesLeaving(tryStatement.getFirst(), tryStatement, edges, true);
++        if (edges.isEmpty()) {
++            return false;
++        }
++
++        for (StatEdge edge : edges) {
++            List<Exprent> exprents = edge.getSource().getExprents();
++            if (exprents == null || exprents.isEmpty() || !(exprents.get(exprents.size() - 1) instanceof ExitExprent exit) || exit.getExitType() != ExitExprent.Type.THROW) {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    // a resource whose body has no instruction that can throw (Arbace's patch 0015, the decompiler route's t05980:
++    // try (AutoCloseable r = null) { return; }): javac protects no range, so the handler it still emits after the return is
++    // dead code and no try is left. The declaration, the null-checked close and the return, followed by dead code that stores
++    // the throwable, closes, adds the suppressed one and throws, become the resource's try again
++    public static boolean makeDeadHandlerResources(RootStatement root) {
++        FullInstructionSequence seq = root.mt == null ? null : root.mt.getInstructionSequence();
++        return seq != null && deadHandlerResources(root, seq);
++    }
++
++    private static boolean deadHandlerResources(Statement stat, FullInstructionSequence seq) {
++        for (Statement st : new ArrayList<>(stat.getStats())) {
++            if (deadHandlerResources(st, seq)) {
++                return true;
++            }
++        }
++
++        if (!(stat instanceof SequenceStatement)) {
++            return false;
++        }
++
++        List<Statement> stats = stat.getStats();
++        for (int i = 1; i < stats.size(); i++) {
++            if (!(stats.get(i - 1) instanceof IfStatement ifStat) || ifStat.getIfstat() == null || ifStat.getElsestat() != null || !(stats.get(i) instanceof BasicBlockStatement body)) {
++                continue;
++            }
++
++            List<Exprent> exits = body.getExprents();
++            if (exits == null || exits.size() != 1 || !(exits.get(0) instanceof ExitExprent exit) || exit.getExitType() != ExitExprent.Type.RETURN) {
++                continue;
++            }
++
++            Statement head = ifStat.getFirst();
++            List<Exprent> heads = head instanceof BasicBlockStatement ? head.getExprents() : null;
++            if (heads == null || heads.isEmpty() || !(heads.get(heads.size() - 1) instanceof AssignmentExprent assignment) || !(assignment.getLeft() instanceof VarExprent closeable)) {
++                continue;
++            }
++
++            Statement close = ifStat.getIfstat();
++            List<Exprent> closes = close instanceof BasicBlockStatement ? close.getExprents() : null;
++            if (closes == null || closes.size() != 1 || !isCloseable(closes.get(0)) || !closeable.equals(((InvocationExprent)closes.get(0)).getInstance())) {
++                continue;
++            }
++
++            if (!isValid(ifStat, closeable, true) || ifStat.getAllSuccessorEdges().size() != 1 || ifStat.getFirstSuccessor().getDestination() != body || !deadHandlerAfter(seq, body)) {
++                continue;
++            }
++
++            heads.remove(heads.size() - 1);
++            List<Exprent> rest = new ArrayList<>(heads);
++            for (StatEdge edge : head.getAllSuccessorEdges()) {
++                edge.getDestination().removePredecessor(edge);
++            }
++
++            for (StatEdge edge : close.getAllSuccessorEdges()) {
++                edge.getDestination().removePredecessor(edge);
++                if (edge.closure != null) {
++                    edge.closure.getLabelEdges().remove(edge);
++                }
++            }
++
++            BasicBlockStatement empty = ifStat.replaceWithEmpty();
++            empty.getExprents().addAll(rest);
++            CatchStatement.resourceTry(body, assignment);
++            return true;
++        }
++
++        return false;
++    }
++
++    // after the return, dead code (no jump and no handler reaches it) of javac's resource handler: astore, the close, a goto,
++    // astore, addSuppressed, athrow
++    private static boolean deadHandlerAfter(FullInstructionSequence seq, BasicBlockStatement body) {
++        BitSet bits = new BitSet();
++        body.getOffset(bits);
++        Integer index = bits.isEmpty() ? null : seq.offsetToIndex().get(Integer.valueOf(bits.length() - 1));
++        if (index == null || index + 1 >= seq.length()) {
++            return false;
++        }
++
++        int dead = index + 1;
++        for (decompiler.code.ExceptionHandler range : seq.exceptionTable().getHandlers()) {
++            if (range.handler() == dead) {
++                return false;
++            }
++        }
++
++        for (decompiler.code.Instruction instr : seq) {
++            if (instr instanceof decompiler.code.JumpInstruction jump && jump.destination == dead) {
++                return false;
++            }
++        }
++
++        int[][] shape = {{58, 75, 76, 77, 78}, {182, 185}, {167}, {58, 75, 76, 77, 78}, {182}, {191}};
++        int at = 0;
++        for (int i = dead; i < seq.length() && i < dead + 16 && at < shape.length; i++) {
++            int opcode = seq.getInstr(i).opcode;
++            if (i == dead && !java.util.Arrays.stream(shape[0]).anyMatch(o -> o == opcode)) {
++                return false;
++            }
++
++            if (java.util.Arrays.stream(shape[at]).anyMatch(o -> o == opcode)) {
++                at++;
++            }
++        }
++
++        return at == shape.length;
++    }
++
++    private static int exitOffset(Statement stat) {
++        if (stat instanceof BasicBlockStatement block && !block.getExprents().isEmpty() && block.getExprents().get(block.getExprents().size() - 1) instanceof ExitExprent exit) {
++            BitSet bits = new BitSet();
++            exit.getBytecodeRange(bits);
++            if (!bits.isEmpty()) {
++                return bits.length() - 1;   // its last: the goto javac jumped to it by is the return's first
++            }
++        }
++
++        return firstOffset(stat);
++    }
++
+     private static int firstOffset(Statement stat) {
+         BitSet bits = new BitSet();
+         stat.getOffset(bits);
+--- a/decompiler/modules/decompiler/stats/CatchStatement.java
++++ b/decompiler/modules/decompiler/stats/CatchStatement.java
+@@ -52,6 +52,25 @@ public class CatchStatement extends Statement {
+         }
+     }
+ 
++    // a try-with-resources around a body that protects no instruction (Arbace's patch 0015): the try takes the body's place,
++    // the body keeps its own successor edges
++    public static CatchStatement resourceTry(Statement body, Exprent resource) {
++        CatchStatement cs = new CatchStatement();
++        body.getParent().replaceStatement(body, cs);
++
++        for (StatEdge edge : new ArrayList<>(cs.getAllSuccessorEdges())) {
++            cs.removeSuccessor(edge);
++            edge.setSource(body);
++            body.addSuccessor(edge);
++        }
++
++        cs.first = body;
++        cs.stats.addWithKey(body, Integer.valueOf(body.id));
++        body.setParent(cs);
++        cs.resources.add(resource);
++        return cs;
++    }
++
+     private static VarType caughtType(List<String> exceptions) {
+         String common = exceptions.get(0);
+ 

@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/SwitchExpressionHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/SwitchExpressionHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0026-case-store-statement.patch jvm/alliin/patches/0043-switch-expression-spill.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
@@ -9,6 +9,8 @@
                                              ExitExprent
                                              ExitExprent$Type
                                              Exprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
                                              InvocationExprent
                                              SwitchExprent
                                              SwitchHeadExprent
@@ -20,14 +22,452 @@
                                               RootStatement
                                               SequenceStatement
                                               Statement
-                                              SwitchStatement)
+                                              SwitchStatement
+                                              SynchronizedStatement)
         '(decompiler.modules.decompiler.vars VarVersionPair)
         '(decompiler.util Pair)
-        '(java.util ArrayList BitSet Collection HashMap HashSet Iterator List Map Map$Entry Set)
-        '(java.util.function Function Predicate)
+        '(java.util ArrayList
+                    BitSet
+                    Collection
+                    HashMap
+                    HashSet
+                    IdentityHashMap
+                    Iterator
+                    List
+                    Map
+                    Map$Entry
+                    Set)
+        '(java.util.function Function Predicate Supplier)
         '(java.util.stream Collectors Stream))
 
 (defclass ^:public ^:final SwitchExpressionHelper
+  (field ^:public ^:static ^:final ^{:tag (ThreadLocal (Map Integer Integer))} SWITCH_ENDS
+    (ThreadLocal/withInitial (method-ref Supplier ^Map [] HashMap/new)))
+
+  (field ^:public ^:static ^:final ^{:tag (ThreadLocal (Map Integer int/1))} SPILLS
+    (ThreadLocal/withInitial (method-ref Supplier ^Map [] HashMap/new)))
+
+  (method ^:private ^:static splitInlinedYield ^boolean [^SwitchStatement sw]
+    (if (or (.isPhantom sw) (not (== (.size (.getCaseStatements sw)) 1)))
+        false
+        (if-instance [^BasicBlockStatement head (.getFirst sw)]
+          (cond
+            (nil? (.getBlock head)) false
+            (.isEmpty (.getInstrOldOffsets (.getBlock head))) false
+            :else
+              (let [^{:tag (List Integer)} headOffsets (.getInstrOldOffsets (.getBlock head))
+                    start (.intValue (cast Integer
+                                           (.get
+                                             headOffsets
+                                             (unchecked-subtract-int (.size headOffsets) 1))))
+                    end (cast Integer (.get (cast Map (.get SWITCH_ENDS)) (Integer/valueOf start)))]
+                (if (nil? end)
+                    false
+                    (let [spill (cast int/1 (.get (cast Map (.get SPILLS)) (Integer/valueOf start)))
+                          caseStat (cast Statement (.get (.getCaseStatements sw) 0))
+                          ^{:tag (List Statement)} items (if (instance? SequenceStatement caseStat)
+                                                             ^List (^:diamond ArrayList.
+                                                                     (.getStats caseStat))
+                                                             (List/of caseStat))
+                          ^:mutable ^int k -1
+                          ^:mutable ^BasicBlockStatement block nil
+                          ^:mutable ^int idx -1]
+                      (loop [^int x 0]
+                        (when (and (< x (.size items)) (< k 0))
+                          (let [first (.getBasichead (cast Statement (.get items x)))]
+                            (when (and (some? first) (some? (.getExprents first)))
+                              (loop [^int i 0]
+                                (when (< i (.size (.getExprents first)))
+                                  (let [range (BitSet.)]
+                                    (.getBytecodeRange
+                                      (cast Exprent (.get (.getExprents first) i))
+                                      range)
+                                    (if (.get range end)
+                                        (do (set! k x) (set! block first) (set! idx i))
+                                        (recur (unchecked-inc-int i)))))))
+                            (if (< k 0)
+                                (let [own (BitSet.)]
+                                  (SwitchExpressionHelper/collectBlockOffsets
+                                    (cast Statement (.get items x))
+                                    own)
+                                  (if (or (or (.isEmpty own) (< (.nextSetBit own 0) start))
+                                          (>= (unchecked-subtract-int (.length own) 1) end))
+                                      (return false)
+                                      (recur (unchecked-inc-int x))))
+                                (recur (unchecked-inc-int x))))))
+                      (if (< k 0)
+                          false
+                          (let [^{:tag (List Exprent)} exprents (.getExprents block)]
+                            (loop [^int i 0]
+                              (when (< i idx)
+                                (let [range (BitSet.)]
+                                  (.getBytecodeRange (cast Exprent (.get exprents i)) range)
+                                  (if (or (or (.isEmpty range) (< (.nextSetBit range 0) start))
+                                          (>= (unchecked-subtract-int (.length range) 1) end))
+                                      (return false)
+                                      (recur (unchecked-inc-int i))))))
+                            (let [spanning (cast Exprent (.get exprents idx))
+                                  ^{:tag (List Exprent)} found (^:diamond ArrayList.)]
+                              (if (not (SwitchExpressionHelper/caseValue spanning start end found))
+                                  false
+                                  (let [^{:tag (List Exprent)} reloads (^:diamond ArrayList.)
+                                        ^:mutable ^Exprent value nil]
+                                    (for-each [^Exprent part found]
+                                      (cond
+                                        (some? spill)
+                                          (if-instance [^VarExprent var part]
+                                            (cond
+                                              (SwitchExpressionHelper/spilledSlot
+                                                spill
+                                                (SwitchExpressionHelper/loadedSlot var))
+                                                (.add reloads part)
+                                              (nil? value) (set! value part)
+                                              :else (return false))
+                                            (if (nil? value) (set! value part) (return false)))
+                                        (nil? value) (set! value part)
+                                        :else (return false)))
+                                    (if (or (or (nil? value) (identical? value spanning))
+                                            (and
+                                              (some? spill)
+                                              (not (== (.size reloads) (aget spill 1)))))
+                                        false
+                                        (let [^{:tag (Map Exprent AssignmentExprent)} stores
+                                                (^:diamond IdentityHashMap.)]
+                                          (for-each [^Exprent reload reloads]
+                                            (let [^:mutable ^AssignmentExprent store nil]
+                                              (for-each [^Exprent e (.getExprents head)]
+                                                (when-instance [^AssignmentExprent assign e]
+                                                  (when-instance [^VarExprent left (.getLeft assign)]
+                                                    (when (==
+                                                            (.getIndex left)
+                                                            (.getIndex (cast VarExprent reload)))
+                                                      (set! store assign)))))
+                                              (when (or
+                                                      (or
+                                                        (nil? store)
+                                                        (.containsValue stores store))
+                                                      (nil?
+                                                        (SwitchExpressionHelper/parentOf
+                                                          spanning
+                                                          reload)))
+                                                (return false))
+                                              (.put stores reload store)))
+                                          (let [parent (SwitchExpressionHelper/parentOf
+                                                         spanning
+                                                         value)]
+                                            (if (nil? parent)
+                                                false
+                                                (do
+                                                  (for-each [^Exprent reload reloads]
+                                                    (let [store (cast
+                                                                  AssignmentExprent
+                                                                  (.get stores reload))]
+                                                      (.replaceExprent
+                                                        (SwitchExpressionHelper/parentOf
+                                                          spanning
+                                                          reload)
+                                                        reload
+                                                        (.getRight store))
+                                                      (.remove (.getExprents head) store)))
+                                                  (when-not (.isEmpty reloads)
+                                                    (SwitchExpressionHelper/foldSelectorTemp
+                                                      sw
+                                                      head))
+                                                  (let [open (BasicBlockStatement/create)]
+                                                    (.addAll
+                                                      (.getExprents open)
+                                                      (.subList exprents 0 idx))
+                                                    (.clear (.subList exprents 0 idx))
+                                                    (.add
+                                                      (.getExprents open)
+                                                      (YieldExprent. value (.getExprType value)))
+                                                    (.replaceExprent
+                                                      parent
+                                                      value
+                                                      (SwitchExprent.
+                                                        sw
+                                                        (.getExprType value)
+                                                        false
+                                                        false))
+                                                    (let [^{:tag (List Statement)} tail
+                                                            (^:diamond ArrayList.
+                                                              (.subList items k (.size items)))
+                                                          ^:mutable ^Statement caseBody nil]
+                                                      (if (== k 0)
+                                                          (do
+                                                            (for-each [^StatEdge edge
+                                                                         (^:diamond ArrayList.
+                                                                           (.getAllPredecessorEdges
+                                                                             caseStat))]
+                                                              (.changeDestination edge open))
+                                                            (.removeWithKey
+                                                              (.getStats sw)
+                                                              (Integer/valueOf (.-id caseStat)))
+                                                            (.addWithKey
+                                                              (.getStats sw)
+                                                              open
+                                                              (Integer/valueOf (.-id open)))
+                                                            (.set (.getCaseStatements sw) 0 open)
+                                                            (.setParent open sw)
+                                                            (set! caseBody open))
+                                                          (let [first (cast Statement (.get tail 0))]
+                                                            (for-each [^StatEdge edge
+                                                                         (^:diamond ArrayList.
+                                                                           (.getAllPredecessorEdges
+                                                                             first))]
+                                                              (when (.noneMatch
+                                                                      (.stream tail)
+                                                                      (lambda Predicate ^boolean [^Statement st]
+                                                                        (.containsStatement
+                                                                          st
+                                                                          (.getSource edge))))
+                                                                (.changeDestination edge open)))
+                                                            (for-each [^Statement st tail]
+                                                              (.removeWithKey
+                                                                (.getStats caseStat)
+                                                                (Integer/valueOf (.-id st))))
+                                                            (.addWithKey
+                                                              (.getStats caseStat)
+                                                              open
+                                                              (Integer/valueOf (.-id open)))
+                                                            (.setParent open caseStat)
+                                                            (set! caseBody caseStat)))
+                                                      (let [switchParent (.getParent sw)
+                                                            ^:mutable ^Statement holder nil]
+                                                        (if-instance [^SequenceStatement parentSeq
+                                                                        switchParent]
+                                                          (let [at (.getIndexByKey
+                                                                     (.getStats parentSeq)
+                                                                     (Integer/valueOf (.-id sw)))]
+                                                            (loop [^int x 0]
+                                                              (when (< x (.size tail))
+                                                                (.addWithKeyAndIndex
+                                                                  (.getStats parentSeq)
+                                                                  (unchecked-add-int
+                                                                    (unchecked-add-int at 1)
+                                                                    x)
+                                                                  (cast Statement (.get tail x))
+                                                                  (Integer/valueOf
+                                                                    (.-id
+                                                                      (cast Statement (.get tail x)))))
+                                                                (.setParent
+                                                                  (cast Statement (.get tail x))
+                                                                  parentSeq)
+                                                                (recur (unchecked-inc-int x))))
+                                                            (set! holder parentSeq))
+                                                          (let [^{:tag (List Statement)} all
+                                                                  (^:diamond ArrayList.)]
+                                                            (.add all sw)
+                                                            (.addAll all tail)
+                                                            (set! holder (SequenceStatement. all))
+                                                            (.setParent holder switchParent)
+                                                            (.replaceWith sw holder)
+                                                            (.setAllParent holder)))
+                                                        (.setAllParent sw)
+                                                        (for-each [^StatEdge edge
+                                                                     (^:diamond ArrayList.
+                                                                       (.getAllSuccessorEdges sw))]
+                                                          (.removeSuccessor sw edge))
+                                                        (let [exit (StatEdge.
+                                                                     4
+                                                                     open
+                                                                     (cast Statement (.get tail 0))
+                                                                     sw)]
+                                                          (set! (.-canInline exit) false)
+                                                          (.addSuccessor open exit)
+                                                          (.addSuccessor
+                                                            sw
+                                                            (StatEdge.
+                                                              1
+                                                              sw
+                                                              (cast Statement (.get tail 0))
+                                                              holder))
+                                                          (for-each [^Statement st tail]
+                                                            (SwitchExpressionHelper/closeOn
+                                                              st
+                                                              sw
+                                                              holder)
+                                                            (when-not (identical? caseStat st)
+                                                              (SwitchExpressionHelper/closeOn
+                                                                st
+                                                                caseStat
+                                                                holder)))
+                                                          (.setPhantom sw true)
+                                                          (when (some? spill)
+                                                            (SwitchExpressionHelper/foldYieldTemp
+                                                              caseBody
+                                                              open))
+                                                          true))))))))))))))))))
+          false)))
+
+  (method ^:private ^:static loadedSlot ^int [^VarExprent var]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (or (nil? seq) (nil? (.-bytecode var)))
+          -1
+          (let [^:mutable ^int slot -1]
+            (loop [^int at (.nextSetBit (.-bytecode var) 0)]
+              (when (>= at 0)
+                (let [index (cast Integer (.get (.offsetToIndex seq) (Integer/valueOf at)))]
+                  (if (some? index)
+                      (let [instr (.getInstr seq (.intValue index))]
+                        (if (and (and (>= (.-opcode instr) 21) (<= (.-opcode instr) 25))
+                                 (> (.operandsCount instr) 0))
+                            (do
+                              (when (and (>= slot 0) (not (== slot (.operand instr 0))))
+                                (return -1))
+                              (set! slot (.operand instr 0))
+                              (recur (.nextSetBit (.-bytecode var) (unchecked-add-int at 1))))
+                            (recur (.nextSetBit (.-bytecode var) (unchecked-add-int at 1)))))
+                      (recur (.nextSetBit (.-bytecode var) (unchecked-add-int at 1)))))))
+            slot))))
+
+  (method ^:private ^:static foldSelectorTemp ^void [^SwitchStatement sw ^BasicBlockStatement head]
+    (let [^{:tag (List Exprent)} exprents (.getExprents head)]
+      (when-not (.isEmpty exprents)
+        (when-instance [^AssignmentExprent assign (.get
+                                                    exprents
+                                                    (unchecked-subtract-int (.size exprents) 1))]
+          (when-instance [^VarExprent temp (.getLeft assign)]
+            (when-not (some? (.getLVT temp))
+              (when-not (.isStack temp)
+                (when-instance [^SwitchHeadExprent switchHead (.getHeadexprent sw)]
+                  (when-instance [^VarExprent selector (.getValue switchHead)]
+                    (when-not (not (.equalsVersions selector temp))
+                      (let [^{:tag (List VarExprent)} exempt (^:diamond ArrayList.)]
+                        (.add exempt temp)
+                        (.add exempt selector)
+                        (let [^{:tag (List FunctionExprent)} tests (^:diamond ArrayList.)]
+                          (for-each [^{:tag (List Exprent)} values (.getCaseValues sw)]
+                            (for-each [^Exprent value values]
+                              (when-instance [^FunctionExprent func value]
+                                (when (identical?
+                                        (.getFuncType func)
+                                        FunctionExprent$FunctionType/INSTANCEOF)
+                                  (when-instance [^VarExprent checked (.get
+                                                                        (.getLstOperands func)
+                                                                        0)]
+                                    (when (.equalsVersions checked temp)
+                                      (.add exempt checked)
+                                      (.add tests func)))))))
+                          (when-not (.isVarReferenced
+                                      temp
+                                      (.getTopParent sw)
+                                      (cast VarExprent/1 (.toArray exempt (new VarExprent/1 0))))
+                            (.remove exprents (unchecked-subtract-int (.size exprents) 1))
+                            (for-each [^FunctionExprent func tests]
+                              (.set (.getLstOperands func) 0 (.getRight assign)))
+                            (.setValue switchHead (.getRight assign)))))))))))))))
+
+  (method ^:private ^:static spilledSlot ^boolean [^int/1 spill ^int slot]
+    (loop [^int k 0]
+      (if (< k (aget spill 1))
+          (if (== (aget spill (unchecked-add-int 2 k)) slot)
+              (return true)
+              (recur (unchecked-inc-int k)))
+          nil))
+    false)
+
+  (method ^:private ^:static foldYieldTemp ^void [^Statement caseBody ^BasicBlockStatement open]
+    (let [^{:tag (List Exprent)} exprents (.getExprents open)]
+      (when-instance [^YieldExprent yield (.get exprents
+                                                (unchecked-subtract-int (.size exprents) 1))]
+        (when-instance [^VarExprent temp (.getContent yield)]
+          (when-not (some? (.getLVT temp))
+            (if (>= (.size exprents) 2)
+                (when-instance [^AssignmentExprent assign (.get
+                                                            exprents
+                                                            (unchecked-subtract-int
+                                                              (.size exprents)
+                                                              2))]
+                  (when-instance [^VarExprent left (.getLeft assign)]
+                    (when (.equalsVersions left temp)
+                      (.remove exprents (unchecked-subtract-int (.size exprents) 2))
+                      (.set exprents
+                            (unchecked-subtract-int (.size exprents) 1)
+                            (YieldExprent. (.getRight assign) (.getRetType yield))))))
+                (when-instance [^SequenceStatement seq caseBody]
+                  (when-not (< (.size (.getStats seq)) 2)
+                    (when-not (not (identical? (.getLast (.getStats seq)) open))
+                      (when-instance [^SynchronizedStatement sync (.get
+                                                                    (.getStats seq)
+                                                                    (unchecked-subtract-int
+                                                                      (.size (.getStats seq))
+                                                                      2))]
+                        (let [^:mutable last (.getBody sync)]
+                          (while (and (instance? SequenceStatement last)
+                                      (not (.isEmpty (.getStats last))))
+                            (set! last (cast Statement (.getLast (.getStats last)))))
+                          (when-instance [^BasicBlockStatement inner last]
+                            (when (some? (.getExprents inner))
+                              (when-not (.isEmpty (.getExprents inner))
+                                (when-instance [^AssignmentExprent assign (.get
+                                                                            (.getExprents inner)
+                                                                            (unchecked-subtract-int
+                                                                              (.size
+                                                                                (.getExprents inner))
+                                                                              1))]
+                                  (when-instance [^VarExprent left (.getLeft assign)]
+                                    (when-not (not (.equalsVersions left temp))
+                                      (let [^{:tag (List StatEdge)} exits (.getAllSuccessorEdges
+                                                                            open)]
+                                        (when-not (not (== (.size exits) 1))
+                                          (let [exit (cast StatEdge (.get exits 0))]
+                                            (.set
+                                              (.getExprents inner)
+                                              (unchecked-subtract-int
+                                                (.size (.getExprents inner))
+                                                1)
+                                              (YieldExprent. (.getRight assign) (.getRetType yield)))
+                                            (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                                        (.getAllSuccessorEdges
+                                                                          inner))]
+                                              (.removeSuccessor inner edge))
+                                            (for-each [^StatEdge edge (^:diamond ArrayList.
+                                                                        (.getAllPredecessorEdges
+                                                                          open))]
+                                              (.removeSuccessor (.getSource edge) edge))
+                                            (.removeSuccessor open exit)
+                                            (let [moved (StatEdge.
+                                                          (.getType exit)
+                                                          inner
+                                                          (.getDestination exit)
+                                                          (.-closure exit))]
+                                              (set! (.-canInline moved) false)
+                                              (.addSuccessor inner moved)
+                                              (.removeWithKey
+                                                (.getStats seq)
+                                                (Integer/valueOf (.-id open))))))))))))))))))))))))
+
+  (method ^:private ^:static caseValue ^boolean [^Exprent node ^int start ^int end
+                                                 ^{:tag (List Exprent)} found]
+    (let [range (BitSet.)]
+      (.getBytecodeRange node range)
+      (cond
+        (.isEmpty range) true
+        (and (>= (.nextSetBit range 0) start) (< (unchecked-subtract-int (.length range) 1) end))
+          (do (.add found node) true)
+        :else
+          (do
+            (when (some? (.-bytecode node))
+              (let [at (.nextSetBit (.-bytecode node) start)]
+                (when (and (>= at 0) (< at end)) (return false))))
+            (for-each [^Exprent child (.getAllExprents node)]
+              (when-not (SwitchExpressionHelper/caseValue child start end found) (return false)))
+            true))))
+
+  (method ^:private ^:static parentOf ^Exprent [^Exprent node ^Exprent child]
+    (for-each [^Exprent e (.getAllExprents node)]
+      (when (identical? e child) (return node))
+      (let [found (SwitchExpressionHelper/parentOf e child)] (when (some? found) (return found))))
+    nil)
+
+  (method ^:private ^:static closeOn ^void [^Statement stat ^Statement from ^Statement to]
+    (for-each [^Statement child (.getStats stat)] (SwitchExpressionHelper/closeOn child from to))
+    (for-each [^StatEdge edge (.getAllSuccessorEdges stat)]
+      (when (identical? (.-closure edge) from) (.changeClosure edge to))))
+
   (method ^:public ^:static processSwitchExpressions ^boolean [^Statement root]
     (let [ret (SwitchExpressionHelper/processSwitchExpressionsRec root)]
       (when ret (SequenceHelper/condenseSequences root))
@@ -43,11 +483,13 @@
       (when (instance? SwitchStatement stat)
         (set! ret
               (let [a-3 ret
-                    b-4 (or (or (SwitchExpressionHelper/splitStackJoin (cast SwitchStatement stat))
-                                (SwitchExpressionHelper/processStatement
+                    b-4 (or (or (or (SwitchExpressionHelper/splitStackJoin
+                                      (cast SwitchStatement stat))
+                                    (SwitchExpressionHelper/processStatement
+                                      (cast SwitchStatement stat)))
+                                (SwitchExpressionHelper/processReturnedSwitch
                                   (cast SwitchStatement stat)))
-                            (SwitchExpressionHelper/processReturnedSwitch
-                              (cast SwitchStatement stat)))]
+                            (SwitchExpressionHelper/splitInlinedYield (cast SwitchStatement stat)))]
                 (or a-3 b-4))))
       (set! ret (let [a-5 ret b-6 (SwitchExpressionHelper/hoistPhantomHead stat)] (or a-5 b-6)))
       ret))
@@ -1070,9 +1512,30 @@
                   (let [store (.-bytecode assign)]
                     (when (or (nil? store) (.isEmpty store)) (return false))
                     (when-not (and (some? seq) (not (SwitchExpressionHelper/storesLocal seq store)))
+                      (when (and (some? seq) (SwitchExpressionHelper/storesInBlocks seq store stat))
+                        (return true))
                       (when (.intersects stores store) (return false))
                       (.or stores store)))))))))
       (> (.cardinality stores) 1)))
+
+  (method ^:private ^:static storesInBlocks ^boolean [^FullInstructionSequence seq ^BitSet offsets
+                                                      ^Statement stat]
+    (let [own (BitSet.)]
+      (SwitchExpressionHelper/collectBlockOffsets stat own)
+      (loop [^int i 0]
+        (when (< i (.length seq))
+          (let [instr (.getInstr seq i)]
+            (if (and (and (and (.get offsets (.-startOffset instr)) (>= (.-opcode instr) 54))
+                          (<= (.-opcode instr) 78))
+                     (.get own (.-startOffset instr)))
+                (return true)
+                (recur (unchecked-inc-int i))))))
+      false))
+
+  (method ^:private ^:static collectBlockOffsets ^void [^Statement stat ^BitSet own]
+    (when-instance [^BasicBlockStatement block stat]
+      (for-each [^Integer offset (.getInstrOldOffsets (.getBlock block))] (.set own offset)))
+    (for-each [^Statement st (.getStats stat)] (SwitchExpressionHelper/collectBlockOffsets st own)))
 
   (method ^:private ^:static storesLocal ^boolean [^FullInstructionSequence seq ^BitSet offsets]
     (loop [^int i 0]

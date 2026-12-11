@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/InitializerProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/InitializerProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0016-desugared-method-references.patch jvm/alliin/patches/0019-static-block-lambdas.patch jvm/alliin/patches/0035-qualified-super-call.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
@@ -162,7 +162,8 @@
                 (set! index (unchecked-inc-int index)))))))))
 
   (method ^:private ^:static naturalOuterArguments ^boolean [^InvocationExprent invExpr
-                                                             ^{:tag (List VarVersionPair)} mask]
+                                                             ^{:tag (List VarVersionPair)} mask
+                                                             ^ClassWrapper wrapper]
     (if (nil? mask)
         true
         (let [^{:tag (List Exprent)} params (.getLstParameters invExpr)]
@@ -172,6 +173,10 @@
                     (let [param (cast Exprent (.get params i))]
                       (when-instance [^FieldExprent field param]
                         (when-not (.startsWith (.getName field) "this$") (return false)))
+                      (when (== i 0)
+                        (when-instance [^VarExprent var param]
+                          (when-not (InitializerProcessor/isOwnOuterInstance wrapper var)
+                            (return false))))
                       (if (and (not (instance? VarExprent param))
                                (not (instance? FieldExprent param)))
                           (return false)
@@ -179,6 +184,30 @@
                     (recur (unchecked-inc-int i)))
                 nil))
           true)))
+
+  (method ^:private ^:static isOwnOuterInstance ^boolean [^ClassWrapper wrapper ^VarExprent var]
+    (let [node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                           (.-qualifiedName (.getClassStruct wrapper))))]
+      (if (or (nil? node) (nil? (.-parent node)))
+          true
+          (let [^:mutable ^boolean inner false]
+            (cond
+              (identical? (.-type node) ClassesProcessor$ClassNode$Type/MEMBER)
+                (set! inner
+                      (and (== (bit-and-int (.-access node) 8) 0)
+                           (not (.hasModifier (.getClassStruct wrapper) 8))))
+              (or (identical? (.-type node) ClassesProcessor$ClassNode$Type/LOCAL)
+                  (identical? (.-type node) ClassesProcessor$ClassNode$Type/ANONYMOUS))
+                (let [^StructMethod enclosing (when (some? (.-enclosingMethod node))
+                                                (.getMethod
+                                                  (.-classStruct (.-parent node))
+                                                  (.-enclosingMethod node)))]
+                  (set! inner (or (nil? enclosing) (not (.hasModifier enclosing 8)))))
+              :else (set! inner false))
+            (let [type (.getVarType var)]
+              (and (and (and inner (some? type)) (identical? (.-type type) CodeType/OBJECT))
+                   (.equals (.-qualifiedName (.-classStruct (.-parent node))) (.-value type))))))))
 
   (method ^:private ^:static hideEmptySuper ^void [^ClassWrapper wrapper]
     (for-each [^MethodWrapper method (.getMethods wrapper)]
@@ -218,7 +247,7 @@
                                   (not (NewExprent/writesLibraryQualifier
                                          (.getClassname invExpr)
                                          (.getLstParameters invExpr))))
-                             (InitializerProcessor/naturalOuterArguments invExpr mask))
+                             (InitializerProcessor/naturalOuterArguments invExpr mask wrapper))
                     (^[int] List/.remove (.getExprents firstData) 0))))))))))
 
   (method ^:public ^:static hideInitalizers ^void [^ClassWrapper wrapper]
@@ -291,13 +320,16 @@
 
   (method ^:public ^:static staticBlockAnchor ^int [^StructClass cl]
     (let [^{:tag (VBStyleCollection StructMethod String)} methods (.getMethods cl)
-          ^:mutable ^int position -1]
+          ^:mutable ^int position -1
+          ^:mutable ^int last -1]
       (loop [^int i 0]
         (if (< i (.size methods))
             (if (.startsWith (.getName (cast StructMethod (.get methods i))) "lambda$static$")
                 (do
-                  (when (>= position 0) (return -1))
-                  (set! position i)
+                  (when (and (>= position 0) (not (== last (unchecked-subtract-int i 1))))
+                    (return -1))
+                  (set! position (if (< position 0) i position))
+                  (set! last i)
                   (recur (unchecked-inc-int i)))
                 (recur (unchecked-inc-int i)))
             nil))
@@ -308,26 +340,28 @@
             (loop [^int i 0]
               (when (< i (.size methods))
                 (let [name (.getName (cast StructMethod (.get methods i)))]
-                  (if (and (and (not (== i position)) (.startsWith name "lambda$"))
+                  (if (and (and (or (< i position) (> i last)) (.startsWith name "lambda$"))
                            (> (.lastIndexOf name 36) 6))
-                      (let [ownerName (.substring name 7 (.lastIndexOf name 36))
-                            ^:mutable ^int owner -1]
-                        (loop [^int j 0]
-                          (if (< j (.size methods))
-                              (if (.equals (.getName (cast StructMethod (.get methods j)))
-                                           ownerName)
-                                  (do
-                                    (when (>= owner 0) (return -1))
-                                    (set! owner j)
+                      (let [^:mutable ownerName (.substring name 7 (.lastIndexOf name 36))]
+                        (when (.equals ownerName "new") (set! ownerName "<init>"))
+                        (let [^:mutable ^int owner -1]
+                          (loop [^int j 0]
+                            (if (< j (.size methods))
+                                (if (.equals (.getName (cast StructMethod (.get methods j)))
+                                             ownerName)
+                                    (do
+                                      (when (and (>= owner 0) (not (.equals ownerName "<init>")))
+                                        (return -1))
+                                      (set! owner (if (< owner 0) j owner))
+                                      (recur (unchecked-inc-int j)))
                                     (recur (unchecked-inc-int j)))
-                                  (recur (unchecked-inc-int j)))
-                              nil))
-                        (when (< owner 0) (return -1))
-                        (if (< i position)
-                            (do
-                              (set! before (if (< before 0) owner (Math/min before owner)))
-                              (recur (unchecked-inc-int i)))
-                            (do (set! after (Math/max after owner)) (recur (unchecked-inc-int i)))))
+                                nil))
+                          (when (< owner 0) (return -1))
+                          (if (< i position)
+                              (do
+                                (set! before (if (< before 0) owner (Math/min before owner)))
+                                (recur (unchecked-inc-int i)))
+                              (do (set! after (Math/max after owner)) (recur (unchecked-inc-int i))))))
                       (recur (unchecked-inc-int i))))))
             (if (and (>= before 0) (< after before)) before -1)))))
 
@@ -889,7 +923,8 @@
             (let [child (cast ClassesProcessor$ClassNode
                               (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
                                     (.-value (.getNewType newExpr))))]
-              (when (some? child)
+              (when (and (some? child)
+                         (not (identical? (.-type child) ClassesProcessor$ClassNode$Type/LAMBDA)))
                 (let [attr (cast StructEnclosingMethodAttribute
                                  (.getAttribute (.-classStruct child)
                                                 StructGeneralAttribute/ATTRIBUTE_ENCLOSING_METHOD))]

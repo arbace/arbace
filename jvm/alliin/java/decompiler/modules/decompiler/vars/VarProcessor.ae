@@ -1,8 +1,9 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/vars/VarProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/vars/VarProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0012-declared-below-higher-slot.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler.vars)
 
-(import '(decompiler.main DecompilerContext)
+(import '(decompiler.code JumpInstruction)
+        '(decompiler.main DecompilerContext)
         '(decompiler.main.collectors VarNamesCollector)
         '(decompiler.modules.decompiler.exps AssignmentExprent Exprent VarExprent)
         '(decompiler.modules.decompiler.flow DirectGraph$ExprentIterator)
@@ -129,11 +130,49 @@
       (set! (.-varVersions this) (VarVersionsProcessor. (.-method this) (.-methodDescriptor this)))
       (.setVarVersions (.-varVersions this) root oldProcessor)))
 
+  (field ^:private ^int/1 codeOffsets)
+
+  (field ^:private ^{:tag (Map Integer Integer)} jumpTargets)
+
+  (field ^:private ^BitSet conditionalJumps)
+
+  (method ^:public isConditionalJump ^boolean [this ^int offset]
+    (and (some? (.-conditionalJumps this)) (.get (.-conditionalJumps this) offset)))
+
+  (method ^:public getCodeOffsets ^int/1 [this] (.-codeOffsets this))
+
+  (method ^:public getJumpTargets ^{:tag (Map Integer Integer)} [this]
+    (.-jumpTargets this))
+
   (method ^:public setVarDefinitions ^void [this ^RootStatement root]
-    (set! (.-mapVarNames this) (^:diamond HashMap.))
-    (let [varDef (VarDefinitionHelper. root (.-method this) this)]
-      (.setVarDefinitions varDef)
-      (.putAll (.-clashingNames this) (.getClashingNames varDef))))
+    (let [seq (.getInstructionSequence (.-method this))]
+      (when (and (some? seq) (nil? (.-codeOffsets this)))
+        (set! (.-codeOffsets this) (new int/1 (unchecked-add-int (.length seq) 1)))
+        (set! (.-jumpTargets this) (^:diamond HashMap.))
+        (set! (.-conditionalJumps this) (BitSet.))
+        (loop [^int i 0]
+          (when (< i (.length seq))
+            (let [instr (.getInstr seq i)]
+              (aset (.-codeOffsets this) i (.-startOffset instr))
+              (if (instance? JumpInstruction instr)
+                  (do
+                    (.put (.-jumpTargets this)
+                          (.-startOffset instr)
+                          (unchecked-add-int (.-startOffset instr) (.operand instr 0)))
+                    (if (and (and (and (not (== (.-opcode instr) 167))
+                                       (not (== (.-opcode instr) 200)))
+                                  (not (== (.-opcode instr) 168)))
+                             (not (== (.-opcode instr) 201)))
+                        (do
+                          (.set (.-conditionalJumps this) (.-startOffset instr))
+                          (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i))))
+                  (recur (unchecked-inc-int i))))))
+        (aset (.-codeOffsets this) (.length seq) Integer/MAX_VALUE))
+      (set! (.-mapVarNames this) (^:diamond HashMap.))
+      (let [varDef (VarDefinitionHelper. root (.-method this) this)]
+        (.setVarDefinitions varDef)
+        (.putAll (.-clashingNames this) (.getClashingNames varDef)))))
 
   (method ^:public setDebugVarNames ^void [this ^RootStatement root
                                            ^{:tag (Map VarVersionPair String)} mapDebugVarNames]
@@ -248,6 +287,8 @@
 
   (method ^:public reorderDefinitions ^void [this ^RootStatement root]
     (let [helper (VarDefinitionHelper. root (.-method this) this false)]
+      (.hoistOutOfUnclosedLoops helper root)
+      (.hoistBelowHigherSlot helper root)
       (.orderScopeDefinitions helper root)
       (.declareUnusedSlots helper root)
       (.declareScopeHoles helper root)

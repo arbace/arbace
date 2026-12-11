@@ -1,10 +1,11 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/StackVarsProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/StackVarsProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0010-empty-switch-selector.patch jvm/alliin/patches/0014-store-in-compound-operand.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
 (import '(decompiler.code ExceptionHandler FullInstructionSequence)
         '(decompiler.main ClassesProcessor$ClassNode DecompilerContext)
-        '(decompiler.modules.decompiler.exps AssignmentExprent
+        '(decompiler.modules.decompiler.exps ArrayExprent
+                                             AssignmentExprent
                                              ConstExprent
                                              Exprent
                                              FieldExprent
@@ -161,6 +162,10 @@
                                               (cast Exprent (.get owners read))
                                               (cast Exprent (.get order read))
                                               (.getRight assign))
+                                            (SecondaryFunctionsHelper/compoundAfterFold
+                                              block
+                                              next
+                                              nil)
                                             (if (not (StackVarsProcessor/mentions next temp))
                                                 (do
                                                   (when (some? (.-bytecode current))
@@ -227,6 +232,9 @@
                       (when (instance? ConstExprent node) (set! i (unchecked-inc-int i)) (continue)))
                   (when (instance? ConstExprent node) (set! i (unchecked-inc-int i)) (continue)))
               (when (instance? ConstExprent node) (set! i (unchecked-inc-int i)) (continue)))
+            (when-instance [^AssignmentExprent target (.get owners i)]
+              (when (identical? (.getLeft target) node)
+                (when (instance? ArrayExprent node) (set! i (unchecked-inc-int i)) (continue))))
             (when-instance [^VarExprent var node]
               (when-not (.isDefinition var)
                 (when-not (.contains written (Integer/valueOf (.getIndex var)))
@@ -662,7 +670,12 @@
                                          (.getFuncType func)
                                          FunctionExprent$FunctionType/CAST))
                                   (instance? InvocationExprent (.get (.getLstOperands func) 0)))
-                                (StackVarsProcessor/setRet ret -1 changed)
+                                (do
+                                  (StackVarsProcessor/markEmptySwitchSelector
+                                    (cast Exprent (.get lstExprents index))
+                                    left
+                                    right)
+                                  (StackVarsProcessor/setRet ret -1 changed))
                               :else
                                 (do
                                   (.remove lstExprents index)
@@ -671,10 +684,21 @@
                                 (do
                                   (.remove lstExprents index)
                                   (StackVarsProcessor/setRet ret index 1))
-                                (StackVarsProcessor/setRet ret -1 changed)))
+                                (do
+                                  (StackVarsProcessor/markEmptySwitchSelector
+                                    (cast Exprent (.get lstExprents index))
+                                    left
+                                    right)
+                                  (StackVarsProcessor/setRet ret -1 changed))))
                         (and (.isStack left) (instance? FieldExprent right))
                           (do (.remove lstExprents index) (StackVarsProcessor/setRet ret index 1))
-                        :else (StackVarsProcessor/setRet ret -1 changed))
+                        :else
+                          (do
+                            (StackVarsProcessor/markEmptySwitchSelector
+                              (cast Exprent (.get lstExprents index))
+                              left
+                              right)
+                            (StackVarsProcessor/setRet ret -1 changed)))
                       (let [useflags (.getExprentUse right)]
                         (cond
                           (StackVarsProcessor/storedBeforeUse lstExprents index left right)
@@ -1777,141 +1801,125 @@
               (when (>= i 0)
                 (if-instance [^AssignmentExprent assign (.get exprents i)]
                   (if (nil? (.getCondType assign))
-                      (if-instance [^VarExprent target (.getLeft assign)]
-                        (if (not (.isStack target))
-                            (if (not (.isDefinition target))
-                                (if (some? (.-bytecode assign))
-                                    (if (not (.isEmpty (.-bytecode assign)))
-                                        (let [^:mutable at (unchecked-add-int i 1)]
-                                          (while (< at (.size exprents))
-                                            (if-instance [^VarExprent declared (.get exprents at)]
-                                              (when-not (.isDefinition declared) (break))
-                                              (break))
-                                            (set! at (unchecked-inc-int at)))
-                                          (if (< at (.size exprents))
-                                              (let [next (cast Exprent (.get exprents at))
-                                                    span (BitSet.)]
-                                                (.getBytecodeRange next span)
-                                                (let [store (.nextSetBit (.-bytecode assign) 0)]
-                                                  (if (and
-                                                        (and
-                                                          (not (.isEmpty span))
-                                                          (< (.nextSetBit span 0) store))
-                                                        (>
-                                                          (.length span)
-                                                          (.length (.-bytecode assign))))
-                                                      (let [^{:tag (List Exprent)} order
-                                                              (^:diamond ArrayList.)
-                                                            ^{:tag (List Exprent)} owners
-                                                              (^:diamond ArrayList.)]
-                                                        (StackVarsProcessor/evaluationOrder
-                                                          next
-                                                          nil
-                                                          order
-                                                          owners)
-                                                        (let [^:mutable ^int read -1
-                                                              ^:mutable ^int last -1]
-                                                          (loop [^int j 0]
-                                                            (if (< j (.size order))
-                                                                (if (some? (.get owners j))
-                                                                    (let [range (BitSet.)]
-                                                                      (.getBytecodeRange
-                                                                        (cast
+                      (if (StackVarsProcessor/dupStoreTarget (.getLeft assign))
+                          (if (some? (.-bytecode assign))
+                              (if (not (.isEmpty (.-bytecode assign)))
+                                  (let [^:mutable at (unchecked-add-int i 1)]
+                                    (while (< at (.size exprents))
+                                      (if-instance [^VarExprent declared (.get exprents at)]
+                                        (when-not (.isDefinition declared) (break))
+                                        (break))
+                                      (set! at (unchecked-inc-int at)))
+                                    (if (< at (.size exprents))
+                                        (let [next (cast Exprent (.get exprents at))
+                                              span (BitSet.)]
+                                          (.getBytecodeRange next span)
+                                          (let [store (.nextSetBit (.-bytecode assign) 0)]
+                                            (if (and
+                                                  (and
+                                                    (not (.isEmpty span))
+                                                    (< (.nextSetBit span 0) store))
+                                                  (> (.length span) (.length (.-bytecode assign))))
+                                                (let [^{:tag (List Exprent)} order
+                                                        (^:diamond ArrayList.)
+                                                      ^{:tag (List Exprent)} owners
+                                                        (^:diamond ArrayList.)]
+                                                  (StackVarsProcessor/evaluationOrder
+                                                    next
+                                                    nil
+                                                    order
+                                                    owners)
+                                                  (let [^:mutable ^int read -1
+                                                        ^:mutable ^int last -1]
+                                                    (loop [^int j 0]
+                                                      (if (< j (.size order))
+                                                          (if (some? (.get owners j))
+                                                              (let [range (BitSet.)]
+                                                                (.getBytecodeRange
+                                                                  (cast Exprent (.get order j))
+                                                                  range)
+                                                                (if (and
+                                                                      (and
+                                                                        (not (.isEmpty range))
+                                                                        (<= (.length range) store))
+                                                                      (> (.length range) last))
+                                                                    (do
+                                                                      (set! last (.length range))
+                                                                      (set! read j)
+                                                                      (recur (unchecked-inc-int j)))
+                                                                    (recur (unchecked-inc-int j))))
+                                                              (recur (unchecked-inc-int j)))
+                                                          nil))
+                                                    (if (and
+                                                          (>= read 0)
+                                                          (.equals
+                                                            (cast Exprent (.get order read))
+                                                            (.getRight assign)))
+                                                        (if-instance [^AssignmentExprent stored
+                                                                        (.get owners read)]
+                                                          (if (identical?
+                                                                (.getLeft stored)
+                                                                (.get order read))
+                                                              (recur (unchecked-dec-int i))
+                                                              (let [old (cast
                                                                           Exprent
-                                                                          (.get order j))
-                                                                        range)
-                                                                      (if (and
-                                                                            (and
-                                                                              (not (.isEmpty range))
-                                                                              (<=
-                                                                                (.length range)
-                                                                                store))
-                                                                            (> (.length range) last))
-                                                                          (do
-                                                                            (set!
-                                                                              last
-                                                                              (.length range))
-                                                                            (set! read j)
-                                                                            (recur
-                                                                              (unchecked-inc-int j)))
-                                                                          (recur
-                                                                            (unchecked-inc-int j))))
-                                                                    (recur (unchecked-inc-int j)))
-                                                                nil))
-                                                          (if (and
-                                                                (>= read 0)
-                                                                (.equals
-                                                                  (cast Exprent (.get order read))
-                                                                  (.getRight assign)))
-                                                              (if-instance [^AssignmentExprent stored
-                                                                              (.get owners read)]
-                                                                (if (identical?
-                                                                      (.getLeft stored)
-                                                                      (.get order read))
-                                                                    (recur (unchecked-dec-int i))
-                                                                    (let [old (cast
-                                                                                Exprent
-                                                                                (.get order read))]
+                                                                          (.get order read))]
+                                                                (.replaceExprent
+                                                                  (cast Exprent (.get owners read))
+                                                                  old
+                                                                  assign)
+                                                                (if (StackVarsProcessor/mentionsNode
+                                                                      next
+                                                                      old)
+                                                                    (do
                                                                       (.replaceExprent
                                                                         (cast
                                                                           Exprent
                                                                           (.get owners read))
-                                                                        old
-                                                                        assign)
-                                                                      (if (StackVarsProcessor/mentionsNode
-                                                                            next
-                                                                            old)
-                                                                          (do
-                                                                            (.replaceExprent
-                                                                              (cast
-                                                                                Exprent
-                                                                                (.get owners read))
-                                                                              assign
-                                                                              old)
-                                                                            (recur
-                                                                              (unchecked-dec-int i)))
-                                                                          (do
-                                                                            (.remove exprents i)
-                                                                            (set! found true)
-                                                                            (recur
-                                                                              (unchecked-dec-int i))))))
-                                                                (let [old (cast
-                                                                            Exprent
-                                                                            (.get order read))]
+                                                                        assign
+                                                                        old)
+                                                                      (recur (unchecked-dec-int i)))
+                                                                    (do
+                                                                      (.remove exprents i)
+                                                                      (set! found true)
+                                                                      (recur (unchecked-dec-int i))))))
+                                                          (let [old (cast Exprent (.get order read))]
+                                                            (.replaceExprent
+                                                              (cast Exprent (.get owners read))
+                                                              old
+                                                              assign)
+                                                            (if (StackVarsProcessor/mentionsNode
+                                                                  next
+                                                                  old)
+                                                                (do
                                                                   (.replaceExprent
                                                                     (cast
                                                                       Exprent
                                                                       (.get owners read))
-                                                                    old
-                                                                    assign)
-                                                                  (if (StackVarsProcessor/mentionsNode
-                                                                        next
-                                                                        old)
-                                                                      (do
-                                                                        (.replaceExprent
-                                                                          (cast
-                                                                            Exprent
-                                                                            (.get owners read))
-                                                                          assign
-                                                                          old)
-                                                                        (recur
-                                                                          (unchecked-dec-int i)))
-                                                                      (do
-                                                                        (.remove exprents i)
-                                                                        (set! found true)
-                                                                        (recur
-                                                                          (unchecked-dec-int i))))))
-                                                              (recur (unchecked-dec-int i)))))
-                                                      (recur (unchecked-dec-int i)))))
-                                              (recur (unchecked-dec-int i))))
-                                        (recur (unchecked-dec-int i)))
-                                    (recur (unchecked-dec-int i)))
-                                (recur (unchecked-dec-int i)))
-                            (recur (unchecked-dec-int i)))
-                        (recur (unchecked-dec-int i)))
+                                                                    assign
+                                                                    old)
+                                                                  (recur (unchecked-dec-int i)))
+                                                                (do
+                                                                  (.remove exprents i)
+                                                                  (set! found true)
+                                                                  (recur (unchecked-dec-int i))))))
+                                                        (recur (unchecked-dec-int i)))))
+                                                (recur (unchecked-dec-int i)))))
+                                        (recur (unchecked-dec-int i))))
+                                  (recur (unchecked-dec-int i)))
+                              (recur (unchecked-dec-int i)))
+                          (recur (unchecked-dec-int i)))
                       (recur (unchecked-dec-int i)))
                   (recur (unchecked-dec-int i)))))
             found))))
+
+  (method ^:private ^:static dupStoreTarget ^boolean [^Exprent left]
+    (if-instance [^VarExprent target left]
+      (and (not (.isStack target)) (not (.isDefinition target)))
+      (if-instance [^FieldExprent field left]
+        (or (nil? (.getInstance field))
+            (if-instance [^VarExprent owner (.getInstance field)] (not (.isStack owner)) false))
+        false)))
 
   (method ^:private ^:static mentionsNode ^boolean [^Exprent root ^Exprent node]
     (for-each [^Exprent current (.getAllExprents root true true)]
@@ -1974,4 +1982,16 @@
 
     (method ^:public inlineRegularVars ^StackSimplifyOptions [this]
       (set! (.-inlineRegularVars this) true)
-      this)))
+      this))
+
+  (method ^:private ^:static markEmptySwitchSelector ^void [^Exprent exprent ^VarExprent left
+                                                            ^Exprent right]
+    (when-instance [^AssignmentExprent assign exprent]
+      (when (nil? (.getCondType assign))
+        (when (.isStack left)
+          (when (nil? (.getLVT left))
+            (if-instance [^FunctionExprent func right]
+              (when-not (or (.isPPMM (.getFuncType func))
+                            (identical? (.getFuncType func) FunctionExprent$FunctionType/CAST))
+                (when-not (instance? ConstExprent right) (.setEmptySwitchSelector assign)))
+              (when-not (instance? ConstExprent right) (.setEmptySwitchSelector assign)))))))))

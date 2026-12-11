@@ -1,0 +1,405 @@
+alliin 6b82f937's decompiler, Arbace's patch 0012 (the decompiler route's t03299, t03426, t03673, t03698, t03795, the census
+of 2026-12-11's pattern C; bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+Locals declared ahead of their first assignment, as javac's slots and jumps show. Four gaps of alliin's declaration placement,
+each closed in VarDefinitionHelper (VarProcessor.reorderDefinitions runs the two new passes first):
+- orderScopeDefinitions records a gap below a loop's init slot only once a first free slot is known, and the method's scope
+  began with none, so int i; for (int j ...) ...; for (i = 0; ...) after the parameters was declared at i's first assignment,
+  a slot down: the method's scope now starts past its parameters' slots.
+- javac gives a local the lowest slot free where it is declared, so a local whose slot is lower than that of a local already in
+  scope where the decompiler declared it was declared before that local, in its block (int k; int j = 1; ... for (k = j; ...),
+  printed for (int k = j; ...) under int j). hoistBelowHigherSlot moves such a declaration to just before the first local in
+  scope with a higher slot, its initialiser left in place as an assignment (a loop's init or a definition). Only a declaration
+  whose slot contradicts the scope moves: a decompilation whose slots are javac's has none.
+- where javac closes a scope whose local is assigned it resolves the jumps pending there (Code.endScope's curCP), so a for loop
+  that declares its init's local has its condition's exit jumps land just past its back edge. hoistOutOfUnclosedLoops: a for
+  loop whose condition exits elsewhere (an enclosing loop's head, through a chain of gotos) declared its local outside the
+  statements that jump passes over (int i2; while (...) { if (...) { for (i2 = 2; ...) } }, printed for (int i2 = 2; ...)); the
+  jumps' targets are kept by VarProcessor.setVarDefinitions while the method's instructions are.
+- the unused slots from the parameters up (locals declared and never used) were declared before the method's first list of
+  declarations, and with a synchronized statement first (its lock javac's first allocated slot) not at all: they are declared
+  ahead of that synchronized statement, the whole run of them.
+
+--- a/decompiler/modules/decompiler/vars/VarDefinitionHelper.java
++++ b/decompiler/modules/decompiler/vars/VarDefinitionHelper.java
+@@ -872,13 +872,269 @@ public class VarDefinitionHelper {
+         }
+     }
+ 
++    // Arbace's patch 0012 (the decompiler route's t03795): a for loop's init declares a local (for (int i2 = 2; ...)) that the
++    // class file shows was declared outside the loop (int i2; ... for (i2 = 2; ...)). Where javac closes a scope whose local is
++    // assigned, it resolves the jumps pending there (Code.endScope's curCP), so a loop that declares its init's local has its
++    // condition's exit jumps land just past the loop's back edge. A condition's exit jump that lands anywhere else (an
++    // enclosing loop's head, straight through a chain of gotos) shows that no such scope closed there: the declaration moves out
++    // of the loop and out of every enclosing statement whose code ends with the loop's, just before the outermost of them;
++    // hoistBelowHigherSlot and orderScopeDefinitions then place it by its slot
++    public void hoistOutOfUnclosedLoops(Statement root) {
++        int[] offsets = this.varproc.getCodeOffsets();
++        Map<Integer, Integer> jumps = this.varproc.getJumpTargets();
++        if (offsets == null || jumps == null) {
++            return;
++        }
++
++        List<Statement> stats = new ArrayList<>();
++        collectStatements(root, stats);
++        for (Statement stat : stats) {
++            if (stat instanceof DoStatement loop && loop.getLooptype() == DoStatement.Type.FOR && loop.getConditionExprent() != null
++                && loop.getInitExprent() instanceof AssignmentExprent init && init.getLeft() instanceof VarExprent var && var.isDefinition()
++                && this.slotOf(var) != null) {
++                int end = this.codeEnd(offsets, loop);
++                int target = end == Integer.MAX_VALUE ? -1 : this.exitElsewhere(offsets, jumps, loop, end);
++                if (target < 0) {
++                    continue;
++                }
++
++                // out of the enclosing statements the jump passes over: up to the enclosing loop whose head it lands on, or
++                // those that end at or before where it lands
++                Statement outer = loop;
++                if (target < loop.getStartEndRange().start) {
++                    while (outer.getParent() != null && !(outer instanceof DoStatement && outer != loop && outer.getStartEndRange().start <= target)) {
++                        outer = outer.getParent();
++                    }
++                } else {
++                    while (outer.getParent() != null && !(outer.getParent() instanceof RootStatement) && this.codeEnd(offsets, outer.getParent()) <= target) {
++                        outer = outer.getParent();
++                    }
++                }
++
++                // declared before the outermost (in the sequence that holds it), or at the start of the outermost when it is the
++                // method's own sequence
++                if (outer == loop || outer instanceof RootStatement || !(outer.getParent() instanceof SequenceStatement || outer instanceof SequenceStatement)) {
++                    continue;
++                }
++
++                var.setDefinition(false);
++                VarExprent decl = (VarExprent)var.copy();
++                decl.setDefinition(true);
++                outer.getVarDefinitions().add(decl);
++            }
++        }
++    }
++
++    private static void collectStatements(Statement stat, List<Statement> out) {
++        out.add(stat);
++        for (Statement st : stat.getStats()) {
++            collectStatements(st, out);
++        }
++    }
++
++    // the condition's conditional jumps out of the loop's code: where the first lands that lands elsewhere than the loop's end,
++    // else -1
++    private int exitElsewhere(int[] offsets, Map<Integer, Integer> jumps, DoStatement loop, int end) {
++        BitSet cond = new BitSet();
++        loop.getConditionExprent().getBytecodeRange(cond);
++        StartEndPair range = loop.getStartEndRange();
++        if (cond.isEmpty() || range == null) {
++            return -1;
++        }
++
++        // the condition's offsets and the instruction after its last, its jump when the condition's range leaves it out
++        int last = cond.length() - 1;
++        int index = Arrays.binarySearch(offsets, 0, offsets.length - 1, last);
++        int after = index >= 0 && index + 1 < offsets.length - 1 ? offsets[index + 1] : -1;
++        for (Map.Entry<Integer, Integer> jump : jumps.entrySet()) {
++            int at = jump.getKey();
++            int to = jump.getValue();
++            if ((cond.get(at) || at == after) && this.varproc.isConditionalJump(at) && (to < range.start || to >= end) && to != end) {
++                return to;
++            }
++        }
++
++        return -1;
++    }
++
++    // the offset past a statement's code: past the instruction its last offset falls in, and past the gotos that follow it (a
++    // loop's back edge), which javac's ranges cover and the statements' offsets do not
++    private int codeEnd(int[] offsets, Statement stat) {
++        StartEndPair range = stat.getStartEndRange();
++        if (range == null || range.end < 0) {
++            return Integer.MAX_VALUE;
++        }
++
++        int index = Arrays.binarySearch(offsets, 0, offsets.length - 1, range.end);
++        if (index < 0) {
++            index = -index - 2;
++        }
++
++        if (index < 0) {
++            return Integer.MAX_VALUE;
++        }
++
++        Map<Integer, Integer> jumps = this.varproc.getJumpTargets();
++        int i = index + 1;
++        while (i < offsets.length - 1 && jumps.containsKey(offsets[i]) && jumps.get(offsets[i]) <= range.end && !this.varproc.isConditionalJump(offsets[i])) {
++            i++;
++        }
++
++        return offsets[i];
++    }
++
++    // Arbace's patch 0012 (the decompiler route's t03426, t03673): javac gives a local the lowest slot free where it is declared,
++    // so a local whose slot is lower than that of a local already in scope where the decompiler declared it was declared before
++    // that local, in that local's block: int k; int j = 1; ... for (k = j; ...), where for (int k = j; ...) under int j takes the
++    // slot above j's. Its declaration moves to just before the first local in scope with a higher slot (its initialiser stays
++    // where it was, an assignment); a placeholder of an unused slot is declared later (declareUnusedSlots, declareScopeHoles).
++    // Only a declaration whose slot contradicts the scope moves: one that javac's slots agree with is never touched
++    public void hoistBelowHigherSlot(Statement root) {
++        if (this.mt.getLocalVariableAttr() == null) {
++            return;
++        }
++
++        boolean moved = true;
++        for (int round = 0; moved && round < 64; round++) {
++            moved = this.hoistBelowHigherSlot(root, new ArrayList<>());
++        }
++    }
++
++    // a declaration in scope: its list (null for a loop's init), its position, its statement and its slot
++    private record ScopedDef(List<Exprent> list, VarExprent var, Statement holder, int slot) {
++    }
++
++    private boolean hoistBelowHigherSlot(Statement stat, List<ScopedDef> scope) {
++        int mark = scope.size();
++        ScopedDef initDef = null;
++        try {
++            for (List<Exprent> lst : Arrays.asList(stat.getVarDefinitions(), stat.getExprents())) {
++                if (lst != null && this.scanList(lst, stat, scope)) {
++                    return true;
++                }
++            }
++
++            if (stat instanceof DoStatement loop && loop.getInitExprent() instanceof AssignmentExprent init && init.getLeft() instanceof VarExprent var && var.isDefinition()) {
++                if (this.hoistOver(var, null, loop, scope)) {
++                    return true;
++                }
++
++                Integer slot = this.slotOf(var);
++                if (slot != null) {
++                    initDef = new ScopedDef(null, var, loop, slot);
++                    scope.add(initDef);
++                }
++            }
++
++            // a sequence's children share its scope one after another; any other statement's children each open their own
++            boolean flat = stat instanceof SequenceStatement;
++            for (Statement st : stat.getStats()) {
++                int inner = scope.size();
++                if (this.hoistBelowHigherSlot(st, scope)) {
++                    return true;
++                }
++
++                if (!flat) {
++                    scope.subList(inner, scope.size()).clear();
++                }
++            }
++
++            if (initDef != null) {
++                scope.remove(initDef);   // a loop's init is in scope in the loop alone
++            }
++
++            return false;
++        } finally {
++            if (!(stat.getParent() instanceof SequenceStatement)) {
++                scope.subList(Math.min(mark, scope.size()), scope.size()).clear();
++            }
++        }
++    }
++
++    private boolean scanList(List<Exprent> lst, Statement stat, List<ScopedDef> scope) {
++        for (int i = 0; i < lst.size(); i++) {
++            VarExprent var = definedVar(lst.get(i));
++            if (var == null) {
++                continue;
++            }
++
++            if (this.hoistOver(var, lst.get(i) == var ? lst : null, stat, scope)) {
++                return true;
++            }
++
++            Integer slot = this.slotOf(var);
++            if (slot != null) {
++                scope.add(new ScopedDef(lst, var, stat, slot));
++            }
++        }
++
++        return false;
++    }
++
++    private Integer slotOf(VarExprent var) {
++        if (var.isStack() || var.getIndex() >= VarExprent.STACK_BASE || var.getLVT() == null) {
++            return null;
++        }
++
++        return this.varproc.getVarOriginalIndex(var.getIndex());
++    }
++
++    private boolean hoistOver(VarExprent var, List<Exprent> bare, Statement holder, List<ScopedDef> scope) {
++        Integer slot = this.slotOf(var);
++        if (slot == null) {
++            return false;
++        }
++
++        ScopedDef over = null;
++        for (ScopedDef def : scope) {
++            if (def.slot() > slot && def.var().getIndex() != var.getIndex()) {
++                over = def;
++                break;
++            }
++        }
++
++        if (over == null) {
++            return false;
++        }
++
++        if (bare != null) {
++            bare.remove(var);
++        } else {
++            var.setDefinition(false);
++        }
++
++        VarExprent decl = (VarExprent)var.copy();
++        decl.setDefinition(true);
++        if (over.list() != null) {
++            over.list().add(indexOfDef(over.list(), over.var()), decl);
++        } else {
++            over.holder().getVarDefinitions().add(decl);
++        }
++
++        return true;
++    }
++
++    private static int indexOfDef(List<Exprent> lst, VarExprent var) {
++        for (int i = 0; i < lst.size(); i++) {
++            if (definedVar(lst.get(i)) == var) {
++                return i;
++            }
++        }
++
++        return 0;
++    }
++
+     public void orderScopeDefinitions(Statement stat) {
+         List<List<Exprent>> lists = new ArrayList<>();
+         List<Integer> initSlots = new ArrayList<>();
+         List<Statement> inner = new ArrayList<>();
+         List<int[]> nested = new ArrayList<>();
+         this.collectScope(stat, lists, initSlots, inner, nested);
+-        this.orderScopeDefinitions(lists, initSlots, nested);
++        // the method's own scope starts past its parameters' slots (Arbace's patch 0012, the decompiler route's t03698, t03426, ...):
++        // a loop whose init takes a slot above them then leaves a gap a later local declared before the loop fills, as in int i;
++        // for (int j = 0; ...) ...; for (i = 0; ...), where with no first free slot no gap was recorded and i was declared at its
++        // first assignment, after the loop, one slot down
++        this.orderScopeDefinitions(lists, initSlots, nested, stat instanceof RootStatement ? this.parameterSlots() : -1);
+ 
+         for (Statement st : inner) {
+             this.orderScopeDefinitions(st);
+@@ -964,9 +1220,9 @@ public class VarDefinitionHelper {
+         return -1;
+     }
+ 
+-    private void orderScopeDefinitions(List<List<Exprent>> lists, List<Integer> initSlots, List<int[]> nested) {
++    private void orderScopeDefinitions(List<List<Exprent>> lists, List<Integer> initSlots, List<int[]> nested, int entryFree) {
+         int maxslot = -1;
+-        int nextFree = -1;
++        int nextFree = entryFree;
+         List<int[]> gaps = new ArrayList<>();
+ 
+         for (int cur = 0; cur < lists.size(); cur++) {
+@@ -1091,13 +1347,39 @@ public class VarDefinitionHelper {
+     }
+ 
+     private boolean declareLeadingHole(Statement stat, int hole, VarVersionsProcessor versions, Set<String> taken) {
+-        if (hole != this.parameterSlots()) {
++        int params = this.parameterSlots();
++        BitSet holes = this.varproc.getUnusedSlots();
++        if (hole != params) {
++            // the run of holes from the parameters up, below a synchronized statement's lock (below)
++            if (hole < params || holes.nextClearBit(params) <= hole) {
++                return false;
++            }
++
++            for (Statement st = stat; st != null; st = st.getFirst()) {
++                if (st instanceof SynchronizedStatement) {
++                    st.getVarDefinitions().add(Math.min(hole - params, st.getVarDefinitions().size()), this.unusedDeclaration(hole, versions, taken));
++                    return true;
++                }
++
++                if (!st.getVarDefinitions().isEmpty() || st.getExprents() != null) {
++                    return false;
++                }
++            }
++
+             return false;
+         }
+ 
+         boolean bare = !declaresAnyLocal(stat);
+ 
+         while (stat != null) {
++            // a synchronized statement's lock takes the first slot javac allocates there (Arbace's patch 0012, the decompiler
++            // route's t03299: two thousand locals declared and never used before synchronized (C.class) { ... }): the holes
++            // below it are declared ahead of it
++            if (stat instanceof SynchronizedStatement) {
++                stat.getVarDefinitions().add(0, this.unusedDeclaration(hole, versions, taken));
++                return true;
++            }
++
+             List<Exprent> defs = stat.getVarDefinitions();
+             if (!defs.isEmpty()) {
+                 return this.insertLeadingHole(defs, hole, versions, taken, bare);
+--- a/decompiler/modules/decompiler/vars/VarProcessor.java
++++ b/decompiler/modules/decompiler/vars/VarProcessor.java
+@@ -108,7 +108,44 @@ public class VarProcessor {
+         this.varVersions.setVarVersions(root, oldProcessor);
+     }
+ 
++    // the method's instructions' offsets and its jumps' targets, kept while the instruction sequence is (it is gone when
++    // reorderDefinitions runs): VarDefinitionHelper.hoistOutOfUnclosedLoops (Arbace's patch 0012)
++    private int[] codeOffsets;
++    private Map<Integer, Integer> jumpTargets;
++    private BitSet conditionalJumps;
++
++    public boolean isConditionalJump(int offset) {
++        return this.conditionalJumps != null && this.conditionalJumps.get(offset);
++    }
++
++    public int[] getCodeOffsets() {
++        return this.codeOffsets;
++    }
++
++    public Map<Integer, Integer> getJumpTargets() {
++        return this.jumpTargets;
++    }
++
+     public void setVarDefinitions(RootStatement root) {
++        decompiler.code.FullInstructionSequence seq = this.method.getInstructionSequence();
++        if (seq != null && this.codeOffsets == null) {
++            this.codeOffsets = new int[seq.length() + 1];
++            this.jumpTargets = new HashMap<>();
++            this.conditionalJumps = new BitSet();
++            for (int i = 0; i < seq.length(); i++) {
++                decompiler.code.Instruction instr = seq.getInstr(i);
++                this.codeOffsets[i] = instr.startOffset;
++                if (instr instanceof decompiler.code.JumpInstruction) {
++                    this.jumpTargets.put(instr.startOffset, instr.startOffset + instr.operand(0));
++                    if (instr.opcode != 167 && instr.opcode != 200 && instr.opcode != 168 && instr.opcode != 201) {
++                        this.conditionalJumps.set(instr.startOffset);
++                    }
++                }
++            }
++
++            this.codeOffsets[seq.length()] = Integer.MAX_VALUE;
++        }
++
+         this.mapVarNames = new HashMap<>();
+         VarDefinitionHelper varDef = new VarDefinitionHelper(root, this.method, this);
+         varDef.setVarDefinitions();
+@@ -221,6 +258,8 @@ public class VarProcessor {
+ 
+     public void reorderDefinitions(RootStatement root) {
+         VarDefinitionHelper helper = new VarDefinitionHelper(root, this.method, this, false);
++        helper.hoistOutOfUnclosedLoops(root);
++        helper.hoistBelowHigherSlot(root);
+         helper.orderScopeDefinitions(root);
+         helper.declareUnusedSlots(root);
+         helper.declareScopeHoles(root);

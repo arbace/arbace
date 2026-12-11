@@ -1,0 +1,79 @@
+alliin 6b82f937's decompiler, Arbace's patch 0021 (the decompiler route's t06367, the census of 2026-12-11's pattern B;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree,
+src/alliin.decompiler/share/classes, patch -p1).
+
+A pattern binding assigned again in its if's then branch (if (o instanceof String s) { s = "hello again"; ... }) was printed
+as a new local in another slot (String sx = ...), the binding left unread and javac refusing o instanceof s: the versions
+split the store from the binding, and VarDefinitionHelper.mergeVars did not see the binding as defined there. The bindings of
+an if's condition (instanceof's third operand, through &&) are put in scope of its then branch (withPatternBindings), so a
+store to the binding's slot there merges into the binding.
+
+--- a/decompiler/modules/decompiler/vars/VarDefinitionHelper.java
++++ b/decompiler/modules/decompiler/vars/VarDefinitionHelper.java
+@@ -21,6 +21,7 @@ import decompiler.modules.decompiler.exps.ExitExprent;
+ import decompiler.modules.decompiler.exps.Exprent;
+ import decompiler.modules.decompiler.exps.FieldExprent;
+ import decompiler.modules.decompiler.exps.FunctionExprent;
++import decompiler.modules.decompiler.exps.IfExprent;
+ import decompiler.modules.decompiler.exps.InvocationExprent;
+ import decompiler.modules.decompiler.exps.NewExprent;
+ import decompiler.modules.decompiler.exps.Pattern;
+@@ -6666,7 +6667,12 @@ public class VarDefinitionHelper {
+                 Object obj = objs.get(i);
+                 if (obj instanceof Statement st) {
+                     Map<Integer, VarVersionPair> leaked_n = new HashMap<>();
+-                    VarDefinitionHelper.VPPEntry remap = this.mergeVars(st, this_vars, leaked_n, denylist);
++                    Map<Integer, VarVersionPair> scope = this_vars;
++                    if (stat instanceof IfStatement ifst && obj == ifst.getIfstat()) {
++                        scope = this.withPatternBindings(ifst, this_vars);
++                    }
++
++                    VarDefinitionHelper.VPPEntry remap = this.mergeVars(st, scope, leaked_n, denylist);
+                     if (remap != null) {
+                         return remap;
+                     }
+@@ -6894,6 +6900,44 @@ public class VarDefinitionHelper {
+         return false;
+     }
+ 
++    // the pattern bindings of an if's condition in scope in its then branch (Arbace's patch 0021, the decompiler route's t06367:
++    // if (o instanceof String s) { s = "hello again"; ... }): a store to the binding's slot there is the binding's own, which the
++    // versions split into a local of its own, declared anew (String sx = ...) in another slot
++    private Map<Integer, VarVersionPair> withPatternBindings(IfStatement ifst, Map<Integer, VarVersionPair> vars) {
++        if (ifst.getHeadexprent() == null || !(ifst.getHeadexprent() instanceof IfExprent cond)) {
++            return vars;
++        }
++
++        List<VarExprent> bindings = new ArrayList<>();
++        collectBindings(cond.getCondition(), bindings);
++        if (bindings.isEmpty()) {
++            return vars;
++        }
++
++        Map<Integer, VarVersionPair> scope = new HashMap<>(vars);
++        for (VarExprent binding : bindings) {
++            Integer index = this.varproc.getVarOriginalIndex(binding.getIndex());
++            if (index != null) {
++                scope.put(index, new VarVersionPair(binding));
++                this.definitionExprents.putIfAbsent(new VarVersionPair(binding), binding);
++            }
++        }
++
++        return scope;
++    }
++
++    private static void collectBindings(Exprent condition, List<VarExprent> bindings) {
++        if (condition instanceof FunctionExprent func) {
++            if (func.getFuncType() == FunctionExprent.FunctionType.BOOLEAN_AND) {
++                for (Exprent operand : func.getLstOperands()) {
++                    collectBindings(operand, bindings);
++                }
++            } else if (func.getFuncType() == FunctionExprent.FunctionType.INSTANCEOF && func.getLstOperands().size() == 3 && func.getLstOperands().get(2) instanceof VarExprent binding) {
++                bindings.add(binding);
++            }
++        }
++    }
++
+     private VarDefinitionHelper.VPPEntry processExprent(Exprent exp, Map<Integer, VarVersionPair> this_vars, Map<Integer, VarVersionPair> leaked, Map<VarVersionPair, VarVersionPair> denylist) {
+         VarExprent var = null;
+         if (exp instanceof AssignmentExprent ass) {
