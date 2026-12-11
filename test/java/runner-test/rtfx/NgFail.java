@@ -1,4 +1,5 @@
 // the runner's self-test: TestNG, one test of three fails (its verdict must be a failure)
+package rtfx;
 import org.testng.annotations.*;
 import static org.testng.Assert.*;
 public class NgFail {

@@ -1,4 +1,5 @@
 // the runner's self-test: JUnit 4, every test passes
+package rtfx;
 import org.junit.*;
 import static org.junit.Assert.*;
 public class Ju4Pass {

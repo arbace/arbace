@@ -1,4 +1,5 @@
 // the runner's self-test (test/java/runner-test.bash): TestNG, every test passes (data provider, expectedExceptions, dependsOnMethods, a skip)
+package rtfx;
 import org.testng.SkipException;
 import org.testng.annotations.*;
 import static org.testng.Assert.*;
