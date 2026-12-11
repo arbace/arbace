@@ -1248,6 +1248,78 @@ twelve more controls, all held (six cases judged against a wrong rule's value, f
 JS4.5c's slice: test262's Number, Math and global-function directories on the machine, String, JSON and RegExp objects.
 The seven keys unchanged.
 
+**As built: JSON (JS4.5c), Boolean and Symbol (JS4.5a), ahead** (queue 663, 2026-12-10). `go/arbace/js/rt/lib_json.ae` holds JSON
+(§25.5): `parse` by ECMA-404's grammar (JSON's white space alone; numbers through rt's StringToNumber; `"__proto__"` an own
+property by CreateDataProperty; a duplicate key's last value at its first position), the reviver's InternalizeJSONProperty walk
+(IsArray through a Proxy, undefined deletes, CreateDataProperty's result ignored) and json-parse-with-source (in scope at test262's
+pin: the reviver's context object with `source` for a primitive still SameValue to the parsed one, `JSON.rawJSON`, `JSON.isRawJSON`,
+a raw JSON object a frozen null-prototype object of the Go type `jsonRawObject`, its [[IsRawJSON]], printed as its text);
+`stringify` with toJSON (on objects and BigInts), the replacer function and the deduplicated property list, `space`'s forms, boxed
+primitives, QuoteJSONString's well-formed output (lone surrogates as lower-case `\u` escapes), the cycle's and BigInt's TypeErrors;
+`@@toStringTag`. Parse and stringify recurse in Go with no nesting limit (a 20,000-deep array parses). `lib_boolean.ae`: the
+constructor and %Boolean.prototype%'s `constructor`, `toString`, `valueOf`. `lib_symbol.ae`: the constructor (`new` a TypeError),
+`Symbol.for` and `Symbol.keyFor` over rt's per-agent GlobalSymbolRegistry (shared by the agent's realms), the thirteen well-known
+symbols, %Symbol.prototype%'s `description`, `toString`, `valueOf`, `@@toPrimitive`, `@@toStringTag`. `InstallJSON` and
+`InstallBooleanSymbol`, which NewRealm calls: the skeleton's 40 intrinsics. The check: `test/js/jsi/json.txt` (549 cases) and
+`symbols.txt` (290), each EXPECTED written from ECMA-262 and ECMA-404, no engine, their ops in `go/arbace/jsi/selfcheckjson.ae`;
+2,515 cases passing in `test/js/check-selfcheck.edn`; eleven more controls, all held (nine cases judged against a wrong rule's
+value, failing; two intrinsics claimed shared across realms, failing) and eleven `_check/` lines passing. Left: test262's JSON,
+Boolean and Symbol directories on the machine; the cases of a String object's and `JSON`'s `toString` once
+%Object.prototype.toString% and %String.prototype%'s methods exist. The seven keys unchanged.
+
+**As built: JS4.5b's Array, ahead** (queue 663, 2026-12-10). `go/arbace/js/rt/lib_array.ae` holds Array (§23.1): the constructor's
+three forms, `from` (the iterable and array-like paths, mapfn, the constructor `this`, IteratorClose on an abrupt step), `isArray`
+(through a Proxy), `of`, `get [@@species]`; every method of %Array.prototype% (§23.1.3) in the clause's order, generic over
+array-likes, with the spec's order of property accesses (observed through a Proxy's trap log), the 2^53 - 1 TypeErrors and 2^32 - 1
+RangeErrors, ArraySpeciesCreate with its cross-realm rule, IsConcatSpreadable, FlattenIntoArray, SortIndexedProperties and
+CompareArrayElements (a stable top-down merge sort that writes nothing until it finishes, so a comparator that throws leaves the
+object unchanged), `@@iterator` (the `values` function) and `@@unscopables` (a null-prototype object of the 16 names); `toString`
+falls back to its own ObjectToString (§20.1.3.6's steps) until JS4.5a's %Object.prototype.toString%; `toLocaleString` joins with
+"," and no ECMA-402. `lib_array_iterator.ae` holds %ArrayIteratorPrototype% (§23.1.5: CreateArrayIterator, `next` over keys, values
+and entries, a reentrant `next` a TypeError, `@@toStringTag`) and a minimal %Iterator.prototype% (its `@@iterator` alone; §27.1.2's
+helpers are not this slice). `InstallArray`, which NewRealm calls, makes %Array% and fills the skeleton's %Array.prototype%: with
+JSON's, Boolean's and Symbol's, the skeleton's 43 intrinsics. `Array.fromAsync` is left to JS5 (a promise), the iterator's
+TypedArray branch to the slice that brings TypedArrays. The check: `test/js/jsi/arrays.txt`, 746 cases, each EXPECTED written from
+ECMA-262 (no engine), its ops in `go/arbace/jsi/selfcheckarray.ae` (`ap`, `A`, `elems`, callback makers); 3,261 cases passing in
+`test/js/check-selfcheck.edn` with JSON's, Boolean's and Symbol's; nine more controls, all held (sort's stability, species ignored,
+the realm check skipped, pop's trap order, indexOf's holes, the comparator checked late, lastIndexOf's undefined, an exhausted
+iterator resuming), each with a passing `_check/` line. Left: test262's `built-ins/Array` and `built-ins/ArrayIteratorPrototype` on
+the machine. The seven keys unchanged.
+
+**As built: JS4.5c's String and its Unicode data, ahead** (queue 663, 2026-12-11). `go/arbace/js/rt/lib_string.ae` holds String
+(§22.1): the constructor, `fromCharCode`, `fromCodePoint`, `raw`, and every method of %String.prototype% (§22.1.3) but `match`,
+`matchAll` and `search` (they call RegExpCreate: JS6's), with StringIndexOf, IsRegExp (its [[RegExpMatcher]] step false until RegExp
+objects), GetSubstitution (its patterns `$$`, `$&`, ``$` ``, `$'`, `$n`, `$nn`, `$<`) and TrimString; `replace`, `replaceAll` and
+`split` look up `@@replace` and `@@split` on an Object argument alone (ES2026's text). `lib_string_unicode.ae`: StringToCodePoints,
+CodePointAt, UAX #15's four normalization forms (decomposition, canonical ordering, composition, Hangul by arithmetic) and the
+Default Case Conversion with Final_Sigma, over tables parsed once at first use; `localeCompare` compares the NFC forms by code units
+(no ECMA-402) and the locale case methods are the plain ones. `lib_string_annexb.ae`: Annex B.2.2's `substr`, CreateHTML's thirteen
+methods, `trimLeft` and `trimRight` the very `trimStart` and `trimEnd`. `lib_string_iterator.ae`: %StringIteratorPrototype% by code
+points over %Iterator.prototype% (made by Array's installer, reused). Strings are at most 2^30 code units (a RangeError beyond).
+`InstallString`, which NewRealm calls after InstallArray: the skeleton's 45 intrinsics. String's Unicode data,
+`go/arbace/js/rt/lib_unicode_data.ae` (287,142 bytes, generated), is made by `arbace.js.ucd` (`arbace/js/ucd.ae`; `bin/jsi ucd
+gen|check`, `bin/lib/jsi/ucd.bash`) from the Unicode Character Database 17.0.0 as jdk26u carries it at the platform's pin, commit
+`baf63fbe42b8758448fee570a9d9bb914272d259`, `src/java.base/share/data/unicodedata/`: `UnicodeData.txt` (its version ReadMe.txt's
+"for Version 17.0.0", which the generator requires), `SpecialCasing.txt` (17.0.0) and `DerivedCoreProperties.txt` (17.0.0), each
+named in the file's header with its SHA-256; jdk26u carries no `DerivedNormalizationProps.txt`, so Full_Composition_Exclusion is UCD
+16.0.0's (`DerivedNormalizationProps.txt` by `test/scheme/ucd.edn`'s pin, the main checkout's `.tmp/scheme/ucd-16.0.0`,
+`bin/repr-scheme ucd fetch`) with the singletons and non-starter decompositions derived again from 17.0.0's data, the generator
+asserting that every exclusion 16.0.0's data derives is in 16.0.0's list and that 17.0.0 derives none new and adds no primary
+composite (1,120 exclusions, none added); main's option (a), 2026-12-10. The tables: 2,081 canonical and 3,849 compatibility
+decompositions, 961 primary composites, 55 combining-class lines, 1,580 and 1,488 full case mappings, the Cased, Case_Ignorable and
+Zs ranges; CaseFolding.txt waits for JS6's `/iu`. `bin/jsi ucd check` regenerates the table and compares it byte for byte (its
+negative control, UnicodeData's U+00C0 line changed, must change the output), then runs `jsi ucd-check`
+(`go/arbace/jsi/ucdcheck.ae`) over jdk26u's `NormalizationTest-17.0.0.txt`: its 20,034 lines in the four forms against the header's
+invariants, and every code point not in Part 1 normalizing to itself, 4,788,784 checks, none failing; again with U+00C0's table
+entry changed, which must fail (12 failures, all on its line). LICENSE.md lists the generated file under the Unicode License V3's
+sections for jdk26u's UCD and repr/scheme's UCD 16.0.0. The check: `test/js/jsi/strings.txt`, 717 cases written from ECMA-262 and
+the UCD files (no engine), its ops in `go/arbace/jsi/selfcheckstring.ae` (`S`, `str`, `getEach`, `iterate`, `fnArgs`; `getEach` was
+`elems` on its branch, renamed at the merge, where Array's `elems` of the same name overwrote it and 22 of Array's cases failed);
+3,978 cases passing in `test/js/check-selfcheck.edn`; twelve more controls, all held (Final_Sigma, the normalization's exclusions,
+ordering and Hangul, GetSubstitution, iteration by code units, a primitive's `@@replace`, U+180E as a space). Left: `match`,
+`matchAll`, `search` and RegExp's symbol methods (JS6), ECMA-402, `bin/jsi ucd check` in a gate fragment (JS4.6, with jsi's steps).
+The seven keys unchanged.
+
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
 recorded as `:skip` rows of JS5 and JS6 (§11.7.4): modules, async, generators' runs, private names, the JS5 built-ins, BigInt's
