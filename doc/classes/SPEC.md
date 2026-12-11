@@ -165,6 +165,7 @@ the code it must reproduce:
   | `class` | none | |
   | `interface` | `^:interface` | `ACC_INTERFACE`, `ACC_ABSTRACT` |
   | `enum` | `^:enum` | `ACC_ENUM`, superclass `java.lang.Enum<E>` |
+  | `enum`, as its class file has it | `^{:enum :as-written}` | `ACC_ENUM`; to the analyzer a class (its `:extends` `java.lang.Enum`): none of `^:enum`'s derived members (`$VALUES`, `values`, `valueOf`, `$values`, the constructors' name and ordinal parameters, the constants' creation in `<clinit>`), its members written as the class file has them (b2j's lift for j2g, doc/jvm/B2J.md §1); registered as an enum (`Class.isEnum`, `getEnumConstants` from its field `$VALUES`) |
   | `record` | `^:record` | superclass `java.lang.Record`, `Record` attribute |
   | `@interface` | `^:annotation` | `ACC_ANNOTATION`, `ACC_INTERFACE`, `ACC_ABSTRACT` |
 
@@ -180,6 +181,8 @@ the code it must reproduce:
   | `:type-params` | `<T, U extends B>` | a vector of type parameters (§4.3) |
   | `:package` | `package` | `""` for the unnamed package (dotted names give all others) |
   | `:parameters` | `javac -parameters` | `true`: the class's and its nested classes' `MethodParameters` record the parameters' names (a top-level class's; repr/java writes it when the read's javac options have `-parameters`; queue 563) |
+  | `:nest-host` | `NestHost` | a top-level class's nest, a dotted class name (2026-12-11): its private members and those of the host's nest are each other's (JVMS 5.4.4), as a nested class's are its top-level class's; an error on a nested class (b2j's lift of a local or anonymous class whose simple name, `1Local`, reads back as no symbol, kept a top-level form) |
+  | `:class-data` | the attributes reflection reads | a string in `arbace.classes.annot`'s format (`go/arbace/jrt/classdata.ae` decodes it), 2026-12-11: j2g registers it in place of the data it derives from the forms (b2j's lift: the class file's own Signature, InnerClasses, EnclosingMethod, Record, Exceptions, MethodParameters and annotations; its `K` record's flags are `Class.getModifiers`' for a nested class); `""` none |
 
 - **Value.** The form defines the class (and everything nested in it), imports it into the
   namespace under its simple name, and returns the `Class`.
