@@ -1,8 +1,10 @@
 # jsi selfcheck exceptions (doc/js/SPEC.md §11.4.2, §11.8, JS4.3): try, catch and finally, throw, the completion values of a
-# try statement, a case a line in values.txt's notation (go/arbace/jsi/selfcheck.ae's header). Each EXPECTED is written
-# from ECMA-262 (the clause in the section's comment), never from an engine. The ops slRun, slStrict and slEval:
-# selfchecksloppy.ae's. A script's completion value is its last statement's (§16.1.6 ScriptEvaluation, the UpdateEmpty rules
-# of §14).
+# try statement, the realm of every error the machine and the built-ins throw, and the call depth, a case a line in
+# values.txt's notation (go/arbace/jsi/selfcheck.ae's header). Each EXPECTED is written from ECMA-262 (the clause in the
+# section's comment), never from an engine; the call depth's limit is implementation-defined (§11.4.2: a RangeError past
+# it, made by the realm of the code that makes the call). The ops slRun, slStrict and slEval: selfchecksloppy.ae's;
+# exDepth and exDepthNow: selfcheckexc.ae's. A script's completion value is its last statement's (§16.1.6 ScriptEvaluation,
+# the UpdateEmpty rules of §14).
 
 # a try statement's completion value (§14.15.3): Return ? UpdateEmpty(C, undefined), C the block's (or the catch's) result
 # unless the finally block completes abruptly, when it is F, updated likewise
@@ -89,3 +91,54 @@ catch-destructure-then-finally slRun "var log = []; try { try { throw null } cat
 catch-destructure-getter-throws slRun "var o = { get a() { throw 'g' } }; try { try { throw o } catch ({ a }) { } } catch (e) { e }" => "g"
 catch-destructure-not-iterable slRun "try { try { throw 1 } catch ([x]) { } } catch (e) { e instanceof TypeError }" => true
 catch-destructure-default-throws slRun "try { try { throw {} } catch ({ a = (function () { throw 'd' })() }) { } } catch (e) { e }" => "d"
+
+# the machine's own errors (§14, §13): the running function's realm, an object with [[ErrorData]] of the right kind
+machine-typeerror slRun "try { undefined.x } catch (e) { e.constructor === TypeError && Object.getPrototypeOf(e) === TypeError.prototype }" => true
+machine-referenceerror slRun "try { nowhereEx0 } catch (e) { e instanceof ReferenceError }" => true
+machine-tdz slRun "var r; { try { tdzEx0 } catch (e) { r = e instanceof ReferenceError } let tdzEx0 = 1; } r" => true
+machine-const-assign slStrict "const c0 = 1; try { c0 = 2 } catch (e) { e instanceof TypeError }" => true
+machine-not-callable slRun "try { (1)() } catch (e) { e instanceof TypeError }" => true
+machine-error-data slRun "try { null.x } catch (e) { Error.isError(e) }" => true
+machine-other-realm r2 = realm ; use r2 ; f = slRun "(function () { null.x })" ; use main ; call f undefined => throws TypeError@r2
+machine-other-realm-proto r2 = realm ; use r2 ; f = slRun "(function () { null.x })" ; use main ; getProto (caught (call f undefined)) => %TypeError.prototype%@r2
+machine-other-realm-reference r2 = realm ; use r2 ; f = slRun "(function () { return nowhereEx1 })" ; use main ; call f undefined => throws ReferenceError@r2
+machine-other-realm-not-callable r2 = realm ; use r2 ; f = slRun "(function (g) { return g() })" ; use main ; call f undefined 1 => throws TypeError@r2
+machine-other-realm-getter r2 = realm ; use r2 ; o = slRun "({ get x() { null.y } })" ; use main ; get o "x" => throws TypeError@r2
+machine-other-realm-instanceof r2 = realm ; use r2 ; f = slRun "(function () { null.x })" ; use main ; createData (global main) "f2" f ; slRun "try { f2() } catch (e) { [Error.isError(e), e instanceof TypeError, e.constructor.name].join() }" => "true,false,TypeError"
+machine-callback-other-realm r2 = realm ; use r2 ; cb = slRun "(function () { null.z })" ; use main ; createData (global main) "cb2" cb ; slRun "try { [1].map(cb2) } catch (e) { e instanceof TypeError }" => false
+
+# a built-in's errors are its [[Realm]]'s (§10.3.1: the callee's realm the running one while it runs)
+builtin-main f = get %Object% "defineProperty" ; call f undefined 1 => throws TypeError
+builtin-other-realm r2 = realm ; f = get (intrinsic r2 "%Object%") "defineProperty" ; call f undefined 1 => throws TypeError@r2
+builtin-other-realm-proto r2 = realm ; f = get (intrinsic r2 "%Object%") "defineProperty" ; getProto (caught (call f undefined 1)) => %TypeError.prototype%@r2
+builtin-other-realm-from-script r2 = realm ; createData (global main) "keys2" (get (intrinsic r2 "%Object%") "keys") ; slRun "try { keys2(null) } catch (e) { [e instanceof TypeError, Object.getPrototypeOf(e) === TypeError.prototype, e.constructor === TypeError].join() }" => "false,false,false"
+builtin-other-realm-callee-check r2 = realm ; createData (global main) "map2" (get (intrinsic r2 "%Array.prototype%") "map") ; slRun "try { map2.call([1], 0) } catch (e) { [e instanceof TypeError, e.constructor.name].join() }" => "false,TypeError"
+builtin-other-realm-bound r2 = realm ; f = get (intrinsic r2 "%Object%") "defineProperty" ; b = call (get %Function.prototype% "bind") f undefined ; call b undefined 1 => throws TypeError@r2
+builtin-other-realm-proxy r2 = realm ; f = get (intrinsic r2 "%Object%") "defineProperty" ; p = construct %Proxy% f (object) ; call p undefined 1 => throws TypeError@r2
+proxy-revoked-running-realm r2 = realm ; use r2 ; pr = slRun "var r = Proxy.revocable({}, {}); r.revoke(); r.proxy" ; use main ; get pr "x" => throws TypeError
+
+# a class constructor's [[Call]] (§10.2.1 step 2): the TypeError created in the callee's context, F's realm
+class-call-other-realm r2 = realm ; use r2 ; C = slRun "(class {})" ; use main ; call C undefined => throws TypeError@r2
+# a derived constructor's return (§10.2.2 steps 10-13): the callee's context removed first, so the TypeError for a value
+# neither an object nor undefined and the ReferenceError for an uninitialized this binding are the caller's realm's
+derived-return-other-realm r2 = realm ; use r2 ; C = slRun "(class extends Object { constructor() { super(); return 1; } })" ; use main ; construct C => throws TypeError
+derived-this-other-realm r2 = realm ; use r2 ; C = slRun "(class extends Object { constructor() { } })" ; use main ; construct C => throws ReferenceError
+derived-return-other-realm-script r2 = realm ; use r2 ; C = slRun "(class extends Object { constructor() { super(); return 1; } })" ; use main ; createData (global main) "D2" C ; slRun "try { new D2() } catch (e) { e instanceof TypeError }" => true
+derived-return-same-realm slRun "class D0 extends Object { constructor() { super(); return null; } } try { new D0() } catch (e) { e instanceof TypeError }" => true
+derived-return-undefined slRun "class D1 extends Object { constructor() { super(); return undefined; } } Object.getPrototypeOf(new D1()) === D1.prototype" => true
+
+# the call depth (§11.4.2, implementation-defined): a RangeError past the limit, catchable, the depth restored; the realm of
+# the code that makes the call; a recursion through built-ins alone or a Proxy's internal methods alone counted too; a
+# strict tail call (§15.10.3 PrepareForTailCall) takes no depth
+depth-rangeerror slRun "function f() { f() } try { f() } catch (e) { e instanceof RangeError }" => true
+depth-recovers exDepth 100 ; slRun "function f(n) { try { return f(n + 1) } catch (e) { return n } } f(0) > 50" => true
+depth-restored exDepth 100 ; slRun "function f() { f() } try { f() } catch (e) { }" ; exDepthNow => 0
+depth-uncaught exDepth 100 ; slRun "function f() { f() } f()" => throws RangeError
+depth-other-realm r2 = realm ; exDepth 50 ; use r2 ; f = slRun "(function f() { return f() + 1 })" ; use main ; call f undefined => throws RangeError@r2
+depth-builtin-cycle exDepth 200 ; slRun "var a = []; a[0] = a; try { a.join(); 'none' } catch (e) { e instanceof RangeError }" => true
+depth-builtin-cycle-restored exDepth 200 ; slRun "var a = []; a[0] = a; try { a.join() } catch (e) { }" ; exDepthNow => 0
+depth-proxy-handler-cycle exDepth 200 ; slRun "var h = {}; var p = new Proxy({}, h); Object.setPrototypeOf(h, p); try { p.x; 'none' } catch (e) { e instanceof RangeError }" => true
+depth-proxy-target-cycle exDepth 200 ; slRun "var t = {}; var p = new Proxy(t, {}); Object.setPrototypeOf(t, p); try { t.x; 'none' } catch (e) { e instanceof RangeError }" => true
+depth-proxy-cycle-restored exDepth 200 ; slRun "var t = {}; var p = new Proxy(t, {}); Object.setPrototypeOf(t, p); try { 'x' in t } catch (e) { }" ; exDepthNow => 0
+depth-tail-call exDepth 100 ; slStrict "function f(n) { if (n === 0) return 'done'; return f(n - 1) } f(1000)" => "done"
+depth-finally-runs exDepth 100 ; slRun "var n = 0; function f() { try { f() } finally { n++ } } try { f() } catch (e) { } n > 50" => true
