@@ -35,10 +35,15 @@ declare -F limited_cpu >/dev/null || . "$root/bin/lib/limit.bash"
 jsi_check_excluded=""
 # the built-ins' directories the record covers beside test/language (JS4.5a: Object, Function, Error and the NativeErrors,
 # AggregateError, %ThrowTypeError%, Boolean, Symbol, Reflect, and Annex B's Object and Function; JS4.4: Annex B's language and
-# eval)
+# eval; the built-ins made ahead of their slices: JS4.5b's Array and its iterator, JS4.5c's String and its iterator, JSON,
+# Number, Math, the global functions and values, RegExp without its matcher and its string iterator, JS4.5d's Proxy; not
+# built-ins/Iterator, the iterator helpers, JS5's)
 jsi_check_builtins="built-ins/Object built-ins/Function built-ins/Error built-ins/NativeErrors built-ins/AggregateError
 built-ins/ThrowTypeError built-ins/Boolean built-ins/Symbol built-ins/Reflect annexB/built-ins/Object annexB/built-ins/Function
-annexB/language built-ins/eval"
+annexB/language built-ins/eval built-ins/Array built-ins/ArrayIteratorPrototype built-ins/String built-ins/StringIteratorPrototype
+built-ins/JSON built-ins/Number built-ins/Math built-ins/parseInt built-ins/parseFloat built-ins/isNaN built-ins/isFinite
+built-ins/encodeURI built-ins/encodeURIComponent built-ins/decodeURI built-ins/decodeURIComponent built-ins/global
+built-ins/Infinity built-ins/NaN built-ins/undefined built-ins/RegExp built-ins/RegExpStringIteratorPrototype built-ins/Proxy"
 
 # jsi_check_plan T262: the plan, ID<TAB>KIND<TAB>PATH<TAB>MODE<TAB>INCLUDES<TAB>NEG-PHASE<TAB>NEG-TYPE<TAB>REASON (KIND run or
 # skip), sorted by ID
