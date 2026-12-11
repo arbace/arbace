@@ -3647,6 +3647,31 @@ and `java.security` as resource data (75,186 bytes before compression). SC7 (the
 - `java.security.debug` works but for the caller frames (`StackWalker`); `DRBG` with
   `securerandom.drbg.config` naming CTR_DRBG throws (`CtrDrbg` needs `Cipher`).
 
+### The providers since jdk-providers-1211
+
+(2026-12-11, branch `jdk-providers-1211`; the user's ruling on t04608, CheckSecurityProvider.) The list above is SC4's of
+2026-10-10; providers joined one at a time since (SunRsaSign and SunEC with the JCA, F1; SunJSSE, F3; SunSASL, F23; SunJGSS,
+java-design-1123; JdkLDAP, java-world-1129). jdk-providers-1211 adds java.security's providers 9, 11 and 12 with their modules
+whole (`test/jrt/jrt_sources.ae`'s `provider-sources`, KIND `share:MODULE`): SunPCSC (java.smartcardio), JdkSASL (jdk.security.jgss:
+`com.sun.security.jgss`'s extensions and SASL's GSSAPI mechanism over the world's GSS-API) and SunPKCS11 (jdk.crypto.cryptoki,
+unconfigured as the JDK lists it). The shipped program's `Security.getProviders()` lists eleven, java.security's twelve but
+XMLDSig (provider 8, java.xml.crypto's: java-design-1123 keeps XML in javac's tool world, whose `ProviderConfig` variant makes it,
+so javac's tool lists all twelve).
+
+The natives of PC/SC (libj2pcsc over libpcsclite) and of PKCS#11 (libj2pkcs11 over a module, j2secmod over NSS) are not ported:
+jrt loads no native library. They answer as the JDK's on a host without libpcsclite and without a PKCS#11 library or NSS, the
+derived overlays of `test/jrt/derive.ae`'s `provider-derivations` (`PlatformPCSC`, `PCSC`, `PKCS11`, `Secmod`): the JNI libraries'
+`System.loadLibrary` dropped (they are the JDK's own, always present there), dlopen's failure in musl's words
+(`jdk.internal.jrt.Dlopen`: "No such file or directory", "Exec format error"), every `C_` function and `SCard` call as on a
+module never connected or a resource manager absent. So `TerminalFactory.getInstance("PC/SC")` fails with the JDK's
+`NoSuchAlgorithmException` ("Error constructing TerminalFactory for PC/SC using SunPCSC", caused by "PC/SC not available on this
+platform", caused by "No PC/SC library found on this system"), `TerminalFactory.getDefault()` is the JDK's "None" factory, and
+`SunPKCS11.configure` fails as the JDK's: "Library ... does not exist" (Config's own check), "Initialization failed" over dlopen's
+error for a file that is no library. Where the library is present the JDK would load it and jrt cannot: a file that is an ELF
+object gets dlopen's form with "Arbace loads no native library (jrt: no JNI)" (Arbace's limitation, recorded in
+doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: jdk-providers-1211"). `test/java/jls/NativeProviders.java` checks each against
+the JDK's run on such a host, with a control each that reaches the provider's own code past the missing library.
+
 ## Amendments (accepted by the user 2026-10-10)
 
 Numbered SC (security). SC1-SC6 were accepted on 2026-10-10 and folded into J2G-SPEC (§16,
