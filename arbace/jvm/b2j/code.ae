@@ -465,6 +465,34 @@
     :else (let [[ps ret] (t/method-desc desc)]
             (str "'" (java-type ret) " " (java-type (str "L" owner ";")) "." name "(" (str/join ", " (map java-type ps)) ")'"))))
 
+(defn- resolved-static?
+  "Whether the method resolution of owner.name desc selects (JVMS 5.4.3.3: the class and its superclasses, then its
+  superinterfaces) is static: true, false, or nil when b2j cannot tell (an array, a class neither lifted nor the world's, no such
+  method: another check's)."
+  [^String owner ^String name ^String desc]
+  (let [ps (first (t/method-desc desc))
+        ;; [static?] of the first method named name with parameters ps, nil when none (a vector: some skips a false)
+        mstatic (fn [ms] (some #(when (and (= name (.getName ^java.lang.reflect.Method %)) (= ps (params-of %)))
+                                  [(java.lang.reflect.Modifier/isStatic (.getModifiers ^java.lang.reflect.Method %))])
+                               ms))
+        seen (java.util.HashSet.)]
+    (letfn [(in [^String n]
+              (when (and (some? n) (not (str/starts-with? n "[")) (.add seen n))
+                (let [w (world-class n)]
+                  (cond
+                    (= :none w) nil
+                    (class? w) (or (loop [^Class x w]
+                                     (when x (or (mstatic (try (.getDeclaredMethods x) (catch Throwable _ nil))) (recur (.getSuperclass x)))))
+                                   (mstatic (try (.getMethods w) (catch Throwable _ nil))))
+                    :else (let [c (peer n)
+                                {:keys [super interfaces]} (second c)
+                                own (some (fn [[_ m]] (when (and (= name (:name m)) (= desc (:desc m)))
+                                                        [(pos? (bit-and (long (:access m)) 0x0008))]))
+                                          (sym-items c 'methods))]
+                            (or own (in super) (some in interfaces)))))))]
+      ;; in gives [static?] or nil
+      (first (try (in owner) (catch Throwable _ nil))))))
+
 (defn- invoke [sim op [h owner name desc]]
   (let [[params ret] (t/method-desc desc)
         [xs sim] (popn sim (count params))
@@ -482,6 +510,15 @@
                         (update :locals (fn [ls] (mapv #(if (= k %) nk %) ls)))))
                   sim)]
         (link-error sim "NoSuchMethodError" missing ret))
+    (if-let [icce (when (and (not= name "<init>") (not (str/starts-with? owner "[")) (#{'invokestatic 'invokevirtual 'invokeinterface} op))
+                    (let [st (resolved-static? owner name desc)]
+                      (cond (and (= op 'invokestatic) (false? st)) (str "Expected static method '" (java-type (str "L" owner ";")) "." name "'")
+                            (and (not= op 'invokestatic) (true? st)) (str "Expecting non-static method '" (java-type (str "L" owner ";")) "." name "'"))))]
+      ;; JVMS 6.5 invokestatic, invokevirtual, invokeinterface: the resolved method's static-ness against the instruction's, an
+      ;; IncompatibleClassChangeError where it runs (the loader's BytecodeCode, HotSpot's LinkResolver messages); its operands
+      ;; popped, never used
+      (let [sim (if (= op 'invokestatic) sim (second (pop1 sim)))]
+        (link-error sim "IncompatibleClassChangeError" icce ret))
     (case op
       invokestatic (let [[xs sim] (fold sim xs)] (push-result sim (list* (with-tags (member-sym owner name) params) (mapv arg-expr xs params)) ret))
       (invokevirtual invokeinterface)
@@ -550,7 +587,7 @@
           (push-result sim (list* (symbol (str "." (t/member-name name))) (symbol (str (t/class-sym owner)) "super") args) ret)
 
           :else
-          (push-result sim (list* (with-tags (symbol (str "." (t/member-name name))) params) (quote super) args) ret)))))))
+          (push-result sim (list* (with-tags (symbol (str "." (t/member-name name))) params) (quote super) args) ret))))))))
 
 (defn- field-op [sim op [_ owner name desc]]
   (let [k (t/desc-kind desc)]
@@ -754,7 +791,7 @@
                (let [[[x] sim] (fold sim [x])] (assoc sim :term {:kind :throw :e (:e x)})))
       (getstatic putstatic getfield putfield) (field-op sim op (first args))
       (invokevirtual invokespecial invokestatic invokeinterface) (invoke sim op (first args))
-      invokedynamic (lift-indy sim (first args))
+      invokedynamic (lift-indy sim (first args) i)
       new (do (swap! *m* update :news assoc i (first args)) (push sim [:U i] nil))
       newarray (let [[n sim] (pop1 sim) d (or (newarray-types (first args)) (refuse :newarray "atype " (first args)))]
                  (push-val sim [:A d] (list 'new (t/desc-sym d) (:e n))))
@@ -904,7 +941,33 @@
     :dynamic (condy-expr e)
     (refuse :indy "a switch label " (pr-str e))))
 
-(defn lift-indy [sim [_ bsm-index name desc]]
+(declare invoke-body)
+
+(defn- indy-site
+  "An invokedynamic whose bootstrap method is none b2j knows, the class file's own too (JVMS 5.4.3.6, as the loader's
+  BytecodeCode.indyBootstrap): Rt/indy links the site once (key: the method and the instruction), the bootstrap's handle
+  called with a Lookup on the class, the name, the site's MethodType and the static arguments as ConstantBootstraps.invoke's
+  are (invoke-body: invokeWithArguments' conversions, a variable arity bootstrap's trailing arguments collected); the site's
+  CallSite's current target then invoked exactly with the operands (jdk.internal.jrt.Invokers/invokeExactL, the loader's
+  kind 10), its value converted to the descriptor's return."
+  [sim xs b name desc i]
+  (let [[params ret] (t/method-desc desc)
+        own (t/class-sym (mget :class))
+        mt (gensym "mt")
+        body (invoke-body (cons (first b) (concat [[:expr (list 'jdk.internal.jrt.Invokers/lookup own)] [:string name]
+                                                   [:expr (list 'cast 'java.lang.invoke.MethodType mt)]]
+                                                  (second b)))
+                          object-desc)
+        cs (gensym "cs")
+        site (list 'arbace.jvm.b2j.Rt/indy own (str (mget :site) " " i) desc
+                   (list 'lambda 'java.util.function.Function (with-meta [mt] {:tag 'java.lang.Object}) body))
+        call (list 'let [(with-meta cs {:tag 'java.lang.invoke.CallSite}) site]
+                   (list 'jdk.internal.jrt.Invokers/invokeExactL (list '.getTarget cs) (list '.returnType (list '.type cs))
+                         (list '.parameterArray (list '.type cs))
+                         (list 'new 'Object/1 (mapv (fn [x d] (conv (:e x) d object-desc)) xs params))))]
+    (push-result sim (conv call object-desc ret) ret)))
+
+(defn lift-indy [sim [_ bsm-index name desc] i]
   (let [[[_ _ [_ bowner bname]] bargs :as b] (bsm-of bsm-index)
         bsm (str bowner "." bname)
         [params ret] (t/method-desc desc)
@@ -957,7 +1020,7 @@
                    3 (list (quote arbace.lang.Reflector/invokeStaticMethod) (list (quote arbace.lang.RT/classForName) owner) member (arr boxed))
                    (list (quote arbace.lang.Reflector/invokeConstructor) (list (quote arbace.lang.RT/classForName) owner) (arr boxed)))]
         (push-result sim (conv call object-desc ret) ret))
-      (refuse :indy "the bootstrap method " bsm))))
+      (indy-site sim xs b name desc i))))
 
 (declare condy-expr)
 
@@ -981,6 +1044,8 @@
   "A static argument of ConstantBootstraps.invoke after the handle as the Object the bootstrap is passed."
   [[h a :as b]]
   (case h
+    ;; an Object expression as it is (indy-site's Lookup and MethodType)
+    :expr a
     :int (list 'Integer/valueOf (list 'unchecked-int (long a)))
     :long (list 'Long/valueOf (long a))
     :float (list 'Float/valueOf (float-lit a))
@@ -1072,7 +1137,17 @@
       "java/lang/invoke/ConstantBootstraps.enumConstant" (member-sym (t/desc->internal desc) name)
       "java/lang/invoke/ConstantBootstraps.getStaticFinal"
       (member-sym (if (seq bargs) (second (first bargs)) (t/desc->internal desc)) name)
-      (refuse :condy "the bootstrap method " bsm))))
+      ;; any other bootstrap method, the class file's own too (JVMS 5.4.3.6, the loader's condy of kind 10): its handle called
+      ;; as ConstantBootstraps.invoke calls its first argument, with a Lookup on the class, the name and the constant's type
+      ;; first (invoke-body), resolved once per class and constant (Rt/condy), the value converted to the constant's type
+      (let [own (t/class-sym (mget :class))
+            ty (if-let [b (get boxes desc)] (member-sym b "TYPE") (class-expr (if (str/starts-with? desc "[") desc (t/desc->internal desc))))
+            hd (first (bsm-of bsm-index))]
+        (conv (list 'arbace.jvm.b2j.Rt/condy own (str bsm-index " " name " " desc)
+                    (list 'lambda 'java.util.function.Supplier (with-meta [] {:tag 'java.lang.Object})
+                          (invoke-body (cons hd (concat [[:expr (list 'jdk.internal.jrt.Invokers/lookup own)] [:string name] [:expr ty]] bargs))
+                                       desc)))
+              object-desc (if (and (str/starts-with? desc "L") (absent? (t/desc->internal desc))) object-desc desc))))))
 
 (defn lift-condy [sim [_ _ _ desc :as c]]
   (let [e (condy-expr c)]
@@ -1241,7 +1316,7 @@
         end-of (fn [bi] (if (< (inc bi) nb) (nth starts (inc bi)) n))
         stores0? (some #(and (= 0 (first (:args %))) ('#{astore istore lstore fstore dstore iinc} (:op %))) insns)
         ctx {:block-of block-of :n n :rd rd :clinit? clinit?}
-        m (atom {:class own :super super :bsms bsms :news {} :this? (and (not static?) (not stores0?))})
+        m (atom {:class own :super super :bsms bsms :news {} :this? (and (not static?) (not stores0?)) :site (str mname desc)})
         handlers-of (fn [i] (filter #(and (<= (:from %) i) (< i (:to %))) hs))
         simulate (fn [bi st on-insn]
                    (loop [sim (assoc (entry-sim st) :next (nth starts bi)) i (nth starts bi)]

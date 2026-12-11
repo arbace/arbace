@@ -63,8 +63,14 @@ named package's file begins with `(in-ns 'p.q)`. Without the in-ns j2g's world t
 program, j2g dying with "root class not found" (2026-12-10, the batch's proof of aot-b2j). A member class is named by its binary
 name's suffix after its nearest lifted enclosing class whose suffix reads back as a symbol (`EnumsRecords$Op$1` the member
 `Op$1` of `EnumsRecords`: `1`, printed, reads as a number, `1Local` not at all); an anonymous or local class of a top-level
-class (`Main$1`, `Main$1Local`) keeps a top-level form of its own (`klass/assemble-printable`), its private access to its
-nestmates then refused by j2g's analysis.
+class (`Main$1`, `Main$1Local`) keeps a top-level form of its own (`klass/assemble-printable`), with the option `:nest-host`
+of its class file's `NestHost` (doc/classes/SPEC.md §4.1; until 2026-12-11 none, its private access to its nestmates then
+refused by j2g's analysis: the AOT route's t06103, t06392). What the interpreter's host gives a lifted class after its
+definition (below: Enums, What reflection reads) the forms for j2g state (`klass/for-j2g`): an enum `^{:enum :as-written}`
+(an enum to j2g's registration, `Class.isEnum` and its constants from `$VALUES`, none of `^:enum`'s derived members), the
+class file's reflected attributes its `:class-data` (`b2j.attrs`' data, j2g's registration's in place of the data it derives:
+a nested class's `InnerClasses` flags `Class.getModifiers`', not the forms' `^:static`). The AOT lift asks no `canExtend`
+(`*compiled*`): a world superclass the interpreter cannot extend (its dyn adapters') j2g compiles as repr/java's subclasses.
 
 ## 2. The method body
 

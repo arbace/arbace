@@ -3712,6 +3712,85 @@
                   got)
                (pr-str got))))))
 
+(defn test-b2j-forms
+  "doc/classes/SPEC.md §4.1's forms for b2j's lift of class files (bin/b2j lift -o, the JVM .class crop's AOT route, 2026-12-11),
+  over the fixture test/j2g/unit/b2jforms: :nest-host makes a top-level form a nestmate of its host (Host$1Local reads Host's
+  private secret, Host reads its private hidden; control: Stray$1Local without the option is refused, Field not accessible;
+  the option on a nested class is an error); ^{:enum :as-written} is a class to the analyzer (none of ^:enum's derived members:
+  its own values and constructor stand) with ACC_ENUM, registered by j2g as an enum whose Enum is its $VALUES (control: Shade,
+  a class of Enum without the marker, registered as a class with no Enum); :class-data is the registration's Annots as given
+  (control: Untagged's derived data, not the option's)."
+  []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        d (:classes e)
+        world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/b2jforms" :tree true}] :variant-files []))
+        failed (into {} (:failed world))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        own (set (remove #{"bf/Stray$1Local"} (keys @(:compile-set world))))
+        mw (let [mw {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        in (fn [f] (w/with-world world
+                     (binding [m/*w* mw env/*declared* d
+                               code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                               decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                       (try (doall (f))
+                            (catch Throwable t
+                              (when (System/getenv "J2G_UNIT_SHOW") (.printStackTrace t))
+                              [(str "threw: " t)])))))
+        reg (fn [n] (in #(out/class-registration (w/with-world world (binding [m/*w* mw] (m/pkg n))) n)))
+        sets (fn [n field] (vec (for [x (tree-seq coll? seq (reg n))
+                                      :when (and (seq? x) (= 'set! (first x)) (seq? (second x)) (= field (first (second x))))]
+                                  (nth x 2))))
+        kws (fn [n k] (vec (for [x (tree-seq coll? seq (reg n)) :when (seq? x) :let [v (drop-while #(not= k %) x)] :when (seq v)]
+                             (second v))))
+        decl (fn [n] (w/with-world world (a/decl n)))
+        has? (fn [fl f] (not (zero? (bit-and (long fl) (long f)))))]
+    (when (System/getenv "J2G_UNIT_SHOW") (prn failed))
+    ;; :nest-host
+    (check "b2j-forms: Host and Host$1Local analyze, each reading the other's private field (:nest-host bf.Host)"
+           (not-any? failed ["bf/Host" "bf/Host$1Local"]) (pr-str failed))
+    (check "b2j-forms: Host$1Local's nest is Host's"
+           (= ["bf/Host" "bf/Host"] (w/with-world world [(env/nest-host "bf/Host$1Local") (env/nest-host "bf/Host")])))
+    (check "b2j-forms: control: Stray$1Local, no :nest-host, refused on Host's private secret"
+           (re-find #"Field not accessible" (str (failed "bf/Stray$1Local"))) (pr-str (failed "bf/Stray$1Local")))
+    (check "b2j-forms: control: :nest-host on a member class is an error"
+           (let [r (w/with-world world
+                     (try (binding [a/*unit* (assoc a/*unit* :counters (atom {}) :order (atom []))]
+                            (a/declare-class! {:nesting :member :outer "bf/Host"}
+                                              {:sym 'Bad :simple "Bad" :kind :class :meta {} :opts {:nest-host 'bf.Host}
+                                               :members [] :ns (the-ns 'bf)})
+                            :declared)
+                          (catch Throwable t (.getMessage t))))]
+             (and (string? r) (str/includes? r "nest is its top-level class's")))
+           "declared")
+    ;; ^{:enum :as-written}
+    (check "b2j-forms: Color and Shade analyze"
+           (not-any? failed ["bf/Color" "bf/Shade"]) (pr-str (select-keys failed ["bf/Color" "bf/Shade"])))
+    (check "b2j-forms: Color is a class to the analyzer with ACC_ENUM, its own members alone (no valueOf derived)"
+           (let [c (decl "bf/Color")]
+             (and (= :class (:kind c)) (has? (:flags c) 0x4000)
+                  (= #{"values" "<init>"} (set (map :name (:methods c))))))
+           (pr-str (let [c (decl "bf/Color")] [(:kind c) (:flags c) (map :name (:methods c))])))
+    (check "b2j-forms: control: Shade, no marker, without ACC_ENUM"
+           (let [c (decl "bf/Shade")] (and (= :class (:kind c)) (not (has? (:flags c) 0x4000)))))
+    (check "b2j-forms: j2g registers Color an enum, its Enum set"
+           (and (some #(= "KindEnum" (name %)) (filter symbol? (tree-seq coll? seq (reg "bf/Color"))))
+                (= 1 (count (sets "bf/Color" '.-Enum))))
+           (pr-str (reg "bf/Color")))
+    (check "b2j-forms: control: Shade registered a class, no Enum"
+           (and (not-any? #(= "KindEnum" (name %)) (filter symbol? (tree-seq coll? seq (reg "bf/Shade"))))
+                (empty? (sets "bf/Shade" '.-Enum)))
+           (pr-str (reg "bf/Shade")))
+    ;; :class-data
+    (check "b2j-forms: Tagged's Annots the option's data as given"
+           (= ["K 8 m bf.Host Tagged"] (kws "bf/Host$Tagged" :Annots)) (pr-str (kws "bf/Host$Tagged" :Annots)))
+    (check "b2j-forms: control: Untagged's Annots derived from the forms (its K record from the analyzer)"
+           (let [a (kws "bf/Host$Untagged" :Annots)]
+             (and (= 1 (count a)) (not= "K 8 m bf.Host Tagged" (first a)) (str/starts-with? (str (first a)) "K ")))
+           (pr-str (kws "bf/Host$Untagged" :Annots)))))
+
 (defn test-class-literal
   "A class literal reaches its class's initializer and a concrete class's constructors, the class instantiated (java-design-1122,
   queue 517's finding 1; J2G-SPEC §4.1, \"A class literal\"): the rule was scan-node!'s alone, and run scans every node through
@@ -3833,6 +3912,7 @@
   (test-jb5)
   (test-fold-order)
   (test-sealed)
+  (test-b2j-forms)
   (test-class-literal)
   (println (str "j2g.unit: " (if (zero? @failures) "all passed" (str @failures " failed"))))
   (shutdown-agents)

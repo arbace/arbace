@@ -171,12 +171,33 @@
        (let [r (try (read-string s) (catch Throwable _ nil))]
          (and (symbol? r) (nil? (namespace r)) (= s (name r))))))
 
+(defn- add-options
+  "Defclass form with options kvs after its name (and a record's components), before its other options and members."
+  [form kvs]
+  (if (empty? kvs)
+    form
+    (let [[h nm & more] form
+          [comps more] (if (vector? (first more)) [[(first more)] (rest more)] [nil more])]
+      (concat [h nm] comps kvs more))))
+
+(defn- for-j2g
+  "Lifted class r's form as j2g compiles it (doc/classes/SPEC.md §4.1, 2026-12-11; the interpreter's host gives the same after
+  a definition, b2j's define): an enum ^{:enum :as-written} (Class.isEnum, its constants from $VALUES), the class file's
+  reflected attributes (b2j.attrs) its :class-data (its InnerClasses flags Class.getModifiers', not the forms' ^:static), and a
+  class kept top-level (top?) whose class file names another nest host :nest-host (the nest's private access)."
+  [{:keys [form info data]} top?]
+  (let [form (if (:enum? info) (concat [(first form) (vary-meta (second form) assoc :enum :as-written)] (drop 2 form)) form)
+        host (:host info)]
+    (add-options form (concat (when (and top? host (not= host (:name info))) [:nest-host (t/class-sym host)])
+                              (when (seq data) [:class-data data])))))
+
 (defn assemble-printable
   "assemble's top-level Java forms for a file (bin/b2j lift -o, the AOT route's input to j2g, which reads the forms back): each
   class a member class of its nearest lifted enclosing class (its outer, else that one's outer, ...) whose binary name's suffix
   after it reads back as a symbol (an anonymous class EnumsRecords$Op$1 a member Op$1 of EnumsRecords, not 1 of Op), so that
   the nest's private access holds, as assemble's nesting gives it in the interpreter; a class with no such enclosing class (an
-  anonymous or local class of a top-level class: Main$1, Main$1Local) keeps its own top-level form. [forms {name info}]."
+  anonymous or local class of a top-level class: Main$1, Main$1Local) keeps its own top-level form, :nest-host its class file's
+  NestHost. Each form as j2g compiles it (for-j2g). [forms {name info}]."
   [lifted]
   (let [parent (fn [{:keys [name outer]}]
                  (loop [o outer]
@@ -186,7 +207,9 @@
                        (recur (:outer (:info (lifted o))))))))
         kids (group-by #(parent (:info (lifted %))) (sort (keys lifted)))
         build (fn build [n]
-                (let [{:keys [form info]} (lifted n)
-                      form (if-let [o (parent info)] (set-name form (symbol (subs n (inc (count o))))) form)]
+                (let [{:keys [info] :as r} (lifted n)
+                      o (parent info)
+                      form (for-j2g r (nil? o))
+                      form (if o (set-name form (symbol (subs n (inc (count o))))) form)]
                   (concat form (map build (get kids n)))))]
     (mapv build (get kids nil))))
