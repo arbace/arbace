@@ -203,6 +203,16 @@ a class is lifted and defined when the loader is first asked for it (JVMS 5.3), 
 (`arbace.jvm.run.Loader`, `bin/jvmi`'s) defines a class file, so a run loads what it touches and no more. Its finder is a
 `run.Loader` over the same class path (the bytes, the verifier).
 
+- **The application class loader** (`app-loader`, `b2j run` without `--child-first`). As the class files' run gives its class
+  path to the application loader (`arbace.jvm.run/system-loader`, JV4), b2j's run does: `java.class.path` set, each entry
+  appended by `AppClassLoader.appendToClassPathForInstrumentation`, and the same definer registered with
+  `AppClassLoader.setClassPathDefiner` (jrt's `jdk.internal.jrt.AppClassDefiner`, jvm-apploader-1211 `f143ae130`): jrt's
+  `appLoad` asks it, under the name's loading lock, for a class its class path holds (null: `ClassNotFoundException`, never
+  the bytes), so the lifted classes are the application loader's, `getSystemClassLoader`'s answer and
+  `ModuleLayer.boot().findLoader`'s of an application module (jls/ModuleLayers). Its finder then lives in the loader's state,
+  its parent the platform loader (never the application loader, whose class path classes are the definer's). An executable
+  without the hook (either method absent): `java.system.class.loader` names `arbace.jvm.b2j.Loader`, as before.
+
 - **Which classes are its own** (`own?`): `ClassLoader.loadClass`'s rule, the parent first, then the class path; child first
   (`--child-first`, the frozen jar's runs) every class the path has but those of `java.` and `arbace.lang.` the world has
   (the loader's rule: `arbace/lang/DynamicClassLoader` of the jar, which the executable lacks, is the path's).

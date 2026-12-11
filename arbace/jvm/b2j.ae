@@ -273,20 +273,28 @@
 
 (defonce ^:private states (java.util.IdentityHashMap.))
 
-(defn- state [^arbace.jvm.b2j.Loader l]
+(defn- state [^ClassLoader l]
   (locking states
     (or (.get states l) (let [a (atom {:syms {} :defined {}})] (.put states l a) a))))
+
+;; the loader l lifts for: an arbace.jvm.b2j.Loader (its finder, its child-first rule), or the application class loader whose
+;; class path definer b2j is (app-loader: its finder in its state, parent first)
+(defn- finder-of ^arbace.jvm.run.Loader [^ClassLoader l]
+  (if (instance? arbace.jvm.b2j.Loader l) (.-finder ^arbace.jvm.b2j.Loader l) (:finder @(state l))))
+
+(defn- child-first? [^ClassLoader l]
+  (and (instance? arbace.jvm.b2j.Loader l) (.-childFirst ^arbace.jvm.b2j.Loader l)))
 
 (defn- dotted ^String [^String n] (str/replace n "/" "."))
 
 (defn- sym-of
   "Loader l's class path's class n, symbolic (cached), a refusal map when its bytes do not decode, nil when absent."
-  [^arbace.jvm.b2j.Loader l n]
+  [^ClassLoader l n]
   (let [st (state l)
         s (get-in @st [:syms n] ::unread)]
     (if (not= s ::unread)
       s
-      (let [b (.find l (str n ".class"))
+      (let [b (.find (finder-of l) (str n ".class"))
             s (when b (try (sym/lift (full/decode b))
                            (catch Throwable e {:refused :format :class n :why (str (.getMessage e))})))]
         (swap! st assoc-in [:syms n] s)
@@ -295,10 +303,10 @@
 (defn- own?
   "Whether loader l takes class n from its class path (child first: every class the path has but java.* and arbace.lang.*
   the world has; else those the world lacks: ClassLoader.loadClass's parent, then findClass, arbace.jvm.run's rule)."
-  [^arbace.jvm.b2j.Loader l ^String n]
+  [^ClassLoader l ^String n]
   (and (not (str/starts-with? n "[")) (some? (sym-of l n))
        (or (contains? (:defined @(state l)) n)
-           (if (and (.-childFirst l) (not (or (str/starts-with? n "java/") (str/starts-with? n "arbace/lang/"))))
+           (if (and (child-first? l) (not (or (str/starts-with? n "java/") (str/starts-with? n "arbace/lang/"))))
              true
              ;; the world: a class of the executable, not one a loader defined (the verifier's, this run's lifted ones)
              (let [c (try (Class/forName (dotted n) false (.getParent l)) (catch Throwable _ nil))]
@@ -428,9 +436,9 @@
   "Class n of loader l through the executable's own loader and verifier (arbace.lang.Bytecode's define and link: JVMS 4.10,
   5.3.5, 5.4.1), as the class files' run takes it: its VerifyError, ClassFormatError or own NoClassDefFoundError thrown as the JVM
   throws it, where the class is loaded; any other failure left to b2j's own checks."
-  [^arbace.jvm.b2j.Loader l ^String n]
-  (let [^arbace.jvm.run.Loader v (.-finder l)]
-    (set! (.-childFirst v) (.-childFirst l))
+  [^ClassLoader l ^String n]
+  (let [^arbace.jvm.run.Loader v (finder-of l)]
+    (set! (.-childFirst v) (boolean (child-first? l)))
     (try
       (let [c (Class/forName (dotted n) false v)
             bc (arbace.lang.Bytecode/ofClass c)]
@@ -506,7 +514,7 @@
   "The bodies of the nest's classes (klasses: {internal-name Klass}) left to be built on their first call (those that name a
   class declared as a sibling) load, before that build, the class path's classes their class file names: the JVM resolves a
   class when an instruction first names it, the forms' interpreter when the body is built."
-  [^arbace.jvm.b2j.Loader l klasses]
+  [^ClassLoader l klasses]
   (doseq [[n ^arbace.lang.Compiler$CF$Klass k] klasses
           :when k
           :let [names (delay (doall (filter #(and (not (contains? klasses %)) (own? l %)) (names-in (sym-of l n)))))
@@ -533,7 +541,7 @@
 (defn- define-on-demand
   "arbace.jvm.b2j.Loader's definer: class name (binary) of loader l lifted and defined with its nest, its Class; nil when the
   class path has none."
-  [^arbace.jvm.b2j.Loader l ^String name]
+  [^ClassLoader l ^String name]
   (when trace? (.println System/err (str "b2j: load " name)))
   (let [st (state l)
         n (str/replace name "." "/")]
@@ -591,7 +599,8 @@
                             (arbace.lang.Compiler$CFGo/setDefiningLoader c l))
                           (arbace.lang.Compiler$CFGo/setInit c (fn [] (.init k) nil)))
                         (swap! st update :defined merge classes)
-                        (doseq [[m c] classes] (.put (.-defined l) (dotted m) c))
+                        (when (instance? arbace.jvm.b2j.Loader l)
+                          (doseq [[m c] classes] (.put (.-defined ^arbace.jvm.b2j.Loader l) (dotted m) c)))
                         (lazy-bodies! l (into {} (for [m nest] [m (get reg m)])))
                         (swap! st update :loading #(reduce disj % nest))
                         ;; the classes their reflected data names (annotation types, signatures' classes): reflection
@@ -628,17 +637,43 @@
   [l]
   (.bindRoot ^arbace.lang.Var arbace.lang.Compiler/LOADER l))
 
+(defn- app-loader
+  "The application class loader, made the definer of class path cp's classes (JV4, as arbace.jvm.run/system-loader gives
+  the class files' run its class path): java.class.path set to cp, each entry appended by
+  AppClassLoader.appendToClassPathForInstrumentation, and arbace.jvm.b2j.Loader's definer registered with
+  AppClassLoader.setClassPathDefiner (jrt's jdk.internal.jrt.AppClassDefiner: appLoad asks it for a class its class path
+  holds, in place of defining the class file's bytes), so that the lifted classes are the application loader's and it is
+  getSystemClassLoader's answer, ModuleLayer.boot()'s too. nil on an executable without the hook (either method absent)."
+  ^ClassLoader [^String cp]
+  (let [app (ClassLoader/getSystemClassLoader)
+        m (fn [^String n ^Class t]
+            (try (doto (.getDeclaredMethod (class app) n (into-array Class [t])) (.setAccessible true))
+                 (catch NoSuchMethodException _ nil)))
+        ^java.lang.reflect.Method add (m "appendToClassPathForInstrumentation" String)
+        ^java.lang.reflect.Method def (m "setClassPathDefiner" Object)]
+    (when (and add def)
+      (snapshot-world!)
+      ;; its finder (the class files' bytes, the verifier's loader) over the class path, its parent app's: never app, whose
+      ;; class path classes are this definer's
+      (swap! (state app) assoc :finder (arbace.jvm.run.Loader. (.getParent app) (arbace.jvm.run.Loader/roots cp)))
+      (System/setProperty "java.class.path" cp)
+      (doseq [e (str/split cp #":" -1)] (.invoke add app (object-array [e])))
+      (.invoke def nil (object-array [arbace.jvm.b2j.Loader/definer]))
+      app)))
+
 (defn run-main
   "Runs MAIN's main with args under jtreg's rules (arbace.jvm.run/run-main's), its classes lifted from class path cp as they
-  are loaded (loader; the system class loader when it can be, as the JVM's application class loader is): exits the process
-  with the run's status, 3 when a class it needs is refused (its line on stderr)."
+  are loaded: by the application class loader (app-loader), as the JVM's are; on an executable without its hook by the
+  system class loader java.system.class.loader names, an arbace.jvm.b2j.Loader (else one of its own, loader); child first
+  by a loader of its own. Exits the process with the run's status, 3 when a class it needs is refused (its line on stderr)."
   [cp ^String main args & {:keys [child-first]}]
   (let [l (if child-first
             (loader cp :child-first true)
-            (do (System/setProperty "java.class.path" cp)
-                (System/setProperty "java.system.class.loader" "arbace.jvm.b2j.Loader")
-                (let [s (ClassLoader/getSystemClassLoader)]
-                  (if (instance? arbace.jvm.b2j.Loader s) s (loader cp)))))]
+            (or (app-loader cp)
+                (do (System/setProperty "java.class.path" cp)
+                    (System/setProperty "java.system.class.loader" "arbace.jvm.b2j.Loader")
+                    (let [s (ClassLoader/getSystemClassLoader)]
+                      (if (instance? arbace.jvm.b2j.Loader s) s (loader cp))))))]
     (install! l)
     (run/run-main l main args)))
 
