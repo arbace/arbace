@@ -1748,3 +1748,20 @@ js-page: ## JS3: the page of the app in DIR=PATH (its page.edn) built by repr/js
 	bin/js page $(DIR) $(OUT)
 js-check-page: ## JS3: the page build's check over test/js/web/*: two builds equal, no host name or time, expected.sha256, two negative controls, the printed modules read back by JS1, jsi's strips equal to the mirror's; RECORD=1 writes the records (bin/repr-js check page)
 	bin/repr-js check page $(if $(RECORD),--record)
+
+## jsi, JavaScript's interpreter (JS4, doc/js/SPEC.md §11; bin/jsi)
+.PHONY: jsi-build jsi-run jsi-selfcheck jsi-check jsi-check-essential jsi-lower-check jsi-ucd-check
+jsi-build: ## jsi built from its Go forms (go/arbace/js, go/arbace/jsi) by TamaGo's go alone when its key changed; prints its path (bin/jsi build)
+	bin/jsi build
+jsi-run: ## FILE=PATH... run as scripts of one realm on test262's host (print and its host object), then the outcome; STRICT=1 strict (bin/jsi run)
+	bin/jsi run $(if $(STRICT),--strict) $(FILE)
+jsi-selfcheck: ## rt's own-verdict cases (test/js/jsi/*.txt, written from ECMA-262) with their negative controls, against test/js/check-selfcheck.edn; RECORD=1 writes it (bin/jsi selfcheck)
+	bin/jsi selfcheck $(if $(RECORD),--record)
+jsi-check: ## the eval level: test262's runs of JS4's directories, QuickJS's three tests and jsi's own run cases, judged by their own metadata, with the controls, against test/js/check-eval.edn; RECORD=1 writes it, ONLY=LIST the runs of LIST's paths (bin/jsi check)
+	bin/jsi check $(if $(RECORD),--record) $(if $(ONLY),--only $(ONLY))
+jsi-check-essential: ## the eval level's essential subset, test/js/essential-eval.txt, with the controls: every row passing and as recorded, about 10 s (bin/jsi check --essential)
+	bin/jsi check --essential
+jsi-lower-check: ## the lower level: every unit of JS4's directories lowered, verified and printed again equal, the table, the inventory and rt's cases' shape, against test/js/check-lower.edn; RECORD=1 writes it (bin/jsi lower-check)
+	bin/jsi lower-check $(if $(RECORD),--record)
+jsi-ucd-check: ## String's Unicode data regenerated from jdk26u's UCD 17.0.0 and compared byte for byte, then the normalization test (bin/jsi ucd check)
+	bin/jsi ucd check
