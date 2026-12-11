@@ -109,7 +109,11 @@
   (merge (into {} (for [r (edn t "test/reap/matrix.edn")] [(:cell r) (assoc r :from "test/reap/matrix.edn")]))
          (into {} (for [[f rs] inputs r rs] [(:cell r) (assoc r :from f)]))))
 
-(defn- cases [r] (+ (:pass r 0) (:design r 0) (:deferred r 0) (:pending r 0)))
+;; A cell's cases: pass + design + deferred. bin/reap counts :pending as the entries whose class is :decided :pending
+;; (test/reap/main.ae's cell record), each already summed under its kind (:design, :deferred, :na or :budget), so :pending
+;; is a part of those, not a fourth kind (the 2026-12-11 fix: it was added again, Java's eval 3,292 cases for 3,284;
+;; doc/CROPS-SCORE.md, "As built: pending within its kind").
+(defn- cases [r] (+ (:pass r 0) (:design r 0) (:deferred r 0)))
 
 (defn- cell-score [r]
   (cond (nil? r) {:score 0.0 :flag "no row"}
@@ -120,9 +124,12 @@
         :else {:score (double (/ (:pass r) (cases r)))}))
 
 (defn- meant
-  "CSP4 (a cell's completeness of what is meant to pass): pass / (pass + deferred + pending), by design out."
+  "CSP4 (a cell's completeness of what is meant to pass): pass / (pass + deferred), by design out; a pending class is counted
+  within its kind (cases), so a pending one of kind :design would stay out with the rest of by design."
   [r]
-  (let [d (+ (:pass r 0) (:deferred r 0) (:pending r 0))]
+  ;; (2026-12-11: no pending class of kind :design in the tree: the matrix's cells with pending, Java's eval, AOT and print,
+  ;; have :design 0; their pending classes are of kinds :interp, :analysis and :repr-java, all counted :deferred)
+  (let [d (+ (:pass r 0) (:deferred r 0))]
     (if (and r (:checked r) (pos? d)) (double (/ (:pass r) d)) 0.0)))
 
 (defn- completeness [crop m]
@@ -351,6 +358,11 @@
                         ;; (the user, 2026-11-22, second round: the cases reap counts n/a, an :na class's ids that do not pass,
                         ;; are none of the cell's cases (test/reap/matrix.edn's total leaves them out): their ids leave too, so an
                         ;; :out-of-cases id that is n/a is not taken out twice (Haskell's all.T skips T24809 and T4262))
+                        ;; (2026-12-11, not done: the ids of :na classes that take their rows by :match alone stay among
+                        ;; ids; dropping them would need bin/reap's matcher, which classifies each source's reasons by its own
+                        ;; reader (test/reap/main.ae), rows cell-rows does not keep: a second matcher. Their effect: the ids
+                        ;; exceed the cell's total by those cases (Java's eval, 4 of the 68 n/a), so rfp53-counts' (min total
+                        ;; ...) caps the own count, and such an id that is not own could be counted in an own one's place)
                         na (na-cases rows (cell-na-ids t crop st))
                         ids (remove na (map first rows))
                         ;; (the user, 2026-11-21: a fact's :out-of-cases file's ids leave the cell's cases, own or not, as the
